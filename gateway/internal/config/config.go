@@ -487,6 +487,10 @@ type StorageConfig struct {
 	// The retention periods are fixed in code and in the database
 	// triggers (35 days / 8 days); only the mode and pacing are set here.
 	Retention StorageRetentionConfig `yaml:"retention"`
+	// BackgroundWALCheckpoint has a replication primary checkpoint the WAL on
+	// a connection of its own (default true). false leaves it to the commits
+	// of the write connection. Without a replication role it does nothing.
+	BackgroundWALCheckpoint bool `yaml:"background_wal_checkpoint"`
 }
 
 // StorageRetentionConfig sets each table's retention mode and the pruner's
@@ -1054,7 +1058,7 @@ func Default() Config {
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
-		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 72, Retention: StorageRetentionConfig{
+		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 72, BackgroundWALCheckpoint: true, Retention: StorageRetentionConfig{
 			ConcurrencyReservations: "off",
 			UsageEvents:             "off",
 			IntervalMinutes:         60,

@@ -5,11 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +30,7 @@ type ckptHarness struct {
 	sample  func()
 }
 
-func newCkptHarness(t *testing.T, pages, backstop int) *ckptHarness {
+func newCkptHarness(t *testing.T, pages, hardLimit int) *ckptHarness {
 	t.Helper()
 	ctx := context.Background()
 	h := &ckptHarness{path: filepath.Join(t.TempDir(), "gateway.db")}
@@ -40,7 +43,7 @@ func newCkptHarness(t *testing.T, pages, backstop int) *ckptHarness {
 	if _, err := h.store.db.Exec(`CREATE TABLE ckpt_test(id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.store.startBackgroundCheckpoint(ctx, h.path, pages, backstop, func() {
+	if err := h.store.startBackgroundCheckpoint(ctx, h.path, pages, hardLimit, func() {
 		h.samples++
 		if h.sample != nil {
 			h.sample()
@@ -60,6 +63,7 @@ func newCkptHarness(t *testing.T, pages, backstop int) *ckptHarness {
 	if _, err := h.store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
+	h.c.total, h.c.copied = 0, 0
 	return h
 }
 
@@ -111,7 +115,7 @@ func TestBackgroundCheckpointThreshold(t *testing.T) {
 	}
 	h.fill(t, 50)
 	h.c.look(ctx)
-	if total, done := h.frames(t); h.c.runs != 1 || h.samples != 1 || total < 50 || done != total || h.c.pagesLeft != 0 {
+	if total, done := h.frames(t); h.c.runs != 1 || h.samples != 1 || total < 50 || done != total || h.c.copied != h.c.total || h.c.lastComplete.IsZero() {
 		t.Fatalf("at the threshold: %d passes, %d samples, %d of %d frames copied", h.c.runs, h.samples, done, total)
 	}
 	// Nothing left to copy, though the WAL is still as long.
@@ -136,8 +140,8 @@ func TestBackgroundCheckpointKeepsTheWriterFree(t *testing.T) {
 			t.Fatalf("generation %d: the WAL did not restart, %d frames", gen, total)
 		}
 	}
-	if h.c.runs != 10 {
-		t.Fatalf("%d passes, want 10", h.c.runs)
+	if h.c.runs != 10 || h.c.elsewhere != 0 {
+		t.Fatalf("%d passes, want 10; %d checkpoints elsewhere, want 0", h.c.runs, h.c.elsewhere)
 	}
 }
 
@@ -162,10 +166,10 @@ func (h *ckptHarness) leaveTail(t *testing.T) func() {
 }
 
 // Commits during a pass leave a tail, which more passes of the same look copy,
-// each after its own sample. Only the last pass pauses the writer.
+// each after its own sample and none with the write connection.
 func TestBackgroundCheckpointCopiesTheTail(t *testing.T) {
-	for _, tails := range []int{1, 2} {
-		h := newCkptHarness(t, 50, 400)
+	for _, tails := range []int{1, walCheckpointPasses - 1, walCheckpointPasses} {
+		h := newCkptHarness(t, 50, 4000)
 		h.fill(t, 60)
 		closeSnapshot := func() {}
 		h.sample = func() {
@@ -175,41 +179,19 @@ func TestBackgroundCheckpointCopiesTheTail(t *testing.T) {
 				closeSnapshot = h.leaveTail(t)
 			}
 		}
+		passive := h.c.passive
+		h.c.passive = func(ctx context.Context) (bool, int, int, error) {
+			if n := h.store.db.Stats().InUse; n != 0 {
+				t.Fatal("the write connection is held during a pass")
+			}
+			return passive(ctx)
+		}
 		h.c.look(context.Background())
-		want := tails + 1
-		if total, done := h.frames(t); h.c.runs != int64(want) || h.samples != want || done != total {
+		closeSnapshot()
+		want := min(tails+1, walCheckpointPasses)
+		if total, done := h.frames(t); h.c.runs != int64(want) || h.samples != want || (done == total) != (tails < walCheckpointPasses) {
 			t.Fatalf("%d tails: %d passes, %d samples, %d of %d frames copied", tails, h.c.runs, h.samples, done, total)
 		}
-		if paused := heldBy(h.store, "pauseWriter").total > 0; paused != (want == walCheckpointPasses) {
-			t.Fatalf("%d tails: writer paused = %v", tails, paused)
-		}
-		if n := h.store.db.Stats().InUse; n != 0 {
-			t.Fatalf("%d tails: the write connection is still held", tails)
-		}
-	}
-}
-
-// The pause ends with the pass, or by itself when the pass takes long.
-func TestBackgroundCheckpointPauseIsBounded(t *testing.T) {
-	ctx := context.Background()
-	h := newCkptHarness(t, 50, 400)
-	inUse := func() int { return h.store.db.Stats().InUse }
-	resume := h.c.pauseWriter(ctx, time.Hour)
-	if inUse() != 1 {
-		t.Fatal("the writer is not paused")
-	}
-	resume()
-	if inUse() != 0 {
-		t.Fatal("the writer is still paused")
-	}
-	resume = h.c.pauseWriter(ctx, time.Millisecond)
-	h.write(t, 1) // waits until the pause ends by itself
-	resume()
-	stopped, cancel := context.WithCancel(ctx)
-	cancel()
-	h.c.pauseWriter(stopped, time.Hour)()
-	if inUse() != 0 {
-		t.Fatal("the write connection is still held")
 	}
 }
 
@@ -237,11 +219,11 @@ func TestBackgroundCheckpointWithAnOpenSnapshot(t *testing.T) {
 	h.fill(t, 200)
 	for look := int64(1); look <= 3; look++ { // a pass without progress ends the look
 		h.c.look(ctx)
-		if h.c.runs != look+1 || h.c.pagesLeft == 0 {
-			t.Fatalf("look %d under a snapshot: %d passes, %d pages left", look, h.c.runs, h.c.pagesLeft)
+		if h.c.runs != look+1 || h.c.copied == h.c.total {
+			t.Fatalf("look %d under a snapshot: %d passes, %d pages left", look, h.c.runs, h.c.total-h.c.copied)
 		}
 	}
-	h.fill(t, 450) // past the backstop: the writer cannot copy more either
+	h.fill(t, 450) // past the hard limit: the writer cannot copy more either
 	if _, done := h.frames(t); done > 20+5 {
 		t.Fatalf("%d frames copied past the snapshot", done)
 	}
@@ -250,14 +232,14 @@ func TestBackgroundCheckpointWithAnOpenSnapshot(t *testing.T) {
 	}
 	_ = tx.Rollback()
 	h.c.look(ctx)
-	if total, done := h.frames(t); done != total || h.c.pagesLeft != 0 {
+	if total, done := h.frames(t); done != total || h.c.copied != h.c.total {
 		t.Fatalf("after the snapshot closed: %d of %d frames copied", done, total)
 	}
 }
 
 // Without the task the writer's own checkpoint keeps the WAL bounded, also on a
 // connection that replaced the first one.
-func TestWriterBackstopWithoutTheTask(t *testing.T) {
+func TestWriterHardLimitWithoutTheTask(t *testing.T) {
 	ctx := context.Background()
 	h := newCkptHarness(t, 50, 200)
 	h.store.stopBackgroundCheckpoint()
@@ -354,10 +336,10 @@ func TestBackgroundCheckpointStartAndStop(t *testing.T) {
 		t.Error("metrics without a background checkpointer")
 	}
 	if err := store.StartBackgroundCheckpoint(ctx, path, 400, 400, nil); err == nil {
-		t.Error("a backstop at the threshold was accepted")
+		t.Error("a hard limit at the threshold was accepted")
 	}
-	if err := store.StartBackgroundCheckpoint(ctx, path, 100, 20000, nil); err == nil {
-		t.Error("a backstop above the limit was accepted")
+	if err := store.StartBackgroundCheckpoint(ctx, path, 100, maxWALAutoCheckpoint+1, nil); err == nil {
+		t.Error("a hard limit above the maximum was accepted")
 	}
 	var pages int
 	if err := store.db.QueryRow(`PRAGMA wal_autocheckpoint`).Scan(&pages); err != nil || pages != 1000 || store.checkpointer.Load() != nil {
@@ -387,6 +369,9 @@ func TestBackgroundCheckpointStartAndStop(t *testing.T) {
 	}
 	if err := store.Close(); err != nil {
 		t.Errorf("second Close: %v", err)
+	}
+	if err := store.StartBackgroundCheckpoint(ctx, path, 100, 400, nil); err == nil {
+		t.Error("a start after Close was accepted")
 	}
 }
 
@@ -459,15 +444,346 @@ func TestBackgroundCheckpointFailuresAreCountedNotFlooded(t *testing.T) {
 	}
 }
 
-// The prune leaves the checkpoint to the task.
-func TestPruneCheckpointLeftToTheTask(t *testing.T) {
-	h := newCkptHarness(t, 50, 400)
+// eventually waits for something another goroutine does.
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never happened: %s", what)
+		}
+	}
+}
+
+// writerPages returns the write connection's own checkpoint threshold.
+func (h *ckptHarness) writerPages(t *testing.T) (pages int) {
+	t.Helper()
+	if err := h.store.db.QueryRow(`PRAGMA wal_autocheckpoint`).Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	return pages
+}
+
+// The prune wakes the task, which copies everything whatever the threshold.
+func TestPruneCheckpointWakesTheTask(t *testing.T) {
+	h := newCkptHarness(t, 300, 4000)
 	h.fill(t, 60)
 	if err := h.store.checkpointDemandPruneWALPassive(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, done := h.frames(t); done != 0 {
-		t.Fatalf("the prune copied %d frames on the write connection", done)
+	eventually(t, "the task copied the WAL", func() bool {
+		total, done := h.frames(t)
+		return done == total
+	})
+	if n := heldBy(h.store, "checkpointDemandPruneWALPassive").total; n != 0 {
+		t.Fatalf("the prune held the write connection for %s", n)
+	}
+}
+
+// A failed or cut-off pass still owes the prune's checkpoint.
+func TestPruneCheckpointIsOwedUntilDone(t *testing.T) {
+	ctx := context.Background()
+	h := newCkptHarness(t, 300, 4000)
+	h.fill(t, 60)
+	closeSnapshot := h.leaveTail(t)
+	h.c.owed.Store(true)
+	passive := h.c.passive
+	h.c.passive = func(context.Context) (bool, int, int, error) { return false, 0, 0, errors.New("disk") }
+	h.c.look(ctx)
+	h.c.passive = passive
+	h.c.look(ctx)
+	if total, done := h.frames(t); done == 0 || done == total || !h.c.owed.Load() {
+		t.Fatalf("under a snapshot: %d of %d frames copied, owed %v", done, total, h.c.owed.Load())
+	}
+	closeSnapshot()
+	h.c.look(ctx)
+	if total, done := h.frames(t); done != total || h.c.owed.Load() {
+		t.Fatalf("%d of %d frames copied, owed %v", done, total, h.c.owed.Load())
+	}
+	h.write(t, 1)
+	runs := h.c.runs
+	h.c.look(ctx)
+	if h.c.runs != runs {
+		t.Fatal("a pass below the threshold that nobody asked for")
+	}
+}
+
+// A snapshot that closes over a backlog leaves it to the task: the commits
+// before the next look copy nothing.
+func TestSnapshotBacklogIsNotCopiedByTheWriter(t *testing.T) {
+	ctx := context.Background()
+	h := newCkptHarness(t, 50, 4000)
+	closeSnapshot := h.leaveTail(t)
+	h.fill(t, 1500) // 30 times the threshold
+	h.c.look(ctx)
+	_, before := h.frames(t)
+	closeSnapshot()
+	h.write(t, 200)
+	if total, done := h.frames(t); done != before || total < 1500 {
+		t.Fatalf("the writer checkpointed: %d frames copied, then %d of %d", before, done, total)
+	}
+	h.c.look(ctx)
+	if total, done := h.frames(t); done != total || h.c.elsewhere != 0 {
+		t.Fatalf("the task copied %d of %d frames, %d checkpoints elsewhere", done, total, h.c.elsewhere)
+	}
+}
+
+// After repeated failures, panics included, the write connection checkpoints at
+// the threshold again, and WAL and prune are its own. A pass that works undoes
+// that.
+func TestWriterCheckpointsWhileTheTaskFails(t *testing.T) {
+	ctx := context.Background()
+	for name, fail := range map[string]func(context.Context) (bool, int, int, error){
+		"error": func(context.Context) (bool, int, int, error) { return false, 0, 0, errors.New("disk") },
+		"panic": func(context.Context) (bool, int, int, error) { panic("bug") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCkptHarness(t, 100, 4000)
+			h.fill(t, 150)
+			passive := h.c.passive
+			h.c.passive = fail
+			for i := 1; i <= walCheckpointMaxFailures; i++ {
+				if n := h.writerPages(t); n != 4000 {
+					t.Fatalf("threshold %d after %d failures", n, i-1)
+				}
+				h.c.look(ctx)
+			}
+			if n := h.writerPages(t); n != 100 || !strings.Contains(h.store.WALCheckpointPrometheus(), "\ngateway_db_wal_checkpoint_active 0\n") {
+				t.Fatalf("threshold %d after %d failures, want 100 and active 0", n, walCheckpointMaxFailures)
+			}
+			conn, err := h.store.db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discardConn(conn)
+			if n := h.writerPages(t); n != 100 {
+				t.Fatalf("threshold %d on a new write connection, want 100", n)
+			}
+			for i := 0; i < 500; i++ {
+				h.write(t, 1)
+				if total, _ := h.frames(t); total > 170 {
+					t.Fatalf("the WAL grew to %d frames", total)
+				}
+				if i%50 == 0 {
+					h.c.look(ctx)
+				}
+			}
+			if h.c.elsewhere == 0 {
+				t.Fatal("the writer's checkpoints were not noticed")
+			}
+			if err := h.store.checkpointDemandPruneWALPassive(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if total, done := h.frames(t); done != total {
+				t.Fatalf("the prune copied %d of %d frames", done, total)
+			}
+
+			h.write(t, 1)
+			h.c.passive = passive
+			h.c.look(ctx)
+			if n := h.writerPages(t); n != 4000 || h.c.handedBack.Load() || h.c.failedInARow != 0 {
+				t.Fatalf("threshold %d after a good pass, want 4000", n)
+			}
+		})
+	}
+}
+
+// Nothing can checkpoint while a pass hangs, so at the limit the writes wait.
+func TestHungPassStopsWritesAtTheLimit(t *testing.T) {
+	h := newCkptHarness(t, 50, 4000)
+	if want := int64(4000 * (4096 + 24)); h.c.limitBytes != want {
+		t.Fatalf("limit of %d bytes, want %d", h.c.limitBytes, want)
+	}
+	h.fill(t, 60)
+	h.c.passLimit, h.c.interval = time.Millisecond, time.Millisecond
+	passive := h.c.passive
+	hang := make(chan struct{})
+	h.c.passive = func(ctx context.Context) (bool, int, int, error) { <-hang; return passive(ctx) }
+	look := func() chan struct{} {
+		done := make(chan struct{})
+		go func() { defer close(done); h.c.look(context.Background()) }()
+		return done
+	}
+
+	// Below the limit a slow pass leaves the writer alone.
+	done := look()
+	h.write(t, 20)
+	close(hang)
+	<-done
+	if n := heldBy(h.store, "limitWAL").total; n != 0 {
+		t.Fatal("writes were stopped below the limit")
+	}
+
+	h.fill(t, 60)
+	h.c.limitBytes = 1
+	hang = make(chan struct{})
+	done = look()
+	eventually(t, "the write connection is held", func() bool { return h.store.db.Stats().InUse == 1 })
+	wrote := make(chan error, 1)
+	waits := h.store.db.Stats().WaitCount
+	go func() {
+		_, err := h.store.db.Exec(`INSERT INTO ckpt_test(x) VALUES(1)`)
+		wrote <- err
+	}()
+	eventually(t, "the write waits", func() bool { return h.store.db.Stats().WaitCount > waits })
+	select {
+	case err := <-wrote:
+		t.Fatalf("a write got through: %v", err)
+	default:
+	}
+	close(hang)
+	<-done
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	if n := heldBy(h.store, "limitWAL").total; n == 0 {
+		t.Fatal("the hold was not recorded")
+	}
+}
+
+// A pass that finds another connection checkpointing is no pass.
+func TestBusyPassIsCountedApart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	h := newCkptHarness(t, 50, 4000)
+	h.fill(t, 60)
+	closeSnapshot := h.leaveTail(t)
+	other, err := sql.Open("sqlite", h.path+"?_pragma=busy_timeout(600000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	ended := make(chan struct{})
+	go func() { // keeps the checkpoint lock while it waits for the snapshot
+		defer close(ended)
+		_, _ = other.ExecContext(ctx, `PRAGMA wal_checkpoint(RESTART)`)
+	}()
+	defer func() { cancel(); closeSnapshot(); <-ended }()
+	var runs int64
+	var last, longest time.Duration
+	eventually(t, "a busy pass", func() bool {
+		runs, last, longest = h.c.runs, h.c.last, h.c.longest
+		h.c.look(context.Background())
+		return h.c.busyRuns > 0
+	})
+	if h.c.runs != runs || h.c.last != last || h.c.longest != longest || h.c.failures != 0 {
+		t.Fatalf("a busy pass changed runs %d to %d, last %s to %s, or failures %d", runs, h.c.runs, last, h.c.last, h.c.failures)
+	}
+}
+
+func TestCheckpointSettingsOnAReadOnlyStore(t *testing.T) {
+	ctx := context.Background()
+	h := newCkptHarness(t, 50, 4000)
+	ro, err := OpenReadOnly(ctx, h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if err := ro.SetWALAutoCheckpoint(ctx, 4000); !errors.Is(err, errReadOnlyStore) {
+		t.Errorf("SetWALAutoCheckpoint: %v", err)
+	}
+	if err := ro.StartBackgroundCheckpoint(ctx, h.path, 50, 4000, nil); !errors.Is(err, errReadOnlyStore) {
+		t.Errorf("StartBackgroundCheckpoint: %v", err)
+	}
+}
+
+// Starts that race with Close and each other leave at most one task, and none
+// behind Close.
+func TestBackgroundCheckpointStartAgainstClose(t *testing.T) {
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		path := filepath.Join(t.TempDir(), "gateway.db")
+		store, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var started atomic.Int64
+		for j := 0; j < 2; j++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if store.StartBackgroundCheckpoint(ctx, path, 100, 4000, nil) == nil {
+					started.Add(1)
+				}
+			}()
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+		c := store.checkpointer.Load()
+		if n := started.Load(); n > 1 || (n == 1) != (c != nil) {
+			t.Fatalf("%d starts succeeded", n)
+		}
+		if c != nil {
+			select {
+			case <-c.done:
+			default:
+				t.Fatal("a task outlived Close")
+			}
+		}
+	}
+}
+
+func TestSlowStopIsLogged(t *testing.T) {
+	h := newCkptHarness(t, 50, 4000)
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
+	h.c.slowStop = 0
+	_ = h.probe.db.Close()
+	if err := h.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "stopping the background WAL checkpointer was slow") {
+		t.Fatalf("logs: %s", logs.String())
+	}
+}
+
+// Page tracking reads on in a WAL past its 64 MiB limit. Only when it was lost
+// there, it starts again after the WAL has restarted.
+func TestReplicaTrackingAbove64MiBOfWAL(t *testing.T) {
+	ctx := context.Background()
+	h := newCkptHarness(t, 4000, maxWALAutoCheckpoint)
+	id, _, err := replica.StartGeneration(ctx, h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, 1)
+	src := replica.NewSource(h.path, id)
+	defer src.Close()
+	if err := src.FullHash(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	for total := 0; total < 18000; total, _ = h.frames(t) {
+		if _, err := h.store.db.Exec(`INSERT INTO ckpt_test(x) VALUES(randomblob(4000000))`); err != nil {
+			t.Fatal(err)
+		}
+		src.SampleWAL()
+	}
+	if err := src.FullHash(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if st := src.TrackingStats(); !st.Tracking || len(st.Losses) != 0 || st.Mismatches != 0 {
+		t.Fatalf("a tracked WAL past 64 MiB: %+v", st)
+	}
+
+	lost := replica.NewSource(h.path, id) // knows nothing, like after a loss
+	defer lost.Close()
+	if err := lost.FullHash(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if lost.TrackingStats().Tracking {
+		t.Fatal("tracking started in a WAL past 64 MiB; the comments and the spec say it cannot")
+	}
+	h.c.look(ctx)
+	h.write(t, 1) // restarts the WAL and cuts the file
+	h.write(t, 1)
+	if err := lost.FullHash(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if st := lost.TrackingStats(); !st.Tracking {
+		t.Fatalf("tracking did not start again after the WAL restarted: %+v", st)
 	}
 }
 
@@ -481,7 +797,12 @@ func TestWALCheckpointPrometheus(t *testing.T) {
 		"gateway_db_wal_checkpoint_failures_total 0",
 		"gateway_db_wal_checkpoint_last_seconds 0.",
 		"gateway_db_wal_checkpoint_max_seconds 0.",
-		"gateway_db_wal_checkpoint_pages_left 0",
+		"gateway_db_wal_checkpoint_active 1",
+		"gateway_db_wal_checkpoint_busy_total 0",
+		"gateway_db_wal_checkpoint_elsewhere_total 0",
+		"gateway_db_wal_checkpoint_last_complete_timestamp_seconds 1",
+		fmt.Sprintf("gateway_db_wal_frames %d", h.c.total),
+		fmt.Sprintf("gateway_db_wal_copied_frames %d", h.c.total),
 		"gateway_db_wal_bytes ",
 	} {
 		if !strings.Contains(out, "\n"+want) {

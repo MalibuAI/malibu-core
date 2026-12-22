@@ -60,16 +60,14 @@ const (
 	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) makes the WAL
 	// restart less often, so the source's page tracking has more time to read a
 	// generation before the next one overwrites it. The background checkpointer
-	// acts from here on, on its own connection; until it runs, or if it cannot
-	// start, this is the write connection's automatic checkpoint.
+	// acts from here on, on its own connection. Without it, and while it fails,
+	// this is the write connection's automatic checkpoint.
 	primaryWALAutoCheckpointPages = 4000
-	// primaryWALBackstopPages (~48 MiB) is the write connection's automatic
-	// checkpoint while the background checkpointer runs. A read snapshot of a
-	// replication pass keeps later frames in the WAL until it closes, so this
-	// leaves room for about 8000 of them before a commit would copy them itself.
-	// More would come too close to the 64 MiB of WAL that page tracking can read
-	// at once: past that a lost tracking cannot start again.
-	primaryWALBackstopPages = 12288
+	// primaryWALHardLimitPages (~256 MiB) is the write connection's automatic
+	// checkpoint while the background checkpointer works. The read snapshot of a
+	// replication pass keeps later frames in the WAL until it closes; a limit
+	// that a pass can reach would have the next commit copy them all.
+	primaryWALHardLimitPages = 65536
 	// replicaPassTimeout bounds one pass (a first seed of a large database
 	// included). A pass is one write transaction: one that runs out rolls
 	// back entirely, and the next pass starts over. A first seed must

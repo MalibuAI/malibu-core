@@ -37,8 +37,11 @@ type Store struct {
 	db *sql.DB
 	// connector opens db's connection; nil on a read-only handle.
 	connector *writeConnector
-	// checkpointer is set by StartBackgroundCheckpoint.
-	checkpointer atomic.Pointer[walCheckpointer]
+	// checkpointer is set by StartBackgroundCheckpoint. checkpointerMu orders
+	// that with Close, which sets closed.
+	checkpointer   atomic.Pointer[walCheckpointer]
+	checkpointerMu sync.Mutex
+	closed         bool
 	// backfillCancel/backfillDone stop the quota_daily_usage backfill
 	// that Open starts (quota_daily_usage.go).
 	backfillCancel context.CancelFunc
@@ -161,19 +164,35 @@ func (s *Store) WriteConnWaits() (int64, time.Duration) {
 	return st.WaitCount, st.WaitDuration
 }
 
+// errReadOnlyStore refuses checkpoint settings on an OpenReadOnly handle.
+var errReadOnlyStore = errors.New("the store is read-only")
+
+// maxWALAutoCheckpoint is 256 MiB of WAL at 4 KiB pages. The page tracking of a
+// replication primary follows a WAL of any length, because it reads on from
+// where it was. But a restart cuts the file to journal_size_limit (64 MiB),
+// which loses the tracking of a longer WAL, and a tracking that was lost in one
+// starts again only after the restart. Until then passes hash everything.
+const maxWALAutoCheckpoint = 65536
+
 // SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
-// pages, bounded to [100, 12288]) so replication primaries can retain a longer
-// WAL history for incremental WAL-frame page tracking. The upper bound (48 MiB
-// at 4 KiB pages) leaves a quarter of the 64 MiB that tracking reads at once
-// for the commit that crosses it. It also holds for a write connection opened
-// later.
+// pages, bounded to [100, maxWALAutoCheckpoint]) of the write connection, also
+// of one opened later.
 func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
-	if pages < 100 || pages > 12288 {
-		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 12288]", pages)
+	if s.connector == nil {
+		return errReadOnlyStore
 	}
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages)); err != nil {
+	if pages < 100 || pages > maxWALAutoCheckpoint {
+		return fmt.Errorf("wal_autocheckpoint %d out of range [100, %d]", pages, maxWALAutoCheckpoint)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
 		return err
 	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages)); err != nil {
+		return err
+	}
+	// Still holding the only connection, so none opens with the old value.
 	s.connector.pages.Store(int64(pages))
 	return nil
 }
@@ -4643,10 +4662,11 @@ func pauseBetweenPruneBatches(ctx context.Context) error {
 	}
 }
 
-// checkpointDemandPruneWALPassive checkpoints after a retention pass, unless
-// the background checkpointer does it.
+// checkpointDemandPruneWALPassive checkpoints after a retention pass, or has
+// the background checkpointer do it.
 func (s *Store) checkpointDemandPruneWALPassive(ctx context.Context) error {
-	if s.checkpointer.Load() != nil {
+	if c := s.checkpointer.Load(); c != nil && !c.handedBack.Load() {
+		c.copySoon()
 		return nil
 	}
 	conn, err := s.db.Conn(ctx)

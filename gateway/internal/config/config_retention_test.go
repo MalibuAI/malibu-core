@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 func TestStorageRetentionValidation(t *testing.T) {
 	base := Default().Storage.Retention
@@ -22,6 +26,21 @@ func TestStorageRetentionValidation(t *testing.T) {
 		mutate(&r)
 		if err := r.validate(); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestBackgroundWALCheckpointSwitch(t *testing.T) {
+	for text, want := range map[string]bool{
+		"storage: {driver: sqlite}":                   true,
+		"storage: {background_wal_checkpoint: false}": false,
+	} {
+		cfg := Default()
+		if err := yaml.Unmarshal([]byte(text), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Storage.BackgroundWALCheckpoint; got != want {
+			t.Errorf("%s: %v, want %v", text, got, want)
 		}
 	}
 }

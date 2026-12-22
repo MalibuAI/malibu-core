@@ -4441,6 +4441,14 @@ func (s *Server) forwardWS(w http.ResponseWriter, r *http.Request, requestID str
 		if reserved {
 			s.admission.RefundRequest(provider)
 		}
+		if r.Context().Err() != nil && (errors.Is(err, providerws.ErrRelayClosed) || errors.Is(err, providerws.ErrRelayTimeout)) {
+			// The buyer left before the provider accepted the request, for
+			// example while dispatch waited for an AEAD rekey (SPEC-008
+			// §6.9.2). The provider did not disconnect and served nothing:
+			// no failover, no token estimate, and a non-2xx row so it does
+			// not count as a buyer success.
+			return wsForwardCancelled, requestLogAttempt{Status: statusClientClosedRequest, Error: "Buyer disconnected during request", SettlementOutput: settlementOutputForContent("", nil, nil, billing.TerminalStateBuyerCancel)}
+		}
 		if errors.Is(err, providerws.ErrRelayClosed) {
 			return wsForwardProviderDisconnected, requestLogAttempt{Status: http.StatusBadGateway, Error: "Selected provider disconnected; buyer should retry"}
 		}

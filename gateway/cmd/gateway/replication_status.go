@@ -321,6 +321,16 @@ func primaryReplicationMetrics(sources map[string]*replica.Source) string {
 	b.WriteString("# TYPE gateway_replication_source_incremental_passes_total counter\n")
 	b.WriteString("# HELP gateway_replication_source_incremental_duration_seconds Duration of the most recent WAL-tracked incremental hash pass on the primary.\n")
 	b.WriteString("# TYPE gateway_replication_source_incremental_duration_seconds gauge\n")
+	b.WriteString("# HELP gateway_replication_source_tracking Whether the primary knows every page changed since its last pass (1), or must hash the whole database (0).\n")
+	b.WriteString("# TYPE gateway_replication_source_tracking gauge\n")
+	b.WriteString("# HELP gateway_replication_source_tracking_lost_total Times page tracking was lost since start, by reason.\n")
+	b.WriteString("# TYPE gateway_replication_source_tracking_lost_total counter\n")
+	b.WriteString("# HELP gateway_replication_source_hash_mismatches_total Full hashes that disagreed with the tracked pages: a change was missed.\n")
+	b.WriteString("# TYPE gateway_replication_source_hash_mismatches_total counter\n")
+	b.WriteString("# HELP gateway_replication_source_snapshot_open_seconds How long the most recent pass held its read snapshot, streaming included.\n")
+	b.WriteString("# TYPE gateway_replication_source_snapshot_open_seconds gauge\n")
+	b.WriteString("# HELP gateway_replication_source_snapshot_open_max_seconds Longest time a pass held its read snapshot since start.\n")
+	b.WriteString("# TYPE gateway_replication_source_snapshot_open_max_seconds gauge\n")
 	for _, name := range names {
 		src := sources[name]
 		if src == nil {
@@ -336,6 +346,23 @@ func primaryReplicationMetrics(sources map[string]*replica.Source) string {
 		}
 		fmt.Fprintf(&b, "gateway_replication_source_incremental_passes_total{db=%q} %d\n", name, incrCount)
 		fmt.Fprintf(&b, "gateway_replication_source_incremental_duration_seconds{db=%q} %.3f\n", name, incrDur.Seconds())
+		ts := src.TrackingStats()
+		tracking := 0
+		if ts.Tracking {
+			tracking = 1
+		}
+		fmt.Fprintf(&b, "gateway_replication_source_tracking{db=%q} %d\n", name, tracking)
+		reasons := make([]string, 0, len(ts.Losses))
+		for why := range ts.Losses {
+			reasons = append(reasons, why)
+		}
+		sort.Strings(reasons)
+		for _, why := range reasons {
+			fmt.Fprintf(&b, "gateway_replication_source_tracking_lost_total{db=%q,reason=%q} %d\n", name, why, ts.Losses[why])
+		}
+		fmt.Fprintf(&b, "gateway_replication_source_hash_mismatches_total{db=%q} %d\n", name, ts.Mismatches)
+		fmt.Fprintf(&b, "gateway_replication_source_snapshot_open_seconds{db=%q} %.3f\n", name, ts.SnapshotLast.Seconds())
+		fmt.Fprintf(&b, "gateway_replication_source_snapshot_open_max_seconds{db=%q} %.3f\n", name, ts.SnapshotLongest.Seconds())
 	}
 	return b.String()
 }

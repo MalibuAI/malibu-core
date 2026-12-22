@@ -42,6 +42,8 @@ Options:
   --to-ref REF                 Target git ref/commit for schema check (must match HEAD
                                for roll/rollback)
   --drain-timeout SECONDS      Fence drain timeout, 1..300 (default: 45)
+  --skip-full-hash             Fence without the full hash before it, when that hash cannot
+                               finish (needs a primary that has this option)
   --roll-marker PATH           Optional JSON roll marker path for KPI watchdog muting
   --roll-marker-ssh HOST       Optional SSH target host where --roll-marker is written/removed
   --roll-marker-ttl SECONDS    Roll marker TTL, 60..1200 (default: 1200; capped at 1200)
@@ -129,6 +131,9 @@ former_primary_standby_env=""
 from_ref=""
 to_ref=""
 drain_timeout="45"
+# The primary hashes its databases in full before it fences (fencePrepareTimeout).
+fence_prepare_timeout="120"
+skip_full_hash=false
 roll_marker=""
 roll_marker_ssh=""
 roll_marker_ttl="1200"
@@ -154,6 +159,7 @@ while [[ $# -gt 0 ]]; do
     --former-primary-standby-env) require_value "$#" "$1"; former_primary_standby_env="$2"; shift 2 ;;
     --from-ref) require_value "$#" "$1"; from_ref="$2"; shift 2 ;;
     --to-ref) require_value "$#" "$1"; to_ref="$2"; shift 2 ;;
+    --skip-full-hash) skip_full_hash=true; shift ;;
     --drain-timeout) require_value "$#" "$1"; drain_timeout="$2"; shift 2 ;;
     --roll-marker) require_value "$#" "$1"; roll_marker="$2"; shift 2 ;;
     --roll-marker-ssh) require_value "$#" "$1"; roll_marker_ssh="$2"; shift 2 ;;
@@ -788,14 +794,18 @@ do_fence() {
   local save_gens_to="${2:-}"
   [[ -n "$target_url" ]] || die "--primary-url is required for fence"
   if [[ "$dry_run" == "true" ]]; then
-    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (drain_timeout_seconds=%s)\n' "$target_url" "$drain_timeout"
+    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (drain_timeout_seconds=%s skip_full_hash=%s)\n' "$target_url" "$drain_timeout" "$skip_full_hash"
     printf '[gateway-roll] DRY-RUN verify drained=true and journal_{pending,quarantined,malformed,torn_tails}==0\n'
     return 0
   fi
   local resp_file="$tmp_root/fence.json"
   local code
+  # Older primaries reject unknown fields, so the option is sent only when set.
+  local body="{\"drain_timeout_seconds\":$drain_timeout}"
+  [[ "$skip_full_hash" != "true" ]] || body="{\"drain_timeout_seconds\":$drain_timeout,\"skip_full_hash\":true}"
+  local fenced_before="$fenced_this_run"
   fenced_this_run=true
-  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "{\"drain_timeout_seconds\":$drain_timeout}" "$resp_file")"
+  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "$body" "$resp_file" "$((drain_timeout + 15 + fence_prepare_timeout))")"
   if [[ "$code" != "200" ]]; then
     python3 -B - "$resp_file" "$code" <<'PY' >&2 || true
 import json, sys
@@ -810,7 +820,17 @@ if isinstance(d, dict):
               "journal_pending", "journal_quarantined", "journal_malformed", "journal_torn_tails")
     summary = ", ".join(f"{k}={d.get(k)!r}" for k in fields if k in d)
     print(f"[gateway-roll] fence HTTP {code} details: {summary}", file=sys.stderr)
+    for w in d.get("warnings") or []:
+        print(f"[gateway-roll] WARNING: {w}", file=sys.stderr)
 PY
+    if [[ "$code" == "409" ]] && grep -q '"replication_fence_prepare_failed"' "$resp_file"; then
+      fenced_this_run=false
+      die "the primary could not hash its databases before fencing; it is NOT fenced and still serves. Retry, or use --skip-full-hash"
+    fi
+    if [[ "$code" == "400" ]]; then
+      fenced_this_run="$fenced_before"
+      die "the primary rejected the fence request (HTTP 400) and did not act on it. It may still be fenced from an earlier run: check /admin/replication/status. An older primary does not know --skip-full-hash"
+    fi
     die "POST /admin/replication/fence returned HTTP $code"
   fi
   python3 -B - "$resp_file" "$save_gens_to" <<'PY'
@@ -825,6 +845,8 @@ for k in counters:
     v = d.get(k)
     if type(v) is not int or v != 0:
         raise SystemExit(f"fence journal not clean: {k}={v!r} (expected int 0)")
+for w in d.get("warnings") or []:
+    print(f"[gateway-roll] WARNING: {w}", file=sys.stderr)
 if save_to:
     sources = d.get("sources")
     if not isinstance(sources, dict) or not sources:

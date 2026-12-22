@@ -141,6 +141,17 @@ func pageGeometry(ctx context.Context, q queryer) (int, int, error) {
 	return size, count, nil
 }
 
+// queryPages reads pages first to last in order. sqlite_dbpage can seek only on
+// pgno = x: with a range condition every query walks all page numbers of the
+// database, so a range is read as one lookup per page.
+func queryPages(ctx context.Context, q queryer, first, last int) (*sql.Rows, error) {
+	return q.QueryContext(ctx, `WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+		SELECT p.pgno, p.data FROM n CROSS JOIN sqlite_dbpage AS p ON p.pgno = n.i`, first, last)
+}
+
+// testHookPageHashed, when set, runs after each page of a full hash.
+var testHookPageHashed func(pgno int)
+
 // readManifest hashes every block of the database q reads. The caller holds
 // the transaction that pins the snapshot, so geometry and pages agree.
 func readManifest(ctx context.Context, q queryer, blockPages int) (Manifest, error) {
@@ -170,6 +181,12 @@ func readManifest(ctx context.Context, q queryer, blockPages int) (Manifest, err
 			return Manifest{}, fmt.Errorf("%w: page %d (want %d) has %d bytes", errBadSnapshot, pgno, want, len(data))
 		}
 		hashPage(h, pgno, data)
+		if testHookPageHashed != nil {
+			testHookPageHashed(pgno)
+		}
+		if err := ctx.Err(); err != nil {
+			return Manifest{}, fmt.Errorf("replica: read pages: %w", err)
+		}
 		if pgno%blockPages == 0 || pgno == count {
 			copy(m.Hashes[(pgno-1)/blockPages][:], h.Sum(nil))
 			h.Reset()
@@ -204,7 +221,7 @@ func manifestDigest(m Manifest) [sha256.Size]byte {
 // hashBlock computes the block hash for block index bi in the snapshot q reads.
 func hashBlock(ctx context.Context, q queryer, bi, blockPages, pageSize, pageCount int) ([sha256.Size]byte, error) {
 	first, last := blockRange(bi, blockPages, pageCount)
-	rows, err := q.QueryContext(ctx, `SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ? AND ? ORDER BY pgno`, first, last)
+	rows, err := queryPages(ctx, q, first, last)
 	if err != nil {
 		return [sha256.Size]byte{}, fmt.Errorf("replica: read block %d: %w", bi, err)
 	}

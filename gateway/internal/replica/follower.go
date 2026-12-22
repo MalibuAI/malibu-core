@@ -939,7 +939,7 @@ func applyDelta(ctx context.Context, conn *sql.Conn, prevPageCount int, h wireHe
 		if upTo > prevPageCount {
 			return fmt.Errorf("replica: growth delta omitted new page %d", max(nextPgno, prevPageCount+1))
 		}
-		rows, err := conn.QueryContext(ctx, `SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ? AND ? ORDER BY pgno`, nextPgno, upTo)
+		rows, err := queryPages(ctx, conn, nextPgno, upTo)
 		if err != nil {
 			return fmt.Errorf("replica: read untouched pages %d..%d: %w", nextPgno, upTo, err)
 		}

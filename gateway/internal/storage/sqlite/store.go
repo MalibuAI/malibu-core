@@ -155,11 +155,13 @@ func (s *Store) WriteConnWaits() (int64, time.Duration) {
 }
 
 // SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
-// pages, bounded to [100, 65536]) so replication primaries can retain a
-// longer WAL history for incremental WAL-frame page tracking.
+// pages, bounded to [100, 8192]) so replication primaries can retain a longer
+// WAL history for incremental WAL-frame page tracking. The upper bound (32 MiB
+// at 4 KiB pages) keeps a WAL generation well under the 64 MiB that tracking
+// reads at once.
 func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
-	if pages < 100 || pages > 65536 {
-		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 65536]", pages)
+	if pages < 100 || pages > 8192 {
+		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 8192]", pages)
 	}
 	_, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages))
 	return err

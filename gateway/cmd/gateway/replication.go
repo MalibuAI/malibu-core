@@ -57,8 +57,10 @@ const (
 	defaultReplicationInterval = 30 * time.Second
 	minReplicationInterval     = 5 * time.Second
 	maxReplicationInterval     = time.Hour
-	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) keeps enough WAL
-	// history for incremental WAL-frame page tracking under steady write load.
+	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) makes the WAL
+	// restart less often, so the source's page tracking has more time to read a
+	// generation before the next one overwrites it. Tracking does not depend on
+	// it: a write connection that was replaced uses SQLite's default of 1000.
 	primaryWALAutoCheckpointPages = 4000
 	// replicaPassTimeout bounds one pass (a first seed of a large database
 	// included). A pass is one write transaction: one that runs out rolls
@@ -353,6 +355,31 @@ func startSource(name, path string) (*replica.Source, error) {
 	}
 	slog.Info("replication primary: serving", "db", name, "identity", sid.String())
 	return replica.NewSource(path, sid), nil
+}
+
+// maxFullHashAgeAtFence is how recently every database must have been hashed in
+// full before a primary fences for a handoff.
+const maxFullHashAgeAtFence = 5 * time.Minute
+
+// prepareFence hashes every served database in full unless that was done
+// recently. The fenced final pass trusts the tracked pages, so a page they
+// missed must be found before the fence. With skip it hashes nothing, and warns
+// of each database that the final pass must then hash after traffic has stopped.
+func prepareFence(ctx context.Context, sources map[string]*replica.Source, skip bool) ([]string, error) {
+	var warnings []string
+	for name, src := range sources {
+		if skip {
+			if !src.TrackingStats().Tracking {
+				warnings = append(warnings, name+": changed pages are not tracked; the final pass hashes the whole database while traffic is stopped")
+			}
+			continue
+		}
+		if err := src.FullHash(ctx, maxFullHashAgeAtFence); err != nil {
+			return nil, fmt.Errorf("full hash of %s: %w", name, err)
+		}
+	}
+	sort.Strings(warnings)
+	return warnings, nil
 }
 
 // startPeerServer starts the primary's peer listener. The caller closes it;

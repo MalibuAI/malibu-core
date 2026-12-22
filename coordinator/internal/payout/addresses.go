@@ -491,11 +491,13 @@ func (s *AddressesService) ServePayoutAddress(w http.ResponseWriter, r *http.Req
 	// codex round-1 [code:1.1] CRITICAL.
 	var existingAddress sql.NullString
 	var existingPayoutAllowed sql.NullInt64
+	var existingPendingUntil, existingRotatedFrom, existingAgainst sql.NullString
 	row := conn.QueryRowContext(ctx,
-		`SELECT address, payout_allowed FROM provider_payout_addresses WHERE provider_id=? AND chain=?`,
+		`SELECT address, payout_allowed, pending_until_utc, rotated_from, registered_against_hot_wallet
+		   FROM provider_payout_addresses WHERE provider_id=? AND chain=?`,
 		providerID, req.Chain,
 	)
-	if err := row.Scan(&existingAddress, &existingPayoutAllowed); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := row.Scan(&existingAddress, &existingPayoutAllowed, &existingPendingUntil, &existingRotatedFrom, &existingAgainst); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.emitFailure(r, providerID, "internal_error", req.Address)
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -519,6 +521,42 @@ func (s *AddressesService) ServePayoutAddress(w http.ResponseWriter, r *http.Req
 			writeError(w, http.StatusConflict, "payout_not_allowed")
 			return
 		}
+		// SPEC §3.3 unchanged address: a request for the address
+		// the row already holds, on a row already stamped with the
+		// current hot wallet (exact match, as in the §4.3 step 1
+		// SELECT), is answered 200 "unchanged". The row is left
+		// as it is: pending_until_utc and rotated_from keep their
+		// stored values. Only the anti-replay nonce is committed,
+		// so the signed body cannot be submitted again. No
+		// provider_payout_address_changed event is emitted because
+		// nothing changed. (After a §6.4 hot-wallet rotation the
+		// stamp differs, so the required same-address
+		// re-registration takes the rotation path below.)
+		if strings.EqualFold(existingAddress.String, canonical) &&
+			existingAgainst.Valid && existingAgainst.String == s.Security.HotWalletAddress {
+			if err := sqliteutil.Commit(ctx, conn); err != nil {
+				s.emitFailure(r, providerID, "internal_error", req.Address)
+				writeError(w, http.StatusInternalServerError, "internal_error")
+				return
+			}
+			committed = true
+			var storedPendingUntil any
+			if existingPendingUntil.Valid {
+				storedPendingUntil = existingPendingUntil.String
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"chain":             req.Chain,
+				"pending_until_utc": storedPendingUntil,
+				"status":            "unchanged",
+			})
+			return
+		}
+		// SPEC §3.3 fallback rule: rotated_from is always the
+		// last address that COMPLETED its cooling-off. The
+		// current address takes that role only once it has
+		// matured; while it is still pending, the stored
+		// rotated_from (possibly NULL) is carried over.
+		rotatedFrom := rotatedFromForRotation(existingAddress.String, existingPendingUntil, existingRotatedFrom, now)
 		// Rotation: 200 OK + pending_until rewritten, rotated_from set.
 		// payout_allowed is PRESERVED — rotation does NOT silently
 		// re-enable a row that was already disabled. (If a future
@@ -534,7 +572,7 @@ UPDATE provider_payout_addresses
    SET address=?, payout_allowed=?, pending_until_utc=?, rotated_from=?,
        registered_at_utc=?, registered_against_hot_wallet=?
  WHERE provider_id=? AND chain=?`,
-			canonical, preservedPayoutAllowed, pendingUntilStr, existingAddress.String,
+			canonical, preservedPayoutAllowed, pendingUntilStr, rotatedFrom,
 			registeredAtUtcStr, s.Security.HotWalletAddress,
 			providerID, req.Chain,
 		); err != nil {
@@ -574,6 +612,29 @@ VALUES (?, ?, ?, 1, ?, NULL, ?, ?)`,
 		"pending_until_utc": pendingUntilStr,
 		"status":            statusName(status),
 	})
+}
+
+// rotatedFromForRotation returns the rotated_from value a rotation
+// writes (SPEC §3.3 fallback rule). The current address becomes the
+// fallback only when its own cooling-off is over (pending_until_utc
+// NULL or <= now). While it is still pending, the stored fallback is
+// kept as is, including NULL, so a row never gains a fallback that
+// has not completed a cooling-off. An unreadable pending_until_utc
+// counts as still pending.
+func rotatedFromForRotation(currentAddress string, pendingUntil, storedRotatedFrom sql.NullString, now time.Time) sql.NullString {
+	matured := !pendingUntil.Valid
+	if pendingUntil.Valid {
+		if until, err := time.Parse(time.RFC3339Nano, pendingUntil.String); err == nil {
+			matured = !until.After(now)
+		}
+	}
+	if matured {
+		return sql.NullString{String: currentAddress, Valid: true}
+	}
+	if storedRotatedFrom.Valid && storedRotatedFrom.String == "" {
+		return sql.NullString{}
+	}
+	return storedRotatedFrom
 }
 
 // pausedConn reads the registration_paused flag inside the

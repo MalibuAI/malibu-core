@@ -15,7 +15,7 @@ const (
 
 	DefaultMetaAPIBaseURL   = "https://graph.facebook.com/v21.0"
 	DefaultRedditAPIBaseURL = "https://ads-api.reddit.com/api/v2.0"
-	DefaultGoogleAPIBaseURL = "https://googleads.googleapis.com/v18"
+	DefaultGoogleAPIBaseURL = "https://datamanager.googleapis.com/v1"
 	DefaultGoogleTokenURL   = "https://oauth2.googleapis.com/token"
 
 	DefaultPollInterval = 30 * time.Second
@@ -44,16 +44,20 @@ type Config struct {
 	RedditAccessToken string
 	RedditTestMode    bool
 
-	GoogleAPIBaseURL     string
-	GoogleTokenURL       string
-	GoogleCustomerID     string
-	GoogleDeveloperToken string
-	GoogleAccessToken    string
-	GoogleRefreshToken   string
-	GoogleClientID       string
-	GoogleClientSecret   string
-	GoogleTrialActionID  string
-	GooglePaidActionID   string
+	GoogleAPIBaseURL             string
+	GoogleTokenURL               string
+	GoogleCustomerID             string
+	GoogleLoginCustomerID        string
+	GoogleQuotaProject           string
+	GoogleDeveloperToken         string // deprecated: unused by Google Data Manager API v1
+	GoogleValidateOnly           bool
+	GoogleAccessToken            string
+	GoogleRefreshToken           string
+	GoogleClientID               string
+	GoogleClientSecret           string
+	GoogleTrialActionID          string
+	GooglePaidActionID           string
+	GooglePaidAfterTrialActionID string
 }
 
 func (c Config) MetaEnabled() bool {
@@ -65,7 +69,7 @@ func (c Config) RedditEnabled() bool {
 }
 
 func (c Config) GoogleEnabled() bool {
-	if strings.TrimSpace(c.GoogleCustomerID) == "" || strings.TrimSpace(c.GoogleDeveloperToken) == "" {
+	if strings.ReplaceAll(strings.TrimSpace(c.GoogleCustomerID), "-", "") == "" {
 		return false
 	}
 	hasStatic := strings.TrimSpace(c.GoogleAccessToken) != ""
@@ -75,7 +79,9 @@ func (c Config) GoogleEnabled() bool {
 	if !hasStatic && !hasOAuth {
 		return false
 	}
-	return strings.TrimSpace(c.GoogleTrialActionID) != "" || strings.TrimSpace(c.GooglePaidActionID) != ""
+	return strings.TrimSpace(c.GoogleTrialActionID) != "" ||
+		strings.TrimSpace(c.GooglePaidActionID) != "" ||
+		strings.TrimSpace(c.GooglePaidAfterTrialActionID) != ""
 }
 
 func (c Config) EnabledProviders() []string {
@@ -94,13 +100,6 @@ func (c Config) EnabledProviders() []string {
 
 func (c Config) AnyEnabled() bool {
 	return c.MetaEnabled() || c.RedditEnabled() || c.GoogleEnabled()
-}
-
-func (c Config) GoogleActionIDForEvent(eventName string) string {
-	if eventName == EventTrialStarted {
-		return strings.TrimSpace(c.GoogleTrialActionID)
-	}
-	return strings.TrimSpace(c.GooglePaidActionID)
 }
 
 func (c Config) metaBaseURL() string {

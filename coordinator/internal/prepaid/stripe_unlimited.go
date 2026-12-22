@@ -631,18 +631,27 @@ func (s *Service) enforceUnlimitedCancel(ctx context.Context, us UnlimitedCardSt
 	if err != nil || !found || row.Status != "canceled" {
 		return err
 	}
-	if st == nil {
+	wasLive := true
+	if st != nil {
+		wasLive = stripeSubscriptionLive(st.Status)
+	} else {
 		cur, err := s.stripeClient.RetrieveSubscription(ctx, subID)
 		if err != nil {
 			return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
 		}
-		st = &cur
+		wasLive = stripeSubscriptionLive(cur.Status)
 	}
-	if !stripeSubscriptionLive(st.Status) {
+	if !wasLive {
+		if st != nil {
+			st.Status = "canceled"
+		}
 		return nil
 	}
 	if _, err := s.stripeClient.CancelSubscriptionNow(ctx, subID); err != nil {
 		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+	}
+	if st != nil {
+		st.Status = "canceled"
 	}
 	s.cfg.Logger.Info().Str("subscription_id", subID).Str("account_id", row.AccountID).Msg("unlimited stripe subscription canceled after ledger cancel")
 	return nil
@@ -1043,7 +1052,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 				}
 			}
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
-		} else if grant.Found && grant.Granted {
+		} else if grant.Found && grant.Granted && grant.Status != "canceled" && st.Status != "canceled" {
 			grantedPaid = true
 		}
 	}
@@ -1058,7 +1067,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	// and cancel enforcement have committed. On a transient outbox error,
 	// returning unlimitedFail triggers an idempotent Stripe replay (the grant
 	// lookup above still reports Found=true, Granted=true).
-	if grantedPaid {
+	if grantedPaid && st.Status != "canceled" {
 		if err := s.enqueueUnlimitedPaidConversions(ctx, inv, st, accountID, now); err != nil {
 			return unlimitedFail(err)
 		}

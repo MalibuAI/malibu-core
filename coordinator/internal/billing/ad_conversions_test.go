@@ -299,3 +299,196 @@ func TestAdCheckoutAttributionClientIP(t *testing.T) {
 		t.Fatalf("expected client_ip wiped on withdrawal, got found=%v consent=%v ip=%q err=%v", found, gotAfter.MarketingConsent, gotAfter.ClientIP, err)
 	}
 }
+
+func TestIsFirstPaidPostTrialInvoice(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	insertCharge := func(accountID string, periodStartMs, periodEndMs int64, idemKey string) int64 {
+		t.Helper()
+		res, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (
+    account_id, tier, event_type, model, price_credits, agents, funding,
+    period_start_ms, period_end_ms, idempotency_key, created_at_utc
+) VALUES (?, 'unlimited', 'renew', 'deepseek/deepseek-v4.1-flash-1214', 290000000, 1, 'stripe_subscription', ?, ?, ?, ?)`,
+			accountID, periodStartMs, periodEndMs, idemKey, now.Format(unlimTSFmt),
+		)
+		if err != nil {
+			t.Fatalf("insert charge %s: %v", idemKey, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	insertInv := func(invID, subID, accountID string, chargeID, amountCents int64, kind string) {
+		t.Helper()
+		_, err := store.db.ExecContext(ctx, `
+INSERT INTO unlimited_subscription_invoices (
+    stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id,
+    charge_id, payment_intent_id, amount_cents, invoice_kind, created_at_utc
+) VALUES (?, ?, ?, 'cus_1AbCdEf', ?, ?, ?, ?, ?)`,
+			invID, subID, accountID, chargeID, "pi_"+invID, amountCents, kind, now.Format(unlimTSFmt),
+		)
+		if err != nil {
+			t.Fatalf("insert invoice %s: %v", invID, err)
+		}
+	}
+	revokeCharge := func(chargeID int64, accountID string) {
+		t.Helper()
+		_, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_revocations (
+    charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc
+) VALUES (?, ?, 'stripe_refund', 0, 'stripe_webhook', ?, ?)`,
+			chargeID, accountID, "rev_"+invIDForCharge(chargeID), now.Format(unlimTSFmt),
+		)
+		if err != nil {
+			t.Fatalf("revoke charge %d: %v", chargeID, err)
+		}
+	}
+
+	const subReal = "sub_1AbCdEfGhIjKlMnO"
+	const invDay2 = "in_1Day2AbCdEfGhIjK"
+	const invMonth2 = "in_1Mon2AbCdEfGhIjK"
+
+	// Empty or malformed IDs return false cleanly.
+	for _, pair := range [][2]string{
+		{"", invDay2},
+		{subReal, ""},
+		{"sub_bad!", invDay2},
+		{subReal, "in_bad!"},
+	} {
+		if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, pair[0], pair[1]); err != nil || ok {
+			t.Fatalf("expected invalid pair %v false, got %v %v", pair, ok, err)
+		}
+	}
+
+	// Ungranted row (charge_id=0), trial row, seat row, legacy :seat: row, and legacy trial row are ignored.
+	cTrial := insertCharge("acct_pat", now.UnixMilli(), now.Add(24*time.Hour).UnixMilli(), "stripe:in_trial")
+	cSeat := insertCharge("acct_pat", now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), "stripe:in_seat:seat:0")
+	cLegacySeat := insertCharge("acct_pat", now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), "stripe:in_legseat:seat:0")
+	cLegacyTrial := insertCharge("acct_pat", now.UnixMilli(), now.Add(24*time.Hour).UnixMilli(), "stripe:in_legtrial")
+	insertInv("in_1TrialAbCdEfGhI", subReal, "acct_pat", cTrial, UnlimitedTrialFeeCents, "trial")
+	insertInv("in_1RejectAbCdEfGh", subReal, "acct_pat", 0, UnlimitedMonthlyCentsPerSeat, "monthly")
+	insertInv("in_1SeatAbCdEfGhIj", subReal, "acct_pat", cSeat, UnlimitedMonthlyCentsPerSeat, "seat")
+	insertInv("in_1LegSeatAbCdEfG", subReal, "acct_pat", cLegacySeat, UnlimitedMonthlyCentsPerSeat, "")
+	insertInv("in_1LegTrialAbCdEf", subReal, "acct_pat", cLegacyTrial, UnlimitedTrialFeeCents, "")
+
+	for _, id := range []string{"in_1TrialAbCdEfGhI", "in_1RejectAbCdEfGh", "in_1SeatAbCdEfGhIj", "in_1LegSeatAbCdEfG", "in_1LegTrialAbCdEf"} {
+		if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, id); err != nil || ok {
+			t.Fatalf("invoice %s must not match, got %v %v", id, ok, err)
+		}
+	}
+
+	// Out-of-order charge_id vs period_start_ms: earlier period_start_ms wins even with higher charge_id.
+	cMonth2 := insertCharge("acct_pat", now.Add(31*24*time.Hour).UnixMilli(), now.Add(61*24*time.Hour).UnixMilli(), "stripe:"+invMonth2)
+	cDay2 := insertCharge("acct_pat", now.Add(24*time.Hour).UnixMilli(), now.Add(31*24*time.Hour).UnixMilli(), "stripe:"+invDay2)
+	insertInv(invMonth2, subReal, "acct_pat", cMonth2, UnlimitedMonthlyCentsPerSeat, "monthly")
+	insertInv(invDay2, subReal, "acct_pat", cDay2, UnlimitedMonthlyCentsPerSeat, "monthly")
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, invDay2); err != nil || !ok {
+		t.Fatalf("earlier period_start_ms invoice %s must match despite higher charge_id, got %v %v", invDay2, ok, err)
+	}
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, invMonth2); err != nil || ok {
+		t.Fatalf("later period_start_ms invoice %s must not match, got %v %v", invMonth2, ok, err)
+	}
+
+	// Revoked first charge fails closed and MUST NOT promote Month-2+ as first post-trial invoice.
+	revokeCharge(cDay2, "acct_pat")
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, invDay2); err != nil || ok {
+		t.Fatalf("revoked invoice %s must not match, got %v %v", invDay2, ok, err)
+	}
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, invMonth2); err != nil || ok {
+		t.Fatalf("month-2 invoice %s must NOT be promoted after %s is revoked, got %v %v", invMonth2, invDay2, ok, err)
+	}
+
+	// Legacy empty invoice_kind with amount > trial fee qualifies on another subscription.
+	const subLegacy = "sub_1LegAbCdEfGhIjKl"
+	const invLegacy = "in_1LegPaidAbCdEfG"
+	cLeg := insertCharge("acct_leg", now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), "stripe:"+invLegacy)
+	insertInv(invLegacy, subLegacy, "acct_leg", cLeg, UnlimitedMonthlyCentsPerSeat, "")
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subLegacy, invLegacy); err != nil || !ok {
+		t.Fatalf("legacy paid invoice must match, got %v %v", ok, err)
+	}
+}
+
+func TestEnqueueAdConversionEventsSkipsCanceledAndRevoked(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	// 1. Canceled subscription is atomically skipped.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO unlimited_subscriptions (
+    account_id, stripe_subscription_id, stripe_customer_id, mode, status, agents,
+    cancel_at_period_end, current_period_end_ms, created_at_utc, updated_at_utc
+) VALUES ('acct_can', 'sub_1CanceledAbCdE', 'cus_1Can', 'trial', 'canceled', 1, 0, ?, ?, ?)`,
+		now.Add(24*time.Hour).UnixMilli(), now.Format(unlimTSFmt), now.Format(unlimTSFmt),
+	); err != nil {
+		t.Fatal(err)
+	}
+	n, err := store.EnqueueAdConversionEvents(ctx, []AdConversionEvent{{
+		EventKey: "google:paid_after_trial:sub_1CanceledAbCdE", Provider: "google",
+		EventName: "unlimited_paid", EventID: "in_1CanInv", AccountID: "acct_can",
+		StripeSubscriptionID: "sub_1CanceledAbCdE", StripeInvoiceID: "in_1CanInv",
+		AmountCents: 2900, Currency: "USD", EventTimeSec: now.Unix(), PayloadJSON: `{}`,
+	}}, now)
+	if err != nil || n != 0 {
+		t.Fatalf("expected canceled sub skipped atomically, got n=%d err=%v", n, err)
+	}
+
+	// 2. Active subscription whose invoice charge is revoked is atomically skipped.
+	res, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (
+    account_id, tier, event_type, model, price_credits, agents, funding,
+    period_start_ms, period_end_ms, idempotency_key, created_at_utc
+) VALUES ('acct_rev', 'unlimited', 'renew', 'deepseek/deepseek-v4.1-flash-1214', 290000000, 1, 'stripe_subscription', ?, ?, 'stripe:in_1RevInv', ?)`,
+		now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), now.Format(unlimTSFmt),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chargeID, _ := res.LastInsertId()
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO unlimited_subscription_invoices (
+    stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id,
+    charge_id, payment_intent_id, amount_cents, invoice_kind, created_at_utc
+) VALUES ('in_1RevInv', 'sub_1ActiveRevAbCd', 'acct_rev', 'cus_1Rev', ?, 'pi_1Rev', 2900, 'monthly', ?)`,
+		chargeID, now.Format(unlimTSFmt),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_revocations (
+    charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc
+) VALUES (?, 'acct_rev', 'stripe_refund', 0, 'stripe_webhook', 'rev_1', ?)`,
+		chargeID, now.Format(unlimTSFmt),
+	); err != nil {
+		t.Fatal(err)
+	}
+	n, err = store.EnqueueAdConversionEvents(ctx, []AdConversionEvent{{
+		EventKey: "google:paid_after_trial:sub_1ActiveRevAbCd", Provider: "google",
+		EventName: "unlimited_paid", EventID: "in_1RevInv", AccountID: "acct_rev",
+		StripeSubscriptionID: "sub_1ActiveRevAbCd", StripeInvoiceID: "in_1RevInv",
+		AmountCents: 2900, Currency: "USD", EventTimeSec: now.Unix(), PayloadJSON: `{}`,
+	}}, now)
+	if err != nil || n != 0 {
+		t.Fatalf("expected revoked invoice skipped atomically, got n=%d err=%v", n, err)
+	}
+
+	// 3. Active unrevoked subscription & invoice inserts cleanly (n == 1).
+	n, err = store.EnqueueAdConversionEvents(ctx, []AdConversionEvent{{
+		EventKey: "google:paid_after_trial:sub_1ActiveOkAbCdE", Provider: "google",
+		EventName: "unlimited_paid", EventID: "in_1OkInv", AccountID: "acct_ok",
+		StripeSubscriptionID: "sub_1ActiveOkAbCdE", StripeInvoiceID: "in_1OkInv",
+		AmountCents: 2900, Currency: "USD", EventTimeSec: now.Unix(), PayloadJSON: `{}`,
+	}}, now)
+	if err != nil || n != 1 {
+		t.Fatalf("expected active unrevoked invoice inserted, got n=%d err=%v", n, err)
+	}
+}
+
+func invIDForCharge(chargeID int64) string {
+	return time.Unix(chargeID, 0).UTC().Format("20060102150405")
+}

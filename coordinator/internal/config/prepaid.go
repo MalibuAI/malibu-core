@@ -224,7 +224,7 @@ type PrepaidConfig struct {
 }
 
 // PrepaidConversionsConfig configures optional server-side ad conversion
-// delivery (Meta CAPI, Reddit CAPI, Google Ads Offline Click Conversions).
+// delivery (Meta CAPI, Reddit CAPI, Google Data Manager API v1).
 // Every provider is disabled unless its required credentials are configured.
 type PrepaidConversionsConfig struct {
 	PollIntervalSeconds int `yaml:"poll_interval_seconds"`
@@ -243,16 +243,20 @@ type PrepaidConversionsConfig struct {
 	RedditAccessToken string `yaml:"reddit_access_token"`
 	RedditTestMode    bool   `yaml:"reddit_test_mode"`
 
-	GoogleAPIBaseURL     string `yaml:"google_api_base_url"`
-	GoogleTokenURL       string `yaml:"google_token_url"`
-	GoogleCustomerID     string `yaml:"google_customer_id"`
-	GoogleDeveloperToken string `yaml:"google_developer_token"`
-	GoogleAccessToken    string `yaml:"google_access_token"`
-	GoogleRefreshToken   string `yaml:"google_refresh_token"`
-	GoogleClientID       string `yaml:"google_client_id"`
-	GoogleClientSecret   string `yaml:"google_client_secret"`
-	GoogleTrialActionID  string `yaml:"google_trial_action_id"`
-	GooglePaidActionID   string `yaml:"google_paid_action_id"`
+	GoogleAPIBaseURL             string `yaml:"google_api_base_url"`
+	GoogleTokenURL               string `yaml:"google_token_url"`
+	GoogleCustomerID             string `yaml:"google_customer_id"`
+	GoogleLoginCustomerID        string `yaml:"google_login_customer_id"`
+	GoogleQuotaProject           string `yaml:"google_quota_project"`
+	GoogleDeveloperToken         string `yaml:"google_developer_token"` // deprecated: unused by Google Data Manager API v1
+	GoogleValidateOnly           bool   `yaml:"google_validate_only"`
+	GoogleAccessToken            string `yaml:"google_access_token"`
+	GoogleRefreshToken           string `yaml:"google_refresh_token"`
+	GoogleClientID               string `yaml:"google_client_id"`
+	GoogleClientSecret           string `yaml:"google_client_secret"`
+	GoogleTrialActionID          string `yaml:"google_trial_action_id"`
+	GooglePaidActionID           string `yaml:"google_paid_action_id"`
+	GooglePaidAfterTrialActionID string `yaml:"google_paid_after_trial_action_id"`
 }
 
 var evmAddressPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
@@ -298,7 +302,33 @@ func (c Config) validatePrepaid() error {
 	return c.validatePrepaidConversions()
 }
 
-var conversionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+var (
+	conversionIDPattern   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	googleDigitsIDPattern = regexp.MustCompile(`^[0-9]{1,32}$`)
+)
+
+func validateGoogleCustomerID(fieldName, raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil
+	}
+	digits := strings.ReplaceAll(v, "-", "")
+	if !googleDigitsIDPattern.MatchString(digits) {
+		return fmt.Errorf("%s must contain only digits and optional hyphens", fieldName)
+	}
+	return nil
+}
+
+func validateGoogleActionID(fieldName, raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil
+	}
+	if !googleDigitsIDPattern.MatchString(v) {
+		return fmt.Errorf("%s must be numeric", fieldName)
+	}
+	return nil
+}
 
 func validateConversionEndpointURL(fieldName, raw string) error {
 	v := strings.TrimSpace(raw)
@@ -359,14 +389,37 @@ func (c Config) validatePrepaidConversions() error {
 			return err
 		}
 	}
+	if raw := strings.TrimSpace(cv.GoogleAPIBaseURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+			if host == "googleads.googleapis.com" || strings.HasSuffix(host, ".googleads.googleapis.com") {
+				return fmt.Errorf("prepaid.conversions.google_api_base_url: legacy googleads.googleapis.com is unsupported; omit or use https://datamanager.googleapis.com/v1")
+			}
+		}
+	}
 	for _, pair := range []struct{ name, val string }{
 		{"prepaid.conversions.meta_pixel_id", cv.MetaPixelID},
 		{"prepaid.conversions.reddit_pixel_id", cv.RedditPixelID},
-		{"prepaid.conversions.google_customer_id", cv.GoogleCustomerID},
-		{"prepaid.conversions.google_trial_action_id", cv.GoogleTrialActionID},
-		{"prepaid.conversions.google_paid_action_id", cv.GooglePaidActionID},
+		{"prepaid.conversions.google_quota_project", cv.GoogleQuotaProject},
 	} {
 		if err := validateConversionID(pair.name, pair.val); err != nil {
+			return err
+		}
+	}
+	for _, pair := range []struct{ name, val string }{
+		{"prepaid.conversions.google_customer_id", cv.GoogleCustomerID},
+		{"prepaid.conversions.google_login_customer_id", cv.GoogleLoginCustomerID},
+	} {
+		if err := validateGoogleCustomerID(pair.name, pair.val); err != nil {
+			return err
+		}
+	}
+	for _, pair := range []struct{ name, val string }{
+		{"prepaid.conversions.google_trial_action_id", cv.GoogleTrialActionID},
+		{"prepaid.conversions.google_paid_action_id", cv.GooglePaidActionID},
+		{"prepaid.conversions.google_paid_after_trial_action_id", cv.GooglePaidAfterTrialActionID},
+	} {
+		if err := validateGoogleActionID(pair.name, pair.val); err != nil {
 			return err
 		}
 	}
@@ -379,16 +432,19 @@ func (c Config) validatePrepaidConversions() error {
 		return fmt.Errorf("prepaid.conversions: reddit_pixel_id and reddit_access_token must both be set")
 	}
 	hasGoogleAny := strings.TrimSpace(cv.GoogleCustomerID) != "" ||
-		strings.TrimSpace(cv.GoogleDeveloperToken) != "" ||
+		strings.TrimSpace(cv.GoogleLoginCustomerID) != "" ||
+		strings.TrimSpace(cv.GoogleQuotaProject) != "" ||
+		cv.GoogleValidateOnly ||
 		strings.TrimSpace(cv.GoogleAccessToken) != "" ||
 		strings.TrimSpace(cv.GoogleRefreshToken) != "" ||
 		strings.TrimSpace(cv.GoogleClientID) != "" ||
 		strings.TrimSpace(cv.GoogleClientSecret) != "" ||
 		strings.TrimSpace(cv.GoogleTrialActionID) != "" ||
-		strings.TrimSpace(cv.GooglePaidActionID) != ""
+		strings.TrimSpace(cv.GooglePaidActionID) != "" ||
+		strings.TrimSpace(cv.GooglePaidAfterTrialActionID) != ""
 	if hasGoogleAny {
-		if strings.TrimSpace(cv.GoogleCustomerID) == "" || strings.TrimSpace(cv.GoogleDeveloperToken) == "" {
-			return fmt.Errorf("prepaid.conversions: google_customer_id and google_developer_token are required when Google conversions are configured")
+		if strings.TrimSpace(cv.GoogleCustomerID) == "" {
+			return fmt.Errorf("prepaid.conversions: google_customer_id is required when Google conversions are configured")
 		}
 		hasStatic := strings.TrimSpace(cv.GoogleAccessToken) != ""
 		hasOAuth := strings.TrimSpace(cv.GoogleRefreshToken) != "" &&
@@ -397,8 +453,10 @@ func (c Config) validatePrepaidConversions() error {
 		if !hasStatic && !hasOAuth {
 			return fmt.Errorf("prepaid.conversions: Google conversions require google_access_token or all of google_refresh_token, google_client_id, google_client_secret")
 		}
-		if strings.TrimSpace(cv.GoogleTrialActionID) == "" && strings.TrimSpace(cv.GooglePaidActionID) == "" {
-			return fmt.Errorf("prepaid.conversions: at least one of google_trial_action_id or google_paid_action_id is required when Google conversions are configured")
+		if strings.TrimSpace(cv.GoogleTrialActionID) == "" &&
+			strings.TrimSpace(cv.GooglePaidActionID) == "" &&
+			strings.TrimSpace(cv.GooglePaidAfterTrialActionID) == "" {
+			return fmt.Errorf("prepaid.conversions: at least one of google_trial_action_id, google_paid_action_id, or google_paid_after_trial_action_id is required when Google conversions are configured")
 		}
 	}
 	return nil

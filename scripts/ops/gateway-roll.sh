@@ -253,6 +253,10 @@ PY
     printf '[gateway-roll] removed remote roll marker %s on %s\n' "$roll_marker" "$roll_marker_ssh"
     return 0
   fi
+  if [[ -L "$roll_marker" || ( -e "$roll_marker" && ! -f "$roll_marker" ) ]]; then
+    printf '[gateway-roll] WARNING: refusing to unlink non-regular local roll marker %s\n' "$roll_marker" >&2
+    return 1
+  fi
   rm -f -- "$roll_marker"
   marker_written=false
   printf '[gateway-roll] removed roll marker %s\n' "$roll_marker"
@@ -638,12 +642,19 @@ do_standby_promote_http() {
   local dry_flag="$2"
   local resp_file="$tmp_root/standby-promote-${dry_flag}.json"
   local code
-  # 300s gives 60s headroom over the gateway's 240s standbyPromoteTimeout.
-  code="$(curl_with_auth POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 300)"
+  # 330s gives 30s headroom over the gateway's 300s write deadline
+  # (pause 30s + sync_final 180s + commit 60s = 270s worst-case server budget).
+  if [[ "$dry_flag" == "false" ]]; then
+    promoted_live=true
+  fi
+  code="$(curl_with_auth POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 330)"
   if [[ "$code" != "200" ]]; then
-    if [[ "$dry_flag" == "false" && ( "$code" == "500" || "$code" == "000" ) ]]; then
-      promoted_live=true
-      printf '[gateway-roll] CRITICAL: live promote returned HTTP %s; standby MAY be partially or fully promoted. Inspect %s/admin/replication/status before any unfence.\n' "$code" "$target_url" >&2
+    if [[ "$dry_flag" == "false" ]]; then
+      if [[ "$code" == "400" || "$code" == "401" || "$code" == "403" || "$code" == "404" || "$code" == "405" ]]; then
+        promoted_live=false
+      elif [[ "$code" == "000" || "$code" == 5* ]]; then
+        printf '[gateway-roll] CRITICAL: live promote returned HTTP %s; standby MAY be partially or fully promoted. Inspect %s/admin/replication/status before any unfence.\n' "$code" "$target_url" >&2
+      fi
     fi
     die "POST $target_url/admin/replication/promote (dry_run=$dry_flag) returned HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)"
   fi
@@ -1007,7 +1018,7 @@ PY
 import sys, urllib.parse
 def canon(raw):
     p = urllib.parse.urlsplit(raw)
-    host = (p.hostname or "").lower()
+    host = (p.hostname or "").lower().rstrip(".")
     port = p.port
     if port is None:
         port = 443 if p.scheme == "https" else 80

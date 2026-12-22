@@ -395,13 +395,17 @@ func TestStandbyHTTPPromoteHaltsOnFirstDBCommitFailureAndRetriesCleanly(t *testi
 	if err := os.Rename(db1+replica.MarkerSuffix, db1+replica.IdentitySuffix); err != nil {
 		t.Fatal(err)
 	}
+	db1ID, known, err := replica.ReadSourceIdentity(db1)
+	if err != nil || !known {
+		t.Fatalf("ReadSourceIdentity(db1) = (%v, %v), want known identity", known, err)
+	}
 	opts := replicationOptions{Role: roleStandby, PeerURL: "https://127.0.0.1:1"}
 	dbs := map[string]string{"gateway": db1, "seller": db2}
 	ctrl := newStandbyController(opts, dbs, "op-token", newStandbyStatus([]string{"gateway", "seller"}, false, "test"))
 	ctrl.halted.Store(true)
 	ctrl.completedDBs["gateway"] = replica.PromoteResult{
 		DBPath:   db1,
-		Identity: replica.Identity{Generation: 2},
+		Identity: db1ID,
 	}
 
 	h := ctrl.handler()

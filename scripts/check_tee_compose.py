@@ -2717,7 +2717,7 @@ def check_standby(
     ):
         if req_cf not in st_cf_nc:
             errors.append(f"docker-compose.standby.yaml: caddyfile missing {req_cf!r}")
-    rp_count = len(re.findall(r"^\s*reverse_proxy\b", st_cf_nc, re.M))
+    rp_count = len(re.findall(r"(?:^|\{)\s*reverse_proxy\b", st_cf_nc, re.M))
     if rp_count != 2:
         errors.append(f"docker-compose.standby.yaml: caddyfile must contain exactly 2 reverse_proxy directives, found {rp_count}")
     for forbidden_cf in (
@@ -2736,9 +2736,9 @@ def check_standby(
             errors.append(f"docker-compose.standby.yaml: caddyfile must not contain {forbidden_cf!r}")
     if re.search(r"(?<![0-9])0*443(?![0-9])", st_cf_nc):
         errors.append("docker-compose.standby.yaml: caddyfile must not contain port 443")
-    if re.search(r"^\s*tls\b", st_cf_nc, re.M):
+    if re.search(r"(?:^|\{)\s*tls\b", st_cf_nc, re.M):
         errors.append("docker-compose.standby.yaml: caddyfile must not contain a tls directive")
-    if re.search(r"^\s*path\s+[^\n]*\*", st_cf_nc, re.M):
+    if re.search(r"(?:^|\{)\s*path\s+[^}\n]*\*", st_cf_nc, re.M):
         errors.append("docker-compose.standby.yaml: caddyfile must not use wildcard path globs")
     gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",

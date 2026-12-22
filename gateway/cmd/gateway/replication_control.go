@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	// standbyPromoteTimeout (240s) leaves 60s headroom under gateway-roll.sh's
-	// 300s curl --max-time so proxy/TLS overhead never cuts off an active commit.
-	standbyPromoteTimeout     = 4 * time.Minute
-	standbyCommitTimeout      = 2 * time.Minute
+	// Strict sequential budget: pause(30s) + sync(180s) + commit(60s) = 270s,
+	// under SetWriteDeadline (300s) and gateway-roll.sh curl --max-time (330s).
+	standbyPauseTimeout       = 30 * time.Second
+	standbyPromoteTimeout     = 3 * time.Minute
+	standbyCommitTimeout      = 1 * time.Minute
 	maxStandbyControlBodySize = 4096
 	sqliteHeaderSize          = 100
 	sqliteMagicHeader         = "SQLite format 3\x00"
@@ -178,22 +179,24 @@ type standbyController struct {
 	promoted  atomic.Bool
 	unpauseCh chan struct{}
 
-	cachedMu     sync.Mutex
-	cachedResp   *standbyPromoteResponse
-	completedDBs map[string]replica.PromoteResult
+	cachedMu       sync.Mutex
+	cachedResp     *standbyPromoteResponse
+	completedDBs   map[string]replica.PromoteResult
+	dirSyncPending map[string]bool
 }
 
 func newStandbyController(repl replicationOptions, dbs map[string]string, operatorKey string, status *standbyStatus) *standbyController {
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}
 	return &standbyController{
-		repl:         repl,
-		dbs:          dbs,
-		operatorKey:  operatorKey,
-		status:       status,
-		passSem:      sem,
-		unpauseCh:    make(chan struct{}, 1),
-		completedDBs: make(map[string]replica.PromoteResult),
+		repl:           repl,
+		dbs:            dbs,
+		operatorKey:    operatorKey,
+		status:         status,
+		passSem:        sem,
+		unpauseCh:      make(chan struct{}, 1),
+		completedDBs:   make(map[string]replica.PromoteResult),
+		dirSyncPending: make(map[string]bool),
 	}
 }
 
@@ -280,7 +283,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	}
 	// Extend write deadline per-request only after bearer authorization passes.
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(standbyPromoteTimeout + 30*time.Second))
+	_ = rc.SetWriteDeadline(time.Now().Add(standbyPauseTimeout + standbyPromoteTimeout + standbyCommitTimeout + 30*time.Second))
 
 	var req standbyPromoteRequest
 	if r.Body != nil {
@@ -342,7 +345,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	// hold exclusive access without racing an automatic background pass.
 	c.pauseReq.Store(true)
 	c.cancelActivePass()
-	waitCtx, waitCancel := context.WithTimeout(r.Context(), 30*time.Second)
+	waitCtx, waitCancel := context.WithTimeout(r.Context(), standbyPauseTimeout)
 	err := c.acquirePass(waitCtx)
 	waitCancel()
 	if err != nil {
@@ -390,17 +393,21 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	}
 
 	// Build remaining targets (skipping DBs that already completed promotion in
-	// an earlier partial attempt, after confirming their .replica-source exists).
+	// an earlier partial attempt, retrying dir fsync when pending).
 	c.cachedMu.Lock()
 	remaining := make(map[string]string, len(c.dbs))
 	alreadyDone := make(map[string]replica.PromoteResult, len(c.completedDBs))
+	pendingDirs := make(map[string]string)
 	for name, dbPath := range c.dbs {
 		if prev, ok := c.completedDBs[name]; ok {
-			if err := verifyPromotedSourcePresent(dbPath, req.MinGeneration, prev.Identity.Generation); err != nil {
+			if err := verifyPromotedSourcePresent(dbPath, req.MinGeneration, prev.Identity); err != nil {
 				c.cachedMu.Unlock()
 				writeControlError(w, http.StatusConflict, "partial_promote_state_invalid",
 					fmt.Sprintf("Previously promoted database %s failed verification: %v", name, err))
 				return
+			}
+			if c.dirSyncPending[name] {
+				pendingDirs[name] = dbPath
 			}
 			alreadyDone[name] = prev
 			continue
@@ -408,6 +415,16 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		remaining[name] = dbPath
 	}
 	c.cachedMu.Unlock()
+	for name, dbPath := range pendingDirs {
+		if err := replica.SyncDBDir(dbPath); err != nil {
+			writeControlError(w, http.StatusInternalServerError, "promote_dir_sync_failed",
+				fmt.Sprintf("Failed to fsync database directory for %s: %v", name, err))
+			return
+		}
+		c.cachedMu.Lock()
+		delete(c.dirSyncPending, name)
+		c.cachedMu.Unlock()
+	}
 
 	// Detach non-dry-run Phase 2 commit from client socket cancellation so a
 	// dropped TCP connection cannot split a multi-DB promotion mid-flight.
@@ -415,6 +432,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	if !req.DryRun {
 		commitParent = context.WithoutCancel(r.Context())
 	}
+	_ = rc.SetWriteDeadline(time.Now().Add(standbyCommitTimeout + 30*time.Second))
 	promoteCtx, promoteCancel := context.WithTimeout(commitParent, standbyCommitTimeout)
 	defer promoteCancel()
 
@@ -434,15 +452,21 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		}
 		if err != nil {
 			slog.Error("standby HTTP promote failed", "dry_run", req.DryRun, "error", err)
-			mutated := !req.DryRun && remSummary.Report != nil && (remSummary.Report.CommitStarted || len(remSummary.Report.Promoted) > 0)
+			mutated := !req.DryRun && remSummary.Report != nil && (remSummary.Report.CommitStarted || len(remSummary.Report.Promoted) > 0 || len(remSummary.Report.DirSyncPending) > 0)
 			if mutated {
-				// Record every DB that finished cleanly and halt permanently so
-				// follower can never overwrite a partially promoted database and
-				// sync_final=false retry only finishes the remaining targets.
+				// Record every DB that finished (or only needs dir fsync) and
+				// halt permanently so follower can never overwrite a partially
+				// promoted database and sync_final=false retry finishes cleanly.
 				c.cachedMu.Lock()
 				for _, name := range remSummary.Report.Promoted {
 					if res, ok := remSummary.Databases[name]; ok {
 						c.completedDBs[name] = res
+					}
+				}
+				for _, name := range remSummary.Report.DirSyncPending {
+					if res, ok := remSummary.Databases[name]; ok {
+						c.completedDBs[name] = res
+						c.dirSyncPending[name] = true
 					}
 				}
 				c.cachedMu.Unlock()
@@ -486,7 +510,14 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	writeControlJSON(w, http.StatusOK, resp)
 }
 
-func verifyPromotedSourcePresent(dbPath string, minGen, recordedGen uint64) error {
+func verifyPromotedSourcePresent(dbPath string, minGen uint64, recorded replica.Identity) error {
+	dbInfo, err := os.Lstat(dbPath)
+	if err != nil {
+		return err
+	}
+	if !dbInfo.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", dbPath)
+	}
 	srcPath := dbPath + replica.IdentitySuffix
 	fi, err := os.Lstat(srcPath)
 	if err != nil {
@@ -500,8 +531,18 @@ func verifyPromotedSourcePresent(dbPath string, minGen, recordedGen uint64) erro
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if minGen > 0 && recordedGen < minGen {
-		return fmt.Errorf("recorded generation %d < min_generation %d", recordedGen, minGen)
+	if srcID, known, err := replica.ReadSourceIdentity(dbPath); err == nil {
+		if !known {
+			return fmt.Errorf("source identity file %s has no identity", srcPath)
+		}
+		if srcID.ID != recorded.ID || srcID.Generation != recorded.Generation {
+			return fmt.Errorf("source identity mismatch: got %s, want %s", srcID.String(), recorded.String())
+		}
+	} else {
+		return fmt.Errorf("read source identity: %w", err)
+	}
+	if minGen > 0 && recorded.Generation < minGen {
+		return fmt.Errorf("recorded generation %d < min_generation %d", recorded.Generation, minGen)
 	}
 	return nil
 }
@@ -511,12 +552,13 @@ func lastNonEmptyLine(s string) string {
 	for i := len(lines) - 1; i >= 0; i-- {
 		if t := strings.TrimSpace(lines[i]); t != "" {
 			if len(t) > 512 {
-				t = t[:512]
-				for len(t) > 0 && !utf8.ValidString(t) {
-					t = t[:len(t)-1]
+				cut := 512
+				for cut > 0 && cut > 509 && !utf8.RuneStart(t[cut]) {
+					cut--
 				}
+				t = t[:cut]
 			}
-			return t
+			return strings.ToValidUTF8(t, "")
 		}
 	}
 	return ""

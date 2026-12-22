@@ -24,6 +24,11 @@ var ErrUnverified = errors.New("replica: copy is marked unverified")
 // mutate a newer schema.
 var ErrSchemaAhead = errors.New("replica: copy schema version is ahead of this binary")
 
+// ErrDirSync indicates .replica-source was written and .replica was removed,
+// but fsyncing the parent directory failed; callers should retry the directory
+// fsync without re-entering marker-based promotion.
+var ErrDirSync = errors.New("replica: fsync database dir after promote")
+
 // PromoteOptions configures Promote.
 type PromoteOptions struct {
 	// DryRun runs every safety check without modifying any file on disk.
@@ -62,10 +67,16 @@ type PromoteTarget struct {
 // untouched during PromoteBatch so operators can recover cleanly on partial
 // failure.
 type PromoteBatchReport struct {
-	Promoted      []string `json:"promoted"`
-	Failed        string   `json:"failed,omitempty"`
-	Untouched     []string `json:"untouched"`
-	CommitStarted bool     `json:"commit_started,omitempty"`
+	Promoted       []string `json:"promoted"`
+	DirSyncPending []string `json:"dir_sync_pending,omitempty"`
+	Failed         string   `json:"failed,omitempty"`
+	Untouched      []string `json:"untouched"`
+	CommitStarted  bool     `json:"commit_started,omitempty"`
+}
+
+// SyncDBDir fsyncs the parent directory of dbPath without following symlinks.
+func SyncDBDir(dbPath string) error {
+	return syncDirNoFollow(filepath.Dir(dbPath))
 }
 
 // PromoteBatch acquires exclusive copy locks for every target in sorted Name
@@ -146,6 +157,11 @@ func PromoteBatch(ctx context.Context, targets []PromoteTarget, dryRun bool) ([]
 			report.Failed = t.Name
 			for j := i + 1; j < len(sorted); j++ {
 				report.Untouched = append(report.Untouched, sorted[j].Name)
+			}
+			if errors.Is(err, ErrDirSync) {
+				results[i] = res
+				report.DirSyncPending = append(report.DirSyncPending, t.Name)
+				return results[:i+1], report, fmt.Errorf("replica: promote %s (%s): %w", t.Name, t.DBPath, err)
 			}
 			return results[:i], report, fmt.Errorf("replica: promote %s (%s): %w", t.Name, t.DBPath, err)
 		}
@@ -303,7 +319,7 @@ func promoteUnlocked(ctx context.Context, dbPath string, opts PromoteOptions) (P
 		return res, fmt.Errorf("replica: remove standby marker (source identity %s is written; re-run -promote to finish cleanup): %w", sourcePath, err)
 	}
 	if err := syncDirNoFollow(filepath.Dir(dbPath)); err != nil {
-		return res, fmt.Errorf("replica: fsync database dir: %w", err)
+		return res, fmt.Errorf("%w: %v", ErrDirSync, err)
 	}
 	return res, nil
 }
@@ -312,6 +328,16 @@ func promoteUnlocked(ctx context.Context, dbPath string, opts PromoteOptions) (P
 // without following symlinks.
 func ReadCopyIdentity(dbPath string) (Identity, bool, error) {
 	raw, err := openAndReadRegular(dbPath+MarkerSuffix, maxMarkerFileBytes, 0)
+	if err != nil {
+		return Identity{}, false, err
+	}
+	return parseIdentity(raw)
+}
+
+// ReadSourceIdentity reads the primary identity recorded in
+// dbPath+".replica-source" without following symlinks.
+func ReadSourceIdentity(dbPath string) (Identity, bool, error) {
+	raw, err := openAndReadRegular(dbPath+IdentitySuffix, maxMarkerFileBytes, 0o600)
 	if err != nil {
 		return Identity{}, false, err
 	}

@@ -3,6 +3,7 @@ package explorer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"sort"
@@ -213,7 +214,15 @@ type planUsageRawRange struct {
 	Sign    int    `json:"g"`
 }
 
-func appendPlanUsageWindow(daily, hourly *[]planUsageRange, raw *[]planUsageRawRange, sub int, account string, credit int, start, end time.Time, clampedToNow bool) {
+// appendPlanUsageWindow partitions [start, end) into whole-day rollup,
+// whole-hour rollup, and partial boundary-hour raw ranges. Any boundary hour
+// strictly before retainedFloor (when non-zero) falls back to a positive raw
+// range so pruned hourly rows never produce missing usage or negative totals.
+func appendPlanUsageWindow(daily, hourly *[]planUsageRange, raw *[]planUsageRawRange, sub int, account string, credit int, start, end time.Time, clampedToNow bool, retainedFloor ...time.Time) {
+	var minRetained time.Time
+	if len(retainedFloor) > 0 {
+		minRetained = retainedFloor[0].UTC()
+	}
 	lo := start.UTC().Truncate(time.Second)
 	hi := end.UTC().Truncate(time.Second)
 	if !hi.After(lo) {
@@ -228,6 +237,24 @@ func appendPlanUsageWindow(daily, hourly *[]planUsageRange, raw *[]planUsageRawR
 	addTail := func(tLo, tHi time.Time, rightClamped bool) {
 		if !tHi.After(tLo) {
 			return
+		}
+		if !minRetained.IsZero() {
+			if !tHi.After(minRetained) {
+				*raw = append(*raw, planUsageRawRange{
+					Sub: sub, Account: account, Credit: credit,
+					Lo: tLo.Format(plansUsageSecondLayout), Hi: tHi.Format(plansUsageSecondLayout),
+					Sign: 1,
+				})
+				return
+			}
+			if tLo.Before(minRetained) {
+				*raw = append(*raw, planUsageRawRange{
+					Sub: sub, Account: account, Credit: credit,
+					Lo: tLo.Format(plansUsageSecondLayout), Hi: minRetained.Format(plansUsageSecondLayout),
+					Sign: 1,
+				})
+				tLo = minRetained
+			}
 		}
 		loFloor := hourStart(tLo)
 		hiFloor := hourStart(tHi)
@@ -319,11 +346,32 @@ type planPurchase struct {
 
 // PlansUsage returns the plan usage export.
 func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[string]any, error) {
+	if db, ok := q.(*sql.DB); ok {
+		// Pin readiness check, hourly retention floor, and usage reads to one
+		// WAL snapshot so a concurrent force_rebuild reset cannot return 200 OK
+		// over empty or partially backfilled rollups.
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		q = tx
+	}
 	if err := checkRoutedChargeRollupReady(ctx, q); err != nil {
 		return nil, err
 	}
 	now = now.UTC()
 	since := now.Add(-plansUsageWindowDays * 24 * time.Hour)
+	var minHour string
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT MIN(hour_utc) FROM routed_charge_hourly_rollup), '')`).Scan(&minHour); err != nil {
+		return nil, err
+	}
+	retainedFloor := now.Truncate(time.Hour).Add(2 * time.Hour)
+	if len(minHour) >= 13 {
+		if parsed, err := time.Parse("2006-01-02T15", minHour[:13]); err == nil {
+			retainedFloor = parsed.UTC()
+		}
+	}
 
 	purchases, err := unlimitedPurchases(ctx, q, since)
 	if err != nil {
@@ -375,7 +423,7 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 		if p.plan != "unlimited" {
 			credit = 1
 		}
-		appendPlanUsageWindow(&dailyRanges, &hourlyRanges, &rawRanges, sub, p.account, credit, p.start, end, clampedToNow)
+		appendPlanUsageWindow(&dailyRanges, &hourlyRanges, &rawRanges, sub, p.account, credit, p.start, end, clampedToNow, retainedFloor)
 	}
 
 	usage := []map[string]any{}
@@ -401,7 +449,7 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 		for _, r := range hourlyRanges {
 			expandDay(r.Lo, r.Hi)
 		}
-		// Add one-day upper slack so any partial hour on maxDay is covered.
+		// maxDay + "T24" sorts after all RFC3339Nano timestamps on maxDay (through 23:59:59.999...Z).
 		pendingHi := ""
 		if maxDay != "" {
 			pendingHi = maxDay + "T24"

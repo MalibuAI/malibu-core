@@ -1359,17 +1359,20 @@ Usage (`usage`):
   Starter–Max purchases include only `unlimited_applied = 0` rows.
 - `gross_credits` sums `prepaid`-funded rows only, before promo; `allowance`
   rows add requests and tokens but no credits.
-- All windows MUST be read in one SQL read snapshot, combining whole UTC days
-  from `routed_charge_daily_rollup` (`idx_rcdr_account_day`), whole UTC hours on
-  boundary days from `routed_charge_hourly_rollup` (`idx_rchr_account_hour`),
-  any undrained `routed_charge_promo_pending` deltas, and at most partial
+- All windows and the readiness check MUST be read in one SQL read snapshot,
+  combining whole UTC days from `routed_charge_daily_rollup`
+  (`idx_rcdr_account_day`), whole UTC hours on boundary days from
+  `routed_charge_hourly_rollup` (`idx_rchr_account_hour`, retained 210 days,
+  with raw `Sign: +1` fallback for any boundary hour older than retained hourly
+  rows), any undrained `routed_charge_promo_pending` deltas, and at most partial
   boundary hours from `routed_billing_charges` via
   `idx_routed_charges_account_charged_at` (built out-of-band via
-  `coordinator migrate-indexes`).
+  `coordinator migrate-indexes`, reported by `migrate-indexes --check`).
 - While `routed_charge_rollup_meta.backfill_complete != 1` or
   `force_rebuild != 0`, both §5.15 and §5.16 MUST fail closed with HTTP `503`
   (`rollup_not_ready`, `Retry-After: 5`, `retryable: true`) rather than serving
-  incomplete or stale aggregates.
+  incomplete or stale aggregates (checked inside the same read snapshot as the
+  rollup reads).
 Response schema:
 ```json
 {

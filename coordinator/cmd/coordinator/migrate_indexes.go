@@ -78,6 +78,27 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "MigrationState: %v\n", err)
 			return 1
 		}
+		rcrKeys, err := billing.RoutedChargeRollupIndexStates(ctx, store.DB())
+		if err != nil {
+			fmt.Fprintf(stderr, "RoutedChargeRollupIndexStates: %v\n", err)
+			return 1
+		}
+		for _, rk := range rcrKeys {
+			status.Keys = append(status.Keys, requestlog.MigrationKeyState{
+				Key:            rk.Key,
+				ColumnNames:    rk.ColumnNames,
+				ColumnsPresent: rk.ColumnsPresent,
+				IndexName:      rk.IndexName,
+				IndexPresent:   rk.IndexPresent,
+				State:          rk.State,
+			})
+			switch {
+			case rk.State == "legacy":
+				status.Aggregate = "legacy"
+			case rk.State == "unindexed" && status.Aggregate != "legacy":
+				status.Aggregate = "unindexed"
+			}
+		}
 		switch *format {
 		case "json":
 			enc := json.NewEncoder(stdout)

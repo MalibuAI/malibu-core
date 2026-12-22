@@ -3,6 +3,7 @@ package explorer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"regexp"
@@ -160,6 +161,16 @@ func checkRoutedChargeRollupReady(ctx context.Context, q ReadDB) error {
 // idx_media_charges_charged_at, and plan_fee_charges uses its per-account
 // indexes; every query is bounded by explorer.query_timeout_ms.
 func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any, error) {
+	if db, ok := q.(*sql.DB); ok {
+		// Pin readiness check and rollup reads to one WAL snapshot so a
+		// concurrent force_rebuild reset cannot return 200 OK over empty data.
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		q = tx
+	}
 	if err := checkRoutedChargeRollupReady(ctx, q); err != nil {
 		return nil, err
 	}

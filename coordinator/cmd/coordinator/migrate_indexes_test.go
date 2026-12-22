@@ -243,6 +243,35 @@ func TestMigrateIndexesBuildsRoutedChargeRollupIndexes(t *testing.T) {
 		t.Fatalf("write config: %v", err)
 	}
 	var stdout, stderr bytes.Buffer
+	if rc := runMigrateIndexesIO([]string{"--config", configPath, "--check", "--format", "json"}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("check before rc=%d stderr=%s", rc, stderr.String())
+	}
+	var before struct {
+		MigrationState string `json:"migration_state"`
+		Keys           []struct {
+			Key          string `json:"key"`
+			IndexPresent bool   `json:"index_present"`
+			State        string `json:"state"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &before); err != nil {
+		t.Fatalf("decode before json: %v\nstdout=%s", err, stdout.String())
+	}
+	if before.MigrationState != "unindexed" {
+		t.Fatalf("before migration_state=%q want unindexed: %s", before.MigrationState, stdout.String())
+	}
+	found := map[string]string{}
+	for _, k := range before.Keys {
+		found[k.Key] = k.State
+	}
+	for _, key := range []string{"routed_charges_account_charged_at", "media_charges_charged_at"} {
+		if found[key] != "unindexed" {
+			t.Fatalf("before key %s=%q want unindexed (%+v)", key, found[key], found)
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
 	if rc := runMigrateIndexesIO([]string{"--config", configPath}, &stdout, &stderr); rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 	}
@@ -255,6 +284,34 @@ func TestMigrateIndexesBuildsRoutedChargeRollupIndexes(t *testing.T) {
 		var n int
 		if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("expected index %s present (n=%d err=%v)", idx, n, err)
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if rc := runMigrateIndexesIO([]string{"--config", configPath, "--check", "--format", "json"}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("check after rc=%d stderr=%s", rc, stderr.String())
+	}
+	var after struct {
+		MigrationState string `json:"migration_state"`
+		Keys           []struct {
+			Key   string `json:"key"`
+			State string `json:"state"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &after); err != nil {
+		t.Fatalf("decode after json: %v\nstdout=%s", err, stdout.String())
+	}
+	if after.MigrationState != "indexed" {
+		t.Fatalf("after migration_state=%q want indexed: %s", after.MigrationState, stdout.String())
+	}
+	found = map[string]string{}
+	for _, k := range after.Keys {
+		found[k.Key] = k.State
+	}
+	for _, key := range []string{"routed_charges_account_charged_at", "media_charges_charged_at"} {
+		if found[key] != "indexed" {
+			t.Fatalf("after key %s=%q want indexed (%+v)", key, found[key], found)
 		}
 	}
 }

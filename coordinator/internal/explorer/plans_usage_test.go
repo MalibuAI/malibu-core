@@ -589,6 +589,68 @@ func TestAppendPlanUsageWindowLeapDayAndYearRollover(t *testing.T) {
 	}
 }
 
+func TestPlansUsageOldCreditPlanStartAfterHourlyPrune(t *testing.T) {
+	_, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Hour).Add(15 * time.Minute)
+	// Credit plan starting 179 days ago at :10 whose current expiry runs 60 days
+	// (so end_utc is inside the 120d window and start triggers minute < 30
+	// negative-prefix branch unless retainedFloor falls back to raw Sign: +1).
+	subStart := now.Add(-179 * 24 * time.Hour).Truncate(time.Hour).Add(10 * time.Minute)
+	subEnd := subStart.Add(60 * 24 * time.Hour)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	exec(`INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc) VALUES
+		('acct_179', 'subscribe', 'builder', 19000000, 19000000, ?)`,
+		subStart.Format(time.RFC3339Nano))
+	exec(`INSERT INTO plan_subscriptions (account_id, tier, price_credits, wholesale_tier, daily_bonus_tokens, started_at_utc, expires_at_utc, auto_renew, status, updated_at_utc) VALUES
+		('acct_179', 'builder', 19000000, 't1', 0, ?, ?, 1, 'active', ?)`,
+		subStart.Format(time.RFC3339Nano), subEnd.Format(time.RFC3339Nano), subStart.Format(time.RFC3339Nano))
+
+	ch := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES (?, ?, 'acct_179', 'm', 'm/a', 'prepaid', ?, 100, 20, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?, 0)`
+	points := []struct {
+		id    string
+		at    time.Time
+		gross int64
+	}{
+		{"before", subStart.Add(-5 * time.Minute), 111},
+		{"in_start_hr", subStart.Add(15 * time.Minute), 200},
+		{"later_start_day", subStart.Add(5 * time.Hour), 300},
+		{"recent", now.Add(-150 * 24 * time.Hour), 400},
+	}
+	for _, pt := range points {
+		exec(ch, "h_"+pt.id, "r_"+pt.id, pt.at.Format("2006-01-02"), pt.gross, pt.gross, pt.at.Format(time.RFC3339Nano))
+	}
+	// Simulate aggressive pruning leaving only hourly rows from -150d onward.
+	cutoff := now.Add(-150 * 24 * time.Hour).Format("2006-01-02T15")
+	exec(`DELETE FROM routed_charge_hourly_rollup WHERE hour_utc < ?`, cutoff)
+
+	got, err := (Store{}).PlansUsage(ctx, db, now)
+	if err != nil {
+		t.Fatalf("PlansUsage: %v", err)
+	}
+	var reqs, gross, net int64
+	for _, row := range got["usage"].([]map[string]any) {
+		reqs += row["requests"].(int64)
+		gross += row["gross_credits"].(int64)
+		net += row["net_cash_credits"].(int64)
+	}
+	if reqs != 3 || gross != 900 || net != 900 {
+		t.Fatalf("old pruned credit plan usage=%+v (reqs=%d gross=%d net=%d) want 3/900/900", got["usage"], reqs, gross, net)
+	}
+	// Also verify RoutedChargeHourlyRetentionDays covers 120d + 60d + 1d lookback.
+	if billing.RoutedChargeHourlyRetentionDays <= plansUsageWindowDays+60+1 {
+		t.Fatalf("RoutedChargeHourlyRetentionDays=%d too small for PlansUsage lookback", billing.RoutedChargeHourlyRetentionDays)
+	}
+}
+
 // The replay must agree with billing's own SubscribePlan: drive a subscribe,
 // an early renew and an upgrade through it and compare.
 func TestPlansUsageReplayMatchesSubscribePlan(t *testing.T) {

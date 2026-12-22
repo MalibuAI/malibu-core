@@ -819,6 +819,8 @@ if isinstance(d, dict):
               "journal_pending", "journal_quarantined", "journal_malformed", "journal_torn_tails")
     summary = ", ".join(f"{k}={d.get(k)!r}" for k in fields if k in d)
     print(f"[gateway-roll] fence HTTP {code} details: {summary}", file=sys.stderr)
+    for w in d.get("warnings") or []:
+        print(f"[gateway-roll] WARNING: {w}", file=sys.stderr)
 PY
     if [[ "$code" == "409" ]] && grep -q '"replication_fence_prepare_failed"' "$resp_file"; then
       fenced_this_run=false
@@ -826,7 +828,7 @@ PY
     fi
     if [[ "$code" == "400" ]]; then
       fenced_this_run=false
-      die "the primary rejected the fence request (HTTP 400); it is unchanged. An older primary does not know --skip-full-hash"
+      die "the primary rejected the fence request (HTTP 400) and did not act on it. It may still be fenced from an earlier run: check /admin/replication/status. An older primary does not know --skip-full-hash"
     fi
     die "POST /admin/replication/fence returned HTTP $code"
   fi

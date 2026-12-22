@@ -149,11 +149,11 @@ func queryPages(ctx context.Context, q queryer, first, last int) (*sql.Rows, err
 		SELECT p.pgno, p.data FROM n CROSS JOIN sqlite_dbpage AS p ON p.pgno = n.i`, first, last)
 }
 
-// readManifest hashes every block of the database q reads. The caller holds
-// the transaction that pins the snapshot, so geometry and pages agree.
 // testHookPageHashed, when set, runs after each page of a full hash.
 var testHookPageHashed func(pgno int)
 
+// readManifest hashes every block of the database q reads. The caller holds
+// the transaction that pins the snapshot, so geometry and pages agree.
 func readManifest(ctx context.Context, q queryer, blockPages int) (Manifest, error) {
 	size, count, err := pageGeometry(ctx, q)
 	if err != nil {
@@ -183,6 +183,9 @@ func readManifest(ctx context.Context, q queryer, blockPages int) (Manifest, err
 		hashPage(h, pgno, data)
 		if testHookPageHashed != nil {
 			testHookPageHashed(pgno)
+		}
+		if err := ctx.Err(); err != nil {
+			return Manifest{}, fmt.Errorf("replica: read pages: %w", err)
 		}
 		if pgno%blockPages == 0 || pgno == count {
 			copy(m.Hashes[(pgno-1)/blockPages][:], h.Sum(nil))

@@ -242,9 +242,9 @@ func (s *Server) fenceEpoch() uint64 {
 	return ep
 }
 
-func (s *Server) writeFenceConflict(w http.ResponseWriter, code string, pending, quarantined, malformed, tornTails int64) {
+func (s *Server) writeFenceConflict(w http.ResponseWriter, code string, warnings []string, pending, quarantined, malformed, tornTails int64) {
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusConflict, map[string]any{
+	resp := map[string]any{
 		"ok":                           false,
 		"error":                        code,
 		"fenced":                       s.ReplicationFenced(),
@@ -256,7 +256,11 @@ func (s *Server) writeFenceConflict(w http.ResponseWriter, code string, pending,
 		"journal_malformed":            malformed,
 		"journal_torn_tails":           tornTails,
 		"sources":                      s.replicationGenerations(),
-	})
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusConflict, resp)
 }
 
 func (s *Server) handleAdminReplicationStatus(w http.ResponseWriter, r *http.Request) {
@@ -428,7 +432,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 				return
 			}
 			pending, q, m, tt, _ := s.JournalStatus()
-			s.writeFenceConflict(w, "drain_timeout", pending, q, m, tt)
+			s.writeFenceConflict(w, "drain_timeout", warnings, pending, q, m, tt)
 			return
 		case <-time.After(fenceDrainPollInterval):
 		}
@@ -442,7 +446,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		pending, q, m, tt, _ := s.JournalStatus()
-		s.writeFenceConflict(w, "drain_timeout", pending, q, m, tt)
+		s.writeFenceConflict(w, "drain_timeout", warnings, pending, q, m, tt)
 		return
 	}
 	if err := s.FlushSellerRouting(drainCtx); err != nil {
@@ -451,7 +455,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		pending, q, m, tt, _ := s.JournalStatus()
-		s.writeFenceConflict(w, "drain_timeout", pending, q, m, tt)
+		s.writeFenceConflict(w, "drain_timeout", warnings, pending, q, m, tt)
 		return
 	}
 
@@ -471,15 +475,15 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		}
 		if err != nil {
 			slog.Warn("replication fence journal scan failed", "error", err)
-			s.writeFenceConflict(w, "journal_scan_failed", -1, 0, 0, 0)
+			s.writeFenceConflict(w, "journal_scan_failed", warnings, -1, 0, 0, 0)
 			return
 		}
 		if malformed > 0 || tornTails > 0 {
-			s.writeFenceConflict(w, "journal_corrupt", unsealed, quarantined, malformed, tornTails)
+			s.writeFenceConflict(w, "journal_corrupt", warnings, unsealed, quarantined, malformed, tornTails)
 			return
 		}
 		if quarantined > 0 {
-			s.writeFenceConflict(w, "journal_quarantined", unsealed, quarantined, malformed, tornTails)
+			s.writeFenceConflict(w, "journal_quarantined", warnings, unsealed, quarantined, malformed, tornTails)
 			return
 		}
 		if unsealed == 0 {
@@ -499,15 +503,15 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		}
 		if err != nil {
 			slog.Warn("replication fence journal scan failed", "error", err)
-			s.writeFenceConflict(w, "journal_scan_failed", -1, 0, 0, 0)
+			s.writeFenceConflict(w, "journal_scan_failed", warnings, -1, 0, 0, 0)
 			return
 		}
 		if malformed > 0 || tornTails > 0 {
-			s.writeFenceConflict(w, "journal_corrupt", unsealed, quarantined, malformed, tornTails)
+			s.writeFenceConflict(w, "journal_corrupt", warnings, unsealed, quarantined, malformed, tornTails)
 			return
 		}
 		if quarantined > 0 {
-			s.writeFenceConflict(w, "journal_quarantined", unsealed, quarantined, malformed, tornTails)
+			s.writeFenceConflict(w, "journal_quarantined", warnings, unsealed, quarantined, malformed, tornTails)
 			return
 		}
 		if unsealed == 0 {
@@ -519,7 +523,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 				writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_aborted", "Replication fence was superseded or cleared while draining")
 				return
 			}
-			s.writeFenceConflict(w, "journal_drain_timeout", unsealed, quarantined, malformed, tornTails)
+			s.writeFenceConflict(w, "journal_drain_timeout", warnings, unsealed, quarantined, malformed, tornTails)
 			return
 		case <-time.After(fenceJournalRetryInterval):
 		}
@@ -537,7 +541,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 	if s.InFlightBuyerRequests() > 0 || s.BackgroundWritersInFlight() > 0 {
 		s.replicationFence.mu.Unlock()
 		pending, q, m, tt, _ := s.JournalStatus()
-		s.writeFenceConflict(w, "drain_timeout", pending, q, m, tt)
+		s.writeFenceConflict(w, "drain_timeout", warnings, pending, q, m, tt)
 		return
 	}
 	s.replicationFence.drained.Store(true)

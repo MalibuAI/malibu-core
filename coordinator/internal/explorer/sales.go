@@ -5,8 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -207,13 +210,23 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		         + MAX(COALESCE(plt.media_prepaid_gross_credits - plt.media_promo_credits, 0), 0)
 		         -- Balance-funded Unlimited fees less any of those fees restored to PAYG.
 		         -- stripe_subscription fees are entitlement only and are not spend.
-		         + MAX(COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id AND funding = 'balance'), 0)
-		             - COALESCE((SELECT SUM(r.restore_credits) FROM plan_fee_revocations r
-		                          JOIN plan_fee_charges c ON c.id = r.charge_id
-		                         WHERE r.account_id = pb.account_id AND c.funding = 'balance'), 0), 0)
+		         + MAX(COALESCE(pfc.fee_credits, 0) - COALESCE(pfr.restore_credits, 0), 0)
 		       ), 0) AS spent_credits
 		FROM prepaid_balances pb
 		LEFT JOIN prepaid_ledger_totals plt ON plt.account_id = pb.account_id
+		LEFT JOIN (
+			SELECT account_id, SUM(price_credits) AS fee_credits
+			FROM plan_fee_charges
+			WHERE funding = 'balance'
+			GROUP BY account_id
+		) pfc ON pfc.account_id = pb.account_id
+		LEFT JOIN (
+			SELECT r.account_id, SUM(r.restore_credits) AS restore_credits
+			FROM plan_fee_revocations r
+			JOIN plan_fee_charges c ON c.id = r.charge_id
+			WHERE c.funding = 'balance'
+			GROUP BY r.account_id
+		) pfr ON pfr.account_id = pb.account_id
 		WHERE 1 = 1`+exPB, exArgs...)
 	if err != nil {
 		return nil, err
@@ -293,125 +306,134 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	var spendArgs []any
-	spendArgs = append(spendArgs, salesHoldsRowWindow, sinceHour)
-	spendArgs = append(spendArgs, exArgs...)
-	spendArgs = append(spendArgs, sinceHour)
-	spendArgs = append(spendArgs, exArgs...)
-	spendArgs = append(spendArgs, sinceHour)
-	spendArgs = append(spendArgs, exArgs...)
-	spendArgs = append(spendArgs, sinceHour)
-	spendArgs = append(spendArgs, exArgs...)
-	// The three sources are disjoint billing paths: prepaid_holds is the fleet
-	// path; routed reads the trigger-maintained hourly rollup (plus any
+	// Single-pass row-bounded scan of prepaid_holds covering both hourly and daily windows.
+	// SQLite applies `rowid > MAX(rowid) - salesHoldsRowWindow` across the table before
+	// date filtering, so scanning once with min(sinceDay, sinceHour[:10]) returns the
+	// union of the two previous row-bounded scans. Since sinceHour is always 13-char UTC
+	// "2006-01-02T15" (line 185), for standard >=13-char timestamps
+	// substr(created_at_utc, 1, 13) >= sinceHour matches created_at_utc >= sinceHour.
+	// Both spend_truncated and daily_spend_truncated below are unchanged and compare the
+	// single salesHoldsRowWindow boundary row independently against sinceHour and sinceDay.
+	minHoldsSince := sinceDay
+	if len(sinceHour) >= 10 && sinceHour[:10] < minHoldsSince {
+		minHoldsSince = sinceHour[:10]
+	}
+	holdsArgs := append([]any{salesHoldsRowWindow, minHoldsSince}, exArgs...)
+	holdRows, err := queryMaps(ctx, q, `
+		SELECT substr(created_at_utc, 1, 13) AS hour, model, account_id,
+		       COUNT(*) AS reqs, SUM(charged_credits) AS credits
+		FROM prepaid_holds
+		WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
+		  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
+		GROUP BY 1, 2, 3`, holdsArgs...)
+	if err != nil {
+		return nil, err
+	}
+
+	var hourlyArgs []any
+	hourlyArgs = append(hourlyArgs, sinceHour)
+	hourlyArgs = append(hourlyArgs, exArgs...)
+	hourlyArgs = append(hourlyArgs, sinceHour)
+	hourlyArgs = append(hourlyArgs, exArgs...)
+	hourlyArgs = append(hourlyArgs, sinceHour)
+	hourlyArgs = append(hourlyArgs, exArgs...)
+	// The three sources are disjoint billing paths: prepaid_holds (loaded above)
+	// is the fleet path; routed reads the trigger-maintained hourly rollup (plus any
 	// undrained routed_charge_promo_pending deltas from raw SQL inserts or
 	// rollback windows) without scanning routed_billing_charges; media uses
 	// idx_media_charges_charged_at and skips promo probes when gross_credits = 0.
 	// Per-account grouping on routed before HAVING SUM(net_credits) > 0 keeps
-	// requests, credits, and COUNT(DISTINCT account_id) exact.
-	spend, err := queryMaps(ctx, q, `
-		SELECT hour, model, SUM(reqs) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+	// requests, credits, and COUNT(DISTINCT account_id) exact across all paths.
+	// Result size is bounded by salesMaxSpendHours (168h) and explorer.query_timeout_ms (3s).
+	hourlyRoutedMedia, err := queryMaps(ctx, q, `
+		SELECT hour_utc AS hour, model, account_id,
+		       SUM(net_pos) AS reqs,
+		       MAX(SUM(net_credits), 0) AS credits
 		FROM (
-			SELECT substr(created_at_utc, 1, 13) AS hour, model, account_id, 1 AS reqs, charged_credits AS credits
-			FROM prepaid_holds
-			WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
-			  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
+			SELECT hour_utc, model, account_id,
+			       prepaid_gross_positive_requests - prepaid_fully_promo_requests AS net_pos,
+			       prepaid_gross_credits - prepaid_promo_credits AS net_credits
+			FROM routed_charge_hourly_rollup
+			WHERE hour_utc >= ? AND funding = 'prepaid'
+			  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)`+ex+`
 			UNION ALL
-			SELECT hour_utc AS hour, model, account_id,
-			       SUM(net_pos) AS reqs,
-			       MAX(SUM(net_credits), 0) AS credits
-			FROM (
-				SELECT hour_utc, model, account_id,
-				       prepaid_gross_positive_requests - prepaid_fully_promo_requests AS net_pos,
-				       prepaid_gross_credits - prepaid_promo_credits AS net_credits
-				FROM routed_charge_hourly_rollup
-				WHERE hour_utc >= ? AND funding = 'prepaid'
-				  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)`+ex+`
-				UNION ALL
-				SELECT substr(r.charged_at, 1, 13) AS hour_utc,
-				       COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
-				       r.account_id,
-				       -pd.delta_full AS net_pos,
-				       -pd.delta_promo AS net_credits
-				FROM routed_charge_promo_pending pd
-				CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
-				CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
-				WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 13) >= ?`+exR+`
-			)
-			GROUP BY 1, 2, 3
-			HAVING SUM(net_credits) > 0
-			UNION ALL
-			SELECT substr(m.charged_at, 1, 13) AS hour,
-			       m.model AS model,
-			       m.account_id,
-			       1 AS reqs,
-			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits
-			FROM media_billing_charges m
-			LEFT JOIN promo_credit_charges p
-			  ON m.gross_credits > 0 AND p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
-			WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
-			  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+			SELECT substr(r.charged_at, 1, 13) AS hour_utc,
+			       COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
+			       r.account_id,
+			       -pd.delta_full AS net_pos,
+			       -pd.delta_promo AS net_credits
+			FROM routed_charge_promo_pending pd
+			CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
+			CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+			WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 13) >= ?`+exR+`
 		)
-		GROUP BY 1, 2 ORDER BY 1, 2`, spendArgs...)
+		GROUP BY 1, 2, 3
+		HAVING SUM(net_credits) > 0
+		UNION ALL
+		SELECT substr(m.charged_at, 1, 13) AS hour,
+		       m.model AS model,
+		       m.account_id,
+		       1 AS reqs,
+		       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits
+		FROM media_billing_charges m
+		LEFT JOIN promo_credit_charges p
+		  ON m.gross_credits > 0 AND p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+		WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
+		  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0`, hourlyArgs...)
 	if err != nil {
 		return nil, err
 	}
+
 	// Bounded daily spend (net of promo credits) over the days window using the
-	// same three disjoint billing paths as hourly_spend: prepaid_holds is
-	// rowid-bounded (truncation reported via daily_spend_truncated), routed
-	// reads routed_charge_daily_rollup (plus any undrained promo pending
-	// deltas), and media uses idx_media_charges_charged_at.
+	// same three disjoint billing paths as hourly_spend: prepaid_holds is reused
+	// from the single-pass scan above (truncation reported via
+	// daily_spend_truncated), routed reads routed_charge_daily_rollup (plus any
+	// undrained promo pending deltas), and media uses idx_media_charges_charged_at.
 	var dailySpendArgs []any
-	dailySpendArgs = append(dailySpendArgs, salesHoldsRowWindow, sinceDay)
-	dailySpendArgs = append(dailySpendArgs, exArgs...)
 	dailySpendArgs = append(dailySpendArgs, sinceDay)
 	dailySpendArgs = append(dailySpendArgs, exArgs...)
 	dailySpendArgs = append(dailySpendArgs, sinceDay)
 	dailySpendArgs = append(dailySpendArgs, exArgs...)
 	dailySpendArgs = append(dailySpendArgs, sinceDay)
 	dailySpendArgs = append(dailySpendArgs, exArgs...)
-	dailySpend, err := queryMaps(ctx, q, `
-		SELECT day, SUM(reqs) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+	dailyRoutedMedia, err := queryMaps(ctx, q, `
+		SELECT day_utc AS day, account_id,
+		       SUM(net_pos) AS reqs,
+		       MAX(SUM(net_credits), 0) AS credits
 		FROM (
-			SELECT substr(created_at_utc, 1, 10) AS day, account_id, 1 AS reqs, charged_credits AS credits
-			FROM prepaid_holds
-			WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
-			  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
+			SELECT day_utc, account_id,
+			       prepaid_gross_positive_requests - prepaid_fully_promo_requests AS net_pos,
+			       prepaid_gross_credits - prepaid_promo_credits AS net_credits
+			FROM routed_charge_daily_rollup
+			WHERE day_utc >= ? AND funding = 'prepaid'
+			  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)`+ex+`
 			UNION ALL
-			SELECT day_utc AS day, account_id,
-			       SUM(net_pos) AS reqs,
-			       MAX(SUM(net_credits), 0) AS credits
-			FROM (
-				SELECT day_utc, account_id,
-				       prepaid_gross_positive_requests - prepaid_fully_promo_requests AS net_pos,
-				       prepaid_gross_credits - prepaid_promo_credits AS net_credits
-				FROM routed_charge_daily_rollup
-				WHERE day_utc >= ? AND funding = 'prepaid'
-				  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)`+ex+`
-				UNION ALL
-				SELECT substr(r.charged_at, 1, 10) AS day_utc,
-				       r.account_id,
-				       -pd.delta_full AS net_pos,
-				       -pd.delta_promo AS net_credits
-				FROM routed_charge_promo_pending pd
-				CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
-				CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
-				WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 10) >= ?`+exR+`
-			)
-			GROUP BY 1, 2
-			HAVING SUM(net_credits) > 0
-			UNION ALL
-			SELECT substr(m.charged_at, 1, 10) AS day,
-			       m.account_id,
-			       1 AS reqs,
-			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits
-			FROM media_billing_charges m
-			LEFT JOIN promo_credit_charges p
-			  ON m.gross_credits > 0 AND p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
-			WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
-			  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+			SELECT substr(r.charged_at, 1, 10) AS day_utc,
+			       r.account_id,
+			       -pd.delta_full AS net_pos,
+			       -pd.delta_promo AS net_credits
+			FROM routed_charge_promo_pending pd
+			CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
+			CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+			WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 10) >= ?`+exR+`
 		)
-		GROUP BY 1 ORDER BY 1`, dailySpendArgs...)
+		GROUP BY 1, 2
+		HAVING SUM(net_credits) > 0
+		UNION ALL
+		SELECT substr(m.charged_at, 1, 10) AS day,
+		       m.account_id,
+		       1 AS reqs,
+		       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits
+		FROM media_billing_charges m
+		LEFT JOIN promo_credit_charges p
+		  ON m.gross_credits > 0 AND p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+		WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
+		  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0`, dailySpendArgs...)
+	if err != nil {
+		return nil, err
+	}
+
+	spend, dailySpend, err := mergeSalesSpend(holdRows, hourlyRoutedMedia, dailyRoutedMedia, sinceHour, sinceDay)
 	if err != nil {
 		return nil, err
 	}
@@ -495,6 +517,219 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		"plans":                       plans,
 		"hourly_spend":                spend,
 	}, nil
+}
+
+type spendBucket struct {
+	requests int64
+	credits  int64
+	accounts map[string]struct{}
+}
+
+func addSatInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+// Match SQL COUNT(DISTINCT account_id): ignore NULL (hasAccount == false),
+// count non-NULL strings including "" (hasAccount == true).
+func (b *spendBucket) add(accountID string, hasAccount bool, reqs, credits int64) {
+	b.requests = addSatInt64(b.requests, reqs)
+	b.credits = addSatInt64(b.credits, credits)
+	if hasAccount {
+		b.accounts[accountID] = struct{}{}
+	}
+}
+
+func asString(v any, col string) (string, error) {
+	if v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("explorer sales: unexpected %s type %T", col, v)
+	}
+	return s, nil
+}
+
+func asNullableString(v any, col string) (string, bool, error) {
+	if v == nil {
+		return "", false, nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", false, fmt.Errorf("explorer sales: unexpected %s type %T", col, v)
+	}
+	return s, true, nil
+}
+
+// queryMaps uses modernc.org/sqlite, which scans SQLite INTEGER/SUM/COUNT results as int64
+// (and nil for empty SUM). Reject unexpected types and non-integer/out-of-range float64s.
+func asInt64(v any, col string) (int64, error) {
+	if v == nil {
+		return 0, nil
+	}
+	switch n := v.(type) {
+	case int64:
+		return n, nil
+	case int:
+		return int64(n), nil
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < float64(math.MinInt64) || n >= 9223372036854775808.0 {
+			return 0, fmt.Errorf("explorer sales: non-integer or out-of-range %s value %v", col, n)
+		}
+		return int64(n), nil
+	default:
+		return 0, fmt.Errorf("explorer sales: unexpected %s type %T", col, v)
+	}
+}
+
+func mergeSalesSpend(
+	holdRows, hourlyRoutedMedia, dailyRoutedMedia []map[string]any,
+	sinceHour, sinceDay string,
+) ([]map[string]any, []map[string]any, error) {
+	type hourlyKey struct {
+		hour  string
+		model string
+	}
+	hourly := make(map[hourlyKey]*spendBucket)
+	daily := make(map[string]*spendBucket)
+
+	addHourly := func(hour, model, accountID string, hasAccount bool, reqs, credits int64) {
+		k := hourlyKey{hour: hour, model: model}
+		b := hourly[k]
+		if b == nil {
+			b = &spendBucket{accounts: make(map[string]struct{})}
+			hourly[k] = b
+		}
+		b.add(accountID, hasAccount, reqs, credits)
+	}
+	addDaily := func(day, accountID string, hasAccount bool, reqs, credits int64) {
+		b := daily[day]
+		if b == nil {
+			b = &spendBucket{accounts: make(map[string]struct{})}
+			daily[day] = b
+		}
+		b.add(accountID, hasAccount, reqs, credits)
+	}
+
+	for _, r := range holdRows {
+		hour, err := asString(r["hour"], "hold.hour")
+		if err != nil {
+			return nil, nil, err
+		}
+		model, err := asString(r["model"], "hold.model")
+		if err != nil {
+			return nil, nil, err
+		}
+		acct, hasAcct, err := asNullableString(r["account_id"], "hold.account_id")
+		if err != nil {
+			return nil, nil, err
+		}
+		reqs, err := asInt64(r["reqs"], "hold.reqs")
+		if err != nil {
+			return nil, nil, err
+		}
+		credits, err := asInt64(r["credits"], "hold.credits")
+		if err != nil {
+			return nil, nil, err
+		}
+		if hour >= sinceHour {
+			addHourly(hour, model, acct, hasAcct, reqs, credits)
+		}
+		day := hour
+		if len(day) >= 10 {
+			day = day[:10]
+		}
+		if day >= sinceDay {
+			addDaily(day, acct, hasAcct, reqs, credits)
+		}
+	}
+	for _, r := range hourlyRoutedMedia {
+		hour, err := asString(r["hour"], "hourly.hour")
+		if err != nil {
+			return nil, nil, err
+		}
+		model, err := asString(r["model"], "hourly.model")
+		if err != nil {
+			return nil, nil, err
+		}
+		acct, hasAcct, err := asNullableString(r["account_id"], "hourly.account_id")
+		if err != nil {
+			return nil, nil, err
+		}
+		reqs, err := asInt64(r["reqs"], "hourly.reqs")
+		if err != nil {
+			return nil, nil, err
+		}
+		credits, err := asInt64(r["credits"], "hourly.credits")
+		if err != nil {
+			return nil, nil, err
+		}
+		addHourly(hour, model, acct, hasAcct, reqs, credits)
+	}
+	for _, r := range dailyRoutedMedia {
+		day, err := asString(r["day"], "daily.day")
+		if err != nil {
+			return nil, nil, err
+		}
+		acct, hasAcct, err := asNullableString(r["account_id"], "daily.account_id")
+		if err != nil {
+			return nil, nil, err
+		}
+		reqs, err := asInt64(r["reqs"], "daily.reqs")
+		if err != nil {
+			return nil, nil, err
+		}
+		credits, err := asInt64(r["credits"], "daily.credits")
+		if err != nil {
+			return nil, nil, err
+		}
+		addDaily(day, acct, hasAcct, reqs, credits)
+	}
+
+	hourlyKeys := make([]hourlyKey, 0, len(hourly))
+	for k := range hourly {
+		hourlyKeys = append(hourlyKeys, k)
+	}
+	sort.Slice(hourlyKeys, func(i, j int) bool {
+		if hourlyKeys[i].hour != hourlyKeys[j].hour {
+			return hourlyKeys[i].hour < hourlyKeys[j].hour
+		}
+		return hourlyKeys[i].model < hourlyKeys[j].model
+	})
+	spendOut := make([]map[string]any, 0, len(hourlyKeys))
+	for _, k := range hourlyKeys {
+		b := hourly[k]
+		spendOut = append(spendOut, map[string]any{
+			"hour":     k.hour,
+			"model":    k.model,
+			"requests": b.requests,
+			"credits":  b.credits,
+			"accounts": int64(len(b.accounts)),
+		})
+	}
+
+	dailyKeys := make([]string, 0, len(daily))
+	for k := range daily {
+		dailyKeys = append(dailyKeys, k)
+	}
+	sort.Strings(dailyKeys)
+	dailyOut := make([]map[string]any, 0, len(dailyKeys))
+	for _, d := range dailyKeys {
+		b := daily[d]
+		dailyOut = append(dailyOut, map[string]any{
+			"day":      d,
+			"requests": b.requests,
+			"credits":  b.credits,
+			"accounts": int64(len(b.accounts)),
+		})
+	}
+	return spendOut, dailyOut, nil
 }
 
 func (h *Handler) handleSales(ctx context.Context, w http.ResponseWriter, r *http.Request) {

@@ -15,7 +15,7 @@ const (
 
 	DefaultMetaAPIBaseURL   = "https://graph.facebook.com/v21.0"
 	DefaultRedditAPIBaseURL = "https://ads-api.reddit.com/api/v2.0"
-	DefaultGoogleAPIBaseURL = "https://googleads.googleapis.com/v18"
+	DefaultGoogleAPIBaseURL = "https://googleads.googleapis.com/v26"
 	DefaultGoogleTokenURL   = "https://oauth2.googleapis.com/token"
 
 	DefaultPollInterval = 30 * time.Second

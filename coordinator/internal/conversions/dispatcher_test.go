@@ -75,7 +75,7 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 			} else {
 				_, _ = w.Write([]byte(`{"access_token":"gtok_fresh","expires_in":3600}`))
 			}
-		case r.URL.Path == "/v18/customers/1234567890:uploadClickConversions":
+		case r.URL.Path == "/v26/customers/1234567890:uploadClickConversions":
 			googleDevToken = r.Header.Get("developer-token")
 			g := googleCalls.Add(1)
 			if g == 1 {
@@ -153,7 +153,7 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 		RedditAPIBaseURL:     srv.URL + "/api/v2.0",
 		RedditPixelID:        "rdt456",
 		RedditAccessToken:    "rtok",
-		GoogleAPIBaseURL:     srv.URL + "/v18",
+		GoogleAPIBaseURL:     srv.URL + "/v26",
 		GoogleTokenURL:       srv.URL + "/token",
 		GoogleCustomerID:     "123-456-7890",
 		GoogleDeveloperToken: "gdev",

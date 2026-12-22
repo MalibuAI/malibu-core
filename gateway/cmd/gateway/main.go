@@ -138,6 +138,11 @@ func main() {
 		slog.Error("invalid replication options", "error", err)
 		os.Exit(1)
 	}
+	requireExistingDB, err := resolveRequireExistingDB(os.Getenv)
+	if err != nil {
+		slog.Error("invalid runtime options", "error", err)
+		os.Exit(1)
+	}
 	var replDBs map[string]string
 	if repl.Role != roleOff {
 		if replDBs, err = replicaDatabases(&cfg); err != nil {
@@ -164,11 +169,28 @@ func main() {
 			slog.Info("replication standby: options valid", "peer", repl.PeerURL, "databases", len(replDBs))
 			return
 		}
-		os.Exit(runStandby(ctx, repl, replDBs))
+		os.Exit(runStandbyWithOperatorKey(ctx, repl, replDBs, cfg.Coordinator.OperatorKey))
 	}
 	if err := refuseStandbyCopies(localDatabases(&cfg)); err != nil {
 		slog.Error("refusing to open a standby copy", "error", err)
 		os.Exit(1)
+	}
+	if requireExistingDB {
+		for _, dbPath := range localDatabases(&cfg) {
+			if err := checkRequireExistingDB(dbPath); err != nil {
+				slog.Error("refusing to initialize empty primary database",
+					"env", envRequireExistingDB, "path", dbPath, "error", err)
+				if *checkOnly {
+					stop()
+					os.Exit(1)
+				}
+				// Hold cleanly without acquiring the lock, opening any listener,
+				// or touching gateway-data until SIGTERM (e.g., switch to standby
+				// compose or run db-import).
+				waitForShutdownSignal(ctx, stop)
+				os.Exit(0)
+			}
+		}
 	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
 	// From here a startup failure sets exitCode and returns, so the deferred
@@ -197,26 +219,62 @@ func main() {
 		bootedAt = time.Now().UTC()
 	}
 
+	var (
+		storeCloseOnce     sync.Once
+		journalCloseOnce   sync.Once
+		readStoreCloseOnce sync.Once
+		sellerCloseOnce    sync.Once
+		lifecycleMu        sync.Mutex
+		peerServerClosed   bool
+		sourcesClosed      bool
+		activePeerServer   *peerServer
+		activeSellerStop   func()
+		activeRouter       *router.Server
+	)
 	store, err := sqlite.Open(ctx, cfg.Storage.DBPath)
 	if err != nil {
 		slog.Error("open storage failed", "driver", cfg.Storage.Driver, "path", cfg.Storage.DBPath, "error", err)
 		exitCode = 1
 		return
 	}
-	defer func() {
-		if err := store.Close(); err != nil {
-			slog.Warn("close storage failed", "error", err)
-		}
-	}()
+	closeStore := func() {
+		storeCloseOnce.Do(func() {
+			if err := store.Close(); err != nil {
+				slog.Warn("close storage failed", "error", err)
+			}
+		})
+	}
+	defer closeStore()
 	// Right after the store opens (migrations done, nothing else running):
 	// StartGeneration writes the database header once. Sources are closed
 	// after the peer listener and before the store.
 	replSources := map[string]*replica.Source{}
-	defer func() {
-		for _, s := range replSources {
-			_ = s.Close()
+	closeSourcesErr := func() error {
+		lifecycleMu.Lock()
+		if sourcesClosed {
+			lifecycleMu.Unlock()
+			return nil
 		}
-	}()
+		srcs := make([]*replica.Source, 0, len(replSources))
+		for _, s := range replSources {
+			srcs = append(srcs, s)
+		}
+		lifecycleMu.Unlock()
+		var firstErr error
+		for _, s := range srcs {
+			if err := s.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if firstErr == nil {
+			lifecycleMu.Lock()
+			sourcesClosed = true
+			lifecycleMu.Unlock()
+		}
+		return firstErr
+	}
+	closeSources := func() { _ = closeSourcesErr() }
+	defer closeSources()
 	if repl.Role == rolePrimary && !*checkOnly {
 		if err := store.SetWALAutoCheckpoint(ctx, primaryWALAutoCheckpointPages); err != nil {
 			slog.Warn("replication primary: set wal_autocheckpoint failed; continuing with default", "error", err)
@@ -245,11 +303,14 @@ func main() {
 		exitCode = 1
 		return
 	}
-	defer func() {
-		if err := settlementJournal.Close(); err != nil {
-			slog.Warn("close settlement journal failed", "error", err)
-		}
-	}()
+	closeJournal := func() {
+		journalCloseOnce.Do(func() {
+			if err := settlementJournal.Close(); err != nil {
+				slog.Warn("close settlement journal failed", "error", err)
+			}
+		})
+	}
+	defer closeJournal()
 
 	// M2-4 / PERF-4: open a SECOND handle in read-only mode for the
 	// explorer + /v1/usage GET-only handlers. The primary handle is
@@ -263,11 +324,14 @@ func main() {
 		exitCode = 1
 		return
 	}
-	defer func() {
-		if err := readStore.Close(); err != nil {
-			slog.Warn("close read-only storage failed", "error", err)
-		}
-	}()
+	closeReadStore := func() {
+		readStoreCloseOnce.Do(func() {
+			if err := readStore.Close(); err != nil {
+				slog.Warn("close read-only storage failed", "error", err)
+			}
+		})
+	}
+	defer closeReadStore()
 
 	slog.Info("gateway initialized",
 		"address", opts.listenAddress(cfg),
@@ -298,6 +362,41 @@ func main() {
 		router.WithCoordinatorTLSConfig(coordinatorTLS),
 		router.WithGoogleOAuthProvider(googleOAuth),
 	}
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer bgCancel()
+	closePeerServerErr := func() error {
+		lifecycleMu.Lock()
+		if peerServerClosed {
+			lifecycleMu.Unlock()
+			return nil
+		}
+		ps := activePeerServer
+		lifecycleMu.Unlock()
+		if ps != nil {
+			if err := ps.Close(); err != nil {
+				return err
+			}
+		}
+		lifecycleMu.Lock()
+		peerServerClosed = true
+		lifecycleMu.Unlock()
+		return nil
+	}
+	closePeerServer := func() { _ = closePeerServerErr() }
+	closeSeller := func() {
+		sellerCloseOnce.Do(func() {
+			lifecycleMu.Lock()
+			stopFn := activeSellerStop
+			rtr := activeRouter
+			lifecycleMu.Unlock()
+			if rtr != nil {
+				rtr.SetSellerMarket(nil) // stop routing writes first
+			}
+			if stopFn != nil {
+				stopFn()
+			}
+		})
+	}
 	if repl.Role == rolePrimary {
 		routerOpts = append(routerOpts,
 			router.WithReplicationMetrics(func() string {
@@ -317,20 +416,62 @@ func main() {
 					}
 					return out
 				},
+				DemoteReset: func(demoteCtx context.Context) ([]string, error) {
+					_ = demoteCtx
+					bgCancel()
+					lifecycleMu.Lock()
+					rtr := activeRouter
+					lifecycleMu.Unlock()
+					if rtr != nil {
+						rtr.StopBackgroundLoops()
+					}
+					// Abort before closing stores or wiping files if a peer
+					// replication pass still holds a source open.
+					if err := closePeerServerErr(); err != nil {
+						return nil, fmt.Errorf("close peer server: %w", err)
+					}
+					if err := closeSourcesErr(); err != nil {
+						return nil, fmt.Errorf("close replication sources: %w", err)
+					}
+					if rtr != nil {
+						drainCtx, drainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
+						var drainWG sync.WaitGroup
+						drainWG.Add(2)
+						go func() {
+							defer drainWG.Done()
+							rtr.DrainDemandTelemetry(drainCtx)
+						}()
+						go func() {
+							defer drainWG.Done()
+							rtr.DrainSupportBackground(drainCtx)
+						}()
+						drainWG.Wait()
+						drainCancel()
+					}
+					closeSeller()
+					closeReadStore()
+					closeJournal()
+					closeStore()
+					return wipeDemotedPrimaryDBs(localDatabases(&cfg))
+				},
+				TriggerShutdown: stop,
 			}),
 		)
 	}
 	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, routerOpts...)
+	lifecycleMu.Lock()
+	activeRouter = gatewayRouter
+	lifecycleMu.Unlock()
 	bgGuard := gatewayRouter.EnterBackgroundWriter
-	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour, bgGuard)
-	go runOAuthStatePruner(ctx, store, time.Minute, bgGuard)
-	go runSupportVisitorPruner(ctx, store, cfg.Support, time.Hour, bgGuard)
-	go runTableRetention(ctx, store, cfg.Storage.Retention, bgGuard)
+	go runReservationReaper(bgCtx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour, bgGuard)
+	go runOAuthStatePruner(bgCtx, store, time.Minute, bgGuard)
+	go runSupportVisitorPruner(bgCtx, store, cfg.Support, time.Hour, bgGuard)
+	go runTableRetention(bgCtx, store, cfg.Storage.Retention, bgGuard)
 	// SPEC-056: the seller marketplace starts only when enabled and its
 	// startup checks pass; a failed check leaves it off (fail closed) and
 	// the rest of the gateway serves.
 	if cfg.SellerMarketplace.Enabled {
-		sm, stopSeller, err := openSellerMarket(ctx, cfg, coordinatorClient)
+		sm, stopSeller, err := openSellerMarket(bgCtx, cfg, coordinatorClient)
 		if err != nil {
 			slog.Error("CRITICAL seller marketplace startup check failed; seller API and routing stay off", "error", err)
 			if repl.Role == rolePrimary {
@@ -347,15 +488,19 @@ func main() {
 					exitCode = 1
 					return
 				}
+				lifecycleMu.Lock()
 				replSources["seller"] = src
+				lifecycleMu.Unlock()
 			}
 			gatewayRouter.SetSellerMarket(sm)
-			gatewayRouter.StartSellerReportWorker(ctx, sm)
-			defer func() {
-				gatewayRouter.SetSellerMarket(nil) // stop routing writes first
+			gatewayRouter.StartSellerReportWorker(bgCtx, sm)
+			lifecycleMu.Lock()
+			activeSellerStop = func() {
 				gatewayRouter.DrainSellerReports(sm, sellerReportDrain)
 				stopSeller()
-			}()
+			}
+			lifecycleMu.Unlock()
+			defer closeSeller()
 			slog.Info("seller marketplace enabled", "db_path", cfg.SellerMarketplace.DBPath, "egress_proxy", cfg.SellerMarketplace.ProxyURL != "")
 		}
 	}
@@ -364,7 +509,7 @@ func main() {
 	// enough — the H7 failure is a logical double-failure inside a running
 	// process, which nothing would ever restart the gateway to fix.
 	if cfg.Settlement.JournalEnabled {
-		recoverCtx, cancel := context.WithTimeout(ctx, settlementJournalRecoveryTimeout)
+		recoverCtx, cancel := context.WithTimeout(bgCtx, settlementJournalRecoveryTimeout)
 		summary, err := gatewayRouter.RecoverSettlementJournalStartup(recoverCtx, cfg.Settlement.JournalRecoveryBatchLimit)
 		cancel()
 		if err != nil {
@@ -383,7 +528,7 @@ func main() {
 				"malformed", summary.Malformed,
 			)
 		}
-		go runSettlementJournalRecovery(ctx, gatewayRouter,
+		go runSettlementJournalRecovery(bgCtx, gatewayRouter,
 			time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second,
 			cfg.Settlement.JournalRecoveryBatchLimit,
 			settlementJournalRecoveryTimeout,
@@ -391,7 +536,7 @@ func main() {
 		)
 	}
 	if cfg.Settlement.ReconcileEnabled {
-		go runSettlementReconciler(ctx, gatewayRouter,
+		go runSettlementReconciler(bgCtx, gatewayRouter,
 			time.Duration(cfg.Settlement.ReconcileIntervalSeconds)*time.Second,
 			cfg.Settlement.ReconcileBatchLimit,
 			time.Duration(cfg.Settlement.ReconcileRequestTimeoutSeconds)*time.Second,
@@ -400,7 +545,7 @@ func main() {
 	}
 	// #2268: after journal recovery and before the listener, so this process
 	// has admitted nothing and journaled settlements land first.
-	releaseOrphanedReservations(ctx, store, bootedAt)
+	releaseOrphanedReservations(bgCtx, store, bootedAt)
 	// Blue/green: adopt the leftovers of any provably dead peer instance
 	// before listening, then keep checking (a peer that drains after this
 	// process starts is adopted once it exits).
@@ -415,21 +560,21 @@ func main() {
 		releaser:       store,
 		now:            time.Now,
 	}
-	sweeper.sweepDeadPeers(ctx)
-	go runPeerSweeper(ctx, sweeper, time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second, bgGuard)
+	sweeper.sweepDeadPeers(bgCtx)
+	go runPeerSweeper(bgCtx, sweeper, time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second, bgGuard)
 	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
 	// lease lapses, a stopped peer's) until shutdown.
-	go gatewayRouter.RunVideoPoller(ctx)
+	go gatewayRouter.RunVideoPoller(bgCtx)
 	// Daily quota-refill email (malibu-core#208); returns at once unless
 	// notifications.enabled is true.
-	go gatewayRouter.RunQuotaRefillNotifier(ctx)
+	go gatewayRouter.RunQuotaRefillNotifier(bgCtx)
 	// 2-hour zero-usage Unlimited Plan trial setup email; returns at once
 	// unless notifications.enabled is true and not disabled.
-	go gatewayRouter.RunUnlimitedTrialNudgeNotifier(ctx)
+	go gatewayRouter.RunUnlimitedTrialNudgeNotifier(bgCtx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.
-	go runStaleSettlementHoldAgeOut(ctx, gatewayRouter, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour,
+	go runStaleSettlementHoldAgeOut(bgCtx, gatewayRouter, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour,
 		time.Duration(cfg.Quotas.StaleSettlementHoldGraceHours)*time.Hour, bgGuard)
 	if cfg.RouterBackend.Enabled && cfg.RouterBackend.SnapshotPath != "" {
 		st, err := gatewayRouter.ReloadRouterBackendSnapshot(false)
@@ -439,13 +584,13 @@ func main() {
 			return
 		}
 		slog.Info("router_backend signed snapshot loaded", "version", st.SnapshotVersion, "sha256", st.SnapshotSHA256, "models", st.ModelsCount)
-		go runRouterSnapshotSIGHUP(ctx, gatewayRouter)
+		go runRouterSnapshotSIGHUP(bgCtx, gatewayRouter)
 		if cfg.RouterBackend.SnapshotPollSeconds > 0 {
-			go runRouterSnapshotPoller(ctx, gatewayRouter, time.Duration(cfg.RouterBackend.SnapshotPollSeconds)*time.Second)
+			go runRouterSnapshotPoller(bgCtx, gatewayRouter, time.Duration(cfg.RouterBackend.SnapshotPollSeconds)*time.Second)
 		}
 	}
 	if cfg.RouterBackend.Enabled && cfg.RouterBackend.Discovery.Enabled {
-		if added, err := gatewayRouter.RefreshRouterBackendDiscovery(ctx); err != nil {
+		if added, err := gatewayRouter.RefreshRouterBackendDiscovery(bgCtx); err != nil {
 			slog.Warn("initial router_backend discovery refresh failed; serving configured routes", "error", err)
 		} else {
 			slog.Info("router_backend discovery initialized", "discovered_models", added)
@@ -457,10 +602,10 @@ func main() {
 		if poll < 5*time.Second {
 			poll = 5 * time.Second
 		}
-		go runRouterDiscoveryPoller(ctx, gatewayRouter, poll)
+		go runRouterDiscoveryPoller(bgCtx, gatewayRouter, poll)
 	}
 	if cfg.RuntimePolicy.Enabled {
-		go gatewayRouter.RunRuntimePolicyPoller(ctx)
+		go gatewayRouter.RunRuntimePolicyPoller(bgCtx)
 	}
 	if repl.Role == rolePrimary {
 		statusFn := func() replica.PeerStatus {
@@ -486,9 +631,12 @@ func main() {
 			exitCode = 1
 			return
 		}
+		lifecycleMu.Lock()
+		activePeerServer = peerServer
+		lifecycleMu.Unlock()
 		// Closed after the HTTP drain (defer order): a pass cut by the close
 		// rolls back on the standby, and the next primary serves the next.
-		defer func() { _ = peerServer.Close() }()
+		defer closePeerServer()
 	}
 	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
 	var listenFailed atomic.Bool
@@ -511,8 +659,9 @@ func main() {
 	// a health gate in front moves traffic away; a second SIGTERM/SIGINT
 	// ends the process at once (default handling is restored above).
 	gatewayRouter.MarkNotReady()
-	if !listenFailed.Load() {
-		// Nothing to keep serving when the listener never came up.
+	if !listenFailed.Load() && !gatewayRouter.ReplicationDemotingOrDemoted() {
+		// Nothing to keep serving when the listener never came up or demote-reset
+		// already closed stores and wiped primary databases.
 		preDrainWait(opts.PreDrain, time.Sleep)
 	}
 	gatewayRouter.StopBackgroundLoops()

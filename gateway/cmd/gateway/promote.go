@@ -87,10 +87,27 @@ func runPromoteDBs(ctx context.Context, dbs map[string]string, dryRun bool, minG
 }
 
 func runPromoteDBsWithCerts(ctx context.Context, dbs map[string]string, caddyDataDir string, dryRun bool, minGen uint64, stdout, stderr io.Writer) int {
+	summary, err := runPromoteDBsCore(ctx, dbs, caddyDataDir, dryRun, minGen, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "promote failed: %v\n", err)
+		if !dryRun && summary.Report != nil && (len(summary.Report.Promoted) > 0 || summary.Report.Failed != "") {
+			if encErr := json.NewEncoder(stdout).Encode(summary); encErr != nil {
+				fmt.Fprintf(stderr, "promote: write failure summary: %v\n", encErr)
+			}
+		}
+		return exitFailed
+	}
+	if err := json.NewEncoder(stdout).Encode(summary); err != nil {
+		fmt.Fprintf(stderr, "promote: write summary: %v\n", err)
+		return exitFailed
+	}
+	return 0
+}
+
+func runPromoteDBsCore(ctx context.Context, dbs map[string]string, caddyDataDir string, dryRun bool, minGen uint64, stderr io.Writer) (promoteSummary, error) {
 	names := sortedMapKeys(dbs)
 	if len(names) == 0 {
-		fmt.Fprintln(stderr, "promote: no databases configured")
-		return exitFailed
+		return promoteSummary{}, errors.New("no databases configured")
 	}
 	targets := make([]replica.PromoteTarget, 0, len(names))
 	for _, name := range names {
@@ -106,13 +123,11 @@ func runPromoteDBsWithCerts(ctx context.Context, dbs map[string]string, caddyDat
 	if caddyDataDir != "" {
 		if dryRun {
 			if err := replica.CheckCertsSwapClean(caddyDataDir); err != nil {
-				fmt.Fprintf(stderr, "promote preflight: certs dir check failed: %v\n", err)
-				return exitFailed
+				return promoteSummary{}, fmt.Errorf("certs dir check failed: %w", err)
 			}
 		} else {
 			if err := replica.RecoverCertsSwap(caddyDataDir); err != nil {
-				fmt.Fprintf(stderr, "promote: recover certs swap dirs failed before DB commit: %v\n", err)
-				return exitFailed
+				return promoteSummary{}, fmt.Errorf("recover certs swap dirs failed before DB commit: %w", err)
 			}
 		}
 	}
@@ -124,29 +139,22 @@ func runPromoteDBsWithCerts(ctx context.Context, dbs map[string]string, caddyDat
 		}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "promote failed: %v\n", err)
-		if !dryRun && (len(report.Promoted) > 0 || report.Failed != "") {
-			if encErr := json.NewEncoder(stdout).Encode(promoteSummary{
-				OK:        false,
-				DryRun:    dryRun,
-				Databases: outMap,
-				Report:    &report,
-				Error:     err.Error(),
-			}); encErr != nil {
-				fmt.Fprintf(stderr, "promote: write failure summary: %v\n", encErr)
-			}
+		summary := promoteSummary{
+			OK:        false,
+			DryRun:    dryRun,
+			Databases: outMap,
+			Error:     err.Error(),
 		}
-		return exitFailed
+		if !dryRun && (len(report.Promoted) > 0 || report.Failed != "") {
+			summary.Report = &report
+		}
+		return summary, err
 	}
-	if err := json.NewEncoder(stdout).Encode(promoteSummary{
+	return promoteSummary{
 		OK:        true,
 		DryRun:    dryRun,
 		Databases: outMap,
-	}); err != nil {
-		fmt.Fprintf(stderr, "promote: write summary: %v\n", err)
-		return exitFailed
-	}
-	return 0
+	}, nil
 }
 
 // runSyncFinal verifies that the remote primary is fenced and fully drained
@@ -240,10 +248,22 @@ func fetchAndVerifyFencedManifest(
 }
 
 func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[string]string, stdout, stderr io.Writer) int {
+	summary, err := runSyncFinalCore(ctx, repl, dbs, stderr)
+	if err != nil {
+		return exitFailed
+	}
+	if err := json.NewEncoder(stdout).Encode(summary); err != nil {
+		fmt.Fprintf(stderr, "sync-final: write summary: %v\n", err)
+		return exitFailed
+	}
+	return 0
+}
+
+func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[string]string, stderr io.Writer) (syncFinalSummary, error) {
 	id, err := repl.peerIdentity()
 	if err != nil {
 		fmt.Fprintf(stderr, "sync-final: peer identity: %v\n", err)
-		return exitFailed
+		return syncFinalSummary{}, fmt.Errorf("peer identity: %w", err)
 	}
 	client := id.Client(replicaPassTimeout)
 	names := sortedMapKeys(dbs)
@@ -251,7 +271,7 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 
 	initialManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, nil, "pre-sync", stderr)
 	if !ok {
-		return exitFailed
+		return syncFinalSummary{}, errors.New("primary manifest pre-sync verification failed")
 	}
 	initialGens := make(map[string]string, len(names))
 	for _, name := range names {
@@ -274,27 +294,27 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 		cancel()
 		if err != nil {
 			fmt.Fprintf(stderr, "sync-final: sync %s failed: %v\n", name, err)
-			return exitFailed
+			return syncFinalSummary{}, fmt.Errorf("sync %s failed: %w", name, err)
 		}
 		if !st.Verified {
 			fmt.Fprintf(stderr, "sync-final: sync %s completed without verification\n", name)
-			return exitFailed
+			return syncFinalSummary{}, fmt.Errorf("sync %s completed without verification", name)
 		}
 		if _, err := os.Lstat(dbs[name] + replica.UnverifiedSuffix); err == nil {
 			fmt.Fprintf(stderr, "sync-final: %s still marked unverified after final pass\n", name)
-			return exitFailed
+			return syncFinalSummary{}, fmt.Errorf("%s still marked unverified after final pass", name)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(stderr, "sync-final: stat unverified flag for %s: %v\n", name, err)
-			return exitFailed
+			return syncFinalSummary{}, fmt.Errorf("stat unverified flag for %s: %w", name, err)
 		}
 		copyID, known, err := replica.ReadCopyIdentity(dbs[name])
 		if err != nil || !known || copyID.String() != initialGens[name] {
 			fmt.Fprintf(stderr, "sync-final: local copy identity for %s (%q, known=%v, err=%v) does not match pre-sync primary generation %q\n",
 				name, copyID.String(), known, err, initialGens[name])
-			return exitFailed
+			return syncFinalSummary{}, fmt.Errorf("local copy identity for %s does not match pre-sync primary generation", name)
 		}
 		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, initialGens, "post-"+name, stderr); !ok {
-			return exitFailed
+			return syncFinalSummary{}, fmt.Errorf("primary manifest post-%s verification failed", name)
 		}
 		summary.Databases[name] = st
 	}
@@ -304,16 +324,12 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 		cancel()
 		if err != nil {
 			fmt.Fprintf(stderr, "sync-final: cert sync failed: %v\n", err)
-			return exitFailed
+			return syncFinalSummary{}, fmt.Errorf("cert sync failed: %w", err)
 		}
 		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, initialGens, "post-certs", stderr); !ok {
-			return exitFailed
+			return syncFinalSummary{}, errors.New("primary manifest post-certs verification failed")
 		}
 		summary.Certs = &cst
 	}
-	if err := json.NewEncoder(stdout).Encode(summary); err != nil {
-		fmt.Fprintf(stderr, "sync-final: write summary: %v\n", err)
-		return exitFailed
-	}
-	return 0
+	return summary, nil
 }

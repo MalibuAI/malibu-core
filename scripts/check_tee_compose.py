@@ -257,7 +257,7 @@ CADDY_READY_WAIT = (
 CADDY_GRACE_PERIOD = "60s"
 PROD_CADDY_COMMAND = ["/bin/sh", "-c", CADDY_READY_WAIT + "caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
 STANDBY_CADDY_READY_WAIT = (
-    f"trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://{STANDBY_NETNS_IP}:{GATEWAY_PORT}/readyz; "
+    f"trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://{STANDBY_NETNS_IP}:{GATEWAY_PORT}/healthz; "
     "do sleep 1; done; exec "
 )
 STANDBY_CADDY_COMMAND = ["/bin/sh", "-c", STANDBY_CADDY_READY_WAIT + "caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
@@ -344,7 +344,7 @@ STANDBY_ALLOWED_KEYS = {
     "config-init": PROD_ALLOWED_KEYS["config-init"],
     "peer-key-init": PEER_KEY_INIT_ALLOWED_KEYS,
     "netns": ALLOWED_KEYS["netns"] | {"volumes"},
-    "caddy": ALLOWED_KEYS["caddy"] - {"ports"},
+    "caddy": ALLOWED_KEYS["caddy"] - {"cap_add"},
     "gateway": ALLOWED_KEYS["gateway"],
 }
 PROD_PEER_KEY_INIT_ENV = {
@@ -402,7 +402,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "782f7788ad86c2ded13411859c8343d8ea63f01b69244626ad361ec29f91f77c"
+PROD_CANONICAL_SHA256 = "9ba98d8c614abb9f92a1d978fefd8e82b4e9d2b3e04d959958f58044d83eae39"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1824,7 +1824,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "2dc00edbccdd5dd4d7431687abc772b64528ce1d0b4a2e05b5d693bdf19b7308"
+STANDBY_CANONICAL_SHA256 = "f04faa277354355f2ccd682b8f3e07a28dfd1cd7b288c1270258fa55bb84df8f"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2180,6 +2180,8 @@ def check_prod(
         errors.append("docker-compose.prod.yaml: gateway must read peer seed from /run/malibu-peer/seed")
     if prod_gw_env.get("MACPROVIDER_GATEWAY_CADDY_DATA_DIR") != "/var/lib/malibu-caddy-data":
         errors.append("docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB") != "true":
+        errors.append("docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB='true'")
     for name in STOP_GRACE_SERVICES:
         if services[name].get("stop_grace_period") != STOP_GRACE_PERIOD:
             errors.append(f"docker-compose.prod.yaml: {name}: stop_grace_period must be {STOP_GRACE_PERIOD!r}")
@@ -2574,7 +2576,14 @@ def check_standby(
             errors.append(f"docker-compose.standby.yaml: {name}: privileged must not be set")
         if svc.get("cap_drop") != ["ALL"]:
             errors.append(f"docker-compose.standby.yaml: {name}: cap_drop must be ['ALL']")
-        if svc.get("ports") is not None:
+        if name == "caddy":
+            if svc.get("ports") != [f"{PUBLISHED_PORT}:{PUBLISHED_PORT}"]:
+                errors.append(
+                    f"docker-compose.standby.yaml: caddy: ports must be exactly ['{PUBLISHED_PORT}:{PUBLISHED_PORT}'] (never 443)"
+                )
+            if svc.get("cap_add") is not None:
+                errors.append("docker-compose.standby.yaml: caddy: cap_add must not be set on standby")
+        elif svc.get("ports") is not None:
             errors.append(f"docker-compose.standby.yaml: {name}: standby must not publish any ports")
         if svc.get("ipc") != "private":
             errors.append(f"docker-compose.standby.yaml: {name}: ipc must be 'private'")
@@ -2667,7 +2676,7 @@ def check_standby(
     }:
         errors.append("docker-compose.standby.yaml: gateway must depend on config-init, peer-key-init, and netns with restart: true (no db-import)")
     if services["caddy"].get("command") != STANDBY_CADDY_COMMAND:
-        errors.append("docker-compose.standby.yaml: caddy must wait on standby /readyz before starting")
+        errors.append("docker-compose.standby.yaml: caddy must wait on standby /healthz before starting")
     if services["caddy"].get("user") != "65532:65532":
         errors.append("docker-compose.standby.yaml: caddy must run as user '65532:65532' (matching nonroot gateway caddy-data ownership)")
     if _env(services["caddy"]).get("XDG_DATA_HOME") != "/var/lib/malibu-caddy-data":
@@ -2691,8 +2700,46 @@ def check_standby(
         if svc_name != "peer-key-init" and any(isinstance(v, dict) and str(v.get("source", "")).rstrip("/") in ("/var/run", "/run", "/") for v in svols):
             errors.append(f"docker-compose.standby.yaml: {svc_name} must not bind-mount a parent directory of dstack.sock")
     st_cf = (standby_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
-    if "auto_https off" not in st_cf or "issuer acme" in st_cf:
-        errors.append("docker-compose.standby.yaml: caddyfile must set 'auto_https off' and must not run ACME issuance")
+    st_cf_lines = [ln for ln in st_cf.splitlines() if not ln.lstrip().startswith("#")]
+    st_cf_nc = "\n".join(st_cf_lines)
+    for req_cf in (
+        "admin off",
+        "persist_config off",
+        "auto_https off",
+        f"grace_period {CADDY_GRACE_PERIOD}",
+        f"servers :{PUBLISHED_PORT}",
+        "fallback_policy require",
+        "output discard",
+        "/admin/replication/status",
+        "/admin/replication/promote",
+        f"reverse_proxy {STANDBY_NETNS_IP}:{GATEWAY_PORT}",
+        'respond "standby" 503',
+    ):
+        if req_cf not in st_cf_nc:
+            errors.append(f"docker-compose.standby.yaml: caddyfile missing {req_cf!r}")
+    rp_count = len(re.findall(r"(?:^|\{)\s*reverse_proxy\b", st_cf_nc, re.M))
+    if rp_count != 2:
+        errors.append(f"docker-compose.standby.yaml: caddyfile must contain exactly 2 reverse_proxy directives, found {rp_count}")
+    for forbidden_cf in (
+        "https_port",
+        "issuer acme",
+        "trusted_proxies",
+        "path_regexp",
+        "https://",
+        "/readyz",
+        "/metrics",
+        "/admin/replication/demote-reset",
+        "/admin/replication/fence",
+        "/admin/replication/unfence",
+    ):
+        if forbidden_cf in st_cf_nc:
+            errors.append(f"docker-compose.standby.yaml: caddyfile must not contain {forbidden_cf!r}")
+    if re.search(r"(?<![0-9])0*443(?![0-9])", st_cf_nc):
+        errors.append("docker-compose.standby.yaml: caddyfile must not contain port 443")
+    if re.search(r"(?:^|\{)\s*tls\b", st_cf_nc, re.M):
+        errors.append("docker-compose.standby.yaml: caddyfile must not contain a tls directive")
+    if re.search(r"(?:^|\{)\s*path\s+[^}\n]*\*", st_cf_nc, re.M):
+        errors.append("docker-compose.standby.yaml: caddyfile must not use wildcard path globs")
     gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",
         "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",

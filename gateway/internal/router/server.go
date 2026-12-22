@@ -690,6 +690,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/replication/status", s.handleAdminReplicationStatus)
 	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
 	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
+	mux.HandleFunc("/admin/replication/demote-reset", s.handleAdminReplicationDemoteReset)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
 	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)
@@ -3679,26 +3680,33 @@ var gatewayPermanentCodes = map[string]bool{
 	"upstream_error":           true,
 	// Wallet sign-in (SIWS / SIWE) auth codes: retrying an identical invalid,
 	// expired, or already-consumed wallet challenge cannot succeed.
-	"invalid_wallet_chain":          true,
-	"invalid_wallet_address":        true,
-	"invalid_wallet_domain":         true,
-	"challenge_generation_failed":   true,
-	"challenge_format_failed":       true,
-	"wallet_challenge_rate_limited": true,
-	"challenge_store_failed":        true,
-	"invalid_challenge":             true,
-	"challenge_lookup_failed":       true,
-	"challenge_reused":              true,
-	"challenge_expired":             true,
-	"challenge_mismatch":            true,
-	"challenge_message_mismatch":    true,
-	"invalid_signature":             true,
-	"api_key_generation_failed":     true,
-	"wallet_login_failed":           true,
-	"invalid_json":                  true,
-	"replication_not_primary":       true,
-	"invalid_drain_timeout":         true,
-	"replication_fence_aborted":     true,
+	"invalid_wallet_chain":            true,
+	"invalid_wallet_address":          true,
+	"invalid_wallet_domain":           true,
+	"challenge_generation_failed":     true,
+	"challenge_format_failed":         true,
+	"wallet_challenge_rate_limited":   true,
+	"challenge_store_failed":          true,
+	"invalid_challenge":               true,
+	"challenge_lookup_failed":         true,
+	"challenge_reused":                true,
+	"challenge_expired":               true,
+	"challenge_mismatch":              true,
+	"challenge_message_mismatch":      true,
+	"invalid_signature":               true,
+	"api_key_generation_failed":       true,
+	"wallet_login_failed":             true,
+	"invalid_json":                    true,
+	"replication_not_primary":         true,
+	"invalid_drain_timeout":           true,
+	"replication_fence_aborted":       true,
+	"replication_demote_in_progress":  true,
+	"invalid_demote_confirmation":     true,
+	"replication_not_fenced_drained":  true,
+	"replication_requests_in_flight":  true,
+	"replication_journal_not_empty":   true,
+	"replication_generation_mismatch": true,
+	"demote_reset_failed":             true,
 }
 
 func gatewayRetryable(code string) bool {

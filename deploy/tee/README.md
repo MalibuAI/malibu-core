@@ -913,8 +913,18 @@ databases and C1 TLS storage directly under the production compose file.
     --require-pinned`, `check_env_file.py`, `schema_rollback_safe` (hard
     refusal on `--mode rollback`), stages deploys in a private temp directory
     (never inside `deploy/tee`, never `--confirm-data-wipe`), checks all four
-    settlement-journal counters during fence, passes `--env-file .env.standby`
-    for standby one-shots, and unconditionally refuses `cvms stop`.
+    settlement-journal counters during fence, supports zero-SSH HTTP rolls via
+    `--primary-instance-url`, `--standby-url`, and
+    `--former-primary-standby-env` (promoting the standby over `:8080`,
+    verifying the new primary directly before demoting the former primary via
+    `POST /admin/replication/demote-reset`, and checking 5 fresh connections on
+    `--primary-url`), supports remote watchdog marker placement via
+    `--roll-marker-ssh`, keeps legacy `--standby-exec-cmd` fallback with
+    `--env-file .env.standby`, and unconditionally refuses `cvms stop`.
+  - Production compose sets `MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB=true` so a
+    freshly replicated CVM with an empty data volume holds without opening
+    listeners or creating an empty database until switched to standby compose
+    (or seeded via `db-import`).
   - `scripts/ops/gateway-roll-probe.py` probes `/healthz`, optional
     non-streaming completions (sending and recording UUID `X-Request-ID` for
     post-roll reconciliation), and optional SSE streams ending with

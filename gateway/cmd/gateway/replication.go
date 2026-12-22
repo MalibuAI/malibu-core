@@ -46,6 +46,7 @@ const (
 	envReplicationInterval     = "MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS"
 	envStandbyListen           = "MACPROVIDER_GATEWAY_STANDBY_LISTEN"
 	envCaddyDataDir            = "MACPROVIDER_GATEWAY_CADDY_DATA_DIR"
+	envRequireExistingDB       = "MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB"
 
 	roleOff     = ""
 	rolePrimary = "primary"
@@ -421,6 +422,14 @@ func sortedMapKeys(m map[string]string) []string {
 // needs an operator (a database that is not a replica, a page size change)
 // stops the standby.
 func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string) int {
+	return runStandbyWithOperatorKey(ctx, o, dbs, "")
+}
+
+// runStandbyWithOperatorKey keeps every database's copy (and optional C1 Caddy
+// certs) in step with the primary until ctx ends. When operatorKey is non-empty,
+// the standby status listener also exposes bearer-authenticated
+// /admin/replication/status and POST /admin/replication/promote control routes.
+func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs map[string]string, operatorKey string) int {
 	id, err := o.peerIdentity()
 	if err != nil {
 		slog.Error("replication standby: peer key", "error", err)
@@ -428,16 +437,20 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 	}
 	wantDBs := sortedMapKeys(dbs)
 	status := newStandbyStatus(wantDBs, o.CaddyDataDir != "", version)
+	ctrl := newStandbyController(o, dbs, operatorKey, status)
 	if o.StandbyListen != "" {
 		ln, err := net.Listen("tcp", o.StandbyListen)
 		if err != nil {
 			slog.Error("replication standby: status listener", "address", o.StandbyListen, "error", err)
 			return 1
 		}
+		// WriteTimeout bounds unauthenticated /healthz and 401 reads; handlePromote
+		// extends the write deadline per-request after bearer authentication.
 		statusSrv := &http.Server{
-			Handler:           status.handler(),
+			Handler:           ctrl.handler(),
 			ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout:       10 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      30 * time.Second,
 			IdleTimeout:       60 * time.Second,
 			MaxHeaderBytes:    8 << 10,
 		}
@@ -451,7 +464,7 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			defer cancel()
 			_ = statusSrv.Shutdown(shCtx)
 		}()
-		slog.Info("replication standby: status listener up", "address", o.StandbyListen)
+		slog.Info("replication standby: status listener up", "address", o.StandbyListen, "control_enabled", strings.TrimSpace(operatorKey) != "")
 	}
 	client := id.Client(replicaPassTimeout)
 	followers := make([]*replica.Follower, 0, len(dbs))
@@ -462,12 +475,53 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 	lastVerified := make(map[string]time.Time, len(followers))
 	stopped := make(map[string]bool, len(followers))
 	for {
+		if ctrl.halted.Load() {
+			<-ctx.Done()
+			return 0
+		}
+		if err := ctrl.acquirePass(ctx); err != nil {
+			return 0
+		}
+		if ctrl.halted.Load() {
+			ctrl.releasePass()
+			<-ctx.Done()
+			return 0
+		}
+		if ctrl.pauseReq.Load() {
+			ctrl.releasePass()
+			select {
+			case <-ctx.Done():
+				return 0
+			case <-ctrl.unpauseCh:
+				continue
+			}
+		}
+		passRootCtx, passRootCancel := context.WithCancel(ctx)
+		ctrl.setPassCancel(passRootCancel)
+		pausedMidPass := false
+		finishPass := func() {
+			ctrl.setPassCancel(nil)
+			passRootCancel()
+			ctrl.releasePass()
+		}
+		// Close the pauseReq -> setPassCancel race window: if promote set
+		// pauseReq before setPassCancel registered, yield immediately.
+		if ctrl.pauseReq.Load() || ctrl.halted.Load() {
+			finishPass()
+			continue
+		}
+
 		// Check primary/standby database-list config parity before syncing.
-		manifestCtx, mCancel := context.WithTimeout(ctx, 15*time.Second)
+		manifestCtx, mCancel := context.WithTimeout(passRootCtx, 15*time.Second)
 		manifest, mErr := replica.FetchDatabasesManifest(manifestCtx, client, o.PeerURL)
 		mCancel()
 		if ctx.Err() != nil {
+			finishPass()
 			return 0
+		}
+		if passRootCtx.Err() != nil {
+			finishPass()
+			continue
 		}
 		if mErr == nil {
 			configMatch := slices.Equal(manifest.Configured, wantDBs)
@@ -501,8 +555,12 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			if stopped[f.Name] {
 				continue
 			}
+			if passRootCtx.Err() != nil {
+				pausedMidPass = true
+				break
+			}
 			passStart := time.Now()
-			passCtx, cancel := context.WithTimeout(ctx, replicaPassTimeout)
+			passCtx, cancel := context.WithTimeout(passRootCtx, replicaPassTimeout)
 			st, err := f.SyncOnce(passCtx)
 			cancel()
 			dur := time.Since(passStart)
@@ -510,7 +568,12 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				dur = st.Duration
 			}
 			if ctx.Err() != nil {
+				finishPass()
 				return 0
+			}
+			if passRootCtx.Err() != nil {
+				pausedMidPass = true
+				break
 			}
 			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) ||
 				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrSourceStale) ||
@@ -521,6 +584,7 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				slog.Error("replication standby: copy needs an operator; no longer following it", "db", f.Name, "path", f.Path, "error", err)
 				stopped[f.Name] = true
 				if len(stopped) == len(followers) {
+					finishPass()
 					return 1
 				}
 				continue
@@ -560,40 +624,51 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 		}
 
 		// C1: replicate Caddy TLS certificates over peer mTLS when enabled.
-		if o.CaddyDataDir != "" {
+		if !pausedMidPass && o.CaddyDataDir != "" {
 			certStart := time.Now()
-			certCtx, cCancel := context.WithTimeout(ctx, 30*time.Second)
+			certCtx, cCancel := context.WithTimeout(passRootCtx, 30*time.Second)
 			cst, cerr := replica.SyncCertsOnce(certCtx, client, o.PeerURL, o.CaddyDataDir)
 			cCancel()
 			if ctx.Err() != nil {
+				finishPass()
 				return 0
 			}
-			cDur := time.Since(certStart)
-			if cst.Duration > 0 {
-				cDur = cst.Duration
-			}
-			if cerr != nil {
-				code := "cert_sync_failed"
-				if errors.Is(cerr, replica.ErrEmptyCerts) {
-					code = "certs_empty"
-				} else if errors.Is(cerr, replica.ErrCertsDisabled) {
-					code = "certs_disabled"
-				}
-				status.recordCertPass(0, false, cDur, code)
-				if errors.Is(cerr, replica.ErrEmptyCerts) || errors.Is(cerr, replica.ErrCertsDisabled) {
-					slog.Info("replication standby: certs not yet available", "reason", cerr)
-				} else {
-					slog.Warn("replication standby: cert sync failed", "error", cerr)
-				}
+			if passRootCtx.Err() != nil {
+				pausedMidPass = true
 			} else {
-				status.recordCertPass(cst.Files, cst.Verified, cDur, "")
-				slog.Info("replication standby: certs synced", "files", cst.Files, "updated", cst.Updated, "pruned", cst.Pruned, "duration_ms", cDur.Milliseconds())
+				cDur := time.Since(certStart)
+				if cst.Duration > 0 {
+					cDur = cst.Duration
+				}
+				if cerr != nil {
+					code := "cert_sync_failed"
+					if errors.Is(cerr, replica.ErrEmptyCerts) {
+						code = "certs_empty"
+					} else if errors.Is(cerr, replica.ErrCertsDisabled) {
+						code = "certs_disabled"
+					}
+					status.recordCertPass(0, false, cDur, code)
+					if errors.Is(cerr, replica.ErrEmptyCerts) || errors.Is(cerr, replica.ErrCertsDisabled) {
+						slog.Info("replication standby: certs not yet available", "reason", cerr)
+					} else {
+						slog.Warn("replication standby: cert sync failed", "error", cerr)
+					}
+				} else {
+					status.recordCertPass(cst.Files, cst.Verified, cDur, "")
+					slog.Info("replication standby: certs synced", "files", cst.Files, "updated", cst.Updated, "pruned", cst.Pruned, "duration_ms", cDur.Milliseconds())
+				}
 			}
 		}
+		finishPass()
+		if pausedMidPass {
+			continue
+		}
+		timer := time.NewTimer(o.Interval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return 0
-		case <-time.After(o.Interval):
+		case <-timer.C:
 		}
 	}
 }

@@ -150,8 +150,14 @@ func (f *Follower) blockPages() int {
 }
 
 // CheckCopy reports whether path can be followed: either no database exists
-// there yet, or it carries a readable replica marker. It changes nothing.
+// there yet, or it carries a readable replica marker without a primary
+// .replica-source identity file. It changes nothing.
 func CheckCopy(path string) error {
+	if _, err := os.Lstat(path + IdentitySuffix); err == nil {
+		return fmt.Errorf("%w: source identity file %s is present", ErrNotReplica, path+IdentitySuffix)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	raw, err := os.ReadFile(path + MarkerSuffix)
 	if err == nil {
 		_, _, err = parseIdentity(raw)

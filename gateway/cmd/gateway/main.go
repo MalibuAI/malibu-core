@@ -176,18 +176,20 @@ func main() {
 		os.Exit(1)
 	}
 	if requireExistingDB {
-		if err := checkRequireExistingDB(cfg.Storage.DBPath); err != nil {
-			slog.Error("refusing to initialize empty primary database",
-				"env", envRequireExistingDB, "path", cfg.Storage.DBPath, "error", err)
-			if *checkOnly {
-				stop()
-				os.Exit(1)
+		for _, dbPath := range localDatabases(&cfg) {
+			if err := checkRequireExistingDB(dbPath); err != nil {
+				slog.Error("refusing to initialize empty primary database",
+					"env", envRequireExistingDB, "path", dbPath, "error", err)
+				if *checkOnly {
+					stop()
+					os.Exit(1)
+				}
+				// Hold cleanly without acquiring the lock, opening any listener,
+				// or touching gateway-data until SIGTERM (e.g., switch to standby
+				// compose or run db-import).
+				waitForShutdownSignal(ctx, stop)
+				os.Exit(0)
 			}
-			// Hold cleanly without acquiring the lock, opening any listener,
-			// or touching gateway-data until SIGTERM (e.g., switch to standby
-			// compose or run db-import).
-			waitForShutdownSignal(ctx, stop)
-			os.Exit(1)
 		}
 	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
@@ -219,12 +221,12 @@ func main() {
 
 	var (
 		storeCloseOnce     sync.Once
-		sourcesCloseOnce   sync.Once
 		journalCloseOnce   sync.Once
 		readStoreCloseOnce sync.Once
-		peerCloseOnce      sync.Once
 		sellerCloseOnce    sync.Once
 		lifecycleMu        sync.Mutex
+		peerServerClosed   bool
+		sourcesClosed      bool
 		activePeerServer   *peerServer
 		activeSellerStop   func()
 		activeRouter       *router.Server
@@ -247,19 +249,31 @@ func main() {
 	// StartGeneration writes the database header once. Sources are closed
 	// after the peer listener and before the store.
 	replSources := map[string]*replica.Source{}
-	closeSources := func() {
-		sourcesCloseOnce.Do(func() {
-			lifecycleMu.Lock()
-			srcs := make([]*replica.Source, 0, len(replSources))
-			for _, s := range replSources {
-				srcs = append(srcs, s)
-			}
+	closeSourcesErr := func() error {
+		lifecycleMu.Lock()
+		if sourcesClosed {
 			lifecycleMu.Unlock()
-			for _, s := range srcs {
-				_ = s.Close()
+			return nil
+		}
+		srcs := make([]*replica.Source, 0, len(replSources))
+		for _, s := range replSources {
+			srcs = append(srcs, s)
+		}
+		lifecycleMu.Unlock()
+		var firstErr error
+		for _, s := range srcs {
+			if err := s.Close(); err != nil && firstErr == nil {
+				firstErr = err
 			}
-		})
+		}
+		if firstErr == nil {
+			lifecycleMu.Lock()
+			sourcesClosed = true
+			lifecycleMu.Unlock()
+		}
+		return firstErr
 	}
+	closeSources := func() { _ = closeSourcesErr() }
 	defer closeSources()
 	if repl.Role == rolePrimary && !*checkOnly {
 		if err := store.SetWALAutoCheckpoint(ctx, primaryWALAutoCheckpointPages); err != nil {
@@ -350,16 +364,25 @@ func main() {
 	}
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	defer bgCancel()
-	closePeerServer := func() {
-		peerCloseOnce.Do(func() {
-			lifecycleMu.Lock()
-			ps := activePeerServer
+	closePeerServerErr := func() error {
+		lifecycleMu.Lock()
+		if peerServerClosed {
 			lifecycleMu.Unlock()
-			if ps != nil {
-				_ = ps.Close()
+			return nil
+		}
+		ps := activePeerServer
+		lifecycleMu.Unlock()
+		if ps != nil {
+			if err := ps.Close(); err != nil {
+				return err
 			}
-		})
+		}
+		lifecycleMu.Lock()
+		peerServerClosed = true
+		lifecycleMu.Unlock()
+		return nil
 	}
+	closePeerServer := func() { _ = closePeerServerErr() }
 	closeSeller := func() {
 		sellerCloseOnce.Do(func() {
 			lifecycleMu.Lock()
@@ -402,9 +425,30 @@ func main() {
 					if rtr != nil {
 						rtr.StopBackgroundLoops()
 					}
-					closePeerServer()
+					// Abort before closing stores or wiping files if a peer
+					// replication pass still holds a source open.
+					if err := closePeerServerErr(); err != nil {
+						return nil, fmt.Errorf("close peer server: %w", err)
+					}
+					if err := closeSourcesErr(); err != nil {
+						return nil, fmt.Errorf("close replication sources: %w", err)
+					}
+					if rtr != nil {
+						drainCtx, drainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
+						var drainWG sync.WaitGroup
+						drainWG.Add(2)
+						go func() {
+							defer drainWG.Done()
+							rtr.DrainDemandTelemetry(drainCtx)
+						}()
+						go func() {
+							defer drainWG.Done()
+							rtr.DrainSupportBackground(drainCtx)
+						}()
+						drainWG.Wait()
+						drainCancel()
+					}
 					closeSeller()
-					closeSources()
 					closeReadStore()
 					closeJournal()
 					closeStore()
@@ -615,8 +659,9 @@ func main() {
 	// a health gate in front moves traffic away; a second SIGTERM/SIGINT
 	// ends the process at once (default handling is restored above).
 	gatewayRouter.MarkNotReady()
-	if !listenFailed.Load() {
-		// Nothing to keep serving when the listener never came up.
+	if !listenFailed.Load() && !gatewayRouter.ReplicationDemotingOrDemoted() {
+		// Nothing to keep serving when the listener never came up or demote-reset
+		// already closed stores and wiped primary databases.
 		preDrainWait(opts.PreDrain, time.Sleep)
 	}
 	gatewayRouter.StopBackgroundLoops()

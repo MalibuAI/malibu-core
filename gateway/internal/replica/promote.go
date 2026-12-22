@@ -62,9 +62,10 @@ type PromoteTarget struct {
 // untouched during PromoteBatch so operators can recover cleanly on partial
 // failure.
 type PromoteBatchReport struct {
-	Promoted  []string `json:"promoted"`
-	Failed    string   `json:"failed,omitempty"`
-	Untouched []string `json:"untouched"`
+	Promoted      []string `json:"promoted"`
+	Failed        string   `json:"failed,omitempty"`
+	Untouched     []string `json:"untouched"`
+	CommitStarted bool     `json:"commit_started,omitempty"`
 }
 
 // PromoteBatch acquires exclusive copy locks for every target in sorted Name
@@ -135,6 +136,7 @@ func PromoteBatch(ctx context.Context, targets []PromoteTarget, dryRun bool) ([]
 	}
 
 	// Phase 2: commit promotion across all targets while still holding all locks.
+	report.CommitStarted = true
 	results := make([]PromoteResult, len(sorted))
 	for i, t := range sorted {
 		opts := t.Options

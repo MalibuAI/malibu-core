@@ -369,6 +369,10 @@ func TestReplicationDemoteResetGuardrailsAndIdempotency(t *testing.T) {
 	if demoteCalls.Load() != 1 {
 		t.Fatalf("demoteCalls = %d, want 1", demoteCalls.Load())
 	}
+	// Idempotent retry with mismatched generations fails with 409.
+	if rr := post("/admin/replication/demote-reset", "Bearer op_secret", `{"confirm":"reset-fenced-primary","expected_generations":{"gateway":"abcd1234/9","seller":"ef001122/3"}}`); rr.Code != http.StatusConflict {
+		t.Fatalf("idempotent retry mismatch = %d, want 409", rr.Code)
+	}
 	// Idempotent retry returns 200 without calling hook again.
 	rr2 := post("/admin/replication/demote-reset", "Bearer op_secret", validBody)
 	if rr2.Code != http.StatusOK || !bytes.Contains(rr2.Body.Bytes(), []byte(`"already_demoted":true`)) {
@@ -393,5 +397,52 @@ func TestReplicationDemoteResetGuardrailsAndIdempotency(t *testing.T) {
 	}
 	if shutdownCalls.Load() != 1 {
 		t.Fatalf("shutdownCalls = %d, want 1", shutdownCalls.Load())
+	}
+}
+
+func TestReplicationDemoteResetRetryAfterTransientError(t *testing.T) {
+	var attempts atomic.Int32
+	h, _ := newReadinessHarness(t, func(cfg *config.Config) {
+		cfg.Coordinator.OperatorKey = "op_secret"
+	}, WithReplicationFence(ReplicationFenceHooks{
+		Role: "primary",
+		Generations: func() map[string]string {
+			return map[string]string{"gateway": "abcd1234/5"}
+		},
+		DemoteReset: func(ctx context.Context) ([]string, error) {
+			if attempts.Add(1) == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			return []string{"/var/lib/malibu-gateway/gateway.db"}, nil
+		},
+	}))
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer op_secret")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	if rr := post("/admin/replication/fence", `{"drain_timeout_seconds":2}`); rr.Code != http.StatusOK {
+		t.Fatalf("fence = %d", rr.Code)
+	}
+	body := `{"confirm":"reset-fenced-primary","expected_generations":{"gateway":"abcd1234/5"}}`
+	if rr := post("/admin/replication/demote-reset", body); rr.Code != http.StatusInternalServerError {
+		t.Fatalf("first attempt = %d, want 500", rr.Code)
+	}
+	// Unfence must remain permanently blocked after partial/failed demote.
+	if rr := post("/admin/replication/unfence", `{}`); rr.Code != http.StatusConflict {
+		t.Fatalf("unfence after failed demote = %d, want 409", rr.Code)
+	}
+	// Retry with mismatched generations must be rejected.
+	if rr := post("/admin/replication/demote-reset", `{"confirm":"reset-fenced-primary","expected_generations":{"gateway":"abcd1234/6"}}`); rr.Code != http.StatusConflict {
+		t.Fatalf("mismatched retry = %d, want 409", rr.Code)
+	}
+	// Retry with exact same generations succeeds.
+	if rr := post("/admin/replication/demote-reset", body); rr.Code != http.StatusOK {
+		t.Fatalf("second attempt = %d (%s), want 200", rr.Code, rr.Body.String())
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
 	}
 }

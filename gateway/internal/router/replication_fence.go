@@ -30,17 +30,19 @@ type ReplicationFenceHooks struct {
 }
 
 type replicationFenceState struct {
-	mu            sync.Mutex
-	fenced        atomic.Bool
-	drained       atomic.Bool
-	demoting      bool
-	demoted       bool
-	demoteRemoved []string
-	inFlight      atomic.Int64
-	bgInFlight    atomic.Int64
-	epoch         uint64
-	drainCancel   context.CancelFunc
-	hooks         ReplicationFenceHooks
+	mu                 sync.Mutex
+	fenced             atomic.Bool
+	drained            atomic.Bool
+	demoting           bool
+	demoted            bool
+	demoteRunning      bool
+	demoteExpectedGens map[string]string
+	demoteRemoved      []string
+	inFlight           atomic.Int64
+	bgInFlight         atomic.Int64
+	epoch              uint64
+	drainCancel        context.CancelFunc
+	hooks              ReplicationFenceHooks
 }
 
 // WithReplicationFence wires primary replication fence/unfence/status hooks
@@ -62,6 +64,18 @@ func (s *Server) ReplicationFenced() bool {
 // source-level HashRest bypass activation.
 func (s *Server) ReplicationFenceDrained() bool {
 	return s != nil && s.replicationFence.fenced.Load() && s.replicationFence.drained.Load()
+}
+
+// ReplicationDemotingOrDemoted reports whether demote-reset has started or
+// finished on this primary.
+func (s *Server) ReplicationDemotingOrDemoted() bool {
+	if s == nil {
+		return false
+	}
+	s.replicationFence.mu.Lock()
+	v := s.replicationFence.demoting || s.replicationFence.demoted
+	s.replicationFence.mu.Unlock()
+	return v
 }
 
 // SetReplicationFenced toggles the replication fence flag and updates any
@@ -583,6 +597,11 @@ func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *htt
 
 	s.replicationFence.mu.Lock()
 	if s.replicationFence.demoted {
+		if !sameStringMap(s.replicationFence.demoteExpectedGens, req.ExpectedGenerations) {
+			s.replicationFence.mu.Unlock()
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_generation_mismatch", "Primary generations do not match demoted expected_generations")
+			return
+		}
 		removed := append([]string(nil), s.replicationFence.demoteRemoved...)
 		s.replicationFence.mu.Unlock()
 		w.Header().Set("Cache-Control", "no-store")
@@ -594,58 +613,69 @@ func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *htt
 		})
 		return
 	}
-	if s.replicationFence.demoting {
+	if s.replicationFence.demoteRunning {
 		s.replicationFence.mu.Unlock()
 		writeError(w, http.StatusConflict, "invalid_request_error", "replication_demote_in_progress", "Primary demote-reset is already in progress")
 		return
 	}
-	if !s.replicationFence.fenced.Load() || !s.replicationFence.drained.Load() {
+	if s.replicationFence.demoting {
+		// Retry after a transient close/wipe failure (e.g., ErrSourceBusy or
+		// temporary filesystem error): require exact same expected_generations.
+		if !sameStringMap(s.replicationFence.demoteExpectedGens, req.ExpectedGenerations) {
+			s.replicationFence.mu.Unlock()
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_generation_mismatch", "Primary generations do not match demoting expected_generations")
+			return
+		}
+		s.replicationFence.demoteRunning = true
 		s.replicationFence.mu.Unlock()
-		writeError(w, http.StatusConflict, "invalid_request_error", "replication_not_fenced_drained", "Primary must be fenced and drained before demote-reset")
-		return
-	}
-	if s.InFlightBuyerRequests() > 0 || s.BackgroundWritersInFlight() > 0 {
-		s.replicationFence.mu.Unlock()
-		writeError(w, http.StatusConflict, "invalid_request_error", "replication_requests_in_flight", "Primary still has in-flight requests or background writers")
-		return
-	}
-	unsealed, quarantined, malformed, tornTails, err := s.JournalStatus()
-	if err != nil || unsealed != 0 || quarantined != 0 || malformed != 0 || tornTails != 0 {
-		s.replicationFence.mu.Unlock()
-		writeError(w, http.StatusConflict, "invalid_request_error", "replication_journal_not_empty", "Settlement journal must be clean before demote-reset")
-		return
-	}
-	actual := s.replicationGenerations()
-	if len(actual) == 0 || len(actual) != len(req.ExpectedGenerations) {
-		s.replicationFence.mu.Unlock()
-		writeError(w, http.StatusConflict, "invalid_request_error", "replication_generation_mismatch", "Primary generations do not match expected_generations")
-		return
-	}
-	for name, wantGen := range req.ExpectedGenerations {
-		if gotGen, ok := actual[name]; !ok || gotGen != wantGen || wantGen == "" {
+	} else {
+		if !s.replicationFence.fenced.Load() || !s.replicationFence.drained.Load() {
+			s.replicationFence.mu.Unlock()
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_not_fenced_drained", "Primary must be fenced and drained before demote-reset")
+			return
+		}
+		if s.InFlightBuyerRequests() > 0 || s.BackgroundWritersInFlight() > 0 {
+			s.replicationFence.mu.Unlock()
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_requests_in_flight", "Primary still has in-flight requests or background writers")
+			return
+		}
+		unsealed, quarantined, malformed, tornTails, err := s.JournalStatus()
+		if err != nil || unsealed != 0 || quarantined != 0 || malformed != 0 || tornTails != 0 {
+			s.replicationFence.mu.Unlock()
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_journal_not_empty", "Settlement journal must be clean before demote-reset")
+			return
+		}
+		actual := s.replicationGenerations()
+		if len(actual) == 0 || !sameStringMap(actual, req.ExpectedGenerations) {
 			s.replicationFence.mu.Unlock()
 			writeError(w, http.StatusConflict, "invalid_request_error", "replication_generation_mismatch", "Primary generations do not match expected_generations")
 			return
 		}
+		// Mark demoting irreversibly before closing stores or removing files so
+		// unfence can never reopen a partially torn-down primary.
+		s.replicationFence.demoting = true
+		s.replicationFence.demoteRunning = true
+		s.replicationFence.demoteExpectedGens = copyStringMap(req.ExpectedGenerations)
+		s.replicationFence.epoch++
+		if s.replicationFence.drainCancel != nil {
+			s.replicationFence.drainCancel()
+			s.replicationFence.drainCancel = nil
+		}
+		s.MarkNotReady()
+		s.replicationFence.mu.Unlock()
 	}
-	// Mark demoting irreversibly before closing stores or removing files so
-	// unfence can never reopen a partially torn-down primary.
-	s.replicationFence.demoting = true
-	s.replicationFence.epoch++
-	if s.replicationFence.drainCancel != nil {
-		s.replicationFence.drainCancel()
-		s.replicationFence.drainCancel = nil
-	}
-	s.MarkNotReady()
-	s.replicationFence.mu.Unlock()
 
 	removed, err := s.replicationFence.hooks.DemoteReset(r.Context())
 	if err != nil {
+		s.replicationFence.mu.Lock()
+		s.replicationFence.demoteRunning = false
+		s.replicationFence.mu.Unlock()
 		slog.Error("replication demote-reset failed; primary remains irreversibly demoting", "error", err)
 		writeError(w, http.StatusInternalServerError, "server_error", "demote_reset_failed", "Failed to reset demoted primary databases")
 		return
 	}
 	s.replicationFence.mu.Lock()
+	s.replicationFence.demoteRunning = false
 	s.replicationFence.demoted = true
 	s.replicationFence.demoteRemoved = append([]string(nil), removed...)
 	s.replicationFence.mu.Unlock()
@@ -666,4 +696,25 @@ func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *htt
 			s.replicationFence.hooks.TriggerShutdown()
 		}()
 	}
+}
+
+func sameStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va == "" || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func copyStringMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }

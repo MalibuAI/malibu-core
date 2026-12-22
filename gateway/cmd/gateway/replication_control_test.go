@@ -81,8 +81,23 @@ func TestCheckRequireExistingDB(t *testing.T) {
 		t.Fatalf("directory: got %v, want ErrExistingDBRequired", err)
 	}
 	realDB := filepath.Join(dir, "real.db")
-	if err := os.WriteFile(realDB, []byte("sqlite-bytes"), 0o600); err != nil {
+	validHeader := append([]byte(sqliteMagicHeader), make([]byte, sqliteHeaderSize-len(sqliteMagicHeader))...)
+	if err := os.WriteFile(realDB, validHeader, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	badMagic := filepath.Join(dir, "badmagic.db")
+	if err := os.WriteFile(badMagic, make([]byte, sqliteHeaderSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRequireExistingDB(badMagic); !errors.Is(err, ErrExistingDBRequired) {
+		t.Fatalf("bad magic header: got %v, want ErrExistingDBRequired", err)
+	}
+	shortDB := filepath.Join(dir, "short.db")
+	if err := os.WriteFile(shortDB, []byte(sqliteMagicHeader), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRequireExistingDB(shortDB); !errors.Is(err, ErrExistingDBRequired) {
+		t.Fatalf("truncated file: got %v, want ErrExistingDBRequired", err)
 	}
 	link := filepath.Join(dir, "link.db")
 	if err := os.Symlink(realDB, link); err != nil {
@@ -334,5 +349,79 @@ func TestWipeDemotedPrimaryDBs(t *testing.T) {
 	}
 	if _, err := wipeDemotedPrimaryDBs([]string{dbPath}); err == nil || !strings.Contains(err.Error(), "non-regular") {
 		t.Fatalf("expected symlink refusal, got %v", err)
+	}
+}
+
+func TestReplicaCheckCopyRefusesSourceIdentity(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "gateway.db")
+	if err := os.WriteFile(dbPath+replica.IdentitySuffix, []byte("id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.CheckCopy(dbPath); !errors.Is(err, replica.ErrNotReplica) {
+		t.Fatalf("CheckCopy with .replica-source = %v, want ErrNotReplica", err)
+	}
+}
+
+func TestStandbyHTTPPromoteHaltsOnFirstDBCommitFailureAndRetriesCleanly(t *testing.T) {
+	dir := t.TempDir()
+	// Verify partial-promote tracking via completedDBs + sync_final=false retry.
+	db1 := filepath.Join(dir, "gateway.db")
+	db2 := filepath.Join(dir, "seller.db")
+	for _, p := range []string{db1, db2} {
+		s, err := sqlite.Open(context.Background(), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = s.Close()
+		src, err := startSource(filepath.Base(p), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = src.Close()
+		// Move .replica-source -> .replica (simulating verified standby copy).
+		srcRaw, err := os.ReadFile(p + replica.IdentitySuffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p + replica.IdentitySuffix); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p+replica.MarkerSuffix, srcRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Mark db1 as already promoted (as if DB1 succeeded before DB2 failed).
+	if err := os.Rename(db1+replica.MarkerSuffix, db1+replica.IdentitySuffix); err != nil {
+		t.Fatal(err)
+	}
+	opts := replicationOptions{Role: roleStandby, PeerURL: "https://127.0.0.1:1"}
+	dbs := map[string]string{"gateway": db1, "seller": db2}
+	ctrl := newStandbyController(opts, dbs, "op-token", newStandbyStatus([]string{"gateway", "seller"}, false, "test"))
+	ctrl.halted.Store(true)
+	ctrl.completedDBs["gateway"] = replica.PromoteResult{
+		DBPath:   db1,
+		Identity: replica.Identity{Generation: 2},
+	}
+
+	h := ctrl.handler()
+	// sync_final=true must be refused while halted.
+	r1 := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(`{"dry_run":false,"sync_final":true}`))
+	r1.Header.Set("Authorization", "Bearer op-token")
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, r1)
+	if rr1.Code != http.StatusConflict {
+		t.Fatalf("halted sync_final=true = %d (%s), want 409", rr1.Code, rr1.Body.String())
+	}
+	// sync_final=false skips already-promoted db1 and finishes db2 cleanly.
+	r2 := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(`{"dry_run":false,"sync_final":false}`))
+	r2.Header.Set("Authorization", "Bearer op-token")
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, r2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("halted sync_final=false retry = %d (%s), want 200", rr2.Code, rr2.Body.String())
+	}
+	if !ctrl.promoted.Load() {
+		t.Fatal("expected promoted=true after retry")
 	}
 }

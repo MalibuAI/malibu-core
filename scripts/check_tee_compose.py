@@ -2700,7 +2700,11 @@ def check_standby(
         if svc_name != "peer-key-init" and any(isinstance(v, dict) and str(v.get("source", "")).rstrip("/") in ("/var/run", "/run", "/") for v in svols):
             errors.append(f"docker-compose.standby.yaml: {svc_name} must not bind-mount a parent directory of dstack.sock")
     st_cf = (standby_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
+    st_cf_lines = [ln for ln in st_cf.splitlines() if not ln.lstrip().startswith("#")]
+    st_cf_nc = "\n".join(st_cf_lines)
     for req_cf in (
+        "admin off",
+        "persist_config off",
         "auto_https off",
         f"grace_period {CADDY_GRACE_PERIOD}",
         f"servers :{PUBLISHED_PORT}",
@@ -2711,13 +2715,31 @@ def check_standby(
         f"reverse_proxy {STANDBY_NETNS_IP}:{GATEWAY_PORT}",
         'respond "standby" 503',
     ):
-        if req_cf not in st_cf:
+        if req_cf not in st_cf_nc:
             errors.append(f"docker-compose.standby.yaml: caddyfile missing {req_cf!r}")
-    for forbidden_cf in ("https_port", "issuer acme", "/readyz", "/metrics"):
-        if forbidden_cf in st_cf:
+    rp_count = len(re.findall(r"^\s*reverse_proxy\b", st_cf_nc, re.M))
+    if rp_count != 2:
+        errors.append(f"docker-compose.standby.yaml: caddyfile must contain exactly 2 reverse_proxy directives, found {rp_count}")
+    for forbidden_cf in (
+        "https_port",
+        "issuer acme",
+        "trusted_proxies",
+        "path_regexp",
+        "https://",
+        "/readyz",
+        "/metrics",
+        "/admin/replication/demote-reset",
+        "/admin/replication/fence",
+        "/admin/replication/unfence",
+    ):
+        if forbidden_cf in st_cf_nc:
             errors.append(f"docker-compose.standby.yaml: caddyfile must not contain {forbidden_cf!r}")
-    if re.search(r"(?<![0-9])443(?![0-9])", st_cf):
+    if re.search(r"(?<![0-9])0*443(?![0-9])", st_cf_nc):
         errors.append("docker-compose.standby.yaml: caddyfile must not contain port 443")
+    if re.search(r"^\s*tls\b", st_cf_nc, re.M):
+        errors.append("docker-compose.standby.yaml: caddyfile must not contain a tls directive")
+    if re.search(r"^\s*path\s+[^\n]*\*", st_cf_nc, re.M):
+        errors.append("docker-compose.standby.yaml: caddyfile must not use wildcard path globs")
     gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",
         "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",

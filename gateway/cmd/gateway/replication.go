@@ -444,12 +444,13 @@ func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs ma
 			slog.Error("replication standby: status listener", "address", o.StandbyListen, "error", err)
 			return 1
 		}
-		// WriteTimeout is intentionally 0 so POST /admin/replication/promote
-		// can run a synchronous sync-final pass without aborting mid-response.
+		// WriteTimeout bounds unauthenticated /healthz and 401 reads; handlePromote
+		// extends the write deadline per-request after bearer authentication.
 		statusSrv := &http.Server{
 			Handler:           ctrl.handler(),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      30 * time.Second,
 			IdleTimeout:       60 * time.Second,
 			MaxHeaderBytes:    8 << 10,
 		}
@@ -478,14 +479,16 @@ func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs ma
 			<-ctx.Done()
 			return 0
 		}
-		ctrl.passMu.Lock()
+		if err := ctrl.acquirePass(ctx); err != nil {
+			return 0
+		}
 		if ctrl.halted.Load() {
-			ctrl.passMu.Unlock()
+			ctrl.releasePass()
 			<-ctx.Done()
 			return 0
 		}
 		if ctrl.pauseReq.Load() {
-			ctrl.passMu.Unlock()
+			ctrl.releasePass()
 			select {
 			case <-ctx.Done():
 				return 0
@@ -499,7 +502,13 @@ func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs ma
 		finishPass := func() {
 			ctrl.setPassCancel(nil)
 			passRootCancel()
-			ctrl.passMu.Unlock()
+			ctrl.releasePass()
+		}
+		// Close the pauseReq -> setPassCancel race window: if promote set
+		// pauseReq before setPassCancel registered, yield immediately.
+		if ctrl.pauseReq.Load() || ctrl.halted.Load() {
+			finishPass()
+			continue
 		}
 
 		// Check primary/standby database-list config parity before syncing.

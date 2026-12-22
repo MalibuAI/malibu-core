@@ -94,8 +94,8 @@ validate_origin_url() {
   python3 -B - "$label" "$raw" <<'PY'
 import sys, urllib.parse
 label, raw = sys.argv[1], sys.argv[2]
-if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in raw):
-    raise SystemExit(f"{label} must not contain whitespace, control characters, or backslashes")
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in ("\\", "{", "}") for ch in raw):
+    raise SystemExit(f"{label} must not contain whitespace, control characters, backslashes, or braces")
 p = urllib.parse.urlsplit(raw)
 try:
     _ = p.port
@@ -202,6 +202,9 @@ fi
 if [[ -n "$standby_url" ]]; then
   validate_origin_url "--standby-url" "$standby_url"
 fi
+if [[ -n "$roll_marker" && "$roll_marker" == -* ]]; then
+  die "--roll-marker must not start with '-'"
+fi
 if [[ -n "$roll_marker_ssh" ]]; then
   if [[ "$roll_marker_ssh" == -* || ! "$roll_marker_ssh" =~ ^[A-Za-z0-9._@-]{1,128}$ ]]; then
     die "--roll-marker-ssh has invalid characters"
@@ -241,8 +244,8 @@ if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
 os.unlink(path)
 PY
 )"
-    if ! env -u GATEWAY_OPERATOR_KEY "$ssh_bin" -n -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
-      "python3 -c 'import base64; exec(base64.b64decode(\"${remote_rm_b64}\"))' '${roll_marker}'" </dev/null; then
+    if ! env -u GATEWAY_OPERATOR_KEY -u COORDINATOR_OPERATOR_KEY "$ssh_bin" -n -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
+      "python3 -I -B -c 'import base64; exec(base64.b64decode(\"${remote_rm_b64}\"))' '${roll_marker}'" </dev/null; then
       printf '[gateway-roll] WARNING: failed to remove remote roll marker %s on %s\n' "$roll_marker" "$roll_marker_ssh" >&2
       return 1
     fi
@@ -250,7 +253,7 @@ PY
     printf '[gateway-roll] removed remote roll marker %s on %s\n' "$roll_marker" "$roll_marker_ssh"
     return 0
   fi
-  rm -f "$roll_marker"
+  rm -f -- "$roll_marker"
   marker_written=false
   printf '[gateway-roll] removed roll marker %s\n' "$roll_marker"
 }
@@ -335,7 +338,7 @@ curl_with_auth() {
     umask 077
     printf 'header = "Authorization: Bearer %s"\n' "$key" > "$cfg"
   )
-  local -a args=(-q -sS -o "$out_file" -w '%{http_code}' -K "$cfg" -X "$method")
+  local -a args=(-q -g -sS -o "$out_file" -w '%{http_code}' -K "$cfg" -X "$method")
   if [[ -n "$extra_flag" ]]; then
     args+=("$extra_flag")
   fi
@@ -344,10 +347,11 @@ curl_with_auth() {
   else
     args+=(--max-time "${max_time:-20}")
   fi
-  args+=("$url")
-  local code
-  code="$(curl "${args[@]}")"
-  rm -f "$cfg"
+  args+=(--url "$url")
+  local code="000"
+  code="$(curl "${args[@]}")" || true
+  rm -f -- "$cfg"
+  [[ -n "$code" ]] || code="000"
   printf '%s' "$code"
 }
 
@@ -408,10 +412,11 @@ PY
 )"
     marker_written=true
     if ! (
-      cat "$payload_file" | env -u GATEWAY_OPERATOR_KEY "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
-        "python3 -c 'import base64; exec(base64.b64decode(\"${remote_b64}\"))' '${roll_marker}'"
+      cat "$payload_file" | env -u GATEWAY_OPERATOR_KEY -u COORDINATOR_OPERATOR_KEY "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
+        "python3 -I -B -c 'import base64; exec(base64.b64decode(\"${remote_b64}\"))' '${roll_marker}'"
     ); then
-      marker_written=false
+      # Keep marker_written=true so cleanup attempts an idempotent unlink in
+      # case SSH dropped after os.replace succeeded on the remote host.
       die "failed to write remote roll marker $roll_marker on $roll_marker_ssh"
     fi
     printf '[gateway-roll] wrote remote roll marker %s on %s (target=%s, ttl=%ss)\n' "$roll_marker" "$roll_marker_ssh" "$target_label" "$roll_marker_ttl"
@@ -581,24 +586,27 @@ PY
 
 check_standby_status() {
   local target_url="$1"
-  local require_verified="${2:-true}"
+  local mode_req="${2:-true}" # "true" (verified DBs + parity), "parity" (parity only), "false" (alive only)
   local resp_file="$tmp_root/standby-status.json"
   local code
   code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file")"
   [[ "$code" == "200" ]] || return 1
-  python3 -B - "$resp_file" "$require_verified" <<'PY'
+  python3 -B - "$resp_file" "$mode_req" <<'PY'
 import json, sys
-path, req_ver = sys.argv[1], sys.argv[2] == "true"
+path, mode_req = sys.argv[1], sys.argv[2]
 with open(path, encoding="utf-8") as f:
     d = json.load(f)
 if d.get("ok") is not True or d.get("role") != "standby":
     raise SystemExit(f"unexpected standby status: ok={d.get('ok')!r} role={d.get('role')!r}")
-if not req_ver:
+if mode_req == "false":
     print("[gateway-roll] standby alive (role=standby)")
     raise SystemExit(0)
 for pk in ("manifest_parity", "serving_parity", "certs_parity"):
     if d.get(pk) is not True:
         raise SystemExit(f"standby {pk}={d.get(pk)!r}")
+if mode_req == "parity":
+    print("[gateway-roll] standby parity OK (role=standby, manifest/serving/certs parity=true)")
+    raise SystemExit(0)
 dbs = d.get("databases")
 if not isinstance(dbs, dict) or not dbs:
     raise SystemExit("standby databases map empty")
@@ -612,6 +620,9 @@ PY
 wait_standby_ready() {
   local target_url="$1"
   local require_verified="${2:-true}"
+  local _op_check
+  _op_check="$(read_operator_key)"
+  [[ -n "$_op_check" ]] || die "operator key required (--operator-key-file or GATEWAY_OPERATOR_KEY)"
   local attempt
   for attempt in $(seq 1 36); do
     if check_standby_status "$target_url" "$require_verified" 2>/dev/null; then
@@ -619,7 +630,7 @@ wait_standby_ready() {
     fi
     sleep 5
   done
-  die "standby at $target_url did not report healthy role=standby within 180s"
+  die "standby at $target_url did not report healthy role=standby ($require_verified) within 180s"
 }
 
 do_standby_promote_http() {
@@ -627,8 +638,13 @@ do_standby_promote_http() {
   local dry_flag="$2"
   local resp_file="$tmp_root/standby-promote-${dry_flag}.json"
   local code
+  # 300s gives 60s headroom over the gateway's 240s standbyPromoteTimeout.
   code="$(curl_with_auth POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 300)"
   if [[ "$code" != "200" ]]; then
+    if [[ "$dry_flag" == "false" && ( "$code" == "500" || "$code" == "000" ) ]]; then
+      promoted_live=true
+      printf '[gateway-roll] CRITICAL: live promote returned HTTP %s; standby MAY be partially or fully promoted. Inspect %s/admin/replication/status before any unfence.\n' "$code" "$target_url" >&2
+    fi
     die "POST $target_url/admin/replication/promote (dry_run=$dry_flag) returned HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)"
   fi
   python3 -B - "$resp_file" "$dry_flag" <<'PY'
@@ -701,12 +717,17 @@ if d.get("ok") is not True or d.get("role") != "primary" or d.get("fenced") is n
 cur = d.get("sources")
 if not isinstance(cur, dict) or not cur:
     raise SystemExit("promoted primary missing sources")
+if set(cur.keys()) != set(prev.keys()):
+    raise SystemExit(f"promoted primary db set mismatch: prev={sorted(prev.keys())} cur={sorted(cur.keys())}")
 def parse_gen(s):
+    if not isinstance(s, str) or "/" not in s:
+        raise SystemExit(f"malformed generation string: {s!r}")
     ident, gen = s.rsplit("/", 1)
-    return ident, int(gen)
+    try:
+        return ident, int(gen)
+    except ValueError:
+        raise SystemExit(f"malformed generation counter: {s!r}")
 for name, old_s in prev.items():
-    if name not in cur:
-        raise SystemExit(f"promoted primary missing db {name}")
     old_id, old_gen = parse_gen(old_s)
     new_id, new_gen = parse_gen(cur[name])
     if new_id != old_id or new_gen <= old_gen:
@@ -742,8 +763,8 @@ with open(sys.argv[1], encoding="utf-8") as f:
 with open(sys.argv[2], encoding="utf-8") as f:
     want = json.load(f)
 i, total = sys.argv[3], sys.argv[4]
-if d.get("ok") is not True or d.get("role") != "primary" or d.get("fenced") is not False:
-    raise SystemExit(f"public probe {i}/{total} unhealthy: role={d.get('role')!r} fenced={d.get('fenced')!r}")
+if d.get("ok") is not True or d.get("role") != "primary" or d.get("fenced") is not False or d.get("draining") is not False:
+    raise SystemExit(f"public probe {i}/{total} unhealthy: role={d.get('role')!r} fenced={d.get('fenced')!r} draining={d.get('draining')!r}")
 if d.get("sources") != want:
     raise SystemExit(f"public probe {i}/{total} generation mismatch: got={d.get('sources')!r} want={want!r}")
 PY
@@ -954,12 +975,12 @@ PY
     ;;
   deploy-prod)
     stage_and_deploy prod "$prod_cvm_id" "$prod_env"
-    if [[ -n "$roll_marker" && -z "$roll_marker_ssh" && -f "$roll_marker" && ! -L "$roll_marker" ]]; then
+    if [[ -n "$roll_marker" ]]; then
       if [[ "$dry_run" == "true" ]]; then
         printf '[gateway-roll] DRY-RUN remove roll marker %s\n' "$roll_marker"
       else
-        rm -f "$roll_marker"
-        printf '[gateway-roll] removed roll marker %s\n' "$roll_marker"
+        marker_written=true
+        remove_roll_marker || true
       fi
     fi
     ;;
@@ -982,9 +1003,19 @@ PY
         die "--standby-cvm-id must differ from --prod-cvm-id during --mode $mode"
       fi
       validate_env_file "$tee_dir/docker-compose.standby.yaml" "$former_primary_standby_env"
-      if [[ "$standby_url" == "$primary_instance_url" || "$standby_url" == "$primary_url" || "$primary_instance_url" == "$primary_url" ]]; then
-        die "--primary-url, --primary-instance-url, and --standby-url must be distinct origins"
-      fi
+      python3 -B - "$primary_url" "$primary_instance_url" "$standby_url" <<'PY'
+import sys, urllib.parse
+def canon(raw):
+    p = urllib.parse.urlsplit(raw)
+    host = (p.hostname or "").lower()
+    port = p.port
+    if port is None:
+        port = 443 if p.scheme == "https" else 80
+    return (p.scheme.lower(), host, port)
+vals = [canon(x) for x in sys.argv[1:]]
+if len(set(vals)) != len(vals):
+    raise SystemExit("--primary-url, --primary-instance-url, and --standby-url must be distinct origins")
+PY
     fi
     check_working_tree_matches_to_ref
     run_preflight
@@ -1022,7 +1053,7 @@ PY
       verify_promoted_primary_gens "$standby_url" "$prev_gens_file" "$new_gens_file"
       do_demote_primary "$primary_instance_url" "$prev_gens_file"
       stage_and_deploy standby "$prod_cvm_id" "$former_primary_standby_env"
-      wait_standby_ready "$primary_instance_url" false
+      wait_standby_ready "$primary_instance_url" parity
       verify_public_primary_multi "$primary_url" "$new_gens_file"
       fenced_this_run=false
       remove_roll_marker

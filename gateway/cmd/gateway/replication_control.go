@@ -3,7 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,18 +18,24 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/replica"
 )
 
 const (
-	standbyPromoteTimeout     = 5 * time.Minute
+	// standbyPromoteTimeout (240s) leaves 60s headroom under gateway-roll.sh's
+	// 300s curl --max-time so proxy/TLS overhead never cuts off an active commit.
+	standbyPromoteTimeout     = 4 * time.Minute
+	standbyCommitTimeout      = 2 * time.Minute
 	maxStandbyControlBodySize = 4096
+	sqliteHeaderSize          = 100
+	sqliteMagicHeader         = "SQLite format 3\x00"
 )
 
 // ErrExistingDBRequired is returned when MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB=true
-// and the configured primary database path does not already contain a non-empty
-// regular file.
+// and a configured database path does not already contain a valid non-empty
+// regular SQLite file.
 var ErrExistingDBRequired = errors.New("existing non-empty database file required")
 
 func resolveRequireExistingDB(getenv func(string) string) (bool, error) {
@@ -45,7 +52,7 @@ func resolveRequireExistingDB(getenv func(string) string) (bool, error) {
 
 func checkRequireExistingDB(dbPath string) error {
 	if strings.TrimSpace(dbPath) == "" {
-		return fmt.Errorf("%w: storage.db_path is empty", ErrExistingDBRequired)
+		return fmt.Errorf("%w: database path is empty", ErrExistingDBRequired)
 	}
 	fi, err := os.Lstat(dbPath)
 	if err != nil {
@@ -57,16 +64,31 @@ func checkRequireExistingDB(dbPath string) error {
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("%w: %s is not a regular file", ErrExistingDBRequired, dbPath)
 	}
-	if fi.Size() == 0 {
-		return fmt.Errorf("%w: %s is empty", ErrExistingDBRequired, dbPath)
+	if fi.Size() < sqliteHeaderSize {
+		return fmt.Errorf("%w: %s is empty or truncated (%d bytes)", ErrExistingDBRequired, dbPath, fi.Size())
+	}
+	f, err := os.Open(dbPath)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", dbPath, err)
+	}
+	var header [len(sqliteMagicHeader)]byte
+	_, rerr := io.ReadFull(f, header[:])
+	_ = f.Close()
+	if rerr != nil {
+		return fmt.Errorf("%w: read header of %s: %v", ErrExistingDBRequired, dbPath, rerr)
+	}
+	if string(header[:]) != sqliteMagicHeader {
+		return fmt.Errorf("%w: %s does not have a valid SQLite header", ErrExistingDBRequired, dbPath)
 	}
 	return nil
 }
 
-// operatorBearerAuthorized mirrors router's constant-time bearer verification
-// without modifying router/auth_helpers.go (modeled by buyer-auth drift lock).
+// operatorBearerAuthorized mirrors router's constant-time SHA-256 HMAC bearer
+// verification (rejecting duplicate headers and untrimmed empty keys) without
+// modifying router/auth_helpers.go (modeled by buyer-auth drift lock).
 func operatorBearerAuthorized(h http.Header, expectedKey string) bool {
-	if strings.TrimSpace(expectedKey) == "" {
+	expected := strings.TrimSpace(expectedKey)
+	if expected == "" {
 		return false
 	}
 	values := h.Values("Authorization")
@@ -93,7 +115,9 @@ func operatorBearerAuthorized(h http.Header, expectedKey string) bool {
 	if token == "" || strings.ContainsAny(token, " \t\r\n") {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(expectedKey)) == 1
+	gotSum := sha256.Sum256([]byte(token))
+	wantSum := sha256.Sum256([]byte(expected))
+	return hmac.Equal(gotSum[:], wantSum[:])
 }
 
 func writeControlJSON(w http.ResponseWriter, code int, v any) {
@@ -145,7 +169,7 @@ type standbyController struct {
 	status      *standbyStatus
 
 	opMu       sync.Mutex
-	passMu     sync.Mutex
+	passSem    chan struct{}
 	cancelMu   sync.Mutex
 	passCancel context.CancelFunc
 
@@ -154,17 +178,38 @@ type standbyController struct {
 	promoted  atomic.Bool
 	unpauseCh chan struct{}
 
-	cachedMu   sync.Mutex
-	cachedResp *standbyPromoteResponse
+	cachedMu     sync.Mutex
+	cachedResp   *standbyPromoteResponse
+	completedDBs map[string]replica.PromoteResult
 }
 
 func newStandbyController(repl replicationOptions, dbs map[string]string, operatorKey string, status *standbyStatus) *standbyController {
+	sem := make(chan struct{}, 1)
+	sem <- struct{}{}
 	return &standbyController{
-		repl:        repl,
-		dbs:         dbs,
-		operatorKey: operatorKey,
-		status:      status,
-		unpauseCh:   make(chan struct{}, 1),
+		repl:         repl,
+		dbs:          dbs,
+		operatorKey:  operatorKey,
+		status:       status,
+		passSem:      sem,
+		unpauseCh:    make(chan struct{}, 1),
+		completedDBs: make(map[string]replica.PromoteResult),
+	}
+}
+
+func (c *standbyController) acquirePass(ctx context.Context) error {
+	select {
+	case <-c.passSem:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *standbyController) releasePass() {
+	select {
+	case c.passSem <- struct{}{}:
+	default:
 	}
 }
 
@@ -233,6 +278,10 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 		return
 	}
+	// Extend write deadline per-request only after bearer authorization passes.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(standbyPromoteTimeout + 30*time.Second))
+
 	var req standbyPromoteRequest
 	if r.Body != nil {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStandbyControlBodySize))
@@ -293,32 +342,41 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	// hold exclusive access without racing an automatic background pass.
 	c.pauseReq.Store(true)
 	c.cancelActivePass()
-	c.passMu.Lock()
+	waitCtx, waitCancel := context.WithTimeout(r.Context(), 30*time.Second)
+	err := c.acquirePass(waitCtx)
+	waitCancel()
+	if err != nil {
+		if !c.halted.Load() {
+			c.pauseReq.Store(false)
+			c.signalUnpause()
+		}
+		writeControlError(w, http.StatusConflict, "follower_pause_timeout", "Timed out waiting for active standby sync pass to pause")
+		return
+	}
 	keepHalted := c.halted.Load()
 	defer func() {
 		if !keepHalted {
 			c.pauseReq.Store(false)
 			c.signalUnpause()
 		}
-		c.passMu.Unlock()
+		c.releasePass()
 	}()
 
-	// If a previous promote committed partially (halted && !promoted), refuse
-	// sync-final (which would overwrite a partially promoted DB) and only allow
-	// dry-run or promote retry with sync_final=false to finish cleanup.
+	// If a previous promote entered Phase 2 and committed partially (halted &&
+	// !promoted), refuse sync-final (which would overwrite a promoted DB) and
+	// only allow retry with sync_final=false to finish remaining DBs.
 	if keepHalted && syncFinal {
 		writeControlError(w, http.StatusConflict, "follower_halted_partial_promote",
 			"Standby follower is halted after a partial promotion; retry promote with sync_final=false to complete cleanup")
 		return
 	}
 
-	promoteCtx, cancel := context.WithTimeout(r.Context(), standbyPromoteTimeout)
-	defer cancel()
-
 	var errBuf bytes.Buffer
 	var syncSummary *syncFinalSummary
 	if syncFinal {
-		ss, err := runSyncFinalCore(promoteCtx, c.repl, c.dbs, &errBuf)
+		syncCtx, syncCancel := context.WithTimeout(r.Context(), standbyPromoteTimeout)
+		ss, err := runSyncFinalCore(syncCtx, c.repl, c.dbs, &errBuf)
+		syncCancel()
 		if err != nil {
 			msg := strings.TrimSpace(err.Error())
 			if tail := lastNonEmptyLine(errBuf.String()); tail != "" {
@@ -331,27 +389,78 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		syncSummary = &ss
 	}
 
+	// Build remaining targets (skipping DBs that already completed promotion in
+	// an earlier partial attempt, after confirming their .replica-source exists).
+	c.cachedMu.Lock()
+	remaining := make(map[string]string, len(c.dbs))
+	alreadyDone := make(map[string]replica.PromoteResult, len(c.completedDBs))
+	for name, dbPath := range c.dbs {
+		if prev, ok := c.completedDBs[name]; ok {
+			if err := verifyPromotedSourcePresent(dbPath, req.MinGeneration, prev.Identity.Generation); err != nil {
+				c.cachedMu.Unlock()
+				writeControlError(w, http.StatusConflict, "partial_promote_state_invalid",
+					fmt.Sprintf("Previously promoted database %s failed verification: %v", name, err))
+				return
+			}
+			alreadyDone[name] = prev
+			continue
+		}
+		remaining[name] = dbPath
+	}
+	c.cachedMu.Unlock()
+
+	// Detach non-dry-run Phase 2 commit from client socket cancellation so a
+	// dropped TCP connection cannot split a multi-DB promotion mid-flight.
+	commitParent := r.Context()
+	if !req.DryRun {
+		commitParent = context.WithoutCancel(r.Context())
+	}
+	promoteCtx, promoteCancel := context.WithTimeout(commitParent, standbyCommitTimeout)
+	defer promoteCancel()
+
 	errBuf.Reset()
-	promSummary, err := runPromoteDBsCore(promoteCtx, c.dbs, c.repl.CaddyDataDir, req.DryRun, req.MinGeneration, &errBuf)
-	if err != nil {
-		slog.Error("standby HTTP promote failed", "dry_run", req.DryRun, "error", err)
-		if !req.DryRun && promSummary.Report != nil && len(promSummary.Report.Promoted) > 0 {
-			// Keep follower permanently halted so it can never write over a
-			// partially promoted database.
-			c.halted.Store(true)
-			keepHalted = true
-			writeControlJSON(w, http.StatusInternalServerError, standbyPromoteResponse{
-				OK:        false,
-				DryRun:    false,
-				Promoted:  false,
-				SyncFinal: syncSummary,
-				Databases: promSummary.Databases,
-				Report:    promSummary.Report,
-			})
+	promSummary := promoteSummary{
+		OK:        true,
+		DryRun:    req.DryRun,
+		Databases: make(map[string]replica.PromoteResult, len(c.dbs)),
+	}
+	for name, prev := range alreadyDone {
+		promSummary.Databases[name] = prev
+	}
+	if len(remaining) > 0 {
+		remSummary, err := runPromoteDBsCore(promoteCtx, remaining, c.repl.CaddyDataDir, req.DryRun, req.MinGeneration, &errBuf)
+		for name, res := range remSummary.Databases {
+			promSummary.Databases[name] = res
+		}
+		if err != nil {
+			slog.Error("standby HTTP promote failed", "dry_run", req.DryRun, "error", err)
+			mutated := !req.DryRun && remSummary.Report != nil && (remSummary.Report.CommitStarted || len(remSummary.Report.Promoted) > 0)
+			if mutated {
+				// Record every DB that finished cleanly and halt permanently so
+				// follower can never overwrite a partially promoted database and
+				// sync_final=false retry only finishes the remaining targets.
+				c.cachedMu.Lock()
+				for _, name := range remSummary.Report.Promoted {
+					if res, ok := remSummary.Databases[name]; ok {
+						c.completedDBs[name] = res
+					}
+				}
+				c.cachedMu.Unlock()
+				c.halted.Store(true)
+				keepHalted = true
+				writeControlJSON(w, http.StatusInternalServerError, standbyPromoteResponse{
+					OK:        false,
+					DryRun:    false,
+					Promoted:  false,
+					SyncFinal: syncSummary,
+					Databases: promSummary.Databases,
+					Report:    remSummary.Report,
+				})
+				return
+			}
+			writeControlError(w, http.StatusConflict, "promote_failed", err.Error())
 			return
 		}
-		writeControlError(w, http.StatusConflict, "promote_failed", err.Error())
-		return
 	}
 
 	resp := standbyPromoteResponse{
@@ -366,6 +475,9 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		c.halted.Store(true)
 		keepHalted = true
 		c.cachedMu.Lock()
+		for name, res := range promSummary.Databases {
+			c.completedDBs[name] = res
+		}
 		copied := resp
 		c.cachedResp = &copied
 		c.cachedMu.Unlock()
@@ -374,12 +486,35 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	writeControlJSON(w, http.StatusOK, resp)
 }
 
+func verifyPromotedSourcePresent(dbPath string, minGen, recordedGen uint64) error {
+	srcPath := dbPath + replica.IdentitySuffix
+	fi, err := os.Lstat(srcPath)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", srcPath)
+	}
+	if _, err := os.Lstat(dbPath + replica.MarkerSuffix); err == nil {
+		return fmt.Errorf("%s still present", dbPath+replica.MarkerSuffix)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if minGen > 0 && recordedGen < minGen {
+		return fmt.Errorf("recorded generation %d < min_generation %d", recordedGen, minGen)
+	}
+	return nil
+}
+
 func lastNonEmptyLine(s string) string {
 	lines := strings.Split(s, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		if t := strings.TrimSpace(lines[i]); t != "" {
 			if len(t) > 512 {
-				return t[:512]
+				t = t[:512]
+				for len(t) > 0 && !utf8.ValidString(t) {
+					t = t[:len(t)-1]
+				}
 			}
 			return t
 		}
@@ -422,12 +557,25 @@ func wipeDemotedPrimaryDBs(paths []string) ([]string, error) {
 			return removed, fmt.Errorf("database path must be absolute: %s", dbPath)
 		}
 		clean := filepath.Clean(dbPath)
+		dir := filepath.Dir(clean)
+		base := filepath.Base(clean)
+		if clean == "/" || base == "" || base == "." || base == "/" {
+			return removed, fmt.Errorf("refusing invalid database path: %s", dbPath)
+		}
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return removed, fmt.Errorf("stat dir %s: %w", dir, err)
+		}
+		if !dirInfo.Mode().IsDir() {
+			return removed, fmt.Errorf("refusing non-directory database parent: %s", dir)
+		}
 		if _, dup := seen[clean]; dup {
 			continue
 		}
 		seen[clean] = struct{}{}
-		dir := filepath.Dir(clean)
-		base := filepath.Base(clean)
 		dirs[dir] = struct{}{}
 
 		targets := []string{
@@ -449,10 +597,11 @@ func wipeDemotedPrimaryDBs(paths []string) ([]string, error) {
 		if err != nil {
 			return removed, fmt.Errorf("read dir %s: %w", dir, err)
 		}
-		tmpPrefix := base + ".replica"
+		markerTmp := base + replica.MarkerSuffix + ".tmp-"
+		sourceTmp := base + replica.IdentitySuffix + ".tmp-"
 		for _, ent := range entries {
 			name := ent.Name()
-			if strings.HasPrefix(name, tmpPrefix) && strings.Contains(name, ".tmp-") {
+			if strings.HasPrefix(name, markerTmp) || strings.HasPrefix(name, sourceTmp) {
 				if err := removeRegular(filepath.Join(dir, name)); err != nil {
 					return removed, err
 				}

@@ -52,8 +52,8 @@ func (f *fakeOutboxStore) ReleaseAdConversionClaim(_ context.Context, id int64, 
 	return nil
 }
 
-func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
-	var metaAuth, redditAuth, googleDevToken string
+func TestDispatcherMetaRedditAndGoogleDataManager(t *testing.T) {
+	var metaAuth, redditAuth, googleDevToken, googleQuotaProject string
 	var tokenCalls atomic.Int32
 	var googleCalls atomic.Int32
 
@@ -75,8 +75,9 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 			} else {
 				_, _ = w.Write([]byte(`{"access_token":"gtok_fresh","expires_in":3600}`))
 			}
-		case r.URL.Path == "/v18/customers/1234567890:uploadClickConversions":
+		case r.URL.Path == "/v1/events:ingest":
 			googleDevToken = r.Header.Get("developer-token")
+			googleQuotaProject = r.Header.Get("x-goog-user-project")
 			g := googleCalls.Add(1)
 			if g == 1 {
 				// Simulate revoked cached token -> should invalidate & retry once.
@@ -84,8 +85,8 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
-			// Oversized/transient partialFailureError (UNAVAILABLE=14) must be retryable.
-			_, _ = w.Write([]byte(`{"partialFailureError":{"code":14,"message":"UNAVAILABLE"}}`))
+			// Unexpected 2xx error object (UNAVAILABLE=14) must be retryable.
+			_, _ = w.Write([]byte(`{"error":{"code":14,"message":"UNAVAILABLE"}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -127,16 +128,50 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 	if !strings.Contains(string(redditBody), `"tracking_type":"SignUp"`) {
 		t.Fatalf("expected SignUp for trial in reddit payload: %s", redditBody)
 	}
-	googleBody, err := BuildGooglePayload("123-456-7890", in)
+	googleBody, err := BuildGooglePayload("123-456-7890", "999-888-7777", in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var gp map[string]any
-	if err := json.Unmarshal(googleBody, &gp); err != nil || gp["partialFailure"] != true {
-		t.Fatalf("expected partialFailure=true in google payload: %s err=%v", googleBody, err)
+	if err := json.Unmarshal(googleBody, &gp); err != nil {
+		t.Fatalf("unmarshal google payload: %v body=%s", err, googleBody)
 	}
-	if !strings.Contains(string(googleBody), `"adUserData":"GRANTED"`) {
-		t.Fatalf("expected DMA consent in google payload: %s", googleBody)
+	if gp["encoding"] != "HEX" {
+		t.Fatalf("expected encoding=HEX in google payload: %s", googleBody)
+	}
+	if _, hasVO := gp["validateOnly"]; hasVO {
+		t.Fatalf("validateOnly must be applied at dispatch time, not enqueue time: %s", googleBody)
+	}
+	dests := gp["destinations"].([]any)
+	dest := dests[0].(map[string]any)
+	if dest["productDestinationId"] != "98765" {
+		t.Fatalf("unexpected productDestinationId: %v", dest["productDestinationId"])
+	}
+	opAcct := dest["operatingAccount"].(map[string]any)
+	loginAcct := dest["loginAccount"].(map[string]any)
+	if opAcct["accountType"] != "GOOGLE_ADS" || opAcct["accountId"] != "1234567890" {
+		t.Fatalf("unexpected operatingAccount: %+v", opAcct)
+	}
+	if loginAcct["accountType"] != "GOOGLE_ADS" || loginAcct["accountId"] != "9998887777" {
+		t.Fatalf("unexpected loginAccount: %+v", loginAcct)
+	}
+	topConsent := gp["consent"].(map[string]any)
+	if topConsent["adUserData"] != "CONSENT_GRANTED" || topConsent["adPersonalization"] != "CONSENT_GRANTED" {
+		t.Fatalf("unexpected top-level consent: %+v", topConsent)
+	}
+	events := gp["events"].([]any)
+	ev := events[0].(map[string]any)
+	if ev["eventTimestamp"] != now.Format(time.RFC3339) || ev["eventSource"] != "WEB" || ev["transactionId"] != "cs_1" || ev["conversionValue"] != float64(1) || ev["currency"] != "USD" {
+		t.Fatalf("unexpected event fields: %+v", ev)
+	}
+	adIDs := ev["adIdentifiers"].(map[string]any)
+	if adIDs["gclid"] != "gclid_1" || len(adIDs) != 1 {
+		t.Fatalf("unexpected adIdentifiers: %+v", adIDs)
+	}
+	userData := ev["userData"].(map[string]any)
+	userIDs := userData["userIdentifiers"].([]any)
+	if userIDs[0].(map[string]any)["emailAddress"] != attr.EmailSHA256 {
+		t.Fatalf("unexpected hashed email userIdentifier: %+v", userData)
 	}
 
 	store := &fakeOutboxStore{
@@ -147,27 +182,27 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 		},
 	}
 	d := NewDispatcher(Config{
-		MetaAPIBaseURL:       srv.URL + "/v21.0",
-		MetaPixelID:          "px123",
-		MetaAccessToken:      "mtok",
-		RedditAPIBaseURL:     srv.URL + "/api/v2.0",
-		RedditPixelID:        "rdt456",
-		RedditAccessToken:    "rtok",
-		GoogleAPIBaseURL:     srv.URL + "/v18",
-		GoogleTokenURL:       srv.URL + "/token",
-		GoogleCustomerID:     "123-456-7890",
-		GoogleDeveloperToken: "gdev",
-		GoogleRefreshToken:   "gref",
-		GoogleClientID:       "gcid",
-		GoogleClientSecret:   "gcsec",
-		GoogleTrialActionID:  "98765",
+		MetaAPIBaseURL:      srv.URL + "/v21.0",
+		MetaPixelID:         "px123",
+		MetaAccessToken:     "mtok",
+		RedditAPIBaseURL:    srv.URL + "/api/v2.0",
+		RedditPixelID:       "rdt456",
+		RedditAccessToken:   "rtok",
+		GoogleAPIBaseURL:    srv.URL + "/v1",
+		GoogleTokenURL:      srv.URL + "/token",
+		GoogleCustomerID:    "123-456-7890",
+		GoogleQuotaProject:  "example-quota-project",
+		GoogleRefreshToken:  "gref",
+		GoogleClientID:      "gcid",
+		GoogleClientSecret:  "gcsec",
+		GoogleTrialActionID: "98765",
 	}, store, zerolog.Nop())
 	d.httpClient = srv.Client()
 
 	d.DispatchOnce(context.Background())
 
-	if metaAuth != "Bearer mtok" || redditAuth != "Bearer rtok" || googleDevToken != "gdev" {
-		t.Fatalf("unexpected headers: meta=%q reddit=%q gdev=%q", metaAuth, redditAuth, googleDevToken)
+	if metaAuth != "Bearer mtok" || redditAuth != "Bearer rtok" || googleDevToken != "" || googleQuotaProject != "example-quota-project" {
+		t.Fatalf("unexpected headers: meta=%q reddit=%q gdev=%q qp=%q", metaAuth, redditAuth, googleDevToken, googleQuotaProject)
 	}
 	if tokenCalls.Load() != 2 || googleCalls.Load() != 2 {
 		t.Fatalf("expected 401 refresh retry (tokens=%d google=%d)", tokenCalls.Load(), googleCalls.Load())
@@ -175,7 +210,7 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 	if len(store.sent) != 2 || store.sent[0] != 1 || store.sent[1] != 2 {
 		t.Fatalf("expected meta(1) and reddit(2) sent, got %v", store.sent)
 	}
-	if len(store.failed) != 1 || store.failed[0].id != 3 || store.failed[0].permanent || store.failed[0].errMsg != "google_partial_failure_code_14" {
+	if len(store.failed) != 1 || store.failed[0].id != 3 || store.failed[0].permanent || store.failed[0].errMsg != "google_api_error_code_14" {
 		t.Fatalf("expected google code 14 retryable failure, got %+v", store.failed)
 	}
 }
@@ -193,11 +228,10 @@ func TestDispatcherTruncatedGoogleResponseIsRetryable(t *testing.T) {
 		},
 	}
 	d := NewDispatcher(Config{
-		GoogleAPIBaseURL:     srv.URL,
-		GoogleCustomerID:     "123",
-		GoogleDeveloperToken: "dev",
-		GoogleAccessToken:    "tok",
-		GooglePaidActionID:   "1",
+		GoogleAPIBaseURL:   srv.URL,
+		GoogleCustomerID:   "123",
+		GoogleAccessToken:  "tok",
+		GooglePaidActionID: "1",
 	}, store, zerolog.Nop())
 	d.httpClient = srv.Client()
 
@@ -207,30 +241,198 @@ func TestDispatcherTruncatedGoogleResponseIsRetryable(t *testing.T) {
 	}
 }
 
-func TestDispatcherGooglePartialFailureDetailsRetryable(t *testing.T) {
+func TestBuildGooglePayloadValidationAndOmitsOptionalFields(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	base := ConversionInput{
+		EventName:   EventPaid,
+		EventID:     "in_post_trial_1",
+		EventTime:   now,
+		AmountCents: 2900,
+		Currency:    "USD",
+		ActionID:    "customers/1234567890/conversionActions/9999999999",
+		Attribution: billing.AdCheckoutAttribution{
+			WBRAID:           "wb_1",
+			GBRAID:           "gb_1",
+			EmailSHA256:      billing.NormalizeAndHashEmail("unconsented@example.com"),
+			MarketingConsent: false,
+		},
+	}
+	// Missing required fields fail closed.
+	if _, err := BuildGooglePayload("", "", base); err == nil {
+		t.Fatal("expected missing customer ID error")
+	}
+	if _, err := BuildGooglePayload("---", "", base); err == nil {
+		t.Fatal("expected hyphen-only customer ID error")
+	}
+	noAction := base
+	noAction.ActionID = ""
+	if _, err := BuildGooglePayload("123-456-7890", "", noAction); err == nil {
+		t.Fatal("expected missing action ID error")
+	}
+	badAction := base
+	badAction.ActionID = "customers/1234567890/conversionActions/9999999999/extra"
+	if _, err := BuildGooglePayload("123-456-7890", "", badAction); err == nil {
+		t.Fatal("expected trailing slash action ID error")
+	}
+	noClick := base
+	noClick.Attribution.WBRAID = ""
+	noClick.Attribution.GBRAID = ""
+	if _, err := BuildGooglePayload("123-456-7890", "", noClick); err == nil {
+		t.Fatal("expected missing click ID error")
+	}
+	noTime := base
+	noTime.EventTime = time.Time{}
+	if _, err := BuildGooglePayload("123-456-7890", "", noTime); err == nil {
+		t.Fatal("expected zero event time error")
+	}
+
+	// Strips legacy resource prefix, omits encoding/userData when consent is false,
+	// omits loginAccount/validateOnly, prefers wbraid over gbraid, sets CONSENT_DENIED.
+	raw, err := BuildGooglePayload("123-456-7890", "", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gp map[string]any
+	if err := json.Unmarshal(raw, &gp); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gp["encoding"]; ok {
+		t.Fatalf("expected encoding omitted without marketing consent: %s", raw)
+	}
+	if _, ok := gp["validateOnly"]; ok {
+		t.Fatalf("expected validateOnly omitted from built payload: %s", raw)
+	}
+	dest := gp["destinations"].([]any)[0].(map[string]any)
+	if dest["productDestinationId"] != "9999999999" {
+		t.Fatalf("expected stripped productDestinationId=9999999999, got %v", dest["productDestinationId"])
+	}
+	if _, ok := dest["loginAccount"]; ok {
+		t.Fatalf("expected loginAccount omitted when empty: %s", raw)
+	}
+	ev := gp["events"].([]any)[0].(map[string]any)
+	if _, ok := ev["userData"]; ok {
+		t.Fatalf("expected userData omitted without marketing consent: %s", raw)
+	}
+	adIDs := ev["adIdentifiers"].(map[string]any)
+	if adIDs["wbraid"] != "wb_1" || len(adIDs) != 1 {
+		t.Fatalf("expected wbraid preferred over gbraid, got %+v", adIDs)
+	}
+	if ev["consent"].(map[string]any)["adUserData"] != "CONSENT_DENIED" {
+		t.Fatalf("expected CONSENT_DENIED when marketing consent false: %s", raw)
+	}
+}
+
+func TestDispatcherGoogleHTTPStatusesAndBodyErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		wantPerm bool
+		wantErr  string
+	}{
+		{name: "400 permanent", status: http.StatusBadRequest, body: `{"error":{"code":400}}`, wantPerm: true, wantErr: "provider_http_400"},
+		{name: "404 permanent", status: http.StatusNotFound, body: `{}`, wantPerm: true, wantErr: "provider_http_404"},
+		{name: "429 retryable", status: http.StatusTooManyRequests, body: `{}`, wantPerm: false, wantErr: "provider_http_429"},
+		{name: "503 retryable", status: http.StatusServiceUnavailable, body: `{}`, wantPerm: false, wantErr: "provider_http_503"},
+		{name: "200 error code 3 permanent", status: http.StatusOK, body: `{"error":{"code":3}}`, wantPerm: true, wantErr: "google_api_error_code_3"},
+		{name: "200 error code 400 permanent", status: http.StatusOK, body: `{"error":{"code":400}}`, wantPerm: true, wantErr: "google_api_error_code_400"},
+		{name: "200 error code 404 permanent", status: http.StatusOK, body: `{"error":{"code":404}}`, wantPerm: true, wantErr: "google_api_error_code_404"},
+		{name: "200 error code 14 retryable", status: http.StatusOK, body: `{"error":{"code":14}}`, wantPerm: false, wantErr: "google_api_error_code_14"},
+		{name: "200 success with warnings", status: http.StatusOK, body: `{"requestId":"req_123","fieldWarnings":[{"reason":"UNKNOWN"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawQuotaHeader, sawDevToken bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("x-goog-user-project") != "" {
+					sawQuotaHeader = true
+				}
+				if r.Header.Get("developer-token") != "" {
+					sawDevToken = true
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			store := &fakeOutboxStore{
+				rows: []billing.AdConversionEvent{
+					{ID: 50, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{"destinations":[],"events":[]}`, Attempts: 0},
+				},
+			}
+			d := NewDispatcher(Config{
+				GoogleAPIBaseURL:             srv.URL,
+				GoogleCustomerID:             "1234567890",
+				GoogleAccessToken:            "tok",
+				GooglePaidAfterTrialActionID: "9999999999",
+			}, store, zerolog.Nop())
+			d.httpClient = srv.Client()
+
+			d.DispatchOnce(context.Background())
+			if sawQuotaHeader || sawDevToken {
+				t.Fatalf("unexpected headers: quota=%v devToken=%v", sawQuotaHeader, sawDevToken)
+			}
+			if tc.wantErr == "" {
+				if len(store.sent) != 1 || len(store.failed) != 0 {
+					t.Fatalf("expected sent, got sent=%v failed=%+v", store.sent, store.failed)
+				}
+				return
+			}
+			if len(store.failed) != 1 || store.failed[0].permanent != tc.wantPerm || store.failed[0].errMsg != tc.wantErr {
+				t.Fatalf("expected failed(perm=%v err=%q), got %+v", tc.wantPerm, tc.wantErr, store.failed)
+			}
+		})
+	}
+}
+
+func TestDispatcherGoogleLegacyPayloadAndDispatchTimeValidateOnly(t *testing.T) {
+	var hits atomic.Int32
+	var receivedBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		buf := make([]byte, 4096)
+		n, _ := r.Body.Read(buf)
+		receivedBody = string(buf[:n])
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"partialFailureError":{"code":3,"message":"Multiple errors in details.","details":[{"errors":[{"errorCode":{"conversionUploadError":"TOO_RECENT_CLICK"}}]}]}}`))
+		_, _ = w.Write([]byte(`{"requestId":"req_vo"}`))
 	}))
 	defer srv.Close()
 
-	store := &fakeOutboxStore{
+	// Legacy v18 payload is refused retryably without hitting HTTP.
+	legacyStore := &fakeOutboxStore{
 		rows: []billing.AdConversionEvent{
-			{ID: 11, Provider: ProviderGoogle, EventName: EventTrialStarted, PayloadJSON: `{}`, Attempts: 1},
+			{ID: 60, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{"conversions":[{"orderId":"in_old"}],"partialFailure":true}`},
 		},
 	}
-	d := NewDispatcher(Config{
-		GoogleAPIBaseURL:     srv.URL,
-		GoogleCustomerID:     "123",
-		GoogleDeveloperToken: "dev",
-		GoogleAccessToken:    "tok",
-		GoogleTrialActionID:  "1",
-	}, store, zerolog.Nop())
-	d.httpClient = srv.Client()
+	dLegacy := NewDispatcher(Config{
+		GoogleAPIBaseURL:             srv.URL,
+		GoogleCustomerID:             "1234567890",
+		GoogleAccessToken:            "tok",
+		GooglePaidAfterTrialActionID: "9999999999",
+	}, legacyStore, zerolog.Nop())
+	dLegacy.httpClient = srv.Client()
+	dLegacy.DispatchOnce(context.Background())
+	if hits.Load() != 0 || len(legacyStore.failed) != 1 || legacyStore.failed[0].permanent || legacyStore.failed[0].errMsg != "google_legacy_payload_format" {
+		t.Fatalf("expected legacy payload refused without HTTP, hits=%d failed=%+v", hits.Load(), legacyStore.failed)
+	}
 
-	d.DispatchOnce(context.Background())
-	if len(store.sent) != 0 || len(store.failed) != 1 || store.failed[0].permanent {
-		t.Fatalf("expected TOO_RECENT_CLICK in details marked retryable, sent=%v failed=%+v", store.sent, store.failed)
+	// validateOnly is injected at dispatch time when enabled.
+	voStore := &fakeOutboxStore{
+		rows: []billing.AdConversionEvent{
+			{ID: 61, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{"destinations":[],"events":[]}`},
+		},
+	}
+	dVO := NewDispatcher(Config{
+		GoogleAPIBaseURL:             srv.URL,
+		GoogleCustomerID:             "1234567890",
+		GoogleAccessToken:            "tok",
+		GoogleValidateOnly:           true,
+		GooglePaidAfterTrialActionID: "9999999999",
+	}, voStore, zerolog.Nop())
+	dVO.httpClient = srv.Client()
+	dVO.DispatchOnce(context.Background())
+	if hits.Load() != 1 || !strings.Contains(receivedBody, `"validateOnly":true`) {
+		t.Fatalf("expected dispatch-time validateOnly injection, hits=%d body=%s", hits.Load(), receivedBody)
 	}
 }
 
@@ -379,14 +581,13 @@ func TestDispatcherGoogleOAuthFailureCooldownAndCancel(t *testing.T) {
 		},
 	}
 	d := NewDispatcher(Config{
-		GoogleAPIBaseURL:     srv.URL,
-		GoogleTokenURL:       srv.URL + "/token",
-		GoogleCustomerID:     "123",
-		GoogleDeveloperToken: "dev",
-		GoogleRefreshToken:   "ref",
-		GoogleClientID:       "cid",
-		GoogleClientSecret:   "csec",
-		GooglePaidActionID:   "1",
+		GoogleAPIBaseURL:   srv.URL,
+		GoogleTokenURL:     srv.URL + "/token",
+		GoogleCustomerID:   "123",
+		GoogleRefreshToken: "ref",
+		GoogleClientID:     "cid",
+		GoogleClientSecret: "csec",
+		GooglePaidActionID: "1",
 	}, store, zerolog.Nop())
 	d.httpClient = srv.Client()
 	d.now = func() time.Time { return baseNow }
@@ -416,14 +617,13 @@ func TestDispatcherGoogleOAuthFailureCooldownAndCancel(t *testing.T) {
 		},
 	}
 	d2 := NewDispatcher(Config{
-		GoogleAPIBaseURL:     slowSrv.URL,
-		GoogleTokenURL:       slowSrv.URL + "/token",
-		GoogleCustomerID:     "123",
-		GoogleDeveloperToken: "dev",
-		GoogleRefreshToken:   "ref",
-		GoogleClientID:       "cid",
-		GoogleClientSecret:   "csec",
-		GooglePaidActionID:   "1",
+		GoogleAPIBaseURL:   slowSrv.URL,
+		GoogleTokenURL:     slowSrv.URL + "/token",
+		GoogleCustomerID:   "123",
+		GoogleRefreshToken: "ref",
+		GoogleClientID:     "cid",
+		GoogleClientSecret: "csec",
+		GooglePaidActionID: "1",
 	}, store2, zerolog.Nop())
 	d2.httpClient = slowSrv.Client()
 	d2.now = func() time.Time { return baseNow }

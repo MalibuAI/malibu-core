@@ -17,11 +17,14 @@ import (
 
 type fakeAdConvStore struct {
 	Store
-	attr       billing.AdCheckoutAttribution
-	found      bool
-	enqueued   []billing.AdConversionEvent
-	canceled   []string
-	enqueueErr error
+	attr            billing.AdCheckoutAttribution
+	found           bool
+	firstPostTrial  bool
+	firstCheckErr   error
+	firstCheckCalls int
+	enqueued        []billing.AdConversionEvent
+	canceled        []string
+	enqueueErr      error
 }
 
 func (f *fakeAdConvStore) SaveAdCheckoutAttribution(_ context.Context, rec billing.AdCheckoutAttribution, _ time.Time) error {
@@ -37,6 +40,14 @@ func (f *fakeAdConvStore) BindAdAttributionSubscription(_ context.Context, _, _,
 
 func (f *fakeAdConvStore) LookupAdAttributionForConversion(_ context.Context, _, _ string, _ time.Time) (billing.AdCheckoutAttribution, bool, error) {
 	return f.attr, f.found, nil
+}
+
+func (f *fakeAdConvStore) IsFirstPaidPostTrialInvoice(_ context.Context, _, _ string) (bool, error) {
+	f.firstCheckCalls++
+	if f.firstCheckErr != nil {
+		return false, f.firstCheckErr
+	}
+	return f.firstPostTrial, nil
 }
 
 func (f *fakeAdConvStore) EnqueueAdConversionEvents(_ context.Context, events []billing.AdConversionEvent, _ time.Time) (int, error) {
@@ -55,15 +66,14 @@ func (f *fakeAdConvStore) CancelAdConversionsBySubscription(_ context.Context, s
 func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	convCfg := conversions.Config{
-		MetaPixelID:          "px1",
-		MetaAccessToken:      "mtok",
-		RedditPixelID:        "rdt1",
-		RedditAccessToken:    "rtok",
-		GoogleCustomerID:     "1234567890",
-		GoogleDeveloperToken: "gdev",
-		GoogleAccessToken:    "gtok",
-		GoogleTrialActionID:  "111",
-		GooglePaidActionID:   "222",
+		MetaPixelID:         "px1",
+		MetaAccessToken:     "mtok",
+		RedditPixelID:       "rdt1",
+		RedditAccessToken:   "rtok",
+		GoogleCustomerID:    "1234567890",
+		GoogleAccessToken:   "gtok",
+		GoogleTrialActionID: "111",
+		GooglePaidActionID:  "222",
 	}
 
 	// 1. No consent -> zero events enqueued.
@@ -374,6 +384,284 @@ func TestHandleUnlimitedInvoicePaidRetriesConversionEnqueueOnReplay(t *testing.T
 	}
 	if !strings.Contains(store.enqueued[0].PayloadJSON, `"client_ip_address":"1.1.1.1"`) {
 		t.Fatalf("expected client_ip_address preserved on replay, payload=%s", store.enqueued[0].PayloadJSON)
+	}
+}
+
+func TestEnqueueGooglePaidAfterTrialOnly(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	trialEnd := now.Add(24 * time.Hour).Unix()
+	store := &fakeAdConvStore{
+		found: true,
+		attr: billing.AdCheckoutAttribution{
+			CheckoutSessionID:    "cs_gt",
+			AccountID:            "acct_gt",
+			StripeSubscriptionID: "sub_gt",
+			GCLID:                "gclid_gt",
+			MarketingConsent:     true,
+		},
+	}
+	svc := &Service{
+		cfg: Config{
+			Conversions: conversions.Config{
+				GoogleCustomerID:             "123-456-7890",
+				GoogleAccessToken:            "gtok",
+				GooglePaidAfterTrialActionID: "9999999999",
+			},
+			Logger: zerolog.Nop(),
+		},
+		store: store,
+		now:   func() time.Time { return now },
+	}
+
+	// 1. $1 trial start is skipped (browser sends it).
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		stripeInvoice{ID: "in_t", Currency: "usd", AmountPaid: 100, BillingReason: "subscription_create"},
+		stripeSubscription{ID: "sub_gt", TrialEnd: trialEnd, Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 0 || store.firstCheckCalls != 0 {
+		t.Fatalf("expected trial start skipped without DB check, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
+	}
+
+	// 2. Direct monthly/annual subscription_create is skipped (browser sends it).
+	for _, mode := range []string{"monthly", "annual"} {
+		if err := svc.enqueueUnlimitedPaidConversions(
+			context.Background(),
+			stripeInvoice{ID: "in_dir_" + mode, Currency: "usd", AmountPaid: 2900, BillingReason: "subscription_create"},
+			stripeSubscription{ID: "sub_gt", Metadata: map[string]string{"mode": mode}},
+			"acct_gt",
+			now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(store.enqueued) != 0 || store.firstCheckCalls != 0 {
+		t.Fatalf("expected direct create skipped without DB check, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
+	}
+
+	// 3. Out-of-order Month-2 invoice far from TrialEnd is skipped BEFORE calling IsFirstPaidPostTrialInvoice.
+	makeCycleInv := func(id string, start int64) stripeInvoice {
+		var inv stripeInvoice
+		inv.ID = id
+		inv.Currency = "usd"
+		inv.AmountPaid = 2900
+		inv.BillingReason = "subscription_cycle"
+		var line stripeInvoiceLine
+		line.Quantity = 1
+		line.Period.Start = start
+		line.Period.End = start + 30*24*3600
+		line.Price = &struct {
+			ID        string `json:"id"`
+			Recurring *struct {
+				Interval string `json:"interval"`
+			} `json:"recurring"`
+		}{
+			ID: "price_month",
+			Recurring: &struct {
+				Interval string `json:"interval"`
+			}{Interval: "month"},
+		}
+		inv.Lines.Data = []stripeInvoiceLine{line}
+		return inv
+	}
+	store.firstPostTrial = true
+	m2Inv := makeCycleInv("in_ooo_m2", trialEnd+30*24*3600)
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		m2Inv,
+		stripeSubscription{ID: "sub_gt", TrialEnd: trialEnd, Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(31*24*time.Hour),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 0 || store.firstCheckCalls != 0 {
+		t.Fatalf("expected out-of-order month-2 skipped before DB check, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
+	}
+
+	// 4. First $29 post-trial renewal enqueues with invoice ID as transactionId and per-sub EventKey.
+	day2Inv := makeCycleInv("in_day2_29", trialEnd)
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		day2Inv,
+		stripeSubscription{ID: "sub_gt", TrialEnd: trialEnd, Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(24*time.Hour),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 1 || store.firstCheckCalls != 1 {
+		t.Fatalf("expected 1 post-trial google event and 1 DB check, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
+	}
+	ev := store.enqueued[0]
+	if ev.EventKey != "google:paid_after_trial:sub_gt" || ev.EventID != "in_day2_29" {
+		t.Fatalf("unexpected post-trial event keys: %+v", ev)
+	}
+	if !strings.Contains(ev.PayloadJSON, `"productDestinationId":"9999999999"`) ||
+		!strings.Contains(ev.PayloadJSON, `"transactionId":"in_day2_29"`) ||
+		!strings.Contains(ev.PayloadJSON, `"conversionValue":29`) {
+		t.Fatalf("unexpected Data Manager payload: %s", ev.PayloadJSON)
+	}
+
+	// 5. Month-2+ post-trial renewal is skipped even when GooglePaidActionID is also configured.
+	svc.cfg.Conversions.GooglePaidActionID = "8888888888"
+	store.enqueued = nil
+	store.firstPostTrial = false
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		day2Inv,
+		stripeSubscription{ID: "sub_gt", TrialEnd: trialEnd, Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(31*24*time.Hour),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 0 || store.firstCheckCalls != 2 {
+		t.Fatalf("expected month-2+ renewal skipped without falling through to GooglePaidActionID, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
+	}
+
+	// 6. DB error from IsFirstPaidPostTrialInvoice propagates for Stripe 503 replay.
+	store.firstCheckErr = errors.New("sqlite busy")
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		day2Inv,
+		stripeSubscription{ID: "sub_gt", TrialEnd: trialEnd, Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(24*time.Hour),
+	); err == nil {
+		t.Fatal("expected IsFirstPaidPostTrialInvoice error to propagate")
+	}
+}
+
+func TestHandleUnlimitedInvoicePaidPostTrialEndToEndAndCanceledGuard(t *testing.T) {
+	ctx := context.Background()
+	svc, store, fake, nowPtr := newUnlimitedTestService(t)
+	now := *nowPtr
+	svc.cfg.Conversions = conversions.Config{
+		GoogleCustomerID:             "123-456-7890",
+		GoogleAccessToken:            "gtok",
+		GooglePaidAfterTrialActionID: "9999999999",
+	}
+
+	// Bind consented attribution to sub_e2e_1.
+	if err := store.SaveAdCheckoutAttribution(ctx, billing.AdCheckoutAttribution{
+		CheckoutSessionID: "cs_e2e_1",
+		AccountID:         "acct_e2e",
+		GCLID:             "gclid_e2e",
+		MarketingConsent:  true,
+		ConsentExplicit:   true,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindAdAttributionSubscription(ctx, "acct_e2e", "cs_e2e_1", "sub_e2e_1", now); err != nil {
+		t.Fatal(err)
+	}
+
+	trialStart := now.Unix()
+	trialEnd := now.Add(24 * time.Hour).Unix()
+	m1End := now.Add(31 * 24 * time.Hour).Unix()
+	m2End := now.Add(61 * 24 * time.Hour).Unix()
+
+	fake.subs["sub_e2e_1"] = map[string]any{
+		"id": "sub_e2e_1", "status": "active", "customer": "cus_e2e",
+		"trial_end": trialEnd, "current_period_start": trialEnd, "current_period_end": m1End,
+		"metadata": map[string]any{"account_id": "acct_e2e", "malibu_product": stripeUnlimitedProduct, "mode": "trial"},
+		"items":    map[string]any{"data": []any{map[string]any{"quantity": 1, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}}}},
+	}
+
+	// Trial invoice grants without enqueueing Google conversion.
+	fake.invoices["in_e2e_trial"] = map[string]any{
+		"id": "in_e2e_trial", "subscription": "sub_e2e_1", "customer": "cus_e2e",
+		"payment_intent": "pi_e2e_trial", "paid": true, "status": "paid",
+		"amount_paid": 100, "currency": "usd", "billing_reason": "subscription_create",
+		"charge": map[string]any{"payment_method_details": map[string]any{"card": map[string]any{"fingerprint": "fp_e2e"}}},
+		"lines":  map[string]any{"has_more": false, "data": []any{map[string]any{"quantity": 1, "price": map[string]any{"recurring": map[string]any{"interval": "month"}}, "period": map[string]any{"start": trialStart, "end": trialEnd}}}},
+	}
+	res := svc.handleUnlimitedInvoicePaid(ctx, "evt_e2e_t", "in_e2e_trial")
+	if !res.handled || res.status != 0 {
+		t.Fatalf("trial invoice failed: %+v", res)
+	}
+
+	// Day-2 first $29 renewal commits grant, sees itself via writer pool, and enqueues once.
+	fake.invoices["in_e2e_d2"] = map[string]any{
+		"id": "in_e2e_d2", "subscription": "sub_e2e_1", "customer": "cus_e2e",
+		"payment_intent": "pi_e2e_d2", "paid": true, "status": "paid",
+		"amount_paid": 2900, "currency": "usd", "billing_reason": "subscription_cycle",
+		"lines": map[string]any{"has_more": false, "data": []any{map[string]any{"quantity": 1, "price": map[string]any{"recurring": map[string]any{"interval": "month"}}, "period": map[string]any{"start": trialEnd, "end": m1End}}}},
+	}
+	res = svc.handleUnlimitedInvoicePaid(ctx, "evt_e2e_d2", "in_e2e_d2")
+	if !res.handled || res.status != 0 {
+		t.Fatalf("day-2 invoice failed: %+v", res)
+	}
+	rows, _, err := store.ClaimDueAdConversionOutbox(ctx, now.Add(25*time.Hour), time.Minute, 10, 8, []string{"google"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].EventKey != "google:paid_after_trial:sub_e2e_1" || rows[0].StripeInvoiceID != "in_e2e_d2" {
+		t.Fatalf("expected 1 post-trial outbox row for in_e2e_d2, got %+v", rows)
+	}
+
+	// Month-2 $29 renewal does not enqueue another Google row.
+	fake.invoices["in_e2e_m2"] = map[string]any{
+		"id": "in_e2e_m2", "subscription": "sub_e2e_1", "customer": "cus_e2e",
+		"payment_intent": "pi_e2e_m2", "paid": true, "status": "paid",
+		"amount_paid": 2900, "currency": "usd", "billing_reason": "subscription_cycle",
+		"lines": map[string]any{"has_more": false, "data": []any{map[string]any{"quantity": 1, "price": map[string]any{"recurring": map[string]any{"interval": "month"}}, "period": map[string]any{"start": m1End, "end": m2End}}}},
+	}
+	res = svc.handleUnlimitedInvoicePaid(ctx, "evt_e2e_m2", "in_e2e_m2")
+	if !res.handled || res.status != 0 {
+		t.Fatalf("month-2 invoice failed: %+v", res)
+	}
+	rows2, _, err := store.ClaimDueAdConversionOutbox(ctx, now.Add(35*24*time.Hour), time.Minute, 10, 8, []string{"google"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows2) != 1 || rows2[0].StripeInvoiceID != "in_e2e_d2" {
+		t.Fatalf("expected only day-2 row after month-2 renewal, got %+v", rows2)
+	}
+
+	// Ledger-canceled subscription: enforceUnlimitedCancel updates st.Status="canceled",
+	// skips conversion enqueue, and does NOT trigger a refund for an already-granted invoice.
+	fake.subs["sub_e2e_can"] = map[string]any{
+		"id": "sub_e2e_can", "status": "active", "customer": "cus_e2e_can",
+		"trial_end": trialEnd, "current_period_start": trialEnd, "current_period_end": m1End,
+		"metadata": map[string]any{"account_id": "acct_e2e_can", "malibu_product": stripeUnlimitedProduct, "mode": "trial"},
+		"items":    map[string]any{"data": []any{map[string]any{"quantity": 1, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}}}},
+	}
+	fake.invoices["in_e2e_can"] = map[string]any{
+		"id": "in_e2e_can", "subscription": "sub_e2e_can", "customer": "cus_e2e_can",
+		"payment_intent": "pi_e2e_can", "paid": true, "status": "paid",
+		"amount_paid": 2900, "currency": "usd", "billing_reason": "subscription_cycle",
+		"lines": map[string]any{"has_more": false, "data": []any{map[string]any{"quantity": 1, "price": map[string]any{"recurring": map[string]any{"interval": "month"}}, "period": map[string]any{"start": trialEnd, "end": m1End}}}},
+	}
+	if err := store.SaveAdCheckoutAttribution(ctx, billing.AdCheckoutAttribution{
+		CheckoutSessionID: "cs_e2e_can", AccountID: "acct_e2e_can",
+		GCLID: "gclid_can", MarketingConsent: true, ConsentExplicit: true,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindAdAttributionSubscription(ctx, "acct_e2e_can", "cs_e2e_can", "sub_e2e_can", now); err != nil {
+		t.Fatal(err)
+	}
+	stCancel := stripeSubscription{ID: "sub_e2e_can", Status: "active"}
+	if err := store.UpsertUnlimitedSubscription(ctx, billing.UnlimitedSubscriptionWrite{
+		AccountID: "acct_e2e_can", StripeSubscriptionID: "sub_e2e_can", StripeCustomerID: "cus_e2e_can",
+		Mode: "trial", Status: "canceled", Agents: 1, PeriodEndMs: m1End * 1000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.enforceUnlimitedCancel(ctx, store, "sub_e2e_can", &stCancel); err != nil {
+		t.Fatal(err)
+	}
+	if stCancel.Status != "canceled" {
+		t.Fatalf("expected enforceUnlimitedCancel to set st.Status=canceled, got %q", stCancel.Status)
+	}
+	if len(fake.refunds) != 0 {
+		t.Fatalf("expected zero refunds, got %+v", fake.refunds)
 	}
 }
 

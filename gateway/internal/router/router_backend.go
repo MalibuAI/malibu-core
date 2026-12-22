@@ -1476,7 +1476,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			ms = 3_600_000
 		}
 		wait := time.Duration(ms) * time.Millisecond
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited plan daily full-speed allowance used; the slow lane admits the next request after Retry-After", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait}
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait}
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":

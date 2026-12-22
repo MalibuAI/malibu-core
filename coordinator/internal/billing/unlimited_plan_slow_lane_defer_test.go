@@ -436,3 +436,187 @@ func TestUnlimitedDeferTurnedOnWithExistingDebt(t *testing.T) {
 		t.Fatalf("sum owed %d, want %d", b.bal-b.deferred, 1-168_000)
 	}
 }
+
+// Regression test for issue #350: under deferred-debt spreading (deferOn),
+// balance_units stays clamped near 0 while deferred_units > 0. Turn 2 arriving
+// 1s after Turn 1 must be admitted immediately up to slow_lane_inflight_per_seat,
+// Turn 3 must receive busy-wait, and Turn 2 must be blocked once
+// deferred + provisionalOpen > deferredMax. Without deferral (!deferOn), the
+// existing balance - provisionalOpen > 0 check must remain enforced.
+func TestUnlimitedDeferConcurrentInflightNotDeadlocked(t *testing.T) {
+	for _, closeCapS := range []int64{60, 120} {
+		t.Run(fmt.Sprintf("closeCapS_%d", closeCapS), func(t *testing.T) {
+			store := openTestBillingStore(t)
+			cfg := bucketTestConfig(store, 400_000)
+			cfg.SlowLaneBurstUnits = 100_000
+			cfg.SlowLaneInflightPerSeat = 2
+			cfg.SlowLaneCloseDebitCapS = closeCapS
+			cfg.SlowLaneDeferredMaxUnits = 1_200_000
+			store.SetUnlimitedPlanConfig(cfg)
+
+			t0 := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+			acct := fmt.Sprintf("acct_defer_inflight_%d", closeCapS)
+			enterBucketSlowLane(t, store, acct, 1, t0)
+			// Seed 8.5M/8M (already past daily cap via enterBucketSlowLane) and
+			// set pace row directly to the exact deadlock state: bal=+1,
+			// deferred=200k, ewma=40k (so provisionalOpen=40k >> bal=1).
+			t1 := t0.Add(time.Minute)
+			if _, err := store.db.ExecContext(context.Background(), `
+INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units)
+VALUES (?, 0, 1, ?, 40000, 0, 200000)
+ON CONFLICT(account_id) DO UPDATE SET
+  next_admit_ms = excluded.next_admit_ms,
+  balance_units = excluded.balance_units,
+  updated_ms = excluded.updated_ms,
+  ewma_units = excluded.ewma_units,
+  mirror_next_ms = excluded.mirror_next_ms,
+  deferred_units = excluded.deferred_units`,
+				acct, t1.UnixMilli()); err != nil {
+				t.Fatalf("seed unlimited_pace: %v", err)
+			}
+
+			// Turn 1 admitted at t1 (openCount becomes 1, provisionalOpen = 40k).
+			h1 := mustAdmitBucket(t, store, acct, "turn-1", t1)
+			// Turn 2 arrives 1s later: bal is ~56 (far below provisionalOpen=40k),
+			// but deferred(200k) + provisionalOpen(40k) <= deferredMax(1.2M), so
+			// Turn 2 must be admitted immediately (openCount becomes 2).
+			h2 := mustAdmitBucket(t, store, acct, "turn-2", t1.Add(time.Second))
+
+			// Turn 3 while 2 holds are open must get busy-wait (inflight=2).
+			if _, err := admitBucketTest(t, store, acct, "turn-3", t1.Add(2*time.Second)); paceWait(t, err) != unlimitedSlowLaneBusyRetry {
+				t.Fatalf("turn-3 with openCount=2: err=%v, want busy retry %s", err, unlimitedSlowLaneBusyRetry)
+			}
+
+			// Close Turn 1 and Turn 2 with realistic heavy units and verify
+			// exact unit conservation (sum owed = bal - deferred).
+			lim := unlimitedLimitsFor(cfg, 1)
+			tClose := t1.Add(3 * time.Second)
+			refill := unlimitedRefillUnits(3_000, 400_000)
+			// Half-rate refill while deferred > 0: total bal - deferred increases by refill.
+			beforeSum := int64(1) - int64(200_000) + refill
+			closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 50_000, tClose)
+			closeUnlimitedTest(t, store, h2.HoldID, 0, 0, 50_000, tClose)
+			rAfter := readPaceRow(t, store, acct)
+			dAfter := readDeferred(t, store, acct)
+			if gotSum := rAfter.balance - dAfter; gotSum != beforeSum-100_000 {
+				t.Fatalf("conservation after concurrent closes: bal(%d)-deferred(%d)=%d, want %d", rAfter.balance, dAfter, gotSum, beforeSum-100_000)
+			}
+			if c := lim.closeCapUnits(400_000); rAfter.balance < -c {
+				t.Fatalf("balance %d below -closeCapUnits %d", rAfter.balance, -c)
+			}
+
+			// Now test the deferredMax boundary: set deferred=1_180_000, bal=+1,
+			// ewma=40_000 so Turn 1 admits (deferred <= 1.2M) with provisional=40k,
+			// and Turn 2 is blocked because deferred(1_180_000) + provisionalOpen(40_000) > 1_200_000.
+			t2 := t1.Add(10 * time.Second)
+			if _, err := store.db.ExecContext(context.Background(), `
+UPDATE unlimited_pace
+   SET next_admit_ms = 0, balance_units = 1, updated_ms = ?, ewma_units = 40000, mirror_next_ms = 0, deferred_units = 1180000
+ WHERE account_id = ?`,
+				t2.UnixMilli(), acct); err != nil {
+				t.Fatalf("seed boundary unlimited_pace: %v", err)
+			}
+			hBoundary1 := mustAdmitBucket(t, store, acct, "boundary-1", t2)
+			if _, err := admitBucketTest(t, store, acct, "boundary-2", t2.Add(time.Second)); paceWait(t, err) != unlimitedSlowLaneBusyRetry {
+				t.Fatalf("boundary-2 with deferred+provisionalOpen > deferredMax: err=%v, want busy retry %s", err, unlimitedSlowLaneBusyRetry)
+			}
+			closeUnlimitedTest(t, store, hBoundary1.HoldID, 0, 0, 100, t2.Add(2*time.Second))
+
+			// Verify 24h aggregate unit conservation under sustained concurrent
+			// (inflight=2) heavy closes that exceed closeCapUnits and spill into
+			// deferred_units: total settled <= burst + rate*24h + deferredMax + inflight*maxReq.
+			const maxReq int64 = 168_000
+			store24 := openTestBillingStore(t)
+			cfg24 := bucketTestConfig(store24, 400_000)
+			cfg24.SlowLaneBurstUnits = 100_000
+			cfg24.SlowLaneInflightPerSeat = 2
+			cfg24.SlowLaneCloseDebitCapS = closeCapS
+			cfg24.SlowLaneDeferredMaxUnits = 1_200_000
+			store24.SetUnlimitedPlanConfig(cfg24)
+			acct24 := fmt.Sprintf("acct_defer_24h_cap_%d", closeCapS)
+			enterBucketSlowLane(t, store24, acct24, 1, t0)
+			type openH struct {
+				id      string
+				closeAt time.Time
+			}
+			var open []openH
+			var total int64
+			now := t0.Add(time.Second)
+			end := now.Add(24 * time.Hour)
+			for seq := 0; now.Before(end); {
+				kept := open[:0]
+				for _, h := range open {
+					if !h.closeAt.After(now) {
+						closeUnlimitedTest(t, store24, h.id, 672_000, 0, 0, h.closeAt)
+						total += maxReq
+					} else {
+						kept = append(kept, h)
+					}
+				}
+				open = kept
+				var retry time.Duration
+				for {
+					seq++
+					h, err := admitBucketTest(t, store24, acct24, fmt.Sprintf("c-%d", seq), now)
+					if err != nil {
+						retry = paceWait(t, err)
+						break
+					}
+					open = append(open, openH{id: h.HoldID, closeAt: now.Add(30 * time.Second)})
+				}
+				next := now.Add(retry)
+				for _, h := range open {
+					if h.closeAt.Before(next) {
+						next = h.closeAt
+					}
+				}
+				if next.After(end) {
+					now = end
+				} else {
+					now = next
+				}
+			}
+			for _, h := range open {
+				closeUnlimitedTest(t, store24, h.id, 672_000, 0, 0, end)
+				total += maxReq
+			}
+			bound := cfg24.SlowLaneBurstUnits + 400_000*24 + cfg24.SlowLaneDeferredMaxUnits + 2*maxReq
+			if total > bound {
+				t.Fatalf("closeCapS=%d 24h settled %d exceeds conservation bound %d", closeCapS, total, bound)
+			}
+		})
+	}
+
+	// Verify !deferOn() preserves the existing satAdd(b.bal, -provisionalOpen) > 0 check.
+	t.Run("defer_off_keeps_balance_check", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		cfg := bucketTestConfig(store, 400_000)
+		cfg.SlowLaneBurstUnits = 100_000
+		cfg.SlowLaneInflightPerSeat = 2
+		cfg.SlowLaneCloseDebitCapS = 0 // deferral disabled
+		store.SetUnlimitedPlanConfig(cfg)
+
+		t0 := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+		acct := "acct_no_defer_inflight"
+		enterBucketSlowLane(t, store, acct, 1, t0)
+		t1 := t0.Add(time.Minute)
+		if _, err := store.db.ExecContext(context.Background(), `
+INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units)
+VALUES (?, 0, 1, ?, 40000, 0, 0)
+ON CONFLICT(account_id) DO UPDATE SET
+  next_admit_ms = excluded.next_admit_ms,
+  balance_units = excluded.balance_units,
+  updated_ms = excluded.updated_ms,
+  ewma_units = excluded.ewma_units,
+  mirror_next_ms = excluded.mirror_next_ms,
+  deferred_units = excluded.deferred_units`,
+			acct, t1.UnixMilli()); err != nil {
+			t.Fatalf("seed no-defer unlimited_pace: %v", err)
+		}
+		h1 := mustAdmitBucket(t, store, acct, "turn-1", t1)
+		if _, err := admitBucketTest(t, store, acct, "turn-2", t1.Add(time.Second)); paceWait(t, err) != unlimitedSlowLaneBusyRetry {
+			t.Fatalf("no-defer turn-2 with bal < provisionalOpen: err=%v, want busy retry %s", err, unlimitedSlowLaneBusyRetry)
+		}
+		closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 100, t1.Add(2*time.Second))
+	})
+}

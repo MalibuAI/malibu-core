@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -489,5 +490,258 @@ func TestUnlimitedPacedLogRateLimiter(t *testing.T) {
 	lim.mu.Unlock()
 	if n > pacedLogMaxAccounts {
 		t.Fatalf("limiter map exceeded cap: got %d, max %d", n, pacedLogMaxAccounts)
+	}
+}
+
+func TestPaceWaitDurationBackoffAndWakeMargin(t *testing.T) {
+	// Default schedule: 2s -> 4s -> 5s + 50ms wake margin on repeated 2s busy retries.
+	w1, s1 := paceWaitDuration(2*time.Second, 0)
+	if w1 != 2*time.Second+50*time.Millisecond || s1 != 1 {
+		t.Fatalf("busy streak 0: got (%s, %d), want (2.05s, 1)", w1, s1)
+	}
+	w2, s2 := paceWaitDuration(2*time.Second, s1)
+	if w2 != 4*time.Second+50*time.Millisecond || s2 != 2 {
+		t.Fatalf("busy streak 1: got (%s, %d), want (4.05s, 2)", w2, s2)
+	}
+	w3, s3 := paceWaitDuration(2*time.Second, s2)
+	if w3 != 5*time.Second+50*time.Millisecond || s3 != 3 {
+		t.Fatalf("busy streak 2: got (%s, %d), want (5.05s, 3)", w3, s3)
+	}
+	w4, s4 := paceWaitDuration(2*time.Second, s3)
+	if w4 != 5*time.Second+50*time.Millisecond || s4 != 4 {
+		t.Fatalf("busy streak 3 (capped): got (%s, %d), want (5.05s, 4)", w4, s4)
+	}
+	// Non-busy refill wait resets streak and keeps +50ms wake margin.
+	w5, s5 := paceWaitDuration(45*time.Second, s4)
+	if w5 != 45*time.Second+50*time.Millisecond || s5 != 0 {
+		t.Fatalf("refill wait: got (%s, %d), want (45.05s, 0)", w5, s5)
+	}
+}
+
+// Verify FIFO serialization of per-account slow-lane pace waiters:
+// - Only the head waiter polls the coordinator (no thundering herd).
+// - Waiters are admitted in FIFO order (w1 before w2).
+// - A cancelled middle waiter leaves the queue cleanly without leaking slots.
+func TestUnlimitedPaceWaitFIFOOrdering(t *testing.T) {
+	var slots unlimitedSlots
+	acct := "acct_fifo"
+
+	t1, ok := slots.enterPaceWait(acct)
+	if !ok {
+		t.Fatal("t1 enterPaceWait failed")
+	}
+	t2, ok := slots.enterPaceWait(acct)
+	if !ok {
+		t.Fatal("t2 enterPaceWait failed")
+	}
+	t3, ok := slots.enterPaceWait(acct)
+	if !ok {
+		t.Fatal("t3 enterPaceWait failed")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	// t1 is immediately head.
+	waited1, ok1 := t1.waitForTurn(context.Background(), deadline)
+	if waited1 || !ok1 {
+		t.Fatalf("t1 waitForTurn = (%v, %v), want (false, true)", waited1, ok1)
+	}
+
+	// Cancel t2 (middle waiter) before t1 leaves; t2 must exit cleanly.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	t2Done := make(chan bool, 1)
+	go func() {
+		_, ok := t2.waitForTurn(ctx2, deadline)
+		t2.leave()
+		t2Done <- ok
+	}()
+
+	// t3 waits behind t1 (and initially t2).
+	type t3Res struct {
+		waited bool
+		ok     bool
+	}
+	t3Done := make(chan t3Res, 1)
+	go func() {
+		w, ok := t3.waitForTurn(context.Background(), deadline)
+		t3Done <- t3Res{w, ok}
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	cancel2()
+	if ok := <-t2Done; ok {
+		t.Fatal("cancelled middle waiter t2 should not become head")
+	}
+
+	// t3 must still be blocked while t1 holds head.
+	select {
+	case r := <-t3Done:
+		t.Fatalf("t3 woke while t1 still head: %+v", r)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// t1 exits -> t3 is immediately promoted.
+	t1.leave()
+	select {
+	case r := <-t3Done:
+		if !r.waited || !r.ok {
+			t.Fatalf("t3 after t1 left: got %+v, want {waited:true ok:true}", r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("t3 was not promoted after t1 left")
+	}
+	t3.leave()
+
+	slots.mu.Lock()
+	leaked := len(slots.accounts)
+	slots.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("leaked account entries after FIFO leave: %d", leaked)
+	}
+}
+
+// End-to-end test: repeated busy-retry responses back off (instead of polling
+// at a flat interval) and paced 429 error text references Retry-After and
+// X-Malibu-Next-Admit-At.
+func TestUnlimitedPaceBusyBackoffAndErrorCopy(t *testing.T) {
+	oldMax := unlimitedPaceMaxWait
+	oldThresh := unlimitedPaceBusyRetryThreshold
+	oldBackoff := unlimitedPaceBusyBackoff
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceMaxWait = 2 * time.Second
+	unlimitedPaceBusyRetryThreshold = 20 * time.Millisecond
+	unlimitedPaceBusyBackoff = []time.Duration{20 * time.Millisecond, 60 * time.Millisecond, 100 * time.Millisecond}
+	unlimitedPaceWakeMargin = 5 * time.Millisecond
+	t.Cleanup(func() {
+		unlimitedPaceMaxWait = oldMax
+		unlimitedPaceBusyRetryThreshold = oldThresh
+		unlimitedPaceBusyBackoff = oldBackoff
+		unlimitedPaceWakeMargin = oldMargin
+	})
+
+	e := newUnlimitedHarness(t, 4)
+	e.mu.Lock()
+	e.paced, e.paceMs = 3, 20 // 3 paced refusals (initial + 2 re-admits) then admit on 4th
+	e.mu.Unlock()
+
+	start := time.Now()
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after backoff retries, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Expected sleeps: (20+5) + (60+5) + (100+5) = 195ms. Flat 20ms would be ~60ms.
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("busy-retry backoff did not apply: elapsed=%s, want >= 150ms", elapsed)
+	}
+
+	// Verify paced 429 message references Retry-After and X-Malibu-Next-Admit-At.
+	e.mu.Lock()
+	e.paced, e.paceMs = 10, 90_000
+	e.mu.Unlock()
+	rec = e.do(unlimitedTestModel, "hi", map[string]string{waitForSlotHeader: "false"})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 with X-Wait-For-Slot: false, got %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Retry-After") || !strings.Contains(body, "X-Malibu-Next-Admit-At") {
+		t.Fatalf("plan_slow_lane_paced message must reference Retry-After and X-Malibu-Next-Admit-At: %s", body)
+	}
+}
+
+// End-to-end FIFO test with two concurrent paced HTTP requests on the same
+// account: while head sleeps, the second request does not hammer the
+// coordinator; once head is admitted, the second request is promoted promptly.
+func TestUnlimitedPaceConcurrentRequestsSerializedFIFO(t *testing.T) {
+	oldMax := unlimitedPaceMaxWait
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceMaxWait = 2 * time.Second
+	unlimitedPaceWakeMargin = 10 * time.Millisecond
+	t.Cleanup(func() {
+		unlimitedPaceMaxWait = oldMax
+		unlimitedPaceWakeMargin = oldMargin
+	})
+
+	e := newUnlimitedHarness(t, 4)
+	e.mu.Lock()
+	e.paced, e.paceMs = 2, 120 // both initial admits get paced (120ms); next 2 admits succeed
+	e.mu.Unlock()
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		codes[0] = e.do(unlimitedTestModel, "req1", nil).Code
+	}()
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		codes[1] = e.do(unlimitedTestModel, "req2", nil).Code
+	}()
+	wg.Wait()
+
+	if codes[0] != http.StatusOK || codes[1] != http.StatusOK {
+		t.Fatalf("both serialized FIFO requests must succeed: codes=%v", codes)
+	}
+	e.mu.Lock()
+	admits := e.admits
+	e.mu.Unlock()
+	// Initial admit x2 (both paced) + re-admit x2 (both admitted) = 4 total admits.
+	if admits != 4 {
+		t.Fatalf("admits = %d, want 4 (no extra polling while queued)", admits)
+	}
+}
+
+// Verify head cancellation promotes the waiting follower promptly and
+// releases the routed slot on both the cancelled head and the promoted follower.
+func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
+	oldMax := unlimitedPaceMaxWait
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceMaxWait = 2 * time.Second
+	unlimitedPaceWakeMargin = 10 * time.Millisecond
+	t.Cleanup(func() {
+		unlimitedPaceMaxWait = oldMax
+		unlimitedPaceWakeMargin = oldMargin
+	})
+
+	// Verify head cancellation promotes the waiting follower promptly and probes
+	// immediately instead of sleeping on its stale initial RetryAfter (5s).
+	e := newUnlimitedHarness(t, 4)
+	e.mu.Lock()
+	e.paced, e.paceMs = 2, 5_000 // both initial admits get 5s paced; follower's post-promotion probe succeeds immediately
+	e.mu.Unlock()
+
+	ctxHead, cancelHead := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var followerCode int
+	var followerElapsed time.Duration
+	go func() {
+		defer wg.Done()
+		_ = e.doCtx(ctxHead, unlimitedTestModel, "head", nil)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		start := time.Now()
+		followerCode = e.do(unlimitedTestModel, "follower", nil).Code
+		followerElapsed = time.Since(start)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancelHead()
+	wg.Wait()
+
+	if followerCode != http.StatusOK {
+		t.Fatalf("follower after head cancel: code=%d, want 200", followerCode)
+	}
+	if followerElapsed >= 500*time.Millisecond {
+		t.Fatalf("follower waited %s after head cancel instead of probing promptly (stale 5s RetryAfter)", followerElapsed)
+	}
+	e.srv.unlimitedSlots.mu.Lock()
+	leaked := len(e.srv.unlimitedSlots.accounts)
+	e.srv.unlimitedSlots.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("leaked unlimited slot entries after head cancel: %d", leaked)
 	}
 }

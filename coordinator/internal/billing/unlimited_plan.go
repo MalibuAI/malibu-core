@@ -1498,11 +1498,15 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 //     another hold is open, open provisional charges plus this one must fit
 //     what is left of the allowance (else the 2 s busy wait).
 //   - Past it: at most inflight open holds (else the 2 s busy wait); admitted
-//     when the refilled balance less the open provisional charges is
-//     positive and the deferred debt is within slow_lane_deferred_max_units.
-//     Otherwise an *UnlimitedPaceError with the wait until both hold (the
-//     2 s busy wait when only open holds block), capped at the reported-wait
-//     limit. The debt itself is never capped.
+//     when the bucket is ready (positive balance and deferred debt within
+//     slow_lane_deferred_max_units) and open provisional charges fit the
+//     remaining headroom: under deferred-debt spreading (deferOn), deferred
+//     debt plus open provisional charges must stay within
+//     slow_lane_deferred_max_units; without deferral, refilled balance less
+//     open provisional charges must stay positive. Otherwise an
+//     *UnlimitedPaceError with the wait until both hold (the 2 s busy wait
+//     when only open holds block), capped at the reported-wait limit. The debt
+//     itself is never capped.
 func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits int64, openCount int, provisionalOpen int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
 	row, err := unlimitedPaceTx(ctx, q, accountID)
 	if err != nil {
@@ -1522,7 +1526,11 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 	rate := lim.slowLaneRate(dailyUnits - lim.dailyUnits)
 	b := row.bucketAt(nowMs, lim, rate)
 	if lim.admitReady(b) {
-		if satAdd(b.bal, -provisionalOpen) > 0 {
+		if lim.deferOn() {
+			if satAdd(b.deferred, provisionalOpen) <= lim.deferredMax {
+				return UnlimitedAdmit{Applied: true, Agents: fast.Agents, Lane: UnlimitedLaneSlow, DailyResetMs: fast.DailyResetMs, ProvisionalUnits: provisional}, nil
+			}
+		} else if satAdd(b.bal, -provisionalOpen) > 0 {
 			return UnlimitedAdmit{Applied: true, Agents: fast.Agents, Lane: UnlimitedLaneSlow, DailyResetMs: fast.DailyResetMs, ProvisionalUnits: provisional}, nil
 		}
 		// Only the open requests' provisional charges block: their closes

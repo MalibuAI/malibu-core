@@ -803,6 +803,7 @@ do_fence() {
   # Older primaries reject unknown fields, so the option is sent only when set.
   local body="{\"drain_timeout_seconds\":$drain_timeout}"
   [[ "$skip_full_hash" != "true" ]] || body="{\"drain_timeout_seconds\":$drain_timeout,\"skip_full_hash\":true}"
+  local fenced_before="$fenced_this_run"
   fenced_this_run=true
   code="$(curl_with_auth POST "$target_url/admin/replication/fence" "$body" "$resp_file" "$((drain_timeout + 15 + fence_prepare_timeout))")"
   if [[ "$code" != "200" ]]; then
@@ -827,7 +828,7 @@ PY
       die "the primary could not hash its databases before fencing; it is NOT fenced and still serves. Retry, or use --skip-full-hash"
     fi
     if [[ "$code" == "400" ]]; then
-      fenced_this_run=false
+      fenced_this_run="$fenced_before"
       die "the primary rejected the fence request (HTTP 400) and did not act on it. It may still be fenced from an earlier run: check /admin/replication/status. An older primary does not know --skip-full-hash"
     fi
     die "POST /admin/replication/fence returned HTTP $code"

@@ -450,3 +450,28 @@ func TestWALDeltaRefusesWhatItCannotProve(t *testing.T) {
 		})
 	}
 }
+
+// After a restart the file keeps frames of the earlier generation. They do not
+// count against the limit on what is read.
+func TestWALAnchorInALargeFileWithAShortGeneration(t *testing.T) {
+	db, path := openWALTestDB(t)
+	if _, err := db.Exec(`PRAGMA wal_autocheckpoint=0; PRAGMA journal_size_limit=-1; CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO big VALUES(1, zeroblob(?))`, maxWALScanBytes+1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if a := readWALAnchor(path+"-wal", 4096); a.valid {
+		t.Fatal("an anchor from more than one scan may read")
+	}
+	restartWAL(t, db)
+	if _, err := db.Exec(`INSERT INTO t(v) VALUES(x'01')`); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(path + "-wal"); err != nil || fi.Size() <= maxWALScanBytes {
+		t.Fatalf("the file was cut: %v %v", fi, err)
+	}
+	if a := readWALAnchor(path+"-wal", 4096); !a.valid || a.frameCount == 0 || a.frameCount > 100 {
+		t.Fatalf("anchor of the short generation: valid %v, %d frames", a.valid, a.frameCount)
+	}
+}

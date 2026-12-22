@@ -672,7 +672,9 @@ func TestBusyPassIsCountedApart(t *testing.T) {
 	ended := make(chan struct{})
 	go func() { // keeps the checkpoint lock while it waits for the snapshot
 		defer close(ended)
-		_, _ = other.ExecContext(ctx, `PRAGMA wal_checkpoint(RESTART)`)
+		for ctx.Err() == nil { // refused at once while a look checkpoints
+			_, _ = other.ExecContext(ctx, `PRAGMA wal_checkpoint(RESTART)`)
+		}
 	}()
 	defer func() { cancel(); closeSnapshot(); <-ended }()
 	var runs int64

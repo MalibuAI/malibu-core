@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -32,6 +33,26 @@ import (
 // 5 minute idle timeout, so the hold leaves room under it for the upstream's
 // time to first byte on a large prompt. A var for tests.
 var unlimitedPaceMaxWait = 210 * time.Second
+
+// unlimitedPaceStreamMaxWait is the streaming-only slow-lane hold ceiling when
+// gated early SSE keepalives keep the connection alive past client headers
+// timeouts (non-streaming requests stay on unlimitedPaceMaxWait = 210 s).
+// A var for tests.
+var unlimitedPaceStreamMaxWait = 540 * time.Second
+
+// unlimitedEarlySSEThreshold is how long a streaming slow-lane request waits
+// silently before flushing HTTP 200 OK + raw `: keepalive\n\n` comments.
+// Requests that settle or fail faster than this preserve native HTTP error
+// status codes (e.g. 429/402). A var for tests.
+var unlimitedEarlySSEThreshold = 15 * time.Second
+
+// unlimitedEarlySSERetryTrigger activates early SSE keepalive hold immediately
+// when the coordinator reports a wait above 30 s. A var for tests.
+var unlimitedEarlySSERetryTrigger = 30 * time.Second
+
+// unlimitedEarlySSEKeepaliveInterval is the interval between raw `: keepalive\n\n`
+// SSE comments during an early slow-lane hold. A var for tests.
+var unlimitedEarlySSEKeepaliveInterval = 15 * time.Second
 
 // unlimitedPacedRetryAfterMax caps the Retry-After of a paced 429. Agent
 // clients (Claude Code among them) give up at once on a Retry-After above
@@ -65,7 +86,8 @@ const (
 	unlimitedMaxWaitersPerAccount = 2
 	// unlimitedMaxPaceWaitersPerAccount bounds the requests one account can
 	// have held in the slow-lane wait at once; more get 429 at once.
-	unlimitedMaxPaceWaitersPerAccount = 2 * unlimitedSlotsPerAccount
+	// Tightened to 4 to protect connection limits under longer streaming holds.
+	unlimitedMaxPaceWaitersPerAccount = 4
 	unlimitedMaxEntitledEntries       = 4096
 	// trafficClassHeader is set by the gateway only; client copies are never
 	// forwarded because routed upstream requests carry allowlisted headers.
@@ -297,6 +319,247 @@ func (s *Server) paceHoldBudget() time.Duration {
 	return max(min(hold, room), 0)
 }
 
+// paceHoldBudgetFor returns the slow-lane hold budget: streaming requests
+// eligible for gated early SSE keepalives use unlimitedPaceStreamMaxWait (540 s
+// default) so long slow-lane waits do not time out client headers; non-streaming
+// requests keep paceHoldBudget() (210 s default).
+func (s *Server) paceHoldBudgetFor(earlySSEEligible bool) time.Duration {
+	if !earlySSEEligible {
+		return s.paceHoldBudget()
+	}
+	hold := unlimitedPaceStreamMaxWait
+	if s != nil && s.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds > 0 {
+		if cfgHold := time.Duration(s.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds) * time.Second; cfgHold > hold {
+			hold = cfgHold
+		}
+	}
+	return hold
+}
+
+// earlySSEKeepaliveWriter is implemented by streaming protocol adapters
+// (/v1/messages, /v1/responses) that defer their initial protocol frame
+// (message_start / response.created) while raw `: keepalive\n\n` comments hold
+// the SSE connection open during slow-lane pacing.
+type earlySSEKeepaliveWriter interface {
+	startEarlySSEKeepalive() error
+	writeRawSSEKeepalive() error
+	writeEarlySSEError(status int, errType, code, msg string)
+	markEarlySSEDisconnected()
+}
+
+func findEarlySSEAdapter(w http.ResponseWriter) earlySSEKeepaliveWriter {
+	for cur := w; cur != nil; {
+		if a, ok := cur.(earlySSEKeepaliveWriter); ok {
+			return a
+		}
+		u, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		next := u.Unwrap()
+		if next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return nil
+}
+
+func markRoutedWriteTrackerCommitted(w http.ResponseWriter) {
+	for cur := w; cur != nil; {
+		if t, ok := cur.(*routedWriteTracker); ok {
+			t.committed.Store(true)
+			return
+		}
+		u, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		next := u.Unwrap()
+		if next == cur {
+			return
+		}
+		cur = next
+	}
+}
+
+// earlySSEHold manages a gated early HTTP 200 SSE keepalive stream for a single
+// plaintext streaming slow-lane request across /v1/chat/completions,
+// /v1/messages, and /v1/responses.
+type earlySSEHold struct {
+	w       http.ResponseWriter
+	adapter earlySSEKeepaliveWriter
+	ctx     context.Context
+
+	mu        sync.Mutex
+	committed bool
+	stopped   bool
+	stopCh    chan struct{}
+	doneCh    chan struct{}
+}
+
+func newEarlySSEHold(ctx context.Context, w http.ResponseWriter) *earlySSEHold {
+	return &earlySSEHold{
+		w:       w,
+		adapter: findEarlySSEAdapter(w),
+		ctx:     ctx,
+	}
+}
+
+func (e *earlySSEHold) isCommitted() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.committed
+}
+
+// commit flushes HTTP 200 OK + text/event-stream + Cache-Control: no-store +
+// X-Malibu-Priority: slow and sends the first raw `: keepalive\n\n` comment,
+// then starts the periodic keepalive ticker until stop() is called.
+func (e *earlySSEHold) commit() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.committed || e.stopped || e.ctx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
+	e.committed = true
+	if e.adapter != nil {
+		_ = e.adapter.startEarlySSEKeepalive()
+		markRoutedWriteTrackerCommitted(e.w)
+	} else {
+		h := e.w.Header()
+		h.Del("Content-Length")
+		h.Set("Content-Type", "text/event-stream; charset=utf-8")
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Accel-Buffering", "no")
+		h.Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+		e.w.WriteHeader(http.StatusOK)
+		_, _ = e.w.Write([]byte(": keepalive\n\n"))
+		if f, ok := e.w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+	interval := unlimitedEarlySSEKeepaliveInterval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	e.stopCh = stopCh
+	e.doneCh = doneCh
+	e.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				e.mu.Lock()
+				if e.stopped || e.ctx.Err() != nil {
+					e.mu.Unlock()
+					return
+				}
+				if e.adapter != nil {
+					_ = e.adapter.writeRawSSEKeepalive()
+				} else {
+					_, _ = e.w.Write([]byte(": keepalive\n\n"))
+					if f, ok := e.w.(http.Flusher); ok {
+						f.Flush()
+					}
+				}
+				e.mu.Unlock()
+			case <-stopCh:
+				return
+			case <-e.ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// stop halts the early keepalive ticker and waits for its goroutine to exit so
+// no concurrent writes can occur on w after stop returns.
+func (e *earlySSEHold) stop() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.stopped {
+		doneCh := e.doneCh
+		e.mu.Unlock()
+		if doneCh != nil {
+			<-doneCh
+		}
+		return
+	}
+	e.stopped = true
+	stopCh := e.stopCh
+	doneCh := e.doneCh
+	e.mu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+}
+
+// writeError stops keepalives and emits a valid per-surface SSE terminal error
+// frame after early HTTP 200 commit.
+func (e *earlySSEHold) writeError(status int, errType, code, msg string) {
+	if e == nil {
+		return
+	}
+	e.stop()
+	poisonDedupeCapture(e.w)
+	if e.adapter != nil {
+		e.adapter.writeEarlySSEError(status, errType, code, msg)
+		return
+	}
+	if errType == "" {
+		errType = "api_error"
+	}
+	if msg == "" {
+		msg = "Request failed"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":      errType,
+			"code":      code,
+			"message":   msg,
+			"retryable": gatewayRetryable(code),
+		},
+	})
+	if err == nil {
+		_, _ = e.w.Write([]byte("data: "))
+		_, _ = e.w.Write(payload)
+		_, _ = e.w.Write([]byte("\n\ndata: [DONE]\n\n"))
+		if f, ok := e.w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+}
+
+// markDisconnected stops keepalives and marks any adapter terminal on client
+// disconnect during an early keepalive hold.
+func (e *earlySSEHold) markDisconnected() {
+	if e == nil {
+		return
+	}
+	e.stop()
+	poisonDedupeCapture(e.w)
+	if e.adapter != nil {
+		e.adapter.markEarlySSEDisconnected()
+	}
+}
+
 // paceWaitDuration computes the sleep duration for a slow-lane pace retry,
 // backing off repeated busy-retry responses (2 s -> 4 s -> 5 s) and adding
 // unlimitedPaceWakeMargin to avoid clock-skew double-admits.
@@ -317,14 +580,13 @@ func paceWaitDuration(retryAfter time.Duration, busyStreak int) (time.Duration, 
 // Waiters for the same account are serialized in a FIFO queue so only the head
 // waiter polls the coordinator, avoiding thundering-herd starvation and SQLite
 // lock churn. Repeated busy-retry responses back off (2 s -> 4 s -> 5 s), and
-// waits include a small wake margin (+50 ms) to absorb clock skew. A wait
-// longer than what is left of the hold is still slept up to the hold's end and
-// admitted once more before giving up, so each client attempt covers a whole
-// hold (agent clients retry a bounded number of times). releaseSlot
-// (idempotent) frees the general routed lease before the first wait. It
-// returns a trace describing whether the lease was released, how long it
-// waited, and how many re-admits ran. X-Wait-For-Slot: false opts out.
-func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func()) (routedBillingAdmitResponse, *routedBillingHTTPError, unlimitedPaceTrace) {
+// waits include a small wake margin (+50 ms) to absorb clock skew. When
+// earlySSE is non-nil (plaintext stream: true only), the hold ceiling rises to
+// unlimitedPaceStreamMaxWait and early HTTP 200 `: keepalive\n\n` comments
+// activate once waiting reaches unlimitedEarlySSEThreshold (15 s) or
+// RetryAfter exceeds unlimitedEarlySSERetryTrigger (30 s). releaseSlot
+// (idempotent) frees the general routed lease before the first wait.
+func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func(), earlySSE *earlySSEHold) (routedBillingAdmitResponse, *routedBillingHTTPError, unlimitedPaceTrace) {
 	var trace unlimitedPaceTrace
 	if !waitForUnlimitedSlot(r) {
 		return resp, admitErr, trace
@@ -340,7 +602,7 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 	// The hold counts from the request's arrival, so time already spent
 	// before the first admit (the routed slot queue, the admit itself) is
 	// not added on top of it under the client's header idle timeout.
-	hold := s.paceHoldBudget()
+	hold := s.paceHoldBudgetFor(earlySSE != nil)
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil && !demand.startedAt.IsZero() {
 		hold -= min(max(s.now().Sub(demand.startedAt), 0), hold)
 	}
@@ -352,8 +614,47 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 	releaseSlot()
 	trace.releasedLease = true
 
+	// Arm gated early SSE keepalive activation for eligible streaming requests:
+	// activate immediately if RetryAfter > 30 s, otherwise after 15 s of wait.
+	var earlyActivateTimer *time.Timer
+	var earlyActivateC <-chan time.Time
+	armEarlySSE := func(retryAfter time.Duration) {
+		if earlySSE == nil || earlySSE.isCommitted() {
+			return
+		}
+		if retryAfter > unlimitedEarlySSERetryTrigger {
+			if earlyActivateTimer != nil {
+				earlyActivateTimer.Stop()
+				earlyActivateTimer = nil
+				earlyActivateC = nil
+			}
+			earlySSE.commit()
+			return
+		}
+		if earlyActivateTimer == nil {
+			rem := time.Until(start.Add(unlimitedEarlySSEThreshold))
+			if rem <= 0 {
+				earlySSE.commit()
+				return
+			}
+			earlyActivateTimer = time.NewTimer(rem)
+			earlyActivateC = earlyActivateTimer.C
+		}
+	}
+	defer func() {
+		if earlyActivateTimer != nil {
+			earlyActivateTimer.Stop()
+		}
+	}()
+	armEarlySSE(admitErr.RetryAfter)
+
 	// Wait until this request reaches the head of the per-account FIFO queue.
-	waitedInQueue, turnOK := ticket.waitForTurn(r.Context(), deadline)
+	waitedInQueue, turnOK := ticket.waitForTurnWithCallback(r.Context(), deadline, earlyActivateC, func() {
+		earlyActivateC = nil
+		if earlySSE != nil {
+			earlySSE.commit()
+		}
+	})
 	if !turnOK {
 		// If the hold deadline expired while queued (not client disconnect),
 		// run one final re-admit probe so the client gets a fresh Retry-After /
@@ -372,6 +673,7 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 	probeNow := waitedInQueue
 	busyStreak := 0
 	for admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
+		armEarlySSE(admitErr.RetryAfter)
 		if !probeNow {
 			left := time.Until(deadline)
 			if left <= 0 {
@@ -382,13 +684,22 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 			wait = min(wait, left)
 			if wait > 0 {
 				timer := time.NewTimer(wait)
-				select {
-				case <-timer.C:
-				case <-r.Context().Done():
-					timer.Stop()
-					trace.waited = time.Since(start)
-					return resp, admitErr, trace
+				for {
+					select {
+					case <-timer.C:
+						goto sleepDone
+					case <-earlyActivateC:
+						earlyActivateC = nil
+						if earlySSE != nil {
+							earlySSE.commit()
+						}
+					case <-r.Context().Done():
+						timer.Stop()
+						trace.waited = time.Since(start)
+						return resp, admitErr, trace
+					}
 				}
+			sleepDone:
 			}
 		}
 		probeNow = false
@@ -424,6 +735,10 @@ type unlimitedPaceTicket struct {
 }
 
 func (t *unlimitedPaceTicket) waitForTurn(ctx context.Context, deadline time.Time) (waitedInQueue bool, ok bool) {
+	return t.waitForTurnWithCallback(ctx, deadline, nil, nil)
+}
+
+func (t *unlimitedPaceTicket) waitForTurnWithCallback(ctx context.Context, deadline time.Time, onTickC <-chan time.Time, onTick func()) (waitedInQueue bool, ok bool) {
 	select {
 	case <-t.w.ready:
 		return false, true
@@ -435,13 +750,20 @@ func (t *unlimitedPaceTicket) waitForTurn(ctx context.Context, deadline time.Tim
 	}
 	timer := time.NewTimer(left)
 	defer timer.Stop()
-	select {
-	case <-t.w.ready:
-		return true, true
-	case <-timer.C:
-		return true, false
-	case <-ctx.Done():
-		return true, false
+	for {
+		select {
+		case <-t.w.ready:
+			return true, true
+		case <-onTickC:
+			onTickC = nil
+			if onTick != nil {
+				onTick()
+			}
+		case <-timer.C:
+			return true, false
+		case <-ctx.Done():
+			return true, false
+		}
 	}
 }
 

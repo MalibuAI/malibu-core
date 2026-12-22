@@ -210,9 +210,11 @@ type Source struct {
 	cachedHash [sha256.Size]byte
 	deltas     []deltaEntry
 	deltaPages int
-	fullHashes int // manifests computed (for tests)
-	hashEnd    time.Time
-	hashTook   time.Duration
+	fullHashes   int // manifests computed (for tests)
+	hashEnd      time.Time
+	hashTook     time.Duration
+	incrHashEnd  time.Time
+	incrHashTook time.Duration
 
 	statsMu        sync.RWMutex
 	statHashTook   time.Duration
@@ -515,13 +517,15 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	if s.haveCache {
 		wantPageSize = s.cached.PageSize
 	}
-	resting := !s.fenced.Load() && s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
+	fullResting := !s.fenced.Load() && s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
+	incrResting := !s.fenced.Load() && s.incrHashTook > 0 && time.Since(s.incrHashEnd) < min(time.Duration(HashRest)*s.incrHashTook, MaxHashRest)
 	walPath := s.path + "-wal"
 	// Sample WAL anchor strictly BEFORE BeginTx (lagging one commit so any
 	// in-flight fdatasync before walIndexWriteHdr is never skipped).
-	// Skip scanning while resting.
+	// Skip scanning while resting on incremental passes, or while resting on
+	// full hashes without a cached WAL anchor to follow incrementally.
 	var walBefore walAnchor
-	if !resting {
+	if !fullResting || (s.haveCache && s.walAnchor.valid && !incrResting) {
 		walBefore = readSafeWALAnchorFrom(walPath, s.walAnchor, wantPageSize)
 	}
 
@@ -545,7 +549,10 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	if s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
 		ours = s.cached
 	} else {
-		if resting {
+		if incrResting {
+			return ErrCoolingDown
+		}
+		if fullResting && (!s.haveCache || !s.walAnchor.valid) {
 			return ErrCoolingDown
 		}
 		began := time.Now()
@@ -558,10 +565,11 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 		if usedIncr {
 			took := time.Since(began)
 			now := time.Now()
-			// Apply HashRest duty-cycle pacing to expensive incremental passes
-			// (e.g. heavy churn) while keeping tiny < 250ms deltas immediate.
+			// Apply HashRest duty-cycle pacing independently to expensive
+			// incremental passes (e.g. heavy churn) so full-hash cooldown never
+			// starves cheap WAL-frame deltas.
 			if took >= 250*time.Millisecond || (len(ours.Hashes) > 0 && len(dirtyPages) > len(ours.Hashes)*ours.BlockPages/10) {
-				s.hashEnd, s.hashTook = now, took
+				s.incrHashEnd, s.incrHashTook = now, took
 			}
 			s.cached, s.cachedVer, s.haveCache = ours, ver, true
 			s.walAnchor = walBefore
@@ -571,11 +579,15 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			s.statIncrPasses++
 			s.statsMu.Unlock()
 		} else {
+			if fullResting {
+				return ErrCoolingDown
+			}
 			began = time.Now()
 			if ours, err = readManifest(ctx, tx, blockPages); err != nil {
 				return err
 			}
 			s.hashEnd, s.hashTook = time.Now(), time.Since(began)
+			s.incrHashEnd, s.incrHashTook = time.Time{}, 0
 			s.fullHashes++
 			s.statsMu.Lock()
 			s.statHashEnd, s.statHashTook, s.statHashes = s.hashEnd, s.hashTook, s.fullHashes

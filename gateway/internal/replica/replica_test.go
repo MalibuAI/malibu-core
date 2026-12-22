@@ -945,6 +945,86 @@ func TestHashRest(t *testing.T) {
 	h.assertEqual(t)
 }
 
+func TestIncrementalBypassesFullHashRest(t *testing.T) {
+	prevRest := HashRest
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = prevRest })
+
+	h := newHarness(t, DefaultBlockPages)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 4000, 1000)
+	h.sync(t)
+
+	h.source.mu.Lock()
+	if h.source.fullHashes != 1 || h.source.hashTook <= 0 {
+		h.source.mu.Unlock()
+		t.Fatalf("expected 1 initial full hash with positive duration, got fullHashes=%d hashTook=%v", h.source.fullHashes, h.source.hashTook)
+	}
+	h.source.mu.Unlock()
+
+	// Modify a row without resetting WAL: incremental pass must succeed despite full-hash cooldown.
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 2000`); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(t)
+	h.assertEqual(t)
+
+	_, _, incrPasses := h.source.IncrementalStats()
+	if incrPasses != 1 {
+		t.Fatalf("incremental passes = %d, want 1", incrPasses)
+	}
+	_, _, fullHashes := h.source.HashStats()
+	if fullHashes != 1 {
+		t.Fatalf("full hashes = %d, want 1 (must not re-hash full DB)", fullHashes)
+	}
+
+	// Reset WAL so the source must fall back to a full hash: full-hash rest must still apply.
+	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 2001`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("full-hash fallback inside full rest: %v, want ErrCoolingDown", err)
+	}
+}
+
+func TestExpensiveIncrementalRestAndFenceBypass(t *testing.T) {
+	prevRest := HashRest
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = prevRest })
+
+	h := newHarness(t, DefaultBlockPages)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 4000, 1000)
+	h.sync(t)
+
+	h.source.mu.Lock()
+	h.source.incrHashEnd = time.Now()
+	h.source.incrHashTook = time.Second
+	h.source.mu.Unlock()
+
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 2000`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("unfenced incremental pass inside incr rest: %v, want ErrCoolingDown", err)
+	}
+
+	h.source.SetFenced(true)
+	h.sync(t)
+	h.assertEqual(t)
+	_, _, incrPasses := h.source.IncrementalStats()
+	if incrPasses != 1 {
+		t.Fatalf("incremental passes after fence bypass = %d, want 1", incrPasses)
+	}
+}
+
 // TestLongCopyIsCutLater: a copy left longer than its database (the cut
 // skipped because a reader kept the checkpoint busy) is cut by a later pass
 // that changes nothing.

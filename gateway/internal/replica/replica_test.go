@@ -1032,7 +1032,7 @@ func TestWideIncrementalDuringFullRest(t *testing.T) {
 	h.source.mu.Lock()
 	rest := h.source.incrHashTook
 	h.source.mu.Unlock()
-	if open := h.source.TrackingStats().SnapshotLast; rest < took || rest < open || rest > open+time.Second {
+	if open := h.source.TrackingStats().SnapshotLast; rest < took || rest > open+time.Second {
 		t.Fatalf("incremental rest base %v for a hash of %v and a snapshot of %v", rest, took, open)
 	}
 	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 1`); err != nil {

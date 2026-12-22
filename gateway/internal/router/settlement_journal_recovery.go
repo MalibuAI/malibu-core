@@ -563,6 +563,7 @@ func routedCloseRequestFromRecord(rec journal.Record) routedBillingCloseRequest 
 		CompletionTokens:   rec.CompletionTokens,
 		VideoInput:         videoInput,
 		UseBound:           rec.RoutedUseBound,
+		UseBoundObserved:   rec.RoutedUseBoundObserved,
 		SettleReason:       reason,
 
 		SupplierOfferID:     rec.RoutedSupplierOfferID,

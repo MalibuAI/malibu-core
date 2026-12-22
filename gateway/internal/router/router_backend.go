@@ -2842,6 +2842,103 @@ func routedEstimatedCompTokens(outputBytes, tokenMilli, maxOutput int64) int64 {
 	return min(max(est, 0), max(maxOutput, 0))
 }
 
+// routedDeliveredText tracks the plain text delivered on a routed stream
+// relative to its usage frames: how much text had been delivered when the
+// latest usage frame went out, and whether that frame came at or after the
+// finish marker.
+type routedDeliveredText struct {
+	plainBytes   int64
+	plainAtUsage int64
+	sawFinish    bool
+	usageFinal   bool
+}
+
+// observe records one normalized chunk written to the buyer.
+func (d *routedDeliveredText) observe(raw []byte) {
+	plain, hasUsage, hasFinish := routedPlainTextChunk(raw)
+	d.plainBytes += plain
+	if hasFinish {
+		d.sawFinish = true
+	}
+	if hasUsage {
+		d.plainAtUsage = d.plainBytes
+		d.usageFinal = d.sawFinish
+	}
+}
+
+// earlyEndCompTokens is the completion count for a stream that reported
+// usage and then ended before its terminal marker. Final usage is used as
+// reported. Otherwise the text delivered after the latest usage frame is
+// added as ceil(bytes/4), so usage that kept pace with the output stays as
+// reported. The added estimate does not raise the result above maxOutput.
+func (d *routedDeliveredText) earlyEndCompTokens(reported, maxOutput int64) int64 {
+	if d == nil || d.usageFinal {
+		return reported
+	}
+	after := d.plainBytes - d.plainAtUsage
+	if after <= 0 {
+		return reported
+	}
+	return max(reported, min(reported+(after+3)/4, maxOutput))
+}
+
+// routedPlainTextChunk returns the plain text bytes of one normalized chat
+// chunk (string fields other than the role, tool-call names and arguments,
+// and the text of thinking_blocks and reasoning_details), and whether the
+// chunk carries usage counts or a finish reason. JSON structure, ids and
+// signatures are not counted.
+func routedPlainTextChunk(raw []byte) (plain int64, hasUsage, hasFinish bool) {
+	var v struct {
+		Choices []struct {
+			Message      map[string]any `json:"message"`
+			Delta        map[string]any `json:"delta"`
+			FinishReason *string        `json:"finish_reason"`
+		} `json:"choices"`
+		Usage *struct {
+			PromptTokens     float64 `json:"prompt_tokens"`
+			CompletionTokens float64 `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("data: "))), &v) != nil {
+		return 0, false, false
+	}
+	hasUsage = v.Usage != nil && (v.Usage.PromptTokens > 0 || v.Usage.CompletionTokens > 0)
+	stringField := func(m map[string]any, key string) int64 {
+		s, _ := m[key].(string)
+		return int64(len(s))
+	}
+	for _, c := range v.Choices {
+		if c.FinishReason != nil && *c.FinishReason != "" {
+			hasFinish = true
+		}
+		for _, m := range []map[string]any{c.Message, c.Delta} {
+			for k, x := range m {
+				switch k {
+				case "role":
+				case "tool_calls":
+					calls, _ := x.([]any)
+					for _, call := range calls {
+						callMap, _ := call.(map[string]any)
+						fn, _ := callMap["function"].(map[string]any)
+						plain += stringField(fn, "name") + stringField(fn, "arguments")
+					}
+				case "thinking_blocks", "reasoning_details":
+					blocks, _ := x.([]any)
+					for _, block := range blocks {
+						blockMap, _ := block.(map[string]any)
+						plain += stringField(blockMap, "text") + stringField(blockMap, "thinking") + stringField(blockMap, "summary")
+					}
+				default:
+					if text, ok := x.(string); ok {
+						plain += int64(len(text))
+					}
+				}
+			}
+		}
+	}
+	return plain, hasUsage, hasFinish
+}
+
 // routedTextCounter counts content, reasoning, tool-call, thinking_blocks, and
 // reasoning_details bytes and class-weighted milli-tokens emitted on a
 // normalized routed SSE stream (and updates seller text bytes when serving a
@@ -2851,6 +2948,7 @@ type routedTextCounter struct {
 	bytes      *int64
 	tokenMilli *int64
 	sv         *sellerServed
+	delivered  *routedDeliveredText
 }
 
 func (c routedTextCounter) Write(b []byte) (int, error) {
@@ -2865,6 +2963,9 @@ func (c routedTextCounter) Write(b []byte) (int, error) {
 	}
 	if c.sv != nil {
 		c.sv.text += n
+	}
+	if c.delivered != nil {
+		c.delivered.observe(b)
 	}
 	return c.wholesaleStreamWriter.Write(b)
 }
@@ -4877,11 +4978,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	keepalive := &wholesaleStreamWriter{w: w, flusher: flusher}
 	var deliveredOutputBytes int64
 	var deliveredTokenMilli int64
+	deliveredText := &routedDeliveredText{}
 	streamWriter := http.ResponseWriter(routedTextCounter{
 		wholesaleStreamWriter: keepalive,
 		bytes:                 &deliveredOutputBytes,
 		tokenMilli:            &deliveredTokenMilli,
 		sv:                    servedSeller,
+		delivered:             deliveredText,
 	})
 	stopKeepalives := startWholesaleKeepalives(r.Context().Done(), keepalive, false)
 	defer stopKeepalives()
@@ -4961,6 +5064,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	keepalive.hold()
 	defer keepalive.release()
 	emptyZeroTokens := !sawUsage && noDeliveredContent(relayedContent) && pTok == 0 && cTok == 0
+	// Completion count for a with-usage close of a stream that did not
+	// complete (routedDeliveredText.earlyEndCompTokens). A stream that
+	// completes closes with its reported usage.
+	earlyEndCompTokens := func() int64 {
+		return deliveredText.earlyEndCompTokens(cTok, effectiveMaxTokens)
+	}
 	if sseErr != nil {
 		adapterFailed := false
 		adapterOutcome := "invalid_provider_response"
@@ -4981,8 +5090,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if adapterFailed {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if sawUsage {
-				closeHold(pTok, cachedTok, cTok, false, adapterOutcome)
-				demand.markRoutedStreamError(pTok, cTok, adapterOutcome)
+				billedComp := earlyEndCompTokens()
+				closeHold(pTok, cachedTok, billedComp, false, adapterOutcome)
+				demand.markRoutedStreamError(pTok, billedComp, adapterOutcome)
 			} else if emptyZeroTokens {
 				closeHold(0, 0, 0, false, adapterOutcome)
 				demand.markRoutedStreamError(0, 0, adapterOutcome)
@@ -5004,8 +5114,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if r.Context().Err() != nil || errors.Is(sseErr, errRoutedDownstreamWrite) {
 			if sawUsage {
-				closeHold(pTok, cachedTok, cTok, false, "client_disconnect_with_usage")
-				demand.markTerminalOutcome(pTok, cTok, "client_disconnect", true)
+				billedComp := earlyEndCompTokens()
+				closeHold(pTok, cachedTok, billedComp, false, "client_disconnect_with_usage")
+				demand.markTerminalOutcome(pTok, billedComp, "client_disconnect", true)
 			} else {
 				estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
 				closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
@@ -5015,14 +5126,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if errors.Is(sseErr, errRoutedStreamAdapterInvalid) {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+			billedComp := cTok
 			if sawUsage {
-				closeHold(pTok, cachedTok, cTok, false, "invalid_provider_response")
+				billedComp = earlyEndCompTokens()
+				closeHold(pTok, cachedTok, billedComp, false, "invalid_provider_response")
 			} else if emptyZeroTokens {
 				closeHold(0, 0, 0, false, "invalid_provider_response")
 			} else {
 				closeHold(0, 0, 0, true, "invalid_provider_response")
 			}
-			demand.markRoutedStreamError(pTok, cTok, "invalid_provider_response")
+			demand.markRoutedStreamError(pTok, billedComp, "invalid_provider_response")
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -5031,8 +5144,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if !errors.Is(sseErr, errRoutedStreamByteCap) {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		}
+		billedComp := cTok
 		if sawUsage {
-			closeHold(pTok, cachedTok, cTok, false, "stream_error_with_usage")
+			billedComp = earlyEndCompTokens()
+			closeHold(pTok, cachedTok, billedComp, false, "stream_error_with_usage")
 		} else if errors.Is(sseErr, errRoutedUpstreamErrorPayload) && !relayedContent {
 			closeHold(0, 0, 0, false, "upstream_sse_error")
 		} else if emptyZeroTokens {
@@ -5043,7 +5158,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		} else {
 			closeHold(0, 0, 0, true, "stream_incomplete")
 		}
-		demand.markRoutedStreamError(pTok, cTok, "routed_backend_unavailable")
+		demand.markRoutedStreamError(pTok, billedComp, "routed_backend_unavailable")
 		writeSSEError(w, "Routed stream failed", "api_error", "routed_backend_unavailable")
 		if flusher != nil {
 			flusher.Flush()
@@ -5053,8 +5168,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if !cleanEOF {
 		if r.Context().Err() != nil {
 			if sawUsage {
-				closeHold(pTok, cachedTok, cTok, false, "client_disconnect_with_usage")
-				demand.markTerminalOutcome(pTok, cTok, "client_disconnect", true)
+				billedComp := earlyEndCompTokens()
+				closeHold(pTok, cachedTok, billedComp, false, "client_disconnect_with_usage")
+				demand.markTerminalOutcome(pTok, billedComp, "client_disconnect", true)
 			} else {
 				estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
 				closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
@@ -5063,14 +5179,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+		billedComp := cTok
 		if sawUsage {
-			closeHold(pTok, cachedTok, cTok, false, "stream_truncated_with_usage")
+			billedComp = earlyEndCompTokens()
+			closeHold(pTok, cachedTok, billedComp, false, "stream_truncated_with_usage")
 		} else if emptyZeroTokens {
 			closeHold(0, 0, 0, false, "empty_stream_truncated")
 		} else {
 			closeHold(0, 0, 0, true, "stream_truncated")
 		}
-		demand.markRoutedStreamError(pTok, cTok, "routed_backend_unavailable")
+		demand.markRoutedStreamError(pTok, billedComp, "routed_backend_unavailable")
 		writeSSEError(w, "Routed stream ended before terminal marker", "api_error", "routed_backend_unavailable")
 		if flusher != nil {
 			flusher.Flush()
@@ -5115,8 +5233,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if upstreamFailed {
 		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
-			closeHold(pTok, cachedTok, cTok, false, streamOutcome)
-			demand.markRoutedStreamError(pTok, cTok, streamOutcome)
+			billedComp := earlyEndCompTokens()
+			closeHold(pTok, cachedTok, billedComp, false, streamOutcome)
+			demand.markRoutedStreamError(pTok, billedComp, streamOutcome)
 		} else if emptyZeroTokens {
 			closeHold(0, 0, 0, false, streamOutcome)
 			demand.markRoutedStreamError(0, 0, streamOutcome)

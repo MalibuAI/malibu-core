@@ -1,6 +1,6 @@
 # SPEC-049 - Operator-Constrained Privacy Class
 
-**Version:** 0.10.1
+**Version:** 0.10.2
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/1749
@@ -10,7 +10,7 @@ Audit history: v0.1.0 is the initial default-off Beta contract. v0.2.0 replaces 
 {
   "spec_id": "SPEC-049",
   "title": "Operator-Constrained Privacy Class",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "path": "specs/SPEC-049-operator-constrained-privacy-class.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -622,7 +622,7 @@ The provider MUST seal every privacy-class response exactly as §4.8 specifies: 
 
 ### SPEC-049-R015 - Opaque relay of responses
 
-The coordinator and gateway MUST forward privacy frames byte-for-byte, MUST NOT decode, parse, or log ciphertext, and MUST NOT treat a missing `choices` field in a privacy frame as an error. They MAY bound and annotate only the clear usage chunk or non-stream `usage` object. Settlement uses the clear usage bounded by the SPEC-041-R006 caps. On `unknown_postdispatch` the coordinator MUST settle known input only and MUST record a delivered-output estimate of 0, because it cannot count output from ciphertext. Under SPEC-022 `enforce` that row is recorded but becomes payable only with a `relay_blind_settled` verdict (SPEC-022 R-14.6). After a 200 response for a privacy-class request without exactly one coordinator privacy-class echo and exactly one positive `X-MacProvider-Privacy-Posture-Verified-At` value (§4.2), the gateway MUST return `privacy_class_unconfirmed` without writing the body.
+The coordinator and gateway MUST forward privacy frames byte-for-byte, MUST NOT decode, parse, or log ciphertext, and MUST NOT treat a missing `choices` field in a privacy frame as an error. They MAY bound and annotate only the clear usage chunk or non-stream `usage` object. Settlement uses the clear usage bounded by the SPEC-041-R006 caps. On `unknown_postdispatch` the coordinator MUST settle known input only and MUST record a delivered-output estimate of 0, because it cannot count output from ciphertext. The gateway's buyer-side forwarded completion for a privacy stream that it ends early is separate (v0.10.2): it is the clear usage when that had arrived, and otherwise a delivered-size lower bound derived from clear frame fields only, capped by the SPEC-041-R006 output cap (SPEC-022 R-5.6, R-14.7). Deriving it MUST NOT decode, log or retain ciphertext. In observe mode the gateway debit for such an early end can therefore exceed the completion count on the coordinator row. Under SPEC-022 `enforce` that row is recorded but becomes payable only with a `relay_blind_settled` verdict (SPEC-022 R-14.6). After a 200 response for a privacy-class request without exactly one coordinator privacy-class echo and exactly one positive `X-MacProvider-Privacy-Posture-Verified-At` value (§4.2), the gateway MUST return `privacy_class_unconfirmed` without writing the body.
 
 ### SPEC-049-R016 - Buyer verification
 
@@ -1147,3 +1147,4 @@ remains open; R023 promotion is not required for operation.
 - 0.9.2 - Related: #2552. R033 item 8: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting App Attest key, since a buyer cannot verify the label without it. R028: directory log append and read cost stays bounded as the log grows. No change to hashes, proofs, or wire format.
 - 0.10.0 - Related: #2552. Adds the `privacy-code-bound-v2` statement and its attestor channel (§4.13). Coordinator and buyer clients accept v1 and v2 during the transition, providers send both, and R033 fixes the order in which v1 is retired. No conformance promotion.
 - 0.10.1 - Related: MalibuAI/malibu-core#40. Clarification only: SPEC-054-R008 names hardware-independent privacy assurance tiers. `code_bound_attested` maps to `apple_code_bound_attested` and the retired `device_bound_self_attested_beta` to `relay_blind_unattested`; the posture statement and its macOS checks are Apple-tier evidence only. Wire labels, R020 strings and the §7 disclosure limits are unchanged, and the privacy class is never reported as `confidential_compute_attested`. No conformance promotion.
+- 0.10.2 - R015: the gateway's forwarded completion for a privacy stream that it ends early is the clear usage when that had arrived, and otherwise a delivered-size lower bound from clear frame fields; the coordinator's own estimate stays 0. Gateway-only. No wire change and no conformance promotion.

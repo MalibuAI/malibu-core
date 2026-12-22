@@ -50,7 +50,8 @@ storage:
   driver: sqlite
   db_path: gateway.db
   # Replication primary only: checkpoint the WAL on a connection of its own.
-  # false leaves it to the write connection.
+  # false leaves it to the write connection. Versions before this setting refuse
+  # it: remove it before going back to one.
   background_wal_checkpoint: true
   # SPEC-006 §14.3a: off | dry_run | delete per table. The retention
   # periods (35 / 8 days) are fixed in code and in the database triggers.

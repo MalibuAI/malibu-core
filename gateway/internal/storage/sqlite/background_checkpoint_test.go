@@ -590,11 +590,8 @@ func TestWriterCheckpointsWhileTheTaskFails(t *testing.T) {
 // Nothing can checkpoint while a pass hangs, so at the limit the writes wait.
 func TestHungPassStopsWritesAtTheLimit(t *testing.T) {
 	h := newCkptHarness(t, 50, 4000)
-	if want := int64(4000 * (4096 + 24)); h.c.limitBytes != want {
-		t.Fatalf("limit of %d bytes, want %d", h.c.limitBytes, want)
-	}
 	h.fill(t, 60)
-	h.c.passLimit, h.c.interval = time.Millisecond, time.Millisecond
+	h.c.passLimit, h.c.poll = time.Millisecond, time.Millisecond
 	passive := h.c.passive
 	hang := make(chan struct{})
 	h.c.passive = func(ctx context.Context) (bool, int, int, error) { <-hang; return passive(ctx) }
@@ -615,7 +612,7 @@ func TestHungPassStopsWritesAtTheLimit(t *testing.T) {
 
 	h.write(t, 1) // restarts the WAL, which is copied
 	h.fill(t, 60)
-	h.c.limitBytes = 1
+	h.c.hardLimit = 60
 	hang = make(chan struct{})
 	done = look()
 	eventually(t, "the write connection is held", func() bool { return h.store.db.Stats().InUse == 1 })
@@ -638,6 +635,26 @@ func TestHungPassStopsWritesAtTheLimit(t *testing.T) {
 	}
 	if n := heldBy(h.store, "limitWAL").total; n == 0 {
 		t.Fatal("the hold was not recorded")
+	}
+}
+
+// At the hard limit a look ends after one pass, so the write connection can
+// checkpoint during the rest.
+func TestLookEndsAtTheHardLimit(t *testing.T) {
+	h := newCkptHarness(t, 50, 4000)
+	h.c.hardLimit = 60
+	h.fill(t, 60)
+	passes := 0
+	passive := h.c.passive
+	h.c.passive = func(ctx context.Context) (bool, int, int, error) {
+		passes++
+		h.write(t, 1) // a commit during every pass leaves a tail
+		_, total, done, err := passive(ctx)
+		return false, total, done - 1, err
+	}
+	h.c.look(context.Background())
+	if passes != 1 {
+		t.Fatalf("%d passes at the hard limit, want 1", passes)
 	}
 }
 
@@ -736,7 +753,7 @@ func TestSlowStopIsLogged(t *testing.T) {
 	if err := h.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(logs.String(), "stopping the background WAL checkpointer was slow") {
+	if !strings.Contains(logs.String(), "closing the database was slow") {
 		t.Fatalf("logs: %s", logs.String())
 	}
 }
@@ -765,15 +782,19 @@ func TestReplicaTrackingAbove64MiBOfWAL(t *testing.T) {
 	if err := src.FullHash(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
-	st := src.TrackingStats()
-	for reason, n := range st.Losses {
-		if n != 0 {
-			t.Errorf("tracking lost %d times: %s", n, reason)
+	stillTracked := func(when string) {
+		t.Helper()
+		st := src.TrackingStats()
+		for reason, n := range st.Losses {
+			if n != 0 {
+				t.Errorf("%s: tracking lost %d times: %s", when, n, reason)
+			}
+		}
+		if !st.Tracking || st.Mismatches != 0 {
+			t.Fatalf("%s: %+v", when, st)
 		}
 	}
-	if !st.Tracking || st.Mismatches != 0 {
-		t.Fatalf("a tracked WAL past 64 MiB: %+v", st)
-	}
+	stillTracked("in a WAL past 64 MiB")
 
 	lost := replica.NewSource(h.path, id) // knows nothing, like after a loss
 	defer lost.Close()
@@ -784,8 +805,18 @@ func TestReplicaTrackingAbove64MiBOfWAL(t *testing.T) {
 		t.Fatal("tracking started in a WAL past 64 MiB; the comments and the spec say it cannot")
 	}
 	h.c.look(ctx)
-	h.write(t, 1) // restarts the WAL and cuts the file
-	h.write(t, 1)
+	src.SampleWAL()
+	h.write(t, 2) // restarts the WAL
+	if total, _ := h.frames(t); total > 100 {
+		t.Fatalf("%d frames, the WAL did not restart", total)
+	}
+	if fi, err := os.Stat(h.path + "-wal"); err != nil || fi.Size() <= 64<<20 {
+		t.Fatalf("the file was cut: %v %v", fi, err)
+	}
+	if err := src.FullHash(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	stillTracked("after the restart")
 	if err := lost.FullHash(ctx, 0); err != nil {
 		t.Fatal(err)
 	}

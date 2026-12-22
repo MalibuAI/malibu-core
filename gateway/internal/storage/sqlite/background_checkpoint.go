@@ -49,9 +49,13 @@ const (
 // default wal_autocheckpoint, so the configured value goes into every open.
 type writeConnector struct {
 	driver.Connector
-	dsn   string
-	pages atomic.Int64 // 0: SQLite's default
+	dsn string
+	wal atomic.Pointer[walSettings] // nil: the defaults
 }
+
+// walSettings are the write connection's wal_autocheckpoint, in pages, and
+// journal_size_limit, in bytes.
+type walSettings struct{ pages, fileLimit int64 }
 
 func newWriteConnector(dsn string) (*writeConnector, error) {
 	base, err := modernc.NewConnector(dsn)
@@ -62,11 +66,14 @@ func newWriteConnector(dsn string) (*writeConnector, error) {
 }
 
 func (c *writeConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	n := c.pages.Load()
-	if n == 0 {
+	w := c.wal.Load()
+	if w == nil {
 		return c.Connector.Connect(ctx)
 	}
-	base, err := modernc.NewConnector(fmt.Sprintf("%s&_pragma=wal_autocheckpoint(%d)", c.dsn, n))
+	// Of two values for one pragma the driver does not promise which holds.
+	limit := fmt.Sprintf("journal_size_limit%%3D%d", defaultJournalSizeLimitBytes)
+	dsn := strings.Replace(c.dsn, limit, fmt.Sprintf("journal_size_limit%%3D%d", w.fileLimit), 1)
+	base, err := modernc.NewConnector(fmt.Sprintf("%s&_pragma=wal_autocheckpoint(%d)", dsn, w.pages))
 	if err != nil {
 		return nil, err
 	}
@@ -82,18 +89,18 @@ func (c *writeConnector) Connect(ctx context.Context) (driver.Conn, error) {
 // After walCheckpointMaxFailures it gets the threshold pages back, until a pass
 // succeeds again.
 type walCheckpointer struct {
-	store      *Store
-	db         *sql.DB
-	path       string // of the -wal file
-	pages      int    // acts from this many WAL frames on
-	hardLimit  int    // the write connection's threshold, in frames
-	limitBytes int64  // the size of a WAL file of hardLimit frames
-	sample     func() // runs right before every checkpoint; may be nil
+	store     *Store
+	db        *sql.DB
+	path      string // of the -wal file
+	pages     int    // acts from this many WAL frames on
+	hardLimit int    // the write connection's threshold, in frames
+	sample    func() // runs right before every checkpoint; may be nil
 	// passive runs one PASSIVE checkpoint. A field so tests can make it fail,
 	// hang or panic.
 	passive   func(context.Context) (busy bool, total, done int, err error)
 	interval  time.Duration
 	passLimit time.Duration
+	poll      time.Duration // between two checks of limitWAL
 	slowStop  time.Duration
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -148,16 +155,11 @@ func (s *Store) startBackgroundCheckpoint(ctx context.Context, path string, page
 	runCtx, cancel := context.WithCancel(context.Background())
 	c := &walCheckpointer{
 		store: s, db: db, path: path + "-wal", pages: pages, hardLimit: hardLimit, sample: sample,
-		interval: interval, passLimit: walCheckpointPassLimit, slowStop: walCheckpointSlowStop,
+		interval: interval, passLimit: walCheckpointPassLimit, poll: walCheckpointInterval, slowStop: walCheckpointSlowStop,
 		cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1),
 	}
 	c.passive = func(ctx context.Context) (bool, int, int, error) { return c.pragma(ctx, "PASSIVE") }
-	var pageSize int64
-	err = db.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize)
-	if err == nil {
-		c.limitBytes = int64(hardLimit) * (pageSize + 24) // 24: a frame's header
-		c.total, c.copied, err = c.frames(ctx)
-	}
+	c.total, c.copied, err = c.frames(ctx)
 	if err == nil {
 		err = s.SetWALAutoCheckpoint(ctx, hardLimit)
 	}
@@ -182,12 +184,8 @@ func (s *Store) stopBackgroundCheckpoint() {
 	if c == nil {
 		return
 	}
-	start := time.Now()
 	c.cancel()
 	<-c.done
-	if took := time.Since(start); took >= c.slowStop {
-		slog.Warn("stopping the background WAL checkpointer was slow", "took", took.Round(time.Millisecond))
-	}
 }
 
 // copySoon asks for passes until all that is in the WAL now is copied, whatever
@@ -279,6 +277,9 @@ func (c *walCheckpointer) checkpoint(ctx context.Context) (passed bool, err erro
 		if err != nil {
 			return passed, err
 		}
+		if total < 0 { // a commit is under way: look again later
+			return passed, nil
+		}
 		c.saw(total, done)
 		if done >= total {
 			owed = false
@@ -309,11 +310,13 @@ func (c *walCheckpointer) checkpoint(ctx context.Context) (passed bool, err erro
 		c.last, c.longest = took, max(c.longest, took)
 		c.total, c.copied = total, done
 		if done >= total {
-			owed = false // all that was committed when the pass began
 			c.lastComplete = time.Now()
 		}
 		c.mu.Unlock()
 		passed = true
+		if total >= c.hardLimit {
+			return true, nil // the rest lets the write connection checkpoint
+		}
 	}
 }
 
@@ -353,23 +356,26 @@ func (c *walCheckpointer) limitedPass(ctx context.Context) (busy bool, total, do
 // limitWAL keeps the write connection from the hard limit on, until the pass
 // ends. A pass that hangs in the disk cannot be interrupted, and nothing else
 // can checkpoint meanwhile, so only stopping the writes bounds the WAL. Without
-// the background task they would wait for the same disk. The file size will do:
-// a restart cuts the file to journal_size_limit, which is below the limit.
+// the background task they would wait for the same disk. The write connection
+// asks for the length itself: the file keeps its size when the WAL restarts.
 func (c *walCheckpointer) limitWAL(running context.Context) {
 	slog.Warn("background WAL checkpoint pass is slow", "running_for", c.passLimit)
+	var conn *sql.Conn
 	for {
-		if fi, err := os.Stat(c.path); err == nil && fi.Size() >= c.limitBytes {
+		var err error
+		if conn, err = c.store.db.Conn(running); err != nil {
+			return // the pass ended
+		}
+		var busy, total, done int
+		if err = conn.QueryRowContext(running, `PRAGMA wal_checkpoint(NOOP)`).Scan(&busy, &total, &done); err == nil && total >= c.hardLimit {
 			break
 		}
+		_ = conn.Close()
 		select {
 		case <-running.Done():
 			return
-		case <-time.After(c.interval):
+		case <-time.After(c.poll):
 		}
-	}
-	conn, err := c.store.db.Conn(running)
-	if err != nil {
-		return // the pass ended
 	}
 	hold := c.store.writeHolds.start("limitWAL")
 	slog.Error("the WAL is at its limit and the background checkpoint pass has not ended; writes wait for it")
@@ -379,7 +385,8 @@ func (c *walCheckpointer) limitWAL(running context.Context) {
 }
 
 // frames returns the frames in the current WAL and how many of them are in the
-// database already. NOOP copies nothing and takes no lock. A SQLite without it
+// database already, or -1 while the WAL index is being written. NOOP copies
+// nothing and takes no lock. A SQLite without it
 // would run a PASSIVE checkpoint instead;
 // TestBackgroundCheckpointProbeCopiesNothing guards that.
 func (c *walCheckpointer) frames(ctx context.Context) (total, done int, err error) {

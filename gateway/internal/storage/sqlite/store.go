@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"slices"
@@ -148,8 +149,15 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 
 func (s *Store) Close() error {
 	s.stopQuotaDailyUsageBackfill()
+	start := time.Now()
 	s.stopBackgroundCheckpoint()
-	return s.db.Close()
+	err := s.db.Close() // the last connection copies what is left in the WAL
+	if c := s.checkpointer.Load(); c != nil {
+		if took := time.Since(start); took >= c.slowStop {
+			slog.Warn("closing the database was slow", "took", took.Round(time.Millisecond))
+		}
+	}
+	return err
 }
 
 func (s *Store) Ping(ctx context.Context) error {
@@ -169,14 +177,15 @@ var errReadOnlyStore = errors.New("the store is read-only")
 
 // maxWALAutoCheckpoint is 256 MiB of WAL at 4 KiB pages. The page tracking of a
 // replication primary follows a WAL of any length, because it reads on from
-// where it was. But a restart cuts the file to journal_size_limit (64 MiB),
-// which loses the tracking of a longer WAL, and a tracking that was lost in one
-// starts again only after the restart. Until then passes hash everything.
+// where it was. Only a tracking that was lost in a WAL over 64 MiB starts again
+// after the restart. Until then passes hash everything.
 const maxWALAutoCheckpoint = 65536
 
 // SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
 // pages, bounded to [100, maxWALAutoCheckpoint]) of the write connection, also
-// of one opened later.
+// of one opened later. A restart cuts the WAL file to journal_size_limit, and
+// page tracking is lost when that takes frames it has not read or its position,
+// so the limit grows with a threshold it would be too small for.
 func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
 	if s.connector == nil {
 		return errReadOnlyStore
@@ -189,11 +198,19 @@ func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages)); err != nil {
+	var pageSize int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
+		return err
+	}
+	w := &walSettings{pages: int64(pages)}
+	// A quarter more than the threshold, for the commits that go past it. 24
+	// bytes are a frame's header.
+	w.fileLimit = max(defaultJournalSizeLimitBytes, w.pages*(pageSize+24)*5/4)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA journal_size_limit = %d; PRAGMA wal_autocheckpoint = %d", w.fileLimit, w.pages)); err != nil {
 		return err
 	}
 	// Still holding the only connection, so none opens with the old value.
-	s.connector.pages.Store(int64(pages))
+	s.connector.wal.Store(w)
 	return nil
 }
 

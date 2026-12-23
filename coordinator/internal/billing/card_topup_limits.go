@@ -566,10 +566,13 @@ func (s *Store) FinishStripeCardLookup(ctx context.Context, paymentIntentID, fin
 		if err := conn.QueryRowContext(ctx, `SELECT card_lookup_tries + 1 FROM prepaid_stripe_payments WHERE payment_intent_id = ?`, paymentIntentID).Scan(&tries); err != nil {
 			return fmt.Errorf("prepaid stripe: card lookup: %w", err)
 		}
+		// A closed account keeps no reference to its card once nothing uses it.
 		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_payments
-   SET card_lookup_tries = ?, card_lookup_next_unix = ?, card_lookup_method_id = CASE WHEN ? THEN '' ELSE card_lookup_method_id END
- WHERE payment_intent_id = ?`, tries, now.Add(stripeCardLookupBackoff(tries)).Unix(), final, paymentIntentID); err != nil {
+   SET card_lookup_tries = ?1, card_lookup_next_unix = ?2,
+       card_lookup_method_id = CASE WHEN ?3 OR (?1 >= ?4 AND EXISTS (SELECT 1 FROM account_closures x WHERE x.account_id = prepaid_stripe_payments.account_id))
+         THEN '' ELSE card_lookup_method_id END
+ WHERE payment_intent_id = ?5`, tries, now.Add(stripeCardLookupBackoff(tries)).Unix(), final, StripeCardLookupMaxTries, paymentIntentID); err != nil {
 			return fmt.Errorf("prepaid stripe: card lookup: %w", err)
 		}
 		return nil

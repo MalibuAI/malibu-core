@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -321,6 +322,9 @@ var closureEraseSQL = []string{
 	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
 	`UPDATE card_topup_reservations SET payment_method_id = '' WHERE account_id = ? AND payment_method_id <> ''`,
 	`UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = ? AND github_user_id <> 0`,
+	// A lookup still under way needs the reference; FinishStripeCardLookup
+	// clears it at the end.
+	`UPDATE prepaid_stripe_payments SET card_lookup_method_id = '' WHERE account_id = ? AND card_lookup_method_id <> '' AND card_lookup_tries >= ` + strconv.Itoa(StripeCardLookupMaxTries),
 }
 
 // EraseClosedAccount erases a closed account's personal data in one

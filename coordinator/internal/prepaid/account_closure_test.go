@@ -223,3 +223,34 @@ func TestAccountClosureEndsCheckoutInFlight(t *testing.T) {
 		t.Fatalf("checkout during a closure: %d %s expired=%d", rec.Code, rec.Body, expired.Load())
 	}
 }
+
+// A checkout that cannot be ended must not leave the others payable.
+func TestAccountClosureExpiresTheOtherCheckouts(t *testing.T) {
+	var expired atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "cs_2") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		expired.Store(true)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_2", "status": "expired"})
+	}))
+	defer srv.Close()
+	svc, store, now := newTestStripeService(t, srv.URL)
+	ctx := context.Background()
+	for _, id := range []string{"1", "2"} {
+		if _, err := store.ReserveCardTopUp(ctx, "r"+id, "acct_1", "", 20_000_000, billing.CardTopUpLimits{}, *now); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AttachCardTopUpSession(ctx, "r"+id, "cs_"+id, billing.CardTopUpLimits{}, *now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"complete":false`) {
+		t.Fatalf("close: %d %s", rec.Code, rec.Body)
+	}
+	open, err := store.ClosureOpenCheckouts(ctx, "acct_1", *now)
+	if err != nil || !expired.Load() || len(open) != 1 || open[0].CheckoutSessionID != "cs_1" {
+		t.Fatalf("expired=%v still open %+v err=%v", expired.Load(), open, err)
+	}
+}

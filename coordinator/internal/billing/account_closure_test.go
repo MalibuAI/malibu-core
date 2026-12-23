@@ -441,3 +441,33 @@ func TestClosedAccountInvoicesGrantNothing(t *testing.T) {
 		}
 	}
 }
+
+// The payment method of a payment whose card was never found goes with the
+// account, whether the lookup was given up before or after the closure.
+func TestClosedAccountDropsGivenUpCardLookup(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	for _, p := range []struct {
+		account, payment string
+		tries            int
+	}{{"acct_l", "pi_given_up", StripeCardLookupMaxTries}, {"acct_l", "pi_last_try", StripeCardLookupMaxTries - 1}, {"acct_open", "pi_open", StripeCardLookupMaxTries - 1}} {
+		freezeDeposit(t, s, p.account, "cus_"+p.account, p.payment, 20_000_000, now)
+		mx(t, s, `UPDATE prepaid_stripe_payments SET card_lookup_method_id = 'pm_1', card_lookup_tries = ? WHERE payment_intent_id = ?`, p.tries, p.payment)
+	}
+	closeAndErase(t, s, "acct_l", now)
+	left := func() int {
+		return closureCount(t, s, `SELECT COUNT(*) FROM prepaid_stripe_payments WHERE card_lookup_method_id <> ''`)
+	}
+	if n := left(); n != 2 {
+		t.Fatalf("%d references after the erasure, want the two still looked up", n)
+	}
+	for _, id := range []string{"pi_last_try", "pi_open"} {
+		if err := s.FinishStripeCardLookup(ctx, id, "", false, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := left(); n != 1 {
+		t.Fatalf("%d references after the last try, want the open account's", n)
+	}
+}

@@ -200,21 +200,24 @@ func (s *Service) expireClosedCheckouts(ctx context.Context, cs AccountClosureSt
 	if s.stripeClient == nil {
 		return errors.New("stripe is not configured")
 	}
+	// One that fails must not keep the others payable.
+	var errs []error
 	for _, c := range open {
 		if xErr := s.stripeClient.ExpireCheckoutSession(ctx, c.CheckoutSessionID); xErr != nil {
 			status, err := s.stripeClient.CheckoutSessionStatus(ctx, c.CheckoutSessionID)
 			if err != nil || status == "open" {
-				return errors.Join(xErr, err)
+				errs = append(errs, xErr, err)
+				continue
 			}
 			if status == "complete" {
 				continue
 			}
 		}
 		if err := cs.ReleaseCardTopUp(ctx, c.ID, c.CheckoutSessionID, s.now().UTC()); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *Service) cancelClosedSubscriptions(ctx context.Context, cs AccountClosureStore, accountID string) error {

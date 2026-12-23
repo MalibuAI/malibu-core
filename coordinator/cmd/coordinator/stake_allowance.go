@@ -80,13 +80,17 @@ func installRoutingStakeIdentity(billingStore *billing.Store, ledger *rewards.St
 	})
 }
 
-// releaseStakeIfClosed releases the stake of a closed account. If that fails,
-// it schedules the closure again, so that the closure worker releases it.
+// releaseStakeIfClosed releases the stake of a closed account. If that or the
+// check fails, it schedules the closure again, so that the closure worker
+// releases it. Scheduling changes nothing for an account that is not closed.
 func releaseStakeIfClosed(billingStore *billing.Store, release func(context.Context, string) error) func(context.Context, string) (bool, error) {
 	return func(ctx context.Context, accountID string) (bool, error) {
 		closed, err := billingStore.AccountClosed(ctx, accountID)
-		if err != nil || !closed {
-			return false, err
+		if err != nil {
+			return false, errors.Join(err, billingStore.DeferAccountClosure(ctx, accountID, "stake", time.Now().UTC()))
+		}
+		if !closed {
+			return false, nil
 		}
 		releaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()

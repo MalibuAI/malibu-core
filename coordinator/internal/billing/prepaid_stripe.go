@@ -1505,7 +1505,7 @@ SELECT status, payment_method_id, amount_credits, first_sent_unix, no_repeat, cr
 
 // MarkAutoRechargeSent records that the charge of a claimed attempt is about to
 // be sent. false means it must not be: auto-recharge is off, has another card,
-// or is blocked/frozen/disputed/owes a clawback; the lease ended; or the time
+// or is blocked/frozen/closed/disputed/owes a clawback; the lease ended; or the time
 // to repeat the attempt is over.
 func (s *Store) MarkAutoRechargeSent(ctx context.Context, accountID, attemptID string, now time.Time) (bool, error) {
 	stamp := now.UTC().Format(time.RFC3339Nano)
@@ -1520,6 +1520,7 @@ UPDATE card_topup_reservations
                   AND c.dispute_frozen = 0 AND c.clawback_owed_credits = 0
                   AND NOT EXISTS (SELECT 1 FROM account_freezes f WHERE f.account_id = ar.account_id AND f.released_at_utc = '')
                   AND NOT EXISTS (SELECT 1 FROM account_card_blocks b WHERE b.account_id = ar.account_id AND b.released_at_utc = '')
+                  AND NOT EXISTS (SELECT 1 FROM account_closures x WHERE x.account_id = ar.account_id)
                   AND ar.inflight_attempt_id = ?3 AND ar.inflight_until_utc > ?2 AND c.default_payment_method_id = card_topup_reservations.payment_method_id)`,
 		now.Unix(), stamp, attemptID, accountID, now.Add(-stripeAutoRechargeRepeatFor).Unix())
 	if err != nil {

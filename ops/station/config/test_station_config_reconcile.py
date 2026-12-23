@@ -64,6 +64,12 @@ class PearlConfigReconcileTest(unittest.TestCase):
             result.stdout,
         )
         self.assertIn(
+            "ws.handshake_total_timeout_s: "
+            "tracked_only: tracked=15 live=<ABSENT> "
+            "[base_product_defaults; class=intentional production posture]",
+            result.stdout,
+        )
+        self.assertIn(
             "autotune.public_keys.streamvc-autotune-static-v5: "
             "tracked_only: tracked='vpTgWfvvrnbc1QhdTAxULFisoDU7jQ4mB1yZIHIGjBA=' live=<ABSENT> "
             "[fleet_version_admission_policy; class=fleet/version-admission policy]",

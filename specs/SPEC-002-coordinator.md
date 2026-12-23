@@ -1,6 +1,8 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.56 (2026-12-23, FR-P16 per-source budget for new provisional IDs)
+**Version:** 1.6.57 (2026-12-23, R-7.9.6b-d provider handshake limits)
+
+**Change log v1.6.57 (2026-12-23):** § 7.9 states the provider handshake limits. R-7.9.6b: the total time the coordinator waits on a client during one handshake, new key `ws.handshake_total_timeout_s` (default 15, must be positive), closed with 4429 `handshake_timeout`, plus a wall-clock limit 15 s above it. R-7.9.6c: when every shared handshake slot is held, a new connection takes the slot of the tokenless connection that has waited longest for its first message, once that wait has reached 2 s. R-7.9.6d: the per-source handshake cap (`ws.max_unauthenticated_conn_per_ip`) uses the FR-P16 source key, so an IPv6 source is its /64 prefix, and applies the same 2 s rule within a source at its cap. The credential overflow pool (R-7.9.6a) is tried before reassignment, and an upgrade it does not take, including one inside the 30 s re-dial interval, continues to reassignment. The close-code table lists the 4429 reasons. The coordinator and portal sites limit `/v1/provider/malibu-accrual` to 120 requests per minute (burst 60) per source. Startup logs a warning, and does not fail, when `auth.gateway_service_token` does not meet the operator-key strength check.
 
 **Change log v1.6.56 (2026-12-23):** § 7.1 close codes list 4005 `provider_token_required` and the per-source 4008 reason. FR-P16 adds a per-source hourly budget for new provisional provider IDs next to the global one. New key `admission.provisional_admission_rate_per_source_per_hour` (default 8, 0 disables, negative values rejected at config load), keyed by the session's source: the full IPv4 address or the IPv6 /64 prefix; a loopback source is exempt. A source at its budget gets WS close 4008 for a further new ID; the refusal does not count against the global hourly budget. IDs that already have an admission record are not counted. The per-source windows are held in memory only. Provider admission also follows SPEC-003 v0.12.6 FR-C9.8 (`auth.require_credential_for_admission`): a session with neither a validated provider token nor a referral code is refused before FR-P16 is evaluated.
 
@@ -2144,6 +2146,10 @@ binary already handles WebSocket close per SPEC-001 FR-13.
 | `4005` | `invalid_token` | Token validation is required and bearer token is absent, malformed, invalid, revoked, or valid for a different `provider_id` | `"invalid_token"` |
 | `4005` | `provider_token_required` | `auth.require_credential_for_admission` applies and the session has neither a validated provider token nor a referral-backed first-message mint (SPEC-003 FR-C9.8) | `"provider_token_required"` |
 | `4429` | `pool_full` | Coordinator at configured max provider count | `"pool_full"` |
+| `4429` | `pool_full` | No handshake slot is available, or this connection's slot was reassigned (R-7.9.6c, R-7.9.6d) | `"too_many_unauthenticated_connections"` |
+| `4429` | `pool_full` | The source is at its handshake cap (R-7.9.6d) | `"too_many_unauthenticated_connections_per_ip"` |
+| `4429` | `pool_full` | The client time for the handshake is used up (R-7.9.6b) | `"handshake_timeout"` |
+| `4429` | `pool_full` | Auth-attempt retention is at its bound (R-7.9.6) | `"too_many_auth_attempts"` |
 | `4007` | `provisional_pool_full` | Provisional provider connects when provisional pool at capacity | `"provisional_pool_full: max <N> provisional providers reached"` |
 | `4008` | `provisional_rate_limited` | Provisional admission rate exceeded | `"provisional_rate_limited: max <N> admissions per hour"` |
 | `4008` | `provisional_rate_limited` | Per-source rate for new provisional IDs exceeded (FR-P16, v1.6.56) | `"provisional_rate_limited: max <N> admissions per source per hour"` |
@@ -4340,10 +4346,9 @@ runs in this order:
 
 1. The `Authorization: Bearer` token MUST have the issued shape (64
    lowercase hex characters, `auth.IsProviderTokenShape`, no I/O);
-   otherwise the upgrade is refused with
-   `too_many_unauthenticated_connections` as before, with no token-store
-   work.
-2. An overflow slot MUST be free; otherwise the same refusal.
+   otherwise the overflow pool does not take the upgrade, with no
+   token-store work.
+2. An overflow slot MUST be free; otherwise the pool does not take it.
 3. While holding the slot, one read-only query by token hash
    (`auth.Store.EstablishedProviderToken`, no write transaction) MUST find
    an active token that has been used (`last_used_at` set) and was created
@@ -4351,28 +4356,84 @@ runs in this order:
    bootstrap (SPEC-003 FR-C9) are new or unused, so freshly minted
    tokens cannot fill the pool; tokens aged past 24 hours remain bounded
    by item 4. A token that fails this
-   check releases the slot and gets the same refusal, so unknown and
-   provisional tokens never take the SQLite write lock on this path.
+   check releases the slot and the pool does not take the upgrade, so unknown
+   and provisional tokens never take the SQLite write lock in this pool.
 4. A provider ID MUST hold at most one overflow slot and get at most one
-   overflow admission per 30 s; otherwise the upgrade is closed with
-   `too_many_unauthenticated_connections`. A re-dial loop by one provider
-   ID therefore holds a slot for at most 3 s of every 30 s.
+   overflow admission per 30 s; otherwise the overflow slot is released and
+   the pool does not take the upgrade. A re-dial loop by one provider ID
+   therefore holds a slot for at most 3 s of client time in every 30 s.
 5. The token then goes through the normal validation
    (`ValidateAndMarkTokenUsed`). If it fails, or resolves to a different
    provider ID, the upgrade is closed with `invalid_token`, and the
    failed attempt does not start that provider's 30 s re-dial wait.
 6. A valid token proceeds to the handshake holding the overflow slot until
-   the session is accepted. The whole handshake (hello, and for v2 the
-   auth_request and proof) MUST finish within 3 s of overflow admission;
-   later handshake reads never extend this deadline to
-   `ws.handshake_timeout_s`.
+   the session is accepted. Its client time (R-7.9.6b) for the whole
+   handshake (hello, and for v2 the auth_request and proof) is 3 s;
+   `ws.handshake_timeout_s` does not extend it. The wall-clock limit of
+   R-7.9.6b applies unchanged.
 
 The 24-hour rule does not stop a client that prepares many aged
 provider IDs in advance: keeping all 8 slots held continuously needs about 80
-such IDs (8 slots, each ID holding one for at most 3 s of every 30 s).
+such IDs (8 slots, each ID holding one for at most 3 s of client time in
+every 30 s).
 
-The per-IP cap (`ws.max_unauthenticated_conn_per_ip`) applies before
-either pool.
+An upgrade that the pool does not take under items 1 to 4 is then considered
+for reassignment under R-7.9.6c. Only if that also fails is it closed, with
+`too_many_unauthenticated_connections`.
+
+R-7.9.6b Every provider handshake MUST be bounded in two ways, both counted
+from the WebSocket upgrade until the last handshake message (the v1 hello, or
+the v2 proof) has been read:
+
+1. *Client time.* The coordinator waits for handshake messages for at most
+   `ws.handshake_total_timeout_s` (default 15) in total. Only time spent
+   waiting on the client counts; the bearer check, admission work and writing
+   the challenge do not. Within it, `ws.handshake_timeout_s` (default 10)
+   bounds the wait for each message. No message or control frame extends
+   either. When the client time is used up the coordinator closes with 4429
+   and reason `handshake_timeout`.
+2. *Wall-clock limit.* `ws.handshake_total_timeout_s` plus 15 s after the
+   upgrade, whatever the time was spent on, the coordinator ends the TCP
+   connection, cancels a bearer check still in progress, and releases every
+   slot the connection holds.
+
+Once the last handshake message has been read neither bound applies:
+coordinator work on that message is not cut short, and an admitted session
+uses the normal session deadlines. A wait that ends at the per-message bound
+while client time is left closes with 4001 as before. The default lets one of
+the two v2 client messages use its full 10 s and leaves 5 s for the other;
+both are prepared locally by the client. Startup logs a warning when
+`ws.handshake_timeout_s` is longer than `ws.handshake_total_timeout_s`.
+
+Each close, rejection, control or challenge frame written to a connection that
+is not yet a session has at most 1 s to be written.
+
+R-7.9.6c At most `ws.max_unauthenticated_conn` connections MUST hold a shared
+handshake slot at any time. An upgrade is considered in this order: the
+per-source cap (R-7.9.6d), a free shared slot, the credential overflow pool
+(R-7.9.6a), then reassignment. For reassignment the coordinator looks at the
+tokenless connection that has waited longest for its first message:
+
+1. If that wait has reached 2 s, its slot passes to the new connection and
+   the waiting connection is closed with
+   `too_many_unauthenticated_connections`.
+2. Otherwise the new connection is closed with the same reason.
+
+The wait starts when the coordinator begins to read, after the bearer check,
+and ends with a complete first message; a control frame does not end it. A
+connection whose bearer token was validated, and a connection that has sent
+its first message, keep their slot until the handshake ends or reaches a bound
+in R-7.9.6b. A slot is released exactly once.
+
+R-7.9.6d The per-source cap (`ws.max_unauthenticated_conn_per_ip`) applies
+before either pool. The source is keyed as in FR-P16: the full IPv4 address,
+the IPv6 /64 prefix, or one shared key for an address that does not parse. A
+loopback source is counted under its own address and is not exempt. When a
+source is at its cap, its tokenless connection that has waited longest for its
+first message is closed with `too_many_unauthenticated_connections` if that
+wait has reached 2 s, and the new connection takes its place under the cap;
+otherwise the new connection is closed with
+`too_many_unauthenticated_connections_per_ip`.
 
 #### 7.9.3. Release implementation
 

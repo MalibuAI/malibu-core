@@ -1,6 +1,8 @@
 # SPEC-003 — Open Onboarding: Distribution, Lifecycle & Onboarding UX
 
-**Version:** 0.12.6 (2026-12-23, provider admission requires a validated provider token)
+**Version:** 0.12.7 (2026-12-23, referral code format and tag are checked on the first message)
+
+**Change log v0.12.7 (2026-12-23):** FR-C9.7 and FR-C9.8: the format and tag of a referral code are checked on the first message, before the v2 challenge, any admission reservation, rate-limit charge or store transaction. A credential bootstrap without a code is likewise refused on the first message unless the coordinator holds an unconfirmed bootstrap identity for that `provider_id` and receipt key. Which codes and recoveries succeed is unchanged.
 
 **Change log v0.12.6 (2026-12-23):** Adds FR-C9.8 and the key `auth.require_credential_for_admission` (default true). The rule applies only with `auth.require_provider_tokens=true`. A provider WebSocket session is then admitted only with a validated provider token, or through the FR-C9.1 first-message mint when the message carries a referral code that the mint validates and redeems. Under the rule that mint always validates and redeems the code, whatever `referrals.require_for_registration` says. The v2 credential-bootstrap exchange (FR-C9.7) is served as before and admits no session. A tokenless first message with no referral code, and a tokenless sandboxed session (SPEC-032), are closed with `CloseInvalidToken / "provider_token_required"`. With the key false, behavior is unchanged from v0.12.5. FR-C9.5 names the key in the production settings.
 
@@ -866,7 +868,15 @@ When `referrals.require_for_registration` is absent or false, omission of
 a valid SPEC-034 code only for a fresh public credential/bootstrap. It MUST
 validate and redeem the code in the same recoverable SQLite decision as exact
 receipt-key binding and unused bootstrap-token mint, and MUST expose only typed,
-non-secret referral failures. That bootstrap-only socket then closes without
+non-secret referral failures. Two of these failures MUST be reported on the
+initial frame, before the challenge, with the close reason the mint would give:
+a code whose format or tag is invalid (`referral_invalid`), and no code when
+the coordinator holds no unconfirmed identity for that `provider_id` and
+receipt key (`referral_required`, `bootstrap_identity_mismatch` or
+`bootstrap_token_used`). A `provider_id` that has operator-issued token history
+but no stored identity also gets `referral_required` here, although the mint
+itself would answer `bootstrap_identity_mismatch`. Recovery of an unconfirmed identity without a code
+continues to the challenge as before. That bootstrap-only socket then closes without
 reserving admission capacity or registering a pool entry. Operational admission
 occurs on the later bearer-authenticated connection through the unchanged
 compatibility, admission-identity, capacity, token-confirmation, and pool path.
@@ -924,7 +934,13 @@ Refusals:
   SPEC-032) without a validated token MUST be refused with the same code and
   reason before admission is reserved, with or without a `referral_code`: the
   sandbox mints no credential.
-- A mint that does not accept the code (malformed, unknown, expired, revoked
+- A `referral_code` whose format or tag is invalid under the configured keys
+  and campaign MUST be refused on the first message with
+  `CloseInvalidToken / "invalid_token"`, before the v2 challenge, any
+  admission reservation, rate-limit charge or store transaction. This check
+  uses no store; whether the issuer exists and has capacity is decided by the
+  mint.
+- A mint that does not accept the code (unknown, expired, revoked
   or spent) closes with `CloseInvalidToken / "invalid_token"` as in FR-C9.4.
   Under the rule the session that lost a concurrent mint for the same
   `provider_id` is closed the same way and is not admitted as

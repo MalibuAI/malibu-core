@@ -141,6 +141,9 @@ func TestConfigDurationAccessorsOverrideAndFallToDefault(t *testing.T) {
 	if got := zero.ProviderWSMaxFrameBytes(); got != def.WS.MaxFrameBytes || got <= 0 {
 		t.Errorf("frame default = %v", got)
 	}
+	if got, want := zero.ProviderWSHandshakeTotalTimeout(), time.Duration(def.WS.HandshakeTotalTimeoutS)*time.Second; got != want || got != 15*time.Second {
+		t.Errorf("ProviderWSHandshakeTotalTimeout default = %v, want %v", got, want)
+	}
 	if got := zero.ProviderWSMaxUnauthenticatedConn(); got != def.WS.MaxUnauthenticatedConn || got <= 0 {
 		t.Errorf("unauth default = %v", got)
 	}

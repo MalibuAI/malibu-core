@@ -145,6 +145,7 @@ func NormalizeFailureReason(reason string) string {
 	case strings.Contains(r, "invalid_hello") || strings.Contains(r, "invalid_auth"):
 		return ReasonInvalidAuthRequest
 	case strings.Contains(r, "too_many_unauthenticated") || strings.Contains(r, "too_many_auth_attempts") ||
+		r == "handshake_timeout" ||
 		strings.Contains(r, "pool_full") || strings.Contains(r, "provisional_pool") ||
 		strings.Contains(r, "credential_bootstrap_outstanding_full") || strings.Contains(r, "outstanding_full"):
 		return ReasonPoolFull

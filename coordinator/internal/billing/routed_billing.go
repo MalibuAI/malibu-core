@@ -796,7 +796,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			// the full unclamped bound first before falling back to clamped allowance.
 			if in.ClampOutputTokens && !unlimitedApplied && effectiveMaxOutputTokens > 0 &&
 				errors.Is(selErr, errAutoAllowanceExhausted) {
-				granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+				granted, spent, held, aErr := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 				if aErr != nil {
 					return aErr
 				}
@@ -944,7 +944,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				} else {
 					switchedToAllowance := false
 					if effectiveBound > available && in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
-						granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+						granted, spent, held, aErr := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 						if aErr != nil {
 							return aErr
 						}
@@ -1037,7 +1037,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				}
 			}
 		case RoutedFundingAllowance:
-			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
+			granted, spent, held, err := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 			if err != nil {
 				return err
 			}

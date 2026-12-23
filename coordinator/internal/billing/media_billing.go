@@ -521,7 +521,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 				}
 			}
 		case RoutedFundingAllowance:
-			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
+			granted, spent, held, err := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 			if err != nil {
 				return err
 			}

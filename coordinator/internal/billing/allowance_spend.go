@@ -151,32 +151,86 @@ func allowanceOverage(ctx context.Context, q allowanceDB, accountID string) (boo
 }
 
 // allowanceBalance is the account's grant, closed spend, and active holds for
-// one day. Remaining is floored at zero (SPEC-050-R008).
+// one day. Remaining is floored at zero (SPEC-050-R008). It reads the
+// (account, day) allowance_day_totals row when present and otherwise the
+// sums; it never writes, so it is the variant for read paths outside a
+// write transaction.
 func allowanceBalance(ctx context.Context, q allowanceDB, accountID, day string) (granted, spent, held int64, err error) {
+	return allowanceBalanceMode(ctx, q, accountID, day, time.Time{}, false)
+}
+
+// allowanceBalanceTx is allowanceBalance for callers inside a BEGIN
+// IMMEDIATE transaction: when the account has a grant that day and no totals
+// row exists yet, it seeds one from the sums so every later admit of the day
+// is O(1). It must never be called outside a write transaction.
+func allowanceBalanceTx(ctx context.Context, q allowanceDB, accountID, day string, now time.Time) (granted, spent, held int64, err error) {
+	return allowanceBalanceMode(ctx, q, accountID, day, now, true)
+}
+
+func allowanceBalanceMode(ctx context.Context, q allowanceDB, accountID, day string, now time.Time, seed bool) (granted, spent, held int64, err error) {
 	if err = q.QueryRowContext(ctx, `SELECT COALESCE((SELECT granted_credits FROM allowance_grants WHERE account_id = ? AND day = ?), 0)`, accountID, day).Scan(&granted); err != nil {
 		return 0, 0, 0, fmt.Errorf("allowance: grant: %w", err)
 	}
+	spent, held, found, err := allowanceDayTotalsRow(ctx, q, accountID, day)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if found {
+		allowanceDayTotalsCounters.hits.Add(1)
+		return granted, spent, held, nil
+	}
+	// Only a day with a grant can hold allowance-funded rows worth caching;
+	// without one the sums below are empty index ranges.
+	if seed && granted > 0 {
+		if now.IsZero() {
+			now = time.Now()
+		}
+		if err := seedAllowanceDayTotalsTx(ctx, q, accountID, day, now); err != nil {
+			return 0, 0, 0, err
+		}
+		spent, held, found, err = allowanceDayTotalsRow(ctx, q, accountID, day)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if !found {
+			return 0, 0, 0, fmt.Errorf("allowance: day totals row missing after seed")
+		}
+		allowanceDayTotalsCounters.seeds.Add(1)
+		return granted, spent, held, nil
+	}
+	sums, err := allowanceBalanceSums(ctx, q, accountID, day)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	allowanceDayTotalsCounters.fallbacks.Add(1)
+	return granted, sums[0] + sums[2] + sums[4], sums[1] + sums[3] + sums[5], nil
+}
+
+// allowanceBalanceSums is the six sums allowance_day_totals caches, in its
+// column order: local spent, local held, routed spent, routed held, media
+// spent, media held. It is O(the account's allowance rows of the day).
+func allowanceBalanceSums(ctx context.Context, q allowanceDB, accountID, day string) (out [6]int64, err error) {
 	var localSpent, localHeld, routedSpent, routedHeld, mediaSpent, mediaHeld int64
 	if err = q.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(CASE WHEN status = 'closed' THEN spent_credits ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN status = 'active' THEN spent_credits + bound_credits ELSE 0 END), 0)
   FROM allowance_reservations
  WHERE account_id = ? AND day = ? AND funding = 'allowance'`, accountID, day).Scan(&localSpent, &localHeld); err != nil {
-		return 0, 0, 0, fmt.Errorf("allowance: balance: %w", err)
+		return out, fmt.Errorf("allowance: balance: %w", err)
 	}
 	if err = q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND day = ?2 AND funding = 'allowance'), 0),
        COALESCE((SELECT SUM(bound_credits) FROM routed_holds WHERE account_id = ?1 AND day = ?2 AND funding = 'allowance' AND status = 'active'), 0)`,
 		accountID, day).Scan(&routedSpent, &routedHeld); err != nil {
-		return 0, 0, 0, fmt.Errorf("allowance: routed balance: %w", err)
+		return out, fmt.Errorf("allowance: routed balance: %w", err)
 	}
 	if err = q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = ?1 AND day = ?2 AND funding = 'allowance'), 0),
        COALESCE((SELECT SUM(bound_credits) FROM media_holds WHERE account_id = ?1 AND day = ?2 AND funding = 'allowance' AND status = 'active'), 0)`,
 		accountID, day).Scan(&mediaSpent, &mediaHeld); err != nil {
-		return 0, 0, 0, fmt.Errorf("allowance: media balance: %w", err)
+		return out, fmt.Errorf("allowance: media balance: %w", err)
 	}
-	return granted, localSpent + routedSpent + mediaSpent, localHeld + routedHeld + mediaHeld, nil
+	return [6]int64{localSpent, localHeld, routedSpent, routedHeld, mediaSpent, mediaHeld}, nil
 }
 
 func remainingAllowance(granted, spent, held int64) int64 {
@@ -246,7 +300,7 @@ func (s *Store) AdmitAllowance(ctx context.Context, in AllowanceAdmission) (Allo
 			return err
 		}
 		decision.OverageEnabled = overage
-		granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
+		granted, spent, held, err := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 		if err != nil {
 			return err
 		}
@@ -266,7 +320,7 @@ UPDATE allowance_reservations SET status = 'active', bound_credits = ?, closed_a
  WHERE account_id = ? AND request_id = ? AND status = 'closed'`, in.BoundCredits, s.allowanceProcess.epoch(), in.AccountID, in.RequestID); err != nil {
 					return fmt.Errorf("allowance: reopen reservation: %w", err)
 				}
-				granted, spent, held, err = allowanceBalance(ctx, conn, in.AccountID, day)
+				granted, spent, held, err = allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 				if err != nil {
 					return err
 				}

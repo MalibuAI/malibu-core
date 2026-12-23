@@ -825,6 +825,12 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensureRoutedChargeRollups(ctx); err != nil {
 		return err
 	}
+	// After every table rebuild above, for the same reason: a rebuild of a
+	// source table drops its allowance day-totals triggers, and this clears
+	// the cached totals and reinstalls them when any is missing.
+	if err := s.ensureAllowanceDayTotals(ctx); err != nil {
+		return err
+	}
 	// After every ledger and prepaid table exists in its final form.
 	if err := s.ensureCardFundedCreditTriggers(ctx); err != nil {
 		return err

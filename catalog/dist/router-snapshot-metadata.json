@@ -230,7 +230,7 @@
       "vision": true
     },
     {
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1797250980,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -254,7 +254,7 @@
       "aliases": [
         "deepseek-v4.1-flash-abliterated"
       ],
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1797299297,
       "custom_tools": false,
       "discovery_enrich": false,

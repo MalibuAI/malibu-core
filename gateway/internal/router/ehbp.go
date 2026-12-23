@@ -1332,12 +1332,12 @@ func copyEHBPBuyerResponseHeaders(dst, src http.Header, defaultBoundary string, 
 	ct := strings.ToLower(strings.TrimSpace(src.Get("Content-Type")))
 	switch {
 	case strings.HasPrefix(ct, "text/event-stream"):
-		dst.Set("Content-Type", "text/event-stream")
+		dst.Set("Content-Type", "text/event-stream; charset=utf-8")
 		dst.Set("X-Accel-Buffering", "no")
 	case strings.HasPrefix(ct, "application/json"):
 		dst.Set("Content-Type", "application/json")
 	case streamHint:
-		dst.Set("Content-Type", "text/event-stream")
+		dst.Set("Content-Type", "text/event-stream; charset=utf-8")
 		dst.Set("X-Accel-Buffering", "no")
 	default:
 		dst.Set("Content-Type", "application/json")

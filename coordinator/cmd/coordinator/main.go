@@ -330,6 +330,8 @@ func runCoordinator() (exitCode int) {
 	}
 	metricsRegistry := prom.NewRegistry()
 	metricsHandle := statsmetrics.New(metricsRegistry)
+	registerAllowanceDayTotalsMetrics(metricsRegistry)
+	registerMoneyDBSizeMetrics(metricsRegistry, cfg.Storage.DBPath)
 	registry := pool.NewRegistry(cfg.Providers)
 	startedAt := time.Now().UTC()
 	tokenStore, err := auth.OpenStoreWithManualWALCheckpoint(cfg.Storage.DBPath)

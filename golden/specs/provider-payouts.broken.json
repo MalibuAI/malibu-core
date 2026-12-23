@@ -5,11 +5,176 @@
   "override_actions": [
     {
       "name": "ReserveAttempt",
-      "guard": "ledger_status == 'ready' and active_attempts < 2",
+      "guard": "ledger_status == 'ready' and active_attempts < 2 and sources_valid and account_hold == 'none'",
       "updates": {
         "attempt_state": "'reserved'",
         "active_attempts": "active_attempts + 1"
       }
+    }
+  ],
+  "additional_defects": [
+    {
+      "bug_description": "Planted defect: SettleCredit ignores the maturity period and settles a card-funded credit at once.",
+      "expected_violation": "NoPayoutBeforeMaturity",
+      "override_actions": [
+        {
+          "name": "SettleCredit",
+          "guard": "credit_funding != 'none' and not credit_settled and (ledger_status == 'none' or operator_voided) and credit_resolution != 'voided' and account_hold == 'none'",
+          "updates": {
+            "credit_settled": "True",
+            "ledger_status": "'ready'",
+            "operator_voided": "False"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: ReserveAttempt skips the source-credit check.",
+      "expected_violation": "LiveAttemptRequiresValidSources",
+      "override_actions": [
+        {
+          "name": "ReserveAttempt",
+          "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0 and account_hold == 'none'",
+          "updates": {
+            "attempt_state": "'reserved'",
+            "active_attempts": "1"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: the operator void accepts a row with a recorded attempt.",
+      "expected_violation": "OperatorVoidOnlyWithoutAttempt",
+      "override_actions": [
+        {
+          "name": "OperatorVoidPayoutReady",
+          "guard": "ledger_status == 'ready' and active_attempts == 0 and account_hold == 'none'",
+          "updates": {
+            "ledger_status": "'voided'",
+            "operator_voided": "True",
+            "sources_valid": "True",
+            "credit_settled": "False"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: an operator void keeps the credit settled into the voided row, so no later window pays it.",
+      "expected_violation": "PayoutRowOwnsItsCredit",
+      "override_actions": [
+        {
+          "name": "OperatorVoidPayoutReady",
+          "guard": "ledger_status == 'ready' and attempt_state == 'none' and account_hold == 'none'",
+          "updates": {
+            "ledger_status": "'voided'",
+            "operator_voided": "True",
+            "sources_valid": "True"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: the credit is released but its row stays ready, so two rows can carry it.",
+      "expected_violation": "PayoutRowOwnsItsCredit",
+      "override_actions": [
+        {
+          "name": "OperatorVoidPayoutReady",
+          "guard": "ledger_status == 'ready' and attempt_state == 'none' and account_hold == 'none'",
+          "updates": {
+            "credit_settled": "False"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: SettleCredit ignores the payment hold of the buyer account.",
+      "expected_violation": "HeldCreditNeverSettles",
+      "override_actions": [
+        {
+          "name": "SettleCredit",
+          "guard": "credit_matured and not credit_settled and (ledger_status == 'none' or operator_voided) and credit_resolution != 'voided'",
+          "updates": {
+            "credit_settled": "True",
+            "ledger_status": "'ready'",
+            "operator_voided": "False"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: ReserveAttempt ignores the payment hold of the buyer account.",
+      "expected_violation": "NoAttemptOnHold",
+      "override_actions": [
+        {
+          "name": "ReserveAttempt",
+          "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0 and sources_valid",
+          "updates": {
+            "attempt_state": "'reserved'",
+            "active_attempts": "1"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: SettleCredit selects a credit an operator voided once the hold ends.",
+      "expected_violation": "VoidedCreditNeverSettles",
+      "override_actions": [
+        {
+          "name": "SettleCredit",
+          "guard": "credit_matured and not credit_settled and (ledger_status == 'none' or operator_voided) and account_hold == 'none'",
+          "updates": {
+            "credit_settled": "True",
+            "ledger_status": "'ready'",
+            "operator_voided": "False"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: a release covers hold reasons that start after it, so SettleCredit takes the credit during a later one.",
+      "expected_violation": "HeldCreditNeverSettles",
+      "override_actions": [
+        {
+          "name": "SettleCredit",
+          "guard": "credit_matured and not credit_settled and (ledger_status == 'none' or operator_voided) and credit_resolution != 'voided' and (account_hold == 'none' or credit_resolution == 'released')",
+          "updates": {
+            "credit_settled": "True",
+            "ledger_status": "'ready'",
+            "operator_voided": "False"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: a release covers hold reasons that start after it, so ReserveAttempt sends the credit during a later one.",
+      "expected_violation": "NoAttemptOnHold",
+      "override_actions": [
+        {
+          "name": "ReserveAttempt",
+          "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0 and sources_valid and (account_hold == 'none' or credit_resolution == 'released')",
+          "updates": {
+            "attempt_state": "'reserved'",
+            "active_attempts": "1"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: the runner releases a row on hold although an attempt was recorded for it.",
+      "expected_violation": "OperatorVoidOnlyWithoutAttempt",
+      "override_actions": [
+        {
+          "name": "RunnerReleasesReadyPayoutOnHold",
+          "guard": "ledger_status == 'ready' and active_attempts == 0 and account_hold != 'none'",
+          "updates": {
+            "ledger_status": "'voided'",
+            "operator_voided": "True",
+            "sources_valid": "True",
+            "credit_settled": "False",
+            "account_hold": "'unsettled'"
+          }
+        }
+      ]
     }
   ]
 }

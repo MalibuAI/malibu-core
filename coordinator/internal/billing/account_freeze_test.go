@@ -167,7 +167,7 @@ func TestFreezePausesAutoRechargeAndCardPlans(t *testing.T) {
 	if _, err := store.FreezeAccount(ctx, "acct_ar", "review", now); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.ClaimDueAutoRecharges(ctx, now, 10, time.Minute); err != nil || len(got) != 0 {
+	if got, err := store.ClaimDueAutoRecharges(ctx, now, 10, time.Minute, CardTopUpLimits{}); err != nil || len(got) != 0 {
 		t.Fatalf("auto-recharge claimed for a frozen account: %+v %v", got, err)
 	}
 	if _, err := store.PatchAutoRechargeSettings(ctx, "acct_ar", patch, limits, now); !errors.Is(err, ErrStripeAccountFrozen) {
@@ -186,7 +186,7 @@ func TestFreezePausesAutoRechargeAndCardPlans(t *testing.T) {
 	if _, err := store.UnfreezeAccount(ctx, "acct_ar", "ok", 0, now); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.ClaimDueAutoRecharges(ctx, now, 10, time.Minute); err != nil || len(got) != 1 {
+	if got, err := store.ClaimDueAutoRecharges(ctx, now, 10, time.Minute, CardTopUpLimits{}); err != nil || len(got) != 1 {
 		t.Fatalf("auto-recharge must resume after unfreeze: %+v %v", got, err)
 	}
 }

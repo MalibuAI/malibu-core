@@ -142,13 +142,17 @@ type scanResult struct {
 	dynamic  []string          // dynamic alert-name constructions (fail-closed)
 }
 
-const (
-	prefixA = "payout_"
-	prefixB = "provider_payout_"
-)
+// alertPrefixes start the names this check classifies: the payout events, and
+// the card payment events of prepaid/stripe.go (SPEC-005 §7.9).
+var alertPrefixes = []string{"payout_", "provider_payout_", "card_hold_", "card_dispute_"}
 
 func hasPayoutPrefix(v string) bool {
-	return strings.HasPrefix(v, prefixA) || strings.HasPrefix(v, prefixB)
+	for _, p := range alertPrefixes {
+		if strings.HasPrefix(v, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func isIdentChars(v string) bool {
@@ -797,6 +801,7 @@ func scannedGoFiles(t *testing.T, root string) []string {
 			out = append(out, m)
 		}
 	}
+	out = append(out, filepath.Join(root, "coordinator", "internal", "prepaid", "stripe.go"))
 	if len(out) < 10 {
 		t.Fatalf("scannedGoFiles found too few files (%d) — layout changed?", len(out))
 	}

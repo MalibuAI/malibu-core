@@ -558,6 +558,21 @@ rewards:
 # over this base) and restart the coordinator.
 settlement:
   verified_model_settlement_mode: enforce
+  # Age a provider credit reaches before a settlement window selects it, in
+  # hours (SPEC-005 §7.9). A younger credit waits for a later window and is
+  # not lost. 0 is off. SIGHUP-reloadable.
+  min_credit_age_hours: 0
+  # The same for credits of requests paid from card top-ups. 720 is 30 days.
+  card_funded_hold_hours: 720
+
+# Card top-up limits per account (SPEC-052-R008), in credits (1,000,000 = 1 USD).
+# The values below are the defaults; 0 turns a limit off. To change one, set it
+# in the overlay that configures prepaid.stripe and restart the coordinator:
+# SIGHUP does not reload these two keys.
+# prepaid:
+#   stripe:
+#     topup_limit_24h_credits: 500000000
+#     topup_limit_30d_credits: 2000000000
 
 # Member tiers for pay-as-you-go (SPEC-005 §5.6.3). Off here; the operator
 # overlay sets the tier discounts and the member models. SIGHUP-reloadable.

@@ -27,7 +27,8 @@ package billing
 //     retention deletes input rows, which bumps generations like any other
 //     write), so a generation only grows within an epoch, and a reset only grows the epoch: no ABA.
 //   - The only input that changes without a write is time: a force credit
-//     becomes payable when force_credit_matures_at_utc passes. Each bucket
+//     becomes payable when force_credit_matures_at_utc passes, and a deferred
+//     credit when its SPEC-005 §7.9 period does. Each bucket
 //     stores the earliest future maturity of its rows (read before the view)
 //     and is not trusted once that instant has passed. A reader fixes a cutoff
 //     at the start of its snapshot and, after its last statement, confirms no
@@ -66,7 +67,7 @@ import (
 
 // providerEarningsRollupVersion is part of the schema fingerprint: bump it
 // whenever the meaning of a cached bucket changes without a DDL change.
-const providerEarningsRollupVersion = 2
+const providerEarningsRollupVersion = 4
 
 const (
 	// DefaultProviderEarningsRollupLimit bounds the buckets one refresh pass
@@ -209,6 +210,8 @@ END`},
 	// SPEC-022 R-16.6: a hold write changes the payable view for every
 	// credit in its window.
 	out = append(out, computeIntegrityHoldRollupTriggers()...)
+	// SPEC-005 §7.9: maturity markers and periods.
+	out = append(out, settlementMaturityRollupTriggers()...)
 	out = append(out, earningsRollupTrigger{"trg_per_seac_insert", `CREATE TRIGGER trg_per_seac_insert AFTER INSERT ON settlement_evidence_archived_credits
 BEGIN
     ` + earningsMarkSQL("ledger_request_credits c", "c.id = NEW.request_credit_id") + `
@@ -255,12 +258,70 @@ END`},
 // providerEarningsRollupFingerprint changes whenever the cached figures could
 // mean something different: the payable view, the triggers, or the version.
 func providerEarningsRollupFingerprint(viewSQL string) string {
+	return earningsRollupDigest(providerEarningsRollupVersion, viewSQL, providerEarningsRollupTriggers())
+}
+
+func earningsRollupDigest(version int, viewSQL string, triggers []earningsRollupTrigger) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v%d\x00%s\x00", providerEarningsRollupVersion, viewSQL)
-	for _, t := range providerEarningsRollupTriggers() {
+	fmt.Fprintf(h, "v%d\x00%s\x00", version, viewSQL)
+	for _, t := range triggers {
 		fmt.Fprintf(h, "%s\x00%s\x00", t.name, t.ddl)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// preMaturityRollup is the cache definition before SPEC-005 §7.9: version 2,
+// the payable view without the maturity rule, which is the text of today's
+// qualified view under the other name, and the triggers without the maturity
+// ones. Both are derived from the current text, so any other change to the view
+// or to a trigger ends the match. A version bump for another reason must drop it.
+func preMaturityRollup(qualifiedViewSQL string) (viewSQL string, triggers []earningsRollupTrigger, fingerprint string) {
+	viewSQL = strings.Replace(qualifiedViewSQL, qualifiedCreditsView, payableCreditsView, 1)
+	maturity := map[string]bool{}
+	for _, t := range settlementMaturityRollupTriggers() {
+		maturity[t.name] = true
+	}
+	for _, t := range providerEarningsRollupTriggers() {
+		if !maturity[t.name] {
+			triggers = append(triggers, t)
+		}
+	}
+	return viewSQL, triggers, earningsRollupDigest(2, viewSQL, triggers)
+}
+
+// adoptPreMaturityRollupTx keeps the cached buckets when the stored definition
+// is the one before SPEC-005 §7.9 and no credit can be waiting: without a
+// card-funded mark and without a minimum age, both definitions select the same
+// credits, and what waits is zero. The older triggers marked every later write,
+// so a bucket that changed since is dirty already. It reports false, and changes
+// nothing, when the buckets have to be computed again.
+func adoptPreMaturityRollupTx(ctx context.Context, conn *sql.Conn, fingerprint string) (bool, error) {
+	var qualifiedSQL string
+	if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='view' AND name='`+qualifiedCreditsView+`'`).Scan(&qualifiedSQL); err != nil {
+		return false, fmt.Errorf("provider earnings rollup: read qualified view: %w", err)
+	}
+	_, triggers, previous := preMaturityRollup(qualifiedSQL)
+	names := make([]any, 0, len(triggers))
+	for _, t := range triggers {
+		names = append(names, t.name)
+	}
+	var same bool
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM provider_earnings_rollup_state WHERE id = 1 AND fingerprint = ?)
+   AND NOT EXISTS (SELECT 1 FROM card_funded_request_credits)
+   AND NOT EXISTS (SELECT 1 FROM settlement_maturity_settings WHERE min_age_seconds > 0)
+   AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (`+sqlPlaceholders(len(names))+`)) = ?`,
+		append(append([]any{previous}, names...), len(names))...).Scan(&same); err != nil || !same {
+		return false, err
+	}
+	// A bucket may hold values from before an older build ran.
+	if _, err := conn.ExecContext(ctx, `
+UPDATE provider_earnings_rollup_buckets SET ageing_credits = 0, held_credits = 0, ageing_earliest_utc = ''
+ WHERE ageing_credits <> 0 OR held_credits <> 0 OR ageing_earliest_utc <> ''`); err != nil {
+		return false, err
+	}
+	_, err := conn.ExecContext(ctx, `UPDATE provider_earnings_rollup_state SET fingerprint = ? WHERE id = 1`, fingerprint)
+	return err == nil, err
 }
 
 // ensureProviderEarningsRollup is the startup migration. It is additive (new
@@ -269,6 +330,7 @@ func providerEarningsRollupFingerprint(viewSQL string) string {
 // epoch in one transaction whose size does not depend on the data: cached
 // rows of an older epoch are simply never trusted again and are rebuilt by
 // the refresher in bounded batches, and the backfill runs later in batches.
+// The one definition change that keeps the cache is adoptPreMaturityRollupTx.
 func (s *Store) ensureProviderEarningsRollup(ctx context.Context) error {
 	return retrySQLiteBusy(ctx, "provider earnings rollup migration", providerEarningsRollupMigrationBudget, time.Sleep, func() error {
 		return s.ensureProviderEarningsRollupOnce(ctx)
@@ -293,6 +355,9 @@ CREATE TABLE IF NOT EXISTS provider_earnings_rollup_buckets (
     computed_gen INTEGER NOT NULL,
     computed_epoch INTEGER NOT NULL DEFAULT 0,
     stale_at_utc TEXT NULL,
+    ageing_credits INTEGER NOT NULL DEFAULT 0,
+    held_credits INTEGER NOT NULL DEFAULT 0,
+    ageing_earliest_utc TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(provider_id, bucket_hour)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS provider_earnings_rollup (
@@ -314,6 +379,22 @@ CREATE TABLE IF NOT EXISTS provider_earnings_rollup (
 	if !hasEpoch {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE provider_earnings_rollup_buckets ADD COLUMN computed_epoch INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			return err
+		}
+	}
+	// SPEC-005 §7.9: the hour's earned credits that are not payable yet.
+	for _, col := range []struct{ name, ddl string }{
+		{"ageing_credits", `INTEGER NOT NULL DEFAULT 0`},
+		{"held_credits", `INTEGER NOT NULL DEFAULT 0`},
+		{"ageing_earliest_utc", `TEXT NOT NULL DEFAULT ''`},
+	} {
+		exists, err := s.columnExists(ctx, "provider_earnings_rollup_buckets", col.name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := s.db.ExecContext(ctx, `ALTER TABLE provider_earnings_rollup_buckets ADD COLUMN `+col.name+` `+col.ddl); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
 		}
 	}
 	if _, err := s.db.ExecContext(ctx, `
@@ -354,7 +435,11 @@ CREATE INDEX IF NOT EXISTS idx_perb_stale ON provider_earnings_rollup_buckets(st
 		reason = "rollup trigger missing"
 	}
 	var high int64
+	adopted := false
 	err = sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+		if adopted, err = adoptPreMaturityRollupTx(ctx, conn, fingerprint); err != nil {
+			return err
+		}
 		// Drop every rollup trigger, including ones an older build named
 		// differently, then create the current set.
 		rows, err := conn.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg\_per\_%' ESCAPE '\'`)
@@ -383,6 +468,9 @@ CREATE INDEX IF NOT EXISTS idx_perb_stale ON provider_earnings_rollup_buckets(st
 				return fmt.Errorf("create %s: %w", t.name, err)
 			}
 		}
+		if adopted {
+			return nil
+		}
 		// Rows above high were inserted after the triggers above (AUTOINCREMENT
 		// never reuses ids), so they mark themselves; the backfill covers the rest.
 		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM ledger_request_credits`).Scan(&high); err != nil {
@@ -403,6 +491,9 @@ ON CONFLICT(id) DO UPDATE SET
 	})
 	if err != nil {
 		return err
+	}
+	if adopted {
+		log.Printf("provider earnings rollup: kept the cached buckets under the new view definition")
 	}
 	if high > 0 {
 		log.Printf("provider earnings rollup: reset (%s); backfill of ledger ids <= %d pending", reason, high)
@@ -1087,8 +1178,9 @@ SELECT b.gen, s.epoch
 		}
 		return err
 	}
-	var staleAt sql.NullString
+	var staleAt, creditMaturity sql.NullString
 	var models map[string]earningsBucketAgg
+	var waiting waitingCredits
 	// The empty-key bucket (unparseable ts_utc) is never served from the
 	// cache: a provider that has one is read in full from the view.
 	if hour != "" {
@@ -1111,12 +1203,33 @@ SELECT MIN(lqr.force_credit_matures_at_utc)
 			_ = tx.Rollback()
 			return err
 		}
+		// SPEC-005 §7.9: so is a deferred credit that has not matured.
+		if err := tx.QueryRowContext(ctx, `
+SELECT MIN(`+settlementMaturesAtSQL("lrc", "sms")+`)
+  FROM settlement_maturity_settings sms
+ CROSS JOIN ledger_request_credits lrc
+ WHERE sms.id = 1
+   AND (sms.min_age_seconds > 0 OR sms.card_funded_hold_seconds > 0)
+   AND lrc.provider_id = ? AND `+sqliteTimeRange("lrc.ts_utc")+`
+   AND lrc.settled = 0
+   AND `+settlementMaturesAtSQL("lrc", "sms")+` > `+sqliteNowText,
+			providerID, earningsHourBoundary(hour), earningsHourBoundary(next)).Scan(&creditMaturity); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if creditMaturity.Valid && (!staleAt.Valid || creditMaturity.String < staleAt.String) {
+			staleAt = creditMaturity
+		}
 		buckets, err := computeEarningsBuckets(ctx, tx, providerID, hour, next)
 		if err != nil {
 			_ = tx.Rollback()
 			return err
 		}
 		models = buckets[hour]
+		if waiting, err = waitingCreditsInHour(ctx, tx, providerID, earningsHourBoundary(hour), earningsHourBoundary(next)); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 	}
 	if err := tx.Rollback(); err != nil {
 		return err
@@ -1127,9 +1240,10 @@ SELECT MIN(lqr.force_credit_matures_at_utc)
 	return s.maintenanceTransact(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE provider_earnings_rollup_buckets
-   SET computed_gen = gen, computed_epoch = ?, stale_at_utc = ?
+   SET computed_gen = gen, computed_epoch = ?, stale_at_utc = ?,
+       ageing_credits = ?, held_credits = ?, ageing_earliest_utc = ?
  WHERE provider_id = ? AND bucket_hour = ? AND gen = ?
-   AND ? = (SELECT epoch FROM provider_earnings_rollup_state WHERE id = 1)`, epoch, staleAt, providerID, hour, gen, epoch)
+   AND ? = (SELECT epoch FROM provider_earnings_rollup_state WHERE id = 1)`, epoch, staleAt, waiting.ageing, waiting.held, waiting.earliest, providerID, hour, gen, epoch)
 		if err != nil {
 			return err
 		}
@@ -1302,10 +1416,10 @@ func (s *Store) providerEarningsFromRollupTx(ctx context.Context, tx sqlQueryer,
 			buckets.add(hour, model, func(a *earningsBucketAgg) { *a = agg })
 		}
 	}
-	// The view's payable set changes over time only when a force credit
-	// matures. If none of this provider's matured after cutoff (up to now,
-	// which is no earlier than any statement above), every statement saw the
-	// same payable set: the one at cutoff.
+	// The view's payable set changes over time only when a credit matures. If
+	// none of this provider's matured after cutoff (up to now, which is no
+	// earlier than any statement above), every statement saw the same payable
+	// set: the one at cutoff.
 	raced, err := providerMaturedSince(ctx, tx, providerID, cutoff)
 	if err != nil {
 		return providerEarningsFigures{}, false, err
@@ -1330,7 +1444,7 @@ SELECT bucket_hour, model, payable_count, payable_credits, fault_count
   FROM provider_earnings_rollup
  WHERE provider_id = ?`
 
-// providerMaturedSince reports whether a force credit of the provider matured
+// providerMaturedSince reports whether a credit of the provider matured
 // after cutoff, up to now (no earlier than any statement already run in tx).
 // Force credits are operator actions, so walking them through
 // idx_lqr_kind_created stays small without a startup index build.
@@ -1346,7 +1460,30 @@ SELECT EXISTS (
        AND lqr.force_credit_matures_at_utc > ?
        AND lqr.force_credit_matures_at_utc <= `+sqliteNowText+`
        AND c.provider_id = ?)`, cutoff, providerID).Scan(&raced)
-	return raced, err
+	if err != nil || raced {
+		return raced, err
+	}
+	// SPEC-005 §7.9: deferred credits mature at whole minutes, so nothing
+	// matured while the clock stayed inside one. Past a minute, each check
+	// seeks the provider's rows whose period ended in the minutes since, with a
+	// millisecond on both sides for rounding; an extra row only costs a retry.
+	for _, period := range []string{"min_age_seconds", "card_funded_hold_seconds"} {
+		if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (
+    SELECT 1
+      FROM settlement_maturity_settings sms
+     CROSS JOIN ledger_request_credits c
+     WHERE sms.id = 1
+       AND sms.`+period+` > 0
+       AND strftime('%Y-%m-%dT%H:%M', 'now') > substr(?1, 1, 16)
+       AND c.provider_id = ?2
+       AND c.settled = 0
+       AND c.ts_utc > strftime('%Y-%m-%dT%H:%M:%fZ', substr(?1, 1, 16) || ':00', '-' || sms.`+period+` || ' seconds', '-0.001 seconds')
+       AND c.ts_utc <= strftime('%Y-%m-%dT%H:%M:%fZ', strftime('%Y-%m-%dT%H:%M:00', 'now'), '-' || sms.`+period+` || ' seconds', '+0.001 seconds'))`, cutoff, providerID).Scan(&raced); err != nil || raced {
+			return raced, err
+		}
+	}
+	return false, nil
 }
 
 // foldEarningsBuckets applies the endpoint's filters to hour buckets. Every

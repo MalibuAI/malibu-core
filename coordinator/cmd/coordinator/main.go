@@ -1901,6 +1901,11 @@ func runCoordinator() (exitCode int) {
 	startRouteSnapshotJournalPruner(shutdownCtx, billingStore, moneySQLiteActivity, time.Duration(cfg.Storage.RouteSnapshotJournalMirroredGraceMinutes)*time.Minute, logger)
 	startSettlementAttemptOutputJournalMaterializer(shutdownCtx, billingStore, metricsHandle, cfg.Storage.SettlementAttemptOutputJournalRetentionDays, logger)
 	billingStore.StartNightlyReconcile(shutdownCtx, cfg.Settlement)
+	if err := billingStore.ApplySettlementMaturity(shutdownCtx, cfg.Settlement); err != nil {
+		// Each settlement run applies the periods itself; until then the
+		// payable view keeps the ones stored before.
+		logger.Error().Err(err).Msg("settlement maturity periods not applied")
+	}
 	billingStore.StartWeeklySettlement(shutdownCtx, cfg.Settlement)
 	billingStore.StartEvidenceRetention(shutdownCtx, func(report billing.EvidenceRetentionReport, err error) {
 		event := logger.Info()
@@ -3860,7 +3865,13 @@ type payoutStep2 struct {
 	stop        func(context.Context)        // calls Stop on every component then Release
 }
 
-func setupPayout(ctx context.Context, db *sql.DB, cfg config.Config, tokenStore *auth.Store, claimer payout.PayoutClaimer, billingFallback http.Handler, logger zerolog.Logger) (*payout.AddressesService, http.Handler, *payoutStep2, error) {
+// payoutLedger is the billing store surface of the payout pipeline.
+type payoutLedger interface {
+	payout.PayoutClaimer
+	payout.PayoutVoider
+}
+
+func setupPayout(ctx context.Context, db *sql.DB, cfg config.Config, tokenStore *auth.Store, claimer payoutLedger, billingFallback http.Handler, logger zerolog.Logger) (*payout.AddressesService, http.Handler, *payoutStep2, error) {
 	if db == nil {
 		return nil, nil, nil, fmt.Errorf("db is required")
 	}
@@ -4148,6 +4159,15 @@ func setupPayout(ctx context.Context, db *sql.DB, cfg config.Config, tokenStore 
 		_ = payout.Release(context.Background(), db, state, logger)
 		return nil, nil, nil, fmt.Errorf("NewOrphansService: %w", err)
 	}
+	voidReadySvc, err := payout.NewVoidReadyService(payout.VoidReadyOptions{
+		DB:     db,
+		Voider: claimer,
+		Logger: logger,
+	})
+	if err != nil {
+		_ = payout.Release(context.Background(), db, state, logger)
+		return nil, nil, nil, fmt.Errorf("NewVoidReadyService: %w", err)
+	}
 	reaper, err := payout.NewReaper(payout.ReaperOptions{
 		DB:        db,
 		PauseSvc:  pauseSvc,
@@ -4245,7 +4265,8 @@ func setupPayout(ctx context.Context, db *sql.DB, cfg config.Config, tokenStore 
 			// non-secret label tied to the deployment.
 			Actor: "operator_key:coordinator",
 		},
-		Payouts: payoutsHandler,
+		Payouts:   payoutsHandler,
+		VoidReady: voidReadySvc,
 	})
 	if err != nil {
 		_ = payout.Release(context.Background(), db, state, logger)
@@ -5218,6 +5239,9 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		// them.
 		billingSnapshotCommitted, billingSnapshotID = true, snapshotID
 		billingStores[0].SetSettlementConfig(cfg.Settlement)
+		if err := billingStores[0].ApplySettlementMaturity(context.Background(), cfg.Settlement); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: settlement maturity periods not applied")
+		}
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
 		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
 		billingStores[0].SetMemberTiersConfig(cfg.MemberTiers)

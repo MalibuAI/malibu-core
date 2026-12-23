@@ -36,6 +36,8 @@ tracked_base_owned_prefixes:
   - auth.require_provider_tokens
   - auth.allow_tokenless_provisional_bootstrap
   - auth.require_credential_for_admission
+  - settlement.min_credit_age_hours
+  - settlement.card_funded_hold_hours
   - referrals
   - explorer
   - stats
@@ -141,6 +143,20 @@ known_config_drift:
     category: Evidence
     classification: intentional Pearl production posture
     rationale: Pearl base config may retain the pre-overlay 1s value, but production runtime must override it through /etc/macprovider/coordinator.pearl-overlays.yaml to the reviewed 30s heartbeat cadence.
+  - path: settlement.card_funded_hold_hours
+    drift_kind: tracked_only
+    tracked: 720
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: Live base config omits this newly explicit YAML field; the coordinator code default supplies the same settlement period for credits of card-funded requests.
+  - path: settlement.min_credit_age_hours
+    drift_kind: tracked_only
+    tracked: 0
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: Live base config omits this newly explicit YAML field; the coordinator code default supplies the same minimum credit age before settlement.
   - path: coordinator_advertised_version.latest_binary_version
     drift_kind: value_mismatch
     tracked: "1.8.66"

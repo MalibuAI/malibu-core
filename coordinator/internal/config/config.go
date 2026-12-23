@@ -2277,7 +2277,20 @@ type SettlementConfig struct {
 	PendingDeadlineSeconds      int    `yaml:"pending_deadline_seconds"`
 	VerifiedModelSettlementMode string `yaml:"verified_model_settlement_mode"`
 	JobEnabled                  bool   `yaml:"job_enabled"`
+	// MinCreditAgeHours is the age every provider credit reaches before a
+	// settlement window selects it (SPEC-005 §7.9). 0 (default) is off.
+	MinCreditAgeHours int `yaml:"min_credit_age_hours"`
+	// CardFundedHoldHours is the same for credits of requests paid from card
+	// top-ups. Default 720 (30 days); 0 is off. The longer period applies.
+	// Both defer a credit to a later window, never void it, and reload.
+	CardFundedHoldHours int `yaml:"card_funded_hold_hours"`
 }
+
+// MaxSettlementMaturityHours bounds both settlement maturity periods (1 year).
+const MaxSettlementMaturityHours = 24 * 365
+
+// DefaultCardFundedHoldHours is settlement.card_funded_hold_hours when unset.
+const DefaultCardFundedHoldHours = 720
 
 // BillingConfig is the SPEC-005 billing-side operator-toggleable surface.
 type BillingConfig struct {
@@ -2746,6 +2759,8 @@ func Default() Config {
 			PendingDeadlineSeconds:      300,
 			VerifiedModelSettlementMode: "observe",
 			JobEnabled:                  true,
+			MinCreditAgeHours:           0,
+			CardFundedHoldHours:         DefaultCardFundedHoldHours,
 		},
 		Endpoints: EndpointsConfig{
 			ProviderEarnings: EndpointsProviderEarningsConfig{
@@ -4097,6 +4112,12 @@ func (c Config) Validate() error {
 	}
 	if c.Settlement.CadenceDays <= 0 {
 		return fmt.Errorf("settlement.cadence_days must be > 0")
+	}
+	if c.Settlement.MinCreditAgeHours < 0 || c.Settlement.MinCreditAgeHours > MaxSettlementMaturityHours {
+		return fmt.Errorf("settlement.min_credit_age_hours must be between 0 and %d", MaxSettlementMaturityHours)
+	}
+	if c.Settlement.CardFundedHoldHours < 0 || c.Settlement.CardFundedHoldHours > MaxSettlementMaturityHours {
+		return fmt.Errorf("settlement.card_funded_hold_hours must be between 0 and %d", MaxSettlementMaturityHours)
 	}
 	if c.Settlement.MinPayoutCredits < 0 {
 		return fmt.Errorf("settlement.min_payout_credits must be >= 0")

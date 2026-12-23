@@ -1,12 +1,19 @@
 {
   "id": "provider-payouts",
   "name": "Provider Payout Attempt & Ledger Claim Lifecycle",
-  "spec_version": "1.0.3",
-  "description": "Models full-scope payout access, payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned), and atomic ledger_payout_ready consumption on confirmation. Payout address registration is outside this model; SPEC-016 v0.1.28 §3.3 (rotation fallback is the last matured address; unchanged address answered as unchanged with the row untouched) does not change the attempt state machine.",
+  "spec_version": "1.2.0",
+  "description": "Models one provider credit from its request to its payout: funding of the request, settlement maturity and payment holds of the buyer account (SPEC-005 v0.6.79 §7.9), weekly settlement into ledger_payout_ready, the source-credit and hold check before a transfer is signed (SPEC-016 v0.1.30 §4.3 step 5a), payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned), atomic ledger_payout_ready consumption on confirmation, and the void of a ready row by an operator or, for a row with a held credit and no attempt, by the runner; it releases the credit for one later settlement (§4.6a, §4.3 step 5a, SPEC-005 §7.10). account_hold is the hold as it applies to this credit: a release covers the reasons of its time, so it ends the hold for the credit, and a reason that starts later holds the credit again. ledger_status, attempt_state and operator_voided (an audited void, by either) describe the credit's newest payout row; a voided row never changes again. The crypto branch has settlement.min_credit_age_hours at its default 0; with a longer period it follows the card branch. SourcesChange is modeled between attempts only: a change after the transfer is signed is the claim's own check. Payout address registration is outside this model; SPEC-016 v0.1.28 §3.3 (rotation fallback is the last matured address; unchanged address answered as unchanged with the row untouched) does not change the attempt state machine.",
   "db_state_mapping": {
     "attempt_state": "billing.sqlite:payout_attempts derived state (none | reserved | signed | broadcast | confirmed | abandoned)",
-    "ledger_status": "billing.sqlite:ledger_payout_ready.status (ready | consumed | voided)",
-    "active_attempts": "COUNT(*) of live non-cancel attempts for payout_ready row"
+    "ledger_status": "billing.sqlite:ledger_payout_ready.status (none before settlement | ready | consumed | voided)",
+    "active_attempts": "COUNT(*) of live non-cancel attempts for payout_ready row",
+    "credit_funding": "billing.sqlite:prepaid_holds.card_funded of the credit's request (none before the credit exists | crypto | card)",
+    "credit_matured": "the credit is past its period: billing.sqlite:ledger_request_credits.ts_utc against settlement_maturity_settings (a crypto-funded credit has none)",
+    "credit_settled": "billing.sqlite:ledger_request_credits.settled",
+    "sources_valid": "billing.Store.RevalidatePayoutReadyTx: the ready row's totals equal its payable source credits (true while there is no ready row)",
+    "operator_voided": "billing.sqlite:payout_ready_voids row exists for the newest payout row (operator or payout_runner)",
+    "account_hold": "billing.sqlite:card_hold_reasons of the buyer account that are active and newer than the credit's covered_reason_id, by what the credit was when the first of them started: started_at_utc against the created_at_utc of the credit's payout row and the updated_at_utc of its first attempt (none, also for a voided credit | unsettled | ready | attempted)",
+    "credit_resolution": "billing.sqlite:card_funded_request_credits.resolution (none for an empty value or no row | released | voided)"
   },
   "variables": {
     "attempt_state": [
@@ -18,6 +25,7 @@
       "abandoned"
     ],
     "ledger_status": [
+      "none",
       "ready",
       "consumed",
       "voided"
@@ -26,17 +34,145 @@
       0,
       1,
       2
+    ],
+    "credit_funding": [
+      "none",
+      "crypto",
+      "card"
+    ],
+    "credit_matured": [
+      false,
+      true
+    ],
+    "credit_settled": [
+      false,
+      true
+    ],
+    "sources_valid": [
+      false,
+      true
+    ],
+    "operator_voided": [
+      false,
+      true
+    ],
+    "account_hold": [
+      "none",
+      "unsettled",
+      "ready",
+      "attempted"
+    ],
+    "credit_resolution": [
+      "none",
+      "released",
+      "voided"
     ]
   },
   "initial": {
     "attempt_state": "none",
-    "ledger_status": "ready",
-    "active_attempts": 0
+    "ledger_status": "none",
+    "active_attempts": 0,
+    "credit_funding": "none",
+    "credit_matured": false,
+    "credit_settled": false,
+    "sources_valid": true,
+    "operator_voided": false,
+    "account_hold": "none",
+    "credit_resolution": "none"
   },
   "actions": [
     {
+      "name": "RecordCryptoFundedCredit",
+      "guard": "credit_funding == 'none'",
+      "updates": {
+        "credit_funding": "'crypto'",
+        "credit_matured": "True"
+      }
+    },
+    {
+      "name": "RecordCardFundedCredit",
+      "guard": "credit_funding == 'none'",
+      "updates": {
+        "credit_funding": "'card'"
+      }
+    },
+    {
+      "name": "MatureCredit",
+      "guard": "credit_funding == 'card' and not credit_matured",
+      "updates": {
+        "credit_matured": "True"
+      }
+    },
+    {
+      "name": "HoldStartsBeforeSettlement",
+      "guard": "credit_funding == 'card' and account_hold == 'none' and credit_resolution != 'voided' and not credit_settled",
+      "updates": {
+        "account_hold": "'unsettled'"
+      }
+    },
+    {
+      "name": "HoldStartsOnReadyPayout",
+      "guard": "credit_funding == 'card' and account_hold == 'none' and credit_resolution != 'voided' and credit_settled and ledger_status == 'ready' and attempt_state == 'none'",
+      "updates": {
+        "account_hold": "'ready'"
+      }
+    },
+    {
+      "name": "HoldStartsAfterAttempt",
+      "guard": "credit_funding == 'card' and account_hold == 'none' and credit_resolution != 'voided' and ledger_status == 'ready' and attempt_state != 'none'",
+      "updates": {
+        "account_hold": "'attempted'"
+      }
+    },
+    {
+      "name": "HoldEnds",
+      "guard": "account_hold != 'none'",
+      "updates": {
+        "account_hold": "'none'"
+      }
+    },
+    {
+      "name": "OperatorReleasesCredit",
+      "guard": "account_hold != 'none' and ledger_status != 'consumed' and (not credit_settled or (ledger_status == 'ready' and attempt_state in ['none', 'reserved', 'abandoned']))",
+      "updates": {
+        "credit_resolution": "'released'",
+        "account_hold": "'none'"
+      }
+    },
+    {
+      "name": "OperatorVoidsCredit",
+      "guard": "account_hold != 'none' and not credit_settled",
+      "updates": {
+        "credit_resolution": "'voided'",
+        "account_hold": "'none'"
+      }
+    },
+    {
+      "name": "SettleCredit",
+      "guard": "credit_matured and not credit_settled and (ledger_status == 'none' or operator_voided) and credit_resolution != 'voided' and account_hold == 'none'",
+      "updates": {
+        "credit_settled": "True",
+        "ledger_status": "'ready'",
+        "operator_voided": "False"
+      }
+    },
+    {
+      "name": "SourcesChange",
+      "guard": "ledger_status == 'ready' and active_attempts == 0 and sources_valid",
+      "updates": {
+        "sources_valid": "False"
+      }
+    },
+    {
+      "name": "SourcesCorrected",
+      "guard": "ledger_status == 'ready' and not sources_valid",
+      "updates": {
+        "sources_valid": "True"
+      }
+    },
+    {
       "name": "ReserveAttempt",
-      "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0",
+      "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0 and sources_valid and account_hold == 'none'",
       "updates": {
         "attempt_state": "'reserved'",
         "active_attempts": "1"
@@ -77,7 +213,40 @@
       "name": "VoidPayoutReady",
       "guard": "ledger_status == 'ready' and active_attempts == 0",
       "updates": {
-        "ledger_status": "'voided'"
+        "ledger_status": "'voided'",
+        "sources_valid": "True"
+      }
+    },
+    {
+      "name": "OperatorVoidPayoutReady",
+      "guard": "ledger_status == 'ready' and attempt_state == 'none' and account_hold == 'none'",
+      "updates": {
+        "ledger_status": "'voided'",
+        "operator_voided": "True",
+        "sources_valid": "True",
+        "credit_settled": "False"
+      }
+    },
+    {
+      "name": "OperatorVoidPayoutReadyOnHold",
+      "guard": "ledger_status == 'ready' and attempt_state == 'none' and account_hold != 'none'",
+      "updates": {
+        "ledger_status": "'voided'",
+        "operator_voided": "True",
+        "sources_valid": "True",
+        "credit_settled": "False",
+        "account_hold": "'unsettled'"
+      }
+    },
+    {
+      "name": "RunnerReleasesReadyPayoutOnHold",
+      "guard": "ledger_status == 'ready' and attempt_state == 'none' and account_hold == 'ready'",
+      "updates": {
+        "ledger_status": "'voided'",
+        "operator_voided": "True",
+        "sources_valid": "True",
+        "credit_settled": "False",
+        "account_hold": "'unsettled'"
       }
     }
   ],
@@ -96,10 +265,46 @@
       "name": "NoActiveAttemptWhenTerminalLedger",
       "expr": "ledger_status == 'ready' or active_attempts == 0",
       "description": "Consumed or voided payout rows never retain active attempts."
+    },
+    {
+      "name": "NoPayoutBeforeMaturity",
+      "expr": "ledger_status == 'none' or credit_matured",
+      "description": "SPEC-005 §7.9: a credit enters a payout row only after its maturity period; until then it is deferred to a later window."
+    },
+    {
+      "name": "PayoutRowOwnsItsCredit",
+      "expr": "credit_settled == (ledger_status in ['ready', 'consumed'] or (ledger_status == 'voided' and not operator_voided))",
+      "description": "A credit is settled exactly while its newest payout row carries it: ready, consumed, or voided other than by an operator. An operator void releases it, so a later window settles it once."
+    },
+    {
+      "name": "LiveAttemptRequiresValidSources",
+      "expr": "active_attempts == 0 or sources_valid",
+      "description": "SPEC-016 §4.3 step 5a: an attempt is allocated only for a row whose source credits pass the claim's check."
+    },
+    {
+      "name": "OperatorVoidOnlyWithoutAttempt",
+      "expr": "not operator_voided or (attempt_state == 'none' and ledger_status == 'voided')",
+      "description": "SPEC-016 §4.6a, §4.3 step 5a: an operator or the runner voids a ready row only while no attempt was ever recorded for it."
+    },
+    {
+      "name": "HeldCreditNeverSettles",
+      "expr": "not credit_settled or account_hold != 'unsettled'",
+      "description": "SPEC-005 §7.9: a card-funded credit does not settle while a hold reason applies to it, also when an operator released it before that reason started."
+    },
+    {
+      "name": "NoAttemptOnHold",
+      "expr": "attempt_state == 'none' or account_hold not in ['unsettled', 'ready']",
+      "description": "SPEC-016 §4.3 step 5a: no attempt is allocated for a row with a source credit on hold; a hold that starts after the attempt does not stop it."
+    },
+    {
+      "name": "VoidedCreditNeverSettles",
+      "expr": "credit_resolution != 'voided' or not credit_settled",
+      "description": "SPEC-005 §7.9: a credit an operator voided stays out of every payout row."
     }
   ],
   "terminal_states": [
     "ledger_status == 'consumed' and attempt_state == 'confirmed' and active_attempts == 0",
-    "ledger_status == 'voided' and active_attempts == 0"
+    "ledger_status == 'voided' and active_attempts == 0 and not operator_voided",
+    "credit_resolution == 'voided' and not credit_settled"
   ]
 }

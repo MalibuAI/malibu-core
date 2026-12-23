@@ -465,6 +465,154 @@ weekly cross-check + the labeled (A–F) reads.
 
 ---
 
+## 8. Rows that are not sent, and card review (SPEC-005 §7.9, §7.10)
+
+All requests below need the operator key. The POSTs need an `Idempotency-Key`
+and `"confirm": true`.
+
+**`payout_invariant_violation where=source_credit_mismatch`.** The row stays
+`ready`, is not sent, and pages once per 24 hours. Compare the row with its
+source credits. To repair it, void the row; its credits are released and the
+next settlement window pays the ones that pass the check:
+
+```
+POST /admin/payout/void-ready
+{"payout_id": 123, "provider_id": "mp-example", "provider_credits": 900000,
+ "confirm": true, "reason": "..."}
+```
+
+`409 row_mismatch` means the row differs from the request: read it again before
+you retry. `409 sources_rolled_up` rows need an engineer, and `409
+compensation_row` rows compensate an orphaned transfer and are not voided. After a
+repair without a void, the runner looks at the row again in its next run when the
+row or a quarantine resolution changed, else within an hour.
+
+The response and the log event of a void count three groups: `released_*` settle in
+the next settlement run, also below `settlement.min_payout_credits`; `withheld_*`
+are not payable or are on a payment hold; `integrity_held_*` wait for a
+compute-integrity hold (SPEC-022 R-16).
+
+**`payout_capped`.** A row above `payout.security.per_payout_cap_usdc_base_units`
+stays `ready` and is not sent. Settlement makes one row per provider and window and
+cannot split it. Released credits settle together with the provider's new ones, so
+such a row can pass the cap although neither part would. Raise the cap (§2) and
+restart the coordinator, or leave the row until then.
+
+**`payout_ready_released`.** The runner took a row out because some of its source
+credits are on a payment hold. The others settle again in the next settlement
+run, also when they are few; nothing is to do for them. A row with a transfer
+attempt of any kind, or whose source credits were rolled up, cannot be split: it
+stays `ready` as a whole until the hold ends or is released. At severity PAGE a source credit is not payable
+for another reason: find out why before the next run.
+
+**`card_hold_started`, `card_dispute_lost`, `card_hold_decision_due`, or
+`on_hold` in `payout_run_finished`.** Card-funded credits of an account wait
+because of a payment.
+
+1. `GET /admin/accounts/card-review` lists the accounts with their reasons and
+   amounts, and under `held_payouts` the `ready` rows that wait;
+   `?account_id=` shows one account. The event's `hold_version` identifies it.
+2. Act on the reason:
+   - `dispute`, open: answer it at Stripe. Won: the hold ends by itself. Lost:
+     decide (step 3).
+   - `early_fraud_warning`: check the payment at Stripe. Refund it if the
+     cardholder did not make it. End the freeze with
+     `POST /admin/accounts/unfreeze` once the account is cleared (SPEC-005
+     §2.1f); that ends this reason too. Until then the account buys nothing.
+   - `clawback_owed`: the account spent money that was refunded or charged back.
+     The reason ends when later deposits repay it. If they will not, decide.
+3. Decide with `POST /admin/accounts/card-review/credits`: `{"account_id",
+   "action": "release" | "void", "provider_credits", "hold_version", "confirm",
+   "reason"}`. Copy `provider_credits` and `hold_version` from the GET: for
+   `release` the unsettled plus the ready amount, for `void` the unsettled one.
+   `release` pays the providers in a later run and covers today's reasons only.
+   A release while a dispute is open stands also if that dispute is lost later.
+   `void` never pays these credits and cannot be undone. Add
+   `"limit_provider_credits"` to cover only a part, up to that sum: a `release`
+   takes the oldest credits first, a `void` the newest. The newest can include
+   credits bought after the disputed payment, with another one. Compare the dates
+   first: when a later payment is good, do not use a partial `void`; decide the
+   whole amount, or `release` a part first when the oldest credits are the good ones.
+   `409 hold_changed` or `amount_changed`: read again, something new came in.
+   Credits in a `ready` row must leave it with `void-ready` before they can be
+   voided. A row whose transfer is signed is not listed and not covered. That
+   includes a transfer that reverted: its row shows here again only after the
+   attempt is abandoned, so read the review again then.
+4. `POST /admin/accounts/card-review/card` with `{"account_id",
+   "card_fingerprint", "dispute_ids", "confirm", "reason"}` lets one account use
+   a blocked card again. Repeating it under one `Idempotency-Key` with other
+   `dispute_ids` is `409 idempotency_key_reused`.
+
+`card_dispute_card_reused` means an account paid with, or had used, a card that
+is in dispute. New card top-ups of that account are refused; look at its recent
+use.
+
+**`stripe_outcome_pending`** as `last_error_code` of an auto-recharge: Stripe gave no
+clear answer to an earlier charge, and the account is not charged until its outcome
+is known. It ends by itself, at the latest about a day after the charge was sent.
+If it stays longer, the log has the reason (`outcome of an earlier stripe
+auto-recharge not known`, with `attempt_id`). Look up the customer's payment with
+that `attempt_id` in its metadata at Stripe:
+- unpaid: cancel it there; the next check ends the attempt.
+- `processing`: wait.
+- paid and refunded or disputed: send its events again from Stripe, first
+  `payment_intent.succeeded`, then the refund or dispute event. They record the
+  payment, and the attempt ends.
+
+### 8.1 First deploy of this version
+
+1. Deploy the gateway first: it relays the new refusals of a checkout.
+2. On a copy of the database, run the source check over the `ready` rows: per row,
+   the count and sums of the credits settled into it, plus its
+   `ledger_settled_rollups` rows, against the row's own. Rows that differ will
+   page and not be sent. Decide on them first.
+3. Count the `ready` rows that have `ledger_settled_rollups` rows. They are sent
+   as before, but can be neither voided nor released.
+4. Deploy the coordinator. Its log must not say `card-funded credit triggers not
+   installed`; without them no credit is marked as card-funded.
+5. Existing holds are taken over at the start. Those that keep credits back page
+   within a minute.
+6. Credits from before this version, and credits written while an earlier binary
+   runs, are not marked as card-funded. They settle as before, whatever happens to
+   their payment. Compare the payments of open disputes with the `ready` rows
+   before payouts are switched on.
+7. The provider earnings cache is kept: the log says `provider earnings rollup:
+   kept the cached buckets`. If it says `reset` instead, the cache is computed
+   again in the background and `/providers/{id}/earnings` is slower until then.
+8. Before the deploy, list the accounts with an auto-recharge in progress (read
+   only):
+   ```sql
+   SELECT account_id, enabled, circuit_open, recharge_seq, consecutive_failures,
+          last_error_code, inflight_attempt_id, inflight_until_utc, updated_at_utc
+     FROM prepaid_stripe_auto_recharge
+    WHERE inflight_attempt_id <> '' OR consecutive_failures > 0;
+   ```
+   This version looks these attempts up at Stripe before it charges again, which can
+   take a day. Check each one at Stripe (`metadata[attempt_id]` is
+   `ar_<account_id>_<recharge_seq>`): its payment must be credited, or not exist.
+9. Add the matchers of the new events to the alert rules by hand: the deploy does
+   not change them. `synthetic-alerts/catalog.tsv` lists every event with its
+   severity. Then verify the alerts with `synthetic-alerts/emit.sh`.
+
+### 8.2 Going back to an earlier version
+
+An earlier binary knows neither the maturity periods nor the holds, and its
+runner would send rows that wait. Before you start one, set all three of
+`settlement.job_enabled: false`, `payout.enabled: false` and
+`billing.ledger_rollup.enabled: false`, and keep them off until this version or a
+later one runs again: an earlier rollup also rolls up the credits of `ready` rows,
+which then can be neither voided nor released. Card-funded credits written
+meanwhile stay unmarked (§8.1 step 6). The new tables and columns stay and
+do not disturb it. Holds that start or end meanwhile are taken over at the next
+start of this version.
+
+An earlier binary computes the provider earnings cache from the start, and this
+version does so again when it returns, unless no credit is marked as card-funded
+yet. Until that is done, `/providers/{id}/earnings` is slower and the waiting
+amounts are left out.
+
+---
+
 ## Appendix — escalation contacts + on-call
 
 Update this section with your on-call rota. The PAGE-class

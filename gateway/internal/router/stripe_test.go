@@ -179,3 +179,46 @@ func TestStripeCheckoutPromoGuardsAndPassthrough(t *testing.T) {
 		t.Fatalf("promo error passthrough status=%d cc=%q body=%s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
 	}
 }
+
+// A refusal by a limit or for a reused key reaches the client with its status,
+// its code and the coordinator's message.
+func TestStripeCheckoutRelaysRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		status        int
+		code, message string
+	}{
+		{http.StatusForbidden, "topup_limit_reached", "Card top-ups are limited to $500.000000 per 24 hours; $20.000000 can be added now"},
+		{http.StatusConflict, "idempotency_key_reused", "Idempotency-Key was already used for another top-up; send a new one"},
+	} {
+		t.Run(tc.code, func(t *testing.T) { checkStripeCheckoutRefusal(t, tc.status, tc.code, tc.message) })
+	}
+}
+
+func checkStripeCheckoutRefusal(t *testing.T, status int, code, message string) {
+	t.Helper()
+	body := `{"error":{"type":"invalid_request_error","code":"` + code + `","message":"` + message + `"}}`
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path == "/internal/prepaid/key-budgets" {
+			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
+		}
+		return responseWithBody(status, jsonHeader, body), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_limit")
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/balance/stripe/checkout", strings.NewReader(`{"amount_usd":25}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := post()
+	if rec.Code != status || !strings.Contains(rec.Body.String(), `"code":"`+code+`"`) || !strings.Contains(rec.Body.String(), message) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body = `{"error":{"code":"` + code + `"}}`
+	if rec = post(); rec.Code != status || !strings.Contains(rec.Body.String(), `"message":"`) {
+		t.Fatalf("without a message: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

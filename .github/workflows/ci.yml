@@ -52,7 +52,7 @@ jobs:
     name: coordinator (go vet + test)
     needs: [classify]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Skipped on pin-only TEE compose PR
         if: needs.classify.outputs.pin_only == '1'
@@ -472,7 +472,7 @@ jobs:
   golden-paths:
     name: golden-paths (ADR lint + formal specs + drift lock + E2E/fuzz)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

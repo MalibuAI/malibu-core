@@ -63,6 +63,8 @@ payout_insufficient_funds	PAGE	code	-
 payout_invariant_violation	PAGE	code	-
 payout_low_balance	WARN	code	-
 payout_low_native_balance	WARN	code	-
+payout_ready_released	WARN	code	page_capable
+payout_ready_voided	PAGE	code	-
 payout_registration_paused	PAGE	code	-
 payout_registration_resumed	PAGE	code	-
 payout_reorg_orphan_recorded	PAGE	code	-
@@ -98,3 +100,7 @@ payout_seller_tx_verification_failed	PAGE	code	-
 payout_seller_underfunded	PAGE	code	-
 payout_seller_paid	INFO	info	-
 payout_seller_submitted	INFO	info	-
+card_dispute_card_reused	WARN	code	-
+card_dispute_lost	PAGE	code	-
+card_hold_decision_due	WARN	code	-
+card_hold_started	PAGE	code	-

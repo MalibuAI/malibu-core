@@ -703,7 +703,7 @@ func collectRequestEvidence(ctx context.Context, q evidenceQueryer, requestID st
 	// SPEC-022 R-16.2: evidence stays hot while any held hold of the provider
 	// covers the credit, also one R-16.2a lets it be paid: archiving the
 	// route snapshot would drop the served model that keeps it payable.
-	rows, err := q.QueryContext(ctx, `SELECT lrc.id FROM spec022_payable_request_credits lrc WHERE lrc.request_id = ? AND `+computeIntegrityProviderHoldExclusionSQL("lrc", ""), requestID)
+	rows, err := q.QueryContext(ctx, `SELECT lrc.id FROM spec022_qualified_request_credits lrc WHERE lrc.request_id = ? AND `+computeIntegrityProviderHoldExclusionSQL("lrc", ""), requestID)
 	if err != nil {
 		return b, err
 	}

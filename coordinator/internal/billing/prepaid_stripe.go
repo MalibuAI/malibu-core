@@ -23,6 +23,21 @@ const (
 
 	stripeAutoRechargeSuccessCooldown = 15 * time.Minute
 	stripeAutoRechargeMaxFailures     = 3
+
+	// stripeAutoRechargeRepeatFor is how long after its first request an attempt
+	// is repeated under its key. Stripe keeps a key for at least 24 hours; the
+	// rest is room for a slow request and for clocks that differ.
+	stripeAutoRechargeRepeatFor = 23 * time.Hour
+	// stripeAutoRechargeSettleDelay is how long after the last request the
+	// payments at Stripe are taken as the outcome of an attempt.
+	stripeAutoRechargeSettleDelay = 5 * time.Minute
+	// AutoRechargeOutcomeFinalAfter is the age of the first request from which a
+	// missing payment means that there will be none. Until then Stripe may still
+	// complete a request it answered with an error.
+	AutoRechargeOutcomeFinalAfter = 24 * time.Hour
+	// AutoRechargeOutcomePendingCode is the auto-recharge status while the
+	// outcome of an earlier attempt is not known.
+	AutoRechargeOutcomePendingCode = "stripe_outcome_pending"
 )
 
 var (
@@ -114,6 +129,36 @@ func (s *Store) ensurePrepaidStripeTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, prepaidStripeSchema); err != nil {
 		return fmt.Errorf("prepaid stripe schema: %w", err)
 	}
+	for _, col := range []struct{ name, ddl string }{
+		{"card_fingerprint", `TEXT NOT NULL DEFAULT ''`},
+		{"card_lookup_method_id", `TEXT NOT NULL DEFAULT ''`},
+		{"card_lookup_tries", `INTEGER NOT NULL DEFAULT 0`},
+		{"card_lookup_next_unix", `INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if exists, err := s.columnExists(ctx, "prepaid_stripe_payments", col.name); err != nil {
+			return fmt.Errorf("prepaid stripe: check %s: %w", col.name, err)
+		} else if !exists {
+			if _, err := s.db.ExecContext(ctx, `ALTER TABLE prepaid_stripe_payments ADD COLUMN `+col.name+` `+col.ddl); err != nil {
+				return fmt.Errorf("prepaid stripe: migrate %s: %w", col.name, err)
+			}
+		}
+	}
+	if exists, err := s.columnExists(ctx, "prepaid_stripe_auto_recharge", "tracked_failures"); err != nil {
+		return fmt.Errorf("prepaid stripe: check tracked_failures: %w", err)
+	} else if !exists {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE prepaid_stripe_auto_recharge ADD COLUMN tracked_failures INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("prepaid stripe: migrate tracked_failures: %w", err)
+		}
+	}
+	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_prepaid_stripe_payments_card_lookup ON prepaid_stripe_payments(card_lookup_next_unix, payment_intent_id) WHERE card_lookup_method_id <> '';`+cardTopUpReservationSchema)
+		if err != nil {
+			return err
+		}
+		return adoptUntrackedAutoRechargesTx(ctx, conn)
+	}); err != nil {
+		return fmt.Errorf("prepaid stripe: card top-up schema: %w", err)
+	}
 	exists, err := s.columnExists(ctx, "prepaid_stripe_payments", "refund_deferred_credits")
 	if err != nil {
 		return fmt.Errorf("prepaid stripe: check refund_deferred_credits: %w", err)
@@ -134,6 +179,37 @@ func (s *Store) ensurePrepaidStripeTables(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// adoptUntrackedAutoRechargesTx gives an attempt that a binary without
+// reservations may have sent, and whose outcome it did not learn, a reservation
+// that is looked up and never repeated. Such a binary leaves the lease of a run
+// that stopped, or raises consecutive_failures but not tracked_failures. A hard
+// decline, which opens the circuit before the last allowed failure, is a known
+// outcome. The last time the binary touched the attempt stands for its first
+// request, and the lookup starts when the customer was made.
+func adoptUntrackedAutoRechargesTx(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO card_topup_reservations (reservation_id, account_id, kind, amount_credits, payment_method_id, first_sent_unix, no_repeat,
+       session_expires_unix, expires_unix, status, created_at_utc, updated_at_utc)
+SELECT 'ar_' || ar.account_id || '_' || ar.recharge_seq, ar.account_id, 'auto_recharge', ar.recharge_credits, c.default_payment_method_id,
+       COALESCE(CAST(strftime('%s', MAX(ar.updated_at_utc, ar.inflight_until_utc)) AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER)), 1,
+       0, 0, 'open', c.created_at_utc, ar.updated_at_utc
+  FROM prepaid_stripe_auto_recharge ar
+  JOIN prepaid_stripe_customers c ON c.account_id = ar.account_id
+ WHERE ar.inflight_attempt_id = 'ar_' || ar.account_id || '_' || ar.recharge_seq
+    OR (ar.consecutive_failures > 0 AND ar.consecutive_failures <> ar.tracked_failures
+        AND NOT (ar.circuit_open = 1 AND ar.consecutive_failures < ?))
+ON CONFLICT(reservation_id) DO UPDATE SET first_sent_unix = excluded.first_sent_unix, no_repeat = 1
+ WHERE status = 'open' AND EXISTS (SELECT 1 FROM prepaid_stripe_auto_recharge ar
+        WHERE ar.account_id = excluded.account_id AND ar.consecutive_failures > 0 AND ar.consecutive_failures <> ar.tracked_failures)`,
+		stripeAutoRechargeMaxFailures); err != nil {
+		return fmt.Errorf("prepaid stripe: adopt started auto-recharges: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE prepaid_stripe_auto_recharge SET tracked_failures = consecutive_failures WHERE tracked_failures <> consecutive_failures`); err != nil {
+		return fmt.Errorf("prepaid stripe: track auto-recharge failures: %w", err)
 	}
 	return nil
 }
@@ -173,6 +249,9 @@ type StripeDepositInput struct {
 	CardLast4         string
 	CardFingerprint   string
 	PromoCode         string
+	// ReservationID is the top-up reservation the payment converts, "" when
+	// the payment names none.
+	ReservationID string
 }
 
 // StripeDepositResult reports the outcome of CreditStripeDeposit.
@@ -227,6 +306,12 @@ type ClaimedAutoRecharge struct {
 	StripeCustomerID string
 	PaymentMethodID  string
 	RechargeCredits  int64
+	// Unresolved is set for an earlier attempt that must not be repeated: its
+	// outcome is to be read at Stripe, never charged. FirstSentUnix is when its
+	// first request was sent at the latest, LookupFrom a time before it.
+	Unresolved    bool
+	FirstSentUnix int64
+	LookupFrom    time.Time
 }
 
 // GetStripeCustomer returns the account's Stripe customer binding, if any.
@@ -393,6 +478,12 @@ VALUES (?, ?, ?, ?, ?)`, in.EventID, in.EventType, in.PaymentIntentID, in.Accoun
 			return ErrUnlimitedPaymentIntentUsed
 		}
 
+		// The payment counts against the limits from here on, its reservation
+		// no longer does.
+		if err := endCardTopUp(ctx, conn, "paid", in.ReservationID, in.CheckoutSessionID, now); err != nil {
+			return err
+		}
+
 		// 3. PaymentIntent-level idempotency (checkout.session.completed + payment_intent.succeeded
 		// both fire for one checkout; credit at most once, but ALWAYS record card fingerprint
 		// and book/backfill any checkout promo grant regardless of webhook arrival order).
@@ -408,6 +499,13 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 			}
 			if in.CardFingerprint != "" {
 				if err := recordAccountCardFingerprintTx(ctx, conn, in.AccountID, in.CardFingerprint, "stripe_payg", now); err != nil {
+					return err
+				}
+				if err := recordStripePaymentCardTx(ctx, conn, in.PaymentIntentID, in.CardFingerprint); err != nil {
+					return err
+				}
+			} else if in.PaymentMethodID != "" {
+				if err := notePaymentCardLookupTx(ctx, conn, in.PaymentIntentID, in.PaymentMethodID); err != nil {
 					return err
 				}
 			}
@@ -529,6 +627,13 @@ UPDATE prepaid_stripe_auto_recharge
 			if err := recordAccountCardFingerprintTx(ctx, conn, in.AccountID, in.CardFingerprint, "stripe_payg", now); err != nil {
 				return err
 			}
+			if err := recordStripePaymentCardTx(ctx, conn, in.PaymentIntentID, in.CardFingerprint); err != nil {
+				return err
+			}
+		} else if in.PaymentMethodID != "" {
+			if err := notePaymentCardLookupTx(ctx, conn, in.PaymentIntentID, in.PaymentMethodID); err != nil {
+				return err
+			}
 		}
 		if in.Source == "checkout" && strings.TrimSpace(in.PromoCode) != "" {
 			if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, priorPurchase, baselinePaidSpend, now); err != nil {
@@ -554,7 +659,7 @@ UPDATE prepaid_stripe_customers
 	// Reset circuit breaker when buyer successfully saves a fresh card.
 	if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_auto_recharge
-   SET circuit_open = 0, consecutive_failures = 0, last_error_code = '', cooldown_until_utc = '', updated_at_utc = ?
+   SET circuit_open = 0, consecutive_failures = 0, tracked_failures = 0, last_error_code = '', cooldown_until_utc = '', updated_at_utc = ?
  WHERE account_id = ?`, stamp, accountID); err != nil {
 		return fmt.Errorf("prepaid stripe: reset breaker on card save: %w", err)
 	}
@@ -1072,6 +1177,13 @@ SELECT default_payment_method_id, card_brand, card_last4, dispute_frozen, clawba
 		return AutoRechargeSettings{}, err
 	}
 	out.DisputeFrozen = frozen != 0
+	// A held-back recharge is checked again when its delay ends, and reports
+	// again if the reason is still there. Until then the status is gone.
+	if out.LastErrorCode == CardTopUpLimitCode || out.LastErrorCode == CardTopUpReviewCode {
+		if until, perr := time.Parse(time.RFC3339Nano, out.CooldownUntilUTC); perr != nil || !until.After(now) {
+			out.LastErrorCode, out.CooldownUntilUTC = "", ""
+		}
+	}
 	return out, nil
 }
 
@@ -1151,6 +1263,7 @@ ON CONFLICT(account_id) DO UPDATE SET
     recharge_credits = excluded.recharge_credits,
     monthly_cap_credits = excluded.monthly_cap_credits,
     consecutive_failures = excluded.consecutive_failures,
+    tracked_failures = excluded.consecutive_failures,
     circuit_open = excluded.circuit_open,
     last_error_code = excluded.last_error_code,
     cooldown_until_utc = excluded.cooldown_until_utc,
@@ -1160,6 +1273,14 @@ ON CONFLICT(account_id) DO UPDATE SET
 			next.LastErrorCode, next.CooldownUntilUTC, stamp); err != nil {
 			return fmt.Errorf("prepaid stripe: upsert auto-recharge: %w", err)
 		}
+		// Switching it off also ends the repeats of a started attempt, for good.
+		if patch.Enabled != nil && !*patch.Enabled {
+			if _, err := conn.ExecContext(ctx, `
+UPDATE card_topup_reservations SET no_repeat = 1
+ WHERE account_id = ? AND kind = 'auto_recharge' AND status = 'open' AND first_sent_unix > 0`, accountID); err != nil {
+				return fmt.Errorf("prepaid stripe: end auto-recharge repeats: %w", err)
+			}
+		}
 		out, err = getAutoRechargeSettingsQ(ctx, conn, accountID, now)
 		return err
 	})
@@ -1168,8 +1289,11 @@ ON CONFLICT(account_id) DO UPDATE SET
 
 // ClaimDueAutoRecharges atomically leases up to limit accounts whose available
 // balance is below trigger_credits, within monthly_cap_credits, off cooldown,
-// and not already inflight (single-flight per-account lock).
-func (s *Store) ClaimDueAutoRecharges(ctx context.Context, now time.Time, limit int, leaseTTL time.Duration) ([]ClaimedAutoRecharge, error) {
+// and not already inflight (single-flight per-account lock). A charge that
+// topUps or a disputed card would refuse at checkout is not claimed: the
+// account keeps auto-recharge on, reports the reason, and is checked again
+// after cardTopUpRetryDelay. A claim reserves its amount under the attempt id.
+func (s *Store) ClaimDueAutoRecharges(ctx context.Context, now time.Time, limit int, leaseTTL time.Duration, topUps CardTopUpLimits) ([]ClaimedAutoRecharge, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 10
 	}
@@ -1234,34 +1358,82 @@ SELECT ar.account_id, c.stripe_customer_id, c.default_payment_method_id,
 			if bal.Available() >= c.trigger {
 				continue
 			}
+			attemptID := fmt.Sprintf("ar_%s_%d", c.accountID, c.rechargeSeq)
+			started, err := startedAutoRecharge(ctx, conn, attemptID)
+			if err != nil {
+				return err
+			}
+			// What became of an earlier try comes before every limit: none of
+			// them concerns a charge that is not made.
+			if started.status == "paid" {
+				// The payment of this attempt was credited since: the attempt is
+				// over, and the next one gets a new key.
+				if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_stripe_auto_recharge
+   SET recharge_seq = recharge_seq + 1, consecutive_failures = 0, tracked_failures = 0, last_error_code = '', cooldown_until_utc = ?,
+       inflight_attempt_id = '', inflight_until_utc = '', updated_at_utc = ?
+ WHERE account_id = ?`, now.UTC().Add(stripeAutoRechargeSuccessCooldown).Format(time.RFC3339Nano), nowStamp, c.accountID); err != nil {
+					return fmt.Errorf("prepaid stripe: end paid auto-recharge: %w", err)
+				}
+				continue
+			}
+			recharge, pmID := c.recharge, c.pmID
+			if started.status == "open" && started.firstSentUnix > 0 {
+				// Stripe accepts a repeat under the same key only unchanged, so there
+				// is none once the buyer took that card away.
+				recharge, pmID = started.credits, started.paymentMethodID
+				if started.noRepeat || pmID != c.pmID || now.Unix() >= started.firstSentUnix+int64(stripeAutoRechargeRepeatFor/time.Second) {
+					if now.Before(started.lastSent.Add(stripeAutoRechargeSettleDelay)) {
+						continue
+					}
+					leased, err := leaseAutoRechargeTx(ctx, conn, c.accountID, attemptID, leaseUntil, nowStamp)
+					if err != nil {
+						return err
+					}
+					if leased {
+						claimed = append(claimed, ClaimedAutoRecharge{AccountID: c.accountID, AttemptID: attemptID, StripeCustomerID: c.custID,
+							PaymentMethodID: pmID, RechargeCredits: recharge, Unresolved: true, FirstSentUnix: started.firstSentUnix, LookupFrom: started.created})
+					}
+					continue
+				}
+			}
 			monthSpent := c.monthlyRecharged
 			if c.periodYM != currentYM {
 				monthSpent = 0
 			}
-			if monthSpent+c.recharge > c.monthlyCap {
+			if monthSpent+recharge > c.monthlyCap {
 				continue
 			}
-			attemptID := fmt.Sprintf("ar_%s_%d", c.accountID, c.rechargeSeq)
-			res, err := conn.ExecContext(ctx, `
-UPDATE prepaid_stripe_auto_recharge
-   SET inflight_attempt_id = ?, inflight_until_utc = ?, updated_at_utc = ?
- WHERE account_id = ?
-   AND enabled = 1
-   AND circuit_open = 0
-   AND (inflight_until_utc = '' OR inflight_until_utc <= ?)`,
-				attemptID, leaseUntil, nowStamp, c.accountID, nowStamp)
+			reservation, err := reserveCardTopUpTx(ctx, conn, attemptID, c.accountID, "auto_recharge", "", pmID, recharge, topUps, now)
 			if err != nil {
-				return fmt.Errorf("prepaid stripe: lease auto-recharge: %w", err)
+				var limitErr *CardTopUpLimitError
+				code := CardTopUpReviewCode
+				if errors.As(err, &limitErr) {
+					code = CardTopUpLimitCode
+				} else if !errors.Is(err, ErrCardTopUpDisputedCard) {
+					return err
+				}
+				if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_stripe_auto_recharge
+   SET last_error_code = ?, cooldown_until_utc = ?, updated_at_utc = ?
+ WHERE account_id = ?`, code, now.UTC().Add(cardTopUpRetryDelay).Format(time.RFC3339Nano), nowStamp, c.accountID); err != nil {
+					return fmt.Errorf("prepaid stripe: defer auto-recharge: %w", err)
+				}
+				continue
 			}
-			if n, _ := res.RowsAffected(); n == 0 {
+			leased, err := leaseAutoRechargeTx(ctx, conn, c.accountID, attemptID, leaseUntil, nowStamp)
+			if err != nil {
+				return err
+			}
+			if !leased {
 				continue
 			}
 			claimed = append(claimed, ClaimedAutoRecharge{
 				AccountID:        c.accountID,
 				AttemptID:        attemptID,
 				StripeCustomerID: c.custID,
-				PaymentMethodID:  c.pmID,
-				RechargeCredits:  c.recharge,
+				PaymentMethodID:  reservation.PaymentMethodID,
+				RechargeCredits:  reservation.AmountCredits,
 			})
 		}
 		return nil
@@ -1269,10 +1441,113 @@ UPDATE prepaid_stripe_auto_recharge
 	return claimed, err
 }
 
+func leaseAutoRechargeTx(ctx context.Context, conn *sql.Conn, accountID, attemptID, leaseUntil, nowStamp string) (bool, error) {
+	res, err := conn.ExecContext(ctx, `
+UPDATE prepaid_stripe_auto_recharge
+   SET inflight_attempt_id = ?, inflight_until_utc = ?, updated_at_utc = ?
+ WHERE account_id = ?
+   AND enabled = 1
+   AND circuit_open = 0
+   AND (inflight_until_utc = '' OR inflight_until_utc <= ?)`,
+		attemptID, leaseUntil, nowStamp, accountID, nowStamp)
+	if err != nil {
+		return false, fmt.Errorf("prepaid stripe: lease auto-recharge: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// startedRecharge is the reservation of an auto-recharge attempt; status is ""
+// when there is none.
+type startedRecharge struct {
+	status, paymentMethodID string
+	credits, firstSentUnix  int64
+	created, lastSent       time.Time
+	noRepeat                bool
+}
+
+func startedAutoRecharge(ctx context.Context, conn *sql.Conn, attemptID string) (startedRecharge, error) {
+	var out startedRecharge
+	var created, updated string
+	err := conn.QueryRowContext(ctx, `
+SELECT status, payment_method_id, amount_credits, first_sent_unix, no_repeat, created_at_utc, updated_at_utc
+  FROM card_topup_reservations WHERE reservation_id = ?`, attemptID).
+		Scan(&out.status, &out.paymentMethodID, &out.credits, &out.firstSentUnix, &out.noRepeat, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, nil
+	}
+	if err == nil {
+		out.lastSent, err = time.Parse(time.RFC3339Nano, updated)
+	}
+	if err == nil {
+		out.created, err = time.Parse(time.RFC3339Nano, created)
+	}
+	if err != nil {
+		return out, fmt.Errorf("prepaid stripe: started auto-recharge: %w", err)
+	}
+	return out, nil
+}
+
+// MarkAutoRechargeSent records that the charge of a claimed attempt is about to
+// be sent. false means it must not be: auto-recharge is off or has another card,
+// the lease ended, or the time to repeat the attempt is over.
+func (s *Store) MarkAutoRechargeSent(ctx context.Context, accountID, attemptID string, now time.Time) (bool, error) {
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE card_topup_reservations
+   SET first_sent_unix = CASE WHEN first_sent_unix = 0 THEN ?1 ELSE first_sent_unix END, updated_at_utc = ?2
+ WHERE reservation_id = ?3 AND account_id = ?4 AND kind = 'auto_recharge' AND status = 'open'
+   AND no_repeat = 0 AND (first_sent_unix = 0 OR first_sent_unix > ?5)
+   AND EXISTS (SELECT 1 FROM prepaid_stripe_auto_recharge ar
+                 JOIN prepaid_stripe_customers c ON c.account_id = ar.account_id
+                WHERE ar.account_id = ?4 AND ar.enabled = 1 AND ar.circuit_open = 0
+                  AND ar.inflight_attempt_id = ?3 AND ar.inflight_until_utc > ?2 AND c.default_payment_method_id = card_topup_reservations.payment_method_id)`,
+		now.Unix(), stamp, attemptID, accountID, now.Add(-stripeAutoRechargeRepeatFor).Unix())
+	if err != nil {
+		return false, fmt.Errorf("prepaid stripe: mark auto-recharge sent: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// EndUnresolvedAutoRecharge finishes the claim of an unresolved attempt. With
+// unpaid set, Stripe has no payment for it: its reservation is released, and
+// the next attempt has a new key and the current settings. Otherwise the
+// outcome is still open, and it is read again after retryAfter.
+func (s *Store) EndUnresolvedAutoRecharge(ctx context.Context, accountID, attemptID string, unpaid bool, retryAfter time.Duration, now time.Time) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		code, cooldown, seqDelta := AutoRechargeOutcomePendingCode, now.UTC().Add(retryAfter).Format(time.RFC3339Nano), 0
+		if unpaid {
+			var status string
+			if err := conn.QueryRowContext(ctx, `SELECT status FROM card_topup_reservations WHERE reservation_id = ? AND account_id = ?`, attemptID, accountID).Scan(&status); err != nil {
+				return fmt.Errorf("prepaid stripe: unresolved auto-recharge: %w", err)
+			}
+			code, cooldown = "", ""
+			// A payment credited meanwhile ends the attempt at the next claim.
+			if status != "paid" {
+				seqDelta = 1
+			}
+		}
+		res, err := conn.ExecContext(ctx, `
+UPDATE prepaid_stripe_auto_recharge
+   SET recharge_seq = recharge_seq + ?, last_error_code = ?, cooldown_until_utc = ?,
+       inflight_attempt_id = '', inflight_until_utc = '', updated_at_utc = ?
+ WHERE account_id = ? AND inflight_attempt_id = ?`, seqDelta, code, cooldown, now.UTC().Format(time.RFC3339Nano), accountID, attemptID)
+		if err != nil {
+			return fmt.Errorf("prepaid stripe: end unresolved auto-recharge: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 || seqDelta == 0 {
+			return err
+		}
+		return endCardTopUp(ctx, conn, "released", attemptID, "", now)
+	})
+}
+
 // CompleteAutoRechargeAttempt releases the per-account single-flight lease and
 // updates cooldown, circuit-breaker state, and recharge_seq. When advanceSeq is
 // false (e.g. an ambiguous transport timeout), recharge_seq is preserved so the
-// retry sends the exact same Stripe Idempotency-Key and cannot double-charge.
+// retry sends the exact same Stripe Idempotency-Key and cannot double-charge,
+// for as long as Stripe keeps the key (stripeAutoRechargeRepeatFor).
 func (s *Store) CompleteAutoRechargeAttempt(
 	ctx context.Context,
 	accountID, attemptID string,
@@ -1307,12 +1582,18 @@ SELECT inflight_attempt_id, consecutive_failures
 		seqDelta := int64(0)
 		if succeeded || hardDecline || advanceSeq {
 			seqDelta = 1
+			// The attempt is over. A paid one was converted when it was
+			// credited; any other frees its amount.
+			if err := endCardTopUp(ctx, conn, "released", attemptID, "", now); err != nil {
+				return err
+			}
 		}
 		if succeeded {
 			cooldownUntil := now.UTC().Add(stripeAutoRechargeSuccessCooldown).Format(time.RFC3339Nano)
 			_, err = conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_auto_recharge
    SET consecutive_failures = 0,
+       tracked_failures = 0,
        circuit_open = 0,
        last_error_code = '',
        cooldown_until_utc = ?,
@@ -1348,6 +1629,7 @@ UPDATE prepaid_stripe_auto_recharge
 UPDATE prepaid_stripe_auto_recharge
    SET enabled = ?,
        consecutive_failures = ?,
+       tracked_failures = ?,
        circuit_open = ?,
        last_error_code = ?,
        cooldown_until_utc = ?,
@@ -1356,7 +1638,7 @@ UPDATE prepaid_stripe_auto_recharge
        inflight_until_utc = '',
        updated_at_utc = ?
  WHERE account_id = ? AND inflight_attempt_id = ?`,
-			enabledVal, failures, circuitVal, strings.TrimSpace(errCode), cooldownUntil, seqDelta, nowStamp, accountID, attemptID)
+			enabledVal, failures, failures, circuitVal, strings.TrimSpace(errCode), cooldownUntil, seqDelta, nowStamp, accountID, attemptID)
 		return err
 	})
 }

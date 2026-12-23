@@ -66,14 +66,20 @@ func computeIntegrityHoldExclusionSQL(alias string) string {
 // computeIntegrityProviderHoldExclusionSQL is the provider-wide R-16.2
 // predicate, with also appended to the hold match.
 func computeIntegrityProviderHoldExclusionSQL(alias, also string) string {
-	return `(` + alias + `.settled = 1 OR NOT EXISTS (
+	return `(` + alias + `.settled = 1 OR NOT ` + computeIntegrityHeldSQL(alias, also) + `)`
+}
+
+// computeIntegrityHeldSQL is true for a credit alias inside a held hold,
+// whatever its settled flag.
+func computeIntegrityHeldSQL(alias, also string) string {
+	return `EXISTS (
        SELECT 1
          FROM compute_integrity_earnings_holds cieh
         WHERE cieh.status = 'held'
           AND cieh.provider_id = ` + alias + `.provider_id
           AND ` + alias + `.ts_utc >= cieh.window_start_utc
           AND (cieh.window_end_utc IS NULL OR ` + alias + `.ts_utc <= cieh.window_end_utc)` + also + `
-   ))`
+   )`
 }
 
 // computeIntegrityHoldServedModelSQL is SPEC-022 R-16.2a: a credit whose

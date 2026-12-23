@@ -462,7 +462,8 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     (within top-up bounds), and `monthly_cap_usd` (`>= recharge_usd`, capped at
     `auto_recharge_max_monthly_cap_usd`, default `$10,000.00`). Key-budget-locked
     keys may `GET` but receive `403 key_budget_locked` on `PATCH`. Enabling
-    requires a saved payment method, `!dispute_frozen`, no account freeze and no card block.
+    (or editing while enabled) requires a saved payment method,
+    `!dispute_frozen`, no account freeze and no card block.
   - Coordinator sweeps due accounts with an atomic per-account single-flight
     lease (`inflight_attempt_id`, `inflight_until_utc`) and deterministic Stripe
     `Idempotency-Key: autorecharge:<attempt_id>`, enforces the UTC-month cap,

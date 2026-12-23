@@ -121,6 +121,46 @@ func TestCardBlockStopsAutoRechargeAndUnlimitedCheckout(t *testing.T) {
 	}
 	if got, err := store.ClaimDueAutoRecharges(ctx, now, 10, time.Minute, CardTopUpLimits{}); err != nil || len(got) != 1 {
 		t.Fatalf("claim after unblock: %+v %v", got, err)
+	} else {
+		// Atomic last-check gate: blocking, freezing, disputing, or owing a
+		// clawback after ClaimDueAutoRecharges stops MarkAutoRechargeSent.
+		attempt := got[0].AttemptID
+		if _, err := store.BlockAccountCards(ctx, "acct_ar", "race", now); err != nil {
+			t.Fatal(err)
+		}
+		if sent, err := store.MarkAutoRechargeSent(ctx, "acct_ar", attempt, now); err != nil || sent {
+			t.Fatalf("MarkAutoRechargeSent while card-blocked: sent=%v err=%v", sent, err)
+		}
+		if _, err := store.UnblockAccountCards(ctx, "acct_ar", "ok", now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.FreezeAccount(ctx, "acct_ar", "race", now); err != nil {
+			t.Fatal(err)
+		}
+		if sent, err := store.MarkAutoRechargeSent(ctx, "acct_ar", attempt, now); err != nil || sent {
+			t.Fatalf("MarkAutoRechargeSent while frozen: sent=%v err=%v", sent, err)
+		}
+		if _, err := store.UnfreezeAccount(ctx, "acct_ar", "ok", 0, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`UPDATE prepaid_stripe_customers SET dispute_frozen = 1 WHERE account_id = 'acct_ar'`); err != nil {
+			t.Fatal(err)
+		}
+		if sent, err := store.MarkAutoRechargeSent(ctx, "acct_ar", attempt, now); err != nil || sent {
+			t.Fatalf("MarkAutoRechargeSent while dispute-frozen: sent=%v err=%v", sent, err)
+		}
+		if _, err := store.db.Exec(`UPDATE prepaid_stripe_customers SET dispute_frozen = 0, clawback_owed_credits = 1 WHERE account_id = 'acct_ar'`); err != nil {
+			t.Fatal(err)
+		}
+		if sent, err := store.MarkAutoRechargeSent(ctx, "acct_ar", attempt, now); err != nil || sent {
+			t.Fatalf("MarkAutoRechargeSent with clawback owed: sent=%v err=%v", sent, err)
+		}
+		if _, err := store.db.Exec(`UPDATE prepaid_stripe_customers SET clawback_owed_credits = 0 WHERE account_id = 'acct_ar'`); err != nil {
+			t.Fatal(err)
+		}
+		if sent, err := store.MarkAutoRechargeSent(ctx, "acct_ar", attempt, now); err != nil || !sent {
+			t.Fatalf("MarkAutoRechargeSent after clearing gates: sent=%v err=%v", sent, err)
+		}
 	}
 }
 

@@ -1305,8 +1305,9 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 			// same attempt may still be paid.
 			continue
 		}
-		// The buyer may have switched it off since the claim, and the time of the
-		// first request bounds the repeats.
+		// The buyer may have switched it off or an operator/dispute gate may
+		// have closed since the claim; MarkAutoRechargeSent atomically checks
+		// those gates, the active lease, and the repeat bound.
 		if send, mErr := ss.MarkAutoRechargeSent(ctx, item.AccountID, item.AttemptID, s.now().UTC()); mErr != nil || !send {
 			s.cfg.Logger.Info().Err(mErr).Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Msg("stripe auto-recharge not sent")
 			continue

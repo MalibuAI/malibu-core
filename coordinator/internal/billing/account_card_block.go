@@ -89,8 +89,9 @@ func accountCardsBlockedQ(ctx context.Context, q allowanceDB, accountID string) 
 // cardPaymentsAllowedQ is the single operator gate for charging a card: nil,
 // ErrStripeAccountFrozen, ErrStripeCardsDisabled, or a lookup error, on which
 // callers must not charge. Disputes are checked by the callers.
-// PatchAutoRechargeSettings and the ClaimDueAutoRecharges query apply the same
-// two states inside their own transactions: a new kind of block goes there too.
+// PatchAutoRechargeSettings, ClaimDueAutoRecharges, and MarkAutoRechargeSent
+// apply the same two states inside their own transactions: a new kind of block
+// goes there too.
 func cardPaymentsAllowedQ(ctx context.Context, q allowanceDB, accountID string) error {
 	if frozen, err := accountFrozenQ(ctx, q, accountID); err != nil {
 		return err

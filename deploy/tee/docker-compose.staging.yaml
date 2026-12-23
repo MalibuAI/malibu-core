@@ -286,9 +286,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
-    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:af28235fd41768c3ebccaf0ce05095f79b36b9ffbcb011b21043f11666d0c9d2
+    # image-source-commit: 2e3a93b96d00fa93bae42fa7d15334961235b57d
+    # image-inputs-id: aabc93615883bea896b3a9354a7f18b7dd9a023d3893963ea67a1f481721bed7
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:37997b40d0586046eab5fb3add1ac1f39244d497e469520c9d817be6a4797c6b
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -388,9 +388,9 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
-    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:4674e471442b1f8c45e1503479f234b50a459a79c9808dad3a7d3c0fc1f3db38
+    # image-source-commit: 2e3a93b96d00fa93bae42fa7d15334961235b57d
+    # image-inputs-id: aabc93615883bea896b3a9354a7f18b7dd9a023d3893963ea67a1f481721bed7
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:448a0967120f2bf48a9a527c4199902a7fb91b118a2a6a9f3437ad77eeb8a5d2
     depends_on:
       netns:
         condition: service_started
@@ -411,7 +411,7 @@ services:
       # installed by pre-launch.sh and applied below (security_opt).
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
       # sha256 of the tee-router binary ZDR proof printed by tee-images.yml.
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 21009ec16c0c903552e1c88bf27a8c1ae6aeaa7c7366d7ac721b7c968b63e7bf
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 81f84381ab811339d6a117390819fc3b3a104fa4ff42f4a043714870dd3c31ab
     volumes:
       # The only mount: the dstack guest-agent socket, read-only. RAM-only
       # otherwise (no key file, no data volume).

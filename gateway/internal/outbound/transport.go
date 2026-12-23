@@ -11,6 +11,7 @@
 package outbound
 
 import (
+	"crypto/tls"
 	"net/http"
 	"time"
 )
@@ -25,6 +26,18 @@ const (
 	MaxIdleConns = 1024
 	// IdleConnTimeout closes a connection that stayed idle this long.
 	IdleConnTimeout = 90 * time.Second
+
+	// HTTP1MaxIdleConnsPerHost and HTTP1MaxIdleConns bound the idle
+	// connections of NewHTTP1Transport. Every request in flight has a
+	// connection of its own there, so one host needs as many as the routed
+	// global slot cap (256) and no more.
+	HTTP1MaxIdleConnsPerHost = 256
+	HTTP1MaxIdleConns        = 512
+	// HTTP1IdleConnTimeout stays below the common 60 s server keep-alive
+	// timeout. HTTP/1.1 has no GOAWAY: a POST written while the server closes
+	// the idle connection fails, and is not replayed because the server may
+	// have read it.
+	HTTP1IdleConnTimeout = 50 * time.Second
 )
 
 // NewTransport returns a clone of http.DefaultTransport (proxy from the
@@ -42,5 +55,30 @@ func NewTransport() *http.Transport {
 	tr.MaxIdleConnsPerHost = MaxIdleConnsPerHost
 	tr.IdleConnTimeout = IdleConnTimeout
 	tr.ForceAttemptHTTP2 = true
+	return tr
+}
+
+// NewHTTP1Transport is NewTransport limited to HTTP/1.1 keep-alive
+// connections. HTTP/2 sends all concurrent uploads to a host over a few TCP
+// connections, so one lost packet stalls all of them; here each request in
+// flight has its own connection and congestion window.
+//
+// There is no MaxConnsPerHost: it would make requests wait inside the
+// transport, unseen by the caller. Connections in use are bounded by the
+// caller's own concurrency limit, idle ones by the constants above.
+func NewHTTP1Transport() *http.Transport {
+	tr := NewTransport()
+	tr.MaxIdleConns = HTTP1MaxIdleConns
+	tr.MaxIdleConnsPerHost = HTTP1MaxIdleConnsPerHost
+	tr.IdleConnTimeout = HTTP1IdleConnTimeout
+	tr.ForceAttemptHTTP2 = false
+	tr.Protocols = new(http.Protocols)
+	tr.Protocols.SetHTTP1(true)
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	// http.DefaultTransport offers "h2" in ALPN once it has been used, and a
+	// clone keeps that. A server that picks it would answer in HTTP/2.
+	if tr.TLSClientConfig != nil {
+		tr.TLSClientConfig.NextProtos = nil
+	}
 	return tr
 }

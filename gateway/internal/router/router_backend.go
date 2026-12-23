@@ -120,6 +120,8 @@ type routerBackendManager struct {
 	headerClientsMu sync.Mutex
 	headerClients   map[routedClientCacheKey]*http.Client
 
+	requestGzipSlots chan struct{}
+
 	breakerMu sync.Mutex
 	breakers  map[string]*routerBreakerState
 
@@ -204,8 +206,16 @@ func cloneTransportWithHeaderTimeout(d time.Duration) *http.Transport {
 	return tr
 }
 
-func cloneTransportWithConnectAndHeaderTimeout(connectTimeout, headerTimeout time.Duration) *http.Transport {
-	tr := cloneTransportWithHeaderTimeout(headerTimeout)
+// routedTransport is the routed backend's transport: HTTP/1.1 only, so large
+// concurrent uploads never share a TCP connection.
+func routedTransport(headerTimeout time.Duration) *http.Transport {
+	tr := outbound.NewHTTP1Transport()
+	tr.ResponseHeaderTimeout = headerTimeout
+	return tr
+}
+
+func routedTransportWithConnectTimeout(connectTimeout, headerTimeout time.Duration) *http.Transport {
+	tr := routedTransport(headerTimeout)
 	dialer := &net.Dialer{
 		Timeout:   connectTimeout,
 		KeepAlive: 30 * time.Second,
@@ -303,14 +313,15 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		discoveredBySource:     make(map[string][]config.RouterBackendModelConfig),
 		discoveredPresence:     make(map[string]discoveredFieldPresence),
 		discoveredPresenceSrc:  make(map[string]map[string]discoveredFieldPresence),
-		client:                 &http.Client{Transport: cloneTransportWithHeaderTimeout(timeout), CheckRedirect: noRedirect},
-		nonStreamClient:        &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
+		client:                 &http.Client{Transport: routedTransport(timeout), CheckRedirect: noRedirect},
+		nonStreamClient:        &http.Client{Transport: routedTransport(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
 		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
 		billingClient:          &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
 		slots:                  newRoutedSlotPool(globalCap, time.Duration(cfg.SlotQueueMaxWaitMs)*time.Millisecond, cfg.SlotQueueMaxDepth),
 		acctInFlight:           make(map[string]int),
 		cacheSecret:            []byte(secret),
 		headerClients:          make(map[routedClientCacheKey]*http.Client),
+		requestGzipSlots:       make(chan struct{}, routedGzipConcurrency()),
 		breakers:               make(map[string]*routerBreakerState),
 		adaptive:               make(map[string]*routedModelAdaptiveState),
 	}
@@ -504,7 +515,7 @@ func (m *routerBackendManager) clientForNonStreamHeader(headerTimeout time.Durat
 		return http.ErrUseLastResponse
 	}
 	c := &http.Client{
-		Transport:     cloneTransportWithHeaderTimeout(headerTimeout),
+		Transport:     routedTransport(headerTimeout),
 		CheckRedirect: noRedirect,
 	}
 	m.dynamicNonStreamClient = c
@@ -540,7 +551,7 @@ func (m *routerBackendManager) clientForAttemptWithNonStreamHeader(connectTimeou
 		return http.ErrUseLastResponse
 	}
 	c := &http.Client{
-		Transport:     cloneTransportWithConnectAndHeaderTimeout(connectTimeout, headerTimeout),
+		Transport:     routedTransportWithConnectTimeout(connectTimeout, headerTimeout),
 		CheckRedirect: noRedirect,
 	}
 	m.headerClients[key] = c
@@ -4281,6 +4292,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			// answers never move that URL's breaker or adaptive state.
 			return
 		}
+		if status == http.StatusRequestTimeout {
+			// One large upload over a slow path does not show that the
+			// backend is down: do not open the breaker for all traffic.
+			countBreaker = false
+		}
 		attemptNow := s.now().UTC()
 		latMs := float64(elapsed) / float64(time.Millisecond)
 		if ok {
@@ -4323,6 +4339,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		lastErrType = "api_error"
 		lastErrCode = "routed_backend_unavailable"
+	}
+
+	hasUsableTargetAfter := func(idx int) bool {
+		for _, cand := range targets[idx+1:] {
+			if !s.routerBackend.breakerOpen(cand.baseURL, s.now().UTC()) &&
+				!s.routerBackend.rateLimitCooldownOpen(cand.baseURL, s.now().UTC()) {
+				return true
+			}
+		}
+		return false
 	}
 
 	hasRemainingEquiv := func(idx int, cur routedUpstreamTarget) bool {
@@ -4512,6 +4538,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		defer cancelWin()
 	}
 
+	var retriedUploadTimeout bool
 	for i := startIdx; resp == nil && i < len(targets); i++ {
 		target := targets[i]
 		if r.Context().Err() != nil {
@@ -4565,6 +4592,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastErrMsg = "Routed backend unavailable"
 			continue
 		}
+
+		s.routerBackend.gzipRelayRequest(upReq, target, attemptBody)
 
 		attemptStart := time.Now()
 		releaseLeg := s.routerBackend.acquireLegInFlight(target.baseURL)
@@ -4732,6 +4761,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastErrType = "api_error"
 			lastErrCode = "routed_backend_unavailable"
 			lastErrMsg = "Routed backend temporarily unavailable"
+			if attemptResp.StatusCode == http.StatusRequestTimeout && !retriedUploadTimeout && !hasUsableTargetAfter(i) {
+				// The backend did not get the whole request in time and no
+				// other leg is left: send it once more to the same target.
+				// Nothing has been relayed, and the request keeps its one
+				// hold, which closes once with the final outcome.
+				retriedUploadTimeout = true
+				targets = append(targets[:len(targets):len(targets)], target)
+			}
 			continue
 		}
 
@@ -5328,6 +5365,11 @@ func scrubRoutedUpstreamErrorWithBody(statusCode int, body []byte) (int, string,
 	}
 	if statusCode == http.StatusNotFound {
 		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend endpoint unavailable"
+	}
+	if statusCode == http.StatusRequestTimeout {
+		// The gateway's upload to the backend timed out, not the buyer's: the
+		// buyer's own slow upload is refused in request_body.go.
+		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend temporarily unavailable"
 	}
 	if statusCode >= 400 && statusCode < 500 {
 		switch statusCode {

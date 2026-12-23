@@ -108,6 +108,7 @@ type routedModelAdaptiveState struct {
 func isRoutedFailoverStatus(statusCode int, multiUpstream bool) bool {
 	return statusCode >= 500 ||
 		statusCode == http.StatusTooManyRequests ||
+		statusCode == http.StatusRequestTimeout ||
 		statusCode == http.StatusUnauthorized ||
 		statusCode == http.StatusPaymentRequired ||
 		statusCode == http.StatusForbidden ||
@@ -1542,6 +1543,7 @@ func (s *Server) tryHedgedStreamPair(
 			out.reqErr = err
 			return out
 		}
+		s.routerBackend.gzipRelayRequest(req, target, bodyBytes)
 		resp, doErr := client.Do(req)
 		out.wroteRequest = wrote.Load()
 		out.elapsed = time.Since(start)

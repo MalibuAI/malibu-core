@@ -406,7 +406,7 @@ func TestModelSlotsRelayBlindRefusedBeforeConsume(t *testing.T) {
 		c.Features.RelayBlindRequests.Enabled = true
 		c.Coordinator.BuyerURL = "http://coordinator.test"
 		c.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{
-			"test-model": {MaxInFlight: 1, ExemptAccountIDs: []string{"acct_listed"}},
+			"test-model": {MaxInFlight: 2, LongPromptTokens: 16, LongPromptMaxInFlight: 1, ExemptAccountIDs: []string{"acct_listed"}},
 		}
 	})
 	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -414,7 +414,8 @@ func TestModelSlotsRelayBlindRefusedBeforeConsume(t *testing.T) {
 		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
 	})}))
 	s.modelSlotWait = 10 * time.Millisecond
-	release, err := s.acquireModelSlot(context.Background(), "test-model", "acct_b", 1)
+	// The envelope declares 16 input tokens: one place is free, but no long one.
+	release, err := s.acquireModelSlotForWithPolicy(context.Background(), "test-model", "acct_b", 1, 16, false, false, s.policy())
 	if err != nil {
 		t.Fatal("first place refused")
 	}
@@ -422,6 +423,234 @@ func TestModelSlotsRelayBlindRefusedBeforeConsume(t *testing.T) {
 	resp := postChat(t, s.Handler(), createAccountAndKey(t, store, cfg, "acct_a"), string(raw),
 		map[string]string{"X-Request-ID": "123e4567-e89b-42d3-a456-426614174088"})
 	assertGatewayCapacityShed(t, resp.Code, resp.Header(), resp.Body.String())
+}
+
+// longPromptHarness has 3 shared places, at most 1 for a prompt of 100+ tokens.
+func longPromptHarness(t *testing.T) *slotHarness {
+	t.Helper()
+	sh := newSlotHarness(t, 3, 50*time.Millisecond)
+	entry := sh.s.cfg.Limits.ModelSharedConcurrency[slotModel]
+	entry.LongPromptTokens, entry.LongPromptMaxInFlight = 100, 1
+	cfg := sh.s.cfg
+	cfg.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{slotModel: entry}
+	client := sh.s.client
+	sh.cfg = cfg
+	sh.s = New(cfg, sh.store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	sh.s.modelSlotWait = 50 * time.Millisecond
+	sh.h = sh.s.Handler()
+	return sh
+}
+
+func TestModelSlotsLongPromptsLeavePlacesForShortOnes(t *testing.T) {
+	sh := longPromptHarness(t)
+	key := sh.key("acct_a")
+	long := strings.Replace(slotChatBody(slotModel, false), `"hi"`, `"`+strings.Repeat("word ", 200)+`"`, 1)
+	send := func(body string) <-chan *httptest.ResponseRecorder {
+		return sh.send(context.Background(), "/v1/chat/completions", key, body, nil)
+	}
+	running := []<-chan *httptest.ResponseRecorder{send(long)}
+	sh.waitStarted(1)
+	refused := slotRecv(t, send(long), "second long prompt")
+	assertGatewayCapacityShed(t, refused.Code, refused.Header(), refused.Body.String())
+	running = append(running, sh.chat(key, slotModel), sh.chat(key, slotModel))
+	sh.waitStarted(2)
+	sh.finishOK(running...)
+	sh.waitFree()
+
+	// The long-prompt place is free again.
+	again := send(long)
+	sh.waitStarted(1)
+	sh.finishOK(again)
+	sh.waitFree()
+}
+
+func TestModelSlotsQueueWithLongPrompts(t *testing.T) {
+	rule := modelSlotRule{MaxInFlight: 2, LongPromptTokens: 100, LongPromptMaxInFlight: 1}
+	limited := true
+	lookup := func() (modelSlotRule, bool) { return rule, limited }
+	m := &modelSlots{accounts: map[string]int{}}
+	take := func(tokens int64) *slotWaiter {
+		_, bypassed, w := m.tryAcquireOrEnqueue("acct_a", tokens, lookup)
+		if bypassed {
+			t.Fatal("bypassed a limited model")
+		}
+		return w
+	}
+	want := func(step string, inFlight, long, waiting int) {
+		t.Helper()
+		if m.inFlight != inFlight || m.longInFlight != long || len(m.waiters) != waiting {
+			t.Fatalf("%s: inFlight=%d long=%d waiting=%d, want %d %d %d", step, m.inFlight, m.longInFlight, len(m.waiters), inFlight, long, waiting)
+		}
+	}
+	long1 := take(100)
+	long2 := take(5000)
+	want("second long prompt waits", 1, 1, 1)
+	short1 := take(99)
+	want("short prompt passes it", 2, 1, 1)
+	short2 := take(1)
+	want("full", 2, 1, 2)
+	if !long1.granted || long2.granted || !short1.granted || short2.granted {
+		t.Fatal("wrong grants")
+	}
+	m.release(short1, lookup)
+	want("a short place frees: only the short waiter fits", 2, 1, 1)
+	if long2.granted || !short2.granted {
+		t.Fatal("long prompt took a second long place")
+	}
+	m.release(long1, lookup)
+	want("the long place frees", 2, 1, 0)
+	if !long2.granted {
+		t.Fatal("waiting long prompt not served")
+	}
+
+	// A live raise of the long limit wakes a waiting long prompt.
+	m.release(short2, lookup)
+	long3 := take(100)
+	want("third long prompt waits", 1, 1, 1)
+	rule.LongPromptMaxInFlight = 2
+	m.rebalance(rule, true)
+	want("raised", 2, 2, 0)
+
+	// Requests granted as long are still counted down after the limit is off.
+	rule.LongPromptTokens, rule.LongPromptMaxInFlight = 0, 0
+	m.release(long2, lookup)
+	m.release(long3, lookup)
+	want("drained", 0, 0, 0)
+	for range 2 {
+		if !take(5000).granted {
+			t.Fatal("long prompt limited without a long-prompt limit")
+		}
+	}
+	want("off", 2, 0, 0)
+
+	// An account listed while it waits leaves without a place at the next enqueue.
+	rule.MaxInFlight = 2
+	listed := take(5000)
+	rule.Exempt = map[string]struct{}{"acct_a": {}}
+	rule.MaxInFlight = 4
+	if _, _, w := m.tryAcquireOrEnqueue("acct_b", 1, lookup); !w.granted {
+		t.Fatal("other account refused with a free place")
+	}
+	if !listed.bypassed || listed.granted {
+		t.Fatal("listed waiter took a place")
+	}
+	want("listed", 3, 0, 0)
+}
+
+// A place granted while the request gives up must be handed back.
+func TestModelSlotsLongPlaceReturnedWhenGrantMeetsGiveUp(t *testing.T) {
+	for _, giveUp := range []string{"timeout", "cancel"} {
+		t.Run(giveUp, func(t *testing.T) {
+			sh := longPromptHarness(t)
+			s := sh.s
+			acquire := func(ctx context.Context, account string) (func(), error) {
+				return s.acquireModelSlotForWithPolicy(ctx, slotModel, account, 8, 100, false, false, s.policy())
+			}
+			hold, err := acquire(context.Background(), "acct_a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.modelSlotWait = 500 * time.Millisecond
+			if giveUp == "cancel" {
+				s.modelSlotWait = time.Hour
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan func(), 1)
+			go func() {
+				release, _ := acquire(ctx, "acct_b")
+				done <- release
+			}()
+			slots := s.modelSlots[config.NormalizeModelKey(slotModel)]
+			for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+				slots.mu.Lock()
+				if len(slots.waiters) == 1 {
+					break
+				}
+				slots.mu.Unlock()
+				if time.Now().After(deadline) {
+					t.Fatal("request did not queue")
+				}
+			}
+			// The lock is held: the request gives up and blocks, then is granted.
+			if giveUp == "cancel" {
+				cancel()
+			}
+			time.Sleep(650 * time.Millisecond)
+			slots.popEligibleLocked(modelSlotRule{MaxInFlight: 3, LongPromptTokens: 100, LongPromptMaxInFlight: 2})
+			if slots.longInFlight != 2 {
+				t.Errorf("long in flight=%d want 2", slots.longInFlight)
+			}
+			slots.mu.Unlock()
+			if release := slotRecv(t, done, "waiter"); release != nil {
+				release()
+			}
+			hold()
+			slots.mu.Lock()
+			defer slots.mu.Unlock()
+			if slots.inFlight != 0 || slots.longInFlight != 0 || len(slots.waiters) != 0 || len(slots.accounts) != 0 {
+				t.Fatalf("leaked: inFlight=%d long=%d waiters=%d accounts=%v", slots.inFlight, slots.longInFlight, len(slots.waiters), slots.accounts)
+			}
+		})
+	}
+}
+
+func TestModelSlotsLongPromptEHBPUsesEncryptedSize(t *testing.T) {
+	sh := longPromptHarness(t)
+	s := sh.s
+	entry := s.cfg.Limits.ModelSharedConcurrency[slotModel]
+	entry.LongPromptTokens = 300
+	sh.cfg.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{slotModel: entry}
+	s = New(sh.cfg, sh.store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusBadRequest, nil, `{}`), nil
+	})}))
+	s.modelSlotWait = 20 * time.Millisecond
+	hold, err := s.acquireModelSlotForWithPolicy(context.Background(), slotModel, "acct_a", 8, 300, false, false, s.policy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	refused := func(size int) bool {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		deadlines := newRequestDeadlines(context.Background())
+		s.handleEHBPCoordinatorRequest(rec, req, deadlines.Context(), deadlines, s.policy(), authResult{}, usageSubject{AccountID: "acct_b"},
+			1_000_000, 8, slotModel, "", "chat_completions", false, make([]byte, size), &gatewayPhaseTiming{}, &demandTelemetryState{})
+		return rec.Code == http.StatusTooManyRequests && strings.Contains(rec.Body.String(), "no_provider_available")
+	}
+	if !refused(1200) {
+		t.Fatal("long encrypted prompt not limited")
+	}
+	if refused(400) {
+		t.Fatal("short encrypted prompt refused with free places")
+	}
+}
+
+func TestModelSlotsLongPromptLimitCoversUnfundedOnly(t *testing.T) {
+	sh := longPromptHarness(t)
+	s, ctx := sh.s, context.Background()
+	s.noteAccountFunding("acct_funded", true)
+	take := func(account string, walletSession bool) error {
+		release, err := s.acquireModelSlotForWithPolicy(ctx, slotModel, account, 8, 100, false, walletSession, s.policy())
+		if err == nil {
+			t.Cleanup(release)
+		}
+		return err
+	}
+	if err := take("acct_a", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := take("acct_b", false); !errors.Is(err, errModelAtCapacity) {
+		t.Fatalf("second unfunded long prompt err=%v", err)
+	}
+	for _, walletSession := range []bool{false, true} {
+		if err := take("acct_funded", walletSession); err != nil {
+			t.Fatalf("funded long prompt, wallet session %t: %v", walletSession, err)
+		}
+	}
+	if err := take("acct_listed", false); err != nil {
+		t.Fatalf("listed account: %v", err)
+	}
 }
 
 func TestModelSlotsUnlimitedWithoutConfig(t *testing.T) {

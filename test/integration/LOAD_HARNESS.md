@@ -177,3 +177,18 @@ is out of scope for this test-only harness.
    histograms.
 5. **No gauge for the route-snapshot journal materializer backlog.** Only the
    settlement-attempt-output journal exports pending rows and oldest age.
+
+## Settled-evidence retention under live writes
+
+`coordinator/internal/billing/evidence_retention_load_test.go` has the same
+build tag. It seeds a database of settled requests, runs one retention run
+beside live money writes, the audit outbox drain, the earnings refresher, and
+the WAL checkpointer, and prints write latency, missed deadlines, recomputed
+earnings hours, and the largest WAL. It fails only if a payable sum changes.
+`-rl.budget=0` measures the same load without retention.
+
+```bash
+cd coordinator
+go test -tags loadharness -run TestEvidenceRetentionUnderLiveLoad -count=1 -timeout 30m -v \
+  ./internal/billing -rl.requests=60000 -rl.budget=2m
+```

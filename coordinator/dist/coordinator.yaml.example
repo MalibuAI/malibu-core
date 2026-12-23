@@ -327,8 +327,8 @@ billing:
   #   enabled: true
   #   max_requests_per_run: 20000   # requests per archive
   #   max_scan_rows_per_run: 5000000
-  #   run_budget_minutes: 30        # wall-clock budget per run, [1, 240]
-  #   batch_size: 50
+  #   run_budget_minutes: 240       # wall-clock budget per run, [1, 240]
+  #   batch_size: 50                # most requests per delete transaction
   #   batch_pause_ms: 200
 
 tier2:

@@ -87,7 +87,7 @@ func snapshotLedgerReaders(t *testing.T, f *retentionFixture, providerID string)
 }
 
 func ledgerRollupTestOptions(dir string) LedgerRollupOptions {
-	return LedgerRollupOptions{Enabled: true, MinSettlementCycles: 5, CadenceDays: 7, ArchiveDir: dir, BatchSize: 2, MaxRequestsPerArchive: 100}
+	return LedgerRollupOptions{Enabled: true, MinSettlementCycles: 5, CadenceDays: 7, ArchiveDir: dir, BatchSize: 2, MaxWriteHold: time.Minute, MaxRequestsPerArchive: 100}
 }
 
 // payAll claims every ready payout, as after confirmed transfers.

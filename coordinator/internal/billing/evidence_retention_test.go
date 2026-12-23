@@ -162,6 +162,7 @@ func retentionTestOptions(dir string, verifier EvidenceArchiveOffhostVerifier) E
 		CadenceDays:               7,
 		ReconcileHorizon:          8 * 24 * time.Hour,
 		BatchSize:                 1,
+		MaxWriteHold:              time.Minute, // batch counts depend on BatchSize only
 		MaxRequestsPerArchive:     100,
 		MaxScanRowsPerRun:         10000,
 		IncrementalVacuumPages:    16,
@@ -1249,7 +1250,7 @@ func TestEvidenceRetentionRunDrainsBacklogAcrossArchives(t *testing.T) {
 
 	def := config.Default()
 	d := EvidenceRetentionOptionsFromConfig(def.Billing.Retention, def.Settlement)
-	if !d.Enabled || d.BatchSize != 50 || d.BatchPause != 200*time.Millisecond || d.MaxRequestsPerArchive != 20000 || d.RunBudget != 30*time.Minute || d.MaxScanRowsPerRun != 5000000 || d.VerdictCloseGrace != 48*time.Hour {
+	if !d.Enabled || d.BatchSize != 50 || d.BatchPause != 200*time.Millisecond || d.MaxRequestsPerArchive != 20000 || d.RunBudget != 4*time.Hour || d.MaxScanRowsPerRun != 5000000 || d.VerdictCloseGrace != 48*time.Hour {
 		t.Fatalf("default bounds=%+v", d)
 	}
 	if d.ArchiveDir != "" || d.OffhostVerifier != nil {
@@ -1497,7 +1498,7 @@ func TestEvidenceRetentionRunBudgetSpentBeforeDeletion(t *testing.T) {
 	f.settle(t)
 	clock := f.store.now()
 	f.store.now = func() time.Time { return clock }
-	verifier := &recordingVerifier{hook: func() { clock = clock.Add(time.Hour) }}
+	verifier := &recordingVerifier{hook: func() { clock = clock.Add(evidenceRetentionDefaultRunBudget) }}
 	opts := retentionTestOptions(t.TempDir(), verifier.verify)
 	report, err := f.store.RunEvidenceRetention(ctx, opts)
 	if err != nil || report.Status != EvidenceRetentionStatusBudgetSpent || report.DeletedRequests != 0 || f.hotRows(t, "b") != 3 {

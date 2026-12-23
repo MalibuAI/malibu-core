@@ -70,11 +70,11 @@ one of these is true:
 | `archive_min_free_percent` | `10` | Same, as a percentage of the archive filesystem. `0` disables this bound. |
 | `verdict_close_grace_hours` | `48` | Grace after verdict close before evidence may leave (SPEC-022 R-15.2), in `[24, 720]` and above `settlement.startup_reconcile_window_hours`. |
 | `min_settlement_cycles` | `2` | Still loads and is validated (floor 2); no longer gates evidence retention since SPEC-022 v0.4.5. |
-| `batch_size` | `50` | Requests deleted per short `BEGIN IMMEDIATE` transaction. |
-| `batch_pause_ms` | `200` | Pause between delete batches and between vacuum steps. |
+| `batch_size` | `50` | Most requests deleted per `BEGIN IMMEDIATE` transaction. The job takes fewer when they would hold the writer for longer than about 50 ms. |
+| `batch_pause_ms` | `200` | Pause after a delete batch or vacuum step that a live write had to wait for. After any other one the pause is twice its duration, at most this value. |
 | `max_requests_per_run` | `20000` | Requests per archive (the key keeps its old name so existing configs load). A run drains: it writes, verifies, and deletes archive after archive along a scan lap (below) until the lap completes, `max_scan_rows_per_run` is reached, or `run_budget_minutes` is spent. Memory does not grow with it: requests are streamed into the archive one at a time, and deletion re-reads the archive one batch at a time (at most `batch_size` requests; a batch is also flushed once it reaches 16 MiB of archived payload, so it can exceed 16 MiB by at most one request). |
 | `max_scan_rows_per_run` | `5000000` | Ledger credits scanned per run, a backstop: the run budget is normally the limit. Laps start at the archived low watermark, so a run does not re-walk archived credits; a lap that hits this bound continues in the next run. |
-| `run_budget_minutes` | `30` | Wall-clock budget of one run, in `[1, 240]`. Checked between scan chunks, between archives, and between delete batches; an archive cut short stays pending and the next run resumes it, skipping the requests it already deleted. |
+| `run_budget_minutes` | `240` | Wall-clock budget of one run, in `[1, 240]`. Deletion runs at a low duty cycle, so a short budget can leave a backlog. Retention and the ledger rollup that follows each have this budget; incremental vacuum adds at most 5 minutes per database file. Checked between scan chunks, between archives, and between delete batches; an archive cut short stays pending and the next run resumes it, skipping the requests it already deleted. |
 | `incremental_vacuum_pages` | `2048` | Pages released per `PRAGMA incremental_vacuum` step. |
 | `incremental_vacuum_max_steps` | `256` | Steps per run, per database file. |
 | `offhost_verify_command` | empty | Optional. Absolute argv. The job appends `<archive_path> <sha256_hex>`. Exit 0 means that checksum is confirmed at an off-host destination. When set, it is an extra check before deletion; when empty, nothing is skipped. |
@@ -148,10 +148,16 @@ got="$(ssh <backup-host> sha256sum "<backup-dir>/$(basename "$archive")" | cut -
    with the archived-credit branch and records billing compatibility floor 4
    (section 6: from here on, roll forward only).
 3. Each nightly run drains for up to `run_budget_minutes`: archives of at
-   most `max_requests_per_run` requests, deleted `batch_size` requests per
-   short transaction with `batch_pause_ms` between batches. A backlog larger
-   than one budget drains over several nights; it never holds the writer
-   for long. The run's log line reports:
+   most `max_requests_per_run` requests, deleted at most `batch_size`
+   requests per transaction. Transactions are sized to hold the writer for
+   about 50 ms, with a pause after each, and no new one starts while the
+   WAL file is above 128 MiB (for at most a minute at a time, so a pinned
+   WAL slows the run but does not stop it; above 512 MiB no transaction
+   starts). A backlog larger than one
+   budget drains over several nights. The run's log line reports:
+   - `longest_write_hold_ms`, `contended_batches` (delete transactions that
+     a live write waited for, out of `delete_batches`; writers that wait inside
+     SQLite on another handle are not counted), and `wal_wait_ms`;
    - `stop_reason`: `drained`, `lap_complete`, `run_budget`, `scan_bound`,
      or `refused` (`status` names the refusal; `archives` and
      `deleted_requests` still count what the run deleted before it);
@@ -218,7 +224,7 @@ lap cursor and writes nothing.
    It holds the live-ops lock and calls the run route on Pearl's loopback
    admin listener. The operator key is read on Pearl from the running
    coordinator and never printed. It refuses in the ten minutes before the
-   03:00 UTC nightly run, and when the route answers `retention_busy`: the
+   03:00 UTC nightly run (which waits for a run still in progress), and when the route answers `retention_busy`: the
    nightly retention or ledger rollup is running. It waits for this run's
    report, then prints `status`, `deleted_requests`, `backlog_drained`,
    `last_lap_overdue_requests` and `stop_reason`, and records them for the
@@ -376,6 +382,10 @@ restore into a scratch copy of the database, never into the live one.
   (`billing: database requires a newer coordinator billing contract`). The
   guard exists because an older payable view has no tombstone branch: it
   would drop archived credits and void their payouts.
+- An older release that opens the database again rebuilds the provider
+  earnings cache in the background, as after any change of its triggers. The
+  figures stay exact meanwhile, because an hour without a cached figure is read
+  from the payable view.
 - The updater needs no extra step. It already rejects a downgrade `--apply`.
   A rollback of the deploying transaction restores the pre-apply database
   snapshot, which is still at contract 3, together with the previous release.

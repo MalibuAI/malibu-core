@@ -1,11 +1,25 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.25
+Version: v0.4.26
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.26 (2026-12-23)
+
+Retention paces itself against live writes. R-15.5: a delete transaction has
+a target duration, takes at most `batch_size` requests, pauses longer after a
+transaction that a live write waited for, and starts no new transaction while
+the write-ahead log is above the checkpointer's truncate size, within a
+bound. The default `run_budget_minutes` rises from 30 to 240, and the
+incremental vacuum after a run gets a time limit. A nightly run waits for a
+run in progress instead of being skipped. R-15.6: the
+delete transaction writes a credit's tombstone before it deletes the
+evidence, and archival marks a provider earnings rollup hour for recompute
+only where it can change the payable view. Selection, archive contents,
+verification, eligibility, and every payable sum are unchanged.
 
 ### v0.4.25 (2026-12-23)
 
@@ -2493,10 +2507,19 @@ filesystem. It re-reads free space as the archive grows and stops the export,
 removing the partial archive and deleting nothing, if the floor is reached. Each run reports the archive's byte size and the filesystem's
 free and total bytes. Retention uses one short `BEGIN IMMEDIATE` transaction
 per batch of requests and pauses between batches, so the hot-path writer is
-never starved. A run drains: it writes, verifies, and deletes one archive
+never starved. (v0.4.26) A batch holds at most `batch_size` requests and
+commits early once it has held the writer for its target duration (50 ms);
+one request is never split. After a batch that a live write waited for, the
+pause is `batch_pause_ms`; after any other, at most that. While the
+write-ahead log is above the size at which the checkpointer truncates it,
+retention starts no new batch, for at most one minute at a time; above four
+times that size it starts none at all. It never waits past its budget. The
+ledger rollup (R-15.11) and incremental vacuum pace their writes the same way;
+the vacuum runs after the budget and has its own limit of 5 minutes per
+database file. The nightly run waits for a run in progress. A run drains: it writes, verifies, and deletes one archive
 after another along a scan lap until the lap completes, the ledger rows
 scanned per run reach their configured bound, a refusal stops it, or its
-wall-clock budget (`run_budget_minutes`, default 30) is spent. Each archive
+wall-clock budget (`run_budget_minutes`, default 240) is spent. Each archive
 holds at most `max_requests_per_run` requests. The budget is checked
 between scan chunks, between archives, and between delete batches. An
 archive whose deletion the budget cut short stays pending; the next run
@@ -2574,8 +2597,13 @@ Readers MUST degrade gracefully on archived requests:
   totals, payout revalidation, and admin totals do not change. Its archived
   evidence is immutable, so, as before archival, its payability does not
   depend on the `settled` stamp. The tombstone table is an input of the
-  provider earnings rollup: its inserts, like the evidence deletions, mark
-  the affected rollup hours for recompute.
+  provider earnings rollup. (v0.4.26) The delete transaction inserts the
+  tombstone before it deletes the evidence, so the credit is payable
+  throughout. A tombstone insert marks the credit's rollup hour for recompute
+  only when the credit was not already payable by its policy mode or its own
+  evidence, and a write to an evidence row of a tombstoned credit marks it
+  only when a held compute-integrity hold covers the credit and the row is a
+  route snapshot, because R-16.2a reads the served model from it.
 - (v0.4.6) Weekly settlement selects a tombstoned, unsettled credit through
   its tombstone, under the same predicate the payable view applies, so a
   credit archived before it settled settles into the same payout with the
@@ -3201,7 +3229,7 @@ through it; the network funds it.
 - **AC-022-73 (v0.4.0):** After retention, these do not change for archived
   requests:
   - payable totals, and provider earnings served from the earnings rollup
-    once the refresher recomputes the hours retention marked;
+    once the refresher recomputes any hour that was marked;
   - payout revalidation;
   - billing-mirror `spec022_verified`;
   - reward verified-receipt counts;
@@ -3216,8 +3244,8 @@ through it; the network funds it.
 - **AC-022-75 (v0.4.3, v0.4.8):** Retention is enabled by default with the default
   archive directory next to the database. A run drains the eligible backlog
   along a scan lap that starts at the archived low watermark, in archives of
-  at most `max_requests_per_run` requests deleted `batch_size` requests per
-  transaction. It stops when the lap completes or its `run_budget_minutes`
+  at most `max_requests_per_run` requests deleted at most `batch_size`
+  requests per transaction. It stops when the lap completes or its `run_budget_minutes`
   budget is spent, and reports whether the last completed lap drained the
   backlog. (v0.4.8) The backlog counts as drained when that lap selected no
   overdue request, so a lap that only finds requests that became eligible

@@ -8013,7 +8013,7 @@ var gatewayEmittedErrorCodes = []string{
 	"replication_already_fenced", "replication_peer_not_primary", "replication_superseded", "replication_unfence_failed",
 	"replication_fence_persist_failed", "replication_peer_not_standby", "replication_peer_unclear",
 	"replication_requests_in_flight", "replication_journal_not_empty", "replication_generation_mismatch",
-	"demote_reset_failed",
+	"demote_reset_failed", "replication_forward_failed",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

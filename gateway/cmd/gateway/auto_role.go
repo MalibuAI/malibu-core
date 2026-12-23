@@ -11,7 +11,9 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -148,6 +150,10 @@ type peerView struct {
 	SameData bool
 	// Newer: SameData, and the peer's generation is higher.
 	Newer bool
+	// Open: the peer takes buyers' requests.
+	Open bool
+	// Forwards: the peer, a standby, will take forwarded requests.
+	Forwards bool
 }
 
 // serving reports a peer that takes buyers' writes.
@@ -162,8 +168,10 @@ func (v peerView) supersedes() bool {
 
 // peerChecker asks the peer over the replication channel.
 type peerChecker struct {
-	client *http.Client
-	url    string
+	client     *http.Client
+	url        string
+	forward    *http.Transport
+	forwardURL *url.URL
 }
 
 func newPeerChecker(o replicationOptions) (*peerChecker, error) {
@@ -171,7 +179,11 @@ func newPeerChecker(o replicationOptions) (*peerChecker, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &peerChecker{client: id.Client(peerCheckTimeout), url: o.PeerURL}, nil
+	base, err := url.Parse(strings.TrimRight(o.PeerURL, "/") + replica.ForwardPrefix)
+	if err != nil {
+		return nil, err
+	}
+	return &peerChecker{client: id.Client(peerCheckTimeout), url: o.PeerURL, forward: id.ForwardTransport(), forwardURL: base}, nil
 }
 
 // look compares the peer with local, the main database's identity (known is
@@ -187,7 +199,7 @@ func (p *peerChecker) look(ctx context.Context, local replica.Identity, known bo
 		// a handoff the handover record decides, not this answer.
 		return peerView{}, nil //nolint:nilerr // see above
 	}
-	v := peerView{Reachable: true, Role: m.Role, Fenced: m.Fenced}
+	v := peerView{Reachable: true, Role: m.Role, Fenced: m.Fenced, Open: m.Serving, Forwards: m.Forwards}
 	if v.Role == "" {
 		v.Role = replica.PeerRolePrimary
 	}
@@ -627,7 +639,7 @@ func startStandbyPeerServer(o replicationOptions, dbs map[string]string, promoti
 		if promoting() {
 			return replica.PeerStatus{Role: replica.PeerRolePromoting}
 		}
-		return replica.PeerStatus{Role: replica.PeerRoleStandby}
+		return replica.PeerStatus{Role: replica.PeerRoleStandby, Forwards: true}
 	})
 }
 
@@ -642,7 +654,8 @@ func startStatusOnlyPeerServer(o replicationOptions, dbs map[string]string, stat
 	if err != nil {
 		return nil, fmt.Errorf("peer listener %s: %w", o.PeerListen, err)
 	}
-	srv := newControlServer(replica.Handler(nil, replica.HandlerOptions{Configured: sortedMapKeys(dbs), StatusFunc: status}))
+	srv := newControlServer(replica.Handler(nil, replica.HandlerOptions{Configured: sortedMapKeys(dbs), StatusFunc: status, Forward: http.HandlerFunc(router.RefuseForward)}))
+	srv.MaxHeaderBytes = forwardHeaderBytes // a refusal must not become a 431
 	srv.ErrorLog = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)
 	go func() {
 		if err := srv.Serve(tls.NewListener(ln, id.ServerTLS())); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -687,4 +700,16 @@ func autoFenceHooks(h *router.ReplicationFenceHooks, peer *peerChecker, mainPath
 		return nil
 	}
 	h.CheckDemote = func(ctx context.Context) error { return peer.supersededBy(ctx, local()) }
+	h.Peer = &router.SwitchPeer{
+		ForwardURL: peer.forwardURL,
+		Transport:  peer.forward,
+		Ready: func(ctx context.Context) bool {
+			v, err := peer.look(ctx, local(), true)
+			return err == nil && v.Role == replica.PeerRoleStandby && v.Forwards
+		},
+		Serving: func(ctx context.Context) bool {
+			v, err := peer.look(ctx, local(), true)
+			return err == nil && v.supersedes() && v.serving() && v.Open
+		},
+	}
 }

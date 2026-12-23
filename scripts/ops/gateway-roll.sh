@@ -987,7 +987,7 @@ PY
   local body
   body="$(cat "$body_file")"
   local code
-  code="$(curl_with_auth replication primary POST "$target_url/admin/replication/demote-reset" "$body" "$resp_file" 60)" || die "could not send the request"
+  code="$(curl_with_auth replication primary POST "$target_url/admin/replication/demote-reset" "$body" "$resp_file" 150)" || die "could not send the request"
   if [[ "$code" != "200" ]]; then
     die "POST $target_url/admin/replication/demote-reset returned HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)"
   fi
@@ -1299,7 +1299,9 @@ PY
 #   promoting  a promotion is running
 #   partial    a promotion stopped half way; it can only be finished
 #   promoted   promoted, about to start as the primary
-#   primary, fenced, demoting
+#   primary, fenced
+#   resetting     a demote-reset runs, or is done and the restart is due
+#   demoting      a demote-reset failed; it can be sent again
 #   held       refuses to serve until an operator decides
 #   none       no usable answer
 # The answer is kept in $tmp_root/switch-status-TARGET.json.
@@ -1335,7 +1337,9 @@ if isinstance(d, dict) and d.get("ok") is True:
             word = "standby"
     elif role == "primary":
         if d.get("demoting") is not False or d.get("demoted") is not False:
-            word = "demoting"
+            # A gateway without demote_running does not say which it is.
+            running = d.get("demote_running", True) is not False or d.get("demoted") is not False
+            word = "resetting" if running else "demoting"
         else:
             word = "fenced" if d.get("fenced") is not False else "primary"
     elif role == "held":
@@ -1494,16 +1498,43 @@ PY
   printf '[gateway-roll] WARNING: the public origin did not reach the new primary within 30s; closing the old listener anyway\n' >&2
 }
 
+# switch_hold_counters prints what the old primary says about held requests.
+switch_hold_counters() {
+  [[ "$(switch_status primary "$primary_instance_url")" != "none" ]] || return 0
+  python3 -B - "$tmp_root/switch-status-primary.json" <<'PY' || true
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    hold = json.load(f).get("hold")
+if isinstance(hold, dict):
+    names = ("held", "held_bytes", "held_total", "refused", "forwards", "forwarded_total")
+    print("[gateway-roll] requests held by the old primary: " + " ".join(f"{n}={int(hold.get(n) or 0)}" for n in names))
+PY
+}
+
 # switch_demote PREV_GENS resets the old primary; a lost answer or a refusal
 # that can pass is tried again.
 switch_demote() {
-  local attempt state
+  local attempt state seen until
+  switch_hold_counters
   for attempt in 1 2 3 4 5; do
     if ( do_demote_primary "$primary_instance_url" "$1" ); then
       return 0
     fi
     sleep 2
-    state="$(switch_status primary "$primary_instance_url")"
+    # A reset that still runs is no failed attempt. It waits for the forwarded
+    # requests, and the gateway restarts after it.
+    seen=false
+    until=$((SECONDS + 150))
+    while :; do
+      state="$(switch_status primary "$primary_instance_url")"
+      if [[ "$state" == "resetting" ]]; then
+        seen=true
+      elif [[ "$state" != "none" || "$seen" == "false" ]]; then
+        break
+      fi
+      (( SECONDS < until )) || break
+      sleep 1
+    done
     if [[ "$state" == "standby" ]]; then
       printf '[gateway-roll] the old primary already follows\n'
       return 0
@@ -1519,6 +1550,7 @@ switch_cleanup() {
   case "$switch_phase" in
     fenced)
       printf '[gateway-roll] the standby was not promoted; unfencing the primary\n' >&2
+      switch_hold_counters >&2
       local attempt
       for attempt in 1 2 3; do
         if ( do_unfence ); then

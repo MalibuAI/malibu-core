@@ -262,6 +262,7 @@ func main() {
 		peerServerClosed   bool
 		sourcesClosed      bool
 		activePeerServer   *peerServer
+		peerGrace          = peerCloseGrace
 		activeSellerStop   func()
 		activeRouter       *router.Server
 	)
@@ -410,10 +411,10 @@ func main() {
 			lifecycleMu.Unlock()
 			return nil
 		}
-		ps := activePeerServer
+		ps, grace := activePeerServer, peerGrace
 		lifecycleMu.Unlock()
 		if ps != nil {
-			if err := ps.Close(); err != nil {
+			if err := ps.closeWithin(grace); err != nil {
 				return err
 			}
 		}
@@ -678,6 +679,8 @@ func main() {
 	if cfg.RuntimePolicy.Enabled {
 		go gatewayRouter.RunRuntimePolicyPoller(bgCtx)
 	}
+	buyerHandler := withWriteStallDeadline(gatewayRouter.Handler(), writeStall)
+	var serving atomic.Bool // set once buyers are served
 	if repl.Role == rolePrimary {
 		statusFn := func() replica.PeerStatus {
 			unsealed, quarantined, malformed, tornTails, err := gatewayRouter.JournalStatus()
@@ -695,9 +698,14 @@ func main() {
 				InFlight:       gatewayRouter.InFlightBuyerRequests() + gatewayRouter.BackgroundWritersInFlight(),
 				JournalPending: pending,
 				Generations:    gens,
+				Serving:        repl.Auto && serving.Load() && !gatewayRouter.NotReady() && !gatewayRouter.ReplicationFenced(),
 			}
 		}
-		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, sortedMapKeys(replDBs)...)
+		var forward http.Handler
+		if repl.Auto {
+			forward = gatewayRouter.PeerForwardHandler(buyerHandler, serving.Load)
+		}
+		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, forward, sortedMapKeys(replDBs)...)
 		if err != nil {
 			slog.Error("replication primary: start peer listener failed", "error", err)
 			exitCode = 1
@@ -720,7 +728,8 @@ func main() {
 			return
 		}
 	}
-	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
+	serving.Store(true)
+	httpServer := newHTTPServer(opts.listenAddress(cfg), buyerHandler)
 	var listenFailed atomic.Bool
 	go func() {
 		slog.Info("gateway listening", "address", opts.listenAddress(cfg), "instance", instance.Label(opts.Instance))
@@ -741,6 +750,7 @@ func main() {
 	// a health gate in front moves traffic away; a second SIGTERM/SIGINT
 	// ends the process at once (default handling is restored above).
 	gatewayRouter.MarkNotReady()
+	gatewayRouter.EndSwitchHold()
 	if !listenFailed.Load() && !gatewayRouter.ReplicationDemotingOrDemoted() {
 		// Nothing to keep serving when the listener never came up or demote-reset
 		// already closed stores and wiped primary databases.
@@ -753,7 +763,17 @@ func main() {
 	gatewayRouter.BeginRoutedSlotDrain()
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), opts.ShutdownDrain)
 	drainHTTPServer(httpServer, opts.ShutdownDrain)
+	if repl.Role == rolePrimary {
+		// Forwarded requests came over the peer listener, which closes after
+		// this, as do the journal and the stores. Same budget.
+		gatewayRouter.DrainBuyerRequests(drainCtx)
+		lifecycleMu.Lock()
+		peerGrace = peerGraceLeft(drainCtx)
+		lifecycleMu.Unlock()
+	}
+	drainCancel()
 	postDrainCtx, postDrainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
 	var postDrainWG sync.WaitGroup
 	postDrainWG.Add(3)

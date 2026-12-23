@@ -445,6 +445,7 @@
         "coordinator/internal/billing/promo_stripe_payg.go",
         "coordinator/internal/billing/promo_credits.go",
         "coordinator/internal/billing/prepaid_ledger_totals.go",
+        "coordinator/internal/billing/allowance_day_totals.go",
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/billing/routed_late_admit_classes.go",

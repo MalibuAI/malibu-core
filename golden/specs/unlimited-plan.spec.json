@@ -21,6 +21,7 @@
     "restored_units": "SUM(restore_credits)/UnlimitedPriceCredits for balance plan_fee_charges"
   },
   "offline_admit_v2_note": "Offline admit v2 (SPEC-005 v0.6.81), modeled: LateAdmitRoutedUnlimitedOfflineHold records a zero-bound offline Unlimited hold only while the plan covers the request (UnlimitedOfflineHoldHoldsNothing), and its close (CloseRoutedUnlimitedOfflineHold, or its ...ExhaustingDailyAllowance / ...ExhaustingFairUse variants) charges nothing and records the usage. AdmitRoutedFreeAccessHold and LateAdmitRoutedFreeAccessOfflineHold count a free request only below the daily limit (FreeAccessWithinDailyLimit: the coordinator refuses a late admit at the limit), and ZeroCloseRoutedFreeAccessHold gives it back. Planted defects: a late admit without the plan check, a free late admit past the limit, an offline Unlimited close that charges. DB trace: TestGoldenDBTrace_UnlimitedPlanOffline. admitUnlimitedCheckTx no longer counts offline holds (already served) as open requests; every live hold still counts.",
+  "allowance_day_totals_note": "Allowance day totals: routed_billing.go and store.go add a trigger-maintained per-(account, day) allowance balance cache (allowance_day_totals) read by allowance admits. Unlimited admission, fair-use units, offline classes and plan fee transitions do not read or write it and are unchanged.",
   "variables": {
     "crypto_paid_units": [0, 1, 2],
     "fee_units": [0, 1, 2],

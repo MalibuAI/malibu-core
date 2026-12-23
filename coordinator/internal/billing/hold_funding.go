@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -41,7 +42,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 // the day's stake allowance when it covers the whole bound; otherwise the
 // prepaid balance when overage is on and the account is prepaid-known; an
 // account with neither is unsupported (SPEC-050-R007, SPEC-052).
-func selectAutoFundingTx(ctx context.Context, q allowanceDB, accountID, day string, bound int64, now time.Time) (string, error) {
+func selectAutoFundingTx(ctx context.Context, q *sql.Conn, accountID, day string, bound int64, now time.Time) (string, error) {
 	// Without a grant the day's spend and holds cannot change the answer
 	// (every case below needs granted > 0), so skip them: most auto admits
 	// are prepaid accounts with no allowance.

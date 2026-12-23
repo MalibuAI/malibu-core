@@ -156,18 +156,20 @@ func allowanceOverage(ctx context.Context, q allowanceDB, accountID string) (boo
 // sums; it never writes, so it is the variant for read paths outside a
 // write transaction.
 func allowanceBalance(ctx context.Context, q allowanceDB, accountID, day string) (granted, spent, held int64, err error) {
-	return allowanceBalanceMode(ctx, q, accountID, day, time.Time{}, false)
+	return allowanceBalanceMode(ctx, q, accountID, day, time.Time{}, nil)
 }
 
-// allowanceBalanceTx is allowanceBalance for callers inside a BEGIN
-// IMMEDIATE transaction: when the account has a grant that day and no totals
-// row exists yet, it seeds one from the sums so every later admit of the day
-// is O(1). It must never be called outside a write transaction.
-func allowanceBalanceTx(ctx context.Context, q allowanceDB, accountID, day string, now time.Time) (granted, spent, held int64, err error) {
-	return allowanceBalanceMode(ctx, q, accountID, day, now, true)
+// allowanceBalanceTx is allowanceBalance for the admit paths, which call it
+// on their BEGIN IMMEDIATE conn: when the account has a grant that day and no
+// totals row exists yet, it seeds one from the sums so every later admit of
+// the day is O(1). The seed is atomic on its own (seedAllowanceDayTotalsTx).
+func allowanceBalanceTx(ctx context.Context, conn *sql.Conn, accountID, day string, now time.Time) (granted, spent, held int64, err error) {
+	return allowanceBalanceMode(ctx, conn, accountID, day, now, conn)
 }
 
-func allowanceBalanceMode(ctx context.Context, q allowanceDB, accountID, day string, now time.Time, seed bool) (granted, spent, held int64, err error) {
+// allowanceBalanceMode answers from the totals row, seeds it on seedConn
+// (nil: never seed), or falls back to the sums.
+func allowanceBalanceMode(ctx context.Context, q allowanceDB, accountID, day string, now time.Time, seedConn *sql.Conn) (granted, spent, held int64, err error) {
 	if err = q.QueryRowContext(ctx, `SELECT COALESCE((SELECT granted_credits FROM allowance_grants WHERE account_id = ? AND day = ?), 0)`, accountID, day).Scan(&granted); err != nil {
 		return 0, 0, 0, fmt.Errorf("allowance: grant: %w", err)
 	}
@@ -181,11 +183,11 @@ func allowanceBalanceMode(ctx context.Context, q allowanceDB, accountID, day str
 	}
 	// Only a day with a grant can hold allowance-funded rows worth caching;
 	// without one the sums below are empty index ranges.
-	if seed && granted > 0 {
+	if seedConn != nil && granted > 0 {
 		if now.IsZero() {
 			now = time.Now()
 		}
-		if err := seedAllowanceDayTotalsTx(ctx, q, accountID, day, now); err != nil {
+		if err := seedAllowanceDayTotalsTx(ctx, seedConn, accountID, day, now); err != nil {
 			return 0, 0, 0, err
 		}
 		spent, held, found, err = allowanceDayTotalsRow(ctx, q, accountID, day)

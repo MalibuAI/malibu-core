@@ -4,6 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -251,7 +256,8 @@ VALUES (?, ?, 'acct', 'm', 'm', ?, ?, 10, 0, 1000000, 1000000, 1000000, ?, ?, 'c
 		t.Fatal(err)
 	}
 	// Any leftover cached row is stale now.
-	if _, err := store.db.ExecContext(ctx, `INSERT OR REPLACE INTO allowance_day_totals (account_id, day, seeded_at_utc) VALUES ('acct', ?, 'stale')`, day); err != nil {
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO allowance_day_totals (account_id, day, seeded_at_utc) VALUES ('acct', ?, 'stale')
+ON CONFLICT(account_id, day) DO UPDATE SET routed_spent_credits = 0, seeded_at_utc = 'stale'`, day); err != nil {
 		t.Fatal(err)
 	}
 
@@ -517,4 +523,108 @@ func TestAllowanceDayTotalsRowMovesAccountAndDay(t *testing.T) {
 	if _, _, held, _ := allowanceBalance(ctx, store.db, "a", d0); held != 0 {
 		t.Fatalf("a/%s held=%d want 0", d0, held)
 	}
+}
+
+// The totals stay exact only if every change to a source table fires its
+// AFTER triggers in the same transaction. Two SQL forms would break that:
+// REPLACE conflict resolution (its implicit delete fires no DELETE trigger
+// while recursive_triggers is off) and a table rebuild (DROP TABLE drops the
+// table's triggers). This scans every non-test coordinator source for either
+// on the five source tables. The one known rebuild,
+// migrateRoutedBillingChargesCacheSchema, reinstalls the triggers in its own
+// transaction (TestAllowanceDayTotalsRoutedChargesRebuildKeepsParity); a new
+// one must do the same and be added here.
+func TestAllowanceDayTotalsSourceTablesHaveNoReplaceOrUnguardedRebuild(t *testing.T) {
+	tables := strings.Join(allowanceDayTotalsSourceTables, "|")
+	replace := regexp.MustCompile(`(?is)\bREPLACE\s+INTO\s+["\x60]?(` + tables + `)\b`)
+	rebuild := regexp.MustCompile(`(?is)(DROP\s+TABLE\s+(IF\s+EXISTS\s+)?["\x60]?(` + tables + `)\b|ALTER\s+TABLE\s+["\x60]?(` + tables + `)["\x60]?\s+RENAME|RENAME\s+TO\s+["\x60]?(` + tables + `)\b)`)
+	allowedRebuild := map[string]bool{filepath.Join("..", "billing", "routed_billing.go"): true}
+	scanned := 0
+	for _, root := range []string{"..", filepath.Join("..", "..", "cmd")} {
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			scanned++
+			for _, m := range replace.FindAllIndex(src, -1) {
+				t.Errorf("%s:%d: REPLACE on an allowance day-totals source table skips its DELETE trigger; use INSERT ... ON CONFLICT DO UPDATE",
+					path, 1+strings.Count(string(src[:m[0]]), "\n"))
+			}
+			if !allowedRebuild[filepath.Clean(path)] {
+				for _, m := range rebuild.FindAllIndex(src, -1) {
+					t.Errorf("%s:%d: rebuild of an allowance day-totals source table drops its triggers; reinstall them in the same transaction (reinstallAllowanceDayTotalsIfPresentTx) and allow-list it here",
+						path, 1+strings.Count(string(src[:m[0]]), "\n"))
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if scanned < 100 {
+		t.Fatalf("scanned only %d files: wrong root?", scanned)
+	}
+}
+
+// No source table declares ON CONFLICT REPLACE in its schema either (a
+// constraint-level REPLACE behaves like REPLACE INTO for every plain INSERT).
+func TestAllowanceDayTotalsSourceTablesHaveNoReplaceConstraint(t *testing.T) {
+	store := openTestBillingStore(t)
+	for _, table := range allowanceDayTotalsSourceTables {
+		var ddl string
+		if err := store.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&ddl); err != nil {
+			t.Fatal(err)
+		}
+		if regexp.MustCompile(`(?i)ON\s+CONFLICT\s+REPLACE`).MatchString(ddl) {
+			t.Fatalf("%s declares ON CONFLICT REPLACE", table)
+		}
+	}
+	var recursive int
+	if err := store.db.QueryRow(`PRAGMA recursive_triggers`).Scan(&recursive); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("recursive_triggers=%d (the totals do not depend on it: no REPLACE reaches a source table)", recursive)
+}
+
+// Seeding on a conn with no transaction open (autocommit) is still exact:
+// the INSERT ... SELECT is its own write transaction and reads the newest
+// state under the write lock.
+func TestAllowanceDayTotalsSeedOutsideTransactionIsExact(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	day := "2026-12-06"
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	seedAllowanceGrant(t, store, "acct", day, 10_000)
+	h, err := store.AdmitRoutedHold(ctx, routedAllowanceAdmission("acct", "r1", day, 120, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 80, SettleReason: "complete", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM allowance_day_totals`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := store.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, spent, held, err := allowanceBalanceTx(ctx, conn, "acct", day, now)
+	// Return the conn before the checks below take one from the pool.
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spent != 80 || held != 0 {
+		t.Fatalf("spent=%d held=%d want 80/0", spent, held)
+	}
+	if n := allowanceDayTotalsRowCount(t, store); n != 1 {
+		t.Fatalf("rows=%d want 1", n)
+	}
+	requireAllowanceDayTotalsParity(t, store, [2]string{"acct", day})
 }

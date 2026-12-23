@@ -119,7 +119,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "144a0715fbf004df971741f6b742374af4e1a293cd2494359b978cc79659a86b",
+      "spec_sha256": "d03abc2aa7f126ed7071742a117abaaaa6af19bf92e756f329ae6c1881922151",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -145,6 +145,7 @@
         "coordinator/internal/billing/promo_stripe_payg.go",
         "coordinator/internal/billing/promo_credits.go",
         "coordinator/internal/billing/prepaid_ledger_totals.go",
+        "coordinator/internal/billing/allowance_day_totals.go",
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/billing/routed_late_admit_classes.go",
@@ -270,7 +271,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "3ab7b0facbee6d087d07ef3fa10a00ce038b9287f51cd9dddaaac46e06988b61",
+      "spec_sha256": "2a63dc0f69fec74386b9ae10c94cba3a72d527ba5d066689241033a63d4028a3",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -295,7 +296,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "6cdb29d1aba700c96c97c9ea16be729a3b06f82259ebb4df3c73dfd19933a0da",
+      "spec_sha256": "17df809f64fd4baeb6e191567b600de690801621bc165a3e38b7b7da5a17adaf",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "1257f3ec863b1f4a6c5602cde463b9c7aa344311cf81ec86b62e2b7d03591760",
       "modeled_files": [

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // Per-(account, UTC day) running totals of the six sums allowanceBalance used
@@ -379,8 +381,15 @@ SELECT local_spent_credits, local_held_credits, routed_spent_credits, routed_hel
 }
 
 // seedAllowanceDayTotalsTx creates the (account, day) row from the hot rows
-// when absent. The caller must hold the write lock (BEGIN IMMEDIATE).
-func seedAllowanceDayTotalsTx(ctx context.Context, q allowanceDB, accountID, day string, now time.Time) error {
+// when absent. Callers run it inside BEGIN IMMEDIATE, but its correctness
+// does not depend on that: it is one INSERT ... SELECT, and SQLite takes the
+// write lock before a write statement reads anything, so the sums and the
+// insert see the same, newest state. In autocommit mode the statement is its
+// own write transaction; inside a deferred transaction whose read snapshot
+// went stale, SQLite refuses the write (SQLITE_BUSY_SNAPSHOT) rather than
+// insert stale sums. It takes a *sql.Conn so a pooled *sql.DB cannot split
+// the seed from the read that follows it.
+func seedAllowanceDayTotalsTx(ctx context.Context, q *sql.Conn, accountID, day string, now time.Time) error {
 	if _, err := q.ExecContext(ctx, allowanceDayTotalsSeedSQL, accountID, day, now.UTC().Format(time.RFC3339Nano)); err != nil {
 		return fmt.Errorf("allowance: seed day totals: %w", err)
 	}
@@ -427,10 +436,10 @@ func (s *Store) VerifyAllowanceDayTotals(ctx context.Context, sinceDay string) (
 		return nil, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+	if err := sqliteutil.BeginDeferred(ctx, conn); err != nil {
 		return nil, err
 	}
-	defer func() { _, _ = conn.ExecContext(context.Background(), `ROLLBACK`) }()
+	defer sqliteutil.Rollback(conn)
 	rows, err := conn.QueryContext(ctx, `
 SELECT account_id, day, `+strings.Join(allowanceDayTotalsColumns, ", ")+`
   FROM allowance_day_totals WHERE day >= ? ORDER BY account_id, day`, sinceDay)

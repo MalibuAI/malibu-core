@@ -41,7 +41,17 @@ func TestMoneyDBSizeAndAllowanceTotalsMetrics(t *testing.T) {
 	if got["coordinator_allowance_day_totals_hits_total"] != want {
 		t.Fatalf("hits = %v want %v", got["coordinator_allowance_day_totals_hits_total"], want)
 	}
-	if len(mfs) != 7 {
-		t.Fatalf("gathered %d metric families, want 7", len(mfs))
+	for _, name := range []string{
+		"coordinator_money_db_size_bytes",
+		"coordinator_money_db_wal_size_bytes",
+		"coordinator_allowance_day_totals_hits_total",
+		"coordinator_allowance_day_totals_seeds_total",
+		"coordinator_allowance_day_totals_fallbacks_total",
+		"coordinator_allowance_day_totals_no_grant_total",
+		"coordinator_allowance_day_totals_pruned_total",
+	} {
+		if _, ok := got[name]; !ok {
+			t.Errorf("metric %s not registered", name)
+		}
 	}
 }

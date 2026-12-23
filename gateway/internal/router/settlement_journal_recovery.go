@@ -38,6 +38,12 @@ const (
 	// which no amount of retrying resolves; the counter exists so a
 	// transient-looking conflict is not quarantined on its first sighting.
 	settlementJournalMaxConflictAttempts = 10
+	// settlementJournalPruneMargin keeps a sealed segment this long past
+	// settlement.journal_retention_hours. A written ambiguous-admit cancel
+	// is what blocks its request id from offline admit after a restart, and
+	// must outlive the longest id-less dedupe window (3600 s) by the same
+	// margin as the in-memory block (routedOfflineAmbiguousTTL).
+	settlementJournalPruneMargin = routedOfflineAmbiguousTTL - time.Hour
 )
 
 // SettlementJournalRecoverySummary reports one recovery pass.
@@ -260,7 +266,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		// Wallet-session recovery is process-wide (database rows, not journal
 		// records) and already runs on this process's own pass.
 		if retention := time.Duration(s.cfg.Settlement.JournalRetentionHours) * time.Hour; retention > 0 {
-			pruned, err := j.Prune(now.Add(-retention))
+			pruned, err := j.Prune(now.Add(-retention - settlementJournalPruneMargin))
 			if err != nil {
 				slog.Warn("gateway peer settlement journal prune failed", "error", err)
 			}
@@ -301,7 +307,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 
 	if retention := time.Duration(s.cfg.Settlement.JournalRetentionHours) * time.Hour; retention > 0 {
 		start = time.Now()
-		pruned, err := j.Prune(now.Add(-retention))
+		pruned, err := j.Prune(now.Add(-retention - settlementJournalPruneMargin))
 		timed(stepJournalPrune, start)
 		if err != nil {
 			slog.Warn("gateway settlement journal prune failed", "error", err)

@@ -58,16 +58,12 @@ package journal
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -352,6 +348,18 @@ type Journal struct {
 	// production; tests substitute a recorder.
 	wrapFile func(fileHandle) fileHandle
 
+	// ix is the in-memory index Scan and Prune answer from (index.go),
+	// guarded by mu. nil only for a journal ScanDir builds without Open,
+	// which reads the segment files on every Scan.
+	ix *index
+	// indexed is set by Open and never changes: an opened journal answers
+	// from ix. Read without mu (ix itself may be swapped by a rebuild).
+	indexed bool
+	// forceRotate makes the next append start a new segment: a failed or
+	// short write left a torn line in the active one, and a record appended
+	// after it would merge with it on disk.
+	forceRotate bool
+
 	metrics metrics
 }
 
@@ -402,12 +410,21 @@ func Open(opts Options) (*Journal, error) {
 		j.now = func() time.Time { return time.Now().UTC() }
 	}
 	j.metrics.init()
-	bytes, err := dirBytes(dir)
+	// The one full read of the journal: every later Scan answers from the
+	// index this builds.
+	ix, files, err := buildIndex(dir)
 	if err != nil {
 		return nil, err
 	}
-	j.totalBytes = bytes
-	j.metrics.setBytes(bytes)
+	j.ix = ix
+	j.indexed = true
+	var total int64
+	for _, f := range files {
+		total += f.size
+	}
+	j.totalBytes = total
+	j.metrics.setBytes(total)
+	j.metrics.setIndexKeys(int64(len(ix.keys)))
 	return j, nil
 }
 
@@ -562,7 +579,7 @@ func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 			j.metrics.incWriteFailures()
 			return ErrClosed
 		}
-		needRotate := j.file != nil && j.segmentBytes+int64(len(line)) > j.segmentMaxBytes
+		needRotate := j.file != nil && (j.forceRotate || j.segmentBytes+int64(len(line)) > j.segmentMaxBytes)
 		if needRotate && j.syncInFlight {
 			j.rotateWaiting++
 			j.syncCond.Wait()
@@ -603,6 +620,16 @@ func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 	j.segmentBytes += int64(n)
 	j.totalBytes += int64(n)
 	j.metrics.setBytes(j.totalBytes)
+	if n > 0 && (err != nil || n != len(line)) {
+		// Part of the line reached the file. Cut it off, so the next record
+		// never merges with it on disk; if that fails, start a new segment.
+		if j.truncateTornLocked(int64(n)) {
+			n = 0
+		} else {
+			j.forceRotate = true
+		}
+	}
+	j.indexWriteLocked(rec, line, n, err)
 	if err != nil {
 		j.mu.Unlock()
 		j.metrics.incWriteFailures()
@@ -622,7 +649,7 @@ func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 }
 
 func (j *Journal) ensureSegmentLocked(need int64) error {
-	if j.file != nil && j.segmentBytes+need <= j.segmentMaxBytes {
+	if j.file != nil && !j.forceRotate && j.segmentBytes+need <= j.segmentMaxBytes {
 		return nil
 	}
 	if j.file != nil {
@@ -654,8 +681,25 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 	}
 	path := filepath.Join(j.dir, name)
 	// O_EXCL: two segments minted inside the same millisecond by the same
-	// pid would otherwise silently share a file.
+	// pid would otherwise silently share a file. A taken name gets a
+	// numbered "-rN" suffix, which scans right after the name it collided
+	// with (segLess); only if every suffix is taken is the existing file
+	// reopened.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, fileMode)
+	for i := 1; err != nil && os.IsExist(err) && i <= segmentNameRetries; i++ {
+		tag := ""
+		base := strings.TrimSuffix(name, segmentSuffix)
+		if j.adopter {
+			tag = AdopterSegmentTag
+			base = strings.TrimSuffix(base, AdopterSegmentTag)
+		}
+		alt := fmt.Sprintf("%s-r%d%s%s", base, i, tag, segmentSuffix)
+		f, err = os.OpenFile(filepath.Join(j.dir, alt), os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, fileMode)
+		if err == nil {
+			name, path = alt, filepath.Join(j.dir, alt)
+		}
+	}
+	reopened := false
 	if err != nil {
 		if !os.IsExist(err) {
 			return fmt.Errorf("settlement journal: create segment %s: %w", path, err)
@@ -664,6 +708,7 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 		if err != nil {
 			return fmt.Errorf("settlement journal: open segment %s: %w", path, err)
 		}
+		reopened = true
 	}
 	// A segment that exists but whose directory entry is not durable is a
 	// segment a crash can lose whole.
@@ -679,7 +724,68 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 	j.file = j.wrapFile(f)
 	j.segmentName = name
 	j.segmentBytes = info.Size()
+	j.forceRotate = false
+	if j.ix != nil {
+		seg := j.ix.segment(name)
+		if reopened {
+			// Appending to a file that already existed (same millisecond,
+			// same pid): whatever it holds, possibly a torn tail our next
+			// line would merge with, only a full read can say.
+			j.ix.dirty = true
+		} else {
+			seg.size = info.Size()
+		}
+	}
 	return nil
+}
+
+// segmentNameRetries bounds the numbered names tried for a segment whose
+// name is taken.
+const segmentNameRetries = 100
+
+// truncateTornLocked cuts the last n bytes, a partial line a failed write
+// left, off the active segment. It reports whether the file is back to its
+// size before the write. Caller holds j.mu.
+func (j *Journal) truncateTornLocked(n int64) bool {
+	t, ok := j.file.(interface{ Truncate(int64) error })
+	if !ok {
+		return false
+	}
+	size := j.segmentBytes - n
+	if size < 0 || t.Truncate(size) != nil {
+		return false
+	}
+	j.segmentBytes = size
+	j.totalBytes -= n
+	j.metrics.setBytes(j.totalBytes)
+	return true
+}
+
+// indexWriteLocked records one appended line in the index. n and werr are
+// the write's result. A short or failed write leaves bytes on disk the index
+// cannot interpret (a torn line a later append may merge with), so it marks
+// the index for a rebuild from disk.
+func (j *Journal) indexWriteLocked(rec Record, line []byte, n int, werr error) {
+	if j.ix == nil {
+		return
+	}
+	seg := j.ix.segment(j.segmentName)
+	off := seg.size
+	seg.size += int64(n)
+	if n == 0 && werr != nil {
+		return // nothing reached the file (or it was cut off again)
+	}
+	if werr != nil || n != len(line) {
+		j.ix.dirty = true
+		return
+	}
+	encoded := line[:len(line)-1]
+	canon, err := canonicalRecord(rec, encoded)
+	if err != nil {
+		j.ix.dirty = true
+		return
+	}
+	j.ix.apply(seg, &canon, encoded, off, true)
 }
 
 // Close drains any in-flight or pending fsync and closes the active segment.
@@ -724,37 +830,6 @@ type SegmentState struct {
 	// Quarantined counts this segment's effects that carry a quarantine.
 	Quarantined int
 	ModTime     time.Time
-
-	// effectKeys are the keys of this segment's effect records; resolves are
-	// its seal and quarantine records (often for effects in an earlier
-	// segment). Prune uses both to carry forward the seal or quarantine of
-	// an effect whose own segment it keeps before it drops this segment.
-	effectKeys []Key
-	resolves   []resolveRecord
-}
-
-// resolveRecord is the part of a seal or quarantine record Prune needs to
-// write it again.
-type resolveRecord struct {
-	key       Key
-	kind      string
-	result    string
-	reason    string
-	attempts  int
-	writtenAt int64
-}
-
-func (r resolveRecord) record() Record {
-	return Record{
-		Kind:            r.kind,
-		AccountID:       r.key.AccountID,
-		RequestID:       r.key.RequestID,
-		Effect:          r.key.Effect,
-		WrittenAtUnixMS: r.writtenAt,
-		Result:          r.result,
-		Reason:          r.reason,
-		Attempts:        r.attempts,
-	}
 }
 
 // ScanResult is the whole-journal view the recovery pass works from.
@@ -787,13 +862,7 @@ const (
 	RoutedHoldRequestIDInfix              = ":hold:"
 )
 
-// Scan reads every segment oldest→newest and reduces it to the unsealed set.
-//
-// Corruption policy: a torn FINAL line in a segment is the normal crash
-// signature (the fsync'd prefix is intact, the tail is not) — warn and skip.
-// A parse failure anywhere ELSE means real corruption; log loudly and skip
-// the line rather than aborting the pass, so one bad byte cannot strand every
-// other recoverable bill.
+// scanReadBufferBytes sizes the reader a full scan reads each segment with.
 const scanReadBufferBytes = 64 << 10
 
 func readJournalLine(br *bufio.Reader, scratch []byte) ([]byte, []byte, bool, error) {
@@ -812,142 +881,152 @@ func readJournalLine(br *bufio.Reader, scratch []byte) ([]byte, []byte, bool, er
 	}
 }
 
+// Scan reduces the journal to its unsealed set. An opened journal answers
+// from its in-memory index after checking it against a directory listing
+// (index.go); a journal ScanDir built reads every segment.
 func (j *Journal) Scan() (ScanResult, error) {
-	names, err := segmentNames(j.dir)
-	if err != nil {
-		return ScanResult{}, err
-	}
-	var result ScanResult
-	sealed := map[Key]bool{}
-	quarantined := map[Key]bool{}
-	effects := map[Key]Record{}
-	seenEffect := map[Key]bool{}
-	ambiguousCancelBase := map[Key]string{}
-	var order []Key
-	segmentKeys := map[string][]Key{}
-	var lineScratch []byte
-
-	for _, name := range names {
-		path := filepath.Join(j.dir, name)
-		f, err := os.Open(path)
+	var (
+		result ScanResult
+		err    error
+	)
+	if !j.indexed {
+		var ix *index
+		var files []segmentFile
+		ix, files, err = buildIndex(j.dir)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue // pruned by a concurrent pass
-			}
-			return ScanResult{}, fmt.Errorf("settlement journal: open segment %s: %w", path, err)
+			return ScanResult{}, err
 		}
-		state := SegmentState{Name: name}
-		if info, statErr := f.Stat(); statErr == nil {
-			state.ModTime = info.ModTime()
+		var refs []payloadRef
+		result, refs = ix.render(files)
+		if err = decodeUnsealed(j.dir, &result, refs); err != nil {
+			return ScanResult{}, err
 		}
-		br := bufio.NewReaderSize(f, scanReadBufferBytes)
-		lineNum := 0
-		for {
-			var line []byte
-			var terminated bool
-			var readErr error
-			line, lineScratch, terminated, readErr = readJournalLine(br, lineScratch)
-			if readErr != nil && readErr != io.EOF {
-				_ = f.Close()
-				return ScanResult{}, fmt.Errorf("settlement journal: read segment %s: %w", path, readErr)
+	} else {
+		// A payload that no longer reads back as indexed means the files
+		// changed under the index: mark it, and the retry rebuilds.
+		for attempt := 0; attempt < 2; attempt++ {
+			var refs []payloadRef
+			result, refs, err = j.scanIndex()
+			if err == nil {
+				err = decodeUnsealed(j.dir, &result, refs)
 			}
-			if !terminated {
-				// A non-empty final line lacking a trailing newline is a torn append (crash signature).
-				if len(line) > 0 {
-					result.TornTails++
-					slog.Warn("gateway settlement journal segment has a torn final line (crash signature); skipping it",
-						"segment", name, "bytes", len(line))
-				}
+			if !errors.Is(err, errIndexPayloadUnreadable) {
 				break
 			}
-			lineNum++
-			if len(line) > 0 && line[len(line)-1] == '\n' {
-				line = line[:len(line)-1]
-			}
-			if len(bytes.TrimSpace(line)) == 0 {
-				if readErr == io.EOF {
-					break
-				}
-				continue
-			}
-			var rec Record
-			if err := json.Unmarshal(line, &rec); err != nil || rec.Version != RecordVersion {
-				result.Malformed++
-				slog.Error("gateway settlement journal record is unreadable; skipping it (money effect may be unrecoverable)",
-					"segment", name, "line", lineNum, "version", rec.Version, "error", err)
-				if readErr == io.EOF {
-					break
-				}
-				continue
-			}
-			key := rec.Key()
-			switch rec.Kind {
-			case KindEffect:
-				result.Effects++
-				state.Effects++
-				if !seenEffect[key] {
-					seenEffect[key] = true
-					order = append(order, key)
-					if rec.Effect == EffectRoutedClose && rec.RoutedSettleReason == RoutedSettleReasonAdmitRetryAmbiguous {
-						if i := strings.LastIndex(rec.RequestID, RoutedHoldRequestIDInfix); i > 0 {
-							ambiguousCancelBase[key] = rec.RequestID[:i]
-						}
-					}
-					if !sealed[key] && !quarantined[key] {
-						effects[key] = rec
-					}
-				}
-				segmentKeys[name] = append(segmentKeys[name], key)
-			case KindSeal:
-				result.Seals++
-				sealed[key] = true
-				delete(effects, key)
-				state.resolves = append(state.resolves, resolveRecord{key: key, kind: KindSeal, result: rec.Result, writtenAt: rec.WrittenAtUnixMS})
-			case KindQuarantine:
-				quarantined[key] = true
-				delete(effects, key)
-				state.resolves = append(state.resolves, resolveRecord{key: key, kind: KindQuarantine, reason: rec.Reason, attempts: rec.Attempts, writtenAt: rec.WrittenAtUnixMS})
-			default:
-				result.Malformed++
-				slog.Error("gateway settlement journal record has an unknown kind; skipping it",
-					"segment", name, "line", lineNum, "kind", rec.Kind)
-			}
-			if readErr == io.EOF {
-				break
-			}
+			j.mu.Lock()
+			j.ix.dirty = true
+			j.mu.Unlock()
 		}
-		_ = f.Close()
-		result.Segments = append(result.Segments, state)
-	}
-
-	for _, key := range order {
-		if key.Effect == EffectRoutedOfflineAdmit {
-			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys, key)
-		}
-		if base, ok := ambiguousCancelBase[key]; ok {
-			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys,
-				Key{AccountID: key.AccountID, RequestID: base, Effect: EffectRoutedOfflineAdmit})
-		}
-		if sealed[key] || quarantined[key] {
-			continue
-		}
-		result.Unsealed = append(result.Unsealed, effects[key])
-	}
-	for i := range result.Segments {
-		result.Segments[i].effectKeys = segmentKeys[result.Segments[i].Name]
-		for _, key := range segmentKeys[result.Segments[i].Name] {
-			if quarantined[key] {
-				result.Segments[i].Quarantined++
-				continue
-			}
-			if !sealed[key] {
-				result.Segments[i].Unsealed++
-			}
+		if err != nil {
+			return ScanResult{}, err
 		}
 	}
-	result.Quarantined = len(quarantined)
 	j.metrics.setOldestSegmentAge(oldestSegmentAgeSeconds(result.Segments, j.activeSegment(), nil, j.clock()))
 	return result, nil
+}
+
+// indexRebuildAttempts is how many times a rebuild reads the directory
+// without the journal lock before it reads it once holding the lock.
+const indexRebuildAttempts = 3
+
+// scanIndex checks the index against the directory and renders it. When
+// they disagree it rebuilds from disk WITHOUT holding j.mu (so appends on
+// the request path never wait for a full read) and swaps the new index in
+// only if the directory still matches it exactly; a journal written
+// throughout falls back to one read under the lock.
+func (j *Journal) scanIndex() (ScanResult, []payloadRef, error) {
+	for attempt := 0; ; attempt++ {
+		j.mu.Lock()
+		files, err := listSegments(j.dir)
+		if err != nil {
+			j.mu.Unlock()
+			return ScanResult{}, nil, err
+		}
+		if !j.ix.dirty && j.ix.matches(files) {
+			result, refs := j.renderLocked(files)
+			j.mu.Unlock()
+			return result, refs, nil
+		}
+		reason := "listing"
+		if j.ix.dirty {
+			reason = "update"
+		}
+		if attempt >= indexRebuildAttempts {
+			// Last resort: read holding the lock, so nothing can change.
+			err := j.rebuildIndexLocked(reason)
+			if err == nil {
+				files, err = listSegments(j.dir)
+			}
+			if err != nil {
+				j.mu.Unlock()
+				return ScanResult{}, nil, err
+			}
+			result, refs := j.renderLocked(files)
+			j.mu.Unlock()
+			return result, refs, nil
+		}
+		j.mu.Unlock()
+
+		start := time.Now()
+		ix, _, err := buildIndex(j.dir)
+		if err != nil {
+			return ScanResult{}, nil, err
+		}
+		j.mu.Lock()
+		j.excludeUnlinkingLocked(ix)
+		files, err = listSegments(j.dir)
+		if err != nil {
+			j.mu.Unlock()
+			return ScanResult{}, nil, err
+		}
+		if ix.matches(files) {
+			// Every byte on disk is what ix read, so no append happened
+			// during the read that ix lacks.
+			j.swapIndexLocked(ix, reason, start)
+			result, refs := j.renderLocked(files)
+			j.mu.Unlock()
+			return result, refs, nil
+		}
+		j.mu.Unlock()
+	}
+}
+
+func (j *Journal) renderLocked(files []segmentFile) (ScanResult, []payloadRef) {
+	j.metrics.setIndexKeys(int64(len(j.ix.keys)))
+	return j.ix.render(files)
+}
+
+// excludeUnlinkingLocked removes from ix the segments Prune already took
+// out of the current index and is unlinking. Caller holds j.mu.
+func (j *Journal) excludeUnlinkingLocked(ix *index) {
+	for name := range j.ix.unlinking {
+		if seg, ok := ix.byName[name]; ok {
+			ix.removeSegment(seg)
+		}
+		ix.unlinking[name] = true
+	}
+}
+
+func (j *Journal) swapIndexLocked(ix *index, reason string, start time.Time) {
+	j.ix = ix
+	j.metrics.incIndexRebuilds()
+	slog.Warn("gateway settlement journal index rebuilt from disk",
+		"dir", j.dir, "reason", reason, "segments", len(ix.segs), "keys", len(ix.keys),
+		"duration_ms", time.Since(start).Milliseconds())
+}
+
+// rebuildIndexLocked replaces the index with a full read of the directory
+// while holding j.mu, so no record can be appended that the new index would
+// miss. Caller holds j.mu.
+func (j *Journal) rebuildIndexLocked(reason string) error {
+	start := time.Now()
+	ix, _, err := buildIndex(j.dir)
+	if err != nil {
+		return err
+	}
+	j.excludeUnlinkingLocked(ix)
+	j.swapIndexLocked(ix, reason, start)
+	return nil
 }
 
 // clock is j.now, or the wall clock for a journal ScanDir built without Open.
@@ -992,101 +1071,167 @@ func oldestSegmentAgeSeconds(segments []SegmentState, active string, skip map[st
 // resolves) is written again to the active segment and fsynced, so pruning
 // never makes a settled effect look unsealed or drops a quarantine marker,
 // and a pinned segment never pins the segments after it.
+//
+// It works from the index: no segment is read. Each segment's eligibility is
+// checked again under the journal lock just before it leaves the index, so a
+// quarantine written during the pass still pins its segment.
 func (j *Journal) Prune(before time.Time) (int, error) {
 	scan, err := j.Scan()
 	if err != nil {
 		return 0, err
 	}
+	if !j.indexed {
+		return 0, nil
+	}
 	active := j.activeSegment()
-
-	keep := make(map[string]bool, len(scan.Segments))
+	// A segment missing from modTimes is never pruned: the segment active
+	// at the scan (it may be written until a rotation) and any created since.
+	modTimes := make(map[string]time.Time, len(scan.Segments))
 	for _, seg := range scan.Segments {
-		if seg.Name == active || seg.Unsealed > 0 || seg.Quarantined > 0 ||
-			seg.ModTime.IsZero() || !seg.ModTime.Before(before) {
-			keep[seg.Name] = true
+		if seg.Name != active {
+			modTimes[seg.Name] = seg.ModTime
 		}
 	}
-	// needed: effects in kept segments. held: (kind, key) resolutions a kept
-	// segment already holds, or that were carried forward below.
-	type held struct {
-		kind string
-		key  Key
-	}
-	needed := map[Key]bool{}
-	have := map[held]bool{}
-	for _, seg := range scan.Segments {
-		if !keep[seg.Name] {
-			continue
-		}
-		for _, k := range seg.effectKeys {
-			needed[k] = true
-		}
-		for _, r := range seg.resolves {
-			have[held{r.kind, r.key}] = true
-		}
-	}
-
 	pruned := 0
 	removed := map[string]bool{}
 	defer func() {
 		j.metrics.setOldestSegmentAge(oldestSegmentAgeSeconds(scan.Segments, active, removed, j.clock()))
 	}()
 	for _, seg := range scan.Segments {
-		if keep[seg.Name] {
+		if seg.Name == active || seg.Unsealed > 0 || seg.Quarantined > 0 ||
+			seg.ModTime.IsZero() || !seg.ModTime.Before(before) {
 			continue
 		}
-		carried := false
-		for _, r := range seg.resolves {
-			h := held{r.kind, r.key}
-			if !needed[r.key] || have[h] {
-				continue
-			}
-			// Not capped: the segment about to be unlinked is larger than
-			// what is carried out of it, so a full journal can still prune.
-			if err := j.appendRecord(r.record(), false, false); err != nil {
-				return pruned, fmt.Errorf("settlement journal: carry %s forward from %s: %w", r.kind, seg.Name, err)
-			}
-			have[h] = true
-			carried = true
+		ok, err := j.pruneSegment(seg.Name, before, modTimes)
+		if ok {
+			pruned++
+			removed[seg.Name] = true
 		}
-		if carried {
-			if err := j.syncActive(); err != nil {
-				return pruned, err
-			}
-		}
-		path := filepath.Join(j.dir, seg.Name)
-		info, err := os.Stat(path)
 		if err != nil {
-			continue
-		}
-		// Written since the scan (it became the active segment for a
-		// moment): it may hold an effect the scan did not see.
-		if !info.ModTime().Before(before) || seg.Name == j.activeSegment() {
-			continue
-		}
-		if err := os.Remove(path); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			// Keep going: a segment that cannot be unlinked must not stop
-			// every later one from being pruned.
-			slog.Warn("gateway settlement journal prune could not remove a segment", "segment", path, "error", err)
-			continue
-		}
-		removed[seg.Name] = true
-		if err := fsyncDir(j.dir); err != nil {
 			return pruned, err
 		}
-		pruned++
-		j.mu.Lock()
-		j.totalBytes -= info.Size()
-		if j.totalBytes < 0 {
-			j.totalBytes = 0
-		}
-		j.metrics.setBytes(j.totalBytes)
-		j.mu.Unlock()
 	}
 	return pruned, nil
+}
+
+// prunableLocked reports whether seg may leave the journal now. modTimes are
+// the modification times of the scan Prune started from; a segment it did
+// not list (created since) is kept. Caller holds j.mu.
+func (j *Journal) prunableLocked(seg *segIndex, before time.Time, modTimes map[string]time.Time) bool {
+	mt, ok := modTimes[seg.name]
+	return ok && seg.name != j.segmentName && seg.unsealed == 0 && seg.quarantined == 0 &&
+		!mt.IsZero() && mt.Before(before)
+}
+
+// pruneSegment carries forward what the named segment resolves for kept
+// effects and then unlinks it. It reports whether the segment was removed.
+func (j *Journal) pruneSegment(name string, before time.Time, modTimes map[string]time.Time) (bool, error) {
+	type held struct {
+		quarantine bool
+		ks         *keyState
+	}
+	path := filepath.Join(j.dir, name)
+	for attempt := 0; ; attempt++ {
+		info, err := os.Stat(path)
+		if err != nil {
+			return false, nil
+		}
+		// Written since the scan: it may hold an effect the scan did not see.
+		if !info.ModTime().Before(before) {
+			return false, nil
+		}
+		j.mu.Lock()
+		seg, ok := j.ix.byName[name]
+		if !ok || j.ix.dirty || seg.size != info.Size() || !j.prunableLocked(seg, before, modTimes) {
+			j.mu.Unlock()
+			return false, nil
+		}
+		// Kept: every other segment still in the journal, including ones this
+		// pass may prune next. Prune runs oldest first and a seal follows its
+		// effect, so this only carries more than needed when a key's records
+		// are out of that order (a duplicate effect record, a clock that went
+		// back); a later segment this pass then keeps never loses the seal
+		// of its effect.
+		keep := func(s *segIndex) bool { return s != seg }
+		var carry []Record
+		seen := map[held]bool{}
+		for _, ks := range seg.resolves {
+			for _, r := range ks.res {
+				h := held{r.quarantine, ks}
+				if r.seg != seg || seen[h] {
+					continue
+				}
+				seen[h] = true
+				if !ks.hasOccurrenceIn(keep) || ks.hasResolutionIn(r.quarantine, keep) {
+					continue
+				}
+				carry = append(carry, r.record(ks.key))
+			}
+		}
+		if len(carry) == 0 {
+			// Out of the index first, so records appended from here on are
+			// reduced without it, exactly as a scan after the unlink would.
+			j.ix.removeSegment(seg)
+			j.ix.unlinking[name] = true
+			j.mu.Unlock()
+			break
+		}
+		j.mu.Unlock()
+		if attempt >= 2 {
+			// Still finding records to carry: the journal is changing under
+			// this segment. Leave it for the next pass.
+			return false, nil
+		}
+		for _, rec := range carry {
+			// Not capped: the segment about to be unlinked is larger than
+			// what is carried out of it, so a full journal can still prune.
+			if err := j.appendRecord(rec, false, false); err != nil {
+				return false, fmt.Errorf("settlement journal: carry %s forward from %s: %w", rec.Kind, name, err)
+			}
+		}
+		if err := j.syncActive(); err != nil {
+			return false, err
+		}
+	}
+
+	// abandon ends an unlink that did not happen here. A segment still on
+	// disk but out of the index makes the next Scan rebuild from disk.
+	abandon := func(stillOnDisk bool) {
+		j.mu.Lock()
+		delete(j.ix.unlinking, name)
+		if stillOnDisk {
+			j.ix.dirty = true
+		}
+		j.mu.Unlock()
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		abandon(!os.IsNotExist(err))
+		return false, nil
+	}
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			abandon(false)
+			return false, nil
+		}
+		// Keep going: a segment that cannot be unlinked must not stop
+		// every later one from being pruned.
+		slog.Warn("gateway settlement journal prune could not remove a segment", "segment", path, "error", err)
+		abandon(true)
+		return false, nil
+	}
+	j.mu.Lock()
+	delete(j.ix.unlinking, name)
+	j.totalBytes -= info.Size()
+	if j.totalBytes < 0 {
+		j.totalBytes = 0
+	}
+	j.metrics.setBytes(j.totalBytes)
+	j.mu.Unlock()
+	if err := fsyncDir(j.dir); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // RecordRecovered counts one re-drive outcome for /metrics.
@@ -1102,66 +1247,6 @@ func (j *Journal) MetricsSnapshot() Snapshot { return j.metrics.snapshot() }
 
 func segmentName(now time.Time, pid int) string {
 	return fmt.Sprintf("%s%d-%d%s", segmentPrefix, now.UTC().UnixMilli(), pid, segmentSuffix)
-}
-
-// segmentNames returns the segment file names sorted oldest→newest by the
-// millisecond stamp in the name (NOT lexicographically, and NOT by mtime:
-// mtime moves when a seal lands in an older segment... which it cannot, but
-// relying on the name keeps the ordering a pure function of the writer).
-func segmentNames(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("settlement journal: read dir %s: %w", dir, err)
-	}
-	type seg struct {
-		name  string
-		stamp int64
-	}
-	segs := make([]seg, 0, len(entries))
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, segmentPrefix) || !strings.HasSuffix(name, segmentSuffix) {
-			continue
-		}
-		trimmed := strings.TrimSuffix(strings.TrimPrefix(name, segmentPrefix), segmentSuffix)
-		stampRaw, _, _ := strings.Cut(trimmed, "-")
-		stamp, err := strconv.ParseInt(stampRaw, 10, 64)
-		if err != nil {
-			slog.Warn("gateway settlement journal segment has an unparseable name; scanning it last", "segment", name)
-			stamp = 1<<62 - 1
-		}
-		segs = append(segs, seg{name: name, stamp: stamp})
-	}
-	sort.Slice(segs, func(a, b int) bool {
-		if segs[a].stamp != segs[b].stamp {
-			return segs[a].stamp < segs[b].stamp
-		}
-		return segs[a].name < segs[b].name
-	})
-	names := make([]string, 0, len(segs))
-	for _, s := range segs {
-		names = append(names, s.name)
-	}
-	return names, nil
-}
-
-func dirBytes(dir string) (int64, error) {
-	names, err := segmentNames(dir)
-	if err != nil {
-		return 0, err
-	}
-	var total int64
-	for _, name := range names {
-		info, err := os.Stat(filepath.Join(dir, name))
-		if err != nil {
-			continue
-		}
-		total += info.Size()
-	}
-	return total, nil
 }
 
 // fsyncDir makes a create/unlink of a segment durable. On platforms where a

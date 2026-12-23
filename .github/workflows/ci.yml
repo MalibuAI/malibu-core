@@ -693,6 +693,7 @@ jobs:
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
             scripts.tests.test_check_env_file \
+            scripts.tests.test_prod_caddy_supervisor \
             scripts.tests.test_gateway_roll
 
   tee-images:

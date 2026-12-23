@@ -6,9 +6,12 @@ import http.server
 import json
 import os
 import re
+import signal
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -29,7 +32,8 @@ def _make_fake_env(compose_path: Path, out_path: Path) -> None:
         elif n in ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY"):
             lines.append(f"{n}={n.lower()}-" + ("k" * 32))
         else:
-            lines.append(f"{n}=dummy-value")
+            value = "https://peer.example.invalid:9444" if n == "MACPROVIDER_GATEWAY_PEER_URL" else "dummy-value"
+            lines.append(f"{n}={value}")
     for n in opt_names:
         lines.append(f"{n}=")
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -960,6 +964,342 @@ fi
             )
             self.assertNotEqual(unf.returncode, 0)
             self.assertIn("fenced+drained", unf.stderr)
+
+
+class _Pair:
+    """Two gateways with the automatic role, a (primary) and b (standby), and
+    the public origin in front of them. The fault hooks change one answer."""
+
+    KEY = "Bearer replication-secret-token-0123456789abcdef"
+    OLD = {"gateway": "abcd1234/5", "seller": "ef001122/3"}
+    NEW = {"gateway": "abcd1234/6", "seller": "ef001122/4"}
+
+    def __init__(self) -> None:
+        self.role = {"a": "primary", "b": "standby"}
+        self.sources = {"a": dict(self.OLD), "b": dict(self.NEW)}
+        self.fenced = {"a": False, "b": False}
+        self.demoted = False
+        self.promoted = self.paused = self.halted = False
+        self.automatic = {"a": True, "b": True}
+        self.events: list[str] = []
+        self.promote_faults: list[str] = []
+        self.demote_faults: list[str] = []
+        self.fence_fault = ""
+        self.unreachable = False
+        self.accepted: set[str] = set()
+        self.reads = 0
+
+    def status(self, which: str) -> dict:
+        auto = {"automatic_role": True} if self.automatic[which] else {}
+        if self.role[which] == "held":
+            return {"ok": True, "role": "held", "reason": "superseded", "sources": self.sources[which], **auto}
+        if self.role[which] == "primary":
+            return {"ok": True, "role": "primary", "fenced": self.fenced[which], "drained": self.fenced[which],
+                    "draining": False, "demoting": False, "demoted": False, "journal_pending": 0,
+                    "journal_quarantined": 0, "journal_malformed": 0, "journal_torn_tails": 0,
+                    "sources": self.sources[which], **auto}
+        return {"ok": True, "role": "standby", "manifest_parity": True, "serving_parity": True, "certs_parity": True,
+                "promoted": self.promoted, "follower_paused": self.paused, "follower_halted": self.halted,
+                "databases": {n: {"verified": True, "stopped": False, "verified_at": self.verified_at()} for n in self.OLD}, **auto}
+
+    def verified_at(self) -> str:
+        # A pass follows the preparation.
+        if "prepare_a" in self.events:
+            self.reads += 1
+        return f"pass-{min(self.reads // 6, 1)}"
+
+    def finish_promotion(self) -> None:
+        self.role["b"], self.promoted = "primary", True
+
+    def post(self, which: str, path: str, body: dict) -> tuple[int, dict] | None:
+        """Returns the answer, or None for a dropped connection."""
+        op = path.removeprefix("/admin/replication/")
+        if op == "fence" and body.get("prepare_only"):
+            self.events.append(f"prepare_{which}")
+            if self.fence_fault == "no_standby":
+                return 409, {"error": {"code": "replication_peer_not_standby"}}
+            if self.fence_fault == "prepare":
+                return 409, {"error": {"code": "replication_fence_prepare_failed"}}
+            return 200, {"ok": True, "prepared": True, "fenced": False}
+        self.events.append(f"{op}_{which}")
+        if which == "a" and op == "fence":
+            self.fenced["a"] = True
+            if self.fence_fault == "slow":
+                time.sleep(1.5)
+                return 200, {"ok": True, "fenced": True, "drained": False}
+            if self.fence_fault == "drain_timeout":
+                return 409, {"ok": False, "error": "drain_timeout", "fenced": True, "drained": False}
+            return 200, {"ok": True, "fenced": True, "drained": True, "journal_pending": 0, "journal_quarantined": 0,
+                         "journal_malformed": 0, "journal_torn_tails": 0, "sources": self.sources["a"]}
+        if which == "a" and op == "unfence":
+            if self.role["b"] == "primary":
+                return 409, {"ok": False}
+            if self.unreachable and not body.get("force"):
+                return 409, {"error": {"code": "replication_peer_unclear"}}
+            self.fenced["a"] = False
+            return 200, {"ok": True, "fenced": False}
+        if which == "b" and op == "promote" and self.role["b"] == "standby":
+            if not self.fenced["a"] and body.get("sync_final"):
+                return 409, {"ok": False}
+            fault = self.promote_faults.pop(0) if self.promote_faults else ""
+            if fault == "refused":
+                return 409, {"ok": False, "error": {"code": "sync_final_failed"}}
+            if fault == "lost_before":
+                return None
+            if fault == "lost_after":
+                self.finish_promotion()
+                return None
+            if fault == "partial":
+                self.halted = True
+                return 500, {"ok": False, "promoted": False}
+            if fault == "hangs":
+                self.paused = True
+                time.sleep(1.5)
+                return None
+            if self.halted and body.get("sync_final"):
+                return 409, {"ok": False, "error": {"code": "follower_halted_partial_promote"}}
+            self.finish_promotion()
+            return 200, {"ok": True, "dry_run": False, "promoted": True}
+        if which == "a" and op == "demote-reset":
+            if body.get("expected_generations") != self.OLD or self.role["b"] != "primary" or not (self.fenced["a"] or self.role["a"] == "held"):
+                return 409, {"ok": False}
+            self.accepted = {k for k in ("accept_pending_journal", "force") if body.get(k) is True}
+            fault = self.demote_faults.pop(0) if self.demote_faults else ""
+            if fault == "busy":
+                return 500, {"ok": False}
+            self.role["a"], self.demoted = "standby", True
+            self.promoted = self.paused = self.halted = False
+            return None if fault == "lost_after" else (200, {"ok": True, "demoted": True, "removed_files": ["x"]})
+        return 404, {}
+
+
+class SwitchModeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pair = pair = _Pair()
+        turn = [0]
+
+        def make_handler(which: str):
+            class _H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, _fmt, *_args) -> None:
+                    pass
+
+                def _send(self, answer: tuple[int, dict] | None) -> None:
+                    if answer is None:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.close_connection = True
+                        return
+                    self.send_response(answer[0])
+                    self.end_headers()
+                    self.wfile.write(json.dumps(answer[1]).encode())
+
+                def do_GET(self) -> None:
+                    target = which
+                    if which == "pub":
+                        # Every connection lands on an instance with a listener.
+                        up = [w for w in "ab" if pair.role[w] == "primary"]
+                        turn[0] += 1
+                        target = up[turn[0] % len(up)]
+                    if self.path == "/healthz":
+                        self._send((200, {}))
+                    elif self.headers.get("Authorization") != pair.KEY:
+                        self._send((401, {}))
+                    else:
+                        self._send((200, pair.status(target)) if self.path == "/admin/replication/status" else (404, {}))
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    if self.headers.get("Authorization") != pair.KEY:
+                        self._send((401, {}))
+                        return
+                    self._send(pair.post(which, self.path, json.loads(raw or b"{}")))
+            return _H
+
+        self.urls = {}
+        for which in ("a", "b", "pub"):
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(which))
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            self.urls[which] = f"http://127.0.0.1:{srv.server_port}"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.key = Path(tmp.name) / "replication.key"
+        self.key.write_text(self.pair.KEY.removeprefix("Bearer ") + "\n")
+        self.marker = Path(tmp.name) / "marker.json"
+
+    def start(self, *extra: str, mode: str = "switch") -> subprocess.Popen:
+        return subprocess.Popen(
+            ["bash", str(SCRIPT), "--mode", mode, "--primary-url", self.urls["pub"],
+             "--primary-instance-url", self.urls["a"], "--standby-url", self.urls["b"],
+             "--replication-key-file", str(self.key), "--roll-marker", str(self.marker), *extra],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **_NO_KEY_ENV},
+        )
+
+    def switch(self, *extra: str, mode: str = "switch") -> tuple[int, str]:
+        proc = self.start(*extra, mode=mode)
+        out, err = proc.communicate(timeout=60)
+        self.assertNotIn(self.pair.KEY.split()[1], out + err)
+        self.assertFalse(self.marker.exists())
+        return proc.returncode, out + err
+
+    def assert_switched(self, rc: int, out: str) -> None:
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.pair.role, {"a": "standby", "b": "primary"})
+        self.assertIn("switch complete", out)
+        self.assertIn("5/5 fresh connections matched promoted primary", out)
+        self.assertNotIn("unfence_a", self.pair.events)
+
+    def assert_undone(self, rc: int, out: str) -> None:
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(self.pair.role, {"a": "primary", "b": "standby"})
+        self.assertFalse(self.pair.fenced["a"], out)
+        self.assertIn("switch aborted; the primary serves again", out)
+
+    def test_switch(self) -> None:
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertEqual(self.pair.events, ["prepare_a", "fence_a", "promote_b", "demote-reset_a"])
+
+    def test_dry_run_changes_nothing(self) -> None:
+        rc, out = self.switch("--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.pair.events, [])
+
+    def test_refuses_without_the_automatic_role(self) -> None:
+        for which in ("a", "b"):
+            with self.subTest(which):
+                self.pair.automatic = {"a": True, "b": True, which: False}
+                rc, out = self.switch()
+                self.assertNotEqual(rc, 0)
+                self.assertIn("does not run with the automatic role", out)
+                self.assertEqual(self.pair.events, [])
+
+    def test_lost_promote_answer(self) -> None:
+        self.pair.promote_faults = ["lost_after"]
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertEqual(self.pair.events.count("promote_b"), 1)
+
+    def test_promote_that_never_arrived_is_sent_again(self) -> None:
+        self.pair.promote_faults = ["lost_before"]
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertEqual(self.pair.events.count("promote_b"), 2)
+
+    def test_partial_promotion_is_finished(self) -> None:
+        self.pair.promote_faults = ["partial"]
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertEqual(self.pair.events.count("promote_b"), 2)
+
+    def test_refused_promotion_unfences(self) -> None:
+        self.pair.promote_faults = ["refused"]
+        self.assert_undone(*self.switch())
+        self.assertEqual(self.pair.events, ["prepare_a", "fence_a", "promote_b", "unfence_a"])
+
+    def test_drain_timeout_unfences(self) -> None:
+        self.pair.fence_fault = "drain_timeout"
+        self.assert_undone(*self.switch())
+        self.assertEqual(self.pair.events, ["prepare_a", "fence_a", "unfence_a"])
+
+    def test_failed_preparation_fences_nothing(self) -> None:
+        self.pair.fence_fault = "prepare"
+        rc, out = self.switch()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("it is not fenced and still serves", out)
+        self.assertEqual(self.pair.events, ["prepare_a"])
+
+    def test_primary_that_reaches_no_standby_is_not_fenced(self) -> None:
+        self.pair.fence_fault = "no_standby"
+        rc, out = self.switch()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("replication_peer_not_standby", out)
+        self.assertEqual(self.pair.events, ["prepare_a"])
+
+    def test_refused_promotion_unfences_without_the_peer_channel(self) -> None:
+        self.pair.promote_faults = ["refused"]
+        self.pair.unreachable = True
+        self.assert_undone(*self.switch())
+
+    def test_closed_terminal_unfences(self) -> None:
+        for sig in (signal.SIGHUP, signal.SIGINT):
+            with self.subTest(sig):
+                self.setUp()
+                self.pair.fence_fault = "slow"
+                proc = self.start()
+                for _ in range(400):
+                    if "fence_a" in self.pair.events:
+                        break
+                    time.sleep(0.05)
+                proc.stdout.close()  # nobody reads any more
+                proc.stderr.close()
+                proc.send_signal(sig)
+                self.assertNotEqual(proc.wait(timeout=30), 0)
+                self.assertFalse(self.pair.fenced["a"], self.pair.events)
+                self.assertFalse(self.marker.exists())
+
+    def test_unfence_with_an_unreachable_peer_needs_the_option(self) -> None:
+        self.pair.unreachable = self.pair.fenced["a"] = True
+        rc, out = self.switch(mode="unfence")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--force", out)
+        self.assertTrue(self.pair.fenced["a"])
+        rc, out = self.switch("--force", mode="unfence")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.pair.fenced["a"])
+
+    def test_held_gateway_is_demoted(self) -> None:
+        for extra in ((), ("--accept-pending-journal",), ("--force",)):
+            with self.subTest(extra):
+                self.setUp()
+                self.pair.role = {"a": "held", "b": "primary"}
+                rc, out = self.switch(*extra, mode="demote-primary")
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(self.pair.role["a"], "standby")
+                self.assertEqual(self.pair.accepted, {o.removeprefix("--").replace("-", "_") for o in extra})
+
+    def test_skipped_hash_still_checks_the_peer(self) -> None:
+        self.pair.fence_fault = "no_standby"
+        rc, out = self.switch("--skip-full-hash")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.pair.events, ["prepare_a"])
+
+    def test_transition_key_is_refused(self) -> None:
+        rc, out = self.switch("--allow-transition-key", "--standby-operator-key-file", str(self.key))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("does not take --allow-transition-key", out)
+        self.assertEqual(self.pair.events, [])
+
+    def test_interrupt_with_unknown_outcome_never_unfences(self) -> None:
+        self.pair.promote_faults = ["hangs"]
+        proc = self.start()
+        for _ in range(400):
+            if "promote_b" in self.pair.events:
+                break
+            time.sleep(0.05)
+        time.sleep(2)
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 143, out + err)
+        self.assertIn("the outcome of the promotion is unknown and the primary stays FENCED", err)
+        self.assertTrue(self.pair.fenced["a"])
+        self.assertNotIn("unfence_a", self.pair.events)
+
+    def test_new_primary_without_a_side_database_still_takes_over(self) -> None:
+        self.pair.sources["b"] = {"gateway": self.pair.NEW["gateway"]}
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertIn("does not serve ['seller']", out)
+
+    def test_demote_is_tried_again(self) -> None:
+        for fault, count in (("busy", 2), ("lost_after", 1)):
+            with self.subTest(fault):
+                self.setUp()
+                self.pair.demote_faults = [fault]
+                rc, out = self.switch()
+                self.assert_switched(rc, out)
+                self.assertEqual(self.pair.events.count("demote-reset_a"), count)
 
 
 if __name__ == "__main__":

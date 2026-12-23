@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/replica"
+	"github.com/augstar/macprovider-gateway/internal/router"
 )
 
 const (
@@ -163,6 +165,8 @@ type standbyStatusResponse struct {
 	Promoted       bool `json:"promoted"`
 	FollowerPaused bool `json:"follower_paused"`
 	FollowerHalted bool `json:"follower_halted"`
+	// AutomaticRole: after a promotion this process goes on as the primary.
+	AutomaticRole bool `json:"automatic_role"`
 }
 
 // standbyControlKeys are the bearer keys of the standby control routes.
@@ -223,8 +227,11 @@ type standbyController struct {
 	keys   standbyControlKeys
 	status *standbyStatus
 
-	opMu       sync.Mutex
-	passSem    chan struct{}
+	opMu    sync.Mutex
+	passSem chan struct{}
+	// followers are the standby loop's, by database. Set before the control
+	// listener starts; used only while holding passSem.
+	followers  map[string]*replica.Follower
 	cancelMu   sync.Mutex
 	passCancel context.CancelFunc
 
@@ -232,6 +239,10 @@ type standbyController struct {
 	halted    atomic.Bool
 	promoted  atomic.Bool
 	unpauseCh chan struct{}
+	// haltedCh closes when the follower halts for good, promotedCh once every
+	// database is promoted. Both under opMu.
+	haltedCh   chan struct{}
+	promotedCh chan struct{}
 
 	cachedMu       sync.Mutex
 	cachedResp     *standbyPromoteResponse
@@ -254,10 +265,57 @@ func newStandbyControllerWithKeys(repl replicationOptions, dbs map[string]string
 		keys:           keys,
 		status:         status,
 		passSem:        sem,
+		followers:      make(map[string]*replica.Follower),
 		unpauseCh:      make(chan struct{}, 1),
+		haltedCh:       make(chan struct{}),
+		promotedCh:     make(chan struct{}),
 		completedDBs:   make(map[string]replica.PromoteResult),
 		dirSyncPending: make(map[string]bool),
 	}
+}
+
+// halt stops the follower for good. The caller holds opMu, or is the only
+// user of the controller.
+func (c *standbyController) halt() {
+	if !c.halted.Swap(true) {
+		close(c.haltedCh)
+	}
+}
+
+// resumePartialPromote loads a promotion that an earlier process of an
+// automatic role left half done: the promoted databases are never followed
+// again, and a promote with sync_final=false finishes the others.
+func (c *standbyController) resumePartialPromote() error {
+	partial := false
+	for name, dbPath := range c.dbs {
+		source, err := fileExists(dbPath + replica.IdentitySuffix)
+		if err != nil {
+			return err
+		}
+		if !source {
+			continue
+		}
+		partial = true
+		marker, err := fileExists(dbPath + replica.MarkerSuffix)
+		if err != nil {
+			return err
+		}
+		if marker {
+			continue // the promotion itself completes this state
+		}
+		id, known, err := replica.ReadSourceIdentity(dbPath)
+		if err != nil || !known {
+			return fmt.Errorf("%s: unreadable source identity (%v)", name, err)
+		}
+		c.completedDBs[name] = replica.PromoteResult{
+			DBPath: dbPath, Identity: id, IDHex: hex.EncodeToString(id.ID[:]), Recovered: true,
+		}
+	}
+	if partial {
+		slog.Error("replication standby: an earlier promotion is half done; not following. Retry promote with sync_final=false")
+		c.halt()
+	}
+	return nil
 }
 
 func (c *standbyController) acquirePass(ctx context.Context) error {
@@ -303,6 +361,7 @@ func (c *standbyController) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/admin/replication/status", c.handleStatus)
 	mux.HandleFunc("/admin/replication/promote", c.handlePromote)
+	mux.HandleFunc(router.FrontDoorPath, serveClosedFrontDoor)
 	mux.Handle("/", base)
 	return mux
 }
@@ -322,6 +381,7 @@ func (c *standbyController) handleStatus(w http.ResponseWriter, r *http.Request)
 		Promoted:              c.promoted.Load(),
 		FollowerPaused:        c.pauseReq.Load(),
 		FollowerHalted:        c.halted.Load(),
+		AutomaticRole:         c.repl.Auto,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -438,7 +498,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	var syncSummary *syncFinalSummary
 	if syncFinal {
 		syncCtx, syncCancel := context.WithTimeout(r.Context(), standbyPromoteTimeout)
-		ss, err := runSyncFinalCore(syncCtx, c.repl, c.dbs, &errBuf)
+		ss, err := runSyncFinalCore(syncCtx, c.repl, c.dbs, c.followers, &errBuf)
 		syncCancel()
 		if err != nil {
 			msg := strings.TrimSpace(err.Error())
@@ -530,7 +590,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 					}
 				}
 				c.cachedMu.Unlock()
-				c.halted.Store(true)
+				c.halt()
 				keepHalted = true
 				writeControlJSON(w, http.StatusInternalServerError, standbyPromoteResponse{
 					OK:        false,
@@ -556,7 +616,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	}
 	if !req.DryRun {
 		c.promoted.Store(true)
-		c.halted.Store(true)
+		c.halt()
 		keepHalted = true
 		c.cachedMu.Lock()
 		for name, res := range promSummary.Databases {
@@ -566,6 +626,9 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		c.cachedResp = &copied
 		c.cachedMu.Unlock()
 		slog.Info("standby HTTP promote complete; follower permanently halted", "databases", len(promSummary.Databases))
+		// After the answer is written: a standby with an automatic role
+		// closes this listener and starts as the primary.
+		defer close(c.promotedCh)
 	}
 	writeControlJSON(w, http.StatusOK, resp)
 }

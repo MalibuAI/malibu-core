@@ -15,16 +15,22 @@
 #          /admin/tickets, /admin/tickets/*, and GET on
 #          /admin/replication/status, /admin/signup-metrics,
 #          /admin/signups/summary and /admin/seller/analytics
-#          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2/32)
+#          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2 and .5)
 #             -> tee-router 127.0.0.1:18443 (shared netns, RAM-only ZDR)
 #                -> TEE_ROUTER_UPSTREAM_URL (https)
 #       -> /_relay/*, /v1/stats/router.json, /v1/verify/models.json, /ws/provider
 #          -> UPSTREAM_ORIGIN_URL (mTLS client cert, non-gateway origin routes)
 #       -> any other path, every other /admin/* path included: 404
 #   Phala gateway (TLS terminated, PROXY v2)
-#     -> caddy :8080 (the instance URL)
+#     -> caddy-ops :8080 (the instance URL)
 #       -> /healthz and /admin/* -> gateway 172.30.250.3:9443
 #       -> any other path: 404
+#
+# Both CVMs of a pair run this one file. The gateway finds out at each start
+# whether it is the primary or the standby, and changes role without a new
+# deploy. Only the primary has a public listener: caddy opens :443 when the
+# gateway is ready to take buyer requests and closes it when the gateway gives
+# up the role. caddy-ops answers on :8080 in both roles.
 
 name: malibu-tee-prod
 
@@ -40,9 +46,10 @@ x-malibu-templates:
       port: 9443
 
     proxy:
-      # Only caddy may set X-Forwarded-For.
+      # Only caddy (.2) and caddy-ops (.5) may set X-Forwarded-For.
       trusted_cidrs:
         - 172.30.250.2/32
+        - 172.30.250.5/32
 
     public:
       base_url: "@@GATEWAY_PUBLIC_BASE_URL@@"
@@ -349,14 +356,6 @@ x-malibu-templates:
                 tls
             }
         }
-        servers :8080 {
-            listener_wrappers {
-                proxy_protocol {
-                    timeout 5s
-                    fallback_policy require
-                }
-            }
-        }
     }
 
     (gateway_upstream) {
@@ -468,7 +467,7 @@ x-malibu-templates:
         }
 
         # The only /admin paths on the public site. Every other /admin path
-        # falls to the 404 below and is served on the instance site (:8080).
+        # falls to the 404 below and is served by caddy-ops (:8080).
         @admin_tickets {
             path /admin/tickets /admin/tickets/*
         }
@@ -498,6 +497,42 @@ x-malibu-templates:
             }
         }
         import malibu_routes
+    }
+
+  # Instance site of caddy-ops, up in both roles.
+  ops_caddyfile: &ops_caddyfile_template |
+    {
+        admin off
+        persist_config off
+        auto_https off
+        grace_period 5s
+        servers :8080 {
+            listener_wrappers {
+                proxy_protocol {
+                    timeout 5s
+                    fallback_policy require
+                }
+            }
+        }
+    }
+
+    (gateway_upstream) {
+        reverse_proxy 172.30.250.3:9443 {
+            flush_interval -1
+            header_up -X-MacProvider-Internal-Conv
+            header_up -X-MacProvider-Internal-Conv-Cache
+            header_up -X-MacProvider-Internal-Source
+            header_up -X-MacProvider-Internal-Wholesale
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+            transport http {
+                read_timeout 1000s
+                write_timeout 1000s
+                keepalive 90s
+                keepalive_idle_conns_per_host 512
+            }
+        }
     }
 
     http://:8080 {
@@ -591,9 +626,12 @@ services:
           -e "s|@@UPSTREAM_ORIGIN_URL@@|$$UPSTREAM_ORIGIN_URL|g" \
           > "$$out/.Caddyfile.tmp"
         if grep -q '@@' "$$out/.Caddyfile.tmp"; then fail "unrendered placeholder in Caddyfile"; fi
-        chmod 0444 "$$out/.gateway.yaml.tmp" "$$out/.Caddyfile.tmp"
+        printf '%s\n' "$$OPS_CADDYFILE_TEMPLATE" > "$$out/.Caddyfile.ops.tmp"
+        if grep -q '@@' "$$out/.Caddyfile.ops.tmp"; then fail "placeholder token in Caddyfile.ops"; fi
+        chmod 0444 "$$out/.gateway.yaml.tmp" "$$out/.Caddyfile.tmp" "$$out/.Caddyfile.ops.tmp"
         mv -f "$$out/.gateway.yaml.tmp" "$$out/gateway.yaml"
         mv -f "$$out/.Caddyfile.tmp" "$$out/Caddyfile"
+        mv -f "$$out/.Caddyfile.ops.tmp" "$$out/Caddyfile.ops"
         umask 077
         printf '%s' "$$COORDINATOR_CLIENT_CERT_PEM" | base64 -d > "$$mtls/.client.crt.tmp"
         printf '%s' "$$COORDINATOR_CLIENT_KEY_PEM" | base64 -d > "$$mtls/.client.key.tmp"
@@ -603,10 +641,11 @@ services:
         mv -f "$$mtls/.client.crt.tmp" "$$mtls/client.crt"
         mv -f "$$mtls/.client.key.tmp" "$$mtls/client.key"
         rm -f /tmp/wholesale.yaml /tmp/exempt.yaml /tmp/models.yaml
-        echo "config-init: rendered gateway.yaml, Caddyfile and caddy mTLS credentials"
+        echo "config-init: rendered gateway.yaml, both Caddyfiles and caddy mTLS credentials"
     environment:
       GATEWAY_YAML_TEMPLATE: *gateway_yaml_template
       CADDYFILE_TEMPLATE: *caddyfile_template
+      OPS_CADDYFILE_TEMPLATE: *ops_caddyfile_template
       GATEWAY_PUBLIC_BASE_URL: ${GATEWAY_PUBLIC_BASE_URL:?required}
       COORDINATOR_BUYER_URL: ${COORDINATOR_BUYER_URL:?required}
       COORDINATOR_OPERATOR_URL: ${COORDINATOR_OPERATOR_URL:?required}
@@ -670,13 +709,42 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    # Caddy binds its ports only once the gateway answers /readyz (it
-    # accepts new work and its database answers), so a booting CVM never wins a
-    # connection: the Phala gateway races connects across app replicas.
-    # depends_on gateway also makes compose stop caddy first: its listener
-    # closes at once and grace_period 60s lets in-flight requests finish
-    # through a still-running gateway, inside the 75s grace.
-    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+    # Supervisor of the public listener. Caddy binds its port only once the
+    # gateway answers /readyz (it is the primary, accepts new work and its
+    # database answers), so a booting or standby CVM never wins a connection:
+    # the Phala gateway races connects across app replicas, and a port with no
+    # listener refuses. When the gateway says "closed" (it gave up the primary
+    # role) Caddy stops: the listener closes at once and grace_period 60s lets
+    # open requests finish. A gateway that does not answer changes nothing.
+    # depends_on gateway also makes compose stop caddy first, so in-flight
+    # requests finish through a still-running gateway, inside the 75s grace.
+    command:
+      - /bin/sh
+      - -c
+      - |
+        pid=
+        stop() {
+          trap - TERM
+          if [ -n "$$pid" ]; then kill -TERM "$$pid"; wait "$$pid"; fi
+          exit 0
+        }
+        trap stop TERM
+        pause() { sleep 1 & wait "$$!"; }
+        while :; do
+          until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do pause; done
+          caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
+          pid="$$!"
+          while kill -0 "$$pid"; do
+            if [ "$$(wget -q -T 2 -O - http://172.30.250.3:9443/internal/front-door)" = closed ]; then
+              kill -TERM "$$pid"
+              break
+            fi
+            pause
+          done
+          wait "$$pid"
+          pid=
+          pause
+        done
     user: "65532:65532"
     depends_on:
       config-init:
@@ -691,7 +759,6 @@ services:
         ipv4_address: 172.30.250.2
     ports:
       - "443:8443"
-      - "8080:8080"
     stop_grace_period: 75s
     environment:
       XDG_DATA_HOME: /var/lib/malibu-caddy-data
@@ -722,6 +789,49 @@ services:
     logging:
       driver: none
 
+  # Operator access in both roles: a standby, or a gateway that is held back
+  # after a switch, must stay reachable while :443 is closed. It never waits
+  # for readiness and holds no certificate or client key.
+  caddy-ops:
+    image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.ops", "--adapter", "caddyfile"]
+    user: "65532:65532"
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+        restart: true
+      netns:
+        condition: service_started
+    networks:
+      edge:
+        ipv4_address: 172.30.250.5
+    ports:
+      - "8080:8080"
+    environment:
+      GOMEMLIMIT: "64MiB"
+      XDG_DATA_HOME: /tmp/caddy-data
+      XDG_CONFIG_HOME: /tmp/caddy-config
+    volumes:
+      - prod-config:/etc/caddy:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    ipc: private
+    pids_limit: 64
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    restart: unless-stopped
+    logging:
+      driver: none
+
   gateway:
     # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
     # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
@@ -746,9 +856,12 @@ services:
     environment:
       GOMEMLIMIT: "1024MiB"
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
-      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "primary"
+      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "auto"
       MACPROVIDER_GATEWAY_PEER_LISTEN: "0.0.0.0:9444"
       MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"
+      MACPROVIDER_GATEWAY_PEER_URL: ${MACPROVIDER_GATEWAY_PEER_URL:?required}
+      MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.250.3:9443"
+      MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS: "30"
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB: "true"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}

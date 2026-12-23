@@ -263,6 +263,17 @@ func writableDSN(path string) string {
 // SyncOnce runs one pass. On any error the local copy is left as it was
 // before the pass.
 func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
+	return f.sync(ctx, f.fullVerifyInterval())
+}
+
+// SyncFinal is the last pass of a handoff. A periodic read of the whole copy
+// that just fell due does not hold it up: the copy may have been read up to
+// twice the interval ago.
+func (f *Follower) SyncFinal(ctx context.Context) (Stats, error) {
+	return f.sync(ctx, 2*f.fullVerifyInterval())
+}
+
+func (f *Follower) sync(ctx context.Context, fullVerifyInterval time.Duration) (Stats, error) {
 	start := time.Now()
 	var st Stats
 	unlock, err := lockCopy(f.Path)
@@ -314,7 +325,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	useV1 := !f.forceV1Until.IsZero() && time.Now().Before(f.forceV1Until)
 	if !useV1 && f.cachedValid && !prevUnverified && m.known &&
 		m.follows == f.cachedSource && f.cachedManifest.BlockPages == bp &&
-		f.cachedSeq > 0 && time.Since(f.lastFullVerify) < f.fullVerifyInterval() &&
+		f.cachedSeq > 0 && time.Since(f.lastFullVerify) < fullVerifyInterval &&
 		fingerprintMatches(f.Path, f.cachedFP) {
 		dst, err := f.syncOnceV2Delta(ctx, m, bp, start)
 		if err == nil {

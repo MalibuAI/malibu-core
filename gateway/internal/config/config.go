@@ -732,8 +732,12 @@ type LimitsConfig struct {
 // ModelSharedConcurrency caps the requests that all accounts outside
 // ExemptAccountIDs may together have in flight on one model.
 type ModelSharedConcurrency struct {
-	MaxInFlight      int      `yaml:"max_in_flight"`
-	ExemptAccountIDs []string `yaml:"exempt_account_ids"`
+	MaxInFlight int `yaml:"max_in_flight"`
+	// LongPromptMaxInFlight bounds how many of those requests may have an
+	// estimated prompt of LongPromptTokens or more. Both 0 is no such bound.
+	LongPromptTokens      int64    `yaml:"long_prompt_tokens"`
+	LongPromptMaxInFlight int      `yaml:"long_prompt_max_in_flight"`
+	ExemptAccountIDs      []string `yaml:"exempt_account_ids"`
 }
 
 // ModelMaxOutputTokensCeiling bounds limits.model_max_output_tokens values so
@@ -1802,6 +1806,15 @@ func (c Config) Validate() error {
 		modelSharedKeys[normalized] = key
 		if shared.MaxInFlight <= 0 {
 			return fmt.Errorf("limits.model_shared_concurrency[%q].max_in_flight must be positive", key)
+		}
+		if shared.LongPromptTokens < 0 || shared.LongPromptMaxInFlight < 0 {
+			return fmt.Errorf("limits.model_shared_concurrency[%q].long_prompt_tokens and long_prompt_max_in_flight must be >= 0", key)
+		}
+		if (shared.LongPromptTokens > 0) != (shared.LongPromptMaxInFlight > 0) {
+			return fmt.Errorf("limits.model_shared_concurrency[%q].long_prompt_tokens and long_prompt_max_in_flight must be set together", key)
+		}
+		if shared.LongPromptMaxInFlight > shared.MaxInFlight {
+			return fmt.Errorf("limits.model_shared_concurrency[%q].long_prompt_max_in_flight must be <= max_in_flight", key)
 		}
 		if len(shared.ExemptAccountIDs) == 0 {
 			return fmt.Errorf("limits.model_shared_concurrency[%q].exempt_account_ids must not be empty", key)

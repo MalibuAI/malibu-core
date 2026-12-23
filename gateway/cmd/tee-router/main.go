@@ -29,6 +29,7 @@ import (
 	"github.com/augstar/macprovider-ehbp"
 
 	"github.com/augstar/macprovider-gateway/internal/attestedupstream"
+	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
 
@@ -486,6 +487,11 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Missing or invalid inbound bearer token")
 		return
 	}
+	// Every response to a gated request says that this tee-router applied
+	// the gated limits; the gateway refuses a gated response without it.
+	if gatedHopRequest(r) {
+		w.Header().Set(gatedkey.AppliedHeader, gatedkey.AppliedValue)
+	}
 	id := tr.currentIdentity()
 	encVals := r.Header.Values(ehbp.EncapsulatedKeyHeader)
 	isEncrypted := len(encVals) > 0
@@ -528,6 +534,16 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer clear(plainBody)
+
+	// A gated request (gateway hop header, set for every gated key) is
+	// sealed chat only, with reply text only.
+	if gatedHopRequest(r) {
+		if status, code, msg := gatedRequestRefusal(r.URL.Path, isEncrypted, plainBody); status != 0 {
+			clear(plainBody)
+			writeJSONError(w, status, "invalid_request_error", code, msg)
+			return
+		}
+	}
 
 	expectedModel := strings.TrimSpace(r.Header.Get(headerExpectedModel))
 	upstreamModel := strings.TrimSpace(r.Header.Get(headerUpstreamModel))

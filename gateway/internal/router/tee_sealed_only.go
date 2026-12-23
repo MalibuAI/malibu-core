@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 )
 
 // With features.ehbp.tee_sealed_only on, a "-tee" model is served only sealed (EHBP, RFC 9458) to its attested TEE
@@ -54,6 +55,11 @@ func (s *Server) teeSealedOnlyEnabled() bool {
 // refused: features.ehbp.tee_sealed_only is on and the name is a -tee slug,
 // or it resolves (directly or through a reasoning alias) to a TEE-only route.
 func (s *Server) modelRequiresSealedTEE(ctx context.Context, model string) bool {
+	// A gated-key model is served only by its tee-router route, whatever
+	// the sealed-only setting or the models configuration says.
+	if s.resolvesToGatedModel(ctx, model) {
+		return true
+	}
 	if !s.teeSealedOnlyEnabled() {
 		return false
 	}
@@ -217,4 +223,37 @@ func (s *Server) fetchUpstreamEvidence(ctx context.Context, m config.RouterBacke
 		return 0, nil, errEHBPAttestationUpstream
 	}
 	return http.StatusOK, body, nil
+}
+
+// resolvesToGatedModel reports whether model names a gated-key model
+// directly, through a models-configuration alias, or through a reasoning
+// alias. Such a model is served only by its tee-router route.
+func (s *Server) resolvesToGatedModel(ctx context.Context, model string) bool {
+	if gatedkey.ModelListed(model) {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	if s.routerBackend != nil {
+		if m, ok := s.routerBackend.matchModel(model); ok && gatedkey.ModelListed(m.ID) {
+			return true
+		}
+	}
+	// An effort suffix on a listed id counts even when no route or
+	// coordinator listing would resolve it.
+	if base, _, ok := config.ParseReasoningEffortAlias(model); ok && gatedkey.ModelListed(base) {
+		return true
+	}
+	if base, _, ok := s.resolveReasoningModelAlias(ctx, model); ok {
+		if gatedkey.ModelListed(base) {
+			return true
+		}
+		if s.routerBackend != nil {
+			if m, ok := s.routerBackend.matchModel(base); ok && gatedkey.ModelListed(m.ID) {
+				return true
+			}
+		}
+	}
+	return false
 }

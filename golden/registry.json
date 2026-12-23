@@ -86,7 +86,9 @@
         "gateway/internal/storage/email.go",
         "gateway/internal/router/device_auth.go",
         "gateway/internal/storage/sqlite/device_auth.go",
-        "gateway/internal/router/request_body.go"
+        "gateway/internal/router/request_body.go",
+        "gateway/internal/router/gated_keys.go",
+        "gateway/internal/gatedkey/gatedkey.go"
       ],
       "formal_spec": "golden/specs/buyer-auth.spec.json",
       "broken_config": "golden/specs/buyer-auth.broken.json",
@@ -270,7 +272,10 @@
         "gateway/internal/router/unlimited_plan.go",
         "gateway/internal/router/malibu_tee_header.go",
         "gateway/internal/router/tee_leg.go",
-        "gateway/internal/router/request_body.go"
+        "gateway/internal/router/request_body.go",
+        "gateway/internal/router/gated_keys.go",
+        "gateway/internal/gatedkey/gatedkey.go",
+        "gateway/cmd/tee-router/gated.go"
       ],
       "formal_spec": "golden/specs/inference-loop.spec.json",
       "broken_config": "golden/specs/inference-loop.broken.json",
@@ -783,7 +788,9 @@
         "gateway/internal/outbound/transport.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
-        "gateway/cmd/tee-router/keyfile_ramonly.go"
+        "gateway/cmd/tee-router/keyfile_ramonly.go",
+        "gateway/cmd/tee-router/gated.go",
+        "gateway/internal/gatedkey/gatedkey.go"
       ],
       "formal_spec": "golden/specs/zdr-confinement.spec.json",
       "broken_config": "golden/specs/zdr-confinement.broken.json",

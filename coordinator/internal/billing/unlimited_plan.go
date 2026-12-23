@@ -277,7 +277,21 @@ type UnlimitedAdmit struct {
 	// ProvisionalUnits is the slow-lane bucket charge the hold reserves while
 	// open (routed_holds.unlimited_provisional_units; 0 on the legacy clock).
 	ProvisionalUnits int64
+	// OfflineUnits is, on a fast-lane admit, the fair-use units left before
+	// the daily or period allowance after every open hold's worst case and
+	// this request's (math.MaxInt64 when neither allowance is set); 0 on
+	// the slow lane. A gateway may admit Unlimited requests offline within
+	// it (SPEC-005 §2.1d item 6).
+	OfflineUnits int64
 }
+
+// unlimitedStaleOpenHoldAge is the age past which an active Unlimited hold
+// no longer counts as an open request at admission (slots, provisional
+// charges, reserved units): no live routed request lasts that long, so such
+// a hold is an orphan (a gateway lost its close) waiting for the reaper, and
+// must not pin the account at the allowance boundary (issue 405). Its close,
+// if it ever comes, still settles its real usage.
+const unlimitedStaleOpenHoldAge = 30 * time.Minute
 
 // UnlimitedPaceError is returned by admission while the account is in the
 // slow lane and its pacing clock is ahead of now.
@@ -1431,10 +1445,15 @@ func admitUnlimitedCheckTx(ctx context.Context, conn *sql.Conn, cfg config.Unlim
 		}
 	}
 
+	// Offline holds (late-admitted after the request was served) and stale
+	// orphans are not open requests: neither takes a slot nor blocks the
+	// boundary. Their closes record the usage.
+	staleCutoff := now.UTC().Add(-unlimitedStaleOpenHoldAge).Format(time.RFC3339Nano)
 	rows, err := conn.QueryContext(ctx, `
 SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
   FROM routed_holds
- WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active'`, accountID)
+ WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active'
+   AND offline = 0 AND created_at >= ?`, accountID, staleCutoff)
 	if err != nil {
 		return UnlimitedAdmit{}, fmt.Errorf("unlimited plan: active holds lookup: %w", err)
 	}
@@ -1479,6 +1498,9 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		return UnlimitedAdmit{}, ErrUnlimitedSlotsBusy
 	}
 	fast := UnlimitedAdmit{Applied: true, Agents: cur.agents, Lane: UnlimitedLaneFast, DailyResetMs: resetMs}
+	if lim.dailyUnits == 0 || dailyUnits < lim.dailyUnits {
+		fast.OfflineUnits = unlimitedOfflineUnits(lim, remPeriod, dailyUnits, needed)
+	}
 	if lim.dailyUnits == 0 || !lim.slowLaneOn() {
 		return fast, nil
 	}
@@ -1562,6 +1584,21 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 	}
 	waitMs := min(max(satAdd(lim.nextAdmitMs(nowMs, b, rate), -nowMs), 1), lim.maxWaitMs)
 	return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: time.Duration(waitMs) * time.Millisecond}
+}
+
+// unlimitedOfflineUnits is a fast-lane admit's offline headroom: what is
+// left of the period and daily allowances once needed (every open hold's
+// worst case plus this request's) is taken, never below 0; math.MaxInt64
+// when neither allowance is set.
+func unlimitedOfflineUnits(lim unlimitedLimits, remPeriod, dailyUnits, needed int64) int64 {
+	left := int64(math.MaxInt64)
+	if lim.periodUnits > 0 {
+		left = min(left, satAdd(remPeriod, -needed))
+	}
+	if lim.dailyUnits > 0 {
+		left = min(left, satAdd(satAdd(lim.dailyUnits, -dailyUnits), -needed))
+	}
+	return max(left, 0)
 }
 
 // unlimitedFairUseUnits weights one request's tokens into output-token

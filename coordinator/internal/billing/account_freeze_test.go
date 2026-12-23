@@ -48,7 +48,7 @@ func TestOperatorFreezeBlocksSpendAndKeepsBalance(t *testing.T) {
 	if d, err := store.AdmitPrepaid(ctx, "acct_f", "fleet", "m", 1_000, true, now); err != nil || d.Held || !d.Short {
 		t.Fatalf("fleet hold on a frozen account: %+v %v", d, err)
 	}
-	if routedOfflineEligibleShape(bal, false, false, "m") {
+	if routedOfflineEligibleShape(bal, false, "m") {
 		t.Fatal("a frozen account must not be offline eligible")
 	}
 	if other, err := store.AccountFrozen(ctx, "acct_other"); err != nil || other {

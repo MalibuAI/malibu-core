@@ -85,6 +85,18 @@ func TestFailedStakeReleaseIsScheduledAgain(t *testing.T) {
 	if err := store.MarkClosureStripeDone(ctx, "acct_1", now); err != nil {
 		t.Fatal(err)
 	}
+	// A check that ran out of time schedules the closure too.
+	expired, cancel := context.WithTimeout(ctx, -time.Second)
+	defer cancel()
+	if closed, err := release(expired, "acct_1"); closed || err == nil {
+		t.Fatalf("expired check: closed=%v err=%v", closed, err)
+	}
+	if due, err := store.DueAccountClosures(ctx, now.Add(time.Hour), 5); err != nil || len(due) != 1 {
+		t.Fatalf("due after an expired check: %v err=%v", due, err)
+	}
+	if err := store.MarkClosureStripeDone(ctx, "acct_1", now); err != nil {
+		t.Fatal(err)
+	}
 	if closed, err := release(ctx, "acct_1"); !closed || err == nil {
 		t.Fatalf("closed account: closed=%v err=%v", closed, err)
 	}

@@ -319,20 +319,46 @@ func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now t
 
 // eraseReplayIPs clears the client address of the account's wallet session
 // requests in small batches: there may be very many, and one update would hold
-// the write lock for all of them. The sessions are revoked and add no more.
+// the write lock for all of them. It walks each session along the primary key,
+// so that no batch reads the rows of the ones before. The sessions are revoked
+// and add no more.
 func (s *Store) eraseReplayIPs(ctx context.Context, accountID string) error {
-	const batch = 1000
-	for {
-		res, err := s.db.ExecContext(ctx, `UPDATE wallet_session_replays SET metadata_client_ip = '' WHERE rowid IN (
-			SELECT r.rowid FROM wallet_session_replays r JOIN wallet_sessions ws ON ws.session_id = r.session_id
-			WHERE ws.account_id = ? AND r.metadata_client_ip != '' LIMIT ?)`, accountID, batch)
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil || n < batch {
-			return err
+	rows, err := s.db.QueryContext(ctx, `SELECT session_id FROM wallet_sessions WHERE account_id = ?`, accountID)
+	if err != nil {
+		return err
+	}
+	sessions, err := scanIDs(rows)
+	if err != nil {
+		return err
+	}
+	for _, session := range sessions {
+		for after, more := "", true; more; {
+			if after, more, err = s.eraseReplayIPBatch(ctx, session, after); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
+}
+
+// eraseReplayIPBatch clears the requests of one session that follow the id
+// after, and returns the last one it cleared and whether others follow.
+func (s *Store) eraseReplayIPBatch(ctx context.Context, session, after string) (string, bool, error) {
+	const batch = 1000
+	var last string
+	err := s.db.QueryRowContext(ctx, `SELECT request_id FROM wallet_session_replays
+		WHERE session_id = ? AND request_id > ? ORDER BY request_id LIMIT 1 OFFSET ?`, session, after, batch-1).Scan(&last)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = s.db.ExecContext(ctx, `UPDATE wallet_session_replays SET metadata_client_ip = ''
+			WHERE session_id = ? AND request_id > ? AND metadata_client_ip != ''`, session, after)
+		return "", false, err
+	}
+	if err != nil {
+		return "", false, err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE wallet_session_replays SET metadata_client_ip = ''
+		WHERE session_id = ? AND request_id > ? AND request_id <= ? AND metadata_client_ip != ''`, session, after, last)
+	return last, true, err
 }
 
 // personalAuditEvents lists the account's events that auditRedactSQL changes.

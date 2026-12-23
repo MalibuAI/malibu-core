@@ -85,9 +85,15 @@ func installRoutingStakeIdentity(billingStore *billing.Store, ledger *rewards.St
 // releases it. Scheduling changes nothing for an account that is not closed.
 func releaseStakeIfClosed(billingStore *billing.Store, release func(context.Context, string) error) func(context.Context, string) (bool, error) {
 	return func(ctx context.Context, accountID string) (bool, error) {
+		again := func(err error) error {
+			// The failed step may have used up the deadline.
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			return errors.Join(err, billingStore.DeferAccountClosure(dctx, accountID, "stake", time.Now().UTC()))
+		}
 		closed, err := billingStore.AccountClosed(ctx, accountID)
 		if err != nil {
-			return false, errors.Join(err, billingStore.DeferAccountClosure(ctx, accountID, "stake", time.Now().UTC()))
+			return false, again(err)
 		}
 		if !closed {
 			return false, nil
@@ -95,7 +101,7 @@ func releaseStakeIfClosed(billingStore *billing.Store, release func(context.Cont
 		releaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		if err := release(releaseCtx, accountID); err != nil {
-			return true, errors.Join(err, billingStore.DeferAccountClosure(ctx, accountID, "stake", time.Now().UTC()))
+			return true, again(err)
 		}
 		return true, nil
 	}

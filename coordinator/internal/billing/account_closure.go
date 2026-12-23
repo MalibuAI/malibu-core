@@ -71,7 +71,7 @@ END;
 
 // closureErasedTables hold rows that name the account's owner, by the column
 // with the account ID. They are emptied at the erasure and stay empty: a
-// sign-in that was in flight then must not link the person again.
+// request that was in flight then must not name the person again.
 var closureErasedTables = [][2]string{
 	{"account_github_links", "account_id"},
 	{"account_google_links", "account_id"},
@@ -81,6 +81,9 @@ var closureErasedTables = [][2]string{
 	{"seller_payout_wallets", "seller_account_id"},
 	{"seller_payout_wallet_history", "seller_account_id"},
 	{"ad_checkout_attributions", "account_id"},
+	{"prepaid_balance_alerts", "account_id"},
+	{"prepaid_key_spend_alerts", "account_id"},
+	{"account_payout_wallet_nonces", "account_id"},
 }
 
 // allowanceGrantClosureTriggers keep allowance_grants append-only, except that
@@ -314,10 +317,7 @@ SELECT closed_at_utc, erased_at_utc <> '', stripe_done_at_utc <> '', attempts FR
 // data, next to closureErasedTables. Each statement takes the account ID as its
 // only argument.
 var closureEraseSQL = []string{
-	`DELETE FROM prepaid_balance_alerts WHERE account_id = ?`,
-	`DELETE FROM prepaid_key_spend_alerts WHERE account_id = ?`,
 	`UPDATE prepaid_key_budgets SET spend_alert_webhook_url = '', spend_alert_signing_secret = '', spend_alert_thresholds_json = '[]' WHERE account_id = ?`,
-	`DELETE FROM account_payout_wallet_nonces WHERE account_id = ?`,
 	`UPDATE ad_conversion_outbox SET payload_json = '{}', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
 	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
 	`UPDATE card_topup_reservations SET payment_method_id = '' WHERE account_id = ? AND payment_method_id <> ''`,
@@ -329,20 +329,23 @@ var closureEraseSQL = []string{
 
 // EraseClosedAccount erases a closed account's personal data in one
 // transaction. While a card dispute is open it erases nothing and reports
-// RecordsHeld. It is idempotent.
+// RecordsHeld. It is idempotent and does all of it every time: an operator
+// repeats it to remove what a late write left.
 func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now time.Time) (AccountClosure, error) {
 	accountID = strings.TrimSpace(accountID)
 	var out AccountClosure
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var err error
-		if out, err = accountClosureQ(ctx, conn, accountID); err != nil || out.Erased || out.RecordsHeld {
+		if out, err = accountClosureQ(ctx, conn, accountID); err != nil || out.RecordsHeld {
 			return err
 		}
-		if err := markClosedProviderOwnerTx(ctx, conn, accountID); err != nil {
-			return err
-		}
-		if err := recordClosedSelfDealingTx(ctx, conn, accountID); err != nil {
-			return err
+		if !out.Erased {
+			if err := markClosedProviderOwnerTx(ctx, conn, accountID); err != nil {
+				return err
+			}
+			if err := recordClosedSelfDealingTx(ctx, conn, accountID); err != nil {
+				return err
+			}
 		}
 		statements := slices.Clone(closureEraseSQL)
 		for _, t := range closureErasedTables {
@@ -354,7 +357,7 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 			}
 		}
 		out.Erased = true
-		return txExec(ctx, conn, "mark erased", `UPDATE account_closures SET erased_at_utc = ? WHERE account_id = ?`, now.UTC().Format(time.RFC3339Nano), accountID)
+		return txExec(ctx, conn, "mark erased", `UPDATE account_closures SET erased_at_utc = ? WHERE account_id = ? AND erased_at_utc = ''`, now.UTC().Format(time.RFC3339Nano), accountID)
 	})
 	return out, err
 }

@@ -116,6 +116,18 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 	if n := closureCount(t, s, `SELECT (SELECT COUNT(*) FROM account_github_links WHERE account_id = 'acct_c') + (SELECT COUNT(*) FROM seller_payout_wallets WHERE seller_account_id = 'acct_c') + (SELECT COUNT(*) FROM ad_checkout_attributions WHERE account_id = 'acct_c')`); n != 0 {
 		t.Error("a late write linked a closed account again")
 	}
+	mx(t, s, `INSERT INTO prepaid_balance_alerts (account_id, threshold_credits, webhook_url, signing_secret, updated_at_utc) VALUES ('acct_c', 1, 'https://hook', 'sec', 'x')`)
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_balance_alerts WHERE account_id = 'acct_c'`); n != 0 {
+		t.Error("a late balance alert was kept")
+	}
+	// What no trigger covers goes when the erasure is repeated.
+	mx(t, s, `UPDATE prepaid_key_budgets SET spend_alert_webhook_url = 'https://late' WHERE account_id = 'acct_c'`)
+	if c, err := s.EraseClosedAccount(ctx, "acct_c", now.Add(time.Hour)); err != nil || !c.Erased {
+		t.Fatalf("repeated erasure %+v err=%v", c, err)
+	}
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_key_budgets WHERE account_id = 'acct_c' AND spend_alert_webhook_url <> ''`); n != 0 {
+		t.Error("a late webhook address survived a repeated erasure")
+	}
 	mx(t, s, `INSERT INTO allowance_refresh_runs VALUES ('2026-12-22', 0, 0, 0, 'x', 0, 0, 0, 0, 1, 'x')`)
 	mx(t, s, `INSERT INTO allowance_grants VALUES ('acct_c', '2026-12-22', 77, 5, 0, 0, 'x')`)
 	if n := closureCount(t, s, `SELECT COUNT(*) FROM allowance_grants WHERE account_id = 'acct_c' AND github_user_id = 0 AND stake_units = 5`); n != 2 {

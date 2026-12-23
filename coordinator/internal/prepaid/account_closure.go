@@ -229,6 +229,8 @@ func (s *Service) cancelClosedSubscriptions(ctx context.Context, cs AccountClosu
 	if !ok {
 		return ErrUnlimitedCardUnavailable
 	}
+	// One that fails must not keep the others running.
+	var errs []error
 	for _, id := range subs {
 		st, err := s.stripeClient.CancelSubscriptionNow(ctx, id)
 		if err != nil {
@@ -236,12 +238,13 @@ func (s *Service) cancelClosedSubscriptions(ctx context.Context, cs AccountClosu
 			if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusNotFound {
 				continue // already ended at Stripe
 			}
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		// The webhook also records this; do not depend on its delivery.
 		if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

@@ -219,6 +219,14 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, prepaidSchema); err != nil {
 		return fmt.Errorf("prepaid schema: %w", err)
 	}
+	// Holds from before this column read as 0: they carry no classification.
+	if exists, err := s.columnExists(ctx, "prepaid_holds", "card_funded"); err != nil {
+		return fmt.Errorf("prepaid: check prepaid_holds.card_funded: %w", err)
+	} else if !exists {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE prepaid_holds ADD COLUMN card_funded INTEGER NOT NULL DEFAULT 0 CHECK(card_funded IN (0,1))`); err != nil {
+			return fmt.Errorf("prepaid: migrate prepaid_holds.card_funded: %w", err)
+		}
+	}
 	if err := s.ensureCryptoHeadroomTables(ctx); err != nil {
 		return err
 	}
@@ -524,6 +532,12 @@ SELECT bound_credits FROM promo_credit_holds
 		// ineligible on Fleet so provider payouts can never cash out bonuses).
 		fits := boundCredits <= balance.USDCAvailable() && balance.USDCAvailable() > 0
 		usdcBound := boundCredits
+		// Same rule as routed holds: the hold is card-funded when unspent
+		// crypto deposits, net of every open hold, do not cover its bound.
+		cardFunded := func() (bool, error) {
+			headroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, accountID, balance)
+			return hasStripe && headroom < max(usdcBound, 1), err
+		}
 		switch {
 		case known && !fits:
 			d.Short = true
@@ -542,13 +556,19 @@ SELECT bound_credits FROM promo_credit_holds
 				}
 			}
 			d.Held = true
+			card, err := cardFunded()
+			if err != nil {
+				return err
+			}
+			// card_funded only ever rises: one card-funded attempt marks the
+			// request (SPEC-005 §7.9).
 			_, err = conn.ExecContext(ctx, `
 UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc = NULL,
        after_credit_id = CASE WHEN status = 'charged' THEN COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0) ELSE after_credit_id END,
        open_attempts = CASE WHEN status = 'active' AND process_epoch = ?3 THEN open_attempts + 1 ELSE 1 END,
-       status = 'active', process_epoch = ?3
+       status = 'active', process_epoch = ?3, card_funded = MAX(card_funded, ?6)
  WHERE account_id = ?4 AND request_id = ?5`,
-				bound+usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch(), accountID, requestID)
+				bound+usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch(), accountID, requestID, boolInt(card))
 			if err != nil {
 				return fmt.Errorf("prepaid: reopen hold: %w", err)
 			}
@@ -570,10 +590,14 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 		if err != nil {
 			return err
 		}
+		card, err := cardFunded()
+		if err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `
-INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, created_at_utc, process_epoch)
-VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), 'active', ?, ?)`,
-			accountID, requestID, model, usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch()); err != nil {
+INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, created_at_utc, process_epoch, card_funded)
+VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), 'active', ?, ?, ?)`,
+			accountID, requestID, model, usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch(), boolInt(card)); err != nil {
 			return fmt.Errorf("prepaid: insert hold: %w", err)
 		}
 		if err := finishKeyAdmissionTx(ctx, conn, &ka, now); err != nil {
@@ -728,7 +752,7 @@ func (s *Store) chargePrepaidHold(ctx context.Context, accountID, requestID, clo
 	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var credits, providerCredits int64
-		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(gross_credits), 0), COALESCE(SUM(provider_credits), 0) FROM spec022_payable_request_credits lrc WHERE`+prepaidRequestRowsSQL,
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(gross_credits), 0), COALESCE(SUM(provider_credits), 0) FROM spec022_qualified_request_credits lrc WHERE`+prepaidRequestRowsSQL,
 			accountID, requestID).Scan(&credits, &providerCredits); err != nil {
 			return fmt.Errorf("prepaid: charge amount: %w", err)
 		}
@@ -768,6 +792,17 @@ ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + excluded.s
 			eligibleUSDC, err := debitCryptoHeadroomTx(ctx, conn, accountID, usdcCharge)
 			if err != nil {
 				return err
+			}
+			// The classification at admission used the hold's bound. A charge
+			// that crypto deposits do not cover marks the request as well,
+			// also when it is larger than that bound.
+			if eligibleUSDC < usdcCharge {
+				if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_holds SET card_funded = 1
+ WHERE account_id = ?1 AND request_id = ?2 AND card_funded = 0
+   AND EXISTS (SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)`, accountID, requestID); err != nil {
+					return fmt.Errorf("prepaid: classify charged hold: %w", err)
+				}
 			}
 			eligiblePaidUSDC := min(paidBackedUSDC, eligibleUSDC)
 			if eligiblePaidUSDC > 0 {

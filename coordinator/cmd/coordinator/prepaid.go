@@ -86,6 +86,8 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 			MinTopUpCredits:                  cfg.Prepaid.Stripe.EffectiveMinTopUpCredits(),
 			MaxTopUpCredits:                  cfg.Prepaid.Stripe.EffectiveMaxTopUpCredits(),
 			AutoRechargeMaxMonthlyCapCredits: cfg.Prepaid.Stripe.EffectiveAutoRechargeMaxMonthlyCapCredits(),
+			TopUpLimit24hCredits:             cfg.Prepaid.Stripe.EffectiveTopUpLimit24hCredits(),
+			TopUpLimit30dCredits:             cfg.Prepaid.Stripe.EffectiveTopUpLimit30dCredits(),
 			WebhookTolerance:                 time.Duration(cfg.Prepaid.Stripe.EffectiveWebhookToleranceSeconds()) * time.Second,
 			UnlimitedMonthlyPriceID:          cfg.Prepaid.Stripe.UnlimitedMonthlyPriceID,
 			UnlimitedAnnualPriceID:           cfg.Prepaid.Stripe.UnlimitedAnnualPriceID,

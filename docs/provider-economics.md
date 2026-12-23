@@ -115,7 +115,8 @@ Default: **500,000 credits.**
 
 Settlement only produces a payout record for providers whose accumulated
 `providerCredits` meets or exceeds this threshold
-(`billing/settlement.go:62-66`, `HAVING SUM(provider_credits) >= ?`).
+(`billing/settlement.go`, `RunSettlement`). Credits that were released from a
+voided payout record settle in the next run, also below the threshold.
 
 ### Settlement cadence
 
@@ -133,6 +134,16 @@ the job to execute — it is checked inside the timer loop at
 **In plain language:** credits accumulate all week; at Monday 00:00 UTC the
 coordinator sweeps unsettled credits for every provider over the threshold and
 marks them `ready` for payout.
+
+A credit is swept only once it is old enough (SPEC-005 §7.9):
+`settlement.min_credit_age_hours` (default 0) applies to every credit, and
+`settlement.card_funded_hold_hours` (default 720, 30 days) to credits of
+requests paid from card top-ups. A younger credit is not lost: the first weekly
+sweep after its period includes it. The earnings endpoint shows these credits as
+`maturing_credits` and `usdc_maturing`. While the payment behind a card-funded
+credit is under review, the credit waits whatever its age, and the endpoint shows
+it as `held_credits` and `usdc_held` instead. If it was already in a payout that
+was not sent, your other credits of that payout move to the next weekly sweep.
 
 **v1 payout boundary (SPEC-005 AC-DOCS-HONESTY / OQ-4).** v1 accrues credits
 and emits payout-ready rows; the actual payout rail (USDC settlement) requires

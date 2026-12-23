@@ -40,6 +40,10 @@ const (
 	DefaultStripeMaxTopUpCredits int64 = 500_000_000
 	// DefaultStripeAutoRechargeMaxMonthlyCapCredits is $10,000.00 in micro-USD credits.
 	DefaultStripeAutoRechargeMaxMonthlyCapCredits int64 = 10_000_000_000
+	// DefaultStripeTopUpLimit24hCredits is $500.00 of card top-ups per account in 24 hours.
+	DefaultStripeTopUpLimit24hCredits int64 = 500_000_000
+	// DefaultStripeTopUpLimit30dCredits is $2,000.00 of card top-ups per account in 30 days.
+	DefaultStripeTopUpLimit30dCredits int64 = 2_000_000_000
 	// DefaultStripeWebhookToleranceSeconds is the replay window for Stripe-Signature timestamps (5 minutes).
 	DefaultStripeWebhookToleranceSeconds = 300
 )
@@ -144,6 +148,12 @@ type PrepaidStripeConfig struct {
 	MaxTopUpCredits                  int64  `yaml:"max_topup_credits"`
 	AutoRechargeMaxMonthlyCapCredits int64  `yaml:"auto_recharge_max_monthly_cap_credits"`
 	WebhookToleranceSeconds          int    `yaml:"webhook_tolerance_seconds"`
+	// TopUpLimit24hCredits and TopUpLimit30dCredits are rolling per-account
+	// limits on card top-ups, checkout and auto-recharge together, in
+	// micro-USD credits. Unset means $500 and $2,000; 0 turns a limit off.
+	// A payment that already happened is credited whatever they say.
+	TopUpLimit24hCredits *int64 `yaml:"topup_limit_24h_credits"`
+	TopUpLimit30dCredits *int64 `yaml:"topup_limit_30d_credits"`
 	// Unlimited Plan card subscription prices (SPEC-005 I.10). Each is a
 	// Stripe Price id; checkout checks its amount and interval against the
 	// plan price in code before use. Unset ids turn that card mode off.
@@ -199,6 +209,22 @@ func (s PrepaidStripeConfig) EffectiveAutoRechargeMaxMonthlyCapCredits() int64 {
 		return s.AutoRechargeMaxMonthlyCapCredits
 	}
 	return DefaultStripeAutoRechargeMaxMonthlyCapCredits
+}
+
+// EffectiveTopUpLimit24hCredits returns the rolling 24-hour card top-up limit, 0 when off.
+func (s PrepaidStripeConfig) EffectiveTopUpLimit24hCredits() int64 {
+	if s.TopUpLimit24hCredits != nil {
+		return *s.TopUpLimit24hCredits
+	}
+	return DefaultStripeTopUpLimit24hCredits
+}
+
+// EffectiveTopUpLimit30dCredits returns the rolling 30-day card top-up limit, 0 when off.
+func (s PrepaidStripeConfig) EffectiveTopUpLimit30dCredits() int64 {
+	if s.TopUpLimit30dCredits != nil {
+		return *s.TopUpLimit30dCredits
+	}
+	return DefaultStripeTopUpLimit30dCredits
 }
 
 // EffectiveWebhookToleranceSeconds returns the configured webhook replay window or 300 seconds.
@@ -547,6 +573,17 @@ func (c Config) validatePrepaidStripe() error {
 		return fmt.Errorf("prepaid.stripe.auto_recharge_max_monthly_cap_credits must be >= 0")
 	}
 	minTopUp := s.EffectiveMinTopUpCredits()
+	for _, l := range []struct {
+		key   string
+		value int64
+	}{
+		{"topup_limit_24h_credits", s.EffectiveTopUpLimit24hCredits()},
+		{"topup_limit_30d_credits", s.EffectiveTopUpLimit30dCredits()},
+	} {
+		if l.value < 0 || (l.value > 0 && l.value < minTopUp) {
+			return fmt.Errorf("prepaid.stripe.%s must be 0 (off) or >= min_topup_credits", l.key)
+		}
+	}
 	maxTopUp := s.EffectiveMaxTopUpCredits()
 	maxCap := s.EffectiveAutoRechargeMaxMonthlyCapCredits()
 	if minTopUp < 1_000_000 || minTopUp%10_000 != 0 {

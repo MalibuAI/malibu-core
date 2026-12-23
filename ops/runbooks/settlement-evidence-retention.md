@@ -25,7 +25,8 @@ The job works on whole requests. A request leaves hot storage only when every
 one of these is true:
 
 - No ledger credit for the request is quarantined.
-- Every credit is payable (`spec022_payable_request_credits`).
+- Every credit qualifies for payment (`spec022_qualified_request_credits`),
+  whether or not it has matured (SPEC-005 §7.9).
 - No credit has a force-credit hold or any other quarantine resolution.
 - Every credit is either unsettled with no payout id, or settled into a
   `ready` or `consumed` (never `voided`) payout. Since SPEC-022 v0.4.5 a

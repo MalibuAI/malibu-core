@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
@@ -42,6 +43,14 @@ import (
 // reverse direction is FORBIDDEN (import-graph test enforces).
 type PayoutClaimer interface {
 	ClaimPayoutReady(ctx context.Context, payoutID int64, expectedGrossCredits int64, payoutExternalID, payoutCurrency string) (bool, error)
+	// RevalidatePayoutReadyTx runs the claim's source-credit check on the
+	// transaction that allocates an attempt. It writes nothing.
+	RevalidatePayoutReadyTx(ctx context.Context, conn *sql.Conn, payoutID int64, span *billing.PayoutSourceSpan) (billing.PayoutReadyCheck, error)
+	// PayoutVoider releases the source credits of a row that waits for some of
+	// them.
+	PayoutVoider
+	// PayoutCheckInputs changes when a failed source check may have ended.
+	PayoutCheckInputs(ctx context.Context, payoutID int64) (string, error)
 }
 
 // AddressReader is a thin alias to billing.PayoutAddressReader so
@@ -545,7 +554,7 @@ func (r *Runner) RunOnce(ctx context.Context) (string, error) {
 		Str("ts_utc", now.Format(time.RFC3339Nano)).
 		Send()
 
-	paid, capped, failed, skipped, skippedFunds := 0, 0, 0, 0, 0
+	paid, capped, failed, skipped, skippedFunds, onHold, released := 0, 0, 0, 0, 0, 0, 0
 	defer func() {
 		// §7.1 payout_run_finished — full field set per
 		// codex round-1 [arch:3.4] closure.
@@ -561,6 +570,8 @@ func (r *Runner) RunOnce(ctx context.Context) (string, error) {
 			Int("failed", failed).
 			Int("skipped_no_addr", skipped).
 			Int("skipped_funds", skippedFunds).
+			Int("on_hold", onHold).
+			Int("released", released).
 			Str("error_text", "").
 			Send()
 	}()
@@ -652,7 +663,8 @@ func (r *Runner) RunOnce(ctx context.Context) (string, error) {
 
 	// §4.3 step 1: SELECT ready rows.
 	hotWallet := r.opts.Security.HotWalletAddress
-	rows, err := SelectReadyPayouts(ctx, r.opts.DB, hotWallet, now.Format(time.RFC3339Nano), snap.MaxRowsPerRun)
+	nowText := now.Format(time.RFC3339Nano)
+	rows, err := SelectReadyPayouts(ctx, r.opts.DB, hotWallet, nowText, snap.MaxRowsPerRun)
 	if err != nil {
 		return runID, fmt.Errorf("SelectReadyPayouts: %w", err)
 	}
@@ -672,8 +684,27 @@ func (r *Runner) RunOnce(ctx context.Context) (string, error) {
 	r.runningBalance, _ = r.currentHotWalletUSDCBalance(ctx)
 	defer func() { r.runningBalance = nil }()
 
+	// max_rows_per_run counts the rows the cycle works on. A row that cannot
+	// be sent as it stands (over the per-payout cap, on a payment hold, or
+	// failing the source-credit check) does not count, so the rows behind it
+	// get their turn: the loop then reads the next page.
+	worked, lastID := 0, int64(0)
 rowLoop:
-	for _, row := range rows {
+	for worked < snap.MaxRowsPerRun {
+		if len(rows) == 0 {
+			if lastID == 0 {
+				break
+			}
+			if rows, err = selectReadyPayoutsAfter(ctx, r.opts.DB, hotWallet, nowText, lastID, snap.MaxRowsPerRun-worked); err != nil {
+				return runID, fmt.Errorf("SelectReadyPayouts: %w", err)
+			}
+			if len(rows) == 0 {
+				break
+			}
+		}
+		row := rows[0]
+		rows, lastID = rows[1:], row.PayoutID
+		worked++
 		// FULL-r1 [full-code:r1-2] HIGH closure: halt may be
 		// requested mid-cycle (the chain-balance worker calls
 		// RequestHalt on payout_chain_balance_drift_negative). Gate
@@ -743,6 +774,16 @@ rowLoop:
 			// emissions on subsequent fresh rows.
 		case rowOutcomeCapped:
 			capped++
+			worked--
+		case rowOutcomeOnHold:
+			onHold++
+			worked--
+		case rowOutcomeReleased:
+			released++
+			worked--
+		case rowOutcomeSourceMismatch:
+			failed++
+			worked--
 		case rowOutcomeDailyCapTripped:
 			// Step 4 r5 [code:r5-2] HIGH closure: daily cap trip halts
 			// all subsequent rows in this cycle per SPEC §4.3 step 4.
@@ -996,6 +1037,15 @@ const (
 	// + daily-cap rows on low balance. The correct authority layer
 	// is inside the broadcast path, after the cap/state decisions.
 	rowOutcomeInsufficientFunds
+	// rowOutcomeOnHold: a source credit's buyer account is on a payment hold
+	// (SPEC-005 §7.9). The row waits, nothing was written.
+	rowOutcomeOnHold
+	// rowOutcomeReleased: the row was voided and its source credits released,
+	// because some of them are on hold or not payable (§4.3 step 5a).
+	rowOutcomeReleased
+	// rowOutcomeSourceMismatch: the row fails the source-credit check (§4.3
+	// step 5a) and stays ready until the operator repairs or voids it.
+	rowOutcomeSourceMismatch
 	rowOutcomeFailed
 	rowOutcomeSkipped
 )
@@ -1313,6 +1363,20 @@ func (r *Runner) pollCancelOnce(ctx context.Context, runID string, cancel Attemp
 }
 
 func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, row ReadyRow, amount int64) (rowOutcome, error) {
+	// §4.3 step 5a, before the write connection is taken: a row known to wait is
+	// not checked again yet, and the span of its source credits bounds the check
+	// below.
+	inputs, err := r.opts.Claimer.PayoutCheckInputs(ctx, row.PayoutID)
+	if err != nil {
+		return rowOutcomeFailed, err
+	}
+	if outcome, known, err := knownSourceCheck(ctx, r.opts.DB, row.PayoutID, inputs, r.opts.NowFn()); err != nil || known {
+		return outcome, err
+	}
+	span, err := r.opts.Claimer.PayoutSourceSpan(ctx, row.PayoutID)
+	if err != nil {
+		return rowOutcomeFailed, err
+	}
 	conn, err := r.opts.DB.Conn(ctx)
 	if err != nil {
 		return rowOutcomeFailed, fmt.Errorf("Conn: %w", err)
@@ -1342,6 +1406,30 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 	if staleCount > 0 {
 		r.emitInvariantViolation(row.PayoutID, "stale_unbroadcast_attempt", fmt.Sprintf("count=%d", staleCount))
 		return rowOutcomeFailed, fmt.Errorf("stale unbroadcast attempts present (%d) — HALT per §4.3 step 4", staleCount)
+	}
+
+	// §4.3 step 5a — the claim's source-credit check, before anything is
+	// signed. The row was selected before this transaction began, so its
+	// status is read again here too. It runs before the cap and balance
+	// checks: those end the cycle, and a row that cannot be sent must not.
+	check, err := r.opts.Claimer.RevalidatePayoutReadyTx(ctx, conn, row.PayoutID, span)
+	if err != nil {
+		return rowOutcomeFailed, fmt.Errorf("RevalidatePayoutReadyTx: %w", err)
+	}
+	if !check.Ready {
+		return rowOutcomeSkipped, nil
+	}
+	if !check.SourcesValid || check.OnHold {
+		outcome, emit, err := r.holdRowTx(ctx, conn, runID, row, check, span, inputs)
+		if err != nil {
+			return rowOutcomeFailed, err
+		}
+		if err := sqliteutil.Commit(ctx, conn); err != nil {
+			return rowOutcomeFailed, fmt.Errorf("COMMIT source check: %w", err)
+		}
+		committed = true
+		emit()
+		return outcome, nil
 	}
 
 	// §4.3 step 4 per-day cap re-check (reservation-aware).
@@ -2034,6 +2122,111 @@ func (r *Runner) markConfirmedStandalone(ctx context.Context, payoutID int64, at
 	}
 	committed = true
 	return n, nil
+}
+
+// sourceCheckEvery is how long the result of a failed source check stands while
+// its inputs do not change.
+const sourceCheckEvery = time.Hour
+
+// knownSourceCheck returns the recorded outcome of a row whose source check is
+// not due again.
+func knownSourceCheck(ctx context.Context, db *sql.DB, payoutID int64, inputs string, now time.Time) (rowOutcome, bool, error) {
+	var state, next, seen string
+	err := db.QueryRowContext(ctx, `SELECT state, next_check_at_utc, inputs FROM payout_source_checks WHERE payout_id = ?`, payoutID).Scan(&state, &next, &seen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return rowOutcomeFailed, false, nil
+	}
+	if err != nil {
+		return rowOutcomeFailed, false, fmt.Errorf("source check: read: %w", err)
+	}
+	if at, err := time.Parse(time.RFC3339Nano, next); err != nil || !now.Before(at) || seen != inputs {
+		return rowOutcomeFailed, false, nil
+	}
+	if state == "on_hold" {
+		return rowOutcomeOnHold, true, nil
+	}
+	return rowOutcomeSourceMismatch, true, nil
+}
+
+// holdRowTx handles a row that cannot be sent because of its source credits
+// (§4.3 step 5a). When some of them are on a payment hold or not payable any
+// more and no attempt exists, the row is voided through the §4.6a path: the
+// other credits settle again in the next run and the held ones wait on their
+// own. Any other row stays ready and unsent. emit logs the result once the
+// caller has committed.
+func (r *Runner) holdRowTx(ctx context.Context, conn *sql.Conn, runID string, row ReadyRow, check billing.PayoutReadyCheck, span *billing.PayoutSourceSpan, inputs string) (rowOutcome, func(), error) {
+	now := r.opts.NowFn().UTC()
+	if check.OnHold || check.Unpayable {
+		reason := "a source credit is on a payment hold"
+		if check.Unpayable {
+			reason = "a source credit is not payable"
+		}
+		void, err := voidReadyRowTx(ctx, conn, r.opts.Claimer, span, voidReadyInput{
+			payoutID: row.PayoutID, reason: reason, actor: autoReleaseActor,
+			key: fmt.Sprintf("%s%d", autoReleaseKeyPrefix, row.PayoutID), now: now,
+		})
+		switch {
+		case err == nil:
+			if _, err := conn.ExecContext(ctx, `DELETE FROM payout_source_checks WHERE payout_id = ?`, row.PayoutID); err != nil {
+				return rowOutcomeFailed, nil, fmt.Errorf("source check: clear: %w", err)
+			}
+			return rowOutcomeReleased, func() { r.emitReadyReleased(runID, void, check.Unpayable) }, nil
+		case errors.Is(err, errVoidAttemptExists), errors.Is(err, billing.ErrPayoutSourcesRolledUp):
+			// The row stays; the operator sees it in the card review.
+		default:
+			return rowOutcomeFailed, nil, fmt.Errorf("release source credits: %w", err)
+		}
+	}
+	state, outcome := "mismatch", rowOutcomeSourceMismatch
+	if check.SourcesValid {
+		state, outcome = "on_hold", rowOutcomeOnHold
+	}
+	var paged string
+	if err := conn.QueryRowContext(ctx, `SELECT paged_at_utc FROM payout_source_checks WHERE payout_id = ?`, row.PayoutID).Scan(&paged); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return rowOutcomeFailed, nil, fmt.Errorf("source check: read page: %w", err)
+	}
+	page := false
+	if !check.SourcesValid {
+		at, err := time.Parse(time.RFC3339Nano, paged)
+		page = err != nil || now.Sub(at) >= 24*time.Hour
+	}
+	if page {
+		paged = now.Format(time.RFC3339Nano)
+	}
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO payout_source_checks (payout_id, state, next_check_at_utc, inputs, paged_at_utc) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(payout_id) DO UPDATE SET state = excluded.state, next_check_at_utc = excluded.next_check_at_utc, inputs = excluded.inputs, paged_at_utc = excluded.paged_at_utc`,
+		row.PayoutID, state, now.Add(sourceCheckEvery).Format(time.RFC3339Nano), inputs, paged); err != nil {
+		return rowOutcomeFailed, nil, fmt.Errorf("source check: record: %w", err)
+	}
+	return outcome, func() {
+		if page {
+			r.emitInvariantViolation(row.PayoutID, "source_credit_mismatch", check.Detail)
+		}
+	}, nil
+}
+
+// emitReadyReleased reports a row the runner voided. A credit that is not
+// payable for another reason than a payment hold needs the operator.
+func (r *Runner) emitReadyReleased(runID string, void voidReadyResponse, unpayable bool) {
+	ev, severity := r.opts.Logger.Warn(), "WARN"
+	if unpayable {
+		ev, severity = r.opts.Logger.Error(), "PAGE"
+	}
+	ev.Str("event", "payout_ready_released").
+		Str("severity", severity).
+		Str("run_id", runID).
+		Int64("payout_id", void.PayoutID).
+		Str("provider_id", void.ProviderID).
+		Int64("provider_credits", void.ProviderCredits).
+		Int64("released_credit_count", void.ReleasedCreditCount).
+		Int64("released_provider_credits", void.ReleasedProviderCredits).
+		Int64("withheld_credit_count", void.WithheldCreditCount).
+		Int64("withheld_provider_credits", void.WithheldProviderCredits).
+		Int64("integrity_held_credit_count", void.IntegrityHeldCreditCount).
+		Int64("integrity_held_provider_credits", void.IntegrityHeldProviderCredits).
+		Str("ts_utc", void.VoidedAtUTC).
+		Send()
 }
 
 // emitInvariantViolation centralises §7.1 PAGE event emission.

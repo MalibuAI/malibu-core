@@ -64,3 +64,4 @@ provider_payout_address_challenge	info-event
 provider_payout_address_challenge_rejected	info-event
 provider_payout_address_nonces	db-table
 provider_payout_addresses	db-table
+payout_runner audit-actor

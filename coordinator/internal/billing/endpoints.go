@@ -750,12 +750,14 @@ func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
 	}
 	currentHour := earningsHourKey(currentMondayUTC(time.Now().UTC()))
 	resp := map[string]any{
-		"total_gross_credits":             h.sum(ctx, `SELECT COALESCE(SUM(gross_credits), 0)`+rolled("gross_credits", "")+` FROM spec022_payable_request_credits`),
-		"total_provider_credits":          h.sum(ctx, `SELECT COALESCE(SUM(provider_credits), 0)`+rolled("provider_credits", "")+` FROM spec022_payable_request_credits`),
-		"total_operator_credits":          h.sum(ctx, `SELECT COALESCE(SUM(gross_credits - provider_credits), 0)`+rolled("gross_credits - provider_credits", "")+` FROM spec022_payable_request_credits`),
-		"current_window_provider_credits": h.sum(ctx, `SELECT COALESCE(SUM(provider_credits), 0)`+rolled("provider_credits", " WHERE hour_utc >= ?")+` FROM spec022_payable_request_credits WHERE `+sqliteTimeSince("ts_utc"), currentHour, current),
-		"pending_payout_count":            h.sum(ctx, `SELECT COUNT(*) FROM ledger_payout_ready WHERE status='ready'`),
-		"pending_payout_credits":          h.sum(ctx, `SELECT SUM(provider_credits) FROM ledger_payout_ready WHERE status='ready'`),
+		"total_gross_credits":             h.sum(ctx, `SELECT COALESCE(SUM(gross_credits), 0)`+rolled("gross_credits", "")+` FROM spec022_qualified_request_credits`),
+		"total_provider_credits":          h.sum(ctx, `SELECT COALESCE(SUM(provider_credits), 0)`+rolled("provider_credits", "")+` FROM spec022_qualified_request_credits`),
+		"total_operator_credits":          h.sum(ctx, `SELECT COALESCE(SUM(gross_credits - provider_credits), 0)`+rolled("gross_credits - provider_credits", "")+` FROM spec022_qualified_request_credits`),
+		"current_window_provider_credits": h.sum(ctx, `SELECT COALESCE(SUM(provider_credits), 0)`+rolled("provider_credits", " WHERE hour_utc >= ?")+` FROM spec022_qualified_request_credits WHERE `+sqliteTimeSince("ts_utc"), currentHour, current),
+		// Credits an operator voided for good; the totals include them too.
+		"voided_provider_credits": h.sum(ctx, `SELECT COALESCE(SUM(provider_credits), 0) FROM card_funding_decisions WHERE action = 'void_credits'`),
+		"pending_payout_count":    h.sum(ctx, `SELECT COUNT(*) FROM ledger_payout_ready WHERE status='ready'`),
+		"pending_payout_credits":  h.sum(ctx, `SELECT SUM(provider_credits) FROM ledger_payout_ready WHERE status='ready'`),
 		// SPEC-005 v0.4 §11.6.5 OPEN_PREDICATE — `quarantined_count`
 		// surfaces ONLY open quarantines (not force_void-resolved).
 		// Force-voided rows are resolved-and-excluded.
@@ -767,6 +769,14 @@ SELECT COUNT(*) FROM ledger_request_credits lrc
 		"fault_count":                       h.sum(ctx, `SELECT COUNT(*) + COALESCE((SELECT SUM(credit_count) FROM ledger_settled_rollups WHERE fault_flag != 'none'), 0) FROM ledger_request_credits WHERE fault_flag != 'none'`),
 		"last_reconciliation_delta_credits": h.sum(ctx, `SELECT reconciliation_delta_credits FROM ledger_reconciliation_runs ORDER BY started_at_utc DESC, id DESC LIMIT 1`),
 		"settlement_verdict_counters":       settlementVerdictCounters,
+	}
+	// SPEC-005 §7.9: qualified credits that are not payable yet. The totals
+	// above include them. Left out while the figures are being rebuilt.
+	if waiting, ok, err := h.store.providerWaitingCredits(ctx, ""); err != nil {
+		h.log.Warn().Err(err).Msg("waiting credits unavailable")
+	} else if ok {
+		resp["maturing_provider_credits"] = waiting.ageing
+		resp["held_provider_credits"] = waiting.held
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -829,7 +839,7 @@ SELECT lrc.provider_id AS provider_id,
        MAX(lrc.attestation_class) AS attestation,
        SUM(CASE WHEN payable.id IS NOT NULL THEN 1 ELSE 0 END) AS payable_rows
   FROM ledger_request_credits lrc
-  LEFT JOIN spec022_payable_request_credits payable ON payable.id = lrc.id
+  LEFT JOIN spec022_qualified_request_credits payable ON payable.id = lrc.id
  WHERE lrc.provider_id > ?
  GROUP BY lrc.provider_id
 UNION ALL
@@ -946,7 +956,7 @@ func (h *handler) reconcile(w http.ResponseWriter, r *http.Request) {
 	// days, so whole rollup hours) stay in the provider gross.
 	providerGross, err := h.sumErr(ctx, `SELECT COALESCE(SUM(gross_credits), 0)
      + COALESCE((SELECT SUM(gross_credits) FROM ledger_settled_rollups WHERE hour_utc >= ? AND hour_utc < ?), 0)
-  FROM spec022_payable_request_credits WHERE `+sqliteTimeRange("ts_utc"), earningsHourKey(from), earningsHourKey(to), sqliteTimeText(from), sqliteTimeText(to))
+  FROM spec022_qualified_request_credits WHERE `+sqliteTimeRange("ts_utc"), earningsHourKey(from), earningsHourKey(to), sqliteTimeText(from), sqliteTimeText(to))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
@@ -958,7 +968,7 @@ func (h *handler) reconcile(w http.ResponseWriter, r *http.Request) {
 	}
 	splitDelta, err := h.sumErr(ctx, `
 SELECT COUNT(*)
-  FROM spec022_payable_request_credits lrc
+  FROM spec022_qualified_request_credits lrc
   LEFT JOIN ledger_operator_credits loc ON loc.request_credit_id = lrc.id
  WHERE `+sqliteTimeRange("lrc.ts_utc")+`
    AND (loc.id IS NULL OR lrc.provider_credits + loc.operator_credits != lrc.gross_credits)`,
@@ -1364,6 +1374,20 @@ func (h *handler) writeProviderEarnings(w http.ResponseWriter, r *http.Request, 
 	}
 	if lastPaidJobAt != "" {
 		resp["last_paid_job_at_utc"] = lastPaidJobAt
+	}
+	// Earned credits that are not payable yet (SPEC-005 §7.9) are in none of
+	// the figures above. The fields are left out while the figures are being
+	// rebuilt or the read fails, so a client never shows a wrong zero.
+	if waiting, ok, err := h.store.providerWaitingCredits(ctx, providerID); err != nil {
+		h.log.Warn().Err(err).Str("provider_id", providerID).Msg("provider waiting credits unavailable")
+	} else if ok {
+		resp["maturing_credits"] = waiting.ageing
+		resp["usdc_maturing"] = providerCreditsToUSDC(waiting.ageing)
+		if waiting.earliest != "" {
+			resp["maturing_earliest_at_utc"] = waiting.earliest
+		}
+		resp["held_credits"] = waiting.held
+		resp["usdc_held"] = providerCreditsToUSDC(waiting.held)
 	}
 	idlePrewarm := statsprewarm.Summary{
 		EventsLast1h:        map[string]int64{},
@@ -1832,7 +1856,7 @@ const lastPaidRequestAtLookback = 7 * 24 * time.Hour
 // The provider_id, ts_utc index bounds the walk to that window.
 func lastPaidRequestAt(ctx context.Context, q sqlQueryer, providerID string, now time.Time) (string, error) {
 	var raw sql.NullString
-	err := q.QueryRowContext(ctx, `SELECT ts_utc FROM spec022_payable_request_credits
+	err := q.QueryRowContext(ctx, `SELECT ts_utc FROM spec022_qualified_request_credits
 WHERE provider_id=? AND ts_utc >= ? AND provider_credits > 0 ORDER BY ts_utc DESC LIMIT 1`,
 		providerID, sqliteTimeText(now.Add(-lastPaidRequestAtLookback))).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !raw.Valid) {

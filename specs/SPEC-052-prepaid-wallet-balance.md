@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.9.1
+**Version:** 0.11.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.9.1",
+  "version": "0.11.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -361,6 +361,65 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     (allowlisted to `malibu.tech` / `*.malibu.tech` and dev loopback, mapping
     `api.<domain>` from `X-MacProvider-Prepaid-Resource-URL` to `<domain>`,
     defaulting to `https://malibu.tech`).
+  - **Limits.** Before any Stripe call the coordinator checks two rolling
+    per-account limits on card top-ups: `prepaid.stripe.topup_limit_24h_credits`
+    (default `$500`) and `prepaid.stripe.topup_limit_30d_credits` (default
+    `$2,000`); `0` turns a limit off. They count checkout and auto-recharge
+    payments together, by the amount charged, and top-ups that were started and
+    are not finished; a refund or dispute gives no room back. A top-up that reaches a limit
+    exactly is allowed. A payment leaves a window once it is as old as the
+    window. A refusal is `403 topup_limit_reached` (`invalid_request_error`), and
+    its message names the limit, its window and the amount that still fits, or that
+    nothing fits when less than the minimum top-up is left. When the top-up would
+    fit without started ones that cannot be replaced, the message says that an
+    earlier top-up is pending and when it stops counting at the latest. The gateway
+    relays code and message, and `409 idempotency_key_reused`.
+  - **Reservations.** The transaction that checks the limits also reserves the
+    amount in `card_topup_reservations`. A reservation ends when the payment is
+    credited (it then counts as paid, once), when Stripe reports the session
+    expired, when Stripe refused to create the session or charge, or 50 minutes
+    after it was made. While it is not known whether Stripe created one (a
+    timeout, a cancelled request, a 5xx, an idempotency conflict), the
+    reservation stays until that time. Sessions are created with `expires_at`
+    35 minutes ahead.
+    A checkout `Idempotency-Key` names one account, amount, card option and promo
+    code: the key with another of them, or of a paid top-up, is `409 idempotency_key_reused`.
+    Repeating the request while its session has two minutes or more left uses the
+    same reservation and the same Stripe key, and returns the session when Stripe
+    reports it `open`. When that session has ended, or the first request left none,
+    the reservation is released and the request starts a new one. When Stripe
+    answers the repeat with a server error, two minutes or more after the first
+    request, the coordinator reads the customer's checkout sessions with that
+    `metadata[reservation_id]`: one that exists is treated as above, and without one
+    the reservation is released and a new one started. The session is
+    recorded on its reservation before its URL is returned; when that is not
+    possible the coordinator expires the session, releases the reservation and
+    answers `503`.
+    Unfinished checkouts of an account may stand side by side while they fit.
+    When a new checkout fits only without them, the coordinator expires them at
+    Stripe, releases those that Stripe expired, and checks once more. A
+    session that Stripe reports as expired already counts as such. When one cannot
+    be expired, the refusal names the amount that fits beside it.
+  - **Disputed cards.** A checkout is refused with `403 stripe_account_frozen`
+    when the account has used a card (by Stripe card fingerprint) that has an
+    open or lost dispute on any account. The disputed payment's card is the one
+    recorded in `prepaid_stripe_payments.card_fingerprint`, or in
+    `unlimited_subscription_invoices.card_fingerprint` for an Unlimited
+    subscription payment; a payment without a recorded card is matched through its
+    account's cards where that is unambiguous. When the card could not be read as
+    the payment was credited, the coordinator repeats the lookup, beside its other work and with a time limit,
+    at most 50 times, with waits that double from one minute to one
+    hour (about 45 hours in all), and logs when it gives up. A payment
+    that is credited to an account that used such a card is logged as
+    `card_dispute_card_reused` (severity=WARN). An operator
+    can release a card for one account (`POST
+    /admin/accounts/card-review/card` with `account_id`, `card_fingerprint`,
+    `dispute_ids`, `confirm`, `reason` and an `Idempotency-Key`). The release covers the
+    disputes the card has at that time, which `dispute_ids` must name (`409
+    hold_changed` otherwise), and is recorded in
+    `card_funding_decisions` (SPEC-005 §7.9).
+  - **Product marker.** The session, its PaymentIntent and every auto-recharge
+    PaymentIntent carry `metadata[product] = balance_topup`.
 - **Signed webhooks (`POST /v1/webhooks/stripe`):**
   - Public gateway route, per-IP rate limited, 64 KiB body cap, requiring
     `Stripe-Signature` and proxying exact raw bytes to coordinator
@@ -373,6 +432,9 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     `payment_intent.succeeded` idempotently on both `prepaid_stripe_events.event_id`
     and `prepaid_payments.tx_hash = "stripe:<payment_intent_id>"` inside one
     `BEGIN IMMEDIATE` transaction.
+  - MUST credit every payment that passes the checks above, whatever the top-up
+    limits or a card's disputes say: they stop new charges only. A payment
+    without the product marker is credited too, and logged as a warning.
   - **Chargeback & affiliate safety (v1):** Stripe deposits do not grant crypto
     referral bonuses and are excluded from withdrawable crypto affiliate
     commissions and Partner-tier qualification. Monotonic unspent-crypto
@@ -406,6 +468,32 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     applies cooldown (`15m` after success; `15m -> 1h -> 6h` on failures), and
     trips a circuit breaker (`circuit_open = 1, enabled = 0`) after 3 consecutive
     failures or immediately on hard card declines so a declined card never loops.
+  - **Unknown outcome.** An attempt without a known outcome is repeated under its
+    key, with the amount and card it was started with, only within 23 hours of its
+    first request to Stripe; that time is recorded before the request is sent. It is
+    never repeated after that, once the account has another card or none, or once the
+    buyer switched auto-recharge off, even if it is on again. Instead, when a
+    recharge is due and five minutes passed since the last request, the coordinator
+    reads the customer's PaymentIntents with that `metadata[attempt_id]`:
+    - A paid one is credited and ends the attempt. One that is refunded or disputed
+      is not credited here; its webhooks record the payment and what followed.
+    - An unpaid one is cancelled. When Stripe confirms that, the attempt ends; when it
+      was paid meanwhile, it is credited.
+    - When there is none, the attempt ends only 24 hours after its first request.
+
+    An attempt that ends unpaid releases its reservation, and the next one has a new
+    key and the current settings. Until then, and while Stripe cannot be read in
+    full, nothing is charged, `last_error_code` is `stripe_outcome_pending`, and the
+    coordinator reads again after 15 minutes, or after one hour while only the 24
+    hours are missing. An attempt left open by a version without reservations is
+    handled the same way: its last recorded activity counts as the first request, and
+    the lookup starts at the customer's creation. An attempt whose payment was credited
+    meanwhile ends without another charge. All this comes before the monthly cap.
+  - A due recharge that would pass a card top-up limit, or whose account used a
+    disputed card, is not charged. The account keeps its settings, its
+    `last_error_code` is `topup_limit_reached` or `stripe_account_frozen`, and it is
+    checked again after one hour. The 30-day limit applies also where
+    `monthly_cap_usd` is higher.
 - **Ops activation note:** Enabling `prepaid.stripe` in production requires
   allowing `/internal/prepaid/stripe/` and `/internal/prepaid/auto-recharge` on
   the gateway→coordinator mTLS ingress allowlist.
@@ -417,6 +505,8 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.11.0 - SPEC-052-R008: started top-ups reserve their amount in the limits, checkout sessions last 35 minutes and their `Idempotency-Key` names one amount and an account's unpaid ones are replaced when needed; an operator can release a disputed card for an account; Unlimited subscription disputes name their card; one refusal code, `stripe_account_frozen`, for checkout and auto-recharge.
+- 0.10.0 - SPEC-052-R008: rolling 24-hour and 30-day card top-up limits (`topup_limit_reached`), refusal of card top-ups on accounts that used a card with an open or lost dispute, and the `balance_topup` product marker. Fleet holds record whether card money funds them (SPEC-005 §7.9).
 - 0.9.1 - SPEC-052-R008: account freezes (operator or Stripe early fraud warning, SPEC-005 §2.1f) refuse card payments with `stripe_account_frozen`.
 - 0.9.0 - Document optional `base_hd` per-account watch-only BIP-44 Base USDC deposit descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R007).
 - 0.8.0 - Align SPEC-052-R008 Stripe default minimum top-up to `$9.00` (matching the `$9` Starter Plan), expose bounded Malibu Plans `preset_amounts_usd` (`$9/$19/$49/$149`) on `GET /v1/balance`, and fix fallback Checkout redirect URLs to `/console/balance/?stripe=success|cancel` on allowlisted `malibu.tech` origins.

@@ -191,6 +191,7 @@ func (s *Store) ensureUnlimitedInvoicePromoColumns(ctx context.Context) error {
 		{"subtotal_cents", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN subtotal_cents INTEGER NOT NULL DEFAULT 0`},
 		{"discount_cents", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0`},
 		{"promo_code", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN promo_code TEXT NOT NULL DEFAULT ''`},
+		{"card_fingerprint", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN card_fingerprint TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, col := range cols {
 		exists, err := s.columnExists(ctx, "unlimited_subscription_invoices", col.name)
@@ -500,8 +501,12 @@ func insertSubInvoiceTx(ctx context.Context, conn *sql.Conn, op string, in Unlim
 	if subtotal <= 0 {
 		subtotal = in.AmountCents
 	}
-	return txExec(ctx, conn, op, `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id,stripe_subscription_id,account_id,stripe_customer_id,charge_id,payment_intent_id,amount_cents,invoice_kind,subtotal_cents,discount_cents,promo_code,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		in.InvoiceID, in.SubscriptionID, in.AccountID, in.CustomerID, chargeID, in.PaymentIntentID, in.AmountCents, unlimTrim(in.InvoiceKind), subtotal, max(in.DiscountCents, 0), NormalizePromoCode(in.PromoCode), now.Format(unlimTSFmt))
+	fp := unlimTrim(in.CardFingerprint)
+	if !cardFingerprintPattern.MatchString(fp) {
+		fp = ""
+	}
+	return txExec(ctx, conn, op, `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id,stripe_subscription_id,account_id,stripe_customer_id,charge_id,payment_intent_id,amount_cents,invoice_kind,subtotal_cents,discount_cents,promo_code,card_fingerprint,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		in.InvoiceID, in.SubscriptionID, in.AccountID, in.CustomerID, chargeID, in.PaymentIntentID, in.AmountCents, unlimTrim(in.InvoiceKind), subtotal, max(in.DiscountCents, 0), NormalizePromoCode(in.PromoCode), fp, now.Format(unlimTSFmt))
 }
 
 func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in UnlimitedInvoiceInput, now time.Time) (UnlimitedStatus, error) {

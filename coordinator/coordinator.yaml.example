@@ -294,6 +294,11 @@ rewards:
 settlement:
   cadence_days: 7
   min_payout_credits: 500000
+  # Age a provider credit reaches before a settlement window selects it, in
+  # hours (SPEC-005 §7.9). A younger credit waits for a later window. 0 is off.
+  min_credit_age_hours: 0
+  # The same for credits of requests paid from card top-ups. 720 is 30 days.
+  card_funded_hold_hours: 720
   startup_reconcile_window_hours: 24
   nightly_reconcile_window_days: 7
   recovery_grace_seconds: 30
@@ -331,6 +336,12 @@ billing:
 #         api_key: "env:TRONGRID_API_KEY"
 #         api_key_header: "TRON-PRO-API-KEY"
 #       - url: "https://tron-rpc.example.com"
+#   # Card top-ups (SPEC-052-R008). Rolling per-account limits, in credits
+#   # (1,000,000 = 1 USD); 0 turns a limit off. Read at startup only: restart the
+#   # coordinator after a change, SIGHUP does not apply it.
+#   stripe:
+#     topup_limit_24h_credits: 500000000
+#     topup_limit_30d_credits: 2000000000
 
 # SPEC-050 MALIBU stake allowance (#1062). Always on; the budget sets its size.
 # An account locks MALIBU its providers hold and gets a daily inference

@@ -77,8 +77,10 @@ var step3PathTable = append([]PathTableEntry{
 }, step2PathTable...)
 
 // step4PathTable extends step3PathTable with the §7.3 provider-
-// scoped read endpoint. Provider-token (NOT operator) auth.
+// scoped read endpoint (provider-token auth) and the §4.6a void of a
+// ready payout row (operator auth).
 var step4PathTable = append([]PathTableEntry{
+	{Method: http.MethodPost, Path: "/admin/payout/void-ready", Realm: RealmOperatorKey},
 	{Method: http.MethodGet, Path: "/providers/{provider_id}/payouts", Realm: RealmProviderToken},
 }, step3PathTable...)
 
@@ -342,7 +344,8 @@ func NewMuxStep3(opts Step3MuxOptions) (http.Handler, error) {
 // provider-token-authed payouts read endpoint dependency.
 type Step4MuxOptions struct {
 	Step3MuxOptions
-	Payouts *PayoutsHandler
+	Payouts   *PayoutsHandler
+	VoidReady *VoidReadyService
 }
 
 // NewMuxStep4 returns the Step 4 chi router with all Step 1+2+3
@@ -379,6 +382,9 @@ func NewMuxStep4(opts Step4MuxOptions) (http.Handler, error) {
 	}
 	if opts.Payouts == nil {
 		return nil, fmt.Errorf("payout.NewMuxStep4: Payouts handler required")
+	}
+	if opts.VoidReady == nil {
+		return nil, fmt.Errorf("payout.NewMuxStep4: VoidReady required")
 	}
 	if opts.RunNow == nil {
 		return nil, fmt.Errorf("payout.NewMuxStep4: RunNow controller required")
@@ -425,6 +431,12 @@ func NewMuxStep4(opts Step4MuxOptions) (http.Handler, error) {
 		"record-funding", opts.Runner, opts.Funding.ServeRecordFunding))
 	r.With(auth).Post("/admin/payout/record-orphan", withHaltObservability(
 		"record-orphan", opts.Runner, opts.Orphans.ServeRecordOrphan))
+	// §4.6a void-ready — explicit allow-during-halt.
+	r.With(auth).Post("/admin/payout/void-ready", withHaltObservability(
+		"void-ready", opts.Runner,
+		func(w http.ResponseWriter, req *http.Request) {
+			opts.VoidReady.ServeVoidReady(w, req, opts.Actor)
+		}))
 
 	if err := verifyPathTable(r, step4PathTable); err != nil {
 		return nil, err

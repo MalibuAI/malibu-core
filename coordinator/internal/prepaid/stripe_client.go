@@ -137,6 +137,10 @@ func newStripeAPIClient(baseURL, secretKey string) *stripeAPIClient {
 }
 
 func (c *stripeAPIClient) doForm(ctx context.Context, method, path string, form url.Values, idempotencyKey string, out any) (*stripeAPIError, error) {
+	return c.doFormMax(ctx, method, path, form, idempotencyKey, out, stripeAPIMaxResponseBytes)
+}
+
+func (c *stripeAPIClient) doFormMax(ctx context.Context, method, path string, form url.Values, idempotencyKey string, out any, maxBytes int64) (*stripeAPIError, error) {
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
@@ -157,11 +161,11 @@ func (c *stripeAPIClient) doForm(ctx context.Context, method, path string, form 
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, stripeAPIMaxResponseBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > stripeAPIMaxResponseBytes {
+	if int64(len(raw)) > maxBytes {
 		return nil, errors.New("stripe api response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -196,6 +200,14 @@ func (c *stripeAPIClient) CreateCustomer(ctx context.Context, accountID string) 
 	return resp.ID, nil
 }
 
+// A balance top-up session and every PaymentIntent of a top-up carry this
+// metadata, so that other card payments of the same customer can be told
+// apart (SPEC-052-R008).
+const (
+	stripeProductMetadataKey = "product"
+	stripeTopUpProduct       = "balance_topup"
+)
+
 type stripeCheckoutReq struct {
 	AccountID         string
 	CustomerID        string
@@ -206,6 +218,8 @@ type stripeCheckoutReq struct {
 	IdempotencyKey    string
 	SuccessURL        string
 	CancelURL         string
+	ReservationID     string
+	ExpiresAtUnix     int64
 }
 
 type stripeCheckoutResp struct {
@@ -227,9 +241,18 @@ func (c *stripeAPIClient) CreateCheckoutSession(ctx context.Context, r stripeChe
 	form.Set("metadata[account_id]", r.AccountID)
 	form.Set("metadata[credits]", strconv.FormatInt(r.Credits, 10))
 	form.Set("metadata[source]", "checkout")
+	form.Set("metadata["+stripeProductMetadataKey+"]", stripeTopUpProduct)
 	form.Set("payment_intent_data[metadata][account_id]", r.AccountID)
 	form.Set("payment_intent_data[metadata][credits]", strconv.FormatInt(r.Credits, 10))
 	form.Set("payment_intent_data[metadata][source]", "checkout")
+	form.Set("payment_intent_data[metadata]["+stripeProductMetadataKey+"]", stripeTopUpProduct)
+	if r.ExpiresAtUnix > 0 {
+		form.Set("expires_at", strconv.FormatInt(r.ExpiresAtUnix, 10))
+	}
+	if r.ReservationID != "" {
+		form.Set("metadata[reservation_id]", r.ReservationID)
+		form.Set("payment_intent_data[metadata][reservation_id]", r.ReservationID)
+	}
 	if promo := strings.TrimSpace(r.PromoCode); promo != "" {
 		// PAYG promos grant Spend-to-Unlock bonus credits (never Stripe Checkout coupons).
 		form.Set("metadata[promo_code]", promo)
@@ -246,6 +269,114 @@ func (c *stripeAPIClient) CreateCheckoutSession(ctx context.Context, r stripeChe
 	}
 	if resp.ID == "" || resp.URL == "" {
 		return stripeCheckoutResp{}, errors.New("stripe checkout session missing id or url")
+	}
+	return resp, nil
+}
+
+// ExpireCheckoutSession ends an open checkout session: from then on it cannot
+// be paid. Stripe refuses it for a session that is paid or already ended.
+func (c *stripeAPIClient) ExpireCheckoutSession(ctx context.Context, id string) error {
+	_, err := c.doForm(ctx, http.MethodPost, "/v1/checkout/sessions/"+url.PathEscape(id)+"/expire", url.Values{}, "", nil)
+	return err
+}
+
+// CheckoutSessionStatus returns "open", "complete" or "expired".
+func (c *stripeAPIClient) CheckoutSessionStatus(ctx context.Context, id string) (string, error) {
+	var resp struct {
+		Status string `json:"status"`
+	}
+	if _, err := c.doForm(ctx, http.MethodGet, "/v1/checkout/sessions/"+url.PathEscape(id), nil, "", &resp); err != nil {
+		return "", err
+	}
+	if resp.Status == "" {
+		return "", errors.New("stripe checkout session without a status")
+	}
+	return resp.Status, nil
+}
+
+// stripeListed is a checkout session, a PaymentIntent or a charge in a Stripe
+// list.
+type stripeListed struct {
+	ID             string            `json:"id"`
+	Status         string            `json:"status"`
+	URL            string            `json:"url"`
+	AmountReceived int64             `json:"amount_received"`
+	AmountRefunded int64             `json:"amount_refunded"`
+	Refunded       bool              `json:"refunded"`
+	Disputed       bool              `json:"disputed"`
+	Metadata       map[string]string `json:"metadata"`
+}
+
+const (
+	stripeListPageSize         = 20
+	stripeListMaxResponseBytes = 2 << 20
+	// stripeListTimeout bounds a list of any length.
+	stripeListTimeout = 20 * time.Second
+)
+
+// list returns every object that filter selects, newest first. An answer that
+// may be incomplete is an error.
+func (c *stripeAPIClient) list(ctx context.Context, path string, filter url.Values) ([]stripeListed, error) {
+	ctx, cancel := context.WithTimeout(ctx, stripeListTimeout)
+	defer cancel()
+	filter.Set("limit", strconv.Itoa(stripeListPageSize))
+	var out []stripeListed
+	for {
+		var resp struct {
+			Object  string         `json:"object"`
+			HasMore bool           `json:"has_more"`
+			Data    []stripeListed `json:"data"`
+		}
+		if _, err := c.doFormMax(ctx, http.MethodGet, path+"?"+filter.Encode(), nil, "", &resp, stripeListMaxResponseBytes); err != nil {
+			return nil, err
+		}
+		if resp.Object != "list" {
+			return nil, errors.New("stripe list: unexpected answer")
+		}
+		out = append(out, resp.Data...)
+		if !resp.HasMore {
+			return out, nil
+		}
+		if len(resp.Data) == 0 || resp.Data[len(resp.Data)-1].ID == filter.Get("starting_after") {
+			return nil, errors.New("stripe list: no next page")
+		}
+		filter.Set("starting_after", resp.Data[len(resp.Data)-1].ID)
+	}
+}
+
+// listByMetadata returns the customer's objects made since then that carry the
+// metadata value.
+func (c *stripeAPIClient) listByMetadata(ctx context.Context, path, customerID, key, value string, since time.Time) ([]stripeListed, error) {
+	if customerID == "" || value == "" {
+		return nil, errors.New("stripe list: customer and metadata value required")
+	}
+	all, err := c.list(ctx, path, url.Values{"customer": {customerID}, "created[gte]": {strconv.FormatInt(since.Unix(), 10)}})
+	if err != nil {
+		return nil, err
+	}
+	var out []stripeListed
+	for _, o := range all {
+		if o.Metadata[key] == value {
+			out = append(out, o)
+		}
+	}
+	return out, nil
+}
+
+// CancelPaymentIntent cancels an unpaid PaymentIntent and returns the state it
+// has then. Stripe refuses it for one that was paid or canceled meanwhile.
+func (c *stripeAPIClient) CancelPaymentIntent(ctx context.Context, id string) (stripePaymentIntentResp, error) {
+	var resp stripePaymentIntentResp
+	path := "/v1/payment_intents/" + url.PathEscape(id)
+	_, err := c.doForm(ctx, http.MethodPost, path+"/cancel", url.Values{}, "", &resp)
+	if err != nil {
+		resp = stripePaymentIntentResp{}
+		if _, gErr := c.doForm(ctx, http.MethodGet, path, nil, "", &resp); gErr != nil {
+			return resp, errors.Join(err, gErr)
+		}
+	}
+	if resp.ID != id {
+		return resp, errors.New("stripe cancel: unexpected answer")
 	}
 	return resp, nil
 }
@@ -277,6 +408,7 @@ func (c *stripeAPIClient) CreateOffSessionPaymentIntent(ctx context.Context, r s
 	form.Set("metadata[account_id]", r.AccountID)
 	form.Set("metadata[credits]", strconv.FormatInt(r.Credits, 10))
 	form.Set("metadata[source]", "auto_recharge")
+	form.Set("metadata["+stripeProductMetadataKey+"]", stripeTopUpProduct)
 	form.Set("metadata[attempt_id]", r.AttemptID)
 	var resp stripePaymentIntentResp
 	apiErr, err := c.doForm(ctx, http.MethodPost, "/v1/payment_intents", form, "autorecharge:"+r.AttemptID, &resp)

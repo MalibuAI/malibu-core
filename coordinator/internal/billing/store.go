@@ -790,6 +790,10 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensureComputeIntegrityHolds(ctx); err != nil {
 		return err
 	}
+	// The maturity tables exist before the payable view names them.
+	if err := s.ensureSettlementMaturityTables(ctx); err != nil {
+		return err
+	}
 	if err := s.rebuildSpec022PayableRequestCreditsView(ctx); err != nil {
 		return err
 	}
@@ -819,6 +823,10 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 		return err
 	}
 	if err := s.ensureRoutedChargeRollups(ctx); err != nil {
+		return err
+	}
+	// After every ledger and prepaid table exists in its final form.
+	if err := s.ensureCardFundedCreditTriggers(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureSelfDealingLookupIndexes(ctx); err != nil {
@@ -1097,6 +1105,7 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 		}
 		if _, err := conn.ExecContext(ctx, `
 DROP VIEW IF EXISTS spec022_payable_request_credits;
+DROP VIEW IF EXISTS spec022_qualified_request_credits;
 DROP INDEX IF EXISTS idx_lqr_kind_created;
 DROP INDEX IF EXISTS idx_lqr_request_latest;
 DROP TABLE IF EXISTS ledger_quarantine_resolutions_v05;
@@ -1162,6 +1171,7 @@ func (s *Store) recoverLedgerQuarantineResolutionsV05(ctx context.Context) error
 		case canonicalCount == 0:
 			_, err := conn.ExecContext(ctx, `
 DROP VIEW IF EXISTS spec022_payable_request_credits;
+DROP VIEW IF EXISTS spec022_qualified_request_credits;
 DROP TABLE ledger_quarantine_resolutions;
 ALTER TABLE ledger_quarantine_resolutions_v05 RENAME TO ledger_quarantine_resolutions;
 CREATE INDEX IF NOT EXISTS idx_lqr_kind_created ON ledger_quarantine_resolutions(resolution_kind, created_at_utc);
@@ -1531,7 +1541,7 @@ CREATE INDEX IF NOT EXISTS idx_lpis_provider_runtime_source
 }
 
 func (s *Store) ensureLedgerRequestCreditSettlementPolicyGuards(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
+	return s.execInOneTx(ctx, `
 CREATE TRIGGER IF NOT EXISTS trg_lrc_settlement_policy_insert_guard
 BEFORE INSERT ON ledger_request_credits
 WHEN NEW.settlement_policy_mode IS NULL
@@ -1568,6 +1578,35 @@ WHEN COALESCE(OLD.settlement_account_scope_hash, '') != COALESCE(NEW.settlement_
 BEGIN
     SELECT RAISE(ABORT, 'ledger_request_credits settlement policy is immutable');
 END;
+-- SPEC-005 §7.10: the source credits an operator void released from a payout
+-- row. A release is recorded while the row is still ready and the credit is
+-- settled into it, so a consumed row, or one voided any other way, never gets
+-- one.
+CREATE TABLE IF NOT EXISTS ledger_payout_void_releases (
+    payout_id INTEGER NOT NULL,
+    request_credit_id INTEGER NOT NULL,
+    provider_credits INTEGER NOT NULL,
+    released_at_utc TEXT NOT NULL,
+    PRIMARY KEY (payout_id, request_credit_id)
+);
+CREATE TRIGGER IF NOT EXISTS trg_lpvr_insert_guard
+BEFORE INSERT ON ledger_payout_void_releases
+WHEN NOT EXISTS (
+    SELECT 1
+      FROM ledger_payout_ready lpr
+      JOIN ledger_request_credits lrc ON lrc.id = NEW.request_credit_id
+     WHERE lpr.id = NEW.payout_id
+       AND lpr.status = 'ready'
+       AND lrc.settled = 1
+       AND lrc.settlement_id = lpr.id
+       AND lrc.provider_credits = NEW.provider_credits)
+BEGIN
+    SELECT RAISE(ABORT, 'a release names a credit settled into a ready payout');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_lpvr_no_update
+BEFORE UPDATE ON ledger_payout_void_releases BEGIN SELECT RAISE(ABORT, 'ledger_payout_void_releases is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_lpvr_no_delete
+BEFORE DELETE ON ledger_payout_void_releases BEGIN SELECT RAISE(ABORT, 'ledger_payout_void_releases is append-only'); END;
 DROP TRIGGER IF EXISTS trg_lrc_settled_money_immutable;
 DROP TRIGGER IF EXISTS trg_lrc_settled_link_immutable;
 CREATE TRIGGER trg_lrc_settled_money_immutable
@@ -1604,15 +1643,31 @@ WHEN OLD.settled = 1
       OLD.settled != NEW.settled
       OR COALESCE(OLD.settlement_id, -1) != COALESCE(NEW.settlement_id, -1)
   )
+  -- SPEC-005 §7.10: the one exception is a recorded release from a voided
+  -- payout row, which clears the link and nothing else.
+  AND NOT (
+      NEW.settled = 0
+      AND NEW.settlement_id IS NULL
+      AND EXISTS (SELECT 1 FROM ledger_payout_ready lpr WHERE lpr.id = OLD.settlement_id AND lpr.status = 'voided')
+      AND EXISTS (SELECT 1 FROM ledger_payout_void_releases r WHERE r.request_credit_id = OLD.id AND r.payout_id = OLD.settlement_id)
+  )
 BEGIN
     SELECT RAISE(ABORT, 'settled ledger_request_credits settlement link is immutable');
 END;
 `)
-	return err
+}
+
+// execInOneTx runs schema statements in one transaction: on their own, each
+// would be a separate commit.
+func (s *Store) execInOneTx(ctx context.Context, stmts string) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, stmts)
+		return err
+	})
 }
 
 func (s *Store) rebuildSpec022PayableRequestCreditsView(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
+	return s.execInOneTx(ctx, `
 CREATE INDEX IF NOT EXISTS idx_lrc_spec022_payable ON ledger_request_credits(
     settlement_policy_mode, settlement_account_scope_hash, request_id, attempt_n, provider_id,
     quarantined, settled, settlement_id, ts_utc
@@ -1626,8 +1681,20 @@ CREATE INDEX IF NOT EXISTS idx_srv_spec022_payable ON settlement_receipt_verdict
 CREATE INDEX IF NOT EXISTS idx_sao_spec022_payable ON settlement_attempt_outputs(
     account_scope, request_id, attempt_n, provider_id, overlapping_or_duplicate
 );
-DROP VIEW IF EXISTS spec022_payable_request_credits;
-CREATE VIEW spec022_payable_request_credits AS
+`+spec022CreditsViewSQL(qualifiedCreditsView, "")+`
+`+spec022CreditsViewSQL(payableCreditsView, `
+   -- SPEC-005 §7.9: a credit that has not matured is deferred.
+   AND `+settlementMaturityPredicateSQL("lrc", sqliteNowText))+`
+`)
+}
+
+// spec022CreditsViewSQL is the definition shared by the qualified view and the
+// payable view; also adds conditions to the end of its WHERE clause. Each view
+// stands alone, so replacing one never invalidates the other.
+func spec022CreditsViewSQL(name, also string) string {
+	return `
+DROP VIEW IF EXISTS ` + name + `;
+CREATE VIEW ` + name + ` AS
 SELECT lrc.*
   FROM ledger_request_credits lrc
  WHERE (
@@ -1685,16 +1752,14 @@ SELECT lrc.*
                   AND srv.route_snapshot_mode = 'enforce'
                   AND srv.route_snapshot_policy_version = lrc.settlement_policy_version
                   AND srv.closed = 1
-                  AND `+payableSettlementOutcomeSQL("srv", "srs")+`
+                  AND ` + payableSettlementOutcomeSQL("srv", "srs") + `
                   AND sao.overlapping_or_duplicate = 0
            )
        )
    )
    -- SPEC-022 R-16: a held compute-integrity hold withholds the provider's
    -- credits for that model inside its window.
-   AND `+computeIntegrityHoldExclusionSQL("lrc")+`;
-`)
-	return err
+   AND ` + computeIntegrityHoldExclusionSQL("lrc") + also + `;`
 }
 
 func (s *Store) rebuildLegacyConfigSnapshots(ctx context.Context) error {

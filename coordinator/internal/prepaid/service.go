@@ -183,6 +183,13 @@ type Service struct {
 	now                        func() time.Time
 	wait                       time.Duration
 	poll                       time.Duration
+	// cardLookups allows one card lookup pass at a time; background counts the
+	// goroutines Run waits for. cardHoldReport serializes hold reports, and
+	// cardHoldsReportedAt belongs to the tick.
+	cardLookups         sync.Mutex
+	background          sync.WaitGroup
+	cardHoldReport      sync.Mutex
+	cardHoldsReportedAt time.Time
 }
 
 func New(cfg Config, store Store) *Service {
@@ -320,6 +327,7 @@ func (s *Service) Run(ctx context.Context) {
 		}()
 		defer func() { <-done }()
 	}
+	defer s.background.Wait()
 	t := time.NewTicker(chargeInterval)
 	defer t.Stop()
 	for {
@@ -358,8 +366,10 @@ func (s *Service) tick(ctx context.Context) {
 		s.reconcileTronDeposits(ctx, ts)
 	}
 	if ss, ok := s.store.(StripeStore); ok && s.stripeOpen() {
+		s.startCardLookups(ctx, ss)
 		s.reconcileAutoRecharges(ctx, ss)
 	}
+	s.reportCardHoldsIfDue(ctx)
 	if us, ok := s.store.(interface {
 		UnlockPendingStripePromoGrants(ctx context.Context, limit int, now time.Time) (int, error)
 	}); ok {

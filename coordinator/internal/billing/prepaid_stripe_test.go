@@ -494,11 +494,11 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	}
 
 	// Claim #1 succeeds; concurrent Claim #2 returns empty (single-flight lock).
-	due, err := store.ClaimDueAutoRecharges(ctx, now, 10, 2*time.Minute)
+	due, err := store.ClaimDueAutoRecharges(ctx, now, 10, 2*time.Minute, CardTopUpLimits{})
 	if err != nil || len(due) != 1 {
 		t.Fatalf("expected 1 due auto-recharge, got %+v err=%v", due, err)
 	}
-	due2, err := store.ClaimDueAutoRecharges(ctx, now.Add(10*time.Second), 10, 2*time.Minute)
+	due2, err := store.ClaimDueAutoRecharges(ctx, now.Add(10*time.Second), 10, 2*time.Minute, CardTopUpLimits{})
 	if err != nil || len(due2) != 0 {
 		t.Fatalf("expected 0 due while inflight, got %+v err=%v", due2, err)
 	}
@@ -522,7 +522,7 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due[0].AttemptID, true, false, true, "", 20_000_000, now.Add(5*time.Second)); err != nil {
 		t.Fatalf("CompleteAutoRechargeAttempt: %v", err)
 	}
-	due3, err := store.ClaimDueAutoRecharges(ctx, now.Add(time.Hour), 10, 2*time.Minute)
+	due3, err := store.ClaimDueAutoRecharges(ctx, now.Add(time.Hour), 10, 2*time.Minute, CardTopUpLimits{})
 	if err != nil || len(due3) != 0 {
 		t.Fatalf("expected 0 due after monthly cap reached, got %+v err=%v", due3, err)
 	}
@@ -530,14 +530,14 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	// Next month: cap resets; ambiguous transport failure (advanceSeq=false) must preserve
 	// the exact same deterministic AttemptID so Stripe Idempotency-Key stays identical on retry.
 	nextMonth := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
-	due4, err := store.ClaimDueAutoRecharges(ctx, nextMonth, 10, 2*time.Minute)
+	due4, err := store.ClaimDueAutoRecharges(ctx, nextMonth, 10, 2*time.Minute, CardTopUpLimits{})
 	if err != nil || len(due4) != 1 {
 		t.Fatalf("expected 1 due next month, got %+v err=%v", due4, err)
 	}
 	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due4[0].AttemptID, false, false, false, "timeout", 0, nextMonth.Add(time.Second)); err != nil {
 		t.Fatalf("CompleteAutoRechargeAttempt ambiguous failure: %v", err)
 	}
-	due4Retry, err := store.ClaimDueAutoRecharges(ctx, nextMonth.Add(20*time.Minute), 10, 2*time.Minute)
+	due4Retry, err := store.ClaimDueAutoRecharges(ctx, nextMonth.Add(20*time.Minute), 10, 2*time.Minute, CardTopUpLimits{})
 	if err != nil || len(due4Retry) != 1 {
 		t.Fatalf("expected 1 due on retry after backoff, got %+v err=%v", due4Retry, err)
 	}
@@ -555,7 +555,7 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	if st.Enabled || !st.CircuitOpen || st.LastErrorCode != "card_declined" {
 		t.Fatalf("expected circuit_open=true and enabled=false after hard decline, got %+v", st)
 	}
-	due5, err := store.ClaimDueAutoRecharges(ctx, nextMonth.Add(24*time.Hour), 10, 2*time.Minute)
+	due5, err := store.ClaimDueAutoRecharges(ctx, nextMonth.Add(24*time.Hour), 10, 2*time.Minute, CardTopUpLimits{})
 	if err != nil || len(due5) != 0 {
 		t.Fatalf("expected 0 due while circuit open, got %+v err=%v", due5, err)
 	}

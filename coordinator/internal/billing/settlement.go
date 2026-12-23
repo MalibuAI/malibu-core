@@ -16,7 +16,6 @@ const settlementCatchUpMaxWindowsPerPass = 4
 var ErrSettlementCatchUpIncomplete = errors.New("settlement catch-up has more unmarked windows")
 
 func (s *Store) RunSettlement(ctx context.Context, cfg SettlementConfig, windowStart, windowEnd time.Time) error {
-	s.SetSettlementConfig(cfg)
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -31,8 +30,17 @@ func (s *Store) RunSettlement(ctx context.Context, cfg SettlementConfig, windowS
 			sqliteutil.Rollback(conn)
 		}
 	}()
+	// The configuration is read under the write lock: a reload stores its new
+	// values before it applies them, so a run never puts older periods back.
+	// The cadence stays the one the caller's window was built from.
+	cadenceDays := cfg.CadenceDays
+	cfg = s.SettlementConfig(cfg)
+	cfg.CadenceDays = cadenceDays
 	now := sqliteTimeText(time.Now().UTC())
 	snapshotAtUTC := now
+	if err := applySettlementMaturityTx(ctx, conn, cfg); err != nil {
+		return err
+	}
 	defer func() {
 		_, _ = conn.ExecContext(context.Background(), `DROP TABLE IF EXISTS temp.settlement_eligible_request_credits`)
 	}()
@@ -152,6 +160,19 @@ SELECT lrc.id, lrc.provider_id
    )
    -- SPEC-022 R-16: held compute-integrity holds stay out of settlement.
    AND `+computeIntegrityHoldExclusionSQL("lrc")+`
+   -- SPEC-005 §7.9: a credit that has not matured waits for a later run.
+   AND `+settlementMaturityPredicateSQL("lrc", "?")+`
+   -- Running a window again adds nothing that matured after its payout row,
+   -- and no card-funded credit: the end of a hold leaves no time to compare.
+   AND NOT EXISTS (
+       SELECT 1
+         FROM ledger_payout_ready lpr
+        WHERE lpr.provider_id = lrc.provider_id
+          AND lpr.window_start_utc = ?
+          AND lpr.window_end_utc = ?
+          AND (`+settlementAgeImmatureSQL("lrc", "lpr.created_at_utc")+`
+               OR EXISTS (SELECT 1 FROM card_funded_request_credits cfr WHERE cfr.request_credit_id = lrc.id))
+   )
    AND NOT EXISTS (
        SELECT 1
          FROM ledger_payout_ready lpr
@@ -173,17 +194,26 @@ SELECT lrc.id, lrc.provider_id
    )`,
 		sqliteTimeText(windowEnd),
 		snapshotAtUTC,
+		snapshotAtUTC,
+		sqliteTimeText(windowStart),
+		sqliteTimeText(windowEnd),
 		sqliteTimeText(windowStart),
 		sqliteTimeText(windowEnd),
 	); err != nil {
 		return err
 	}
+	// SPEC-005 §7.10: credits released from a voided row met the minimum once, so
+	// a provider with such a credit settles below it too, but never for nothing.
 	rows, err := conn.QueryContext(ctx, `
 SELECT lrc.provider_id, COUNT(*), SUM(lrc.gross_credits), SUM(lrc.provider_credits), SUM(lrc.gross_credits - lrc.provider_credits)
   FROM ledger_request_credits lrc
   JOIN settlement_eligible_request_credits eligible ON eligible.id = lrc.id
  GROUP BY lrc.provider_id
-HAVING SUM(provider_credits) >= ?`,
+HAVING SUM(provider_credits) >= ?
+    OR (SUM(provider_credits) > 0 AND lrc.provider_id IN (
+       SELECT released.provider_id
+         FROM ledger_payout_void_releases r
+        CROSS JOIN settlement_eligible_request_credits released ON released.id = r.request_credit_id))`,
 		cfg.MinPayoutCredits,
 	)
 	if err != nil {
@@ -195,6 +225,11 @@ HAVING SUM(provider_credits) >= ?`,
 		var count, gross, providerCredits, operatorCredits int64
 		if err := rows.Scan(&providerID, &count, &gross, &providerCredits, &operatorCredits); err != nil {
 			return err
+		}
+		// The row records the minimum it was settled under.
+		minPayout := cfg.MinPayoutCredits
+		if providerCredits < minPayout {
+			minPayout = 0
 		}
 		key := providerID + "|" + sqliteTimeText(windowStart) + "|" + sqliteTimeText(windowEnd)
 		res, err := conn.ExecContext(ctx, `
@@ -217,7 +252,7 @@ WHERE ledger_payout_ready.status = 'ready'`,
 			gross,
 			providerCredits,
 			operatorCredits,
-			cfg.MinPayoutCredits,
+			minPayout,
 			key,
 			now,
 		)
@@ -353,6 +388,15 @@ SELECT (SELECT MIN(ts_utc) FROM ledger_request_credits WHERE ts_utc < ?),
 	}
 	processed := 0
 	for !nextEnd.After(latestEnd) {
+		// A reload during the pass takes effect at the next window.
+		current := s.SettlementConfig(cfg)
+		if cfg.JobEnabled && !current.JobEnabled {
+			return nil
+		}
+		if current.CadenceDays != cfg.CadenceDays {
+			return ErrSettlementCatchUpIncomplete
+		}
+		cfg = current
 		var marked int
 		err := s.reader().QueryRowContext(ctx, `
 SELECT 1 FROM ledger_settlement_windows

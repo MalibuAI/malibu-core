@@ -125,6 +125,26 @@ func RestrictiveReasoningEfforts(ids ...string) []string {
 	return nil
 }
 
+func isDeepSeekV41Flash1214Model(ids ...string) bool {
+	for _, raw := range ids {
+		s := StripMalibuModelPrefix(raw)
+		if strings.HasSuffix(s, "-free") {
+			continue
+		}
+		norm := NormalizeModelKey(raw)
+		for _, candidate := range []string{s, norm} {
+			switch candidate {
+			case "deepseek/deepseek-v4.1-flash-1214",
+				"deepseek-v4.1-flash-1214",
+				"deepseek/deepseek-v4.1-flash-1214-uncensored",
+				"deepseek-v4.1-flash-1214-uncensored":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // DefaultAdvertisedReasoningEfforts returns the supported reasoning_effort
 // levels to advertise when a reasoning model has no explicit config override.
 func DefaultAdvertisedReasoningEfforts(ids ...string) []string {
@@ -133,6 +153,9 @@ func DefaultAdvertisedReasoningEfforts(ids ...string) []string {
 	}
 	if IsOpenAIGPT5Or6Model(ids...) {
 		return []string{"none", "low", "medium", "high", "xhigh"}
+	}
+	if isDeepSeekV41Flash1214Model(ids...) {
+		return []string{"none", "low", "medium", "high", "max"}
 	}
 	return []string{"low", "medium", "high"}
 }

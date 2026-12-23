@@ -1928,6 +1928,9 @@ func runCoordinator() (exitCode int) {
 			Str("last_lap_skipped", report.LastLapSkipSummary()).
 			Str("auto_vacuum", report.AutoVacuumModes()).
 			Int64("archive_id", report.ArchiveID).
+			Int64("longest_write_hold_ms", report.LongestWriteHoldMS).
+			Int("contended_batches", report.ContendedBatches).
+			Int64("wal_wait_ms", report.WALWaitMS).
 			Str("archive_sha256", report.ArchiveSHA256).
 			Msg("nightly settlement evidence retention finished")
 	}, func(report billing.LedgerRollupReport, err error) {
@@ -1943,6 +1946,10 @@ func runCoordinator() (exitCode int) {
 			Int("rolled_requests", report.RolledRequests).
 			Int64("rolled_credits", report.RolledCredits).
 			Int("kept_requests", report.KeptRequests).
+			Int("batches", report.Batches).
+			Int64("longest_write_hold_ms", report.LongestWriteHoldMS).
+			Int("contended_batches", report.ContendedBatches).
+			Int64("wal_wait_ms", report.WALWaitMS).
 			Str("archive_sha256", report.ArchiveSHA256).
 			Str("reason", report.Error).
 			Msg("nightly ledger rollup finished")
@@ -2406,7 +2413,7 @@ const (
 	moneySQLiteCheckpointMinTimeout       = 15 * time.Second
 	moneySQLiteCheckpointMaxTimeout       = 5 * time.Minute
 	moneySQLiteCheckpointBytesPerSecond   = 32 << 20
-	moneySQLiteCheckpointTruncateWALBytes = 128 << 20
+	moneySQLiteCheckpointTruncateWALBytes = sqliteutil.WALTruncateBytes
 	// A checkpoint may spend longer copying a large WAL, but it must never
 	// wait on SQLite locks longer than a buyer money-path write can tolerate.
 	// TRUNCATE returns a busy result and retries on a later idle poll instead
@@ -3784,13 +3791,17 @@ func auditLogRotationOptions(cfg config.Config) audit.RotationOptions {
 		HotDays:                   cfg.Storage.AuditLogHotDays,
 		RetentionDays:             cfg.Storage.AuditLogRetentionDays,
 		BatchPause:                time.Duration(rc.BatchPauseMS) * time.Millisecond,
-		RunBudget:                 time.Duration(rc.RunBudgetMinutes) * time.Minute,
+		RunBudget:                 min(time.Duration(rc.RunBudgetMinutes)*time.Minute, auditRotationMaxRunBudget),
 		MinFreeBytes:              rc.ArchiveMinFreeBytes,
 		MinFreePercent:            rc.ArchiveMinFreePercent,
 		IncrementalVacuumPages:    rc.IncrementalVacuumPages,
 		IncrementalVacuumMaxSteps: rc.IncrementalVacuumMaxSteps,
 	}
 }
+
+// auditRotationMaxRunBudget keeps the rotation, which starts half an hour before
+// the settled-evidence retention run, from running beside most of it.
+const auditRotationMaxRunBudget = 30 * time.Minute
 
 // startAuditLogRotation rotates the settlement receipt audit database daily
 // at 02:30 UTC, before the 03:00 settled-evidence retention run.

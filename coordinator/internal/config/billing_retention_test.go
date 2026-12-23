@@ -16,7 +16,7 @@ func TestBillingRetentionDefaultsAreOnAndValid(t *testing.T) {
 	if r.ArchiveMinFreeBytes != 20<<30 || r.ArchiveMinFreePercent != 10 {
 		t.Fatalf("archive free-space floor defaults=%+v", r)
 	}
-	if r.RunBudgetMinutes != 30 || r.MaxRequestsPerRun != 20000 {
+	if r.RunBudgetMinutes != 240 || r.MaxRequestsPerRun != 20000 {
 		t.Fatalf("run budget defaults=%+v", r)
 	}
 	if err := cfg.validateBillingRetention(); err != nil {
@@ -34,7 +34,7 @@ func TestBillingRetentionLegacyRunCapStillLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := cfg.Billing.Retention
-	if r.MaxRequestsPerRun != 5000 || r.RunBudgetMinutes != 30 || !r.Enabled {
+	if r.MaxRequestsPerRun != 5000 || r.RunBudgetMinutes != 240 || !r.Enabled {
 		t.Fatalf("legacy retention=%+v", r)
 	}
 	if err := cfg.validateBillingRetention(); err != nil {

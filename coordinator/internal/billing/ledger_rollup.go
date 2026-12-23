@@ -109,12 +109,16 @@ func ledgerRollupKnownTable(table string) bool {
 
 // LedgerRollupOptions are the effective rollup settings.
 type LedgerRollupOptions struct {
-	Enabled               bool
-	MinSettlementCycles   int
-	CadenceDays           int
-	ArchiveDir            string
-	BatchSize             int
-	BatchPause            time.Duration
+	Enabled             bool
+	MinSettlementCycles int
+	CadenceDays         int
+	ArchiveDir          string
+	BatchSize           int
+	BatchPause          time.Duration
+	// MaxWriteHold is the target duration of one roll-up transaction (zero:
+	// retentionMaxWriteHold).
+	MaxWriteHold          time.Duration
+	pacer                 *retentionPacer
 	MaxRequestsPerArchive int
 	RunBudget             time.Duration
 	ArchiveMinFreeBytes   int64
@@ -174,6 +178,12 @@ type LedgerRollupReport struct {
 	ArchiveFile        string `json:"archive_file,omitempty"`
 	ArchiveSHA256      string `json:"archive_sha256,omitempty"`
 	Error              string `json:"error,omitempty"`
+	// Batches counts the roll-up transactions; the other fields are those of
+	// EvidenceRetentionReport.
+	Batches            int   `json:"batches"`
+	LongestWriteHoldMS int64 `json:"longest_write_hold_ms"`
+	ContendedBatches   int   `json:"contended_batches"`
+	WALWaitMS          int64 `json:"wal_wait_ms"`
 }
 
 func (s *Store) ensureLedgerRollupTables(ctx context.Context) error {
@@ -470,8 +480,13 @@ func (s *Store) RunLedgerRollup(ctx context.Context, opts LedgerRollupOptions) (
 			return LedgerRollupReport{}, err
 		}
 	}
+	opts.pacer = newRetentionPacer(ctx, s.db, opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
 	report = LedgerRollupReport{Status: ledgerRollupStatusNothingDue}
 	defer func() {
+		report.Batches = opts.pacer.batches
+		report.LongestWriteHoldMS = opts.pacer.longestHold.Milliseconds()
+		report.ContendedBatches = opts.pacer.contendedBatches
+		report.WALWaitMS = opts.pacer.walWaited.Milliseconds()
 		if err != nil {
 			report.Error = err.Error()
 		}
@@ -883,17 +898,14 @@ ON CONFLICT(id) DO UPDATE SET
 }
 
 // applyLedgerRollupArchive re-reads the verified archive and rolls its
-// requests up in BEGIN IMMEDIATE transactions of BatchSize requests. Each
-// request is re-checked inside the transaction and rolled up only when
+// requests up in BEGIN IMMEDIATE transactions of at most BatchSize requests,
+// sized by the pacer. Each request is re-checked inside the transaction and rolled up only when
 // every hot detail row equals its archived copy; its aggregates are added
 // for exactly the rows deleted, so a request is never counted twice.
 func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupOptions, archiveID int64, verified verifiedarchive.Verified, cutoff, deadline time.Time) (int, int64, error) {
-	rolled, credits, batches := 0, int64(0), 0
+	rolled, credits := 0, int64(0)
 	var batch []verifiedarchive.Group
-	run := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
+	mayApply := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -904,22 +916,30 @@ func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupO
 		if current, ok := s.ledgerRollupOptions(); ok && !current.Enabled {
 			return ErrEvidenceRetentionDisabled
 		}
-		if batches > 0 && opts.BatchPause > 0 {
-			timer := time.NewTimer(opts.BatchPause)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
+		return nil
+	}
+	opts.pacer.mayRun = mayApply
+	run := func() error {
+		for len(batch) > 0 {
+			if err := mayApply(); err != nil {
+				return err
 			}
+			// The pause can be long, so the checks run again after it.
+			if err := opts.pacer.wait(ctx, deadline.Sub(s.nowUTC())); err != nil {
+				return err
+			}
+			if err := mayApply(); err != nil {
+				return err
+			}
+			chunk := batch[:min(len(batch), opts.pacer.size)]
+			handled, n, c, err := s.applyLedgerRollupBatch(ctx, opts.pacer, archiveID, chunk, cutoff)
+			if err != nil {
+				return err
+			}
+			rolled += n
+			credits += c
+			batch = batch[handled:]
 		}
-		n, c, err := s.applyLedgerRollupBatch(ctx, archiveID, batch, cutoff)
-		if err != nil {
-			return err
-		}
-		rolled += n
-		credits += c
-		batches++
 		batch = nil
 		return nil
 	}
@@ -939,14 +959,21 @@ func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupO
 	return rolled, credits, run()
 }
 
-func (s *Store) applyLedgerRollupBatch(ctx context.Context, archiveID int64, batch []verifiedarchive.Group, cutoff time.Time) (int, int64, error) {
+// applyLedgerRollupBatch rolls up requests from the front of batch in one
+// transaction, which it commits early once the pacer's target duration is
+// spent. It returns how many requests it handled (at least one; the caller
+// passes the rest again), and the requests and credits it rolled up.
+func (s *Store) applyLedgerRollupBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []verifiedarchive.Group, cutoff time.Time) (int, int, int64, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer conn.Close()
+	hold := pacer.begin()
+	handled := 0
+	defer func() { hold.end(handled) }()
 	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	committed := false
 	defer func() {
@@ -959,9 +986,13 @@ func (s *Store) applyLedgerRollupBatch(ctx context.Context, archiveID int64, bat
 	floorRecorded := false
 	stamp := sqliteTimeText(s.nowUTC())
 	for _, g := range batch {
+		if hold.spent(handled) {
+			break
+		}
+		handled++
 		b, reason, err := collectLedgerRollupBundle(ctx, conn, g.ID, cutoff)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		if reason == "" && !ledgerRollupRowsMatch(b, g) {
 			reason = ledgerRollupSkipChangedAfterCopy
@@ -972,10 +1003,10 @@ func (s *Store) applyLedgerRollupBatch(ctx context.Context, archiveID int64, bat
 			// re-check when the reason can clear.
 			if reason == ledgerRollupSkipChangedAfterCopy {
 				if err := recordLedgerRollupSkip(ctx, conn, g.ID, "changed_since_export_recheck", stamp); err != nil {
-					return 0, 0, err
+					return 0, 0, 0, err
 				}
 			} else if err := recordLedgerRollupSkip(ctx, conn, g.ID, reason, stamp); err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 			continue
 		}
@@ -983,7 +1014,7 @@ func (s *Store) applyLedgerRollupBatch(ctx context.Context, archiveID int64, bat
 			// SPEC-022 R-15.9 contract 6: payable totals now include
 			// ledger_settled_rollups, which a contract-5 binary does not read.
 			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractLedgerRollup); err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 			floorRecorded = true
 		}
@@ -1015,7 +1046,7 @@ ON CONFLICT(settlement_id, provider_id, hour_utc, model, fault_flag, pool_id) DO
         WHEN excluded.max_attestation_class IS NULL THEN max_attestation_class
         WHEN max_attestation_class IS NULL THEN excluded.max_attestation_class
         ELSE MAX(max_attestation_class, excluded.max_attestation_class) END`, operatorByCredit[id], id); err != nil {
-				return 0, 0, fmt.Errorf("roll up credit %d: %w", id, err)
+				return 0, 0, 0, fmt.Errorf("roll up credit %d: %w", id, err)
 			}
 		}
 		ph, args := int64Placeholders(b.creditIDs)
@@ -1025,14 +1056,14 @@ ON CONFLICT(settlement_id, provider_id, hour_utc, model, fault_flag, pool_id) DO
 			`DELETE FROM settlement_evidence_archived_credits WHERE request_credit_id IN (` + ph + `)`,
 		} {
 			if _, err := conn.ExecContext(ctx, stmt, args...); err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 		if _, err := conn.ExecContext(ctx, `DELETE FROM ledger_provider_identity_snapshots WHERE request_id = ?`, g.ID); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		if _, err := conn.ExecContext(ctx, `DELETE FROM ledger_rollup_holds WHERE request_id = ?`, g.ID); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		rolled++
 		credits += int64(len(b.creditIDs))
@@ -1041,14 +1072,14 @@ ON CONFLICT(settlement_id, provider_id, hour_utc, model, fault_flag, pool_id) DO
 		if _, err := conn.ExecContext(ctx, `
 UPDATE ledger_rollup_archives SET deleted_requests = deleted_requests + ?, updated_at_utc = ? WHERE id = ?`,
 			rolled, sqliteTimeText(s.nowUTC()), archiveID); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 	}
 	if err := sqliteutil.Commit(ctx, conn); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	committed = true
-	return rolled, credits, nil
+	return handled, rolled, credits, nil
 }
 
 // ledgerRollupRowsMatch reports whether the request's hot detail rows are

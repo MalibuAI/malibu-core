@@ -82,7 +82,13 @@ const (
 	EvidenceRetentionStopLapComplete = "lap_complete"
 
 	// evidenceRetentionDefaultRunBudget applies when no budget is set.
-	evidenceRetentionDefaultRunBudget = 30 * time.Minute
+	evidenceRetentionDefaultRunBudget = 4 * time.Hour
+	// evidenceRetentionVacuumBudget bounds the incremental vacuum of one
+	// database file, which runs after the run budget.
+	evidenceRetentionVacuumBudget = 5 * time.Minute
+	// evidenceRetentionWALWaitWarn is the time spent waiting for the WAL in one
+	// run above which its log line is a warning.
+	evidenceRetentionWALWaitWarn = 30 * time.Minute
 	// evidenceRetentionCaughtUpInterval is the nightly run interval. A
 	// request that was already eligible this long before the finality point
 	// (plus the run budget, which absorbs when within a run a pass starts) is
@@ -183,8 +189,15 @@ type EvidenceRetentionOptions struct {
 	ReconcileHorizon time.Duration
 	// VerdictCloseGrace is the R-15.2 grace after verdict close.
 	VerdictCloseGrace time.Duration
-	BatchSize         int
-	BatchPause        time.Duration
+	// BatchSize is the most requests one delete transaction takes; the pacer
+	// takes fewer to keep it short. BatchPause is the pause after a
+	// transaction a live write waited for, and the ceiling of any other.
+	BatchSize  int
+	BatchPause time.Duration
+	// MaxWriteHold is the target duration of one write transaction (zero:
+	// retentionMaxWriteHold).
+	MaxWriteHold time.Duration
+	pacer        *retentionPacer
 	// MaxRequestsPerArchive bounds one archive. A run writes, verifies, and
 	// deletes archive after archive until nothing eligible remains, the scan
 	// bound is reached, or RunBudget is spent.
@@ -337,7 +350,12 @@ type EvidenceRetentionReport struct {
 	LastLapOverdueRequests  int64          `json:"last_lap_overdue_requests"`
 	LastLapSkippedRequests  map[string]int `json:"last_lap_skipped_requests,omitempty"`
 	// DeleteBatches counts the short delete transactions of the run.
-	DeleteBatches           int   `json:"delete_batches"`
+	DeleteBatches int `json:"delete_batches"`
+	// LongestWriteHoldMS is the run's longest delete transaction,
+	// ContendedBatches how many delete transactions a live write waited for, and WALWaitMS how long the run paused for the WAL to shrink.
+	LongestWriteHoldMS      int64 `json:"longest_write_hold_ms"`
+	ContendedBatches        int   `json:"contended_batches"`
+	WALWaitMS               int64 `json:"wal_wait_ms"`
 	RouteJournalDeletedRows int64 `json:"route_snapshot_journal_deleted_rows"`
 	// RouteJournalKeptRows are archived journal rows left hot because the
 	// live row no longer equals its archived copy.
@@ -1843,11 +1861,15 @@ func (s *Store) RunEvidenceRetention(ctx context.Context, opts EvidenceRetention
 			return EvidenceRetentionReport{}, err
 		}
 	}
+	opts.pacer = newRetentionPacer(ctx, s.db, opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
 	now := s.nowUTC()
 	deadline := now.Add(opts.RunBudget)
 	report = newEvidenceRetentionReport(false, now)
 	report.BacklogCandidateCredits = -1
 	defer func() {
+		report.LongestWriteHoldMS = opts.pacer.longestHold.Milliseconds()
+		report.ContendedBatches = opts.pacer.contendedBatches
+		report.WALWaitMS = opts.pacer.walWaited.Milliseconds()
 		report.FinishedAtUTC = sqliteTimeText(s.nowUTC())
 		if err != nil {
 			report.Error = err.Error()
@@ -2146,23 +2168,12 @@ const evidenceArchiveDirName = "retention-archive"
 // defaultEvidenceArchiveDir is evidenceArchiveDirName in the directory of the
 // main database file.
 func (s *Store) defaultEvidenceArchiveDir(ctx context.Context) (string, error) {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA database_list`)
+	file, err := mainDatabaseFile(ctx, s.db)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var seq int
-		var name, file string
-		if err := rows.Scan(&seq, &name, &file); err != nil {
-			return "", err
-		}
-		if name == "main" && filepath.IsAbs(file) {
-			return filepath.Join(filepath.Dir(file), evidenceArchiveDirName), nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", err
+	if filepath.IsAbs(file) {
+		return filepath.Join(filepath.Dir(file), evidenceArchiveDirName), nil
 	}
 	return "", errors.New("settlement evidence archive_dir is unset and the database has no file path; set billing.retention.archive_dir")
 }
@@ -2262,10 +2273,7 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 	deleted := 0
 	var batch []archivedRequest
 	var batchBytes int64
-	runBatch := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
+	mayDelete := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -2278,21 +2286,27 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 		if !s.nowUTC().Before(deadline) {
 			return errEvidenceRetentionBudgetSpent
 		}
-		// Pause before every batch but the run's first, across archives too.
-		if report.DeleteBatches > 0 && opts.BatchPause > 0 {
-			timer := time.NewTimer(opts.BatchPause)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
+		return nil
+	}
+	opts.pacer.mayRun = mayDelete
+	runChunk := func() error {
+		if err := mayDelete(); err != nil {
+			return err
 		}
+		// Pause before every batch but the run's first, across archives too.
+		// The pause can be long, so the checks run again after it.
+		if err := opts.pacer.wait(ctx, deadline.Sub(s.nowUTC())); err != nil {
+			return err
+		}
+		if err := mayDelete(); err != nil {
+			return err
+		}
+		chunk := batch[:min(len(batch), opts.pacer.size)]
 		// The route-snapshot journal lives in another database file, so it is
 		// checked before the main transaction: every live journal row of the
 		// request must equal its archived copy.
 		journalOK := map[string]bool{}
-		for _, req := range batch {
+		for _, req := range chunk {
 			b := requestEvidenceBundle{requestID: req.RequestID, scopes: archivedScopes(req)}
 			if err := collectRouteJournal(ctx, journalDB, &b); err != nil {
 				return err
@@ -2305,7 +2319,7 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 		// the evidence is gone. The in-transaction row comparison refuses any
 		// request whose evidence changed after this read.
 		finalities := map[string][]frozenFinality{}
-		for _, req := range batch {
+		for _, req := range chunk {
 			frozen, ok, err := frozenRequestFinalityFunc(s, ctx, req, s.nowUTC().UnixMilli())
 			if err != nil {
 				return err
@@ -2314,17 +2328,26 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 				finalities[req.RequestID] = frozen
 			}
 		}
-		done, cleanup, err := s.deleteArchivedBatch(ctx, archiveID, batch, cut, journalOK, finalities, report)
+		handled, done, cleanup, err := s.deleteArchivedBatch(ctx, opts.pacer, archiveID, chunk, cut, journalOK, finalities, report)
 		if err != nil {
 			return err
 		}
 		report.DeleteBatches++
 		deleted += len(done)
-		batch, batchBytes = nil, 0
+		batch = batch[handled:]
 		// Journal copies go after the main rows commit. Requests this archive
 		// tombstoned in an earlier, interrupted run are in cleanup too, so the
 		// journal step is retried until the archive is marked deleted.
 		return deleteArchivedRouteJournalRows(ctx, journalDB, cleanup, report)
+	}
+	runBatch := func() error {
+		for len(batch) > 0 {
+			if err := runChunk(); err != nil {
+				return err
+			}
+		}
+		batch, batchBytes = nil, 0
+		return nil
 	}
 	// Requests this archive already tombstoned (a resumed archive) need only
 	// the journal step: they skip the delete transaction and the batch
@@ -2376,7 +2399,7 @@ func (s *Store) requestTombstonedByArchive(ctx context.Context, archiveID int64,
 		return false, nil
 	}
 	var hot, tombstoned int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 SELECT (SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = ?),
        (SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_id = ? AND archive_id = ?)`,
 		req.RequestID, req.RequestID, archiveID).Scan(&hot, &tombstoned)
@@ -2413,18 +2436,23 @@ func evaluateRouteJournalOnly(b requestEvidenceBundle) (bool, string) {
 	return true, ""
 }
 
-// deleteArchivedBatch deletes one batch in one transaction. It returns the
-// requests it deleted and the requests whose route-journal copies must now be
-// removed: those plus requests this archive already tombstoned in an earlier
-// run that stopped before its journal step.
-func (s *Store) deleteArchivedBatch(ctx context.Context, archiveID int64, batch []archivedRequest, cut evidenceRetentionCutoffs, journalOK map[string]bool, finalities map[string][]frozenFinality, report *EvidenceRetentionReport) ([]archivedRequest, []archivedRequest, error) {
+// deleteArchivedBatch deletes requests from the front of batch in one
+// transaction, which it commits early once the pacer's target duration is
+// spent. It returns how many requests it handled (at least one; the caller
+// passes the rest again), the requests it deleted, and the requests whose
+// route-journal copies must now be removed: those plus requests this archive
+// already tombstoned in an earlier run that stopped before its journal step.
+func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []archivedRequest, cut evidenceRetentionCutoffs, journalOK map[string]bool, finalities map[string][]frozenFinality, report *EvidenceRetentionReport) (int, []archivedRequest, []archivedRequest, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	defer conn.Close()
+	hold := pacer.begin()
+	handled := 0
+	defer func() { hold.end(handled) }()
 	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	committed := false
 	defer func() {
@@ -2447,54 +2475,58 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, archiveID int64, batch 
 		return upsertRetentionHold(ctx, conn, retentionHold{requestID: req.RequestID, creditID: minCreditID(req.CreditIDs), reason: reason}, stamp)
 	}
 	for _, req := range batch {
+		if hold.spent(handled) {
+			break
+		}
+		handled++
 		b, err := collectRequestEvidence(ctx, conn, req.RequestID)
 		if err != nil {
-			return nil, nil, err
+			return 0, nil, nil, err
 		}
 		tombstones, byThisArchive, err := creditTombstones(ctx, conn, b, archiveID)
 		if err != nil {
-			return nil, nil, err
+			return 0, nil, nil, err
 		}
 		if tombstones > 0 {
 			if byThisArchive && tombstones == len(b.credits) && sameCredits(b, req) {
 				cleanup = append(cleanup, req)
 			} else if err := held(req, retentionSkipAlreadyArchived); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			continue
 		}
 		if !journalOK[req.RequestID] {
 			if err := held(req, retentionSkipRouteJournal); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			continue
 		}
 		firstVerified, err := first.forBundle(ctx, b)
 		if err != nil {
-			return nil, nil, err
+			return 0, nil, nil, err
 		}
 		if ok, reason := evaluateRetentionEligibility(b, cut, firstVerified, false); !ok {
 			if err := held(req, reason); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			continue
 		}
 		if !sameCredits(b, req) {
 			if err := held(req, retentionSkipHotRowNotArchived); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			continue
 		}
 		if reason := hotRowsMatchArchive(b, req); reason != "" {
 			if err := held(req, reason); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			continue
 		}
 		frozen, ok := finalities[req.RequestID]
 		if !ok {
 			if err := held(req, retentionSkipFinalityOpen); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			continue
 		}
@@ -2504,7 +2536,7 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, archiveID int64, batch 
 			// already recorded this floor; recording it again here makes every
 			// deletion commit with it, whatever happened to the row since.
 			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractEvidenceRetention); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			floorRecorded = true
 		}
@@ -2513,16 +2545,34 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, archiveID int64, batch 
 			// settles and reconciles only through its tombstone, which a
 			// contract-4 coordinator does not do; it commits with contract 5.
 			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractEarlyArchive); err != nil {
-				return nil, nil, err
+				return 0, nil, nil, err
 			}
 			earlyFloorRecorded = true
+		}
+		// The tombstones go in before the evidence comes out, so the credit is
+		// payable at every step and no earnings rollup hour needs a recompute
+		// (see providerEarningsRollupTriggers).
+		for _, f := range frozen {
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO settlement_evidence_archived_finality (account_scope_hash, request_id, archive_id, finality_json, archived_at_utc)
+VALUES (?, ?, ?, ?, ?)`, f.scopeHash, req.RequestID, archiveID, f.json, stamp); err != nil {
+				return 0, nil, nil, err
+			}
+		}
+		for _, c := range b.credits {
+			verified := archivedCreditVerified(c, b.evidence["settlement_receipt_verdicts"])
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO settlement_evidence_archived_credits (request_credit_id, request_id, archive_id, spec022_verified, archived_at_utc, pool_id)
+VALUES (?, ?, ?, ?, ?, ?)`, c.id, req.RequestID, archiveID, boolInt(verified), stamp, archivedCreditPoolID(c, b.evidence["settlement_route_snapshots"])); err != nil {
+				return 0, nil, nil, err
+			}
 		}
 		for _, table := range evidenceRetentionTables {
 			for _, row := range b.evidence[table] {
 				id, _ := row.int64("id")
 				res, err := conn.ExecContext(ctx, `DELETE FROM `+table+` WHERE id = ?`, id)
 				if err != nil {
-					return nil, nil, fmt.Errorf("delete %s id=%d: %w", table, id, err)
+					return 0, nil, nil, fmt.Errorf("delete %s id=%d: %w", table, id, err)
 				}
 				n, _ := res.RowsAffected()
 				tableDeleted[table] += n
@@ -2535,28 +2585,13 @@ INSERT INTO settlement_evidence_archived_verdict_counts (provider_id, settlement
 VALUES (?, ?, ?, 1)
 ON CONFLICT(provider_id, settlement_outcome, receipt_result) DO UPDATE SET verdict_count = verdict_count + 1`,
 						providerID, outcome, result); err != nil {
-						return nil, nil, err
+						return 0, nil, nil, err
 					}
 				}
 			}
 		}
-		for _, f := range frozen {
-			if _, err := conn.ExecContext(ctx, `
-INSERT INTO settlement_evidence_archived_finality (account_scope_hash, request_id, archive_id, finality_json, archived_at_utc)
-VALUES (?, ?, ?, ?, ?)`, f.scopeHash, req.RequestID, archiveID, f.json, stamp); err != nil {
-				return nil, nil, err
-			}
-		}
-		for _, c := range b.credits {
-			verified := archivedCreditVerified(c, b.evidence["settlement_receipt_verdicts"])
-			if _, err := conn.ExecContext(ctx, `
-INSERT INTO settlement_evidence_archived_credits (request_credit_id, request_id, archive_id, spec022_verified, archived_at_utc, pool_id)
-VALUES (?, ?, ?, ?, ?, ?)`, c.id, req.RequestID, archiveID, boolInt(verified), stamp, archivedCreditPoolID(c, b.evidence["settlement_route_snapshots"])); err != nil {
-				return nil, nil, err
-			}
-		}
 		if err := deleteRetentionHold(ctx, conn, req.RequestID); err != nil {
-			return nil, nil, err
+			return 0, nil, nil, err
 		}
 		done = append(done, req)
 		cleanup = append(cleanup, req)
@@ -2566,11 +2601,11 @@ VALUES (?, ?, ?, ?, ?, ?)`, c.id, req.RequestID, archiveID, boolInt(verified), s
 	if len(done) > 0 {
 		if _, err := conn.ExecContext(ctx, `
 UPDATE settlement_evidence_archives SET deleted_requests = deleted_requests + ? WHERE id = ?`, len(done), archiveID); err != nil {
-			return nil, nil, err
+			return 0, nil, nil, err
 		}
 	}
 	if err := sqliteutil.Commit(ctx, conn); err != nil {
-		return nil, nil, err
+		return 0, nil, nil, err
 	}
 	committed = true
 	for table, n := range tableDeleted {
@@ -2578,7 +2613,7 @@ UPDATE settlement_evidence_archives SET deleted_requests = deleted_requests + ? 
 		st.DeletedRows += n
 		report.Tables[table] = st
 	}
-	return done, cleanup, nil
+	return handled, done, cleanup, nil
 }
 
 // frozenFinality is one account scope's settlement finality for an archived
@@ -2849,39 +2884,84 @@ func incrementalVacuum(ctx context.Context, db *sql.DB, name string, opts Eviden
 		r.Skipped = "auto_vacuum mode not recognized"
 		return r
 	}
+	pacer := newRetentionPacer(ctx, db, opts.MaxWriteHold, opts.BatchPause, opts.IncrementalVacuumPages)
+	pacer.size = min(retentionFirstPages, pacer.maxBatch)
+	until := time.Now().Add(evidenceRetentionVacuumBudget)
 	for r.Steps < opts.IncrementalVacuumMaxSteps && opts.IncrementalVacuumPages > 0 {
 		if ctx.Err() != nil || r.FreelistAfter == 0 {
 			break
 		}
-		if _, err := db.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, opts.IncrementalVacuumPages)); err != nil {
+		done, err := vacuumPages(ctx, db, pacer, opts.IncrementalVacuumPages, until)
+		if err != nil {
 			break
 		}
-		r.Steps++
+		if done {
+			r.Steps++
+		}
 		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&r.FreelistAfter); err != nil {
 			break
 		}
-		if opts.BatchPause > 0 {
-			timer := time.NewTimer(opts.BatchPause)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return r
-			case <-timer.C:
-			}
+		if !done {
+			break
 		}
 	}
 	return r
+}
+
+// vacuumPages releases up to pages free pages, in as many write
+// transactions as the pacer's target duration needs. It reports false when it
+// ran out of time first.
+func vacuumPages(ctx context.Context, db *sql.DB, pacer *retentionPacer, pages int, until time.Time) (bool, error) {
+	for pages > 0 {
+		if err := pacer.wait(ctx, time.Until(until)); err != nil {
+			return false, err
+		}
+		if !time.Now().Before(until) {
+			return false, nil
+		}
+		n := min(pages, pacer.size)
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return false, err
+		}
+		hold := pacer.begin()
+		_, err = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, n))
+		hold.end(n)
+		conn.Close()
+		if err != nil {
+			return false, err
+		}
+		pages -= n
+	}
+	return true, nil
 }
 
 // evidenceRetentionLogLine is the nightly run's log line: progress, the
 // remaining backlog, and each database's auto_vacuum mode.
 func evidenceRetentionLogLine(report EvidenceRetentionReport) string {
 	level := "info"
-	if report.Status == EvidenceRetentionStatusArchiveDiskLow {
+	if report.Status == EvidenceRetentionStatusArchiveDiskLow || report.WALWaitMS >= evidenceRetentionWALWaitWarn.Milliseconds() {
 		level = "warn"
 	}
-	return fmt.Sprintf("settlement evidence retention: level=%s status=%s stop_reason=%s archives=%d eligible_requests=%d deleted_requests=%d delete_batches=%d scanned_credits=%d backlog_drained=%t backlog_candidate_credits=%d held_requests=%d watermark_credit_id=%d laps_completed=%d lap_eligible_requests=%d last_lap_eligible_requests=%d last_lap_overdue_requests=%d last_lap_skipped=%q auto_vacuum=%s archive_bytes=%d archive_free_bytes=%d archive_disk_bytes=%d reason=%q",
-		level, report.Status, report.StopReason, report.Archives, report.EligibleRequests, report.DeletedRequests, report.DeleteBatches, report.ScannedCredits, report.BacklogDrained, report.BacklogCandidateCredits, report.HeldRequests, report.WatermarkCreditID, report.LapsCompleted, report.LapEligibleRequests, report.LastLapEligibleRequests, report.LastLapOverdueRequests, report.LastLapSkipSummary(), report.AutoVacuumModes(), report.ArchiveBytes, report.ArchiveFreeBytes, report.ArchiveDiskBytes, report.Error)
+	return fmt.Sprintf("settlement evidence retention: level=%s status=%s stop_reason=%s archives=%d eligible_requests=%d deleted_requests=%d delete_batches=%d longest_write_hold_ms=%d contended_batches=%d wal_wait_ms=%d scanned_credits=%d backlog_drained=%t backlog_candidate_credits=%d held_requests=%d watermark_credit_id=%d laps_completed=%d lap_eligible_requests=%d last_lap_eligible_requests=%d last_lap_overdue_requests=%d last_lap_skipped=%q auto_vacuum=%s archive_bytes=%d archive_free_bytes=%d archive_disk_bytes=%d reason=%q",
+		level, report.Status, report.StopReason, report.Archives, report.EligibleRequests, report.DeletedRequests, report.DeleteBatches, report.LongestWriteHoldMS, report.ContendedBatches, report.WALWaitMS, report.ScannedCredits, report.BacklogDrained, report.BacklogCandidateCredits, report.HeldRequests, report.WatermarkCreditID, report.LapsCompleted, report.LapEligibleRequests, report.LastLapEligibleRequests, report.LastLapOverdueRequests, report.LastLapSkipSummary(), report.AutoVacuumModes(), report.ArchiveBytes, report.ArchiveFreeBytes, report.ArchiveDiskBytes, report.Error)
+}
+
+// waitWhileRetentionBusy calls run again every interval while an on-demand run
+// holds the shared lock, so that such a run delays the nightly one instead of
+// cancelling it.
+func waitWhileRetentionBusy(ctx context.Context, interval time.Duration, run func() error) error {
+	err := run()
+	if errors.Is(err, ErrEvidenceRetentionBusy) {
+		log.Print("settlement evidence retention: level=info status=waiting reason=\"another run is in progress\"")
+	}
+	for errors.Is(err, ErrEvidenceRetentionBusy) {
+		if err := sleepContext(ctx, interval); err != nil {
+			return err
+		}
+		err = run()
+	}
+	return err
 }
 
 // StartEvidenceRetention runs retention daily at 03:00 UTC, away from the
@@ -2903,20 +2983,36 @@ func (s *Store) StartEvidenceRetention(ctx context.Context, logf func(EvidenceRe
 				return
 			case <-timer.C:
 			}
-			if opts, ok := s.evidenceRetentionOptions(); ok && opts.Enabled {
-				report, err := s.RunEvidenceRetention(ctx, opts)
+			// The options are read on each try: a wait can span a reload.
+			var report EvidenceRetentionReport
+			ran := false
+			err := waitWhileRetentionBusy(ctx, time.Minute, func() (err error) {
+				opts, ok := s.evidenceRetentionOptions()
+				if ran = ok && opts.Enabled; ran {
+					report, err = s.RunEvidenceRetention(ctx, opts)
+				}
+				return err
+			})
+			if ran {
 				log.Print(evidenceRetentionLogLine(report))
 				if logf != nil {
 					logf(report, err)
 				}
 			}
-			if ropts, ok := s.ledgerRollupOptions(); ok && ropts.Enabled {
-				// The rollup logs only when it finishes; this shows a run in progress.
-				log.Print("ledger rollup: level=info status=started")
-				report, err := s.RunLedgerRollup(ctx, ropts)
+			var rolled LedgerRollupReport
+			err = waitWhileRetentionBusy(ctx, time.Minute, func() (err error) {
+				opts, ok := s.ledgerRollupOptions()
+				if ran = ok && opts.Enabled; ran {
+					// The rollup logs only when it finishes; this shows a run in progress.
+					log.Print("ledger rollup: level=info status=started")
+					rolled, err = s.RunLedgerRollup(ctx, opts)
+				}
+				return err
+			})
+			if ran {
 				for _, f := range rollupLogf {
 					if f != nil {
-						f(report, err)
+						f(rolled, err)
 					}
 				}
 			}

@@ -922,8 +922,16 @@ databases and C1 TLS storage directly under the production compose file.
   - *Switch roles:* `gateway-roll.sh --mode switch --primary-url <public>
     --primary-instance-url <A :8080> --standby-url <B :8080>` with the key
     files. It deploys and restarts nothing by itself. The slow work (hashing,
-    catching up) happens while A serves; new requests get `503` from the fence
-    until B serves.
+    catching up) happens while A serves. From the fence on, A holds new requests
+    and forwards them to B once B serves (SPEC-006 v0.9.182). They wait as long
+    as the longest running answer, at most `--drain-timeout` (45 s) plus 20 s
+    and never more than 65 s; past that they get `503`. If the drain takes
+    longer than its timeout, the script unfences A, which then serves the held
+    requests itself. `hold` in A's status shows how many wait; the script
+    prints it before the demote and before an unfence. Realtime sessions are
+    not held, and one client can have at most 128 requests waiting. Requests
+    are held only when both sides run v0.9.182 or later; with an older standby
+    they get `503` at once.
   - *Deploy a release:* `--mode deploy-prod` onto the standby CVM, wait until
     its status is verified again, `--mode switch`, then `--mode deploy-prod`
     onto the other CVM, which is the standby now. Never deploy onto the CVM

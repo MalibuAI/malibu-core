@@ -345,11 +345,17 @@ type peerServer struct {
 	sources map[string]*replica.Source
 }
 
+// peerCloseGrace is how long Close waits for running passes. A shutdown takes
+// it out of the drain time, which the stop budgets count.
+const peerCloseGrace = 5 * time.Second
+
 // Close stops the listener, gives running passes a few seconds, then
 // releases the sources' read connections (before the store closes, so the
 // store's close is the last connection and checkpoints the WAL).
-func (p *peerServer) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (p *peerServer) Close() error { return p.closeWithin(peerCloseGrace) }
+
+func (p *peerServer) closeWithin(grace time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), max(grace, 0))
 	defer cancel()
 	err := p.srv.Shutdown(ctx)
 	if err != nil {
@@ -359,6 +365,15 @@ func (p *peerServer) Close() error {
 		_ = s.Close()
 	}
 	return err
+}
+
+// peerGraceLeft is the close grace that fits into what is left of the drain.
+func peerGraceLeft(drain context.Context) time.Duration {
+	until, ok := drain.Deadline()
+	if !ok {
+		return peerCloseGrace
+	}
+	return min(peerCloseGrace, max(time.Until(until), 0))
 }
 
 // startSource starts a new generation of a primary database and returns its
@@ -408,10 +423,16 @@ func prepareFence(ctx context.Context, sources map[string]*replica.Source, skip 
 // enabled in the primary's config (even if one failed to open at startup) so
 // standbys can detect config mismatches via GET /peer/v1/databases.
 func startPeerServer(o replicationOptions, sources map[string]*replica.Source, configuredDBs ...string) (*peerServer, error) {
-	return startPeerServerWithStatus(o, sources, nil, configuredDBs...)
+	return startPeerServerWithStatus(o, sources, nil, nil, configuredDBs...)
 }
 
-func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, configuredDBs ...string) (*peerServer, error) {
+// forwardHeaderBytes is what the public listener accepts, plus what the
+// forwarding adds. Headers are read only after the peer has proven its key.
+const forwardHeaderBytes = http.DefaultMaxHeaderBytes + 64<<10
+
+// startPeerServerWithStatus also reports the fence state, and with forward set
+// serves the requests that the former primary forwards.
+func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, forward http.Handler, configuredDBs ...string) (*peerServer, error) {
 	id, err := o.peerIdentity()
 	if err != nil {
 		return nil, err
@@ -434,12 +455,16 @@ func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica
 			Configured:   configured,
 			CaddyDataDir: o.CaddyDataDir,
 			StatusFunc:   statusFunc,
+			Forward:      forward,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // also bounds the TLS handshake
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
+	}
+	if forward != nil {
+		srv.MaxHeaderBytes = forwardHeaderBytes
 	}
 	go func() {
 		if err := srv.Serve(tls.NewListener(ln, id.ServerTLS())); err != nil && !errors.Is(err, http.ErrServerClosed) {

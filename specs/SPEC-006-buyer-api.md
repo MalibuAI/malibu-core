@@ -1,7 +1,18 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.181 (2026-12-23, routed uploads over HTTP/1.1 and retryable backend 408)
+**Version:** 0.9.182 (2026-12-23, requests wait during a handoff)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.182 (2026-12-23):** With the automatic role, buyer requests that arrive during a handoff wait and then go to the new primary, instead of getting `503 replication_fenced`. The other roles keep the 503.
+
+- **Hold:** from the fence on, a primary whose peer answers as a standby and says `forwards: true` in `GET /peer/v1/databases` holds new requests for the drain timeout plus 20 s, at most 65 s. It asks at most twice, right before the fence; without that answer nothing is held (a standby before this version never gives it) and the fence response says so in `warnings`. Bounds: 512 requests, 32 MiB for one body, 128 MiB for all bodies, in memory; for one client (an IPv4 address or an IPv6 /64) 128 requests and 64 MiB. Not held either: headers above 64 KiB, and a body that is not complete within 10 s of its arrival. A relay-blind request waits at most 20 s, because its route reservation ends after 30 s. Past a bound, at the end of that time and at shutdown the answer is today's `503 replication_fenced` with `Retry-After`. A held request is not in flight, was not authenticated and touches no database; a client that leaves frees its place. Not held: `/admin/*`, internal and operational routes, and requests to upgrade the connection.
+- **Undone handoff:** an unfence serves the held requests on this gateway, once the peer was asked for the second time. If the peer took over by then, they stay held and are forwarded.
+- **Forward:** once the peer is a newer primary of the same databases and reports `serving` in `GET /peer/v1/databases`, held and later requests go to `/peer/v1/forward/<path>` on its peer listener, at most 1024 at a time and 256 for one client, and the answers are streamed back. That path needs the peer key, serves buyer routes only and only while the gateway serves, and takes the client address from `X-Malibu-Peer-Client-IP`, which counts nowhere else. A forwarded request is never held or forwarded again. A peer that does not serve answers `503 replication_fenced` there.
+- **At most once:** a request is sent again only while no connection to the peer was made. When the connection breaks later, the answer is `502 replication_forward_failed` with `retryable: false` and `X-Should-Retry: false`, because the request may have been processed. A body that the client did not send whole gets the usual body-read error instead.
+- **demote-reset:** after the front door closed, it waits up to 55 s for running forwards before the databases close. New forwards are refused from then on.
+- **Shutdown:** a primary waits for forwarded requests as for its own, within the same shutdown budget, before it closes the peer listener, the journal and the databases.
+- **Limit:** the drain still waits for running answers, and held requests wait with it.
+- **Status:** `hold` and `demote_running` in `GET /admin/replication/status` of a primary with the automatic role.
 
 **Change log v0.9.181 (2026-12-23, Related: MalibuAI/malibu-core#511):** `SPEC-006-R030` items 3, 4 and 5: large uploads to a routed backend no longer share TCP connections, and a backend's `408` is a transient failure.
 

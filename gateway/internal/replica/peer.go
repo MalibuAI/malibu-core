@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -179,6 +180,19 @@ func (p *PeerIdentity) Client(timeout time.Duration) *http.Client {
 	}
 }
 
+// ForwardTransport carries buyers' requests to the peer. Every request gets
+// its own connection, because net/http may send a request again when a reused
+// one breaks. There is no limit on the answer's duration.
+func (p *PeerIdentity) ForwardTransport() *http.Transport {
+	return &http.Transport{
+		TLSClientConfig:     p.ClientTLS(),
+		DialContext:         (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+		DisableKeepAlives:   true,
+		DisableCompression:  true,
+	}
+}
+
 // Handler serves POST /peer/v1/sync/{name} for the named sources. It must only
 // be mounted on the peer listener, whose TLS config is ServerTLS.
 // StatusHeader carries the reason of a 503 from the source, so the follower
@@ -249,6 +263,10 @@ type PeerStatus struct {
 	InFlight       int               `json:"in_flight"`
 	JournalPending int64             `json:"journal_pending"`
 	Generations    map[string]string `json:"generations,omitempty"`
+	// Serving: this primary takes buyers' requests, forwarded ones included.
+	Serving bool `json:"serving,omitempty"`
+	// Forwards: this standby will take forwarded requests once it serves.
+	Forwards bool `json:"forwards,omitempty"`
 }
 
 // DatabasesManifest is returned by GET /peer/v1/databases so a standby can
@@ -263,7 +281,13 @@ type DatabasesManifest struct {
 	InFlight       int               `json:"in_flight"`
 	JournalPending int64             `json:"journal_pending"`
 	Generations    map[string]string `json:"generations,omitempty"`
+	Serving        bool              `json:"serving,omitempty"`
+	Forwards       bool              `json:"forwards,omitempty"`
 }
+
+// ForwardPrefix is where a primary takes buyers' requests from the peer that
+// was the primary before it.
+const ForwardPrefix = "/peer/v1/forward"
 
 // HandlerOptions configures optional peer endpoints served alongside sync.
 type HandlerOptions struct {
@@ -276,6 +300,9 @@ type HandlerOptions struct {
 	// StatusFunc, when non-nil, populates live fence/drain status fields on
 	// GET /peer/v1/databases.
 	StatusFunc func() PeerStatus
+	// Forward, when non-nil, serves requests under ForwardPrefix. It gets
+	// them without the prefix.
+	Forward http.Handler
 }
 
 // FetchDatabasesManifest queries GET /peer/v1/databases over the peer client.
@@ -346,6 +373,8 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			m.Fenced = st.Fenced
 			m.InFlight = st.InFlight
 			m.JournalPending = st.JournalPending
+			m.Serving = st.Serving
+			m.Forwards = st.Forwards
 			if len(st.Generations) > 0 {
 				m.Generations = st.Generations
 			}
@@ -430,5 +459,21 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)
 		}
 	})
-	return mux
+	if opt.Forward == nil {
+		return mux
+	}
+	// Not through the mux, which answers an unclean path with a redirect to
+	// the prefixed one.
+	forward := http.StripPrefix(ForwardPrefix, opt.Forward)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, ForwardPrefix+"/") {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "peer certificate required", http.StatusForbidden)
+			return
+		}
+		forward.ServeHTTP(w, r)
+	})
 }

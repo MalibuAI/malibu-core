@@ -984,6 +984,7 @@ class _Pair:
         self.events: list[str] = []
         self.promote_faults: list[str] = []
         self.demote_faults: list[str] = []
+        self.resetting = 0  # status reads until a running demote-reset is done
         self.fence_fault = ""
         self.unreachable = False
         self.accepted: set[str] = set()
@@ -994,8 +995,15 @@ class _Pair:
         if self.role[which] == "held":
             return {"ok": True, "role": "held", "reason": "superseded", "sources": self.sources[which], **auto}
         if self.role[which] == "primary":
+            running = which == "a" and self.resetting > 0
+            if running:
+                self.resetting -= 1
+                if self.resetting == 0:
+                    self.role["a"], self.demoted = "standby", True
+                    self.promoted = self.paused = self.halted = False
             return {"ok": True, "role": "primary", "fenced": self.fenced[which], "drained": self.fenced[which],
-                    "draining": False, "demoting": False, "demoted": False, "journal_pending": 0,
+                    "hold": {"held": 3, "held_bytes": 70, "held_total": 9, "refused": 1, "forwards": 2, "forwarded_total": 4},
+                    "draining": False, "demoting": running, "demoted": False, "demote_running": running, "journal_pending": 0,
                     "journal_quarantined": 0, "journal_malformed": 0, "journal_torn_tails": 0,
                     "sources": self.sources[which], **auto}
         return {"ok": True, "role": "standby", "manifest_parity": True, "serving_parity": True, "certs_parity": True,
@@ -1067,6 +1075,9 @@ class _Pair:
             fault = self.demote_faults.pop(0) if self.demote_faults else ""
             if fault == "busy":
                 return 500, {"ok": False}
+            if fault == "still_running":
+                self.resetting = 12  # more reads than there are attempts
+                return None
             self.role["a"], self.demoted = "standby", True
             self.promoted = self.paused = self.halted = False
             return None if fault == "lost_after" else (200, {"ok": True, "demoted": True, "removed_files": ["x"]})
@@ -1149,12 +1160,16 @@ class SwitchModeTest(unittest.TestCase):
         self.assertIn("switch complete", out)
         self.assertIn("5/5 fresh connections matched promoted primary", out)
         self.assertNotIn("unfence_a", self.pair.events)
+        self.assertIn(self.HOLD, out)
+
+    HOLD = "requests held by the old primary: held=3 held_bytes=70 held_total=9 refused=1 forwards=2 forwarded_total=4"
 
     def assert_undone(self, rc: int, out: str) -> None:
         self.assertNotEqual(rc, 0, out)
         self.assertEqual(self.pair.role, {"a": "primary", "b": "standby"})
         self.assertFalse(self.pair.fenced["a"], out)
         self.assertIn("switch aborted; the primary serves again", out)
+        self.assertLess(out.index(self.HOLD), out.index("switch aborted"))
 
     def test_switch(self) -> None:
         rc, out = self.switch()
@@ -1293,7 +1308,7 @@ class SwitchModeTest(unittest.TestCase):
         self.assertIn("does not serve ['seller']", out)
 
     def test_demote_is_tried_again(self) -> None:
-        for fault, count in (("busy", 2), ("lost_after", 1)):
+        for fault, count in (("busy", 2), ("lost_after", 1), ("still_running", 1)):
             with self.subTest(fault):
                 self.setUp()
                 self.pair.demote_faults = [fault]

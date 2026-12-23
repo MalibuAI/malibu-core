@@ -1548,7 +1548,7 @@ func (s *Server) tryHedgedStreamPair(
 		out.wroteRequest = sent.wrote.Load()
 		out.elapsed = time.Since(start)
 		if doErr != nil {
-			if ctx.Err() == nil && !isTimeoutError(doErr) && sent.interrupted() {
+			if ctx.Err() == nil && sent.interrupted() {
 				out.httpStatus = http.StatusRequestTimeout
 				return out
 			}

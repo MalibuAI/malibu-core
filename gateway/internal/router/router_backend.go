@@ -4628,7 +4628,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			hadAnyAttempt = true
 			elapsed := time.Since(attemptStart)
-			if errors.Is(upCtx.Err(), context.DeadlineExceeded) || isTimeoutError(doErr) {
+			// A cut-off upload is checked first: a connection the network gave
+			// up on (ETIMEDOUT) also reports a timeout. Response header
+			// timeouts start only after the request was written.
+			cutOff := upCtx.Err() == nil && sent.interrupted()
+			if errors.Is(upCtx.Err(), context.DeadlineExceeded) || (isTimeoutError(doErr) && !cutOff) {
 				// Never strike any upstream circuit breaker when the shared request deadline (upCtx)
 				// has expired; only per-upstream header/dial/TLS timeouts while upCtx is still live strike.
 				strike := upCtx.Err() == nil && (chat.Stream || !reqSent)
@@ -4653,7 +4657,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				lastErrMsg = "Routed backend request timed out"
 				break
 			}
-			if sent.interrupted() {
+			if cutOff {
 				recordTargetOutcome(target, false, http.StatusRequestTimeout, 0, elapsed, false)
 				retryUploadOnce(i, target)
 			} else {

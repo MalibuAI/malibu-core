@@ -48,7 +48,7 @@ type routedUploadStats struct {
 
 func (u *routedUploadStats) prometheus() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# HELP gateway_routed_upload_timeouts_total Backend 408s and connections that broke before the request was fully sent.\n# TYPE gateway_routed_upload_timeouts_total counter\ngateway_routed_upload_timeouts_total %d\n", u.timeouts.Load())
+	fmt.Fprintf(&b, "# HELP gateway_routed_upload_timeouts_total Plaintext backend 408s and connections that broke before the request was fully sent.\n# TYPE gateway_routed_upload_timeouts_total counter\ngateway_routed_upload_timeouts_total %d\n", u.timeouts.Load())
 	fmt.Fprintf(&b, "# HELP gateway_routed_upload_retries_total Extra attempts at the same upstream after an upload timeout.\n# TYPE gateway_routed_upload_retries_total counter\ngateway_routed_upload_retries_total %d\n", u.retries.Load())
 	b.WriteString("# HELP gateway_routed_request_gzip_total Large relay request bodies by compression outcome.\n# TYPE gateway_routed_request_gzip_total counter\n")
 	fmt.Fprintf(&b, "gateway_routed_request_gzip_total{outcome=\"applied\"} %d\n", u.gzipApplied.Load())

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -246,6 +247,41 @@ func TestRoutedUploadCutOffMidBodyIsRetriedWithoutBreakerStrike(t *testing.T) {
 			t.Fatalf("hedged=%v admits=%d closes=%d", hedged, h.admits(), len(h.closes()))
 		}
 	}
+}
+
+type timeoutWriteConn struct {
+	net.Conn
+	left int
+}
+
+func (c *timeoutWriteConn) Write(p []byte) (int, error) {
+	if c.left -= len(p); c.left < 0 {
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: syscall.ETIMEDOUT}
+	}
+	return c.Conn.Write(p)
+}
+
+// A connection the network gives up on during the upload reports a timeout,
+// but it is a cut-off upload and not a slow backend.
+func TestRoutedUploadNetworkTimeoutIsRetriedWithoutBreakerStrike(t *testing.T) {
+	up := newScriptedUpstream(t, http.StatusOK)
+	h := newRoutedUploadHarness(t, func(rb *config.RouterBackendConfig) { rb.BreakerFailureThreshold = 1 }, up.URL)
+	var dials atomic.Int32
+	h.srv.routerBackend.client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err == nil && dials.Add(1) == 1 {
+			c = &timeoutWriteConn{Conn: c, left: 32 << 10}
+		}
+		return c, err
+	}
+	rec := h.post(routedTestBody(true, strings.Repeat("large prompt text ", 20<<10)))
+	if rec.Code != http.StatusOK || dials.Load() != 2 {
+		t.Fatalf("status=%d dials=%d body=%s", rec.Code, dials.Load(), rec.Body)
+	}
+	if h.srv.routerBackend.breakerOpen(up.URL, h.srv.now().UTC()) {
+		t.Fatal("a network timeout during the upload opened the breaker")
+	}
+	h.requireOneClose(t, 7, 3)
 }
 
 // A backend that cannot be reached at all still trips the breaker.

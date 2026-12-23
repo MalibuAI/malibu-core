@@ -1,4 +1,5 @@
 {
+  "offline_admit_v2_note": "Offline admit v2 (SPEC-005 v0.6.81, SPEC-006 v0.9.184): a wholesale (member-rate) offline hold is the modeled prepaid offline hold (LateAdmitRouted, CloseRoutedOfflineHold, CloseRoutedOfflineHoldOverdraft, ZeroCloseRoutedOfflineHold) at different rates, so its transitions, the outage cap and the conservation invariants are as modeled. The zero-bound offline classes (Unlimited, free access; routed_billing.go, routed_late_admit_classes.go, late admit offline_class judged at offline_admitted_at) hold and charge no paid credit and are modeled in unlimited-plan.spec.json; service.go adds the v2 admit snapshot fields.",
   "id": "billing-settlement",
   "name": "Prepaid Balance, Fleet/Routed/Media Split Holds, Direct Deposits, Verified Loopback Settlement & Affiliate Commission Conservation",
   "spec_version": "1.10.17",

@@ -76,6 +76,56 @@ func TestRoutedBillingServiceAdmitOfflineSnapshotWire(t *testing.T) {
 	if _, ok := raw["key_remaining_credits"]; ok {
 		t.Fatalf("key_remaining_credits must be omitted without a key budget: %v", raw)
 	}
+	// Offline admit v2: the version, the coordinator's late-admit cap and
+	// its long-context tiers (an empty list when none, so the gateway can
+	// tell "no tiers" from an older coordinator that sends nothing).
+	if raw["offline_admit_version"] != float64(billing.RoutedOfflineAdmitVersion) || raw["late_admit_max_credits"] != float64(1_000) {
+		t.Fatalf("v2 fields: %v", raw)
+	}
+	if tiers, ok := raw["long_context_prefill_tiers"].([]any); !ok || len(tiers) != 0 {
+		t.Fatalf("tiers without config: %v", raw["long_context_prefill_tiers"])
+	}
+	store.SetLongContextPrefillTiers([]config.LongContextPrefillTier{{MinPromptTokens: 1_000, PromptMultiplierPPM: 2_000_000}})
+	raw = admit("snap-tiers")
+	tiers, _ := raw["long_context_prefill_tiers"].([]any)
+	if len(tiers) != 1 {
+		t.Fatalf("tiers: %v", raw["long_context_prefill_tiers"])
+	}
+	if tier, _ := tiers[0].(map[string]any); tier["min_prompt_tokens"] != float64(1_000) || tier["prompt_multiplier_ppm"] != float64(2_000_000) {
+		t.Fatalf("tier: %v", tiers[0])
+	}
+	// Late admit off again: no v2 fields at all.
+	svc.cfg.LateAdmit.Enabled = false
+	raw = admit("snap-off-2")
+	for _, k := range []string{"offline_admit_version", "late_admit_max_credits", "long_context_prefill_tiers", "unlimited_offline_units", "free_access_remaining_requests"} {
+		if _, ok := raw[k]; ok {
+			t.Fatalf("%s sent with late admit off: %v", k, raw)
+		}
+	}
+}
+
+// offline_class on the late-admit wire: zero-bound classes accept a bound
+// of 0; an unknown class is a 400; a class the account was not covered by
+// at the offline time is 409 late_admit_not_eligible.
+func TestRoutedBillingServiceLateAdmitOfflineClassWire(t *testing.T) {
+	svc, _ := newTestService(t, lateRates())
+	svc.cfg.LateAdmit = config.RoutedLateAdmitConfig{Enabled: true, MaxCredits: 1_100}
+	b := lateBody("acct-1", "late-class-1", svcLateHold, 0)
+	b["offline_class"] = "bogus"
+	if rec := doReq(t, svc, "svc-token-test", "late-admit", b); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown class: %d %s", rec.Code, rec.Body.String())
+	}
+	// A prepaid record still needs a positive bound.
+	if rec := doReq(t, svc, "svc-token-test", "late-admit", lateBody("acct-1", "late-class-2", svcLateHold, 0)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("prepaid zero bound: %d %s", rec.Code, rec.Body.String())
+	}
+	// acct-1 has no Unlimited Plan: the Unlimited class is not eligible.
+	b = lateBody("acct-1", "late-class-3", svcLateHold, 0)
+	b["offline_class"] = billing.RoutedOfflineClassUnlimited
+	rec := doReq(t, svc, "svc-token-test", "late-admit", b)
+	if rec.Code != http.StatusConflict || errCode(t, rec.Body.Bytes()) != "late_admit_not_eligible" {
+		t.Fatalf("unlimited class without a plan: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // fixedErrStore answers every late admit with err.

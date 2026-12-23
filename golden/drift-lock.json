@@ -119,7 +119,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "1d034aceb5567791e3e8dcef9d0b22dbf21827e6812de40521696cfb626670bf",
+      "spec_sha256": "8cc073c611a635ec9d5dd74f40aa081dcc8e178c3ea53e157168b99d1989fe65",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -147,6 +147,7 @@
         "coordinator/internal/billing/prepaid_ledger_totals.go",
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/routed_late_admit_classes.go",
         "coordinator/internal/billing/media_billing.go",
         "coordinator/internal/billing/hold_funding.go",
         "coordinator/internal/buyer/allowance_hook.go",
@@ -269,7 +270,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "cde578b9103c0a532a50a2d5449d16c10707858604d0bf4bc56bc69d0bbb4bd1",
+      "spec_sha256": "3ab7b0facbee6d087d07ef3fa10a00ce038b9287f51cd9dddaaac46e06988b61",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -294,14 +295,16 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "87716846e221c6dca8d023498d48361e9c099010de95ed3750b68412cccab5fe",
+      "spec_sha256": "6cdb29d1aba700c96c97c9ea16be729a3b06f82259ebb4df3c73dfd19933a0da",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
-      "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
+      "broken_sha256": "1257f3ec863b1f4a6c5602cde463b9c7aa344311cf81ec86b62e2b7d03591760",
       "modeled_files": [
         "coordinator/internal/billing/plans.go",
         "coordinator/internal/billing/prepaid.go",
         "coordinator/internal/billing/prepaid_stripe.go",
+        "coordinator/internal/billing/free_access.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/routed_late_admit_classes.go",
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/store.go",
         "coordinator/internal/billing/unlimited_card.go",

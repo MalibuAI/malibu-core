@@ -287,6 +287,17 @@ INSERT INTO routed_holds (
 			Status:                    "active",
 			CreatedAt:                 createdAt,
 		}
+		// Offline snapshot (SPEC-005 §2.1d item 6): the daily free requests
+		// left after this one, for the account and globally.
+		if s.routedLateAdmitEnabled.Load() {
+			acctLeft := cfg.PerAccountDailyRequests - (used + 1)
+			globalLeft := cfg.GlobalDailyRequests - (global + 1)
+			if acctLeft > 0 && globalLeft > 0 {
+				out.OfflineEligible = true
+				out.FreeAccessRemainingRequests = acctLeft
+				out.FreeAccessGlobalRemaining = globalLeft
+			}
+		}
 		return nil
 	})
 	if err == nil && alertEnqueued {

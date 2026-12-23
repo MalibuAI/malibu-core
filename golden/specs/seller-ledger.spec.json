@@ -1,4 +1,5 @@
 {
+  "offline_admit_v2_note": "Offline admit v2 (SPEC-005 v0.6.81): routed_billing.go and service.go add zero-bound offline holds (Unlimited, free access) and wholesale offline holds. An offline hold still accrues no seller share (eligible USDC 0), and zero-bound holds charge nothing, so seller earnings transitions are unchanged.",
   "id": "seller-ledger",
   "name": "Coordinator Seller Ledger (Tracks and Holds) & Base USDC Payouts",
   "spec_version": "1.9.4",

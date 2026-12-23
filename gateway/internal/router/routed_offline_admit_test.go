@@ -933,6 +933,29 @@ func TestRoutedOfflineAdmitFlagOffKeepsTodaysBehaviour(t *testing.T) {
 	if cancels != 1 {
 		t.Fatalf("zero cancels journaled for the ambiguous admit: %d", cancels)
 	}
+	// Orphan reproduction: the coordinator committed that hold before
+	// answering 503 (a timed-out first admit). Without the cancel it would
+	// be reaped at its bound; recovery now closes it at zero by its id.
+	coord.set(func(c *offlineCoordinator) { c.admitMode = "" })
+	h.advance(5 * time.Minute)
+	if _, err := h.srv.RecoverSettlementJournal(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	coord.mu.Lock()
+	for _, c := range coord.closes {
+		if c.HoldID == refused.HoldID {
+			closed = true
+			if c.UseBound || c.PromptTokens != 0 || c.CompletionTokens != 0 || c.SettleReason != "admit_retry_ambiguous" {
+				coord.mu.Unlock()
+				t.Fatalf("orphan close %+v, want a zero cancel", c)
+			}
+		}
+	}
+	coord.mu.Unlock()
+	if !closed {
+		t.Fatal("ambiguous first-admit hold never closed by recovery")
+	}
 }
 
 // Only a request id this gateway generated may be admitted offline: a client

@@ -318,6 +318,7 @@
         "GET /admin/accounts/card-review",
         "POST /admin/accounts/card-review/credits",
         "POST /admin/accounts/card-review/card",
+        "GET /admin/accounts/card-block",
         "POST /admin/accounts/card-block",
         "POST /admin/accounts/card-unblock",
         "POST /v1/balance/topup",

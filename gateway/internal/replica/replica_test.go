@@ -781,6 +781,10 @@ func TestStalledFollowerEndsItsPass(t *testing.T) {
 	if busy != 0 {
 		t.Fatal("stalled follower still pins the source snapshot")
 	}
+	// A slow machine must not cut the healthy pass below. The stalled pass
+	// read StallTimeout only while it held h.source.mu, and TryLock above saw
+	// it release that lock, so this write does not race with its handler.
+	StallTimeout = prev
 	h.sync(t)
 	h.assertEqual(t)
 }

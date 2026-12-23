@@ -241,9 +241,11 @@
       "reasoning_field": "reasoning_content",
       "response_format": true,
       "supported_reasoning_efforts": [
+        "none",
         "low",
         "medium",
-        "high"
+        "high",
+        "max"
       ],
       "tools": true,
       "vision": true
@@ -266,7 +268,8 @@
         "none",
         "low",
         "medium",
-        "high"
+        "high",
+        "max"
       ],
       "tools": true,
       "vision": true

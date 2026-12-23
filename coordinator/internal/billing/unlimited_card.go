@@ -101,12 +101,11 @@ func (s *Store) UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode s
 	if err != nil && !unlimNoRows(err) {
 		return UnlimitedCheckoutCheck{}, uErr("precheck customer", err)
 	}
-	accountFrozen, err := accountFrozenQ(ctx, tx, accountID)
-	if err != nil {
-		return UnlimitedCheckoutCheck{}, err
-	}
-	if frozen != 0 || accountFrozen {
+	if frozen != 0 {
 		return UnlimitedCheckoutCheck{}, ErrStripeAccountFrozen
+	}
+	if err := cardPaymentsAllowedQ(ctx, tx, accountID); err != nil {
+		return UnlimitedCheckoutCheck{}, err
 	}
 	if live, err := hasRow(ctx, tx, "precheck sub", `SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID); err != nil {
 		return UnlimitedCheckoutCheck{}, err

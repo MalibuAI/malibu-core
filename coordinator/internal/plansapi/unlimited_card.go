@@ -154,6 +154,8 @@ func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, er
 		writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "The Unlimited plan is already active")
 	case errors.Is(err, billing.ErrUnlimitedSoldOut):
 		writeError(w, http.StatusConflict, "invalid_request_error", "plan_sold_out", "The Unlimited plan is at capacity; try again later")
+	case errors.Is(err, billing.ErrStripeCardsDisabled):
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", "Card payments are not available for this account")
 	case errors.Is(err, billing.ErrStripeAccountFrozen):
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
 	case errors.Is(err, billing.ErrUnlimitedSeatsInTrial):

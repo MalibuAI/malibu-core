@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.11.0
+**Version:** 0.11.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -347,7 +347,8 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
   - Requires a non-ephemeral API key that is not key-budget locked (`403
     key_budget_locked`). Fails closed with `503 stripe_unavailable` when
     disabled and `403 stripe_account_frozen` while a dispute is open or the
-    account is frozen (SPEC-005 §2.1f).
+    account is frozen (SPEC-005 §2.1f), and `403 card_payments_disabled` for
+    an account limited to crypto top-ups (SPEC-005 §2.1g).
   - Accepts `{"amount_usd": number, "save_payment_method": bool}` in whole
     cents within `[min_topup_credits, max_topup_credits]` (defaults `$9.00` to
     `$500.00`, aligned with the `$9` Starter Plan; `preset_amounts_usd`
@@ -461,7 +462,8 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     (within top-up bounds), and `monthly_cap_usd` (`>= recharge_usd`, capped at
     `auto_recharge_max_monthly_cap_usd`, default `$10,000.00`). Key-budget-locked
     keys may `GET` but receive `403 key_budget_locked` on `PATCH`. Enabling
-    requires a saved payment method, `!dispute_frozen` and no account freeze.
+    (or editing while enabled) requires a saved payment method,
+    `!dispute_frozen`, no account freeze and no card block.
   - Coordinator sweeps due accounts with an atomic per-account single-flight
     lease (`inflight_attempt_id`, `inflight_until_utc`) and deterministic Stripe
     `Idempotency-Key: autorecharge:<attempt_id>`, enforces the UTC-month cap,
@@ -505,6 +507,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.11.1 - SPEC-052-R008: an operator card block (SPEC-005 §2.1g) removes the card rail for one account and refuses card payments with `card_payments_disabled`.
 - 0.11.0 - SPEC-052-R008: started top-ups reserve their amount in the limits, checkout sessions last 35 minutes and their `Idempotency-Key` names one amount and an account's unpaid ones are replaced when needed; an operator can release a disputed card for an account; Unlimited subscription disputes name their card; one refusal code, `stripe_account_frozen`, for checkout and auto-recharge.
 - 0.10.0 - SPEC-052-R008: rolling 24-hour and 30-day card top-up limits (`topup_limit_reached`), refusal of card top-ups on accounts that used a card with an open or lost dispute, and the `balance_topup` product marker. Fleet holds record whether card money funds them (SPEC-005 §7.9).
 - 0.9.1 - SPEC-052-R008: account freezes (operator or Stripe early fraud warning, SPEC-005 §2.1f) refuse card payments with `stripe_account_frozen`.

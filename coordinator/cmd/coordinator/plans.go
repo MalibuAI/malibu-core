@@ -69,7 +69,7 @@ func mountPromosAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *bill
 }
 
 // mountPlansAdmin mounts the operator-only Unlimited Plan revoke route and the
-// account freeze and card review routes on the provider surface next to /admin/ledger/*.
+// account freeze, card review and card block routes on the provider surface next to /admin/ledger/*.
 func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) {
 	if mux == nil || billingStore == nil || cfg == nil {
 		return
@@ -87,6 +87,9 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	mux.Handle(plansapi.AdminCardReviewPath, review)
 	mux.Handle(plansapi.AdminCardReviewCreditsPath, review)
 	mux.Handle(plansapi.AdminCardReviewCardPath, review)
+	cardBlock := plansapi.NewAccountCardBlockHandler(deps)
+	mux.Handle(plansapi.AdminAccountCardBlockPath, cardBlock)
+	mux.Handle(plansapi.AdminAccountCardUnblockPath, cardBlock)
 }
 
 // mountPartnersAdmin mounts the operator-only resale partner routes and starts

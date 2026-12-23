@@ -470,9 +470,11 @@
         "custom_tools": false,
         "reasoning": true,
         "supported_reasoning_efforts": [
+          "none",
           "low",
           "medium",
-          "high"
+          "high",
+          "max"
         ],
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
@@ -505,7 +507,8 @@
           "none",
           "low",
           "medium",
-          "high"
+          "high",
+          "max"
         ],
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",

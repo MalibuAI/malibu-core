@@ -32,8 +32,11 @@ var stripeAutoRechargeFields = []string{
 	"monthly_spent_usd", "monthly_period", "has_payment_method",
 	"card_brand", "card_last4", "circuit_open", "consecutive_failures",
 	"last_error_code", "cooldown_until", "last_recharged_at",
-	"dispute_frozen", "account_frozen", "clawback_owed_usd",
+	"dispute_frozen", "account_frozen", "card_payments_disabled", "clawback_owed_usd",
 }
+
+// cardPaymentsDisabledMessage is for an account limited to crypto top-ups.
+const cardPaymentsDisabledMessage = "Card payments are not available for this account"
 
 func writeStripeUnavailable(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Card top-ups are unavailable; retry shortly")
@@ -182,6 +185,8 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		} else {
 			writeError(w, status, "invalid_request_error", code, "Promo code could not be applied")
 		}
+	case status == http.StatusForbidden && code == "card_payments_disabled":
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
 	case status == http.StatusForbidden && code == "topup_limit_reached":
@@ -255,6 +260,8 @@ func (s *Server) handleAutoRecharge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must contain enabled, trigger_usd, recharge_usd, and/or monthly_cap_usd")
 	case status == http.StatusConflict && code == "no_payment_method":
 		writeError(w, http.StatusConflict, "invalid_request_error", "no_payment_method", "Complete a card top-up with save_payment_method=true before enabling auto-recharge")
+	case status == http.StatusForbidden && code == "card_payments_disabled":
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Auto-recharge is unavailable while this account is under payment review")
 	default:

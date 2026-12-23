@@ -210,11 +210,16 @@ func (s *Store) AccountFreezeStatusFor(ctx context.Context, accountID string) (A
 		AccountID: accountID, Frozen: bal.AccountFrozen, SpendBlocked: bal.StripeBlocked(),
 		UnspentPaidCredits: bal.RawUSDCAvailable(),
 	}
-	if out.LiveCardSubscription, err = hasRow(ctx, s.db, "freeze live sub", `SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ? AND cancel_at_period_end = 0 AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID); err != nil {
+	if out.LiveCardSubscription, err = liveCardSubscriptionQ(ctx, s.db, accountID); err != nil {
 		return AccountFreezeStatus{}, err
 	}
 	out.Freezes, err = s.listAccountFreezes(ctx, `WHERE account_id = ?`, accountID)
 	return out, err
+}
+
+// liveCardSubscriptionQ reports a card subscription Stripe will renew.
+func liveCardSubscriptionQ(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	return hasRow(ctx, q, "live card subscription", `SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ? AND cancel_at_period_end = 0 AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID)
 }
 
 // ActiveAccountFreezes lists the newest active freezes of all accounts.

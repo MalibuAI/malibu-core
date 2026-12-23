@@ -509,10 +509,8 @@ func (s *Service) ChangeUnlimitedSeats(ctx context.Context, accountID string, se
 		if !ok || ss == nil {
 			return "", ErrUnlimitedCardUnavailable
 		}
-		if frozen, err := ss.AccountFrozen(ctx, accountID); err != nil {
+		if err := ss.CardPaymentsAllowed(ctx, accountID); err != nil {
 			return "", err
-		} else if frozen {
-			return "", billing.ErrStripeAccountFrozen
 		}
 	}
 	updated, err := s.stripeClient.UpdateSubscriptionSeats(ctx, st.ID, item.ID, seats, increase)
@@ -937,7 +935,7 @@ func (s *Service) healUnlimitedLatestInvoice(ctx context.Context, us UnlimitedCa
 // subscription, or a seat invoice that cannot apply) is refunded, and a
 // subscription the ledger holds canceled is ended in Stripe.
 func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoiceID string) unlimitedEventResult {
-	us, _, ok := s.unlimitedCard()
+	us, ss, ok := s.unlimitedCard()
 	if !ok || strings.TrimSpace(invoiceID) == "" {
 		return unlimitedEventResult{}
 	}
@@ -1037,7 +1035,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	if reject != "" {
 		return s.rejectUnlimitedInvoice(ctx, us, eventID, reject, in, st, !seatInvoice, true)
 	}
-	grantedPaid := false
+	grantedPaid, refunded := false, false
 	if inv.AmountPaid > 0 {
 		grant, err := us.GetUnlimitedInvoiceGrant(ctx, inv.ID)
 		if err != nil {
@@ -1052,6 +1050,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 				}
 			}
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
+			refunded = true
 		} else if grant.Found && grant.Granted && grant.Status != "canceled" && st.Status != "canceled" {
 			grantedPaid = true
 		}
@@ -1062,6 +1061,19 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	}
 	if err := s.enforceUnlimitedCancel(ctx, us, st.ID, &st); err != nil {
 		return unlimitedFail(err)
+	}
+	// A renewal, or a checkout opened before the block, still charges the
+	// card. The payment stands; the operator decides about the subscription.
+	// A refunded payment needs no warning. The lookup is observational (the
+	// grant has already committed), so a read failure is logged without
+	// forcing Stripe to retry the webhook.
+	if ss != nil && inv.AmountPaid > 0 && !refunded {
+		blocked, err := ss.AccountCardsBlocked(ctx, accountID)
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("account_id", accountID).Msg("account card block lookup failed; keeping granted subscription payment")
+		} else if blocked {
+			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("card subscription paid on an account with card payments off; cancel it to stop renewals")
+		}
 	}
 	// Enqueue ad conversions only after the billing grant, subscription sync,
 	// and cancel enforcement have committed. On a transient outbox error,
@@ -1234,8 +1246,8 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 		s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Bool("found", found).Msg("unlimited webhook: renewal not charged early; ledger has no live subscription")
 		return done
 	}
-	if frozen, err := ss.AccountFrozen(ctx, accountID); err != nil || frozen {
-		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Bool("frozen", frozen).Msg("unlimited webhook: renewal not charged early; account frozen or freeze unknown")
+	if err := ss.CardPaymentsAllowed(ctx, accountID); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: renewal not charged early; card payments not allowed or unknown")
 		return done
 	}
 	if inv.Status == "draft" {

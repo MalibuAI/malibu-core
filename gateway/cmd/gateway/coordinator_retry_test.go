@@ -171,3 +171,85 @@ func TestCoordinatorRetryClassifiesServerClosedIdleAsBroken(t *testing.T) {
 		t.Fatal("admit retried after an ambiguous idle-connection close")
 	}
 }
+
+// With offline admit on, a routed admit stops paying the retry budget once
+// one call has spent it on a coordinator that is down, and the first call
+// that connects again clears the down state.
+func TestCoordinatorRetryFastFailsAdmitWhileDown(t *testing.T) {
+	addr := freeAddr(t)
+	client, rt := testRetryClient("http://" + addr)
+	rt.budget = 800 * time.Millisecond
+	rt.fastFailAdmitWhenDown = true
+	admit := func() (time.Duration, error) {
+		start := time.Now()
+		resp, err := client.Post("http://"+addr+"/internal/routed-billing/admit", "application/json", strings.NewReader(`{}`))
+		if err == nil {
+			resp.Body.Close()
+		}
+		return time.Since(start), err
+	}
+	if took, err := admit(); err == nil || took < 250*time.Millisecond {
+		t.Fatalf("first admit: err=%v took %s, want the full budget", err, took)
+	}
+	if !rt.isDown() {
+		t.Fatal("coordinator not marked down after the budget")
+	}
+	if took, err := admit(); err == nil || took > 100*time.Millisecond {
+		t.Fatalf("admit while down: err=%v took %s, want one attempt", err, took)
+	}
+	// Other calls keep the budget while down.
+	start := time.Now()
+	if _, err := client.Get("http://" + addr + "/healthz"); err == nil || time.Since(start) < 250*time.Millisecond {
+		t.Fatalf("non-admit call while down: err=%v took %s", err, time.Since(start))
+	}
+	// Back up: the next call connects and clears the state.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Skipf("relisten: %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	if _, err := admit(); err != nil {
+		t.Fatalf("admit after recovery: %v", err)
+	}
+	if rt.isDown() {
+		t.Fatal("down state not cleared by a connected call")
+	}
+}
+
+// A call that spends its budget on dial failures does not mark the
+// coordinator down when another call connected meanwhile: that answer is
+// newer than the failed dials.
+func TestCoordinatorRetryNoDownAfterConcurrentConnect(t *testing.T) {
+	addr := freeAddr(t)
+	client, rt := testRetryClient("http://" + addr)
+	rt.budget = 400 * time.Millisecond
+	rt.fastFailAdmitWhenDown = true
+	sleep := rt.sleep
+	rt.sleep = func(done <-chan struct{}, d time.Duration) bool {
+		rt.connected.Add(1) // a concurrent call reached the coordinator
+		return sleep(done, d)
+	}
+	resp, err := client.Post("http://"+addr+"/internal/routed-billing/admit", "application/json", strings.NewReader(`{}`))
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("admit to a closed port succeeded")
+	}
+	if rt.isDown() {
+		t.Fatal("marked down although a call connected during the budget")
+	}
+}
+
+// Without offline admit the budget is never cut short.
+func TestCoordinatorRetryKeepsBudgetWithoutOfflineAdmit(t *testing.T) {
+	addr := freeAddr(t)
+	client, rt := testRetryClient("http://" + addr)
+	rt.budget = 800 * time.Millisecond
+	for i := 0; i < 2; i++ {
+		start := time.Now()
+		if _, err := client.Post("http://"+addr+"/internal/routed-billing/admit", "application/json", strings.NewReader(`{}`)); err == nil || time.Since(start) < 250*time.Millisecond {
+			t.Fatalf("admit %d: err=%v took %s", i, err, time.Since(start))
+		}
+	}
+}

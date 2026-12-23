@@ -3,12 +3,14 @@ package main
 import (
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/router"
 )
 
 // coordinatorRetryBudget bounds how long one coordinator call may spend
@@ -43,13 +45,30 @@ var coordinatorIdempotentPaths = map[string]bool{
 // Requests to any other host (router-backend upstreams, public feeds) and
 // any request that already has a response are passed through untouched; a
 // response, whatever its status, is never retried here.
+//
+// With fastFailAdmitWhenDown (routed offline admit on), once one call has
+// used its whole budget on dial failures the coordinator is marked down: a
+// routed admit then gets a single attempt until any call connects again, so
+// every request of a longer outage reaches offline admit at once instead
+// of after the full budget. Other calls keep the budget; a restart shorter
+// than the budget is still ridden through by the calls that started first.
 type coordinatorRetryTransport struct {
 	base   http.RoundTripper
 	hosts  map[string]bool
 	budget time.Duration
 	now    func() time.Time
 	sleep  func(<-chan struct{}, time.Duration) bool
+
+	fastFailAdmitWhenDown bool
+	// connected counts calls that reached the coordinator; downAt is
+	// connected+1 as seen by the call that spent its budget, so the
+	// coordinator is down only until (and unless) any call connects.
+	connected atomic.Uint64
+	downAt    atomic.Uint64
 }
+
+// coordinatorRoutedAdmitPath is the one call with an offline fallback.
+const coordinatorRoutedAdmitPath = "/internal/routed-billing/admit"
 
 func newCoordinatorRetryTransport(base http.RoundTripper, coordinatorURLs ...string) *coordinatorRetryTransport {
 	hosts := make(map[string]bool)
@@ -86,12 +105,27 @@ func (t *coordinatorRetryTransport) RoundTrip(req *http.Request) (*http.Response
 	deadline := t.now().Add(t.budget)
 	backoff := 100 * time.Millisecond
 	current := req
+	connectedAtStart := t.connected.Load()
+	singleAttempt := t.fastFailAdmitWhenDown && t.isDown() && req.URL.Path == coordinatorRoutedAdmitPath
 	for {
 		resp, err := t.base.RoundTrip(current)
-		if err == nil || !coordinatorRetryable(req, err) || req.Context().Err() != nil {
+		if err == nil {
+			t.connected.Add(1)
+			return resp, nil
+		}
+		if !coordinatorRetryable(req, err) || req.Context().Err() != nil || singleAttempt {
 			return resp, err
 		}
 		if t.now().Add(backoff).After(deadline) {
+			if coordinatorNeverConnected(err) {
+				// Keep the newest mark: an older call must not clear it.
+				for v := connectedAtStart + 1; ; {
+					cur := t.downAt.Load()
+					if v <= cur || t.downAt.CompareAndSwap(cur, v) {
+						break
+					}
+				}
+			}
 			return resp, err
 		}
 		next := req.Clone(req.Context())
@@ -142,11 +176,7 @@ func coordinatorRetryable(req *http.Request, err error) bool {
 // no Idempotency-Key, so net/http never re-sends it and this classification
 // holds for it.
 func coordinatorNeverConnected(err error) bool {
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return true
-	}
-	return errors.Is(err, syscall.ECONNREFUSED)
+	return router.CoordinatorDialFailed(err)
 }
 
 // coordinatorConnectionBroken reports a connection lost before a response:
@@ -158,4 +188,8 @@ func coordinatorConnectionBroken(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
 		strings.Contains(err.Error(), "server closed idle connection")
+}
+
+func (t *coordinatorRetryTransport) isDown() bool {
+	return t.downAt.Load() == t.connected.Load()+1
 }

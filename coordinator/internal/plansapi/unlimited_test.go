@@ -57,7 +57,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	}
 	u := catResp.Unlimited
 	if u.Tier != "unlimited" || u.BillingMode != "subscription_fee" || u.PriceCredits != billing.UnlimitedPriceCredits ||
-		u.MaxConcurrentSlots != 2 || u.MaxAgents != 2 || u.FairUseUnitsPerDay != 15_000_000 ||
+		u.MaxConcurrentSlots != 2 || u.MaxAgents != billing.UnlimitedMaxAgents || u.FairUseUnitsPerDay != 15_000_000 ||
 		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew ||
 		u.TrialEnabled || u.AnnualEnabled {
 		t.Fatalf("unexpected default unlimited catalog entry (want sales_enabled=false): %+v", u)
@@ -88,7 +88,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 		t.Fatalf("auto_renew must be refused, got %d", rec.Code)
 	}
 
-	for _, body := range []string{`{"tier":"unlimited","agents":0}`, `{"tier":"unlimited","agents":3}`, `{"tier":"starter","agents":1}`} {
+	for _, body := range []string{`{"tier":"unlimited","agents":0}`, `{"tier":"unlimited","agents":6}`, `{"tier":"starter","agents":1}`} {
 		if rec := do(http.MethodPost, "subscribe", body, ""); rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("invalid_agents")) {
 			t.Fatalf("%s: expected 400 invalid_agents, got %d %s", body, rec.Code, rec.Body.String())
 		}

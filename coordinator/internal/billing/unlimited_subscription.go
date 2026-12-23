@@ -401,7 +401,7 @@ func checkStripeCustomerOwnerTx(ctx context.Context, conn *sql.Conn, a, cus stri
 	return checkSubCustomerOwnerTx(ctx, conn, a, cus)
 }
 
-func upsertUnlimitedSubscriptionTx(ctx context.Context, conn *sql.Conn, in UnlimitedSubscriptionWrite, preserveCancel bool, now time.Time) error {
+func upsertUnlimitedSubscriptionTx(ctx context.Context, conn *sql.Conn, in UnlimitedSubscriptionWrite, preserveCancel bool, now time.Time) (retErr error) {
 	in.AccountID, in.StripeSubscriptionID, in.StripeCustomerID = unlimTrim(in.AccountID), unlimTrim(in.StripeSubscriptionID), unlimTrim(in.StripeCustomerID)
 	in.Mode, in.Src, in.ReferralCode = strings.ToLower(unlimTrim(in.Mode)), unlimTrim(in.Src), unlimTrim(in.ReferralCode)
 	st, stOK := normalizeUnlimitedSubStatus(in.Status, in.Mode)
@@ -411,6 +411,13 @@ func upsertUnlimitedSubscriptionTx(ctx context.Context, conn *sql.Conn, in Unlim
 		in.Agents < 1 || in.Agents > UnlimitedMaxAgents || !ValidUnlimitedAttribution(in.Src, in.ReferralCode) {
 		return ErrPlanInvalidInput
 	}
+	defer func() {
+		if retErr == nil && in.Agents > unlimitedLegacyMaxAgents && in.Agents <= UnlimitedMaxAgents {
+			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedMultiSeat); err != nil {
+				retErr = uErr("sub multi-seat compat", err)
+			}
+		}
+	}()
 	if err := checkStripeCustomerOwnerTx(ctx, conn, in.AccountID, in.StripeCustomerID); err != nil {
 		return err
 	}
@@ -620,6 +627,9 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		compatContract := int64(billingCompatContractUnlimitedSubscriptions)
 		if isDiscounted && !noGrant {
 			compatContract = billingCompatContractPromoCodes
+		}
+		if !noGrant && in.Agents > unlimitedLegacyMaxAgents {
+			compatContract = billingCompatContractUnlimitedMultiSeat
 		}
 		if err := recordBillingCompatFloorExec(ctx, conn, compatContract); err != nil {
 			return uErr("stripe compat", err)
@@ -834,8 +844,7 @@ func (s *Store) SetUnlimitedSubscriptionStatusAt(ctx context.Context, sub, statu
 	if cancel == 1 && explicitEv {
 		cancelReqMs = eventTimeMs
 	}
-	var rows int64
-	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var a, es string
 		err := conn.QueryRowContext(ctx, `SELECT account_id,status FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub).Scan(&a, &es)
 		if unlimNoRows(err) {
@@ -859,20 +868,25 @@ func (s *Store) SetUnlimitedSubscriptionStatusAt(ctx context.Context, sub, statu
 				canceledMs = evMs
 			}
 		}
-		res, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status=?,cancel_at_period_end=?,cancel_requested_at_ms=CASE WHEN ?='canceled' THEN cancel_requested_at_ms WHEN ?=1 THEN CASE WHEN ?>cancel_requested_at_ms THEN ? ELSE cancel_requested_at_ms END ELSE 0 END,canceled_at_ms=CASE WHEN canceled_at_ms>0 THEN canceled_at_ms WHEN ?>0 THEN ? ELSE 0 END,trial_end_ms=CASE WHEN ?>0 THEN ? ELSE trial_end_ms END,current_period_start_ms=CASE WHEN ?>0 THEN ? ELSE current_period_start_ms END,current_period_end_ms=CASE WHEN ?>0 THEN ? ELSE current_period_end_ms END,agents=CASE WHEN ? BETWEEN 1 AND 2 THEN ? ELSE agents END,updated_at_utc=? WHERE stripe_subscription_id=?`,
-			status, cancel, status, cancel, cancelReqMs, cancelReqMs, canceledMs, canceledMs, trialEndMs, trialEndMs, periodStartMs, periodStartMs, periodEndMs, periodEndMs, agents, agents, now.Format(unlimTSFmt), sub)
+		res, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status=?,cancel_at_period_end=?,cancel_requested_at_ms=CASE WHEN ?='canceled' THEN cancel_requested_at_ms WHEN ?=1 THEN CASE WHEN ?>cancel_requested_at_ms THEN ? ELSE cancel_requested_at_ms END ELSE 0 END,canceled_at_ms=CASE WHEN canceled_at_ms>0 THEN canceled_at_ms WHEN ?>0 THEN ? ELSE 0 END,trial_end_ms=CASE WHEN ?>0 THEN ? ELSE trial_end_ms END,current_period_start_ms=CASE WHEN ?>0 THEN ? ELSE current_period_start_ms END,current_period_end_ms=CASE WHEN ?>0 THEN ? ELSE current_period_end_ms END,agents=CASE WHEN ? BETWEEN 1 AND ? THEN ? ELSE agents END,updated_at_utc=? WHERE stripe_subscription_id=?`,
+			status, cancel, status, cancel, cancelReqMs, cancelReqMs, canceledMs, canceledMs, trialEndMs, trialEndMs, periodStartMs, periodStartMs, periodEndMs, periodEndMs, agents, UnlimitedMaxAgents, agents, now.Format(unlimTSFmt), sub)
 		if err != nil {
 			return uErr("update sub status", err)
 		}
-		rows, _ = res.RowsAffected()
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return uErr("sub status rows", err)
+		}
+		if rows == 0 {
+			return ErrUnlimitedSubscriptionNotFound
+		}
+		if agents > unlimitedLegacyMaxAgents && agents <= UnlimitedMaxAgents {
+			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedMultiSeat); err != nil {
+				return uErr("sub status multi-seat compat", err)
+			}
+		}
 		return nil
-	}); err != nil {
-		return err
-	}
-	if rows == 0 {
-		return ErrUnlimitedSubscriptionNotFound
-	}
-	return nil
+	})
 }
 
 func (s *Store) RevokeUnlimitedSubscriptionPayment(ctx context.Context, eventID, eventType, paymentIntentID, reason string, now time.Time) (UnlimitedRevokeResult, error) {

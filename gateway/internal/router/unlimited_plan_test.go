@@ -551,7 +551,7 @@ func TestUnlimitedCoordinatorPlanSlotsBusyMaps429WithHeaders(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") {
 		t.Fatalf("coordinator plan_slots_busy: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec.Header().Get("Retry-After") != "1" || rec.Header().Get("X-RateLimit-Limit-Requests") != "4" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" || rec.Header().Get("X-RateLimit-Reset-Requests") == "" {
+	if rec.Header().Get("Retry-After") != "1" || rec.Header().Get("X-RateLimit-Limit-Requests") != "10" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" || rec.Header().Get("X-RateLimit-Reset-Requests") == "" {
 		t.Fatalf("missing expected 429 rate-limit headers: %+v", rec.Header())
 	}
 }
@@ -1017,8 +1017,8 @@ func TestUnlimitedSlotsHonourLimitAndWakeWaiters(t *testing.T) {
 	if _, ok := u.acquire(ctx, "one", 1, false, 0); ok {
 		t.Fatal("a 1-agent account has one slot")
 	}
-	if unlimitedSlotLimit(0) != 2 || unlimitedSlotLimit(1) != 2 || unlimitedSlotLimit(2) != 4 || unlimitedSlotLimit(9) != 4 {
-		t.Fatal("unlimitedSlotLimit must map seats*2 and clamp to 4")
+	if unlimitedSlotLimit(0) != 2 || unlimitedSlotLimit(1) != 2 || unlimitedSlotLimit(2) != 4 || unlimitedSlotLimit(5) != 10 || unlimitedSlotLimit(9) != 10 {
+		t.Fatal("unlimitedSlotLimit must map seats*2 and clamp to 10")
 	}
 	got := make(chan bool, 1)
 	go func() {
@@ -1447,5 +1447,36 @@ func TestUnlimitedCoversChatMessagesAndResponsesAlike(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnlimitedFiveSeatSlotCeiling(t *testing.T) {
+	if got := unlimitedSlotLimit(5); got != 10 {
+		t.Fatalf("unlimitedSlotLimit(5) = %d, want 10", got)
+	}
+	if got := unlimitedSlotLimit(6); got != 10 {
+		t.Fatalf("unlimitedSlotLimit(6) = %d, want clamped 10", got)
+	}
+	var u unlimitedSlots
+	ctx := context.Background()
+	var releases []func()
+	for i := 0; i < 10; i++ {
+		rel, rem, ok := u.acquireWithRemaining(ctx, "acct_five", unlimitedSlotLimit(5), false, 0)
+		if !ok {
+			t.Fatalf("slot %d of 10 denied", i+1)
+		}
+		if rem != 9-i {
+			t.Fatalf("slot %d remaining = %d, want %d", i+1, rem, 9-i)
+		}
+		releases = append(releases, rel)
+	}
+	if _, _, ok := u.acquireWithRemaining(ctx, "acct_five", unlimitedSlotLimit(6), false, 0); ok {
+		t.Fatal("11th concurrent slot must be denied even when agents=6")
+	}
+	for _, rel := range releases {
+		rel()
+	}
+	if got := u.inFlight("acct_five"); got != 0 {
+		t.Fatalf("inFlight after release = %d, want 0", got)
 	}
 }

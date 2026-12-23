@@ -136,6 +136,22 @@ func TestLoadAndVerifyGatewayPolicy(t *testing.T) {
 		t.Fatalf("expected canonical lowercase ASCII error for nested mixed-case key, got %v", err)
 	}
 
+	longPrompt := func(tokens, places string) error {
+		raw := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","limits":{"model_shared_concurrency":{"gpt-oss-120b":{"max_in_flight":7,"long_prompt_tokens":` + tokens + `,"long_prompt_max_in_flight":` + places + `}}}}`)
+		p, sig := writeSignedGatewayPolicyFiles(t, t.TempDir(), raw, keyID, priv)
+		_, err := LoadAndVerifyGatewayPolicy(p, sig, keyring, snap2, now)
+		return err
+	}
+	if err := longPrompt("8000", "3"); err != nil {
+		t.Fatalf("long-prompt limit refused: %v", err)
+	}
+	if err := longPrompt("8000", "8"); err == nil || !strings.Contains(err.Error(), "<= max_in_flight") {
+		t.Fatalf("expected long_prompt_max_in_flight error, got %v", err)
+	}
+	if err := longPrompt("-1", "3"); err == nil || !strings.Contains(err.Error(), "long_prompt_tokens") {
+		t.Fatalf("expected long_prompt_tokens error, got %v", err)
+	}
+
 	// Reject quotas.reservation_max_age_hours shorter than longest request bound + 60s.
 	shortRes := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","quotas":{"reservation_max_age_hours":1},"timeouts":{"stream_ceiling_max_seconds":7200}}`)
 	psr, ssr := writeSignedGatewayPolicyFiles(t, t.TempDir(), shortRes, keyID, priv)

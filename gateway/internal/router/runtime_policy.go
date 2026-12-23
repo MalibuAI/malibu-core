@@ -79,8 +79,14 @@ type RuntimePolicy struct {
 }
 
 type modelSlotRule struct {
-	MaxInFlight int
-	Exempt      map[string]struct{}
+	MaxInFlight           int
+	LongPromptTokens      int64
+	LongPromptMaxInFlight int
+	Exempt                map[string]struct{}
+}
+
+func (r modelSlotRule) isLongPrompt(promptTokens int64) bool {
+	return r.LongPromptTokens > 0 && promptTokens >= r.LongPromptTokens
 }
 
 // RuntimePolicyStatus reports the active runtime policy and poller health for
@@ -127,8 +133,10 @@ type gatewayPolicyDocument struct {
 }
 
 type gatewayPolicyModelSharedConcurrency struct {
-	MaxInFlight      int      `json:"max_in_flight"`
-	ExemptAccountIDs []string `json:"exempt_account_ids,omitempty"`
+	MaxInFlight           int      `json:"max_in_flight"`
+	LongPromptTokens      *int64   `json:"long_prompt_tokens,omitempty"`
+	LongPromptMaxInFlight *int     `json:"long_prompt_max_in_flight,omitempty"`
+	ExemptAccountIDs      []string `json:"exempt_account_ids,omitempty"`
 }
 
 type gatewayPolicyLimits struct {
@@ -327,8 +335,10 @@ func cloneLimitsConfig(in config.LimitsConfig) config.LimitsConfig {
 		out.ModelSharedConcurrency = make(map[string]config.ModelSharedConcurrency, len(in.ModelSharedConcurrency))
 		for k, v := range in.ModelSharedConcurrency {
 			out.ModelSharedConcurrency[k] = config.ModelSharedConcurrency{
-				MaxInFlight:      v.MaxInFlight,
-				ExemptAccountIDs: append([]string(nil), v.ExemptAccountIDs...),
+				MaxInFlight:           v.MaxInFlight,
+				LongPromptTokens:      v.LongPromptTokens,
+				LongPromptMaxInFlight: v.LongPromptMaxInFlight,
+				ExemptAccountIDs:      append([]string(nil), v.ExemptAccountIDs...),
 			}
 		}
 	}
@@ -355,8 +365,10 @@ func (p *RuntimePolicy) rebuildLookups() {
 			}
 		}
 		p.normalizedSharedSlots[norm] = modelSlotRule{
-			MaxInFlight: entry.MaxInFlight,
-			Exempt:      exempt,
+			MaxInFlight:           entry.MaxInFlight,
+			LongPromptTokens:      entry.LongPromptTokens,
+			LongPromptMaxInFlight: entry.LongPromptMaxInFlight,
+			Exempt:                exempt,
 		}
 	}
 	p.publicCanonToID = make(map[string]string, len(p.PublicModelIDs))
@@ -768,6 +780,10 @@ func applyPolicyLimits(l *gatewayPolicyLimits, next *RuntimePolicy, clamped *[]s
 		}
 		seen := make(map[string]string, len(l.ModelSharedConcurrency))
 		replaced := make(map[string]config.ModelSharedConcurrency, len(l.ModelSharedConcurrency))
+		base := make(map[string]config.ModelSharedConcurrency, len(next.Limits.ModelSharedConcurrency))
+		for k, v := range next.Limits.ModelSharedConcurrency {
+			base[config.NormalizeModelKey(k)] = v
+		}
 		for rawKey, entry := range l.ModelSharedConcurrency {
 			norm := config.NormalizeModelKey(strings.TrimSpace(rawKey))
 			if norm == "" {
@@ -801,14 +817,52 @@ func applyPolicyLimits(l *gatewayPolicyLimits, next *RuntimePolicy, clamped *[]s
 				seenIDs[trimmed] = struct{}{}
 				exempt = append(exempt, trimmed)
 			}
+			longTokens, longMax, err := resolvePolicyLongPrompt(entry, base[norm])
+			if err != nil {
+				return fmt.Errorf("limits.model_shared_concurrency[%q].%w", rawKey, err)
+			}
+			if longMax > maxInFlight {
+				longMax = maxInFlight
+				*clamped = append(*clamped, "limits.model_shared_concurrency")
+			}
 			replaced[norm] = config.ModelSharedConcurrency{
-				MaxInFlight:      maxInFlight,
-				ExemptAccountIDs: exempt,
+				MaxInFlight:           maxInFlight,
+				LongPromptTokens:      longTokens,
+				LongPromptMaxInFlight: longMax,
+				ExemptAccountIDs:      exempt,
 			}
 		}
 		next.Limits.ModelSharedConcurrency = replaced
 	}
 	return nil
+}
+
+// resolvePolicyLongPrompt fills an omitted long-prompt field from the measured
+// entry for the same model, so a policy written before the fields existed keeps
+// the limit. An explicit 0 in either field turns the limit off.
+func resolvePolicyLongPrompt(entry gatewayPolicyModelSharedConcurrency, base config.ModelSharedConcurrency) (int64, int, error) {
+	tokens, maxInFlight := base.LongPromptTokens, base.LongPromptMaxInFlight
+	if entry.LongPromptTokens != nil {
+		tokens = *entry.LongPromptTokens
+	}
+	if entry.LongPromptMaxInFlight != nil {
+		maxInFlight = *entry.LongPromptMaxInFlight
+	}
+	if tokens < 0 || maxInFlight < 0 {
+		return 0, 0, errors.New("long_prompt_tokens and long_prompt_max_in_flight must be >= 0")
+	}
+	if entry.LongPromptMaxInFlight != nil && maxInFlight > entry.MaxInFlight {
+		return 0, 0, errors.New("long_prompt_max_in_flight must be <= max_in_flight")
+	}
+	if tokens == 0 || maxInFlight == 0 {
+		off := (entry.LongPromptTokens != nil && *entry.LongPromptTokens == 0) ||
+			(entry.LongPromptMaxInFlight != nil && *entry.LongPromptMaxInFlight == 0)
+		if !off && (tokens > 0 || maxInFlight > 0) {
+			return 0, 0, errors.New("long_prompt_tokens and long_prompt_max_in_flight must be set together")
+		}
+		return 0, 0, nil
+	}
+	return tokens, maxInFlight, nil
 }
 
 func applyPolicyQuotas(q *gatewayPolicyQuotas, next *RuntimePolicy, clamped *[]string) error {

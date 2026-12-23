@@ -918,7 +918,7 @@ databases and C1 TLS storage directly under the production compose file.
   both CVMs run `docker-compose.prod.yaml` and hold the same kind of
   `.env.prod`, which now has `MACPROVIDER_GATEWAY_PEER_URL` (the *other* CVM's
   `:9444` peer origin). The databases on disk decide who is the primary. See
-  SPEC-006 v0.9.179.
+  SPEC-006 v0.9.180.
   - *Switch roles:* `gateway-roll.sh --mode switch --primary-url <public>
     --primary-instance-url <A :8080> --standby-url <B :8080>` with the key
     files. It deploys and restarts nothing by itself. The slow work (hashing,
@@ -949,7 +949,7 @@ databases and C1 TLS storage directly under the production compose file.
     not promoted, then add `--force`. Never remove the
     `.handover` file of a gateway that keeps its databases.
   - *Image pin:* the pinned gateway image must know the automatic role
-    (SPEC-006 v0.9.179 or later); an older one refuses to start with this
+    (SPEC-006 v0.9.180 or later); an older one refuses to start with this
     compose. Update the pin before the first deploy of it.
 - **Standby promotion sequence (planned handoff between the two composes):**
   1. Fence and drain the primary via `POST /admin/replication/fence` on its

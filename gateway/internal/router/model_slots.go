@@ -42,16 +42,21 @@ func prepaidProbeHintFromContext(ctx context.Context) *prepaidProbeHint {
 type modelSlots struct {
 	mu       sync.Mutex
 	inFlight int
-	waiters  []*slotWaiter
+	// longInFlight counts the in-flight requests granted as long prompts.
+	longInFlight int
+	waiters      []*slotWaiter
 	// accounts counts each account's waiting and running requests.
 	accounts map[string]int
 }
 
 type slotWaiter struct {
-	accountID string
-	ready     chan struct{}
-	granted   bool
-	bypassed  bool
+	accountID    string
+	promptTokens int64
+	ready        chan struct{}
+	granted      bool
+	// long is set at the grant: this request holds one of the long-prompt places.
+	long     bool
+	bypassed bool
 }
 
 var (
@@ -110,14 +115,14 @@ func (s *Server) wakeModelSlots() {
 	}
 }
 
-func (s *Server) releaseModelSlot(norm string, slots *modelSlots) {
-	slots.release(func() (modelSlotRule, bool) {
+func (s *Server) releaseModelSlot(norm string, slots *modelSlots, w *slotWaiter) {
+	slots.release(w, func() (modelSlotRule, bool) {
 		r, ok := s.policy().normalizedSharedSlots[norm]
 		return r, ok
 	})
 }
 
-func (m *modelSlots) tryAcquireOrEnqueue(accountID string, lookupRule func() (modelSlotRule, bool)) (acquired bool, bypassed bool, w *slotWaiter) {
+func (m *modelSlots) tryAcquireOrEnqueue(accountID string, promptTokens int64, lookupRule func() (modelSlotRule, bool)) (acquired bool, bypassed bool, w *slotWaiter) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rule, stillLimited := lookupRule()
@@ -127,35 +132,51 @@ func (m *modelSlots) tryAcquireOrEnqueue(accountID string, lookupRule func() (mo
 	if _, exempt := rule.Exempt[accountID]; exempt {
 		return false, true, nil
 	}
-	if m.inFlight < rule.MaxInFlight && len(m.waiters) == 0 {
-		m.inFlight++
-		return true, false, nil
-	}
 	waiter := &slotWaiter{
-		accountID: accountID,
-		ready:     make(chan struct{}),
+		accountID:    accountID,
+		promptTokens: promptTokens,
+		ready:        make(chan struct{}),
 	}
 	m.waiters = append(m.waiters, waiter)
-	return false, false, waiter
+	m.popEligibleLocked(rule)
+	return waiter.granted, false, waiter
 }
 
-func (m *modelSlots) popEligibleLocked(maxInFlight int) {
-	for m.inFlight < maxInFlight && len(m.waiters) > 0 {
-		w := m.waiters[0]
-		copy(m.waiters, m.waiters[1:])
-		m.waiters[len(m.waiters)-1] = nil
-		m.waiters = m.waiters[:len(m.waiters)-1]
-		w.granted = true
+// popEligibleLocked lets waiters of listed accounts through without a place and
+// grants places to the others in queue order. A long prompt that finds the
+// long-prompt places taken keeps its position, and the requests behind it pass.
+func (m *modelSlots) popEligibleLocked(rule modelSlotRule) {
+	kept := m.waiters[:0]
+	for _, w := range m.waiters {
+		if _, exempt := rule.Exempt[w.accountID]; exempt {
+			w.bypassed = true
+			close(w.ready)
+			continue
+		}
+		long := rule.isLongPrompt(w.promptTokens)
+		if m.inFlight >= rule.MaxInFlight || (long && m.longInFlight >= rule.LongPromptMaxInFlight) {
+			kept = append(kept, w)
+			continue
+		}
+		w.granted, w.long = true, long
 		m.inFlight++
+		if long {
+			m.longInFlight++
+		}
 		close(w.ready)
 	}
+	clear(m.waiters[len(kept):])
+	m.waiters = kept
 }
 
-func (m *modelSlots) release(lookupRule func() (modelSlotRule, bool)) {
+func (m *modelSlots) release(done *slotWaiter, lookupRule func() (modelSlotRule, bool)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.inFlight > 0 {
 		m.inFlight--
+	}
+	if done.long && m.longInFlight > 0 {
+		m.longInFlight--
 	}
 	rule, stillLimited := lookupRule()
 	if !stillLimited {
@@ -167,20 +188,7 @@ func (m *modelSlots) release(lookupRule func() (modelSlotRule, bool)) {
 		m.waiters = nil
 		return
 	}
-	kept := m.waiters[:0]
-	for _, w := range m.waiters {
-		if _, exempt := rule.Exempt[w.accountID]; exempt {
-			w.bypassed = true
-			close(w.ready)
-			continue
-		}
-		kept = append(kept, w)
-	}
-	for i := len(kept); i < len(m.waiters); i++ {
-		m.waiters[i] = nil
-	}
-	m.waiters = kept
-	m.popEligibleLocked(rule.MaxInFlight)
+	m.popEligibleLocked(rule)
 }
 
 func (m *modelSlots) cancelWaiter(w *slotWaiter) (granted bool, bypassed bool) {
@@ -215,20 +223,7 @@ func (m *modelSlots) rebalance(rule modelSlotRule, limited bool) {
 		m.waiters = nil
 		return
 	}
-	kept := m.waiters[:0]
-	for _, w := range m.waiters {
-		if _, exempt := rule.Exempt[w.accountID]; exempt {
-			w.bypassed = true
-			close(w.ready)
-			continue
-		}
-		kept = append(kept, w)
-	}
-	for i := len(kept); i < len(m.waiters); i++ {
-		m.waiters[i] = nil
-	}
-	m.waiters = kept
-	m.popEligibleLocked(rule.MaxInFlight)
+	m.popEligibleLocked(rule)
 }
 
 func (m *modelSlots) activeCount() int {
@@ -291,10 +286,12 @@ func (s *Server) acquireModelSlot(ctx context.Context, model, accountID string, 
 }
 
 func (s *Server) acquireModelSlotFor(ctx context.Context, model, accountID string, accountLimit int, prepaidOnly, walletSession bool) (release func(), err error) {
-	return s.acquireModelSlotForWithPolicy(ctx, model, accountID, accountLimit, prepaidOnly, walletSession, s.policy())
+	return s.acquireModelSlotForWithPolicy(ctx, model, accountID, accountLimit, 0, prepaidOnly, walletSession, s.policy())
 }
 
-func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accountID string, accountLimit int, prepaidOnly, walletSession bool, p *RuntimePolicy) (release func(), err error) {
+// acquireModelSlotForWithPolicy takes the request's estimated promptTokens to
+// apply the rule's long-prompt limit.
+func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accountID string, accountLimit int, promptTokens int64, prepaidOnly, walletSession bool, p *RuntimePolicy) (release func(), err error) {
 	// The coordinator also matches ids with strings.EqualFold, which accepts
 	// U+017F for "s". ToUpper folds it, so that spelling is limited too.
 	if p == nil {
@@ -318,9 +315,9 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 			slots.leave(accountID)
 		})
 	}
-	releaseBoth := func() {
+	releaseBoth := func(w *slotWaiter) {
 		once.Do(func() {
-			s.releaseModelSlot(norm, slots)
+			s.releaseModelSlot(norm, slots, w)
 			slots.leave(accountID)
 		})
 	}
@@ -344,6 +341,11 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 			return leaveOnly, nil
 		}
 	}
+	// A wallet session queues for a shared place even when its account is
+	// funded; the long-prompt limit covers unfunded accounts only.
+	if walletSession && (s.isFundedForSharedModelSlotWithPolicy(accountID, p) || s.unlimitedEntitledFor(accountID, model)) {
+		promptTokens = 0
+	}
 	lookupLiveRule := func() (modelSlotRule, bool) {
 		r, ok := s.policy().normalizedSharedSlots[norm]
 		return r, ok
@@ -351,12 +353,12 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 	timer := time.NewTimer(s.modelSlotWait)
 	defer timer.Stop()
 	for {
-		acquired, bypassed, w := slots.tryAcquireOrEnqueue(accountID, lookupLiveRule)
+		acquired, bypassed, w := slots.tryAcquireOrEnqueue(accountID, promptTokens, lookupLiveRule)
 		if bypassed {
 			return leaveOnly, nil
 		}
 		if acquired {
-			return releaseBoth, nil
+			return func() { releaseBoth(w) }, nil
 		}
 		select {
 		case <-w.ready:
@@ -366,7 +368,7 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 			if wasBypassed {
 				return leaveOnly, nil
 			}
-			return releaseBoth, nil
+			return func() { releaseBoth(w) }, nil
 		case <-timer.C:
 			granted, wasBypassed := slots.cancelWaiter(w)
 			if wasBypassed {
@@ -374,9 +376,9 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 			}
 			if granted {
 				if isHostedSwarmSeat(ctx) {
-					return releaseBoth, nil
+					return func() { releaseBoth(w) }, nil
 				}
-				releaseBoth()
+				releaseBoth(w)
 				return nil, errModelAtCapacity
 			}
 			if isHostedSwarmSeat(ctx) {
@@ -389,7 +391,7 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 				return leaveOnly, nil
 			}
 			if granted {
-				releaseBoth()
+				releaseBoth(w)
 				return nil, errModelAtCapacity
 			}
 		}

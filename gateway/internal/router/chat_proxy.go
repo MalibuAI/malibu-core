@@ -1082,7 +1082,7 @@ func (s *Server) dispatchSingleModelChat(
 		concurrencyErrCode = "demo_concurrency_exceeded"
 		concurrencyErrMsg = "Demo concurrency limit exceeded"
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil, p)
+	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(upCtx, model, subject.AccountID, concurrencyLimit, promptEstimate, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil, p)
 	if slotErr != nil {
 		// Nothing ran. A swarm row here would block the row of a retry, or of
 		// an in-flight original, with the same request ID. A hosted seat has

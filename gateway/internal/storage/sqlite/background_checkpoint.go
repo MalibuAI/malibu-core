@@ -51,6 +51,8 @@ type writeConnector struct {
 	driver.Connector
 	dsn string
 	wal atomic.Pointer[walSettings] // nil: the defaults
+	// frozen: every new connection refuses writes (FreezeWrites).
+	frozen atomic.Bool
 }
 
 // walSettings are the write connection's wal_autocheckpoint, in pages, and
@@ -66,6 +68,23 @@ func newWriteConnector(dsn string) (*writeConnector, error) {
 }
 
 func (c *writeConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.connect(ctx)
+	if err != nil || !c.frozen.Load() {
+		return conn, err
+	}
+	ex, ok := conn.(driver.ExecerContext)
+	if !ok {
+		_ = conn.Close()
+		return nil, errWritesFrozen
+	}
+	if _, err := ex.ExecContext(ctx, "PRAGMA query_only = 1", nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (c *writeConnector) connect(ctx context.Context) (driver.Conn, error) {
 	w := c.wal.Load()
 	if w == nil {
 		return c.Connector.Connect(ctx)

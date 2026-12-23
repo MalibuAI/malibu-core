@@ -193,6 +193,20 @@ func (p *PeerIdentity) ForwardTransport() *http.Transport {
 	}
 }
 
+// CallTransport carries the store calls of answers to the peer. Calls have an
+// id, so connections are reused.
+func (p *PeerIdentity) CallTransport() *http.Transport {
+	return &http.Transport{
+		TLSClientConfig:     p.ClientTLS(),
+		DialContext:         (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+		MaxConnsPerHost:     128,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  true,
+	}
+}
+
 // Handler serves POST /peer/v1/sync/{name} for the named sources. It must only
 // be mounted on the peer listener, whose TLS config is ServerTLS.
 // StatusHeader carries the reason of a 503 from the source, so the follower
@@ -267,6 +281,9 @@ type PeerStatus struct {
 	Serving bool `json:"serving,omitempty"`
 	// Forwards: this standby will take forwarded requests once it serves.
 	Forwards bool `json:"forwards,omitempty"`
+	// Answers names the store calls that this gateway takes, once it serves,
+	// from answers that go on at the peer.
+	Answers string `json:"answers,omitempty"`
 }
 
 // DatabasesManifest is returned by GET /peer/v1/databases so a standby can
@@ -283,6 +300,7 @@ type DatabasesManifest struct {
 	Generations    map[string]string `json:"generations,omitempty"`
 	Serving        bool              `json:"serving,omitempty"`
 	Forwards       bool              `json:"forwards,omitempty"`
+	Answers        string            `json:"answers,omitempty"`
 }
 
 // ForwardPrefix is where a primary takes buyers' requests from the peer that
@@ -303,7 +321,13 @@ type HandlerOptions struct {
 	// Forward, when non-nil, serves requests under ForwardPrefix. It gets
 	// them without the prefix.
 	Forward http.Handler
+	// Answers, when non-nil, serves AnswersPath: the store calls of answers
+	// that the former primary still runs.
+	Answers http.Handler
 }
+
+// AnswersPath is where a primary takes store calls of its peer's answers.
+const AnswersPath = "/peer/v1/answers"
 
 // FetchDatabasesManifest queries GET /peer/v1/databases over the peer client.
 func FetchDatabasesManifest(ctx context.Context, client *http.Client, baseURL string) (DatabasesManifest, error) {
@@ -375,6 +399,7 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			m.JournalPending = st.JournalPending
 			m.Serving = st.Serving
 			m.Forwards = st.Forwards
+			m.Answers = st.Answers
 			if len(st.Generations) > 0 {
 				m.Generations = st.Generations
 			}
@@ -459,6 +484,15 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)
 		}
 	})
+	if opt.Answers != nil {
+		mux.HandleFunc("POST "+AnswersPath, func(w http.ResponseWriter, r *http.Request) {
+			if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+				http.Error(w, "peer certificate required", http.StatusForbidden)
+				return
+			}
+			opt.Answers.ServeHTTP(w, r)
+		})
+	}
 	if opt.Forward == nil {
 		return mux
 	}

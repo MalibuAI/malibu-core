@@ -3770,6 +3770,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"replication_superseded":           true,
 	"replication_unfence_failed":       true,
 	"replication_fence_persist_failed": true,
+	"replication_fence_freeze_failed":  true,
 	"replication_requests_in_flight":   true,
 	"replication_journal_not_empty":    true,
 	"replication_generation_mismatch":  true,

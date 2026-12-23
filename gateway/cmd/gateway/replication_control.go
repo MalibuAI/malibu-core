@@ -565,6 +565,13 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	for name, prev := range alreadyDone {
 		promSummary.Databases[name] = prev
 	}
+	if !req.DryRun && !keepHalted && c.repl.Auto {
+		if err := recordPromotion(promoteCtx, c.repl, c.dbs[mainDatabase], syncFinal); err != nil {
+			slog.Error("standby HTTP promote: the owner record could not be prepared", "error", err)
+			writeControlError(w, http.StatusConflict, "promote_failed", "The owner record next to the main database could not be prepared")
+			return
+		}
+	}
 	if len(remaining) > 0 {
 		remSummary, err := runPromoteDBsCore(promoteCtx, remaining, c.repl.CaddyDataDir, req.DryRun, req.MinGeneration, &errBuf)
 		for name, res := range remSummary.Databases {
@@ -751,6 +758,7 @@ func wipeDemotedPrimaryDBs(paths []string) ([]string, error) {
 			clean + replica.IdentitySuffix,
 			clean + replica.MarkerSuffix,
 			clean + replica.UnverifiedSuffix,
+			clean + replica.PairOwnerSuffix,
 			clean + replica.MarkerSuffix + ".lock",
 		}
 		for _, target := range targets {
@@ -764,9 +772,10 @@ func wipeDemotedPrimaryDBs(paths []string) ([]string, error) {
 		}
 		markerTmp := base + replica.MarkerSuffix + ".tmp-"
 		sourceTmp := base + replica.IdentitySuffix + ".tmp-"
+		ownerTmp := base + replica.PairOwnerSuffix + ".tmp-"
 		for _, ent := range entries {
 			name := ent.Name()
-			if strings.HasPrefix(name, markerTmp) || strings.HasPrefix(name, sourceTmp) {
+			if strings.HasPrefix(name, markerTmp) || strings.HasPrefix(name, sourceTmp) || strings.HasPrefix(name, ownerTmp) {
 				if err := removeRegular(filepath.Join(dir, name)); err != nil {
 					return removed, err
 				}

@@ -31,7 +31,10 @@ type switchRig struct {
 	peerOpen      atomic.Bool // whether it takes forwarded requests
 	peerClear     atomic.Bool // the peer answers as a standby
 	peerForwards  atomic.Bool // and will take forwarded requests
+	peerAnswers   atomic.Bool // and store calls of answers
 	checkUnfence  func() error
+	answers       AnswerHandoff
+	persisted     func(fenced, answers bool) error
 	ready         func(context.Context) bool // replaces the answer of the two flags above
 	demoted       atomic.Bool
 	servedByOld   atomic.Int64
@@ -41,9 +44,12 @@ type switchRig struct {
 	forwardClient *http.Client
 }
 
-func newSwitchRig(t *testing.T, app http.HandlerFunc) *switchRig {
+func newSwitchRig(t *testing.T, app http.HandlerFunc, set ...func(*switchRig)) *switchRig {
 	t.Helper()
 	rig := &switchRig{app: app}
+	for _, f := range set {
+		f(rig)
+	}
 	rig.peerOpen.Store(true)
 	rig.peerClear.Store(true)
 	rig.peerForwards.Store(true)
@@ -94,14 +100,16 @@ func newSwitchRig(t *testing.T, app http.HandlerFunc) *switchRig {
 			}
 			return nil
 		},
-		DemoteReset: func(context.Context) ([]string, error) { rig.demoted.Store(true); return nil, nil },
+		DemoteReset:  func(context.Context) ([]string, error) { rig.demoted.Store(true); return nil, nil },
+		Answers:      rig.answers,
+		PersistFence: rig.persisted,
 		Peer: &SwitchPeer{
 			ForwardURL: base, Transport: id.ForwardTransport(),
-			Ready: func(ctx context.Context) bool {
+			Ready: func(ctx context.Context) (bool, bool) {
 				if rig.ready != nil {
-					return rig.ready(ctx)
+					return rig.ready(ctx), false
 				}
-				return rig.peerClear.Load() && rig.peerForwards.Load()
+				return rig.peerClear.Load() && rig.peerForwards.Load(), rig.peerAnswers.Load()
 			},
 			Serving: func(context.Context) bool { return rig.peerServes.Load() },
 		},

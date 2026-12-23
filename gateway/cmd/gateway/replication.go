@@ -423,7 +423,7 @@ func prepareFence(ctx context.Context, sources map[string]*replica.Source, skip 
 // enabled in the primary's config (even if one failed to open at startup) so
 // standbys can detect config mismatches via GET /peer/v1/databases.
 func startPeerServer(o replicationOptions, sources map[string]*replica.Source, configuredDBs ...string) (*peerServer, error) {
-	return startPeerServerWithStatus(o, sources, nil, nil, configuredDBs...)
+	return startPeerServerWithStatus(o, sources, nil, nil, nil, configuredDBs...)
 }
 
 // forwardHeaderBytes is what the public listener accepts, plus what the
@@ -431,8 +431,9 @@ func startPeerServer(o replicationOptions, sources map[string]*replica.Source, c
 const forwardHeaderBytes = http.DefaultMaxHeaderBytes + 64<<10
 
 // startPeerServerWithStatus also reports the fence state, and with forward set
-// serves the requests that the former primary forwards.
-func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, forward http.Handler, configuredDBs ...string) (*peerServer, error) {
+// serves the requests that the former primary forwards, with answers the store
+// calls of the answers that still run there.
+func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, forward, answers http.Handler, configuredDBs ...string) (*peerServer, error) {
 	id, err := o.peerIdentity()
 	if err != nil {
 		return nil, err
@@ -456,6 +457,7 @@ func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica
 			CaddyDataDir: o.CaddyDataDir,
 			StatusFunc:   statusFunc,
 			Forward:      forward,
+			Answers:      answers,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // also bounds the TLS handshake
 		ReadTimeout:       time.Minute,

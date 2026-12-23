@@ -8011,7 +8011,7 @@ var gatewayEmittedErrorCodes = []string{
 	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted", "replication_fence_prepare_failed",
 	"replication_demote_in_progress", "invalid_demote_confirmation", "replication_not_fenced_drained",
 	"replication_already_fenced", "replication_peer_not_primary", "replication_superseded", "replication_unfence_failed",
-	"replication_fence_persist_failed", "replication_peer_not_standby", "replication_peer_unclear",
+	"replication_fence_persist_failed", "replication_fence_freeze_failed", "replication_peer_not_standby", "replication_peer_unclear",
 	"replication_requests_in_flight", "replication_journal_not_empty", "replication_generation_mismatch",
 	"demote_reset_failed", "replication_forward_failed",
 }

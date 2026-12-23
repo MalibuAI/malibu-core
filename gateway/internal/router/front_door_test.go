@@ -40,7 +40,7 @@ func TestAutomaticRoleFenceHooks(t *testing.T) {
 			}
 			return []string{"gateway.db"}, nil
 		},
-		PersistFence: func(fenced bool) error {
+		PersistFence: func(fenced, _ bool) error {
 			if persistErr != nil {
 				return persistErr
 			}

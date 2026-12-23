@@ -483,6 +483,9 @@ func TestRouterBackendStreamingSSEZeroRetriesNoRedirectAndCrashRecovery(t *testi
 	if got := rec.Header().Get("Content-Type"); got != "text/event-stream; charset=utf-8" {
 		t.Fatalf("SSE Content-Type = %q, want %q", got, "text/event-stream; charset=utf-8")
 	}
+	if got := rec.Header().Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("SSE X-Accel-Buffering = %q, want %q", got, "no")
+	}
 	if rec.Header().Get("X-Upstream-Secret") != "" {
 		t.Fatal("SSE leaked upstream header")
 	}

@@ -58,8 +58,8 @@ func TestRoutedBillingUnsupportedMessage(t *testing.T) {
 	if got == nil {
 		t.Fatal("expected routedBillingHTTPError, got nil")
 	}
-	wantMsg := "This model requires a Pay-As-You-Go credit balance (it is not included in the Unlimited Plan or this account's current billing mode)"
-	if got.Status != http.StatusForbidden || got.Type != "permission_error" || got.Code != "routed_model_billing_unsupported" || got.Message != wantMsg {
-		t.Fatalf("got %+v, want status=403 type=permission_error code=routed_model_billing_unsupported message=%q", got, wantMsg)
+	wantMsg := "This account's current billing mode does not cover this request (this model may require a Pay-As-You-Go credit balance rather than the Unlimited Plan)"
+	if got.Status != http.StatusForbidden || got.Type != "permission_error" || got.Code != "routed_model_billing_unsupported" || got.Message != wantMsg || got.RawStatus != http.StatusForbidden || got.RawCode != "routed_model_billing_unsupported" {
+		t.Fatalf("got %+v, want status=403 type=permission_error code=routed_model_billing_unsupported rawStatus=403 rawCode=routed_model_billing_unsupported message=%q", got, wantMsg)
 	}
 }

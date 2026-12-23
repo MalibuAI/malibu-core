@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.186 (2026-12-24, settlement journal index)
+**Version:** 0.9.187 (2026-12-24, privacy stream keepalives)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.187 (2026-12-24):** Amend SPEC-006-R026: the keepalive of a SPEC-049 privacy-class stream is a bare empty line on all three endpoints, never a `: keepalive` comment or an `event: ping` frame, and blank upstream lines reach that buyer as bare empty lines (SPEC-049 v0.11.1 §4.8). Strict privacy buyer clients refused the comment, so a privacy stream slower than one keepalive interval failed. Every other stream is unchanged. The gateway also never arms the Unlimited early SSE keepalive hold for a privacy-class or relay-blind request; the routed lane already refuses those.
 
 **Change log v0.9.186 (2026-12-24):** `SPEC-006-R030` item 3, settlement journal: a recovery pass no longer reads the whole journal. No buyer-visible API change; which effects are re-driven, sealed or quarantined is unchanged.
 
@@ -2425,7 +2427,7 @@ Completion `usage` MUST include OpenAI `prompt_tokens_details.cached_tokens` (ob
 
 Wholesale partner accounts MUST always receive a final stream `usage` chunk even when `stream_options.include_usage` is omitted. If the provider stream omitted usage, the gateway MUST inject a gateway-estimated usage chunk before `[DONE]`. Public accounts are unchanged.
 
-Wholesale partner streams MUST also receive gateway-only SSE comment keepalives (`: keepalive`) on an idle interval. SPEC-001 FR-5 provider-binary keepalives are unchanged. (v0.9.68) Every other streaming buyer receives them too, starting one interval after the stream opens (SPEC-006-R026).
+Wholesale partner streams MUST also receive gateway-only SSE comment keepalives (`: keepalive`) on an idle interval. SPEC-001 FR-5 provider-binary keepalives are unchanged. (v0.9.68) Every other streaming buyer receives them too, starting one interval after the stream opens (SPEC-006-R026). A SPEC-049 privacy-class stream, wholesale or not, receives bare empty lines instead (SPEC-006-R026, v0.9.187).
 
 The free SKU wire id `mlx-community/Llama-3.2-3B-Instruct-4bit-free` MUST route to the same pool as `mlx-community/Llama-3.2-3B-Instruct-4bit`. Coordinator `NormalizeModelKey` MUST strip a trailing `-free` before other quantization suffixes. `request_log.model` MUST retain the original buyer string so SPEC-005 D1a can split $0 vs paid.
 
@@ -6457,6 +6459,11 @@ buyer the first comes after one interval, so a stream that finishes sooner is
 byte-identical to before. The Responses and Messages translators write the
 keepalive between whole translated events, never inside one. Keepalives are not
 content: they never re-arm the first-token or decode-idle deadlines.
+A SPEC-049 privacy-class stream is the one exception (v0.9.187): on all three
+endpoints its keepalive is a bare empty line, never a `: keepalive` comment or
+an `event: ping` frame, because SPEC-049 §4.8 lets the gateway send a privacy
+buyer only data lines and empty lines. It follows the same schedule, and a
+blank line from upstream reaches that buyer as a bare empty line.
 
 Decode progress (v0.9.72). Every streaming request to the coordinator MUST
 carry `X-MacProvider-Decode-Progress: 1`. The coordinator then writes a

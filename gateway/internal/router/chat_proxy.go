@@ -2067,8 +2067,14 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	wholesale := s.isWholesaleAccountWithPolicy(subject.AccountID, p)
 	// SPEC-006-R026: every streaming buyer gets `: keepalive` comments, so a
 	// long prefill does not trip an intermediary's idle timeout. Wholesale
-	// accounts also get one immediately (their partner contract).
-	keepalive := &wholesaleStreamWriter{w: w, flusher: flusher}
+	// accounts also get one immediately (their partner contract). A
+	// privacy-class stream gets empty lines instead (SPEC-049 §4.8): buyer
+	// clients refuse any line there other than data frames and empty lines.
+	privacyKeepalive := false
+	if exec := relayBlindExecutionFor(r); exec != nil && exec.Privacy != nil {
+		privacyKeepalive = true
+	}
+	keepalive := &wholesaleStreamWriter{w: w, flusher: flusher, privacy: privacyKeepalive}
 	w = keepalive
 	flusher = keepalive
 	stopKeepalives := startWholesaleKeepalives(r.Context().Done(), keepalive, wholesale)
@@ -2351,6 +2357,17 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 		default:
 		}
 		text := strings.TrimRight(string(line), "\r\n")
+		// SPEC-049 §4.8: the gateway sends a privacy buyer data lines and
+		// bare empty lines only, so a blank line from upstream (spaces, tabs,
+		// a carriage return) is forwarded as a bare "\n", and a torn blank
+		// fragment without its newline is dropped.
+		if exec := relayBlindExecutionFor(r); exec != nil && exec.Privacy != nil && strings.TrimSpace(text) == "" {
+			if len(line) > 0 && line[len(line)-1] == '\n' {
+				line = []byte("\n")
+			} else {
+				line = nil
+			}
+		}
 		if exec := relayBlindExecutionFor(r); exec != nil && exec.Privacy != nil && strings.TrimSpace(text) != "" {
 			data, ok := sseDataValue(text)
 			if !ok {

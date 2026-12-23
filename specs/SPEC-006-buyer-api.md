@@ -7,7 +7,7 @@
 
 - **Classes:** Unlimited (fast lane, bounded by the coordinator's fair-use headroom), free access (bounded by the daily requests left), wholesale (member rates) and long-context requests (priced with the coordinator's prefill tiers) are admitted offline, from admit answers with `offline_admit_version >= 2`; a coordinator before v2 keeps the v0.9.150 behaviour. A bound above the coordinator's `late_admit_max_credits` is refused.
 - **Drain:** offline replay has its own pacing (`router_backend.offline_admit.recovery_batch_limit` 2000, `recovery_concurrency` 4, `recovery_max_per_second` 50), probes with one late admit, stops at the first unavailable answer and starts the next pass 1 s after the last while a backlog drains (about 45 records per second per gateway). `max_open_holds_per_account` defaults to 500 (was 50) and `max_open_holds_total` to 50000 (was 5000).
-- **Outage dispatch:** with offline admit on, a routed model keeps routed dispatch when `/poolz` has no recent answer because the coordinator looks down (no answer or `5xx`), and a routed admit stops paying the coordinator retry budget once the coordinator is known down.
+- **Outage dispatch:** with offline admit on, a routed model keeps routed dispatch when `/poolz` has no recent answer because the coordinator looks down (failed dial, refused connection, timeout or `5xx`), and a routed admit stops paying the coordinator retry budget once the coordinator is known down.
 - **Orphaned holds:** every first routed or EHBP admit carries a gateway `hold_id`, also with offline admit off; an ambiguous first admit (transport error other than a failed dial, or `5xx`) that is not admitted offline journals a zero cancel of that hold, so a hold the coordinator committed is closed at zero rather than reaped at its bound; that request id is then never admitted offline.
 - **Metrics:** `gateway_routed_offline_class_units{class}`, `gateway_routed_offline_replay_pending`, `gateway_routed_offline_replay_rate_hz`, `gateway_routed_offline_replay_passes_stopped_total{reason}`.
 
@@ -6888,7 +6888,9 @@ later phases.
      cancel is journaled, that request id is never admitted offline (an
      id-less retry that adopted it would otherwise be served under a new
      hold whose late admit finds the request settled by the cancel): the
-     journal scan lists cancelled request ids with the offline records.
+     journal scan lists cancelled request ids (also those of clamp-retry
+     cancels) with the offline records, while their records are still in
+     the journal.
 
      *Snapshots.* An admit answer is offline-eligible for one class:
      `prepaid` (no `offline_class`): `offline_eligible: true`, funding
@@ -6990,10 +6992,12 @@ later phases.
 
      *Outage dispatch (v0.9.184, only with the flag on).* A routed model
      keeps its routed dispatch when `/poolz` has no answer young enough to
-     serve because the coordinator looks down (no HTTP answer, or a `5xx`):
-     the fleet cannot serve either. Any `/poolz` `4xx`, an unreadable answer
-     or a cancelled caller still fails closed, so a coordinator that is up
-     never has its fleet bypassed at routed rates. The coordinator retry
+     serve because the coordinator looks down (a failed dial, a refused
+     connection or a timeout, or a `5xx`): the fleet cannot serve either.
+     Any `/poolz` `4xx`, an unreadable answer, a TLS, certificate, DNS or
+     proxy error, or a cancelled caller still fails closed, so a coordinator
+     that is up (or misconfigured) never has its fleet bypassed at routed
+     rates. The coordinator retry
      transport marks the coordinator down once one call has spent its whole
      retry budget on dial failures; while it is down a routed admit gets a
      single attempt (other calls keep the budget), and the first call that
@@ -7052,7 +7056,9 @@ later phases.
      after it returns may wait up to one interval. At the defaults a gateway
      drains about 45 records per second: 3,600 records (a 3-minute outage
      at 20 offline admits per second) settle about 80 s after the grace
-     window, two short coordinator write transactions per record (at most
+     window (an adopted peer journal drains slower, about 15 records per
+     second, on the 20 s peer sweep without drain mode), two short
+     coordinator write transactions per record (at most
      about 100 per second per gateway, so per colour when both run), leaving
      the coordinator's single writer free for most of each second. The
      outage cap, not `max_open_holds_per_account`, usually bounds how many

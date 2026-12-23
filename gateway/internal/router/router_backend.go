@@ -1319,7 +1319,11 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 		return routedBillingAdmitResponse{}, err
 	}
 	if err2.RawStatus < 400 || err2.RawStatus >= 500 {
-		s.cancelPreDispatchRoutedHold(req, clampHoldID, "admit_retry_ambiguous", req.Funding, req.Day, true)
+		// As for a first admit: the request id is never admitted offline
+		// once its hold was cancelled as ambiguous.
+		s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
+		s.cancelPreDispatchRoutedHold(req, clampHoldID, journal.RoutedSettleReasonAdmitRetryAmbiguous, req.Funding, req.Day, true)
+		s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
 	}
 	err2.ClampRetry = true
 	return routedBillingAdmitResponse{}, err2
@@ -1351,16 +1355,21 @@ func (s *Server) journalAmbiguousAdmitCancel(req routedBillingAdmitRequest, admi
 			"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", req.HoldID)
 		return
 	}
+	// Marked before the write (no offline admit of the id can start in
+	// between) and again after it: a recovery pass that read its generation
+	// before the write and scanned before the record landed would otherwise
+	// drop the first mark.
 	s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
+	defer s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
 	if err := s.journal.WriteEffect(journal.Record{
 		Version:            journal.RecordVersion,
 		Kind:               journal.KindEffect,
 		AccountID:          req.AccountID,
-		RequestID:          req.RequestID + ":hold:" + req.HoldID,
+		RequestID:          req.RequestID + journal.RoutedHoldRequestIDInfix + req.HoldID,
 		Effect:             journal.EffectRoutedClose,
 		WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
 		RoutedHoldID:       req.HoldID,
-		RoutedSettleReason: "admit_retry_ambiguous",
+		RoutedSettleReason: journal.RoutedSettleReasonAdmitRetryAmbiguous,
 		RoutedModel:        req.Model,
 		RoutedFunding:      req.Funding,
 		RoutedDay:          req.Day,
@@ -1397,7 +1406,7 @@ func (s *Server) cancelPreDispatchRoutedHold(req routedBillingAdmitRequest, hold
 			Version:            journal.RecordVersion,
 			Kind:               journal.KindEffect,
 			AccountID:          req.AccountID,
-			RequestID:          req.RequestID + ":hold:" + holdID,
+			RequestID:          req.RequestID + journal.RoutedHoldRequestIDInfix + holdID,
 			Effect:             journal.EffectRoutedClose,
 			WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
 			RoutedHoldID:       holdID,
@@ -1489,7 +1498,7 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return coordinatorBillingCall{transportFailed: true, neverConnected: coordinatorDialFailed(err)}
+		return coordinatorBillingCall{transportFailed: true, neverConnected: CoordinatorDialFailed(err)}
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
@@ -1499,10 +1508,12 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	return coordinatorBillingCall{status: resp.StatusCode, body: respBody}
 }
 
-// coordinatorDialFailed reports a transport error that proves no connection
+// CoordinatorDialFailed reports a transport error that proves no connection
 // was made (a failed dial or a refused connection), so the coordinator never
-// saw the request. Any other error (timeout, reset, EOF) is ambiguous.
-func coordinatorDialFailed(err error) bool {
+// saw the request. Any other error (timeout, reset, EOF, TLS) is ambiguous.
+// The coordinator retry transport (cmd/gateway) uses the same test to decide
+// which admits it may re-send.
+func CoordinatorDialFailed(err error) bool {
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
 		return true
@@ -1911,8 +1922,18 @@ func (s *Server) routedDispatchSurvivesPoolzOutage(poolErr error) bool {
 	if errors.As(poolErr, &statusErr) {
 		return statusErr.code >= 500
 	}
+	// No HTTP answer: only a failed dial, a refused connection or a timeout
+	// means down. A TLS, certificate, DNS or proxy error is a
+	// misconfiguration of a coordinator that may be up, and fails closed.
 	var urlErr *url.Error
-	return errors.As(poolErr, &urlErr)
+	if !errors.As(poolErr, &urlErr) {
+		return false
+	}
+	if CoordinatorDialFailed(poolErr) {
+		var dnsErr *net.DNSError
+		return !errors.As(poolErr, &dnsErr)
+	}
+	return urlErr.Timeout()
 }
 
 // isTEERoutedModel reports whether m is pinned to a TEE route: EHBP is

@@ -3,13 +3,14 @@ package main
 import (
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/router"
 )
 
 // coordinatorRetryBudget bounds how long one coordinator call may spend
@@ -164,11 +165,7 @@ func coordinatorRetryable(req *http.Request, err error) bool {
 // no Idempotency-Key, so net/http never re-sends it and this classification
 // holds for it.
 func coordinatorNeverConnected(err error) bool {
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return true
-	}
-	return errors.Is(err, syscall.ECONNREFUSED)
+	return router.CoordinatorDialFailed(err)
 }
 
 // coordinatorConnectionBroken reports a connection lost before a response:

@@ -783,12 +783,14 @@ type ScanResult struct {
 	RoutedOfflineAdmitKeys []Key
 }
 
-// routedSettleReasonAdmitRetryAmbiguous and routedHoldRequestIDInfix name the
-// zero-credit cancel of an ambiguous routed admit (router package): request
-// id "<request_id>:hold:<hold_id>", settle reason admit_retry_ambiguous.
+// RoutedSettleReasonAdmitRetryAmbiguous and RoutedHoldRequestIDInfix name the
+// zero-credit cancel of an ambiguous routed admit, written by the router
+// (first admits and clamp retries alike): request id
+// "<request_id>:hold:<hold_id>", settle reason admit_retry_ambiguous. Scan
+// lists the base request id of every such cancel in RoutedOfflineAdmitKeys.
 const (
-	routedSettleReasonAdmitRetryAmbiguous = "admit_retry_ambiguous"
-	routedHoldRequestIDInfix              = ":hold:"
+	RoutedSettleReasonAdmitRetryAmbiguous = "admit_retry_ambiguous"
+	RoutedHoldRequestIDInfix              = ":hold:"
 )
 
 // Scan reads every segment oldest→newest and reduces it to the unsealed set.
@@ -892,8 +894,8 @@ func (j *Journal) Scan() (ScanResult, error) {
 				if !seenEffect[key] {
 					seenEffect[key] = true
 					order = append(order, key)
-					if rec.Effect == EffectRoutedClose && rec.RoutedSettleReason == routedSettleReasonAdmitRetryAmbiguous {
-						if i := strings.LastIndex(rec.RequestID, routedHoldRequestIDInfix); i > 0 {
+					if rec.Effect == EffectRoutedClose && rec.RoutedSettleReason == RoutedSettleReasonAdmitRetryAmbiguous {
+						if i := strings.LastIndex(rec.RequestID, RoutedHoldRequestIDInfix); i > 0 {
 							ambiguousCancelBase[key] = rec.RequestID[:i]
 						}
 					}

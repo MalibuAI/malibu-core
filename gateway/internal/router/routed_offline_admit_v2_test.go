@@ -2,12 +2,15 @@ package router
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -344,10 +347,29 @@ func TestRoutedDispatchSurvivesPoolzOutageOnlyWithOfflineAdmit(t *testing.T) {
 	if !h.srv.routedDispatchSurvivesPoolzOutage(&poolzStatusError{code: http.StatusBadGateway}) {
 		t.Fatal("poolz 502 did not survive")
 	}
-	if !h.srv.routedDispatchSurvivesPoolzOutage(&url.Error{Op: "Get", URL: "http://coord/poolz", Err: errors.New("connection refused")}) {
+	refused := &url.Error{Op: "Get", URL: "http://coord/poolz", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+	if !h.srv.routedDispatchSurvivesPoolzOutage(refused) {
 		t.Fatal("an unreachable coordinator did not survive")
 	}
+	if !h.srv.routedDispatchSurvivesPoolzOutage(&url.Error{Op: "Get", URL: "http://coord/poolz", Err: poolzTestTimeout{}}) {
+		t.Fatal("a /poolz timeout did not survive")
+	}
+	for name, err := range map[string]error{
+		"tls":   &url.Error{Op: "Get", URL: "https://coord/poolz", Err: &tls.CertificateVerificationError{Err: errors.New("x509: unknown authority")}},
+		"dns":   &url.Error{Op: "Get", URL: "http://coord/poolz", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "coord", IsNotFound: true}}},
+		"plain": &url.Error{Op: "Get", URL: "http://coord/poolz", Err: errors.New("unsupported protocol scheme")},
+	} {
+		if h.srv.routedDispatchSurvivesPoolzOutage(err) {
+			t.Fatalf("a %s error survived: a misconfigured coordinator may be up", name)
+		}
+	}
 }
+
+type poolzTestTimeout struct{}
+
+func (poolzTestTimeout) Error() string   { return "i/o timeout" }
+func (poolzTestTimeout) Timeout() bool   { return true }
+func (poolzTestTimeout) Temporary() bool { return true }
 
 // An ambiguous first admit's cancel stops the same request id from being
 // admitted offline afterwards (an id-less retry that adopted it would

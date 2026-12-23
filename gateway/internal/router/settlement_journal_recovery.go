@@ -220,7 +220,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
-			if rec.RoutedSettleReason == "admit_retry_ambiguous" {
+			if rec.RoutedSettleReason == journal.RoutedSettleReasonAdmitRetryAmbiguous {
 				ambigGrace := max(grace, routedBillingTimeout+10*time.Second)
 				if now.Sub(rec.WrittenAt()) < ambigGrace {
 					summary.Skipped++
@@ -563,7 +563,7 @@ func (s *Server) redriveRoutedDispatchEffect(ctx context.Context, j SettlementJo
 }
 
 func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJournal, rec journal.Record) (string, error) {
-	sealDispatchToo := rec.RoutedSettleReason != "admit_retry_ambiguous" && rec.RoutedSettleReason != "invalid_clamped_admit"
+	sealDispatchToo := rec.RoutedSettleReason != journal.RoutedSettleReasonAdmitRetryAmbiguous && rec.RoutedSettleReason != "invalid_clamped_admit"
 	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedCloseRequestFromRecord(rec), sealDispatchToo)
 }
 

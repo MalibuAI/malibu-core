@@ -408,3 +408,62 @@ func TestParseAndSupportReasoningEffortAlias(t *testing.T) {
 		t.Fatal("ModelSupportsReasoningEffortAlias must be false when Reasoning=false")
 	}
 }
+
+func TestDeepSeekV41Flash1214ReasoningEfforts(t *testing.T) {
+	want := []string{"none", "low", "medium", "high", "max"}
+	matchingIDs := []string{
+		"deepseek/deepseek-v4.1-flash-1214",
+		"deepseek-v4.1-flash-1214",
+		"malibu/deepseek-v4.1-flash-1214",
+		"malibu/deepseek/deepseek-v4.1-flash-1214",
+		"deepseek/deepseek-v4.1-flash-1214-uncensored",
+		"deepseek-v4.1-flash-1214-uncensored",
+		"malibu/deepseek-v4.1-flash-1214-uncensored",
+		"malibu/deepseek/deepseek-v4.1-flash-1214-uncensored",
+	}
+	for _, id := range matchingIDs {
+		if got := DefaultAdvertisedReasoningEfforts(id); !slices.Equal(got, want) {
+			t.Errorf("DefaultAdvertisedReasoningEfforts(%q) = %v, want %v", id, got, want)
+		}
+		m := RouterBackendModelConfig{ID: id, Reasoning: true}
+		if got := m.EffectiveSupportedReasoningEfforts(); !slices.Equal(got, want) {
+			t.Errorf("EffectiveSupportedReasoningEfforts(%q) = %v, want %v", id, got, want)
+		}
+		if got := RestrictiveReasoningEfforts(id); got != nil {
+			t.Errorf("RestrictiveReasoningEfforts(%q) = %v, want nil", id, got)
+		}
+		mExplicit := RouterBackendModelConfig{ID: id, Reasoning: true, SupportedReasoningEfforts: want}
+		for _, eff := range want {
+			if got, ok := NormalizeRoutedReasoningEffort(m, eff); !ok || got != eff {
+				t.Errorf("NormalizeRoutedReasoningEffort(unset, %q, %q) = (%q, %v), want (%q, true)", id, eff, got, ok, eff)
+			}
+			if got, ok := NormalizeRoutedReasoningEffort(mExplicit, eff); !ok || got != eff {
+				t.Errorf("NormalizeRoutedReasoningEffort(explicit, %q, %q) = (%q, %v), want (%q, true)", id, eff, got, ok, eff)
+			}
+		}
+	}
+
+	aliasModel := RouterBackendModelConfig{ID: "deepseek/deepseek-v4.1-flash-1214", Reasoning: true}
+	for _, eff := range want {
+		if !ModelSupportsReasoningEffortAlias(aliasModel, eff) {
+			t.Errorf("ModelSupportsReasoningEffortAlias(%q) = false, want true", eff)
+		}
+	}
+
+	defaultWant := []string{"low", "medium", "high"}
+	nonMatchingIDs := []string{
+		"deepseek-v4.1-flash-1214-uncensored-tee",
+		"deepseek-v4.1-flash-1214-uncensored-fast",
+		"deepseek-v4.1-flash-1214-free",
+		"malibu/malibu/deepseek-v4.1-flash-1214",
+	}
+	for _, id := range nonMatchingIDs {
+		if got := DefaultAdvertisedReasoningEfforts(id); !slices.Equal(got, defaultWant) {
+			t.Errorf("DefaultAdvertisedReasoningEfforts(%q) = %v, want %v", id, got, defaultWant)
+		}
+		m := RouterBackendModelConfig{ID: id, Reasoning: true}
+		if got := m.EffectiveSupportedReasoningEfforts(); !slices.Equal(got, defaultWant) {
+			t.Errorf("EffectiveSupportedReasoningEfforts(%q) = %v, want %v", id, got, defaultWant)
+		}
+	}
+}

@@ -221,6 +221,13 @@ type Record struct {
 	// body of an EffectRoutedOfflineAdmit record (admit fields plus hold_id,
 	// offline_bound_credits and offline_admitted_at); recovery sends it as is.
 	RoutedLateAdmitBody json.RawMessage `json:"routed_late_admit_body,omitempty"`
+	// RoutedOfflineClass and RoutedOfflineUnits describe an
+	// EffectRoutedOfflineAdmit record of a zero-bound class (offline admit
+	// v2): "unlimited" with the request's worst-case fair-use units, or
+	// "free_access" with 1. Empty / 0 for a prepaid record, whose exposure is
+	// RoutedBoundCredits. Older builds ignore both.
+	RoutedOfflineClass string `json:"routed_offline_class,omitempty"`
+	RoutedOfflineUnits int64  `json:"routed_offline_units,omitempty"`
 
 	// Media job metadata (SPEC-005 §2.1e, SPEC-006-R032). A media_admit
 	// record carries the admit request; a media_close record carries the
@@ -768,9 +775,17 @@ type ScanResult struct {
 	Segments  []SegmentState
 	// RoutedOfflineAdmitKeys lists every EffectRoutedOfflineAdmit key in the
 	// journal, sealed, quarantined or not, so a request id is never admitted
-	// offline twice.
+	// offline twice, and the base request id of every ambiguous-admit
+	// cancel (see RoutedSettleReasonAdmitRetryAmbiguous).
 	RoutedOfflineAdmitKeys []Key
 }
+
+// The zero-credit cancel of an ambiguous routed admit: request id
+// "<request_id>:hold:<hold_id>", settle reason admit_retry_ambiguous.
+const (
+	RoutedSettleReasonAdmitRetryAmbiguous = "admit_retry_ambiguous"
+	RoutedHoldRequestIDInfix              = ":hold:"
+)
 
 // Scan reads every segment oldest→newest and reduces it to the unsealed set.
 //
@@ -807,6 +822,7 @@ func (j *Journal) Scan() (ScanResult, error) {
 	quarantined := map[Key]bool{}
 	effects := map[Key]Record{}
 	seenEffect := map[Key]bool{}
+	ambiguousCancelBase := map[Key]string{}
 	var order []Key
 	segmentKeys := map[string][]Key{}
 	var lineScratch []byte
@@ -872,6 +888,11 @@ func (j *Journal) Scan() (ScanResult, error) {
 				if !seenEffect[key] {
 					seenEffect[key] = true
 					order = append(order, key)
+					if rec.Effect == EffectRoutedClose && rec.RoutedSettleReason == RoutedSettleReasonAdmitRetryAmbiguous {
+						if i := strings.LastIndex(rec.RequestID, RoutedHoldRequestIDInfix); i > 0 {
+							ambiguousCancelBase[key] = rec.RequestID[:i]
+						}
+					}
 					if !sealed[key] && !quarantined[key] {
 						effects[key] = rec
 					}
@@ -902,6 +923,10 @@ func (j *Journal) Scan() (ScanResult, error) {
 	for _, key := range order {
 		if key.Effect == EffectRoutedOfflineAdmit {
 			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys, key)
+		}
+		if base, ok := ambiguousCancelBase[key]; ok {
+			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys,
+				Key{AccountID: key.AccountID, RequestID: base, Effect: EffectRoutedOfflineAdmit})
 		}
 		if sealed[key] || quarantined[key] {
 			continue

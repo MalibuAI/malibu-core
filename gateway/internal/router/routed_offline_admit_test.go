@@ -156,6 +156,8 @@ func newOfflineHarness(t *testing.T, coord *offlineCoordinator, upstreamURL, jou
 	testRouterBackendConfig(coord.srv.URL, upstreamURL)(&cfg)
 	cfg.RouterBackend.OfflineAdmit = config.RouterBackendOfflineAdmitDefaults()
 	cfg.RouterBackend.OfflineAdmit.Enabled = enabled
+	// Tests replay as fast as the fake coordinator answers.
+	cfg.RouterBackend.OfflineAdmit.RecoveryMaxPerSecond = 1000
 	cfg.Storage.DBPath = t.TempDir() + "/gw.db"
 	store, err := sqlite.Open(context.Background(), cfg.Storage.DBPath)
 	if err != nil {
@@ -310,10 +312,24 @@ func TestClassifyLateAdmitDispositions(t *testing.T) {
 		{0, nil, lateAdmitUnavailable, ""},
 		{403, body("forbidden", nil), lateAdmitRetryLimit, ""},
 	}
+	cases = append(cases, struct {
+		status    int
+		body      []byte
+		action    string
+		closeHold string
+	}{429, body("rate_limited", nil), lateAdmitUnavailable, ""})
 	for _, tc := range cases {
-		got := classifyLateAdmit(tc.status, tc.body, own)
+		got := classifyLateAdmit(tc.status, tc.body, own, false)
 		if got.action != tc.action || got.closeHoldID != tc.closeHold {
 			t.Fatalf("status %d body %s: got %+v want %s/%s", tc.status, tc.body, got, tc.action, tc.closeHold)
+		}
+	}
+	// A zero-bound class record is never sealed on an invalid answer (an
+	// older coordinator cannot parse offline_class): it is retried toward
+	// quarantine.
+	for _, code := range []string{"invalid_request_body", "invalid_request"} {
+		if got := classifyLateAdmit(400, body(code, nil), own, true); got.action != lateAdmitRetryLimit {
+			t.Fatalf("zero-bound class %s: got %+v", code, got)
 		}
 	}
 }
@@ -357,8 +373,13 @@ func TestRoutedOfflineAdmitRefusalsAndCap(t *testing.T) {
 	otherModel := offlineAdmitReq("acct", "r1", "k1", 10, 10)
 	otherModel.Model = "unknown/model"
 	expectRefused(t, otherModel, outage, "", "refused_model_not_eligible")
+	// An admit answer without rates is not offline eligible.
 	h.eligibleAdmitModel("acct", "k1", "unknown/model", 10_000_000, nil, 0)
-	expectRefused(t, otherModel, outage, "", "refused_no_rates")
+	expectRefused(t, otherModel, outage, "", "refused_model_not_eligible")
+	// A prepaid admit that is not eligible drops the account's prepaid
+	// snapshot (no USDC left and a Stripe block are account-wide).
+	expectRefused(t, offlineAdmitReq("acct", "r1", "k1", 10, 10), outage, "", "refused_stale_snapshot")
+	h.eligibleAdmit("acct", "k1", 10_000_000, nil)
 	expectRefused(t, offlineAdmitReq("acct", "r1", "k1", 128_001, 10), outage, "", "refused_long_context")
 	// Tiers apply at prompt >= min_prompt_tokens: the bound itself refuses.
 	expectRefused(t, offlineAdmitReq("acct", "r1", "k1", 128_000, 10), outage, "", "refused_long_context")
@@ -389,8 +410,10 @@ func TestRoutedOfflineAdmitRefusalsAndCap(t *testing.T) {
 		t.Fatal("key-budget-sized request refused")
 	}
 
-	// Snapshot drops: any definite refusal, not eligible, not prepaid,
-	// free SKU, Unlimited, wholesale.
+	// Snapshot drops: any definite refusal drops the account; an admit that
+	// is not eligible (not prepaid, free SKU, and Unlimited or wholesale
+	// from a coordinator before offline admit v2) drops its class and the
+	// (key, model) entry.
 	for i, drop := range []func(){
 		func() {
 			s.observeRoutedAdmitForOffline(offlineAdmitReq("d", "x", "k", 1, 1), routedBillingAdmitResponse{}, &routedBillingHTTPError{RawStatus: 402})
@@ -421,8 +444,17 @@ func TestRoutedOfflineAdmitRefusalsAndCap(t *testing.T) {
 	} {
 		h.eligibleAdmit("d", "k", 10_000_000, nil)
 		drop()
-		expectRefused(t, offlineAdmitReq("d", "drop", "k", 1, 1), outage, "", "refused_no_snapshot")
-		_ = i
+		dropped := func() int64 {
+			o := s.offlineAdmit.outcomes
+			return o["refused_no_snapshot"] + o["refused_model_not_eligible"] + o["refused_stale_snapshot"]
+		}
+		before := dropped()
+		if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("d", "drop", "k", 1, 1), outage, ""); ok {
+			t.Fatalf("drop %d: admitted", i)
+		}
+		if dropped() != before+1 {
+			t.Fatalf("drop %d: unexpected refusal %v", i, s.offlineAdmit.outcomes)
+		}
 	}
 
 	// Stale snapshot.
@@ -451,8 +483,10 @@ func TestRoutedOfflineAdmitOffIsInert(t *testing.T) {
 	if _, ok := h.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "r", "k1", 1, 1), outage, ""); ok {
 		t.Fatal("admitted with the flag off")
 	}
-	if h.srv.routedOfflineAdmitHoldID() != "" {
-		t.Fatal("hold id generated with the flag off")
+	// A gateway hold id is sent with the flag off too: an ambiguous first
+	// admit is cancelled by it.
+	if !routedHoldIDPattern.MatchString(h.srv.routedOfflineAdmitHoldID()) {
+		t.Fatal("no gateway hold id with the flag off")
 	}
 	if len(h.srv.offlineAdmit.outcomes) != 0 || len(h.srv.offlineAdmit.snapshots) != 0 {
 		t.Fatalf("state touched with the flag off: %+v", h.srv.offlineAdmit.outcomes)
@@ -492,6 +526,51 @@ func TestRoutedOfflineAdmitJournalWriteFailureRefuses(t *testing.T) {
 	h.srv.journal = discardSettlementJournal{}
 	if _, ok := h.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "r2", "k1", 10, 10), outage, ""); ok || h.srv.offlineAdmit.outcomes["refused_journal_unavailable"] != 1 {
 		t.Fatalf("discard journal admitted: %v", h.srv.offlineAdmit.outcomes)
+	}
+}
+
+// An ambiguous first admit blocks its request id from offline admit even
+// when its cancel never reaches the journal (journal at half its cap, or the
+// write failing): the hold then stays open, and an offline admit of the same
+// request would have its late admit find that hold.
+func TestAmbiguousAdmitCancelBlockSurvivesSkippedWrite(t *testing.T) {
+	coord := newOfflineCoordinator(t)
+	h := newOfflineHarness(t, coord, "", "", true)
+	h.startup(t)
+	h.eligibleAdmit("acct", "k1", 10_000_000, nil)
+
+	// Journal at half its cap: no cancel written, the id still blocked.
+	h.srv.mu.Lock()
+	h.srv.cfg.Settlement.JournalMaxTotalBytes = 1
+	h.srv.mu.Unlock()
+	h.srv.journalAmbiguousAdmitCancel(offlineAdmitReq("acct", "rid-full", "k1", 1, 1), outage)
+	h.srv.mu.Lock()
+	h.srv.cfg.Settlement.JournalMaxTotalBytes = 0
+	h.srv.mu.Unlock()
+	if n := len(h.unsealed(t)); n != 0 {
+		t.Fatalf("cancel written past half the journal cap: %d records", n)
+	}
+
+	// The journal write fails: no cancel, the id still blocked.
+	real := h.srv.journal
+	h.srv.journal = &failingJournal{SettlementJournal: h.jnl, failAll: true}
+	h.srv.journalAmbiguousAdmitCancel(offlineAdmitReq("acct", "rid-fail", "k1", 1, 1), outage)
+	h.srv.journal = real
+
+	for _, rid := range []string{"rid-full", "rid-fail"} {
+		if _, ok := h.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", rid, "k1", 1, 1), outage, ""); ok {
+			t.Fatalf("%s admitted offline after its first admit was cancelled as ambiguous", rid)
+		}
+	}
+	if h.srv.offlineAdmit.outcomes["refused_duplicate_request"] != 2 {
+		t.Fatalf("outcomes %v", h.srv.offlineAdmit.outcomes)
+	}
+	// A scan (no cancel record for either) keeps the in-memory blocks.
+	if _, err := h.srv.RecoverSettlementJournal(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "rid-fail", "k1", 1, 1), outage, ""); ok {
+		t.Fatal("block dropped by a recovery scan")
 	}
 }
 
@@ -879,16 +958,48 @@ func TestRoutedOfflineAdmitFlagOffKeepsTodaysBehaviour(t *testing.T) {
 		t.Fatalf("status %d hits %d", rec.Code, hits.Load())
 	}
 	coord.mu.Lock()
-	defer coord.mu.Unlock()
-	for _, a := range coord.admits {
-		if a.HoldID != "" {
-			t.Fatalf("admit sent hold id %q with the flag off", a.HoldID)
-		}
+	refused := coord.admits[len(coord.admits)-1]
+	coord.mu.Unlock()
+	if !routedHoldIDPattern.MatchString(refused.HoldID) {
+		t.Fatalf("admit sent hold id %q, want a gateway hold id", refused.HoldID)
 	}
+	// The refused request's admit was ambiguous (503): its hold, had the
+	// coordinator committed it, is cancelled at zero by recovery instead of
+	// reaped at its bound.
+	cancels := 0
 	for _, r := range h.unsealed(t) {
 		if r.Effect == journal.EffectRoutedOfflineAdmit {
 			t.Fatal("offline record written with the flag off")
 		}
+		if r.Effect == journal.EffectRoutedClose && r.RoutedHoldID == refused.HoldID && r.RoutedSettleReason == "admit_retry_ambiguous" && !r.RoutedUseBound {
+			cancels++
+		}
+	}
+	if cancels != 1 {
+		t.Fatalf("zero cancels journaled for the ambiguous admit: %d", cancels)
+	}
+	// Orphan reproduction: the coordinator committed that hold before
+	// answering 503 (a timed-out first admit). Without the cancel it would
+	// be reaped at its bound; recovery now closes it at zero by its id.
+	coord.set(func(c *offlineCoordinator) { c.admitMode = "" })
+	h.advance(5 * time.Minute)
+	if _, err := h.srv.RecoverSettlementJournal(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	coord.mu.Lock()
+	for _, c := range coord.closes {
+		if c.HoldID == refused.HoldID {
+			closed = true
+			if c.UseBound || c.PromptTokens != 0 || c.CompletionTokens != 0 || c.SettleReason != "admit_retry_ambiguous" {
+				coord.mu.Unlock()
+				t.Fatalf("orphan close %+v, want a zero cancel", c)
+			}
+		}
+	}
+	coord.mu.Unlock()
+	if !closed {
+		t.Fatal("ambiguous first-admit hold never closed by recovery")
 	}
 }
 
@@ -1024,13 +1135,13 @@ func TestRoutedOfflineAdmitStaleRatesAndPerModelEligibility(t *testing.T) {
 	if _, ok := s.tryRoutedOfflineAdmit(req, outage, ""); ok || s.offlineAdmit.outcomes["refused_model_not_eligible"] != 1 {
 		t.Fatalf("model not seen eligible admitted: %v", s.offlineAdmit.outcomes)
 	}
-	// Rates older than snapshot_max_age_seconds are refused even with a
-	// fresh snapshot (an admit answer without rates refreshes only it).
+	// A model entry (its class and rates) older than snapshot_max_age_seconds
+	// is refused even while another model keeps the snapshot fresh.
 	h.advance(600 * time.Second)
-	h.eligibleAdmitModel("acct", "k1", offlineTestModel, 10_000_000, nil, 0)
+	h.eligibleAdmitModel("acct", "k1", other, 10_000_000, nil, 1_000_000)
 	h.advance(301 * time.Second)
-	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "m2", "k1", 1, 1), outage, ""); ok || s.offlineAdmit.outcomes["refused_stale_rates"] != 1 {
-		t.Fatalf("stale rates admitted: %v", s.offlineAdmit.outcomes)
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "m2", "k1", 1, 1), outage, ""); ok || s.offlineAdmit.outcomes["refused_stale_snapshot"] != 1 {
+		t.Fatalf("stale model entry admitted: %v", s.offlineAdmit.outcomes)
 	}
 	h.eligibleAdmit("acct", "k1", 10_000_000, nil)
 	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "m3", "k1", 1, 1), outage, ""); !ok {
@@ -1110,6 +1221,7 @@ func TestRoutedOfflineReplaysDoNotStarveRecovery(t *testing.T) {
 	h.startup(t)
 	h.srv.cfg.RouterBackend.OfflineAdmit.MaxOpenHoldsPerAccount = 1000
 	h.srv.cfg.RouterBackend.OfflineAdmit.MaxOpenHoldsTotal = 1000
+	h.srv.cfg.RouterBackend.OfflineAdmit.RecoveryBatchLimit = 100
 	for i := 0; i < 150; i++ {
 		h.admitOffline(t, "stuck-"+strconv.Itoa(i), "close")
 	}

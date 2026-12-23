@@ -440,3 +440,53 @@ func TestGatewayRouterStartsHeldFromTheEnvironment(t *testing.T) {
 		})
 	}
 }
+
+type drainingSettlementJournalRecoverer struct {
+	calls   chan time.Time
+	backlog int
+}
+
+func (f *drainingSettlementJournalRecoverer) RecoverSettlementJournal(ctx context.Context, _ int) (router.SettlementJournalRecoverySummary, error) {
+	f.calls <- time.Now()
+	if f.backlog <= 0 {
+		return router.SettlementJournalRecoverySummary{}, nil
+	}
+	f.backlog--
+	return router.SettlementJournalRecoverySummary{OfflineSettled: 10, OfflinePending: f.backlog + 1}, nil
+}
+
+// TestRunSettlementJournalRecoveryDrainsBacklogBackToBack: while a pass
+// settles offline records and leaves some pending, the next pass starts
+// settlementJournalDrainDelay later, not an interval later; once the backlog
+// is gone the loop goes back to the interval.
+func TestRunSettlementJournalRecoveryDrainsBacklogBackToBack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fake := &drainingSettlementJournalRecoverer{calls: make(chan time.Time, 8), backlog: 2}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runSettlementJournalRecovery(ctx, fake, time.Hour, loopPhase{}, 10, time.Second)
+	}()
+	var at []time.Time
+	for i := 0; i < 3; i++ {
+		select {
+		case ts := <-fake.calls:
+			at = append(at, ts)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("drain pass %d did not run within 5s (interval is an hour)", i+1)
+		}
+	}
+	for i := 1; i < len(at); i++ {
+		if gap := at[i].Sub(at[i-1]); gap < settlementJournalDrainDelay-50*time.Millisecond || gap > settlementJournalDrainDelay+time.Second {
+			t.Fatalf("gap before pass %d = %s, want about %s", i+1, gap, settlementJournalDrainDelay)
+		}
+	}
+	select {
+	case <-fake.calls:
+		t.Fatal("a pass ran after the backlog drained instead of waiting the interval")
+	case <-time.After(1500 * time.Millisecond):
+	}
+	cancel()
+	<-done
+}

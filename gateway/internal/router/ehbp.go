@@ -688,8 +688,12 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	if admitErr != nil && routedOfflineTrigger(admitErr) {
 		// Coordinator admit outage: same offline admit as the plaintext
 		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
-		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
+		offlineReq := admitReq
+		offlineReq.offlineNoUnlimited = true // Unlimited is refused on EHBP
+		if offlineResp, ok := s.tryRoutedOfflineAdmit(offlineReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
 			admitResp, admitErr = offlineResp, nil
+		} else {
+			s.journalAmbiguousAdmitCancel(admitReq, admitErr)
 		}
 	}
 	if admitErr != nil {

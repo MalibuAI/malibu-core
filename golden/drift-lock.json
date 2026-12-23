@@ -50,9 +50,9 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "3d054e8a05bbc9a1d0afa847c1352bcf916883bb8a696e2b3f072632e7db67f1",
+      "spec_sha256": "62a5b002c99ef708e93c0a7c810952fd15875ee1183b1c2b1d5e28a997220299",
       "broken_config": "golden/specs/inference-loop.broken.json",
-      "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
+      "broken_sha256": "dc08a155b4578d40736a06961ddd77c7ad2f4bfe95908efd23f436bc5db39f9d",
       "modeled_files": [
         "gateway/internal/config/model_catalog.go",
         "gateway/internal/router/server.go",
@@ -119,7 +119,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "8cc073c611a635ec9d5dd74f40aa081dcc8e178c3ea53e157168b99d1989fe65",
+      "spec_sha256": "144a0715fbf004df971741f6b742374af4e1a293cd2494359b978cc79659a86b",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [

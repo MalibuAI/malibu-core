@@ -281,6 +281,7 @@ type AutoRechargeSettings struct {
 	CardLast4               string
 	DisputeFrozen           bool
 	AccountFrozen           bool
+	CardsBlocked            bool
 	ClawbackOwedCredits     int64
 }
 
@@ -1176,6 +1177,9 @@ SELECT default_payment_method_id, card_brand, card_last4, dispute_frozen, clawba
 	if out.AccountFrozen, err = accountFrozenQ(ctx, q, accountID); err != nil {
 		return AutoRechargeSettings{}, err
 	}
+	if out.CardsBlocked, err = accountCardsBlockedQ(ctx, q, accountID); err != nil {
+		return AutoRechargeSettings{}, err
+	}
 	out.DisputeFrozen = frozen != 0
 	// A held-back recharge is checked again when its delay ends, and reports
 	// again if the reason is still there. Until then the status is gone.
@@ -1232,6 +1236,9 @@ func (s *Store) PatchAutoRechargeSettings(ctx context.Context, accountID string,
 		if next.Enabled {
 			if cur.DisputeFrozen || cur.AccountFrozen || cur.ClawbackOwedCredits > 0 {
 				return ErrStripeAccountFrozen
+			}
+			if cur.CardsBlocked {
+				return ErrStripeCardsDisabled
 			}
 			if !cur.HasPaymentMethod {
 				return ErrStripeNoPaymentMethod
@@ -1319,6 +1326,7 @@ SELECT ar.account_id, c.stripe_customer_id, c.default_payment_method_id,
    AND ar.circuit_open = 0
    AND c.dispute_frozen = 0
    AND NOT EXISTS (SELECT 1 FROM account_freezes f WHERE f.account_id = ar.account_id AND f.released_at_utc = '')
+   AND NOT EXISTS (SELECT 1 FROM account_card_blocks b WHERE b.account_id = ar.account_id AND b.released_at_utc = '')
    AND c.clawback_owed_credits = 0
    AND c.default_payment_method_id <> ''
    AND (ar.cooldown_until_utc = '' OR ar.cooldown_until_utc <= ?)

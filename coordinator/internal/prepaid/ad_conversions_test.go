@@ -322,6 +322,10 @@ func (f *fakeReplayInvoiceStore) BackfillUnlimitedSubscriptionAttribution(_ cont
 	return nil
 }
 
+func (f *fakeReplayInvoiceStore) AccountCardsBlocked(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func TestHandleUnlimitedInvoicePaidRetriesConversionEnqueueOnReplay(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	pStart := now.Unix()

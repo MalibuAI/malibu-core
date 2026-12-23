@@ -3723,6 +3723,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"stripe_account_frozen":                 true,
 	"topup_limit_reached":                   true,
 	"idempotency_key_reused":                true,
+	"card_payments_disabled":                true,
 	// Keyless or instant-signup key tried Unlimited checkout.
 	"unlimited_sign_in_required": true,
 	"allowance_exhausted":        true,

@@ -319,6 +319,7 @@ var closureEraseSQL = []string{
 	`DELETE FROM account_payout_wallet_nonces WHERE account_id = ?`,
 	`UPDATE ad_conversion_outbox SET payload_json = '{}', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
 	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
+	`UPDATE card_topup_reservations SET payment_method_id = '' WHERE account_id = ? AND payment_method_id <> ''`,
 	`UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = ? AND github_user_id <> 0`,
 }
 
@@ -460,6 +461,13 @@ UNION SELECT 'subscription', stripe_subscription_id FROM unlimited_subscriptions
 		}
 	}
 	return customers, liveSubscriptions, rows.Err()
+}
+
+// ClosureOpenCheckouts lists the account's top-up checkouts that can still be
+// paid.
+func (s *Store) ClosureOpenCheckouts(ctx context.Context, accountID string, now time.Time) ([]CardTopUpReservation, error) {
+	_, _, open, err := openCardTopUps(ctx, s.db, strings.TrimSpace(accountID), "", now)
+	return open, err
 }
 
 // MarkClosureStripeDone records that the account's Stripe customers are gone

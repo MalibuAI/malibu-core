@@ -151,3 +151,75 @@ func TestAccountClosureErasesWhileStripeHangs(t *testing.T) {
 		t.Fatalf("close while Stripe hangs: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// Unpaid top-up checkouts end with the account; one that was just paid is left
+// to its webhook, and one Stripe could not end is tried again.
+func TestAccountClosureExpiresOpenCheckouts(t *testing.T) {
+	status := map[string]string{"cs_1": "open", "cs_2": "complete"}
+	var down atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, expire := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/checkout/sessions/"), "/expire")
+		switch {
+		case down.Load():
+			w.WriteHeader(http.StatusInternalServerError)
+		case expire && status[id] != "open":
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			if expire {
+				status[id] = "expired"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": status[id]})
+		}
+	}))
+	defer srv.Close()
+	svc, store, now := newTestStripeService(t, srv.URL)
+	ctx := context.Background()
+	for _, id := range []string{"1", "2"} {
+		if _, err := store.ReserveCardTopUp(ctx, "r"+id, "acct_1", "", 20_000_000, billing.CardTopUpLimits{}, *now); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AttachCardTopUpSession(ctx, "r"+id, "cs_"+id, billing.CardTopUpLimits{}, *now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	down.Store(true)
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"erased":true`) || !strings.Contains(rec.Body.String(), `"complete":false`) {
+		t.Fatalf("close during an outage: %d %s", rec.Code, rec.Body)
+	}
+	down.Store(false)
+	*now = now.Add(2 * time.Minute)
+	svc.tick(ctx)
+	if status["cs_1"] != "expired" || status["cs_2"] != "complete" {
+		t.Fatalf("sessions %v", status)
+	}
+	open, err := store.ClosureOpenCheckouts(ctx, "acct_1", *now)
+	if err != nil || len(open) != 1 || open[0].CheckoutSessionID != "cs_2" {
+		t.Fatalf("still open %+v err=%v", open, err)
+	}
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"complete":true`) {
+		t.Fatalf("a paid checkout must not hold the closure: %s", rec.Body)
+	}
+}
+
+// The account is closed while Stripe creates the session: the session is ended
+// and never handed out.
+func TestAccountClosureEndsCheckoutInFlight(t *testing.T) {
+	var expired atomic.Int32
+	var svc *Service
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/checkout/sessions" {
+			freezeCall(svc, http.MethodPost, "account-closure", "acct_1", "")
+		} else if strings.HasSuffix(r.URL.Path, "/expire") {
+			expired.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_1", "url": "https://checkout.stripe.com/pay/cs_1"})
+	}))
+	defer srv.Close()
+	svc, store, now := newTestStripeService(t, srv.URL)
+	if _, err := store.BindStripeCustomer(context.Background(), "acct_1", "cus_1", *now); err != nil {
+		t.Fatal(err)
+	}
+	if rec := postCheckout(svc, "acct_1", `{"amount_usd":20}`); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "cs_1") || expired.Load() != 1 {
+		t.Fatalf("checkout during a closure: %d %s expired=%d", rec.Code, rec.Body, expired.Load())
+	}
+}

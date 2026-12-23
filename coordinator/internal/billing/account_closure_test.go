@@ -389,3 +389,55 @@ func TestFinishedClosureIsRetriedAfterAFailure(t *testing.T) {
 		}
 	}
 }
+
+// A checkout that was started before the closure must not become payable after
+// it, and the saved card of a started charge is erased with the others.
+func TestClosedAccountGetsNoTopUpCheckout(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	freezeDeposit(t, s, "acct_t", "cus_t", "pi_t", 20_000_000, now)
+	for _, id := range []string{"attached", "in_flight"} {
+		if _, err := s.ReserveCardTopUp(ctx, id, "acct_t", "", 20_000_000, CardTopUpLimits{}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.AttachCardTopUpSession(ctx, "attached", "cs_1", CardTopUpLimits{}, now); err != nil {
+		t.Fatal(err)
+	}
+	mx(t, s, `UPDATE card_topup_reservations SET payment_method_id = 'pm_1' WHERE account_id = ?`, "acct_t")
+	closeAndErase(t, s, "acct_t", now)
+	open, err := s.ClosureOpenCheckouts(ctx, "acct_t", now)
+	if err != nil || len(open) != 1 || open[0].CheckoutSessionID != "cs_1" {
+		t.Fatalf("open checkouts %+v err=%v", open, err)
+	}
+	if err := s.AttachCardTopUpSession(ctx, "in_flight", "cs_2", CardTopUpLimits{}, now); !errors.Is(err, ErrStripeAccountFrozen) {
+		t.Fatalf("attach after the closure: %v", err)
+	}
+	for _, id := range []string{"attached", "new"} {
+		if _, err := s.ReserveCardTopUp(ctx, id, "acct_t", "", 20_000_000, CardTopUpLimits{}, now); !errors.Is(err, ErrStripeAccountFrozen) {
+			t.Fatalf("reserve %s after the closure: %v", id, err)
+		}
+	}
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM card_topup_reservations WHERE payment_method_id <> ''`); n != 0 {
+		t.Fatalf("%d started charges still name the card", n)
+	}
+}
+
+// Stripe may collect a renewal or a seat change before the closure has
+// canceled the subscription. Neither grants, so the webhook refunds it.
+func TestClosedAccountInvoicesGrantNothing(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	uMint(t, s, uInv("ix1", "sx1", "ax", "px1", now), now)
+	if _, err := s.CloseAccount(ctx, "ax", now); err != nil {
+		t.Fatal(err)
+	}
+	renewal := uInv("ix2", "sx1", "ax", "px2", uDy(now, 30))
+	ok(t, e2(s.MintUnlimitedSubscriptionInvoice(ctx, renewal, uDy(now, 29))))
+	ok(t, e2(s.MintUnlimitedSeatInvoice(ctx, uSeatInv("ix3", "sx1", "ax", "px3", 5, 100), uDy(now, 1))))
+	for inv, granted := range map[string]bool{"ix1": true, "ix2": false, "ix3": false} {
+		if g, err := s.GetUnlimitedInvoiceGrant(ctx, inv); err != nil || !g.Found || g.Granted != granted {
+			t.Fatalf("%s: %+v err=%v", inv, g, err)
+		}
+	}
+}

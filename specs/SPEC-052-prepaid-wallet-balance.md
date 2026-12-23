@@ -505,7 +505,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
-- 0.12.0 - Account closures (SPEC-005 §2.1g): a closed account has no available balance, and card payments are refused with `stripe_account_frozen`.
+- 0.12.0 - Account closures (SPEC-005 §2.1g): a closed account has no available balance, and card payments are refused with `stripe_account_frozen`. Its unpaid top-up checkouts are expired.
 - 0.11.0 - SPEC-052-R008: started top-ups reserve their amount in the limits, checkout sessions last 35 minutes and their `Idempotency-Key` names one amount and an account's unpaid ones are replaced when needed; an operator can release a disputed card for an account; Unlimited subscription disputes name their card; one refusal code, `stripe_account_frozen`, for checkout and auto-recharge.
 - 0.10.0 - SPEC-052-R008: rolling 24-hour and 30-day card top-up limits (`topup_limit_reached`), refusal of card top-ups on accounts that used a card with an open or lost dispute, and the `balance_topup` product marker. Fleet holds record whether card money funds them (SPEC-005 §7.9).
 - 0.9.1 - SPEC-052-R008: account freezes (operator or Stripe early fraud warning, SPEC-005 §2.1f) refuse card payments with `stripe_account_frozen`.

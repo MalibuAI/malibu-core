@@ -30,6 +30,8 @@ type AccountClosureStore interface {
 	PreviewAccountClosure(ctx context.Context, accountID string, now time.Time) (billing.AccountClosurePreview, error)
 	CloseAccount(ctx context.Context, accountID string, now time.Time) (billing.AccountClosure, error)
 	EraseClosedAccount(ctx context.Context, accountID string, now time.Time) (billing.AccountClosure, error)
+	ClosureOpenCheckouts(ctx context.Context, accountID string, now time.Time) ([]billing.CardTopUpReservation, error)
+	ReleaseCardTopUp(ctx context.Context, id, sessionID string, now time.Time) error
 	ClosureStripeObjects(ctx context.Context, accountID string) (customers, liveSubscriptions []string, err error)
 	MarkClosureStripeDone(ctx context.Context, accountID string, now time.Time) error
 	DeferAccountClosure(ctx context.Context, accountID, lastError string, now time.Time) error
@@ -121,10 +123,11 @@ func (s *Service) reconcileAccountClosures(ctx context.Context, cs AccountClosur
 	}
 }
 
-// finishAccountClosure cancels the subscriptions, runs the closure steps,
-// erases the local data, then deletes the Stripe customers. Every step is idempotent; a failed or held one
-// is deferred for tick. An open card dispute holds the erasure and the Stripe
-// customer, but never the cancellation.
+// finishAccountClosure cancels the subscriptions and the unpaid checkouts, runs
+// the closure steps, erases the local data, then deletes the Stripe customers.
+// Every step is idempotent; a failed or held one is deferred for tick. An open
+// card dispute holds the erasure and the Stripe customer, but never the
+// cancellations.
 func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureStore, c billing.AccountClosure) billing.AccountClosure {
 	ctx, cancel := context.WithTimeout(ctx, accountClosureCallLimit)
 	defer cancel()
@@ -140,6 +143,7 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 	}
 	cancelCtx, cancelDone := context.WithTimeout(ctx, accountClosureCancelLimit)
 	cancelErr := s.cancelClosedSubscriptions(cancelCtx, cs, c.AccountID)
+	expireErr := s.expireClosedCheckouts(cancelCtx, cs, c.AccountID)
 	cancelDone()
 	for _, step := range s.cfg.ClosureSteps {
 		stepCtx, stepCancel := context.WithTimeout(ctx, accountClosureStepLimit)
@@ -156,7 +160,10 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 	}
 	c = erased
 	if cancelErr != nil {
-		return fail("cancel_subscription", cancelErr)
+		return fail("cancel_subscription", errors.Join(cancelErr, expireErr))
+	}
+	if expireErr != nil {
+		return fail("expire_checkout", expireErr)
 	}
 	if c.RecordsHeld {
 		return fail("open_dispute", nil)
@@ -180,6 +187,34 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 	}
 	c.StripeDone = true
 	return c
+}
+
+// expireClosedCheckouts ends the account's unpaid top-up checkouts at Stripe,
+// so that nobody pays into a closed account. One that was just paid is left to
+// its webhook.
+func (s *Service) expireClosedCheckouts(ctx context.Context, cs AccountClosureStore, accountID string) error {
+	open, err := cs.ClosureOpenCheckouts(ctx, accountID, s.now().UTC())
+	if err != nil || len(open) == 0 {
+		return err
+	}
+	if s.stripeClient == nil {
+		return errors.New("stripe is not configured")
+	}
+	for _, c := range open {
+		if xErr := s.stripeClient.ExpireCheckoutSession(ctx, c.CheckoutSessionID); xErr != nil {
+			status, err := s.stripeClient.CheckoutSessionStatus(ctx, c.CheckoutSessionID)
+			if err != nil || status == "open" {
+				return errors.Join(xErr, err)
+			}
+			if status == "complete" {
+				continue
+			}
+		}
+		if err := cs.ReleaseCardTopUp(ctx, c.ID, c.CheckoutSessionID, s.now().UTC()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) cancelClosedSubscriptions(ctx context.Context, cs AccountClosureStore, accountID string) error {

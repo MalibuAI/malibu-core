@@ -589,7 +589,12 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		if err != nil {
 			return err
 		}
-		if revoked || es == "canceled" || subStatus == "canceled" || balLive {
+		// Stripe may collect before a closure has canceled the subscription.
+		closed, err := accountClosedQ(ctx, conn, in.AccountID)
+		if err != nil {
+			return err
+		}
+		if revoked || es == "canceled" || subStatus == "canceled" || balLive || closed {
 			noGrant = true
 		}
 		if !noGrant {

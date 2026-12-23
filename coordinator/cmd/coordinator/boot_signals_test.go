@@ -33,7 +33,9 @@ func TestBootSIGHUPGuardHelperProcess(t *testing.T) {
 func runBootingHelper(t *testing.T, mode string) (*exec.Cmd, *bytes.Buffer) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestBootSIGHUPGuardHelperProcess$")
-	cmd.Env = append(os.Environ(), "MACPROVIDER_BOOT_GUARD_HELPER="+mode)
+	// The helper leaves through os.Exit or a signal, so TestMain cannot clean
+	// up its temp dir; keep it inside this test's.
+	cmd.Env = append(os.Environ(), "MACPROVIDER_BOOT_GUARD_HELPER="+mode, "TMPDIR="+t.TempDir())
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

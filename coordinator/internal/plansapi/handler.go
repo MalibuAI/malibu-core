@@ -171,7 +171,7 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 	var req struct {
 		Tier      string `json:"tier"`
 		AutoRenew *bool  `json:"auto_renew,omitempty"`
-		// Agents picks the Unlimited Plan agent count (1 or 2); omitted means
+		// Agents picks the Unlimited Plan agent count (1 to 5); omitted means
 		// 1 for a new subscription and the current count for a renewal.
 		Agents *int `json:"agents,omitempty"`
 	}

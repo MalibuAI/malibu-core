@@ -81,8 +81,8 @@ var unlimitedPaceBusyBackoff = []time.Duration{
 const (
 	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat.
 	unlimitedSlotsPerSeat = 2
-	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (2 seats x 2 streams).
-	unlimitedSlotsPerAccount      = 4
+	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (5 seats x 2 streams).
+	unlimitedSlotsPerAccount      = 10
 	unlimitedMaxWaitersPerAccount = 2
 	// unlimitedMaxPaceWaitersPerAccount bounds the requests one account can
 	// have held in the slow-lane wait at once; more get 429 at once.

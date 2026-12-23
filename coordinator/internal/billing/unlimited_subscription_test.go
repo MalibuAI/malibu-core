@@ -243,7 +243,7 @@ func TestUnlimitedCardAdmitScopingAndGuards(t *testing.T) {
 	for _, b := range []string{"", "bogus"} {
 		ok(t, uSet(s, "sex", b, false, 0, now), ErrPlanInvalidInput)
 	}
-	for _, ag := range []int{-1, 3} {
+	for _, ag := range []int{-1, UnlimitedMaxAgents + 1} {
 		ok(t, uSet(s, "sex", "active", false, ag, now), ErrPlanInvalidInput)
 	}
 	pr := uInv("ipr", "sex", "aex", "ppr", now)

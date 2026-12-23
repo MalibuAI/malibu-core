@@ -34,22 +34,28 @@ var (
 	buildErr       error
 )
 
+// TestMain exits through runTests so its deferred temp-dir cleanup runs:
+// os.Exit skips deferred calls in the function that calls it.
 func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+func runTests(m *testing.M) int {
 	var err error
 	repoRoot, err = findRepoRoot()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "find repo root: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	tmpRoot, err := os.MkdirTemp("", "spec-014-v0-2-bins-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tempdir: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer os.RemoveAll(tmpRoot)
 	coordinatorBin = filepath.Join(tmpRoot, "coordinator")
 	buildErr = buildCoordinator(coordinatorBin)
-	os.Exit(m.Run())
+	return m.Run()
 }
 
 func requireCoordinator(t *testing.T) {

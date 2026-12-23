@@ -664,6 +664,11 @@ func TestBusyPassIsCountedApart(t *testing.T) {
 	h := newCkptHarness(t, 50, 4000)
 	h.fill(t, 60)
 	closeSnapshot := h.leaveTail(t)
+	h.c.look(ctx) // real passes, so that there are values to keep
+	runs, last, longest := h.c.runs, h.c.last, h.c.longest
+	if runs == 0 || h.c.busyRuns != 0 {
+		t.Fatalf("alone: %d passes, %d busy; want some and none", runs, h.c.busyRuns)
+	}
 	other, err := sql.Open("sqlite", h.path+"?_pragma=busy_timeout(600000)")
 	if err != nil {
 		t.Fatal(err)
@@ -672,20 +677,26 @@ func TestBusyPassIsCountedApart(t *testing.T) {
 	ended := make(chan struct{})
 	go func() { // keeps the checkpoint lock while it waits for the snapshot
 		defer close(ended)
-		for ctx.Err() == nil { // refused at once while a look checkpoints
+		for ctx.Err() == nil { // refused at once while the probe checkpoints
 			_, _ = other.ExecContext(ctx, `PRAGMA wal_checkpoint(RESTART)`)
 		}
 	}()
 	defer func() { cancel(); closeSnapshot(); <-ended }()
-	var runs int64
-	var last, longest time.Duration
-	eventually(t, "a busy pass", func() bool {
-		runs, last, longest = h.c.runs, h.c.last, h.c.longest
-		h.c.look(context.Background())
-		return h.c.busyRuns > 0
+	// A look can make several passes. If it began before the lock is held, a
+	// real pass could come before the busy one.
+	eventually(t, "the other connection holds the checkpoint lock", func() bool {
+		busy, _, _, err := h.probe.pragma(ctx, "PASSIVE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return busy
 	})
+	h.c.look(ctx)
+	if h.c.busyRuns != 1 {
+		t.Fatalf("%d busy passes, want 1", h.c.busyRuns)
+	}
 	if h.c.runs != runs || h.c.last != last || h.c.longest != longest || h.c.failures != 0 {
-		t.Fatalf("a busy pass changed runs %d to %d, last %s to %s, or failures %d", runs, h.c.runs, last, h.c.last, h.c.failures)
+		t.Fatalf("a busy pass changed runs %d to %d, last %s to %s, longest %s to %s, or failures %d", runs, h.c.runs, last, h.c.last, longest, h.c.longest, h.c.failures)
 	}
 }
 

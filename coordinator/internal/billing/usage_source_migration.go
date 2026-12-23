@@ -112,7 +112,17 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // kind speech, transcription or realtime. A contract-17 binary cannot price or
 // list those kinds. Recorded in the transaction that inserts the first voice
 // hold, not when the CHECKs are widened.
-const billingCompatContract = billingCompatContractVoiceMedia
+// 19 = SPEC-005 v0.6.77 (Appendix I.9): plan_fee_charges.agents > 2 or
+// unlimited_subscriptions.agents > 2 (up to UnlimitedMaxAgents = 5). A
+// contract-18 binary downgrades agents > 2 to 1 seat and rejects Stripe updates
+// above 2 seats. Recorded lazily in the transaction that writes agents > 2,
+// not when the CHECK constraints are widened to CHECK(agents BETWEEN 1 AND 5).
+// billingCompatContract is only checked as the read ceiling in
+// requireBillingCompatFloor and is never written at startup.
+const billingCompatContract = billingCompatContractUnlimitedMultiSeat
+
+// billingCompatContractUnlimitedMultiSeat is contract 19 (SPEC-005 I.9, 1-5 seats).
+const billingCompatContractUnlimitedMultiSeat = 19
 
 // billingCompatContractVoiceMedia is contract 18 (SPEC-005 §2.1e item 12).
 const billingCompatContractVoiceMedia = 18

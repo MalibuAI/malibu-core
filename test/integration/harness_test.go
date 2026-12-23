@@ -106,18 +106,24 @@ const (
 	staticAutotunePublicKeyBase64 = "zTKDIdMmKKkO1Cgf5OdTzMOytVqW7U8SGsJ9XrzAltU="
 )
 
+// TestMain exits through runTests so its deferred temp-dir cleanup runs:
+// os.Exit skips deferred calls in the function that calls it.
 func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+func runTests(m *testing.M) int {
 	tmpRoot, err := os.MkdirTemp("", "macprovider-integration-bins-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tempdir: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer os.RemoveAll(tmpRoot)
 
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "find repo root: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	coordinatorBin = filepath.Join(tmpRoot, "coordinator")
@@ -140,7 +146,7 @@ func TestMain(m *testing.M) {
 		binBuildErr = buildBinary(filepath.Join(repoRoot, "gateway"), "./cmd/relay-blind-client", relayBlindClientBin)
 	}
 
-	os.Exit(m.Run())
+	return m.Run()
 }
 
 func buildBinary(modDir, pkg, outPath string) error {

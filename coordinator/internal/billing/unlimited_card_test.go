@@ -26,7 +26,7 @@ func TestUnlimitedCheckoutPrecheck(t *testing.T) {
 		return err
 	}
 	ok(t, pre("ap", "monthly", 1))
-	ok(t, pre("ap", "monthly", 3), ErrPlanInvalidInput)
+	ok(t, pre("ap", "monthly", UnlimitedMaxAgents+1), ErrPlanInvalidInput)
 	ok(t, pre("ap", "weekly", 1), ErrPlanInvalidInput)
 	ok(t, pre("ap", "trial", 1), ErrUnlimitedModeUnavailable)
 	ok(t, pre("ap", "annual", 1), ErrUnlimitedModeUnavailable)

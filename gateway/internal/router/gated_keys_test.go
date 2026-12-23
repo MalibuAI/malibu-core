@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -845,6 +846,23 @@ func TestGatedModelAliasesStaySealedTEE(t *testing.T) {
 		t.Fatalf("plaintext %s-high = %d %s; want 400", gatedTestModel, rec.Code, rec.Body.String())
 	}
 	assertErrorCode(t, rec.Body.String(), errCodeEHBPRequired)
+	// Responses and Messages share the plaintext dispatch: aliases and
+	// effort suffixes of a listed model are refused there too.
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/responses", `{"model":"%s","input":"hi"}`},
+		{"/v1/messages", `{"model":"%s","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		for _, model := range []string{gatedTestAlias, gatedTestModel + "-high"} {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(fmt.Sprintf(tc.body, model)))
+			req.Header.Set("Authorization", "Bearer "+ordinary)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			g.srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), errCodeEHBPRequired) {
+				t.Fatalf("plaintext %s %s = %d %s; want 400 %s", tc.path, model, rec.Code, rec.Body.String(), errCodeEHBPRequired)
+			}
+		}
+	}
 	if g.admits.Load() != 0 || g.teeCalls.Load() != 0 {
 		t.Fatal("plaintext alias request reached billing or tee-router")
 	}

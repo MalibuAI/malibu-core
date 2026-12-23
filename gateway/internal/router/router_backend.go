@@ -1497,7 +1497,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	case "model_not_allowed_for_key":
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage, RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_model_billing_unsupported":
-		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models", RawStatus: call.status, RawCode: env.Error.Code}
+		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "This model requires a Pay-As-You-Go credit balance (it is not included in the Unlimited Plan or this account's current billing mode)", RawStatus: call.status, RawCode: env.Error.Code}
 	case "plan_slots_busy":
 		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "All Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_conflict":
@@ -5026,7 +5026,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if shouldEmitServerTiming(r) {
 			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 	}

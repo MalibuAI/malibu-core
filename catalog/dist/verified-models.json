@@ -462,7 +462,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -496,7 +496,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": true,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,

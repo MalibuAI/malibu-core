@@ -501,7 +501,9 @@ BEFORE DELETE ON routed_billing_charges BEGIN SELECT RAISE(ABORT, 'routed_billin
 		if _, err := conn.ExecContext(ctx, rebuildSQL); err != nil {
 			return fmt.Errorf("routed billing: rebuild routed_billing_charges: %w", err)
 		}
-		return nil
+		// DROP TABLE took the allowance day-totals triggers with it: put
+		// them back and clear the cached totals in this same transaction.
+		return reinstallAllowanceDayTotalsIfPresentTx(ctx, conn)
 	})
 }
 
@@ -790,7 +792,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		}
 		if chosenFunding == RoutedFundingAuto {
 			var selErr error
-			chosenFunding, selErr = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits)
+			chosenFunding, selErr = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits, in.Now)
 			// Only clamp into allowance here when overage/prepaid is unavailable;
 			// when selectAutoFundingTx picked prepaid, check whether prepaid can fund
 			// the full unclamped bound first before falling back to clamped allowance.

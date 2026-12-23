@@ -202,7 +202,11 @@ func allowanceBalanceMode(ctx context.Context, q allowanceDB, accountID, day str
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	allowanceDayTotalsCounters.fallbacks.Add(1)
+	if granted > 0 {
+		allowanceDayTotalsCounters.fallbacks.Add(1)
+	} else {
+		allowanceDayTotalsCounters.noGrant.Add(1)
+	}
 	return granted, sums[0] + sums[2] + sums[4], sums[1] + sums[3] + sums[5], nil
 }
 

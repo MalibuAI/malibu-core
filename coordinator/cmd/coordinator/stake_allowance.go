@@ -178,7 +178,8 @@ func withStakeAllowance(base, stake http.Handler) http.Handler {
 // answered: from the O(1) per-(account, day) totals row, by seeding it inside
 // an admit transaction, or by the full sums on a read path with no row. A
 // steady state is almost all hits; seeds track first admits per account and
-// day; a rising fallback rate on admits would mean the cache is not used.
+// day; fallbacks count only days with a grant on read paths, so a rising
+// hits/(hits+seeds+fallbacks) gap is the signal, not no_grant traffic.
 func registerAllowanceDayTotalsMetrics(reg prom.Registerer) {
 	counter := func(name, help string, read func(billing.AllowanceDayTotalsStats) uint64) {
 		reg.MustRegister(prom.NewCounterFunc(prom.CounterOpts{Name: name, Help: help}, func() float64 {
@@ -192,8 +193,11 @@ func registerAllowanceDayTotalsMetrics(reg prom.Registerer) {
 		"Per-(account, day) allowance totals rows seeded from the sums inside an admit transaction.",
 		func(s billing.AllowanceDayTotalsStats) uint64 { return s.Seeds })
 	counter("coordinator_allowance_day_totals_fallbacks_total",
-		"Allowance balances answered by the full sums because no totals row existed (read paths, or days without a grant).",
+		"Allowance balances for a day with a grant answered by the full sums because no totals row existed (read paths only; admits seed instead).",
 		func(s billing.AllowanceDayTotalsStats) uint64 { return s.Fallbacks })
+	counter("coordinator_allowance_day_totals_no_grant_total",
+		"Allowance balances for a day without a grant, answered by empty index-range sums (ordinary prepaid traffic; not a cache miss).",
+		func(s billing.AllowanceDayTotalsStats) uint64 { return s.NoGrant })
 	counter("coordinator_allowance_day_totals_pruned_total",
 		"Per-(account, day) allowance totals rows pruned past the keep window.",
 		func(s billing.AllowanceDayTotalsStats) uint64 { return s.Pruned })

@@ -451,7 +451,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 				funding = RoutedFundingPrepaid
 			} else {
 				var err error
-				funding, err = selectAutoFundingTx(ctx, conn, in.AccountID, day, bound)
+				funding, err = selectAutoFundingTx(ctx, conn, in.AccountID, day, bound, in.Now)
 				switch {
 				case errors.Is(err, errAutoAllowanceExhausted):
 					return ErrMediaAllowanceExhausted

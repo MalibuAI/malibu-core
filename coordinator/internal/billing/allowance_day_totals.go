@@ -225,9 +225,9 @@ func (s *Store) ensureAllowanceDayTotals(ctx context.Context) error {
 				return fmt.Errorf("allowance day totals: source table %s missing", t)
 			}
 		}
-		n, err := installedPrepaidLedgerTriggers(ctx, conn, triggers)
+		n, err := matchingAllowanceDayTotalsTriggers(ctx, conn, triggers)
 		if err != nil {
-			return fmt.Errorf("allowance day totals: %w", err)
+			return err
 		}
 		var version, force int64
 		if err := conn.QueryRowContext(ctx, `
@@ -247,6 +247,47 @@ SELECT COALESCE((SELECT value FROM allowance_day_totals_meta WHERE name = 'versi
 			allowanceDayTotalsVersion, n, len(triggers), version, force, cleared, time.Since(started).Round(time.Millisecond))
 		return nil
 	})
+}
+
+// matchingAllowanceDayTotalsTriggers counts the current triggers whose stored
+// definition is byte-identical to the one this binary would create, on the
+// table it names. A trigger body edited without a version bump, or by hand,
+// does not count, so startup reinstalls the set and clears the cache.
+func matchingAllowanceDayTotalsTriggers(ctx context.Context, q allowanceDB, triggers []plTrigger) (int, error) {
+	n := 0
+	for _, t := range triggers {
+		var stored, table string
+		err := q.QueryRowContext(ctx, `SELECT sql, tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = ?`, t.name).Scan(&stored, &table)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("allowance day totals: read trigger %s: %w", t.name, err)
+		}
+		if table == t.table && stored == t.ddl() {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// reinstallAllowanceDayTotalsIfPresentTx reinstalls the triggers and clears
+// the cache inside a caller's write transaction that rebuilt a source table
+// (the rebuild's DROP TABLE dropped that table's triggers), so no write can
+// land between the rebuild and the reinstall with stale cached rows. It does
+// nothing before the totals table first exists.
+func reinstallAllowanceDayTotalsIfPresentTx(ctx context.Context, conn *sql.Conn) error {
+	for _, t := range append([]string{"allowance_day_totals", "allowance_day_totals_meta"}, allowanceDayTotalsSourceTables...) {
+		ok, err := tableExistsTx(ctx, conn, t)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+	}
+	_, err := reinstallAllowanceDayTotalsTx(ctx, conn, allowanceDayTotalsTriggers())
+	return err
 }
 
 func reinstallAllowanceDayTotalsTx(ctx context.Context, conn *sql.Conn, triggers []plTrigger) (int64, error) {
@@ -298,14 +339,17 @@ ON CONFLICT(name) DO UPDATE SET value = excluded.value`, allowanceDayTotalsVersi
 
 // AllowanceDayTotalsStats counts how allowance balances were answered since
 // process start: from a totals row (Hits), by seeding a row inside a write
-// transaction (Seeds), or by the six sums on a read path with no row
-// (Fallbacks). Pruned counts rows removed by PruneAllowanceDayTotals.
+// transaction (Seeds), by the six sums for a day with a grant and no row on
+// a read path (Fallbacks; the admit path seeds instead, so this stays near
+// zero there), or for a day without a grant, where the sums are empty index
+// ranges (NoGrant; ordinary prepaid traffic). Pruned counts rows removed by
+// PruneAllowanceDayTotals.
 type AllowanceDayTotalsStats struct {
-	Hits, Seeds, Fallbacks, Pruned uint64
+	Hits, Seeds, Fallbacks, NoGrant, Pruned uint64
 }
 
 var allowanceDayTotalsCounters struct {
-	hits, seeds, fallbacks, pruned atomic.Uint64
+	hits, seeds, fallbacks, noGrant, pruned atomic.Uint64
 }
 
 // AllowanceDayTotalsCounters returns the process-wide counters.
@@ -314,6 +358,7 @@ func AllowanceDayTotalsCounters() AllowanceDayTotalsStats {
 		Hits:      allowanceDayTotalsCounters.hits.Load(),
 		Seeds:     allowanceDayTotalsCounters.seeds.Load(),
 		Fallbacks: allowanceDayTotalsCounters.fallbacks.Load(),
+		NoGrant:   allowanceDayTotalsCounters.noGrant.Load(),
 		Pruned:    allowanceDayTotalsCounters.pruned.Load(),
 	}
 }

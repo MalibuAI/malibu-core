@@ -380,3 +380,141 @@ func TestAllowanceDayTotalsNoGrantNoRow(t *testing.T) {
 		t.Fatalf("rows=%d want 0", n)
 	}
 }
+
+// The keep window covers every day an admit can read: today, yesterday
+// (admissionDay) and a late admit up to routedLateAdmitClockPast back.
+func TestAllowanceDayTotalsKeepWindowCoversAdmitDays(t *testing.T) {
+	keep := time.Duration(allowanceDayTotalsKeepDays) * 24 * time.Hour
+	if keep < 24*time.Hour+routedLateAdmitClockPast {
+		t.Fatalf("keep window %s shorter than yesterday plus late-admit reach %s", keep, routedLateAdmitClockPast)
+	}
+}
+
+// A trigger whose body differs from this binary's (edited without a version
+// bump, or by hand) is reinstalled at boot and the cache cleared.
+func TestAllowanceDayTotalsReinstallsChangedTriggerBody(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	day := "2026-12-06"
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	seedAllowanceGrant(t, store, "acct", day, 10_000)
+	if _, err := store.AdmitRoutedHold(ctx, routedAllowanceAdmission("acct", "r1", day, 10, now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER adt1_rh_ins;
+CREATE TRIGGER adt1_rh_ins AFTER INSERT ON routed_holds FOR EACH ROW BEGIN SELECT 1; END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ensureAllowanceDayTotals(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := allowanceDayTotalsRowCount(t, store); n != 0 {
+		t.Fatalf("changed trigger body must clear the cache, rows=%d", n)
+	}
+	n, err := matchingAllowanceDayTotalsTriggers(ctx, store.db, allowanceDayTotalsTriggers())
+	if err != nil || n != len(allowanceDayTotalsTriggers()) {
+		t.Fatalf("matching triggers=%d err=%v", n, err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, routedAllowanceAdmission("acct", "r2", day, 10, now)); err != nil {
+		t.Fatal(err)
+	}
+	requireAllowanceDayTotalsParity(t, store, [2]string{"acct", day})
+}
+
+// The real routed_billing_charges rebuild migration reinstalls the triggers
+// and clears the cache in its own transaction, so charges written right
+// after it are counted.
+func TestAllowanceDayTotalsRoutedChargesRebuildKeepsParity(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	day := "2026-12-06"
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	seedAllowanceGrant(t, store, "acct", day, 10_000)
+	h, err := store.AdmitRoutedHold(ctx, routedAllowanceAdmission("acct", "r1", day, 100, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, UseBound: true, SettleReason: "complete", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	// Make the stored DDL look pre-migration so the rebuild runs, without
+	// changing the table's shape.
+	if _, err := store.db.ExecContext(ctx, `PRAGMA writable_schema = ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE sqlite_master SET sql = replace(sql, 'cached_prompt_tokens >= 0 AND cached_prompt_tokens <= prompt_tokens', 'cached_prompt_tokens >= 0') WHERE type = 'table' AND name = 'routed_billing_charges'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `PRAGMA writable_schema = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.migrateRoutedBillingChargesCacheSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Checked straight after the rebuild's own transaction, before any
+	// later migrate step could reinstall anything.
+	if n := allowanceDayTotalsRowCount(t, store); n != 0 {
+		t.Fatalf("rebuild must clear the cache, rows=%d", n)
+	}
+	n, err := matchingAllowanceDayTotalsTriggers(ctx, store.db, allowanceDayTotalsTriggers())
+	if err != nil || n != len(allowanceDayTotalsTriggers()) {
+		t.Fatalf("rebuild must reinstall triggers in its transaction: %d err=%v", n, err)
+	}
+	// The rest of boot restores the columns added after the rebuilt shape.
+	if err := store.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Seed, then a charge lands on the rebuilt table: still counted.
+	h2, err := store.AdmitRoutedHold(ctx, routedAllowanceAdmission("acct", "r2", day, 50, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h2.HoldID, UseBound: true, SettleReason: "complete", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	requireAllowanceDayTotalsParity(t, store, [2]string{"acct", day})
+	if _, spent, _, _ := allowanceBalance(ctx, store.db, "acct", day); spent != 150 {
+		t.Fatalf("spent=%d want 150", spent)
+	}
+}
+
+// A row moved to another account or day leaves its old key and lands on
+// its new one (no production path does this today; this guards the
+// UPDATE trigger for future code).
+func TestAllowanceDayTotalsRowMovesAccountAndDay(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	d0, d1 := "2026-12-06", "2026-12-07"
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	for _, acct := range []string{"a", "b"} {
+		for _, d := range []string{d0, d1} {
+			seedAllowanceGrant(t, store, acct, d, 10_000)
+		}
+	}
+	if _, err := store.AdmitRoutedHold(ctx, routedAllowanceAdmission("a", "r1", d0, 100, now)); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range [][2]string{{"a", d1}, {"b", d0}, {"b", d1}} {
+		if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			_, _, _, err := allowanceBalanceTx(ctx, conn, k[0], k[1], now)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keys := [][2]string{{"a", d0}, {"a", d1}, {"b", d0}, {"b", d1}}
+	if _, err := store.db.ExecContext(ctx, `UPDATE routed_holds SET day = ? WHERE request_id = 'r1'`, d1); err != nil {
+		t.Fatal(err)
+	}
+	requireAllowanceDayTotalsParity(t, store, keys...)
+	if _, err := store.db.ExecContext(ctx, `UPDATE routed_holds SET account_id = 'b', day = ? WHERE request_id = 'r1'`, d0); err != nil {
+		t.Fatal(err)
+	}
+	requireAllowanceDayTotalsParity(t, store, keys...)
+	if _, _, held, _ := allowanceBalance(ctx, store.db, "b", d0); held != 100 {
+		t.Fatalf("b/%s held=%d want 100", d0, held)
+	}
+	if _, _, held, _ := allowanceBalance(ctx, store.db, "a", d0); held != 0 {
+		t.Fatalf("a/%s held=%d want 0", d0, held)
+	}
+}

@@ -41,7 +41,7 @@ func TestMoneyDBSizeAndAllowanceTotalsMetrics(t *testing.T) {
 	if got["coordinator_allowance_day_totals_hits_total"] != want {
 		t.Fatalf("hits = %v want %v", got["coordinator_allowance_day_totals_hits_total"], want)
 	}
-	if len(mfs) != 6 {
-		t.Fatalf("gathered %d metric families, want 6", len(mfs))
+	if len(mfs) != 7 {
+		t.Fatalf("gathered %d metric families, want 7", len(mfs))
 	}
 }

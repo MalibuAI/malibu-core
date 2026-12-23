@@ -132,10 +132,10 @@ ssh pearl 'set -a && . /etc/macprovider/coordinator.env && set +a \
 
 `GET /v1/provider/malibu-accrual` lives on buyer port **8443**. Without an exact-match nginx location, the public URL returns **404**.
 
-Install from repo template (or copy the `location = /v1/provider/malibu-accrual` block from `coordinator/dist/nginx-coordinator.malibu.tech.conf`):
+First install `coordinator/dist/nginx-snippets/stats-shared.conf` as `/etc/nginx/conf.d/stats-shared.conf`: it declares the `malibu_accrual_rate` zone that the location uses, and `nginx -t` fails without it. Then install the site from the repo template (or copy the `location = /v1/provider/malibu-accrual` block from `coordinator/dist/nginx-coordinator.malibu.tech.conf`):
 
 ```bash
-# On Pearl — merge block after /v1/provider/wallet, then:
+# On the station host — with stats-shared.conf in place, merge block after /v1/provider/wallet, then:
 nginx -t && systemctl reload nginx
 ```
 

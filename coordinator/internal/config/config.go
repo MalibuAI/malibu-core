@@ -1492,13 +1492,23 @@ type LimitsConfig struct {
 }
 
 type WSConfig struct {
-	WriteBufferSize        int   `yaml:"write_buffer_size"`
-	HandshakeTimeoutS      int   `yaml:"handshake_timeout_s"`
+	WriteBufferSize   int `yaml:"write_buffer_size"`
+	HandshakeTimeoutS int `yaml:"handshake_timeout_s"`
+	// HandshakeTotalTimeoutS bounds the total time the coordinator waits on
+	// the client during one provider handshake. Its own work does not count
+	// against it, and no message extends it, while HandshakeTimeoutS applies
+	// to each message; whichever ends first closes the connection. Must be
+	// > 0. Default 15:
+	// the longest exchange (v2 auth_request, challenge, proof) is two client
+	// messages prepared locally, so one may use its full 10 s and still leave
+	// 5 s for the other.
+	HandshakeTotalTimeoutS int   `yaml:"handshake_total_timeout_s"`
 	WriteTimeoutS          int   `yaml:"write_timeout_s"`
 	MaxFrameBytes          int64 `yaml:"max_frame_bytes"`
 	MaxUnauthenticatedConn int   `yaml:"max_unauthenticated_conn"`
 	// MaxUnauthenticatedConnPerIP caps concurrent unauthenticated WS
-	// handshakes from a single remote IP. Defense-in-depth against a single
+	// handshakes from a single source: an IPv4 address or an IPv6 /64
+	// prefix. Defense-in-depth against a single
 	// host starving all provider readmissions even if it slips past nginx's
 	// limit_conn (M1-4 / SECU-1). Default 4. Must be > 0.
 	MaxUnauthenticatedConnPerIP int `yaml:"max_unauthenticated_conn_per_ip"`
@@ -2565,6 +2575,7 @@ func Default() Config {
 		WS: WSConfig{
 			WriteBufferSize:             64,
 			HandshakeTimeoutS:           10,
+			HandshakeTotalTimeoutS:      15,
 			WriteTimeoutS:               10,
 			MaxFrameBytes:               4 << 20,
 			MaxUnauthenticatedConn:      64,
@@ -3499,6 +3510,13 @@ func validateOperatorSecretStrength(field, key string) error {
 	return nil
 }
 
+// GatewayServiceTokenMeetsStrength reports whether auth.gateway_service_token
+// passes the strength check that operator keys must pass. Config load does not
+// enforce it for this token; startup logs a warning.
+func (c Config) GatewayServiceTokenMeetsStrength() bool {
+	return validateOperatorSecretStrength("auth.gateway_service_token", c.Auth.GatewayServiceToken) == nil
+}
+
 func entropyBitsPerByte(s string) float64 {
 	data := []byte(s)
 	if len(data) == 0 {
@@ -3547,6 +3565,16 @@ func (c Config) ProviderWSHandshakeTimeout() time.Duration {
 	seconds := c.WS.HandshakeTimeoutS
 	if seconds <= 0 {
 		seconds = Default().WS.HandshakeTimeoutS
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// ProviderWSHandshakeTotalTimeout bounds the time spent waiting on the client
+// during one provider handshake.
+func (c Config) ProviderWSHandshakeTotalTimeout() time.Duration {
+	seconds := c.WS.HandshakeTotalTimeoutS
+	if seconds <= 0 {
+		seconds = Default().WS.HandshakeTotalTimeoutS
 	}
 	return time.Duration(seconds) * time.Second
 }
@@ -3752,6 +3780,9 @@ func (c Config) Validate() error {
 	}
 	if c.WS.HandshakeTimeoutS <= 0 || c.WS.WriteTimeoutS <= 0 || c.WS.MaxFrameBytes <= 0 || c.WS.MaxUnauthenticatedConn <= 0 {
 		return fmt.Errorf("ws handshake, write, frame, and unauthenticated connection limits must be > 0")
+	}
+	if c.WS.HandshakeTotalTimeoutS <= 0 {
+		return fmt.Errorf("ws.handshake_total_timeout_s must be > 0")
 	}
 	if c.WS.MaxUnauthenticatedConnPerIP <= 0 {
 		return fmt.Errorf("ws.max_unauthenticated_conn_per_ip must be > 0")

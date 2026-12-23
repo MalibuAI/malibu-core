@@ -48,3 +48,5 @@ rewards:
 coordinator_advertised_version:
   latest_binary_version: "1.8.66"
   required_binary_version: "1.8.33"
+ws:
+  handshake_total_timeout_s: 15

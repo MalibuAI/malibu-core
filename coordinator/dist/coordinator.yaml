@@ -151,6 +151,12 @@ provider_http:
 limits:
   max_chat_request_body_bytes: 1048576  # 1 MiB default; raise for buyers with large tools arrays
 
+ws:
+  # Total time the coordinator waits on the client during one provider
+  # handshake. No message extends it; ws.handshake_timeout_s (code default 10)
+  # applies to each message within it.
+  handshake_total_timeout_s: 15
+
 relay:
   # Maximum request bytes the coordinator will keep buffered for a provider
   # websocket relay before dropping the in-flight request.

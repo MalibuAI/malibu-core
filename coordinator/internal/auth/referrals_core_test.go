@@ -471,3 +471,35 @@ SELECT COUNT(1) FROM sqlite_master
 		t.Fatalf("reservation table count=%d, want 0", count)
 	}
 }
+
+func TestVerifyReferralCodeAcceptsEveryConfiguredKeyAndType(t *testing.T) {
+	policy := coreReferralPolicy()
+	policy.HMACKeys["k0"] = strings.Repeat("o", 32) // an earlier key, still configured
+	for _, typ := range []string{ReferralTypeSeed, ReferralTypeProvider} {
+		for _, keyID := range []string{"k1", "k0"} {
+			code, err := EncodeReferralCode(policy, typ, keyID, "issuer_1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tag := strings.LastIndex(code, "-") + 1
+			for _, form := range []string{code, " " + code + "\n", code[:tag] + strings.ToLower(code[tag:])} {
+				if err := VerifyReferralCode(policy, form); err != nil {
+					t.Errorf("VerifyReferralCode(%q) = %v", form, err)
+				}
+			}
+			otherCampaign, removedKey := policy, policy
+			otherCampaign.Campaign = "other_campaign"
+			removedKey.HMACKeys = map[string]string{"k2": strings.Repeat("s", 32)}
+			for name, p := range map[string]ReferralPolicy{"campaign": otherCampaign, "key": removedKey, "empty": {}} {
+				if err := VerifyReferralCode(p, code); !errors.Is(err, ErrReferralInvalid) {
+					t.Errorf("%s: err = %v, want invalid", name, err)
+				}
+			}
+			for _, bad := range []string{"", "x", strings.Replace(code, "MAL1", "MAL2", 1), strings.Replace(code, "issuer_1", "issuer_2", 1), code + "-A"} {
+				if err := VerifyReferralCode(policy, bad); !errors.Is(err, ErrReferralInvalid) {
+					t.Errorf("VerifyReferralCode(%q) = %v, want invalid", bad, err)
+				}
+			}
+		}
+	}
+}

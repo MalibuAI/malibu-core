@@ -40,7 +40,7 @@ type overflowHarness struct {
 	clockOffset *atomic.Int64
 }
 
-func newOverflowHarness(t *testing.T) overflowHarness {
+func newOverflowHarness(t *testing.T, extra ...providerws.Option) overflowHarness {
 	t.Helper()
 	store, err := auth.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
 	if err != nil {
@@ -54,7 +54,12 @@ func newOverflowHarness(t *testing.T) overflowHarness {
 	establishToken(t, store, "good-provider")
 	offset := &atomic.Int64{}
 	now := func() time.Time { return time.Now().UTC().Add(time.Duration(offset.Load())) }
-	h := newProviderHarnessWithServerOptions(t, store, []providerws.Option{providerws.WithNow(now)}, func(cfg *config.Config) {
+	h := newProviderHarnessWithServerOptions(t, store, append([]providerws.Option{
+		providerws.WithNow(now),
+		// These tests cover the overflow pool alone: the shared pool stays
+		// full however long the test takes.
+		providerws.WithHandshakeFirstMessageGraceForTest(time.Hour),
+	}, extra...), func(cfg *config.Config) {
 		cfg.WS.MaxUnauthenticatedConn = overflowGlobalSlots
 		cfg.WS.MaxUnauthenticatedConnPerIP = overflowPerIP
 		cfg.Auth.RequireProviderTokens = true

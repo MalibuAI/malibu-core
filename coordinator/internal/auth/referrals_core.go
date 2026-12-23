@@ -122,6 +122,27 @@ func referralMAC(policy ReferralPolicy, typ, keyID, issuerID string) ([]byte, er
 	return mac.Sum(nil)[:referralTagBytes], nil
 }
 
+// VerifyReferralCode reports whether code is a well-formed code tagged with one
+// of the policy's keys. It needs no store: whether the code's issuer exists
+// and still has capacity is decided when the code is redeemed. Any code it
+// refuses is also refused by validation and redemption.
+func VerifyReferralCode(policy ReferralPolicy, code string) error {
+	_, err := verifiedReferralCode(policy, code)
+	return err
+}
+
+func verifiedReferralCode(policy ReferralPolicy, code string) (parsedReferralCode, error) {
+	parsed, err := parseReferralCode(code)
+	if err != nil {
+		return parsedReferralCode{}, ErrReferralInvalid
+	}
+	want, err := referralMAC(policy, parsed.Type, parsed.KeyID, parsed.IssuerID)
+	if err != nil || !hmac.Equal(want, parsed.Tag) {
+		return parsedReferralCode{}, ErrReferralInvalid
+	}
+	return parsed, nil
+}
+
 func EncodeReferralCode(policy ReferralPolicy, typ, keyID, issuerID string) (string, error) {
 	if err := policy.Validate(); err != nil {
 		return "", err
@@ -149,13 +170,9 @@ type referralQueryRower interface {
 }
 
 func validateReferralTx(ctx context.Context, conn referralQueryRower, policy ReferralPolicy, code string, now time.Time) (ReferralValidation, error) {
-	parsed, err := parseReferralCode(code)
+	parsed, err := verifiedReferralCode(policy, code)
 	if err != nil {
-		return ReferralValidation{Reason: "invalid"}, ErrReferralInvalid
-	}
-	want, err := referralMAC(policy, parsed.Type, parsed.KeyID, parsed.IssuerID)
-	if err != nil || !hmac.Equal(want, parsed.Tag) {
-		return ReferralValidation{Reason: "invalid"}, ErrReferralInvalid
+		return ReferralValidation{Reason: "invalid"}, err
 	}
 	var issuer struct {
 		Type      string
@@ -269,18 +286,14 @@ SELECT issuer_id, code_digest FROM referral_redemptions
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	parsed, parseErr := parseReferralCode(code)
-	if parseErr != nil {
-		return false, ErrReferralInvalid
+	parsed, verifyErr := verifiedReferralCode(policy, code)
+	if verifyErr != nil {
+		return false, verifyErr
 	}
 	digest := sha256.Sum256([]byte(code))
 	presentedDigest := fmt.Sprintf("%x", digest[:])
 	if err == nil {
 		if existingIssuer == parsed.IssuerID && hmac.Equal([]byte(existingDigest), []byte(presentedDigest)) {
-			wantMAC, macErr := referralMAC(policy, parsed.Type, parsed.KeyID, parsed.IssuerID)
-			if macErr != nil || !hmac.Equal(wantMAC, parsed.Tag) {
-				return false, ErrReferralInvalid
-			}
 			return false, nil
 		}
 		return false, ErrReferralConflict

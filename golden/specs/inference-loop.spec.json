@@ -1,4 +1,5 @@
 {
+  "offline_admit_v2_note": "Routed traffic through a coordinator outage (SPEC-006 v0.9.184): with offline admit on, router_backend.go keeps routed dispatch for a routed model when /poolz has no recent answer because the coordinator looks down (no answer or 5xx; any 4xx or unreadable answer still fails closed), every first routed or EHBP admit carries a gateway hold id (router_backend.go, ehbp.go) and an ambiguous first admit not admitted offline journals a zero cancel of it (not after a failed dial) and is never admitted offline afterwards; routed_offline_admit.go and settlement_journal_recovery.go add the offline classes and replay pacing. Modeled: AmbiguousAdmitJournalZeroCancel / AmbiguousAdmitCancelSkipped, RetrySameRequestId, invariant NoOfflineAdmitAfterAmbiguousAdmit, two planted defects.",
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
   "spec_version": "1.6.31",
@@ -15,6 +16,7 @@
     "unlimited_slot_held": "gateway:unlimitedSlots place held by the request (bool, in memory)",
     "offline_record": "gateway:settlement journal EffectRoutedOfflineAdmit of the request (none | journaled = unsealed | sealed)",
     "late_admit": "gateway:replay of POST /internal/routed-billing/late-admit (pending | accepted = 200 | open_hold = 409 routed_request_open_hold naming another hold, sealed without a close | refused = a sealing refusal)",
+    "ambiguous_admit": "gateway:first routed admit failed ambiguously: none | cancel_journaled (zero EffectRoutedClose, admit_retry_ambiguous) | cancel_skipped (journal half full or write failed; a failed dial is not ambiguous)",
     "offline_close": "gateway:the offline hold's close (none | journaled = unsealed EffectRoutedClose | rejected = coordinator close answered 404 or another 4xx other than 409, kept for retry; 409 = already closed, sealed as sent | sent = coordinator close answered | dropped = sealed without a close)"
   },
   "variables": {
@@ -73,6 +75,11 @@
       "rejected",
       "sent",
       "dropped"
+    ],
+    "ambiguous_admit": [
+      "none",
+      "cancel_journaled",
+      "cancel_skipped"
     ]
   },
   "initial": {
@@ -86,7 +93,8 @@
     "unlimited_slot_held": false,
     "offline_record": "none",
     "late_admit": "pending",
-    "offline_close": "none"
+    "offline_close": "none",
+    "ambiguous_admit": "none"
   },
   "actions": [
     {
@@ -208,12 +216,15 @@
     },
     {
       "name": "RoutedOfflineAdmitJournal",
-      "guard": "quota_mode == 'prepaid_allowance' and not slot_held and not unlimited_slot_held and stream_state == 'open' and settlement_state == 'open' and served_path == 'none' and offline_record == 'none'",
+      "guard": "quota_mode == 'prepaid_allowance' and not slot_held and not unlimited_slot_held and stream_state == 'open' and settlement_state == 'open' and served_path == 'none' and offline_record == 'none' and ambiguous_admit == 'none'",
       "updates": {
         "offline_record": "'journaled'",
         "settlement_state": "'held'"
       }
     },
+    {"name": "AmbiguousAdmitJournalZeroCancel", "guard": "quota_mode == 'prepaid_allowance' and not slot_held and not unlimited_slot_held and stream_state == 'open' and settlement_state == 'open' and served_path == 'none' and offline_record == 'none' and ambiguous_admit == 'none'", "updates": {"ambiguous_admit": "'cancel_journaled'", "stream_state": "'done'", "settlement_state": "'refunded'", "terminal_writes": "terminal_writes + 1"}},
+    {"name": "RetrySameRequestId", "guard": "ambiguous_admit != 'none' and stream_state == 'done' and settlement_state == 'refunded' and offline_record == 'none' and not slot_held and not unlimited_slot_held", "updates": {"stream_state": "'open'", "settlement_state": "'open'", "served_path": "'none'", "terminal_writes": "0"}},
+    {"name": "AmbiguousAdmitCancelSkipped", "guard": "quota_mode == 'prepaid_allowance' and not slot_held and not unlimited_slot_held and stream_state == 'open' and settlement_state == 'open' and served_path == 'none' and offline_record == 'none' and ambiguous_admit == 'none'", "updates": {"ambiguous_admit": "'cancel_skipped'", "stream_state": "'done'", "settlement_state": "'refunded'", "terminal_writes": "terminal_writes + 1"}},
     {
       "name": "RoutedOfflineDispatchJournalClose",
       "guard": "offline_record == 'journaled' and offline_close == 'none' and stream_state == 'open' and settlement_state == 'held' and not slot_held and not unlimited_slot_held",
@@ -311,7 +322,8 @@
       "name": "OfflineSealedOnlyWithClose",
       "expr": "offline_record != 'sealed' or offline_close in ['sent', 'dropped']",
       "description": "The offline admit record seals only together with its close (sent, or sealed without a charge)."
-    }
+    },
+    {"name": "NoOfflineAdmitAfterAmbiguousAdmit", "expr": "ambiguous_admit == 'none' or offline_record == 'none'", "description": "After an ambiguous first admit the request id is never admitted offline, cancel journaled or not."}
   ],
   "terminal_states": [
     "stream_state == 'done' and settlement_state in ['settled', 'refunded'] and not slot_held and offline_record != 'journaled'"

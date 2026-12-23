@@ -685,7 +685,14 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 	// numbered "-rN" suffix, which scans right after the name it collided
 	// with (segLess); only if every suffix is taken is the existing file
 	// reopened.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, fileMode)
+	// A name Prune is unlinking is never used, even if it is still on disk:
+	// a record appended to it would be unlinked with it.
+	unlinking := func(n string) bool { return j.ix != nil && j.ix.unlinking[n] }
+	var f *os.File
+	var err error = os.ErrExist
+	if !unlinking(name) {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, fileMode)
+	}
 	for i := 1; err != nil && os.IsExist(err) && i <= segmentNameRetries; i++ {
 		tag := ""
 		base := strings.TrimSuffix(name, segmentSuffix)
@@ -694,6 +701,9 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 			base = strings.TrimSuffix(base, AdopterSegmentTag)
 		}
 		alt := fmt.Sprintf("%s-r%d%s%s", base, i, tag, segmentSuffix)
+		if unlinking(alt) {
+			continue
+		}
 		f, err = os.OpenFile(filepath.Join(j.dir, alt), os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, fileMode)
 		if err == nil {
 			name, path = alt, filepath.Join(j.dir, alt)
@@ -701,7 +711,7 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 	}
 	reopened := false
 	if err != nil {
-		if !os.IsExist(err) {
+		if !os.IsExist(err) || unlinking(name) {
 			return fmt.Errorf("settlement journal: create segment %s: %w", path, err)
 		}
 		f, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fileMode)

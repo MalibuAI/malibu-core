@@ -43,7 +43,7 @@ const (
 	// is what blocks its request id from offline admit after a restart, and
 	// must outlive the longest id-less dedupe window (3600 s) by the same
 	// margin as the in-memory block (routedOfflineAmbiguousTTL).
-	settlementJournalPruneMargin = routedOfflineAmbiguousTTL - time.Hour
+	settlementJournalPruneMargin = max(routedOfflineAmbiguousTTL-time.Hour, 0)
 )
 
 // SettlementJournalRecoverySummary reports one recovery pass.

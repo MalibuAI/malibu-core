@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -660,6 +661,25 @@ func TestJournalIndex_ShortWriteSameMillisecondKeepsNextRecord(t *testing.T) {
 			if got.TornTails != wantTorn {
 				t.Fatalf("torn=%d want %d", got.TornTails, wantTorn)
 			}
+			// A cut-off write leaves index and disk equal (no rebuild); a
+			// torn line that could not be cut off marks the index dirty, so
+			// exactly one rebuild reads it from disk.
+			wantRebuilds := int64(1)
+			if truncate {
+				wantRebuilds = 0
+			}
+			if n := j.MetricsSnapshot().IndexRebuilds; n != wantRebuilds {
+				t.Fatalf("rebuilds=%d want %d", n, wantRebuilds)
+			}
+			j.mu.Lock()
+			for _, seg := range j.ix.segs {
+				info, err := os.Stat(filepath.Join(j.dir, seg.name))
+				if err != nil || info.Size() != seg.size {
+					j.mu.Unlock()
+					t.Fatalf("segment %s: index size %d, disk %v (%v)", seg.name, seg.size, info, err)
+				}
+			}
+			j.mu.Unlock()
 		})
 	}
 }
@@ -695,5 +715,34 @@ func TestJournalIndex_RenamedSegmentsSortAfterOriginal(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("order %v\nwant  %v", got, want)
+	}
+}
+
+// A segment name Prune is unlinking is never created or reopened: the next
+// segment takes a numbered name instead, so no record is unlinked with it.
+func TestJournalIndex_NewSegmentNeverReusesUnlinkingName(t *testing.T) {
+	c := &msClock{ms: 5000}
+	j := testJournal(t, func(o *Options) { o.Fsync = false; o.Now = c.now })
+	if err := j.WriteEffect(effect("first")); err != nil {
+		t.Fatal(err)
+	}
+	j.mu.Lock()
+	taken := j.segmentName
+	j.ix.unlinking[taken] = true
+	j.forceRotate = true
+	j.mu.Unlock()
+	if err := j.WriteEffect(effect("second")); err != nil {
+		t.Fatal(err)
+	}
+	j.mu.Lock()
+	got := j.segmentName
+	delete(j.ix.unlinking, taken)
+	j.mu.Unlock()
+	if got == taken || !strings.Contains(got, "-r1") {
+		t.Fatalf("new segment %q reused or did not rename the unlinking name %q", got, taken)
+	}
+	res := assertParity(t, j, "after rotating past an unlinking name")
+	if len(res.Unsealed) != 2 {
+		t.Fatalf("unsealed=%d want 2", len(res.Unsealed))
 	}
 }

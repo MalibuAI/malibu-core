@@ -108,6 +108,7 @@ type routedModelAdaptiveState struct {
 func isRoutedFailoverStatus(statusCode int, multiUpstream bool) bool {
 	return statusCode >= 500 ||
 		statusCode == http.StatusTooManyRequests ||
+		statusCode == http.StatusRequestTimeout ||
 		statusCode == http.StatusUnauthorized ||
 		statusCode == http.StatusPaymentRequired ||
 		statusCode == http.StatusForbidden ||
@@ -1536,16 +1537,21 @@ func (s *Server) tryHedgedStreamPair(
 		if target.headerTimeout > 0 {
 			client = s.routerBackend.clientForAttempt(target.headerTimeout, true)
 		}
-		var wrote atomic.Bool
-		req, err := newRoutedChatRequest(ctx, target, bodyBytes, true, &wrote)
+		var sent routedSendState
+		req, err := newRoutedChatRequest(ctx, target, bodyBytes, true, &sent)
 		if err != nil {
 			out.reqErr = err
 			return out
 		}
+		s.routerBackend.gzipRelayRequest(req, target, bodyBytes)
 		resp, doErr := client.Do(req)
-		out.wroteRequest = wrote.Load()
+		out.wroteRequest = sent.wrote.Load()
 		out.elapsed = time.Since(start)
 		if doErr != nil {
+			if ctx.Err() == nil && sent.interrupted() {
+				out.httpStatus = http.StatusRequestTimeout
+				return out
+			}
 			out.reqErr = doErr
 			return out
 		}

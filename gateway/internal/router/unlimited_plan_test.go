@@ -564,6 +564,7 @@ func TestUnlimitedCompositeCacheAndExemptions(t *testing.T) {
 		c.Quotas.FreeAccountConcurrency = 1
 		c.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{
 			unlimitedTestModel: {MaxInFlight: 1},
+			paygTestModel:      {MaxInFlight: 3, LongPromptTokens: 100, LongPromptMaxInFlight: 1},
 		}
 		c.RouterBackend = config.RouterBackendConfig{
 			Enabled: true, BaseURL: "http://unused.invalid", APIKey: "sk-up",
@@ -601,6 +602,17 @@ func TestUnlimitedCompositeCacheAndExemptions(t *testing.T) {
 		t.Fatalf("entitled account must bypass shared slot queue: %v", err)
 	}
 	relEntitled()
+
+	// An entitled wallet session queues for a shared place, but not as a long prompt.
+	srv.noteUnlimitedAdmit(acct, paygTestModel, true)
+	srv.modelSlotWait = 20 * time.Millisecond
+	for _, account := range []string{"acct_other_holder", acct} {
+		rel, err := srv.acquireModelSlotForWithPolicy(context.Background(), paygTestModel, account, 8, 100, false, account == acct, srv.policy())
+		if err != nil {
+			t.Fatalf("%s long prompt: %v", account, err)
+		}
+		defer rel()
+	}
 }
 
 func TestUnlimitedEHBPFailsClosed(t *testing.T) {

@@ -187,7 +187,7 @@ func operatorBearerAuthorized(headers http.Header, expected string) bool {
 // status, health, readiness and metrics routes, and the email unsubscribe
 // link (malibu-core#208).
 func operationalPath(path string) bool {
-	return strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/readyz" || path == "/metrics" || path == notifications.UnsubscribePath
+	return strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/readyz" || path == FrontDoorPath || path == "/metrics" || path == notifications.UnsubscribePath
 }
 
 func (s *Server) publicPaused(path string) bool {

@@ -1492,13 +1492,23 @@ type LimitsConfig struct {
 }
 
 type WSConfig struct {
-	WriteBufferSize        int   `yaml:"write_buffer_size"`
-	HandshakeTimeoutS      int   `yaml:"handshake_timeout_s"`
+	WriteBufferSize   int `yaml:"write_buffer_size"`
+	HandshakeTimeoutS int `yaml:"handshake_timeout_s"`
+	// HandshakeTotalTimeoutS bounds the total time the coordinator waits on
+	// the client during one provider handshake. Its own work does not count
+	// against it, and no message extends it, while HandshakeTimeoutS applies
+	// to each message; whichever ends first closes the connection. Must be
+	// > 0. Default 15:
+	// the longest exchange (v2 auth_request, challenge, proof) is two client
+	// messages prepared locally, so one may use its full 10 s and still leave
+	// 5 s for the other.
+	HandshakeTotalTimeoutS int   `yaml:"handshake_total_timeout_s"`
 	WriteTimeoutS          int   `yaml:"write_timeout_s"`
 	MaxFrameBytes          int64 `yaml:"max_frame_bytes"`
 	MaxUnauthenticatedConn int   `yaml:"max_unauthenticated_conn"`
 	// MaxUnauthenticatedConnPerIP caps concurrent unauthenticated WS
-	// handshakes from a single remote IP. Defense-in-depth against a single
+	// handshakes from a single source: an IPv4 address or an IPv6 /64
+	// prefix. Defense-in-depth against a single
 	// host starving all provider readmissions even if it slips past nginx's
 	// limit_conn (M1-4 / SECU-1). Default 4. Must be > 0.
 	MaxUnauthenticatedConnPerIP int `yaml:"max_unauthenticated_conn_per_ip"`
@@ -1604,13 +1614,20 @@ type PrivacyDirectoryConfig struct {
 }
 
 type AdmissionConfig struct {
-	PinnedOnly                      bool    `yaml:"pinned_only"`
-	ProvisionalAdmissionRatePerHour int     `yaml:"provisional_admission_rate_per_hour"`
-	ProvisionalPoolMax              int     `yaml:"provisional_pool_max"`
-	ProvisionalQuotaPerHour         int     `yaml:"provisional_quota_per_hour"`
-	TrustedQuotaPerHour             int     `yaml:"trusted_quota_per_hour"`
-	ProvisionalTierWeight           float64 `yaml:"provisional_tier_weight"`
-	ProvisionalRetentionDays        int     `yaml:"provisional_retention_days"`
+	PinnedOnly                      bool `yaml:"pinned_only"`
+	ProvisionalAdmissionRatePerHour int  `yaml:"provisional_admission_rate_per_hour"`
+	// ProvisionalAdmissionRatePerSourcePerHour bounds how many new
+	// provisional provider IDs one source may have admitted in any rolling
+	// 60 minutes. The source is keyed on the full IPv4 address (an
+	// IPv4-mapped IPv6 address counts as its IPv4 address) or on the IPv6
+	// /64 prefix. An empty or unparsable source shares one key. A loopback
+	// source is exempt. 0 disables the per-source budget.
+	ProvisionalAdmissionRatePerSourcePerHour int     `yaml:"provisional_admission_rate_per_source_per_hour"`
+	ProvisionalPoolMax                       int     `yaml:"provisional_pool_max"`
+	ProvisionalQuotaPerHour                  int     `yaml:"provisional_quota_per_hour"`
+	TrustedQuotaPerHour                      int     `yaml:"trusted_quota_per_hour"`
+	ProvisionalTierWeight                    float64 `yaml:"provisional_tier_weight"`
+	ProvisionalRetentionDays                 int     `yaml:"provisional_retention_days"`
 }
 
 // TEEAdmissionConfig gates attested confidential-compute provider admission
@@ -1853,7 +1870,17 @@ type AuthConfig struct {
 	// provisional provider to reach the self-serve mint/TOFU path. Existing
 	// used-token identities still reject tokenless reconnects; enable only
 	// for public onboarding.
-	AllowTokenlessProvisionalBootstrap    bool              `yaml:"allow_tokenless_provisional_bootstrap"`
+	AllowTokenlessProvisionalBootstrap bool `yaml:"allow_tokenless_provisional_bootstrap"`
+	// RequireCredentialForAdmission applies only when RequireProviderTokens
+	// is true; it has no effect otherwise (SPEC-003 FR-C9.8). A provider
+	// WebSocket session is then admitted only with a validated provider
+	// token, or through the first-message mint when the message carries a
+	// referral code that the mint validates and redeems. The v2
+	// credential-bootstrap exchange is served as before and never admits a
+	// session. A tokenless first message without a referral code, and a
+	// tokenless sandboxed session, are closed with "provider_token_required"
+	// before any admission state is written.
+	RequireCredentialForAdmission         bool              `yaml:"require_credential_for_admission"`
 	CredentialBootstrapMintsPerIPHour     int               `yaml:"credential_bootstrap_mints_per_ip_hour"`
 	CredentialBootstrapMintsPerIDHour     int               `yaml:"credential_bootstrap_mints_per_id_hour"`
 	CredentialBootstrapMintsGlobalHour    int               `yaml:"credential_bootstrap_mints_global_hour"`
@@ -2548,6 +2575,7 @@ func Default() Config {
 		WS: WSConfig{
 			WriteBufferSize:             64,
 			HandshakeTimeoutS:           10,
+			HandshakeTotalTimeoutS:      15,
 			WriteTimeoutS:               10,
 			MaxFrameBytes:               4 << 20,
 			MaxUnauthenticatedConn:      64,
@@ -2577,13 +2605,14 @@ func Default() Config {
 			QuarantineSeconds:               86400,
 		},
 		Admission: AdmissionConfig{
-			PinnedOnly:                      false,
-			ProvisionalAdmissionRatePerHour: 10,
-			ProvisionalPoolMax:              100,
-			ProvisionalQuotaPerHour:         100,
-			TrustedQuotaPerHour:             0,
-			ProvisionalTierWeight:           0.3,
-			ProvisionalRetentionDays:        30,
+			PinnedOnly:                               false,
+			ProvisionalAdmissionRatePerHour:          10,
+			ProvisionalAdmissionRatePerSourcePerHour: 8,
+			ProvisionalPoolMax:                       100,
+			ProvisionalQuotaPerHour:                  100,
+			TrustedQuotaPerHour:                      0,
+			ProvisionalTierWeight:                    0.3,
+			ProvisionalRetentionDays:                 30,
 		},
 		ProofOfWeights: ProofOfWeightsConfig{
 			RequireAutotuneHelloGate: false,
@@ -2783,6 +2812,7 @@ func Default() Config {
 		},
 		Auth: AuthConfig{
 			RequireProviderTokens:                 true,
+			RequireCredentialForAdmission:         true,
 			CredentialBootstrapMintsPerIPHour:     8,
 			CredentialBootstrapMintsPerIDHour:     3,
 			CredentialBootstrapMintsGlobalHour:    128,
@@ -3480,6 +3510,13 @@ func validateOperatorSecretStrength(field, key string) error {
 	return nil
 }
 
+// GatewayServiceTokenMeetsStrength reports whether auth.gateway_service_token
+// passes the strength check that operator keys must pass. Config load does not
+// enforce it for this token; startup logs a warning.
+func (c Config) GatewayServiceTokenMeetsStrength() bool {
+	return validateOperatorSecretStrength("auth.gateway_service_token", c.Auth.GatewayServiceToken) == nil
+}
+
 func entropyBitsPerByte(s string) float64 {
 	data := []byte(s)
 	if len(data) == 0 {
@@ -3528,6 +3565,16 @@ func (c Config) ProviderWSHandshakeTimeout() time.Duration {
 	seconds := c.WS.HandshakeTimeoutS
 	if seconds <= 0 {
 		seconds = Default().WS.HandshakeTimeoutS
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// ProviderWSHandshakeTotalTimeout bounds the time spent waiting on the client
+// during one provider handshake.
+func (c Config) ProviderWSHandshakeTotalTimeout() time.Duration {
+	seconds := c.WS.HandshakeTotalTimeoutS
+	if seconds <= 0 {
+		seconds = Default().WS.HandshakeTotalTimeoutS
 	}
 	return time.Duration(seconds) * time.Second
 }
@@ -3733,6 +3780,9 @@ func (c Config) Validate() error {
 	}
 	if c.WS.HandshakeTimeoutS <= 0 || c.WS.WriteTimeoutS <= 0 || c.WS.MaxFrameBytes <= 0 || c.WS.MaxUnauthenticatedConn <= 0 {
 		return fmt.Errorf("ws handshake, write, frame, and unauthenticated connection limits must be > 0")
+	}
+	if c.WS.HandshakeTotalTimeoutS <= 0 {
+		return fmt.Errorf("ws.handshake_total_timeout_s must be > 0")
 	}
 	if c.WS.MaxUnauthenticatedConnPerIP <= 0 {
 		return fmt.Errorf("ws.max_unauthenticated_conn_per_ip must be > 0")
@@ -3971,6 +4021,9 @@ func (c Config) Validate() error {
 	}
 	if c.Admission.ProvisionalAdmissionRatePerHour <= 0 {
 		return fmt.Errorf("admission.provisional_admission_rate_per_hour must be > 0")
+	}
+	if c.Admission.ProvisionalAdmissionRatePerSourcePerHour < 0 {
+		return fmt.Errorf("admission.provisional_admission_rate_per_source_per_hour must be >= 0")
 	}
 	if c.Admission.ProvisionalPoolMax <= 0 {
 		return fmt.Errorf("admission.provisional_pool_max must be > 0")

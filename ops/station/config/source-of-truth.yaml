@@ -32,8 +32,10 @@ tracked_base_owned_prefixes:
   - provider_http
   - limits
   - relay
+  - ws.handshake_total_timeout_s
   - auth.require_provider_tokens
   - auth.allow_tokenless_provisional_bootstrap
+  - auth.require_credential_for_admission
   - referrals
   - explorer
   - stats
@@ -61,6 +63,13 @@ pearl_overlay_owned_prefixes: []
 # pins 32. SIGHUP does not reload this cap.
 
 known_config_drift:
+  - path: admission.provisional_admission_rate_per_source_per_hour
+    drift_kind: tracked_only
+    tracked: 8
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: Live base config omits this newly explicit YAML field; the coordinator code default supplies the same per-source budget for new provisional provider IDs.
   - path: auth.credential_bootstrap_identity_retention_s
     drift_kind: tracked_only
     tracked: 604800
@@ -110,6 +119,13 @@ known_config_drift:
     category: Evidence
     classification: intentional Pearl production posture
     rationale: Live Pearl base config omits this newly explicit YAML field; the coordinator code default supplies the same unconfirmed bootstrap identity bound.
+  - path: auth.require_credential_for_admission
+    drift_kind: tracked_only
+    tracked: true
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: Live base config omits this newly explicit YAML field; the coordinator code default supplies the same provider admission credential rule.
   - path: autotune.public_keys.streamvc-autotune-static-v5
     drift_kind: tracked_only
     tracked: "vpTgWfvvrnbc1QhdTAxULFisoDU7jQ4mB1yZIHIGjBA="
@@ -252,6 +268,13 @@ known_config_drift:
     category: Evidence
     classification: secrets/env-owned setting
     rationale: The checked-in base never carries the X API bearer credential; Pearl secrets are env-owned and may be referenced by the overlay.
+  - path: ws.handshake_total_timeout_s
+    drift_kind: tracked_only
+    tracked: 15
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: Live base config omits this newly explicit YAML field; the coordinator code default supplies the same overall provider handshake bound.
 
 pearl_overlay_classifications:
   - path: coordinator.compatibility_set.target_id

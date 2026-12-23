@@ -32,6 +32,9 @@ import (
 //   - standby: never opens the store, never runs a background loop and never
 //     listens for buyers. It keeps a verified copy of each database in step
 //     with the primary, one pass every interval. Promotion is a later phase.
+//   - auto: the files next to the databases decide between the two at every
+//     start (detectDiskRole), and a promotion turns the running standby into
+//     the primary without a new deploy. See auto_role.go.
 const (
 	envReplicationRole = "MACPROVIDER_GATEWAY_REPLICATION_ROLE"
 	envPeerListen      = "MACPROVIDER_GATEWAY_PEER_LISTEN"
@@ -51,6 +54,7 @@ const (
 	roleOff     = ""
 	rolePrimary = "primary"
 	roleStandby = "standby"
+	roleAuto    = "auto"
 
 	maxSeedFileBytes = 256
 
@@ -76,7 +80,10 @@ const (
 )
 
 type replicationOptions struct {
-	Role          string
+	Role string
+	// Auto: Role was configured as auto. main replaces Role with what the
+	// databases on disk say.
+	Auto          bool
 	PeerListen    string
 	PeerURL       string
 	StandbyListen string
@@ -153,8 +160,10 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		}
 		return o, nil
 	case rolePrimary, roleStandby:
+	case roleAuto:
+		o.Auto = true
 	default:
-		return replicationOptions{}, fmt.Errorf("%s %q: must be primary or standby", envReplicationRole, o.Role)
+		return replicationOptions{}, fmt.Errorf("%s %q: must be primary, standby or auto", envReplicationRole, o.Role)
 	}
 	seedHex := get(envPeerKeySeed)
 	seedFile := get(envPeerKeySeedFile)
@@ -213,6 +222,8 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		if get(envStandbyListen) != "" {
 			return replicationOptions{}, fmt.Errorf("%s is for a standby only", envStandbyListen)
 		}
+	}
+	if o.Role != roleStandby {
 		o.PeerListen = get(envPeerListen)
 		host, port, err := net.SplitHostPort(o.PeerListen)
 		if err != nil || net.ParseIP(host) == nil {
@@ -221,9 +232,13 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 			return replicationOptions{}, fmt.Errorf("%s %q: port must be 1-65535", envPeerListen, o.PeerListen)
 		}
-		return o, nil
-	}
-	if get(envPeerListen) != "" {
+		if o.Role == rolePrimary {
+			return o, nil
+		}
+		if get(envStandbyListen) == "" {
+			return replicationOptions{}, fmt.Errorf("%s is required with %s=auto", envStandbyListen, envReplicationRole)
+		}
+	} else if get(envPeerListen) != "" {
 		return replicationOptions{}, fmt.Errorf("%s is for a primary only", envPeerListen)
 	}
 	if sl := get(envStandbyListen); sl != "" {
@@ -466,6 +481,17 @@ func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs ma
 	return runStandbyWithControlKeys(ctx, o, dbs, standbyControlKeys{Legacy: operatorKey})
 }
 
+// copyStarted reports whether anything of a copy, or of another database, is
+// at path.
+func copyStarted(path string) bool {
+	for _, suffix := range []string{"", replica.MarkerSuffix, replica.UnverifiedSuffix, replica.IdentitySuffix} {
+		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
 // runStandbyWithControlKeys is runStandbyWithOperatorKey with one key per
 // scope: promote takes the replication key, status also the read-only and
 // operator keys.
@@ -478,6 +504,25 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 	wantDBs := sortedMapKeys(dbs)
 	status := newStandbyStatus(wantDBs, o.CaddyDataDir != "", version)
 	ctrl := newStandbyControllerWithKeys(o, dbs, keys, status)
+	client := id.Client(replicaPassTimeout)
+	followers := make([]*replica.Follower, 0, len(dbs))
+	for _, name := range wantDBs {
+		f := &replica.Follower{Path: dbs[name], Name: name, BaseURL: o.PeerURL, Client: client}
+		followers = append(followers, f)
+		ctrl.followers[name] = f
+	}
+	if o.Auto {
+		if err := ctrl.resumePartialPromote(); err != nil {
+			slog.Error("replication standby: read databases", "error", err)
+			return 1
+		}
+		peerSrv, err := startStandbyPeerServer(o, dbs, func() bool { return ctrl.pauseReq.Load() || ctrl.halted.Load() })
+		if err != nil {
+			slog.Error("replication standby: peer listener", "error", err)
+			return 1
+		}
+		defer peerSrv()
+	}
 	if o.StandbyListen != "" {
 		ln, err := net.Listen("tcp", o.StandbyListen)
 		if err != nil {
@@ -506,32 +551,42 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 		}()
 		slog.Info("replication standby: status listener up", "address", o.StandbyListen, "control_enabled", keys.any())
 	}
-	client := id.Client(replicaPassTimeout)
-	followers := make([]*replica.Follower, 0, len(dbs))
-	for _, name := range wantDBs {
-		followers = append(followers, &replica.Follower{Path: dbs[name], Name: name, BaseURL: o.PeerURL, Client: client})
-	}
 	slog.Info("replication standby: following", "peer", o.PeerURL, "peer_key", id.Fingerprint(), "interval", o.Interval.String(), "databases", wantDBs, "certs_enabled", o.CaddyDataDir != "")
 	lastVerified := make(map[string]time.Time, len(followers))
 	stopped := make(map[string]bool, len(followers))
-	for {
-		if ctrl.halted.Load() {
+	// waitHalted ends a halted standby: at once when it was promoted and may
+	// take over as the primary, otherwise at shutdown (a partial promotion
+	// waits for the operator's retry).
+	waitHalted := func() int {
+		if !o.Auto {
 			<-ctx.Done()
 			return 0
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-ctrl.promotedCh:
+			return exitStandbyPromoted
+		}
+	}
+	for {
+		if ctrl.halted.Load() {
+			return waitHalted()
 		}
 		if err := ctrl.acquirePass(ctx); err != nil {
 			return 0
 		}
 		if ctrl.halted.Load() {
 			ctrl.releasePass()
-			<-ctx.Done()
-			return 0
+			return waitHalted()
 		}
 		if ctrl.pauseReq.Load() {
 			ctrl.releasePass()
 			select {
 			case <-ctx.Done():
 				return 0
+			case <-ctrl.haltedCh:
+				continue
 			case <-ctrl.unpauseCh:
 				continue
 			}
@@ -600,6 +655,12 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 				break
 			}
 			passStart := time.Now()
+			if o.Auto && (mErr != nil || !slices.Contains(manifest.Databases, f.Name)) && !copyStarted(f.Path) {
+				// Nothing to copy from. An empty volume stays empty, so that
+				// it can still be seeded with db-import.
+				status.recordDBPass(f.Name, false, 0, false, "no_source")
+				continue
+			}
 			passCtx, cancel := context.WithTimeout(passRootCtx, replicaPassTimeout)
 			st, err := f.SyncOnce(passCtx)
 			cancel()
@@ -708,6 +769,8 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 		case <-ctx.Done():
 			timer.Stop()
 			return 0
+		case <-ctrl.haltedCh:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}

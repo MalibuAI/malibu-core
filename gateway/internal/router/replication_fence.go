@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -34,7 +35,34 @@ type ReplicationFenceHooks struct {
 	Generations     func() map[string]string
 	DemoteReset     func(ctx context.Context) ([]string, error)
 	TriggerShutdown func()
+
+	// The hooks below are set for an automatic role only.
+
+	// PersistFence records the fence on disk before it counts as drained, and
+	// removes the record before an unfence, so a restart in between does not
+	// serve databases that a peer may have taken over.
+	PersistFence func(fenced bool) error
+	// CheckFence refuses a fence unless the peer is a standby: any other peer
+	// could not take over, or could not let this gateway step back
+	// afterwards. A peer that does not answer is ErrPeerUnclear: it refuses a
+	// preparation, and is a warning on a fence, because a gateway with the
+	// plain standby role has no peer listener.
+	CheckFence func(ctx context.Context) error
+	// CheckUnfence refuses an unfence once a peer has taken over. A peer that
+	// does not say that it is a standby is ErrPeerUnclear: it may be about to
+	// serve.
+	CheckUnfence func(ctx context.Context) error
+	// CheckDemote refuses a demote-reset unless a peer serves a newer
+	// generation of the same databases.
+	CheckDemote func(ctx context.Context) error
+	// ManagedFrontDoor: the public listener in front follows FrontDoorPath.
+	// demote-reset closes it before it closes the databases.
+	ManagedFrontDoor bool
 }
+
+// ErrPeerUnclear: the peer does not say that it is a standby, nor that it
+// serves. An operator who knows better may go on with force.
+var ErrPeerUnclear = errors.New("the peer does not answer as a standby")
 
 type replicationFenceState struct {
 	mu                 sync.Mutex
@@ -49,6 +77,8 @@ type replicationFenceState struct {
 	bgInFlight         atomic.Int64
 	epoch              uint64
 	drainCancel        context.CancelFunc
+	doorClosedSeen     chan struct{}
+	doorClosedOnce     sync.Once
 	hooks              ReplicationFenceHooks
 }
 
@@ -57,6 +87,7 @@ type replicationFenceState struct {
 func WithReplicationFence(hooks ReplicationFenceHooks) Option {
 	return func(s *Server) {
 		s.replicationFence.hooks = hooks
+		s.replicationFence.doorClosedSeen = make(chan struct{})
 	}
 }
 
@@ -95,6 +126,10 @@ func (s *Server) SetReplicationFenced(fenced bool) {
 	}
 	s.replicationFence.mu.Lock()
 	defer s.replicationFence.mu.Unlock()
+	s.setReplicationFencedLocked(fenced)
+}
+
+func (s *Server) setReplicationFencedLocked(fenced bool) {
 	if s.replicationFence.demoting || s.replicationFence.demoted {
 		return
 	}
@@ -108,6 +143,23 @@ func (s *Server) SetReplicationFenced(fenced bool) {
 	if s.replicationFence.hooks.SetFenced != nil {
 		s.replicationFence.hooks.SetFenced(fenced)
 	}
+}
+
+// clearReplicationFence removes the recorded fence, then lifts it. Under one
+// lock, so a fence that completes at the same time cannot lose its record.
+func (s *Server) clearReplicationFence() error {
+	s.replicationFence.mu.Lock()
+	if persist := s.replicationFence.hooks.PersistFence; persist != nil && !s.replicationFence.demoting && !s.replicationFence.demoted {
+		// Not a handoff candidate from here on, whatever happens next.
+		s.replicationFence.drained.Store(false)
+		if err := persist(false); err != nil {
+			s.replicationFence.mu.Unlock()
+			return err
+		}
+	}
+	s.setReplicationFencedLocked(false)
+	s.replicationFence.mu.Unlock()
+	return nil
 }
 
 // InFlightBuyerRequests returns the count of active non-exempt HTTP requests
@@ -180,7 +232,7 @@ func (s *Server) JournalStatus() (unsealed, quarantined, malformed, tornTails in
 // database after fence reports drained.
 func fenceExemptRequest(r *http.Request) bool {
 	path := r.URL.Path
-	if path == "/healthz" || path == "/readyz" || path == "/metrics" || path == "/v1/status" {
+	if path == "/healthz" || path == "/readyz" || path == "/metrics" || path == "/v1/status" || path == FrontDoorPath {
 		return true
 	}
 	if strings.HasPrefix(path, "/admin/replication/") {
@@ -307,6 +359,9 @@ func (s *Server) handleAdminReplicationStatus(w http.ResponseWriter, r *http.Req
 		"journal_torn_tails":           tornTails,
 		"sources":                      s.replicationGenerations(),
 	}
+	if s.replicationFence.hooks.ManagedFrontDoor {
+		resp["automatic_role"] = true
+	}
 	if journalErr != "" {
 		resp["journal_error"] = journalErr
 	}
@@ -327,11 +382,15 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	timeout := defaultFenceDrainTimeout
-	skipFullHash := false
+	skipFullHash, prepareOnly := false, false
 	if r.Body != nil {
 		var req struct {
 			DrainTimeoutSeconds *int `json:"drain_timeout_seconds"`
 			SkipFullHash        bool `json:"skip_full_hash"`
+			// PrepareOnly runs the preparation and does not fence. Once the
+			// standby has made a pass after it, the fenced final pass copies
+			// only what changed since.
+			PrepareOnly bool `json:"prepare_only"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		dec.DisallowUnknownFields()
@@ -354,7 +413,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 			}
 			timeout = time.Duration(v) * time.Second
 		}
-		skipFullHash = req.SkipFullHash
+		skipFullHash, prepareOnly = req.SkipFullHash, req.PrepareOnly
 	}
 
 	// Step 0: whatever takes long and does not need a quiet primary runs before
@@ -362,13 +421,25 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 	// timeout) passed this when it was fenced.
 	startEpoch := s.fenceEpoch()
 	var warnings []string
+	if check := s.replicationFence.hooks.CheckFence; check != nil && !s.ReplicationFenced() {
+		err := check(r.Context())
+		if errors.Is(err, ErrPeerUnclear) && !prepareOnly {
+			warnings = append(warnings, "the other gateway does not answer on the peer channel; this one can only step back once it does")
+			err = nil
+		}
+		if err != nil {
+			slog.Warn("replication fence refused", "error", err)
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_peer_not_standby", "No standby answers this primary on the peer channel; it is not fenced")
+			return
+		}
+	}
 	if hook := s.replicationFence.hooks.BeforeFence; hook != nil && !s.ReplicationFenced() {
 		if skipFullHash {
 			slog.Warn("replication fence: the operator skipped the full hash; the final pass relies on tracked pages alone")
 		}
 		prepCtx, prepCancel := context.WithTimeout(r.Context(), fencePrepareTimeout)
-		var err error
-		warnings, err = hook(prepCtx, skipFullHash)
+		more, err := hook(prepCtx, skipFullHash)
+		warnings = append(warnings, more...)
 		prepCancel()
 		if err == nil {
 			err = r.Context().Err() // the operator gave up: do not fence behind their back
@@ -378,6 +449,16 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_prepare_failed", "The primary could not verify its databases before fencing; it is not fenced")
 			return
 		}
+	}
+
+	if prepareOnly {
+		if s.ReplicationFenced() {
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_already_fenced", "The primary is already fenced")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "prepared": true, "fenced": false, "sources": s.replicationGenerations(), "warnings": warnings})
+		return
 	}
 
 	// Step 1: activate the fence under mu, mint a new drain epoch + cancel func,
@@ -395,6 +476,14 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		s.replicationFence.mu.Unlock()
 		cancel()
 		writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_aborted", "Replication fence was superseded or cleared while preparing")
+		return
+	}
+	if s.replicationFence.drained.Load() {
+		// A repeated call; only requests that the fence refuses can be running. Draining again would for a moment tell a peer that
+		// is taking over that this primary is not fenced.
+		s.replicationFence.mu.Unlock()
+		cancel()
+		s.writeFenced(w, warnings)
 		return
 	}
 	s.replicationFence.epoch++
@@ -544,6 +633,14 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		s.writeFenceConflict(w, "drain_timeout", warnings, pending, q, m, tt)
 		return
 	}
+	if persist := s.replicationFence.hooks.PersistFence; persist != nil {
+		if err := persist(true); err != nil {
+			s.replicationFence.mu.Unlock()
+			slog.Error("replication fence could not be recorded on disk; not ready for a handoff", "error", err)
+			writeError(w, http.StatusInternalServerError, "server_error", "replication_fence_persist_failed", "The fence could not be recorded; the primary is fenced but not ready for a handoff")
+			return
+		}
+	}
 	s.replicationFence.drained.Store(true)
 	if s.replicationFence.hooks.SetFenced != nil {
 		s.replicationFence.hooks.SetFenced(true)
@@ -551,6 +648,10 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 	s.replicationFence.mu.Unlock()
 
 	slog.Info("replication fence complete; primary quiet and ready for final sync")
+	s.writeFenced(w, warnings)
+}
+
+func (s *Server) writeFenced(w http.ResponseWriter, warnings []string) {
 	w.Header().Set("Cache-Control", "no-store")
 	resp := map[string]any{
 		"ok":                           true,
@@ -589,7 +690,51 @@ func (s *Server) handleAdminReplicationUnfence(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.replicationFence.mu.Unlock()
-	s.SetReplicationFenced(false)
+	wasFenced := s.ReplicationFenced()
+	// A caller that hangs up must not turn the peer's answer into no answer.
+	ctx := context.WithoutCancel(r.Context())
+	if check := s.replicationFence.hooks.CheckUnfence; check != nil && wasFenced {
+		force, ok := DecodeUnfence(w, r)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid unfence request body")
+			return
+		}
+		err := check(ctx)
+		if errors.Is(err, ErrPeerUnclear) {
+			if !force {
+				slog.Warn("replication unfence refused", "error", err)
+				writeError(w, http.StatusConflict, "invalid_request_error", "replication_peer_unclear", PeerUnclearMessage)
+				return
+			}
+			slog.Warn("replication unfence: forced by the operator although the peer does not answer as a standby")
+			err = nil
+		}
+		if err != nil {
+			slog.Warn("replication unfence refused", "error", err)
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_superseded", "A peer has taken over these databases; this primary cannot be unfenced")
+			return
+		}
+	}
+	if err := s.clearReplicationFence(); err != nil {
+		slog.Error("replication unfence failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "replication_unfence_failed", "The fence record could not be removed; the primary stays fenced")
+		return
+	}
+	if check := s.replicationFence.hooks.CheckUnfence; check != nil && wasFenced {
+		// The peer may have come up as a primary since it was asked, and have
+		// seen this one still fenced. It answers as a primary before it does.
+		err := check(ctx)
+		for i := 0; i < 2 && errors.Is(err, ErrPeerUnclear); i++ {
+			time.Sleep(200 * time.Millisecond)
+			err = check(ctx)
+		}
+		if err != nil && !errors.Is(err, ErrPeerUnclear) {
+			slog.Error("CRITICAL replication: a peer took over during the unfence; fenced again", "error", err)
+			s.refence()
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_superseded", "The peer came up as a primary meanwhile; this primary is fenced again")
+			return
+		}
+	}
 	slog.Info("replication fence cleared; primary accepting traffic")
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -603,7 +748,43 @@ func (s *Server) handleAdminReplicationUnfence(w http.ResponseWriter, r *http.Re
 	})
 }
 
-const demoteResetConfirmPhrase = "reset-fenced-primary"
+// refence stops new requests at once. It does not drain; a fence call does.
+func (s *Server) refence() {
+	s.replicationFence.mu.Lock()
+	defer s.replicationFence.mu.Unlock()
+	s.replicationFence.epoch++
+	s.replicationFence.fenced.Store(true)
+	s.replicationFence.drained.Store(false)
+	if persist := s.replicationFence.hooks.PersistFence; persist != nil {
+		if err := persist(true); err != nil {
+			slog.Error("replication fence could not be recorded on disk", "error", err)
+		}
+	}
+}
+
+// PeerUnclearMessage explains a refused unfence.
+const PeerUnclearMessage = "The peer does not answer as a standby. If it was promoted, both would serve or accepted writes would be lost. Send force only after checking that it was not"
+
+// DecodeUnfence reads the optional body of an unfence.
+func DecodeUnfence(w http.ResponseWriter, r *http.Request) (force, ok bool) {
+	if r.Body == nil {
+		return false, true
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); errors.Is(err, io.EOF) {
+		return false, true
+	} else if err != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+		return false, false
+	}
+	return req.Force, true
+}
+
+// DemoteResetConfirmPhrase must be sent with a demote-reset.
+const DemoteResetConfirmPhrase = "reset-fenced-primary"
 
 func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *http.Request) {
 	if !s.replicationAuthorized(w, r) {
@@ -635,13 +816,21 @@ func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid demote-reset request body")
 		return
 	}
-	if req.Confirm != demoteResetConfirmPhrase {
+	if req.Confirm != DemoteResetConfirmPhrase {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_demote_confirmation", "confirm must equal \"reset-fenced-primary\"")
 		return
 	}
 	if len(req.ExpectedGenerations) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_demote_confirmation", "expected_generations must be non-empty")
 		return
+	}
+
+	if check := s.replicationFence.hooks.CheckDemote; check != nil && !s.ReplicationDemotingOrDemoted() {
+		if err := check(r.Context()); err != nil {
+			slog.Warn("replication demote-reset refused", "error", err)
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_peer_not_primary", "No peer serves a newer generation of these databases; refusing to remove them")
+			return
+		}
 	}
 
 	s.replicationFence.mu.Lock()
@@ -714,6 +903,9 @@ func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *htt
 		s.replicationFence.mu.Unlock()
 	}
 
+	if s.replicationFence.hooks.ManagedFrontDoor {
+		s.awaitFrontDoorClosed(r.Context())
+	}
 	removed, err := s.replicationFence.hooks.DemoteReset(r.Context())
 	if err != nil {
 		s.replicationFence.mu.Lock()

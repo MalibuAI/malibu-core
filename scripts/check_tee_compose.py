@@ -213,6 +213,10 @@ PROD_CADDY_DEPENDS_ON = {
     "gateway": {"condition": "service_started"},
     "netns": {"condition": "service_started"},
 }
+PROD_CADDY_OPS_DEPENDS_ON = {
+    "config-init": {"condition": "service_completed_successfully", "restart": True},
+    "netns": {"condition": "service_started"},
+}
 EXPECTED_SECURITY_OPT = {
     "config-init": [NNP],
     "netns": [NNP],
@@ -256,7 +260,36 @@ CADDY_READY_WAIT = (
     "do sleep 1; done; exec "
 )
 CADDY_GRACE_PERIOD = "60s"
-PROD_CADDY_COMMAND = ["/bin/sh", "-c", CADDY_READY_WAIT + "caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+# Prod runs one file in both roles (gateway role "auto"), so its public caddy
+# is supervised: it opens on /readyz, closes when the gateway answers
+# "closed", and opens again on the next /readyz. `$$` is compose's escape.
+PROD_CADDY_COMMAND = ["/bin/sh", "-c", """\
+pid=
+stop() {
+  trap - TERM
+  if [ -n "$$pid" ]; then kill -TERM "$$pid"; wait "$$pid"; fi
+  exit 0
+}
+trap stop TERM
+pause() { sleep 1 & wait "$$!"; }
+while :; do
+  until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do pause; done
+  caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
+  pid="$$!"
+  while kill -0 "$$pid"; do
+    if [ "$$(wget -q -T 2 -O - http://172.30.250.3:9443/internal/front-door)" = closed ]; then
+      kill -TERM "$$pid"
+      break
+    fi
+    pause
+  done
+  wait "$$pid"
+  pid=
+  pause
+done
+"""]
+PROD_CADDY_OPS_COMMAND = ["caddy", "run", "--config", "/etc/caddy/Caddyfile.ops", "--adapter", "caddyfile"]
+PROD_CADDY_OPS_IP = "172.30.250.5"
 STANDBY_CADDY_READY_WAIT = (
     f"trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://{STANDBY_NETNS_IP}:{GATEWAY_PORT}/healthz; "
     "do sleep 1; done; exec "
@@ -340,6 +373,7 @@ PROD_ALLOWED_KEYS = {
     "config-init": ALLOWED_KEYS["config-init"] | {"tmpfs"},
     "netns": ALLOWED_KEYS["netns"] | {"ports", "volumes"},
     "peer-key-init": PEER_KEY_INIT_ALLOWED_KEYS,
+    "caddy-ops": ALLOWED_KEYS["caddy"] - {"stop_grace_period"},
 }
 STANDBY_ALLOWED_KEYS = {
     "config-init": PROD_ALLOWED_KEYS["config-init"],
@@ -403,7 +437,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "79991d823887ddc64d8e2e24ff45b5ef9a4d9bc6a46cf59089478aa19d83b8c5"
+PROD_CANONICAL_SHA256 = "c7dfdd92fb03354953f3f3ec7695bce453967d4d53072519e49f7eefd30ee9a7"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1261,12 +1295,28 @@ def _service_lines(compose_text: str, service: str) -> set[int]:
     return set()
 
 
+def _supervisor_command_lines(compose_text: str) -> set[int]:
+    """0-based line numbers of caddy's script when its command is exactly PROD_CADDY_COMMAND."""
+    try:
+        command = yaml.safe_load(compose_text)["services"]["caddy"]["command"]
+    except (yaml.YAMLError, KeyError, TypeError):
+        return set()
+    if command != PROD_CADDY_COMMAND:
+        return set()
+    lines = [ln.strip() for ln in compose_text.splitlines()]
+    script = [ln.strip() for ln in PROD_CADDY_COMMAND[2].splitlines()]
+    for start in sorted(_service_lines(compose_text, "caddy")):
+        if lines[start:start + len(script)] == script:
+            return set(range(start, start + len(script)))
+    return set()
+
+
 def check_dollars(compose_text: str) -> list[str]:
-    """`$` only as `$$` in the config-init script, as `KEY: ${KEY:?...}` env
+    """`$` only as `$$` in the config-init and caddy supervisor scripts, as `KEY: ${KEY:?...}` env
     values, or as `KEY: ${KEY:-}` for the optional DB_IMPORT_* values inside
     the db-import service."""
     errors: list[str] = []
-    script_lines = _config_init_command_lines(compose_text)
+    script_lines = _config_init_command_lines(compose_text) | _supervisor_command_lines(compose_text)
     import_lines = _service_lines(compose_text, "db-import")
     for lineno, line in enumerate(compose_text.splitlines()):
         if "$" not in line:
@@ -1913,7 +1963,7 @@ def prod_canonical_doc(doc: dict[str, Any], attested: bool) -> dict[str, Any]:
     Masked: the gateway and db-import image digests (equal to staging's,
     checked by parity); tee-router's image, environment and mem_limit (exact
     checks per mode in check_prod / check_prod_attested); config-init's copies
-    of the two templates (checked equal to the anchors); the pin state; and in
+    of the templates (checked equal to the anchors); the pin state; and in
     attested mode the exact `ehbp: tee_sealed_only: true` lines of the gateway
     template."""
     d = copy.deepcopy(doc)
@@ -1927,7 +1977,7 @@ def prod_canonical_doc(doc: dict[str, Any], attested: bool) -> dict[str, Any]:
             services["tee-router"].pop(key, None)
     ci_env = (services.get("config-init") or {}).get("environment") if isinstance(services.get("config-init"), dict) else None
     if isinstance(ci_env, dict):
-        for key in ("GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE"):
+        for key in ("GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE", "OPS_CADDYFILE_TEMPLATE"):
             if key in ci_env:
                 ci_env[key] = "<template>"
     templates = d.get("x-malibu-templates")
@@ -2179,17 +2229,14 @@ def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
     return errors
 
 
-def check_prod_caddy_routes(caddyfile: str) -> list[str]:
-    """Literal route rules for the prod Caddyfile template.
-
-    The public TLS site forwards PROD_PUBLIC_GATEWAY_PATHS and the two
-    PROD_PUBLIC_ADMIN_MATCHERS to the gateway; the instance site (:8080)
-    forwards /healthz and /admin/* only; everything else is 404 on both."""
-    label = "docker-compose.prod.yaml: Caddyfile"
+def _check_prod_caddyfile(label: str, caddyfile: str, want_top: list[str]) -> tuple[dict[str, Any] | None, list[str]]:
+    """The rules both prod Caddyfiles share: allowed directives, the exact
+    top-level blocks and the one gateway upstream. Returns the top-level
+    blocks by name, or None when the structure is wrong."""
     try:
         tree = _parse_caddy_blocks(caddyfile)
     except ValueError as exc:
-        return [f"{label}: {exc}"]
+        return None, [f"{label}: {exc}"]
     errors: list[str] = []
     for tokens, _ in _walk(tree):
         if not tokens:
@@ -2202,12 +2249,9 @@ def check_prod_caddy_routes(caddyfile: str) -> list[str]:
         if forbidden in uncommented.lower():
             errors.append(f"{label}: {forbidden} must not be named by any matcher")
     top = {" ".join(t): c for t, c in tree if t}
-    tls_site = f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT}"
-    instance_site = f"http://:{PUBLISHED_PORT}"
-    want_top = ["(gateway_upstream)", "(malibu_routes)", tls_site, instance_site]
     if [" ".join(t) for t, _ in tree if t] != want_top or any(c is None for c in top.values()):
         errors.append(f"{label}: top-level blocks must be exactly the global options and {want_top}")
-        return errors
+        return None, errors
     upstream = top["(gateway_upstream)"]
     if len(upstream) != 1 or upstream[0][0] != ["reverse_proxy", PROD_GATEWAY_UPSTREAM] or upstream[0][1] is None:
         errors.append(f"{label}: (gateway_upstream) must hold exactly one `reverse_proxy {PROD_GATEWAY_UPSTREAM} {{...}}`")
@@ -2219,7 +2263,25 @@ def check_prod_caddy_routes(caddyfile: str) -> list[str]:
     gateway_proxies = [t for t, _ in _walk(tree) if t[:1] == ["reverse_proxy"] and PROD_GATEWAY_UPSTREAM in t]
     if len(gateway_proxies) != 1:
         errors.append(f"{label}: the gateway upstream must appear once, in (gateway_upstream); found {len(gateway_proxies)}")
-    imports = [t for t, _ in _walk(tree) if t[:1] == ["import"]]
+    return top, errors
+
+
+def check_prod_caddy_routes(caddyfile: str, ops_caddyfile: str) -> list[str]:
+    """Literal route rules for the two prod Caddyfile templates.
+
+    The public TLS site forwards PROD_PUBLIC_GATEWAY_PATHS and the two
+    PROD_PUBLIC_ADMIN_MATCHERS to the gateway; the caddy-ops site (:8080)
+    forwards /healthz and /admin/* only; everything else is 404 on both."""
+    label = "docker-compose.prod.yaml: Caddyfile"
+    ops_label = "docker-compose.prod.yaml: ops Caddyfile"
+    tls_site = f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT}"
+    instance_site = f"http://:{PUBLISHED_PORT}"
+    top, errors = _check_prod_caddyfile(label, caddyfile, ["(gateway_upstream)", "(malibu_routes)", tls_site])
+    ops_top, ops_errors = _check_prod_caddyfile(ops_label, ops_caddyfile, ["(gateway_upstream)", instance_site])
+    errors += ops_errors
+    if top is None or ops_top is None:
+        return errors
+    imports = [t for body in top.values() for t, _ in _walk(body) if t[:1] == ["import"]]
     if sorted(t[1:] for t in imports).count(["malibu_routes"]) != 1 or any(len(t) != 2 for t in imports):
         errors.append(f"{label}: malibu_routes must be imported exactly once, by the TLS site")
 
@@ -2239,7 +2301,8 @@ def check_prod_caddy_routes(caddyfile: str) -> list[str]:
     if [t for t, _ in tls_body] != [["tls"], ["import", "malibu_routes"]]:
         errors.append(f"{label}: the TLS site must hold exactly `tls {{...}}` and `import malibu_routes`")
 
-    instance = top[instance_site]
+    label = ops_label
+    instance = ops_top[instance_site]
     if any(t == ["import", "malibu_routes"] for t, _ in _walk(instance)):
         errors.append(f"{label}: the :{PUBLISHED_PORT} site must not import malibu_routes")
     errors += _check_prod_route_block(f"{label}: :{PUBLISHED_PORT} site", instance, {"@operator": PROD_INSTANCE_MATCHER})
@@ -2325,6 +2388,11 @@ def check_prod(
     if services["caddy"].get("depends_on") != PROD_CADDY_DEPENDS_ON:
         errors.append(f"docker-compose.prod.yaml: caddy: depends_on must be exactly {PROD_CADDY_DEPENDS_ON} "
                       "(compose stops caddy before the gateway)")
+    if services["caddy-ops"].get("command") != PROD_CADDY_OPS_COMMAND:
+        errors.append(f"docker-compose.prod.yaml: caddy-ops: command must be exactly {PROD_CADDY_OPS_COMMAND}")
+    if services["caddy-ops"].get("depends_on") != PROD_CADDY_OPS_DEPENDS_ON:
+        errors.append(f"docker-compose.prod.yaml: caddy-ops: depends_on must be exactly {PROD_CADDY_OPS_DEPENDS_ON} "
+                      "(it never waits for the gateway)")
     if services["gateway"].get("depends_on") != PROD_GATEWAY_DEPENDS_ON:
         errors.append(f"docker-compose.prod.yaml: gateway: depends_on must be exactly {PROD_GATEWAY_DEPENDS_ON} "
                       "(compose stops the gateway before tee-router)")
@@ -2332,8 +2400,9 @@ def check_prod(
     if not _global_grace_ok(prod_caddyfile):
         errors.append(f"docker-compose.prod.yaml: Caddyfile: `grace_period {CADDY_GRACE_PERIOD}` is required in the global block")
     templates_keys = set(prod_compose.get("x-malibu-templates") or {})
-    if templates_keys != {"gateway_yaml", "caddyfile"}:
-        errors.append("docker-compose.prod.yaml: x-malibu-templates must hold exactly gateway_yaml and caddyfile")
+    if templates_keys != {"gateway_yaml", "caddyfile", "ops_caddyfile"}:
+        errors.append("docker-compose.prod.yaml: x-malibu-templates must hold exactly gateway_yaml, caddyfile and "
+                      "ops_caddyfile")
     errors += check_compose_escapes("docker-compose.prod.yaml", prod_compose_text)
     if "DSTACK_DOCKER_" in prod_compose_text or any("DSTACK_DOCKER_" in x for x in _parsed_strings(prod_compose)):
         errors.append("docker-compose.prod.yaml: DSTACK_DOCKER_* (registry login) must not reach any service")
@@ -2368,6 +2437,8 @@ def check_prod(
             continue  # the private attested image; checked by check_prod_attested
         if services[svc_name].get("image") != staging_services[svc_name].get("image"):
             errors.append(f"docker-compose.prod.yaml: {svc_name}.image must match docker-compose.staging.yaml")
+    if services["caddy-ops"].get("image") != services["caddy"].get("image"):
+        errors.append("docker-compose.prod.yaml: caddy-ops.image must match caddy.image")
 
     for name, svc in services.items():
         if svc.get("read_only") is not True:
@@ -2377,13 +2448,13 @@ def check_prod(
         if svc.get("cap_drop") != ["ALL"]:
             errors.append(f"docker-compose.prod.yaml: {name}: cap_drop must be ['ALL']")
         cap_add = svc.get("cap_add")
-        if name == "caddy":
+        if name in ("caddy", "caddy-ops"):
             if cap_add != ["NET_BIND_SERVICE"]:
-                errors.append("docker-compose.prod.yaml: caddy: cap_add must be ['NET_BIND_SERVICE']")
+                errors.append(f"docker-compose.prod.yaml: {name}: cap_add must be ['NET_BIND_SERVICE']")
         elif cap_add is not None:
-            errors.append(f"docker-compose.prod.yaml: {name}: cap_add is only allowed on caddy")
-        if name not in ("caddy", "netns") and svc.get("ports") is not None:
-            errors.append(f"docker-compose.prod.yaml: {name}: only caddy and netns (peer port) may publish ports")
+            errors.append(f"docker-compose.prod.yaml: {name}: cap_add is only allowed on caddy and caddy-ops")
+        if name not in ("caddy", "caddy-ops", "netns") and svc.get("ports") is not None:
+            errors.append(f"docker-compose.prod.yaml: {name}: only caddy, caddy-ops and netns (peer port) may publish ports")
         if svc.get("ipc") != "private":
             errors.append(f"docker-compose.prod.yaml: {name}: ipc must be 'private'")
         if svc.get("logging") != {"driver": "none"}:
@@ -2394,10 +2465,17 @@ def check_prod(
         if NNP not in sec:
             errors.append(f"docker-compose.prod.yaml: {name}: security_opt must include {NNP}")
 
-    if services["caddy"].get("user") != "65532:65532":
-        errors.append("docker-compose.prod.yaml: caddy: user must be '65532:65532'")
-    if services["caddy"].get("ports") != [f"443:{PROD_HTTPS_INTERNAL_PORT}", "8080:8080"]:
-        errors.append(f"docker-compose.prod.yaml: caddy: ports must be ['443:{PROD_HTTPS_INTERNAL_PORT}', '8080:8080']")
+    for name in ("caddy", "caddy-ops"):
+        if services[name].get("user") != "65532:65532":
+            errors.append(f"docker-compose.prod.yaml: {name}: user must be '65532:65532'")
+    if services["caddy"].get("ports") != [f"443:{PROD_HTTPS_INTERNAL_PORT}"]:
+        errors.append(f"docker-compose.prod.yaml: caddy: ports must be ['443:{PROD_HTTPS_INTERNAL_PORT}']")
+    if services["caddy-ops"].get("ports") != [f"{PUBLISHED_PORT}:{PUBLISHED_PORT}"]:
+        errors.append(f"docker-compose.prod.yaml: caddy-ops: ports must be ['{PUBLISHED_PORT}:{PUBLISHED_PORT}'] (never 443)")
+    if services["caddy-ops"].get("networks") != {EDGE: {"ipv4_address": PROD_CADDY_OPS_IP}}:
+        errors.append(f"docker-compose.prod.yaml: caddy-ops: networks must be {EDGE} at {PROD_CADDY_OPS_IP}")
+    if (services["caddy-ops"].get("volumes") or []) != ["prod-config:/etc/caddy:ro"]:
+        errors.append("docker-compose.prod.yaml: caddy-ops must mount only prod-config:/etc/caddy:ro (no certificates or keys)")
     if _env(services["caddy"]).get("XDG_DATA_HOME") != "/var/lib/malibu-caddy-data":
         errors.append("docker-compose.prod.yaml: caddy: XDG_DATA_HOME must be '/var/lib/malibu-caddy-data'")
     if services["netns"].get("ports") != [f"{PEER_PORT}:{PEER_PORT}"]:
@@ -2414,8 +2492,13 @@ def check_prod(
     for key, want in GATEWAY_LITERAL_ENV.items():
         if prod_gw_env.get(key) != want:
             errors.append(f"docker-compose.prod.yaml: gateway: {key} must be {want!r}")
-    if prod_gw_env.get("MACPROVIDER_GATEWAY_REPLICATION_ROLE") != "primary":
-        errors.append("docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_REPLICATION_ROLE='primary'")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_REPLICATION_ROLE") != "auto":
+        errors.append("docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_REPLICATION_ROLE='auto' "
+                      "(both CVMs run this file; neither may assume a role)")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_STANDBY_LISTEN") != PROD_GATEWAY_UPSTREAM:
+        errors.append(f"docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_STANDBY_LISTEN='{PROD_GATEWAY_UPSTREAM}'")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_PEER_URL") != "${MACPROVIDER_GATEWAY_PEER_URL:?required}":
+        errors.append("docker-compose.prod.yaml: gateway must take MACPROVIDER_GATEWAY_PEER_URL from the environment")
     if prod_gw_env.get("MACPROVIDER_GATEWAY_PEER_LISTEN") != f"0.0.0.0:{PEER_PORT}":
         errors.append(f"docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_PEER_LISTEN='0.0.0.0:{PEER_PORT}'")
     if prod_gw_env.get("MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE") != "/run/malibu-peer/seed":
@@ -2474,11 +2557,12 @@ def check_prod(
     templates = prod_compose.get("x-malibu-templates") or {}
     gw_tmpl = templates.get("gateway_yaml", "")
     cf_tmpl = templates.get("caddyfile", "")
-    if "$" in gw_tmpl or "$" in cf_tmpl:
+    if "$" in gw_tmpl or "$" in cf_tmpl or "$" in templates.get("ops_caddyfile", ""):
         errors.append("docker-compose.prod.yaml: templates must not contain '$'")
     ci_svc = services["config-init"]
     ci_env = _env(ci_svc)
-    if ci_env.get("GATEWAY_YAML_TEMPLATE") != gw_tmpl or ci_env.get("CADDYFILE_TEMPLATE") != cf_tmpl:
+    if ci_env.get("GATEWAY_YAML_TEMPLATE") != gw_tmpl or ci_env.get("CADDYFILE_TEMPLATE") != cf_tmpl \
+            or ci_env.get("OPS_CADDYFILE_TEMPLATE") != templates.get("ops_caddyfile"):
         errors.append("docker-compose.prod.yaml: config-init templates must equal x-malibu-templates anchors")
     ci_vols = ci_svc.get("volumes") or []
     if "prod-config:/out" not in ci_vols:
@@ -2524,11 +2608,12 @@ def check_prod(
     ):
         if required_cf not in cf_tmpl:
             errors.append(f"docker-compose.prod.yaml: caddyfile template missing {required_cf!r}")
-    errors += check_prod_caddy_routes(cf_tmpl)
+    errors += check_prod_caddy_routes(cf_tmpl, templates.get("ops_caddyfile", ""))
     for required_gw in (
         "bind_address: 172.30.250.3",
         "port: 9443",
         "- 172.30.250.2/32",
+        f"- {PROD_CADDY_OPS_IP}/32",
         "github_oauth_enabled: true",
         "client_id: env:GITHUB_OAUTH_CLIENT_ID",
         "client_secret: env:GITHUB_OAUTH_CLIENT_SECRET",

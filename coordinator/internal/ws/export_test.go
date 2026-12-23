@@ -13,6 +13,25 @@ func RemoteIPForUnauthSemaphoreExport(remoteAddr string, header http.Header) str
 	return remoteIPForUnauthSemaphore(remoteAddr, header)
 }
 
+// WithHandshakeFirstMessageGraceForTest sets how long a connection may hold a
+// shared handshake slot without a first message before it can be reassigned.
+func WithHandshakeFirstMessageGraceForTest(d time.Duration) Option {
+	return func(s *Server) { s.unauth.grace = d }
+}
+
+// WithHandshakeAllowanceForTest sets the coordinator's share of the wall-clock
+// handshake limit.
+func WithHandshakeAllowanceForTest(d time.Duration) Option {
+	return func(s *Server) { s.handshakeAllowance = d }
+}
+
+// HandshakeSlotsHeldForTest returns the shared handshake slots in use.
+func (s *Server) HandshakeSlotsHeldForTest() int {
+	s.unauth.mu.Lock()
+	defer s.unauth.mu.Unlock()
+	return s.unauth.held
+}
+
 // WithBeforeHandshakeAckSendForTest runs fn just before the handshake ack is
 // enqueued, so ordering tests can widen the ack-build window.
 func WithBeforeHandshakeAckSendForTest(fn func()) Option {

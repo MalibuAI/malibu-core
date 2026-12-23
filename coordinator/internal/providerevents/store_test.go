@@ -39,6 +39,7 @@ func TestNormalizeFailureReasonTaxonomy(t *testing.T) {
 		"invalid_hello: read":                   ReasonInvalidAuthRequest,
 		"too_many_unauthenticated_connections":  ReasonPoolFull,
 		"too_many_auth_attempts":                ReasonPoolFull,
+		"handshake_timeout":                     ReasonPoolFull,
 		"credential_bootstrap_outstanding_full": ReasonPoolFull,
 		"Bearer mpk_secret_value exploded":      ReasonOther,
 	}

@@ -213,8 +213,11 @@ type Server struct {
 	sessions        sync.Map
 	started         time.Time
 	explorer        http.Handler
-	unauth          chan struct{}
-	// unauthPerIP counts concurrent unauthenticated WS handshakes by remote IP.
+	unauth          *handshakeSlots
+	// handshakeAllowance is handshakeCoordinatorAllowance except in tests.
+	handshakeAllowance time.Duration
+	// unauthPerIP counts concurrent unauthenticated WS handshakes by source key
+	// (handshakeSourceKey: IPv4 address or IPv6 /64).
 	// Defense-in-depth against nginx limit_conn evasion: one host can still
 	// burn the global 64-slot semaphore without per-IP shaping (M1-4 / SECU-1).
 	unauthPerIPMu sync.Mutex
@@ -474,10 +477,12 @@ type providerAuth struct {
 	token      string
 	tokenScope string
 	sourceIP   string
-	// handshakeDeadline, when set, is an absolute wall-clock bound on the
-	// whole pre-session handshake. Overflow-admitted connections use it so
-	// the v2 handshake cannot extend the short overflow deadline.
-	handshakeDeadline time.Time
+	// handshake is the connection's pre-session state: its time limits and
+	// what it holds (SPEC-002 R-7.9.6b).
+	handshake *providerHandshake
+	// handshakeSlot is the connection's hold on the shared handshake pool,
+	// nil for a connection admitted through the credential overflow pool.
+	handshakeSlot *handshakeSlot
 }
 
 type IdentitySignatureStore interface {
@@ -1357,8 +1362,9 @@ func NewServer(cfg config.Config, registry *pool.Registry, logger zerolog.Logger
 		now:                           func() time.Time { return time.Now().UTC() },
 		newUUID:                       func() string { return uuid.NewString() },
 		started:                       time.Now().UTC(),
-		unauth:                        make(chan struct{}, cfg.ProviderWSMaxUnauthenticatedConn()),
+		unauth:                        newHandshakeSlots(cfg.ProviderWSMaxUnauthenticatedConn()),
 		unauthPerIP:                   map[string]int{},
+		handshakeAllowance:            handshakeCoordinatorAllowance,
 		credentialOverflow:            make(chan struct{}, providerWSCredentialOverflowSlots),
 		credentialOverflowByProvider:  map[string]bool{},
 		credentialOverflowLastAdmit:   map[string]time.Time{},
@@ -2392,58 +2398,72 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// The handshake limit runs from here, so it also covers the bearer check
+	// and the lookups below.
+	// The request's own context ends when this handler returns; the handshake
+	// goes on after that.
+	handshake := newProviderHandshake(context.WithoutCancel(r.Context()), conn, s.cfg.ProviderWSHandshakeTotalTimeout(), s.handshakeAllowance)
+	r = r.WithContext(handshake.ctx)
 	s.enableProviderTCPKeepAlive(conn)
+	// refuse ends the connection before any handshake message was read. What
+	// it holds is given back first, so a slow reader does not keep it.
+	refuse := func(meta closeEventMeta, code gobwas.StatusCode, reason string) {
+		if !handshake.finishReads() {
+			meta.diagnostic, code, reason = "handshake_time_limit", ClosePoolFull, handshakeTimeoutReason
+		}
+		handshake.release()
+		meta.authStage, meta.messageFamily = providerevents.AuthStageUpgrade, providerevents.MessageFamilyNone
+		s.rememberCloseEvent(conn, meta)
+		s.close(conn, code, reason)
+		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
+	}
 	// M1-4 / SECU-1: per-IP gate runs first so one source cannot starve all
 	// admissions even within the global unauth budget. Proxy-aware (M1-4
 	// follow-up): when nginx fronts the coordinator on loopback, X-Real-IP
 	// carries the real client IP — otherwise the per-IP bucket collapses
 	// to a single shared 127.0.0.1 slot.
 	remoteIP := remoteIPForUnauthSemaphore(r.RemoteAddr, r.Header)
+	source := handshakeSourceKey(remoteIP)
 	perIPOK, releasePerIP := s.reserveUnauthenticatedConnForIP(remoteIP)
+	if !perIPOK && s.unauth.freeOldestOfSource(source) {
+		perIPOK, releasePerIP = s.reserveUnauthenticatedConnForIP(remoteIP)
+	}
 	if !perIPOK {
-		s.rememberCloseEvent(conn, closeEventMeta{authStage: providerevents.AuthStageUpgrade, messageFamily: providerevents.MessageFamilyNone})
-		s.close(conn, ClosePoolFull, "too_many_unauthenticated_connections_per_ip")
-		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
+		refuse(closeEventMeta{}, ClosePoolFull, "too_many_unauthenticated_connections_per_ip")
 		return
 	}
-	if !s.reserveUnauthenticatedConn() {
+	handshake.onRelease(releasePerIP)
+	slot := s.unauth.reserve(handshake, source, false)
+	if slot == nil {
 		// The shared pool is full (possibly with idle tokenless sockets). A
 		// connection presenting a well-formed bearer token may still enter
-		// through the small credential overflow pool; anything else is
-		// refused as before.
-		if s.handleProviderCredentialOverflow(conn, r, remoteIP, releasePerIP) {
+		// through the small credential overflow pool. Any other connection
+		// may take over the slot of a tokenless one that has sent no first
+		// message within the grace.
+		if s.handleProviderCredentialOverflow(conn, r, remoteIP, handshake, refuse) {
 			return
 		}
-		s.rememberCloseEvent(conn, closeEventMeta{authStage: providerevents.AuthStageUpgrade, messageFamily: providerevents.MessageFamilyNone})
-		s.close(conn, ClosePoolFull, "too_many_unauthenticated_connections")
-		releasePerIP()
-		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
+		if !handshake.isExpired() {
+			slot = s.unauth.reserve(handshake, source, true)
+		}
+	}
+	if slot == nil {
+		refuse(closeEventMeta{}, ClosePoolFull, "too_many_unauthenticated_connections")
 		return
 	}
-	s.setReadDeadline(conn, s.cfg.ProviderWSHandshakeTimeout())
+	handshake.onRelease(slot.release)
 	auth, ok := s.validateProviderToken(r)
 	if !ok {
-		s.rememberCloseEvent(conn, closeEventMeta{
-			providerID:       auth.providerID,
-			authStage:        providerevents.AuthStageUpgrade,
-			messageFamily:    providerevents.MessageFamilyNone,
-			diagnostic:       "bearer_validation_failed",
-			identityVerified: false,
-		})
-		s.close(conn, CloseInvalidToken, "invalid_token")
-		s.releaseUnauthenticatedConn()
-		releasePerIP()
-		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
+		refuse(closeEventMeta{providerID: auth.providerID, diagnostic: "bearer_validation_failed"}, CloseInvalidToken, "invalid_token")
 		return
 	}
 	auth.sourceIP = remoteIP
+	auth.handshake = handshake
+	auth.handshakeSlot = slot
 	s.providerConnWG.Add(1)
 	go func() {
 		defer s.providerConnWG.Done()
-		s.handleConn(conn, auth, func() {
-			s.releaseUnauthenticatedConn()
-			releasePerIP()
-		})
+		s.handleConn(conn, auth)
 	}()
 }
 
@@ -2452,8 +2472,8 @@ const (
 	// providerWSCredentialOverflowSlots bounds the pool. It also bounds
 	// concurrent token lookups reaching the store through it.
 	providerWSCredentialOverflowSlots = 8
-	// providerWSCredentialOverflowHelloTimeout is the pre-hello read
-	// deadline for an overflow-admitted connection.
+	// providerWSCredentialOverflowHelloTimeout is the total time an
+	// overflow-admitted connection may take to send its handshake messages.
 	providerWSCredentialOverflowHelloTimeout = 3 * time.Second
 	// providerWSCredentialOverflowRedialInterval allows one overflow
 	// admission per provider ID per interval, so a re-dial loop cannot hold
@@ -2477,14 +2497,14 @@ type establishedTokenChecker interface {
 // credential overflow pool after the shared unauthenticated pool refused it.
 // It returns false, having taken no slot and done no write-transaction store
 // work, when the upgrade carries no provider-shaped bearer, the pool is full,
-// or a read-only lookup does not find an established token (used, and older
-// than providerWSCredentialOverflowMinTokenAge); the caller then refuses as
-// usual. Otherwise it owns conn and releasePerIP: a provider ID already
-// holding a slot or admitted within providerWSCredentialOverflowRedialInterval
-// is refused, a token that fails full validation is closed with
-// invalid_token, and a valid one proceeds to handleConn holding the overflow
-// slot, with a shorter pre-hello read deadline.
-func (s *Server) handleProviderCredentialOverflow(conn net.Conn, r *http.Request, remoteIP string, releasePerIP func()) bool {
+// a read-only lookup does not find an established token (used, and older than
+// providerWSCredentialOverflowMinTokenAge), or the provider ID already holds
+// an overflow slot or was admitted within
+// providerWSCredentialOverflowRedialInterval; the caller then tries the shared
+// pool again. Otherwise it owns conn: a token that fails full validation is
+// closed with invalid_token, and a valid one proceeds to handleConn holding
+// the overflow slot, with less time to send its handshake messages.
+func (s *Server) handleProviderCredentialOverflow(conn net.Conn, r *http.Request, remoteIP string, handshake *providerHandshake, refuse func(closeEventMeta, gobwas.StatusCode, string)) bool {
 	if s.tokens == nil {
 		return false
 	}
@@ -2516,14 +2536,6 @@ func (s *Server) handleProviderCredentialOverflow(conn net.Conn, r *http.Request
 		releaseSlot()
 		return false
 	}
-	refuse := func() bool {
-		s.rememberCloseEvent(conn, closeEventMeta{authStage: providerevents.AuthStageUpgrade, messageFamily: providerevents.MessageFamilyNone})
-		s.close(conn, ClosePoolFull, "too_many_unauthenticated_connections")
-		releaseSlot()
-		releasePerIP()
-		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
-		return true
-	}
 	s.credentialOverflowMu.Lock()
 	for id, at := range s.credentialOverflowLastAdmit {
 		if now.Sub(at) >= providerWSCredentialOverflowRedialInterval {
@@ -2538,13 +2550,16 @@ func (s *Server) handleProviderCredentialOverflow(conn net.Conn, r *http.Request
 	}
 	s.credentialOverflowMu.Unlock()
 	if held || recent {
-		return refuse()
+		releaseSlot()
+		return false
 	}
 	releaseHeld := func() {
 		s.credentialOverflowMu.Lock()
 		delete(s.credentialOverflowByProvider, providerID)
 		s.credentialOverflowMu.Unlock()
 	}
+	handshake.onRelease(releaseHeld)
+	handshake.onRelease(releaseSlot)
 	// A failed full validation (for example a transient store error) must not
 	// start the re-dial wait, or a real provider is locked out for the whole
 	// interval while the shared pool is flooded.
@@ -2555,35 +2570,19 @@ func (s *Server) handleProviderCredentialOverflow(conn net.Conn, r *http.Request
 		}
 		s.credentialOverflowMu.Unlock()
 	}
-	overflowDeadline := time.Now().Add(providerWSCredentialOverflowHelloTimeout)
-	_ = conn.SetReadDeadline(overflowDeadline)
 	connAuth, ok := s.validateProviderToken(r)
 	if !ok || !connAuth.validated || connAuth.providerID != providerID {
-		s.rememberCloseEvent(conn, closeEventMeta{
-			providerID:       connAuth.providerID,
-			authStage:        providerevents.AuthStageUpgrade,
-			messageFamily:    providerevents.MessageFamilyNone,
-			diagnostic:       "bearer_validation_failed",
-			identityVerified: false,
-		})
-		s.close(conn, CloseInvalidToken, "invalid_token")
-		releaseHeld()
 		forgetAdmit()
-		releaseSlot()
-		releasePerIP()
-		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
+		refuse(closeEventMeta{providerID: connAuth.providerID, diagnostic: "bearer_validation_failed"}, CloseInvalidToken, "invalid_token")
 		return true
 	}
+	handshake.clientTime = min(handshake.clientTime, providerWSCredentialOverflowHelloTimeout)
 	connAuth.sourceIP = remoteIP
-	connAuth.handshakeDeadline = overflowDeadline
+	connAuth.handshake = handshake
 	s.providerConnWG.Add(1)
 	go func() {
 		defer s.providerConnWG.Done()
-		s.handleConn(conn, connAuth, func() {
-			releaseHeld()
-			releaseSlot()
-			releasePerIP()
-		})
+		s.handleConn(conn, connAuth)
 	}()
 	return true
 }
@@ -2659,16 +2658,18 @@ func (s *Server) validateProviderToken(r *http.Request) (providerAuth, bool) {
 	return providerAuth{validated: ok, providerID: providerID, token: token, tokenScope: tokenScope}, ok
 }
 
-func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthenticated func()) {
+// closeHandshakeTimeout closes a connection that used up its handshake time.
+func (s *Server) closeHandshakeTimeout(conn net.Conn, handshake *providerHandshake) {
+	handshake.release()
+	s.close(conn, ClosePoolFull, handshakeTimeoutReason)
+}
+
+func (s *Server) handleConn(conn net.Conn, auth providerAuth) {
 	defer conn.Close()
 	defer func() { _ = s.takeCloseEvent(conn) }()
-	var releaseOnce sync.Once
-	releaseUnauth := func() {
-		if releaseUnauthenticated != nil {
-			releaseOnce.Do(releaseUnauthenticated)
-		}
-	}
-	defer releaseUnauth()
+	handshake := auth.handshake
+	defer handshake.release()
+	defer handshake.finishReads()
 	var providerID string
 	var assignedID string
 	defer func() {
@@ -2677,7 +2678,24 @@ func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthentic
 		}
 	}()
 
+	handshake.beginWait(s.cfg.ProviderWSHandshakeTimeout())
+	if !auth.validated {
+		// Only a tokenless connection can lose its slot while it waits.
+		auth.handshakeSlot.awaitFirstMessage()
+	}
 	payload, op, err := s.readClientData(conn, s.directControlReply(conn), s.handshakeMessageLimit())
+	timedOut := handshake.endWait(err)
+	if !auth.handshakeSlot.endFirstMessageWait() {
+		s.rememberCloseEvent(conn, closeEventMeta{
+			providerID:    auth.providerID,
+			authStage:     providerevents.AuthStageFirstMessage,
+			messageFamily: providerevents.MessageFamilyMissing,
+			diagnostic:    "handshake_slot_reassigned",
+		})
+		handshake.release()
+		s.close(conn, ClosePoolFull, "too_many_unauthenticated_connections")
+		return
+	}
 	if err != nil {
 		s.rememberCloseEvent(conn, closeEventMeta{
 			providerID:    auth.providerID,
@@ -2685,6 +2703,11 @@ func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthentic
 			messageFamily: providerevents.MessageFamilyMissing,
 			diagnostic:    "first_message_read_failed",
 		})
+		if timedOut {
+			s.closeHandshakeTimeout(conn, handshake)
+			return
+		}
+		handshake.release()
 		s.close(conn, CloseInvalidHello, "invalid_hello: read")
 		return
 	}
@@ -2696,6 +2719,7 @@ func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthentic
 			messageFamily: providerevents.MessageFamilyOther,
 			diagnostic:    "bad_field=opcode",
 		})
+		handshake.release()
 		s.close(conn, CloseUnrecognizedAuthMessage, "unrecognized auth message")
 		return
 	}
@@ -2715,14 +2739,25 @@ func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthentic
 			messageFamily: firstAuthMessageTypeForLog(typ),
 			diagnostic:    "bad_field=" + badField,
 		})
+		handshake.release()
 		s.close(conn, CloseUnrecognizedAuthMessage, "unrecognized auth message")
 		return
 	}
 	switch {
 	case typ == "hello" && version == 1:
-		providerID, assignedID = s.handleV1Conn(conn, auth, payload, releaseUnauth)
+		if !handshake.finishReads() {
+			s.rememberCloseEvent(conn, closeEventMeta{
+				providerID:    auth.providerID,
+				authStage:     providerevents.AuthStageFirstMessage,
+				messageFamily: providerevents.MessageFamilyHello,
+				diagnostic:    "handshake_time_limit",
+			})
+			s.closeHandshakeTimeout(conn, handshake)
+			return
+		}
+		providerID, assignedID = s.handleV1Conn(conn, auth, payload, handshake.release)
 	case typ == "auth_request" && version == 2:
-		providerID, assignedID = s.handleV2Conn(conn, auth, payload, releaseUnauth)
+		providerID, assignedID = s.handleV2Conn(conn, auth, payload, handshake.release)
 	default:
 		badField := "dispatch"
 		switch typ {
@@ -2741,6 +2776,7 @@ func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthentic
 			messageFamily: firstAuthMessageTypeForLog(typ),
 			diagnostic:    "bad_field=" + badField,
 		})
+		handshake.release()
 		s.close(conn, CloseUnrecognizedAuthMessage, "unrecognized auth message")
 	}
 }
@@ -2829,6 +2865,11 @@ const (
 //     - other DB error: return Skip + empty authState (transient infra
 //     failure; binary retries next reconnect).
 //
+// Under auth.require_credential_for_admission (FR-C9.8) step 4 always
+// validates and redeems the referral code, a race-loss returns RejectTOFU
+// instead of Skip + BearerlessDuplicate, and the callers refuse any Skip for
+// a session without a validated token before committing its admission.
+//
 // Settling-window posture:
 // validateProviderToken rejects all tokenless connects at the WS
 // upgrade gate when RequireProviderTokens=true, so this function is
@@ -2844,6 +2885,15 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 	}
 	if authParam.validated {
 		return provisionalTokenSkip, "", "", "", pool.AuthBearerValidated
+	}
+	// FR-C9.8: under auth.require_credential_for_admission the mint always
+	// validates and redeems the referral code, whatever
+	// referrals.require_for_registration says, and a session that ends up
+	// without a minted token is not admitted.
+	credentialRule := s.credentialRuleApplies(authParam)
+	referralPolicy := s.referralPolicy
+	if credentialRule {
+		referralPolicy.RequireForRegistration = true
 	}
 	ctx := context.Background()
 	hasActive, err := s.issuer.HasActiveTokenForProvider(ctx, providerID)
@@ -2877,7 +2927,7 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 		}
 	}
 	if s.cfg.Auth.GitHubOAuth.Enabled && s.authStore != nil {
-		mint, err := s.authStore.MintSelfServeAdmissionTokenAndPairOT(ctx, providerID, providerName, s.now(), referralCode, s.referralPolicy)
+		mint, err := s.authStore.MintSelfServeAdmissionTokenAndPairOT(ctx, providerID, providerName, s.now(), referralCode, referralPolicy)
 		if err == nil {
 			claimURL := ""
 			if mint.Paired {
@@ -2887,6 +2937,10 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 			return provisionalTokenMinted, mint.ProviderToken, mint.PairOT, claimURL, pool.AuthSelfMinted
 		}
 		if errors.Is(err, auth.ErrActiveTokenAlreadyExists) {
+			if credentialRule {
+				s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_8_race_loss_closed").Msg("FR-C9.8: a concurrent connect holds the provider token for this provider_id; closing tokenless connect")
+				return provisionalTokenRejectTOFU, "", "", "", ""
+			}
 			s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_race_loss_admit_quarantined").Msg("FR-C9.4 race-loss: concurrent connect won IssueToken; admitting bearer-less-duplicate (non-routable; operator MUST revoke before legitimate provider can reconnect cleanly)")
 			return provisionalTokenSkip, "", "", "", pool.AuthBearerlessDuplicate
 		}
@@ -2894,11 +2948,15 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 			s.logRevokedHistoryReject(providerID)
 			return provisionalTokenRejectTOFU, "", "", "", ""
 		}
+		if isReferralRejection(err) {
+			s.logReferralMintReject(providerID, err)
+			return provisionalTokenRejectTOFU, "", "", "", ""
+		}
 		s.log.Warn().Err(err).Str("provider_id", providerID).Msg("FR-C10 pair_ot compound mint failed; falling back to plain FR-C9 provider token mint")
 	}
 	code, policy := "", auth.ReferralPolicy{}
-	if s.referralPolicy.RequireForRegistration {
-		code, policy = referralCode, s.referralPolicy
+	if referralPolicy.RequireForRegistration {
+		code, policy = referralCode, referralPolicy
 	}
 	_, token, err := selfServe.IssueSelfServeToken(ctx, providerID, providerName, code, policy)
 	if err != nil {
@@ -2912,8 +2970,16 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 			// custody gate passed. Admit bearer-less-duplicate;
 			// the registry eviction defense + routing/billing
 			// exclusion neutralize impact.
+			if credentialRule {
+				s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_8_race_loss_closed").Msg("FR-C9.8: a concurrent connect holds the provider token for this provider_id; closing tokenless connect")
+				return provisionalTokenRejectTOFU, "", "", "", ""
+			}
 			s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_race_loss_admit_quarantined").Msg("FR-C9.4 race-loss: concurrent connect won IssueToken; admitting bearer-less-duplicate (non-routable; operator MUST revoke before legitimate provider can reconnect cleanly)")
 			return provisionalTokenSkip, "", "", "", pool.AuthBearerlessDuplicate
+		}
+		if isReferralRejection(err) {
+			s.logReferralMintReject(providerID, err)
+			return provisionalTokenRejectTOFU, "", "", "", ""
 		}
 		// SPEC-003 v0.8.4 (fix-pass-5) — fail-closed on transient DB
 		// error. Previously this path returned (Skip, "", "") and the
@@ -2931,8 +2997,68 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 	return provisionalTokenMinted, token, "", "", pool.AuthSelfMinted
 }
 
+// isReferralRejection reports whether a mint error is a typed referral
+// decision rather than a store failure.
+func isReferralRejection(err error) bool {
+	return errors.Is(err, auth.ErrReferralRequired) || errors.Is(err, auth.ErrReferralInvalid) ||
+		errors.Is(err, auth.ErrReferralExpired) || errors.Is(err, auth.ErrReferralRevoked) ||
+		errors.Is(err, auth.ErrReferralExhausted) || errors.Is(err, auth.ErrReferralConflict)
+}
+
+func (s *Server) logReferralMintReject(providerID string, err error) {
+	reason := "referral_required"
+	if !errors.Is(err, auth.ErrReferralRequired) {
+		reason = referralCloseReason(err)
+	}
+	s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_1_mint_referral_rejected").Str("reason", reason).Msg("FR-C9.1 self-serve mint refused: referral code not accepted; closing tokenless connect")
+}
+
 func (s *Server) logRevokedHistoryReject(providerID string) {
 	s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_revoked_history_reject").Msg("FR-C9.4 TOFU: tokenless connect refused; this provider_id has a revoked token and needs operator recovery (coordinator-cli issue-token)")
+}
+
+// admissionCredentialRequired is the close reason and auth_response error code
+// for a session refused under auth.require_credential_for_admission.
+const admissionCredentialRequired = "provider_token_required"
+
+// credentialRuleApplies reports whether auth.require_credential_for_admission
+// (SPEC-003 FR-C9.8) governs a session with this upgrade result. The rule is
+// active only together with auth.require_provider_tokens, and a session whose
+// upgrade carried a validated provider token already satisfies it.
+func (s *Server) credentialRuleApplies(connectionAuth providerAuth) bool {
+	return s.cfg.Auth.RequireProviderTokens && s.cfg.Auth.RequireCredentialForAdmission && !connectionAuth.validated
+}
+
+// refuseCredentialRequired closes a session under FR-C9.8.
+func (s *Server) refuseCredentialRequired(conn net.Conn, handshake *providerHandshake, v2 bool) {
+	handshake.release()
+	if v2 {
+		s.sendAuthRejection(conn, admissionCredentialRequired, "provider token required")
+	}
+	s.close(conn, CloseInvalidToken, admissionCredentialRequired)
+}
+
+// admissionCredentialPresent applies FR-C9.8 to a classified first message.
+// A session without a validated provider token continues only when the
+// message is the v2 credential-bootstrap exchange or carries a referral code
+// for the first-message mint whose format and tag are valid. The code is
+// redeemed inside the mint transaction (resolveProvisionalToken). Any other session
+// is closed here, before admission is evaluated or reserved and before any
+// provisional record, pool entry or last-known row is written.
+func (s *Server) admissionCredentialPresent(conn net.Conn, connectionAuth providerAuth, credentialBootstrap bool, referralCode string, v2 bool) bool {
+	if !s.credentialRuleApplies(connectionAuth) || credentialBootstrap {
+		return true
+	}
+	if strings.TrimSpace(referralCode) == "" {
+		s.refuseCredentialRequired(conn, connectionAuth.handshake, v2)
+		return false
+	}
+	if auth.VerifyReferralCode(s.referralPolicy, referralCode) != nil {
+		connectionAuth.handshake.release()
+		s.close(conn, CloseInvalidToken, "invalid_token")
+		return false
+	}
+	return true
 }
 
 func (s *Server) resolveSandboxAuthState(conn net.Conn, authParam providerAuth, providerID string) (pool.AuthState, bool) {
@@ -2984,6 +3110,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			messageFamily: providerevents.MessageFamilyHello,
 			diagnostic:    "invalid_hello",
 		})
+		releaseUnauth()
 		s.close(conn, CloseInvalidHello, "invalid_hello: "+badField)
 		return "", ""
 	}
@@ -2999,11 +3126,18 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		identityVerified: connectionAuth.validated && connectionAuth.providerID != "" && connectionAuth.providerID == hello.ProviderID,
 	})
 	if hello.Version != 1 {
+		releaseUnauth()
 		s.close(conn, CloseVersionUnsupported, "version_unsupported: protocol version "+itoa(hello.Version))
 		return "", ""
 	}
 	if hello.Tier != 1 {
+		releaseUnauth()
 		s.close(conn, CloseTierUnsupported, "tier_unsupported: tier "+itoa(hello.Tier)+" not supported")
+		return "", ""
+	}
+	// A v1 hello never carries the credential-bootstrap exchange; one that
+	// claims it is closed below with its own reason.
+	if !hello.CredentialBootstrap && !s.admissionCredentialPresent(conn, connectionAuth, false, hello.ReferralCode, false) {
 		return "", ""
 	}
 	// A TEE claim needs a validated provider token: refuse before any quote
@@ -3065,7 +3199,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	reservedAdmission := false
 	defer func() {
 		if !registered && reservedAdmission && entry.Tier == pool.TierProvisional {
-			s.admission.ReleasePendingProvisional()
+			s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 		}
 	}()
 	var assignedProviderToken, pairOT, claimURL string
@@ -3079,7 +3213,13 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	// empty) and let the registry eviction defense + RoutingEligible
 	// gates take over.
 	if entry.AdmissionSandboxed {
-		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier); !ok {
+		// FR-C9.8: a sandboxed session mints nothing, so only a validated
+		// provider token admits it.
+		if s.credentialRuleApplies(connectionAuth) {
+			s.refuseCredentialRequired(conn, connectionAuth.handshake, false)
+			return "", ""
+		}
+		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3091,9 +3231,9 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			return "", ""
 		}
 		entry.AdmissionSandboxCredentialBypassed = authState != pool.AuthBearerValidated
-		entry.Tier = s.commitProviderAdmission(hello, entry.Tier)
+		entry.Tier = s.commitProviderAdmission(hello, entry.Tier, connectionAuth.sourceIP)
 	} else {
-		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier); !ok {
+		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3104,6 +3244,12 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			s.close(conn, CloseInvalidToken, "invalid_token")
 			return "", ""
 		}
+		// FR-C9.8: only a validated token or a token minted for this
+		// session admits it.
+		if s.credentialRuleApplies(connectionAuth) && outcome != provisionalTokenMinted {
+			s.refuseCredentialRequired(conn, connectionAuth.handshake, false)
+			return "", ""
+		}
 		if !s.confirmAdmittedProviderToken(conn, connectionAuth) {
 			return "", ""
 		}
@@ -3111,7 +3257,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		pairOT = ot
 		claimURL = url
 		authState = resolvedAuthState
-		entry.Tier = s.commitProviderAdmission(hello, entry.Tier)
+		entry.Tier = s.commitProviderAdmission(hello, entry.Tier, connectionAuth.sourceIP)
 	}
 	entry.AuthState = authState
 	if helloTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
@@ -3133,7 +3279,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	s.acceptRelayBlindKeyRecords(entry.ProviderID, entry.AssignedID, hello.RelayBlindKeyRecords)
 	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, hello.EHBPKeyConfigB64, hello.EHBPKeyID)
 	if reservedAdmission && entry.Tier == pool.TierProvisional {
-		s.admission.ReleasePendingProvisional()
+		s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 	}
 	releaseUnauth()
 	s.proofOfWeightsAdmissionMu.RUnlock()
@@ -3211,6 +3357,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		// the AC-K.15 grep-based test oracle holds. Envelope-level
 		// and stage-mismatch failures keep the existing generic
 		// rejection.
+		releaseUnauth()
 		if isSpec010CatalogBadField(badField) {
 			s.sendAuthRejection(conn, "bad_request", badField)
 			s.close(conn, CloseInvalidHello, badField)
@@ -3230,6 +3377,9 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		binaryVersion:    initial.BinaryVersion,
 		identityVerified: connectionAuth.validated && connectionAuth.providerID != "" && connectionAuth.providerID == initial.ProviderID,
 	})
+	if !s.admissionCredentialPresent(conn, connectionAuth, initial.CredentialBootstrap, initial.ReferralCode, true) {
+		return "", ""
+	}
 	if !s.requireCompatibleSet(conn, initial.CompatibilitySetID, initial.BinaryVersion, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource, true) {
 		return "", ""
 	}
@@ -3390,15 +3540,30 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		s.close(conn, CloseTier2KeyExchangeFailed, "tier2_key_exchange_failed")
 		return "", ""
 	}
-	if err := s.writeServerText(conn, rawChallenge); err != nil {
+	s.setRejectionWriteDeadline(conn)
+	if err := wsutil.WriteServerText(conn, rawChallenge); err != nil {
+		if connectionAuth.handshake.isExpired() {
+			s.rememberCloseEvent(conn, closeEventMeta{diagnostic: "handshake_time_limit"})
+			s.closeHandshakeTimeout(conn, connectionAuth.handshake)
+			return "", ""
+		}
 		s.log.Warn().Err(err).Str("provider_id", initial.ProviderID).Msg("auth_challenge write failed")
 		return "", ""
 	}
 
-	s.setHandshakeReadDeadline(conn, connectionAuth)
+	connectionAuth.handshake.beginWait(s.cfg.ProviderWSHandshakeTimeout())
 	proofPayload, op, err := s.readClientData(conn, s.directControlReply(conn), s.handshakeMessageLimit())
+	if connectionAuth.handshake.endWait(err) {
+		s.closeHandshakeTimeout(conn, connectionAuth.handshake)
+		return "", ""
+	}
 	if err != nil {
 		s.close(conn, CloseInvalidHello, "invalid_auth_request: read")
+		return "", ""
+	}
+	if !connectionAuth.handshake.finishReads() {
+		s.rememberCloseEvent(conn, closeEventMeta{diagnostic: "handshake_time_limit"})
+		s.closeHandshakeTimeout(conn, connectionAuth.handshake)
 		return "", ""
 	}
 	if op != gobwas.OpText {
@@ -3504,7 +3669,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			ReferralPolicy:      s.referralPolicy,
 		})
 		if err != nil {
-			s.rejectCredentialBootstrap(conn, err)
+			s.rejectCredentialBootstrap(conn, connectionAuth.handshake, err)
 			return "", ""
 		}
 		response := AuthResponse{
@@ -3644,13 +3809,18 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	reservedAdmission := false
 	defer func() {
 		if !registered && reservedAdmission && entry.Tier == pool.TierProvisional {
-			s.admission.ReleasePendingProvisional()
+			s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 		}
 	}()
 	var assignedProviderToken, pairOT, claimURL string
 	var authState pool.AuthState
 	if entry.AdmissionSandboxed {
-		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier); !ok {
+		// See handleV1Conn: FR-C9.8 for a sandboxed session.
+		if s.credentialRuleApplies(connectionAuth) {
+			s.refuseCredentialRequired(conn, connectionAuth.handshake, true)
+			return "", ""
+		}
+		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3662,11 +3832,11 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			return "", ""
 		}
 		entry.AdmissionSandboxCredentialBypassed = authState != pool.AuthBearerValidated
-		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier)
+		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier, connectionAuth.sourceIP)
 	} else {
 		// Reserve after the post-challenge evidence recheck, but defer the durable
 		// admission record until credential minting succeeds.
-		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier); !ok {
+		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3675,6 +3845,11 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		outcome, token, ot, url, resolvedAuthState := s.resolveProvisionalToken(connectionAuth, entry.ProviderID, initial.Hostname, initial.ReferralCode)
 		if outcome == provisionalTokenRejectTOFU {
 			s.close(conn, CloseInvalidToken, "invalid_token")
+			return "", ""
+		}
+		// See handleV1Conn: FR-C9.8 guard before the admission is committed.
+		if s.credentialRuleApplies(connectionAuth) && outcome != provisionalTokenMinted {
+			s.refuseCredentialRequired(conn, connectionAuth.handshake, true)
 			return "", ""
 		}
 		if !s.confirmAdmittedProviderToken(conn, connectionAuth) {
@@ -3755,7 +3930,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 				Int("identity_generation", state.Generation).
 				Msg("durable admission identity recovered under operator authorization")
 		}
-		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier)
+		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier, connectionAuth.sourceIP)
 	}
 	entry.AuthState = authState
 	if initialTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
@@ -3795,7 +3970,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		go svc.RequestAndMaybeUpgrade(provID, assignID, serial)
 	}
 	if reservedAdmission && entry.Tier == pool.TierProvisional {
-		s.admission.ReleasePendingProvisional()
+		s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 	}
 	releaseUnauth()
 	s.proofOfWeightsAdmissionMu.RUnlock()
@@ -3904,24 +4079,38 @@ func (s *Server) confirmAdmittedProviderToken(conn net.Conn, connectionAuth prov
 func (s *Server) prepareCredentialBootstrap(conn net.Conn, connectionAuth providerAuth, initial AuthRequest) (*pool.Provider, bool) {
 	hello := initial.Hello()
 	if connectionAuth.validated || s.bootstrapTokens == nil || connectionAuth.sourceIP == "" {
+		connectionAuth.handshake.release()
 		s.close(conn, CloseInvalidToken, "invalid_token")
 		return nil, false
 	}
 	if !auth.IsCredentialBootstrapPrincipal(hello.ProviderID) || len(initial.ProviderReceiptPubkey) != ed25519.PublicKeySize {
 		s.observeCredentialBootstrap("rejected_identity")
+		connectionAuth.handshake.release()
 		s.close(conn, CloseIdentitySignatureRequired, "bootstrap_receipt_identity_required")
 		return nil, false
 	}
 	if _, pinned := s.pool.Endpoint(hello.ProviderID); pinned {
+		connectionAuth.handshake.release()
 		s.close(conn, CloseInvalidToken, "invalid_token")
 		return nil, false
 	}
 	if required := strings.TrimSpace(s.cfg.CoordinatorAdvertisedVersion.RequiredBinaryVersion); required != "" {
 		cmp, valid := compareSemver(hello.BinaryVersion, required)
 		if !valid || cmp < 0 {
+			connectionAuth.handshake.release()
 			s.close(conn, CloseVersionUnsupported, "version_unsupported: binary_version "+hello.BinaryVersion+" below required "+required)
 			return nil, false
 		}
+	}
+	if err := s.checkBootstrapReferral(connectionAuth.handshake.ctx, initial); err != nil {
+		if connectionAuth.handshake.isExpired() {
+			// The lookup was cancelled; it says nothing about the credential.
+			s.rememberCloseEvent(conn, closeEventMeta{diagnostic: "handshake_time_limit"})
+			s.closeHandshakeTimeout(conn, connectionAuth.handshake)
+			return nil, false
+		}
+		s.rejectCredentialBootstrap(conn, connectionAuth.handshake, err)
+		return nil, false
 	}
 	return &pool.Provider{
 		ProviderID: hello.ProviderID,
@@ -3931,7 +4120,33 @@ func (s *Server) prepareCredentialBootstrap(conn net.Conn, connectionAuth provid
 	}, true
 }
 
-func (s *Server) rejectCredentialBootstrap(conn net.Conn, err error) {
+// bootstrapRecoveryChecker is the read-only lookup that decides whether a
+// credential bootstrap without a referral code can succeed (*auth.Store
+// implements it). Without it that decision is left to the mint.
+type bootstrapRecoveryChecker interface {
+	CheckBootstrapRecovery(ctx context.Context, providerID string, receiptPubkey []byte) error
+}
+
+// checkBootstrapReferral refuses, before the challenge, a credential bootstrap
+// that the mint would refuse for its referral code: a code with an invalid
+// format or tag, or no code and no stored identity to recover. The close
+// reasons are those of the mint, except where CheckBootstrapRecovery says so.
+func (s *Server) checkBootstrapReferral(ctx context.Context, initial AuthRequest) error {
+	if !s.referralPolicy.RequireForRegistration {
+		return nil
+	}
+	if strings.TrimSpace(initial.ReferralCode) != "" {
+		return auth.VerifyReferralCode(s.referralPolicy, initial.ReferralCode)
+	}
+	checker, ok := s.bootstrapTokens.(bootstrapRecoveryChecker)
+	if !ok {
+		return nil
+	}
+	return checker.CheckBootstrapRecovery(ctx, initial.ProviderID, initial.ProviderReceiptPubkey)
+}
+
+func (s *Server) rejectCredentialBootstrap(conn net.Conn, handshake *providerHandshake, err error) {
+	handshake.release()
 	switch {
 	case errors.Is(err, auth.ErrBootstrapIdentityMismatch):
 		s.observeCredentialBootstrap("rejected_identity")
@@ -4094,7 +4309,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 	if checkQuota {
 		var closeCode gobwas.StatusCode
 		var closeReason string
-		tier, closeCode, closeReason = s.checkOrRecordAdmission(hello, requestedTier, false)
+		tier, closeCode, closeReason = s.checkOrRecordAdmission(hello, requestedTier, false, auth.sourceIP)
 		if closeCode != 0 {
 			s.close(conn, closeCode, closeReason)
 			return nil, false
@@ -5134,8 +5349,8 @@ func sameStringMap(left, right map[string]string) bool {
 	return true
 }
 
-func (s *Server) reserveProviderAdmission(conn net.Conn, hello Hello, tier pool.Tier) (pool.Tier, bool) {
-	tier, closeCode, closeReason := s.admission.ReserveAdmissionAs(hello, tier, s.connectedProvisional())
+func (s *Server) reserveProviderAdmission(conn net.Conn, hello Hello, tier pool.Tier, source string) (pool.Tier, bool) {
+	tier, closeCode, closeReason := s.admission.ReserveAdmissionAsFromSource(hello, tier, s.connectedProvisional(), source)
 	if closeCode != 0 {
 		s.close(conn, closeCode, closeReason)
 		return "", false
@@ -5143,15 +5358,15 @@ func (s *Server) reserveProviderAdmission(conn net.Conn, hello Hello, tier pool.
 	return tier, true
 }
 
-func (s *Server) commitProviderAdmission(hello Hello, tier pool.Tier) pool.Tier {
-	return s.admission.CommitReservedAdmissionAs(hello, tier)
+func (s *Server) commitProviderAdmission(hello Hello, tier pool.Tier, source string) pool.Tier {
+	return s.admission.CommitReservedAdmissionAsFromSource(hello, tier, source)
 }
 
-func (s *Server) checkOrRecordAdmission(hello Hello, tier pool.Tier, record bool) (pool.Tier, gobwas.StatusCode, string) {
+func (s *Server) checkOrRecordAdmission(hello Hello, tier pool.Tier, record bool, source string) (pool.Tier, gobwas.StatusCode, string) {
 	if record {
-		return s.admission.AdmitAs(hello, tier, s.connectedProvisional())
+		return s.admission.AdmitAsFromSource(hello, tier, s.connectedProvisional(), source)
 	}
-	return s.admission.CheckAdmitAs(hello, tier, s.connectedProvisional())
+	return s.admission.CheckAdmitAsFromSource(hello, tier, s.connectedProvisional(), source)
 }
 
 func (s *Server) checkAdmissionWithoutCapacity(hello Hello, tier pool.Tier) (pool.Tier, gobwas.StatusCode, string) {
@@ -5418,7 +5633,8 @@ func (s *Server) sendAuthRejection(conn net.Conn, code, message string) {
 	if err != nil {
 		return
 	}
-	_ = s.writeServerText(conn, raw)
+	s.setRejectionWriteDeadline(conn)
+	_ = wsutil.WriteServerText(conn, raw)
 }
 
 func (s *Server) close(conn net.Conn, code gobwas.StatusCode, reason string) {
@@ -5426,7 +5642,8 @@ func (s *Server) close(conn net.Conn, code gobwas.StatusCode, reason string) {
 	// deploy's invalid_token rejection of M4/M1) are visible in the journal.
 	s.log.Warn().Int("close_code", int(code)).Str("reason", reason).Msg("provider websocket closing")
 	s.recordCloseEvent(conn, code, reason)
-	_ = s.writeServerMessage(conn, gobwas.OpClose, gobwas.NewCloseFrameBody(code, reason))
+	s.setRejectionWriteDeadline(conn)
+	_ = wsutil.WriteServerMessage(conn, gobwas.OpClose, gobwas.NewCloseFrameBody(code, reason))
 }
 
 // closeSession is the post-handshake equivalent of close: it enqueues a Close
@@ -5491,30 +5708,13 @@ func (s *Server) closeSessionInternal(session *providerSession, code gobwas.Stat
 	})
 }
 
-func (s *Server) reserveUnauthenticatedConn() bool {
-	select {
-	case s.unauth <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *Server) releaseUnauthenticatedConn() {
-	select {
-	case <-s.unauth:
-	default:
-	}
-}
-
 // reserveUnauthenticatedConnForIP returns true if the per-IP cap for
 // unauthenticated handshakes has room for one more. The release closure
 // MUST be called exactly once per successful reservation (defer it at the
-// caller). Empty ip is not tracked — pass r.RemoteAddr's host portion.
-func (s *Server) reserveUnauthenticatedConnForIP(ip string) (bool, func()) {
-	if ip == "" {
-		return true, func() {}
-	}
+// caller). The counter is keyed by handshakeSourceKey, so an address that does
+// not parse shares one key with every other such address.
+func (s *Server) reserveUnauthenticatedConnForIP(remoteIP string) (bool, func()) {
+	ip := handshakeSourceKey(remoteIP)
 	cap := s.cfg.ProviderWSMaxUnauthenticatedConnPerIP()
 	s.unauthPerIPMu.Lock()
 	if s.unauthPerIP[ip] >= cap {
@@ -5541,8 +5741,8 @@ func (s *Server) reserveUnauthenticatedConnForIP(ip string) (bool, func()) {
 // Fix: when r.RemoteAddr is a loopback address, honor X-Real-IP (which the
 // on-host nginx site sets — see nginx-coordinator.malibu.tech.conf).
 // Direct, non-loopback hits (no proxy in front) use r.RemoteAddr unchanged.
-// Returns "" if parsing fails so the caller skips the per-IP gate (the
-// global semaphore still applies).
+// Returns "" for an empty RemoteAddr; handshakeSourceKey maps that to the
+// shared key for unparsable addresses.
 func remoteIPForUnauthSemaphore(remoteAddr string, header http.Header) string {
 	if remoteAddr == "" {
 		return ""
@@ -5568,16 +5768,6 @@ func isLoopbackHost(host string) bool {
 		return false
 	}
 	return ip.IsLoopback()
-}
-
-// setHandshakeReadDeadline sets the normal handshake read deadline, capped
-// by the connection's absolute handshake deadline when it has one.
-func (s *Server) setHandshakeReadDeadline(conn net.Conn, connectionAuth providerAuth) {
-	deadline := time.Now().Add(s.cfg.ProviderWSHandshakeTimeout())
-	if !connectionAuth.handshakeDeadline.IsZero() && connectionAuth.handshakeDeadline.Before(deadline) {
-		deadline = connectionAuth.handshakeDeadline
-	}
-	_ = conn.SetReadDeadline(deadline)
 }
 
 func (s *Server) setReadDeadline(conn net.Conn, timeout time.Duration) {
@@ -5609,14 +5799,17 @@ func (s *Server) setWriteDeadline(conn net.Conn) {
 	_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.ProviderWSWriteTimeout()))
 }
 
+// rejectionWriteTimeout bounds each frame written to a connection that is not
+// yet a session, other than the final handshake reply.
+const rejectionWriteTimeout = time.Second
+
+func (s *Server) setRejectionWriteDeadline(conn net.Conn) {
+	_ = conn.SetWriteDeadline(time.Now().Add(min(rejectionWriteTimeout, s.cfg.ProviderWSWriteTimeout())))
+}
+
 func (s *Server) writeServerText(conn net.Conn, payload []byte) error {
 	s.setWriteDeadline(conn)
 	return wsutil.WriteServerText(conn, payload)
-}
-
-func (s *Server) writeServerMessage(conn net.Conn, op gobwas.OpCode, payload []byte) error {
-	s.setWriteDeadline(conn)
-	return wsutil.WriteServerMessage(conn, op, payload)
 }
 
 // readClientData reads the next data frame from conn, handling any inbound
@@ -5709,7 +5902,7 @@ func (s *Server) readClientData(conn net.Conn, controlReply func([]byte) error, 
 // started runWriter the post-handshake reply path is session.enqueueRaw.
 func (s *Server) directControlReply(conn net.Conn) func([]byte) error {
 	return func(frame []byte) error {
-		s.setWriteDeadline(conn)
+		s.setRejectionWriteDeadline(conn)
 		_, err := conn.Write(frame)
 		return err
 	}

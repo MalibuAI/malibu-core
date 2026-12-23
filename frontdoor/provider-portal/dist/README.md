@@ -94,6 +94,17 @@ nginx -t && systemctl reload nginx
 STUB
 ```
 
+## Update and rollback order
+
+The site uses zones that `portal-shared.conf` declares, so a site newer than
+the snippet makes `nginx -t` fail for the whole host.
+
+- Update: install `portal-shared.conf`, then the site, then run
+  `nginx -t && systemctl reload nginx`.
+- Rollback: restore the site first, then `portal-shared.conf`, then run
+  `nginx -t && systemctl reload nginx`. The newer snippet with the older site
+  is valid.
+
 ## Smoke test
 
 Run from anywhere with public DNS; if the A record was added very

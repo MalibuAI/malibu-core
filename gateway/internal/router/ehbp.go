@@ -1075,7 +1075,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	if authn.Demo {
 		concurrencyLimit = p.Quotas.DemoConcurrency
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil, p)
+	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(upCtx, model, subject.AccountID, concurrencyLimit, promptEstimate, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil, p)
 	if slotErr != nil {
 		if r.Context().Err() != nil {
 			return

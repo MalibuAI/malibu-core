@@ -119,6 +119,8 @@ func TestProviderTokenBootstrapMintsWhenTokensRequired(t *testing.T) {
 		cfg.Providers = nil
 		cfg.Auth.RequireProviderTokens = true
 		cfg.Auth.AllowTokenlessProvisionalBootstrap = true
+		// Tokenless admission under test is served only with this key false.
+		cfg.Auth.RequireCredentialForAdmission = false
 	})
 	defer h.HTTP.Close()
 
@@ -168,6 +170,8 @@ func TestProviderTokenBootstrapRejectsPinnedTokenlessProvider(t *testing.T) {
 	h := newProviderHarnessWithTokenValidator(t, store, func(cfg *config.Config) {
 		cfg.Auth.RequireProviderTokens = true
 		cfg.Auth.AllowTokenlessProvisionalBootstrap = true
+		// Tokenless admission under test is served only with this key false.
+		cfg.Auth.RequireCredentialForAdmission = false
 	})
 	defer h.HTTP.Close()
 
@@ -204,6 +208,8 @@ func TestProviderTokenBootstrapFallsBackWhenPairOTCompoundMintFails(t *testing.T
 			cfg.Providers = nil
 			cfg.Auth.RequireProviderTokens = true
 			cfg.Auth.AllowTokenlessProvisionalBootstrap = true
+			// Tokenless admission under test is served only with this key false.
+			cfg.Auth.RequireCredentialForAdmission = false
 			cfg.Auth.GitHubOAuth.Enabled = true
 		},
 	)
@@ -558,6 +564,8 @@ func TestProviderTokenBootstrapRejectsTokenlessWhenExistingTokenUsed(t *testing.
 		cfg.Providers = nil
 		cfg.Auth.RequireProviderTokens = true
 		cfg.Auth.AllowTokenlessProvisionalBootstrap = true
+		// Tokenless admission under test is served only with this key false.
+		cfg.Auth.RequireCredentialForAdmission = false
 	})
 	defer h.HTTP.Close()
 
@@ -772,6 +780,8 @@ func TestProviderTokenBootstrapMintsOnAuthResponseV2WhenTokensRequired(t *testin
 	h := newProviderHarnessWithTokenValidator(t, store, func(cfg *config.Config) {
 		cfg.Auth.RequireProviderTokens = true
 		cfg.Auth.AllowTokenlessProvisionalBootstrap = true
+		// Tokenless admission under test is served only with this key false.
+		cfg.Auth.RequireCredentialForAdmission = false
 		cfg.Providers = nil
 	})
 	defer h.HTTP.Close()
@@ -829,6 +839,8 @@ func TestProviderTokenBootstrapRejectsTokenlessUsedTokenOnAuthResponseV2(t *test
 	h := newProviderHarnessWithTokenValidator(t, store, func(cfg *config.Config) {
 		cfg.Auth.RequireProviderTokens = true
 		cfg.Auth.AllowTokenlessProvisionalBootstrap = true
+		// Tokenless admission under test is served only with this key false.
+		cfg.Auth.RequireCredentialForAdmission = false
 		cfg.Providers = nil
 	})
 	defer h.HTTP.Close()

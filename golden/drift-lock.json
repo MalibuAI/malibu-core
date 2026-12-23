@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "dc95d6e55e2bb765821b2291556e8576ecbb020b5a4026c419b72433bcc6ffdd",
+      "spec_sha256": "05521fceaec14e4835f223fb53f1a217f3921b0f91da83cc77393f38c1ec7f5e",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -33,7 +33,7 @@
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "647e50ad2dcacb6ef355919bcbb1e6d4865732d4f1fe0f24367d9b6e391bea22",
+      "spec_sha256": "425e1bbbdc9b58c8b975713217e3770233084aa6e53354fa7aeed917d97d46cc",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [
@@ -53,7 +53,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "7f275bbd0a8f50c7049f6c1880da52a5b21a7540aafc6df0fbba90585a1b5670",
+      "spec_sha256": "499acecb9d4a29836e1d6b56156703d2f9c399f76374c9b272b8f6a6c6ece7a3",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
       "modeled_files": [
@@ -67,6 +67,8 @@
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/ehbp_anthropic_errors.go",
         "gateway/internal/router/model_slots.go",
+        "gateway/internal/router/routed_request_gzip.go",
+        "gateway/internal/router/routed_upload.go",
         "gateway/internal/router/routed_slot_queue.go",
         "gateway/internal/router/relay_blind_success.go",
         "gateway/internal/router/router_backend.go",
@@ -245,7 +247,7 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "c3684523de6699a705d7b84f5475e362a83c8b84065bd86042c50dc4d90d1e60",
+      "spec_sha256": "4d2dcd7c9012d1f6d8956a12212131ebc7f6c2604457e0a5cae20fff838950ea",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [

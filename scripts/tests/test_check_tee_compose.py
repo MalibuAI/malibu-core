@@ -614,7 +614,7 @@ class FileFormTest(unittest.TestCase):
         self.assertEqual(ctc.check_pinned_inputs(BASE["readme"], dockerfiles, buildkit), [])
         stale = BASE["readme"].replace("@sha256:baf6138e…", "@sha256:00000000…")
         self.assertIn("Pinned inputs", ctc.check_pinned_inputs(stale, dockerfiles, buildkit)[0])
-        bumped = [d.replace("golang:1.26.11-bookworm@sha256:ea47ee45", "golang:1.26.12-bookworm@sha256:11111111") for d in dockerfiles]
+        bumped = [d.replace("golang:1.26.12-bookworm@sha256:d82c8c8d", "golang:1.26.13-bookworm@sha256:11111111") for d in dockerfiles]
         self.assertIn("Pinned inputs", ctc.check_pinned_inputs(BASE["readme"], bumped, buildkit)[0])
 
     def test_print_expected_canonical_compose(self) -> None:
@@ -1231,7 +1231,7 @@ class ProdLockdownTest(unittest.TestCase):
 
     def test_mutations_fail(self) -> None:
         base = ctc.DEFAULT_PROD_COMPOSE.read_text()
-        caddy_env = "      XDG_CONFIG_HOME: /tmp/caddy-config\n"
+        caddy_env = "      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n"
         self.assertEqual(base.count(caddy_env), 1)
         cases = [
             ("secret routed to caddy",
@@ -1256,18 +1256,53 @@ class ProdLockdownTest(unittest.TestCase):
               'cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n        sed -i s/a/b/ "$$out/.gateway.yaml.tmp"\n'),
              "differs from the reviewed prod file"),
             ("caddyfile serves an env value",
-             ("        reverse_proxy 172.30.250.3:9443 {\n",
-              "        respond /zz 200\n        reverse_proxy 172.30.250.3:9443 {\n"),
+             ("    (malibu_routes) {\n",
+              "    (malibu_routes) {\n        respond /zz 200\n"),
              "differs from the reviewed prod file"),
             ("config-init entrypoint", ('entrypoint: ["/bin/sh", "-c"]', 'entrypoint: ["/bin/sh", "-c", "true"]'),
              "differs from the reviewed prod file"),
-            ("caddy command", ('exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]',
-                               'exec caddy file-server --root /etc/caddy-mtls"]'),
+            ("caddy command", ('          caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &\n',
+                               '          caddy file-server --root /etc/caddy-mtls &\n'),
              "differs from the reviewed prod file"),
             ("caddy skips the readiness wait",
-             ('command: ["/bin/sh", "-c", "trap',
-              'command: ["/bin/sh", "-c", "exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile; trap'),
+             ('          until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do pause; done\n', ''),
              "caddy: command must be exactly"),
+            ("caddy ignores the closed front door",
+             ('/internal/front-door)" = closed ]', '/internal/front-door)" = never ]'),
+             "caddy: command must be exactly"),
+            ("a changed supervisor may not use a dollar",
+             ('/internal/front-door)" = closed ]', '/internal/front-door)" = never ]'),
+             "`$` is only allowed as"),
+            ("caddy-ops waits for the gateway",
+             ('    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.ops", "--adapter", "caddyfile"]\n'
+              '    user: "65532:65532"\n    depends_on:\n',
+              '    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.ops", "--adapter", "caddyfile"]\n'
+              '    user: "65532:65532"\n    depends_on:\n      gateway:\n        condition: service_started\n'),
+             "caddy-ops: depends_on must be exactly"),
+            ("caddy-ops serves the public file",
+             ('"/etc/caddy/Caddyfile.ops", "--adapter"', '"/etc/caddy/Caddyfile", "--adapter"'),
+             "caddy-ops: command must be exactly"),
+            ("caddy-ops publishes 443", ('      - "8080:8080"\n', '      - "8080:8080"\n      - "443:8443"\n'),
+             "caddy-ops: ports must be ['8080:8080'] (never 443)"),
+            ("caddy-ops moves off its trusted address",
+             ("        ipv4_address: 172.30.250.5\n", "        ipv4_address: 172.30.250.6\n"),
+             "caddy-ops: networks must be"),
+            ("caddy-ops mounts the client key",
+             ("      XDG_DATA_HOME: /tmp/caddy-data\n      XDG_CONFIG_HOME: /tmp/caddy-config\n    volumes:\n",
+              "      XDG_DATA_HOME: /tmp/caddy-data\n      XDG_CONFIG_HOME: /tmp/caddy-config\n    volumes:\n"
+              "      - caddy-mtls:/etc/caddy-mtls:ro\n"),
+             "caddy-ops must mount only prod-config"),
+            ("caddy-ops template copy differs",
+             ("      OPS_CADDYFILE_TEMPLATE: *ops_caddyfile_template\n",
+              "      OPS_CADDYFILE_TEMPLATE: *caddyfile_template\n"),
+             "config-init templates must equal"),
+            ("standby listener on another address",
+             ('MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.250.3:9443"',
+              'MACPROVIDER_GATEWAY_STANDBY_LISTEN: "0.0.0.0:9443"'),
+             "MACPROVIDER_GATEWAY_STANDBY_LISTEN="),
+            ("peer address written into the file",
+             ("${MACPROVIDER_GATEWAY_PEER_URL:?required}", '"https://peer.example.com"'),
+             "must take MACPROVIDER_GATEWAY_PEER_URL from the environment"),
             ("caddy no longer stops before the gateway",
              ("        restart: true\n      gateway:\n        condition: service_started\n      netns:\n",
               "        restart: true\n      netns:\n"),
@@ -1369,14 +1404,26 @@ class ProdCaddyRoutesTest(unittest.TestCase):
                   "/admin/seller/analytics")
     TICKET_PATHS = "path /admin/tickets /admin/tickets/*"
 
-    def _caddyfile(self) -> str:
-        return yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["x-malibu-templates"]["caddyfile"]
+    def _caddyfiles(self) -> tuple[str, str]:
+        templates = yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["x-malibu-templates"]
+        return templates["caddyfile"], templates["ops_caddyfile"]
 
     def test_committed_routes_pass(self) -> None:
-        self.assertEqual(ctc.check_prod_caddy_routes(self._caddyfile()), [])
+        self.assertEqual(ctc.check_prod_caddy_routes(*self._caddyfiles()), [])
+
+    def test_sites_stay_in_their_own_file(self) -> None:
+        public, ops = self._caddyfiles()
+        instance = ops[ops.index("http://:8080 {"):]
+        for label, files in (("instance site in the public file", (public + instance, ops)),
+                             ("no instance site", (public, ops.replace(instance, ""))),
+                             ("files swapped", (ops, public)),
+                             ("empty ops file", (public, ""))):
+            with self.subTest(label):
+                errs = ctc.check_prod_caddy_routes(*files)
+                self.assertTrue(any("top-level blocks must be exactly" in e for e in errs), errs)
 
     def test_route_mutations_fail(self) -> None:
-        base = self._caddyfile()
+        public, ops = self._caddyfiles()
         extra_handle = "    @more path {}\n    handle @more {{\n        {}\n    }}\n    handle @admin_tickets {{"
         cases = [
             ("public wildcard under /admin", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " /admin/*"),
@@ -1448,8 +1495,8 @@ class ProdCaddyRoutesTest(unittest.TestCase):
         ]
         for label, (old, new), want in cases:
             with self.subTest(label):
-                self.assertEqual(base.count(old), 1, label)
-                errs = ctc.check_prod_caddy_routes(base.replace(old, new))
+                self.assertEqual(public.count(old) + ops.count(old), 1, label)
+                errs = ctc.check_prod_caddy_routes(public.replace(old, new), ops.replace(old, new))
                 self.assertTrue(any(want in e for e in errs), errs)
 
     def test_check_prod_reports_route_errors(self) -> None:
@@ -1734,7 +1781,7 @@ class StandbyComposeTest(unittest.TestCase):
             ),
             "caddy port 443:443": (
                 base.replace('      - "443:8443"\n', '      - "443:443"\n'),
-                "caddy: ports must be ['443:8443', '8080:8080']",
+                "caddy: ports must be ['443:8443']",
             ),
             "caddy XDG_DATA_HOME /data": (
                 base.replace("      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n", "      XDG_DATA_HOME: /data\n"),
@@ -1769,8 +1816,13 @@ class StandbyComposeTest(unittest.TestCase):
                 "netns must mount peer-key:/run/malibu-peer:ro",
             ),
             "gateway missing replication role": (
-                base.replace('      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "primary"\n', ""),
-                "MACPROVIDER_GATEWAY_REPLICATION_ROLE='primary'",
+                base.replace('      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "auto"\n', ""),
+                "MACPROVIDER_GATEWAY_REPLICATION_ROLE='auto'",
+            ),
+            "gateway with a fixed role": (
+                base.replace('      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "auto"\n',
+                             '      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "primary"\n'),
+                "MACPROVIDER_GATEWAY_REPLICATION_ROLE='auto'",
             ),
             "gateway missing peer seed file": (
                 base.replace('      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"\n', ""),

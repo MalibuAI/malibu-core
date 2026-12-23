@@ -248,7 +248,7 @@ func fetchAndVerifyFencedManifest(
 }
 
 func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[string]string, stdout, stderr io.Writer) int {
-	summary, err := runSyncFinalCore(ctx, repl, dbs, stderr)
+	summary, err := runSyncFinalCore(ctx, repl, dbs, nil, stderr)
 	if err != nil {
 		return exitFailed
 	}
@@ -259,7 +259,12 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 	return 0
 }
 
-func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[string]string, stderr io.Writer) (syncFinalSummary, error) {
+// runSyncFinalCore makes the final passes. following holds the followers of a
+// running standby, or nil: a follower that read its whole copy a short time
+// ago and has seen every change since asks only for the last ones. Any other
+// reads its copy again, which takes as long as the database is large while no
+// primary serves.
+func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[string]string, following map[string]*replica.Follower, stderr io.Writer) (syncFinalSummary, error) {
 	id, err := repl.peerIdentity()
 	if err != nil {
 		fmt.Fprintf(stderr, "sync-final: peer identity: %v\n", err)
@@ -283,14 +288,17 @@ func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[stri
 		Databases: make(map[string]replica.Stats, len(names)),
 	}
 	for _, name := range names {
-		f := &replica.Follower{
-			Path:    dbs[name],
-			Name:    name,
-			BaseURL: repl.PeerURL,
-			Client:  client,
+		f := following[name]
+		if f == nil {
+			f = &replica.Follower{
+				Path:    dbs[name],
+				Name:    name,
+				BaseURL: repl.PeerURL,
+				Client:  client,
+			}
 		}
 		passCtx, cancel := context.WithTimeout(ctx, replicaPassTimeout)
-		st, err := f.SyncOnce(passCtx)
+		st, err := f.SyncFinal(passCtx)
 		cancel()
 		if err != nil {
 			fmt.Fprintf(stderr, "sync-final: sync %s failed: %v\n", name, err)

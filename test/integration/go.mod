@@ -1,6 +1,6 @@
 module github.com/augstar/macprovider-integration
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/augstar/macprovider-ehbp v0.0.0

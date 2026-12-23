@@ -160,9 +160,14 @@ limits:
   # seconds for a place (swarm seats longer), then get a retryable 429. Keys match like
   # model_max_output_tokens. Read at startup; a change needs a restart. Do not
   # limit a model that is in the coordinator's routing.model_classes.
+  # The optional long_prompt_* pair, set together, also limits how many of those
+  # requests may have an estimated prompt of long_prompt_tokens or more, so long
+  # prompts of unfunded accounts cannot take every shared place.
   # model_shared_concurrency:
   #   example-org/example-model:
   #     max_in_flight: 2
+  #     long_prompt_tokens: 8000
+  #     long_prompt_max_in_flight: 1
   #     exempt_account_ids: [acct_example]
   model_shared_concurrency: {}
 
@@ -321,6 +326,10 @@ cors:
 #   cache_key_secret: env:MALIBU_ROUTER_CACHE_KEY_SECRET
 #   breaker_failure_threshold: 5
 #   breaker_cooldown_s: 30
+#   # Send request bodies of 64 KiB and more gzip-compressed to relay targets
+#   # (/_relay/ base URLs). Only when every relay decodes gzip request bodies.
+#   # Older gateway versions refuse this key: remove it before a rollback.
+#   relay_request_gzip: false
 #   discovery:
 #     enabled: false
 #     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities

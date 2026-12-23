@@ -128,7 +128,11 @@ relay:
 
 ws:
   write_buffer_size: 64
+  # Per handshake message.
   handshake_timeout_s: 10
+  # Total time the coordinator waits on the client during one provider
+  # handshake. No message extends it.
+  handshake_total_timeout_s: 15
   write_timeout_s: 10
   max_frame_bytes: 4194304
   max_unauthenticated_conn: 64
@@ -136,6 +140,10 @@ ws:
 admission:
   pinned_only: false
   provisional_admission_rate_per_hour: 10
+  # New provisional provider IDs admitted per source in any rolling 60
+  # minutes, keyed on the IPv4 address or the IPv6 /64 prefix. A loopback
+  # source is exempt. 0 disables the per-source budget.
+  provisional_admission_rate_per_source_per_hour: 8
   provisional_pool_max: 100
   provisional_quota_per_hour: 100
   # 0 = unlimited for authenticated providers with rewards trust_tier=trusted.
@@ -229,6 +237,12 @@ auth:
   # Public onboarding escape hatch. Keep false for local/invite-only configs;
   # set true only when clean tokenless provisional installs should self-mint.
   allow_tokenless_provisional_bootstrap: false
+  # Applies only with require_provider_tokens: true. A provider session is
+  # admitted only with a validated provider token, or through a first-message
+  # mint backed by a referral code. The v2 credential-bootstrap exchange is
+  # served as before. Other tokenless sessions close with
+  # "provider_token_required".
+  require_credential_for_admission: true
 
 storage:
   db_path: "coordinator.db"

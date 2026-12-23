@@ -1673,6 +1673,34 @@ func (s *Store) BootstrapIdentityExists(ctx context.Context, providerID string) 
 	return s.AdmissionIdentityExists(ctx, providerID)
 }
 
+// CheckBootstrapRecovery reports whether a credential bootstrap that carries
+// no referral code can still succeed for this identity: MintBootstrapToken
+// then needs a stored, unconfirmed identity with the same receipt key. It is
+// one read by primary key and returns the error the mint would return, with one
+// exception: without an identity row it returns ErrReferralRequired even when
+// the ID has operator-issued token history, which the mint refuses with
+// ErrBootstrapIdentityMismatch (that history has no index by provider). A nil
+// result decides nothing else; the mint repeats every check.
+func (s *Store) CheckBootstrapRecovery(ctx context.Context, providerID string, receiptPubkey []byte) error {
+	var storedPubkey []byte
+	var confirmedAt, operatorRevokedAt sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+SELECT receipt_pubkey, confirmed_at, operator_revoked_at
+  FROM provider_bootstrap_identities
+ WHERE provider_id = ?`, providerID).Scan(&storedPubkey, &confirmedAt, &operatorRevokedAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrReferralRequired
+	case err != nil:
+		return err
+	case !bytes.Equal(storedPubkey, receiptPubkey):
+		return ErrBootstrapIdentityMismatch
+	case operatorRevokedAt.Valid || confirmedAt.Valid:
+		return ErrBootstrapTokenUsed
+	}
+	return nil
+}
+
 // AdmissionIdentityExists distinguishes an identity that has never enrolled
 // from a durable binding that is inactive or operator-revoked. Callers must
 // never downgrade an existing binding to self-declared or live-pool identity.

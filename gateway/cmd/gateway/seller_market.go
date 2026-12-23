@@ -19,6 +19,8 @@ const (
 	sellerRoutingHeaderTimeout = 10 * time.Minute
 	sellerProbeTimeout         = 30 * time.Second
 	sellerStartupCheckTimeout  = 10 * time.Second
+	sellerStartupCheckAttempts = 4
+	sellerStartupCheckPause    = 500 * time.Millisecond
 	// sellerCapabilityAccount is a reserved, never-funded seller account
 	// the startup check reads to prove the Coordinator seller ledger answers.
 	sellerCapabilityAccount = "seller_startup_capability_check"
@@ -66,10 +68,7 @@ func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient 
 	if err != nil {
 		return nil, nil, err
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, sellerStartupCheckTimeout)
-	_, err = ledger.Summary(checkCtx, sellerCapabilityAccount, 1)
-	cancel()
-	if err != nil {
+	if err = checkSellerLedger(ctx, ledger); err != nil {
 		return nil, nil, fmt.Errorf("coordinator seller ledger check: %w", err)
 	}
 	selfServe := mc.SelfServe
@@ -102,6 +101,25 @@ func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient 
 		_ = store.Close()
 	}
 	return sm, stop, nil
+}
+
+// checkSellerLedger proves that the Coordinator seller ledger answers. A
+// failure keeps the marketplace off until the next start, so a short one is
+// tried again, within one sellerStartupCheckTimeout.
+func checkSellerLedger(ctx context.Context, ledger *sellermarket.LedgerClient) error {
+	ctx, cancel := context.WithTimeout(ctx, sellerStartupCheckTimeout)
+	defer cancel()
+	for attempt := 1; ; attempt++ {
+		_, err := ledger.Summary(ctx, sellerCapabilityAccount, 1)
+		if err == nil || attempt == sellerStartupCheckAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(sellerStartupCheckPause):
+		}
+	}
 }
 
 // warnPartnerAccountsDrift logs when the deprecated partner_accounts list

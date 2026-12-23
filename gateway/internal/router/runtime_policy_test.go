@@ -579,6 +579,59 @@ func TestRuntimePolicyPollerColdStartEndpointsAndHotReload(t *testing.T) {
 	}
 }
 
+func TestRuntimePolicyLongPromptLimit(t *testing.T) {
+	entry := func(fields string) *gatewayPolicyLimits {
+		var l gatewayPolicyLimits
+		if err := json.Unmarshal([]byte(`{"model_shared_concurrency":{"M":{"max_in_flight":5`+fields+`}}}`), &l); err != nil {
+			t.Fatal(err)
+		}
+		return &l
+	}
+	measured := map[string]config.ModelSharedConcurrency{"m": {MaxInFlight: 7, LongPromptTokens: 8000, LongPromptMaxInFlight: 3}}
+	for _, tc := range []struct {
+		name, fields string
+		base         map[string]config.ModelSharedConcurrency
+		tokens       int64
+		max          int
+		wantClamped  bool
+		wantErr      string
+	}{
+		{name: "omitted keeps the measured pair", base: measured, tokens: 8000, max: 3},
+		{name: "omitted without a measured pair"},
+		{name: "one field overrides", fields: `,"long_prompt_max_in_flight":4`, base: measured, tokens: 8000, max: 4},
+		{name: "both set", fields: `,"long_prompt_tokens":100,"long_prompt_max_in_flight":1`, tokens: 100, max: 1},
+		{name: "zero turns it off", fields: `,"long_prompt_max_in_flight":0`, base: measured},
+		{name: "measured places above the policy maximum", base: map[string]config.ModelSharedConcurrency{"m": {MaxInFlight: 9, LongPromptTokens: 8000, LongPromptMaxInFlight: 6}}, tokens: 8000, max: 5, wantClamped: true},
+		{name: "explicit places above the maximum", fields: `,"long_prompt_max_in_flight":6`, base: measured, wantErr: "<= max_in_flight"},
+		{name: "half a pair", fields: `,"long_prompt_tokens":100`, wantErr: "set together"},
+		{name: "negative", fields: `,"long_prompt_tokens":-1`, base: measured, wantErr: "must be >= 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := &RuntimePolicy{Limits: config.LimitsConfig{ModelSharedConcurrency: tc.base}}
+			var clamped []string
+			err := applyPolicyLimits(entry(tc.fields), next, &clamped)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.Limits = cloneLimitsConfig(next.Limits)
+			next.rebuildLookups()
+			rule := next.normalizedSharedSlots["m"]
+			if rule.MaxInFlight != 5 || rule.LongPromptTokens != tc.tokens || rule.LongPromptMaxInFlight != tc.max {
+				t.Fatalf("rule=%+v", rule)
+			}
+			if got := slices.Contains(clamped, "limits.model_shared_concurrency"); got != tc.wantClamped {
+				t.Fatalf("clamped=%v want %t", clamped, tc.wantClamped)
+			}
+		})
+	}
+}
+
 func TestRuntimePolicyModelSharedConcurrencyHotResize(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

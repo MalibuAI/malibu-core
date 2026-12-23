@@ -156,6 +156,19 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	if repl.Auto {
+		readRole := prepareAutoRole
+		if *checkOnly {
+			readRole = checkAutoRole
+		}
+		role, err := readRole(replDBs)
+		if err != nil {
+			slog.Error("replication: the databases on disk fit no role", "error", err)
+			os.Exit(1)
+		}
+		repl.Role = role
+		slog.Info("replication: automatic role", "role", role)
+	}
 	if repl.Role == roleStandby {
 		// A standby never opens the store (that would migrate the copy),
 		// takes no instance lock and starts no listener for buyers.
@@ -169,7 +182,12 @@ func main() {
 			slog.Info("replication standby: options valid", "peer", repl.PeerURL, "databases", len(replDBs))
 			return
 		}
-		os.Exit(runStandbyWithControlKeys(ctx, repl, replDBs, standbyControlKeysFromConfig(&cfg)))
+		code := runStandbyWithControlKeys(ctx, repl, replDBs, standbyControlKeysFromConfig(&cfg))
+		if code != exitStandbyPromoted {
+			os.Exit(code)
+		}
+		slog.Info("replication: promoted; starting as the primary")
+		repl.Role = rolePrimary
 	}
 	if err := refuseStandbyCopies(localDatabases(&cfg)); err != nil {
 		slog.Error("refusing to open a standby copy", "error", err)
@@ -193,6 +211,22 @@ func main() {
 		}
 	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
+	var start *primaryStart
+	if repl.Auto && !*checkOnly {
+		start, err = newPrimaryStart(repl, replDBs, standbyControlKeysFromConfig(&cfg), journalDir)
+		if err != nil {
+			slog.Error("invalid replication options", "error", err)
+			os.Exit(1)
+		}
+		outcome, err := start.run(ctx)
+		if err != nil {
+			slog.Error("replication: cannot decide whether to serve", "error", err)
+			os.Exit(1)
+		}
+		if outcome != startServe {
+			os.Exit(0)
+		}
+	}
 	// From here a startup failure sets exitCode and returns, so the deferred
 	// closes (sources, storage, journal, instance lock) run first; this
 	// defer, registered before them, exits last.
@@ -404,69 +438,87 @@ func main() {
 		})
 	}
 	if repl.Role == rolePrimary {
+		fenceHooks := router.ReplicationFenceHooks{
+			Role:        rolePrimary,
+			BeforeFence: func(ctx context.Context, skip bool) ([]string, error) { return prepareFence(ctx, replSources, skip) },
+			SetFenced: func(fenced bool) {
+				for _, src := range replSources {
+					src.SetFenced(fenced)
+				}
+			},
+			Generations: func() map[string]string {
+				out := make(map[string]string, len(replSources))
+				for name, src := range replSources {
+					out[name] = src.Identity().String()
+				}
+				return out
+			},
+			DemoteReset: func(demoteCtx context.Context) ([]string, error) {
+				_ = demoteCtx
+				bgCancel()
+				lifecycleMu.Lock()
+				rtr := activeRouter
+				lifecycleMu.Unlock()
+				if rtr != nil {
+					rtr.StopBackgroundLoops()
+				}
+				// Abort before closing stores or wiping files if a peer
+				// replication pass still holds a source open.
+				if err := closePeerServerErr(); err != nil {
+					return nil, fmt.Errorf("close peer server: %w", err)
+				}
+				if err := closeSourcesErr(); err != nil {
+					return nil, fmt.Errorf("close replication sources: %w", err)
+				}
+				if rtr != nil {
+					drainCtx, drainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
+					var drainWG sync.WaitGroup
+					drainWG.Add(3)
+					go func() {
+						defer drainWG.Done()
+						rtr.DrainRealtimeSessions(drainCtx)
+					}()
+					go func() {
+						defer drainWG.Done()
+						rtr.DrainDemandTelemetry(drainCtx)
+					}()
+					go func() {
+						defer drainWG.Done()
+						rtr.DrainSupportBackground(drainCtx)
+					}()
+					drainWG.Wait()
+					drainCancel()
+				}
+				closeSeller()
+				closeReadStore()
+				closeJournal()
+				closeStore()
+				if repl.Auto {
+					// Recorded before the first file goes: a restart in
+					// between finishes the removal.
+					if err := replica.WriteHandover(replDBs[mainDatabase], replica.HandoverDemoting); err != nil {
+						return nil, err
+					}
+					return wipeAndClearHandover(replDBs)
+				}
+				return wipeDemotedPrimaryDBs(localDatabases(&cfg))
+			},
+			TriggerShutdown: stop,
+		}
+		if repl.Auto {
+			peer, err := newPeerChecker(repl)
+			if err != nil {
+				slog.Error("replication primary: peer key", "error", err)
+				exitCode = 1
+				return
+			}
+			autoFenceHooks(&fenceHooks, peer, replDBs[mainDatabase], replSources[mainDatabase].Identity)
+		}
 		routerOpts = append(routerOpts,
 			router.WithReplicationMetrics(func() string {
 				return primaryReplicationMetrics(replSources)
 			}),
-			router.WithReplicationFence(router.ReplicationFenceHooks{
-				Role:        rolePrimary,
-				BeforeFence: func(ctx context.Context, skip bool) ([]string, error) { return prepareFence(ctx, replSources, skip) },
-				SetFenced: func(fenced bool) {
-					for _, src := range replSources {
-						src.SetFenced(fenced)
-					}
-				},
-				Generations: func() map[string]string {
-					out := make(map[string]string, len(replSources))
-					for name, src := range replSources {
-						out[name] = src.Identity().String()
-					}
-					return out
-				},
-				DemoteReset: func(demoteCtx context.Context) ([]string, error) {
-					_ = demoteCtx
-					bgCancel()
-					lifecycleMu.Lock()
-					rtr := activeRouter
-					lifecycleMu.Unlock()
-					if rtr != nil {
-						rtr.StopBackgroundLoops()
-					}
-					// Abort before closing stores or wiping files if a peer
-					// replication pass still holds a source open.
-					if err := closePeerServerErr(); err != nil {
-						return nil, fmt.Errorf("close peer server: %w", err)
-					}
-					if err := closeSourcesErr(); err != nil {
-						return nil, fmt.Errorf("close replication sources: %w", err)
-					}
-					if rtr != nil {
-						drainCtx, drainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
-						var drainWG sync.WaitGroup
-						drainWG.Add(3)
-						go func() {
-							defer drainWG.Done()
-							rtr.DrainRealtimeSessions(drainCtx)
-						}()
-						go func() {
-							defer drainWG.Done()
-							rtr.DrainDemandTelemetry(drainCtx)
-						}()
-						go func() {
-							defer drainWG.Done()
-							rtr.DrainSupportBackground(drainCtx)
-						}()
-						drainWG.Wait()
-						drainCancel()
-					}
-					closeSeller()
-					closeReadStore()
-					closeJournal()
-					closeStore()
-					return wipeDemotedPrimaryDBs(localDatabases(&cfg))
-				},
-				TriggerShutdown: stop,
-			}),
+			router.WithReplicationFence(fenceHooks),
 		)
 	}
 	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, routerOpts...)
@@ -640,6 +692,7 @@ func main() {
 				gens[name] = src.Identity().String()
 			}
 			return replica.PeerStatus{
+				Role:           replica.PeerRolePrimary,
 				Fenced:         gatewayRouter.ReplicationFenceDrained(),
 				InFlight:       gatewayRouter.InFlightBuyerRequests() + gatewayRouter.BackgroundWritersInFlight(),
 				JournalPending: pending,
@@ -658,6 +711,16 @@ func main() {
 		// Closed after the HTTP drain (defer order): a pass cut by the close
 		// rolls back on the standby, and the next primary serves the next.
 		defer closePeerServer()
+	}
+	if start != nil {
+		// Starting took a while. The peer listener is up, so from here on a
+		// peer that is asked to unfence sees this primary; one that did so
+		// before is seen here.
+		if reason, err := start.evaluate(ctx, 1); err != nil || reason != "" {
+			slog.Error("CRITICAL replication: the peer serves or cannot be judged; not opening for buyers", "reason", reason, "error", err)
+			exitCode = 1
+			return
+		}
 	}
 	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
 	var listenFailed atomic.Bool

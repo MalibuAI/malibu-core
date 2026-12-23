@@ -298,6 +298,8 @@ func runCoordinator() (exitCode int) {
 		Int("revoked_compatibility_set_count", len(cfg.Coordinator.CompatibilitySet.RevokedIDs)).
 		Msg("provider compatibility-set admission policy initialized")
 	warnDeprecatedCompatibilityFields(logger, cfg.Coordinator.CompatibilitySet)
+	warnGatewayServiceTokenStrength(logger, cfg)
+	warnHandshakeTimeouts(logger, cfg)
 	if err := tier2.Configure(cfg.Tier2, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "tier2: %v\n", err)
 		os.Exit(1)
@@ -1046,6 +1048,7 @@ func runCoordinator() (exitCode int) {
 	if cfg.Auth.RequireProviderTokens {
 		logger.Info().
 			Bool("allow_tokenless_provisional_bootstrap", cfg.Auth.AllowTokenlessProvisionalBootstrap).
+			Bool("require_credential_for_admission", cfg.Auth.RequireCredentialForAdmission).
 			Msg("provider WS token validation REQUIRED (auth.require_provider_tokens=true)")
 	} else {
 		logger.Info().Msg("provider WS token validation NOT required (auth.require_provider_tokens=false); tokenless provisional admissions will self-mint per SPEC-003 FR-C9")
@@ -4986,6 +4989,31 @@ func compatibilityPolicyModeForConfig(policy config.CompatibilitySetConfig) stri
 		return "unconfigured"
 	}
 	return "repository"
+}
+
+// warnGatewayServiceTokenStrength logs a warning when the gateway service
+// token does not meet the operator-key strength check. The log line carries
+// neither the token nor any property of it.
+func warnGatewayServiceTokenStrength(logger zerolog.Logger, cfg config.Config) {
+	if cfg.GatewayServiceTokenMeetsStrength() {
+		return
+	}
+	logger.Warn().
+		Str("event", "gateway_service_token_strength").
+		Msg("auth.gateway_service_token does not meet the operator-key strength check; replace it with a random value of the operator-key format")
+}
+
+// warnHandshakeTimeouts logs a warning when the per-message provider handshake
+// timeout is longer than the handshake total, which then ends the wait first.
+func warnHandshakeTimeouts(logger zerolog.Logger, cfg config.Config) {
+	if cfg.ProviderWSHandshakeTimeout() <= cfg.ProviderWSHandshakeTotalTimeout() {
+		return
+	}
+	logger.Warn().
+		Str("event", "ws_handshake_timeouts").
+		Int("handshake_timeout_s", cfg.WS.HandshakeTimeoutS).
+		Int("handshake_total_timeout_s", cfg.WS.HandshakeTotalTimeoutS).
+		Msg("ws.handshake_timeout_s is longer than ws.handshake_total_timeout_s; the total applies")
 }
 
 // warnDeprecatedCompatibilityFields keeps old configs loading while saying

@@ -672,7 +672,8 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
 		return
 	}
-	zeroBoundClass := req.OfflineClass == billing.RoutedOfflineClassUnlimited || req.OfflineClass == billing.RoutedOfflineClassFreeAccess
+	offlineClass := strings.TrimSpace(req.OfflineClass)
+	zeroBoundClass := offlineClass == billing.RoutedOfflineClassUnlimited || offlineClass == billing.RoutedOfflineClassFreeAccess
 	if strings.TrimSpace(req.HoldID) == "" || req.OfflineBoundCredits < 0 || (req.OfflineBoundCredits == 0 && !zeroBoundClass) || strings.TrimSpace(req.OfflineAdmittedAt) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "hold_id, offline_bound_credits, and offline_admitted_at are required")
 		return

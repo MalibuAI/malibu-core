@@ -8,7 +8,7 @@ import (
 )
 
 // Offline admission v2 (SPEC-005 §2.1d item 6): Unlimited, free access,
-// wholesale and the Unlimited stale/offline open-hold exemption (issue 405).
+// wholesale and the Unlimited offline open-hold exemption.
 
 func unlimitedLateAdmission(acct, req, holdID string, now, servedAt time.Time) RoutedLateAdmission {
 	return RoutedLateAdmission{
@@ -157,23 +157,23 @@ func TestOfflineUnlimitedHoldsTakeNoSlots(t *testing.T) {
 	}
 }
 
-// Issue 405: an orphaned Unlimited hold older than any live request stops
-// pinning the account's slots.
-func TestStaleUnlimitedHoldsStopCountingAsOpen(t *testing.T) {
+// A long live Unlimited request keeps its slot however old its hold is: a
+// routed request may run up to the reaper age, so only offline holds (served
+// already) are exempt from the open-request count.
+func TestLongLiveUnlimitedHoldsKeepCountingAsOpen(t *testing.T) {
 	store := openTestBillingStore(t)
 	enableUnlimitedSalesForTest(t, store)
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	subscribeUnlimitedForTest(t, store, "acct-stale", now)
+	subscribeUnlimitedForTest(t, store, "acct-long", now)
 	for i := 0; i < 2*UnlimitedSlotsPerSeat; i++ {
-		if _, err := admitUnlimitedTest(t, store, "acct-stale", "stale-"+lateHoldID(i), unlimitedTestModel, now); err != nil {
+		if _, err := admitUnlimitedTest(t, store, "acct-long", "long-"+lateHoldID(i), unlimitedTestModel, now); err != nil {
 			t.Fatalf("admit %d: %v", i, err)
 		}
 	}
-	if _, err := admitUnlimitedTest(t, store, "acct-stale", "stale-busy", unlimitedTestModel, now.Add(time.Minute)); !errors.Is(err, ErrUnlimitedSlotsBusy) {
-		t.Fatalf("fresh open holds must fill the slots: %v", err)
-	}
-	if h, err := admitUnlimitedTest(t, store, "acct-stale", "stale-after", unlimitedTestModel, now.Add(unlimitedStaleOpenHoldAge+time.Minute)); err != nil || !h.UnlimitedApplied {
-		t.Fatalf("orphaned holds older than %s must not pin the slots: %+v err=%v", unlimitedStaleOpenHoldAge, h, err)
+	for _, later := range []time.Duration{time.Minute, 45 * time.Minute, 2 * time.Hour} {
+		if _, err := admitUnlimitedTest(t, store, "acct-long", "long-busy-"+later.String(), unlimitedTestModel, now.Add(later)); !errors.Is(err, ErrUnlimitedSlotsBusy) {
+			t.Fatalf("open holds %s old must still fill the slots: %v", later, err)
+		}
 	}
 }
 

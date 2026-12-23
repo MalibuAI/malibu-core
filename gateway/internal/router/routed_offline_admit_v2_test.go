@@ -3,7 +3,9 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -328,7 +330,149 @@ func TestRoutedDispatchSurvivesPoolzOutageOnlyWithOfflineAdmit(t *testing.T) {
 			t.Fatalf("poolz %d survived", code)
 		}
 	}
+	for _, code := range []int{http.StatusNotFound, http.StatusTooManyRequests} {
+		if h.srv.routedDispatchSurvivesPoolzOutage(&poolzStatusError{code: code}) {
+			t.Fatalf("poolz %d survived: the coordinator is up", code)
+		}
+	}
+	if h.srv.routedDispatchSurvivesPoolzOutage(errors.New("invalid character '<' looking for beginning of value")) {
+		t.Fatal("an unreadable /poolz answer survived")
+	}
+	if h.srv.routedDispatchSurvivesPoolzOutage(&url.Error{Op: "Get", URL: "http://coord/poolz", Err: context.Canceled}) {
+		t.Fatal("a cancelled caller survived")
+	}
 	if !h.srv.routedDispatchSurvivesPoolzOutage(&poolzStatusError{code: http.StatusBadGateway}) {
 		t.Fatal("poolz 502 did not survive")
+	}
+	if !h.srv.routedDispatchSurvivesPoolzOutage(&url.Error{Op: "Get", URL: "http://coord/poolz", Err: errors.New("connection refused")}) {
+		t.Fatal("an unreachable coordinator did not survive")
+	}
+}
+
+// An ambiguous first admit's cancel stops the same request id from being
+// admitted offline afterwards (an id-less retry that adopted it would
+// otherwise be served under a new hold whose late admit finds the request
+// settled by the cancel, and go uncharged), also after a restart.
+func TestAmbiguousAdmitCancelBlocksOfflineReadmit(t *testing.T) {
+	coord := newOfflineCoordinator(t)
+	dir := t.TempDir()
+	h := newOfflineHarness(t, coord, "", dir, true)
+	h.startup(t)
+	h.eligibleAdmit("acct", "k1", 10_000_000, nil)
+	first := offlineAdmitReq("acct", "rid", "k1", 1, 1)
+	h.srv.journalAmbiguousAdmitCancel(first, outage)
+	if _, ok := h.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "rid", "k1", 1, 1), outage, ""); ok {
+		t.Fatal("request admitted offline after its first admit was cancelled as ambiguous")
+	}
+	if h.srv.offlineAdmit.outcomes["refused_duplicate_request"] != 1 {
+		t.Fatalf("outcomes %v", h.srv.offlineAdmit.outcomes)
+	}
+	// A scan before the cancel is sealed keeps it.
+	if _, err := h.srv.RecoverSettlementJournal(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "rid", "k1", 1, 1), outage, ""); ok {
+		t.Fatal("admitted after a recovery scan")
+	}
+	// After the grace the cancel is sent and sealed; a restarted process
+	// still refuses the request id from the journal.
+	h.advance(5 * time.Minute)
+	if _, err := h.srv.RecoverSettlementJournal(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(h.unsealed(t)); n != 0 {
+		t.Fatalf("cancel not sealed: %d unsealed", n)
+	}
+	_ = h.jnl.Close()
+	h2 := newOfflineHarness(t, coord, "", dir, true)
+	h2.startup(t)
+	h2.eligibleAdmit("acct", "k1", 10_000_000, nil)
+	if _, ok := h2.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "rid", "k1", 1, 1), outage, ""); ok {
+		t.Fatal("admitted after a restart")
+	}
+	if _, ok := h2.srv.tryRoutedOfflineAdmit(offlineAdmitReq("acct", "other", "k1", 1, 1), outage, ""); !ok {
+		t.Fatalf("an unrelated request refused: %v", h2.srv.offlineAdmit.outcomes)
+	}
+}
+
+// A first admit that never reached the coordinator (refused connection)
+// journals no cancel: no hold can exist, and an outage would otherwise fill
+// the journal and the recovery passes with useless closes.
+func TestAmbiguousAdmitCancelSkippedWhenNeverConnected(t *testing.T) {
+	coord := newOfflineCoordinator(t)
+	h := newOfflineHarness(t, coord, "", "", false)
+	h.startup(t)
+	coord.srv.Close() // connection refused from now on
+	req := offlineAdmitReq("acct", "rid-down", "k1", 1, 1)
+	_, admitErr := h.srv.admitRoutedBilling(context.Background(), req)
+	if admitErr == nil || !routedOfflineTrigger(admitErr) || !admitErr.NeverConnected {
+		t.Fatalf("admit against a closed coordinator: %+v", admitErr)
+	}
+	h.srv.journalAmbiguousAdmitCancel(req, admitErr)
+	if n := len(h.unsealed(t)); n != 0 {
+		t.Fatalf("cancel journaled for a never-connected admit: %d records", n)
+	}
+	// A 5xx or a timeout is ambiguous and still journals the cancel.
+	h.srv.journalAmbiguousAdmitCancel(req, &routedBillingHTTPError{Status: 503, RawStatus: 503})
+	if n := len(h.unsealed(t)); n != 1 {
+		t.Fatalf("cancel for a 503 admit: %d records", n)
+	}
+}
+
+// EHBP cannot serve Unlimited: offline admit refuses the Unlimited class
+// there before it reserves units or writes a record.
+func TestOfflineUnlimitedClassRefusedOnEHBP(t *testing.T) {
+	coord := newOfflineCoordinator(t)
+	h := newOfflineHarness(t, coord, "", "", true)
+	h.startup(t)
+	h.v2Unlimited("ul", "k", 1_000, 250_000, 1)
+	req := offlineAdmitReq("ul", "ehbp-1", "k", 10, 10)
+	req.offlineNoUnlimited = true
+	if _, ok := h.srv.tryRoutedOfflineAdmit(req, outage, ""); ok {
+		t.Fatal("Unlimited admitted offline on EHBP")
+	}
+	if got := h.srv.offlineAdmit.accountUnits("ul", routedOfflineClassUnlimited); got != 0 || len(h.unsealed(t)) != 0 {
+		t.Fatalf("units %d records %d after an EHBP refusal", got, len(h.unsealed(t)))
+	}
+	if _, ok := h.srv.tryRoutedOfflineAdmit(offlineAdmitReq("ul", "plain-1", "k", 10, 10), outage, ""); !ok {
+		t.Fatal("plaintext Unlimited refused")
+	}
+}
+
+// Refusals clear only what they speak for: an Unlimited pacing refusal
+// keeps the account's prepaid snapshot; reaching the global free limit (or
+// a free answer withholding the counts) stops free offline admits on every
+// account.
+func TestOfflineSnapshotRefusalScope(t *testing.T) {
+	coord := newOfflineCoordinator(t)
+	h := newOfflineHarness(t, coord, "", "", true)
+	h.startup(t)
+	s := h.srv
+	h.v2Prepaid("a", "k", 10_000_000, false, v2Tiers(), 1_000_000)
+	h.v2Unlimited("a", "ku", 1_000, 0, 1)
+	s.observeRoutedAdmitForOffline(offlineAdmitReq("a", "busy", "ku", 1, 1), routedBillingAdmitResponse{},
+		&routedBillingHTTPError{Status: 429, RawStatus: 429, RawCode: "plan_slots_busy"})
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("a", "p1", "k", 1, 1), outage, ""); !ok {
+		t.Fatalf("prepaid dropped by an Unlimited refusal: %v", s.offlineAdmit.outcomes)
+	}
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("a", "u1", "ku", 1, 1), outage, ""); ok {
+		t.Fatal("Unlimited admitted after plan_slots_busy")
+	}
+
+	h.v2Free("f1", "k", 5, 100)
+	h.v2Free("f2", "k", 5, 100)
+	s.observeRoutedAdmitForOffline(freeOfflineReq("f3", "gl", "k"), routedBillingAdmitResponse{},
+		&routedBillingHTTPError{Status: 429, RawStatus: 429, RawCode: "free_access_global_limit"})
+	if _, ok := s.tryRoutedOfflineAdmit(freeOfflineReq("f1", "fr1", "k"), outage, ""); ok {
+		t.Fatal("free admitted offline after the global limit was reached")
+	}
+	h.v2Free("f2", "k", 5, 100) // a fresh eligible answer reports the counts again
+	if _, ok := s.tryRoutedOfflineAdmit(freeOfflineReq("f2", "fr2", "k"), outage, ""); !ok {
+		t.Fatalf("free refused after a fresh answer: %v", s.offlineAdmit.outcomes)
+	}
+	req := freeOfflineReq("f4", "nl", "k")
+	s.observeRoutedAdmitForOffline(req, routedBillingAdmitResponse{HoldID: req.HoldID, Funding: "prepaid", FreeAccessApplied: true}, nil)
+	if _, ok := s.tryRoutedOfflineAdmit(freeOfflineReq("f2", "fr3", "k"), outage, ""); ok {
+		t.Fatal("free admitted after an answer that withheld the counts")
 	}
 }

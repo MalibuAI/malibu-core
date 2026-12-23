@@ -6,9 +6,9 @@
 **Change log v0.9.184 (2026-12-23):** `SPEC-006-R030` item 3, offline admit (the gateway side of SPEC-005 v0.6.81): routed requests keep being served through a coordinator outage of minutes.
 
 - **Classes:** Unlimited (fast lane, bounded by the coordinator's fair-use headroom), free access (bounded by the daily requests left), wholesale (member rates) and long-context requests (priced with the coordinator's prefill tiers) are admitted offline, from admit answers with `offline_admit_version >= 2`; a coordinator before v2 keeps the v0.9.150 behaviour. A bound above the coordinator's `late_admit_max_credits` is refused.
-- **Drain:** offline replay has its own pacing (`router_backend.offline_admit.recovery_batch_limit` 2000, `recovery_concurrency` 4, `recovery_max_per_second` 50), probes with one late admit, stops at the first unavailable answer and runs passes back to back while a backlog drains. `max_open_holds_per_account` defaults to 500 (was 50) and `max_open_holds_total` to 50000 (was 5000).
-- **Outage dispatch:** with offline admit on, a routed model keeps routed dispatch when `/poolz` has no recent answer, and a routed admit stops paying the coordinator retry budget once the coordinator is known down.
-- **Orphaned holds:** every first routed or EHBP admit carries a gateway `hold_id`, also with offline admit off; an ambiguous first admit (transport error or `5xx`) that is not admitted offline journals a zero cancel of that hold, so a hold the coordinator committed is closed at zero rather than reaped at its bound.
+- **Drain:** offline replay has its own pacing (`router_backend.offline_admit.recovery_batch_limit` 2000, `recovery_concurrency` 4, `recovery_max_per_second` 50), probes with one late admit, stops at the first unavailable answer and starts the next pass 1 s after the last while a backlog drains (about 45 records per second per gateway). `max_open_holds_per_account` defaults to 500 (was 50) and `max_open_holds_total` to 50000 (was 5000).
+- **Outage dispatch:** with offline admit on, a routed model keeps routed dispatch when `/poolz` has no recent answer because the coordinator looks down (no answer or `5xx`), and a routed admit stops paying the coordinator retry budget once the coordinator is known down.
+- **Orphaned holds:** every first routed or EHBP admit carries a gateway `hold_id`, also with offline admit off; an ambiguous first admit (transport error other than a failed dial, or `5xx`) that is not admitted offline journals a zero cancel of that hold, so a hold the coordinator committed is closed at zero rather than reaped at its bound; that request id is then never admitted offline.
 - **Metrics:** `gateway_routed_offline_class_units{class}`, `gateway_routed_offline_replay_pending`, `gateway_routed_offline_replay_rate_hz`, `gateway_routed_offline_replay_passes_stopped_total{reason}`.
 
 **Change log v0.9.183 (2026-12-23):** With the automatic role, a handoff no longer waits for running answers. They end on the gateway where they began, and what they still read and write runs on the new primary's databases.
@@ -6882,7 +6882,13 @@ later phases.
      retry: recovery sends it after the ambiguous-close grace, so a hold the
      coordinator committed before the answer was lost is closed at zero
      instead of being reaped at its bound three hours later; `404` or `409`
-     seal it.
+     seal it. No cancel is journaled when the admit provably never reached
+     the coordinator (a failed dial or a refused connection: no hold can
+     exist), nor while the journal is at or above half its byte cap. Once a
+     cancel is journaled, that request id is never admitted offline (an
+     id-less retry that adopted it would otherwise be served under a new
+     hold whose late admit finds the request settled by the cancel): the
+     journal scan lists cancelled request ids with the offline records.
 
      *Snapshots.* An admit answer is offline-eligible for one class:
      `prepaid` (no `offline_class`): `offline_eligible: true`, funding
@@ -6902,8 +6908,13 @@ later phases.
      per (account, key, model) the class and the answer's rates; process-wide
      `free_access_global_remaining` and, from a v2 answer,
      `long_context_prefill_tiers`. An answer that is not eligible drops its
-     class's account numbers and the (account, key, model) entry; any
-     definite `4xx` refusal drops the account. A coordinator before v2 sends
+     class's account numbers and the (account, key, model) entry, and a free
+     answer that is not eligible also sets the process-wide free count to
+     `0` until an eligible free answer reports it again. A definite `4xx`
+     refusal drops the account, except `plan_slots_busy` and
+     `plan_slow_lane_paced` (drop only the Unlimited class) and
+     `free_access_daily_limit` and `free_access_global_limit` (drop only the
+     free class; the global limit also sets the free count to `0`). A coordinator before v2 sends
      none of the v2 fields, so only the v0.9.150 prepaid class (no wholesale)
      is ever admitted offline from its answers.
 
@@ -6921,7 +6932,10 @@ later phases.
      or a paid request names the free model; the request is a clamped
      retry, carries video input, is a spillover attempt or a non-final
      `models[]` candidate (the final candidate may be admitted offline), or
-     follows an Unlimited slow-lane wait; the journal is unavailable or at
+     follows an Unlimited slow-lane wait; the entry is of the `unlimited`
+     class and the request is on EHBP (which cannot serve Unlimited); the
+     request id's first admit was cancelled as ambiguous (above); the
+     journal is unavailable or at
      or above half its byte cap; the account already has
      `max_open_holds_per_account` (default `500` since v0.9.184, was `50`;
      `[1, 10000]`) or the process `max_open_holds_total` (default `50000`
@@ -6976,8 +6990,10 @@ later phases.
 
      *Outage dispatch (v0.9.184, only with the flag on).* A routed model
      keeps its routed dispatch when `/poolz` has no answer young enough to
-     serve (the coordinator is down: the fleet cannot serve either); a
-     `/poolz` `401` or `403` still fails closed. The coordinator retry
+     serve because the coordinator looks down (no HTTP answer, or a `5xx`):
+     the fleet cannot serve either. Any `/poolz` `4xx`, an unreadable answer
+     or a cancelled caller still fails closed, so a coordinator that is up
+     never has its fleet bypassed at routed rates. The coordinator retry
      transport marks the coordinator down once one call has spent its whole
      retry budget on dial failures; while it is down a routed admit gets a
      single attempt (other calls keep the budget), and the first call that
@@ -7025,15 +7041,26 @@ later phases.
      first replay of a pass runs alone as a probe; the pass stops starting
      replays at the first unavailable answer (transport, `5xx` or `429` on a
      late admit or a close) and when too little of its deadline is left for
-     one to finish; a replay (late admit and close) slower than 250 ms
+     one to finish (`2 × routedBillingTimeout + 1 s`; with the 30 s recovery
+     pass and the main recovery work first, a pass replays for at most about
+     19 s, so at most about 950 records at the default rate); a replay (late admit and close) slower than 250 ms
      halves the rate (not
      below 5 per second) for the rest of the pass. While a pass both settled
-     records and left some pending, the next pass starts after
-     `max(1 s, the pass's duration)` (at most the recovery interval) instead
-     of the interval. At the defaults a 3-minute outage backlog of a busy
-     gateway (a few thousand records) drains in about a minute after the
-     grace window, two coordinator write transactions per record, leaving
-     the coordinator's single writer free for most of each second. On a live
+     records and left some pending, the next pass starts 1 s after it ends
+     (at most the recovery interval) instead of the interval; a pass whose
+     probe found the coordinator still down does not, so the first pass
+     after it returns may wait up to one interval. At the defaults a gateway
+     drains about 45 records per second: 3,600 records (a 3-minute outage
+     at 20 offline admits per second) settle about 80 s after the grace
+     window, two short coordinator write transactions per record (at most
+     about 100 per second per gateway, so per colour when both run), leaving
+     the coordinator's single writer free for most of each second. The
+     outage cap, not `max_open_holds_per_account`, usually bounds how many
+     requests an account is admitted offline: at the default
+     `max_credits_per_account` (1,000,000 credits) an account gets about 12
+     offline requests of 8,192 output tokens on a model whose output costs
+     10 credits a token (about 82,000 credits each), and hundreds on a cheap
+     one. On a live
      or adopted-peer pass a record whose last replay was an uncounted retry
      (late admit disabled or missing, an unavailable answer on the late
      admit or the close, or a hold found still in flight just before a bound

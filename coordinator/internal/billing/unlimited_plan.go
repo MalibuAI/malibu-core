@@ -285,14 +285,6 @@ type UnlimitedAdmit struct {
 	OfflineUnits int64
 }
 
-// unlimitedStaleOpenHoldAge is the age past which an active Unlimited hold
-// no longer counts as an open request at admission (slots, provisional
-// charges, reserved units): no live routed request lasts that long, so such
-// a hold is an orphan (a gateway lost its close) waiting for the reaper, and
-// must not pin the account at the allowance boundary (issue 405). Its close,
-// if it ever comes, still settles its real usage.
-const unlimitedStaleOpenHoldAge = 30 * time.Minute
-
 // UnlimitedPaceError is returned by admission while the account is in the
 // slow lane and its pacing clock is ahead of now.
 type UnlimitedPaceError struct {
@@ -1445,15 +1437,16 @@ func admitUnlimitedCheckTx(ctx context.Context, conn *sql.Conn, cfg config.Unlim
 		}
 	}
 
-	// Offline holds (late-admitted after the request was served) and stale
-	// orphans are not open requests: neither takes a slot nor blocks the
-	// boundary. Their closes record the usage.
-	staleCutoff := now.UTC().Add(-unlimitedStaleOpenHoldAge).Format(time.RFC3339Nano)
+	// Offline holds are not open requests: a gateway late-admits one only
+	// after the request was served and its routed grace window passed, so it
+	// neither takes a slot nor blocks the boundary; its close records the
+	// usage. Every other active hold counts, however old: a live routed
+	// request may last up to the reaper age.
 	rows, err := conn.QueryContext(ctx, `
 SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
   FROM routed_holds
  WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active'
-   AND offline = 0 AND created_at >= ?`, accountID, staleCutoff)
+   AND offline = 0`, accountID)
 	if err != nil {
 		return UnlimitedAdmit{}, fmt.Errorf("unlimited plan: active holds lookup: %w", err)
 	}

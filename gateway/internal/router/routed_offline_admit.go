@@ -253,10 +253,30 @@ func (st *routedOfflineAdmitState) countOverdraft(credits int64) {
 	st.mu.Unlock()
 }
 
-func (st *routedOfflineAdmitState) clearAccount(accountID string) {
+// clearOnRefusal applies a definite coordinator refusal (4xx) to the offline
+// snapshots: an Unlimited pacing refusal drops only the Unlimited class (the
+// plan is busy, the account's prepaid and free snapshots stay true), a free
+// access refusal drops only the free class (and, at the global limit, every
+// account's free headroom); any other refusal drops the account.
+func (st *routedOfflineAdmitState) clearOnRefusal(accountID, code string, now time.Time) {
 	st.mu.Lock()
-	delete(st.snapshots, accountID)
-	st.mu.Unlock()
+	defer st.mu.Unlock()
+	snap := st.snapshots[accountID]
+	switch code {
+	case "plan_slots_busy", "plan_slow_lane_paced":
+		if snap != nil {
+			snap.unlimitedAt = time.Time{}
+		}
+	case "free_access_daily_limit", "free_access_global_limit":
+		if snap != nil {
+			snap.freeAt = time.Time{}
+		}
+		if code == "free_access_global_limit" {
+			st.freeGlobal, st.freeGlobalAt = 0, now
+		}
+	default:
+		delete(st.snapshots, accountID)
+	}
 }
 
 // generation is the current state generation; a recovery pass reads it
@@ -347,6 +367,28 @@ func routedOfflineJournalSource(j SettlementJournal, peer bool) string {
 		return "peer:" + d.Dir()
 	}
 	return fmt.Sprintf("peer:%p", j)
+}
+
+// markRequestKnown records that (accountID, requestID) must never be admitted
+// offline by this process: its first admit was cancelled as ambiguous. The
+// journal scan (Scan's RoutedOfflineAdmitKeys) carries it after a restart.
+func (st *routedOfflineAdmitState) markRequestKnown(accountID, requestID string) {
+	if accountID == "" || requestID == "" {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.requests == nil {
+		st.requests = make(map[string]map[routedOfflineRequestKey]uint64)
+		st.scannedAt = make(map[string]time.Time)
+	}
+	set := st.requests[routedOfflineSelfSource]
+	if set == nil {
+		set = make(map[routedOfflineRequestKey]uint64)
+		st.requests[routedOfflineSelfSource] = set
+	}
+	st.gen++
+	set[routedOfflineRequestKey{accountID: accountID, requestID: requestID}] = st.gen
 }
 
 func (st *routedOfflineAdmitState) knownRequestLocked(accountID, requestID string) bool {
@@ -559,7 +601,7 @@ func (s *Server) observeRoutedAdmitForOffline(req routedBillingAdmitRequest, res
 	st := &s.offlineAdmit
 	if err != nil {
 		if err.RawStatus >= 400 && err.RawStatus < 500 {
-			st.clearAccount(req.AccountID)
+			st.clearOnRefusal(req.AccountID, err.RawCode, s.now())
 		}
 		return
 	}
@@ -568,6 +610,12 @@ func (s *Server) observeRoutedAdmitForOffline(req routedBillingAdmitRequest, res
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if !eligible {
+		if resp.FreeAccessApplied {
+			// The answer withholds the counts left (the account's or the
+			// global): stop admitting free requests offline on any account
+			// until an eligible free answer reports them again.
+			st.freeGlobal, st.freeGlobalAt = 0, now
+		}
 		snap := st.snapshots[req.AccountID]
 		if snap == nil {
 			return
@@ -825,7 +873,8 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 	} else if stale(entry.at) {
 		return refuseLocked("stale_snapshot")
 	}
-	if req.FreeAccess != (entry.class == routedOfflineClassFreeAccess) {
+	if req.FreeAccess != (entry.class == routedOfflineClassFreeAccess) ||
+		(req.offlineNoUnlimited && entry.class == routedOfflineClassUnlimited) {
 		return refuseLocked("model_not_eligible")
 	}
 	if entry.class != routedOfflineClassFreeAccess && routedOfflineFreeSKU(req.Model, entry.rates.normalizedModel) {

@@ -775,9 +775,21 @@ type ScanResult struct {
 	Segments  []SegmentState
 	// RoutedOfflineAdmitKeys lists every EffectRoutedOfflineAdmit key in the
 	// journal, sealed, quarantined or not, so a request id is never admitted
-	// offline twice.
+	// offline twice. It also lists, under the base request id, every request
+	// whose admit was cancelled as ambiguous (an EffectRoutedClose with
+	// settle reason admit_retry_ambiguous and request id
+	// "<request_id>:hold:<hold_id>"): such a request is never admitted
+	// offline either, or its late admit would find it settled by the cancel.
 	RoutedOfflineAdmitKeys []Key
 }
+
+// routedSettleReasonAdmitRetryAmbiguous and routedHoldRequestIDInfix name the
+// zero-credit cancel of an ambiguous routed admit (router package): request
+// id "<request_id>:hold:<hold_id>", settle reason admit_retry_ambiguous.
+const (
+	routedSettleReasonAdmitRetryAmbiguous = "admit_retry_ambiguous"
+	routedHoldRequestIDInfix              = ":hold:"
+)
 
 // Scan reads every segment oldest→newest and reduces it to the unsealed set.
 //
@@ -814,6 +826,7 @@ func (j *Journal) Scan() (ScanResult, error) {
 	quarantined := map[Key]bool{}
 	effects := map[Key]Record{}
 	seenEffect := map[Key]bool{}
+	ambiguousCancelBase := map[Key]string{}
 	var order []Key
 	segmentKeys := map[string][]Key{}
 	var lineScratch []byte
@@ -879,6 +892,11 @@ func (j *Journal) Scan() (ScanResult, error) {
 				if !seenEffect[key] {
 					seenEffect[key] = true
 					order = append(order, key)
+					if rec.Effect == EffectRoutedClose && rec.RoutedSettleReason == routedSettleReasonAdmitRetryAmbiguous {
+						if i := strings.LastIndex(rec.RequestID, routedHoldRequestIDInfix); i > 0 {
+							ambiguousCancelBase[key] = rec.RequestID[:i]
+						}
+					}
 					if !sealed[key] && !quarantined[key] {
 						effects[key] = rec
 					}
@@ -909,6 +927,10 @@ func (j *Journal) Scan() (ScanResult, error) {
 	for _, key := range order {
 		if key.Effect == EffectRoutedOfflineAdmit {
 			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys, key)
+		}
+		if base, ok := ambiguousCancelBase[key]; ok {
+			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys,
+				Key{AccountID: key.AccountID, RequestID: base, Effect: EffectRoutedOfflineAdmit})
 		}
 		if sealed[key] || quarantined[key] {
 			continue

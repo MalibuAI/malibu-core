@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -1056,6 +1057,11 @@ func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool
 }
 
 type routedBillingAdmitRequest struct {
+	// offlineNoUnlimited (never sent) marks a lane that cannot serve
+	// Unlimited (EHBP): offline admit refuses the unlimited class for it
+	// before reserving anything.
+	offlineNoUnlimited bool
+
 	HoldID               string `json:"hold_id,omitempty"`
 	AccountID            string `json:"account_id"`
 	RequestID            string `json:"request_id"`
@@ -1219,6 +1225,9 @@ type routedBillingHTTPError struct {
 	// ClampRetry marks the error of the clamped second admit attempt; an
 	// offline admit never follows it.
 	ClampRetry bool
+	// NeverConnected marks a transport failure that proves the request never
+	// reached the coordinator (no connection was made, or it was never sent).
+	NeverConnected bool
 }
 
 func (e *routedBillingHTTPError) Error() string {
@@ -1256,7 +1265,7 @@ func newGatewayRoutedHoldID() (string, error) {
 func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req routedBillingAdmitRequest) (routedBillingAdmitResponse, *routedBillingHTTPError) {
 	// The caller sends its own hold id (routedOfflineAdmitHoldID): a late
 	// admit of the same request reuses it, and an ambiguous first admit is
-	// cancelled by it (cancelAmbiguousFirstAdmit).
+	// cancelled by it (journalAmbiguousAdmitCancel).
 	req.ClampOutputTokens = false
 	ctx1, cancel1 := context.WithTimeout(ctx, routedBillingTimeout)
 	resp, err := s.admitRoutedBilling(ctx1, req)
@@ -1325,10 +1334,24 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 // it on 404 (no hold was ever committed). The cancel is journaled, never sent
 // inline: during an outage an inline close would only add latency to the
 // refusal. A clamp retry cancels its own hold (admitRoutedBillingWithBalanceClamp).
+//
+// No cancel is written when the admit provably never reached the coordinator
+// (a failed dial: no hold can exist), nor once the journal is at half its byte
+// cap (the room offline admit needs). Once written, the request id is never
+// admitted offline in this process (an id-less retry that adopted it would
+// otherwise be served under a new hold whose late admit finds this request
+// already settled by the cancel, and go uncharged); the journal scan keeps
+// that across restarts.
 func (s *Server) journalAmbiguousAdmitCancel(req routedBillingAdmitRequest, admitErr *routedBillingHTTPError) {
-	if !routedOfflineTrigger(admitErr) || admitErr.ClampRetry || req.HoldID == "" || s.journal == nil {
+	if !routedOfflineTrigger(admitErr) || admitErr.ClampRetry || admitErr.NeverConnected || req.HoldID == "" || s.journal == nil {
 		return
 	}
+	if !s.routedOfflineJournalHasRoom() {
+		slog.Warn("journal at half its byte cap: no zero-credit cancel for an ambiguous routed admit",
+			"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", req.HoldID)
+		return
+	}
+	s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
 	if err := s.journal.WriteEffect(journal.Record{
 		Version:            journal.RecordVersion,
 		Kind:               journal.KindEffect,
@@ -1422,6 +1445,8 @@ type coordinatorBillingCall struct {
 	status          int
 	body            []byte
 	transportFailed bool
+	// neverConnected: the request provably never reached the coordinator.
+	neverConnected bool
 }
 
 // doCoordinatorBillingJSON sends payload (nil for GET) to the coordinator
@@ -1430,13 +1455,13 @@ type coordinatorBillingCall struct {
 func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path string, payload any, timeout time.Duration, maxBody int64) coordinatorBillingCall {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	if base == "" {
-		return coordinatorBillingCall{transportFailed: true}
+		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 	}
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			return coordinatorBillingCall{transportFailed: true}
+			return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 		}
 		body = bytes.NewReader(raw)
 	}
@@ -1444,7 +1469,7 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, base+path, body)
 	if err != nil {
-		return coordinatorBillingCall{transportFailed: true}
+		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 	}
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	if payload != nil {
@@ -1464,7 +1489,7 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return coordinatorBillingCall{transportFailed: true}
+		return coordinatorBillingCall{transportFailed: true, neverConnected: coordinatorDialFailed(err)}
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
@@ -1472,6 +1497,17 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 		return coordinatorBillingCall{transportFailed: true}
 	}
 	return coordinatorBillingCall{status: resp.StatusCode, body: respBody}
+}
+
+// coordinatorDialFailed reports a transport error that proves no connection
+// was made (a failed dial or a refused connection), so the coordinator never
+// saw the request. Any other error (timeout, reset, EOF) is ambiguous.
+func coordinatorDialFailed(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // buyerBalanceRefusal maps the coordinator's shared balance refusals (every
@@ -1494,6 +1530,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
 			Message: "Routed billing unavailable", RawStatus: call.status,
+			NeverConnected: call.transportFailed && call.neverConnected,
 		}
 	}
 	if call.status >= 200 && call.status < 300 {
@@ -1862,17 +1899,20 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 
 // routedDispatchSurvivesPoolzOutage reports whether a routed model keeps its
 // routed dispatch when /poolz cannot answer: only with offline admit on, and
-// never when the coordinator refused the operator key (401/403: it is up,
-// so a misconfiguration must stay visible).
+// only when the coordinator looks down (no HTTP answer, or a 5xx). A 4xx
+// (operator key refused, or anything else), an unreadable answer or a
+// cancelled caller fail closed as before: the coordinator is up, so the fleet
+// must not be bypassed at routed rates.
 func (s *Server) routedDispatchSurvivesPoolzOutage(poolErr error) bool {
-	if !s.cfg.RouterBackend.OfflineAdmit.Enabled {
+	if !s.offlineAdmitConfig().Enabled || poolErr == nil || errors.Is(poolErr, context.Canceled) {
 		return false
 	}
 	var statusErr *poolzStatusError
-	if errors.As(poolErr, &statusErr) && (statusErr.code == http.StatusUnauthorized || statusErr.code == http.StatusForbidden) {
-		return false
+	if errors.As(poolErr, &statusErr) {
+		return statusErr.code >= 500
 	}
-	return true
+	var urlErr *url.Error
+	return errors.As(poolErr, &urlErr)
 }
 
 // isTEERoutedModel reports whether m is pinned to a TEE route: EHBP is

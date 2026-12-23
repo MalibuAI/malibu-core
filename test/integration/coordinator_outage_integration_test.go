@@ -24,11 +24,14 @@ import (
 //
 // The outage is deterministic: a fixed number of requests per class spread
 // over MALIBU_OUTAGE_SECONDS (default 6 s in CI; set 180 for a wall-clock
-// 3-minute stop). The volume is what one gateway admits offline in a
-// 3-minute outage at the per-account open-hold limit, so the compressed run
-// drives the same backlog through the same recovery path. The TEE (EHBP)
-// lane shares the offline admit code and is covered in the gateway package
-// (routed_offline_admit_ehbp_test.go).
+// 3-minute stop). The backlog is small (about 160 records), so the replay
+// rate is lowered to 4 per second to make the drain span several recovery
+// passes (each stops at its deadline and the next starts a second later):
+// the test checks the multi-pass drain, not production throughput. Not
+// covered here: live admits competing with the replay for the coordinator
+// writer, and the TEE (EHBP) lane, which shares the offline admit code and
+// is covered in the gateway package (routed_offline_admit_ehbp_test.go,
+// routed_offline_admit_v2_test.go).
 func TestCoordinatorOutageZeroInterruption(t *testing.T) {
 	outage := 6 * time.Second
 	if v, err := strconv.Atoi(os.Getenv("MALIBU_OUTAGE_SECONDS")); err == nil && v > 0 {
@@ -136,7 +139,7 @@ func TestCoordinatorOutageZeroInterruption(t *testing.T) {
 					"snapshot_max_age_seconds": 900,
 					"max_open_holds_total":     50_000,
 					"max_prompt_tokens_bound":  1_000,
-					"recovery_max_per_second":  200,
+					"recovery_max_per_second":  4,
 				},
 				"models": []any{map[string]any{
 					"id":                model,
@@ -328,6 +331,22 @@ func TestCoordinatorOutageZeroInterruption(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 	}
 
+	// The drain spanned several passes: at least one pass stopped at its
+	// deadline with records left, and the next one finished them.
+	if stops := gatewayMetric(t, s.gatewayBaseURL, `gateway_routed_offline_replay_passes_stopped_total{reason="deadline"}`); stops < 1 {
+		t.Fatalf("drain finished in one pass (deadline stops %v): the multi-pass drain was not exercised", stops)
+	}
+	// The gauge is written when a pass ends, which can trail the last close.
+	for start := time.Now(); ; time.Sleep(250 * time.Millisecond) {
+		pending := gatewayMetric(t, s.gatewayBaseURL, "gateway_routed_offline_replay_pending")
+		if pending == 0 {
+			break
+		}
+		if time.Since(start) > 15*time.Second {
+			t.Fatalf("replay pending %v after the ledger reconciled", pending)
+		}
+	}
+
 	// Exactly one hold and one charge per served request.
 	for rid, name := range served {
 		var holds, charges int
@@ -460,4 +479,26 @@ FROM routed_billing_charges c JOIN routed_holds h ON h.hold_id = c.hold_id WHERE
 			t.Fatalf("%s after recovery: %d %s", c.name, st, body)
 		}
 	}
+}
+
+// gatewayMetric reads one sample from the gateway's /metrics (loopback sees
+// the internal families); a missing series reads 0.
+func gatewayMetric(t *testing.T, base, series string) float64 {
+	t.Helper()
+	resp, err := http.Get(base + "/metrics")
+	if err != nil {
+		t.Fatalf("gateway /metrics: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	for _, line := range strings.Split(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, series+" "); ok {
+			v, err := strconv.ParseFloat(strings.TrimSpace(rest), 64)
+			if err != nil {
+				t.Fatalf("metric %s: %q", series, line)
+			}
+			return v
+		}
+	}
+	return 0
 }

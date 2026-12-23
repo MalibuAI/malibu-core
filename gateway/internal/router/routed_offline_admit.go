@@ -1202,7 +1202,8 @@ func (s *Server) routedOfflineReplayPlan() routedOfflineReplayPlan {
 // replays, not counted against the main limit), recovery_concurrency at a
 // time, at most recovery_max_per_second. The pass stops starting replays at
 // the first sign the coordinator is down or overloaded (a late admit or close
-// that is unavailable: transport, 5xx, 429), halves its rate when a late
+// that is unavailable: transport, 5xx, 429; the first replay of a pass runs
+// alone as the probe), halves its rate when a late
 // admit is slow, and stops when too little of its deadline is left for a
 // replay to finish. On a live (non-startup) pass a record whose last replay
 // was an uncounted retry sits out a growing number of passes (1, 2, 4, ...
@@ -1266,7 +1267,7 @@ func (s *Server) redriveRoutedOfflineAdmits(ctx context.Context, j SettlementJou
 		mu.Unlock()
 	}
 	next := time.Now()
-	for _, rec := range due {
+	for i, rec := range due {
 		mu.Lock()
 		reason, curRate := stopped, rate
 		mu.Unlock()
@@ -1332,6 +1333,11 @@ func (s *Server) redriveRoutedOfflineAdmits(ctx context.Context, j SettlementJou
 			s.tallyRecovery(j, summary, rec, result, err)
 			mu.Unlock()
 		}(rec)
+		if i == 0 {
+			// The first replay probes the coordinator alone: a coordinator
+			// still down costs one late admit per pass, not one per worker.
+			wg.Wait()
+		}
 	}
 	wg.Wait()
 	stats.stoppedBy, stats.rateHz = stopped, rate

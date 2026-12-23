@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -43,13 +44,26 @@ var coordinatorIdempotentPaths = map[string]bool{
 // Requests to any other host (router-backend upstreams, public feeds) and
 // any request that already has a response are passed through untouched; a
 // response, whatever its status, is never retried here.
+//
+// With fastFailAdmitWhenDown (routed offline admit on), once one call has
+// used its whole budget on dial failures the coordinator is marked down: a
+// routed admit then gets a single attempt until any call connects again, so
+// every request of a longer outage reaches offline admit at once instead
+// of after the full budget. Other calls keep the budget; a restart shorter
+// than the budget is still ridden through by the calls that started first.
 type coordinatorRetryTransport struct {
 	base   http.RoundTripper
 	hosts  map[string]bool
 	budget time.Duration
 	now    func() time.Time
 	sleep  func(<-chan struct{}, time.Duration) bool
+
+	fastFailAdmitWhenDown bool
+	down                  atomic.Bool
 }
+
+// coordinatorRoutedAdmitPath is the one call with an offline fallback.
+const coordinatorRoutedAdmitPath = "/internal/routed-billing/admit"
 
 func newCoordinatorRetryTransport(base http.RoundTripper, coordinatorURLs ...string) *coordinatorRetryTransport {
 	hosts := make(map[string]bool)
@@ -86,12 +100,20 @@ func (t *coordinatorRetryTransport) RoundTrip(req *http.Request) (*http.Response
 	deadline := t.now().Add(t.budget)
 	backoff := 100 * time.Millisecond
 	current := req
+	singleAttempt := t.fastFailAdmitWhenDown && t.down.Load() && req.URL.Path == coordinatorRoutedAdmitPath
 	for {
 		resp, err := t.base.RoundTrip(current)
-		if err == nil || !coordinatorRetryable(req, err) || req.Context().Err() != nil {
+		if err == nil {
+			t.down.Store(false)
+			return resp, nil
+		}
+		if !coordinatorRetryable(req, err) || req.Context().Err() != nil || singleAttempt {
 			return resp, err
 		}
 		if t.now().Add(backoff).After(deadline) {
+			if coordinatorNeverConnected(err) {
+				t.down.Store(true)
+			}
 			return resp, err
 		}
 		next := req.Clone(req.Context())

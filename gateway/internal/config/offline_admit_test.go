@@ -5,7 +5,7 @@ import "testing"
 func TestRouterBackendOfflineAdmitDefaultsAndValidation(t *testing.T) {
 	d := Default().RouterBackend.OfflineAdmit
 	if d.Enabled || d.MaxCreditsPerAccount != 1_000_000 || d.BalancePercent != 10 || d.SnapshotMaxAgeSeconds != 900 ||
-		d.MaxOpenHoldsPerAccount != 50 || d.MaxOpenHoldsTotal != 50_000 || d.MaxPromptTokensBound != 128_000 ||
+		d.MaxOpenHoldsPerAccount != 500 || d.MaxOpenHoldsTotal != 50_000 || d.MaxPromptTokensBound != 128_000 ||
 		d.RecoveryBatchLimit != 2000 || d.RecoveryConcurrency != 4 || d.RecoveryMaxPerSecond != 50 {
 		t.Fatalf("defaults %+v", d)
 	}

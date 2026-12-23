@@ -1845,6 +1845,12 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 	for _, candidate := range candidates {
 		coordServes, poolErr := s.coordinatorServesModel(ctx, candidate)
 		if poolErr != nil {
+			if s.routedDispatchSurvivesPoolzOutage(poolErr) {
+				// The coordinator is unreachable past the last-good /poolz
+				// window: the fleet cannot serve without it, so the routed
+				// leg (offline admit) is the only path that can.
+				return modelCfg, true, nil
+			}
 			return config.RouterBackendModelConfig{}, false, poolErr
 		}
 		if coordServes {
@@ -1852,6 +1858,21 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 		}
 	}
 	return modelCfg, true, nil
+}
+
+// routedDispatchSurvivesPoolzOutage reports whether a routed model keeps its
+// routed dispatch when /poolz cannot answer: only with offline admit on, and
+// never when the coordinator refused the operator key (401/403: it is up,
+// so a misconfiguration must stay visible).
+func (s *Server) routedDispatchSurvivesPoolzOutage(poolErr error) bool {
+	if !s.cfg.RouterBackend.OfflineAdmit.Enabled {
+		return false
+	}
+	var statusErr *poolzStatusError
+	if errors.As(poolErr, &statusErr) && (statusErr.code == http.StatusUnauthorized || statusErr.code == http.StatusForbidden) {
+		return false
+	}
+	return true
 }
 
 // isTEERoutedModel reports whether m is pinned to a TEE route: EHBP is

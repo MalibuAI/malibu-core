@@ -1049,7 +1049,9 @@ func newGatewayRouter(
 		// Routed and media billing calls to the coordinator get the same
 		// dial-failure retry budget as the main coordinator client.
 		router.WithCoordinatorBillingTransportWrapper(func(base http.RoundTripper) http.RoundTripper {
-			return newCoordinatorRetryTransport(base, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
+			tr := newCoordinatorRetryTransport(base, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
+			tr.fastFailAdmitWhenDown = cfg.RouterBackend.OfflineAdmit.Enabled
+			return tr
 		}),
 	}
 	return router.New(cfg, store, oauth, append(opts, extra...)...)

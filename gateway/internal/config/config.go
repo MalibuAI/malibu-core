@@ -217,7 +217,8 @@ type RouterBackendOfflineAdmitConfig struct {
 	// may be for an offline admit (default 900).
 	SnapshotMaxAgeSeconds int `yaml:"snapshot_max_age_seconds" json:"snapshot_max_age_seconds,omitempty"`
 	// MaxOpenHoldsPerAccount caps an account's offline holds not yet sealed
-	// (default 50).
+	// (default 500: a busy agent through a 3-minute outage; the money at
+	// risk is bounded by MaxCreditsPerAccount and BalancePercent).
 	MaxOpenHoldsPerAccount int `yaml:"max_open_holds_per_account" json:"max_open_holds_per_account,omitempty"`
 	// MaxOpenHoldsTotal caps this process's offline holds not yet sealed
 	// (default 50000: a 3-minute outage at 250 requests/s with margin).
@@ -2052,7 +2053,7 @@ func RouterBackendOfflineAdmitDefaults() RouterBackendOfflineAdmitConfig {
 		MaxCreditsPerAccount:   1_000_000,
 		BalancePercent:         10,
 		SnapshotMaxAgeSeconds:  900,
-		MaxOpenHoldsPerAccount: 50,
+		MaxOpenHoldsPerAccount: 500,
 		MaxOpenHoldsTotal:      50_000,
 		MaxPromptTokensBound:   128_000,
 		RecoveryBatchLimit:     2000,

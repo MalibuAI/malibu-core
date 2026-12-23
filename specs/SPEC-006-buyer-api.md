@@ -919,7 +919,7 @@ changing them:
 - `SPEC-006-R041` — Routed voice: speech, transcription and realtime
   sessions on the media lane (§5.15, v0.9.170).
 - `SPEC-006-R043` — Permanent account deletion by an operator (§5.16,
-  v0.9.179).
+  v0.9.182).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
   domain-separated Ed25519 verification, monotonic anti-rollback, enclave
@@ -3921,7 +3921,7 @@ An owner asks for deletion by email. An operator checks that the account is thei
 3. **At once, in one transaction:** the account is blocked, its API keys and wallet sessions are revoked, and pending sign-ins, the email address and support chats written while signed out under a verified address of the account are removed. No request authenticates as the account after that, and an OAuth sign-in to a blocked account returns `?error=account_blocked`.
 4. **Then:** seller offers and seller keys are removed, the coordinator closes the billing side (also when the seller step failed), sticky routing is purged, and the gateway erases the sign-ins, signup IP, key labels, support threads, email log, feedback comments, wallet fingerprints and content hash key, and removes the wallet address or fingerprint, device name and network from the payloads of the account's audit events. The answer is `status: "deleted"` with `deletion.completed_at` once every step is done, also at Stripe. Until then it is `"in_progress"`, with `deletion.erased_at` once the personal data here is gone and `deletion.waiting_on` naming the step that is left: `open_dispute` while a card dispute holds the records, `stripe` while the subscription or customer is still there. A worker retries every minute at first and at most every 6 hours later. Repeating the call, also for a finished deletion, runs every step again, the erasure included, and reports the state. A seller offer or key that a request in flight still wrote is removed again (`403` `seller_account_deleted`).
 5. **What stays:** the account id with its usage, quota, payment and key-event rows, and audit events without the fields above. The id of a wallet-only seller is made from the wallet address, so its payment records keep that address, and the wallet cannot open a new seller account (`403` `seller_account_deleted`). Everyone else can open a new account.
-6. **Restores.** After restoring a backup the operator MUST delete again the accounts deleted since it was taken, before serving traffic. After a restore of the coordinator database alone, repeating the call closes the billing side again.
+6. **Restores and failovers.** After restoring a backup the operator MUST delete again the accounts deleted since it was taken, before serving traffic. The same holds when a gateway goes on with databases that miss the last writes: after a promotion without a final sync, a forced demotion or a forced unfence. It may serve by itself then, so the operator does this right after the failover. A planned role switch carries every deletion over. After a restore of the coordinator database alone, repeating the call closes the billing side again.
 
 ## 6. Identity and auth
 

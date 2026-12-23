@@ -388,6 +388,7 @@
         "billing.sqlite:prepaid_stripe_disputes",
         "billing.sqlite:account_freezes",
         "billing.sqlite:account_closures",
+        "billing.sqlite:account_closure_self_dealing",
         "billing.sqlite:prepaid_stripe_auto_recharge",
         "billing.sqlite:prepaid_balances",
         "billing.sqlite:prepaid_holds",

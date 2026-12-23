@@ -348,6 +348,9 @@ type gatedTEEHarness struct {
 	// gateway journals them; admitStatus, when set, refuses admits.
 	closeFail   atomic.Bool
 	admitStatus atomic.Int32
+	// coordInference counts requests to the coordinator's buyer API (the
+	// Mac provider lane), which a listed model must never reach.
+	coordInference atomic.Int32
 }
 
 const (
@@ -357,6 +360,13 @@ const (
 )
 
 func newGatedTEEHarness(t *testing.T) *gatedTEEHarness {
+	t.Helper()
+	return newGatedTEEHarnessWith(t, nil)
+}
+
+// newGatedTEEHarnessWith lets a test change the router models before the
+// server is built.
+func newGatedTEEHarnessWith(t *testing.T, mutate func(*config.RouterBackendConfig)) *gatedTEEHarness {
 	t.Helper()
 	g := &gatedTEEHarness{t: t, block: make(chan struct{})}
 	g.mode.Store("ok")
@@ -446,6 +456,9 @@ func newGatedTEEHarness(t *testing.T) *gatedTEEHarness {
 		case "/v1/models":
 			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
 		default:
+			if strings.HasPrefix(r.URL.Path, "/v1/") {
+				g.coordInference.Add(1)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{})
 		}
 	}))
@@ -475,6 +488,9 @@ func newGatedTEEHarness(t *testing.T) *gatedTEEHarness {
 		Enabled: true, BaseURL: tee.URL, APIKey: "tee-secret", TimeoutSeconds: 10,
 		MaxConcurrency: 16, PerModelConcurrency: 16, BreakerFailureThreshold: 1, BreakerCooldownSeconds: 600,
 		Models: []config.RouterBackendModelConfig{gatedRoute, route(unlistedTEEModel)},
+	}
+	if mutate != nil {
+		mutate(&cfg.RouterBackend)
 	}
 	store, err := sqlite.Open(context.Background(), cfg.Storage.DBPath)
 	if err != nil {
@@ -507,7 +523,14 @@ func writeJSONErrorBody(w http.ResponseWriter, status int, code string) {
 
 func (g *gatedTEEHarness) sealedChat(key, model string) (int, []byte) {
 	g.t.Helper()
-	tr, err := ehbp.NewTransport(g.gw.URL, ehbp.WithKeysQuery("model="+model))
+	return g.sealedChatKeysFrom(key, model, model)
+}
+
+// sealedChatKeysFrom seals to the keys published for keysModel and asks for
+// model, so a model whose own key discovery is refused can still be sent.
+func (g *gatedTEEHarness) sealedChatKeysFrom(key, model, keysModel string) (int, []byte) {
+	g.t.Helper()
+	tr, err := ehbp.NewTransport(g.gw.URL, ehbp.WithKeysQuery("model="+keysModel))
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -905,5 +928,58 @@ func TestGatedCodesAreClassified(t *testing.T) {
 	}
 	if !gatewayRetryable(gatedkey.CodeSafetyUnavailable) || !gatewayRetryable(errCodeGatedKeyConcurrencyLimit) {
 		t.Error("safety_check_unavailable and the concurrency limit must be retryable")
+	}
+}
+
+// A listed model configured as a route that is not a TEE route, or named in
+// another case, never reaches another lane.
+func TestGatedListedModelOnANonTEERoute(t *testing.T) {
+	g := newGatedTEEHarnessWith(t, func(rb *config.RouterBackendConfig) {
+		for i := range rb.Models {
+			if rb.Models[i].ID == gatedTestModel {
+				rb.Models[i].EHBPEnabled = false
+				rb.Models[i].EHBPUpstreamURL = ""
+			}
+		}
+	})
+	account := createAccountAndKeyID(t, g.store, g.cfg, "acct-gated")
+	gated, _ := issueGatedKey(t, g.store, g.cfg, account)
+	ordinary, _ := issueKey(t, g.store, g.cfg, account)
+	for name, key := range map[string]string{"gated": gated, "ordinary": ordinary} {
+		for _, model := range []string{gatedTestModel, strings.ToUpper(gatedTestModel), gatedTestAlias} {
+			// Its own key discovery is refused (no TEE route), so seal to
+			// another route's keys and ask for the listed model.
+			code, body := g.sealedChatKeysFrom(key, model, unlistedTEEModel)
+			if code == http.StatusOK {
+				t.Fatalf("%s key, %s on a non-TEE route = 200 %s", name, model, body)
+			}
+			if name == "gated" && model == gatedTestAlias && code != http.StatusForbidden {
+				t.Fatalf("gated key, alias = %d %s; want 403", code, body)
+			}
+			if !(name == "gated" && model == gatedTestAlias) && (code != http.StatusServiceUnavailable || !bytes.Contains(body, []byte(errCodeTEERouteAbsent))) {
+				t.Fatalf("%s key, %s on a non-TEE route = %d %s; want 503 %s", name, model, code, body, errCodeTEERouteAbsent)
+			}
+		}
+	}
+	if g.admits.Load() != 0 || g.teeCalls.Load() != 0 || g.coordInference.Load() != 0 {
+		t.Fatalf("a listed model reached billing (%d), tee-router (%d) or the coordinator lane (%d)", g.admits.Load(), g.teeCalls.Load(), g.coordInference.Load())
+	}
+}
+
+// An upper-case spelling of the listed model is served by its tee-router
+// route for a gated key.
+func TestGatedListedModelCaseVariant(t *testing.T) {
+	g := newGatedTEEHarness(t)
+	account := createAccountAndKeyID(t, g.store, g.cfg, "acct-gated")
+	gated, _ := issueGatedKey(t, g.store, g.cfg, account)
+	code, body := g.sealedChat(gated, strings.ToUpper(gatedTestModel))
+	if code == http.StatusOK && g.gateHdr.Load().(string) != "1" {
+		t.Fatal("case variant served without the gated hop header")
+	}
+	if code != http.StatusOK && code != http.StatusForbidden && code != http.StatusBadRequest {
+		t.Fatalf("case variant = %d %s", code, body)
+	}
+	if g.coordInference.Load() != 0 {
+		t.Fatal("case variant reached the coordinator lane")
 	}
 }

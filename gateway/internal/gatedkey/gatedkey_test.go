@@ -1,6 +1,12 @@
 package gatedkey
 
-import "testing"
+import (
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestHasDuplicateKeys(t *testing.T) {
 	dup := []string{
@@ -50,5 +56,23 @@ func TestBodyRefusal(t *testing.T) {
 	}
 	if !ModelListed(" DeepSeek-V4.1-Flash-1214-Uncensored-TEE ") || ModelListed("other-tee") {
 		t.Error("ModelListed")
+	}
+}
+
+// TEERouterOrigin must match tee-router's listener in the TEE compose
+// files, or every listed model would answer 503.
+func TestTEERouterOriginMatchesCompose(t *testing.T) {
+	u, err := url.Parse(TEERouterOrigin)
+	if err != nil || u.Scheme != "http" {
+		t.Fatalf("TEERouterOrigin %q", TEERouterOrigin)
+	}
+	for _, f := range []string{"docker-compose.prod.yaml", "docker-compose.staging.yaml"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "tee", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "TEE_ROUTER_LISTEN: "+u.Host) {
+			t.Errorf("%s: TEE_ROUTER_LISTEN is not %s", f, u.Host)
+		}
 	}
 }

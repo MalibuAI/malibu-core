@@ -589,16 +589,17 @@ func (s *Server) handleAPIKeyAction(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A gated key revokes only itself: refused before any lock or lookup.
+	if keyID != validation.KeyID && (gatedRequest(r.Context()) || auth.IsGatedKey(bearerTokenOf(r))) {
+		writeGatedKeyForbidden(w, "This key can only revoke itself")
+		return
+	}
 	unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)
 	if !locked {
 		writeKeyBudgetsUnavailable(w)
 		return
 	}
 	defer unlock()
-	if keyID != validation.KeyID && (gatedRequest(r.Context()) || auth.IsGatedKey(bearerTokenOf(r))) {
-		writeGatedKeyForbidden(w, "This key can only revoke itself")
-		return
-	}
 	if keyID != validation.KeyID {
 		// A revoke may have landed while this request waited for the lock.
 		if keys, err := s.store.ListAPIKeys(r.Context(), validation.AccountID); err != nil {

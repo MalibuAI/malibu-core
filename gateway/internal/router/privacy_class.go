@@ -622,15 +622,15 @@ func privacyCountsInBounds(c privacyProviderCounts) bool {
 // strings follow the configured code_bound_attested set, so discovery and chat
 // responses never disagree.
 func newOperatorConstrainedPrivacyDisclosure(models map[string]privacyProviderCounts, buyerModelIDs []string, codeBoundStrings string) *operatorConstrainedPrivacyDisclosure {
-	strings := privacyUsageMetadataWith(privacyAssuranceCodeBound, codeBoundStrings, 0, "")
+	set := privacyUsageMetadataWith(privacyAssuranceCodeBound, codeBoundStrings, 0, "")
 	out := &operatorConstrainedPrivacyDisclosure{
 		Version:        privacyDisclosureVersion,
 		Class:          privacyClassV1,
 		Assurance:      privacyAssuranceCodeBound,
-		Scope:          strings.Scope,
-		Protects:       strings.Protects,
-		DoesNotProtect: strings.DoesNotProtect,
-		ResidualRisks:  strings.ResidualRisks,
+		Scope:          set.Scope,
+		Protects:       set.Protects,
+		DoesNotProtect: set.DoesNotProtect,
+		ResidualRisks:  set.ResidualRisks,
 	}
 	filtered := make(map[string]privacyProviderCounts)
 	for _, id := range buyerModelIDs {

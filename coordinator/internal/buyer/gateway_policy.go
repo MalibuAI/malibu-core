@@ -77,8 +77,10 @@ type gatewayPolicyDocument struct {
 }
 
 type gatewayPolicyModelSharedConcurrency struct {
-	MaxInFlight      int      `json:"max_in_flight"`
-	ExemptAccountIDs []string `json:"exempt_account_ids,omitempty"`
+	MaxInFlight           int      `json:"max_in_flight"`
+	LongPromptTokens      *int64   `json:"long_prompt_tokens,omitempty"`
+	LongPromptMaxInFlight *int     `json:"long_prompt_max_in_flight,omitempty"`
+	ExemptAccountIDs      []string `json:"exempt_account_ids,omitempty"`
 }
 
 type gatewayPolicyLimits struct {
@@ -361,6 +363,12 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 			seenSlotNorm[norm] = k
 			if entry.MaxInFlight <= 0 {
 				return fmt.Errorf("limits.model_shared_concurrency[%q].max_in_flight must be > 0", k)
+			}
+			if (entry.LongPromptTokens != nil && *entry.LongPromptTokens < 0) || (entry.LongPromptMaxInFlight != nil && *entry.LongPromptMaxInFlight < 0) {
+				return fmt.Errorf("limits.model_shared_concurrency[%q].long_prompt_tokens and long_prompt_max_in_flight must be >= 0", k)
+			}
+			if entry.LongPromptMaxInFlight != nil && *entry.LongPromptMaxInFlight > entry.MaxInFlight {
+				return fmt.Errorf("limits.model_shared_concurrency[%q].long_prompt_max_in_flight must be <= max_in_flight", k)
 			}
 			if len(entry.ExemptAccountIDs) > maxGatewayPolicyMapEntries {
 				return fmt.Errorf("limits.model_shared_concurrency[%q].exempt_account_ids exceeds %d entries", k, maxGatewayPolicyMapEntries)

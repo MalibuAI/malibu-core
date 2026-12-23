@@ -323,7 +323,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	}
 	prepaidOnly := sessionAuth == nil && !strings.HasPrefix(account, "demo:") && s.isPrepaidOnlyAccountBestEffort(account)
 	r = r.WithContext(withPrepaidProbeHint(r.Context()))
-	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(r.Context(), env.Model, account, accountLimit, prepaidOnly, sessionAuth != nil, p)
+	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(r.Context(), env.Model, account, accountLimit, env.InputTokenUpperBound, prepaidOnly, sessionAuth != nil, p)
 	if slotErr != nil {
 		if errors.Is(slotErr, errAccountConcurrency) {
 			setConcurrencyRateLimitHeaders(w, accountLimit, 0, concurrencyRetryAfterSeconds, s.now())

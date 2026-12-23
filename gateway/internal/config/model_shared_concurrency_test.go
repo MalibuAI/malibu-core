@@ -18,6 +18,11 @@ func TestModelSharedConcurrencyValidation(t *testing.T) {
 		{name: "aliases collide", yaml: "{model-a: " + entry + ", model-a-4bit: " + entry + "}", wantErr: "name the same model"},
 		{name: "no limit", yaml: "{model-a: {exempt_account_ids: [acct_a]}}", wantErr: "max_in_flight must be positive"},
 		{name: "no accounts", yaml: "{model-a: {max_in_flight: 2}}", wantErr: "must not be empty"},
+		{name: "long prompts", yaml: "{model-a: {max_in_flight: 2, long_prompt_tokens: 8000, long_prompt_max_in_flight: 1, exempt_account_ids: [acct_a]}}"},
+		{name: "long tokens alone", yaml: "{model-a: {max_in_flight: 2, long_prompt_tokens: 8000, exempt_account_ids: [acct_a]}}", wantErr: "set together"},
+		{name: "long places alone", yaml: "{model-a: {max_in_flight: 2, long_prompt_max_in_flight: 1, exempt_account_ids: [acct_a]}}", wantErr: "set together"},
+		{name: "negative long tokens", yaml: "{model-a: {max_in_flight: 2, long_prompt_tokens: -1, exempt_account_ids: [acct_a]}}", wantErr: "must be >= 0"},
+		{name: "more long places than places", yaml: "{model-a: {max_in_flight: 2, long_prompt_tokens: 8000, long_prompt_max_in_flight: 3, exempt_account_ids: [acct_a]}}", wantErr: "<= max_in_flight"},
 		{name: "padded account", yaml: "{model-a: {max_in_flight: 2, exempt_account_ids: [' acct_a']}}", wantErr: "without surrounding spaces"},
 	}
 	for _, tc := range cases {

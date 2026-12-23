@@ -1120,6 +1120,17 @@ type routedBillingAdmitResponse struct {
 	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
 	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
 	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// The rest of an offline admit v2 snapshot (sent with offline_eligible):
+	// protocol version, per-hold late-admit cap, long-context prefill tiers
+	// (nil when not reported), Unlimited headroom and prompt weight, free
+	// access requests left.
+	OfflineAdmitVersion         int                  `json:"offline_admit_version,omitempty"`
+	LateAdmitMaxCredits         int64                `json:"late_admit_max_credits,omitempty"`
+	LongContextPrefillTiers     *[]routedOfflineTier `json:"long_context_prefill_tiers,omitempty"`
+	UnlimitedOfflineUnits       int64                `json:"unlimited_offline_units,omitempty"`
+	UnlimitedInputWeightPPM     int64                `json:"unlimited_input_weight_ppm,omitempty"`
+	FreeAccessRemainingRequests int64                `json:"free_access_remaining_requests,omitempty"`
+	FreeAccessGlobalRemaining   int64                `json:"free_access_global_remaining,omitempty"`
 	// Offline marks a hold this gateway admitted offline. Set only locally
 	// by tryRoutedOfflineAdmit, never decoded from a coordinator answer.
 	Offline bool `json:"-"`
@@ -1243,12 +1254,9 @@ func newGatewayRoutedHoldID() (string, error) {
 // so high-max-output models remain usable without colliding with RequestID retries
 // (MalibuAI/malibu-core#268).
 func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req routedBillingAdmitRequest) (routedBillingAdmitResponse, *routedBillingHTTPError) {
-	// With the offline admit on, the caller sends its own hold id
-	// (routedOfflineAdmitHoldID) so a late admit of the same request reuses
-	// it; otherwise the coordinator generates one, as before.
-	if !s.offlineAdmitConfig().Enabled {
-		req.HoldID = ""
-	}
+	// The caller sends its own hold id (routedOfflineAdmitHoldID): a late
+	// admit of the same request reuses it, and an ambiguous first admit is
+	// cancelled by it (cancelAmbiguousFirstAdmit).
 	req.ClampOutputTokens = false
 	ctx1, cancel1 := context.WithTimeout(ctx, routedBillingTimeout)
 	resp, err := s.admitRoutedBilling(ctx1, req)
@@ -1262,11 +1270,14 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 	}
 	clampHoldID, idErr := newGatewayRoutedHoldID()
 	if idErr != nil {
+		// ClampRetry: the first attempt was a definite refusal, so this is
+		// neither an outage (no offline admit) nor an ambiguous admit.
 		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
-			Status:  http.StatusServiceUnavailable,
-			Type:    "server_error",
-			Code:    "routed_billing_unavailable",
-			Message: "Failed to allocate clamped routed billing hold id",
+			Status:     http.StatusServiceUnavailable,
+			Type:       "server_error",
+			Code:       "routed_billing_unavailable",
+			Message:    "Failed to allocate clamped routed billing hold id",
+			ClampRetry: true,
 		}
 	}
 	clampReq := req
@@ -1283,10 +1294,11 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 			}
 			s.cancelPreDispatchRoutedHold(req, cancelHoldID, "invalid_clamped_admit", resp2.Funding, resp2.Day, false)
 			return routedBillingAdmitResponse{}, &routedBillingHTTPError{
-				Status:  http.StatusServiceUnavailable,
-				Type:    "server_error",
-				Code:    "routed_billing_unavailable",
-				Message: "Routed billing returned invalid clamped token bound",
+				Status:     http.StatusServiceUnavailable,
+				Type:       "server_error",
+				Code:       "routed_billing_unavailable",
+				Message:    "Routed billing returned invalid clamped token bound",
+				ClampRetry: true,
 			}
 		}
 		return resp2, nil
@@ -1302,6 +1314,37 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 	}
 	err2.ClampRetry = true
 	return routedBillingAdmitResponse{}, err2
+}
+
+// journalAmbiguousAdmitCancel journals a zero-credit cancel of a first admit
+// that failed ambiguously (transport error or coordinator 5xx: the
+// coordinator may have committed the hold after the gateway gave up) and was
+// not admitted offline. Without it such a hold is never closed and the
+// reaper charges it at its bound hours later, for a request that was refused.
+// Recovery sends the cancel after the ambiguous-admit grace window and seals
+// it on 404 (no hold was ever committed). The cancel is journaled, never sent
+// inline: during an outage an inline close would only add latency to the
+// refusal. A clamp retry cancels its own hold (admitRoutedBillingWithBalanceClamp).
+func (s *Server) journalAmbiguousAdmitCancel(req routedBillingAdmitRequest, admitErr *routedBillingHTTPError) {
+	if !routedOfflineTrigger(admitErr) || admitErr.ClampRetry || req.HoldID == "" || s.journal == nil {
+		return
+	}
+	if err := s.journal.WriteEffect(journal.Record{
+		Version:            journal.RecordVersion,
+		Kind:               journal.KindEffect,
+		AccountID:          req.AccountID,
+		RequestID:          req.RequestID + ":hold:" + req.HoldID,
+		Effect:             journal.EffectRoutedClose,
+		WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
+		RoutedHoldID:       req.HoldID,
+		RoutedSettleReason: "admit_retry_ambiguous",
+		RoutedModel:        req.Model,
+		RoutedFunding:      req.Funding,
+		RoutedDay:          req.Day,
+	}); err != nil {
+		slog.Warn("failed to journal zero-credit cancel for an ambiguous routed admit",
+			"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", req.HoldID, "admit_status", admitErr.RawStatus, "journal_error", err)
+	}
 }
 
 // cancelPreDispatchRoutedHold performs best-effort zero-credit cancellation by
@@ -3784,11 +3827,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			refusal = "video_input"
 		case paceReleasedLease:
 			refusal = "unlimited"
-		case freeAccess:
-			refusal = "free_access"
 		}
 		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
 			admitResp, admitErr = offlineResp, nil
+		} else {
+			s.journalAmbiguousAdmitCancel(admitReq, admitErr)
 		}
 	}
 	if admitErr != nil {

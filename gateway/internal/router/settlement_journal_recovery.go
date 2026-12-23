@@ -66,6 +66,11 @@ type SettlementJournalRecoverySummary struct {
 	// pass ran.
 	Malformed int `json:"malformed"`
 	Unsealed  int `json:"unsealed"`
+	// OfflinePending is how many routed offline admit records are still
+	// unsealed after the pass; OfflineSettled how many it sealed. The
+	// recovery loop runs the next pass early while a backlog drains.
+	OfflinePending int `json:"offline_pending"`
+	OfflineSettled int `json:"offline_settled"`
 }
 
 // RecoverSettlementJournal re-drives unsealed settlement effects.
@@ -250,7 +255,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	if fenced {
 		offlineGrace = 0
 	}
-	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, limit, startup, peer, now, offlineGrace, &summary)
+	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, startup, peer, now, offlineGrace, &summary)
 	if peer {
 		// Wallet-session recovery is process-wide (database rows, not journal
 		// records) and already runs on this process's own pass.

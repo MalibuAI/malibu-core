@@ -4073,8 +4073,8 @@ func TestRoutedBillingBalanceClampRetryAndEnforcement(t *testing.T) {
 		t.Fatalf("responses stream clamped status=%d body=%s", recStream.Code, recStream.Body.String())
 	}
 	mu.Lock()
-	if len(admitReqs) != 6 || admitReqs[0].HoldID != "" || admitReqs[0].ClampOutputTokens ||
-		!admitReqs[1].ClampOutputTokens || !strings.HasPrefix(admitReqs[1].HoldID, "rh_") ||
+	if len(admitReqs) != 6 || !routedHoldIDPattern.MatchString(admitReqs[0].HoldID) || admitReqs[0].ClampOutputTokens ||
+		!admitReqs[1].ClampOutputTokens || !strings.HasPrefix(admitReqs[1].HoldID, "rh_") || admitReqs[1].HoldID == admitReqs[0].HoldID ||
 		admitReqs[0].RequestID != admitReqs[1].RequestID {
 		t.Fatalf("unexpected admit retry sequence: %+v", admitReqs)
 	}
@@ -4150,7 +4150,8 @@ func TestRoutedBillingBalanceClampRetryAndEnforcement(t *testing.T) {
 		}
 	}
 
-	// 7. Attempt 1 500 sends 0 closes and 0 journal writes; Attempt 2 500 + close 503/404 journals
+	// 7. Attempt 1 500 sends 0 closes and journals one zero cancel of its own hold id
+	// (journalAmbiguousAdmitCancel, sent by recovery after the grace window); Attempt 2 500 + close 503/404 journals
 	// EffectRoutedClose by clampHoldID (skipped within grace window, safe across X-Request-ID reuse),
 	// while empty RoutedHoldID still quarantines.
 	firstCode.Store("attempt1_500")
@@ -4235,7 +4236,8 @@ func TestRoutedBillingBalanceClampRetryAndEnforcement(t *testing.T) {
 	recSrvAfterGrace := New(cfg, st, fakeOAuth{}, WithNow(func() time.Time { return fixedNow().Add(5 * time.Minute) }), WithSettlementJournal(jnl))
 	defer recSrvAfterGrace.StopBackgroundLoops()
 	sumRec, err := recSrvAfterGrace.RecoverSettlementJournal(context.Background(), 10)
-	if err != nil || sumRec.Settled != 3 || sumRec.Quarantined != 1 {
+	// Settled: the attempt-1 500 zero cancel, the two attempt-2 cancels and the retry's close.
+	if err != nil || sumRec.Settled != 4 || sumRec.Quarantined != 1 {
 		t.Fatalf("post-grace journal recovery ambiguous(503+404)+retry+missing: got %+v err=%v", sumRec, err)
 	}
 	mu.Lock()

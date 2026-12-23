@@ -221,6 +221,13 @@ type Record struct {
 	// body of an EffectRoutedOfflineAdmit record (admit fields plus hold_id,
 	// offline_bound_credits and offline_admitted_at); recovery sends it as is.
 	RoutedLateAdmitBody json.RawMessage `json:"routed_late_admit_body,omitempty"`
+	// RoutedOfflineClass and RoutedOfflineUnits describe an
+	// EffectRoutedOfflineAdmit record of a zero-bound class (offline admit
+	// v2): "unlimited" with the request's worst-case fair-use units, or
+	// "free_access" with 1. Empty / 0 for a prepaid record, whose exposure is
+	// RoutedBoundCredits. Older builds ignore both.
+	RoutedOfflineClass string `json:"routed_offline_class,omitempty"`
+	RoutedOfflineUnits int64  `json:"routed_offline_units,omitempty"`
 
 	// Media job metadata (SPEC-005 §2.1e, SPEC-006-R032). A media_admit
 	// record carries the admit request; a media_close record carries the

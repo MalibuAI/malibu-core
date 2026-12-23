@@ -1084,7 +1084,13 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 	if len(guard) > 0 {
 		enter = guard[0]
 	}
+	// drain is set by a pass that sealed routed offline records and left
+	// some unsealed: the next pass runs after settlementJournalDrainDelay
+	// (scaled to the pass's own length) instead of a full interval, so an
+	// outage backlog drains in minutes.
+	var drain time.Duration
 	recoverPass := func() {
+		drain = 0
 		if enter != nil {
 			leave, ok := enter()
 			if !ok {
@@ -1094,10 +1100,14 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 		}
 		runCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 		defer cancel()
+		started := time.Now()
 		summary, err := recoverer.RecoverSettlementJournal(runCtx, limit)
 		if err != nil {
 			slog.Warn("gateway settlement journal recovery failed", "error", err)
 			return
+		}
+		if summary.OfflinePending > 0 && summary.OfflineSettled > 0 {
+			drain = min(max(settlementJournalDrainDelay, time.Since(started)), interval)
 		}
 		if summary.Scanned > 0 || summary.Errors > 0 || summary.Quarantined > 0 {
 			slog.Info("gateway settlement journal recovery completed",
@@ -1114,8 +1124,12 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 		}
 	}
 	recoverPass()
-	runEvery(ctx, interval, phase, recoverPass)
+	runEveryWithDrain(ctx, interval, phase, recoverPass, func() time.Duration { return drain })
 }
+
+// settlementJournalDrainDelay is the shortest pause between recovery passes
+// while a routed offline backlog drains.
+const settlementJournalDrainDelay = time.Second
 
 type settlementReconciler interface {
 	ReconcileSettlementHolds(context.Context, int) (router.SettlementReconcileSummary, error)

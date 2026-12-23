@@ -690,6 +690,8 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
 		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
 			admitResp, admitErr = offlineResp, nil
+		} else {
+			s.journalAmbiguousAdmitCancel(admitReq, admitErr)
 		}
 	}
 	if admitErr != nil {

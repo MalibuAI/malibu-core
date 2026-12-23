@@ -220,15 +220,24 @@ type RouterBackendOfflineAdmitConfig struct {
 	// (default 50).
 	MaxOpenHoldsPerAccount int `yaml:"max_open_holds_per_account" json:"max_open_holds_per_account,omitempty"`
 	// MaxOpenHoldsTotal caps this process's offline holds not yet sealed
-	// (default 5000).
+	// (default 50000: a 3-minute outage at 250 requests/s with margin).
 	MaxOpenHoldsTotal int `yaml:"max_open_holds_total" json:"max_open_holds_total,omitempty"`
 	// MaxPromptTokensBound refuses an offline admit whose prompt bound is
-	// at or above it (default 128000). The gateway does not know the
-	// coordinator's billing.long_context_prefill_tiers, which apply at
-	// prompt >= min_prompt_tokens: set it at or below the smallest tier's
-	// min_prompt_tokens so an offline bound is never priced below the
-	// coordinator's.
+	// at or above it (default 128000) when the snapshot carries no
+	// long-context prefill tiers (a coordinator before offline admit v2):
+	// set it at or below the smallest tier's min_prompt_tokens so an
+	// offline bound is never priced below the coordinator's. A v2 snapshot
+	// reports the tiers and the gateway prices long prompts with them.
 	MaxPromptTokensBound int64 `yaml:"max_prompt_tokens_bound" json:"max_prompt_tokens_bound,omitempty"`
+	// RecoveryBatchLimit caps offline records replayed per recovery pass
+	// (default 2000); RecoveryConcurrency how many replay at once (default
+	// 4); RecoveryMaxPerSecond the replay rate (default 50 late admits per
+	// second, each followed by its close). The loop runs passes back to
+	// back while a backlog drains; a pass stops at the first sign the
+	// coordinator is unavailable and halves its rate when it is slow.
+	RecoveryBatchLimit   int `yaml:"recovery_batch_limit" json:"recovery_batch_limit,omitempty"`
+	RecoveryConcurrency  int `yaml:"recovery_concurrency" json:"recovery_concurrency,omitempty"`
+	RecoveryMaxPerSecond int `yaml:"recovery_max_per_second" json:"recovery_max_per_second,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {
@@ -2035,7 +2044,8 @@ func validateRouterBackendURL(rawURL, field string) error {
 
 // RouterBackendOfflineAdmitDefaults is router_backend.offline_admit's default:
 // off, $1 per account, 10% of the balance, 15-minute snapshots, 50 open
-// holds per account, 5000 in all, prompt bound 128000 tokens.
+// holds per account, 50000 in all, prompt bound 128000 tokens without tiers,
+// replay 2000 records per pass, 4 at a time, 50 per second.
 func RouterBackendOfflineAdmitDefaults() RouterBackendOfflineAdmitConfig {
 	return RouterBackendOfflineAdmitConfig{
 		Enabled:                false,
@@ -2043,8 +2053,11 @@ func RouterBackendOfflineAdmitDefaults() RouterBackendOfflineAdmitConfig {
 		BalancePercent:         10,
 		SnapshotMaxAgeSeconds:  900,
 		MaxOpenHoldsPerAccount: 50,
-		MaxOpenHoldsTotal:      5000,
+		MaxOpenHoldsTotal:      50_000,
 		MaxPromptTokensBound:   128_000,
+		RecoveryBatchLimit:     2000,
+		RecoveryConcurrency:    4,
+		RecoveryMaxPerSecond:   50,
 	}
 }
 
@@ -2069,6 +2082,17 @@ func validateRouterBackendOfflineAdmit(oa RouterBackendOfflineAdmitConfig) error
 	}
 	if oa.MaxPromptTokensBound < 1 || oa.MaxPromptTokensBound > 10_000_000 {
 		return fmt.Errorf("router_backend.offline_admit.max_prompt_tokens_bound must be in [1, 10000000]")
+	}
+	// 0 keeps the built-in default for the replay knobs (configs written
+	// before they existed).
+	if oa.RecoveryBatchLimit < 0 || oa.RecoveryBatchLimit > 100_000 {
+		return fmt.Errorf("router_backend.offline_admit.recovery_batch_limit must be in [0, 100000]")
+	}
+	if oa.RecoveryConcurrency < 0 || oa.RecoveryConcurrency > 32 {
+		return fmt.Errorf("router_backend.offline_admit.recovery_concurrency must be in [0, 32]")
+	}
+	if oa.RecoveryMaxPerSecond < 0 || oa.RecoveryMaxPerSecond > 1000 {
+		return fmt.Errorf("router_backend.offline_admit.recovery_max_per_second must be in [0, 1000]")
 	}
 	return nil
 }

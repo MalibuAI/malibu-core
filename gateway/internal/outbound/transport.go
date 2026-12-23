@@ -1,6 +1,6 @@
 // Package outbound owns the connection-pool settings of the gateway's
-// outbound HTTP transports (coordinator, routed upstreams, media upstreams,
-// and the TEE router's upstream).
+// outbound HTTP transports: NewTransport for the coordinator, media upstreams
+// and the TEE router's upstream, NewHTTP1Transport for routed chat backends.
 //
 // Go's default transport keeps at most 2 idle connections per host. Under
 // concurrent load to one host (the coordinator, one routed upstream) every
@@ -29,14 +29,14 @@ const (
 
 	// HTTP1MaxIdleConnsPerHost and HTTP1MaxIdleConns bound the idle
 	// connections of NewHTTP1Transport. Every request in flight has a
-	// connection of its own there, so one host needs as many as the routed
-	// global slot cap (256) and no more.
+	// connection of its own there. The per-host limit fits 256 routed
+	// requests in flight; above that, extra connections close after use.
 	HTTP1MaxIdleConnsPerHost = 256
 	HTTP1MaxIdleConns        = 512
 	// HTTP1IdleConnTimeout stays below the common 60 s server keep-alive
 	// timeout. HTTP/1.1 has no GOAWAY: a POST written while the server closes
-	// the idle connection fails, and is not replayed because the server may
-	// have read it.
+	// the idle connection fails, and is not replayed by the transport because
+	// the server may have read it.
 	HTTP1IdleConnTimeout = 50 * time.Second
 )
 

@@ -5,9 +5,10 @@
 
 **Change log v0.9.179 (2026-12-23, Related: MalibuAI/malibu-core#511):** `SPEC-006-R030` items 3, 4 and 5: large uploads to a routed backend no longer share TCP connections, and a backend's `408` is a transient failure.
 
-- **HTTP/1.1 pool:** requests to routed chat backends (plaintext and EHBP) use HTTP/1.1 keep-alive connections, one per request in flight. Idle connections are kept for 50 s, at most 256 per host and 512 in all for each transport. Coordinator, media, support and tee-router outbound connections are unchanged.
-- **Backend `408`:** it used to reach the buyer as a permanent `408` `invalid_request_error`. It now fails over to the next upstream; when no other upstream is left, the same one gets the request once more. If every attempt fails the buyer gets `502` `routed_backend_unavailable`, `retryable: true`. A backend `408` on a sealed request is not retried by the gateway and gets the same `502`. The gateway's own `408` `request_body_timeout` for a buyer's slow upload, and backend `400`, `413`, `415`, `422` and `context_length_exceeded`, are unchanged.
+- **HTTP/1.1 pool:** requests to routed chat backends (plaintext and EHBP) use HTTP/1.1 keep-alive connections, one per request in flight (two while a hedged pair runs). Idle connections are kept for 50 s, at most 256 per host and 512 in all for each transport; the end of a stream is read (at most 4 KiB and 50 ms) so that its connection can be used again. Coordinator, media, support and tee-router outbound connections are unchanged.
+- **Backend `408`:** it used to reach the buyer as a permanent `408` `invalid_request_error`. It now fails over to the next upstream; when no later upstream is usable, the same one gets the request once more. A connection that breaks before the request body is fully sent is treated the same way, because a backend that answers `408` and closes at once often shows up like that. If the last attempt fails so, the buyer gets `502` `routed_backend_unavailable`, `retryable: true`. A backend `408` on a sealed request is not retried by the gateway and gets the same `502`. The gateway's own `408` `request_body_timeout` for a buyer's slow upload, and backend `400`, `413`, `415`, `422` and `context_length_exceeded`, are unchanged.
 - **Compressed uploads (off by default):** `router_backend.relay_request_gzip: true` sends plaintext chat bodies of 64 KiB to 32 MiB to relay targets (`/_relay/` base URLs) with `Content-Encoding: gzip`. Turn it on only when every relay decodes it. Earlier versions refuse the key, so remove it before a rollback.
+- **Metrics:** `gateway_routed_upload_timeouts_total` (backend `408`s and broken uploads), `gateway_routed_upload_retries_total` (extra attempts at the same upstream) and `gateway_routed_request_gzip_total{outcome}` (`applied`, `busy`, `no_gain`), next to the routed slot series.
 
 **Change log v0.9.178 (2026-12-22):** A replication primary checkpoints the gateway database's WAL on a connection of its own instead of the single write connection. Buyer behavior, gateways without a replication role and the seller database are unchanged.
 
@@ -6952,7 +6953,7 @@ later phases.
      and routed requests fail closed (`503 routed_billing_unavailable`). The
      defaults keep the retained journal at most about a third of the cap at
      300,000 routed requests/day (arithmetic in the v0.9.149 change log).
-   - Pre-response upstream transport/timeout/status errors and explicit upstream error payloads with zero relayed choice content settle at `0` credits; valid responses lacking usable `usage` or post-dispatch/mid-response client disconnects without usage settle at `bound_credits`; client disconnects do not trip the circuit breaker. A backend `408` is a status error of this kind that fails over, with one more attempt on the last upstream when no other is usable; it does not trip the circuit breaker either. All attempts of a request share its one hold, which is closed once, and no attempt starts after upstream content was relayed. Transient inline close failures retry up to 3 times before persisting a durable `EffectRoutedClose` journal record for measured recovery. Startup journal recovery bypasses grace for `EffectRoutedDispatch` before listening, while periodic recovery skips live in-flight holds and respects `max(grace, router_backend.timeout_s + 30s)`.
+   - Pre-response upstream transport/timeout/status errors and explicit upstream error payloads with zero relayed choice content settle at `0` credits; valid responses lacking usable `usage` or post-dispatch/mid-response client disconnects without usage settle at `bound_credits`; client disconnects do not trip the circuit breaker. A backend `408`, or a connection that breaks before the request body is fully sent, fails over, with one more attempt at the same upstream when no later one is usable; it does not trip the circuit breaker either. All attempts for one model share its one hold, which is closed once, and no attempt starts after upstream content was relayed. Transient inline close failures retry up to 3 times before persisting a durable `EffectRoutedClose` journal record for measured recovery. Startup journal recovery bypasses grace for `EffectRoutedDispatch` before listening, while periodic recovery skips live in-flight holds and respects `max(grace, router_backend.timeout_s + 30s)`.
 4. **Strict request/response allowlists and prefix-cache isolation.**
    - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped
      identically to `max_tokens`) and `stream_options`.
@@ -6965,8 +6966,8 @@ later phases.
    - With `router_backend.relay_request_gzip` (default `false`) a large body to
      a relay target is sent with `Content-Encoding: gzip`. Prompt bounds and
      settlement use the uncompressed body. Sealed (EHBP) bodies and other
-     upstreams are never compressed, and a refused compressed body MUST NOT be
-     sent again uncompressed.
+     upstreams are never compressed, and a compressed body the relay rejects (`400`, `413`,
+     `415`, `422`) MUST NOT be sent again uncompressed.
    - Upstream JSON responses, SSE chunks, and error envelopes are rebuilt from
      strict field allowlists with zero upstream headers copied. Upstream
      cached prompt tokens (extracted from `usage.prompt_tokens_details.cached_tokens`,
@@ -6994,7 +6995,8 @@ later phases.
    subjects and the Unlimited pre-admit probe never wait), then refuses with
    the same `429` plus `Retry-After` (v0.9.138).
    Router calls use HTTP/1.1, so each request in flight has a TCP connection of
-   its own and these slots bound the connections in use.
+   its own, and these slots bound the connections in use (two per slot while a
+   hedged pair runs).
 6. **Apple Silicon-first → routed spillover (`allow_spillover: true`).**
    When a model is served by Apple Silicon providers (`coordinatorServesModel == true`)
    and is configured with `router_backend.models[].allow_spillover: true`, requests

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -191,6 +192,154 @@ func TestRouted408OnAllTargetsStopsAfterOneExtraAttempt(t *testing.T) {
 		t.Fatalf("status=%d hits=%d/%d", rec.Code, first.hits(), second.hits())
 	}
 	h.requireOneClose(t, 0, 0)
+}
+
+// A backend that answers 408 during the upload and closes at once usually
+// shows up as a failed write. That counts as the same upload timeout.
+func TestRoutedUploadCutOffMidBodyIsRetriedWithoutBreakerStrike(t *testing.T) {
+	for _, hedged := range []bool{false, true} {
+		var conns atomic.Int32
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				conns.Add(1)
+				_, _ = io.ReadFull(c, make([]byte, 32<<10))
+				_, _ = io.WriteString(c, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				_ = c.(*net.TCPConn).SetLinger(0)
+				_ = c.Close()
+			}
+		}()
+		cutting := "http://" + ln.Addr().String()
+		targets := []string{cutting}
+		want := int32(2)
+		if hedged {
+			other := newScriptedUpstream(t, http.StatusOK)
+			targets = append(targets, other.URL)
+			want = 1
+		}
+		h := newRoutedUploadHarness(t, func(rb *config.RouterBackendConfig) {
+			rb.BreakerFailureThreshold = 1
+			if hedged {
+				rb.HedgedRacingDelayMs = 5000
+			}
+		}, targets...)
+		rec := h.post(routedTestBody(true, strings.Repeat("large prompt text ", 200<<10)))
+		wantStatus := http.StatusBadGateway
+		if hedged {
+			wantStatus = http.StatusOK
+		}
+		if rec.Code != wantStatus || conns.Load() != want {
+			t.Fatalf("hedged=%v status=%d attempts=%d, want %d and %d", hedged, rec.Code, conns.Load(), wantStatus, want)
+		}
+		if h.srv.routerBackend.breakerOpen(cutting, h.srv.now().UTC()) {
+			t.Fatalf("hedged=%v: a cut-off upload opened the breaker", hedged)
+		}
+		if h.admits() != 1 || len(h.closes()) != 1 {
+			t.Fatalf("hedged=%v admits=%d closes=%d", hedged, h.admits(), len(h.closes()))
+		}
+	}
+}
+
+// A backend that cannot be reached at all still trips the breaker.
+func TestRoutedDialFailureStillStrikesTheBreaker(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	down := "http://" + ln.Addr().String()
+	_ = ln.Close()
+	h := newRoutedUploadHarness(t, func(rb *config.RouterBackendConfig) { rb.BreakerFailureThreshold = 1 }, down)
+	if rec := h.post(routedTestBody(true, "hi")); rec.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	if !h.srv.routerBackend.breakerOpen(down, h.srv.now().UTC()) {
+		t.Fatal("dial failure did not strike the breaker")
+	}
+}
+
+// Streams end for the buyer at [DONE], before the end of the HTTP response.
+// The connection must survive that, also over TLS and when the end lags.
+func TestRoutedStreamsReuseTheirConnection(t *testing.T) {
+	var opened atomic.Int32
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, routedTestStream)
+		w.(http.Flusher).Flush()
+		time.Sleep(2 * time.Millisecond)
+	}))
+	up.EnableHTTP2 = true
+	up.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	up.StartTLS()
+	defer up.Close()
+	h := newRoutedUploadHarness(t, nil, up.URL)
+	h.srv.routerBackend.client.Transport.(*http.Transport).TLSClientConfig = up.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	h.srv.routerBackend.client.Transport.(*http.Transport).TLSClientConfig.NextProtos = nil
+	const n = 10
+	for i := 0; i < n; i++ {
+		if rec := h.post(routedTestBody(true, "hi")); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "[DONE]") {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+		}
+	}
+	// A loaded machine may miss the drain time once or twice.
+	if got := opened.Load(); got > n/2 {
+		t.Fatalf("%d streams opened %d connections", n, got)
+	}
+}
+
+// A backend that never ends its response cannot hold the request.
+func TestRoutedStreamDrainIsBounded(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, routedTestStream)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer up.Close()
+	defer close(release)
+	h := newRoutedUploadHarness(t, nil, up.URL)
+	start := time.Now()
+	if rec := h.post(routedTestBody(true, "hi")); rec.Code != http.StatusOK {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("request held for %s", d)
+	}
+	h.requireOneClose(t, 7, 3)
+}
+
+func TestHedgedRouted408OnBothTargetsGetsOneMoreAttempt(t *testing.T) {
+	first := newScriptedUpstream(t, http.StatusRequestTimeout, http.StatusOK)
+	second := newScriptedUpstream(t, http.StatusRequestTimeout, http.StatusOK)
+	h := newRoutedUploadHarness(t, func(rb *config.RouterBackendConfig) { rb.HedgedRacingDelayMs = 5000 }, first.URL, second.URL)
+	rec := h.post(routedTestBody(true, "hi"))
+	if rec.Code != http.StatusOK || first.hits()+second.hits() != 3 {
+		t.Fatalf("status=%d hits=%d/%d body=%s", rec.Code, first.hits(), second.hits(), rec.Body)
+	}
+	h.requireOneClose(t, 7, 3)
+	prom := h.srv.routedSlotsPrometheus()
+	for _, want := range []string{"gateway_routed_upload_timeouts_total 2\n", "gateway_routed_upload_retries_total 1\n", "gateway_routed_request_gzip_total{outcome=\"applied\"} 0\n"} {
+		if !strings.Contains(prom, want) {
+			t.Fatalf("metrics lack %q:\n%s", want, prom)
+		}
+	}
 }
 
 func TestHedgedRouted408UsesTheOtherTarget(t *testing.T) {

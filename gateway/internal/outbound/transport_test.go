@@ -36,19 +36,25 @@ func TestNewTransportPoolSettings(t *testing.T) {
 }
 
 // burst sends n concurrent uploads that are all in flight at once.
-func burst(t *testing.T, tr *http.Transport, url string, n int, arrived *sync.WaitGroup) {
+func (u *uploadServer) burst(t *testing.T, tr *http.Transport, n int) {
 	t.Helper()
 	client := &http.Client{Transport: tr}
-	arrived.Add(n)
+	b := &barrier{left: n, open: make(chan struct{})}
+	u.mu.Lock()
+	u.barrier = b
+	u.mu.Unlock()
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
+		if i%64 == 0 { // stay below the listen backlog of small systems
+			waitFor(t, "the previous uploads to arrive", func() bool { return b.remaining() <= n-i })
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, err := client.Post(url, "application/json", strings.NewReader(strings.Repeat("x", 4<<10)))
+			resp, err := client.Post(u.URL, "application/json", strings.NewReader(strings.Repeat("x", 4<<10)))
 			if err != nil {
 				t.Errorf("post: %v", err)
-				arrived.Done()
+				b.arrive()
 				return
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
@@ -58,9 +64,30 @@ func burst(t *testing.T, tr *http.Transport, url string, n int, arrived *sync.Wa
 	wg.Wait()
 }
 
+// barrier opens when all requests of a burst have arrived.
+type barrier struct {
+	mu   sync.Mutex
+	left int
+	open chan struct{}
+}
+
+func (b *barrier) arrive() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.left--; b.left == 0 {
+		close(b.open)
+	}
+}
+
+func (b *barrier) remaining() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.left
+}
+
 type uploadServer struct {
 	*httptest.Server
-	arrived sync.WaitGroup
+	barrier *barrier
 	open    atomic.Int64
 	opened  atomic.Int64
 	mu      sync.Mutex
@@ -76,9 +103,10 @@ func newUploadServer(t *testing.T, https bool) *uploadServer {
 		u.mu.Lock()
 		u.protos[r.Proto]++
 		u.addrs[r.RemoteAddr] = true
+		b := u.barrier
 		u.mu.Unlock()
-		u.arrived.Done()
-		u.arrived.Wait()
+		b.arrive()
+		<-b.open
 	}))
 	u.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		switch st {
@@ -134,9 +162,9 @@ func TestNewHTTP1TransportGivesEachUploadAConnection(t *testing.T) {
 			tc.tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 			defer tc.tr.CloseIdleConnections()
 			if tc.name == "shared" {
-				burst(t, tc.tr, srv.URL, 1, &srv.arrived) // open the HTTP/2 connection
+				srv.burst(t, tc.tr, 1) // open the HTTP/2 connection
 			}
-			burst(t, tc.tr, srv.URL, n, &srv.arrived)
+			srv.burst(t, tc.tr, n)
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
 			if len(srv.protos) != 1 || srv.protos[tc.proto] == 0 || !tc.conns(len(srv.addrs)) {
@@ -153,11 +181,11 @@ func TestNewHTTP1TransportPoolIsBoundedAndDoesNotLeak(t *testing.T) {
 	before := runtime.NumGoroutine()
 	tr := NewHTTP1Transport()
 
-	burst(t, tr, srv.URL, HTTP1MaxIdleConnsPerHost+40, &srv.arrived)
+	srv.burst(t, tr, HTTP1MaxIdleConnsPerHost+40)
 	waitFor(t, "idle connections at the limit", func() bool { return srv.open.Load() == HTTP1MaxIdleConnsPerHost })
 
 	opened := srv.opened.Load()
-	burst(t, tr, srv.URL, HTTP1MaxIdleConnsPerHost, &srv.arrived)
+	srv.burst(t, tr, HTTP1MaxIdleConnsPerHost)
 	if got := srv.opened.Load(); got != opened {
 		t.Fatalf("second burst opened %d new connections", got-opened)
 	}

@@ -27,9 +27,9 @@ func routedGzipConcurrency() int {
 // gzipRelayRequest compresses the body of a plaintext chat request to a relay
 // target when router_backend.relay_request_gzip is on. A body that does not
 // shrink by an eighth, or that finds all compression slots busy, keeps its
-// identity encoding. That is decided before the request is sent: a relay's
-// refusal of a compressed body is an ordinary rejection and is never answered
-// with an uncompressed retry.
+// identity encoding. Each attempt decides that before it is sent. A relay's
+// refusal of a compressed body (400, 413, 415, 422) is an ordinary rejection
+// and is never answered with an uncompressed retry.
 //
 // The compressor is not pooled, because its window keeps prompt text.
 func (m *routerBackendManager) gzipRelayRequest(req *http.Request, target routedUpstreamTarget, body []byte) {
@@ -41,6 +41,7 @@ func (m *routerBackendManager) gzipRelayRequest(req *http.Request, target routed
 	case m.requestGzipSlots <- struct{}{}:
 		defer func() { <-m.requestGzipSlots }()
 	default:
+		m.uploads.gzipBusy.Add(1)
 		return
 	}
 	out := &cappedBuffer{limit: len(body) - len(body)/8}
@@ -48,10 +49,11 @@ func (m *routerBackendManager) gzipRelayRequest(req *http.Request, target routed
 	if err != nil {
 		return
 	}
-	if _, err := zw.Write(body); err != nil {
-		return
+	if _, err = zw.Write(body); err == nil {
+		err = zw.Close()
 	}
-	if err := zw.Close(); err != nil {
+	if err != nil {
+		m.uploads.gzipNoGain.Add(1)
 		return
 	}
 	compressed := out.buf.Bytes()
@@ -61,6 +63,7 @@ func (m *routerBackendManager) gzipRelayRequest(req *http.Request, target routed
 	}
 	req.ContentLength = int64(len(compressed))
 	req.Header.Set("Content-Encoding", "gzip")
+	m.uploads.gzipApplied.Add(1)
 }
 
 // cappedBuffer fails the write that would grow it past limit.

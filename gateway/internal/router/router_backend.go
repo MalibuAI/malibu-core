@@ -121,6 +121,7 @@ type routerBackendManager struct {
 	headerClients   map[routedClientCacheKey]*http.Client
 
 	requestGzipSlots chan struct{}
+	uploads          routedUploadStats
 
 	breakerMu sync.Mutex
 	breakers  map[string]*routerBreakerState
@@ -3276,13 +3277,15 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 
 // newRoutedChatRequest builds an upstream chat completion request carrying only
 // allowlisted headers and optional request-write tracking.
-func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, bodyBytes []byte, stream bool, wrote *atomic.Bool) (*http.Request, error) {
+func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, bodyBytes []byte, stream bool, sent *routedSendState) (*http.Request, error) {
 	reqCtx := ctx
-	if wrote != nil {
+	if sent != nil {
 		trace := &httptrace.ClientTrace{
+			GetConn: func(string) { sent.connected.Store(false) },
+			GotConn: func(httptrace.GotConnInfo) { sent.connected.Store(true) },
 			WroteRequest: func(info httptrace.WroteRequestInfo) {
 				if info.Err == nil {
-					wrote.Store(true)
+					sent.wrote.Store(true)
 				}
 			},
 		}
@@ -4279,6 +4282,26 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		return anthropicSingleChoice && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(upstreamID)
 	}
 
+	// retryUploadOnce gives a request whose upload timed out one more attempt
+	// at the same target, when no leg after idx is usable. Nothing has been
+	// relayed, and the request keeps its one hold, which closes once with the
+	// final outcome.
+	var retriedUpload bool
+	retryUploadOnce := func(idx int, target routedUpstreamTarget) {
+		if retriedUpload || freeAccess { // free requests get one attempt
+			return
+		}
+		for _, cand := range targets[idx+1:] {
+			if !s.routerBackend.breakerOpen(cand.baseURL, s.now().UTC()) &&
+				!s.routerBackend.rateLimitCooldownOpen(cand.baseURL, s.now().UTC()) {
+				return
+			}
+		}
+		retriedUpload = true
+		s.routerBackend.uploads.retries.Add(1)
+		targets = append(targets[:len(targets):len(targets)], target)
+	}
+
 	recordTargetOutcome := func(target routedUpstreamTarget, ok bool, status int, retryAfter time.Duration, elapsed time.Duration, countBreaker bool) {
 		if servedSeller != nil {
 			// Buyer disconnects and the shared deadline are not seller faults.
@@ -4296,6 +4319,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			// One large upload over a slow path does not show that the
 			// backend is down: do not open the breaker for all traffic.
 			countBreaker = false
+			s.routerBackend.uploads.timeouts.Add(1)
 		}
 		attemptNow := s.now().UTC()
 		latMs := float64(elapsed) / float64(time.Millisecond)
@@ -4339,16 +4363,6 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		lastErrType = "api_error"
 		lastErrCode = "routed_backend_unavailable"
-	}
-
-	hasUsableTargetAfter := func(idx int) bool {
-		for _, cand := range targets[idx+1:] {
-			if !s.routerBackend.breakerOpen(cand.baseURL, s.now().UTC()) &&
-				!s.routerBackend.rateLimitCooldownOpen(cand.baseURL, s.now().UTC()) {
-				return true
-			}
-		}
-		return false
 	}
 
 	hasRemainingEquiv := func(idx int, cur routedUpstreamTarget) bool {
@@ -4513,6 +4527,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 						lastErrType = "api_error"
 						lastErrCode = "routed_backend_unavailable"
 						lastErrMsg = "Routed backend temporarily unavailable"
+						if failed.httpStatus == http.StatusRequestTimeout {
+							retryUploadOnce(1, failed.target)
+						}
 					} else if failed.probeErr != nil {
 						recordProbeFailure(failed.target, failed.probe, failed.elapsed)
 					} else if isTimeoutError(failed.reqErr) {
@@ -4538,7 +4555,6 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		defer cancelWin()
 	}
 
-	var retriedUploadTimeout bool
 	for i := startIdx; resp == nil && i < len(targets); i++ {
 		target := targets[i]
 		if r.Context().Err() != nil {
@@ -4582,8 +4598,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			attemptClient = s.routerBackend.clientForAttemptWithNonStreamHeader(target.headerTimeout, nonStreamHeaderTimeout, chat.Stream)
 		}
 
-		var wroteRequest atomic.Bool
-		upReq, reqErr := newRoutedChatRequest(upCtx, target, attemptBody, chat.Stream, &wroteRequest)
+		var sent routedSendState
+		upReq, reqErr := newRoutedChatRequest(upCtx, target, attemptBody, chat.Stream, &sent)
 		if reqErr != nil {
 			lastCloseReason = "request_build_failed"
 			lastHTTPStatus = http.StatusServiceUnavailable
@@ -4600,7 +4616,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		attemptResp, doErr := attemptClient.Do(upReq)
 		if doErr != nil {
 			releaseLeg()
-			reqSent := wroteRequest.Load()
+			reqSent := sent.wrote.Load()
 			if r.Context().Err() != nil {
 				if reqSent {
 					closeHoldObserved(promptEst, 0, 0, "client_disconnect_after_dispatch")
@@ -4637,7 +4653,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				lastErrMsg = "Routed backend request timed out"
 				break
 			}
-			recordTargetOutcome(target, false, http.StatusBadGateway, 0, elapsed, true)
+			if sent.interrupted() {
+				recordTargetOutcome(target, false, http.StatusRequestTimeout, 0, elapsed, false)
+				retryUploadOnce(i, target)
+			} else {
+				recordTargetOutcome(target, false, http.StatusBadGateway, 0, elapsed, true)
+			}
 			lastCloseReason = "upstream_transport_error"
 			lastHTTPStatus = http.StatusBadGateway
 			lastErrType = "api_error"
@@ -4761,13 +4782,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastErrType = "api_error"
 			lastErrCode = "routed_backend_unavailable"
 			lastErrMsg = "Routed backend temporarily unavailable"
-			if attemptResp.StatusCode == http.StatusRequestTimeout && !retriedUploadTimeout && !hasUsableTargetAfter(i) {
-				// The backend did not get the whole request in time and no
-				// other leg is left: send it once more to the same target.
-				// Nothing has been relayed, and the request keeps its one
-				// hold, which closes once with the final outcome.
-				retriedUploadTimeout = true
-				targets = append(targets[:len(targets):len(targets)], target)
+			if attemptResp.StatusCode == http.StatusRequestTimeout {
+				retryUploadOnce(i, target)
 			}
 			continue
 		}
@@ -4821,7 +4837,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		writeRoutedError(lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)
 		return true
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if chat.Stream {
+			drainRoutedStream(resp.Body, upCancel)
+		}
+		_ = resp.Body.Close()
+	}()
 
 	flopProof := strings.TrimSpace(resp.Header.Get(flopProofHeader))
 	if servedSeller != nil {

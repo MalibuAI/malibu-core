@@ -243,6 +243,8 @@ func (s *stallWriter) Write(p []byte) (int, error) {
 // PeerStatus reports the primary's live handoff/fence state over the peer
 // channel so a standby running -sync-final can verify the primary is quiet.
 type PeerStatus struct {
+	// Role is one of the PeerRole values; empty means primary.
+	Role           string            `json:"role,omitempty"`
 	Fenced         bool              `json:"fenced"`
 	InFlight       int               `json:"in_flight"`
 	JournalPending int64             `json:"journal_pending"`
@@ -253,6 +255,7 @@ type PeerStatus struct {
 // distinguish a config mismatch from a database the primary failed to open.
 type DatabasesManifest struct {
 	Version        int               `json:"v"`
+	Role           string            `json:"role,omitempty"`
 	Databases      []string          `json:"databases"`
 	Configured     []string          `json:"configured"`
 	CertsEnabled   bool              `json:"certs_enabled"`
@@ -339,6 +342,7 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		}
 		if opt.StatusFunc != nil {
 			st := opt.StatusFunc()
+			m.Role = st.Role
 			m.Fenced = st.Fenced
 			m.InFlight = st.InFlight
 			m.JournalPending = st.JournalPending

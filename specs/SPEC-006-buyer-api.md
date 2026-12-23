@@ -1,7 +1,21 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.179 (2026-12-23, long-prompt limit inside a model's shared places)
+**Version:** 0.9.180 (2026-12-23, automatic replication role)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.180 (2026-12-23):** Two replicated gateways can swap roles without a deploy. Opt-in: only `MACPROVIDER_GATEWAY_REPLICATION_ROLE=auto` turns it on. For the roles `primary` and `standby`, these entries below also apply: preparation, repeated fence, final pass, the seller ledger check and the `/internal/front-door` route.
+
+- **Automatic role:** `auto` needs both the peer listener and the peer URL, and `MACPROVIDER_GATEWAY_STANDBY_LISTEN`, which may be the buyer address. The databases on disk decide the role at start: a verified primary identity starts a primary, a replica marker or no database a standby. After a promotion the standby process goes on as the primary by itself; after a demote-reset the process ends, and the container runtime starts it again as a standby.
+- **Handover record:** a primary writes `<gateway db>.handover` next to its database when a fence is complete and removes it with an unfence. After a restart, a gateway with a record, or whose peer serves newer or the same databases, is `held`: it opens no database and no buyer route until an operator decides; what the peer reports later never starts it. A standby removes a record left from former databases. It answers `GET /admin/replication/status` (`role: held` with a `reason`), `unfence` and `demote-reset` on the control listener. A peer that does not answer keeps no gateway without a record from serving.
+- **Checks with the peer:** a demote-reset is refused unless the peer serves a newer generation of the same databases; a fence when the peer answers as anything but a standby (no answer refuses `prepare_only` and is a warning on a fence); an unfence once the peer took over. An unfence further needs a peer that says it is a standby; one whose promotion was asked for says `promoting`, and after a `conflict` no answer is enough. `force: true` in the body goes on without that, but never while the peer serves or has taken over. The peer is asked again after an unfence; if it took over meanwhile, the primary fences again. A held gateway whose serving peer has no newer generation is demoted only with `force: true`.
+- **Before the buyer listener opens:** a starting primary asks the peer once more, after its own peer listener is up, and stops if the peer serves.
+- **Empty volume:** a standby writes nothing before a primary offers the database, so the volume can still be imported into.
+- **Front door:** `GET /internal/front-door` answers `closed` from the moment a demote-reset begins and on a standby or held gateway, otherwise `open`. A supervisor of the public listener opens it on `/readyz` and closes it on `closed` only. A demote-reset waits up to 5 s until `closed` was read. The route is internal and not for the public origin.
+- **Preparation:** `POST /admin/replication/fence` with `prepare_only: true` hashes the databases while the primary serves, and does not fence. The full hash of an earlier fence preparation is reused only while every change since is tracked.
+- **Repeated fence:** a fence call on a primary that is already fenced and drained answers 200 and changes nothing.
+- **Final pass:** the final pass of `POST /admin/replication/promote` goes on from what the running standby has verified (its whole copy read at most 20 min ago, and the file untouched since) and asks for the last changes only. `-sync-final` still reads the whole copy.
+- **Seller marketplace:** the startup check of the seller ledger is tried up to four times within its 10 s.
+- **Status:** `automatic_role: true` in `GET /admin/replication/status` of a gateway with the automatic role. `scripts/ops/gateway-roll.sh --mode switch` requires it on both and runs the whole swap; until the standby is promoted, a failure unfences the primary again. When it is unknown whether the promotion happened, the primary stays fenced and the script says what to check.
 
 **Change log v0.9.179 (2026-12-23):** Amend §5.4 gateway request caps and SPEC-006-R036. A `limits.model_shared_concurrency` entry may also limit how many of its shared places long prompts hold (`long_prompt_tokens`, `long_prompt_max_in_flight`). Off unless configured.
 

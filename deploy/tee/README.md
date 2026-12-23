@@ -37,7 +37,7 @@ Pinned inputs:
 
 ```
 client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published, pp = true)
-  --> gateway 172.30.250.3:9443 (trusts X-Forwarded-For only from 172.30.250.2/32)
+  --> gateway 172.30.250.3:9443 (trusts X-Forwarded-For only from caddy and caddy-ops)
   --> tee-router 127.0.0.1:18443 (same network namespace)
   --> TEE_ROUTER_UPSTREAM_URL (https, chosen by env, NOT attested)
 ```
@@ -50,19 +50,23 @@ client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published,
 - Caddy trusts no proxies. It *sets*
   `X-Forwarded-For` / `X-Real-IP` to the PROXY-reported address and never
   appends to a client-sent value.
-- `proxy.trusted_cidrs` is exactly Caddy's fixed address. Caddy runs as uid
-  65532.
+- `proxy.trusted_cidrs` is exactly the fixed addresses of `caddy`
+  (172.30.250.2, the public listener) and `caddy-ops` (172.30.250.5, the
+  instance origin on `:8080`). Both run as uid 65532.
 
 ### Start and stop order (readiness gate)
 
-- **Start.** Caddy waits until the gateway answers `/healthz` on
-  `172.30.250.3:9443`, which it does once it listens and its database answers.
-  Then it execs `caddy run`. Until then nothing listens on the published port.
-  The wait uses `/healthz` because the pinned gateway image may predate
-  `/readyz`.
+- **Start.** A small supervisor in the `caddy` service starts Caddy once the
+  gateway answers `/readyz` on `172.30.250.3:9443`: it is the primary, takes
+  new work and its database answers. Until then nothing listens on `:443`.
+  `caddy-ops` serves `:8080` in every role and does not wait.
   - With two replicas of the app, the Phala gateway races connects across
     them, so a booting or standby CVM that is not listening never receives a
     connection.
+- **Giving up the role.** The supervisor asks `/internal/front-door` once a
+  second. On `closed` (a demote-reset has begun) it stops Caddy, which closes
+  the listener at once and finishes open requests. A fenced, slow or silent
+  gateway keeps its listener.
 - **Stop.** Caddy depends on the gateway, so compose stops Caddy first:
   1. Caddy's listener closes at once, and new connections go to another
      replica.
@@ -150,6 +154,9 @@ and platform fields.
   - `GATEWAY_PUBLIC_BASE_URL`, `COORDINATOR_BUYER_URL`,
     `COORDINATOR_OPERATOR_URL`, `ROUTER_BACKEND_BASE_URL` and
     `TEE_ROUTER_UPSTREAM_URL`;
+  - `MACPROVIDER_GATEWAY_PEER_URL` (production). The peer key is pinned, so a
+    wrong value cannot reach a foreign gateway, but it makes the peer look
+    unreachable;
   - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`;
   - the optional `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`
     (the imported database is not measured; see
@@ -907,7 +914,44 @@ databases and C1 TLS storage directly under the production compose file.
   `malibu-tee-standby` and `malibu-tee-prod`, Docker Compose emits a harmless
   `com.docker.compose.project` mismatch warning and reuses the existing volumes.
   Never run `docker compose down -v` on either stack.
-- **Standby promotion sequence (planned handoff):**
+- **One compose for both roles (`MACPROVIDER_GATEWAY_REPLICATION_ROLE=auto`):**
+  both CVMs run `docker-compose.prod.yaml` and hold the same kind of
+  `.env.prod`, which now has `MACPROVIDER_GATEWAY_PEER_URL` (the *other* CVM's
+  `:9444` peer origin). The databases on disk decide who is the primary. See
+  SPEC-006 v0.9.180.
+  - *Switch roles:* `gateway-roll.sh --mode switch --primary-url <public>
+    --primary-instance-url <A :8080> --standby-url <B :8080>` with the key
+    files. It deploys and restarts nothing by itself. The slow work (hashing,
+    catching up) happens while A serves; new requests get `503` from the fence
+    until B serves.
+  - *Deploy a release:* `--mode deploy-prod` onto the standby CVM, wait until
+    its status is verified again, `--mode switch`, then `--mode deploy-prod`
+    onto the other CVM, which is the standby now. Never deploy onto the CVM
+    that serves.
+  - *First move to this compose:* an older primary has no automatic role, so
+    this one deploy still uses the sequence below. The standby compose stays
+    for it and for going back to an older image.
+  - *Held gateway:* after a crash in the middle of a switch a gateway may
+    refuse to serve (`role: held`). It stays so until an operator decides.
+    Read `reason` and `peer` in its status. If the peer serves and took over
+    (`peer.newer: true`), run `--mode demote-primary` against the held one
+    (with `--accept-pending-journal` when it names unsettled journal effects).
+    After a failover without a final sync, `newer` is no proof, because every
+    start of a primary raises its generation: compare both gateways and keep a
+    copy first.
+    If the peer serves an older generation, the demotion is refused: the held
+    databases may have the newest writes. Compare both gateways first, keep a
+    copy (`-export-db`), and only then add `--force`. If
+    the switch was given up and the peer is a standby, run `--mode unfence`.
+    When the peer does not answer as a standby, or served in the meantime
+    (`reason: conflict`: its writes are not in the held databases), unfence is
+    refused: check that the peer was
+    not promoted, then add `--force`. Never remove the
+    `.handover` file of a gateway that keeps its databases.
+  - *Image pin:* the pinned gateway image must know the automatic role
+    (SPEC-006 v0.9.180 or later); an older one refuses to start with this
+    compose. Update the pin before the first deploy of it.
+- **Standby promotion sequence (planned handoff between the two composes):**
   1. Fence and drain the primary via `POST /admin/replication/fence` on its
      instance origin (`:8080`, replication key). It first
      hashes every database in full (at most 120 s, still serving); `409`
@@ -940,13 +984,15 @@ databases and C1 TLS storage directly under the production compose file.
      `TEE_ROUTER_UPSTREAM_URL`, `TLS_DOMAIN`, `UPSTREAM_ORIGIN_URL`, and the
      three **empty** `DB_IMPORT_URL=`, `DB_IMPORT_KEY=`, `DB_IMPORT_SHA256=`
      entries (required for `allowed_envs` and so `db-import` leaves the
-     promoted DB untouched), and drops `MACPROVIDER_GATEWAY_PEER_URL`.
+     promoted DB untouched). `MACPROVIDER_GATEWAY_PEER_URL` must name the
+     other CVM.
      Verify `/healthz` and `:443` TLS externally, and verify `/readyz`
      internally on `172.30.250.3:9443/readyz` (Caddy does not expose `/readyz`
      externally).
   6. Only after the promoted CVM is healthy and serving traffic, transition the
      former primary back to standby: remove its old `<db>`, `<db>-wal`,
-     `<db>-shm`, `<db>-journal`, and `<db>.replica-source` files (or recreate
+     `<db>-shm`, `<db>-journal`, `<db>.replica-source` and
+     `<db>.handover` files (or recreate
      its volumes cleanly) before starting `docker-compose.standby.yaml` so it
      reseeds over peer mTLS instead of refusing with `ErrNotReplica`.
      Note: `caddy/acme/` (ACME account key) is not replicated and is recreated
@@ -1001,10 +1047,11 @@ databases and C1 TLS storage directly under the production compose file.
     before any change when only `--primary-url` is given for them.
     `--primary-url` is used for `GET /healthz` and
     `GET /admin/replication/status`.
-  - Production compose sets `MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB=true` so a
-    freshly replicated CVM with an empty data volume holds without opening
-    listeners or creating an empty database until switched to standby compose
-    (or seeded via `db-import`).
+  - With the automatic role a CVM with an empty data volume starts as a
+    standby. Nothing is written to the volume before a primary answers, so it
+    can still be seeded via `db-import`.
+    `MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB=true` keeps a primary from ever
+    creating an empty database.
   - `scripts/ops/gateway-roll-probe.py` probes `/healthz`, optional
     non-streaming completions (sending and recording UUID `X-Request-ID` for
     post-roll reconciliation), and optional SSE streams ending with

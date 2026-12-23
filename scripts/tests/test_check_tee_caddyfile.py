@@ -42,11 +42,14 @@ class CheckTeeCaddyfileTest(unittest.TestCase):
     def test_committed_templates_render_without_placeholders(self) -> None:
         for compose in ctf.DEFAULT_COMPOSES:
             with self.subTest(compose.name):
-                template, image = ctf.load_caddy(compose)
-                self.assertIn("@sha256:", image)
-                text = ctf.render(template, compose.name)
-                self.assertNotIn("@@", text)
-                self.assertIn("http://:8080 {", text)
+                texts = []
+                for key in ctf.template_keys(compose):
+                    template, image = ctf.load_caddy(compose, key)
+                    self.assertIn("@sha256:", image)
+                    texts.append(ctf.render(template, compose.name))
+                    self.assertNotIn("@@", texts[-1])
+                self.assertEqual(sum("http://:8080 {" in text for text in texts), 1)
+        self.assertEqual(ctf.template_keys(ctf.DEFAULT_COMPOSES[0]), ["caddyfile", "ops_caddyfile"])
         prod = ctf.render(ctf.load_caddy(ctf.DEFAULT_COMPOSES[0])[0])
         self.assertIn("tee-check.example.com:8443 {", prod)
         self.assertIn("import gateway_upstream", prod)
@@ -62,13 +65,14 @@ class CheckTeeCaddyfileTest(unittest.TestCase):
             code, out, err = _run(["--docker", str(stub), "--require-docker", "--compose", str(compose)])
             self.assertEqual(code, 0, err)
             self.assertIn("docker-compose.prod.yaml: parsed by caddy:", out)
+            self.assertIn("docker-compose.prod.yaml (ops_caddyfile): parsed by caddy:", out)
             args = log.read_text(encoding="utf-8").splitlines()
             _, image = ctf.load_caddy(compose)
             self.assertEqual(args[:7], ["run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL"])
             self.assertEqual(args[7:11], ["--cap-add", "NET_BIND_SERVICE", "--security-opt", "no-new-privileges"])
             self.assertEqual(args[-7:], ["caddy", image, "adapt", "--config", "/etc/caddy/Caddyfile",
                                          "--adapter", "caddyfile"])
-            self.assertEqual(copy.read_text(encoding="utf-8"), ctf.render(ctf.load_caddy(compose)[0]))
+            self.assertEqual(copy.read_text(encoding="utf-8"), ctf.render(ctf.load_caddy(compose, "ops_caddyfile")[0]))
 
     def test_adapt_failure_fails_the_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

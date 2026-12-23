@@ -25,6 +25,15 @@ Modes:
   deploy-prod     Stage temp dir and run `phala deploy` for docker-compose.prod.yaml.
   demote-primary  POST /admin/replication/demote-reset on a fenced+drained primary
                   after verifying its exact database generations.
+  switch          Swap the roles of two running gateways that use the automatic
+                  role; nothing is deployed or restarted by this script:
+                  preflight -> hash the databases and let the standby catch up
+                  while the primary serves -> fence -> promote -> wait until the new primary
+                  serves -> demote-reset the old one -> wait until it follows ->
+                  multi-probe public verify. Until the standby was promoted, a
+                  failure or an interrupt unfences the primary again. When it
+                  is unknown whether the promotion happened, the primary stays
+                  fenced and the script says what to check.
   roll            Full standby-update -> fence -> promote -> prod-deploy ->
                   verify B -> demote-reset & standby A -> multi-probe public verify.
                   Promotes --standby-cvm-id onto prod compose.
@@ -83,6 +92,14 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
   --drain-timeout SECONDS      Fence drain timeout, 1..300 (default: 45)
   --skip-full-hash             Fence without the full hash before it, when that hash cannot
                                finish (needs a primary that has this option)
+  --force                      With the automatic role, after checking the other gateway,
+                               because accepted writes could be lost: --mode unfence
+                               although it does not answer as a standby;
+                               --mode demote-primary of a held gateway although the
+                               other one did not take over from it
+  --accept-pending-journal     For --mode demote-primary on a held gateway: go on although
+                               its settlement journal holds unsettled effects (the
+                               journal is kept)
   --roll-marker PATH           Optional JSON roll marker path for KPI watchdog muting
   --roll-marker-ssh HOST       Optional SSH target host where --roll-marker is written/removed
   --roll-marker-ttl SECONDS    Roll marker TTL, 60..1200 (default: 1200; capped at 1200)
@@ -92,7 +109,7 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
                                and `down -v` (cannot fully sanitize arbitrary shell code).
   --phala-bin PATH             Phala CLI executable (default: phala)
   --ssh-bin PATH               SSH executable for --roll-marker-ssh (default: ssh)
-  --allow-one-way-migration    Allow --mode roll (NEVER rollback) across a non-additive schema
+  --allow-one-way-migration    Allow --mode roll or switch (NEVER rollback) across a non-additive schema
   --skip-public-check          Skip the checks that pull images during preflight
                                (image_inputs.py check-public, check_tee_caddyfile.py)
   --dry-run                    Validate and print planned commands without mutating CVMs
@@ -182,6 +199,8 @@ drain_timeout="45"
 # The primary hashes its databases in full before it fences (fencePrepareTimeout).
 fence_prepare_timeout="120"
 skip_full_hash=false
+force=false
+accept_pending_journal=false
 roll_marker=""
 roll_marker_ssh=""
 roll_marker_ttl="1200"
@@ -217,6 +236,8 @@ while [[ $# -gt 0 ]]; do
     --from-ref) require_value "$#" "$1"; from_ref="$2"; shift 2 ;;
     --to-ref) require_value "$#" "$1"; to_ref="$2"; shift 2 ;;
     --skip-full-hash) skip_full_hash=true; shift ;;
+    --force) force=true; shift ;;
+    --accept-pending-journal) accept_pending_journal=true; shift ;;
     --drain-timeout) require_value "$#" "$1"; drain_timeout="$2"; shift 2 ;;
     --roll-marker) require_value "$#" "$1"; roll_marker="$2"; shift 2 ;;
     --roll-marker-ssh) require_value "$#" "$1"; roll_marker_ssh="$2"; shift 2 ;;
@@ -235,8 +256,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$mode" in
-  preflight|fence|unfence|deploy-standby|deploy-prod|demote-primary|roll|rollback) ;;
-  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, roll, or rollback" ;;
+  preflight|fence|unfence|deploy-standby|deploy-prod|demote-primary|switch|roll|rollback) ;;
+  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, switch, roll, or rollback" ;;
 esac
 
 if [[ -n "$phala_bin" ]]; then
@@ -294,7 +315,7 @@ if canon(sys.argv[1]) == canon(sys.argv[2]):
 PY
 }
 case "$mode" in
-  fence|unfence|demote-primary|roll|rollback) require_primary_instance_url "--mode $mode" ;;
+  fence|unfence|demote-primary|switch|roll|rollback) require_primary_instance_url "--mode $mode" ;;
 esac
 if [[ -n "$roll_marker" && "$roll_marker" == -* ]]; then
   die "--roll-marker must not start with '-'"
@@ -376,6 +397,15 @@ fi
 if [[ "$allow_transition_key" == "true" && -z "$primary_operator_key_file$standby_operator_key_file" ]]; then
   die "--allow-transition-key needs --primary-operator-key-file or --standby-operator-key-file"
 fi
+if [[ "$mode" == "switch" && "$allow_transition_key" == "true" ]]; then
+  die "--mode switch does not take --allow-transition-key: while it waits for the public origin, a call may reach either gateway"
+fi
+if [[ "$force" == "true" && "$mode" != "unfence" && "$mode" != "demote-primary" ]]; then
+  die "--force is used only with --mode unfence or demote-primary"
+fi
+if [[ "$accept_pending_journal" == "true" && "$mode" != "demote-primary" ]]; then
+  die "--accept-pending-journal is used only with --mode demote-primary"
+fi
 if [[ -n "${GATEWAY_OPERATOR_KEY:-}" ]]; then
   printf '[gateway-roll] note: GATEWAY_OPERATOR_KEY is set and is not read by this script\n' >&2
 fi
@@ -455,6 +485,16 @@ case "$mode" in
     require_key monitor primary
     [[ "$dry_run" == "true" ]] || require_key replication primary
     ;;
+  switch)
+    [[ -n "$primary_url" ]] || die "--primary-url is required for --mode switch"
+    [[ -n "$standby_url" ]] || die "--standby-url is required for --mode switch"
+    if [[ "$dry_run" != "true" ]]; then
+      require_key monitor primary
+      require_key replication primary
+      require_key monitor standby
+      require_key replication standby
+    fi
+    ;;
   roll|rollback)
     if [[ "$dry_run" != "true" ]]; then
       require_key monitor primary
@@ -476,6 +516,10 @@ chmod 0700 "$tmp_root"
 marker_written=false
 fenced_this_run=false
 promoted_live=false
+# --mode switch: "" outside the handoff, "fenced" while a failure is undone
+# with an unfence, "promoting" while the outcome of a promote is unknown,
+# "promoted" once the standby has the databases.
+switch_phase=""
 
 remove_roll_marker() {
   [[ -n "$roll_marker" && "$marker_written" == "true" ]] || return 0
@@ -513,16 +557,35 @@ PY
 
 cleanup() {
   local rc=$?
+  # A closed terminal must not cut the unfence short.
+  trap '' INT TERM HUP PIPE
+  # Nor may what it could not print: bash 3.2 writes such text into the next
+  # redirected file, here the request to unfence.
+  if ! ( printf '[gateway-roll] cleaning up\n' ) 2>/dev/null; then
+    exec >/dev/null
+    printf '\n'
+  fi
+  if ! ( printf '[gateway-roll] exit code %s\n' "$rc" >&2 ); then
+    exec 2>/dev/null
+    printf '\n' >&2
+  fi
+  if [[ -n "$switch_phase" ]]; then
+    switch_cleanup || true
+  fi
   remove_roll_marker || true
   rm -rf "$tmp_root" || true
-  if [[ "$rc" -ne 0 && "$promoted_live" == "true" ]]; then
+  if [[ -n "$switch_phase" ]]; then
+    : # switch_cleanup has reported
+  elif [[ "$rc" -ne 0 && "$promoted_live" == "true" ]]; then
     printf '[gateway-roll] CRITICAL: standby %s WAS PROMOTED; do NOT unfence former primary. Finish deploying prod to %s and demote/standby %s.\n' "${standby_cvm_id:-<standby>}" "${standby_cvm_id:-<standby>}" "${prod_cvm_id:-<former-primary>}" >&2
   elif [[ "$rc" -ne 0 && "$fenced_this_run" == "true" ]]; then
     printf '[gateway-roll] WARNING: primary remains FENCED. Check promotion state before calling --mode unfence to avoid split-brain.\n' >&2
   fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 141' PIPE
 trap 'exit 143' TERM
 
 validate_env_file() {
@@ -771,8 +834,8 @@ PY
     if [[ "$mode" == "rollback" ]]; then
       die "rollback refused: schema is not rollback-safe ($cls, rc=$rc)"
     fi
-    if [[ "$mode" == "roll" && "$allow_one_way" != "true" ]]; then
-      die "roll refused: non-additive or unknown schema ($cls, rc=$rc); take an -export-db backup and pass --allow-one-way-migration for a planned maintenance window"
+    if [[ ( "$mode" == "roll" || "$mode" == "switch" ) && "$allow_one_way" != "true" ]]; then
+      die "$mode refused: non-additive or unknown schema ($cls, rc=$rc); take an -export-db backup and pass --allow-one-way-migration for a planned maintenance window"
     fi
     if [[ "$allow_one_way" == "true" ]]; then
       printf '[gateway-roll] WARNING: proceeding across non-additive schema (%s) under --allow-one-way-migration\n' "$cls" >&2
@@ -907,14 +970,19 @@ do_demote_primary() {
   local expected_gens_file="$2"
   local body_file="$tmp_root/demote-body.json"
   local resp_file="$tmp_root/demote-resp.json"
-  python3 -B - "$expected_gens_file" "$body_file" <<'PY'
+  python3 -B - "$expected_gens_file" "$body_file" "$accept_pending_journal" "$force" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     gens = json.load(f)
 if not isinstance(gens, dict) or not gens:
     raise SystemExit("expected_generations must be a non-empty object")
 with open(sys.argv[2], "w", encoding="utf-8") as out:
-    json.dump({"confirm": "reset-fenced-primary", "expected_generations": gens}, out)
+    body = {"confirm": "reset-fenced-primary", "expected_generations": gens}
+    if sys.argv[3] == "true":
+        body["accept_pending_journal"] = True
+    if sys.argv[4] == "true":
+        body["force"] = True
+    json.dump(body, out)
 PY
   local body
   body="$(cat "$body_file")"
@@ -938,14 +1006,17 @@ verify_promoted_primary_gens() {
   local prev_gens_file="$2"
   local out_gens_file="$3"
   local attempt hz_code
-  for attempt in $(seq 1 24); do
+  # attempts=1 for a caller that has its own loop; allow_missing_db=true to
+  # warn, not fail, about a database other than the main one.
+  local tries="${attempts:-24}"
+  for attempt in $(seq 1 "$tries"); do
     hz_code="$(curl -q -sS --no-keepalive -o /dev/null -w '%{http_code}' --max-time 15 "$target_url/healthz" || true)"
     [[ -n "$hz_code" ]] || hz_code="000"
     if [[ "$hz_code" == "200" ]]; then
       local resp_file="$tmp_root/promoted-status.json"
       local st_code
       st_code="$(curl_with_auth monitor standby GET "$target_url/admin/replication/status" "" "$resp_file" "" "--no-keepalive")" || die "could not send the request"
-      if [[ "$st_code" == "200" ]] && python3 -B - "$resp_file" "$prev_gens_file" "$out_gens_file" <<'PY'
+      if [[ "$st_code" == "200" ]] && python3 -B - "$resp_file" "$prev_gens_file" "$out_gens_file" "${allow_missing_db:-false}" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     d = json.load(f)
@@ -956,6 +1027,11 @@ if d.get("ok") is not True or d.get("role") != "primary" or d.get("fenced") is n
 cur = d.get("sources")
 if not isinstance(cur, dict) or not cur:
     raise SystemExit("promoted primary missing sources")
+missing = sorted(set(prev) - set(cur))
+if sys.argv[4] == "true" and "gateway" in cur and missing and not set(cur) - set(prev):
+    # It has the database, but the part that uses it did not start.
+    print(f"[gateway-roll] WARNING: the promoted primary does not serve {missing}; read its log. The old one follows it only once it does", file=sys.stderr)
+    prev = {name: gen for name, gen in prev.items() if name in cur}
 if set(cur.keys()) != set(prev.keys()):
     raise SystemExit(f"promoted primary db set mismatch: prev={sorted(prev.keys())} cur={sorted(cur.keys())}")
 def parse_gen(s):
@@ -979,7 +1055,7 @@ PY
         return 0
       fi
     fi
-    sleep 5
+    [[ "$attempt" -eq "$tries" ]] || sleep 5
   done
   die "promoted primary verification failed on $target_url (last /healthz HTTP $hz_code)"
 }
@@ -1064,6 +1140,10 @@ PY
       fenced_this_run=false
       die "the primary could not hash its databases before fencing; it is NOT fenced and still serves. Retry, or use --skip-full-hash"
     fi
+    if [[ "$code" == "409" ]] && grep -q '"replication_peer_not_standby"' "$resp_file"; then
+      fenced_this_run=false
+      die "the other gateway is not a standby; the primary is NOT fenced and still serves"
+    fi
     if [[ "$code" == "400" ]]; then
       fenced_this_run="$fenced_before"
       die "the primary rejected the fence request (HTTP 400) and did not act on it. It may still be fenced from an earlier run: check /admin/replication/status. An older primary does not know --skip-full-hash"
@@ -1102,7 +1182,16 @@ do_unfence() {
   fi
   local resp_file="$tmp_root/unfence.json"
   local code
-  code="$(curl_with_auth replication primary POST "$primary_instance_url/admin/replication/unfence" "{}" "$resp_file")" || die "could not send the request"
+  local body="{}"
+  # Undoing a switch: the standby itself said that it was not promoted, or was
+  # never asked.
+  if [[ "$force" == "true" || "$switch_phase" == "fenced" ]]; then
+    body='{"force":true}'
+  fi
+  code="$(curl_with_auth replication primary POST "$primary_instance_url/admin/replication/unfence" "$body" "$resp_file")" || die "could not send the request"
+  if [[ "$code" == "409" ]] && grep -q '"replication_peer_unclear"' "$resp_file"; then
+    die "the other gateway does not answer as a standby and may be about to serve; nothing was unfenced. Check that it was not promoted, then repeat with --force"
+  fi
   [[ "$code" == "200" ]] || die "POST /admin/replication/unfence returned HTTP $code"
   fenced_this_run=false
   printf '[gateway-roll] primary unfenced\n'
@@ -1186,6 +1275,309 @@ PY
   fi
 }
 
+# The three origins must differ: the public one, and one per instance.
+check_distinct_origins() {
+  python3 -B - "$primary_url" "$primary_instance_url" "$standby_url" <<'PY'
+import sys, urllib.parse
+def canon(raw):
+    p = urllib.parse.urlsplit(raw)
+    host = (p.hostname or "").lower().rstrip(".")
+    port = p.port
+    if port is None:
+        port = 443 if p.scheme == "https" else 80
+    return (p.scheme.lower(), host, port)
+vals = [canon(x) for x in sys.argv[1:]]
+if len(set(vals)) != len(vals):
+    raise SystemExit("--primary-url, --primary-instance-url, and --standby-url must be distinct origins")
+PY
+}
+
+# --- switch -----------------------------------------------------------------
+
+# switch_status TARGET URL prints one word for the state of that instance:
+#   standby    follows the primary, or is ready to
+#   promoting  a promotion is running
+#   partial    a promotion stopped half way; it can only be finished
+#   promoted   promoted, about to start as the primary
+#   primary, fenced, demoting
+#   held       refuses to serve until an operator decides
+#   none       no usable answer
+# The answer is kept in $tmp_root/switch-status-TARGET.json.
+switch_status() {
+  local target="$1"
+  local target_url="$2"
+  local resp_file="$tmp_root/switch-status-$target.json"
+  local code
+  rm -f -- "$resp_file"
+  code="$(curl_with_auth monitor "$target" GET "$target_url/admin/replication/status" "" "$resp_file" 5 --no-keepalive 2>/dev/null)" || code="000"
+  if [[ "$code" != "200" ]]; then
+    printf 'none'
+    return 0
+  fi
+  python3 -B - "$resp_file" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f)
+except ValueError:
+    d = None
+word = "none"
+if isinstance(d, dict) and d.get("ok") is True:
+    role = d.get("role")
+    if role == "standby":
+        if d.get("promoted") is True:
+            word = "promoted"
+        elif d.get("follower_halted") is True:
+            word = "partial"
+        elif d.get("follower_paused") is True:
+            word = "promoting"
+        else:
+            word = "standby"
+    elif role == "primary":
+        if d.get("demoting") is not False or d.get("demoted") is not False:
+            word = "demoting"
+        else:
+            word = "fenced" if d.get("fenced") is not False else "primary"
+    elif role == "held":
+        word = "held"
+sys.stdout.write(word)
+PY
+}
+
+require_automatic_role() {
+  local target="$1"
+  local target_url="$2"
+  [[ "$(switch_status "$target" "$target_url")" != "none" ]] || die "no status from the $target at $target_url"
+  python3 -B - "$tmp_root/switch-status-$target.json" "$target" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+if d.get("automatic_role") is not True:
+    raise SystemExit(f"[gateway-roll] ERROR: the {sys.argv[2]} does not run with the automatic role; --mode switch needs it on both gateways (use --mode roll)")
+PY
+}
+
+# switch_verified_at prints when the standby last verified each database.
+switch_verified_at() {
+  [[ "$(switch_status standby "$standby_url")" == "standby" ]] || return 1
+  python3 -B - "$tmp_root/switch-status-standby.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    dbs = json.load(f).get("databases") or {}
+for name in sorted(dbs):
+    print(name, dbs[name].get("verified_at"))
+PY
+}
+
+# switch_prepare does the slow part of the handoff while the primary serves:
+# it hashes the databases, and the standby then makes a pass from that hash.
+# The fenced final pass is left with the last changes. Nothing depends on it
+# but the length of the interruption.
+switch_prepare() {
+  local resp_file="$tmp_root/switch-prepare.json"
+  local code before now deadline
+  # Also refuses when the primary reaches no standby.
+  local body='{"prepare_only":true}'
+  [[ "$skip_full_hash" != "true" ]] || body='{"prepare_only":true,"skip_full_hash":true}'
+  code="$(curl_with_auth replication primary POST "$primary_instance_url/admin/replication/fence" "$body" "$resp_file" "$((fence_prepare_timeout + 15))")" || die "could not send the request"
+  [[ "$code" == "200" ]] || die "the primary could not prepare the handoff (HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)); it is not fenced and still serves"
+  [[ "$skip_full_hash" != "true" ]] || return 0
+  before="$(switch_verified_at)" || die "the standby at $standby_url does not follow; nothing was fenced"
+  deadline=$((SECONDS + 180))
+  while [[ "$SECONDS" -lt "$deadline" ]]; do
+    if now="$(switch_verified_at)" && python3 -B - "$before" "$now" <<'PY'
+import sys
+before, now = (dict(line.rsplit(" ", 1) for line in arg.splitlines()) for arg in sys.argv[1:])
+raise SystemExit(0 if now and all(at not in ("None", before.get(name)) for name, at in now.items()) else 1)
+PY
+    then
+      printf '[gateway-roll] databases hashed, and the standby caught up\n'
+      return 0
+    fi
+    sleep 1
+  done
+  die "the standby made no verified pass within 180s; nothing was fenced"
+}
+
+# switch_promote sends the live promote and goes on until its outcome is
+# known: switch_phase is "promoted" on return. When the standby reports that
+# it was not promoted, it sets "fenced" and stops the script, which unfences.
+switch_promote() {
+  local resp_file="$tmp_root/switch-promote.json"
+  local sync_final=true
+  local sends=0
+  local deadline=$((SECONDS + 420))
+  local code state unknown
+  while :; do
+    sends=$((sends + 1))
+    switch_phase="promoting"
+    : > "$resp_file"
+    code="$(curl_with_auth replication standby POST "$standby_url/admin/replication/promote" "{\"dry_run\":false,\"sync_final\":$sync_final}" "$resp_file" 330)" || code="000"
+    if [[ "$code" == "200" ]]; then
+      switch_phase="promoted"
+      printf '[gateway-roll] standby promoted\n'
+      return 0
+    fi
+    printf '[gateway-roll] WARNING: promote returned HTTP %s: %s\n' "$code" "$(head -c 512 "$resp_file" 2>/dev/null || true)" >&2
+    unknown=true
+    while [[ "$unknown" == "true" ]]; do
+      state="$(switch_status standby "$standby_url")"
+      case "$state" in
+        promoted|primary)
+          switch_phase="promoted"
+          printf '[gateway-roll] standby promoted (its answer was lost)\n'
+          return 0
+          ;;
+        partial)
+          sync_final=false
+          unknown=false
+          ;;
+        standby)
+          unknown=false
+          ;;
+        *) # promoting, starting, or not reachable
+          [[ "$SECONDS" -lt "$deadline" ]] || die "the outcome of the promote is unknown: $standby_url reports '$state'"
+          sleep 1
+          ;;
+      esac
+    done
+    if [[ "$state" == "standby" && ( "$code" != "000" || "$sends" -ge 2 ) ]]; then
+      switch_phase="fenced"
+      die "the standby refused the promotion and still follows"
+    fi
+    if [[ "$sends" -ge 5 ]]; then
+      die "the promotion is still half done after $sends attempts"
+    fi
+    sleep 1
+  done
+}
+
+# switch_wait_primary PREV_GENS OUT_GENS waits until the promoted gateway
+# serves with newer generations of the same databases.
+switch_wait_primary() {
+  local deadline=$((SECONDS + 120))
+  while [[ "$SECONDS" -lt "$deadline" ]]; do
+    if ( attempts=1 allow_missing_db=true verify_promoted_primary_gens "$standby_url" "$1" "$2" ) 2>"$tmp_root/switch-wait.err"; then
+      cat "$tmp_root/switch-wait.err" >&2 || true
+      return 0
+    fi
+    sleep 0.3
+  done
+  cat "$tmp_root/switch-wait.err" >&2 || true
+  die "the promoted gateway does not serve on $standby_url"
+}
+
+# switch_wait_public NEW_GENS waits until the public origin reaches the new
+# primary, so that its listener is open before the old one closes. While both
+# are open a connection may land on either. It gives up after 30 s: the old
+# gateway cannot serve any more, so its listener helps nobody.
+switch_wait_public() {
+  local deadline=$((SECONDS + 30))
+  local resp_file="$tmp_root/switch-public.json"
+  local code
+  while [[ "$SECONDS" -lt "$deadline" ]]; do
+    code="$(curl_with_auth monitor standby GET "$primary_url/admin/replication/status" "" "$resp_file" 5 --no-keepalive 2>/dev/null)" || code="000"
+    if [[ "$code" == "200" ]] && python3 -B - "$resp_file" "$1" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+with open(sys.argv[2], encoding="utf-8") as f:
+    want = json.load(f)
+raise SystemExit(0 if d.get("sources") == want else 1)
+PY
+    then
+      printf '[gateway-roll] the public origin reaches the new primary\n'
+      return 0
+    fi
+    sleep 0.3
+  done
+  printf '[gateway-roll] WARNING: the public origin did not reach the new primary within 30s; closing the old listener anyway\n' >&2
+}
+
+# switch_demote PREV_GENS resets the old primary; a lost answer or a refusal
+# that can pass is tried again.
+switch_demote() {
+  local attempt state
+  for attempt in 1 2 3 4 5; do
+    if ( do_demote_primary "$primary_instance_url" "$1" ); then
+      return 0
+    fi
+    sleep 2
+    state="$(switch_status primary "$primary_instance_url")"
+    if [[ "$state" == "standby" ]]; then
+      printf '[gateway-roll] the old primary already follows\n'
+      return 0
+    fi
+    printf '[gateway-roll] WARNING: demote-reset attempt %s failed; the old primary reports %s\n' "$attempt" "$state" >&2
+  done
+  die "could not demote the old primary"
+}
+
+# switch_cleanup reports, and undoes a fence that no promotion followed. The
+# primary itself refuses an unfence once a peer took over.
+switch_cleanup() {
+  case "$switch_phase" in
+    fenced)
+      printf '[gateway-roll] the standby was not promoted; unfencing the primary\n' >&2
+      local attempt
+      for attempt in 1 2 3; do
+        if ( do_unfence ); then
+          printf '[gateway-roll] switch aborted; the primary serves again\n' >&2
+          return 0
+        fi
+        sleep 1
+      done
+      printf '[gateway-roll] CRITICAL: the primary is still FENCED. Run --mode unfence.\n' >&2
+      ;;
+    promoting)
+      printf '[gateway-roll] CRITICAL: the outcome of the promotion is unknown and the primary stays FENCED. Read %s/admin/replication/status: if it is a standby with promoted=false, follower_paused=false and follower_halted=false, run --mode unfence; if follower_paused=true, wait; if follower_halted=true, send promote again with sync_final=false; otherwise run --mode demote-primary.\n' "$standby_url" >&2
+      ;;
+    promoted)
+      printf '[gateway-roll] CRITICAL: the standby WAS PROMOTED; do NOT unfence the old primary. Once %s serves, run --mode demote-primary for the old one if it is not a standby yet.\n' "$standby_url" >&2
+      ;;
+  esac
+}
+
+run_switch() {
+  check_distinct_origins
+  check_schema_gate
+  if [[ "$dry_run" == "true" ]]; then
+    printf '[gateway-roll] DRY-RUN switch: %s hands over to %s\n' "$primary_instance_url" "$standby_url"
+    write_roll_marker "${roll_target:-switch}"
+    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (prepare_only=true); wait for a pass of the standby\n' "$primary_instance_url"
+    do_fence "$primary_instance_url"
+    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/promote (dry_run=false, sync_final=true)\n' "$standby_url"
+    printf '[gateway-roll] DRY-RUN wait until %s serves with newer generations and %s reaches it\n' "$standby_url" "$primary_url"
+    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/demote-reset (confirm=reset-fenced-primary)\n' "$primary_instance_url"
+    printf '[gateway-roll] DRY-RUN wait until %s follows; verify 5 fresh connections on %s\n' "$primary_instance_url" "$primary_url"
+    return 0
+  fi
+  local prev_gens_file="$tmp_root/primary-gens.json"
+  local new_gens_file="$tmp_root/new-primary-gens.json"
+  require_automatic_role primary "$primary_instance_url"
+  require_automatic_role standby "$standby_url"
+  check_primary_status "$primary_instance_url"
+  check_standby_status "$standby_url" true || die "the standby at $standby_url is not ready"
+  prove_control_key standby "$standby_url"
+  prove_control_key primary "$primary_instance_url"
+  write_roll_marker "${roll_target:-switch}"
+  switch_prepare
+  local started="$SECONDS"
+  switch_phase="fenced"
+  do_fence "$primary_instance_url" "$prev_gens_file"
+  switch_promote
+  switch_wait_primary "$prev_gens_file" "$new_gens_file"
+  printf '[gateway-roll] the new primary serves %ss after the fence was requested\n' "$((SECONDS - started))"
+  switch_wait_public "$new_gens_file"
+  switch_demote "$prev_gens_file"
+  wait_standby_ready "$primary_instance_url" parity primary
+  verify_public_primary_multi "$primary_url" "$new_gens_file"
+  switch_phase=""
+  fenced_this_run=false
+  remove_roll_marker
+  printf '[gateway-roll] switch complete: %s is the primary, %s follows\n' "$standby_url" "$primary_instance_url"
+}
+
 verify_post_roll() {
   local attempt hz_code
   for attempt in 1 2 3 4 5 6; do
@@ -1225,12 +1617,16 @@ case "$mode" in
     st_file="$tmp_root/demote-precheck.json"
     st_code="$(curl_with_auth monitor primary GET "$target_inst/admin/replication/status" "" "$st_file")" || die "could not send the request"
     [[ "$st_code" == "200" ]] || die "GET $target_inst/admin/replication/status returned HTTP $st_code"
-    python3 -B - "$st_file" "$gens_file" <<'PY'
+    python3 -B - "$st_file" "$gens_file" "$force$accept_pending_journal" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     d = json.load(f)
-if d.get("role") != "primary" or d.get("fenced") is not True or d.get("drained") is not True:
+# A held gateway has a primary's databases and does not serve; it makes its
+# own checks with the peer.
+if d.get("role") != "held" and (d.get("role") != "primary" or d.get("fenced") is not True or d.get("drained") is not True):
     raise SystemExit(f"primary must be fenced+drained before demote-primary: role={d.get('role')!r} fenced={d.get('fenced')!r} drained={d.get('drained')!r}")
+if d.get("role") != "held" and "true" in sys.argv[3]:
+    raise SystemExit("--force and --accept-pending-journal apply to a held gateway only")
 sources = d.get("sources")
 if not isinstance(sources, dict) or not sources:
     raise SystemExit("primary status missing non-empty sources")
@@ -1254,6 +1650,9 @@ PY
       fi
     fi
     ;;
+  switch)
+    run_switch
+    ;;
   roll|rollback)
     [[ -n "$from_ref" && -n "$to_ref" ]] || die "--from-ref and --to-ref are required for --mode $mode"
     [[ -n "$primary_url" ]] || die "--primary-url is required for --mode $mode"
@@ -1273,19 +1672,7 @@ PY
         die "--standby-cvm-id must differ from --prod-cvm-id during --mode $mode"
       fi
       validate_env_file "$tee_dir/docker-compose.standby.yaml" "$former_primary_standby_env"
-      python3 -B - "$primary_url" "$primary_instance_url" "$standby_url" <<'PY'
-import sys, urllib.parse
-def canon(raw):
-    p = urllib.parse.urlsplit(raw)
-    host = (p.hostname or "").lower().rstrip(".")
-    port = p.port
-    if port is None:
-        port = 443 if p.scheme == "https" else 80
-    return (p.scheme.lower(), host, port)
-vals = [canon(x) for x in sys.argv[1:]]
-if len(set(vals)) != len(vals):
-    raise SystemExit("--primary-url, --primary-instance-url, and --standby-url must be distinct origins")
-PY
+      check_distinct_origins
     fi
     check_working_tree_matches_to_ref
     run_preflight

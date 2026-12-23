@@ -652,8 +652,8 @@ func (s *Source) hashAll(ctx context.Context, tx *sql.Tx, size, count, blockPage
 	return full, nil
 }
 
-// FullHash hashes the whole database, unless that was done within maxAge, and
-// repairs the cached manifest if tracking missed a page. The primary calls it
+// FullHash hashes the whole database, unless that was done within maxAge and
+// every change since is tracked, and repairs the cached manifest if tracking missed a page. The primary calls it
 // before it fences for a handoff, because the fenced final pass leaves the
 // periodic full hash out. It waits for a running pass, and does not rest.
 func (s *Source) FullHash(ctx context.Context, maxAge time.Duration) error {
@@ -669,7 +669,7 @@ func (s *Source) FullHash(ctx context.Context, maxAge time.Duration) error {
 		s.inFlight.Store(false)
 		s.mu.Unlock()
 	}()
-	if s.haveCache && time.Since(s.fullAt) < maxAge {
+	if s.haveCache && s.wal.tracking() && time.Since(s.fullAt) < maxAge {
 		return nil
 	}
 	err := s.fullHash(ctx)

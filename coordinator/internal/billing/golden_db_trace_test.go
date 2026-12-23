@@ -1422,20 +1422,23 @@ func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now tim
 	}
 	routedHold, usdcHeld := "none", 0
 	var status string
-	var unlimitedApplied int
+	var unlimitedApplied, freeApplied, offline int
 	var bound int64
-	err = store.db.QueryRowContext(ctx, `SELECT status, unlimited_applied, bound_credits FROM routed_holds WHERE account_id = ? ORDER BY rowid DESC LIMIT 1`, account).Scan(&status, &unlimitedApplied, &bound)
+	err = store.db.QueryRowContext(ctx, `SELECT status, unlimited_applied, free_access_applied, offline, bound_credits FROM routed_holds WHERE account_id = ? ORDER BY rowid DESC LIMIT 1`, account).Scan(&status, &unlimitedApplied, &freeApplied, &offline, &bound)
 	switch {
 	case err == sql.ErrNoRows:
 	case err != nil:
 		t.Fatalf("query routed_holds: %v", err)
+	case status == "active" && unlimitedApplied == 1 && offline == 1:
+		routedHold = "unlimited_offline"
 	case status == "active" && unlimitedApplied == 1:
 		routedHold = "unlimited_active"
+	case status == "active" && freeApplied == 1 && offline == 1:
+		routedHold = "free_offline"
+	case status == "active" && freeApplied == 1:
+		routedHold = "free_active"
 	case status == "active":
 		routedHold = "paid_active"
-		if bound > 0 {
-			usdcHeld = 1
-		}
 	default:
 		routedHold = "charged"
 	}
@@ -1445,11 +1448,19 @@ SELECT COUNT(*) FROM seller_earnings se JOIN routed_billing_charges c ON c.charg
  WHERE c.account_id = ? AND se.amount_credits > 0`, account).Scan(&sellerRows); err != nil {
 		t.Fatalf("query seller_earnings: %v", err)
 	}
+	if status == "active" && bound > 0 {
+		usdcHeld = 1
+	}
 	sellerEarned := 0
 	if sellerRows > 0 {
 		sellerEarned = 1
 	}
+	freeUsed, err := freeAccessCountTx(ctx, store.db, freeAccessDay(now), account)
+	if err != nil {
+		t.Fatalf("free access usage: %v", err)
+	}
 	out := map[string]any{
+		"free_used":           int(freeUsed),
 		"crypto_paid_units":   int(bal.PaidCredits / UnlimitedPriceCredits),
 		"fee_units":           int(feeRows),
 		"spent_units":         int(spentUnits),
@@ -1550,6 +1561,78 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 	step("CloseRoutedPaidHoldSellerServed", t3, nil)
 
 	step("ExpireUnlimitedPeriod", now.Add(PlanDuration+time.Hour), nil)
+	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
+}
+
+// TestGoldenDBTrace_UnlimitedPlanOffline records real SQLite writes of the
+// zero-bound offline classes (SPEC-005 §2.1d item 6) against
+// golden/specs/unlimited-plan.spec.json: an Unlimited request served during
+// a coordinator outage is late-admitted and closed free, a free access
+// request served offline is late-admitted within the daily limit (scaled to
+// 1) and a second one past it is refused, the day rolls over, and an online
+// free request closed without tokens gives its request back.
+func TestGoldenDBTrace_UnlimitedPlanOffline(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	store.SetRoutedLateAdmitEnabled(true)
+	enableFreeAccessForTest(store, 1, 100)
+	account := "acct_golden_unl_offline"
+	now := allowanceTestNow
+	var trace []goldenBillingTraceStep
+	cur := snapshotUnlimitedPlanDB(t, store, account, now)
+	step := func(act string, at time.Time, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", act, err)
+		}
+		after := snapshotUnlimitedPlanDB(t, store, account, at)
+		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
+		cur = after
+	}
+	closeAt := func(holdID string, prompt, completion int64, at time.Time) error {
+		_, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: holdID, PromptTokens: prompt, CompletionTokens: completion, SettleReason: "completed", Now: at})
+		return err
+	}
+	freeLate := func(req, holdID string, at, served time.Time) RoutedLateAdmission {
+		in := RoutedLateAdmission{RoutedHoldAdmission: freeAdmission(account, req, at), OfflineAdmittedAt: served, CapCredits: 1_000_000, OfflineClass: RoutedOfflineClassFreeAccess}
+		in.HoldID = holdID
+		return in
+	}
+
+	seedAdditionalPrepaidDeposit(t, store, account, "unl-off-n1", UnlimitedPriceCredits, now)
+	step("CreditCryptoDeposit", now, nil)
+	_, err := store.SubscribeUnlimited(ctx, account, "golden-unl-off-1", now)
+	step("SubscribeUnlimited", now, err)
+
+	t1 := now.Add(5 * time.Minute)
+	in := unlimitedLateAdmission(account, "req_golden_unl_off_1", lateHoldID(31), t1, now.Add(time.Minute))
+	in.Model, in.NormalizedModel = UnlimitedModel, UnlimitedModel
+	h, err := store.LateAdmitRoutedHold(ctx, in)
+	if err == nil && (!h.UnlimitedApplied || !h.Offline || h.BoundCredits != 0) {
+		t.Fatalf("expected a zero-bound offline Unlimited hold, got %+v", h)
+	}
+	step("LateAdmitRoutedUnlimitedOfflineHold", t1, err)
+	step("CloseRoutedUnlimitedOfflineHold", t1, closeAt(h.HoldID, 100, 10, t1))
+
+	t2 := now.Add(10 * time.Minute)
+	fh, err := store.LateAdmitRoutedHold(ctx, freeLate("req_golden_free_off_1", lateHoldID(32), t2, now.Add(6*time.Minute)))
+	if err == nil && (!fh.FreeAccessApplied || !fh.Offline || fh.BoundCredits != 0) {
+		t.Fatalf("expected a zero-bound offline free hold, got %+v", fh)
+	}
+	step("LateAdmitRoutedFreeAccessOfflineHold", t2, err)
+	step("CloseRoutedFreeAccessHold", t2, closeAt(fh.HoldID, 100, 10, t2))
+	if _, err := store.LateAdmitRoutedHold(ctx, freeLate("req_golden_free_off_2", lateHoldID(33), t2, now.Add(7*time.Minute))); !errors.Is(err, ErrRoutedLateAdmitNotEligible) {
+		t.Fatalf("a free request past the daily limit must not be recorded: %v", err)
+	}
+
+	t3 := now.Add(24 * time.Hour)
+	step("RollFreeAccessDay", t3, nil)
+	oh, err := admitFree(t, store, account, "req_golden_free_on_1", t3)
+	step("AdmitRoutedFreeAccessHold", t3, err)
+	step("ZeroCloseRoutedFreeAccessHold", t3, closeAt(oh.HoldID, 0, 0, t3))
 	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
 }
 

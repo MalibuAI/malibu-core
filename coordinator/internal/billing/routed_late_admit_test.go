@@ -125,16 +125,17 @@ func TestRoutedAdmitOfflineSnapshotByLane(t *testing.T) {
 
 func TestRoutedOfflineEligibleShapeRules(t *testing.T) {
 	funded := PrepaidBalance{PaidCredits: 1}
-	if !routedOfflineEligibleShape(funded, false, false, "m") {
+	if !routedOfflineEligibleShape(funded, false, "m") {
 		t.Fatal("funded prepaid must pass the shape check")
 	}
+	// Wholesale / member pricing is eligible (v2): the admit carries the
+	// member rates and late admit applies them again.
 	for name, ok := range map[string]bool{
-		"unlimited": routedOfflineEligibleShape(funded, true, false, "m"),
-		"wholesale": routedOfflineEligibleShape(funded, false, true, "m"),
-		"dispute":   routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, StripeDisputeFrozen: true}, false, false, "m"),
-		"clawback":  routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, StripeClawbackOwed: 1}, false, false, "m"),
-		"frozen":    routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, AccountFrozen: true}, false, false, "m"),
-		"free sku":  routedOfflineEligibleShape(funded, false, false, "llama-3.2-3b-instruct-free"),
+		"unlimited": routedOfflineEligibleShape(funded, true, "m"),
+		"dispute":   routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, StripeDisputeFrozen: true}, false, "m"),
+		"clawback":  routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, StripeClawbackOwed: 1}, false, "m"),
+		"frozen":    routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, AccountFrozen: true}, false, "m"),
+		"free sku":  routedOfflineEligibleShape(funded, false, "llama-3.2-3b-instruct-free"),
 	} {
 		if ok {
 			t.Fatalf("%s must not be offline eligible", name)

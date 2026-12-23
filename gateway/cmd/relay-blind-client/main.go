@@ -134,17 +134,75 @@ var privacyCodeBoundResidualRisks = []string{
 	"coordinator_operator_signs_provider_identity_directory",
 }
 
-// privacyLabelStrings is the SPEC-049-R020 scope and lists of one label; a
-// pool-scoped response drops the trailing pool_scoped_requests item.
-func privacyLabelStrings(assurance, pool string) (scope string, protects, doesNotProtect, residual []string) {
-	scope, protects, doesNotProtect, residual = privacyScope, privacyProtects, privacyDoesNotProtect, privacyResidualRisks
+// SPEC-049-R020 v0.11.0 disclosure of the code_bound_attested label. It
+// describes split-engine mode: one more scope segment, protects item 7
+// replaced, and three more residual risks. does_not_protect is unchanged.
+const privacyCodeBoundScopeV011 = "request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; split_engine_mode_passes_plaintext_to_a_second_signed_process_over_a_local_socket; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_asserted_by_apple_attested_malibu_app_after_kernel_code_identity_check; label_verified_by_coordinator_not_by_buyer"
+
+var privacyCodeBoundProtectsV011 = []string{
+	"request_content_from_gateway_and_coordinator",
+	"response_content_from_gateway_and_coordinator",
+	"debugger_attach_to_approved_signed_runtime",
+	"core_dumps_of_approved_signed_runtime",
+	"prompt_and_completion_in_provider_logs_traces_receipts_and_telemetry",
+	"prompt_and_completion_in_provider_disk_and_conversation_caches",
+	"plaintext_hop_to_any_program_other_than_the_signed_provider_and_engine",
+	"dev_debug_unsigned_or_unapproved_builds_refused_by_routing",
+	"sip_disabled_hosts_refused_by_routing",
+	"modified_or_resigned_runtime_binary_refused_by_attested_app_check",
+	"modified_or_resigned_malibu_app_cannot_assert_posture",
+	"posture_replay_refused_by_attested_counter",
+}
+
+var privacyCodeBoundResidualRisksV011 = []string{
+	"kernel_or_firmware_compromise_with_sip_on",
+	"physical_or_hardware_attack",
+	"gpu_and_unified_memory_residue",
+	"encrypted_swap_and_hibernation_images",
+	"compromise_of_the_live_runtime_process",
+	"malicious_signed_release_or_supply_chain",
+	"compromised_team_signing_key",
+	"apple_is_root_of_trust_for_app_attest",
+	"sip_and_full_security_attested_when_app_attest_key_was_attested",
+	"label_verified_by_coordinator_not_by_buyer",
+	"crash_report_register_and_stack_residue",
+	"secure_boot_level_not_evaluated",
+	"immutable_prompt_strings_not_zeroized",
+	"split_engine_plaintext_in_two_processes_across_a_local_socket",
+	"split_engine_library_copies_not_locked_or_zeroized",
+	"split_engine_engine_code_identity_checked_by_provider_only",
+	"relays_observe_sizes_timing_and_token_counts",
+	"provider_identity_enrolled_on_first_attested_session",
+	"coordinator_operator_signs_provider_identity_directory",
+}
+
+// privacyLabelSet is one exact SPEC-049-R020 string set of a label.
+type privacyLabelSet struct {
+	scope          string
+	protects       []string
+	doesNotProtect []string
+	residual       []string
+}
+
+// privacyLabelSets returns every SPEC-049-R020 string set the client accepts
+// for one label, each whole: the retired device-bound label has one, and
+// code_bound_attested has the 0.5.0 and the 0.11.0 sets. A pool-scoped
+// response drops the trailing pool_scoped_requests item.
+func privacyLabelSets(assurance, pool string) []privacyLabelSet {
+	sets := []privacyLabelSet{{privacyScope, privacyProtects, privacyDoesNotProtect, privacyResidualRisks}}
 	if assurance == relayblind.PrivacyAssuranceCodeBound {
-		scope, protects, doesNotProtect, residual = privacyCodeBoundScope, privacyCodeBoundProtects, privacyCodeBoundDoesNotProtect, privacyCodeBoundResidualRisks
+		sets = []privacyLabelSet{
+			{privacyCodeBoundScope, privacyCodeBoundProtects, privacyCodeBoundDoesNotProtect, privacyCodeBoundResidualRisks},
+			{privacyCodeBoundScopeV011, privacyCodeBoundProtectsV011, privacyCodeBoundDoesNotProtect, privacyCodeBoundResidualRisksV011},
+		}
 	}
 	if pool != "" {
-		doesNotProtect = doesNotProtect[:len(doesNotProtect)-1]
+		for i := range sets {
+			n := len(sets[i].doesNotProtect) - 1
+			sets[i].doesNotProtect = sets[i].doesNotProtect[:n:n]
+		}
 	}
-	return scope, protects, doesNotProtect, residual
+	return sets
 }
 
 // privacyDirectoryKeyEnv names the pinned SPEC-049-R028 directory public key
@@ -418,11 +476,12 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 	}
 	defer response.Body.Close()
 	if opts.privacyClass {
-		if err := copyPrivacyResponse(response, envelope.Stream, responseKeys, envelopeDigest, envelope.KID, envelope.RequestID, envelope.Model, reservation.InputTokenUpperBound, reservation.MaxOutputTokens, opts.pool, assurance, stdout); err != nil {
+		served, err := copyPrivacyResponse(response, envelope.Stream, responseKeys, envelopeDigest, envelope.KID, envelope.RequestID, envelope.Model, reservation.InputTokenUpperBound, reservation.MaxOutputTokens, opts.pool, assurance, stdout)
+		if err != nil {
 			return err
 		}
 		zeroResponseKeys(&responseKeys)
-		writePrivacySuccess(stderr, pin.Fingerprint, reservation, assurance)
+		writePrivacySuccess(stderr, pin.Fingerprint, reservation, assurance, served)
 		if useDirectory {
 			fmt.Fprintf(stderr, "identity_pin_source: signed_directory directory_key_id=%s\n", relayblind.PublicKeyFingerprint(directoryKey))
 		} else {
@@ -521,7 +580,18 @@ func copyVerifiedResponse(response *http.Response, stream bool, stdout io.Writer
 	return nil
 }
 
-func copyPrivacyResponse(response *http.Response, stream bool, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID, model string, inputCap, outputCap int64, pool, assurance string, stdout io.Writer) error {
+// copyPrivacyResponse verifies a privacy-class response, writes its plaintext
+// to stdout only after every check passes, and returns the SPEC-049-R020
+// string set the response carried.
+func copyPrivacyResponse(response *http.Response, stream bool, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID, model string, inputCap, outputCap int64, pool, assurance string, stdout io.Writer) (privacyLabelSet, error) {
+	var served privacyLabelSet
+	if err := copyPrivacyResponseInto(&served, response, stream, keys, envelopeDigest, kid, requestID, model, inputCap, outputCap, pool, assurance, stdout); err != nil {
+		return privacyLabelSet{}, err
+	}
+	return served, nil
+}
+
+func copyPrivacyResponseInto(served *privacyLabelSet, response *http.Response, stream bool, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID, model string, inputCap, outputCap int64, pool, assurance string, stdout io.Writer) error {
 	defer zeroResponseKeys(&keys)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return privacyDoNotResubmit(fmt.Sprintf("encrypted request returned HTTP %d", response.StatusCode))
@@ -537,9 +607,9 @@ func copyPrivacyResponse(response *http.Response, stream bool, keys relayblind.R
 		}
 	}
 	if stream {
-		return copyPrivacyStream(response.Body, keys, envelopeDigest, kid, requestID, model, inputCap, outputCap, pool, assurance, stdout)
+		return copyPrivacyStream(response.Body, keys, envelopeDigest, kid, requestID, model, inputCap, outputCap, pool, assurance, served, stdout)
 	}
-	return copyPrivacyNonStream(response.Body, keys, envelopeDigest, kid, requestID, inputCap, outputCap, pool, assurance, stdout)
+	return copyPrivacyNonStream(response.Body, keys, envelopeDigest, kid, requestID, inputCap, outputCap, pool, assurance, served, stdout)
 }
 
 func requirePrivacyResponseHeaders(h http.Header, assurance string) error {
@@ -562,7 +632,7 @@ func requirePrivacyResponseHeaders(h http.Header, assurance string) error {
 	return nil
 }
 
-func copyPrivacyNonStream(body io.Reader, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID string, inputCap, outputCap int64, pool, assurance string, stdout io.Writer) error {
+func copyPrivacyNonStream(body io.Reader, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID string, inputCap, outputCap int64, pool, assurance string, served *privacyLabelSet, stdout io.Writer) error {
 	raw, err := io.ReadAll(io.LimitReader(body, maxPrivacyResponseBytes+1))
 	if err != nil {
 		return privacyDoNotResubmit("incomplete privacy response")
@@ -578,7 +648,7 @@ func copyPrivacyNonStream(body io.Reader, keys relayblind.ResponseKeys, envelope
 	if err != nil {
 		return err
 	}
-	return commitPrivacyPlaintext(plaintexts, finalRaw, usage, inputCap, outputCap, pool, assurance, stdout)
+	return commitPrivacyPlaintext(plaintexts, finalRaw, usage, inputCap, outputCap, pool, assurance, served, stdout)
 }
 
 func parsePrivacyResponse(raw []byte) ([]relayblind.PrivacyFrame, json.RawMessage, error) {
@@ -613,7 +683,7 @@ func parsePrivacyResponse(raw []byte) ([]relayblind.PrivacyFrame, json.RawMessag
 	return frames, body.Usage, nil
 }
 
-func copyPrivacyStream(body io.Reader, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID, model string, inputCap, outputCap int64, pool, assurance string, stdout io.Writer) error {
+func copyPrivacyStream(body io.Reader, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID, model string, inputCap, outputCap int64, pool, assurance string, served *privacyLabelSet, stdout io.Writer) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), maxPrivacyStreamLine)
 	var frames []relayblind.PrivacyFrame
@@ -687,7 +757,7 @@ func copyPrivacyStream(body io.Reader, keys relayblind.ResponseKeys, envelopeDig
 	if err != nil {
 		return err
 	}
-	return commitPrivacyPlaintext(plaintexts, finalRaw, usage, inputCap, outputCap, pool, assurance, stdout)
+	return commitPrivacyPlaintext(plaintexts, finalRaw, usage, inputCap, outputCap, pool, assurance, served, stdout)
 }
 
 func privacyFramePayload(data string) bool {
@@ -763,7 +833,7 @@ func openPrivacyFrames(keys relayblind.ResponseKeys, envelopeDigest, kid, reques
 	return plaintexts, finalRaw, nil
 }
 
-func commitPrivacyPlaintext(plaintexts [][]byte, finalRaw []byte, usage json.RawMessage, inputCap, outputCap int64, pool, assurance string, stdout io.Writer) error {
+func commitPrivacyPlaintext(plaintexts [][]byte, finalRaw []byte, usage json.RawMessage, inputCap, outputCap int64, pool, assurance string, served *privacyLabelSet, stdout io.Writer) error {
 	final, err := relayblind.ParsePrivacyFinal(finalRaw)
 	zeroBytes(finalRaw)
 	if err != nil {
@@ -774,7 +844,7 @@ func commitPrivacyPlaintext(plaintexts [][]byte, finalRaw []byte, usage json.Raw
 		zeroSlices(plaintexts)
 		return privacyDoNotResubmit("privacy response was not complete")
 	}
-	if err := privacyUsageAgrees(usage, final, inputCap, outputCap, pool, assurance); err != nil {
+	if err := privacyUsageAgrees(usage, final, inputCap, outputCap, pool, assurance, served); err != nil {
 		zeroSlices(plaintexts)
 		return err
 	}
@@ -791,7 +861,7 @@ func commitPrivacyPlaintext(plaintexts [][]byte, finalRaw []byte, usage json.Raw
 	return nil
 }
 
-func privacyUsageAgrees(raw json.RawMessage, final relayblind.PrivacyFinal, inputCap, outputCap int64, pool, assurance string) error {
+func privacyUsageAgrees(raw json.RawMessage, final relayblind.PrivacyFinal, inputCap, outputCap int64, pool, assurance string, served *privacyLabelSet) error {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) || rejectDuplicateKeys(raw) != nil {
 		return privacyDoNotResubmit("privacy usage mismatch")
 	}
@@ -818,10 +888,11 @@ func privacyUsageAgrees(raw json.RawMessage, final relayblind.PrivacyFinal, inpu
 	if *usage.PromptTokens != prompt || *usage.CompletionTokens != completion || *usage.TotalTokens != prompt+completion {
 		return privacyDoNotResubmit("privacy usage mismatch")
 	}
-	return privacyMetadataAgrees(usage.Macprovider, pool, assurance)
+	return privacyMetadataAgrees(usage.Macprovider, pool, assurance, served)
 }
 
-func privacyMetadataAgrees(raw json.RawMessage, pool, assurance string) error {
+// privacyMetadataAgrees sets *served only when the whole metadata verifies.
+func privacyMetadataAgrees(raw json.RawMessage, pool, assurance string, served *privacyLabelSet) error {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) || rejectDuplicateKeys(raw) != nil {
 		return privacyDoNotResubmit("missing successful privacy usage metadata")
 	}
@@ -838,7 +909,12 @@ func privacyMetadataAgrees(raw json.RawMessage, pool, assurance string) error {
 	if json.Unmarshal(raw, &meta) != nil || meta.Requested != "relay_blind_required" || meta.Effective != "relay_blind_satisfied" || meta.Scope != requestScope || meta.Settlement.Verified != "unavailable_for_relay_blind_request" || meta.Settlement.Usage != "standard_usage_settlement_and_clear_cap_enforcement_still_apply" {
 		return privacyDoNotResubmit("missing successful privacy usage metadata")
 	}
-	return privacyDisclosureAgrees(meta.Privacy, pool, assurance)
+	set, err := privacyDisclosureAgrees(meta.Privacy, pool, assurance)
+	if err != nil {
+		return err
+	}
+	*served = set
+	return nil
 }
 
 type privacyDisclosure struct {
@@ -860,39 +936,53 @@ type privacyPoolDisclosure struct {
 	PoolOperatorDoesNotSee []string `json:"pool_operator_does_not_see"`
 }
 
-func privacyDisclosureAgrees(raw json.RawMessage, pool, assurance string) error {
+// privacyDisclosureAgrees checks the closed SPEC-049-R020 object against
+// every accepted string set of the label and returns the set it equals. A
+// mix of two sets matches none.
+func privacyDisclosureAgrees(raw json.RawMessage, pool, assurance string) (privacyLabelSet, error) {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) || rejectDuplicateKeys(raw) != nil {
-		return privacyDoNotResubmit("privacy class disclosure rejected")
+		return privacyLabelSet{}, privacyDoNotResubmit("privacy class disclosure rejected")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var got privacyDisclosure
 	if err := dec.Decode(&got); err != nil {
-		return privacyDoNotResubmit("privacy class disclosure rejected")
+		return privacyLabelSet{}, privacyDoNotResubmit("privacy class disclosure rejected")
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return privacyDoNotResubmit("privacy class disclosure rejected")
+		return privacyLabelSet{}, privacyDoNotResubmit("privacy class disclosure rejected")
 	}
-	scope, protects, doesNotProtect, residual := privacyLabelStrings(assurance, pool)
-	if got.Class != relayblind.PrivacyClassV1 || got.Assurance != assurance || got.Scope != scope || got.PostureVerifiedAtUnix <= 0 || !stringSlicesEqual(got.Protects, protects) || !stringSlicesEqual(got.DoesNotProtect, doesNotProtect) || !stringSlicesEqual(got.ResidualRisks, residual) {
-		return privacyDoNotResubmit("privacy class disclosure rejected")
+	if got.Class != relayblind.PrivacyClassV1 || got.Assurance != assurance || got.PostureVerifiedAtUnix <= 0 {
+		return privacyLabelSet{}, privacyDoNotResubmit("privacy class disclosure rejected")
+	}
+	var served privacyLabelSet
+	matched := false
+	for _, set := range privacyLabelSets(assurance, pool) {
+		if got.Scope == set.scope && stringSlicesEqual(got.Protects, set.protects) && stringSlicesEqual(got.DoesNotProtect, set.doesNotProtect) && stringSlicesEqual(got.ResidualRisks, set.residual) {
+			served, matched = set, true
+			break
+		}
+	}
+	if !matched {
+		return privacyLabelSet{}, privacyDoNotResubmit("privacy class disclosure rejected")
 	}
 	if pool == "" {
 		if got.Pool != nil {
-			return privacyDoNotResubmit("privacy class disclosure rejected")
+			return privacyLabelSet{}, privacyDoNotResubmit("privacy class disclosure rejected")
 		}
-		return nil
+		return served, nil
 	}
 	if got.Pool == nil || got.Pool.PoolID != pool || got.Pool.Scope != privacyPoolScope || !stringSlicesEqual(got.Pool.PoolOperatorSees, privacyPoolOperatorSees) || !stringSlicesEqual(got.Pool.PoolOperatorDoesNotSee, privacyPoolOperatorDoesNotSee) {
-		return privacyDoNotResubmit("privacy class pool disclosure rejected")
+		return privacyLabelSet{}, privacyDoNotResubmit("privacy class pool disclosure rejected")
 	}
-	return nil
+	return served, nil
 }
 
-func writePrivacySuccess(stderr io.Writer, fingerprint string, reservation relayblind.ReservationResponse, assurance string) {
-	scope, _, _, residual := privacyLabelStrings(assurance, "")
-	fmt.Fprintf(stderr, "privacy class satisfied; identity fingerprint=%s\nprivacy_class: %s\nassurance: %s\nscope: %s\n", fingerprint, relayblind.PrivacyClassV1, assurance, scope)
-	for _, risk := range residual {
+// writePrivacySuccess prints the class, the served assurance, and the scope
+// and residual risks of the SPEC-049-R020 string set the response carried.
+func writePrivacySuccess(stderr io.Writer, fingerprint string, reservation relayblind.ReservationResponse, assurance string, served privacyLabelSet) {
+	fmt.Fprintf(stderr, "privacy class satisfied; identity fingerprint=%s\nprivacy_class: %s\nassurance: %s\nscope: %s\n", fingerprint, relayblind.PrivacyClassV1, assurance, served.scope)
+	for _, risk := range served.residual {
 		fmt.Fprintf(stderr, "residual_risks: %s\n", risk)
 	}
 	if reservation.PoolID != "" {

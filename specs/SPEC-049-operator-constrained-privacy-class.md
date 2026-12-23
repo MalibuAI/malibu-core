@@ -1,6 +1,6 @@
 # SPEC-049 - Operator-Constrained Privacy Class
 
-**Version:** 0.10.3
+**Version:** 0.11.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/1749
@@ -10,7 +10,7 @@ Audit history: v0.1.0 is the initial default-off Beta contract. v0.2.0 replaces 
 {
   "spec_id": "SPEC-049",
   "title": "Operator-Constrained Privacy Class",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "path": "specs/SPEC-049-operator-constrained-privacy-class.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -179,7 +179,7 @@ The following residual risks remain under `code_bound_attested` and MUST be disc
 - provider identity is enrolled on the first attested session of a provider ID (§2.6);
 - the coordinator operator signs the provider identity directory (§2.6).
 
-One more residual risk applies in split-engine mode. Plaintext exists in two processes and crosses a local socket between them. Copies that system, JSON, and networking libraries make on the way cannot all be locked or zeroed. The engine's code identity is checked by the provider only, not by the coordinator or the buyer. The SPEC-049-R020 strings do not carry this item yet. It is disclosed here and in the documentation until the next version of those strings.
+One more residual risk applies in split-engine mode. Plaintext exists in two processes and crosses a local socket between them. Copies that system, JSON, and networking libraries make on the way cannot all be locked or zeroed. The engine's code identity is checked by the provider only, not by the coordinator or the buyer. The 0.11.0 `code_bound_attested` strings of SPEC-049-R020 carry this item as three residual risks. While the gateway still emits the 0.5.0 strings (SPEC-049-R020), it is disclosed here and in the documentation.
 
 ## 3. Authority and composition
 
@@ -604,7 +604,7 @@ The privacy-class X25519 private key MUST exist only in process memory and MUST 
 
 Only the native MLX runtime (`native_mlx`) MAY serve privacy-class work, either inside the provider CLI or in the signed `malibu-engine` process of split-engine mode. The provider MUST NOT pass privacy-class plaintext to any process other than that signed `malibu-engine`, to a loopback HTTP runtime, or to a network socket.
 
-In split-engine mode the provider CLI decrypts the request and passes it to the engine over a Unix-domain socket that only the owning user can open. Before any privacy-class request crosses it, each side MUST verify from the kernel's audit token that its peer is the expected Malibu program, signed by the same team, with hardened, non-debugged code-signing flags, and both MUST report the same release version. An equal version is not proof of the same build. The request MUST carry its privacy class, and the engine MUST apply SPEC-049-R010 to it. Both sides MUST lock, where the system permits, and zero the plaintext buffers they allocate for this connection. Copies made by system, JSON, and networking libraries are an accepted deviation from SPEC-049-R011, disclosed in §2.8 until the next version of the SPEC-049-R020 strings.
+In split-engine mode the provider CLI decrypts the request and passes it to the engine over a Unix-domain socket that only the owning user can open. Before any privacy-class request crosses it, each side MUST verify from the kernel's audit token that its peer is the expected Malibu program, signed by the same team, with hardened, non-debugged code-signing flags, and both MUST report the same release version. An equal version is not proof of the same build. The request MUST carry its privacy class, and the engine MUST apply SPEC-049-R010 to it. Both sides MUST lock, where the system permits, and zero the plaintext buffers they allocate for this connection. Copies made by system, JSON, and networking libraries are an accepted deviation from SPEC-049-R011, disclosed in §2.8 and in the 0.11.0 `code_bound_attested` strings of SPEC-049-R020.
 
 Privacy-class work MUST arrive only over the authenticated coordinator WebSocket; the provider's local HTTP server MUST NOT accept, route, or expose privacy-class requests.
 
@@ -709,6 +709,8 @@ request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintex
 
 #### Strings for `code_bound_attested` (v0.5.0)
 
+These are the 0.5.0 strings. The subsection "Moving from the 0.5.0 to the 0.11.0 strings" below says when they are emitted and accepted.
+
 `scope`:
 
 ```text
@@ -759,7 +761,77 @@ request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintex
 15. `provider_identity_enrolled_on_first_attested_session`
 16. `coordinator_operator_signs_provider_identity_directory`
 
-`plaintext_proxy_or_subprocess_runtime_hop` is imprecise for split-engine mode. It covers a hop to a program other than Malibu's own signed provider processes. It does not mean that a request stays in one process: see SPEC-049-R009 and §2.8. The next version of these strings MUST say so.
+`plaintext_proxy_or_subprocess_runtime_hop` is imprecise for split-engine mode. It covers a hop to a program other than Malibu's own signed provider processes. It does not mean that a request stays in one process: see SPEC-049-R009 and §2.8. The 0.11.0 strings below replace it.
+
+#### Strings for `code_bound_attested` (v0.11.0)
+
+The 0.11.0 strings describe split-engine mode (SPEC-049-R009, §2.8). Against the 0.5.0 strings, `scope` gains one segment, `protects` item 7 is replaced, and `residual_risks` gains items 14 to 16. `does_not_protect` is unchanged.
+
+`scope`:
+
+```text
+request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; split_engine_mode_passes_plaintext_to_a_second_signed_process_over_a_local_socket; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_asserted_by_apple_attested_malibu_app_after_kernel_code_identity_check; label_verified_by_coordinator_not_by_buyer
+```
+
+`protects`:
+
+1. `request_content_from_gateway_and_coordinator`
+2. `response_content_from_gateway_and_coordinator`
+3. `debugger_attach_to_approved_signed_runtime`
+4. `core_dumps_of_approved_signed_runtime`
+5. `prompt_and_completion_in_provider_logs_traces_receipts_and_telemetry`
+6. `prompt_and_completion_in_provider_disk_and_conversation_caches`
+7. `plaintext_hop_to_any_program_other_than_the_signed_provider_and_engine`
+8. `dev_debug_unsigned_or_unapproved_builds_refused_by_routing`
+9. `sip_disabled_hosts_refused_by_routing`
+10. `modified_or_resigned_runtime_binary_refused_by_attested_app_check`
+11. `modified_or_resigned_malibu_app_cannot_assert_posture`
+12. `posture_replay_refused_by_attested_counter`
+
+`does_not_protect`:
+
+1. `provider_runtime_reads_plaintext_to_infer`
+2. `request_metadata_visible_to_relays`
+3. `confidential_compute_or_hardware_enclave_execution`
+4. `end_to_end_encryption_excluding_the_provider`
+5. `kernel_or_firmware_compromise_with_sip_on`
+6. `compromised_team_signing_key`
+7. `pool_scoped_requests`
+
+`residual_risks`:
+
+1. `kernel_or_firmware_compromise_with_sip_on`
+2. `physical_or_hardware_attack`
+3. `gpu_and_unified_memory_residue`
+4. `encrypted_swap_and_hibernation_images`
+5. `compromise_of_the_live_runtime_process`
+6. `malicious_signed_release_or_supply_chain`
+7. `compromised_team_signing_key`
+8. `apple_is_root_of_trust_for_app_attest`
+9. `sip_and_full_security_attested_when_app_attest_key_was_attested`
+10. `label_verified_by_coordinator_not_by_buyer`
+11. `crash_report_register_and_stack_residue`
+12. `secure_boot_level_not_evaluated`
+13. `immutable_prompt_strings_not_zeroized`
+14. `split_engine_plaintext_in_two_processes_across_a_local_socket`
+15. `split_engine_library_copies_not_locked_or_zeroized`
+16. `split_engine_engine_code_identity_checked_by_provider_only`
+17. `relays_observe_sizes_timing_and_token_counts`
+18. `provider_identity_enrolled_on_first_attested_session`
+19. `coordinator_operator_signs_provider_identity_directory`
+
+The three `split_engine_` items apply whether or not the serving provider runs in split-engine mode, because the response does not say which mode served it.
+
+#### Moving from the 0.5.0 to the 0.11.0 strings
+
+Released buyer clients compare these strings exactly, so the change is made in this order:
+
+1. Every buyer client that compares the disclosure MUST accept a `code_bound_attested` disclosure that equals either the whole 0.5.0 set or the whole 0.11.0 set, and MUST reject any other value, including a mix of the two sets. Today these are `relay-blind-client` and `macprovider-cli consume` (which Malibu.app runs). A client that prints the disclosure, such as the reference client, MUST print the scope and residual risks of the set it received.
+2. The gateway emits exactly one set for every `code_bound_attested` response, and the `/v1/models` listing uses the same set. Until its operator selects the 0.11.0 set, it MUST emit the 0.5.0 set. The selection is the gateway setting `features.privacy_class.code_bound_disclosure_strings` (`0.5.0`, the default, or `0.11.0`). Any other value MUST fail configuration validation.
+3. The operator selects the 0.11.0 set only after the clients of step 1 are released and in use, not merely published: either the provider CLI updater no longer leaves an older `consume` in place, or a stated waiting period has passed, and the 0.11.0 set has been tried against the released clients outside production. A client that accepts only the 0.5.0 set rejects a 0.11.0 response after the provider has served it, so that request is charged and its buyer is told not to resubmit. The release notes MUST name the first client versions that accept both sets. Going back is the same setting set to `0.5.0`.
+4. A later SPEC-049 version MAY remove the 0.5.0 set from clients only after the gateway no longer accepts `0.5.0` for this setting, so a gateway cannot be set back to a set those clients refuse.
+
+The pool-scoped rules below apply to both sets in the same way. The `device_bound_self_attested_beta` strings are unchanged, because that label is retired and no longer served.
 
 #### Pool-scoped responses
 
@@ -781,7 +853,7 @@ served_only_by_current_trusted_pool_members_enrolled_in_this_class; pool_members
 1. `request_and_response_content_through_pool_surfaces`
 2. `per_request_metadata_and_buyer_attribution_through_pool_surfaces`
 
-`/v1/models` MAY expose `tier1_disclosure.operator_constrained_privacy` (omitted when the class is disabled) with `version: privacy-class-disclosure-v1`, the class, the `device_bound_self_attested_beta` assurance, scope, and lists, plus per-model buyer-safe `capable_provider_count` and `incapable_provider_count` derived only from currently eligible sessions of either label. v0.5.0 adds no code-bound listing. The reference client MUST print the class, the served assurance, its scope, and its residual risks on stderr for every privacy-class run, and for a pool-scoped run also the `pool_id`, `pool.scope`, and both `pool` lists. These strings change only by a SPEC-049 version bump.
+`/v1/models` MAY expose `tier1_disclosure.operator_constrained_privacy` (omitted when the class is disabled) with `version: privacy-class-disclosure-v1`, the class, the `code_bound_attested` assurance, and the scope and lists of the code-bound set the gateway is configured to emit (see "Moving from the 0.5.0 to the 0.11.0 strings"), plus per-model buyer-safe `capable_provider_count` and `incapable_provider_count` derived only from currently eligible sessions of either label. The reference client MUST print the class, the served assurance, its scope, and its residual risks on stderr for every privacy-class run, and for a pool-scoped run also the `pool_id`, `pool.scope`, and both `pool` lists. These strings change only by a SPEC-049 version bump; the gateway setting above only selects among the sets defined here.
 
 ### SPEC-049-R021 - Automated redaction proof
 
@@ -1162,3 +1234,4 @@ remains open; R023 promotion is not required for operation.
 - 0.10.1 - Related: MalibuAI/malibu-core#40. Clarification only: SPEC-054-R008 names hardware-independent privacy assurance tiers. `code_bound_attested` maps to `apple_code_bound_attested` and the retired `device_bound_self_attested_beta` to `relay_blind_unattested`; the posture statement and its macOS checks are Apple-tier evidence only. Wire labels, R020 strings and the §7 disclosure limits are unchanged, and the privacy class is never reported as `confidential_compute_attested`. No conformance promotion.
 - 0.10.2 - R015: the gateway's forwarded completion for a privacy stream that it ends early is the clear usage when that had arrived, and otherwise a delivered-size lower bound from clear frame fields; the coordinator's own estimate stays 0. Gateway-only. No wire change and no conformance promotion.
 - 0.10.3 - Describes split-engine mode: the trust boundary, the provider-to-engine connection, and what the posture does and does not cover (§1.1, §1.3, §2.2, §2.3, §2.5, §2.8, §8.3, R007, R009, R011, R020, R024, R036). No wire or string change. No conformance promotion.
+- 0.11.0 - R020 adds a 0.11.0 string set for `code_bound_attested` that describes split-engine mode: one new `scope` segment, `protects` item 7 replaced by `plaintext_hop_to_any_program_other_than_the_signed_provider_and_engine`, and three new `residual_risks`. Buyer clients accept the 0.5.0 or the 0.11.0 set, each whole. The gateway, including its `/v1/models` listing, keeps emitting the 0.5.0 set until its operator selects the 0.11.0 set, which happens only after those clients are released and in use (R020). §2.8 and R009 now point to the new strings. The retired `device_bound_self_attested_beta` strings are unchanged. No conformance promotion.

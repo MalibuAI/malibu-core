@@ -109,6 +109,52 @@ func TestPrivacyClassEnabledRequiresRelayBlind(t *testing.T) {
 	}
 }
 
+// SPEC-049-R020 v0.11.0: the code_bound_attested string set defaults to
+// 0.5.0 and accepts only the two named sets.
+func TestPrivacyClassCodeBoundDisclosureStrings(t *testing.T) {
+	cfg := validTestConfig()
+	if cfg.Features.PrivacyClass.CodeBoundDisclosureStrings != "" {
+		t.Fatalf("default=%q, want empty (0.5.0)", cfg.Features.PrivacyClass.CodeBoundDisclosureStrings)
+	}
+	for _, ok := range []string{"", PrivacyDisclosureStringsV050, PrivacyDisclosureStringsV0110} {
+		cfg.Features.PrivacyClass.CodeBoundDisclosureStrings = ok
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"0.11", "v0.11.0", "0.10.3", "latest", " 0.11.0"} {
+		cfg.Features.PrivacyClass.CodeBoundDisclosureStrings = bad
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "features.privacy_class.code_bound_disclosure_strings") {
+			t.Fatalf("%q: err=%v", bad, err)
+		}
+	}
+	raw := `
+auth:
+  key_hash_secret: "0123456789abcdef0123456789abcdef"
+  demo:
+    signing_secret: "fedcba9876543210fedcba9876543210"
+  oauth:
+    github:
+      client_id: "id"
+      client_secret: "secret"
+coordinator:
+  operator_key: "operator-key-0123456789abcdef"
+  service_token: "service-token-0123456789abcdef"
+limits:
+  request_body_bytes: 524288
+features:
+  privacy_class:
+    code_bound_disclosure_strings: "0.11.0"
+`
+	loaded, err := Load(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if !loaded.Features.PrivacyClass.Enabled || loaded.Features.PrivacyClass.CodeBoundDisclosureStrings != PrivacyDisclosureStringsV0110 {
+		t.Fatalf("loaded privacy_class=%+v", loaded.Features.PrivacyClass)
+	}
+}
+
 func TestRelayBlindRequestsDisabledDoesNotRequireBounds(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Features.PrivacyClass.Enabled = false

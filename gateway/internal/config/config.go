@@ -930,9 +930,22 @@ type ExplorerConfig struct {
 // PrivacyClassConfig is the SPEC-049 gateway feature. Default-off.
 // Enabled requires RelayBlindRequests.Enabled; validation rejects the
 // combination where privacy is on and relay-blind is off.
+//
+// CodeBoundDisclosureStrings selects the SPEC-049-R020 code_bound_attested
+// string set the gateway emits: PrivacyDisclosureStringsV050 (the default,
+// also when empty) or PrivacyDisclosureStringsV0110, which describes
+// split-engine mode. Select 0.11.0 only after buyer clients that accept both
+// sets are released: a client that knows only 0.5.0 rejects the response.
 type PrivacyClassConfig struct {
-	Enabled bool `yaml:"enabled"`
+	Enabled                    bool   `yaml:"enabled"`
+	CodeBoundDisclosureStrings string `yaml:"code_bound_disclosure_strings"`
 }
+
+// SPEC-049-R020 code_bound_attested string sets.
+const (
+	PrivacyDisclosureStringsV050  = "0.5.0"
+	PrivacyDisclosureStringsV0110 = "0.11.0"
+)
 
 type FeaturesConfig struct {
 	ResponsesAPIEnabled      bool                     `yaml:"responses_api_enabled"`
@@ -2610,6 +2623,11 @@ func validateRelayBlindRequestsConfig(c Config) error {
 func validatePrivacyClassConfig(c Config) error {
 	if c.Features.PrivacyClass.Enabled && !c.Features.RelayBlindRequests.Enabled {
 		return fmt.Errorf("features.privacy_class.enabled requires features.relay_blind_requests.enabled")
+	}
+	switch c.Features.PrivacyClass.CodeBoundDisclosureStrings {
+	case "", PrivacyDisclosureStringsV050, PrivacyDisclosureStringsV0110:
+	default:
+		return fmt.Errorf("features.privacy_class.code_bound_disclosure_strings must be %q or %q", PrivacyDisclosureStringsV050, PrivacyDisclosureStringsV0110)
 	}
 	return nil
 }

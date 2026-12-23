@@ -560,7 +560,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		// Consume bound env.Model to the reservation's canonical model.
-		execution.Privacy = &privacyUsageContext{PostureVerifiedAtUnix: verifiedAt, Model: env.Model, PoolID: poolID, Assurance: assurance}
+		execution.Privacy = &privacyUsageContext{PostureVerifiedAtUnix: verifiedAt, Model: env.Model, PoolID: poolID, Assurance: assurance, CodeBoundStrings: s.cfg.Features.PrivacyClass.CodeBoundDisclosureStrings}
 	}
 	// Keep ordinary provider-leg encryption disclosure separate; never publish
 	// stable peer attribution, a plaintext receipt, or the internal posture
@@ -625,7 +625,7 @@ func relayBlindUsageMetadataBody(r *http.Request, body []byte) []byte {
 	relayBlindHeaders(h, execution.Metadata.EffectivePrivacyOutcome == "relay_blind_satisfied")
 	meta := relayBlindOutcomeMetadata(h, "")
 	if execution.Privacy != nil && meta != nil {
-		meta["privacy"] = privacyUsageMetadataFor(execution.Privacy.Assurance, execution.Privacy.PostureVerifiedAtUnix, execution.Privacy.PoolID)
+		meta["privacy"] = privacyUsageMetadataWith(execution.Privacy.Assurance, execution.Privacy.CodeBoundStrings, execution.Privacy.PostureVerifiedAtUnix, execution.Privacy.PoolID)
 	}
 	usage["macprovider"], _ = json.Marshal(meta)
 	root["usage"], _ = json.Marshal(usage)
@@ -926,7 +926,7 @@ func (s *Server) applyRelayBlindModelsDisclosure(ctx context.Context, body map[s
 		d.Description = "Relay-blind request encryption is available only for models with fresh capable-provider evidence. Providers read decrypted requests; relays see responses, including echoed request content."
 	}
 	if s.privacyClassEnabled() && capability.PrivacyClass != nil && capability.PrivacyClass.Enabled {
-		disclosure.OperatorConstrainedPrivacy = newOperatorConstrainedPrivacyDisclosure(capability.PrivacyClass.Models, buyerModelIDs)
+		disclosure.OperatorConstrainedPrivacy = newOperatorConstrainedPrivacyDisclosure(capability.PrivacyClass.Models, buyerModelIDs, s.cfg.Features.PrivacyClass.CodeBoundDisclosureStrings)
 	}
 }
 

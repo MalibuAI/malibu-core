@@ -1,12 +1,12 @@
 # SPEC-051 - Multi-Mac Shard Groups
 
-**Version:** 0.3.0
+**Version:** 0.3.1
 
 ```json
 {
   "spec_id": "SPEC-051",
   "title": "Multi-Mac Shard Groups",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "path": "specs/SPEC-051-multi-mac-shard-groups.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -243,7 +243,8 @@ or change them:
   tolerance (SPEC-036-R022).
 - **SPEC-038** owns continuous batching inside one engine.
 - **SPEC-041** and **SPEC-049** own relay-blind and privacy-class requests,
-  including in-process plaintext (SPEC-049-R009, SPEC-049-R011).
+  including plaintext inside the provider's trust boundary (SPEC-049 §2.3,
+  SPEC-049-R009, SPEC-049-R011).
 - **SPEC-042** owns Trusted Pools: the pool manifest and its v2 extension
   mechanism (SPEC-042-R001), membership (SPEC-042-R003), route isolation
   (SPEC-042-R005), pool-scoped settlement labels (SPEC-042-R006), and pool
@@ -468,10 +469,13 @@ member MUST be treated as seeing the full prompt and output. Consequently:
    member under SPEC-051-R004, and a group never advertises a privacy property
    that any member lacks;
 2. a group MUST NOT be eligible for relay-blind requests (SPEC-041) or
-   privacy-class requests (SPEC-049), because their plaintext boundary is one
-   provider process (SPEC-049-R009, SPEC-049-R011) and a group moves
-   prompt-equivalent data between processes and Macs; the coordinator MUST
-   exclude groups from those routes before reservation;
+   privacy-class requests (SPEC-049), because their plaintext boundary is
+   Malibu's own signed provider processes on one Mac: the provider process,
+   and in split-engine mode also its signed `malibu-engine` process
+   (SPEC-049 §2.3, SPEC-049-R009, SPEC-049-R011). A group moves
+   prompt-equivalent data to other Macs and to member processes outside that
+   boundary, so the coordinator MUST exclude groups from those routes before
+   reservation;
 3. a group MUST serve only Trusted Pool traffic of a pool whose active core
    authorizes it and discloses multi-Mac serving (SPEC-051-R028,
    SPEC-051-R030), and MUST NOT serve global (poolless) traffic;
@@ -1338,6 +1342,10 @@ in `CONFORMANCE.json`.
 
 ## 10. Changelog and history
 
+- v0.3.1 (2026-12-24): R009 item 2 and §2 give the privacy-class boundary as
+  SPEC-049 now states it: the provider process, and in split-engine mode also
+  its signed `malibu-engine` process, on one Mac. The rule is unchanged:
+  groups stay excluded from relay-blind and privacy-class requests.
 - v0.3.0 (2026-11-17, Related: #2084): decode before prefill at the head
   (R031), speculative decoding through the pipeline (R032), one batch frame
   per batched step in stage-transport version 2 (R033); all three not yet

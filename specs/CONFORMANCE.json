@@ -13248,13 +13248,22 @@
         "gateway/cmd/relay-blind-client/main.go:privacyResidualRisks",
         "gateway/internal/router/privacy_class.go:privacyUsageObject",
         "gateway/internal/router/privacy_class.go:privacyUsageMetadataFor",
-        "gateway/cmd/relay-blind-client/main.go:privacyLabelStrings"
+        "gateway/cmd/relay-blind-client/main.go:privacyLabelSets",
+        "gateway/internal/router/privacy_class.go:privacyUsageMetadataWith",
+        "gateway/internal/config/config.go:validatePrivacyClassConfig"
       ],
       "tests": [
         "gateway/internal/router/privacy_class_test.go:TestPrivacyUsageMetadataExactStrings",
         "gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientRejectsMissingR020Headers",
         "gateway/internal/router/privacy_code_bound_test.go:TestPrivacyChatDisclosureFollowsTheEchoedLabel",
-        "gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientCodeBoundRequirement"
+        "gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientCodeBoundRequirement",
+        "gateway/internal/router/privacy_code_bound_test.go:TestPrivacyCodeBoundStringsV011ArePinned",
+        "gateway/internal/router/privacy_code_bound_test.go:TestPrivacyChatDisclosureFollowsTheConfiguredStringSet",
+        "gateway/internal/router/privacy_code_bound_test.go:TestPrivacyCodeBoundStringsMatchSpec",
+        "gateway/internal/router/privacy_code_bound_test.go:TestPrivacyModelsDisclosureFollowsTheConfiguredStringSet",
+        "gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientCodeBoundStringsMatchSpec",
+        "gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientAcceptsEitherCodeBoundStringSet",
+        "gateway/internal/config/config_test.go:TestPrivacyClassCodeBoundDisclosureStrings"
       ],
       "journeys": [
         "JOURNEY-PRIVACY-CLASS-BETA",
@@ -13702,7 +13711,7 @@
         "gateway/internal/router/privacy_class.go:privacyUsageMetadataFor",
         "gateway/internal/router/relay_blind_success.go:relayBlindUpstream",
         "relayblind/reservation_verify.go:VerifyPrivacyReservation",
-        "gateway/cmd/relay-blind-client/main.go:privacyLabelStrings"
+        "gateway/cmd/relay-blind-client/main.go:privacyLabelSets"
       ],
       "tests": [
         "coordinator/internal/buyer/privacy_code_bound_test.go:TestPrivacyCodeBoundRequirementReservesOnlyCodeBoundSessions",

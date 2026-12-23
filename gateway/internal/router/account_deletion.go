@@ -22,7 +22,7 @@ import (
 // SPEC-006 §5.16 permanent account deletion. An owner asks by email and an
 // operator, who has checked that the account is theirs, deletes it here; there
 // is no buyer route. The account is shut at once, the coordinator closes the
-// billing side (SPEC-005 §2.1g), then the personal data is erased. A
+// billing side (SPEC-005 §2.1h), then the personal data is erased. A
 // background worker finishes whatever a failure, Stripe or an open card dispute
 // left over.
 

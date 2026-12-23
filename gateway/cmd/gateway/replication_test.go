@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -372,4 +374,40 @@ func must(b []byte, err error) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// A shutdown whose drain used up its time closes the peer listener at once.
+func TestPeerServerCloseStaysInTheDrainTime(t *testing.T) {
+	started := make(chan struct{})
+	o := replicationOptions{Seed: bytes.Repeat([]byte{7}, replica.SeedBytes), PeerListen: freePort(t)}
+	srv, err := startPeerServerWithStatus(o, nil, nil, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := o.peerIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		if resp, err := (&http.Client{Transport: id.ForwardTransport()}).Get("https://" + o.PeerListen + replica.ForwardPrefix + "/v1/x"); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-started
+	drain, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	<-drain.Done()
+	start := time.Now()
+	_ = srv.closeWithin(peerGraceLeft(drain))
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("closed after %s", d)
+	}
+	long, cancel2 := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel2()
+	if got := peerGraceLeft(long); got != peerCloseGrace {
+		t.Fatalf("grace %s", got)
+	}
 }

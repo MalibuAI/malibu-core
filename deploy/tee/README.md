@@ -65,13 +65,15 @@ client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published,
     connection.
 - **Giving up the role.** The supervisor asks `/internal/front-door` once a
   second. On `closed` (a demote-reset has begun) it stops Caddy, which closes
-  the listener at once and finishes open requests. A fenced, slow or silent
+  the listener at once and finishes open requests, for up to
+  `grace_period 3720s`, which is longer than any answer. A fenced, slow or silent
   gateway keeps its listener.
 - **Stop.** Caddy depends on the gateway, so compose stops Caddy first:
   1. Caddy's listener closes at once, and new connections go to another
      replica.
-  2. `grace_period 60s` lets requests already in flight finish through the
-     gateway, which is still running.
+  2. Requests already in flight have 60 s to finish through the gateway,
+     which is still running (prod: the supervisor's limit; staging:
+     `grace_period 60s`).
   3. Then the gateway gets SIGTERM and runs its own drain.
   Each service stays inside its own `stop_grace_period: 75s`.
 - The gateway depends on tee-router, so tee-router stops last. It keeps
@@ -922,8 +924,34 @@ databases and C1 TLS storage directly under the production compose file.
   - *Switch roles:* `gateway-roll.sh --mode switch --primary-url <public>
     --primary-instance-url <A :8080> --standby-url <B :8080>` with the key
     files. It deploys and restarts nothing by itself. The slow work (hashing,
-    catching up) happens while A serves; new requests get `503` from the fence
-    until B serves.
+    catching up) happens while A serves. From the fence on, A holds new requests
+    and forwards them to B once B serves (SPEC-006 v0.9.182). They wait as long
+    as the drain, at most `--drain-timeout` (45 s) plus 20 s
+    and never more than 65 s; past that they get `503`. If the drain takes
+    longer than its timeout, the script unfences A, which then serves the held
+    requests itself. `hold` in A's status shows how many wait; the script
+    prints it before the demote and before an unfence. Realtime sessions are
+    not held, and one client can have at most 128 requests waiting.
+    Answers that run on A go on there while B serves; their writes go to B
+    (SPEC-006 v0.9.183). A resets once the last one ended, which can take up
+    to an hour. The script prints how many are left and must not be stopped:
+    if it was, run `--mode demote-primary` for A again. Until A follows there
+    is no standby. If the public origin does not reach B within 30 s, the
+    script stops before the demote: A still forwards to B then. Look at B's
+    front door, and run `--mode demote-primary` once the public origin answers
+    from B.
+    If A's reset fails again and again, or is refused with
+    `replication_journal_not_empty`, an effect in A's journal cannot be
+    settled (`journal_quarantined`, `journal_pending` in its status; once a
+    reset has begun these read 0 and only the log says it). Wait until
+    `running_answers` and `hold.forwards` are 0 there, because a restart cuts
+    them. Then restart A's gateway: it comes up as `held`, keeps everything
+    and B goes on serving. Then follow *Held gateway* below with
+    `--accept-pending-journal`, after you compared the journal with B. When
+    the two sides run different versions of these writes, the fence waits for
+    running answers instead and the script prints a warning. Requests
+    are held only when both sides run v0.9.182 or later; with an older standby
+    they get `503` at once.
   - *Deploy a release:* `--mode deploy-prod` onto the standby CVM, wait until
     its status is verified again, `--mode switch`, then `--mode deploy-prod`
     onto the other CVM, which is the standby now. Never deploy onto the CVM
@@ -936,6 +964,13 @@ databases and C1 TLS storage directly under the production compose file.
     Read `reason` and `peer` in its status. If the peer serves and took over
     (`peer.newer: true`), run `--mode demote-primary` against the held one
     (with `--accept-pending-journal` when it names unsettled journal effects).
+    While `answers_pending` is `true` it is still bringing what its running
+    answers left to the peer, and a demote is refused; wait for `false` first.
+    `answers_pending_reason` says what it waits for. If that cannot come (the
+    peer runs a version with other store calls), compare the journal with the
+    peer, then demote with `--accept-pending-journal`: the
+    unsettled effects stay in the journal directory, and the reservations of
+    those answers stay on the peer until they expire.
     After a failover without a final sync, `newer` is no proof, because every
     start of a primary raises its generation: compare both gateways and keep a
     copy first.
@@ -951,6 +986,13 @@ databases and C1 TLS storage directly under the production compose file.
   - *Image pin:* the pinned gateway image must know the automatic role
     (SPEC-006 v0.9.180 or later); an older one refuses to start with this
     compose. Update the pin before the first deploy of it.
+  - *Going back to an image before SPEC-006 v0.9.183:* finish a running switch
+    first (the former primary reports `role: standby`), deploy the older image
+    onto the standby and switch to it; the fence of that switch waits for the
+    running answers. An older version
+    does not release reservations that a crash of the newer one left: their
+    concurrency slots free up when they expire, and their tokens count against
+    that day's quota.
 - **Standby promotion sequence (planned handoff between the two composes):**
   1. Fence and drain the primary via `POST /admin/replication/fence` on its
      instance origin (`:8080`, replication key). It first

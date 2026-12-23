@@ -28,14 +28,15 @@ const maxStaleSettlementHoldLimit = 1000
 //   - its reconcile attempt for this exact reservation is in operator review
 //     with reason coordinator_finality_not_found;
 //   - owned by this instance or the legacy gateway (a blue/green peer's
-//     rows are left to that peer);
+//     rows are left to that peer), or by a gateway of an automatic pair,
+//     which finishes its answers long before the grace ends;
 //   - not bound to a wallet-session reservation, whose own recovery owns it;
 //   - not a relay-blind hold (no relay-blind metadata, settlement mode or
 //     internal request id), whose own settlement recovery owns it.
 const staleSettlementHoldEligibleSQL = `
 			qr.status = 'active' AND qr.settlement_hold = 1 AND qr.funding_source = 'quota'
 			AND julianday(qr.expires_at) <= julianday(?)
-			AND qr.owner_instance IN (?, '')
+			AND (qr.owner_instance IN (?, '') OR qr.owner_instance GLOB '` + PairOwnerPrefix + `*')
 			AND sra.operator_review = 1 AND sra.operator_review_reason = '` + StaleSettlementHoldReviewReason + `'
 			AND NOT EXISTS (
 				SELECT 1 FROM wallet_session_reservations sr

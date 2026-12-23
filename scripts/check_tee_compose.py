@@ -260,14 +260,22 @@ CADDY_READY_WAIT = (
     "do sleep 1; done; exec "
 )
 CADDY_GRACE_PERIOD = "60s"
+# Prod: longer than any answer, for a gateway that gives up the primary role.
+# The supervisor below bounds a container stop to 60 s itself.
+PROD_CADDY_GRACE_PERIOD = "3720s"
 # Prod runs one file in both roles (gateway role "auto"), so its public caddy
 # is supervised: it opens on /readyz, closes when the gateway answers
-# "closed", and opens again on the next /readyz. `$$` is compose's escape.
+# "closed", and opens again on the next /readyz, even if a client still holds
+# the old one. `$$` is compose's escape.
 PROD_CADDY_COMMAND = ["/bin/sh", "-c", """\
 pid=
 stop() {
   trap - TERM
-  if [ -n "$$pid" ]; then kill -TERM "$$pid"; wait "$$pid"; fi
+  if [ -n "$$pid" ]; then
+    kill -TERM "$$pid"
+    { sleep 60; kill -KILL "$$pid"; } &
+    wait "$$pid"
+  fi
   exit 0
 }
 trap stop TERM
@@ -279,6 +287,13 @@ while :; do
   while kill -0 "$$pid"; do
     if [ "$$(wget -q -T 2 -O - http://172.30.250.3:9443/internal/front-door)" = closed ]; then
       kill -TERM "$$pid"
+      break
+    fi
+    pause
+  done
+  while kill -0 "$$pid"; do
+    if wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; then
+      kill -KILL "$$pid"
       break
     fi
     pause
@@ -437,7 +452,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "c7dfdd92fb03354953f3f3ec7695bce453967d4d53072519e49f7eefd30ee9a7"
+PROD_CANONICAL_SHA256 = "534cbd540afcb01db5e839ec60a3bd71d4b2e06951cc3be8113fdcf508cc181e"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -2315,13 +2330,13 @@ def check_prod_caddy_routes(caddyfile: str, ops_caddyfile: str) -> list[str]:
 
 def _global_grace_ok(caddyfile: str) -> bool:
     """The template opens with the global block (`{` ... `}` at column 0): it
-    must hold `grace_period CADDY_GRACE_PERIOD` once, and no other line of the
+    must hold `grace_period PROD_CADDY_GRACE_PERIOD` once, and no other line of the
     template may set grace_period."""
     lines = caddyfile.split("\n")
     if not lines or lines[0] != "{" or "}" not in lines:
         return False
     end = lines.index("}")
-    want = f"    grace_period {CADDY_GRACE_PERIOD}"
+    want = f"    grace_period {PROD_CADDY_GRACE_PERIOD}"
     hits = [i for i, line in enumerate(lines) if line.strip().startswith("grace_period")]
     return len(hits) == 1 and 0 < hits[0] < end and lines[hits[0]] == want
 
@@ -2398,7 +2413,7 @@ def check_prod(
                       "(compose stops the gateway before tee-router)")
     prod_caddyfile = (prod_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
     if not _global_grace_ok(prod_caddyfile):
-        errors.append(f"docker-compose.prod.yaml: Caddyfile: `grace_period {CADDY_GRACE_PERIOD}` is required in the global block")
+        errors.append(f"docker-compose.prod.yaml: Caddyfile: `grace_period {PROD_CADDY_GRACE_PERIOD}` is required in the global block")
     templates_keys = set(prod_compose.get("x-malibu-templates") or {})
     if templates_keys != {"gateway_yaml", "caddyfile", "ops_caddyfile"}:
         errors.append("docker-compose.prod.yaml: x-malibu-templates must hold exactly gateway_yaml, caddyfile and "

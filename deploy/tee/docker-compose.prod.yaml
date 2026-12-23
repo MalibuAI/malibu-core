@@ -345,7 +345,7 @@ x-malibu-templates:
         persist_config off
         auto_https disable_redirects
         https_port 8443
-        grace_period 60s
+        grace_period 3720s
         servers :8443 {
             protocols h1 h2
             listener_wrappers {
@@ -714,10 +714,13 @@ services:
     # database answers), so a booting or standby CVM never wins a connection:
     # the Phala gateway races connects across app replicas, and a port with no
     # listener refuses. When the gateway says "closed" (it gave up the primary
-    # role) Caddy stops: the listener closes at once and grace_period 60s lets
-    # open requests finish. A gateway that does not answer changes nothing.
-    # depends_on gateway also makes compose stop caddy first, so in-flight
-    # requests finish through a still-running gateway, inside the 75s grace.
+    # role) Caddy stops: the listener closes at once, and grace_period 3720s is
+    # longer than any answer may run, so open requests finish. If the gateway is
+    # the primary again before that, the old Caddy is killed: its answers ended
+    # when the gateway reset, and a client that does not read must not keep the
+    # port closed. A gateway that does not answer changes nothing. depends_on gateway also makes compose
+    # stop caddy first, so in-flight requests finish through a still-running
+    # gateway; then Caddy gets 60 s, inside the 75s grace.
     command:
       - /bin/sh
       - -c
@@ -725,7 +728,11 @@ services:
         pid=
         stop() {
           trap - TERM
-          if [ -n "$$pid" ]; then kill -TERM "$$pid"; wait "$$pid"; fi
+          if [ -n "$$pid" ]; then
+            kill -TERM "$$pid"
+            { sleep 60; kill -KILL "$$pid"; } &
+            wait "$$pid"
+          fi
           exit 0
         }
         trap stop TERM
@@ -737,6 +744,13 @@ services:
           while kill -0 "$$pid"; do
             if [ "$$(wget -q -T 2 -O - http://172.30.250.3:9443/internal/front-door)" = closed ]; then
               kill -TERM "$$pid"
+              break
+            fi
+            pause
+          done
+          while kill -0 "$$pid"; do
+            if wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; then
+              kill -KILL "$$pid"
               break
             fi
             pause
@@ -833,9 +847,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
-    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:af28235fd41768c3ebccaf0ce05095f79b36b9ffbcb011b21043f11666d0c9d2
+    # image-source-commit: d1564bdfad745fc2707966ac559d6866aa9241c6
+    # image-inputs-id: 705700f9839c641bb0efb6f24a64b146b9d9e5c6fa9817779c29afca84c75f93
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:c4885acb068f60a473b5ef985b2512f8ad8330a6b23b60a0d01664a825729c89
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -991,9 +1005,9 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
-    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:4674e471442b1f8c45e1503479f234b50a459a79c9808dad3a7d3c0fc1f3db38
+    # image-source-commit: d1564bdfad745fc2707966ac559d6866aa9241c6
+    # image-inputs-id: 705700f9839c641bb0efb6f24a64b146b9d9e5c6fa9817779c29afca84c75f93
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:448a0967120f2bf48a9a527c4199902a7fb91b118a2a6a9f3437ad77eeb8a5d2
     depends_on:
       netns:
         condition: service_started
@@ -1010,7 +1024,7 @@ services:
       TEE_ROUTER_STRICT_ZDR: "true"
       TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 21009ec16c0c903552e1c88bf27a8c1ae6aeaa7c7366d7ac721b7c968b63e7bf
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 81f84381ab811339d6a117390819fc3b3a104fa4ff42f4a043714870dd3c31ab
     volumes:
       - type: bind
         source: /var/run/dstack.sock

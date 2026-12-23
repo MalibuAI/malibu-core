@@ -56,11 +56,16 @@ var defaultStripePresetCredits = []int64{
 	149_000_000,
 }
 
+// cardPaymentsDisabledMessage is shown to an account limited to crypto
+// top-ups by an operator card block (SPEC-005 §2.1g).
+const cardPaymentsDisabledMessage = "Card payments are not available for this account"
+
 // StripeStore is optionally implemented by billing.Store to support Stripe card
 // top-ups, webhooks, refunds/disputes, and auto-recharge (SPEC-052-R008).
 type StripeStore interface {
 	GetStripeCustomer(ctx context.Context, accountID string) (billing.StripeCustomer, bool, error)
-	AccountFrozen(ctx context.Context, accountID string) (bool, error)
+	CardPaymentsAllowed(ctx context.Context, accountID string) error
+	AccountCardsBlocked(ctx context.Context, accountID string) (bool, error)
 	FreezeOnFraudWarning(ctx context.Context, warningID, paymentIntentID, fraudType string, now time.Time) (accountID string, frozen bool, err error)
 	BindStripeCustomer(ctx context.Context, accountID, stripeCustomerID string, now time.Time) (billing.StripeCustomer, error)
 	CreditStripeDeposit(ctx context.Context, in billing.StripeDepositInput, now time.Time) (billing.StripeDepositResult, error)
@@ -466,15 +471,18 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
 		return
 	}
-	// A freeze also covers accounts with no Stripe customer yet.
-	accountFrozen, err := ss.AccountFrozen(r.Context(), accountID)
-	if err != nil {
-		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("account freeze lookup failed")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
-		return
-	}
-	if accountFrozen || cust.DisputeFrozen {
+	// A freeze or card block also covers accounts with no Stripe customer yet.
+	err = ss.CardPaymentsAllowed(r.Context(), accountID)
+	switch {
+	case cust.DisputeFrozen || errors.Is(err, billing.ErrStripeAccountFrozen):
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
+		return
+	case errors.Is(err, billing.ErrStripeCardsDisabled):
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
+		return
+	case err != nil:
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("card payment gate lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
 		return
 	}
 	// Outside the request's own lifetime: a buyer who leaves must not turn a
@@ -1159,23 +1167,24 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 
 func formatAutoRechargeResponse(st billing.AutoRechargeSettings) map[string]any {
 	return map[string]any{
-		"enabled":              st.Enabled,
-		"trigger_usd":          formatUSDC(st.TriggerCredits),
-		"recharge_usd":         formatUSDC(st.RechargeCredits),
-		"monthly_cap_usd":      formatUSDC(st.MonthlyCapCredits),
-		"monthly_spent_usd":    formatUSDC(st.MonthlyRechargedCredits),
-		"monthly_period":       st.MonthlyPeriodYM,
-		"has_payment_method":   st.HasPaymentMethod,
-		"card_brand":           st.CardBrand,
-		"card_last4":           st.CardLast4,
-		"circuit_open":         st.CircuitOpen,
-		"consecutive_failures": st.ConsecutiveFailures,
-		"last_error_code":      st.LastErrorCode,
-		"cooldown_until":       st.CooldownUntilUTC,
-		"last_recharged_at":    st.LastRechargedAtUTC,
-		"dispute_frozen":       st.DisputeFrozen,
-		"account_frozen":       st.AccountFrozen,
-		"clawback_owed_usd":    formatUSDC(st.ClawbackOwedCredits),
+		"enabled":                st.Enabled,
+		"trigger_usd":            formatUSDC(st.TriggerCredits),
+		"recharge_usd":           formatUSDC(st.RechargeCredits),
+		"monthly_cap_usd":        formatUSDC(st.MonthlyCapCredits),
+		"monthly_spent_usd":      formatUSDC(st.MonthlyRechargedCredits),
+		"monthly_period":         st.MonthlyPeriodYM,
+		"has_payment_method":     st.HasPaymentMethod,
+		"card_brand":             st.CardBrand,
+		"card_last4":             st.CardLast4,
+		"circuit_open":           st.CircuitOpen,
+		"consecutive_failures":   st.ConsecutiveFailures,
+		"last_error_code":        st.LastErrorCode,
+		"cooldown_until":         st.CooldownUntilUTC,
+		"last_recharged_at":      st.LastRechargedAtUTC,
+		"dispute_frozen":         st.DisputeFrozen,
+		"account_frozen":         st.AccountFrozen,
+		"card_payments_disabled": st.CardsBlocked,
+		"clawback_owed_usd":      formatUSDC(st.ClawbackOwedCredits),
 	}
 }
 
@@ -1255,6 +1264,8 @@ func (s *Service) patchAutoRecharge(w http.ResponseWriter, r *http.Request, acco
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_auto_recharge", "Auto-recharge bounds are invalid")
 	case errors.Is(err, billing.ErrStripeNoPaymentMethod):
 		writeError(w, http.StatusConflict, "invalid_request_error", "no_payment_method", "Complete a card top-up with save_payment_method=true before enabling auto-recharge")
+	case errors.Is(err, billing.ErrStripeCardsDisabled):
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
 	case errors.Is(err, billing.ErrStripeAccountFrozen):
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Auto-recharge is unavailable while this account is under payment review")
 	default:
@@ -1287,17 +1298,18 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, true, true, "invalid_amount", 0, s.now().UTC())
 			continue
 		}
-		// The claim checked the freeze for the whole batch; check again right
-		// before the charge. The lease expires on its own, and the unchanged
-		// attempt runs again after a release.
-		if frozen, fErr := ss.AccountFrozen(ctx, item.AccountID); fErr != nil || frozen {
-			s.cfg.Logger.Warn().Err(fErr).Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Bool("frozen", frozen).Msg("stripe auto-recharge skipped before charge")
+		// The claim checked the freeze and card block for the whole batch; check
+		// again right before the charge. The lease expires on its own, and the
+		// unchanged attempt runs again after a release.
+		if gErr := ss.CardPaymentsAllowed(ctx, item.AccountID); gErr != nil {
+			s.cfg.Logger.Warn().Err(gErr).Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Msg("stripe auto-recharge skipped before charge")
 			// The reservation stays until it expires: an earlier try of the
 			// same attempt may still be paid.
 			continue
 		}
-		// The buyer may have switched it off since the claim, and the time of the
-		// first request bounds the repeats.
+		// The buyer may have switched it off or an operator/dispute gate may
+		// have closed since the claim; MarkAutoRechargeSent atomically checks
+		// those gates, the active lease, and the repeat bound.
 		if send, mErr := ss.MarkAutoRechargeSent(ctx, item.AccountID, item.AttemptID, s.now().UTC()); mErr != nil || !send {
 			s.cfg.Logger.Info().Err(mErr).Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Msg("stripe auto-recharge not sent")
 			continue

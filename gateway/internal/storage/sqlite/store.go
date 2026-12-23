@@ -2441,7 +2441,7 @@ func (s *Store) ReserveQuota(ctx context.Context, req storage.ReservationRequest
 			requested_privacy_mode, effective_privacy_outcome, relay_blind_envelope_digest, relay_blind_key_record_digest,
 			relay_blind_kid, relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens, funding_source,
 			owner_instance)
-		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ownerInstance)...)
+		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, storage.ReservationOwner(ctx, s.ownerInstance))...)
 	if err != nil {
 		if isUniqueConstraintError(err) {
 			return storage.QuotaDecision{}, storage.ErrReservationExists
@@ -3216,7 +3216,7 @@ func (s *Store) AcquireConcurrency(ctx context.Context, req storage.ConcurrencyR
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at, owner_instance)
 		VALUES(?, ?, 'active', ?, ?, ?)`,
-		req.AccountID, req.RequestID, encodeTime(req.ExpiresAt), encodeTime(req.CreatedAt), s.ownerInstance)
+		req.AccountID, req.RequestID, encodeTime(req.ExpiresAt), encodeTime(req.CreatedAt), storage.ReservationOwner(ctx, s.ownerInstance))
 	if err != nil {
 		return storage.ConcurrencyDecision{}, err
 	}
@@ -3658,7 +3658,7 @@ func (s *Store) AdmitWalletSessionInference(ctx context.Context, req storage.Wal
 			requested_privacy_mode, effective_privacy_outcome, relay_blind_envelope_digest, relay_blind_key_record_digest,
 			relay_blind_kid, relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens,
 			owner_instance)
-		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ownerInstance)...); err != nil {
+		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, storage.ReservationOwner(ctx, s.ownerInstance))...); err != nil {
 		if isUniqueConstraintError(err) {
 			return storage.WalletSessionAdmissionDecision{}, storage.ErrReservationExists
 		}
@@ -5332,6 +5332,7 @@ func (s *Store) ReleaseOrphanedReservations(ctx context.Context, bootedAt, now t
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	own, unowned := s.orphanOwners()
 	cutoff := bootedAt.UTC().Format("2006-01-02T15:04:05")
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
@@ -5342,14 +5343,14 @@ func (s *Store) ReleaseOrphanedReservations(ctx context.Context, bootedAt, now t
 		UPDATE quota_reservations
 		SET status = 'expired', settled_tokens = 0, settled_at = ?
 		WHERE status = 'active' AND settlement_hold = 0 AND substr(created_at, 1, 19) < ?
-			AND owner_instance = ?
+			AND owner_instance IN (?, ?)
 			AND NOT EXISTS (
 				SELECT 1
 				FROM wallet_session_reservations sr
 				WHERE sr.account_id = quota_reservations.account_id
 					AND sr.request_id = quota_reservations.request_id
 			)`,
-		encodeTime(now.UTC()), cutoff, s.ownerInstance)
+		encodeTime(now.UTC()), cutoff, own, unowned)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -5359,8 +5360,8 @@ func (s *Store) ReleaseOrphanedReservations(ctx context.Context, bootedAt, now t
 	res, err = tx.ExecContext(ctx, `
 		UPDATE concurrency_reservations
 		SET status = 'expired', released_at = ?
-		WHERE status = 'active' AND substr(created_at, 1, 19) < ? AND owner_instance = ?`,
-		encodeTime(now.UTC()), cutoff, s.ownerInstance)
+		WHERE status = 'active' AND substr(created_at, 1, 19) < ? AND owner_instance IN (?, ?)`,
+		encodeTime(now.UTC()), cutoff, own, unowned)
 	if err != nil {
 		return 0, 0, err
 	}

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Account closures (SPEC-005 §2.1g). A closure is the permanent counterpart
+// Account closures (SPEC-005 §2.1h). A closure is the permanent counterpart
 // of a freeze: the account can never spend or pay by card again.
 // Contact, card and identity data is erased. Payment, usage and ledger rows
 // stay, and so do the card fingerprints that stop repeat trials.

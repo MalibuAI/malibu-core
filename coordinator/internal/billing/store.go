@@ -1730,14 +1730,26 @@ SELECT lrc.*
             WHERE archived.request_credit_id = lrc.id
        )
        OR (
-           lrc.settlement_policy_mode = 'enforce'
-           AND lrc.settlement_account_scope_hash IS NOT NULL
-           AND lrc.settlement_policy_version IS NOT NULL
+` + enforcedEvidencePayableSQL("lrc") + `
+       )
+   )
+   -- SPEC-022 R-16: a held compute-integrity hold withholds the provider's
+   -- credits for that model inside its window.
+   AND ` + computeIntegrityHoldExclusionSQL("lrc") + also + `;`
+}
+
+// enforcedEvidencePayableSQL is the SPEC-022 R-7.9 condition of the payable
+// view: the credit's own hot evidence makes it payable. The earnings rollup
+// trigger on archived credits asks the same question, so the two share it.
+func enforcedEvidencePayableSQL(credit string) string {
+	return `           ` + credit + `.settlement_policy_mode = 'enforce'
+           AND ` + credit + `.settlement_account_scope_hash IS NOT NULL
+           AND ` + credit + `.settlement_policy_version IS NOT NULL
            AND EXISTS (
                SELECT 1
                  FROM settlement_route_snapshots srs
                  JOIN settlement_receipt_verdicts srv
-                   ON srv.account_scope_hash = lrc.settlement_account_scope_hash
+                   ON srv.account_scope_hash = ` + credit + `.settlement_account_scope_hash
                   AND srv.request_id = srs.request_id
                   AND srv.attempt_n = srs.attempt_n
                   AND srv.provider_id = srs.provider_id
@@ -1747,22 +1759,17 @@ SELECT lrc.*
                   AND sao.request_id = srs.request_id
                   AND sao.attempt_n = srs.attempt_n
                   AND sao.provider_id = srs.provider_id
-                WHERE srs.request_id = lrc.request_id
-                  AND srs.attempt_n = lrc.attempt_n
-                  AND srs.provider_id = lrc.provider_id
+                WHERE srs.request_id = ` + credit + `.request_id
+                  AND srs.attempt_n = ` + credit + `.attempt_n
+                  AND srs.provider_id = ` + credit + `.provider_id
                   AND srs.route_snapshot_mode = 'enforce'
-                  AND srs.route_snapshot_policy_version = lrc.settlement_policy_version
+                  AND srs.route_snapshot_policy_version = ` + credit + `.settlement_policy_version
                   AND srv.route_snapshot_mode = 'enforce'
-                  AND srv.route_snapshot_policy_version = lrc.settlement_policy_version
+                  AND srv.route_snapshot_policy_version = ` + credit + `.settlement_policy_version
                   AND srv.closed = 1
                   AND ` + payableSettlementOutcomeSQL("srv", "srs") + `
                   AND sao.overlapping_or_duplicate = 0
-           )
-       )
-   )
-   -- SPEC-022 R-16: a held compute-integrity hold withholds the provider's
-   -- credits for that model inside its window.
-   AND ` + computeIntegrityHoldExclusionSQL("lrc") + also + `;`
+           )`
 }
 
 func (s *Store) rebuildLegacyConfigSnapshots(ctx context.Context) error {

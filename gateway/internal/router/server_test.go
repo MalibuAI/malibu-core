@@ -7922,7 +7922,7 @@ var gatewayEmittedErrorCodes = []string{
 	"api_key_revoke_failed", "api_key_revoked", "api_key_rotation_failed",
 	"notification_settings_unavailable", "invalid_notification_settings",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
-	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen", "topup_limit_reached", "idempotency_key_reused",
+	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen", "topup_limit_reached", "idempotency_key_reused", "card_payments_disabled",
 	"plans_unavailable", "unlimited_sign_in_required",
 	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_default_trust_tier", "invalid_budget_interval", "invalid_spend_alert",
 	"key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable", "model_not_allowed_for_key",
@@ -8012,9 +8012,9 @@ var gatewayEmittedErrorCodes = []string{
 	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted", "replication_fence_prepare_failed",
 	"replication_demote_in_progress", "invalid_demote_confirmation", "replication_not_fenced_drained",
 	"replication_already_fenced", "replication_peer_not_primary", "replication_superseded", "replication_unfence_failed",
-	"replication_fence_persist_failed", "replication_peer_not_standby", "replication_peer_unclear",
+	"replication_fence_persist_failed", "replication_fence_freeze_failed", "replication_peer_not_standby", "replication_peer_unclear",
 	"replication_requests_in_flight", "replication_journal_not_empty", "replication_generation_mismatch",
-	"demote_reset_failed",
+	"demote_reset_failed", "replication_forward_failed",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

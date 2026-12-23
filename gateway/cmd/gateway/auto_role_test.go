@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/router"
+	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
@@ -211,7 +213,7 @@ func TestAutoFenceChecksThePeer(t *testing.T) {
 	url, stop := startTestPeer(t, func() replica.PeerStatus { return status })
 	p, id := newTestPrimaryStart(t, url)
 	var h router.ReplicationFenceHooks
-	autoFenceHooks(&h, p.peer, p.mainPath(), func() replica.Identity { return id })
+	autoFenceHooks(&h, p.peer, p.mainPath(), "", func() replica.Identity { return id })
 	ctx := context.Background()
 	if err := errors.Join(h.CheckFence(ctx), h.CheckUnfence(ctx)); err != nil {
 		t.Fatalf("standby peer: %v", err)
@@ -238,6 +240,67 @@ func TestAutoFenceChecksThePeer(t *testing.T) {
 		if err := check(ctx); !errors.Is(err, router.ErrPeerUnclear) {
 			t.Errorf("%s with a silent peer: %v, want ErrPeerUnclear", name, err)
 		}
+	}
+}
+
+// TestForwardOnlyToAServingSuccessor: requests go to the peer only when it
+// took over these databases and says that it serves.
+func TestForwardOnlyToAServingSuccessor(t *testing.T) {
+	var status replica.PeerStatus
+	url, stop := startTestPeer(t, func() replica.PeerStatus { return status })
+	p, id := newTestPrimaryStart(t, url)
+	var h router.ReplicationFenceHooks
+	autoFenceHooks(&h, p.peer, p.mainPath(), "", func() replica.Identity { return id })
+	if got := h.Peer.ForwardURL.String(); got != url+"/peer/v1/forward" {
+		t.Fatalf("forward URL = %s", got)
+	}
+	newer := map[string]string{"gateway": generationOf(id, 1)}
+	for _, tc := range []struct {
+		name string
+		st   replica.PeerStatus
+		want bool
+	}{
+		{"successor", replica.PeerStatus{Role: replica.PeerRolePrimary, Generations: newer, Serving: true}, true},
+		{"not serving yet", replica.PeerStatus{Role: replica.PeerRolePrimary, Generations: newer}, false},
+		{"fenced", replica.PeerStatus{Role: replica.PeerRolePrimary, Generations: newer, Serving: true, Fenced: true}, false},
+		{"same generation", replica.PeerStatus{Role: replica.PeerRolePrimary, Generations: map[string]string{"gateway": id.String()}, Serving: true}, false},
+		{"standby", replica.PeerStatus{Role: replica.PeerRoleStandby, Generations: newer, Serving: true}, false},
+	} {
+		status = tc.st
+		if got := h.Peer.Serving(context.Background()); got != tc.want {
+			t.Errorf("%s: serving = %t", tc.name, got)
+		}
+	}
+	for _, tc := range []struct {
+		st                replica.PeerStatus
+		forwards, answers bool
+	}{
+		{replica.PeerStatus{Role: replica.PeerRoleStandby, Forwards: true, Answers: handoff.Contract}, true, true},
+		{replica.PeerStatus{Role: replica.PeerRoleStandby, Forwards: true, Answers: "another version"}, true, false},
+		{replica.PeerStatus{Role: replica.PeerRoleStandby, Forwards: true}, true, false},
+		{replica.PeerStatus{Role: replica.PeerRoleStandby, Answers: handoff.Contract}, false, false},
+		{replica.PeerStatus{Role: replica.PeerRoleHeld, Forwards: true, Answers: handoff.Contract}, false, false},
+	} {
+		status = tc.st
+		if f, a := h.Peer.Ready(context.Background()); f != tc.forwards || a != tc.answers {
+			t.Errorf("%+v: ready = %t, %t", tc.st, f, a)
+		}
+	}
+	// It refuses forwarded requests in a way that a client may retry.
+	req, _ := http.NewRequest(http.MethodPost, h.Peer.ForwardURL.String()+"/v1/messages", strings.NewReader("{}"))
+	req.Header.Set("X-Fat", strings.Repeat("a", 100<<10))
+	resp, err := h.Peer.Transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" || !strings.Contains(string(body), "replication_fenced") {
+		t.Errorf("forward to a gateway that does not serve = %d %s", resp.StatusCode, body)
+	}
+	stop()
+	if forwards, _ := h.Peer.Ready(context.Background()); forwards || h.Peer.Serving(context.Background()) {
+		t.Error("a peer that is gone serves or is ready")
 	}
 }
 
@@ -496,7 +559,7 @@ func TestAutoStandbyEndsWhenPromoted(t *testing.T) {
 	src.SetFenced(true)
 	srv, err := startPeerServerWithStatus(primary, map[string]*replica.Source{"gateway": src}, func() replica.PeerStatus {
 		return replica.PeerStatus{Role: replica.PeerRolePrimary, Fenced: true, Generations: map[string]string{"gateway": src.Identity().String()}}
-	})
+	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

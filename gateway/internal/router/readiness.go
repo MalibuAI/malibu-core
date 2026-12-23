@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,20 @@ func (s *Server) MarkNotReady() {
 // NotReady reports whether MarkNotReady has been called.
 func (s *Server) NotReady() bool {
 	return s != nil && s.readiness.notReady.Load()
+}
+
+// DrainBuyerRequests waits until no buyer request runs, those that came over
+// the peer listener included. Realtime sessions are ended.
+func (s *Server) DrainBuyerRequests(ctx context.Context) {
+	for s.InFlightBuyerRequests() > 0 {
+		s.endRealtimeSessions()
+		select {
+		case <-ctx.Done():
+			slog.Warn("buyer requests still run at shutdown", "in_flight", s.InFlightBuyerRequests())
+			return
+		case <-time.After(fenceDrainPollInterval):
+		}
+	}
 }
 
 // pinger is the liveness probe a store may offer.

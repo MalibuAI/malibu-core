@@ -603,7 +603,7 @@ func (l *StakeLedger) unlock(ctx context.Context, req StakeRequest, rateLimited 
 }
 
 // ReleaseAll unlocks the whole stake of an account that is being closed
-// (SPEC-005 §2.1g), so that the MALIBU goes back to its providers after the
+// (SPEC-005 §2.1h), so that the MALIBU goes back to its providers after the
 // usual cooldown. It is idempotent and not subject to the rate limit of the
 // account's own changes. Lock keeps the stake within MaxStakeAmountUnits.
 func (l *StakeLedger) ReleaseAll(ctx context.Context, accountID string) error {

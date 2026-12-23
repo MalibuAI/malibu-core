@@ -664,5 +664,77 @@
     "kind": "data_migration",
     "review_sha256": "981d154f75fc40f9ebfad079fbf0dccb506d281868669acb7b61f9fe9d7c1779",
     "reason": "AdmitWalletSessionInference changed only by scoping its in-transaction reap to the admitted account; this replay UPDATE in it is unchanged"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "a9602708c4f6c359deea4d052d50842d636b048c85ac2b862fc48f77ec9051d0",
+    "reason": "The release by owner of ReleaseInstanceReservations moved into a shared helper: same active, not held rows of one owner to the same expired state"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "4c4fb9dc5443b8187137e6c74fb59e0a84fc1878f4ee4ad97074bd719cd76e8f",
+    "reason": "The release by owner of ReleaseInstanceReservations moved into a shared helper: same active rows of one owner to the same expired state"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "f1ff2d8f5164051ef612cec7e2bb892ce2a8c60bceea024846c787130c40001a",
+    "reason": "The reap of the account's expired slots is unchanged; only the owner that the function writes on the new row can come from the caller's context"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "data_migration",
+    "review_sha256": "8660a002aef78cdb1158f0399960f990ebafc0e1b75236b475e0b2a6bc1d3f92",
+    "reason": "The link of a replay row to its two reservations is unchanged; only the owner that the function writes on new reservations can come from the caller's context"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "23aed2789edadc523b745e8cb8bb58463bcf57ed646db8e47a24d02978c94422",
+    "reason": "Orphan release at start: same rows and state for one owner; the newer version, with a pair owner, also takes rows without an owner. An older version leaves rows of a pair owner until they expire"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "5d75b3af69132d7031b4941d94d670b191c5657306a29da151d7ee4e2a7b89b7",
+    "reason": "Orphan release at start: same rows and state for one owner; the newer version, with a pair owner, also takes rows without an owner. An older version leaves rows of a pair owner until they expire"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "bff879e3f89d22b321eb01a96fb880a7e1b6ca7b4311f02a03710e590a6c0b72",
+    "reason": "Unchanged statement; its caller AdmitWalletSessionInference changed only in the owner it writes on new reservations"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "48d96f78386540d8ef745ac512dde4ac285f58eff8368887baaa8d961768668e",
+    "reason": "Older form of the release by owner, now in releaseOwnerReservations: same active, not held rows of one owner to the same expired state"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "333ec2dcba913791ca397d1f58ed75ce010ab17ca1720866f8fac6993c5fe734",
+    "reason": "Older form of the release by owner, now in releaseOwnerReservations: same active rows of one owner to the same expired state"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "ce7c8681f75c06893396a023ff645eb6744516897aecde6a1cb8cb5a5f89d036",
+    "reason": "The reap of the account's expired slots is unchanged; only the owner that the function writes on the new row can come from the caller's context"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "a70faa1adc8041395bea7bfaa92ddd0d1eff94e16fe2a95f3951ddb83a3047b4",
+    "reason": "Orphan release at start: same rows and state for one owner; the newer version, with a pair owner, also takes rows without an owner. An older version leaves rows of a pair owner until they expire"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "6082bfaf8818b55bfe6737296bfe846b5c51f47ddfe9fa117e63f8668752f73e",
+    "reason": "Orphan release at start: same rows and state for one owner; the newer version, with a pair owner, also takes rows without an owner. An older version leaves rows of a pair owner until they expire"
   }
 ]

@@ -2441,10 +2441,12 @@ type BillingRetentionConfig struct {
 	// the newest completed nightly reconcile). Default 48, in [24, 720], and
 	// at least settlement.startup_reconcile_window_hours + 1.
 	VerdictCloseGraceHours int `yaml:"verdict_close_grace_hours"`
-	// BatchSize is the number of requests deleted per short transaction.
+	// BatchSize is the most requests one delete transaction takes. The job
+	// takes fewer when they would hold the writer for longer than about
+	// 50 ms.
 	BatchSize int `yaml:"batch_size"`
-	// BatchPauseMS is the pause between delete batches that yields the
-	// SQLite writer to the hot path.
+	// BatchPauseMS is the pause after a delete batch that a live write had
+	// to wait for, and the longest pause after any other batch.
 	BatchPauseMS int `yaml:"batch_pause_ms"`
 	// MaxRequestsPerRun bounds the requests in one archive (the key keeps
 	// its pre-#1979 name so existing configs load). A run drains: it writes,
@@ -2457,7 +2459,8 @@ type BillingRetentionConfig struct {
 	// 5,000,000, so the run budget is normally the effective limit.
 	MaxScanRowsPerRun int `yaml:"max_scan_rows_per_run"`
 	// RunBudgetMinutes is one run's wall-clock budget, checked between
-	// archives and between delete batches. Default 30.
+	// archives and between delete batches. Default 240: deletion runs at a
+	// low duty cycle, so it needs hours, not a burst.
 	RunBudgetMinutes int `yaml:"run_budget_minutes"`
 	// IncrementalVacuumPages is the page budget per incremental_vacuum step;
 	// IncrementalVacuumMaxSteps bounds the steps per run.
@@ -2738,7 +2741,7 @@ func Default() Config {
 				BatchPauseMS:                200,
 				MaxRequestsPerRun:           20000,
 				MaxScanRowsPerRun:           5000000,
-				RunBudgetMinutes:            30,
+				RunBudgetMinutes:            240,
 				IncrementalVacuumPages:      2048,
 				IncrementalVacuumMaxSteps:   256,
 				ArchiveMinFreeBytes:         20 << 30,

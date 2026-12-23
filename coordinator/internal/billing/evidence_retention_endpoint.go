@@ -94,6 +94,9 @@ func logEvidenceRetention(h *handler, report EvidenceRetentionReport, err error)
 		Int("eligible_requests", report.EligibleRequests).
 		Int("deleted_requests", report.DeletedRequests).
 		Str("stop_reason", report.StopReason).
+		Int64("longest_write_hold_ms", report.LongestWriteHoldMS).
+		Int("contended_batches", report.ContendedBatches).
+		Int64("wal_wait_ms", report.WALWaitMS).
 		Int("archives", report.Archives).
 		Bool("backlog_drained", report.BacklogDrained).
 		Int64("backlog_candidate_credits", report.BacklogCandidateCredits).

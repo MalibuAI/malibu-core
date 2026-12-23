@@ -984,18 +984,30 @@ class _Pair:
         self.events: list[str] = []
         self.promote_faults: list[str] = []
         self.demote_faults: list[str] = []
+        self.settling = 0  # status reads until a held gateway settled its answers
+        self.resetting = 0  # status reads until a running demote-reset is done
         self.fence_fault = ""
         self.unreachable = False
+        self.new_listener = True  # the public listener of b
         self.accepted: set[str] = set()
         self.reads = 0
 
     def status(self, which: str) -> dict:
         auto = {"automatic_role": True} if self.automatic[which] else {}
         if self.role[which] == "held":
-            return {"ok": True, "role": "held", "reason": "superseded", "sources": self.sources[which], **auto}
+            self.settling = max(self.settling - 1, 0)
+            return {"ok": True, "role": "held", "reason": "superseded", "answers_pending": self.settling > 0,
+                    "sources": self.sources[which], **auto}
         if self.role[which] == "primary":
+            running = which == "a" and self.resetting > 0
+            if running:
+                self.resetting -= 1
+                if self.resetting == 0:
+                    self.role["a"], self.demoted = "standby", True
+                    self.promoted = self.paused = self.halted = False
             return {"ok": True, "role": "primary", "fenced": self.fenced[which], "drained": self.fenced[which],
-                    "draining": False, "demoting": False, "demoted": False, "journal_pending": 0,
+                    "hold": {"held": 3, "held_bytes": 70, "held_total": 9, "refused": 1, "forwards": 2, "forwarded_total": 4},
+                    "running_answers": 7, "draining": False, "demoting": running, "demoted": False, "demote_running": running, "journal_pending": 0,
                     "journal_quarantined": 0, "journal_malformed": 0, "journal_torn_tails": 0,
                     "sources": self.sources[which], **auto}
         return {"ok": True, "role": "standby", "manifest_parity": True, "serving_parity": True, "certs_parity": True,
@@ -1065,8 +1077,16 @@ class _Pair:
                 return 409, {"ok": False}
             self.accepted = {k for k in ("accept_pending_journal", "force") if body.get(k) is True}
             fault = self.demote_faults.pop(0) if self.demote_faults else ""
+            if self.role["a"] == "held" and self.settling:
+                return 409, {"error": {"code": "replication_journal_not_empty"}}
+            if fault == "crash":
+                self.role["a"], self.settling = "held", 12
+                return None
             if fault == "busy":
                 return 500, {"ok": False}
+            if fault in ("still_running", "answers"):
+                self.resetting = 12  # more reads than there are attempts
+                return None if fault == "still_running" else (202, {"ok": True, "demoted": False, "demote_running": True, "running_answers": 7})
             self.role["a"], self.demoted = "standby", True
             self.promoted = self.paused = self.halted = False
             return None if fault == "lost_after" else (200, {"ok": True, "demoted": True, "removed_files": ["x"]})
@@ -1096,7 +1116,7 @@ class SwitchModeTest(unittest.TestCase):
                     target = which
                     if which == "pub":
                         # Every connection lands on an instance with a listener.
-                        up = [w for w in "ab" if pair.role[w] == "primary"]
+                        up = [w for w in "ab" if pair.role[w] == "primary" and (w == "a" or pair.new_listener)]
                         turn[0] += 1
                         target = up[turn[0] % len(up)]
                     if self.path == "/healthz":
@@ -1149,17 +1169,28 @@ class SwitchModeTest(unittest.TestCase):
         self.assertIn("switch complete", out)
         self.assertIn("5/5 fresh connections matched promoted primary", out)
         self.assertNotIn("unfence_a", self.pair.events)
+        self.assertIn(self.HOLD, out)
+
+    HOLD = "requests held by the old primary: held=3 held_bytes=70 held_total=9 refused=1 forwards=2 forwarded_total=4"
 
     def assert_undone(self, rc: int, out: str) -> None:
         self.assertNotEqual(rc, 0, out)
         self.assertEqual(self.pair.role, {"a": "primary", "b": "standby"})
         self.assertFalse(self.pair.fenced["a"], out)
         self.assertIn("switch aborted; the primary serves again", out)
+        self.assertLess(out.index(self.HOLD), out.index("switch aborted"))
 
     def test_switch(self) -> None:
         rc, out = self.switch()
         self.assert_switched(rc, out)
         self.assertEqual(self.pair.events, ["prepare_a", "fence_a", "promote_b", "demote-reset_a"])
+
+    def test_without_a_new_public_listener_nothing_is_demoted(self) -> None:
+        self.pair.new_listener = False
+        rc, out = self.switch()
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("the public origin does not reach the new primary", out)
+        self.assertEqual(self.pair.events, ["prepare_a", "fence_a", "promote_b"])
 
     def test_dry_run_changes_nothing(self) -> None:
         rc, out = self.switch("--dry-run")
@@ -1292,8 +1323,22 @@ class SwitchModeTest(unittest.TestCase):
         self.assert_switched(rc, out)
         self.assertIn("does not serve ['seller']", out)
 
+    def test_demote_waits_for_running_answers(self) -> None:
+        self.pair.demote_faults = ["answers"]
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertEqual(self.pair.events.count("demote-reset_a"), 1)
+        self.assertIn("still runs 7 answers of its own and forwards 2", out)
+
+    def test_demote_primary_waits_for_running_answers(self) -> None:
+        self.pair.role["b"], self.pair.fenced["a"] = "primary", True
+        self.pair.demote_faults = ["answers"]
+        rc, out = self.switch(mode="demote-primary")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.pair.role["a"], "standby")
+
     def test_demote_is_tried_again(self) -> None:
-        for fault, count in (("busy", 2), ("lost_after", 1)):
+        for fault, count in (("busy", 2), ("lost_after", 1), ("still_running", 1), ("crash", 2)):
             with self.subTest(fault):
                 self.setUp()
                 self.pair.demote_faults = [fault]

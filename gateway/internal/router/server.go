@@ -45,6 +45,8 @@ type Server struct {
 	// replicationFence is the in-memory primary handoff fence (separate from
 	// buyerHold so fencing never clobbers a rollout hold).
 	replicationFence replicationFenceState
+	// switchHold holds and forwards requests during a handoff.
+	switchHold switchHoldState
 	// readiness backs GET /readyz (draining after MarkNotReady).
 	readiness readinessState
 	// dbWrite is the /healthz check of the database write connection.
@@ -833,7 +835,9 @@ func (s *Server) poolzCachePrometheus() string {
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer s.inflight.begin(r.URL.Path)()
-		w = &scrubProviderIdentityWriter{ResponseWriter: w}
+		direct := w
+		scrubbed := &scrubProviderIdentityWriter{ResponseWriter: w}
+		w = scrubbed
 		requestID := r.Header.Get("X-Request-ID")
 		requestIDClass := retry503RequestIDClassClientSupplied
 		if !isUUIDLike(requestID) {
@@ -883,10 +887,27 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			s.writeBuyerHeld(w, r)
 			return
 		}
+		var held *heldBody
 		leaveFence, fenced := s.enterReplicationFence(r)
 		if fenced {
-			s.writeReplicationFenced(w, r)
-			return
+			defer func() { releaseHeldBody(held) }()
+		}
+		for fenced {
+			answer := s.awaitSwitch(w, r)
+			held = heldBodyOf(r)
+			switch answer {
+			case switchServe:
+				scrubbed.bodyRead = held != nil && held.rest == nil
+				leaveFence, fenced = s.enterReplicationFence(r)
+			case switchForward:
+				s.forwardToPeer(direct, r)
+				return
+			case switchGone:
+				return
+			default:
+				s.writeReplicationFenced(w, r)
+				return
+			}
 		}
 		defer leaveFence()
 		ctx := context.WithValue(r.Context(), requestIDKey{}, requestID)
@@ -3708,6 +3729,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"stripe_account_frozen":                 true,
 	"topup_limit_reached":                   true,
 	"idempotency_key_reused":                true,
+	"card_payments_disabled":                true,
 	// Keyless or instant-signup key tried Unlimited checkout.
 	"unlimited_sign_in_required": true,
 	"allowance_exhausted":        true,
@@ -3746,6 +3768,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"replication_fence_prepare_failed": true,
 	"replication_demote_in_progress":   true,
 	"invalid_demote_confirmation":      true,
+	"replication_forward_failed":       true, // the outcome is unknown
 	"replication_not_fenced_drained":   true,
 	"replication_peer_not_standby":     true,
 	"replication_peer_unclear":         true,
@@ -3754,6 +3777,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"replication_superseded":           true,
 	"replication_unfence_failed":       true,
 	"replication_fence_persist_failed": true,
+	"replication_fence_freeze_failed":  true,
 	"replication_requests_in_flight":   true,
 	"replication_journal_not_empty":    true,
 	"replication_generation_mismatch":  true,
@@ -4113,6 +4137,17 @@ func isProviderIdentityHeader(key string) bool {
 type scrubProviderIdentityWriter struct {
 	http.ResponseWriter
 	wroteHeader bool
+	bodyRead    bool
+}
+
+// SetReadDeadline is found by http.ResponseController before Unwrap. Once the
+// body of a held request was read, net/http only watches the connection for a
+// client that leaves; a deadline for the body would end the request.
+func (w *scrubProviderIdentityWriter) SetReadDeadline(t time.Time) error {
+	if w.bodyRead {
+		return nil
+	}
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(t)
 }
 
 func (w *scrubProviderIdentityWriter) scrub() {

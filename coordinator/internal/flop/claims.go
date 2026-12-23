@@ -267,7 +267,7 @@ func (s *Service) UpdateProfile(ctx context.Context, req ProfileUpdateRequest, a
 }
 
 // DeleteAccountClaims removes the claims and handles of an account that is
-// being closed (SPEC-005 §2.1g). The leaderboard drops them at its next refresh.
+// being closed (SPEC-005 §2.1h). The leaderboard drops them at its next refresh.
 func (s *Service) DeleteAccountClaims(ctx context.Context, accountID string) error {
 	if s.cfg.StoreUnavailable {
 		return errors.New("flop: campaign store unavailable")

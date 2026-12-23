@@ -9,9 +9,9 @@ import (
 )
 
 // SPEC-022 R-15.6 with the #1925 earnings rollup: archiving a provider's
-// evidence rows marks the affected rollup hours dirty, the refresher
-// recomputes them, and the provider's earnings and E1 verified-receipt count
-// are exactly what they were before the rows left.
+// evidence rows leaves its cached rollup hours current, because the tombstone
+// goes in first, and the provider's earnings and E1 verified-receipt count are
+// exactly what they were before the rows left, cached or recomputed.
 func TestEvidenceRetentionKeepsProviderEarningsAndVerifiedReceiptCountExact(t *testing.T) {
 	ctx := context.Background()
 	x := billing.NewRetentionEarningsFixtureForTest(t)
@@ -49,13 +49,16 @@ func TestEvidenceRetentionKeepsProviderEarningsAndVerifiedReceiptCountExact(t *t
 			t.Fatalf("request %s still hot", id)
 		}
 	}
-	if x.DirtyEarningsBuckets(t, provider) == 0 {
-		t.Fatal("archiving evidence rows marked no earnings rollup hour dirty")
+	if n := x.DirtyEarningsBuckets(t, provider); n != 0 {
+		t.Fatalf("archiving evidence rows marked %d earnings rollup hours for recompute", n)
 	}
-	// Served before the refresher runs (dirty hours read live) and after it
-	// recomputes them from the tombstoned view.
+	// Served from the hours cached before archival, and again after a forced
+	// recompute from the tombstoned view.
 	if got := x.Earnings(t, provider); got != earningsBefore {
-		t.Fatalf("earnings with dirty hours changed:\nbefore:\n%s\nafter:\n%s", earningsBefore, got)
+		t.Fatalf("earnings after archival changed:\nbefore:\n%s\nafter:\n%s", earningsBefore, got)
+	}
+	if _, err := x.DB().Exec(`UPDATE provider_earnings_rollup_buckets SET gen = gen + 1`); err != nil {
+		t.Fatal(err)
 	}
 	x.DrainEarningsRollup(t)
 	if got := x.Earnings(t, provider); got != earningsBefore {

@@ -281,6 +281,7 @@ type AutoRechargeSettings struct {
 	CardLast4               string
 	DisputeFrozen           bool
 	AccountFrozen           bool
+	CardsBlocked            bool
 	ClawbackOwedCredits     int64
 }
 
@@ -1182,6 +1183,9 @@ SELECT default_payment_method_id, card_brand, card_last4, dispute_frozen, clawba
 	if out.AccountFrozen, err = accountFrozenQ(ctx, q, accountID); err != nil {
 		return AutoRechargeSettings{}, err
 	}
+	if out.CardsBlocked, err = accountCardsBlockedQ(ctx, q, accountID); err != nil {
+		return AutoRechargeSettings{}, err
+	}
 	out.DisputeFrozen = frozen != 0
 	// A held-back recharge is checked again when its delay ends, and reports
 	// again if the reason is still there. Until then the status is gone.
@@ -1238,6 +1242,9 @@ func (s *Store) PatchAutoRechargeSettings(ctx context.Context, accountID string,
 		if next.Enabled {
 			if cur.DisputeFrozen || cur.AccountFrozen || cur.ClawbackOwedCredits > 0 {
 				return ErrStripeAccountFrozen
+			}
+			if cur.CardsBlocked {
+				return ErrStripeCardsDisabled
 			}
 			if !cur.HasPaymentMethod {
 				return ErrStripeNoPaymentMethod
@@ -1326,6 +1333,7 @@ SELECT ar.account_id, c.stripe_customer_id, c.default_payment_method_id,
    AND c.dispute_frozen = 0
    AND NOT EXISTS (SELECT 1 FROM account_freezes f WHERE f.account_id = ar.account_id AND f.released_at_utc = '')
    AND NOT EXISTS (SELECT 1 FROM account_closures x WHERE x.account_id = ar.account_id)
+   AND NOT EXISTS (SELECT 1 FROM account_card_blocks b WHERE b.account_id = ar.account_id AND b.released_at_utc = '')
    AND c.clawback_owed_credits = 0
    AND c.default_payment_method_id <> ''
    AND (ar.cooldown_until_utc = '' OR ar.cooldown_until_utc <= ?)
@@ -1496,8 +1504,9 @@ SELECT status, payment_method_id, amount_credits, first_sent_unix, no_repeat, cr
 }
 
 // MarkAutoRechargeSent records that the charge of a claimed attempt is about to
-// be sent. false means it must not be: auto-recharge is off or has another card,
-// the lease ended, or the time to repeat the attempt is over.
+// be sent. false means it must not be: auto-recharge is off, has another card,
+// or is blocked/frozen/disputed/owes a clawback; the lease ended; or the time
+// to repeat the attempt is over.
 func (s *Store) MarkAutoRechargeSent(ctx context.Context, accountID, attemptID string, now time.Time) (bool, error) {
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(ctx, `
@@ -1508,6 +1517,9 @@ UPDATE card_topup_reservations
    AND EXISTS (SELECT 1 FROM prepaid_stripe_auto_recharge ar
                  JOIN prepaid_stripe_customers c ON c.account_id = ar.account_id
                 WHERE ar.account_id = ?4 AND ar.enabled = 1 AND ar.circuit_open = 0
+                  AND c.dispute_frozen = 0 AND c.clawback_owed_credits = 0
+                  AND NOT EXISTS (SELECT 1 FROM account_freezes f WHERE f.account_id = ar.account_id AND f.released_at_utc = '')
+                  AND NOT EXISTS (SELECT 1 FROM account_card_blocks b WHERE b.account_id = ar.account_id AND b.released_at_utc = '')
                   AND ar.inflight_attempt_id = ?3 AND ar.inflight_until_utc > ?2 AND c.default_payment_method_id = card_topup_reservations.payment_method_id)`,
 		now.Unix(), stamp, attemptID, accountID, now.Add(-stripeAutoRechargeRepeatFor).Unix())
 	if err != nil {

@@ -577,13 +577,7 @@ func (s *Server) recordSellerOutcome(sr *sellerRouting, offerID string, ok bool,
 func (s *Server) writeSellerOutcome(sr *sellerRouting, offerID string, ok bool, status int, reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), sellerBookOpTimeout)
 	defer cancel()
-	var err error
-	if ok {
-		err = sr.book.RecordSuccess(ctx, offerID)
-	} else {
-		_, err = sr.book.RecordFailure(ctx, offerID, status, reason)
-	}
-	if err != nil {
+	if err := s.recordSellerHealth(ctx, sr, offerID, ok, status, reason); err != nil {
 		slog.Warn("seller offer health update failed", "offer_id", offerID, "ok", ok, "status", status, "error", err)
 	}
 }
@@ -656,7 +650,7 @@ func (s *Server) recordSellerSpend(sr *sellerRouting, sv *sellerServed, grossCre
 func (s *Server) writeSellerSpend(sr *sellerRouting, sv *sellerServed, grossCredits int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), sellerBookOpTimeout)
 	defer cancel()
-	if err := sr.book.RecordSpend(ctx, sv.lease.Offer.ID, grossCredits); err != nil {
+	if err := s.recordOfferSpend(ctx, sr, sv.lease.Offer, grossCredits); err != nil {
 		slog.Warn("seller offer spend update failed", "offer_id", sv.lease.Offer.ID, "error", err)
 	}
 }

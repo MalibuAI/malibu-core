@@ -25,7 +25,7 @@ type ClosureStep struct {
 }
 
 // AccountClosureStore is optionally implemented by billing.Store to close
-// accounts for good (SPEC-005 §2.1g).
+// accounts for good (SPEC-005 §2.1h).
 type AccountClosureStore interface {
 	PreviewAccountClosure(ctx context.Context, accountID string, now time.Time) (billing.AccountClosurePreview, error)
 	CloseAccount(ctx context.Context, accountID string, now time.Time) (billing.AccountClosure, error)

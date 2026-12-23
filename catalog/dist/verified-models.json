@@ -462,7 +462,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -470,9 +470,11 @@
         "custom_tools": false,
         "reasoning": true,
         "supported_reasoning_efforts": [
+          "none",
           "low",
           "medium",
-          "high"
+          "high",
+          "max"
         ],
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
@@ -494,7 +496,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": true,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -505,7 +507,8 @@
           "none",
           "low",
           "medium",
-          "high"
+          "high",
+          "max"
         ],
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
@@ -1521,7 +1524,7 @@
         "qwen3.8-27b"
       ],
       "status": "active",
-      "trust_tier": "routed",
+      "trust_tier": "tee",
       "uncensored": false,
       "context_window": 1024000,
       "max_output_tokens": 235929,
@@ -1544,8 +1547,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "verified_at": "2026-12-23T10:49:49Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51305931751"
       }
     },
     {

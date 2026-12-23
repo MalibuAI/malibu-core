@@ -105,7 +105,7 @@
 #   conversion's drain gate reads, exactly like a nightly lap.
 #   Env: PEARL_COORDINATOR_ADMIN_URL (default http://127.0.0.1:8444),
 #   PEARL_COORDINATOR_CONFIG, PEARL_COORDINATOR_OVERLAY, PEARL_COORDINATOR_UNIT,
-#   PEARL_PROC_ROOT, RETENTION_RUN_WAIT_MAX_S (default 15300: the 240-minute
+#   PEARL_PROC_ROOT, RETENTION_RUN_WAIT_MAX_S (default 16200: the 240-minute
 #   run budget ceiling plus slack), RETENTION_RUN_POLL_S (default 30).
 #
 # One-time task (PEARL_RUNTIME_TASK=compute-integrity-enable): give SPEC-036
@@ -766,7 +766,7 @@ plain_args() {
 
 retention_run_layout() {
   RR_UNIT="${PEARL_COORDINATOR_UNIT:-macprovider-coordinator}"
-  RR_WAIT="${RETENTION_RUN_WAIT_MAX_S:-15300}"
+  RR_WAIT="${RETENTION_RUN_WAIT_MAX_S:-16200}"
   RR_POLL="${RETENTION_RUN_POLL_S:-30}"
   RR_NIGHTLY="${PEARL_RETENTION_NIGHTLY_UTC:-03:00}"
   plain_args "$PEARL_COORDINATOR_CONFIG" "$PEARL_COORDINATOR_OVERLAY" "$RR_UNIT" "$PEARL_PROC_ROOT"

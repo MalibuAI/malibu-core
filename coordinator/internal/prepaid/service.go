@@ -545,6 +545,7 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			depositAddr = s.cfg.PayTo
 		}
 	}
+	cardOpen, cardsDisabled := s.cardTopUpState(r.Context(), accountID)
 	body := map[string]any{
 		"account_id":           accountID,
 		"currency":             "USDC",
@@ -560,7 +561,7 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 		"spend_order":          []string{"credit", "allowance", "usdc"},
 		"payments_open":        s.open(),
 		"direct_deposits_open": s.directOpen() || s.baseHDOpen(),
-		"deposit_rails":        s.enabledDepositRails(),
+		"deposit_rails":        s.enabledDepositRails(cardOpen),
 		"chain":                "base",
 		"chain_id":             payout.PayoutChainID,
 		"usdc_contract":        payout.USDCContractAddressBase,
@@ -598,7 +599,7 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			"min_deposit_units": fmt.Sprintf("%d", s.tronMinDepositCredits),
 		}
 	}
-	if s.stripeOpen() {
+	if cardOpen {
 		body["stripe_card"] = map[string]any{
 			"enabled":                 true,
 			"currency":                "USD",
@@ -615,6 +616,9 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 	// tier for good on a dispute, and a freeze can be released.
 	if b.AccountFrozen {
 		body["account_frozen"] = true
+	}
+	if cardsDisabled {
+		body["card_payments_disabled"] = true
 	}
 	if b.StripeClawbackOwed > 0 {
 		body["stripe_clawback_owed_usd"] = formatUSDC(b.StripeClawbackOwed)
@@ -644,7 +648,24 @@ func (s *Service) tronOpen() bool {
 	return s.tronHD != nil && s.tronContractHex20 != "" && len(s.tronRPCs) >= 2
 }
 
-func (s *Service) enabledDepositRails() []string {
+// cardTopUpState reports whether the account is offered card top-ups, and
+// whether an operator card block is the reason it is not (SPEC-005 §2.1g).
+// Without a readable block state the card rail is left out; the balance itself
+// must stay readable.
+func (s *Service) cardTopUpState(ctx context.Context, accountID string) (open, disabled bool) {
+	ss, ok := s.store.(StripeStore)
+	if !ok || !s.stripeOpen() {
+		return false, false
+	}
+	disabled, err := ss.AccountCardsBlocked(ctx, accountID)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("account card block lookup failed")
+		return false, false
+	}
+	return !disabled, disabled
+}
+
+func (s *Service) enabledDepositRails(cardOpen bool) []string {
 	rails := make([]string, 0, 3)
 	if s.directOpen() || s.open() || s.baseHDOpen() {
 		rails = append(rails, billing.BaseUSDCDepositRail)
@@ -652,7 +673,7 @@ func (s *Service) enabledDepositRails() []string {
 	if s.tronOpen() {
 		rails = append(rails, billing.TronDepositRail)
 	}
-	if s.stripeOpen() {
+	if cardOpen {
 		rails = append(rails, billing.StripeDepositRail)
 	}
 	return rails

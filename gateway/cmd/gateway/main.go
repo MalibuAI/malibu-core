@@ -24,6 +24,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
@@ -218,6 +219,9 @@ func main() {
 			slog.Error("invalid replication options", "error", err)
 			os.Exit(1)
 		}
+		start.finishAnswers = func(ctx context.Context, local replica.Identity) error {
+			return finishHeldAnswers(ctx, cfg, repl, opts.Instance, replDBs[mainDatabase], local)
+		}
 		outcome, err := start.run(ctx)
 		if err != nil {
 			slog.Error("replication: cannot decide whether to serve", "error", err)
@@ -262,6 +266,7 @@ func main() {
 		peerServerClosed   bool
 		sourcesClosed      bool
 		activePeerServer   *peerServer
+		peerGrace          = peerCloseGrace
 		activeSellerStop   func()
 		activeRouter       *router.Server
 	)
@@ -331,6 +336,32 @@ func main() {
 		slog.Error("set gateway instance failed", "error", err)
 		exitCode = 1
 		return
+	}
+
+	// With an automatic role the router sees the store through a handoff, so
+	// that running answers can end on the new primary's databases.
+	var (
+		answers        *handoff.Handoff
+		pairOwner      string
+		pairDatabase   string
+		routerStore    router.Store = store
+		routerReadView              = func(rs *sqlite.Store) router.ReadStore { return rs }
+	)
+	if repl.Auto && !*checkOnly {
+		pairOwner, err = ensurePairOwner(replDBs[mainDatabase])
+		if err == nil {
+			err = store.SetPairOwner(pairOwner)
+		}
+		if err == nil {
+			answers, pairDatabase, err = newAnswerHandoff(repl, store, pairOwner, replSources[mainDatabase].Identity(), handoff.Wait, handoff.SettleWait)
+		}
+		if err != nil {
+			slog.Error("replication primary: the handoff of running answers cannot be set up", "error", err)
+			exitCode = 1
+			return
+		}
+		routerStore = answers.Store(store)
+		routerReadView = func(rs *sqlite.Store) router.ReadStore { return answers.Store(rs) }
 	}
 
 	// #763: open the durable settlement journal next to the database it
@@ -410,10 +441,10 @@ func main() {
 			lifecycleMu.Unlock()
 			return nil
 		}
-		ps := activePeerServer
+		ps, grace := activePeerServer, peerGrace
 		lifecycleMu.Unlock()
 		if ps != nil {
-			if err := ps.Close(); err != nil {
+			if err := ps.closeWithin(grace); err != nil {
 				return err
 			}
 		}
@@ -512,7 +543,8 @@ func main() {
 				exitCode = 1
 				return
 			}
-			autoFenceHooks(&fenceHooks, peer, replDBs[mainDatabase], replSources[mainDatabase].Identity)
+			fenceHooks.Answers = answers
+			autoFenceHooks(&fenceHooks, peer, replDBs[mainDatabase], pairOwner, replSources[mainDatabase].Identity)
 		}
 		routerOpts = append(routerOpts,
 			router.WithReplicationMetrics(func() string {
@@ -521,7 +553,7 @@ func main() {
 			router.WithReplicationFence(fenceHooks),
 		)
 	}
-	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, routerOpts...)
+	gatewayRouter := newGatewayRouter(cfg, routerStore, routerReadView(readStore), oauth, coordinatorClient, settlementJournal, routerOpts...)
 	lifecycleMu.Lock()
 	activeRouter = gatewayRouter
 	lifecycleMu.Unlock()
@@ -616,6 +648,11 @@ func main() {
 	// #2268: after journal recovery and before the listener, so this process
 	// has admitted nothing and journaled settlements land first.
 	releaseOrphanedReservations(bgCtx, store, bootedAt)
+	if answers != nil {
+		if err := releaseGonePeer(bgCtx, store, replDBs[mainDatabase]); err != nil {
+			slog.Warn("replication: the reservations of the former primary could not be released; they end at expiry", "error", err)
+		}
+	}
 	// Blue/green: adopt the leftovers of any provably dead peer instance
 	// before listening, then keep checking (a peer that drains after this
 	// process starts is adopted once it exits).
@@ -680,10 +717,11 @@ func main() {
 	if cfg.RuntimePolicy.Enabled {
 		go gatewayRouter.RunRuntimePolicyPoller(bgCtx)
 	}
+	buyerHandler := withWriteStallDeadline(gatewayRouter.Handler(), writeStall)
+	var serving atomic.Bool // set once buyers are served
 	if repl.Role == rolePrimary {
 		statusFn := func() replica.PeerStatus {
-			unsealed, quarantined, malformed, tornTails, err := gatewayRouter.JournalStatus()
-			pending := unsealed + quarantined + malformed + tornTails
+			pending, err := gatewayRouter.HandoffJournalPending()
 			if err != nil {
 				pending = -1
 			}
@@ -694,12 +732,19 @@ func main() {
 			return replica.PeerStatus{
 				Role:           replica.PeerRolePrimary,
 				Fenced:         gatewayRouter.ReplicationFenceDrained(),
-				InFlight:       gatewayRouter.InFlightBuyerRequests() + gatewayRouter.BackgroundWritersInFlight(),
+				InFlight:       gatewayRouter.HandoffInFlight(),
 				JournalPending: pending,
 				Generations:    gens,
+				Answers:        answersContract(repl),
+				Serving:        repl.Auto && serving.Load() && !gatewayRouter.NotReady() && !gatewayRouter.ReplicationFenced(),
 			}
 		}
-		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, sortedMapKeys(replDBs)...)
+		var forward, peerAnswers http.Handler
+		if repl.Auto {
+			forward = gatewayRouter.PeerForwardHandler(buyerHandler, serving.Load)
+			peerAnswers = peerAnswersHandler(gatewayRouter, store, pairOwner, pairDatabase, serving.Load)
+		}
+		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, forward, peerAnswers, sortedMapKeys(replDBs)...)
 		if err != nil {
 			slog.Error("replication primary: start peer listener failed", "error", err)
 			exitCode = 1
@@ -722,7 +767,8 @@ func main() {
 			return
 		}
 	}
-	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
+	serving.Store(true)
+	httpServer := newHTTPServer(opts.listenAddress(cfg), buyerHandler)
 	var listenFailed atomic.Bool
 	go func() {
 		slog.Info("gateway listening", "address", opts.listenAddress(cfg), "instance", instance.Label(opts.Instance))
@@ -743,6 +789,7 @@ func main() {
 	// a health gate in front moves traffic away; a second SIGTERM/SIGINT
 	// ends the process at once (default handling is restored above).
 	gatewayRouter.MarkNotReady()
+	gatewayRouter.EndSwitchHold()
 	if !listenFailed.Load() && !gatewayRouter.ReplicationDemotingOrDemoted() {
 		// Nothing to keep serving when the listener never came up or demote-reset
 		// already closed stores and wiped primary databases.
@@ -755,7 +802,17 @@ func main() {
 	gatewayRouter.BeginRoutedSlotDrain()
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), opts.ShutdownDrain)
 	drainHTTPServer(httpServer, opts.ShutdownDrain)
+	if repl.Role == rolePrimary {
+		// Forwarded requests came over the peer listener, which closes after
+		// this, as do the journal and the stores. Same budget.
+		gatewayRouter.DrainBuyerRequests(drainCtx)
+		lifecycleMu.Lock()
+		peerGrace = peerGraceLeft(drainCtx)
+		lifecycleMu.Unlock()
+	}
+	drainCancel()
 	postDrainCtx, postDrainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
 	var postDrainWG sync.WaitGroup
 	postDrainWG.Add(3)

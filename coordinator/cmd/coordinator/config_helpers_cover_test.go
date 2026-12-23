@@ -61,6 +61,10 @@ func TestAuditLogRotationOptions(t *testing.T) {
 		opts.MinFreeBytes != 1<<20 || opts.IncrementalVacuumPages != 9 {
 		t.Fatalf("retention mapping wrong: %+v", opts)
 	}
+	cfg.Billing.Retention.RunBudgetMinutes = 240
+	if got := auditLogRotationOptions(cfg).RunBudget; got != auditRotationMaxRunBudget {
+		t.Fatalf("audit rotation budget=%s want at most %s", got, auditRotationMaxRunBudget)
+	}
 
 	dir := t.TempDir()
 	cfg.Storage.AuditLogArchiveDir = ""

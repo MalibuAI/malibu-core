@@ -72,6 +72,11 @@ func RunWALCheckpoint(ctx context.Context, db *sql.DB, component string, observe
 	return err
 }
 
+// WALTruncateBytes is the WAL file size above which the money database's
+// checkpointer truncates it. Bulk background deletions stop writing above it,
+// so the checkpointer can catch up.
+const WALTruncateBytes = 128 << 20
+
 // WALFileSize returns the size of dbPath's sidecar WAL file, or 0 if the
 // file is missing or unreadable.
 func WALFileSize(dbPath string) int64 {

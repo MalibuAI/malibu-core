@@ -24,8 +24,10 @@ package billing
 //   - A bucket is cached for the (generation, epoch) it was computed from.
 //     The recompute reads both and the view in one read snapshot and commits
 //     only if neither moved. Buckets are never deleted (settled-evidence
-//     retention deletes input rows, which bumps generations like any other
-//     write), so a generation only grows within an epoch, and a reset only grows the epoch: no ABA.
+//     retention deletes input rows, which bumps generations unless the
+//     credit's tombstone already makes the view independent of them), so a
+//     generation only grows within an epoch, and a reset only grows the
+//     epoch: no ABA.
 //   - The only input that changes without a write is time: a force credit
 //     becomes payable when force_credit_matures_at_utc passes, and a deferred
 //     credit when its SPEC-005 §7.9 period does. Each bucket
@@ -36,7 +38,8 @@ package billing
 //     So every served figure equals the view at one instant.
 //   - The schema (view SQL + trigger DDL) is fingerprinted; any change, or a
 //     trigger lost to a table rebuild, bumps the epoch, which invalidates
-//     every cached bucket at once without a bulk delete.
+//     every cached bucket at once without a bulk delete. The exceptions are in
+//     adoptPriorRollupTx.
 //
 // Hour buckets are keyed by earningsHourKeySQL so that, for any timestamp text
 // whose first 13 characters are a valid UTC hour, bucket H holds exactly the
@@ -67,7 +70,7 @@ import (
 
 // providerEarningsRollupVersion is part of the schema fingerprint: bump it
 // whenever the meaning of a cached bucket changes without a DDL change.
-const providerEarningsRollupVersion = 4
+const providerEarningsRollupVersion = 5
 
 const (
 	// DefaultProviderEarningsRollupLimit bounds the buckets one refresh pass
@@ -164,10 +167,44 @@ func earningsCreditLink(table, r string) string {
 	return "c.request_id = " + r + ".request_id AND c.attempt_n = " + r + ".attempt_n AND c.provider_id = " + r + ".provider_id"
 }
 
+// earningsArchivedCreditChangesSQL is true when archiving credit c can change
+// the payable view: c is neither payable by its policy mode nor by its own
+// evidence, so its tombstone is what makes it payable. Retention inserts the
+// tombstone while the evidence is still there, so this is false for every
+// credit it archives.
+func earningsArchivedCreditChangesSQL() string {
+	return `COALESCE(c.settlement_policy_mode, 'legacy') NOT IN ('legacy', 'observe')
+       AND NOT (
+           ` + strings.TrimSpace(enforcedEvidencePayableSQL("c")) + `
+       )`
+}
+
+// earningsEvidenceAffectsSQL is true when a write to an evidence row of
+// credit c can change the payable view. An archived credit (SPEC-022 R-15.6)
+// is payable whatever its evidence rows say, except that a compute-integrity
+// hold still reads the served model from its route snapshots (R-16.2a).
+func earningsEvidenceAffectsSQL(table string) string {
+	archived := `NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = c.id)`
+	if table != "settlement_route_snapshots" {
+		return archived
+	}
+	return `(` + archived + ` OR EXISTS (
+       SELECT 1 FROM compute_integrity_earnings_holds cieh
+        WHERE cieh.status = 'held' AND ` + computeIntegrityHoldCreditMatchSQL("cieh") + `))`
+}
+
 // providerEarningsRollupTriggers is the complete trigger set. Every write to a
-// view input marks the buckets of the credits it can affect: the written
-// row's OLD and NEW, and any row a REPLACE conflict deletes.
+// view input marks the buckets of the credits whose view row it can change:
+// the written row's OLD and NEW, and any row a REPLACE conflict deletes.
 func providerEarningsRollupTriggers() []earningsRollupTrigger {
+	return providerEarningsRollupTriggerSet(true)
+}
+
+// providerEarningsRollupTriggerSet builds the trigger set. With skipArchived
+// false it is the set of the releases before v5, which also marked writes
+// that archival makes irrelevant: everything the current set marks, and more.
+// Buckets cached under it are therefore still exact.
+func providerEarningsRollupTriggerSet(skipArchived bool) []earningsRollupTrigger {
 	changed := make([]string, 0, len(earningsRollupLRCColumns))
 	for _, col := range earningsRollupLRCColumns {
 		changed = append(changed, "OLD."+col+" IS NOT NEW."+col)
@@ -204,17 +241,22 @@ BEGIN
     ` + earningsMarkSQL("ledger_request_credits c", lrcConflict) + `
 END`},
 	}
-	// SPEC-022 R-15.6 retention tombstones keep an archived credit payable
-	// after its evidence rows leave; the table is append-only (its own
-	// triggers abort UPDATE and DELETE), so an insert is its only write.
 	// SPEC-022 R-16.6: a hold write changes the payable view for every
 	// credit in its window.
 	out = append(out, computeIntegrityHoldRollupTriggers()...)
 	// SPEC-005 §7.9: maturity markers and periods.
 	out = append(out, settlementMaturityRollupTriggers()...)
+	// SPEC-022 R-15.6 retention tombstones keep an archived credit payable
+	// after its evidence rows leave. Their own triggers abort every UPDATE,
+	// and every DELETE while the credit exists, so an insert is the only
+	// write to them that can matter.
+	tombstoned := "c.id = NEW.request_credit_id"
+	if skipArchived {
+		tombstoned += "\n       AND " + earningsArchivedCreditChangesSQL()
+	}
 	out = append(out, earningsRollupTrigger{"trg_per_seac_insert", `CREATE TRIGGER trg_per_seac_insert AFTER INSERT ON settlement_evidence_archived_credits
 BEGIN
-    ` + earningsMarkSQL("ledger_request_credits c", "c.id = NEW.request_credit_id") + `
+    ` + earningsMarkSQL("ledger_request_credits c", tombstoned) + `
 END`})
 	for _, t := range []struct{ short, table string }{
 		{"lqr", "ledger_quarantine_resolutions"},
@@ -222,10 +264,14 @@ END`})
 		{"srv", "settlement_receipt_verdicts"},
 		{"sao", "settlement_attempt_outputs"},
 	} {
-		mark := func(r string) string {
-			return earningsMarkSQL("ledger_request_credits c", earningsCreditLink(t.table, r))
+		affects := ""
+		if skipArchived && t.table != "ledger_quarantine_resolutions" {
+			affects = "\n       AND " + earningsEvidenceAffectsSQL(t.table)
 		}
-		replaced := earningsMarkSQL(t.table+" o JOIN ledger_request_credits c ON "+earningsCreditLink(t.table, "o"), "o.id = NEW.id")
+		mark := func(r string) string {
+			return earningsMarkSQL("ledger_request_credits c", earningsCreditLink(t.table, r)+affects)
+		}
+		replaced := earningsMarkSQL(t.table+" o JOIN ledger_request_credits c ON "+earningsCreditLink(t.table, "o"), "o.id = NEW.id"+affects)
 		out = append(out,
 			earningsRollupTrigger{"trg_per_" + t.short + "_insert", `CREATE TRIGGER trg_per_` + t.short + `_insert AFTER INSERT ON ` + t.table + `
 BEGIN
@@ -272,21 +318,54 @@ func earningsRollupDigest(version int, viewSQL string, triggers []earningsRollup
 
 // preMaturityRollup is the cache definition before SPEC-005 §7.9: version 2,
 // the payable view without the maturity rule, which is the text of today's
-// qualified view under the other name, and the triggers without the maturity
-// ones. Both are derived from the current text, so any other change to the view
-// or to a trigger ends the match. A version bump for another reason must drop it.
+// qualified view under the other name, and the triggers before version 5 without
+// the maturity ones. Both are derived from the current text, so any other change
+// to the view or to a trigger ends the match. A version bump that changes what a
+// cached figure means must drop it.
 func preMaturityRollup(qualifiedViewSQL string) (viewSQL string, triggers []earningsRollupTrigger, fingerprint string) {
 	viewSQL = strings.Replace(qualifiedViewSQL, qualifiedCreditsView, payableCreditsView, 1)
 	maturity := map[string]bool{}
 	for _, t := range settlementMaturityRollupTriggers() {
 		maturity[t.name] = true
 	}
-	for _, t := range providerEarningsRollupTriggers() {
+	for _, t := range providerEarningsRollupTriggerSet(false) {
 		if !maturity[t.name] {
 			triggers = append(triggers, t)
 		}
 	}
 	return viewSQL, triggers, earningsRollupDigest(2, viewSQL, triggers)
+}
+
+// adoptPriorRollupTx keeps the cached buckets when the stored definition is an
+// earlier one under which they are still exact, and records fingerprint. It
+// reports false, and changes nothing, when the buckets have to be computed again.
+func adoptPriorRollupTx(ctx context.Context, conn *sql.Conn, viewSQL, fingerprint string) (bool, error) {
+	matches := func(stored string, triggers []earningsRollupTrigger) (same bool, err error) {
+		args := []any{stored}
+		for _, t := range triggers {
+			args = append(args, t.name)
+		}
+		err = conn.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM provider_earnings_rollup_state WHERE id = 1 AND fingerprint = ?)
+   AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (`+sqlPlaceholders(len(triggers))+`)) = ?`,
+			append(args, len(triggers))...).Scan(&same)
+		return same, err
+	}
+	// Another process finished this upgrade first.
+	if same, err := matches(fingerprint, providerEarningsRollupTriggers()); err != nil || same {
+		return same, err
+	}
+	// Version 4 had the same view, and triggers that marked a superset.
+	markAll := providerEarningsRollupTriggerSet(false)
+	same, err := matches(earningsRollupDigest(4, viewSQL, markAll), markAll)
+	if err != nil {
+		return false, err
+	}
+	if !same {
+		return adoptPreMaturityRollupTx(ctx, conn, fingerprint)
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE provider_earnings_rollup_state SET fingerprint = ? WHERE id = 1`, fingerprint)
+	return err == nil, err
 }
 
 // adoptPreMaturityRollupTx keeps the cached buckets when the stored definition
@@ -330,7 +409,7 @@ UPDATE provider_earnings_rollup_buckets SET ageing_credits = 0, held_credits = 0
 // epoch in one transaction whose size does not depend on the data: cached
 // rows of an older epoch are simply never trusted again and are rebuilt by
 // the refresher in bounded batches, and the backfill runs later in batches.
-// The one definition change that keeps the cache is adoptPreMaturityRollupTx.
+// The definition changes that keep the cache are in adoptPriorRollupTx.
 func (s *Store) ensureProviderEarningsRollup(ctx context.Context) error {
 	return retrySQLiteBusy(ctx, "provider earnings rollup migration", providerEarningsRollupMigrationBudget, time.Sleep, func() error {
 		return s.ensureProviderEarningsRollupOnce(ctx)
@@ -437,7 +516,7 @@ CREATE INDEX IF NOT EXISTS idx_perb_stale ON provider_earnings_rollup_buckets(st
 	var high int64
 	adopted := false
 	err = sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
-		if adopted, err = adoptPreMaturityRollupTx(ctx, conn, fingerprint); err != nil {
+		if adopted, err = adoptPriorRollupTx(ctx, conn, viewSQL, fingerprint); err != nil {
 			return err
 		}
 		// Drop every rollup trigger, including ones an older build named

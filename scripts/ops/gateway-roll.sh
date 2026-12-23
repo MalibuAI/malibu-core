@@ -965,6 +965,53 @@ PY
   fi
 }
 
+# A demote-reset waits for answers that still run on the old primary: up to
+# 62 minutes, and then up to 15 for what they left to settle.
+demote_wait_limit=4800
+
+# wait_demote_reset URL waits while a demote-reset runs there. demote_state is
+# the state afterwards; the gateway restarts right after a reset.
+wait_demote_reset() {
+  local target_url="$1"
+  local seen=false reported=-60
+  local until=$((SECONDS + 150))
+  local limit=$((SECONDS + demote_wait_limit))
+  while :; do
+    demote_state="$(switch_status primary "$target_url")"
+    if [[ "$demote_state" == "resetting" ]]; then
+      seen=true
+      until=$((SECONDS + 150))
+      if (( SECONDS - reported >= 30 )); then
+        reported="$SECONDS"
+        python3 -B - "$tmp_root/switch-status-primary.json" <<'PY' || true
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+hold = d.get("hold") if isinstance(d.get("hold"), dict) else {}
+print(f"[gateway-roll] the old primary still runs {int(d.get('running_answers') or 0)} answers of its own and forwards {int(hold.get('forwards') or 0)}")
+PY
+      fi
+    elif [[ "$demote_state" == "settling" ]]; then # it crashed; seconds, normally
+      seen=true
+    elif [[ "$demote_state" != "none" || "$seen" == "false" ]]; then
+      break
+    fi
+    (( SECONDS < until && SECONDS < limit )) || break
+    sleep 1
+  done
+}
+
+wait_demote_done() {
+  local demote_state=none
+  wait_demote_reset "$1"
+  if [[ "$demote_state" == "none" ]]; then # one unanswered read, or a restart
+    sleep 5
+    wait_demote_reset "$1"
+  fi
+  [[ "$demote_state" == "standby" ]] || die "the demote-reset did not finish: $1 reports '$demote_state' (see 'Switch roles' in deploy/tee/README.md)"
+  printf '[gateway-roll] former primary demote-reset OK; it follows\n'
+}
+
 do_demote_primary() {
   local target_url="$1"
   local expected_gens_file="$2"
@@ -987,7 +1034,12 @@ PY
   local body
   body="$(cat "$body_file")"
   local code
-  code="$(curl_with_auth replication primary POST "$target_url/admin/replication/demote-reset" "$body" "$resp_file" 60)" || die "could not send the request"
+  code="$(curl_with_auth replication primary POST "$target_url/admin/replication/demote-reset" "$body" "$resp_file" 150)" || die "could not send the request"
+  if [[ "$code" == "202" ]]; then
+    printf '[gateway-roll] the old primary finishes its running answers before it resets; the new primary already serves\n'
+    wait_demote_done "$target_url"
+    return 0
+  fi
   if [[ "$code" != "200" ]]; then
     die "POST $target_url/admin/replication/demote-reset returned HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)"
   fi
@@ -1299,8 +1351,11 @@ PY
 #   promoting  a promotion is running
 #   partial    a promotion stopped half way; it can only be finished
 #   promoted   promoted, about to start as the primary
-#   primary, fenced, demoting
+#   primary, fenced
+#   resetting     a demote-reset runs, or is done and the restart is due
+#   demoting      a demote-reset failed; it can be sent again
 #   held       refuses to serve until an operator decides
+#   settling   held, and still brings what its answers left to the peer
 #   none       no usable answer
 # The answer is kept in $tmp_root/switch-status-TARGET.json.
 switch_status() {
@@ -1335,11 +1390,13 @@ if isinstance(d, dict) and d.get("ok") is True:
             word = "standby"
     elif role == "primary":
         if d.get("demoting") is not False or d.get("demoted") is not False:
-            word = "demoting"
+            # A gateway without demote_running does not say which it is.
+            running = d.get("demote_running", True) is not False or d.get("demoted") is not False
+            word = "resetting" if running else "demoting"
         else:
             word = "fenced" if d.get("fenced") is not False else "primary"
     elif role == "held":
-        word = "held"
+        word = "settling" if d.get("answers_pending") is True else "held"
 sys.stdout.write(word)
 PY
 }
@@ -1469,8 +1526,8 @@ switch_wait_primary() {
 
 # switch_wait_public NEW_GENS waits until the public origin reaches the new
 # primary, so that its listener is open before the old one closes. While both
-# are open a connection may land on either. It gives up after 30 s: the old
-# gateway cannot serve any more, so its listener helps nobody.
+# are open a connection may land on either. It fails after 30 s, before the old
+# gateway is demoted: until then that one still forwards what it gets.
 switch_wait_public() {
   local deadline=$((SECONDS + 30))
   local resp_file="$tmp_root/switch-public.json"
@@ -1491,24 +1548,39 @@ PY
     fi
     sleep 0.3
   done
-  printf '[gateway-roll] WARNING: the public origin did not reach the new primary within 30s; closing the old listener anyway\n' >&2
+  die "the public origin does not reach the new primary. The old one still forwards requests to it, so nothing is demoted. Check the listener of the new primary, then run --mode demote-primary for the old one"
+}
+
+# switch_hold_counters prints what the old primary says about held requests.
+switch_hold_counters() {
+  [[ "$(switch_status primary "$primary_instance_url")" != "none" ]] || return 0
+  python3 -B - "$tmp_root/switch-status-primary.json" <<'PY' || true
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    hold = json.load(f).get("hold")
+if isinstance(hold, dict):
+    names = ("held", "held_bytes", "held_total", "refused", "forwards", "forwarded_total")
+    print("[gateway-roll] requests held by the old primary: " + " ".join(f"{n}={int(hold.get(n) or 0)}" for n in names))
+PY
 }
 
 # switch_demote PREV_GENS resets the old primary; a lost answer or a refusal
 # that can pass is tried again.
 switch_demote() {
-  local attempt state
+  local attempt demote_state
+  switch_hold_counters
   for attempt in 1 2 3 4 5; do
     if ( do_demote_primary "$primary_instance_url" "$1" ); then
       return 0
     fi
     sleep 2
-    state="$(switch_status primary "$primary_instance_url")"
-    if [[ "$state" == "standby" ]]; then
+    # A reset that still runs is no failed attempt.
+    wait_demote_reset "$primary_instance_url"
+    if [[ "$demote_state" == "standby" ]]; then
       printf '[gateway-roll] the old primary already follows\n'
       return 0
     fi
-    printf '[gateway-roll] WARNING: demote-reset attempt %s failed; the old primary reports %s\n' "$attempt" "$state" >&2
+    printf '[gateway-roll] WARNING: demote-reset attempt %s failed; the old primary reports %s\n' "$attempt" "$demote_state" >&2
   done
   die "could not demote the old primary"
 }
@@ -1519,6 +1591,7 @@ switch_cleanup() {
   case "$switch_phase" in
     fenced)
       printf '[gateway-roll] the standby was not promoted; unfencing the primary\n' >&2
+      switch_hold_counters >&2
       local attempt
       for attempt in 1 2 3; do
         if ( do_unfence ); then
@@ -1571,6 +1644,8 @@ run_switch() {
   switch_wait_public "$new_gens_file"
   switch_demote "$prev_gens_file"
   wait_standby_ready "$primary_instance_url" parity primary
+  # Again: a restart in the meantime raised the generations.
+  switch_wait_primary "$prev_gens_file" "$new_gens_file"
   verify_public_primary_multi "$primary_url" "$new_gens_file"
   switch_phase=""
   fenced_this_run=false

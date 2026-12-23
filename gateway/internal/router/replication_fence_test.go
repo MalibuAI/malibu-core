@@ -489,17 +489,30 @@ func TestReplicationFencePreparesBeforeFencing(t *testing.T) {
 		t.Fatalf("unfenced while preparing: %d %s, fenced=%v", rr.Code, rr.Body.String(), srv.ReplicationFenced())
 	}
 	prepare = func() error { return nil }
+	body = `{"prepare_only":true}`
+	if rr := fence(); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"prepared":true`) || srv.ReplicationFenced() || calls != 3 {
+		t.Fatalf("prepare only: %d %s, fenced=%v, prepared %d times", rr.Code, rr.Body.String(), srv.ReplicationFenced(), calls)
+	}
+	body = `{"prepare_only":true,"skip_full_hash":true}`
+	if rr := fence(); rr.Code != http.StatusOK || srv.ReplicationFenced() || calls != 3 || !strings.Contains(rr.Body.String(), "not tracked") {
+		t.Fatalf("prepare without a hash: %d %s, prepared %d times", rr.Code, rr.Body.String(), calls)
+	}
+	body = ""
 	for i := 0; i < 2; i++ {
 		if rr := fence(); rr.Code != http.StatusOK || !srv.ReplicationFenceDrained() {
 			t.Fatalf("fence %d: %d %s", i, rr.Code, rr.Body.String())
 		}
 	}
-	if calls != 3 {
-		t.Fatalf("prepared %d times, want 3", calls)
+	if calls != 4 {
+		t.Fatalf("prepared %d times, want 4", calls)
+	}
+	body = `{"prepare_only":true}`
+	if rr := fence(); rr.Code != http.StatusConflict || !srv.ReplicationFenceDrained() {
+		t.Fatalf("prepare while fenced: %d %s", rr.Code, rr.Body.String())
 	}
 	srv.SetReplicationFenced(false)
 	body = `{"skip_full_hash":true}`
-	if rr := fence(); rr.Code != http.StatusOK || calls != 3 || !strings.Contains(rr.Body.String(), `"warnings":["gateway: not tracked"]`) {
+	if rr := fence(); rr.Code != http.StatusOK || calls != 4 || !strings.Contains(rr.Body.String(), `"warnings":["gateway: not tracked"]`) {
 		t.Fatalf("skipped preparation: %d %s, prepared %d times", rr.Code, rr.Body.String(), calls)
 	}
 }

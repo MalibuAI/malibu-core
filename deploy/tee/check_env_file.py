@@ -36,7 +36,7 @@ OTHER_CREDENTIALS = (
     "MALIBU_SUPPORT_AGENT_TOKEN",
     "MALIBU_SUPPORT_APPROVER_TOKEN",
 )
-HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
+HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL", "MACPROVIDER_GATEWAY_PEER_URL")
 # In TEE deployments, the peer replication seed is derived in-enclave by
 # peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
 # tmpfs file. Env-supplied seeds are refused because os.Unsetenv does not hide
@@ -106,6 +106,10 @@ def check(compose_text, env_text):
             elif not re.fullmatch(r"[a-z0-9.\-:]+", u.hostname):
                 # Catches template placeholders such as <worker-url>; DNS names, IP literals still pass.
                 errors.append(f"{name}: host has characters outside DNS/IP form (placeholder left in?)")
+            elif name == "MACPROVIDER_GATEWAY_PEER_URL" and not re.fullmatch(
+                r"https://[a-z0-9.\-]+(:[0-9]{1,5})?", val.strip()
+            ):
+                errors.append(f"{name}: must be https://host[:port] without a path or query")
     seen = {}
     for name in OTHER_CREDENTIALS + SCOPED_KEYS:
         val = _unquoted(env.get(name, ""))

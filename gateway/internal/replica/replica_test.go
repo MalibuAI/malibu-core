@@ -1275,6 +1275,12 @@ func TestFullHashBeforeFence(t *testing.T) {
 		t.Fatalf("full hashes = %d, want 2: the fenced pass must not hash everything again", full)
 	}
 
+	h.source.wal.closeLost(lossGeometry) // a recent hash is not enough without tracking
+	check(t, h.source.FullHash(ctx, time.Hour))
+	if _, _, full := h.source.HashStats(); full != 3 || !h.source.wal.tracking() {
+		t.Fatalf("full hashes = %d, tracking %v; want 3 and true", full, h.source.wal.tracking())
+	}
+
 	h.source.mu.Lock() // a pass is running
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
@@ -1282,6 +1288,31 @@ func TestFullHashBeforeFence(t *testing.T) {
 		t.Fatalf("FullHash behind a running pass: %v, want ErrSourceBusy", err)
 	}
 	h.source.mu.Unlock()
+}
+
+// TestSyncFinalLeavesTheDueReadOut: a periodic read of the whole copy that
+// just fell due does not hold a handoff up; an old one is made up for.
+func TestSyncFinalLeavesTheDueReadOut(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 2000, 600)
+	h.sync(t)
+	for _, tc := range []struct {
+		age   time.Duration
+		delta bool
+	}{{defaultFullVerifyInterval + time.Minute, true}, {2 * defaultFullVerifyInterval, false}} {
+		fill(t, h.src, 1, 600)
+		h.source.SetFenced(true)
+		h.follower.lastFullVerify = time.Now().Add(-tc.age)
+		st, err := h.follower.SyncFinal(context.Background())
+		if err != nil || !st.Verified || st.Delta != tc.delta {
+			t.Fatalf("whole copy read %s ago: %+v, %v; want delta %v", tc.age, st, err, tc.delta)
+		}
+		h.assertEqual(t)
+	}
+	h.follower.lastFullVerify = time.Now().Add(-defaultFullVerifyInterval)
+	if st := h.sync(t); st.Delta {
+		t.Fatalf("an ordinary pass left the due read out: %+v", st)
+	}
 }
 
 // cancelAtPage returns a context that is canceled while a full hash reads page n.

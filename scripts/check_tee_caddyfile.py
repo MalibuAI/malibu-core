@@ -47,22 +47,32 @@ class CheckError(Exception):
     pass
 
 
-def load_caddy(compose_path: Path) -> tuple[str, str]:
-    """The Caddyfile template and the pinned Caddy image of one compose file."""
+def load_caddy(compose_path: Path, key: str = "caddyfile") -> tuple[str, str]:
+    """One Caddyfile template and the pinned Caddy image of one compose file."""
     try:
         doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise CheckError(f"{compose_path.name}: cannot read: {type(exc).__name__}") from exc
     try:
-        template = doc["x-malibu-templates"]["caddyfile"]
+        template = doc["x-malibu-templates"][key]
         image = doc["services"]["caddy"]["image"]
     except (KeyError, TypeError) as exc:
-        raise CheckError(f"{compose_path.name}: no x-malibu-templates.caddyfile or services.caddy.image") from exc
+        raise CheckError(f"{compose_path.name}: no x-malibu-templates.{key} or services.caddy.image") from exc
     if not isinstance(template, str) or not isinstance(image, str):
         raise CheckError(f"{compose_path.name}: caddyfile template and caddy image must be strings")
     if "@sha256:" not in image:
         raise CheckError(f"{compose_path.name}: the caddy image is not pinned by digest")
     return template, image
+
+
+def template_keys(compose_path: Path) -> list[str]:
+    """Every Caddyfile template of one compose file; "caddyfile" is always one."""
+    try:
+        doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+        names = {k for k in doc["x-malibu-templates"] if isinstance(k, str) and k.endswith("caddyfile")}
+    except (OSError, yaml.YAMLError, KeyError, TypeError):
+        names = set()
+    return ["caddyfile", *sorted(names - {"caddyfile"})]
 
 
 def render(template: str, label: str = "Caddyfile") -> str:
@@ -114,8 +124,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         rendered = []
         for compose in composes:
-            template, image = load_caddy(compose)
-            rendered.append((compose.name, render(template, compose.name), image))
+            for key in template_keys(compose):
+                template, image = load_caddy(compose, key)
+                name = compose.name if key == "caddyfile" else f"{compose.name} ({key})"
+                rendered.append((name, render(template, name), image))
     except CheckError as exc:
         print(f"check_tee_caddyfile: {exc}", file=sys.stderr)
         return 1

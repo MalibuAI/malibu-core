@@ -700,6 +700,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/support/chat/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleSupportChatItem)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/readyz", s.handleReadyz)
+	mux.HandleFunc(FrontDoorPath, s.handleFrontDoor)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/admin/feedback-summary", s.handleFeedbackSummary)
 	mux.HandleFunc("/admin/tickets", s.handleAdminTickets)
@@ -3738,6 +3739,13 @@ var gatewayPermanentCodes = map[string]bool{
 	"replication_demote_in_progress":   true,
 	"invalid_demote_confirmation":      true,
 	"replication_not_fenced_drained":   true,
+	"replication_peer_not_standby":     true,
+	"replication_peer_unclear":         true,
+	"replication_already_fenced":       true,
+	"replication_peer_not_primary":     true,
+	"replication_superseded":           true,
+	"replication_unfence_failed":       true,
+	"replication_fence_persist_failed": true,
 	"replication_requests_in_flight":   true,
 	"replication_journal_not_empty":    true,
 	"replication_generation_mismatch":  true,

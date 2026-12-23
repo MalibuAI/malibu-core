@@ -146,5 +146,6 @@ func (s *Server) routedSlotsPrometheus() string {
 	b.WriteString("# HELP gateway_routed_models_saturated Routed models whose per-model slots are all held.\n")
 	b.WriteString("# TYPE gateway_routed_models_saturated gauge\n")
 	fmt.Fprintf(&b, "gateway_routed_models_saturated %d\n", saturated)
+	b.WriteString(s.routerBackend.uploads.prometheus())
 	return b.String()
 }

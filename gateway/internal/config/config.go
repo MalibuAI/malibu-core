@@ -113,6 +113,12 @@ type RouterBackendConfig struct {
 	// must be set together.
 	SlotQueueMaxWaitMs int `yaml:"slot_queue_max_wait_ms,omitempty" json:"slot_queue_max_wait_ms,omitempty"`
 	SlotQueueMaxDepth  int `yaml:"slot_queue_max_depth,omitempty" json:"slot_queue_max_depth,omitempty"`
+	// RelayRequestGzip sends large plaintext request bodies gzip-compressed
+	// to Malibu relay targets (/_relay/ base URLs), never to other upstreams
+	// and never for sealed (EHBP) requests. Off by default: turn it on only
+	// when every configured relay decodes Content-Encoding: gzip, because a
+	// refused body is not sent again uncompressed.
+	RelayRequestGzip bool `yaml:"relay_request_gzip,omitempty" json:"relay_request_gzip,omitempty"`
 	// OfflineAdmit is the routed offline admit (SPEC-006-R030 item 3): admit
 	// a funded routed request locally while the coordinator admit is
 	// unreachable, journal it and replay it later. Off by default; the

@@ -326,6 +326,10 @@ cors:
 #   cache_key_secret: env:MALIBU_ROUTER_CACHE_KEY_SECRET
 #   breaker_failure_threshold: 5
 #   breaker_cooldown_s: 30
+#   # Send request bodies of 64 KiB and more gzip-compressed to relay targets
+#   # (/_relay/ base URLs). Only when every relay decodes gzip request bodies.
+#   # Older gateway versions refuse this key: remove it before a rollback.
+#   relay_request_gzip: false
 #   discovery:
 #     enabled: false
 #     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities

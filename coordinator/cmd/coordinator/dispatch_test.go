@@ -30,10 +30,12 @@ import (
 
 // buildCoordinator compiles the coordinator binary once per
 // test process and caches the path in a sync.Once-guarded
-// variable so subsequent tests reuse the artifact.
+// variable so subsequent tests reuse the artifact. TestMain
+// removes coordinatorBinaryDir.
 var (
 	coordinatorBinaryOnce sync.Once
 	coordinatorBinary     string
+	coordinatorBinaryDir  string
 	coordinatorBuildErr   error
 )
 
@@ -45,6 +47,7 @@ func locateCoordinatorBinary(t *testing.T) string {
 			coordinatorBuildErr = err
 			return
 		}
+		coordinatorBinaryDir = dir
 		out := filepath.Join(dir, "coordinator")
 		cmd := exec.Command("go", "build", "-o", out, ".")
 		// `go test` already runs from this package's directory.

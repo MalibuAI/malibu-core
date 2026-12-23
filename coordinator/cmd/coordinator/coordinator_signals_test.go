@@ -78,7 +78,9 @@ type signalLoopHelper struct {
 func startSignalLoopHelper(t *testing.T, mode string) *signalLoopHelper {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCoordinatorSignalLoopHelperProcess$")
-	cmd.Env = append(os.Environ(), "MACPROVIDER_SIGNAL_LOOP_HELPER="+mode)
+	// The helper leaves through os.Exit or a signal, so TestMain cannot clean
+	// up its temp dir; keep it inside this test's.
+	cmd.Env = append(os.Environ(), "MACPROVIDER_SIGNAL_LOOP_HELPER="+mode, "TMPDIR="+t.TempDir())
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

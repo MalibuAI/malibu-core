@@ -25,6 +25,9 @@ func TestMain(m *testing.M) {
 	appliedConfigStatePath = filepath.Join(dir, "coordinator-applied-config.json")
 	code := m.Run()
 	os.RemoveAll(dir)
+	if coordinatorBinaryDir != "" {
+		os.RemoveAll(coordinatorBinaryDir)
+	}
 	os.Exit(code)
 }
 

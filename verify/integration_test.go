@@ -65,11 +65,17 @@ type mockReceiptKeysHandler struct {
 	count   int
 }
 
+// TestMain exits through runTests so its deferred temp-dir cleanup runs:
+// os.Exit skips deferred calls in the function that calls it.
 func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+func runTests(m *testing.M) int {
 	tmp, err := os.MkdirTemp("", "macprovider-verify-bin-*")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return 1
 	}
 	defer os.RemoveAll(tmp)
 
@@ -82,9 +88,9 @@ func TestMain(m *testing.M) {
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "go build ./cmd/macprovider-verify: %v\n%s", err, out)
-		os.Exit(1)
+		return 1
 	}
-	os.Exit(m.Run())
+	return m.Run()
 }
 
 func TestReceiptBundleFixturesEndToEnd(t *testing.T) {

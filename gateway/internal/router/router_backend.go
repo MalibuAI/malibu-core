@@ -3879,7 +3879,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// Gated early SSE keepalive hold: enabled ONLY for plaintext
 		// stream: true requests (never stream: false, EHBP, spillover,
 		// X-Wait-For-Slot: false, or non-final models fallback legs).
-		if chat.Stream && waitForUnlimitedSlot(r) {
+		// Never for a privacy-class or relay-blind request: the routed lane
+		// refuses those before admission, and a privacy stream may carry no
+		// SSE comment line (SPEC-049 §4.8) even if that ever changed.
+		if chat.Stream && waitForUnlimitedSlot(r) && !hasNonEmptyHeaderValue(r.Header, privacyClassHeader) && relayBlindExecutionFor(r) == nil {
 			earlySSE = newEarlySSEHold(r.Context(), w)
 			defer earlySSE.stop()
 		}

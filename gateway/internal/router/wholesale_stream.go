@@ -11,6 +11,12 @@ var wholesaleKeepaliveInterval = 15 * time.Second
 
 const wholesaleKeepaliveComment = ": keepalive\n\n"
 
+// privacyStreamKeepalive is the keepalive of a privacy-class stream. SPEC-049
+// §4.8 lets the gateway put only empty lines between privacy frames: an empty
+// line is an SSE no-op that every buyer client already skips, while an SSE
+// comment line is refused by buyer clients that predate SPEC-049 v0.11.1.
+const privacyStreamKeepalive = "\n"
+
 type wholesaleStreamWriter struct {
 	// gate excludes keepalives while the stream goroutine processes a line
 	// or finalizes (adapter state, dedupe capture and poisoning are not
@@ -18,6 +24,11 @@ type wholesaleStreamWriter struct {
 	gate    sync.Mutex
 	mu      sync.Mutex
 	stopped bool
+	// privacy marks a privacy-class stream (SPEC-049 §4.8): keepalives are
+	// empty lines, never comments. A privacy stream on /v1/responses or
+	// /v1/messages reaches the buyer through the adapter's raw pass-through,
+	// so the empty line is written as is, never translated into a ping.
+	privacy bool
 	w       http.ResponseWriter
 	flusher http.Flusher
 }
@@ -70,7 +81,9 @@ func (s *wholesaleStreamWriter) writeKeepalive() bool {
 		return false
 	}
 	var err error
-	if inner, ok := unwrapStatusWriter(s.w); ok {
+	if s.privacy {
+		_, err = s.w.Write([]byte(privacyStreamKeepalive))
+	} else if inner, ok := unwrapStatusWriter(s.w); ok {
 		if cw, ok := inner.ResponseWriter.(sseCommentWriter); ok {
 			err = cw.writeSSEComment([]byte(wholesaleKeepaliveComment))
 		} else {
@@ -108,8 +121,9 @@ func unwrapStatusWriter(w http.ResponseWriter) (*statusWriter, bool) {
 	return sw, ok
 }
 
-// startWholesaleKeepalives writes `: keepalive` SSE comments every
-// wholesaleKeepaliveInterval until stopped (SPEC-006-R026). immediate also
+// startWholesaleKeepalives writes `: keepalive` SSE comments (an empty line on
+// a privacy stream) every wholesaleKeepaliveInterval until stopped
+// (SPEC-006-R026). immediate also
 // writes one at once (wholesale accounts); other buyers get the first at the
 // first interval, so a fast stream's bytes are unchanged.
 func startWholesaleKeepalives(ctxDone <-chan struct{}, wrap *wholesaleStreamWriter, immediate bool) func() {
@@ -119,8 +133,11 @@ func startWholesaleKeepalives(ctxDone <-chan struct{}, wrap *wholesaleStreamWrit
 			wrap.stopKeepalives()
 		}
 	}
+	// Read the interval here, on the request goroutine: the ticker goroutine
+	// can outlive its request, and tests change the interval between runs.
+	interval := wholesaleKeepaliveInterval
 	go func() {
-		ticker := time.NewTicker(wholesaleKeepaliveInterval)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {

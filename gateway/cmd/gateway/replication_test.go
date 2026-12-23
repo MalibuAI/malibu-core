@@ -383,7 +383,7 @@ func TestPeerServerCloseStaysInTheDrainTime(t *testing.T) {
 	srv, err := startPeerServerWithStatus(o, nil, nil, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-r.Context().Done()
-	}))
+	}), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

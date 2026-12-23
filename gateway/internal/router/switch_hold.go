@@ -57,10 +57,6 @@ const (
 	switchForwardDial  = 5 * time.Second
 	switchForwardRetry = 200 * time.Millisecond
 
-	// switchForwardDrain bounds the wait of demote-reset for running forwards.
-	// The public listener in front cuts them 60 s after it closed.
-	switchForwardDrain = 55 * time.Second
-
 	switchPeerPoll     = 200 * time.Millisecond
 	switchPeerPollSlow = 2 * time.Second
 )
@@ -74,7 +70,8 @@ type SwitchPeer struct {
 	Transport http.RoundTripper
 	// Ready reports that the peer is a standby that will take forwarded
 	// requests once it serves.
-	Ready func(ctx context.Context) bool
+	// answers: it will also run the store calls of answers that go on here.
+	Ready func(ctx context.Context) (forwards, answers bool)
 	// Serving reports that the peer took over these databases and serves.
 	Serving func(ctx context.Context) bool
 }
@@ -102,7 +99,6 @@ type switchHoldState struct {
 	held     int
 	bytes    int64
 	forwards int
-	idle     chan struct{} // set by a waiter; closed when forwards reaches 0
 
 	total, refused, forwarded int
 }
@@ -205,6 +201,7 @@ func (s *Server) watchSwitchPeer() {
 	go func() {
 		for {
 			if peer.Serving(ctx) {
+				s.handOverAnswers()
 				h.mu.Lock()
 				if ctx.Err() == nil { // end cancels under the same lock
 					h.forwarding = true
@@ -270,7 +267,7 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		return a
 	}
 	for {
-		if !s.ReplicationFenced() && !(placed && h.confirming) {
+		if s.replicationFence.open() && !(placed && h.confirming) {
 			return leave(switchServe)
 		}
 		if h.forwarding {
@@ -359,38 +356,6 @@ func (s *Server) leaveForward(key string) {
 	h.forwards--
 	h.clientLocked(key).forwards--
 	h.dropLocked(key)
-	if h.forwards == 0 && h.idle != nil {
-		close(h.idle)
-		h.idle = nil
-	}
-}
-
-// drainForwards refuses new forwards and waits for the running ones.
-func (s *Server) drainForwards(limit time.Duration) {
-	h := &s.switchHold
-	h.mu.Lock()
-	h.closing = true
-	h.wakeLocked()
-	n := h.forwards
-	slog.Info("replication handoff: no new forwards", "running", n, "held_total", h.total, "refused", h.refused, "forwarded", h.forwarded)
-	var idle chan struct{}
-	if n > 0 {
-		if h.idle == nil {
-			h.idle = make(chan struct{})
-		}
-		idle = h.idle
-	}
-	h.mu.Unlock()
-	if n == 0 {
-		return
-	}
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
-	select {
-	case <-idle:
-	case <-timer.C:
-		slog.Warn("replication demote-reset: forwarded requests still run; continuing", "waited", limit.String())
-	}
 }
 
 var errHoldRefused = errors.New("the request body cannot be held")

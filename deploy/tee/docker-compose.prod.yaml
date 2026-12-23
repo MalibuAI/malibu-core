@@ -345,7 +345,7 @@ x-malibu-templates:
         persist_config off
         auto_https disable_redirects
         https_port 8443
-        grace_period 60s
+        grace_period 3720s
         servers :8443 {
             protocols h1 h2
             listener_wrappers {
@@ -714,10 +714,13 @@ services:
     # database answers), so a booting or standby CVM never wins a connection:
     # the Phala gateway races connects across app replicas, and a port with no
     # listener refuses. When the gateway says "closed" (it gave up the primary
-    # role) Caddy stops: the listener closes at once and grace_period 60s lets
-    # open requests finish. A gateway that does not answer changes nothing.
-    # depends_on gateway also makes compose stop caddy first, so in-flight
-    # requests finish through a still-running gateway, inside the 75s grace.
+    # role) Caddy stops: the listener closes at once, and grace_period 3720s is
+    # longer than any answer may run, so open requests finish. If the gateway is
+    # the primary again before that, the old Caddy is killed: its answers ended
+    # when the gateway reset, and a client that does not read must not keep the
+    # port closed. A gateway that does not answer changes nothing. depends_on gateway also makes compose
+    # stop caddy first, so in-flight requests finish through a still-running
+    # gateway; then Caddy gets 60 s, inside the 75s grace.
     command:
       - /bin/sh
       - -c
@@ -725,7 +728,11 @@ services:
         pid=
         stop() {
           trap - TERM
-          if [ -n "$$pid" ]; then kill -TERM "$$pid"; wait "$$pid"; fi
+          if [ -n "$$pid" ]; then
+            kill -TERM "$$pid"
+            { sleep 60; kill -KILL "$$pid"; } &
+            wait "$$pid"
+          fi
           exit 0
         }
         trap stop TERM
@@ -737,6 +744,13 @@ services:
           while kill -0 "$$pid"; do
             if [ "$$(wget -q -T 2 -O - http://172.30.250.3:9443/internal/front-door)" = closed ]; then
               kill -TERM "$$pid"
+              break
+            fi
+            pause
+          done
+          while kill -0 "$$pid"; do
+            if wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; then
+              kill -KILL "$$pid"
               break
             fi
             pause

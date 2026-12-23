@@ -117,8 +117,11 @@ class SupervisorTest(unittest.TestCase):
         service = yaml.safe_load(COMPOSE.read_text())["services"]["caddy"]
         self.assertEqual(service["command"][:2], ["/bin/sh", "-c"])
         script = service["command"][2].replace("$$", "$")
-        self.assertEqual(script.count(GATEWAY_ORIGIN), 2)
+        self.assertEqual(script.count(GATEWAY_ORIGIN), 3)
         script = script.replace(GATEWAY_ORIGIN, f"http://127.0.0.1:{self.gw.server_port}")
+        self.assertEqual(script.count("sleep 60"), 1)
+        if self._testMethodName == "test_term_ends_an_endless_request":
+            script = script.replace("sleep 60", "sleep 1")
         self.proc = subprocess.Popen(
             [SHELL, "-c", script],
             env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "FAKE_CADDY_PORT": str(self.port), "FAKE_CADDY_LOG": str(self.log)},
@@ -181,6 +184,24 @@ class SupervisorTest(unittest.TestCase):
         self.gw.ready, self.gw.door = True, "open\n"
         self.wait_for(True, 4)
 
+    def test_a_stuck_client_does_not_keep_the_next_listener_closed(self) -> None:
+        self.gw.ready = True
+        self.wait_for(True)
+        conn = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        conn.sendall(b"a")
+        self.assertEqual(conn.recv(1), b"a")
+        self.gw.ready, self.gw.door = False, "closed\n"
+        self.wait_for(False, 4)
+        time.sleep(1.5)
+        self.gw.silent = True  # the gateway restarts
+        time.sleep(1.5)
+        conn.sendall(b"b")
+        self.assertEqual(conn.recv(1), b"b", "an open request was cut")
+        self.gw.silent, self.gw.ready, self.gw.door = False, True, "open\n"
+        self.wait_for(True, 5)  # the primary again
+        self.assertEqual(self.events(), ["start", "start"])
+        conn.close()
+
     def test_silent_or_unready_gateway_keeps_the_listener(self) -> None:
         self.gw.ready = True
         self.wait_for(True)
@@ -214,6 +235,18 @@ class SupervisorTest(unittest.TestCase):
         conn.close()
         self.assertEqual(self.proc.wait(5), 0)
         self.assertEqual(self.events(), ["start", "stop"])
+
+    def test_term_ends_an_endless_request(self) -> None:
+        self.gw.ready = True
+        self.wait_for(True)
+        conn = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        conn.sendall(b"a")
+        self.assertEqual(conn.recv(1), b"a")
+        self.proc.send_signal(signal.SIGTERM)
+        # Caddy itself would wait for an hour; the container must not.
+        self.assertEqual(self.proc.wait(5), 0)
+        self.assertEqual(self.events(), ["start"])
+        conn.close()
 
     def test_term_while_waiting_for_readiness(self) -> None:
         time.sleep(0.5)  # the trap is set

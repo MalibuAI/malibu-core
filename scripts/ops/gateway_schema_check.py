@@ -383,7 +383,7 @@ def _is_additive_ddl(ddl: object, from_tables: set[str], frm: object, to: object
     return False, f"non-additive DDL ({op}): {ddl.stmt.norm}"
 
 
-def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, object]:
+def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str, reviewed: list[dict] | None = None) -> dict[str, object]:
     from_commit = _git_resolve(repo, from_ref)
     to_commit = _git_resolve(repo, to_ref)
     if from_commit is None or to_commit is None:
@@ -599,13 +599,18 @@ def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict
             ):
                 reasons.append(f"changed site activates unsafe create_index in {stmt.path}: {stmt.norm}")
 
-    # 7. New or changed row-rewriting DML on existing tables or dynamic targets.
-    for dm in COMPAT.classify_data_migrations(frm, to):
-        reasons.extend(dm.get("detail", [dm.get("statement", "data migration")]))
-
-    # 8. Unchanged DDL/DML helpers whose callers changed.
-    for hit in COMPAT.classify_changed_callers(frm, to):
-        reasons.extend(hit.get("detail", [hit.get("statement", "changed caller")]))
+    # 7. New or changed row-rewriting DML on existing tables or dynamic targets, and
+    # 8. unchanged DDL/DML helpers whose callers changed. A reviewed entry
+    # accepts one statement at one site, against one schema of its table.
+    acks = {(e["kind"], e["table"], e["review_sha256"]): e["reason"] for e in reviewed or []}
+    acknowledged: list[dict] = []
+    for hit in COMPAT.classify_data_migrations(frm, to) + COMPAT.classify_changed_callers(frm, to):
+        detail = hit.get("detail") or [hit.get("statement", hit["kind"])]
+        ack = acks.get((hit["kind"], hit["table"], hit["review_sha256"]))
+        if ack is not None and hit["classification"] == "needs_review":
+            acknowledged.append({"detail": detail, "reason": ack})
+        else:
+            reasons.extend(detail)
 
     # 9. Removed/modified DDL and added DDL analysis.
     for stmt_text in removed:
@@ -650,6 +655,7 @@ def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict
         "added": added,
         "removed": removed,
         "reasons": reasons,
+        "acknowledged": acknowledged,
     }
 
 
@@ -662,7 +668,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo = Path(args.repo).resolve()
-    result = classify_gateway_schema_diff(repo, args.from_ref, args.to_ref)
+    try:
+        reviewed = COMPAT.load_reviewed(COMPAT.DEFAULT_REVIEWED)
+    except COMPAT.InputError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    result = classify_gateway_schema_diff(repo, args.from_ref, args.to_ref, reviewed)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
@@ -672,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"seller_schema_version: {result['seller_schema_version']['from']} -> {result['seller_schema_version']['to']}")
         for reason in result["reasons"]:
             print(f"reason: {reason}")
+        for ack in result["acknowledged"]:
+            print(f"acknowledged: {'; '.join(ack['detail'])}: {ack['reason']}")
 
     cls = result["classification"]
     if cls in ("unchanged", "additive"):

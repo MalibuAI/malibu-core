@@ -122,6 +122,10 @@ func (s *Store) ReleaseInstanceReservations(ctx context.Context, owner string, n
 	if err := ValidateInstanceName(owner); err != nil {
 		return 0, 0, err
 	}
+	return s.releaseOwnerReservations(ctx, owner, now)
+}
+
+func (s *Store) releaseOwnerReservations(ctx context.Context, owner string, now time.Time) (quota, concurrency int64, err error) {
 	if owner == s.ownerInstance {
 		return 0, 0, fmt.Errorf("refusing to release this process's own instance %q", owner)
 	}

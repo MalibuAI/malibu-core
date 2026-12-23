@@ -20,6 +20,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/dbimport"
 	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/router"
+	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
 )
 
 // The automatic replication role (MACPROVIDER_GATEWAY_REPLICATION_ROLE=auto).
@@ -106,7 +107,11 @@ func prepareAutoRole(dbs map[string]string) (string, error) {
 		}
 	}
 	role, err := detectDiskRole(dbs)
-	if err != nil || role != roleStandby || state == "" {
+	if err != nil || role != roleStandby {
+		return role, err
+	}
+	// It named the reservations in databases that are gone.
+	if err := replica.ClearPairOwner(dbs[mainDatabase]); err != nil || state == "" {
 		return role, err
 	}
 	// The record is about databases that are gone. Left behind, it would keep
@@ -154,6 +159,9 @@ type peerView struct {
 	Open bool
 	// Forwards: the peer, a standby, will take forwarded requests.
 	Forwards bool
+	// Answers: the peer takes, once it serves, the store calls of the answers
+	// that go on here.
+	Answers bool
 }
 
 // serving reports a peer that takes buyers' writes.
@@ -199,7 +207,7 @@ func (p *peerChecker) look(ctx context.Context, local replica.Identity, known bo
 		// a handoff the handover record decides, not this answer.
 		return peerView{}, nil //nolint:nilerr // see above
 	}
-	v := peerView{Reachable: true, Role: m.Role, Fenced: m.Fenced, Open: m.Serving, Forwards: m.Forwards}
+	v := peerView{Reachable: true, Role: m.Role, Fenced: m.Fenced, Open: m.Serving, Forwards: m.Forwards, Answers: m.Answers == handoff.Contract}
 	if v.Role == "" {
 		v.Role = replica.PeerRolePrimary
 	}
@@ -248,6 +256,15 @@ type primaryStart struct {
 	busy     bool
 	done     chan int
 	finished bool
+
+	// finishAnswers brings what this gateway's answers left in its journal to
+	// the peer that took over. It may be nil.
+	finishAnswers func(ctx context.Context, local replica.Identity) error
+	// stopFinish ends a run of it early: an operator call wants to decide.
+	stopFinish context.CancelFunc
+	finishNext time.Time
+	pending    bool   // answers are not all settled
+	waitsFor   string // why not, for the operator
 }
 
 // startOutcome values of primaryStart.run.
@@ -353,6 +370,9 @@ func (p *primaryStart) run(ctx context.Context) (int, error) {
 		return startServe, nil
 	}
 	p.setReason(reason)
+	if owner, err := replica.ReadPairOwner(p.mainPath()); err == nil {
+		p.pending = owner.Answers
+	}
 	slog.Error("CRITICAL replication: not serving; an operator must decide", "reason", reason)
 
 	ln, err := net.Listen("tcp", p.repl.StandbyListen)
@@ -390,8 +410,66 @@ func (p *primaryStart) run(ctx context.Context) (int, error) {
 			slog.Error("replication: peer check failed; still not serving", "error", err)
 		} else if reason != "" {
 			p.setReason(reason)
+			p.finishOnPeer(ctx, reason)
 		}
 		p.end(false)
+	}
+}
+
+// finishOnPeer settles on the new primary what this gateway's answers left.
+// Called with the decision slot.
+func (p *primaryStart) finishOnPeer(ctx context.Context, reason string) {
+	owner, err := replica.ReadPairOwner(p.mainPath())
+	if err != nil {
+		slog.Error("replication: the record of the running answers could not be read", "error", err)
+		return
+	}
+	p.mu.Lock()
+	p.pending = owner.Answers
+	view := p.lastPeer
+	// Only databases that were closed for the handoff: otherwise the peer may
+	// have been promoted without what the journal is about.
+	wanted := owner.Answers && p.finishAnswers != nil && reason == replica.HandoverSuperseded &&
+		view.supersedes() && view.Open && view.Answers && !time.Now().Before(p.finishNext)
+	if !wanted {
+		why := ""
+		switch {
+		case !owner.Answers:
+		case reason != replica.HandoverSuperseded || !view.supersedes():
+			why = "no newer primary answers"
+		case !view.Open:
+			why = "the new primary does not serve yet"
+		case !view.Answers:
+			why = "the new primary runs another version of the store calls"
+		default:
+			why = p.waitsFor // between two attempts
+		}
+		changed := why != p.waitsFor
+		p.waitsFor = why
+		p.mu.Unlock()
+		if changed && why != "" {
+			slog.Warn("replication: the answers of this gateway wait to be settled on the new primary", "reason", why)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, heldFinishTimeout)
+	p.stopFinish = cancel
+	p.mu.Unlock()
+	defer cancel()
+	local, _, err := p.localIdentity()
+	if err == nil {
+		err = p.finishAnswers(ctx, local)
+	}
+	p.mu.Lock()
+	p.stopFinish = nil
+	p.pending, p.waitsFor = err != nil, ""
+	if err != nil {
+		p.waitsFor = "the last attempt failed; see the log"
+	}
+	p.finishNext = time.Now().Add(heldFinishPause)
+	p.mu.Unlock()
+	if err != nil {
+		slog.Error("replication: the answers of this gateway are not all settled on the new primary; trying again", "error", err)
 	}
 }
 
@@ -446,10 +524,11 @@ func (p *primaryStart) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.mu.Lock()
-	reason, peer := p.reason, p.lastPeer
+	reason, peer, pending, waitsFor := p.reason, p.lastPeer, p.pending, p.waitsFor
 	p.mu.Unlock()
 	writeControlJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "role": "held", "automatic_role": true, "reason": reason, "sources": p.generations(),
+		"answers_pending": pending, "answers_pending_reason": waitsFor,
 		"peer": map[string]any{
 			"reachable": peer.Reachable, "role": peer.Role, "fenced": peer.Fenced,
 			"same_data": peer.SameData, "newer": peer.Newer,
@@ -467,10 +546,17 @@ func (p *primaryStart) control(w http.ResponseWriter, r *http.Request) bool {
 		writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 		return false
 	}
-	// The periodic peer check holds the slot for at most peerCheckTimeout.
-	deadline := time.Now().Add(2 * peerCheckTimeout)
+	// The periodic peer check holds the slot for at most peerCheckTimeout, and
+	// what it settles on the peer for one more call of it.
+	deadline, stopped := time.Now().Add(2*peerCheckTimeout), false
 	claimed := p.begin()
 	for !claimed && time.Now().Before(deadline) && r.Context().Err() == nil {
+		p.mu.Lock()
+		if p.stopFinish != nil && !stopped {
+			p.stopFinish()
+			deadline, stopped = deadline.Add(2*heldFinishWait), true
+		}
+		p.mu.Unlock()
 		time.Sleep(20 * time.Millisecond)
 		claimed = p.begin()
 	}
@@ -582,6 +668,14 @@ func (p *primaryStart) handleDemoteReset(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !req.AcceptPendingJournal {
+		if owner, err := replica.ReadPairOwner(p.mainPath()); err != nil {
+			writeControlError(w, http.StatusInternalServerError, "owner_unreadable", "The record of the running answers could not be read")
+			return
+		} else if owner.Answers && view.supersedes() {
+			// The peer still holds the reservations of answers that a crash cut.
+			writeControlError(w, http.StatusConflict, "replication_answers_pending", "This gateway has not yet told the new primary that its answers ended. It does so by itself; send accept_pending_journal to go on without")
+			return
+		}
 		status, err := dbimport.ReadJournalStatus(p.journalDir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			writeControlError(w, http.StatusInternalServerError, "journal_unreadable", "The settlement journal could not be read")
@@ -639,7 +733,7 @@ func startStandbyPeerServer(o replicationOptions, dbs map[string]string, promoti
 		if promoting() {
 			return replica.PeerStatus{Role: replica.PeerRolePromoting}
 		}
-		return replica.PeerStatus{Role: replica.PeerRoleStandby, Forwards: true}
+		return replica.PeerStatus{Role: replica.PeerRoleStandby, Forwards: true, Answers: handoff.Contract}
 	})
 }
 
@@ -666,13 +760,30 @@ func startStatusOnlyPeerServer(o replicationOptions, dbs map[string]string, stat
 }
 
 // autoFenceHooks adds an automatic role's checks to the primary's fence.
-func autoFenceHooks(h *router.ReplicationFenceHooks, peer *peerChecker, mainPath string, local func() replica.Identity) {
+func autoFenceHooks(h *router.ReplicationFenceHooks, peer *peerChecker, mainPath, owner string, local func() replica.Identity) {
 	h.ManagedFrontDoor = true
-	h.PersistFence = func(fenced bool) error {
-		if fenced {
-			return replica.WriteHandover(mainPath, replica.HandoverFenced)
+	setAnswers := func(owner string, answers bool) error {
+		if h.Answers == nil {
+			return nil
 		}
-		return replica.ClearHandover(mainPath)
+		return replica.WritePairOwner(mainPath, replica.PairOwner{Name: owner, Answers: answers})
+	}
+	h.PersistFence = func(fenced, answers bool) error {
+		if !fenced {
+			// First: without a handover record the next start serves, and it
+			// clears a leftover of this one.
+			if err := replica.ClearHandover(mainPath); err != nil {
+				return err
+			}
+			return setAnswers(owner, false)
+		}
+		if err := setAnswers(owner, answers); err != nil {
+			return err
+		}
+		if h.Answers != nil && h.Answers.HandedOver() {
+			return replica.WriteHandover(mainPath, replica.HandoverSuperseded)
+		}
+		return replica.WriteHandover(mainPath, replica.HandoverFenced)
 	}
 	h.CheckFence = func(ctx context.Context) error {
 		v, err := peer.look(ctx, local(), true)
@@ -703,9 +814,10 @@ func autoFenceHooks(h *router.ReplicationFenceHooks, peer *peerChecker, mainPath
 	h.Peer = &router.SwitchPeer{
 		ForwardURL: peer.forwardURL,
 		Transport:  peer.forward,
-		Ready: func(ctx context.Context) bool {
+		Ready: func(ctx context.Context) (forwards, answers bool) {
 			v, err := peer.look(ctx, local(), true)
-			return err == nil && v.Role == replica.PeerRoleStandby && v.Forwards
+			forwards = err == nil && v.Role == replica.PeerRoleStandby && v.Forwards
+			return forwards, forwards && v.Answers
 		},
 		Serving: func(ctx context.Context) bool {
 			v, err := peer.look(ctx, local(), true)

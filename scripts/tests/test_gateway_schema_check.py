@@ -129,6 +129,27 @@ func extraDDL() string {
             self.assertFalse(res["schema_rollback_safe"])
             self.assertTrue(any("storeMigrations increases 2 -> 3" in r for r in res["reasons"]), res["reasons"])
 
+    def test_reviewed_rewrites_are_accepted_one_by_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            base = _git(repo, "rev-parse", "HEAD")
+            extra = repo / "gateway" / "internal" / "storage" / "sqlite" / "extra.go"
+            extra.write_text("package sqlite\nfunc a() string { return `UPDATE items SET name = 'a' WHERE id = '1';` }\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "rewrite")
+            head = _git(repo, "rev-parse", "HEAD")
+            models = [MOD.COMPAT.build_model(c, MOD._load_gateway_files(repo, c)) for c in (base, head)]
+            hits = MOD.COMPAT.classify_data_migrations(*models)
+            ack = [{k: hits[0][k] for k in ("table", "kind", "review_sha256")} | {"reason": "touches one row"}]
+            self.assertFalse(MOD.classify_gateway_schema_diff(repo, base, "HEAD")["schema_rollback_safe"])
+            res = MOD.classify_gateway_schema_diff(repo, base, "HEAD", ack)
+            self.assertTrue(res["schema_rollback_safe"], res)
+            self.assertEqual([a["reason"] for a in res["acknowledged"]], ["touches one row"])
+            # Another statement is not covered.
+            extra.write_text(extra.read_text(encoding="utf-8").replace("'1'", "'2'"), encoding="utf-8")
+            _git(repo, "commit", "-am", "another rewrite")
+            self.assertFalse(MOD.classify_gateway_schema_diff(repo, base, "HEAD", ack)["schema_rollback_safe"])
+
     def test_drop_column_is_non_additive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp))

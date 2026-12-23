@@ -1,9 +1,13 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.78 (2026-12-23, account closures)
+**Version:** 0.6.80 (2026-12-23, account closures)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
 
-**Change log v0.6.78 (2026-12-23):** §2.1g (new): account closures. `POST /internal/prepaid/account-closure` closes an account for good: `Available()` is `0` and card payments are refused as for a freeze, subscriptions are cancelled, and personal data in the billing store is erased. New tables `account_closures` and `account_closure_self_dealing`; no `billing_compat_contract` change.
+**Change log v0.6.80 (2026-12-23):** §2.1g (new): account closures. `POST /internal/prepaid/account-closure` closes an account for good: `Available()` is `0` and card payments are refused as for a freeze, subscriptions are cancelled, and personal data in the billing store is erased. New tables `account_closures` and `account_closure_self_dealing`; no `billing_compat_contract` change.
+
+**Change log v0.6.79 (2026-12-23):** §7.9: a card-funded credit also waits while its buyer account is on a payment hold (open or lost card dispute, early-fraud-warning freeze, owed clawback). An operator releases or voids held credits (`/admin/accounts/card-review`); a release covers the hold reasons of its time, and a decision may be partial. A hold that starts, a lost dispute and an undecided hold emit `card_hold_started`, `card_dispute_lost` and `card_hold_decision_due`. §7.10 (new): voiding a `ready` payout row releases its source credits for one later settlement; the payout runner does this by itself for a row with a held credit. Released credits settle below `settlement.min_payout_credits` too. The earnings rollup keeps its buckets on upgrade while no credit is card-funded. §11.1 gains `held_provider_credits` and `voided_provider_credits`; §11.4 gains `maturing_credits`, `usdc_maturing`, `maturing_earliest_at_utc`, `held_credits` and `usdc_held`. A settlement run uses the configuration in force when it takes the write lock. New tables `card_hold_reasons`, `card_funded_account_holds`, `card_hold_reminders`, `card_funding_decisions`, `card_dispute_releases`, `card_topup_reservations`, `ledger_payout_void_releases`. The migration is additive; existing rows are unchanged. No `billing_compat_contract` change.
+
+**Change log v0.6.78 (2026-12-23):** §7.9 (new): settlement maturity. `settlement.min_credit_age_hours` (default 0) and `settlement.card_funded_hold_hours` (default 720) defer a provider credit to the first settlement run after its period; a Fleet prepaid hold records whether card money funds it. New view `spec022_qualified_request_credits`, column `prepaid_holds.card_funded`, tables `card_funded_request_credits` and `settlement_maturity_settings`; the admin summary gains `maturing_provider_credits`. The migration is additive; existing rows are unchanged. No `billing_compat_contract` change. The payout claim accepts a §9.5b.1 reorg-compensation row, which has no source credits.
 
 **Change log v0.6.77 (2026-12-23):** Appendix I (`unlimited-plan` I.9): raises `UnlimitedMaxAgents` from `2` to `5` (`UnlimitedMaxConcurrentSlots = 10`, gateway `unlimitedSlotsPerAccount = 10`; per-seat price `$29`, `2` slots/seat, trial locked to `1` seat, and `unlimitedMaxPaceWaitersPerAccount = 4` unchanged). Widens `plan_fee_charges.agents` and `unlimited_subscriptions.agents` from `CHECK(agents IN (1,2))` to `CHECK(agents BETWEEN 1 AND 5)` via zero-copy `widenSchemaChecks(..., 0)` without bumping `billing_compat_floor` at startup. Adds lazy `billingCompatContractUnlimitedMultiSeat = 19` recorded inside the write transaction whenever `agents > 2` (and `<= UnlimitedMaxAgents`) is written to `plan_fee_charges` or `unlimited_subscriptions` (balance subscribe, Stripe initial/renewal/seat invoices, upsert, and status sync), and replaces the hardcoded `BETWEEN 1 AND 2` SQL predicate in `SetUnlimitedSubscriptionStatusAt` with `BETWEEN 1 AND ?` (`UnlimitedMaxAgents`).
 
@@ -1036,7 +1040,7 @@ A freeze stops an account from spending prepaid credits and from paying by card 
 6. **Buyer surface.** The balance body sets `account_frozen: true`. It MUST NOT set `stripe_dispute_frozen`, which means an open dispute. The gateway treats the account as not spendable and moves a wallet account off the free tier with reason `account_frozen`. Unlike a dispute this is not permanent: after the release the account qualifies again, by deposit at the next balance read or by on-chain proof at the next sign-in. The gateway MUST read the balance before an on-chain grant and refuse it while the account is blocked or the balance is unreadable.
 7. **Compatibility.** No `billing_compat_contract` floor is recorded: the change is additive and every ledger reads the same. Rollout and rollback steps are in the operations manual.
 
-### 2.1g Account closures (v0.6.78)
+### 2.1g Account closures (v0.6.80)
 
 The billing side of a permanent account deletion (SPEC-006 §5.16). The routes are internal: an operator starts the deletion at the gateway.
 
@@ -2096,7 +2100,9 @@ through the committed markers rather than hold the money writer indefinitely.
 ### 7.2 Threshold
 
 settlement.min_payout_credits defaults to 500000.
-Below-threshold rows remain unsettled and roll forward.
+Below-threshold rows remain unsettled and roll forward. A provider with a credit
+released from a voided payout row (§7.10) settles below the threshold too, if
+its total is above zero.
 At or above threshold, one payout-ready row per provider per week is emitted.
 The threshold is configurable for SPEC-007 gas calibration.
 
@@ -2296,6 +2302,167 @@ rolled-up request stays hot (SPEC-022 R-15.6). The run follows the nightly
 evidence retention run under its run budget, batch size, pause, archive
 directory, and free-space floor; `billing.ledger_rollup.enabled: false`
 (SIGHUP-reloadable) stops it.
+
+### 7.9 Settlement maturity (v0.6.79)
+
+A provider credit settles only once it is older than its maturity period and
+not on a payment hold.
+
+1. **Periods.** `settlement.min_credit_age_hours` applies to every credit.
+   `settlement.card_funded_hold_hours` applies to the credits of card-funded
+   requests. The longer period that applies counts, from the credit's `ts_utc`.
+   `0` turns a period off. Both reload on SIGHUP. The coordinator writes them to
+   the one-row table `settlement_maturity_settings` at startup, on reload and in
+   each settlement transaction, so every reader uses the same values. A missing
+   row means both are off. A run reads the configuration under its write lock,
+   so a run that was started earlier never restores older values. A period ends
+   at the next whole minute, so that readers within one minute agree.
+2. **Card-funded requests.** `AdmitPrepaid` classifies a Fleet hold in its admit
+   transaction. The hold is card-funded when the account has any card deposit and
+   its unspent crypto deposits, net of open non-promo holds, do not cover the
+   hold's USDC bound (the §2.1d routed rule). The test is repeated when a hold is
+   reopened, when a retry adds bound, and when the request is charged, against
+   the amount charged. `prepaid_holds.card_funded` never
+   returns to `0`. The transaction that writes a `ledger_request_credits` row
+   also records its id and buyer account in `card_funded_request_credits` when
+   its request's hold is card-funded, whichever path writes the row; when a hold becomes card-funded later, the unsettled credits
+   the request already has are recorded in that transaction.
+3. **Deferral.** A settlement run MUST select only mature credits, judged at its
+   snapshot timestamp (§7.4.1). An immature credit stays `settled = 0` and is
+   selected by the first later run after its period, exactly once. As for force
+   credits (§7.4.1), rerunning a window that already has a payout row MUST NOT
+   add credits that were immature when the row was created, nor any card-funded
+   credit.
+4. **Payment holds.** A card-funded credit is held, whatever its age and the
+   configured periods, while its buyer account has an active hold reason that no
+   operator release covers. The reasons are an `open` or `lost` card dispute
+   (top-up or Unlimited subscription payment), an active `early_fraud_warning`
+   freeze (§2.1f), and `clawback_owed_credits > 0`. An `operator` freeze alone is
+   not one.
+   - Each reason is one row of `card_hold_reasons`, with an id that only grows.
+     The transaction that changes a dispute, freeze or clawback starts and ends
+     its reason. A clawback that grows is a new reason.
+     `card_funded_account_holds` has one row per account with an active reason
+     and names the newest one, the hold version.
+   - While any reason is active, all unpaid card-funded credits of the account
+     are held: a credit is paid from the account's one balance, so none belongs
+     to one payment.
+   - A dispute closed as `won` ends its reason, and the credits mature by age.
+     A `lost` dispute does not: its credits MUST NOT become payable without an
+     operator decision.
+   - A `ready` payout row with a held source credit is not sent. The runner
+     releases its credits (SPEC-016 §4.3 step 5a, §7.10): the others settle
+     again and the held ones wait.
+5. **Operator decisions.** `GET /admin/accounts/card-review` (operator key)
+   lists the accounts on hold with their reasons, `hold_version`, counts and
+   amounts, and under `held_payouts` the `ready` rows that wait (payout id,
+   provider id, amounts, reason); `?account_id=` returns one account with its
+   disputes, blocked cards and past decisions. `POST
+   /admin/accounts/card-review/credits` takes `{"account_id", "action",
+   "provider_credits", "hold_version", "limit_provider_credits" (optional),
+   "confirm": true, "reason"}` and an `Idempotency-Key`:
+   - `release`: the held credits, unsettled or in a `ready` row, mature by age
+     alone. A release covers the reasons up to `hold_version` only, and a dispute
+     among them that is lost later stays covered. A reason that
+     starts later holds the credits that are still unpaid again, and they can
+     then be decided again. Credits of later requests are held.
+   - `void`: the unsettled held credits stay out of every payout for good.
+     Refused with `409 dispute_open` before every dispute is decided. Credits in
+     a `ready` row are released from it first (§7.10).
+   - With `limit_provider_credits` the decision is partial: it covers held
+     credits one after the other while their sum stays within the limit, a
+     release from the oldest and a void from the newest.
+     `409 limit_too_small` when that is none. The other credits stay held.
+
+   `provider_credits` MUST equal the whole amount the action could cover (`409
+   amount_changed`) and `hold_version` the current hold version (`409
+   hold_changed`), so a dispute that opens after the read refuses the decision.
+   `409 nothing_held` when there is nothing to cover. Each decision is one row
+   of the append-only table `card_funding_decisions`, and the resolution of a
+   credit can change only together with such a row; a voided credit never
+   changes again. Repeating a request returns its first result, and the same key
+   with other content, also with other `dispute_ids` for a card, is `409
+   idempotency_key_reused`. A `ready` row whose transfer is signed and not
+   abandoned is on its way: its credits are in no amount, list or decision here.
+6. **Alerts.** The coordinator logs:
+   - `card_hold_started` (severity=PAGE) once for every reason that starts, and
+     once more when a hold that kept back nothing at that time does so later,
+     as the charge of a running request can;
+   - `card_dispute_lost` (severity=PAGE) once when a dispute closes as `lost`;
+   - `card_hold_decision_due` (severity=WARN) once every 24 hours while holds
+     older than a day keep credits back.
+
+   They carry the counts and amounts of the held credits, unsettled and in
+   `ready` rows; the first two also carry `hold_version` and `dispute_ids`. They
+   name no account and repeat no operator text. What is due is read from the
+   database on each webhook and once a minute, and is recorded after it was
+   logged, so a failed read or a restart repeats an alert and never loses one.
+7. **Settled credits.** The rule never applies to a credit with `settled = 1`.
+   A changed period leaves existing payout rows and their revalidation as they
+   are. A hold does not change a settled credit; the runner releases a `ready`
+   row that has one (§7.10). A row it cannot release waits unsent, and a claim
+   after a confirmed transfer ignores the hold.
+8. **Views.** `spec022_qualified_request_credits` holds the credits that meet
+   every other payable condition. `spec022_payable_request_credits` holds those
+   of them that are settled or mature. Settlement, payout revalidation, provider
+   earnings, creator earnings and the settled ledger rollup read the payable
+   view, so a deferred credit is not shown as payable. The buyer charge of a
+   prepaid hold, §11.1, §11.2, §11.3, the explorer, pool proofs and evidence
+   retention read the qualified view: a deferral changes neither what a buyer
+   pays nor the ledger totals. The §11.1 summary reports the difference as
+   `maturing_provider_credits` (waiting for age) and `held_provider_credits`
+   (payment holds), and credits an operator voided as `voided_provider_credits`.
+9. **Earnings rollup.** Each bucket also keeps its ageing and held amounts and
+   the time its first ageing credit matures. §11.1 and §11.4 read these, so a
+   request costs the provider's buckets and never a scan of its credits. A bucket
+   with immature credits goes stale when the earliest of them matures, so cached
+   earnings change at that time without a write. A hold that starts or ends and an
+   operator decision mark the buckets of the credits they change in the same
+   transaction, and the refresher computes them shortly after. When a matured
+   bucket waited more than five minutes for that, the waiting amounts are omitted,
+   because the live figures already count its matured credits. The migration keeps
+   the buckets an earlier version filled when no credit is marked and no minimum
+   age is set: both definitions then select the same credits.
+10. **Evidence.** SPEC-022 R-15 retention may archive the evidence of a deferred
+   credit. Its tombstone keeps the credit qualified, so it settles after its
+   period.
+11. **Compatibility.** The migration is additive; existing rows are unchanged.
+   Credits from before v0.6.78, and credits a binary from before it writes, are
+   not recorded as card-funded and follow `min_credit_age_hours` only. Such a
+   binary does not apply this section: before one is started,
+   `settlement.job_enabled`, `payout.enabled` and `billing.ledger_rollup.enabled`
+   MUST be `false`.
+
+### 7.10 Release of a voided payout row (v0.6.79)
+
+A void of a `ready` payout row (SPEC-016 §4.6a) releases its source
+credits in the same transaction, so that a later settlement pays them exactly
+once.
+
+1. The transaction records every source credit in the append-only table
+   `ledger_payout_void_releases`, sets the row to `voided`, then clears
+   `settled` and `settlement_id` of those credits. No money field of a credit or
+   of the voided row changes.
+2. A release row can be inserted only while its payout row is `ready` and the
+   credit is settled into it. `trg_lrc_settled_link_immutable` allows clearing
+   the link only for a credit with such a row whose payout row is `voided`. A
+   credit of a `consumed` row can therefore never be unlinked, nor one of a row
+   voided any other way.
+3. A released credit is an ordinary unsettled credit: every rule of §7 applies
+   when a later window selects it. A credit that fails the source check, or is
+   on hold, stays out for as long as it does. The voided window itself is not
+   settled again; the next window carries the credits. They met the minimum
+   once, so a provider with a released credit settles whatever its total above zero is, and
+   a row below `settlement.min_payout_credits` records `min_payout_credits = 0`.
+   A credit inside a held compute-integrity hold (SPEC-022 R-16) waits for that
+   hold once it is unsettled; the void reports such credits separately.
+4. A row whose source credits were rolled up (SPEC-022 R-15.11) cannot be
+   voided. Therefore only the credits of a `consumed` row roll up. A `ready` row
+   whose credits were rolled up earlier is sent as before.
+5. The payout runner uses the same path for a `ready` row that has a source
+   credit on hold or no longer payable and no transfer attempt (SPEC-016 §4.3
+   step 5a), so that one such credit does not delay the others.
+6. A §9.5b.1 compensation row has no source credits and cannot be voided.
 
 ## 8. Multi-attempt attribution (D10)
 
@@ -2502,6 +2669,9 @@ Admin endpoints share the existing `/admin/*` operator-key protection and rate-l
   "current_window_provider_credits": 525000,
   "pending_payout_count": 2,
   "pending_payout_credits": 1010000,
+  "maturing_provider_credits": 90000,
+  "held_provider_credits": 0,
+  "voided_provider_credits": 0,
   "quarantined_count": 0,
   "fault_count": 3,
   "last_reconciliation_delta_credits": 0
@@ -2576,7 +2746,7 @@ No HTML, chart markup, Slack payload, or email body is returned.
 ```
 
 `delta_gross_credits` MUST be 0 for a clean H-005 range. v0.5
-computes included rows through `spec022_payable_request_credits`:
+computes included rows through `spec022_qualified_request_credits` (§7.9):
 force-void rows stay excluded, while held force-credit rows enter
 only after maturity. The `rows_force_resolved_in_range` field is
 mandatory and counts `force_void` and `force_credit` resolutions
@@ -2629,7 +2799,12 @@ No HTML, chart markup, Slack payload, or email body is returned.
   "usdc_pending": 0.64,
   "usdc_lifetime": 0.64,
   "payouts_enabled": false,
-  "last_paid_job_at_utc": "2026-05-24T19:49:00Z"
+  "last_paid_job_at_utc": "2026-05-24T19:49:00Z",
+  "maturing_credits": 90000,
+  "usdc_maturing": 0.09,
+  "maturing_earliest_at_utc": "2026-06-20T08:12:00Z",
+  "held_credits": 0,
+  "usdc_held": 0
 }
 ```
 
@@ -2648,10 +2823,21 @@ or payout.
 the current UTC day and `usdc_week` starts Monday 00:00 UTC. `payouts_enabled`
 is the coordinator's `payout.enabled`; when it is false no payout run will pay
 `usdc_pending`, and clients MUST NOT say or imply that one will.
-`last_paid_job_at_utc` is the RFC3339 UTC time of the newest payable request
-(`spec022_payable_request_credits`, `provider_credits > 0`) in the last 7 days;
+`last_paid_job_at_utc` is the RFC3339 UTC time of the newest credited request
+(`spec022_qualified_request_credits`, `provider_credits > 0`) in the last 7 days;
 it is omitted when there is none (the read is bounded so it never scans a
 provider's whole history).
+
+`maturing_credits` and `usdc_maturing` (v0.6.79) are the provider's earned
+credits that wait for their maturity period (§7.9), `held_credits` and
+`usdc_held` those that wait for a payment hold; no other figure of the response
+includes them. Credits an operator voided are left out. A request with
+`from`/`to` does not limit them. `maturing_earliest_at_utc` is when the first of
+the maturing credits matures; it is omitted when there is none. The five fields
+come from the earnings rollup (§7.9 item 9). They are additive: clients MUST
+ignore fields they do not know, and the coordinator omits all five while the
+rollup is being rebuilt or lags behind (§7.9 item 9). A client
+that shows them MUST NOT present them as payable.
 
 **401 JSON error example:**
 
@@ -3073,11 +3259,11 @@ Concrete touch-list:
 
 | Reader | v0.3.3 filter | v0.5 filter |
 |---|---|---|
-| §11.1 `total_gross_credits`, `total_provider_credits`, `total_operator_credits`, `current_window_provider_credits` | `WHERE quarantined=0` | use `spec022_payable_request_credits` |
+| §11.1 `total_gross_credits`, `total_provider_credits`, `total_operator_credits`, `current_window_provider_credits` | `WHERE quarantined=0` | use `spec022_qualified_request_credits` (§7.9) |
 | §11.1 `quarantined_count` | `WHERE quarantined=1` | `WHERE OPEN_PREDICATE` — narrows to exclude voided rows |
-| §11.2 per-provider rollup credits | `WHERE quarantined=0` | use `spec022_payable_request_credits` |
+| §11.2 per-provider rollup credits | `WHERE quarantined=0` | use `spec022_qualified_request_credits` (§7.9) |
 | §11.2 per-provider `quarantined_count` | `WHERE quarantined=1` | `WHERE OPEN_PREDICATE` |
-| §11.3 reconcile `provider_gross_credits`, `buyer_equivalent_credits` | `WHERE quarantined=0` | use `spec022_payable_request_credits` |
+| §11.3 reconcile `provider_gross_credits`, `buyer_equivalent_credits` | `WHERE quarantined=0` | use `spec022_qualified_request_credits` (§7.9) |
 | §11.3 reconcile `rows_quarantined` | `WHERE quarantined=1` | `WHERE OPEN_PREDICATE` |
 | §11.4 `/providers/{id}/earnings` `total_credits`, `current_window_credits` | `WHERE quarantined=0` | use `spec022_payable_request_credits` |
 | §7 settlement sweep | `WHERE quarantined=0` | materialize one run-local eligible set equivalent to `spec022_payable_request_credits`, plus §7.4.1 old-window protection |
@@ -3190,6 +3376,8 @@ Config changes affect only new request-credit rows.
 | `rewards.rate_card.<model>.prompt_cache_hit_credits_per_mtok` | integer | *unset* → prompt rate | enumerated model cache-hit rate (SPEC-024); unset ⇒ full prompt rate |
 | `settlement.cadence_days` | integer | `7` | weekly cadence |
 | `settlement.min_payout_credits` | integer | `500000` | threshold |
+| `settlement.min_credit_age_hours` | integer | `0` | §7.9 age every provider credit reaches before it settles; 0 is off; at most 8760; SIGHUP-reloadable |
+| `settlement.card_funded_hold_hours` | integer | `720` | §7.9 the same for credits of card-funded requests; 0 is off; at most 8760; SIGHUP-reloadable. Payment holds (§7.9 item 4) apply whatever the value |
 | `settlement.startup_reconcile_window_hours` | integer | `24` | startup scan window |
 | `settlement.nightly_reconcile_window_days` | integer | `7` | nightly scan window |
 | `settlement.recovery_grace_seconds` | integer | `30` | recovery scan grace cutoff |
@@ -4391,7 +4579,7 @@ PARTIAL — credit-arm pending v0.5.
 
 - Type: INTEGER.
 - Constraint: NOT NULL CHECK(min_payout_credits >= 0).
-- Meaning: threshold snapshot.
+- Meaning: threshold snapshot; 0 for a row that settled below it (§7.10).
 - Update rule: insert only.
 - Verification: schema introspection MUST find this exact column contract or a stricter equivalent.
 

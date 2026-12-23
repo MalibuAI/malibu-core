@@ -289,15 +289,15 @@ func (Store) Overview(ctx context.Context, q ReadDB, from, to time.Time) (map[st
 	// matured force-credit rows count while force-void and held
 	// force-credit rows remain excluded.
 	ledgerRows, err := queryMaps(ctx, q, `
-		SELECT COALESCE((SELECT SUM(provider_credits) FROM spec022_payable_request_credits WHERE ts_utc >= ? AND ts_utc < ?), 0)
+		SELECT COALESCE((SELECT SUM(provider_credits) FROM spec022_qualified_request_credits WHERE ts_utc >= ? AND ts_utc < ?), 0)
 		         -- SPEC-022 R-15.11: rolled-up hours wholly inside the window.
 		         + COALESCE((SELECT SUM(provider_credits) FROM ledger_settled_rollups WHERE hour_utc >= ? AND hour_utc < ?), 0) AS current_window_provider_credits,
 		       -- SPEC-022 R-15.11: lifetime totals add the rolled-up credits.
-		       COALESCE((SELECT SUM(gross_credits) FROM spec022_payable_request_credits), 0)
+		       COALESCE((SELECT SUM(gross_credits) FROM spec022_qualified_request_credits), 0)
 		         + COALESCE((SELECT SUM(gross_credits) FROM ledger_settled_rollups), 0) AS total_gross_credits,
-		       COALESCE((SELECT SUM(provider_credits) FROM spec022_payable_request_credits), 0)
+		       COALESCE((SELECT SUM(provider_credits) FROM spec022_qualified_request_credits), 0)
 		         + COALESCE((SELECT SUM(provider_credits) FROM ledger_settled_rollups), 0) AS total_provider_credits,
-		       COALESCE((SELECT SUM(gross_credits - provider_credits) FROM spec022_payable_request_credits), 0)
+		       COALESCE((SELECT SUM(gross_credits - provider_credits) FROM spec022_qualified_request_credits), 0)
 		         + COALESCE((SELECT SUM(gross_credits - provider_credits) FROM ledger_settled_rollups), 0) AS total_operator_credits,
 		       COALESCE((SELECT COUNT(*) FROM ledger_payout_ready WHERE status = 'ready'), 0) AS pending_payout_count,
 		       COALESCE((SELECT SUM(provider_credits) FROM ledger_payout_ready WHERE status = 'ready'), 0) AS pending_payout_credits,

@@ -27,6 +27,7 @@ type GenesisPaidCreditRow struct {
 
 type genesisBillingTables struct {
 	spec022PayableCredits         bool
+	spec022QualifiedCredits       bool
 	ledgerRequestCredits          bool
 	requestLog                    bool
 	prepaidHolds                  bool
@@ -1059,6 +1060,12 @@ func queryGenesisRawCreditsWindow(
    )`
 	}
 
+	// Points follow qualified work; when a credit becomes payable to the
+	// provider (SPEC-005 §7.9) does not matter here.
+	creditsView := payableCreditsView
+	if flags.spec022QualifiedCredits {
+		creditsView = qualifiedCreditsView
+	}
 	var args []any
 	var ctePrefix, fromClause, tsFilter string
 	if flags.ledgerRequestCredits && loTS != "" && hiTS != "" {
@@ -1075,10 +1082,10 @@ WITH target_ids AS MATERIALIZED (
 		args = append(args, loTS, hiTS)
 		fromClause = `
   FROM target_ids t
-  JOIN spec022_payable_request_credits lrc ON lrc.id = t.id`
+  JOIN ` + creditsView + ` lrc ON lrc.id = t.id`
 	} else {
 		fromClause = `
-  FROM spec022_payable_request_credits lrc`
+  FROM ` + creditsView + ` lrc`
 		if loTS != "" {
 			tsFilter += "\n   AND lrc.ts_utc >= ?"
 			args = append(args, loTS)
@@ -1390,7 +1397,8 @@ func inspectGenesisBillingTables(ctx context.Context, q sqlQuerier) (genesisBill
 		return genesisBillingTables{}, err
 	}
 	return genesisBillingTables{
-		spec022PayableCredits:         present["spec022_payable_request_credits"],
+		spec022PayableCredits:         present[payableCreditsView],
+		spec022QualifiedCredits:       present[qualifiedCreditsView],
 		ledgerRequestCredits:          present["ledger_request_credits"],
 		requestLog:                    present["request_log"],
 		prepaidHolds:                  present["prepaid_holds"],

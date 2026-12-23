@@ -118,7 +118,7 @@ SELECT request_id, charged_credits FROM prepaid_holds
 func activityTables(ctx context.Context, db ActivityQueryer) (map[string]bool, error) {
 	rows, err := db.QueryContext(ctx, `
 SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name IN (
-  'prepaid_holds', 'request_log', 'ledger_request_credits', 'spec022_payable_request_credits',
+  'prepaid_holds', 'request_log', 'ledger_request_credits', 'spec022_payable_request_credits', 'spec022_qualified_request_credits',
   'ledger_provider_identity_snapshots', 'ledger_config_snapshots',
   'routed_billing_charges', 'routed_holds', 'media_billing_charges', 'media_holds', 'prepaid_request_keys')`)
 	if err != nil {
@@ -148,13 +148,17 @@ type fleetCreditRow struct {
 }
 
 // fleetCacheSavings sums, per logical request, the cache savings of each of
-// its payable fleet attempts. Payable is billing's own view
-// (spec022_payable_request_credits), the rows a prepaid charge sums.
+// its qualified fleet attempts: billing's own view
+// (spec022_qualified_request_credits), the rows a prepaid charge sums, or the
+// payable view in a database that predates it.
 func fleetCacheSavings(ctx context.Context, db ActivityQueryer, accountID string, ids []any, placeholders string, tables map[string]bool) (map[string]int64, error) {
 	source := `ledger_request_credits`
 	payableFilter := `lrc.quarantined = 0`
-	if tables["spec022_payable_request_credits"] {
-		source, payableFilter = `spec022_payable_request_credits`, `1 = 1`
+	switch {
+	case tables[qualifiedCreditsView]:
+		source, payableFilter = qualifiedCreditsView, `1 = 1`
+	case tables[payableCreditsView]:
+		source, payableFilter = payableCreditsView, `1 = 1`
 	}
 	snapshotCol := `NULL`
 	if tables["ledger_provider_identity_snapshots"] && tables["ledger_config_snapshots"] {

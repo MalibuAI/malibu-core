@@ -475,7 +475,7 @@ SELECT a.route_snapshot_id,
        ` + poolProvenFinalitySQL("srv") + `,
        EXISTS (
            SELECT 1
-             FROM spec022_payable_request_credits p
+             FROM spec022_qualified_request_credits p
             WHERE p.request_id = a.request_id
               AND p.attempt_n = a.attempt_n
               AND p.provider_id = a.provider_id

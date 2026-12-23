@@ -112,7 +112,7 @@ func TestServedModelDispatchColumnMigrationIsAdditiveAndIdempotent(t *testing.T)
 	if _, err := store.MirrorPendingRouteSnapshots(ctx, 10); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.ExecContext(ctx, `DROP VIEW spec022_payable_request_credits`); err != nil {
+	if _, err := store.db.ExecContext(ctx, `DROP VIEW spec022_payable_request_credits; DROP VIEW spec022_qualified_request_credits`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.ExecContext(ctx, `ALTER TABLE settlement_route_snapshots DROP COLUMN served_model_dispatch`); err != nil {

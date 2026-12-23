@@ -326,7 +326,7 @@ type ledgerRollupBundle struct {
 
 // collectLedgerRollupBundle reads one request and reports why it must stay
 // hot ("" when it may roll up). A request rolls up only when every credit is
-// settled into a ready or consumed payout whose window ended at or before
+// settled into a consumed payout whose window ended at or before
 // cutoff, is payable, unquarantined, with no quarantine resolution or ceiling
 // restatement, and is tombstoned by a deleted evidence archive.
 func collectLedgerRollupBundle(ctx context.Context, q evidenceQueryer, requestID string, cutoff time.Time) (ledgerRollupBundle, string, error) {
@@ -414,7 +414,12 @@ SELECT EXISTS (SELECT 1 FROM settlement_evidence_retention_holds WHERE request_i
 			return b, "payout_missing", nil
 		}
 		status, _ := p.str("status")
-		if status != "ready" && status != "consumed" {
+		if status == "ready" {
+			// The credits stay single until the payout is paid: until then
+			// some of them may have to be released from it (SPEC-005 §7.10).
+			return b, "payout_not_consumed", nil
+		}
+		if status != "consumed" {
 			return b, ledgerRollupSkipPayoutVoided, nil
 		}
 		endText, _ := p.str("window_end_utc")
@@ -696,10 +701,10 @@ func (s *Store) exportLedgerRollupArchive(ctx context.Context, opts LedgerRollup
 	}
 	// Phase 2: walk payouts from the cursor. The cursor only passes payouts
 	// that can gain no more credits and are fully walked: consumed and voided
-	// ones in an unbroken run from the cursor. A ready payout (settlement may
-	// still add credits to it) or a too-recent one is walked again by later
-	// runs, and the walk goes on past it to older-window payouts with larger
-	// ids.
+	// ones in an unbroken run from the cursor. A ready payout (its credits
+	// roll up once it is consumed) or a too-recent one is looked at again by
+	// later runs, and the walk goes on past it to older-window payouts with
+	// larger ids.
 	state := ledgerRollupWalk{cursor: cursor, partialPayout: partialPayout, partialRequest: partialRequest}
 	pos, advance := cursor, true
 walk:
@@ -736,7 +741,7 @@ SELECT id, provider_id, window_end_utc, status FROM ledger_payout_ready
 				}
 				continue
 			}
-			if perr != nil || end.After(cutoff) {
+			if perr != nil || end.After(cutoff) || status != "consumed" {
 				advance = false
 				continue
 			}
@@ -789,10 +794,8 @@ SELECT DISTINCT request_id FROM ledger_request_credits
 			if state.partialPayout == id {
 				state.partialPayout, state.partialRequest = 0, ""
 			}
-			if advance && status == "consumed" {
+			if advance {
 				state.cursor = id
-			} else {
-				advance = false
 			}
 		}
 	}

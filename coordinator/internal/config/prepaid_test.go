@@ -420,3 +420,31 @@ prepaid:
 		t.Fatalf("validatePrepaid: %v", err)
 	}
 }
+
+func TestPrepaidStripeTopUpLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		yaml       string
+		day, month int64
+		ok         bool
+	}{
+		{"unset", ``, 500_000_000, 2_000_000_000, true},
+		{"off", "topup_limit_24h_credits: 0\ntopup_limit_30d_credits: 0", 0, 0, true},
+		{"set", "topup_limit_24h_credits: 9000000\ntopup_limit_30d_credits: 50000000", 9_000_000, 50_000_000, true},
+		{"negative", "topup_limit_24h_credits: -1", -1, 2_000_000_000, false},
+		{"below the minimum top-up", "topup_limit_30d_credits: 8990000", 500_000_000, 8_990_000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stripe := PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_test123"}
+			if err := yaml.Unmarshal([]byte(tc.yaml), &stripe); err != nil {
+				t.Fatal(err)
+			}
+			if stripe.EffectiveTopUpLimit24hCredits() != tc.day || stripe.EffectiveTopUpLimit30dCredits() != tc.month {
+				t.Fatalf("limits %d / %d", stripe.EffectiveTopUpLimit24hCredits(), stripe.EffectiveTopUpLimit30dCredits())
+			}
+			if err := (Config{Prepaid: PrepaidConfig{Stripe: stripe}}).validatePrepaid(); (err == nil) != tc.ok {
+				t.Fatalf("validatePrepaid() err = %v, want ok=%v", err, tc.ok)
+			}
+		})
+	}
+}

@@ -91,6 +91,7 @@ SELECT lpr.id, lpr.provider_id, lpr.gross_credits,
    AND ppa.payout_allowed = 1
    AND ppa.registered_against_hot_wallet = ?
  WHERE lpr.status = 'ready'
+   AND lpr.id > ?
    AND (ppa.pending_until_utc IS NULL
         OR ppa.pending_until_utc <= ?
         OR ppa.rotated_from IS NOT NULL)
@@ -111,7 +112,12 @@ type ReadyRow struct {
 
 // SelectReadyPayouts runs the §4.3 step 1 SELECT.
 func SelectReadyPayouts(ctx context.Context, db *sql.DB, hotWallet, nowUTC string, limit int) ([]ReadyRow, error) {
-	rows, err := db.QueryContext(ctx, selectReadyPayoutsSQL, nowUTC, hotWallet, nowUTC, limit)
+	return selectReadyPayoutsAfter(ctx, db, hotWallet, nowUTC, 0, limit)
+}
+
+// selectReadyPayoutsAfter is the page of ready rows with an id above afterID.
+func selectReadyPayoutsAfter(ctx context.Context, db *sql.DB, hotWallet, nowUTC string, afterID int64, limit int) ([]ReadyRow, error) {
+	rows, err := db.QueryContext(ctx, selectReadyPayoutsSQL, nowUTC, hotWallet, afterID, nowUTC, limit)
 	if err != nil {
 		return nil, err
 	}

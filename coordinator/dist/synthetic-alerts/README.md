@@ -47,10 +47,11 @@ undecidable — an AST scanner that tries to follow the event name and severity
 through helpers, structs, closures, and threaded parameters can always be fooled
 by one more indirection. So the test does **not** analyse emission. It is
 **style-agnostic**: it scans every non-test `.go` file under
-`coordinator/internal/payout/` (recursively) and
-`coordinator/cmd/coordinator/` for every identifier-shaped string literal
-matching `^(payout_|provider_payout_)[a-z0-9_]+$`, and requires **each** to be
-classified as exactly one of:
+`coordinator/internal/payout/` (recursively),
+`coordinator/cmd/coordinator/` and `coordinator/internal/prepaid/stripe.go` for
+every identifier-shaped string literal matching
+`^(payout_|provider_payout_|card_hold_|card_dispute_)[a-z0-9_]+$`, and requires
+**each** to be classified as exactly one of:
 
 1. a catalogued **alert** event → `catalog.tsv`, or
 2. a reviewed **non-alert** string → `non-alert-allowlist.txt`.
@@ -124,7 +125,7 @@ To re-test a single event after fixing a matcher:
 The catalog is not a static hand-maintained list that can drift from the code.
 `synthetic_alerts_catalog_test.go` runs in CI and:
 
-- **FAILS closed on any unclassified `payout_`/`provider_payout_` identifier
+- **FAILS closed on any unclassified `payout_`/`provider_payout_`/`card_hold_`/`card_dispute_` identifier
   literal** in the scanned source — it must be an alert (`catalog.tsv`) or a
   reviewed non-alert (`non-alert-allowlist.txt`). This is the load-bearing
   guarantee: a new alert event introduces a new literal, which cannot ship

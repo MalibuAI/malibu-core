@@ -1,10 +1,9 @@
 # SPEC-016 — Provider payout pipeline (USDC on Base)
 
-**Version:** 0.1.28 (2026-12-22, draft — §3.3 rotation fallback rule:
-`rotated_from` is always the last address that completed its cooling-off,
-and a request for the unchanged address is a 200 `"status":"unchanged"`
-that leaves the row as it is.
-Prior: 0.1.27 (2026-12-05, #2617 pre-enable payout fixes).)
+**Version:** 0.1.30 (2026-12-23, draft — §4.6a void names its row and
+releases the source credits; §4.3 rows that cannot be sent do not use the run
+limit; step 5a payment holds and the release of rows that wait for them.
+Prior: 0.1.28 (2026-12-22, §3.3 rotation fallback rule).)
 **Status:** Draft (IMPL merged via PR #164, default-off — `payout.enabled=false`
 everywhere until the operator funds the hot wallet and discharges the eight
 §9 prerequisites; flipping the flag is an operator decision gated on §9.
@@ -64,6 +63,26 @@ git-history-only). The change-log entries below are one-liners per
 version pointing at the corresponding audit file. Per
 [[feedback-spec-audit-file-convention]], audit narrative does NOT
 live in this SPEC body.
+
+**v0.1.30 (2026-12-23, draft — void release and unsendable rows):**
+Normative: (1) §4.6a — the request carries `provider_id` and
+`provider_credits`, which must match the row; a void releases the source
+credits (SPEC-005 §7.10). (2) §4.3 step 1 — `max_rows_per_run` counts the rows
+a cycle works on, not rows that cannot be sent. (3) §4.3 step 5a — runs before
+the cap and balance checks. A row with a source credit on a payment hold
+(SPEC-005 §7.9) or no longer payable, and without a transfer attempt, is voided
+and its credits released, event `payout_ready_released`. Any other row that
+fails the check waits, is checked again after an hour and pages once per
+24 hours; table `payout_source_checks` (migration 0016).
+
+**v0.1.29 (2026-12-23, draft — pre-send check and operator void):**
+Normative: (1) §4.3 step 5a — the source-credit check of
+`ClaimPayoutReady` also runs in the transaction that allocates an attempt,
+before anything is signed. (2) §4.6a (new) — `POST
+/admin/payout/void-ready` voids a `ready` payout row that never had a
+transfer attempt; table `payout_ready_voids` (migration 0015), event
+`payout_ready_voided`. (3) §7.1 — `payout_invariant_violation` gains
+`where='source_credit_mismatch'`.
 
 **v0.1.28 (2026-12-22, draft — §3.3 rotation fallback rule):**
 Normative: (1) §3.1/§3.3/§3.5 — on rotation, `rotated_from` is set to the
@@ -1173,7 +1192,7 @@ pipeline is off. Registration-only mode MUST ALSO mount the
 - open payout RPC connections;
 - acquire the payout runner lease;
 - mount execution-only admin routes (`run-now`, `abandon-attempt`,
-  `record-funding`, `record-orphan`) or `GET /providers/{id}/payouts`.
+  `void-ready`, `record-funding`, `record-orphan`) or `GET /providers/{id}/payouts`.
 
 Cooling-off, EIP-712 verification, denylist, `runtime.registration_paused`
 (read + write via §6.4.1), rate limits, and §3.4 audit/alert
@@ -1225,6 +1244,12 @@ any step on error and logging structurally:
     ORDER BY lpr.id ASC
     LIMIT :max_rows_per_run;
    ```
+
+   (v0.1.30) `max_rows_per_run` counts the rows a cycle works
+   on. The runner reads the rows in pages of this SELECT, each
+   with `lpr.id` above the last one read, and stops when that
+   many rows were worked on or none is left. Rows it leaves
+   without working on them (step 5a) do not count.
 
    The `registered_against_hot_wallet = :hot_wallet` clause
    excludes rows that were registered against a prior hot
@@ -1372,6 +1397,52 @@ any step on error and logging structurally:
    the identity at the write site closes the window. The
    `where='amount_credit_mismatch'` enum value is added
    to §7.1's `payout_invariant_violation` enum table.
+
+   **Step 5a — source-credit check (NORMATIVE — v0.1.30).**
+   In the same transaction, before the step 4 per-day cap,
+   the balance check and the `INSERT` on `payout_attempts`,
+   the IMPL MUST run the source-credit check that
+   `ClaimPayoutReady` runs after confirmation: every credit
+   settled into the row is payable to its provider inside
+   its window, and the row's count and sums equal theirs.
+   - Row no longer `ready` (voided or consumed since step
+     1): skip it. No attempt, no nonce, no event.
+   - A source credit on a payment hold (SPEC-005 §7.9 item
+     4), or no longer payable: when the row has no
+     `payout_attempts` row of any kind and its source
+     credits were not rolled up, the runner voids it in this
+     transaction through the §4.6a path, with actor
+     `payout_runner` and key `auto_release:<payout_id>`.
+     The released credits settle again in the next
+     settlement run, exactly once and whatever their sum
+     (SPEC-005 §7.10), and the withheld ones wait. The
+     runner applies no minimum of its own. Emit `payout_ready_released` and continue.
+   - A source credit on hold in any other row: leave the row
+     `ready` and unsent and continue. No event per row;
+     `payout_run_finished` counts it in `on_hold`, and card
+     review lists it (SPEC-005 §7.9 item 5).
+   - Any other mismatch: leave the row `ready` and unsent,
+     emit `payout_invariant_violation
+     where='source_credit_mismatch'` at most once per row
+     per 24 hours, and continue. The operator corrects the
+     source credits or voids the row (§4.6a).
+   A row that this step leaves is recorded in
+   `payout_source_checks` and checked again after one hour,
+   or in the next cycle when something that can end the
+   failure changed: a card review decision, the end of a
+   hold, a quarantine resolution or the row itself. Which ledger rows can hold the row's
+   source credits is read on a read connection before the
+   transaction, so the check under the write lock reads only those.
+   Rows left by this step and rows over the per-payout cap
+   do not count toward `max_rows_per_run`: the cycle reads
+   further `ready` rows in `id` order in their place.
+   A §9.5b.1 compensation row has no source credits by
+   design. Both checks accept it: its amount was bound to
+   the orphaned transfer when it was inserted.
+   Rebroadcast of an attempt that is already signed is not
+   checked again; its nonce is in use and §4.6 applies.
+   `ClaimPayoutReady` keeps its own check after
+   confirmation.
 
    **Cancel-handling pre-check (NORMATIVE — closes
    codex round-14 MAJOR-1's confused-deputy class).**
@@ -2200,6 +2271,49 @@ the exact bytes. Re-signing is FORBIDDEN.
   Until this endpoint is called for a gap-causing nonce, the
   runner halts at the next cadence cycle and emits
   `payout_nonce_gap`. No automatic gap-filling.
+
+### 4.6a Operator void of a ready row (v0.1.30)
+
+`POST /admin/payout/void-ready` (operator key) takes a `ready` payout row
+out of the pipeline before it is sent.
+
+```
+Idempotency-Key: <required, at most 500 characters>
+{"payout_id": 123, "provider_id": "mp-example", "provider_credits": 900000,
+ "confirm": true, "reason": "<1 to 500 characters>"}
+```
+
+A key that starts with `auto_release:` is reserved for the runner (§4.3 step 5a)
+and is refused, as is a reason with control characters.
+
+| Status | Body | When |
+|---|---|---|
+| 200 | `payout_id, provider_id, provider_credits, released_credit_count, released_provider_credits, withheld_credit_count, withheld_provider_credits, integrity_held_credit_count, integrity_held_provider_credits, voided_at_utc` | voided, or the same request repeated under its key |
+| 400 | `missing_field`, `bad_format` | a field or the key is missing or malformed |
+| 404 | `not_found` | no such row |
+| 409 | `row_mismatch` | `provider_id` or `provider_credits` is not the row's |
+| 409 | `attempt_exists` | any `payout_attempts` row exists for it, abandoned and cancel attempts included |
+| 409 | `not_ready` | already consumed or voided |
+| 409 | `sources_rolled_up` | the source credits are kept only as aggregates (SPEC-005 §7.10) |
+| 409 | `compensation_row` | a §9.5b.1 compensation row; it has no source credits to release |
+| 409 | `idempotency_key_reused` | the key belongs to a request with other content |
+
+The checks, the `ready -> voided` update, the release of the source credits and
+the insert into the append-only table `payout_ready_voids` (payout, provider,
+amounts, the credits of each group below, window, reason, actor, key, time) MUST be one `BEGIN IMMEDIATE` transaction. The runner allocates an
+attempt under the same lock and re-reads the row's status (§4.3 step 5a), so a
+void and a transfer of one row exclude each other and the endpoint has no
+runner-active gate. It is available while the runner is halted.
+
+A void is final for the row. Its source credits are released and a later
+settlement window pays them exactly once (SPEC-005 §7.10). `released_*` are the
+credits the next run settles, `withheld_*` those that fail the source check or are
+on a payment hold, and `integrity_held_*` the others, which are inside a held
+compute-integrity hold (SPEC-022 R-16). All are unsettled, and the last two groups
+stay out of settlement for as long as that lasts. This
+is the repair for a row that step 5a refuses. Every void of this endpoint emits
+`payout_ready_voided` at severity=PAGE; the reason is in `payout_ready_voids`
+only.
 
 ### 4.7 Reorg handling (record-only, NO consumed-row revert)
 
@@ -4076,7 +4190,7 @@ operator-key endpoints log actor=operator_key):
 | event | fields |
 |---|---|
 | `payout_run_started` | `run_id, ts_utc` |
-| `payout_run_finished` | `run_id, ts_utc, paid, capped, failed, skipped_no_addr, skipped_funds, error_text` |
+| `payout_run_finished` | `run_id, ts_utc, paid, capped, failed, skipped_no_addr, skipped_funds, on_hold (NEW v0.1.30), released (NEW v0.1.30), error_text` |
 | `payout_run_now_invoked` | `run_id, actor=operator_key, ts_utc` |
 | `payout_paid` | `run_id, payout_id, attempt_seq, provider_id, amount_usdc_base_units, tx_hash, block_number, nonce, ts_utc` |
 | `payout_failed` | `run_id, payout_id, attempt_seq, provider_id, stage, error_class, error_text, ts_utc` |
@@ -4097,6 +4211,8 @@ operator-key endpoints log actor=operator_key):
 | `payout_registration_resumed` (severity=PAGE) | `actor=operator_key, reason, ts_utc` |
 | `payout_nonce_gap` | `from_address, expected_nonce, observed_pending_nonce, ts_utc` |
 | `payout_attempt_abandoned` (severity=PAGE) | `payout_id, attempt_seq, nonce, cancel_self_transfer_tx_hash, cap_applied, reason, actor=operator_key, ts_utc` |
+| `payout_ready_voided` (severity=PAGE; NEW v0.1.29) | `payout_id, provider_id, provider_credits, released_credit_count, released_provider_credits, withheld_credit_count, withheld_provider_credits, integrity_held_credit_count, integrity_held_provider_credits, ts_utc` |
+| `payout_ready_released` (severity=WARN; PAGE when a source credit is not payable for another reason than a payment hold; NEW v0.1.30) | `run_id, payout_id, provider_id, provider_credits, released_credit_count, released_provider_credits, withheld_credit_count, withheld_provider_credits, integrity_held_credit_count, integrity_held_provider_credits, ts_utc` |
 | `payout_reorg_orphan_recorded` | `payout_id, attempt_seq, orphan_tx_hash, operator_resolution, compensation_settlement_id, reason, actor=operator_key, ts_utc` |
 | `payout_reorg_compensation_recorded` | `payout_id, attempt_seq, compensation_settlement_id, reason, actor=operator_key, ts_utc` |
 | `payout_funding_recorded` | `from_address, amount_base_units, tx_hash, block_number, source, operator_note, actor=operator_key, ts_utc` |
@@ -4104,7 +4220,7 @@ operator-key endpoints log actor=operator_key):
 | `payout_allowed_changed` | `provider_id, old_allowed, new_allowed, reason, actor=operator_key, ts_utc` |
 | `payout_signer_unavailable` | `from_address, error_class, ts_utc` |
 | `payout_broadcast_skipped_abandoned` (NEW v0.1.27; WARN log, no severity field) | `run_id, payout_id, attempt_seq, ts_utc` |
-| `payout_invariant_violation` (severity=PAGE) | `where (enum: 'amount_credit_mismatch' (NEW v0.1.20 round-20 C3 closure), 'attempt_row_missing_before_broadcast' (NEW v0.1.27), 'attempt_row_missing_during_sign', 'attempt_state_changed_during_sign', 'duplicate live attempt', 'runtime_flag missing', 'runtime_flags_bootstrap_sentinel_missing', 'stale_unbroadcast_attempt', 'trigger missing'), detail, ts_utc` |
+| `payout_invariant_violation` (severity=PAGE) | `where (enum: 'amount_credit_mismatch' (NEW v0.1.20 round-20 C3 closure), 'attempt_row_missing_before_broadcast' (NEW v0.1.27), 'attempt_row_missing_during_sign', 'attempt_state_changed_during_sign', 'duplicate live attempt', 'runtime_flag missing', 'runtime_flags_bootstrap_sentinel_missing', 'source_credit_mismatch' (NEW v0.1.29), 'stale_unbroadcast_attempt', 'trigger missing'), detail, ts_utc` |
 | `provider_payout_address_changed` | per §3.4 |
 | `provider_payout_address_change_rejected` | `reason, provider_id, src_ip, submitted_fingerprint, ts_utc` |
 | `provider_payout_address_rejected_unknown_provider` | `provider_id, submitted_fingerprint, src_ip, ts_utc` |
@@ -4789,6 +4905,11 @@ discharged:
      visibility into cap-trip churn)
    - `payout_failed` (PAGE)
    - `payout_attempt_abandoned` (PAGE)
+   - `payout_ready_voided` (PAGE — v0.1.29)
+   - `payout_ready_released` (WARN / PAGE — v0.1.30)
+   - `card_hold_started`, `card_dispute_lost` (PAGE) and
+     `card_hold_decision_due`, `card_dispute_card_reused`
+     (WARN), from SPEC-005 §7.9 and SPEC-052-R008
    - `payout_config_reloaded` (PAGE)
    - `payout_config_reload_rejected` (PAGE)
    - `payout_registration_paused` (PAGE — v0.1.6)
@@ -4901,10 +5022,12 @@ fresh session after this v0.1.x merges. That prompt will:
   `payout_signer_unavailable`, `payout_invariant_violation`)
   into `coordinator/internal/audit/store.go`. NOTE:
   `/admin/payout/abandon-attempt` (§4.6),
+  `/admin/payout/void-ready` (§4.6a),
   `/admin/payout/record-orphan` (§4.7), and
   `/admin/payout/record-funding` (§4.9) are IN-SCOPE for
   v0.1.x; the earlier-draft `/admin/payout/void`
-  status-mutating endpoint was removed in v0.1.1.
+  status-mutating endpoint was removed in v0.1.1, and §4.6a
+  covers only a row without any transfer attempt.
 - SPEC-005 vX.Y+1 candidate (HARD §9.5b prerequisite):
   add a `POST /admin/ledger/payout-ready` operator-key admin
   endpoint that inserts a fresh `ledger_payout_ready` row,

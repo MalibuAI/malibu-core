@@ -1,11 +1,19 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.24
+Version: v0.4.25
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.25 (2026-12-23)
+
+R-15.2 and R-15.6 name the view that retention reads,
+`spec022_qualified_request_credits` (SPEC-005 §7.9). R-15.11: credits roll up
+only once their payout is `consumed`; until then they stay single rows, so that a
+void can release each of them (SPEC-005 §7.10). Credits of a payout that is not
+paid therefore stay hot longer.
 
 ### v0.4.24 (2026-12-22)
 
@@ -2387,7 +2395,7 @@ eligible only when every one of the following holds:
 
 - it has at least one ledger credit;
 - every ledger credit for the request has `quarantined = 0`;
-- every credit is in `spec022_payable_request_credits`;
+- every credit is in `spec022_qualified_request_credits`;
 - every credit has no `ledger_quarantine_resolutions` row (no force-credit
   hold and no force-void);
 - every credit is either unsettled with no `settlement_id`, or settled with a
@@ -2561,7 +2569,8 @@ records:
 
 Readers MUST degrade gracefully on archived requests:
 
-- A tombstoned credit stays in `spec022_payable_request_credits`, so earnings
+- A tombstoned credit stays in `spec022_qualified_request_credits`, and in
+  `spec022_payable_request_credits` once it is mature (SPEC-005 §7.9), so earnings
   totals, payout revalidation, and admin totals do not change. Its archived
   evidence is immutable, so, as before archival, its payability does not
   depend on the `settled` stamp. The tombstone table is an input of the
@@ -2703,7 +2712,7 @@ holds:
    hold the audit history for `storage.audit_log_retention_days`
    (SPEC-002 R-7.10.2a).
 
-R-15.11. (v0.4.7) Settled ledger rollup. A request's ledger detail rows
+R-15.11. (v0.4.7, v0.4.25) Settled ledger rollup. A request's ledger detail rows
 (`ledger_request_credits`, `ledger_operator_credits`,
 `ledger_provider_identity_snapshots`, and its
 `settlement_evidence_archived_credits` tombstones) MAY leave the hot store
@@ -2712,7 +2721,7 @@ when every credit of the request:
 - is tombstoned by an evidence archive whose status is `deleted`;
 - is payable, unquarantined, with no quarantine resolution and no ceiling
   restatement; and
-- settled into a `ready` or `consumed` payout whose `window_end_utc` is at or
+- settled into a `consumed` payout whose `window_end_utc` is at or
   before the end of the window that has
   `billing.ledger_rollup.min_settlement_cycles` (default 5, at least 2, and
   at least 31 days at the cadence) completed windows after it, and at or
@@ -2739,7 +2748,8 @@ tombstone may be deleted only after its credit is.
 Readers MUST add the rollup rows, so their totals do not change:
 
 - payout revalidation counts a payout's rolled-up credits as payable source
-  credits of that payout, so a `ready` payout still claims;
+  credits of that payout, so a `ready` payout whose credits rolled up before
+  v0.4.25 still claims;
 - payable totals, provider totals, the provider earnings figures and their
   rollup buckets, reconcile provider gross, the explorer overview, and the
   SPEC-043-R010 creator earnings add the rollup rows of the provider, pool,
@@ -2750,7 +2760,8 @@ Readers MUST add the rollup rows, so their totals do not change:
   meet a row whose credit or identity snapshot left.
 
 A request the walk skips for a reason that can clear (evidence not yet
-archived, a credit not yet settled or in a too-recent window, `request_log`
+archived, a credit not yet settled, in a payout not yet `consumed` or in a
+too-recent window, `request_log`
 rows remaining, rows changed after export) is kept in `ledger_rollup_holds`,
 and every run re-checks the held requests before it walks payouts, so the
 payout cursor moving on never strands one. A request kept hot for good (a
@@ -2764,9 +2775,13 @@ free-space floor; `billing.ledger_rollup.enabled: false` (SIGHUP-reloadable)
 stops it at the next batch. It walks payouts from a persisted cursor and
 reads each payout's credits through the provider's time index, so it never
 walks the whole ledger. The cursor passes only payouts that can gain no more
-credits (consumed or voided) in an unbroken run; a `ready` payout, which a
-settlement rerun may still add credits to, and a too-recent one are walked
-again by later runs.
+credits (consumed or voided) in an unbroken run; a `ready` payout and a
+too-recent one are looked at again by later runs.
+
+Ledger growth (v0.4.25). The hot rows of a settled credit stay until its payout is
+`consumed` and the window rule above is met. A payout that is never sent keeps its
+rows hot without a limit, so the hot ledger grows with the credits of unpaid
+payouts, and shrinks again by the same rule once they are paid.
 
 R-15.2 and R-15.4 apply to the outbox and journal rows that still exist: a
 row already pruned under items 1 or 2 is neither a reason to keep a request

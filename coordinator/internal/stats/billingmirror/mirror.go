@@ -423,8 +423,12 @@ func FetchRequestCreditsThrough(ctx context.Context, db *sql.DB, startID, endID 
 }
 
 type requestCreditSourceCapabilities struct {
-	HasSettlementPolicyMode         bool
-	HasSpec022PayableView           bool
+	HasSettlementPolicyMode bool
+	HasSpec022PayableView   bool
+	// HasSpec022QualifiedView reports the SPEC-005 §7.9 view of credits that
+	// pass every payable rule but maturity; verification does not wait for
+	// maturity.
+	HasSpec022QualifiedView         bool
 	HasRequestedPrivacyMode         bool
 	HasEffectivePrivacyOutcome      bool
 	HasPositiveVerificationExcluded bool
@@ -444,6 +448,10 @@ func detectRequestCreditSourceCapabilities(ctx context.Context, db *sql.DB) (req
 		return requestCreditSourceCapabilities{}, err
 	}
 	hasPayable, err := sqliteObjectExists(ctx, db, "spec022_payable_request_credits")
+	if err != nil {
+		return requestCreditSourceCapabilities{}, err
+	}
+	hasQualified, err := sqliteObjectExists(ctx, db, "spec022_qualified_request_credits")
 	if err != nil {
 		return requestCreditSourceCapabilities{}, err
 	}
@@ -480,6 +488,7 @@ func detectRequestCreditSourceCapabilities(ctx context.Context, db *sql.DB) (req
 		HasVerifiedVerdicts:             hasVerdicts && hasScopeHash,
 		HasSettlementPolicyMode:         hasPolicy,
 		HasSpec022PayableView:           hasPayable,
+		HasSpec022QualifiedView:         hasQualified,
 		HasRequestedPrivacyMode:         hasRequestedPrivacyMode,
 		HasEffectivePrivacyOutcome:      hasEffectivePrivacyOutcome,
 		HasPositiveVerificationExcluded: hasPositiveVerificationExcluded,
@@ -511,6 +520,10 @@ func requestCreditsQuery(caps requestCreditSourceCapabilities, bounded bool) str
 	// but never verified (R-10.7).
 	verifiedExpr := "0"
 	if caps.HasSpec022PayableView && caps.HasVerifiedVerdicts {
+		creditsView := "spec022_payable_request_credits"
+		if caps.HasSpec022QualifiedView {
+			creditsView = "spec022_qualified_request_credits"
+		}
 		archivedVerified := ""
 		if caps.HasArchivedCredits {
 			archivedVerified = `
@@ -522,7 +535,7 @@ func requestCreditsQuery(caps requestCreditSourceCapabilities, bounded bool) str
 		verifiedExpr = fmt.Sprintf(`CASE
            WHEN %s = 'enforce'
             AND %s = 0
-            AND EXISTS (SELECT 1 FROM spec022_payable_request_credits payable WHERE payable.id = lrc.id)
+            AND EXISTS (SELECT 1 FROM %s payable WHERE payable.id = lrc.id)
             AND (EXISTS (
                 SELECT 1 FROM settlement_receipt_verdicts srv
                  WHERE srv.account_scope_hash = lrc.settlement_account_scope_hash
@@ -533,7 +546,7 @@ func requestCreditsQuery(caps requestCreditSourceCapabilities, bounded bool) str
                    AND srv.receipt_result = 'valid'
                    AND srv.settlement_outcome = 'verified')%s)
            THEN 1 ELSE 0
-       END`, policyExpr, positiveExcludedExpr, archivedVerified)
+       END`, policyExpr, positiveExcludedExpr, creditsView, archivedVerified)
 	}
 	rewardsExcludedExpr := "0"
 	if caps.HasRewardsExcluded {

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
 // mockClaimer captures ClaimPayoutReady invocations.
@@ -19,6 +21,25 @@ type mockClaimer struct {
 	calls   []claimCall
 	claimed bool
 	onCall  func()
+	// check answers RevalidatePayoutReadyTx; nil means ready and valid.
+	check *billing.PayoutReadyCheck
+}
+
+func (m *mockClaimer) PayoutSourceSpan(context.Context, int64) (*billing.PayoutSourceSpan, error) {
+	return nil, nil
+}
+
+func (m *mockClaimer) PayoutCheckInputs(context.Context, int64) (string, error) { return "", nil }
+
+func (m *mockClaimer) VoidPayoutReadyTx(context.Context, *sql.Conn, int64, *billing.PayoutSourceSpan) (billing.PayoutVoid, error) {
+	return billing.PayoutVoid{}, billing.ErrPayoutSourcesRolledUp
+}
+
+func (m *mockClaimer) RevalidatePayoutReadyTx(context.Context, *sql.Conn, int64, *billing.PayoutSourceSpan) (billing.PayoutReadyCheck, error) {
+	if m.check != nil {
+		return *m.check, nil
+	}
+	return billing.PayoutReadyCheck{Ready: true, SourcesValid: true}, nil
 }
 
 type claimCall struct {

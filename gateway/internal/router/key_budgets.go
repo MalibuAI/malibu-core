@@ -779,6 +779,21 @@ func coordinatorErrorCode(payload []byte) string {
 	return env.Error.Code
 }
 
+// coordinatorErrorMessage is the message of a coordinator error, or fallback
+// when it has none.
+func coordinatorErrorMessage(payload []byte, fallback string) string {
+	var env struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(payload, &env)
+	if env.Error.Message == "" {
+		return fallback
+	}
+	return env.Error.Message
+}
+
 func accountHasActiveKey(keys []storage.APIKeySummary, keyID string) bool {
 	for _, k := range keys {
 		if k.KeyID == keyID {

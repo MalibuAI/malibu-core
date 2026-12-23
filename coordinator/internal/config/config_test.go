@@ -2379,3 +2379,27 @@ func TestStorageSQLiteCacheDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("64 + 8*8 = 128 MiB with mmap off should validate: %v", err)
 	}
 }
+
+func TestSettlementMaturityConfig(t *testing.T) {
+	if s := Default().Settlement; s.MinCreditAgeHours != 0 || s.CardFundedHoldHours != 720 {
+		t.Fatalf("defaults %d / %d, want 0 / 720", s.MinCreditAgeHours, s.CardFundedHoldHours)
+	}
+	for _, tc := range []struct {
+		minAge, cardHold int
+		ok               bool
+	}{
+		{0, 0, true},
+		{24, 720, true},
+		{MaxSettlementMaturityHours, MaxSettlementMaturityHours, true},
+		{-1, 0, false},
+		{0, -1, false},
+		{MaxSettlementMaturityHours + 1, 0, false},
+		{0, MaxSettlementMaturityHours + 1, false},
+	} {
+		cfg := validTestConfig()
+		cfg.Settlement.MinCreditAgeHours, cfg.Settlement.CardFundedHoldHours = tc.minAge, tc.cardHold
+		if err := cfg.Validate(); (err == nil) != tc.ok {
+			t.Fatalf("%d / %d: err = %v, want ok=%v", tc.minAge, tc.cardHold, err, tc.ok)
+		}
+	}
+}

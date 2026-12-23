@@ -53,7 +53,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "18b0eca9200b11c7cbc71e430dc426470d93cf42d0fa0169a56a5d8a5adba704",
+      "spec_sha256": "e8253425107732adde4958a1e16329214ceef0e449396ee5a56f2f7e9431b934",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
       "modeled_files": [
@@ -122,7 +122,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "8dcea01a358789e6863735f9f07f128c0f9f82a510a4f2aa7a12f1c22b94760e",
+      "spec_sha256": "2e4b8d06bf073a83910a3364bb5e62a8c8e5c278369881713d69e3eb094e0ddf",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -137,6 +137,10 @@
         "coordinator/internal/billing/prepaid_base_hd.go",
         "coordinator/internal/billing/prepaid_tron.go",
         "coordinator/internal/billing/prepaid_stripe.go",
+        "coordinator/internal/billing/card_topup_limits.go",
+        "coordinator/internal/billing/card_funding_review.go",
+        "coordinator/internal/billing/card_payment_holds.go",
+        "coordinator/internal/plansapi/card_review.go",
         "coordinator/internal/billing/account_freeze.go",
         "coordinator/internal/plansapi/account_freeze.go",
         "coordinator/internal/billing/account_closure.go",
@@ -150,6 +154,7 @@
         "coordinator/internal/billing/hold_funding.go",
         "coordinator/internal/buyer/allowance_hook.go",
         "coordinator/internal/billing/settlement.go",
+        "coordinator/internal/billing/settlement_maturity.go",
         "coordinator/internal/billing/settlement_finality.go",
         "coordinator/internal/billing/usdc.go",
         "coordinator/internal/affiliateapi/handler.go",
@@ -193,9 +198,9 @@
     },
     "provider-payouts": {
       "spec_file": "golden/specs/provider-payouts.spec.json",
-      "spec_sha256": "5c16736c220bbc6ac71a4c0e54211ada7e132505de30aed131a1af13699e43dd",
+      "spec_sha256": "ee4d938fc703bf6a2f041b5026a5a26e9b2c46072e11f45e9d98e6e99e08f6c1",
       "broken_config": "golden/specs/provider-payouts.broken.json",
-      "broken_sha256": "f76f275358d5d95f0430dd7ce9f3970d8a48a431434918e3d7e33d93350d9532",
+      "broken_sha256": "30873312632a2174fced542493abc486c433e354397564db4c4448aead92c474",
       "modeled_files": [
         "coordinator/internal/payout/addresses.go",
         "coordinator/internal/payout/attempts.go",
@@ -204,7 +209,11 @@
         "coordinator/internal/payout/payouts.go",
         "coordinator/internal/payout/runner.go",
         "coordinator/internal/payout/abandon.go",
+        "coordinator/internal/payout/voidready.go",
         "coordinator/internal/billing/payout.go",
+        "coordinator/internal/billing/settlement_maturity.go",
+        "coordinator/internal/billing/card_funding_review.go",
+        "coordinator/internal/billing/card_payment_holds.go",
         "coordinator/internal/rewards/emission.go",
         "coordinator/internal/rewards/endpoints.go",
         "coordinator/internal/rewards/wallet_mirror.go",
@@ -288,7 +297,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "ec5db9d7342b7d2189941e94444bcdd3b84b37864ff166737eec8f88985aa4d9",
+      "spec_sha256": "5688bb619beac743b3fd47164ca4f8ac371c6c263d5040d07c81da68a586fdef",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
       "modeled_files": [

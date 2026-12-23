@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
@@ -43,6 +44,9 @@ func snapshotLedgerReaders(t *testing.T, f *retentionFixture, providerID string)
 		}
 		return out
 	}
+	if _, err := f.store.RefreshProviderEarningsRollup(ctx, 100000); err != nil {
+		t.Fatal(err)
+	}
 	var snap ledgerReaderSnapshot
 	snap.Summary = decode("summary", func(rec *httptest.ResponseRecorder) {
 		h.summary(rec, httptest.NewRequest("GET", "/admin/ledger/summary", nil))
@@ -60,9 +64,6 @@ func snapshotLedgerReaders(t *testing.T, f *retentionFixture, providerID string)
 	}
 	now := f.store.nowUTC()
 	win := earningsWindows{week: currentMondayUTC(now), today: time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)}
-	if _, err := f.store.RefreshProviderEarningsRollup(ctx, 100000); err != nil {
-		t.Fatal(err)
-	}
 	var err error
 	if snap.Earnings, err = h.providerEarningsFigures(ctx, providerID, win); err != nil {
 		t.Fatal(err)
@@ -87,6 +88,31 @@ func snapshotLedgerReaders(t *testing.T, f *retentionFixture, providerID string)
 
 func ledgerRollupTestOptions(dir string) LedgerRollupOptions {
 	return LedgerRollupOptions{Enabled: true, MinSettlementCycles: 5, CadenceDays: 7, ArchiveDir: dir, BatchSize: 2, MaxRequestsPerArchive: 100}
+}
+
+// payAll claims every ready payout, as after confirmed transfers.
+func (f *retentionFixture) payAll(t *testing.T) {
+	t.Helper()
+	rows, err := f.store.db.Query(`SELECT id, gross_credits FROM ledger_payout_ready WHERE status = 'ready'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := map[int64]int64{}
+	for rows.Next() {
+		var id, gross int64
+		if err := rows.Scan(&id, &gross); err != nil {
+			t.Fatal(err)
+		}
+		ready[id] = gross
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatal(err)
+	}
+	for id, gross := range ready {
+		if claimed, err := f.store.ClaimPayoutReady(context.Background(), id, gross, fmt.Sprintf("ext-%d", id), "USDC"); err != nil || !claimed {
+			t.Fatalf("claim payout %d: claimed=%v err=%v", id, claimed, err)
+		}
+	}
 }
 
 // SPEC-022 R-15.11 / SPEC-005 §7.8: settled detail rows roll up into
@@ -115,6 +141,12 @@ func TestLedgerRollupKeepsEveryTotalAndPayout(t *testing.T) {
 		t.Fatalf("rollup before five completed windows: %+v %v", report, err)
 	}
 	f.addLaterWindows(t, 6)
+	// Nor is a payout that is not paid yet, whatever its age.
+	report, err = f.store.RunLedgerRollup(ctx, ledgerRollupTestOptions(dir))
+	if err != nil || report.RolledRequests != 0 || report.PayoutCursor != 0 {
+		t.Fatalf("rollup of a ready payout: %+v %v", report, err)
+	}
+	f.payAll(t)
 	before := snapshotLedgerReaders(t, f, providerID)
 	payoutID := scalar(t, f.store.db, `SELECT id FROM ledger_payout_ready WHERE provider_id = ?`, providerID)
 	payoutGross := scalar(t, f.store.db, `SELECT gross_credits FROM ledger_payout_ready WHERE id = ?`, payoutID)
@@ -123,7 +155,7 @@ func TestLedgerRollupKeepsEveryTotalAndPayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Status != ledgerRollupStatusRolledUp || report.RolledRequests != 3 || report.RolledCredits != 3 || report.KeptRequests < 1 || report.PayoutCursor != 0 {
+	if report.Status != ledgerRollupStatusRolledUp || report.RolledRequests != 3 || report.RolledCredits != 3 || report.KeptRequests < 1 || report.PayoutCursor != payoutID {
 		t.Fatalf("rollup report=%+v", report)
 	}
 	for _, suffix := range []string{"a", "b", "c"} {
@@ -167,19 +199,23 @@ func TestLedgerRollupKeepsEveryTotalAndPayout(t *testing.T) {
 	if again := snapshotLedgerReaders(t, f, providerID); !reflect.DeepEqual(before, again) {
 		t.Fatalf("readers changed on the second run:\nbefore %+v\nafter  %+v", before, again)
 	}
-	// The ready payout still revalidates against its rolled-up credits.
+	// A payout whose credits rolled up while it was ready, under an earlier
+	// version, is still sent and claimed, and cannot be voided.
+	if _, err := f.store.db.Exec(`DROP TRIGGER trg_lpr_terminal_status_guard`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.db.Exec(`UPDATE ledger_payout_ready SET status = 'ready', payout_external_id = NULL, payout_currency = NULL WHERE id = ?`, payoutID); err != nil {
+		t.Fatal(err)
+	}
+	if got := revalidate(t, f.store, payoutID); got != (PayoutReadyCheck{Ready: true, SourcesValid: true}) {
+		t.Fatalf("source check after the rollup: %+v", got)
+	}
+	if _, err := voidPayout(t, f.store, payoutID); !errors.Is(err, ErrPayoutSourcesRolledUp) {
+		t.Fatalf("void after the rollup: %v", err)
+	}
 	claimed, err := f.store.ClaimPayoutReady(ctx, payoutID, payoutGross, "ext-1", "USDC")
 	if err != nil || !claimed {
 		t.Fatalf("claim after rollup: claimed=%v err=%v status=%s", claimed, err, scalarText(t, f.store.db, `SELECT status FROM ledger_payout_ready WHERE id = ?`, payoutID))
-	}
-	if status := scalarText(t, f.store.db, `SELECT status FROM ledger_payout_ready WHERE id = ?`, payoutID); status != "consumed" {
-		t.Fatalf("payout status after claim=%s", status)
-	}
-	// The cursor passes a payout only once it is consumed: a ready payout
-	// can still gain credits from a settlement rerun and is walked again.
-	report, err = f.store.RunLedgerRollup(ctx, ledgerRollupTestOptions(dir))
-	if err != nil || report.PayoutCursor != payoutID {
-		t.Fatalf("cursor after the payout was consumed=%+v err=%v", report, err)
 	}
 	// Rollup rows are permanent and only grow.
 	if _, err := f.store.db.Exec(`DELETE FROM ledger_settled_rollups`); err == nil {
@@ -202,6 +238,7 @@ func TestLedgerRollupKeepsRequestChangedAfterExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.addLaterWindows(t, 6)
+	f.payAll(t)
 	dir := t.TempDir()
 	opts, err := ledgerRollupTestOptions(dir).normalized()
 	if err != nil {
@@ -252,6 +289,7 @@ func TestLedgerRollupRetriesHeldRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.addLaterWindows(t, 6)
+	f.payAll(t)
 	in := f.inputs["b"]
 	prompt, completion := int64(10), int64(20)
 	if err := f.reqStore.Insert(ctx, requestlog.Row{TSUtc: f.windowStart.Add(time.Hour), RequestID: in.RequestID, AccountID: "acct", Model: "m", Status: 200,
@@ -298,6 +336,7 @@ func TestLedgerRollupCutoffRespectsRequestLogRetention(t *testing.T) {
 	f.seed(t, "first")
 	f.settle(t)
 	f.addLaterWindows(t, 6)
+	f.payAll(t)
 	opts := ledgerRollupTestOptions(t.TempDir())
 	opts.RequestLogRetention = 365 * 24 * time.Hour
 	cutoff, ok, err := f.store.ledgerRollupCutoff(ctx, opts)
@@ -330,6 +369,12 @@ func TestSettlementLifecycleAcrossEarlyArchiveAndRollupMatchesHotLedger(t *testi
 		}
 		f.settle(t)
 		f.addLaterWindows(t, 6)
+		payoutID := scalar(t, f.store.db, `SELECT id FROM ledger_payout_ready`)
+		gross := scalar(t, f.store.db, `SELECT gross_credits FROM ledger_payout_ready WHERE id = ?`, payoutID)
+		claimed, err := f.store.ClaimPayoutReady(ctx, payoutID, gross, "ext", "USDC")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if footprint {
 			report, err := f.store.RunLedgerRollup(ctx, ledgerRollupTestOptions(t.TempDir()))
 			if err != nil || report.RolledRequests != 4 {
@@ -342,12 +387,6 @@ func TestSettlementLifecycleAcrossEarlyArchiveAndRollupMatchesHotLedger(t *testi
 		var out outcome
 		out.Payouts = snapshotSettlement(t, f.store.db).Payouts
 		out.Readers = snapshotLedgerReaders(t, f, f.base.ProviderID)
-		payoutID := scalar(t, f.store.db, `SELECT id FROM ledger_payout_ready`)
-		gross := scalar(t, f.store.db, `SELECT gross_credits FROM ledger_payout_ready WHERE id = ?`, payoutID)
-		claimed, err := f.store.ClaimPayoutReady(ctx, payoutID, gross, "ext", "USDC")
-		if err != nil {
-			t.Fatal(err)
-		}
 		out.Claimed = claimed
 		return out
 	}
@@ -370,6 +409,7 @@ func TestLedgerRollupSplitsALargePayoutAcrossArchives(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.addLaterWindows(t, 6)
+	f.payAll(t)
 	before := snapshotLedgerReaders(t, f, f.base.ProviderID)
 	opts := ledgerRollupTestOptions(t.TempDir())
 	opts.MaxRequestsPerArchive = 1
@@ -385,8 +425,9 @@ func TestLedgerRollupSplitsALargePayoutAcrossArchives(t *testing.T) {
 	}
 }
 
-// A credit settled into a ready payout after a rollup run walked that payout
-// is rolled up by the next run: the cursor never passes a ready payout.
+// A credit settled into a ready payout after a rollup run looked at that payout
+// is rolled up with the others once the payout is paid: the cursor never passes
+// a ready payout.
 func TestLedgerRollupFindsCreditsSettledLaterIntoAReadyPayout(t *testing.T) {
 	ctx := context.Background()
 	f := newRetentionFixture(t, false)
@@ -401,7 +442,7 @@ func TestLedgerRollupFindsCreditsSettledLaterIntoAReadyPayout(t *testing.T) {
 	f.addLaterWindows(t, 6)
 	dir := t.TempDir()
 	report, err := f.store.RunLedgerRollup(ctx, ledgerRollupTestOptions(dir))
-	if err != nil || report.RolledRequests != 1 {
+	if err != nil || report.RolledRequests != 0 {
 		t.Fatalf("first run=%+v err=%v", report, err)
 	}
 	// A settlement rerun of the same window adds the late credit to the
@@ -410,8 +451,13 @@ func TestLedgerRollupFindsCreditsSettledLaterIntoAReadyPayout(t *testing.T) {
 	if _, err := f.store.db.Exec(`UPDATE ledger_request_credits SET settled = 1, settlement_id = ? WHERE request_id = ?`, payoutID, f.inputs["late"].RequestID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.db.Exec(`UPDATE ledger_payout_ready SET (source_credit_count, gross_credits, provider_credits, operator_credits) =
+    (SELECT COUNT(*), SUM(gross_credits), SUM(provider_credits), SUM(gross_credits - provider_credits) FROM ledger_request_credits WHERE settlement_id = ?1) WHERE id = ?1`, payoutID); err != nil {
+		t.Fatal(err)
+	}
+	f.payAll(t)
 	report, err = f.store.RunLedgerRollup(ctx, ledgerRollupTestOptions(dir))
-	if err != nil || report.RolledRequests != 1 {
+	if err != nil || report.RolledRequests != 2 {
 		t.Fatalf("second run=%+v err=%v", report, err)
 	}
 	if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = ?`, f.inputs["late"].RequestID); n != 0 {
@@ -432,6 +478,7 @@ func TestLedgerRollupWaitsForTheBillingMirror(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.addLaterWindows(t, 6)
+	f.payAll(t)
 	dir := t.TempDir()
 	id := f.creditID(t, "a")
 	f.store.SetLedgerRollupMirrorWatermark(func(context.Context) (int64, error) { return 0, errors.New("stats unreachable") })

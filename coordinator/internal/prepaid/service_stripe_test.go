@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -508,7 +509,8 @@ func TestStripePaygPromoCheckoutAndDualWebhook(t *testing.T) {
 	}
 	wantSum := sha256.Sum256([]byte("acct_p2b\x00idem_p2b_1"))
 	wantIdem := "payg_checkout:" + hex.EncodeToString(wantSum[:16])
-	if lastIdemKey != wantIdem || lastPromoMeta != "PAYG20" || lastPIPromoMeta != "PAYG20" {
+	// The key of the session also names its reservation, by its expiry.
+	if !strings.HasPrefix(lastIdemKey, wantIdem+":") || lastPromoMeta != "PAYG20" || lastPIPromoMeta != "PAYG20" {
 		t.Fatalf("unexpected stripe checkout form: idem=%q (want %q) meta=%q piMeta=%q", lastIdemKey, wantIdem, lastPromoMeta, lastPIPromoMeta)
 	}
 

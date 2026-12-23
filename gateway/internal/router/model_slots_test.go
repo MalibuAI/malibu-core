@@ -537,6 +537,50 @@ func TestModelSlotsQueueWithLongPrompts(t *testing.T) {
 	want("listed", 3, 0, 0)
 }
 
+// Requests of one class are served in arrival order, and removing and restoring
+// the limit while requests run leaves no place counted.
+func TestModelSlotsOrderAndLimitRestoredWhileInFlight(t *testing.T) {
+	rule, limited := modelSlotRule{MaxInFlight: 2, LongPromptTokens: 100, LongPromptMaxInFlight: 1}, true
+	lookup := func() (modelSlotRule, bool) { return rule, limited }
+	m := &modelSlots{accounts: map[string]int{}}
+	take := func(tokens int64) *slotWaiter {
+		_, _, w := m.tryAcquireOrEnqueue("acct_a", tokens, lookup)
+		return w
+	}
+	long, short := take(100), take(1)
+	longs := []*slotWaiter{take(100), take(100)}
+	shorts := []*slotWaiter{take(1), take(1)}
+	m.release(short, lookup)
+	if !shorts[0].granted || shorts[1].granted || longs[0].granted {
+		t.Fatal("short requests out of order")
+	}
+	m.release(long, lookup)
+	if !longs[0].granted || longs[1].granted || shorts[1].granted {
+		t.Fatal("long prompts out of order")
+	}
+
+	limited = false
+	m.rebalance(modelSlotRule{}, false)
+	if !longs[1].bypassed || !shorts[1].bypassed {
+		t.Fatal("waiter kept after the limit was removed")
+	}
+	rule, limited = modelSlotRule{MaxInFlight: 3, LongPromptTokens: 5000, LongPromptMaxInFlight: 1}, true
+	m.rebalance(rule, true)
+	next := take(5000)
+	if next.granted {
+		t.Fatal("the long prompt still in flight is not counted")
+	}
+	m.release(longs[0], lookup)
+	if !next.granted {
+		t.Fatal("waiting long prompt not served")
+	}
+	m.release(next, lookup)
+	m.release(shorts[0], lookup)
+	if m.inFlight != 0 || m.longInFlight != 0 || len(m.waiters) != 0 {
+		t.Fatalf("inFlight=%d long=%d waiting=%d", m.inFlight, m.longInFlight, len(m.waiters))
+	}
+}
+
 // A place granted while the request gives up must be handed back.
 func TestModelSlotsLongPlaceReturnedWhenGrantMeetsGiveUp(t *testing.T) {
 	for _, giveUp := range []string{"timeout", "cancel"} {

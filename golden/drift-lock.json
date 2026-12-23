@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "849d40d8338717ff27b88f00d3a8671d63c8cab055657dd2adf7f5bba4e8a656",
+      "spec_sha256": "106b9814233dc1de10699c1ed63e4e00d92eaad1c45eac2dd7d5832975b1e07b",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -25,7 +25,9 @@
         "gateway/internal/storage/email.go",
         "gateway/internal/router/device_auth.go",
         "gateway/internal/storage/sqlite/device_auth.go",
-        "gateway/internal/router/request_body.go"
+        "gateway/internal/router/request_body.go",
+        "gateway/internal/router/gated_keys.go",
+        "gateway/internal/gatedkey/gatedkey.go"
       ]
     },
     "provider-onboarding": {
@@ -50,7 +52,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "62a5b002c99ef708e93c0a7c810952fd15875ee1183b1c2b1d5e28a997220299",
+      "spec_sha256": "bccfa1aeee789e86f9b4d228d4aa88294538666260e0a0c36fb5c00e7420dcd7",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "dc08a155b4578d40736a06961ddd77c7ad2f4bfe95908efd23f436bc5db39f9d",
       "modeled_files": [
@@ -114,7 +116,10 @@
         "gateway/internal/router/unlimited_plan.go",
         "gateway/internal/router/malibu_tee_header.go",
         "gateway/internal/router/tee_leg.go",
-        "gateway/internal/router/request_body.go"
+        "gateway/internal/router/request_body.go",
+        "gateway/internal/router/gated_keys.go",
+        "gateway/internal/gatedkey/gatedkey.go",
+        "gateway/cmd/tee-router/gated.go"
       ]
     },
     "billing-settlement": {
@@ -255,7 +260,7 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "4d2dcd7c9012d1f6d8956a12212131ebc7f6c2604457e0a5cae20fff838950ea",
+      "spec_sha256": "4294536e25b718b43b1f810327c85211d90c9a5f911f5998fa247a148ab60a63",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [
@@ -266,7 +271,9 @@
         "gateway/internal/outbound/transport.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
-        "gateway/cmd/tee-router/keyfile_ramonly.go"
+        "gateway/cmd/tee-router/keyfile_ramonly.go",
+        "gateway/cmd/tee-router/gated.go",
+        "gateway/internal/gatedkey/gatedkey.go"
       ]
     },
     "seller-ledger": {

@@ -241,6 +241,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	sw := &statusWriter{ResponseWriter: w, statusCode: 0}
 	w = sw
 	demand := newDemandTelemetryState(start, requestID(r))
+	if gatedRequest(r.Context()) {
+		// Demand telemetry is suppressed for every gated request, allowed
+		// or refused, so its absence marks nothing.
+		demand.suppress()
+	}
 	r = r.WithContext(withDemandTelemetry(r.Context(), demand))
 	// Issue #190 R1 security HIGH: chat-completion responses now
 	// carry per-tenant headers (X-RateLimit-Remaining-Requests).
@@ -302,6 +307,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	authn, ok := s.authenticateAny(w, r)
 	if !ok {
 		return
+	}
+	if gatedRequest(r.Context()) {
+		releaseGated, ok := s.gatedChatAdmit(w, r, authn)
+		if !ok {
+			return
+		}
+		defer releaseGated()
 	}
 	subject := usageSubject{}
 	dailyQuota := s.effectiveAccountDailyQuotaWithPolicy(r.Context(), p)

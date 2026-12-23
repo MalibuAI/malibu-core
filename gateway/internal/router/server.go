@@ -36,6 +36,11 @@ var (
 
 type Server struct {
 	cfg config.Config
+	// gatedConcurrency caps concurrent gated-key chat requests per account.
+	gatedConcurrency gatedConcurrency
+	// gatedTEERouterOriginForTest replaces gatedkey.TEERouterOrigin in
+	// tests only; nothing outside this package's tests sets it.
+	gatedTEERouterOriginForTest string
 	// signupDenials counts signup_rate_limited refusals per rail for
 	// GET /admin/signup-metrics; startedAt marks when those counts began.
 	signupDenials signupDenialCounter
@@ -841,6 +846,15 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		if !isUUIDLike(requestID) {
 			requestID = newUUID()
 			requestIDClass = retry503RequestIDClassGatewayGenerated
+		}
+		// Gated keys reach only their route allowlist, on every auth path,
+		// before anything else reads or records their credential.
+		var gatedOK bool
+		if gatedCredentialPresent(r) {
+			w.Header().Set("X-Request-ID", requestID)
+		}
+		if r, gatedOK = s.refuseGatedRoute(w, r); !gatedOK {
+			return
 		}
 		if stripped := stripInternalMacProviderHeaders(r.Header); len(stripped) > 0 {
 			slog.Warn("internal header injection stripped", "request_id", requestID, "headers", stripped)
@@ -3347,6 +3361,10 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// Gated keys: per-account concurrency limit.
+	"gated_key_concurrency_limit": true,
+	// Gated keys: tee-router's safety check briefly unavailable.
+	"safety_check_unavailable": true,
 	// malibu-core#18 attested upstream: no TEE route or evidence relay
 	// briefly unavailable.
 	"tee_route_unavailable": true, "upstream_evidence_unavailable": true,
@@ -3472,6 +3490,8 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// Gated keys: route allowlist and refusals.
+	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
 	"ehbp_required": true, "invalid_evidence_digest": true, "upstream_evidence_not_found": true, "upstream_evidence_route_absent": true,
 	// SPEC-006-R040 device authorization refusals.
@@ -3808,6 +3828,7 @@ var gatewayRetryAfterByCode = map[string]string{
 	"no_provider_available":          "1",
 	"request_body_timeout":           "1",
 	"replication_fenced":             "2",
+	"gated_key_concurrency_limit":    "1",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

@@ -694,7 +694,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
             scripts.tests.test_check_env_file \
             scripts.tests.test_prod_caddy_supervisor \
-            scripts.tests.test_gateway_roll
+            scripts.tests.test_gateway_roll \
+            scripts.tests.test_gated_key_marker_check
 
   tee-images:
     name: tee images (build + ZDR gate + determinism; pinned-image check when the compose changes)

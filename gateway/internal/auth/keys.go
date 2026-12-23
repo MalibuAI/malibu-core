@@ -24,18 +24,69 @@ func NewKeyManager(prefix, mode, secret string) KeyManager {
 	return KeyManager{prefix: prefix, mode: mode, secret: []byte(secret)}
 }
 
+// GatedKeyPrefix starts every gated key: the fixed key prefix followed by
+// GatedKeyMarker. A key that starts with it is always gated; nothing at
+// run time (no database row, policy, env value or switch) can lift that.
+// The marker is 9 characters so the stored 12-character key prefix
+// (keyPrefix) holds all of it, and a query over stored prefixes can tell
+// whether any existing key already carries it.
+const (
+	GatedKeyMarker = "gatedkey1"
+	gatedKeyBase   = "mp_"
+	GatedKeyPrefix = gatedKeyBase + GatedKeyMarker
+)
+
+// maxKeyDraws bounds the re-draws of an ordinary key whose random part would
+// start with GatedKeyMarker (probability 64^-9 per draw).
+const maxKeyDraws = 8
+
+// IsGatedKey reports whether token is a gated key by its prefix alone.
+func IsGatedKey(token string) bool {
+	return strings.HasPrefix(token, GatedKeyPrefix)
+}
+
+// Generate mints an ordinary key. A draw that would start with the gated
+// marker is discarded and drawn again, so no ordinary key can carry it.
 func (m KeyManager) Generate(accountID string) (fullKey string, summary storage.APIKey, err error) {
+	for draw := 0; ; draw++ {
+		if draw == maxKeyDraws {
+			return "", storage.APIKey{}, fmt.Errorf("auth: could not draw an ordinary key")
+		}
+		random, rerr := randomBytes(32)
+		if rerr != nil {
+			return "", storage.APIKey{}, rerr
+		}
+		fullKey = m.prefix + base64.RawURLEncoding.EncodeToString(random)
+		clear(random)
+		if !IsGatedKey(fullKey) {
+			break
+		}
+	}
+	return m.summarize(accountID, fullKey)
+}
+
+// GenerateGated mints a gated key: GatedKeyPrefix followed by 32 random
+// bytes. Only device sign-in for the gated client name calls it.
+func (m KeyManager) GenerateGated(accountID string) (fullKey string, summary storage.APIKey, err error) {
+	if m.prefix != gatedKeyBase {
+		return "", storage.APIKey{}, fmt.Errorf("auth: gated keys need the %s key prefix", gatedKeyBase)
+	}
 	random, err := randomBytes(32)
 	if err != nil {
 		return "", storage.APIKey{}, err
 	}
-	fullKey = m.prefix + base64.RawURLEncoding.EncodeToString(random)
+	fullKey = GatedKeyPrefix + base64.RawURLEncoding.EncodeToString(random)
+	clear(random)
+	return m.summarize(accountID, fullKey)
+}
+
+func (m KeyManager) summarize(accountID, fullKey string) (string, storage.APIKey, error) {
 	hash := m.Hash(fullKey)
 	keyID, err := RandomID("key")
 	if err != nil {
 		return "", storage.APIKey{}, err
 	}
-	summary = storage.APIKey{
+	summary := storage.APIKey{
 		KeyID: keyID, AccountID: accountID, KeyHash: hash, KeyHashPrefix: keyPrefix(fullKey),
 		Status: "active", CreatedAt: time.Now().UTC(),
 	}
@@ -80,9 +131,12 @@ func StateHash(state string) []byte {
 	return sum[:]
 }
 
+// randRead is crypto/rand.Read; tests replace it to prove the re-draw.
+var randRead = rand.Read
+
 func randomBytes(n int) ([]byte, error) {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
+	if _, err := randRead(b); err != nil {
 		return nil, err
 	}
 	return b, nil

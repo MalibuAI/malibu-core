@@ -1,0 +1,231 @@
+// Package gatedkey owns the code constants shared by the gateway and
+// tee-router for gated keys (SPEC-006-R043). Every value here is a code
+// constant: no database row, runtime policy, kill switch or env value can
+// widen what a gated key may do, or turn its limits off.
+package gatedkey
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+)
+
+const (
+	// DeviceClientName is the device sign-in client name that always
+	// receives a gated key. Anyone may choose it; choosing it only adds the
+	// limits.
+	DeviceClientName = "malibu-iphone"
+
+	// HopHeader tells tee-router, on the authenticated internal hop, that
+	// the request was made with a gated key. Its presence only adds limits;
+	// the gateway sets it for every gated request and for no other.
+	HopHeader = "X-Malibu-Gated-Key"
+
+	// AppliedHeader is set by tee-router on every response to a request
+	// that carried HopHeader, so the gateway can refuse a response from a
+	// tee-router that did not apply the gated limits. tee-router never
+	// copies upstream headers, so an upstream cannot set it.
+	AppliedHeader = "X-Malibu-Gated-Applied"
+
+	// AppliedValue is AppliedHeader's value. A tee-router release that
+	// changes which limits it applies changes this value, so a gateway
+	// never accepts a tee-router that applies fewer limits than it expects.
+	AppliedValue = "1"
+
+	// TEERouterOrigin is the only origin a gated request is forwarded to:
+	// tee-router's listener in the measured TEE deployment.
+	TEERouterOrigin = "http://127.0.0.1:18443"
+
+	// tee-router's own refusals for gated requests.
+	CodeContentPolicy        = "content_policy_violation"
+	CodeContextTooLong       = "context_too_long"
+	CodeUnsupportedLanguage  = "unsupported_language"
+	CodeParameterUnsupported = "gated_parameter_unsupported"
+	CodeSafetyUnavailable    = "safety_check_unavailable"
+)
+
+// teeModels is the code-constant list of tee-router models a gated key may
+// call through sealed chat.
+var teeModels = map[string]bool{
+	"deepseek-v4.1-flash-1214-uncensored-tee": true,
+}
+
+// ModelListed reports whether model (compared case-insensitively) is on the
+// gated tee-router model list.
+func ModelListed(model string) bool {
+	return teeModels[strings.ToLower(strings.TrimSpace(model))]
+}
+
+// Models returns the gated model list.
+func Models() []string {
+	out := make([]string, 0, len(teeModels))
+	for m := range teeModels {
+		out = append(out, m)
+	}
+	return out
+}
+
+// PassThrough400 reports whether code is a tee-router 400 refusal that a
+// gated caller receives as is.
+func PassThrough400(code string) bool {
+	switch code {
+	case CodeContentPolicy, CodeContextTooLong, CodeUnsupportedLanguage, CodeParameterUnsupported:
+		return true
+	}
+	return false
+}
+
+// allowedFields are the only top-level chat completions fields a gated
+// request may carry. Keys are matched exactly, so a case variant of any
+// field (for example "Tools" or "N") is refused like an unknown field.
+var allowedFields = map[string]bool{
+	"model":                 true,
+	"messages":              true,
+	"stream":                true,
+	"stream_options":        true,
+	"max_tokens":            true,
+	"max_completion_tokens": true,
+	"temperature":           true,
+	"top_p":                 true,
+	"stop":                  true,
+	"seed":                  true,
+	"frequency_penalty":     true,
+	"presence_penalty":      true,
+	"reasoning_effort":      true,
+	"n":                     true,
+	"logprobs":              true,
+}
+
+var allowedRoles = map[string]bool{"system": true, "developer": true, "user": true, "assistant": true}
+
+// BodyRefusal returns a non-empty message when a decrypted gated chat body
+// must be refused with CodeParameterUnsupported: it carries a field outside
+// the allowlist, asks for n other than 1 or for log probabilities, or has a
+// message that is not plain text from a system, developer, user or
+// assistant role. A body that is not a JSON object returns "" and is left
+// to the normal request checks, which refuse it.
+func BodyRefusal(body []byte) string {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return ""
+	}
+	// A repeated key at any depth is refused, so no later parser can pick a
+	// different value than the one checked here.
+	if hasDuplicateKeys(body) {
+		return "Gated requests may not repeat a field"
+	}
+	for k := range obj {
+		if !allowedFields[k] {
+			return "Gated requests may only use the chat fields listed for them"
+		}
+	}
+	if raw, ok := present(obj, "n"); ok {
+		var n float64
+		if err := json.Unmarshal(raw, &n); err != nil || n != 1 {
+			return "Gated requests may not ask for more than one choice"
+		}
+	}
+	if raw, ok := present(obj, "logprobs"); ok && !bytes.Equal(raw, []byte("false")) {
+		return "Gated requests may not ask for log probabilities"
+	}
+	if raw, ok := present(obj, "messages"); ok {
+		var msgs []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &msgs); err != nil {
+			return "Gated requests may only send text messages"
+		}
+		for _, m := range msgs {
+			for k := range m {
+				if k != "role" && k != "content" && k != "name" {
+					return "Gated requests may only send text messages"
+				}
+			}
+			var role, content, name string
+			if json.Unmarshal(m["role"], &role) != nil || !allowedRoles[role] {
+				return "Gated requests may only send text messages"
+			}
+			if raw := bytes.TrimSpace(m["content"]); len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &content) != nil {
+				return "Gated requests may only send text messages"
+			}
+			if raw, ok := m["name"]; ok && json.Unmarshal(raw, &name) != nil {
+				return "Gated requests may only send text messages"
+			}
+		}
+	}
+	return ""
+}
+
+// hasDuplicateKeys reports whether any JSON object in body repeats a key
+// (after escape decoding). It fails closed: a body it cannot walk to the
+// end also reports true.
+func hasDuplicateKeys(body []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber() // a number too large for a float is not a walk error
+	type frame struct {
+		obj    bool
+		keys   map[string]bool
+		expect bool // next string token in an object is a key
+	}
+	var stack []*frame
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		top := (*frame)(nil)
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if top != nil && top.obj && top.expect {
+			if d, ok := tok.(json.Delim); ok && d == '}' {
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					return false
+				}
+				stack[len(stack)-1].expect = stack[len(stack)-1].obj
+				continue
+			}
+			key, _ := tok.(string)
+			if top.keys[key] {
+				return true
+			}
+			top.keys[key] = true
+			top.expect = false
+			continue
+		}
+		switch d := tok.(type) {
+		case json.Delim:
+			switch d {
+			case '{':
+				stack = append(stack, &frame{obj: true, keys: map[string]bool{}, expect: true})
+				continue
+			case '[':
+				stack = append(stack, &frame{})
+				continue
+			case ']':
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					return false
+				}
+			}
+		}
+		// A value ended: the enclosing object expects a key next.
+		if len(stack) == 0 {
+			return false
+		}
+		if t := stack[len(stack)-1]; t.obj {
+			t.expect = true
+		}
+	}
+}
+
+func present(obj map[string]json.RawMessage, field string) (json.RawMessage, bool) {
+	raw, ok := obj[field]
+	if !ok {
+		return nil, false
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, false
+	}
+	return raw, true
+}

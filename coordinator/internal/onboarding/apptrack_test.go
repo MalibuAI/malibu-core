@@ -1482,6 +1482,9 @@ func testRegisterHandler(stats *fakeStatsDB, authStore *fakeAuthStore, metrics *
 			TeamID:   "MALIBU1234",
 		},
 		Metrics: metrics,
+		// Own slots per handler: in the shared default, an earlier test's
+		// unfinished write can hold a slot, and this handler's write is dropped.
+		HardwareProfilePersistSlots: make(chan struct{}, hardwareProfilePersistConcurrency),
 		Now: func() time.Time {
 			return time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
 		},

@@ -1512,9 +1512,14 @@ func TestUnlimitedWebhookEndsCancelingSubscriptionGoneDelinquent(t *testing.T) {
 	if got := f.invoiceStatus("in_part_sub_wd"); got != "open" {
 		t.Fatalf("partly paid invoice = %v, want open", got)
 	}
-	row, found, err := f.store.GetUnlimitedSubscriptionByID(context.Background(), "sub_wd")
-	if err != nil || !found || row.Status != "canceled" {
-		t.Fatalf("ledger row = %+v found=%v err=%v, want canceled", row, found, err)
+	var wdStatus string
+	var wdCanceledAt int64
+	if err := f.db.QueryRowContext(context.Background(), `SELECT status, canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_wd'`).Scan(&wdStatus, &wdCanceledAt); err != nil || wdStatus != "canceled" || wdCanceledAt <= 0 {
+		t.Fatalf("ledger row = (%s, canceled_at_ms=%d) err=%v, want canceled with a time", wdStatus, wdCanceledAt, err)
+	}
+	var wdEvents int
+	if err := f.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM unlimited_subscription_events WHERE event_id='evt_wd_upd'`).Scan(&wdEvents); err != nil || wdEvents != 1 {
+		t.Fatalf("webhook event rows = %d err=%v, want 1", wdEvents, err)
 	}
 	// A past_due subscription that renews (not canceling) is left to dunning.
 	g := newDelinquentCancelFixture(t, "acct_wn", "sub_wn")
@@ -1592,5 +1597,23 @@ func TestUnlimitedCancelVoidRefusalDoesNotBlock(t *testing.T) {
 	f.fake.mu.Unlock()
 	if rec := postStripeEvent(t, f.svc, *f.now, "evt_vr_del", "customer.subscription.deleted", map[string]any{"id": "sub_vr"}); rec.Code != 200 {
 		t.Fatalf("deleted webhook with a refused void = %d %s, want 200", rec.Code, rec.Body)
+	}
+}
+
+// An open invoice an operator collects by hand is not voided.
+func TestUnlimitedCancelLeavesManualCollectionInvoice(t *testing.T) {
+	f := newDelinquentCancelFixture(t, "acct_mc", "sub_mc")
+	f.setStatus(t, "sub_mc", "past_due", "past_due", false)
+	f.fake.mu.Lock()
+	f.fake.invoices["in_part_sub_mc"]["amount_paid"], f.fake.invoices["in_part_sub_mc"]["collection_method"] = 0, "send_invoice"
+	f.fake.mu.Unlock()
+	if err := f.svc.CancelUnlimited(context.Background(), "acct_mc"); err != nil {
+		t.Fatalf("CancelUnlimited: %v", err)
+	}
+	if got := f.invoiceStatus("in_open_sub_mc"); got != "void" {
+		t.Fatalf("automatic invoice = %v, want void", got)
+	}
+	if got := f.invoiceStatus("in_part_sub_mc"); got != "open" {
+		t.Fatalf("manual-collection invoice = %v, want open", got)
 	}
 }

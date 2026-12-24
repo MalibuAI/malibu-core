@@ -324,6 +324,7 @@
         "coordinator/internal/plansapi/handler.go",
         "coordinator/internal/plansapi/unlimited_card.go",
         "coordinator/internal/prepaid/stripe_unlimited.go",
+        "coordinator/internal/prepaid/stripe_unlimited_client.go",
         "coordinator/internal/routedbilling/service.go"
       ]
     }

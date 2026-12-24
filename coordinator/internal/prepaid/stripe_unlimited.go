@@ -532,7 +532,11 @@ func (s *Service) ResumeUnlimited(ctx context.Context, accountID string) error {
 		return err
 	}
 	// A refund or dispute may have revoked the plan meanwhile: the ledger then
-	// keeps it canceled, and that wins over what Stripe just answered.
+	// keeps it canceled, and that wins over what Stripe just answered. End it
+	// in Stripe too, so the renewal turned on above can never charge.
+	if err := s.enforceUnlimitedCancel(ctx, us, st.ID, nil); err != nil {
+		return err
+	}
 	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)
 	if err != nil {
 		return err

@@ -136,6 +136,11 @@ func TestResumeUnlimited(t *testing.T) {
 	if err := svc.ResumeUnlimited(ctx, "acct_m"); !errors.Is(err, ErrUnlimitedNotResumable) {
 		t.Fatalf("revoked meanwhile: %v", err)
 	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if got := fake.subs["sub_m"]["status"]; got != "canceled" {
+		t.Fatalf("Stripe status after a revoked resume = %v, want canceled", got)
+	}
 }
 
 func TestResumeUnlimitedTrial(t *testing.T) {

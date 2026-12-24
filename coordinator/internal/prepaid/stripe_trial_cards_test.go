@@ -171,7 +171,7 @@ func TestRefusedTrialCardsNeverFillTheBatch(t *testing.T) {
 	store.SetUnlimitedPlanConfig(cfg)
 	for i := range trialCardBatchSize {
 		grantTestTrial(t, svc, fake, *now, fmt.Sprintf("old%d", i))
-		if err := store.MarkUnlimitedTrialCardUnlistable(ctx, fmt.Sprintf("fp_old%d", i), *now); err != nil {
+		if err := store.MarkUnlimitedTrialCardUnlistable(ctx, testTrialList, fmt.Sprintf("fp_old%d", i), *now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -179,6 +179,20 @@ func TestRefusedTrialCardsNeverFillTheBatch(t *testing.T) {
 	runTrialCardPass(svc)
 	if !radar.items["fp_new"] || radar.posts != 1 {
 		t.Fatalf("items %v posts %d", radar.items, radar.posts)
+	}
+	// A refusal belongs to its list: a new list gets every card at once.
+	if left, err := store.UnlistedUnlimitedTrialCards(ctx, "rsl_other", now.Add(-trialCardRefusedWait), 100); err != nil || len(left) != trialCardBatchSize+1 {
+		t.Fatalf("new list: %d cards, %v", len(left), err)
+	}
+	// A conflict is not a refusal: the pass waits, no card is marked.
+	grantTestTrial(t, svc, fake, now.Add(2*time.Second), "busy")
+	radar.fail = http.StatusConflict
+	runTrialCardPass(svc)
+	radar.fail = 0
+	*now = now.Add(trialCardRetryWait)
+	runTrialCardPass(svc)
+	if !radar.items["fp_busy"] {
+		t.Fatal("a conflict must be retried after the pass wait")
 	}
 }
 

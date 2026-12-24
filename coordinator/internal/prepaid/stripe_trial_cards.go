@@ -33,7 +33,9 @@ func (c *stripeAPIClient) AddRadarListItem(ctx context.Context, listID, value st
 	form.Set("value_list", listID)
 	form.Set("value", value)
 	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/radar/value_list_items", form, "", nil)
-	if err == nil || !radarItemRefused(err) {
+	var apiErr *stripeAPIError
+	conflict := errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusConflict
+	if err == nil || (!conflict && !radarItemRefused(err)) {
 		return err
 	}
 	// The refusal may mean the item exists; the list itself tells. The filter
@@ -64,10 +66,10 @@ func (c *stripeAPIClient) AddRadarListItem(ctx context.Context, listID, value st
 }
 
 // radarItemRefused reports whether Stripe refused this one item, rather than
-// the key, the list or the request rate.
+// the key, the list, the request rate or a passing conflict.
 func radarItemRefused(err error) bool {
 	var apiErr *stripeAPIError
-	return errors.As(err, &apiErr) && apiErr.Code != "resource_missing" && (apiErr.HTTPStatus == http.StatusBadRequest || apiErr.HTTPStatus == http.StatusConflict)
+	return errors.As(err, &apiErr) && apiErr.Code != "resource_missing" && apiErr.HTTPStatus == http.StatusBadRequest
 }
 
 // startTrialCardListing runs listTrialCards beside the tick, one pass at a
@@ -78,11 +80,17 @@ func (s *Service) startTrialCardListing(ctx context.Context) {
 	if listID == "" || !ok || !s.trialCards.TryLock() {
 		return
 	}
+	// The lock is held until the pass ends, so trialCardsRetryAt has one user.
+	now := s.now()
+	if now.Before(s.trialCardsRetryAt) {
+		s.trialCards.Unlock()
+		return
+	}
 	s.background.Add(1)
 	go func() {
 		defer s.background.Done()
 		defer s.trialCards.Unlock()
-		if now := s.now(); !now.Before(s.trialCardsRetryAt) && !s.listTrialCards(ctx, us, listID) {
+		if !s.listTrialCards(ctx, us, listID) {
 			s.trialCardsRetryAt = now.Add(trialCardRetryWait)
 		}
 	}()
@@ -110,7 +118,7 @@ func (s *Service) listTrialCards(ctx context.Context, us UnlimitedCardStore, lis
 				break
 			}
 			s.cfg.Logger.Warn().Err(err).Msg("stripe refused to list a trial card; retrying in a day")
-			if err := us.MarkUnlimitedTrialCardUnlistable(ctx, fp, s.now()); err != nil {
+			if err := us.MarkUnlimitedTrialCardUnlistable(ctx, listID, fp, s.now()); err != nil {
 				lastErr = err
 				break
 			}

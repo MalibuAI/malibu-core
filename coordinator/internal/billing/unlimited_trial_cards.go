@@ -22,16 +22,17 @@ CREATE TABLE IF NOT EXISTS unlimited_trial_card_refusals (
 );
 `
 
-// ensureUnlimitedTrialCards adds the refusal table and two columns of
+// ensureUnlimitedTrialCards adds the refusal table and three columns of
 // unlimited_trial_fingerprints: radar_list_id, the Radar list a card was copied
-// to (” = none yet), and radar_refused_ms, when Stripe last refused to list
-// it. Older binaries ignore them.
+// to (empty = none yet), and radar_refused_list_id and radar_refused_ms, the
+// list Stripe last refused it for and when. Older binaries ignore them.
 func (s *Store) ensureUnlimitedTrialCards(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, unlimitedTrialCardRefusalsSchema); err != nil {
 		return uErr("trial card schema", err)
 	}
 	for _, col := range []struct{ name, ddl string }{
 		{"radar_list_id", `ALTER TABLE unlimited_trial_fingerprints ADD COLUMN radar_list_id TEXT NOT NULL DEFAULT ''`},
+		{"radar_refused_list_id", `ALTER TABLE unlimited_trial_fingerprints ADD COLUMN radar_refused_list_id TEXT NOT NULL DEFAULT ''`},
 		{"radar_refused_ms", `ALTER TABLE unlimited_trial_fingerprints ADD COLUMN radar_refused_ms INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if has, err := s.columnExists(ctx, "unlimited_trial_fingerprints", col.name); err != nil {
@@ -53,10 +54,10 @@ func (s *Store) ensureUnlimitedTrialCards(ctx context.Context) error {
 }
 
 // UnlistedUnlimitedTrialCards returns fingerprints of cards that had a trial
-// and are not on Radar list listID yet, oldest first. A card Stripe refused to
-// list after refusedBefore is left out, so it never holds back the others.
+// and are not on Radar list listID yet, oldest first. A card Stripe refused for
+// that list after refusedBefore is left out, so it never holds back the others.
 func (s *Store) UnlistedUnlimitedTrialCards(ctx context.Context, listID string, refusedBefore time.Time, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT card_fingerprint FROM unlimited_trial_fingerprints WHERE card_fingerprint<>'' AND radar_list_id<>? AND radar_refused_ms<=? ORDER BY radar_refused_ms, created_at_utc, account_id LIMIT ?`, listID, max(refusedBefore.UnixMilli(), 0), limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT card_fingerprint FROM unlimited_trial_fingerprints WHERE card_fingerprint<>'' AND radar_list_id<>?1 AND NOT (radar_refused_list_id=?1 AND radar_refused_ms>?2) ORDER BY radar_refused_ms, created_at_utc, account_id LIMIT ?3`, listID, refusedBefore.UnixMilli(), limit)
 	if err != nil {
 		return nil, uErr("unlisted trial cards", err)
 	}
@@ -78,14 +79,15 @@ func (s *Store) UnlistedUnlimitedTrialCards(ctx context.Context, listID string, 
 // MarkUnlimitedTrialCardListed records that a card is on Radar list listID.
 func (s *Store) MarkUnlimitedTrialCardListed(ctx context.Context, listID, fingerprint string) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return txExec(ctx, conn, "mark trial card listed", `UPDATE unlimited_trial_fingerprints SET radar_list_id=?, radar_refused_ms=0 WHERE card_fingerprint=?`, listID, fingerprint)
+		return txExec(ctx, conn, "mark trial card listed", `UPDATE unlimited_trial_fingerprints SET radar_list_id=?, radar_refused_list_id='', radar_refused_ms=0 WHERE card_fingerprint=?`, listID, fingerprint)
 	})
 }
 
-// MarkUnlimitedTrialCardUnlistable records that Stripe refused to list a card.
-func (s *Store) MarkUnlimitedTrialCardUnlistable(ctx context.Context, fingerprint string, now time.Time) error {
+// MarkUnlimitedTrialCardUnlistable records that Stripe refused to put a card
+// on Radar list listID.
+func (s *Store) MarkUnlimitedTrialCardUnlistable(ctx context.Context, listID, fingerprint string, now time.Time) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return txExec(ctx, conn, "mark trial card unlistable", `UPDATE unlimited_trial_fingerprints SET radar_refused_ms=? WHERE card_fingerprint=?`, now.UnixMilli(), fingerprint)
+		return txExec(ctx, conn, "mark trial card unlistable", `UPDATE unlimited_trial_fingerprints SET radar_refused_list_id=?, radar_refused_ms=? WHERE card_fingerprint=?`, listID, now.UnixMilli(), fingerprint)
 	})
 }
 

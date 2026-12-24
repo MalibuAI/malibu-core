@@ -372,6 +372,7 @@ func TestUnlimitedTrialCardColumnAddedToExistingLedger(t *testing.T) {
 	for _, stmt := range []string{
 		`ALTER TABLE unlimited_trial_fingerprints DROP COLUMN radar_list_id`,
 		`ALTER TABLE unlimited_trial_fingerprints DROP COLUMN radar_refused_ms`,
+		`ALTER TABLE unlimited_trial_fingerprints DROP COLUMN radar_refused_list_id`,
 		`DROP TABLE unlimited_trial_card_refusals`,
 		`INSERT INTO unlimited_trial_fingerprints (account_id,stripe_customer_id,card_fingerprint,created_at_utc) VALUES ('old','cus_old','fp_old','2026-12-20T00:00:00Z'),('nocard','cus_nocard','','2026-12-20T00:00:00Z')`,
 	} {

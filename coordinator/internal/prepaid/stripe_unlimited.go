@@ -68,7 +68,7 @@ type UnlimitedCardStore interface {
 	GetUnlimitedInvoiceGrant(ctx context.Context, invoiceID string) (billing.UnlimitedInvoiceGrant, error)
 	UpsertUnlimitedSubscription(ctx context.Context, in billing.UnlimitedSubscriptionWrite, now time.Time) error
 	UnlistedUnlimitedTrialCards(ctx context.Context, listID string, refusedBefore time.Time, limit int) ([]string, error)
-	MarkUnlimitedTrialCardUnlistable(ctx context.Context, fingerprint string, now time.Time) error
+	MarkUnlimitedTrialCardUnlistable(ctx context.Context, listID, fingerprint string, now time.Time) error
 	MarkUnlimitedTrialCardListed(ctx context.Context, listID, fingerprint string) error
 	RecordUnlimitedTrialCardRefused(ctx context.Context, customerID, fingerprint, chargeID string, at time.Time) (bool, error)
 	SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, now time.Time) error

@@ -58,7 +58,7 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		method = http.MethodGet
 		rpmLimit = plansMeRateLimitRPM
 	case "subscribe", "cancel",
-		"unlimited/checkout", "unlimited/cancel", "unlimited/seats", "unlimited/portal", "unlimited/activate":
+		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
 	default:

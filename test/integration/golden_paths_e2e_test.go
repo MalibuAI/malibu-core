@@ -855,6 +855,12 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 	if _, err := coord.Exec(`UPDATE plan_fee_charges SET price_credits = 1 WHERE account_id = ?`, buyer.AccountID); err == nil {
 		t.Fatal("plan_fee_charges must be append-only")
 	}
+	// Renewal resume is served, and without Stripe it changes nothing.
+	call(s.coordBuyerURL, http.MethodPost, "/internal/plans/unlimited/resume", `{}`, acct, http.StatusServiceUnavailable)
+	var subs int
+	if err := coord.QueryRow(`SELECT COUNT(*) FROM unlimited_subscriptions WHERE account_id = ?`, buyer.AccountID).Scan(&subs); err != nil || subs != 0 {
+		t.Fatalf("unlimited_subscriptions rows after resume=%d err=%v", subs, err)
+	}
 
 	admit := func(reqID, model string, want int) []byte {
 		t.Helper()

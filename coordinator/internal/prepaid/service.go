@@ -179,10 +179,12 @@ type Service struct {
 	stripeMaxMonthlyCapCredits int64
 	stripeWebhookTolerance     time.Duration
 	unlimitedPrices            stripePriceCache
-	client                     *http.Client
-	now                        func() time.Time
-	wait                       time.Duration
-	poll                       time.Duration
+	// unlimitedRenewalLocks: account id -> *sync.Mutex (lockUnlimitedRenewal).
+	unlimitedRenewalLocks sync.Map
+	client                *http.Client
+	now                   func() time.Time
+	wait                  time.Duration
+	poll                  time.Duration
 	// cardLookups allows one card lookup pass at a time; background counts the
 	// goroutines Run waits for. cardHoldReport serializes hold reports, and
 	// cardHoldsReportedAt belongs to the tick.

@@ -25,16 +25,20 @@ import (
 
 // fakeUnlimitedStripe is an in-memory Stripe for Unlimited card flows.
 type fakeUnlimitedStripe struct {
-	mu        sync.Mutex
-	prices    map[string]map[string]any
-	coupons   map[string]map[string]any
-	subs      map[string]map[string]any
-	invoices  map[string]map[string]any
-	forms     map[string][]url.Values
-	deleted   []string
-	refunds   []string
-	refundKey []string
-	versions  map[string]bool
+	onRenewalChange func() // runs after a cancel_at_period_end write
+	// loseRenewalReply and failDelete apply that many cancel_at_period_end
+	// writes, or refuse that many deletes, and answer 500.
+	loseRenewalReply, failDelete int
+	mu                           sync.Mutex
+	prices                       map[string]map[string]any
+	coupons                      map[string]map[string]any
+	subs                         map[string]map[string]any
+	invoices                     map[string]map[string]any
+	forms                        map[string][]url.Values
+	deleted                      []string
+	refunds                      []string
+	refundKey                    []string
+	versions                     map[string]bool
 	// customers holds each created customer's email; custKeys the
 	// Idempotency-Key of each customer create.
 	customers    map[string]string
@@ -155,11 +159,28 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 		switch r.Method {
 		case http.MethodDelete:
+			if f.failDelete > 0 {
+				f.failDelete--
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			sub["status"] = "canceled"
 			f.deleted = append(f.deleted, parts[2])
 		case http.MethodPost:
-			if form.Get("cancel_at_period_end") == "true" {
-				sub["cancel_at_period_end"] = true
+			if v := form.Get("cancel_at_period_end"); v != "" {
+				// Like Stripe: the flag sets and clears cancel_at too.
+				sub["cancel_at_period_end"], sub["cancel_at"] = v == "true", nil
+				if v == "true" {
+					sub["cancel_at"] = sub["current_period_end"]
+				}
+				if f.onRenewalChange != nil {
+					f.onRenewalChange()
+				}
+				if f.loseRenewalReply > 0 {
+					f.loseRenewalReply--
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
 			}
 			if q := form.Get("items[0][quantity]"); q != "" {
 				var n int
@@ -322,10 +343,16 @@ func (f *fakeUnlimitedStripe) invoiceCalls() (finalize, pay int) {
 
 func newUnlimitedTestService(t *testing.T) (*Service, *billing.Store, *fakeUnlimitedStripe, *time.Time) {
 	t.Helper()
+	store := openTestBillingStore(t)
+	svc, fake, now := newUnlimitedTestServiceOn(t, store)
+	return svc, store, fake, now
+}
+
+func newUnlimitedTestServiceOn(t *testing.T, store *billing.Store) (*Service, *fakeUnlimitedStripe, *time.Time) {
+	t.Helper()
 	fake := newFakeUnlimitedStripe()
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
-	store := openTestBillingStore(t)
 	cfg := config.DefaultUnlimitedPlanConfig()
 	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true, true
 	store.SetUnlimitedPlanConfig(cfg)
@@ -341,7 +368,7 @@ func newUnlimitedTestService(t *testing.T) (*Service, *billing.Store, *fakeUnlim
 		Logger: zerolog.Nop(),
 	}, store)
 	svc.now = func() time.Time { return now }
-	return svc, store, fake, &now
+	return svc, fake, &now
 }
 
 func postStripeEvent(t *testing.T, svc *Service, now time.Time, id, typ string, obj map[string]any) *httptest.ResponseRecorder {
@@ -882,7 +909,7 @@ func TestUnlimitedWebhookAndCancelPersistSubscriptionTimestamps(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(event_id), '') FROM unlimited_subscription_events WHERE stripe_subscription_id='sub_ts' AND event_type='console.cancel_requested' AND cancel_at_period_end=1`).Scan(&consoleEvCount, &consoleEvID); err != nil || consoleEvCount != 1 {
 		t.Fatalf("console.cancel_requested count = %d, err=%v", consoleEvCount, err)
 	}
-	wantConsoleEvID := fmt.Sprintf("console:cancel:sub_ts:%d", end.Unix())
+	wantConsoleEvID := fmt.Sprintf("console:cancel:sub_ts:%d", cancelReqAt.UnixMilli())
 	if consoleEvID != wantConsoleEvID {
 		t.Fatalf("console.cancel_requested event_id = %q, want %q", consoleEvID, wantConsoleEvID)
 	}
@@ -905,6 +932,27 @@ func TestUnlimitedWebhookAndCancelPersistSubscriptionTimestamps(t *testing.T) {
 	}
 	if cancelReqMs != cancelReqAt.UnixMilli() {
 		t.Fatalf("stale created backdated cancel_requested_at_ms: got %d, want %d", cancelReqMs, cancelReqAt.UnixMilli())
+	}
+
+	// Console resume clears cancel_requested_at_ms and records one event; a repeat is a no-op.
+	*nowp = cancelReqAt.Add(time.Minute)
+	for i := 0; i < 2; i++ {
+		if err := svc.ResumeUnlimited(ctx, "acct_ts"); err != nil {
+			t.Fatalf("ResumeUnlimited %d: %v", i, err)
+		}
+	}
+	var resumeEvents int64
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM unlimited_subscription_events WHERE stripe_subscription_id='sub_ts' AND event_type='console.resume_requested' AND cancel_at_period_end=0), cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_ts'`).Scan(&resumeEvents, &cancelReqMs); err != nil || resumeEvents != 1 || cancelReqMs != 0 {
+		t.Fatalf("resume events=%d cancel_requested_at_ms=%d err=%v", resumeEvents, cancelReqMs, err)
+	}
+	// A second cancel in the same period is logged too.
+	*nowp = cancelReqAt.Add(2 * time.Minute)
+	if err := svc.CancelUnlimited(ctx, "acct_ts"); err != nil {
+		t.Fatalf("cancel after resume: %v", err)
+	}
+	cancelReqMs = nowp.UnixMilli()
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM unlimited_subscription_events WHERE stripe_subscription_id='sub_ts' AND event_type='console.cancel_requested'`).Scan(&consoleEvCount); err != nil || consoleEvCount != 2 {
+		t.Fatalf("console.cancel_requested after a second cancel = %d, err=%v", consoleEvCount, err)
 	}
 
 	// eventSignalsCancelTransition only accepts live cancel_at_period_end false->true transitions.

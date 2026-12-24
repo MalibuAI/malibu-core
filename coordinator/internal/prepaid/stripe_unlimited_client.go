@@ -406,9 +406,9 @@ func (c *stripeAPIClient) CreateUnlimitedCheckoutSession(ctx context.Context, r 
 	return resp, nil
 }
 
-func (c *stripeAPIClient) SetSubscriptionCancelAtPeriodEnd(ctx context.Context, id string) (stripeSubscription, error) {
+func (c *stripeAPIClient) SetSubscriptionCancelAtPeriodEnd(ctx context.Context, id string, cancel bool) (stripeSubscription, error) {
 	form := url.Values{}
-	form.Set("cancel_at_period_end", "true")
+	form.Set("cancel_at_period_end", strconv.FormatBool(cancel))
 	var s stripeSubscription
 	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/subscriptions/"+url.PathEscape(id), form, "", &s)
 	return s, err

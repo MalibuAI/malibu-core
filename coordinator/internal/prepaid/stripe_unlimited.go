@@ -49,6 +49,9 @@ var (
 	ErrStripeUpstream = errors.New("prepaid: stripe upstream error")
 	// ErrUnlimitedNoSubscription: the account has no live card subscription.
 	ErrUnlimitedNoSubscription = errors.New("prepaid: no live unlimited card subscription")
+	// ErrUnlimitedNotResumable: renewal cannot be turned back on because the
+	// subscription is not in a paid period or trial, or ends on a fixed date.
+	ErrUnlimitedNotResumable = errors.New("prepaid: unlimited renewal cannot be resumed")
 	// ErrUnlimitedNoCustomer: the account has no Stripe customer.
 	ErrUnlimitedNoCustomer = errors.New("prepaid: no stripe customer")
 )
@@ -424,15 +427,34 @@ func (s *Service) liveUnlimitedSubscription(ctx context.Context, accountID strin
 	return us, sub, nil
 }
 
+// lockUnlimitedRenewal serializes Console cancel and resume per account, so the
+// ledger always gets the answer to the last Stripe write. The subscription is
+// read again under the lock; only accounts with a live one get a lock entry.
+func (s *Service) lockUnlimitedRenewal(ctx context.Context, accountID string) (UnlimitedCardStore, billing.UnlimitedCardSubscription, func(), error) {
+	if _, _, err := s.liveUnlimitedSubscription(ctx, accountID); err != nil {
+		return nil, billing.UnlimitedCardSubscription{}, nil, err
+	}
+	v, _ := s.unlimitedRenewalLocks.LoadOrStore(accountID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	us, sub, err := s.liveUnlimitedSubscription(ctx, accountID)
+	if err != nil {
+		mu.Unlock()
+		return nil, billing.UnlimitedCardSubscription{}, nil, err
+	}
+	return us, sub, mu.Unlock, nil
+}
+
 // CancelUnlimited sets cancel_at_period_end on the account's live card
 // subscription: the paid period (or trial) runs out and nothing more is
 // charged.
 func (s *Service) CancelUnlimited(ctx context.Context, accountID string) error {
-	us, sub, err := s.liveUnlimitedSubscription(ctx, accountID)
+	us, sub, unlock, err := s.lockUnlimitedRenewal(ctx, accountID)
 	if err != nil {
 		return err
 	}
-	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID)
+	defer unlock()
+	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
 	if err != nil {
 		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
 	}
@@ -446,35 +468,134 @@ func (s *Service) CancelUnlimited(ctx context.Context, accountID string) error {
 		return err
 	}
 	if !sub.CancelAtPeriodEnd && st.CancelAtPeriodEnd {
-		seats := 0
-		if item, ok := st.item(); ok {
-			seats = item.Quantity
-		}
-		evKey := fmt.Sprintf("%s:%d", st.ID, st.CurrentPeriodEnd)
-		if st.CurrentPeriodEnd == 0 {
-			evKey = fmt.Sprintf("%s:%d", st.ID, nowMs)
-		}
-		evID := "console:cancel:" + evKey
-		if len(evID) > 255 {
-			sum := sha256.Sum256([]byte(evKey))
-			evID = fmt.Sprintf("console:cancel:%x", sum)
-		}
-		if err := us.RecordUnlimitedSubscriptionEvent(ctx, billing.UnlimitedSubscriptionEvent{
-			EventID:              evID,
-			StripeSubscriptionID: st.ID,
-			AccountID:            accountID,
-			EventType:            "console.cancel_requested",
-			Status:               st.Status,
-			CancelAtPeriodEnd:    st.CancelAtPeriodEnd,
-			Agents:               seats,
-			CanceledAtMs:         stripeSecToMs(st.CanceledAt),
-			CancelAtMs:           stripeSecToMs(st.CancelAt),
-			EventCreatedMs:       nowMs,
-		}, now); err != nil {
-			s.cfg.Logger.Warn().Err(err).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited cancel: record subscription event failed")
-		}
+		s.recordUnlimitedConsoleEvent(ctx, us, st, accountID, "cancel", now)
 	}
 	return nil
+}
+
+// recordUnlimitedConsoleEvent logs a renewal change made in the Console (op is
+// "cancel" or "resume"). A buyer can do both several times in one period, so
+// the event id carries the request time. A failure is only logged.
+func (s *Service) recordUnlimitedConsoleEvent(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID, op string, now time.Time) {
+	seats := 0
+	if item, ok := st.item(); ok {
+		seats = item.Quantity
+	}
+	nowMs := now.UnixMilli()
+	evKey := fmt.Sprintf("%s:%d", st.ID, nowMs)
+	evID := "console:" + op + ":" + evKey
+	if len(evID) > 255 {
+		evID = fmt.Sprintf("console:%s:%x", op, sha256.Sum256([]byte(evKey)))
+	}
+	if err := us.RecordUnlimitedSubscriptionEvent(ctx, billing.UnlimitedSubscriptionEvent{
+		EventID:              evID,
+		StripeSubscriptionID: st.ID,
+		AccountID:            accountID,
+		EventType:            "console." + op + "_requested",
+		Status:               st.Status,
+		CancelAtPeriodEnd:    st.CancelAtPeriodEnd,
+		Agents:               seats,
+		CanceledAtMs:         stripeSecToMs(st.CanceledAt),
+		CancelAtMs:           stripeSecToMs(st.CancelAt),
+		EventCreatedMs:       nowMs,
+	}, now); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("subscription_id", st.ID).Str("account_id", accountID).Str("op", op).Msg("unlimited renewal change: record subscription event failed")
+	}
+}
+
+// ResumeUnlimited clears cancel_at_period_end on the account's live card
+// subscription, so it renews again. Nothing is charged now: the next charge is
+// the normal renewal (or trial conversion). Repeating it is a no-op.
+func (s *Service) ResumeUnlimited(ctx context.Context, accountID string) error {
+	us, sub, unlock, err := s.lockUnlimitedRenewal(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// Resuming agrees to a later card charge, so an account that may not pay
+	// by card, or could not use the plan because of an open dispute or an owed
+	// clawback, cannot do it.
+	_, ss, ok := s.unlimitedCard()
+	if !ok || ss == nil {
+		return ErrUnlimitedCardUnavailable
+	}
+	bal, err := s.store.PrepaidBalanceFor(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if bal.StripeBlocked() {
+		return billing.ErrStripeAccountFrozen
+	}
+	if err := ss.CardPaymentsAllowed(ctx, accountID); err != nil {
+		return err
+	}
+	st, err := s.stripeClient.RetrieveSubscription(ctx, sub.StripeSubscriptionID)
+	if err != nil {
+		return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
+	}
+	if st.Status != "active" && st.Status != "trialing" {
+		return ErrUnlimitedNotResumable
+	}
+	// Stripe sets cancel_at to the period end along with cancel_at_period_end;
+	// any other date was set outside the Console and is not the buyer's to undo.
+	if st.CancelAt > 0 && (!st.CancelAtPeriodEnd || st.CancelAt != st.CurrentPeriodEnd) {
+		return ErrUnlimitedNotResumable
+	}
+	resumed := st.CancelAtPeriodEnd
+	if !resumed {
+		_, err := s.applyResumedUnlimited(ctx, us, st, accountID)
+		return err
+	}
+	// The plan may have been revoked while Stripe was read.
+	if _, _, err := s.liveUnlimitedSubscription(ctx, accountID); err != nil {
+		return err
+	}
+	// From here the caller leaving must not stop the work half way, and any
+	// failure turns renewal off again: an error never leaves a renewal behind
+	// that the ledger does not know. If that write fails too, the subscription
+	// webhook of the first one applies Stripe's state and ends a revoked plan.
+	ctx = context.WithoutCancel(ctx)
+	st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, st.ID, false)
+	if err != nil {
+		err = fmt.Errorf("%w: resume subscription: %v", ErrStripeUpstream, err)
+	} else {
+		var ok bool
+		if ok, err = s.applyResumedUnlimited(ctx, us, st, accountID); ok {
+			s.recordUnlimitedConsoleEvent(ctx, us, st, accountID, "resume", s.now().UTC())
+			return nil
+		}
+	}
+	if errors.Is(err, ErrUnlimitedNotResumable) {
+		return err
+	}
+	off, uerr := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
+	if uerr == nil {
+		uerr = s.syncUnlimitedSubscriptionRow(ctx, us, off, accountID, 0)
+	}
+	if uerr != nil {
+		s.cfg.Logger.Error().Err(uerr).Str("subscription_id", sub.StripeSubscriptionID).Str("account_id", accountID).Msg("unlimited resume failed and turning renewal off again did not finish; the subscription webhook reconciles it")
+	}
+	return err
+}
+
+// applyResumedUnlimited writes st to the ledger and reports whether the plan
+// renews. A refund or dispute may have revoked it meanwhile: the ledger then
+// keeps it canceled, which wins, and the Stripe subscription is ended too.
+func (s *Service) applyResumedUnlimited(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID string) (bool, error) {
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0); err != nil {
+		return false, err
+	}
+	if err := s.enforceUnlimitedCancel(ctx, us, st.ID, nil); err != nil {
+		return false, err
+	}
+	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)
+	if err != nil {
+		return false, err
+	}
+	if !found || row.Status == "canceled" || st.CancelAtPeriodEnd || st.CancelAt > 0 {
+		return false, ErrUnlimitedNotResumable
+	}
+	return true, nil
 }
 
 // ChangeUnlimitedSeats changes the seat count of the account's live card

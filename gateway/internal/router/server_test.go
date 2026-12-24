@@ -1486,7 +1486,7 @@ func TestNewPrunesExpiredDemandTelemetry(t *testing.T) {
 	}
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "keep", BuyerHash: "buyer_keep", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-2 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-12 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent keep: %v", err)
 	}
@@ -7869,6 +7869,8 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
+	// SPEC-006 v0.9.187 request-body budget (body_budget.go).
+	"gateway_busy",
 	// SPEC-006-R040 device authorization.
 	"device_auth_failed", "device_auth_busy",
 	"invalid_client_name", "device_code_not_found", "invalid_decision",

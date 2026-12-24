@@ -244,6 +244,7 @@ services:
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "256MiB"
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
     depends_on:

@@ -188,13 +188,20 @@ type Server struct {
 	demandRetentionMu                     sync.Mutex
 	demandRetentionStop                   chan struct{}
 	demandRetention                       time.Duration
-	demandQueueMu                         sync.RWMutex
-	demandQueue                           chan storage.DemandEvent
-	demandFlushCh                         chan chan struct{}
-	demandQueueDone                       chan struct{}
-	demandQueueClosed                     bool
-	demandDroppedTotal                    atomic.Uint64
-	journalRecoveryMu                     sync.Mutex
+	// requestBodyBudget bounds the request-body bytes in-flight requests
+	// hold (body_budget.go).
+	requestBodyBudget *byteBudget
+	// imageBodyBudget bounds image uploads held for their jobs, apart from
+	// requestBodyBudget so long image jobs never take chat's room
+	// (body_budget.go).
+	imageBodyBudget    *byteBudget
+	demandQueueMu      sync.RWMutex
+	demandQueue        chan storage.DemandEvent
+	demandFlushCh      chan chan struct{}
+	demandQueueDone    chan struct{}
+	demandQueueClosed  bool
+	demandDroppedTotal atomic.Uint64
+	journalRecoveryMu  sync.Mutex
 	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
 	// normalized model id.
 	modelSlotsMu      sync.Mutex
@@ -544,6 +551,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		s.routerBackend.policyFn = s.policy
 	}
 	s.createdAt = s.now().Unix()
+	s.requestBodyBudget = newKeyedByteBudget(cfg.Limits.InflightRequestBodyBytes)
+	s.imageBodyBudget = newKeyedByteBudget(cfg.Limits.InflightRequestBodyBytes / 3)
 	s.demandRetention = resolveDemandTelemetryRetention(s.demandRetention, cfg.Storage.DemandRetentionHours)
 	s.startDemandTelemetryWriter()
 	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)
@@ -803,6 +812,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.privacyMetricsAllowed(r) { // database load is internal
 		_, _ = w.Write([]byte(s.dbWritePrometheus()))
 		_, _ = w.Write([]byte(s.backgroundSteps.prometheus()))
+	}
+	if s.privacyMetricsAllowed(r) { // process memory and body budgets are internal
+		_, _ = w.Write([]byte(processMetricsPrometheus()))
+		_, _ = w.Write([]byte(s.bodyBudgetPrometheus()))
 	}
 	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.replicationMetrics()))
@@ -3461,8 +3474,10 @@ var gatewayRetryableByCode = map[string]bool{
 	"video_store_unavailable": true,
 	"video_upstream_error":    true,
 	"routed_backend_busy":     true,
-	"ehbp_keys_unavailable":   true,
-	"ehbp_key_mismatch":       true,
+	// The process-wide request-body budget was full (body_budget.go).
+	"gateway_busy":          true,
+	"ehbp_keys_unavailable": true,
+	"ehbp_key_mismatch":     true,
 	// Same class as ehbp_keys_unavailable: the TEE attestation route is
 	// unconfigured or its upstream is unusable for now.
 	"ehbp_attestation_unavailable": true,

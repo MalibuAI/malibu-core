@@ -1,0 +1,12 @@
+Llama 3.2 is licensed under the Llama 3.2 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved.
+
+This image contains Llama Guard 3 1B (meta-llama/Llama-Guard-3-1B, revision
+acf7aafa60f0410f8f42b1fa35e077d705892029), converted to GGUF Q8_0 with
+llama.cpp. The Llama 3.2 Community License Agreement and the Acceptable Use
+Policy are in this directory as LICENSE.txt and USE_POLICY.md. Built with
+Llama.
+
+llama.cpp (https://github.com/ggml-org/llama.cpp, commit
+7b923e60af99239b876f33c192b736623ab573cf) is licensed under the MIT License,
+Copyright (c) 2023-2026 The ggml authors. Its license and the licenses of
+the libraries it vendors are in licenses/.

@@ -1,0 +1,8 @@
+# Top-level packages for convert_hf_to_gguf.py at the pinned llama.cpp commit
+# (its requirements/requirements-convert_hf_to_gguf.txt); gguf-py comes from
+# the llama.cpp source tree. requirements-convert.txt is generated from this.
+numpy==2.2.6
+sentencepiece==0.2.1
+transformers==4.57.6
+protobuf==4.25.8
+torch==2.11.0+cpu

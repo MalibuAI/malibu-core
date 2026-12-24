@@ -378,6 +378,7 @@ func (sv *sellerServed) done() {
 
 type sellerAttemptParams struct {
 	rawBody                   []byte
+	remoteImageCache          map[string]string
 	chat                      chatRequest
 	modelCfg                  config.RouterBackendModelConfig
 	maxTokens, maxStreamBytes int64
@@ -459,6 +460,12 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 	}
 	// No prompt_cache_key: it derives from the buyer credential.
 	body, err := buildRoutedRequestPayloadWithHints(p.rawBody, p.chat, p.modelCfg, o.UpstreamModel, p.maxTokens, "", nil, "")
+	if err == nil && p.modelCfg.EffectiveInlineRemoteImageURLs() {
+		body, err = applyCachedRoutedRemoteImages(body, p.remoteImageCache)
+	}
+	if err == nil && !p.modelCfg.AllowRemoteImageURLs {
+		err = assertNoRawRemoteImageURLs(body)
+	}
 	if err != nil {
 		return nil, sellerAttemptFailed
 	}

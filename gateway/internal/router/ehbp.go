@@ -663,6 +663,12 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 			effectiveMaxTokens = parsed
 		}
 	}
+	// No X-Malibu-Max-Tokens keeps the full ceiling, not the omitted
+	// default (routedOmittedMaxOutputTokens): the gateway cannot read the
+	// sealed body, so it cannot tell an omitted limit from an explicit
+	// max_tokens in the body, and tee-router would clamp the latter to the
+	// header value. The hold bound and the cap sent to tee-router stay one
+	// value either way.
 	now := s.now().UTC()
 	endpoint := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/")
 	promptBound := max(int64(len(encBody)/4), 256)

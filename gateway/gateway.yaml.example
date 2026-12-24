@@ -337,6 +337,13 @@ cors:
 #   # (/_relay/ base URLs). Only when every relay decodes gzip request bodies.
 #   # Older gateway versions refuse this key: remove it before a rollback.
 #   relay_request_gzip: false
+#   # Output cap for a plaintext routed request that names no max_tokens /
+#   # max_completion_tokens / max_output_tokens (EHBP is unchanged):
+#   # min(this, the model's max_output_tokens), sent
+#   # upstream and used as the billing hold bound. /v1/models still lists the
+#   # full ceiling. 0 or unset = 16384; 262144 keeps the full ceiling.
+#   # Older gateway versions refuse this key: remove it before a rollback.
+#   default_omitted_max_output_tokens: 16384
 #   discovery:
 #     enabled: false
 #     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities

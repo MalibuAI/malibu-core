@@ -129,6 +129,13 @@ func TestCheckManifestAcceptanceWitnessAccess(t *testing.T) {
 			chmodForTest(t, dir, 0o500)
 			return filepath.Join(dir, "a", "witness.json")
 		}, "cannot create files in"},
+		{"dangling symlink as directory", func(t *testing.T, dir string) string {
+			link := filepath.Join(dir, "link")
+			if err := os.Symlink(filepath.Join(dir, "gone"), link); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(link, "witness.json")
+		}, "dangling symlink"},
 		{"symlink into a closed directory", func(t *testing.T, dir string) string {
 			closed := filepath.Join(dir, "closed")
 			if err := os.Mkdir(closed, 0o700); err != nil {

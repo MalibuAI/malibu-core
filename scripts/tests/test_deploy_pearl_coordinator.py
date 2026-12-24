@@ -825,7 +825,7 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "log_path = pathlib.Path(os.environ['FAKE_SYSTEMD_LOG'])\n"
             "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
             "cmd, unit = sys.argv[1], sys.argv[-1]\n"
-            "sandbox = {'ProtectSystem': 'strict', 'ProtectHome': 'yes', 'PrivateTmp': '', 'ReadWritePaths': '/data/a /data/b'}\n"
+            "sandbox = {'ProtectSystem': 'strict', 'ProtectHome': 'yes', 'PrivateTmp': 'yes', 'ReadWritePaths': '/data/a /data/b', 'ReadOnlyPaths': '', 'InaccessiblePaths': ''}\n"
             "if cmd == 'show' and sys.argv[3] in sandbox:\n"
             "    print(sandbox[sys.argv[3]])\n"
             "    sys.exit(0)\n"
@@ -1277,7 +1277,10 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
                 self.assertIn("ProtectSystem=strict", args)
                 self.assertIn("ProtectHome=yes", args)
                 self.assertIn("ReadWritePaths=/data/a /data/b", args)
-                self.assertFalse([a for a in args if a.startswith("PrivateTmp")])
+                self.assertIn("PrivateTmp=yes", args)
+                self.assertIn(f"WorkingDirectory={h['opt_mp']}", args)
+                # An unset property is left out, not passed on empty.
+                self.assertFalse([a for a in args if a.startswith(("ReadOnlyPaths", "InaccessiblePaths"))])
 
     def test_manifest_witness_is_checked_as_the_service_user(self) -> None:
         body = _extract_remote_rollout_body(DEPLOY_SCRIPT.read_text(encoding="utf-8"))

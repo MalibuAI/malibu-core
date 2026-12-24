@@ -110,12 +110,21 @@ func CheckManifestAcceptanceWitnessAccess(path string) error {
 			}
 			break
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if _, lerr := os.Lstat(dir); lerr == nil {
+			return fmt.Errorf("%s is a dangling symlink", dir)
+		}
 		parent := filepath.Dir(dir)
-		if !errors.Is(err, os.ErrNotExist) || parent == dir {
+		if parent == dir {
 			return err
 		}
 		dir = parent
 	}
+	// access(2) reports a read-only mount as well as denied modes. It uses the
+	// real IDs, which equal the effective ones here: the coordinator is never
+	// installed setuid, and systemd sets both.
 	const writeAndSearch = 0x2 | 0x1 // W_OK | X_OK
 	if err := syscall.Access(dir, writeAndSearch); err != nil {
 		return fmt.Errorf("cannot create files in %s: %w", dir, err)

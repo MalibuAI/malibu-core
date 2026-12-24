@@ -143,6 +143,12 @@ def check_models_fragment(env):
     errors = []
     fragment = _b64(_unquoted(env.get("ROUTER_BACKEND_MODELS_YAML_B64", "")))
     lines = (fragment or b"").decode("utf-8", "replace").split("\n")
+    if fragment is not None and "@@" in fragment.decode("utf-8", "replace"):
+        errors.append("ROUTER_BACKEND_MODELS_YAML_B64: placeholder token (@@); config-init refuses it")
+    if any(line and not line.startswith(" ") for line in lines):
+        errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must be indented under router_backend; config-init refuses it")
+    # config-init drops image_max_concurrency lines before the character rules.
+    lines = [line for line in lines if not re.match(r"^ *image_max_concurrency *:", line)]
     if fragment is None or any(c in line for line in lines for c in "!&*\\"):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: not base64, or uses YAML tags, anchors, aliases or backslash escapes; config-init refuses it")
     if fragment is not None and any(b not in range(0x20, 0x7f) and b != 0x0a for b in fragment):

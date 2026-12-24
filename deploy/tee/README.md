@@ -891,7 +891,10 @@ only the old one serves plaintext. `pre-launch.sh` is shared, so the
 changes too: authorize both, and redeploy staging, or its verification fails
 until then.
 
-Rollback is a new PR, not a toggle: the flag and the policy are measured. Revert
+Rollback is a new PR, not a toggle: the flag and the policy are measured.
+The prepared rollback branch pins the gateway of its day, so rebase it and
+re-authorize its `compose_hash` with every repin PR; otherwise it also
+downgrades the gateway. Revert
 the prod file and `pre-launch.sh` to the plain form, whose tee-router pins
 must again equal staging's. Reverting `pre-launch.sh` changes the staging and
 standby `compose_hash` again, so staging is authorized and redeployed too. Prepare the

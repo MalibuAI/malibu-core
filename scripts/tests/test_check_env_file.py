@@ -160,6 +160,10 @@ class CheckEnvFileTest(unittest.TestCase):
         cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
                       dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(route + b"  x: []\rexplorer: {}\n"))))
         cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"models:\n  - id: a\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(route + b"    - id: \"@@X@@\"\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
                       dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"  models:\n    - &a {id: m}\n"))))
         for name, kw in cases:
             with self.subTest(name=name, kw=sorted(kw)):

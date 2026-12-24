@@ -58,7 +58,7 @@ func relayDuplicateKey(id string) string {
 }
 
 func normalizedLegBase(raw string) string {
-	return strings.ToLower(normalizeDiscoveryBaseURL(raw))
+	return normalizeDiscoveryBaseURL(strings.ToLower(raw))
 }
 
 // relayDuplicateKeys returns the duplicate keys of every name a base (static
@@ -112,25 +112,12 @@ func relayDuplicateKeys(rb config.RouterBackendConfig, base []config.RouterBacke
 	return keys
 }
 
-// discoveryExactlyAllowlisted reports whether id matches a non-wildcard
-// discovery allowlist entry: an operator naming one id keeps it listed even
-// when it duplicates a base model.
-func discoveryExactlyAllowlisted(disc config.RouterBackendDiscoveryConfig, id string) bool {
-	lower := strings.ToLower(strings.TrimSpace(id))
-	for _, raw := range disc.Allowlist {
-		pat := strings.ToLower(strings.TrimSpace(raw))
-		if pat != "" && !strings.HasSuffix(pat, "*") && pat == lower {
-			return true
-		}
-	}
-	return false
-}
-
 // mergeBaseAndDiscoveredModelsBounded merges base and discovered models like
 // mergeBaseAndDiscoveredModelsWithPresence (discovered entries can still
 // enrich matching base models). When discovery.hide_catalog_duplicates is on
 // (the default) it also skips discovered relay entries that are alias
-// spellings of a base model, unless an exact allowlist entry names them, and
+// spellings of a base model, unless discovery.keep_catalog_duplicates matches
+// them, and
 // returns their ids. Base models are never removed, so catalog and snapshot
 // routes stay anchored whatever the relay lists.
 func mergeBaseAndDiscoveredModelsBounded(
@@ -149,7 +136,7 @@ func mergeBaseAndDiscoveredModelsBounded(
 		if k == "" {
 			return false
 		}
-		if _, dup := keys[k]; !dup || discoveryExactlyAllowlisted(disc, d.ID) {
+		if _, dup := keys[k]; !dup || discoveryPatternMatches(disc.KeepCatalogDuplicates, d.ID) {
 			return false
 		}
 		hidden = append(hidden, d.ID)
@@ -170,6 +157,7 @@ func (m *routerBackendManager) logHiddenDiscoveryDuplicates(hidden []string) {
 		return
 	}
 	m.lastHiddenDuplicates = joined
+	m.lastHiddenCount = len(sorted)
 	slog.Info("router discovery: hiding relay models that duplicate a configured model (router_backend.discovery.hide_catalog_duplicates)",
 		"count", len(sorted), "ids", sorted)
 }

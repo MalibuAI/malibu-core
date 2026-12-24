@@ -279,12 +279,17 @@ type RouterBackendDiscoveryConfig struct {
 	// and punctuation (z-ai/glm-5.3 for glm-5.3, qwen-3-8-27b for
 	// qwen3.8-27b), or the upstream_id of one of its plaintext legs on a
 	// discovery source. Ids with characters outside [A-Za-z0-9._:/-] are never
-	// hidden. An exact (non-wildcard) allowlist entry keeps that one id
-	// listed. Hidden ids are logged when the set changes. Relay-only models
+	// hidden. keep_catalog_duplicates (same exact / "prefix*" patterns as
+	// allowlist, but it never restricts discovery) keeps matching ids listed.
+	// Hidden ids are logged when the set changes. Relay-only models
 	// with no configured twin are unaffected; bound those with allowlist /
 	// blocklist. Set false to restore the previous merge. Older gateway
 	// versions refuse this key: remove it before a rollback.
 	HideCatalogDuplicates *bool `yaml:"hide_catalog_duplicates,omitempty" json:"hide_catalog_duplicates,omitempty"`
+	// KeepCatalogDuplicates lists discovered ids (exact or "prefix*") that
+	// stay listed even when hide_catalog_duplicates would hide them. Older
+	// gateway versions refuse this key: remove it before a rollback.
+	KeepCatalogDuplicates []string `yaml:"keep_catalog_duplicates,omitempty" json:"keep_catalog_duplicates,omitempty"`
 }
 
 // ShouldHideCatalogDuplicates reports whether discovery drops relay models

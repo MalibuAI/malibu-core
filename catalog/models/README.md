@@ -268,6 +268,11 @@ lists it, `/v1/models` shows discovery defaults instead of the catalog
 limits, and it disappears when the relay is down. Snapshot models stay
 listed during relay downtime and answer 503, not 404.
 
+Relay discovery hides relay ids that are alias spellings of a configured
+model (org-prefixed or re-punctuated ids, or a relay leg's `upstream_id`),
+so each model is listed once. See `router_backend.discovery.hide_catalog_duplicates`
+and `keep_catalog_duplicates` in `gateway/gateway.yaml.example`.
+
 Sign the output with the existing snapshot key; the gateway hydrates
 credentials from host config after verifying the signature.
 `router-snapshot-metadata.json` is public and carries no URLs, upstream

@@ -349,10 +349,13 @@ cors:
 #     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities
 #     # Hide relay models that are alias spellings of a configured model
 #     # (org-prefixed or re-punctuated ids, or a relay leg's upstream_id), so
-#     # /v1/models lists each model once. Default true; an exact allowlist
-#     # entry keeps one id listed. Hidden ids are logged when the set changes.
-#     # Older gateway versions refuse this key: remove it before a rollback.
+#     # /v1/models lists each model once. Default true. Hidden ids are logged
+#     # when the set changes; status reports hidden_duplicates (a count).
+#     # keep_catalog_duplicates (exact ids or "prefix*") keeps matching ids
+#     # listed without restricting discovery the way allowlist does.
+#     # Older gateway versions refuse these keys: remove them before a rollback.
 #     hide_catalog_duplicates: true
+#     keep_catalog_duplicates: []
 #   # Free tier of one relay-served model, for accounts with an active paid
 #   # plan. Off by default. The coordinator enforces entitlement and daily
 #   # limits (coordinator free_access); every request settles at $0 and is

@@ -108,12 +108,24 @@ func TestMergeBaseAndDiscoveredModelsBoundedHidesCatalogDuplicates(t *testing.T)
 		t.Fatalf("base metadata must stay authoritative: %+v", merged[:2])
 	}
 
-	// An exact allowlist entry keeps one duplicate listed.
-	rbAllow := rb
-	rbAllow.Discovery.Allowlist = []string{"*", "qwen-3-8-27b"}
-	merged, _, hidden = mergeBaseAndDiscoveredModelsBounded(rbAllow, base, discovered, nil)
-	if ids := idSet(merged); !ids["qwen-3-8-27b"] || ids["zhipu/glm-5.3"] || len(hidden) != len(wantHidden)-1 {
-		t.Fatalf("exact allowlist entry must keep only that id: hidden=%v", hidden)
+	// keep_catalog_duplicates keeps matching ids listed (normalized spelling
+	// too) and does not restrict anything else.
+	rbKeep := rb
+	rbKeep.Discovery.KeepCatalogDuplicates = []string{"QWEN-3-8-27B"}
+	merged, _, hidden = mergeBaseAndDiscoveredModelsBounded(rbKeep, base, discovered, nil)
+	if ids := idSet(merged); !ids["qwen-3-8-27b"] || ids["zhipu/glm-5.3"] || !ids["relay-only/unique-model"] || len(hidden) != len(wantHidden)-1 {
+		t.Fatalf("keep_catalog_duplicates must keep only that id: hidden=%v", hidden)
+	}
+
+	// With discovery.sources set, only legs on a source are relay legs: the
+	// router base_url leg of z-ai/glm-5.3 no longer counts, the source leg of
+	// qwen/qwen3.8-27b does (case and /v1 differences ignored).
+	rbSrc := rb
+	rbSrc.Discovery.Sources = []config.RouterBackendDiscoverySourceConfig{{BaseURL: "HTTPS://RELAY.EXAMPLE.TEST/V1/"}}
+	rbSrc.BaseURL = "https://router-default.example.test"
+	merged, _, hidden = mergeBaseAndDiscoveredModelsBounded(rbSrc, base, discovered, nil)
+	if ids := idSet(merged); !ids["relay/glm-5.3-0801"] || ids["acme/q38-27b"] {
+		t.Fatalf("sources must scope upstream-id matching: hidden=%v", hidden)
 	}
 
 	// Knob off: identical to the previous merge, ids included.
@@ -325,11 +337,11 @@ func TestRouterBackendSnapshotReloadHidesDiscoveredAliasSlugs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.DiscoveredCount != 1 || st.ModelsCount != 2 {
+	if st.DiscoveredCount != 1 || st.ModelsCount != 2 || st.HiddenDuplicates != 1 {
 		t.Fatalf("dry-run counts must exclude the hidden alias slug: models=%d discovered=%d", st.ModelsCount, st.DiscoveredCount)
 	}
-	if _, err := srv.ReloadRouterBackendSnapshot(false); err != nil {
-		t.Fatal(err)
+	if st, err := srv.ReloadRouterBackendSnapshot(false); err != nil || st.HiddenDuplicates != 1 {
+		t.Fatalf("live reload: err=%v hidden_duplicates=%d", err, st.HiddenDuplicates)
 	}
 	if _, ok := srv.routerBackend.matchModel("qwen-3-8-27b"); ok {
 		t.Fatal("after the snapshot loads, the relay alias slug must be hidden")

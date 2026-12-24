@@ -1493,6 +1493,7 @@ func (s *Server) tryHedgedStreamPair(
 	upCtx context.Context,
 	r *http.Request,
 	rawBody []byte,
+	remoteImageCache map[string]string,
 	chat chatRequest,
 	modelCfg config.RouterBackendModelConfig,
 	primary, secondary routedUpstreamTarget,
@@ -1527,6 +1528,9 @@ func (s *Server) tryHedgedStreamPair(
 			}
 			attemptCacheKey := s.routerBackend.cacheKeyFor(cacheScope, target.upstreamID, now)
 			rebuilt, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(cacheScope, attemptCacheKey))
+			if err == nil && modelCfg.EffectiveInlineRemoteImageURLs() {
+				rebuilt, err = applyCachedRoutedRemoteImages(rebuilt, remoteImageCache)
+			}
 			if err != nil {
 				out.reqErr = err
 				return out

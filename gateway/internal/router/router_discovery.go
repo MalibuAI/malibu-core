@@ -273,6 +273,7 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 		}
 	}
 
+	inlineRemoteImages := vision
 	return config.RouterBackendModelConfig{
 		ID:                        id,
 		UpstreamID:                id,
@@ -284,7 +285,7 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 		MaxOutputTokens:           maxOut,
 		ContextWindow:             ctxLen,
 		Vision:                    vision,
-		InlineRemoteImageURLs:     vision,
+		InlineRemoteImageURLs:     &inlineRemoteImages,
 		Reasoning:                 reasoning,
 		SupportedReasoningEfforts: supportedEfforts,
 		ReasoningField:            "",

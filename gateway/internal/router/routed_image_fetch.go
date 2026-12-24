@@ -16,10 +16,13 @@ import (
 )
 
 const (
-	routedImageFetchMaxRedirects  = 3
-	routedImageFetchPerURLTimeout = 10 * time.Second
-	routedImageFetchTotalTimeout  = 15 * time.Second
-	routedImageFetchMaxDialAddrs  = 4
+	routedImageFetchMaxRedirects    = 3
+	routedImageFetchPerURLTimeout   = 10 * time.Second
+	routedImageFetchTotalTimeout    = 15 * time.Second
+	routedImageFetchMaxDialAddrs    = 4
+	routedMaxRemoteImagesPerRequest = 16
+	routedImageFetchConcurrency     = 16
+	routedImageMaxRespHeaderBytes   = 64 << 10
 )
 
 var (
@@ -27,6 +30,7 @@ var (
 	errRoutedImageDialRefused     = errors.New("remote image destination address refused")
 
 	routedImageTransport = newRoutedImageTransport()
+	routedImageFetchSem  = make(chan struct{}, routedImageFetchConcurrency)
 
 	// Test seams, set only by this package's tests.
 	routedImageFetchAllowHTTP   = false
@@ -41,43 +45,16 @@ func newRoutedImageTransport() *http.Transport {
 	dialer := &net.Dialer{Timeout: routedImageFetchPerURLTimeout, KeepAlive: 15 * time.Second}
 	tr := cloneTransportWithHeaderTimeout(routedImageFetchPerURLTimeout)
 	tr.Proxy = nil
+	tr.DisableCompression = true
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 4
+	tr.IdleConnTimeout = 15 * time.Second
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.MaxResponseHeaderBytes = routedImageMaxRespHeaderBytes
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialCheckedRoutedImage(ctx, dialer, network, addr)
+		return dialCheckedPublicAddr(ctx, dialer, routedImageFetchPerURLTimeout, routedImageFetchMaxDialAddrs, routedImageResolver, routedImageFetchAddrAllowed, errRoutedImageDialRefused, network, addr)
 	}
 	return tr
-}
-
-func dialCheckedRoutedImage(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, routedImageFetchPerURLTimeout)
-	defer cancel()
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := routedImageResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	if len(ips) == 0 {
-		return nil, errRoutedImageDialRefused
-	}
-	for _, ip := range ips {
-		if !routedImageFetchAddrAllowed(ip) {
-			return nil, errRoutedImageDialRefused
-		}
-	}
-	if len(ips) > routedImageFetchMaxDialAddrs {
-		ips = ips[:routedImageFetchMaxDialAddrs]
-	}
-	var lastErr error
-	for _, ip := range ips {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
 }
 
 func routedImageHTTPClient() *http.Client {
@@ -140,38 +117,69 @@ func detectAllowedImageMIME(data []byte) (string, bool) {
 	}
 }
 
-func fetchAndInlineImageURL(ctx context.Context, client *http.Client, rawURL string) (string, int64, error) {
+func fetchAndInlineImageURL(parentCtx context.Context, client *http.Client, rawURL string, maxBytes int64) (string, int64, error) {
 	if err := validateRoutedImageFetchURL(rawURL); err != nil {
 		return "", 0, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, routedImageFetchPerURLTimeout)
+	if maxBytes <= 0 {
+		return "", 0, &routedClientRequestError{code: "invalid_request", message: "total image_url data payload exceeds request size limit"}
+	}
+	if maxBytes > routedMaxDataImageDecodedBytes {
+		maxBytes = routedMaxDataImageDecodedBytes
+	}
+	select {
+	case routedImageFetchSem <- struct{}{}:
+		defer func() { <-routedImageFetchSem }()
+	case <-parentCtx.Done():
+		return "", 0, parentCtx.Err()
+	}
+
+	reqCtx, cancel := context.WithTimeout(parentCtx, routedImageFetchPerURLTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", 0, errRoutedUnsupportedMedia
 	}
 	req.Header.Set("Accept", "image/png, image/jpeg, image/webp, image/gif")
+	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("User-Agent", "malibu-gateway-image-fetch/1.0")
 	resp, err := client.Do(req)
 	if err != nil {
-		if errors.Is(err, errRoutedImageDialRefused) || errors.Is(err, errRoutedImageRedirectRefused) {
+		if parentCtx.Err() != nil {
+			return "", 0, parentCtx.Err()
+		}
+		if errors.Is(err, errRoutedImageRedirectRefused) {
 			return "", 0, errRoutedUnsupportedMedia
 		}
+		// Return the same generic error for DNS dial refusals and transport
+		// errors so attackers cannot probe private-IP DNS resolution.
 		return "", 0, &routedClientRequestError{code: "invalid_request", message: "failed to fetch remote image URL"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, &routedClientRequestError{code: "invalid_request", message: "failed to fetch remote image URL"}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, routedMaxDataImageDecodedBytes+1))
+	if resp.ContentLength > maxBytes {
+		if resp.ContentLength > routedMaxDataImageDecodedBytes || maxBytes == routedMaxDataImageDecodedBytes {
+			return "", 0, &routedClientRequestError{code: "invalid_request", message: "remote image exceeds size limit"}
+		}
+		return "", 0, &routedClientRequestError{code: "invalid_request", message: "total image_url data payload exceeds request size limit"}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
+		if parentCtx.Err() != nil {
+			return "", 0, parentCtx.Err()
+		}
 		return "", 0, &routedClientRequestError{code: "invalid_request", message: "failed to fetch remote image URL"}
 	}
 	if len(data) == 0 {
 		return "", 0, &routedClientRequestError{code: "invalid_request", message: "remote image response was empty"}
 	}
-	if int64(len(data)) > routedMaxDataImageDecodedBytes {
-		return "", 0, &routedClientRequestError{code: "invalid_request", message: "remote image exceeds size limit"}
+	if int64(len(data)) > maxBytes {
+		if int64(len(data)) > routedMaxDataImageDecodedBytes || maxBytes == routedMaxDataImageDecodedBytes {
+			return "", 0, &routedClientRequestError{code: "invalid_request", message: "remote image exceeds size limit"}
+		}
+		return "", 0, &routedClientRequestError{code: "invalid_request", message: "total image_url data payload exceeds request size limit"}
 	}
 	mime, ok := detectAllowedImageMIME(data)
 	if !ok {
@@ -185,71 +193,84 @@ func isRemoteImageFetchCandidate(rawURL string) bool {
 	return lower != "" && !strings.HasPrefix(lower, "data:")
 }
 
-func decodedDataImageURISize(rawURL string) int64 {
+func decodedDataImageURISize(rawURL string) (int64, bool) {
 	trimmed := strings.TrimSpace(rawURL)
 	if !strings.HasPrefix(strings.ToLower(trimmed), "data:") {
-		return 0
+		return 0, true
 	}
 	_, payload, ok := strings.Cut(trimmed, ",")
 	if !ok || len(payload) == 0 {
-		return 0
+		return 0, false
 	}
-	n := int64(base64.StdEncoding.DecodedLen(len(payload)))
-	if strings.HasSuffix(payload, "==") {
-		n -= 2
-	} else if strings.HasSuffix(payload, "=") {
-		n--
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil || len(decoded) == 0 {
+		return 0, false
 	}
-	if n < 0 {
-		return 0
-	}
-	return n
+	return int64(len(decoded)), true
 }
 
-func inlineRoutedRemoteImages(ctx context.Context, rawBody []byte, urlCache map[string]string) ([]byte, error) {
-	if !bytes.Contains(bytes.ToLower(rawBody), []byte("image_url")) {
+func transformRoutedRemoteImages(
+	rawBody []byte,
+	fn func(rawURL string, remaining int64) (dataURI string, decodedLen int64, err error),
+) ([]byte, error) {
+	if !bytes.Contains(rawBody, []byte(`"image_url"`)) {
 		return rawBody, nil
 	}
-	var root map[string]any
+	var root map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &root); err != nil {
 		return nil, err
 	}
-	msgs, ok := root["messages"].([]any)
-	if !ok || len(msgs) == 0 {
+	msgsRaw, ok := root["messages"]
+	if !ok || len(bytes.TrimSpace(msgsRaw)) == 0 {
+		return rawBody, nil
+	}
+	var msgs []map[string]json.RawMessage
+	if err := json.Unmarshal(msgsRaw, &msgs); err != nil || len(msgs) == 0 {
 		return rawBody, nil
 	}
 
 	var totalDecodedBytes int64
 	hasRemote := false
-	for _, m := range msgs {
-		msgMap, ok := m.(map[string]any)
-		if !ok {
+	parsedParts := make([][]map[string]json.RawMessage, len(msgs))
+	for mi, m := range msgs {
+		contentRaw, hasContent := m["content"]
+		if !hasContent {
 			continue
 		}
-		parts, ok := msgMap["content"].([]any)
-		if !ok {
+		trimmed := bytes.TrimSpace(contentRaw)
+		if len(trimmed) == 0 || trimmed[0] != '[' {
 			continue
 		}
+		var parts []map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			continue
+		}
+		parsedParts[mi] = parts
 		for _, p := range parts {
-			partMap, ok := p.(map[string]any)
+			var pType string
+			if typeRaw, ok := p["type"]; !ok || json.Unmarshal(typeRaw, &pType) != nil || pType != "image_url" {
+				continue
+			}
+			imgRaw, ok := p["image_url"]
 			if !ok {
 				continue
 			}
-			if partMap["type"] != "image_url" {
+			var imgObj map[string]json.RawMessage
+			if err := json.Unmarshal(imgRaw, &imgObj); err != nil {
 				continue
 			}
-			imgObj, ok := partMap["image_url"].(map[string]any)
-			if !ok {
-				continue
-			}
-			u, ok := imgObj["url"].(string)
-			if !ok {
+			var u string
+			if urlRaw, ok := imgObj["url"]; !ok || json.Unmarshal(urlRaw, &u) != nil {
 				continue
 			}
 			if isRemoteImageFetchCandidate(u) {
 				hasRemote = true
 			} else {
-				totalDecodedBytes += decodedDataImageURISize(u)
+				sz, valid := decodedDataImageURISize(u)
+				if !valid {
+					return nil, errRoutedUnsupportedMedia
+				}
+				totalDecodedBytes += sz
 			}
 		}
 	}
@@ -257,60 +278,126 @@ func inlineRoutedRemoteImages(ctx context.Context, rawBody []byte, urlCache map[
 		return rawBody, nil
 	}
 
-	if urlCache == nil {
-		urlCache = make(map[string]string)
-	}
-	fetchCtx, cancel := context.WithTimeout(ctx, routedImageFetchTotalTimeout)
-	defer cancel()
-	client := routedImageHTTPClient()
 	changed := false
-
-	for _, m := range msgs {
-		msgMap, ok := m.(map[string]any)
-		if !ok {
+	for mi, parts := range parsedParts {
+		if parts == nil {
 			continue
 		}
-		parts, ok := msgMap["content"].([]any)
-		if !ok {
-			continue
-		}
+		msgChanged := false
 		for _, p := range parts {
-			partMap, ok := p.(map[string]any)
-			if !ok || partMap["type"] != "image_url" {
+			var pType string
+			if typeRaw, ok := p["type"]; !ok || json.Unmarshal(typeRaw, &pType) != nil || pType != "image_url" {
 				continue
 			}
-			imgObj, ok := partMap["image_url"].(map[string]any)
+			imgRaw, ok := p["image_url"]
 			if !ok {
 				continue
 			}
-			rawURL, ok := imgObj["url"].(string)
-			if !ok || !isRemoteImageFetchCandidate(rawURL) {
+			var imgObj map[string]json.RawMessage
+			if err := json.Unmarshal(imgRaw, &imgObj); err != nil {
+				continue
+			}
+			var rawURL string
+			if urlRaw, ok := imgObj["url"]; !ok || json.Unmarshal(urlRaw, &rawURL) != nil || !isRemoteImageFetchCandidate(rawURL) {
 				continue
 			}
 			rawURL = strings.TrimSpace(rawURL)
-			var dataURI string
-			var decodedLen int64
-			if cached, found := urlCache[rawURL]; found {
-				dataURI = cached
-				decodedLen = decodedDataImageURISize(cached)
-			} else {
-				var err error
-				dataURI, decodedLen, err = fetchAndInlineImageURL(fetchCtx, client, rawURL)
-				if err != nil {
-					return nil, err
-				}
-				urlCache[rawURL] = dataURI
-			}
-			totalDecodedBytes += decodedLen
-			if totalDecodedBytes > routedMaxTotalDataImageBytes {
+			remaining := routedMaxTotalDataImageBytes - totalDecodedBytes
+			if remaining <= 0 {
 				return nil, &routedClientRequestError{code: "invalid_request", message: "total image_url data payload exceeds request size limit"}
 			}
-			imgObj["url"] = dataURI
+			dataURI, decodedLen, err := fn(rawURL, remaining)
+			if err != nil {
+				return nil, err
+			}
+			if totalDecodedBytes+decodedLen > routedMaxTotalDataImageBytes {
+				return nil, &routedClientRequestError{code: "invalid_request", message: "total image_url data payload exceeds request size limit"}
+			}
+			totalDecodedBytes += decodedLen
+			encodedURL, err := json.Marshal(dataURI)
+			if err != nil {
+				return nil, err
+			}
+			imgObj["url"] = encodedURL
+			updatedImg, err := json.Marshal(imgObj)
+			if err != nil {
+				return nil, err
+			}
+			p["image_url"] = updatedImg
+			msgChanged = true
 			changed = true
+		}
+		if msgChanged {
+			updatedContent, err := json.Marshal(parts)
+			if err != nil {
+				return nil, err
+			}
+			msgs[mi]["content"] = updatedContent
 		}
 	}
 	if !changed {
 		return rawBody, nil
 	}
+	updatedMsgs, err := json.Marshal(msgs)
+	if err != nil {
+		return nil, err
+	}
+	root["messages"] = updatedMsgs
 	return json.Marshal(root)
+}
+
+// inlineRoutedRemoteImages fetches, verifies, and base64-inlines all remote
+// image URLs in rawBody once per request, returning the updated body and a
+// read-only cache for secondary/hedged/seller rebuilds.
+func inlineRoutedRemoteImages(ctx context.Context, rawBody []byte) ([]byte, map[string]string, error) {
+	urlCache := make(map[string]string)
+	sizeCache := make(map[string]int64)
+	fetchCtx, cancel := context.WithTimeout(ctx, routedImageFetchTotalTimeout)
+	defer cancel()
+	client := routedImageHTTPClient()
+
+	out, err := transformRoutedRemoteImages(rawBody, func(rawURL string, remaining int64) (string, int64, error) {
+		if cached, found := urlCache[rawURL]; found {
+			return cached, sizeCache[rawURL], nil
+		}
+		if len(urlCache) >= routedMaxRemoteImagesPerRequest {
+			return "", 0, &routedClientRequestError{code: "invalid_request", message: "too many unique remote image URLs in request"}
+		}
+		dataURI, decodedLen, err := fetchAndInlineImageURL(fetchCtx, client, rawURL, remaining)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", 0, ctx.Err()
+			}
+			return "", 0, err
+		}
+		if decodedLen > remaining {
+			return "", 0, &routedClientRequestError{code: "invalid_request", message: "total image_url data payload exceeds request size limit"}
+		}
+		urlCache[rawURL] = dataURI
+		sizeCache[rawURL] = decodedLen
+		return dataURI, decodedLen, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(urlCache) == 0 {
+		return out, nil, nil
+	}
+	return out, urlCache, nil
+}
+
+// applyCachedRoutedRemoteImages applies a previously populated read-only cache
+// without performing any network I/O, failing closed if any remote URL is absent.
+func applyCachedRoutedRemoteImages(rawBody []byte, urlCache map[string]string) ([]byte, error) {
+	return transformRoutedRemoteImages(rawBody, func(rawURL string, _ int64) (string, int64, error) {
+		cached, found := urlCache[rawURL]
+		if !found {
+			return "", 0, errRoutedUnsupportedMedia
+		}
+		sz, valid := decodedDataImageURISize(cached)
+		if !valid {
+			return "", 0, errRoutedUnsupportedMedia
+		}
+		return cached, sz, nil
+	})
 }

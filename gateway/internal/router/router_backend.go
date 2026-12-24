@@ -68,15 +68,25 @@ var (
 	errRoutedStreamByteCap        = errors.New("routed SSE response exceeded byte limit")
 	errRoutedStreamAdapterInvalid = errors.New("routed stream adapter rejected upstream payload")
 
-	routedIPv4CurrentNetPrefix   = netip.MustParsePrefix("0.0.0.0/8")
-	routedCGNATPrefix            = netip.MustParsePrefix("100.64.0.0/10")
-	routedIPv4IETFProtocolPrefix = netip.MustParsePrefix("192.0.0.0/24")
-	routedIPv4BenchmarkPrefix    = netip.MustParsePrefix("198.18.0.0/15")
-	routedIPv4ReservedPrefix     = netip.MustParsePrefix("240.0.0.0/4")
-	routedIPv6CompatPrefix       = netip.MustParsePrefix("::/96")
-	routedIPv6NAT64WellKnown     = netip.MustParsePrefix("64:ff9b::/96")
-	routedIPv6NAT64LocalUse      = netip.MustParsePrefix("64:ff9b:1::/48")
-	routedIPv6SixToFourPrefix    = netip.MustParsePrefix("2002::/16")
+	routedIPv4CurrentNetPrefix     = netip.MustParsePrefix("0.0.0.0/8")
+	routedCGNATPrefix              = netip.MustParsePrefix("100.64.0.0/10")
+	routedIPv4IETFProtocolPrefix   = netip.MustParsePrefix("192.0.0.0/24")
+	routedIPv4TestNet1Prefix       = netip.MustParsePrefix("192.0.2.0/24")
+	routedIPv4BenchmarkPrefix      = netip.MustParsePrefix("198.18.0.0/15")
+	routedIPv4TestNet2Prefix       = netip.MustParsePrefix("198.51.100.0/24")
+	routedIPv4TestNet3Prefix       = netip.MustParsePrefix("203.0.113.0/24")
+	routedIPv4ReservedPrefix       = netip.MustParsePrefix("240.0.0.0/4")
+	routedIPv6CompatPrefix         = netip.MustParsePrefix("::/96")
+	routedIPv6DiscardPrefix        = netip.MustParsePrefix("100::/64")
+	routedIPv6NAT64WellKnown       = netip.MustParsePrefix("64:ff9b::/96")
+	routedIPv6NAT64LocalUse        = netip.MustParsePrefix("64:ff9b:1::/48")
+	routedIPv6TeredoPrefix         = netip.MustParsePrefix("2001::/32")
+	routedIPv6BenchmarkPrefix      = netip.MustParsePrefix("2001:2::/48")
+	routedIPv6DocPrefix            = netip.MustParsePrefix("2001:db8::/32")
+	routedIPv6SixToFourPrefix      = netip.MustParsePrefix("2002::/16")
+	routedIPv6Doc3FFFPrefix        = netip.MustParsePrefix("3fff::/20")
+	routedIPv6IPv4TranslatedPrefix = netip.MustParsePrefix("::ffff:0:0:0/96")
+	routedIPv6SiteLocalPrefix      = netip.MustParsePrefix("fec0::/10")
 )
 
 type routedClientCacheKey struct {
@@ -1656,7 +1666,7 @@ func buildRoutedRequestPayloadDetailed(
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
 		return nil, nil, err
 	}
-	allowRemote := modelCfg.AllowRemoteImageURLs || modelCfg.InlineRemoteImageURLs
+	allowRemote := modelCfg.AllowRemoteImageURLs || modelCfg.EffectiveInlineRemoteImageURLs()
 	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, allowRemote)
 	if err != nil {
 		return nil, nil, err
@@ -2307,7 +2317,10 @@ func isForbiddenRoutedImageIP(addr netip.Addr) bool {
 		if routedIPv4CurrentNetPrefix.Contains(addr) ||
 			routedCGNATPrefix.Contains(addr) ||
 			routedIPv4IETFProtocolPrefix.Contains(addr) ||
+			routedIPv4TestNet1Prefix.Contains(addr) ||
 			routedIPv4BenchmarkPrefix.Contains(addr) ||
+			routedIPv4TestNet2Prefix.Contains(addr) ||
+			routedIPv4TestNet3Prefix.Contains(addr) ||
 			routedIPv4ReservedPrefix.Contains(addr) {
 			return true
 		}
@@ -2315,7 +2328,14 @@ func isForbiddenRoutedImageIP(addr netip.Addr) bool {
 	}
 	if addr.Is6() {
 		b := addr.As16()
-		if routedIPv6NAT64LocalUse.Contains(addr) {
+		if routedIPv6NAT64LocalUse.Contains(addr) ||
+			routedIPv6DiscardPrefix.Contains(addr) ||
+			routedIPv6TeredoPrefix.Contains(addr) ||
+			routedIPv6BenchmarkPrefix.Contains(addr) ||
+			routedIPv6DocPrefix.Contains(addr) ||
+			routedIPv6Doc3FFFPrefix.Contains(addr) ||
+			routedIPv6IPv4TranslatedPrefix.Contains(addr) ||
+			routedIPv6SiteLocalPrefix.Contains(addr) {
 			return true
 		}
 		if routedIPv6CompatPrefix.Contains(addr) || routedIPv6NAT64WellKnown.Contains(addr) {
@@ -3733,6 +3753,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		nativeHints = adapter.nativeHints
 	}
+	// Never perform outside-enclave gateway image fetches on TEE or privacy-routed requests.
+	if trustTierFromContext(r.Context()) == trustTierTEE || sortMode == sortModePrivacy {
+		modelCfg.InlineRemoteImageURLs = nil
+	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
 	upstreamBody, emulatedCustomTools, err := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
@@ -3754,30 +3778,6 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return true
-	}
-	var remoteImageCache map[string]string
-	if modelCfg.InlineRemoteImageURLs {
-		remoteImageCache = make(map[string]string)
-		upstreamBody, err = inlineRoutedRemoteImages(r.Context(), upstreamBody, remoteImageCache)
-		if err != nil {
-			if spillover {
-				return false
-			}
-			if errors.Is(err, errRoutedUnsupportedMedia) {
-				demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
-				writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
-				return true
-			}
-			var reqErr *routedClientRequestError
-			if errors.As(err, &reqErr) {
-				demand.markGatewayFailure(http.StatusBadRequest, reqErr.code)
-				writeError(w, http.StatusBadRequest, "invalid_request_error", reqErr.code, reqErr.message)
-				return true
-			}
-			demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-			return true
-		}
 	}
 	promptBound := routedPromptBound(upstreamBody, modelCfg)
 	promptEst := routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
@@ -4194,9 +4194,6 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	if clamped {
 		rebuiltBody, rebuiltCustomTools, rebuildErr := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
-		if rebuildErr == nil && modelCfg.InlineRemoteImageURLs && len(remoteImageCache) > 0 {
-			rebuiltBody, rebuildErr = inlineRoutedRemoteImages(r.Context(), rebuiltBody, remoteImageCache)
-		}
 		if rebuildErr != nil {
 			closeHold(0, 0, 0, false, "clamped_rebuild_failed")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
@@ -4212,6 +4209,35 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.setRequest(chat, "", "", effectiveMaxTokens)
 			demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
 		}
+	}
+
+	var remoteImageCache map[string]string
+	if modelCfg.EffectiveInlineRemoteImageURLs() {
+		inlinedBody, cache, fetchErr := inlineRoutedRemoteImages(r.Context(), upstreamBody)
+		if fetchErr != nil {
+			if r.Context().Err() != nil {
+				closeHold(0, 0, 0, false, "client_disconnect")
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
+			closeHold(0, 0, 0, false, "remote_image_fetch_failed")
+			if errors.Is(fetchErr, errRoutedUnsupportedMedia) {
+				demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
+				writeRoutedError(http.StatusBadRequest, "invalid_request_error", "unsupported_media", fetchErr.Error())
+				return true
+			}
+			var reqErr *routedClientRequestError
+			if errors.As(fetchErr, &reqErr) {
+				demand.markGatewayFailure(http.StatusBadRequest, reqErr.code)
+				writeRoutedError(http.StatusBadRequest, "invalid_request_error", reqErr.code, reqErr.message)
+				return true
+			}
+			demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+			writeRoutedError(http.StatusBadRequest, "invalid_request_error", "invalid_request", fetchErr.Error())
+			return true
+		}
+		upstreamBody = inlinedBody
+		remoteImageCache = cache
 	}
 
 	rlLimit, rlRemaining := 0, 0
@@ -4539,7 +4565,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// Seller offers go first (never hedged); failures fall through below.
 	if sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
-			rawBody: rawBody, chat: chat, modelCfg: modelCfg,
+			rawBody: rawBody, remoteImageCache: remoteImageCache, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
 			promptBound: promptBound, upBudget: upBudget,
 			maxPreChunks: maxPreTokenChunks, maxPreBytes: maxPreTokenBytes,
@@ -4575,7 +4601,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		ttft1 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[1], hasRemainingEquiv(1, targets[1]), promptBound)
 		var ranHedge bool
 		win, winCancel, failP, failS := s.tryHedgedStreamPair(
-			upCtx, r, rawBody, chat, modelCfg,
+			upCtx, r, rawBody, remoteImageCache, chat, modelCfg,
 			targets[0], targets[1], upstreamBody, primaryUpstreamID,
 			effectiveMaxTokens, maxStreamBytes, subject.CacheScope, now,
 			time.Duration(s.routerBackend.cfg.HedgedRacingDelayMs)*time.Millisecond,
@@ -4739,6 +4765,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if target.upstreamID != primaryUpstreamID {
 			attemptCacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, target.upstreamID, now)
 			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey))
+			if buildErr == nil && modelCfg.EffectiveInlineRemoteImageURLs() {
+				rebuilt, buildErr = applyCachedRoutedRemoteImages(rebuilt, remoteImageCache)
+			}
 			if buildErr != nil {
 				lastCloseReason = "request_build_failed"
 				lastHTTPStatus = http.StatusServiceUnavailable
@@ -4956,6 +4985,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		break
 	}
 
+	// Release per-request remote image cache before streaming/closing completes.
+	remoteImageCache = nil
 	if resp == nil {
 		if !hadAnyAttempt && isUnlimitedTrafficClass(r.Context()) {
 			lastCloseReason = "unlimited_capacity_unavailable"

@@ -335,7 +335,7 @@ type RouterBackendModelConfig struct {
 	ContextWindow             int                           `yaml:"context_window" json:"context_window"`
 	Vision                    bool                          `yaml:"vision,omitempty" json:"vision,omitempty"`
 	AllowRemoteImageURLs      bool                          `yaml:"allow_remote_image_urls,omitempty" json:"allow_remote_image_urls,omitempty"`
-	InlineRemoteImageURLs     bool                          `yaml:"inline_remote_image_urls,omitempty" json:"inline_remote_image_urls,omitempty"`
+	InlineRemoteImageURLs     *bool                         `yaml:"inline_remote_image_urls,omitempty" json:"inline_remote_image_urls,omitempty"`
 	ImageTokenBound           int                           `yaml:"image_token_bound,omitempty" json:"image_token_bound,omitempty"`
 	Reasoning                 bool                          `yaml:"reasoning" json:"reasoning,omitempty"`
 	SupportedReasoningEfforts []string                      `yaml:"supported_reasoning_efforts,omitempty" json:"supported_reasoning_efforts,omitempty"`
@@ -363,6 +363,13 @@ type RouterBackendModelConfig struct {
 	// FreeAccess marks the gateway-built free access route
 	// (router_backend.free_access). Never read from config or a snapshot.
 	FreeAccess bool `yaml:"-" json:"-"`
+}
+
+// EffectiveInlineRemoteImageURLs reports whether the gateway should fetch,
+// verify, and base64-inline remote https:// image_url inputs for this model
+// before upstream dispatch.
+func (m RouterBackendModelConfig) EffectiveInlineRemoteImageURLs() bool {
+	return m.InlineRemoteImageURLs != nil && *m.InlineRemoteImageURLs && m.Vision && !m.AllowRemoteImageURLs
 }
 
 // EffectiveDiscoveryEnrich reports whether discovery should overwrite static
@@ -2365,6 +2372,14 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 		}
 		if m.ImageTokenBound < 0 {
 			return fmt.Errorf("router_backend.models[%d].image_token_bound must be >= 0", i)
+		}
+		if m.InlineRemoteImageURLs != nil && *m.InlineRemoteImageURLs {
+			if m.AllowRemoteImageURLs {
+				return fmt.Errorf("router_backend.models[%d]: allow_remote_image_urls and inline_remote_image_urls cannot both be true", i)
+			}
+			if !m.Vision {
+				return fmt.Errorf("router_backend.models[%d]: inline_remote_image_urls requires vision: true", i)
+			}
 		}
 		// When m.APIKey is empty, upstreams that omit api_key inherit rb.APIKey,
 		// so their host must match rb.BaseURL's host. When m.APIKey is set, they

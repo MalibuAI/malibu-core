@@ -402,8 +402,9 @@ func applyDiscoveredEnrichment(
 		}
 		if !dst.Vision && pres.Vision && disc.Vision {
 			dst.Vision = true
-			if !dst.AllowRemoteImageURLs {
-				dst.InlineRemoteImageURLs = disc.InlineRemoteImageURLs
+			if dst.InlineRemoteImageURLs == nil && !dst.AllowRemoteImageURLs && disc.InlineRemoteImageURLs != nil {
+				v := *disc.InlineRemoteImageURLs
+				dst.InlineRemoteImageURLs = &v
 			}
 		}
 	}
@@ -426,9 +427,13 @@ func applyDiscoveredEnrichment(
 		dst.ResponseFormat = disc.ResponseFormat
 	}
 	if pres.Vision {
+		wasVision := dst.Vision
 		dst.Vision = disc.Vision
-		if !dst.AllowRemoteImageURLs {
-			dst.InlineRemoteImageURLs = disc.InlineRemoteImageURLs
+		if !disc.Vision {
+			dst.InlineRemoteImageURLs = nil
+		} else if !wasVision && dst.InlineRemoteImageURLs == nil && !dst.AllowRemoteImageURLs && disc.InlineRemoteImageURLs != nil {
+			v := *disc.InlineRemoteImageURLs
+			dst.InlineRemoteImageURLs = &v
 		}
 	}
 	if disc.CreatedAt > 0 {

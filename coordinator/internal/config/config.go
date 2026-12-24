@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -1196,6 +1197,22 @@ type ListenConfig struct {
 	BuyerPort    int    `yaml:"buyer_port"`
 	ProviderPort int    `yaml:"provider_port"`
 	BindAddress  string `yaml:"bind_address"`
+	// InternalPort, when > 0, starts a third listener on
+	// InternalBindAddress that serves the gateway-facing /internal/* routes
+	// and nothing else. The public reverse proxy must never forward to it;
+	// only the gateway link does. 0 (default) starts no such listener.
+	InternalPort int `yaml:"internal_port"`
+	// InternalBindAddress is the host of the internal listener. It must be
+	// a loopback host. Default 127.0.0.1.
+	InternalBindAddress string `yaml:"internal_bind_address"`
+	// InternalRoutesOnPublicPorts keeps the gateway /internal/* routes on
+	// the buyer and provider listeners as well, so a gateway that still
+	// reaches them there keeps working while it is moved to the internal
+	// listener. Default true. Set false once every gateway uses the
+	// internal listener; it then requires InternalPort > 0. The MDM
+	// webhooks under /internal/mdm/ stay on the provider listener either
+	// way: the local MDM server calls them there.
+	InternalRoutesOnPublicPorts bool `yaml:"internal_routes_on_public_ports"`
 }
 
 type PoolConfig struct {
@@ -1861,6 +1878,18 @@ type AuthConfig struct {
 	// because the operator credential would still authenticate
 	// /internal/* by value.
 	GatewayServiceToken string `yaml:"gateway_service_token"`
+	// GatewayPayoutToken, when set, is the only gateway credential the
+	// seller-ledger routes (/internal/seller-ledger/*) and the account
+	// payout routes (/internal/payout-account/*) accept; the general
+	// GatewayServiceToken no longer opens them. It must pass the
+	// operator-key strength check (at least 32 bytes) and differ from every
+	// other credential. Empty keeps those routes on GatewayServiceToken.
+	GatewayPayoutToken string `yaml:"gateway_payout_token"`
+	// GatewayPayoutRollout also accepts GatewayServiceToken
+	// on the payout routes. It exists only for the rollout: set it with
+	// GatewayPayoutToken, move the gateway to the new token, then remove
+	// it. Requires GatewayPayoutToken.
+	GatewayPayoutRollout bool `yaml:"gateway_payout_rollout"`
 	// RequireProviderTokens fails closed for public provider WebSocket
 	// exposure. Disable only for isolated local development or one-off
 	// migrations where anonymous pinned-provider admission is acceptable.
@@ -2513,9 +2542,11 @@ type ProviderConfig struct {
 func Default() Config {
 	return Config{
 		Listen: ListenConfig{
-			BuyerPort:    8443,
-			ProviderPort: 8444,
-			BindAddress:  "127.0.0.1",
+			BuyerPort:                   8443,
+			ProviderPort:                8444,
+			BindAddress:                 "127.0.0.1",
+			InternalBindAddress:         "127.0.0.1",
+			InternalRoutesOnPublicPorts: true,
 		},
 		Coordinator: CoordinatorConfig{
 			RequireGatewayContext: true,
@@ -3220,6 +3251,11 @@ func (c *Config) resolveEnv() error {
 	} else {
 		c.Auth.GatewayServiceToken = v
 	}
+	if v, err := resolveEnvValue("auth.gateway_payout_token", c.Auth.GatewayPayoutToken); err != nil {
+		return err
+	} else {
+		c.Auth.GatewayPayoutToken = v
+	}
 	if v, err := resolveEnvValue("seller_ledger.partner_seed_accounts", c.SellerLedger.PartnerSeedAccounts); err != nil {
 		return err
 	} else {
@@ -3528,6 +3564,86 @@ func validateOperatorSecretStrength(field, key string) error {
 	return nil
 }
 
+// validateGatewayPayoutToken checks auth.gateway_payout_token and its rollout
+// flag. The token must be strong and distinct from every other credential, so
+// that the general gateway token and the operator keys cannot open the payout
+// routes by value.
+func (c Config) validateGatewayPayoutToken() error {
+	payoutToken := strings.TrimSpace(c.Auth.GatewayPayoutToken)
+	if payoutToken == "" && c.Auth.GatewayPayoutToken != "" {
+		return fmt.Errorf("auth.gateway_payout_token is only whitespace")
+	}
+	if payoutToken == "" {
+		if c.Auth.GatewayPayoutRollout {
+			return fmt.Errorf("auth.gateway_payout_rollout requires auth.gateway_payout_token")
+		}
+		return nil
+	}
+	if err := validateOperatorSecretStrength("auth.gateway_payout_token", payoutToken); err != nil {
+		return err
+	}
+	if payoutToken == strings.TrimSpace(c.Auth.GatewayServiceToken) {
+		return fmt.Errorf("auth.gateway_payout_token must differ from auth.gateway_service_token")
+	}
+	if payoutToken == strings.TrimSpace(c.Auth.OperatorKey) {
+		return fmt.Errorf("auth.gateway_payout_token must differ from auth.operator_key")
+	}
+	for name, operatorKey := range c.Auth.OperatorKeys {
+		if payoutToken == strings.TrimSpace(operatorKey) {
+			return fmt.Errorf("auth.gateway_payout_token must differ from auth.operator_keys.%s", name)
+		}
+	}
+	for i, credential := range c.TrustedPools.CreatorAdminCredentials {
+		if payoutToken == strings.TrimSpace(credential.Token) {
+			return fmt.Errorf("auth.gateway_payout_token must differ from trusted_pools.creator_admin_credentials[%d].token", i)
+		}
+	}
+	return nil
+}
+
+// GatewayPayoutRouteTokens returns the gateway credentials the seller-ledger
+// and payout-account routes accept: tokens always, rolloutToken (the general
+// gateway token) only while auth.gateway_payout_rollout
+// is on. Without auth.gateway_payout_token the general token is the only
+// credential, as before. Values are trimmed; empty ones are dropped.
+func (c Config) GatewayPayoutRouteTokens() (tokens []string, rolloutToken string) {
+	payoutToken := strings.TrimSpace(c.Auth.GatewayPayoutToken)
+	serviceToken := strings.TrimSpace(c.Auth.GatewayServiceToken)
+	if payoutToken == "" {
+		if serviceToken != "" {
+			tokens = []string{serviceToken}
+		}
+		return tokens, ""
+	}
+	if c.Auth.GatewayPayoutRollout {
+		rolloutToken = serviceToken
+	}
+	return []string{payoutToken}, rolloutToken
+}
+
+// validateInternal checks the internal listener settings.
+func (l ListenConfig) validateInternal() error {
+	if l.InternalPort < 0 || l.InternalPort > 65535 {
+		return fmt.Errorf("listen.internal_port must be between 0 and 65535")
+	}
+	if l.InternalPort == 0 {
+		if !l.InternalRoutesOnPublicPorts {
+			return fmt.Errorf("listen.internal_routes_on_public_ports=false requires listen.internal_port: the gateway would reach no /internal/* route")
+		}
+		return nil
+	}
+	if l.InternalPort == l.BuyerPort || l.InternalPort == l.ProviderPort {
+		return fmt.Errorf("listen.internal_port must differ from listen.buyer_port and listen.provider_port")
+	}
+	// An IP literal, not a name: the listener must not depend on what a
+	// resolver returns for "localhost".
+	host := strings.TrimSpace(l.InternalBindAddress)
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen.internal_bind_address must be a loopback IP address (127.0.0.1 or ::1); got %q", host)
+	}
+	return nil
+}
+
 // GatewayServiceTokenMeetsStrength reports whether auth.gateway_service_token
 // passes the strength check that operator keys must pass. Config load does not
 // enforce it for this token; startup logs a warning.
@@ -3735,6 +3851,12 @@ func (c Config) Validate() error {
 		if serviceToken == strings.TrimSpace(operatorKey) {
 			return fmt.Errorf("auth.gateway_service_token must differ from auth.operator_keys.%s (service credentials must not grant a named operator identity)", name)
 		}
+	}
+	if err := c.validateGatewayPayoutToken(); err != nil {
+		return err
+	}
+	if err := c.Listen.validateInternal(); err != nil {
+		return err
 	}
 	if c.TrustedPools.Enabled && !c.Coordinator.RequireGatewayContext {
 		return fmt.Errorf("trusted_pools.enabled requires coordinator.require_gateway_context=true")

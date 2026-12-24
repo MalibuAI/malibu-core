@@ -270,6 +270,13 @@ env vars.
 - **Secrets:**
   - `COORDINATOR_OPERATOR_KEY`;
   - `COORDINATOR_SERVICE_TOKEN` (must differ from the operator key);
+  - `COORDINATOR_PAYOUT_TOKEN` (optional, `${NAME:-}`): the separate
+    credential for the coordinator seller-ledger and account payout routes,
+    equal to the coordinator's `auth.gateway_payout_token`, at least 32
+    bytes and distinct from every other credential. The name must ALWAYS be
+    in the env file; leave the value EMPTY until the coordinator accepts the
+    token (an empty value sends the service token on those routes). Rollout
+    order: [coordinator internal listener runbook](../../docs/runbooks/coordinator-internal-listener.md);
   - `COORDINATOR_CLIENT_CERT_PEM` and `COORDINATOR_CLIENT_KEY_PEM`: the
     gateway's TLS client certificate and private key for the coordinator
     (mTLS on every buyer and operator URL request), each the standard
@@ -290,7 +297,8 @@ env vars.
   see [DB-IMPORT.md](DB-IMPORT.md)). The names must ALWAYS be in the env
   file, with EMPTY values on a normal deploy (`DB_IMPORT_URL=` and so on):
   the CLI builds `allowed_envs` from the env file's keys, and
-  `verify_app_compose.py` requires all 19 names. After an import, blank the
+  `verify_app_compose.py` requires all 20 names (these three and
+  `COORDINATOR_PAYOUT_TOKEN` among them). After an import, blank the
   values; do not remove the names.
   - `DB_IMPORT_URL`;
   - `DB_IMPORT_KEY`;
@@ -618,8 +626,8 @@ All four steps are required; each proves one link of the chain.
    the keys this deployment sets present; `docker_compose_file` and
    `pre_launch_script` byte-equal to the repo files; `allowed_envs` exactly
    the compose file's `${NAME:?...}` names plus its `${NAME:-}` names, which
-   may only be the three optional DB_IMPORT_* values (the 19 under "Required
-   environment"); `port_policy` equal to `phala.toml` with exact JSON types;
+   may only be the three optional DB_IMPORT_* values and
+   `COORDINATOR_PAYOUT_TOKEN` (the 20 under "Required environment"); `port_policy` equal to `phala.toml` with exact JSON types;
    `runner` `docker-compose`; `public_logs`/`public_sysinfo` false,
    `public_tcbinfo` and `secure_time` true; KMS key provider, no local key
    provider, instance ids on; `manifest_version` the number 2 or the string

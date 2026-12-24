@@ -146,19 +146,20 @@ func resolveSellerPayoutRuntime(cfg *config.Config, sub zerolog.Logger, load sel
 	return rt
 }
 
-func newRoutedBillingHandler(ctx context.Context, cfg *config.Config, store *billing.Store, buyerServer *buyer.Server, rt sellerPayoutRuntime, logger zerolog.Logger) (http.Handler, func(context.Context)) {
+func newRoutedBillingHandler(ctx context.Context, cfg *config.Config, store *billing.Store, buyerServer *buyer.Server, rt sellerPayoutRuntime, gwMetrics gatewayInternalMetrics, logger zerolog.Logger) (http.Handler, func(context.Context)) {
 	if store == nil || buyerServer == nil || cfg == nil {
 		return nil, nil
 	}
 	subLogger := logger.With().Str("subsystem", "routed_billing").Logger()
 	verifier, treasuryAddr := rt.verifier, rt.treasury
 	svc := routedbilling.New(routedbilling.Config{
-		GatewayServiceToken:    cfg.Auth.GatewayServiceToken,
-		RewardsConfig:          buyerServer.CurrentRewardsConfig,
-		SellerTransferVerifier: verifier,
-		SellerTreasuryAddress:  treasuryAddr,
-		LateAdmit:              cfg.RoutedBilling.LateAdmit,
-		Logger:                 subLogger,
+		GatewayServiceToken:     cfg.Auth.GatewayServiceToken,
+		SellerLedgerCredentials: gatewayPayoutRouteCredentials(cfg, gwMetrics, "seller_ledger"),
+		RewardsConfig:           buyerServer.CurrentRewardsConfig,
+		SellerTransferVerifier:  verifier,
+		SellerTreasuryAddress:   treasuryAddr,
+		LateAdmit:               cfg.RoutedBilling.LateAdmit,
+		Logger:                  subLogger,
 	}, sellerLedgerForRoutes(cfg, store))
 	var flusherDone <-chan struct{}
 	var stopFlusher context.CancelFunc

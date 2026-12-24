@@ -82,6 +82,45 @@ class RuntimeProofTests(unittest.TestCase):
             self.assertIn(mock.call(proof.COORDINATOR_SERVICE, ("CO", "CS")), process_digest.call_args_list)
             self.assertIn(mock.call(proof.GATEWAY_SERVICE, ("GS", "GO")), process_digest.call_args_list)
 
+    def test_optional_payout_credential(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gateway.env"
+            path.write_text(
+                f"EMPTY_TOKEN=\nQUOTED_EMPTY=''\nODD_QUOTES='\"\nSET_TOKEN={HEX_A}\nSHORT_TOKEN=short\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(proof.optional_file_digest(path, "EMPTY_TOKEN"), proof.EMPTY)
+            self.assertEqual(proof.optional_file_digest(path, "QUOTED_EMPTY"), proof.EMPTY)
+            self.assertEqual(proof.optional_file_digest(path, "ABSENT_TOKEN"), proof.ABSENT)
+            with self.assertRaisesRegex(ValueError, "expected 64-hex"):
+                proof.optional_file_digest(path, "ODD_QUOTES")
+            self.assertEqual(
+                proof.optional_file_digest(path, "SET_TOKEN"),
+                hashlib.sha256(HEX_A.encode()).hexdigest(),
+            )
+            with self.assertRaisesRegex(ValueError, "expected 64-hex"):
+                proof.optional_file_digest(path, "SHORT_TOKEN")
+
+    def test_payout_digests(self):
+        self.assertEqual(proof.payout_digests("coordinator-deploy", "-", "-"), ("-", "-"))
+        with mock.patch.object(proof, "credential_digest", side_effect=lambda path, name: f"file:{name}"), mock.patch.object(
+            proof, "optional_file_digest", side_effect=lambda path, name: f"same:{name}"
+        ), mock.patch.object(
+            proof, "optional_service_digest", side_effect=lambda service, name: f"same:{name}"
+        ), mock.patch.object(
+            proof, "service_credential_digests", side_effect=lambda service, names: tuple(f"file:{n}" for n in names)
+        ):
+            self.assertEqual(proof.payout_digests("coordinator-deploy", "CP", "GP"), ("file:CP", "same:GP"))
+            self.assertEqual(proof.payout_digests("gateway-deploy", "CP", "GP"), ("file:CP", "same:GP"))
+            self.assertEqual(proof.payout_digests("coordinator-deploy", "CP", "-"), ("file:CP", "-"))
+        with mock.patch.object(proof, "credential_digest", return_value="c"), mock.patch.object(
+            proof, "optional_file_digest", return_value=proof.EMPTY
+        ), mock.patch.object(proof, "optional_service_digest", return_value="a" * 64):
+            with self.assertRaisesRegex(ValueError, "gateway payout credential differs"):
+                proof.payout_digests("coordinator-deploy", "CP", "GP")
+        with self.assertRaisesRegex(ValueError, "deployment mode"):
+            proof.payout_digests("other", "CP", "GP")
+
     def test_peer_file_process_drift_fails_closed(self):
         with mock.patch.object(proof, "credential_digest", return_value="a" * 64), mock.patch.object(
             proof, "service_credential_digests", return_value=("b" * 64, "a" * 64)

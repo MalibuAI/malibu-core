@@ -332,6 +332,7 @@ func runCoordinator() (exitCode int) {
 	metricsHandle := statsmetrics.New(metricsRegistry)
 	registerAllowanceDayTotalsMetrics(metricsRegistry)
 	registerMoneyDBSizeMetrics(metricsRegistry, cfg.Storage.DBPath)
+	gwInternalMetrics := registerGatewayInternalMetrics(metricsRegistry)
 	registry := pool.NewRegistry(cfg.Providers)
 	startedAt := time.Now().UTC()
 	tokenStore, err := auth.OpenStoreWithManualWALCheckpoint(cfg.Storage.DBPath)
@@ -1455,7 +1456,7 @@ func runCoordinator() (exitCode int) {
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
 	sellerRuntime := resolveSellerPayoutRuntime(&cfg, logger.With().Str("subsystem", "routed_billing").Logger(), loadSellerTreasurySigner)
 	sellerWorkerDone := startSellerPayoutWorker(shutdownCtx, &cfg, billingStore, &sellerRuntime, logger)
-	routedBillingHandler, drainPacedRefusals := newRoutedBillingHandler(shutdownCtx, &cfg, billingStore, buyerServer, sellerRuntime, logger)
+	routedBillingHandler, drainPacedRefusals := newRoutedBillingHandler(shutdownCtx, &cfg, billingStore, buyerServer, sellerRuntime, gwInternalMetrics, logger)
 	if drainPacedRefusals != nil {
 		defer func() {
 			drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1814,8 +1815,10 @@ func runCoordinator() (exitCode int) {
 			Msg("MDM enrollment profile route mounted on buyer port (/v1/enroll)")
 	}
 	rewardAuditLimiter := rewards.NewRewardAuditLimiter(60, 4)
+	// On the internal listener the base of the buyer chain hands the gateway
+	// /internal/* paths no buyer wrapper serves to the provider mux.
 	var buyerHandler http.Handler = buyerHandlerWithOptionalProviderEndpoints(
-		buyerServer.Handler(),
+		withGatewayInternalFallback(buyerServer.Handler(), providerMux),
 		cfg.Onboarding.AppTrackRegisterEnabled,
 		register,
 		hardwareEvidence,
@@ -1890,14 +1893,24 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withMediaBilling(buyerHandler, mediaBillingHandler)
-	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
+	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, gwInternalMetrics, logger)
 	buyerHandler = withFlopCampaign(buyerHandler, &cfg, flopService, logger)
 	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
-	providerHTTP := newHTTPServer(providerAddr, providerMux)
-	buyerHTTP := newHTTPServer(buyerAddr, buyerHandler)
-	errs := make(chan error, 2)
+	// Gateway /internal/* routes: see internal_listener.go and
+	// docs/runbooks/coordinator-internal-listener.md.
+	logGatewayInternalRouting(logger, cfg)
+	var internalHTTP *http.Server
+	internalAddr := ""
+	if cfg.Listen.InternalPort > 0 {
+		internalAddr = listenAddress(strings.TrimSpace(cfg.Listen.InternalBindAddress), cfg.Listen.InternalPort)
+		internalHTTP = newHTTPServer(internalAddr, newGatewayInternalHandler(buyerHandler, gwInternalMetrics.requests))
+	}
+	providerPublic, buyerPublic := publicListenerHandlers(cfg.Listen, providerMux, buyerHandler, gwInternalMetrics.requests)
+	providerHTTP := newHTTPServer(providerAddr, providerPublic)
+	buyerHTTP := newHTTPServer(buyerAddr, buyerPublic)
+	errs := make(chan error, 3)
 
 	startRouteSnapshotJournalMirror(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRouteSnapshotJournalPruner(shutdownCtx, billingStore, moneySQLiteActivity, time.Duration(cfg.Storage.RouteSnapshotJournalMirroredGraceMinutes)*time.Minute, logger)
@@ -1982,6 +1995,12 @@ func runCoordinator() (exitCode int) {
 		logger.Info().Str("addr", buyerAddr).Msg("buyer http server listening")
 		errs <- buyerHTTP.ListenAndServe()
 	}()
+	if internalHTTP != nil {
+		go func() {
+			logger.Info().Str("addr", internalAddr).Msg("gateway internal http server listening")
+			errs <- internalHTTP.ListenAndServe()
+		}()
+	}
 	startSettlementStartupScanInBackground(shutdownCtx, billingStore, cfg.Settlement, time.Now().UTC(), logger)
 
 	// Boot init succeeded: record the content identity of the config this
@@ -2031,6 +2050,11 @@ func runCoordinator() (exitCode int) {
 			defer cancel()
 			if err := shutdownHTTPServer(ctx, buyerHTTP, "buyer", logger); err != nil {
 				exitCode = 1
+			}
+			if internalHTTP != nil {
+				if err := shutdownHTTPServer(ctx, internalHTTP, "internal", logger); err != nil {
+					exitCode = 1
+				}
 			}
 			if err := shutdownHTTPServer(ctx, providerHTTP, "provider", logger); err != nil {
 				exitCode = 1

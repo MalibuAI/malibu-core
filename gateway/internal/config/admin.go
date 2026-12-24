@@ -81,6 +81,7 @@ func (c Config) validateAdmin() error {
 	others := []namedSecret{
 		{name: "coordinator.operator_key", value: strings.TrimSpace(c.Coordinator.OperatorKey)},
 		{name: "coordinator.service_token", value: strings.TrimSpace(c.Coordinator.ServiceToken)},
+		{name: "coordinator.payout_token", value: strings.TrimSpace(c.Coordinator.PayoutToken)},
 		{name: "support.agent_token", value: strings.TrimSpace(c.Support.AgentToken)},
 		{name: "support.approver_token", value: strings.TrimSpace(c.Support.ApproverToken)},
 	}

@@ -1,4 +1,5 @@
 {
+  "gateway_route_credentials_note": "Gateway route credentials: auth/tokens.go adds GatewayRouteCredentials.Authorized, a constant-time match of the gateway bearer against a set of accepted tokens plus an optional rollout token (empty entries never match), used by the coordinator /internal/* seller-ledger and payout-account routes. Provider registration, App Attest, MDM enrollment and WebSocket admission do not call it and are unchanged.",
   "id": "provider-onboarding",
   "name": "Provider Registration, Token Lifecycle & Pool Admission",
   "spec_version": "1.3.8",

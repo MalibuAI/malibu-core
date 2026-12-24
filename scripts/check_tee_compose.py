@@ -102,7 +102,7 @@ GATEWAY_CONFIG_KEYS = {
     "auth.key_hash_secret", "auth.key_prefix", "auth.wallet_sessions", "auth.wallet_sessions.enabled",
     "coordinator", "coordinator.buyer_url", "coordinator.client_cert_pem", "coordinator.client_key_pem",
     "coordinator.operator_key", "coordinator.operator_url",
-    "coordinator.require_settlement_trailers", "coordinator.service_token",
+    "coordinator.payout_token", "coordinator.require_settlement_trailers", "coordinator.service_token",
     "features", "features.ehbp", "features.ehbp.enabled", "features.ehbp.max_request_bytes",
     "features.instant_signup", "features.instant_signup.enabled",
     "kill_switch", "kill_switch.all_public_api", "kill_switch.demo_only", "kill_switch.instant_signup_off",
@@ -125,6 +125,8 @@ GATEWAY_PINNED_VALUES: dict[tuple[str, ...], Any] = {
     # mTLS client certificate (base64 PEM) from the encrypted env.
     ("coordinator", "client_cert_pem"): "env:COORDINATOR_CLIENT_CERT_PEM",
     ("coordinator", "client_key_pem"): "env:COORDINATOR_CLIENT_KEY_PEM",
+    # Optional payout-route credential from the encrypted env (may be empty).
+    ("coordinator", "payout_token"): "env:COORDINATOR_PAYOUT_TOKEN",
     ("kill_switch", "all_public_api"): False,
     # API key format: changing either invalidates every issued key.
     ("auth", "key_prefix"): "mp_",
@@ -430,6 +432,7 @@ GATEWAY_ENV = {
     "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS",
     "COORDINATOR_OPERATOR_KEY",
     "COORDINATOR_SERVICE_TOKEN",
+    "COORDINATOR_PAYOUT_TOKEN",
     "COORDINATOR_CLIENT_CERT_PEM",
     "COORDINATOR_CLIENT_KEY_PEM",
     "MACPROVIDER_KEY_HASH_SECRET",
@@ -437,6 +440,11 @@ GATEWAY_ENV = {
     "MALIBU_ROUTER_API_KEY",
     "TEE_ROUTER_INBOUND_TOKEN",
 }
+# The gateway's optional env values (`${NAME:-}`): coordinator.payout_token,
+# the separate credential for the coordinator seller-ledger and account
+# payout routes. An empty value leaves it unset (the gateway then sends the
+# service token there), so a deploy may carry the name before the secret.
+GATEWAY_OPTIONAL_ENV = {"COORDINATOR_PAYOUT_TOKEN"}
 # GOMEMLIMIT is a soft limit for Caddy's Go runtime (no mem_limit is set):
 # GC works harder near it instead of letting the heap grow unbounded.
 CADDY_ENV = {"GOMEMLIMIT": "256MiB", "XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
@@ -454,7 +462,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "e2d367a148a617b751492653ec9e28358f22b06001c58eb04a9289a0da8ba8ad"
+PROD_CANONICAL_SHA256 = "71224ca3bb0576a8f038a77096a6a75b6b1838feded5f07ecc7ede949bf935f6"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -943,7 +951,8 @@ def check(
         if (svc.get("ports") or []) != want_ports:
             errors.append(f"{name}: ports must be exactly {want_ports}")
         for key, value in _env(svc).items():
-            if "${" in value and name == "db-import" and key in DB_IMPORT_OPTIONAL_ENV:
+            if "${" in value and ((name == "db-import" and key in DB_IMPORT_OPTIONAL_ENV)
+                                  or (name == "gateway" and key in GATEWAY_OPTIONAL_ENV)):
                 m = OPTIONAL_REF_RE.match(value)
                 if not m or m.group("name") != key:
                     errors.append(f"{name}: environment {key} must be ${{{key}:-}} (optional, empty default)")
@@ -1335,6 +1344,7 @@ def check_dollars(compose_text: str) -> list[str]:
     errors: list[str] = []
     script_lines = _config_init_command_lines(compose_text) | _supervisor_command_lines(compose_text)
     import_lines = _service_lines(compose_text, "db-import")
+    gateway_lines = _service_lines(compose_text, "gateway")
     for lineno, line in enumerate(compose_text.splitlines()):
         if "$" not in line:
             continue
@@ -1349,9 +1359,13 @@ def check_dollars(compose_text: str) -> list[str]:
         if (m and m.group("key") == m.group("name") and m.group("name") in DB_IMPORT_OPTIONAL_ENV
                 and lineno in import_lines):
             continue
+        if (m and m.group("key") == m.group("name") and m.group("name") in GATEWAY_OPTIONAL_ENV
+                and lineno in gateway_lines):
+            continue
         errors.append(
             f"compose line {lineno + 1}: `$` is only allowed as `KEY: ${{KEY:?...}}` env values "
-            f"(`${{KEY:-}}` only for {sorted(DB_IMPORT_OPTIONAL_ENV)} in db-import)"
+            f"(`${{KEY:-}}` only for {sorted(DB_IMPORT_OPTIONAL_ENV)} in db-import and "
+            f"{sorted(GATEWAY_OPTIONAL_ENV)} in gateway)"
         )
     return errors
 
@@ -1413,6 +1427,9 @@ x-malibu-templates:
       operator_url: "@@COORDINATOR_OPERATOR_URL@@"
       operator_key: env:COORDINATOR_OPERATOR_KEY
       service_token: env:COORDINATOR_SERVICE_TOKEN
+      # Separate credential for the coordinator seller-ledger and account
+      # payout routes; empty sends service_token there.
+      payout_token: env:COORDINATOR_PAYOUT_TOKEN
       # mTLS client certificate for every coordinator request (base64 of
       # the PEM, so it fits in one env value).
       client_cert_pem: env:COORDINATOR_CLIENT_CERT_PEM
@@ -1673,6 +1690,7 @@ services:
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      COORDINATOR_PAYOUT_TOKEN: ${COORDINATOR_PAYOUT_TOKEN:-}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
       COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
       MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
@@ -1893,7 +1911,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "8b8ce94f6f9a769b13e216d6eeefb8d50ba4de8797dc6f55c674e568fa4a3fe4"
+STANDBY_CANONICAL_SHA256 = "401ea14e71fbd7e1a95fe9478154091c23e610aa3e0106f7d699273cb2ca2b83"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2434,7 +2452,8 @@ def check_prod(
         for key, value in _env(svc).items():
             if "${" not in value:
                 continue
-            ref = (OPTIONAL_REF_RE if name == "db-import" else REQUIRED_REF_RE).match(value)
+            optional = name == "db-import" or (name == "gateway" and key in GATEWAY_OPTIONAL_ENV)
+            ref = (OPTIONAL_REF_RE if optional else REQUIRED_REF_RE).match(value)
             if not ref or ref.group("name") != key:
                 errors.append(f"docker-compose.prod.yaml: {name}: environment {key} may only reference ${{{key}}}")
     got = prod_canonical_sha256(prod_compose, attested)
@@ -2981,6 +3000,11 @@ def check_standby(
             errors.append(f"docker-compose.standby.yaml: {name}: security_opt must include {NNP}")
         for key, value in _env(svc).items():
             if "${" not in value:
+                continue
+            if name == "gateway" and key in GATEWAY_OPTIONAL_ENV:
+                ref = OPTIONAL_REF_RE.match(value)
+                if not ref or ref.group("name") != key:
+                    errors.append(f"docker-compose.standby.yaml: {name}: environment {key} may only reference ${{{key}:-}}")
                 continue
             ref = REQUIRED_REF_RE.match(value)
             if not ref or ref.group("name") != key:

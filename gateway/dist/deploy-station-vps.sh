@@ -45,7 +45,8 @@
 #   COORD_REMOTE_OVERLAY  installed coordinator overlay path on Pearl.
 #                    Default: /etc/macprovider/coordinator.pearl-overlays.yaml.
 #   C2C_COORD_OPERATOR_KEY_SHA256, C2C_COORD_SERVICE_TOKEN_SHA256,
-#   C2C_GATEWAY_SERVICE_TOKEN_SHA256, C2C_GATEWAY_OPERATOR_KEY_SHA256
+#   C2C_GATEWAY_SERVICE_TOKEN_SHA256, C2C_GATEWAY_OPERATOR_KEY_SHA256,
+#   C2C_COORD_PAYOUT_TOKEN_SHA256, C2C_GATEWAY_PAYOUT_TOKEN_SHA256
 #                    required by --dry-run-local when either config uses
 #                    env:NAME credentials. Compute each SHA-256 independently
 #                    from its respective runtime EnvironmentFile; never pass
@@ -296,6 +297,8 @@ if [ "$DRY_RUN_LOCAL" = "1" ]; then
     C2C_COORD_SERVICE_TOKEN_SHA256="${C2C_COORD_SERVICE_TOKEN_SHA256:-}" \
     C2C_GATEWAY_SERVICE_TOKEN_SHA256="${C2C_GATEWAY_SERVICE_TOKEN_SHA256:-}" \
     C2C_GATEWAY_OPERATOR_KEY_SHA256="${C2C_GATEWAY_OPERATOR_KEY_SHA256:-}" \
+    C2C_COORD_PAYOUT_TOKEN_SHA256="${C2C_COORD_PAYOUT_TOKEN_SHA256:-}" \
+    C2C_GATEWAY_PAYOUT_TOKEN_SHA256="${C2C_GATEWAY_PAYOUT_TOKEN_SHA256:-}" \
       bash "$CHECK_SCRIPT" "$COORD_CONFIG" "$GATEWAY_CONFIG" || {
       echo "aborting gateway deploy dry-run: local config-drift check failed" >&2; exit 5;
     }
@@ -384,16 +387,32 @@ elif [ -x "$CHECK_SCRIPT" ]; then
 	  _coord_svc_name="$(_c2c_env_name "$(yaml_file_block_value "$COORD_C2C_CONFIG_TMP" auth gateway_service_token)")" || exit 5
   _gateway_svc_name="$(_c2c_env_name "$(yaml_file_block_value "$GATEWAY_REMOTE_CONFIG_TMP" coordinator service_token)")" || exit 5
   _gateway_op_name="$(_c2c_env_name "$(yaml_file_block_value "$GATEWAY_REMOTE_CONFIG_TMP" coordinator operator_key)")" || exit 5
-  _c2c_proofs="$($SSH python3 - gateway-deploy "$_coord_op_name" "$_coord_svc_name" "$_gateway_svc_name" "$_gateway_op_name" < "$C2C_PROOF_SCRIPT")" || {
+  # Payout-route credential pair (coordinator auth.gateway_payout_token and
+  # gateway coordinator.payout_token): "-" when a side is unset. The running
+  # coordinator must use env:NAME so its process can be attested; an inline
+  # gateway value is compared by the gate.
+  _coord_payout_raw="$(yaml_file_block_value "$COORD_C2C_CONFIG_TMP" auth gateway_payout_token)"
+  case "$_coord_payout_raw" in
+    ""|env:*) ;;
+    *)
+      echo "aborting gateway deploy: coordinator auth.gateway_payout_token must use env:NAME so the running coordinator can be attested" >&2
+      exit 5
+      ;;
+  esac
+  _coord_payout_name="$(_c2c_env_name "$_coord_payout_raw")" || exit 5
+  _gateway_payout_name="$(_c2c_env_name "$(yaml_file_block_value "$GATEWAY_REMOTE_CONFIG_TMP" coordinator payout_token)")" || exit 5
+  _c2c_proofs="$($SSH python3 - gateway-deploy "$_coord_op_name" "$_coord_svc_name" "$_gateway_svc_name" "$_gateway_op_name" "$_coord_payout_name" "$_gateway_payout_name" < "$C2C_PROOF_SCRIPT")" || {
     echo "aborting gateway deploy: could not prove coordinator/gateway credential pairing on Pearl" >&2
     exit 5
   }
-  read -r C2C_COORD_OPERATOR_KEY_SHA256 C2C_COORD_SERVICE_TOKEN_SHA256 C2C_GATEWAY_SERVICE_TOKEN_SHA256 C2C_GATEWAY_OPERATOR_KEY_SHA256 <<EOF
+  read -r C2C_COORD_OPERATOR_KEY_SHA256 C2C_COORD_SERVICE_TOKEN_SHA256 C2C_GATEWAY_SERVICE_TOKEN_SHA256 C2C_GATEWAY_OPERATOR_KEY_SHA256 C2C_COORD_PAYOUT_TOKEN_SHA256 C2C_GATEWAY_PAYOUT_TOKEN_SHA256 <<EOF
 $_c2c_proofs
 EOF
   C2C_COORD_OPERATOR_KEY_SHA256="$C2C_COORD_OPERATOR_KEY_SHA256" \
   C2C_COORD_SERVICE_TOKEN_SHA256="$C2C_COORD_SERVICE_TOKEN_SHA256" \
   C2C_GATEWAY_SERVICE_TOKEN_SHA256="$C2C_GATEWAY_SERVICE_TOKEN_SHA256" \
+  C2C_COORD_PAYOUT_TOKEN_SHA256="$C2C_COORD_PAYOUT_TOKEN_SHA256" \
+  C2C_GATEWAY_PAYOUT_TOKEN_SHA256="$C2C_GATEWAY_PAYOUT_TOKEN_SHA256" \
 	  C2C_GATEWAY_OPERATOR_KEY_SHA256="$C2C_GATEWAY_OPERATOR_KEY_SHA256" \
 	    bash "$CHECK_SCRIPT" "${CHECK_ARGS[0]}" "$GATEWAY_REMOTE_CONFIG_TMP" "${CHECK_ARGS[@]:1}" || {
 	    echo "aborting gateway deploy: config-drift check failed" >&2; exit 5;

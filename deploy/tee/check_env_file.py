@@ -9,6 +9,7 @@ gateway has already stopped (prod is one CVM), so run this first:
 
 Prints only variable NAMES, never values. Exit 0 = OK, 1 = problems.
 """
+import math
 import re
 import sys
 from urllib.parse import urlsplit
@@ -37,6 +38,13 @@ OTHER_CREDENTIALS = (
     "MALIBU_SUPPORT_APPROVER_TOKEN",
 )
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL", "MACPROVIDER_GATEWAY_PEER_URL")
+# Optional gateway credential (`${NAME:-}` in the compose file): the name must
+# be in the env file (allowed_envs is built from its keys), the value may be
+# empty; when set it must be long enough, not repetitive, and differ from
+# every other value in the env file (the gateway refuses reuse of its own
+# credentials at startup; the file holds more of them than the gateway sees).
+OPTIONAL_PAYOUT_TOKEN = "COORDINATOR_PAYOUT_TOKEN"
+OPTIONAL_PAYOUT_TOKEN_MIN_BYTES = 32
 # In TEE deployments, the peer replication seed is derived in-enclave by
 # peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
 # tmpfs file. Env-supplied seeds are refused because os.Unsetenv does not hide
@@ -77,6 +85,16 @@ def _unquoted(val):
     return val
 
 
+def _entropy_bits_per_byte(value):
+    data = value.encode()
+    if not data:
+        return 0.0
+    counts = {}
+    for b in data:
+        counts[b] = counts.get(b, 0) + 1
+    return -sum((c / len(data)) * math.log2(c / len(data)) for c in counts.values())
+
+
 def check(compose_text, env_text):
     required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):?\?[^}]*\}", compose_text)))
     entries = parse_env_entries(env_text)
@@ -110,6 +128,19 @@ def check(compose_text, env_text):
                 r"https://[a-z0-9.\-]+(:[0-9]{1,5})?", val.strip()
             ):
                 errors.append(f"{name}: must be https://host[:port] without a path or query")
+    if re.search(r"\$\{" + OPTIONAL_PAYOUT_TOKEN + r":-\}", compose_text):
+        if OPTIONAL_PAYOUT_TOKEN not in env:
+            errors.append(f"{OPTIONAL_PAYOUT_TOKEN}: missing (keep the name in the env file; an empty value is allowed)")
+        else:
+            payout = _unquoted(env[OPTIONAL_PAYOUT_TOKEN]).strip()
+            if payout:
+                if len(payout.encode()) < OPTIONAL_PAYOUT_TOKEN_MIN_BYTES:
+                    errors.append(f"{OPTIONAL_PAYOUT_TOKEN}: shorter than {OPTIONAL_PAYOUT_TOKEN_MIN_BYTES} bytes")
+                elif _entropy_bits_per_byte(payout) < 3.5:
+                    errors.append(f"{OPTIONAL_PAYOUT_TOKEN}: too repetitive (generate it with openssl rand -hex 32)")
+                for other in sorted(env):
+                    if other != OPTIONAL_PAYOUT_TOKEN and payout == _unquoted(env[other]).strip():
+                        errors.append(f"{OPTIONAL_PAYOUT_TOKEN}: must differ from {other}")
     seen = {}
     for name in OTHER_CREDENTIALS + SCOPED_KEYS:
         val = _unquoted(env.get(name, ""))

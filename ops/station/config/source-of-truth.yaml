@@ -291,8 +291,50 @@ known_config_drift:
     category: Evidence
     classification: intentional production posture
     rationale: Live base config omits this newly explicit YAML field; the coordinator code default supplies the same overall provider handshake bound.
+  - path: listen.internal_port
+    drift_kind: tracked_only
+    tracked: 8445
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: New loopback listener for the gateway /internal/* routes; the live base config gains it on the next base deploy (docs/runbooks/coordinator-internal-listener.md, step 1).
+  - path: listen.internal_bind_address
+    drift_kind: tracked_only
+    tracked: 127.0.0.1
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: Bind address of the internal listener; the coordinator code default is the same loopback address.
+  - path: listen.internal_routes_on_public_ports
+    drift_kind: tracked_only
+    tracked: true
+    owner: base_product_defaults
+    category: Evidence
+    classification: intentional production posture
+    rationale: Transition flag that keeps the gateway /internal/* routes on the public listeners; the coordinator code default is the same value.
 
 pearl_overlay_classifications:
+  - path: listen.internal_port
+    owner: pearl_production_overlay
+    category: Evidence
+    classification: overlay-owned Pearl production setting
+    expected_type: integer
+  - path: listen.internal_routes_on_public_ports
+    owner: pearl_production_overlay
+    category: Evidence
+    classification: overlay-owned Pearl production setting
+    expected_type: boolean
+  - path: auth.gateway_payout_rollout
+    owner: pearl_production_overlay
+    category: Evidence
+    classification: overlay-owned Pearl production setting
+    expected_type: boolean
+  - path: auth.gateway_payout_token
+    owner: pearl_operator_secrets
+    category: Evidence
+    classification: secrets/env-owned setting
+    require_env_reference: true
+    message: live gateway payout-route token reference is classified; value=<MASKED>
   - path: coordinator.compatibility_set.target_id
     owner: pearl_production_overlay
     category: Evidence
@@ -593,6 +635,7 @@ env_key_names:
     - C2C_COORD_SERVICE_TOKEN_SHA256
     - CATALOG_CANARY_AUTH_TOKEN
     - CATALOG_CANARY_PROVIDER_ID
+    - GATEWAY_PAYOUT_TOKEN
     - GATEWAY_SERVICE_TOKEN
     - MALIBU_EMISSION_WRITER_DSN
     - MALIBU_EMISSION_WRITER_PASSWORD

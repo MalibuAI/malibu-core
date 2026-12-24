@@ -572,6 +572,170 @@ if gw:
                       "C2C_COORD_SERVICE_TOKEN_SHA256",
                       same_file=False)
 
+# --- gateway payout token (seller-ledger and payout-account routes) ---
+# auth.gateway_payout_token, when set, is the only gateway credential the
+# coordinator accepts on /internal/seller-ledger/* and
+# /internal/payout-account/* (plus gateway_service_token while
+# auth.gateway_payout_rollout is true). The gateway sends
+# it as coordinator.payout_token. A one-sided setting boots green and 401s
+# every seller payout and account payout call, so it is a hard failure.
+def _bool_field(raw, label, default):
+    if raw is None or raw == "":
+        return default
+    # The coordinator's YAML decoder also takes yes/no and on/off for a bool.
+    if raw.lower() in ("true", "yes", "on"):
+        return True
+    if raw.lower() in ("false", "no", "off"):
+        return False
+    hard(f"{label} must be true or false, got: {raw!r}")
+    return default
+
+coord_payout = g_section(coord, "auth", "gateway_payout_token")
+coord_payout_accept_svc = _bool_field(
+    g_section(coord, "auth", "gateway_payout_rollout"),
+    "auth.gateway_payout_rollout", False)
+if coord_payout:
+    check_hex_secret("coordinator gateway_payout_token", coord_payout)
+    _check_distinct("coordinator auth.gateway_payout_token", coord_payout,
+                    "coordinator auth.gateway_service_token", coord_svc, same_file=True)
+    _check_distinct("coordinator auth.gateway_payout_token", coord_payout,
+                    "coordinator auth.operator_key", coord_op, same_file=True)
+    for operator_name, operator_secret in g_mapping(coord, "auth", "operator_keys").items():
+        _check_distinct("coordinator auth.gateway_payout_token", coord_payout,
+                        f"coordinator auth.operator_keys.{operator_name}", operator_secret,
+                        same_file=True)
+    if coord_payout_accept_svc:
+        warn("auth.gateway_payout_rollout=true — rollout setting: the "
+             "general gateway token still opens the payout routes. Remove it once the "
+             "gateway sends coordinator.payout_token.")
+    else:
+        ok("coordinator payout routes accept auth.gateway_payout_token only")
+else:
+    if coord_payout_accept_svc:
+        hard("auth.gateway_payout_rollout=true requires auth.gateway_payout_token")
+    warn("auth.gateway_payout_token is not set — the seller-ledger and payout-account "
+         "routes accept the general gateway service token")
+
+_coord_payout_proof = os.environ.get("C2C_COORD_PAYOUT_TOKEN_SHA256", "").strip().lower()
+_coord_svc_proof = os.environ.get("C2C_COORD_SERVICE_TOKEN_SHA256", "").strip().lower()
+_coord_op_proof = os.environ.get("C2C_COORD_OPERATOR_KEY_SHA256", "").strip().lower()
+if coord_payout and re.fullmatch(r"[0-9a-f]{64}", _coord_payout_proof or ""):
+    for _other_proof, _other_name in ((_coord_svc_proof, "auth.gateway_service_token"),
+                                      (_coord_op_proof, "auth.operator_key")):
+        if _coord_payout_proof == _other_proof:
+            hard("coordinator auth.gateway_payout_token resolves to the same value as "
+                 f"{_other_name}: the coordinator refuses to start")
+
+if gw:
+    gw_payout = g_section(gw, "coordinator", "payout_token")
+    # A gateway payout_token given as env:NAME may resolve to an empty value
+    # (the env files always carry the name); the gateway then sends
+    # coordinator.service_token. The wrapper's proof says so with "empty".
+    gw_payout_proof = os.environ.get("C2C_GATEWAY_PAYOUT_TOKEN_SHA256", "").strip().lower()
+    if gw_payout and _env_name(gw_payout) is not None and gw_payout_proof == "absent":
+        hard("gateway coordinator.payout_token references "
+             f"env:{_safe_env_name(_env_name(gw_payout))}, which the gateway env file or process "
+             "does not set: the gateway would refuse to load. Add the name (an empty value is allowed)")
+    gw_payout_effective = bool(gw_payout) and not (
+        _env_name(gw_payout) is not None and gw_payout_proof == "empty")
+    if gw_payout_effective:
+        check_hex_secret("gateway payout_token", gw_payout)
+        _check_distinct("gateway coordinator.payout_token", gw_payout,
+                        "gateway coordinator.service_token", gw_svc, same_file=True)
+        _check_distinct("gateway coordinator.payout_token", gw_payout,
+                        "gateway coordinator.operator_key", gw_op, same_file=True)
+    if gw_payout_effective and not coord_payout:
+        hard("gateway coordinator.payout_token is set but coordinator auth.gateway_payout_token "
+             "is not: the coordinator would refuse every gateway payout-route call")
+    elif coord_payout and not gw_payout_effective and not coord_payout_accept_svc:
+        hard("coordinator auth.gateway_payout_token is set without the rollout flag but gateway "
+             "coordinator.payout_token is not: the coordinator would refuse every gateway "
+             "payout-route call. Set the gateway token first, or keep "
+             "auth.gateway_payout_rollout=true until it is set")
+    elif coord_payout and gw_payout_effective:
+        # Cross-file pairing: equality needs an inline value or the wrapper's
+        # SHA-256 proof on each side. Unprovable fails, as for the service
+        # token: a mismatch boots green and refuses every payout-route call.
+        _check_pair_equal("gateway coordinator.payout_token", gw_payout,
+                          "C2C_GATEWAY_PAYOUT_TOKEN_SHA256",
+                          "coordinator auth.gateway_payout_token", coord_payout,
+                          "C2C_COORD_PAYOUT_TOKEN_SHA256")
+
+# --- internal listener (listen.internal_port) ---
+# The gateway /internal/* routes move to a loopback listener that only the
+# gateway link proxies to. While listen.internal_routes_on_public_ports is
+# true they stay on buyer_port and provider_port too. Turning it off cuts any
+# gateway that still calls them there, such as a co-located gateway whose
+# coordinator URLs point straight at those ports.
+def _int_field(raw, label, default):
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        hard(f"{label} must be an integer, got: {raw!r}")
+        return default
+
+coord_buyer_port = _int_field(g_section(coord, "listen", "buyer_port"), "listen.buyer_port", 8443)
+coord_provider_port = _int_field(g_section(coord, "listen", "provider_port"), "listen.provider_port", 8444)
+coord_internal_port = _int_field(g_section(coord, "listen", "internal_port"), "listen.internal_port", 0)
+coord_internal_on_public = _bool_field(
+    g_section(coord, "listen", "internal_routes_on_public_ports"),
+    "listen.internal_routes_on_public_ports", True)
+if coord_internal_port < 0 or coord_internal_port > 65535:
+    hard(f"listen.internal_port must be between 0 and 65535, got {coord_internal_port}")
+elif coord_internal_port == 0:
+    if not coord_internal_on_public:
+        hard("listen.internal_routes_on_public_ports=false requires listen.internal_port")
+    else:
+        warn("listen.internal_port is not set — gateway /internal/* routes are served on the "
+             "buyer and provider listeners only")
+elif coord_internal_port in (coord_buyer_port, coord_provider_port):
+    hard("listen.internal_port must differ from listen.buyer_port and listen.provider_port")
+else:
+    ok(f"listen.internal_port={coord_internal_port} (gateway /internal/* listener)")
+    _bind = (g_section(coord, "listen", "internal_bind_address") or "127.0.0.1").strip()
+    try:
+        import ipaddress
+        if not ipaddress.ip_address(_bind).is_loopback:
+            raise ValueError
+    except ValueError:
+        hard(f"listen.internal_bind_address must be a loopback IP address (127.0.0.1 or ::1), got {_bind!r}")
+    if coord_internal_on_public:
+        warn("listen.internal_routes_on_public_ports=true — rollout setting: gateway /internal/* "
+             "routes are also served on buyer_port and provider_port")
+def _is_local_host(host):
+    """Loopback, unspecified, IPv4-mapped loopback, or a localhost name."""
+    import ipaddress
+    host = host.strip().rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_loopback or ip.is_unspecified
+
+if gw and not coord_internal_on_public:
+    from urllib.parse import urlsplit
+    for gw_key in ("buyer_url", "operator_url"):
+        raw_url = g_section(gw, "coordinator", gw_key) or ""
+        try:
+            parts = urlsplit(raw_url)
+            host, port = (parts.hostname or "").lower(), parts.port
+        except ValueError:
+            continue
+        if port is None:
+            port = 443 if parts.scheme == "https" else 80
+        if _is_local_host(host) and port in (coord_buyer_port, coord_provider_port):
+            hard(f"gateway coordinator.{gw_key} points straight at coordinator port {port}, but "
+                 "listen.internal_routes_on_public_ports=false removes the gateway /internal/* "
+                 "routes there; keep it true until this gateway reaches them through the "
+                 "internal listener")
+
 # --- require_provider_tokens ---
 # Security-sensitive: the binary default is `true` (fail-closed), but a
 # pre-existing fleet without issued provider tokens needs `false` to keep

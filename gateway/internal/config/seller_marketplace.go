@@ -11,7 +11,8 @@ import (
 // SellerMarketplaceConfig turns on the SPEC-056 seller marketplace: the
 // /v1/seller/* API and seller routing. Off by default. The vault KEKs come
 // from MALIBU_SELLER_VAULT_KEK and MALIBU_SELLER_VAULT_FINGERPRINT_KEK, and
-// the ledger client uses coordinator.buyer_url and coordinator.service_token.
+// the ledger client uses coordinator.buyer_url and coordinator.payout_token
+// (coordinator.service_token when that is unset).
 type SellerMarketplaceConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// DBPath is the seller marketplace SQLite file. Every gateway instance

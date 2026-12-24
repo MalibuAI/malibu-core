@@ -66,6 +66,9 @@ type fakeUnlimitedStripe struct {
 	// invoice voids, fail with a 500 first; voided holds each voided id.
 	failListInvoices, failVoid int
 	voided                     []string
+	// refuseVoid makes that many invoice voids fail with a 400 while the
+	// invoice stays open.
+	refuseVoid int
 }
 
 type idemReply struct {
@@ -302,6 +305,12 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		if f.failVoid > 0 {
 			f.failVoid--
 			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if f.refuseVoid > 0 {
+			f.refuseVoid--
+			w.WriteHeader(http.StatusBadRequest)
+			write(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "invoice_not_voidable"}})
 			return
 		}
 		if inv["status"] != "open" {
@@ -1537,5 +1546,32 @@ func TestUnlimitedCancelVoidsOpenInvoicesAcrossPages(t *testing.T) {
 	}
 	if got := f.invoiceStatus("in_part_sub_pg"); got != "open" {
 		t.Fatalf("partly paid invoice = %v, want open", got)
+	}
+}
+
+// An invoice Stripe definitively refuses to void is left for an operator:
+// the cancel and the subscription webhook still finish instead of retrying
+// forever.
+func TestUnlimitedCancelVoidRefusalDoesNotBlock(t *testing.T) {
+	f := newDelinquentCancelFixture(t, "acct_vr", "sub_vr")
+	f.setStatus(t, "sub_vr", "past_due", "past_due", false)
+	f.fake.mu.Lock()
+	f.fake.refuseVoid = 1
+	f.fake.mu.Unlock()
+	if err := f.svc.CancelUnlimited(context.Background(), "acct_vr"); err != nil {
+		t.Fatalf("CancelUnlimited: %v", err)
+	}
+	if got := f.invoiceStatus("in_open_sub_vr"); got != "open" {
+		t.Fatalf("refused invoice = %v, want open", got)
+	}
+	row, found, err := f.store.GetUnlimitedSubscriptionByID(context.Background(), "sub_vr")
+	if err != nil || !found || row.Status != "canceled" {
+		t.Fatalf("ledger row = %+v found=%v err=%v, want canceled", row, found, err)
+	}
+	f.fake.mu.Lock()
+	f.fake.refuseVoid = 1
+	f.fake.mu.Unlock()
+	if rec := postStripeEvent(t, f.svc, *f.now, "evt_vr_del", "customer.subscription.deleted", map[string]any{"id": "sub_vr"}); rec.Code != 200 {
+		t.Fatalf("deleted webhook with a refused void = %d %s, want 200", rec.Code, rec.Body)
 	}
 }

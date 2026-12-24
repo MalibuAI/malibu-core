@@ -582,7 +582,11 @@ const unlimitedVoidMaxPages = 10
 // subscription subID that has collected nothing, which stops Stripe's payment
 // retries for it: ending a subscription leaves its finalized invoices open
 // and still retried. Paid invoices are never touched, and an open invoice
-// with a partial payment is left alone and logged for an operator.
+// with a partial payment is left alone and logged for an operator. Only a
+// failure worth retrying (network, 5xx, 408, 409, 429) is returned: an
+// invoice Stripe definitively refuses to void, or more open invoices than
+// unlimitedVoidMaxPages pages hold, is logged for an operator and skipped,
+// so neither a Console cancel nor a webhook retries forever on it.
 func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) error {
 	after := ""
 	for page := 0; page < unlimitedVoidMaxPages; page++ {
@@ -604,6 +608,10 @@ func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) e
 				if cur, rerr := s.stripeClient.RetrieveInvoice(ctx, inv.ID); rerr == nil && cur.Status != "open" {
 					continue
 				}
+				if isDefinitiveStripeRejection(err) {
+					s.cfg.Logger.Error().Err(err).Str("subscription_id", subID).Str("invoice_id", inv.ID).Msg("unlimited cancel: stripe refused to void an open invoice of an ended subscription; left open for an operator")
+					continue
+				}
 				return fmt.Errorf("%w: void invoice: %v", ErrStripeUpstream, err)
 			}
 			s.cfg.Logger.Info().Str("subscription_id", subID).Str("invoice_id", inv.ID).Int64("amount_due", inv.AmountDue).Msg("unlimited cancel: open unpaid invoice voided")
@@ -612,7 +620,8 @@ func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) e
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: more than %d pages of open invoices", ErrStripeUpstream, unlimitedVoidMaxPages)
+	s.cfg.Logger.Error().Str("subscription_id", subID).Int("pages", unlimitedVoidMaxPages).Msg("unlimited cancel: more open invoices than one pass voids; the rest are left open for an operator")
+	return nil
 }
 
 // recordUnlimitedConsoleEvent logs a renewal change made in the Console (op is

@@ -335,6 +335,7 @@ type RouterBackendModelConfig struct {
 	ContextWindow             int                           `yaml:"context_window" json:"context_window"`
 	Vision                    bool                          `yaml:"vision,omitempty" json:"vision,omitempty"`
 	AllowRemoteImageURLs      bool                          `yaml:"allow_remote_image_urls,omitempty" json:"allow_remote_image_urls,omitempty"`
+	InlineRemoteImageURLs     bool                          `yaml:"inline_remote_image_urls,omitempty" json:"inline_remote_image_urls,omitempty"`
 	ImageTokenBound           int                           `yaml:"image_token_bound,omitempty" json:"image_token_bound,omitempty"`
 	Reasoning                 bool                          `yaml:"reasoning" json:"reasoning,omitempty"`
 	SupportedReasoningEfforts []string                      `yaml:"supported_reasoning_efforts,omitempty" json:"supported_reasoning_efforts,omitempty"`

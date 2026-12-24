@@ -284,6 +284,7 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 		MaxOutputTokens:           maxOut,
 		ContextWindow:             ctxLen,
 		Vision:                    vision,
+		InlineRemoteImageURLs:     vision,
 		Reasoning:                 reasoning,
 		SupportedReasoningEfforts: supportedEfforts,
 		ReasoningField:            "",

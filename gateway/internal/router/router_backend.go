@@ -1656,7 +1656,8 @@ func buildRoutedRequestPayloadDetailed(
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
 		return nil, nil, err
 	}
-	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, modelCfg.AllowRemoteImageURLs)
+	allowRemote := modelCfg.AllowRemoteImageURLs || modelCfg.InlineRemoteImageURLs
+	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, allowRemote)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3754,6 +3755,30 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return true
 	}
+	var remoteImageCache map[string]string
+	if modelCfg.InlineRemoteImageURLs {
+		remoteImageCache = make(map[string]string)
+		upstreamBody, err = inlineRoutedRemoteImages(r.Context(), upstreamBody, remoteImageCache)
+		if err != nil {
+			if spillover {
+				return false
+			}
+			if errors.Is(err, errRoutedUnsupportedMedia) {
+				demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
+				return true
+			}
+			var reqErr *routedClientRequestError
+			if errors.As(err, &reqErr) {
+				demand.markGatewayFailure(http.StatusBadRequest, reqErr.code)
+				writeError(w, http.StatusBadRequest, "invalid_request_error", reqErr.code, reqErr.message)
+				return true
+			}
+			demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+			return true
+		}
+	}
 	promptBound := routedPromptBound(upstreamBody, modelCfg)
 	promptEst := routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
 	if !spillover {
@@ -4169,6 +4194,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	if clamped {
 		rebuiltBody, rebuiltCustomTools, rebuildErr := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
+		if rebuildErr == nil && modelCfg.InlineRemoteImageURLs && len(remoteImageCache) > 0 {
+			rebuiltBody, rebuildErr = inlineRoutedRemoteImages(r.Context(), rebuiltBody, remoteImageCache)
+		}
 		if rebuildErr != nil {
 			closeHold(0, 0, 0, false, "clamped_rebuild_failed")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")

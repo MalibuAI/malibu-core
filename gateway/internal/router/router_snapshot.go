@@ -402,6 +402,9 @@ func applyDiscoveredEnrichment(
 		}
 		if !dst.Vision && pres.Vision && disc.Vision {
 			dst.Vision = true
+			if !dst.AllowRemoteImageURLs {
+				dst.InlineRemoteImageURLs = disc.InlineRemoteImageURLs
+			}
 		}
 	}
 	if !refresh {
@@ -424,6 +427,9 @@ func applyDiscoveredEnrichment(
 	}
 	if pres.Vision {
 		dst.Vision = disc.Vision
+		if !dst.AllowRemoteImageURLs {
+			dst.InlineRemoteImageURLs = disc.InlineRemoteImageURLs
+		}
 	}
 	if disc.CreatedAt > 0 {
 		dst.CreatedAt = disc.CreatedAt

@@ -41,6 +41,18 @@ func insertReadyPayout(t *testing.T, db *sql.DB, providerID string, credits int6
 	}
 }
 
+func insertPendingCredit(t *testing.T, db *sql.DB, requestID, providerID string, credits, quarantined int64) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO ledger_request_credits (
+		request_id, attempt_n, provider_id, ts_utc, model, status, stream, usage_source,
+		prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm, gross_credits,
+		provider_share_bps, provider_credits, quarantined, created_at_utc
+	) VALUES (?, 0, ?, '2026-12-09T00:00:00Z', 'model-a', 200, 0, 'provider_reported', 1, 1, 1000000, ?, 10000, ?, ?, '2026-12-09T00:00:00Z')`,
+		requestID, providerID, credits, credits, quarantined); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func getSummary(t *testing.T, store *billing.Store, owned func(context.Context, int64) ([]string, error), hw func(string) (string, bool)) (int, map[string]any) {
 	t.Helper()
 	h := NewHandler(Deps{
@@ -79,6 +91,9 @@ func TestPayoutSummary_ReportsUnverifiedNodesSeparately(t *testing.T) {
 	insertReadyPayout(t, db, "mac-offline", 5_000_000)
 	insertReadyPayout(t, db, "cvm-other", 9_000_000)
 	insertReadyPayout(t, db, "not-mine", 11_000_000)
+	insertPendingCredit(t, db, "r1", "mac-ok", 300_000, 0)
+	insertPendingCredit(t, db, "r2", "mac-offline", 700_000, 0)
+	insertPendingCredit(t, db, "r3", "mac-offline", 900_000, 1) // quarantined
 
 	owned := func(context.Context, int64) ([]string, error) {
 		return []string{"mac-ok", "mac-offline", "cvm-other"}, nil
@@ -96,12 +111,15 @@ func TestPayoutSummary_ReportsUnverifiedNodesSeparately(t *testing.T) {
 		t.Fatalf("status = %d body=%v", code, body)
 	}
 	wantFields(t, body, map[string]any{
-		"node_provider_eligible":       true,
-		"node_withdrawable_usdc":       "2.000000",
-		"total_withdrawable_usdc":      "2.000000",
-		"unverified_node_count":        float64(1),
-		"unverified_node_ready_usdc":   "5.000000",
-		"unverified_node_pending_usdc": "0.000000",
+		"node_provider_eligible":          true,
+		"node_withdrawable_usdc":          "2.000000",
+		"node_pending_usdc":               "0.300000",
+		"total_withdrawable_usdc":         "2.000000",
+		"unverified_node_count":           float64(1),
+		"unverified_node_ready_usdc":      "5.000000",
+		"unverified_node_ready_credits":   float64(5_000_000),
+		"unverified_node_pending_credits": float64(700_000),
+		"unverified_node_pending_usdc":    "0.700000",
 	})
 
 	// A class recorded earlier keeps an offline node verified.
@@ -140,6 +158,14 @@ func TestPayoutSummary_LookupFailureIsNotZeroEarnings(t *testing.T) {
 	t.Run("ownership", func(t *testing.T) {
 		store, _ := openSummaryStore(t)
 		code, body := getSummary(t, store, func(context.Context, int64) ([]string, error) { return nil, errors.New("db busy") }, nil)
+		check(t, code, body)
+	})
+	t.Run("unverified earnings", func(t *testing.T) {
+		store, db := openSummaryStore(t)
+		if _, err := db.Exec(`ALTER TABLE ledger_payout_ready RENAME COLUMN provider_credits TO provider_credits_gone`); err != nil {
+			t.Fatal(err)
+		}
+		code, body := getSummary(t, store, func(context.Context, int64) ([]string, error) { return []string{"mac-offline"}, nil }, nil)
 		check(t, code, body)
 	})
 	t.Run("hardware", func(t *testing.T) {

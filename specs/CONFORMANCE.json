@@ -17228,11 +17228,15 @@
       "implementation": [
         "coordinator/internal/affiliateapi/handler.go:handlePayoutSummary",
         "coordinator/internal/affiliateapi/handler.go:handleWithdraw",
-        "coordinator/internal/billing/affiliate.go:GetAccountPayoutSummary"
+        "coordinator/internal/billing/affiliate.go:GetAccountPayoutSummary",
+        "coordinator/internal/billing/affiliate.go:NodeEarnings"
       ],
       "tests": [
         "coordinator/internal/billing/affiliate_test.go:TestAffiliate_FleetMarginCapPartnerAndWithdrawals",
-        "coordinator/internal/affiliateapi/handler_test.go:TestHandler_AffiliateAndPayoutEIP712Flow"
+        "coordinator/internal/affiliateapi/handler_test.go:TestHandler_AffiliateAndPayoutEIP712Flow",
+        "coordinator/internal/affiliateapi/handler_summary_test.go:TestPayoutSummary_ReportsUnverifiedNodesSeparately",
+        "coordinator/internal/affiliateapi/handler_summary_test.go:TestPayoutSummary_OnlyUnverifiedNodeStaysIneligible",
+        "coordinator/internal/affiliateapi/handler_summary_test.go:TestPayoutSummary_LookupFailureIsNotZeroEarnings"
       ],
       "journeys": [],
       "evidence": [],

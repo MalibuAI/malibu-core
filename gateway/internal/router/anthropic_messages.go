@@ -106,6 +106,28 @@ type anthropicNativeHints struct {
 	assistantThinkingBlocks map[int][]map[string]any
 }
 
+// carriesCacheControl reports whether any hinted block carries a buyer
+// cache_control breakpoint (thinking blocks included).
+func (h *anthropicNativeHints) carriesCacheControl() bool {
+	if h == nil {
+		return false
+	}
+	if anthropicBlocksCarryCacheControl(h.systemBlocks) {
+		return true
+	}
+	for _, hint := range h.msgCacheControls {
+		if anthropicBlocksCarryCacheControl(hint.blocks) {
+			return true
+		}
+	}
+	for _, tb := range h.assistantThinkingBlocks {
+		if anthropicBlocksCarryCacheControl(tb) {
+			return true
+		}
+	}
+	return false
+}
+
 type anthropicMessageCacheHint struct {
 	// blocks holds structured text blocks with optional cache_control when a
 	// user/tool message had cache_control on one or more blocks.
@@ -645,6 +667,10 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 	}
 	if err := anthropicValidateNestedRequest(raw); err != nil {
+		var typed *anthropicMessagesTranslationError
+		if errors.As(err, &typed) {
+			return nil, typed
+		}
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 	}
 	var req struct {
@@ -738,6 +764,10 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if len(req.Tools) > 0 {
 		tools, err := anthropicToolsToChatTools(req.Tools)
 		if err != nil {
+			var typed *anthropicMessagesTranslationError
+			if errors.As(err, &typed) {
+				return nil, typed
+			}
 			return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 		}
 		chat["tools"] = tools
@@ -1167,6 +1197,15 @@ func anthropicValidateNestedRequest(raw map[string]json.RawMessage) error {
 			m, err := anthropicRawObject(toolRaw)
 			if err != nil {
 				return fmt.Errorf("tools[%d] must be an object", i)
+			}
+			// Server tools (web search, code execution, bash, computer use,
+			// text editor and the like) run upstream with fees the rate card
+			// does not cover: refuse them before any other field check.
+			if v, ok := m["type"]; ok && !anthropicRawIsNull(v) {
+				var typ string
+				if err := json.Unmarshal(v, &typ); err == nil && typ != "" && typ != "custom" {
+					return anthropicUnsupportedToolTypeError(i, typ)
+				}
 			}
 			if err := anthropicRejectUnknownKeys(m, fmt.Sprintf("tools[%d]", i), "type", "name", "description", "input_schema", "cache_control"); err != nil {
 				return err
@@ -2032,11 +2071,22 @@ func anthropicToolResultContentToChat(v any, isError bool, includeImages bool) (
 	}
 }
 
+// anthropicUnsupportedToolTypeError refuses an Anthropic server tool: only
+// client tools (no type, or "custom") translate to priced function tools.
+func anthropicUnsupportedToolTypeError(index int, typ string) error {
+	return &anthropicMessagesTranslationError{
+		typ:     "invalid_request_error",
+		code:    "unsupported_tool_type",
+		message: fmt.Sprintf("tools[%d].type %q is not supported; only client tools (no type, or \"custom\") are supported", index, typ),
+		param:   fmt.Sprintf("tools[%d].type", index),
+	}
+}
+
 func anthropicToolsToChatTools(tools []map[string]any) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(tools))
 	for i, tool := range tools {
 		if typ, _ := tool["type"].(string); typ != "" && typ != "custom" {
-			return nil, fmt.Errorf("tools[%d].type %q is not supported", i, typ)
+			return nil, anthropicUnsupportedToolTypeError(i, typ)
 		}
 		name, _ := tool["name"].(string)
 		if strings.TrimSpace(name) == "" {

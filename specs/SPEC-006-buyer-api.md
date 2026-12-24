@@ -1,7 +1,12 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.190 (2026-12-24, large inference uploads)
+**Version:** 0.9.191 (2026-12-24, routed tool types and cache-write pricing)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.191 (2026-12-24):** Routed lane: provider-side tools are refused, and Claude prompt-cache writes bill at the cache-write rate.
+
+- **Tool types:** on routed models, `POST /v1/chat/completions` accepts only `type: "function"` tools (and `type: "custom"` where SPEC-006-R030 serves it); an entry with no `type` and a `function` object counts as a function tool. Any other `tools[].type`, or an entry with neither (provider-side tools such as web search, code execution, file search, computer use or text editor), is refused before admission with `400` and the new permanent code `unsupported_tool_type` (`invalid_request_error`). No routed catalog entry declares or prices a provider-side tool, so none is accepted. A `tool_choice` object whose type is not `function` or `custom` (including `allowed_tools`) gets the same code; a `tool_choice` string other than `none`, `auto` or `required` (in any letter case), or one of another JSON type, is `400 invalid_tool_choice`. Function tools are rebuilt upstream from `name`, `description`, `parameters` and `strict` (nested `function` or flat form), and a named choice from its name; other keys are not forwarded. A tools entry that is not an object, or a function tool without a name or with a wrongly typed field, is `400 invalid_tools`. `/v1/messages` already refused server tools before reservation; it now reports them as `400 unsupported_tool_type` (`param: tools[i].type`) instead of `unsupported_content_shape`, whatever other keys the tool carries. `/v1/responses` is unchanged.
+- **Cache writes:** when a routed request forwards `cache_control` breakpoints to a Claude upstream (§5.4a, v0.9.111), prompt tokens the upstream reports as written to its cache (`cache_creation_input_tokens`) bill at the model's cache-write rate, 1.25x the prompt rate (the usual price of a five-minute Claude cache write; `ttl` is not forwarded, so no longer lifetime is written), instead of the input rate. The hold reserves every prompt token at that rate, so the reservation of such a request is up to 25% higher; requests without forwarded breakpoints, and non-Claude upstreams, are unchanged. Cache-read tokens keep the cache-hit rate. The routed charge records `cache_write_prompt_tokens` and `prompt_cache_write_rate_per_mtok` (SPEC-005 v0.6.83), and the settlement journal carries the write count, so a re-driven close prices it the same way. Breakpoints are forwarded only on a hold that froze a cache-write rate: a request admitted offline, or by a coordinator without cache-write pricing (which refuses the new admit field; the gateway then admits again without it), is served without breakpoints. A close refused for the new field by such a coordinator is sent again without it.
 
 **Change log v0.9.190 (2026-12-24):** Large inference uploads (#537). A buyer's upload of a large request body no longer fails with `408` `request_body_timeout` only because it took longer than the gateway's flat `60s` `http.Server.ReadTimeout`.
 
@@ -2781,7 +2786,8 @@ Supported Anthropic request fields:
 Unsupported Anthropic-only features MUST be rejected before reservation or
 provider dispatch with an Anthropic-shaped error envelope that still carries
 the gateway extension fields `code` and `retryable`. This includes image,
-document, or file content blocks; server tools; malformed or unsupported
+document, or file content blocks; server tools (`400 unsupported_tool_type`,
+v0.9.191); malformed or unsupported
 `tool_result.content[]` blocks; `top_k`; and unknown content-block types.
 **v0.9.63:** `Anthropic-Beta` headers, body beta fields and other unknown
 top-level keys are accepted and ignored; `thinking` is supported (change log
@@ -2802,8 +2808,8 @@ afresh. Tool-level `cache_control` is never forwarded on any routed surface, and
 with no credential scope forwards no breakpoints. The per-route opt-out may be
 set in the signed route snapshot or in the host configuration; the host can only
 turn the passthrough off. Breakpoints are stripped without dropping message text on
-OpenAI-compatible upstreams. Cache-write tokens are billed at the model's input
-rate. Response `usage` surfaces both
+OpenAI-compatible upstreams. Cache-write tokens are billed at the model's
+cache-write rate (v0.9.191: 1.25x the input rate). Response `usage` surfaces both
 `cache_creation_input_tokens` and `cache_read_input_tokens` in non-streaming
 bodies and streaming `message_start` / `message_delta` events. Assistant
 `thinking` (with `signature`) and `redacted_thinking` (`data`) blocks round-trip

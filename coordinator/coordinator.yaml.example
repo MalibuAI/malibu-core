@@ -389,6 +389,13 @@ routed_billing:
   late_admit:
     enabled: false
     max_credits: 1000000
+  # Seller of a routed hold (SPEC-005 Appendix H.3). The gateway records the
+  # seller on the hold (POST /internal/seller-ledger/hold-seller, payout
+  # credential) before the close; a close naming another seller is always
+  # refused. true also refuses a close that names a seller on a hold with no
+  # record. Turn it on only after every gateway records sellers (see
+  # docs/runbooks/coordinator-internal-listener.md). Read at startup.
+  require_seller_binding: false
 
 # Free tier of one routed model (gateway router_backend.free_access). Only
 # accounts with an active paid plan (any Malibu Plan tier or the Unlimited

@@ -193,6 +193,9 @@ type gatewayInternalMetrics struct {
 	// gateway credential opened, by route (seller_ledger, payout_account)
 	// and credential (payout_token, general_token).
 	payoutRequests *prometheus.CounterVec
+	// holdSellers counts hold-seller records and closes that name a seller,
+	// by outcome (recorded, matched, legacy_unbound, mismatch).
+	holdSellers *prometheus.CounterVec
 }
 
 func registerGatewayInternalMetrics(reg prometheus.Registerer) gatewayInternalMetrics {
@@ -205,9 +208,16 @@ func registerGatewayInternalMetrics(reg prometheus.Registerer) gatewayInternalMe
 			Name: "coordinator_gateway_payout_routes_requests_total",
 			Help: "Seller-ledger and payout-account requests opened by a gateway credential, by route and credential (payout_token, general_token).",
 		}, []string{"route", "credential"}),
+		holdSellers: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "coordinator_routed_hold_seller_total",
+			Help: "Routed hold seller records and closes that name a seller, by outcome (recorded, matched, legacy_unbound, mismatch).",
+		}, []string{"outcome"}),
 	}
 	if reg != nil {
-		reg.MustRegister(m.requests, m.payoutRequests)
+		reg.MustRegister(m.requests, m.payoutRequests, m.holdSellers)
+	}
+	for _, o := range []string{"recorded", "matched", "legacy_unbound", "mismatch"} {
+		m.holdSellers.WithLabelValues(o)
 	}
 	for _, l := range []string{"internal", "buyer", "provider"} {
 		m.requests.WithLabelValues(l)
@@ -218,6 +228,14 @@ func registerGatewayInternalMetrics(reg prometheus.Registerer) gatewayInternalMe
 		}
 	}
 	return m
+}
+
+// holdSellerCounter returns the hook that counts one hold-seller outcome.
+func (m gatewayInternalMetrics) holdSellerCounter() func(string) {
+	if m.holdSellers == nil {
+		return nil
+	}
+	return func(outcome string) { m.holdSellers.WithLabelValues(outcome).Inc() }
 }
 
 // payoutRouteCounter returns the hook that counts one payout-route request

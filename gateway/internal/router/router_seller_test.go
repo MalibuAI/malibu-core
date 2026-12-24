@@ -73,6 +73,12 @@ type sellerTestEnv struct {
 	closes       []routedBillingCloseRequest
 	sellerBodies []map[string]any
 	sellerAuth   []string
+	// holdSellerMode: "ok" (default), "notfound" (coordinator without the
+	// route), "conflict" or "down".
+	holdSellerMode atomic.Value
+	holdSellers    []routedHoldSellerRequest
+	holdSellerAuth []string
+	coordEvents    []string // hold-seller / close, in arrival order
 }
 
 func (e *sellerTestEnv) lastClose(t *testing.T) routedBillingCloseRequest {
@@ -85,10 +91,11 @@ func (e *sellerTestEnv) lastClose(t *testing.T) routedBillingCloseRequest {
 	return e.closes[len(e.closes)-1]
 }
 
-func newSellerTestEnv(t *testing.T) *sellerTestEnv {
+func newSellerTestEnv(t *testing.T, mutate ...func(*config.Config)) *sellerTestEnv {
 	t.Helper()
 	e := &sellerTestEnv{}
 	e.sellerMode.Store("ok")
+	e.holdSellerMode.Store("ok")
 	e.admit.Store(routedBillingAdmitResponse{
 		HoldID: "rh_seller", Funding: "prepaid", Day: "2026-12-14", BoundCredits: 5000,
 		PromptRatePerMtok: 1_000_000, PromptCacheHitRatePerMtok: 0, CompletionRateMtok: 2_000_000, GlobalMultiplierPPM: 1_000_000,
@@ -145,11 +152,30 @@ func newSellerTestEnv(t *testing.T) *sellerTestEnv {
 		switch r.URL.Path {
 		case "/internal/routed-billing/admit":
 			writeJSON(w, http.StatusOK, e.admit.Load().(routedBillingAdmitResponse))
+		case routedHoldSellerPath:
+			var hs routedHoldSellerRequest
+			_ = json.NewDecoder(r.Body).Decode(&hs)
+			e.mu.Lock()
+			e.holdSellers = append(e.holdSellers, hs)
+			e.holdSellerAuth = append(e.holdSellerAuth, r.Header.Get("Authorization"))
+			e.coordEvents = append(e.coordEvents, "hold-seller")
+			e.mu.Unlock()
+			switch e.holdSellerMode.Load().(string) {
+			case "notfound":
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "not_found", "message": "Not found"}})
+			case "conflict":
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_seller_mismatch", "message": "x"}})
+			case "down":
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			default:
+				writeJSON(w, http.StatusOK, hs)
+			}
 		case "/internal/routed-billing/close":
 			var c routedBillingCloseRequest
 			_ = json.NewDecoder(r.Body).Decode(&c)
 			e.mu.Lock()
 			e.closes = append(e.closes, c)
+			e.coordEvents = append(e.coordEvents, "close")
 			e.mu.Unlock()
 			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 200, "settle_reason": c.SettleReason})
 		default:
@@ -190,7 +216,13 @@ func newSellerTestEnv(t *testing.T) *sellerTestEnv {
 	target, _ := url.Parse(seller.URL)
 	client := &http.Client{Transport: &sellerRewriteTransport{target: target}}
 
-	h, gwStore, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, testRouterBackendConfig(coord.URL, malibu.URL), WithSellerMarketplace(book, client))
+	base := testRouterBackendConfig(coord.URL, malibu.URL)
+	h, gwStore, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		base(c)
+		for _, m := range mutate {
+			m(c)
+		}
+	}, WithSellerMarketplace(book, client))
 	e.h = h
 	e.key = createAccountAndKey(t, gwStore, cfg, "acct-buyer")
 	return e
@@ -372,5 +404,66 @@ func TestSellerClientRefusesRedirects(t *testing.T) {
 	m := &routerBackendManager{}
 	if m.SetSellerMarketplace(&sellermarket.OrderBook{}, &http.Client{}); m.sellerMarketplace().client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
 		t.Fatal("seller egress followed a redirect")
+	}
+}
+
+// The serving seller is recorded on the hold with the payout credential
+// before the close, and the close names exactly that seller.
+func TestSellerRecordedOnHoldBeforeClose(t *testing.T) {
+	const payoutTok = "gw-payout-token-0123456789abcdefABCDEF"
+	for _, stream := range []bool{false, true} {
+		e := newSellerTestEnv(t, func(c *config.Config) { c.Coordinator.PayoutToken = payoutTok })
+		if rec := e.call(t, stream, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from seller") {
+			t.Fatalf("stream=%v status=%d body=%s", stream, rec.Code, rec.Body.String())
+		}
+		c := e.lastClose(t)
+		e.mu.Lock()
+		hs, auth, events := e.holdSellers, e.holdSellerAuth, append([]string(nil), e.coordEvents...)
+		e.mu.Unlock()
+		if len(hs) != 1 || hs[0].HoldID != "rh_seller" || hs[0].SupplierOfferID != "off_1" || hs[0].SellerAccountID != "seller_wallet_test" || hs[0].SellerPayoutAddress != sellerTestPayout {
+			t.Fatalf("stream=%v hold-seller: %+v", stream, hs)
+		}
+		if auth[0] != "Bearer "+payoutTok {
+			t.Fatalf("stream=%v hold-seller sent %q, want the payout credential", stream, auth[0])
+		}
+		if len(events) < 2 || events[0] != "hold-seller" || events[len(events)-1] != "close" {
+			t.Fatalf("stream=%v order: %v", stream, events)
+		}
+		if c.SupplierOfferID != hs[0].SupplierOfferID || c.SellerAccountID != hs[0].SellerAccountID || c.SellerPayoutAddress != hs[0].SellerPayoutAddress || c.SellerEarnedCredits <= 0 {
+			t.Fatalf("stream=%v close %+v does not name the recorded seller", stream, c)
+		}
+	}
+}
+
+// A coordinator without the route settles the seller from the close as
+// before; any other failure to record serves the buyer and closes without
+// seller attribution.
+func TestSellerHoldRecordFallbacks(t *testing.T) {
+	for _, tc := range []struct {
+		mode       string
+		attributed bool
+	}{
+		{"notfound", true},
+		{"conflict", false},
+		{"down", false},
+	} {
+		for _, stream := range []bool{false, true} {
+			e := newSellerTestEnv(t)
+			e.holdSellerMode.Store(tc.mode)
+			rec := e.call(t, stream, nil)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from seller") {
+				t.Fatalf("%s stream=%v: status=%d body=%s", tc.mode, stream, rec.Code, rec.Body.String())
+			}
+			c := e.lastClose(t)
+			if got := c.SupplierOfferID != ""; got != tc.attributed {
+				t.Fatalf("%s stream=%v: attributed=%v, want %v (%+v)", tc.mode, stream, got, tc.attributed, c)
+			}
+			if !tc.attributed && (c.SellerAccountID != "" || c.SellerPayoutAddress != "" || c.SellerEarnedCredits != 0) {
+				t.Fatalf("%s stream=%v: seller fields left on close: %+v", tc.mode, stream, c)
+			}
+			if c.PromptTokens != 100 || c.CompletionTokens == 0 {
+				t.Fatalf("%s stream=%v: buyer usage not closed: %+v", tc.mode, stream, c)
+			}
+		}
 	}
 }

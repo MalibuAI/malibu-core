@@ -1602,6 +1602,12 @@ type coordinatorBillingCall struct {
 // buyer listener with the gateway service token, without redirects, and
 // reads at most maxBody bytes of the answer.
 func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path string, payload any, timeout time.Duration, maxBody int64) coordinatorBillingCall {
+	return s.doCoordinatorBillingJSONWithBearer(ctx, method, path, payload, timeout, maxBody, s.cfg.Coordinator.UpstreamCoordinatorBearer())
+}
+
+// doCoordinatorBillingJSONWithBearer is doCoordinatorBillingJSON with the
+// given gateway credential (the payout credential for seller-ledger routes).
+func (s *Server) doCoordinatorBillingJSONWithBearer(ctx context.Context, method, path string, payload any, timeout time.Duration, maxBody int64, bearer string) coordinatorBillingCall {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	if base == "" {
 		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
@@ -1620,7 +1626,7 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	if err != nil {
 		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	req.Header.Set("Authorization", "Bearer "+bearer)
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -4910,6 +4916,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if sv != nil {
 			servedSeller = sv
+			// Who is paid is recorded on the hold before any seller output
+			// reaches the buyer; the close may only name this seller.
+			sv.attributable = s.recordHoldSeller(admitResp.HoldID, sv)
 			defer sv.done()
 			defer func() {
 				if sellerOutcome.set {

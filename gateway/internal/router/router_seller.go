@@ -267,6 +267,61 @@ type sellerServed struct {
 	start  time.Time
 	cancel context.CancelFunc
 	text   int64 // delivered text bytes; caps seller-reported completion
+	// attributable: the seller is recorded on the hold (or the coordinator
+	// predates the record), so the close may name it. Otherwise the close
+	// names no seller and the seller is not paid for this request.
+	attributable bool
+}
+
+// routedHoldSellerPath records the seller of a routed hold on the
+// coordinator (SPEC-005 Appendix H.3). It is a seller-ledger route: the
+// gateway sends the payout credential.
+const routedHoldSellerPath = "/internal/seller-ledger/hold-seller"
+
+// holdSellerTimeout bounds the record; it runs before the buyer receives
+// the seller's response.
+const holdSellerTimeout = 2 * time.Second
+
+type routedHoldSellerRequest struct {
+	HoldID              string `json:"hold_id"`
+	SupplierOfferID     string `json:"supplier_offer_id"`
+	SellerAccountID     string `json:"seller_account_id"`
+	SellerPayoutAddress string `json:"seller_payout_address,omitempty"`
+}
+
+// recordHoldSeller records the serving seller on the hold and reports
+// whether the close may name it. A coordinator without the route (404
+// not_found) settles sellers from the close as before, so the close names
+// the seller. Any other failure leaves the seller out of the close: the
+// buyer is still served and charged, and the seller is not paid.
+func (s *Server) recordHoldSeller(holdID string, sv *sellerServed) bool {
+	if sv == nil || strings.TrimSpace(holdID) == "" {
+		return false
+	}
+	o := sv.lease.Offer
+	call := s.doCoordinatorBillingJSONWithBearer(context.Background(), http.MethodPost, routedHoldSellerPath, routedHoldSellerRequest{
+		HoldID: holdID, SupplierOfferID: o.ID, SellerAccountID: o.SellerAccountID, SellerPayoutAddress: sv.lease.PayoutAddress,
+	}, holdSellerTimeout, 64<<10, s.cfg.Coordinator.PayoutRouteBearer())
+	if !call.transportFailed && call.status == http.StatusOK {
+		sellerMetrics.holdSellerRecorded.Add(1)
+		return true
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if !call.transportFailed {
+		_ = json.Unmarshal(call.body, &env)
+	}
+	if !call.transportFailed && call.status == http.StatusNotFound && env.Error.Code == "not_found" {
+		sellerMetrics.holdSellerLegacy.Add(1)
+		return true
+	}
+	sellerMetrics.holdSellerFailed.Add(1)
+	slog.Warn("seller not recorded on routed hold; closing without seller attribution",
+		"hold_id", holdID, "offer_id", o.ID, "status", call.status, "code", env.Error.Code, "transport_failed", call.transportFailed)
+	return false
 }
 
 // promptTokenUseBoundCloseWeights is used only for Unlimited UseBound close
@@ -639,6 +694,9 @@ func estimateRoutedGrossCredits(admit routedBillingAdmitResponse, promptTok, cac
 // sellerCloseAttribution fills the seller close fields; the quote is
 // provisional and the Coordinator clamps or zeroes it.
 func sellerCloseAttribution(req *routedBillingCloseRequest, sv *sellerServed, admit routedBillingAdmitResponse, maxPrompt, maxOutput int64) {
+	if !sv.attributable {
+		return
+	}
 	gross := estimateRoutedGrossCredits(admit, req.PromptTokens, req.CachedPromptTokens, req.CompletionTokens, req.UseBound, maxPrompt, maxOutput)
 	req.SupplierOfferID = sv.lease.Offer.ID
 	req.SellerAccountID = sv.lease.Offer.SellerAccountID

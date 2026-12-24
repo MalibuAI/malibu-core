@@ -302,7 +302,10 @@ type RoutedCloseInput struct {
 	SellerAccountID        string
 	SellerPayoutAddress    string
 	SellerEarnedCredits    int64
-	Now                    time.Time
+	// RequireSellerBinding refuses a close that names a seller on a hold
+	// with no recorded seller (routed_billing.require_seller_binding).
+	RequireSellerBinding bool
+	Now                  time.Time
 }
 
 type RoutedCharge struct {
@@ -347,6 +350,10 @@ type RoutedCharge struct {
 	OverdraftCredits int64  `json:"overdraft_credits,omitempty"`
 	SettleReason     string `json:"settle_reason"`
 	ChargedAt        string `json:"charged_at"`
+	// SellerBinding is how the close's seller compared with the seller
+	// recorded on the hold (RoutedSellerBinding*); set only by the close
+	// that wrote the charge.
+	SellerBinding string `json:"-"`
 }
 
 func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
@@ -454,6 +461,9 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 		return fmt.Errorf("routed billing: ensure routed_overdrafts: %w", err)
 	}
 	if err := s.ensureFreeAccessTables(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureRoutedHoldSellersTable(ctx); err != nil {
 		return err
 	}
 	return s.ensureSellerLedgerTables(ctx)
@@ -1787,6 +1797,16 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		if hold.Status != "active" {
 			return fmt.Errorf("%w: hold %q is %q without charge", ErrRoutedHoldConflict, in.HoldID, hold.Status)
 		}
+		// Who is paid comes from the seller recorded on the hold, never
+		// from the close alone (SPEC-005 Appendix H.3). A free access hold
+		// pays no seller: its seller fields are dropped below.
+		var sellerBinding string
+		if !hold.FreeAccessApplied {
+			var err error
+			if sellerBinding, err = checkRoutedCloseSellerTx(ctx, conn, hold.HoldID, in); err != nil {
+				return err
+			}
+		}
 
 		promptTok := in.PromptTokens
 		cachedTok := in.CachedPromptTokens
@@ -2144,6 +2164,7 @@ INSERT INTO routed_charge_suppliers (
 			OverdraftCredits:            overdraftCredits,
 			SettleReason:                in.SettleReason,
 			ChargedAt:                   chargedAt,
+			SellerBinding:               sellerBinding,
 		}
 		newOverdraft = overdraftCredits
 		return nil

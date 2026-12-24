@@ -423,7 +423,7 @@ func (c *stripeAPIClient) CancelSubscriptionNow(ctx context.Context, id string) 
 }
 
 // stripeOpenInvoicePageLimit is the page size of ListOpenSubscriptionInvoices.
-const stripeOpenInvoicePageLimit = 100
+const stripeOpenInvoicePageLimit = 20
 
 // ListOpenSubscriptionInvoices returns one page of the subscription's open
 // invoices, starting after the invoice id startingAfter ("" for the first

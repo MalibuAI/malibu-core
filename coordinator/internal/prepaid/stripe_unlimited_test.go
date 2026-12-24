@@ -172,6 +172,13 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 			sub["status"] = "canceled"
 			f.deleted = append(f.deleted, parts[2])
+			// Like Stripe: canceling turns automatic collection off on the
+			// subscription's draft and open invoices.
+			for _, inv := range f.invoices {
+				if inv["subscription"] == parts[2] && (inv["status"] == "draft" || inv["status"] == "open") {
+					inv["auto_advance"] = false
+				}
+			}
 		case http.MethodPost:
 			if v := form.Get("cancel_at_period_end"); v != "" {
 				// Like Stripe: the flag sets and clears cancel_at too.
@@ -266,14 +273,26 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
-		data := []any{}
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		if limit <= 0 {
+			limit = 10
+		}
+		data, more, started := []any{}, false, q.Get("starting_after") == ""
 		for _, id := range ids {
+			if !started {
+				started = id == q.Get("starting_after")
+				continue
+			}
 			inv := f.invoices[id]
 			if (q.Get("subscription") == "" || inv["subscription"] == q.Get("subscription")) && (q.Get("status") == "" || inv["status"] == q.Get("status")) {
+				if len(data) == limit {
+					more = true
+					break
+				}
 				data = append(data, inv)
 			}
 		}
-		write(map[string]any{"object": "list", "data": data, "has_more": false})
+		write(map[string]any{"object": "list", "data": data, "has_more": more})
 	case r.Method == http.MethodPost && len(parts) == 4 && parts[1] == "invoices" && parts[3] == "void":
 		inv, ok := f.invoices[parts[2]]
 		if !ok {
@@ -1383,5 +1402,140 @@ func TestUnlimitedResumeDelinquentNotResumable(t *testing.T) {
 				t.Fatalf("subscription writes = %d, want 0", n)
 			}
 		})
+	}
+}
+
+// renewalUnpaid makes the fixture subscription active in a new period whose
+// renewal invoice (in_open_<sub>) is the latest invoice, in status invStatus
+// with amountDue due and billing reason reason.
+func (f delinquentCancelFixture) renewalUnpaid(t *testing.T, sub, invStatus, reason string, amountDue int64) {
+	t.Helper()
+	f.fake.mu.Lock()
+	defer f.fake.mu.Unlock()
+	inv := f.fake.invoices["in_open_"+sub]
+	period := inv["lines"].(map[string]any)["data"].([]any)[0].(map[string]any)["period"].(map[string]any)
+	st := f.fake.subs[sub]
+	st["status"], st["current_period_start"], st["current_period_end"], st["latest_invoice"] = "active", period["start"], period["end"], "in_open_"+sub
+	inv["status"], inv["billing_reason"], inv["amount_due"] = invStatus, reason, amountDue
+}
+
+func TestUnlimitedCancelActiveWithUnpaidRenewalEndsNow(t *testing.T) {
+	for _, invStatus := range []string{"draft", "open"} {
+		t.Run(invStatus, func(t *testing.T) {
+			f := newDelinquentCancelFixture(t, "acct_ur", "sub_ur")
+			f.renewalUnpaid(t, "sub_ur", invStatus, "subscription_cycle", billing.UnlimitedMonthlyCentsPerSeat)
+			if err := f.svc.CancelUnlimited(context.Background(), "acct_ur"); err != nil {
+				t.Fatalf("CancelUnlimited: %v", err)
+			}
+			if n := f.calls("POST /v1/subscriptions/sub_ur"); n != 0 {
+				t.Fatalf("cancel_at_period_end writes = %d, want 0", n)
+			}
+			if invStatus == "open" {
+				f.assertEndedAndVoided(t, "acct_ur", "sub_ur")
+				return
+			}
+			f.fake.mu.Lock()
+			deleted, voided := len(f.fake.deleted), len(f.fake.voided)
+			autoAdvance := f.fake.invoices["in_open_sub_ur"]["auto_advance"]
+			f.fake.mu.Unlock()
+			if deleted != 1 || voided != 0 || autoAdvance != false {
+				t.Fatalf("deleted=%d voided=%d draft auto_advance=%v, want 1, 0, false", deleted, voided, autoAdvance)
+			}
+			if _, found, err := f.store.GetUnlimitedCardSubscription(context.Background(), "acct_ur"); err != nil || found {
+				t.Fatalf("live subscription after cancel: found=%v err=%v", found, err)
+			}
+		})
+	}
+}
+
+// Seat change invoices, fully discounted renewals and paid renewals leave
+// the paid period to run out.
+func TestUnlimitedCancelActiveWithPaidPeriodKeepsCancelAtPeriodEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, reason string
+		due                  int64
+	}{
+		{"seat invoice", "open", "subscription_update", billing.UnlimitedMonthlyCentsPerSeat},
+		{"nothing due", "draft", "subscription_cycle", 0},
+		{"paid renewal", "paid", "subscription_cycle", billing.UnlimitedMonthlyCentsPerSeat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDelinquentCancelFixture(t, "acct_kp", "sub_kp")
+			f.renewalUnpaid(t, "sub_kp", tc.status, tc.reason, tc.due)
+			if err := f.svc.CancelUnlimited(context.Background(), "acct_kp"); err != nil {
+				t.Fatalf("CancelUnlimited: %v", err)
+			}
+			f.fake.mu.Lock()
+			deleted := len(f.fake.deleted)
+			stripeCancel := f.fake.subs["sub_kp"]["cancel_at_period_end"]
+			f.fake.mu.Unlock()
+			if deleted != 0 || stripeCancel != true {
+				t.Fatalf("deleted=%d cancel_at_period_end=%v, want 0, true", deleted, stripeCancel)
+			}
+		})
+	}
+}
+
+// A subscription already canceling at period end whose payment then fails is
+// ended by its subscription webhook, and its open unpaid invoice voided.
+func TestUnlimitedWebhookEndsCancelingSubscriptionGoneDelinquent(t *testing.T) {
+	f := newDelinquentCancelFixture(t, "acct_wd", "sub_wd")
+	f.setStatus(t, "sub_wd", "past_due", "", true)
+	if rec := postStripeEvent(t, f.svc, *f.now, "evt_wd_upd", "customer.subscription.updated", map[string]any{"id": "sub_wd"}); rec.Code != 200 {
+		t.Fatalf("updated webhook = %d %s", rec.Code, rec.Body)
+	}
+	f.fake.mu.Lock()
+	deleted, voided := append([]string(nil), f.fake.deleted...), append([]string(nil), f.fake.voided...)
+	f.fake.mu.Unlock()
+	if len(deleted) != 1 || len(voided) != 1 || voided[0] != "in_open_sub_wd" {
+		t.Fatalf("deleted=%v voided=%v", deleted, voided)
+	}
+	if got := f.invoiceStatus("in_part_sub_wd"); got != "open" {
+		t.Fatalf("partly paid invoice = %v, want open", got)
+	}
+	row, found, err := f.store.GetUnlimitedSubscriptionByID(context.Background(), "sub_wd")
+	if err != nil || !found || row.Status != "canceled" {
+		t.Fatalf("ledger row = %+v found=%v err=%v, want canceled", row, found, err)
+	}
+	// A past_due subscription that renews (not canceling) is left to dunning.
+	g := newDelinquentCancelFixture(t, "acct_wn", "sub_wn")
+	g.setStatus(t, "sub_wn", "past_due", "", false)
+	if rec := postStripeEvent(t, g.svc, *g.now, "evt_wn_upd", "customer.subscription.updated", map[string]any{"id": "sub_wn"}); rec.Code != 200 {
+		t.Fatalf("updated webhook = %d %s", rec.Code, rec.Body)
+	}
+	if n := g.calls("DELETE /v1/subscriptions/sub_wn"); n != 0 {
+		t.Fatalf("renewing past_due subscription deleted %d times", n)
+	}
+}
+
+func TestUnlimitedCancelVoidsOpenInvoicesAcrossPages(t *testing.T) {
+	f := newDelinquentCancelFixture(t, "acct_pg", "sub_pg")
+	f.setStatus(t, "sub_pg", "past_due", "past_due", false)
+	f.fake.mu.Lock()
+	tmpl := f.fake.invoices["in_open_sub_pg"]
+	for i := 0; i < 2*stripeOpenInvoicePageLimit+5; i++ {
+		inv := map[string]any{}
+		for k, v := range tmpl {
+			inv[k] = v
+		}
+		id := fmt.Sprintf("in_open_sub_pg_%03d", i)
+		inv["id"] = id
+		f.fake.invoices[id] = inv
+	}
+	f.fake.mu.Unlock()
+	if err := f.svc.CancelUnlimited(context.Background(), "acct_pg"); err != nil {
+		t.Fatalf("CancelUnlimited: %v", err)
+	}
+	f.fake.mu.Lock()
+	voided := len(f.fake.voided)
+	f.fake.mu.Unlock()
+	if want := 2*stripeOpenInvoicePageLimit + 6; voided != want {
+		t.Fatalf("voided %d invoices, want %d", voided, want)
+	}
+	if lists := f.calls("GET /v1/invoices"); lists < 3 {
+		t.Fatalf("invoice list calls = %d, want at least 3 pages", lists)
+	}
+	if got := f.invoiceStatus("in_part_sub_pg"); got != "open" {
+		t.Fatalf("partly paid invoice = %v, want open", got)
 	}
 }

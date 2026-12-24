@@ -461,9 +461,11 @@ func unlimitedCancelNowStatus(status string) bool {
 
 // CancelUnlimited cancels the account's live card subscription. A trialing or
 // active one gets cancel_at_period_end: the paid period (or trial) runs out
-// and nothing more is charged. Any other one (see unlimitedCancelNowStatus)
-// is ended at once and its open unpaid invoices are voided, so Stripe stops
-// retrying them. Stripe's status decides, not the ledger's, which may lag.
+// and nothing more is charged. Any other one (see unlimitedCancelNowStatus),
+// and an active one whose current period is not paid yet (the renewal
+// invoice is still a draft, or open and unpaid), is ended at once and its
+// open unpaid invoices are voided, so Stripe stops retrying them. Stripe's
+// status decides, not the ledger's, which may lag.
 func (s *Service) CancelUnlimited(ctx context.Context, accountID string) error {
 	us, sub, unlock, err := s.lockUnlimitedRenewal(ctx, accountID)
 	if err != nil {
@@ -475,6 +477,11 @@ func (s *Service) CancelUnlimited(ctx context.Context, accountID string) error {
 		return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
 	}
 	if unlimitedCancelNowStatus(st.Status) || !stripeSubscriptionLive(st.Status) {
+		return s.cancelUnlimitedNow(ctx, us, st, accountID)
+	}
+	if unpaid, err := s.unlimitedCurrentPeriodUnpaid(ctx, st); err != nil {
+		return err
+	} else if unpaid {
 		return s.cancelUnlimitedNow(ctx, us, st, accountID)
 	}
 	st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
@@ -509,18 +516,9 @@ func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore,
 	// The caller leaving must not stop the work between the cancel and the
 	// voiding.
 	ctx = context.WithoutCancel(ctx)
-	if stripeSubscriptionLive(st.Status) {
-		ended, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID)
-		if err != nil {
-			// The reply may be lost after Stripe applied it, or another
-			// path may have ended the subscription first.
-			cur, rerr := s.stripeClient.RetrieveSubscription(ctx, st.ID)
-			if rerr != nil || stripeSubscriptionLive(cur.Status) {
-				return fmt.Errorf("%w: cancel subscription now: %v", ErrStripeUpstream, err)
-			}
-			ended = cur
-		}
-		st = ended
+	st, err := s.endUnlimitedSubscriptionNow(ctx, st)
+	if err != nil {
+		return err
 	}
 	if err := s.voidOpenUnlimitedInvoices(ctx, st.ID); err != nil {
 		return err
@@ -531,6 +529,50 @@ func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore,
 	}
 	s.recordUnlimitedConsoleEvent(ctx, us, st, accountID, "cancel", now)
 	return nil
+}
+
+// endUnlimitedSubscriptionNow ends the Stripe subscription st at once and
+// returns its ended state; one that has ended already is returned as is.
+// Stripe turns automatic collection off on the subscription's draft and open
+// invoices; the open ones still need voidOpenUnlimitedInvoices.
+func (s *Service) endUnlimitedSubscriptionNow(ctx context.Context, st stripeSubscription) (stripeSubscription, error) {
+	if !stripeSubscriptionLive(st.Status) {
+		return st, nil
+	}
+	ended, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID)
+	if err != nil {
+		// The reply may be lost after Stripe applied it, or another path
+		// may have ended the subscription first.
+		cur, rerr := s.stripeClient.RetrieveSubscription(ctx, st.ID)
+		if rerr != nil || stripeSubscriptionLive(cur.Status) {
+			return st, fmt.Errorf("%w: cancel subscription now: %v", ErrStripeUpstream, err)
+		}
+		ended = cur
+	}
+	return ended, nil
+}
+
+// unlimitedCurrentPeriodUnpaid reports whether the active subscription st has
+// not paid its current period yet: its latest invoice is the renewal
+// (subscription_cycle) for the current period, still a draft or open, with
+// an amount due and nothing paid. cancel_at_period_end would keep that
+// invoice due, so Stripe would still charge it after the buyer canceled.
+// Seat change invoices and fully discounted renewals do not count.
+func (s *Service) unlimitedCurrentPeriodUnpaid(ctx context.Context, st stripeSubscription) (bool, error) {
+	invID := st.latestInvoiceID()
+	if st.Status != "active" || invID == "" || st.CurrentPeriodStart <= 0 {
+		return false, nil
+	}
+	inv, err := s.stripeClient.RetrieveInvoice(ctx, invID)
+	if err != nil {
+		return false, fmt.Errorf("%w: retrieve latest invoice: %v", ErrStripeUpstream, err)
+	}
+	if inv.Subscription != st.ID || inv.BillingReason != "subscription_cycle" ||
+		(inv.Status != "draft" && inv.Status != "open") || inv.Paid || inv.AmountPaid != 0 || inv.AmountDue <= 0 {
+		return false, nil
+	}
+	line, ok := inv.recurringLine()
+	return ok && line.Period.Start == st.CurrentPeriodStart, nil
 }
 
 // unlimitedVoidMaxPages bounds the open invoice pages voidOpenUnlimitedInvoices reads.
@@ -1028,6 +1070,10 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		if errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
 			// A second subscription while one is live never grants: end it if still live.
 			if !stripeSubscriptionLive(st.Status) {
+				if vErr := s.voidOpenUnlimitedInvoices(ctx, st.ID); vErr != nil {
+					s.cfg.Logger.Warn().Err(vErr).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: void open invoices of duplicate subscription failed")
+					return unlimitedFail(vErr)
+				}
 				recordEv("", 0)
 				return unlimitedEventResult{handled: true}
 			}
@@ -1035,6 +1081,10 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 			if cErr != nil {
 				s.cfg.Logger.Warn().Err(cErr).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: cancel duplicate subscription failed")
 				return unlimitedFail(cErr)
+			}
+			if vErr := s.voidOpenUnlimitedInvoices(ctx, st.ID); vErr != nil {
+				s.cfg.Logger.Warn().Err(vErr).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: void open invoices of duplicate subscription failed")
+				return unlimitedFail(vErr)
 			}
 			canceledMs := stripeSecToMs(canceledSub.CanceledAt)
 			if canceledMs <= 0 {
@@ -1054,9 +1104,29 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: enforce cancel failed")
 		return unlimitedFail(err)
 	}
-	// An ended subscription leaves its open invoices open and retried;
-	// voiding them here finishes a Console cancel that failed part way, and
-	// a failure makes Stripe deliver the event again.
+	// A subscription already set to cancel at period end whose payment then
+	// fails (a renewal charged in the hour after a cancel, or a cancel made
+	// before delinquent subscriptions were ended at once) has no paid period
+	// left to run out: end it now, as a Console cancel would.
+	if st.CancelAtPeriodEnd && unlimitedCancelNowStatus(st.Status) {
+		ended, err := s.endUnlimitedSubscriptionNow(ctx, st)
+		if err == nil {
+			err = s.syncUnlimitedSubscriptionRow(ctx, us, ended, accountID, 0)
+		}
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Str("status", st.Status).Msg("unlimited webhook: end canceling delinquent subscription failed")
+			return unlimitedFail(err)
+		}
+		s.cfg.Logger.Info().Str("event_id", eventID).Str("subscription_id", st.ID).Str("account_id", accountID).Str("status", st.Status).Msg("unlimited webhook: canceling subscription went delinquent; ended at once")
+		st = ended
+	}
+	// An ended subscription leaves its open invoices open, and an open
+	// invoice could still be paid by hand or charged again by an operator.
+	// Every ended Unlimited subscription gets them voided, however it ended
+	// (Console, dunning, Dashboard or revocation): no service follows an
+	// ended subscription, and a paid one would only be refunded. This also
+	// finishes a Console cancel that failed part way; a failure makes Stripe
+	// deliver the event again.
 	if !stripeSubscriptionLive(st.Status) {
 		if err := s.voidOpenUnlimitedInvoices(ctx, st.ID); err != nil {
 			s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: void open invoices of ended subscription failed")

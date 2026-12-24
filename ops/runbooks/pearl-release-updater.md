@@ -1028,7 +1028,9 @@ coordinator SQLite databases safely when `--db-backup offline-copy` is used
 `stats-migrate`, acquires updater/coordinator deploy locks (`flock -n`) with
 root-owned `0600` regular-file validation and re-checks the pending transaction/
 pricing-journal markers under lock, validates the merged coordinator config as
-`macprovider` via `systemd-run`, rolls binaries (and all-or-none
+`macprovider` via `systemd-run`, refuses to stop anything if that user cannot
+read the configured `trusted_pools.manifest_acceptance_witness_path` file or
+write to its directory, rolls binaries (and all-or-none
 immutable-checked offline DB copies preserving original mode/owner on
 `offline-copy`) back automatically if `http://127.0.0.1:8444/healthz` or
 `http://127.0.0.1:8443/healthz` (both served directly by `coordinator`:

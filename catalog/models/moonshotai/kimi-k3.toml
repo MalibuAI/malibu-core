@@ -23,3 +23,8 @@ response_format = true
 [probe]
 max_prompt_tokens = 128
 reason = "Native Kimi K3 chat template framing adds ~80 tokens (verified clean with no hidden system prompt)."
+
+[verification]
+verified_at = "2026-12-24T23:19:07Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
+claims_sha256 = "e71b20934893ac4566fa5222c2ec5583a02a3619dd5ed83ac73919100e48f983"

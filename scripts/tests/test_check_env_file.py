@@ -116,14 +116,15 @@ class CheckEnvFileTest(unittest.TestCase):
             self.assertTrue(any(bad in e and "forbidden" in e for e in errs2), errs2)
 
     def test_attested_prod_env(self):
-        policy = b'{"v": 1}'
+        policy = b'{"version": 1, "models": ["Org/M-Up"]}'
         compose = ("    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:" + "5" * 64 + "\n"
                    f'      TEE_ROUTER_UPSTREAM_POLICY_SHA256: "{hashlib.sha256(policy).hexdigest()}"\n'
                    "      A: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}\n"
                    "      B: ${ROUTER_BACKEND_MODELS_YAML_B64:?required}\n"
                    f"      {mod.SEALED_ROUTE_GUARD}\n")
         enc = lambda b: base64.b64encode(b).decode()  # noqa: E731
-        route = b"  models:\n    - id: m\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+        route = (b"  models:\n    - id: m\n      upstream_id: org/m-up\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+                 b"    - id: plain\n      upstream_id: other/x\n")
         good = {"TEE_ROUTER_UPSTREAM_POLICY_B64": enc(policy), "ROUTER_BACKEND_MODELS_YAML_B64": enc(route),
                 "DSTACK_DOCKER_REGISTRY": "ghcr.io", "DSTACK_DOCKER_USERNAME": "u", "DSTACK_DOCKER_PASSWORD": "pw-value"}
 
@@ -132,6 +133,14 @@ class CheckEnvFileTest(unittest.TestCase):
             return mod.check(compose, "".join(f"{k}={v}\n" for k, v in env.items()))[1]
 
         self.assertEqual(errs_for(), [])
+        # A sealed route whose backend model is outside the policy is dead.
+        stray = route + b"    - id: q\n      upstream_id: other/q\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+        errs = errs_for(ROUTER_BACKEND_MODELS_YAML_B64=enc(stray))
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("sealed route 'q'", errs[0])
+        self.assertNotIn("other/q", errs[0])
+        no_up = b"  models:\n    - id: Org/M-Up\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+        self.assertEqual(errs_for(ROUTER_BACKEND_MODELS_YAML_B64=enc(no_up)), [])
         cases = [
             ("DSTACK_DOCKER_REGISTRY", dict(drop=("DSTACK_DOCKER_REGISTRY",))),
             ("DSTACK_DOCKER_REGISTRY", dict(DSTACK_DOCKER_REGISTRY="https://ghcr.io")),
@@ -148,6 +157,8 @@ class CheckEnvFileTest(unittest.TestCase):
                       dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b'  models: [{"ehbp\\x5fupstream_url": x}]\n'))))
         cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
                       dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"  snapshot_path: /x\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(route + b"  x: []\rexplorer: {}\n"))))
         cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
                       dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"  models:\n    - &a {id: m}\n"))))
         for name, kw in cases:

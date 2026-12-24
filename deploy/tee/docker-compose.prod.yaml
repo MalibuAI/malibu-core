@@ -619,6 +619,7 @@ services:
         if grep -Eq '^ *image_max_concurrency *:' /tmp/models.yaml; then sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml; echo "config-init: dropped image_max_concurrency from the models fragment (the measured template sets it)"; fi
         if grep -q '[!&*\\]' /tmp/models.yaml; then fail "models fragment must not use YAML tags, anchors, aliases or backslash escapes"; fi
         if grep -q 'snapshot_' /tmp/models.yaml; then fail "models fragment must not load a route snapshot"; fi
+        if LC_ALL=C grep -q '[^ -~]' /tmp/models.yaml; then fail "models fragment must be printable ASCII (no CR or other line breaks)"; fi
         if grep 'ehbp_upstream_url' /tmp/models.yaml | grep -Evq '^ +ehbp_upstream_url: http://127\.0\.0\.1:18443$$'; then fail "every ehbp_upstream_url must be http://127.0.0.1:18443"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
           -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \

@@ -764,7 +764,9 @@ and standby files are not. The checkers accept it only for
 - **Sealed route:** the models fragment is an unmeasured env value, so the
   measured config-init refuses one in which any `ehbp_upstream_url` is not
   `http://127.0.0.1:18443`, which uses YAML tags, anchors, aliases or
-  backslash escapes, or which loads a route snapshot (both prod modes).
+  backslash escapes, which loads a route snapshot, or which holds anything
+  but printable ASCII and newlines (YAML also breaks lines at CR and Unicode
+  line separators, which grep does not see) (both prod modes).
   `check_env_file.py` applies the same rules before the deploy. Sealed
   requests therefore reach only the tee-router in the same CVM.
 - **Registry login:**
@@ -785,10 +787,18 @@ and standby files are not. The checkers accept it only for
     service may reference them.
   - The token's lifetime bounds how long the CVM can pull: note its expiry,
     and rotate it in the encrypted env before then.
+  - A failed pull stops the whole stack on that CVM, not only tee-router:
+    the gateway depends on it. Before every deploy, log in with the env
+    file's own values on the operator machine and pull the pinned digest, and
+    deploy onto the standby first, so a bad token never takes down the
+    primary.
 - **Env check:** `check_env_file.py` (also run by `gateway-roll.sh`) requires
   the three registry values, compares the policy's sha256 with the literal,
-  and refuses a leftover `TEE_ROUTER_UPSTREAM_URL`. In both prod modes it
-  checks the models fragment as config-init does.
+  and refuses a leftover `TEE_ROUTER_UPSTREAM_URL`. It also refuses a sealed
+  route (one with `ehbp_upstream_url`) whose model, `upstream_id` or else
+  `id`, is not in the policy: tee-router would refuse it and, with
+  `tee_sealed_only`, plaintext is refused too. In both prod modes it checks
+  the models fragment as config-init does.
 
 Measured: the policy hash, the image digest and both commits. Not measured:
 the policy bytes, the backend credential and the registry token, which are
@@ -829,7 +839,8 @@ Before the cutover:
      `routed_backend_unavailable`.
 
    The rule covers every route whose id, `upstream_id` or alias ends in
-   `-tee`, in any case, and every route with an `ehbp_upstream_url`. Decode
+   `-tee`, in any case, and every route with `ehbp_enabled` and an
+   `ehbp_upstream_url`. Decode
    the models fragment of both CVMs: each such route must be meant to be
    sealed-only, and its `upstream_id` must be in the policy. A route whose
    backend is not in the policy loses its `ehbp_upstream_url` in the same

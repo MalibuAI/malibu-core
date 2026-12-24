@@ -1310,11 +1310,13 @@ class ProdLockdownTest(unittest.TestCase):
             "  models:\n    - {id: decoy, ? &k\n       ehbp_upstream_url: http://127.0.0.1:18443\n       , max_output_tokens: 1}\n"
             "    - id: m-tee\n      *k : https://other.test\n",
             good + "  snapshot_path: /etc/malibu/routes.json\n",
+            "  models: []\rexplorer:\r  enabled: true\n",
+            good + "  # caf\u00e9\n",
         ):
             with self.subTest(bad):
                 proc = self._render(bad)
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertRegex(proc.stderr, "every ehbp_upstream_url must be|must not use YAML tags, anchors|must not load a route snapshot")
+                self.assertRegex(proc.stderr, "every ehbp_upstream_url must be|must not use YAML tags, anchors|must not load a route snapshot|must be printable ASCII")
 
     def test_mutations_fail(self) -> None:
         self._mutations_fail(plain_prod_text(), attested=False)
@@ -1438,7 +1440,7 @@ class ProdLockdownTest(unittest.TestCase):
              (caddy_env, caddy_env + "      XDG_CONFIG_HOME: /tmp/caddy-config\n"),
              "duplicate key"),
         ]
-        for guard in ("if grep -q '[!", "if grep -q 'snapshot_'", "if grep 'ehbp_upstream_url'"):
+        for guard in ("if grep -q '[!", "if grep -q 'snapshot_'", "if LC_ALL=C grep -q '[^ -~]'", "if grep 'ehbp_upstream_url'"):
             line = next(ln for ln in base.splitlines(keepends=True) if ln.strip().startswith(guard))
             cases.append((f"config-init guard dropped: {guard}", (line, ""), "config-init must refuse a models fragment"))
         for label, (old, new), want in cases:

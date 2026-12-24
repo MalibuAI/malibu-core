@@ -423,10 +423,12 @@ PROD_FRAGMENT_IMAGE_CAP_GUARD = "sed -i '/^ *image_max_concurrency *:/d' /tmp/mo
 # mention of ehbp_upstream_url must be the plain loopback line, and the YAML
 # spellings that could hide the key from grep (tags, anchors and aliases,
 # backslash escapes) are refused, and so is a route snapshot, whose routes
-# config-init never sees.
+# config-init never sees. Only printable ASCII is allowed: YAML also breaks
+# lines at CR, NEL, LS and PS, which grep does not see as line ends.
 PROD_FRAGMENT_SEALED_ROUTE_GUARDS = (
     "if grep -q '[!&*\\\\]' /tmp/models.yaml; then fail",
     "if grep -q 'snapshot_' /tmp/models.yaml; then fail",
+    "if LC_ALL=C grep -q '[^ -~]' /tmp/models.yaml; then fail",
     "if grep 'ehbp_upstream_url' /tmp/models.yaml | grep -Evq "
     "'^ +ehbp_upstream_url: http://127\\.0\\.0\\.1:18443$$'; then fail",
 )
@@ -474,7 +476,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "34879f6667643bfca84e8d21538e075730a276c2bc7a33c9cea054e4c00d6a6c"
+PROD_CANONICAL_SHA256 = "8f4f5d58099acaa8564d3f12fdf195416bdabce342a707b5ae3a22aec1ff8dad"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"

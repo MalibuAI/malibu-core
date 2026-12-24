@@ -17,6 +17,7 @@ Prints only variable NAMES, never values. Exit 0 = OK, 1 = problems.
 import base64
 import binascii
 import hashlib
+import json
 import math
 import re
 import sys
@@ -92,6 +93,48 @@ def check_attested(compose_text, env):
         errors.append("the compose file needs exactly one TEE_ROUTER_UPSTREAM_POLICY_SHA256 literal")
     elif not policy or hashlib.sha256(policy).hexdigest() != want[0]:
         errors.append("TEE_ROUTER_UPSTREAM_POLICY_B64: does not decode to the policy whose sha256 the compose file pins")
+    else:
+        errors += check_sealed_routes_in_policy(policy, env)
+    return errors
+
+
+ROUTE_START = re.compile(r"^ *- id: *(\S+?) *$")
+ROUTE_UPSTREAM_ID = re.compile(r"^ +upstream_id: *(\S+?) *$")
+
+
+def sealed_route_models(fragment):
+    """(route id, model sent upstream) for every route with an ehbp_upstream_url."""
+    out, route, upstream, sealed = [], None, None, False
+    for line in fragment.split("\n") + ["- id: <end>"]:
+        start = ROUTE_START.match(line)
+        if start:
+            if route is not None and sealed:
+                out.append((route, upstream or route))
+            route, upstream, sealed = start.group(1).strip("'\""), None, False
+            continue
+        up = ROUTE_UPSTREAM_ID.match(line)
+        if up:
+            upstream = up.group(1).strip("'\"")
+        if "ehbp_upstream_url" in line:
+            sealed = True
+    return out
+
+
+def check_sealed_routes_in_policy(policy, env):
+    """A sealed route whose backend model is not in the policy would be refused
+    by tee-router (model_not_allowed), and with tee_sealed_only on it gets no
+    plaintext either: the model would be dead."""
+    try:
+        models = {m.strip().lower() for m in json.loads(policy).get("models", []) if isinstance(m, str)}
+    except (ValueError, AttributeError):
+        return ["TEE_ROUTER_UPSTREAM_POLICY_B64: not a JSON policy with a models list"]
+    fragment = _b64(_unquoted(env.get("ROUTER_BACKEND_MODELS_YAML_B64", "")))
+    if fragment is None:
+        return []  # check_models_fragment reports it
+    errors = []
+    for route, model in sealed_route_models(fragment.decode("utf-8", "replace")):
+        if model.lower() not in models:
+            errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: sealed route {route!r} sends a model the upstream policy does not allow; drop its ehbp_upstream_url or extend the policy")
     return errors
 
 
@@ -102,6 +145,8 @@ def check_models_fragment(env):
     lines = (fragment or b"").decode("utf-8", "replace").split("\n")
     if fragment is None or any(c in line for line in lines for c in "!&*\\"):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: not base64, or uses YAML tags, anchors, aliases or backslash escapes; config-init refuses it")
+    if fragment is not None and any(b not in range(0x20, 0x7f) and b != 0x0a for b in fragment):
+        errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must be printable ASCII (no CR or other line breaks); config-init refuses it")
     if any("snapshot_" in line for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not load a route snapshot; config-init refuses it")
     if any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):

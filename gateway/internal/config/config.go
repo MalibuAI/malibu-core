@@ -272,6 +272,20 @@ type RouterBackendDiscoveryConfig struct {
 	DefaultMaxOutputTokens int64                                `yaml:"default_max_output_tokens,omitempty" json:"default_max_output_tokens,omitempty"`
 	DefaultContextWindow   int                                  `yaml:"default_context_window,omitempty" json:"default_context_window,omitempty"`
 	Sources                []RouterBackendDiscoverySourceConfig `yaml:"sources,omitempty" json:"sources,omitempty"`
+	// HideCatalogDuplicates (default true) keeps a discovered relay model off
+	// /v1/models and out of routing when its id is an alias spelling of a
+	// static or snapshot model: the same name after dropping any org prefix
+	// and ignoring case and punctuation (z-ai/glm-5.3 for glm-5.3,
+	// qwen-3-8-27b for qwen3.8-27b), or that model's upstream_id. Relay-only
+	// models with no catalog twin are unaffected; bound those with
+	// allowlist / blocklist. Set false to list such duplicates again.
+	HideCatalogDuplicates *bool `yaml:"hide_catalog_duplicates,omitempty" json:"hide_catalog_duplicates,omitempty"`
+}
+
+// ShouldHideCatalogDuplicates reports whether discovery drops relay models
+// that duplicate a static/snapshot model under an alias spelling.
+func (d RouterBackendDiscoveryConfig) ShouldHideCatalogDuplicates() bool {
+	return d.HideCatalogDuplicates == nil || *d.HideCatalogDuplicates
 }
 
 // ShouldEnrichStaticModels reports whether discovery refreshes static route

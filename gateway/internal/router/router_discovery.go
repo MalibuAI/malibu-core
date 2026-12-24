@@ -508,7 +508,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			cooldown = cur.breakerCooldown
 		}
 	}
-	merged, added := mergeBaseAndDiscoveredModelsWithPresence(mgr.baseModels, discovered, mgr.discoveredPresence, mgr.cfg.Discovery.ShouldEnrichStaticModels())
+	merged, added := mergeBaseAndDiscoveredModelsBounded(mgr.baseModels, discovered, mgr.discoveredPresence, mgr.cfg.Discovery)
 	next := buildRouterBackendState(
 		merged,
 		max(mgr.cfg.PerModelConcurrency, 1),

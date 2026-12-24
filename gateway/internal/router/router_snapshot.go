@@ -518,7 +518,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		}
 	}
 	if dryRun {
-		merged, added := mergeBaseAndDiscoveredModelsWithPresence(snap.Models, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
+		merged, added := mergeBaseAndDiscoveredModelsBounded(snap.Models, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery)
 		return RouterSnapshotStatus{
 			Enabled:         true,
 			SnapshotVersion: snap.Version,
@@ -542,7 +542,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		prevSlots = cur.modelSlots
 	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
-	merged, added := mergeBaseAndDiscoveredModelsWithPresence(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
+	merged, added := mergeBaseAndDiscoveredModelsBounded(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery)
 	next := buildRouterBackendState(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),

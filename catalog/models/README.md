@@ -243,13 +243,32 @@ topology file that holds only routing fields:
 ```bash
 cd gateway && go run ./cmd/model-verify -root .. \
   -snapshot-routes routes.json -snapshot-version 42 \
-  -snapshot-generated-at 2026-12-10T00:00:00Z -snapshot-out snapshot.json
+  -snapshot-generated-at 2026-12-10T00:00:00Z \
+  -snapshot-expires-at 2026-12-17T00:00:00Z -snapshot-out snapshot.json
 ```
 
 ```json
-{"routes": {"acme/widget-1": {"upstream_id": "...", "upstreams": [{"base_url": "..."}]}}}
+{"routes": {"acme/widget-1": {"upstream_id": "...", "upstreams": [{"base_url": "...", "zdr": true}]}}}
 ```
 
-Model metadata keys in the topology file are rejected, as are inline
-credentials. Sign the output with the existing snapshot key; the gateway
-hydrates credentials from host config after verifying the signature.
+The command runs the full offline registry check first and writes the
+snapshot only if it passes. The output file is mode 0600. Each route accepts
+only routing fields: `upstream_id`, `base_url`, `header_timeout_s`,
+`upstreams`, `allow_spillover`, `allow_remote_image_urls`,
+`image_token_bound`, `ehbp_enabled`, `ehbp_upstream_url`,
+`disable_anthropic_native`, `ehbp_enclave_cache` (needs `ehbp_enabled` and
+`ehbp_upstream_url`) and `zdr` (a route's own `base_url` leg only; with
+`upstreams`, set `zdr` on each upstream). Model metadata keys in the
+topology file are rejected, as are unknown keys and inline credentials.
+
+Every active `routed` or `tee` model needs a route. The command names each
+one the topology leaves out (`note: active router-backed model ... has no
+route`). A model left out of the snapshot is not anchored: if relay discovery
+lists it, `/v1/models` shows discovery defaults instead of the catalog
+limits, and it disappears when the relay is down. Snapshot models stay
+listed during relay downtime and answer 503, not 404.
+
+Sign the output with the existing snapshot key; the gateway hydrates
+credentials from host config after verifying the signature.
+`router-snapshot-metadata.json` is public and carries no URLs, upstream
+IDs, or credentials.

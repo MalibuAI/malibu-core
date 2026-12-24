@@ -2,8 +2,10 @@ package prepaid
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -160,5 +162,96 @@ func TestResumeUnlimitedTrial(t *testing.T) {
 	}
 	if st, err := store.GetUnlimitedStatus(ctx, "acct_t", *now); err != nil || !st.Active || st.CancelAtPeriodEnd || st.SubscriptionStatus != "trialing" {
 		t.Fatalf("trial after resume: %+v %v", st, err)
+	}
+}
+
+// Whatever fails after the Stripe write, an error never leaves renewal on.
+func TestResumeUnlimitedFailureTurnsRenewalOffAgain(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// arrange runs before the resume, onWrite after its Stripe write.
+		arrange func(*fakeUnlimitedStripe)
+		onWrite func(*testing.T, *sql.DB, *billing.Store, time.Time)
+	}{
+		{name: "stripe reply lost", arrange: func(f *fakeUnlimitedStripe) { f.loseRenewalReply = 1 }},
+		{name: "ledger sync fails", onWrite: func(t *testing.T, db *sql.DB, _ *billing.Store, _ time.Time) {
+			if _, err := db.Exec(`CREATE TRIGGER fail_sync BEFORE UPDATE ON unlimited_subscriptions BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+				t.Error(err)
+			}
+		}},
+		{name: "revoked and ending it fails", arrange: func(f *fakeUnlimitedStripe) { f.failDelete = 1 }, onWrite: func(t *testing.T, _ *sql.DB, store *billing.Store, now time.Time) {
+			if _, err := store.RevokeUnlimitedSubscriptionPayment(ctx, "evt_r", "charge.refunded", "pi_f", "stripe_refund", now); err != nil {
+				t.Error(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, db := openTestBillingStoreDB(t)
+			svc, fake, now := newUnlimitedTestServiceOn(t, store)
+			end := now.Add(30 * 24 * time.Hour)
+			fake.addSub("sub_f", "acct_f", "monthly", "active", 1, *now, end)
+			fake.addInvoice("in_f", "sub_f", "acct_f", "pi_f", "subscription_create", "fp_f", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+			if rec := postStripeEvent(t, svc, *now, "evt_f", "invoice.paid", map[string]any{"id": "in_f"}); rec.Code != http.StatusOK {
+				t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+			}
+			if err := svc.CancelUnlimited(ctx, "acct_f"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.arrange != nil {
+				tc.arrange(fake)
+			}
+			first := true
+			fake.onRenewalChange = func() {
+				if first && tc.onWrite != nil {
+					tc.onWrite(t, db, store, *now)
+				}
+				first = false
+			}
+			if err := svc.ResumeUnlimited(ctx, "acct_f"); err == nil {
+				t.Fatal("resume reported success")
+			}
+			fake.mu.Lock()
+			off := fake.subs["sub_f"]["cancel_at_period_end"]
+			fake.mu.Unlock()
+			if off != true {
+				t.Fatalf("Stripe cancel_at_period_end = %v after a failed resume, want true", off)
+			}
+			var ledgerOff bool
+			if err := db.QueryRow(`SELECT cancel_at_period_end FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_f'`).Scan(&ledgerOff); err != nil || !ledgerOff {
+				t.Fatalf("ledger cancel_at_period_end = %v, %v", ledgerOff, err)
+			}
+		})
+	}
+}
+
+// Concurrent clicks end with the ledger matching Stripe.
+func TestUnlimitedRenewalChangesAreSerialized(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_c", "acct_c", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_c", "sub_c", "acct_c", "pi_c", "subscription_create", "fp_c", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_c", "invoice.paid", map[string]any{"id": "in_c"}); rec.Code != http.StatusOK {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	for i := 0; i < 10; i++ {
+		var wg sync.WaitGroup
+		for _, change := range []func(context.Context, string) error{svc.CancelUnlimited, svc.ResumeUnlimited, svc.CancelUnlimited, svc.ResumeUnlimited} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := change(ctx, "acct_c"); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		fake.mu.Lock()
+		want := fake.subs["sub_c"]["cancel_at_period_end"]
+		fake.mu.Unlock()
+		if st, err := store.GetUnlimitedStatus(ctx, "acct_c", *now); err != nil || st.CancelAtPeriodEnd != want {
+			t.Fatalf("round %d: ledger %v, Stripe %v, err %v", i, st.CancelAtPeriodEnd, want, err)
+		}
 	}
 }

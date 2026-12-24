@@ -3,6 +3,7 @@ package prepaid
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -148,6 +149,12 @@ func makeTronTransferFixture(txid, contractHex20, fromHex20, toHex20 string, amo
 
 func openTestBillingStore(t *testing.T) *billing.Store {
 	t.Helper()
+	store, _ := openTestBillingStoreDB(t)
+	return store
+}
+
+func openTestBillingStoreDB(t *testing.T) (*billing.Store, *sql.DB) {
+	t.Helper()
 	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
 	if err != nil {
 		t.Fatalf("requestlog.Open: %v", err)
@@ -157,7 +164,7 @@ func openTestBillingStore(t *testing.T) *billing.Store {
 	if err != nil {
 		t.Fatalf("billing.NewStore: %v", err)
 	}
-	return store
+	return store, rl.DB()
 }
 
 func newTestTronService(t *testing.T, s1, s2 *mockTronRPCState) (*Service, *billing.Store, *httptest.Server, *httptest.Server) {

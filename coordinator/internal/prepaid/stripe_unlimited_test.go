@@ -26,16 +26,19 @@ import (
 // fakeUnlimitedStripe is an in-memory Stripe for Unlimited card flows.
 type fakeUnlimitedStripe struct {
 	onRenewalChange func() // runs after a cancel_at_period_end write
-	mu              sync.Mutex
-	prices          map[string]map[string]any
-	coupons         map[string]map[string]any
-	subs            map[string]map[string]any
-	invoices        map[string]map[string]any
-	forms           map[string][]url.Values
-	deleted         []string
-	refunds         []string
-	refundKey       []string
-	versions        map[string]bool
+	// loseRenewalReply and failDelete apply that many cancel_at_period_end
+	// writes, or refuse that many deletes, and answer 500.
+	loseRenewalReply, failDelete int
+	mu                           sync.Mutex
+	prices                       map[string]map[string]any
+	coupons                      map[string]map[string]any
+	subs                         map[string]map[string]any
+	invoices                     map[string]map[string]any
+	forms                        map[string][]url.Values
+	deleted                      []string
+	refunds                      []string
+	refundKey                    []string
+	versions                     map[string]bool
 	// customers holds each created customer's email; custKeys the
 	// Idempotency-Key of each customer create.
 	customers    map[string]string
@@ -156,6 +159,11 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 		switch r.Method {
 		case http.MethodDelete:
+			if f.failDelete > 0 {
+				f.failDelete--
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			sub["status"] = "canceled"
 			f.deleted = append(f.deleted, parts[2])
 		case http.MethodPost:
@@ -167,6 +175,11 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				}
 				if f.onRenewalChange != nil {
 					f.onRenewalChange()
+				}
+				if f.loseRenewalReply > 0 {
+					f.loseRenewalReply--
+					w.WriteHeader(http.StatusInternalServerError)
+					return
 				}
 			}
 			if q := form.Get("items[0][quantity]"); q != "" {
@@ -330,10 +343,16 @@ func (f *fakeUnlimitedStripe) invoiceCalls() (finalize, pay int) {
 
 func newUnlimitedTestService(t *testing.T) (*Service, *billing.Store, *fakeUnlimitedStripe, *time.Time) {
 	t.Helper()
+	store := openTestBillingStore(t)
+	svc, fake, now := newUnlimitedTestServiceOn(t, store)
+	return svc, store, fake, now
+}
+
+func newUnlimitedTestServiceOn(t *testing.T, store *billing.Store) (*Service, *fakeUnlimitedStripe, *time.Time) {
+	t.Helper()
 	fake := newFakeUnlimitedStripe()
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
-	store := openTestBillingStore(t)
 	cfg := config.DefaultUnlimitedPlanConfig()
 	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true, true
 	store.SetUnlimitedPlanConfig(cfg)
@@ -349,7 +368,7 @@ func newUnlimitedTestService(t *testing.T) (*Service, *billing.Store, *fakeUnlim
 		Logger: zerolog.Nop(),
 	}, store)
 	svc.now = func() time.Time { return now }
-	return svc, store, fake, &now
+	return svc, fake, &now
 }
 
 func postStripeEvent(t *testing.T, svc *Service, now time.Time, id, typ string, obj map[string]any) *httptest.ResponseRecorder {

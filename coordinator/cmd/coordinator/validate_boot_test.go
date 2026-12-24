@@ -81,6 +81,50 @@ func TestValidateBootRefusesFeedThatValidateConfigAccepts(t *testing.T) {
 	}
 }
 
+// --validate-config does not look at the witness; --validate-boot refuses one
+// that a real start could not read, but only when pools are enabled.
+func TestValidateBootChecksManifestWitnessAccess(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	bin := locateCoordinatorBinary(t)
+	liveRoot := t.TempDir()
+	_, _, tier2Pub := writeValidatorRelease(t, filepath.Join(liveRoot, "current"), "release-live", reloadTestHash)
+	witness := filepath.Join(t.TempDir(), "witness.json")
+	if err := os.WriteFile(witness, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		mode     os.FileMode
+		wantCode int
+		wantErr  string
+	}{
+		{"readable", true, 0o600, 0, "manifest witness: ok"},
+		{"unreadable", true, 0, 1, "trusted_pools.manifest_acceptance_witness_path: open"},
+		{"unreadable but pools disabled", false, 0, 0, "manifest witness: not used"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Chmod(witness, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			cfg := validatorConfig(liveRoot, tier2Pub)
+			cfg.Storage.DBPath = filepath.Join(t.TempDir(), "coordinator.db")
+			cfg.TrustedPools.Enabled = tc.enabled
+			cfg.TrustedPools.ManifestAcceptanceWitnessPath = witness
+			configPath := writeReloadConfig(t, cfg)
+			if _, stderr, code := runValidateMode(t, bin, "--validate-config", configPath); code != 0 {
+				t.Fatalf("--validate-config exit=%d stderr=%q, want 0", code, stderr)
+			}
+			stdout, stderr, code := runValidateMode(t, bin, "--validate-boot", configPath)
+			if code != tc.wantCode || !strings.Contains(stderr, tc.wantErr) || strings.Contains(stdout, "boot: ok") != (tc.wantCode == 0) {
+				t.Fatalf("--validate-boot exit=%d stdout=%q stderr=%q, want exit %d and %q", code, stdout, stderr, tc.wantCode, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidateBootAndValidateConfigAreExclusive(t *testing.T) {
 	bin := locateCoordinatorBinary(t)
 	cmd := exec.Command(bin, "--validate-config", "--validate-boot", "--config", "/nonexistent.yaml")

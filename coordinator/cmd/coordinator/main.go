@@ -153,7 +153,7 @@ func runCoordinator() (exitCode int) {
 	configPath := flag.String("config", "coordinator.yaml", "path to coordinator YAML config")
 	configOverlay := flag.String("config-overlay", "", "optional YAML overlay merged after --config (overlay keys override)")
 	validateConfig := flag.Bool("validate-config", false, "load config (with overlay if set), validate, and exit")
-	validateBoot := flag.Bool("validate-boot", false, "run every boot check that precedes opening storage (config, autotune feeds and catalogs, artifact identity sets, gateway policy, Tier-2 binding), print \"boot: ok\", and exit; never opens the database or listens")
+	validateBoot := flag.Bool("validate-boot", false, "run every boot check that precedes opening storage (config, autotune feeds and catalogs, artifact identity sets, gateway policy, Tier-2 binding) and check access to the trusted-pool manifest witness, print \"boot: ok\", and exit; never opens the database or listens")
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	validateAutotuneRelease := flag.String("validate-autotune-release", "", "offline: prove the SIGHUP reload would accept the candidate release in DIR against --config, print one JSON line, and exit")
 	previousTarget := flag.String("previous-target", "", "with --validate-autotune-release: retained-release pointer file (lines releases/<id>, relative to its directory); unset means no retained releases")
@@ -325,6 +325,14 @@ func runCoordinator() (exitCode int) {
 		os.Exit(1)
 	}
 	if *validateBoot {
+		witness, err := validateBootManifestWitness(cfg.TrustedPools)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		// deploy-pearl-coordinator.sh looks for this line to tell whether the
+		// binary made this check itself.
+		fmt.Fprintf(os.Stderr, "manifest witness: %s\n", witness)
 		fmt.Println("boot: ok")
 		return
 	}
@@ -5783,6 +5791,20 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		Str("gateway_policy_key_id", next.KeyID).
 		Str("event", "gateway_policy_sighup_reload").
 		Msg("gateway_policy signed runtime policy reloaded without restart")
+}
+
+// validateBootManifestWitness checks, for --validate-boot only, the access a
+// real start needs to the trusted-pool manifest witness. A real start finds out
+// when it opens the pool store and exits if access is denied; by then a deploy
+// has stopped the live coordinator, and its rollback needs the same file.
+func validateBootManifestWitness(cfg config.TrustedPoolsConfig) (string, error) {
+	if !cfg.Enabled || cfg.ManifestAcceptanceWitnessPath == "" {
+		return "not used", nil
+	}
+	if err := trustpool.CheckManifestAcceptanceWitnessAccess(cfg.ManifestAcceptanceWitnessPath); err != nil {
+		return "", fmt.Errorf("trusted_pools.manifest_acceptance_witness_path: %w", err)
+	}
+	return "ok", nil
 }
 
 // validateBootPostStorageChecks repeats, for --validate-boot, the boot checks

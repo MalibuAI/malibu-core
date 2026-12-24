@@ -15,7 +15,9 @@ live online `sqlite3 .backup`) for non-additive or unknown schemas.
 Before anything is stopped, the new binary runs `--validate-boot` against the
 live config, overlay and autotune feeds (binaries without that flag fall back
 to `--validate-config` with a warning), and the service user must be able to
-read the configured trusted-pool manifest witness and write to its directory.
+read the configured trusted-pool manifest witness and write to its directory
+(skipped when the binary reports trusted pools as off). These checks run under
+the live unit's filesystem restrictions.
 The offline copy is taken under a SQLite write lock and hashed; a rollback
 restores only the databases that changed since their backup, verifying each
 against that hash, and stops waiting as soon as systemd restarts a
@@ -938,9 +940,21 @@ fi
 # autotune feeds before anything is stopped: --validate-config alone does not
 # load the feeds, so a release that rejects a live feed would otherwise only
 # fail after the running coordinator was stopped.
+# It runs under the live unit's own filesystem restrictions, so a path the
+# service could not write to is refused here too.
+sandbox_args=(-p WorkingDirectory=/opt/macprovider)
+for prop in ProtectSystem ProtectHome PrivateTmp ReadWritePaths ReadOnlyPaths InaccessiblePaths; do
+  prop_value="$(systemctl show -p "$prop" --value macprovider-coordinator.service)" || {
+    echo "[deploy-pearl-coordinator] ERROR: could not read $prop of the live coordinator unit; nothing was stopped" >&2
+    exit 1
+  }
+  if [ -n "$prop_value" ]; then
+    sandbox_args+=(-p "$prop=$prop_value")
+  fi
+done
 run_new_coordinator_check() {
   systemd-run --quiet --wait --pipe --collect \
-    -p User=macprovider -p Group=macprovider \
+    -p User=macprovider -p Group=macprovider "${sandbox_args[@]}" \
     -p EnvironmentFile=-/etc/macprovider/coordinator.env \
     -p RuntimeMaxSec=120 \
     /opt/macprovider/coordinator.new "$1" \
@@ -969,12 +983,15 @@ else
   printf '%s\n' "$boot_check_out" | tail -n 1
 fi
 
-# --validate-boot stops before storage opens, but a real start also reads the
-# trusted-pool manifest witness and replaces it through a temp file in the same
-# directory, and exits if either is denied. The old binary needs the same file,
-# so a rollback cannot recover from that: check it as the service user now. A
+# A real start reads the trusted-pool manifest witness and replaces it through a
+# temp file in the same directory, and exits if either is denied. The old binary
+# needs the same file, so a rollback cannot recover from that. --validate-boot
+# checks this itself and reports it on a "manifest witness:" line; for a binary
+# that predates that (an older tag), check it here as the service user. A
 # missing file is left to the coordinator, which has its own rules for it.
-witness_path="$(python3 - <<'PY'
+witness_path=""
+if ! grep -xE 'manifest witness: (ok|not used)' <<<"$boot_check_out"; then
+  witness_path="$(python3 - <<'PY'
 import pathlib
 
 value = ""
@@ -997,9 +1014,11 @@ for path in (
 print(value)
 PY
 )"
+fi
 if [ -n "$witness_path" ]; then
   if ! systemd-run --quiet --wait --pipe --collect \
     -p User=macprovider -p Group=macprovider \
+    "${sandbox_args[@]}" \
     -p RuntimeMaxSec=30 \
     /bin/sh -c '
       dir="$(dirname -- "$1")"

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/rs/zerolog"
 )
 
@@ -112,7 +113,7 @@ func TestTrialCardsListedOnceIncludingEarlierOnes(t *testing.T) {
 	if !radar.items["fp_c"] || radar.posts != 3 {
 		t.Fatalf("a new trial card must be added: %v posts %d", radar.items, radar.posts)
 	}
-	if left, err := store.UnlistedUnlimitedTrialCards(context.Background(), "rsl_other", 10); err != nil || len(left) != 3 {
+	if left, err := store.UnlistedUnlimitedTrialCards(context.Background(), "rsl_other", *now, 10); err != nil || len(left) != 3 {
 		t.Fatalf("a new list needs every card: %v %v", left, err)
 	}
 }
@@ -135,15 +136,49 @@ func TestTrialCardListingFailuresRetryLaterWithoutLoggingCards(t *testing.T) {
 	radar.items["fp_a_longer"] = true
 	*now = now.Add(trialCardRetryWait)
 	runTrialCardPass(svc)
-	if left, err := store.UnlistedUnlimitedTrialCards(context.Background(), testTrialList, 10); err != nil || len(left) != 1 || left[0] != "fp_a" {
+	if left, err := store.UnlistedUnlimitedTrialCards(context.Background(), testTrialList, *now, 10); err != nil || len(left) != 1 || left[0] != "fp_a" {
 		t.Fatalf("left %v %v", left, err)
 	}
+	// It waits on its own, while a new card is added on the next pass.
+	grantTestTrial(t, svc, fake, *now, "c")
+	posts := radar.posts
+	runTrialCardPass(svc)
+	if !radar.items["fp_c"] || radar.posts != posts+1 {
+		t.Fatalf("items %v posts %d", radar.items, radar.posts-posts)
+	}
+	*now = now.Add(trialCardRefusedWait)
+	radar.refuse = ""
+	runTrialCardPass(svc)
+	if !radar.items["fp_a"] {
+		t.Fatal("a refused card must be tried again")
+	}
 	// Stripe unreachable.
+	grantTestTrial(t, svc, fake, *now, "d")
 	svc.stripeClient = newStripeAPIClient("http://127.0.0.1:1", "sk_test_123456")
 	*now = now.Add(trialCardRetryWait)
 	runTrialCardPass(svc)
 	if s := logs.String(); !strings.Contains(s, "retrying later") || strings.Contains(s, "fp_") {
 		t.Fatalf("logs: %s", s)
+	}
+}
+
+func TestRefusedTrialCardsNeverFillTheBatch(t *testing.T) {
+	svc, store, fake, radar, now := newTrialCardService(t)
+	ctx := context.Background()
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled = true, true, true
+	cfg.MaxActiveSubscribers = 2 * trialCardBatchSize
+	store.SetUnlimitedPlanConfig(cfg)
+	for i := range trialCardBatchSize {
+		grantTestTrial(t, svc, fake, *now, fmt.Sprintf("old%d", i))
+		if err := store.MarkUnlimitedTrialCardUnlistable(ctx, fmt.Sprintf("fp_old%d", i), *now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grantTestTrial(t, svc, fake, now.Add(time.Second), "new")
+	runTrialCardPass(svc)
+	if !radar.items["fp_new"] || radar.posts != 1 {
+		t.Fatalf("items %v posts %d", radar.items, radar.posts)
 	}
 }
 
@@ -176,7 +211,7 @@ func TestRefusedTrialCardIsReportedToItsAccount(t *testing.T) {
 		return c
 	}
 	for i, c := range []map[string]any{
-		with("amount", 900), with("amount", 2900), with("currency", "eur"),
+		with("amount", 97), with("amount", 900), with("amount", 2900), with("currency", "eur"),
 		with("outcome", map[string]any{"type": "issuer_declined"}), with("outcome", nil),
 		with("customer", "cus_unknown"), with("customer", nil), with("payment_method_details", nil),
 		blockedCharge("cus_b", "fp_new"), blockedCharge("cus_acct_a", "fp_a"),

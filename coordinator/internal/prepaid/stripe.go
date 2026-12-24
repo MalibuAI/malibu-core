@@ -971,9 +971,9 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	case "charge.failed":
 		recorded, err := s.noteTrialCardRefused(r.Context(), event.ID, event.Data.Object, eventCreatedMs)
 		if err != nil {
+			// Only a Console notice is lost; not worth failing the endpoint
+			// that also carries payments.
 			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Msg("refused trial card not recorded")
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not record refused payment")
-			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": !recorded})
 

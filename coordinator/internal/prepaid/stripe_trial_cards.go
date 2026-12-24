@@ -15,13 +15,15 @@ import (
 // Trial cards (SPEC-005 I.11). Stripe keeps its fee on a refunded payment, so
 // a card that already had the $1 trial is refused before it is charged: every
 // such card is copied to a Radar value list, and a Radar rule set up in Stripe
-// blocks trial-sized payments with a card on it. The refund in
+// blocks first subscription payments of under $2 with a card on it. The refund in
 // handleUnlimitedInvoicePaid still covers a card the rule lets through.
 
 const (
 	trialCardBatchSize = 50
 	trialCardPassCap   = 60 * time.Second
 	trialCardRetryWait = 10 * time.Minute
+	// trialCardRefusedWait is how long a card Stripe refused to list waits.
+	trialCardRefusedWait = 24 * time.Hour
 )
 
 // AddRadarListItem puts value on a Radar value list. A value already on it
@@ -34,7 +36,8 @@ func (c *stripeAPIClient) AddRadarListItem(ctx context.Context, listID, value st
 	if err == nil || !radarItemRefused(err) {
 		return err
 	}
-	// The refusal may mean the item exists; the list itself tells.
+	// The refusal may mean the item exists; the list itself tells. The filter
+	// is a loose match, but fingerprints are random and of one length.
 	q := url.Values{}
 	q.Set("value_list", listID)
 	q.Set("value", value)
@@ -64,7 +67,7 @@ func (c *stripeAPIClient) AddRadarListItem(ctx context.Context, listID, value st
 // the key, the list or the request rate.
 func radarItemRefused(err error) bool {
 	var apiErr *stripeAPIError
-	return errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusBadRequest || apiErr.HTTPStatus == http.StatusConflict)
+	return errors.As(err, &apiErr) && apiErr.Code != "resource_missing" && (apiErr.HTTPStatus == http.StatusBadRequest || apiErr.HTTPStatus == http.StatusConflict)
 }
 
 // startTrialCardListing runs listTrialCards beside the tick, one pass at a
@@ -87,9 +90,9 @@ func (s *Service) startTrialCardListing(ctx context.Context) {
 
 // listTrialCards copies trial cards that are not on the Radar list yet to it,
 // which also loads the cards from before the list was configured. It reports
-// false when a card was left out.
+// false when the pass failed; a card Stripe refuses waits on its own.
 func (s *Service) listTrialCards(ctx context.Context, us UnlimitedCardStore, listID string) bool {
-	cards, err := us.UnlistedUnlimitedTrialCards(ctx, listID, trialCardBatchSize)
+	cards, err := us.UnlistedUnlimitedTrialCards(ctx, listID, s.now().Add(-trialCardRefusedWait), trialCardBatchSize)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("unlisted trial cards not read")
@@ -102,12 +105,17 @@ func (s *Service) listTrialCards(ctx context.Context, us UnlimitedCardStore, lis
 	var lastErr error
 	for _, fp := range cards {
 		if err := s.stripeClient.AddRadarListItem(callCtx, listID, fp); err != nil {
-			lastErr = err
-			if radarItemRefused(err) {
-				refused++
-				continue
+			if !radarItemRefused(err) {
+				lastErr = err
+				break
 			}
-			break
+			s.cfg.Logger.Warn().Err(err).Msg("stripe refused to list a trial card; retrying in a day")
+			if err := us.MarkUnlimitedTrialCardUnlistable(ctx, fp, s.now()); err != nil {
+				lastErr = err
+				break
+			}
+			refused++
+			continue
 		}
 		if err := us.MarkUnlimitedTrialCardListed(ctx, listID, fp); err != nil {
 			lastErr = err
@@ -122,7 +130,7 @@ func (s *Service) listTrialCards(ctx context.Context, us UnlimitedCardStore, lis
 		s.cfg.Logger.Info().Int("added", added).Msg("trial cards added to the stripe radar list")
 	}
 	if lastErr != nil {
-		s.cfg.Logger.Warn().Err(lastErr).Int("refused", refused).Int("waiting", len(cards)-added).Msg("trial cards not added to the stripe radar list; retrying later")
+		s.cfg.Logger.Warn().Err(lastErr).Int("refused", refused).Int("waiting", len(cards)-added-refused).Msg("trial cards not added to the stripe radar list; retrying later")
 	}
 	return lastErr == nil
 }

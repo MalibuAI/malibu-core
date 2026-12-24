@@ -263,24 +263,23 @@ func TestUsageTimeseriesBeyondRecentLimitAndZeroTokenBursts(t *testing.T) {
 		t.Fatalf("today timeseries missing bucket %s: %+v", wantHour, today.Timeseries)
 	}
 
-	// 7d: clamped to 3-day demandTelemetryRetention (4 dense daily buckets: -3..0).
-	// recent_requests only has the 20 newest 0-token failures, while timeseries
-	// retains the earlier 2d-ago bucket with 1600 tokens and per-model breakdown.
+	// 7d: clamped to the 24h demandTelemetryRetention (2 dense daily buckets:
+	// -1 and 0). The 2d-ago bucket is outside retention; recent_requests only
+	// has the 20 newest 0-token failures, while timeseries counts all 25.
 	week := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=7d", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
-	if len(week.Timeseries) != 4 {
-		t.Fatalf("7d timeseries len=%d, want 4 dense daily buckets (clamped to 3d retention): %+v", len(week.Timeseries), week.Timeseries)
+	if len(week.Timeseries) != 2 {
+		t.Fatalf("7d timeseries len=%d, want 2 dense daily buckets (clamped to 24h retention): %+v", len(week.Timeseries), week.Timeseries)
 	}
-	// day -2 is index 1 (days: -3, -2, -1, 0)
-	if week.Timeseries[1].TotalTokens != 1600 || len(week.Timeseries[1].Models) != 1 || week.Timeseries[1].Models[0].Model != "zai-org/glm-5.3-flash" || week.Timeseries[1].Models[0].TotalTokens != 1600 {
-		t.Fatalf("7d earlier bucket lost tokens/models: %+v", week.Timeseries[1])
+	if week.Timeseries[0].TotalTokens != 0 {
+		t.Fatalf("7d bucket outside retention leaked tokens: %+v", week.Timeseries[0])
 	}
-	if week.Timeseries[3].Requests != 25 || week.Timeseries[3].FailedRequests != 25 || week.Timeseries[3].Models[0].FailedRequests != 25 || week.Timeseries[3].Models[0].CachedPromptTokens != 0 {
-		t.Fatalf("7d burst bucket=%+v, want 25 failed requests", week.Timeseries[3])
+	if week.Timeseries[1].Requests != 25 || week.Timeseries[1].FailedRequests != 25 || week.Timeseries[1].Models[0].FailedRequests != 25 || week.Timeseries[1].Models[0].CachedPromptTokens != 0 {
+		t.Fatalf("7d burst bucket=%+v, want 25 failed requests", week.Timeseries[1])
 	}
 
-	// 30d: clamped to 3-day demandTelemetryRetention (4 dense daily buckets: -3..0).
+	// 30d: clamped to the 24h demandTelemetryRetention (2 dense daily buckets).
 	month := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=30d", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
-	if len(month.Timeseries) != 4 {
-		t.Fatalf("30d timeseries len=%d, want 4 (clamped to 3d retention)", len(month.Timeseries))
+	if len(month.Timeseries) != 2 {
+		t.Fatalf("30d timeseries len=%d, want 2 (clamped to 24h retention)", len(month.Timeseries))
 	}
 }

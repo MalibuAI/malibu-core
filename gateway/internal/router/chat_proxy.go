@@ -239,6 +239,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	deadlines.armPhaseFromStart(deadlinePhaseAdmission, p.CoordinatorAdmissionTimeout())
 	upCtx := deadlines.Context()
 	sw := &statusWriter{ResponseWriter: w, statusCode: 0}
+	// Registered first, so it runs after the dedupe publish defers below.
+	defer sw.releaseDedupeCaptureBudget()
 	w = sw
 	demand := newDemandTelemetryState(start, requestID(r))
 	if gatedRequest(r.Context()) {
@@ -429,11 +431,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, readLimit+1))
+	// The body is held until the request ends: charge it to the
+	// process-wide request-body budget (body_budget.go) for that long.
+	bodyHold := s.requestBodyBudget.newHold(bodyBudgetKey(accountID, authn.Demo))
+	defer bodyHold.release()
+	body, err := io.ReadAll(io.LimitReader(bodyHold.reader(r.Body), readLimit+1))
 	if err != nil {
+		if bodyHold.refused {
+			writeGatewayBusy(w)
+			return
+		}
 		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_request_body", "Could not read request body")
 		return
 	}
+	bodyHold.shrinkTo(int64(len(body)))
 	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > p.Limits.RequestBodyBytes && (isGzipPlaintext || !relayBlindDisabledProbeBodyRelayShaped(body))) {
 		if int64(len(body)) > readLimit {
 			drainOversizeRequestBody(w, r.Body, int64(len(body)))
@@ -478,7 +489,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
 			return
 		}
-		decoded, gErr := decodeGzipRequestBody(originalBody, p.Limits.RequestBodyBytes)
+		// Each decoded chunk is charged to the request-body budget before
+		// it is kept, so decoding never holds more than the budget admits.
+		decoded, gErr := decodeGzipRequestBodyCharged(originalBody, p.Limits.RequestBodyBytes, bodyHold.acquire)
+		if errors.Is(gErr, errRequestBodyBudget) {
+			writeGatewayBusy(w)
+			return
+		}
 		if errors.Is(gErr, errRequestBodyTooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 			return
@@ -487,6 +504,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid gzip request body")
 			return
 		}
+		// The decoded body is what the request holds from here on (the
+		// compressed bytes are dropped just below).
+		bodyHold.shrinkTo(int64(len(decoded)))
 		// Release the compressed wire buffer immediately; isGzipPlaintext
 		// excludes wallet-session and EHBP paths that need originalBody.
 		originalBody = nil
@@ -5267,7 +5287,9 @@ type statusWriter struct {
 	captureArmed bool
 	captureCap   int
 	capture      []byte
-	overflowed   bool
+	// captureHeld is what capture holds of dedupeCaptureBudget.
+	captureHeld int64
+	overflowed  bool
 	// poisoned marks a response that reached the buyer as a 200 but is not
 	// a complete answer — a mid-stream SSE error frame. Replaying a
 	// truncated stream would hand a retry a worse answer than a fresh
@@ -5388,6 +5410,7 @@ func (sw *statusWriter) Write(b []byte) (int, error) {
 			// partial response; it must never be replayed.
 			sw.poisoned = true
 			sw.capture = nil
+			sw.releaseDedupeCaptureBudget()
 		default:
 			sw.captureDedupeBytes(captured)
 		}
@@ -5406,14 +5429,25 @@ func (sw *statusWriter) captureDedupeBytes(b []byte) {
 	if len(b) == 0 {
 		return
 	}
-	if len(sw.capture)+len(b) > sw.captureCap {
-		// Oversize responses are not cached at all (rather than
-		// truncated): a partial replay would be a wrong answer.
+	// Oversize responses are not cached at all (rather than truncated): a
+	// partial replay would be a wrong answer. A capture that does not fit
+	// the process-wide in-flight budget stops the same way (body_budget.go).
+	if len(sw.capture)+len(b) > sw.captureCap || !dedupeCaptureBudget.tryAcquire("", sw.captureHeld, int64(len(b))) {
 		sw.overflowed = true
 		sw.capture = nil
+		sw.releaseDedupeCaptureBudget()
 		return
 	}
+	sw.captureHeld += int64(len(b))
 	sw.capture = append(sw.capture, b...)
+}
+
+// releaseDedupeCaptureBudget returns the capture's share of the in-flight
+// budget. The bytes stay valid for a publish that already took them (the
+// dedupe cache accounts for what it keeps).
+func (sw *statusWriter) releaseDedupeCaptureBudget() {
+	dedupeCaptureBudget.release("", sw.captureHeld)
+	sw.captureHeld = 0
 }
 
 // Flush satisfies http.Flusher so SSE streaming through this wrapper still

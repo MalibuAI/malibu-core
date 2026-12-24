@@ -445,7 +445,9 @@ GATEWAY_ENV = {
 # payout routes. An empty value leaves it unset (the gateway then sends the
 # service token there), so a deploy may carry the name before the secret.
 GATEWAY_OPTIONAL_ENV = {"COORDINATOR_PAYOUT_TOKEN"}
-CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
+# GOMEMLIMIT is a soft limit for Caddy's Go runtime (no mem_limit is set):
+# GC works harder near it instead of letting the heap grow unbounded.
+CADDY_ENV = {"GOMEMLIMIT": "256MiB", "XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
 # db-import (deploy/tee/DB-IMPORT.md) reads only storage.driver and
 # storage.db_path from the gateway config, so it carries no gateway secret:
 # only the three optional import values (`${NAME:-}`: a normal deploy leaves
@@ -460,7 +462,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "f6966b9396c6756b6091f72af9d221f08e1a6357587bb3bb1d4f2cc93669563f"
+PROD_CANONICAL_SHA256 = "71224ca3bb0576a8f038a77096a6a75b6b1838feded5f07ecc7ede949bf935f6"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1621,6 +1623,7 @@ services:
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "256MiB"
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
     depends_on:
@@ -1908,7 +1911,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "2f6604429823dd8bce9ff895e8c000ab8835731eff9955f827dd8421da8f8bf2"
+STANDBY_CANONICAL_SHA256 = "401ea14e71fbd7e1a95fe9478154091c23e610aa3e0106f7d699273cb2ca2b83"
 
 
 def prod_is_attested(services: Any) -> bool:

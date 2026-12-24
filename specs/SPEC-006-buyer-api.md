@@ -1,7 +1,15 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.187 (2026-12-24, privacy stream keepalives)
+**Version:** 0.9.188 (2026-12-24, gateway memory budgets and visibility)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.188 (2026-12-24):** Gateway memory budgets and visibility. No change for a request that fits.
+
+- **Request-body budget:** new `limits.inflight_request_body_bytes` (default `201326592`, 192 MiB; at least `limits.request_body_bytes`, at most 16 GiB) bounds the request-body bytes that in-flight `/v1/chat/completions` requests hold together, including `/v1/responses` and `/v1/messages`, which pass the request to it. Those bodies stay in memory until the request ends; the per-request limit bounds one request, not their sum (256 routed slots at the 32 MiB body limit could hold 8 GiB). Bytes are charged as they arrive, never from a declared `Content-Length`, so a client that declares a large body and sends nothing holds nothing. A gzip body is charged at its decoded size, chunk by chunk as it is decoded, so decoding stops at the budget; while it is decoded the compressed bytes, still in memory, count too, and are returned once decoding ends. Once the gateway holds more than half the budget, a request gets no more while its account's other requests hold bytes and the account holds a quarter of the budget (all demo identities together count as one account), so one tenant cannot fill the budget; below half, no per-account share applies. Both limits count only what other requests hold: a request alone on the gateway always fits, and a single request is never stopped by its account's share, so a body within the per-request limit is never refused for good. A request whose next bytes do not fit is refused with `503` and the new retryable code `gateway_busy` (`type: server_error`, `Retry-After: 1`, `Connection: close`; Anthropic shape `overloaded_error`) and gives back what it held. Requests whose body is already read are never affected. The share of a chat body shrinks to its length once read and is returned when the request ends. `/v1/images/generations` and `/v1/images/edits` uploads, held for the whole job, have their own budget of a third of the setting (64 MiB by default) with the same rules, so long image jobs never take chat's room. Not counted: copies a request makes while it is translated or parsed, `/v1/messages/count_tokens`, and audio and video uploads. The routed slot queue's 256 MiB cap on queued bodies (v0.9.138) is now always within this budget, because queued bodies have already been read and charged; its per-account and per-waiter caps still apply.
+- **Dedupe capture budget:** the id-less dedupe capture (up to 1 MiB of each winning response kept so an identical retry can be replayed) is bounded to 32 MiB across in-flight requests. A capture that does not fit stops exactly as an oversize response already does: the buyer gets the answer unchanged, and only the replay copy is skipped. A capture's share is returned when its request ends; what the dedupe cache then keeps stays under the cache's own 32 MiB bound.
+- **Metrics** (`/metrics`, internal readers only): `gateway_request_body_budget_bytes`, `gateway_request_body_inflight_bytes`, `gateway_request_body_budget_refused_total`, `gateway_image_body_budget_bytes`, `gateway_image_body_inflight_bytes`, `gateway_image_body_budget_refused_total`, `gateway_dedupe_capture_inflight_bytes`, `gateway_dedupe_capture_budget_overflows_total`, and Go process memory: `go_memstats_alloc_bytes`, `go_memstats_heap_inuse_bytes`, `go_memstats_heap_idle_bytes`, `go_memstats_heap_released_bytes`, `go_memstats_heap_objects`, `go_memstats_sys_bytes`, `go_memstats_stack_inuse_bytes`, `go_memstats_next_gc_bytes`, `go_goroutines`, `go_gc_cycles_total`, `go_gc_pause_seconds_total`, `go_gc_last_pause_seconds`, `go_memlimit_bytes` (when `GOMEMLIMIT` is set) and `process_resident_memory_bytes` (Linux). The `go_memstats_*`, `go_goroutines` and `process_resident_memory_bytes` names are the Prometheus Go client's; the GC and memory-limit series are the gateway's own. The runtime snapshot is reused for one second.
+- **Demand retention:** raw `demand_events` default retention drops from 72 to 24 hours (`storage.demand_retention_hours`, still `[1, 336]`). `/v1/usage` and `/admin/demand-latency` clamp to the retained window, so `7d` and `30d` now return at most two daily buckets unless an operator raises the key. Pruning is unchanged: 2,000-row batches with a pause between them, a time budget per pass, and a passive WAL checkpoint when the budget runs out, so the first passes after the change remove the older rows over several passes instead of in one long write.
+- **TEE compose:** the public `caddy` service sets `GOMEMLIMIT: "256MiB"` in production, standby and staging (a soft limit; no `mem_limit` is set). `caddy-ops` (64 MiB), `gateway` (1024 MiB) and `tee-router` (900 MiB) are unchanged. This changes the compose hash of each app.
 
 **Change log v0.9.187 (2026-12-24):** Amend SPEC-006-R026: the keepalive of a SPEC-049 privacy-class stream is a bare empty line on all three endpoints, never a `: keepalive` comment or an `event: ping` frame, and blank upstream lines reach that buyer as bare empty lines (SPEC-049 v0.11.1 §4.8). Strict privacy buyer clients refused the comment, so a privacy stream slower than one keepalive interval failed. Every other stream is unchanged. The gateway also never arms the Unlimited early SSE keepalive hold for a privacy-class or relay-blind request; the routed lane already refuses those.
 
@@ -3325,7 +3333,7 @@ The response MAY include a key prefix for identification.
 
 Implemented fields (v0.9.83). `window` echoes the resolved window and
 `window_start` its RFC 3339 start: the UTC day for `today`, else 7 or 30 days
-back, clamped to the oldest demand row the gateway keeps (14 days).
+back, clamped to the oldest demand row the gateway keeps (`storage.demand_retention_hours`, default 24 hours).
 `billing_class` is `donation` for public accounts (SPEC-005 D1) and
 `wholesale_postpaid` for wholesale accounts (D1a) and `prepaid` for accounts
 issued by SPEC-052-R005. `quota` carries
@@ -3338,12 +3346,12 @@ issued by SPEC-052-R005. `quota` carries
 (`model`, `requests`, `failed_requests` counting `failure` and `timeout` rows,
 `prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `total_tokens`),
 from the caller's own demand rows. `recent_requests` lists the caller's newest
-20 demand rows of the last 14 days, newest first, each with `created_at`,
+20 demand rows within the raw demand retention (`storage.demand_retention_hours`, default 24 hours), newest first, each with `created_at`,
 `model`, `stream`, `prompt_tokens`, `cached_prompt_tokens`,
 `completion_tokens`, `result` (`success`, `failure`, `cancellation`,
 `timeout`), `failure_reason` and `total_latency_ms`. `timeseries` returns dense
 full-window aggregated buckets (hourly UTC for `today`, daily UTC for `7d` and
-`30d`, clamped to the 14-day retention window), each with `bucket_start`,
+`30d`, clamped to that retention window), each with `bucket_start`,
 `requests`, `failed_requests`, `prompt_tokens`, `cached_prompt_tokens`,
 `completion_tokens`, `total_tokens`, and per-bucket `models` breakdown. `failure_reason` is the
 coarse §R028 demand vocabulary, empty on success; each value groups related

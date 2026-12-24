@@ -778,6 +778,7 @@ services:
       - "443:8443"
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "256MiB"
       XDG_DATA_HOME: /var/lib/malibu-caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config
     volumes:

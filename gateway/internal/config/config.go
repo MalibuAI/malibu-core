@@ -503,7 +503,8 @@ type StorageConfig struct {
 	Driver string `yaml:"driver"`
 	DBPath string `yaml:"db_path"`
 	// DemandRetentionHours bounds how long raw demand_events rows are kept
-	// (default 72h / 3 days; allowed range 1..336 hours).
+	// (default 24h since SPEC-006 v0.9.188, was 72h; allowed range 1..336
+	// hours). It bounds raw demand_events growth on the gateway volume.
 	DemandRetentionHours int `yaml:"demand_retention_hours"`
 	// Retention runs the background pruner of usage_events and
 	// concurrency_reservations (decision log Entry 77A, SPEC-006 §14.3).
@@ -742,6 +743,13 @@ type LimitsConfig struct {
 	MaxFeedbackBodyBytes         int64 `yaml:"max_feedback_body_bytes"`
 	FeedbackRequestsPerIPPerHour int   `yaml:"feedback_requests_per_ip_per_hour"`
 	RequestBodyBytes             int64 `yaml:"request_body_bytes"`
+	// InflightRequestBodyBytes bounds the chat request-body bytes all
+	// in-flight requests hold together (bodies stay in memory until the
+	// request ends); image uploads get a separate third of it. Bytes are
+	// charged as they arrive; above half of it, one account holds at most a
+	// quarter. A request whose bytes do not fit is refused with a retryable
+	// 503 gateway_busy. Read at start. Default 192 MiB (SPEC-006 v0.9.188).
+	InflightRequestBodyBytes int64 `yaml:"inflight_request_body_bytes"`
 	// ModelMaxOutputTokens overrides max_tokens_per_request for one model
 	// (SPEC-006 §5.4). Keys match model ids the way coordinator routing
 	// does (ModelKeysEquivalent), so one entry covers a model's aliases.
@@ -1098,7 +1106,7 @@ func Default() Config {
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
-		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 72, BackgroundWALCheckpoint: true, Retention: StorageRetentionConfig{
+		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 24, BackgroundWALCheckpoint: true, Retention: StorageRetentionConfig{
 			ConcurrencyReservations: "off",
 			UsageEvents:             "off",
 			IntervalMinutes:         60,
@@ -1210,6 +1218,7 @@ func Default() Config {
 			MaxFeedbackBodyBytes:         16 * 1024,
 			FeedbackRequestsPerIPPerHour: 10,
 			RequestBodyBytes:             32 << 20,
+			InflightRequestBodyBytes:     192 << 20,
 		},
 		Capacity: CapacityConfig{
 			MonthlyBudgetUSD: 500, ReadyProviderDegradedThreshold: 1, ProjectedCostTier1Percent: 80, TierCooldownSeconds: 3600,
@@ -1850,6 +1859,9 @@ func (c Config) Validate() error {
 	}
 	if c.Limits.MaxTokensPerRequest <= 0 || c.Limits.DemoMaxTokensPerRequest <= 0 || c.Limits.RequestBodyBytes <= 0 {
 		return fmt.Errorf("limits must be positive")
+	}
+	if c.Limits.InflightRequestBodyBytes < c.Limits.RequestBodyBytes || c.Limits.InflightRequestBodyBytes > 16<<30 {
+		return fmt.Errorf("limits.inflight_request_body_bytes must be between limits.request_body_bytes and 16 GiB")
 	}
 	modelOutputKeys := make(map[string]string, len(c.Limits.ModelMaxOutputTokens))
 	for key, limit := range c.Limits.ModelMaxOutputTokens {

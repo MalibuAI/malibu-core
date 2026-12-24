@@ -115,6 +115,8 @@ type routerBackendManager struct {
 	discoveredBySource     map[string][]config.RouterBackendModelConfig
 	discoveredPresence     map[string]discoveredFieldPresence
 	discoveredPresenceSrc  map[string]map[string]discoveredFieldPresence
+	lastHiddenDuplicates   string // last logged discovery ids hidden as catalog duplicates (reloadMu)
+	lastHiddenCount        int    // len of that set, for status (reloadMu)
 	lastReloadErr          string
 	client                 *http.Client
 	nonStreamClient        *http.Client

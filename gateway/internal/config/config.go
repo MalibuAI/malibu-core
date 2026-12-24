@@ -272,6 +272,30 @@ type RouterBackendDiscoveryConfig struct {
 	DefaultMaxOutputTokens int64                                `yaml:"default_max_output_tokens,omitempty" json:"default_max_output_tokens,omitempty"`
 	DefaultContextWindow   int                                  `yaml:"default_context_window,omitempty" json:"default_context_window,omitempty"`
 	Sources                []RouterBackendDiscoverySourceConfig `yaml:"sources,omitempty" json:"sources,omitempty"`
+	// HideCatalogDuplicates (default true) keeps a discovered relay model off
+	// /v1/models and out of routing (a request for it gets 404) when it is an
+	// alias spelling of a static or snapshot model: the same name as that
+	// model's id or an alias after dropping any org prefix and ignoring case
+	// and punctuation (z-ai/glm-5.3 for glm-5.3, qwen-3-8-27b for
+	// qwen3.8-27b), or the upstream_id of one of its plaintext legs on a
+	// discovery source. Ids with characters outside [A-Za-z0-9._:/-] are never
+	// hidden. keep_catalog_duplicates (same exact / "prefix*" patterns as
+	// allowlist, but it never restricts discovery) keeps matching ids listed.
+	// Hidden ids are logged when the set changes. Relay-only models
+	// with no configured twin are unaffected; bound those with allowlist /
+	// blocklist. Set false to restore the previous merge. Older gateway
+	// versions refuse this key: remove it before a rollback.
+	HideCatalogDuplicates *bool `yaml:"hide_catalog_duplicates,omitempty" json:"hide_catalog_duplicates,omitempty"`
+	// KeepCatalogDuplicates lists discovered ids (exact or "prefix*") that
+	// stay listed even when hide_catalog_duplicates would hide them. Older
+	// gateway versions refuse this key: remove it before a rollback.
+	KeepCatalogDuplicates []string `yaml:"keep_catalog_duplicates,omitempty" json:"keep_catalog_duplicates,omitempty"`
+}
+
+// ShouldHideCatalogDuplicates reports whether discovery drops relay models
+// that duplicate a static/snapshot model under an alias spelling.
+func (d RouterBackendDiscoveryConfig) ShouldHideCatalogDuplicates() bool {
+	return d.HideCatalogDuplicates == nil || *d.HideCatalogDuplicates
 }
 
 // ShouldEnrichStaticModels reports whether discovery refreshes static route

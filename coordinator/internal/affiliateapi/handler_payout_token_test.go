@@ -3,6 +3,7 @@ package affiliateapi
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -90,6 +91,7 @@ func TestHandler_PayoutAccountNonCanonicalPathsRefuseGeneralToken(t *testing.T) 
 			req := httptest.NewRequest(http.MethodGet, "http://coordinator.test/", nil)
 			req.Method = method
 			req.URL.Path = p
+			req.URL.RawPath = ""
 			req.RequestURI = p
 			req.Header.Set("Authorization", "Bearer "+svcTok)
 			req.Header.Set(AccountIDHeader, "acct_tok_1")
@@ -97,6 +99,30 @@ func TestHandler_PayoutAccountNonCanonicalPathsRefuseGeneralToken(t *testing.T) 
 			mux.ServeHTTP(rec, req)
 			if rec.Code == http.StatusOK {
 				t.Fatalf("%s %s opened with the general token: %s", method, p, rec.Body.String())
+			}
+		}
+		// Encoded forms: the decoded path (which the handler reads) differs
+		// from the escaped path (which ServeMux routes on).
+		for _, raw := range []string{
+			"/internal/payout-account%2Fsummary",
+			"/internal/affiliate/%2e%2e/payout-account/summary",
+			"/internal/affiliate%2F..%2Fpayout-account%2Fsummary",
+			"/internal/%73ayout-account/summary",
+		} {
+			u, err := url.ParseRequestURI(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://coordinator.test/", nil)
+			req.Method = method
+			req.URL.Path, req.URL.RawPath = u.Path, u.RawPath
+			req.RequestURI = raw
+			req.Header.Set("Authorization", "Bearer "+svcTok)
+			req.Header.Set(AccountIDHeader, "acct_tok_1")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code == http.StatusOK {
+				t.Fatalf("%s %s opened with the general token: %s", method, raw, rec.Body.String())
 			}
 		}
 	}

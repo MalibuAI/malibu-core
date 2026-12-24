@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -145,12 +146,36 @@ func TestSellerLedgerNonCanonicalPathsRefuseGeneralToken(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "http://coordinator.test/", bytes.NewReader([]byte(`{"seller_account_id":"s1"}`)))
 			req.Method = method
 			req.URL.Path = p
+			req.URL.RawPath = ""
 			req.RequestURI = p
 			req.Header.Set("Authorization", "Bearer "+svcTok)
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
 			if rec.Code == http.StatusOK {
 				t.Fatalf("%s %s opened with the general token: %s", method, p, rec.Body.String())
+			}
+		}
+		// Encoded forms: the decoded path (which the handler reads) differs
+		// from the escaped path (which ServeMux routes on).
+		for _, raw := range []string{
+			"/internal/seller-ledger%2Fsummary",
+			"/internal/routed-billing/%2e%2e/seller-ledger/summary",
+			"/internal/routed-billing%2F..%2Fseller-ledger%2Fsummary",
+			"/internal/%73eller-ledger/summary",
+		} {
+			u, err := url.ParseRequestURI(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://coordinator.test/", nil)
+			req.Method = method
+			req.URL.Path, req.URL.RawPath = u.Path, u.RawPath
+			req.RequestURI = raw
+			req.Header.Set("Authorization", "Bearer "+svcTok)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code == http.StatusOK {
+				t.Fatalf("%s %s opened with the general token: %s", method, raw, rec.Body.String())
 			}
 		}
 	}

@@ -276,6 +276,16 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
+		// Like a cursor Stripe cannot place: refuse one naming an invoice
+		// outside the filtered list, so voidOpenUnlimitedInvoices is held
+		// to anchoring on invoices it left open.
+		if a := q.Get("starting_after"); a != "" {
+			if inv, ok := f.invoices[a]; !ok || (q.Get("status") != "" && inv["status"] != q.Get("status")) {
+				w.WriteHeader(http.StatusBadRequest)
+				write(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "resource_missing"}})
+				return
+			}
+		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		if limit <= 0 {
 			limit = 10
@@ -1529,6 +1539,9 @@ func TestUnlimitedCancelVoidsOpenInvoicesAcrossPages(t *testing.T) {
 		}
 		id := fmt.Sprintf("in_open_sub_pg_%03d", i)
 		inv["id"] = id
+		if i%7 == 3 {
+			inv["amount_paid"] = 100 // partly paid: left open, so the cursor anchors on it
+		}
 		f.fake.invoices[id] = inv
 	}
 	f.fake.mu.Unlock()
@@ -1538,7 +1551,13 @@ func TestUnlimitedCancelVoidsOpenInvoicesAcrossPages(t *testing.T) {
 	f.fake.mu.Lock()
 	voided := len(f.fake.voided)
 	f.fake.mu.Unlock()
-	if want := 2*stripeOpenInvoicePageLimit + 6; voided != want {
+	partly := 0
+	for i := 0; i < 2*stripeOpenInvoicePageLimit+5; i++ {
+		if i%7 == 3 {
+			partly++
+		}
+	}
+	if want := 2*stripeOpenInvoicePageLimit + 6 - partly; voided != want {
 		t.Fatalf("voided %d invoices, want %d", voided, want)
 	}
 	if lists := f.calls("GET /v1/invoices"); lists < 3 {

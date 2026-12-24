@@ -589,6 +589,11 @@ const unlimitedVoidMaxPages = 10
 // unlimitedVoidMaxPages pages hold, is logged at Error and skipped, so
 // neither a Console cancel nor a webhook retries forever on it. Stripe may
 // keep retrying a skipped invoice, so an operator must void it by hand.
+//
+// The listing pages with starting_after only on an invoice this pass leaves
+// open, which stays in the status=open list. A voided invoice leaves that
+// list, so after a page is voided the same anchor reads on from where the
+// voided ones were; the cursor never names an invoice the pass changed.
 func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) error {
 	after := ""
 	for page := 0; page < unlimitedVoidMaxPages; page++ {
@@ -597,17 +602,25 @@ func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) e
 			return fmt.Errorf("%w: list open invoices: %v", ErrStripeUpstream, err)
 		}
 		for _, inv := range invs {
-			after = inv.ID
-			if inv.Status != "open" || inv.Subscription != subID {
+			if inv.Status != "open" {
+				continue
+			}
+			if inv.Subscription != subID {
+				after = inv.ID
 				continue
 			}
 			if inv.Paid || inv.AmountPaid != 0 {
 				s.cfg.Logger.Error().Str("subscription_id", subID).Str("invoice_id", inv.ID).Int64("amount_paid", inv.AmountPaid).Msg("unlimited cancel: open invoice of an ended subscription is partly paid; left open for an operator")
+				after = inv.ID
 				continue
 			}
 			if _, err := s.stripeClient.VoidInvoice(ctx, inv.ID); err != nil {
-				// Paid or voided meanwhile: nothing is left to stop.
-				if cur, rerr := s.stripeClient.RetrieveInvoice(ctx, inv.ID); rerr == nil && cur.Status != "open" {
+				cur, rerr := s.stripeClient.RetrieveInvoice(ctx, inv.ID)
+				if rerr != nil {
+					return fmt.Errorf("%w: void invoice: %v; re-read: %v", ErrStripeUpstream, err, rerr)
+				}
+				if cur.Status != "open" {
+					// Paid or voided meanwhile: nothing is left to stop.
 					continue
 				}
 				var apiErr *stripeAPIError
@@ -615,6 +628,7 @@ func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) e
 					(apiErr.HTTPStatus == http.StatusUnauthorized || apiErr.HTTPStatus == http.StatusForbidden)
 				if isDefinitiveStripeRejection(err) && !authFailed {
 					s.cfg.Logger.Error().Err(err).Str("subscription_id", subID).Str("invoice_id", inv.ID).Msg("unlimited cancel: stripe refused to void an open invoice of an ended subscription; may still be retried; an operator must void it")
+					after = inv.ID
 					continue
 				}
 				return fmt.Errorf("%w: void invoice: %v", ErrStripeUpstream, err)

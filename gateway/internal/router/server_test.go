@@ -7869,7 +7869,7 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
-	// SPEC-006 v0.9.187 request-body budget (body_budget.go).
+	// SPEC-006 v0.9.188 request-body budget (body_budget.go).
 	"gateway_busy",
 	// SPEC-006-R040 device authorization.
 	"device_auth_failed", "device_auth_busy",

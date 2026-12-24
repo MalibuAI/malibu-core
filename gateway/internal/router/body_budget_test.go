@@ -387,3 +387,52 @@ func TestDecodeGzipRequestBodyChargedStopsAtBudget(t *testing.T) {
 		t.Fatalf("uncharged decode: %d bytes, err %v", len(got), err)
 	}
 }
+
+// The chat gzip path in order: the compressed body is read through the hold,
+// decoding charges each decoded chunk on top of it (the compressed bytes are
+// still in memory), and the hold then shrinks to the decoded size. The peak
+// is exactly compressed + decoded, the hold never drifts or goes negative,
+// and releasing it returns the budget to zero.
+func TestBudgetHold_GzipPeakIsCompressedPlusDecoded(t *testing.T) {
+	b := newKeyedByteBudget(64 << 20)
+	h := b.newHold("acct")
+	payload := bytes.Repeat([]byte("abcdefgh"), 64<<10) // 512 KiB
+	compressed := gzipBytes(t, payload)
+	body, err := io.ReadAll(h.reader(io.NopCloser(bytes.NewReader(compressed))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.held != int64(len(compressed)) || b.used.Load() != h.held {
+		t.Fatalf("after read held=%d used=%d want %d", h.held, b.used.Load(), len(compressed))
+	}
+	var peak int64
+	charge := func(n int64) bool {
+		ok := h.acquire(n)
+		if h.held < 0 || b.used.Load() != h.held {
+			t.Fatalf("drift: held=%d used=%d", h.held, b.used.Load())
+		}
+		if h.held > peak {
+			peak = h.held
+		}
+		return ok
+	}
+	decoded, err := decodeGzipRequestBodyCharged(body, 1<<20, charge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(decoded, payload) {
+		t.Fatal("decoded mismatch")
+	}
+	if want := int64(len(compressed) + len(decoded)); peak != want {
+		t.Fatalf("peak=%d want compressed+decoded=%d", peak, want)
+	}
+	h.shrinkTo(int64(len(decoded)))
+	if h.held != int64(len(decoded)) || b.used.Load() != h.held {
+		t.Fatalf("after shrink held=%d used=%d want %d", h.held, b.used.Load(), len(decoded))
+	}
+	h.release()
+	h.release()
+	if h.held != 0 || b.used.Load() != 0 {
+		t.Fatalf("after release held=%d used=%d", h.held, b.used.Load())
+	}
+}

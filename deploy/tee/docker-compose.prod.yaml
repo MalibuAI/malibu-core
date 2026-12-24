@@ -1021,7 +1021,7 @@ services:
   tee-router:
     # attested-core-commit: 5ad8081f6b625f82bb2717376bf3507e96e7bf19
     # attested-overlay-commit: 82ab163dbd98bdef4191d0f10f73bb57c87b2bd6
-    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:007f4715be3078f08e83135a44f2c198e66e7db6f6b28a2eaf585dd31acefe17
+    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:4c0df48d9d45a4e42da407ed99bc1674744ae4a162f26c3bdd1f142f46dfb933
     mem_limit: 1000m
     depends_on:
       netns:

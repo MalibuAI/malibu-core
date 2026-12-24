@@ -71,8 +71,9 @@ func newOmittedCapHarness(t *testing.T, defaultOmitted int64) *omittedCapHarness
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body struct {
-			Model string          `json:"model"`
-			MC    json.RawMessage `json:"max_completion_tokens"`
+			Model  string          `json:"model"`
+			MC     json.RawMessage `json:"max_completion_tokens"`
+			Stream bool            `json:"stream"`
 		}
 		_ = json.Unmarshal(raw, &body)
 		var mc int64 = -1
@@ -82,6 +83,13 @@ func newOmittedCapHarness(t *testing.T, defaultOmitted int64) *omittedCapHarness
 		oh.mu.Lock()
 		oh.upstreamMC = append(oh.upstreamMC, mc)
 		oh.mu.Unlock()
+		if body.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"up-s\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":null}]}\n\n", body.Model, strings.Repeat("x", 64))
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"up-s\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n", body.Model)
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"up-s\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":%q,\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":%d,\"total_tokens\":%d}}\n\ndata: [DONE]\n\n", body.Model, mc, 10+mc)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": "up", "object": "chat.completion", "created": 1700000000, "model": body.Model,
 			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": strings.Repeat("x", 64)}, "finish_reason": "length"}},
@@ -193,7 +201,9 @@ func TestRoutedOmittedMaxTokensCapsUpstreamAndHoldTogether(t *testing.T) {
 		{"chat omitted", "/v1/chat/completions", `{"model":"acme/big-out",` + msg + `}`, 16384},
 		{"chat null max_tokens", "/v1/chat/completions", `{"model":"acme/big-out","max_tokens":null,` + msg + `}`, 16384},
 		{"chat null max_completion_tokens", "/v1/chat/completions", `{"model":"acme/big-out","max_completion_tokens":null,` + msg + `}`, 16384},
-		{"chat stream omitted", "/v1/chat/completions", `{"model":"acme/big-out","stream":false,` + msg + `}`, 16384},
+		{"chat stream:false omitted", "/v1/chat/completions", `{"model":"acme/big-out","stream":false,` + msg + `}`, 16384},
+		{"chat streaming omitted", "/v1/chat/completions", `{"model":"acme/big-out","stream":true,` + msg + `}`, 16384},
+		{"chat streaming explicit", "/v1/chat/completions", `{"model":"acme/big-out","stream":true,"max_tokens":40000,` + msg + `}`, 40000},
 		{"chat explicit max_tokens above default", "/v1/chat/completions", `{"model":"acme/big-out","max_tokens":50000,` + msg + `}`, 50000},
 		{"chat explicit max_completion_tokens at ceiling", "/v1/chat/completions", `{"model":"acme/big-out","max_completion_tokens":65536,` + msg + `}`, 65536},
 		{"chat explicit below default", "/v1/chat/completions", `{"model":"acme/big-out","max_tokens":100,` + msg + `}`, 100},
@@ -252,8 +262,10 @@ func TestRoutedOmittedMaxTokensHonoursConfiguredDefault(t *testing.T) {
 	full.expectCap(t, "/v1/chat/completions", `{"model":"acme/big-out","messages":[{"role":"user","content":"hi"}]}`, 65536)
 }
 
-// EHBP: without X-Malibu-Max-Tokens the hold bound and the cap sent to
-// tee-router are both the omitted default; with the header they follow it.
+// EHBP: the hold bound always equals the cap sent to tee-router. Without
+// X-Malibu-Max-Tokens both stay at the lane's ceiling (the omitted default
+// does not apply, since the sealed body may name its own limit); with the
+// header they follow it.
 func TestEHBPRoutedOmittedMaxTokensHeaderCapsHoldAndTEE(t *testing.T) {
 	teeIdentity, err := ehbp.NewIdentity()
 	if err != nil {
@@ -359,8 +371,12 @@ func TestEHBPRoutedOmittedMaxTokensHeaderCapsHoldAndTEE(t *testing.T) {
 		want         string
 	}{
 		// The EHBP lane's ceiling here is the model's 65536 lowered to
-		// limits.max_tokens_per_request (32768 by default), as before.
-		{"header omitted", "", "16384"},
+		// limits.max_tokens_per_request (32768 by default), as before. Without
+		// the header the lane keeps that ceiling, not the omitted default:
+		// the sealed body may carry an explicit max_tokens the gateway
+		// cannot see, which tee-router would clamp to the header.
+		{"header omitted keeps ceiling", "", "32768"},
+		{"header below default", "1000", "1000"},
 		{"header above default", "20000", "20000"},
 		{"header at request limit", "32768", "32768"},
 		{"header above request limit clamps", "100000", "32768"},

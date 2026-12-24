@@ -4,7 +4,7 @@ display_name = "Qwen3.8 27B"
 owned_by = "qwen"
 created = 1786722910
 aliases = ["qwen3.8-27b"]
-context_window = 1024000
+context_window = 262144
 max_output_tokens = 235929
 trust_tier = "tee"
 uncensored = false
@@ -25,6 +25,6 @@ max_prompt_tokens = 80
 reason = "Native Qwen 3.8 chat template framing adds ~50 tokens (verified clean with no hidden system prompt)."
 
 [verification]
-verified_at = "2026-12-23T10:49:49Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51305931751"
-claims_sha256 = "d0e97406f3109a5cbbc60ca5307fb2677cef502b9a2d1407cd5078d50b711674"
+verified_at = "2026-12-24T23:19:07Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
+claims_sha256 = "a1fcfd52079abbf6eea98d5434f23d733c3771edd9d32f355c8f8b35c71820aa"

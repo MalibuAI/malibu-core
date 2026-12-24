@@ -230,7 +230,7 @@
       "vision": true
     },
     {
-      "context_window": 1000000,
+      "context_window": 1048576,
       "created_at": 1797250980,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -254,7 +254,7 @@
       "aliases": [
         "deepseek-v4.1-flash-abliterated"
       ],
-      "context_window": 1000000,
+      "context_window": 1048576,
       "created_at": 1797299297,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -440,7 +440,7 @@
       "vision": true
     },
     {
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1784215858,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -863,7 +863,7 @@
       "aliases": [
         "qwen3.8-27b"
       ],
-      "context_window": 1024000,
+      "context_window": 262144,
       "created_at": 1786722910,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -1061,7 +1061,7 @@
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "z-ai/glm-5.3-flash",
-      "max_output_tokens": 65536,
+      "max_output_tokens": 131072,
       "owned_by": "z-ai",
       "reasoning": true,
       "reasoning_field": "reasoning_content",

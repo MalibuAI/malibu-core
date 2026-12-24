@@ -462,7 +462,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1000000,
+      "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -496,7 +496,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": true,
-      "context_window": 1000000,
+      "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -850,7 +850,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -867,9 +867,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1526,7 +1524,7 @@
       "status": "active",
       "trust_tier": "tee",
       "uncensored": false,
-      "context_window": 1024000,
+      "context_window": 262144,
       "max_output_tokens": 235929,
       "capabilities": {
         "vision": true,
@@ -1546,9 +1544,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-23T10:49:49Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51305931751"
+        "status": "unverified"
       }
     },
     {
@@ -1857,7 +1853,7 @@
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 1048576,
-      "max_output_tokens": 65536,
+      "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
         "tools": true,
@@ -1873,9 +1869,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {

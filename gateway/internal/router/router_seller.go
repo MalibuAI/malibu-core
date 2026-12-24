@@ -463,6 +463,9 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 	if err == nil && p.modelCfg.EffectiveInlineRemoteImageURLs() {
 		body, err = applyCachedRoutedRemoteImages(body, p.remoteImageCache)
 	}
+	if err == nil && !p.modelCfg.AllowRemoteImageURLs {
+		err = assertNoRawRemoteImageURLs(body)
+	}
 	if err != nil {
 		return nil, sellerAttemptFailed
 	}

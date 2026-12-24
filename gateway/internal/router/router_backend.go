@@ -4258,6 +4258,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		upstreamBody = inlinedBody
 		remoteImageCache = cache
 	}
+	if !modelCfg.AllowRemoteImageURLs {
+		if rawErr := assertNoRawRemoteImageURLs(upstreamBody); rawErr != nil {
+			closeHold(0, 0, 0, false, "remote_image_fetch_failed")
+			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
+			writeRoutedError(http.StatusBadRequest, "invalid_request_error", "unsupported_media", rawErr.Error())
+			return true
+		}
+	}
 
 	rlLimit, rlRemaining := 0, 0
 	if !probedPastAcctCap && accountConc > 0 && subject.AccountID != "" {
@@ -4786,6 +4794,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey))
 			if buildErr == nil && modelCfg.EffectiveInlineRemoteImageURLs() {
 				rebuilt, buildErr = applyCachedRoutedRemoteImages(rebuilt, remoteImageCache)
+			}
+			if buildErr == nil && !modelCfg.AllowRemoteImageURLs {
+				buildErr = assertNoRawRemoteImageURLs(rebuilt)
 			}
 			if buildErr != nil {
 				lastCloseReason = "request_build_failed"

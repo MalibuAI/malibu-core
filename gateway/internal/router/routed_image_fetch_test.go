@@ -264,6 +264,10 @@ func TestRoutedImageFetch_SSRFRedirectAndCanceledContext(t *testing.T) {
 			"https://169.254.169.254/a.png",
 			"https://example.com:8443/a.png",
 			"https://user:pass@example.com/a.png",
+			"https://localhost/a.png",
+			"https://foo.internal/a.png",
+			"https://foo.local/a.png",
+			"https://metadata.google.internal/a.png",
 		} {
 			_, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(bad))
 			if !errors.Is(err, errRoutedUnsupportedMedia) {
@@ -372,10 +376,19 @@ func TestRoutedImageFetch_ConfigValidationAndDiscovery(t *testing.T) {
 	if !staticText.Vision || !staticText.EffectiveInlineRemoteImageURLs() {
 		t.Fatalf("expected discovered vision to enable inline_remote_image_urls, got %+v", staticText)
 	}
-	// Flipping vision back to false on refresh clears inline_remote_image_urls.
+	// Flipping vision back to false on refresh clears auto-enabled inline_remote_image_urls.
 	applyDiscoveredEnrichment(&staticText, discText, discoveredFieldPresence{Vision: true}, nil, true)
 	if staticText.Vision || staticText.InlineRemoteImageURLs != nil {
 		t.Fatalf("expected vision=false refresh to clear InlineRemoteImageURLs, got %+v", staticText)
+	}
+	// Explicit static inline_remote_image_urls: false survives vision false -> true flips.
+	applyDiscoveredEnrichment(&staticOptOut, discText, discoveredFieldPresence{Vision: true}, nil, true)
+	if staticOptOut.InlineRemoteImageURLs == nil || *staticOptOut.InlineRemoteImageURLs {
+		t.Fatalf("expected explicit static false to survive vision=false refresh, got %+v", staticOptOut.InlineRemoteImageURLs)
+	}
+	applyDiscoveredEnrichment(&staticOptOut, discVis, discoveredFieldPresence{Vision: true}, nil, true)
+	if staticOptOut.EffectiveInlineRemoteImageURLs() {
+		t.Fatalf("expected explicit static false to remain disabled after vision flips back to true, got %+v", staticOptOut.InlineRemoteImageURLs)
 	}
 }
 
@@ -643,6 +656,17 @@ func TestRoutedImageFetch_DeadlineExceededAndBase64Len(t *testing.T) {
 		if _, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(bad)); !errors.Is(err, errRoutedUnsupportedMedia) {
 			t.Fatalf("expected errRoutedUnsupportedMedia for %s, got %v", bad, err)
 		}
+	}
+
+	// assertNoRawRemoteImageURLs passes on plain text / data URIs and rejects remote URLs.
+	if err := assertNoRawRemoteImageURLs([]byte(`{"messages":[{"role":"user","content":"hi"}]}`)); err != nil {
+		t.Fatalf("plain text body should pass assertNoRawRemoteImageURLs: %v", err)
+	}
+	if err := assertNoRawRemoteImageURLs(makeImageReqBody("data:image/png;base64," + pngB64)); err != nil {
+		t.Fatalf("data URI body should pass assertNoRawRemoteImageURLs: %v", err)
+	}
+	if err := assertNoRawRemoteImageURLs(makeImageReqBody("https://example.com/a.png")); !errors.Is(err, errRoutedUnsupportedMedia) {
+		t.Fatalf("remote URL body should fail assertNoRawRemoteImageURLs, got %v", err)
 	}
 
 	// Total fetch timeout (while parent ctx is still alive) maps to clean error.

@@ -26,6 +26,7 @@ const (
 	routedImageFetchPerAccountConcurrency = 2
 	routedImageFetchSemWaitTimeout        = 2 * time.Second
 	routedImageMaxRespHeaderBytes         = 64 << 10
+	routedMaxInlinedUpstreamBodyBytes     = 48 << 20
 )
 
 var (
@@ -505,10 +506,25 @@ func inlineRoutedRemoteImages(ctx context.Context, accountID string, rawBody []b
 	if err != nil {
 		return nil, nil, err
 	}
+	if int64(len(out)) > routedMaxInlinedUpstreamBodyBytes {
+		return nil, nil, &routedClientRequestError{code: "invalid_request", message: "inlined request body exceeds maximum size"}
+	}
 	if len(urlCache) == 0 {
 		return out, nil, nil
 	}
 	return out, urlCache, nil
+}
+
+// assertNoRawRemoteImageURLs fails closed if any non-data image_url remains
+// in rawBody before dispatch on models where AllowRemoteImageURLs is false.
+func assertNoRawRemoteImageURLs(rawBody []byte) error {
+	if !bytes.Contains(rawBody, []byte(`"image_url"`)) {
+		return nil
+	}
+	_, err := transformRoutedRemoteImages(rawBody, func(_ string, _ int64) (string, int64, error) {
+		return "", 0, errRoutedUnsupportedMedia
+	})
+	return err
 }
 
 // applyCachedRoutedRemoteImages applies a previously populated read-only cache

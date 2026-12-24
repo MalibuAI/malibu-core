@@ -430,7 +430,9 @@ func applyDiscoveredEnrichment(
 		wasVision := dst.Vision
 		dst.Vision = disc.Vision
 		if !disc.Vision {
-			dst.InlineRemoteImageURLs = nil
+			if dst.InlineRemoteImageURLs == nil || *dst.InlineRemoteImageURLs {
+				dst.InlineRemoteImageURLs = nil
+			}
 		} else if !wasVision && dst.InlineRemoteImageURLs == nil && !dst.AllowRemoteImageURLs && disc.InlineRemoteImageURLs != nil {
 			v := *disc.InlineRemoteImageURLs
 			dst.InlineRemoteImageURLs = &v

@@ -1531,6 +1531,9 @@ func (s *Server) tryHedgedStreamPair(
 			if err == nil && modelCfg.EffectiveInlineRemoteImageURLs() {
 				rebuilt, err = applyCachedRoutedRemoteImages(rebuilt, remoteImageCache)
 			}
+			if err == nil && !modelCfg.AllowRemoteImageURLs {
+				err = assertNoRawRemoteImageURLs(rebuilt)
+			}
 			if err != nil {
 				out.reqErr = err
 				return out

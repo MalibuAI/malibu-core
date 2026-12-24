@@ -4020,6 +4020,7 @@ func prependAnthropicCacheSalt(msgs []map[string]any, cacheSalt string) []map[st
 // token estimate matching Anthropic's {"input_tokens": N} schema across
 // system, messages, tools, and thinking blocks (#155).
 func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	setNoStoreHeaders(w.Header())
 	w.Header().Add("Vary", "Authorization")
 	w.Header().Add("Vary", "X-Api-Key")
@@ -4071,7 +4072,11 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	// count_tokens answers locally and has no admission phase, but its
+	// upload gets the same ceiling as the same body sent to /v1/messages,
+	// counted from this handler's start.
+	bodyNotAfter := start.Add(s.policy().CoordinatorAdmissionTimeout() - inferenceBodyAdmissionReserve)
+	body, err := s.readInferenceRequestBody(w, r, r.Body, limit, bodyNotAfter)
 	if err != nil {
 		writeAnthropicRequestBodyReadError(w, err)
 		return

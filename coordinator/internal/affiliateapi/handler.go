@@ -48,7 +48,11 @@ type ProviderHardwareInfo struct {
 
 // Deps injects coordinator dependencies into the affiliate & payout-account handlers.
 type Deps struct {
-	GatewayServiceToken      string
+	GatewayServiceToken string
+	// PayoutAccountCredentials are the gateway credentials
+	// /internal/payout-account/* accepts (config.GatewayPayoutRouteTokens).
+	// Unset means GatewayServiceToken, as before.
+	PayoutAccountCredentials auth.GatewayRouteCredentials
 	VerifyingContract        string
 	Store                    *billing.Store
 	OwnedProviderIDs         func(ctx context.Context, githubUserID int64) ([]string, error)
@@ -99,8 +103,21 @@ func ClassifyChipHardware(chip string) string {
 	return "other"
 }
 
+// gatewayAuthorized checks the gateway bearer: the payout-account routes take
+// their own credential set, the affiliate routes the general service token.
+func (h *Handler) gatewayAuthorized(r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, PayoutAccountPrefix) {
+		creds := h.deps.PayoutAccountCredentials
+		if creds.IsZero() {
+			creds = auth.GatewayRouteCredentials{Tokens: []string{h.deps.GatewayServiceToken}}
+		}
+		return creds.Authorized(r.Header)
+	}
+	return h.deps.GatewayServiceToken != "" && auth.GatewayInternalBearerMatches(r.Header, h.deps.GatewayServiceToken) != auth.BearerKindNone
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.deps.GatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, h.deps.GatewayServiceToken) == auth.BearerKindNone {
+	if !h.gatewayAuthorized(r) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 		return
 	}

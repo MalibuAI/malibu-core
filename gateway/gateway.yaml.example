@@ -21,6 +21,13 @@ coordinator:
   # calls. It must match coordinator auth.gateway_service_token and differ
   # from operator credentials. Mint with: openssl rand -hex 32.
   service_token: env:COORDINATOR_SERVICE_TOKEN
+  # Optional separate credential for the coordinator seller-ledger
+  # (/internal/seller-ledger/*) and account payout (/internal/payout-account/*)
+  # routes. It must match coordinator auth.gateway_payout_token, hold at least
+  # 32 bytes and differ from every other credential. Unset (or env:NAME with
+  # NAME set to an empty value) sends service_token on those routes.
+  # Rollout order: docs/runbooks/coordinator-internal-listener.md.
+  # payout_token: env:COORDINATOR_PAYOUT_TOKEN
   poolz_poll_interval_s: 10
   # SPEC-022 R-12.8: hold (never settle from headers) any coordinator 200
   # that carries no signed settlement finality. Enable only after the negotiating

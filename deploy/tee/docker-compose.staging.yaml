@@ -51,6 +51,9 @@ x-malibu-templates:
       operator_url: "@@COORDINATOR_OPERATOR_URL@@"
       operator_key: env:COORDINATOR_OPERATOR_KEY
       service_token: env:COORDINATOR_SERVICE_TOKEN
+      # Separate credential for the coordinator seller-ledger and account
+      # payout routes; empty sends service_token there.
+      payout_token: env:COORDINATOR_PAYOUT_TOKEN
       # mTLS client certificate for every coordinator request (base64 of
       # the PEM, so it fits in one env value).
       client_cert_pem: env:COORDINATOR_CLIENT_CERT_PEM
@@ -311,6 +314,7 @@ services:
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      COORDINATOR_PAYOUT_TOKEN: ${COORDINATOR_PAYOUT_TOKEN:-}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
       COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
       MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}

@@ -114,5 +114,34 @@ class CheckEnvFileTest(unittest.TestCase):
             self.assertTrue(any(bad in e and "forbidden" in e for e in errs2), errs2)
 
 
+
+    def test_optional_payout_token(self):
+        compose = ("COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}\n"
+                   "COORDINATOR_PAYOUT_TOKEN: ${COORDINATOR_PAYOUT_TOKEN:-}\n")
+        svc = "s" * 32
+        good = "0123456789abcdef" * 4
+
+        def errs_for(extra):
+            return mod.check(compose, f"COORDINATOR_SERVICE_TOKEN={svc}\n{extra}")[1]
+
+        self.assertEqual(errs_for("COORDINATOR_PAYOUT_TOKEN=\n"), [])
+        self.assertEqual(errs_for(f"COORDINATOR_PAYOUT_TOKEN={good}\n"), [])
+        self.assertEqual(errs_for(f"COORDINATOR_PAYOUT_TOKEN={'p' * 32}\n"),
+                         ["COORDINATOR_PAYOUT_TOKEN: too repetitive (generate it with openssl rand -hex 32)"])
+        # Differs from every other value in the file, not only gateway credentials.
+        self.assertEqual(errs_for(f"MALIBU_ROUTER_API_KEY={good}\nCOORDINATOR_PAYOUT_TOKEN={good}\n"),
+                         ["COORDINATOR_PAYOUT_TOKEN: must differ from MALIBU_ROUTER_API_KEY"])
+        self.assertEqual(errs_for(""), ["COORDINATOR_PAYOUT_TOKEN: missing (keep the name in the env file; an empty value is allowed)"])
+        self.assertEqual(errs_for("COORDINATOR_PAYOUT_TOKEN=short\n"), ["COORDINATOR_PAYOUT_TOKEN: shorter than 32 bytes"])
+        errs = errs_for(f"COORDINATOR_PAYOUT_TOKEN={svc}\n")
+        self.assertEqual(errs, ["COORDINATOR_PAYOUT_TOKEN: too repetitive (generate it with openssl rand -hex 32)",
+                                "COORDINATOR_PAYOUT_TOKEN: must differ from COORDINATOR_SERVICE_TOKEN"])
+        self.assertFalse(any(svc in e for e in errs))
+        # Not checked when the compose file has no such reference.
+        self.assertEqual(mod.check("A: ${A:?required}\n", "A=1\n")[1], [])
+        for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml",
+                     "deploy/tee/docker-compose.staging.yaml"):
+            self.assertIn("${COORDINATOR_PAYOUT_TOKEN:-}", (ROOT / path).read_text(), path)
+
 if __name__ == "__main__":
     unittest.main()

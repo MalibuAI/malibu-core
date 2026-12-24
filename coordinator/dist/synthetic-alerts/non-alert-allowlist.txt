@@ -16,6 +16,7 @@
 #   db-table     - SQLite table name
 #   db-column    - SQLite column name
 #   reason-value - a `reason`/error-class/HTTP body string, not an event name
+#   (metric label values use reason-value)
 #   info-event   - a structured-log event emitted WITHOUT a PAGE/WARN severity
 #                  field (INFO/debug/operational); not part of the §9 item 6
 #                  alert filter. If one of these is ever promoted to a PAGE/WARN
@@ -65,3 +66,5 @@ provider_payout_address_challenge_rejected	info-event
 provider_payout_address_nonces	db-table
 provider_payout_addresses	db-table
 payout_runner audit-actor
+payout_account	reason-value
+payout_token	reason-value

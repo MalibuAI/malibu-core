@@ -14,7 +14,7 @@ import (
 
 // withAffiliateAndPayoutAccount mounts /internal/affiliate/* (#2710) and
 // /internal/payout-account/* (#2709) on the buyer internal server surface.
-func withAffiliateAndPayoutAccount(base http.Handler, cfg *config.Config, coordinatorDB *sql.DB, billingStore *billing.Store, registry *pool.Registry, logger zerolog.Logger) http.Handler {
+func withAffiliateAndPayoutAccount(base http.Handler, cfg *config.Config, coordinatorDB *sql.DB, billingStore *billing.Store, registry *pool.Registry, gwMetrics gatewayInternalMetrics, logger zerolog.Logger) http.Handler {
 	if billingStore == nil {
 		return base
 	}
@@ -38,6 +38,7 @@ func withAffiliateAndPayoutAccount(base http.Handler, cfg *config.Config, coordi
 
 	handler := affiliateapi.NewHandler(affiliateapi.Deps{
 		GatewayServiceToken:      cfg.Auth.GatewayServiceToken,
+		PayoutAccountCredentials: gatewayPayoutRouteCredentials(cfg, gwMetrics, "payout_account"),
 		VerifyingContract:        cfg.Payout.Security.HotWalletAddress,
 		Store:                    billingStore,
 		OwnedProviderIDs:         stakeallowance.OwnedProviderLookup(coordinatorDB),

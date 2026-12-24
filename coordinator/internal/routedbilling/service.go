@@ -46,11 +46,15 @@ type videoInputRateCardReader interface {
 }
 
 type Config struct {
-	GatewayServiceToken    string
-	RewardsConfig          func() config.RewardsConfig
-	SellerTransferVerifier billing.BaseTransferVerifier
-	SellerTreasuryAddress  string
-	SellerPayoutLimits     billing.SellerPayoutLimits
+	GatewayServiceToken string
+	// SellerLedgerCredentials are the gateway credentials the seller-ledger
+	// routes accept (config.GatewayPayoutRouteTokens). Unset means
+	// GatewayServiceToken, as before.
+	SellerLedgerCredentials auth.GatewayRouteCredentials
+	RewardsConfig           func() config.RewardsConfig
+	SellerTransferVerifier  billing.BaseTransferVerifier
+	SellerTreasuryAddress   string
+	SellerPayoutLimits      billing.SellerPayoutLimits
 	// LateAdmit is routed_billing.late_admit (SPEC-005 §2.1d item 6).
 	LateAdmit config.RoutedLateAdmitConfig
 	Logger    zerolog.Logger
@@ -404,8 +408,26 @@ type closeResponse struct {
 	SettleReason              string `json:"settle_reason"`
 }
 
+// sellerLedgerCredentials returns the credentials the seller-ledger routes
+// accept.
+func (s *Service) sellerLedgerCredentials() auth.GatewayRouteCredentials {
+	if s.cfg.SellerLedgerCredentials.IsZero() {
+		return auth.GatewayRouteCredentials{Tokens: []string{s.cfg.GatewayServiceToken}}
+	}
+	return s.cfg.SellerLedgerCredentials
+}
+
+// gatewayAuthorized checks the gateway bearer: the seller-ledger routes take
+// their own credential set, every other route the general service token.
+func (s *Service) gatewayAuthorized(r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, SellerLedgerPrefix) {
+		return s.sellerLedgerCredentials().Authorized(r.Header)
+	}
+	return s.cfg.GatewayServiceToken != "" && auth.GatewayInternalBearerMatches(r.Header, s.cfg.GatewayServiceToken) != auth.BearerKindNone
+}
+
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.GatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, s.cfg.GatewayServiceToken) == auth.BearerKindNone {
+	if !s.gatewayAuthorized(r) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 		return
 	}

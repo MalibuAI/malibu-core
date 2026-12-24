@@ -7,7 +7,7 @@
 
 - **Knob:** new `router_backend.default_omitted_max_output_tokens` (default `16384`, `0` = default, at most `262144`; set it to `262144` to keep the full ceiling). An older gateway refuses to start with the new key; remove it before rolling back. Unset needs no config change.
 - **Plaintext routed lane:** when Chat Completions omits both `max_tokens` and `max_completion_tokens` (absent or `null`), or Responses omits `max_output_tokens`, on a model with a configured `max_output_tokens`, the request's output cap is `min(default_omitted_max_output_tokens, ceiling)`, where the ceiling is the value the gateway resolved before (the one `/v1/models` advertises). That one value is the upstream output cap (`max_completion_tokens` in the rebuilt body) and the admit's `max_output_tokens_bound`, so the hold is never below what the upstream may generate. `/v1/messages` requires `max_tokens` and is unchanged. A model without a configured `max_output_tokens` (including one limited only by `limits.model_max_output_tokens` or the discovery default) keeps the ceiling.
-- **Why a routed-only knob:** §5.4's omitted default (`limits.max_tokens_per_request`) sizes a free-tier quota reservation on the coordinator path; on the routed lane the same value is a prepaid credit hold priced at the routed model's rate, so routed models get their own, lower default. §5.4 now says so.
+- **Why a routed-only knob:** §5.4's omitted default (`limits.max_tokens_per_request`) sizes a quota reservation on the coordinator path; on the routed lane the same value is a prepaid credit hold priced at the routed model's rate, so routed models get their own, lower default. §5.4 now says so.
 - **EHBP routed lane: unchanged.** Without `X-Malibu-Max-Tokens` the lane keeps its previous cap (the ceiling, lowered to `limits.max_tokens_per_request` as before). The gateway cannot read the sealed body, so it cannot tell an omitted limit from an explicit body `max_tokens`, which tee-router would clamp to the header value; applying the default there would silently cut explicit limits. The hold bound and the cap sent to tee-router remain one value.
 - **Unchanged:** `/v1/models` `max_output_tokens` (top level and `capabilities`); an explicit client limit up to the ceiling is honoured as before, above it is clamped as before; the balance-clamp retry, offline admit, Unlimited fair-use reservation and routed close all size from `max_output_tokens_bound`, so an omitted plaintext request on a high-ceiling model now reserves less and no longer trips the offline per-hold cap on the ceiling alone.
 
@@ -7202,7 +7202,8 @@ later phases.
      to `max_completion_tokens` clamped to model limit, or, when the client
      names no output limit on the plaintext lane, `min(router_backend.default_omitted_max_output_tokens,
      model limit)` for a model with a configured `max_output_tokens` (v0.9.191),
-     always equal to the admit's `max_output_tokens_bound`; setting `store: false`,
+     sent as the admit's `max_output_tokens_bound` and, after a balance clamp,
+     lowered to the hold's `max_output_tokens`, never above it; setting `store: false`,
      omitting `user`, emitting `stream_options: {"include_usage": true}` when
      streaming, and setting `prompt_cache_key` to a rotating per-credential HMAC
      domain tag). Only `Authorization`, `Content-Type`, and `Accept` headers are

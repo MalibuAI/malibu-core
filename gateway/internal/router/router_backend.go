@@ -1056,10 +1056,9 @@ func (s *Server) effectiveRouterMaxOutputTokensWithPolicy(m config.RouterBackend
 // request that names no output limit, given the request's resolved ceiling
 // (effectiveRouterMaxOutputTokensWithPolicy, the /v1/models value). The EHBP
 // lane does not use it: it cannot see a limit inside the sealed body. For a
-// model with a
-// configured max_output_tokens it is min(router_backend
-// .default_omitted_max_output_tokens, ceiling); a model without one keeps
-// the ceiling. The caller MUST use the returned value both as the upstream
+// model with a configured max_output_tokens it is
+// min(router_backend.default_omitted_max_output_tokens, ceiling); a model
+// without one keeps the ceiling. The caller MUST use the returned value both as the upstream
 // cap and as the billing hold's MaxOutputTokensBound, so the hold never sits
 // below what the upstream may generate.
 func (s *Server) routedOmittedMaxOutputTokens(m config.RouterBackendModelConfig, ceiling int64) int64 {

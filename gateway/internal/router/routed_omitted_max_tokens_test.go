@@ -50,6 +50,10 @@ type omittedCapHarness struct {
 	h   http.Handler
 	key string
 
+	// admitClampTo, when > 0, makes the admit answer with a lower
+	// MaxOutputTokens, as a balance clamp does.
+	admitClampTo atomic.Int64
+
 	mu         sync.Mutex
 	admits     []routedBillingAdmitRequest
 	upstreamMC []int64
@@ -111,10 +115,14 @@ func newOmittedCapHarness(t *testing.T, defaultOmitted int64) *omittedCapHarness
 			oh.mu.Lock()
 			oh.admits = append(oh.admits, req)
 			oh.mu.Unlock()
+			maxOut := req.MaxOutputTokensBound
+			if c := oh.admitClampTo.Load(); c > 0 && c < maxOut {
+				maxOut = c
+			}
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: fmt.Sprintf("hold-%d", seq.Add(1)), AccountID: req.AccountID, RequestID: req.RequestID,
 				Model: req.Model, NormalizedModel: req.Model, Funding: "prepaid", Day: req.Day,
-				MaxOutputTokens: req.MaxOutputTokensBound, BoundCredits: req.MaxPromptTokensBound + req.MaxOutputTokensBound,
+				MaxOutputTokens: maxOut, BoundCredits: req.MaxPromptTokensBound + maxOut,
 				PromptRatePerMtok: 1_000_000, CompletionRateMtok: 1_000_000, GlobalMultiplierPPM: 1_000_000,
 			})
 		case routedBillingClosePath:
@@ -434,5 +442,33 @@ func TestRoutedOfflineAdmitOmittedDefaultAvoidsOverHoldCap(t *testing.T) {
 	resp, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("acct-off", "omitted", "k", 1_000, omitted), outage, "")
 	if !ok || resp.BoundCredits != 1_000+16384 || resp.MaxOutputTokens != 16384 {
 		t.Fatalf("omitted-default offline admit: %+v ok=%v %v", resp, ok, s.offlineAdmit.outcomes)
+	}
+}
+
+// An omitted request whose admit comes back with a lower MaxOutputTokens (a
+// balance clamp) sends that lower value upstream, and the close stays within
+// the hold.
+func TestRoutedOmittedMaxTokensFollowsAdmitClamp(t *testing.T) {
+	oh := newOmittedCapHarness(t, 0)
+	oh.admitClampTo.Store(3000)
+	rec := oh.post(t, "/v1/chat/completions", `{"model":"acme/big-out","messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	oh.mu.Lock()
+	defer oh.mu.Unlock()
+	if len(oh.admits) != 1 || len(oh.closes) != 1 || len(oh.upstreamMC) == 0 {
+		t.Fatalf("admits=%d closes=%d upstream=%d", len(oh.admits), len(oh.closes), len(oh.upstreamMC))
+	}
+	if oh.admits[0].MaxOutputTokensBound != 16384 {
+		t.Fatalf("requested bound=%d want 16384", oh.admits[0].MaxOutputTokensBound)
+	}
+	for i, mc := range oh.upstreamMC {
+		if mc != 3000 {
+			t.Fatalf("upstream attempt %d cap=%d, want the clamped 3000", i, mc)
+		}
+	}
+	if c := oh.closes[0].CompletionTokens; c != 3000 {
+		t.Fatalf("close completion_tokens=%d want 3000", c)
 	}
 }

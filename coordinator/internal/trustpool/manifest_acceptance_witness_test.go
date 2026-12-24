@@ -105,3 +105,92 @@ func TestBootstrapManifestAcceptanceWitness_RefusesRelativePath(t *testing.T) {
 		t.Fatalf("relative witness written: %v", err)
 	}
 }
+
+func TestCheckManifestAcceptanceWitnessAccess(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, dir string) string
+		wantErr string
+	}{
+		{"readable", func(t *testing.T, dir string) string { return writeWitnessFile(t, dir, 0o600) }, ""},
+		{"missing file", func(_ *testing.T, dir string) string { return filepath.Join(dir, "witness.json") }, ""},
+		{"missing directory", func(_ *testing.T, dir string) string { return filepath.Join(dir, "a", "b", "witness.json") }, ""},
+		{"unreadable", func(t *testing.T, dir string) string { return writeWitnessFile(t, dir, 0) }, "permission denied"},
+		{"read-only directory", func(t *testing.T, dir string) string {
+			path := writeWitnessFile(t, dir, 0o600)
+			chmodForTest(t, dir, 0o500)
+			return path
+		}, "cannot create files in"},
+		{"missing directory under a read-only one", func(t *testing.T, dir string) string {
+			chmodForTest(t, dir, 0o500)
+			return filepath.Join(dir, "a", "witness.json")
+		}, "cannot create files in"},
+		{"symlink into a closed directory", func(t *testing.T, dir string) string {
+			closed := filepath.Join(dir, "closed")
+			if err := os.Mkdir(closed, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			target := writeWitnessFile(t, closed, 0o600)
+			chmodForTest(t, closed, 0)
+			link := filepath.Join(dir, "link.json")
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			return link
+		}, "permission denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := tc.prepare(t, dir)
+			before := dirNames(t, dir)
+			err := trustpool.CheckManifestAcceptanceWitnessAccess(path)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("got %v, want nil", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("got %v, want %q", err, tc.wantErr)
+			}
+			if after := dirNames(t, dir); after != before {
+				t.Fatalf("check changed the directory: %q -> %q", before, after)
+			}
+		})
+	}
+}
+
+func writeWitnessFile(t *testing.T, dir string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(dir, "witness.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func chmodForTest(t *testing.T, dir string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(dir, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+}
+
+func dirNames(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, ",")
+}

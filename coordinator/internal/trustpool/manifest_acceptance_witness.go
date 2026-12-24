@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -88,6 +89,38 @@ func withManifestAcceptanceWitnessConn(ctx context.Context, db *sql.DB, fn func(
 	}
 	defer conn.Close()
 	return fn(ctx, conn)
+}
+
+// CheckManifestAcceptanceWitnessAccess reports whether this process could read
+// the witness at path and replace it, as every store open does, without
+// changing anything. It checks access only: a missing or malformed witness is
+// left to the store open, which does not treat either as a permission error.
+func CheckManifestAcceptanceWitnessAccess(path string) error {
+	path = strings.TrimSpace(path)
+	if _, err := os.ReadFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// The store creates a missing directory, so check the nearest existing one.
+	dir := filepath.Dir(path)
+	for {
+		info, err := os.Stat(dir)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%s is not a directory", dir)
+			}
+			break
+		}
+		parent := filepath.Dir(dir)
+		if !errors.Is(err, os.ErrNotExist) || parent == dir {
+			return err
+		}
+		dir = parent
+	}
+	const writeAndSearch = 0x2 | 0x1 // W_OK | X_OK
+	if err := syscall.Access(dir, writeAndSearch); err != nil {
+		return fmt.Errorf("cannot create files in %s: %w", dir, err)
+	}
+	return nil
 }
 
 func readManifestAcceptanceWitness(path string) (map[string]ManifestAcceptanceProjection, bool, error) {

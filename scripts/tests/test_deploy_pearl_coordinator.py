@@ -825,6 +825,10 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "log_path = pathlib.Path(os.environ['FAKE_SYSTEMD_LOG'])\n"
             "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
             "cmd, unit = sys.argv[1], sys.argv[-1]\n"
+            "sandbox = {'ProtectSystem': 'strict', 'ProtectHome': 'yes', 'PrivateTmp': '', 'ReadWritePaths': '/data/a /data/b'}\n"
+            "if cmd == 'show' and sys.argv[3] in sandbox:\n"
+            "    print(sandbox[sys.argv[3]])\n"
+            "    sys.exit(0)\n"
             "if cmd == 'show':\n"
             "    n = state.setdefault('_nrestarts', 0)\n"
             "    if os.environ.get('FAKE_CRASHLOOP') == '1' and state.get(unit, {}).get('active') == 'active':\n"
@@ -874,8 +878,10 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
         (fake_bin / "chown").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (fake_bin / "systemd-run").write_text(
             "#!/usr/bin/env python3\n"
-            "import subprocess, sys\n"
+            "import json, os, subprocess, sys\n"
             "args = sys.argv[1:]\n"
+            "with open(os.environ['FAKE_SYSTEMD_LOG'] + '.run', 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
             "while args and args[0].startswith('-'):\n"
             "    flag = args.pop(0)\n"
             "    if flag == '-p' and args:\n"
@@ -1244,6 +1250,34 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             overlay.write_text('trusted_pools:\n  manifest_acceptance_witness_path: ""\n', encoding="utf-8")
             proc = self._run_remote(h)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_binary_that_checks_the_witness_itself_is_trusted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), hold_stats_sidecar=False)
+            self._configure_witness(h).chmod(0o000)
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "manifest witness: not used" >&2; echo "boot: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_pre_stop_checks_run_under_the_live_unit_restrictions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), hold_stats_sidecar=False)
+            self._configure_witness(h)
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            runs = [json.loads(line) for line in pathlib.Path(f"{h['log_file']}.run").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(runs), 2)
+            for args in runs:
+                self.assertIn("ProtectSystem=strict", args)
+                self.assertIn("ProtectHome=yes", args)
+                self.assertIn("ReadWritePaths=/data/a /data/b", args)
+                self.assertFalse([a for a in args if a.startswith("PrivateTmp")])
 
     def test_manifest_witness_is_checked_as_the_service_user(self) -> None:
         body = _extract_remote_rollout_body(DEPLOY_SCRIPT.read_text(encoding="utf-8"))

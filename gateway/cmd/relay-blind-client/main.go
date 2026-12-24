@@ -686,18 +686,23 @@ func parsePrivacyResponse(raw []byte) ([]relayblind.PrivacyFrame, json.RawMessag
 func copyPrivacyStream(body io.Reader, keys relayblind.ResponseKeys, envelopeDigest, kid, requestID, model string, inputCap, outputCap int64, pool, assurance string, served *privacyLabelSet, stdout io.Writer) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), maxPrivacyStreamLine)
+	scanner.Split(scanRawLines)
 	var frames []relayblind.PrivacyFrame
 	var usage json.RawMessage
 	wireBytes := 0
 	sawFinal := false
 	done := false
 	for scanner.Scan() {
+		// Count the raw line, carriage returns included, before any trim.
+		wireBytes += len(scanner.Bytes()) + 1
 		line := strings.TrimRight(scanner.Text(), "\r")
-		wireBytes += len(line) + 1
 		if wireBytes > maxPrivacyResponseBytes {
 			return privacyDoNotResubmit("response exceeds local verification limit")
 		}
-		if line == "" {
+		// SPEC-049 §4.8: empty lines and SSE comment lines (an older
+		// gateway keepalive) carry nothing. Their bytes count above; any other
+		// line that is not a data line is refused.
+		if line == "" || strings.HasPrefix(line, ":") {
 			continue
 		}
 		if !strings.HasPrefix(line, "data:") {
@@ -758,6 +763,21 @@ func copyPrivacyStream(body io.Reader, keys relayblind.ResponseKeys, envelopeDig
 		return err
 	}
 	return commitPrivacyPlaintext(plaintexts, finalRaw, usage, inputCap, outputCap, pool, assurance, served, stdout)
+}
+
+// scanRawLines is bufio.ScanLines without its carriage-return trim, so every
+// byte of the wire is counted toward maxPrivacyResponseBytes.
+func scanRawLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }
 
 func privacyFramePayload(data string) bool {

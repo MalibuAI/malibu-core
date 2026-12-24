@@ -1,7 +1,17 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.185 (2026-12-24, gated keys)
+**Version:** 0.9.187 (2026-12-24, privacy stream keepalives)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.187 (2026-12-24):** Amend SPEC-006-R026: the keepalive of a SPEC-049 privacy-class stream is a bare empty line on all three endpoints, never a `: keepalive` comment or an `event: ping` frame, and blank upstream lines reach that buyer as bare empty lines (SPEC-049 v0.11.1 §4.8). Strict privacy buyer clients refused the comment, so a privacy stream slower than one keepalive interval failed. Every other stream is unchanged. The gateway also never arms the Unlimited early SSE keepalive hold for a privacy-class or relay-blind request; the routed lane already refuses those.
+
+**Change log v0.9.186 (2026-12-24):** `SPEC-006-R030` item 3, settlement journal: a recovery pass no longer reads the whole journal. No buyer-visible API change; which effects are re-driven, sealed or quarantined is unchanged.
+
+- **Index:** the gateway reads its own journal once, when it opens it, into an in-memory index. Every record it appends (effects, seals, quarantines, and the records prune carries forward) and every segment it prunes then update the index. A recovery pass, a prune and the replication fence's journal status answer from it. An adopted peer journal is still opened, and so read once, on each peer sweep (before: read twice). Before every scan the index is checked against a directory listing (segment names and sizes; no segment is read). If a segment appeared, vanished or changed size, or a record could not be applied exactly, the gateway reads the directory again without holding the journal lock and swaps in the result only if the directory still matches it. Any record appended during such a read changes a size, so on a busy gateway the three reads usually fail and a fourth read holds the lock, so journal writes wait for that read (seconds for a journal of a few hundred MiB). Such rebuilds happen only after an outside change to the directory or a failed write. After a failed or short write, the partial line is cut off the segment; if that fails, the next record starts a new segment (a numbered name if the millisecond's name is taken), so an acknowledged record never merges on disk with a torn line. A full read of a directory (`gateway -journal-status`, and every rebuild) uses the same reduction, so both views give the same result.
+- **Memory:** the index keeps every key of the retained journal, where its effect records are, and its seals and quarantines. The payload of an unsealed effect is kept in memory up to 64 MiB in all and dropped at the seal; past that budget a scan reads it from its segment. Measured heap per key: about 490 bytes for an effect and its seal, about 440 bytes for an unsealed effect past the payload budget; a test caps both at 640. At the 300,000/h common case below (about 370,000 requests retained, counting the margin and two segments) the index holds about 175 MiB. A journal at its cap holding only unsealed effects (sealing stalled for hours) needs about 0.5 GiB plus the 64 MiB payload budget, resident. Before, every pass briefly held about 2.5x the journal size (about 1.3 GB for a full journal). A scan still decodes every unsealed effect, as before, and a recovery pass keeps them for the pass: measured about 1,240 bytes allocated per unsealed record. Normally a few records are unsealed. During an outage backlog (offline admits stop at half the journal cap, about 600,000 records) a scan allocates about 0.7 GiB on top of the index. A journal at its cap holding only unsealed effects would need about 1.4 GiB per scan, more than the gateway's memory limit; that was already so before this version. Measured on a developer machine, a scan of a journal of 50,000 sealed routed requests takes about 44 µs and allocates about 5 KB; the full read took about 610 ms and allocated 363 MB.
+- **Prune:** works from the index. Before removing a segment it writes again to the active segment every seal or quarantine in it whose key still has an effect record in any other segment, including one the same pass may remove next. So a key whose records are out of order (a duplicate effect record after its seal, or a clock that went back) never turns unsealed. Each segment is re-checked under the journal lock just before it is removed, so a quarantine written during the pass still keeps it.
+- **Retention:** `settlement.journal_retention_hours` defaults to `1` (was `6`). Recovery prunes a sealed segment 5 minutes after the retention, so a written ambiguous-admit cancel (which keeps its request id from offline admit after a restart) outlives the 3,600 s id-less dedupe window by the same margin as the in-memory block (65 minutes). The planning load is now 300,000 routed requests an hour. A routed request journals 679 bytes in the common case (dispatch effect and its seal, identifiers at their maximum lengths) and 2,007 bytes in the worst case. At the 300,000/h common case that is 194 MiB/h, so the retained journal (retention, margin and two segments) is 242 MiB. At 100,000/h worst case it is 191 MiB/h and 239 MiB retained. Both are under half of the unchanged 512 MiB cap. With the old 6 h default the common case at 300,000/h would have filled the cap. If nothing could be pruned, the cap holds about 2.6 hours of common-case records at 300,000/h.
+- **Metrics:** `/metrics` adds `gateway_settlement_journal_index_rebuilds_total` (reads of the directory that replaced the index, `0` in normal operation; the read at open is not counted) and `gateway_settlement_journal_index_keys` (keys in the index at the last scan, including keys with only a seal or quarantine).
 
 **Change log v0.9.185 (2026-12-24):** New `SPEC-006-R043`: gated keys. Device sign-in with the client name `malibu-iphone` mints a key that starts with `mp_gatedkey1` and may call only sealed chat to a code-constant list of tee-router models, `GET /v1/models`, `GET /v1/balance`, `GET /v1/plans/me` and the revoke route for itself. Ordinary keys never start with the marker. Gated requests write no demand telemetry, are capped per account, and get tee-router's own refusals with their codes. A listed model, for any key, is served only by the tee-router listener.
 
@@ -2417,7 +2427,7 @@ Completion `usage` MUST include OpenAI `prompt_tokens_details.cached_tokens` (ob
 
 Wholesale partner accounts MUST always receive a final stream `usage` chunk even when `stream_options.include_usage` is omitted. If the provider stream omitted usage, the gateway MUST inject a gateway-estimated usage chunk before `[DONE]`. Public accounts are unchanged.
 
-Wholesale partner streams MUST also receive gateway-only SSE comment keepalives (`: keepalive`) on an idle interval. SPEC-001 FR-5 provider-binary keepalives are unchanged. (v0.9.68) Every other streaming buyer receives them too, starting one interval after the stream opens (SPEC-006-R026).
+Wholesale partner streams MUST also receive gateway-only SSE comment keepalives (`: keepalive`) on an idle interval. SPEC-001 FR-5 provider-binary keepalives are unchanged. (v0.9.68) Every other streaming buyer receives them too, starting one interval after the stream opens (SPEC-006-R026). A SPEC-049 privacy-class stream, wholesale or not, receives bare empty lines instead (SPEC-006-R026, v0.9.187).
 
 The free SKU wire id `mlx-community/Llama-3.2-3B-Instruct-4bit-free` MUST route to the same pool as `mlx-community/Llama-3.2-3B-Instruct-4bit`. Coordinator `NormalizeModelKey` MUST strip a trailing `-free` before other quantization suffixes. `request_log.model` MUST retain the original buyer string so SPEC-005 D1a can split $0 vs paid.
 
@@ -6449,6 +6459,11 @@ buyer the first comes after one interval, so a stream that finishes sooner is
 byte-identical to before. The Responses and Messages translators write the
 keepalive between whole translated events, never inside one. Keepalives are not
 content: they never re-arm the first-token or decode-idle deadlines.
+A SPEC-049 privacy-class stream is the one exception (v0.9.187): on all three
+endpoints its keepalive is a bare empty line, never a `: keepalive` comment or
+an `event: ping` frame, because SPEC-049 §4.8 lets the gateway send a privacy
+buyer only data lines and empty lines. It follows the same schedule, and a
+blank line from upstream reaches that buyer as a bare empty line.
 
 Decode progress (v0.9.72). Every streaming request to the coordinator MUST
 carry `X-MacProvider-Decode-Progress: 1`. The coordinator then writes a
@@ -7141,17 +7156,21 @@ later phases.
      durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
      `model`, `funding`) before initiating the upstream HTTP request (`0` retries;
      `DisallowRedirects`; HTTPS non-loopback `base_url`).
-   - Journal size (v0.9.149): segments of at most
+   - Journal size (v0.9.149, retention v0.9.186): segments of at most
      `settlement.journal_segment_max_bytes` (16 MiB); fully sealed,
      quarantine-free segments other than the active one are pruned once last
-     written more than `settlement.journal_retention_hours` (6) ago; seal and
+     written more than `settlement.journal_retention_hours` (1) and 5 minutes
+     ago; seal and
      quarantine records in them for effects of kept segments are first
      written again to the active segment. Unsealed and quarantined effects,
      and the records that seal or quarantine a kept effect, are never lost. Past
      `settlement.journal_max_total_bytes` (512 MiB) the journal refuses records
      and routed requests fail closed (`503 routed_billing_unavailable`). The
-     defaults keep the retained journal at most about a third of the cap at
-     300,000 routed requests/day (arithmetic in the v0.9.149 change log).
+     defaults keep the retained journal under half of the cap at 300,000
+     routed requests an hour in the common case and 100,000 an hour in the
+     worst case (arithmetic in the v0.9.186 change log). Recovery answers from
+     an in-memory index of the journal, read from disk once at open and
+     checked against the directory before every scan (v0.9.186).
    - Pre-response upstream transport/timeout/status errors and explicit upstream error payloads with zero relayed choice content settle at `0` credits; valid responses lacking usable `usage` or post-dispatch/mid-response client disconnects without usage settle at `bound_credits`; client disconnects do not trip the circuit breaker. For plaintext requests a backend `408`, or a connection that breaks before the request body is fully sent, fails over, with one more attempt at the same upstream when no later one is usable; it does not trip the circuit breaker either. All attempts for one model share its one hold, which is closed once, and no attempt starts after upstream content was relayed. Transient inline close failures retry up to 3 times before persisting a durable `EffectRoutedClose` journal record for measured recovery. Startup journal recovery bypasses grace for `EffectRoutedDispatch` before listening, while periodic recovery skips live in-flight holds and respects `max(grace, router_backend.timeout_s + 30s)`.
 4. **Strict request/response allowlists and prefix-cache isolation.**
    - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped

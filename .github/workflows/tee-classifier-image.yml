@@ -1,0 +1,133 @@
+name: TEE classifier image
+
+# Builds the classifier image (deploy/tee-classifier/README.md) with the Llama
+# Guard 3 1B weights baked in, twice (--no-cache, digests must match), smoke
+# tests it, pushes it to GHCR by digest and prints the pin line. The merge gate
+# (unit tests, runtime-base build and determinism) is the `tee-classifier` job
+# in ci.yml.
+#
+# The weights are gated on Hugging Face. This job needs the environment secret
+# LLAMA_GUARD_HF_TOKEN in `tee-images-publish` (deployment branch policy: main
+# only, so pull requests never see it): a read-only token of an account that
+# has accepted the Llama 3.2 Community License for meta-llama/Llama-Guard-3-1B.
+# Without it the run fails before building. The token is written to a 0600
+# file under the runner's temp directory, passed to BuildKit as a secret mount
+# only, and deleted at the end of the job.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - deploy/tee-classifier/**
+      - "!deploy/tee-classifier/README.md"
+      - scripts/tests/test_tee_classifier.py
+      - .github/workflows/tee-classifier-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tee-classifier-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: tee classifier image (build with weights + determinism + smoke + push to GHCR)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    environment: tee-images-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_tee_classifier
+
+      # Two builds keep about 15 GB in the BuildKit cache.
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Hugging Face token (operator-provided environment secret)
+        env:
+          LLAMA_GUARD_HF_TOKEN: ${{ secrets.LLAMA_GUARD_HF_TOKEN }}
+        run: |
+          if [ -z "$LLAMA_GUARD_HF_TOKEN" ]; then
+            echo "::error title=No Hugging Face token::add the environment secret LLAMA_GUARD_HF_TOKEN to tee-images-publish (deploy/tee-classifier/README.md)"
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$LLAMA_GUARD_HF_TOKEN" >"$RUNNER_TEMP/hf_token"
+
+      - name: Build with weights, rebuild --no-cache, digests must match
+        env:
+          DETERMINISM: "1"
+          OUT_DIR: ${{ runner.temp }}/tee-classifier
+          HF_TOKEN_FILE: ${{ runner.temp }}/hf_token
+        run: bash deploy/tee-classifier/build-classifier.sh build
+
+      - name: Smoke test (hardened container, safe and unsafe verdicts)
+        env:
+          OUT_DIR: ${{ runner.temp }}/tee-classifier
+          HF_TOKEN_FILE: ${{ runner.temp }}/hf_token
+        run: bash deploy/tee-classifier/build-classifier.sh smoke
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: Push by digest
+        env:
+          IMAGE_OWNER: ${{ github.repository_owner }}
+          OUT_DIR: ${{ runner.temp }}/tee-classifier
+          HF_TOKEN_FILE: ${{ runner.temp }}/hf_token
+        run: bash deploy/tee-classifier/build-classifier.sh push
+
+      - name: Upload build metadata
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tee-classifier-publish
+          path: |
+            ${{ runner.temp }}/tee-classifier/*.json
+            ${{ runner.temp }}/tee-classifier/*.layers
+            ${{ runner.temp }}/tee-classifier/*.config
+            ${{ runner.temp }}/tee-classifier/runtime.added
+            ${{ runner.temp }}/tee-classifier/classifier.state
+            ${{ runner.temp }}/tee-classifier/classifier.smoked
+            ${{ runner.temp }}/tee-classifier/classifier.pushed
+          if-no-files-found: warn
+
+      - name: Remove the token and log out of GHCR
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/hf_token"
+          docker logout ghcr.io
+
+      # The CVM pulls without credentials. A new GHCR package starts private:
+      # make malibu-core-tee-classifier public once, then re-run this workflow.
+      - name: Anonymous pull check of the pushed digest (package must be public)
+        env:
+          OUT_DIR: ${{ runner.temp }}/tee-classifier
+        run: |
+          ref="$(cat "$OUT_DIR/classifier.pushed")"
+          if ! docker buildx imagetools inspect "$ref" >/dev/null; then
+            echo "::error title=GHCR package not public::make malibu-core-tee-classifier public, then re-run"
+            exit 1
+          fi

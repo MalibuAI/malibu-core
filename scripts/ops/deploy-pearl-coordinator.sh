@@ -14,10 +14,12 @@ live online `sqlite3 .backup`) for non-additive or unknown schemas.
 
 Before anything is stopped, the new binary runs `--validate-boot` against the
 live config, overlay and autotune feeds (binaries without that flag fall back
-to `--validate-config` with a warning). The offline copy is taken under a
-SQLite write lock and hashed; a rollback restores only the databases that
-changed since their backup, verifying each against that hash, and stops
-waiting as soon as systemd restarts a crash-looping coordinator.
+to `--validate-config` with a warning), and the service user must be able to
+read the configured trusted-pool manifest witness and write to its directory.
+The offline copy is taken under a SQLite write lock and hashed; a rollback
+restores only the databases that changed since their backup, verifying each
+against that hash, and stops waiting as soon as systemd restarts a
+crash-looping coordinator.
 
 Options:
   --tag TAG                       Release tag, vX.Y.Z (required)
@@ -965,6 +967,54 @@ if [ "$boot_check_rc" -ne 0 ]; then
   fi
 else
   printf '%s\n' "$boot_check_out" | tail -n 1
+fi
+
+# --validate-boot stops before storage opens, but a real start also reads the
+# trusted-pool manifest witness and replaces it through a temp file in the same
+# directory, and exits if either is denied. The old binary needs the same file,
+# so a rollback cannot recover from that: check it as the service user now. A
+# missing file is left to the coordinator, which has its own rules for it.
+witness_path="$(python3 - <<'PY'
+import pathlib
+
+value = ""
+for path in (
+    pathlib.Path("/opt/macprovider/coordinator.yaml"),
+    pathlib.Path("/etc/macprovider/coordinator.pearl-overlays.yaml"),
+):
+    if not path.is_file():
+        continue
+    section = ""
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        key, _, val = line.strip().partition(":")
+        if not line.startswith(" "):
+            section = key.strip()
+        elif section == "trusted_pools" and key.strip() == "manifest_acceptance_witness_path":
+            value = val.strip().strip("'\"")
+print(value)
+PY
+)"
+if [ -n "$witness_path" ]; then
+  if ! systemd-run --quiet --wait --pipe --collect \
+    -p User=macprovider -p Group=macprovider \
+    -p RuntimeMaxSec=30 \
+    /bin/sh -c '
+      dir="$(dirname -- "$1")"
+      if [ ! -d "$dir" ] || [ ! -w "$dir" ] || [ ! -x "$dir" ]; then
+        echo "service user cannot write to $dir" >&2
+        exit 1
+      fi
+      if [ -e "$1" ] && { [ ! -f "$1" ] || [ ! -r "$1" ]; }; then
+        echo "service user cannot read $1" >&2
+        exit 1
+      fi
+    ' sh "$witness_path"; then
+    echo "[deploy-pearl-coordinator] ERROR: the coordinator could not start with its manifest witness $witness_path; check its owner and mode; nothing was stopped" >&2
+    exit 1
+  fi
 fi
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"

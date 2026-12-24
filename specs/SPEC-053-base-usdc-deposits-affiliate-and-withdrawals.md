@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.2
+**Version:** 0.3.3
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -192,6 +192,14 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - `GET /v1/payout/summary` exposes read-only node ready/pending earnings,
   affiliate available/pending USDC, bound EIP-712 wallet, and
   `payouts_enabled: false`.
+- Owned nodes with no live or persisted hardware class MUST be reported in
+  `unverified_node_count`, `unverified_node_ready_credits` / `_usdc`, and
+  `unverified_node_pending_credits` / `_usdc`, and MUST NOT count toward
+  eligibility or any withdrawable total. Owned nodes verified as other hardware
+  are not eligible and are not included in these fields (v0.3.3).
+- When node ownership or hardware cannot be read, `GET /v1/payout/summary` MUST
+  return `503 payout_summary_unavailable`, never a summary with zero node
+  earnings (v0.3.3).
 - `POST /v1/payout/withdraw` fails closed with `503 payouts_disabled` without
   mutating `ledger_payout_ready` or `affiliate_ledger` until the follow-up
   SPEC-016 payout runner integration lands.

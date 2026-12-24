@@ -158,8 +158,8 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			sub["status"] = "canceled"
 			f.deleted = append(f.deleted, parts[2])
 		case http.MethodPost:
-			if form.Get("cancel_at_period_end") == "true" {
-				sub["cancel_at_period_end"] = true
+			if v := form.Get("cancel_at_period_end"); v != "" {
+				sub["cancel_at_period_end"] = v == "true"
 			}
 			if q := form.Get("items[0][quantity]"); q != "" {
 				var n int
@@ -905,6 +905,18 @@ func TestUnlimitedWebhookAndCancelPersistSubscriptionTimestamps(t *testing.T) {
 	}
 	if cancelReqMs != cancelReqAt.UnixMilli() {
 		t.Fatalf("stale created backdated cancel_requested_at_ms: got %d, want %d", cancelReqMs, cancelReqAt.UnixMilli())
+	}
+
+	// Console resume clears cancel_requested_at_ms and records one event; a repeat is a no-op.
+	*nowp = cancelReqAt.Add(time.Minute)
+	for i := 0; i < 2; i++ {
+		if err := svc.ResumeUnlimited(ctx, "acct_ts"); err != nil {
+			t.Fatalf("ResumeUnlimited %d: %v", i, err)
+		}
+	}
+	var resumeEvents int64
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM unlimited_subscription_events WHERE stripe_subscription_id='sub_ts' AND event_type='console.resume_requested' AND cancel_at_period_end=0), cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_ts'`).Scan(&resumeEvents, &cancelReqMs); err != nil || resumeEvents != 1 || cancelReqMs != 0 {
+		t.Fatalf("resume events=%d cancel_requested_at_ms=%d err=%v", resumeEvents, cancelReqMs, err)
 	}
 
 	// eventSignalsCancelTransition only accepts live cancel_at_period_end false->true transitions.

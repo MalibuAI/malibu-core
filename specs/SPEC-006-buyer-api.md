@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.187 (2026-12-24, privacy stream keepalives)
+**Version:** 0.9.188 (2026-12-24, Unlimited renewal resume)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.188 (2026-12-24):** Adds `POST /v1/plans/unlimited/resume`, proxied to the coordinator route of SPEC-005 v0.6.82 (Appendix I.11) with the same authentication and 10 requests/min per account limit as `POST /v1/plans/unlimited/cancel`. It turns renewal back on for a card subscription set to end at its period end.
 
 **Change log v0.9.187 (2026-12-24):** Amend SPEC-006-R026: the keepalive of a SPEC-049 privacy-class stream is a bare empty line on all three endpoints, never a `: keepalive` comment or an `event: ping` frame, and blank upstream lines reach that buyer as bare empty lines (SPEC-049 v0.11.1 §4.8). Strict privacy buyer clients refused the comment, so a privacy stream slower than one keepalive interval failed. Every other stream is unchanged. The gateway also never arms the Unlimited early SSE keepalive hold for a privacy-class or relay-blind request; the routed lane already refuses those.
 

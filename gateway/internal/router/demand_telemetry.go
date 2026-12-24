@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	demandTelemetryRetention = 3 * 24 * time.Hour
+	demandTelemetryRetention = 24 * time.Hour
 	swarmUsageRetention      = 14 * 24 * time.Hour
 	demandUnknownModelID     = "unknown_model_id"
 	demandInvalidModelID     = "invalid_model_id"
@@ -49,7 +49,7 @@ type demandEventBatchInserter interface {
 }
 
 // WithDemandTelemetryRetention overrides how long raw demand_events rows are
-// kept (defaults to cfg.Storage.DemandRetentionHours, 72h / 3 days).
+// kept (defaults to cfg.Storage.DemandRetentionHours, 24h).
 func WithDemandTelemetryRetention(d time.Duration) Option {
 	return func(s *Server) {
 		if d > 0 {

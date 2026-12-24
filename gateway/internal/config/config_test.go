@@ -1430,3 +1430,20 @@ router_backend:
 		}
 	}
 }
+
+func TestInflightRequestBodyBytesAndDemandRetentionDefaults(t *testing.T) {
+	cfg := Default()
+	if cfg.Limits.InflightRequestBodyBytes != 192<<20 {
+		t.Fatalf("InflightRequestBodyBytes=%d want 192 MiB", cfg.Limits.InflightRequestBodyBytes)
+	}
+	if cfg.Storage.DemandRetentionHours != 24 {
+		t.Fatalf("DemandRetentionHours=%d want 24", cfg.Storage.DemandRetentionHours)
+	}
+	for name, v := range map[string]int64{"below one body": validTestConfig().Limits.RequestBodyBytes - 1, "above 16 GiB": 16<<30 + 1} {
+		bad := validTestConfig()
+		bad.Limits.InflightRequestBodyBytes = v
+		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "inflight_request_body_bytes") {
+			t.Fatalf("%s: Validate()=%v want inflight_request_body_bytes rejection", name, err)
+		}
+	}
+}

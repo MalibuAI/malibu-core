@@ -81,8 +81,10 @@ type responsesAdapter struct {
 	captureArmed bool
 	captureCap   int
 	capture      []byte
-	overflowed   bool
-	poisoned     bool
+	// captureHeld is what capture holds of dedupeCaptureBudget.
+	captureHeld int64
+	overflowed  bool
+	poisoned    bool
 
 	streamThinkFilter
 }
@@ -112,6 +114,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	adapter := newResponsesAdapter(w, requestID(r), s.now)
+	defer adapter.releaseDedupeCaptureBudget()
 	adapter.supportsCustomTools = func(model string) bool {
 		if base, _, ok := s.resolveReasoningModelAlias(r.Context(), model); ok {
 			model = base
@@ -2191,14 +2194,27 @@ func (a *responsesAdapter) captureDedupeBytes(p []byte, err error) {
 	}
 	if err != nil {
 		a.capture = nil
+		a.releaseDedupeCaptureBudget()
 		return
 	}
-	if len(a.capture)+len(p) > a.captureCap {
+	// A capture that does not fit the process-wide in-flight budget stops
+	// exactly as an oversize one does (body_budget.go).
+	if len(a.capture)+len(p) > a.captureCap || !dedupeCaptureBudget.tryAcquire("", a.captureHeld, int64(len(p))) {
 		a.overflowed = true
 		a.capture = nil
+		a.releaseDedupeCaptureBudget()
 		return
 	}
+	a.captureHeld += int64(len(p))
 	a.capture = append(a.capture, p...)
+}
+
+// releaseDedupeCaptureBudget returns the capture's share of the in-flight
+// budget. The bytes themselves stay valid for a publish that already took
+// them (the dedupe cache accounts for what it keeps).
+func (a *responsesAdapter) releaseDedupeCaptureBudget() {
+	dedupeCaptureBudget.release("", a.captureHeld)
+	a.captureHeld = 0
 }
 
 func (a *responsesAdapter) dedupeCapture() []byte {

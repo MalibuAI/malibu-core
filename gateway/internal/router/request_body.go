@@ -163,6 +163,15 @@ func contentEncodingSupported(values []string) bool {
 // immediately with errRequestBodyTooLarge once decompressed bytes exceed
 // maxDecompressed.
 func decodeGzipRequestBody(compressed []byte, maxDecompressed int64) ([]byte, error) {
+	return decodeGzipRequestBodyCharged(compressed, maxDecompressed, nil)
+}
+
+// decodeGzipRequestBodyCharged is decodeGzipRequestBody that calls charge
+// with each decoded chunk's length before keeping it; when charge reports
+// false it stops and returns errRequestBodyBudget, so the decoded bytes
+// kept never pass what charge admitted (body_budget.go). A nil charge
+// admits everything.
+func decodeGzipRequestBodyCharged(compressed []byte, maxDecompressed int64, charge func(int64) bool) ([]byte, error) {
 	if len(compressed) == 0 {
 		return nil, errInvalidGzipRequestBody
 	}
@@ -198,6 +207,9 @@ func decodeGzipRequestBody(compressed []byte, maxDecompressed int64) ([]byte, er
 		if n > 0 {
 			if int64(n) > remaining {
 				return nil, errRequestBodyTooLarge
+			}
+			if charge != nil && !charge(int64(n)) {
+				return nil, errRequestBodyBudget
 			}
 			out = append(out, buf[:n]...)
 		}

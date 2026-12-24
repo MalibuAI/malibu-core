@@ -437,7 +437,9 @@ GATEWAY_ENV = {
     "MALIBU_ROUTER_API_KEY",
     "TEE_ROUTER_INBOUND_TOKEN",
 }
-CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
+# GOMEMLIMIT is a soft limit for Caddy's Go runtime (no mem_limit is set):
+# GC works harder near it instead of letting the heap grow unbounded.
+CADDY_ENV = {"GOMEMLIMIT": "256MiB", "XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
 # db-import (deploy/tee/DB-IMPORT.md) reads only storage.driver and
 # storage.db_path from the gateway config, so it carries no gateway secret:
 # only the three optional import values (`${NAME:-}`: a normal deploy leaves
@@ -452,7 +454,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "534cbd540afcb01db5e839ec60a3bd71d4b2e06951cc3be8113fdcf508cc181e"
+PROD_CANONICAL_SHA256 = "e2d367a148a617b751492653ec9e28358f22b06001c58eb04a9289a0da8ba8ad"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1604,6 +1606,7 @@ services:
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "256MiB"
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
     depends_on:
@@ -1890,7 +1893,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "d57e84d3483b3ba761ab1571b93ad6c2b0e1380225056d36cfd8436df3d1809f"
+STANDBY_CANONICAL_SHA256 = "8b8ce94f6f9a769b13e216d6eeefb8d50ba4de8797dc6f55c674e568fa4a3fe4"
 
 
 def prod_is_attested(services: Any) -> bool:

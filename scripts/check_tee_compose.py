@@ -418,6 +418,18 @@ PROD_EXPECTED_COMMAND = {k: EXPECTED_COMMAND[k] for k in ("gateway", "db-import"
 PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
 IMAGE_MAX_CONCURRENCY_LIMIT = 64
 PROD_FRAGMENT_IMAGE_CAP_GUARD = "sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml"
+# The models fragment is an unmeasured env value. These two measured lines keep
+# it from sending sealed (EHBP) requests to a host outside the CVM: every
+# mention of ehbp_upstream_url must be the plain loopback line, and the YAML
+# spellings that could hide the key from grep (tags, anchors and aliases,
+# backslash escapes) are refused, and so is a route snapshot, whose routes
+# config-init never sees.
+PROD_FRAGMENT_SEALED_ROUTE_GUARDS = (
+    "if grep -q '[!&*\\\\]' /tmp/models.yaml; then fail",
+    "if grep -q 'snapshot_' /tmp/models.yaml; then fail",
+    "if grep 'ehbp_upstream_url' /tmp/models.yaml | grep -Evq "
+    "'^ +ehbp_upstream_url: http://127\\.0\\.0\\.1:18443$$'; then fail",
+)
 # The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM,
 # then runs the concurrent demand+support drain (3s), then waits up to 25s for
 # seller reports (gateway/cmd/gateway/main.go). The stop grace period must
@@ -462,7 +474,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "71224ca3bb0576a8f038a77096a6a75b6b1838feded5f07ecc7ede949bf935f6"
+PROD_CANONICAL_SHA256 = "34879f6667643bfca84e8d21538e075730a276c2bc7a33c9cea054e4c00d6a6c"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -484,8 +496,8 @@ PRELAUNCH_LOGIN_HEADER = (
 )
 REGISTRY_LOGIN_ANCHOR = "unset -f malibu_fail\n"
 REGISTRY_LOGIN_BLOCK = """\
+set +x
 if [ -n "${DSTACK_DOCKER_REGISTRY:-}${DSTACK_DOCKER_USERNAME:-}${DSTACK_DOCKER_PASSWORD:-}" ]; then
-  case "$-" in *x*) malibu_fail "xtrace is on; refusing to handle the registry token" ;; esac
   if [ "${DSTACK_DOCKER_REGISTRY:-}" != ghcr.io ] || [ -z "${DSTACK_DOCKER_USERNAME:-}" ] || [ -z "${DSTACK_DOCKER_PASSWORD:-}" ]; then
     malibu_fail "registry login needs DSTACK_DOCKER_REGISTRY=ghcr.io, DSTACK_DOCKER_USERNAME and DSTACK_DOCKER_PASSWORD"
   fi
@@ -857,6 +869,9 @@ def check(
             errors.append("pre-launch.sh: the registry login must be exactly REGISTRY_LOGIN_BLOCK and "
                           "PRELAUNCH_LOGIN_HEADER (scripts/check_tee_compose.py)")
         prelaunch = stripped
+    elif allow_registry_login:
+        errors.append("pre-launch.sh: docker-compose.prod.yaml is in attested-upstream mode, so the registry login is "
+                      "required (--print-expected pre-launch-registry-login)")
     canonical_compose = CANONICAL_COMPOSE if canonical_compose is None else canonical_compose
     canonical_prelaunch = CANONICAL_PRELAUNCH if canonical_prelaunch is None else canonical_prelaunch
     canonical_phala = CANONICAL_PHALA if canonical_phala is None else canonical_phala
@@ -2781,6 +2796,9 @@ def check_prod(
                       "attested-upstream tee-router (it is turned on together with it)")
     if PROD_FRAGMENT_IMAGE_CAP_GUARD not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must drop image_max_concurrency from the models fragment")
+    if not all(guard in ci_cmd for guard in PROD_FRAGMENT_SEALED_ROUTE_GUARDS):
+        errors.append("docker-compose.prod.yaml: config-init must refuse a models fragment that sends sealed requests "
+                      "anywhere but http://127.0.0.1:18443")
 
     gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",

@@ -2,6 +2,9 @@
 """Hermetic tests for scripts/ops/gateway-roll.sh."""
 from __future__ import annotations
 
+import sys
+import hashlib
+import base64
 import http.server
 import json
 import os
@@ -19,13 +22,44 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ops" / "gateway-roll.sh"
 
 
+_STAND_IN_POLICY = b"{}"
+
+
+def _stand_in_policy_path(td: Path) -> str:
+    """A PATH whose python3 shows check_env_file.py the prod compose file with
+    the hash of _STAND_IN_POLICY: the bytes behind the committed hash are
+    private. Everything else runs unchanged."""
+    prod = (REPO_ROOT / "deploy" / "tee" / "docker-compose.prod.yaml").read_text(encoding="utf-8")
+    copy = td / "compose-with-stand-in-policy.yaml"
+    copy.write_text(re.sub(r'(TEE_ROUTER_UPSTREAM_POLICY_SHA256: ")[0-9a-f]{64}"',
+                           lambda m: m.group(1) + hashlib.sha256(_STAND_IN_POLICY).hexdigest() + '"', prod),
+                    encoding="utf-8")
+    bindir = td / "bin"
+    bindir.mkdir()
+    shim = bindir / "python3"
+    shim.write_text(f"""#!/usr/bin/env bash
+if [[ "$*" == *check_env_file.py*docker-compose.prod.yaml* ]]; then
+  exec "{sys.executable}" "$1" "$2" "{copy}" "$4"
+fi
+exec "{sys.executable}" "$@"
+""", encoding="utf-8")
+    shim.chmod(0o755)
+    return f"{bindir}{os.pathsep}{os.environ['PATH']}"
+
+
 def _make_fake_env(compose_path: Path, out_path: Path) -> None:
     text = compose_path.read_text(encoding="utf-8")
     names = sorted(set(re.findall(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):\?", text)))
     opt_names = sorted(set(re.findall(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):-\}", text)))
     lines = []
+    if "malibu-core-tee-router-attested@" in text:
+        lines += ["DSTACK_DOCKER_REGISTRY=ghcr.io", "DSTACK_DOCKER_USERNAME=u", "DSTACK_DOCKER_PASSWORD=p"]
     for n in names:
-        if n == "MALIBU_SUPPORT_WEBHOOK_URL":
+        if n == "TEE_ROUTER_UPSTREAM_POLICY_B64":
+            lines.append(f"{n}={base64.b64encode(_STAND_IN_POLICY).decode()}")
+        elif n == "ROUTER_BACKEND_MODELS_YAML_B64":
+            lines.append(f"{n}={base64.b64encode(b'  models: []').decode()}")
+        elif n == "MALIBU_SUPPORT_WEBHOOK_URL":
             lines.append(f"{n}=https://support.example.com/hook")
         elif n.startswith("MALIBU_SUPPORT_"):
             lines.append(f"{n}=" + ("a" * 36))
@@ -579,7 +613,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 ],
                 capture_output=True,
                 text=True,
-                env={**os.environ, **_NO_KEY_ENV},
+                env={**os.environ, **_NO_KEY_ENV, "PATH": _stand_in_policy_path(td)},
             )
             self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
             self.assertIn(f"--env-file {st_env}", dry.stdout)
@@ -905,7 +939,7 @@ fi
                 capture_output=True,
                 text=True,
                 timeout=60,
-                env={**os.environ, **_NO_KEY_ENV},
+                env={**os.environ, **_NO_KEY_ENV, "PATH": _stand_in_policy_path(td)},
             )
             if standby_refuses_control:
                 self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)

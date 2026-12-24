@@ -15,7 +15,9 @@
 # repo profile.
 #
 # This replaces the Phala Cloud default pre-launch script (registry login and
-# cleanup helpers); the images are public on GHCR, so no login is needed.
+# cleanup helpers). The images are public on GHCR except the prod attested
+# tee-router image (deploy/tee/README.md "Attested upstream"); the block
+# before the final unset logs in to ghcr.io for it.
 malibu_fail() {
   echo "malibu pre-launch: FAILED: $*; refusing to start containers" >&2
   exit 1
@@ -197,5 +199,17 @@ if [ "${malibu_sum%% *}" != "$malibu_want" ]; then
   malibu_fail "installed profile sha256 ${malibu_sum%% *} != $malibu_want"
 fi
 echo "malibu pre-launch: installed $malibu_profile ($malibu_want)"
+set +x
+if [ -n "${DSTACK_DOCKER_REGISTRY:-}${DSTACK_DOCKER_USERNAME:-}${DSTACK_DOCKER_PASSWORD:-}" ]; then
+  if [ "${DSTACK_DOCKER_REGISTRY:-}" != ghcr.io ] || [ -z "${DSTACK_DOCKER_USERNAME:-}" ] || [ -z "${DSTACK_DOCKER_PASSWORD:-}" ]; then
+    malibu_fail "registry login needs DSTACK_DOCKER_REGISTRY=ghcr.io, DSTACK_DOCKER_USERNAME and DSTACK_DOCKER_PASSWORD"
+  fi
+  if printf '%s' "$DSTACK_DOCKER_PASSWORD" | docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io >/dev/null 2>&1; then
+    echo "malibu pre-launch: logged in to ghcr.io"
+  else
+    echo "malibu pre-launch: WARNING: docker login ghcr.io failed; only an image already on this CVM can start" >&2
+  fi
+fi
+unset DSTACK_DOCKER_REGISTRY DSTACK_DOCKER_USERNAME DSTACK_DOCKER_PASSWORD
 unset -f malibu_fail
 unset malibu_dir malibu_profile malibu_want malibu_tmp malibu_sum

@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import importlib.util
 import pathlib
 import unittest
@@ -112,6 +114,54 @@ class CheckEnvFileTest(unittest.TestCase):
             # Duplicate-key overwrite and export\t bypass attempts must fail.
             _, errs2 = mod.check("a: ${FOO:?required}\n", f"FOO=1\nexport\t{bad}=" + "07" * 32 + f"\n{bad}=\n")
             self.assertTrue(any(bad in e and "forbidden" in e for e in errs2), errs2)
+
+    def test_attested_prod_env(self):
+        policy = b'{"v": 1}'
+        compose = ("    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:" + "5" * 64 + "\n"
+                   f'      TEE_ROUTER_UPSTREAM_POLICY_SHA256: "{hashlib.sha256(policy).hexdigest()}"\n'
+                   "      A: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}\n"
+                   "      B: ${ROUTER_BACKEND_MODELS_YAML_B64:?required}\n"
+                   f"      {mod.SEALED_ROUTE_GUARD}\n")
+        enc = lambda b: base64.b64encode(b).decode()  # noqa: E731
+        route = b"  models:\n    - id: m\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+        good = {"TEE_ROUTER_UPSTREAM_POLICY_B64": enc(policy), "ROUTER_BACKEND_MODELS_YAML_B64": enc(route),
+                "DSTACK_DOCKER_REGISTRY": "ghcr.io", "DSTACK_DOCKER_USERNAME": "u", "DSTACK_DOCKER_PASSWORD": "pw-value"}
+
+        def errs_for(drop=(), **over):
+            env = {k: v for k, v in {**good, **over}.items() if k not in drop}
+            return mod.check(compose, "".join(f"{k}={v}\n" for k, v in env.items()))[1]
+
+        self.assertEqual(errs_for(), [])
+        cases = [
+            ("DSTACK_DOCKER_REGISTRY", dict(drop=("DSTACK_DOCKER_REGISTRY",))),
+            ("DSTACK_DOCKER_REGISTRY", dict(DSTACK_DOCKER_REGISTRY="https://ghcr.io")),
+            ("DSTACK_DOCKER_USERNAME", dict(drop=("DSTACK_DOCKER_USERNAME",))),
+            ("DSTACK_DOCKER_PASSWORD", dict(DSTACK_DOCKER_PASSWORD="")),
+            ("TEE_ROUTER_UPSTREAM_URL", dict(TEE_ROUTER_UPSTREAM_URL="")),
+            ("TEE_ROUTER_UPSTREAM_POLICY_B64", dict(TEE_ROUTER_UPSTREAM_POLICY_B64=enc(b"{}"))),
+            ("TEE_ROUTER_UPSTREAM_POLICY_B64", dict(TEE_ROUTER_UPSTREAM_POLICY_B64="not base64")),
+        ]
+        for bad in (b"https://other.test", b"http://127.0.0.1:18443/x", b'"http://127.0.0.1:18443"'):
+            cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                          dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(route.replace(b"http://127.0.0.1:18443", bad)))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b'  models: [{"ehbp\\x5fupstream_url": x}]\n'))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"  snapshot_path: /x\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"  models:\n    - &a {id: m}\n"))))
+        for name, kw in cases:
+            with self.subTest(name=name, kw=sorted(kw)):
+                errs = errs_for(**kw)
+                self.assertEqual(len(errs), 1, errs)
+                self.assertTrue(errs[0].startswith(name), errs)
+                self.assertNotIn("pw-value", errs[0])
+        self.assertIn(mod.SEALED_ROUTE_GUARD, (ROOT / "deploy/tee/docker-compose.prod.yaml").read_text())
+        # The plain (rollback) form asks only for the fragment rules.
+        plain = "      B: ${ROUTER_BACKEND_MODELS_YAML_B64:?required}\n" + mod.SEALED_ROUTE_GUARD + "\n"
+        moved = enc(route.replace(b"127.0.0.1", b"other.test"))
+        self.assertEqual(len(mod.check(plain, f"ROUTER_BACKEND_MODELS_YAML_B64={moved}\n")[1]), 1)
+        self.assertEqual(mod.check("      A: ${FOO:?required}\n", "FOO=1\nTEE_ROUTER_UPSTREAM_URL=https://h.test\n")[1], [])
 
 
 

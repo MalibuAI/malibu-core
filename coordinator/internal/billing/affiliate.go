@@ -1915,6 +1915,12 @@ SELECT COALESCE(SUM(provider_credits), 0)
 	return readyCredits, pendingCredits, nil
 }
 
+// NodeEarnings returns the ready and pending ledger credits of the given nodes
+// (read-only). It says nothing about withdrawal eligibility.
+func (s *Store) NodeEarnings(ctx context.Context, providerIDs []string) (readyCredits, pendingCredits int64, err error) {
+	return nodeEarningsForProvidersTx(ctx, s.db, "", providerIDs)
+}
+
 func loadAccountPayoutSummary(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, accountID string, eligibleProviderIDs, hardwareClasses []string) (AccountPayoutSummary, error) {
 	nodeReady, nodePending, err := nodeEarningsForProvidersTx(ctx, q, accountID, eligibleProviderIDs)
 	if err != nil {

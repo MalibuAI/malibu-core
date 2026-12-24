@@ -1430,3 +1430,81 @@ router_backend:
 		}
 	}
 }
+
+func TestCoordinatorPayoutTokenValidation(t *testing.T) {
+	long := "0123456789abcdefABCDEFghijklmnop"
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{"unset", func(c *Config) {}, ""},
+		{"set", func(c *Config) { c.Coordinator.PayoutToken = long }, ""},
+		{"short", func(c *Config) { c.Coordinator.PayoutToken = long[1:] }, "at least 32 bytes"},
+		{"repetitive", func(c *Config) { c.Coordinator.PayoutToken = strings.Repeat("ab", MinPayoutTokenBytes) }, "too repetitive"},
+		{"equal to support agent token", func(c *Config) {
+			c.Support.AgentToken = long
+			c.Coordinator.PayoutToken = long
+		}, "coordinator.payout_token"},
+		{"equal to key hash secret", func(c *Config) {
+			c.Auth.KeyHashSecret = long
+			c.Coordinator.PayoutToken = long
+		}, "coordinator.payout_token"},
+		{"equal to service token", func(c *Config) {
+			c.Coordinator.ServiceToken = long
+			c.Coordinator.PayoutToken = long + " "
+		}, "must differ from coordinator.service_token"},
+		{"equal to operator key", func(c *Config) {
+			c.Coordinator.OperatorKey = long
+			c.Coordinator.PayoutToken = long
+		}, "must differ from coordinator.operator_key"},
+		{"equal to admin key", func(c *Config) {
+			c.Admin.OperatorKey = long
+			c.Coordinator.PayoutToken = long
+		}, "coordinator.payout_token"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+	cfg := validTestConfig()
+	if got := cfg.Coordinator.PayoutRouteBearer(); got != cfg.Coordinator.ServiceToken {
+		t.Fatalf("unset bearer = %q", got)
+	}
+	cfg.Coordinator.PayoutToken = " " + long + " "
+	if got := cfg.Coordinator.PayoutRouteBearer(); got != long {
+		t.Fatalf("set bearer = %q", got)
+	}
+}
+
+func TestCoordinatorPayoutTokenOptionalEnv(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.Coordinator.PayoutToken = "env:GW_TEST_PAYOUT_TOKEN_OPT"
+	os.Unsetenv("GW_TEST_PAYOUT_TOKEN_OPT")
+	if err := cfg.resolveEnv(); err == nil || !strings.Contains(err.Error(), "coordinator.payout_token references env:GW_TEST_PAYOUT_TOKEN_OPT but the environment variable is unset") {
+		t.Fatalf("unset env: %v", err)
+	}
+	t.Setenv("GW_TEST_PAYOUT_TOKEN_OPT", "")
+	cfg.Coordinator.PayoutToken = "env:GW_TEST_PAYOUT_TOKEN_OPT"
+	if err := cfg.resolveEnv(); err != nil || cfg.Coordinator.PayoutToken != "" {
+		t.Fatalf("empty env: err=%v token set=%v", err, cfg.Coordinator.PayoutToken != "")
+	}
+	long := strings.Repeat("q", MinPayoutTokenBytes)
+	t.Setenv("GW_TEST_PAYOUT_TOKEN_OPT", long)
+	cfg.Coordinator.PayoutToken = "env:GW_TEST_PAYOUT_TOKEN_OPT"
+	if err := cfg.resolveEnv(); err != nil || cfg.Coordinator.PayoutToken != long {
+		t.Fatalf("set env: err=%v", err)
+	}
+}

@@ -64,7 +64,7 @@ func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient 
 	if err != nil {
 		return nil, nil, err
 	}
-	ledger, err := sellermarket.NewLedgerClient(cfg.Coordinator.BuyerURL, cfg.Coordinator.UpstreamCoordinatorBearer, coordinatorClient)
+	ledger, err := sellermarket.NewLedgerClient(cfg.Coordinator.BuyerURL, cfg.Coordinator.PayoutRouteBearer, coordinatorClient)
 	if err != nil {
 		return nil, nil, err
 	}

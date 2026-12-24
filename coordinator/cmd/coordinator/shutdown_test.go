@@ -169,7 +169,8 @@ func TestCoordinatorHTTPShutdownProductionCleanupBoundary(t *testing.T) {
 		}
 		return true
 	})
-	if drains != 2 {
-		t.Fatalf("expected both HTTP drains, got %d", drains)
+	// Provider, buyer and (when listen.internal_port is set) internal.
+	if drains != 3 {
+		t.Fatalf("expected the provider, buyer and internal HTTP drains, got %d", drains)
 	}
 }

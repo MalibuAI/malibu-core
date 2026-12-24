@@ -369,7 +369,12 @@ func (s *Server) buildCoordinatorAccountRequestWithQuery(ctx context.Context, me
 	if err != nil {
 		return nil, err
 	}
-	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	bearer := s.cfg.Coordinator.UpstreamCoordinatorBearer()
+	if upstreamPrefix == payoutUpstreamPrefix {
+		// The account payout routes take the separate payout credential.
+		bearer = s.cfg.Coordinator.PayoutRouteBearer()
+	}
+	upReq.Header.Set("Authorization", "Bearer "+bearer)
 	upReq.Header.Set(affiliateAccountHeader, accountID)
 	if ghID != "" {
 		upReq.Header.Set(affiliateGitHubHeader, ghID)

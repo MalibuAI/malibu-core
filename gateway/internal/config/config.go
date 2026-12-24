@@ -472,7 +472,16 @@ type CoordinatorConfig struct {
 	// removed after the 30-day clean-cutover gate in the M3-2 tracker.
 	// OperatorKey remains for /poolz proxying (operator-only path).
 	// Validate() now requires ServiceToken non-empty.
-	ServiceToken      string `yaml:"service_token"`
+	ServiceToken string `yaml:"service_token"`
+	// PayoutToken is the separate credential the gateway sends on the
+	// coordinator seller-ledger (/internal/seller-ledger/*) and account
+	// payout (/internal/payout-account/*) routes; it must equal the
+	// coordinator's auth.gateway_payout_token. Empty sends ServiceToken
+	// there, as before. At least 32 bytes and distinct from every other
+	// credential. "env:NAME" with NAME set to an empty value counts as not
+	// configured (a deploy may carry the name before the secret); NAME
+	// unset is still a load error.
+	PayoutToken       string `yaml:"payout_token"`
 	PoolzPollInterval int    `yaml:"poolz_poll_interval_s"`
 	// RequireSettlementTrailers pins signed finality (SPEC-022 R-12.8):
 	// when true, a coordinator 200 (non-streaming or streaming) that carries
@@ -1419,6 +1428,11 @@ func (c *Config) resolveEnv() error {
 		}
 		*f.dst = v
 	}
+	if v, err := resolveOptionalEnvValue("coordinator.payout_token", c.Coordinator.PayoutToken); err != nil {
+		return err
+	} else {
+		c.Coordinator.PayoutToken = v
+	}
 	if c.Auth.GoogleOAuthEnabled {
 		for _, f := range []struct {
 			field string
@@ -1522,6 +1536,22 @@ func (c *Config) resolveEnv() error {
 	return nil
 }
 
+// resolveOptionalEnvValue resolves an env: reference like resolveEnvValue,
+// except that a variable that is set to the empty string resolves to "" (not
+// configured). An unset variable is still an error, so a misspelt name fails
+// the load instead of silently disabling the setting.
+func resolveOptionalEnvValue(field, v string) (string, error) {
+	if !strings.HasPrefix(v, "env:") {
+		return v, nil
+	}
+	name := strings.TrimPrefix(v, "env:")
+	resolved, ok := os.LookupEnv(name)
+	if !ok {
+		return "", fmt.Errorf("%s references env:%s but the environment variable is unset", field, name)
+	}
+	return resolved, nil
+}
+
 func resolveEnvValue(field, v string) (string, error) {
 	if !strings.HasPrefix(v, "env:") {
 		return v, nil
@@ -1605,6 +1635,20 @@ func (c Config) Validate() error {
 	// pass distinctness while effectively reusing the operator credential.
 	if serviceToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
 		return fmt.Errorf("coordinator.service_token must differ from coordinator.operator_key (rotation discipline: equal values — including whitespace-equivalent — would let the operator credential authenticate /internal/* by value)")
+	}
+	if err := c.Coordinator.validatePayoutToken(); err != nil {
+		return err
+	}
+	if payoutToken := strings.TrimSpace(c.Coordinator.PayoutToken); payoutToken != "" {
+		for _, other := range []struct{ name, value string }{
+			{"support.agent_token", c.Support.AgentToken},
+			{"support.approver_token", c.Support.ApproverToken},
+			{"auth.key_hash_secret", c.Auth.KeyHashSecret},
+		} {
+			if payoutToken == strings.TrimSpace(other.value) {
+				return fmt.Errorf("coordinator.payout_token must differ from %s", other.name)
+			}
+		}
 	}
 	if approverToken := strings.TrimSpace(c.Support.ApproverToken); approverToken != "" &&
 		approverToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
@@ -2644,6 +2688,7 @@ func rejectWalletSessionSecretReuse(c Config) error {
 	existing := []namedSecret{
 		{name: "coordinator.operator_key", value: strings.TrimSpace(c.Coordinator.OperatorKey)},
 		{name: "coordinator.service_token", value: strings.TrimSpace(c.Coordinator.ServiceToken)},
+		{name: "coordinator.payout_token", value: strings.TrimSpace(c.Coordinator.PayoutToken)},
 		{name: "admin.operator_key", value: strings.TrimSpace(c.Admin.OperatorKey)},
 		{name: "admin.replication_key", value: strings.TrimSpace(c.Admin.ReplicationKey)},
 		{name: "admin.read_key", value: strings.TrimSpace(c.Admin.ReadKey)},
@@ -2757,6 +2802,61 @@ func (c Config) Address() string {
 // the gateway is misconfigured; Validate guarantees ServiceToken is
 // non-empty, so this only returns "" if a future caller bypasses Load.
 func (c CoordinatorConfig) UpstreamCoordinatorBearer() string {
+	return c.ServiceToken
+}
+
+// MinPayoutTokenBytes is the minimum length of coordinator.payout_token.
+const MinPayoutTokenBytes = 32
+
+// validatePayoutToken checks coordinator.payout_token when it is set.
+func (c CoordinatorConfig) validatePayoutToken() error {
+	payoutToken := strings.TrimSpace(c.PayoutToken)
+	if payoutToken == "" {
+		return nil
+	}
+	if len([]byte(payoutToken)) < MinPayoutTokenBytes {
+		return fmt.Errorf("coordinator.payout_token must be at least %d bytes", MinPayoutTokenBytes)
+	}
+	if payoutTokenEntropyBitsPerByte(payoutToken) < 3.5 {
+		return fmt.Errorf("coordinator.payout_token is too repetitive: generate it with `openssl rand -hex 32`")
+	}
+	if payoutToken == strings.TrimSpace(c.ServiceToken) {
+		return fmt.Errorf("coordinator.payout_token must differ from coordinator.service_token")
+	}
+	if payoutToken == strings.TrimSpace(c.OperatorKey) {
+		return fmt.Errorf("coordinator.payout_token must differ from coordinator.operator_key")
+	}
+	return nil
+}
+
+// payoutTokenEntropyBitsPerByte is the Shannon entropy of s per byte, the
+// measure the coordinator's secret strength check uses.
+func payoutTokenEntropyBitsPerByte(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	var counts [256]int
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
+	}
+	n := float64(len(s))
+	bits := 0.0
+	for _, c := range counts {
+		if c > 0 {
+			p := float64(c) / n
+			bits -= p * math.Log2(p)
+		}
+	}
+	return bits
+}
+
+// PayoutRouteBearer returns the credential the gateway sends on the
+// coordinator seller-ledger and account payout routes: PayoutToken when set,
+// otherwise the general service token.
+func (c CoordinatorConfig) PayoutRouteBearer() string {
+	if payoutToken := strings.TrimSpace(c.PayoutToken); payoutToken != "" {
+		return payoutToken
+	}
 	return c.ServiceToken
 }
 

@@ -62,6 +62,11 @@
 #   T51 — coordinator overlay lowering C2 walls is validated                    -> FAIL
 #   T52 — non-stream wall must outlive coordinator request wall                 -> FAIL
 #   T53 — fresh registration mint surface without referral admission            -> FAIL
+#   T54 — coordinator payout token without gateway token or rollout flag        -> FAIL
+#   T55 — coordinator payout token with rollout flag, gateway unset              -> PASS
+#   T56 — gateway payout token without coordinator token                        -> FAIL
+#   T57 — payout token pairing inline match / mismatch / reuse                  -> PASS/FAIL
+#   T58 — internal listener settings (port clash, off without port, loopback gw) -> FAIL
 #
 # Run from repo root or any cwd: SCRIPT_DIR is derived from $0.
 # Skips with a noisy message if python3 is unavailable (the gate needs it).
@@ -1030,6 +1035,192 @@ EOF
   rm -rf "$wd"
 }
 
+# Insert "$3" as a child line of top-level section "$2" in "$1".
+add_section_line() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import sys
+path, section, line = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path).read().splitlines()
+out, done = [], False
+for l in lines:
+    out.append(l)
+    if not done and l == f"{section}:":
+        out.append(f"  {line}")
+        done = True
+if not done:
+    out += [f"{section}:", f"  {line}"]
+open(path, "w").write("\n".join(out) + "\n")
+PY
+}
+
+test_payout_token_coord_only_fails() {
+  local wd; wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_token: \"$HEX64C\""
+  run_check "$wd"
+  assert_exit 1 "T54 coordinator payout token without gateway token -> FAIL"
+  assert_contains "the coordinator would refuse every gateway payout-route call" "T54 message"
+  assert_absent "$HEX64C" "T54 no secret in output"
+  rm -rf "$wd"
+}
+
+test_payout_token_rollout_flag_passes() {
+  local wd; wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_token: \"$HEX64C\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_rollout: true"
+  run_check "$wd"
+  assert_exit 0 "T55 payout token with rollout flag, gateway unset -> PASS"
+  assert_contains "gateway_payout_rollout=true — rollout setting" "T55 rollout warning"
+  rm -rf "$wd"
+}
+
+test_payout_token_gateway_only_fails() {
+  local wd; wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/gateway.yaml" coordinator "payout_token: \"$HEX64C\""
+  run_check "$wd"
+  assert_exit 1 "T56 gateway payout token without coordinator token -> FAIL"
+  assert_contains "gateway coordinator.payout_token is set but coordinator auth.gateway_payout_token is not" "T56 message"
+  wd2="$(mk_workdir)"
+  write_gw "$wd2"; write_coord "$wd2" "\"$HEX64\""
+  add_section_line "$wd2/coordinator.yaml" auth "gateway_payout_rollout: true"
+  run_check "$wd2"
+  assert_exit 1 "T56 rollout flag without coordinator token -> FAIL"
+  assert_contains "requires auth.gateway_payout_token" "T56 flag message"
+  rm -rf "$wd" "$wd2"
+}
+
+test_payout_token_pairing() {
+  local wd; wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_token: \"$HEX64C\""
+  add_section_line "$wd/gateway.yaml" coordinator "payout_token: \"$HEX64C\""
+  run_check "$wd"
+  assert_exit 0 "T57 payout token pairing inline match -> PASS"
+  assert_contains "payout_token == coordinator auth.gateway_payout_token: match" "T57 match message"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_token: \"$HEX64C\""
+  add_section_line "$wd/gateway.yaml" coordinator "payout_token: \"${HEX64C%?}c\""
+  run_check "$wd"
+  assert_exit 1 "T57 payout token pairing inline mismatch -> FAIL"
+  assert_contains "cross-component credential pairing is broken" "T57 mismatch message"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_token: \"$HEX64B\""
+  add_section_line "$wd/gateway.yaml" coordinator "payout_token: \"$HEX64B\""
+  run_check "$wd"
+  assert_exit 1 "T57 payout token equal to service token -> FAIL"
+  assert_absent "$HEX64B" "T57 no secret in output"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_token: env:CDC_TEST_COORD_PAYOUT"
+  add_section_line "$wd/gateway.yaml" coordinator "payout_token: env:CDC_TEST_GW_PAYOUT"
+  run_check "$wd"
+  assert_exit 1 "T57 payout token pairing unprovable -> FAIL"
+  assert_contains "C2C_GATEWAY_PAYOUT_TOKEN_SHA256 must contain" "T57 unverified message"
+  run_check "$wd" C2C_GATEWAY_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256" C2C_COORD_PAYOUT_TOKEN_SHA256="$HEX64B_SHA256"
+  assert_exit 1 "T57 payout token pairing proof mismatch -> FAIL"
+  run_check "$wd" C2C_GATEWAY_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256" C2C_COORD_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256"
+  assert_exit 0 "T57 payout token pairing proof match -> PASS"
+  # The gateway env value is empty: it sends its service token, so without
+  # the rollout flag the coordinator would refuse it.
+  run_check "$wd" C2C_GATEWAY_PAYOUT_TOKEN_SHA256=empty C2C_COORD_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256"
+  assert_exit 1 "T57 gateway payout env empty, no rollout flag -> FAIL"
+  assert_contains "gateway coordinator.payout_token is not" "T57 empty gateway message"
+  run_check "$wd" C2C_GATEWAY_PAYOUT_TOKEN_SHA256=absent C2C_COORD_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256"
+  assert_exit 1 "T57 gateway payout env name absent -> FAIL"
+  assert_contains "the gateway would refuse to load" "T57 absent gateway message"
+  run_check "$wd" C2C_GATEWAY_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256" C2C_COORD_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256" C2C_COORD_SERVICE_TOKEN_SHA256="$HEX64C_SHA256"
+  assert_exit 1 "T57 coordinator payout proof equals service proof -> FAIL"
+  assert_contains "resolves to the same value as" "T57 payout equals service message"
+  run_check "$wd" C2C_GATEWAY_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256" C2C_COORD_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256" C2C_COORD_OPERATOR_KEY_SHA256="$HEX64C_SHA256"
+  assert_exit 1 "T57 coordinator payout proof equals operator proof -> FAIL"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_token: env:CDC_TEST_COORD_PAYOUT"
+  add_section_line "$wd/coordinator.yaml" auth "gateway_payout_rollout: true"
+  add_section_line "$wd/gateway.yaml" coordinator "payout_token: env:CDC_TEST_GW_PAYOUT"
+  run_check "$wd" C2C_GATEWAY_PAYOUT_TOKEN_SHA256=empty C2C_COORD_PAYOUT_TOKEN_SHA256="$HEX64C_SHA256"
+  assert_exit 0 "T57 gateway payout env empty with rollout flag -> PASS"
+  rm -rf "$wd"
+}
+
+test_internal_listener_settings() {
+  local wd; wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" listen "internal_port: 8445"
+  run_check "$wd"
+  assert_exit 0 "T58 internal listener with rollout default -> PASS"
+  assert_contains "listen.internal_port=8445" "T58 ok message"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" listen "internal_routes_on_public_ports: false"
+  run_check "$wd"
+  assert_exit 1 "T58 public routes off without internal port -> FAIL"
+  assert_contains "requires listen.internal_port" "T58 off-without-port message"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" listen "internal_port: 8444"
+  run_check "$wd"
+  assert_exit 1 "T58 internal port equal to provider port -> FAIL"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" listen "internal_port: 8445"
+  add_section_line "$wd/coordinator.yaml" listen "internal_routes_on_public_ports: false"
+  add_section_line "$wd/gateway.yaml" coordinator "buyer_url: http://127.0.0.1:8443"
+  run_check "$wd"
+  assert_exit 1 "T58 loopback gateway with public routes off -> FAIL"
+  assert_contains "gateway coordinator.buyer_url points straight at coordinator port 8443" "T58 loopback gateway message"
+  rm -rf "$wd"
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" listen "internal_port: 8445"
+  add_section_line "$wd/coordinator.yaml" listen "internal_bind_address: localhost"
+  run_check "$wd"
+  assert_exit 1 "T58 internal bind address by name -> FAIL"
+  assert_contains "must be a loopback IP address" "T58 bind address message"
+  rm -rf "$wd"
+
+  local alias_url
+  for alias_url in "http://[::ffff:127.0.0.1]:8443" "http://localhost.:8444" "http://127.0.0.2:8443" "http://0.0.0.0:8444"; do
+    wd="$(mk_workdir)"
+    write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+    add_section_line "$wd/coordinator.yaml" listen "internal_port: 8445"
+    add_section_line "$wd/coordinator.yaml" listen "internal_routes_on_public_ports: off"
+    add_section_line "$wd/gateway.yaml" coordinator "operator_url: $alias_url"
+    run_check "$wd"
+    assert_exit 1 "T58 loopback alias $alias_url with public routes off -> FAIL"
+    assert_contains "gateway coordinator.operator_url points straight at coordinator port" "T58 loopback alias message"
+    rm -rf "$wd"
+  done
+
+  wd="$(mk_workdir)"
+  write_gw "$wd"; write_coord "$wd" "\"$HEX64\""
+  add_section_line "$wd/coordinator.yaml" listen "internal_port: 8445"
+  add_section_line "$wd/coordinator.yaml" listen "internal_routes_on_public_ports: false"
+  add_section_line "$wd/gateway.yaml" coordinator "buyer_url: https://coordinator-link.example:8448"
+  run_check "$wd"
+  assert_exit 0 "T58 linked gateway with public routes off -> PASS"
+  rm -rf "$wd"
+}
+
 # ---- run -------------------------------------------------------------------
 
 echo "== check-deploy-config.sh tests =="
@@ -1090,6 +1281,11 @@ test_provider_http_below_stream_ceiling_fails
 test_coordinator_overlay_lowering_c2_walls_fails
 test_non_stream_wall_must_outlive_coordinator_wall_fails
 test_fresh_registration_surface_requires_referral_admission
+test_payout_token_coord_only_fails
+test_payout_token_rollout_flag_passes
+test_payout_token_gateway_only_fails
+test_payout_token_pairing
+test_internal_listener_settings
 
 echo
 echo "== summary =="

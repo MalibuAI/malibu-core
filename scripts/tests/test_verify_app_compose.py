@@ -215,11 +215,11 @@ class VerifyAppComposeTest(unittest.TestCase):
             errs = vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0]
             self.assertTrue(any(KP_PIN_ERR in e for e in errs), errs)
 
-    def test_expected_envs_are_the_documented_nineteen(self) -> None:
-        self.assertEqual(len(GOOD["allowed_envs"]), 19)
+    def test_expected_envs_are_the_documented_twenty(self) -> None:
+        self.assertEqual(len(GOOD["allowed_envs"]), 20)
         self.assertIn("COORDINATOR_CLIENT_CERT_PEM", GOOD["allowed_envs"])
         self.assertIn("COORDINATOR_CLIENT_KEY_PEM", GOOD["allowed_envs"])
-        for name in ("DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"):
+        for name in ("DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256", "COORDINATOR_PAYOUT_TOKEN"):
             self.assertIn(name, GOOD["allowed_envs"])
         # Gone with the RTMR3 event (dstack 0.6): never an allowed env.
         self.assertNotIn("DB_IMPORT_EVENT_SOCKET", GOOD["allowed_envs"])
@@ -232,13 +232,13 @@ class VerifyAppComposeTest(unittest.TestCase):
         self.assertEqual(len(envs), 16)
         errs = errors_for(mutated(allowed_envs=envs))
         self.assertTrue(any("allowed_envs must be exactly" in e for e in errs), errs)
-        hint = [e for e in errs if e.startswith("allowed_envs lacks the optional import names")]
+        hint = [e for e in errs if e.startswith("allowed_envs lacks the optional names")]
         self.assertEqual(len(hint), 1, errs)
-        self.assertIn("['DB_IMPORT_KEY', 'DB_IMPORT_SHA256', 'DB_IMPORT_URL']", hint[0])
+        self.assertIn("['COORDINATOR_PAYOUT_TOKEN', 'DB_IMPORT_KEY', 'DB_IMPORT_SHA256', 'DB_IMPORT_URL']", hint[0])
         self.assertIn("EMPTY values", hint[0])
         # Only the optional names trigger the hint.
         errs = errors_for(mutated(allowed_envs=GOOD["allowed_envs"][1:]))
-        self.assertFalse(any("lacks the optional import names" in e for e in errs), errs)
+        self.assertFalse(any("lacks the optional names" in e for e in errs), errs)
 
     def test_escaped_required_ref_is_not_a_reference(self) -> None:
         self.assertEqual(vac.expected_allowed_envs("x: $${NOT_A_REF:?x}\ny: ${REQ:?x}\n"), {"REQ"})

@@ -149,7 +149,16 @@ type routerBackendManager struct {
 	flopProofOnce sync.Once
 	flopProofCh   chan flopProofSubmission
 
+	imageFetcher *routedImageFetcher
+
 	seller atomic.Pointer[sellerRouting]
+}
+
+func (m *routerBackendManager) activeImageFetcher() *routedImageFetcher {
+	if m != nil && m.imageFetcher != nil {
+		return m.imageFetcher
+	}
+	return defaultRoutedImageFetcher
 }
 
 type flopProofSubmission struct {
@@ -3588,6 +3597,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 	}
+	// Never perform outside-enclave gateway image fetches on TEE or privacy-routed requests.
+	if trustTierFromContext(r.Context()) == trustTierTEE || sortMode == sortModePrivacy {
+		falseVal := false
+		modelCfg.InlineRemoteImageURLs = &falseVal
+	}
 	prefixKey := s.routerBackend.prefixAffinityKeyForRequest(subject, modelCfg, r, chat)
 	var (
 		targets              []routedUpstreamTarget
@@ -3752,11 +3766,6 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	var nativeHints *anthropicNativeHints
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		nativeHints = adapter.nativeHints
-	}
-	// Never perform outside-enclave gateway image fetches on TEE or privacy-routed requests.
-	if trustTierFromContext(r.Context()) == trustTierTEE || sortMode == sortModePrivacy {
-		falseVal := false
-		modelCfg.InlineRemoteImageURLs = &falseVal
 	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
@@ -4219,7 +4228,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// holds and offline-admitted journal holds cleanly on error or disconnect.
 	var remoteImageCache map[string]string
 	if modelCfg.EffectiveInlineRemoteImageURLs() {
-		inlinedBody, cache, fetchErr := inlineRoutedRemoteImages(r.Context(), subject.AccountID, upstreamBody)
+		inlinedBody, cache, fetchErr := s.routerBackend.activeImageFetcher().inline(r.Context(), subject.AccountID, upstreamBody)
 		if fetchErr != nil {
 			if r.Context().Err() != nil {
 				if earlySSE != nil && earlySSE.isCommitted() {

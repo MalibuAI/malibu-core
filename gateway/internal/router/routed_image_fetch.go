@@ -29,24 +29,37 @@ const (
 	routedMaxInlinedUpstreamBodyBytes     = 48 << 20
 )
 
+type routedImageFetcher struct {
+	allowHTTP   bool
+	anyPort     bool
+	addrAllowed func(netip.Addr) bool
+	resolver    interface {
+		LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+	}
+	transport *http.Transport
+}
+
+func newDefaultRoutedImageFetcher() *routedImageFetcher {
+	f := &routedImageFetcher{
+		allowHTTP:   false,
+		anyPort:     false,
+		addrAllowed: func(a netip.Addr) bool { return !isForbiddenRoutedImageIP(a) },
+		resolver:    net.DefaultResolver,
+	}
+	f.transport = f.newTransport()
+	return f
+}
+
 var (
 	errRoutedImageRedirectRefused        = errors.New("remote image redirect refused")
 	errRoutedImageDialRefused            = errors.New("remote image destination address refused")
 	errRoutedImageFetchTooManyConcurrent = errors.New("too many concurrent remote image fetches for account")
 	errRoutedImageFetchBusy              = errors.New("remote image fetcher is temporarily busy")
 
-	routedImageTransport  = newRoutedImageTransport()
-	routedImageFetchSem   = make(chan struct{}, routedImageFetchConcurrency)
-	routedImageAcctMu     sync.Mutex
-	routedImageAcctActive = make(map[string]int)
-
-	// Test seams, set only by this package's tests.
-	routedImageFetchAllowHTTP   = false
-	routedImageFetchAnyPort     = false
-	routedImageFetchAddrAllowed = func(a netip.Addr) bool { return !isForbiddenRoutedImageIP(a) }
-	routedImageResolver         interface {
-		LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
-	} = net.DefaultResolver
+	defaultRoutedImageFetcher = newDefaultRoutedImageFetcher()
+	routedImageFetchSem       = make(chan struct{}, routedImageFetchConcurrency)
+	routedImageAcctMu         sync.Mutex
+	routedImageAcctActive     = make(map[string]int)
 )
 
 func acquireRoutedImageAccountSlot(accountID string) (func(), bool) {
@@ -75,14 +88,22 @@ func acquireRoutedImageAccountSlot(accountID string) (func(), bool) {
 	}, true
 }
 
-func dialCheckedRoutedImageAddr(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+func (f *routedImageFetcher) dialCheckedAddr(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, routedImageFetchPerURLTimeout)
 	defer cancel()
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	ips, err := routedImageResolver.LookupNetIP(ctx, "ip", host)
+	resolver := f.resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	addrAllowed := f.addrAllowed
+	if addrAllowed == nil {
+		addrAllowed = func(a netip.Addr) bool { return !isForbiddenRoutedImageIP(a) }
+	}
+	ips, err := resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +111,7 @@ func dialCheckedRoutedImageAddr(ctx context.Context, dialer *net.Dialer, network
 		return nil, errRoutedImageDialRefused
 	}
 	for _, ip := range ips {
-		if !routedImageFetchAddrAllowed(ip) {
+		if !addrAllowed(ip) {
 			return nil, errRoutedImageDialRefused
 		}
 	}
@@ -108,7 +129,7 @@ func dialCheckedRoutedImageAddr(ctx context.Context, dialer *net.Dialer, network
 	return nil, lastErr
 }
 
-func newRoutedImageTransport() *http.Transport {
+func (f *routedImageFetcher) newTransport() *http.Transport {
 	dialer := &net.Dialer{Timeout: routedImageFetchPerURLTimeout, KeepAlive: 15 * time.Second}
 	tr := cloneTransportWithHeaderTimeout(routedImageFetchPerURLTimeout)
 	tr.Proxy = nil
@@ -119,19 +140,23 @@ func newRoutedImageTransport() *http.Transport {
 	tr.TLSHandshakeTimeout = 5 * time.Second
 	tr.MaxResponseHeaderBytes = routedImageMaxRespHeaderBytes
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialCheckedRoutedImageAddr(ctx, dialer, network, addr)
+		return f.dialCheckedAddr(ctx, dialer, network, addr)
 	}
 	return tr
 }
 
-func routedImageHTTPClient() *http.Client {
+func (f *routedImageFetcher) httpClient() *http.Client {
+	tr := f.transport
+	if tr == nil {
+		tr = f.newTransport()
+	}
 	return &http.Client{
-		Transport:     routedImageTransport,
-		CheckRedirect: checkRoutedImageRedirect,
+		Transport:     tr,
+		CheckRedirect: f.checkRedirect,
 	}
 }
 
-func validateRoutedImageFetchURL(rawURL string) error {
+func (f *routedImageFetcher) validateURL(rawURL string) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return errRoutedUnsupportedMedia
@@ -141,8 +166,8 @@ func validateRoutedImageFetchURL(rawURL string) error {
 		return errRoutedUnsupportedMedia
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme == "http" && routedImageFetchAllowHTTP {
-		// Allowed strictly in package unit tests using httptest.
+	if scheme == "http" && f.allowHTTP {
+		// Allowed strictly by test-constructed routedImageFetcher instances.
 	} else if scheme == "https" {
 		if _, err := validateRoutedImageURL(trimmed, true, nil); err != nil {
 			return errRoutedUnsupportedMedia
@@ -150,7 +175,7 @@ func validateRoutedImageFetchURL(rawURL string) error {
 	} else {
 		return errRoutedUnsupportedMedia
 	}
-	if !routedImageFetchAnyPort {
+	if !f.anyPort {
 		if p := u.Port(); p != "" && p != "443" {
 			return errRoutedUnsupportedMedia
 		}
@@ -158,14 +183,14 @@ func validateRoutedImageFetchURL(rawURL string) error {
 	return nil
 }
 
-func checkRoutedImageRedirect(req *http.Request, via []*http.Request) error {
+func (f *routedImageFetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > routedImageFetchMaxRedirects {
 		return errRoutedImageRedirectRefused
 	}
 	if req.URL == nil {
 		return errRoutedImageRedirectRefused
 	}
-	if err := validateRoutedImageFetchURL(req.URL.String()); err != nil {
+	if err := f.validateURL(req.URL.String()); err != nil {
 		return errRoutedImageRedirectRefused
 	}
 	req.Header.Del("Authorization")
@@ -184,8 +209,8 @@ func detectAllowedImageMIME(data []byte) (string, bool) {
 	}
 }
 
-func fetchAndInlineImageURL(parentCtx context.Context, client *http.Client, rawURL string, maxBytes int64) (string, int64, error) {
-	if err := validateRoutedImageFetchURL(rawURL); err != nil {
+func (f *routedImageFetcher) fetchAndInline(parentCtx context.Context, client *http.Client, rawURL string, maxBytes int64) (string, int64, error) {
+	if err := f.validateURL(rawURL); err != nil {
 		return "", 0, err
 	}
 	if maxBytes <= 0 {
@@ -456,15 +481,15 @@ func transformRoutedRemoteImages(
 	return json.Marshal(root)
 }
 
-// inlineRoutedRemoteImages fetches, verifies, and base64-inlines all remote
-// image URLs in rawBody once per request, returning the updated body and a
-// read-only cache for secondary/hedged/seller rebuilds.
-func inlineRoutedRemoteImages(ctx context.Context, accountID string, rawBody []byte) ([]byte, map[string]string, error) {
+// inline fetches, verifies, and base64-inlines all remote image URLs in
+// rawBody once per request, returning the updated body and a read-only cache
+// for secondary/hedged/seller rebuilds.
+func (f *routedImageFetcher) inline(ctx context.Context, accountID string, rawBody []byte) ([]byte, map[string]string, error) {
 	urlCache := make(map[string]string)
 	sizeCache := make(map[string]int64)
 	fetchCtx, cancel := context.WithTimeout(ctx, routedImageFetchTotalTimeout)
 	defer cancel()
-	client := routedImageHTTPClient()
+	client := f.httpClient()
 	var releaseAcct func()
 	defer func() {
 		if releaseAcct != nil {
@@ -486,7 +511,7 @@ func inlineRoutedRemoteImages(ctx context.Context, accountID string, rawBody []b
 			}
 			releaseAcct = rel
 		}
-		dataURI, decodedLen, err := fetchAndInlineImageURL(fetchCtx, client, rawURL, remaining)
+		dataURI, decodedLen, err := f.fetchAndInline(fetchCtx, client, rawURL, remaining)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", 0, ctx.Err()
@@ -513,6 +538,11 @@ func inlineRoutedRemoteImages(ctx context.Context, accountID string, rawBody []b
 		return out, nil, nil
 	}
 	return out, urlCache, nil
+}
+
+// inlineRoutedRemoteImages uses the immutable production fetcher.
+func inlineRoutedRemoteImages(ctx context.Context, accountID string, rawBody []byte) ([]byte, map[string]string, error) {
+	return defaultRoutedImageFetcher.inline(ctx, accountID, rawBody)
 }
 
 // assertNoRawRemoteImageURLs fails closed if any non-data image_url remains

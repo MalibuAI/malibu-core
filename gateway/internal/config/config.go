@@ -273,12 +273,17 @@ type RouterBackendDiscoveryConfig struct {
 	DefaultContextWindow   int                                  `yaml:"default_context_window,omitempty" json:"default_context_window,omitempty"`
 	Sources                []RouterBackendDiscoverySourceConfig `yaml:"sources,omitempty" json:"sources,omitempty"`
 	// HideCatalogDuplicates (default true) keeps a discovered relay model off
-	// /v1/models and out of routing when its id is an alias spelling of a
-	// static or snapshot model: the same name after dropping any org prefix
-	// and ignoring case and punctuation (z-ai/glm-5.3 for glm-5.3,
-	// qwen-3-8-27b for qwen3.8-27b), or that model's upstream_id. Relay-only
-	// models with no catalog twin are unaffected; bound those with
-	// allowlist / blocklist. Set false to list such duplicates again.
+	// /v1/models and out of routing (a request for it gets 404) when it is an
+	// alias spelling of a static or snapshot model: the same name as that
+	// model's id or an alias after dropping any org prefix and ignoring case
+	// and punctuation (z-ai/glm-5.3 for glm-5.3, qwen-3-8-27b for
+	// qwen3.8-27b), or the upstream_id of one of its plaintext legs on a
+	// discovery source. Ids with characters outside [A-Za-z0-9._:/-] are never
+	// hidden. An exact (non-wildcard) allowlist entry keeps that one id
+	// listed. Hidden ids are logged when the set changes. Relay-only models
+	// with no configured twin are unaffected; bound those with allowlist /
+	// blocklist. Set false to restore the previous merge. Older gateway
+	// versions refuse this key: remove it before a rollback.
 	HideCatalogDuplicates *bool `yaml:"hide_catalog_duplicates,omitempty" json:"hide_catalog_duplicates,omitempty"`
 }
 

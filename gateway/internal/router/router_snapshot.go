@@ -263,6 +263,18 @@ func mergeBaseAndDiscoveredModelsWithPresence(
 	presenceByLowerID map[string]discoveredFieldPresence,
 	enrichStaticModels bool,
 ) ([]config.RouterBackendModelConfig, int) {
+	return mergeBaseAndDiscoveredModelsFiltered(base, discovered, presenceByLowerID, enrichStaticModels, nil)
+}
+
+// mergeBaseAndDiscoveredModelsFiltered is the merge with an optional skip
+// rule for discovered entries that would otherwise be added as new models
+// (router_discovery_bounds.go). It never skips or alters base models.
+func mergeBaseAndDiscoveredModelsFiltered(
+	base, discovered []config.RouterBackendModelConfig,
+	presenceByLowerID map[string]discoveredFieldPresence,
+	enrichStaticModels bool,
+	skipAdded func(config.RouterBackendModelConfig) bool,
+) ([]config.RouterBackendModelConfig, int) {
 	merged := make([]config.RouterBackendModelConfig, 0, len(base)+len(discovered))
 	discByLower := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
 	discByNorm := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
@@ -333,6 +345,9 @@ func mergeBaseAndDiscoveredModelsWithPresence(
 			continue
 		}
 		if _, exists := seenNorm[dn]; exists {
+			continue
+		}
+		if skipAdded != nil && skipAdded(d) {
 			continue
 		}
 		seenLower[dl] = struct{}{}
@@ -518,7 +533,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		}
 	}
 	if dryRun {
-		merged, added := mergeBaseAndDiscoveredModelsBounded(snap.Models, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery)
+		merged, added, _ := mergeBaseAndDiscoveredModelsBounded(m.cfg, snap.Models, m.discoveredModels, m.discoveredPresence)
 		return RouterSnapshotStatus{
 			Enabled:         true,
 			SnapshotVersion: snap.Version,
@@ -542,7 +557,8 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		prevSlots = cur.modelSlots
 	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
-	merged, added := mergeBaseAndDiscoveredModelsBounded(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, m.baseModels, m.discoveredModels, m.discoveredPresence)
+	m.logHiddenDiscoveryDuplicates(hidden)
 	next := buildRouterBackendState(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),

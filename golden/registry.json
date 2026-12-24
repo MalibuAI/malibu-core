@@ -235,6 +235,7 @@
         "gateway/internal/router/router_fallback_sort.go",
         "gateway/internal/router/stake_allowance.go",
         "gateway/internal/router/router_discovery.go",
+        "gateway/internal/router/router_discovery_bounds.go",
         "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",
         "gateway/internal/router/anthropic_messages.go",

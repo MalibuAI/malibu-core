@@ -48,7 +48,8 @@ func TestBuildRouterSnapshotCarriesZDRAndEnclaveCache(t *testing.T) {
 	if !m.ZDR || !m.EHBPEnclaveCache || !m.EHBPEnabled || m.BaseURL != "https://up.example.test/v1" {
 		t.Fatalf("snapshot dropped zdr/ehbp_enclave_cache: %+v", m)
 	}
-	// The decoded model must pass the gateway's own validator once hydrated.
+	// The decoded model must pass the gateway's model validator (credential
+	// hydration and host pairing are re-checked by the gateway at load).
 	if err := config.ValidateRouterBackendModels(config.RouterBackendConfig{}, doc.Models); err != nil {
 		t.Fatalf("gateway rejects generated snapshot model: %v", err)
 	}
@@ -70,16 +71,17 @@ func TestBuildRouterSnapshotCarriesZDRAndEnclaveCache(t *testing.T) {
 		t.Fatalf("per-upstream zdr must still round-trip: %+v", m.Upstreams)
 	}
 
-	bad := map[string]string{
-		"unknown key":                    `{"routes":{"acme/widget-1":{"upstream_id":"x","base_url":"https://up.example.test","zdr_all":true}}}`,
-		"zdr with upstreams":             `{"routes":{"acme/widget-1":{"zdr":true,"upstreams":[{"base_url":"https://up.example.test"}]}}}`,
-		"zdr without base_url":           `{"routes":{"acme/widget-1":{"upstream_id":"x","zdr":true}}}`,
-		"enclave cache without ehbp":     `{"routes":{"acme/widget-1":{"upstream_id":"x","base_url":"https://up.example.test","ehbp_enclave_cache":true}}}`,
-		"enclave cache without ehbp url": `{"routes":{"acme/widget-1":{"upstream_id":"x","base_url":"https://up.example.test","ehbp_enabled":true,"ehbp_enclave_cache":true}}}`,
+	bad := map[string][2]string{
+		"unknown key":                    {`{"routes":{"acme/widget-1":{"upstream_id":"x","base_url":"https://up.example.test","zdr_all":true}}}`, "unknown field"},
+		"zdr with upstreams":             {`{"routes":{"acme/widget-1":{"zdr":true,"upstreams":[{"base_url":"https://up.example.test"}]}}}`, "zdr applies only"},
+		"zdr without base_url":           {`{"routes":{"acme/widget-1":{"upstream_id":"x","zdr":true}}}`, "zdr applies only"},
+		"enclave cache without ehbp":     {`{"routes":{"acme/widget-1":{"upstream_id":"x","base_url":"https://up.example.test","ehbp_enclave_cache":true}}}`, "ehbp_enclave_cache requires"},
+		"enclave cache without ehbp url": {`{"routes":{"acme/widget-1":{"upstream_id":"x","base_url":"https://up.example.test","ehbp_enabled":true,"ehbp_enclave_cache":true}}}`, "ehbp_enclave_cache requires"},
 	}
-	for name, topo := range bad {
-		if _, _, err := BuildRouterSnapshot(reg, []byte(topo), opts); err == nil {
-			t.Errorf("%s: expected error", name)
+	for name, tc := range bad {
+		_, _, err := BuildRouterSnapshot(reg, []byte(tc[0]), opts)
+		if err == nil || !strings.Contains(err.Error(), tc[1]) {
+			t.Errorf("%s: want error containing %q, got %v", name, tc[1], err)
 		}
 	}
 }
@@ -95,14 +97,21 @@ func TestRepositoryRouterMetadataIsURLFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, needle := range []string{"://", "http:", "https:", "base_url", "upstream", "api_key", "ehbp_inbound_token", "ehbp_upstream_url", "zdr", "ehbp_enclave_cache"} {
+	for _, needle := range []string{"://", "http:", "https:"} {
 		if bytes.Contains(bytes.ToLower(raw), []byte(needle)) {
-			t.Fatalf("%s must not contain %q", routerMetadataFile, needle)
+			t.Fatalf("%s must not contain a URL (%q)", routerMetadataFile, needle)
 		}
 	}
 	var doc routerMetadataDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
+	}
+	for _, m := range doc.Models {
+		for _, k := range []string{"base_url", "upstreams", "upstream_id", "api_key", "ehbp_inbound_token", "ehbp_upstream_url", "zdr", "ehbp_enclave_cache", "ehbp_enabled"} {
+			if _, ok := m[k]; ok {
+				t.Fatalf("%s model %v must not carry host-side key %q", routerMetadataFile, m["id"], k)
+			}
+		}
 	}
 	if doc.SchemaVersion != routerMetadataSchema || doc.TargetSchemaVersion != routerSnapshotSchemaV1 || len(doc.Models) == 0 {
 		t.Fatalf("unexpected metadata header: %s %s %d", doc.SchemaVersion, doc.TargetSchemaVersion, len(doc.Models))
@@ -195,8 +204,18 @@ func TestSnapshotRoutesPipelineFromRepositoryCatalog(t *testing.T) {
 		}
 	}
 
-	// A partial topology still succeeds but names each uncovered model.
-	partial := `{"routes":{"z-ai/glm-5.3-flash":{"upstream_id":"x","upstreams":[{"base_url":"https://relay.example.test/v1"}]}}}`
+	// A partial topology (one route) still succeeds but names each uncovered
+	// active routed model.
+	var routedIDs []string
+	for _, m := range reg.Models {
+		if m.Routed() && m.Status == statusActive {
+			routedIDs = append(routedIDs, m.ID)
+		}
+	}
+	if len(routedIDs) < 2 {
+		t.Skip("repository catalog has fewer than two active routed models")
+	}
+	partial := `{"routes":{"` + routedIDs[0] + `":{"upstream_id":"x","upstreams":[{"base_url":"https://relay.example.test/v1"}]}}}`
 	if err := os.WriteFile(topoPath, []byte(partial), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +224,7 @@ func TestSnapshotRoutesPipelineFromRepositoryCatalog(t *testing.T) {
 	if code := run([]string{"-root", root, "-snapshot-routes", topoPath, "-snapshot-out", outPath, "-snapshot-version", "43", "-snapshot-generated-at", "2026-12-10T00:00:00Z"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("partial topology exit %d: %s", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), `"deepseek/deepseek-v4-flash" has no route`) {
+	if !strings.Contains(stderr.String(), `"`+routedIDs[1]+`" has no route`) {
 		t.Fatalf("partial topology must name unrouted catalog models: %s", stderr.String())
 	}
 }

@@ -166,6 +166,11 @@ type PrepaidStripeConfig struct {
 	// subscription updates off; seat changes go through the API. Unset turns
 	// the portal route off.
 	UnlimitedPortalConfigurationID string `yaml:"unlimited_portal_configuration_id"`
+	// UnlimitedTrialCardListID is the Stripe Radar value list (rsl_..., item
+	// type card_fingerprint) that receives each card that had the $1 trial. A
+	// Radar rule on that list refuses the card before a second trial charge.
+	// Unset copies nothing; a reused card is then charged and refunded.
+	UnlimitedTrialCardListID string `yaml:"unlimited_trial_card_list_id"`
 }
 
 // Enabled reports whether Stripe card top-up is configured.
@@ -613,12 +618,16 @@ func (c Config) validatePrepaidStripe() error {
 	if v := strings.TrimSpace(s.UnlimitedPortalConfigurationID); v != "" && !stripePortalConfigIDPattern.MatchString(v) {
 		return fmt.Errorf("prepaid.stripe.unlimited_portal_configuration_id must be a Stripe portal configuration id (bpc_...)")
 	}
+	if v := strings.TrimSpace(s.UnlimitedTrialCardListID); v != "" && !stripeValueListIDPattern.MatchString(v) {
+		return fmt.Errorf("prepaid.stripe.unlimited_trial_card_list_id must be a Stripe Radar value list id (rsl_...)")
+	}
 	return nil
 }
 
 var (
 	stripePriceIDPattern        = regexp.MustCompile(`^price_[A-Za-z0-9]{1,200}$`)
 	stripePortalConfigIDPattern = regexp.MustCompile(`^bpc_[A-Za-z0-9]{1,200}$`)
+	stripeValueListIDPattern    = regexp.MustCompile(`^rsl_[A-Za-z0-9]{1,200}$`)
 )
 
 func (c Config) validatePrepaidTron() error {

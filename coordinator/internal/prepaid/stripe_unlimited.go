@@ -67,6 +67,9 @@ type UnlimitedCardStore interface {
 	GetUnlimitedSubscriptionByID(ctx context.Context, sub string) (billing.UnlimitedCardSubscription, bool, error)
 	GetUnlimitedInvoiceGrant(ctx context.Context, invoiceID string) (billing.UnlimitedInvoiceGrant, error)
 	UpsertUnlimitedSubscription(ctx context.Context, in billing.UnlimitedSubscriptionWrite, now time.Time) error
+	UnlistedUnlimitedTrialCards(ctx context.Context, listID string, limit int) ([]string, error)
+	MarkUnlimitedTrialCardListed(ctx context.Context, listID, fingerprint string) error
+	RecordUnlimitedTrialCardRefused(ctx context.Context, customerID, fingerprint, chargeID string, at time.Time) (bool, error)
 	SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, now time.Time) error
 	SetUnlimitedSubscriptionStatusAt(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, canceledAtMs, eventTimeMs int64, now time.Time) error
 	RecordUnlimitedSubscriptionEvent(ctx context.Context, ev billing.UnlimitedSubscriptionEvent, now time.Time) error
@@ -199,7 +202,7 @@ func formatCentsUSD(c int64) string { return fmt.Sprintf("$%d.%02d", c/100, c%10
 func unlimitedRenewalText(mode string, seats int, netCents, subtotalCents int64) string {
 	switch mode {
 	case billing.UnlimitedModeTrial:
-		return fmt.Sprintf("You pay %s today for a 24-hour trial. Unless you cancel before it ends, your card is then charged %s every month until you cancel. Cancel any time in Malibu Console.",
+		return fmt.Sprintf("You pay %s today for a 24-hour trial. Unless you cancel before it ends, your card is then charged %s every month until you cancel. Cancel any time in Malibu Console. One trial per card.",
 			formatCentsUSD(billing.UnlimitedTrialFeeCents), formatCentsUSD(billing.UnlimitedCardPriceCents(billing.UnlimitedModeMonthly, 1)))
 	case billing.UnlimitedModeAnnual:
 		if netCents > 0 && netCents < subtotalCents {
@@ -380,6 +383,9 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 		checkoutReq.StripeCouponID = resv.StripeCoupon
 		checkoutReq.PromoReservationID = strconv.FormatInt(resv.ID, 10)
 		checkoutReq.RenewalText = unlimitedRenewalText(req.Mode, req.Seats, resv.NetCents, resv.SubtotalCents)
+	}
+	if req.Mode == billing.UnlimitedModeTrial && strings.TrimSpace(s.cfg.Stripe.UnlimitedTrialCardListID) != "" {
+		checkoutReq.RenewalText += " Cards already used for a trial will be declined."
 	}
 	sess, err := s.stripeClient.CreateUnlimitedCheckoutSession(ctx, checkoutReq)
 	if err != nil {

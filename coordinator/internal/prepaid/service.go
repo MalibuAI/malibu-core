@@ -188,7 +188,11 @@ type Service struct {
 	// cardLookups allows one card lookup pass at a time; background counts the
 	// goroutines Run waits for. cardHoldReport serializes hold reports, and
 	// cardHoldsReportedAt belongs to the tick.
-	cardLookups         sync.Mutex
+	cardLookups sync.Mutex
+	// trialCards allows one trial card pass at a time and guards
+	// trialCardsRetryAt, before which no pass runs after a failure.
+	trialCards          sync.Mutex
+	trialCardsRetryAt   time.Time
 	background          sync.WaitGroup
 	cardHoldReport      sync.Mutex
 	cardHoldsReportedAt time.Time
@@ -369,6 +373,7 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	if ss, ok := s.store.(StripeStore); ok && s.stripeOpen() {
 		s.startCardLookups(ctx, ss)
+		s.startTrialCardListing(ctx)
 		s.reconcileAutoRecharges(ctx, ss)
 	}
 	s.reportCardHoldsIfDue(ctx)

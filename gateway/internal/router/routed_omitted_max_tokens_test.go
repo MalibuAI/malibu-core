@@ -214,6 +214,7 @@ func TestRoutedOmittedMaxTokensCapsUpstreamAndHoldTogether(t *testing.T) {
 		{"chat streaming explicit", "/v1/chat/completions", `{"model":"acme/big-out","stream":true,"max_tokens":40000,` + msg + `}`, 40000},
 		{"chat explicit max_tokens above default", "/v1/chat/completions", `{"model":"acme/big-out","max_tokens":50000,` + msg + `}`, 50000},
 		{"chat explicit max_completion_tokens at ceiling", "/v1/chat/completions", `{"model":"acme/big-out","max_completion_tokens":65536,` + msg + `}`, 65536},
+		{"chat null max_tokens with explicit max_completion_tokens", "/v1/chat/completions", `{"model":"acme/big-out","max_tokens":null,"max_completion_tokens":20000,` + msg + `}`, 20000},
 		{"chat explicit below default", "/v1/chat/completions", `{"model":"acme/big-out","max_tokens":100,` + msg + `}`, 100},
 		{"chat explicit above ceiling is clamped", "/v1/chat/completions", `{"model":"acme/big-out","max_tokens":100000,` + msg + `}`, 65536},
 		{"chat omitted on low-ceiling model", "/v1/chat/completions", `{"model":"acme/small-out",` + msg + `}`, 4096},

@@ -62,3 +62,42 @@ func TestHandler_PayoutAccountRoutesUsePayoutAccountCredentials(t *testing.T) {
 		})
 	}
 }
+
+// A non-canonical path that cleans to a payout-account route never opens with
+// the general gateway token once a payout token is set, through a ServeMux
+// like the coordinator's, for any method (ServeMux does not clean CONNECT).
+func TestHandler_PayoutAccountNonCanonicalPathsRefuseGeneralToken(t *testing.T) {
+	const svcTok, payoutTok = "gw-secret-token", "gw-payout-token"
+	h := NewHandler(Deps{
+		GatewayServiceToken:      svcTok,
+		PayoutAccountCredentials: auth.GatewayRouteCredentials{Tokens: []string{payoutTok}},
+		Store:                    openTestBillingStore(t),
+		Logger:                   zerolog.Nop(),
+		Now:                      func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+	})
+	mux := http.NewServeMux()
+	mux.Handle(AffiliatePrefix, h)
+	mux.Handle(PayoutAccountPrefix, h)
+	paths := []string{
+		"/internal//payout-account/summary",
+		AffiliatePrefix + "../payout-account/summary",
+		PayoutAccountPrefix + "./summary",
+		PayoutAccountPrefix + "x/../summary",
+		"/internal/payout-account//summary",
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodConnect} {
+		for _, p := range paths {
+			req := httptest.NewRequest(http.MethodGet, "http://coordinator.test/", nil)
+			req.Method = method
+			req.URL.Path = p
+			req.RequestURI = p
+			req.Header.Set("Authorization", "Bearer "+svcTok)
+			req.Header.Set(AccountIDHeader, "acct_tok_1")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code == http.StatusOK {
+				t.Fatalf("%s %s opened with the general token: %s", method, p, rec.Body.String())
+			}
+		}
+	}
+}

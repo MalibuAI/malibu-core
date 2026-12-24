@@ -100,3 +100,58 @@ func TestSellerLedgerOperatorKeyEqualToPayoutTokenRefused(t *testing.T) {
 		t.Fatalf("track: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// Operator-only seller-ledger routes never open with a gateway credential,
+// whichever token the gateway credentials hold.
+func TestSellerLedgerOperatorRoutesRefuseGatewayCredentials(t *testing.T) {
+	const svcTok, payoutTok, opKey = "svc-token-test", "payout-token-test", "operator-key-test"
+	h := newSellerLedgerTokenTestHandler(t, auth.GatewayRouteCredentials{Tokens: []string{payoutTok}, RolloutToken: svcTok})
+	bodies := map[string]map[string]any{
+		"track":    {"seller_account_id": "s1", "track": "open", "reason": "x"},
+		"unfreeze": {"seller_account_id": "s1", "case_id": "c1"},
+		"void":     {"seller_account_id": "s1", "case_id": "c1", "reason": "x"},
+	}
+	for route, body := range bodies {
+		for _, tok := range []string{payoutTok, svcTok} {
+			if rec := doSLReq(t, h, http.MethodPost, tok, route, body); rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s with gateway credential: %d %s", route, rec.Code, rec.Body.String())
+			}
+		}
+		if rec := doSLReq(t, h, http.MethodPost, opKey, route, body); rec.Code == http.StatusUnauthorized {
+			t.Fatalf("%s with operator key: %d %s", route, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// A non-canonical path that cleans to a seller-ledger route never opens with
+// the general gateway token once a payout token is set, through a ServeMux
+// like the coordinator's, for any method (ServeMux does not clean CONNECT).
+func TestSellerLedgerNonCanonicalPathsRefuseGeneralToken(t *testing.T) {
+	const svcTok, payoutTok = "svc-token-test", "payout-token-test"
+	h := newSellerLedgerTokenTestHandler(t, auth.GatewayRouteCredentials{Tokens: []string{payoutTok}})
+	mux := http.NewServeMux()
+	mux.Handle(Prefix, h)
+	mux.Handle(SellerLedgerPrefix, h)
+	paths := []string{
+		"/internal//seller-ledger/summary",
+		"/internal/foo/../seller-ledger/summary",
+		Prefix + "../seller-ledger/summary",
+		SellerLedgerPrefix + "./summary",
+		SellerLedgerPrefix + "x/../summary",
+		"/internal/seller-ledger//summary",
+	}
+	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodConnect} {
+		for _, p := range paths {
+			req := httptest.NewRequest(http.MethodPost, "http://coordinator.test/", bytes.NewReader([]byte(`{"seller_account_id":"s1"}`)))
+			req.Method = method
+			req.URL.Path = p
+			req.RequestURI = p
+			req.Header.Set("Authorization", "Bearer "+svcTok)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code == http.StatusOK {
+				t.Fatalf("%s %s opened with the general token: %s", method, p, rec.Body.String())
+			}
+		}
+	}
+}

@@ -303,7 +303,10 @@ Rollback: set the flag back to `true` and restart.
    gateway calls the coordinator ports directly (see "Co-located gateways").
 2. Overlay: `listen.internal_routes_on_public_ports: false`. Run
    `check-deploy-config.sh` (it refuses this while the gateway config points
-   at a coordinator port on a local address); restart.
+   at a coordinator port on a loopback address or `localhost`); restart.
+   The check cannot tell that a host name, LAN address or `env:` value
+   points at this machine: for such a gateway, the metric gate in item 1 is
+   the only signal.
 3. Verify: `http://127.0.0.1:8444/internal/routing` and
    `http://127.0.0.1:8443/internal/prepaid/balance` answer `404` with any
    token; `http://127.0.0.1:8445/internal/routing` answers `200` with the

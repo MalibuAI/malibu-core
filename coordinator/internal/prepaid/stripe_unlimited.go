@@ -311,6 +311,9 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	if err != nil {
 		return UnlimitedCheckoutResult{}, err
 	}
+	if err := ss.CardPaymentsNotPaused(ctx, req.AccountID, s.now().UTC()); err != nil {
+		return UnlimitedCheckoutResult{}, err
+	}
 	kind := req.Mode
 	if kind == billing.UnlimitedModeTrial {
 		kind = billing.UnlimitedModeMonthly
@@ -400,6 +403,9 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 			s.cfg.Logger.Error().Err(err).Int64("reservation_id", resv.ID).Str("session_id", sess.ID).Msg("unlimited checkout: failed to bind promo reservation to session")
 			return UnlimitedCheckoutResult{}, err
 		}
+	}
+	if err := s.recheckNewCheckout(context.WithoutCancel(ctx), ss, req.AccountID, sess.ID); err != nil {
+		return UnlimitedCheckoutResult{}, err
 	}
 	s.saveUnlimitedCheckoutAttribution(ctx, req, sess.ID)
 	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil

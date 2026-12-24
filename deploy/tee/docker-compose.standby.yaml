@@ -382,9 +382,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: d1564bdfad745fc2707966ac559d6866aa9241c6
-    # image-inputs-id: 705700f9839c641bb0efb6f24a64b146b9d9e5c6fa9817779c29afca84c75f93
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:c4885acb068f60a473b5ef985b2512f8ad8330a6b23b60a0d01664a825729c89
+    # image-source-commit: 5ad8081f6b625f82bb2717376bf3507e96e7bf19
+    # image-inputs-id: 246e08991f33d5b2af52a6f5dd0d86f8ba9c434029002e42a9ec2005ae5ee956
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:f89da1b5f8606e14e5f2a58356e7160a8e0860fc9b4df346ec0cb99408ec7b1c
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:

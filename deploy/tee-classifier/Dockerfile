@@ -13,6 +13,9 @@
 # Meta weights by revision, size and sha256 (fetch_weights.py). The C++ build
 # and the conversion run with no network. SOURCE_DATE_EPOCH and
 # rewrite-timestamp make the digest depend on content only.
+#
+# linux/amd64 only: the CMake tarball, the loader allowlist and the CPU
+# backends are x86-64, and build-classifier.sh always builds that platform.
 
 # gcc:14-bookworm (multi-arch index digest; GCC 14.3.0, glibc 2.36 like the runtime)
 FROM gcc:14-bookworm@sha256:5e927c284bf55a7dc796262e311a0703344f62f41f5621eb56843111b1d37e15 AS server

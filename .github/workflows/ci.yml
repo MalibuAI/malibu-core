@@ -731,7 +731,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          paths=(deploy/tee-classifier scripts/tests/test_tee_classifier.py .github/workflows/tee-classifier-image.yml .github/workflows/ci.yml)
+          paths=(deploy/tee-classifier deploy/tee/buildkit-image.txt scripts/tests/test_tee_classifier.py .github/workflows/tee-classifier-image.yml .github/workflows/ci.yml)
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null && git diff --quiet "$BASE" HEAD -- "${paths[@]}" ':!deploy/tee-classifier/README.md'; then
             echo "build=0" | tee -a "$GITHUB_OUTPUT"
           else

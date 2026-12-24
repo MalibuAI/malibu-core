@@ -22,6 +22,7 @@ on:
       - deploy/tee-classifier/**
       - "!deploy/tee-classifier/README.md"
       - scripts/tests/test_tee_classifier.py
+      - deploy/tee/buildkit-image.txt
       - .github/workflows/tee-classifier-image.yml
   workflow_dispatch:
 

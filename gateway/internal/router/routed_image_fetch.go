@@ -12,25 +12,32 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	routedImageFetchMaxRedirects    = 3
-	routedImageFetchPerURLTimeout   = 10 * time.Second
-	routedImageFetchTotalTimeout    = 15 * time.Second
-	routedImageFetchMaxDialAddrs    = 4
-	routedMaxRemoteImagesPerRequest = 16
-	routedImageFetchConcurrency     = 16
-	routedImageMaxRespHeaderBytes   = 64 << 10
+	routedImageFetchMaxRedirects          = 3
+	routedImageFetchPerURLTimeout         = 10 * time.Second
+	routedImageFetchTotalTimeout          = 15 * time.Second
+	routedImageFetchMaxDialAddrs          = 4
+	routedMaxRemoteImagesPerRequest       = 16
+	routedImageFetchConcurrency           = 16
+	routedImageFetchPerAccountConcurrency = 2
+	routedImageFetchSemWaitTimeout        = 2 * time.Second
+	routedImageMaxRespHeaderBytes         = 64 << 10
 )
 
 var (
-	errRoutedImageRedirectRefused = errors.New("remote image redirect refused")
-	errRoutedImageDialRefused     = errors.New("remote image destination address refused")
+	errRoutedImageRedirectRefused        = errors.New("remote image redirect refused")
+	errRoutedImageDialRefused            = errors.New("remote image destination address refused")
+	errRoutedImageFetchTooManyConcurrent = errors.New("too many concurrent remote image fetches for account")
+	errRoutedImageFetchBusy              = errors.New("remote image fetcher is temporarily busy")
 
-	routedImageTransport = newRoutedImageTransport()
-	routedImageFetchSem  = make(chan struct{}, routedImageFetchConcurrency)
+	routedImageTransport  = newRoutedImageTransport()
+	routedImageFetchSem   = make(chan struct{}, routedImageFetchConcurrency)
+	routedImageAcctMu     sync.Mutex
+	routedImageAcctActive = make(map[string]int)
 
 	// Test seams, set only by this package's tests.
 	routedImageFetchAllowHTTP   = false
@@ -40,6 +47,65 @@ var (
 		LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 	} = net.DefaultResolver
 )
+
+func acquireRoutedImageAccountSlot(accountID string) (func(), bool) {
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return func() {}, true
+	}
+	routedImageAcctMu.Lock()
+	if routedImageAcctActive[id] >= routedImageFetchPerAccountConcurrency {
+		routedImageAcctMu.Unlock()
+		return nil, false
+	}
+	routedImageAcctActive[id]++
+	routedImageAcctMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			routedImageAcctMu.Lock()
+			if cur := routedImageAcctActive[id] - 1; cur <= 0 {
+				delete(routedImageAcctActive, id)
+			} else {
+				routedImageAcctActive[id] = cur
+			}
+			routedImageAcctMu.Unlock()
+		})
+	}, true
+}
+
+func dialCheckedRoutedImageAddr(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, routedImageFetchPerURLTimeout)
+	defer cancel()
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := routedImageResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, errRoutedImageDialRefused
+	}
+	for _, ip := range ips {
+		if !routedImageFetchAddrAllowed(ip) {
+			return nil, errRoutedImageDialRefused
+		}
+	}
+	if len(ips) > routedImageFetchMaxDialAddrs {
+		ips = ips[:routedImageFetchMaxDialAddrs]
+	}
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.WithZone("").Unmap().String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
 
 func newRoutedImageTransport() *http.Transport {
 	dialer := &net.Dialer{Timeout: routedImageFetchPerURLTimeout, KeepAlive: 15 * time.Second}
@@ -52,7 +118,7 @@ func newRoutedImageTransport() *http.Transport {
 	tr.TLSHandshakeTimeout = 5 * time.Second
 	tr.MaxResponseHeaderBytes = routedImageMaxRespHeaderBytes
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialCheckedPublicAddr(ctx, dialer, routedImageFetchPerURLTimeout, routedImageFetchMaxDialAddrs, routedImageResolver, routedImageFetchAddrAllowed, errRoutedImageDialRefused, network, addr)
+		return dialCheckedRoutedImageAddr(ctx, dialer, network, addr)
 	}
 	return tr
 }
@@ -127,11 +193,15 @@ func fetchAndInlineImageURL(parentCtx context.Context, client *http.Client, rawU
 	if maxBytes > routedMaxDataImageDecodedBytes {
 		maxBytes = routedMaxDataImageDecodedBytes
 	}
+	waitTimer := time.NewTimer(routedImageFetchSemWaitTimeout)
+	defer waitTimer.Stop()
 	select {
 	case routedImageFetchSem <- struct{}{}:
 		defer func() { <-routedImageFetchSem }()
 	case <-parentCtx.Done():
 		return "", 0, parentCtx.Err()
+	case <-waitTimer.C:
+		return "", 0, errRoutedImageFetchBusy
 	}
 
 	reqCtx, cancel := context.WithTimeout(parentCtx, routedImageFetchPerURLTimeout)
@@ -193,6 +263,45 @@ func isRemoteImageFetchCandidate(rawURL string) bool {
 	return lower != "" && !strings.HasPrefix(lower, "data:")
 }
 
+// decodedStdBase64Len validates standard base64 (matching base64.StdEncoding.DecodeString,
+// which ignores \r and \n) and returns its exact decoded byte length without allocating.
+func decodedStdBase64Len(s string) (int64, bool) {
+	var validLen int64
+	pad := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		if pad > 0 {
+			if c != '=' || pad >= 2 {
+				return 0, false
+			}
+			pad++
+			validLen++
+			continue
+		}
+		if c == '=' {
+			pad = 1
+			validLen++
+			continue
+		}
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' {
+			validLen++
+			continue
+		}
+		return 0, false
+	}
+	if validLen == 0 || validLen%4 != 0 || pad > 2 {
+		return 0, false
+	}
+	decoded := (validLen/4)*3 - int64(pad)
+	if decoded <= 0 {
+		return 0, false
+	}
+	return decoded, true
+}
+
 func decodedDataImageURISize(rawURL string) (int64, bool) {
 	trimmed := strings.TrimSpace(rawURL)
 	if !strings.HasPrefix(strings.ToLower(trimmed), "data:") {
@@ -202,11 +311,7 @@ func decodedDataImageURISize(rawURL string) (int64, bool) {
 	if !ok || len(payload) == 0 {
 		return 0, false
 	}
-	decoded, err := base64.StdEncoding.DecodeString(payload)
-	if err != nil || len(decoded) == 0 {
-		return 0, false
-	}
-	return int64(len(decoded)), true
+	return decodedStdBase64Len(payload)
 }
 
 func transformRoutedRemoteImages(
@@ -231,6 +336,7 @@ func transformRoutedRemoteImages(
 
 	var totalDecodedBytes int64
 	hasRemote := false
+	var dataURIs []string
 	parsedParts := make([][]map[string]json.RawMessage, len(msgs))
 	for mi, m := range msgs {
 		contentRaw, hasContent := m["content"]
@@ -265,17 +371,20 @@ func transformRoutedRemoteImages(
 			}
 			if isRemoteImageFetchCandidate(u) {
 				hasRemote = true
-			} else {
-				sz, valid := decodedDataImageURISize(u)
-				if !valid {
-					return nil, errRoutedUnsupportedMedia
-				}
-				totalDecodedBytes += sz
+			} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "data:") {
+				dataURIs = append(dataURIs, u)
 			}
 		}
 	}
 	if !hasRemote {
 		return rawBody, nil
+	}
+	for _, u := range dataURIs {
+		sz, valid := decodedDataImageURISize(u)
+		if !valid {
+			return nil, errRoutedUnsupportedMedia
+		}
+		totalDecodedBytes += sz
 	}
 
 	changed := false
@@ -349,12 +458,18 @@ func transformRoutedRemoteImages(
 // inlineRoutedRemoteImages fetches, verifies, and base64-inlines all remote
 // image URLs in rawBody once per request, returning the updated body and a
 // read-only cache for secondary/hedged/seller rebuilds.
-func inlineRoutedRemoteImages(ctx context.Context, rawBody []byte) ([]byte, map[string]string, error) {
+func inlineRoutedRemoteImages(ctx context.Context, accountID string, rawBody []byte) ([]byte, map[string]string, error) {
 	urlCache := make(map[string]string)
 	sizeCache := make(map[string]int64)
 	fetchCtx, cancel := context.WithTimeout(ctx, routedImageFetchTotalTimeout)
 	defer cancel()
 	client := routedImageHTTPClient()
+	var releaseAcct func()
+	defer func() {
+		if releaseAcct != nil {
+			releaseAcct()
+		}
+	}()
 
 	out, err := transformRoutedRemoteImages(rawBody, func(rawURL string, remaining int64) (string, int64, error) {
 		if cached, found := urlCache[rawURL]; found {
@@ -363,10 +478,20 @@ func inlineRoutedRemoteImages(ctx context.Context, rawBody []byte) ([]byte, map[
 		if len(urlCache) >= routedMaxRemoteImagesPerRequest {
 			return "", 0, &routedClientRequestError{code: "invalid_request", message: "too many unique remote image URLs in request"}
 		}
+		if releaseAcct == nil {
+			rel, ok := acquireRoutedImageAccountSlot(accountID)
+			if !ok {
+				return "", 0, errRoutedImageFetchTooManyConcurrent
+			}
+			releaseAcct = rel
+		}
 		dataURI, decodedLen, err := fetchAndInlineImageURL(fetchCtx, client, rawURL, remaining)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", 0, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return "", 0, &routedClientRequestError{code: "invalid_request", message: "remote image fetch timed out"}
 			}
 			return "", 0, err
 		}

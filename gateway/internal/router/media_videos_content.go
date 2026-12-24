@@ -88,57 +88,40 @@ func newVideoContentTransport() *videoContentRoundTripper {
 	return &videoContentRoundTripper{direct: direct, checked: checked}
 }
 
-// dialCheckedPublicAddr resolves addr's host once, refuses unless every answer
-// passes addrAllowed, strips IPv6 zone identifiers, caps dial attempts, and
-// dials only the checked IP literals.
-func dialCheckedPublicAddr(
-	ctx context.Context,
-	dialer *net.Dialer,
-	timeout time.Duration,
-	maxAddrs int,
-	resolver interface {
-		LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
-	},
-	addrAllowed func(netip.Addr) bool,
-	refusedErr error,
-	network, addr string,
-) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+// dialCheckedVideoContent resolves addr's host, refuses it unless every
+// answer is a public address, and dials the checked addresses.
+func dialCheckedVideoContent(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	// One deadline covers the lookup and every attempt.
+	ctx, cancel := context.WithTimeout(ctx, videoContentDialTimeout)
 	defer cancel()
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	ips, err := resolver.LookupNetIP(ctx, "ip", host)
+	ips, err := videoContentResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return nil, err
 	}
 	if len(ips) == 0 {
-		return nil, refusedErr
+		return nil, errVideoDialRefused
 	}
 	for _, ip := range ips {
-		if !addrAllowed(ip) {
-			return nil, refusedErr
+		if !videoRedirectAddrAllowed(ip) {
+			return nil, errVideoDialRefused
 		}
 	}
-	if len(ips) > maxAddrs {
-		ips = ips[:maxAddrs]
+	if len(ips) > videoContentMaxDialAddrs {
+		ips = ips[:videoContentMaxDialAddrs]
 	}
 	var lastErr error
 	for _, ip := range ips {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.WithZone("").Unmap().String(), port))
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		if err == nil {
 			return conn, nil
 		}
 		lastErr = err
 	}
 	return nil, lastErr
-}
-
-// dialCheckedVideoContent resolves addr's host, refuses it unless every
-// answer is a public address, and dials the checked addresses.
-func dialCheckedVideoContent(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
-	return dialCheckedPublicAddr(ctx, dialer, videoContentDialTimeout, videoContentMaxDialAddrs, videoContentResolver, videoRedirectAddrAllowed, errVideoDialRefused, network, addr)
 }
 
 // videoContentClient is the content-download client: it follows redirects

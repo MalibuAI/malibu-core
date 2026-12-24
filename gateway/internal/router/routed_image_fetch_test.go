@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -109,7 +110,7 @@ func TestRoutedImageFetch_InlinesAllowedFormatsAndCaches(t *testing.T) {
 	withRoutedImageTestSeams(t, true, true, func(netip.Addr) bool { return true }, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
 
 	body := makeImageReqBody(srv.URL+"/a.png", srv.URL+"/a.jpg", srv.URL+"/a.webp", srv.URL+"/a.gif", srv.URL+"/a.png")
-	out, cache, err := inlineRoutedRemoteImages(context.Background(), body)
+	out, cache, err := inlineRoutedRemoteImages(context.Background(), "acct-test", body)
 	if err != nil {
 		t.Fatalf("inlineRoutedRemoteImages failed: %v", err)
 	}
@@ -143,7 +144,7 @@ func TestRoutedImageFetch_PreservesLargeIntegerLiterals(t *testing.T) {
 	withRoutedImageTestSeams(t, true, true, func(netip.Addr) bool { return true }, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
 
 	raw := `{"model":"glm-5.3-flash","seed":9007199254740993,"max_completion_tokens":9007199254740995,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + srv.URL + `/a.png","detail":"high"}}]}]}`
-	out, _, err := inlineRoutedRemoteImages(context.Background(), []byte(raw))
+	out, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", []byte(raw))
 	if err != nil {
 		t.Fatalf("inlineRoutedRemoteImages failed: %v", err)
 	}
@@ -184,19 +185,19 @@ func TestRoutedImageFetch_RejectsNonImageMimeAndErrors(t *testing.T) {
 	withRoutedImageTestSeams(t, true, true, func(netip.Addr) bool { return true }, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
 
 	for _, path := range []string{"/html", "/svg", "/pdf"} {
-		_, _, err := inlineRoutedRemoteImages(context.Background(), makeImageReqBody(srv.URL+path))
+		_, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(srv.URL+path))
 		if !errors.Is(err, errRoutedUnsupportedMedia) {
 			t.Fatalf("%s: expected errRoutedUnsupportedMedia, got %v", path, err)
 		}
 	}
 	for _, path := range []string{"/empty", "/missing", "/huge"} {
-		_, _, err := inlineRoutedRemoteImages(context.Background(), makeImageReqBody(srv.URL+path))
+		_, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(srv.URL+path))
 		var reqErr *routedClientRequestError
 		if !errors.As(err, &reqErr) {
 			t.Fatalf("%s: expected routedClientRequestError, got %v", path, err)
 		}
 	}
-	if _, _, err := inlineRoutedRemoteImages(context.Background(), makeImageReqBody(srv.URL+"/exact4m")); err != nil {
+	if _, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(srv.URL+"/exact4m")); err != nil {
 		t.Fatalf("exact 4 MiB image should succeed, got %v", err)
 	}
 }
@@ -217,7 +218,7 @@ func TestRoutedImageFetch_EnforcesBudgetsAndURLCap(t *testing.T) {
 	for i := range urls {
 		urls[i] = srv.URL + "/big.png"
 	}
-	_, _, err := inlineRoutedRemoteImages(context.Background(), makeImageReqBody(urls...))
+	_, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(urls...))
 	var reqErr *routedClientRequestError
 	if !errors.As(err, &reqErr) || !strings.Contains(reqErr.message, "total image_url data payload") {
 		t.Fatalf("expected total size limit error, got %v", err)
@@ -230,7 +231,7 @@ func TestRoutedImageFetch_EnforcesBudgetsAndURLCap(t *testing.T) {
 	hits.Store(0)
 	fullDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(chunk)
 	mixed := makeImageReqBody(fullDataURI, fullDataURI, fullDataURI, fullDataURI, fullDataURI, fullDataURI, fullDataURI, fullDataURI, srv.URL+"/never.png")
-	if _, _, err := inlineRoutedRemoteImages(context.Background(), mixed); !errors.As(err, &reqErr) {
+	if _, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", mixed); !errors.As(err, &reqErr) {
 		t.Fatalf("expected total limit rejection on mixed body, got %v", err)
 	}
 	if hits.Load() != 0 {
@@ -246,7 +247,7 @@ func TestRoutedImageFetch_EnforcesBudgetsAndURLCap(t *testing.T) {
 	for i := range many {
 		many[i] = smallSrv.URL + "/u/" + string(rune('a'+i)) + ".png"
 	}
-	_, _, err = inlineRoutedRemoteImages(context.Background(), makeImageReqBody(many...))
+	_, _, err = inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(many...))
 	if !errors.As(err, &reqErr) || !strings.Contains(reqErr.message, "too many unique remote image URLs") {
 		t.Fatalf("expected unique URL cap error, got %v", err)
 	}
@@ -264,7 +265,7 @@ func TestRoutedImageFetch_SSRFRedirectAndCanceledContext(t *testing.T) {
 			"https://example.com:8443/a.png",
 			"https://user:pass@example.com/a.png",
 		} {
-			_, _, err := inlineRoutedRemoteImages(context.Background(), makeImageReqBody(bad))
+			_, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(bad))
 			if !errors.Is(err, errRoutedUnsupportedMedia) {
 				t.Fatalf("%s: expected errRoutedUnsupportedMedia, got %v", bad, err)
 			}
@@ -272,7 +273,7 @@ func TestRoutedImageFetch_SSRFRedirectAndCanceledContext(t *testing.T) {
 	})
 
 	t.Run("ipv6_extended_blocks", func(t *testing.T) {
-		for _, ip := range []string{"2001::1", "::ffff:10.0.0.1", "fec0::1", "100::1", "2001:2::1", "192.0.2.1", "198.51.100.1", "203.0.113.1", "2001:db8::1", "3fff::1"} {
+		for _, ip := range []string{"2001::1", "::ffff:0:127.0.0.1", "::ffff:10.0.0.1", "fec0::1", "100::1", "2001:2::1", "192.0.2.1", "198.51.100.1", "203.0.113.1", "2001:db8::1", "3fff::1"} {
 			if !isForbiddenRoutedImageIP(netip.MustParseAddr(ip)) {
 				t.Fatalf("expected %s to be forbidden", ip)
 			}
@@ -281,7 +282,7 @@ func TestRoutedImageFetch_SSRFRedirectAndCanceledContext(t *testing.T) {
 
 	t.Run("dns_private_ip_generic_error", func(t *testing.T) {
 		withRoutedImageTestSeams(t, false, false, nil, []netip.Addr{netip.MustParseAddr("10.0.0.5")})
-		_, _, err := inlineRoutedRemoteImages(context.Background(), makeImageReqBody("https://rebind.example.com/a.png"))
+		_, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody("https://rebind.example.com/a.png"))
 		var reqErr *routedClientRequestError
 		if !errors.As(err, &reqErr) || reqErr.message != "failed to fetch remote image URL" {
 			t.Fatalf("DNS rebind should return generic invalid_request (no oracle), got %v", err)
@@ -295,7 +296,7 @@ func TestRoutedImageFetch_SSRFRedirectAndCanceledContext(t *testing.T) {
 		}))
 		defer redirSrv.Close()
 		withRoutedImageTestSeams(t, true, true, func(netip.Addr) bool { return true }, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
-		_, _, err := inlineRoutedRemoteImages(context.Background(), makeImageReqBody(redirSrv.URL+"/loop"))
+		_, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(redirSrv.URL+"/loop"))
 		if !errors.Is(err, errRoutedUnsupportedMedia) {
 			t.Fatalf("redirect loop: expected errRoutedUnsupportedMedia, got %v", err)
 		}
@@ -320,7 +321,7 @@ func TestRoutedImageFetch_SSRFRedirectAndCanceledContext(t *testing.T) {
 		withRoutedImageTestSeams(t, true, true, func(netip.Addr) bool { return true }, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, _, err := inlineRoutedRemoteImages(ctx, makeImageReqBody(srv.URL+"/a.png"))
+		_, _, err := inlineRoutedRemoteImages(ctx, "acct-test", makeImageReqBody(srv.URL+"/a.png"))
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
@@ -487,5 +488,179 @@ func TestRoutedImageFetch_EndToEndFailoverAndClampedInline(t *testing.T) {
 		if strings.Contains(body, imgURL) {
 			t.Fatalf("%s upstream leaked raw remote URL: %s", seenModels[i], body)
 		}
+	}
+}
+
+func TestRoutedImageFetch_PerAccountCapAndOtherAccountSucceeds(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			started <- struct{}{}
+			<-release
+		}
+		_, _ = w.Write(minimalPNGBytes())
+	}))
+	defer srv.Close()
+	defer close(release)
+	withRoutedImageTestSeams(t, true, true, func(netip.Addr) bool { return true }, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _, errs[idx] = inlineRoutedRemoteImages(context.Background(), "acct-a", makeImageReqBody(srv.URL+"/slow"))
+		}(i)
+	}
+	<-started
+	<-started
+
+	// Account A's 3rd concurrent fetch must fail fast.
+	if _, _, err := inlineRoutedRemoteImages(context.Background(), "acct-a", makeImageReqBody(srv.URL+"/fast")); !errors.Is(err, errRoutedImageFetchTooManyConcurrent) {
+		t.Fatalf("expected errRoutedImageFetchTooManyConcurrent for acct-a 3rd fetch, got %v", err)
+	}
+	// Account B must still succeed while Account A holds both of its slots.
+	if _, _, err := inlineRoutedRemoteImages(context.Background(), "acct-b", makeImageReqBody(srv.URL+"/fast")); err != nil {
+		t.Fatalf("expected acct-b fetch to succeed while acct-a is capped, got %v", err)
+	}
+
+	// Wait until slow fetches finish and verify slots are cleaned up.
+	select {
+	case release <- struct{}{}:
+	case <-time.After(time.Second):
+	}
+	select {
+	case release <- struct{}{}:
+	case <-time.After(time.Second):
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("slow fetch %d failed: %v", i, err)
+		}
+	}
+	routedImageAcctMu.Lock()
+	left := routedImageAcctActive["acct-a"]
+	routedImageAcctMu.Unlock()
+	if left != 0 {
+		t.Fatalf("expected acct-a slot count 0 after completion, got %d", left)
+	}
+}
+
+func TestRoutedImageFetch_TEEAndPrivacyDisableInlining(t *testing.T) {
+	const imgURL = "https://cdn.example.invalid/private.png"
+	var imgHits atomic.Int32
+	origTransport := routedImageTransport
+	t.Cleanup(func() { routedImageTransport = origTransport })
+
+	imgSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		imgHits.Add(1)
+		_, _ = w.Write(minimalPNGBytes())
+	}))
+	defer imgSrv.Close()
+	routedImageTransport = imgSrv.Client().Transport.(*http.Transport).Clone()
+	withRoutedImageTestSeams(t, false, false, nil, nil)
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ok","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstreamSrv.Close()
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(c)
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID:                    "vision-tee",
+			UpstreamID:            "up-1",
+			MaxOutputTokens:       4096,
+			ContextWindow:         131072,
+			Vision:                true,
+			InlineRemoteImageURLs: boolPtr(true),
+			EHBPEnabled:           true,
+			Upstreams:             []config.RouterBackendUpstreamConfig{{UpstreamID: "up-1", BaseURL: upstreamSrv.URL, APIKey: "k1"}},
+		}}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-tee-inline")
+	payload := `{"model":"vision-tee","max_tokens":32,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + imgURL + `"}}]}]}`
+
+	for _, tc := range []struct {
+		name  string
+		hdr   string
+		value string
+	}{
+		{"tee_header", "X-Malibu-Trust", "tee"},
+		{"privacy_sort", "X-Malibu-Sort", "privacy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set(tc.hdr, tc.value)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: expected 400 rejecting remote URL, got %d %s", tc.name, rec.Code, rec.Body.String())
+			}
+			if imgHits.Load() != 0 {
+				t.Fatalf("%s: expected 0 outbound fetches, got %d", tc.name, imgHits.Load())
+			}
+		})
+	}
+}
+
+func TestRoutedImageFetch_DeadlineExceededAndBase64Len(t *testing.T) {
+	// Zero-alloc base64 length validation matches StdEncoding.DecodeString.
+	for _, sample := range []string{"", "a", "abc", "ab=c", "ab!=", "da!a"} {
+		if _, ok := decodedStdBase64Len(sample); ok {
+			t.Fatalf("expected invalid base64 %q to fail", sample)
+		}
+	}
+	pngB64 := base64.StdEncoding.EncodeToString(minimalPNGBytes())
+	withNewlines := pngB64[:10] + "\r\n" + pngB64[10:]
+	got, ok := decodedStdBase64Len(withNewlines)
+	want, _ := base64.StdEncoding.DecodeString(withNewlines)
+	if !ok || got != int64(len(want)) {
+		t.Fatalf("decodedStdBase64Len mismatch: got (%d,%v) want %d", got, ok, len(want))
+	}
+
+	// Non-https scheme strings fail closed inside inlineRoutedRemoteImages (defense-in-depth).
+	withRoutedImageTestSeams(t, false, false, nil, nil)
+	for _, bad := range []string{"ftp://example.com/a.png", "http://example.com/a.png"} {
+		if _, _, err := inlineRoutedRemoteImages(context.Background(), "acct-test", makeImageReqBody(bad)); !errors.Is(err, errRoutedUnsupportedMedia) {
+			t.Fatalf("expected errRoutedUnsupportedMedia for %s, got %v", bad, err)
+		}
+	}
+
+	// Total fetch timeout (while parent ctx is still alive) maps to clean error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	withRoutedImageTestSeams(t, true, true, func(netip.Addr) bool { return true }, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	origTransport := routedImageTransport
+	t.Cleanup(func() { routedImageTransport = origTransport })
+	tr := newRoutedImageTransport()
+	tr.ResponseHeaderTimeout = 100 * time.Millisecond
+	routedImageTransport = tr
+	// Trigger inner DeadlineExceeded via a short fetch deadline: wrap via fetchAndInlineImageURL directly
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := fetchAndInlineImageURL(shortCtx, routedImageHTTPClient(), srv.URL+"/hang", 4<<20)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from fetchAndInlineImageURL, got %v", err)
 	}
 }

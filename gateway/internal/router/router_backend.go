@@ -3755,7 +3755,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	// Never perform outside-enclave gateway image fetches on TEE or privacy-routed requests.
 	if trustTierFromContext(r.Context()) == trustTierTEE || sortMode == sortModePrivacy {
-		modelCfg.InlineRemoteImageURLs = nil
+		falseVal := false
+		modelCfg.InlineRemoteImageURLs = &falseVal
 	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
@@ -4211,16 +4212,34 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}
 
+	// routedPromptBound already bounds each image_url part via ImageTokenBound
+	// independently of URL vs data: URI form. Running post-admit ensures only
+	// authenticated, admitted accounts within concurrency limits trigger
+	// outbound fetches, and closeHold(0, 0, 0, false, ...) closes both online
+	// holds and offline-admitted journal holds cleanly on error or disconnect.
 	var remoteImageCache map[string]string
 	if modelCfg.EffectiveInlineRemoteImageURLs() {
-		inlinedBody, cache, fetchErr := inlineRoutedRemoteImages(r.Context(), upstreamBody)
+		inlinedBody, cache, fetchErr := inlineRoutedRemoteImages(r.Context(), subject.AccountID, upstreamBody)
 		if fetchErr != nil {
 			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
 				closeHold(0, 0, 0, false, "client_disconnect")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
 			closeHold(0, 0, 0, false, "remote_image_fetch_failed")
+			if errors.Is(fetchErr, errRoutedImageFetchTooManyConcurrent) {
+				demand.markGatewayFailure(http.StatusTooManyRequests, "rate_limit_exceeded")
+				writeRoutedError(http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", fetchErr.Error())
+				return true
+			}
+			if errors.Is(fetchErr, errRoutedImageFetchBusy) {
+				demand.markGatewayFailure(http.StatusServiceUnavailable, "remote_image_fetch_busy")
+				writeRoutedError(http.StatusServiceUnavailable, "server_error", "remote_image_fetch_busy", fetchErr.Error())
+				return true
+			}
 			if errors.Is(fetchErr, errRoutedUnsupportedMedia) {
 				demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
 				writeRoutedError(http.StatusBadRequest, "invalid_request_error", "unsupported_media", fetchErr.Error())

@@ -142,7 +142,10 @@ func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, er
 	if writePromoError(w, err) {
 		return
 	}
+	var paused *billing.CardPaymentsPausedError
 	switch {
+	case errors.As(err, &paused):
+		writeError(w, http.StatusForbidden, "permission_error", billing.CardPaymentsPausedCode, paused.Message())
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
 	case errors.Is(err, billing.ErrPlanIdempotencyConflict):

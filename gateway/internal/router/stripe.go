@@ -191,6 +191,8 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
 	case status == http.StatusForbidden && code == "topup_limit_reached":
 		writeError(w, http.StatusForbidden, "invalid_request_error", "topup_limit_reached", coordinatorErrorMessage(payload, "Card top-up limit reached. Try a smaller amount or a later time"))
+	case status == http.StatusForbidden && code == "card_payments_paused":
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_paused", coordinatorErrorMessage(payload, "Too many card payments failed. Card payments are paused for up to 24 hours. Crypto top-ups still work"))
 	case status == http.StatusConflict && code == "idempotency_key_reused":
 		writeError(w, http.StatusConflict, "invalid_request_error", "idempotency_key_reused", coordinatorErrorMessage(payload, "Idempotency-Key was already used for another top-up; send a new one"))
 	case status == http.StatusBadGateway && code == "stripe_upstream_error":

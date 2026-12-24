@@ -3763,6 +3763,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"topup_limit_reached":                   true,
 	"idempotency_key_reused":                true,
 	"card_payments_disabled":                true,
+	"card_payments_paused":                  true,
 	// Keyless or instant-signup key tried Unlimited checkout.
 	"unlimited_sign_in_required": true,
 	"allowance_exhausted":        true,

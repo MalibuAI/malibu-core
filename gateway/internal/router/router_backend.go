@@ -4160,8 +4160,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	if admitReq.CacheWrite && admitResp.PromptCacheWritePPM <= 0 && !promptCacheWriteOff {
 		// The hold froze no cache-write rate: forward no breakpoints, so
-		// no cache write is billed at the plain input rate.
-		_ = dropPromptCacheBreakpoints()
+		// no cache write is billed at the plain input rate. If the body
+		// cannot be rebuilt, refuse rather than forward breakpoints.
+		if !dropPromptCacheBreakpoints() {
+			s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "cache_write_rebuild_failed", admitResp.Funding, admitResp.Day, true)
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not rebuild routed request payload")
+			return true
+		}
 	}
 	clamped := false
 	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {

@@ -1,7 +1,14 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.190 (2026-12-24, large inference uploads)
+**Version:** 0.9.191 (2026-12-24, routed omitted max_tokens default)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.191 (2026-12-24):** Routed omitted `max_tokens` default (`SPEC-006-R030` items 3 and 4). A routed request that names no output limit no longer gets the model's full output ceiling.
+
+- **Knob:** new `router_backend.default_omitted_max_output_tokens` (default `16384`, `0` = default, at most `262144`; set it to `262144` to keep the full ceiling).
+- **Plaintext lane:** when Chat Completions omits both `max_tokens` and `max_completion_tokens` (absent or `null`), or Responses omits `max_output_tokens`, on a model with a configured `max_output_tokens`, the request's output cap is `min(default_omitted_max_output_tokens, ceiling)`, where the ceiling is the value the gateway resolved before (the one `/v1/models` advertises). That one value is sent upstream as `max_completion_tokens` and is the admit's `max_output_tokens_bound`, so the hold is never below what the upstream may generate. `/v1/messages` requires `max_tokens` and is unchanged. A model without a configured `max_output_tokens` keeps the ceiling.
+- **EHBP lane:** when `X-Malibu-Max-Tokens` is absent, the same value is the admit's `max_output_tokens_bound` and is sent to tee-router as `X-Malibu-Max-Tokens` and `X-MacProvider-Internal-Max-Output-Tokens`; tee-router clamps the sealed body's `max_tokens` / `max_completion_tokens` / `max_output_tokens` to it, or injects it when the body has none (SPEC-054). A client that wants more output on EHBP sends `X-Malibu-Max-Tokens`.
+- **Unchanged:** `/v1/models` `max_output_tokens` (top level and `capabilities`) still advertises the full ceiling; an explicit client limit up to the ceiling is honoured as before, above it is clamped as before; the balance-clamp retry, offline admit, Unlimited fair-use reservation and routed close all size from `max_output_tokens_bound`, so an omitted request on a high-ceiling model now reserves less and no longer trips the offline per-hold cap on the ceiling alone.
 
 **Change log v0.9.190 (2026-12-24):** Large inference uploads (#537). A buyer's upload of a large request body no longer fails with `408` `request_body_timeout` only because it took longer than the gateway's flat `60s` `http.Server.ReadTimeout`.
 
@@ -7191,7 +7198,10 @@ later phases.
    - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped
      identically to `max_tokens`) and `stream_options`.
    - Outbound `routerBody` is rebuilt from a strict allowlist (mapping `max_tokens`
-     to `max_completion_tokens` clamped to model limit, setting `store: false`,
+     to `max_completion_tokens` clamped to model limit, or, when the client
+     names no output limit, `min(router_backend.default_omitted_max_output_tokens,
+     model limit)` for a model with a configured `max_output_tokens` (v0.9.191),
+     always equal to the admit's `max_output_tokens_bound`; setting `store: false`,
      omitting `user`, emitting `stream_options: {"include_usage": true}` when
      streaming, and setting `prompt_cache_key` to a rotating per-credential HMAC
      domain tag). Only `Authorization`, `Content-Type`, and `Accept` headers are

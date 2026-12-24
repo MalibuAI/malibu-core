@@ -126,6 +126,28 @@ type RouterBackendConfig struct {
 	OfflineAdmit RouterBackendOfflineAdmitConfig `yaml:"offline_admit,omitempty" json:"offline_admit,omitempty"`
 	// FreeAccess is the free routed model perk: see RouterBackendFreeAccessConfig.
 	FreeAccess RouterBackendFreeAccessConfig `yaml:"free_access,omitempty" json:"free_access,omitempty"`
+	// DefaultOmittedMaxOutputTokens is the output cap applied to a routed
+	// request that omits max_tokens / max_completion_tokens /
+	// max_output_tokens (or, on EHBP, X-Malibu-Max-Tokens) for a model with
+	// a configured max_output_tokens. The request gets min(this, the model's
+	// output ceiling), sent upstream and used as the billing hold bound.
+	// /v1/models still advertises the full ceiling, and an explicit client
+	// value up to the ceiling is unchanged. 0 = default 16384; at most
+	// ModelMaxOutputTokensCeiling (set it to that to keep the full ceiling).
+	DefaultOmittedMaxOutputTokens int64 `yaml:"default_omitted_max_output_tokens,omitempty" json:"default_omitted_max_output_tokens,omitempty"`
+}
+
+// DefaultRoutedOmittedMaxOutputTokens is the default for
+// router_backend.default_omitted_max_output_tokens.
+const DefaultRoutedOmittedMaxOutputTokens int64 = 16384
+
+// EffectiveDefaultOmittedMaxOutputTokens returns the configured omitted
+// max-tokens default, or DefaultRoutedOmittedMaxOutputTokens when unset.
+func (rb RouterBackendConfig) EffectiveDefaultOmittedMaxOutputTokens() int64 {
+	if rb.DefaultOmittedMaxOutputTokens > 0 {
+		return rb.DefaultOmittedMaxOutputTokens
+	}
+	return DefaultRoutedOmittedMaxOutputTokens
 }
 
 // RouterBackendFreeAccessConfig serves ModelID at no charge to accounts with
@@ -2215,6 +2237,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.RateLimitCooldownSeconds < 0 {
 		return fmt.Errorf("router_backend.rate_limit_cooldown_s must be >= 0")
+	}
+	if rb.DefaultOmittedMaxOutputTokens < 0 || rb.DefaultOmittedMaxOutputTokens > ModelMaxOutputTokensCeiling {
+		return fmt.Errorf("router_backend.default_omitted_max_output_tokens must be in [0, %d] (0 = default %d)", ModelMaxOutputTokensCeiling, DefaultRoutedOmittedMaxOutputTokens)
 	}
 	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
 		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)

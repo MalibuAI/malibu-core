@@ -662,6 +662,12 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		if parsed < effectiveMaxTokens {
 			effectiveMaxTokens = parsed
 		}
+	} else {
+		// No X-Malibu-Max-Tokens: the omitted default, never above the
+		// ceiling. The gateway cannot read the sealed body, so this value is
+		// both the hold's MaxOutputTokensBound and the cap sent to
+		// tee-router, which clamps or injects the body's output limit to it.
+		effectiveMaxTokens = s.routedOmittedMaxOutputTokens(modelCfg, effectiveMaxTokens)
 	}
 	now := s.now().UTC()
 	endpoint := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/")

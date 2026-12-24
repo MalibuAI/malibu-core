@@ -1052,6 +1052,24 @@ func (s *Server) effectiveRouterMaxOutputTokensWithPolicy(m config.RouterBackend
 	return limit
 }
 
+// routedOmittedMaxOutputTokens returns the output cap for a routed request
+// that names no output limit, given the request's resolved ceiling (the
+// /v1/models value after any per-key or demo clamp). For a model with a
+// configured max_output_tokens it is min(router_backend
+// .default_omitted_max_output_tokens, ceiling); a model without one keeps
+// the ceiling. The caller MUST use the returned value both as the upstream
+// cap and as the billing hold's MaxOutputTokensBound, so the hold never sits
+// below what the upstream may generate.
+func (s *Server) routedOmittedMaxOutputTokens(m config.RouterBackendModelConfig, ceiling int64) int64 {
+	if m.MaxOutputTokens <= 0 || ceiling <= 0 {
+		return ceiling
+	}
+	if def := s.cfg.RouterBackend.EffectiveDefaultOmittedMaxOutputTokens(); def > 0 && def < ceiling {
+		return def
+	}
+	return ceiling
+}
+
 func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool, error) {
 	if strings.TrimSpace(model) == "" {
 		return false, nil
@@ -3521,14 +3539,21 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if chat.MaxTokens != nil && *chat.MaxTokens < effectiveMaxTokens {
 		effectiveMaxTokens = *chat.MaxTokens
 	}
-	if mct, present, err := parseOptionalTokenInt(chat.MaxCompletionTokens); err != nil {
+	mct, mctPresent, mctErr := parseOptionalTokenInt(chat.MaxCompletionTokens)
+	if chat.MaxTokens == nil && mctErr == nil && !mctPresent {
+		// No output limit named: the omitted default, never above the
+		// ceiling. It is sent upstream as max_completion_tokens and is the
+		// hold's MaxOutputTokensBound below.
+		effectiveMaxTokens = s.routedOmittedMaxOutputTokens(modelCfg, effectiveMaxTokens)
+	}
+	if mctErr != nil {
 		if spillover {
 			return false
 		}
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "max_completion_tokens must be an integer")
 		return true
-	} else if present {
+	} else if mctPresent {
 		if mct <= 0 {
 			if spillover {
 				return false

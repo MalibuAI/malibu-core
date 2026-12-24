@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 )
 
 const (
@@ -18,6 +19,23 @@ const (
 	maxPerAccountGzipDecodes           = 2
 
 	requestBodyTimeoutMessage = "Timed out reading request body; retry the request"
+
+	// defaultInferenceBodyIdleTimeout is how long an authenticated inference
+	// upload may go without sending a byte. It is never shorter than the
+	// server's flat ReadTimeout was for the first byte.
+	defaultInferenceBodyIdleTimeout = 60 * time.Second
+	// defaultInferenceBodyTotalTimeout caps one authenticated inference upload,
+	// however steadily it progresses (32 MiB in 300 s is about 110 KB/s).
+	defaultInferenceBodyTotalTimeout = 300 * time.Second
+	// inferenceBodyAdmissionReserve is the part of the SPEC-019 admission
+	// budget (first byte of the request to coordinator response headers) that
+	// a chat upload leaves for parsing and admission. The upload ends with a
+	// retryable 408 rather than reaching admission with no time left.
+	inferenceBodyAdmissionReserve = 20 * time.Second
+	// inferenceBodyDeadlineStep: the read deadline is moved only when it
+	// would move by at least this much (or a quarter of the idle bound, if
+	// less), not on every Read.
+	inferenceBodyDeadlineStep = time.Second
 
 	unsupportedPlaintextContentEncodingMessage = "Unsupported Content-Encoding; send no Content-Encoding header, identity, or a single gzip encoding."
 	unsupportedIdentityContentEncodingMessage  = "Unsupported Content-Encoding for this request type; send Content-Encoding: identity or omit the header."
@@ -63,6 +81,124 @@ func (s *Server) acquireGzipDecodeSlot(accountID string) (func(), bool) {
 	}, true
 }
 
+// WithInferenceBodyReadTimeouts sets the idle and total bounds of an
+// authenticated inference upload (readInferenceRequestBody). Zero or negative
+// keeps the default.
+func WithInferenceBodyReadTimeouts(idle, total time.Duration) Option {
+	return func(s *Server) {
+		s.inferenceBodyIdle = idle
+		s.inferenceBodyTotal = total
+	}
+}
+
+func (s *Server) inferenceBodyReadTimeouts() (idle, total time.Duration) {
+	idle, total = defaultInferenceBodyIdleTimeout, defaultInferenceBodyTotalTimeout
+	if s != nil && s.inferenceBodyIdle > 0 {
+		idle = s.inferenceBodyIdle
+	}
+	if s != nil && s.inferenceBodyTotal > 0 {
+		total = s.inferenceBodyTotal
+	}
+	if idle > total {
+		idle = total
+	}
+	return idle, total
+}
+
+// readInferenceRequestBody reads at most limit+1 bytes of an authenticated
+// inference request body. In place of the server's flat ReadTimeout (counted
+// from the start of the request), the connection's read deadline follows the
+// upload: each read that returns bytes moves it to idle from now, never past
+// total from the start of the read. A large upload that keeps sending is read
+// to its end; one that stops sending times out after idle with
+// request_body_timeout. Call it only after the caller is authenticated, so
+// unauthenticated clients keep the short server deadlines.
+//
+// It falls back to a plain read under the server deadline when the writer
+// cannot set a read deadline, or when the body was already read in full (a
+// held body): net/http then has a background read on the connection, which a
+// new deadline would end, cancelling the request's context.
+//
+// notAfter, when not zero, also caps the deadline (the chat handlers pass the
+// end of their admission budget less inferenceBodyAdmissionReserve). When the
+// cap leaves less than one idle bound, the read keeps the server deadline: it
+// is then never shorter than before.
+//
+// src is what to read: r.Body itself, or a reader that passes r.Body's reads
+// through unchanged (the request-body budget's). It must not read ahead, so
+// that the read ending r.Body is the read ending src.
+func (s *Server) readInferenceRequestBody(w http.ResponseWriter, r *http.Request, src io.Reader, limit int64, notAfter time.Time) ([]byte, error) {
+	if r.Body == nil || src == nil {
+		return nil, nil
+	}
+	if r.Body == http.NoBody {
+		return io.ReadAll(io.LimitReader(src, limit+1))
+	}
+	if hb := heldBodyOf(r); hb != nil && hb.rest == nil {
+		return io.ReadAll(io.LimitReader(src, limit+1))
+	}
+	idle, total := s.inferenceBodyReadTimeouts()
+	now := time.Now()
+	ceiling := now.Add(total)
+	if !notAfter.IsZero() && notAfter.Before(ceiling) {
+		ceiling = notAfter
+	}
+	if ceiling.Sub(now) < idle {
+		return io.ReadAll(io.LimitReader(src, limit+1))
+	}
+	pr := &progressDeadlineReader{
+		src:     src,
+		rc:      http.NewResponseController(w),
+		idle:    idle,
+		ceiling: ceiling,
+	}
+	if !pr.extend(now) {
+		return io.ReadAll(io.LimitReader(src, limit+1))
+	}
+	return io.ReadAll(io.LimitReader(pr, limit+1))
+}
+
+// progressDeadlineReader moves the connection's read deadline forward after
+// every read that returned bytes without an error. A read that ends the body
+// (io.EOF) leaves the deadline alone: net/http has then cleared it and started
+// its own background read.
+type progressDeadlineReader struct {
+	src     io.Reader
+	rc      *http.ResponseController
+	idle    time.Duration
+	ceiling time.Time
+	set     time.Time // the deadline last set; zero before the first
+}
+
+func (p *progressDeadlineReader) Read(b []byte) (int, error) {
+	n, err := p.src.Read(b)
+	if n > 0 && err == nil {
+		p.extend(time.Now())
+	}
+	return n, err
+}
+
+// extend sets the read deadline to idle plus one step from now, capped at the
+// ceiling, and skips moves shorter than a step. The step of slack means a
+// skipped move never leaves less than idle: a client always gets at least the
+// full idle bound between bytes. It reports false when the writer cannot set
+// read deadlines.
+func (p *progressDeadlineReader) extend(now time.Time) bool {
+	step := min(inferenceBodyDeadlineStep, p.idle/4)
+	d := now.Add(p.idle + step)
+	if d.After(p.ceiling) {
+		d = p.ceiling
+	}
+	if !p.set.IsZero() && d.Sub(p.set) < step {
+		return true
+	}
+	if err := p.rc.SetReadDeadline(d); err != nil {
+		return false
+	}
+	p.set = d
+	return true
+}
+
 func isRequestBodyTimeout(err error) bool {
 	if err == nil {
 		return false
@@ -74,9 +210,19 @@ func isRequestBodyTimeout(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+// setRequestBodyTimeoutHeaders marks a 408 request_body_timeout: the rest of
+// the body was not read, so the connection closes, and X-Should-Retry: true
+// tells OpenAI and Anthropic SDKs and agent harnesses to send the request
+// again (writeError and writeAnthropicMessagesError add Retry-After: 1).
+// (shouldRetryHeader is defined in chat_proxy.go.)
+func setRequestBodyTimeoutHeaders(h http.Header) {
+	h.Set("Connection", "close")
+	h.Set(shouldRetryHeader, "true")
+}
+
 func writeRequestBodyReadError(w http.ResponseWriter, err error) {
 	if isRequestBodyTimeout(err) {
-		w.Header().Set("Connection", "close")
+		setRequestBodyTimeoutHeaders(w.Header())
 		writeError(w, http.StatusRequestTimeout, "invalid_request_error", "request_body_timeout", requestBodyTimeoutMessage)
 		return
 	}
@@ -87,7 +233,7 @@ func writeRequestBodyReadError(w http.ResponseWriter, err error) {
 // AST error-code completeness guard inspects literal fallback codes at call sites.
 func writeRequestBodyReadErrorWith(w http.ResponseWriter, writeErr func(http.ResponseWriter, int, string, string, string), err error, code, fallbackMsg string) {
 	if isRequestBodyTimeout(err) {
-		w.Header().Set("Connection", "close")
+		setRequestBodyTimeoutHeaders(w.Header())
 		writeErr(w, http.StatusRequestTimeout, "invalid_request_error", "request_body_timeout", requestBodyTimeoutMessage)
 		return
 	}
@@ -96,7 +242,7 @@ func writeRequestBodyReadErrorWith(w http.ResponseWriter, writeErr func(http.Res
 
 func writeAnthropicRequestBodyReadError(w http.ResponseWriter, err error) {
 	if isRequestBodyTimeout(err) {
-		w.Header().Set("Connection", "close")
+		setRequestBodyTimeoutHeaders(w.Header())
 		writeAnthropicMessagesError(w, http.StatusRequestTimeout, "invalid_request_error", "request_body_timeout", requestBodyTimeoutMessage)
 		return
 	}

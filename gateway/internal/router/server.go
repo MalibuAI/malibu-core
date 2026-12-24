@@ -75,6 +75,10 @@ type Server struct {
 	instantFundingProbeSem chan struct{}
 	syncFundingProbeSem    chan struct{}
 	gzipDecodeMu           sync.Mutex
+	// inferenceBodyIdle/inferenceBodyTotal bound an authenticated inference
+	// upload (WithInferenceBodyReadTimeouts; zero: the defaults).
+	inferenceBodyIdle      time.Duration
+	inferenceBodyTotal     time.Duration
 	gzipDecodeInFlight     int
 	gzipDecodeByAccount    map[string]int
 	fundingProbeCooldownMu sync.Mutex

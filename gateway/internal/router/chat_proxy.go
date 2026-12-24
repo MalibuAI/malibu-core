@@ -435,7 +435,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// process-wide request-body budget (body_budget.go) for that long.
 	bodyHold := s.requestBodyBudget.newHold(bodyBudgetKey(accountID, authn.Demo))
 	defer bodyHold.release()
-	body, err := io.ReadAll(io.LimitReader(bodyHold.reader(r.Body), readLimit+1))
+	var body []byte
+	var err error
+	if authn.Demo {
+		// Demo access keeps the server's flat read deadline.
+		body, err = io.ReadAll(io.LimitReader(bodyHold.reader(r.Body), readLimit+1))
+	} else {
+		// The read counts against the admission budget armed above
+		// (SPEC-019), so it must end in time. startedAt is that phase's own
+		// zero point (requestDeadlines, handler start), so the cap always
+		// ends inferenceBodyAdmissionReserve before the admission timer.
+		bodyNotAfter := deadlines.startedAt.Add(p.CoordinatorAdmissionTimeout() - inferenceBodyAdmissionReserve)
+		body, err = s.readInferenceRequestBody(w, r, bodyHold.reader(r.Body), readLimit, bodyNotAfter)
+	}
 	if err != nil {
 		if bodyHold.refused {
 			writeGatewayBusy(w)

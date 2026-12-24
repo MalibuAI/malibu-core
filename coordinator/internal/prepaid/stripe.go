@@ -142,6 +142,9 @@ type StripeConfig struct {
 	// UnlimitedPortalConfigurationID pins the Billing Portal configuration;
 	// empty turns the Unlimited portal route off.
 	UnlimitedPortalConfigurationID string
+	// UnlimitedTrialCardListID is the Radar value list of cards that had the
+	// trial; empty copies no card.
+	UnlimitedTrialCardListID string
 }
 
 func (s *Service) stripeOpen() bool {
@@ -964,6 +967,15 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.noteDisputedCard(r.Context(), ss, accountID, obj.ID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "credited": !res.AlreadyProcessed && !res.AlreadyCredited})
+
+	case "charge.failed":
+		recorded, err := s.noteTrialCardRefused(r.Context(), event.ID, event.Data.Object, eventCreatedMs)
+		if err != nil {
+			// Only a Console notice is lost; not worth failing the endpoint
+			// that also carries payments.
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Msg("refused trial card not recorded")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": !recorded})
 
 	case "charge.refunded":
 		var obj struct {

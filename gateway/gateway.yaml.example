@@ -337,9 +337,25 @@ cors:
 #   # (/_relay/ base URLs). Only when every relay decodes gzip request bodies.
 #   # Older gateway versions refuse this key: remove it before a rollback.
 #   relay_request_gzip: false
+#   # Output cap for a plaintext routed request that names no max_tokens /
+#   # max_completion_tokens / max_output_tokens (EHBP is unchanged):
+#   # min(this, the model's max_output_tokens), sent
+#   # upstream and used as the billing hold bound. /v1/models still lists the
+#   # full ceiling. 0 or unset = 16384; 262144 keeps the full ceiling.
+#   # Older gateway versions refuse this key: remove it before a rollback.
+#   default_omitted_max_output_tokens: 16384
 #   discovery:
 #     enabled: false
 #     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities
+#     # Hide relay models that are alias spellings of a configured model
+#     # (org-prefixed or re-punctuated ids, or a relay leg's upstream_id), so
+#     # /v1/models lists each model once. Default true. Hidden ids are logged
+#     # when the set changes; status reports hidden_duplicates (a count).
+#     # keep_catalog_duplicates (exact ids or "prefix*") keeps matching ids
+#     # listed without restricting discovery the way allowlist does.
+#     # Older gateway versions refuse these keys: remove them before a rollback.
+#     hide_catalog_duplicates: true
+#     keep_catalog_duplicates: []
 #   # Free tier of one relay-served model, for accounts with an active paid
 #   # plan. Off by default. The coordinator enforces entitlement and daily
 #   # limits (coordinator free_access); every request settles at $0 and is

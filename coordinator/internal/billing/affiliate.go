@@ -1903,16 +1903,24 @@ SELECT COALESCE(SUM(provider_credits), 0)
 		return 0, 0, err
 	}
 	if hasReqCredits {
+		// The unary + keeps SQLite off idx_lrc_quarantine, which would scan
+		// almost the whole ledger; a provider_id index serves this read.
 		if err := q.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(provider_credits), 0)
   FROM ledger_request_credits
  WHERE provider_id IN (`+placeholders+`)
    AND settlement_id IS NULL
-   AND quarantined = 0`, args...).Scan(&pendingCredits); err != nil {
+   AND +quarantined = 0`, args...).Scan(&pendingCredits); err != nil {
 			return 0, 0, fmt.Errorf("payout: pending node credits: %w", err)
 		}
 	}
 	return readyCredits, pendingCredits, nil
+}
+
+// NodeEarnings returns the ready and pending ledger credits of the given nodes
+// (read-only). It says nothing about withdrawal eligibility.
+func (s *Store) NodeEarnings(ctx context.Context, providerIDs []string) (readyCredits, pendingCredits int64, err error) {
+	return nodeEarningsForProvidersTx(ctx, s.db, "", providerIDs)
 }
 
 func loadAccountPayoutSummary(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, accountID string, eligibleProviderIDs, hardwareClasses []string) (AccountPayoutSummary, error) {

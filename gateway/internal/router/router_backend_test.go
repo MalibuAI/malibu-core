@@ -829,10 +829,10 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 		}
 	}
 
-	// C1 + M1 + M8: "error":null allowed, id rewritten, system_fingerprint stripped, tool_calls allowlisted, max_output_tokens 65536 honored, replay X-Request-ID rejected with 409 and 0 second upstream hit.
+	// C1 + M1 + M8: "error":null allowed, id rewritten, system_fingerprint stripped, tool_calls allowlisted, an explicit max_tokens up to the model's 65536 max_output_tokens honored, replay X-Request-ID rejected with 409 and 0 second upstream hit.
 	upstreamMode.Store("null_err_ok")
 	reqUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	recOK := postChat(key, reqUUID, nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	recOK := postChat(key, reqUUID, nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`)
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("null_err_ok status=%d body=%s", recOK.Code, recOK.Body.String())
 	}
@@ -846,7 +846,7 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 		t.Fatalf("max_completion_tokens=%v, want 65536 (M8)", mctSent)
 	}
 	hitsBeforeReplay := upstreamHits.Load()
-	recReplay := postChat(key, reqUUID, nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	recReplay := postChat(key, reqUUID, nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`)
 	if recReplay.Code != http.StatusConflict || upstreamHits.Load() != hitsBeforeReplay {
 		t.Fatalf("C1 replay expected 409 & 0 hits, got status=%d hits=%d->%d body=%s", recReplay.Code, hitsBeforeReplay, upstreamHits.Load(), recReplay.Body.String())
 	}

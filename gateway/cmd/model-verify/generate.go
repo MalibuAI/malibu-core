@@ -316,6 +316,12 @@ type routeEntry struct {
 	EHBPEnabled            bool                                 `json:"ehbp_enabled,omitempty"`
 	EHBPUpstreamURL        string                               `json:"ehbp_upstream_url,omitempty"`
 	DisableAnthropicNative bool                                 `json:"disable_anthropic_native,omitempty"`
+	// EHBPEnclaveCache opts an EHBP route into the TEE router's enclave KV
+	// cache. It is a property of the attested upstream, not of the model.
+	EHBPEnclaveCache bool `json:"ehbp_enclave_cache,omitempty"`
+	// ZDR marks the route's own base_url leg as zero-data-retention. Routes
+	// with upstreams[] set zdr on each upstream instead.
+	ZDR bool `json:"zdr,omitempty"`
 }
 
 type routerSnapshotDoc struct {
@@ -405,6 +411,12 @@ func BuildRouterSnapshot(reg *Registry, topologyRaw []byte, opts snapshotOptions
 				return nil, nil, err
 			}
 		}
+		if r.ZDR && (len(r.Upstreams) > 0 || strings.TrimSpace(r.BaseURL) == "") {
+			return nil, nil, fmt.Errorf("routes[%s].zdr applies only to a route's own base_url; set zdr on each upstream instead", id)
+		}
+		if r.EHBPEnclaveCache && (!r.EHBPEnabled || strings.TrimSpace(r.EHBPUpstreamURL) == "") {
+			return nil, nil, fmt.Errorf("routes[%s].ehbp_enclave_cache requires ehbp_enabled and ehbp_upstream_url", id)
+		}
 		for j, u := range r.Upstreams {
 			if strings.TrimSpace(u.APIKey) != "" {
 				return nil, nil, fmt.Errorf("routes[%s].upstreams[%d] must not embed api_key", id, j)
@@ -424,6 +436,8 @@ func BuildRouterSnapshot(reg *Registry, topologyRaw []byte, opts snapshotOptions
 		c.EHBPEnabled = r.EHBPEnabled
 		c.EHBPUpstreamURL = r.EHBPUpstreamURL
 		c.DisableAnthropicNative = r.DisableAnthropicNative
+		c.EHBPEnclaveCache = r.EHBPEnclaveCache
+		c.ZDR = r.ZDR
 		models = append(models, c)
 	}
 
@@ -433,6 +447,9 @@ func BuildRouterSnapshot(reg *Registry, topologyRaw []byte, opts snapshotOptions
 	for i, c := range models {
 		s := c
 		s.BaseURL, s.Upstreams, s.EHBPUpstreamURL = "", nil, ""
+		// zdr is paired with base_url (checked above); the gateway re-checks
+		// the pairing after hydration, so it cannot be validated stripped.
+		s.ZDR = false
 		if s.UpstreamID == "" {
 			s.UpstreamID = s.ID
 		}

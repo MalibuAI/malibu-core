@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -51,8 +52,12 @@ type RouterSnapshotStatus struct {
 	SnapshotSHA256  string `json:"snapshot_sha256,omitempty"`
 	ModelsCount     int    `json:"models_count"`
 	DiscoveredCount int    `json:"discovered_count"`
-	ReloadedAt      string `json:"reloaded_at,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
+	// HiddenDuplicates counts discovered relay models hidden as alias
+	// spellings of configured models (discovery.hide_catalog_duplicates);
+	// the ids themselves are logged, not published here.
+	HiddenDuplicates int    `json:"hidden_duplicates,omitempty"`
+	ReloadedAt       string `json:"reloaded_at,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
 }
 
 // ValidateRouterSnapshot verifies the Ed25519 signature, schema, expiry, and
@@ -263,6 +268,18 @@ func mergeBaseAndDiscoveredModelsWithPresence(
 	presenceByLowerID map[string]discoveredFieldPresence,
 	enrichStaticModels bool,
 ) ([]config.RouterBackendModelConfig, int) {
+	return mergeBaseAndDiscoveredModelsFiltered(base, discovered, presenceByLowerID, enrichStaticModels, nil)
+}
+
+// mergeBaseAndDiscoveredModelsFiltered is the merge with an optional skip
+// rule for discovered entries that would otherwise be added as new models
+// (router_discovery_bounds.go). It never skips or alters base models.
+func mergeBaseAndDiscoveredModelsFiltered(
+	base, discovered []config.RouterBackendModelConfig,
+	presenceByLowerID map[string]discoveredFieldPresence,
+	enrichStaticModels bool,
+	skipAdded func(config.RouterBackendModelConfig) bool,
+) ([]config.RouterBackendModelConfig, int) {
 	merged := make([]config.RouterBackendModelConfig, 0, len(base)+len(discovered))
 	discByLower := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
 	discByNorm := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
@@ -333,6 +350,9 @@ func mergeBaseAndDiscoveredModelsWithPresence(
 			continue
 		}
 		if _, exists := seenNorm[dn]; exists {
+			continue
+		}
+		if skipAdded != nil && skipAdded(d) {
 			continue
 		}
 		seenLower[dl] = struct{}{}
@@ -518,14 +538,18 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		}
 	}
 	if dryRun {
-		merged, added := mergeBaseAndDiscoveredModelsWithPresence(snap.Models, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
+		merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, snap.Models, m.discoveredModels, m.discoveredPresence)
+		if len(hidden) > 0 {
+			slog.Info("router snapshot dry-run: would hide relay models that duplicate a configured model", "count", len(hidden), "ids", hidden)
+		}
 		return RouterSnapshotStatus{
-			Enabled:         true,
-			SnapshotVersion: snap.Version,
-			SnapshotSHA256:  digestHex,
-			ModelsCount:     len(merged),
-			DiscoveredCount: added,
-			ReloadedAt:      now.UTC().Format(time.RFC3339),
+			Enabled:          true,
+			SnapshotVersion:  snap.Version,
+			SnapshotSHA256:   digestHex,
+			ModelsCount:      len(merged),
+			DiscoveredCount:  added,
+			HiddenDuplicates: len(hidden),
+			ReloadedAt:       now.UTC().Format(time.RFC3339),
 		}, nil
 	}
 
@@ -542,7 +566,8 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		prevSlots = cur.modelSlots
 	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
-	merged, added := mergeBaseAndDiscoveredModelsWithPresence(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, m.baseModels, m.discoveredModels, m.discoveredPresence)
+	m.logHiddenDiscoveryDuplicates(hidden)
 	next := buildRouterBackendState(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),
@@ -608,6 +633,7 @@ func (m *routerBackendManager) statusLocked() RouterSnapshotStatus {
 		out.SnapshotSHA256 = st.snapshotSHA256
 		out.ModelsCount = len(st.ordered)
 		out.DiscoveredCount = st.discoveredCount
+		out.HiddenDuplicates = m.lastHiddenCount
 		if !st.reloadedAt.IsZero() {
 			out.ReloadedAt = st.reloadedAt.UTC().Format(time.RFC3339)
 		}

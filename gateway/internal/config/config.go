@@ -126,6 +126,28 @@ type RouterBackendConfig struct {
 	OfflineAdmit RouterBackendOfflineAdmitConfig `yaml:"offline_admit,omitempty" json:"offline_admit,omitempty"`
 	// FreeAccess is the free routed model perk: see RouterBackendFreeAccessConfig.
 	FreeAccess RouterBackendFreeAccessConfig `yaml:"free_access,omitempty" json:"free_access,omitempty"`
+	// DefaultOmittedMaxOutputTokens is the output cap applied to a plaintext
+	// routed request that omits max_tokens / max_completion_tokens /
+	// max_output_tokens for a model with a configured max_output_tokens
+	// (EHBP keeps its ceiling: the sealed body may name its own limit). The request gets min(this, the model's
+	// output ceiling), sent upstream and used as the billing hold bound.
+	// /v1/models still advertises the full ceiling, and an explicit client
+	// value up to the ceiling is unchanged. 0 = default 16384; at most
+	// ModelMaxOutputTokensCeiling (set it to that to keep the full ceiling).
+	DefaultOmittedMaxOutputTokens int64 `yaml:"default_omitted_max_output_tokens,omitempty" json:"default_omitted_max_output_tokens,omitempty"`
+}
+
+// DefaultRoutedOmittedMaxOutputTokens is the default for
+// router_backend.default_omitted_max_output_tokens.
+const DefaultRoutedOmittedMaxOutputTokens int64 = 16384
+
+// EffectiveDefaultOmittedMaxOutputTokens returns the configured omitted
+// max-tokens default, or DefaultRoutedOmittedMaxOutputTokens when unset.
+func (rb RouterBackendConfig) EffectiveDefaultOmittedMaxOutputTokens() int64 {
+	if rb.DefaultOmittedMaxOutputTokens > 0 {
+		return rb.DefaultOmittedMaxOutputTokens
+	}
+	return DefaultRoutedOmittedMaxOutputTokens
 }
 
 // RouterBackendFreeAccessConfig serves ModelID at no charge to accounts with
@@ -250,6 +272,30 @@ type RouterBackendDiscoveryConfig struct {
 	DefaultMaxOutputTokens int64                                `yaml:"default_max_output_tokens,omitempty" json:"default_max_output_tokens,omitempty"`
 	DefaultContextWindow   int                                  `yaml:"default_context_window,omitempty" json:"default_context_window,omitempty"`
 	Sources                []RouterBackendDiscoverySourceConfig `yaml:"sources,omitempty" json:"sources,omitempty"`
+	// HideCatalogDuplicates (default true) keeps a discovered relay model off
+	// /v1/models and out of routing (a request for it gets 404) when it is an
+	// alias spelling of a static or snapshot model: the same name as that
+	// model's id or an alias after dropping any org prefix and ignoring case
+	// and punctuation (z-ai/glm-5.3 for glm-5.3, qwen-3-8-27b for
+	// qwen3.8-27b), or the upstream_id of one of its plaintext legs on a
+	// discovery source. Ids with characters outside [A-Za-z0-9._:/-] are never
+	// hidden. keep_catalog_duplicates (same exact / "prefix*" patterns as
+	// allowlist, but it never restricts discovery) keeps matching ids listed.
+	// Hidden ids are logged when the set changes. Relay-only models
+	// with no configured twin are unaffected; bound those with allowlist /
+	// blocklist. Set false to restore the previous merge. Older gateway
+	// versions refuse this key: remove it before a rollback.
+	HideCatalogDuplicates *bool `yaml:"hide_catalog_duplicates,omitempty" json:"hide_catalog_duplicates,omitempty"`
+	// KeepCatalogDuplicates lists discovered ids (exact or "prefix*") that
+	// stay listed even when hide_catalog_duplicates would hide them. Older
+	// gateway versions refuse this key: remove it before a rollback.
+	KeepCatalogDuplicates []string `yaml:"keep_catalog_duplicates,omitempty" json:"keep_catalog_duplicates,omitempty"`
+}
+
+// ShouldHideCatalogDuplicates reports whether discovery drops relay models
+// that duplicate a static/snapshot model under an alias spelling.
+func (d RouterBackendDiscoveryConfig) ShouldHideCatalogDuplicates() bool {
+	return d.HideCatalogDuplicates == nil || *d.HideCatalogDuplicates
 }
 
 // ShouldEnrichStaticModels reports whether discovery refreshes static route
@@ -2215,6 +2261,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.RateLimitCooldownSeconds < 0 {
 		return fmt.Errorf("router_backend.rate_limit_cooldown_s must be >= 0")
+	}
+	if rb.DefaultOmittedMaxOutputTokens < 0 || rb.DefaultOmittedMaxOutputTokens > ModelMaxOutputTokensCeiling {
+		return fmt.Errorf("router_backend.default_omitted_max_output_tokens must be in [0, %d] (0 = default %d)", ModelMaxOutputTokensCeiling, DefaultRoutedOmittedMaxOutputTokens)
 	}
 	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
 		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)

@@ -146,7 +146,7 @@ PY
     fi
   fi
   # Layer map (cache hits): runtime = runtime-base + licence layer + model layer,
-# with the same image config, adding only the licence files and the model.
+  # with the same image config, adding only the licence files and the model.
   bx runtime-base "$OUT/base.oci.metadata.json" --output "type=oci,dest=$OUT/base.oci.tar,rewrite-timestamp=true"
   BASE_DIGEST="$(digest_of "$OUT/base.oci.metadata.json")"
   oci_inspect "$OUT/base.oci.tar" "$OUT/base"

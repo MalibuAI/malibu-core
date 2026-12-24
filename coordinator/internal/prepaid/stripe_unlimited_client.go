@@ -422,6 +422,39 @@ func (c *stripeAPIClient) CancelSubscriptionNow(ctx context.Context, id string) 
 	return s, err
 }
 
+// stripeOpenInvoicePageLimit is the page size of ListOpenSubscriptionInvoices.
+const stripeOpenInvoicePageLimit = 20
+
+// ListOpenSubscriptionInvoices returns one page of the subscription's open
+// invoices, starting after the invoice id startingAfter ("" for the first
+// page), and whether more pages follow.
+func (c *stripeAPIClient) ListOpenSubscriptionInvoices(ctx context.Context, subID, startingAfter string) ([]stripeInvoice, bool, error) {
+	q := url.Values{}
+	q.Set("subscription", subID)
+	q.Set("status", "open")
+	q.Set("limit", strconv.Itoa(stripeOpenInvoicePageLimit))
+	if startingAfter != "" {
+		q.Set("starting_after", startingAfter)
+	}
+	var page struct {
+		Data    []stripeInvoice `json:"data"`
+		HasMore bool            `json:"has_more"`
+	}
+	if _, err := c.doUnlimited(ctx, http.MethodGet, "/v1/invoices?"+q.Encode(), nil, "", &page); err != nil {
+		return nil, false, err
+	}
+	return page.Data, page.HasMore, nil
+}
+
+// VoidInvoice voids an open invoice, which ends Stripe's payment retries for
+// it. It sends no idempotency key: a retry after a failure must reach Stripe
+// again, and voiding an invoice that is no longer open fails without effect.
+func (c *stripeAPIClient) VoidInvoice(ctx context.Context, id string) (stripeInvoice, error) {
+	var inv stripeInvoice
+	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/invoices/"+url.PathEscape(id)+"/void", url.Values{}, "", &inv)
+	return inv, err
+}
+
 // UpdateSubscriptionSeats sets the item quantity. An increase is invoiced
 // at once for the prorated difference and only applies once that invoice is
 // paid (pending_if_incomplete); a decrease is not prorated and bills from the

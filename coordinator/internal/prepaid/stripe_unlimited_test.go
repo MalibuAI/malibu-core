@@ -3,6 +3,7 @@ package prepaid
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +62,10 @@ type fakeUnlimitedStripe struct {
 	// Stripe does for 24 hours.
 	invoiceKeys []string
 	idemReplies map[string]idemReply
+	// failListInvoices and failVoid make that many open invoice lists, or
+	// invoice voids, fail with a 500 first; voided holds each voided id.
+	failListInvoices, failVoid int
+	voided                     []string
 }
 
 type idemReply struct {
@@ -247,6 +253,45 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			time.Sleep(f.payDelay)
 			f.mu.Lock()
 		}
+		write(inv)
+	case r.Method == http.MethodGet && len(parts) == 2 && parts[1] == "invoices":
+		if f.failListInvoices > 0 {
+			f.failListInvoices--
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		q := r.URL.Query()
+		ids := make([]string, 0, len(f.invoices))
+		for id := range f.invoices {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		data := []any{}
+		for _, id := range ids {
+			inv := f.invoices[id]
+			if (q.Get("subscription") == "" || inv["subscription"] == q.Get("subscription")) && (q.Get("status") == "" || inv["status"] == q.Get("status")) {
+				data = append(data, inv)
+			}
+		}
+		write(map[string]any{"object": "list", "data": data, "has_more": false})
+	case r.Method == http.MethodPost && len(parts) == 4 && parts[1] == "invoices" && parts[3] == "void":
+		inv, ok := f.invoices[parts[2]]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if f.failVoid > 0 {
+			f.failVoid--
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if inv["status"] != "open" {
+			w.WriteHeader(http.StatusBadRequest)
+			write(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "invoice_not_open"}})
+			return
+		}
+		inv["status"] = "void"
+		f.voided = append(f.voided, parts[2])
 		write(inv)
 	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "invoices":
 		if inv, ok := f.invoices[parts[2]]; ok {
@@ -1068,5 +1113,275 @@ func TestUnlimitedWebhookAndCancelPersistSubscriptionTimestamps(t *testing.T) {
 	}
 	if dupStatus != "canceled" {
 		t.Fatalf("dup dead event status = %q, want normalized canceled", dupStatus)
+	}
+}
+
+// delinquentCancelFixture is a granted monthly subscription in Stripe with one
+// paid invoice, one open unpaid renewal invoice and one open partly paid
+// invoice.
+type delinquentCancelFixture struct {
+	svc   *Service
+	store *billing.Store
+	db    *sql.DB
+	fake  *fakeUnlimitedStripe
+	now   *time.Time
+}
+
+func newDelinquentCancelFixture(t *testing.T, acct, sub string) delinquentCancelFixture {
+	t.Helper()
+	store, db := openTestBillingStoreDB(t)
+	svc, fake, now := newUnlimitedTestServiceOn(t, store)
+	start, end := *now, now.Add(30*24*time.Hour)
+	fake.addSub(sub, acct, "monthly", "active", 1, start, end)
+	fake.addInvoice("in_paid_"+sub, sub, acct, "pi_paid_"+sub, "subscription_create", "fp_"+sub, billing.UnlimitedMonthlyCentsPerSeat, 1, start, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_paid_"+sub, "invoice.paid", map[string]any{"id": "in_paid_" + sub}); rec.Code != 200 {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	fake.addDraftRenewal("in_open_"+sub, sub, acct, billing.UnlimitedMonthlyCentsPerSeat, end, end.Add(30*24*time.Hour))
+	fake.addDraftRenewal("in_part_"+sub, sub, acct, billing.UnlimitedMonthlyCentsPerSeat, end, end.Add(30*24*time.Hour))
+	fake.mu.Lock()
+	fake.invoices["in_open_"+sub]["status"] = "open"
+	fake.invoices["in_part_"+sub]["status"], fake.invoices["in_part_"+sub]["amount_paid"] = "open", 100
+	fake.mu.Unlock()
+	return delinquentCancelFixture{svc: svc, store: store, db: db, fake: fake, now: now}
+}
+
+// setStatus sets the subscription status in Stripe and, when local is not
+// empty, in the ledger.
+func (f delinquentCancelFixture) setStatus(t *testing.T, sub, stripeStatus, local string, cancelAtPeriodEnd bool) {
+	t.Helper()
+	f.fake.mu.Lock()
+	f.fake.subs[sub]["status"], f.fake.subs[sub]["cancel_at_period_end"] = stripeStatus, cancelAtPeriodEnd
+	f.fake.mu.Unlock()
+	if local != "" {
+		if err := f.store.SetUnlimitedSubscriptionStatus(context.Background(), sub, local, cancelAtPeriodEnd, 0, 0, 0, 1, *f.now); err != nil {
+			t.Fatalf("set local status %s: %v", local, err)
+		}
+	}
+}
+
+func (f delinquentCancelFixture) calls(key string) int {
+	f.fake.mu.Lock()
+	defer f.fake.mu.Unlock()
+	return len(f.fake.forms[key])
+}
+
+func (f delinquentCancelFixture) invoiceStatus(id string) any {
+	f.fake.mu.Lock()
+	defer f.fake.mu.Unlock()
+	return f.fake.invoices[id]["status"]
+}
+
+// assertEndedAndVoided checks the subscription was deleted once, only its
+// open unpaid invoice was voided and the ledger holds it canceled with a
+// console cancel event.
+func (f delinquentCancelFixture) assertEndedAndVoided(t *testing.T, acct, sub string) {
+	t.Helper()
+	f.fake.mu.Lock()
+	deleted, voided := append([]string(nil), f.fake.deleted...), append([]string(nil), f.fake.voided...)
+	f.fake.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != sub {
+		t.Fatalf("deleted = %v, want [%s]", deleted, sub)
+	}
+	if len(voided) != 1 || voided[0] != "in_open_"+sub {
+		t.Fatalf("voided = %v, want [in_open_%s]", voided, sub)
+	}
+	if got := f.invoiceStatus("in_paid_" + sub); got != "paid" {
+		t.Fatalf("paid invoice status = %v", got)
+	}
+	if got := f.invoiceStatus("in_part_" + sub); got != "open" {
+		t.Fatalf("partly paid invoice status = %v, want open", got)
+	}
+	ctx := context.Background()
+	if _, found, err := f.store.GetUnlimitedCardSubscription(ctx, acct); err != nil || found {
+		t.Fatalf("live subscription after cancel: found=%v err=%v", found, err)
+	}
+	var status string
+	var canceledAtMs int64
+	if err := f.db.QueryRowContext(ctx, `SELECT status, canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub).Scan(&status, &canceledAtMs); err != nil {
+		t.Fatalf("query row: %v", err)
+	}
+	if status != "canceled" || canceledAtMs <= 0 {
+		t.Fatalf("ledger row = (%s, canceled_at_ms=%d), want canceled with a time", status, canceledAtMs)
+	}
+	var events int
+	if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM unlimited_subscription_events WHERE stripe_subscription_id=? AND event_type='console.cancel_requested' AND status='canceled'`, sub).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("console.cancel_requested canceled events = %d, err=%v", events, err)
+	}
+	if err := f.svc.ResumeUnlimited(ctx, acct); !errors.Is(err, ErrUnlimitedNoSubscription) {
+		t.Fatalf("resume after immediate cancel = %v, want ErrUnlimitedNoSubscription", err)
+	}
+}
+
+func TestUnlimitedCancelDelinquentEndsNowAndVoidsOpenInvoices(t *testing.T) {
+	for _, status := range []string{"past_due", "unpaid", "incomplete", "paused"} {
+		t.Run(status, func(t *testing.T) {
+			f := newDelinquentCancelFixture(t, "acct_dl", "sub_dl")
+			f.setStatus(t, "sub_dl", status, status, false)
+			if err := f.svc.CancelUnlimited(context.Background(), "acct_dl"); err != nil {
+				t.Fatalf("CancelUnlimited: %v", err)
+			}
+			if n := f.calls("POST /v1/subscriptions/sub_dl"); n != 0 {
+				t.Fatalf("cancel_at_period_end writes = %d, want 0", n)
+			}
+			f.assertEndedAndVoided(t, "acct_dl", "sub_dl")
+		})
+	}
+}
+
+func TestUnlimitedCancelPaidPeriodKeepsCancelAtPeriodEnd(t *testing.T) {
+	for _, status := range []string{"trialing", "active"} {
+		t.Run(status, func(t *testing.T) {
+			f := newDelinquentCancelFixture(t, "acct_pp", "sub_pp")
+			f.setStatus(t, "sub_pp", status, status, false)
+			if err := f.svc.CancelUnlimited(context.Background(), "acct_pp"); err != nil {
+				t.Fatalf("CancelUnlimited: %v", err)
+			}
+			f.fake.mu.Lock()
+			deleted, voided := len(f.fake.deleted), len(f.fake.voided)
+			stripeCancel := f.fake.subs["sub_pp"]["cancel_at_period_end"]
+			f.fake.mu.Unlock()
+			if deleted != 0 || voided != 0 || f.calls("GET /v1/invoices") != 0 {
+				t.Fatalf("deleted=%d voided=%d invoice lists=%d, want none", deleted, voided, f.calls("GET /v1/invoices"))
+			}
+			if stripeCancel != true {
+				t.Fatalf("stripe cancel_at_period_end = %v", stripeCancel)
+			}
+			sub, found, err := f.store.GetUnlimitedCardSubscription(context.Background(), "acct_pp")
+			if err != nil || !found || sub.Status != status || !sub.CancelAtPeriodEnd {
+				t.Fatalf("ledger = %+v found=%v err=%v, want %s ending at period end", sub, found, err, status)
+			}
+		})
+	}
+}
+
+// The ledger still says active or trialing, but the renewal payment fails
+// between Stripe's read and the cancel_at_period_end write.
+func TestUnlimitedCancelStaleLedgerRaceEndsNow(t *testing.T) {
+	for _, local := range []string{"trialing", "active"} {
+		t.Run(local, func(t *testing.T) {
+			f := newDelinquentCancelFixture(t, "acct_rc", "sub_rc")
+			f.setStatus(t, "sub_rc", local, local, false)
+			f.fake.onRenewalChange = func() { f.fake.subs["sub_rc"]["status"] = "past_due" }
+			if err := f.svc.CancelUnlimited(context.Background(), "acct_rc"); err != nil {
+				t.Fatalf("CancelUnlimited: %v", err)
+			}
+			f.assertEndedAndVoided(t, "acct_rc", "sub_rc")
+		})
+	}
+	// Stripe already past_due while the ledger says active: Stripe decides.
+	f := newDelinquentCancelFixture(t, "acct_rs", "sub_rs")
+	f.setStatus(t, "sub_rs", "past_due", "", false)
+	if err := f.svc.CancelUnlimited(context.Background(), "acct_rs"); err != nil {
+		t.Fatalf("CancelUnlimited: %v", err)
+	}
+	if n := f.calls("POST /v1/subscriptions/sub_rs"); n != 0 {
+		t.Fatalf("cancel_at_period_end writes = %d, want 0", n)
+	}
+	f.assertEndedAndVoided(t, "acct_rs", "sub_rs")
+}
+
+// A ledger that still says past_due after the renewal was paid must not end
+// the period the buyer just paid for.
+func TestUnlimitedCancelStaleDelinquentLedgerKeepsPaidPeriod(t *testing.T) {
+	f := newDelinquentCancelFixture(t, "acct_rp", "sub_rp")
+	f.setStatus(t, "sub_rp", "active", "past_due", false)
+	if err := f.svc.CancelUnlimited(context.Background(), "acct_rp"); err != nil {
+		t.Fatalf("CancelUnlimited: %v", err)
+	}
+	f.fake.mu.Lock()
+	deleted, voided := len(f.fake.deleted), len(f.fake.voided)
+	f.fake.mu.Unlock()
+	if deleted != 0 || voided != 0 {
+		t.Fatalf("deleted=%d voided=%d, want none", deleted, voided)
+	}
+	sub, found, err := f.store.GetUnlimitedCardSubscription(context.Background(), "acct_rp")
+	if err != nil || !found || sub.Status != "active" || !sub.CancelAtPeriodEnd {
+		t.Fatalf("ledger = %+v found=%v err=%v, want active ending at period end", sub, found, err)
+	}
+}
+
+// A past_due subscription canceled earlier at period end (before this fix)
+// still ends now on a second cancel.
+func TestUnlimitedCancelRepeatOnPastDueAtPeriodEndEndsNow(t *testing.T) {
+	f := newDelinquentCancelFixture(t, "acct_rr", "sub_rr")
+	f.setStatus(t, "sub_rr", "past_due", "past_due", true)
+	if err := f.svc.CancelUnlimited(context.Background(), "acct_rr"); err != nil {
+		t.Fatalf("CancelUnlimited: %v", err)
+	}
+	f.assertEndedAndVoided(t, "acct_rr", "sub_rr")
+}
+
+func TestUnlimitedCancelRetryAfterPartialFailureVoids(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arm  func(*fakeUnlimitedStripe)
+	}{
+		{"void fails", func(s *fakeUnlimitedStripe) { s.failVoid = 1 }},
+		{"list fails", func(s *fakeUnlimitedStripe) { s.failListInvoices = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDelinquentCancelFixture(t, "acct_pf", "sub_pf")
+			f.setStatus(t, "sub_pf", "past_due", "past_due", false)
+			f.fake.mu.Lock()
+			tc.arm(f.fake)
+			f.fake.mu.Unlock()
+			ctx := context.Background()
+			if err := f.svc.CancelUnlimited(ctx, "acct_pf"); !errors.Is(err, ErrStripeUpstream) {
+				t.Fatalf("first CancelUnlimited = %v, want ErrStripeUpstream", err)
+			}
+			if got := f.invoiceStatus("in_open_sub_pf"); got != "open" {
+				t.Fatalf("open invoice after failure = %v", got)
+			}
+			// The subscription is gone in Stripe but the ledger keeps it live,
+			// so the retry finds it and finishes the voiding.
+			if _, found, err := f.store.GetUnlimitedCardSubscription(ctx, "acct_pf"); err != nil || !found {
+				t.Fatalf("ledger lost the subscription after a partial failure: found=%v err=%v", found, err)
+			}
+			if err := f.svc.CancelUnlimited(ctx, "acct_pf"); err != nil {
+				t.Fatalf("retry CancelUnlimited: %v", err)
+			}
+			f.assertEndedAndVoided(t, "acct_pf", "sub_pf")
+		})
+	}
+}
+
+// The subscription webhook of an ended subscription voids what a failed
+// Console cancel left open, and asks for redelivery when it cannot.
+func TestUnlimitedSubscriptionDeletedWebhookVoidsLeftoverInvoices(t *testing.T) {
+	f := newDelinquentCancelFixture(t, "acct_wh", "sub_wh")
+	f.setStatus(t, "sub_wh", "past_due", "past_due", false)
+	f.fake.mu.Lock()
+	f.fake.failVoid = 2
+	f.fake.mu.Unlock()
+	if err := f.svc.CancelUnlimited(context.Background(), "acct_wh"); !errors.Is(err, ErrStripeUpstream) {
+		t.Fatalf("CancelUnlimited = %v, want ErrStripeUpstream", err)
+	}
+	if rec := postStripeEvent(t, f.svc, *f.now, "evt_wh_del1", "customer.subscription.deleted", map[string]any{"id": "sub_wh"}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("deleted webhook with a failing void = %d %s, want 503", rec.Code, rec.Body)
+	}
+	if rec := postStripeEvent(t, f.svc, *f.now, "evt_wh_del2", "customer.subscription.deleted", map[string]any{"id": "sub_wh"}); rec.Code != 200 {
+		t.Fatalf("deleted webhook = %d %s", rec.Code, rec.Body)
+	}
+	if got := f.invoiceStatus("in_open_sub_wh"); got != "void" {
+		t.Fatalf("open invoice after webhook = %v, want void", got)
+	}
+	if got := f.invoiceStatus("in_part_sub_wh"); got != "open" {
+		t.Fatalf("partly paid invoice after webhook = %v, want open", got)
+	}
+}
+
+func TestUnlimitedResumeDelinquentNotResumable(t *testing.T) {
+	for _, status := range []string{"past_due", "unpaid", "incomplete"} {
+		t.Run(status, func(t *testing.T) {
+			f := newDelinquentCancelFixture(t, "acct_rd", "sub_rd")
+			f.setStatus(t, "sub_rd", status, status, true)
+			if err := f.svc.ResumeUnlimited(context.Background(), "acct_rd"); !errors.Is(err, ErrUnlimitedNotResumable) {
+				t.Fatalf("ResumeUnlimited = %v, want ErrUnlimitedNotResumable", err)
+			}
+			if n := f.calls("POST /v1/subscriptions/sub_rd"); n != 0 {
+				t.Fatalf("subscription writes = %d, want 0", n)
+			}
+		})
 	}
 }

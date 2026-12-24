@@ -36,7 +36,22 @@ type routedImageFetcher struct {
 	resolver    interface {
 		LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 	}
-	transport *http.Transport
+	transport  *http.Transport
+	stateOnce  sync.Once
+	fetchSem   chan struct{}
+	acctMu     sync.Mutex
+	acctActive map[string]int
+}
+
+func (f *routedImageFetcher) initState() {
+	f.stateOnce.Do(func() {
+		if f.fetchSem == nil {
+			f.fetchSem = make(chan struct{}, routedImageFetchConcurrency)
+		}
+		if f.acctActive == nil {
+			f.acctActive = make(map[string]int)
+		}
+	})
 }
 
 func newDefaultRoutedImageFetcher() *routedImageFetcher {
@@ -45,6 +60,8 @@ func newDefaultRoutedImageFetcher() *routedImageFetcher {
 		anyPort:     false,
 		addrAllowed: func(a netip.Addr) bool { return !isForbiddenRoutedImageIP(a) },
 		resolver:    net.DefaultResolver,
+		fetchSem:    make(chan struct{}, routedImageFetchConcurrency),
+		acctActive:  make(map[string]int),
 	}
 	f.transport = f.newTransport()
 	return f
@@ -57,33 +74,31 @@ var (
 	errRoutedImageFetchBusy              = errors.New("remote image fetcher is temporarily busy")
 
 	defaultRoutedImageFetcher = newDefaultRoutedImageFetcher()
-	routedImageFetchSem       = make(chan struct{}, routedImageFetchConcurrency)
-	routedImageAcctMu         sync.Mutex
-	routedImageAcctActive     = make(map[string]int)
 )
 
-func acquireRoutedImageAccountSlot(accountID string) (func(), bool) {
+func (f *routedImageFetcher) acquireAccountSlot(accountID string) (func(), bool) {
 	id := strings.TrimSpace(accountID)
 	if id == "" {
 		return func() {}, true
 	}
-	routedImageAcctMu.Lock()
-	if routedImageAcctActive[id] >= routedImageFetchPerAccountConcurrency {
-		routedImageAcctMu.Unlock()
+	f.initState()
+	f.acctMu.Lock()
+	if f.acctActive[id] >= routedImageFetchPerAccountConcurrency {
+		f.acctMu.Unlock()
 		return nil, false
 	}
-	routedImageAcctActive[id]++
-	routedImageAcctMu.Unlock()
+	f.acctActive[id]++
+	f.acctMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			routedImageAcctMu.Lock()
-			if cur := routedImageAcctActive[id] - 1; cur <= 0 {
-				delete(routedImageAcctActive, id)
+			f.acctMu.Lock()
+			if cur := f.acctActive[id] - 1; cur <= 0 {
+				delete(f.acctActive, id)
 			} else {
-				routedImageAcctActive[id] = cur
+				f.acctActive[id] = cur
 			}
-			routedImageAcctMu.Unlock()
+			f.acctMu.Unlock()
 		})
 	}, true
 }
@@ -219,11 +234,12 @@ func (f *routedImageFetcher) fetchAndInline(parentCtx context.Context, client *h
 	if maxBytes > routedMaxDataImageDecodedBytes {
 		maxBytes = routedMaxDataImageDecodedBytes
 	}
+	f.initState()
 	waitTimer := time.NewTimer(routedImageFetchSemWaitTimeout)
 	defer waitTimer.Stop()
 	select {
-	case routedImageFetchSem <- struct{}{}:
-		defer func() { <-routedImageFetchSem }()
+	case f.fetchSem <- struct{}{}:
+		defer func() { <-f.fetchSem }()
 	case <-parentCtx.Done():
 		return "", 0, parentCtx.Err()
 	case <-waitTimer.C:
@@ -505,7 +521,7 @@ func (f *routedImageFetcher) inline(ctx context.Context, accountID string, rawBo
 			return "", 0, &routedClientRequestError{code: "invalid_request", message: "too many unique remote image URLs in request"}
 		}
 		if releaseAcct == nil {
-			rel, ok := acquireRoutedImageAccountSlot(accountID)
+			rel, ok := f.acquireAccountSlot(accountID)
 			if !ok {
 				return "", 0, errRoutedImageFetchTooManyConcurrent
 			}

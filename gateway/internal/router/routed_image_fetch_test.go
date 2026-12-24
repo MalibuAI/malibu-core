@@ -21,11 +21,17 @@ import (
 )
 
 type stubImageResolver struct {
-	ips []netip.Addr
-	err error
+	ips    []netip.Addr
+	byHost map[string][]netip.Addr
+	err    error
 }
 
-func (s stubImageResolver) LookupNetIP(_ context.Context, _, _ string) ([]netip.Addr, error) {
+func (s stubImageResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	if s.byHost != nil {
+		if ips, ok := s.byHost[host]; ok {
+			return ips, nil
+		}
+	}
 	return s.ips, s.err
 }
 
@@ -316,6 +322,37 @@ func TestRoutedImageFetch_SSRFRedirectAndCanceledContext(t *testing.T) {
 		req.Header.Set("Referer", "https://origin.example/p")
 		if err := defaultRoutedImageFetcher.checkRedirect(req, []*http.Request{httptest.NewRequest(http.MethodGet, "https://cdn.example/a.png", nil)}); !errors.Is(err, errRoutedImageRedirectRefused) {
 			t.Fatalf("private redirect: expected errRoutedImageRedirectRefused, got %v", err)
+		}
+	})
+
+	t.Run("redirect_dns_private_ip_generic_error", func(t *testing.T) {
+		var redirHits atomic.Int32
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirHits.Add(1)
+			http.Redirect(w, r, "https://rebind-target.example.com/secret.png", http.StatusFound)
+		}))
+		defer originSrv.Close()
+		f := &routedImageFetcher{
+			allowHTTP: true,
+			anyPort:   true,
+			addrAllowed: func(a netip.Addr) bool {
+				return a == netip.MustParseAddr("127.0.0.1") || !isForbiddenRoutedImageIP(a)
+			},
+			resolver: stubImageResolver{
+				byHost: map[string][]netip.Addr{
+					"127.0.0.1":                 {netip.MustParseAddr("127.0.0.1")},
+					"rebind-target.example.com": {netip.MustParseAddr("10.0.0.5")},
+				},
+			},
+		}
+		f.transport = f.newTransport()
+		_, _, err := f.inline(context.Background(), "acct-test", makeImageReqBody(originSrv.URL+"/start"))
+		var reqErr *routedClientRequestError
+		if !errors.As(err, &reqErr) || reqErr.code != "invalid_request" || reqErr.message != "failed to fetch remote image URL" {
+			t.Fatalf("redirect to DNS-private IP should return generic invalid_request, got %v", err)
+		}
+		if redirHits.Load() != 1 {
+			t.Fatalf("expected 1 redirect hop before DNS refusal, got %d", redirHits.Load())
 		}
 	})
 
@@ -638,9 +675,9 @@ func TestRoutedImageFetch_PerAccountCapAndOtherAccountSucceeds(t *testing.T) {
 			t.Fatalf("slow fetch %d failed: %v", i, err)
 		}
 	}
-	routedImageAcctMu.Lock()
-	left := routedImageAcctActive["acct-a"]
-	routedImageAcctMu.Unlock()
+	f.acctMu.Lock()
+	left := f.acctActive["acct-a"]
+	f.acctMu.Unlock()
 	if left != 0 {
 		t.Fatalf("expected acct-a slot count 0 after completion, got %d", left)
 	}

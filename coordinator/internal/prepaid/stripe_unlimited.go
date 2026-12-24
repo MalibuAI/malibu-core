@@ -533,8 +533,9 @@ func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore,
 
 // endUnlimitedSubscriptionNow ends the Stripe subscription st at once and
 // returns its ended state; one that has ended already is returned as is.
-// Stripe turns automatic collection off on the subscription's draft and open
-// invoices; the open ones still need voidOpenUnlimitedInvoices.
+// Ending it does not stop collection of its finalized invoices (they have
+// been seen to stay open with a next payment attempt scheduled), so the open
+// ones still need voidOpenUnlimitedInvoices.
 func (s *Service) endUnlimitedSubscriptionNow(ctx context.Context, st stripeSubscription) (stripeSubscription, error) {
 	if !stripeSubscriptionLive(st.Status) {
 		return st, nil
@@ -583,10 +584,11 @@ const unlimitedVoidMaxPages = 10
 // retries for it: ending a subscription leaves its finalized invoices open
 // and still retried. Paid invoices are never touched, and an open invoice
 // with a partial payment is left alone and logged for an operator. Only a
-// failure worth retrying (network, 5xx, 408, 409, 429) is returned: an
+// failure worth retrying (network, 5xx, 401, 403, 408, 409, 429) is returned: an
 // invoice Stripe definitively refuses to void, or more open invoices than
-// unlimitedVoidMaxPages pages hold, is logged for an operator and skipped,
-// so neither a Console cancel nor a webhook retries forever on it.
+// unlimitedVoidMaxPages pages hold, is logged at Error and skipped, so
+// neither a Console cancel nor a webhook retries forever on it. Stripe may
+// keep retrying a skipped invoice, so an operator must void it by hand.
 func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) error {
 	after := ""
 	for page := 0; page < unlimitedVoidMaxPages; page++ {
@@ -608,8 +610,11 @@ func (s *Service) voidOpenUnlimitedInvoices(ctx context.Context, subID string) e
 				if cur, rerr := s.stripeClient.RetrieveInvoice(ctx, inv.ID); rerr == nil && cur.Status != "open" {
 					continue
 				}
-				if isDefinitiveStripeRejection(err) {
-					s.cfg.Logger.Error().Err(err).Str("subscription_id", subID).Str("invoice_id", inv.ID).Msg("unlimited cancel: stripe refused to void an open invoice of an ended subscription; left open for an operator")
+				var apiErr *stripeAPIError
+				authFailed := errors.As(err, &apiErr) && apiErr != nil &&
+					(apiErr.HTTPStatus == http.StatusUnauthorized || apiErr.HTTPStatus == http.StatusForbidden)
+				if isDefinitiveStripeRejection(err) && !authFailed {
+					s.cfg.Logger.Error().Err(err).Str("subscription_id", subID).Str("invoice_id", inv.ID).Msg("unlimited cancel: stripe refused to void an open invoice of an ended subscription; may still be retried; an operator must void it")
 					continue
 				}
 				return fmt.Errorf("%w: void invoice: %v", ErrStripeUpstream, err)

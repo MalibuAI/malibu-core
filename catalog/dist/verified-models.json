@@ -1906,7 +1906,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-25T06:54:16Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51742981907"
       }
     },
     {

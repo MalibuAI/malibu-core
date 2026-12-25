@@ -3607,12 +3607,14 @@ const (
 	unlimitedHoldReaperEnabledEnv = "MALIBU_UNLIMITED_HOLD_REAPER_ENABLED"
 )
 
-func unlimitedHoldReaperEnabled(raw string) bool {
+func unlimitedHoldReaperEnabled(raw string) (enabled bool, valid bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "0", "false", "no", "off":
+		return false, true
 	case "1", "true", "yes", "on":
-		return true
+		return true, true
 	default:
-		return false
+		return false, false
 	}
 }
 
@@ -3641,7 +3643,13 @@ func startUnlimitedRoutedHoldReaper(ctx context.Context, reaper unlimitedRoutedH
 	if reaper == nil {
 		return
 	}
-	if !unlimitedHoldReaperEnabled(os.Getenv(unlimitedHoldReaperEnabledEnv)) {
+	rawGate := os.Getenv(unlimitedHoldReaperEnabledEnv)
+	enabled, valid := unlimitedHoldReaperEnabled(rawGate)
+	if !valid {
+		logger.Warn().Str("env", unlimitedHoldReaperEnabledEnv).Str("value", rawGate).Msg("unrecognized unlimited routed hold reaper gate value; keeping 25m reaper disabled and falling back to 3h routed hold reaper")
+		return
+	}
+	if !enabled {
 		logger.Info().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unlimited routed hold reaper disabled (opt-in once gateways carry the 20m Unlimited budget cap); falling back to 3h routed hold reaper")
 		return
 	}

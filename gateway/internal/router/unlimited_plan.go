@@ -200,6 +200,11 @@ type unlimitedPacedTiming struct {
 // to whole RFC 3339 UTC seconds (preserving the uncapped full wait for
 // next_admit_at / X-Malibu-Next-Admit-At so HTTP header semantics never change;
 // callRoutedBillingJSON also caps coordinator wire waits at 3_600_000 ms).
+// Retry-After is intentionally capped at 60s (unlimitedPacedRetryAfterMax)
+// because agent clients abort on larger Retry-After headers; retry_after_ms
+// is capped at 3_600_000ms (matching the coordinator wire cap); next_admit_at
+// / X-Malibu-Next-Admit-At keeps the uncapped full wait rounded up to whole
+// RFC 3339 UTC seconds.
 func computeUnlimitedPacedTiming(wait time.Duration, now time.Time) unlimitedPacedTiming {
 	if wait < time.Second {
 		wait = time.Second

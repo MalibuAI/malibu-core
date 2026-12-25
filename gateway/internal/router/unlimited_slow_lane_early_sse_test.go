@@ -536,3 +536,58 @@ func TestUnlimitedEarlySSEErrorTimingAllSurfacesAndOmissionOnNonPaced(t *testing
 		})
 	}
 }
+
+func TestUnlimitedBudgetExhaustedWithEarlySSEEmitsValidErrorFrame(t *testing.T) {
+	oldStreamMax := unlimitedPaceStreamMaxWait
+	oldThreshold := unlimitedEarlySSEThreshold
+	oldTrigger := unlimitedEarlySSERetryTrigger
+	oldInterval := unlimitedEarlySSEKeepaliveInterval
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceStreamMaxWait = 2 * time.Second
+	unlimitedEarlySSEThreshold = 15 * time.Millisecond
+	unlimitedEarlySSERetryTrigger = 50 * time.Millisecond
+	unlimitedEarlySSEKeepaliveInterval = 20 * time.Millisecond
+	unlimitedPaceWakeMargin = 5 * time.Millisecond
+	t.Cleanup(func() {
+		unlimitedPaceStreamMaxWait = oldStreamMax
+		unlimitedEarlySSEThreshold = oldThreshold
+		unlimitedEarlySSERetryTrigger = oldTrigger
+		unlimitedEarlySSEKeepaliveInterval = oldInterval
+		unlimitedPaceWakeMargin = oldMargin
+	})
+
+	e := newEarlySSEHarness(t)
+	t0 := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+	var admittedAt int
+	e.mu.Lock()
+	e.paced, e.paceMs = 1, 80 // activates early SSE keepalive, then admits on 2nd attempt
+	e.mu.Unlock()
+	var afterAdmit int
+	e.srv.now = func() time.Time {
+		e.mu.Lock()
+		admitted := e.admits >= 2
+		e.mu.Unlock()
+		if admitted {
+			afterAdmit++
+			if admittedAt == 0 {
+				admittedAt = afterAdmit
+			}
+			if afterAdmit >= admittedAt+1 {
+				return t0.Add(21 * time.Minute)
+			}
+		}
+		return t0
+	}
+
+	rec := e.doStream(context.Background(), "/v1/chat/completions", `{"model":"`+unlimitedTestModel+`","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("committed early SSE must keep HTTP 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, ": keepalive\n\n") || !strings.Contains(body, `"code":"upstream_timeout"`) || !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("expected valid SSE upstream_timeout frame after keepalive, got:\n%s", body)
+	}
+	if strings.Contains(body, "retry_after_ms") || strings.Contains(body, "next_admit_at") {
+		t.Fatalf("non-paced upstream_timeout SSE error must omit retry_after_ms/next_admit_at:\n%s", body)
+	}
+}

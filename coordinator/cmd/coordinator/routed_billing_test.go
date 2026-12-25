@@ -22,23 +22,25 @@ func (s *stubUnlimitedReaper) ReapStaleUnlimitedRoutedHolds(context.Context, tim
 
 func TestUnlimitedHoldReaperEnabled(t *testing.T) {
 	for _, tc := range []struct {
-		raw  string
-		want bool
+		raw       string
+		want      bool
+		wantValid bool
 	}{
-		{"", false},
-		{"false", false},
-		{"0", false},
-		{"no", false},
-		{"off", false},
-		{"typo", false},
-		{"true", true},
-		{"1", true},
-		{"yes", true},
-		{"on", true},
-		{" TRUE ", true},
+		{"", false, true},
+		{"false", false, true},
+		{"0", false, true},
+		{"no", false, true},
+		{"off", false, true},
+		{"typo", false, false},
+		{"true", true, true},
+		{"1", true, true},
+		{"yes", true, true},
+		{"on", true, true},
+		{" TRUE ", true, true},
 	} {
-		if got := unlimitedHoldReaperEnabled(tc.raw); got != tc.want {
-			t.Fatalf("unlimitedHoldReaperEnabled(%q) = %v, want %v", tc.raw, got, tc.want)
+		got, valid := unlimitedHoldReaperEnabled(tc.raw)
+		if got != tc.want || valid != tc.wantValid {
+			t.Fatalf("unlimitedHoldReaperEnabled(%q) = (%v, %v), want (%v, %v)", tc.raw, got, valid, tc.want, tc.wantValid)
 		}
 	}
 

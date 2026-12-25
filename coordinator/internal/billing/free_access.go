@@ -186,7 +186,11 @@ UPDATE free_access_usage SET requests = MAX(requests + ?, 0) WHERE day = ? AND a
 
 // freeAccessReleaseTx gives back the daily slot of a free hold that served no
 // tokens. Runs inside CloseRoutedHold's transaction, once per hold (a hold
-// closes once).
+// closes once). Release always reads the hold's persisted FreeAccessTier and
+// freeAccessModelCounted flags (set by the only two free_access_applied=1
+// insert paths: admitFreeAccessHold and lateAdmitZeroBoundTx), never the live
+// config, so SIGHUP mode switches (legacy <-> multi-model) and pre-deploy
+// legacy holds (free_access_model_counted=0) stay exact and never drift.
 func freeAccessReleaseTx(ctx context.Context, conn *sql.Conn, hold RoutedHold) error {
 	if err := freeAccessAddTx(ctx, conn, hold.Day, hold.AccountID, -1); err != nil {
 		return err

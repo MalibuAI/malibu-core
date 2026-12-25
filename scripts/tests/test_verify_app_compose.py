@@ -843,10 +843,10 @@ class ProvenanceTest(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "scripts"))
         sys.path.insert(0, str(ROOT / "scripts" / "tests"))
         import check_tee_compose as ctc  # noqa: PLC0415
-        from test_check_tee_compose import attested_prod_text  # noqa: PLC0415
-        plain_prod = (vac.DEPLOY_DIR / "docker-compose.prod.yaml").read_text()
+        from test_check_tee_compose import attested_prod_text, plain_prod_text  # noqa: PLC0415
+        plain_prod = plain_prod_text()
         attested_prod = attested_prod_text(plain_prod)
-        plain_pre = (vac.DEPLOY_DIR / "pre-launch.sh").read_text()
+        plain_pre = ctc.without_registry_login((vac.DEPLOY_DIR / "pre-launch.sh").read_text())
         login_pre = ctc.with_registry_login(plain_pre)
         registry = sorted(vac.REGISTRY_ENVS)
         with TemporaryDirectory() as tmp:

@@ -5,8 +5,10 @@
 # hardening, the gateway config and Caddyfile templates below, and the NAMES
 # of the env var references. NOT measured: the values of those variables
 # (secrets, OAuth credentials, wholesale/exempt account IDs, upstream URLs,
-# and private model/router definitions); they arrive as Phala encrypted env
-# vars.
+# private model/router definitions and the bytes of the tee-router's upstream
+# policy); they arrive as Phala encrypted env vars. The policy's sha256 IS
+# measured, and so is the rule that a sealed route may only point at the
+# tee-router in this CVM (config-init).
 #
 # Request path:
 #   Phala gateway (L4 SNI passthrough via _dstack-app-address TXT, PROXY v2)
@@ -17,7 +19,8 @@
 #          /admin/signups/summary and /admin/seller/analytics
 #          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2 and .5)
 #             -> tee-router 127.0.0.1:18443 (shared netns, RAM-only ZDR)
-#                -> TEE_ROUTER_UPSTREAM_URL (https)
+#                -> an inference backend that tee-router attests itself, under
+#                   the measured policy hash (README "Attested upstream")
 #       -> /_relay/*, /v1/stats/router.json, /v1/verify/models.json, /ws/provider
 #          -> UPSTREAM_ORIGIN_URL (mTLS client cert, non-gateway origin routes)
 #       -> any other path, every other /admin/* path included: 404
@@ -183,6 +186,8 @@ x-malibu-templates:
         - https://www.malibu.tech
 
     features:
+      ehbp:
+        tee_sealed_only: true
       relay_blind_requests:
         enabled: true
         replay_retention_seconds: 600
@@ -612,6 +617,10 @@ services:
         if grep -q '@@' /tmp/models.yaml; then fail "placeholder token in models fragment"; fi
         if grep -Eq '^[^ ]' /tmp/models.yaml; then fail "models fragment must be indented under router_backend"; fi
         if grep -Eq '^ *image_max_concurrency *:' /tmp/models.yaml; then sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml; echo "config-init: dropped image_max_concurrency from the models fragment (the measured template sets it)"; fi
+        if grep -q '[!&*\\]' /tmp/models.yaml; then fail "models fragment must not use YAML tags, anchors, aliases or backslash escapes"; fi
+        if grep -q 'snapshot_' /tmp/models.yaml; then fail "models fragment must not load a route snapshot"; fi
+        if LC_ALL=C grep -q '[^ -~]' /tmp/models.yaml; then fail "models fragment must be printable ASCII (no CR or other line breaks)"; fi
+        if grep 'ehbp_upstream_url' /tmp/models.yaml | grep -Evq '^ +ehbp_upstream_url: http://127\.0\.0\.1:18443$$'; then fail "every ehbp_upstream_url must be http://127.0.0.1:18443"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
           -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
           -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \
@@ -1010,9 +1019,10 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 5ad8081f6b625f82bb2717376bf3507e96e7bf19
-    # image-inputs-id: 246e08991f33d5b2af52a6f5dd0d86f8ba9c434029002e42a9ec2005ae5ee956
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:911bea60bb71882f492a7cd0b34b505ee1e455f9a472d582d54992c22f6b8181
+    # attested-core-commit: 5ad8081f6b625f82bb2717376bf3507e96e7bf19
+    # attested-overlay-commit: 82ab163dbd98bdef4191d0f10f73bb57c87b2bd6
+    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:4c0df48d9d45a4e42da407ed99bc1674744ae4a162f26c3bdd1f142f46dfb933
+    mem_limit: 1000m
     depends_on:
       netns:
         condition: service_started
@@ -1021,7 +1031,9 @@ services:
     environment:
       GOMEMLIMIT: "900MiB"
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
-      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
+      TEE_ROUTER_UPSTREAM_POLICY_SHA256: "bfe1c9f702531369e22f8ac2a30aa378b9e5d2383994c1d4c8636e3e54873ddb"
+      TEE_ROUTER_UPSTREAM_POLICY_B64: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}
+      TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"
       TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
       TEE_ROUTER_BOUNDARY: tee
@@ -1029,7 +1041,7 @@ services:
       TEE_ROUTER_STRICT_ZDR: "true"
       TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 15fb211729d646edcd17576cc72efaeda1e9f7746d60b52efec09b72c473fa0a
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 69413bd69d370d2d6020c22e6b39c664db7a63643c850c76174453730d7f1c0b
     volumes:
       - type: bind
         source: /var/run/dstack.sock

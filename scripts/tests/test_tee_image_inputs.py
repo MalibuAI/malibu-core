@@ -422,6 +422,15 @@ class CheckPublicTest(unittest.TestCase):
         self.assertEqual(ii.pinned_images(pinned_compose()), [("malibuai/malibu-core-gateway", GATEWAY),
                                                               ("malibuai/malibu-core-tee-router", TEE_ROUTER)])
 
+    def test_pinned_images_of_an_attested_prod_file(self) -> None:
+        compose = pinned_compose()
+        tr_line = next(line for line in compose.splitlines() if "malibu-core-tee-router@" in line)
+        attested = "    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:" + "5" * 64
+        text = compose.replace(tr_line, attested)
+        self.assertEqual(ii.pinned_images(text), [("malibuai/malibu-core-gateway", GATEWAY)])
+        with self.assertRaises(SystemExit):
+            ii.pinned_images(compose + attested + "\n")
+
     def test_pinned_images_requires_exactly_one_digest_each(self) -> None:
         compose = pinned_compose()
         gw_line = next(line for line in compose.splitlines() if "malibu-core-gateway@" in line)

@@ -1528,7 +1528,7 @@
         "qwen3.8-27b"
       ],
       "status": "active",
-      "trust_tier": "tee",
+      "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
       "max_output_tokens": 235929,
@@ -1551,8 +1551,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-24T23:19:07Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
+        "verified_at": "2026-12-25T00:02:21Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51690627664"
       }
     },
     {

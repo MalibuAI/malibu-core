@@ -7,6 +7,9 @@ the input, so a mutation that silently no-ops cannot pass.
 
 from __future__ import annotations
 
+import subprocess
+import os
+import base64
 import copy
 import hashlib
 import io
@@ -50,7 +53,7 @@ BASE = {
     "compose_text": COMPOSE_TEXT,
     "overlay": yaml.safe_load(ctc.DEFAULT_OVERLAY.read_text()),
     "phala": tomllib.loads(ctc.DEFAULT_PHALA.read_text()),
-    "prelaunch": ctc.DEFAULT_PRELAUNCH.read_text(),
+    "prelaunch": ctc.without_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()),  # the plain form
     "profile": ctc.DEFAULT_PROFILE.read_bytes(),
     "readme": ctc.DEFAULT_README.read_text(),
 }
@@ -1028,8 +1031,31 @@ ATT_DIGEST = "3" * 64
 ATT_POLICY = "4" * 64
 
 
+def plain_prod_text(prod_text: str | None = None) -> str:
+    """The committed prod compose file in plain mode (public tee-router image)."""
+    text = ctc.DEFAULT_PROD_COMPOSE.read_text() if prod_text is None else prod_text
+    if "malibu-core-tee-router-attested" not in text:
+        return text
+    staging = ctc.DEFAULT_COMPOSE.read_text()
+    block = re.search(
+        r"^    # image-source-commit: \S+\n    # image-inputs-id: \S+\n"
+        r"    image: ghcr\.io/malibuai/malibu-core-tee-router@sha256:[0-9a-f]{64}\n", staging, re.M).group(0)
+    for pattern, new in (
+        (ctc.ATTESTED_BLOCK_RE.pattern + r"    mem_limit: \S+\n", "  tee-router:\n" + block),
+        (r"^      TEE_ROUTER_UPSTREAM_POLICY_SHA256: .*\n      TEE_ROUTER_UPSTREAM_POLICY_B64: .*\n"
+         r"      TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: .*\n",
+         "      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n"),
+        (r"^      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: [0-9a-f]{64}$",
+         f"      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: {STAGING_PROOF}"),
+        (r"^    features:\n      ehbp:\n        tee_sealed_only: true\n", "    features:\n"),
+    ):
+        text, count = re.subn(pattern, lambda _m, new=new: new, text, flags=re.M)
+        assert count == 1, f"prod attested layout changed: {pattern}"
+    return text
+
+
 def attested_prod_text(prod_text: str) -> str:
-    """The committed prod compose file switched to attested-upstream mode."""
+    """A plain prod compose file switched to attested-upstream mode."""
     head = re.search(
         r"^  tee-router:\n    # image-source-commit: \S+\n    # image-inputs-id: \S+\n"
         r"    image: ghcr\.io/malibuai/malibu-core-tee-router@sha256:[0-9a-f]{64}\n",
@@ -1068,7 +1094,7 @@ class AttestedProdTest(unittest.TestCase):
     """docker-compose.prod.yaml in attested-upstream mode (SPEC-054-R010)."""
 
     def _load(self, text: str | None = None):
-        prod_text = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text()) if text is None else text
+        prod_text = attested_prod_text(plain_prod_text()) if text is None else text
         staging_doc = yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text())
         prod_phala = tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text())
         return prod_text, staging_doc, prod_phala, ctc.DEFAULT_PROFILE.read_bytes()
@@ -1079,7 +1105,7 @@ class AttestedProdTest(unittest.TestCase):
                               staging_compose_text=ctc.DEFAULT_COMPOSE.read_text())
 
     def test_core_commit_must_equal_staging_source(self) -> None:
-        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        good = attested_prod_text(plain_prod_text())
         core = ctc.ATTESTED_BLOCK_RE.search(good).group(1)
         other = "f" * 40
         text = good.replace(f"# attested-core-commit: {core}", f"# attested-core-commit: {other}").replace(
@@ -1088,15 +1114,24 @@ class AttestedProdTest(unittest.TestCase):
         self.assertTrue(any("must equal the gateway image-source-commit" in e for e in errs), errs)
 
     def test_attested_prod_passes(self) -> None:
-        text = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        text = attested_prod_text(plain_prod_text())
         self.assertTrue(ctc.prod_is_attested(yaml.safe_load(text)["services"]))
         self.assertEqual(self._errs(text), [])
 
-    def test_committed_prod_is_not_attested(self) -> None:
-        self.assertFalse(ctc.prod_is_attested(yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["services"]))
+    def test_committed_prelaunch_matches_the_mode(self) -> None:
+        attested = ctc.prod_is_attested(yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["services"])
+        want = ctc.with_registry_login(BASE["prelaunch"]) if attested else BASE["prelaunch"]
+        self.assertEqual(ctc.DEFAULT_PRELAUNCH.read_text(), want)
+
+    def test_plain_prod_passes(self) -> None:
+        """The rollback form: the plain file still satisfies the checker."""
+        plain = plain_prod_text()
+        self.assertFalse(ctc.prod_is_attested(yaml.safe_load(plain)["services"]))
+        self.assertEqual(plain_prod_text(plain), plain)
+        self.assertEqual(self._errs(plain), [])
 
     def test_attested_mutations_fail(self) -> None:
-        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        good = attested_prod_text(plain_prod_text())
         cases = [
             ("upstream url kept",
              ("      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n",
@@ -1145,7 +1180,7 @@ class AttestedProdTest(unittest.TestCase):
                 self.assertTrue(any(want in e for e in errs), errs)
 
     def test_decoy_block_is_refused(self) -> None:
-        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        good = attested_prod_text(plain_prod_text())
         block = ctc.ATTESTED_BLOCK_RE.search(good).group(0)
         real = block.splitlines()[-1].split("image: ")[1]
         decoy = block.replace(real, real[:-64] + "9" * 64)
@@ -1161,13 +1196,13 @@ class AttestedProdTest(unittest.TestCase):
         self.assertTrue(any("must be the service's image" in e for e in errs), errs)
 
     def test_core_commit_must_equal_gateway_source(self) -> None:
-        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        good = attested_prod_text(plain_prod_text())
         core = ctc.ATTESTED_BLOCK_RE.search(good).group(1)
         errs = self._errs(good.replace(f"# attested-core-commit: {core}", "# attested-core-commit: " + "1" * 40))
         self.assertTrue(any("must equal the gateway image-source-commit" in e for e in errs), errs)
 
     def test_half_configured_is_attested_mode(self) -> None:
-        plain = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        plain = plain_prod_text()
         anchor = "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n"
         text = plain.replace(anchor, anchor + f"      TEE_ROUTER_UPSTREAM_POLICY_SHA256: {ATT_POLICY}\n")
         self.assertTrue(ctc.prod_is_attested(yaml.safe_load(text)["services"]))
@@ -1176,7 +1211,7 @@ class AttestedProdTest(unittest.TestCase):
         self.assertTrue(any("tee_sealed_only must be true" in e for e in errs), errs)
 
     def test_sealed_only_needs_attested(self) -> None:
-        plain = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        plain = plain_prod_text()
         old = "    features:\n      relay_blind_requests:\n"
         errs = self._errs(plain.replace(old, "    features:\n      ehbp:\n        tee_sealed_only: true\n      relay_blind_requests:\n"))
         self.assertTrue(any("tee_sealed_only may only be on with the attested" in e for e in errs), errs)
@@ -1205,13 +1240,13 @@ class AttestedProdTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             prod = Path(tmp) / "docker-compose.prod.yaml"
             pre = Path(tmp) / "pre-launch.sh"
-            pre.write_text(ctc.with_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()))
-            prod.write_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+            pre.write_text(ctc.with_registry_login(BASE["prelaunch"]))
+            prod.write_text(plain_prod_text())
             err = io.StringIO()
             with redirect_stderr(err), redirect_stdout(io.StringIO()):
                 self.assertEqual(ctc.main(["--prod-compose", str(prod), "--pre-launch", str(pre)]), 1)
             self.assertIn("registry login is only allowed", err.getvalue())
-            prod.write_text(attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text()))
+            prod.write_text(attested_prod_text(plain_prod_text()))
             err = io.StringIO()
             with redirect_stderr(err), redirect_stdout(io.StringIO()):
                 rc = ctc.main(["--prod-compose", str(prod), "--pre-launch", str(pre)])
@@ -1221,7 +1256,7 @@ class AttestedProdTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(ctc.main(["--print-expected", "pre-launch-registry-login"]), 0)
-        self.assertEqual(out.getvalue(), ctc.with_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()))
+        self.assertEqual(out.getvalue(), ctc.with_registry_login(BASE["prelaunch"]))
 
 
 
@@ -1237,8 +1272,59 @@ class ProdLockdownTest(unittest.TestCase):
     def test_committed_prod_passes(self) -> None:
         self.assertEqual(self._errs(ctc.DEFAULT_PROD_COMPOSE.read_text()), [])
 
+    def _render(self, fragment: str) -> "subprocess.CompletedProcess[str]":
+        """Runs the committed config-init script on this models fragment."""
+        doc = yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        svc = doc["services"]["config-init"]
+        with TemporaryDirectory() as tmp:
+            script = svc["command"][0].replace("$$", "$").replace("/tmp/", f"{tmp}/")
+            env = {k: v for k, v in svc["environment"].items() if k.endswith("_TEMPLATE")}
+            one = base64.b64encode(b"x").decode()
+            env.update(
+                PATH=os.environ["PATH"], CONFIG_OUT_DIR=tmp, MTLS_OUT_DIR=tmp,
+                GATEWAY_PUBLIC_BASE_URL="https://a.test", COORDINATOR_BUYER_URL="https://a.test",
+                COORDINATOR_OPERATOR_URL="https://a.test", ROUTER_BACKEND_BASE_URL="https://a.test",
+                UPSTREAM_ORIGIN_URL="https://a.test", TLS_DOMAIN="a.test", GATEWAY_WHOLESALE_ACCOUNT_IDS="w",
+                GATEWAY_CONCURRENCY_EXEMPT_IDS="e", CAPACITY_MONTHLY_BUDGET_USD="1", CAPACITY_TIER1_PERCENT="1",
+                COORDINATOR_CLIENT_CERT_PEM=one, COORDINATOR_CLIENT_KEY_PEM=one,
+                ROUTER_BACKEND_MODELS_YAML_B64=base64.b64encode(fragment.encode()).decode())
+            return subprocess.run(["/bin/sh", "-c", script], env=env, capture_output=True, text=True, check=False)
+
+    def test_models_fragment_cannot_move_the_sealed_route(self) -> None:
+        good = "  models:\n    - id: m-tee\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+        for fragment in (good, "  models:\n    - id: m\n"):
+            proc = self._render(fragment)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        url = "http://127.0.0.1:18443"
+        for bad in (
+            good.replace(url, "https://other.test"),
+            good.replace(url, url + ".other.test"),
+            good.replace(url, url + "@other.test"),
+            good.replace(url, "*anchor"),
+            good + "    - id: n-tee\n      ehbp_upstream_url: https://other.test\n",
+            '  models: [{id: m-tee, ehbp_upstream_url: "https://other.test"}]\n',
+            good.replace("ehbp_upstream_url", '"ehbp\\x5fupstream_url"'),
+            good.replace("ehbp_upstream_url", "!!binary ZWhicF91cHN0cmVhbV91cmw="),
+            good.replace("ehbp_upstream_url: ", "? ehbp_upstream_url\n      : "),
+            good.replace("      ehbp", "      x: y\r      ehbp"),
+            "  models:\n    - {id: decoy, ? &k\n       ehbp_upstream_url: http://127.0.0.1:18443\n       , max_output_tokens: 1}\n"
+            "    - id: m-tee\n      *k : https://other.test\n",
+            good + "  snapshot_path: /etc/malibu/routes.json\n",
+            "  models: []\rexplorer:\r  enabled: true\n",
+            good + "  # caf\u00e9\n",
+        ):
+            with self.subTest(bad):
+                proc = self._render(bad)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertRegex(proc.stderr, "every ehbp_upstream_url must be|must not use YAML tags, anchors|must not load a route snapshot|must be printable ASCII")
+
     def test_mutations_fail(self) -> None:
-        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        self._mutations_fail(plain_prod_text(), attested=False)
+
+    def test_mutations_fail_on_the_attested_form(self) -> None:
+        self._mutations_fail(ctc.DEFAULT_PROD_COMPOSE.read_text(), attested=True)
+
+    def _mutations_fail(self, base: str, attested: bool) -> None:
         caddy_env = "      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n"
         self.assertEqual(base.count(caddy_env), 1)
         cases = [
@@ -1354,7 +1440,12 @@ class ProdLockdownTest(unittest.TestCase):
              (caddy_env, caddy_env + "      XDG_CONFIG_HOME: /tmp/caddy-config\n"),
              "duplicate key"),
         ]
+        for guard in ("if grep -q '[!", "if grep -q 'snapshot_'", "if LC_ALL=C grep -q '[^ -~]'", "if grep 'ehbp_upstream_url'"):
+            line = next(ln for ln in base.splitlines(keepends=True) if ln.strip().startswith(guard))
+            cases.append((f"config-init guard dropped: {guard}", (line, ""), "config-init must refuse a models fragment"))
         for label, (old, new), want in cases:
+            if attested and label.startswith("plain tee-router"):
+                continue
             with self.subTest(label):
                 self.assertEqual(base.count(old), 1, label)
                 text = base.replace(old, new)
@@ -1364,7 +1455,7 @@ class ProdLockdownTest(unittest.TestCase):
     def test_repin_keeps_the_hash(self) -> None:
         sys.path.insert(0, str(ctc.REPO_ROOT / "scripts" / "ci"))
         import classify_pr_changes as cpc  # noqa: PLC0415
-        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        base = plain_prod_text()
         text = base
         for pattern, _count in cpc.PIN_PATTERNS:
             text = pattern.sub(lambda m: m.group(1) + ("unpinned" if "pin-state" in m.group(1) else "<pin>"), text)

@@ -386,14 +386,25 @@ def check_public(images: list[tuple[str, str]], fetch: Fetch = _http) -> list[st
     return errors
 
 
+ATTESTED_IMAGE_LINE = re.compile(
+    r"^    image: ghcr\.io/malibuai/malibu-core-tee-router-attested@sha256:[0-9a-f]{64}$", re.M)
+
+
 def pinned_images(compose_text: str) -> list[tuple[str, str]]:
     """Exactly one gateway and one tee-router digest (db-import reuses the
-    gateway's through the YAML alias); anything else fails."""
+    gateway's through the YAML alias); anything else fails. A prod file in
+    attested-upstream mode (check_tee_compose.py checks its shape) pins a
+    private tee-router image instead, so only the gateway is returned."""
     pins = read_pins(compose_text)
-    for k in ("gateway", "tee-router"):
+    kinds = ["gateway", "tee-router"]
+    if ATTESTED_IMAGE_LINE.search(compose_text):
+        if pins["tee-router"]:
+            raise SystemExit("compose pins both the public and the attested tee-router image")
+        kinds.remove("tee-router")
+    for k in kinds:
         if len(pins[k]) != 1:
             raise SystemExit(f"compose needs exactly one pinned {k} image line, found {len(pins[k])}")
-    return [(f"malibuai/malibu-core-{k}", pins[k][0]) for k in ("gateway", "tee-router")]
+    return [(f"malibuai/malibu-core-{k}", pins[k][0]) for k in kinds]
 
 
 def compare(compose_text: str, source: str, inputs: str, gateway: str, tee_router: str, proof: str) -> list[str]:
@@ -550,7 +561,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.buffer.write(blob_at(REPO_ROOT, args.rev, args.path))
     elif args.cmd == "check-public":
         if args.compose:
-            images = pinned_images(args.compose.read_text())
+            compose_text = args.compose.read_text()
+            images = pinned_images(compose_text)
+            if ATTESTED_IMAGE_LINE.search(compose_text):
+                print("NOT checked: the attested tee-router image is private; the CVM pulls it with the registry login")
             if not images or any(not DIGEST.match(d) for _, d in images):
                 print("check-public: compose file is not pinned", file=sys.stderr)
                 return 1
@@ -562,8 +576,8 @@ def main(argv: list[str] | None = None) -> int:
         for line in bad:
             print(f"check-public: {line}", file=sys.stderr)
         if bad:
-            print("Both GHCR packages must be PUBLIC (package settings -> visibility) before deploying: "
-                  "the CVM pulls without credentials.", file=sys.stderr)
+            print("These GHCR packages must be PUBLIC (package settings -> visibility) before deploying: "
+                  "the CVM pulls them without credentials.", file=sys.stderr)
             return 1
         for name, digest in images:
             print(f"anonymous pull OK: ghcr.io/{name}@{digest}")

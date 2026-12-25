@@ -3,7 +3,7 @@ public_id = "deepseek-v4.1-flash-1214-uncensored"
 display_name = "DeepSeek V4.1 Flash 1214 Uncensored"
 owned_by = "deepseek"
 created = 1797299297
-aliases = ["deepseek-v4.1-flash-abliterated"]
+aliases = []
 context_window = 1048576
 max_output_tokens = 131072
 trust_tier = "routed"
@@ -24,6 +24,6 @@ response_format = true
 quantization = "unknown"
 
 [verification]
-verified_at = "2026-12-24T23:19:07Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
-claims_sha256 = "04d233726ef760a419ae9d0351097d2b41c3739b436b4e05012f69a5cc92d795"
+verified_at = "2026-12-25T08:43:25Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
+claims_sha256 = "f65ed6d793ec9d5b23829efdb24d83f6d0e071776517d6326af2efd5a172fcbc"

@@ -4807,6 +4807,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if httpClient == nil {
 		httpClient = s.routerBackend.client
 	}
+	// upCtx bounds the entire dispatch for this hold (all target fallback
+	// legs, upload retries, pre-token probes, and body reads); nothing below
+	// raises upBudget or derives a longer-lived request context.
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
 	defer upCancel()
 

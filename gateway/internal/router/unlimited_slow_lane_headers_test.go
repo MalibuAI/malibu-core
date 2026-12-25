@@ -803,7 +803,7 @@ func TestComputeUnlimitedPacedTimingCanonical(t *testing.T) {
 		{0, 1000, 1, "2026-12-25T14:00:02Z"},
 		{200 * time.Millisecond, 1000, 1, "2026-12-25T14:00:02Z"},
 		{90_500 * time.Millisecond, 90_500, 60, "2026-12-25T14:01:31Z"},
-		{2 * time.Hour, 3_600_000, 60, "2026-12-25T15:00:01Z"},
+		{2 * time.Hour, 3_600_000, 60, "2026-12-25T16:00:01Z"},
 	} {
 		got := computeUnlimitedPacedTiming(tc.wait, now)
 		if got.retryAfterMs != tc.wantMs || got.retryAfterS != tc.wantS || got.nextAdmitAt != tc.wantAt {

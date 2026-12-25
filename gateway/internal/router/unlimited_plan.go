@@ -118,6 +118,8 @@ func clampUnlimitedRequestBudget(budget time.Duration, unlimitedApplied bool) ti
 
 // normalizeInternalPaceReason validates the coordinator's internal
 // pace_reason against the closed vocabulary (never sent to buyers).
+// Keep in sync with coordinator/internal/billing/unlimited_plan.go
+// (UnlimitedPaceReasons).
 func normalizeInternalPaceReason(reason string) string {
 	switch reason {
 	case "daily_boundary_open_hold",
@@ -186,21 +188,22 @@ type unlimitedPacedTiming struct {
 // post-200 inline SSE plan_slow_lane_paced error payloads (retry_after_ms /
 // next_admit_at): normalize wait <= 0 (and < 1s) to 1s, clamp retry_after_ms
 // to [1000, 3_600_000], and format next_admit_at as now.Add(wait) rounded up
-// to whole RFC 3339 UTC seconds.
+// to whole RFC 3339 UTC seconds (preserving the uncapped full wait for
+// next_admit_at / X-Malibu-Next-Admit-At so HTTP header semantics never change;
+// callRoutedBillingJSON also caps coordinator wire waits at 3_600_000 ms).
 func computeUnlimitedPacedTiming(wait time.Duration, now time.Time) unlimitedPacedTiming {
 	if wait < time.Second {
 		wait = time.Second
-	} else if wait > time.Hour {
-		wait = time.Hour
 	}
 	reportedS := int64((min(wait, unlimitedPacedRetryAfterMax) + time.Second - 1) / time.Second)
+	retryAfterMs := min(max(wait.Milliseconds(), int64(1000)), int64(3_600_000))
 	at := now.Add(wait)
 	if t := at.Truncate(time.Second); !t.Equal(at) {
 		at = t.Add(time.Second)
 	}
 	return unlimitedPacedTiming{
 		retryAfterS:  reportedS,
-		retryAfterMs: wait.Milliseconds(),
+		retryAfterMs: retryAfterMs,
 		nextAdmitAt:  at.UTC().Format(time.RFC3339),
 	}
 }

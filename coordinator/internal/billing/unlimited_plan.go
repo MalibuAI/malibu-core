@@ -297,6 +297,8 @@ const (
 )
 
 // UnlimitedPaceReasons enumerates every valid closed-vocabulary pace reason.
+// Keep in sync with gateway/internal/router/unlimited_plan.go
+// (normalizeInternalPaceReason, isBusyPaceReason).
 var UnlimitedPaceReasons = []string{
 	UnlimitedPaceReasonDailyBoundaryOpenHold,
 	UnlimitedPaceReasonSlowLaneInflight,

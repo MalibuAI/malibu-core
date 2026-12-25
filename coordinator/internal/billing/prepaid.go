@@ -549,7 +549,7 @@ SELECT bound_credits FROM promo_credit_holds
 			d.Short = true
 			return nil
 		case known:
-			ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
+			ka, err := s.storePrepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 			if err != nil {
 				return err
 			}
@@ -592,7 +592,7 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			d.Short = canStart
 			return nil
 		}
-		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
+		ka, err := s.storePrepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 		if err != nil {
 			return err
 		}

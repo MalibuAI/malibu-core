@@ -46,6 +46,9 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 	var agents int
 	switch in.OfflineClass {
 	case RoutedOfflineClassUnlimited:
+		if s.IsFreeAccessModel(in.Model) {
+			return notEligible()
+		}
 		covered, a, err := s.unlimitedCoversAtTx(ctx, conn, in.AccountID, in.Model, in.NormalizedModel, servedAt)
 		if err != nil {
 			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err

@@ -491,13 +491,14 @@ func TestFreeAccessMultiModelCountersReleaseAndStripeBlock(t *testing.T) {
 	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("*m:m1-free", "star1", "m1-free", true, now)); !errors.Is(err, ErrRoutedInvalid) {
 		t.Fatalf("*-prefixed account_id must be rejected, got %v", err)
 	}
-	// Free model cannot be late-admitted as offline_class unlimited.
+	// Free model cannot be late-admitted as offline_class unlimited (terminal not-eligible).
 	lateUnl := late
+	lateUnl.FreeAccess = false
 	lateUnl.RequestID = "late_unl"
 	lateUnl.HoldID = "rh_11111111111111111111111111111111"
 	lateUnl.OfflineClass = RoutedOfflineClassUnlimited
-	if _, err := store.LateAdmitRoutedHold(ctx, lateUnl); !errors.Is(err, ErrRoutedInvalid) {
-		t.Fatalf("free model under offline_class unlimited must be rejected, got %v", err)
+	if _, err := store.LateAdmitRoutedHold(ctx, lateUnl); !errors.Is(err, ErrRoutedLateAdmitNotEligible) {
+		t.Fatalf("free model under offline_class unlimited must be not-eligible, got %v", err)
 	}
 	// Successful multi-model late admit for entry_paid increments all 4 counters and releases symmetrically.
 	seedAdditionalPrepaidDeposit(t, store, "acct_late_ep", "n-late-ep", 5_000_000, now)

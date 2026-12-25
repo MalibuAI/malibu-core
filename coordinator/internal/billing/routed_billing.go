@@ -1526,7 +1526,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	if IsWholesaleFreeSKU(in.Model) {
 		return invalid("free-tier SKUs are never admitted offline")
 	}
-	if in.OfflineClass != RoutedOfflineClassFreeAccess && s.IsFreeAccessModel(in.Model) {
+	if in.OfflineClass == "" && s.IsFreeAccessModel(in.Model) {
 		return invalid("the free access model is late-admitted only as offline_class free_access")
 	}
 	if in.MaxPromptTokens < 0 || in.MaxOutputTokens < 0 || in.MaxPromptTokens > maxBillableTokens || in.MaxOutputTokens > maxBillableTokens {

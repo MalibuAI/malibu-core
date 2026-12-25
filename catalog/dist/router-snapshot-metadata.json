@@ -1075,11 +1075,50 @@
       "vision": true
     },
     {
+      "aliases": [
+        "glm-5.4"
+      ],
+      "context_window": 1000000,
+      "created_at": 1797984000,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "z-ai/glm-5.4",
+      "max_output_tokens": 131072,
+      "owned_by": "z-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
       "context_window": 1048576,
       "created_at": 1796856677,
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "zai-org/glm-5.3-uncensored",
+      "max_output_tokens": 131072,
+      "owned_by": "zai-org",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1797984000,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "zai-org/glm-5.4-uncensored",
       "max_output_tokens": 131072,
       "owned_by": "zai-org",
       "reasoning": true,

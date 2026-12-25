@@ -725,10 +725,18 @@ billing:
       prompt_credits_per_mtok: 550000
       prompt_cache_hit_credits_per_mtok: 90000
       completion_credits_per_mtok: 2150000
+    z-ai/glm-5.4:
+      prompt_credits_per_mtok: 1350000
+      prompt_cache_hit_credits_per_mtok: 240000
+      completion_credits_per_mtok: 4250000
     zai-org/glm-5.3-uncensored:
       prompt_credits_per_mtok: 1290000
       prompt_cache_hit_credits_per_mtok: 200000
       completion_credits_per_mtok: 2690000
+    zai-org/glm-5.4-uncensored:
+      prompt_credits_per_mtok: 1720000
+      prompt_cache_hit_credits_per_mtok: 230000
+      completion_credits_per_mtok: 3150000
 
 # Admission tier (SPEC-002 v1.1.2 § 7.1 amendment to F-2).
 # Pinned providers are enumerated below in `providers:`. Provisional

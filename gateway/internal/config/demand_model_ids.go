@@ -156,6 +156,7 @@ var knownDemandModelSpellings = []string{
 	"gpt-6.2-astra",
 	"z-ai/glm-5.2",
 	"z-ai/glm-5.3",
+	"z-ai/glm-5.4",
 	"deepseek/deepseek-v4.1-flash-1214-uncensored",
 	"openai/gpt-6.2-sol",
 	"gpt-6.2-sol",

@@ -23,6 +23,7 @@ var publicModelIDs = map[string]string{
 	"dolphin-mistral-24b-venice":          "cognitivecomputations/dolphin-mistral-24b-venice-edition",
 	"gemma-4-26b":                         "google-gemma-4-26b-a4b-it",
 	"glm-5.3-uncensored":                  "zai-org/glm-5.3-uncensored",
+	"glm-5.4-uncensored":                  "zai-org/glm-5.4-uncensored",
 	"grok-4.7":                            "x-ai/grok-4.7",
 	"kimi-k3":                             "moonshotai/kimi-k3",
 	"kimi-k3.1-pro":                       "moonshotai/kimi-k3.1-pro",

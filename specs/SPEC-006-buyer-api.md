@@ -2720,12 +2720,13 @@ empty or unknown value is `400` `invalid_trust_header`.
    equivalence says nothing about where a leg runs. A tier never promotes a
    non-equivalent leg to primary.
 
-Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a plaintext request that names or resolves
-to a `-tee` or TEE-routed model is refused with `400` `ehbp_required` before
-any leg is chosen. A model is `-tee` when the requested name, its id or one of
-its aliases ends in `-tee` (any case); its `upstream_id`, the backend's own
-model name, does not count (v0.9.192). It is TEE-routed when it has
-`ehbp_enabled` and an `ehbp_upstream_url`. So so `tee` is satisfiable only with EHBP, and `zdr` is
+Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a
+plaintext request that names or resolves to a `-tee` or TEE-routed model is
+refused with `400` `ehbp_required` before any leg is chosen. A model is `-tee`
+when the requested name, its id or one of its aliases ends in `-tee` (any
+case); its `upstream_id`, the backend's own model name, does not count
+(v0.9.192). It is TEE-routed when it has `ehbp_enabled` and an
+`ehbp_upstream_url`. So `tee` is satisfiable only with EHBP, and `zdr` is
 satisfied on plaintext only by non-TEE legs flagged `zdr: true`.
 
 #### 5.4.8 `X-Malibu-TEE` and the gateway-owned `X-Malibu-*` namespace (`SPEC-006-R039`)

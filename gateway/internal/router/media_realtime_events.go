@@ -744,7 +744,7 @@ func filterRealtimeServerEvent(publicModel string, msg []byte, callerEvent func(
 // cleanRealtimeError keeps the parts of an upstream error that are about the
 // caller's event. The rest can name the provider or the operator's account.
 func cleanRealtimeError(e rtObject) rtObject {
-	out := rtObject{"message": rtRaw("The voice provider reported an error for this event"), "type": rtRaw("server_error"), "code": rtRaw("provider_error")}
+	out := rtObject{"message": rtRaw("An error occurred while processing this event"), "type": rtRaw("server_error"), "code": rtRaw("provider_error")}
 	if rawString(e["type"]) == "invalid_request_error" {
 		out["type"] = rtRaw("invalid_request_error")
 	}

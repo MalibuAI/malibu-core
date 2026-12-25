@@ -1631,7 +1631,7 @@ func (s *Server) doCoordinatorChatWithRetryWithPolicy(upCtx context.Context, r *
 				h := make(http.Header)
 				h.Set("Content-Type", "application/json")
 				h.Set(settlementNoPriorDispatchHeader, "1")
-				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: h, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"service_unavailable","code":"no_provider_available","message":"No eligible provider available"}}`))}, false, priorProviderDispatch, nil
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: h, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"service_unavailable","code":"no_provider_available","message":"Service temporarily unavailable. Please try again shortly."}}`))}, false, priorProviderDispatch, nil
 			}
 			return nil, false, priorProviderDispatch, err
 		}
@@ -1811,11 +1811,11 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 		// completion that did not reach them.
 		if resp.StatusCode == http.StatusOK && hasSettlementFinalityTrailerDeclaration(resp) &&
 			s.holdBodyReadFailure(r, subject, promptEstimate, maxUsageTokens, resp) {
-			writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider error")
+			writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly.")
 			return
 		}
 		s.refundWalletAwareReservation(subject, requestID(r))
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider error")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	passNoProvider := func() {
@@ -1848,7 +1848,7 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 		if !s.settleBeforeResponseWithCoordinatorFinality(w, r, subject, promptEstimate, 0, maxUsageTokens, "gateway_estimated", "provider_timeout", resp.Header) {
 			return
 		}
-		writeError(w, http.StatusGatewayTimeout, "api_error", "provider_timeout", "Provider timed out")
+		writeError(w, http.StatusGatewayTimeout, "api_error", "provider_timeout", "Request timed out. Please try again.")
 		return
 	}
 	// Coordinator-issued 404 means the request was structurally rejected
@@ -1889,7 +1889,7 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 		if !s.settleOrRefundPreStreamUpstreamError(w, r, subject, promptEstimate, completion, maxUsageTokens, "gateway_estimated", "upstream_error", resp.StatusCode, body, resp.Header, false, window) {
 			return
 		}
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider error")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
@@ -1945,14 +1945,14 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 		if !settleWithFinality(settlePrompt, settleCompletion, settleSource, "invalid_provider_response") {
 			return
 		}
-		writeError(w, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
+		writeError(w, http.StatusBadGateway, "api_error", "invalid_provider_response", "Service returned an invalid response. Please try again.")
 		return
 	}
 	if usageErr != nil {
 		if !settleWithFinality(promptEstimate, 0, "gateway_estimated", "invalid_provider_usage") {
 			return
 		}
-		writeError(w, http.StatusBadGateway, "api_error", "invalid_provider_usage", "Upstream provider returned invalid usage")
+		writeError(w, http.StatusBadGateway, "api_error", "invalid_provider_usage", "Service returned an invalid response. Please try again.")
 		return
 	}
 	body = usageBodyWithTokenUsage(body, usage)
@@ -1966,7 +1966,7 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 			if !settleWithFinality(settlePrompt, settleCompletion, settleSource, "invalid_provider_response") {
 				return
 			}
-			writeError(w, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
+			writeError(w, http.StatusBadGateway, "api_error", "invalid_provider_response", "Service returned an invalid response. Please try again.")
 			return
 		}
 	}
@@ -1975,7 +1975,7 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 			if !settleWithFinality(usage.PromptTokens, usage.CompletionTokens, tokenSource, "invalid_provider_response") {
 				return
 			}
-			writeAnthropicMessagesError(w, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
+			writeAnthropicMessagesError(w, http.StatusBadGateway, "api_error", "invalid_provider_response", "Service returned an invalid response. Please try again.")
 			return
 		}
 	}
@@ -2030,7 +2030,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 			if !s.settleBeforeStreamingResponseWithCoordinatorFinality(w, r, subject, promptEstimate, 0, maxUsageTokens, "gateway_estimated", "provider_timeout", resp.Header) {
 				return
 			}
-			writeError(w, http.StatusGatewayTimeout, "api_error", "provider_timeout", "Provider timed out")
+			writeError(w, http.StatusGatewayTimeout, "api_error", "provider_timeout", "Request timed out. Please try again.")
 			return
 		}
 		// Coordinator 404 = structural rejection (model_not_found, etc.);
@@ -2070,7 +2070,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 		if !s.settleOrRefundPreStreamUpstreamError(w, r, subject, promptEstimate, completionFromHeaderCapped(resp.Header, maxTokens), maxUsageTokens, "gateway_estimated", "upstream_error", resp.StatusCode, body, resp.Header, true, reservationWindow) {
 			return
 		}
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider error")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if timing != nil {
@@ -2359,11 +2359,11 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 		case estimateTokensFromBytes(emitted) > maxStreamingCompletionTokens(maxTokens):
 			// settleObservedContent settles this as stream_output_exceeded;
 			// the terminal names the same outcome (SPEC-006 §17.7.1 default).
-			writeSSEError(w, "Upstream stream exceeded requested max_tokens", "api_error", "stream_output_exceeded")
+			writeSSEError(w, "Stream exceeded requested max_tokens", "api_error", "stream_output_exceeded")
 		case ceiling:
 			writeSSEError(w, deadlines.streamCeilingTimeoutMessage(), "api_error", requestTimeoutCode)
 		default:
-			writeSSEError(w, "Provider timed out during streaming", "api_error", "provider_timeout")
+			writeSSEError(w, "Request timed out during streaming. Please try again.", "api_error", "provider_timeout")
 		}
 		if flusher != nil {
 			flusher.Flush()
@@ -2527,7 +2527,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 				}
 				if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream && !anthropicTerminalFrame && anthropicRawHasDuplicateKeys([]byte(data)) {
 					slog.Warn("anthropic stream saw duplicate-key provider chunk; rejecting before normalization", "request_id", requestID(r))
-					adapter.emitInvalidProviderResponse("Upstream provider returned ambiguous stream data")
+					adapter.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 					if flusher != nil {
 						flusher.Flush()
 					}
@@ -2572,7 +2572,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 				frameBytes := boundedStreamingFallbackFrameBytes(line)
 				if !parseOK {
 					slog.Warn("streaming gateway estimate saw malformed chunk; truncating stream", "request_id", requestID(r))
-					writeSSEError(w, "Upstream stream returned malformed data", "api_error", "stream_malformed")
+					writeSSEError(w, "Service returned an invalid response. Please try again.", "api_error", "stream_malformed")
 					if flusher != nil {
 						flusher.Flush()
 					}
@@ -2641,7 +2641,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 					} else if code, errType, message, ok := coordinatorStreamTerminalError(terminalCode); ok {
 						writeSSEErrorWithReason(w, message, errType, code, terminalSSEErrorReason(data))
 					} else {
-						writeSSEError(w, "Upstream stream returned malformed data", "api_error", "stream_malformed")
+						writeSSEError(w, "Service returned an invalid response. Please try again.", "api_error", "stream_malformed")
 					}
 					if flusher != nil {
 						flusher.Flush()
@@ -2664,7 +2664,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 						slog.Warn("streaming gateway estimate exceeded hard byte ceiling; truncating stream", "request_id", requestID(r), "estimated_completion_tokens", estimateTokensFromBytes(projectedContentBytes), "max_completion_tokens", maxCompletion, "emitted_bytes", projectedContentBytes, "hard_byte_ceiling", hardByteCeiling)
 						completion := cleanLengthFallbackCompletion(maxInt64(projectedContentBytes, projectedSerializedBytes))
 						setCleanLengthFallbackUsage(completion)
-						writeSSEError(w, "Upstream stream exceeded requested max_tokens", "api_error", "stream_output_exceeded")
+						writeSSEError(w, "Stream exceeded requested max_tokens", "api_error", "stream_output_exceeded")
 						if flusher != nil {
 							flusher.Flush()
 						}
@@ -2676,7 +2676,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 						slog.Warn("streaming gateway estimate exceeded serialized metadata ceiling; truncating stream", "request_id", requestID(r), "serialized_bytes", projectedSerializedBytes, "content_bytes", projectedContentBytes, "metadata_ceiling", metadataCeiling)
 						completion := cleanLengthFallbackCompletion(maxInt64(projectedContentBytes, projectedSerializedBytes))
 						setCleanLengthFallbackUsage(completion)
-						writeSSEError(w, "Upstream stream exceeded requested max_tokens", "api_error", "stream_output_exceeded")
+						writeSSEError(w, "Stream exceeded requested max_tokens", "api_error", "stream_output_exceeded")
 						if flusher != nil {
 							flusher.Flush()
 						}
@@ -2759,7 +2759,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 		lines, err := ordering.observe(line)
 		if err != nil {
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
-				adapter.emitInvalidProviderResponse("Upstream stream returned invalid event ordering")
+				adapter.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -2768,7 +2768,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 				s.settleStreamingAfterCommitWithCoordinatorFinality(r, subject, promptEstimate, gatewayContentEstimatedCompletion(), maxUsageTokens, "gateway_estimated", "invalid_provider_response", reservationWindow, resp)
 				return false
 			}
-			writeSSEError(w, "Upstream stream returned invalid event ordering", "api_error", "stream_malformed")
+			writeSSEError(w, "Service returned an invalid response. Please try again.", "api_error", "stream_malformed")
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -2804,7 +2804,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 			// provider disconnect. Keep the legacy stream_truncated /
 			// api_error envelope; this is gateway protection, not
 			// upstream failure.
-			writeSSEError(w, "Upstream stream failed", "api_error", "stream_truncated")
+			writeSSEError(w, "Stream interrupted. Please try again.", "api_error", "stream_truncated")
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -2868,7 +2868,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 		// delivered bytes and metering facts reach the existing settlement path.
 		pendingLines, pendingErr := ordering.flush()
 		if pendingErr != nil {
-			writeSSEError(w, "Upstream stream returned invalid event ordering", "api_error", "stream_malformed")
+			writeSSEError(w, "Service returned an invalid response. Please try again.", "api_error", "stream_malformed")
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -2948,7 +2948,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	}
 	terminalLines, orderingErr := ordering.flush()
 	if orderingErr != nil {
-		writeSSEError(w, "Upstream stream returned invalid event ordering", "api_error", "stream_malformed")
+		writeSSEError(w, "Service returned an invalid response. Please try again.", "api_error", "stream_malformed")
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -3231,14 +3231,14 @@ func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy(w http.Response
 		if !s.settleBeforeResponseWithCoordinatorFinality(w, r, subject, promptEstimate, 0, maxUsageTokens, "gateway_estimated", "upstream_error", resp.Header) {
 			return
 		}
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider error")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if coordinatorStructuredNoProviderNeedsSettlement(resp.StatusCode, body, resp.Header) {
 		if !s.settleBeforeResponseWithCoordinatorFinality(w, r, subject, promptEstimate, 0, maxUsageTokens, "gateway_estimated", "upstream_error", resp.Header) {
 			return
 		}
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider error")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if (resp.StatusCode >= 500 && resp.StatusCode < 600) || coordinatorTier2PolicyError(resp.StatusCode, body) || isCoordCapacityShed429(resp.StatusCode, body) {
@@ -3256,11 +3256,11 @@ func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy(w http.Response
 		return
 	}
 	if s.isWholesaleAccountWithPolicy(subject.AccountID, p) && isCoordNoProviderAvailable503(resp.StatusCode, body) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "No provider available")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if len(bytes.TrimSpace(body)) == 0 && resp.StatusCode == http.StatusServiceUnavailable {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "no_provider_available", "No provider available")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "no_provider_available", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	copySanitizedErrorHeaders(w.Header(), resp.Header, false)
@@ -5232,9 +5232,9 @@ func isPassThroughTerminalSSEErrorCode(code string) bool {
 func coordinatorStreamTerminalError(code string) (string, string, string, bool) {
 	switch code {
 	case "provider_error":
-		return "upstream_provider_error", "api_error", "Upstream provider error", true
+		return "upstream_provider_error", "api_error", "Service temporarily unavailable. Please try again shortly.", true
 	case "provider_disconnected":
-		return "provider_disconnected", "server_error", "Provider disconnected during streaming", true
+		return "provider_disconnected", "server_error", "Stream interrupted. Please try again.", true
 	default:
 		return "", "", "", false
 	}
@@ -5560,7 +5560,7 @@ func writeStructuredOutputTimeoutSSE(w http.ResponseWriter, requestID string) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	payload, _ := json.Marshal(map[string]any{
 		"error": map[string]any{
-			"message":        "Provider timed out during structured-output streaming",
+			"message":        "Request timed out during streaming. Please try again.",
 			"type":           "api_error",
 			"param":          nil,
 			"code":           "provider_timeout",
@@ -5586,7 +5586,7 @@ func writeProviderDisconnectedSSE(w http.ResponseWriter) {
 	// refactor that stops routing this envelope through writeSSEError cannot
 	// silently start caching truncated streams.
 	poisonDedupeCapture(w)
-	writeSSEError(w, "Provider disconnected during streaming", "server_error", "provider_disconnected")
+	writeSSEError(w, "Stream interrupted. Please try again.", "server_error", "provider_disconnected")
 }
 
 var errProviderFieldUnsupported = errors.New(providerFieldUnsupportedMessage)

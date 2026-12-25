@@ -52,6 +52,7 @@ type Config struct {
 	// GatewayServiceToken, as before.
 	SellerLedgerCredentials auth.GatewayRouteCredentials
 	RewardsConfig           func() config.RewardsConfig
+	PublicModelIDsOverlay   func() map[string]string
 	SellerTransferVerifier  billing.BaseTransferVerifier
 	SellerTreasuryAddress   string
 	SellerPayoutLimits      billing.SellerPayoutLimits
@@ -503,8 +504,12 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Rate card unavailable")
 		return billing.RoutedHoldAdmission{}, false
 	}
+	var overlay map[string]string
+	if s.cfg.PublicModelIDsOverlay != nil {
+		overlay = s.cfg.PublicModelIDsOverlay()
+	}
 	rewards := s.cfg.RewardsConfig()
-	matchedKey, entry := billing.RateKeyFor(rewards.RateCard, req.Model)
+	matchedKey, entry := billing.RateKeyForWithOverlay(rewards.RateCard, req.Model, overlay)
 	if matchedKey == "" || matchedKey == "default" || entry.PromptCreditsPerMtok <= 0 || entry.CompletionCreditsPerMtok <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Routed model has no active positive rate-card row")
 		return billing.RoutedHoldAdmission{}, false

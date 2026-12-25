@@ -91,7 +91,7 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 		return RoutedHold{}, RoutedLateAdmitOutcomeInvalid, false, fmt.Errorf("%w: unknown offline_class", ErrRoutedInvalid)
 	}
 	// Key attribution without any refusal, as for a prepaid late admit.
-	ka, err := prepareKeyAdmissionNoRefuseTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+	ka, err := s.storePrepareKeyAdmissionNoRefuseTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 	if err != nil {
 		return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
 	}

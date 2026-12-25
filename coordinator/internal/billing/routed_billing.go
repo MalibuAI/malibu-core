@@ -920,7 +920,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				if bal.StripeBlocked() {
 					return ErrRoutedInsufficientPrepaid
 				}
-				ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+				ka, err = s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 				if err != nil {
 					return err
 				}
@@ -935,7 +935,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 						return err
 					}
 					stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
-					ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+					ka, err = s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 					if err != nil {
 						return err
 					}
@@ -980,7 +980,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 						if available <= 0 {
 							return ErrRoutedInsufficientPrepaid
 						}
-						ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+						ka, err = s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 						if err != nil {
 							return err
 						}
@@ -1561,7 +1561,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 		// Key attribution without any refusal: the request was already
 		// served, so its cost counts toward its key even past the key's
 		// budget or allowlist (an attribution clash keeps the earlier key).
-		ka, err := prepareKeyAdmissionNoRefuseTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+		ka, err := s.storePrepareKeyAdmissionNoRefuseTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 		if err != nil {
 			return err
 		}

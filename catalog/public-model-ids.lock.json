@@ -40,6 +40,7 @@
     "gpt-oss-120b": "openai/gpt-oss-120b",
     "gpt-oss-20b": "openai/gpt-oss-20b",
     "grok-4.7": "x-ai/grok-4.7",
+    "hy4.1-flash": "tencent/hy4.1-flash",
     "inkling-2-mini": "thinkingmachines/inkling-2-mini",
     "inkling-2-mini-uncensored": "openuncensored/inkling-2-mini-uncensored",
     "kimi-k3": "moonshotai/kimi-k3",

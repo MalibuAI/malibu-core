@@ -1,0 +1,21 @@
+id = "tencent/hy4.1-flash"
+public_id = "hy4.1-flash"
+display_name = "Hy4.1 Flash"
+owned_by = "tencent"
+created = 1798084902
+aliases = []
+context_window = 1048576
+max_output_tokens = 65536
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["none", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

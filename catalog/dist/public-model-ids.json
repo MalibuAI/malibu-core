@@ -269,6 +269,13 @@
       "retired": false
     },
     {
+      "public_id": "hy4.1-flash",
+      "catalog_key": "tencent/hy4.1-flash",
+      "registry_id": "tencent/hy4.1-flash",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
       "public_id": "inkling-2-mini",
       "catalog_key": "thinkingmachines/inkling-2-mini",
       "registry_id": "thinkingmachines/inkling-2-mini",

@@ -22,4 +22,45 @@ func TestRouterBackendFreeAccessValidation(t *testing.T) {
 	if e.ModelID != DefaultFreeAccessModelID || e.PaidModelID != DefaultFreeAccessPaidModelID || e.UpstreamID != DefaultFreeAccessUpstreamID || e.Enabled {
 		t.Fatalf("defaults: %+v", e)
 	}
+	em := e.EffectiveModels()
+	if len(em) != 1 || em[0].ModelID != DefaultFreeAccessModelID || em[0].MinTier != FreeAccessTierEntryPaid {
+		t.Fatalf("legacy EffectiveModels: %+v", em)
+	}
+
+	multi := RouterBackendFreeAccessConfig{
+		Enabled: true,
+		Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", MinTier: FreeAccessTierTestDrive},
+			{ModelID: "beta-free", PaidModelID: "beta", UpstreamID: "beta-free"},
+		},
+	}
+	if err := validateRouterBackendFreeAccess(multi); err != nil {
+		t.Fatalf("valid multi-model config failed: %v", err)
+	}
+	gotMulti := multi.EffectiveModels()
+	if len(gotMulti) != 2 || gotMulti[0].MinTier != FreeAccessTierTestDrive || gotMulti[1].MinTier != FreeAccessTierEntryPaid {
+		t.Fatalf("multi EffectiveModels: %+v", gotMulti)
+	}
+	for _, bad := range []RouterBackendFreeAccessConfig{
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free"},
+			{ModelID: "ALPHA-FREE", PaidModelID: "alpha2", UpstreamID: "alpha2-free"},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha", PaidModelID: "alpha", UpstreamID: "alpha-free"},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "ns/alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free"},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha-free", UpstreamID: "alpha-free"},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", MinTier: "vip"},
+		}},
+	} {
+		if err := validateRouterBackendFreeAccess(bad); err == nil {
+			t.Fatalf("expected error for %+v", bad)
+		}
+	}
 }

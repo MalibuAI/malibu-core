@@ -4,7 +4,21 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 )
+
+// HasVerifiedIdentity reports whether accountID has at least one linked
+// identity from a provider other than instant_email.
+func (s *Store) HasVerifiedIdentity(ctx context.Context, accountID string) (bool, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return false, nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_identities WHERE account_id = ? AND provider <> 'instant_email')`, accountID).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
 
 // RoutingGitHubIdentities returns every established account link. A bounded
 // overflow or malformed stored identity is an error, never an empty success.

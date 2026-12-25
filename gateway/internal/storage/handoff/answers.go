@@ -33,6 +33,7 @@ type Answers interface {
 	GetVideoJob(ctx context.Context, jobID string) (storage.VideoJob, error)
 	GetVideoJobByRequest(ctx context.Context, requestID string) (storage.VideoJob, error)
 	HasQuotaReservation(ctx context.Context, accountID, requestID string) (bool, error)
+	HasVerifiedIdentity(ctx context.Context, accountID string) (bool, error)
 	HoldStaleWalletSessionDispatchArms(ctx context.Context, before, heldAt time.Time) (int64, error)
 	HoldWalletSessionReservation(ctx context.Context, accountID, sessionID, requestID string, heldAt time.Time) error
 	InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string, now time.Time) error
@@ -450,6 +451,14 @@ func (s *Store) ReserveQuota(ctx context.Context, req storage.ReservationRequest
 		r0, err = s.Store.ReserveQuota(ctx, req)
 		return err
 	}, []any{&r0}, req)
+	return r0, err
+}
+
+func (s *Store) HasVerifiedIdentity(ctx context.Context, accountID string) (r0 bool, err error) {
+	err = s.h.do(ctx, "HasVerifiedIdentity", true, func(ctx context.Context) (err error) {
+		r0, err = s.Store.HasVerifiedIdentity(ctx, accountID)
+		return err
+	}, []any{&r0}, accountID)
 	return r0, err
 }
 

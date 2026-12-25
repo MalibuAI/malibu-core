@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
@@ -671,3 +672,167 @@ func TestRelayAccountRefSkippedForDemoAndWalletSubjects(t *testing.T) {
 }
 
 func int64Ptr(v int64) *int64 { return &v }
+
+func TestFreeAccessMultiModelExpiredAndVerifiedIdentity(t *testing.T) {
+	const (
+		paidA     = "alpha-model"
+		freeA     = "alpha-model-free"
+		upstreamA = "alpha-free-upstream"
+		paidB     = "beta-model"
+		freeB     = "beta-model-free"
+		upstreamB = "beta-free-upstream"
+		paidExp   = "deepseek-v4.1-flash-1214"
+		freeExp   = "deepseek-v4.1-flash-1214-free"
+	)
+	var (
+		mu          sync.Mutex
+		admits      []routedBillingAdmitRequest
+		relayModels []string
+	)
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			admits = append(admits, req)
+			mu.Unlock()
+			resp := routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0,
+				FreeAccessApplied: req.FreeAccess,
+			}
+			writeJSON(w, http.StatusOK, resp)
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, map[string]any{"hold_id": req.HoldID, "gross_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		relayModels = append(relayModels, body.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"`+body.Model+`","usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(relaySrv.Close)
+	relayURL := relaySrv.URL + "/_relay/text"
+
+	models := []config.RouterBackendModelConfig{
+		{ID: paidA, UpstreamID: "alpha/paid", ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up", Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: relayURL, UpstreamID: "alpha/paid"}}},
+		{ID: paidB, UpstreamID: "beta/paid", ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up", Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: relayURL, UpstreamID: "beta/paid"}}},
+		{ID: paidExp, UpstreamID: "deepseek/deepseek-v4.1-flash-1214", ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up", Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: relayURL, UpstreamID: "deepseek/deepseek-v4.1-flash-1214"}}},
+	}
+	var srv *Server
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: relayURL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "multi-free-secret",
+			BreakerFailureThreshold: 2, BreakerCooldownSeconds: 30, RateLimitCooldownSeconds: 30,
+			Models: models,
+			FreeAccess: config.RouterBackendFreeAccessConfig{
+				Enabled: true,
+				Models: []config.RouterBackendFreeAccessModelConfig{
+					{ModelID: freeA, PaidModelID: paidA, UpstreamID: upstreamA, MinTier: config.FreeAccessTierTestDrive},
+					{ModelID: freeB, PaidModelID: paidB, UpstreamID: upstreamB, MinTier: config.FreeAccessTierProPlus},
+				},
+			},
+		}
+	}, func(s *Server) { srv = s })
+
+	keyOAuth := createAccountAndKey(t, store, cfg, "acct_oauth")
+	keyInstant := createAccountAndKey(t, store, cfg, "acct_instant")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_oauth", Provider: "github", ProviderUserID: "42", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_instant", Provider: "instant_email", ProviderUserID: "i@example.com", Email: "i@example.com", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(key, model string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Both active free models target their own UpstreamID.
+	if rec := call(keyOAuth, freeA); rec.Code != http.StatusOK {
+		t.Fatalf("freeA oauth: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(keyInstant, freeB); rec.Code != http.StatusOK {
+		t.Fatalf("freeB instant: %d %s", rec.Code, rec.Body.String())
+	}
+	// Expired / unconfigured *-free slug refuses 429 pointing at its paid model, never billed as paid.
+	recExp := call(keyOAuth, freeExp)
+	if recExp.Code != http.StatusTooManyRequests || freeErrorCode(t, recExp) != errCodeFreeModelUnavailable {
+		t.Fatalf("expired free model must return 429 free_model_unavailable: %d %s", recExp.Code, recExp.Body.String())
+	}
+	if got := recExp.Header().Get(freeAccessPaidAlternativeHeader); got != paidExp {
+		t.Fatalf("expired free model %s = %q, want %q", freeAccessPaidAlternativeHeader, got, paidExp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(admits) != 2 {
+		t.Fatalf("expected 2 admits (expired must not admit), got %d: %+v", len(admits), admits)
+	}
+	if !admits[0].AccountVerified || admits[0].Model != freeA {
+		t.Fatalf("oauth admit must forward AccountVerified=true: %+v", admits[0])
+	}
+	if admits[1].AccountVerified || admits[1].Model != freeB {
+		t.Fatalf("instant_email admit must forward AccountVerified=false: %+v", admits[1])
+	}
+	if len(relayModels) != 2 || relayModels[0] != upstreamA || relayModels[1] != upstreamB {
+		t.Fatalf("matched UpstreamID targeting mismatch: got %v, want [%s %s]", relayModels, upstreamA, upstreamB)
+	}
+
+	// /v1/models lists both active free models with min_tier, requires, and paid_alternative.
+	body := map[string]any{"data": []any{}}
+	srv.mergeRouterBackendModels(body, "", false)
+	var foundA, foundB map[string]any
+	for _, raw := range body["data"].([]any) {
+		m := raw.(map[string]any)
+		switch m["id"] {
+		case freeA:
+			foundA = m
+		case freeB:
+			foundB = m
+		}
+	}
+	if foundA == nil || foundB == nil {
+		t.Fatalf("expected both free models in /v1/models: A=%v B=%v", foundA != nil, foundB != nil)
+	}
+	metaA := foundA["free_access"].(map[string]any)
+	metaB := foundB["free_access"].(map[string]any)
+	if metaA["min_tier"] != config.FreeAccessTierTestDrive || metaA["paid_alternative"] != paidA || metaA["requires"] != "verified_account" {
+		t.Fatalf("unexpected freeA metadata: %+v", metaA)
+	}
+	if metaB["min_tier"] != config.FreeAccessTierProPlus || metaB["paid_alternative"] != paidB || metaB["requires"] != "pro_max_or_unlimited_subscription" {
+		t.Fatalf("unexpected freeB metadata: %+v", metaB)
+	}
+	// Each model's refusal names its own PaidModelID.
+	recRefB := httptest.NewRecorder()
+	srv.writeFreeAccessRefusal(recRefB, http.StatusForbidden, errCodeFreeModelSubscription, 0, paidB)
+	if got := recRefB.Header().Get(freeAccessPaidAlternativeHeader); got != paidB {
+		t.Fatalf("refusal paid header = %q, want %q", got, paidB)
+	}
+}

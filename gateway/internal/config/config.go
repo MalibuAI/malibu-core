@@ -157,39 +157,63 @@ func (rb RouterBackendConfig) EffectiveDefaultOmittedMaxOutputTokens() int64 {
 	return DefaultRoutedOmittedMaxOutputTokens
 }
 
-// RouterBackendFreeAccessConfig serves ModelID at no charge to accounts with
-// an active paid subscription. The coordinator decides entitlement and the
-// daily limits (free_access.*) and admits a zero-bound hold; the gateway sends
-// the request only to the relay leg of PaidModelID, re-pointed at the relay's
+// RouterBackendFreeAccessModelConfig configures one free model in multi-model
+// free access mode.
+type RouterBackendFreeAccessModelConfig struct {
+	// ModelID is the public free model id (bare lowercase slug ending in "-free").
+	ModelID string `yaml:"model_id" json:"model_id"`
+	// PaidModelID is the routed paid model the free one shadows and that 429s
+	// point to. Must not end in "-free".
+	PaidModelID string `yaml:"paid_model_id" json:"paid_model_id"`
+	// UpstreamID is the relay's free service slug.
+	UpstreamID string `yaml:"upstream_id" json:"upstream_id"`
+	// MinTier is the minimum tier advertised in /v1/models (test_drive,
+	// entry_paid, or pro_plus; defaults to entry_paid).
+	MinTier string `yaml:"min_tier,omitempty" json:"min_tier,omitempty"`
+}
+
+// RouterBackendFreeAccessConfig serves one or more ModelIDs at no charge to
+// entitled accounts. The coordinator decides entitlement and daily limits
+// (free_access.*) and admits a zero-bound hold; the gateway sends each
+// request only to the relay leg of its PaidModelID, re-pointed at the relay's
 // free service UpstreamID, with an opaque per-account reference. There is no
 // fallback: when the free service is off, busy, gone or over its limit the
 // gateway answers 429 naming PaidModelID.
 //
-// ModelID, and every "-free" spelling that resolves to PaidModelID, is always
-// claimed by this feature, so a free request is never billed as the paid
-// model even while Enabled is false.
+// Every configured ModelID, and every "-free" spelling that resolves to a
+// known paid model in router_backend, is claimed by this feature, so a free
+// or expired "-free" request is never routed or billed as a paid model even
+// while Enabled is false.
 type RouterBackendFreeAccessConfig struct {
-	// Enabled serves the free model and lists it in /v1/models. Default false.
+	// Enabled serves the free model(s) and lists them in /v1/models. Default false.
 	Enabled bool `yaml:"enabled" json:"enabled,omitempty"`
-	// ModelID is the public free model id (default
-	// deepseek-v4.1-flash-1214-free). It must end in "-free".
+	// ModelID is the legacy public free model id (default
+	// deepseek-v4.1-flash-1214-free). Used when Models is empty.
 	ModelID string `yaml:"model_id,omitempty" json:"model_id,omitempty"`
-	// PaidModelID is the routed paid model the free one shadows and that 429s
-	// point to (default deepseek-v4.1-flash-1214).
+	// PaidModelID is the legacy routed paid model the free one shadows and
+	// that 429s point to (default deepseek-v4.1-flash-1214). Used when Models is empty.
 	PaidModelID string `yaml:"paid_model_id,omitempty" json:"paid_model_id,omitempty"`
-	// UpstreamID is the relay's free service slug (default
-	// deepseek-v4.1-flash-1214-free).
+	// UpstreamID is the legacy relay's free service slug (default
+	// deepseek-v4.1-flash-1214-free). Used when Models is empty.
 	UpstreamID string `yaml:"upstream_id,omitempty" json:"upstream_id,omitempty"`
+	// Models configures multi-model free access. When non-empty, it supersedes
+	// the legacy single-model fields above.
+	Models []RouterBackendFreeAccessModelConfig `yaml:"models,omitempty" json:"models,omitempty"`
 }
 
-// Free access defaults.
+// Free access defaults and tier names.
 const (
 	DefaultFreeAccessModelID     = "deepseek-v4.1-flash-1214-free"
 	DefaultFreeAccessPaidModelID = "deepseek-v4.1-flash-1214"
 	DefaultFreeAccessUpstreamID  = "deepseek-v4.1-flash-1214-free"
+
+	FreeAccessTierTestDrive = "test_drive"
+	FreeAccessTierEntryPaid = "entry_paid"
+	FreeAccessTierProPlus   = "pro_plus"
 )
 
-// Effective returns the config with defaults filled in for empty ids.
+// Effective returns the legacy single-model config with defaults filled in for
+// empty ids.
 func (f RouterBackendFreeAccessConfig) Effective() RouterBackendFreeAccessConfig {
 	f.ModelID = strings.ToLower(strings.TrimSpace(f.ModelID))
 	if f.ModelID == "" {
@@ -206,21 +230,107 @@ func (f RouterBackendFreeAccessConfig) Effective() RouterBackendFreeAccessConfig
 	return f
 }
 
+// EffectiveModels returns the normalized list of free access models. When
+// Models is non-empty, it is returned normalized; otherwise the legacy
+// single-model fields are mapped to a 1-element slice with min_tier entry_paid.
+func (f RouterBackendFreeAccessConfig) EffectiveModels() []RouterBackendFreeAccessModelConfig {
+	if len(f.Models) > 0 {
+		out := make([]RouterBackendFreeAccessModelConfig, 0, len(f.Models))
+		for _, m := range f.Models {
+			minTier := strings.ToLower(strings.TrimSpace(m.MinTier))
+			if minTier == "" {
+				minTier = FreeAccessTierEntryPaid
+			}
+			out = append(out, RouterBackendFreeAccessModelConfig{
+				ModelID:     strings.ToLower(strings.TrimSpace(m.ModelID)),
+				PaidModelID: strings.TrimSpace(m.PaidModelID),
+				UpstreamID:  strings.TrimSpace(m.UpstreamID),
+				MinTier:     minTier,
+			})
+		}
+		return out
+	}
+	e := f.Effective()
+	return []RouterBackendFreeAccessModelConfig{{
+		ModelID:     e.ModelID,
+		PaidModelID: e.PaidModelID,
+		UpstreamID:  e.UpstreamID,
+		MinTier:     FreeAccessTierEntryPaid,
+	}}
+}
+
+func validateFreeAccessToken(name, v string) error {
+	if len(v) > 128 {
+		return fmt.Errorf("%s must be at most 128 characters", name)
+	}
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '/') {
+			return fmt.Errorf("%s contains invalid character %q", name, ch)
+		}
+	}
+	return nil
+}
+
+func validateFreeAccessTier(name, tier string) error {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "", FreeAccessTierTestDrive, FreeAccessTierEntryPaid, FreeAccessTierProPlus:
+		return nil
+	default:
+		return fmt.Errorf("%s must be one of %q, %q, %q", name, FreeAccessTierTestDrive, FreeAccessTierEntryPaid, FreeAccessTierProPlus)
+	}
+}
+
 func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
+	if len(f.Models) > 0 {
+		seen := make(map[string]struct{}, len(f.Models))
+		for i, raw := range f.Models {
+			prefix := fmt.Sprintf("router_backend.free_access.models[%d]", i)
+			modelID := strings.ToLower(strings.TrimSpace(raw.ModelID))
+			paidID := strings.TrimSpace(raw.PaidModelID)
+			upstreamID := strings.TrimSpace(raw.UpstreamID)
+			if modelID == "" {
+				return fmt.Errorf("%s.model_id is required", prefix)
+			}
+			if paidID == "" {
+				return fmt.Errorf("%s.paid_model_id is required", prefix)
+			}
+			if upstreamID == "" {
+				return fmt.Errorf("%s.upstream_id is required", prefix)
+			}
+			for _, item := range []struct{ name, v string }{
+				{prefix + ".model_id", modelID},
+				{prefix + ".paid_model_id", paidID},
+				{prefix + ".upstream_id", upstreamID},
+			} {
+				if err := validateFreeAccessToken(item.name, item.v); err != nil {
+					return err
+				}
+			}
+			if !strings.HasSuffix(modelID, "-free") || strings.Contains(modelID, "/") {
+				return fmt.Errorf("%s.model_id must be a bare lowercase model id ending in -free", prefix)
+			}
+			if strings.HasSuffix(strings.ToLower(paidID), "-free") {
+				return fmt.Errorf("%s.paid_model_id must not end in -free", prefix)
+			}
+			if err := validateFreeAccessTier(prefix+".min_tier", raw.MinTier); err != nil {
+				return err
+			}
+			if _, dup := seen[modelID]; dup {
+				return fmt.Errorf("%s.model_id duplicates %q", prefix, modelID)
+			}
+			seen[modelID] = struct{}{}
+		}
+		return nil
+	}
 	e := f.Effective()
 	for _, item := range []struct{ name, v string }{
 		{"router_backend.free_access.model_id", e.ModelID},
 		{"router_backend.free_access.paid_model_id", e.PaidModelID},
 		{"router_backend.free_access.upstream_id", e.UpstreamID},
 	} {
-		if len(item.v) > 128 {
-			return fmt.Errorf("%s must be at most 128 characters", item.name)
-		}
-		for i := 0; i < len(item.v); i++ {
-			ch := item.v[i]
-			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '/') {
-				return fmt.Errorf("%s contains invalid character %q", item.name, ch)
-			}
+		if err := validateFreeAccessToken(item.name, item.v); err != nil {
+			return err
 		}
 	}
 	if !strings.HasSuffix(e.ModelID, "-free") || strings.Contains(e.ModelID, "/") {
@@ -415,7 +525,9 @@ type RouterBackendModelConfig struct {
 	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
 	// FreeAccess marks the gateway-built free access route
 	// (router_backend.free_access). Never read from config or a snapshot.
-	FreeAccess bool `yaml:"-" json:"-"`
+	FreeAccess            bool   `yaml:"-" json:"-"`
+	FreeAccessPaidModelID string `yaml:"-" json:"-"`
+	FreeAccessMinTier     string `yaml:"-" json:"-"`
 }
 
 // EffectiveInlineRemoteImageURLs reports whether the gateway should fetch,

@@ -933,7 +933,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		seenNorm[normID] = struct{}{}
 		data = append(data, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
 	}
-	if entry := s.freeAccessModelEntry(created, isDemo, seenExactLower); entry != nil {
+	for _, entry := range s.freeAccessModelEntries(created, isDemo, seenExactLower) {
 		data = append(data, entry)
 	}
 	body["data"] = data
@@ -1161,6 +1161,9 @@ type routedBillingAdmitRequest struct {
 	// A coordinator that does not know the field refuses the body, so a free
 	// request is never admitted as a paid one.
 	FreeAccess bool `json:"free_access,omitempty"`
+	// AccountVerified reports whether the gateway verified a non-instant_email
+	// identity for account_id (sent only on free access admits; defaults false).
+	AccountVerified bool `json:"account_verified,omitempty"`
 	// CacheWrite says the request forwards prompt-cache breakpoints to a
 	// Claude upstream, which then bills cache writes above the input rate:
 	// the coordinator reserves the prompt at its cache-write rate and
@@ -1197,7 +1200,8 @@ type routedBillingAdmitResponse struct {
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
 	// FreeAccessApplied is the coordinator's confirmation of a zero-bound
 	// free access hold.
-	FreeAccessApplied         bool  `json:"free_access_applied,omitempty"`
+	FreeAccessApplied bool   `json:"free_access_applied,omitempty"`
+	FreeAccessTier    string `json:"free_access_tier,omitempty"`
 	PromptRatePerMtok         int64 `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok int64 `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok        int64 `json:"completion_rate_per_mtok"`
@@ -3625,7 +3629,7 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 		ref := s.routerBackend.freeAccessAccountRef(subject.AccountID)
 		if !s.routerBackend.freeAccessEnabled() || ref == "" {
 			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
-			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable, modelCfg.FreeAccessPaidModelID)
 			return true
 		}
 		r = r.WithContext(withFreeAccessAccountRef(r.Context(), ref))
@@ -3793,7 +3797,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// traffic can never take more routed capacity than the paid model has.
 	slotModelID := modelCfg.ID
 	if freeAccess {
-		slotModelID = s.routerBackend.freeAccessSlotModelID()
+		slotModelID = s.routerBackend.freeAccessSlotModelIDFor(modelCfg)
 		rawTargets = s.routerBackend.freeAccessTargets(modelCfg)
 		if spillover {
 			return false
@@ -3801,7 +3805,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// The relay limits free use per account ref: never send without one.
 		if len(rawTargets) == 0 || !s.routerBackend.freeAccessEnabled() || freeAccessAccountRefFrom(r.Context()) == "" {
 			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
-			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable, modelCfg.FreeAccessPaidModelID)
 			return true
 		}
 	} else if subject.AccountID != "" &&
@@ -3919,7 +3923,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				retry = 0
 			}
 			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
-			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, retry)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, retry, modelCfg.FreeAccessPaidModelID)
 			return true
 		}
 		msg := "Service is temporarily busy. Please try again shortly."
@@ -4135,6 +4139,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}
 
+	accountVerified := false
+	if freeAccess && subject.AccountID != "" && subject.DemoIdentity == "" &&
+		subject.WalletSessionID == "" && !strings.HasPrefix(subject.AccountID, "demo:") {
+		accountVerified = s.accountHasVerifiedIdentity(r.Context(), subject.AccountID)
+	}
 	admitReq := routedBillingAdmitRequest{
 		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
@@ -4147,6 +4156,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		KeyID:                subject.KeyID,
 		VideoInput:           videoMeter,
 		FreeAccess:           freeAccess,
+		AccountVerified:      accountVerified,
 		CacheWrite:           routedRequestMayWritePromptCache(modelCfg, targets, nativeHints, routedCacheSalt(cacheKey)),
 	}
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
@@ -4280,7 +4290,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if freeAccess {
 			if st, code, retryAfter, ok := s.freeAccessAdmitRefusal(admitErr); ok {
 				demand.markGatewayFailure(st, code)
-				s.writeFreeAccessRefusal(w, st, code, retryAfter)
+				s.writeFreeAccessRefusal(w, st, code, retryAfter, modelCfg.FreeAccessPaidModelID)
 				return true
 			}
 		}
@@ -4328,7 +4338,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "free_access_unconfirmed", admitResp.Funding, admitResp.Day, true)
 		if freeAccess {
 			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
-			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable, modelCfg.FreeAccessPaidModelID)
 			return true
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
@@ -5369,7 +5379,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if freeAccess && lastCloseReason != "upstream_rejected" {
 			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
 			stripFlopHeaders(w.Header())
-			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, max(freeRetryAfter, freeAccessRetryAfterUnavailable))
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, max(freeRetryAfter, freeAccessRetryAfterUnavailable), modelCfg.FreeAccessPaidModelID)
 			return true
 		}
 		if r.Context().Err() != nil {

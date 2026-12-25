@@ -301,3 +301,190 @@ func TestFreeAccessKillSwitchAndNoPaidFallback(t *testing.T) {
 		t.Fatalf("repeated request id must conflict, got %v", err)
 	}
 }
+
+func multiModelFreeAccessConfig(overallGlobal int64) config.FreeAccessConfig {
+	return config.FreeAccessConfig{
+		Enabled:             true,
+		GlobalDailyRequests: overallGlobal,
+		Models: []config.FreeAccessModelConfig{
+			{Model: "alpha-free", PaidModel: "alpha", MinTier: config.FreeAccessTierTestDrive, GlobalDailyRequests: 10},
+			{Model: "beta-free", PaidModel: "beta", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 10},
+			{Model: "gamma-free", PaidModel: "gamma", MinTier: config.FreeAccessTierProPlus, GlobalDailyRequests: 10},
+		},
+		Tiers: config.FreeAccessTiersConfig{
+			TestDrive:                  config.FreeAccessTierConfig{PerAccountDailyRequests: 2, GlobalDailyRequests: 3},
+			EntryPaid:                  config.FreeAccessTierConfig{PerAccountDailyRequests: 3, GlobalDailyRequests: 4},
+			ProPlus:                    config.FreeAccessTierConfig{PerAccountDailyRequests: 4, GlobalDailyRequests: 5},
+			EntryPaidMinDepositCredits: 5_000_000,
+		},
+	}
+}
+
+func freeModelAdmission(accountID, requestID, model string, verified bool, now time.Time) RoutedHoldAdmission {
+	in := freeAdmission(accountID, requestID, now)
+	in.Model = model
+	in.AccountVerified = verified
+	return in
+}
+
+func TestFreeAccessMultiModelTiersAndEntitlement(t *testing.T) {
+	store := openTestBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	store.SetRoutedLateAdmitEnabled(true)
+	store.SetFreeAccessConfig(multiModelFreeAccessConfig(10))
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// Unverified account refused on test_drive model.
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_unver", "u1", "alpha-free", false, now)); !errors.Is(err, ErrFreeAccessNotEntitled) {
+		t.Fatalf("unverified account must be refused: %v", err)
+	}
+	// Verified $0 account allowed on test_drive model, never offline-eligible.
+	hTD, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_ver", "v1", "alpha-free", true, now))
+	if err != nil || !hTD.FreeAccessApplied || hTD.FreeAccessTier != config.FreeAccessTierTestDrive || hTD.OfflineEligible {
+		t.Fatalf("verified test_drive admit: hold=%+v err=%v", hTD, err)
+	}
+	// Verified $0 account refused on entry_paid model.
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_ver", "v2", "beta-free", true, now)); !errors.Is(err, ErrFreeAccessNotEntitled) {
+		t.Fatalf("test_drive must be refused on entry_paid model: %v", err)
+	}
+	// $5 deposit grants entry_paid (offline-eligible) and refuses pro_plus.
+	seedAdditionalPrepaidDeposit(t, store, "acct_dep", "n-dep", 5_000_000, now)
+	hDep, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_dep", "d1", "beta-free", false, now))
+	if err != nil || hDep.FreeAccessTier != config.FreeAccessTierEntryPaid || !hDep.OfflineEligible {
+		t.Fatalf("deposit entry_paid admit: hold=%+v err=%v", hDep, err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_dep", "d2", "gamma-free", false, now)); !errors.Is(err, ErrFreeAccessNotEntitled) {
+		t.Fatalf("entry_paid deposit must be refused on pro_plus model: %v", err)
+	}
+	// $4.99 deposit is below threshold.
+	seedAdditionalPrepaidDeposit(t, store, "acct_low", "n-low", 4_999_999, now)
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_low", "l1", "beta-free", false, now)); !errors.Is(err, ErrFreeAccessNotEntitled) {
+		t.Fatalf("below-threshold deposit must be refused: %v", err)
+	}
+	// Starter & Builder grant entry_paid.
+	for _, tier := range []string{"starter", "builder"} {
+		acct := "acct_p_" + tier
+		seedFreePlanAccount(t, store, acct, tier, PlanCatalog()[1].PriceCredits, now)
+		h, err := store.AdmitRoutedHold(ctx, freeModelAdmission(acct, "p_"+tier, "beta-free", false, now.Add(time.Minute)))
+		if err != nil || h.FreeAccessTier != config.FreeAccessTierEntryPaid {
+			t.Fatalf("%s must grant entry_paid: hold=%+v err=%v", tier, h, err)
+		}
+	}
+	// Pro, Max, and Unlimited grant pro_plus.
+	for _, tier := range []string{"pro", "max"} {
+		acct := "acct_p_" + tier
+		seedFreePlanAccount(t, store, acct, tier, PlanCatalog()[3].PriceCredits, now)
+		h, err := store.AdmitRoutedHold(ctx, freeModelAdmission(acct, "p_"+tier, "gamma-free", false, now.Add(time.Minute)))
+		if err != nil || h.FreeAccessTier != config.FreeAccessTierProPlus {
+			t.Fatalf("%s must grant pro_plus: hold=%+v err=%v", tier, h, err)
+		}
+	}
+	seedAdditionalPrepaidDeposit(t, store, "acct_unlm", "n-unlm", UnlimitedPriceCredits, now)
+	if _, err := store.SubscribeUnlimited(ctx, "acct_unlm", "", now); err != nil {
+		t.Fatal(err)
+	}
+	hUnl, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_unlm", "u_gamma", "gamma-free", false, now.Add(time.Minute)))
+	if err != nil || hUnl.FreeAccessTier != config.FreeAccessTierProPlus || !hUnl.OfflineEligible {
+		t.Fatalf("Unlimited must grant pro_plus: hold=%+v err=%v", hUnl, err)
+	}
+	// Starter + Unlimited resolves to pro_plus (highest entitled tier).
+	seedFreePlanAccount(t, store, "acct_both", "starter", PlanCatalog()[0].PriceCredits+UnlimitedPriceCredits, now)
+	if _, err := store.SubscribeUnlimited(ctx, "acct_both", "", now); err != nil {
+		t.Fatal(err)
+	}
+	cfg := multiModelFreeAccessConfig(50)
+	store.SetFreeAccessConfig(cfg)
+	hBoth, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_both", "both1", "gamma-free", false, now.Add(time.Minute)))
+	if err != nil || hBoth.FreeAccessTier != config.FreeAccessTierProPlus {
+		t.Fatalf("Starter+Unlimited must resolve to pro_plus: hold=%+v err=%v", hBoth, err)
+	}
+	// SIGHUP model swap refuses removed model and never bills it as paid.
+	swapped := cfg
+	swapped.Models = []config.FreeAccessModelConfig{
+		{Model: "delta-free", PaidModel: "delta", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 100},
+	}
+	store.SetFreeAccessConfig(swapped)
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_dep", "swap1", "beta-free", false, now)); !errors.Is(err, ErrFreeAccessUnavailable) {
+		t.Fatalf("removed model must be refused: %v", err)
+	}
+	if !store.IsFreeAccessModel("malibu/delta-free") || store.IsFreeAccessModel("beta-free") {
+		t.Fatal("IsFreeAccessModel must reflect swapped models")
+	}
+	paidDelta := freeModelAdmission("acct_dep", "swap_paid", "delta-free", false, now)
+	paidDelta.FreeAccess = false
+	if _, err := store.AdmitRoutedHold(ctx, paidDelta); !errors.Is(err, ErrFreeAccessUnavailable) {
+		t.Fatalf("configured -free model must never be billed as paid: %v", err)
+	}
+}
+
+func TestFreeAccessMultiModelCountersReleaseAndStripeBlock(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := config.FreeAccessConfig{
+		Enabled:             true,
+		GlobalDailyRequests: 5,
+		Models: []config.FreeAccessModelConfig{
+			{Model: "m1-free", PaidModel: "m1", MinTier: config.FreeAccessTierTestDrive, GlobalDailyRequests: 2},
+			{Model: "m2-free", PaidModel: "m2", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 4},
+		},
+		Tiers: config.FreeAccessTiersConfig{
+			TestDrive:                  config.FreeAccessTierConfig{PerAccountDailyRequests: 2, GlobalDailyRequests: 3},
+			EntryPaid:                  config.FreeAccessTierConfig{PerAccountDailyRequests: 4, GlobalDailyRequests: 3},
+			ProPlus:                    config.FreeAccessTierConfig{PerAccountDailyRequests: 5, GlobalDailyRequests: 5},
+			EntryPaidMinDepositCredits: 5_000_000,
+		},
+	}
+	store.SetFreeAccessConfig(cfg)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	day := freeAccessDay(now)
+
+	// Per-model cap & zero-token release across all 4 counters.
+	h1, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_v1", "r1", "malibu/m1-free", true, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_v2", "r2", "m1-free", true, now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_v3", "r3", "m1-free", true, now)); !errors.Is(err, ErrFreeAccessGlobalLimit) {
+		t.Fatalf("expected per-model global limit, got %v", err)
+	}
+	// Close h1 with 0 tokens -> releases account, global, tier, and model counters.
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h1.HoldID, SettleReason: "free_access_unavailable", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]int64{
+		"acct_v1":                      0,
+		freeAccessGlobalAccount:        1,
+		freeAccessTierKey("test_drive"): 1,
+		freeAccessModelKey("m1-free"):  1,
+	} {
+		got, _ := freeAccessCountTx(ctx, store.db, day, key)
+		if got != want {
+			t.Fatalf("counter %q after 0-token release = %d, want %d", key, got, want)
+		}
+	}
+	// Late admit must reject test_drive explicitly (even for a known account with $0 paid_credits).
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES ('acct_v1', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	late := RoutedLateAdmission{
+		RoutedHoldAdmission: freeModelAdmission("acct_v1", "late_td", "m1-free", true, now),
+		OfflineAdmittedAt:   now,
+		CapCredits:          1_000_000,
+		OfflineClass:        RoutedOfflineClassFreeAccess,
+	}
+	late.HoldID = "rh_abcdef0123456789abcdef0123456789"
+	if _, err := store.LateAdmitRoutedHold(ctx, late); !errors.Is(err, ErrRoutedLateAdmitNotEligible) {
+		t.Fatalf("test_drive late admit must be refused, got %v", err)
+	}
+	// Frozen / Stripe-blocked account must be refused.
+	seedAdditionalPrepaidDeposit(t, store, "acct_blk", "n-blk", 5_000_000, now)
+	if _, err := store.FreezeAccount(ctx, "acct_blk", "test freeze", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_blk", "blk1", "m2-free", true, now)); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("Stripe-blocked account must be refused, got %v", err)
+	}
+}

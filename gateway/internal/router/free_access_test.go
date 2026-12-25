@@ -461,7 +461,11 @@ func TestFreeAccessModelsListOrderSlotsAndDiscovery(t *testing.T) {
 		t.Fatalf("paid-first list must be served as paid: %+v", admits)
 	}
 	// Free requests share the paid model's per-model slot cap.
-	if got := e.srv.routerBackend.freeAccessSlotModelID(); got != freeTestPaidModel {
+	freeCfg, ok, _ := e.srv.routerBackend.matchFreeAccessModel(freeTestModel)
+	if !ok {
+		t.Fatalf("expected free route for %s", freeTestModel)
+	}
+	if got := e.srv.routerBackend.freeAccessSlotModelIDFor(freeCfg); got != freeTestPaidModel {
 		t.Fatalf("free slot model = %q, want the paid model", got)
 	}
 	// Discovery never lets a -free spelling of the paid model replace it.
@@ -930,4 +934,33 @@ func TestFreeAccessAccountVerifiedCompatRetry(t *testing.T) {
 	if len(admits) != 2 || !admits[0].AccountVerified || admits[1].AccountVerified {
 		t.Fatalf("expected [AccountVerified=true, AccountVerified=false], got %+v", admits)
 	}
+	// Empty paidAlt in multi-model mode must not fall back to the legacy default model.
+	recEmpty := httptest.NewRecorder()
+	srvEmpty := &Server{routerBackend: &routerBackendManager{cfg: config.RouterBackendConfig{
+		FreeAccess: config.RouterBackendFreeAccessConfig{
+			Enabled: true,
+			Models:  []config.RouterBackendFreeAccessModelConfig{{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free"}},
+		},
+	}}}
+	srvEmpty.writeFreeAccessRefusal(recEmpty, http.StatusTooManyRequests, errCodeFreeModelUnavailable, 0, "")
+	if got := recEmpty.Header().Get(freeAccessPaidAlternativeHeader); got != "" {
+		t.Fatalf("multi-model empty paidAlt must not emit legacy %s header, got %q", freeAccessPaidAlternativeHeader, got)
+	}
+	// Exact registered routed model whose own ID ends in -free is never shadowed.
+	mgrExact := newRouterBackendManagerForTest(config.RouterBackendConfig{
+		Enabled: true,
+		Models: []config.RouterBackendModelConfig{
+			{ID: "special-free", UpstreamID: "special/paid"},
+			{ID: "special", UpstreamID: "special/base"},
+		},
+	})
+	if _, _, handled := mgrExact.matchFreeAccessModel("special-free"); handled {
+		t.Fatal("exact registered -free model ID must not be shadowed")
+	}
+}
+
+func newRouterBackendManagerForTest(cfg config.RouterBackendConfig) *routerBackendManager {
+	m := &routerBackendManager{cfg: cfg}
+	m.state.Store(buildRouterBackendState(cfg.Models, 1, nil, 1, time.Second, 0, "", 0, time.Time{}))
+	return m
 }

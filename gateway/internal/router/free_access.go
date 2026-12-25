@@ -254,24 +254,30 @@ func (s *Server) isFreeAccessModelID(model string) bool {
 // naming the paid model. It never offers or performs a paid fallback.
 func (s *Server) writeFreeAccessRefusal(w http.ResponseWriter, status int, code string, retryAfter time.Duration, paidAlt string) {
 	paid := strings.TrimSpace(paidAlt)
-	if paid == "" {
+	if paid == "" && (s.routerBackend == nil || len(s.routerBackend.cfg.FreeAccess.Models) == 0) {
 		paid = s.routerBackend.freeAccessConfig().PaidModelID
+	}
+	altClause := "Use the paid model instead."
+	if paid != "" {
+		altClause = "Use " + paid + " (paid) instead."
 	}
 	typ := "rate_limit_exceeded"
 	var msg string
 	switch code {
 	case errCodeFreeModelSubscription:
 		typ = "permission_error"
-		msg = "The free model needs an active paid subscription. Use " + paid + " (paid) instead."
+		msg = "The free model needs an active paid subscription. " + altClause
 	case errCodeFreeModelDailyLimit:
-		msg = "Daily free request limit reached. Use " + paid + " (paid) instead."
+		msg = "Daily free request limit reached. " + altClause
 	default:
-		msg = "Free capacity is unavailable right now. Use " + paid + " (paid) instead."
+		msg = "Free capacity is unavailable right now. " + altClause
 	}
 	if retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.FormatInt(int64((retryAfter+time.Second-1)/time.Second), 10))
 	}
-	w.Header().Set(freeAccessPaidAlternativeHeader, paid)
+	if paid != "" {
+		w.Header().Set(freeAccessPaidAlternativeHeader, paid)
+	}
 	writeError(w, status, typ, code, msg)
 }
 
@@ -362,19 +368,6 @@ func (m *routerBackendManager) freeAccessSlotModelIDFor(modelCfg config.RouterBa
 		}
 	}
 	return modelCfg.ID
-}
-
-// freeAccessSlotModelID is the slot model id for the first configured free model.
-func (m *routerBackendManager) freeAccessSlotModelID() string {
-	models := m.freeAccessModels()
-	if len(models) == 0 {
-		return m.freeAccessConfig().ModelID
-	}
-	first := models[0]
-	if paid, ok := m.matchModelBase(first.PaidModelID); ok && paid.ID != "" {
-		return paid.ID
-	}
-	return first.ModelID
 }
 
 // isFreeAccessSpelling reports whether id is a -free spelling of any

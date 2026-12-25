@@ -339,7 +339,7 @@ SELECT closed_at_utc, erased_at_utc <> '', stripe_done_at_utc <> '', attempts FR
 // only argument.
 var closureEraseSQL = []string{
 	`UPDATE prepaid_key_budgets SET spend_alert_webhook_url = '', spend_alert_signing_secret = '', spend_alert_thresholds_json = '[]' WHERE account_id = ?`,
-	`UPDATE ad_conversion_outbox SET payload_json = '{}', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
+	`UPDATE ad_conversion_outbox SET payload_json = '{}', lease_token = '', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
 	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
 	`UPDATE card_topup_reservations SET payment_method_id = '' WHERE account_id = ? AND payment_method_id <> ''`,
 	`UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = ? AND github_user_id <> 0`,

@@ -121,7 +121,7 @@ func (s *Service) reconcileAccountClosures(ctx context.Context, cs AccountClosur
 	}
 }
 
-// finishAccountClosure cancels the subscriptions and the unpaid checkouts, runs
+// finishAccountClosure ends the open checkouts and the subscriptions, runs
 // the closure steps, erases the local data, then deletes the Stripe customers.
 // Every step is idempotent; a failed or held one is deferred for tick. An open
 // card dispute holds the erasure and the Stripe customer, but never the
@@ -140,11 +140,11 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 		return c
 	}
 	cancelCtx, cancelDone := context.WithTimeout(ctx, accountClosureCancelLimit)
-	cancelErr := s.cancelClosedSubscriptions(cancelCtx, cs, c.AccountID)
 	var expireErr error
 	if !c.StripeDone { // without the customer nothing is payable
 		expireErr = s.expireClosedCheckouts(cancelCtx, cs, c.AccountID)
 	}
+	cancelErr := s.cancelClosedSubscriptions(cancelCtx, cs, c.AccountID)
 	cancelDone()
 	for _, step := range s.cfg.ClosureSteps {
 		stepCtx, stepCancel := context.WithTimeout(ctx, accountClosureStepLimit)
@@ -240,7 +240,7 @@ func (s *Service) cancelClosedSubscriptions(ctx context.Context, cs AccountClosu
 func (s *Service) cancelClosedSubscription(ctx context.Context, us UnlimitedCardStore, id, accountID string) error {
 	st, err := s.stripeClient.RetrieveSubscription(ctx, id)
 	if stripeObjectMissing(err) {
-		return nil
+		return s.syncUnlimitedSubscriptionRow(ctx, us, stripeSubscription{ID: id, Status: "canceled"}, accountID, 0)
 	}
 	if err != nil {
 		return err

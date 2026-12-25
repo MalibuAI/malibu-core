@@ -396,6 +396,8 @@ func (s *Service) writeCheckoutRefusal(w http.ResponseWriter, accountID string, 
 	switch {
 	case errors.As(err, &pausedErr):
 		writeError(w, http.StatusForbidden, "permission_error", billing.CardPaymentsPausedCode, pausedErr.Message())
+	case errors.Is(err, billing.ErrStripeCardsDisabled):
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
 	case errors.As(err, &limitErr):
 		writeError(w, http.StatusForbidden, "invalid_request_error", billing.CardTopUpLimitCode, cardTopUpLimitMessage(limitErr, s.stripeMinTopUpCredits))
 	case errors.Is(err, billing.ErrCardTopUpKeyReused):

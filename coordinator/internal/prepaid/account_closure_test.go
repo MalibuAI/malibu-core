@@ -75,8 +75,8 @@ func TestAccountClosureCancelsAndDeletesStripeCustomerWithRetry(t *testing.T) {
 	*now = now.Add(2 * time.Minute)
 	svc.tick(ctx)
 	if want := []string{
-		"GET /v1/subscriptions/sub_1", "DELETE /v1/subscriptions/sub_1", "GET /v1/invoices", "POST /v1/invoices/in_1/void",
-		"GET /v1/checkout/sessions", "DELETE /v1/customers/cus_1",
+		"GET /v1/checkout/sessions", "GET /v1/subscriptions/sub_1", "DELETE /v1/subscriptions/sub_1",
+		"GET /v1/invoices", "POST /v1/invoices/in_1/void", "DELETE /v1/customers/cus_1",
 	}; !slices.Equal(calls, want) {
 		t.Fatalf("stripe calls %v, want %v", calls, want)
 	}
@@ -200,6 +200,39 @@ func TestAccountClosureExpiresOpenCheckouts(t *testing.T) {
 	}
 }
 
+// A subscription Stripe no longer has must not stay live in the ledger.
+func TestAccountClosureEndsSubscriptionMissingAtStripe(t *testing.T) {
+	svc, store, _, now := newPauseService(t)
+	ctx := context.Background()
+	if err := store.UpsertUnlimitedSubscription(ctx, billing.UnlimitedSubscriptionWrite{
+		AccountID: "acct_1", StripeSubscriptionID: "sub_gone", StripeCustomerID: "cus_1", Mode: billing.UnlimitedModeMonthly,
+		Status: "active", Agents: 1, PeriodStartMs: now.UnixMilli(), PeriodEndMs: now.Add(24 * time.Hour).UnixMilli(),
+	}, *now); err != nil {
+		t.Fatal(err)
+	}
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"complete":true`) {
+		t.Fatalf("close: %d %s", rec.Code, rec.Body)
+	}
+	if _, live, err := store.GetUnlimitedCardSubscription(ctx, "acct_1"); err != nil || live {
+		t.Fatalf("subscription still live: %v %v", live, err)
+	}
+}
+
+// Cards turned off while Stripe creates a top-up page: the page is ended and
+// the refusal says why.
+func TestCardBlockDuringTopUpCheckout(t *testing.T) {
+	svc, store, fake, now := newPauseService(t)
+	fake.onCreate = func() {
+		if _, err := store.BlockAccountCards(context.Background(), "acct_1", "review", *now); err != nil {
+			t.Error(err)
+		}
+	}
+	rec := postCheckout(svc, "acct_1", `{"amount_usd":20}`)
+	if p := fake.pages["cs_1"]; rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "card_payments_disabled") || p == nil || p.status != "expired" {
+		t.Fatalf("checkout during a card block: %d %s page %+v", rec.Code, rec.Body, p)
+	}
+}
+
 // A plan checkout that Stripe creates while the account is closed is ended and
 // never handed out.
 func TestAccountClosureEndsPlanCheckoutInFlight(t *testing.T) {
@@ -223,7 +256,7 @@ func TestAccountClosureEndsCheckoutInFlight(t *testing.T) {
 	var expired atomic.Int32
 	var svc *Service
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/checkout/sessions" {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions" {
 			freezeCall(svc, http.MethodPost, "account-closure", "acct_1", "")
 		} else if strings.HasSuffix(r.URL.Path, "/expire") {
 			expired.Add(1)

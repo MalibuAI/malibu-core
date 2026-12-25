@@ -133,11 +133,11 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 		t.Error("a late ad conversion was kept")
 	}
 	// What no trigger covers goes when the erasure is repeated.
-	mx(t, s, `UPDATE ad_conversion_outbox SET payload_json = '{"ip":"192.0.2.1"}' WHERE event_key = 'late'`)
+	mx(t, s, `UPDATE ad_conversion_outbox SET payload_json = '{"ip":"192.0.2.1"}', lease_token = 'l' WHERE event_key = 'late'`)
 	if c, err := s.EraseClosedAccount(ctx, "acct_c", now.Add(time.Hour)); err != nil || !c.Erased {
 		t.Fatalf("repeated erasure %+v err=%v", c, err)
 	}
-	if n := closureCount(t, s, `SELECT COUNT(*) FROM ad_conversion_outbox WHERE account_id = 'acct_c' AND payload_json <> '{}'`); n != 0 {
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM ad_conversion_outbox WHERE account_id = 'acct_c' AND (payload_json <> '{}' OR lease_token <> '')`); n != 0 {
 		t.Error("a late ad conversion survived a repeated erasure")
 	}
 	mx(t, s, `INSERT INTO allowance_refresh_runs VALUES ('2026-12-22', 0, 0, 0, 'x', 0, 0, 0, 0, 1, 'x')`)

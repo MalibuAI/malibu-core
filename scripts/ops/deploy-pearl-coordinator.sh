@@ -889,6 +889,7 @@ os.replace(sys.argv[1], dst)' "${db_path}.restore.tmp" "$db_path" || {
         restore_held_sidecar_units
         restore_quiesced_units
       else
+        # Intentional fail-closed stop: never restart old or new binaries when YAML or DB rollback fails.
         systemctl stop macprovider-coordinator.service || true
         if [ "$yaml_rollback_ok" -ne 1 ]; then
           echo "CRITICAL: coordinator.yaml rollback aborted; leaving macprovider-coordinator.service stopped to prevent config/binary mismatch" >&2
@@ -1005,6 +1006,7 @@ fi
 # Stage any additive billing.routed_rate_card rows from the release commit
 # before running --validate-boot, so the new binary validates against the
 # exact YAML it will run with before anything is mutated or stopped.
+# Both deploy locks are already held above (locks_acquired=1); on_exit cleans up $yaml_staged.
 if [ -f "$release_yaml" ] && [ -f "$sync_helper" ]; then
   sync_json="$(python3 "$sync_helper" stage \
     --release "$release_yaml" \

@@ -51,6 +51,9 @@ x-malibu-templates:
       operator_url: "@@COORDINATOR_OPERATOR_URL@@"
       operator_key: env:COORDINATOR_OPERATOR_KEY
       service_token: env:COORDINATOR_SERVICE_TOKEN
+      # Separate credential for the coordinator seller-ledger and account
+      # payout routes; empty sends service_token there.
+      payout_token: env:COORDINATOR_PAYOUT_TOKEN
       # mTLS client certificate for every coordinator request (base64 of
       # the PEM, so it fits in one env value).
       client_cert_pem: env:COORDINATOR_CLIENT_CERT_PEM
@@ -244,6 +247,7 @@ services:
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "256MiB"
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
     depends_on:
@@ -286,9 +290,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: d1564bdfad745fc2707966ac559d6866aa9241c6
-    # image-inputs-id: 705700f9839c641bb0efb6f24a64b146b9d9e5c6fa9817779c29afca84c75f93
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:c4885acb068f60a473b5ef985b2512f8ad8330a6b23b60a0d01664a825729c89
+    # image-source-commit: 102cbce593ed0a777c45302a017eaf15e496f603
+    # image-inputs-id: e8497bbc980614ccef2fd81f5b947c315159566fed6e42e746a44392b57de1ca
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:1177ed8caf8077c8d8368f6e63f3c98ed438ccf7e033f835be5d04133da2be10
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -310,6 +314,7 @@ services:
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      COORDINATOR_PAYOUT_TOKEN: ${COORDINATOR_PAYOUT_TOKEN:-}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
       COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
       MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
@@ -388,9 +393,9 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: d1564bdfad745fc2707966ac559d6866aa9241c6
-    # image-inputs-id: 705700f9839c641bb0efb6f24a64b146b9d9e5c6fa9817779c29afca84c75f93
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:448a0967120f2bf48a9a527c4199902a7fb91b118a2a6a9f3437ad77eeb8a5d2
+    # image-source-commit: 102cbce593ed0a777c45302a017eaf15e496f603
+    # image-inputs-id: e8497bbc980614ccef2fd81f5b947c315159566fed6e42e746a44392b57de1ca
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:911bea60bb71882f492a7cd0b34b505ee1e455f9a472d582d54992c22f6b8181
     depends_on:
       netns:
         condition: service_started
@@ -411,7 +416,7 @@ services:
       # installed by pre-launch.sh and applied below (security_opt).
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
       # sha256 of the tee-router binary ZDR proof printed by tee-images.yml.
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 81f84381ab811339d6a117390819fc3b3a104fa4ff42f4a043714870dd3c31ab
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 15fb211729d646edcd17576cc72efaeda1e9f7746d60b52efec09b72c473fa0a
     volumes:
       # The only mount: the dstack guest-agent socket, read-only. RAM-only
       # otherwise (no key file, no data volume).

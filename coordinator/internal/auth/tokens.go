@@ -271,6 +271,51 @@ func GatewayInternalBearerMatches(headers http.Header, serviceToken string) Inte
 	return BearerKindNone
 }
 
+// GatewayRouteCredentials are the gateway bearers one family of /internal/*
+// routes accepts.
+type GatewayRouteCredentials struct {
+	// Tokens are accepted; every request one of them opens calls
+	// OnTokenAccept.
+	Tokens        []string
+	OnTokenAccept func()
+	// RolloutToken, when not empty, is accepted as well during a credential
+	// rollout; every request it opens calls OnRolloutAccept.
+	RolloutToken    string
+	OnRolloutAccept func()
+}
+
+// IsZero reports whether no credential is configured.
+func (c GatewayRouteCredentials) IsZero() bool {
+	return len(c.Tokens) == 0 && c.RolloutToken == ""
+}
+
+// Authorized reports whether the request bearer matches one of the
+// credentials. Empty entries never match, so an empty set denies every
+// caller. Every entry is compared, so the time taken does not depend on which
+// one matched.
+func (c GatewayRouteCredentials) Authorized(headers http.Header) bool {
+	matched := false
+	for _, token := range c.Tokens {
+		if GatewayInternalBearerMatches(headers, token) != BearerKindNone {
+			matched = true
+		}
+	}
+	rollout := c.RolloutToken != "" && GatewayInternalBearerMatches(headers, c.RolloutToken) != BearerKindNone
+	if matched {
+		if c.OnTokenAccept != nil {
+			c.OnTokenAccept()
+		}
+		return true
+	}
+	if rollout {
+		if c.OnRolloutAccept != nil {
+			c.OnRolloutAccept()
+		}
+		return true
+	}
+	return false
+}
+
 func OpenStore(path string) (*Store, error) {
 	return openStore(path, false)
 }

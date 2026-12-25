@@ -140,6 +140,98 @@ def require_peer_file_matches_process(label: str, file_digest: str, process_dige
         raise ValueError(f"{label} differs between its EnvironmentFile and running process")
 
 
+# Digest values for an optional credential: set but empty (the gateway then
+# sends its service token), or not set at all (the gateway refuses to load an
+# env:NAME reference to it).
+EMPTY = "empty"
+ABSENT = "absent"
+
+
+def _raw_env_file_value(path: Path, name: str) -> str | None:
+    """The effective value as effective_env_value reads it, unvalidated."""
+
+    found: str | None = None
+    with path.open(encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                raise ValueError(f"unsupported export syntax in {path}")
+            key, sep, value = line.partition("=")
+            if not sep or key.strip() != name:
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            found = value
+    return found
+
+
+def optional_file_digest(path: Path, name: str) -> str:
+    """Digest of an optional credential in an EnvironmentFile: ABSENT or
+    EMPTY, otherwise the value must pass validate_credential."""
+
+    value = _raw_env_file_value(path, name)
+    if value is None:
+        return ABSENT
+    if value == "":
+        return EMPTY
+    return hashlib.sha256(validate_credential(value, str(path)).encode()).hexdigest()
+
+
+def optional_service_digest(service: str, name: str) -> str:
+    """Digest of an optional credential in a running process: ABSENT or
+    EMPTY, otherwise the value must pass validate_credential."""
+
+    before = service_main_pid(service)
+    environ = Path(f"/proc/{before}/environ").read_bytes()
+    after = service_main_pid(service)
+    if before != after:
+        raise ValueError(f"{service} restarted during runtime credential proof")
+    found: bytes | None = None
+    for entry in environ.split(b"\0"):
+        key, sep, value = entry.partition(b"=")
+        if sep and key == name.encode():
+            found = value
+    if found is None:
+        return ABSENT
+    if found == b"":
+        return EMPTY
+    value = effective_process_env_value(environ, name, service)
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def payout_digests(mode: str, coord_payout_name: str, gateway_payout_name: str) -> tuple[str, str]:
+    """Digests of the payout-route credential pair, coordinator first.
+
+    "-" means not requested. A requested coordinator value is required. The
+    gateway value is optional: EMPTY means it is set but empty, and the
+    gateway then sends its service token. The peer that keeps running must
+    have the same value in its EnvironmentFile and its process.
+    """
+
+    if mode not in ("coordinator-deploy", "gateway-deploy"):
+        raise ValueError("deployment mode must be coordinator-deploy or gateway-deploy")
+    coord = "-"
+    gateway = "-"
+    if mode == "coordinator-deploy":
+        if coord_payout_name != "-":
+            coord = credential_digest(COORDINATOR_ENV, coord_payout_name)
+        if gateway_payout_name != "-":
+            gateway_file = optional_file_digest(GATEWAY_ENV, gateway_payout_name)
+            gateway = optional_service_digest(GATEWAY_SERVICE, gateway_payout_name)
+            require_peer_file_matches_process("gateway payout credential", gateway_file, gateway)
+        return coord, gateway
+    if gateway_payout_name != "-":
+        gateway = optional_file_digest(GATEWAY_ENV, gateway_payout_name)
+    if coord_payout_name != "-":
+        coord_file = credential_digest(COORDINATOR_ENV, coord_payout_name)
+        (coord,) = service_credential_digests(COORDINATOR_SERVICE, (coord_payout_name,))
+        require_peer_file_matches_process("coordinator payout credential", coord_file, coord)
+    return coord, gateway
+
+
 def deployment_digests(
     mode: str,
     coord_operator_name: str,
@@ -207,15 +299,19 @@ def deployment_digests(
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 6:
+    if len(argv) not in (6, 8):
         print(
             "usage: c2c_runtime_proof.py <coordinator-deploy|gateway-deploy> "
-            "<coord-operator-env> <coord-service-env> <gateway-service-env> <gateway-operator-env>",
+            "<coord-operator-env> <coord-service-env> <gateway-service-env> <gateway-operator-env> "
+            "[<coord-payout-env|-> <gateway-payout-env|->]",
             file=sys.stderr,
         )
         return 2
     try:
-        print(*deployment_digests(argv[1], argv[2], argv[3], argv[4], argv[5]))
+        digests = deployment_digests(argv[1], argv[2], argv[3], argv[4], argv[5])
+        if len(argv) == 8:
+            digests = digests + payout_digests(argv[1], argv[6], argv[7])
+        print(*digests)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1

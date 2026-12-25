@@ -102,7 +102,7 @@ GATEWAY_CONFIG_KEYS = {
     "auth.key_hash_secret", "auth.key_prefix", "auth.wallet_sessions", "auth.wallet_sessions.enabled",
     "coordinator", "coordinator.buyer_url", "coordinator.client_cert_pem", "coordinator.client_key_pem",
     "coordinator.operator_key", "coordinator.operator_url",
-    "coordinator.require_settlement_trailers", "coordinator.service_token",
+    "coordinator.payout_token", "coordinator.require_settlement_trailers", "coordinator.service_token",
     "features", "features.ehbp", "features.ehbp.enabled", "features.ehbp.max_request_bytes",
     "features.instant_signup", "features.instant_signup.enabled",
     "kill_switch", "kill_switch.all_public_api", "kill_switch.demo_only", "kill_switch.instant_signup_off",
@@ -125,6 +125,8 @@ GATEWAY_PINNED_VALUES: dict[tuple[str, ...], Any] = {
     # mTLS client certificate (base64 PEM) from the encrypted env.
     ("coordinator", "client_cert_pem"): "env:COORDINATOR_CLIENT_CERT_PEM",
     ("coordinator", "client_key_pem"): "env:COORDINATOR_CLIENT_KEY_PEM",
+    # Optional payout-route credential from the encrypted env (may be empty).
+    ("coordinator", "payout_token"): "env:COORDINATOR_PAYOUT_TOKEN",
     ("kill_switch", "all_public_api"): False,
     # API key format: changing either invalidates every issued key.
     ("auth", "key_prefix"): "mp_",
@@ -416,6 +418,20 @@ PROD_EXPECTED_COMMAND = {k: EXPECTED_COMMAND[k] for k in ("gateway", "db-import"
 PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
 IMAGE_MAX_CONCURRENCY_LIMIT = 64
 PROD_FRAGMENT_IMAGE_CAP_GUARD = "sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml"
+# The models fragment is an unmeasured env value. These two measured lines keep
+# it from sending sealed (EHBP) requests to a host outside the CVM: every
+# mention of ehbp_upstream_url must be the plain loopback line, and the YAML
+# spellings that could hide the key from grep (tags, anchors and aliases,
+# backslash escapes) are refused, and so is a route snapshot, whose routes
+# config-init never sees. Only printable ASCII is allowed: YAML also breaks
+# lines at CR, NEL, LS and PS, which grep does not see as line ends.
+PROD_FRAGMENT_SEALED_ROUTE_GUARDS = (
+    "if grep -q '[!&*\\\\]' /tmp/models.yaml; then fail",
+    "if grep -q 'snapshot_' /tmp/models.yaml; then fail",
+    "if LC_ALL=C grep -q '[^ -~]' /tmp/models.yaml; then fail",
+    "if grep 'ehbp_upstream_url' /tmp/models.yaml | grep -Evq "
+    "'^ +ehbp_upstream_url: http://127\\.0\\.0\\.1:18443$$'; then fail",
+)
 # The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM,
 # then runs the concurrent demand+support drain (3s), then waits up to 25s for
 # seller reports (gateway/cmd/gateway/main.go). The stop grace period must
@@ -430,6 +446,7 @@ GATEWAY_ENV = {
     "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS",
     "COORDINATOR_OPERATOR_KEY",
     "COORDINATOR_SERVICE_TOKEN",
+    "COORDINATOR_PAYOUT_TOKEN",
     "COORDINATOR_CLIENT_CERT_PEM",
     "COORDINATOR_CLIENT_KEY_PEM",
     "MACPROVIDER_KEY_HASH_SECRET",
@@ -437,7 +454,14 @@ GATEWAY_ENV = {
     "MALIBU_ROUTER_API_KEY",
     "TEE_ROUTER_INBOUND_TOKEN",
 }
-CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
+# The gateway's optional env values (`${NAME:-}`): coordinator.payout_token,
+# the separate credential for the coordinator seller-ledger and account
+# payout routes. An empty value leaves it unset (the gateway then sends the
+# service token there), so a deploy may carry the name before the secret.
+GATEWAY_OPTIONAL_ENV = {"COORDINATOR_PAYOUT_TOKEN"}
+# GOMEMLIMIT is a soft limit for Caddy's Go runtime (no mem_limit is set):
+# GC works harder near it instead of letting the heap grow unbounded.
+CADDY_ENV = {"GOMEMLIMIT": "256MiB", "XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
 # db-import (deploy/tee/DB-IMPORT.md) reads only storage.driver and
 # storage.db_path from the gateway config, so it carries no gateway secret:
 # only the three optional import values (`${NAME:-}`: a normal deploy leaves
@@ -452,7 +476,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "534cbd540afcb01db5e839ec60a3bd71d4b2e06951cc3be8113fdcf508cc181e"
+PROD_CANONICAL_SHA256 = "3ad37220f4fbd50d5c1fb6679e24eb2743d9186645ef391b640e4146cd839e65"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -474,18 +498,31 @@ PRELAUNCH_LOGIN_HEADER = (
 )
 REGISTRY_LOGIN_ANCHOR = "unset -f malibu_fail\n"
 REGISTRY_LOGIN_BLOCK = """\
+set +x
 if [ -n "${DSTACK_DOCKER_REGISTRY:-}${DSTACK_DOCKER_USERNAME:-}${DSTACK_DOCKER_PASSWORD:-}" ]; then
-  case "$-" in *x*) malibu_fail "xtrace is on; refusing to handle the registry token" ;; esac
   if [ "${DSTACK_DOCKER_REGISTRY:-}" != ghcr.io ] || [ -z "${DSTACK_DOCKER_USERNAME:-}" ] || [ -z "${DSTACK_DOCKER_PASSWORD:-}" ]; then
     malibu_fail "registry login needs DSTACK_DOCKER_REGISTRY=ghcr.io, DSTACK_DOCKER_USERNAME and DSTACK_DOCKER_PASSWORD"
   fi
-  if printf '%s' "$DSTACK_DOCKER_PASSWORD" | docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io >/dev/null 2>&1; then
+  # The dstack 0.6 rootfs is read-only, so docker login cannot create
+  # /root/.docker; keep its config on tmpfs, use it for the pull below, then
+  # remove it so the token is not left behind for the containers.
+  malibu_docker_config=/tmp/.malibu-docker
+  mkdir -p "$malibu_docker_config" || malibu_fail "mkdir $malibu_docker_config"
+  chmod 0700 "$malibu_docker_config" || malibu_fail "chmod $malibu_docker_config"
+  if printf '%s' "$DSTACK_DOCKER_PASSWORD" | DOCKER_CONFIG="$malibu_docker_config" docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io >/dev/null; then
     echo "malibu pre-launch: logged in to ghcr.io"
+    if DOCKER_CONFIG="$malibu_docker_config" docker compose -f /dstack/docker-compose.yaml pull --quiet; then
+      echo "malibu pre-launch: pulled the compose images"
+    else
+      echo "malibu pre-launch: WARNING: docker compose pull failed; only an image already on this CVM can start" >&2
+    fi
   else
     echo "malibu pre-launch: WARNING: docker login ghcr.io failed; only an image already on this CVM can start" >&2
   fi
+  DOCKER_CONFIG="$malibu_docker_config" docker logout ghcr.io >/dev/null 2>&1 || true
+  rm -rf "$malibu_docker_config"
 fi
-unset DSTACK_DOCKER_REGISTRY DSTACK_DOCKER_USERNAME DSTACK_DOCKER_PASSWORD
+unset DSTACK_DOCKER_REGISTRY DSTACK_DOCKER_USERNAME DSTACK_DOCKER_PASSWORD malibu_docker_config
 """
 
 
@@ -847,6 +884,9 @@ def check(
             errors.append("pre-launch.sh: the registry login must be exactly REGISTRY_LOGIN_BLOCK and "
                           "PRELAUNCH_LOGIN_HEADER (scripts/check_tee_compose.py)")
         prelaunch = stripped
+    elif allow_registry_login:
+        errors.append("pre-launch.sh: docker-compose.prod.yaml is in attested-upstream mode, so the registry login is "
+                      "required (--print-expected pre-launch-registry-login)")
     canonical_compose = CANONICAL_COMPOSE if canonical_compose is None else canonical_compose
     canonical_prelaunch = CANONICAL_PRELAUNCH if canonical_prelaunch is None else canonical_prelaunch
     canonical_phala = CANONICAL_PHALA if canonical_phala is None else canonical_phala
@@ -941,7 +981,8 @@ def check(
         if (svc.get("ports") or []) != want_ports:
             errors.append(f"{name}: ports must be exactly {want_ports}")
         for key, value in _env(svc).items():
-            if "${" in value and name == "db-import" and key in DB_IMPORT_OPTIONAL_ENV:
+            if "${" in value and ((name == "db-import" and key in DB_IMPORT_OPTIONAL_ENV)
+                                  or (name == "gateway" and key in GATEWAY_OPTIONAL_ENV)):
                 m = OPTIONAL_REF_RE.match(value)
                 if not m or m.group("name") != key:
                     errors.append(f"{name}: environment {key} must be ${{{key}:-}} (optional, empty default)")
@@ -1333,6 +1374,7 @@ def check_dollars(compose_text: str) -> list[str]:
     errors: list[str] = []
     script_lines = _config_init_command_lines(compose_text) | _supervisor_command_lines(compose_text)
     import_lines = _service_lines(compose_text, "db-import")
+    gateway_lines = _service_lines(compose_text, "gateway")
     for lineno, line in enumerate(compose_text.splitlines()):
         if "$" not in line:
             continue
@@ -1347,9 +1389,13 @@ def check_dollars(compose_text: str) -> list[str]:
         if (m and m.group("key") == m.group("name") and m.group("name") in DB_IMPORT_OPTIONAL_ENV
                 and lineno in import_lines):
             continue
+        if (m and m.group("key") == m.group("name") and m.group("name") in GATEWAY_OPTIONAL_ENV
+                and lineno in gateway_lines):
+            continue
         errors.append(
             f"compose line {lineno + 1}: `$` is only allowed as `KEY: ${{KEY:?...}}` env values "
-            f"(`${{KEY:-}}` only for {sorted(DB_IMPORT_OPTIONAL_ENV)} in db-import)"
+            f"(`${{KEY:-}}` only for {sorted(DB_IMPORT_OPTIONAL_ENV)} in db-import and "
+            f"{sorted(GATEWAY_OPTIONAL_ENV)} in gateway)"
         )
     return errors
 
@@ -1411,6 +1457,9 @@ x-malibu-templates:
       operator_url: "@@COORDINATOR_OPERATOR_URL@@"
       operator_key: env:COORDINATOR_OPERATOR_KEY
       service_token: env:COORDINATOR_SERVICE_TOKEN
+      # Separate credential for the coordinator seller-ledger and account
+      # payout routes; empty sends service_token there.
+      payout_token: env:COORDINATOR_PAYOUT_TOKEN
       # mTLS client certificate for every coordinator request (base64 of
       # the PEM, so it fits in one env value).
       client_cert_pem: env:COORDINATOR_CLIENT_CERT_PEM
@@ -1604,6 +1653,7 @@ services:
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "256MiB"
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
     depends_on:
@@ -1670,6 +1720,7 @@ services:
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      COORDINATOR_PAYOUT_TOKEN: ${COORDINATOR_PAYOUT_TOKEN:-}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
       COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
       MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
@@ -1890,7 +1941,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "d57e84d3483b3ba761ab1571b93ad6c2b0e1380225056d36cfd8436df3d1809f"
+STANDBY_CANONICAL_SHA256 = "401ea14e71fbd7e1a95fe9478154091c23e610aa3e0106f7d699273cb2ca2b83"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2431,7 +2482,8 @@ def check_prod(
         for key, value in _env(svc).items():
             if "${" not in value:
                 continue
-            ref = (OPTIONAL_REF_RE if name == "db-import" else REQUIRED_REF_RE).match(value)
+            optional = name == "db-import" or (name == "gateway" and key in GATEWAY_OPTIONAL_ENV)
+            ref = (OPTIONAL_REF_RE if optional else REQUIRED_REF_RE).match(value)
             if not ref or ref.group("name") != key:
                 errors.append(f"docker-compose.prod.yaml: {name}: environment {key} may only reference ${{{key}}}")
     got = prod_canonical_sha256(prod_compose, attested)
@@ -2759,6 +2811,9 @@ def check_prod(
                       "attested-upstream tee-router (it is turned on together with it)")
     if PROD_FRAGMENT_IMAGE_CAP_GUARD not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must drop image_max_concurrency from the models fragment")
+    if not all(guard in ci_cmd for guard in PROD_FRAGMENT_SEALED_ROUTE_GUARDS):
+        errors.append("docker-compose.prod.yaml: config-init must refuse a models fragment that sends sealed requests "
+                      "anywhere but http://127.0.0.1:18443")
 
     gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",
@@ -2978,6 +3033,11 @@ def check_standby(
             errors.append(f"docker-compose.standby.yaml: {name}: security_opt must include {NNP}")
         for key, value in _env(svc).items():
             if "${" not in value:
+                continue
+            if name == "gateway" and key in GATEWAY_OPTIONAL_ENV:
+                ref = OPTIONAL_REF_RE.match(value)
+                if not ref or ref.group("name") != key:
+                    errors.append(f"docker-compose.standby.yaml: {name}: environment {key} may only reference ${{{key}:-}}")
                 continue
             ref = REQUIRED_REF_RE.match(value)
             if not ref or ref.group("name") != key:

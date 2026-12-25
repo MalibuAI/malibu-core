@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -602,6 +604,10 @@ func (s *Server) handleDeviceAuthApprove(w http.ResponseWriter, r *http.Request)
 	}
 	validation := req.validation
 	approve := req.decision == "approve"
+	if approve && (gatedRequest(r.Context()) || auth.IsGatedKey(bearerTokenOf(r))) {
+		writeGatedKeyForbidden(w, "This key cannot approve a new device")
+		return
+	}
 	if approve {
 		unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)
 		if !locked {
@@ -737,7 +743,12 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 		}
 		policy.Withdraw = blocked
 		if !blocked {
-			if fullKey, key, err = s.keyMgr.Generate(""); err != nil {
+			mint := s.keyMgr.Generate
+			if peek.ClientName == gatedkey.DeviceClientName {
+				// This client name always receives a gated key.
+				mint = s.keyMgr.GenerateGated
+			}
+			if fullKey, key, err = mint(""); err != nil {
 				writeDeviceTokenError(w, http.StatusInternalServerError, "server_error", 0)
 				return
 			}

@@ -1628,6 +1628,8 @@ if [ "$DRY_RUN_LOCAL" = "1" ]; then
   C2C_COORD_SERVICE_TOKEN_SHA256="${C2C_COORD_SERVICE_TOKEN_SHA256:-}" \
   C2C_GATEWAY_SERVICE_TOKEN_SHA256="${C2C_GATEWAY_SERVICE_TOKEN_SHA256:-}" \
   C2C_GATEWAY_OPERATOR_KEY_SHA256="${C2C_GATEWAY_OPERATOR_KEY_SHA256:-}" \
+  C2C_COORD_PAYOUT_TOKEN_SHA256="${C2C_COORD_PAYOUT_TOKEN_SHA256:-}" \
+  C2C_GATEWAY_PAYOUT_TOKEN_SHA256="${C2C_GATEWAY_PAYOUT_TOKEN_SHA256:-}" \
     bash "$CHECK_SCRIPT" "${CHECK_ARGS[@]}" || {
     echo "aborting deploy dry-run: config-drift check failed" >&2; exit 5;
   }
@@ -1828,11 +1830,25 @@ else
   _coord_svc_name="$(_c2c_env_name "$(yaml_file_block_value "$DEPLOY_CONFIG" auth gateway_service_token)")" || exit 5
   _gateway_svc_name="$(_c2c_env_name "$(yaml_file_block_value "$GATEWAY_REMOTE_CONFIG_TMP" coordinator service_token)")" || exit 5
   _gateway_op_name="$(_c2c_env_name "$(yaml_file_block_value "$GATEWAY_REMOTE_CONFIG_TMP" coordinator operator_key)")" || exit 5
-  _c2c_proofs="$($SSH python3 - coordinator-deploy "$_coord_op_name" "$_coord_svc_name" "$_gateway_svc_name" "$_gateway_op_name" < "$C2C_PROOF_SCRIPT")" || {
+  # Payout-route credential pair (auth.gateway_payout_token and the gateway's
+  # coordinator.payout_token): "-" when a side is unset. The running gateway
+  # must use env:NAME so its process can be attested, as for the service
+  # token; an inline coordinator value is compared by the gate.
+  _gateway_payout_raw="$(yaml_file_block_value "$GATEWAY_REMOTE_CONFIG_TMP" coordinator payout_token)"
+  case "$_gateway_payout_raw" in
+    ""|env:*) ;;
+    *)
+      echo "aborting deploy: gateway coordinator.payout_token must use env:NAME so the running gateway can be attested" >&2
+      exit 5
+      ;;
+  esac
+  _coord_payout_name="$(_c2c_env_name "$(yaml_file_block_value "$DEPLOY_CONFIG" auth gateway_payout_token)")" || exit 5
+  _gateway_payout_name="$(_c2c_env_name "$_gateway_payout_raw")" || exit 5
+  _c2c_proofs="$($SSH python3 - coordinator-deploy "$_coord_op_name" "$_coord_svc_name" "$_gateway_svc_name" "$_gateway_op_name" "$_coord_payout_name" "$_gateway_payout_name" < "$C2C_PROOF_SCRIPT")" || {
     echo "aborting deploy: could not prove coordinator/gateway credential pairing on Pearl" >&2
     exit 5
   }
-  read -r C2C_COORD_OPERATOR_KEY_SHA256 C2C_COORD_SERVICE_TOKEN_SHA256 C2C_GATEWAY_SERVICE_TOKEN_SHA256 C2C_GATEWAY_OPERATOR_KEY_SHA256 <<EOF
+  read -r C2C_COORD_OPERATOR_KEY_SHA256 C2C_COORD_SERVICE_TOKEN_SHA256 C2C_GATEWAY_SERVICE_TOKEN_SHA256 C2C_GATEWAY_OPERATOR_KEY_SHA256 C2C_COORD_PAYOUT_TOKEN_SHA256 C2C_GATEWAY_PAYOUT_TOKEN_SHA256 <<EOF
 $_c2c_proofs
 EOF
   if ! _catalog_canary_auth_token_matches_operator_key "$CATALOG_CANARY_AUTH_TOKEN" "$C2C_COORD_OPERATOR_KEY_SHA256"; then
@@ -1845,6 +1861,8 @@ EOF
   C2C_COORD_SERVICE_TOKEN_SHA256="$C2C_COORD_SERVICE_TOKEN_SHA256" \
   C2C_GATEWAY_SERVICE_TOKEN_SHA256="$C2C_GATEWAY_SERVICE_TOKEN_SHA256" \
   C2C_GATEWAY_OPERATOR_KEY_SHA256="$C2C_GATEWAY_OPERATOR_KEY_SHA256" \
+  C2C_COORD_PAYOUT_TOKEN_SHA256="$C2C_COORD_PAYOUT_TOKEN_SHA256" \
+  C2C_GATEWAY_PAYOUT_TOKEN_SHA256="$C2C_GATEWAY_PAYOUT_TOKEN_SHA256" \
   MODEL_HASH_LEGACY_UNTIL="$MODEL_HASH_LEGACY_UNTIL_FOR_GATE" \
   SKIP_C2_CHECK="${SKIP_C2_CHECK:-0}" \
     bash "$CHECK_SCRIPT" "$DEPLOY_CONFIG" "$GATEWAY_REMOTE_CONFIG_TMP" || {

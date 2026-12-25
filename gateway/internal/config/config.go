@@ -126,6 +126,28 @@ type RouterBackendConfig struct {
 	OfflineAdmit RouterBackendOfflineAdmitConfig `yaml:"offline_admit,omitempty" json:"offline_admit,omitempty"`
 	// FreeAccess is the free routed model perk: see RouterBackendFreeAccessConfig.
 	FreeAccess RouterBackendFreeAccessConfig `yaml:"free_access,omitempty" json:"free_access,omitempty"`
+	// DefaultOmittedMaxOutputTokens is the output cap applied to a plaintext
+	// routed request that omits max_tokens / max_completion_tokens /
+	// max_output_tokens for a model with a configured max_output_tokens
+	// (EHBP keeps its ceiling: the sealed body may name its own limit). The request gets min(this, the model's
+	// output ceiling), sent upstream and used as the billing hold bound.
+	// /v1/models still advertises the full ceiling, and an explicit client
+	// value up to the ceiling is unchanged. 0 = default 16384; at most
+	// ModelMaxOutputTokensCeiling (set it to that to keep the full ceiling).
+	DefaultOmittedMaxOutputTokens int64 `yaml:"default_omitted_max_output_tokens,omitempty" json:"default_omitted_max_output_tokens,omitempty"`
+}
+
+// DefaultRoutedOmittedMaxOutputTokens is the default for
+// router_backend.default_omitted_max_output_tokens.
+const DefaultRoutedOmittedMaxOutputTokens int64 = 16384
+
+// EffectiveDefaultOmittedMaxOutputTokens returns the configured omitted
+// max-tokens default, or DefaultRoutedOmittedMaxOutputTokens when unset.
+func (rb RouterBackendConfig) EffectiveDefaultOmittedMaxOutputTokens() int64 {
+	if rb.DefaultOmittedMaxOutputTokens > 0 {
+		return rb.DefaultOmittedMaxOutputTokens
+	}
+	return DefaultRoutedOmittedMaxOutputTokens
 }
 
 // RouterBackendFreeAccessConfig serves ModelID at no charge to accounts with
@@ -217,18 +239,26 @@ type RouterBackendOfflineAdmitConfig struct {
 	// may be for an offline admit (default 900).
 	SnapshotMaxAgeSeconds int `yaml:"snapshot_max_age_seconds" json:"snapshot_max_age_seconds,omitempty"`
 	// MaxOpenHoldsPerAccount caps an account's offline holds not yet sealed
-	// (default 50).
+	// (default 500: a busy agent through a 3-minute outage; the money at
+	// risk is bounded by MaxCreditsPerAccount and BalancePercent).
 	MaxOpenHoldsPerAccount int `yaml:"max_open_holds_per_account" json:"max_open_holds_per_account,omitempty"`
 	// MaxOpenHoldsTotal caps this process's offline holds not yet sealed
-	// (default 5000).
+	// (default 50000: a 3-minute outage at 250 requests/s with margin).
 	MaxOpenHoldsTotal int `yaml:"max_open_holds_total" json:"max_open_holds_total,omitempty"`
 	// MaxPromptTokensBound refuses an offline admit whose prompt bound is
-	// at or above it (default 128000). The gateway does not know the
-	// coordinator's billing.long_context_prefill_tiers, which apply at
-	// prompt >= min_prompt_tokens: set it at or below the smallest tier's
-	// min_prompt_tokens so an offline bound is never priced below the
-	// coordinator's.
+	// at or above it (default 128000) when the snapshot carries no
+	// long-context prefill tiers (a coordinator before offline admit v2):
+	// set it at or below the smallest tier's min_prompt_tokens so an
+	// offline bound is never priced below the coordinator's. A v2 snapshot
+	// reports the tiers and the gateway prices long prompts with them.
 	MaxPromptTokensBound int64 `yaml:"max_prompt_tokens_bound" json:"max_prompt_tokens_bound,omitempty"`
+	// Replay per recovery pass: at most RecoveryBatchLimit records (default
+	// 2000), RecoveryConcurrency at once (4), RecoveryMaxPerSecond late
+	// admits a second (50). A pass stops when the coordinator is
+	// unavailable and halves its rate when it is slow.
+	RecoveryBatchLimit   int `yaml:"recovery_batch_limit" json:"recovery_batch_limit,omitempty"`
+	RecoveryConcurrency  int `yaml:"recovery_concurrency" json:"recovery_concurrency,omitempty"`
+	RecoveryMaxPerSecond int `yaml:"recovery_max_per_second" json:"recovery_max_per_second,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {
@@ -242,6 +272,30 @@ type RouterBackendDiscoveryConfig struct {
 	DefaultMaxOutputTokens int64                                `yaml:"default_max_output_tokens,omitempty" json:"default_max_output_tokens,omitempty"`
 	DefaultContextWindow   int                                  `yaml:"default_context_window,omitempty" json:"default_context_window,omitempty"`
 	Sources                []RouterBackendDiscoverySourceConfig `yaml:"sources,omitempty" json:"sources,omitempty"`
+	// HideCatalogDuplicates (default true) keeps a discovered relay model off
+	// /v1/models and out of routing (a request for it gets 404) when it is an
+	// alias spelling of a static or snapshot model: the same name as that
+	// model's id or an alias after dropping any org prefix and ignoring case
+	// and punctuation (z-ai/glm-5.3 for glm-5.3, qwen-3-8-27b for
+	// qwen3.8-27b), or the upstream_id of one of its plaintext legs on a
+	// discovery source. Ids with characters outside [A-Za-z0-9._:/-] are never
+	// hidden. keep_catalog_duplicates (same exact / "prefix*" patterns as
+	// allowlist, but it never restricts discovery) keeps matching ids listed.
+	// Hidden ids are logged when the set changes. Relay-only models
+	// with no configured twin are unaffected; bound those with allowlist /
+	// blocklist. Set false to restore the previous merge. Older gateway
+	// versions refuse this key: remove it before a rollback.
+	HideCatalogDuplicates *bool `yaml:"hide_catalog_duplicates,omitempty" json:"hide_catalog_duplicates,omitempty"`
+	// KeepCatalogDuplicates lists discovered ids (exact or "prefix*") that
+	// stay listed even when hide_catalog_duplicates would hide them. Older
+	// gateway versions refuse this key: remove it before a rollback.
+	KeepCatalogDuplicates []string `yaml:"keep_catalog_duplicates,omitempty" json:"keep_catalog_duplicates,omitempty"`
+}
+
+// ShouldHideCatalogDuplicates reports whether discovery drops relay models
+// that duplicate a static/snapshot model under an alias spelling.
+func (d RouterBackendDiscoveryConfig) ShouldHideCatalogDuplicates() bool {
+	return d.HideCatalogDuplicates == nil || *d.HideCatalogDuplicates
 }
 
 // ShouldEnrichStaticModels reports whether discovery refreshes static route
@@ -327,6 +381,7 @@ type RouterBackendModelConfig struct {
 	ContextWindow             int                           `yaml:"context_window" json:"context_window"`
 	Vision                    bool                          `yaml:"vision,omitempty" json:"vision,omitempty"`
 	AllowRemoteImageURLs      bool                          `yaml:"allow_remote_image_urls,omitempty" json:"allow_remote_image_urls,omitempty"`
+	InlineRemoteImageURLs     *bool                         `yaml:"inline_remote_image_urls,omitempty" json:"inline_remote_image_urls,omitempty"`
 	ImageTokenBound           int                           `yaml:"image_token_bound,omitempty" json:"image_token_bound,omitempty"`
 	Reasoning                 bool                          `yaml:"reasoning" json:"reasoning,omitempty"`
 	SupportedReasoningEfforts []string                      `yaml:"supported_reasoning_efforts,omitempty" json:"supported_reasoning_efforts,omitempty"`
@@ -354,6 +409,13 @@ type RouterBackendModelConfig struct {
 	// FreeAccess marks the gateway-built free access route
 	// (router_backend.free_access). Never read from config or a snapshot.
 	FreeAccess bool `yaml:"-" json:"-"`
+}
+
+// EffectiveInlineRemoteImageURLs reports whether the gateway should fetch,
+// verify, and base64-inline remote https:// image_url inputs for this model
+// before upstream dispatch.
+func (m RouterBackendModelConfig) EffectiveInlineRemoteImageURLs() bool {
+	return m.InlineRemoteImageURLs != nil && *m.InlineRemoteImageURLs && m.Vision && !m.AllowRemoteImageURLs
 }
 
 // EffectiveDiscoveryEnrich reports whether discovery should overwrite static
@@ -464,7 +526,16 @@ type CoordinatorConfig struct {
 	// removed after the 30-day clean-cutover gate in the M3-2 tracker.
 	// OperatorKey remains for /poolz proxying (operator-only path).
 	// Validate() now requires ServiceToken non-empty.
-	ServiceToken      string `yaml:"service_token"`
+	ServiceToken string `yaml:"service_token"`
+	// PayoutToken is the separate credential the gateway sends on the
+	// coordinator seller-ledger (/internal/seller-ledger/*) and account
+	// payout (/internal/payout-account/*) routes; it must equal the
+	// coordinator's auth.gateway_payout_token. Empty sends ServiceToken
+	// there, as before. At least 32 bytes and distinct from every other
+	// credential. "env:NAME" with NAME set to an empty value counts as not
+	// configured (a deploy may carry the name before the secret); NAME
+	// unset is still a load error.
+	PayoutToken       string `yaml:"payout_token"`
 	PoolzPollInterval int    `yaml:"poolz_poll_interval_s"`
 	// RequireSettlementTrailers pins signed finality (SPEC-022 R-12.8):
 	// when true, a coordinator 200 (non-streaming or streaming) that carries
@@ -486,7 +557,8 @@ type StorageConfig struct {
 	Driver string `yaml:"driver"`
 	DBPath string `yaml:"db_path"`
 	// DemandRetentionHours bounds how long raw demand_events rows are kept
-	// (default 72h / 3 days; allowed range 1..336 hours).
+	// (default 24h since SPEC-006 v0.9.188, was 72h; allowed range 1..336
+	// hours). It bounds raw demand_events growth on the gateway volume.
 	DemandRetentionHours int `yaml:"demand_retention_hours"`
 	// Retention runs the background pruner of usage_events and
 	// concurrency_reservations (decision log Entry 77A, SPEC-006 §14.3).
@@ -725,6 +797,13 @@ type LimitsConfig struct {
 	MaxFeedbackBodyBytes         int64 `yaml:"max_feedback_body_bytes"`
 	FeedbackRequestsPerIPPerHour int   `yaml:"feedback_requests_per_ip_per_hour"`
 	RequestBodyBytes             int64 `yaml:"request_body_bytes"`
+	// InflightRequestBodyBytes bounds the chat request-body bytes all
+	// in-flight requests hold together (bodies stay in memory until the
+	// request ends); image uploads get a separate third of it. Bytes are
+	// charged as they arrive; above half of it, one account holds at most a
+	// quarter. A request whose bytes do not fit is refused with a retryable
+	// 503 gateway_busy. Read at start. Default 192 MiB (SPEC-006 v0.9.188).
+	InflightRequestBodyBytes int64 `yaml:"inflight_request_body_bytes"`
 	// ModelMaxOutputTokens overrides max_tokens_per_request for one model
 	// (SPEC-006 §5.4). Keys match model ids the way coordinator routing
 	// does (ModelKeysEquivalent), so one entry covers a model's aliases.
@@ -878,10 +957,10 @@ type SettlementConfig struct {
 	// JournalRetentionHours bounds how long a fully-sealed, quarantine-free
 	// segment is kept before pruning. Segments holding an unsealed or
 	// quarantined effect are never pruned, whatever their age. The default
-	// (6 h) keeps the retained journal far under JournalMaxTotalBytes at
-	// 300k routed requests/day and keeps each recovery scan (which reads the
-	// whole journal, holding roughly 2.5x its size in memory) small; see
-	// SPEC-006 v0.9.149 and TestJournalDefaultsHoldPlanningLoadWithinRetention.
+	// (1 h) keeps the retained journal under half of JournalMaxTotalBytes at
+	// 300k routed requests/hour (common case) and keeps the in-memory journal
+	// index, which holds every effect key in the retained journal, small;
+	// see SPEC-006 v0.9.186 and TestJournalDefaultsHoldPlanningLoadWithinRetention.
 	JournalRetentionHours int `yaml:"journal_retention_hours"`
 	// JournalRecoveryIntervalSeconds paces the recovery loop. It is
 	// deliberately its OWN knob rather than a reuse of
@@ -922,9 +1001,22 @@ type ExplorerConfig struct {
 // PrivacyClassConfig is the SPEC-049 gateway feature. Default-off.
 // Enabled requires RelayBlindRequests.Enabled; validation rejects the
 // combination where privacy is on and relay-blind is off.
+//
+// CodeBoundDisclosureStrings selects the SPEC-049-R020 code_bound_attested
+// string set the gateway emits: PrivacyDisclosureStringsV050 (the default,
+// also when empty) or PrivacyDisclosureStringsV0110, which describes
+// split-engine mode. Select 0.11.0 only after buyer clients that accept both
+// sets are released: a client that knows only 0.5.0 rejects the response.
 type PrivacyClassConfig struct {
-	Enabled bool `yaml:"enabled"`
+	Enabled                    bool   `yaml:"enabled"`
+	CodeBoundDisclosureStrings string `yaml:"code_bound_disclosure_strings"`
 }
+
+// SPEC-049-R020 code_bound_attested string sets.
+const (
+	PrivacyDisclosureStringsV050  = "0.5.0"
+	PrivacyDisclosureStringsV0110 = "0.11.0"
+)
 
 type FeaturesConfig struct {
 	ResponsesAPIEnabled      bool                     `yaml:"responses_api_enabled"`
@@ -1068,7 +1160,7 @@ func Default() Config {
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
-		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 72, BackgroundWALCheckpoint: true, Retention: StorageRetentionConfig{
+		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 24, BackgroundWALCheckpoint: true, Retention: StorageRetentionConfig{
 			ConcurrencyReservations: "off",
 			UsageEvents:             "off",
 			IntervalMinutes:         60,
@@ -1180,6 +1272,7 @@ func Default() Config {
 			MaxFeedbackBodyBytes:         16 * 1024,
 			FeedbackRequestsPerIPPerHour: 10,
 			RequestBodyBytes:             32 << 20,
+			InflightRequestBodyBytes:     192 << 20,
 		},
 		Capacity: CapacityConfig{
 			MonthlyBudgetUSD: 500, ReadyProviderDegradedThreshold: 1, ProjectedCostTier1Percent: 80, TierCooldownSeconds: 3600,
@@ -1224,7 +1317,7 @@ func Default() Config {
 			JournalFsync:                   true,
 			JournalSegmentMaxBytes:         16 << 20,
 			JournalMaxTotalBytes:           512 << 20,
-			JournalRetentionHours:          6,
+			JournalRetentionHours:          1,
 			JournalRecoveryIntervalSeconds: 30,
 			JournalRecoveryBatchLimit:      100,
 			JournalRecoveryGraceSeconds:    60,
@@ -1398,6 +1491,11 @@ func (c *Config) resolveEnv() error {
 		}
 		*f.dst = v
 	}
+	if v, err := resolveOptionalEnvValue("coordinator.payout_token", c.Coordinator.PayoutToken); err != nil {
+		return err
+	} else {
+		c.Coordinator.PayoutToken = v
+	}
 	if c.Auth.GoogleOAuthEnabled {
 		for _, f := range []struct {
 			field string
@@ -1501,6 +1599,22 @@ func (c *Config) resolveEnv() error {
 	return nil
 }
 
+// resolveOptionalEnvValue resolves an env: reference like resolveEnvValue,
+// except that a variable that is set to the empty string resolves to "" (not
+// configured). An unset variable is still an error, so a misspelt name fails
+// the load instead of silently disabling the setting.
+func resolveOptionalEnvValue(field, v string) (string, error) {
+	if !strings.HasPrefix(v, "env:") {
+		return v, nil
+	}
+	name := strings.TrimPrefix(v, "env:")
+	resolved, ok := os.LookupEnv(name)
+	if !ok {
+		return "", fmt.Errorf("%s references env:%s but the environment variable is unset", field, name)
+	}
+	return resolved, nil
+}
+
 func resolveEnvValue(field, v string) (string, error) {
 	if !strings.HasPrefix(v, "env:") {
 		return v, nil
@@ -1584,6 +1698,20 @@ func (c Config) Validate() error {
 	// pass distinctness while effectively reusing the operator credential.
 	if serviceToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
 		return fmt.Errorf("coordinator.service_token must differ from coordinator.operator_key (rotation discipline: equal values — including whitespace-equivalent — would let the operator credential authenticate /internal/* by value)")
+	}
+	if err := c.Coordinator.validatePayoutToken(); err != nil {
+		return err
+	}
+	if payoutToken := strings.TrimSpace(c.Coordinator.PayoutToken); payoutToken != "" {
+		for _, other := range []struct{ name, value string }{
+			{"support.agent_token", c.Support.AgentToken},
+			{"support.approver_token", c.Support.ApproverToken},
+			{"auth.key_hash_secret", c.Auth.KeyHashSecret},
+		} {
+			if payoutToken == strings.TrimSpace(other.value) {
+				return fmt.Errorf("coordinator.payout_token must differ from %s", other.name)
+			}
+		}
 	}
 	if approverToken := strings.TrimSpace(c.Support.ApproverToken); approverToken != "" &&
 		approverToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
@@ -1785,6 +1913,9 @@ func (c Config) Validate() error {
 	}
 	if c.Limits.MaxTokensPerRequest <= 0 || c.Limits.DemoMaxTokensPerRequest <= 0 || c.Limits.RequestBodyBytes <= 0 {
 		return fmt.Errorf("limits must be positive")
+	}
+	if c.Limits.InflightRequestBodyBytes < c.Limits.RequestBodyBytes || c.Limits.InflightRequestBodyBytes > 16<<30 {
+		return fmt.Errorf("limits.inflight_request_body_bytes must be between limits.request_body_bytes and 16 GiB")
 	}
 	modelOutputKeys := make(map[string]string, len(c.Limits.ModelMaxOutputTokens))
 	for key, limit := range c.Limits.ModelMaxOutputTokens {
@@ -2035,16 +2166,20 @@ func validateRouterBackendURL(rawURL, field string) error {
 
 // RouterBackendOfflineAdmitDefaults is router_backend.offline_admit's default:
 // off, $1 per account, 10% of the balance, 15-minute snapshots, 50 open
-// holds per account, 5000 in all, prompt bound 128000 tokens.
+// holds per account, 50000 in all, prompt bound 128000 tokens without tiers,
+// replay 2000 records per pass, 4 at a time, 50 per second.
 func RouterBackendOfflineAdmitDefaults() RouterBackendOfflineAdmitConfig {
 	return RouterBackendOfflineAdmitConfig{
 		Enabled:                false,
 		MaxCreditsPerAccount:   1_000_000,
 		BalancePercent:         10,
 		SnapshotMaxAgeSeconds:  900,
-		MaxOpenHoldsPerAccount: 50,
-		MaxOpenHoldsTotal:      5000,
+		MaxOpenHoldsPerAccount: 500,
+		MaxOpenHoldsTotal:      50_000,
 		MaxPromptTokensBound:   128_000,
+		RecoveryBatchLimit:     2000,
+		RecoveryConcurrency:    4,
+		RecoveryMaxPerSecond:   50,
 	}
 }
 
@@ -2069,6 +2204,17 @@ func validateRouterBackendOfflineAdmit(oa RouterBackendOfflineAdmitConfig) error
 	}
 	if oa.MaxPromptTokensBound < 1 || oa.MaxPromptTokensBound > 10_000_000 {
 		return fmt.Errorf("router_backend.offline_admit.max_prompt_tokens_bound must be in [1, 10000000]")
+	}
+	// 0 keeps the built-in default for the replay knobs (configs written
+	// before they existed).
+	if oa.RecoveryBatchLimit < 0 || oa.RecoveryBatchLimit > 100_000 {
+		return fmt.Errorf("router_backend.offline_admit.recovery_batch_limit must be in [0, 100000]")
+	}
+	if oa.RecoveryConcurrency < 0 || oa.RecoveryConcurrency > 32 {
+		return fmt.Errorf("router_backend.offline_admit.recovery_concurrency must be in [0, 32]")
+	}
+	if oa.RecoveryMaxPerSecond < 0 || oa.RecoveryMaxPerSecond > 1000 {
+		return fmt.Errorf("router_backend.offline_admit.recovery_max_per_second must be in [0, 1000]")
 	}
 	return nil
 }
@@ -2115,6 +2261,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.RateLimitCooldownSeconds < 0 {
 		return fmt.Errorf("router_backend.rate_limit_cooldown_s must be >= 0")
+	}
+	if rb.DefaultOmittedMaxOutputTokens < 0 || rb.DefaultOmittedMaxOutputTokens > ModelMaxOutputTokensCeiling {
+		return fmt.Errorf("router_backend.default_omitted_max_output_tokens must be in [0, %d] (0 = default %d)", ModelMaxOutputTokensCeiling, DefaultRoutedOmittedMaxOutputTokens)
 	}
 	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
 		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)
@@ -2272,6 +2421,14 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 		}
 		if m.ImageTokenBound < 0 {
 			return fmt.Errorf("router_backend.models[%d].image_token_bound must be >= 0", i)
+		}
+		if m.InlineRemoteImageURLs != nil && *m.InlineRemoteImageURLs {
+			if m.AllowRemoteImageURLs {
+				return fmt.Errorf("router_backend.models[%d]: allow_remote_image_urls and inline_remote_image_urls cannot both be true", i)
+			}
+			if !m.Vision {
+				return fmt.Errorf("router_backend.models[%d]: inline_remote_image_urls requires vision: true", i)
+			}
 		}
 		// When m.APIKey is empty, upstreams that omit api_key inherit rb.APIKey,
 		// so their host must match rb.BaseURL's host. When m.APIKey is set, they
@@ -2588,6 +2745,11 @@ func validatePrivacyClassConfig(c Config) error {
 	if c.Features.PrivacyClass.Enabled && !c.Features.RelayBlindRequests.Enabled {
 		return fmt.Errorf("features.privacy_class.enabled requires features.relay_blind_requests.enabled")
 	}
+	switch c.Features.PrivacyClass.CodeBoundDisclosureStrings {
+	case "", PrivacyDisclosureStringsV050, PrivacyDisclosureStringsV0110:
+	default:
+		return fmt.Errorf("features.privacy_class.code_bound_disclosure_strings must be %q or %q", PrivacyDisclosureStringsV050, PrivacyDisclosureStringsV0110)
+	}
 	return nil
 }
 
@@ -2603,6 +2765,7 @@ func rejectWalletSessionSecretReuse(c Config) error {
 	existing := []namedSecret{
 		{name: "coordinator.operator_key", value: strings.TrimSpace(c.Coordinator.OperatorKey)},
 		{name: "coordinator.service_token", value: strings.TrimSpace(c.Coordinator.ServiceToken)},
+		{name: "coordinator.payout_token", value: strings.TrimSpace(c.Coordinator.PayoutToken)},
 		{name: "admin.operator_key", value: strings.TrimSpace(c.Admin.OperatorKey)},
 		{name: "admin.replication_key", value: strings.TrimSpace(c.Admin.ReplicationKey)},
 		{name: "admin.read_key", value: strings.TrimSpace(c.Admin.ReadKey)},
@@ -2716,6 +2879,61 @@ func (c Config) Address() string {
 // the gateway is misconfigured; Validate guarantees ServiceToken is
 // non-empty, so this only returns "" if a future caller bypasses Load.
 func (c CoordinatorConfig) UpstreamCoordinatorBearer() string {
+	return c.ServiceToken
+}
+
+// MinPayoutTokenBytes is the minimum length of coordinator.payout_token.
+const MinPayoutTokenBytes = 32
+
+// validatePayoutToken checks coordinator.payout_token when it is set.
+func (c CoordinatorConfig) validatePayoutToken() error {
+	payoutToken := strings.TrimSpace(c.PayoutToken)
+	if payoutToken == "" {
+		return nil
+	}
+	if len([]byte(payoutToken)) < MinPayoutTokenBytes {
+		return fmt.Errorf("coordinator.payout_token must be at least %d bytes", MinPayoutTokenBytes)
+	}
+	if payoutTokenEntropyBitsPerByte(payoutToken) < 3.5 {
+		return fmt.Errorf("coordinator.payout_token is too repetitive: generate it with `openssl rand -hex 32`")
+	}
+	if payoutToken == strings.TrimSpace(c.ServiceToken) {
+		return fmt.Errorf("coordinator.payout_token must differ from coordinator.service_token")
+	}
+	if payoutToken == strings.TrimSpace(c.OperatorKey) {
+		return fmt.Errorf("coordinator.payout_token must differ from coordinator.operator_key")
+	}
+	return nil
+}
+
+// payoutTokenEntropyBitsPerByte is the Shannon entropy of s per byte, the
+// measure the coordinator's secret strength check uses.
+func payoutTokenEntropyBitsPerByte(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	var counts [256]int
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
+	}
+	n := float64(len(s))
+	bits := 0.0
+	for _, c := range counts {
+		if c > 0 {
+			p := float64(c) / n
+			bits -= p * math.Log2(p)
+		}
+	}
+	return bits
+}
+
+// PayoutRouteBearer returns the credential the gateway sends on the
+// coordinator seller-ledger and account payout routes: PayoutToken when set,
+// otherwise the general service token.
+func (c CoordinatorConfig) PayoutRouteBearer() string {
+	if payoutToken := strings.TrimSpace(c.PayoutToken); payoutToken != "" {
+		return payoutToken
+	}
 	return c.ServiceToken
 }
 

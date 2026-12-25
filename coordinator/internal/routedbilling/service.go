@@ -34,16 +34,27 @@ type LateAdmitStore interface {
 	LateAdmitRoutedHold(ctx context.Context, in billing.RoutedLateAdmission) (billing.RoutedHold, error)
 }
 
+// longContextTierReader is implemented by *billing.Store: the offline
+// snapshot carries the coordinator's long-context prefill tiers so the
+// gateway prices an offline bound as admit does.
+type longContextTierReader interface {
+	LongContextPrefillTiers() []config.LongContextPrefillTier
+}
+
 type videoInputRateCardReader interface {
 	VideoInputRateCard() config.VideoInputRateCard
 }
 
 type Config struct {
-	GatewayServiceToken    string
-	RewardsConfig          func() config.RewardsConfig
-	SellerTransferVerifier billing.BaseTransferVerifier
-	SellerTreasuryAddress  string
-	SellerPayoutLimits     billing.SellerPayoutLimits
+	GatewayServiceToken string
+	// SellerLedgerCredentials are the gateway credentials the seller-ledger
+	// routes accept (config.GatewayPayoutRouteTokens). Unset means
+	// GatewayServiceToken, as before.
+	SellerLedgerCredentials auth.GatewayRouteCredentials
+	RewardsConfig           func() config.RewardsConfig
+	SellerTransferVerifier  billing.BaseTransferVerifier
+	SellerTreasuryAddress   string
+	SellerPayoutLimits      billing.SellerPayoutLimits
 	// LateAdmit is routed_billing.late_admit (SPEC-005 §2.1d item 6).
 	LateAdmit config.RoutedLateAdmitConfig
 	Logger    zerolog.Logger
@@ -324,8 +335,28 @@ type admitResponse struct {
 	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
 	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
 	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// The rest of the offline snapshot (offline_admit_version 2), sent only
+	// with offline_eligible: the protocol version, the per-hold late-admit
+	// cap, the long-context prefill tiers ([] when none; absent when the
+	// coordinator cannot report them), the Unlimited headroom and prompt
+	// weight, and the free access requests left.
+	OfflineAdmitVersion         int                `json:"offline_admit_version,omitempty"`
+	LateAdmitMaxCredits         int64              `json:"late_admit_max_credits,omitempty"`
+	LongContextPrefillTiers     *[]longContextTier `json:"long_context_prefill_tiers,omitempty"`
+	UnlimitedOfflineUnits       int64              `json:"unlimited_offline_units,omitempty"`
+	UnlimitedInputWeightPPM     int64              `json:"unlimited_input_weight_ppm,omitempty"`
+	FreeAccessRemainingRequests int64              `json:"free_access_remaining_requests,omitempty"`
+	FreeAccessGlobalRemaining   int64              `json:"free_access_global_remaining,omitempty"`
 	// Offline marks a hold recorded by late admit.
 	Offline bool `json:"offline,omitempty"`
+	// OfflineClass is the late-admit class of an offline hold
+	// ("unlimited", "free_access"; absent for prepaid).
+	OfflineClass string `json:"offline_class,omitempty"`
+}
+
+type longContextTier struct {
+	MinPromptTokens     int64 `json:"min_prompt_tokens"`
+	PromptMultiplierPPM int64 `json:"prompt_multiplier_ppm"`
 }
 
 // lateAdmitRequest is the admit request plus the gateway's offline record
@@ -334,6 +365,10 @@ type lateAdmitRequest struct {
 	admitRequest
 	OfflineBoundCredits int64  `json:"offline_bound_credits"`
 	OfflineAdmittedAt   string `json:"offline_admitted_at"`
+	// OfflineClass is "" (prepaid), "unlimited" or "free_access"
+	// (offline_admit_version 2); the zero-bound classes send
+	// offline_bound_credits 0.
+	OfflineClass string `json:"offline_class,omitempty"`
 }
 
 type closeRequest struct {
@@ -373,8 +408,26 @@ type closeResponse struct {
 	SettleReason              string `json:"settle_reason"`
 }
 
+// sellerLedgerCredentials returns the credentials the seller-ledger routes
+// accept.
+func (s *Service) sellerLedgerCredentials() auth.GatewayRouteCredentials {
+	if s.cfg.SellerLedgerCredentials.IsZero() {
+		return auth.GatewayRouteCredentials{Tokens: []string{s.cfg.GatewayServiceToken}}
+	}
+	return s.cfg.SellerLedgerCredentials
+}
+
+// gatewayAuthorized checks the gateway bearer: the seller-ledger routes take
+// their own credential set, every other route the general service token.
+func (s *Service) gatewayAuthorized(r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, SellerLedgerPrefix) {
+		return s.sellerLedgerCredentials().Authorized(r.Header)
+	}
+	return s.cfg.GatewayServiceToken != "" && auth.GatewayInternalBearerMatches(r.Header, s.cfg.GatewayServiceToken) != auth.BearerKindNone
+}
+
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.GatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, s.cfg.GatewayServiceToken) == auth.BearerKindNone {
+	if !s.gatewayAuthorized(r) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 		return
 	}
@@ -421,6 +474,20 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 	// routed_billing.late_admit.enabled is the single switch for offline
 	// admission: with it off no gateway is told an account is eligible.
 	resp.OfflineEligible = resp.OfflineEligible && s.cfg.LateAdmit.Enabled
+	if resp.OfflineEligible {
+		resp.OfflineAdmitVersion = billing.RoutedOfflineAdmitVersion
+		resp.LateAdmitMaxCredits = s.cfg.LateAdmit.MaxCredits
+		if tr, ok := s.store.(longContextTierReader); ok {
+			tiers := make([]longContextTier, 0, 4)
+			for _, t := range tr.LongContextPrefillTiers() {
+				tiers = append(tiers, longContextTier{MinPromptTokens: t.MinPromptTokens, PromptMultiplierPPM: t.PromptMultiplierPPM})
+			}
+			resp.LongContextPrefillTiers = &tiers
+		}
+	} else {
+		resp.UnlimitedOfflineUnits, resp.UnlimitedInputWeightPPM = 0, 0
+		resp.FreeAccessRemainingRequests, resp.FreeAccessGlobalRemaining = 0, 0
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -600,7 +667,12 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		OfflineEligible:             hold.OfflineEligible,
 		PrepaidAvailableCredits:     hold.PrepaidAvailableCredits,
 		KeyRemainingCredits:         hold.KeyRemainingCredits,
+		UnlimitedOfflineUnits:       hold.UnlimitedOfflineUnits,
+		UnlimitedInputWeightPPM:     hold.UnlimitedInputWeightPPM,
+		FreeAccessRemainingRequests: hold.FreeAccessRemainingRequests,
+		FreeAccessGlobalRemaining:   hold.FreeAccessGlobalRemaining,
 		Offline:                     hold.Offline,
+		OfflineClass:                hold.OfflineClass,
 	}
 }
 
@@ -622,8 +694,18 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
 		return
 	}
-	if strings.TrimSpace(req.HoldID) == "" || req.OfflineBoundCredits <= 0 || strings.TrimSpace(req.OfflineAdmittedAt) == "" {
+	offlineClass := strings.TrimSpace(req.OfflineClass)
+	zeroBoundClass := offlineClass == billing.RoutedOfflineClassUnlimited || offlineClass == billing.RoutedOfflineClassFreeAccess
+	if strings.TrimSpace(req.HoldID) == "" || req.OfflineBoundCredits < 0 || strings.TrimSpace(req.OfflineAdmittedAt) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "hold_id, offline_bound_credits, and offline_admitted_at are required")
+		return
+	}
+	if offlineClass != "" && !zeroBoundClass {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "offline_class must be unlimited or free_access")
+		return
+	}
+	if req.OfflineBoundCredits == 0 && !zeroBoundClass {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "offline_bound_credits must be > 0 without a zero-bound offline_class")
 		return
 	}
 	admittedAt, err := time.Parse(time.RFC3339, strings.TrimSpace(req.OfflineAdmittedAt))
@@ -640,6 +722,7 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 		OfflineBoundCredits: req.OfflineBoundCredits,
 		OfflineAdmittedAt:   admittedAt.UTC(),
 		CapCredits:          s.cfg.LateAdmit.MaxCredits,
+		OfflineClass:        offlineClass,
 	})
 	if err != nil {
 		switch {
@@ -665,7 +748,7 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 				"hold_id": holdID,
 			})
 		case errors.Is(err, billing.ErrRoutedLateAdmitNotEligible):
-			writeError(w, http.StatusConflict, "invalid_request_error", "late_admit_not_eligible", "Routed request is covered by the account's Unlimited Plan; seal it without a charge")
+			writeError(w, http.StatusConflict, "invalid_request_error", "late_admit_not_eligible", "Routed request is not late-admitted under its class (covered by the Unlimited Plan, or the plan or free access no longer covers it); seal it without a charge")
 		case errors.Is(err, billing.ErrRoutedHoldConflict):
 			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
 		case errors.Is(err, billing.ErrRoutedInvalid):

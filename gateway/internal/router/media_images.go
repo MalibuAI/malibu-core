@@ -401,12 +401,22 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { s.imageJobs.release(validation.AccountID) }) }
 	defer release()
+	// Uploads are held for the job: charge them to the process-wide image
+	// body budget (body_budget.go) until the handler returns.
+	// Images take API-key bearers only (requireBearer), never demo tokens.
+	bodyHold := s.imageBodyBudget.newHold(bodyBudgetKey(validation.AccountID, false))
+	defer bodyHold.release()
+	r.Body = bodyHold.reader(r.Body)
 	var job imageJob
 	var reqErr *imageRequestError
 	if edit {
 		job, reqErr = s.parseImageEdit(w, r, validation.AccountID)
 	} else {
 		job, reqErr = s.parseImageGeneration(w, r, validation.AccountID)
+	}
+	if reqErr != nil && bodyHold.refused {
+		writeGatewayBusy(w)
+		return
 	}
 	if reqErr != nil {
 		// Keep the read deadline and drop the connection, so an unread
@@ -419,6 +429,10 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	// then clear the deadline so it can never cancel the request context
 	// while the job runs (as oversize_body.go does).
 	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		if bodyHold.refused {
+			writeGatewayBusy(w)
+			return
+		}
 		w.Header().Set("Connection", "close")
 		badImageRequest("request body could not be read").write(w)
 		return

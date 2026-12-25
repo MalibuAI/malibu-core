@@ -1486,7 +1486,7 @@ func TestNewPrunesExpiredDemandTelemetry(t *testing.T) {
 	}
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "keep", BuyerHash: "buyer_keep", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-2 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-12 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent keep: %v", err)
 	}
@@ -7869,6 +7869,8 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
+	// SPEC-006 v0.9.188 request-body budget (body_budget.go).
+	"gateway_busy",
 	// SPEC-006-R040 device authorization.
 	"device_auth_failed", "device_auth_busy",
 	"invalid_client_name", "device_code_not_found", "invalid_decision",
@@ -7922,7 +7924,7 @@ var gatewayEmittedErrorCodes = []string{
 	"api_key_revoke_failed", "api_key_revoked", "api_key_rotation_failed",
 	"notification_settings_unavailable", "invalid_notification_settings",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
-	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen", "topup_limit_reached", "idempotency_key_reused", "card_payments_disabled",
+	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "card_payments_paused", "stripe_account_frozen", "topup_limit_reached", "idempotency_key_reused", "card_payments_disabled",
 	"plans_unavailable", "unlimited_sign_in_required",
 	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_default_trust_tier", "invalid_budget_interval", "invalid_spend_alert",
 	"key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable", "model_not_allowed_for_key",

@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import importlib.util
 import pathlib
 import unittest
@@ -113,6 +115,101 @@ class CheckEnvFileTest(unittest.TestCase):
             _, errs2 = mod.check("a: ${FOO:?required}\n", f"FOO=1\nexport\t{bad}=" + "07" * 32 + f"\n{bad}=\n")
             self.assertTrue(any(bad in e and "forbidden" in e for e in errs2), errs2)
 
+    def test_attested_prod_env(self):
+        policy = b'{"version": 1, "models": ["Org/M-Up"]}'
+        compose = ("    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:" + "5" * 64 + "\n"
+                   f'      TEE_ROUTER_UPSTREAM_POLICY_SHA256: "{hashlib.sha256(policy).hexdigest()}"\n'
+                   "      A: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}\n"
+                   "      B: ${ROUTER_BACKEND_MODELS_YAML_B64:?required}\n"
+                   f"      {mod.SEALED_ROUTE_GUARD}\n")
+        enc = lambda b: base64.b64encode(b).decode()  # noqa: E731
+        route = (b"  models:\n    - id: m\n      upstream_id: org/m-up\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+                 b"    - id: plain\n      upstream_id: other/x\n")
+        good = {"TEE_ROUTER_UPSTREAM_POLICY_B64": enc(policy), "ROUTER_BACKEND_MODELS_YAML_B64": enc(route),
+                "DSTACK_DOCKER_REGISTRY": "ghcr.io", "DSTACK_DOCKER_USERNAME": "u", "DSTACK_DOCKER_PASSWORD": "pw-value"}
+
+        def errs_for(drop=(), **over):
+            env = {k: v for k, v in {**good, **over}.items() if k not in drop}
+            return mod.check(compose, "".join(f"{k}={v}\n" for k, v in env.items()))[1]
+
+        self.assertEqual(errs_for(), [])
+        # A sealed route whose backend model is outside the policy is dead.
+        stray = route + b"    - id: q\n      upstream_id: other/q\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+        errs = errs_for(ROUTER_BACKEND_MODELS_YAML_B64=enc(stray))
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("sealed route 'q'", errs[0])
+        self.assertNotIn("other/q", errs[0])
+        flow = b"  models:\n    - {id: q, upstream_id: other/q, ehbp_upstream_url: http://127.0.0.1:18443}\n"
+        errs = errs_for(ROUTER_BACKEND_MODELS_YAML_B64=enc(flow))
+        self.assertTrue(any("every ehbp_upstream_url must be" in e for e in errs), errs)
+        no_up = b"  models:\n    - id: Org/M-Up\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
+        self.assertEqual(errs_for(ROUTER_BACKEND_MODELS_YAML_B64=enc(no_up)), [])
+        cases = [
+            ("DSTACK_DOCKER_REGISTRY", dict(drop=("DSTACK_DOCKER_REGISTRY",))),
+            ("DSTACK_DOCKER_REGISTRY", dict(DSTACK_DOCKER_REGISTRY="https://ghcr.io")),
+            ("DSTACK_DOCKER_USERNAME", dict(drop=("DSTACK_DOCKER_USERNAME",))),
+            ("DSTACK_DOCKER_PASSWORD", dict(DSTACK_DOCKER_PASSWORD="")),
+            ("TEE_ROUTER_UPSTREAM_URL", dict(TEE_ROUTER_UPSTREAM_URL="")),
+            ("TEE_ROUTER_UPSTREAM_POLICY_B64", dict(TEE_ROUTER_UPSTREAM_POLICY_B64=enc(b"{}"))),
+            ("TEE_ROUTER_UPSTREAM_POLICY_B64", dict(TEE_ROUTER_UPSTREAM_POLICY_B64="not base64")),
+        ]
+        for bad in (b"https://other.test", b"http://127.0.0.1:18443/x", b'"http://127.0.0.1:18443"'):
+            cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                          dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(route.replace(b"http://127.0.0.1:18443", bad)))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b'  models: [{"ehbp\\x5fupstream_url": x}]\n'))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"  snapshot_path: /x\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(route + b"  x: []\rexplorer: {}\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"models:\n  - id: a\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(route + b"    - id: \"@@X@@\"\n"))))
+        cases.append(("ROUTER_BACKEND_MODELS_YAML_B64",
+                      dict(ROUTER_BACKEND_MODELS_YAML_B64=enc(b"  models:\n    - &a {id: m}\n"))))
+        for name, kw in cases:
+            with self.subTest(name=name, kw=sorted(kw)):
+                errs = errs_for(**kw)
+                self.assertEqual(len(errs), 1, errs)
+                self.assertTrue(errs[0].startswith(name), errs)
+                self.assertNotIn("pw-value", errs[0])
+        self.assertIn(mod.SEALED_ROUTE_GUARD, (ROOT / "deploy/tee/docker-compose.prod.yaml").read_text())
+        # The plain (rollback) form asks only for the fragment rules.
+        plain = "      B: ${ROUTER_BACKEND_MODELS_YAML_B64:?required}\n" + mod.SEALED_ROUTE_GUARD + "\n"
+        moved = enc(route.replace(b"127.0.0.1", b"other.test"))
+        self.assertEqual(len(mod.check(plain, f"ROUTER_BACKEND_MODELS_YAML_B64={moved}\n")[1]), 1)
+        self.assertEqual(mod.check("      A: ${FOO:?required}\n", "FOO=1\nTEE_ROUTER_UPSTREAM_URL=https://h.test\n")[1], [])
+
+
+
+    def test_optional_payout_token(self):
+        compose = ("COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}\n"
+                   "COORDINATOR_PAYOUT_TOKEN: ${COORDINATOR_PAYOUT_TOKEN:-}\n")
+        svc = "s" * 32
+        good = "0123456789abcdef" * 4
+
+        def errs_for(extra):
+            return mod.check(compose, f"COORDINATOR_SERVICE_TOKEN={svc}\n{extra}")[1]
+
+        self.assertEqual(errs_for("COORDINATOR_PAYOUT_TOKEN=\n"), [])
+        self.assertEqual(errs_for(f"COORDINATOR_PAYOUT_TOKEN={good}\n"), [])
+        self.assertEqual(errs_for(f"COORDINATOR_PAYOUT_TOKEN={'p' * 32}\n"),
+                         ["COORDINATOR_PAYOUT_TOKEN: too repetitive (generate it with openssl rand -hex 32)"])
+        # Differs from every other value in the file, not only gateway credentials.
+        self.assertEqual(errs_for(f"MALIBU_ROUTER_API_KEY={good}\nCOORDINATOR_PAYOUT_TOKEN={good}\n"),
+                         ["COORDINATOR_PAYOUT_TOKEN: must differ from MALIBU_ROUTER_API_KEY"])
+        self.assertEqual(errs_for(""), ["COORDINATOR_PAYOUT_TOKEN: missing (keep the name in the env file; an empty value is allowed)"])
+        self.assertEqual(errs_for("COORDINATOR_PAYOUT_TOKEN=short\n"), ["COORDINATOR_PAYOUT_TOKEN: shorter than 32 bytes"])
+        errs = errs_for(f"COORDINATOR_PAYOUT_TOKEN={svc}\n")
+        self.assertEqual(errs, ["COORDINATOR_PAYOUT_TOKEN: too repetitive (generate it with openssl rand -hex 32)",
+                                "COORDINATOR_PAYOUT_TOKEN: must differ from COORDINATOR_SERVICE_TOKEN"])
+        self.assertFalse(any(svc in e for e in errs))
+        # Not checked when the compose file has no such reference.
+        self.assertEqual(mod.check("A: ${A:?required}\n", "A=1\n")[1], [])
+        for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml",
+                     "deploy/tee/docker-compose.staging.yaml"):
+            self.assertIn("${COORDINATOR_PAYOUT_TOKEN:-}", (ROOT / path).read_text(), path)
 
 if __name__ == "__main__":
     unittest.main()

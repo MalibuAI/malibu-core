@@ -52,11 +52,14 @@ var routedOnlyRows = map[string]bool{
 	"moonshotai/kimi-k3.1-pro-highspeed":           true,
 	"moonshotai/kimi-k3.1-pro-uncensored":          true,
 	"qwen-4-35b-a3b-uncensored":                    true,
+	"tencent/hy4.1-flash":                          true,
 	"x-ai/grok-4.7":                                true,
 	"xiaomi/mimo-v2.6-pro":                         true,
 	"z-ai/glm-5.2":                                 true,
 	"z-ai/glm-5.3":                                 true,
+	"z-ai/glm-5.4":                                 true,
 	"zai-org/glm-5.3-uncensored":                   true,
+	"zai-org/glm-5.4-uncensored":                   true,
 }
 
 func TestDistRoutedRateCardIsPriceNeutralHandoff(t *testing.T) {

@@ -93,6 +93,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"support_webhook.go:deliver":                                      true, // POST configured support webhook
 		"router_backend.go:runFlopProofWorker":                            true, // POST coordinator /internal/flop/routed-execution
 		"router_discovery.go:fetchDiscoveredModelsFromSource":             true, // GET configured outbound router /v1/models
+		"routed_image_fetch.go:fetchAndInline":                            true, // GET buyer-supplied public HTTPS image URL under DNS-pinned SSRF checks
 		"router_seller.go:newSellerChatRequest":                           true, // POST allowlisted seller base URL /chat/completions
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky
 		"account_deletion.go:purgeStickyRouting":                          true, // DELETE operator /internal/sticky

@@ -23,6 +23,7 @@ type fakeCard struct {
 	seatStatus string
 	portalURL  string
 	calls      int
+	resumes    int
 }
 
 func (f *fakeCard) CreateUnlimitedCheckout(_ context.Context, req prepaid.UnlimitedCheckoutRequest) (prepaid.UnlimitedCheckoutResult, error) {
@@ -34,6 +35,11 @@ func (f *fakeCard) CreateUnlimitedCheckout(_ context.Context, req prepaid.Unlimi
 	return prepaid.UnlimitedCheckoutResult{SessionID: "cs_1", URL: "https://checkout.stripe.com/c/pay/cs_1"}, nil
 }
 func (f *fakeCard) CancelUnlimited(context.Context, string) error { f.calls++; return f.err }
+func (f *fakeCard) ResumeUnlimited(context.Context, string) error {
+	f.calls++
+	f.resumes++
+	return f.err
+}
 func (f *fakeCard) ChangeUnlimitedSeats(context.Context, string, int) (string, error) {
 	f.calls++
 	return f.seatStatus, f.err
@@ -131,6 +137,7 @@ func TestUnlimitedCardRoutes(t *testing.T) {
 		billing.ErrUnlimitedSalesClosed:                {503, "plan_sales_closed"},
 		billing.ErrStripeAccountFrozen:                 {403, "stripe_account_frozen"},
 		billing.ErrStripeCardsDisabled:                 {403, "card_payments_disabled"},
+		&billing.CardPaymentsPausedError{}:             {403, "card_payments_paused"},
 		prepaid.ErrUnlimitedCardUnavailable:            {503, "plan_checkout_unavailable"},
 		fmt.Errorf("%w: x", prepaid.ErrStripeUpstream): {502, "stripe_upstream_error"},
 	} {
@@ -152,6 +159,19 @@ func TestUnlimitedCardRoutes(t *testing.T) {
 	if rec := do(http.MethodPost, "unlimited/cancel", `{}`); rec.Code != 200 {
 		t.Fatalf("cancel %d %s", rec.Code, rec.Body)
 	}
+	if card.resumes != 0 {
+		t.Fatal("cancel must not resume")
+	}
+	if rec := do(http.MethodPost, "unlimited/resume", `{}`); rec.Code != 200 || card.resumes != 1 {
+		t.Fatalf("resume %d %s", rec.Code, rec.Body)
+	}
+	for err, want := range map[error]string{prepaid.ErrUnlimitedNotResumable: "plan_not_resumable", prepaid.ErrUnlimitedNoSubscription: "plan_not_found", billing.ErrStripeCardsDisabled: "card_payments_disabled"} {
+		card.err = err
+		if rec := do(http.MethodPost, "unlimited/resume", ``); code(rec) != want {
+			t.Fatalf("resume %v: %d %s", err, rec.Code, rec.Body)
+		}
+	}
+	card.err = nil
 	if rec := do(http.MethodPost, "unlimited/seats", `{"seats":0}`); rec.Code != 400 || code(rec) != "invalid_seats" {
 		t.Fatalf("seats 0 %d", rec.Code)
 	}

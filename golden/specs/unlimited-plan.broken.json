@@ -4,5 +4,28 @@
   "expected_violation": "SellerEarningOnlyFromPaidUsage",
   "override_actions": [
     {"name": "CloseRoutedUnlimitedHoldSellerServed", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'", "seller_earned_units": "1"}}
+  ],
+  "additional_defects": [
+    {
+      "bug_description": "Planted defect: late admit records an offline Unlimited hold without checking that the plan covered the request, so an account with no plan gets a free zero-bound hold.",
+      "expected_violation": "UnlimitedOfflineHoldHoldsNothing",
+      "override_actions": [
+        {"name": "LateAdmitRoutedUnlimitedOfflineHold", "guard": "routed_hold in ['none', 'charged']", "updates": {"routed_hold": "'unlimited_offline'"}}
+      ]
+    },
+    {
+      "bug_description": "Planted defect: late admit counts a free request served offline without checking the daily limit, so offline requests push the day's free access count past it.",
+      "expected_violation": "FreeAccessWithinDailyLimit",
+      "override_actions": [
+        {"name": "LateAdmitRoutedFreeAccessOfflineHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane', 'fair_use_exhausted'] and free_used < 2", "updates": {"routed_hold": "'free_offline'", "free_used": "free_used + 1"}}
+      ]
+    },
+    {
+      "bug_description": "Planted defect: the close of an offline Unlimited hold charges paid credit, so a subscriber pays for a covered request served during an outage.",
+      "expected_violation": "BalanceConservation",
+      "override_actions": [
+        {"name": "CloseRoutedUnlimitedOfflineHold", "guard": "routed_hold == 'unlimited_offline'", "updates": {"routed_hold": "'charged'", "spent_units": "spent_units + 1"}}
+      ]
+    }
   ]
 }

@@ -493,6 +493,33 @@ func TestStampVerificationBindsClaims(t *testing.T) {
 	requireErrContaining(t, loadAndValidate(t, root), "claims changed since verification")
 }
 
+func TestStampVerificationRefusesTEEModels(t *testing.T) {
+	root := fixtureRoot(t)
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	var tee Model
+	for i := range reg.Models {
+		if reg.Models[i].ID == "acme/widget-1" {
+			reg.Models[i].TrustTier = trustTierTEE
+			tee = reg.Models[i]
+		}
+	}
+	report := probeReport{SchemaVersion: probeReportSchema, FinishedAt: "2026-12-10T00:00:00Z", Models: []modelReport{
+		{ID: tee.ID, Result: resultPass, ClaimsSHA256: ClaimsSHA256(tee)},
+	}}
+	raw, _ := json.Marshal(report)
+	stamped, refused, err := StampVerification(root, reg, raw, "https://github.com/MalibuAI/malibu-core/actions/runs/42")
+	if err != nil || len(stamped) != 0 || len(refused) != 1 || refused[0] != tee.ID {
+		t.Fatalf("a gate-only TEE pass must not be stamped: stamped=%v refused=%v err=%v", stamped, refused, err)
+	}
+	b, _ := os.ReadFile(filepath.Join(root, "catalog/models/acme/widget-1.toml"))
+	if strings.Contains(string(b), "[verification]") {
+		t.Fatal("TEE model file must not gain a [verification] block")
+	}
+}
+
 // #117: a public ID is permanent. Once locked it keeps its catalog key after
 // its model drops it, and it cannot be reassigned to another model.
 func TestPublicIDLockIsAppendOnly(t *testing.T) {

@@ -17,7 +17,7 @@
       "trust_tier": "apple_silicon",
       "uncensored": true,
       "context_window": 200000,
-      "max_output_tokens": 65536,
+      "max_output_tokens": 131072,
       "capabilities": {
         "vision": false,
         "tools": true,
@@ -413,8 +413,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "verified_at": "2026-12-25T06:30:13Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51739338965"
       }
     },
     {
@@ -462,7 +462,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1000000,
+      "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -481,7 +481,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-24T23:19:07Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
       }
     },
     {
@@ -496,7 +498,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": true,
-      "context_window": 1000000,
+      "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -519,7 +521,9 @@
         "precision_source": "unknown"
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-24T23:19:07Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
       }
     },
     {
@@ -850,7 +854,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
@@ -868,8 +872,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "verified_at": "2026-12-24T23:19:07Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
       }
     },
     {
@@ -1524,9 +1528,9 @@
         "qwen3.8-27b"
       ],
       "status": "active",
-      "trust_tier": "tee",
+      "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1024000,
+      "context_window": 262144,
       "max_output_tokens": 235929,
       "capabilities": {
         "vision": true,
@@ -1547,8 +1551,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-23T10:49:49Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51305931751"
+        "verified_at": "2026-12-25T00:02:21Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51690627664"
       }
     },
     {
@@ -1645,6 +1649,35 @@
         "status": "verified",
         "verified_at": "2026-12-10T02:22:45Z",
         "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+      }
+    },
+    {
+      "id": "tencent/hy4.1-flash",
+      "public_id": "hy4.1-flash",
+      "display_name": "Hy4.1 Flash",
+      "owned_by": "tencent",
+      "created": 1798084902,
+      "aliases": [],
+      "status": "active",
+      "trust_tier": "routed",
+      "uncensored": false,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "capabilities": {
+        "vision": true,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "none",
+          "high"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -1820,7 +1853,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": false,
@@ -1838,8 +1871,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "verified_at": "2026-12-25T01:12:53Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51699767896"
       }
     },
     {
@@ -1856,8 +1889,8 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1048576,
-      "max_output_tokens": 65536,
+      "context_window": 1000000,
+      "max_output_tokens": 131072,
       "capabilities": {
         "vision": true,
         "tools": true,
@@ -1874,8 +1907,40 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "verified_at": "2026-12-25T06:54:16Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51742981907"
+      }
+    },
+    {
+      "id": "z-ai/glm-5.4",
+      "public_id": "glm-5.4",
+      "display_name": "GLM 5.4",
+      "owned_by": "z-ai",
+      "created": 1797984000,
+      "aliases": [
+        "glm-5.4"
+      ],
+      "status": "active",
+      "trust_tier": "routed",
+      "uncensored": false,
+      "context_window": 1000000,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "vision": false,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -1912,6 +1977,40 @@
         "status": "verified",
         "verified_at": "2026-12-10T02:22:45Z",
         "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+      }
+    },
+    {
+      "id": "zai-org/glm-5.4-uncensored",
+      "public_id": "glm-5.4-uncensored",
+      "display_name": "GLM 5.4 Uncensored",
+      "owned_by": "zai-org",
+      "created": 1797984000,
+      "aliases": [],
+      "status": "active",
+      "trust_tier": "routed",
+      "uncensored": true,
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "vision": false,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "serving": {
+        "quantization": "unknown",
+        "precision_source": "unknown"
+      },
+      "verification": {
+        "status": "unverified"
       }
     }
   ]

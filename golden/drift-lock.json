@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "77cedd602cfdcc0ac8a14d960c43755a81becf20570e31f2e7f6c9369a345014",
+      "spec_sha256": "95fc7020f467f72461a428aa9bacbe6dc133fec83e1dddc74bd94bf1faf5470e",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -28,12 +28,14 @@
         "gateway/internal/router/request_body.go",
         "gateway/internal/router/account_deletion.go",
         "gateway/internal/storage/account_deletion.go",
-        "gateway/internal/storage/sqlite/account_deletion.go"
+        "gateway/internal/storage/sqlite/account_deletion.go",
+        "gateway/internal/router/gated_keys.go",
+        "gateway/internal/gatedkey/gatedkey.go"
       ]
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "425e1bbbdc9b58c8b975713217e3770233084aa6e53354fa7aeed917d97d46cc",
+      "spec_sha256": "d4ba9f23e39665946b7b11aa092e2975b3eba97d89ea448b7fb2f684874be14b",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [
@@ -53,9 +55,9 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "e8e246ac5a79690934499130c84d7cc12145a782b75ba0e8a48457e975d8edc1",
+      "spec_sha256": "24cd09456c1d47489568058b5ed3c3f6da7a785cf565bc972c3cb00a6bc8b7db",
       "broken_config": "golden/specs/inference-loop.broken.json",
-      "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
+      "broken_sha256": "dc08a155b4578d40736a06961ddd77c7ad2f4bfe95908efd23f436bc5db39f9d",
       "modeled_files": [
         "gateway/internal/config/model_catalog.go",
         "gateway/internal/router/server.go",
@@ -80,6 +82,7 @@
         "gateway/internal/router/router_fallback_sort.go",
         "gateway/internal/router/stake_allowance.go",
         "gateway/internal/router/router_discovery.go",
+        "gateway/internal/router/router_discovery_bounds.go",
         "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",
         "gateway/internal/router/anthropic_messages.go",
@@ -117,12 +120,15 @@
         "gateway/internal/router/unlimited_plan.go",
         "gateway/internal/router/malibu_tee_header.go",
         "gateway/internal/router/tee_leg.go",
-        "gateway/internal/router/request_body.go"
+        "gateway/internal/router/request_body.go",
+        "gateway/internal/router/gated_keys.go",
+        "gateway/internal/gatedkey/gatedkey.go",
+        "gateway/cmd/tee-router/gated.go"
       ]
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "451353dc55b8dbc1afbe6d8f7638bbe827311a9921526ed54f5c35d7edefbec4",
+      "spec_sha256": "02b6d65895a8458b442cb2f658b19b0acd2fd6170ffb8769a6c731bbdc7f7106",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -143,6 +149,8 @@
         "coordinator/internal/plansapi/card_review.go",
         "coordinator/internal/billing/account_freeze.go",
         "coordinator/internal/billing/account_card_block.go",
+        "coordinator/internal/billing/card_payment_pause.go",
+        "coordinator/internal/prepaid/stripe_card_pause.go",
         "coordinator/internal/plansapi/account_freeze.go",
         "coordinator/internal/billing/account_closure.go",
         "coordinator/internal/prepaid/account_closure.go",
@@ -150,8 +158,10 @@
         "coordinator/internal/billing/promo_stripe_payg.go",
         "coordinator/internal/billing/promo_credits.go",
         "coordinator/internal/billing/prepaid_ledger_totals.go",
+        "coordinator/internal/billing/allowance_day_totals.go",
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/routed_late_admit_classes.go",
         "coordinator/internal/billing/media_billing.go",
         "coordinator/internal/billing/hold_funding.go",
         "coordinator/internal/buyer/allowance_hook.go",
@@ -258,7 +268,7 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "4d2dcd7c9012d1f6d8956a12212131ebc7f6c2604457e0a5cae20fff838950ea",
+      "spec_sha256": "4294536e25b718b43b1f810327c85211d90c9a5f911f5998fa247a148ab60a63",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [
@@ -269,12 +279,14 @@
         "gateway/internal/outbound/transport.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
-        "gateway/cmd/tee-router/keyfile_ramonly.go"
+        "gateway/cmd/tee-router/keyfile_ramonly.go",
+        "gateway/cmd/tee-router/gated.go",
+        "gateway/internal/gatedkey/gatedkey.go"
       ]
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "866dcf2554d0c86e56bb4d1efcddba0c7e85c6e25328122efa4e05f4522e3289",
+      "spec_sha256": "9853a42a817099eb20aac8383cbf4da52983454100364847999feb57b1301e0e",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -299,25 +311,32 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "107cc02a9955e0b60798915964fe1feb3d2c5a4aacfa925bbaf09db63a5edaab",
+      "spec_sha256": "b23afdd60b75f2b6e5b563e6c8846cee45914fd23fda9ea911e46607acff70d8",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
-      "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
+      "broken_sha256": "1257f3ec863b1f4a6c5602cde463b9c7aa344311cf81ec86b62e2b7d03591760",
       "modeled_files": [
         "coordinator/internal/billing/plans.go",
         "coordinator/internal/billing/prepaid.go",
         "coordinator/internal/billing/prepaid_stripe.go",
+        "coordinator/internal/billing/card_payment_pause.go",
+        "coordinator/internal/billing/free_access.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/routed_late_admit_classes.go",
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/store.go",
         "coordinator/internal/billing/unlimited_card.go",
         "coordinator/internal/billing/unlimited_plan.go",
         "coordinator/internal/billing/unlimited_subscription.go",
+        "coordinator/internal/billing/unlimited_trial_cards.go",
         "coordinator/internal/config/unlimited_plan.go",
         "coordinator/internal/explorer/sales.go",
         "coordinator/internal/plansapi/admin.go",
         "coordinator/internal/plansapi/handler.go",
         "coordinator/internal/plansapi/unlimited_card.go",
+        "coordinator/internal/prepaid/stripe_card_pause.go",
+        "coordinator/internal/prepaid/stripe_trial_cards.go",
         "coordinator/internal/prepaid/stripe_unlimited.go",
+        "coordinator/internal/prepaid/stripe_unlimited_client.go",
         "coordinator/internal/routedbilling/service.go"
       ]
     }

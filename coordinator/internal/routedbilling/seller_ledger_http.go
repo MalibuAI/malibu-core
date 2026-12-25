@@ -237,6 +237,18 @@ func WithSellerAccounts(svc *Service, operatorKey string) http.Handler {
 	return sellerAccountsHandler{svc: svc, operatorKey: strings.TrimSpace(operatorKey)}
 }
 
+// operatorKeyIsGatewayToken reports whether the operator key equals one of
+// the gateway credentials or the general service token; the operator-only
+// routes then refuse every caller.
+func (h sellerAccountsHandler) operatorKeyIsGatewayToken(creds auth.GatewayRouteCredentials) bool {
+	for _, token := range append([]string{h.svc.cfg.GatewayServiceToken, creds.RolloutToken}, creds.Tokens...) {
+		if t := strings.TrimSpace(token); t != "" && t == h.operatorKey {
+			return true
+		}
+	}
+	return false
+}
+
 // sellerLedgerRouteAuth classes every sub-path of SellerLedgerPrefix; an
 // unlisted one is 404, so a new route is unreachable until classed here.
 var sellerLedgerRouteAuth = map[string]string{
@@ -279,9 +291,9 @@ func (h sellerAccountsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		h.svc.ServeHTTP(w, r)
 		return
 	}
-	svcTok := strings.TrimSpace(h.svc.cfg.GatewayServiceToken)
-	isGw := svcTok != "" && auth.GatewayInternalBearerMatches(r.Header, svcTok) != auth.BearerKindNone
-	isOp := h.operatorKey != "" && h.operatorKey != svcTok && auth.OperatorOnlyBearerMatches(r.Header, h.operatorKey)
+	creds := h.svc.sellerLedgerCredentials()
+	isGw := creds.Authorized(r.Header)
+	isOp := h.operatorKey != "" && !h.operatorKeyIsGatewayToken(creds) && auth.OperatorOnlyBearerMatches(r.Header, h.operatorKey)
 	ok := isGw
 	switch {
 	case !known:

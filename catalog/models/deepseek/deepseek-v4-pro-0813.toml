@@ -20,7 +20,11 @@ reasoning_effort_map = {}
 reasoning_field = "reasoning_content"
 response_format = true
 
+[probe]
+max_prompt_tokens = 110
+reason = "Upstream chat-template framing measured at ~90 prompt tokens for the 10-token probe on live runs."
+
 [verification]
-verified_at = "2026-12-10T02:22:45Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
-claims_sha256 = "2a97925c2c300ff531cefdc2e065ad234cba5e266dce01d01f2a8ac5b3f2218b"
+verified_at = "2026-12-25T06:30:13Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51739338965"
+claims_sha256 = "156f4d193ab0d14d61edd97efa40de9b236f0f243d44a465f8b73f942fae32f2"

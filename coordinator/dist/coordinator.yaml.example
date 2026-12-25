@@ -17,6 +17,13 @@ listen:
   buyer_port: 8443
   provider_port: 8444
   bind_address: "127.0.0.1"
+  # Optional loopback listener for the gateway /internal/* routes (0 = off).
+  # Only the gateway link may proxy to it, never the public nginx site.
+  internal_port: 8445
+  internal_bind_address: "127.0.0.1"
+  # true also serves those routes on buyer_port and provider_port (rollout);
+  # false serves them on internal_port only and requires internal_port.
+  internal_routes_on_public_ports: true
 
 coordinator:
   # Require gateway-supplied internal bearer auth plus X-MacProvider-Account
@@ -143,6 +150,15 @@ auth:
   # Required service-to-service credential for /internal/* gateway calls.
   # It must differ from operator_key and every operator_keys entry.
   gateway_service_token: env:GATEWAY_SERVICE_TOKEN
+  # Optional separate credential for the seller-ledger and payout-account
+  # routes (/internal/seller-ledger/*, /internal/payout-account/*). When set,
+  # the general gateway_service_token no longer opens them. At least 32 bytes,
+  # random, distinct from every other credential. The gateway sends it as
+  # coordinator.payout_token.
+  # gateway_payout_token: env:GATEWAY_PAYOUT_TOKEN
+  # Rollout only: also accept gateway_service_token on those routes while the
+  # gateway moves to the payout token. Remove afterwards.
+  # gateway_payout_rollout: false
   # Per-actor operator keys for TWO-PERSON control (SPEC-026 provider-auth-policy
   # AND MALIBU trust-promotion /admin/trust-promotion/{request,approve}). The
   # acting operator identity is bound to the MATCHED key, so dual-control requires

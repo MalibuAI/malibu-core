@@ -230,7 +230,7 @@
       "vision": true
     },
     {
-      "context_window": 1000000,
+      "context_window": 1048576,
       "created_at": 1797250980,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -254,7 +254,7 @@
       "aliases": [
         "deepseek-v4.1-flash-abliterated"
       ],
-      "context_window": 1000000,
+      "context_window": 1048576,
       "created_at": 1797299297,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -440,7 +440,7 @@
       "vision": true
     },
     {
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1784215858,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -863,7 +863,7 @@
       "aliases": [
         "qwen3.8-27b"
       ],
-      "context_window": 1024000,
+      "context_window": 262144,
       "created_at": 1786722910,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -926,6 +926,24 @@
         "medium",
         "high"
       ]
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1798084902,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "tencent/hy4.1-flash",
+      "max_output_tokens": 65536,
+      "owned_by": "tencent",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
     },
     {
       "aliases": [
@@ -1033,7 +1051,7 @@
       "aliases": [
         "glm-5.3"
       ],
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1787086655,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -1056,12 +1074,12 @@
         "jundot/glm-5.3-flash-oq4e-mtp",
         "zai-org/glm-5.3-flash"
       ],
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1787752741,
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "z-ai/glm-5.3-flash",
-      "max_output_tokens": 65536,
+      "max_output_tokens": 131072,
       "owned_by": "z-ai",
       "reasoning": true,
       "reasoning_field": "reasoning_content",
@@ -1075,11 +1093,50 @@
       "vision": true
     },
     {
+      "aliases": [
+        "glm-5.4"
+      ],
+      "context_window": 1000000,
+      "created_at": 1797984000,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "z-ai/glm-5.4",
+      "max_output_tokens": 131072,
+      "owned_by": "z-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
       "context_window": 1048576,
       "created_at": 1796856677,
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "zai-org/glm-5.3-uncensored",
+      "max_output_tokens": 131072,
+      "owned_by": "zai-org",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1797984000,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "zai-org/glm-5.4-uncensored",
       "max_output_tokens": 131072,
       "owned_by": "zai-org",
       "reasoning": true,

@@ -1,9 +1,54 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.184 (2026-12-23, account deletion by an operator)
+**Version:** 0.9.193 (2026-12-25, account deletion by an operator)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.184 (2026-12-23):** §5.16 (new): permanent account deletion by an operator, `POST /admin/accounts/deletion/lookup` and `POST /admin/accounts/deletion`. An OAuth sign-in to a blocked account now returns `?error=account_blocked` instead of a key that cannot be used. New error codes: `account_deletion_unavailable` (retryable), `account_deletion_blocked`, `deletion_not_confirmed`, `deletion_account_not_found`, `invalid_account_deletion`, and `seller_account_deleted` when a wallet signs in for a seller key after its seller account was deleted. New gateway table `account_deletions`. `audit_events` stays append-only except that the wallet, device name and network in the payloads of a deleted account are removed.
+**Change log v0.9.193 (2026-12-25):** §5.16 (new): permanent account deletion by an operator, `POST /admin/accounts/deletion/lookup` and `POST /admin/accounts/deletion`. An OAuth sign-in to a blocked account now returns `?error=account_blocked` instead of a key that cannot be used. New error codes: `account_deletion_unavailable` (retryable), `account_deletion_blocked`, `deletion_not_confirmed`, `deletion_account_not_found`, `invalid_account_deletion`, and `seller_account_deleted` when a wallet signs in for a seller key after its seller account was deleted. New gateway table `account_deletions`. `audit_events` stays append-only except that the wallet, device name and network in the payloads of a deleted account are removed.
+
+**Change log v0.9.192 (2026-12-25, Related: MalibuAI/malibu-core#18):** §5.4.7. With `features.ehbp.tee_sealed_only` on, a model is TEE-only when its requested name, id or an alias ends in `-tee` (any case), or when it is TEE-routed (`ehbp_enabled` with an `ehbp_upstream_url`). Its `upstream_id` no longer counts: that is the backend's own model name, and a backend may call a model `-TEE` while the route is a plain, non-TEE product, which was refused with `ehbp_required` although it has no TEE route. Supersedes the "`upstream_id`" in the v0.9.155 entry.
+
+**Change log v0.9.191 (2026-12-24):** Routed omitted `max_tokens` default (`SPEC-006-R030` items 3 and 4, §5.4). A plaintext routed request that names no output limit no longer gets the model's full output ceiling.
+
+- **Knob:** new `router_backend.default_omitted_max_output_tokens` (default `16384`, `0` = default, at most `262144`; set it to `262144` to keep the full ceiling). An older gateway refuses to start with the new key; remove it before rolling back. Unset needs no config change.
+- **Plaintext routed lane:** when Chat Completions omits both `max_tokens` and `max_completion_tokens` (absent or `null`), or Responses omits `max_output_tokens`, on a model with a configured `max_output_tokens`, the request's output cap is `min(default_omitted_max_output_tokens, ceiling)`, where the ceiling is the value the gateway resolved before (the one `/v1/models` advertises). That one value is the upstream output cap (`max_completion_tokens` in the rebuilt body) and the admit's `max_output_tokens_bound`, so the hold is never below what the upstream may generate. `/v1/messages` requires `max_tokens` and is unchanged. A model without a configured `max_output_tokens` (including one limited only by `limits.model_max_output_tokens` or the discovery default) keeps the ceiling.
+- **Why a routed-only knob:** §5.4's omitted default (`limits.max_tokens_per_request`) sizes a quota reservation on the coordinator path; on the routed lane the same value is a prepaid credit hold priced at the routed model's rate, so routed models get their own, lower default. §5.4 now says so.
+- **EHBP routed lane: unchanged.** Without `X-Malibu-Max-Tokens` the lane keeps its previous cap (the ceiling, lowered to `limits.max_tokens_per_request` as before). The gateway cannot read the sealed body, so it cannot tell an omitted limit from an explicit body `max_tokens`, which tee-router would clamp to the header value; applying the default there would silently cut explicit limits. The hold bound and the cap sent to tee-router remain one value.
+- **Unchanged:** `/v1/models` `max_output_tokens` (top level and `capabilities`); an explicit client limit up to the ceiling is honoured as before, above it is clamped as before; the balance-clamp retry, offline admit, Unlimited fair-use reservation and routed close all size from `max_output_tokens_bound`, so an omitted plaintext request on a high-ceiling model now reserves less and no longer trips the offline per-hold cap on the ceiling alone.
+
+**Change log v0.9.190 (2026-12-24):** Large inference uploads (#537). A buyer's upload of a large request body no longer fails with `408` `request_body_timeout` only because it took longer than the gateway's flat `60s` `http.Server.ReadTimeout`.
+
+- **Read deadline:** on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, once the caller is authenticated with an API key or a wallet session, the body read follows the upload: each read that returns bytes moves the connection's read deadline to `60s` from then, never past `300s` from the start of the body read. On all four it is also never past the SPEC-019 admission budget (`timeouts.coordinator_admission_seconds`, default `120s`, body read included) less `20s` left for parsing and admission: about `100s` by default. The cap is counted on the same clock as the admission phase itself, which starts when the gateway handler starts (SPEC-019's "first byte of the request"; after headers are read, and after any switch-hold wait); count_tokens, which has no admission phase, counts from its own handler start. An upload that keeps sending is read to its end; one that sends nothing for `60s`, or is still sending at its ceiling, gets `408` `request_body_timeout` rather than an admission timeout after the read. When the cap leaves less than `60s`, the read keeps the server deadline. SPEC-019's clock is unchanged; raising `coordinator_admission_seconds` raises the chat upload ceiling, up to `300s`. Demo tokens, unauthenticated requests and every other route keep the server deadlines unchanged (`ReadHeaderTimeout: 10s`, `ReadTimeout: 60s` from the start of the request), as do the media routes with their own per-route deadlines. A body the switch hold already read in full is read as before.
+- **Retry signal:** every gateway `408` `request_body_timeout` (OpenAI and Anthropic error shapes) now also carries `X-Should-Retry: true`, next to `Retry-After: 1`, `Connection: close` and `retryable: true`, so SDKs and agent harnesses send the request again instead of ending the session. `error.type` stays `invalid_request_error`, unchanged for clients that already match on it; the OpenAI and Anthropic SDKs retry a `408` by status and honour `X-Should-Retry`.
+
+**Change log v0.9.189 (2026-12-24):** Adds `POST /v1/plans/unlimited/resume`, proxied to the coordinator route of SPEC-005 v0.6.82 (Appendix I.11) with the same authentication and 10 requests/min per account limit as `POST /v1/plans/unlimited/cancel`. It turns renewal back on for a card subscription set to end at its period end.
+
+**Change log v0.9.188 (2026-12-24):** Gateway memory budgets and visibility. No change for a request that fits.
+
+- **Request-body budget:** new `limits.inflight_request_body_bytes` (default `201326592`, 192 MiB; at least `limits.request_body_bytes`, at most 16 GiB) bounds the request-body bytes that in-flight `/v1/chat/completions` requests hold together, including `/v1/responses` and `/v1/messages`, which pass the request to it. Those bodies stay in memory until the request ends; the per-request limit bounds one request, not their sum (256 routed slots at the 32 MiB body limit could hold 8 GiB). Bytes are charged as they arrive, never from a declared `Content-Length`, so a client that declares a large body and sends nothing holds nothing. A gzip body is charged at its decoded size, chunk by chunk as it is decoded, so decoding stops at the budget; while it is decoded the compressed bytes, still in memory, count too, and are returned once decoding ends. Once the gateway holds more than half the budget, a request gets no more while its account's other requests hold bytes and the account holds a quarter of the budget (all demo identities together count as one account), so one tenant cannot fill the budget; below half, no per-account share applies. Both limits count only what other requests hold: a request alone on the gateway always fits, and a single request is never stopped by its account's share, so a body within the per-request limit is never refused for good. A request whose next bytes do not fit is refused with `503` and the new retryable code `gateway_busy` (`type: server_error`, `Retry-After: 1`, `Connection: close`; Anthropic shape `overloaded_error`) and gives back what it held. Requests whose body is already read are never affected. The share of a chat body shrinks to its length once read and is returned when the request ends. `/v1/images/generations` and `/v1/images/edits` uploads, held for the whole job, have their own budget of a third of the setting (64 MiB by default) with the same rules, so long image jobs never take chat's room. Not counted: copies a request makes while it is translated or parsed, `/v1/messages/count_tokens`, and audio and video uploads. The routed slot queue's 256 MiB cap on queued bodies (v0.9.138) is now always within this budget, because queued bodies have already been read and charged; its per-account and per-waiter caps still apply.
+- **Dedupe capture budget:** the id-less dedupe capture (up to 1 MiB of each winning response kept so an identical retry can be replayed) is bounded to 32 MiB across in-flight requests. A capture that does not fit stops exactly as an oversize response already does: the buyer gets the answer unchanged, and only the replay copy is skipped. A capture's share is returned when its request ends; what the dedupe cache then keeps stays under the cache's own 32 MiB bound.
+- **Metrics** (`/metrics`, internal readers only): `gateway_request_body_budget_bytes`, `gateway_request_body_inflight_bytes`, `gateway_request_body_budget_refused_total`, `gateway_image_body_budget_bytes`, `gateway_image_body_inflight_bytes`, `gateway_image_body_budget_refused_total`, `gateway_dedupe_capture_inflight_bytes`, `gateway_dedupe_capture_budget_overflows_total`, and Go process memory: `go_memstats_alloc_bytes`, `go_memstats_heap_inuse_bytes`, `go_memstats_heap_idle_bytes`, `go_memstats_heap_released_bytes`, `go_memstats_heap_objects`, `go_memstats_sys_bytes`, `go_memstats_stack_inuse_bytes`, `go_memstats_next_gc_bytes`, `go_goroutines`, `go_gc_cycles_total`, `go_gc_pause_seconds_total`, `go_gc_last_pause_seconds`, `go_memlimit_bytes` (when `GOMEMLIMIT` is set) and `process_resident_memory_bytes` (Linux). The `go_memstats_*`, `go_goroutines` and `process_resident_memory_bytes` names are the Prometheus Go client's; the GC and memory-limit series are the gateway's own. The runtime snapshot is reused for one second.
+- **Demand retention:** raw `demand_events` default retention drops from 72 to 24 hours (`storage.demand_retention_hours`, still `[1, 336]`). `/v1/usage` and `/admin/demand-latency` clamp to the retained window, so `7d` and `30d` now return at most two daily buckets unless an operator raises the key. Pruning is unchanged: 2,000-row batches with a pause between them, a time budget per pass, and a passive WAL checkpoint when the budget runs out, so the first passes after the change remove the older rows over several passes instead of in one long write.
+- **TEE compose:** the public `caddy` service sets `GOMEMLIMIT: "256MiB"` in production, standby and staging (a soft limit; no `mem_limit` is set). `caddy-ops` (64 MiB), `gateway` (1024 MiB) and `tee-router` (900 MiB) are unchanged. This changes the compose hash of each app.
+
+**Change log v0.9.187 (2026-12-24):** Amend SPEC-006-R026: the keepalive of a SPEC-049 privacy-class stream is a bare empty line on all three endpoints, never a `: keepalive` comment or an `event: ping` frame, and blank upstream lines reach that buyer as bare empty lines (SPEC-049 v0.11.1 §4.8). Strict privacy buyer clients refused the comment, so a privacy stream slower than one keepalive interval failed. Every other stream is unchanged. The gateway also never arms the Unlimited early SSE keepalive hold for a privacy-class or relay-blind request; the routed lane already refuses those.
+
+**Change log v0.9.186 (2026-12-24):** `SPEC-006-R030` item 3, settlement journal: a recovery pass no longer reads the whole journal. No buyer-visible API change; which effects are re-driven, sealed or quarantined is unchanged.
+
+- **Index:** the gateway reads its own journal once, when it opens it, into an in-memory index. Every record it appends (effects, seals, quarantines, and the records prune carries forward) and every segment it prunes then update the index. A recovery pass, a prune and the replication fence's journal status answer from it. An adopted peer journal is still opened, and so read once, on each peer sweep (before: read twice). Before every scan the index is checked against a directory listing (segment names and sizes; no segment is read). If a segment appeared, vanished or changed size, or a record could not be applied exactly, the gateway reads the directory again without holding the journal lock and swaps in the result only if the directory still matches it. Any record appended during such a read changes a size, so on a busy gateway the three reads usually fail and a fourth read holds the lock, so journal writes wait for that read (seconds for a journal of a few hundred MiB). Such rebuilds happen only after an outside change to the directory or a failed write. After a failed or short write, the partial line is cut off the segment; if that fails, the next record starts a new segment (a numbered name if the millisecond's name is taken), so an acknowledged record never merges on disk with a torn line. A full read of a directory (`gateway -journal-status`, and every rebuild) uses the same reduction, so both views give the same result.
+- **Memory:** the index keeps every key of the retained journal, where its effect records are, and its seals and quarantines. The payload of an unsealed effect is kept in memory up to 64 MiB in all and dropped at the seal; past that budget a scan reads it from its segment. Measured heap per key: about 490 bytes for an effect and its seal, about 440 bytes for an unsealed effect past the payload budget; a test caps both at 640. At the 300,000/h common case below (about 370,000 requests retained, counting the margin and two segments) the index holds about 175 MiB. A journal at its cap holding only unsealed effects (sealing stalled for hours) needs about 0.5 GiB plus the 64 MiB payload budget, resident. Before, every pass briefly held about 2.5x the journal size (about 1.3 GB for a full journal). A scan still decodes every unsealed effect, as before, and a recovery pass keeps them for the pass: measured about 1,240 bytes allocated per unsealed record. Normally a few records are unsealed. During an outage backlog (offline admits stop at half the journal cap, about 600,000 records) a scan allocates about 0.7 GiB on top of the index. A journal at its cap holding only unsealed effects would need about 1.4 GiB per scan, more than the gateway's memory limit; that was already so before this version. Measured on a developer machine, a scan of a journal of 50,000 sealed routed requests takes about 44 µs and allocates about 5 KB; the full read took about 610 ms and allocated 363 MB.
+- **Prune:** works from the index. Before removing a segment it writes again to the active segment every seal or quarantine in it whose key still has an effect record in any other segment, including one the same pass may remove next. So a key whose records are out of order (a duplicate effect record after its seal, or a clock that went back) never turns unsealed. Each segment is re-checked under the journal lock just before it is removed, so a quarantine written during the pass still keeps it.
+- **Retention:** `settlement.journal_retention_hours` defaults to `1` (was `6`). Recovery prunes a sealed segment 5 minutes after the retention, so a written ambiguous-admit cancel (which keeps its request id from offline admit after a restart) outlives the 3,600 s id-less dedupe window by the same margin as the in-memory block (65 minutes). The planning load is now 300,000 routed requests an hour. A routed request journals 679 bytes in the common case (dispatch effect and its seal, identifiers at their maximum lengths) and 2,007 bytes in the worst case. At the 300,000/h common case that is 194 MiB/h, so the retained journal (retention, margin and two segments) is 242 MiB. At 100,000/h worst case it is 191 MiB/h and 239 MiB retained. Both are under half of the unchanged 512 MiB cap. With the old 6 h default the common case at 300,000/h would have filled the cap. If nothing could be pruned, the cap holds about 2.6 hours of common-case records at 300,000/h.
+- **Metrics:** `/metrics` adds `gateway_settlement_journal_index_rebuilds_total` (reads of the directory that replaced the index, `0` in normal operation; the read at open is not counted) and `gateway_settlement_journal_index_keys` (keys in the index at the last scan, including keys with only a seal or quarantine).
+
+**Change log v0.9.185 (2026-12-24):** New `SPEC-006-R043`: gated keys. Device sign-in with the client name `malibu-iphone` mints a key that starts with `mp_gatedkey1` and may call only sealed chat to a code-constant list of tee-router models, `GET /v1/models`, `GET /v1/balance`, `GET /v1/plans/me` and the revoke route for itself. Ordinary keys never start with the marker. Gated requests write no demand telemetry, are capped per account, and get tee-router's own refusals with their codes. A listed model, for any key, is served only by the tee-router listener.
+
+**Change log v0.9.184 (2026-12-23):** `SPEC-006-R030` item 3, offline admit (the gateway side of SPEC-005 v0.6.81): routed requests keep being served through a coordinator outage of minutes.
+
+- **Classes:** Unlimited (fast lane, bounded by the coordinator's fair-use headroom), free access (bounded by the daily requests left), wholesale (member rates) and long-context requests (priced with the coordinator's prefill tiers) are admitted offline, from admit answers with `offline_admit_version >= 2`; a coordinator before v2 keeps the v0.9.150 behaviour. A bound above the coordinator's `late_admit_max_credits` is refused.
+- **Drain:** offline replay has its own pacing (`router_backend.offline_admit.recovery_batch_limit` 2000, `recovery_concurrency` 4, `recovery_max_per_second` 50), probes with one late admit, stops at the first unavailable answer and starts the next pass 1 s after the last while a backlog drains (about 45 records per second per gateway). `max_open_holds_per_account` defaults to 500 (was 50) and `max_open_holds_total` to 50000 (was 5000).
+- **Outage dispatch:** with offline admit on, a routed model keeps routed dispatch when `/poolz` has no recent answer because the coordinator looks down (failed dial, refused connection, timeout or `5xx`), and a routed admit stops paying the coordinator retry budget once the coordinator is known down.
+- **Orphaned holds:** every first routed or EHBP admit carries a gateway `hold_id`, also with offline admit off; an ambiguous first admit (transport error other than a failed dial, or `5xx`) that is not admitted offline journals a zero cancel of that hold, so a hold the coordinator committed is closed at zero rather than reaped at its bound; that request id is then never admitted offline.
+- **Metrics:** `gateway_routed_offline_class_units{class}`, `gateway_routed_offline_replay_pending`, `gateway_routed_offline_replay_rate_hz`, `gateway_routed_offline_replay_passes_stopped_total{reason}`.
 
 **Change log v0.9.183 (2026-12-23):** With the automatic role, a handoff no longer waits for running answers. They end on the gateway where they began, and what they still read and write runs on the new primary's databases.
 
@@ -941,8 +986,8 @@ changing them:
   (§6.6a, v0.9.143, `Related: MalibuAI/malibu-core#300`).
 - `SPEC-006-R041` — Routed voice: speech, transcription and realtime
   sessions on the media lane (§5.15, v0.9.170).
-- `SPEC-006-R043` — Permanent account deletion by an operator (§5.16,
-  v0.9.184).
+- `SPEC-006-R044` — Permanent account deletion by an operator (§5.16,
+  v0.9.193).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
   domain-separated Ed25519 verification, monotonic anti-rollback, enclave
@@ -1913,7 +1958,7 @@ The gateway MUST install panic recovery middleware that converts unexpected pani
 
 **Retryable (`true`) — the same request may succeed later without changes, grouped by why:**
 
-- Availability/timeout: `no_provider_available`, `provider_error`, `provider_timeout`, `provider_disconnected`, `provider_failed` (coordinator-generated); `service_unavailable`, `routed_backend_unavailable`, `unlimited_capacity_unavailable` (`503`, `Retry-After: 5`), `upstream_provider_error` (§13.4's error-action table already directs buyers to retry this), `invalid_provider_usage`, `invalid_provider_response` (gateway-generated provider response-shape defects); `request_body_timeout` (gateway-generated HTTP `408`, `Retry-After: 1`, `Connection: close`: timed out reading the inbound request body before any provider work or billing occurred, never trusted from untrusted upstream hops or mid-stream SSE frames). `request_timeout` (v0.9.67, SPEC-006-R024) is permanent (`false`): the stream reached its ceiling while the provider was still producing, the identical request runs into the same limit, and an automatic retry re-bills the partial output.
+- Availability/timeout: `no_provider_available`, `provider_error`, `provider_timeout`, `provider_disconnected`, `provider_failed` (coordinator-generated); `service_unavailable`, `routed_backend_unavailable`, `unlimited_capacity_unavailable` (`503`, `Retry-After: 5`), `upstream_provider_error` (§13.4's error-action table already directs buyers to retry this), `invalid_provider_usage`, `invalid_provider_response` (gateway-generated provider response-shape defects); `request_body_timeout` (gateway-generated HTTP `408`, `Retry-After: 1`, `X-Should-Retry: true`, `Connection: close`: timed out reading the inbound request body before any provider work or billing occurred, never trusted from untrusted upstream hops or mid-stream SSE frames). `request_timeout` (v0.9.67, SPEC-006-R024) is permanent (`false`): the stream reached its ceiling while the provider was still producing, the identical request runs into the same limit, and an automatic retry re-bills the partial output.
 - Temporal 429s that ship a machine-readable backoff signal — a `Retry-After` or `X-RateLimit-Reset*` header the buyer can act on: `provisional_quota_exceeded`, `rate_limited` (coordinator); `account_request_rate_exceeded`, `account_concurrency_exceeded`, `plan_slots_busy`, `demo_concurrency_exceeded` (gateway). `quota_exhausted` and `allowance_exhausted` are permanent (`false`) on both services (v0.9.79): the daily quota refills only at the next UTC day, so an automatic retry cannot succeed; `X-RateLimit-Reset` names that instant. SPEC-040's `wallet_session_exhausted` and its `/v1/responses` form `budget_reached` are also permanent; see SPEC-040 for when each is sent.
 - Operator-controlled capacity pauses — the pause condition itself resolves with time, not with a different request: `public_api_paused`, `demo_paused`, `capacity_signup_closed`.
 - Preflight/idempotency infrastructure availability: `preflight_rejected`, `idempotency_unavailable`.
@@ -2411,7 +2456,7 @@ Completion `usage` MUST include OpenAI `prompt_tokens_details.cached_tokens` (ob
 
 Wholesale partner accounts MUST always receive a final stream `usage` chunk even when `stream_options.include_usage` is omitted. If the provider stream omitted usage, the gateway MUST inject a gateway-estimated usage chunk before `[DONE]`. Public accounts are unchanged.
 
-Wholesale partner streams MUST also receive gateway-only SSE comment keepalives (`: keepalive`) on an idle interval. SPEC-001 FR-5 provider-binary keepalives are unchanged. (v0.9.68) Every other streaming buyer receives them too, starting one interval after the stream opens (SPEC-006-R026).
+Wholesale partner streams MUST also receive gateway-only SSE comment keepalives (`: keepalive`) on an idle interval. SPEC-001 FR-5 provider-binary keepalives are unchanged. (v0.9.68) Every other streaming buyer receives them too, starting one interval after the stream opens (SPEC-006-R026). A SPEC-049 privacy-class stream, wholesale or not, receives bare empty lines instead (SPEC-006-R026, v0.9.187).
 
 The free SKU wire id `mlx-community/Llama-3.2-3B-Instruct-4bit-free` MUST route to the same pool as `mlx-community/Llama-3.2-3B-Instruct-4bit`. Coordinator `NormalizeModelKey` MUST strip a trailing `-free` before other quantization suffixes. `request_log.model` MUST retain the original buyer string so SPEC-005 D1a can split $0 vs paid.
 
@@ -2432,7 +2477,7 @@ for unsupported models, roles or endpoints.
 Gateway request caps:
 
 - `max_tokens` MUST be capped at `limits.max_tokens_per_request`, default 32768. The cap bounds generated output tokens only (prompt plus output stays bounded by the provider context window); reasoning models spend part of the budget before the visible answer, so 4096 truncated real work.
-- (v0.9.73) A model with a `limits.model_max_output_tokens` entry MUST be capped at that value instead, on Chat Completions `max_tokens`, Responses `max_output_tokens` and `/v1/messages` `max_tokens` alike. Entry keys MUST match request model ids by the coordinator's model equivalence (`NormalizeModelKey`), so the catalog id, its OpenRouter slug and its served artifact id resolve to one entry; values MUST be 1..262144, and two keys naming one model MUST fail config validation. A model without an entry MUST keep `limits.max_tokens_per_request`. When `max_tokens` is omitted the resolved budget (reservation, forwarded `X-MacProvider-Internal-Max-Output-Tokens`, stream ceiling) MUST stay `limits.max_tokens_per_request`, or the model limit when lower. The quota reservation and the #760 stream ceiling MUST be derived from the accepted `max_tokens`, so a larger accepted value reserves and allows proportionally more, up to `timeouts.stream_ceiling_max_seconds`.
+- (v0.9.73) A model with a `limits.model_max_output_tokens` entry MUST be capped at that value instead, on Chat Completions `max_tokens`, Responses `max_output_tokens` and `/v1/messages` `max_tokens` alike. Entry keys MUST match request model ids by the coordinator's model equivalence (`NormalizeModelKey`), so the catalog id, its OpenRouter slug and its served artifact id resolve to one entry; values MUST be 1..262144, and two keys naming one model MUST fail config validation. A model without an entry MUST keep `limits.max_tokens_per_request`. When `max_tokens` is omitted the resolved budget (reservation, forwarded `X-MacProvider-Internal-Max-Output-Tokens`, stream ceiling) MUST stay `limits.max_tokens_per_request`, or the model limit when lower. (v0.9.191) This omitted default applies to coordinator-served models; a plaintext routed request (`SPEC-006-R030`) that omits its output limit on a model with a configured `max_output_tokens` instead resolves to `min(router_backend.default_omitted_max_output_tokens, that model's ceiling)`, used as both its upstream cap and its hold bound. The quota reservation and the #760 stream ceiling MUST be derived from the accepted `max_tokens`, so a larger accepted value reserves and allows proportionally more, up to `timeouts.stream_ceiling_max_seconds`.
 - Demo `max_tokens` SHOULD be further capped by `demo.max_tokens_per_request`, default 512.
 - (v0.9.84) On a plaintext request, a `max_tokens` (Responses `max_output_tokens`) above the cap that applies to the request MUST be clamped to that cap, not refused. Relay-blind envelopes keep refusing a value above the cap. The clamped value is the accepted `max_tokens` for the reservation, the forwarded `X-MacProvider-Internal-Max-Output-Tokens`, the #760 stream ceiling and the usage bounds; the request body is forwarded unchanged. A negative value MUST receive `400` `max_tokens_exceeded`.
 - (v0.9.96) For a model with a `limits.model_shared_concurrency` entry, accounts outside `exempt_account_ids` MUST together hold at most `max_in_flight` requests in flight, on every inference route (hosted swarm seats, demo and relay-blind requests included). Listed accounts are not counted. Keys match as for `limits.model_max_output_tokens`. A request over the limit waits up to 10 seconds, before any quota reservation, then MUST receive the §7.8 capacity `429` `no_provider_available` with `Retry-After`. A hosted swarm seat instead keeps waiting until its own request time limit, and MUST rejoin the back of the queue every 10 seconds. An account's waiting and running requests on the model together MUST NOT exceed its concurrency limit; a request above it MUST receive the account concurrency `429` at once. A limited model MUST NOT be a member of a coordinator `routing.model_classes` entry, because a class name is not limited. A request holds its place until its response, streamed or not, has ended.
@@ -2679,9 +2724,13 @@ empty or unknown value is `400` `invalid_trust_header`.
    equivalence says nothing about where a leg runs. A tier never promotes a
    non-equivalent leg to primary.
 
-Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a plaintext request that names or resolves
-to a `-tee` or TEE-routed model is refused with `400` `ehbp_required` before
-any leg is chosen, so `tee` is satisfiable only with EHBP, and `zdr` is
+Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a
+plaintext request that names or resolves to a `-tee` or TEE-routed model is
+refused with `400` `ehbp_required` before any leg is chosen. A model is `-tee`
+when the requested name, its id or one of its aliases ends in `-tee` (any
+case); its `upstream_id`, the backend's own model name, does not count
+(v0.9.192). It is TEE-routed when it has `ehbp_enabled` and an
+`ehbp_upstream_url`. So `tee` is satisfiable only with EHBP, and `zdr` is
 satisfied on plaintext only by non-TEE legs flagged `zdr: true`.
 
 #### 5.4.8 `X-Malibu-TEE` and the gateway-owned `X-Malibu-*` namespace (`SPEC-006-R039`)
@@ -3309,7 +3358,7 @@ The response MAY include a key prefix for identification.
 
 Implemented fields (v0.9.83). `window` echoes the resolved window and
 `window_start` its RFC 3339 start: the UTC day for `today`, else 7 or 30 days
-back, clamped to the oldest demand row the gateway keeps (14 days).
+back, clamped to the oldest demand row the gateway keeps (`storage.demand_retention_hours`, default 24 hours).
 `billing_class` is `donation` for public accounts (SPEC-005 D1) and
 `wholesale_postpaid` for wholesale accounts (D1a) and `prepaid` for accounts
 issued by SPEC-052-R005. `quota` carries
@@ -3322,12 +3371,12 @@ issued by SPEC-052-R005. `quota` carries
 (`model`, `requests`, `failed_requests` counting `failure` and `timeout` rows,
 `prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `total_tokens`),
 from the caller's own demand rows. `recent_requests` lists the caller's newest
-20 demand rows of the last 14 days, newest first, each with `created_at`,
+20 demand rows within the raw demand retention (`storage.demand_retention_hours`, default 24 hours), newest first, each with `created_at`,
 `model`, `stream`, `prompt_tokens`, `cached_prompt_tokens`,
 `completion_tokens`, `result` (`success`, `failure`, `cancellation`,
 `timeout`), `failure_reason` and `total_latency_ms`. `timeseries` returns dense
 full-window aggregated buckets (hourly UTC for `today`, daily UTC for `7d` and
-`30d`, clamped to the 14-day retention window), each with `bucket_start`,
+`30d`, clamped to that retention window), each with `bucket_start`,
 `requests`, `failed_requests`, `prompt_tokens`, `cached_prompt_tokens`,
 `completion_tokens`, `total_tokens`, and per-bucket `models` breakdown. `failure_reason` is the
 coarse §R028 demand vocabulary, empty on success; each value groups related
@@ -3937,7 +3986,7 @@ Routed voice (`SPEC-006-R041`) on the operator's configured voice upstreams, bil
 
 ### 5.16 `/admin/accounts/deletion` permanent account deletion
 
-An owner asks for deletion by email. An operator checks that the account is theirs and deletes it here (`SPEC-006-R043`). There is no buyer route, no waiting period and no undo. Both routes take the general operator key (SPEC-006-R042) and only `POST`.
+An owner asks for deletion by email. An operator checks that the account is theirs and deletes it here (`SPEC-006-R044`). There is no buyer route, no waiting period and no undo. Both routes take the general operator key (SPEC-006-R042) and only `POST`.
 
 1. **Lookup.** `POST /admin/accounts/deletion/lookup` with `{"query"}`, which is an account id, a sign-in email (any case) or a wallet address, matched whole. It returns at most 5 `accounts` (`more: true` when there are others), each with its status, sign-ins, `preview` (SPEC-005 §2.1h; `null` when the coordinator cannot be asked) and the state of a started `deletion`. A sign-in email that was only typed in (`instant_email`, SPEC-006-R031) carries `unverified: true`: it proves nothing about ownership. A seller who signed in with a wallet only (SPEC-056) has no account row; such an account, `seller_wallet_…`, is found by its wallet address or id, and beside an account that signs in with the same wallet. It is a `POST` so that the email stays out of URLs and access logs. For an account with no sign-in the operator needs other proof of ownership: an API key alone is not enough.
 2. **Deletion.** `POST /admin/accounts/deletion` with `{"account_id","confirm","note","waive_referral_earnings"}`. `confirm` MUST repeat the account id (`400` `deletion_not_confirmed`). `note` is the operator's reference for the request, at most 200 characters; it is kept for good in the audit event, so a note with an `@` is refused (`400` `invalid_account_deletion`). An unknown account answers `404` `deletion_account_not_found`, a preview with blockers `409` `account_deletion_blocked`, and an unreachable coordinator `503` `account_deletion_unavailable`. Nothing is changed in any of these cases. The gateway adds the blocker `partner_account` for a wholesale account. Referred customers keep earning the owner a commission, so `affiliate_earnings_unpaid` may never clear by itself: with `waive_referral_earnings: true`, which the operator sets only when the owner gave the earnings up in writing, that one blocker is lifted and the amount is recorded in the audit event. An account whose billing side is already closed has no blockers, in the lookup as well.
@@ -6454,6 +6503,11 @@ buyer the first comes after one interval, so a stream that finishes sooner is
 byte-identical to before. The Responses and Messages translators write the
 keepalive between whole translated events, never inside one. Keepalives are not
 content: they never re-arm the first-token or decode-idle deadlines.
+A SPEC-049 privacy-class stream is the one exception (v0.9.187): on all three
+endpoints its keepalive is a bare empty line, never a `: keepalive` comment or
+an `event: ping` frame, because SPEC-049 §4.8 lets the gateway send a privacy
+buyer only data lines and empty lines. It follows the same schedule, and a
+blank line from upstream reaches that buyer as a bare empty line.
 
 Decode progress (v0.9.72). Every streaming request to the coordinator MUST
 carry `X-MacProvider-Decode-Progress: 1`. The coordinator then writes a
@@ -6877,63 +6931,162 @@ later phases.
      by `max(grace, routedBillingTimeout+10s)` across periodic/startup/peer recovery)
      without sealing `EffectRoutedDispatch`.
    - **Offline admit (v0.9.150, `router_backend.offline_admit.enabled`,
-     default `false`).** While it is on, the first admit of every routed or
-     EHBP request carries a gateway-generated `hold_id` (`rh_` + 32 lowercase
-     hex), so a replay reuses it. Each prepaid admit answer with
-     `offline_eligible: true` (and neither `unlimited_applied` nor
-     `wholesale_applied`, nor a `-free` model) stores, with the time, the
-     account's `prepaid_available_credits`, the key's
-     `key_remaining_credits` and that the (account, key, model) was seen
-     eligible; any definite `4xx` refusal, an answer without
-     `offline_eligible`, a non-prepaid answer, a `-free` model, or an
-     Unlimited or wholesale answer drops the account's snapshot. Every
-     successful prepaid admit that is neither Unlimited, wholesale nor a
-     `-free` model stores the model's base rates with the time. When admit
-     then fails with a transport error or a `5xx` (a `404`, any other `4xx`,
-     or an unreadable `200` never triggers it), the gateway may admit the
-     request locally. It refuses, with today's `503
+     default `false`; classes, drain and outage dispatch v0.9.184).** The
+     first admit of every routed or EHBP request carries a fresh
+     gateway-generated `hold_id` (`rh_` + 32 lowercase hex), with the flag on
+     or off (v0.9.184; before, only with it on), so a replay or a cancel can
+     name it. When that first admit fails with a transport error or a `5xx`
+     and the request is not admitted offline, the gateway journals a zero
+     close of that `hold_id` (`EffectRoutedClose`, request id
+     `<request_id>:hold:<hold_id>`, `settle_reason: admit_retry_ambiguous`,
+     no tokens, `use_bound: false`), exactly as for an ambiguous clamped
+     retry: recovery sends it after the ambiguous-close grace, so a hold the
+     coordinator committed before the answer was lost is closed at zero
+     instead of being reaped at its bound three hours later; `404` or `409`
+     seal it. No cancel is journaled when the admit provably never reached
+     the coordinator (a failed dial or a refused connection: no hold can
+     exist), nor while the journal is at or above half its byte cap.
+     Whether or not the cancel is written, that request id is never
+     admitted offline by the process (an id-less retry that adopted it would
+     otherwise be served under a new hold whose late admit finds the
+     request settled by the cancel, or the first hold still open): the block
+     is kept in memory for longer than the id-less dedupe window, whatever a
+     journal scan finds, and a journaled cancel also carries it across a
+     restart (the journal scan lists cancelled request ids, also those of
+     clamp-retry cancels, with the offline records while their records are
+     still in the journal).
+
+     *Snapshots.* An admit answer is offline-eligible for one class:
+     `prepaid` (no `offline_class`): `offline_eligible: true`, funding
+     `prepaid`, neither `unlimited_applied` nor `free_access_applied`, not a
+     `-free` fleet SKU, positive rates and `prepaid_available_credits`, and,
+     when `wholesale_applied`, `offline_admit_version >= 2` (the member rates
+     in that answer are the ones stored); `unlimited`: `unlimited_applied`
+     on the fast lane, `offline_admit_version >= 2` and
+     `unlimited_offline_units > 0`; `free_access`: a free request answered
+     with `free_access_applied`, bound `0`, `offline_admit_version >= 2` and
+     both `free_access_remaining_requests` and
+     `free_access_global_remaining` above `0`. The gateway stores, with the
+     time: per account the class's numbers (`prepaid_available_credits`;
+     `unlimited_offline_units`, `unlimited_input_weight_ppm` and the agents;
+     `free_access_remaining_requests`), `offline_admit_version` and
+     `late_admit_max_credits`; per (account, key) `key_remaining_credits`;
+     per (account, key, model) the class and the answer's rates; process-wide
+     `free_access_global_remaining` and, from a v2 answer,
+     `long_context_prefill_tiers`. An answer that is not eligible drops its
+     class's account numbers and the (account, key, model) entry, and a free
+     answer that is not eligible also sets the process-wide free count to
+     `0` until an eligible free answer reports it again. A definite `4xx`
+     refusal drops the account, except `plan_slots_busy` and
+     `plan_slow_lane_paced` (drop only the Unlimited class) and
+     `free_access_daily_limit` and `free_access_global_limit` (drop only the
+     free class; the global limit also sets the free count to `0`); a
+     dropped account keeps its seal totals. A refusal or an answer that is
+     not eligible always applies; an eligible answer older (by send order)
+     than one already applied is ignored, as is one whose snapshot (or key entry) was
+     replaced in its flight, or that was sent while the account had open
+     offline holds and no snapshot, is ignored. A coordinator before v2 sends
+     none of the v2 fields, so only the v0.9.150 prepaid class (no wholesale)
+     is ever admitted offline from its answers.
+
+     *Admission.* When admit then fails with a transport error or a `5xx` (a
+     `404`, any other `4xx`, or an unreadable `200` never triggers it), the
+     gateway may admit the request locally in the class of its (account,
+     key, model) entry. It refuses, with today's `503
      routed_billing_unavailable`, when: the request id was not generated by
      this gateway for this request (a client `X-Request-ID`, or any request
      carrying an `Idempotency-Key`); an offline admit record for the same
      account and request id is already known (open, sealed or quarantined,
      in this process's journal or an adopted peer's); the account, key or
-     (account, key, model) has no snapshot, or it or the model's rates are
-     older than `snapshot_max_age_seconds`; the model is a `-free` SKU; the
-     prompt bound is at or above `max_prompt_tokens_bound` (default
-     `128000`; the gateway does not see the coordinator's long-context
-     prefill tiers, which apply at prompt `>= min_prompt_tokens`, so set it at
-     or below the smallest tier's `min_prompt_tokens`); the
-     request is a clamped retry, carries video input, is a spillover
-     attempt or a non-final `models[]` candidate (the final candidate may be
-     admitted offline), or follows an Unlimited slow-lane wait; the account
-     is wholesale or known Unlimited; the journal is unavailable or at or
-     above half its byte cap; the account already has
-     `max_open_holds_per_account` (default `50`, `[1, 10000]`) or the
-     process `max_open_holds_total` (default `5000`, `[1, 1000000]`)
-     offline holds not yet sealed; or this process has not yet scanned its
-     journal since start. The local bound is the gateway's worst-case
-     estimate on the stored base rates (full prompt and output bounds, no
-     cache discount, ceiling rounding); the coordinator prices its own bound
-     at late admit. The outage cap is `min(max_credits_per_account,
-     balance_percent% of prepaid_available_credits)`, further limited by
-     `key_remaining_credits` when present; the sum of the bounds of the
-     account's offline-admitted requests not yet sealed, this one included,
-     must stay within it, or the request is refused (never clamped to fit).
-     The cap is per gateway process: each blue/green colour keeps its own
-     snapshots and exposure, and rebuilds the exposure from its journal
-     before it admits offline. Every recovery pass replaces the exposure it
-     counts for the scanned journal with what the scan found, so a record
-     sealed by anyone stops counting; the holds of an adopted peer journal
-     that no pass has rescanned for an hour stop counting. On accept, the
-     gateway writes an fsynced `EffectRoutedOfflineAdmit` record carrying
+     (account, key, model) has no snapshot, or it is older than
+     `snapshot_max_age_seconds`; a free request has no `free_access` entry
+     or a paid request names the free model; the request is a clamped
+     retry, carries video input, is a spillover attempt or a non-final
+     `models[]` candidate (the final candidate may be admitted offline), or
+     follows an Unlimited slow-lane wait; the entry is of the `unlimited`
+     class and the request is on EHBP (which cannot serve Unlimited); the
+     request id's first admit was cancelled as ambiguous (above); the
+     journal is unavailable or at
+     or above half its byte cap; the account already has
+     `max_open_holds_per_account` (default `500` since v0.9.184, was `50`;
+     `[1, 10000]`) or the process `max_open_holds_total` (default `50000`
+     since v0.9.184, was `5000`; `[1, 1000000]`) offline holds not yet
+     sealed; or this process has not yet scanned its journal since start.
+     Per class:
+     - `prepaid` (plain or wholesale): the local bound is the gateway's
+       worst-case estimate on the stored rates (full prompt and output
+       bounds, no cache discount, ceiling rounding). The prompt rate is
+       scaled by the largest `prompt_multiplier_ppm` of every stored
+       long-context tier whose `min_prompt_tokens` is at or below the prompt
+       bound (tiers need not grow), with the coordinator's half-even rate
+       rounding; without stored tiers younger than
+       `snapshot_max_age_seconds` (a coordinator before v2), a prompt bound
+       at or above `max_prompt_tokens_bound` (default `128000`) is refused
+       as before. A bound above `late_admit_max_credits` is refused
+       (`over_hold_cap`: the coordinator would clamp the hold). The outage
+       cap is `min(max_credits_per_account, balance_percent% of
+       prepaid_available_credits)`, further limited by
+       `key_remaining_credits` when present; the sum of the bounds of the
+       account's prepaid offline holds not yet sealed, this one included,
+       must stay within it, or the request is refused (never clamped).
+     - `unlimited`: bound `0`; the request's worst-case fair-use units are
+       `max_output_tokens + ceil(prompt_bound × unlimited_input_weight_ppm /
+       1e6)`, and the sum over the account's Unlimited offline holds not yet
+       sealed, this one included, must stay within `unlimited_offline_units`
+       (the coordinator's fast-lane headroom at the last admit), else
+       `over_fair_use`. It runs as a fast-lane Unlimited request (no slot is
+       taken; agents from the snapshot).
+     - `free_access`: bound `0`; one request each; the account's free
+       offline holds not yet sealed must stay below
+       `free_access_remaining_requests` and the process's below
+       `free_access_global_remaining`, else `free_limit`. It is served only
+       on the free relay route, as online.
+     The cap and the units are per gateway process: each blue/green colour
+     keeps its own snapshots and exposure (so together they may serve up
+     to one colour's share of free requests past the account or global
+     cap; the coordinator records none past either, SPEC-005 §2.1d item 6), and rebuilds
+     the exposure from
+     its journal before it admits offline. Every recovery pass replaces the
+     exposure it counts for the scanned journal with what the scan found, so
+     a record sealed by anyone stops counting as exposure (a sealed or
+     quarantined hold is charged instead to its account's, and key's,
+     current snapshot until a fresh admit answer of its class replaces it,
+     keeping the seals noted after that answer's request was sent, so a
+     flapping coordinator never hands the same headroom out twice); the
+     holds of an adopted peer
+     journal that no pass has rescanned for an hour stop counting. On accept,
+     the gateway writes an fsynced `EffectRoutedOfflineAdmit` record carrying
      the exact late-admit body (admit fields, `hold_id`,
-     `offline_bound_credits`, `offline_admitted_at`) BEFORE dispatch; if that
-     write fails the request is refused and nothing is dispatched. The
-     request then runs as an admitted prepaid request with the local bound
-     (the output ceiling and EHBP `X-Malibu-Max-Tokens` are the requested
-     bound), is never served by a seller offer, and its close is never sent
-     inline: the gateway journals it as `EffectRoutedClose` and seals the
-     dispatch record. Recovery replays the record with `POST
+     `offline_bound_credits`, `offline_admitted_at` and, for a zero-bound
+     class, `offline_class`) and the class and units BEFORE dispatch; if
+     that write fails the request is refused and nothing is dispatched. The
+     request then runs as an admitted request of its class with the local
+     bound (the output ceiling and EHBP `X-Malibu-Max-Tokens` are the
+     requested bound), is never served by a seller offer, and its close is
+     never sent inline: the gateway journals it as `EffectRoutedClose` and
+     seals the dispatch record.
+
+     *Outage dispatch (v0.9.184, only with the flag on).* A routed model
+     keeps its routed dispatch when `/poolz` has no answer young enough to
+     serve because the coordinator looks down (a failed dial, a refused
+     connection or a timeout, or a `5xx`): the fleet cannot serve either.
+     Any `/poolz` `4xx`, an unreadable answer, a TLS, certificate, DNS or
+     proxy error, or a cancelled caller still fails closed, so a coordinator
+     that is up (or misconfigured) never has its fleet bypassed at routed
+     rates. A `/poolz` failure within 30 s of an admit the coordinator
+     answered (any answer but a failed dial, a timeout or a `5xx`) also fails
+     closed; with no admit traffic, a `/poolz` that fails while the
+     coordinator is up routes requests at the model's configured routed
+     rates only until the first of them has its admit answered, then not
+     again for 30 s. The coordinator retry
+     transport marks the coordinator down once one call has spent its whole
+     retry budget on dial failures; while it is down a routed admit gets a
+     single attempt (other calls keep the budget), and the first call that
+     connects clears it, so the requests of a longer outage reach offline
+     admit at once while a restart shorter than the budget is still ridden
+     through.
+
+     *Replay.* Recovery replays the record with `POST
      /internal/routed-billing/late-admit` and follows SPEC-005 §2.1d item 6:
      on `200` it sends the close (the journaled close, else a bound close
      `crash_recovery` from the dispatch record, else a zero close
@@ -6945,78 +7098,133 @@ later phases.
      close (counted as `open_hold_sealed_unclosed`, the named hold logged;
      that hold's owner, or the coordinator's stale-hold reaper at its bound,
      closes it); it seals without a close on `404 account_not_found`, `400
-     invalid_request_body` / `invalid_request`, `409 routed_hold_conflict`,
+     invalid_request_body` / `invalid_request` (for a zero-bound class
+     record these are retried toward quarantine instead: a coordinator
+     before v2 cannot parse `offline_class`), `409 routed_hold_conflict`,
      `routed_request_already_settled` and `late_admit_not_eligible`; it keeps
      the record and retries on `404 late_admit_disabled` or another `404`
-     and on a transport error or `5xx` (not counted), and on `400
+     and on a transport error, `5xx` or `429` (not counted), and on `400
      routed_model_unpriced`, `400 invalid_video_input`, `401`, an open-hold
      answer without `hold_id`, or any other answer (counted; quarantined with
      its close at the journal retry limit). A close answered `404` (or another
      `4xx` other than `409`) is never sealed; it is retried and quarantined
      at the limit. A close answered `409` means the hold is already closed,
-     and is sealed. The
-     offline record, its close and its dispatch record seal together, the
-     offline record last. A record of a request in flight in this process
-     when the pass began (the in-flight set is read before the journal scan,
-     so a request that finishes during the pass is replayed from a fresh
-     scan), or younger than the routed grace window, waits. Offline records
-     replay after every other unsealed effect of a pass, on their own budget
-     of the pass limit, so they never delay other recovery; on a live or
-     adopted-peer pass a record whose last replay was an uncounted retry
-     (late admit disabled or missing, a transport error or `5xx` on the late
+     and is sealed. The offline record, its close and its dispatch record
+     seal together, the offline record last. A record of a request in flight
+     in this process when the pass began (the in-flight set is read before
+     the journal scan, so a request that finishes during the pass is
+     replayed from a fresh scan), or younger than the routed grace window
+     (`max(journal_recovery_grace_s, router_backend.timeout_s + 30 s)`),
+     waits; a backlog therefore settles about that window after the last
+     offline admit plus the replay time. Offline records replay after every
+     other unsealed effect of a pass, on their own budget, so they never
+     delay other recovery. Pacing (v0.9.184; was at most the pass limit,
+     sequentially): up to `recovery_batch_limit` (default `2000`, `[0,
+     100000]`, `0` = default) records per pass, `recovery_concurrency`
+     (default `4`, `[0, 32]`) at a time, started at most
+     `recovery_max_per_second` (default `50`, `[0, 1000]`) per second; the
+     first replay of a pass runs alone as a probe; the pass stops starting
+     replays at the first unavailable answer (transport, `5xx` or `429` on a
+     late admit or a close) and when too little of its deadline is left for
+     one to finish (`2 × routedBillingTimeout + 1 s`; with the 30 s recovery
+     pass and the main recovery work first, a pass replays for at most about
+     19 s, so at most about 950 records at the default rate); a replay (late admit and close) slower than 250 ms
+     halves the rate (not
+     below 5 per second) for the rest of the pass. While a pass both settled
+     records and left some pending, the next pass starts 1 s after it ends
+     (at most the recovery interval) instead of the interval; a pass whose
+     probe found the coordinator still down does not, so the first pass
+     after it returns may wait up to one interval. At the defaults a gateway
+     drains about 45 records per second: 3,600 records (a 3-minute outage
+     at 20 offline admits per second) settle about 80 s after the grace
+     window (an adopted peer journal drains slower, about 15 records per
+     second, on the 20 s peer sweep without drain mode), two short
+     coordinator write transactions per record (at most
+     about 100 per second per gateway, so per colour when both run), leaving
+     the coordinator's single writer free for most of each second. The
+     outage cap, not `max_open_holds_per_account`, usually bounds how many
+     requests an account is admitted offline: at the default
+     `max_credits_per_account` (1,000,000 credits) an account gets about 12
+     offline requests of 8,192 output tokens on a model whose output costs
+     10 credits a token (about 82,000 credits each), and hundreds on a cheap
+     one. On a live
+     or adopted-peer pass a record whose last replay was an uncounted retry
+     (late admit disabled or missing, an unavailable answer on the late
      admit or the close, or a hold found still in flight just before a bound
-     or zero close) sits out 1, 2,
-     4, ... up to 32 passes (this process's own startup pass replays it at
-     once). Exposure is released only once the
-     offline record's seal or quarantine is written. Journal space: an
+     or zero close) sits out 1, 2, 4, ... up to 32 passes (this process's
+     own startup pass replays it at once). Exposure is released only once
+     the offline record's seal or quarantine is written. Journal space: an
      unsealed or quarantined offline record pins its segment against Prune
      (as any unsealed effect does), and offline admits stop at half the
      journal byte cap, so offline records stay within the journal sizing of
      v0.9.149. The request-id dedupe index covers the records still in the
-     journal (its retention). Rollback (mandatory drain): before rolling a
-     gateway back to a build without offline admit, (1) set
-     `router_backend.offline_admit.enabled: false` (no new offline admits;
-     replay continues and the offline metrics stay printed while records
-     remain), (2) keep the coordinator's `routed_billing.late_admit.enabled`
-     on, (3) wait until `gateway_routed_offline_holds` reads `0` on every
-     colour (a colour that never saw an offline hold prints no such series;
-     treat a missing series as `0`; a client that stops reading with the
-     write-stall deadline disabled can hold a request, and so this gauge,
-     above `0` until TCP gives up), (4) remove the `router_backend.offline_admit` keys (an older
-     build refuses to start with them: strict decode), then roll back. If the
-     drain is skipped, the older build does not know `routed_offline_admit`
-     records. It re-drives their journaled closes as plain closes, gets
-     `404` from the coordinator (no such hold) and seals them, so a later
-     roll-forward finds no close and closes those requests at zero: their
-     usage is lost for good (each account at most its outage cap per
-     process). Because it counts the offline records against its per-pass
-     recovery limit and they sort oldest first, 100 or more of them stop it
-     from re-driving any effect journaled after them, so those failed inline
-     closes are reaped at their full bound. Records also stay unsealed while
-     the coordinator's late admit is off; operators should alert on
+     journal (its retention). Metrics (v0.9.184 adds the last four):
+     `gateway_routed_offline_admits_total{outcome}` (`admitted`,
+     `admitted_unlimited`, `admitted_free_access`, `refused_<reason>`),
+     `gateway_routed_late_admit_replays_total{disposition}`,
+     `gateway_routed_offline_exposure_credits`,
+     `gateway_routed_offline_holds`,
+     `gateway_routed_offline_overdraft_closes_total`,
+     `gateway_routed_offline_overdraft_credits_total`,
+     `gateway_routed_offline_class_units{class}`,
+     `gateway_routed_offline_replay_pending`,
+     `gateway_routed_offline_replay_rate_hz` and
+     `gateway_routed_offline_replay_passes_stopped_total{reason}`.
+     Rollback (mandatory drain): before rolling a gateway back to a build
+     without offline admit, (1) set `router_backend.offline_admit.enabled:
+     false` (no new offline admits; replay continues and the offline metrics
+     stay printed while records remain), (2) keep the coordinator's
+     `routed_billing.late_admit.enabled` on, (3) wait until
+     `gateway_routed_offline_holds` reads `0` on every colour (a colour that
+     never saw an offline hold prints no such series; treat a missing series
+     as `0`; a client that stops reading with the write-stall deadline
+     disabled can hold a request, and so this gauge, above `0` until TCP
+     gives up), (4) remove the `router_backend.offline_admit` keys (an older
+     build refuses to start with them: strict decode; a v0.9.150 build also
+     refuses the `recovery_*` keys), then roll back. If the drain is
+     skipped, the older build does not know `routed_offline_admit` records.
+     It re-drives their journaled closes as plain closes, gets `404` from the
+     coordinator (no such hold) and seals them, so a later roll-forward finds
+     no close and closes those requests at zero: their usage is lost for
+     good (each account at most its outage cap per process). Because it
+     counts the offline records against its per-pass recovery limit and they
+     sort oldest first, 100 or more of them stop it from re-driving any
+     effect journaled after them, so those failed inline closes are reaped
+     at their full bound. Rolling the coordinator back below SPEC-005
+     v0.6.81 while zero-bound class records are unsealed leaves them retried
+     toward quarantine (never sealed uncharged). Records also stay unsealed
+     while the coordinator's late admit is off; operators should alert on
      `gateway_routed_late_admit_replays_total{disposition="disabled"}` and
      `{disposition="not_found"}`.
    - After `admit` returns `{hold_id, bound_credits}`, the gateway writes a
      durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
      `model`, `funding`) before initiating the upstream HTTP request (`0` retries;
      `DisallowRedirects`; HTTPS non-loopback `base_url`).
-   - Journal size (v0.9.149): segments of at most
+   - Journal size (v0.9.149, retention v0.9.186): segments of at most
      `settlement.journal_segment_max_bytes` (16 MiB); fully sealed,
      quarantine-free segments other than the active one are pruned once last
-     written more than `settlement.journal_retention_hours` (6) ago; seal and
+     written more than `settlement.journal_retention_hours` (1) and 5 minutes
+     ago; seal and
      quarantine records in them for effects of kept segments are first
      written again to the active segment. Unsealed and quarantined effects,
      and the records that seal or quarantine a kept effect, are never lost. Past
      `settlement.journal_max_total_bytes` (512 MiB) the journal refuses records
      and routed requests fail closed (`503 routed_billing_unavailable`). The
-     defaults keep the retained journal at most about a third of the cap at
-     300,000 routed requests/day (arithmetic in the v0.9.149 change log).
+     defaults keep the retained journal under half of the cap at 300,000
+     routed requests an hour in the common case and 100,000 an hour in the
+     worst case (arithmetic in the v0.9.186 change log). Recovery answers from
+     an in-memory index of the journal, read from disk once at open and
+     checked against the directory before every scan (v0.9.186).
    - Pre-response upstream transport/timeout/status errors and explicit upstream error payloads with zero relayed choice content settle at `0` credits; valid responses lacking usable `usage` or post-dispatch/mid-response client disconnects without usage settle at `bound_credits`; client disconnects do not trip the circuit breaker. For plaintext requests a backend `408`, or a connection that breaks before the request body is fully sent, fails over, with one more attempt at the same upstream when no later one is usable; it does not trip the circuit breaker either. All attempts for one model share its one hold, which is closed once, and no attempt starts after upstream content was relayed. Transient inline close failures retry up to 3 times before persisting a durable `EffectRoutedClose` journal record for measured recovery. Startup journal recovery bypasses grace for `EffectRoutedDispatch` before listening, while periodic recovery skips live in-flight holds and respects `max(grace, router_backend.timeout_s + 30s)`.
 4. **Strict request/response allowlists and prefix-cache isolation.**
    - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped
      identically to `max_tokens`) and `stream_options`.
    - Outbound `routerBody` is rebuilt from a strict allowlist (mapping `max_tokens`
-     to `max_completion_tokens` clamped to model limit, setting `store: false`,
+     to `max_completion_tokens` clamped to model limit, or, when the client
+     names no output limit on the plaintext lane, `min(router_backend.default_omitted_max_output_tokens,
+     model limit)` for a model with a configured `max_output_tokens` (v0.9.191),
+     sent as the admit's `max_output_tokens_bound` and, after a balance clamp,
+     lowered to the hold's `max_output_tokens`, never above it; setting `store: false`,
      omitting `user`, emitting `stream_options: {"include_usage": true}` when
      streaming, and setting `prompt_cache_key` to a rotating per-credential HMAC
      domain tag). Only `Authorization`, `Content-Type`, and `Accept` headers are
@@ -7340,3 +7548,19 @@ The gateway's operator routes are authorized by an `Authorization: Bearer` key. 
 4. **Startup validation.** A configured `admin` key MUST hold at least 32 bytes. The three keys MUST differ from each other and from `coordinator.operator_key`, `coordinator.service_token`, `support.agent_token`, `support.approver_token` and the wallet session secrets (`auth.wallet_sessions.wallet_fingerprint_secret` and `bearer_hash_keys`). An `env:` reference that resolves to nothing is an error. A config that breaks one of these rules MUST fail load with a message that names the field and never the value.
 5. **Counters.** `/metrics` (internal readers) and `/admin/metrics` export, without any log line: `gateway_admin_auth_failures_total{class}` (requests refused for a missing or wrong bearer), `gateway_admin_legacy_key_accepted_total{class}` (requests authorized only by `coordinator.operator_key`) and the gauge `gateway_admin_legacy_key_enabled`. `class` is `admin`, `replication`, `read` or `tickets`. A refusal on the replication status route counts as `read`. A buyer route with an optional operator branch counts no failure.
 6. **Edge.** In the TEE production deployment (`deploy/tee/docker-compose.prod.yaml`) the public TLS origin forwards to the gateway, under `/admin`, only `/admin/tickets`, `/admin/tickets/*` and `GET` on `/admin/replication/status`, `/admin/signup-metrics`, `/admin/signups/summary` and `/admin/seller/analytics`. Forwarding does not change a route's key class: `/admin/seller/analytics` stays a general-class route. Every other `/admin/*` path answers `404` there. The instance origin (`:8080`) forwards `/healthz` and `/admin/*` and answers `404` for every other path. `scripts/check_tee_compose.py` enforces both lists. The standby deployment forwards `/healthz`, `/admin/replication/status` and `/admin/replication/promote` only, as before.
+
+## SPEC-006-R043 — Gated keys
+
+A gated key is limited, by code constants in the measured gateway and tee-router, to sealed chat with a fixed list of tee-router models. No database row, runtime policy, kill switch or env value can widen what it may do.
+
+1. **Format.** A gated key is `mp_gatedkey1` (the key prefix `mp_` and the 9-character marker `gatedkey1`) followed by 32 random bytes in unpadded base64url. The stored 12-character `key_hash_prefix` holds the whole marker. Every other key the gateway mints is drawn again while its random part would start with the marker, so no ordinary key carries it. The key validator, the support redaction patterns and the SDK key pattern accept it.
+2. **Minting.** Device sign-in (`SPEC-006-R040`) mints a gated key whenever the stored client name is `malibu-iphone`. The name is chosen by the caller of `start`; choosing it only adds the limits below. No other route mints a gated key.
+3. **Pre-ship check.** Before the first release with gated keys is deployed, `scripts/ops/gated_key_marker_check.py`, run against a read-only copy of every gateway database, MUST find no active key whose stored prefix starts with the marker; otherwise another marker is chosen.
+4. **Route allowlist.** A request that carries a gated key in any header or in the query string is refused with `403` `gated_key_forbidden` before any handler, unless it is exactly one of: `POST /v1/chat/completions`; `GET /v1/models`; `GET /v1/balance`; `GET /v1/plans/me`; `POST /auth/api-keys/{key_id}/revoke`. The check is a plain substring match on the gated prefix in every header value and in the raw and decoded query, by design: the gateway reads keys from several headers and cannot tell a credential from other text, so any request that carries the prefix anywhere (also in a `Referer`, a cookie or a user agent) is treated as gated, which only narrows it. An ordinary request that happens to carry the prefix is refused and can be sent without it. A table test covers every route the gateway router registers (the standby and replication listeners serve operator routes only and refuse a buyer key).
+5. **Chat.** A gated chat request MUST authenticate with the gated key as its bearer and MUST be sealed (EHBP, `chat_completions` family). Its model MUST be on the code-constant gated model list (`deepseek-v4.1-flash-1214-uncensored-tee`); any other model, plaintext or relay-blind is refused before billing with `403` `gated_key_forbidden`; an EHBP family header other than `chat_completions` gets the usual `400` `invalid_ehbp_family` first.
+6. **Listed models.** For every key, a listed model, named directly, through a models-configuration alias or through a reasoning alias, is served only through a route whose upstream is exactly the measured tee-router listener (`http://127.0.0.1:18443`, a code constant). With no such route the request gets `503` `tee_route_unavailable` (the code of every TEE model without an attested route) before billing, whatever the models configuration or the sealed-only setting says; a plaintext request for it with any other key gets `400` `ehbp_required` (a gated key gets `403`, item 5).
+7. **Account routes.** A gated key is never rotated (`POST /auth/api-keys` answers `403`), cannot look up or approve a device code, and revokes only itself.
+8. **Hop markers.** The gateway sends `X-Malibu-Gated-Key: 1` to tee-router for every gated request and for no other. tee-router treats any non-empty value as gated; the header only adds limits. tee-router answers every gated request with `X-Malibu-Gated-Applied` set to a code-constant value, which changes whenever the limits it applies change, and never copies that header from upstream; a gated response without it closes the hold at zero, counts against the route's breaker and gets `503` `safety_check_unavailable`, and its body is never relayed. tee-router refuses, with `400` `gated_parameter_unsupported` and before any upstream call, a gated request that is not sealed chat completions, that carries a top-level field outside `model`, `messages`, `stream`, `stream_options`, `max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `stop`, `seed`, `frequency_penalty`, `presence_penalty`, `reasoning_effort`, `n` and `logprobs` (matched exactly, so case variants are refused), that asks for `n` other than 1 or for `logprobs`, or whose messages are not plain-text `content` (with optional `name`) from the `system`, `developer`, `user` or `assistant` role.
+9. **Refusals passed on.** For a gated request the gateway answers tee-router's own plaintext refusals with the same status and code in its usual error envelope (`retryable`, and `Retry-After` for the retryable one): `400` with `content_policy_violation`, `context_too_long`, `unsupported_language` or `gated_parameter_unsupported`, and `503` `safety_check_unavailable` (retryable). tee-router emits these codes once its gated checks need them; the gateway already passes them on. The hold of a `400` closes at zero with the reason any upstream `400` uses (`upstream_rejected`). A `503` `safety_check_unavailable` closes at zero like any upstream error and is not counted against the routed backend's breaker. Upstream error bodies are sealed, so their codes cannot be read or imitated at the gateway. For any other key these bodies are scrubbed as before.
+10. **Telemetry.** Demand telemetry (demand events, funnel and public model statistics) is suppressed for every gated request, allowed or refused.
+11. **Concurrency.** At most 2 gated chat requests per account run at once (an in-memory limit per gateway); more get `429` `gated_key_concurrency_limit` with `Retry-After: 1`.

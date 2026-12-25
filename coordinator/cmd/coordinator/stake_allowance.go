@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
@@ -12,6 +13,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/augstar/macprovider-coordinator/internal/rewards"
 	"github.com/augstar/macprovider-coordinator/internal/stakeallowance"
+	prom "github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 )
 
@@ -158,6 +160,13 @@ func startAllowanceRefresher(ctx context.Context, store *billing.Store, source b
 			} else if closed > 0 {
 				logger.Info().Int64("closed", closed).Msg("stale allowance holds closed")
 			}
+			// The per-(account, day) allowance totals are a cache of sums;
+			// days past the keep window are never read on the admit path.
+			if pruned, err := store.PruneAllowanceDayTotals(tickCtx, time.Now().UTC(), 5000); err != nil {
+				logger.Warn().Err(err).Msg("allowance day totals prune failed")
+			} else if pruned > 0 {
+				logger.Debug().Int64("pruned", pruned).Msg("allowance day totals pruned")
+			}
 			created, totals, err := store.RefreshAllowanceDay(tickCtx, time.Now().UTC(), source, policy)
 			switch {
 			case errors.Is(err, billing.ErrAllowanceStakeSourceUnavailable):
@@ -197,4 +206,53 @@ func withStakeAllowance(base, stake http.Handler) http.Handler {
 	mux.Handle(stakeallowance.Prefix, stake)
 	mux.Handle("/", base)
 	return mux
+}
+
+// registerAllowanceDayTotalsMetrics exposes how allowance balances were
+// answered: from the O(1) per-(account, day) totals row, by seeding it inside
+// an admit transaction, or by the full sums on a read path with no row. A
+// steady state is almost all hits; seeds track first admits per account and
+// day; fallbacks count only days with a grant on read paths, so a rising
+// hits/(hits+seeds+fallbacks) gap is the signal, not no_grant traffic.
+func registerAllowanceDayTotalsMetrics(reg prom.Registerer) {
+	counter := func(name, help string, read func(billing.AllowanceDayTotalsStats) uint64) {
+		reg.MustRegister(prom.NewCounterFunc(prom.CounterOpts{Name: name, Help: help}, func() float64 {
+			return float64(read(billing.AllowanceDayTotalsCounters()))
+		}))
+	}
+	counter("coordinator_allowance_day_totals_hits_total",
+		"Allowance balances answered from the per-(account, day) totals row.",
+		func(s billing.AllowanceDayTotalsStats) uint64 { return s.Hits })
+	counter("coordinator_allowance_day_totals_seeds_total",
+		"Per-(account, day) allowance totals rows seeded from the sums inside an admit transaction.",
+		func(s billing.AllowanceDayTotalsStats) uint64 { return s.Seeds })
+	counter("coordinator_allowance_day_totals_fallbacks_total",
+		"Allowance balances for a day with a grant answered by the full sums because no totals row existed (read paths only; admits seed instead).",
+		func(s billing.AllowanceDayTotalsStats) uint64 { return s.Fallbacks })
+	counter("coordinator_allowance_day_totals_no_grant_total",
+		"Allowance balances for a day without a grant, answered by empty index-range sums (ordinary prepaid traffic; not a cache miss).",
+		func(s billing.AllowanceDayTotalsStats) uint64 { return s.NoGrant })
+	counter("coordinator_allowance_day_totals_pruned_total",
+		"Per-(account, day) allowance totals rows pruned past the keep window.",
+		func(s billing.AllowanceDayTotalsStats) uint64 { return s.Pruned })
+}
+
+// registerMoneyDBSizeMetrics exposes the on-disk size of the money database
+// and its WAL, read by stat at scrape time (no SQL, no lock), so disk growth
+// can be alerted on before it fills the volume.
+func registerMoneyDBSizeMetrics(reg prom.Registerer, dbPath string) {
+	if dbPath == "" {
+		return
+	}
+	gauge := func(name, help, path string) {
+		reg.MustRegister(prom.NewGaugeFunc(prom.GaugeOpts{Name: name, Help: help}, func() float64 {
+			fi, err := os.Stat(path)
+			if err != nil {
+				return 0
+			}
+			return float64(fi.Size())
+		}))
+	}
+	gauge("coordinator_money_db_size_bytes", "Size in bytes of the coordinator money SQLite database file.", dbPath)
+	gauge("coordinator_money_db_wal_size_bytes", "Size in bytes of the coordinator money SQLite WAL file (0 when absent).", dbPath+"-wal")
 }

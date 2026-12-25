@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 )
 
 // With features.ehbp.tee_sealed_only on, a "-tee" model is served only sealed (EHBP, RFC 9458) to its attested TEE
@@ -21,7 +22,11 @@ import (
 // YAML that says which models are TEE-routed is not measured; so the slug
 // itself is the commitment: a model whose id, alias or requested name ends
 // in "-tee" must be TEE-routed, and a plaintext request for it is refused
-// before any routing decision.
+// before any routing decision. Only buyer-facing names count: upstream_id
+// is the backend's own model name (a backend may call a model "-TEE" while
+// the route is a plain, non-TEE product), so it does not make a route
+// TEE-only; an explicit TEE route (ehbp_enabled with ehbp_upstream_url)
+// does, whatever its names.
 const (
 	teeSlugSuffix         = "-tee"
 	errCodeEHBPRequired   = "ehbp_required"
@@ -32,9 +37,11 @@ func isTEESlug(model string) bool {
 	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), teeSlugSuffix)
 }
 
-// modelConfigIsTEEOnly reports whether m must be served only by its TEE route.
+// modelConfigIsTEEOnly reports whether m must be served only by its TEE route:
+// it is TEE-routed, or its id or an alias ends in "-tee". upstream_id is not
+// considered (see above).
 func modelConfigIsTEEOnly(m config.RouterBackendModelConfig) bool {
-	if isTEERoutedModel(m) || isTEESlug(m.ID) || isTEESlug(m.UpstreamID) {
+	if isTEERoutedModel(m) || isTEESlug(m.ID) {
 		return true
 	}
 	for _, a := range m.Aliases {
@@ -54,6 +61,11 @@ func (s *Server) teeSealedOnlyEnabled() bool {
 // refused: features.ehbp.tee_sealed_only is on and the name is a -tee slug,
 // or it resolves (directly or through a reasoning alias) to a TEE-only route.
 func (s *Server) modelRequiresSealedTEE(ctx context.Context, model string) bool {
+	// A gated-key model is served only by its tee-router route, whatever
+	// the sealed-only setting or the models configuration says.
+	if s.resolvesToGatedModel(ctx, model) {
+		return true
+	}
 	if !s.teeSealedOnlyEnabled() {
 		return false
 	}
@@ -217,4 +229,37 @@ func (s *Server) fetchUpstreamEvidence(ctx context.Context, m config.RouterBacke
 		return 0, nil, errEHBPAttestationUpstream
 	}
 	return http.StatusOK, body, nil
+}
+
+// resolvesToGatedModel reports whether model names a gated-key model
+// directly, through a models-configuration alias, or through a reasoning
+// alias. Such a model is served only by its tee-router route.
+func (s *Server) resolvesToGatedModel(ctx context.Context, model string) bool {
+	if gatedkey.ModelListed(model) {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	if s.routerBackend != nil {
+		if m, ok := s.routerBackend.matchModel(model); ok && gatedkey.ModelListed(m.ID) {
+			return true
+		}
+	}
+	// An effort suffix on a listed id counts even when no route or
+	// coordinator listing would resolve it.
+	if base, _, ok := config.ParseReasoningEffortAlias(model); ok && gatedkey.ModelListed(base) {
+		return true
+	}
+	if base, _, ok := s.resolveReasoningModelAlias(ctx, model); ok {
+		if gatedkey.ModelListed(base) {
+			return true
+		}
+		if s.routerBackend != nil {
+			if m, ok := s.routerBackend.matchModel(base); ok && gatedkey.ModelListed(m.ID) {
+				return true
+			}
+		}
+	}
+	return false
 }

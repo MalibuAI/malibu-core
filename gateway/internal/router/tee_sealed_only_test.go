@@ -91,7 +91,8 @@ func TestModelConfigIsTEEOnly(t *testing.T) {
 		{"id suffix", config.RouterBackendModelConfig{ID: "m-tee", UpstreamID: "m"}, true},
 		{"id suffix upper case", config.RouterBackendModelConfig{ID: "M-TEE"}, true},
 		{"id suffix with whitespace", config.RouterBackendModelConfig{ID: " m-tee "}, true},
-		{"upstream_id suffix", config.RouterBackendModelConfig{ID: "m", UpstreamID: "vendor/m-tee"}, true},
+		{"upstream_id suffix alone", config.RouterBackendModelConfig{ID: "m", UpstreamID: "vendor/m-TEE"}, false},
+		{"upstream_id suffix on a tee-routed model", config.RouterBackendModelConfig{ID: "m", UpstreamID: "vendor/m-TEE", EHBPEnabled: true, EHBPUpstreamURL: "https://tee.example"}, true},
 		{"alias suffix", config.RouterBackendModelConfig{ID: "m", UpstreamID: "m", Aliases: []string{"m-alt", "m-Tee"}}, true},
 		{"alias without suffix", config.RouterBackendModelConfig{ID: "m", UpstreamID: "m", Aliases: []string{"m-alt", "tee-m"}}, false},
 		{"tee routed, no suffix", config.RouterBackendModelConfig{ID: "vault", EHBPEnabled: true, EHBPUpstreamURL: "https://tee.example"}, true},
@@ -205,7 +206,7 @@ func TestPlainRequestForTEEOnlyModelRefused(t *testing.T) {
 				MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: plain.URL,
 			},
 			{
-				ID: "upstreamed", UpstreamID: "vendor/upstreamed-tee",
+				ID: "upstreamed", UpstreamID: "vendor/Upstreamed-TEE",
 				MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: plain.URL,
 			},
 			{ID: "plain-only", UpstreamID: "plain-only", MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: plain.URL},
@@ -237,7 +238,6 @@ func TestPlainRequestForTEEOnlyModelRefused(t *testing.T) {
 		{"tee-routed without suffix on responses", "/v1/responses", `{"model":"vault","input":"secret"}`},
 		{"model whose alias is -tee, by id", "/v1/chat/completions", chat("aliased")},
 		{"model whose alias is -tee, by alias", "/v1/chat/completions", chat("aliased-tee")},
-		{"upstream_id ends in -tee", "/v1/chat/completions", chat("upstreamed")},
 		{"reasoning alias of -tee slug", "/v1/chat/completions", chat("secure-tee-high")},
 		{"reasoning alias of tee-routed model", "/v1/chat/completions", chat("vault-high")},
 		{"model array with -tee first", "/v1/chat/completions", `{"models":["secure-tee","plain-only"],"messages":[{"role":"user","content":"secret"}]}`},
@@ -258,6 +258,12 @@ func TestPlainRequestForTEEOnlyModelRefused(t *testing.T) {
 	rec := post("/v1/chat/completions", chat("plain-only"))
 	if rec.Code != http.StatusOK || plainHits.Load() != 1 || teeHits.Load() != 0 {
 		t.Fatalf("plain-only: status=%d plain=%d tee=%d body=%s", rec.Code, plainHits.Load(), teeHits.Load(), rec.Body.String())
+	}
+	// upstream_id is the backend's name, not a buyer-facing one: a plain
+	// route whose upstream_id ends in -TEE is still served in plain.
+	rec = post("/v1/chat/completions", chat("upstreamed"))
+	if rec.Code != http.StatusOK || plainHits.Load() != 2 || teeHits.Load() != 0 {
+		t.Fatalf("upstreamed: status=%d plain=%d tee=%d body=%s", rec.Code, plainHits.Load(), teeHits.Load(), rec.Body.String())
 	}
 }
 

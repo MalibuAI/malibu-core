@@ -109,6 +109,52 @@ func TestPrivacyClassEnabledRequiresRelayBlind(t *testing.T) {
 	}
 }
 
+// SPEC-049-R020 v0.11.0: the code_bound_attested string set defaults to
+// 0.5.0 and accepts only the two named sets.
+func TestPrivacyClassCodeBoundDisclosureStrings(t *testing.T) {
+	cfg := validTestConfig()
+	if cfg.Features.PrivacyClass.CodeBoundDisclosureStrings != "" {
+		t.Fatalf("default=%q, want empty (0.5.0)", cfg.Features.PrivacyClass.CodeBoundDisclosureStrings)
+	}
+	for _, ok := range []string{"", PrivacyDisclosureStringsV050, PrivacyDisclosureStringsV0110} {
+		cfg.Features.PrivacyClass.CodeBoundDisclosureStrings = ok
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"0.11", "v0.11.0", "0.10.3", "latest", " 0.11.0"} {
+		cfg.Features.PrivacyClass.CodeBoundDisclosureStrings = bad
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "features.privacy_class.code_bound_disclosure_strings") {
+			t.Fatalf("%q: err=%v", bad, err)
+		}
+	}
+	raw := `
+auth:
+  key_hash_secret: "0123456789abcdef0123456789abcdef"
+  demo:
+    signing_secret: "fedcba9876543210fedcba9876543210"
+  oauth:
+    github:
+      client_id: "id"
+      client_secret: "secret"
+coordinator:
+  operator_key: "operator-key-0123456789abcdef"
+  service_token: "service-token-0123456789abcdef"
+limits:
+  request_body_bytes: 524288
+features:
+  privacy_class:
+    code_bound_disclosure_strings: "0.11.0"
+`
+	loaded, err := Load(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if !loaded.Features.PrivacyClass.Enabled || loaded.Features.PrivacyClass.CodeBoundDisclosureStrings != PrivacyDisclosureStringsV0110 {
+		t.Fatalf("loaded privacy_class=%+v", loaded.Features.PrivacyClass)
+	}
+}
+
 func TestRelayBlindRequestsDisabledDoesNotRequireBounds(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Features.PrivacyClass.Enabled = false
@@ -477,8 +523,8 @@ func TestSettlementJournalDefaults(t *testing.T) {
 	if cfg.Settlement.JournalMaxTotalBytes != 512<<20 {
 		t.Fatalf("JournalMaxTotalBytes=%d want 512MiB", cfg.Settlement.JournalMaxTotalBytes)
 	}
-	if cfg.Settlement.JournalRetentionHours != 6 {
-		t.Fatalf("JournalRetentionHours=%d want 6", cfg.Settlement.JournalRetentionHours)
+	if cfg.Settlement.JournalRetentionHours != 1 {
+		t.Fatalf("JournalRetentionHours=%d want 1", cfg.Settlement.JournalRetentionHours)
 	}
 	if cfg.Settlement.JournalRecoveryIntervalSeconds != 30 {
 		t.Fatalf("JournalRecoveryIntervalSeconds=%d want 30", cfg.Settlement.JournalRecoveryIntervalSeconds)
@@ -1381,6 +1427,101 @@ router_backend:
 		}
 		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 			t.Fatalf("%q: want error %q, got %v", tc.extra, tc.wantErr, err)
+		}
+	}
+}
+
+func TestCoordinatorPayoutTokenValidation(t *testing.T) {
+	long := "0123456789abcdefABCDEFghijklmnop"
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{"unset", func(c *Config) {}, ""},
+		{"set", func(c *Config) { c.Coordinator.PayoutToken = long }, ""},
+		{"short", func(c *Config) { c.Coordinator.PayoutToken = long[1:] }, "at least 32 bytes"},
+		{"repetitive", func(c *Config) { c.Coordinator.PayoutToken = strings.Repeat("ab", MinPayoutTokenBytes) }, "too repetitive"},
+		{"equal to support agent token", func(c *Config) {
+			c.Support.AgentToken = long
+			c.Coordinator.PayoutToken = long
+		}, "coordinator.payout_token"},
+		{"equal to key hash secret", func(c *Config) {
+			c.Auth.KeyHashSecret = long
+			c.Coordinator.PayoutToken = long
+		}, "coordinator.payout_token"},
+		{"equal to service token", func(c *Config) {
+			c.Coordinator.ServiceToken = long
+			c.Coordinator.PayoutToken = long + " "
+		}, "must differ from coordinator.service_token"},
+		{"equal to operator key", func(c *Config) {
+			c.Coordinator.OperatorKey = long
+			c.Coordinator.PayoutToken = long
+		}, "must differ from coordinator.operator_key"},
+		{"equal to admin key", func(c *Config) {
+			c.Admin.OperatorKey = long
+			c.Coordinator.PayoutToken = long
+		}, "coordinator.payout_token"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+	cfg := validTestConfig()
+	if got := cfg.Coordinator.PayoutRouteBearer(); got != cfg.Coordinator.ServiceToken {
+		t.Fatalf("unset bearer = %q", got)
+	}
+	cfg.Coordinator.PayoutToken = " " + long + " "
+	if got := cfg.Coordinator.PayoutRouteBearer(); got != long {
+		t.Fatalf("set bearer = %q", got)
+	}
+}
+
+func TestCoordinatorPayoutTokenOptionalEnv(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.Coordinator.PayoutToken = "env:GW_TEST_PAYOUT_TOKEN_OPT"
+	os.Unsetenv("GW_TEST_PAYOUT_TOKEN_OPT")
+	if err := cfg.resolveEnv(); err == nil || !strings.Contains(err.Error(), "coordinator.payout_token references env:GW_TEST_PAYOUT_TOKEN_OPT but the environment variable is unset") {
+		t.Fatalf("unset env: %v", err)
+	}
+	t.Setenv("GW_TEST_PAYOUT_TOKEN_OPT", "")
+	cfg.Coordinator.PayoutToken = "env:GW_TEST_PAYOUT_TOKEN_OPT"
+	if err := cfg.resolveEnv(); err != nil || cfg.Coordinator.PayoutToken != "" {
+		t.Fatalf("empty env: err=%v token set=%v", err, cfg.Coordinator.PayoutToken != "")
+	}
+	long := strings.Repeat("q", MinPayoutTokenBytes)
+	t.Setenv("GW_TEST_PAYOUT_TOKEN_OPT", long)
+	cfg.Coordinator.PayoutToken = "env:GW_TEST_PAYOUT_TOKEN_OPT"
+	if err := cfg.resolveEnv(); err != nil || cfg.Coordinator.PayoutToken != long {
+		t.Fatalf("set env: err=%v", err)
+	}
+}
+
+func TestInflightRequestBodyBytesAndDemandRetentionDefaults(t *testing.T) {
+	cfg := Default()
+	if cfg.Limits.InflightRequestBodyBytes != 192<<20 {
+		t.Fatalf("InflightRequestBodyBytes=%d want 192 MiB", cfg.Limits.InflightRequestBodyBytes)
+	}
+	if cfg.Storage.DemandRetentionHours != 24 {
+		t.Fatalf("DemandRetentionHours=%d want 24", cfg.Storage.DemandRetentionHours)
+	}
+	for name, v := range map[string]int64{"below one body": validTestConfig().Limits.RequestBodyBytes - 1, "above 16 GiB": 16<<30 + 1} {
+		bad := validTestConfig()
+		bad.Limits.InflightRequestBodyBytes = v
+		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "inflight_request_body_bytes") {
+			t.Fatalf("%s: Validate()=%v want inflight_request_body_bytes rejection", name, err)
 		}
 	}
 }

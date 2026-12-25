@@ -26,7 +26,7 @@ func TestGatewayProxiesUnlimitedCardRoutes(t *testing.T) {
 	})}
 	h, store, _, cfg := newRetryHarness(t, client, nil)
 	key := createAccountAndKey(t, store, cfg, "acct_card_buyer")
-	routes := []string{"checkout", "cancel", "seats", "portal", "activate"}
+	routes := []string{"checkout", "cancel", "resume", "seats", "portal", "activate"}
 	for _, r := range routes {
 		req := httptest.NewRequest(http.MethodPost, "/v1/plans/unlimited/"+r, strings.NewReader(`{}`))
 		req.Header.Set("Authorization", "Bearer "+key)

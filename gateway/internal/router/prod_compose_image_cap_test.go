@@ -60,6 +60,9 @@ func prodGatewayYAMLForTest(t *testing.T, fragment string) string {
 			v = cert.KeyBase64()
 		case strings.HasSuffix(m[1], "_URL"):
 			v = "https://proxy.example.test:8443"
+		case m[1] == "COORDINATOR_PAYOUT_TOKEN":
+			// The payout token must pass the entropy check.
+			v = strings.Repeat("0123456789abcdef", 4)
 		}
 		t.Setenv(m[1], v)
 	}

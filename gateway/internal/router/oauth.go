@@ -532,6 +532,10 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
+	if gatedRequest(r.Context()) || auth.IsGatedKey(bearerTokenOf(r)) {
+		writeGatedKeyForbidden(w, "This key cannot be rotated; sign in again for a new one")
+		return
+	}
 	validation, ok := s.requireBearer(w, r)
 	if !ok {
 		return
@@ -588,6 +592,11 @@ func (s *Server) handleAPIKeyAction(w http.ResponseWriter, r *http.Request) {
 	}
 	validation, ok := s.requireBearer(w, r)
 	if !ok {
+		return
+	}
+	// A gated key revokes only itself: refused before any lock or lookup.
+	if keyID != validation.KeyID && (gatedRequest(r.Context()) || auth.IsGatedKey(bearerTokenOf(r))) {
+		writeGatedKeyForbidden(w, "This key can only revoke itself")
 		return
 	}
 	unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)

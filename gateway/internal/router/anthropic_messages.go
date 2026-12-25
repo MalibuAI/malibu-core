@@ -3248,7 +3248,7 @@ func anthropicErrorTypeFromOpenAI(openAIType, code string) string {
 	switch code {
 	case "quota_exhausted", "provisional_quota_exceeded", "allowance_exhausted", "rate_limited", "routed_backend_busy", "wallet_session_rate_limited", "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "plan_slow_lane_paced", "demo_concurrency_exceeded":
 		return "rate_limit_error"
-	case "no_provider_available", "routed_backend_unavailable", "provider_unavailable", "engine_unavailable", "overloaded_error", "unlimited_capacity_unavailable":
+	case "no_provider_available", "routed_backend_unavailable", "provider_unavailable", "engine_unavailable", "overloaded_error", "unlimited_capacity_unavailable", "gateway_busy":
 		return "overloaded_error"
 	default:
 		return "api_error"
@@ -4020,6 +4020,7 @@ func prependAnthropicCacheSalt(msgs []map[string]any, cacheSalt string) []map[st
 // token estimate matching Anthropic's {"input_tokens": N} schema across
 // system, messages, tools, and thinking blocks (#155).
 func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	setNoStoreHeaders(w.Header())
 	w.Header().Add("Vary", "Authorization")
 	w.Header().Add("Vary", "X-Api-Key")
@@ -4071,7 +4072,11 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	// count_tokens answers locally and has no admission phase, but its
+	// upload gets the same ceiling as the same body sent to /v1/messages,
+	// counted from this handler's start.
+	bodyNotAfter := start.Add(s.policy().CoordinatorAdmissionTimeout() - inferenceBodyAdmissionReserve)
+	body, err := s.readInferenceRequestBody(w, r, r.Body, limit, bodyNotAfter)
 	if err != nil {
 		writeAnthropicRequestBodyReadError(w, err)
 		return

@@ -41,6 +41,8 @@
           }
         }
       ]
-    }
+    },
+    {"bug_description": "Planted defect: offline admit ignores an earlier ambiguous first admit of the request id.", "expected_violation": "NoOfflineAdmitAfterAmbiguousAdmit", "override_actions": [{"name": "RoutedOfflineAdmitJournal", "guard": "quota_mode == 'prepaid_allowance' and not slot_held and not unlimited_slot_held and stream_state == 'open' and settlement_state == 'open' and served_path == 'none' and offline_record == 'none'", "updates": {"offline_record": "'journaled'", "settlement_state": "'held'"}}]},
+    {"bug_description": "Planted defect: only a journaled cancel blocks offline admit; a skipped cancel does not.", "expected_violation": "NoOfflineAdmitAfterAmbiguousAdmit", "override_actions": [{"name": "RoutedOfflineAdmitJournal", "guard": "quota_mode == 'prepaid_allowance' and not slot_held and not unlimited_slot_held and stream_state == 'open' and settlement_state == 'open' and served_path == 'none' and offline_record == 'none' and ambiguous_admit != 'cancel_journaled'", "updates": {"offline_record": "'journaled'", "settlement_state": "'held'"}}]}
   ]
 }

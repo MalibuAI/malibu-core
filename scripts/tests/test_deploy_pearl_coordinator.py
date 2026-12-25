@@ -825,6 +825,10 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "log_path = pathlib.Path(os.environ['FAKE_SYSTEMD_LOG'])\n"
             "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
             "cmd, unit = sys.argv[1], sys.argv[-1]\n"
+            "sandbox = {'ProtectSystem': 'strict', 'ProtectHome': 'yes', 'PrivateTmp': 'yes', 'ReadWritePaths': '/data/a /data/b', 'ReadOnlyPaths': '', 'InaccessiblePaths': ''}\n"
+            "if cmd == 'show' and sys.argv[3] in sandbox:\n"
+            "    print(sandbox[sys.argv[3]])\n"
+            "    sys.exit(0)\n"
             "if cmd == 'show':\n"
             "    n = state.setdefault('_nrestarts', 0)\n"
             "    if os.environ.get('FAKE_CRASHLOOP') == '1' and state.get(unit, {}).get('active') == 'active':\n"
@@ -874,8 +878,10 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
         (fake_bin / "chown").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (fake_bin / "systemd-run").write_text(
             "#!/usr/bin/env python3\n"
-            "import subprocess, sys\n"
+            "import json, os, subprocess, sys\n"
             "args = sys.argv[1:]\n"
+            "with open(os.environ['FAKE_SYSTEMD_LOG'] + '.run', 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
             "while args and args[0].startswith('-'):\n"
             "    flag = args.pop(0)\n"
             "    if flag == '-p' and args:\n"
@@ -1177,6 +1183,110 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             assert isinstance(opt_mp, pathlib.Path) and isinstance(var_db, pathlib.Path)
             self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
             self.assertEqual(list(var_db.glob("*.bak-pre-*")), [])
+
+    def _configure_witness(self, h: dict[str, object]) -> pathlib.Path:
+        opt_mp, var_db = h["opt_mp"], h["var_db"]
+        assert isinstance(opt_mp, pathlib.Path) and isinstance(var_db, pathlib.Path)
+        witness_dir = var_db / "witness"
+        witness_dir.mkdir()
+        witness = witness_dir / "manifest-witness.json"
+        witness.write_text("{}\n", encoding="utf-8")
+        with (opt_mp / "coordinator.yaml").open("a", encoding="utf-8") as f:
+            f.write(f"trusted_pools:\n  enabled: true\n  manifest_acceptance_witness_path: {witness}  # high-water\n")
+        return witness
+
+    def _assert_refused_before_stop(self, h: dict[str, object], proc: subprocess.CompletedProcess[str]) -> None:
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("nothing was stopped", proc.stderr)
+        log = pathlib.Path(str(h["log_file"]))
+        calls = log.read_text(encoding="utf-8") if log.exists() else ""
+        self.assertNotIn("stop macprovider-coordinator.service", calls)
+        self.assertNotIn("restart macprovider-coordinator.service", calls)
+        opt_mp = h["opt_mp"]
+        assert isinstance(opt_mp, pathlib.Path)
+        self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_unreadable_manifest_witness_aborts_before_anything_is_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp))
+            witness = self._configure_witness(h)
+            witness.chmod(0o000)
+            proc = self._run_remote(h)
+            self.assertIn(f"service user cannot read {witness}", proc.stderr)
+            self._assert_refused_before_stop(h, proc)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_unwritable_manifest_witness_directory_aborts_before_anything_is_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp))
+            witness = self._configure_witness(h)
+            witness.parent.chmod(0o500)
+            try:
+                proc = self._run_remote(h)
+            finally:
+                witness.parent.chmod(0o700)
+            self.assertIn(f"service user cannot write to {witness.parent}", proc.stderr)
+            self._assert_refused_before_stop(h, proc)
+
+    def test_readable_or_missing_manifest_witness_deploys(self) -> None:
+        for missing in (False, True):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                h = self._prepare_harness(pathlib.Path(tmp), hold_stats_sidecar=False)
+                witness = self._configure_witness(h)
+                if missing:
+                    witness.unlink()
+                proc = self._run_remote(h)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_overlay_manifest_witness_path_wins_over_the_base_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), hold_stats_sidecar=False)
+            self._configure_witness(h).chmod(0o000)
+            root = h["root"]
+            assert isinstance(root, pathlib.Path)
+            overlay = root / "etc_macprovider" / "coordinator.pearl-overlays.yaml"
+            overlay.write_text('trusted_pools:\n  manifest_acceptance_witness_path: ""\n', encoding="utf-8")
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_binary_that_checks_the_witness_itself_is_trusted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), hold_stats_sidecar=False)
+            self._configure_witness(h).chmod(0o000)
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "manifest witness: not used" >&2; echo "boot: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_pre_stop_checks_run_under_the_live_unit_restrictions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), hold_stats_sidecar=False)
+            self._configure_witness(h)
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            runs = [json.loads(line) for line in pathlib.Path(f"{h['log_file']}.run").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(runs), 2)
+            for args in runs:
+                self.assertIn("ProtectSystem=strict", args)
+                self.assertIn("ProtectHome=yes", args)
+                self.assertIn("ReadWritePaths=/data/a /data/b", args)
+                self.assertIn("PrivateTmp=yes", args)
+                self.assertIn(f"WorkingDirectory={h['opt_mp']}", args)
+                # An unset property is left out, not passed on empty.
+                self.assertFalse([a for a in args if a.startswith(("ReadOnlyPaths", "InaccessiblePaths"))])
+
+    def test_manifest_witness_is_checked_as_the_service_user(self) -> None:
+        body = _extract_remote_rollout_body(DEPLOY_SCRIPT.read_text(encoding="utf-8"))
+        check = body[body.index('if [ -n "$witness_path" ]') : body.index('stamp="$(date')]
+        self.assertIn("systemd-run", check)
+        self.assertIn("-p User=macprovider -p Group=macprovider", check)
 
     def test_binary_without_validate_boot_falls_back_to_validate_config_with_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

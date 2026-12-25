@@ -22,6 +22,7 @@ import (
 type UnlimitedCard interface {
 	CreateUnlimitedCheckout(ctx context.Context, req prepaid.UnlimitedCheckoutRequest) (prepaid.UnlimitedCheckoutResult, error)
 	CancelUnlimited(ctx context.Context, accountID string) error
+	ResumeUnlimited(ctx context.Context, accountID string) error
 	ChangeUnlimitedSeats(ctx context.Context, accountID string, seats int) (string, error)
 	CreateUnlimitedPortal(ctx context.Context, accountID, returnURL string) (string, error)
 }
@@ -92,7 +93,9 @@ func (h *Handler) serveUnlimited(w http.ResponseWriter, r *http.Request, route s
 	case "checkout":
 		h.handleUnlimitedCheckout(w, r, accountID)
 	case "cancel":
-		h.handleUnlimitedCancel(w, r, accountID)
+		h.handleUnlimitedRenewal(w, r, accountID, "cancel")
+	case "resume":
+		h.handleUnlimitedRenewal(w, r, accountID, "resume")
 	case "seats":
 		h.handleUnlimitedSeats(w, r, accountID)
 	case "portal":
@@ -139,7 +142,10 @@ func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, er
 	if writePromoError(w, err) {
 		return
 	}
+	var paused *billing.CardPaymentsPausedError
 	switch {
+	case errors.As(err, &paused):
+		writeError(w, http.StatusForbidden, "permission_error", billing.CardPaymentsPausedCode, paused.Message())
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
 	case errors.Is(err, billing.ErrPlanIdempotencyConflict):
@@ -162,6 +168,8 @@ func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, er
 		writeError(w, http.StatusConflict, "invalid_request_error", "seats_unavailable_in_trial", "Seats can change once the trial has ended")
 	case errors.Is(err, prepaid.ErrUnlimitedNoSubscription):
 		writeError(w, http.StatusNotFound, "invalid_request_error", "plan_not_found", "No active Unlimited card subscription")
+	case errors.Is(err, prepaid.ErrUnlimitedNotResumable):
+		writeError(w, http.StatusConflict, "invalid_request_error", "plan_not_resumable", "Renewal cannot be turned back on for this subscription")
 	case errors.Is(err, prepaid.ErrUnlimitedNoCustomer):
 		writeError(w, http.StatusNotFound, "invalid_request_error", "billing_portal_unavailable", "No card billing account yet")
 	case errors.Is(err, prepaid.ErrUnlimitedCardUnavailable), errors.Is(err, billing.ErrUnlimitedCardRevocationOff):
@@ -329,13 +337,18 @@ func (h *Handler) writeSummary(w http.ResponseWriter, accountID string, now time
 	return summary, true
 }
 
-func (h *Handler) handleUnlimitedCancel(w http.ResponseWriter, r *http.Request, accountID string) {
+// handleUnlimitedRenewal turns renewal off (cancel) or back on (resume).
+func (h *Handler) handleUnlimitedRenewal(w http.ResponseWriter, r *http.Request, accountID, op string) {
 	var req struct{}
 	if !decodeUnlimitedBody(w, r, &req) || h.cardUnavailable(w) {
 		return
 	}
-	if err := h.deps.Card.CancelUnlimited(r.Context(), accountID); err != nil {
-		h.writeCardError(w, accountID, "cancel", err)
+	change := h.deps.Card.CancelUnlimited
+	if op == "resume" {
+		change = h.deps.Card.ResumeUnlimited
+	}
+	if err := change(r.Context(), accountID); err != nil {
+		h.writeCardError(w, accountID, op, err)
 		return
 	}
 	if summary, ok := h.writeSummary(w, accountID, h.deps.Now(), r); ok {

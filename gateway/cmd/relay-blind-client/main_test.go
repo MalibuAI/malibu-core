@@ -625,6 +625,13 @@ type privacyClientSpec struct {
 	// served is the label the stub gateway reports (SPEC-049-R034). Both
 	// default to the device-bound label.
 	assurance, served string
+	// stringsV011 makes the stub gateway send the SPEC-049-R020 v0.11.0
+	// code_bound_attested strings instead of the v0.5.0 ones.
+	stringsV011 bool
+	// streamEvents rewrites the SSE events of a stream response before the
+	// stub gateway writes them: each element is one event without its
+	// trailing blank line.
+	streamEvents func([]string) []string
 }
 
 var cliDirectoryKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x44}, ed25519.SeedSize))
@@ -903,9 +910,13 @@ func writePrivacyChat(t *testing.T, w http.ResponseWriter, body, inner []byte, p
 	}
 	usage := privacyClearUsage(spec.clearPrompt, spec.clearCompletion, spec.verifiedAt)
 	if label := spec.servedLabel(); label == relayblind.PrivacyAssuranceCodeBound {
-		scope, protects, doesNotProtect, residual := privacyLabelStrings(label, spec.pool)
+		sets := privacyLabelSets(label, spec.pool)
+		set := sets[0]
+		if spec.stringsV011 {
+			set = sets[1]
+		}
 		object := privacyObject(usage)
-		object["assurance"], object["scope"], object["protects"], object["does_not_protect"], object["residual_risks"] = label, scope, protects, doesNotProtect, residual
+		object["assurance"], object["scope"], object["protects"], object["does_not_protect"], object["residual_risks"] = label, set.scope, set.protects, set.doesNotProtect, set.residual
 	}
 	if spec.totalOverride != nil {
 		usage["total_tokens"] = *spec.totalOverride
@@ -917,15 +928,13 @@ func writePrivacyChat(t *testing.T, w http.ResponseWriter, body, inner []byte, p
 		usage = privacyClearUsage(4, 2, spec.verifiedAt)
 	}
 	if env.Stream {
-		var b strings.Builder
+		var events []string
 		for _, frame := range frames {
 			raw, err := json.Marshal(frame)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b.WriteString("data: ")
-			b.Write(raw)
-			b.WriteString("\n\n")
+			events = append(events, "data: "+string(raw))
 		}
 		chunk := map[string]any{
 			"object": "chat.completion.chunk", "model": env.Model, "choices": []any{}, "usage": usage,
@@ -937,9 +946,15 @@ func writePrivacyChat(t *testing.T, w http.ResponseWriter, body, inner []byte, p
 		if err != nil {
 			t.Fatal(err)
 		}
-		b.WriteString("data: ")
-		b.Write(event)
-		b.WriteString("\n\ndata: [DONE]\n\n")
+		events = append(events, "data: "+string(event), "data: [DONE]")
+		if spec.streamEvents != nil {
+			events = spec.streamEvents(events)
+		}
+		var b strings.Builder
+		for _, event := range events {
+			b.WriteString(event)
+			b.WriteString("\n\n")
+		}
 		_, _ = io.WriteString(w, b.String())
 		return
 	}
@@ -1291,6 +1306,123 @@ func TestPrivacyClientCodeBoundRequirement(t *testing.T) {
 	}
 }
 
+// SPEC-049-R020 v0.11.0: the client accepts the v0.5.0 or the v0.11.0
+// code_bound_attested strings, each whole, prints the set it received, and
+// rejects a mix of the two.
+func TestPrivacyClientAcceptsEitherCodeBoundStringSet(t *testing.T) {
+	if len(privacyCodeBoundProtectsV011) != 12 || len(privacyCodeBoundResidualRisksV011) != 19 {
+		t.Fatal("v0.11.0 code-bound disclosure list length drifted")
+	}
+	for _, stream := range []bool{false, true} {
+		stdout, stderr, calls, err := runPrivacyClient(t, privacyClientSpec{
+			stream: stream, content: privacyContent(stream), assurance: relayblind.PrivacyAssuranceCodeBound, stringsV011: true,
+			finalPrompt: 4, finalCompletion: 2, clearPrompt: 4, clearCompletion: 2,
+		})
+		if err != nil || calls != 2 || stdout != string(privacyContent(stream)) {
+			t.Fatalf("stream=%v err=%v calls=%d stdout=%q", stream, err, calls, stdout)
+		}
+		for _, part := range append([]string{"assurance: " + relayblind.PrivacyAssuranceCodeBound, "scope: " + privacyCodeBoundScopeV011 + "\n"}, privacyCodeBoundResidualRisksV011...) {
+			if !strings.Contains(stderr, part) {
+				t.Fatalf("stderr missing %q in %q", part, stderr)
+			}
+		}
+		if strings.Contains(stderr, "scope: "+privacyCodeBoundScope+"\n") {
+			t.Fatalf("stderr printed the v0.5.0 scope for a v0.11.0 response: %q", stderr)
+		}
+	}
+	// A v0.5.0 response prints the v0.5.0 scope and none of the new risks.
+	_, stderr, _, err := runPrivacyClient(t, privacyClientSpec{content: privacyContent(false), assurance: relayblind.PrivacyAssuranceCodeBound})
+	if err != nil || !strings.Contains(stderr, "scope: "+privacyCodeBoundScope+"\n") || strings.Contains(stderr, "split_engine_") {
+		t.Fatalf("err=%v stderr=%q", err, stderr)
+	}
+	t.Run("pool_scoped", func(t *testing.T) {
+		stdout, stderr, calls, err := runPrivacyClient(t, privacyClientSpec{
+			pool: "pool-a", content: privacyContent(false), assurance: relayblind.PrivacyAssuranceCodeBound, stringsV011: true,
+			alterUsage: poolScopedUsage("pool-a"), headerHook: poolModeHeaders,
+		})
+		if err != nil || calls != 2 || stdout != string(privacyContent(false)) || !strings.Contains(stderr, privacyCodeBoundScopeV011) {
+			t.Fatalf("err=%v calls=%d stdout=%q stderr=%q", err, calls, stdout, stderr)
+		}
+	})
+	mixes := map[string]func(map[string]any) map[string]any{
+		"v0.11.0 scope with v0.5.0 lists": func(u map[string]any) map[string]any {
+			privacyObject(u)["scope"] = privacyCodeBoundScopeV011
+			return u
+		},
+		"v0.11.0 protects with v0.5.0 scope": func(u map[string]any) map[string]any {
+			privacyObject(u)["protects"] = privacyCodeBoundProtectsV011
+			return u
+		},
+		"v0.11.0 residual risks with v0.5.0 scope": func(u map[string]any) map[string]any {
+			privacyObject(u)["residual_risks"] = privacyCodeBoundResidualRisksV011
+			return u
+		},
+		"v0.11.0 set with the old protects item 7": func(u map[string]any) map[string]any {
+			o := privacyObject(u)
+			o["scope"], o["protects"], o["residual_risks"] = privacyCodeBoundScopeV011, privacyCodeBoundProtects, privacyCodeBoundResidualRisksV011
+			return u
+		},
+		"v0.11.0 set missing one split-engine risk": func(u map[string]any) map[string]any {
+			o := privacyObject(u)
+			risks := append(append([]string(nil), privacyCodeBoundResidualRisksV011[:13]...), privacyCodeBoundResidualRisksV011[14:]...)
+			o["scope"], o["protects"], o["residual_risks"] = privacyCodeBoundScopeV011, privacyCodeBoundProtectsV011, risks
+			return u
+		},
+	}
+	for name, mix := range mixes {
+		t.Run(name, func(t *testing.T) {
+			_, stderr, calls, err := runPrivacyClient(t, privacyClientSpec{content: privacyContent(false), assurance: relayblind.PrivacyAssuranceCodeBound, alterUsage: mix})
+			assertPrivacyFailure(t, err, stderr, calls, 2)
+			if !strings.Contains(err.Error(), "privacy class disclosure rejected") {
+				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+	// The retired device-bound label gains no second set.
+	if sets := privacyLabelSets(relayblind.PrivacyAssurance, ""); len(sets) != 1 {
+		t.Fatalf("device-bound sets=%d", len(sets))
+	}
+}
+
+// The client's accepted code-bound sets equal the SPEC-049-R020 text.
+func TestPrivacyClientCodeBoundStringsMatchSpec(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "specs", "SPEC-049-operator-constrained-privacy-class.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sets := privacyLabelSets(relayblind.PrivacyAssuranceCodeBound, "")
+	for i, heading := range []string{"#### Strings for `code_bound_attested` (v0.5.0)", "#### Strings for `code_bound_attested` (v0.11.0)"} {
+		spec := string(raw)
+		start := strings.Index(spec, heading+"\n")
+		if start < 0 {
+			t.Fatalf("spec heading %q missing", heading)
+		}
+		scope, lists, current, inCode := "", map[string][]string{}, "", false
+		for _, line := range strings.Split(spec[start+len(heading)+1:], "\n") {
+			if strings.HasPrefix(line, "#") {
+				break
+			}
+			switch {
+			case strings.HasPrefix(line, "```"):
+				inCode = !inCode
+			case inCode:
+				scope = line
+			case strings.HasPrefix(line, "`") && strings.HasSuffix(line, "`:"):
+				current = strings.TrimSuffix(strings.TrimPrefix(line, "`"), "`:")
+			case current != "":
+				number, item, ok := strings.Cut(line, ". `")
+				if _, err := strconv.Atoi(number); ok && err == nil && strings.HasSuffix(item, "`") {
+					lists[current] = append(lists[current], strings.TrimSuffix(item, "`"))
+				}
+			}
+		}
+		set := sets[i]
+		if scope != set.scope || !stringSlicesEqual(lists["protects"], set.protects) || !stringSlicesEqual(lists["does_not_protect"], set.doesNotProtect) || !stringSlicesEqual(lists["residual_risks"], set.residual) {
+			t.Fatalf("%s: spec scope=%q lists=%v, client %+v", heading, scope, lists, set)
+		}
+	}
+}
+
 func TestPrivacyClientRejectsAnotherLabelBeforeSend(t *testing.T) {
 	for name, spec := range map[string]privacyClientSpec{
 		"device-bound when code-bound was required":     {assurance: relayblind.PrivacyAssuranceCodeBound, served: relayblind.PrivacyAssurance},
@@ -1322,6 +1454,81 @@ func TestPrivacyClientAssuranceFlagIsClosed(t *testing.T) {
 		err := run(context.Background(), opts, strings.NewReader(""), io.Discard, io.Discard, func(string) string { return "" })
 		if err == nil || !strings.Contains(err.Error(), "--privacy-assurance-required") {
 			t.Fatalf("opts=%+v err=%v", opts, err)
+		}
+	}
+}
+
+// SPEC-049 §4.8: a relay keepalive is an empty line or an SSE comment line.
+// Both carry nothing: the stream verifies and decrypts exactly as without
+// them, wherever they appear, including inside an event and after [DONE].
+func TestPrivacyClientIgnoresSSECommentKeepalives(t *testing.T) {
+	interleave := func(events []string) []string {
+		out := []string{": keepalive", ":"}
+		for _, event := range events {
+			out = append(out, ": keepalive\n"+event, ":keepalive")
+		}
+		return append(out, "", ": keepalive")
+	}
+	for _, assurance := range []string{"", relayblind.PrivacyAssuranceCodeBound} {
+		t.Run("assurance="+assurance, func(t *testing.T) {
+			content := privacyContent(true)
+			stdout, stderr, calls, err := runPrivacyClient(t, privacyClientSpec{
+				stream: true, content: content, assurance: assurance,
+				verifiedAt: time.Now().Unix() + 10, streamEvents: interleave,
+			})
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if stdout != string(content) {
+				t.Fatalf("stdout=%q", stdout)
+			}
+			assertPrivacyStderr(t, stderr)
+			if calls != 2 {
+				t.Fatalf("calls=%d", calls)
+			}
+		})
+	}
+}
+
+// Only empty lines and comment lines are skipped: every other line that is
+// not a data line still fails closed, wherever it appears.
+func TestPrivacyClientRejectsOtherNonDataLines(t *testing.T) {
+	for _, line := range []string{"event: ping", "id: 1", "retry: 1000", "keepalive", " : keepalive", "\t: keepalive", "data", "Data: [DONE]", "\ufeff: keepalive"} {
+		for _, at := range []string{"start", "middle", "end"} {
+			t.Run(fmt.Sprintf("%q_%s", line, at), func(t *testing.T) {
+				_, stderr, calls, err := runPrivacyClient(t, privacyClientSpec{
+					stream: true, content: privacyContent(true),
+					streamEvents: func(events []string) []string {
+						switch at {
+						case "start":
+							return append([]string{line}, events...)
+						case "middle":
+							return append(append(append([]string{}, events[:1]...), line), events[1:]...)
+						}
+						return append(events, line)
+					},
+				})
+				assertPrivacyFailure(t, err, stderr, calls, 2)
+			})
+		}
+	}
+}
+
+// Comment and empty lines count toward the local wire limit, so a relay
+// cannot stream them without bound.
+func TestPrivacyStreamCommentBytesCountTowardWireLimit(t *testing.T) {
+	keepalive := ": keepalive\n"
+	n := maxPrivacyResponseBytes/len(keepalive) + 1
+	for _, body := range []io.Reader{
+		strings.NewReader(strings.Repeat(keepalive, n)),
+		strings.NewReader(strings.Repeat("\n", maxPrivacyResponseBytes+1)),
+		// Carriage returns are trimmed from each line but still counted.
+		strings.NewReader(strings.Repeat(":"+strings.Repeat("\r", 4096)+"\n", maxPrivacyResponseBytes/4097+1)),
+		strings.NewReader(strings.Repeat(strings.Repeat("\r", 4096)+"\n", maxPrivacyResponseBytes/4097+1)),
+	} {
+		err := copyPrivacyStream(body, relayblind.ResponseKeys{}, "digest", "kid", "request", "test-model", 16, 8, "", "", nil, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "response exceeds local verification limit") || !strings.HasSuffix(err.Error(), "do not resubmit") {
+			t.Fatalf("err=%v", err)
 		}
 	}
 }

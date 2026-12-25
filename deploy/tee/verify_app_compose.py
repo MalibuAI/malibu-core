@@ -165,8 +165,10 @@ def _one_of(value: Any, allowed: list[Any]) -> bool:
 
 # The only `${NAME:-}` references (empty default) the compose file may hold:
 # the optional one-time gateway.db import of the db-import service
-# (deploy/tee/DB-IMPORT.md). Every other reference is `${NAME:?...}`.
-OPTIONAL_ENVS = frozenset({"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"})
+# (deploy/tee/DB-IMPORT.md) and the gateway's optional payout-route
+# credential (empty: the gateway sends the service token there). Every other
+# reference is `${NAME:?...}`.
+OPTIONAL_ENVS = frozenset({"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256", "COORDINATOR_PAYOUT_TOKEN"})
 # `$${...}` is an escaped dollar (the config-init script), not a reference.
 REQUIRED_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):\?")
 OPTIONAL_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):-\}")
@@ -420,9 +422,10 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
         missing_optional = sorted((want_envs - got) & OPTIONAL_ENVS)
         if missing_optional:
             errors.append(
-                f"allowed_envs lacks the optional import names {missing_optional}: keep DB_IMPORT_URL, "
-                "DB_IMPORT_KEY and DB_IMPORT_SHA256 in the encrypted env file with EMPTY values on every "
-                "normal deploy (blank them after an import, do not remove them); see deploy/tee/README.md"
+                f"allowed_envs lacks the optional names {missing_optional}: keep DB_IMPORT_URL, "
+                "DB_IMPORT_KEY, DB_IMPORT_SHA256 and COORDINATOR_PAYOUT_TOKEN in the encrypted env file "
+                "(EMPTY values when unused; blank the import values after an import, do not remove "
+                "them); see deploy/tee/README.md"
             )
     policy, want_policy = doc.get("port_policy"), phala.get("port_policy", {})
     if (

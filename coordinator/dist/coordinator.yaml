@@ -7,6 +7,15 @@ listen:
   buyer_port: 8443
   provider_port: 8444
   bind_address: "127.0.0.1"
+  # Gateway /internal/* routes (routed and media billing, seller ledger,
+  # payout account, prepaid, plans, ...) on their own loopback listener. Only
+  # the gateway link proxies to it; the public nginx site must never
+  # proxy_pass to this port. See docs/runbooks/coordinator-internal-listener.md.
+  internal_port: 8445
+  internal_bind_address: "127.0.0.1"
+  # Rollout: true keeps the same routes on buyer_port and provider_port until
+  # every gateway reaches them through internal_port. Then set false.
+  internal_routes_on_public_ports: true
 
 coordinator:
   # Require gateway-supplied internal bearer auth plus X-MacProvider-Account
@@ -185,6 +194,13 @@ auth:
   # Required gateway-to-coordinator service credential; resolved from the same
   # env file and distinct from all operator credentials.
   gateway_service_token: env:GATEWAY_SERVICE_TOKEN
+  # Separate gateway credential for /internal/seller-ledger/* and
+  # /internal/payout-account/*. Unset keeps those routes on
+  # gateway_service_token. Set it in the overlay with its env value present
+  # (an env: name with no value fails the load); follow the rollout order in
+  # docs/runbooks/coordinator-internal-listener.md:
+  # gateway_payout_token: env:GATEWAY_PAYOUT_TOKEN
+  # gateway_payout_rollout: true   # rollout only
   # Public provider websocket admission must fail closed. Existing providers
   # must carry a top-level provider_token persisted by the macprovider binary.
   require_provider_tokens: true
@@ -693,6 +709,10 @@ billing:
       prompt_credits_per_mtok: 120000
       prompt_cache_hit_credits_per_mtok: 30000
       completion_credits_per_mtok: 720000
+    tencent/hy4.1-flash:
+      prompt_credits_per_mtok: 75000
+      prompt_cache_hit_credits_per_mtok: 7500
+      completion_credits_per_mtok: 300000
     x-ai/grok-4.7:
       prompt_credits_per_mtok: 2490000
       prompt_cache_hit_credits_per_mtok: 650000
@@ -709,10 +729,18 @@ billing:
       prompt_credits_per_mtok: 550000
       prompt_cache_hit_credits_per_mtok: 90000
       completion_credits_per_mtok: 2150000
+    z-ai/glm-5.4:
+      prompt_credits_per_mtok: 1350000
+      prompt_cache_hit_credits_per_mtok: 240000
+      completion_credits_per_mtok: 4250000
     zai-org/glm-5.3-uncensored:
       prompt_credits_per_mtok: 1290000
       prompt_cache_hit_credits_per_mtok: 200000
       completion_credits_per_mtok: 2690000
+    zai-org/glm-5.4-uncensored:
+      prompt_credits_per_mtok: 1720000
+      prompt_cache_hit_credits_per_mtok: 230000
+      completion_credits_per_mtok: 3150000
 
 # Admission tier (SPEC-002 v1.1.2 § 7.1 amendment to F-2).
 # Pinned providers are enumerated below in `providers:`. Provisional

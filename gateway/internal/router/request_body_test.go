@@ -164,7 +164,25 @@ func TestIsRequestBodyTimeoutAndWriteError(t *testing.T) {
 		if rr.Header().Get("Retry-After") != "1" {
 			t.Fatalf("err=%v Retry-After=%q want 1", err, rr.Header().Get("Retry-After"))
 		}
+		if rr.Header().Get("X-Should-Retry") != "true" {
+			t.Fatalf("err=%v X-Should-Retry=%q want true", err, rr.Header().Get("X-Should-Retry"))
+		}
 		assertOpenAIErrorEnvelope(t, rr.Body.Bytes(), "request_body_timeout", true)
+
+		ar := httptest.NewRecorder()
+		writeAnthropicRequestBodyReadError(ar, err)
+		if ar.Code != http.StatusRequestTimeout || ar.Header().Get("Connection") != "close" ||
+			ar.Header().Get("Retry-After") != "1" || ar.Header().Get("X-Should-Retry") != "true" {
+			t.Fatalf("anthropic err=%v status=%d headers=%v", err, ar.Code, ar.Header())
+		}
+		assertAnthropicErrorEnvelope(t, ar.Body.Bytes(), "request_body_timeout", true)
+
+		wr := httptest.NewRecorder()
+		writeRequestBodyReadErrorWith(wr, writeError, err, "invalid_request_body", "Could not read request body")
+		if wr.Code != http.StatusRequestTimeout || wr.Header().Get("Connection") != "close" ||
+			wr.Header().Get("Retry-After") != "1" || wr.Header().Get("X-Should-Retry") != "true" {
+			t.Fatalf("writeRequestBodyReadErrorWith err=%v status=%d headers=%v", err, wr.Code, wr.Header())
+		}
 	}
 
 	nonTimeoutErrs := []error{
@@ -183,6 +201,9 @@ func TestIsRequestBodyTimeoutAndWriteError(t *testing.T) {
 		}
 		if rr.Header().Get("Connection") != "" {
 			t.Fatalf("err=%v unexpected Connection=%q", err, rr.Header().Get("Connection"))
+		}
+		if rr.Header().Get("X-Should-Retry") != "" {
+			t.Fatalf("err=%v unexpected X-Should-Retry=%q", err, rr.Header().Get("X-Should-Retry"))
 		}
 		assertOpenAIErrorEnvelope(t, rr.Body.Bytes(), "invalid_request_body", false)
 	}
@@ -238,7 +259,8 @@ func TestRequestBodyTimeoutReturns408RetryableAcrossEndpoints(t *testing.T) {
 		cfg.Features.ResponsesAPIEnabled = true
 	}, WithHTTPClient(noopClient()))
 	fullKey := createAccountAndKey(t, store, cfg, "acct_body_timeout_408")
-	h := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient())).Handler()
+	h := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient()),
+		WithInferenceBodyReadTimeouts(150*time.Millisecond, time.Second)).Handler()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -286,6 +308,9 @@ func TestRequestBodyTimeoutReturns408RetryableAcrossEndpoints(t *testing.T) {
 			if resp.Header.Get("Retry-After") != "1" {
 				t.Fatalf("Retry-After=%q want 1", resp.Header.Get("Retry-After"))
 			}
+			if resp.Header.Get("X-Should-Retry") != "true" {
+				t.Fatalf("X-Should-Retry=%q want true", resp.Header.Get("X-Should-Retry"))
+			}
 			if !resp.Close {
 				t.Fatalf("resp.Close=false want true (Connection: close on 408)")
 			}
@@ -298,7 +323,7 @@ func TestRequestBodyTimeoutReturns408RetryableAcrossEndpoints(t *testing.T) {
 	}
 }
 
-func newPlaintextGzipTestHarness(t *testing.T, bodyLimit int64) (http.Handler, string, *string, *string) {
+func newPlaintextGzipTestHarness(t *testing.T, bodyLimit int64, opts ...Option) (http.Handler, string, *string, *string) {
 	t.Helper()
 	var gotBody string
 	var gotEncoding string
@@ -326,7 +351,7 @@ func newPlaintextGzipTestHarness(t *testing.T, bodyLimit int64) (http.Handler, s
 		if bodyLimit > 0 {
 			cfg.Limits.RequestBodyBytes = bodyLimit
 		}
-	}, WithHTTPClient(client))
+	}, append([]Option{WithHTTPClient(client)}, opts...)...)
 	key := createAccountAndKey(t, store, cfg, "acct_gzip_plaintext")
 	return h, key, &gotBody, &gotEncoding
 }

@@ -39,7 +39,8 @@ Pinned inputs:
 client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published, pp = true)
   --> gateway 172.30.250.3:9443 (trusts X-Forwarded-For only from caddy and caddy-ops)
   --> tee-router 127.0.0.1:18443 (same network namespace)
-  --> TEE_ROUTER_UPSTREAM_URL (https, chosen by env, NOT attested)
+  --> staging and standby: TEE_ROUTER_UPSTREAM_URL (https, chosen by env, NOT attested)
+      prod: a backend tee-router attests itself ("Attested upstream" below)
 ```
 
 - The Phala gateway terminates TLS. With `pp = true` it prepends a PROXY v2
@@ -155,7 +156,9 @@ and platform fields.
   - all secrets;
   - `GATEWAY_PUBLIC_BASE_URL`, `COORDINATOR_BUYER_URL`,
     `COORDINATOR_OPERATOR_URL`, `ROUTER_BACKEND_BASE_URL` and
-    `TEE_ROUTER_UPSTREAM_URL`;
+    `TEE_ROUTER_UPSTREAM_URL` (staging and standby only);
+  - the bytes of the prod upstream policy and the registry login (the policy's
+    sha256 is measured);
   - `MACPROVIDER_GATEWAY_PEER_URL` (production). The peer key is pinned, so a
     wrong value cannot reach a foreign gateway, but it makes the peer look
     unreachable;
@@ -167,9 +170,9 @@ and platform fields.
   These endpoints are configured per deployment through encrypted env vars.
 - **The `tee` boundary.** tee-router decrypts EHBP requests inside the CVM
   and forwards them over TLS to `TEE_ROUTER_UPSTREAM_URL`, an env-configured
-  endpoint outside the CVM. (The prepared attested-upstream mode replaces this
-  with a verified backend; see "Attested upstream" below.) The `tee` boundary covers EHBP decryption inside
-  the CVM (pending decision-log entry in `docs/decision-log.md`).
+  endpoint outside the CVM. (On prod, attested-upstream mode replaces this with
+  a verified backend; see "Attested upstream" below.) The `tee` boundary covers
+  EHBP decryption inside the CVM (pending decision-log entry in `docs/decision-log.md`).
 - The rendered `gateway.yaml` / `Caddyfile`: config-init derives them from
   the measured templates. Endpoint and model values must be a single line and
   match `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$` or
@@ -270,6 +273,13 @@ env vars.
 - **Secrets:**
   - `COORDINATOR_OPERATOR_KEY`;
   - `COORDINATOR_SERVICE_TOKEN` (must differ from the operator key);
+  - `COORDINATOR_PAYOUT_TOKEN` (optional, `${NAME:-}`): the separate
+    credential for the coordinator seller-ledger and account payout routes,
+    equal to the coordinator's `auth.gateway_payout_token`, at least 32
+    bytes and distinct from every other credential. The name must ALWAYS be
+    in the env file; leave the value EMPTY until the coordinator accepts the
+    token (an empty value sends the service token on those routes). Rollout
+    order: [coordinator internal listener runbook](../../docs/runbooks/coordinator-internal-listener.md);
   - `COORDINATOR_CLIENT_CERT_PEM` and `COORDINATOR_CLIENT_KEY_PEM`: the
     gateway's TLS client certificate and private key for the coordinator
     (mTLS on every buyer and operator URL request), each the standard
@@ -290,7 +300,8 @@ env vars.
   see [DB-IMPORT.md](DB-IMPORT.md)). The names must ALWAYS be in the env
   file, with EMPTY values on a normal deploy (`DB_IMPORT_URL=` and so on):
   the CLI builds `allowed_envs` from the env file's keys, and
-  `verify_app_compose.py` requires all 19 names. After an import, blank the
+  `verify_app_compose.py` requires all 20 names (these three and
+  `COORDINATOR_PAYOUT_TOKEN` among them). After an import, blank the
   values; do not remove the names.
   - `DB_IMPORT_URL`;
   - `DB_IMPORT_KEY`;
@@ -456,7 +467,7 @@ changes, and step 3 of "Verifying a deployment").
    image-inputs-id, both digests, the proof sha256).
 2. **Make both GHCR packages public** (required): package settings of
    `malibu-core-gateway` and `malibu-core-tee-router` -> visibility public.
-   The CVM pulls without credentials. The publish run ends with an anonymous
+   The CVM pulls them without credentials. The publish run ends with an anonymous
    pull check and fails until both are public; re-run it and wait for green.
 3. Open the pin PR: paste those lines into `docker-compose.staging.yaml` and
    set `x-malibu-pin-state: pinned`. The compose file changed, so the merge
@@ -513,7 +524,8 @@ changes, and step 3 of "Verifying a deployment").
   the profile:
 
   ```bash
-  python3 scripts/check_tee_compose.py --print-expected pre-launch > deploy/tee/pre-launch.sh
+  # pre-launch-registry-login while the prod file is in attested-upstream mode, else pre-launch
+  python3 scripts/check_tee_compose.py --print-expected pre-launch-registry-login > deploy/tee/pre-launch.sh
   python3 scripts/check_tee_compose.py --print-expected hash   # paste into the compose file and this README
   python3 scripts/check_tee_compose.py
   ```
@@ -576,7 +588,8 @@ All four steps are required; each proves one link of the chain.
    its history (the pins-proof commit whose `ci-required` run must be green),
    its image pins, and the document comparison. With `--target prod` the
    verifier also requires the prod file's image pins to equal the staging
-   file's at the deployed commit, the pins `build-images.sh` reproduces.
+   file's at the deployed commit, the pins `build-images.sh` reproduces. For
+   an attested prod file that covers the gateway only ("Attested upstream").
 
    `-I -B`: isolated mode (no script directory, user site or environment on
    the import path) and no bytecode. The verifier also refuses ignored Python
@@ -618,8 +631,8 @@ All four steps are required; each proves one link of the chain.
    the keys this deployment sets present; `docker_compose_file` and
    `pre_launch_script` byte-equal to the repo files; `allowed_envs` exactly
    the compose file's `${NAME:?...}` names plus its `${NAME:-}` names, which
-   may only be the three optional DB_IMPORT_* values (the 19 under "Required
-   environment"); `port_policy` equal to `phala.toml` with exact JSON types;
+   may only be the three optional DB_IMPORT_* values and
+   `COORDINATOR_PAYOUT_TOKEN` (the 20 under "Required environment"); `port_policy` equal to `phala.toml` with exact JSON types;
    `runner` `docker-compose`; `public_logs`/`public_sysinfo` false,
    `public_tcbinfo` and `secure_time` true; KMS key provider, no local key
    provider, instance ids on; `manifest_version` the number 2 or the string
@@ -703,14 +716,15 @@ Steps, before buyers depend on the new values:
    `--require-app-identity` / `MALIBU_TEE_APP_IDENTITY` against the new CVM,
    so announce the change with the release.
 
-## Attested upstream (prod; prepared, not active)
+## Attested upstream (prod)
 
 In attested-upstream mode (SPEC-054-R010), tee-router does not forward to an
 unmeasured `TEE_ROUTER_UPSTREAM_URL`. It verifies the inference backend's own
 TEE before every use and encrypts each request to the verified instance. The
 backend adapter is not in this repository: it is compiled into a privately
-built tee-router image. Neither compose file uses this mode yet. The checkers
-accept it only for `docker-compose.prod.yaml`, and only in full:
+built tee-router image. `docker-compose.prod.yaml` is in this mode; the staging
+and standby files are not. The checkers accept it only for
+`docker-compose.prod.yaml`, and only in full:
 
 - **tee-router image:** `ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:<digest>`,
   as the first lines of the tee-router service, directly below
@@ -747,16 +761,25 @@ accept it only for `docker-compose.prod.yaml`, and only in full:
 - **Gateway:** `features.ehbp.tee_sealed_only: true` in the gateway template,
   so a `-tee` model is served only sealed. The checker refuses that flag
   without the attested tee-router.
+- **Sealed route:** the models fragment is an unmeasured env value, so the
+  measured config-init refuses one in which any `ehbp_upstream_url` is not
+  `http://127.0.0.1:18443`, which uses YAML tags, anchors, aliases or
+  backslash escapes, which loads a route snapshot, or which holds anything
+  but printable ASCII and newlines (YAML also breaks lines at CR and Unicode
+  line separators, which grep does not see) (both prod modes).
+  `check_env_file.py` applies the same rules before the deploy. Sealed
+  requests therefore reach only the tee-router in the same CVM.
 - **Registry login:**
-  - `pre-launch.sh` may carry the registry-login block
-    (`check_tee_compose.py --print-expected pre-launch-registry-login`) only
-    while the prod file is in this mode.
+  - `pre-launch.sh` carries the registry-login block
+    (`check_tee_compose.py --print-expected pre-launch-registry-login`) while
+    the prod file is in this mode, and only then.
   - The block logs in to `ghcr.io` with the encrypted
     `DSTACK_DOCKER_REGISTRY`, `DSTACK_DOCKER_USERNAME` and
     `DSTACK_DOCKER_PASSWORD`, then unsets them. Use a token of a dedicated
     machine account that can read only this package: a classic token with
     `read:packages` reads every private package its account can see. `docker
-    login` keeps the token in the CVM's Docker credential store.
+    login` keeps the token in the CVM's Docker credential store, so revoke
+    the old token at every rotation and after a rollback.
   - A failed login is only a warning: an image already on the CVM still
     starts, and a missing one fails at pull time.
   - `verify_app_compose.py --target prod` allows those three names in
@@ -764,6 +787,18 @@ accept it only for `docker-compose.prod.yaml`, and only in full:
     service may reference them.
   - The token's lifetime bounds how long the CVM can pull: note its expiry,
     and rotate it in the encrypted env before then.
+  - A failed pull stops the whole stack on that CVM, not only tee-router:
+    the gateway depends on it. Before every deploy, log in with the env
+    file's own values on the operator machine and pull the pinned digest, and
+    deploy onto the standby first, so a bad token never takes down the
+    primary.
+- **Env check:** `check_env_file.py` (also run by `gateway-roll.sh`) requires
+  the three registry values, compares the policy's sha256 with the literal,
+  and refuses a leftover `TEE_ROUTER_UPSTREAM_URL`. It also refuses a sealed
+  route (one with `ehbp_upstream_url`) whose model, `upstream_id` or else
+  `id`, is not in the policy: tee-router would refuse it and, with
+  `tee_sealed_only`, plaintext is refused too. In both prod modes it checks
+  the models fragment as config-init does.
 
 Measured: the policy hash, the image digest and both commits. Not measured:
 the policy bytes, the backend credential and the registry token, which are
@@ -775,6 +810,19 @@ differs:
 - prod's gateway pins, not its tee-router pins, equal staging's;
 - `check-public` covers the gateway only.
 
+CI checks the form of the image digest, the overlay commit, the ZDR proof and
+the policy hash, not their values. Before such a PR is merged, someone with
+read access to the adapter repository rebuilds the image from the two commits
+and compares the digest and the proof, and compares the policy hash with the
+policy.
+
+Evidence that answers name (`GET /v1/ehbp/upstream-evidence/sha256:<digest>`)
+is held in the memory of the tee-router that served them. After a role switch
+or a tee-router restart it can no longer be fetched, although the answer was
+valid. An answer that still runs on the former primary after a switch names
+evidence that the new one does not have. Clients should fetch it as soon as the
+first event names it.
+
 Before the cutover:
 
 1. Run the adapter's live check against the backend. If no instance passes
@@ -785,32 +833,79 @@ Before the cutover:
    - a `-tee` model is served only sealed, and only on `/v1/chat/completions`;
    - other routes get 400 `enclave_cache_route_unsupported`;
    - plaintext gets 400 `ehbp_required`;
-   - models outside the policy get `model_not_allowed`.
+   - tee-router refuses models outside the policy (`model_not_allowed`). The
+     gateway passes on neither that code nor `upstream_attestation_failed`:
+     buyers see 400 `routed_backend_error` and 502
+     `routed_backend_unavailable`.
+
+   The rule covers every route whose id or alias ends in `-tee`, in any
+   case, and every route with `ehbp_enabled` and an `ehbp_upstream_url`. A
+   route's `upstream_id` does not count: a plain route to a backend model
+   named `-TEE` stays a plain route. Decode
+   the models fragment of both CVMs: each such route must be meant to be
+   sealed-only, and its `upstream_id` must be in the policy. A route whose
+   backend is not in the policy loses its `ehbp_upstream_url` in the same
+   env change, and its catalog entry leaves `trust_tier = "tee"`.
 3. Rehearse the cutover branch's prod compose on a throwaway CVM with
    neutralized env values. This first proves the registry login (dstack must
    pass the encrypted values to the pre-launch script), the private pull,
    the policy-hash match, the memory limits and the adapter under the
-   seccomp profile.
+   seccomp profile. Use the real policy and a working backend credential, and
+   require one sealed answer that says `upstream=gpu-tee-attested`.
+   The dstack rootfs is read-only, so the login block keeps docker's config
+   on tmpfs (`/tmp/.malibu-docker`), pulls the compose images with it, then
+   logs out and removes it. The console must show `malibu pre-launch: pulled
+   the compose images`; a `docker login` error is printed above the warning.
 4. Pull the private image once with the read-only token.
 
 Cutover, in one PR:
-- repin staging and prod to a main commit that has
-  `gateway/internal/attestedupstream` (the current pin predates it), and
-  build and push the private image from that same commit;
+- build and push the private image from the gateway's pinned commit (which
+  must have `gateway/internal/attestedupstream`);
 - write the policy and its hash;
 - switch the prod tee-router block and the gateway flag as above;
 - regenerate `pre-launch.sh` with the login block.
 
-Then deploy prod with the new encrypted values: add
+Then deploy, one CVM at a time. In the env file of **each** CVM add
 `TEE_ROUTER_UPSTREAM_POLICY_B64` and the three registry values, and remove
-`TEE_ROUTER_UPSTREAM_URL`. `pre-launch.sh` is shared, so staging's
-`compose_hash` changes too: authorize and redeploy staging as well, or its
-verification fails until then.
+`TEE_ROUTER_UPSTREAM_URL`; keep the old files for the way back.
+`check_env_file.py` checks only that the registry values are set: run
+`docker login` and pull the private image with the values read from that
+env file before deploying it.
 
-Rollback is a new PR, not a toggle: the flag and the policy are measured. Revert
+1. `gateway-roll.sh --mode deploy-prod` onto the CVM that is the standby. Wait
+   until its replication status is verified again.
+2. `--mode switch`, at a time when few long answers run (`running_answers` in
+   the primary's status). The status says nothing about tee-router, and the
+   standby has no public listener, so a tee-router that cannot start or cannot
+   verify its backend shows only now.
+3. Do not wait for that command to end. As soon as it prints that the public
+   origin reaches the new primary, send one sealed request to a `-tee` model
+   through the public origin from a second terminal, and check that the answer
+   says `upstream=gpu-tee-attested` (`gateway-roll-probe.py` sends plaintext
+   and cannot test this). If it fails, go back with another `--mode switch`:
+   the other CVM still runs the old file. It must first be a verified standby
+   again, which can take about an hour while long answers end there.
+4. Let it run for a while before step 5. The way back to the old file by a
+   switch ends there.
+5. `--mode deploy-prod` onto the other CVM, which is the standby now.
+6. Once its status is verified, `--mode switch` to it as well and repeat the
+   sealed request: it has its own env file, and a fault in it would otherwise
+   show only at the next failover. If it fails, switch back to the CVM that
+   passed.
+
+Between steps 2 and 5 the two CVMs behave differently for a `-tee` model:
+only the old one serves plaintext. `pre-launch.sh` is shared, so the
+`compose_hash` of the staging file and of `docker-compose.standby.yaml`
+changes too: authorize both, and redeploy staging, or its verification fails
+until then.
+
+Rollback is a new PR, not a toggle: the flag and the policy are measured.
+The prepared rollback branch pins the gateway of its day, so rebase it and
+re-authorize its `compose_hash` with every repin PR; otherwise it also
+downgrades the gateway. Revert
 the prod file and `pre-launch.sh` to the plain form, whose tee-router pins
-must again equal staging's. Reverting `pre-launch.sh` changes staging's
-`compose_hash` again, so staging is authorized and redeployed too. Prepare the
+must again equal staging's. Reverting `pre-launch.sh` changes the staging and
+standby `compose_hash` again, so staging is authorized and redeployed too. Prepare the
 rollback branch, and authorize its `compose_hash`, before the cutover: a
 rollback goes through the full image CI, and sealed `-tee` requests fail
 until it is live. Restore `TEE_ROUTER_UPSTREAM_URL` and drop the
@@ -825,7 +920,9 @@ After the cutover:
   rebuilds it (rebasing the overlay if tee-router changed), pushes it, and
   puts the new digest, overlay commit and ZDR proof into the prod block in the
   same PR. Such PRs always run the full CI: the pin-only fast path does not
-  match the attested layout.
+  match the attested layout. An urgent gateway fix waits for that build too,
+  so at least two people should be able to run it; the prepared rollback to
+  the plain form is the way out when none of them can.
 - **A backend measurement change** (a new TEE build on the backend) needs a
   new policy: a PR with the new `TEE_ROUTER_UPSTREAM_POLICY_SHA256` and a
   redeploy with the new `TEE_ROUTER_UPSTREAM_POLICY_B64`. Until then
@@ -1023,10 +1120,12 @@ databases and C1 TLS storage directly under the production compose file.
      onto the promoted CVM. Compared to `.env.standby`, `.env.prod` adds
      `CAPACITY_MONTHLY_BUDGET_USD`, `CAPACITY_TIER1_PERCENT`,
      `GATEWAY_CONCURRENCY_EXEMPT_IDS`, `TEE_ROUTER_UPSTREAM_API_KEY`,
-     `TEE_ROUTER_UPSTREAM_URL`, `TLS_DOMAIN`, `UPSTREAM_ORIGIN_URL`, and the
+     `TEE_ROUTER_UPSTREAM_POLICY_B64`, the three `DSTACK_DOCKER_*` registry
+     values, `TLS_DOMAIN`, `UPSTREAM_ORIGIN_URL`, and the
      three **empty** `DB_IMPORT_URL=`, `DB_IMPORT_KEY=`, `DB_IMPORT_SHA256=`
      entries (required for `allowed_envs` and so `db-import` leaves the
-     promoted DB untouched). `MACPROVIDER_GATEWAY_PEER_URL` must name the
+     promoted DB untouched); it has no `TEE_ROUTER_UPSTREAM_URL`.
+     `MACPROVIDER_GATEWAY_PEER_URL` must name the
      other CVM.
      Verify `/healthz` and `:443` TLS externally, and verify `/readyz`
      internally on `172.30.250.3:9443/readyz` (Caddy does not expose `/readyz`

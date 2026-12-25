@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-relayblind"
 )
 
@@ -74,6 +75,48 @@ const (
 	privacyAssuranceCodeBound = "code_bound_attested"
 	privacyCodeBoundScope     = "request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_asserted_by_apple_attested_malibu_app_after_kernel_code_identity_check; label_verified_by_coordinator_not_by_buyer"
 )
+
+// SPEC-049-R020 strings for code_bound_attested (v0.11.0), copied verbatim.
+// They describe split-engine mode. The gateway emits them only when
+// features.privacy_class.code_bound_disclosure_strings selects them.
+const privacyCodeBoundScopeV011 = "request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; split_engine_mode_passes_plaintext_to_a_second_signed_process_over_a_local_socket; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_asserted_by_apple_attested_malibu_app_after_kernel_code_identity_check; label_verified_by_coordinator_not_by_buyer"
+
+var privacyCodeBoundProtectsV011 = []string{
+	"request_content_from_gateway_and_coordinator",
+	"response_content_from_gateway_and_coordinator",
+	"debugger_attach_to_approved_signed_runtime",
+	"core_dumps_of_approved_signed_runtime",
+	"prompt_and_completion_in_provider_logs_traces_receipts_and_telemetry",
+	"prompt_and_completion_in_provider_disk_and_conversation_caches",
+	"plaintext_hop_to_any_program_other_than_the_signed_provider_and_engine",
+	"dev_debug_unsigned_or_unapproved_builds_refused_by_routing",
+	"sip_disabled_hosts_refused_by_routing",
+	"modified_or_resigned_runtime_binary_refused_by_attested_app_check",
+	"modified_or_resigned_malibu_app_cannot_assert_posture",
+	"posture_replay_refused_by_attested_counter",
+}
+
+var privacyCodeBoundResidualRisksV011 = []string{
+	"kernel_or_firmware_compromise_with_sip_on",
+	"physical_or_hardware_attack",
+	"gpu_and_unified_memory_residue",
+	"encrypted_swap_and_hibernation_images",
+	"compromise_of_the_live_runtime_process",
+	"malicious_signed_release_or_supply_chain",
+	"compromised_team_signing_key",
+	"apple_is_root_of_trust_for_app_attest",
+	"sip_and_full_security_attested_when_app_attest_key_was_attested",
+	"label_verified_by_coordinator_not_by_buyer",
+	"crash_report_register_and_stack_residue",
+	"secure_boot_level_not_evaluated",
+	"immutable_prompt_strings_not_zeroized",
+	"split_engine_plaintext_in_two_processes_across_a_local_socket",
+	"split_engine_library_copies_not_locked_or_zeroized",
+	"split_engine_engine_code_identity_checked_by_provider_only",
+	"relays_observe_sizes_timing_and_token_counts",
+	"provider_identity_enrolled_on_first_attested_session",
+	"coordinator_operator_signs_provider_identity_directory",
+}
 
 var privacyCodeBoundProtects = []string{
 	"request_content_from_gateway_and_coordinator",
@@ -146,6 +189,10 @@ type privacyUsageContext struct {
 	// Assurance is the SPEC-049-R034 label the coordinator echoed for this
 	// chat; the disclosure strings follow it.
 	Assurance string
+	// CodeBoundStrings is the SPEC-049-R020 code_bound_attested string set
+	// the gateway emits ("" or config.PrivacyDisclosureStringsV050 for the
+	// 0.5.0 set, config.PrivacyDisclosureStringsV0110 for the 0.11.0 set).
+	CodeBoundStrings string
 }
 
 // privacyUsageObject is the closed SPEC-049-R020 usage.macprovider.privacy
@@ -455,8 +502,17 @@ func privacyUsageMetadata(verifiedAt int64, poolID string) privacyUsageObject {
 	return privacyUsageMetadataFor(privacyAssuranceV1, verifiedAt, poolID)
 }
 
-// privacyUsageMetadataFor is the SPEC-049-R020 object of one label.
+// privacyUsageMetadataFor is the SPEC-049-R020 object of one label with the
+// default (0.5.0) code_bound_attested strings.
 func privacyUsageMetadataFor(assurance string, verifiedAt int64, poolID string) privacyUsageObject {
+	return privacyUsageMetadataWith(assurance, "", verifiedAt, poolID)
+}
+
+// privacyUsageMetadataWith is the SPEC-049-R020 object of one label.
+// codeBoundStrings picks the code_bound_attested string set; only
+// config.PrivacyDisclosureStringsV0110 selects the 0.11.0 set, and every
+// other value keeps the 0.5.0 set. The retired device-bound label has one set.
+func privacyUsageMetadataWith(assurance, codeBoundStrings string, verifiedAt int64, poolID string) privacyUsageObject {
 	object := privacyUsageObject{
 		Class:                 privacyClassV1,
 		Assurance:             privacyAssuranceV1,
@@ -472,6 +528,11 @@ func privacyUsageMetadataFor(assurance string, verifiedAt int64, poolID string) 
 		object.Protects = append([]string(nil), privacyCodeBoundProtects...)
 		object.DoesNotProtect = append([]string(nil), privacyCodeBoundDoesNotProtect...)
 		object.ResidualRisks = append([]string(nil), privacyCodeBoundResidualRisks...)
+		if codeBoundStrings == config.PrivacyDisclosureStringsV0110 {
+			object.Scope = privacyCodeBoundScopeV011
+			object.Protects = append([]string(nil), privacyCodeBoundProtectsV011...)
+			object.ResidualRisks = append([]string(nil), privacyCodeBoundResidualRisksV011...)
+		}
 	}
 	if poolID != "" {
 		// The pool-scoped list drops the trailing pool_scoped_requests item.
@@ -557,15 +618,19 @@ func privacyCountsInBounds(c privacyProviderCounts) bool {
 		c.CapableProviderCount <= 100000 && c.IncapableProviderCount <= 100000
 }
 
-func newOperatorConstrainedPrivacyDisclosure(models map[string]privacyProviderCounts, buyerModelIDs []string) *operatorConstrainedPrivacyDisclosure {
+// newOperatorConstrainedPrivacyDisclosure is the /v1/models listing. Its
+// strings follow the configured code_bound_attested set, so discovery and chat
+// responses never disagree.
+func newOperatorConstrainedPrivacyDisclosure(models map[string]privacyProviderCounts, buyerModelIDs []string, codeBoundStrings string) *operatorConstrainedPrivacyDisclosure {
+	set := privacyUsageMetadataWith(privacyAssuranceCodeBound, codeBoundStrings, 0, "")
 	out := &operatorConstrainedPrivacyDisclosure{
 		Version:        privacyDisclosureVersion,
 		Class:          privacyClassV1,
 		Assurance:      privacyAssuranceCodeBound,
-		Scope:          privacyCodeBoundScope,
-		Protects:       append([]string(nil), privacyCodeBoundProtects...),
-		DoesNotProtect: append([]string(nil), privacyCodeBoundDoesNotProtect...),
-		ResidualRisks:  append([]string(nil), privacyCodeBoundResidualRisks...),
+		Scope:          set.Scope,
+		Protects:       set.Protects,
+		DoesNotProtect: set.DoesNotProtect,
+		ResidualRisks:  set.ResidualRisks,
 	}
 	filtered := make(map[string]privacyProviderCounts)
 	for _, id := range buyerModelIDs {

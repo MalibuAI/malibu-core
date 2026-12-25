@@ -249,6 +249,23 @@ type RoutedHold struct {
 	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
 	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
 	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// UnlimitedOfflineUnits and UnlimitedInputWeightPPM are the offline
+	// snapshot of an offline-eligible Unlimited Plan admit (fast lane only):
+	// the fair-use units left before the daily or period allowance, net of
+	// every open hold including this one, and the prompt-token weight the
+	// gateway prices a request's worst-case units with. Not stored.
+	UnlimitedOfflineUnits   int64 `json:"unlimited_offline_units,omitempty"`
+	UnlimitedInputWeightPPM int64 `json:"unlimited_input_weight_ppm,omitempty"`
+	// FreeAccessRemainingRequests and FreeAccessGlobalRemaining are the
+	// offline snapshot of an offline-eligible free access admit: the
+	// account's and the global daily free requests left after this one.
+	// Not stored.
+	FreeAccessRemainingRequests int64 `json:"free_access_remaining_requests,omitempty"`
+	FreeAccessGlobalRemaining   int64 `json:"free_access_global_remaining,omitempty"`
+	// OfflineClass is the late-admit class of an offline hold:
+	// RoutedOfflineClassUnlimited or RoutedOfflineClassFreeAccess, "" for a
+	// prepaid one. Not stored (unlimited_applied / free_access_applied are).
+	OfflineClass string `json:"offline_class,omitempty"`
 	// offlineClockSkew reports that a late admit's offline_admitted_at was
 	// outside the trusted window; not stored.
 	offlineClockSkew bool
@@ -484,7 +501,9 @@ BEFORE DELETE ON routed_billing_charges BEGIN SELECT RAISE(ABORT, 'routed_billin
 		if _, err := conn.ExecContext(ctx, rebuildSQL); err != nil {
 			return fmt.Errorf("routed billing: rebuild routed_billing_charges: %w", err)
 		}
-		return nil
+		// DROP TABLE took the allowance day-totals triggers with it: put
+		// them back and clear the cached totals in this same transaction.
+		return reinstallAllowanceDayTotalsIfPresentTx(ctx, conn)
 	})
 }
 
@@ -773,13 +792,13 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		}
 		if chosenFunding == RoutedFundingAuto {
 			var selErr error
-			chosenFunding, selErr = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits)
+			chosenFunding, selErr = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits, in.Now)
 			// Only clamp into allowance here when overage/prepaid is unavailable;
 			// when selectAutoFundingTx picked prepaid, check whether prepaid can fund
 			// the full unclamped bound first before falling back to clamped allowance.
 			if in.ClampOutputTokens && !unlimitedApplied && effectiveMaxOutputTokens > 0 &&
 				errors.Is(selErr, errAutoAllowanceExhausted) {
-				granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+				granted, spent, held, aErr := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 				if aErr != nil {
 					return aErr
 				}
@@ -927,7 +946,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				} else {
 					switchedToAllowance := false
 					if effectiveBound > available && in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
-						granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+						granted, spent, held, aErr := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 						if aErr != nil {
 							return aErr
 						}
@@ -1020,7 +1039,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				}
 			}
 		case RoutedFundingAllowance:
-			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
+			granted, spent, held, err := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 			if err != nil {
 				return err
 			}
@@ -1095,11 +1114,19 @@ INSERT INTO routed_holds (
 			return err
 		}
 		alertEnqueued = alertEnqueued || ka.alertEnqueued
-		var prepaidAvailableAfter int64
+		var prepaidAvailableAfter, unlimitedOfflineUnits, unlimitedInputWeightPPM int64
 		offlineEligible := false
-		if prepaidLane && chosenFunding == RoutedFundingPrepaid {
+		if unlimitedApplied && s.routedLateAdmitEnabled.Load() && unlimited.Lane == UnlimitedLaneFast &&
+			unlimited.OfflineUnits > 0 && !prepaidBal.StripeBlocked() {
+			// Unlimited Plan (SPEC-005 §2.1d item 6): a fast-lane admit lets
+			// the gateway admit covered requests offline within the
+			// allowance left after every open hold's worst case.
+			offlineEligible = true
+			unlimitedOfflineUnits = unlimited.OfflineUnits
+			unlimitedInputWeightPPM = max(unlimitedCfg.FairUseInputWeightPPM, 0)
+		} else if prepaidLane && chosenFunding == RoutedFundingPrepaid {
 			prepaidAvailableAfter = max(prepaidBal.USDCAvailable()-max(effectiveBound-promoBound, 0), 0)
-			if s.routedLateAdmitEnabled.Load() && routedOfflineEligibleShape(prepaidBal, unlimitedApplied, wholesaleApplied, in.Model) {
+			if s.routedLateAdmitEnabled.Load() && routedOfflineEligibleShape(prepaidBal, unlimitedApplied, in.Model) {
 				usdcFree, err := routedOfflineUSDCFreeTx(ctx, conn, in.AccountID, prepaidBal)
 				if err != nil {
 					return err
@@ -1140,6 +1167,8 @@ INSERT INTO routed_holds (
 			OfflineEligible:             offlineEligible,
 			PrepaidAvailableCredits:     prepaidAvailableAfter,
 			KeyRemainingCredits:         ka.remainingAfter(),
+			UnlimitedOfflineUnits:       unlimitedOfflineUnits,
+			UnlimitedInputWeightPPM:     unlimitedInputWeightPPM,
 			Status:                      "active",
 			CreatedAt:                   createdAt,
 		}
@@ -1152,15 +1181,17 @@ INSERT INTO routed_holds (
 	return out, err
 }
 
-// routedOfflineEligibleShape is the part of offline eligibility (SPEC-005
-// §2.1d item 6) that needs no query: a prepaid-lane admission that is not
-// Unlimited Plan, wholesale or a free-tier SKU, on an account that is not
-// Stripe-blocked. Allowance and seller-offer lanes never reach here. The
-// account must also have USDC left (routedOfflineUSDCFreeTx > 0), so a
-// promo-only or spent-out account is never eligible. Admit applies it only
-// while routed_billing.late_admit.enabled is on, net of the hold's own USDC.
-func routedOfflineEligibleShape(bal PrepaidBalance, unlimitedApplied, wholesaleApplied bool, model string) bool {
-	return !unlimitedApplied && !wholesaleApplied && !bal.StripeBlocked() && !IsWholesaleFreeSKU(model)
+// routedOfflineEligibleShape is the part of prepaid offline eligibility
+// (SPEC-005 §2.1d item 6) that needs no query: a prepaid-lane admission
+// (list or member/wholesale rates, which the admit answer carries and late
+// admit applies again) that is not Unlimited Plan or a free-tier SKU, on an
+// account that is not Stripe-blocked. Allowance and seller-offer lanes never
+// reach here. The account must also have USDC left (routedOfflineUSDCFreeTx
+// > 0), so a promo-only or spent-out account is never eligible. Admit applies
+// it only while routed_billing.late_admit.enabled is on, net of the hold's
+// own USDC.
+func routedOfflineEligibleShape(bal PrepaidBalance, unlimitedApplied bool, model string) bool {
+	return !unlimitedApplied && !bal.StripeBlocked() && !IsWholesaleFreeSKU(model)
 }
 
 // routedOfflineUSDCHeldTx is the USDC part of the account's active offline
@@ -1211,7 +1242,25 @@ type RoutedLateAdmission struct {
 	// CapCredits is routed_billing.late_admit.max_credits: the hold's bound
 	// is min(OfflineBoundCredits, CapCredits).
 	CapCredits int64
+	// OfflineClass is the class the gateway admitted the request under:
+	// "" (prepaid), RoutedOfflineClassUnlimited or
+	// RoutedOfflineClassFreeAccess. The zero-bound classes are recorded as
+	// zero-bound holds of that class, or refused late_admit_not_eligible
+	// (sealed without any charge) when the plan or perk no longer covers the
+	// request: the gateway counted no credit exposure for them.
+	OfflineClass string
 }
+
+// Offline late-admit classes (SPEC-005 §2.1d item 6, offline_admit_version 2).
+const (
+	RoutedOfflineClassUnlimited  = "unlimited"
+	RoutedOfflineClassFreeAccess = "free_access"
+)
+
+// RoutedOfflineAdmitVersion is the offline admission protocol the admit
+// answer advertises: 2 adds the Unlimited, free access, wholesale and
+// long-context classes and the offline_class late-admit field.
+const RoutedOfflineAdmitVersion = 2
 
 // RoutedBillingObserver receives routed late-admit and overdraft events
 // after their transaction commits (metrics). Methods must not block.
@@ -1330,7 +1379,31 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	if !isGatewayRoutedHoldID(in.HoldID) {
 		return invalid("hold_id must be rh_ and 32 lowercase hex characters")
 	}
-	if in.OfflineBoundCredits <= 0 {
+	in.OfflineClass = strings.TrimSpace(in.OfflineClass)
+	zeroBoundClass := false
+	switch in.OfflineClass {
+	case "":
+		if in.FreeAccess {
+			return invalid("free_access requires offline_class free_access")
+		}
+	case RoutedOfflineClassUnlimited:
+		if in.FreeAccess || in.VideoPricingMode != "" {
+			return invalid("offline_class unlimited is a text request without free_access")
+		}
+		zeroBoundClass = true
+	case RoutedOfflineClassFreeAccess:
+		if !in.FreeAccess || in.VideoPricingMode != "" {
+			return invalid("offline_class free_access requires free_access and no video input")
+		}
+		zeroBoundClass = true
+	default:
+		return invalid("unknown offline_class")
+	}
+	if zeroBoundClass {
+		if in.OfflineBoundCredits < 0 {
+			return invalid("offline_bound_credits must not be negative")
+		}
+	} else if in.OfflineBoundCredits <= 0 {
 		return invalid("offline_bound_credits must be positive")
 	}
 	if in.CapCredits <= 0 {
@@ -1345,8 +1418,8 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	if IsWholesaleFreeSKU(in.Model) {
 		return invalid("free-tier SKUs are never admitted offline")
 	}
-	if in.FreeAccess || s.IsFreeAccessModel(in.Model) {
-		return invalid("the free access model is never admitted offline")
+	if in.OfflineClass == "" && s.IsFreeAccessModel(in.Model) {
+		return invalid("the free access model is late-admitted only as offline_class free_access")
 	}
 	if in.MaxPromptTokens < 0 || in.MaxOutputTokens < 0 || in.MaxPromptTokens > maxBillableTokens || in.MaxOutputTokens > maxBillableTokens {
 		return invalid("token bounds out of range")
@@ -1379,8 +1452,12 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	// clock; then it is today. The given time is stored as-is.
 	day := allowanceDay(in.OfflineAdmittedAt)
 	clockSkew := in.OfflineAdmittedAt.Before(in.Now.Add(-routedLateAdmitClockPast)) || in.OfflineAdmittedAt.After(in.Now.Add(routedLateAdmitClockFuture))
+	// servedAt is the trusted time the request was served: the plan or perk
+	// coverage of a zero-bound class is judged at it.
+	servedAt := in.OfflineAdmittedAt.UTC()
 	if clockSkew {
 		day = allowanceDay(in.Now)
+		servedAt = in.Now.UTC()
 	}
 	offlineAdmittedAt := in.OfflineAdmittedAt.UTC().Format(time.RFC3339Nano)
 
@@ -1431,6 +1508,11 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 		if !known {
 			outcome = RoutedLateAdmitOutcomeNoAccount
 			return ErrRoutedAccountNotFound
+		}
+		if zeroBoundClass {
+			var zerr error
+			out, outcome, alertEnqueued, zerr = s.lateAdmitZeroBoundTx(ctx, conn, in, day, servedAt, offlineAdmittedAt, clockSkew)
+			return zerr
 		}
 		// Re-check, now, what admit would have decided: a request the
 		// account's Unlimited Plan covers is free under the plan (busy slots
@@ -1794,10 +1876,7 @@ INSERT INTO routed_billing_charges (
 			return fmt.Errorf("routed billing: close hold: %w", err)
 		}
 		if hold.UnlimitedApplied {
-			admittedAt, perr := time.Parse(time.RFC3339Nano, hold.CreatedAt)
-			if perr != nil {
-				admittedAt = in.Now
-			}
+			admittedAt := routedHoldUsageAt(hold, in.Now)
 			// Runs inside CloseRoutedHold's BEGIN IMMEDIATE tx, shared with ReapStaleRoutedHolds.
 			if err := recordUnlimitedUsageWithOptionsTx(ctx, conn, s.unlimitedPlanConfig(), hold.AccountID, admittedAt, in.Now, promptTok, cachedTok, compTok, !in.UseBound); err != nil {
 				return err

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -67,15 +68,25 @@ var (
 	errRoutedStreamByteCap        = errors.New("routed SSE response exceeded byte limit")
 	errRoutedStreamAdapterInvalid = errors.New("routed stream adapter rejected upstream payload")
 
-	routedIPv4CurrentNetPrefix   = netip.MustParsePrefix("0.0.0.0/8")
-	routedCGNATPrefix            = netip.MustParsePrefix("100.64.0.0/10")
-	routedIPv4IETFProtocolPrefix = netip.MustParsePrefix("192.0.0.0/24")
-	routedIPv4BenchmarkPrefix    = netip.MustParsePrefix("198.18.0.0/15")
-	routedIPv4ReservedPrefix     = netip.MustParsePrefix("240.0.0.0/4")
-	routedIPv6CompatPrefix       = netip.MustParsePrefix("::/96")
-	routedIPv6NAT64WellKnown     = netip.MustParsePrefix("64:ff9b::/96")
-	routedIPv6NAT64LocalUse      = netip.MustParsePrefix("64:ff9b:1::/48")
-	routedIPv6SixToFourPrefix    = netip.MustParsePrefix("2002::/16")
+	routedIPv4CurrentNetPrefix     = netip.MustParsePrefix("0.0.0.0/8")
+	routedCGNATPrefix              = netip.MustParsePrefix("100.64.0.0/10")
+	routedIPv4IETFProtocolPrefix   = netip.MustParsePrefix("192.0.0.0/24")
+	routedIPv4TestNet1Prefix       = netip.MustParsePrefix("192.0.2.0/24")
+	routedIPv4BenchmarkPrefix      = netip.MustParsePrefix("198.18.0.0/15")
+	routedIPv4TestNet2Prefix       = netip.MustParsePrefix("198.51.100.0/24")
+	routedIPv4TestNet3Prefix       = netip.MustParsePrefix("203.0.113.0/24")
+	routedIPv4ReservedPrefix       = netip.MustParsePrefix("240.0.0.0/4")
+	routedIPv6CompatPrefix         = netip.MustParsePrefix("::/96")
+	routedIPv6DiscardPrefix        = netip.MustParsePrefix("100::/64")
+	routedIPv6NAT64WellKnown       = netip.MustParsePrefix("64:ff9b::/96")
+	routedIPv6NAT64LocalUse        = netip.MustParsePrefix("64:ff9b:1::/48")
+	routedIPv6TeredoPrefix         = netip.MustParsePrefix("2001::/32")
+	routedIPv6BenchmarkPrefix      = netip.MustParsePrefix("2001:2::/48")
+	routedIPv6DocPrefix            = netip.MustParsePrefix("2001:db8::/32")
+	routedIPv6SixToFourPrefix      = netip.MustParsePrefix("2002::/16")
+	routedIPv6Doc3FFFPrefix        = netip.MustParsePrefix("3fff::/20")
+	routedIPv6IPv4TranslatedPrefix = netip.MustParsePrefix("::ffff:0:0:0/96")
+	routedIPv6SiteLocalPrefix      = netip.MustParsePrefix("fec0::/10")
 )
 
 type routedClientCacheKey struct {
@@ -104,6 +115,8 @@ type routerBackendManager struct {
 	discoveredBySource     map[string][]config.RouterBackendModelConfig
 	discoveredPresence     map[string]discoveredFieldPresence
 	discoveredPresenceSrc  map[string]map[string]discoveredFieldPresence
+	lastHiddenDuplicates   string // last logged discovery ids hidden as catalog duplicates (reloadMu)
+	lastHiddenCount        int    // len of that set, for status (reloadMu)
 	lastReloadErr          string
 	client                 *http.Client
 	nonStreamClient        *http.Client
@@ -138,7 +151,16 @@ type routerBackendManager struct {
 	flopProofOnce sync.Once
 	flopProofCh   chan flopProofSubmission
 
+	imageFetcher *routedImageFetcher
+
 	seller atomic.Pointer[sellerRouting]
+}
+
+func (m *routerBackendManager) activeImageFetcher() *routedImageFetcher {
+	if m != nil && m.imageFetcher != nil {
+		return m.imageFetcher
+	}
+	return defaultRoutedImageFetcher
 }
 
 type flopProofSubmission struct {
@@ -1032,6 +1054,25 @@ func (s *Server) effectiveRouterMaxOutputTokensWithPolicy(m config.RouterBackend
 	return limit
 }
 
+// routedOmittedMaxOutputTokens returns the output cap for a plaintext routed
+// request that names no output limit, given the request's resolved ceiling
+// (effectiveRouterMaxOutputTokensWithPolicy, the /v1/models value). The EHBP
+// lane does not use it: it cannot see a limit inside the sealed body. For a
+// model with a configured max_output_tokens it is
+// min(router_backend.default_omitted_max_output_tokens, ceiling); a model
+// without one keeps the ceiling. The caller MUST use the returned value both as the upstream
+// cap and as the billing hold's MaxOutputTokensBound, so the hold never sits
+// below what the upstream may generate.
+func (s *Server) routedOmittedMaxOutputTokens(m config.RouterBackendModelConfig, ceiling int64) int64 {
+	if m.MaxOutputTokens <= 0 || ceiling <= 0 {
+		return ceiling
+	}
+	if def := s.cfg.RouterBackend.EffectiveDefaultOmittedMaxOutputTokens(); def > 0 && def < ceiling {
+		return def
+	}
+	return ceiling
+}
+
 func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool, error) {
 	if strings.TrimSpace(model) == "" {
 		return false, nil
@@ -1056,6 +1097,11 @@ func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool
 }
 
 type routedBillingAdmitRequest struct {
+	// offlineNoUnlimited (never sent) marks a lane that cannot serve
+	// Unlimited (EHBP): offline admit refuses the unlimited class for it
+	// before reserving anything.
+	offlineNoUnlimited bool
+
 	HoldID               string `json:"hold_id,omitempty"`
 	AccountID            string `json:"account_id"`
 	RequestID            string `json:"request_id"`
@@ -1120,6 +1166,17 @@ type routedBillingAdmitResponse struct {
 	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
 	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
 	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// The rest of an offline admit v2 snapshot (sent with offline_eligible):
+	// protocol version, per-hold late-admit cap, long-context prefill tiers
+	// (nil when not reported), Unlimited headroom and prompt weight, free
+	// access requests left.
+	OfflineAdmitVersion         int                  `json:"offline_admit_version,omitempty"`
+	LateAdmitMaxCredits         int64                `json:"late_admit_max_credits,omitempty"`
+	LongContextPrefillTiers     *[]routedOfflineTier `json:"long_context_prefill_tiers,omitempty"`
+	UnlimitedOfflineUnits       int64                `json:"unlimited_offline_units,omitempty"`
+	UnlimitedInputWeightPPM     int64                `json:"unlimited_input_weight_ppm,omitempty"`
+	FreeAccessRemainingRequests int64                `json:"free_access_remaining_requests,omitempty"`
+	FreeAccessGlobalRemaining   int64                `json:"free_access_global_remaining,omitempty"`
 	// Offline marks a hold this gateway admitted offline. Set only locally
 	// by tryRoutedOfflineAdmit, never decoded from a coordinator answer.
 	Offline bool `json:"-"`
@@ -1208,6 +1265,9 @@ type routedBillingHTTPError struct {
 	// ClampRetry marks the error of the clamped second admit attempt; an
 	// offline admit never follows it.
 	ClampRetry bool
+	// NeverConnected marks a transport failure that proves the request never
+	// reached the coordinator (no connection was made, or it was never sent).
+	NeverConnected bool
 }
 
 func (e *routedBillingHTTPError) Error() string {
@@ -1243,17 +1303,15 @@ func newGatewayRoutedHoldID() (string, error) {
 // so high-max-output models remain usable without colliding with RequestID retries
 // (MalibuAI/malibu-core#268).
 func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req routedBillingAdmitRequest) (routedBillingAdmitResponse, *routedBillingHTTPError) {
-	// With the offline admit on, the caller sends its own hold id
-	// (routedOfflineAdmitHoldID) so a late admit of the same request reuses
-	// it; otherwise the coordinator generates one, as before.
-	if !s.offlineAdmitConfig().Enabled {
-		req.HoldID = ""
-	}
+	// The caller sends its own hold id (routedOfflineAdmitHoldID): a late
+	// admit of the same request reuses it, and an ambiguous first admit is
+	// cancelled by it (journalAmbiguousAdmitCancel).
 	req.ClampOutputTokens = false
+	mark := s.offlineAdmit.sealMark(req.AccountID, req.KeyID)
 	ctx1, cancel1 := context.WithTimeout(ctx, routedBillingTimeout)
 	resp, err := s.admitRoutedBilling(ctx1, req)
 	cancel1()
-	s.observeRoutedAdmitForOffline(req, resp, err)
+	s.observeRoutedAdmitForOfflineSince(req, resp, err, &mark)
 	if err == nil {
 		return resp, nil
 	}
@@ -1262,11 +1320,14 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 	}
 	clampHoldID, idErr := newGatewayRoutedHoldID()
 	if idErr != nil {
+		// ClampRetry: the first attempt was a definite refusal, so this is
+		// neither an outage (no offline admit) nor an ambiguous admit.
 		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
-			Status:  http.StatusServiceUnavailable,
-			Type:    "server_error",
-			Code:    "routed_billing_unavailable",
-			Message: "Failed to allocate clamped routed billing hold id",
+			Status:     http.StatusServiceUnavailable,
+			Type:       "server_error",
+			Code:       "routed_billing_unavailable",
+			Message:    "Failed to allocate clamped routed billing hold id",
+			ClampRetry: true,
 		}
 	}
 	clampReq := req
@@ -1283,10 +1344,11 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 			}
 			s.cancelPreDispatchRoutedHold(req, cancelHoldID, "invalid_clamped_admit", resp2.Funding, resp2.Day, false)
 			return routedBillingAdmitResponse{}, &routedBillingHTTPError{
-				Status:  http.StatusServiceUnavailable,
-				Type:    "server_error",
-				Code:    "routed_billing_unavailable",
-				Message: "Routed billing returned invalid clamped token bound",
+				Status:     http.StatusServiceUnavailable,
+				Type:       "server_error",
+				Code:       "routed_billing_unavailable",
+				Message:    "Routed billing returned invalid clamped token bound",
+				ClampRetry: true,
 			}
 		}
 		return resp2, nil
@@ -1298,10 +1360,57 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 		return routedBillingAdmitResponse{}, err
 	}
 	if err2.RawStatus < 400 || err2.RawStatus >= 500 {
-		s.cancelPreDispatchRoutedHold(req, clampHoldID, "admit_retry_ambiguous", req.Funding, req.Day, true)
+		// As for a first admit: blocked from offline admit. A restart drops
+		// an unjournaled block safely: it also drops the id-less dedupe
+		// state that could adopt the id, and an unwritten cancel leaves the
+		// hold open (closed by its owner or the reaper).
+		s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
+		s.cancelPreDispatchRoutedHold(req, clampHoldID, journal.RoutedSettleReasonAdmitRetryAmbiguous, req.Funding, req.Day, true)
+		s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
 	}
 	err2.ClampRetry = true
 	return routedBillingAdmitResponse{}, err2
+}
+
+// journalAmbiguousAdmitCancel journals a zero-credit cancel of a first admit
+// that failed ambiguously (transport error or 5xx: the coordinator may have
+// committed the hold) and was not admitted offline, so the reaper never
+// charges a refused request at its bound. Recovery sends it after the
+// ambiguous-admit grace and seals it on 404. None is written after a failed
+// dial (no hold can exist) or once the journal is at half its byte cap. The
+// request id is blocked from offline admit whether or not the cancel is written (an adopted id would
+// be served under a new hold whose late admit finds the request settled).
+func (s *Server) journalAmbiguousAdmitCancel(req routedBillingAdmitRequest, admitErr *routedBillingHTTPError) {
+	if !routedOfflineTrigger(admitErr) || admitErr.ClampRetry || admitErr.NeverConnected || req.HoldID == "" || s.journal == nil {
+		return
+	}
+	// Blocked from offline admit whether or not the cancel is written (kept
+	// in memory past scans; only an id-less retry in this process can reuse
+	// the id): marked before the write and again after it, for a pass that
+	// scanned before the record landed.
+	s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
+	defer s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
+	if !s.routedOfflineJournalHasRoom() {
+		slog.Warn("journal at half its byte cap: no zero-credit cancel for an ambiguous routed admit",
+			"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", req.HoldID)
+		return
+	}
+	if err := s.journal.WriteEffect(journal.Record{
+		Version:            journal.RecordVersion,
+		Kind:               journal.KindEffect,
+		AccountID:          req.AccountID,
+		RequestID:          req.RequestID + journal.RoutedHoldRequestIDInfix + req.HoldID,
+		Effect:             journal.EffectRoutedClose,
+		WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
+		RoutedHoldID:       req.HoldID,
+		RoutedSettleReason: journal.RoutedSettleReasonAdmitRetryAmbiguous,
+		RoutedModel:        req.Model,
+		RoutedFunding:      req.Funding,
+		RoutedDay:          req.Day,
+	}); err != nil {
+		slog.Warn("failed to journal zero-credit cancel for an ambiguous routed admit",
+			"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", req.HoldID, "admit_status", admitErr.RawStatus, "journal_error", err)
+	}
 }
 
 // cancelPreDispatchRoutedHold performs best-effort zero-credit cancellation by
@@ -1331,7 +1440,7 @@ func (s *Server) cancelPreDispatchRoutedHold(req routedBillingAdmitRequest, hold
 			Version:            journal.RecordVersion,
 			Kind:               journal.KindEffect,
 			AccountID:          req.AccountID,
-			RequestID:          req.RequestID + ":hold:" + holdID,
+			RequestID:          req.RequestID + journal.RoutedHoldRequestIDInfix + holdID,
 			Effect:             journal.EffectRoutedClose,
 			WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
 			RoutedHoldID:       holdID,
@@ -1379,6 +1488,8 @@ type coordinatorBillingCall struct {
 	status          int
 	body            []byte
 	transportFailed bool
+	// neverConnected: the request provably never reached the coordinator.
+	neverConnected bool
 }
 
 // doCoordinatorBillingJSON sends payload (nil for GET) to the coordinator
@@ -1387,13 +1498,13 @@ type coordinatorBillingCall struct {
 func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path string, payload any, timeout time.Duration, maxBody int64) coordinatorBillingCall {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	if base == "" {
-		return coordinatorBillingCall{transportFailed: true}
+		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 	}
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			return coordinatorBillingCall{transportFailed: true}
+			return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 		}
 		body = bytes.NewReader(raw)
 	}
@@ -1401,7 +1512,7 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, base+path, body)
 	if err != nil {
-		return coordinatorBillingCall{transportFailed: true}
+		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 	}
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	if payload != nil {
@@ -1421,7 +1532,7 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return coordinatorBillingCall{transportFailed: true}
+		return coordinatorBillingCall{transportFailed: true, neverConnected: CoordinatorDialFailed(err)}
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
@@ -1429,6 +1540,19 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 		return coordinatorBillingCall{transportFailed: true}
 	}
 	return coordinatorBillingCall{status: resp.StatusCode, body: respBody}
+}
+
+// CoordinatorDialFailed reports a transport error that proves no connection
+// was made (a failed dial or a refused connection), so the coordinator never
+// saw the request. Any other error (timeout, reset, EOF, TLS) is ambiguous.
+// The coordinator retry transport (cmd/gateway) uses the same test to decide
+// which admits it may re-send.
+func CoordinatorDialFailed(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // buyerBalanceRefusal maps the coordinator's shared balance refusals (every
@@ -1451,6 +1575,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
 			Message: "Routed billing unavailable", RawStatus: call.status,
+			NeverConnected: call.transportFailed && call.neverConnected,
 		}
 	}
 	if call.status >= 200 && call.status < 300 {
@@ -1571,7 +1696,8 @@ func buildRoutedRequestPayloadDetailed(
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
 		return nil, nil, err
 	}
-	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, modelCfg.AllowRemoteImageURLs)
+	allowRemote := modelCfg.AllowRemoteImageURLs || modelCfg.EffectiveInlineRemoteImageURLs()
+	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, allowRemote)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1802,6 +1928,12 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 	for _, candidate := range candidates {
 		coordServes, poolErr := s.coordinatorServesModel(ctx, candidate)
 		if poolErr != nil {
+			if s.routedDispatchSurvivesPoolzOutage(poolErr) {
+				// The coordinator is unreachable past the last-good /poolz
+				// window: the fleet cannot serve without it, so the routed
+				// leg (offline admit) is the only path that can.
+				return modelCfg, true, nil
+			}
 			return config.RouterBackendModelConfig{}, false, poolErr
 		}
 		if coordServes {
@@ -1809,6 +1941,41 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 		}
 	}
 	return modelCfg, true, nil
+}
+
+// routedDispatchSurvivesPoolzOutage reports whether a routed model keeps its
+// routed dispatch when /poolz cannot answer: only with offline admit on, and
+// only when the coordinator looks down (no HTTP answer, or a 5xx). A 4xx
+// (operator key refused, or anything else), an unreadable answer or a
+// cancelled caller fail closed as before: the coordinator is up, so the fleet
+// must not be bypassed at routed rates. So does a /poolz failure within 30 s
+// of an admit the coordinator answered.
+func (s *Server) routedDispatchSurvivesPoolzOutage(poolErr error) bool {
+	if !s.offlineAdmitConfig().Enabled || poolErr == nil || errors.Is(poolErr, context.Canceled) {
+		return false
+	}
+	s.offlineAdmit.mu.Lock()
+	answered := s.offlineAdmit.answeredAt
+	s.offlineAdmit.mu.Unlock()
+	if d := s.now().Sub(answered); !answered.IsZero() && d >= 0 && d < 30*time.Second {
+		return false
+	}
+	var statusErr *poolzStatusError
+	if errors.As(poolErr, &statusErr) {
+		return statusErr.code >= 500
+	}
+	// No HTTP answer: only a failed dial, a refused connection or a timeout
+	// means down. A TLS, certificate, DNS or proxy error is a
+	// misconfiguration of a coordinator that may be up, and fails closed.
+	var urlErr *url.Error
+	if !errors.As(poolErr, &urlErr) {
+		return false
+	}
+	if CoordinatorDialFailed(poolErr) {
+		var dnsErr *net.DNSError
+		return !errors.As(poolErr, &dnsErr)
+	}
+	return urlErr.Timeout()
 }
 
 // isTEERoutedModel reports whether m is pinned to a TEE route: EHBP is
@@ -2180,7 +2347,10 @@ func isForbiddenRoutedImageIP(addr netip.Addr) bool {
 		if routedIPv4CurrentNetPrefix.Contains(addr) ||
 			routedCGNATPrefix.Contains(addr) ||
 			routedIPv4IETFProtocolPrefix.Contains(addr) ||
+			routedIPv4TestNet1Prefix.Contains(addr) ||
 			routedIPv4BenchmarkPrefix.Contains(addr) ||
+			routedIPv4TestNet2Prefix.Contains(addr) ||
+			routedIPv4TestNet3Prefix.Contains(addr) ||
 			routedIPv4ReservedPrefix.Contains(addr) {
 			return true
 		}
@@ -2188,7 +2358,14 @@ func isForbiddenRoutedImageIP(addr netip.Addr) bool {
 	}
 	if addr.Is6() {
 		b := addr.As16()
-		if routedIPv6NAT64LocalUse.Contains(addr) {
+		if routedIPv6NAT64LocalUse.Contains(addr) ||
+			routedIPv6DiscardPrefix.Contains(addr) ||
+			routedIPv6TeredoPrefix.Contains(addr) ||
+			routedIPv6BenchmarkPrefix.Contains(addr) ||
+			routedIPv6DocPrefix.Contains(addr) ||
+			routedIPv6Doc3FFFPrefix.Contains(addr) ||
+			routedIPv6IPv4TranslatedPrefix.Contains(addr) ||
+			routedIPv6SiteLocalPrefix.Contains(addr) {
 			return true
 		}
 		if routedIPv6CompatPrefix.Contains(addr) || routedIPv6NAT64WellKnown.Contains(addr) {
@@ -3365,14 +3542,21 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if chat.MaxTokens != nil && *chat.MaxTokens < effectiveMaxTokens {
 		effectiveMaxTokens = *chat.MaxTokens
 	}
-	if mct, present, err := parseOptionalTokenInt(chat.MaxCompletionTokens); err != nil {
+	mct, mctPresent, mctErr := parseOptionalTokenInt(chat.MaxCompletionTokens)
+	if chat.MaxTokens == nil && mctErr == nil && !mctPresent {
+		// No output limit named: the omitted default, never above the
+		// ceiling. It is sent upstream as max_completion_tokens and is the
+		// hold's MaxOutputTokensBound below.
+		effectiveMaxTokens = s.routedOmittedMaxOutputTokens(modelCfg, effectiveMaxTokens)
+	}
+	if mctErr != nil {
 		if spillover {
 			return false
 		}
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "max_completion_tokens must be an integer")
 		return true
-	} else if present {
+	} else if mctPresent {
 		if mct <= 0 {
 			if spillover {
 				return false
@@ -3440,6 +3624,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
 			return true
 		}
+	}
+	// Never perform outside-enclave gateway image fetches on TEE or privacy-routed requests.
+	if trustTierFromContext(r.Context()) == trustTierTEE || sortMode == sortModePrivacy {
+		falseVal := false
+		modelCfg.InlineRemoteImageURLs = &falseVal
 	}
 	prefixKey := s.routerBackend.prefixAffinityKeyForRequest(subject, modelCfg, r, chat)
 	var (
@@ -3753,7 +3942,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// Gated early SSE keepalive hold: enabled ONLY for plaintext
 		// stream: true requests (never stream: false, EHBP, spillover,
 		// X-Wait-For-Slot: false, or non-final models fallback legs).
-		if chat.Stream && waitForUnlimitedSlot(r) {
+		// Never for a privacy-class or relay-blind request: the routed lane
+		// refuses those before admission, and a privacy stream may carry no
+		// SSE comment line (SPEC-049 §4.8) even if that ever changed.
+		if chat.Stream && waitForUnlimitedSlot(r) && !hasNonEmptyHeaderValue(r.Header, privacyClassHeader) && relayBlindExecutionFor(r) == nil {
 			earlySSE = newEarlySSEHold(r.Context(), w)
 			defer earlySSE.stop()
 		}
@@ -3784,11 +3976,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			refusal = "video_input"
 		case paceReleasedLease:
 			refusal = "unlimited"
-		case freeAccess:
-			refusal = "free_access"
 		}
 		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
 			admitResp, admitErr = offlineResp, nil
+		} else {
+			s.journalAmbiguousAdmitCancel(admitReq, admitErr)
 		}
 	}
 	if admitErr != nil {
@@ -4054,6 +4246,61 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if !spillover {
 			demand.setRequest(chat, "", "", effectiveMaxTokens)
 			demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+		}
+	}
+
+	// routedPromptBound already bounds each image_url part via ImageTokenBound
+	// independently of URL vs data: URI form. Running post-admit ensures only
+	// authenticated, admitted accounts within concurrency limits trigger
+	// outbound fetches, and closeHold(0, 0, 0, false, ...) closes both online
+	// holds and offline-admitted journal holds cleanly on error or disconnect.
+	var remoteImageCache map[string]string
+	if modelCfg.EffectiveInlineRemoteImageURLs() {
+		inlinedBody, cache, fetchErr := s.routerBackend.activeImageFetcher().inline(r.Context(), subject.AccountID, upstreamBody)
+		if fetchErr != nil {
+			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
+				closeHold(0, 0, 0, false, "client_disconnect")
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
+			closeHold(0, 0, 0, false, "remote_image_fetch_failed")
+			if errors.Is(fetchErr, errRoutedImageFetchTooManyConcurrent) {
+				demand.markGatewayFailure(http.StatusTooManyRequests, "rate_limit_exceeded")
+				writeRoutedError(http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", fetchErr.Error())
+				return true
+			}
+			if errors.Is(fetchErr, errRoutedImageFetchBusy) {
+				demand.markGatewayFailure(http.StatusServiceUnavailable, "remote_image_fetch_busy")
+				writeRoutedError(http.StatusServiceUnavailable, "server_error", "remote_image_fetch_busy", fetchErr.Error())
+				return true
+			}
+			if errors.Is(fetchErr, errRoutedUnsupportedMedia) {
+				demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
+				writeRoutedError(http.StatusBadRequest, "invalid_request_error", "unsupported_media", fetchErr.Error())
+				return true
+			}
+			var reqErr *routedClientRequestError
+			if errors.As(fetchErr, &reqErr) {
+				demand.markGatewayFailure(http.StatusBadRequest, reqErr.code)
+				writeRoutedError(http.StatusBadRequest, "invalid_request_error", reqErr.code, reqErr.message)
+				return true
+			}
+			demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+			writeRoutedError(http.StatusBadRequest, "invalid_request_error", "invalid_request", fetchErr.Error())
+			return true
+		}
+		upstreamBody = inlinedBody
+		remoteImageCache = cache
+	}
+	if !modelCfg.AllowRemoteImageURLs {
+		if rawErr := assertNoRawRemoteImageURLs(upstreamBody); rawErr != nil {
+			closeHold(0, 0, 0, false, "remote_image_fetch_failed")
+			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
+			writeRoutedError(http.StatusBadRequest, "invalid_request_error", "unsupported_media", rawErr.Error())
+			return true
 		}
 	}
 
@@ -4382,7 +4629,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// Seller offers go first (never hedged); failures fall through below.
 	if sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
-			rawBody: rawBody, chat: chat, modelCfg: modelCfg,
+			rawBody: rawBody, remoteImageCache: remoteImageCache, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
 			promptBound: promptBound, upBudget: upBudget,
 			maxPreChunks: maxPreTokenChunks, maxPreBytes: maxPreTokenBytes,
@@ -4418,7 +4665,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		ttft1 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[1], hasRemainingEquiv(1, targets[1]), promptBound)
 		var ranHedge bool
 		win, winCancel, failP, failS := s.tryHedgedStreamPair(
-			upCtx, r, rawBody, chat, modelCfg,
+			upCtx, r, rawBody, remoteImageCache, chat, modelCfg,
 			targets[0], targets[1], upstreamBody, primaryUpstreamID,
 			effectiveMaxTokens, maxStreamBytes, subject.CacheScope, now,
 			time.Duration(s.routerBackend.cfg.HedgedRacingDelayMs)*time.Millisecond,
@@ -4582,6 +4829,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if target.upstreamID != primaryUpstreamID {
 			attemptCacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, target.upstreamID, now)
 			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey))
+			if buildErr == nil && modelCfg.EffectiveInlineRemoteImageURLs() {
+				rebuilt, buildErr = applyCachedRoutedRemoteImages(rebuilt, remoteImageCache)
+			}
+			if buildErr == nil && !modelCfg.AllowRemoteImageURLs {
+				buildErr = assertNoRawRemoteImageURLs(rebuilt)
+			}
 			if buildErr != nil {
 				lastCloseReason = "request_build_failed"
 				lastHTTPStatus = http.StatusServiceUnavailable
@@ -4799,6 +5052,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		break
 	}
 
+	// Release per-request remote image cache before streaming/closing completes.
+	remoteImageCache = nil
 	if resp == nil {
 		if !hadAnyAttempt && isUnlimitedTrafficClass(r.Context()) {
 			lastCloseReason = "unlimited_capacity_unavailable"

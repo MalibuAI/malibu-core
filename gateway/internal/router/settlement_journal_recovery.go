@@ -38,6 +38,12 @@ const (
 	// which no amount of retrying resolves; the counter exists so a
 	// transient-looking conflict is not quarantined on its first sighting.
 	settlementJournalMaxConflictAttempts = 10
+	// settlementJournalPruneMargin keeps a sealed segment this long past
+	// settlement.journal_retention_hours. A written ambiguous-admit cancel
+	// is what blocks its request id from offline admit after a restart, and
+	// must outlive the longest id-less dedupe window (3600 s) by the same
+	// margin as the in-memory block (routedOfflineAmbiguousTTL).
+	settlementJournalPruneMargin = max(routedOfflineAmbiguousTTL-time.Hour, 0)
 )
 
 // SettlementJournalRecoverySummary reports one recovery pass.
@@ -66,6 +72,11 @@ type SettlementJournalRecoverySummary struct {
 	// pass ran.
 	Malformed int `json:"malformed"`
 	Unsealed  int `json:"unsealed"`
+	// OfflinePending is how many routed offline admit records are still
+	// unsealed after the pass; OfflineSettled how many it sealed. The
+	// recovery loop runs the next pass early while a backlog drains.
+	OfflinePending int `json:"offline_pending"`
+	OfflineSettled int `json:"offline_settled"`
 }
 
 // RecoverSettlementJournal re-drives unsealed settlement effects.
@@ -215,7 +226,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
-			if rec.RoutedSettleReason == "admit_retry_ambiguous" {
+			if rec.RoutedSettleReason == journal.RoutedSettleReasonAdmitRetryAmbiguous {
 				ambigGrace := max(grace, routedBillingTimeout+10*time.Second)
 				if now.Sub(rec.WrittenAt()) < ambigGrace {
 					summary.Skipped++
@@ -250,12 +261,12 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	if fenced {
 		offlineGrace = 0
 	}
-	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, limit, startup, peer, now, offlineGrace, &summary)
+	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, startup, peer, now, offlineGrace, &summary)
 	if peer {
 		// Wallet-session recovery is process-wide (database rows, not journal
 		// records) and already runs on this process's own pass.
 		if retention := time.Duration(s.cfg.Settlement.JournalRetentionHours) * time.Hour; retention > 0 {
-			pruned, err := j.Prune(now.Add(-retention))
+			pruned, err := j.Prune(now.Add(-retention - settlementJournalPruneMargin))
 			if err != nil {
 				slog.Warn("gateway peer settlement journal prune failed", "error", err)
 			}
@@ -296,7 +307,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 
 	if retention := time.Duration(s.cfg.Settlement.JournalRetentionHours) * time.Hour; retention > 0 {
 		start = time.Now()
-		pruned, err := j.Prune(now.Add(-retention))
+		pruned, err := j.Prune(now.Add(-retention - settlementJournalPruneMargin))
 		timed(stepJournalPrune, start)
 		if err != nil {
 			slog.Warn("gateway settlement journal prune failed", "error", err)
@@ -558,7 +569,7 @@ func (s *Server) redriveRoutedDispatchEffect(ctx context.Context, j SettlementJo
 }
 
 func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJournal, rec journal.Record) (string, error) {
-	sealDispatchToo := rec.RoutedSettleReason != "admit_retry_ambiguous" && rec.RoutedSettleReason != "invalid_clamped_admit"
+	sealDispatchToo := rec.RoutedSettleReason != journal.RoutedSettleReasonAdmitRetryAmbiguous && rec.RoutedSettleReason != "invalid_clamped_admit"
 	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedCloseRequestFromRecord(rec), sealDispatchToo)
 }
 

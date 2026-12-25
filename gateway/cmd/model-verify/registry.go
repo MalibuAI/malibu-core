@@ -462,6 +462,9 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 		validateServing(m, add)
 	}
 	if v := m.Verification; v != nil {
+		if m.TrustTier == trustTierTEE {
+			add(m, "[verification] is not allowed on tee models: live probes only check the EHBP-only gate, not capability claims")
+		}
 		if t, err := time.Parse(time.RFC3339, v.VerifiedAt); err != nil || !strings.HasSuffix(v.VerifiedAt, "Z") || t.After(now.Add(time.Hour)) {
 			add(m, "verification.verified_at must be a UTC RFC 3339 string (not in the future) such as \"2026-12-10T00:00:00Z\"")
 		}

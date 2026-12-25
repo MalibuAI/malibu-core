@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.12.0
+**Version:** 0.13.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -419,6 +419,44 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     disputes the card has at that time, which `dispute_ids` must name (`409
     hold_changed` otherwise), and is recorded in
     `card_funding_decisions` (SPEC-005 §7.9).
+  - **Failed payments.** After 4 failed card payments within a rolling 24 hours
+    the account's new top-up and Unlimited card checkouts (SPEC-005 I.11) answer
+    `403 card_payments_paused` (`permission_error`) until 24 hours after the
+    fourth. The message names that time as `after YYYY-MM-DD HH:MM UTC` (rounded up
+    to the minute; the Console reads it) and says that crypto top-ups still work. The pause ends by itself; a failure during it neither extends it nor
+    counts toward the next.
+    - *Counted:* a signed `charge.failed` for a card or Link payment that the
+      buyer entered on a Checkout page, once per charge ID, in
+      `card_payment_failures`. A top-up is known by `metadata[source] = checkout`,
+      which Stripe copies from the PaymentIntent. A subscription charge has no
+      such metadata: the coordinator reads the charge with its invoice through the
+      pinned API version, and only `billing_reason = subscription_create` (the
+      trial or the first payment of a plan) counts. The account is the one bound
+      to the charge's Stripe customer; `metadata[account_id]` MUST NOT differ from it.
+    - *Not counted:* auto-recharge, renewals, seat changes and their retries,
+      other payment methods, a charge whose origin or account cannot be told
+      (logged), and a card refused only because it had a trial before (SPEC-005
+      I.11), since that card works for any other payment.
+    - Only failures after the account's last successful payment of the same kind
+      count (a credited top-up checkout, or the first granted invoice of an
+      Unlimited subscription), so such a payment also ends a pause. A failure has
+      Stripe's charge time and a payment the time it was credited, so failures
+      between a payment and its credit are forgiven too, in the buyer's favour.
+    - When the limit is reached, and on every later failure during the pause, the
+      coordinator expires the account's open Checkout sessions at Stripe and
+      releases what they reserved. A session Stripe reports `complete` stays paid
+      and is credited. When Stripe cannot be reached the webhook answers `503`, so
+      Stripe delivers the event again. When Stripe refuses for good (a 4xx other
+      than 429, such as a key without the permission) to return the charge or to list
+      the sessions, the webhook answers `200` and logs an error: a failed subscription
+      payment is then not counted, or the open sessions end by themselves. A session
+      that is still open after a failed expiry, whatever Stripe answered, is a `503`;
+      this ends when the session does, 35 minutes after it was made. A session created while the pause begins is
+      expired and its URL is not returned.
+    - Balance, crypto top-ups, API use, auto-recharge, renewals, seat changes and
+      the billing portal are not affected.
+    - The Stripe endpoint must be subscribed to `charge.failed`, and the key must be
+      able to read charges with their invoice and to list and expire Checkout sessions.
   - **Product marker.** The session, its PaymentIntent and every auto-recharge
     PaymentIntent carry `metadata[product] = balance_topup`.
 - **Signed webhooks (`POST /v1/webhooks/stripe`):**
@@ -507,7 +545,8 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
-- 0.12.0 - Account closures (SPEC-005 §2.1h): a closed account has no available balance, and card payments are refused with `stripe_account_frozen`. Its unpaid top-up checkouts are expired.
+- 0.13.0 - Account closures (SPEC-005 §2.1h): a closed account has no available balance, and card payments are refused with `stripe_account_frozen`. Its unpaid top-up checkouts are expired.
+- 0.12.0 - SPEC-052-R008: 4 failed card payments that the buyer started within 24 hours pause new card checkouts for 24 hours (`card_payments_paused`) and close the open ones. New table `card_payment_failures`.
 - 0.11.1 - SPEC-052-R008: an operator card block (SPEC-005 §2.1g) removes the card rail for one account and refuses card payments with `card_payments_disabled`.
 - 0.11.0 - SPEC-052-R008: started top-ups reserve their amount in the limits, checkout sessions last 35 minutes and their `Idempotency-Key` names one amount and an account's unpaid ones are replaced when needed; an operator can release a disputed card for an account; Unlimited subscription disputes name their card; one refusal code, `stripe_account_frozen`, for checkout and auto-recharge.
 - 0.10.0 - SPEC-052-R008: rolling 24-hour and 30-day card top-up limits (`topup_limit_reached`), refusal of card top-ups on accounts that used a card with an open or lost dispute, and the `balance_topup` product marker. Fleet holds record whether card money funds them (SPEC-005 §7.9).

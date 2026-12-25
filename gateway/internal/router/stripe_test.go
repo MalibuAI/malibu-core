@@ -188,6 +188,7 @@ func TestStripeCheckoutRelaysRefusals(t *testing.T) {
 		code, message string
 	}{
 		{http.StatusForbidden, "topup_limit_reached", "Card top-ups are limited to $500.000000 per 24 hours; $20.000000 can be added now"},
+		{http.StatusForbidden, "card_payments_paused", "Too many card payments failed. You can pay by card again after 2026-12-25 14:05 UTC. Crypto top-ups still work"},
 		{http.StatusConflict, "idempotency_key_reused", "Idempotency-Key was already used for another top-up; send a new one"},
 	} {
 		t.Run(tc.code, func(t *testing.T) { checkStripeCheckoutRefusal(t, tc.status, tc.code, tc.message) })

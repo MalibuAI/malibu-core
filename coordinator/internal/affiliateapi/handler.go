@@ -48,7 +48,11 @@ type ProviderHardwareInfo struct {
 
 // Deps injects coordinator dependencies into the affiliate & payout-account handlers.
 type Deps struct {
-	GatewayServiceToken      string
+	GatewayServiceToken string
+	// PayoutAccountCredentials are the gateway credentials
+	// /internal/payout-account/* accepts (config.GatewayPayoutRouteTokens).
+	// Unset means GatewayServiceToken, as before.
+	PayoutAccountCredentials auth.GatewayRouteCredentials
 	VerifyingContract        string
 	Store                    *billing.Store
 	OwnedProviderIDs         func(ctx context.Context, githubUserID int64) ([]string, error)
@@ -99,8 +103,21 @@ func ClassifyChipHardware(chip string) string {
 	return "other"
 }
 
+// gatewayAuthorized checks the gateway bearer: the payout-account routes take
+// their own credential set, the affiliate routes the general service token.
+func (h *Handler) gatewayAuthorized(r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, PayoutAccountPrefix) {
+		creds := h.deps.PayoutAccountCredentials
+		if creds.IsZero() {
+			creds = auth.GatewayRouteCredentials{Tokens: []string{h.deps.GatewayServiceToken}}
+		}
+		return creds.Authorized(r.Header)
+	}
+	return h.deps.GatewayServiceToken != "" && auth.GatewayInternalBearerMatches(r.Header, h.deps.GatewayServiceToken) != auth.BearerKindNone
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.deps.GatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, h.deps.GatewayServiceToken) == auth.BearerKindNone {
+	if !h.gatewayAuthorized(r) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 		return
 	}
@@ -418,13 +435,23 @@ func (h *Handler) handleConvertToCredit(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
-func (h *Handler) resolveEligibleProviders(ctx context.Context, githubUserID int64) (providerIDs []string, hardwareClasses []string, err error) {
+// resolvedProviders splits an account's owned nodes by hardware verification.
+type resolvedProviders struct {
+	eligible        []string // verified Apple Silicon or NVIDIA
+	hardwareClasses []string
+	unverified      []string // no live or persisted hardware class; not eligible
+}
+
+// resolveProviders fails when ownership or hardware cannot be read, so a caller
+// never reports a failed lookup as an account with no nodes.
+func (h *Handler) resolveProviders(ctx context.Context, githubUserID int64) (resolvedProviders, error) {
+	var out resolvedProviders
 	if githubUserID <= 0 || h.deps.OwnedProviderIDs == nil {
-		return nil, nil, nil
+		return out, nil
 	}
 	owned, err := h.deps.OwnedProviderIDs(ctx, githubUserID)
 	if err != nil {
-		return nil, nil, err
+		return resolvedProviders{}, fmt.Errorf("owned provider lookup: %w", err)
 	}
 	seenHW := map[string]bool{}
 	for _, pid := range owned {
@@ -436,61 +463,82 @@ func (h *Handler) resolveEligibleProviders(ctx context.Context, githubUserID int
 			}
 		}
 		if hw == "" {
-			if persisted, found, lErr := h.deps.Store.LookupProviderHardwareClass(ctx, pid); lErr == nil && found {
+			persisted, found, err := h.deps.Store.LookupProviderHardwareClass(ctx, pid)
+			if err != nil {
+				return resolvedProviders{}, fmt.Errorf("provider hardware lookup: %w", err)
+			}
+			if found {
 				hw = persisted
 			}
 		}
 		// Never default unknown/offline hardware to apple_silicon (M2).
+		if hw == "" {
+			out.unverified = append(out.unverified, pid)
+			continue
+		}
 		if hw != "apple_silicon" && hw != "nvidia" {
 			continue
 		}
-		providerIDs = append(providerIDs, pid)
+		out.eligible = append(out.eligible, pid)
 		if !seenHW[hw] {
 			seenHW[hw] = true
-			hardwareClasses = append(hardwareClasses, hw)
+			out.hardwareClasses = append(out.hardwareClasses, hw)
 		}
 	}
-	return providerIDs, hardwareClasses, nil
+	return out, nil
 }
 
 func (h *Handler) handlePayoutSummary(w http.ResponseWriter, r *http.Request, accountID string, ghID int64) {
-	pids, hws, err := h.resolveEligibleProviders(r.Context(), ghID)
-	if err != nil {
-		h.deps.Logger.Warn().Err(err).Msg("owned provider lookup failed")
-		pids = nil
-		hws = nil
-	}
-	sum, err := h.deps.Store.GetAccountPayoutSummary(r.Context(), accountID, ghID, pids, hws, h.deps.Now())
-	if err != nil {
+	unavailable := func(err error) {
 		h.deps.Logger.Warn().Err(err).Msg("payout summary failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "payout_summary_unavailable", "Payout summary unavailable")
+	}
+	nodes, err := h.resolveProviders(r.Context(), ghID)
+	if err != nil {
+		unavailable(err)
+		return
+	}
+	sum, err := h.deps.Store.GetAccountPayoutSummary(r.Context(), accountID, ghID, nodes.eligible, nodes.hardwareClasses, h.deps.Now())
+	if err != nil {
+		unavailable(err)
+		return
+	}
+	unverifiedReady, unverifiedPending, err := h.deps.Store.NodeEarnings(r.Context(), nodes.unverified)
+	if err != nil {
+		unavailable(err)
 		return
 	}
 	b, _ := h.deps.Store.PrepaidBalanceFor(r.Context(), accountID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"eligible":                    sum.Eligible,
-		"payouts_enabled":             false,
-		"node_provider_eligible":      sum.NodeProviderEligible,
-		"affiliate_eligible":          sum.AffiliateEligible,
-		"hardware_classes":            sum.HardwareClasses,
-		"owned_provider_ids":          sum.OwnedProviderIDs,
-		"node_withdrawable_credits":   sum.NodeWithdrawableCredits,
-		"node_withdrawable_usdc":      formatUSDC(sum.NodeWithdrawableCredits),
-		"node_pending_credits":        sum.NodePendingCredits,
-		"node_pending_usdc":           formatUSDC(sum.NodePendingCredits),
-		"affiliate_available_credits": sum.AffiliateAvailableCredits,
-		"affiliate_available_usdc":    formatUSDC(sum.AffiliateAvailableCredits),
-		"affiliate_pending_credits":   sum.AffiliatePendingCredits,
-		"affiliate_pending_usdc":      formatUSDC(sum.AffiliatePendingCredits),
-		"total_withdrawable_credits":  sum.TotalWithdrawableCredits,
-		"total_withdrawable_usdc":     formatUSDC(sum.TotalWithdrawableCredits),
-		"min_withdrawal_credits":      sum.MinWithdrawalCredits,
-		"min_withdrawal_usdc":         formatUSDC(sum.MinWithdrawalCredits),
-		"usdc_available":              formatUSDC(b.USDCAvailable()),
-		"credit_balance":              formatUSDC(b.PromoAvailable()),
-		"bound_wallet":                sum.BoundWallet,
-		"recent_withdrawals":          sum.RecentWithdrawals,
-		"spend_order":                 sum.SpendOrder,
+		"eligible":                  sum.Eligible,
+		"payouts_enabled":           false,
+		"node_provider_eligible":    sum.NodeProviderEligible,
+		"affiliate_eligible":        sum.AffiliateEligible,
+		"hardware_classes":          sum.HardwareClasses,
+		"owned_provider_ids":        sum.OwnedProviderIDs,
+		"node_withdrawable_credits": sum.NodeWithdrawableCredits,
+		"node_withdrawable_usdc":    formatUSDC(sum.NodeWithdrawableCredits),
+		"node_pending_credits":      sum.NodePendingCredits,
+		"node_pending_usdc":         formatUSDC(sum.NodePendingCredits),
+		// Owned nodes with no verified hardware class: shown, never withdrawable.
+		"unverified_node_count":           len(nodes.unverified),
+		"unverified_node_ready_credits":   unverifiedReady,
+		"unverified_node_ready_usdc":      formatUSDC(unverifiedReady),
+		"unverified_node_pending_credits": unverifiedPending,
+		"unverified_node_pending_usdc":    formatUSDC(unverifiedPending),
+		"affiliate_available_credits":     sum.AffiliateAvailableCredits,
+		"affiliate_available_usdc":        formatUSDC(sum.AffiliateAvailableCredits),
+		"affiliate_pending_credits":       sum.AffiliatePendingCredits,
+		"affiliate_pending_usdc":          formatUSDC(sum.AffiliatePendingCredits),
+		"total_withdrawable_credits":      sum.TotalWithdrawableCredits,
+		"total_withdrawable_usdc":         formatUSDC(sum.TotalWithdrawableCredits),
+		"min_withdrawal_credits":          sum.MinWithdrawalCredits,
+		"min_withdrawal_usdc":             formatUSDC(sum.MinWithdrawalCredits),
+		"usdc_available":                  formatUSDC(b.USDCAvailable()),
+		"credit_balance":                  formatUSDC(b.PromoAvailable()),
+		"bound_wallet":                    sum.BoundWallet,
+		"recent_withdrawals":              sum.RecentWithdrawals,
+		"spend_order":                     sum.SpendOrder,
 	})
 }
 

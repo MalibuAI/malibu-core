@@ -153,7 +153,7 @@ func runCoordinator() (exitCode int) {
 	configPath := flag.String("config", "coordinator.yaml", "path to coordinator YAML config")
 	configOverlay := flag.String("config-overlay", "", "optional YAML overlay merged after --config (overlay keys override)")
 	validateConfig := flag.Bool("validate-config", false, "load config (with overlay if set), validate, and exit")
-	validateBoot := flag.Bool("validate-boot", false, "run every boot check that precedes opening storage (config, autotune feeds and catalogs, artifact identity sets, gateway policy, Tier-2 binding), print \"boot: ok\", and exit; never opens the database or listens")
+	validateBoot := flag.Bool("validate-boot", false, "run every boot check that precedes opening storage (config, autotune feeds and catalogs, artifact identity sets, gateway policy, Tier-2 binding) and check access to the trusted-pool manifest witness, print \"boot: ok\", and exit; never opens the database or listens")
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	validateAutotuneRelease := flag.String("validate-autotune-release", "", "offline: prove the SIGHUP reload would accept the candidate release in DIR against --config, print one JSON line, and exit")
 	previousTarget := flag.String("previous-target", "", "with --validate-autotune-release: retained-release pointer file (lines releases/<id>, relative to its directory); unset means no retained releases")
@@ -325,11 +325,22 @@ func runCoordinator() (exitCode int) {
 		os.Exit(1)
 	}
 	if *validateBoot {
+		witness, err := validateBootManifestWitness(cfg.TrustedPools)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		// deploy-pearl-coordinator.sh looks for this line to tell whether the
+		// binary made this check itself.
+		fmt.Fprintf(os.Stderr, "manifest witness: %s\n", witness)
 		fmt.Println("boot: ok")
 		return
 	}
 	metricsRegistry := prom.NewRegistry()
 	metricsHandle := statsmetrics.New(metricsRegistry)
+	registerAllowanceDayTotalsMetrics(metricsRegistry)
+	registerMoneyDBSizeMetrics(metricsRegistry, cfg.Storage.DBPath)
+	gwInternalMetrics := registerGatewayInternalMetrics(metricsRegistry)
 	registry := pool.NewRegistry(cfg.Providers)
 	startedAt := time.Now().UTC()
 	tokenStore, err := auth.OpenStoreWithManualWALCheckpoint(cfg.Storage.DBPath)
@@ -1453,7 +1464,7 @@ func runCoordinator() (exitCode int) {
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
 	sellerRuntime := resolveSellerPayoutRuntime(&cfg, logger.With().Str("subsystem", "routed_billing").Logger(), loadSellerTreasurySigner)
 	sellerWorkerDone := startSellerPayoutWorker(shutdownCtx, &cfg, billingStore, &sellerRuntime, logger)
-	routedBillingHandler, drainPacedRefusals := newRoutedBillingHandler(shutdownCtx, &cfg, billingStore, buyerServer, sellerRuntime, logger)
+	routedBillingHandler, drainPacedRefusals := newRoutedBillingHandler(shutdownCtx, &cfg, billingStore, buyerServer, sellerRuntime, gwInternalMetrics, logger)
 	if drainPacedRefusals != nil {
 		defer func() {
 			drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1812,8 +1823,10 @@ func runCoordinator() (exitCode int) {
 			Msg("MDM enrollment profile route mounted on buyer port (/v1/enroll)")
 	}
 	rewardAuditLimiter := rewards.NewRewardAuditLimiter(60, 4)
+	// On the internal listener the base of the buyer chain hands the gateway
+	// /internal/* paths no buyer wrapper serves to the provider mux.
 	var buyerHandler http.Handler = buyerHandlerWithOptionalProviderEndpoints(
-		buyerServer.Handler(),
+		withGatewayInternalFallback(buyerServer.Handler(), providerMux),
 		cfg.Onboarding.AppTrackRegisterEnabled,
 		register,
 		hardwareEvidence,
@@ -1890,14 +1903,24 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withMediaBilling(buyerHandler, mediaBillingHandler)
-	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
+	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, gwInternalMetrics, logger)
 	buyerHandler = withFlopCampaign(buyerHandler, &cfg, flopService, logger)
 	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
-	providerHTTP := newHTTPServer(providerAddr, providerMux)
-	buyerHTTP := newHTTPServer(buyerAddr, buyerHandler)
-	errs := make(chan error, 2)
+	// Gateway /internal/* routes: see internal_listener.go and
+	// docs/runbooks/coordinator-internal-listener.md.
+	logGatewayInternalRouting(logger, cfg)
+	var internalHTTP *http.Server
+	internalAddr := ""
+	if cfg.Listen.InternalPort > 0 {
+		internalAddr = listenAddress(strings.TrimSpace(cfg.Listen.InternalBindAddress), cfg.Listen.InternalPort)
+		internalHTTP = newHTTPServer(internalAddr, newGatewayInternalHandler(buyerHandler, gwInternalMetrics.requests))
+	}
+	providerPublic, buyerPublic := publicListenerHandlers(cfg.Listen, providerMux, buyerHandler, gwInternalMetrics.requests)
+	providerHTTP := newHTTPServer(providerAddr, providerPublic)
+	buyerHTTP := newHTTPServer(buyerAddr, buyerPublic)
+	errs := make(chan error, 3)
 
 	startRouteSnapshotJournalMirror(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRouteSnapshotJournalPruner(shutdownCtx, billingStore, moneySQLiteActivity, time.Duration(cfg.Storage.RouteSnapshotJournalMirroredGraceMinutes)*time.Minute, logger)
@@ -1982,6 +2005,12 @@ func runCoordinator() (exitCode int) {
 		logger.Info().Str("addr", buyerAddr).Msg("buyer http server listening")
 		errs <- buyerHTTP.ListenAndServe()
 	}()
+	if internalHTTP != nil {
+		go func() {
+			logger.Info().Str("addr", internalAddr).Msg("gateway internal http server listening")
+			errs <- internalHTTP.ListenAndServe()
+		}()
+	}
 	startSettlementStartupScanInBackground(shutdownCtx, billingStore, cfg.Settlement, time.Now().UTC(), logger)
 
 	// Boot init succeeded: record the content identity of the config this
@@ -2031,6 +2060,11 @@ func runCoordinator() (exitCode int) {
 			defer cancel()
 			if err := shutdownHTTPServer(ctx, buyerHTTP, "buyer", logger); err != nil {
 				exitCode = 1
+			}
+			if internalHTTP != nil {
+				if err := shutdownHTTPServer(ctx, internalHTTP, "internal", logger); err != nil {
+					exitCode = 1
+				}
 			}
 			if err := shutdownHTTPServer(ctx, providerHTTP, "provider", logger); err != nil {
 				exitCode = 1
@@ -5759,6 +5793,20 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		Str("gateway_policy_key_id", next.KeyID).
 		Str("event", "gateway_policy_sighup_reload").
 		Msg("gateway_policy signed runtime policy reloaded without restart")
+}
+
+// validateBootManifestWitness checks, for --validate-boot only, the access a
+// real start needs to the trusted-pool manifest witness. A real start finds out
+// when it opens the pool store and exits if access is denied; by then a deploy
+// has stopped the live coordinator, and its rollback needs the same file.
+func validateBootManifestWitness(cfg config.TrustedPoolsConfig) (string, error) {
+	if !cfg.Enabled || cfg.ManifestAcceptanceWitnessPath == "" {
+		return "not used", nil
+	}
+	if err := trustpool.CheckManifestAcceptanceWitnessAccess(cfg.ManifestAcceptanceWitnessPath); err != nil {
+		return "", fmt.Errorf("trusted_pools.manifest_acceptance_witness_path: %w", err)
+	}
+	return "ok", nil
 }
 
 // validateBootPostStorageChecks repeats, for --validate-boot, the boot checks

@@ -36,6 +36,11 @@ var (
 
 type Server struct {
 	cfg config.Config
+	// gatedConcurrency caps concurrent gated-key chat requests per account.
+	gatedConcurrency gatedConcurrency
+	// gatedTEERouterOriginForTest replaces gatedkey.TEERouterOrigin in
+	// tests only; nothing outside this package's tests sets it.
+	gatedTEERouterOriginForTest string
 	// signupDenials counts signup_rate_limited refusals per rail for
 	// GET /admin/signup-metrics; startedAt marks when those counts began.
 	signupDenials signupDenialCounter
@@ -70,6 +75,10 @@ type Server struct {
 	instantFundingProbeSem chan struct{}
 	syncFundingProbeSem    chan struct{}
 	gzipDecodeMu           sync.Mutex
+	// inferenceBodyIdle/inferenceBodyTotal bound an authenticated inference
+	// upload (WithInferenceBodyReadTimeouts; zero: the defaults).
+	inferenceBodyIdle      time.Duration
+	inferenceBodyTotal     time.Duration
 	gzipDecodeInFlight     int
 	gzipDecodeByAccount    map[string]int
 	fundingProbeCooldownMu sync.Mutex
@@ -183,13 +192,20 @@ type Server struct {
 	demandRetentionMu                     sync.Mutex
 	demandRetentionStop                   chan struct{}
 	demandRetention                       time.Duration
-	demandQueueMu                         sync.RWMutex
-	demandQueue                           chan storage.DemandEvent
-	demandFlushCh                         chan chan struct{}
-	demandQueueDone                       chan struct{}
-	demandQueueClosed                     bool
-	demandDroppedTotal                    atomic.Uint64
-	journalRecoveryMu                     sync.Mutex
+	// requestBodyBudget bounds the request-body bytes in-flight requests
+	// hold (body_budget.go).
+	requestBodyBudget *byteBudget
+	// imageBodyBudget bounds image uploads held for their jobs, apart from
+	// requestBodyBudget so long image jobs never take chat's room
+	// (body_budget.go).
+	imageBodyBudget    *byteBudget
+	demandQueueMu      sync.RWMutex
+	demandQueue        chan storage.DemandEvent
+	demandFlushCh      chan chan struct{}
+	demandQueueDone    chan struct{}
+	demandQueueClosed  bool
+	demandDroppedTotal atomic.Uint64
+	journalRecoveryMu  sync.Mutex
 	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
 	// normalized model id.
 	modelSlotsMu      sync.Mutex
@@ -539,6 +555,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		s.routerBackend.policyFn = s.policy
 	}
 	s.createdAt = s.now().Unix()
+	s.requestBodyBudget = newKeyedByteBudget(cfg.Limits.InflightRequestBodyBytes)
+	s.imageBodyBudget = newKeyedByteBudget(cfg.Limits.InflightRequestBodyBytes / 3)
 	s.demandRetention = resolveDemandTelemetryRetention(s.demandRetention, cfg.Storage.DemandRetentionHours)
 	s.startDemandTelemetryWriter()
 	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)
@@ -801,6 +819,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(s.dbWritePrometheus()))
 		_, _ = w.Write([]byte(s.backgroundSteps.prometheus()))
 	}
+	if s.privacyMetricsAllowed(r) { // process memory and body budgets are internal
+		_, _ = w.Write([]byte(processMetricsPrometheus()))
+		_, _ = w.Write([]byte(s.bodyBudgetPrometheus()))
+	}
 	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.replicationMetrics()))
 	}
@@ -843,6 +865,15 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		if !isUUIDLike(requestID) {
 			requestID = newUUID()
 			requestIDClass = retry503RequestIDClassGatewayGenerated
+		}
+		// Gated keys reach only their route allowlist, on every auth path,
+		// before anything else reads or records their credential.
+		var gatedOK bool
+		if gatedCredentialPresent(r) {
+			w.Header().Set("X-Request-ID", requestID)
+		}
+		if r, gatedOK = s.refuseGatedRoute(w, r); !gatedOK {
+			return
 		}
 		if stripped := stripInternalMacProviderHeaders(r.Header); len(stripped) > 0 {
 			slog.Warn("internal header injection stripped", "request_id", requestID, "headers", stripped)
@@ -3349,6 +3380,10 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// Gated keys: per-account concurrency limit.
+	"gated_key_concurrency_limit": true,
+	// Gated keys: tee-router's safety check briefly unavailable.
+	"safety_check_unavailable": true,
 	// malibu-core#18 attested upstream: no TEE route or evidence relay
 	// briefly unavailable.
 	"tee_route_unavailable": true, "upstream_evidence_unavailable": true,
@@ -3445,8 +3480,10 @@ var gatewayRetryableByCode = map[string]bool{
 	"video_store_unavailable": true,
 	"video_upstream_error":    true,
 	"routed_backend_busy":     true,
-	"ehbp_keys_unavailable":   true,
-	"ehbp_key_mismatch":       true,
+	// The process-wide request-body budget was full (body_budget.go).
+	"gateway_busy":          true,
+	"ehbp_keys_unavailable": true,
+	"ehbp_key_mismatch":     true,
 	// Same class as ehbp_keys_unavailable: the TEE attestation route is
 	// unconfigured or its upstream is unusable for now.
 	"ehbp_attestation_unavailable": true,
@@ -3476,6 +3513,8 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// Gated keys: route allowlist and refusals.
+	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
 	"ehbp_required": true, "invalid_evidence_digest": true, "upstream_evidence_not_found": true, "upstream_evidence_route_absent": true,
 	// SPEC-006-R040 device authorization refusals.
@@ -3730,6 +3769,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"topup_limit_reached":                   true,
 	"idempotency_key_reused":                true,
 	"card_payments_disabled":                true,
+	"card_payments_paused":                  true,
 	// Keyless or instant-signup key tried Unlimited checkout.
 	"unlimited_sign_in_required": true,
 	"allowance_exhausted":        true,
@@ -3814,6 +3854,7 @@ var gatewayRetryAfterByCode = map[string]string{
 	"no_provider_available":          "1",
 	"request_body_timeout":           "1",
 	"replication_fenced":             "2",
+	"gated_key_concurrency_limit":    "1",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

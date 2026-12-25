@@ -20,6 +20,7 @@ import (
 
 	"github.com/augstar/macprovider-ehbp"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -495,6 +496,12 @@ func (s *Server) handleEHBPChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_ehbp_family", "Unsupported EHBP endpoint family")
 		return
 	}
+	gated := gatedRequest(r.Context())
+	if gated && family != "chat_completions" {
+		demand.markGatewayFailure(http.StatusForbidden, errCodeGatedKeyForbidden)
+		writeGatedKeyForbidden(w, "This key can only be used for sealed (EHBP) chat completions")
+		return
+	}
 
 	if int64(len(encBody)) > s.ehbpMaxEncryptedBodyBytesWithPolicy(p) {
 		demand.markGatewayFailure(http.StatusRequestEntityTooLarge, "request_too_large")
@@ -524,6 +531,13 @@ func (s *Server) handleEHBPChat(
 	*streamOut = streamHint
 	*modelOut = requestedModel
 	demand.setFunnelRequestedModel(requestedModel)
+	// A gated key calls only the listed tee-router models: any other model
+	// is refused here, before billing, so it never reaches another lane.
+	if gated && !gatedkey.ModelListed(requestedModel) {
+		demand.markGatewayFailure(http.StatusForbidden, errCodeGatedKeyForbidden)
+		writeGatedKeyForbidden(w, "This key can only be used with its listed models")
+		return
+	}
 	if ok, status, code := s.enforceKeyAllowedModelFor(w, r, authn.Bearer, requestedModel); !ok {
 		demand.markGatewayFailure(status, code)
 		return
@@ -532,6 +546,18 @@ func (s *Server) handleEHBPChat(
 	if teeModel, isTEE, matchErr := s.matchEHBPTEEModel(r.Context(), requestedModel); matchErr != nil {
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
 		writeServiceUnavailable(w, r, writeError)
+		return
+	} else if gated && isTEE && !gatedkey.ModelListed(teeModel.ID) {
+		demand.markGatewayFailure(http.StatusForbidden, errCodeGatedKeyForbidden)
+		writeGatedKeyForbidden(w, "This key can only be used with its listed models")
+		return
+	} else if (gated || (isTEE && gatedkey.ModelListed(teeModel.ID)) || s.resolvesToGatedModel(r.Context(), requestedModel)) &&
+		(!isTEE || !s.gatedRouteOrigin(teeModel)) {
+		// A listed model, for any key, is never sent anywhere but the
+		// measured tee-router listener, whatever the models configuration
+		// says.
+		demand.markGatewayFailure(http.StatusServiceUnavailable, errCodeTEERouteAbsent)
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", errCodeTEERouteAbsent, "This TEE model has no attested route available")
 		return
 	} else if isTEE {
 		*modelOut = teeModel.ID
@@ -637,6 +663,12 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 			effectiveMaxTokens = parsed
 		}
 	}
+	// No X-Malibu-Max-Tokens keeps the full ceiling, not the omitted
+	// default (routedOmittedMaxOutputTokens): the gateway cannot read the
+	// sealed body, so it cannot tell an omitted limit from an explicit
+	// max_tokens in the body, and tee-router would clamp the latter to the
+	// header value. The hold bound and the cap sent to tee-router stay one
+	// value either way.
 	now := s.now().UTC()
 	endpoint := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/")
 	promptBound := max(int64(len(encBody)/4), 256)
@@ -688,8 +720,12 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	if admitErr != nil && routedOfflineTrigger(admitErr) {
 		// Coordinator admit outage: same offline admit as the plaintext
 		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
-		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
+		offlineReq := admitReq
+		offlineReq.offlineNoUnlimited = true // Unlimited is refused on EHBP
+		if offlineResp, ok := s.tryRoutedOfflineAdmit(offlineReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
 			admitResp, admitErr = offlineResp, nil
+		} else {
+			s.journalAmbiguousAdmitCancel(admitReq, admitErr)
 		}
 	}
 	if admitErr != nil {
@@ -853,6 +889,16 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	}
 	defer resp.Body.Close()
 
+	gated := gatedRequest(r.Context())
+	if gated && resp.Header.Get(gatedkey.AppliedHeader) != gatedkey.AppliedValue {
+		// A gated response must come from a tee-router that applied the
+		// gated limits; anything else fails closed and is never relayed.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
+		closeHold(0, 0, false, "upstream_error")
+		writeTEEError(http.StatusServiceUnavailable, "service_unavailable", gatedkey.CodeSafetyUnavailable, gatedRefusalMessages[gatedkey.CodeSafetyUnavailable])
+		return
+	}
 	if resp.StatusCode == http.StatusUnprocessableEntity {
 		rawProblem, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if isEHBPKeyConfigProblem(resp.Header.Get("Content-Type"), rawProblem) {
@@ -864,6 +910,22 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		closeHold(0, 0, false, "upstream_rejected")
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
 		writeTEEError(status, errType, errCode, msg)
+		return
+	}
+	if gated && resp.StatusCode == http.StatusServiceUnavailable {
+		// tee-router's fail-closed safety-check refusal reaches the gated
+		// caller unchanged and never counts against the shared breaker.
+		// Its own refusals are plaintext JSON; an upstream error body is
+		// sealed, so its code cannot be read (or forged) here.
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if teeRouterErrorCode(rawErr) == gatedkey.CodeSafetyUnavailable {
+			closeHold(0, 0, false, "upstream_error")
+			writeTEEError(http.StatusServiceUnavailable, "service_unavailable", gatedkey.CodeSafetyUnavailable, gatedRefusalMessages[gatedkey.CodeSafetyUnavailable])
+			return
+		}
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
+		closeHold(0, 0, false, "upstream_error")
+		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP backend temporarily unavailable")
 		return
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests ||
@@ -878,6 +940,13 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		closeHold(0, 0, false, "upstream_rejected")
 		if resp.StatusCode == http.StatusBadRequest {
+			// A gated request's safety refusals pass through unchanged. The
+			// hold above closes at zero with the reason any upstream 400
+			// uses, so the records do not mark a block.
+			if code := teeRouterErrorCode(rawErr); gated && gatedkey.PassThrough400(code) {
+				writeTEEError(http.StatusBadRequest, "invalid_request_error", code, gatedRefusalMessages[code])
+				return
+			}
 			// tee-router's own refusals are relayed rather than scrubbed.
 			switch teeRouterErrorCode(rawErr) {
 			case zdrStatefulUnsupported:
@@ -1008,6 +1077,9 @@ func (s *Server) forwardEHBPToTEEWithClient(
 		upReq.Header.Set(ehbpKeyIDHeader, keyID)
 	}
 	upReq.Header.Set("X-Request-ID", requestID(inbound))
+	if gatedRequest(inbound.Context()) {
+		upReq.Header.Set(gatedkey.HopHeader, "1")
+	}
 	if cacheScope != "" {
 		upReq.Header.Set(ehbpCacheScopeHeader, cacheScope)
 	}

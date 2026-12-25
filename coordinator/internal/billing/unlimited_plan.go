@@ -277,6 +277,12 @@ type UnlimitedAdmit struct {
 	// ProvisionalUnits is the slow-lane bucket charge the hold reserves while
 	// open (routed_holds.unlimited_provisional_units; 0 on the legacy clock).
 	ProvisionalUnits int64
+	// OfflineUnits is, on a fast-lane admit, the fair-use units left before
+	// the daily or period allowance after every open hold's worst case and
+	// this request's (math.MaxInt64 when neither allowance is set); 0 on
+	// the slow lane. A gateway may admit Unlimited requests offline within
+	// it (SPEC-005 §2.1d item 6).
+	OfflineUnits int64
 }
 
 // UnlimitedPaceError is returned by admission while the account is in the
@@ -385,6 +391,11 @@ type UnlimitedStatus struct {
 	TrialActive        bool   `json:"trial_active"`
 	TrialEndsUTC       string `json:"trial_ends_utc,omitempty"`
 	TrialEligible      bool   `json:"trial_eligible"`
+	// TrialCardRefusedUTC is when a trial payment of this account was last
+	// refused because its card already had a trial on another account, for
+	// UnlimitedTrialCardRefusalTTL. It is set while TrialEligible, and while the
+	// refused payment's own trial subscription is still incomplete.
+	TrialCardRefusedUTC string `json:"trial_card_refused_utc,omitempty"`
 	// SubscriptionMode and SubscriptionSeats describe the newest card
 	// subscription (seats there may differ from Agents until the next
 	// renewal after a seat decrease).
@@ -478,6 +489,9 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureUnlimitedPlanFunding(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUnlimitedTrialCards(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUnlimitedInvoicePromoColumns(ctx); err != nil {
@@ -1431,10 +1445,21 @@ func admitUnlimitedCheckTx(ctx context.Context, conn *sql.Conn, cfg config.Unlim
 		}
 	}
 
+	// Offline holds are not open requests: a gateway late-admits one only
+	// after the request was served and its routed grace window passed, so it
+	// neither takes a slot nor blocks the boundary; its close records the
+	// usage. Every other active hold counts, however old: a live routed
+	// request may last up to the reaper age. Leaving an offline hold's worst
+	// case out of the reserved units cannot let the allowance be overrun by
+	// more than the outage already did: its request was served before the
+	// coordinator saw it at all (the gateway bounded it by the headroom of
+	// its last snapshot), and the gateway sends the close right after the
+	// late admit, which records the real usage.
 	rows, err := conn.QueryContext(ctx, `
 SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
   FROM routed_holds
- WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active'`, accountID)
+ WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active'
+   AND offline = 0`, accountID)
 	if err != nil {
 		return UnlimitedAdmit{}, fmt.Errorf("unlimited plan: active holds lookup: %w", err)
 	}
@@ -1479,6 +1504,9 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		return UnlimitedAdmit{}, ErrUnlimitedSlotsBusy
 	}
 	fast := UnlimitedAdmit{Applied: true, Agents: cur.agents, Lane: UnlimitedLaneFast, DailyResetMs: resetMs}
+	if lim.dailyUnits == 0 || dailyUnits < lim.dailyUnits {
+		fast.OfflineUnits = unlimitedOfflineUnits(lim, remPeriod, dailyUnits, needed)
+	}
 	if lim.dailyUnits == 0 || !lim.slowLaneOn() {
 		return fast, nil
 	}
@@ -1562,6 +1590,21 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 	}
 	waitMs := min(max(satAdd(lim.nextAdmitMs(nowMs, b, rate), -nowMs), 1), lim.maxWaitMs)
 	return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: time.Duration(waitMs) * time.Millisecond}
+}
+
+// unlimitedOfflineUnits is a fast-lane admit's offline headroom: what is
+// left of the period and daily allowances once needed (every open hold's
+// worst case plus this request's) is taken, never below 0; math.MaxInt64
+// when neither allowance is set.
+func unlimitedOfflineUnits(lim unlimitedLimits, remPeriod, dailyUnits, needed int64) int64 {
+	left := int64(math.MaxInt64)
+	if lim.periodUnits > 0 {
+		left = min(left, satAdd(remPeriod, -needed))
+	}
+	if lim.dailyUnits > 0 {
+		left = min(left, satAdd(satAdd(lim.dailyUnits, -dailyUnits), -needed))
+	}
+	return max(left, 0)
 }
 
 // unlimitedFairUseUnits weights one request's tokens into output-token

@@ -25,7 +25,10 @@ import (
 //   - The request goes only to the paid model's relay leg, re-pointed at the
 //     relay's free service, with an opaque per-account reference the relay
 //     counts against its own daily limits. No other leg, no seller offer, no
-//     fleet spillover, no models[] fallback and no offline admit.
+//     fleet spillover and no models[] fallback.
+//   - In a coordinator outage a free request is admitted offline only within
+//     the account's and the coordinator's daily requests left at the last
+//     admit (offline admit v2, class free_access); the late admit counts it.
 //   - Every refusal is a 429 (403 without a subscription) naming the paid
 //     model; the free service's answers never touch the paid model's breaker,
 //     cooldown or adaptive state, which share the relay's base URL.

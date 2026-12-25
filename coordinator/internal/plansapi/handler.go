@@ -43,7 +43,7 @@ type Deps struct {
 	GatewayServiceToken string
 	Store               *billing.Store
 	// Card manages Unlimited card subscriptions in Stripe; nil turns the
-	// unlimited/checkout, cancel, seats and portal routes off (503).
+	// unlimited/checkout, cancel, resume, seats and portal routes off (503).
 	Card   UnlimitedCard
 	Logger zerolog.Logger
 	Now    func() time.Time

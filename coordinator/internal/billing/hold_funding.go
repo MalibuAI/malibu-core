@@ -2,8 +2,10 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Shared funding rules for the gateway-metered hold lanes (routed §2.1d and
@@ -35,14 +37,24 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 	return known == 1, nil
 }
 
-// selectAutoFundingTx resolves funding "auto" for a hold of bound credits:
+// selectAutoFundingTx resolves funding "auto" for a hold of bound credits
+// (inside the admit's BEGIN IMMEDIATE transaction):
 // the day's stake allowance when it covers the whole bound; otherwise the
 // prepaid balance when overage is on and the account is prepaid-known; an
 // account with neither is unsupported (SPEC-050-R007, SPEC-052).
-func selectAutoFundingTx(ctx context.Context, q allowanceDB, accountID, day string, bound int64) (string, error) {
-	granted, spent, held, err := allowanceBalance(ctx, q, accountID, day)
-	if err != nil {
-		return "", err
+func selectAutoFundingTx(ctx context.Context, q *sql.Conn, accountID, day string, bound int64, now time.Time) (string, error) {
+	// Without a grant the day's spend and holds cannot change the answer
+	// (every case below needs granted > 0), so skip them: most auto admits
+	// are prepaid accounts with no allowance.
+	var granted, spent, held int64
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT granted_credits FROM allowance_grants WHERE account_id = ? AND day = ?), 0)`, accountID, day).Scan(&granted); err != nil {
+		return "", fmt.Errorf("allowance: grant: %w", err)
+	}
+	if granted > 0 {
+		var err error
+		if granted, spent, held, err = allowanceBalanceTx(ctx, q, accountID, day, now); err != nil {
+			return "", err
+		}
 	}
 	overage, err := allowanceOverage(ctx, q, accountID)
 	if err != nil {

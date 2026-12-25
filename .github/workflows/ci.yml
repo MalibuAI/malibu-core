@@ -694,7 +694,66 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
             scripts.tests.test_check_env_file \
             scripts.tests.test_prod_caddy_supervisor \
-            scripts.tests.test_gateway_roll
+            scripts.tests.test_gateway_roll \
+            scripts.tests.test_gated_key_marker_check
+
+  tee-classifier:
+    name: tee classifier image (unit tests; server build + determinism + smoke without weights)
+    # Merge gate for deploy/tee-classifier. The weights need a Hugging Face
+    # token that PR runs never see, so this builds the runtime-base target
+    # (llama-server, the CPU backends and the launcher; no weights) twice, then
+    # checks that the CPU backend loads in it, the launcher refusals, that every
+    # fixed llama-server flag still parses, and that the converter environment
+    # runs. Not checked until the main publish run: the weights download, the
+    # conversion and its committed digest, and the model's verdicts.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests (weights fetch, launcher, Dockerfile pins)
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_tee_classifier
+
+      # Unknown base: build.
+      - name: Detect classifier changes
+        id: changes
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=(deploy/tee-classifier deploy/tee/buildkit-image.txt scripts/tests/test_tee_classifier.py .github/workflows/tee-classifier-image.yml .github/workflows/ci.yml)
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null && git diff --quiet "$BASE" HEAD -- "${paths[@]}" ':!deploy/tee-classifier/README.md'; then
+            echo "build=0" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "build=1" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Nothing classifier-related changed
+        if: steps.changes.outputs.build == '0'
+        run: echo "tee classifier - no deploy/tee-classifier changes since the base; image build skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build runtime-base twice (--no-cache), digests must match
+        if: steps.changes.outputs.build == '1'
+        env:
+          DETERMINISM: "1"
+          OUT_DIR: ${{ runner.temp }}/tee-classifier
+        run: bash deploy/tee-classifier/build-classifier.sh build --target runtime-base
+
+      - name: Backend, launcher, fixed-flag and converter checks
+        if: steps.changes.outputs.build == '1'
+        env:
+          OUT_DIR: ${{ runner.temp }}/tee-classifier
+        run: bash deploy/tee-classifier/build-classifier.sh smoke
 
   tee-images:
     name: tee images (build + ZDR gate + determinism; pinned-image check when the compose changes)
@@ -877,6 +936,7 @@ jobs:
       - tee-router-zdr
       - tee-compose-check
       - tee-images
+      - tee-classifier
       - sdk
     if: always()
     steps:
@@ -900,6 +960,7 @@ jobs:
           TEE_ROUTER_ZDR_RESULT: ${{ needs.tee-router-zdr.result }}
           TEE_COMPOSE_CHECK_RESULT: ${{ needs.tee-compose-check.result }}
           TEE_IMAGES_RESULT: ${{ needs.tee-images.result }}
+          TEE_CLASSIFIER_RESULT: ${{ needs.tee-classifier.result }}
           SDK_RESULT: ${{ needs.sdk.result }}
         run: |
           set -euo pipefail
@@ -927,5 +988,6 @@ jobs:
           require_success "tee-router zdr_ramonly" "$TEE_ROUTER_ZDR_RESULT"
           require_success "tee staging compose check" "$TEE_COMPOSE_CHECK_RESULT"
           require_success "tee images (build + gate + determinism)" "$TEE_IMAGES_RESULT"
+          require_success "tee classifier image" "$TEE_CLASSIFIER_RESULT"
           require_success "sdk (TypeScript + Python EHBP SDK tests)" "$SDK_RESULT"
           exit "$failed"

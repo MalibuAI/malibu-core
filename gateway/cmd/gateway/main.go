@@ -1051,7 +1051,9 @@ func newGatewayRouter(
 		// Routed and media billing calls to the coordinator get the same
 		// dial-failure retry budget as the main coordinator client.
 		router.WithCoordinatorBillingTransportWrapper(func(base http.RoundTripper) http.RoundTripper {
-			return newCoordinatorRetryTransport(base, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
+			tr := newCoordinatorRetryTransport(base, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
+			tr.fastFailAdmitWhenDown = cfg.RouterBackend.OfflineAdmit.Enabled
+			return tr
 		}),
 	}
 	return router.New(cfg, store, oauth, append(opts, extra...)...)
@@ -1086,7 +1088,14 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 	if len(guard) > 0 {
 		enter = guard[0]
 	}
+	// drain is set by a pass that sealed routed offline records and left
+	// some unsealed: the next pass runs settlementJournalDrainDelay after it
+	// ends instead of a full interval, so an outage backlog drains at the
+	// replay's own pace (recovery_max_per_second, which already spaces the
+	// coordinator writes inside a pass) rather than half of it.
+	var drain time.Duration
 	recoverPass := func() {
+		drain = 0
 		if enter != nil {
 			leave, ok := enter()
 			if !ok {
@@ -1100,6 +1109,9 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 		if err != nil {
 			slog.Warn("gateway settlement journal recovery failed", "error", err)
 			return
+		}
+		if summary.OfflinePending > 0 && summary.OfflineSettled > 0 {
+			drain = min(settlementJournalDrainDelay, interval)
 		}
 		if summary.Scanned > 0 || summary.Errors > 0 || summary.Quarantined > 0 {
 			slog.Info("gateway settlement journal recovery completed",
@@ -1116,8 +1128,12 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 		}
 	}
 	recoverPass()
-	runEvery(ctx, interval, phase, recoverPass)
+	runEveryWithDrain(ctx, interval, phase, recoverPass, func() time.Duration { return drain })
 }
+
+// settlementJournalDrainDelay is the shortest pause between recovery passes
+// while a routed offline backlog drains.
+const settlementJournalDrainDelay = time.Second
 
 type settlementReconciler interface {
 	ReconcileSettlementHolds(context.Context, int) (router.SettlementReconcileSummary, error)

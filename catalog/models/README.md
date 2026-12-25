@@ -190,6 +190,13 @@ For each selected model the verifier checks, against `GET /v1/models` and
 
 - `response_format = true`: a `json_object` request returns a JSON object
 
+`tee` models are served only over EHBP, so plain-HTTPS behavioral checks
+cannot reach them. For them the verifier runs metadata parity plus one
+`tee_ehbp_required` check: a plain chat request must get HTTP 400 with error
+code `ehbp_required`. A 200 means the EHBP-only gate is broken and fails the
+model. Because that pass says nothing about capability claims, `tee` models
+are never stamped and a `[verification]` block on one fails validation.
+
 A model passes only when every behavioral check passes. HTTP 429/502/503
 after one retry marks the model `unavailable` for that run (runtime state,
 not a registry defect). Metadata parity is advisory on PRs, because
@@ -243,13 +250,37 @@ topology file that holds only routing fields:
 ```bash
 cd gateway && go run ./cmd/model-verify -root .. \
   -snapshot-routes routes.json -snapshot-version 42 \
-  -snapshot-generated-at 2026-12-10T00:00:00Z -snapshot-out snapshot.json
+  -snapshot-generated-at 2026-12-10T00:00:00Z \
+  -snapshot-expires-at 2026-12-17T00:00:00Z -snapshot-out snapshot.json
 ```
 
 ```json
-{"routes": {"acme/widget-1": {"upstream_id": "...", "upstreams": [{"base_url": "..."}]}}}
+{"routes": {"acme/widget-1": {"upstream_id": "...", "upstreams": [{"base_url": "...", "zdr": true}]}}}
 ```
 
-Model metadata keys in the topology file are rejected, as are inline
-credentials. Sign the output with the existing snapshot key; the gateway
-hydrates credentials from host config after verifying the signature.
+The command runs the full offline registry check first and writes the
+snapshot only if it passes. The output file is mode 0600. Each route accepts
+only routing fields: `upstream_id`, `base_url`, `header_timeout_s`,
+`upstreams`, `allow_spillover`, `allow_remote_image_urls`,
+`image_token_bound`, `ehbp_enabled`, `ehbp_upstream_url`,
+`disable_anthropic_native`, `ehbp_enclave_cache` (needs `ehbp_enabled` and
+`ehbp_upstream_url`) and `zdr` (a route's own `base_url` leg only; with
+`upstreams`, set `zdr` on each upstream). Model metadata keys in the
+topology file are rejected, as are unknown keys and inline credentials.
+
+Every active `routed` or `tee` model needs a route. The command names each
+one the topology leaves out (`note: active router-backed model ... has no
+route`). A model left out of the snapshot is not anchored: if relay discovery
+lists it, `/v1/models` shows discovery defaults instead of the catalog
+limits, and it disappears when the relay is down. Snapshot models stay
+listed during relay downtime and answer 503, not 404.
+
+Relay discovery hides relay ids that are alias spellings of a configured
+model (org-prefixed or re-punctuated ids, or a relay leg's `upstream_id`),
+so each model is listed once. See `router_backend.discovery.hide_catalog_duplicates`
+and `keep_catalog_duplicates` in `gateway/gateway.yaml.example`.
+
+Sign the output with the existing snapshot key; the gateway hydrates
+credentials from host config after verifying the signature.
+`router-snapshot-metadata.json` is public and carries no URLs, upstream
+IDs, or credentials.

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -136,7 +135,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	now := s.now().UTC()
 	since := now.Add(-activityWindows[params.window])
 	empty := func() {
-		writeJSON(w, http.StatusOK, activityResponse(params.window, since, nil, prefixes, nil))
+		writeJSON(w, http.StatusOK, activityResponseWithPolicy(params.window, since, nil, prefixes, nil, s.policy()))
 	}
 
 	// key_id names one of the caller's keys, by id or by its visible prefix.
@@ -189,7 +188,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	if t, err := time.Parse(time.RFC3339, page.WindowStart); err == nil && !t.After(now) && t.After(now.Add(-activityMaxWindowStartAge)) {
 		start = t
 	}
-	writeJSON(w, http.StatusOK, activityResponse(params.window, start, page.Data, prefixes, page.NextCursor))
+	writeJSON(w, http.StatusOK, activityResponseWithPolicy(params.window, start, page.Data, prefixes, page.NextCursor, s.policy()))
 }
 
 func writeActivityUnavailable(w http.ResponseWriter) {
@@ -386,9 +385,13 @@ func validActivityRow(row activityUpstreamRequest, keyID string) bool {
 }
 
 func activityResponse(window string, since time.Time, rows []activityUpstreamRequest, prefixes map[string]string, next *string) map[string]any {
+	return activityResponseWithPolicy(window, since, rows, prefixes, next, nil)
+}
+
+func activityResponseWithPolicy(window string, since time.Time, rows []activityUpstreamRequest, prefixes map[string]string, next *string, pol *RuntimePolicy) map[string]any {
 	data := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		data = append(data, activityRowJSON(row, prefixes))
+		data = append(data, activityRowJSONWithPolicy(row, prefixes, pol))
 	}
 	return map[string]any{
 		"object":       "list",
@@ -403,6 +406,10 @@ func activityResponse(window string, since time.Time, rows []activityUpstreamReq
 // activityRowJSON is the public row: an explicit field list, so a field the
 // coordinator adds never reaches a buyer without a SPEC change here.
 func activityRowJSON(row activityUpstreamRequest, prefixes map[string]string) map[string]any {
+	return activityRowJSONWithPolicy(row, prefixes, nil)
+}
+
+func activityRowJSONWithPolicy(row activityUpstreamRequest, prefixes map[string]string, pol *RuntimePolicy) map[string]any {
 	var keyID, keyPrefix any
 	if row.KeyID != nil {
 		if prefix, ok := prefixes[*row.KeyID]; ok {
@@ -426,7 +433,7 @@ func activityRowJSON(row activityUpstreamRequest, prefixes map[string]string) ma
 		"request_id":               row.RequestID,
 		"created_at":               row.CreatedAt,
 		"kind":                     activityRowKind(row.Kind),
-		"model":                    activityRowModel(row.Model),
+		"model":                    activityRowModelWithPolicy(row.Model, pol),
 		"key_id":                   keyID,
 		"key_prefix":               keyPrefix,
 		"ttft_ms":                  row.TTFTMs,
@@ -446,16 +453,24 @@ func activityRowJSON(row activityUpstreamRequest, prefixes map[string]string) ma
 // activityRowModel is the row's public model, or nil when the coordinator
 // sent none or a value outside the model alphabet.
 func activityRowModel(model *string) any {
+	return activityRowModelWithPolicy(model, nil)
+}
+
+func activityRowModelWithPolicy(model *string, pol *RuntimePolicy) any {
 	if model == nil || !activityModelPattern.MatchString(*model) {
 		return nil
 	}
-	return activityPublicModel(*model)
+	return activityPublicModelWithPolicy(*model, pol)
 }
 
 // activityPublicModel is the canonical public model ID (#117) when one is
 // registered and live, else the model as the request named it.
 func activityPublicModel(model string) string {
-	if pub := config.PublicModelIDFor(model); pub != "" && isPublicModelID(pub) {
+	return activityPublicModelWithPolicy(model, nil)
+}
+
+func activityPublicModelWithPolicy(model string, pol *RuntimePolicy) string {
+	if pub := pol.PublicModelIDFor(model); pub != "" && isPublicModelID(pub) {
 		return pub
 	}
 	return model

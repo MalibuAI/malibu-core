@@ -508,9 +508,11 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			cooldown = cur.breakerCooldown
 		}
 	}
-	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(mgr.cfg, mgr.baseModels, discovered, mgr.discoveredPresence)
+	pol := mgr.currentPolicy()
+	effBase := effectiveBaseModels(mgr.baseModels, mgr.dynamicRelayModels)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(mgr.cfg, effBase, discovered, mgr.discoveredPresence)
 	mgr.logHiddenDiscoveryDuplicates(hidden)
-	next := buildRouterBackendState(
+	next := buildRouterBackendStateWithNormalize(
 		merged,
 		max(mgr.cfg.PerModelConcurrency, 1),
 		prevSlots,
@@ -520,6 +522,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		snapSHA,
 		added,
 		s.now().UTC(),
+		func(id string) string { return normalizeDynamicRelayModel(id, pol) },
 	)
 	mgr.state.Store(next)
 	mgr.reloadMu.Unlock()

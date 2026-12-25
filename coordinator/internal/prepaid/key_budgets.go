@@ -157,7 +157,17 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_allowed_models", "allowed_models must be an array of up to 50 model IDs or null")
 				return
 			}
-			norm, err := billing.NormalizeAllowedModels(models)
+			var (
+				norm []string
+				err  error
+			)
+			if normalizer, ok := s.store.(interface {
+				NormalizeAllowedModels([]string) ([]string, error)
+			}); ok {
+				norm, err = normalizer.NormalizeAllowedModels(models)
+			} else {
+				norm, err = billing.NormalizeAllowedModels(models)
+			}
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_allowed_models", "allowed_models must contain at most 50 non-empty model IDs")
 				return

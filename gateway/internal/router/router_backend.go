@@ -111,6 +111,7 @@ type routerBackendManager struct {
 	state                  atomic.Pointer[routerBackendState]
 	reloadMu               sync.Mutex
 	baseModels             []config.RouterBackendModelConfig
+	dynamicRelayModels     []config.RouterBackendModelConfig
 	discoveredModels       []config.RouterBackendModelConfig
 	discoveredBySource     map[string][]config.RouterBackendModelConfig
 	discoveredPresence     map[string]discoveredFieldPresence
@@ -261,6 +262,35 @@ func buildRouterBackendState(
 	discoveredCount int,
 	reloadedAt time.Time,
 ) *routerBackendState {
+	return buildRouterBackendStateWithNormalize(
+		models,
+		perModelCap,
+		prevSlots,
+		breakerThresh,
+		breakerCooldown,
+		snapshotVersion,
+		snapshotSHA256,
+		discoveredCount,
+		reloadedAt,
+		config.NormalizeModelKey,
+	)
+}
+
+func buildRouterBackendStateWithNormalize(
+	models []config.RouterBackendModelConfig,
+	perModelCap int,
+	prevSlots map[string]*routedModelSlots,
+	breakerThresh int,
+	breakerCooldown time.Duration,
+	snapshotVersion int64,
+	snapshotSHA256 string,
+	discoveredCount int,
+	reloadedAt time.Time,
+	normalizeFn func(string) string,
+) *routerBackendState {
+	if normalizeFn == nil {
+		normalizeFn = config.NormalizeModelKey
+	}
 	ordered := append([]config.RouterBackendModelConfig(nil), models...)
 	byKey := make(map[string]config.RouterBackendModelConfig, len(ordered)*2)
 	modelSlots := make(map[string]*routedModelSlots, len(ordered))
@@ -269,7 +299,7 @@ func buildRouterBackendState(
 	}
 	for _, m := range ordered {
 		byKey[strings.ToLower(strings.TrimSpace(m.ID))] = m
-		byKey[config.NormalizeModelKey(m.ID)] = m
+		byKey[normalizeFn(m.ID)] = m
 		if prevSlots != nil {
 			if existing, ok := prevSlots[m.ID]; ok && existing != nil {
 				modelSlots[m.ID] = existing
@@ -289,7 +319,7 @@ func buildRouterBackendState(
 			if _, exists := byKey[lower]; !exists {
 				byKey[lower] = m
 			}
-			if norm := config.NormalizeModelKey(alias); norm != "" && norm != "default" {
+			if norm := normalizeFn(alias); norm != "" && norm != "default" {
 				if _, exists := byKey[norm]; !exists {
 					byKey[norm] = m
 				}
@@ -810,6 +840,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	if created <= 0 {
 		created = now.Unix()
 	}
+	pol := s.policy()
 	ordered := s.routerBackend.orderedModels()
 	byExistingID := make(map[string]int, len(data)*2)
 	for i, existing := range data {
@@ -819,7 +850,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		}
 		if id, _ := existingMap["id"].(string); strings.TrimSpace(id) != "" {
 			byExistingID[strings.ToLower(strings.TrimSpace(id))] = i
-			if norm := config.NormalizeModelKey(id); norm != "" {
+			if norm := pol.NormalizeModelKey(id); norm != "" {
 				if _, exists := byExistingID[norm]; !exists {
 					byExistingID[norm] = i
 				}
@@ -831,7 +862,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	orderMatchesExisting := make(map[int]int, len(ordered))
 	upgradeSlotToOrder := make(map[int]int)
 	for orderIdx, m := range ordered {
-		normID := config.NormalizeModelKey(m.ID)
+		normID := pol.NormalizeModelKey(m.ID)
 		lowerID := strings.ToLower(strings.TrimSpace(m.ID))
 		idx, exists := byExistingID[lowerID]
 		if !exists && normID != "" {
@@ -855,7 +886,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			continue
 		}
 		if id, ok := entry["id"].(string); ok && id != "" {
-			seenNorm[config.NormalizeModelKey(id)] = struct{}{}
+			seenNorm[pol.NormalizeModelKey(id)] = struct{}{}
 			seenExactLower[strings.ToLower(id)] = true
 		}
 		if aliases, ok := entry["aliases"].([]any); ok {
@@ -874,7 +905,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		}
 	}
 	for orderIdx, m := range ordered {
-		normID := config.NormalizeModelKey(m.ID)
+		normID := pol.NormalizeModelKey(m.ID)
 		if idx, exists := orderMatchesExisting[orderIdx]; exists {
 			if upgradeOrderIdx, ok := upgradeSlotToOrder[idx]; ok && upgradeOrderIdx == orderIdx {
 				data[idx] = s.buildRoutedModelEntry(m, created, isDemo, seenExactLower)
@@ -1081,15 +1112,16 @@ func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool
 	if err != nil {
 		return false, err
 	}
-	norm := config.NormalizeModelKey(model)
+	pol := s.policy()
+	norm := pol.NormalizeModelKey(model)
 	lower := strings.ToLower(strings.TrimSpace(model))
 	for _, m := range cached.Models {
-		if strings.ToLower(strings.TrimSpace(m.ID)) == lower || config.NormalizeModelKey(m.ID) == norm {
+		if strings.ToLower(strings.TrimSpace(m.ID)) == lower || pol.NormalizeModelKey(m.ID) == norm {
 			return m.Available || m.ProviderCount > 0, nil
 		}
 	}
 	for id := range cached.ServingMaxContextTokens {
-		if strings.ToLower(strings.TrimSpace(id)) == lower || config.NormalizeModelKey(id) == norm {
+		if strings.ToLower(strings.TrimSpace(id)) == lower || pol.NormalizeModelKey(id) == norm {
 			return true, nil
 		}
 	}

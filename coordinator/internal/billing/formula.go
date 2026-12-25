@@ -195,6 +195,65 @@ func PublicModelIDFor(model string) string {
 	return catalogKeyToPublicID[norm]
 }
 
+// HasCompiledPublicModelID reports whether pub is a compiled baseline public
+// model ID (matched on its exact lowercase/trimmed spelling without malibu/).
+func HasCompiledPublicModelID(pub string) bool {
+	_, ok := publicModelIDs[publicModelIDKey(pub)]
+	return ok
+}
+
+func isPoolScopedModelKey(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return lower == "pool" || strings.HasPrefix(lower, "pool/") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
+}
+
+// NormalizeModelKeyWithOverlay resolves model against compiled publicModelIDs
+// first, then overlayPubToCanon, and finally normalizeModelKeyWithoutPublicIDs.
+func NormalizeModelKeyWithOverlay(model string, overlayPubToCanon map[string]string) string {
+	key := publicModelIDKey(model)
+	if catalogKey, ok := publicModelIDs[key]; ok {
+		return catalogKey
+	}
+	if len(overlayPubToCanon) > 0 {
+		if catalogKey, ok := overlayPubToCanon[key]; ok {
+			return catalogKey
+		}
+	}
+	return normalizeModelKeyWithoutPublicIDs(model)
+}
+
+// PublicModelIDForWithOverlay resolves the clean canonical public model ID for
+// model, checking compiled baseline IDs first and then overlay maps. Pool-scoped
+// IDs never map to a public ID.
+func PublicModelIDForWithOverlay(model string, overlayPubToCanon, overlayCanonToPub map[string]string) string {
+	if isPoolScopedModelKey(model) {
+		return ""
+	}
+	if pub := PublicModelIDFor(model); pub != "" {
+		return pub
+	}
+	if len(overlayCanonToPub) == 0 && len(overlayPubToCanon) == 0 {
+		return ""
+	}
+	norm := NormalizeModelKeyWithOverlay(model, overlayPubToCanon)
+	if norm == "" || isPoolScopedModelKey(norm) {
+		return ""
+	}
+	if pub, ok := overlayCanonToPub[norm]; ok {
+		return pub
+	}
+	if canon, ok := overlayPubToCanon[publicModelIDKey(model)]; ok {
+		if isPoolScopedModelKey(canon) {
+			return ""
+		}
+		if pub, exists := overlayCanonToPub[canon]; exists {
+			return pub
+		}
+		return publicModelIDKey(model)
+	}
+	return ""
+}
+
 func NormalizeModelKey(model string) string {
 	if catalogKey, ok := publicModelIDs[publicModelIDKey(model)]; ok {
 		return catalogKey

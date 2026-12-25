@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,4 +130,73 @@ func mustConfigDigests(t *testing.T, configPath string) config.SourceDigests {
 		t.Fatal(err)
 	}
 	return digests
+}
+
+func TestGatewayPolicyBackgroundPollerReloadAndFailClosed(t *testing.T) {
+	seed := bytes.Repeat([]byte{17}, ed25519.SeedSize)
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	keyID := "policy-ops-1"
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	dir := t.TempDir()
+	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	v1Raw := []byte(fmt.Sprintf(`{"schema_version":"macprovider.gateway-policy.v1","version":1,"generated_at":%q}`, nowRFC))
+	pPath, sPath := writeSignedPolicyFixture(t, dir, v1Raw, keyID, priv)
+
+	h := newPricingReloadHarness(t, hRewardsDefault())
+	cfg := config.GatewayPolicyConfig{
+		Path:                pPath,
+		SignaturePath:       sPath,
+		PollIntervalSeconds: 5,
+		SigningPublicKeys:   map[string]string{keyID: pubB64},
+	}
+	var cfgPtr atomic.Pointer[config.GatewayPolicyConfig]
+	cfgPtr.Store(&cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Verify reloadGatewayPolicyOnBuyerServer fails closed across bad sig, rollback, and invalid rate card.
+	var logs bytes.Buffer
+	logger := zerolog.New(&logs)
+	reloadGatewayPolicyOnBuyerServer(cfg, h.buyer, logger)
+	if h.buyer.CurrentGatewayPolicy() == nil || h.buyer.CurrentGatewayPolicy().Version != 1 {
+		t.Fatalf("expected v1 loaded, got %+v", h.buyer.CurrentGatewayPolicy())
+	}
+
+	// Valid v2 with dynamic routed_rate_card and relay_routes.
+	v2Raw := []byte(fmt.Sprintf(`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":%q,"routed_rate_card":{"vendor/nova-2":{"prompt_credits_per_mtok":10000,"prompt_cache_hit_credits_per_mtok":2000,"completion_credits_per_mtok":40000}},"relay_routes":[{"id":"vendor/nova-2","upstream_id":"vendor/nova-2","relay_path":"/_relay/or","max_output_tokens":8192,"context_window":65536}]}`, nowRFC))
+	writeSignedPolicyFixture(t, dir, v2Raw, keyID, priv)
+	reloadGatewayPolicyOnBuyerServer(cfg, h.buyer, logger)
+	if cur := h.buyer.CurrentGatewayPolicy(); cur == nil || cur.Version != 2 || len(cur.RoutedRateCard) != 1 {
+		t.Fatalf("expected v2 with routed_rate_card, got %+v", cur)
+	}
+
+	// Bad signature leaves v2 intact.
+	if err := os.WriteFile(sPath, []byte(`{"key_id":"policy-ops-1","signature_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadGatewayPolicyOnBuyerServer(cfg, h.buyer, logger)
+	if h.buyer.CurrentGatewayPolicy().Version != 2 {
+		t.Fatalf("bad signature overwrote active policy: %+v", h.buyer.CurrentGatewayPolicy())
+	}
+
+	// Rollback leaves v2 intact.
+	writeSignedPolicyFixture(t, dir, v1Raw, keyID, priv)
+	reloadGatewayPolicyOnBuyerServer(cfg, h.buyer, logger)
+	if h.buyer.CurrentGatewayPolicy().Version != 2 {
+		t.Fatalf("rollback overwrote active policy: %+v", h.buyer.CurrentGatewayPolicy())
+	}
+
+	// Invalid rate card (cache > prompt) leaves v2 intact.
+	badRateRaw := []byte(fmt.Sprintf(`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":%q,"routed_rate_card":{"vendor/nova-2":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":20,"completion_credits_per_mtok":40}}}`, nowRFC))
+	writeSignedPolicyFixture(t, dir, badRateRaw, keyID, priv)
+	reloadGatewayPolicyOnBuyerServer(cfg, h.buyer, logger)
+	if h.buyer.CurrentGatewayPolicy().Version != 2 {
+		t.Fatalf("invalid rate card overwrote active policy: %+v", h.buyer.CurrentGatewayPolicy())
+	}
+
+	// Start/stop smoke check for startGatewayPolicyPoller.
+	startGatewayPolicyPoller(ctx, &cfgPtr, h.buyer, logger)
+	cancel()
 }

@@ -39,12 +39,16 @@ func (s *Server) economicsSnapshotForArtifactModel(verifiedArtifactModelKey, mod
 	if hook := economicsResolveHookForTest; hook != nil {
 		hook()
 	}
+	resolvedArtifact := verifiedArtifactModelKey
+	if canon := s.gatewayPolicyPublicModelAlias(verifiedArtifactModelKey); canon != "" {
+		resolvedArtifact = canon
+	}
 	resolved := model
 	if canon := s.gatewayPolicyPublicModelAlias(model); canon != "" {
 		resolved = canon
 	}
 	return economicsSnapshot{
-		rateEntry:        billing.RateForArtifactWithRouted(cfg.RateCard, routed, verifiedArtifactModelKey, resolved),
+		rateEntry:        billing.RateForArtifactWithRouted(cfg.RateCard, routed, resolvedArtifact, resolved),
 		multiplierPPM:    billing.ParseMultiplierPPM(cfg.GlobalMultiplier),
 		providerShareBps: billing.ParseShareBps(cfg.ProviderShare),
 		snapshotID:       snapshotID,

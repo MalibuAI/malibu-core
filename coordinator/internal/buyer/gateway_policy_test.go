@@ -14,6 +14,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 )
@@ -289,6 +290,156 @@ func TestLoadGatewayPolicyPublicAndDemandModelIDs(t *testing.T) {
 		"demand pool":                 `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["pool/secret/nova"]}`,
 		"demand pool trailing":        `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["vendor/pool"]}`,
 		"demand dup":                  `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["vendor/nova","vendor/nova"]}`,
+	}
+	for name, raw := range badCases {
+		dir := t.TempDir()
+		bp, bs := writeSignedGatewayPolicyFiles(t, dir, []byte(raw), keyID, priv)
+		if _, err := LoadAndVerifyGatewayPolicy(bp, bs, map[string]ed25519.PublicKey{keyID: pub}, nil, now); err == nil {
+			t.Fatalf("%s: expected rejection, got nil", name)
+		}
+	}
+}
+
+func TestLoadGatewayPolicyRoutedRateCardAndRelayRoutes(t *testing.T) {
+	keyID, pub, priv := testGatewayPolicySigningPair(t, 45)
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+
+	good := []byte(`{
+		"schema_version": "macprovider.gateway-policy.v1",
+		"version": 10,
+		"generated_at": "2026-12-15T00:00:00Z",
+		"public_model_ids": {
+			"nova-2-flash": "vendor/nova-2-flash"
+		},
+		"demand_model_ids": ["vendor/nova-2-flash", "nova-2-flash"],
+		"routed_rate_card": {
+			"vendor/nova-2-flash": {
+				"prompt_credits_per_mtok": 120000,
+				"prompt_cache_hit_credits_per_mtok": 30000,
+				"completion_credits_per_mtok": 480000
+			}
+		},
+		"relay_routes": [
+			{
+				"id": "vendor/nova-2-flash",
+				"upstream_id": "vendor/nova-2-flash",
+				"relay_path": "/_relay/or",
+				"aliases": ["vendor/nova-2-flash-alias"],
+				"owned_by": "vendor",
+				"max_output_tokens": 16384,
+				"context_window": 131072,
+				"reasoning": true,
+				"supported_reasoning_efforts": ["low", "medium", "high"],
+				"reasoning_field": "reasoning_content",
+				"tools": true,
+				"response_format": true,
+				"vision": false,
+				"zdr": true
+			}
+		]
+	}`)
+	p, s := writeSignedGatewayPolicyFiles(t, t.TempDir(), good, keyID, priv)
+	snap, err := LoadAndVerifyGatewayPolicy(p, s, map[string]ed25519.PublicKey{keyID: pub}, nil, now)
+	if err != nil {
+		t.Fatalf("valid routed_rate_card/relay_routes rejected: %v", err)
+	}
+	if len(snap.RoutedRateCard) != 1 || snap.RoutedRateCard["vendor/nova-2-flash"].PromptCreditsPerMtok != 120000 {
+		t.Fatalf("unexpected RoutedRateCard: %+v", snap.RoutedRateCard)
+	}
+	if len(snap.RelayRoutes) != 1 || snap.RelayRoutes[0].RelayPath != "/_relay/or" {
+		t.Fatalf("unexpected RelayRoutes: %+v", snap.RelayRoutes)
+	}
+
+	rewards := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":        runtimeParityEntry(100, 100, 200),
+		"native/model-a": runtimeParityEntry(50000, 10000, 150000),
+	})
+	if err := ValidateGatewayPolicyAgainstFeeds(snap, AutotuneFeeds{}, rewards.RateCard); err != nil {
+		t.Fatalf("ValidateGatewayPolicyAgainstFeeds(clean) = %v", err)
+	}
+
+	// Colliding with native rewards.rate_card must fail closed.
+	collidingRewards := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":             runtimeParityEntry(100, 100, 200),
+		"vendor/nova-2-flash": runtimeParityEntry(999, 100, 200),
+	})
+	if err := ValidateGatewayPolicyAgainstFeeds(snap, AutotuneFeeds{}, collidingRewards.RateCard); err == nil {
+		t.Fatal("expected collision with rewards.rate_card to be rejected")
+	}
+
+	// Colliding with native autotune-candidates.json must fail closed.
+	candidatesFeeds := AutotuneFeeds{
+		AutotuneCandidatesJSON: []byte(`{"rows":{"vendor/nova-2-flash":{"model_id":"vendor/nova-2-flash","status":"recommendable"}}}`),
+		AutotuneCandidatesSig:  []byte("sig"),
+	}
+	if err := ValidateGatewayPolicyAgainstFeeds(snap, candidatesFeeds, rewards.RateCard); err == nil {
+		t.Fatal("expected collision with autotune-candidates.json to be rejected")
+	}
+
+	// Verify Server wiring: CurrentRewardsConfig, /v1/rate-card?include_routed=1,
+	// /v1/rate-card?model=, economicsSnapshotForModel, funnel_metrics, and billing.Store overlay.
+	store := &billing.Store{}
+
+	srv := NewServer(
+		pool.NewRegistry(nil),
+		zerolog.Nop(),
+		now,
+		WithBilling(store, rewards),
+		WithRateCardUSDPerMillionCredits(1.0),
+		WithGatewayPolicy(snap),
+	)
+	if got := srv.economicsSnapshotForModel("nova-2-flash"); got.rateEntry.PromptCreditsPerMtok != 120000 {
+		t.Fatalf("economicsSnapshotForModel(nova-2-flash) = %+v, want 120000", got.rateEntry)
+	}
+	if got := srv.CurrentRewardsConfig().RateCard["vendor/nova-2-flash"]; got.CompletionCreditsPerMtok != 480000 {
+		t.Fatalf("CurrentRewardsConfig()[vendor/nova-2-flash] = %+v, want 480000", got)
+	}
+	if cat := srv.classifyNotFoundModelCategory("nova-2-flash"); cat != "unadvertised_known" {
+		t.Fatalf("classifyNotFoundModelCategory(nova-2-flash) = %q, want unadvertised_known", cat)
+	}
+	normAllowed, err := store.NormalizeAllowedModels([]string{"vendor/nova-2-flash", "nova-2-flash"})
+	if err != nil || len(normAllowed) != 1 || normAllowed[0] != "nova-2-flash" {
+		t.Fatalf("store.NormalizeAllowedModels = (%v, %v), want [nova-2-flash]", normAllowed, err)
+	}
+	p2c, _ := store.PublicModelIDsOverlay()
+	if !billing.KeyModelAllowedWithOverlay(normAllowed, "vendor/nova-2-flash", p2c) {
+		t.Fatal("expected KeyModelAllowedWithOverlay to match dynamic canonical id")
+	}
+
+	rrModel := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrModel, httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=nova-2-flash", nil))
+	if rrModel.Code != http.StatusOK || !strings.Contains(rrModel.Body.String(), `"prompt_rate_per_mtok":120000`) {
+		t.Fatalf("GET /v1/rate-card?model=nova-2-flash = (%d, %s)", rrModel.Code, rrModel.Body.String())
+	}
+	rrMerged := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrMerged, httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil))
+	if rrMerged.Code != http.StatusOK || !strings.Contains(rrMerged.Body.String(), `"vendor/nova-2-flash"`) {
+		t.Fatalf("GET /v1/rate-card?include_routed=1 = (%d, %s)", rrMerged.Code, rrMerged.Body.String())
+	}
+
+	// Verify anti-rollback fails closed while preserving v10.
+	rollback := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z"}`)
+	rp, rs := writeSignedGatewayPolicyFiles(t, t.TempDir(), rollback, keyID, priv)
+	if _, err := LoadAndVerifyGatewayPolicy(rp, rs, map[string]ed25519.PublicKey{keyID: pub}, snap, now); err == nil {
+		t.Fatal("expected rollback v9 < v10 to fail")
+	}
+
+	badCases := map[string]string{
+		"rate missing cache":   `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/m":{"prompt_credits_per_mtok":10,"completion_credits_per_mtok":20}}}`,
+		"rate cache > prompt":  `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/m":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":11,"completion_credits_per_mtok":20}}}`,
+		"rate negative":        `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/m":{"prompt_credits_per_mtok":-1,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}}}`,
+		"rate default":         `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"default":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}}}`,
+		"rate malibu prefix":   `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"malibu/m":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}}}`,
+		"rate non-canonical":   `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"openai/m":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}}}`,
+		"rate pool":            `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"pool/secret/m":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}}}`,
+		"route ehbp forbidden": `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"ehbp_upstream_url":"http://127.0.0.1:18443"}]}`,
+		"route apikey forbid":  `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"api_key":"secret"}]}`,
+		"route baseurl forbid": `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"base_url":"https://evil.example.invalid"}]}`,
+		"route bad path":       `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/images","max_output_tokens":100,"context_window":1000}]}`,
+		"route path traversal": `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or/../admin","max_output_tokens":100,"context_window":1000}]}`,
+		"route non-canonical":  `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"openai/m","upstream_id":"m","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000}]}`,
+		"route dup alias":      `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","aliases":["a","a"],"max_output_tokens":100,"context_window":1000}]}`,
+		"route alias == id":    `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","aliases":["vendor/m"],"max_output_tokens":100,"context_window":1000}]}`,
 	}
 	for name, raw := range badCases {
 		dir := t.TempDir()

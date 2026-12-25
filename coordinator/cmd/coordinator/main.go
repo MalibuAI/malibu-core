@@ -287,6 +287,10 @@ func runCoordinator() (exitCode int) {
 			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
 			os.Exit(1)
 		}
+		if err := buyer.ValidateGatewayPolicyAgainstFeeds(bootGatewayPolicy, autotuneFeeds, cfg.Rewards.RateCard); err != nil {
+			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
+			os.Exit(1)
+		}
 	}
 	providerhttp.Init(cfg.ProviderHTTP.TimeoutS)
 
@@ -1451,6 +1455,9 @@ func runCoordinator() (exitCode int) {
 		buyerOpts = append(buyerOpts, buyer.WithGatewayPolicy(bootGatewayPolicy))
 	}
 	buyerServer := buyer.NewServer(registry, logger, startedAt, buyerOpts...)
+	bootGPCfg := cfg.GatewayPolicy
+	activeGatewayPolicyCfg.Store(&bootGPCfg)
+	startGatewayPolicyPoller(shutdownCtx, &activeGatewayPolicyCfg, buyerServer, logger)
 	wsServer.SetCatalogMaterialRoutingGate(buyerServer.CatalogMaterialMissingUnderEnforce)
 	wsServer.SetBuyerUXConformanceStatus(buyerServer.BuyerUXConformanceStatus)
 	startComputeScoring(shutdownCtx, cfg.ComputeIntegrity.Scoring, reqLogStore.DB(), wsServer, buyerServer, tokenStore, billingStore, metricsHandle, logger)
@@ -5091,6 +5098,8 @@ func warnDeprecatedCompatibilityFields(logger zerolog.Logger, policy config.Comp
 	}
 }
 
+var activeGatewayPolicyCfg atomic.Pointer[config.GatewayPolicyConfig]
+
 func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 config.Tier2Config, logger zerolog.Logger, wsServer *providerws.Server, buyerServer *buyer.Server, autotuneCatalog *autotune.Catalog, autotuneEvidenceStore autotune.EvidenceStore, trustPoolAdminReloader trustpool.CreatorAdminConfigReloader, billingStores ...*billing.Store) {
 	// SPEC-016 v0.1.23 §6.5: the general SIGHUP reload must not parse,
 	// env-resolve, or validate payout.security.*, and a payout.* key
@@ -5427,6 +5436,8 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Msg("routing.buyer_ux_conformance_path reload: conformance records changed")
 	}
 	reloadGatewayPolicyOnBuyerServer(cfg.GatewayPolicy, buyerServer, logger)
+	updatedGPCfg := cfg.GatewayPolicy
+	activeGatewayPolicyCfg.Store(&updatedGPCfg)
 	if buyerChanged, wsChanged := buyerServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS), wsServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS); buyerChanged || wsChanged {
 		logger.Info().
 			Float64("min_provider_throughput_tps", cfg.Routing.MinProviderThroughputTPS).
@@ -5777,6 +5788,10 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		logger.Error().Err(err).Msg("gateway_policy config reload rejected; keeping prior policy")
 		return
 	}
+	if err := buyerServer.ValidateGatewayPolicySnapshot(next); err != nil {
+		logger.Error().Err(err).Msg("gateway_policy feed parity check rejected; keeping prior policy")
+		return
+	}
 	if prev != nil &&
 		next.Version == prev.Version &&
 		next.SHA256 == prev.SHA256 &&
@@ -5791,6 +5806,41 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		Str("gateway_policy_key_id", next.KeyID).
 		Str("event", "gateway_policy_sighup_reload").
 		Msg("gateway_policy signed runtime policy reloaded without restart")
+}
+
+// startGatewayPolicyPoller polls gateway_policy.path + signature_path on
+// EffectivePollInterval (default 20s) so signed dynamic model/rate-card/route
+// bundles hot-reload without requiring SIGHUP or coordinator restart. Invalid
+// signatures, rollbacks, schema errors, or feed collisions fail closed while
+// retaining the last-known-good snapshot.
+func startGatewayPolicyPoller(ctx context.Context, cfgPtr *atomic.Pointer[config.GatewayPolicyConfig], buyerServer *buyer.Server, logger zerolog.Logger) {
+	if ctx == nil || cfgPtr == nil || buyerServer == nil {
+		return
+	}
+	interval := config.DefaultGatewayPolicyPollSeconds * time.Second
+	if initCfg := cfgPtr.Load(); initCfg != nil && strings.TrimSpace(initCfg.Path) != "" {
+		interval = initCfg.EffectivePollInterval()
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cur := cfgPtr.Load()
+				if cur == nil || strings.TrimSpace(cur.Path) == "" {
+					continue
+				}
+				reloadGatewayPolicyOnBuyerServer(*cur, buyerServer, logger)
+				if nextInterval := cur.EffectivePollInterval(); nextInterval != interval {
+					interval = nextInterval
+					ticker.Reset(interval)
+				}
+			}
+		}
+	}()
 }
 
 // validateBootManifestWitness checks, for --validate-boot only, the access a

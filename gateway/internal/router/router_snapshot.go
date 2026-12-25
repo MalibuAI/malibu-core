@@ -537,8 +537,20 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 			return m.statusLocked(), nil
 		}
 	}
+	pol := m.currentPolicy()
+	if err := checkNoDynamicSealedCollision(snap.Models, m.dynamicRelayModels, pol); err != nil {
+		if !dryRun {
+			m.lastReloadErr = err.Error()
+		}
+		return m.statusLocked(), err
+	}
 	if dryRun {
-		merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, snap.Models, m.discoveredModels, m.discoveredPresence)
+		filteredDyn, ferr := filterNonShadowedDynamicRoutes(snap.Models, m.dynamicRelayModels, pol)
+		if ferr != nil {
+			return m.statusLocked(), ferr
+		}
+		effBase := effectiveBaseModels(snap.Models, filteredDyn)
+		merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, effBase, m.discoveredModels, m.discoveredPresence)
 		if len(hidden) > 0 {
 			slog.Info("router snapshot dry-run: would hide relay models that duplicate a configured model", "count", len(hidden), "ids", hidden)
 		}
@@ -565,10 +577,17 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	if cur != nil {
 		prevSlots = cur.modelSlots
 	}
+	filteredDyn, ferr := filterNonShadowedDynamicRoutes(snap.Models, m.dynamicRelayModels, pol)
+	if ferr != nil {
+		m.lastReloadErr = ferr.Error()
+		return m.statusLocked(), ferr
+	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
-	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, m.baseModels, m.discoveredModels, m.discoveredPresence)
+	m.dynamicRelayModels = filteredDyn
+	effBase := effectiveBaseModels(m.baseModels, m.dynamicRelayModels)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, effBase, m.discoveredModels, m.discoveredPresence)
 	m.logHiddenDiscoveryDuplicates(hidden)
-	next := buildRouterBackendState(
+	next := buildRouterBackendStateWithNormalize(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),
 		prevSlots,
@@ -578,6 +597,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		digestHex,
 		added,
 		now.UTC(),
+		func(id string) string { return normalizeDynamicRelayModel(id, pol) },
 	)
 	m.state.Store(next)
 	m.lastReloadErr = ""

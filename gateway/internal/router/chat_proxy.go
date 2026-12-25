@@ -606,7 +606,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			if translateErr.param == "provider" {
 				logProviderFieldRejected(r, accountID)
 			}
-			writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
+			adapter.errorParam = translateErr.param
+			writeAnthropicMessagesErrorWithParam(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message, translateErr.param)
 			return
 		}
 		dedupeEntrypoint = idlessDedupeEntrypointMessages
@@ -717,7 +718,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				retranslated, translateErr := adapter.translateRequest(r.Header, clientBody)
 				if translateErr != nil {
 					demand.markGatewayFailure(http.StatusBadRequest, translateErr.code)
-					writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
+					adapter.errorParam = translateErr.param
+					writeAnthropicMessagesErrorWithParam(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message, translateErr.param)
 					return
 				}
 				retranslated = rewriteChatRequestToolCallIDs(retranslated)

@@ -251,6 +251,9 @@ func TestAnthropicMessagesRejectsUnsupportedFeaturesBeforeReservation(t *testing
 			if !strings.Contains(resp.Body.String(), `"code":"`+wantCode+`"`) || !strings.Contains(resp.Body.String(), `"retryable":false`) {
 				t.Fatalf("error missing code/retryable metadata: %s", resp.Body.String())
 			}
+			if wantCode == "unsupported_tool_type" && !strings.Contains(resp.Body.String(), `"param":"tools[0].type"`) {
+				t.Fatalf("unsupported_tool_type error missing param: %s", resp.Body.String())
+			}
 		})
 	}
 	if upstreamHits != 0 {
@@ -329,15 +332,7 @@ func TestAnthropicMessagesRejectsMalformedToolResultBeforeReservation(t *testing
 			if resp.Code != http.StatusBadRequest {
 				t.Fatalf("status=%d want 400 body=%s", resp.Code, resp.Body.String())
 			}
-			wantCode := map[string]string{
-				"hosted tool type":              "unsupported_tool_type",
-				"hosted tool with extra fields": "unsupported_tool_type",
-				"code execution tool":           "unsupported_tool_type",
-			}[name]
-			if wantCode == "" {
-				wantCode = "unsupported_content_shape"
-			}
-			if !strings.Contains(resp.Body.String(), `"code":"`+wantCode+`"`) || !strings.Contains(resp.Body.String(), `"retryable":false`) {
+			if !strings.Contains(resp.Body.String(), `"code":"unsupported_content_shape"`) || !strings.Contains(resp.Body.String(), `"retryable":false`) {
 				t.Fatalf("unexpected error body=%s", resp.Body.String())
 			}
 		})

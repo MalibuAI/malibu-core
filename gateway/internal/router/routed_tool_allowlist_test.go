@@ -21,7 +21,7 @@ func TestRoutedToolsRefuseNonFunctionTypes(t *testing.T) {
 		"google search shape": `[{"google_search":{}}]`,
 		"vendor search":       `[{"type":"vendor:web_search"}]`,
 		"after a function":    `[{"type":"function","function":{"name":"f"}},{"type":"web_search_preview"}]`,
-		"null type":           `[{"type":null,"function":{"name":"f"}}]`,
+		"empty type":          `[{"type":"","function":{"name":"f"}}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var tools any
@@ -42,6 +42,12 @@ func TestRoutedToolsRefuseNonFunctionTypes(t *testing.T) {
 	if !errors.As(err, &cre) || cre.code != "invalid_tools" {
 		t.Fatalf("scalar tool: err=%v, want invalid_tools", err)
 	}
+	var nonStrType any
+	_ = json.Unmarshal([]byte(`[{"type":123,"function":{"name":"f"}}]`), &nonStrType)
+	_, _, _, err = validateAndNormalizeRoutedToolsWithEmulation(nonStrType, false, true)
+	if !errors.As(err, &cre) || cre.code != "invalid_tools" {
+		t.Fatalf("non-string type: err=%v, want invalid_tools", err)
+	}
 }
 
 func TestRoutedFunctionToolsRebuiltFromAllowlist(t *testing.T) {
@@ -49,7 +55,9 @@ func TestRoutedFunctionToolsRebuiltFromAllowlist(t *testing.T) {
 	if err := json.Unmarshal([]byte(`[
 		{"type":"function","function":{"name":"lookup","description":"d","parameters":{"type":"object"},"strict":true,"cache_control":{"type":"ephemeral"},"x_extra":1},"web_search_options":{},"cache_control":{"type":"ephemeral"}},
 		{"type":"Function","name":"flat","parameters":{"type":"object"}},
-		{"function":{"name":"typeless"}}
+		{"function":{"name":"typeless"}},
+		{"type":null,"function":{"name":"nulltype"}},
+		{"name":"flat_typeless","parameters":{"type":"object"},"max_uses":3}
 	]`), &tools); err != nil {
 		t.Fatal(err)
 	}
@@ -58,11 +66,11 @@ func TestRoutedFunctionToolsRebuiltFromAllowlist(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 	got, _ := json.Marshal(out)
-	want := `[{"function":{"description":"d","name":"lookup","parameters":{"type":"object"},"strict":true},"type":"function"},{"function":{"name":"flat","parameters":{"type":"object"}},"type":"function"},{"function":{"name":"typeless"},"type":"function"}]`
+	want := `[{"function":{"description":"d","name":"lookup","parameters":{"type":"object"},"strict":true},"type":"function"},{"function":{"name":"flat","parameters":{"type":"object"}},"type":"function"},{"function":{"name":"typeless"},"type":"function"},{"function":{"name":"nulltype"},"type":"function"},{"function":{"name":"flat_typeless","parameters":{"type":"object"}},"type":"function"}]`
 	if string(got) != want {
 		t.Fatalf("tools=%s\nwant %s", got, want)
 	}
-	if !declared["lookup"] || !declared["flat"] || !declared["typeless"] {
+	if !declared["lookup"] || !declared["flat"] || !declared["typeless"] || !declared["nulltype"] || !declared["flat_typeless"] {
 		t.Fatalf("declared=%v", declared)
 	}
 	for name, raw := range map[string]string{
@@ -82,7 +90,7 @@ func TestRoutedFunctionToolsRebuiltFromAllowlist(t *testing.T) {
 }
 
 func TestRoutedToolChoiceAllowlist(t *testing.T) {
-	for _, ok := range []string{`"auto"`, `"none"`, `"required"`, `"Auto"`, `{"function":{"name":"f"}}`} {
+	for _, ok := range []string{`null`, `"auto"`, `"none"`, `"required"`, `"Auto"`, `{"function":{"name":"f"}}`, `{"type":null,"function":{"name":"f"}}`, `{"name":"flat_choice"}`} {
 		var v any
 		_ = json.Unmarshal([]byte(ok), &v)
 		if _, _, err := validateAndNormalizeRoutedToolChoiceWithEmulation(v, false, true); err != nil {
@@ -99,12 +107,13 @@ func TestRoutedToolChoiceAllowlist(t *testing.T) {
 		t.Fatalf("named choice=%s", got)
 	}
 	for raw, code := range map[string]string{
-		`{"type":"web_search"}`:               "unsupported_tool_type",
-		`{"type":"allowed_tools","tools":[]}`: "unsupported_tool_type",
-		`{"type":"function"}`:                 "invalid_tool_choice",
-		`{"custom_x":{}}`:                     "invalid_tool_choice",
-		`"any"`:                               "invalid_tool_choice",
-		`7`:                                   "invalid_tool_choice",
+		`{"type":"web_search"}`:                "unsupported_tool_type",
+		`{"type":"allowed_tools","tools":[]}`:  "unsupported_tool_type",
+		`{"type":"function"}`:                  "invalid_tool_choice",
+		`{"type":123,"function":{"name":"f"}}`: "invalid_tool_choice",
+		`{"custom_x":{}}`:                      "invalid_tool_choice",
+		`"any"`:                                "invalid_tool_choice",
+		`7`:                                    "invalid_tool_choice",
 		`{"type":"function","function":{"name":7}}`: "invalid_tool_choice",
 	} {
 		var v any

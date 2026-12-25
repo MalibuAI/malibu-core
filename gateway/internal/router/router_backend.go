@@ -2112,7 +2112,6 @@ func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, 
 		return raw, nil, nil, nil
 	}
 	out := make([]any, len(items))
-	changed := false
 	var emulated map[string]bool
 	var declaredFunctions map[string]bool
 	for i, item := range items {
@@ -2120,15 +2119,26 @@ func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, 
 		if !ok {
 			return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools[%d] must be an object", i)}
 		}
-		typ, _ := tool["type"].(string)
-		if _, hasType := tool["type"]; !hasType {
-			// A typeless entry with a function object is a function tool
-			// (some clients omit the type); without one it is refused below.
+		var typ string
+		rawType, hasType := tool["type"]
+		if hasType && rawType != nil {
+			s, ok := rawType.(string)
+			if !ok {
+				return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools[%d].type must be a string", i)}
+			}
+			typ = s
+		}
+		_, hasCustom := tool["custom"]
+		if (!hasType || rawType == nil) && !hasCustom {
+			// A typeless or type:null entry with a function object (or flat
+			// name) is rebuilt strictly as a function tool, dropping any other
+			// keys; entries with neither are refused below.
 			if _, isFn := tool["function"].(map[string]any); isFn {
+				typ = "function"
+			} else if _, hasName := tool["name"]; hasName {
 				typ = "function"
 			}
 		}
-		_, hasCustom := tool["custom"]
 		if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
 			if hasCustom && !nativeCustomAllowed {
 				return nil, nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
@@ -2148,7 +2158,6 @@ func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, 
 			}
 			declaredFunctions[fnName] = true
 			out[i] = clean
-			changed = true
 			continue
 		}
 		if !nativeCustomAllowed && !emulateCustomTools {
@@ -2175,10 +2184,6 @@ func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, 
 		} else {
 			out[i] = cleanCustom
 		}
-		changed = true
-	}
-	if !changed {
-		return raw, emulated, declaredFunctions, nil
 	}
 	return out, emulated, declaredFunctions, nil
 }
@@ -2298,6 +2303,9 @@ func validateAndNormalizeRoutedToolChoice(raw any, customAllowed bool) (any, err
 }
 
 func validateAndNormalizeRoutedToolChoiceWithEmulation(raw any, nativeCustomAllowed, emulateCustomTools bool) (any, string, error) {
+	if raw == nil {
+		return nil, "", nil
+	}
 	m, ok := raw.(map[string]any)
 	if !ok {
 		switch v := raw.(type) {
@@ -2311,13 +2319,23 @@ func validateAndNormalizeRoutedToolChoiceWithEmulation(raw any, nativeCustomAllo
 			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice must be a string or an object"}
 		}
 	}
-	typ, _ := m["type"].(string)
-	if _, hasType := m["type"]; !hasType {
+	var typ string
+	rawType, hasType := m["type"]
+	if hasType && rawType != nil {
+		s, ok := rawType.(string)
+		if !ok {
+			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.type must be a string"}
+		}
+		typ = s
+	}
+	_, hasCustom := m["custom"]
+	if (!hasType || rawType == nil) && !hasCustom {
 		if _, isFn := m["function"].(map[string]any); isFn {
+			typ = "function"
+		} else if _, hasName := m["name"]; hasName {
 			typ = "function"
 		}
 	}
-	_, hasCustom := m["custom"]
 	if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
 		if hasCustom && !nativeCustomAllowed {
 			return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}

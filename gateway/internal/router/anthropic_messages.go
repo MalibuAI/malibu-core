@@ -92,6 +92,9 @@ type anthropicMessagesAdapter struct {
 	// by the routed lane when the serving upstream is a Claude model.
 	structuredThinkingAllowed bool
 	nativeHints               *anthropicNativeHints
+	// errorParam preserves the param field from gateway-authored translation
+	// errors when the adapter re-emits the buffered error envelope.
+	errorParam string
 }
 
 // anthropicNativeHints captures Anthropic-native request metadata (cache_control
@@ -274,6 +277,10 @@ func anthropicMessagesAdapterFromContext(ctx context.Context) *anthropicMessages
 }
 
 func writeAnthropicMessagesError(w http.ResponseWriter, status int, typ, code, message string, retryableOverride ...bool) {
+	writeAnthropicMessagesErrorWithParam(w, status, typ, code, message, "", retryableOverride...)
+}
+
+func writeAnthropicMessagesErrorWithParam(w http.ResponseWriter, status int, typ, code, message, param string, retryableOverride ...bool) {
 	if typ == "" {
 		typ = "invalid_request_error"
 	}
@@ -285,14 +292,18 @@ func writeAnthropicMessagesError(w http.ResponseWriter, status int, typ, code, m
 		retryable = retryableOverride[0]
 	}
 	setGatewayRetryAfter(w, status, code, retryable)
+	errBody := map[string]any{
+		"type":      typ,
+		"message":   message,
+		"code":      code,
+		"retryable": retryable,
+	}
+	if param != "" {
+		errBody["param"] = param
+	}
 	writeJSON(w, status, map[string]any{
-		"type": "error",
-		"error": map[string]any{
-			"type":      typ,
-			"message":   message,
-			"code":      code,
-			"retryable": retryable,
-		},
+		"type":  "error",
+		"error": errBody,
 	})
 }
 
@@ -560,7 +571,8 @@ func (a *anthropicMessagesAdapter) writeBufferedAnthropicError(status int) {
 		a.wroteBody = true
 		return
 	}
-	writeAnthropicMessagesError(a.dst, outStatus, typ, code, msg, retryable)
+	writeAnthropicMessagesErrorWithParam(a.dst, outStatus, typ, code, msg, a.errorParam, retryable)
+	a.errorParam = ""
 	a.wroteBody = true
 }
 
@@ -4150,7 +4162,7 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 
 	inputTokens, tErr := estimateAnthropicCountTokensForVision(body, s.anthropicModelSupportsVisionLocal(r))
 	if tErr != nil {
-		writeAnthropicMessagesError(w, http.StatusBadRequest, tErr.typ, tErr.code, tErr.message)
+		writeAnthropicMessagesErrorWithParam(w, http.StatusBadRequest, tErr.typ, tErr.code, tErr.message, tErr.param)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

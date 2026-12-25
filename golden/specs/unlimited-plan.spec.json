@@ -1,5 +1,4 @@
 {
-  "hold_seller_record_note": "Hold seller record (SPEC-005 v0.6.83, Appendix H.3): routed_billing.go and service.go add the seller check in CloseRoutedHold and the hold-seller route; Unlimited holds are never seller-served, so Unlimited admission, fair-use units, offline classes and plan fee transitions are unchanged.",
   "gateway_route_credentials_note": "Gateway route credentials: routedbilling/service.go picks the accepted gateway bearer per route prefix (seller-ledger routes use the payout route tokens; all other routed-billing routes keep the general gateway token). Unlimited admission, fair-use units, offline classes and plan fee transitions are unchanged.",
   "id": "unlimited-plan",
   "name": "Unlimited Plan Consumed Fee, Zero-Bound Admission, Fair Use, Revocation & Seller Isolation",

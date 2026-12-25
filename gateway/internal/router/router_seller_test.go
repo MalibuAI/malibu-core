@@ -504,3 +504,52 @@ func TestSellerCloseAttributionReusesRecordedValues(t *testing.T) {
 		t.Fatalf("close did not reuse recorded values: %+v", req)
 	}
 }
+
+func TestCloseRoutedBillingRetriesWithoutSellerOnMismatch(t *testing.T) {
+	var mu sync.Mutex
+	var closes []routedBillingCloseRequest
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != routedBillingClosePath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req routedBillingCloseRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		closes = append(closes, req)
+		mu.Unlock()
+		if req.SupplierOfferID != "" || req.SellerAccountID != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{
+				"type": "invalid_request_error", "code": "routed_hold_seller_mismatch", "message": "mismatch",
+			}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 42})
+	}))
+	t.Cleanup(coordSrv.Close)
+	srv := &Server{
+		cfg:           config.Config{Coordinator: config.CoordinatorConfig{BuyerURL: coordSrv.URL, ServiceToken: "svc-tok"}},
+		routerBackend: &routerBackendManager{billingClient: coordSrv.Client()},
+	}
+	resp, cErr := srv.closeRoutedBillingWithResponse(context.Background(), routedBillingCloseRequest{
+		HoldID:              "rh_mismatch",
+		PromptTokens:        100,
+		CompletionTokens:    20,
+		SettleReason:        "completed",
+		SupplierOfferID:     "off_1",
+		SellerAccountID:     "acct_s",
+		SellerPayoutAddress: "0x1111111111111111111111111111111111111111",
+		SellerEarnedCredits: 10,
+	})
+	if cErr != nil || resp.GrossCredits != 42 {
+		t.Fatalf("resp=%+v err=%v, want gross_credits=42", resp, cErr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(closes) != 2 {
+		t.Fatalf("closes=%+v, want 2 attempts", closes)
+	}
+	if closes[1].SupplierOfferID != "" || closes[1].SellerAccountID != "" || closes[1].SellerPayoutAddress != "" || closes[1].SellerEarnedCredits != 0 {
+		t.Fatalf("retry left seller fields: %+v", closes[1])
+	}
+}

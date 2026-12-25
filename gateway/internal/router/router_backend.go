@@ -1584,6 +1584,23 @@ func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedB
 		out = routedBillingCloseResponse{}
 		err = s.callRoutedBillingJSON(ctx, routedBillingClosePath, compatReq, &out)
 	}
+	// routed_hold_seller_mismatch leaves the hold active (unlike other 409s).
+	// Retry once without seller fields so actual buyer usage settles cleanly
+	// instead of stalling until the reaper closes at BoundCredits.
+	if err != nil && err.RawStatus == http.StatusConflict && err.RawCode == "routed_hold_seller_mismatch" &&
+		(req.SupplierOfferID != "" || req.SellerAccountID != "" || req.SellerPayoutAddress != "") {
+		slog.Warn("routed billing close hit seller mismatch; retrying without seller attribution",
+			"hold_id", req.HoldID,
+			"offer_id", req.SupplierOfferID,
+			"settle_reason", req.SettleReason,
+		)
+		noSeller := req
+		noSeller.SupplierOfferID = ""
+		noSeller.SellerAccountID = ""
+		noSeller.SellerPayoutAddress = ""
+		noSeller.SellerEarnedCredits = 0
+		return s.closeRoutedBillingWithResponse(ctx, noSeller)
+	}
 	return out, err
 }
 
@@ -4411,7 +4428,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeResp, cErr = s.closeRoutedBillingWithResponse(context.Background(), reqBody)
 			if cErr == nil {
 				lastCloseResp = closeResp
-				if sellerAttributed {
+				if sellerAttributed && servedSeller.attributable {
 					s.recordSellerSpend(sellerRoute, servedSeller, closeResp.GrossCredits)
 				}
 			}

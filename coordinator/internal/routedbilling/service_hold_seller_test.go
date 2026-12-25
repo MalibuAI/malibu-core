@@ -259,8 +259,8 @@ func TestHoldSellerRequestValidation(t *testing.T) {
 	// Non-POST methods are refused with 405 method_not_allowed.
 	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
 		mrec := doSLReq(t, f.h, method, holdSellerPayoutTok, "hold-seller", nil)
-		if mrec.Code != http.StatusMethodNotAllowed || errCode(t, mrec.Body.Bytes()) != "method_not_allowed" {
-			t.Fatalf("method %s: status=%d body=%s", method, mrec.Code, mrec.Body.String())
+		if mrec.Code != http.StatusMethodNotAllowed || errCode(t, mrec.Body.Bytes()) != "method_not_allowed" || mrec.Header().Get("Allow") != http.MethodPost {
+			t.Fatalf("method %s: status=%d allow=%q body=%s", method, mrec.Code, mrec.Header().Get("Allow"), mrec.Body.String())
 		}
 	}
 	// General gateway token is refused with 401 once gateway_payout_token is set.

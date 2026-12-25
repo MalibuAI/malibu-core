@@ -132,7 +132,9 @@ func resolveFreeAccessTierTx(ctx context.Context, q allowanceDB, tiers config.Fr
 		switch strings.ToLower(strings.TrimSpace(plan.Tier)) {
 		case "pro", "max":
 			return config.FreeAccessTierProPlus, true, nil
-		case "starter", "builder":
+		default:
+			// starter, builder, and any other active paid plan tier grant at
+			// least entry_paid (never silently downgrade a paying subscriber).
 			hasEntryPaid = true
 		}
 	}
@@ -278,14 +280,14 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 		}
 
 		var (
-			acctTier        string
-			used            int64
-			tierUsed        int64
-			modelUsed       int64
-			global          int64
-			acctCap         int64
-			tierGlobalCap   int64
-			modelGlobalCap  int64
+			acctTier       string
+			used           int64
+			tierUsed       int64
+			modelUsed      int64
+			global         int64
+			acctCap        int64
+			tierGlobalCap  int64
+			modelGlobalCap int64
 		)
 		if !multiMode {
 			entitled, err := freeAccessEntitledTx(ctx, conn, in.AccountID, in.Now)
@@ -365,7 +367,7 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 			if err != nil {
 				return err
 			}
-			if cfg.GlobalDailyRequests > 0 && global >= cfg.GlobalDailyRequests {
+			if global >= cfg.EffectiveGlobalDailyRequests() {
 				s.logFreeAccessCapOnce(day, global)
 				return ErrFreeAccessGlobalLimit
 			}

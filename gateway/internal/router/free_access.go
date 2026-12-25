@@ -124,6 +124,10 @@ func (m *routerBackendManager) matchFreeAccessModel(model string) (cfg config.Ro
 	if !isFree || base == "" {
 		return config.RouterBackendModelConfig{}, false, false
 	}
+	// Never shadow an exact registered routed model whose own id ends in -free.
+	if direct, directOK := m.matchModelBase(lower); directOK && strings.EqualFold(direct.ID, lower) {
+		return config.RouterBackendModelConfig{}, false, false
+	}
 	baseCfg, baseOK := m.matchModelBase(base)
 	if !baseOK {
 		return config.RouterBackendModelConfig{}, false, false
@@ -318,7 +322,7 @@ func freeAccessRequiresLabel(minTier string) string {
 	case config.FreeAccessTierProPlus:
 		return "pro_max_or_unlimited_subscription"
 	default:
-		return "active_paid_subscription"
+		return "active_paid_subscription_or_deposit"
 	}
 }
 

@@ -1201,12 +1201,12 @@ type routedBillingAdmitResponse struct {
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
 	// FreeAccessApplied is the coordinator's confirmation of a zero-bound
 	// free access hold.
-	FreeAccessApplied bool   `json:"free_access_applied,omitempty"`
-	FreeAccessTier    string `json:"free_access_tier,omitempty"`
-	PromptRatePerMtok         int64 `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok int64 `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok        int64 `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM       int64 `json:"global_multiplier_ppm"`
+	FreeAccessApplied         bool   `json:"free_access_applied,omitempty"`
+	FreeAccessTier            string `json:"free_access_tier,omitempty"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 	// PromptCacheWritePPM is the hold's cache-write multiple of the prompt
 	// rate, set only for a cache_write admit; the close carries
 	// cache_write_prompt_tokens only when it is set.

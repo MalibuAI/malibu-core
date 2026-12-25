@@ -125,7 +125,7 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 			if used >= tierCfg.PerAccountDailyRequests ||
 				tierUsed >= tierCfg.GlobalDailyRequests ||
 				modelUsed >= modelCfg.GlobalDailyRequests ||
-				(cfg.GlobalDailyRequests > 0 && global >= cfg.GlobalDailyRequests) {
+				global >= cfg.EffectiveGlobalDailyRequests() {
 				return notEligible()
 			}
 			freeAccessTier = tier

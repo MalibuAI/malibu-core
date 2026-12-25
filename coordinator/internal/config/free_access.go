@@ -33,7 +33,8 @@ type FreeAccessConfig struct {
 	// served does not count.
 	PerAccountDailyRequests int64 `yaml:"per_account_daily_requests"`
 	// GlobalDailyRequests caps free requests across all accounts per UTC day
-	// (in multi-model mode, enforced as an overall cross-model cap when > 0).
+	// (in multi-model mode, 0 falls back to DefaultFreeAccessGlobalDaily so an
+	// omitted field never removes the cross-model safety cap).
 	GlobalDailyRequests int64 `yaml:"global_daily_requests"`
 	// Models configures multi-model tiered free access. When non-empty, it
 	// supersedes the legacy single Model field.
@@ -56,6 +57,7 @@ type FreeAccessTierConfig struct {
 }
 
 // FreeAccessTiersConfig holds per-tier daily limits and eligibility thresholds.
+// Zero values use defaults (0 means "use default", not "disabled").
 type FreeAccessTiersConfig struct {
 	TestDrive                  FreeAccessTierConfig `yaml:"test_drive"`
 	EntryPaid                  FreeAccessTierConfig `yaml:"entry_paid"`
@@ -82,16 +84,16 @@ const (
 	DefaultFreeAccessPerAccountDaily = 200
 	DefaultFreeAccessGlobalDaily     = 90_000
 
-	DefaultFreeAccessTestDrivePerAccountDaily  = 25
-	DefaultFreeAccessTestDriveGlobalDaily      = 5_000
-	DefaultFreeAccessEntryPaidPerAccountDaily  = 100
-	DefaultFreeAccessEntryPaidGlobalDaily      = 15_000
-	DefaultFreeAccessProPlusPerAccountDaily    = 250
-	DefaultFreeAccessProPlusGlobalDaily        = 25_000
+	DefaultFreeAccessTestDrivePerAccountDaily   = 25
+	DefaultFreeAccessTestDriveGlobalDaily       = 5_000
+	DefaultFreeAccessEntryPaidPerAccountDaily   = 100
+	DefaultFreeAccessEntryPaidGlobalDaily       = 15_000
+	DefaultFreeAccessProPlusPerAccountDaily     = 250
+	DefaultFreeAccessProPlusGlobalDaily         = 25_000
 	DefaultFreeAccessEntryPaidMinDepositCredits = 5_000_000 // $5.00 in 1e-6 USDC credits
 
-	maxFreeAccessDailyRequests        = 10_000_000
-	maxFreeAccessEntryPaidMinDeposit  = 1_000_000_000_000 // $1,000,000 in 1e-6 USDC credits
+	maxFreeAccessDailyRequests       = 10_000_000
+	maxFreeAccessEntryPaidMinDeposit = 1_000_000_000_000 // $1,000,000 in 1e-6 USDC credits
 )
 
 // FreeAccessTierRank returns the ordinal rank of a free access tier
@@ -117,6 +119,16 @@ func DefaultFreeAccessConfig() FreeAccessConfig {
 		PerAccountDailyRequests: DefaultFreeAccessPerAccountDaily,
 		GlobalDailyRequests:     DefaultFreeAccessGlobalDaily,
 	}
+}
+
+// EffectiveGlobalDailyRequests returns GlobalDailyRequests, falling back to
+// DefaultFreeAccessGlobalDaily when zero so an omitted field never disables
+// the cross-model daily cap.
+func (f FreeAccessConfig) EffectiveGlobalDailyRequests() int64 {
+	if f.GlobalDailyRequests <= 0 {
+		return DefaultFreeAccessGlobalDaily
+	}
+	return f.GlobalDailyRequests
 }
 
 // EffectiveTiers returns Tiers with defaults filled in for any zero field.

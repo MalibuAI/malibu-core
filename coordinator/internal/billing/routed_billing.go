@@ -196,11 +196,16 @@ type RoutedHoldAdmission struct {
 	VideoRateCardSHA256         string
 	VideoVisualIncludedInPrompt bool
 	// FreeAccess asks for the free access admit (free_access.*): Model must
-	// be the configured free model, and the account must hold an active paid
-	// subscription and have daily free requests left. It is never admitted
+	// be a configured free model, and the account must meet the model's
+	// minimum tier and have daily free requests left. It is never admitted
 	// as a paid request.
 	FreeAccess bool
-	Now        time.Time
+	// AccountVerified reports whether the gateway confirmed a verified OAuth
+	// identity (github or google) for AccountID. Defaults to false
+	// (fail-closed) so older gateways, bare wallets, and instant_email
+	// accounts never gain test_drive access.
+	AccountVerified bool
+	Now             time.Time
 }
 
 type RoutedHold struct {
@@ -241,7 +246,13 @@ type RoutedHold struct {
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
 	// FreeAccessApplied marks a free access hold (free_access.*): bound 0,
 	// settled at 0 credits with no seller attribution.
-	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
+	FreeAccessApplied bool `json:"free_access_applied,omitempty"`
+	// FreeAccessTier records the entitlement tier granted in multi-model
+	// free access mode (test_drive, entry_paid, pro_plus); empty in legacy mode.
+	FreeAccessTier string `json:"free_access_tier,omitempty"`
+	// freeAccessModelCounted tracks whether admit incremented *m:<model> in
+	// free_access_usage, so zero-token release only decrements what admit wrote.
+	freeAccessModelCounted      bool
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -407,6 +418,8 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		{"routed_holds", "offline", `ALTER TABLE routed_holds ADD COLUMN offline INTEGER NOT NULL DEFAULT 0 CHECK(offline IN (0,1))`},
 		{"routed_holds", "offline_admitted_at", `ALTER TABLE routed_holds ADD COLUMN offline_admitted_at TEXT NOT NULL DEFAULT ''`},
 		{"routed_holds", "free_access_applied", `ALTER TABLE routed_holds ADD COLUMN free_access_applied INTEGER NOT NULL DEFAULT 0 CHECK(free_access_applied IN (0,1))`},
+		{"routed_holds", "free_access_tier", `ALTER TABLE routed_holds ADD COLUMN free_access_tier TEXT NOT NULL DEFAULT ''`},
+		{"routed_holds", "free_access_model_counted", `ALTER TABLE routed_holds ADD COLUMN free_access_model_counted INTEGER NOT NULL DEFAULT 0 CHECK(free_access_model_counted IN (0,1))`},
 		{"routed_billing_charges", "free_access_applied", `ALTER TABLE routed_billing_charges ADD COLUMN free_access_applied INTEGER NOT NULL DEFAULT 0 CHECK(free_access_applied IN (0,1))`},
 		{"routed_holds", "prompt_cache_write_ppm", `ALTER TABLE routed_holds ADD COLUMN prompt_cache_write_ppm INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_write_ppm >= 0)`},
 		{"routed_billing_charges", "cache_write_prompt_tokens", `ALTER TABLE routed_billing_charges ADD COLUMN cache_write_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_write_prompt_tokens >= 0)`},
@@ -726,7 +739,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	in.KeyID = strings.TrimSpace(in.KeyID)
 	in.VideoPricingMode = strings.TrimSpace(in.VideoPricingMode)
 	in.VideoRateCardSHA256 = strings.TrimSpace(in.VideoRateCardSHA256)
-	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
+	if in.AccountID == "" || strings.HasPrefix(in.AccountID, "*") || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return RoutedHold{}, ErrRoutedInvalid
 	}
@@ -1467,7 +1480,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	if in.PromptCacheWritePPM != 0 {
 		return invalid("cache_write is not accepted on late admit")
 	}
-	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
+	if in.AccountID == "" || strings.HasPrefix(in.AccountID, "*") || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return invalid("account_id, request_id and model are required")
 	}
@@ -2319,6 +2332,7 @@ func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string)
 	var videoVisualIncludedInt int
 	var offlineInt int
 	var freeAccessInt int
+	var freeAccessModelCountedInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
@@ -2326,7 +2340,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        wholesale_applied, unlimited_applied,
        video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
-       status, created_at, closed_at, offline, offline_admitted_at, free_access_applied, prompt_cache_write_ppm
+       status, created_at, closed_at, offline, offline_admitted_at, free_access_applied, free_access_tier, free_access_model_counted, prompt_cache_write_ppm
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
@@ -2334,7 +2348,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
 		&wholesaleAppliedInt, &unlimitedAppliedInt,
 		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
-		&h.Status, &h.CreatedAt, &closed, &offlineInt, &h.OfflineAdmittedAt, &freeAccessInt, &h.PromptCacheWritePPM,
+		&h.Status, &h.CreatedAt, &closed, &offlineInt, &h.OfflineAdmittedAt, &freeAccessInt, &h.FreeAccessTier, &freeAccessModelCountedInt, &h.PromptCacheWritePPM,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoutedHold{}, false, nil
@@ -2349,6 +2363,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 	h.ClosedAt = closed.String
 	h.Offline = offlineInt == 1
 	h.FreeAccessApplied = freeAccessInt == 1
+	h.freeAccessModelCounted = freeAccessModelCountedInt == 1
 	return h, true, nil
 }
 

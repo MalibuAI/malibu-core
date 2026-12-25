@@ -4760,7 +4760,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		return true
 	}
 
-	if admitResp.UnlimitedApplied && s.now().Sub(admitCompletedAt) >= unlimitedMaxRequestBudget {
+	elapsedSinceAdmit := s.now().Sub(admitCompletedAt)
+	if admitResp.UnlimitedApplied && elapsedSinceAdmit >= unlimitedMaxRequestBudget {
 		closeHold(0, 0, 0, false, "unlimited_budget_exhausted")
 		demand.markGatewayFailure(http.StatusGatewayTimeout, "upstream_timeout")
 		if earlySSE != nil && earlySSE.isCommitted() {
@@ -4814,12 +4815,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if chat.Stream {
 		httpClient = s.routerBackend.client
 		upBudget = s.effectiveRoutedStreamBudgetWithPolicy(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput(), p)
-		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied, s.now().Sub(admitCompletedAt))
+		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied, elapsedSinceAdmit)
 	} else {
 		if nonStream := p.NonStreamRequestTimeout(); nonStream > upBudget {
 			upBudget = nonStream
 		}
-		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied, s.now().Sub(admitCompletedAt))
+		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied, elapsedSinceAdmit)
 		if neededHeader := upBudget + 30*time.Second; neededHeader > nonStreamHeaderTimeout {
 			nonStreamHeaderTimeout = neededHeader
 			httpClient = s.routerBackend.clientForNonStreamHeader(neededHeader)

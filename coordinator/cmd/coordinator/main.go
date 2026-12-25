@@ -3609,10 +3609,10 @@ const (
 
 func unlimitedHoldReaperEnabled(raw string) (enabled bool, valid bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "0", "false", "no", "off":
-		return false, true
-	case "1", "true", "yes", "on":
+	case "", "1", "true", "yes", "on":
 		return true, true
+	case "0", "false", "no", "off":
+		return false, true
 	default:
 		return false, false
 	}
@@ -3650,7 +3650,7 @@ func startUnlimitedRoutedHoldReaper(ctx context.Context, reaper unlimitedRoutedH
 		return
 	}
 	if !enabled {
-		logger.Info().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unlimited routed hold reaper disabled (opt-in once gateways carry the 20m Unlimited budget cap); falling back to 3h routed hold reaper")
+		logger.Info().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unlimited routed hold reaper disabled by environment rollback gate; falling back to 3h routed hold reaper")
 		return
 	}
 	startStaleHoldReaper(ctx, "unlimited routed hold reaper", unlimitedHoldReaperInterval, func(sweepCtx context.Context, now time.Time) (int, error) {

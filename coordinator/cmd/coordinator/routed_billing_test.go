@@ -26,17 +26,18 @@ func TestUnlimitedHoldReaperEnabled(t *testing.T) {
 		want      bool
 		wantValid bool
 	}{
-		{"", false, true},
-		{"false", false, true},
-		{"0", false, true},
-		{"no", false, true},
-		{"off", false, true},
-		{"typo", false, false},
+		{"", true, true},
 		{"true", true, true},
 		{"1", true, true},
 		{"yes", true, true},
 		{"on", true, true},
 		{" TRUE ", true, true},
+		{"false", false, true},
+		{"0", false, true},
+		{"no", false, true},
+		{"off", false, true},
+		{" FALSE ", false, true},
+		{"typo", false, false},
 	} {
 		got, valid := unlimitedHoldReaperEnabled(tc.raw)
 		if got != tc.want || valid != tc.wantValid {
@@ -44,14 +45,14 @@ func TestUnlimitedHoldReaperEnabled(t *testing.T) {
 		}
 	}
 
-	t.Setenv(unlimitedHoldReaperEnabledEnv, "")
+	t.Setenv(unlimitedHoldReaperEnabledEnv, "false")
 	stub := &stubUnlimitedReaper{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	startUnlimitedRoutedHoldReaper(ctx, stub, nil, zerolog.Nop())
 	time.Sleep(25 * time.Millisecond)
 	if stub.calls.Load() != 0 {
-		t.Fatalf("default-off unlimited hold reaper must not run without opt-in, got %d calls", stub.calls.Load())
+		t.Fatalf("rollback-disabled unlimited hold reaper must not run, got %d calls", stub.calls.Load())
 	}
 }
 

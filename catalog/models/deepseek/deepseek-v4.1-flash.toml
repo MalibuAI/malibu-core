@@ -11,7 +11,7 @@ uncensored = false
 status = "active"
 
 [capabilities]
-vision = true
+vision = false
 tools = true
 custom_tools = false
 reasoning = true
@@ -21,6 +21,6 @@ reasoning_field = "reasoning_content"
 response_format = true
 
 [verification]
-verified_at = "2026-12-10T02:22:45Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
-claims_sha256 = "00bf556b57756a69689798a269efdaddaa252e90443ab7e73af198c7ff5efa28"
+verified_at = "2026-12-25T08:43:25Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
+claims_sha256 = "14ad47e36ed133d87e4b6345df8ecec90fea77517abfeb30e7650edd1ebea217"

@@ -35,7 +35,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-25T08:43:25Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
       }
     },
     {
@@ -430,7 +432,7 @@
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "capabilities": {
-        "vision": true,
+        "vision": false,
         "tools": true,
         "custom_tools": false,
         "reasoning": true,
@@ -448,8 +450,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "verified_at": "2026-12-25T08:43:25Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
       }
     },
     {
@@ -492,9 +494,7 @@
       "display_name": "DeepSeek V4.1 Flash 1214 Uncensored",
       "owned_by": "deepseek",
       "created": 1797299297,
-      "aliases": [
-        "deepseek-v4.1-flash-abliterated"
-      ],
+      "aliases": [],
       "status": "active",
       "trust_tier": "routed",
       "uncensored": true,
@@ -522,8 +522,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-24T23:19:07Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51685057412"
+        "verified_at": "2026-12-25T08:43:25Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
       }
     },
     {

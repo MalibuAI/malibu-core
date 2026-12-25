@@ -226,8 +226,7 @@
         "high",
         "max"
       ],
-      "tools": true,
-      "vision": true
+      "tools": true
     },
     {
       "context_window": 1048576,
@@ -251,9 +250,6 @@
       "vision": true
     },
     {
-      "aliases": [
-        "deepseek-v4.1-flash-abliterated"
-      ],
       "context_window": 1048576,
       "created_at": 1797299297,
       "custom_tools": false,

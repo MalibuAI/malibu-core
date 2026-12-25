@@ -28,7 +28,7 @@ import (
 
 const (
 	adminAccountDeletionPath       = "/admin/accounts/deletion"
-	adminAccountDeletionLookupPath = adminAccountDeletionPath + "/lookup"
+	adminAccountDeletionLookupPath = "/admin/accounts/deletion/lookup"
 
 	deletionMaxBody     = 4 << 10
 	deletionQueryMax    = 320

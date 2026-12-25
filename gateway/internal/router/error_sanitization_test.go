@@ -1,0 +1,254 @@
+package router
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func assertNoBannedRouterErrorTerms(t *testing.T, label, msg string) {
+	t.Helper()
+	if containsInternalRoutingTerm(msg) {
+		t.Fatalf("%s leaked internal terminology in user-facing message: %q", label, msg)
+	}
+}
+
+func TestDefaultErrorDescriptorAndCanonicalMessagesSanitized(t *testing.T) {
+	statuses := []int{
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusPaymentRequired,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusConflict,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+	}
+	for _, st := range statuses {
+		_, _, _, msg := defaultErrorDescriptorForStatus(st)
+		if strings.TrimSpace(msg) == "" {
+			t.Fatalf("defaultErrorDescriptorForStatus(%d) returned empty message", st)
+		}
+		assertNoBannedRouterErrorTerms(t, "defaultErrorDescriptorForStatus", msg)
+	}
+
+	codes := []string{
+		"no_provider_available",
+		"byom_non_settlement_unavailable",
+		"relay_blind_committed_failed",
+		"route_snapshot_failed",
+		"model_not_found",
+		"context_length_exceeded",
+		"context_exceeds_capacity",
+		"provisional_quota_exceeded",
+		"quota_exhausted",
+		"allowance_exhausted",
+		"rate_limited",
+		"concurrency_limit_exceeded",
+		"insufficient_balance",
+		"key_budget_exceeded",
+		"model_not_allowed_for_key",
+		"provider_timeout",
+		"request_body_timeout",
+		"provider_disconnected",
+		"routed_backend_unavailable",
+		"provider_unavailable",
+		"routed_backend_busy",
+		"tool_calls_dropped",
+		"overloaded_error",
+		"upstream_provider_error",
+		"invalid_provider_response",
+	}
+	for _, code := range codes {
+		msg := canonicalMessageForCodeOrStatus(http.StatusBadGateway, code)
+		if strings.TrimSpace(msg) == "" {
+			t.Fatalf("canonicalMessageForCodeOrStatus(%s) returned empty message", code)
+		}
+		assertNoBannedRouterErrorTerms(t, "canonicalMessageForCodeOrStatus("+code+")", msg)
+	}
+	if msg := canonicalMessageForCodeOrStatus(http.StatusInternalServerError, "relay_blind_committed_failed"); !strings.Contains(msg, "do not resubmit") {
+		t.Fatalf("relay_blind_committed_failed message lost non-retryable guidance: %q", msg)
+	}
+}
+
+func TestIsSafeUpstreamErrorMessageBlocksInternalRoutingTerms(t *testing.T) {
+	blocked := []string{
+		"No seller matches requested min discount",
+		"Failed on exchange leg 2",
+		"No exchanges available",
+		"Upstream provider returned 503",
+		"no_eligible_seller",
+		"provider_error on upstream",
+		"leg timeout",
+		"LEGS exhausted",
+		"NO_LEGS",
+		"noLEG",
+		"UpstreamError occurred",
+		"providerTimeout",
+		"ProviderTimeout",
+		"ProviderBusy",
+		"ExchangeError",
+		"ExchangeLeg",
+		"LegTimeout",
+		"HTTPProviderError",
+		"PROVIDERError",
+		"byomPROVIDER",
+		"providererror",
+		"SellerPool exhausted",
+		"exchangeLeg failed",
+		"upstream-error",
+		"PROVIDER busy",
+		"macprovider internal failure",
+	}
+	for _, msg := range blocked {
+		if isSafeUpstreamErrorMessage(msg) {
+			t.Fatalf("isSafeUpstreamErrorMessage(%q) = true, want false", msg)
+		}
+	}
+
+	allowed := []string{
+		"Invalid request body",
+		"Maximum context length exceeded",
+		"Rate limit exceeded; please retry shortly.",
+		"Legacy format not supported",
+		"legend",
+		"alleged",
+		"delegate",
+	}
+	for _, msg := range allowed {
+		if !isSafeUpstreamErrorMessage(msg) {
+			t.Fatalf("isSafeUpstreamErrorMessage(%q) = false, want true", msg)
+		}
+	}
+}
+
+func TestSanitizeUpstreamErrorResponseAndStreamFieldsStripInternalTerms(t *testing.T) {
+	rawPayloads := []string{
+		`{"error":{"message":"No seller matches on exchange leg","type":"invalid_request_error","code":"no_eligible_offer"}}`,
+		`{"error":{"message":"Upstream provider returned 502","type":"api_error","code":"upstream_provider_error"}}`,
+		`{"error":{"message":"Provider leg unavailable","type":"service_unavailable","code":"no_provider_available"}}`,
+	}
+	for _, raw := range rawPayloads {
+		_, sanitized := sanitizeUpstreamErrorResponse(http.StatusBadGateway, []byte(raw), false, false)
+		var env struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(sanitized, &env); err != nil {
+			t.Fatalf("failed to decode sanitized payload %q: %v", string(sanitized), err)
+		}
+		assertNoBannedRouterErrorTerms(t, "sanitizeUpstreamErrorResponse", env.Error.Message)
+	}
+
+	for _, raw := range []struct {
+		code string
+		msg  string
+	}{
+		{"unknown_seller_code", "No seller matches on exchange leg"},
+		{"upstream_provider_error", "Upstream provider failed on leg 1"},
+		{"no_provider_available", "Provider pool empty"},
+	} {
+		_, _, safeMsg, _ := sanitizeStreamErrorFields(raw.code, "api_error", raw.msg, nil)
+		assertNoBannedRouterErrorTerms(t, "sanitizeStreamErrorFields("+raw.code+")", safeMsg)
+	}
+
+	if got := terminalSSEErrorReason(`{"error":{"reason":"seller_key_exhausted_exchange_leg_2"}}`); got != "" {
+		t.Fatalf("terminalSSEErrorReason leaked internal reason: %q", got)
+	}
+	if got := terminalSSEErrorReason(`{"error":{"reason":"output_token_limit"}}`); got != "output_token_limit" {
+		t.Fatalf("terminalSSEErrorReason dropped benign reason: got %q", got)
+	}
+}
+
+func TestAllowedCanonicalContractMessagesPreserved(t *testing.T) {
+	// Buyer-parameter validation for unsupported "provider" field is preserved for trusted gateway errors.
+	_, gotParam := sanitizeErrorEnvelopeWithOptions(http.StatusBadRequest,
+		[]byte(`{"error":{"code":"unsupported_parameter","type":"invalid_request_error","param":"provider","message":"`+providerFieldUnsupportedMessage+`"}}`),
+		sanitizeErrorOptions{TrustGatewayCodes: true},
+	)
+	if !strings.Contains(string(gotParam), providerFieldUnsupportedMessage) {
+		t.Fatalf("trusted unsupported_parameter message was stripped: %s", string(gotParam))
+	}
+
+	// Untrusted upstream cannot spoof unsupported_parameter with arbitrary internal terms.
+	_, gotSpoof := sanitizeUpstreamErrorResponse(http.StatusBadRequest,
+		[]byte(`{"error":{"code":"unsupported_parameter","type":"invalid_request_error","param":"provider","message":"No seller matches on exchange leg"}}`),
+		false, false,
+	)
+	var spoofEnv struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(gotSpoof, &spoofEnv); err != nil {
+		t.Fatalf("failed to decode spoofed unsupported_parameter: %v", err)
+	}
+	assertNoBannedRouterErrorTerms(t, "spoofed unsupported_parameter", spoofEnv.Error.Message)
+
+	// Coordinator/gateway model_not_found enrichment (parity-locked with coordinator) is preserved when trusted.
+	notFoundPrefix := strings.TrimSuffix(coordinatorGenericModelNotFoundMsg, ".") + ", including "
+	hintMsg := notFoundPrefix + "glm-5.3-flash-uncensored."
+	_, gotNotFound := sanitizeErrorEnvelopeWithOptions(http.StatusNotFound,
+		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+hintMsg+`"}}`),
+		sanitizeErrorOptions{TrustGatewayCodes: true},
+	)
+	if !strings.Contains(string(gotNotFound), hintMsg) {
+		t.Fatalf("canonical model_not_found enrichment was stripped: %s", string(gotNotFound))
+	}
+
+	// Exact generic coordinator model_not_found message is preserved even without TrustGatewayCodes.
+	_, gotGeneric := sanitizeUpstreamErrorResponse(http.StatusNotFound,
+		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+coordinatorGenericModelNotFoundMsg+`"}}`),
+		false, false,
+	)
+	if !strings.Contains(string(gotGeneric), coordinatorGenericModelNotFoundMsg) {
+		t.Fatalf("canonical generic model_not_found message was stripped: %s", string(gotGeneric))
+	}
+
+	// Spoofed space-free hints (internal terms, secrets, paths, IPs) are blocked even when trusted.
+	for _, badHint := range []string{
+		"seller_secret",
+		"exchange_leg_2",
+		"macprovider/leg2",
+		"sk-1234567890abcdef",
+		"/etc/passwd",
+		"//10.0.0.1/secret",
+		"10.0.0.1",
+	} {
+		msg := notFoundPrefix + badHint + "."
+		_, gotBad := sanitizeErrorEnvelopeWithOptions(http.StatusNotFound,
+			[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+msg+`"}}`),
+			sanitizeErrorOptions{TrustGatewayCodes: true},
+		)
+		if strings.Contains(string(gotBad), badHint) {
+			t.Fatalf("spoofed model_not_found leaked hint %q: %s", badHint, string(gotBad))
+		}
+	}
+
+	// Untrusted upstream cannot inject an arbitrary model hint either.
+	_, gotUntrustedHint := sanitizeUpstreamErrorResponse(http.StatusNotFound,
+		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+hintMsg+`"}}`),
+		false, false,
+	)
+	if strings.Contains(string(gotUntrustedHint), "glm-5.3-flash-uncensored") {
+		t.Fatalf("untrusted upstream injected model_not_found hint: %s", string(gotUntrustedHint))
+	}
+}
+
+func TestMediaAndRealtimeBuyerMessagesSanitized(t *testing.T) {
+	for code, msg := range videoErrorMessages {
+		assertNoBannedRouterErrorTerms(t, "videoErrorMessages["+code+"]", msg)
+	}
+	for _, end := range []realtimeEnd{rtUpstreamClosed, rtUpstreamFailed, rtUpstreamBig} {
+		assertNoBannedRouterErrorTerms(t, "realtimeEnd["+end.code+"]", end.message)
+	}
+	ev := cleanRealtimeError(rtObject{"message": rtRaw("No seller on exchange leg")})
+	assertNoBannedRouterErrorTerms(t, "cleanRealtimeError", string(ev["message"]))
+}

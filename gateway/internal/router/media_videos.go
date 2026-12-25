@@ -227,11 +227,11 @@ type videoObject struct {
 }
 
 var videoErrorMessages = map[string]string{
-	"video_generation_failed": "Video generation failed upstream; you were not charged",
-	"video_request_rejected":  "The video provider rejected this request (for example its content policy); you were not charged",
+	"video_generation_failed": "Video generation failed; you were not charged",
+	"video_request_rejected":  "Invalid request (for example content policy). Please check your parameters and try again. You were not charged",
 	"video_timed_out":         "Video generation timed out; you were not charged",
-	"video_upstream_error":    "The video provider did not accept the job; you were not charged",
-	"video_upstream_lost":     "The video job was lost or expired upstream before it could be delivered; you were not charged",
+	"video_upstream_error":    "Video generation could not be started; you were not charged",
+	"video_upstream_lost":     "The video job expired before it could be delivered; you were not charged",
 	"video_billing_failed":    "Video billing could not confirm the charge, so the video was not delivered; you were not charged",
 }
 
@@ -1025,7 +1025,7 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	}
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return upstreamVideo{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "The video provider is busy; retry shortly. You were not charged"}
+		return upstreamVideo{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Service is temporarily busy. Please try again shortly. You were not charged"}
 	case resp.StatusCode == http.StatusBadRequest:
 		return upstreamVideo{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_request_rejected", msg: videoErrorMessages["video_request_rejected"]}
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:

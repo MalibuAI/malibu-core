@@ -96,7 +96,7 @@ func audioModelNotFound() *imageRequestError {
 }
 
 func audioUpstreamFailed() *imageRequestError {
-	return &imageRequestError{status: http.StatusBadGateway, typ: "server_error", code: "audio_upstream_error", msg: "The voice provider failed; you were not charged"}
+	return &imageRequestError{status: http.StatusBadGateway, typ: "server_error", code: "audio_upstream_error", msg: "Voice generation failed; you were not charged"}
 }
 
 // voiceBillingError rewords a media billing refusal, which is written for
@@ -222,9 +222,9 @@ func (s *Server) callAudioUpstream(ctx context.Context, m config.RouterBackendAu
 		_ = resp.Body.Close()
 		switch {
 		case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity:
-			return nil, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "audio_request_rejected", msg: "The voice provider rejected this request (for example its format or content policy); you were not charged"}
+			return nil, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "audio_request_rejected", msg: "Invalid request (for example format or content policy). Please check your parameters and try again. You were not charged"}
 		case resp.StatusCode == http.StatusTooManyRequests:
-			last = &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "The voice provider is busy; retry shortly. You were not charged"}
+			last = &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Service is temporarily busy. Please try again shortly. You were not charged"}
 		default:
 			last = audioUpstreamFailed()
 		}
@@ -233,7 +233,7 @@ func (s *Server) callAudioUpstream(ctx context.Context, m config.RouterBackendAu
 }
 
 func audioUpstreamTimeout() *imageRequestError {
-	return &imageRequestError{status: http.StatusGatewayTimeout, typ: "server_error", code: "audio_upstream_timeout", msg: "The voice provider timed out; you were not charged"}
+	return &imageRequestError{status: http.StatusGatewayTimeout, typ: "server_error", code: "audio_upstream_timeout", msg: "Voice request timed out; you were not charged"}
 }
 
 func voiceFailureOutcome(e *imageRequestError) string {

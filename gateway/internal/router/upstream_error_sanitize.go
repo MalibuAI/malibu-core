@@ -41,18 +41,33 @@ type sanitizeErrorOptions struct {
 }
 
 var (
-	ipv4LiteralRE       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	anySchemeURLRE      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	protocolRelativeRE  = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=;,])//[a-z0-9_.-]+(?:[/:?#\s,;)'"\]!.]|$)`)
-	internalHostPortRE  = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*(?:\.internal|\.local|\.ts\.net|\.svc|\.cluster\.local|\.lan|\.corp|\.home|\.arpa)(?::\d+)?\b`)
-	localhostRE         = regexp.MustCompile(`(?i)\blocalhost\b`)
-	hostPortRE          = regexp.MustCompile(`[a-zA-Z0-9_.-]*[a-zA-Z][a-zA-Z0-9_.-]*:[0-9]{2,5}\b`)
-	bearerSecretRE      = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+(?:[a-zA-Z0-9._+/=-]{10,}|[^\s]*[0-9._+/=-][^\s]*)`)
-	prefixedKeySecretRE = regexp.MustCompile(`\b(?:sk|rk|pk|mp|mps|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AKIA|AIza)[_-]?[a-zA-Z0-9_-]{8,}\b`)
-	jwtTokenRE          = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
-	errorCodeSlugRE     = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
-	errorParamSlugRE    = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
+	ipv4LiteralRE           = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	anySchemeURLRE          = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	protocolRelativeRE      = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=;,])//[a-z0-9_.-]+(?:[/:?#\s,;)'"\]!.]|$)`)
+	internalHostPortRE      = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*(?:\.internal|\.local|\.ts\.net|\.svc|\.cluster\.local|\.lan|\.corp|\.home|\.arpa)(?::\d+)?\b`)
+	localhostRE             = regexp.MustCompile(`(?i)\blocalhost\b`)
+	hostPortRE              = regexp.MustCompile(`[a-zA-Z0-9_.-]*[a-zA-Z][a-zA-Z0-9_.-]*:[0-9]{2,5}\b`)
+	bearerSecretRE          = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+(?:[a-zA-Z0-9._+/=-]{10,}|[^\s]*[0-9._+/=-][^\s]*)`)
+	prefixedKeySecretRE     = regexp.MustCompile(`\b(?:sk|rk|pk|mp|mps|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AKIA|AIza)[_-]?[a-zA-Z0-9_-]{8,}\b`)
+	jwtTokenRE              = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
+	errorCodeSlugRE         = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	errorParamSlugRE        = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
+	internalLegTermRE       = regexp.MustCompile(`(?:^|[^a-zA-Z])([Ll]egs?)(?:[^a-z]|[A-Z]|$)|[a-zA-Z](Legs?)(?:[^a-z]|[A-Z]|$)|(?:^|[^a-zA-Z]|[a-z])(LEGS?)(?:[^A-Z]|$)`)
+	internalUnambiguousSubS = []string{"seller", "upstream", "provider", "exchange", "macprovider", "routed_backend", "routed backend", "no_eligible_offer"}
 )
+
+func containsInternalRoutingTerm(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, sub := range internalUnambiguousSubS {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return internalLegTermRE.MatchString(s)
+}
 
 // coordinatorPassthroughCodes lists canonical coordinator and gateway error
 // codes whose normalized structure and vetted error messages may be preserved
@@ -406,9 +421,9 @@ func resolveSanitizedRetryable(code string, candidate *bool) bool {
 func defaultErrorDescriptorForStatus(status int) (outStatus int, errType, errCode, errMsg string) {
 	switch {
 	case status == http.StatusBadRequest:
-		return http.StatusBadRequest, "invalid_request_error", "invalid_request", "Upstream request was rejected"
+		return http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request. Please check your parameters and try again."
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider failed"
+		return http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly."
 	case status == http.StatusNotFound:
 		return http.StatusNotFound, "invalid_request_error", "not_found", "Requested resource was not found"
 	case status == http.StatusConflict:
@@ -416,27 +431,29 @@ func defaultErrorDescriptorForStatus(status int) (outStatus int, errType, errCod
 	case status == http.StatusRequestEntityTooLarge:
 		return http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request payload exceeds limit"
 	case status == http.StatusUnprocessableEntity:
-		return http.StatusUnprocessableEntity, "invalid_request_error", "invalid_request", "Upstream request was rejected"
+		return http.StatusUnprocessableEntity, "invalid_request_error", "invalid_request", "Invalid request. Please check your parameters and try again."
 	case status == http.StatusTooManyRequests:
 		return http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limited", "Rate limit exceeded"
 	case status == http.StatusServiceUnavailable:
-		return http.StatusServiceUnavailable, "service_unavailable", "no_provider_available", "No eligible provider available"
+		return http.StatusServiceUnavailable, "service_unavailable", "no_provider_available", "Service temporarily unavailable. Please try again shortly."
 	case status == http.StatusGatewayTimeout:
-		return http.StatusGatewayTimeout, "api_error", "provider_timeout", "Provider timed out"
+		return http.StatusGatewayTimeout, "api_error", "provider_timeout", "Request timed out. Please try again."
 	default:
 		if status >= 400 && status < 500 {
-			return http.StatusBadRequest, "invalid_request_error", "invalid_request", "Upstream request was rejected"
+			return http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request. Please check your parameters and try again."
 		}
-		return http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider failed"
+		return http.StatusBadGateway, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly."
 	}
 }
 
 func canonicalMessageForCodeOrStatus(status int, code string) string {
 	switch code {
 	case "no_provider_available":
-		return "No eligible provider available"
+		return "Service temporarily unavailable. Please try again shortly."
 	case "byom_non_settlement_unavailable":
-		return "No settlement-capable BYOM provider is available"
+		return "This model is temporarily unavailable. Please try again shortly."
+	case "relay_blind_committed_failed":
+		return "Execution failed after validation; do not resubmit"
 	case "route_snapshot_failed":
 		return "Could not durably record route snapshot"
 	case "model_not_found":
@@ -452,19 +469,19 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 	case "model_not_allowed_for_key":
 		return keyModelNotAllowedMessage
 	case "provider_timeout":
-		return "Provider timed out"
+		return "Request timed out. Please try again."
 	case "request_body_timeout":
 		return requestBodyTimeoutMessage
 	case "provider_disconnected":
-		return "Provider disconnected"
+		return "Stream interrupted. Please try again."
 	case "routed_backend_unavailable", "provider_unavailable":
-		return "Upstream service unavailable"
+		return "Service temporarily unavailable. Please try again shortly."
 	case "routed_backend_busy":
-		return "Routed backend temporarily busy"
+		return "Service is temporarily busy. Please try again shortly."
 	case "tool_calls_dropped":
 		return "The model's tool calls were all dropped"
 	case "overloaded_error":
-		return "Upstream service overloaded"
+		return "Service is temporarily busy. Please try again shortly."
 	default:
 		_, _, _, fallback := defaultErrorDescriptorForStatus(status)
 		return fallback
@@ -549,7 +566,8 @@ func isSafeUpstreamErrorMessage(msg string) bool {
 		protocolRelativeRE.MatchString(trimmed) ||
 		bearerSecretRE.MatchString(trimmed) ||
 		prefixedKeySecretRE.MatchString(trimmed) ||
-		jwtTokenRE.MatchString(trimmed) {
+		jwtTokenRE.MatchString(trimmed) ||
+		containsInternalRoutingTerm(trimmed) {
 		return false
 	}
 	for _, idx := range anySchemeURLRE.FindAllStringIndex(trimmed, -1) {
@@ -675,6 +693,36 @@ func sanitizeUpstreamErrorResponse(status int, body []byte, allowCoordExtras boo
 	})
 }
 
+func isCanonicalModelNotFoundMessage(msg string, trustGatewayCodes bool) bool {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == coordinatorGenericModelNotFoundMsg {
+		return true
+	}
+	if !trustGatewayCodes {
+		return false
+	}
+	prefix := strings.TrimSuffix(coordinatorGenericModelNotFoundMsg, ".") + ", including "
+	if !strings.HasPrefix(trimmed, prefix) || !strings.HasSuffix(trimmed, ".") {
+		return false
+	}
+	hint := strings.TrimSuffix(strings.TrimPrefix(trimmed, prefix), ".")
+	if hint == "" || strings.HasPrefix(hint, "/") || strings.Contains(hint, "..") || strings.Contains(hint, "//") || strings.ContainsAny(hint, "[]") {
+		return false
+	}
+	return errorParamSlugRE.MatchString(hint) && isSafeUpstreamErrorMessage(hint)
+}
+
+func isAllowedCanonicalErrorMessage(code, msg string, trustGatewayCodes bool) bool {
+	trimmed := strings.TrimSpace(msg)
+	if trustGatewayCodes && code == "unsupported_parameter" && trimmed == providerFieldUnsupportedMessage {
+		return true
+	}
+	if code == "model_not_found" && isCanonicalModelNotFoundMessage(trimmed, trustGatewayCodes) {
+		return true
+	}
+	return false
+}
+
 func sanitizeErrorEnvelopeWithOptions(status int, body []byte, opts sanitizeErrorOptions) (int, []byte) {
 	if status < 400 || status >= 600 {
 		status = http.StatusBadGateway
@@ -704,7 +752,8 @@ func sanitizeErrorEnvelopeWithOptions(status int, body []byte, opts sanitizeErro
 			safeCode = rawCode
 			safeType = normalizeCanonicalErrorType(env.Error.Type, safeCode, status)
 			safeParam = sanitizeErrorParam(env.Error.Param)
-			if (opts.TrustGatewayCodes || !opaqueUpstreamFaultCodes[safeCode]) && isSafeUpstreamErrorMessage(env.Error.Message) {
+			if isAllowedCanonicalErrorMessage(safeCode, env.Error.Message, opts.TrustGatewayCodes) ||
+				((opts.TrustGatewayCodes || !opaqueUpstreamFaultCodes[safeCode]) && isSafeUpstreamErrorMessage(env.Error.Message)) {
 				safeMsg = strings.TrimSpace(env.Error.Message)
 			} else {
 				safeMsg = canonicalMessageForCodeOrStatus(status, safeCode)
@@ -803,7 +852,7 @@ func sanitizeStreamErrorFields(rawCode, rawType, rawMessage string, retryableOve
 	if !errorCodeSlugRE.MatchString(code) || !isAllowedStreamErrorCode(code) {
 		safeCode = "upstream_provider_error"
 		safeType = "api_error"
-		safeMsg = "Upstream provider failed"
+		safeMsg = "Service temporarily unavailable. Please try again shortly."
 		retryable = gatewayRetryable(safeCode)
 		return safeCode, safeType, safeMsg, retryable
 	}

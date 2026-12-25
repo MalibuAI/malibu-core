@@ -96,9 +96,9 @@ type realtimeEnd struct {
 
 var (
 	rtClientClosed   = realtimeEnd{status: ws.StatusNormalClosure}
-	rtUpstreamClosed = realtimeEnd{ws.StatusNormalClosure, "provider_closed", "The voice provider ended the session"}
-	rtUpstreamFailed = realtimeEnd{ws.StatusInternalServerError, "provider_unavailable", "The connection to the voice provider failed; reconnect to start a new session"}
-	rtUpstreamBig    = realtimeEnd{ws.StatusInternalServerError, "provider_event_too_large", "The voice provider sent an event above the size limit"}
+	rtUpstreamClosed = realtimeEnd{ws.StatusNormalClosure, "provider_closed", "The voice session ended"}
+	rtUpstreamFailed = realtimeEnd{ws.StatusInternalServerError, "provider_unavailable", "The voice session failed; reconnect to start a new session"}
+	rtUpstreamBig    = realtimeEnd{ws.StatusInternalServerError, "provider_event_too_large", "Received an event above the size limit"}
 	rtIdle           = realtimeEnd{ws.StatusNormalClosure, "idle_timeout", "The session was idle for too long"}
 	rtMaxDuration    = realtimeEnd{ws.StatusNormalClosure, "max_session_duration", "The session reached its maximum length; reconnect to continue"}
 	rtBudget         = realtimeEnd{ws.StatusPolicyViolation, "budget_exhausted", "The balance or budget does not cover more session time"}
@@ -305,7 +305,7 @@ func dialRealtime(ctx context.Context, m config.RouterBackendAudioModelConfig) (
 		}
 		var status ws.StatusError
 		if errors.As(err, &status) && int(status) == http.StatusTooManyRequests {
-			last = &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "The voice provider is busy; retry shortly. You were not charged"}
+			last = &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Service is temporarily busy. Please try again shortly. You were not charged"}
 			continue
 		}
 		slog.Warn("realtime upstream connection failed", "model", m.ID, "upstream_status", int(status))

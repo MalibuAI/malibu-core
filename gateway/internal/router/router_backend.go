@@ -4322,7 +4322,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if len(targets) == 0 {
 			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
-			writeRoutedError(http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan capacity is temporarily unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Service temporarily unavailable. Please try again shortly.")
 			return true
 		}
 		unlimitedLimit := unlimitedSlotLimit(admitResp.UnlimitedAgents)
@@ -5027,7 +5027,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastHTTPStatus = http.StatusServiceUnavailable
 			lastErrType = "server_error"
 			lastErrCode = "unlimited_capacity_unavailable"
-			lastErrMsg = "Unlimited plan capacity is temporarily unavailable"
+			lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 			break
 		}
 
@@ -5060,7 +5060,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastHTTPStatus = http.StatusServiceUnavailable
 			lastErrType = "server_error"
 			lastErrCode = "unlimited_capacity_unavailable"
-			lastErrMsg = "Unlimited plan capacity is temporarily unavailable"
+			lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 		} else if !hadAnyAttempt && skippedCooled {
 			lastHTTPStatus = http.StatusTooManyRequests
 			lastErrType = "rate_limit_error"

@@ -1181,9 +1181,9 @@ func (s *Server) callImageUpstream(ctx context.Context, job imageJob) (imageGene
 	}
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return imageGenerationResponse{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "The image provider is busy; retry shortly. You were not charged"}
+		return imageGenerationResponse{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Service is temporarily busy. Please try again shortly. You were not charged"}
 	case resp.StatusCode == http.StatusBadRequest:
-		return imageGenerationResponse{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "image_request_rejected", msg: "The image provider rejected this request (for example its content policy); you were not charged"}
+		return imageGenerationResponse{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "image_request_rejected", msg: "Invalid request (for example content policy). Please check your parameters and try again. You were not charged"}
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return imageGenerationResponse{}, imageUpstreamFailed()
 	}
@@ -1212,7 +1212,7 @@ func (s *Server) callImageUpstream(ctx context.Context, job imageJob) (imageGene
 }
 
 func imageUpstreamFailed() *imageRequestError {
-	return &imageRequestError{status: http.StatusBadGateway, typ: "server_error", code: "image_upstream_error", msg: "Image generation failed upstream; you were not charged"}
+	return &imageRequestError{status: http.StatusBadGateway, typ: "server_error", code: "image_upstream_error", msg: "Image generation failed; you were not charged"}
 }
 
 // handleMediaCharges serves GET /v1/media/charges: the caller's own media

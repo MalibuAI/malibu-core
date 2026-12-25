@@ -248,6 +248,33 @@ func TestRefusedTrialCardIsReportedToItsAccount(t *testing.T) {
 	if refused("acct_a", *now) != "" || refused("acct_b", now.Add(billing.UnlimitedTrialCardRefusalTTL)) != "" {
 		t.Fatal("reported to the wrong account or for too long")
 	}
+	// Stripe keeps the refused payment's subscription incomplete until the
+	// Checkout page ends: the reason is reported meanwhile and after it.
+	sub := func(status string, start time.Time) {
+		t.Helper()
+		if err := store.UpsertUnlimitedSubscription(ctx, billing.UnlimitedSubscriptionWrite{
+			AccountID: "acct_b", StripeSubscriptionID: "sub_refused", StripeCustomerID: "cus_b",
+			Mode: billing.UnlimitedModeTrial, Status: status, Agents: 1,
+			PeriodStartMs: start.UnixMilli(), PeriodEndMs: start.Add(24 * time.Hour).UnixMilli(),
+		}, *now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub("incomplete", now.Add(-7*time.Second))
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_b", *now); err != nil || st.SubscriptionStatus != "incomplete" || st.TrialEligible || st.TrialCardRefusedUTC != now.Format(time.RFC3339) {
+		t.Fatalf("refused, page still open: %+v %v", st, err)
+	}
+	if got := refused("acct_b", now.Add(billing.UnlimitedTrialCardRefusalTTL)); got != "" {
+		t.Fatalf("incomplete: reported for too long: %q", got)
+	}
+	sub("incomplete", now.Add(time.Second)) // a later try that was not refused
+	if got := refused("acct_b", *now); got != "" {
+		t.Fatalf("an earlier refusal explains a later payment: %q", got)
+	}
+	sub("canceled", now.Add(-7*time.Second))
+	if got := refused("acct_b", *now); got != now.Format(time.RFC3339) {
+		t.Fatalf("refused, page ended: %q", got)
+	}
 	// The buyer may still use another card; a granted trial clears the notice.
 	if _, err := store.UnlimitedCheckoutPrecheck(ctx, "acct_b", "trial", 1, *now); err != nil {
 		t.Fatal(err)

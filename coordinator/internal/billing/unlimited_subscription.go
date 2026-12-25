@@ -1083,14 +1083,14 @@ func attachUnlimitedBillingStatus(ctx context.Context, q allowanceDB, cfg config
 	}
 	st.TrialEligible, st.TrialCardRefusedUTC = cfg.TrialEnabled && !used, ""
 	if st.TrialEligible {
-		if st.TrialCardRefusedUTC, err = unlimitedTrialCardRefusedUTC(ctx, q, a, now); err != nil {
+		if st.TrialCardRefusedUTC, err = unlimitedTrialCardRefusedUTC(ctx, q, a, now, 0); err != nil {
 			return err
 		}
 	}
 	var mode, status string
 	var cancel, seats int
-	var trialEnd, periodEnd int64
-	err = q.QueryRowContext(ctx, `SELECT mode,status,cancel_at_period_end,trial_end_ms,current_period_end_ms,agents FROM unlimited_subscriptions WHERE account_id=? ORDER BY CASE WHEN status IN (`+unlimitedLiveStatusSQL+`) THEN 0 ELSE 1 END,id DESC LIMIT 1`, a).Scan(&mode, &status, &cancel, &trialEnd, &periodEnd, &seats)
+	var trialEnd, periodStart, periodEnd int64
+	err = q.QueryRowContext(ctx, `SELECT mode,status,cancel_at_period_end,trial_end_ms,current_period_start_ms,current_period_end_ms,agents FROM unlimited_subscriptions WHERE account_id=? ORDER BY CASE WHEN status IN (`+unlimitedLiveStatusSQL+`) THEN 0 ELSE 1 END,id DESC LIMIT 1`, a).Scan(&mode, &status, &cancel, &trialEnd, &periodStart, &periodEnd, &seats)
 	if unlimNoRows(err) {
 		return nil
 	}
@@ -1098,6 +1098,14 @@ func attachUnlimitedBillingStatus(ctx context.Context, q allowanceDB, cfg config
 		return uErr("sub status", err)
 	}
 	st.SubscriptionStatus, st.CancelAtPeriodEnd, st.SubscriptionMode, st.SubscriptionSeats = status, cancel != 0, mode, seats
+	if cfg.TrialEnabled && mode == UnlimitedModeTrial && status == "incomplete" {
+		// The refused payment leaves its subscription incomplete until the
+		// Checkout page ends. That uses up the trial for now, but the buyer
+		// still has to be told why this payment failed.
+		if st.TrialCardRefusedUTC, err = unlimitedTrialCardRefusedUTC(ctx, q, a, now, periodStart); err != nil {
+			return err
+		}
+	}
 	if periodEnd > 0 {
 		st.RenewalDateUTC = time.UnixMilli(periodEnd).UTC().Format(time.RFC3339)
 	}

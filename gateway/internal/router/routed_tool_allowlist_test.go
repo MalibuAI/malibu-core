@@ -180,3 +180,29 @@ func TestRoutedChatRefusesHostedToolBeforeAdmit(t *testing.T) {
 		t.Fatalf("refused request reached billing or upstream: admits=%d closes=%d upstream=%d", admits.Load(), closes.Load(), upstream.Load())
 	}
 }
+
+func TestAnthropicTranslatedToolChoicePassesRoutedAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		in   map[string]any
+		want string
+	}{
+		{map[string]any{}, `"auto"`},
+		{map[string]any{"type": "auto"}, `"auto"`},
+		{map[string]any{"type": "any"}, `"required"`},
+		{map[string]any{"type": "none"}, `"none"`},
+		{map[string]any{"type": "tool", "name": "lookup"}, `{"function":{"name":"lookup"},"type":"function"}`},
+	} {
+		chatChoice, _, err := anthropicToolChoiceToChatToolChoice(tc.in)
+		if err != nil {
+			t.Fatalf("translate %v: %v", tc.in, err)
+		}
+		out, _, err := validateAndNormalizeRoutedToolChoiceWithEmulation(chatChoice, false, true)
+		if err != nil {
+			t.Fatalf("allowlist %v -> %v: %v", tc.in, chatChoice, err)
+		}
+		got, _ := json.Marshal(out)
+		if string(got) != tc.want {
+			t.Fatalf("%v: got %s, want %s", tc.in, got, tc.want)
+		}
+	}
+}

@@ -5456,10 +5456,12 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "buyer_ux_conformance_reload").
 			Msg("routing.buyer_ux_conformance_path reload: conformance records changed")
 	}
+	// Strict lock order everywhere: gatewayPolicyReloadMu -> economicsMu -> billingMu.
+	// When the billing branch did not already acquire gatewayPolicyReloadMu, take
+	// it now; the function-scope defer guarantees release on every exit path.
 	if !gatewayPolicyReloadLocked {
 		gatewayPolicyReloadMu.Lock()
 		gatewayPolicyReloadLocked = true
-		defer unlockGatewayPolicyReload()
 	}
 	updatedGPCfg := cfg.GatewayPolicy
 	activeGatewayPolicyCfg.Store(&updatedGPCfg)

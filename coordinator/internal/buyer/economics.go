@@ -3,6 +3,7 @@ package buyer
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
@@ -40,13 +41,20 @@ func (s *Server) economicsSnapshotForArtifactModel(verifiedArtifactModelKey, mod
 	if hook := economicsResolveHookForTest; hook != nil {
 		hook()
 	}
+	// Native/static rate-card rows always take precedence over dynamic
+	// gateway_policy public_model_ids aliases (e.g. if a SIGHUP adds a native
+	// row colliding with an already-active dynamic overlay).
 	resolvedArtifact := verifiedArtifactModelKey
-	if canon := gatewayPolicyPublicModelAliasFrom(snap, verifiedArtifactModelKey); canon != "" {
-		resolvedArtifact = canon
+	if _, isNative := cfg.RateCard[strings.ToLower(strings.TrimSpace(verifiedArtifactModelKey))]; !isNative {
+		if canon := gatewayPolicyPublicModelAliasFrom(snap, verifiedArtifactModelKey); canon != "" {
+			resolvedArtifact = canon
+		}
 	}
 	resolved := model
-	if canon := gatewayPolicyPublicModelAliasFrom(snap, model); canon != "" {
-		resolved = canon
+	if _, isNative := cfg.RateCard[strings.ToLower(strings.TrimSpace(model))]; !isNative {
+		if canon := gatewayPolicyPublicModelAliasFrom(snap, model); canon != "" {
+			resolved = canon
+		}
 	}
 	return economicsSnapshot{
 		rateEntry:        billing.RateForArtifactWithRouted(cfg.RateCard, routed, resolvedArtifact, resolved),

@@ -47,18 +47,25 @@ func routerMessageNamesInternalTerm(s string) bool {
 	if internalTermExemptMessages[s] || internalTermCanonicalAllowed[s] {
 		return false
 	}
-	return containsInternalRoutingTerm(publicHeaderNameRE.ReplaceAllString(s, "header"))
+	s = publicHeaderNameRE.ReplaceAllString(s, "header")
+	return containsInternalRoutingTerm(s) || routedWordRE.MatchString(s)
 }
+
+// Gateway-authored copy also never says "routed" (routed model, routed
+// request); the sanitizer's checker only matches "routed backend".
+var routedWordRE = regexp.MustCompile(`(?i)\brouted\b`)
 
 // Error writers and the 0-based index of their message argument. Writers that
 // are package functions are resolved from their signature (parameter named
 // "message"); closures and helpers are listed with a fixed index.
 var publicErrorMessageWriters = map[string]bool{
-	"writeError":                  true,
-	"writeSSEError":               true,
-	"writeSSEErrorWithReason":     true,
-	"writeAnthropicMessagesError": true,
-	"writeSpec019PreflightError":  true,
+	"writeError":                   true,
+	"writeSSEError":                true,
+	"writeSSEErrorWithReason":      true,
+	"writeAnthropicMessagesError":  true,
+	"writeSpec019PreflightError":   true,
+	"writePrivacyClassError":       true,
+	"writePrivacyClassStreamError": true,
 }
 var publicErrorFixedMessageIndex = map[string]int{"writeRoutedError": 3, "writeTEEError": 3, "buyerBalanceRefusal": 1, "emitInvalidProviderResponse": 0}
 
@@ -149,6 +156,111 @@ func messageParts(e ast.Expr, consts map[string]string) []string {
 		}
 	}
 	return nil
+}
+
+// sentinelErrorTexts maps each package-level `var x = errors.New("...")` to
+// its text.
+func sentinelErrorTexts(files []*ast.File) map[string]string {
+	out := map[string]string{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					call, ok := vs.Values[i].(*ast.CallExpr)
+					if !ok || len(call.Args) == 0 {
+						continue
+					}
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "New" {
+						if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if v, err := strconv.Unquote(lit.Value); err == nil {
+								out[name.Name] = v
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Sentinel errors whose text is written to the buyer: inside
+// `if errors.Is(err, errX) { ... writer(..., err.Error()) ... }` the
+// sentinel's own text is the message.
+func TestSentinelErrorTextsWrittenToBuyersNameNoInternalTerms(t *testing.T) {
+	fset, files := parsePackageFiles(t)
+	sentinels := sentinelErrorTexts(files)
+	msgIdx := deriveMessageArgIndices(files)
+	for name, i := range publicErrorFixedMessageIndex {
+		msgIdx[name] = i
+	}
+	found := 0
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			cond, ok := ifs.Cond.(*ast.CallExpr)
+			if !ok || len(cond.Args) != 2 {
+				return true
+			}
+			if sel, ok := cond.Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != "Is" {
+				return true
+			}
+			errVar, ok1 := cond.Args[0].(*ast.Ident)
+			sentinel, ok2 := cond.Args[1].(*ast.Ident)
+			if !ok1 || !ok2 {
+				return true
+			}
+			text, known := sentinels[sentinel.Name]
+			if !known {
+				return true
+			}
+			ast.Inspect(ifs.Body, func(m ast.Node) bool {
+				call, ok := m.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				callee := ""
+				switch fn := call.Fun.(type) {
+				case *ast.Ident:
+					callee = fn.Name
+				case *ast.SelectorExpr:
+					callee = fn.Sel.Name
+				}
+				i, ok := msgIdx[callee]
+				if !ok || i >= len(call.Args) {
+					return true
+				}
+				arg, ok := call.Args[i].(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := arg.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == errVar.Name {
+						found++
+						if routerMessageNamesInternalTerm(text) {
+							t.Errorf("%s: %s text %q is written to the buyer", fset.Position(call.Pos()), sentinel.Name, text)
+						}
+					}
+				}
+				return true
+			})
+			return true
+		})
+	}
+	if found == 0 {
+		t.Fatal("no sentinel error written to a buyer was found; the scan has drifted")
+	}
 }
 
 func compositeTypeName(e ast.Expr) string {

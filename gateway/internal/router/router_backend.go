@@ -62,7 +62,7 @@ const (
 )
 
 var (
-	errRoutedUnsupportedMedia     = errors.New("unsupported media content part for routed model")
+	errRoutedUnsupportedMedia     = errors.New("unsupported media content part for this model")
 	errRoutedDownstreamWrite      = errors.New("routed downstream write failed")
 	errRoutedUpstreamErrorPayload = errors.New("routed upstream returned explicit error payload")
 	errRoutedStreamByteCap        = errors.New("routed SSE response exceeded byte limit")

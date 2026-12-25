@@ -346,6 +346,9 @@ x-malibu-templates:
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
       video_input_reference_max_total_bytes: 67108864
+      offline_admit:
+        enabled: true
+        max_credits_per_account: 5000000
 
   caddyfile: &caddyfile_template |
     {

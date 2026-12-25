@@ -1023,6 +1023,12 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		return refuse("clamp_retry")
 	case req.VideoInput != nil:
 		return refuse("video_input")
+	case req.CacheWrite:
+		// Prompt-cache writes price above the input rate the offline
+		// bound reserves at, and late admit refuses them. The handler
+		// drops the breakpoints and clears the flag first; this guards
+		// any caller that does not.
+		return refuse("cache_write")
 	case req.AccountID == "" || req.RequestID == "" || req.Model == "":
 		return refuse("invalid_request")
 	case !routedHoldIDPattern.MatchString(req.HoldID):

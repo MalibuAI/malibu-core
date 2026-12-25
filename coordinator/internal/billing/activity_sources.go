@@ -172,7 +172,8 @@ SELECT c.charge_id, h.created_at, c.charged_at, c.request_id, c.model, ` + keyCo
        c.prompt_tokens, c.cached_prompt_tokens, c.completion_tokens,
        c.funding, c.gross_credits, c.settle_reason,
        c.prompt_rate_per_mtok, c.prompt_cache_hit_rate_per_mtok, c.completion_rate_per_mtok,
-       c.global_multiplier_ppm, c.video_credits, h.bound_credits
+       c.global_multiplier_ppm, c.video_credits, h.bound_credits,
+       c.cache_write_prompt_tokens, c.prompt_cache_write_rate_per_mtok
   FROM routed_billing_charges c
   CROSS JOIN routed_holds h ON h.hold_id = c.hold_id AND h.account_id = c.account_id`)
 	if tables["prepaid_request_keys"] {
@@ -212,11 +213,11 @@ SELECT c.charge_id, h.created_at, c.charged_at, c.request_id, c.model, ` + keyCo
 	var out ActivitySourcePage
 	for rows.Next() {
 		var r ActivitySourceRow
-		var prompt, cached, completion, gross, promptRate, cacheRate, compRate, mul, videoCredits, bound int64
+		var prompt, cached, completion, gross, promptRate, cacheRate, compRate, mul, videoCredits, bound, write, writeRate int64
 		var funding, reason string
 		if err := rows.Scan(&r.ChargeID, &r.CreatedAt, &r.ChargedAt, &r.RequestID, &r.Model, &r.KeyID,
 			&prompt, &cached, &completion, &funding, &gross, &reason,
-			&promptRate, &cacheRate, &compRate, &mul, &videoCredits, &bound); err != nil {
+			&promptRate, &cacheRate, &compRate, &mul, &videoCredits, &bound, &write, &writeRate); err != nil {
 			return ActivitySourcePage{}, err
 		}
 		r.Source, r.Kind = ActivitySourceRouted, "text"
@@ -226,7 +227,7 @@ SELECT c.charge_id, h.created_at, c.charged_at, c.request_id, c.model, ` + keyCo
 			// prepaid balance.
 			r.CostCredits = int64Ref(gross)
 		}
-		r.CacheSavingsCredits = routedCacheSavings(prompt, cached, completion, promptRate, cacheRate, compRate, mul, videoCredits, bound, gross)
+		r.CacheSavingsCredits = routedCacheSavings(prompt, cached, write, completion, promptRate, cacheRate, writeRate, compRate, mul, videoCredits, bound, gross)
 		r.OK = isRoutedOK(reason)
 		if !r.OK {
 			r.FailureReason = routedFailureReason(reason)
@@ -519,18 +520,19 @@ func mediaFailureReason(outcome string) string {
 }
 
 // routedCacheSavings is what the cached prompt tokens saved a routed request:
-// its charge recomputed with every prompt token at the uncached rate, capped
-// at the hold's bound as settlement caps it, minus the charge. Settlement's
-// own formula (ComputeRoutedCredits, plus video credits, capped at the bound)
-// must reproduce the recorded gross from the recorded tokens and frozen
-// rates; otherwise (a bound settlement, a restatement) the request has no
-// savings figure.
-func routedCacheSavings(prompt, cached, completion, promptRate, cacheRate, compRate, mul, videoCredits, bound, gross int64) *int64 {
-	if cached < 0 || cached > prompt {
+// its charge recomputed with every cache-read token at the uncached rate
+// (cache-write tokens keep their rate), capped at the hold's bound as
+// settlement caps it, minus the charge. Settlement's own formula
+// (ComputeRoutedCreditsWithCacheWrite, plus video credits, capped at the
+// bound) must reproduce the recorded gross from the recorded tokens and
+// frozen rates; otherwise (a bound settlement, a restatement) the request
+// has no savings figure.
+func routedCacheSavings(prompt, cached, write, completion, promptRate, cacheRate, writeRate, compRate, mul, videoCredits, bound, gross int64) *int64 {
+	if cached < 0 || cached > prompt || write < 0 || write > prompt-cached {
 		return nil
 	}
 	rate := RateCardEntry{PromptCreditsPerMtok: promptRate, PromptCacheHitCreditsPerMtok: effectiveRoutedCacheRate(promptRate, cacheRate), CompletionCreditsPerMtok: compRate}
-	withCacheText, err := ComputeRoutedCredits(prompt, cached, completion, rate, mul)
+	withCacheText, err := ComputeRoutedCreditsWithCacheWrite(prompt, cached, write, completion, rate, writeRate, mul)
 	if err != nil {
 		return nil
 	}
@@ -547,7 +549,7 @@ func routedCacheSavings(prompt, cached, completion, promptRate, cacheRate, compR
 	if cached == 0 {
 		return int64Ref(0)
 	}
-	withoutCacheText, err := ComputeRoutedCredits(prompt, 0, completion, rate, mul)
+	withoutCacheText, err := ComputeRoutedCreditsWithCacheWrite(prompt, 0, write, completion, rate, writeRate, mul)
 	if err != nil {
 		return nil
 	}

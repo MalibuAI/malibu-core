@@ -1502,6 +1502,10 @@ func (s *Server) tryHedgedStreamPair(
 	effectiveMaxTokens int64,
 	maxStreamBytes int64,
 	cacheScope string,
+	// cacheSalt gives the prompt-cache salt for an attempt's cache key
+	// ("" when the hold froze no cache-write rate, so no breakpoint is
+	// forwarded).
+	cacheSalt func(cacheKey string) string,
 	now time.Time,
 	hedgeDelay time.Duration,
 	gatewayRespID string,
@@ -1527,7 +1531,7 @@ func (s *Server) tryHedgedStreamPair(
 				nativeHints = adapter.nativeHints
 			}
 			attemptCacheKey := s.routerBackend.cacheKeyFor(cacheScope, target.upstreamID, now)
-			rebuilt, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(cacheScope, attemptCacheKey))
+			rebuilt, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, cacheSalt(attemptCacheKey))
 			if err == nil && modelCfg.EffectiveInlineRemoteImageURLs() {
 				rebuilt, err = applyCachedRoutedRemoteImages(rebuilt, remoteImageCache)
 			}

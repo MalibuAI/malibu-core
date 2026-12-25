@@ -1161,6 +1161,13 @@ type routedBillingAdmitRequest struct {
 	// A coordinator that does not know the field refuses the body, so a free
 	// request is never admitted as a paid one.
 	FreeAccess bool `json:"free_access,omitempty"`
+	// CacheWrite says the request forwards prompt-cache breakpoints to a
+	// Claude upstream, which then bills cache writes above the input rate:
+	// the coordinator reserves the prompt at its cache-write rate and
+	// prices reported cache-write tokens at it. A coordinator that does
+	// not know the field refuses the body, so such a request is never
+	// admitted at the plain input rate. Never sent offline.
+	CacheWrite bool `json:"cache_write,omitempty"`
 }
 
 type routedBillingAdmitResponse struct {
@@ -1190,11 +1197,15 @@ type routedBillingAdmitResponse struct {
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
 	// FreeAccessApplied is the coordinator's confirmation of a zero-bound
 	// free access hold.
-	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
-	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
+	FreeAccessApplied         bool  `json:"free_access_applied,omitempty"`
+	PromptRatePerMtok         int64 `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64 `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64 `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64 `json:"global_multiplier_ppm"`
+	// PromptCacheWritePPM is the hold's cache-write multiple of the prompt
+	// rate, set only for a cache_write admit; the close carries
+	// cache_write_prompt_tokens only when it is set.
+	PromptCacheWritePPM         int64  `json:"prompt_cache_write_ppm,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -1253,19 +1264,58 @@ func routedCloseCachedTokens(cached, hitRatePerMtok int64) int64 {
 	return cached
 }
 
+// routedCloseCacheWriteTokens is the cache_write_prompt_tokens a routed close
+// sends: the upstream-reported cache-write count, within the prompt tokens
+// not already counted as cached, and only on a hold admitted with
+// cache_write (a nonzero prompt_cache_write_ppm); otherwise 0 (omitted).
+func routedCloseCacheWriteTokens(write, prompt, cached, writePPM int64) int64 {
+	if writePPM <= 0 || write <= 0 {
+		return 0
+	}
+	return min(write, max(prompt-cached, 0))
+}
+
+// routedRequestMayWritePromptCache reports whether the routed request
+// forwards buyer prompt-cache breakpoints, which happens only on a
+// /v1/messages request with breakpoints, a credential cache scope, and a
+// route whose Claude-native passthrough is on (the upstream id decides per
+// attempt, so any Claude target counts).
+func routedRequestMayWritePromptCache(modelCfg config.RouterBackendModelConfig, targets []routedUpstreamTarget, hints *anthropicNativeHints, cacheSalt string) bool {
+	if hints == nil || cacheSalt == "" || modelCfg.DisableAnthropicNative || !hints.carriesCacheControl() {
+		return false
+	}
+	for _, t := range targets {
+		if config.IsAnthropicClaudeModel(t.upstreamID) {
+			return true
+		}
+	}
+	return false
+}
+
+// routedCloseCompatCacheWriteDrops counts close compat retries that dropped a
+// non-zero cache_write_prompt_tokens after a 400 invalid_request_body reply.
+var routedCloseCompatCacheWriteDrops atomic.Int64
+
+// buildRoutedPayloadForCacheDrop is overridable in tests to cover rebuild
+// failures when dropping prompt-cache breakpoints.
+var buildRoutedPayloadForCacheDrop = buildRoutedRequestPayloadDetailed
+
 // routedBillingCloseRequest: cached_prompt_tokens is omitted when zero. A
 // coordinator from before prompt-cache-hit billing (#102) decodes this body
 // strictly and does not know the field; the current coordinator reads a
 // missing value as 0. The other fields are the pre-#102 set.
 type routedBillingCloseRequest struct {
-	HoldID             string                   `json:"hold_id"`
-	PromptTokens       int64                    `json:"prompt_tokens"`
-	CachedPromptTokens int64                    `json:"cached_prompt_tokens,omitempty"`
-	CompletionTokens   int64                    `json:"completion_tokens"`
-	VideoInput         *routedVideoInputPayload `json:"video_input,omitempty"`
-	UseBound           bool                     `json:"use_bound"`
-	UseBoundObserved   bool                     `json:"use_bound_observed,omitempty"`
-	SettleReason       string                   `json:"settle_reason"`
+	HoldID             string `json:"hold_id"`
+	PromptTokens       int64  `json:"prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens,omitempty"`
+	// CacheWritePromptTokens is sent only on a hold admitted with
+	// cache_write (see routedCloseCacheWriteTokens).
+	CacheWritePromptTokens int64                    `json:"cache_write_prompt_tokens,omitempty"`
+	CompletionTokens       int64                    `json:"completion_tokens"`
+	VideoInput             *routedVideoInputPayload `json:"video_input,omitempty"`
+	UseBound               bool                     `json:"use_bound"`
+	UseBoundObserved       bool                     `json:"use_bound_observed,omitempty"`
+	SettleReason           string                   `json:"settle_reason"`
 	// Seller attribution (SPEC-005), set only for seller-served closes.
 	SupplierOfferID     string `json:"supplier_offer_id,omitempty"`
 	SellerAccountID     string `json:"seller_account_id,omitempty"`
@@ -1513,9 +1563,23 @@ func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedB
 	// Preserve zero compat floor during gateway-first rolling deploys or
 	// coordinator rollbacks: an older DisallowUnknownFields coordinator rejects
 	// use_bound_observed with 400 invalid_request_body.
-	if err != nil && req.UseBoundObserved && err.RawStatus == http.StatusBadRequest && err.RawCode == "invalid_request_body" {
+	// The same holds for cache_write_prompt_tokens after a coordinator
+	// rollback: such a coordinator never froze a cache-write rate, so the
+	// tokens bill as plain prompt tokens. Log and count any drop so an
+	// unintended undercharge stays observable.
+	if err != nil && (req.UseBoundObserved || req.CacheWritePromptTokens != 0) && err.RawStatus == http.StatusBadRequest && err.RawCode == "invalid_request_body" {
+		if req.CacheWritePromptTokens != 0 {
+			routedCloseCompatCacheWriteDrops.Add(1)
+			slog.Warn("routed billing close compat retry dropped cache_write_prompt_tokens",
+				"hold_id", req.HoldID,
+				"cache_write_prompt_tokens", req.CacheWritePromptTokens,
+				"use_bound_observed", req.UseBoundObserved,
+				"settle_reason", req.SettleReason,
+			)
+		}
 		compatReq := req
 		compatReq.UseBoundObserved = false
+		compatReq.CacheWritePromptTokens = 0
 		out = routedBillingCloseResponse{}
 		err = s.callRoutedBillingJSON(ctx, routedBillingClosePath, compatReq, &out)
 	}
@@ -3924,7 +3988,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
-	upstreamBody, emulatedCustomTools, err := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
+	// promptCacheWriteOff: the coordinator cannot price prompt-cache
+	// writes (see the admit below), so no breakpoint is forwarded; an
+	// empty salt removes every cache_control.
+	promptCacheWriteOff := false
+	routedCacheSalt := func(key string) string {
+		if promptCacheWriteOff {
+			return ""
+		}
+		return anthropicCacheSaltFor(subject.CacheScope, key)
+	}
+	upstreamBody, emulatedCustomTools, err := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, routedCacheSalt(cacheKey))
 	if err != nil {
 		if spillover {
 			return false
@@ -4049,8 +4123,38 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		KeyID:                subject.KeyID,
 		VideoInput:           videoMeter,
 		FreeAccess:           freeAccess,
+		CacheWrite:           routedRequestMayWritePromptCache(modelCfg, targets, nativeHints, routedCacheSalt(cacheKey)),
 	}
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	// dropPromptCacheBreakpoints rebuilds the primary body without any
+	// cache_control (and later attempts follow promptCacheWriteOff), for a
+	// request whose hold carries no cache-write rate.
+	dropPromptCacheBreakpoints := func() bool {
+		rebuilt, rebuiltCustomTools, rebuildErr := buildRoutedPayloadForCacheDrop(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, "")
+		if rebuildErr != nil {
+			return false
+		}
+		promptCacheWriteOff = true
+		upstreamBody = rebuilt
+		emulatedCustomTools = rebuiltCustomTools
+		return true
+	}
+	if admitErr != nil && admitReq.CacheWrite && admitErr.RawStatus == http.StatusBadRequest && admitErr.RawCode == "invalid_request_body" {
+		// A coordinator that predates cache-write pricing decodes admit
+		// strictly and refuses cache_write (a gateway deployed first, or a
+		// coordinator rollback). Serve the request without forwarding
+		// breakpoints, so the upstream writes no cache that would bill at
+		// the input rate, and admit it again without the field. Fail closed
+		// if rebuilding without breakpoints fails.
+		if !dropPromptCacheBreakpoints() {
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not prepare the request payload")
+			return true
+		}
+		admitReq.CacheWrite = false
+		admitReq.HoldID = s.routedOfflineAdmitHoldID()
+		admitResp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	}
 	// paceReleasedLease is set when the slow-lane wait gave the general
 	// routed lease back; a request that is then admitted as a normal billed
 	// request must win it again before dispatch (non-Unlimited branch below).
@@ -4103,6 +4207,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			refusal = "video_input"
 		case paceReleasedLease:
 			refusal = "unlimited"
+		}
+		if refusal == "" && admitReq.CacheWrite {
+			// An offline hold has no cache-write rate: serve the request
+			// without breakpoints rather than refuse it, or fail closed if
+			// rebuilding without breakpoints fails.
+			if dropPromptCacheBreakpoints() {
+				admitReq.CacheWrite = false
+			} else {
+				refusal = "cache_write"
+			}
 		}
 		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
 			admitResp, admitErr = offlineResp, nil
@@ -4193,6 +4307,18 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return true
 	}
+	if admitReq.CacheWrite && admitResp.PromptCacheWritePPM <= 0 && !promptCacheWriteOff {
+		// The hold froze no cache-write rate: forward no breakpoints, so
+		// no cache write is billed at the plain input rate. If the body
+		// cannot be rebuilt, close the hold and refuse rather than forward
+		// breakpoints.
+		if !dropPromptCacheBreakpoints() {
+			s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "cache_write_rebuild_failed", admitResp.Funding, admitResp.Day, true)
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not prepare the request payload")
+			return true
+		}
+	}
 	clamped := false
 	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
 		effectiveMaxTokens = admitResp.MaxOutputTokens
@@ -4213,6 +4339,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	)
 	var lastCloseResp routedBillingCloseResponse
 	var confirmedZeroClose bool
+	// observedCacheWriteTok is the served attempt's reported cache-write
+	// prompt tokens, set where its usage is read (non-streaming or SSE).
+	var observedCacheWriteTok int64
 	closeHoldWithVisualObserved := func(promptTok, cachedTok, compTok, visualTok int64, useBound, useBoundObserved bool, reason string) {
 		sellerAttributed := false
 		if servedSeller != nil {
@@ -4234,19 +4363,24 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			cachedTok = promptTok
 		}
 		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
+		var writeTok int64
+		if !useBound {
+			writeTok = routedCloseCacheWriteTokens(observedCacheWriteTok, promptTok, cachedTok, admitResp.PromptCacheWritePPM)
+		}
 		var videoClose *routedVideoInputPayload
 		if useBound || promptTok > 0 || compTok > 0 || visualTok > 0 {
 			videoClose = buildRoutedVideoCloseInput(admitResp.VideoPricingMode, videoMeter, visualTok, admitResp.VideoVisualIncludedInPrompt)
 		}
 		reqBody := routedBillingCloseRequest{
-			HoldID:             admitResp.HoldID,
-			PromptTokens:       promptTok,
-			CachedPromptTokens: cachedTok,
-			CompletionTokens:   compTok,
-			VideoInput:         videoClose,
-			UseBound:           useBound,
-			UseBoundObserved:   useBoundObserved,
-			SettleReason:       reason,
+			HoldID:                 admitResp.HoldID,
+			PromptTokens:           promptTok,
+			CachedPromptTokens:     cachedTok,
+			CacheWritePromptTokens: writeTok,
+			CompletionTokens:       compTok,
+			VideoInput:             videoClose,
+			UseBound:               useBound,
+			UseBoundObserved:       useBoundObserved,
+			SettleReason:           reason,
 		}
 		if sellerAttributed {
 			sellerCloseAttribution(&reqBody, servedSeller, admitResp, promptBound, effectiveMaxTokens)
@@ -4299,6 +4433,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			PromptTokens:                    promptTok,
 			RoutedCachedPromptTokens:        cachedTok,
 			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
+			RoutedCacheWritePromptTokens:    writeTok,
 			CompletionTokens:                compTok,
 			RoutedUseBound:                  useBound,
 			RoutedUseBoundObserved:          useBoundObserved,
@@ -4358,7 +4493,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		closeHoldObservedWithVisual(promptTok, cachedTok, compTok, 0, reason)
 	}
 	if clamped {
-		rebuiltBody, rebuiltCustomTools, rebuildErr := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
+		rebuiltBody, rebuiltCustomTools, rebuildErr := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, routedCacheSalt(cacheKey))
 		if rebuildErr != nil {
 			closeHold(0, 0, 0, false, "clamped_rebuild_failed")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
@@ -4794,7 +4929,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		win, winCancel, failP, failS := s.tryHedgedStreamPair(
 			upCtx, r, rawBody, remoteImageCache, chat, modelCfg,
 			targets[0], targets[1], upstreamBody, primaryUpstreamID,
-			effectiveMaxTokens, maxStreamBytes, subject.CacheScope, now,
+			effectiveMaxTokens, maxStreamBytes, subject.CacheScope, routedCacheSalt, now,
 			time.Duration(s.routerBackend.cfg.HedgedRacingDelayMs)*time.Millisecond,
 			gatewayRespID, ttft0, ttft1, anthropicSingleChoice, &ranHedge,
 		)
@@ -4955,7 +5090,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		attemptBody := upstreamBody
 		if target.upstreamID != primaryUpstreamID {
 			attemptCacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, target.upstreamID, now)
-			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey))
+			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, routedCacheSalt(attemptCacheKey))
 			if buildErr == nil && modelCfg.EffectiveInlineRemoteImageURLs() {
 				rebuilt, buildErr = applyCachedRoutedRemoteImages(rebuilt, remoteImageCache)
 			}
@@ -5266,7 +5401,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service returned an invalid response. Please try again.")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONWithCustomTools(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID), emulatedCustomTools)
+		cleanBytes, pTok, cachedTok, writeTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONFull(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID), emulatedCustomTools)
+		observedCacheWriteTok = writeTok
 		if err == nil {
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 				adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
@@ -5444,6 +5580,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	runStreamRelay := func() (pTok, cachedTok, visualTok, cTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
 		pTok = preTokenRes.promptTok
 		cachedTok = preTokenRes.cachedPromptTok
+		observedCacheWriteTok = preTokenRes.cacheCreationTok
 		visualTok = preTokenRes.visualTok
 		cTok = preTokenRes.compTok
 		sawUsage = preTokenRes.sawUsage
@@ -5495,13 +5632,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, true, nil
 		}
-		return relayRoutedSSEScannerWithVisibility(
+		return relayRoutedSSEScannerWithCacheWrite(
 			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
 			keepThinkingFor(servedUpstreamID),
 			preTokenRes.sawReasoningDelta, preTokenRes.sawVisibleDelta, preTokenRes.sawFinishReason,
-			streamFilter,
+			streamFilter, &observedCacheWriteTok,
 		)
 	}
 	pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
@@ -5815,16 +5952,21 @@ func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRe
 }
 
 func normalizeRoutedCompletionJSONWithCustomTools(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool, emulatedCustomTools map[string]bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
+	encoded, pTok, cachedTok, _, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONFull(raw, canonicalModel, gatewayRespID, keepStructuredThinking, emulatedCustomTools)
+	return encoded, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err
+}
+
+func normalizeRoutedCompletionJSONFull(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool, emulatedCustomTools map[string]bool) ([]byte, int64, int64, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
-		return nil, 0, 0, 0, 0, false, false, err
+		return nil, 0, 0, 0, 0, 0, false, false, err
 	}
 	if hasNonNullJSON(src, "error") {
-		return nil, 0, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
+		return nil, 0, 0, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
 	}
 	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(src["choices"], false, keepStructuredThinking)
 	if err != nil {
-		return nil, 0, 0, 0, 0, false, false, err
+		return nil, 0, 0, 0, 0, 0, false, false, err
 	}
 	rewriteEmulatedCustomToolCallsInChoices(choices, emulatedCustomTools)
 	out := map[string]any{
@@ -5834,7 +5976,7 @@ func normalizeRoutedCompletionJSONWithCustomTools(raw []byte, canonicalModel, ga
 		"choices": choices,
 	}
 	copyNumberJSON(src, out, "created")
-	var pTok, cachedTok, visualTok, cTok int64
+	var pTok, cachedTok, writeTok, visualTok, cTok int64
 	var hasUsage bool
 	if hasNonNullJSON(src, "usage") {
 		cleanUsage, p, cached, visual, c, ok := scrubRoutedUsageDetailed(src["usage"])
@@ -5851,10 +5993,22 @@ func normalizeRoutedCompletionJSONWithCustomTools(raw []byte, canonicalModel, ga
 			}
 			out["usage"] = cleanUsage
 			pTok, cachedTok, visualTok, cTok, hasUsage = p, cached, visual, c, true
+			writeTok = scrubbedUsageCacheWriteTokens(cleanUsage)
 		}
 	}
 	encoded, err := json.Marshal(out)
-	return encoded, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err
+	return encoded, pTok, cachedTok, writeTok, visualTok, cTok, hasUsage, hasContent, err
+}
+
+// scrubbedUsageCacheWriteTokens reads the cache-write count
+// scrubRoutedUsageDetailed put in prompt_tokens_details (0 when absent).
+func scrubbedUsageCacheWriteTokens(cleanUsage map[string]any) int64 {
+	if pd, ok := cleanUsage["prompt_tokens_details"].(map[string]any); ok {
+		if cw, ok := pd["cache_write_tokens"].(int64); ok && cw > 0 {
+			return cw
+		}
+	}
+	return 0
 }
 
 func emitNormalizedRoutedSSEChunk(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, cleanChunk []byte) error {
@@ -5930,6 +6084,34 @@ func relayRoutedSSEScannerWithVisibility(
 	keepStructuredThinking bool,
 	sawReasoningDelta, sawVisibleDelta, sawFinishReason bool,
 	streamFilter *routedCustomToolStreamFilter,
+) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+	return relayRoutedSSEScannerWithCacheWrite(
+		ctx, w, flusher, scanner, lr,
+		canonicalModel, gatewayRespID, maxOutputTokens,
+		promptTok, cachedPromptTok, visualTok, compTok,
+		sawUsage, relayedContent, keepStructuredThinking,
+		sawReasoningDelta, sawVisibleDelta, sawFinishReason,
+		streamFilter, nil,
+	)
+}
+
+// relayRoutedSSEScannerWithCacheWrite is relayRoutedSSEScannerWithVisibility
+// that also raises *cacheWriteTok to the largest cache-write prompt count a
+// usage chunk reports (cumulative, like the other counts); nil skips it.
+func relayRoutedSSEScannerWithCacheWrite(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	scanner *streamLineReader,
+	lr *io.LimitedReader,
+	canonicalModel, gatewayRespID string,
+	maxOutputTokens int64,
+	promptTok, cachedPromptTok, visualTok, compTok int64,
+	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
+	sawReasoningDelta, sawVisibleDelta, sawFinishReason bool,
+	streamFilter *routedCustomToolStreamFilter,
+	cacheWriteTok *int64,
 ) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
@@ -6009,6 +6191,9 @@ func relayRoutedSSEScannerWithVisibility(
 			}
 			if cachedPromptTok > promptTok {
 				cachedPromptTok = promptTok
+			}
+			if cacheWriteTok != nil && meta.cacheCreationTok > *cacheWriteTok {
+				*cacheWriteTok = meta.cacheCreationTok
 			}
 			if meta.visualTok > visualTok {
 				visualTok = meta.visualTok
@@ -6162,11 +6347,7 @@ func normalizeRoutedSSEChunkWithState(raw []byte, canonicalModel, gatewayRespID 
 			if _, hasCompDetails := cleanUsage["completion_tokens_details"]; hasCompDetails {
 				meta.hasReasoningTokens = true
 			}
-			if pd, ok := cleanUsage["prompt_tokens_details"].(map[string]any); ok {
-				if cw, ok := pd["cache_write_tokens"].(int64); ok && cw > 0 {
-					meta.cacheCreationTok = cw
-				}
-			}
+			meta.cacheCreationTok = scrubbedUsageCacheWriteTokens(cleanUsage)
 		}
 	}
 	encoded, err := json.Marshal(out)

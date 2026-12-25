@@ -199,9 +199,13 @@ type Record struct {
 	// those tokens are billed at the prompt rate. >0: the count is sent.
 	// Older gateways reading a new record decode the number as before.
 	RoutedPromptCacheHitRatePerMtok *int64 `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
-	RoutedUseBound                  bool   `json:"routed_use_bound,omitempty"`
-	RoutedUseBoundObserved          bool   `json:"routed_use_bound_observed,omitempty"`
-	RoutedSettleReason              string `json:"routed_settle_reason,omitempty"`
+	// RoutedCacheWritePromptTokens is the close's cache_write_prompt_tokens
+	// (only on a hold admitted with cache_write). A gateway that predates
+	// the field ignores it and closes those tokens at the prompt rate.
+	RoutedCacheWritePromptTokens int64  `json:"routed_cache_write_prompt_tokens,omitempty"`
+	RoutedUseBound               bool   `json:"routed_use_bound,omitempty"`
+	RoutedUseBoundObserved       bool   `json:"routed_use_bound_observed,omitempty"`
+	RoutedSettleReason           string `json:"routed_settle_reason,omitempty"`
 	// Optional video input close fields for EffectRoutedClose (#64).
 	RoutedVideoDurationSeconds int64 `json:"routed_video_duration_seconds,omitempty"`
 	RoutedVideoFrames          int64 `json:"routed_video_frames,omitempty"`

@@ -365,6 +365,9 @@ func TestRoutedOfflineAdmitRefusalsAndCap(t *testing.T) {
 	video := offlineAdmitReq("acct", "r1", "k1", 10, 10)
 	video.VideoInput = &routedVideoInputPayload{DurationSeconds: 1}
 	expectRefused(t, video, outage, "", "refused_video_input")
+	cacheWrite := offlineAdmitReq("acct", "r1", "k1", 10, 10)
+	cacheWrite.CacheWrite = true
+	expectRefused(t, cacheWrite, outage, "", "refused_cache_write")
 	noID := offlineAdmitReq("acct", "r1", "k1", 10, 10)
 	noID.HoldID = ""
 	expectRefused(t, noID, outage, "", "refused_no_hold_id")

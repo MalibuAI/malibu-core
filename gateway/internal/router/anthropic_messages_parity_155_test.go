@@ -30,6 +30,7 @@ func newRoutedParityTestHarness(t *testing.T, models []config.RouterBackendModel
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
 				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+				PromptCacheWritePPM: testCacheWritePPM(req),
 			})
 		case routedBillingClosePath:
 			var req routedBillingCloseRequest

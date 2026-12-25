@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.86 (2026-12-25, a refused trial card is reported while its payment is open)
+**Version:** 0.6.87 (2026-12-25, prompt-cache write billing for routed Claude requests)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.87 (2026-12-25):** Prompt-cache write billing (split Part B of #546). A routed admit carrying `cache_write: true` freezes `prompt_cache_write_ppm` (`config.DefaultPromptCacheWriteMultiplierPPM` = `1_250_000`, 1.25x, or `0` when the row has no positive prompt rate; validated in `[1_000_000, 10_000_000]` when nonzero) on `routed_holds` and reserves every prompt token at `RoutedCacheWriteRate(promptRate, writePPM)` across standard, wholesale, long-context tier, balance-clamped, promo-capped, and allowance-capped bounds so gross never exceeds the bound. Close carries optional `cache_write_prompt_tokens` (clamped to `prompt - cached`, zeroed on `use_bound`), priced at `RoutedCacheWriteRate(closePromptRate, hold.PromptCacheWritePPM)`, and records `cache_write_prompt_tokens` and `prompt_cache_write_rate_per_mtok` on `routed_billing_charges` (additive columns defaulting to `0`). Late admit refuses nonzero `prompt_cache_write_ppm`; offline holds never forward breakpoints.
 
 **Change log v0.6.86 (2026-12-25):** Appendix I.11 (`unlimited-plan`): `/internal/plans/me` also returns `trial_card_refused_utc` while the refused payment's own trial subscription is still `incomplete`, which Stripe keeps until the Checkout page ends. Before, the field appeared only once that subscription had ended. No schema or `billing_compat_contract` change.
 

@@ -293,6 +293,11 @@ type admitRequest struct {
 	// FreeAccess asks for the free access admit (free_access.*); model must
 	// be the configured free model. Refused, never billed, otherwise.
 	FreeAccess bool `json:"free_access,omitempty"`
+	// CacheWrite says the gateway forwards prompt-cache breakpoints, so the
+	// upstream may write its prompt cache: the hold reserves every prompt token
+	// at the model's cache-write rate and the close prices reported
+	// cache-write tokens at it. Refused on late admit.
+	CacheWrite bool `json:"cache_write,omitempty"`
 }
 
 type admitResponse struct {
@@ -311,7 +316,11 @@ type admitResponse struct {
 	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	// PromptCacheWritePPM is the hold's cache-write multiple of the prompt
+	// rate (only with cache_write); the gateway sends
+	// cache_write_prompt_tokens at close only when it is set.
+	PromptCacheWritePPM int64 `json:"prompt_cache_write_ppm,omitempty"`
+	WholesaleApplied    bool  `json:"wholesale_applied,omitempty"`
 	// UnlimitedApplied tells the gateway the request is billed under the
 	// Unlimited Plan, for its slot limit and traffic-class header.
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
@@ -373,40 +382,45 @@ type lateAdmitRequest struct {
 }
 
 type closeRequest struct {
-	HoldID              string                   `json:"hold_id"`
-	PromptTokens        int64                    `json:"prompt_tokens"`
-	CachedPromptTokens  int64                    `json:"cached_prompt_tokens"`
-	CompletionTokens    int64                    `json:"completion_tokens"`
-	VideoInput          *billing.VideoInputUsage `json:"video_input,omitempty"`
-	UseBound            bool                     `json:"use_bound"`
-	UseBoundObserved    bool                     `json:"use_bound_observed,omitempty"`
-	SettleReason        string                   `json:"settle_reason"`
-	SupplierOfferID     string                   `json:"supplier_offer_id,omitempty"`
-	SellerAccountID     string                   `json:"seller_account_id,omitempty"`
-	SellerPayoutAddress string                   `json:"seller_payout_address,omitempty"`
-	SellerEarnedCredits int64                    `json:"seller_earned_credits,omitempty"`
+	HoldID             string `json:"hold_id"`
+	PromptTokens       int64  `json:"prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+	// CacheWritePromptTokens: prompt tokens the upstream wrote to its prompt
+	// cache, priced at the hold's cache-write rate.
+	CacheWritePromptTokens int64                    `json:"cache_write_prompt_tokens,omitempty"`
+	CompletionTokens       int64                    `json:"completion_tokens"`
+	VideoInput             *billing.VideoInputUsage `json:"video_input,omitempty"`
+	UseBound               bool                     `json:"use_bound"`
+	UseBoundObserved       bool                     `json:"use_bound_observed,omitempty"`
+	SettleReason           string                   `json:"settle_reason"`
+	SupplierOfferID        string                   `json:"supplier_offer_id,omitempty"`
+	SellerAccountID        string                   `json:"seller_account_id,omitempty"`
+	SellerPayoutAddress    string                   `json:"seller_payout_address,omitempty"`
+	SellerEarnedCredits    int64                    `json:"seller_earned_credits,omitempty"`
 }
 
 type closeResponse struct {
-	ChargeID                  int64  `json:"charge_id"`
-	HoldID                    string `json:"hold_id"`
-	RequestID                 string `json:"request_id"`
-	Funding                   string `json:"funding"`
-	PromptTokens              int64  `json:"prompt_tokens"`
-	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
-	CompletionTokens          int64  `json:"completion_tokens"`
-	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
-	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
-	VideoCredits              int64  `json:"video_credits,omitempty"`
-	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
-	GrossCredits              int64  `json:"gross_credits"`
-	USDCChargeCredits         int64  `json:"usdc_charge_credits,omitempty"`
-	ProviderCredits           int64  `json:"provider_credits"`
-	OperatorCredits           int64  `json:"operator_credits"`
-	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
-	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
-	OverdraftCredits          int64  `json:"overdraft_credits,omitempty"`
-	SettleReason              string `json:"settle_reason"`
+	ChargeID                    int64  `json:"charge_id"`
+	HoldID                      string `json:"hold_id"`
+	RequestID                   string `json:"request_id"`
+	Funding                     string `json:"funding"`
+	PromptTokens                int64  `json:"prompt_tokens"`
+	CachedPromptTokens          int64  `json:"cached_prompt_tokens"`
+	CompletionTokens            int64  `json:"completion_tokens"`
+	CacheWritePromptTokens      int64  `json:"cache_write_prompt_tokens,omitempty"`
+	PromptCacheWriteRatePerMtok int64  `json:"prompt_cache_write_rate_per_mtok,omitempty"`
+	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits            int64  `json:"video_billed_units,omitempty"`
+	VideoCredits                int64  `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted   int64  `json:"video_visual_tokens_deducted,omitempty"`
+	GrossCredits                int64  `json:"gross_credits"`
+	USDCChargeCredits           int64  `json:"usdc_charge_credits,omitempty"`
+	ProviderCredits             int64  `json:"provider_credits"`
+	OperatorCredits             int64  `json:"operator_credits"`
+	SupplierOfferID             string `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits         int64  `json:"seller_earned_credits,omitempty"`
+	OverdraftCredits            int64  `json:"overdraft_credits,omitempty"`
+	SettleReason                string `json:"settle_reason"`
 }
 
 // sellerLedgerCredentials returns the credentials the seller-ledger routes
@@ -538,6 +552,9 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		FreeAccess:                req.FreeAccess,
 		Now:                       s.now(),
 	}
+	if req.CacheWrite {
+		admission.PromptCacheWritePPM = entry.PromptCacheWriteMultiplierPPM()
+	}
 	if req.VideoInput != nil {
 		var card config.VideoInputRateCard
 		if reader, ok := s.store.(videoInputRateCardReader); ok {
@@ -657,6 +674,7 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		PromptCacheHitRatePerMtok:   hold.PromptCacheHitRatePerMtok,
 		CompletionRateMtok:          hold.CompletionRateMtok,
 		GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
+		PromptCacheWritePPM:         hold.PromptCacheWritePPM,
 		WholesaleApplied:            hold.WholesaleApplied,
 		UnlimitedApplied:            hold.UnlimitedApplied,
 		UnlimitedAgents:             hold.UnlimitedAgents,
@@ -774,19 +792,20 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	charge, err := s.store.CloseRoutedHold(r.Context(), billing.RoutedCloseInput{
-		HoldID:              req.HoldID,
-		PromptTokens:        req.PromptTokens,
-		CachedPromptTokens:  req.CachedPromptTokens,
-		CompletionTokens:    req.CompletionTokens,
-		VideoInput:          req.VideoInput,
-		UseBound:            req.UseBound,
-		UseBoundObserved:    req.UseBoundObserved,
-		SettleReason:        req.SettleReason,
-		SupplierOfferID:     req.SupplierOfferID,
-		SellerAccountID:     req.SellerAccountID,
-		SellerPayoutAddress: req.SellerPayoutAddress,
-		SellerEarnedCredits: req.SellerEarnedCredits,
-		Now:                 s.now(),
+		HoldID:                 req.HoldID,
+		PromptTokens:           req.PromptTokens,
+		CachedPromptTokens:     req.CachedPromptTokens,
+		CacheWritePromptTokens: req.CacheWritePromptTokens,
+		CompletionTokens:       req.CompletionTokens,
+		VideoInput:             req.VideoInput,
+		UseBound:               req.UseBound,
+		UseBoundObserved:       req.UseBoundObserved,
+		SettleReason:           req.SettleReason,
+		SupplierOfferID:        req.SupplierOfferID,
+		SellerAccountID:        req.SellerAccountID,
+		SellerPayoutAddress:    req.SellerPayoutAddress,
+		SellerEarnedCredits:    req.SellerEarnedCredits,
+		Now:                    s.now(),
 	})
 	if err != nil {
 		switch {
@@ -803,25 +822,27 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, closeResponse{
-		ChargeID:                  charge.ChargeID,
-		HoldID:                    charge.HoldID,
-		RequestID:                 charge.RequestID,
-		Funding:                   charge.Funding,
-		PromptTokens:              charge.PromptTokens,
-		CachedPromptTokens:        charge.CachedPromptTokens,
-		CompletionTokens:          charge.CompletionTokens,
-		VideoPricingMode:          charge.VideoPricingMode,
-		VideoBilledUnits:          charge.VideoBilledUnits,
-		VideoCredits:              charge.VideoCredits,
-		VideoVisualTokensDeducted: charge.VideoVisualTokensDeducted,
-		GrossCredits:              charge.GrossCredits,
-		USDCChargeCredits:         charge.USDCChargeCredits,
-		ProviderCredits:           charge.ProviderCredits,
-		OperatorCredits:           charge.OperatorCredits,
-		SupplierOfferID:           charge.SupplierOfferID,
-		SellerEarnedCredits:       charge.SellerEarnedCredits,
-		OverdraftCredits:          charge.OverdraftCredits,
-		SettleReason:              charge.SettleReason,
+		ChargeID:                    charge.ChargeID,
+		HoldID:                      charge.HoldID,
+		RequestID:                   charge.RequestID,
+		Funding:                     charge.Funding,
+		PromptTokens:                charge.PromptTokens,
+		CachedPromptTokens:          charge.CachedPromptTokens,
+		CompletionTokens:            charge.CompletionTokens,
+		CacheWritePromptTokens:      charge.CacheWritePromptTokens,
+		PromptCacheWriteRatePerMtok: charge.PromptCacheWriteRatePerMtok,
+		VideoPricingMode:            charge.VideoPricingMode,
+		VideoBilledUnits:            charge.VideoBilledUnits,
+		VideoCredits:                charge.VideoCredits,
+		VideoVisualTokensDeducted:   charge.VideoVisualTokensDeducted,
+		GrossCredits:                charge.GrossCredits,
+		USDCChargeCredits:           charge.USDCChargeCredits,
+		ProviderCredits:             charge.ProviderCredits,
+		OperatorCredits:             charge.OperatorCredits,
+		SupplierOfferID:             charge.SupplierOfferID,
+		SellerEarnedCredits:         charge.SellerEarnedCredits,
+		OverdraftCredits:            charge.OverdraftCredits,
+		SettleReason:                charge.SettleReason,
 	})
 }
 

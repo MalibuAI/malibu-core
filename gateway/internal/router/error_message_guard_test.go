@@ -3,6 +3,7 @@ package router
 import (
 	"go/ast"
 	"go/token"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -90,6 +91,10 @@ func deriveMessageArgIndices(files []*ast.File) map[string]int {
 			}
 			pos := 0
 			for _, field := range fn.Type.Params.List {
+				if len(field.Names) == 0 {
+					pos++ // unnamed parameter still takes an argument slot
+					continue
+				}
 				for _, name := range field.Names {
 					if name.Name == "message" {
 						idx[fn.Name.Name] = pos
@@ -306,7 +311,7 @@ func TestPublicErrorMessagesNameNoInternalTerms(t *testing.T) {
 		}
 	}
 	for _, file := range files {
-		name := fset.Position(file.Pos()).Filename
+		name := filepath.Base(fset.Position(file.Pos()).Filename)
 		if internalTermExemptFileRE.MatchString(name) {
 			continue
 		}
@@ -392,7 +397,7 @@ func TestSentenceLiteralsNameNoInternalTerms(t *testing.T) {
 	fset, files := parsePackageFiles(t)
 	var problems []string
 	for _, file := range files {
-		name := fset.Position(file.Pos()).Filename
+		name := filepath.Base(fset.Position(file.Pos()).Filename)
 		if internalTermSweepExemptFileRE.MatchString(name) {
 			continue
 		}

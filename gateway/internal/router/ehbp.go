@@ -925,7 +925,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_error")
-		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP service temporarily unavailable")
+		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests ||
@@ -933,7 +933,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_error")
-		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP service temporarily unavailable")
+		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if resp.StatusCode != http.StatusOK {

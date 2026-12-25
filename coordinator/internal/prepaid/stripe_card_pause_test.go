@@ -28,7 +28,8 @@ type fakePauseStripe struct {
 	// failList, failExpire and failCharge answer that many calls with a 500.
 	failList, failExpire, failCharge int
 	chargeStatus                     int
-	lookups, lists                   int
+	lookups, lists, expires          int
+	refuseExpire                     bool // answers every close of an open page with a 403
 	onCreate                         func()
 }
 
@@ -91,7 +92,13 @@ func (f *fakePauseStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id, expire := strings.CutSuffix(strings.TrimPrefix(path, "checkout/sessions/"), "/expire")
 		p := f.pages[id]
 		if expire {
+			f.expires++
 			if fail(&f.failExpire) {
+				return
+			}
+			if f.refuseExpire && p.status == "open" {
+				w.WriteHeader(http.StatusForbidden)
+				reply(map[string]any{"error": map[string]any{"type": "invalid_request_error"}})
 				return
 			}
 			if p.status != "open" {
@@ -430,20 +437,20 @@ func TestUnclosablePageRetriesEndWithThePage(t *testing.T) {
 		postFailed(t, svc, *now, topUpCharge(fmt.Sprintf("ch_%d", i), *now), 200, false)
 	}
 	last := topUpCharge("ch_last", *now)
-	fake.failExpire = 1000 // Stripe refuses every close
+	fake.refuseExpire = true // for good, as for a key without the permission
 	for range 3 {
-		before := fake.failExpire
+		before := fake.expires
 		postFailed(t, svc, *now, last, 503, false)
-		if tries := before - fake.failExpire; tries != cardPauseTries {
+		if tries := fake.expires - before; tries != cardPauseTries {
 			t.Fatalf("one delivery tried to close the page %d times, want %d", tries, cardPauseTries)
 		}
 		*now = now.Add(10 * time.Minute)
 	}
 	*now = ends
 	fake.pages["cs_1"].status = "expired" // Stripe ends the page at its expires_at
-	before := fake.failExpire
+	before := fake.expires
 	postFailed(t, svc, *now, last, 200, false)
-	if fake.failExpire != before {
+	if fake.expires != before {
 		t.Fatal("an ended page must not be closed again")
 	}
 	if !isPaused(store.CardPaymentsNotPaused(context.Background(), "acct_1", *now)) {

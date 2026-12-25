@@ -1161,8 +1161,9 @@ type routedBillingAdmitRequest struct {
 	// A coordinator that does not know the field refuses the body, so a free
 	// request is never admitted as a paid one.
 	FreeAccess bool `json:"free_access,omitempty"`
-	// AccountVerified reports whether the gateway verified a non-instant_email
-	// identity for account_id (sent only on free access admits; defaults false).
+	// AccountVerified reports whether the gateway verified an OAuth identity
+	// (github or google) for account_id (sent only on free access admits;
+	// defaults false).
 	AccountVerified bool `json:"account_verified,omitempty"`
 	// CacheWrite says the request forwards prompt-cache breakpoints to a
 	// Claude upstream, which then bills cache writes above the input rate:
@@ -4190,6 +4191,15 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		admitReq.CacheWrite = false
+		admitReq.HoldID = s.routedOfflineAdmitHoldID()
+		admitResp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	}
+	if admitErr != nil && admitReq.AccountVerified && admitErr.RawStatus == http.StatusBadRequest && admitErr.RawCode == "invalid_request_body" {
+		// A coordinator that predates account_verified decodes admit strictly
+		// and refuses the field. Retry once without it so paid-tier free
+		// access stays available during rollout skew while test_drive stays
+		// fail-closed.
+		admitReq.AccountVerified = false
 		admitReq.HoldID = s.routedOfflineAdmitHoldID()
 		admitResp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
 	}

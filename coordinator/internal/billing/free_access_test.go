@@ -348,10 +348,10 @@ func TestFreeAccessMultiModelTiersAndEntitlement(t *testing.T) {
 	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_ver", "v2", "beta-free", true, now)); !errors.Is(err, ErrFreeAccessNotEntitled) {
 		t.Fatalf("test_drive must be refused on entry_paid model: %v", err)
 	}
-	// $5 deposit grants entry_paid (offline-eligible) and refuses pro_plus.
+	// $5 deposit grants entry_paid (multi-model keeps OfflineEligible false) and refuses pro_plus.
 	seedAdditionalPrepaidDeposit(t, store, "acct_dep", "n-dep", 5_000_000, now)
 	hDep, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_dep", "d1", "beta-free", false, now))
-	if err != nil || hDep.FreeAccessTier != config.FreeAccessTierEntryPaid || !hDep.OfflineEligible {
+	if err != nil || hDep.FreeAccessTier != config.FreeAccessTierEntryPaid || hDep.OfflineEligible {
 		t.Fatalf("deposit entry_paid admit: hold=%+v err=%v", hDep, err)
 	}
 	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_dep", "d2", "gamma-free", false, now)); !errors.Is(err, ErrFreeAccessNotEntitled) {
@@ -385,8 +385,8 @@ func TestFreeAccessMultiModelTiersAndEntitlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	hUnl, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_unlm", "u_gamma", "gamma-free", false, now.Add(time.Minute)))
-	if err != nil || hUnl.FreeAccessTier != config.FreeAccessTierProPlus || !hUnl.OfflineEligible {
-		t.Fatalf("Unlimited must grant pro_plus: hold=%+v err=%v", hUnl, err)
+	if err != nil || hUnl.FreeAccessTier != config.FreeAccessTierProPlus || hUnl.OfflineEligible {
+		t.Fatalf("Unlimited must grant pro_plus (offline ineligible in multi-model mode): hold=%+v err=%v", hUnl, err)
 	}
 	// Starter + Unlimited resolves to pro_plus (highest entitled tier).
 	seedFreePlanAccount(t, store, "acct_both", "starter", PlanCatalog()[0].PriceCredits+UnlimitedPriceCredits, now)
@@ -486,5 +486,63 @@ func TestFreeAccessMultiModelCountersReleaseAndStripeBlock(t *testing.T) {
 	}
 	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("acct_blk", "blk1", "m2-free", true, now)); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
 		t.Fatalf("Stripe-blocked account must be refused, got %v", err)
+	}
+	// *-prefixed account IDs are reserved for synthetic counters and rejected.
+	if _, err := store.AdmitRoutedHold(ctx, freeModelAdmission("*m:m1-free", "star1", "m1-free", true, now)); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("*-prefixed account_id must be rejected, got %v", err)
+	}
+	// Free model cannot be late-admitted as offline_class unlimited.
+	lateUnl := late
+	lateUnl.RequestID = "late_unl"
+	lateUnl.HoldID = "rh_11111111111111111111111111111111"
+	lateUnl.OfflineClass = RoutedOfflineClassUnlimited
+	if _, err := store.LateAdmitRoutedHold(ctx, lateUnl); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("free model under offline_class unlimited must be rejected, got %v", err)
+	}
+	// Successful multi-model late admit for entry_paid increments all 4 counters and releases symmetrically.
+	seedAdditionalPrepaidDeposit(t, store, "acct_late_ep", "n-late-ep", 5_000_000, now)
+	lateEP := RoutedLateAdmission{
+		RoutedHoldAdmission: freeModelAdmission("acct_late_ep", "late_ep_1", "m2-free", false, now),
+		OfflineAdmittedAt:   now,
+		CapCredits:          1_000_000,
+		OfflineClass:        RoutedOfflineClassFreeAccess,
+	}
+	lateEP.HoldID = "rh_22222222222222222222222222222222"
+	hLateEP, err := store.LateAdmitRoutedHold(ctx, lateEP)
+	if err != nil || !hLateEP.FreeAccessApplied || hLateEP.FreeAccessTier != config.FreeAccessTierEntryPaid {
+		t.Fatalf("entry_paid late admit failed: hold=%+v err=%v", hLateEP, err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: hLateEP.HoldID, SettleReason: "free_access_unavailable", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]int64{
+		"acct_late_ep":                  0,
+		freeAccessTierKey("entry_paid"): 0,
+		freeAccessModelKey("m2-free"):   0,
+	} {
+		if got, _ := freeAccessCountTx(ctx, store.db, day, key); got != want {
+			t.Fatalf("counter %q after late-admit 0-token release = %d, want %d", key, got, want)
+		}
+	}
+	// Legacy -> multi-model mid-day switch carries *m:<model> count over.
+	store2 := openTestBillingStore(t)
+	enableFreeAccessForTest(store2, 10, 10)
+	seedFreePlanAccount(t, store2, "acct_mig", "starter", PlanCatalog()[0].PriceCredits, now)
+	if _, err := admitFree(t, store2, "acct_mig", "mig1", now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := freeAccessCountTx(ctx, store2.db, day, freeAccessModelKey(freeTestModel)); got != 1 {
+		t.Fatalf("legacy mode must track *m:<model> for mid-day switch: got %d, want 1", got)
+	}
+	swCfg := config.FreeAccessConfig{
+		Enabled:             true,
+		GlobalDailyRequests: 0,
+		Models: []config.FreeAccessModelConfig{
+			{Model: freeTestModel, MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 1},
+		},
+	}
+	store2.SetFreeAccessConfig(swCfg)
+	if _, err := store2.AdmitRoutedHold(ctx, freeModelAdmission("acct_mig", "mig2", freeTestModel, false, now)); !errors.Is(err, ErrFreeAccessGlobalLimit) {
+		t.Fatalf("mid-day switch to multi-model must enforce carried-over model cap, got %v", err)
 	}
 }

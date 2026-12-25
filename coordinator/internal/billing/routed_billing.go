@@ -200,9 +200,10 @@ type RoutedHoldAdmission struct {
 	// minimum tier and have daily free requests left. It is never admitted
 	// as a paid request.
 	FreeAccess bool
-	// AccountVerified reports whether the gateway confirmed a non-instant_email
-	// identity link for AccountID. Defaults to false (fail-closed) so older
-	// gateways never grant test_drive access to unverified accounts.
+	// AccountVerified reports whether the gateway confirmed a verified OAuth
+	// identity (github or google) for AccountID. Defaults to false
+	// (fail-closed) so older gateways, bare wallets, and instant_email
+	// accounts never gain test_drive access.
 	AccountVerified bool
 	Now             time.Time
 }
@@ -734,7 +735,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	in.KeyID = strings.TrimSpace(in.KeyID)
 	in.VideoPricingMode = strings.TrimSpace(in.VideoPricingMode)
 	in.VideoRateCardSHA256 = strings.TrimSpace(in.VideoRateCardSHA256)
-	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
+	if in.AccountID == "" || strings.HasPrefix(in.AccountID, "*") || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return RoutedHold{}, ErrRoutedInvalid
 	}
@@ -1475,7 +1476,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	if in.PromptCacheWritePPM != 0 {
 		return invalid("cache_write is not accepted on late admit")
 	}
-	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
+	if in.AccountID == "" || strings.HasPrefix(in.AccountID, "*") || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return invalid("account_id, request_id and model are required")
 	}
@@ -1521,7 +1522,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	if IsWholesaleFreeSKU(in.Model) {
 		return invalid("free-tier SKUs are never admitted offline")
 	}
-	if in.OfflineClass == "" && s.IsFreeAccessModel(in.Model) {
+	if in.OfflineClass != RoutedOfflineClassFreeAccess && s.IsFreeAccessModel(in.Model) {
 		return invalid("the free access model is late-admitted only as offline_class free_access")
 	}
 	if in.MaxPromptTokens < 0 || in.MaxOutputTokens < 0 || in.MaxPromptTokens > maxBillableTokens || in.MaxOutputTokens > maxBillableTokens {

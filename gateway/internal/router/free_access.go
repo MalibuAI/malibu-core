@@ -57,9 +57,9 @@ type verifiedIdentityLookup interface {
 	HasVerifiedIdentity(ctx context.Context, accountID string) (bool, error)
 }
 
-// accountHasVerifiedIdentity reports whether accountID holds a linked
-// identity from a provider other than instant_email. Fails closed to false on
-// empty/demo accounts, missing lookup support, or any error.
+// accountHasVerifiedIdentity reports whether accountID holds a verified OAuth
+// identity (github or google). Fails closed to false on empty/demo accounts,
+// missing lookup support, or any error.
 func (s *Server) accountHasVerifiedIdentity(ctx context.Context, accountID string) bool {
 	if s == nil || accountID == "" || strings.HasPrefix(accountID, "demo:") {
 		return false
@@ -113,7 +113,7 @@ func (m *routerBackendManager) matchFreeAccessModel(model string) (cfg config.Ro
 		if lower == entry.ModelID {
 			paid, paidOK := m.matchModelBase(entry.PaidModelID)
 			if !paidOK {
-				return config.RouterBackendModelConfig{}, false, false
+				return expiredFreeAccessModelConfig(config.RouterBackendModelConfig{ID: entry.PaidModelID}, lower), true, true
 			}
 			return freeAccessModelConfig(paid, entry), true, true
 		}

@@ -286,7 +286,7 @@ func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
 		seen := make(map[string]struct{}, len(f.Models))
 		for i, raw := range f.Models {
 			prefix := fmt.Sprintf("router_backend.free_access.models[%d]", i)
-			modelID := strings.ToLower(strings.TrimSpace(raw.ModelID))
+			modelID := strings.TrimSpace(raw.ModelID)
 			paidID := strings.TrimSpace(raw.PaidModelID)
 			upstreamID := strings.TrimSpace(raw.UpstreamID)
 			if modelID == "" {
@@ -307,7 +307,7 @@ func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
 					return err
 				}
 			}
-			if !strings.HasSuffix(modelID, "-free") || strings.Contains(modelID, "/") {
+			if modelID != strings.ToLower(modelID) || !strings.HasSuffix(modelID, "-free") || strings.Contains(modelID, "/") {
 				return fmt.Errorf("%s.model_id must be a bare lowercase model id ending in -free", prefix)
 			}
 			if strings.HasSuffix(strings.ToLower(paidID), "-free") {

@@ -8,13 +8,14 @@ import (
 )
 
 // HasVerifiedIdentity reports whether accountID has at least one linked
-// identity from a provider other than instant_email.
+// verified OAuth identity (github or google). Bare wallets (evm/solana) and
+// instant_email accounts are excluded to prevent sybil farming of test_drive.
 func (s *Store) HasVerifiedIdentity(ctx context.Context, accountID string) (bool, error) {
 	if strings.TrimSpace(accountID) == "" {
 		return false, nil
 	}
 	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_identities WHERE account_id = ? AND provider <> 'instant_email')`, accountID).Scan(&exists); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_identities WHERE account_id = ? AND provider IN ('github', 'google'))`, accountID).Scan(&exists); err != nil {
 		return false, err
 	}
 	return exists == 1, nil

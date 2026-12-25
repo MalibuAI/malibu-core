@@ -58,6 +58,9 @@ func TestRouterBackendFreeAccessValidation(t *testing.T) {
 		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
 			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", MinTier: "vip"},
 		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "Alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free"},
+		}},
 	} {
 		if err := validateRouterBackendFreeAccess(bad); err == nil {
 			t.Fatalf("expected error for %+v", bad)

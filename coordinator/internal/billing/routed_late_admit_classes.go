@@ -99,7 +99,7 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 			if !entitled || tier == config.FreeAccessTierTestDrive {
 				return notEligible()
 			}
-			if config.FreeAccessTierRank(tier) < config.FreeAccessTierRank(modelCfg.MinTier) {
+			if minRank := config.FreeAccessTierRank(modelCfg.MinTier); minRank == 0 || config.FreeAccessTierRank(tier) < minRank {
 				return notEligible()
 			}
 			tierCfg, ok := tiers.TierConfig(tier)
@@ -136,11 +136,11 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 		if err := freeAccessAddTx(ctx, conn, day, freeAccessGlobalAccount, 1); err != nil {
 			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
 		}
+		if err := freeAccessAddTx(ctx, conn, day, freeAccessModelKey(modelCfg.Model), 1); err != nil {
+			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+		}
 		if multiMode {
 			if err := freeAccessAddTx(ctx, conn, day, freeAccessTierKey(freeAccessTier), 1); err != nil {
-				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
-			}
-			if err := freeAccessAddTx(ctx, conn, day, freeAccessModelKey(modelCfg.Model), 1); err != nil {
 				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
 			}
 		}

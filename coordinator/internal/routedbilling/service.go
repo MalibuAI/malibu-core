@@ -333,8 +333,8 @@ type admitRequest struct {
 	// FreeAccess asks for the free access admit (free_access.*); model must
 	// be a configured free model. Refused, never billed, otherwise.
 	FreeAccess bool `json:"free_access,omitempty"`
-	// AccountVerified reports whether the gateway verified a non-instant_email
-	// identity for account_id (defaults false, fail-closed).
+	// AccountVerified reports whether the gateway verified an OAuth identity
+	// (github or google) for account_id (defaults false, fail-closed).
 	AccountVerified bool `json:"account_verified,omitempty"`
 	// CacheWrite says the gateway forwards prompt-cache breakpoints, so the
 	// upstream may write its prompt cache: the hold reserves every prompt token

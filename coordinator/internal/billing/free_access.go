@@ -192,11 +192,11 @@ func freeAccessReleaseTx(ctx context.Context, conn *sql.Conn, hold RoutedHold) e
 	if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessGlobalAccount, -1); err != nil {
 		return err
 	}
+	if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessModelKey(hold.Model), -1); err != nil {
+		return err
+	}
 	if hold.FreeAccessTier != "" {
 		if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessTierKey(hold.FreeAccessTier), -1); err != nil {
-			return err
-		}
-		if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessModelKey(hold.Model), -1); err != nil {
 			return err
 		}
 	}
@@ -225,6 +225,9 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 		return RoutedHold{}, ErrFreeAccessUnavailable
 	}
 	multiMode := len(cfg.Models) > 0
+	if strings.HasPrefix(in.AccountID, "*") {
+		return RoutedHold{}, fmt.Errorf("%w: invalid account_id", ErrRoutedInvalid)
+	}
 	if in.VideoPricingMode != "" || in.VideoMaxUnits != 0 || in.VideoUnitRate != 0 || in.VideoRateCardSHA256 != "" {
 		return RoutedHold{}, fmt.Errorf("%w: video input is not permitted on the free model", ErrRoutedInvalid)
 	}
@@ -323,7 +326,7 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 			if bal.StripeBlocked() {
 				return ErrRoutedInsufficientPrepaid
 			}
-			if config.FreeAccessTierRank(tier) < config.FreeAccessTierRank(modelCfg.MinTier) {
+			if minRank := config.FreeAccessTierRank(modelCfg.MinTier); minRank == 0 || config.FreeAccessTierRank(tier) < minRank {
 				return ErrFreeAccessNotEntitled
 			}
 			tierCfg, ok := tiers.TierConfig(tier)
@@ -379,11 +382,11 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 		if err := freeAccessAddTx(ctx, conn, day, freeAccessGlobalAccount, 1); err != nil {
 			return err
 		}
+		if err := freeAccessAddTx(ctx, conn, day, freeAccessModelKey(modelCfg.Model), 1); err != nil {
+			return err
+		}
 		if multiMode {
 			if err := freeAccessAddTx(ctx, conn, day, freeAccessTierKey(acctTier), 1); err != nil {
-				return err
-			}
-			if err := freeAccessAddTx(ctx, conn, day, freeAccessModelKey(modelCfg.Model), 1); err != nil {
 				return err
 			}
 		}
@@ -431,20 +434,13 @@ INSERT INTO routed_holds (
 			Status:                    "active",
 			CreatedAt:                 createdAt,
 		}
-		// Offline snapshot (SPEC-005 §2.1d item 6): the daily free requests
-		// left after this one, for the account and globally. test_drive is
-		// never offline-eligible.
-		if s.routedLateAdmitEnabled.Load() && acctTier != config.FreeAccessTierTestDrive {
+		// Offline snapshot (SPEC-005 §2.1d item 6): legacy single-model mode
+		// only. Multi-model mode keeps OfflineEligible false until gateway
+		// offline admit tracks per-model and per-tier budgets separately, and
+		// test_drive is never offline-eligible.
+		if !multiMode && s.routedLateAdmitEnabled.Load() {
 			acctLeft := acctCap - (used + 1)
-			var globalLeft int64
-			if !multiMode {
-				globalLeft = cfg.GlobalDailyRequests - (global + 1)
-			} else {
-				globalLeft = min(tierGlobalCap-(tierUsed+1), modelGlobalCap-(modelUsed+1))
-				if cfg.GlobalDailyRequests > 0 {
-					globalLeft = min(globalLeft, cfg.GlobalDailyRequests-(global+1))
-				}
-			}
+			globalLeft := cfg.GlobalDailyRequests - (global + 1)
 			if acctLeft > 0 && globalLeft > 0 {
 				out.OfflineEligible = true
 				out.FreeAccessRemainingRequests = acctLeft

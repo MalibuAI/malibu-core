@@ -413,8 +413,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "verified_at": "2026-12-25T06:30:13Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51739338965"
       }
     },
     {

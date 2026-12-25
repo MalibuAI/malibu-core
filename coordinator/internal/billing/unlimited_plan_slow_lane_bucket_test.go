@@ -568,3 +568,111 @@ func TestUnlimitedBucketOutOfOrderCloseNoDoubleRefill(t *testing.T) {
 		t.Fatalf("out-of-order close: first %+v, second %+v; want same updated_ms and balance %d", first, second, first.balance-30_000)
 	}
 }
+
+// Tiny incoming requests clamp provisional down to their worst-case
+// incomingUnits so a large EWMA does not deadlock them at the daily boundary,
+// while incomingUnits == 0 safely retains the EWMA provisional charge.
+func TestUnlimitedBucketProvisionalClampedToIncomingUnits(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := bucketTestConfig(store, 400_000)
+	cfg.FairUseUnitsPerDay = 100_000
+	cfg.SlowLaneProvisionalMinUnits = 4_000
+	cfg.SlowLaneProvisionalMaxUnits = 150_000
+	store.SetUnlimitedPlanConfig(cfg)
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	subscribeAgentsForTest(t, store, "acct_clamp", 1, t0)
+
+	// Push daily usage to 90_000 (10_000 remaining) and EWMA high (50_000).
+	hSeed := mustAdmitBucket(t, store, "acct_clamp", "seed", t0)
+	closeUnlimitedTest(t, store, hSeed.HoldID, 0, 0, 90_000, t0)
+
+	// Keep one active hold open with provisional 90_000 (exceeds remaining 10_000).
+	openHold := mustAdmitBucket(t, store, "acct_clamp", "open-big", t0.Add(time.Second))
+	if got := holdProvisional(t, store, openHold.HoldID); got != 90_000 {
+		// Sanity: large request still receives unclamped EWMA-based provisional.
+		t.Fatalf("large hold provisional = %d, want 90000", got)
+	}
+	// Manually reduce open hold provisional to 9_000 so remaining headroom is 1_000.
+	if _, err := store.db.Exec(`UPDATE routed_holds SET unlimited_provisional_units = 9000 WHERE hold_id = ?`, openHold.HoldID); err != nil {
+		t.Fatal(err)
+	}
+
+	admitSized := func(reqID string, maxPrompt, maxOutput int64) (RoutedHold, error) {
+		return store.AdmitRoutedHold(context.Background(), RoutedHoldAdmission{
+			AccountID:           "acct_clamp",
+			RequestID:           reqID,
+			Model:               slowLaneModel,
+			NormalizedModel:     slowLaneModel,
+			Funding:             RoutedFundingAuto,
+			MaxPromptTokens:     maxPrompt,
+			MaxOutputTokens:     maxOutput,
+			PromptRatePerMtok:   50_000,
+			CompletionRateMtok:  250_000,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 t0.Add(2 * time.Second),
+		})
+	}
+
+	// A request whose worst-case incomingUnits (500) fits the remaining 1_000
+	// is clamped to 500 and admitted despite the 90_000 EWMA.
+	tiny, err := admitSized("tiny-fits", 400, 400) // 400*0.25 + 400 = 500 units
+	if err != nil || !tiny.UnlimitedApplied {
+		t.Fatalf("tiny request should pass boundary with clamped provisional: hold=%+v err=%v", tiny, err)
+	}
+	if got := holdProvisional(t, store, tiny.HoldID); got != 500 {
+		t.Fatalf("tiny hold provisional = %d, want 500", got)
+	}
+
+	// A larger request (incomingUnits = 5_000) still blocks at the boundary
+	// with daily_boundary_open_hold.
+	_, err = admitSized("bigger-blocked", 4_000, 4_000)
+	var pe *UnlimitedPaceError
+	if !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonDailyBoundaryOpenHold {
+		t.Fatalf("expected daily_boundary_open_hold pace error, got %v", err)
+	}
+
+	// incomingUnits == 0 (maxPrompt=1 * 0.25 rounded down, maxOutput=0)
+	// stays safe by retaining the EWMA provisional charge (never 0).
+	_, err = admitSized("zero-units", 1, 0)
+	if !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonDailyBoundaryOpenHold {
+		t.Fatalf("zero-units request must not bypass boundary with provisional=0: got %v", err)
+	}
+}
+
+func TestUnlimitedPaceErrorReasons(t *testing.T) {
+	store := openTestBillingStore(t)
+	bucketTestConfig(store, 400_000)
+	t0 := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	enterBucketSlowLane(t, store, "acct_reasons", 1, t0)
+
+	// 1. slow_lane_inflight (2 active holds fills 1 seat * 2 inflight).
+	h1 := mustAdmitBucket(t, store, "acct_reasons", "inf-1", t0.Add(time.Second))
+	h2 := mustAdmitBucket(t, store, "acct_reasons", "inf-2", t0.Add(time.Second))
+	var pe *UnlimitedPaceError
+	if _, err := admitBucketTest(t, store, "acct_reasons", "inf-3", t0.Add(time.Second)); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneInflight {
+		t.Fatalf("want slow_lane_inflight, got %v", err)
+	}
+
+	// 2. slow_lane_provisional (bucket balance > 0, but open provisional exceeds it).
+	closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 95_000, t0.Add(2*time.Second))
+	if _, err := store.db.Exec(`UPDATE routed_holds SET unlimited_provisional_units = 20000 WHERE hold_id = ?`, h2.HoldID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admitBucketTest(t, store, "acct_reasons", "prov-block", t0.Add(2*time.Second)); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneProvisional {
+		t.Fatalf("want slow_lane_provisional, got %v", err)
+	}
+
+	// 3. slow_lane_bucket (balance <= 0).
+	closeUnlimitedTest(t, store, h2.HoldID, 0, 0, 20_000, t0.Add(3*time.Second))
+	if _, err := admitBucketTest(t, store, "acct_reasons", "bucket-block", t0.Add(3*time.Second)); !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonSlowLaneBucket {
+		t.Fatalf("want slow_lane_bucket, got %v", err)
+	}
+
+	// 4. NormalizeUnlimitedPaceReason enforces closed vocabulary.
+	if got := NormalizeUnlimitedPaceReason("arbitrary_value"); got != "unknown" {
+		t.Fatalf("NormalizeUnlimitedPaceReason(arbitrary_value) = %q, want unknown", got)
+	}
+	if got := NormalizeUnlimitedPaceReason(UnlimitedPaceReasonDailyBoundaryOpenHold); got != UnlimitedPaceReasonDailyBoundaryOpenHold {
+		t.Fatalf("valid reason altered: %q", got)
+	}
+}

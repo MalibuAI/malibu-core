@@ -290,7 +290,7 @@ func (a *responsesAdapter) writeRawSSEKeepalive() error {
 
 // writeEarlySSEError emits a valid Responses SSE response.failed error event
 // when a gateway-owned refusal occurs after early HTTP 200 keepalive commit.
-func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string) {
+func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string, paced *unlimitedPacedTiming) {
 	if !a.stream || a.passthrough || a.streamTerminal {
 		return
 	}
@@ -309,6 +309,7 @@ func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string) 
 		"type":      errType,
 		"retryable": gatewayRetryable(code),
 	}
+	applyUnlimitedPacedSSEFields(errorObject, code, paced)
 	response := a.responseObjectWith(a.effectiveResponseID(), a.now().Unix(), "failed", nil, a.streamUsage)
 	response["error"] = errorObject
 	a.emitResponsesSSE("response.failed", map[string]any{

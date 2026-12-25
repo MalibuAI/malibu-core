@@ -1358,6 +1358,10 @@ type routedBillingHTTPError struct {
 	RawCode   string
 	// RetryAfter is the coordinator's wait on plan_slow_lane_paced.
 	RetryAfter time.Duration
+	// PaceReason is the coordinator's closed-vocabulary internal pace
+	// classification on plan_slow_lane_paced (logs/busy-retry only; never
+	// emitted in buyer-facing responses).
+	PaceReason string
 	// ClampRetry marks the error of the clamped second admit attempt; an
 	// offline admit never follows it.
 	ClampRetry bool
@@ -1735,6 +1739,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			Code         string `json:"code"`
 			Message      string `json:"message"`
 			RetryAfterMs int64  `json:"retry_after_ms"`
+			PaceReason   string `json:"pace_reason"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(call.body, &env)
@@ -1747,7 +1752,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			ms = 3_600_000
 		}
 		wait := time.Duration(ms) * time.Millisecond
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait}
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait, PaceReason: normalizeInternalPaceReason(env.Error.PaceReason)}
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
@@ -4308,7 +4313,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			if earlySSE != nil && earlySSE.isCommitted() {
 				earlySSE.markDisconnected()
 			}
-			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "client_disconnect", admitErr.RetryAfter, 0, paceTrace)
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "client_disconnect", admitErr.RetryAfter, 0, paceTrace, admitErr.PaceReason)
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
@@ -4321,12 +4326,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
 			if earlySSE != nil && earlySSE.isCommitted() {
-				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "sse_error", admitErr.RetryAfter, 0, paceTrace)
-			} else {
-				reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
-				w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
-				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace)
+				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "sse_error", admitErr.RetryAfter, 0, paceTrace, admitErr.PaceReason)
+				demand.markGatewayFailure(admitErr.Status, admitErr.Code)
+				earlySSE.writePacedError(admitErr.Status, admitErr.Type, admitErr.Code, unlimitedPacedSSEMessage, admitErr.RetryAfter, s.now())
+				return true
 			}
+			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+			w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace, admitErr.PaceReason)
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeRoutedError(admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
@@ -4786,10 +4793,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if chat.Stream {
 		httpClient = s.routerBackend.client
 		upBudget = s.effectiveRoutedStreamBudgetWithPolicy(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput(), p)
+		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied)
 	} else {
 		if nonStream := p.NonStreamRequestTimeout(); nonStream > upBudget {
 			upBudget = nonStream
 		}
+		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied)
 		if neededHeader := upBudget + 30*time.Second; neededHeader > nonStreamHeaderTimeout {
 			nonStreamHeaderTimeout = neededHeader
 			httpClient = s.routerBackend.clientForNonStreamHeader(neededHeader)

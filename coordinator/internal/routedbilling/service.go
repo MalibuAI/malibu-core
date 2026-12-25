@@ -65,7 +65,10 @@ type Config struct {
 	// close that names a seller, by outcome ("recorded", "matched",
 	// "legacy_unbound", "mismatch").
 	OnSellerBinding func(outcome string)
-	Logger          zerolog.Logger
+	// OnUnlimitedPaced, when set, counts each Unlimited paced refusal by
+	// closed-vocabulary internal reason.
+	OnUnlimitedPaced func(reason string)
+	Logger           zerolog.Logger
 }
 
 // Seller binding outcomes counted through Config.OnSellerBinding.
@@ -645,9 +648,17 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		// Slow lane: the request is free but must wait. The gateway
 		// holds it for retry_after_ms (bounded) and admits again.
 		wait := time.Second
+		rawReason := ""
 		var pe *billing.UnlimitedPaceError
-		if errors.As(err, &pe) && pe.RetryAfter > 0 {
-			wait = pe.RetryAfter
+		if errors.As(err, &pe) {
+			if pe.RetryAfter > 0 {
+				wait = pe.RetryAfter
+			}
+			rawReason = pe.Reason
+		}
+		reason := billing.NormalizeUnlimitedPaceReason(rawReason)
+		if s.cfg.OnUnlimitedPaced != nil {
+			s.cfg.OnUnlimitedPaced(reason)
 		}
 		if wait > billing.UnlimitedMaxReportedWait {
 			wait = billing.UnlimitedMaxReportedWait
@@ -657,6 +668,7 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 			Str("account_id", accountID).
 			Str("request_id", requestID).
 			Int64("retry_after_ms", waitMs).
+			Str("pace_reason", reason).
 			Msg("unlimited slow lane paced refusal")
 		now := time.Now().UTC()
 		if s.now != nil {
@@ -665,12 +677,18 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		s.enqueuePacedRefusal(accountID, waitMs, now)
 		secs := int64((wait + time.Second - 1) / time.Second)
 		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+		errObj := map[string]any{
 			"type":           "rate_limit_exceeded",
 			"code":           "plan_slow_lane_paced",
 			"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
 			"retry_after_ms": waitMs,
-		}})
+		}
+		if rawReason != "" {
+			// Internal coordinator->gateway wire only; gateway strips this
+			// before writing any buyer-facing HTTP or SSE response.
+			errObj["pace_reason"] = reason
+		}
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": errObj})
 	case errors.Is(err, billing.ErrFreeAccessUnavailable):
 		writeError(w, http.StatusForbidden, "permission_error", "free_access_unavailable", "The free model is not available")
 	case errors.Is(err, billing.ErrFreeAccessNotEntitled):

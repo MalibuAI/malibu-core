@@ -285,11 +285,49 @@ type UnlimitedAdmit struct {
 	OfflineUnits int64
 }
 
+// Closed-vocabulary internal pace reasons attached to UnlimitedPaceError for
+// operator telemetry and gateway busy-retry classification (never sent to
+// buyer-facing responses).
+const (
+	UnlimitedPaceReasonDailyBoundaryOpenHold = "daily_boundary_open_hold"
+	UnlimitedPaceReasonSlowLaneInflight      = "slow_lane_inflight"
+	UnlimitedPaceReasonSlowLaneProvisional   = "slow_lane_provisional"
+	UnlimitedPaceReasonSlowLaneBucket        = "slow_lane_bucket"
+	UnlimitedPaceReasonSlowLaneClock         = "slow_lane_clock"
+)
+
+// UnlimitedPaceReasons enumerates every valid closed-vocabulary pace reason.
+var UnlimitedPaceReasons = []string{
+	UnlimitedPaceReasonDailyBoundaryOpenHold,
+	UnlimitedPaceReasonSlowLaneInflight,
+	UnlimitedPaceReasonSlowLaneProvisional,
+	UnlimitedPaceReasonSlowLaneBucket,
+	UnlimitedPaceReasonSlowLaneClock,
+}
+
+// NormalizeUnlimitedPaceReason maps any non-canonical or empty pace reason to
+// "unknown" so Prometheus label cardinality stays strictly bounded.
+func NormalizeUnlimitedPaceReason(reason string) string {
+	switch reason {
+	case UnlimitedPaceReasonDailyBoundaryOpenHold,
+		UnlimitedPaceReasonSlowLaneInflight,
+		UnlimitedPaceReasonSlowLaneProvisional,
+		UnlimitedPaceReasonSlowLaneBucket,
+		UnlimitedPaceReasonSlowLaneClock:
+		return reason
+	default:
+		return "unknown"
+	}
+}
+
 // UnlimitedPaceError is returned by admission while the account is in the
 // slow lane and its pacing clock is ahead of now.
 type UnlimitedPaceError struct {
 	// RetryAfter is how long until the next covered request is admitted.
 	RetryAfter time.Duration
+	// Reason is a closed-vocabulary internal classification of why the
+	// request was paced (never exposed to buyers).
+	Reason string
 }
 
 func (e *UnlimitedPaceError) Error() string {
@@ -1511,14 +1549,17 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		return fast, nil
 	}
 	if lim.slowLaneBucketOn() {
-		return admitUnlimitedBucketTx(ctx, conn, lim, accountID, nowMs, dailyUnits, openCount, provisionalOpen, fast)
+		return admitUnlimitedBucketTx(ctx, conn, lim, accountID, nowMs, dailyUnits, openCount, provisionalOpen, incomingUnits, fast)
 	}
 	if dailyUnits < lim.dailyUnits {
 		// Wait for existing holds to settle if combined reserved + incoming
 		// worst-case exceeds remaining daily allowance, bounding burst
 		// overshoot to at most a single request across openCount == 0.
 		if openCount > 0 && needed > lim.dailyUnits-dailyUnits {
-			return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+			return UnlimitedAdmit{}, &UnlimitedPaceError{
+				RetryAfter: unlimitedSlowLaneBusyRetry,
+				Reason:     UnlimitedPaceReasonDailyBoundaryOpenHold,
+			}
 		}
 		return fast, nil
 	}
@@ -1526,7 +1567,10 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	// close, so concurrent admits would all pass it; a second request waits
 	// for the open one to close and pay its pace.
 	if openCount > 0 {
-		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+		return UnlimitedAdmit{}, &UnlimitedPaceError{
+			RetryAfter: unlimitedSlowLaneBusyRetry,
+			Reason:     UnlimitedPaceReasonSlowLaneInflight,
+		}
 	}
 	next, err := unlimitedNextAdmitTx(ctx, conn, accountID)
 	if err != nil {
@@ -1537,7 +1581,10 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	}
 	waitMs := min(next-nowMs, lim.maxWaitMs)
 	wait := time.Duration(waitMs) * time.Millisecond
-	return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: wait}
+	return UnlimitedAdmit{}, &UnlimitedPaceError{
+		RetryAfter: wait,
+		Reason:     UnlimitedPaceReasonSlowLaneClock,
+	}
 }
 
 // admitUnlimitedBucketTx is the token-bucket admission of a covered request
@@ -1558,21 +1605,30 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 //     *UnlimitedPaceError with the wait until both hold (the 2 s busy wait
 //     when only open holds block), capped at the reported-wait limit. The debt
 //     itself is never capped.
-func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits int64, openCount int, provisionalOpen int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
+func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits int64, openCount int, provisionalOpen, incomingUnits int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
 	row, err := unlimitedPaceTx(ctx, q, accountID)
 	if err != nil {
 		return UnlimitedAdmit{}, err
 	}
 	provisional := lim.provisionalUnits(row.ewma)
+	if incomingUnits > 0 {
+		provisional = min(provisional, incomingUnits)
+	}
 	if dailyUnits < lim.dailyUnits {
 		if openCount > 0 && satAdd(provisionalOpen, provisional) > lim.dailyUnits-dailyUnits {
-			return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+			return UnlimitedAdmit{}, &UnlimitedPaceError{
+				RetryAfter: unlimitedSlowLaneBusyRetry,
+				Reason:     UnlimitedPaceReasonDailyBoundaryOpenHold,
+			}
 		}
 		fast.ProvisionalUnits = provisional
 		return fast, nil
 	}
 	if openCount >= lim.inflight {
-		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+		return UnlimitedAdmit{}, &UnlimitedPaceError{
+			RetryAfter: unlimitedSlowLaneBusyRetry,
+			Reason:     UnlimitedPaceReasonSlowLaneInflight,
+		}
 	}
 	rate := lim.slowLaneRate(dailyUnits - lim.dailyUnits)
 	b := row.bucketAt(nowMs, lim, rate)
@@ -1586,10 +1642,16 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 		}
 		// Only the open requests' provisional charges block: their closes
 		// settle the real units, so look again shortly.
-		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+		return UnlimitedAdmit{}, &UnlimitedPaceError{
+			RetryAfter: unlimitedSlowLaneBusyRetry,
+			Reason:     UnlimitedPaceReasonSlowLaneProvisional,
+		}
 	}
 	waitMs := min(max(satAdd(lim.nextAdmitMs(nowMs, b, rate), -nowMs), 1), lim.maxWaitMs)
-	return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: time.Duration(waitMs) * time.Millisecond}
+	return UnlimitedAdmit{}, &UnlimitedPaceError{
+		RetryAfter: time.Duration(waitMs) * time.Millisecond,
+		Reason:     UnlimitedPaceReasonSlowLaneBucket,
+	}
 }
 
 // unlimitedOfflineUnits is a fast-lane admit's offline headroom: what is

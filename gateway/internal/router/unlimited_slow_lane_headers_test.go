@@ -745,3 +745,74 @@ func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
 		t.Fatalf("leaked unlimited slot entries after head cancel: %d", leaked)
 	}
 }
+
+func TestClampUnlimitedRequestBudget(t *testing.T) {
+	if got := clampUnlimitedRequestBudget(61*time.Minute, true); got != 20*time.Minute {
+		t.Fatalf("unlimited 61m = %s, want 20m", got)
+	}
+	if got := clampUnlimitedRequestBudget(10*time.Minute, true); got != 10*time.Minute {
+		t.Fatalf("unlimited 10m = %s, want 10m", got)
+	}
+	if got := clampUnlimitedRequestBudget(61*time.Minute, false); got != 61*time.Minute {
+		t.Fatalf("paid 61m = %s, want 61m", got)
+	}
+}
+
+func TestPaceWaitDurationForReason(t *testing.T) {
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceWakeMargin = 50 * time.Millisecond
+	t.Cleanup(func() { unlimitedPaceWakeMargin = oldMargin })
+
+	// Busy reasons trigger backoff schedule (2s -> 4s -> 5s).
+	for _, reason := range []string{"daily_boundary_open_hold", "slow_lane_inflight", "slow_lane_provisional"} {
+		w1, s1 := paceWaitDurationForReason(2*time.Second, reason, 0)
+		w2, s2 := paceWaitDurationForReason(2*time.Second, reason, s1)
+		if w1 != 2050*time.Millisecond || w2 != 4050*time.Millisecond || s2 != 2 {
+			t.Fatalf("reason %s: got (%s,%d) (%s,%d)", reason, w1, s1, w2, s2)
+		}
+	}
+
+	// Real bucket/clock waits NEVER trigger busy backoff even when exactly 2s.
+	for _, reason := range []string{"slow_lane_bucket", "slow_lane_clock"} {
+		w1, s1 := paceWaitDurationForReason(2*time.Second, reason, 2)
+		if w1 != 2050*time.Millisecond || s1 != 0 {
+			t.Fatalf("reason %s at 2s: got (%s,%d), want (2.05s, 0)", reason, w1, s1)
+		}
+	}
+
+	// Empty reason (older coordinator) falls back to retryAfter == 2s.
+	w, s := paceWaitDurationForReason(2*time.Second, "", 1)
+	if w != 4050*time.Millisecond || s != 2 {
+		t.Fatalf("empty reason fallback: got (%s,%d), want (4.05s, 2)", w, s)
+	}
+
+	// Unknown reason string is rejected by normalizeInternalPaceReason.
+	if got := normalizeInternalPaceReason("something_else"); got != "" {
+		t.Fatalf("normalizeInternalPaceReason(something_else) = %q, want empty", got)
+	}
+}
+
+func TestComputeUnlimitedPacedTimingCanonical(t *testing.T) {
+	now := time.Date(2026, 12, 25, 14, 0, 0, 500_000_000, time.UTC)
+	for _, tc := range []struct {
+		wait   time.Duration
+		wantMs int64
+		wantS  int64
+		wantAt string
+	}{
+		{0, 1000, 1, "2026-12-25T14:00:02Z"},
+		{200 * time.Millisecond, 1000, 1, "2026-12-25T14:00:02Z"},
+		{90_500 * time.Millisecond, 90_500, 60, "2026-12-25T14:01:31Z"},
+		{2 * time.Hour, 3_600_000, 60, "2026-12-25T15:00:01Z"},
+	} {
+		got := computeUnlimitedPacedTiming(tc.wait, now)
+		if got.retryAfterMs != tc.wantMs || got.retryAfterS != tc.wantS || got.nextAdmitAt != tc.wantAt {
+			t.Fatalf("wait %s: got %+v, want ms=%d s=%d at=%s", tc.wait, got, tc.wantMs, tc.wantS, tc.wantAt)
+		}
+		h := http.Header{}
+		setUnlimitedPacedHeaders(h, tc.wait, now)
+		if h.Get(unlimitedNextAdmitHeader) != got.nextAdmitAt {
+			t.Fatalf("wait %s: header %q != timing %q", tc.wait, h.Get(unlimitedNextAdmitHeader), got.nextAdmitAt)
+		}
+	}
+}

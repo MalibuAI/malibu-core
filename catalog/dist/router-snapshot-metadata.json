@@ -1033,7 +1033,7 @@
       "aliases": [
         "glm-5.3"
       ],
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1787086655,
       "custom_tools": false,
       "discovery_enrich": false,

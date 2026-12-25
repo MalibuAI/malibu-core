@@ -1824,7 +1824,7 @@
       "status": "active",
       "trust_tier": "routed",
       "uncensored": false,
-      "context_window": 1048576,
+      "context_window": 1000000,
       "max_output_tokens": 131072,
       "capabilities": {
         "vision": false,
@@ -1841,9 +1841,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {

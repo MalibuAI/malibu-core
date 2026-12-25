@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 // lateAdmitZeroBoundTx records, inside LateAdmitRoutedHold's transaction and
@@ -32,15 +34,21 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 	}
 	// As online: an open dispute, a clawback owed or an operator freeze
 	// blocks both classes (the request is sealed uncharged and unrecorded).
-	if bal, err := prepaidBalance(ctx, conn, in.AccountID); err != nil {
+	bal, err := prepaidBalance(ctx, conn, in.AccountID)
+	if err != nil {
 		return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
-	} else if bal.StripeBlocked() {
+	}
+	if bal.StripeBlocked() {
 		return notEligible()
 	}
 	unlimitedApplied, freeApplied := 0, 0
+	var freeAccessTier string
 	var agents int
 	switch in.OfflineClass {
 	case RoutedOfflineClassUnlimited:
+		if s.IsFreeAccessModel(in.Model) {
+			return notEligible()
+		}
 		covered, a, err := s.unlimitedCoversAtTx(ctx, conn, in.AccountID, in.Model, in.NormalizedModel, servedAt)
 		if err != nil {
 			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
@@ -51,40 +59,93 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 		unlimitedApplied, agents = 1, a
 	case RoutedOfflineClassFreeAccess:
 		cfg := s.freeAccessConfig()
-		if !cfg.Enabled || !isFreeAccessModelFor(cfg, in.Model) {
+		modelCfg, modelOK := cfg.LookupModel(in.Model)
+		if !cfg.Enabled || !modelOK {
 			return notEligible()
 		}
-		entitled, err := freeAccessEntitledTx(ctx, conn, in.AccountID, servedAt)
-		if err != nil {
-			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
-		}
-		if !entitled {
-			return notEligible()
-		}
+		multiMode := len(cfg.Models) > 0
 		// The daily counts follow the day the request was served; the
 		// hold's day is that day too, so a no-token close gives back the
 		// same day's request. The counts never pass the daily limits: once
-		// the account's or the global count is at its limit the request
-		// (already served, free) is not recorded and the gateway seals it
-		// uncharged, so gateways admitting offline from their own
-		// snapshots can never push the day's usage past either limit.
+		// any limit is reached the request (already served, free) is not
+		// recorded and the gateway seals it uncharged, so gateways admitting
+		// offline from their own snapshots can never push the day's usage
+		// past a limit.
 		day = freeAccessDay(servedAt)
-		used, err := freeAccessCountTx(ctx, conn, day, in.AccountID)
-		if err != nil {
-			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
-		}
-		global, err := freeAccessCountTx(ctx, conn, day, freeAccessGlobalAccount)
-		if err != nil {
-			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
-		}
-		if used >= cfg.PerAccountDailyRequests || global >= cfg.GlobalDailyRequests {
-			return notEligible()
+		if !multiMode {
+			entitled, err := freeAccessEntitledTx(ctx, conn, in.AccountID, servedAt)
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			if !entitled {
+				return notEligible()
+			}
+			used, err := freeAccessCountTx(ctx, conn, day, in.AccountID)
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			global, err := freeAccessCountTx(ctx, conn, day, freeAccessGlobalAccount)
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			if used >= cfg.PerAccountDailyRequests || global >= cfg.GlobalDailyRequests {
+				return notEligible()
+			}
+		} else {
+			tiers := cfg.EffectiveTiers()
+			// test_drive is never offline-eligible: pass accountVerified=false
+			// and reject explicitly as defense in depth.
+			tier, entitled, err := resolveFreeAccessTierTx(ctx, conn, tiers, in.AccountID, bal.PaidCredits, false, servedAt)
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			if !entitled || tier == config.FreeAccessTierTestDrive {
+				return notEligible()
+			}
+			if minRank := config.FreeAccessTierRank(modelCfg.MinTier); minRank == 0 || config.FreeAccessTierRank(tier) < minRank {
+				return notEligible()
+			}
+			tierCfg, ok := tiers.TierConfig(tier)
+			if !ok {
+				return notEligible()
+			}
+			used, err := freeAccessCountTx(ctx, conn, day, in.AccountID)
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			tierUsed, err := freeAccessCountTx(ctx, conn, day, freeAccessTierKey(tier))
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			modelUsed, err := freeAccessCountTx(ctx, conn, day, freeAccessModelKey(modelCfg.Model))
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			global, err := freeAccessCountTx(ctx, conn, day, freeAccessGlobalAccount)
+			if err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
+			if used >= tierCfg.PerAccountDailyRequests ||
+				tierUsed >= tierCfg.GlobalDailyRequests ||
+				modelUsed >= modelCfg.GlobalDailyRequests ||
+				global >= cfg.EffectiveGlobalDailyRequests() {
+				return notEligible()
+			}
+			freeAccessTier = tier
 		}
 		if err := freeAccessAddTx(ctx, conn, day, in.AccountID, 1); err != nil {
 			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
 		}
 		if err := freeAccessAddTx(ctx, conn, day, freeAccessGlobalAccount, 1); err != nil {
 			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+		}
+		if err := freeAccessAddTx(ctx, conn, day, freeAccessModelKey(modelCfg.Model), 1); err != nil {
+			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+		}
+		if multiMode {
+			if err := freeAccessAddTx(ctx, conn, day, freeAccessTierKey(freeAccessTier), 1); err != nil {
+				return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+			}
 		}
 		freeApplied = 1
 	default:
@@ -107,13 +168,13 @@ INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied,
+    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier, free_access_model_counted,
     offline, offline_admitted_at, status, created_at
-) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, ?, 0, ?, 1, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 1, ?, 'active', ?)`,
 		in.HoldID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, day,
 		in.MaxPromptTokens, in.MaxOutputTokens,
 		in.PromptRatePerMtok, cacheRate, in.CompletionRateMtok, in.GlobalMultiplierPPM,
-		unlimitedApplied, freeApplied,
+		unlimitedApplied, freeApplied, freeAccessTier, freeApplied,
 		offlineAdmittedAt, createdAt); err != nil {
 		return RoutedHold{}, RoutedLateAdmitOutcomeError, false, fmt.Errorf("routed billing: insert offline %s hold: %w", in.OfflineClass, err)
 	}
@@ -142,6 +203,7 @@ INSERT INTO routed_holds (
 		UnlimitedApplied:          unlimitedApplied == 1,
 		UnlimitedAgents:           agents,
 		FreeAccessApplied:         freeApplied == 1,
+		FreeAccessTier:            freeAccessTier,
 		Offline:                   true,
 		OfflineAdmittedAt:         offlineAdmittedAt,
 		OfflineClass:              in.OfflineClass,

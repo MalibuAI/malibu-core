@@ -331,8 +331,11 @@ type admitRequest struct {
 	// VideoInput carries optional video input bounds for multimodal requests (#64).
 	VideoInput *billing.VideoInputUsage `json:"video_input,omitempty"`
 	// FreeAccess asks for the free access admit (free_access.*); model must
-	// be the configured free model. Refused, never billed, otherwise.
+	// be a configured free model. Refused, never billed, otherwise.
 	FreeAccess bool `json:"free_access,omitempty"`
+	// AccountVerified reports whether the gateway verified an OAuth identity
+	// (github or google) for account_id (defaults false, fail-closed).
+	AccountVerified bool `json:"account_verified,omitempty"`
 	// CacheWrite says the gateway forwards prompt-cache breakpoints, so the
 	// upstream may write its prompt cache: the hold reserves every prompt token
 	// at the model's cache-write rate and the close prices reported
@@ -374,6 +377,7 @@ type admitResponse struct {
 	// FreeAccessApplied confirms a free access admit: bound 0, settled at 0.
 	// The gateway refuses to serve a free request without it.
 	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
+	FreeAccessTier              string `json:"free_access_tier,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -591,6 +595,7 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		GlobalMultiplierPPM:       multiplierPPM,
 		KeyID:                     req.KeyID,
 		FreeAccess:                req.FreeAccess,
+		AccountVerified:           req.AccountVerified,
 		Now:                       s.now(),
 	}
 	if req.CacheWrite {
@@ -722,6 +727,7 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		UnlimitedLane:               hold.UnlimitedLane,
 		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
 		FreeAccessApplied:           hold.FreeAccessApplied,
+		FreeAccessTier:              hold.FreeAccessTier,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,

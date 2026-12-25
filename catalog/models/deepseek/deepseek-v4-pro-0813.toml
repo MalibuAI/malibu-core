@@ -22,4 +22,4 @@ response_format = true
 
 [probe]
 max_prompt_tokens = 110
-reason = "Chat template framing measured at ~90 prompt tokens for the 10-token probe on live runs (no hidden system prompt)."
+reason = "Upstream chat-template framing measured at ~90 prompt tokens for the 10-token probe on live runs."

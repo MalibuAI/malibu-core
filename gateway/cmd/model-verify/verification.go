@@ -103,7 +103,9 @@ func StampVerification(root string, reg *Registry, reportRaw []byte, runURL stri
 		if !ok || r.Result != resultPass {
 			continue
 		}
-		if r.ClaimsSHA256 != ClaimsSHA256(m) {
+		// TEE models are probed only for the EHBP-only gate, not their
+		// capability claims, so a pass is not verification evidence.
+		if m.TrustTier == trustTierTEE || r.ClaimsSHA256 != ClaimsSHA256(m) {
 			refused = append(refused, r.ID)
 			continue
 		}

@@ -22,9 +22,9 @@ response_format = true
 
 [probe]
 max_prompt_tokens = 200
-reason = "Published Solstice-AI PROTIUM-1.0 chat_template.jinja injects fixed reasoning/operational framing (~150-185 tokens) for this checkpoint."
+reason = "Published Solstice-AI chat_template.jinja injects a 112-word (~150-token) Proteus L10 default system block for the 10-token probe; 200 gives ~40-token headroom."
 
 [verification]
-verified_at = "2026-12-25T08:25:33Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51754326316"
+verified_at = "2026-12-25T08:43:25Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
 claims_sha256 = "613e026b52ca3c7c43d0f01976a2d707da6b5500d528471d46534e7666f060ac"

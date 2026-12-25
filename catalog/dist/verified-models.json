@@ -36,8 +36,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-25T08:25:33Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51754326316"
+        "verified_at": "2026-12-25T08:43:25Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
       }
     },
     {
@@ -448,8 +448,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-25T08:25:33Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51754326316"
+        "verified_at": "2026-12-25T08:43:25Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
       }
     },
     {
@@ -520,8 +520,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-25T08:25:33Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51754326316"
+        "verified_at": "2026-12-25T08:43:25Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
       }
     },
     {

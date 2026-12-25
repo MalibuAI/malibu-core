@@ -24,6 +24,6 @@ response_format = true
 quantization = "unknown"
 
 [verification]
-verified_at = "2026-12-25T08:25:33Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51754326316"
+verified_at = "2026-12-25T08:43:25Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/51756803289"
 claims_sha256 = "f65ed6d793ec9d5b23829efdb24d83f6d0e071776517d6326af2efd5a172fcbc"

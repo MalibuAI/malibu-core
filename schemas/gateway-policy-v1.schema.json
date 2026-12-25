@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://malibu.tech/schemas/gateway-policy-v1.schema.json",
   "title": "Malibu Signed Dynamic Gateway Runtime Policy v1",
-  "description": "Schema for macprovider.gateway-policy.v1 signed JSON payloads served over GET /internal/gateway-policy (SPEC-006-R036). Operational tuning and non-secret Relay-routed text model descriptors only; sealed EHBP/TEE fields, inline credentials, and arbitrary base URLs are structurally excluded.",
+  "description": "Schema for macprovider.gateway-policy.v1 signed JSON payloads served over GET /internal/gateway-policy (SPEC-006-R036). Operational tuning and non-secret Relay-routed text model descriptors only; sealed EHBP/TEE fields, inline credentials, and arbitrary base URLs are structurally excluded. ADR-002 boundary: dynamic relay_routes and routed_rate_card apply strictly to operator-signed, unsealed Relay-routed text models (never native GPU models in catalog/models/** or sealed TEE routes; static/native catalog rows always win on overlap, and preflight/KBF verification executes in the operator signing pipeline before Ed25519 signing).",
   "type": "object",
   "required": ["schema_version", "version", "generated_at"],
   "additionalProperties": false,
@@ -33,11 +33,17 @@
       "maxProperties": 256,
       "propertyNames": {
         "type": "string",
-        "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+        "not": {
+          "pattern": "^(default|malibu/|pool($|[:/])|.*/pool($|/)).*$"
+        }
       },
       "additionalProperties": {
         "type": "string",
-        "pattern": "^[a-z0-9][a-z0-9._:/+-]{0,255}$"
+        "pattern": "^[a-z0-9][a-z0-9._:/+-]{0,255}$",
+        "not": {
+          "pattern": "^(default|malibu/|pool($|[:/])|.*/pool($|/)).*$"
+        }
       }
     },
     "demand_model_ids": {
@@ -54,7 +60,10 @@
       "maxProperties": 256,
       "propertyNames": {
         "type": "string",
-        "pattern": "^[a-z0-9][a-z0-9._/+-]{0,255}$"
+        "pattern": "^[a-z0-9][a-z0-9._/+-]{0,255}$",
+        "not": {
+          "pattern": "^(default|malibu/|pool($|[:/])|.*/pool($|/)).*$"
+        }
       },
       "additionalProperties": {
         "$ref": "#/$defs/rateCardEntry"
@@ -96,7 +105,10 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._/+-]{0,255}$"
+          "pattern": "^[a-z0-9][a-z0-9._/+-]{0,255}$",
+          "not": {
+            "pattern": "^(default|malibu/|pool($|[:/])|.*/pool($|/)).*$"
+          }
         },
         "upstream_id": {
           "type": "string",
@@ -118,7 +130,15 @@
           "type": "array",
           "maxItems": 16,
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$",
+            "not": {
+              "pattern": "^([Dd][Ee][Ff][Aa][Uu][Ll][Tt]|[Mm][Aa][Ll][Ii][Bb][Uu]/|[Pp][Oo][Oo][Ll]($|[:/])|.*/[Pp][Oo][Oo][Ll]($|/)).*$"
+            }
+          }
         },
         "owned_by": { "type": "string", "maxLength": 128 },
         "max_output_tokens": { "type": "integer", "minimum": 1, "maximum": 262144 },

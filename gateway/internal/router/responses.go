@@ -385,7 +385,7 @@ func (a *responsesAdapter) finish() {
 		}
 		if err != nil {
 			a.dst.Header().Del(malibuTEEHeader)
-			writeError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
+			writeError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Service returned an invalid response. Please try again.")
 			return
 		}
 		a.dst.Header().Set("Content-Type", "application/json")
@@ -1723,7 +1723,7 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-		a.emitStreamFailed(&responsesStreamError{Message: "Upstream stream returned malformed data", Type: "api_error", Code: "stream_malformed"})
+		a.emitStreamFailed(&responsesStreamError{Message: "Service returned an invalid response. Please try again.", Type: "api_error", Code: "stream_malformed"})
 		return
 	}
 	if chunk.ID != "" && a.responseID == "" {
@@ -1956,7 +1956,7 @@ func (a *responsesAdapter) emitTruncatedStreamFailed() bool {
 	}
 	a.streamOutcome = "invalid_provider_response"
 	a.emitStreamFailed(&responsesStreamError{
-		Message:   "Upstream provider stream ended without finish_reason",
+		Message:   "Service returned an invalid response. Please try again.",
 		Type:      "api_error",
 		Code:      "invalid_provider_response",
 		Retryable: true,

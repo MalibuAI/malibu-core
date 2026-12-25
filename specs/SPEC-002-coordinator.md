@@ -2385,7 +2385,7 @@ The coordinator relays SSE events without modification:
 
 If the provider disconnects mid-stream, the coordinator emits:
 ```
-data: {"error":{"message":"Provider disconnected during streaming","type":"server_error","code":"provider_disconnected"}}
+data: {"error":{"message":"Stream interrupted. Please try again.","type":"server_error","code":"provider_disconnected"}}
 
 data: [DONE]
 

@@ -396,7 +396,7 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery invalid"
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, "", "", http.StatusNotFound, "ehbp_keys_unavailable", "No EHBP-capable provider is currently available"
+		return nil, "", "", http.StatusNotFound, "ehbp_keys_unavailable", "No encrypted-inference service is currently available"
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery unavailable"

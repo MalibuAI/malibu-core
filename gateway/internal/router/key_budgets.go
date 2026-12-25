@@ -199,7 +199,9 @@ func keyModelAllowedWithPolicy(allowedModels []string, model string, pol *Runtim
 		return false
 	}
 	for _, allowed := range allowedModels {
-		if pol.NormalizeModelKey(allowed) == reqNorm {
+		// Compare stored allowlist entries strictly against compiled baseline IDs
+		// (never the mutable overlay) so a legacy alias can never widen on remap.
+		if config.NormalizeModelKey(allowed) == reqNorm {
 			return true
 		}
 	}

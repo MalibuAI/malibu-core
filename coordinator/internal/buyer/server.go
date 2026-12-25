@@ -5333,7 +5333,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 				if !committed {
 					return wsForwardProviderDisconnected, requestLogAttempt{Status: http.StatusBadGateway, Error: "Selected provider disconnected; buyer should retry", EstimatedCompTokens: s.estimatedCompletionTokensFromBytes(acct.deliveredBytes()), FaultFlag: billing.FaultBreakerQualifying}
 				}
-				writeSSEError(w, "Provider disconnected during streaming", "provider_disconnected")
+				writeSSEError(w, "Stream interrupted. Please try again.", "provider_disconnected")
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -6375,7 +6375,7 @@ func (s *Server) forwardStreaming(w http.ResponseWriter, r *http.Request, reques
 			s.log.Warn().Err(err).Str("request_id", requestID).Str("provider_id", provider.ProviderID).Msg("provider disconnected during streaming")
 			s.recordBreakerFault(provider, breakerFaultHTTPStreamDead, requestID)
 		}
-		writeSSEError(w, "Provider disconnected during streaming", "provider_disconnected")
+		writeSSEError(w, "Stream interrupted. Please try again.", "provider_disconnected")
 		if flusher != nil {
 			flusher.Flush()
 		}

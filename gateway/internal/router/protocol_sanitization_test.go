@@ -574,7 +574,7 @@ func TestAdversarialSanitizationAndParityEdgeCases(t *testing.T) {
 		t.Fatalf("forged SSE frame missing canonical code/retryable=false: %s", scrubbed)
 	}
 	timeoutSSE := string(sanitizeChatSSEErrorLine(`{"error":{"code":"provider_timeout","type":"api_error","message":"vendor internal timeout on host","macprovider":{"host":"10.0.0.5"}}}`, "provider_timeout"))
-	if strings.Contains(timeoutSSE, "vendor internal") || strings.Contains(timeoutSSE, "macprovider") || !strings.Contains(timeoutSSE, `"message":"Provider timed out"`) {
+	if strings.Contains(timeoutSSE, "vendor internal") || strings.Contains(timeoutSSE, "macprovider") || !strings.Contains(timeoutSSE, `"message":"Request timed out. Please try again."`) {
 		t.Fatalf("opaque provider_timeout SSE was not sanitized to canonical copy: %s", timeoutSSE)
 	}
 

@@ -6153,7 +6153,7 @@ func TestStreamingMidStreamProviderDisconnectEmitsFRB6Envelope(t *testing.T) {
 	if !strings.Contains(preDone, `"type":"server_error"`) {
 		t.Fatalf("FR-B6 envelope missing type=server_error before [DONE]; preDone=%s", preDone)
 	}
-	if !strings.Contains(preDone, `"message":"Provider disconnected during streaming"`) {
+	if !strings.Contains(preDone, `"message":"Stream interrupted. Please try again."`) {
 		t.Fatalf("FR-B6 envelope missing canonical message before [DONE]; preDone=%s", preDone)
 	}
 

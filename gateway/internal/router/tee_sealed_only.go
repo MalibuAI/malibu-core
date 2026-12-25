@@ -178,7 +178,7 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 	}
 	status, body, err := s.fetchUpstreamEvidence(r.Context(), m, digestStr)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_evidence_unavailable", "Upstream evidence unavailable")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_evidence_unavailable", "Verification evidence unavailable")
 		return
 	}
 	if status == http.StatusNotFound {
@@ -187,7 +187,7 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 	}
 	sum := sha256.Sum256(body)
 	if subtle.ConstantTimeCompare(sum[:], digest[:]) != 1 {
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_evidence_unavailable", "Upstream evidence unavailable")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_evidence_unavailable", "Verification evidence unavailable")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

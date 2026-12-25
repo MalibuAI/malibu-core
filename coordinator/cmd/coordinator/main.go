@@ -5854,6 +5854,21 @@ func reloadGatewayPolicyOnBuyerServerLocked(cfg config.GatewayPolicyConfig, expe
 		Msg("gateway_policy signed runtime policy reloaded without restart")
 }
 
+func reloadGatewayPolicyFromPtr(cfgPtr *atomic.Pointer[config.GatewayPolicyConfig], buyerServer *buyer.Server, logger zerolog.Logger) *config.GatewayPolicyConfig {
+	if cfgPtr == nil || buyerServer == nil {
+		return nil
+	}
+	gatewayPolicyReloadMu.Lock()
+	defer gatewayPolicyReloadMu.Unlock()
+	cur := cfgPtr.Load()
+	if cur == nil || strings.TrimSpace(cur.Path) == "" {
+		return cur
+	}
+	gen := activeGatewayPolicyGen.Load()
+	reloadGatewayPolicyOnBuyerServerLocked(*cur, gen, buyerServer, logger)
+	return cur
+}
+
 // startGatewayPolicyPoller polls gateway_policy.path + signature_path on
 // EffectivePollInterval (default 20s) so signed dynamic model/rate-card/route
 // bundles hot-reload without requiring SIGHUP or coordinator restart. Invalid
@@ -5875,12 +5890,10 @@ func startGatewayPolicyPoller(ctx context.Context, cfgPtr *atomic.Pointer[config
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				gen := activeGatewayPolicyGen.Load()
-				cur := cfgPtr.Load()
+				cur := reloadGatewayPolicyFromPtr(cfgPtr, buyerServer, logger)
 				if cur == nil || strings.TrimSpace(cur.Path) == "" {
 					continue
 				}
-				reloadGatewayPolicyOnBuyerServer(*cur, gen, buyerServer, logger)
 				if nextInterval := cur.EffectivePollInterval(); nextInterval != interval {
 					interval = nextInterval
 					ticker.Reset(interval)

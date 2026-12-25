@@ -509,7 +509,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	if validationInvalid {
 		// A non-empty validation claim is post-dispatch evidence. Malformed or
 		// contradictory evidence cannot safely authorize a refund or resubmission.
-		writeError(w, 500, "api_error", "relay_blind_committed_failed", "Provider validation evidence is invalid; do not resubmit")
+		writeError(w, 500, "api_error", "relay_blind_committed_failed", "Validation evidence is invalid; do not resubmit")
 		return
 	}
 	if validationAccepted {
@@ -538,7 +538,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 			b = nil
 		}
 		if validationAccepted {
-			writeError(w, 500, "api_error", "relay_blind_committed_failed", "Relay-blind execution failed after provider validation; do not resubmit")
+			writeError(w, 500, "api_error", "relay_blind_committed_failed", "Execution failed after validation; do not resubmit")
 			return
 		}
 		s.writeRelayBlindUpstreamError(w, resp, b, privacy, relayblind.PrivacyRejectPhaseDispatch)
@@ -546,7 +546,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	}
 	if !validationAccepted {
 		// The durable recovery hold was armed before dispatch.
-		writeError(w, 500, "api_error", "relay_blind_committed_failed", "Provider validation evidence is unavailable; do not resubmit")
+		writeError(w, 500, "api_error", "relay_blind_committed_failed", "Validation evidence is unavailable; do not resubmit")
 		return
 	}
 	if privacy {

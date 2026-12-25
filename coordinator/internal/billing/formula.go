@@ -205,17 +205,18 @@ func HasCompiledPublicModelID(pub string) bool {
 
 func isPoolScopedModelKey(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
-	return poolmanifest.IsPoolModelID(lower) || lower == "pool" || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
+	return poolmanifest.IsPoolModelID(lower) || lower == "pool" || strings.HasPrefix(lower, "pool:") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
 }
 
 // NormalizeModelKeyWithOverlay resolves model against compiled publicModelIDs
-// first, then overlayPubToCanon, and finally normalizeModelKeyWithoutPublicIDs.
+// first, then overlayPubToCanon (excluding pool-scoped keys), and finally
+// normalizeModelKeyWithoutPublicIDs.
 func NormalizeModelKeyWithOverlay(model string, overlayPubToCanon map[string]string) string {
 	key := publicModelIDKey(model)
 	if catalogKey, ok := publicModelIDs[key]; ok {
 		return catalogKey
 	}
-	if len(overlayPubToCanon) > 0 {
+	if len(overlayPubToCanon) > 0 && !isPoolScopedModelKey(key) {
 		if catalogKey, ok := overlayPubToCanon[key]; ok {
 			return catalogKey
 		}

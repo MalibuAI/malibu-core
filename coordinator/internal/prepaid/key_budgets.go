@@ -18,6 +18,7 @@ import (
 type KeyBudgetStore interface {
 	KeyBudgetsAt(ctx context.Context, accountID string, now time.Time) ([]billing.KeyBudget, error)
 	UpdateKeyBudget(ctx context.Context, accountID, keyID string, u billing.KeyBudgetUpdate, newSecret func() (string, error), now time.Time) (billing.KeyBudget, string, error)
+	NormalizeKeyAllowedModels(models []string) ([]string, error)
 }
 
 const keyBudgetBodyLimit = 8 << 10
@@ -157,17 +158,7 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_allowed_models", "allowed_models must be an array of up to 50 model IDs or null")
 				return
 			}
-			var (
-				norm []string
-				err  error
-			)
-			if normalizer, ok := s.store.(interface {
-				NormalizeKeyAllowedModels([]string) ([]string, error)
-			}); ok {
-				norm, err = normalizer.NormalizeKeyAllowedModels(models)
-			} else {
-				norm, err = billing.NormalizeAllowedModels(models)
-			}
+			norm, err := store.NormalizeKeyAllowedModels(models)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_allowed_models", "allowed_models must contain at most 50 non-empty model IDs")
 				return

@@ -186,8 +186,10 @@ type publicModelIDOverlay struct {
 }
 
 // SetPublicModelIDsOverlay atomically replaces the store's dynamic
-// public_model_ids overlay (sourced from signed gateway_policy). Passing an
-// empty or nil map clears the overlay back to compiled baseline IDs only.
+// public_model_ids overlay (sourced from signed gateway_policy). Keys are
+// normalized via publicModelIDKey and reserved/pool/default/malibu/ entries
+// are dropped so direct callers stay safe. Passing an empty or nil map clears
+// the overlay back to compiled baseline IDs only.
 func (s *Store) SetPublicModelIDsOverlay(pubToCanon map[string]string) {
 	if s == nil {
 		return
@@ -196,11 +198,35 @@ func (s *Store) SetPublicModelIDsOverlay(pubToCanon map[string]string) {
 		s.publicModelIDOverlay.Store(nil)
 		return
 	}
-	p2c := make(map[string]string, len(pubToCanon))
-	c2p := make(map[string]string, len(pubToCanon))
+	normPairs := make(map[string]string, len(pubToCanon))
 	for pub, canon := range pubToCanon {
+		normPub := publicModelIDKey(pub)
+		normCanon := strings.ToLower(strings.TrimSpace(canon))
+		if normPub == "" || normCanon == "" || normPub == "default" || normCanon == "default" {
+			continue
+		}
+		if strings.HasPrefix(normCanon, "malibu/") || isPoolScopedModelKey(normPub) || isPoolScopedModelKey(normCanon) {
+			continue
+		}
+		normPairs[normPub] = normCanon
+	}
+	if len(normPairs) == 0 {
+		s.publicModelIDOverlay.Store(nil)
+		return
+	}
+	p2c := make(map[string]string, len(normPairs))
+	c2p := make(map[string]string, len(normPairs))
+	pubs := make([]string, 0, len(normPairs))
+	for pub := range normPairs {
+		pubs = append(pubs, pub)
+	}
+	sort.Strings(pubs)
+	for _, pub := range pubs {
+		canon := normPairs[pub]
 		p2c[pub] = canon
-		c2p[canon] = pub
+		if _, exists := c2p[canon]; !exists {
+			c2p[canon] = pub
+		}
 	}
 	s.publicModelIDOverlay.Store(&publicModelIDOverlay{
 		pubToCanon: p2c,
@@ -229,25 +255,25 @@ func (s *Store) HasDB() bool {
 // NormalizeKeyAllowedModels validates and canonicalizes allowed_models using
 // the store's active public_model_ids overlay in addition to compiled baseline IDs.
 func (s *Store) NormalizeKeyAllowedModels(models []string) ([]string, error) {
-	var p2c, c2p map[string]string
+	var p2c map[string]string
 	if s != nil {
-		p2c, c2p = s.PublicModelIDsOverlay()
+		p2c, _ = s.PublicModelIDsOverlay()
 	}
-	return NormalizeAllowedKeyModelsWithOverlay(models, p2c, c2p)
+	return NormalizeAllowedKeyModelsWithOverlay(models, p2c)
 }
 
 // CanonicalAllowedModelID normalizes a model ID through NormalizeModelKey and
 // PublicModelIDFor, returning the clean public ID when registered or the
 // normalized catalog key otherwise.
 func CanonicalAllowedModelID(raw string) string {
-	return CanonicalKeyModelWithOverlay(raw, nil, nil)
+	return CanonicalKeyModelWithOverlay(raw, nil)
 }
 
 // CanonicalKeyModelWithOverlay normalizes a model ID using compiled baseline
 // IDs and an optional signed public_model_ids overlay. Permanent compiled public
 // IDs are preserved; overlay-only models return their immutable canonical key
 // so subsequent policy edits cannot brick persisted allowlists.
-func CanonicalKeyModelWithOverlay(raw string, pubToCanon, _ map[string]string) string {
+func CanonicalKeyModelWithOverlay(raw string, pubToCanon map[string]string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > MaxKeyAllowedModelLen {
 		return ""
@@ -265,7 +291,7 @@ func CanonicalKeyModelWithOverlay(raw string, pubToCanon, _ map[string]string) s
 // NormalizeAllowedModels validates, canonicalizes, deduplicates, and sorts an
 // allowed_models list. Empty or nil returns an empty non-nil slice.
 func NormalizeAllowedModels(models []string) ([]string, error) {
-	return NormalizeAllowedKeyModelsWithOverlay(models, nil, nil)
+	return NormalizeAllowedKeyModelsWithOverlay(models, nil)
 }
 
 // NormalizeAllowedKeyModelsWithOverlay validates, canonicalizes, deduplicates,
@@ -273,7 +299,7 @@ func NormalizeAllowedModels(models []string) ([]string, error) {
 // signed public_model_ids overlay. Permanent compiled public IDs are stored as
 // public IDs; overlay-only models persist their immutable canonical key so
 // removing or remapping a dynamic public ID never breaks existing keys.
-func NormalizeAllowedKeyModelsWithOverlay(models []string, pubToCanon, _ map[string]string) ([]string, error) {
+func NormalizeAllowedKeyModelsWithOverlay(models []string, pubToCanon map[string]string) ([]string, error) {
 	if len(models) > MaxKeyAllowedModels {
 		return nil, ErrKeyAllowedModelsInvalid
 	}
@@ -313,7 +339,9 @@ func KeyModelAllowed(allowedModels []string, model string) bool {
 
 // AllowedKeyModelWithOverlay reports whether model is permitted under
 // allowedModels using compiled baseline IDs and an optional signed
-// public_model_ids overlay.
+// public_model_ids overlay. Stored allowlist entries are normalized strictly
+// against compiled baseline IDs (never the mutable overlay) so a legacy or
+// manually stored alias can never silently widen after an overlay remap.
 func AllowedKeyModelWithOverlay(allowedModels []string, model string, pubToCanon map[string]string) bool {
 	if len(allowedModels) == 0 {
 		return true
@@ -323,7 +351,7 @@ func AllowedKeyModelWithOverlay(allowedModels []string, model string, pubToCanon
 		return false
 	}
 	for _, allowed := range allowedModels {
-		if NormalizeModelKeyWithOverlay(allowed, pubToCanon) == reqNorm {
+		if NormalizeModelKey(allowed) == reqNorm {
 			return true
 		}
 	}

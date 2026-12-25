@@ -1283,7 +1283,7 @@ func (s *Server) admitRoutedBilling(ctx context.Context, req routedBillingAdmitR
 	if strings.TrimSpace(out.HoldID) == "" {
 		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Routed billing returned incomplete admission response", RawStatus: http.StatusOK,
+			Message: "Service temporarily unavailable. Please try again shortly.", RawStatus: http.StatusOK,
 		}
 	}
 	return out, nil
@@ -1326,7 +1326,7 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 			Status:     http.StatusServiceUnavailable,
 			Type:       "server_error",
 			Code:       "routed_billing_unavailable",
-			Message:    "Failed to allocate clamped routed billing hold id",
+			Message:    "Service temporarily unavailable. Please try again shortly.",
 			ClampRetry: true,
 		}
 	}
@@ -1347,7 +1347,7 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 				Status:     http.StatusServiceUnavailable,
 				Type:       "server_error",
 				Code:       "routed_billing_unavailable",
-				Message:    "Routed billing returned invalid clamped token bound",
+				Message:    "Service temporarily unavailable. Please try again shortly.",
 				ClampRetry: true,
 			}
 		}
@@ -1574,7 +1574,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.transportFailed || call.status >= 500 {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Routed billing unavailable", RawStatus: call.status,
+			Message: "Service temporarily unavailable. Please try again shortly.", RawStatus: call.status,
 			NeverConnected: call.transportFailed && call.neverConnected,
 		}
 	}
@@ -1583,7 +1583,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			if err := json.Unmarshal(call.body, out); err != nil {
 				return &routedBillingHTTPError{
 					Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-					Message: "Routed billing response invalid", RawStatus: call.status,
+					Message: "Service temporarily unavailable. Please try again shortly.", RawStatus: call.status,
 				}
 			}
 		}
@@ -1592,7 +1592,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.status == http.StatusNotFound && path == routedBillingAdmitPath {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Routed billing endpoint unavailable", RawStatus: call.status,
+			Message: "Service temporarily unavailable. Please try again shortly.", RawStatus: call.status,
 		}
 	}
 	var env struct {
@@ -1615,9 +1615,9 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		wait := time.Duration(ms) * time.Millisecond
 		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait}
 	case "routed_model_unpriced":
-		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
+		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
-		st, typ, code, msg := buyerBalanceRefusal(env.Error.Code, "routed request")
+		st, typ, code, msg := buyerBalanceRefusal(env.Error.Code, "this request")
 		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg, RawStatus: call.status, RawCode: env.Error.Code}
 	case "model_not_allowed_for_key":
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage, RawStatus: call.status, RawCode: env.Error.Code}
@@ -1628,12 +1628,12 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	case "routed_hold_conflict":
 		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_not_found":
-		return &routedBillingHTTPError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "routed_hold_not_found", Message: "Routed hold not found", RawStatus: call.status, RawCode: env.Error.Code}
+		return &routedBillingHTTPError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "routed_hold_not_found", Message: "Billing hold not found", RawStatus: call.status, RawCode: env.Error.Code}
 	default:
 		if path == routedBillingAdmitPath {
 			return &routedBillingHTTPError{
 				Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-				Message:   "Routed billing rejected admission",
+				Message:   "Service temporarily unavailable. Please try again shortly.",
 				RawStatus: call.status, RawCode: env.Error.Code,
 			}
 		}
@@ -3283,19 +3283,19 @@ func (s *Server) routedLaneRefusalFor(r *http.Request, accountID, requestedPriva
 
 func (s *Server) routedLaneRefusalForWithPolicy(r *http.Request, accountID, requestedPrivacy string, privacyRequired bool, p *RuntimePolicy) *routedLaneRefusal {
 	if requestedPrivacy != privacyModePool || privacyRequired {
-		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "Routed models do not support privacy-class mode"}
+		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "This model does not support privacy-class mode"}
 	}
 	if strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" ||
 		isHostedSwarmSeat(r.Context()) {
-		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", "routed_model_endpoint_unsupported", "Routed models do not support hosted swarm endpoints"}
+		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", "routed_model_endpoint_unsupported", "This model does not support hosted swarm endpoints"}
 	}
 	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
 		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
 		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
-		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Trusted pool and engine selectors are unsupported on routed models"}
+		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Trusted pool and engine selectors are unsupported on this model"}
 	}
 	if s.isWholesaleAccountWithPolicy(accountID, p) {
-		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A"}
+		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on this model"}
 	}
 	return nil
 }
@@ -3390,12 +3390,12 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 	// Fail-closed account and surface gates for router-only requests.
 	if authn.Demo {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_demo_forbidden")
-		writeError(w, http.StatusForbidden, "permission_error", "routed_model_demo_forbidden", "Demo callers cannot access routed models")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_demo_forbidden", "Demo callers cannot access this model")
 		return true
 	}
 	if authn.WalletSession != nil {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_wallet_session_forbidden")
-		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions cannot access routed models")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions cannot access this model")
 		return true
 	}
 	if ref := s.routedLaneRefusalForWithPolicy(r, subject.AccountID, requestedPrivacy, false, p); ref != nil {
@@ -3648,7 +3648,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 		}
 		demand.markGatewayFailure(http.StatusTooManyRequests, "routed_backend_busy")
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Routed backend capacity temporarily saturated")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Service is temporarily busy. Please try again shortly.")
 		return true
 	}
 	if allBroken || len(targets) == 0 {
@@ -3656,7 +3656,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return false
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return true
 	}
 
@@ -3707,7 +3707,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, retry)
 			return true
 		}
-		msg := "Routed backend concurrency limit reached"
+		msg := "Service is temporarily busy. Please try again shortly."
 		if slotCode == "account_concurrency_exceeded" {
 			if accountConc > 0 {
 				setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
@@ -3739,7 +3739,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 			}
 			demand.markGatewayFailure(http.StatusTooManyRequests, "routed_backend_busy")
-			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Routed backend capacity temporarily saturated")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Service is temporarily busy. Please try again shortly.")
 			return true
 		}
 		if allBroken || len(targets) == 0 {
@@ -3747,7 +3747,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				return false
 			}
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 			return true
 		}
 	}
@@ -4063,7 +4063,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
-		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing returned an unexpected admission")
+		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return true
 	}
 	clamped := false
@@ -4235,7 +4235,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if rebuildErr != nil {
 			closeHold(0, 0, 0, false, "clamped_rebuild_failed")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
-			writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not rebuild routed request payload")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not prepare the request payload")
 			return true
 		}
 		upstreamBody = rebuiltBody
@@ -4362,7 +4362,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				s.routerBackend.setRoutedSlotRetryAfter(w, gmCode)
 			}
 			demand.markGatewayFailure(http.StatusTooManyRequests, gmCode)
-			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Routed backend capacity temporarily busy")
+			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Service is temporarily busy. Please try again shortly.")
 			return true
 		}
 		defer releaseGlobalModel()
@@ -4402,7 +4402,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 					return true
 				}
-				msg := "Routed backend concurrency limit reached"
+				msg := "Service is temporarily busy. Please try again shortly."
 				if code == "account_concurrency_exceeded" {
 					if earlySSE == nil || !earlySSE.isCommitted() {
 						setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
@@ -4511,7 +4511,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		lastHTTPStatus            = http.StatusServiceUnavailable
 		lastErrType               = "service_unavailable"
 		lastErrCode               = "routed_backend_unavailable"
-		lastErrMsg                = "Routed backend temporarily unavailable"
+		lastErrMsg                = "Service temporarily unavailable. Please try again shortly."
 		multiUpstream             = len(targets) > 1
 		hadAnyAttempt             bool
 		nonFailoverClientRejected bool
@@ -4591,21 +4591,21 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			recordTargetOutcome(target, false, http.StatusTooManyRequests, 0, elapsed, true)
 			lastCloseReason = "upstream_sse_error"
 			lastHTTPStatus = http.StatusBadGateway
-			lastErrMsg = "Routed backend temporarily unavailable"
+			lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 		} else {
 			recordTargetOutcome(target, false, http.StatusBadGateway, 0, elapsed, true)
 			if probe.isSSEError {
 				lastCloseReason = "upstream_sse_error"
 				lastHTTPStatus = http.StatusBadGateway
-				lastErrMsg = "Routed backend temporarily unavailable"
+				lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 			} else if probe.isTTFTTimeout {
 				lastCloseReason = "upstream_header_timeout"
 				lastHTTPStatus = http.StatusGatewayTimeout
-				lastErrMsg = "Routed backend request timed out"
+				lastErrMsg = "Request timed out. Please try again."
 			} else {
 				lastCloseReason = "upstream_error"
 				lastHTTPStatus = http.StatusBadGateway
-				lastErrMsg = "Routed backend temporarily unavailable"
+				lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 			}
 		}
 		lastErrType = "api_error"
@@ -4763,7 +4763,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 						lastHTTPStatus = http.StatusGatewayTimeout
 						lastErrType = "api_error"
 						lastErrCode = "routed_backend_unavailable"
-						lastErrMsg = "Routed backend request timed out"
+						lastErrMsg = "Request timed out. Please try again."
 						startIdx = len(targets)
 						break
 					}
@@ -4773,7 +4773,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 						lastHTTPStatus = http.StatusBadGateway
 						lastErrType = "api_error"
 						lastErrCode = "routed_backend_unavailable"
-						lastErrMsg = "Routed backend temporarily unavailable"
+						lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 						if failed.httpStatus == http.StatusRequestTimeout {
 							retryUploadOnce(1, failed.target)
 						}
@@ -4785,14 +4785,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 						lastHTTPStatus = http.StatusGatewayTimeout
 						lastErrType = "api_error"
 						lastErrCode = "routed_backend_unavailable"
-						lastErrMsg = "Routed backend request timed out"
+						lastErrMsg = "Request timed out. Please try again."
 					} else if failed.reqErr != nil {
 						recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, upCtx.Err() == nil)
 						lastCloseReason = "upstream_transport_error"
 						lastHTTPStatus = http.StatusBadGateway
 						lastErrType = "api_error"
 						lastErrCode = "routed_backend_unavailable"
-						lastErrMsg = "Routed backend request failed"
+						lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 					}
 				}
 			}
@@ -4814,7 +4814,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastHTTPStatus = http.StatusGatewayTimeout
 			lastErrType = "api_error"
 			lastErrCode = "routed_backend_unavailable"
-			lastErrMsg = "Routed backend request timed out"
+			lastErrMsg = "Request timed out. Please try again."
 			break
 		}
 		if !freeAccess && s.routerBackend.breakerOpen(target.baseURL, s.now().UTC()) {
@@ -4840,7 +4840,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				lastHTTPStatus = http.StatusServiceUnavailable
 				lastErrType = "service_unavailable"
 				lastErrCode = "routed_backend_unavailable"
-				lastErrMsg = "Routed backend unavailable"
+				lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 				continue
 			}
 			attemptBody = rebuilt
@@ -4858,7 +4858,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastHTTPStatus = http.StatusServiceUnavailable
 			lastErrType = "service_unavailable"
 			lastErrCode = "routed_backend_unavailable"
-			lastErrMsg = "Routed backend unavailable"
+			lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 			continue
 		}
 
@@ -4896,7 +4896,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				lastHTTPStatus = http.StatusGatewayTimeout
 				lastErrType = "api_error"
 				lastErrCode = "routed_backend_unavailable"
-				lastErrMsg = "Routed backend request timed out"
+				lastErrMsg = "Request timed out. Please try again."
 				if upCtx.Err() != nil {
 					break
 				}
@@ -4907,7 +4907,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				lastHTTPStatus = http.StatusGatewayTimeout
 				lastErrType = "api_error"
 				lastErrCode = "routed_backend_unavailable"
-				lastErrMsg = "Routed backend request timed out"
+				lastErrMsg = "Request timed out. Please try again."
 				break
 			}
 			if cutOff {
@@ -4920,7 +4920,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastHTTPStatus = http.StatusBadGateway
 			lastErrType = "api_error"
 			lastErrCode = "routed_backend_unavailable"
-			lastErrMsg = "Routed backend request failed"
+			lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 			continue
 		}
 
@@ -4978,7 +4978,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				lastHTTPStatus = http.StatusGatewayTimeout
 				lastErrType = "api_error"
 				lastErrCode = "routed_backend_unavailable"
-				lastErrMsg = "Routed backend request timed out"
+				lastErrMsg = "Request timed out. Please try again."
 				break
 			}
 			recordProbeFailure(target, probe, time.Since(attemptStart))
@@ -5038,7 +5038,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastHTTPStatus = http.StatusBadGateway
 			lastErrType = "api_error"
 			lastErrCode = "routed_backend_unavailable"
-			lastErrMsg = "Routed backend temporarily unavailable"
+			lastErrMsg = "Service temporarily unavailable. Please try again shortly."
 			if attemptResp.StatusCode == http.StatusRequestTimeout {
 				retryUploadOnce(i, target)
 			}
@@ -5065,7 +5065,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastHTTPStatus = http.StatusTooManyRequests
 			lastErrType = "rate_limit_error"
 			lastErrCode = "routed_backend_busy"
-			lastErrMsg = "Routed backend capacity temporarily saturated"
+			lastErrMsg = "Service is temporarily busy. Please try again shortly."
 			if earlySSE == nil || !earlySSE.isCommitted() {
 				if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, s.now().UTC()); retryAfterSec > 0 {
 					w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
@@ -5136,7 +5136,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			stripFlopHeaders(w.Header())
-			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
+			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service returned an invalid response. Please try again.")
 			return true
 		}
 		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONWithCustomTools(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID), emulatedCustomTools)
@@ -5154,7 +5154,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			stripFlopHeaders(w.Header())
-			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
+			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service returned an invalid response. Please try again.")
 			return true
 		}
 		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && !adapter.stream {
@@ -5163,7 +5163,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				closeHold(0, 0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
-				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
+				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service returned an invalid response. Please try again.")
 				return true
 			}
 		}
@@ -5173,7 +5173,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				closeHold(0, 0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
-				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
+				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service returned an invalid response. Please try again.")
 				return true
 			}
 		}
@@ -5477,7 +5477,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeHold(0, 0, 0, true, "stream_incomplete")
 		}
 		demand.markRoutedStreamError(pTok, billedComp, "routed_backend_unavailable")
-		writeSSEError(w, "Routed stream failed", "api_error", "routed_backend_unavailable")
+		writeSSEError(w, "Stream interrupted. Please try again.", "api_error", "routed_backend_unavailable")
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -5507,7 +5507,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeHold(0, 0, 0, true, "stream_truncated")
 		}
 		demand.markRoutedStreamError(pTok, billedComp, "routed_backend_unavailable")
-		writeSSEError(w, "Routed stream ended before terminal marker", "api_error", "routed_backend_unavailable")
+		writeSSEError(w, "Stream interrupted. Please try again.", "api_error", "routed_backend_unavailable")
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -5645,28 +5645,28 @@ func scrubRoutedUpstreamErrorWithBody(statusCode int, body []byte) (int, string,
 		}
 	}
 	if statusCode == http.StatusNotFound {
-		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend endpoint unavailable"
+		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly."
 	}
 	if statusCode == http.StatusRequestTimeout {
 		// The gateway's upload to the backend timed out, not the buyer's: the
 		// buyer's own slow upload is refused in request_body.go.
-		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend temporarily unavailable"
+		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly."
 	}
 	if statusCode >= 400 && statusCode < 500 {
 		switch statusCode {
 		case http.StatusBadRequest:
-			return statusCode, "invalid_request_error", "routed_backend_error", "Request rejected by routed backend"
+			return statusCode, "invalid_request_error", "routed_backend_error", "Invalid request. Please check your parameters and try again."
 		case http.StatusRequestEntityTooLarge:
-			return statusCode, "invalid_request_error", "routed_backend_error", "Request too large for routed backend"
+			return statusCode, "invalid_request_error", "routed_backend_error", "Request payload exceeds limit"
 		case http.StatusUnsupportedMediaType:
-			return statusCode, "invalid_request_error", "routed_backend_error", "Unsupported media type rejected by routed backend"
+			return statusCode, "invalid_request_error", "routed_backend_error", "Unsupported media type"
 		case http.StatusUnprocessableEntity:
-			return statusCode, "invalid_request_error", "routed_backend_error", "Unprocessable request parameters rejected by routed backend"
+			return statusCode, "invalid_request_error", "routed_backend_error", "Invalid request. Please check your parameters and try again."
 		default:
-			return statusCode, "invalid_request_error", "routed_backend_error", fmt.Sprintf("Request rejected by routed backend (HTTP %d)", statusCode)
+			return statusCode, "invalid_request_error", "routed_backend_error", "Invalid request. Please check your parameters and try again."
 		}
 	}
-	return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend temporarily unavailable"
+	return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly."
 }
 
 func hasNonNullJSON(src map[string]json.RawMessage, key string) bool {

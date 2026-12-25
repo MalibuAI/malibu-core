@@ -137,6 +137,7 @@ func TestUnlimitedCardRoutes(t *testing.T) {
 		billing.ErrUnlimitedSalesClosed:                {503, "plan_sales_closed"},
 		billing.ErrStripeAccountFrozen:                 {403, "stripe_account_frozen"},
 		billing.ErrStripeCardsDisabled:                 {403, "card_payments_disabled"},
+		&billing.CardPaymentsPausedError{}:             {403, "card_payments_paused"},
 		prepaid.ErrUnlimitedCardUnavailable:            {503, "plan_checkout_unavailable"},
 		fmt.Errorf("%w: x", prepaid.ErrStripeUpstream): {502, "stripe_upstream_error"},
 	} {

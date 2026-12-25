@@ -66,6 +66,8 @@ type StripeStore interface {
 	GetStripeCustomer(ctx context.Context, accountID string) (billing.StripeCustomer, bool, error)
 	CardPaymentsAllowed(ctx context.Context, accountID string) error
 	AccountCardsBlocked(ctx context.Context, accountID string) (bool, error)
+	RecordCardPaymentFailure(ctx context.Context, f billing.CardPaymentFailure) (accountID string, err error)
+	CardPaymentsNotPaused(ctx context.Context, accountID string, now time.Time) error
 	FreezeOnFraudWarning(ctx context.Context, warningID, paymentIntentID, fraudType string, now time.Time) (accountID string, frozen bool, err error)
 	BindStripeCustomer(ctx context.Context, accountID, stripeCustomerID string, now time.Time) (billing.StripeCustomer, error)
 	CreditStripeDeposit(ctx context.Context, in billing.StripeDepositInput, now time.Time) (billing.StripeDepositResult, error)
@@ -390,7 +392,10 @@ func (s *Service) startCheckout(ctx context.Context, ss StripeStore, req stripeC
 // writeCheckoutRefusal answers a checkout that may not start.
 func (s *Service) writeCheckoutRefusal(w http.ResponseWriter, accountID string, err error) {
 	var limitErr *billing.CardTopUpLimitError
+	var pausedErr *billing.CardPaymentsPausedError
 	switch {
+	case errors.As(err, &pausedErr):
+		writeError(w, http.StatusForbidden, "permission_error", billing.CardPaymentsPausedCode, pausedErr.Message())
 	case errors.As(err, &limitErr):
 		writeError(w, http.StatusForbidden, "invalid_request_error", billing.CardTopUpLimitCode, cardTopUpLimitMessage(limitErr, s.stripeMinTopUpCredits))
 	case errors.Is(err, billing.ErrCardTopUpKeyReused):
@@ -486,6 +491,10 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
 		return
 	}
+	if err := ss.CardPaymentsNotPaused(r.Context(), accountID, s.now().UTC()); err != nil {
+		s.writeCheckoutRefusal(w, accountID, err)
+		return
+	}
 	// Outside the request's own lifetime: a buyer who leaves must not turn a
 	// session Stripe creates into one nobody recorded.
 	stripeCtx := context.WithoutCancel(r.Context())
@@ -565,6 +574,10 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 	default:
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("stripe checkout session creation failed")
 		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not create Stripe checkout session")
+		return
+	}
+	if err := s.recheckNewCheckout(stripeCtx, ss, accountID, sess.ID); err != nil {
+		s.writeCheckoutRefusal(w, accountID, err)
 		return
 	}
 	out := map[string]any{
@@ -974,6 +987,17 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			// Only a Console notice is lost; not worth failing the endpoint
 			// that also carries payments.
 			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Msg("refused trial card not recorded")
+		}
+		// A card refused only because it had a trial before is a working card:
+		// the buyer may still pay for a plan or a top-up with it. One that could
+		// not be stored is left out as well.
+		if !recorded && err == nil {
+			recorded, err = s.noteCardPaymentFailed(r.Context(), ss, event.ID, event.Data.Object, eventCreatedMs)
+			if err != nil {
+				s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Msg("failed card payment not handled; stripe retries")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not record failed payment")
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": !recorded})
 

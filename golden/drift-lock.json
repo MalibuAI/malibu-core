@@ -52,7 +52,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "a79d0ba31da804409b29d3d6e47e46ad90a3c373eb1141651cd972c3cc19aa01",
+      "spec_sha256": "26c377bb855fb352c22abba8ab39a8b95d8f8aac9874130465e22e07a2c3e3c3",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "dc08a155b4578d40736a06961ddd77c7ad2f4bfe95908efd23f436bc5db39f9d",
       "modeled_files": [
@@ -125,7 +125,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "d77845ed10e06a68cd6179cf35606f4f41a3945ab26238cf178ca7b51e45f90a",
+      "spec_sha256": "cfca31b42cd36e01ef0e46990aba227311af1f844d13779b816f59333e4bf4ab",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -146,6 +146,8 @@
         "coordinator/internal/plansapi/card_review.go",
         "coordinator/internal/billing/account_freeze.go",
         "coordinator/internal/billing/account_card_block.go",
+        "coordinator/internal/billing/card_payment_pause.go",
+        "coordinator/internal/prepaid/stripe_card_pause.go",
         "coordinator/internal/plansapi/account_freeze.go",
         "coordinator/internal/plansapi/account_card_block.go",
         "coordinator/internal/billing/promo_stripe_payg.go",
@@ -304,13 +306,14 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "a724484869d987cf496b970c6dce675d4eb15b6fb9159583ac81fd222b6d00ef",
+      "spec_sha256": "39c6274999c9a0706bb30eef352a578ac6cb78f7bd6ad2df69f30d192b09544b",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "1257f3ec863b1f4a6c5602cde463b9c7aa344311cf81ec86b62e2b7d03591760",
       "modeled_files": [
         "coordinator/internal/billing/plans.go",
         "coordinator/internal/billing/prepaid.go",
         "coordinator/internal/billing/prepaid_stripe.go",
+        "coordinator/internal/billing/card_payment_pause.go",
         "coordinator/internal/billing/free_access.go",
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/billing/routed_late_admit_classes.go",
@@ -325,6 +328,7 @@
         "coordinator/internal/plansapi/admin.go",
         "coordinator/internal/plansapi/handler.go",
         "coordinator/internal/plansapi/unlimited_card.go",
+        "coordinator/internal/prepaid/stripe_card_pause.go",
         "coordinator/internal/prepaid/stripe_trial_cards.go",
         "coordinator/internal/prepaid/stripe_unlimited.go",
         "coordinator/internal/prepaid/stripe_unlimited_client.go",

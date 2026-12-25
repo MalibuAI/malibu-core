@@ -349,6 +349,7 @@ class DeployPearlCoordinatorScriptTest(unittest.TestCase):
         for rel in (
             "scripts/ops/deploy-pearl-coordinator.sh",
             "scripts/ops/coordinator_schema_check.py",
+            "scripts/ops/sync_routed_rate_card.py",
             "scripts/station-schema-compat.py",
             "scripts/station-database-schema-fingerprint.py",
             "scripts/verify-station-runtime-release.sh",
@@ -1484,6 +1485,216 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
             conn.close()
             self.assertEqual(val, "before")
+
+
+class RoutedRateCardSyncTest(unittest.TestCase):
+    BASE_YAML = (
+        "billing:\n"
+        "  ceiling_restatement_enabled: false\n"
+        "  # existing comment\n"
+        "  routed_rate_card:\n"
+        "    alpha/model-a:\n"
+        "      prompt_credits_per_mtok: 100\n"
+        "      prompt_cache_hit_credits_per_mtok: 20\n"
+        "      completion_credits_per_mtok: 300\n"
+        "settlement:\n"
+        "  enabled: true\n"
+    )
+    RELEASE_WITH_ADD = (
+        "billing:\n"
+        "  routed_rate_card:\n"
+        "    alpha/model-a:\n"
+        "      prompt_credits_per_mtok: 100\n"
+        "      prompt_cache_hit_credits_per_mtok: 20\n"
+        "      completion_credits_per_mtok: 300\n"
+        "    beta/model-b:\n"
+        "      prompt_credits_per_mtok: 500\n"
+        "      prompt_cache_hit_credits_per_mtok: 50\n"
+        "      completion_credits_per_mtok: 1500\n"
+        "admission:\n"
+        "  provisional_pool_max: 100\n"
+    )
+
+    def _helper(self):
+        ops_dir = str(REPO_ROOT / "scripts" / "ops")
+        if ops_dir not in sys.path:
+            sys.path.insert(0, ops_dir)
+        import sync_routed_rate_card as mod
+        return mod
+
+    def test_additive_sync_noop_and_divergent_preserved(self) -> None:
+        mod = self._helper()
+        merged, summary = mod.apply_additive_sync(self.RELEASE_WITH_ADD, self.BASE_YAML)
+        self.assertEqual(summary["additive_models"], ["beta/model-b"])
+        self.assertEqual(summary["divergent_models"], [])
+        self.assertIn("  # existing comment\n", merged)
+        self.assertIn("settlement:\n  enabled: true\n", merged)
+        self.assertIn("    beta/model-b:\n      prompt_credits_per_mtok: 500\n", merged)
+
+        # Already synced -> byte-identical no-op.
+        noop_text, noop_sum = mod.apply_additive_sync(self.RELEASE_WITH_ADD, merged)
+        self.assertEqual(noop_sum["additive_count"], 0)
+        self.assertEqual(noop_text, merged)
+
+        # Divergent existing row stays untouched while new additive rows are appended.
+        div_rel = self.RELEASE_WITH_ADD.replace("prompt_credits_per_mtok: 100", "prompt_credits_per_mtok: 999")
+        div_merged, div_sum = mod.apply_additive_sync(div_rel, self.BASE_YAML)
+        self.assertEqual(div_sum["additive_models"], ["beta/model-b"])
+        self.assertEqual(div_sum["divergent_models"], ["alpha/model-a"])
+        self.assertIn("prompt_credits_per_mtok: 100", div_merged)
+        self.assertNotIn("prompt_credits_per_mtok: 999", div_merged)
+
+    def test_rejects_malformed_and_invalid_rate_cards(self) -> None:
+        mod = self._helper()
+        bad_docs = [
+            "settlement:\n  enabled: true\n",  # missing billing
+            "billing:\n  foo: 1\n",  # missing routed_rate_card
+            self.BASE_YAML.replace("alpha/model-a:", "malibu/model-a:"),  # forbidden prefix
+            self.BASE_YAML.replace("alpha/model-a:", "default:"),  # forbidden default key
+            self.BASE_YAML.replace("prompt_cache_hit_credits_per_mtok: 20", "prompt_cache_hit_credits_per_mtok: 200"),  # cache > prompt
+            self.BASE_YAML.replace("alpha/model-a:", "Alpha/Model-A:"),  # uppercase
+            self.BASE_YAML.replace("alpha/model-a:", "alpha/model:a:"),  # colon rejected (catalog-release.py parity)
+            self.BASE_YAML.replace("      prompt_cache_hit_credits_per_mtok: 20\n", ""),  # omitted cache rate rejected
+            self.BASE_YAML.replace("prompt_credits_per_mtok: 100", "prompt_credits_per_mtok: 0100"),  # leading zero octal
+            self.BASE_YAML.replace("prompt_credits_per_mtok: 100", "prompt_credits_per_mtok: 100#000"),  # unspaced '#'
+            self.BASE_YAML + "# ok\u2028    evil/x:\n",  # Unicode line separator
+            self.BASE_YAML.replace(
+                "settlement:\n",
+                "    alpha/model-a:\n      prompt_credits_per_mtok: 1\n      prompt_cache_hit_credits_per_mtok: 0\n      completion_credits_per_mtok: 2\nsettlement:\n",
+            ),  # duplicate model
+            self.BASE_YAML + "billing:\n  routed_rate_card: {}\n",  # duplicate billing after settlement
+            self.BASE_YAML.replace(
+                "settlement:\n",
+                "  other_key: true\n  routed_rate_card: {}\nsettlement:\n",
+            ),  # duplicate routed_rate_card after sibling key
+            self.BASE_YAML.replace("      prompt_credits_per_mtok: 100", "\tprompt_credits_per_mtok: 100"),  # tab
+            self.BASE_YAML.replace("prompt_credits_per_mtok: 100", "prompt_credits_per_mtok: &a 100"),  # anchor
+        ]
+        for idx, doc in enumerate(bad_docs):
+            with self.subTest(case=idx), self.assertRaises(ValueError):
+                mod.parse_routed_rate_card(doc)
+
+        # Valid parity cases: '+' in model id, flow-empty live card, and missing section in older release YAML.
+        plus_rel = self.RELEASE_WITH_ADD.replace("beta/model-b:", "beta/model+b:")
+        plus_merged, plus_sum = mod.apply_additive_sync(plus_rel, self.BASE_YAML)
+        self.assertEqual(plus_sum["additive_models"], ["beta/model+b"])
+        self.assertIn("    beta/model+b:\n", plus_merged)
+
+        flow_live = "billing:\n  routed_rate_card: {}\nsettlement:\n  enabled: true\n"
+        flow_merged, flow_sum = mod.apply_additive_sync(self.RELEASE_WITH_ADD, flow_live)
+        self.assertEqual(flow_sum["additive_models"], ["alpha/model-a", "beta/model-b"])
+        self.assertIn("billing:\n  routed_rate_card:\n    alpha/model-a:\n", flow_merged)
+        self.assertNotIn("routed_rate_card: {}", flow_merged)
+
+        old_rel = "settlement:\n  enabled: true\n"
+        old_merged, old_sum = mod.apply_additive_sync(old_rel, self.BASE_YAML)
+        self.assertEqual(old_sum["additive_count"], 0)
+        self.assertEqual(old_merged, self.BASE_YAML)
+
+    def test_remote_rollout_syncs_validates_preserves_mode_and_rolls_back(self) -> None:
+        harness = RemoteRolloutExecutionTest()
+        helper_src = REPO_ROOT / "scripts" / "ops" / "sync_routed_rate_card.py"
+
+        # 1. Additive sync succeeds, preserves 0640 mode, passes staged YAML to --validate-boot, creates backup.
+        with tempfile.TemporaryDirectory() as tmp:
+            h = harness._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            opt_mp, stage = h["opt_mp"], h["stage"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(stage, pathlib.Path)
+            live_yaml = opt_mp / "coordinator.yaml"
+            live_yaml.write_text(self.BASE_YAML, encoding="utf-8")
+            live_yaml.chmod(0o640)
+            (stage / "release-coordinator.yaml").write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            shutil.copy2(helper_src, stage / "sync_routed_rate_card.py")
+
+            proc = harness._run_remote(h, db_action="skip")
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Staged additive billing.routed_rate_card row(s): beta/model-b", proc.stderr)
+            self.assertIn("beta/model-b:", live_yaml.read_text(encoding="utf-8"))
+            self.assertEqual(live_yaml.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(len(list(opt_mp.glob("coordinator.yaml.bak-pre-*"))), 1)
+            runs = pathlib.Path(f"{h['log_file']}.run").read_text(encoding="utf-8")
+            self.assertIn("coordinator.yaml.sync.tmp", runs)
+
+        # 2. No-op when already synced: no backup created, live YAML untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            h = harness._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            opt_mp, stage = h["opt_mp"], h["stage"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(stage, pathlib.Path)
+            live_yaml = opt_mp / "coordinator.yaml"
+            live_yaml.write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            live_yaml.chmod(0o640)
+            (stage / "release-coordinator.yaml").write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            shutil.copy2(helper_src, stage / "sync_routed_rate_card.py")
+
+            proc = harness._run_remote(h, db_action="skip")
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("Staged additive", proc.stderr)
+            self.assertEqual(list(opt_mp.glob("coordinator.yaml.bak-pre-*")), [])
+
+        # 3. --validate-boot failure aborts BEFORE touching live YAML or stopping the coordinator.
+        with tempfile.TemporaryDirectory() as tmp:
+            h = harness._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            opt_mp, stage = h["opt_mp"], h["stage"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(stage, pathlib.Path)
+            live_yaml = opt_mp / "coordinator.yaml"
+            live_yaml.write_text(self.BASE_YAML, encoding="utf-8")
+            live_yaml.chmod(0o640)
+            (stage / "release-coordinator.yaml").write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            shutil.copy2(helper_src, stage / "sync_routed_rate_card.py")
+            harness._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "bad rate card" >&2; exit 1; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = harness._run_remote(h, db_action="skip")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(live_yaml.read_text(encoding="utf-8"), self.BASE_YAML)
+            self.assertEqual(list(opt_mp.glob("coordinator.yaml.bak-pre-*")), [])
+            self.assertFalse((opt_mp / "coordinator.yaml.sync.tmp").exists())
+
+        # 4. Healthz failure after commit rolls back coordinator.yaml (bytes + mode) AND binaries.
+        with tempfile.TemporaryDirectory() as tmp:
+            h = harness._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True, hold_stats_sidecar=False)
+            opt_mp, stage = h["opt_mp"], h["stage"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(stage, pathlib.Path)
+            live_yaml = opt_mp / "coordinator.yaml"
+            live_yaml.write_text(self.BASE_YAML, encoding="utf-8")
+            live_yaml.chmod(0o640)
+            (stage / "release-coordinator.yaml").write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            shutil.copy2(helper_src, stage / "sync_routed_rate_card.py")
+
+            proc = harness._run_remote(h, db_action="skip")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(f"restored {live_yaml}", proc.stderr)
+            self.assertEqual(live_yaml.read_text(encoding="utf-8"), self.BASE_YAML)
+            self.assertEqual(live_yaml.stat().st_mode & 0o777, 0o640)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+        # 5. Corrupt YAML backup on db_action=skip explicitly stops the service and logs YAML rollback abort.
+        with tempfile.TemporaryDirectory() as tmp:
+            h = harness._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True, hold_stats_sidecar=False)
+            opt_mp, stage = h["opt_mp"], h["stage"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(stage, pathlib.Path)
+            live_yaml = opt_mp / "coordinator.yaml"
+            live_yaml.write_text(self.BASE_YAML, encoding="utf-8")
+            live_yaml.chmod(0o640)
+            (stage / "release-coordinator.yaml").write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            shutil.copy2(helper_src, stage / "sync_routed_rate_card.py")
+
+            proc = harness._run_remote(
+                h,
+                db_action="skip",
+                extra_env={
+                    "FAKE_MUTATE_DB_ON_RESTART": str(h["db_path"]),
+                    "FAKE_CORRUPT_BAK_GLOB": f"{opt_mp}/coordinator.yaml.bak-pre-*",
+                },
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("CRITICAL: coordinator.yaml rollback aborted", proc.stderr)
+            self.assertNotIn("DB rollback aborted", proc.stderr)
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "inactive")
 
 
 if __name__ == "__main__":

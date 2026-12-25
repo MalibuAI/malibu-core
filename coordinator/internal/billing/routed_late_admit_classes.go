@@ -165,13 +165,13 @@ INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier,
+    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier, free_access_model_counted,
     offline, offline_admitted_at, status, created_at
-) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, ?, 0, ?, ?, 1, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 1, ?, 'active', ?)`,
 		in.HoldID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, day,
 		in.MaxPromptTokens, in.MaxOutputTokens,
 		in.PromptRatePerMtok, cacheRate, in.CompletionRateMtok, in.GlobalMultiplierPPM,
-		unlimitedApplied, freeApplied, freeAccessTier,
+		unlimitedApplied, freeApplied, freeAccessTier, freeApplied,
 		offlineAdmittedAt, createdAt); err != nil {
 		return RoutedHold{}, RoutedLateAdmitOutcomeError, false, fmt.Errorf("routed billing: insert offline %s hold: %w", in.OfflineClass, err)
 	}

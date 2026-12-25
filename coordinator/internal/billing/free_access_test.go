@@ -548,24 +548,25 @@ func TestFreeAccessMultiModelCountersReleaseAndStripeBlock(t *testing.T) {
 	if _, err := store2.AdmitRoutedHold(ctx, freeModelAdmission("acct_mig", "mig2", freeTestModel, false, now)); !errors.Is(err, ErrFreeAccessGlobalLimit) {
 		t.Fatalf("mid-day switch to multi-model must enforce carried-over model cap, got %v", err)
 	}
-	// Closing a pre-deploy legacy hold with no *m:<model> row must clamp at 0 (never negative).
+	// Closing a pre-deploy legacy hold (free_access_model_counted=0) must NOT
+	// decrement *m:<model> even when a post-deploy hold already incremented it.
 	legacyHoldID := "rh_33333333333333333333333333333333"
 	if _, err := store2.db.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier,
+    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier, free_access_model_counted,
     status, created_at
-) VALUES (?, 'acct_mig', 'req_pre_deploy', 'legacy-no-row-free', 'legacy-no-row', 'prepaid', ?,
-    1000, 100, 0, 0, 0, 100, 100, 100, 1000000, 0, 0, 0, 1, '', 'active', ?)`,
-		legacyHoldID, day, now.UTC().Format(time.RFC3339Nano)); err != nil {
+) VALUES (?, 'acct_mig', 'req_pre_deploy', ?, 'legacy-no-row', 'prepaid', ?,
+    1000, 100, 0, 0, 0, 100, 100, 100, 1000000, 0, 0, 0, 1, '', 0, 'active', ?)`,
+		legacyHoldID, freeTestModel, day, now.UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store2.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: legacyHoldID, SettleReason: "free_access_unavailable", Now: now}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := freeAccessCountTx(ctx, store2.db, day, freeAccessModelKey("legacy-no-row-free")); got != 0 {
-		t.Fatalf("closing legacy hold with no *m: row must clamp at 0, got %d", got)
+	if got, _ := freeAccessCountTx(ctx, store2.db, day, freeAccessModelKey(freeTestModel)); got != 1 {
+		t.Fatalf("closing pre-deploy legacy hold must not decrement *m:<model>: got %d, want 1", got)
 	}
 }

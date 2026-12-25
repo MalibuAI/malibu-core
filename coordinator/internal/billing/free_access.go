@@ -194,8 +194,10 @@ func freeAccessReleaseTx(ctx context.Context, conn *sql.Conn, hold RoutedHold) e
 	if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessGlobalAccount, -1); err != nil {
 		return err
 	}
-	if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessModelKey(hold.Model), -1); err != nil {
-		return err
+	if hold.freeAccessModelCounted {
+		if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessModelKey(hold.Model), -1); err != nil {
+			return err
+		}
 	}
 	if hold.FreeAccessTier != "" {
 		if err := freeAccessAddTx(ctx, conn, hold.Day, freeAccessTierKey(hold.FreeAccessTier), -1); err != nil {
@@ -402,9 +404,9 @@ INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier,
+    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier, free_access_model_counted,
     status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, 0, 0, 1, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, 0, 0, 1, ?, 1, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, RoutedFundingPrepaid, day,
 			in.MaxPromptTokens, in.MaxOutputTokens,
 			in.PromptRatePerMtok, cacheRate, in.CompletionRateMtok, in.GlobalMultiplierPPM,

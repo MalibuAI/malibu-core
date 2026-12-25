@@ -92,6 +92,9 @@ type anthropicMessagesAdapter struct {
 	// by the routed lane when the serving upstream is a Claude model.
 	structuredThinkingAllowed bool
 	nativeHints               *anthropicNativeHints
+	// errorParam preserves the param field from gateway-authored translation
+	// errors when the adapter re-emits the buffered error envelope.
+	errorParam string
 }
 
 // anthropicNativeHints captures Anthropic-native request metadata (cache_control
@@ -274,6 +277,10 @@ func anthropicMessagesAdapterFromContext(ctx context.Context) *anthropicMessages
 }
 
 func writeAnthropicMessagesError(w http.ResponseWriter, status int, typ, code, message string, retryableOverride ...bool) {
+	writeAnthropicMessagesErrorWithParam(w, status, typ, code, message, "", retryableOverride...)
+}
+
+func writeAnthropicMessagesErrorWithParam(w http.ResponseWriter, status int, typ, code, message, param string, retryableOverride ...bool) {
 	if typ == "" {
 		typ = "invalid_request_error"
 	}
@@ -285,14 +292,18 @@ func writeAnthropicMessagesError(w http.ResponseWriter, status int, typ, code, m
 		retryable = retryableOverride[0]
 	}
 	setGatewayRetryAfter(w, status, code, retryable)
+	errBody := map[string]any{
+		"type":      typ,
+		"message":   message,
+		"code":      code,
+		"retryable": retryable,
+	}
+	if param != "" {
+		errBody["param"] = param
+	}
 	writeJSON(w, status, map[string]any{
-		"type": "error",
-		"error": map[string]any{
-			"type":      typ,
-			"message":   message,
-			"code":      code,
-			"retryable": retryable,
-		},
+		"type":  "error",
+		"error": errBody,
 	})
 }
 
@@ -560,7 +571,8 @@ func (a *anthropicMessagesAdapter) writeBufferedAnthropicError(status int) {
 		a.wroteBody = true
 		return
 	}
-	writeAnthropicMessagesError(a.dst, outStatus, typ, code, msg, retryable)
+	writeAnthropicMessagesErrorWithParam(a.dst, outStatus, typ, code, msg, a.errorParam, retryable)
+	a.errorParam = ""
 	a.wroteBody = true
 }
 
@@ -647,6 +659,10 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 	}
 	if err := anthropicValidateNestedRequest(raw); err != nil {
+		var typed *anthropicMessagesTranslationError
+		if errors.As(err, &typed) {
+			return nil, typed
+		}
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 	}
 	var req struct {
@@ -740,6 +756,10 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if len(req.Tools) > 0 {
 		tools, err := anthropicToolsToChatTools(req.Tools)
 		if err != nil {
+			var typed *anthropicMessagesTranslationError
+			if errors.As(err, &typed) {
+				return nil, typed
+			}
 			return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 		}
 		chat["tools"] = tools
@@ -1169,6 +1189,15 @@ func anthropicValidateNestedRequest(raw map[string]json.RawMessage) error {
 			m, err := anthropicRawObject(toolRaw)
 			if err != nil {
 				return fmt.Errorf("tools[%d] must be an object", i)
+			}
+			// Server tools (web search, code execution, bash, computer use,
+			// text editor and the like) carry unpriced fees: refuse them
+			// before any other field check.
+			if v, ok := m["type"]; ok && !anthropicRawIsNull(v) {
+				var typ string
+				if err := json.Unmarshal(v, &typ); err == nil && typ != "" && typ != "custom" {
+					return anthropicUnsupportedToolTypeError(i, typ)
+				}
 			}
 			if err := anthropicRejectUnknownKeys(m, fmt.Sprintf("tools[%d]", i), "type", "name", "description", "input_schema", "cache_control"); err != nil {
 				return err
@@ -2034,11 +2063,22 @@ func anthropicToolResultContentToChat(v any, isError bool, includeImages bool) (
 	}
 }
 
+// anthropicUnsupportedToolTypeError refuses an Anthropic server tool: only
+// client tools (no type, or "custom") translate to priced function tools.
+func anthropicUnsupportedToolTypeError(index int, typ string) error {
+	return &anthropicMessagesTranslationError{
+		typ:     "invalid_request_error",
+		code:    "unsupported_tool_type",
+		message: fmt.Sprintf("tools[%d].type %q is not supported; only client tools (no type, or \"custom\") are supported", index, typ),
+		param:   fmt.Sprintf("tools[%d].type", index),
+	}
+}
+
 func anthropicToolsToChatTools(tools []map[string]any) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(tools))
 	for i, tool := range tools {
 		if typ, _ := tool["type"].(string); typ != "" && typ != "custom" {
-			return nil, fmt.Errorf("tools[%d].type %q is not supported", i, typ)
+			return nil, anthropicUnsupportedToolTypeError(i, typ)
 		}
 		name, _ := tool["name"].(string)
 		if strings.TrimSpace(name) == "" {
@@ -4122,7 +4162,7 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 
 	inputTokens, tErr := estimateAnthropicCountTokensForVision(body, s.anthropicModelSupportsVisionLocal(r))
 	if tErr != nil {
-		writeAnthropicMessagesError(w, http.StatusBadRequest, tErr.typ, tErr.code, tErr.message)
+		writeAnthropicMessagesErrorWithParam(w, http.StatusBadRequest, tErr.typ, tErr.code, tErr.message, tErr.param)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

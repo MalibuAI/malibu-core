@@ -201,6 +201,10 @@ func TestAnthropicMessagesRejectsUnsupportedFeaturesBeforeReservation(t *testing
 			"input must be an object"},
 		"hosted tool type": {`{"model":"claude","max_tokens":8,"tools":[{"type":"web_search_20250305","name":"web_search","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}`,
 			"web_search_20250305"},
+		"hosted tool with extra fields": {`{"model":"claude","max_tokens":8,"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":3}],"messages":[{"role":"user","content":"hi"}]}`,
+			"web_search_20250305"},
+		"code execution tool": {`{"model":"claude","max_tokens":8,"tools":[{"type":"code_execution_20250522","name":"code_execution"}],"messages":[{"role":"user","content":"hi"}]}`,
+			"code_execution_20250522"},
 		"numeric model": {`{"model":7,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
 			"model must be a string"},
 		"string max tokens": {`{"model":"claude","max_tokens":"8","messages":[{"role":"user","content":"hi"}]}`,
@@ -236,8 +240,19 @@ func TestAnthropicMessagesRejectsUnsupportedFeaturesBeforeReservation(t *testing
 			if !strings.Contains(resp.Body.String(), `"type":"error"`) || !strings.Contains(resp.Body.String(), tc.want) {
 				t.Fatalf("unexpected Anthropic error body=%s want %q", resp.Body.String(), tc.want)
 			}
-			if !strings.Contains(resp.Body.String(), `"code":"unsupported_content_shape"`) || !strings.Contains(resp.Body.String(), `"retryable":false`) {
+			wantCode := map[string]string{
+				"hosted tool type":              "unsupported_tool_type",
+				"hosted tool with extra fields": "unsupported_tool_type",
+				"code execution tool":           "unsupported_tool_type",
+			}[name]
+			if wantCode == "" {
+				wantCode = "unsupported_content_shape"
+			}
+			if !strings.Contains(resp.Body.String(), `"code":"`+wantCode+`"`) || !strings.Contains(resp.Body.String(), `"retryable":false`) {
 				t.Fatalf("error missing code/retryable metadata: %s", resp.Body.String())
+			}
+			if wantCode == "unsupported_tool_type" && !strings.Contains(resp.Body.String(), `"param":"tools[0].type"`) {
+				t.Fatalf("unsupported_tool_type error missing param: %s", resp.Body.String())
 			}
 		})
 	}

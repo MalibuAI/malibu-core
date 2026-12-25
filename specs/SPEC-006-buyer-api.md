@@ -1,7 +1,11 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.193 (2026-12-25, dynamic routed rate card and Relay-routed model overlay)
+**Version:** 0.9.194 (2026-12-25, routed tool allowlist)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.194 (2026-12-25):** Routed tool allowlist (split Part A of #546).
+
+- **Tool types:** routed `/v1/chat/completions` accepts only `function` tools (and `custom` tools where the route serves them). Any other `tools[].type` (web search, code execution, file search, computer use, text editor, and the like), or a `tool_choice` naming another type, is refused before admission with `400 unsupported_tool_type`. Function tools are rebuilt from `name`, `description`, `parameters`, and `strict` only (other fields, including tool-level `cache_control`, are not forwarded); a typeless or `type: null` entry with a `function` object (or flat `name`) is normalized strictly as a function tool, `tool_choice: null` is treated as absent, and `tool_choice` strings (`none`, `auto`, `required`) are matched case-insensitively. A tool entry that is not an object, or a function tool without a name or with a wrongly typed field, is refused with `400 invalid_tools`. `/v1/messages` already refused server tools before reservation; it now reports them as `400 unsupported_tool_type` (`param: tools[i].type`) instead of `unsupported_content_shape`, whatever other keys the tool carries. `/v1/responses` is unchanged (it already refuses non-function/non-custom tools with `400 unsupported_tool_type` before admission via `responsesUnservableToolError`).
 
 **Change log v0.9.193 (2026-12-25):** Extends `SPEC-006-R036` (`macprovider.gateway-policy.v1`, schema `schemas/gateway-policy-v1.schema.json`) so standard unsealed Relay-routed text models can be onboarded without binary rebuilds, coordinator restarts, or TEE CVM redeploys:
 - Adds optional `routed_rate_card` (explicit non-negative `int64` `prompt_credits_per_mtok`, `prompt_cache_hit_credits_per_mtok`, `completion_credits_per_mtok`, canonical keys matching `^[a-z0-9][a-z0-9._/+-]{0,255}$`, `cache <= prompt`, no `default`/`malibu/`/`pool`, no collision with native `autotune-candidates.json`, signed `rate-card.json`, `rewards.rate_card`, or conflicting static `billing.routed_rate_card`; static/native rows always win on overlap).
@@ -2801,7 +2805,8 @@ Supported Anthropic request fields:
 Unsupported Anthropic-only features MUST be rejected before reservation or
 provider dispatch with an Anthropic-shaped error envelope that still carries
 the gateway extension fields `code` and `retryable`. This includes image,
-document, or file content blocks; server tools; malformed or unsupported
+document, or file content blocks; server tools (`400 unsupported_tool_type`,
+v0.9.194); malformed or unsupported
 `tool_result.content[]` blocks; `top_k`; and unknown content-block types.
 **v0.9.63:** `Anthropic-Beta` headers, body beta fields and other unknown
 top-level keys are accepted and ignored; `thinking` is supported (change log

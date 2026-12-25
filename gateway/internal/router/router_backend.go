@@ -1836,7 +1836,9 @@ func buildRoutedRequestPayloadDetailed(
 						emulatedCustomTools[choiceCustomName] = true
 					}
 				} else if emulateCustomTools && len(emulatedCustomTools) > 0 {
-					if choiceMap, ok := decoded.(map[string]any); ok {
+					// Check the normalized choice so a typeless {"function": ...}
+					// choice is checked too.
+					if choiceMap, ok := normChoice.(map[string]any); ok {
 						if typ, _ := choiceMap["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "function") {
 							if fnMap, ok := choiceMap["function"].(map[string]any); ok {
 								if targetName, _ := fnMap["name"].(string); emulatedCustomTools[targetName] {
@@ -2038,29 +2040,62 @@ func routedModelCreatedAt(m config.RouterBackendModelConfig, fallback int64) int
 	return time.Now().UTC().Unix()
 }
 
-func stripRoutedToolCacheControl(tool map[string]any) (map[string]any, bool) {
-	_, top := tool["cache_control"]
-	fn, _ := tool["function"].(map[string]any)
-	_, inner := fn["cache_control"]
-	if !top && !inner {
-		return tool, false
-	}
-	clean := make(map[string]any, len(tool))
-	for k, v := range tool {
-		if k != "cache_control" {
-			clean[k] = v
+// normalizeRoutedFunctionTool rebuilds a function tool from its allowlisted
+// fields only: name, description, parameters and strict, nested under
+// "function" (the flat form is accepted and rewritten). Every other field,
+// buyer cache_control included, is dropped: tools lead the upstream
+// prompt-cache prefix, ahead of the per-credential cache scope, so a
+// tools-only cache entry would be shared.
+func normalizeRoutedFunctionTool(tool map[string]any, index int) (map[string]any, string, error) {
+	src := tool
+	prefix := fmt.Sprintf("tools[%d]", index)
+	if rawFn, ok := tool["function"]; ok && rawFn != nil {
+		fn, ok := rawFn.(map[string]any)
+		if !ok {
+			return nil, "", &routedClientRequestError{code: "invalid_tools", message: prefix + ".function must be an object"}
 		}
+		src = fn
+		prefix += ".function"
 	}
-	if inner {
-		cleanFn := make(map[string]any, len(fn))
-		for k, v := range fn {
-			if k != "cache_control" {
-				cleanFn[k] = v
-			}
+	name, ok := src["name"].(string)
+	if !ok || strings.TrimSpace(name) == "" {
+		return nil, "", &routedClientRequestError{code: "invalid_tools", message: prefix + ".name is required"}
+	}
+	fn := map[string]any{"name": name}
+	if v, ok := src["description"]; ok && v != nil {
+		desc, ok := v.(string)
+		if !ok {
+			return nil, "", &routedClientRequestError{code: "invalid_tools", message: prefix + ".description must be a string"}
 		}
-		clean["function"] = cleanFn
+		fn["description"] = desc
 	}
-	return clean, true
+	if v, ok := src["parameters"]; ok && v != nil {
+		params, ok := v.(map[string]any)
+		if !ok {
+			return nil, "", &routedClientRequestError{code: "invalid_tools", message: prefix + ".parameters must be an object"}
+		}
+		fn["parameters"] = params
+	}
+	if v, ok := src["strict"]; ok && v != nil {
+		strict, ok := v.(bool)
+		if !ok {
+			return nil, "", &routedClientRequestError{code: "invalid_tools", message: prefix + ".strict must be a boolean"}
+		}
+		fn["strict"] = strict
+	}
+	return map[string]any{"type": "function", "function": fn}, name, nil
+}
+
+// routedUnsupportedToolTypeError refuses a tool the routed lane cannot price.
+// Provider-side tools (web search, code execution, file search and the
+// like) run upstream with per-call fees and injected results that the rate
+// card does not cover, so only function tools (and custom tools where the
+// model allows them) are accepted.
+func routedUnsupportedToolTypeError(index int, typ string) error {
+	if strings.TrimSpace(typ) == "" {
+		return &routedClientRequestError{code: "unsupported_tool_type", message: fmt.Sprintf("tools[%d].type is required; only function tools are supported on this route", index)}
+	}
+	return &routedClientRequestError{code: "unsupported_tool_type", message: fmt.Sprintf("tools[%d].type %q is not supported; only function tools are supported on this route", index, typ)}
 }
 
 func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
@@ -2077,47 +2112,52 @@ func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, 
 		return raw, nil, nil, nil
 	}
 	out := make([]any, len(items))
-	changed := false
 	var emulated map[string]bool
 	var declaredFunctions map[string]bool
 	for i, item := range items {
 		tool, ok := item.(map[string]any)
 		if !ok {
-			out[i] = item
-			continue
+			return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools[%d] must be an object", i)}
 		}
-		typ, _ := tool["type"].(string)
+		var typ string
+		rawType, hasType := tool["type"]
+		if hasType && rawType != nil {
+			s, ok := rawType.(string)
+			if !ok {
+				return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools[%d].type must be a string", i)}
+			}
+			typ = s
+		}
 		_, hasCustom := tool["custom"]
+		if (!hasType || rawType == nil) && !hasCustom {
+			// A typeless or type:null entry with a function object (or flat
+			// name) is rebuilt strictly as a function tool, dropping any other
+			// keys; entries with neither are refused below.
+			if _, isFn := tool["function"].(map[string]any); isFn {
+				typ = "function"
+			} else if _, hasName := tool["name"]; hasName {
+				typ = "function"
+			}
+		}
 		if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
 			if hasCustom && !nativeCustomAllowed {
 				return nil, nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
 			}
-			if strings.EqualFold(strings.TrimSpace(typ), "function") {
-				var fnName string
-				if fnMap, ok := tool["function"].(map[string]any); ok && fnMap != nil {
-					fnName, _ = fnMap["name"].(string)
-				} else {
-					fnName, _ = tool["name"].(string)
-				}
-				if fnName != "" {
-					if emulated[fnName] {
-						return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools contains duplicate tool name %q", fnName)}
-					}
-					if declaredFunctions == nil {
-						declaredFunctions = make(map[string]bool)
-					}
-					declaredFunctions[fnName] = true
-				}
+			if !strings.EqualFold(strings.TrimSpace(typ), "function") {
+				return nil, nil, nil, routedUnsupportedToolTypeError(i, typ)
 			}
-			// Buyer tool-level cache_control is never forwarded: tools lead
-			// the upstream prompt-cache prefix, ahead of the per-credential
-			// cache scope, so a tools-only cache entry would be shared.
-			if clean, stripped := stripRoutedToolCacheControl(tool); stripped {
-				out[i] = clean
-				changed = true
-				continue
+			clean, fnName, err := normalizeRoutedFunctionTool(tool, i)
+			if err != nil {
+				return nil, nil, nil, err
 			}
-			out[i] = item
+			if emulated[fnName] {
+				return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools contains duplicate tool name %q", fnName)}
+			}
+			if declaredFunctions == nil {
+				declaredFunctions = make(map[string]bool)
+			}
+			declaredFunctions[fnName] = true
+			out[i] = clean
 			continue
 		}
 		if !nativeCustomAllowed && !emulateCustomTools {
@@ -2144,10 +2184,6 @@ func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, 
 		} else {
 			out[i] = cleanCustom
 		}
-		changed = true
-	}
-	if !changed {
-		return raw, emulated, declaredFunctions, nil
 	}
 	return out, emulated, declaredFunctions, nil
 }
@@ -2267,17 +2303,67 @@ func validateAndNormalizeRoutedToolChoice(raw any, customAllowed bool) (any, err
 }
 
 func validateAndNormalizeRoutedToolChoiceWithEmulation(raw any, nativeCustomAllowed, emulateCustomTools bool) (any, string, error) {
+	if raw == nil {
+		return nil, "", nil
+	}
 	m, ok := raw.(map[string]any)
 	if !ok {
-		return raw, "", nil
+		switch v := raw.(type) {
+		case string:
+			switch norm := strings.ToLower(strings.TrimSpace(v)); norm {
+			case "none", "auto", "required":
+				return norm, "", nil
+			}
+			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("tool_choice %q is not supported; use none, auto, required or a named function", v)}
+		default:
+			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice must be a string or an object"}
+		}
 	}
-	typ, _ := m["type"].(string)
+	var typ string
+	rawType, hasType := m["type"]
+	if hasType && rawType != nil {
+		s, ok := rawType.(string)
+		if !ok {
+			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.type must be a string"}
+		}
+		typ = s
+	}
 	_, hasCustom := m["custom"]
+	if (!hasType || rawType == nil) && !hasCustom {
+		if _, isFn := m["function"].(map[string]any); isFn {
+			typ = "function"
+		} else if _, hasName := m["name"]; hasName {
+			typ = "function"
+		}
+	}
 	if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
 		if hasCustom && !nativeCustomAllowed {
 			return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
 		}
-		return raw, "", nil
+		if !strings.EqualFold(strings.TrimSpace(typ), "function") {
+			if strings.TrimSpace(typ) == "" {
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.type is required"}
+			}
+			return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: fmt.Sprintf("tool_choice type %q is not supported; only function tools are supported on this route", typ)}
+		}
+		// Rebuild a named function choice from its name alone (nested
+		// or flat form).
+		src := m
+		if rawFn, ok := m["function"]; ok && rawFn != nil {
+			fn, ok := rawFn.(map[string]any)
+			if !ok {
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.function must be an object"}
+			}
+			src = fn
+		}
+		name, ok := src["name"].(string)
+		if !ok || strings.TrimSpace(name) == "" {
+			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice function name is required"}
+		}
+		return map[string]any{
+			"type":     "function",
+			"function": map[string]any{"name": name},
+		}, "", nil
 	}
 	if !nativeCustomAllowed && !emulateCustomTools {
 		return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}

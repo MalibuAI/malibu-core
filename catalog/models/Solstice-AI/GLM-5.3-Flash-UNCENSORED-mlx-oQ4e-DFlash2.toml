@@ -22,7 +22,7 @@ response_format = true
 
 [probe]
 max_prompt_tokens = 200
-reason = "GLM 5.3 Flash MLX chat template framing exceeds the default 40-token ceiling on live runs; verified passing at 200-token headroom."
+reason = "Matches the serving prompt-framing allowance for GLM 5.3 Flash MLX; default 40-token ceiling fails live chat_basic while 200 passes (exact count redacted by -public CI)."
 
 [verification]
 verified_at = "2026-12-25T08:25:33Z"

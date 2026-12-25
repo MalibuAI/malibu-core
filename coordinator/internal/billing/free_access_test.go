@@ -663,4 +663,34 @@ func TestFreeAccessCounterMetadataAndLateAdmitBoundaries(t *testing.T) {
 			}
 		})
 	}
+
+	// 3. Multi-model hold closed with 0 tokens AFTER SIGHUP switch back to legacy mode
+	// still releases all 4 counters (*t:<tier>, *m:<model>, *, and account).
+	sw := openTestBillingStore(t)
+	sw.SetFreeAccessConfig(config.FreeAccessConfig{
+		Enabled:             true,
+		GlobalDailyRequests: 10,
+		Models: []config.FreeAccessModelConfig{
+			{Model: "swap-free", PaidModel: "swap", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 10},
+		},
+	})
+	seedAdditionalPrepaidDeposit(t, sw, "acct_sw", "n-sw", 5_000_000, now)
+	hSW, err := sw.AdmitRoutedHold(ctx, freeModelAdmission("acct_sw", "sw_1", "swap-free", false, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enableFreeAccessForTest(sw, 10, 10)
+	if _, err := sw.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: hSW.HoldID, SettleReason: "free_access_unavailable", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]int64{
+		"acct_sw":                       0,
+		freeAccessGlobalAccount:         0,
+		freeAccessTierKey("entry_paid"): 0,
+		freeAccessModelKey("swap-free"): 0,
+	} {
+		if got, _ := freeAccessCountTx(ctx, sw.db, day, key); got != want {
+			t.Fatalf("counter %q after multi->legacy 0-token release = %d, want %d", key, got, want)
+		}
+	}
 }

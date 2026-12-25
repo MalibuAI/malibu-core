@@ -416,3 +416,68 @@ func TestProbeMatchesPublicIDOnLiveModels(t *testing.T) {
 		t.Fatalf("public_id live /v1/models must pass strict probe parity: %+v", rep)
 	}
 }
+
+func runTEEProbe(t *testing.T, status int, body string, wantCalls int) modelReport {
+	t.Helper()
+	m := probeTestModel(false, false)
+	m.TrustTier = trustTierTEE
+	inner := (&fakeGateway{promptTokens: 10}).handler(t, m)
+	calls := 0
+	mux := http.NewServeMux()
+	mux.Handle("/v1/models", inner)
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	base, err := validateAPIBase(srv.URL + "/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := RunProbes(context.Background(), probeConfig{APIBase: base, APIKey: testKey, Timeout: 5 * time.Second, RetryDelay: time.Millisecond, StrictMetadata: true}, []Model{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rep.Models[0]
+	names := []string{}
+	for _, c := range r.Checks {
+		names = append(names, c.Name)
+	}
+	if len(names) != 2 || names[0] != "metadata_parity" || names[1] != "tee_ehbp_required" {
+		t.Fatalf("TEE model must run only metadata_parity and tee_ehbp_required, got %v", names)
+	}
+	if calls != wantCalls {
+		t.Fatalf("TEE model sent %d plain chat requests, want %d", calls, wantCalls)
+	}
+	return r
+}
+
+func TestProbeTEEEHBPRequiredPasses(t *testing.T) {
+	r := runTEEProbe(t, http.StatusBadRequest, `{"error":{"code":"ehbp_required","message":"use EHBP","type":"invalid_request_error"}}`, 1)
+	if r.Result != resultPass {
+		t.Fatalf("400 ehbp_required must pass, got %+v", r)
+	}
+}
+
+func TestProbeTEEPlainHTTPSSuccessFails(t *testing.T) {
+	r := runTEEProbe(t, http.StatusOK, `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`, 1)
+	if r.Result != resultFail {
+		t.Fatalf("200 on a TEE-only model means the EHBP gate is broken and must fail, got %+v", r)
+	}
+}
+
+func TestProbeTEEWrongErrorCodeFails(t *testing.T) {
+	r := runTEEProbe(t, http.StatusBadRequest, `{"error":{"code":"invalid_model","message":"nope","type":"invalid_request_error"}}`, 1)
+	if r.Result != resultFail {
+		t.Fatalf("400 without ehbp_required must fail, got %+v", r)
+	}
+}
+
+func TestProbeTEEUnavailableIsNotAFailure(t *testing.T) {
+	r := runTEEProbe(t, http.StatusServiceUnavailable, `{"error":{"code":"routed_backend_unavailable","type":"api_error"}}`, 2) // one retry after an availability status
+	if r.Result != resultUnavailable {
+		t.Fatalf("503 on a TEE model must be unavailable, got %+v", r)
+	}
+}

@@ -819,25 +819,13 @@ func (p *prober) probeModelChecks(ctx context.Context, m Model, live map[string]
 		}
 		return rep
 	}
-	rep.Checks = append(rep.Checks, p.checkChatBasic(ctx, m), p.checkVision(ctx, m))
-	if m.Capabilities.Tools {
-		rep.Checks = append(rep.Checks, p.checkTools(ctx, m))
+	if m.TrustTier == trustTierTEE {
+		// TEE models are served only over EHBP; a plain HTTPS probe cannot
+		// exercise them, so assert the EHBP-only gate instead of skipping.
+		rep.Checks = append(rep.Checks, p.checkTEEEHBPRequired(ctx, m))
+	} else {
+		rep.Checks = append(rep.Checks, p.behavioralChecks(ctx, m)...)
 	}
-	if m.Capabilities.CustomTools {
-		rep.Checks = append(rep.Checks, p.checkCustomTools(ctx, m))
-	}
-	for _, e := range m.Capabilities.SupportedReasoningEfforts {
-		rep.Checks = append(rep.Checks, p.checkEffort(ctx, m, e))
-	}
-	if m.Capabilities.ResponseFormat {
-		rep.Checks = append(rep.Checks, p.checkResponseFormat(ctx, m))
-	}
-	stream := p.checkStream(ctx, m)
-	if stream.Unavailable {
-		p.sleep(ctx)
-		stream = p.checkStream(ctx, m)
-	}
-	rep.Checks = append(rep.Checks, stream)
 	rep.Result = resultPass
 	unavailable := false
 	for _, c := range rep.Checks {
@@ -856,6 +844,42 @@ func (p *prober) probeModelChecks(ctx context.Context, m Model, live map[string]
 		rep.Reason = "route unavailable during probes (HTTP 429/502/503 after retry)"
 	}
 	return rep
+}
+
+// behavioralChecks runs the capability probes for a plain-HTTPS model.
+func (p *prober) behavioralChecks(ctx context.Context, m Model) []checkResult {
+	var checks []checkResult
+	checks = append(checks, p.checkChatBasic(ctx, m), p.checkVision(ctx, m))
+	if m.Capabilities.Tools {
+		checks = append(checks, p.checkTools(ctx, m))
+	}
+	if m.Capabilities.CustomTools {
+		checks = append(checks, p.checkCustomTools(ctx, m))
+	}
+	for _, e := range m.Capabilities.SupportedReasoningEfforts {
+		checks = append(checks, p.checkEffort(ctx, m, e))
+	}
+	if m.Capabilities.ResponseFormat {
+		checks = append(checks, p.checkResponseFormat(ctx, m))
+	}
+	stream := p.checkStream(ctx, m)
+	if stream.Unavailable {
+		p.sleep(ctx)
+		stream = p.checkStream(ctx, m)
+	}
+	checks = append(checks, stream)
+	return checks
+}
+
+// checkTEEEHBPRequired asserts a TEE-only model refuses plain HTTPS with HTTP
+// 400 ehbp_required. A 200 means the EHBP-only gate is broken and must fail.
+func (p *prober) checkTEEEHBPRequired(ctx context.Context, m Model) checkResult {
+	return p.runCheck(ctx, "tee_ehbp_required", chatBody(m, 16, probeChatPrompt, nil), http.StatusBadRequest, func(_ int, raw []byte) error {
+		if code := errorCode(raw); code != "ehbp_required" {
+			return fmt.Errorf("HTTP 400 without ehbp_required code (error code %s)", code)
+		}
+		return nil
+	})
 }
 
 // RunProbes executes live capability conformance probes for the given models.

@@ -3646,7 +3646,7 @@ func startUnlimitedRoutedHoldReaper(ctx context.Context, reaper unlimitedRoutedH
 	rawGate := os.Getenv(unlimitedHoldReaperEnabledEnv)
 	enabled, valid := unlimitedHoldReaperEnabled(rawGate)
 	if !valid {
-		logger.Warn().Str("env", unlimitedHoldReaperEnabledEnv).Str("value", rawGate).Msg("unrecognized unlimited routed hold reaper gate value; keeping 25m reaper disabled and falling back to 3h routed hold reaper")
+		logger.Warn().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unrecognized unlimited routed hold reaper gate value; keeping 25m reaper disabled and falling back to 3h routed hold reaper")
 		return
 	}
 	if !enabled {

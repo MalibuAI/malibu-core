@@ -1,5 +1,5 @@
 {
-  "unlimited_reaper_pacing_note": "SPEC-005 v0.6.89: adds 25m ReapStaleUnlimitedRoutedHolds (non-offline Unlimited holds only, reuses idx_routed_holds_active_created; deploy gateway before coordinator), min(provisional, incomingUnits) clamp when incomingUnits > 0 (no stale-hold boundary exemption), and internal pace_reason telemetry/classification.",
+  "unlimited_reaper_pacing_note": "SPEC-005 v0.6.90: adds 25m ReapStaleUnlimitedRoutedHolds (non-offline Unlimited holds only, reuses idx_routed_holds_active_created; deploy gateway before coordinator), min(provisional, incomingUnits) clamp when incomingUnits > 0 (no stale-hold boundary exemption), and internal pace_reason telemetry/classification.",
   "gateway_route_credentials_note": "Gateway route credentials: routedbilling/service.go picks the accepted gateway bearer per route prefix (seller-ledger routes use the payout route tokens; all other routed-billing routes keep the general gateway token). Unlimited admission, fair-use units, offline classes and plan fee transitions are unchanged.",
   "id": "unlimited-plan",
   "name": "Unlimited Plan Consumed Fee, Zero-Bound Admission, Fair Use, Revocation & Seller Isolation",

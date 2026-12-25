@@ -114,6 +114,9 @@ func TestIsSafeUpstreamErrorMessageBlocksInternalRoutingTerms(t *testing.T) {
 		"Maximum context length exceeded",
 		"Rate limit exceeded; please retry shortly.",
 		"Legacy format not supported",
+		"legend",
+		"alleged",
+		"delegate",
 	}
 	for _, msg := range allowed {
 		if !isSafeUpstreamErrorMessage(msg) {

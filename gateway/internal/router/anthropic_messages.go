@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -2248,6 +2249,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if data == "[DONE]" {
 		if err := a.validateStreamComplete(); err != nil {
+			slog.Warn("anthropic stream rejected incomplete stream at DONE", "request_id", a.requestID, "error", err)
 			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
@@ -2297,6 +2299,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	if err := anthropicValidateStreamProviderRaw([]byte(data)); err != nil {
+		slog.Warn("anthropic stream rejected provider chunk", "request_id", a.requestID, "error", err)
 		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
@@ -2377,6 +2380,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	toolDeltas, err := anthropicToolCallDeltasFromAny(delta["tool_calls"])
 	if err != nil {
+		slog.Warn("anthropic stream rejected malformed tool-call delta", "request_id", a.requestID, "error", err)
 		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
@@ -2385,6 +2389,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if finish := strings.TrimSpace(anthropicStringFromAny(chunk.Choices[0].FinishReason)); finish != "" {
 		if _, err := anthropicStopReasonStrict(finish, a.hasStreamToolUse()); err != nil {
+			slog.Warn("anthropic stream rejected unsupported finish_reason", "request_id", a.requestID, "error", err)
 			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
@@ -2664,6 +2669,7 @@ func (a *anthropicMessagesAdapter) emitMessageStop() {
 		return
 	}
 	if err := a.validateStreamComplete(); err != nil {
+		slog.Warn("anthropic stream rejected incomplete stream at message_stop", "request_id", a.requestID, "error", err)
 		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}

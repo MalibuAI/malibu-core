@@ -52,8 +52,7 @@ var (
 	jwtTokenRE              = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
 	errorCodeSlugRE         = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 	errorParamSlugRE        = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
-	internalRoutingTermRE   = regexp.MustCompile(`(?i)(?:^|[^a-z])(sellers?|exchanges?|upstreams?|legs?|providers?)(?:[^a-z]|$)`)
-	internalRoutingCamelRE  = regexp.MustCompile(`(?:^|[^a-zA-Z])([Ss]ellers?|[Ee]xchanges?|[Uu]pstreams?|[Ll]egs?|[Pp]roviders?)(?:[^a-z]|[A-Z]|$)|(?:[a-zA-Z](Sellers?|Exchanges?|Upstreams?|Legs?|Providers?)(?:[^a-z]|[A-Z]|$))`)
+	internalLegTermRE       = regexp.MustCompile(`(?:^|[^a-zA-Z])([Ll]egs?|[A-Z]*Legs?)(?:[^a-z]|[A-Z]|$)|[a-zA-Z](Legs?)(?:[^a-z]|[A-Z]|$)|(?:^|[^a-zA-Z])(LEG)(?:[^A-Z]|$)`)
 	internalUnambiguousSubS = []string{"seller", "upstream", "provider", "exchange", "macprovider", "routed_backend", "routed backend", "no_eligible_offer"}
 )
 
@@ -67,7 +66,7 @@ func containsInternalRoutingTerm(s string) bool {
 			return true
 		}
 	}
-	return internalRoutingTermRE.MatchString(s) || internalRoutingCamelRE.MatchString(s)
+	return internalLegTermRE.MatchString(s)
 }
 
 // coordinatorPassthroughCodes lists canonical coordinator and gateway error

@@ -182,6 +182,11 @@ func checkNoPolicySealedCollision(baseModels []config.RouterBackendModelConfig, 
 			if owner, hit := sealedExact[lowPub]; hit {
 				return fmt.Errorf("dynamic public_model_ids[%q] collides with sealed TEE route %q", pub, owner)
 			}
+			if norm := config.NormalizeModelKey(pub); norm != "" {
+				if owner, hit := sealedNorm[norm]; hit {
+					return fmt.Errorf("dynamic public_model_ids[%q] collides with sealed TEE route %q", pub, owner)
+				}
+			}
 		}
 	}
 	for _, d := range routes {

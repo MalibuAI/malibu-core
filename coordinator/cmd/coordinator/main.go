@@ -5254,6 +5254,14 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 	// commits: a rejected reload leaves every one of them as it was.
 	billingSnapshotCommitted := false
 	var billingSnapshotID int64
+	gatewayPolicyReloadLocked := false
+	unlockGatewayPolicyReload := func() {
+		if gatewayPolicyReloadLocked {
+			gatewayPolicyReloadMu.Unlock()
+			gatewayPolicyReloadLocked = false
+		}
+	}
+	defer unlockGatewayPolicyReload()
 	if len(billingStores) > 0 && billingStores[0] != nil {
 		if err := buyer.ValidateRoutedRateCardAgainstFeeds(
 			candidateAutotuneFeedsForRuntimeParity(buyerServer, haveReloadedAutotune, reloadedAutotuneFeeds),
@@ -5271,6 +5279,11 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		// written, and the force-void flag stays at its prior value.
 		// Only AFTER COMMIT do we publish the rewards / settlement
 		// in-memory configs that depend on the snapshot id.
+		// Hold gatewayPolicyReloadMu across activeGP read -> snapshot write ->
+		// PublishEconomicsWithRouted -> gatewayPolicy reload so a concurrent
+		// background poller cannot regress billingSnapshotID.
+		gatewayPolicyReloadMu.Lock()
+		gatewayPolicyReloadLocked = true
 		var activeGP *buyer.GatewayPolicySnapshot
 		if buyerServer != nil {
 			activeGP = buyerServer.CurrentGatewayPolicy()
@@ -5443,12 +5456,16 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "buyer_ux_conformance_reload").
 			Msg("routing.buyer_ux_conformance_path reload: conformance records changed")
 	}
-	gatewayPolicyReloadMu.Lock()
+	if !gatewayPolicyReloadLocked {
+		gatewayPolicyReloadMu.Lock()
+		gatewayPolicyReloadLocked = true
+		defer unlockGatewayPolicyReload()
+	}
 	updatedGPCfg := cfg.GatewayPolicy
 	activeGatewayPolicyCfg.Store(&updatedGPCfg)
 	newGPGen := activeGatewayPolicyGen.Add(1)
-	gatewayPolicyReloadMu.Unlock()
-	reloadGatewayPolicyOnBuyerServer(cfg.GatewayPolicy, newGPGen, buyerServer, logger)
+	reloadGatewayPolicyOnBuyerServerLocked(cfg.GatewayPolicy, newGPGen, buyerServer, logger)
+	unlockGatewayPolicyReload()
 	if activeGP := buyerServer.CurrentGatewayPolicy(); activeGP != nil {
 		if err := buyerServer.ValidateGatewayPolicySnapshot(activeGP); err != nil {
 			logger.Error().Err(err).Int64("gateway_policy_version", activeGP.Version).Msg("active gateway_policy conflicts with reloaded feeds or rate card; native/static rows retain precedence")
@@ -5789,6 +5806,13 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, expectedGe
 	}
 	gatewayPolicyReloadMu.Lock()
 	defer gatewayPolicyReloadMu.Unlock()
+	reloadGatewayPolicyOnBuyerServerLocked(cfg, expectedGen, buyerServer, logger)
+}
+
+func reloadGatewayPolicyOnBuyerServerLocked(cfg config.GatewayPolicyConfig, expectedGen uint64, buyerServer *buyer.Server, logger zerolog.Logger) {
+	if buyerServer == nil {
+		return
+	}
 	if expectedGen > 0 && activeGatewayPolicyGen.Load() != expectedGen {
 		return
 	}

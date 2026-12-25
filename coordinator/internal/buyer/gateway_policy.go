@@ -1055,65 +1055,84 @@ func (s *Server) SetGatewayPolicy(snap *GatewayPolicySnapshot) {
 
 // CommitGatewayPolicy atomically enforces monotonic version/SHA CAS, optional
 // feed & static-routed parity checks, persists a billing_config_snapshots row
-// whenever the effective routed rate card changes (so billingSnapshotID stays
-// authoritative for billing finality), swaps the active policy and billing
-// overlay under economicsMu.Lock(), and invalidates rateCardIndex.
+// whenever the effective routed rate card changes (outside economicsMu with a
+// bounded timeout so SQLite writes never stall hot-path economics readers),
+// swaps the active policy and billing overlay under economicsMu.Lock(), and
+// invalidates rateCardIndex.
 func (s *Server) CommitGatewayPolicy(snap *GatewayPolicySnapshot, validateFeeds bool) error {
 	if s == nil || snap == nil {
 		return errors.New("gateway_policy snapshot is nil")
 	}
-	s.economicsMu.Lock()
-	cur := s.gatewayPolicy.Load()
-	if cur != nil {
-		if snap.Version < cur.Version {
-			s.economicsMu.Unlock()
-			return fmt.Errorf("gateway_policy version rollback: got %d < active %d", snap.Version, cur.Version)
-		}
-		if snap.Version == cur.Version && snap.SHA256 != cur.SHA256 {
-			s.economicsMu.Unlock()
-			return fmt.Errorf("gateway_policy version conflict: version %d sha256 %s != active %s", snap.Version, snap.SHA256, cur.SHA256)
-		}
-	}
-	feeds := s.autotuneFeedsSnapshot()
-	s.billingMu.RLock()
-	store := s.billing
-	cfg := s.billingCfg
-	staticRouted := s.routedRateCard
-	s.billingMu.RUnlock()
-	if validateFeeds {
-		if err := ValidateGatewayPolicyAgainstFeeds(snap, feeds, cfg.RateCard, staticRouted); err != nil {
-			s.economicsMu.Unlock()
-			return err
-		}
-	}
-	var newSnapshotID int64
-	if store != nil && store.HasDB() {
-		prevEff := effectiveRoutedRateCard(staticRouted, cur)
-		nextEff := effectiveRoutedRateCard(staticRouted, snap)
-		if nextEff.Digest() != prevEff.Digest() {
-			effCfg := billing.EffectiveRewardsConfig(cfg, nextEff)
-			id, err := store.InsertConfigSnapshot(context.Background(), effCfg, snap.LoadedAt)
-			if err != nil {
-				s.economicsMu.Unlock()
-				return fmt.Errorf("gateway_policy: persist billing snapshot: %w", err)
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		s.economicsMu.RLock()
+		cur := s.gatewayPolicy.Load()
+		feeds := s.autotuneFeedsSnapshot()
+		s.billingMu.RLock()
+		store := s.billing
+		cfg := s.billingCfg
+		staticRouted := s.routedRateCard
+		prevSnapID := s.billingSnapshotID
+		s.billingMu.RUnlock()
+		s.economicsMu.RUnlock()
+
+		if cur != nil {
+			if snap.Version < cur.Version {
+				return fmt.Errorf("gateway_policy version rollback: got %d < active %d", snap.Version, cur.Version)
 			}
-			newSnapshotID = id
+			if snap.Version == cur.Version && snap.SHA256 != cur.SHA256 {
+				return fmt.Errorf("gateway_policy version conflict: version %d sha256 %s != active %s", snap.Version, snap.SHA256, cur.SHA256)
+			}
 		}
+		if validateFeeds {
+			if err := ValidateGatewayPolicyAgainstFeeds(snap, feeds, cfg.RateCard, staticRouted); err != nil {
+				return err
+			}
+		}
+
+		var newSnapshotID int64
+		if store != nil && store.HasDB() {
+			prevEff := effectiveRoutedRateCard(staticRouted, cur)
+			nextEff := effectiveRoutedRateCard(staticRouted, snap)
+			if nextEff.Digest() != prevEff.Digest() {
+				effCfg := billing.EffectiveRewardsConfig(cfg, nextEff)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				id, err := store.InsertConfigSnapshot(ctx, effCfg, snap.LoadedAt)
+				cancel()
+				if err != nil {
+					return fmt.Errorf("gateway_policy: persist billing snapshot: %w", err)
+				}
+				newSnapshotID = id
+			}
+		}
+
+		s.economicsMu.Lock()
+		curNow := s.gatewayPolicy.Load()
+		s.billingMu.RLock()
+		storeNow := s.billing
+		snapIDNow := s.billingSnapshotID
+		staticNow := s.routedRateCard
+		s.billingMu.RUnlock()
+		if curNow != cur || storeNow != store || snapIDNow != prevSnapID || staticNow.Digest() != staticRouted.Digest() {
+			s.economicsMu.Unlock()
+			continue
+		}
+		s.gatewayPolicy.Store(snap)
+		if newSnapshotID > 0 {
+			s.billingMu.Lock()
+			s.billingSnapshotID = newSnapshotID
+			s.billingMu.Unlock()
+		}
+		if store != nil {
+			store.SetPublicModelIDsOverlay(snap.PublicModelIDs)
+		}
+		s.economicsMu.Unlock()
+		s.rateCardIndexMu.Lock()
+		s.rateCardIndex = nil
+		s.rateCardIndexMu.Unlock()
+		return nil
 	}
-	s.gatewayPolicy.Store(snap)
-	if newSnapshotID > 0 {
-		s.billingMu.Lock()
-		s.billingSnapshotID = newSnapshotID
-		s.billingMu.Unlock()
-	}
-	if store != nil {
-		store.SetPublicModelIDsOverlay(snap.PublicModelIDs)
-	}
-	s.economicsMu.Unlock()
-	s.rateCardIndexMu.Lock()
-	s.rateCardIndex = nil
-	s.rateCardIndexMu.Unlock()
-	return nil
+	return errors.New("gateway_policy commit conflicted with concurrent economics reload; retrying next poll")
 }
 
 // CurrentPublicModelIDsOverlay returns the active dynamic public_model_ids

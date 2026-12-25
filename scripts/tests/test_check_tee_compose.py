@@ -946,6 +946,25 @@ class ProdComposeTest(unittest.TestCase):
         limits_src = (ctc.REPO_ROOT / "gateway" / "internal" / "config" / "router_image_models.go").read_text()
         self.assertRegex(limits_src, rf"MaxImageJobConcurrency\s*=\s*{ctc.IMAGE_MAX_CONCURRENCY_LIMIT}\n")
 
+    def test_prod_and_standby_offline_admit_closed_before_fragment(self) -> None:
+        # Both prod and standby enable offline_admit with a $5/account cap and
+        # keep it closed above the trailing router_backend scalar keys so an
+        # appended ROUTER_BACKEND_MODELS_YAML_B64 fragment cannot extend it.
+        for path in (ctc.DEFAULT_PROD_COMPOSE, ctc.DEFAULT_STANDBY_COMPOSE):
+            with self.subTest(compose=path.name):
+                doc = yaml.safe_load(path.read_text())
+                tmpl = doc["x-malibu-templates"]["gateway_yaml"]
+                rendered = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+                rendered = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", rendered)
+                ok = yaml.safe_load(rendered + "  models:\n    - id: sample\n      upstream_id: sample\n")
+                self.assertEqual(
+                    ok["router_backend"]["offline_admit"],
+                    {"enabled": True, "max_credits_per_account": 5_000_000},
+                )
+                self.assertEqual(len(ok["router_backend"]["models"]), 1)
+                with self.assertRaises(yaml.YAMLError):
+                    yaml.safe_load(rendered + "    balance_percent: 100\n")
+
     def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
         old = "  image_max_concurrency: 16\n"
         for new in ("", "  image_max_concurrency: 4\n", "  image_max_concurrency: 15\n",

@@ -17,7 +17,7 @@
       "trust_tier": "apple_silicon",
       "uncensored": true,
       "context_window": 200000,
-      "max_output_tokens": 65536,
+      "max_output_tokens": 131072,
       "capabilities": {
         "vision": false,
         "tools": true,

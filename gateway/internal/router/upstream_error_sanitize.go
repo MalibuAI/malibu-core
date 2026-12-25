@@ -53,8 +53,8 @@ var (
 	errorCodeSlugRE         = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 	errorParamSlugRE        = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
 	internalRoutingTermRE   = regexp.MustCompile(`(?i)(?:^|[^a-z])(sellers?|exchanges?|upstreams?|legs?|providers?)(?:[^a-z]|$)`)
-	internalRoutingCamelRE  = regexp.MustCompile(`(?:^|[^a-zA-Z])(sellers?|exchanges?|upstreams?|legs?|providers?)(?:[^a-z]|[A-Z]|$)|(?:[a-z](Sellers?|Exchanges?|Upstreams?|Legs?|Providers?)(?:[^a-z]|[A-Z]|$))`)
-	internalUnambiguousSubS = []string{"seller", "upstream", "macprovider", "routed_backend", "routed backend", "no_eligible_offer"}
+	internalRoutingCamelRE  = regexp.MustCompile(`(?:^|[^a-zA-Z])([Ss]ellers?|[Ee]xchanges?|[Uu]pstreams?|[Ll]egs?|[Pp]roviders?)(?:[^a-z]|[A-Z]|$)|(?:[a-zA-Z](Sellers?|Exchanges?|Upstreams?|Legs?|Providers?)(?:[^a-z]|[A-Z]|$))`)
+	internalUnambiguousSubS = []string{"seller", "upstream", "provider", "exchange", "macprovider", "routed_backend", "routed backend", "no_eligible_offer"}
 )
 
 func containsInternalRoutingTerm(s string) bool {

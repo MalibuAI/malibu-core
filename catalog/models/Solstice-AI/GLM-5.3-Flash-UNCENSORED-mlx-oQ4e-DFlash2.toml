@@ -22,7 +22,7 @@ response_format = true
 
 [probe]
 max_prompt_tokens = 200
-reason = "Matches the serving prompt-framing allowance for GLM 5.3 Flash MLX; default 40-token ceiling fails live chat_basic while 200 passes (exact count redacted by -public CI)."
+reason = "Published Solstice-AI PROTIUM-1.0 chat_template.jinja injects fixed reasoning/operational framing (~150-185 tokens) for this checkpoint."
 
 [verification]
 verified_at = "2026-12-25T08:25:33Z"

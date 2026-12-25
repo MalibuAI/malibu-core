@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     video_bound_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_bound_credits >= 0),
     video_rate_card_sha256 TEXT NOT NULL DEFAULT '',
     video_visual_included_in_prompt INTEGER NOT NULL DEFAULT 1 CHECK(video_visual_included_in_prompt IN (0,1)),
+    prompt_cache_write_ppm INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_write_ppm >= 0),
     status TEXT NOT NULL CHECK(status IN ('active','closed')),
     created_at TEXT NOT NULL,
     closed_at TEXT NULL
@@ -66,6 +67,8 @@ CREATE TABLE IF NOT EXISTS routed_billing_charges (
     video_unit_rate INTEGER NOT NULL DEFAULT 0 CHECK(video_unit_rate >= 0),
     video_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_credits >= 0),
     video_visual_tokens_deducted INTEGER NOT NULL DEFAULT 0 CHECK(video_visual_tokens_deducted >= 0),
+    cache_write_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_write_prompt_tokens >= 0),
+    prompt_cache_write_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_write_rate_per_mtok >= 0),
     provider_share_bps INTEGER NOT NULL DEFAULT 0 CHECK(provider_share_bps = 0),
     gross_credits INTEGER NOT NULL CHECK(gross_credits >= 0),
     provider_credits INTEGER NOT NULL DEFAULT 0 CHECK(provider_credits = 0),
@@ -177,6 +180,12 @@ type RoutedHoldAdmission struct {
 	PromptCacheHitRatePerMtok int64
 	CompletionRateMtok        int64
 	GlobalMultiplierPPM       int64
+	// PromptCacheWritePPM is set when the gateway forwards prompt-cache
+	// breakpoints, so the upstream may write its prompt cache: the cache-write
+	// rate as a multiple of the prompt rate (parts per million, >=
+	// 1_000_000). The hold's bound prices every prompt token at that rate
+	// and a close prices reported cache-write tokens at it. 0: none.
+	PromptCacheWritePPM int64
 	// KeyID is the API key that started the request, empty without one
 	// (SPEC-052-R006).
 	KeyID string
@@ -214,7 +223,10 @@ type RoutedHold struct {
 	PromptCacheHitRatePerMtok int64 `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok        int64 `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM       int64 `json:"global_multiplier_ppm"`
-	WholesaleApplied          bool  `json:"wholesale_applied,omitempty"`
+	// PromptCacheWritePPM is the admission's cache-write multiple of the
+	// prompt rate (0: no cache writes expected; they price as prompt).
+	PromptCacheWritePPM int64 `json:"prompt_cache_write_ppm,omitempty"`
+	WholesaleApplied    bool  `json:"wholesale_applied,omitempty"`
 	// UnlimitedApplied marks a hold admitted under the Unlimited Plan:
 	// its bound is 0, so it settles at 0 credits while still recording usage.
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
@@ -275,19 +287,22 @@ type RoutedHold struct {
 }
 
 type RoutedCloseInput struct {
-	HoldID              string
-	PromptTokens        int64
-	CachedPromptTokens  int64
-	CompletionTokens    int64
-	VideoInput          *VideoInputUsage
-	UseBound            bool
-	UseBoundObserved    bool
-	SettleReason        string
-	SupplierOfferID     string
-	SellerAccountID     string
-	SellerPayoutAddress string
-	SellerEarnedCredits int64
-	Now                 time.Time
+	HoldID             string
+	PromptTokens       int64
+	CachedPromptTokens int64
+	// CacheWritePromptTokens are prompt tokens the upstream wrote to its
+	// prompt cache; part of PromptTokens, disjoint from CachedPromptTokens.
+	CacheWritePromptTokens int64
+	CompletionTokens       int64
+	VideoInput             *VideoInputUsage
+	UseBound               bool
+	UseBoundObserved       bool
+	SettleReason           string
+	SupplierOfferID        string
+	SellerAccountID        string
+	SellerPayoutAddress    string
+	SellerEarnedCredits    int64
+	Now                    time.Time
 }
 
 type RoutedCharge struct {
@@ -306,8 +321,12 @@ type RoutedCharge struct {
 	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
-	UnlimitedApplied          bool   `json:"unlimited_applied,omitempty"`
+	// CacheWritePromptTokens are the prompt tokens priced at
+	// PromptCacheWriteRatePerMtok (0 rate: none were).
+	CacheWritePromptTokens      int64 `json:"cache_write_prompt_tokens,omitempty"`
+	PromptCacheWriteRatePerMtok int64 `json:"prompt_cache_write_rate_per_mtok,omitempty"`
+	WholesaleApplied            bool  `json:"wholesale_applied,omitempty"`
+	UnlimitedApplied            bool  `json:"unlimited_applied,omitempty"`
 	// FreeAccessApplied marks a free access charge (always 0 gross), so
 	// sales and usage views can exclude it from the paid model's figures.
 	FreeAccessApplied         bool   `json:"free_access_applied,omitempty"`
@@ -382,6 +401,9 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		{"routed_holds", "offline_admitted_at", `ALTER TABLE routed_holds ADD COLUMN offline_admitted_at TEXT NOT NULL DEFAULT ''`},
 		{"routed_holds", "free_access_applied", `ALTER TABLE routed_holds ADD COLUMN free_access_applied INTEGER NOT NULL DEFAULT 0 CHECK(free_access_applied IN (0,1))`},
 		{"routed_billing_charges", "free_access_applied", `ALTER TABLE routed_billing_charges ADD COLUMN free_access_applied INTEGER NOT NULL DEFAULT 0 CHECK(free_access_applied IN (0,1))`},
+		{"routed_holds", "prompt_cache_write_ppm", `ALTER TABLE routed_holds ADD COLUMN prompt_cache_write_ppm INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_write_ppm >= 0)`},
+		{"routed_billing_charges", "cache_write_prompt_tokens", `ALTER TABLE routed_billing_charges ADD COLUMN cache_write_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_write_prompt_tokens >= 0)`},
+		{"routed_billing_charges", "prompt_cache_write_rate_per_mtok", `ALTER TABLE routed_billing_charges ADD COLUMN prompt_cache_write_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_write_rate_per_mtok >= 0)`},
 	} {
 		exists, err := s.columnExists(ctx, item.table, item.column)
 		if err != nil {
@@ -519,8 +541,45 @@ func effectiveRoutedCacheRate(promptRate, cacheRate int64) int64 {
 // so positive token counts never round down to zero credits and cached tokens
 // never cost more than uncached prompt tokens.
 func ComputeRoutedCredits(promptTokens, cachedPromptTokens, completionTokens int64, rate RateCardEntry, multiplierPPM int64) (int64, error) {
+	return ComputeRoutedCreditsWithCacheWrite(promptTokens, cachedPromptTokens, 0, completionTokens, rate, 0, multiplierPPM)
+}
+
+// maxRoutedCacheWritePPM bounds an admission's cache-write multiple (10x).
+const maxRoutedCacheWritePPM int64 = 10_000_000
+
+// RoutedCacheWriteRate is the cache-write rate of a prompt rate under a
+// hold's cache-write multiple, rounded up; the prompt rate itself when the
+// multiple is unset (0) or not above 1x.
+func RoutedCacheWriteRate(promptRate, writePPM int64) int64 {
+	if promptRate <= 0 || writePPM <= globalMultiplierDenom {
+		return promptRate
+	}
+	n := new(big.Int).Mul(big.NewInt(promptRate), big.NewInt(writePPM))
+	d := big.NewInt(globalMultiplierDenom)
+	n.Add(n, new(big.Int).Sub(d, big.NewInt(1)))
+	n.Quo(n, d)
+	return clampBigInt64(n)
+}
+
+// routedBoundRate is the rate a hold's bound reserves at: every prompt
+// token at the cache-write rate when the request may write the prompt
+// cache, since any prompt token may turn out to be a write.
+func routedBoundRate(rate RateCardEntry, writePPM int64) RateCardEntry {
+	out := RateCardEntry{
+		PromptCreditsPerMtok:     RoutedCacheWriteRate(rate.PromptCreditsPerMtok, writePPM),
+		CompletionCreditsPerMtok: rate.CompletionCreditsPerMtok,
+	}
+	return out
+}
+
+// ComputeRoutedCreditsWithCacheWrite is ComputeRoutedCredits with a third
+// prompt class: cacheWriteTokens (part of promptTokens, disjoint from the
+// cached ones) priced at cacheWriteRate, which is never below the prompt
+// rate (a 0 or lower rate prices them as plain prompt tokens).
+func ComputeRoutedCreditsWithCacheWrite(promptTokens, cachedPromptTokens, cacheWriteTokens, completionTokens int64, rate RateCardEntry, cacheWriteRate, multiplierPPM int64) (int64, error) {
 	if promptTokens < 0 || promptTokens > maxBillableTokens ||
 		cachedPromptTokens < 0 || cachedPromptTokens > promptTokens ||
+		cacheWriteTokens < 0 || cacheWriteTokens > promptTokens-cachedPromptTokens ||
 		completionTokens < 0 || completionTokens > maxBillableTokens {
 		return 0, fmt.Errorf("%w: token count out of range", ErrRoutedInvalid)
 	}
@@ -528,9 +587,11 @@ func ComputeRoutedCredits(promptTokens, cachedPromptTokens, completionTokens int
 		return 0, fmt.Errorf("%w: non-positive rate or multiplier", ErrRoutedInvalid)
 	}
 	effectiveCacheRate := effectiveRoutedCacheRate(rate.PromptCreditsPerMtok, rate.PromptCacheHitCreditsPerMtok)
-	uncachedPrompt := promptTokens - cachedPromptTokens
+	effectiveWriteRate := max(cacheWriteRate, rate.PromptCreditsPerMtok)
+	uncachedPrompt := promptTokens - cachedPromptTokens - cacheWriteTokens
 	n := new(big.Int).Mul(big.NewInt(uncachedPrompt), big.NewInt(rate.PromptCreditsPerMtok))
 	n.Add(n, new(big.Int).Mul(big.NewInt(cachedPromptTokens), big.NewInt(effectiveCacheRate)))
+	n.Add(n, new(big.Int).Mul(big.NewInt(cacheWriteTokens), big.NewInt(effectiveWriteRate)))
 	n.Add(n, new(big.Int).Mul(big.NewInt(completionTokens), big.NewInt(rate.CompletionCreditsPerMtok)))
 	n.Mul(n, big.NewInt(multiplierPPM))
 	d := big.NewInt(1_000_000_000_000)
@@ -699,11 +760,16 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	if in.Now.IsZero() {
 		in.Now = time.Now().UTC()
 	}
+	if in.PromptCacheWritePPM != 0 && (in.PromptCacheWritePPM < globalMultiplierDenom || in.PromptCacheWritePPM > maxRoutedCacheWritePPM) {
+		return RoutedHold{}, fmt.Errorf("%w: prompt cache write multiple out of range", ErrRoutedInvalid)
+	}
 	day := admissionDay(AllowanceAdmission{Day: strings.TrimSpace(in.Day), Now: in.Now})
-	rate := RateCardEntry{
+	// rate is the list rate the bound reserves at: with possible cache
+	// writes, every prompt token at the cache-write rate.
+	rate := routedBoundRate(RateCardEntry{
 		PromptCreditsPerMtok:     in.PromptRatePerMtok,
 		CompletionCreditsPerMtok: in.CompletionRateMtok,
-	}
+	}, in.PromptCacheWritePPM)
 	var textBoundCredits int64
 	if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
 		var err error
@@ -839,10 +905,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					var wsTextBound int64
 					if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
 						var err error
-						wsTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
+						wsTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, routedBoundRate(RateCardEntry{
 							PromptCreditsPerMtok:     chosenRate.PromptCreditsPerMtok,
 							CompletionCreditsPerMtok: chosenRate.CompletionCreditsPerMtok,
-						}, chosenMult)
+						}, in.PromptCacheWritePPM), chosenMult)
 						if err != nil {
 							return err
 						}
@@ -861,6 +927,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 		}
 
+		// boundPromptRate tracks the prompt rate used to size effectiveBound
+		// (scaled when a long-context prefill tier applies) while
+		// effectivePromptRate stays at the base rate stored on the hold.
+		boundPromptRate := effectivePromptRate
 		if !unlimitedApplied && in.MaxPromptTokens > 0 {
 			if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 {
 				curRate := RateCardEntry{
@@ -873,10 +943,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					var scaledTextBound int64
 					if in.MaxPromptTokens > 0 || effectiveMaxOutputTokens > 0 {
 						var err error
-						scaledTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, effectiveMaxOutputTokens, RateCardEntry{
+						scaledTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, effectiveMaxOutputTokens, routedBoundRate(RateCardEntry{
 							PromptCreditsPerMtok:     scaledRate.PromptCreditsPerMtok,
 							CompletionCreditsPerMtok: scaledRate.CompletionCreditsPerMtok,
-						}, effectiveMultiplierPPM)
+						}, in.PromptCacheWritePPM), effectiveMultiplierPPM)
 						if err != nil {
 							return err
 						}
@@ -888,6 +958,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					// Reserve the worst-case bound while keeping base rates on
 					// the hold so CloseRoutedHold prices actual prompt tokens.
 					effectiveBound = scaledBound
+					boundPromptRate = scaledRate.PromptCreditsPerMtok
 				}
 			}
 		}
@@ -955,11 +1026,19 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 						// override. RoutedFundingAllowance skips prepaid key admission identically
 						// to main (SPEC-052-R006).
 						if remAllow := remainingAllowance(granted, spent, held); granted > 0 && remAllow > 0 {
+							allowRate := rate
+							if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 && in.MaxPromptTokens > 0 {
+								listRate := ApplyLongContextPrefillTier(RateCardEntry{
+									PromptCreditsPerMtok:     in.PromptRatePerMtok,
+									CompletionCreditsPerMtok: in.CompletionRateMtok,
+								}, in.MaxPromptTokens, prefillTiers)
+								allowRate = routedBoundRate(listRate, in.PromptCacheWritePPM)
+							}
 							if clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
 								in.MaxPromptTokens,
 								effectiveMaxOutputTokens,
 								videoBoundCredits,
-								rate,
+								allowRate,
 								in.GlobalMultiplierPPM,
 								remAllow,
 							); ok {
@@ -1010,10 +1089,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 								in.MaxPromptTokens,
 								effectiveMaxOutputTokens,
 								videoBoundCredits,
-								RateCardEntry{
-									PromptCreditsPerMtok:     effectivePromptRate,
+								routedBoundRate(RateCardEntry{
+									PromptCreditsPerMtok:     boundPromptRate,
 									CompletionCreditsPerMtok: effectiveCompletionRate,
-								},
+								}, in.PromptCacheWritePPM),
 								effectiveMultiplierPPM,
 								capCredits,
 							)
@@ -1055,10 +1134,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					in.MaxPromptTokens,
 					effectiveMaxOutputTokens,
 					videoBoundCredits,
-					RateCardEntry{
-						PromptCreditsPerMtok:     effectivePromptRate,
+					routedBoundRate(RateCardEntry{
+						PromptCreditsPerMtok:     boundPromptRate,
 						CompletionCreditsPerMtok: effectiveCompletionRate,
-					},
+					}, in.PromptCacheWritePPM),
 					effectiveMultiplierPPM,
 					remAllow,
 				)
@@ -1099,14 +1178,14 @@ INSERT INTO routed_holds (
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
     wholesale_applied, unlimited_applied, unlimited_provisional_units,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
-    status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+    prompt_cache_write_ppm, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
 			in.MaxPromptTokens, effectiveMaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
 			wholesaleAppliedInt, unlimitedAppliedInt, unlimitedProvisional,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
-			createdAt); err != nil {
+			in.PromptCacheWritePPM, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
 		}
 		// SPEC-052-R006: a no-op unless a prepaid admission prepared a key.
@@ -1153,6 +1232,7 @@ INSERT INTO routed_holds (
 			PromptCacheHitRatePerMtok:   effectiveCacheRate,
 			CompletionRateMtok:          effectiveCompletionRate,
 			GlobalMultiplierPPM:         effectiveMultiplierPPM,
+			PromptCacheWritePPM:         in.PromptCacheWritePPM,
 			WholesaleApplied:            wholesaleApplied,
 			UnlimitedApplied:            unlimitedApplied,
 			UnlimitedAgents:             unlimitedAgents,
@@ -1371,6 +1451,11 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	in.VideoRateCardSHA256 = strings.TrimSpace(in.VideoRateCardSHA256)
 	invalid := func(msg string) (RoutedHold, string, error) {
 		return RoutedHold{}, RoutedLateAdmitOutcomeInvalid, fmt.Errorf("%w: %s", ErrRoutedInvalid, msg)
+	}
+	// An offline admit never forwards prompt-cache breakpoints (the gateway
+	// drops them before an offline admit), so its bound has no cache-write room.
+	if in.PromptCacheWritePPM != 0 {
+		return invalid("cache_write is not accepted on late admit")
 	}
 	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
@@ -1705,6 +1790,7 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 
 		promptTok := in.PromptTokens
 		cachedTok := in.CachedPromptTokens
+		writeTok := in.CacheWritePromptTokens
 		compTok := in.CompletionTokens
 		effectiveCacheRate := effectiveRoutedCacheRate(hold.PromptRatePerMtok, hold.PromptCacheHitRatePerMtok)
 		closePromptRate := hold.PromptRatePerMtok
@@ -1714,6 +1800,7 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			videoUnits     int64
 			videoCredits   int64
 			visualDeducted int64
+			closeWriteRate int64
 		)
 		if hold.VideoPricingMode == "" && in.VideoInput != nil {
 			return fmt.Errorf("%w: video_input supplied for non-video hold", ErrRoutedInvalid)
@@ -1730,6 +1817,7 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 				cachedTok = 0
 				compTok = hold.MaxOutputTokens
 			}
+			writeTok = 0
 			videoUnits = hold.VideoMaxUnits
 			videoCredits = hold.VideoBoundCredits
 			grossCredits = hold.BoundCredits
@@ -1783,6 +1871,9 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 				}
 				promptTok, cachedTok, visualDeducted = DeductVisualTokensFromPrompt(promptTok, cachedTok, reportedVisual, includedInPrompt)
 			}
+			// Cache-write tokens are part of the prompt and disjoint from
+			// the cached ones.
+			writeTok = min(max(writeTok, 0), promptTok-cachedTok)
 			closeRate := RateCardEntry{
 				PromptCreditsPerMtok:     closePromptRate,
 				CompletionCreditsPerMtok: hold.CompletionRateMtok,
@@ -1795,7 +1886,11 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 					closeCacheRate = closeRate.EffectivePromptCacheHitCreditsPerMtok()
 				}
 			}
-			computedText, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, closeRate, hold.GlobalMultiplierPPM)
+			// The hold's cache-write multiple applies to the prompt rate
+			// in force (wholesale or long-context tier included); without
+			// one, cache writes price as plain prompt tokens.
+			closeWriteRate = RoutedCacheWriteRate(closePromptRate, hold.PromptCacheWritePPM)
+			computedText, err := ComputeRoutedCreditsWithCacheWrite(promptTok, cachedTok, writeTok, compTok, closeRate, closeWriteRate, hold.GlobalMultiplierPPM)
 			if err != nil {
 				return err
 			}
@@ -1849,6 +1944,11 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		if hold.FreeAccessApplied {
 			freeAccessAppliedInt = 1
 		}
+		// The cache-write rate is recorded only with the tokens it priced.
+		storedWriteRate := closeWriteRate
+		if writeTok <= 0 {
+			writeTok, storedWriteRate = 0, 0
+		}
 		res, err := conn.ExecContext(ctx, `
 INSERT INTO routed_billing_charges (
     hold_id, request_id, account_id, model, normalized_model, funding, day,
@@ -1856,14 +1956,16 @@ INSERT INTO routed_billing_charges (
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
     wholesale_applied, unlimited_applied, free_access_applied,
     video_pricing_mode, video_billed_units, video_unit_rate, video_credits, video_visual_tokens_deducted,
+    cache_write_prompt_tokens, prompt_cache_write_rate_per_mtok,
     provider_share_bps, gross_credits, provider_credits, operator_credits,
     settle_reason, charged_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
 			hold.HoldID, hold.RequestID, hold.AccountID, hold.Model, hold.NormalizedModel, hold.Funding, hold.Day,
 			promptTok, compTok, cachedTok,
 			closePromptRate, closeCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
 			wholesaleAppliedInt, unlimitedAppliedInt, freeAccessAppliedInt,
 			hold.VideoPricingMode, videoUnits, hold.VideoUnitRate, videoCredits, visualDeducted,
+			writeTok, storedWriteRate,
 			grossCredits, grossCredits, in.SettleReason, chargedAt)
 		if err != nil {
 			return fmt.Errorf("routed billing: insert charge: %w", err)
@@ -2007,39 +2109,41 @@ INSERT INTO routed_charge_suppliers (
 			}
 		}
 		out = RoutedCharge{
-			ChargeID:                  chargeID,
-			HoldID:                    hold.HoldID,
-			RequestID:                 hold.RequestID,
-			AccountID:                 hold.AccountID,
-			Model:                     hold.Model,
-			NormalizedModel:           hold.NormalizedModel,
-			Funding:                   hold.Funding,
-			Day:                       hold.Day,
-			PromptTokens:              promptTok,
-			CompletionTokens:          compTok,
-			CachedPromptTokens:        cachedTok,
-			PromptRatePerMtok:         closePromptRate,
-			PromptCacheHitRatePerMtok: closeCacheRate,
-			CompletionRateMtok:        hold.CompletionRateMtok,
-			GlobalMultiplierPPM:       hold.GlobalMultiplierPPM,
-			WholesaleApplied:          hold.WholesaleApplied,
-			UnlimitedApplied:          hold.UnlimitedApplied,
-			FreeAccessApplied:         hold.FreeAccessApplied,
-			VideoPricingMode:          hold.VideoPricingMode,
-			VideoBilledUnits:          videoUnits,
-			VideoUnitRate:             hold.VideoUnitRate,
-			VideoCredits:              videoCredits,
-			VideoVisualTokensDeducted: visualDeducted,
-			ProviderShareBps:          0,
-			GrossCredits:              grossCredits,
-			USDCChargeCredits:         usdcCharge,
-			ProviderCredits:           0,
-			OperatorCredits:           grossCredits,
-			SupplierOfferID:           supplierOfferID,
-			SellerEarnedCredits:       sellerEarnedCredits,
-			OverdraftCredits:          overdraftCredits,
-			SettleReason:              in.SettleReason,
-			ChargedAt:                 chargedAt,
+			ChargeID:                    chargeID,
+			HoldID:                      hold.HoldID,
+			RequestID:                   hold.RequestID,
+			AccountID:                   hold.AccountID,
+			Model:                       hold.Model,
+			NormalizedModel:             hold.NormalizedModel,
+			Funding:                     hold.Funding,
+			Day:                         hold.Day,
+			PromptTokens:                promptTok,
+			CompletionTokens:            compTok,
+			CachedPromptTokens:          cachedTok,
+			PromptRatePerMtok:           closePromptRate,
+			PromptCacheHitRatePerMtok:   closeCacheRate,
+			CompletionRateMtok:          hold.CompletionRateMtok,
+			GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
+			CacheWritePromptTokens:      writeTok,
+			PromptCacheWriteRatePerMtok: storedWriteRate,
+			WholesaleApplied:            hold.WholesaleApplied,
+			UnlimitedApplied:            hold.UnlimitedApplied,
+			FreeAccessApplied:           hold.FreeAccessApplied,
+			VideoPricingMode:            hold.VideoPricingMode,
+			VideoBilledUnits:            videoUnits,
+			VideoUnitRate:               hold.VideoUnitRate,
+			VideoCredits:                videoCredits,
+			VideoVisualTokensDeducted:   visualDeducted,
+			ProviderShareBps:            0,
+			GrossCredits:                grossCredits,
+			USDCChargeCredits:           usdcCharge,
+			ProviderCredits:             0,
+			OperatorCredits:             grossCredits,
+			SupplierOfferID:             supplierOfferID,
+			SellerEarnedCredits:         sellerEarnedCredits,
+			OverdraftCredits:            overdraftCredits,
+			SettleReason:                in.SettleReason,
+			ChargedAt:                   chargedAt,
 		}
 		newOverdraft = overdraftCredits
 		return nil
@@ -2201,7 +2305,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        wholesale_applied, unlimited_applied,
        video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
-       status, created_at, closed_at, offline, offline_admitted_at, free_access_applied
+       status, created_at, closed_at, offline, offline_admitted_at, free_access_applied, prompt_cache_write_ppm
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
@@ -2209,7 +2313,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
 		&wholesaleAppliedInt, &unlimitedAppliedInt,
 		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
-		&h.Status, &h.CreatedAt, &closed, &offlineInt, &h.OfflineAdmittedAt, &freeAccessInt,
+		&h.Status, &h.CreatedAt, &closed, &offlineInt, &h.OfflineAdmittedAt, &freeAccessInt, &h.PromptCacheWritePPM,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoutedHold{}, false, nil
@@ -2246,6 +2350,7 @@ SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized
        c.prompt_rate_per_mtok, c.prompt_cache_hit_rate_per_mtok, c.completion_rate_per_mtok, c.global_multiplier_ppm,
        c.wholesale_applied, c.unlimited_applied, c.free_access_applied,
        c.video_pricing_mode, c.video_billed_units, c.video_unit_rate, c.video_credits, c.video_visual_tokens_deducted,
+       c.cache_write_prompt_tokens, c.prompt_cache_write_rate_per_mtok,
        c.provider_share_bps, c.gross_credits,
        CASE WHEN c.funding = 'prepaid' THEN COALESCE(
            s.usdc_charge_credits,
@@ -2269,6 +2374,7 @@ SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized
 		&c.PromptRatePerMtok, &c.PromptCacheHitRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
 		&wholesaleAppliedInt, &unlimitedAppliedInt, &freeAccessAppliedInt,
 		&c.VideoPricingMode, &c.VideoBilledUnits, &c.VideoUnitRate, &c.VideoCredits, &c.VideoVisualTokensDeducted,
+		&c.CacheWritePromptTokens, &c.PromptCacheWriteRatePerMtok,
 		&c.ProviderShareBps, &c.GrossCredits, &c.USDCChargeCredits, &c.ProviderCredits, &c.OperatorCredits,
 		&c.SupplierOfferID, &c.SellerEarnedCredits,
 		&c.OverdraftCredits,

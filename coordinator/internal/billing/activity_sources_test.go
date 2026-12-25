@@ -96,7 +96,7 @@ func TestRoutedCacheSavingsRejectsUnreproducedCharge(t *testing.T) {
 		{"restated", 2000, 1000, 500, 2749, 10000, nil},
 		{"cached over prompt", 10, 11, 0, 0, 10000, nil},
 	} {
-		got := routedCacheSavings(tc.prompt, tc.cached, tc.completion, 1000000, 250000, 3000000, 1000000, 0, tc.bound, tc.gross)
+		got := routedCacheSavings(tc.prompt, tc.cached, 0, tc.completion, 1000000, 250000, 0, 3000000, 1000000, 0, tc.bound, tc.gross)
 		if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
 			t.Errorf("%s: savings = %v, want %v", tc.name, got, tc.want)
 		}

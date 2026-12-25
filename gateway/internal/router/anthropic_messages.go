@@ -111,6 +111,28 @@ type anthropicNativeHints struct {
 	assistantThinkingBlocks map[int][]map[string]any
 }
 
+// carriesCacheControl reports whether any hinted block carries a buyer
+// cache_control breakpoint (thinking blocks included).
+func (h *anthropicNativeHints) carriesCacheControl() bool {
+	if h == nil {
+		return false
+	}
+	if anthropicBlocksCarryCacheControl(h.systemBlocks) {
+		return true
+	}
+	for _, hint := range h.msgCacheControls {
+		if anthropicBlocksCarryCacheControl(hint.blocks) {
+			return true
+		}
+	}
+	for _, tb := range h.assistantThinkingBlocks {
+		if anthropicBlocksCarryCacheControl(tb) {
+			return true
+		}
+	}
+	return false
+}
+
 type anthropicMessageCacheHint struct {
 	// blocks holds structured text blocks with optional cache_control when a
 	// user/tool message had cache_control on one or more blocks.

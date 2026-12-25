@@ -1,7 +1,11 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.194 (2026-12-25, routed tool allowlist)
+**Version:** 0.9.195 (2026-12-25, routed prompt-cache write billing)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.195 (2026-12-25):** Routed prompt-cache write billing (split Part B of #546).
+
+- **Cache writes:** when a routed `/v1/messages` request forwards `cache_control` breakpoints to a Claude upstream (§5.4a, v0.9.111), prompt tokens the upstream reports as written to its cache (`cache_creation_input_tokens`) bill at 1.25x the prompt rate (the usual price of a five-minute Claude cache write; `ttl` is not forwarded) instead of the input rate. The gateway sends `cache_write: true` at admit only when breakpoints will be forwarded, and the hold reserves every prompt token at the write rate (up to 25% higher reservation); requests without breakpoints and non-Claude routes are unchanged. Cache-read tokens keep the cache-hit rate. The close carries `cache_write_prompt_tokens` (journaled for redrives). Breakpoints are dropped for any hold without a write rate (offline admit, zero multiple, or older strict coordinator rejecting `cache_write`); if rebuilding without breakpoints fails, the gateway closes any hold and fails closed with `503`. If a close compat retry drops a nonzero `cache_write_prompt_tokens` on `400 invalid_request_body`, the gateway logs a warning and increments `routedCloseCompatCacheWriteDrops`. Deploy coordinator before gateway.
 
 **Change log v0.9.194 (2026-12-25):** Routed tool allowlist (split Part A of #546).
 
@@ -2827,8 +2831,8 @@ afresh. Tool-level `cache_control` is never forwarded on any routed surface, and
 with no credential scope forwards no breakpoints. The per-route opt-out may be
 set in the signed route snapshot or in the host configuration; the host can only
 turn the passthrough off. Breakpoints are stripped without dropping message text on
-OpenAI-compatible upstreams. Cache-write tokens are billed at the model's input
-rate. Response `usage` surfaces both
+OpenAI-compatible upstreams. Cache-write tokens are billed at the model's
+cache-write rate (v0.9.195: 1.25x the input rate). Response `usage` surfaces both
 `cache_creation_input_tokens` and `cache_read_input_tokens` in non-streaming
 bodies and streaming `message_start` / `message_delta` events. Assistant
 `thinking` (with `signature`) and `redacted_thinking` (`data`) blocks round-trip

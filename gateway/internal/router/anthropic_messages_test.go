@@ -2312,7 +2312,7 @@ func TestAnthropicMessagesToolResultImagesForTextOnlyAndVisionRoutedModels(t *te
 		case routedBillingAdmitPath:
 			var req routedBillingAdmitRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{HoldID: "hold-" + req.RequestID, BoundCredits: 1000, Funding: "prepaid", Day: req.Day})
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{HoldID: "hold-" + req.RequestID, BoundCredits: 1000, Funding: "prepaid", Day: req.Day, PromptCacheWritePPM: testCacheWritePPM(req)})
 		case routedBillingClosePath:
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		default:
@@ -2756,7 +2756,7 @@ func TestAnthropicMessagesToolResultImagesMixedFallbackTrustAndCoordinator(t *te
 		case routedBillingAdmitPath:
 			var req routedBillingAdmitRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{HoldID: "hold-" + req.RequestID, BoundCredits: 1000, Funding: "prepaid", Day: req.Day})
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{HoldID: "hold-" + req.RequestID, BoundCredits: 1000, Funding: "prepaid", Day: req.Day, PromptCacheWritePPM: testCacheWritePPM(req)})
 		case routedBillingClosePath:
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		default:

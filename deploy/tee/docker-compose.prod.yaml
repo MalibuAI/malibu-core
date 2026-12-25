@@ -199,8 +199,16 @@ x-malibu-templates:
         replay_max_bytes_per_account: 4194304
         algorithms:
           - x25519-hkdf-sha256-a256gcm-v1
+      # SPEC-049-R020: the operator selected the 0.11.0 code_bound_attested
+      # disclosure set (split-engine mode). Any prod deploy of this file turns
+      # it on. Do not deploy it until R020 step 3 is recorded (clients that
+      # accept both sets in use; 0.11.0 tried outside production) and the
+      # gateway image is built from a commit that has the matching /privacy
+      # page (PR 587) or later. Rolling back to 0.5.0 also needs
+      # TestProdComposeSelectsCodeBoundDisclosureV0110 and the prod hash updated.
       privacy_class:
         enabled: true
+        code_bound_disclosure_strings: "0.11.0"
       trusted_pools:
         rejection_timing_floor_ms: 150
         enabled: true

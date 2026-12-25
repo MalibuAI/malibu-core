@@ -160,6 +160,8 @@ func newRoutedBillingHandler(ctx context.Context, cfg *config.Config, store *bil
 		SellerTransferVerifier:  verifier,
 		SellerTreasuryAddress:   treasuryAddr,
 		LateAdmit:               cfg.RoutedBilling.LateAdmit,
+		RequireSellerBinding:    cfg.RoutedBilling.RequireSellerBinding,
+		OnSellerBinding:         gwMetrics.holdSellerCounter(),
 		Logger:                  subLogger,
 	}, sellerLedgerForRoutes(cfg, store))
 	var flusherDone <-chan struct{}

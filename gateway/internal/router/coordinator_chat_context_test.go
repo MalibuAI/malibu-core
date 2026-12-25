@@ -83,7 +83,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"media_pricing.go:fetchMediaRateCard":                             true, // GET the coordinator media rate card (unsigned, display prices)
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
 		"router_backend.go:newRoutedChatRequest":                          true, // POST configured outbound router backend
-		"router_backend.go:doCoordinatorBillingJSON":                      true, // POST/GET coordinator /internal/{routed,media}-billing/*
+		"router_backend.go:doCoordinatorBillingJSONWithBearer":            true, // POST/GET coordinator /internal/{routed,media}-billing/* and /internal/seller-ledger/hold-seller
 		"media_images.go:callImageUpstream":                               true, // POST configured image upstream /v1/images/*
 		"media_audio.go:callAudioUpstream":                                true, // POST configured voice upstream (speech, transcription)
 		"media_videos.go:createUpstreamVideo":                             true, // POST configured video upstream /v1/videos

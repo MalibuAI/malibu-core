@@ -1584,6 +1584,23 @@ func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedB
 		out = routedBillingCloseResponse{}
 		err = s.callRoutedBillingJSON(ctx, routedBillingClosePath, compatReq, &out)
 	}
+	// routed_hold_seller_mismatch leaves the hold active (unlike other 409s).
+	// Retry once without seller fields so actual buyer usage settles cleanly
+	// instead of stalling until the reaper closes at BoundCredits.
+	if err != nil && err.RawStatus == http.StatusConflict && err.RawCode == "routed_hold_seller_mismatch" &&
+		(req.SupplierOfferID != "" || req.SellerAccountID != "" || req.SellerPayoutAddress != "") {
+		slog.Warn("routed billing close hit seller mismatch; retrying without seller attribution",
+			"hold_id", req.HoldID,
+			"offer_id", req.SupplierOfferID,
+			"settle_reason", req.SettleReason,
+		)
+		noSeller := req
+		noSeller.SupplierOfferID = ""
+		noSeller.SellerAccountID = ""
+		noSeller.SellerPayoutAddress = ""
+		noSeller.SellerEarnedCredits = 0
+		return s.closeRoutedBillingWithResponse(ctx, noSeller)
+	}
 	return out, err
 }
 
@@ -1602,6 +1619,12 @@ type coordinatorBillingCall struct {
 // buyer listener with the gateway service token, without redirects, and
 // reads at most maxBody bytes of the answer.
 func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path string, payload any, timeout time.Duration, maxBody int64) coordinatorBillingCall {
+	return s.doCoordinatorBillingJSONWithBearer(ctx, method, path, payload, timeout, maxBody, s.cfg.Coordinator.UpstreamCoordinatorBearer())
+}
+
+// doCoordinatorBillingJSONWithBearer is doCoordinatorBillingJSON with the
+// given gateway credential (the payout credential for seller-ledger routes).
+func (s *Server) doCoordinatorBillingJSONWithBearer(ctx context.Context, method, path string, payload any, timeout time.Duration, maxBody int64, bearer string) coordinatorBillingCall {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	if base == "" {
 		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
@@ -1620,7 +1643,7 @@ func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path stri
 	if err != nil {
 		return coordinatorBillingCall{transportFailed: true, neverConnected: true}
 	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	req.Header.Set("Authorization", "Bearer "+bearer)
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -4405,7 +4428,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeResp, cErr = s.closeRoutedBillingWithResponse(context.Background(), reqBody)
 			if cErr == nil {
 				lastCloseResp = closeResp
-				if sellerAttributed {
+				if sellerAttributed && servedSeller.attributable {
 					s.recordSellerSpend(sellerRoute, servedSeller, closeResp.GrossCredits)
 				}
 			}
@@ -4910,6 +4933,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if sv != nil {
 			servedSeller = sv
+			// Who is paid is recorded on the hold before any seller output
+			// reaches the buyer; the close may only name this seller.
+			sv.attributable = s.recordHoldSeller(r.Context(), admitResp.HoldID, sv)
 			defer sv.done()
 			defer func() {
 				if sellerOutcome.set {

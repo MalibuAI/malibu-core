@@ -52,7 +52,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "1dfc2342c37e2d6ab04644bb44ce02ae4193afbe2b9673ca3886722d1a8e7578",
+      "spec_sha256": "145f8947eff67aaf778fa40e9ca59b33863202c6d321c853dd275c0dce93b9d2",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "dc08a155b4578d40736a06961ddd77c7ad2f4bfe95908efd23f436bc5db39f9d",
       "modeled_files": [
@@ -125,7 +125,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "329c8fc863d00c28833d43b1f87c500d2dd5ed83f7317cd49f7aaac6215d0b5e",
+      "spec_sha256": "414af1841ec8eb0cec44dffd870757a3a798ae2de48455842137d12885007de1",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -156,6 +156,7 @@
         "coordinator/internal/billing/allowance_day_totals.go",
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/routed_hold_seller.go",
         "coordinator/internal/billing/routed_late_admit_classes.go",
         "coordinator/internal/billing/media_billing.go",
         "coordinator/internal/billing/hold_funding.go",
@@ -281,7 +282,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "5231392f62822a8943aa88667e1675a92b0a990146dd3237530ba2a6fc02e060",
+      "spec_sha256": "343bfba9d77253d2ff8402849b6656a5d5dcb434a72803f42dba6323c4a6c1d3",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -293,6 +294,7 @@
         "coordinator/internal/billing/seller_promote.go",
         "coordinator/internal/config/seller_ledger.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/routed_hold_seller.go",
         "coordinator/internal/eip55/eip55.go",
         "coordinator/internal/payout/base_transfer_verifier.go",
         "coordinator/internal/payout/seller_worker.go",
@@ -306,7 +308,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "e413fba1de8e7b46efb05a4bfea89420630bbf8da6cb06aac43c6e4090747102",
+      "spec_sha256": "7a89ec83390f026ecba80579b1b0cb6f21686a9a62d1e63573cc932b269855ca",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "1257f3ec863b1f4a6c5602cde463b9c7aa344311cf81ec86b62e2b7d03591760",
       "modeled_files": [

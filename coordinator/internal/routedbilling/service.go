@@ -58,7 +58,47 @@ type Config struct {
 	SellerPayoutLimits      billing.SellerPayoutLimits
 	// LateAdmit is routed_billing.late_admit (SPEC-005 §2.1d item 6).
 	LateAdmit config.RoutedLateAdmitConfig
-	Logger    zerolog.Logger
+	// RequireSellerBinding is routed_billing.require_seller_binding: a close
+	// that names a seller on a hold with no recorded seller is refused.
+	RequireSellerBinding bool
+	// OnSellerBinding, when set, counts each hold-seller record and each
+	// close that names a seller, by outcome ("recorded", "matched",
+	// "legacy_unbound", "mismatch").
+	OnSellerBinding func(outcome string)
+	Logger          zerolog.Logger
+}
+
+// Seller binding outcomes counted through Config.OnSellerBinding.
+const (
+	SellerBindingRecorded = "recorded"
+	SellerBindingMismatch = "mismatch"
+)
+
+func (s *Service) countSellerBinding(outcome string) {
+	if outcome != "" && s.cfg.OnSellerBinding != nil {
+		s.cfg.OnSellerBinding(outcome)
+	}
+}
+
+// logSellerMismatch records a refused seller: the hold, what differed and
+// both sides. Seller and offer ids are not secrets; no credential is logged.
+func (s *Service) logSellerMismatch(err error, route string) {
+	var me *billing.RoutedSellerMismatchError
+	if !errors.As(err, &me) {
+		return
+	}
+	s.cfg.Logger.Warn().
+		Str("event", "routed_seller_mismatch").
+		Str("route", route).
+		Str("hold_id", me.HoldID).
+		Str("reason", me.Reason).
+		Str("bound_offer_id", me.Bound.SupplierOfferID).
+		Str("bound_seller_account_id", me.Bound.SellerAccountID).
+		Str("bound_payout_address", me.Bound.PayoutAddress).
+		Str("requested_offer_id", me.Requested.SupplierOfferID).
+		Str("requested_seller_account_id", me.Requested.SellerAccountID).
+		Str("requested_payout_address", me.Requested.PayoutAddress).
+		Msg("routed hold seller refused: it does not match the seller recorded on the hold")
 }
 
 const (
@@ -451,6 +491,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
@@ -805,10 +846,15 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		SellerAccountID:        req.SellerAccountID,
 		SellerPayoutAddress:    req.SellerPayoutAddress,
 		SellerEarnedCredits:    req.SellerEarnedCredits,
+		RequireSellerBinding:   s.cfg.RequireSellerBinding,
 		Now:                    s.now(),
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, billing.ErrRoutedSellerMismatch):
+			s.logSellerMismatch(err, "close")
+			s.countSellerBinding(SellerBindingMismatch)
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_seller_mismatch", "Seller does not match the seller recorded on the hold")
 		case errors.Is(err, billing.ErrRoutedHoldNotFound):
 			writeError(w, http.StatusNotFound, "invalid_request_error", "routed_hold_not_found", "Routed hold not found")
 		case errors.Is(err, billing.ErrRoutedHoldConflict):
@@ -820,6 +866,14 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
 		}
 		return
+	}
+	s.countSellerBinding(charge.SellerBinding)
+	if charge.SellerBinding == billing.RoutedSellerBindingLegacy {
+		s.cfg.Logger.Info().
+			Str("event", "routed_seller_legacy_close").
+			Str("hold_id", charge.HoldID).
+			Str("supplier_offer_id", charge.SupplierOfferID).
+			Msg("routed close named a seller on a hold with no recorded seller (accepted: routed_billing.require_seller_binding is off)")
 	}
 	writeJSON(w, http.StatusOK, closeResponse{
 		ChargeID:                    charge.ChargeID,

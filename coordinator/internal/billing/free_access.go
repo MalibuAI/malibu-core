@@ -314,7 +314,7 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 				return err
 			}
 			if global >= cfg.GlobalDailyRequests {
-				s.logFreeAccessCapOnce(day, global)
+				s.logFreeAccessCapOnce(day, freeAccessGlobalAccount, global)
 				return ErrFreeAccessGlobalLimit
 			}
 			acctCap = cfg.PerAccountDailyRequests
@@ -354,7 +354,7 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 				return err
 			}
 			if tierUsed >= tierGlobalCap {
-				s.logFreeAccessCapOnce(day, tierUsed)
+				s.logFreeAccessCapOnce(day, freeAccessTierKey(acctTier), tierUsed)
 				return ErrFreeAccessGlobalLimit
 			}
 			modelUsed, err = freeAccessCountTx(ctx, conn, day, freeAccessModelKey(modelCfg.Model))
@@ -362,7 +362,7 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 				return err
 			}
 			if modelUsed >= modelGlobalCap {
-				s.logFreeAccessCapOnce(day, modelUsed)
+				s.logFreeAccessCapOnce(day, freeAccessModelKey(modelCfg.Model), modelUsed)
 				return ErrFreeAccessGlobalLimit
 			}
 			global, err = freeAccessCountTx(ctx, conn, day, freeAccessGlobalAccount)
@@ -370,7 +370,7 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 				return err
 			}
 			if global >= cfg.EffectiveGlobalDailyRequests() {
-				s.logFreeAccessCapOnce(day, global)
+				s.logFreeAccessCapOnce(day, freeAccessGlobalAccount, global)
 				return ErrFreeAccessGlobalLimit
 			}
 		}
@@ -459,15 +459,32 @@ INSERT INTO routed_holds (
 	return out, err
 }
 
-// logFreeAccessCapOnce logs, once per UTC day, that the global free cap is
-// used up, so operators see exhaustion without querying free_access_usage.
-func (s *Store) logFreeAccessCapOnce(day string, used int64) {
-	prev := s.freeAccessCapLoggedDay.Load()
-	if prev != nil && *prev == day {
-		return
-	}
-	d := day
-	if s.freeAccessCapLoggedDay.CompareAndSwap(prev, &d) {
-		slog.Warn("free access global daily cap reached", "day", day, "requests", used)
+// logFreeAccessCapOnce logs, once per UTC day and scope ("*", "*t:<tier>",
+// "*m:<model>"), that a free cap is used up, so operators see which limit
+// tripped without querying free_access_usage.
+func (s *Store) logFreeAccessCapOnce(day, scope string, used int64) {
+	token := "|" + scope + "|"
+	for {
+		prev := s.freeAccessCapLoggedDay.Load()
+		cur := ""
+		if prev != nil {
+			cur = *prev
+		}
+		if strings.HasPrefix(cur, day+"|") {
+			if strings.Contains(cur, token) || len(cur) > 2048 {
+				return
+			}
+			next := cur + scope + "|"
+			if s.freeAccessCapLoggedDay.CompareAndSwap(prev, &next) {
+				slog.Warn("free access daily cap reached", "day", day, "scope", scope, "requests", used)
+				return
+			}
+			continue
+		}
+		next := day + token
+		if s.freeAccessCapLoggedDay.CompareAndSwap(prev, &next) {
+			slog.Warn("free access daily cap reached", "day", day, "scope", scope, "requests", used)
+			return
+		}
 	}
 }

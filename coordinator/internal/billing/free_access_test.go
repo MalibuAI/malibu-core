@@ -571,3 +571,96 @@ INSERT INTO routed_holds (
 		t.Fatalf("closing pre-deploy legacy hold must not decrement *m:<model>: got %d, want 1", got)
 	}
 }
+
+func TestFreeAccessCounterMetadataAndLateAdmitBoundaries(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	day := freeAccessDay(now)
+
+	// 1. Legacy online + late admit both persist free_access_model_counted=1 and release cleanly from DB.
+	leg := openTestBillingStore(t)
+	leg.SetRoutedLateAdmitEnabled(true)
+	enableFreeAccessForTest(leg, 10, 10)
+	seedFreePlanAccount(t, leg, "acct_leg", "starter", PlanCatalog()[0].PriceCredits, now)
+	hLegOn, err := admitFree(t, leg, "acct_leg", "leg_on", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateLeg := RoutedLateAdmission{
+		RoutedHoldAdmission: freeAdmission("acct_leg", "leg_late", now),
+		OfflineAdmittedAt:   now,
+		CapCredits:          1_000_000,
+		OfflineClass:        RoutedOfflineClassFreeAccess,
+	}
+	lateLeg.HoldID = "rh_44444444444444444444444444444444"
+	hLegLate, err := leg.LateAdmitRoutedHold(ctx, lateLeg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hid := range []string{hLegOn.HoldID, hLegLate.HoldID} {
+		var counted int
+		var tier string
+		if err := leg.db.QueryRowContext(ctx, `SELECT free_access_model_counted, free_access_tier FROM routed_holds WHERE hold_id = ?`, hid).Scan(&counted, &tier); err != nil {
+			t.Fatal(err)
+		}
+		if counted != 1 || tier != "" {
+			t.Fatalf("legacy hold %s: counted=%d tier=%q, want 1 / empty", hid, counted, tier)
+		}
+		if _, err := leg.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: hid, SettleReason: "free_access_unavailable", Now: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for key, want := range map[string]int64{
+		"acct_leg":                        0,
+		freeAccessGlobalAccount:           0,
+		freeAccessModelKey(freeTestModel): 0,
+	} {
+		if got, _ := freeAccessCountTx(ctx, leg.db, day, key); got != want {
+			t.Fatalf("legacy counter %q after 0-token release = %d, want %d", key, got, want)
+		}
+	}
+
+	// 2. Multi-model late-admit enforces all 4 cap boundaries (account, tier, model, overall).
+	for _, tc := range []struct {
+		name      string
+		setupKey  string
+		setupUsed int64
+	}{
+		{"account_cap", "acct_b", 1},
+		{"tier_cap", freeAccessTierKey(config.FreeAccessTierEntryPaid), 2},
+		{"model_cap", freeAccessModelKey("b-free"), 3},
+		{"global_cap", freeAccessGlobalAccount, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openTestBillingStore(t)
+			st.SetRoutedLateAdmitEnabled(true)
+			st.SetFreeAccessConfig(config.FreeAccessConfig{
+				Enabled:             true,
+				GlobalDailyRequests: 4,
+				Models: []config.FreeAccessModelConfig{
+					{Model: "b-free", PaidModel: "b", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 3},
+				},
+				Tiers: config.FreeAccessTiersConfig{
+					TestDrive:                  config.FreeAccessTierConfig{PerAccountDailyRequests: 1, GlobalDailyRequests: 1},
+					EntryPaid:                  config.FreeAccessTierConfig{PerAccountDailyRequests: 1, GlobalDailyRequests: 2},
+					ProPlus:                    config.FreeAccessTierConfig{PerAccountDailyRequests: 1, GlobalDailyRequests: 2},
+					EntryPaidMinDepositCredits: 5_000_000,
+				},
+			})
+			seedAdditionalPrepaidDeposit(t, st, "acct_b", "n-b", 5_000_000, now)
+			if _, err := st.db.ExecContext(ctx, `INSERT INTO free_access_usage(day, account_id, requests) VALUES (?, ?, ?)`, day, tc.setupKey, tc.setupUsed); err != nil {
+				t.Fatal(err)
+			}
+			la := RoutedLateAdmission{
+				RoutedHoldAdmission: freeModelAdmission("acct_b", "la_"+tc.name, "b-free", false, now),
+				OfflineAdmittedAt:   now,
+				CapCredits:          1_000_000,
+				OfflineClass:        RoutedOfflineClassFreeAccess,
+			}
+			la.HoldID = "rh_55555555555555555555555555555555"
+			if _, err := st.LateAdmitRoutedHold(ctx, la); !errors.Is(err, ErrRoutedLateAdmitNotEligible) {
+				t.Fatalf("%s: want ErrRoutedLateAdmitNotEligible, got %v", tc.name, err)
+			}
+		})
+	}
+}

@@ -80,6 +80,7 @@ func TestFreeAccessMultiModelConfigAndDefaults(t *testing.T) {
 		{"negative_deposit", func(c *FreeAccessConfig) { c.Tiers.EntryPaidMinDepositCredits = -1 }},
 		{"negative_tier_cap", func(c *FreeAccessConfig) { c.Tiers.TestDrive.PerAccountDailyRequests = -1 }},
 		{"excessive_tier_cap", func(c *FreeAccessConfig) { c.Tiers.ProPlus.GlobalDailyRequests = 20_000_000 }},
+		{"paid_model_free_suffix", func(c *FreeAccessConfig) { c.Models[0].PaidModel = "alpha-free" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := base

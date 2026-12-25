@@ -311,6 +311,9 @@ func (c Config) validateFreeAccess() error {
 						return fmt.Errorf("%s.paid_model must be a lowercase public model id; invalid character %q", field, ch)
 					}
 				}
+				if strings.HasSuffix(normalizeFreeAccessModelID(paid), "-free") {
+					return fmt.Errorf("%s.paid_model must not end in -free", field)
+				}
 			}
 		}
 		return nil

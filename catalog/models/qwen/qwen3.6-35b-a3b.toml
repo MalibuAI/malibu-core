@@ -8,7 +8,7 @@ context_window = 262144
 max_output_tokens = 65536
 trust_tier = "routed"
 uncensored = false
-status = "active"
+status = "deprecated"
 
 [capabilities]
 vision = true
@@ -19,8 +19,3 @@ supported_reasoning_efforts = ["low", "medium", "high"]
 reasoning_effort_map = {}
 reasoning_field = "reasoning_content"
 response_format = true
-
-[verification]
-verified_at = "2026-12-10T02:22:45Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
-claims_sha256 = "a15d34f56d0211ce5b5979ff99666e94be6cf4714fa7baf6f6b3d8b704022f69"

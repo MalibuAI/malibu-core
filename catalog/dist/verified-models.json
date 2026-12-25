@@ -201,7 +201,7 @@
       "aliases": [
         "dolphin-mistral-24b-venice-edition"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": true,
       "context_window": 128000,
@@ -294,7 +294,7 @@
         "deepseek-ai/deepseek-v4-flash-0731",
         "tensorfold/deepseek-v4-flash-0731-mxfp4-mlx"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 1048576,
@@ -314,9 +314,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -693,7 +691,7 @@
         "gemma-4-26b-a4b-it",
         "google-gemma-4-26b-a4b-it"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -713,9 +711,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -727,7 +723,7 @@
       "aliases": [
         "llama-3.1-8b-instruct"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 131072,
@@ -743,9 +739,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -758,7 +752,7 @@
         "minimax-m3.1-flash-oq3e-mtp",
         "minimaxai/minimax-m3.1-flash"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 1048576,
@@ -778,9 +772,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -793,7 +785,7 @@
         "llama-3.2-3b-instruct",
         "meta-llama/llama-3.2-3b-instruct"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "apple_silicon",
       "uncensored": false,
       "context_window": 50000,
@@ -809,9 +801,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -823,7 +813,7 @@
       "aliases": [
         "qwen3-8b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "apple_silicon",
       "uncensored": false,
       "context_window": 40960,
@@ -839,9 +829,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -983,7 +971,7 @@
       "aliases": [
         "nemotron-3-nano-30b-a3b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1003,9 +991,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1189,7 +1175,7 @@
       "aliases": [
         "gpt-oss-120b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 131072,
@@ -1209,9 +1195,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1223,7 +1207,7 @@
       "aliases": [
         "gpt-oss-20b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 131072,
@@ -1243,9 +1227,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1297,7 +1279,7 @@
       "aliases": [
         "qwen3-30b-a3b-instruct-2507"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1313,9 +1295,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1327,7 +1307,7 @@
       "aliases": [
         "qwen3-32b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 131072,
@@ -1347,9 +1327,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1361,7 +1339,7 @@
       "aliases": [
         "qwen3-coder-30b-a3b-instruct"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1377,9 +1355,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1391,7 +1367,7 @@
       "aliases": [
         "qwen3.5-27b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1411,9 +1387,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1425,7 +1399,7 @@
       "aliases": [
         "qwen3.5-35b-a3b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1445,9 +1419,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1459,7 +1431,7 @@
       "aliases": [
         "qwen3.6-27b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1479,9 +1451,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1493,7 +1463,7 @@
       "aliases": [
         "qwen3.6-35b-a3b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1513,9 +1483,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1592,7 +1560,7 @@
       "aliases": [
         "daisyrose-27b"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 262144,
@@ -1612,9 +1580,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1626,7 +1592,7 @@
       "aliases": [
         "frogggias/ripple-65b-preview-mlx"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 131072,
@@ -1646,9 +1612,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1690,7 +1654,7 @@
         "inkling-2-mini",
         "inkling-2-mini-oq4e-mtp"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 1048576,
@@ -1710,9 +1674,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {
@@ -1784,7 +1746,7 @@
       "aliases": [
         "glm-4.5-air"
       ],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 131072,
@@ -1804,9 +1766,7 @@
         "response_format": false
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {

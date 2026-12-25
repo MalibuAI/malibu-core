@@ -418,3 +418,35 @@ func TestLateFailuresStartNoPause(t *testing.T) {
 		t.Fatal("a pause that is over must close nothing")
 	}
 }
+
+// Stripe's redeliveries for a page that cannot be closed stop when the page ends.
+func TestUnclosablePageRetriesEndWithThePage(t *testing.T) {
+	svc, store, fake, now := newPauseService(t)
+	if rec := postCheckout(svc, "acct_1", `{"amount_usd":9}`); rec.Code != http.StatusCreated {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	ends := now.Add(billing.CardCheckoutSessionTTL)
+	for i := range billing.CardPaymentFailureLimit - 1 {
+		postFailed(t, svc, *now, topUpCharge(fmt.Sprintf("ch_%d", i), *now), 200, false)
+	}
+	last := topUpCharge("ch_last", *now)
+	fake.failExpire = 1000 // Stripe refuses every close
+	for range 3 {
+		before := fake.failExpire
+		postFailed(t, svc, *now, last, 503, false)
+		if tries := before - fake.failExpire; tries != cardPauseTries {
+			t.Fatalf("one delivery tried to close the page %d times, want %d", tries, cardPauseTries)
+		}
+		*now = now.Add(10 * time.Minute)
+	}
+	*now = ends
+	fake.pages["cs_1"].status = "expired" // Stripe ends the page at its expires_at
+	before := fake.failExpire
+	postFailed(t, svc, *now, last, 200, false)
+	if fake.failExpire != before {
+		t.Fatal("an ended page must not be closed again")
+	}
+	if !isPaused(store.CardPaymentsNotPaused(context.Background(), "acct_1", *now)) {
+		t.Fatal("the pause must outlast the page")
+	}
+}

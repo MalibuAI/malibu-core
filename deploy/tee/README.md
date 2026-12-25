@@ -851,6 +851,10 @@ Before the cutover:
    the policy-hash match, the memory limits and the adapter under the
    seccomp profile. Use the real policy and a working backend credential, and
    require one sealed answer that says `upstream=gpu-tee-attested`.
+   The dstack rootfs is read-only, so the login block keeps docker's config
+   on tmpfs (`/tmp/.malibu-docker`), pulls the compose images with it, then
+   logs out and removes it. The console must show `malibu pre-launch: pulled
+   the compose images`; a `docker login` error is printed above the warning.
 4. Pull the private image once with the read-only token.
 
 Cutover, in one PR:
@@ -863,6 +867,9 @@ Cutover, in one PR:
 Then deploy, one CVM at a time. In the env file of **each** CVM add
 `TEE_ROUTER_UPSTREAM_POLICY_B64` and the three registry values, and remove
 `TEE_ROUTER_UPSTREAM_URL`; keep the old files for the way back.
+`check_env_file.py` checks only that the registry values are set: run
+`docker login` and pull the private image with the values read from that
+env file before deploying it.
 
 1. `gateway-roll.sh --mode deploy-prod` onto the CVM that is the standby. Wait
    until its replication status is verified again.

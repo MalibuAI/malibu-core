@@ -139,6 +139,9 @@ class CheckEnvFileTest(unittest.TestCase):
         self.assertEqual(len(errs), 1, errs)
         self.assertIn("sealed route 'q'", errs[0])
         self.assertNotIn("other/q", errs[0])
+        flow = b"  models:\n    - {id: q, upstream_id: other/q, ehbp_upstream_url: http://127.0.0.1:18443}\n"
+        errs = errs_for(ROUTER_BACKEND_MODELS_YAML_B64=enc(flow))
+        self.assertTrue(any("every ehbp_upstream_url must be" in e for e in errs), errs)
         no_up = b"  models:\n    - id: Org/M-Up\n      ehbp_upstream_url: http://127.0.0.1:18443\n"
         self.assertEqual(errs_for(ROUTER_BACKEND_MODELS_YAML_B64=enc(no_up)), [])
         cases = [

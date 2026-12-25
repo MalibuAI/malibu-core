@@ -103,7 +103,11 @@ ROUTE_UPSTREAM_ID = re.compile(r"^ +upstream_id: *(\S+?) *$")
 
 
 def sealed_route_models(fragment):
-    """(route id, model sent upstream) for every route with an ehbp_upstream_url."""
+    """(route id, model sent upstream) for every route with an ehbp_upstream_url.
+
+    Block-style routes only: a flow-style route (`- {id: m, ehbp_upstream_url: ...}`)
+    never gets here, because check_models_fragment (and config-init) require
+    every line that mentions ehbp_upstream_url to be exactly SEALED_ROUTE_LINE."""
     out, route, upstream, sealed = [], None, None, False
     for line in fragment.split("\n") + ["- id: <end>"]:
         start = ROUTE_START.match(line)

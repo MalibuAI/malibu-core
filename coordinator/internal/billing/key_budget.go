@@ -198,9 +198,17 @@ func (s *Store) SetPublicModelIDsOverlay(pubToCanon map[string]string) {
 	}
 	p2c := make(map[string]string, len(pubToCanon))
 	c2p := make(map[string]string, len(pubToCanon))
-	for pub, canon := range pubToCanon {
+	pubs := make([]string, 0, len(pubToCanon))
+	for pub := range pubToCanon {
+		pubs = append(pubs, pub)
+	}
+	sort.Strings(pubs)
+	for _, pub := range pubs {
+		canon := pubToCanon[pub]
 		p2c[pub] = canon
-		c2p[canon] = pub
+		if _, exists := c2p[canon]; !exists {
+			c2p[canon] = pub
+		}
 	}
 	s.publicModelIDOverlay.Store(&publicModelIDOverlay{
 		pubToCanon: p2c,
@@ -313,7 +321,9 @@ func KeyModelAllowed(allowedModels []string, model string) bool {
 
 // AllowedKeyModelWithOverlay reports whether model is permitted under
 // allowedModels using compiled baseline IDs and an optional signed
-// public_model_ids overlay.
+// public_model_ids overlay. Stored allowlist entries are normalized strictly
+// against compiled baseline IDs (never the mutable overlay) so a legacy or
+// manually stored alias can never silently widen after an overlay remap.
 func AllowedKeyModelWithOverlay(allowedModels []string, model string, pubToCanon map[string]string) bool {
 	if len(allowedModels) == 0 {
 		return true
@@ -323,7 +333,7 @@ func AllowedKeyModelWithOverlay(allowedModels []string, model string, pubToCanon
 		return false
 	}
 	for _, allowed := range allowedModels {
-		if NormalizeModelKeyWithOverlay(allowed, pubToCanon) == reqNorm {
+		if NormalizeModelKey(allowed) == reqNorm {
 			return true
 		}
 	}

@@ -38,6 +38,7 @@ type AccountStore interface {
 	AddAccountIdentity(ctx context.Context, identity AccountIdentity) error
 	LookupAccountByIdentity(ctx context.Context, provider, providerUserID string) (Account, error)
 	LookupAccount(ctx context.Context, accountID string) (Account, error)
+	HasVerifiedIdentity(ctx context.Context, accountID string) (bool, error)
 	SetAccountPrivacyRequired(ctx context.Context, accountID string, required bool) error
 	RecordSignupEvent(ctx context.Context, event SignupEvent) error
 	CountSignupEventsSince(ctx context.Context, clientIP string, since time.Time) (int, error)

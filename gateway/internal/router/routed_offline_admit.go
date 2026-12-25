@@ -295,6 +295,10 @@ func (st *routedOfflineAdmitState) clearOnRefusal(accountID, code string, now ti
 		if snap != nil {
 			snap.unlimitedAt = time.Time{}
 		}
+	case "free_access_requires_subscription":
+		if snap != nil {
+			snap.freeAt = time.Time{}
+		}
 	case "free_access_daily_limit", "free_access_global_limit":
 		if snap != nil {
 			snap.freeAt = time.Time{}
@@ -799,10 +803,12 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 		return
 	}
 	if !eligible {
-		if resp.FreeAccessApplied {
-			// The answer withholds the counts left (the account's or the
-			// global): stop admitting free requests offline on any account
-			// until an eligible free answer reports them again.
+		if resp.FreeAccessApplied && resp.FreeAccessTier == "" {
+			// Legacy single-model mode only: the answer withholds the counts
+			// left (the account's or the global), so stop admitting free
+			// requests offline on any account until an eligible free answer
+			// reports them again. Multi-model responses (FreeAccessTier != "")
+			// never poison the legacy single-model global budget.
 			st.freeGlobal, st.freeGlobalAt = 0, now
 		}
 		snap := st.snapshots[req.AccountID]

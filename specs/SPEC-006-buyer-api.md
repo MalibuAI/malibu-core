@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.195 (2026-12-25, routed prompt-cache write billing)
+**Version:** 0.9.196 (2026-12-25, gateway multi-model tiered free_access)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.196 (2026-12-25):** Gateway multi-model tiered `free_access` (Phase 2, part 2/2, paired with SPEC-005 v0.6.89 / #589): extends `router_backend.free_access` with optional `models[]` (`model_id`, `paid_model_id`, `upstream_id`, `min_tier`) while keeping legacy single-model fields backwards compatible; validates lowercase bare `-free` `model_id`s, non-`-free` `paid_model_id`s, uniqueness, and valid `min_tier`. Adds `HasVerifiedIdentity` (`provider IN ('github', 'google')`; excludes bare `evm`/`solana` wallets and `instant_email`), wired read-only through `handoff.Answers`, and forwards `account_verified` only on free-access admits for authenticated non-demo/non-wallet accounts (with a compat retry dropping `account_verified` on `400 invalid_request_body` during rollout skew). Claims configured free models (failing closed if `paid_model_id` is absent from `router_backend`), their `-free` spellings, and any unconfigured `*-free` spelling whose base matches a known routed paid model (without shadowing exact registered `-free` models) as unroutable `429 free_model_unavailable` routes naming `X-Malibu-Paid-Alternative`. Advertises all active free models in `/v1/models` with `free_access: { min_tier, requires, paid_alternative }`, guards legacy `st.freeGlobal` zeroing against multi-model responses (`FreeAccessTier != ""`), and narrows `free_access_requires_subscription` refusal clearing to `snap.freeAt`. Deploy binaries before switching YAML configs to `models[]`; deploy both gateway colours in lockstep for the `handoff.Answers` contract update.
 
 **Change log v0.9.195 (2026-12-25):** Routed prompt-cache write billing (split Part B of #546).
 

@@ -69,3 +69,54 @@ func TestRoutingGitHubIdentitiesReadOnlyDuringHeldWriter(t *testing.T) {
 		t.Fatalf("fresh identity after commit: ids=%v err=%v", ids, err)
 	}
 }
+
+func TestHasVerifiedIdentity(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	createAccount(t, store, "acct_none")
+	createAccount(t, store, "acct_instant")
+	createAccount(t, store, "acct_evm")
+	createAccount(t, store, "acct_sol")
+	createAccount(t, store, "acct_oauth")
+	createAccount(t, store, "acct_upgraded")
+
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_instant", Provider: "instant_email", ProviderUserID: "u@example.com", Email: "u@example.com", CreatedAt: fixedTime()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_evm", Provider: "evm", ProviderUserID: "0x1111111111111111111111111111111111111111", CreatedAt: fixedTime()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_sol", Provider: "solana", ProviderUserID: "So11111111111111111111111111111111111111112", CreatedAt: fixedTime()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_oauth", Provider: "github", ProviderUserID: "123", CreatedAt: fixedTime()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_upgraded", Provider: "instant_email", ProviderUserID: "u2@example.com", Email: "u2@example.com", CreatedAt: fixedTime()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_upgraded", Provider: "google", ProviderUserID: "g-999", CreatedAt: fixedTime()}); err != nil {
+		t.Fatal(err)
+	}
+
+	for acct, want := range map[string]bool{
+		"":              false,
+		"acct_none":     false,
+		"acct_instant":  false,
+		"acct_evm":      false,
+		"acct_sol":      false,
+		"acct_oauth":    true,
+		"acct_upgraded": true,
+	} {
+		got, err := store.HasVerifiedIdentity(ctx, acct)
+		if err != nil || got != want {
+			t.Fatalf("HasVerifiedIdentity(%q) = (%v, %v), want (%v, nil)", acct, got, err, want)
+		}
+	}
+}

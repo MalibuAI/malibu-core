@@ -445,8 +445,8 @@ func runTEEProbe(t *testing.T, status int, body string, wantCalls int) modelRepo
 	for _, c := range r.Checks {
 		names = append(names, c.Name)
 	}
-	if len(names) != 2 || names[0] != "metadata_parity" || names[1] != "tee_ehbp_required" {
-		t.Fatalf("TEE model must run only metadata_parity and tee_ehbp_required, got %v", names)
+	if len(names) != 3 || names[0] != "metadata_parity" || names[1] != "created_parity" || names[2] != "tee_ehbp_required" {
+		t.Fatalf("TEE model must run only metadata_parity, created_parity and tee_ehbp_required, got %v", names)
 	}
 	if calls != wantCalls {
 		t.Fatalf("TEE model sent %d plain chat requests, want %d", calls, wantCalls)
@@ -479,5 +479,37 @@ func TestProbeTEEUnavailableIsNotAFailure(t *testing.T) {
 	r := runTEEProbe(t, http.StatusServiceUnavailable, `{"error":{"code":"routed_backend_unavailable","type":"api_error"}}`, 2) // one retry after an availability status
 	if r.Result != resultUnavailable {
 		t.Fatalf("503 on a TEE model must be unavailable, got %+v", r)
+	}
+}
+
+func TestProbeCreatedMismatchIsAdvisoryEvenWhenStrict(t *testing.T) {
+	m := probeTestModel(false, false)
+	served := m
+	served.Created = m.Created + 12345
+	f := &fakeGateway{promptTokens: 12}
+	srv := httptest.NewServer(f.handler(t, served))
+	defer srv.Close()
+	base, _ := validateAPIBase(srv.URL + "/v1")
+	rep, err := RunProbes(context.Background(), probeConfig{APIBase: base, APIKey: testKey, Timeout: 10 * time.Second, StrictMetadata: true}, []Model{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Failed() || rep.Models[0].Result != resultPass {
+		t.Fatalf("created mismatch must not fail strict run: %+v", rep.Models[0])
+	}
+	var metaOK, createdFound bool
+	for _, c := range rep.Models[0].Checks {
+		switch c.Name {
+		case "metadata_parity":
+			metaOK = c.Pass
+		case "created_parity":
+			createdFound = true
+			if c.Pass || !c.Advisory || !strings.Contains(c.Detail, fmt.Sprintf("created registry=%d live=%d", m.Created, served.Created)) {
+				t.Fatalf("created_parity check unexpected: %+v", c)
+			}
+		}
+	}
+	if !metaOK || !createdFound {
+		t.Fatalf("expected passing metadata_parity and advisory created_parity, got %+v", rep.Models[0].Checks)
 	}
 }

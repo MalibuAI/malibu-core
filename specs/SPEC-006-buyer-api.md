@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.191 (2026-12-24, routed omitted max_tokens default)
+**Version:** 0.9.192 (2026-12-25, sealed-only matches buyer-facing names)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.192 (2026-12-25, Related: MalibuAI/malibu-core#18):** §5.4.7. With `features.ehbp.tee_sealed_only` on, a model is TEE-only when its requested name, id or an alias ends in `-tee` (any case), or when it is TEE-routed (`ehbp_enabled` with an `ehbp_upstream_url`). Its `upstream_id` no longer counts: that is the backend's own model name, and a backend may call a model `-TEE` while the route is a plain, non-TEE product, which was refused with `ehbp_required` although it has no TEE route. Supersedes the "`upstream_id`" in the v0.9.155 entry.
 
 **Change log v0.9.191 (2026-12-24):** Routed omitted `max_tokens` default (`SPEC-006-R030` items 3 and 4, §5.4). A plaintext routed request that names no output limit no longer gets the model's full output ceiling.
 
@@ -2718,9 +2720,13 @@ empty or unknown value is `400` `invalid_trust_header`.
    equivalence says nothing about where a leg runs. A tier never promotes a
    non-equivalent leg to primary.
 
-Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a plaintext request that names or resolves
-to a `-tee` or TEE-routed model is refused with `400` `ehbp_required` before
-any leg is chosen, so `tee` is satisfiable only with EHBP, and `zdr` is
+Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a
+plaintext request that names or resolves to a `-tee` or TEE-routed model is
+refused with `400` `ehbp_required` before any leg is chosen. A model is `-tee`
+when the requested name, its id or one of its aliases ends in `-tee` (any
+case); its `upstream_id`, the backend's own model name, does not count
+(v0.9.192). It is TEE-routed when it has `ehbp_enabled` and an
+`ehbp_upstream_url`. So `tee` is satisfiable only with EHBP, and `zdr` is
 satisfied on plaintext only by non-TEE legs flagged `zdr: true`.
 
 #### 5.4.8 `X-Malibu-TEE` and the gateway-owned `X-Malibu-*` namespace (`SPEC-006-R039`)

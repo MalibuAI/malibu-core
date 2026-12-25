@@ -838,9 +838,10 @@ Before the cutover:
      buyers see 400 `routed_backend_error` and 502
      `routed_backend_unavailable`.
 
-   The rule covers every route whose id, `upstream_id` or alias ends in
-   `-tee`, in any case, and every route with `ehbp_enabled` and an
-   `ehbp_upstream_url`. Decode
+   The rule covers every route whose id or alias ends in `-tee`, in any
+   case, and every route with `ehbp_enabled` and an `ehbp_upstream_url`. A
+   route's `upstream_id` does not count: a plain route to a backend model
+   named `-TEE` stays a plain route. Decode
    the models fragment of both CVMs: each such route must be meant to be
    sealed-only, and its `upstream_id` must be in the policy. A route whose
    backend is not in the policy loses its `ehbp_upstream_url` in the same

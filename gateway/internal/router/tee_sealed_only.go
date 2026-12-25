@@ -22,7 +22,11 @@ import (
 // YAML that says which models are TEE-routed is not measured; so the slug
 // itself is the commitment: a model whose id, alias or requested name ends
 // in "-tee" must be TEE-routed, and a plaintext request for it is refused
-// before any routing decision.
+// before any routing decision. Only buyer-facing names count: upstream_id
+// is the backend's own model name (a backend may call a model "-TEE" while
+// the route is a plain, non-TEE product), so it does not make a route
+// TEE-only; an explicit TEE route (ehbp_enabled with ehbp_upstream_url)
+// does, whatever its names.
 const (
 	teeSlugSuffix         = "-tee"
 	errCodeEHBPRequired   = "ehbp_required"
@@ -33,9 +37,11 @@ func isTEESlug(model string) bool {
 	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), teeSlugSuffix)
 }
 
-// modelConfigIsTEEOnly reports whether m must be served only by its TEE route.
+// modelConfigIsTEEOnly reports whether m must be served only by its TEE route:
+// it is TEE-routed, or its id or an alias ends in "-tee". upstream_id is not
+// considered (see above).
 func modelConfigIsTEEOnly(m config.RouterBackendModelConfig) bool {
-	if isTEERoutedModel(m) || isTEESlug(m.ID) || isTEESlug(m.UpstreamID) {
+	if isTEERoutedModel(m) || isTEESlug(m.ID) {
 		return true
 	}
 	for _, a := range m.Aliases {

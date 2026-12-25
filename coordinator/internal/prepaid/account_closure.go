@@ -14,7 +14,7 @@ const (
 	accountClosureCallLimit = 10 * time.Second
 	accountClosureStepLimit = 2 * time.Second
 	// A Stripe that does not answer must leave time for the erasure.
-	accountClosureCancelLimit = 3 * time.Second
+	accountClosureCancelLimit = 4 * time.Second
 )
 
 // ClosureStep is one part of an account closure in another store. Run must be
@@ -30,8 +30,6 @@ type AccountClosureStore interface {
 	PreviewAccountClosure(ctx context.Context, accountID string, now time.Time) (billing.AccountClosurePreview, error)
 	CloseAccount(ctx context.Context, accountID string, now time.Time) (billing.AccountClosure, error)
 	EraseClosedAccount(ctx context.Context, accountID string, now time.Time) (billing.AccountClosure, error)
-	ClosureOpenCheckouts(ctx context.Context, accountID string, now time.Time) ([]billing.CardTopUpReservation, error)
-	ReleaseCardTopUp(ctx context.Context, id, sessionID string, now time.Time) error
 	ClosureStripeObjects(ctx context.Context, accountID string) (customers, liveSubscriptions []string, err error)
 	MarkClosureStripeDone(ctx context.Context, accountID string, now time.Time) error
 	DeferAccountClosure(ctx context.Context, accountID, lastError string, now time.Time) error
@@ -143,7 +141,10 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 	}
 	cancelCtx, cancelDone := context.WithTimeout(ctx, accountClosureCancelLimit)
 	cancelErr := s.cancelClosedSubscriptions(cancelCtx, cs, c.AccountID)
-	expireErr := s.expireClosedCheckouts(cancelCtx, cs, c.AccountID)
+	var expireErr error
+	if !c.StripeDone { // without the customer nothing is payable
+		expireErr = s.expireClosedCheckouts(cancelCtx, cs, c.AccountID)
+	}
 	cancelDone()
 	for _, step := range s.cfg.ClosureSteps {
 		stepCtx, stepCancel := context.WithTimeout(ctx, accountClosureStepLimit)
@@ -189,37 +190,34 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 	return c
 }
 
-// expireClosedCheckouts ends the account's unpaid top-up checkouts at Stripe,
-// so that nobody pays into a closed account. One that was just paid is left to
-// its webhook.
+// stripeObjectMissing reports that Stripe no longer has the object asked for.
+func stripeObjectMissing(err error) bool {
+	var apiErr *stripeAPIError
+	return errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.Code == "resource_missing")
+}
+
+// expireClosedCheckouts ends the account's open checkouts at Stripe, top-up and
+// Unlimited alike, so that nobody pays into a closed account.
 func (s *Service) expireClosedCheckouts(ctx context.Context, cs AccountClosureStore, accountID string) error {
-	open, err := cs.ClosureOpenCheckouts(ctx, accountID, s.now().UTC())
-	if err != nil || len(open) == 0 {
+	customers, _, err := cs.ClosureStripeObjects(ctx, accountID)
+	if err != nil || len(customers) == 0 {
 		return err
 	}
-	if s.stripeClient == nil {
+	ss, ok := s.store.(StripeStore)
+	if !ok || s.stripeClient == nil {
 		return errors.New("stripe is not configured")
 	}
-	// One that fails must not keep the others payable.
 	var errs []error
-	for _, c := range open {
-		if xErr := s.stripeClient.ExpireCheckoutSession(ctx, c.CheckoutSessionID); xErr != nil {
-			status, err := s.stripeClient.CheckoutSessionStatus(ctx, c.CheckoutSessionID)
-			if err != nil || status == "open" {
-				errs = append(errs, xErr, err)
-				continue
-			}
-			if status == "complete" {
-				continue
-			}
-		}
-		if err := cs.ReleaseCardTopUp(ctx, c.ID, c.CheckoutSessionID, s.now().UTC()); err != nil {
+	for _, id := range customers {
+		if err := s.closeOpenCheckouts(ctx, ss, accountID, id); err != nil && !stripeObjectMissing(err) {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// cancelClosedSubscriptions ends the live subscriptions and voids their unpaid
+// invoices, which Stripe would keep trying to charge.
 func (s *Service) cancelClosedSubscriptions(ctx context.Context, cs AccountClosureStore, accountID string) error {
 	_, subs, err := cs.ClosureStripeObjects(ctx, accountID)
 	if err != nil || len(subs) == 0 {
@@ -232,19 +230,28 @@ func (s *Service) cancelClosedSubscriptions(ctx context.Context, cs AccountClosu
 	// One that fails must not keep the others running.
 	var errs []error
 	for _, id := range subs {
-		st, err := s.stripeClient.CancelSubscriptionNow(ctx, id)
-		if err != nil {
-			var apiErr *stripeAPIError
-			if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusNotFound {
-				continue // already ended at Stripe
-			}
-			errs = append(errs, err)
-			continue
-		}
-		// The webhook also records this; do not depend on its delivery.
-		if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0); err != nil {
+		if err := s.cancelClosedSubscription(ctx, us, id, accountID); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Service) cancelClosedSubscription(ctx context.Context, us UnlimitedCardStore, id, accountID string) error {
+	st, err := s.stripeClient.RetrieveSubscription(ctx, id)
+	if stripeObjectMissing(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st, err = s.endUnlimitedSubscriptionNow(ctx, st); err != nil {
+		return err
+	}
+	// The row stays live until the invoices are voided, so that a retry finds it.
+	if err := s.voidOpenUnlimitedInvoices(ctx, id); err != nil {
+		return err
+	}
+	// The webhook also records this; do not depend on its delivery.
+	return s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0)
 }

@@ -31,7 +31,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 }
 ```
 
-**Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1h) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events. Traffic of a closed buyer account earns no active-track points.
+**Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1h) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events; run it after the coordinator deploy, because an older coordinator still writes them. Traffic of a closed buyer account earns no active-track points.
 
 ## 1. Purpose and Scope
 

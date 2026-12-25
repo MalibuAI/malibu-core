@@ -18,13 +18,22 @@ import (
 func TestAccountClosureCancelsAndDeletesStripeCustomerWithRetry(t *testing.T) {
 	var down atomic.Bool
 	var calls []string
+	subStatus := "past_due"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.Method+" "+r.URL.Path)
+		invoice := map[string]any{"id": "in_1", "subscription": "sub_1", "status": "open", "collection_method": "charge_automatically", "amount_due": 100}
 		switch {
 		case down.Load():
 			w.WriteHeader(http.StatusInternalServerError)
 		case strings.HasPrefix(r.URL.Path, "/v1/subscriptions/"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "sub_1", "status": "canceled", "customer": "cus_1", "canceled_at": 1})
+			if r.Method == http.MethodDelete {
+				subStatus = "canceled"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "sub_1", "status": subStatus, "customer": "cus_1"})
+		case r.URL.Path == "/v1/invoices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": []any{invoice}})
+		case strings.HasPrefix(r.URL.Path, "/v1/invoices/"):
+			_ = json.NewEncoder(w).Encode(invoice)
 		default: // the customer is already gone
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "resource_missing"}})
@@ -65,7 +74,10 @@ func TestAccountClosureCancelsAndDeletesStripeCustomerWithRetry(t *testing.T) {
 	}
 	*now = now.Add(2 * time.Minute)
 	svc.tick(ctx)
-	if want := []string{"DELETE /v1/subscriptions/sub_1", "DELETE /v1/customers/cus_1"}; !slices.Equal(calls, want) {
+	if want := []string{
+		"GET /v1/subscriptions/sub_1", "DELETE /v1/subscriptions/sub_1", "GET /v1/invoices", "POST /v1/invoices/in_1/void",
+		"GET /v1/checkout/sessions", "DELETE /v1/customers/cus_1",
+	}; !slices.Equal(calls, want) {
 		t.Fatalf("stripe calls %v, want %v", calls, want)
 	}
 	if _, live, err := store.GetUnlimitedCardSubscription(ctx, "acct_1"); err != nil || live {
@@ -79,8 +91,9 @@ func TestAccountClosureCancelsAndDeletesStripeCustomerWithRetry(t *testing.T) {
 
 func TestAccountClosureWithOpenDisputeKeepsStripeCustomer(t *testing.T) {
 	var calls []string
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.Method+" "+r.URL.Path)
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": []any{}})
 	}))
 	defer srv.Close()
 	svc, store, now := newTestStripeService(t, srv.URL)
@@ -98,7 +111,7 @@ func TestAccountClosureWithOpenDisputeKeepsStripeCustomer(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", "")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"records_held":true`) || !strings.Contains(rec.Body.String(), `"erased":false`) || len(calls) != 0 {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"records_held":true`) || !strings.Contains(rec.Body.String(), `"erased":false`) || !slices.Equal(calls, []string{"GET /v1/checkout/sessions"}) {
 		t.Fatalf("close with a dispute: %d %s calls=%v", rec.Code, rec.Body, calls)
 	}
 }
@@ -152,52 +165,55 @@ func TestAccountClosureErasesWhileStripeHangs(t *testing.T) {
 	}
 }
 
-// Unpaid top-up checkouts end with the account; one that was just paid is left
-// to its webhook, and one Stripe could not end is tried again.
+// Open checkouts of either kind end with the account. One that was just paid is
+// left to its webhook, another account's stays open, and one Stripe could not
+// end does not keep the others payable and is tried again.
 func TestAccountClosureExpiresOpenCheckouts(t *testing.T) {
-	status := map[string]string{"cs_1": "open", "cs_2": "complete"}
-	var down atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, expire := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/checkout/sessions/"), "/expire")
-		switch {
-		case down.Load():
-			w.WriteHeader(http.StatusInternalServerError)
-		case expire && status[id] != "open":
-			w.WriteHeader(http.StatusBadRequest)
-		default:
-			if expire {
-				status[id] = "expired"
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": status[id]})
-		}
-	}))
-	defer srv.Close()
-	svc, store, now := newTestStripeService(t, srv.URL)
+	svc, store, fake, now := newPauseService(t)
 	ctx := context.Background()
-	for _, id := range []string{"1", "2"} {
-		if _, err := store.ReserveCardTopUp(ctx, "r"+id, "acct_1", "", 20_000_000, billing.CardTopUpLimits{}, *now); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.AttachCardTopUpSession(ctx, "r"+id, "cs_"+id, billing.CardTopUpLimits{}, *now); err != nil {
-			t.Fatal(err)
-		}
+	fake.page("cs_top", "cus_1", "acct_1", "payment", "open")
+	fake.page("cs_plan", "cus_1", "acct_1", "subscription", "open")
+	fake.page("cs_paid", "cus_1", "acct_1", "payment", "complete")
+	fake.page("cs_other", "cus_2", "acct_2", "payment", "open")
+	if _, err := store.ReserveCardTopUp(ctx, "r1", "acct_1", "", 20_000_000, billing.CardTopUpLimits{}, *now); err != nil {
+		t.Fatal(err)
 	}
-	down.Store(true)
+	if err := store.AttachCardTopUpSession(ctx, "r1", "cs_top", billing.CardTopUpLimits{}, *now); err != nil {
+		t.Fatal(err)
+	}
+	fake.failExpire = 1
 	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"erased":true`) || !strings.Contains(rec.Body.String(), `"complete":false`) {
-		t.Fatalf("close during an outage: %d %s", rec.Code, rec.Body)
+		t.Fatalf("close while one page cannot be ended: %d %s", rec.Code, rec.Body)
 	}
-	down.Store(false)
+	if top, plan := fake.pages["cs_top"].status, fake.pages["cs_plan"].status; (top == "open") == (plan == "open") {
+		t.Fatalf("top-up %s, plan %s: one failure must not keep the other payable", top, plan)
+	}
 	*now = now.Add(2 * time.Minute)
 	svc.tick(ctx)
-	if status["cs_1"] != "expired" || status["cs_2"] != "complete" {
-		t.Fatalf("sessions %v", status)
-	}
-	open, err := store.ClosureOpenCheckouts(ctx, "acct_1", *now)
-	if err != nil || len(open) != 1 || open[0].CheckoutSessionID != "cs_2" {
-		t.Fatalf("still open %+v err=%v", open, err)
+	for id, want := range map[string]string{"cs_top": "expired", "cs_plan": "expired", "cs_paid": "complete", "cs_other": "open"} {
+		if got := fake.pages[id].status; got != want {
+			t.Errorf("%s is %s, want %s", id, got, want)
+		}
 	}
 	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"complete":true`) {
 		t.Fatalf("a paid checkout must not hold the closure: %s", rec.Body)
+	}
+}
+
+// A plan checkout that Stripe creates while the account is closed is ended and
+// never handed out.
+func TestAccountClosureEndsPlanCheckoutInFlight(t *testing.T) {
+	svc, store, fake, now := newPauseService(t)
+	fake.onCreate = func() {
+		if _, err := store.CloseAccount(context.Background(), "acct_1", *now); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := startUnlimited(svc, "acct_1"); !errors.Is(err, billing.ErrStripeAccountFrozen) {
+		t.Fatalf("plan checkout during a closure: %v", err)
+	}
+	if p := fake.pages["cs_1"]; p == nil || p.status != "expired" {
+		t.Fatalf("page %+v", p)
 	}
 }
 
@@ -221,36 +237,5 @@ func TestAccountClosureEndsCheckoutInFlight(t *testing.T) {
 	}
 	if rec := postCheckout(svc, "acct_1", `{"amount_usd":20}`); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "cs_1") || expired.Load() != 1 {
 		t.Fatalf("checkout during a closure: %d %s expired=%d", rec.Code, rec.Body, expired.Load())
-	}
-}
-
-// A checkout that cannot be ended must not leave the others payable.
-func TestAccountClosureExpiresTheOtherCheckouts(t *testing.T) {
-	var expired atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "cs_2") {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		expired.Store(true)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_2", "status": "expired"})
-	}))
-	defer srv.Close()
-	svc, store, now := newTestStripeService(t, srv.URL)
-	ctx := context.Background()
-	for _, id := range []string{"1", "2"} {
-		if _, err := store.ReserveCardTopUp(ctx, "r"+id, "acct_1", "", 20_000_000, billing.CardTopUpLimits{}, *now); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.AttachCardTopUpSession(ctx, "r"+id, "cs_"+id, billing.CardTopUpLimits{}, *now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"complete":false`) {
-		t.Fatalf("close: %d %s", rec.Code, rec.Body)
-	}
-	open, err := store.ClosureOpenCheckouts(ctx, "acct_1", *now)
-	if err != nil || !expired.Load() || len(open) != 1 || open[0].CheckoutSessionID != "cs_1" {
-		t.Fatalf("expired=%v still open %+v err=%v", expired.Load(), open, err)
 	}
 }

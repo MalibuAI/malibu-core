@@ -178,11 +178,15 @@ func (s *Service) closeCheckout(ctx context.Context, ss StripeStore, sessionID s
 	return err
 }
 
-// recheckNewCheckout refuses a session made while the pause began. A failure is
-// recorded before the open pages are listed, so a session either is on that
-// list or sees the pause here.
+// recheckNewCheckout refuses a session made while the pause began, or while the
+// account was frozen or closed. Both the pause and a closure are recorded before
+// the open pages are listed, so a session either is on that list or is refused
+// here.
 func (s *Service) recheckNewCheckout(ctx context.Context, ss StripeStore, accountID, sessionID string) error {
-	err := ss.CardPaymentsNotPaused(ctx, accountID, s.now().UTC())
+	err := ss.CardPaymentsAllowed(ctx, accountID)
+	if err == nil {
+		err = ss.CardPaymentsNotPaused(ctx, accountID, s.now().UTC())
+	}
 	if err == nil {
 		return nil
 	}

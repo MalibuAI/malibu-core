@@ -65,6 +65,9 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 	if st, err := s.AccountFreezeStatusFor(ctx, "acct_c"); err != nil || !st.Closed || !st.Frozen {
 		t.Fatalf("operator status %+v err=%v", st, err)
 	}
+	if st, err := s.AccountCardBlockStatusFor(ctx, "acct_c"); err != nil || !st.Closed {
+		t.Fatalf("card block status %+v err=%v", st, err)
+	}
 	if frozen, err := s.AccountFrozen(ctx, "acct_c"); err != nil || !frozen {
 		t.Fatalf("card payments must be refused as for a freeze: %v %v", frozen, err)
 	}
@@ -120,13 +123,22 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_balance_alerts WHERE account_id = 'acct_c'`); n != 0 {
 		t.Error("a late balance alert was kept")
 	}
-	// What no trigger covers goes when the erasure is repeated.
 	mx(t, s, `UPDATE prepaid_key_budgets SET spend_alert_webhook_url = 'https://late' WHERE account_id = 'acct_c'`)
+	mx(t, s, `INSERT INTO prepaid_key_budgets (account_id, key_id, spend_alert_signing_secret, updated_at_utc) VALUES ('acct_c', 'k_late', 'sec', 'x')`)
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_key_budgets WHERE account_id = 'acct_c' AND (spend_alert_webhook_url <> '' OR spend_alert_signing_secret <> '')`); n != 0 {
+		t.Error("a late spend-alert webhook was kept")
+	}
+	mx(t, s, `INSERT INTO ad_conversion_outbox (event_key, provider, event_name, event_id, account_id, amount_cents, event_time_sec, payload_json, next_attempt_at_utc, created_at_utc) VALUES ('late', 'p', 'n', 'e', 'acct_c', 1, 1, '{"ip":"192.0.2.1"}', 'x', 'x')`)
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM ad_conversion_outbox WHERE account_id = 'acct_c' AND status = 'dead' AND payload_json = '{}'`); n != 1 {
+		t.Error("a late ad conversion was kept")
+	}
+	// What no trigger covers goes when the erasure is repeated.
+	mx(t, s, `UPDATE ad_conversion_outbox SET payload_json = '{"ip":"192.0.2.1"}' WHERE event_key = 'late'`)
 	if c, err := s.EraseClosedAccount(ctx, "acct_c", now.Add(time.Hour)); err != nil || !c.Erased {
 		t.Fatalf("repeated erasure %+v err=%v", c, err)
 	}
-	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_key_budgets WHERE account_id = 'acct_c' AND spend_alert_webhook_url <> ''`); n != 0 {
-		t.Error("a late webhook address survived a repeated erasure")
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM ad_conversion_outbox WHERE account_id = 'acct_c' AND payload_json <> '{}'`); n != 0 {
+		t.Error("a late ad conversion survived a repeated erasure")
 	}
 	mx(t, s, `INSERT INTO allowance_refresh_runs VALUES ('2026-12-22', 0, 0, 0, 'x', 0, 0, 0, 0, 1, 'x')`)
 	mx(t, s, `INSERT INTO allowance_grants VALUES ('acct_c', '2026-12-22', 77, 5, 0, 0, 'x')`)
@@ -419,10 +431,6 @@ func TestClosedAccountGetsNoTopUpCheckout(t *testing.T) {
 	}
 	mx(t, s, `UPDATE card_topup_reservations SET payment_method_id = 'pm_1' WHERE account_id = ?`, "acct_t")
 	closeAndErase(t, s, "acct_t", now)
-	open, err := s.ClosureOpenCheckouts(ctx, "acct_t", now)
-	if err != nil || len(open) != 1 || open[0].CheckoutSessionID != "cs_1" {
-		t.Fatalf("open checkouts %+v err=%v", open, err)
-	}
 	if err := s.AttachCardTopUpSession(ctx, "in_flight", "cs_2", CardTopUpLimits{}, now); !errors.Is(err, ErrStripeAccountFrozen) {
 		t.Fatalf("attach after the closure: %v", err)
 	}

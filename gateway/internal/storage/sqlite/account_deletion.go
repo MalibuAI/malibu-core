@@ -281,8 +281,9 @@ var accountEraseSQL = []string{
 // has begun. It is idempotent and does all of it every time: an operator
 // repeats it after a restore.
 func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now time.Time) error {
-	// No index serves this lookup, so it runs before the write lock is taken.
-	// The account is shut and writes no further events.
+	// No index serves this lookup: it reads the whole table once, and other work
+	// on this database waits for it, so it stays out of the transaction. The
+	// account is shut and writes no further events.
 	events, err := s.personalAuditEvents(ctx, accountID)
 	if err != nil {
 		return fmt.Errorf("erase account: audit events: %w", err)

@@ -33,7 +33,7 @@ const (
 
 // The last trigger covers every writer of the card columns: a payment webhook
 // that arrives after the closure must not store the card again.
-// ensureAccountClosureLateWriteTriggers does the same for links and wallets.
+// ensureAccountClosureLateWriteTriggers does the same for the other tables.
 const accountClosureSchema = `
 CREATE TABLE IF NOT EXISTS account_closures (
     account_id TEXT PRIMARY KEY CHECK(account_id <> ''),
@@ -105,8 +105,28 @@ WHEN NEW.github_user_id <> 0 AND EXISTS (SELECT 1 FROM account_closures WHERE ac
 BEGIN UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = NEW.account_id AND day = NEW.day; END;
 `
 
-// ensureAccountClosureLateWriteTriggers runs once every table of
-// closureErasedTables exists.
+// closureClearedColumnTriggers do the same as the erasure of closureEraseSQL
+// for the rows that stay: a spend-alert webhook or an ad conversion that a
+// request in flight still wrote.
+const closureClearedColumnTriggers = `
+CREATE TRIGGER IF NOT EXISTS account_closures_no_spend_webhook_insert
+AFTER INSERT ON prepaid_key_budgets
+WHEN (NEW.spend_alert_webhook_url <> '' OR NEW.spend_alert_signing_secret <> '')
+  AND EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.account_id AND erased_at_utc <> '')
+BEGIN UPDATE prepaid_key_budgets SET spend_alert_webhook_url = '', spend_alert_signing_secret = '', spend_alert_thresholds_json = '[]' WHERE account_id = NEW.account_id AND key_id = NEW.key_id; END;
+CREATE TRIGGER IF NOT EXISTS account_closures_no_spend_webhook_update
+AFTER UPDATE ON prepaid_key_budgets
+WHEN (NEW.spend_alert_webhook_url <> '' OR NEW.spend_alert_signing_secret <> '')
+  AND EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.account_id AND erased_at_utc <> '')
+BEGIN UPDATE prepaid_key_budgets SET spend_alert_webhook_url = '', spend_alert_signing_secret = '', spend_alert_thresholds_json = '[]' WHERE account_id = NEW.account_id AND key_id = NEW.key_id; END;
+CREATE TRIGGER IF NOT EXISTS account_closures_no_ad_conversion
+AFTER INSERT ON ad_conversion_outbox
+WHEN EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.account_id AND erased_at_utc <> '')
+BEGIN UPDATE ad_conversion_outbox SET payload_json = '{}', status = 'dead' WHERE id = NEW.id; END;
+`
+
+// ensureAccountClosureLateWriteTriggers runs once every table these triggers
+// watch exists.
 func (s *Store) ensureAccountClosureLateWriteTriggers(ctx context.Context) error {
 	var b strings.Builder
 	for _, t := range closureErasedTables {
@@ -116,6 +136,7 @@ AFTER INSERT ON %[1]s
 WHEN EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.%[2]s AND erased_at_utc <> '')
 BEGIN DELETE FROM %[1]s WHERE %[2]s = NEW.%[2]s; END;`, t[0], t[1])
 	}
+	b.WriteString(closureClearedColumnTriggers)
 	b.WriteString(allowanceGrantClosureTriggers)
 	if _, err := s.db.ExecContext(ctx, b.String()); err != nil {
 		return fmt.Errorf("account closure triggers: %w", err)
@@ -468,13 +489,6 @@ UNION SELECT 'subscription', stripe_subscription_id FROM unlimited_subscriptions
 		}
 	}
 	return customers, liveSubscriptions, rows.Err()
-}
-
-// ClosureOpenCheckouts lists the account's top-up checkouts that can still be
-// paid.
-func (s *Store) ClosureOpenCheckouts(ctx context.Context, accountID string, now time.Time) ([]CardTopUpReservation, error) {
-	_, _, open, err := openCardTopUps(ctx, s.db, strings.TrimSpace(accountID), "", now)
-	return open, err
 }
 
 // MarkClosureStripeDone records that the account's Stripe customers are gone

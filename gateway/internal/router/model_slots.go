@@ -402,5 +402,5 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 
 // writeModelAtCapacity is the coordinator's SPEC-006 §7.8 capacity shed.
 func writeModelAtCapacity(w http.ResponseWriter, model string) {
-	writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "All providers for model "+model+" are at capacity; retry shortly")
+	writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "This model is temporarily busy. Please try again shortly.")
 }

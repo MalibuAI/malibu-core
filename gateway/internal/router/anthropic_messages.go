@@ -2248,7 +2248,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if data == "[DONE]" {
 		if err := a.validateStreamComplete(); err != nil {
-			a.emitInvalidProviderResponse(err.Error())
+			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
 		a.emitMessageStop()
@@ -2297,7 +2297,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	if err := anthropicValidateStreamProviderRaw([]byte(data)); err != nil {
-		a.emitInvalidProviderResponse(err.Error())
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	var chunk struct {
@@ -2377,7 +2377,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	toolDeltas, err := anthropicToolCallDeltasFromAny(delta["tool_calls"])
 	if err != nil {
-		a.emitInvalidProviderResponse(err.Error())
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	for _, tc := range toolDeltas {
@@ -2385,7 +2385,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if finish := strings.TrimSpace(anthropicStringFromAny(chunk.Choices[0].FinishReason)); finish != "" {
 		if _, err := anthropicStopReasonStrict(finish, a.hasStreamToolUse()); err != nil {
-			a.emitInvalidProviderResponse(err.Error())
+			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
 		if a.finished && finish != a.finishReason {
@@ -2664,7 +2664,7 @@ func (a *anthropicMessagesAdapter) emitMessageStop() {
 		return
 	}
 	if err := a.validateStreamComplete(); err != nil {
-		a.emitInvalidProviderResponse(err.Error())
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	a.emitTerminalMessageStop()
@@ -2733,7 +2733,7 @@ func (a *anthropicMessagesAdapter) validateStreamComplete() error {
 		}
 	}
 	if strings.TrimSpace(a.finishReason) == "" {
-		return fmt.Errorf("Service returned an invalid response. Please try again.")
+		return fmt.Errorf("stream ended without finish_reason")
 	}
 	seenIDs := map[string]struct{}{}
 	for idx, index := range a.toolOrder {
@@ -2742,22 +2742,22 @@ func (a *anthropicMessagesAdapter) validateStreamComplete() error {
 			continue
 		}
 		if !tc.ProviderID || strings.TrimSpace(tc.ID) == "" {
-			return fmt.Errorf("Service returned an invalid response. Please try again.")
+			return fmt.Errorf("stream ended with tool call missing id")
 		}
 		if _, ok := seenIDs[tc.ID]; ok {
-			return fmt.Errorf("Service returned an invalid response. Please try again.")
+			return fmt.Errorf("stream returned duplicate tool call id")
 		}
 		seenIDs[tc.ID] = struct{}{}
 		if strings.TrimSpace(tc.Name) == "" {
-			return fmt.Errorf("Service returned an invalid response. Please try again.")
+			return fmt.Errorf("stream ended with incomplete tool call")
 		}
 		if trimmedArgs := strings.TrimSpace(tc.Arguments); trimmedArgs != "" {
 			if a.finishReason == "length" && idx == len(a.toolOrder)-1 && !tc.Closed {
 				if !anthropicRawIsTruncatedJSONObjectNoDuplicate([]byte(tc.Arguments)) {
-					return fmt.Errorf("Service returned an invalid response. Please try again.")
+					return fmt.Errorf("stream returned invalid truncated tool arguments")
 				}
 			} else if !anthropicRawIsSingleJSONObjectNoDuplicate([]byte(tc.Arguments)) {
-				return fmt.Errorf("Service returned an invalid response. Please try again.")
+				return fmt.Errorf("stream returned invalid tool arguments")
 			}
 		}
 	}
@@ -3272,35 +3272,35 @@ func anthropicToolCallDeltasFromAny(v any) ([]anthropicToolCallDelta, error) {
 	}
 	items, ok := v.([]any)
 	if !ok {
-		return nil, fmt.Errorf("Service returned an invalid response. Please try again.")
+		return nil, fmt.Errorf("malformed stream tool calls")
 	}
 	out := make([]anthropicToolCallDelta, 0, len(items))
 	for _, item := range items {
 		m, ok := item.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("Service returned an invalid response. Please try again.")
+			return nil, fmt.Errorf("malformed stream tool call")
 		}
 		if typ := anthropicStringFromAny(m["type"]); typ != "" && typ != "function" {
-			return nil, fmt.Errorf("Service returned an invalid response. Please try again.")
+			return nil, fmt.Errorf("unsupported stream tool-call type")
 		}
 		index, ok := anthropicIntFromAny(m["index"])
 		if !ok {
-			return nil, fmt.Errorf("Service returned an invalid response. Please try again.")
+			return nil, fmt.Errorf("stream tool call missing index")
 		}
 		delta := anthropicToolCallDelta{index: index, id: anthropicStringFromAny(m["id"])}
 		if rawFn, ok := m["function"]; ok && rawFn != nil {
 			fn, ok := rawFn.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("Service returned an invalid response. Please try again.")
+				return nil, fmt.Errorf("malformed stream tool-call function")
 			}
 			delta.name = anthropicStringFromAny(fn["name"])
 			delta.arguments = anthropicStringFromAny(fn["arguments"])
 			if rawName, ok := fn["name"]; ok && rawName != nil && delta.name == "" {
-				return nil, fmt.Errorf("Service returned an invalid response. Please try again.")
+				return nil, fmt.Errorf("malformed stream tool-call name")
 			}
 			if rawArgs, ok := fn["arguments"]; ok && rawArgs != nil {
 				if _, ok := rawArgs.(string); !ok {
-					return nil, fmt.Errorf("Service returned an invalid response. Please try again.")
+					return nil, fmt.Errorf("malformed stream tool-call arguments")
 				}
 			}
 		}
@@ -3372,15 +3372,15 @@ func anthropicValidateNonStreamingProviderRaw(raw json.RawMessage) error {
 func anthropicValidateStreamProviderRaw(raw json.RawMessage) error {
 	root, err := anthropicRawObject(raw)
 	if err != nil {
-		return fmt.Errorf("Service returned an invalid response. Please try again.")
+		return fmt.Errorf("malformed stream data")
 	}
 	if choicesRaw, ok := root["choices"]; ok {
 		var choices []json.RawMessage
 		if err := json.Unmarshal(choicesRaw, &choices); err != nil {
-			return fmt.Errorf("Service returned an invalid response. Please try again.")
+			return fmt.Errorf("malformed stream choices")
 		}
 		if len(choices) > 1 {
-			return fmt.Errorf("Service returned an invalid response. Please try again.")
+			return fmt.Errorf("multiple stream choices")
 		}
 		if len(choices) == 1 {
 			if err := anthropicValidateProviderChoiceRaw("stream chunk.choices[0]", choices[0], true); err != nil {

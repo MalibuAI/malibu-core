@@ -41,19 +41,34 @@ type sanitizeErrorOptions struct {
 }
 
 var (
-	ipv4LiteralRE       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	anySchemeURLRE      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	protocolRelativeRE  = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=;,])//[a-z0-9_.-]+(?:[/:?#\s,;)'"\]!.]|$)`)
-	internalHostPortRE  = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*(?:\.internal|\.local|\.ts\.net|\.svc|\.cluster\.local|\.lan|\.corp|\.home|\.arpa)(?::\d+)?\b`)
-	localhostRE         = regexp.MustCompile(`(?i)\blocalhost\b`)
-	hostPortRE          = regexp.MustCompile(`[a-zA-Z0-9_.-]*[a-zA-Z][a-zA-Z0-9_.-]*:[0-9]{2,5}\b`)
-	bearerSecretRE      = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+(?:[a-zA-Z0-9._+/=-]{10,}|[^\s]*[0-9._+/=-][^\s]*)`)
-	prefixedKeySecretRE = regexp.MustCompile(`\b(?:sk|rk|pk|mp|mps|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AKIA|AIza)[_-]?[a-zA-Z0-9_-]{8,}\b`)
-	jwtTokenRE          = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
-	errorCodeSlugRE     = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
-	errorParamSlugRE    = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
-	internalRoutingTermRE = regexp.MustCompile(`(?i)(?:^|[^a-z])(sellers?|exchange|upstreams?|legs?|providers?)(?:[^a-z]|$)`)
+	ipv4LiteralRE           = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	anySchemeURLRE          = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	protocolRelativeRE      = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=;,])//[a-z0-9_.-]+(?:[/:?#\s,;)'"\]!.]|$)`)
+	internalHostPortRE      = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*(?:\.internal|\.local|\.ts\.net|\.svc|\.cluster\.local|\.lan|\.corp|\.home|\.arpa)(?::\d+)?\b`)
+	localhostRE             = regexp.MustCompile(`(?i)\blocalhost\b`)
+	hostPortRE              = regexp.MustCompile(`[a-zA-Z0-9_.-]*[a-zA-Z][a-zA-Z0-9_.-]*:[0-9]{2,5}\b`)
+	bearerSecretRE          = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+(?:[a-zA-Z0-9._+/=-]{10,}|[^\s]*[0-9._+/=-][^\s]*)`)
+	prefixedKeySecretRE     = regexp.MustCompile(`\b(?:sk|rk|pk|mp|mps|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AKIA|AIza)[_-]?[a-zA-Z0-9_-]{8,}\b`)
+	jwtTokenRE              = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
+	errorCodeSlugRE         = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	errorParamSlugRE        = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
+	internalRoutingTermRE   = regexp.MustCompile(`(?i)(?:^|[^a-z])(sellers?|exchanges?|upstreams?|legs?|providers?)(?:[^a-z]|$)`)
+	internalRoutingCamelRE  = regexp.MustCompile(`(?:^|[^a-zA-Z])(sellers?|exchanges?|upstreams?|legs?|providers?)(?:[^a-z]|[A-Z]|$)|(?:[a-z](Sellers?|Exchanges?|Upstreams?|Legs?|Providers?)(?:[^a-z]|[A-Z]|$))`)
+	internalUnambiguousSubS = []string{"seller", "upstream", "macprovider", "routed_backend", "routed backend", "no_eligible_offer"}
 )
+
+func containsInternalRoutingTerm(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	for _, sub := range internalUnambiguousSubS {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return internalRoutingTermRE.MatchString(s) || internalRoutingCamelRE.MatchString(s)
+}
 
 // coordinatorPassthroughCodes lists canonical coordinator and gateway error
 // codes whose normalized structure and vetted error messages may be preserved
@@ -437,7 +452,9 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 	case "no_provider_available":
 		return "Service temporarily unavailable. Please try again shortly."
 	case "byom_non_settlement_unavailable":
-		return "No settlement-capable BYOM provider is available"
+		return "This model is temporarily unavailable. Please try again shortly."
+	case "relay_blind_committed_failed":
+		return "Execution failed after validation; do not resubmit"
 	case "route_snapshot_failed":
 		return "Could not durably record route snapshot"
 	case "model_not_found":
@@ -461,7 +478,7 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 	case "routed_backend_unavailable", "provider_unavailable":
 		return "Service temporarily unavailable. Please try again shortly."
 	case "routed_backend_busy":
-		return "Routed backend temporarily busy"
+		return "Service is temporarily busy. Please try again shortly."
 	case "tool_calls_dropped":
 		return "The model's tool calls were all dropped"
 	case "overloaded_error":
@@ -551,7 +568,7 @@ func isSafeUpstreamErrorMessage(msg string) bool {
 		bearerSecretRE.MatchString(trimmed) ||
 		prefixedKeySecretRE.MatchString(trimmed) ||
 		jwtTokenRE.MatchString(trimmed) ||
-		internalRoutingTermRE.MatchString(trimmed) {
+		containsInternalRoutingTerm(trimmed) {
 		return false
 	}
 	for _, idx := range anySchemeURLRE.FindAllStringIndex(trimmed, -1) {

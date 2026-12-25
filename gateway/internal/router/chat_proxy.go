@@ -2540,7 +2540,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 				if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream && !anthropicTerminalFrame {
 					if err := anthropicValidateStreamProviderRaw([]byte(data)); err != nil {
 						slog.Warn("anthropic stream rejected provider chunk before accounting", "request_id", requestID(r), "error", err)
-						adapter.emitInvalidProviderResponse(err.Error())
+						adapter.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 						if flusher != nil {
 							flusher.Flush()
 						}
@@ -2963,7 +2963,8 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	}
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream && !adapter.streamDone {
 		if err := adapter.validateStreamComplete(); err != nil {
-			adapter.emitInvalidProviderResponse(err.Error())
+			slog.Warn("anthropic stream rejected incomplete stream", "request_id", requestID(r), "error", err)
+			adapter.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			if sw, ok := unwrapStatusWriter(w); ok && sw.captureArmed && !sw.overflowed && !sw.poisoned {
 				sw.captureDedupeBytes(sw.drainTransformedDedupeBytes(nil))
 			}
@@ -5501,6 +5502,9 @@ func terminalSSEErrorReason(data string) string {
 		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
 			return ""
 		}
+	}
+	if containsInternalRoutingTerm(reason) {
+		return ""
 	}
 	return reason
 }

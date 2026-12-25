@@ -5,16 +5,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
 
-var bannedRouterErrorTermRE = regexp.MustCompile(`(?i)(?:^|[^a-z])(sellers?|exchange|upstreams?|legs?|providers?)(?:[^a-z]|$)`)
-
 func assertNoBannedRouterErrorTerms(t *testing.T, label, msg string) {
 	t.Helper()
-	if bannedRouterErrorTermRE.MatchString(msg) {
+	if containsInternalRoutingTerm(msg) {
 		t.Fatalf("%s leaked internal terminology in user-facing message: %q", label, msg)
 	}
 }
@@ -45,6 +42,8 @@ func TestDefaultErrorDescriptorAndCanonicalMessagesSanitized(t *testing.T) {
 
 	codes := []string{
 		"no_provider_available",
+		"byom_non_settlement_unavailable",
+		"relay_blind_committed_failed",
 		"route_snapshot_failed",
 		"model_not_found",
 		"context_length_exceeded",
@@ -70,7 +69,13 @@ func TestDefaultErrorDescriptorAndCanonicalMessagesSanitized(t *testing.T) {
 	}
 	for _, code := range codes {
 		msg := canonicalMessageForCodeOrStatus(http.StatusBadGateway, code)
+		if strings.TrimSpace(msg) == "" {
+			t.Fatalf("canonicalMessageForCodeOrStatus(%s) returned empty message", code)
+		}
 		assertNoBannedRouterErrorTerms(t, "canonicalMessageForCodeOrStatus("+code+")", msg)
+	}
+	if msg := canonicalMessageForCodeOrStatus(http.StatusInternalServerError, "relay_blind_committed_failed"); !strings.Contains(msg, "do not resubmit") {
+		t.Fatalf("relay_blind_committed_failed message lost non-retryable guidance: %q", msg)
 	}
 }
 
@@ -78,10 +83,18 @@ func TestIsSafeUpstreamErrorMessageBlocksInternalRoutingTerms(t *testing.T) {
 	blocked := []string{
 		"No seller matches requested min discount",
 		"Failed on exchange leg 2",
+		"No exchanges available",
 		"Upstream provider returned 503",
 		"no_eligible_seller",
 		"provider_error on upstream",
 		"leg timeout",
+		"UpstreamError occurred",
+		"providerTimeout",
+		"SellerPool exhausted",
+		"exchangeLeg failed",
+		"upstream-error",
+		"PROVIDER busy",
+		"macprovider internal failure",
 	}
 	for _, msg := range blocked {
 		if isSafeUpstreamErrorMessage(msg) {
@@ -132,6 +145,13 @@ func TestSanitizeUpstreamErrorResponseAndStreamFieldsStripInternalTerms(t *testi
 		_, _, safeMsg, _ := sanitizeStreamErrorFields(raw.code, "api_error", raw.msg, nil)
 		assertNoBannedRouterErrorTerms(t, "sanitizeStreamErrorFields("+raw.code+")", safeMsg)
 	}
+
+	if got := terminalSSEErrorReason(`{"error":{"reason":"seller_key_exhausted_exchange_leg_2"}}`); got != "" {
+		t.Fatalf("terminalSSEErrorReason leaked internal reason: %q", got)
+	}
+	if got := terminalSSEErrorReason(`{"error":{"reason":"output_token_limit"}}`); got != "output_token_limit" {
+		t.Fatalf("terminalSSEErrorReason dropped benign reason: got %q", got)
+	}
 }
 
 func TestRouterErrorLiteralsDoNotLeakLegacyInternalPhrases(t *testing.T) {
@@ -147,6 +167,9 @@ func TestRouterErrorLiteralsDoNotLeakLegacyInternalPhrases(t *testing.T) {
 		"media_realtime.go",
 		"media_realtime_events.go",
 		"tee_sealed_only.go",
+		"model_slots.go",
+		"ehbp.go",
+		"relay_blind_success.go",
 	}
 	banned := []string{
 		"Upstream provider returned",
@@ -164,6 +187,11 @@ func TestRouterErrorLiteralsDoNotLeakLegacyInternalPhrases(t *testing.T) {
 		"Unlimited plan capacity is temporarily unavailable",
 		"No eligible provider available",
 		"No provider available",
+		"No settlement-capable BYOM provider",
+		"No EHBP-capable provider",
+		"All providers for model ",
+		"Provider validation evidence",
+		"after provider validation",
 		"The image provider ",
 		"The video provider ",
 		"The voice provider ",

@@ -190,6 +190,13 @@ For each selected model the verifier checks, against `GET /v1/models` and
 
 - `response_format = true`: a `json_object` request returns a JSON object
 
+`tee` models are served only over EHBP, so plain-HTTPS behavioral checks
+cannot reach them. For them the verifier runs metadata parity plus one
+`tee_ehbp_required` check: a plain chat request must get HTTP 400 with error
+code `ehbp_required`. A 200 means the EHBP-only gate is broken and fails the
+model. Because that pass says nothing about capability claims, `tee` models
+are never stamped and a `[verification]` block on one fails validation.
+
 A model passes only when every behavioral check passes. HTTP 429/502/503
 after one retry marks the model `unavailable` for that run (runtime state,
 not a registry defect). Metadata parity is advisory on PRs, because

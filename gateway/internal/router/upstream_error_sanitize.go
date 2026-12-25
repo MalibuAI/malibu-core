@@ -694,6 +694,30 @@ func sanitizeUpstreamErrorResponse(status int, body []byte, allowCoordExtras boo
 	})
 }
 
+func isCanonicalModelNotFoundMessage(msg string) bool {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == coordinatorGenericModelNotFoundMsg {
+		return true
+	}
+	const prefix = "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including "
+	if !strings.HasPrefix(trimmed, prefix) || !strings.HasSuffix(trimmed, ".") {
+		return false
+	}
+	hint := strings.TrimSuffix(strings.TrimPrefix(trimmed, prefix), ".")
+	return hint != "" && errorParamSlugRE.MatchString(hint)
+}
+
+func isAllowedCanonicalErrorMessage(code, msg string, trustGatewayCodes bool) bool {
+	trimmed := strings.TrimSpace(msg)
+	if trustGatewayCodes && code == "unsupported_parameter" && trimmed == providerFieldUnsupportedMessage {
+		return true
+	}
+	if code == "model_not_found" && isCanonicalModelNotFoundMessage(trimmed) {
+		return true
+	}
+	return false
+}
+
 func sanitizeErrorEnvelopeWithOptions(status int, body []byte, opts sanitizeErrorOptions) (int, []byte) {
 	if status < 400 || status >= 600 {
 		status = http.StatusBadGateway
@@ -723,7 +747,8 @@ func sanitizeErrorEnvelopeWithOptions(status int, body []byte, opts sanitizeErro
 			safeCode = rawCode
 			safeType = normalizeCanonicalErrorType(env.Error.Type, safeCode, status)
 			safeParam = sanitizeErrorParam(env.Error.Param)
-			if (opts.TrustGatewayCodes || !opaqueUpstreamFaultCodes[safeCode]) && isSafeUpstreamErrorMessage(env.Error.Message) {
+			if isAllowedCanonicalErrorMessage(safeCode, env.Error.Message, opts.TrustGatewayCodes) ||
+				((opts.TrustGatewayCodes || !opaqueUpstreamFaultCodes[safeCode]) && isSafeUpstreamErrorMessage(env.Error.Message)) {
 				safeMsg = strings.TrimSpace(env.Error.Message)
 			} else {
 				safeMsg = canonicalMessageForCodeOrStatus(status, safeCode)

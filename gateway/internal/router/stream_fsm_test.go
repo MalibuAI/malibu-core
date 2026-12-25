@@ -164,7 +164,7 @@ func TestMessagesFinishThenDeltaFailsClosed(t *testing.T) {
 		t.Fatalf("finish alone failed: %s", adapter.invalidMessage())
 	}
 	adapter.handleChatStreamLine(`data: {"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"late"}}]}`)
-	if !adapter.hasStreamInvalid() || !strings.Contains(adapter.invalidMessage(), "after finish_reason") {
+	if !adapter.hasStreamInvalid() || adapter.invalidMessage() != "Service returned an invalid response. Please try again." {
 		t.Fatalf("message=%q body=%s", adapter.invalidMessage(), rec.Body.String())
 	}
 }

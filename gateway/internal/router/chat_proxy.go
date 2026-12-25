@@ -3257,7 +3257,7 @@ func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy(w http.Response
 		return
 	}
 	if s.isWholesaleAccountWithPolicy(subject.AccountID, p) && isCoordNoProviderAvailable503(resp.StatusCode, body) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "Service temporarily unavailable. Please try again shortly.")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "Service is temporarily busy. Please try again shortly.")
 		return
 	}
 	if len(bytes.TrimSpace(body)) == 0 && resp.StatusCode == http.StatusServiceUnavailable {

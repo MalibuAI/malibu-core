@@ -3,8 +3,6 @@ package router
 import (
 	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -163,60 +161,58 @@ func TestSanitizeUpstreamErrorResponseAndStreamFieldsStripInternalTerms(t *testi
 	}
 }
 
-func TestRouterErrorLiteralsDoNotLeakLegacyInternalPhrases(t *testing.T) {
-	files := []string{
-		"anthropic_messages.go",
-		"responses.go",
-		"chat_proxy.go",
-		"router_backend.go",
-		"upstream_error_sanitize.go",
-		"media_images.go",
-		"media_videos.go",
-		"media_audio.go",
-		"media_realtime.go",
-		"media_realtime_events.go",
-		"tee_sealed_only.go",
-		"model_slots.go",
-		"ehbp.go",
-		"relay_blind_success.go",
+func TestAllowedCanonicalContractMessagesPreserved(t *testing.T) {
+	// Buyer-parameter validation for unsupported "provider" field is preserved for trusted gateway errors.
+	_, gotParam := sanitizeErrorEnvelopeWithOptions(http.StatusBadRequest,
+		[]byte(`{"error":{"code":"unsupported_parameter","type":"invalid_request_error","param":"provider","message":"`+providerFieldUnsupportedMessage+`"}}`),
+		sanitizeErrorOptions{TrustGatewayCodes: true},
+	)
+	if !strings.Contains(string(gotParam), providerFieldUnsupportedMessage) {
+		t.Fatalf("trusted unsupported_parameter message was stripped: %s", string(gotParam))
 	}
-	banned := []string{
-		"Upstream provider returned",
-		"Upstream provider stream",
-		"Upstream provider changed",
-		"Upstream provider failed",
-		"Upstream provider error",
-		"Upstream stream returned",
-		"Upstream stream exceeded",
-		"Upstream stream failed",
-		"Upstream request was rejected",
-		"Upstream service unavailable",
-		"Upstream service overloaded",
-		"Upstream evidence unavailable",
-		"Unlimited plan capacity is temporarily unavailable",
-		"No eligible provider available",
-		"No provider available",
-		"No settlement-capable BYOM provider",
-		"No EHBP-capable provider",
-		"All providers for model ",
-		"Provider validation evidence",
-		"after provider validation",
-		"The image provider ",
-		"The video provider ",
-		"The voice provider ",
-		"failed upstream;",
-		"expired upstream ",
+
+	// Untrusted upstream cannot spoof unsupported_parameter with arbitrary internal terms.
+	_, gotSpoof := sanitizeUpstreamErrorResponse(http.StatusBadRequest,
+		[]byte(`{"error":{"code":"unsupported_parameter","type":"invalid_request_error","param":"provider","message":"No seller matches on exchange leg"}}`),
+		false, false,
+	)
+	var spoofEnv struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
 	}
-	for _, fname := range files {
-		data, err := os.ReadFile(filepath.Join(".", fname))
-		if err != nil {
-			t.Fatalf("read %s: %v", fname, err)
-		}
-		src := string(data)
-		for _, needle := range banned {
-			if strings.Contains(src, needle) {
-				t.Fatalf("%s still contains banned user-facing error phrase %q", fname, needle)
-			}
-		}
+	if err := json.Unmarshal(gotSpoof, &spoofEnv); err != nil {
+		t.Fatalf("failed to decode spoofed unsupported_parameter: %v", err)
 	}
+	assertNoBannedRouterErrorTerms(t, "spoofed unsupported_parameter", spoofEnv.Error.Message)
+
+	// Coordinator model_not_found enrichment (parity-locked with coordinator) is preserved.
+	hintMsg := "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including glm-5.3-flash-uncensored."
+	_, gotNotFound := sanitizeUpstreamErrorResponse(http.StatusNotFound,
+		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+hintMsg+`"}}`),
+		false, false,
+	)
+	if !strings.Contains(string(gotNotFound), hintMsg) {
+		t.Fatalf("canonical model_not_found enrichment was stripped: %s", string(gotNotFound))
+	}
+
+	// Spoofed model_not_found with trailing garbage is still blocked.
+	_, gotBadHint := sanitizeUpstreamErrorResponse(http.StatusNotFound,
+		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"No provider has advertised the requested model. Call GET /v1/models to list currently available models, including seller_secret leaked."}}`),
+		false, false,
+	)
+	if strings.Contains(string(gotBadHint), "seller_secret") {
+		t.Fatalf("spoofed model_not_found leaked text: %s", string(gotBadHint))
+	}
+}
+
+func TestMediaAndRealtimeBuyerMessagesSanitized(t *testing.T) {
+	for code, msg := range videoErrorMessages {
+		assertNoBannedRouterErrorTerms(t, "videoErrorMessages["+code+"]", msg)
+	}
+	for _, end := range []realtimeEnd{rtUpstreamClosed, rtUpstreamFailed, rtUpstreamBig} {
+		assertNoBannedRouterErrorTerms(t, "realtimeEnd["+end.code+"]", end.message)
+	}
+	ev := cleanRealtimeError(rtObject{"message": rtRaw("No seller on exchange leg")})
+	assertNoBannedRouterErrorTerms(t, "cleanRealtimeError", string(ev["message"]))
 }

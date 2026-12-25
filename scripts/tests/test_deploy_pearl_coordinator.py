@@ -1590,6 +1590,52 @@ class RoutedRateCardSyncTest(unittest.TestCase):
         old_merged, old_sum = mod.apply_additive_sync(old_rel, self.BASE_YAML)
         self.assertEqual(old_sum["additive_count"], 0)
         self.assertEqual(old_merged, self.BASE_YAML)
+        # Empty/absent release rate card also skips live parse during emergency rollbacks.
+        old_live_doc = "---\nsettlement:\n  enabled: true\n"
+        old_merged2, old_sum2 = mod.apply_additive_sync(old_rel, old_live_doc)
+        self.assertEqual(old_sum2["additive_count"], 0)
+        self.assertEqual(old_merged2, old_live_doc)
+        # Non-empty release still fails closed when live YAML has a --- marker or lacks billing.routed_rate_card.
+        with self.assertRaises(ValueError):
+            mod.compute_sync(self.RELEASE_WITH_ADD, old_live_doc)
+
+    def test_dry_run_remote_reader_oneliner_and_json_output(self) -> None:
+        script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        marker = "if ssh \"$host\" 'sudo python3 -c "
+        self.assertIn(marker, script_text)
+        line = next(l for l in script_text.splitlines() if marker in l)
+        start = line.index("python3 -c ")
+        end = line.index("' >\"$live_yaml_local\"")
+        cmd = line[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            live_yaml = tmp_path / "coordinator.yaml"
+            live_yaml.write_text(self.BASE_YAML, encoding="utf-8")
+            rel_yaml = tmp_path / "release.yaml"
+            rel_yaml.write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            out_yaml = tmp_path / "fetched.yaml"
+            patched_cmd = cmd.replace("/opt/macprovider/coordinator.yaml", str(live_yaml))
+            proc = subprocess.run(["sh", "-c", patched_cmd], capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            out_yaml.write_bytes(proc.stdout)
+            self.assertEqual(out_yaml.read_text(encoding="utf-8"), self.BASE_YAML)
+            diff_proc = subprocess.run(
+                [
+                    "python3",
+                    str(REPO_ROOT / "scripts" / "ops" / "sync_routed_rate_card.py"),
+                    "diff",
+                    "--release",
+                    str(rel_yaml),
+                    "--live",
+                    str(out_yaml),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(diff_proc.returncode, 0, msg=diff_proc.stderr)
+            info = json.loads(diff_proc.stdout)
+            self.assertEqual(info["additive_models"], ["beta/model-b"])
 
     def test_remote_rollout_syncs_validates_preserves_mode_and_rolls_back(self) -> None:
         harness = RemoteRolloutExecutionTest()

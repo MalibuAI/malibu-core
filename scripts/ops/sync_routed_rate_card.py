@@ -219,6 +219,20 @@ def _render_entry_lines(model: str, rates: dict[str, int]) -> list[str]:
 
 def compute_sync(release_text: str, live_text: str) -> dict[str, object]:
     rel_entries, _, _ = parse_routed_rate_card(release_text, source="release", allow_missing=True)
+    # Older release commits without billing.routed_rate_card (e.g. emergency rollbacks)
+    # must never be blocked by live YAML parsing; skip immediately as a no-op.
+    if not rel_entries:
+        return {
+            "release_count": 0,
+            "live_count": None,
+            "additive_models": [],
+            "divergent_models": [],
+            "additive_count": 0,
+            "divergent_count": 0,
+            "insert_line_idx": None,
+            "is_flow_empty": False,
+            "rel_entries": {},
+        }
     live_entries, insert_line_idx, is_flow_empty = parse_routed_rate_card(live_text, source="live", allow_missing=False)
 
     additive = sorted(m for m in rel_entries if m not in live_entries)

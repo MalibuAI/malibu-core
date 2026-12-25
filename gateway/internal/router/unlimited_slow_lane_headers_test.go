@@ -816,3 +816,52 @@ func TestComputeUnlimitedPacedTimingCanonical(t *testing.T) {
 		}
 	}
 }
+
+func TestCallRoutedBillingJSONPaceReasonPropagation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		body     string
+		want     string
+		wantWait time.Duration
+	}{
+		{
+			name:     "known_reason",
+			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":2000,"pace_reason":"daily_boundary_open_hold"}}`,
+			want:     "daily_boundary_open_hold",
+			wantWait: 2 * time.Second,
+		},
+		{
+			name:     "unknown_reason_normalized_empty",
+			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":2000,"pace_reason":"future_reason"}}`,
+			want:     "",
+			wantWait: 2 * time.Second,
+		},
+		{
+			name:     "absent_reason_older_coordinator",
+			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":3500}}`,
+			want:     "",
+			wantWait: 3500 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(coord.Close)
+			s := &Server{}
+			s.cfg.Coordinator.BuyerURL = coord.URL
+			s.cfg.Coordinator.ServiceToken = "svc-tok"
+			var out routedBillingAdmitResponse
+			err := s.callRoutedBillingJSON(context.Background(), routedBillingAdmitPath, routedBillingAdmitRequest{AccountID: "acct", RequestID: "req"}, &out)
+			if err == nil {
+				t.Fatal("expected *routedBillingHTTPError, got nil")
+			}
+			if err.Code != "plan_slow_lane_paced" || err.PaceReason != tc.want || err.RetryAfter != tc.wantWait {
+				t.Fatalf("got code=%q pace_reason=%q retry_after=%s; want pace_reason=%q retry_after=%s",
+					err.Code, err.PaceReason, err.RetryAfter, tc.want, tc.wantWait)
+			}
+		})
+	}
+}

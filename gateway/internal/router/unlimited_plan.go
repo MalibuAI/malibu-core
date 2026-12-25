@@ -102,6 +102,11 @@ const (
 	// preDispatchWait (~60s: 5s admit + 15s image fetch + 10s unlimited slot
 	// + 30s routed queue) + upBudget (20m) + closeMargin (~16s) stays strictly
 	// below the coordinator's 25m Unlimited stale-hold reaper age.
+	// router_backend.go (shared by /v1/chat/completions, /v1/messages, and
+	// /v1/responses) is the only gateway path that dispatches a non-offline
+	// UnlimitedApplied hold: ehbp.go refuses and closes UnlimitedApplied holds
+	// immediately with 503, routed_offline_admit.go sets offline=1 (excluded
+	// from the 25m reaper), and media routes use media_holds.
 	unlimitedMaxRequestBudget = 20 * time.Minute
 	// unlimitedPacedSSEMessage is emitted on post-200 inline SSE
 	// plan_slow_lane_paced errors where HTTP headers can no longer carry

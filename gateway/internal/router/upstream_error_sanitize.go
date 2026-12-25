@@ -701,7 +701,7 @@ func isCanonicalModelNotFoundMessage(msg string, trustGatewayCodes bool) bool {
 	if !trustGatewayCodes {
 		return false
 	}
-	const prefix = "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including "
+	prefix := strings.TrimSuffix(coordinatorGenericModelNotFoundMsg, ".") + ", including "
 	if !strings.HasPrefix(trimmed, prefix) || !strings.HasSuffix(trimmed, ".") {
 		return false
 	}

@@ -193,7 +193,8 @@ func TestAllowedCanonicalContractMessagesPreserved(t *testing.T) {
 	assertNoBannedRouterErrorTerms(t, "spoofed unsupported_parameter", spoofEnv.Error.Message)
 
 	// Coordinator/gateway model_not_found enrichment (parity-locked with coordinator) is preserved when trusted.
-	hintMsg := "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including glm-5.3-flash-uncensored."
+	notFoundPrefix := strings.TrimSuffix(coordinatorGenericModelNotFoundMsg, ".") + ", including "
+	hintMsg := notFoundPrefix + "glm-5.3-flash-uncensored."
 	_, gotNotFound := sanitizeErrorEnvelopeWithOptions(http.StatusNotFound,
 		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+hintMsg+`"}}`),
 		sanitizeErrorOptions{TrustGatewayCodes: true},
@@ -221,7 +222,7 @@ func TestAllowedCanonicalContractMessagesPreserved(t *testing.T) {
 		"//10.0.0.1/secret",
 		"10.0.0.1",
 	} {
-		msg := "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including " + badHint + "."
+		msg := notFoundPrefix + badHint + "."
 		_, gotBad := sanitizeErrorEnvelopeWithOptions(http.StatusNotFound,
 			[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+msg+`"}}`),
 			sanitizeErrorOptions{TrustGatewayCodes: true},

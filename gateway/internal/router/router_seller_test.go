@@ -467,3 +467,40 @@ func TestSellerHoldRecordFallbacks(t *testing.T) {
 		}
 	}
 }
+
+func TestIsExactCoordinatorNotFoundBody(t *testing.T) {
+	if !isExactCoordinatorNotFoundBody([]byte(`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found"}}`)) {
+		t.Fatal("expected exact coordinator 404 body to match")
+	}
+	for _, body := range []string{
+		`{"error":{"code":"not_found"}}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"upstream missing"}}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found"},"extra":1}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found","retryable":false}}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found"}}{}`,
+		`not found`,
+		`{}`,
+	} {
+		if isExactCoordinatorNotFoundBody([]byte(body)) {
+			t.Fatalf("expected non-exact 404 body to be rejected: %s", body)
+		}
+	}
+}
+
+func TestSellerCloseAttributionReusesRecordedValues(t *testing.T) {
+	sv := &sellerServed{
+		attributable:            true,
+		recordedOfferID:         "offer-recorded",
+		recordedSellerAccountID: "acct-recorded",
+		recordedPayoutAddress:   "0x1111111111111111111111111111111111111111",
+	}
+	// Mutate lease values after recording to simulate a wallet/offer rebind.
+	sv.lease.Offer.ID = "offer-mutated"
+	sv.lease.Offer.SellerAccountID = "acct-mutated"
+	sv.lease.PayoutAddress = "0x2222222222222222222222222222222222222222"
+	var req routedBillingCloseRequest
+	sellerCloseAttribution(&req, sv, routedBillingAdmitResponse{}, 100, 100)
+	if req.SupplierOfferID != "offer-recorded" || req.SellerAccountID != "acct-recorded" || req.SellerPayoutAddress != "0x1111111111111111111111111111111111111111" {
+		t.Fatalf("close did not reuse recorded values: %+v", req)
+	}
+}

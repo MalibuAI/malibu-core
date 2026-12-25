@@ -178,6 +178,11 @@ func (s *Service) serveSellerLedger(w http.ResponseWriter, r *http.Request) {
 // (SPEC-005 Appendix H.3). It takes the seller-ledger credential, so the
 // general gateway token alone cannot choose the seller of a hold.
 func (s *Service) serveHoldSeller(w http.ResponseWriter, r *http.Request, now time.Time) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	store, ok := s.store.(HoldSellerStore)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")

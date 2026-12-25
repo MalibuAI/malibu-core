@@ -4918,7 +4918,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			servedSeller = sv
 			// Who is paid is recorded on the hold before any seller output
 			// reaches the buyer; the close may only name this seller.
-			sv.attributable = s.recordHoldSeller(admitResp.HoldID, sv)
+			sv.attributable = s.recordHoldSeller(r.Context(), admitResp.HoldID, sv)
 			defer sv.done()
 			defer func() {
 				if sellerOutcome.set {

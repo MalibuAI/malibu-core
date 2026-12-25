@@ -256,6 +256,18 @@ func TestHoldSellerRequestValidation(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown field: %d", rec.Code)
 	}
+	// Non-POST methods are refused with 405 method_not_allowed.
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		mrec := doSLReq(t, f.h, method, holdSellerPayoutTok, "hold-seller", nil)
+		if mrec.Code != http.StatusMethodNotAllowed || errCode(t, mrec.Body.Bytes()) != "method_not_allowed" {
+			t.Fatalf("method %s: status=%d body=%s", method, mrec.Code, mrec.Body.String())
+		}
+	}
+	// General gateway token is refused with 401 once gateway_payout_token is set.
+	grec := doSLReq(t, f.h, http.MethodPost, "svc-token-test", "hold-seller", holdSellerRequest{HoldID: hold, SupplierOfferID: "o", SellerAccountID: "s"})
+	if grec.Code != http.StatusUnauthorized {
+		t.Fatalf("general token with payout token configured: status=%d body=%s, want 401", grec.Code, grec.Body.String())
+	}
 	// An invalid payout address is recorded as none, as close reads it; a
 	// close naming the same invalid address then matches.
 	if code, _ := f.bind(t, holdSellerPayoutTok, holdSellerRequest{HoldID: hold, SupplierOfferID: "o", SellerAccountID: "s", SellerPayoutAddress: "not-an-address"}); code != http.StatusOK {

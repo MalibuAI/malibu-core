@@ -270,7 +270,10 @@ type sellerServed struct {
 	// attributable: the seller is recorded on the hold (or the coordinator
 	// predates the record), so the close may name it. Otherwise the close
 	// names no seller and the seller is not paid for this request.
-	attributable bool
+	attributable            bool
+	recordedOfferID         string
+	recordedSellerAccountID string
+	recordedPayoutAddress   string
 }
 
 // routedHoldSellerPath records the seller of a routed hold on the
@@ -290,20 +293,36 @@ type routedHoldSellerRequest struct {
 }
 
 // recordHoldSeller records the serving seller on the hold and reports
-// whether the close may name it. A coordinator without the route (404
-// not_found) settles sellers from the close as before, so the close names
-// the seller. Any other failure leaves the seller out of the close: the
+// whether the close may name it. A coordinator without the route (exact 404
+// not_found envelope) settles sellers from the close as before, so the close
+// names the seller. Any other failure leaves the seller out of the close: the
 // buyer is still served and charged, and the seller is not paid.
-func (s *Server) recordHoldSeller(holdID string, sv *sellerServed) bool {
+func (s *Server) recordHoldSeller(reqCtx context.Context, holdID string, sv *sellerServed) bool {
 	if sv == nil || strings.TrimSpace(holdID) == "" {
 		return false
 	}
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(reqCtx, holdSellerTimeout)
+	defer cancel()
 	o := sv.lease.Offer
-	call := s.doCoordinatorBillingJSONWithBearer(context.Background(), http.MethodPost, routedHoldSellerPath, routedHoldSellerRequest{
-		HoldID: holdID, SupplierOfferID: o.ID, SellerAccountID: o.SellerAccountID, SellerPayoutAddress: sv.lease.PayoutAddress,
+	payoutAddr := sv.lease.PayoutAddress
+	call := s.doCoordinatorBillingJSONWithBearer(ctx, http.MethodPost, routedHoldSellerPath, routedHoldSellerRequest{
+		HoldID: holdID, SupplierOfferID: o.ID, SellerAccountID: o.SellerAccountID, SellerPayoutAddress: payoutAddr,
 	}, holdSellerTimeout, 64<<10, s.cfg.Coordinator.PayoutRouteBearer())
 	if !call.transportFailed && call.status == http.StatusOK {
+		sv.recordedOfferID = o.ID
+		sv.recordedSellerAccountID = o.SellerAccountID
+		sv.recordedPayoutAddress = payoutAddr
 		sellerMetrics.holdSellerRecorded.Add(1)
+		return true
+	}
+	if !call.transportFailed && call.status == http.StatusNotFound && isExactCoordinatorNotFoundBody(call.body) {
+		sv.recordedOfferID = o.ID
+		sv.recordedSellerAccountID = o.SellerAccountID
+		sv.recordedPayoutAddress = payoutAddr
+		sellerMetrics.holdSellerLegacy.Add(1)
 		return true
 	}
 	var env struct {
@@ -314,14 +333,35 @@ func (s *Server) recordHoldSeller(holdID string, sv *sellerServed) bool {
 	if !call.transportFailed {
 		_ = json.Unmarshal(call.body, &env)
 	}
-	if !call.transportFailed && call.status == http.StatusNotFound && env.Error.Code == "not_found" {
-		sellerMetrics.holdSellerLegacy.Add(1)
-		return true
-	}
 	sellerMetrics.holdSellerFailed.Add(1)
 	slog.Warn("seller not recorded on routed hold; closing without seller attribution",
 		"hold_id", holdID, "offer_id", o.ID, "status", call.status, "code", env.Error.Code, "transport_failed", call.transportFailed)
 	return false
+}
+
+// isExactCoordinatorNotFoundBody matches only the coordinator's strict
+// {"error":{"type":"invalid_request_error","code":"not_found","message":"Not found"}}
+// envelope so unrelated proxy 404 responses cannot trigger legacy fallback.
+func isExactCoordinatorNotFoundBody(body []byte) bool {
+	var env struct {
+		Error *struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&env); err != nil {
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return false
+	}
+	return env.Error != nil &&
+		env.Error.Type == "invalid_request_error" &&
+		env.Error.Code == "not_found" &&
+		env.Error.Message == "Not found"
 }
 
 // promptTokenUseBoundCloseWeights is used only for Unlimited UseBound close
@@ -698,9 +738,9 @@ func sellerCloseAttribution(req *routedBillingCloseRequest, sv *sellerServed, ad
 		return
 	}
 	gross := estimateRoutedGrossCredits(admit, req.PromptTokens, req.CachedPromptTokens, req.CompletionTokens, req.UseBound, maxPrompt, maxOutput)
-	req.SupplierOfferID = sv.lease.Offer.ID
-	req.SellerAccountID = sv.lease.Offer.SellerAccountID
-	req.SellerPayoutAddress = sv.lease.PayoutAddress
+	req.SupplierOfferID = sv.recordedOfferID
+	req.SellerAccountID = sv.recordedSellerAccountID
+	req.SellerPayoutAddress = sv.recordedPayoutAddress
 	req.SellerEarnedCredits = sv.lease.Offer.SellerEarnedCredits(gross)
 }
 

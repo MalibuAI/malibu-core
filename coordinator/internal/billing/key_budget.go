@@ -221,26 +221,33 @@ func (s *Store) PublicModelIDsOverlay() (pubToCanon, canonToPub map[string]strin
 	return ov.pubToCanon, ov.canonToPub
 }
 
-// NormalizeAllowedModels validates and canonicalizes allowed_models using the
-// store's active public_model_ids overlay in addition to compiled baseline IDs.
-func (s *Store) NormalizeAllowedModels(models []string) ([]string, error) {
+// HasDB reports whether the store is backed by an open SQLite database.
+func (s *Store) HasDB() bool {
+	return s != nil && s.db != nil
+}
+
+// NormalizeKeyAllowedModels validates and canonicalizes allowed_models using
+// the store's active public_model_ids overlay in addition to compiled baseline IDs.
+func (s *Store) NormalizeKeyAllowedModels(models []string) ([]string, error) {
 	var p2c, c2p map[string]string
 	if s != nil {
 		p2c, c2p = s.PublicModelIDsOverlay()
 	}
-	return NormalizeAllowedModelsWithOverlay(models, p2c, c2p)
+	return NormalizeAllowedKeyModelsWithOverlay(models, p2c, c2p)
 }
 
 // CanonicalAllowedModelID normalizes a model ID through NormalizeModelKey and
 // PublicModelIDFor, returning the clean public ID when registered or the
 // normalized catalog key otherwise.
 func CanonicalAllowedModelID(raw string) string {
-	return CanonicalAllowedModelIDWithOverlay(raw, nil, nil)
+	return CanonicalKeyModelWithOverlay(raw, nil, nil)
 }
 
-// CanonicalAllowedModelIDWithOverlay normalizes a model ID using compiled
-// baseline IDs and an optional signed public_model_ids overlay.
-func CanonicalAllowedModelIDWithOverlay(raw string, pubToCanon, canonToPub map[string]string) string {
+// CanonicalKeyModelWithOverlay normalizes a model ID using compiled baseline
+// IDs and an optional signed public_model_ids overlay. Permanent compiled public
+// IDs are preserved; overlay-only models return their immutable canonical key
+// so subsequent policy edits cannot brick persisted allowlists.
+func CanonicalKeyModelWithOverlay(raw string, pubToCanon, _ map[string]string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > MaxKeyAllowedModelLen {
 		return ""
@@ -249,7 +256,7 @@ func CanonicalAllowedModelIDWithOverlay(raw string, pubToCanon, canonToPub map[s
 	if norm == "" {
 		return ""
 	}
-	if pub := PublicModelIDForWithOverlay(trimmed, pubToCanon, canonToPub); pub != "" {
+	if pub := PublicModelIDFor(trimmed); pub != "" {
 		return pub
 	}
 	return norm
@@ -258,13 +265,15 @@ func CanonicalAllowedModelIDWithOverlay(raw string, pubToCanon, canonToPub map[s
 // NormalizeAllowedModels validates, canonicalizes, deduplicates, and sorts an
 // allowed_models list. Empty or nil returns an empty non-nil slice.
 func NormalizeAllowedModels(models []string) ([]string, error) {
-	return NormalizeAllowedModelsWithOverlay(models, nil, nil)
+	return NormalizeAllowedKeyModelsWithOverlay(models, nil, nil)
 }
 
-// NormalizeAllowedModelsWithOverlay validates, canonicalizes, deduplicates,
+// NormalizeAllowedKeyModelsWithOverlay validates, canonicalizes, deduplicates,
 // and sorts an allowed_models list using compiled baseline IDs and an optional
-// signed public_model_ids overlay.
-func NormalizeAllowedModelsWithOverlay(models []string, pubToCanon, canonToPub map[string]string) ([]string, error) {
+// signed public_model_ids overlay. Permanent compiled public IDs are stored as
+// public IDs; overlay-only models persist their immutable canonical key so
+// removing or remapping a dynamic public ID never breaks existing keys.
+func NormalizeAllowedKeyModelsWithOverlay(models []string, pubToCanon, _ map[string]string) ([]string, error) {
 	if len(models) > MaxKeyAllowedModels {
 		return nil, ErrKeyAllowedModelsInvalid
 	}
@@ -286,7 +295,7 @@ func NormalizeAllowedModelsWithOverlay(models []string, pubToCanon, canonToPub m
 			continue
 		}
 		seenNorm[norm] = struct{}{}
-		canon := PublicModelIDForWithOverlay(trimmed, pubToCanon, canonToPub)
+		canon := PublicModelIDFor(trimmed)
 		if canon == "" {
 			canon = norm
 		}
@@ -299,13 +308,13 @@ func NormalizeAllowedModelsWithOverlay(models []string, pubToCanon, canonToPub m
 // KeyModelAllowed reports whether model is permitted under allowedModels.
 // An empty allowlist allows all models; a non-empty allowlist fails closed.
 func KeyModelAllowed(allowedModels []string, model string) bool {
-	return KeyModelAllowedWithOverlay(allowedModels, model, nil)
+	return AllowedKeyModelWithOverlay(allowedModels, model, nil)
 }
 
-// KeyModelAllowedWithOverlay reports whether model is permitted under
+// AllowedKeyModelWithOverlay reports whether model is permitted under
 // allowedModels using compiled baseline IDs and an optional signed
 // public_model_ids overlay.
-func KeyModelAllowedWithOverlay(allowedModels []string, model string, pubToCanon map[string]string) bool {
+func AllowedKeyModelWithOverlay(allowedModels []string, model string, pubToCanon map[string]string) bool {
 	if len(allowedModels) == 0 {
 		return true
 	}
@@ -770,7 +779,7 @@ func prepareKeyAdmissionNoRefuseTx(ctx context.Context, q allowanceDB, accountID
 	return prepareKeyAdmissionModeWithOverlayTx(ctx, q, accountID, requestID, callerKey, model, now, false, nil)
 }
 
-func (s *Store) prepareKeyAdmissionTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
+func (s *Store) storePrepareKeyAdmissionTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
 	var p2c map[string]string
 	if s != nil {
 		p2c, _ = s.PublicModelIDsOverlay()
@@ -778,7 +787,7 @@ func (s *Store) prepareKeyAdmissionTx(ctx context.Context, q allowanceDB, accoun
 	return prepareKeyAdmissionModeWithOverlayTx(ctx, q, accountID, requestID, callerKey, model, now, true, p2c)
 }
 
-func (s *Store) prepareKeyAdmissionNoRefuseTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
+func (s *Store) storePrepareKeyAdmissionNoRefuseTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
 	var p2c map[string]string
 	if s != nil {
 		p2c, _ = s.PublicModelIDsOverlay()
@@ -810,7 +819,7 @@ SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`
 				if err != nil {
 					return a, err
 				}
-				if ok && len(ckr.allowedModels) > 0 && !KeyModelAllowedWithOverlay(ckr.allowedModels, model, pubToCanon) {
+				if ok && len(ckr.allowedModels) > 0 && !AllowedKeyModelWithOverlay(ckr.allowedModels, model, pubToCanon) {
 					return a, ErrKeyModelNotAllowed
 				}
 			}
@@ -825,7 +834,7 @@ SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`
 		if err != nil {
 			return a, err
 		}
-		if refuse && len(kr.allowedModels) > 0 && !KeyModelAllowedWithOverlay(kr.allowedModels, model, pubToCanon) {
+		if refuse && len(kr.allowedModels) > 0 && !AllowedKeyModelWithOverlay(kr.allowedModels, model, pubToCanon) {
 			return a, ErrKeyModelNotAllowed
 		}
 		kr, err = rolloverKeyRowTx(ctx, q, accountID, callerKey, kr, now)
@@ -853,7 +862,7 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 		return a, err
 	}
 	if ok {
-		if refuse && len(kr.allowedModels) > 0 && !KeyModelAllowedWithOverlay(kr.allowedModels, model, pubToCanon) {
+		if refuse && len(kr.allowedModels) > 0 && !AllowedKeyModelWithOverlay(kr.allowedModels, model, pubToCanon) {
 			return a, ErrKeyModelNotAllowed
 		}
 		kr, err = rolloverKeyRowTx(ctx, q, accountID, a.keyID, kr, now)
@@ -1168,7 +1177,7 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 	var normModels []string
 	if u.SetAllowedModels {
 		var err error
-		normModels, err = s.NormalizeAllowedModels(u.AllowedModels)
+		normModels, err = s.NormalizeKeyAllowedModels(u.AllowedModels)
 		if err != nil {
 			return KeyBudget{}, "", err
 		}

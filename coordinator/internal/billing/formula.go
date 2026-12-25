@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 )
 
 const (
@@ -204,7 +205,7 @@ func HasCompiledPublicModelID(pub string) bool {
 
 func isPoolScopedModelKey(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
-	return lower == "pool" || strings.HasPrefix(lower, "pool/") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
+	return poolmanifest.IsPoolModelID(lower) || lower == "pool" || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
 }
 
 // NormalizeModelKeyWithOverlay resolves model against compiled publicModelIDs

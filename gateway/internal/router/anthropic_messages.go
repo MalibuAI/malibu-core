@@ -33,6 +33,7 @@ type anthropicMessagesAdapter struct {
 	dst                 http.ResponseWriter
 	requestID           string
 	now                 func() time.Time
+	runtimePolicy       *RuntimePolicy
 	modelSupportsVision func(candidates []string, hasTools bool) bool
 
 	model                   string
@@ -664,7 +665,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request_body", message: "Malformed JSON"}
 	}
-	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	candidates, candErr := extractChatModelCandidatesWithPolicy(req.Models, req.Model, a.runtimePolicy)
 	if candErr != nil {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: candErr.Error()}
 	}

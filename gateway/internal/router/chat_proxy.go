@@ -584,6 +584,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	dedupeEntrypoint := idlessDedupeEntrypointChat
 	dedupeBody := body
 	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+		adapter.runtimePolicy = p
 		translatedBody, translateErr := adapter.translateRequest(body)
 		if translateErr != nil {
 			if translateErr.param == "provider" {
@@ -596,6 +597,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = translatedBody
 	}
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		adapter.runtimePolicy = p
 		if adapter.modelSupportsVision == nil {
 			adapter.modelSupportsVision = s.anthropicModelSupportsVisionLocal(r)
 		}

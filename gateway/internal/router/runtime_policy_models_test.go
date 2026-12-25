@@ -187,6 +187,11 @@ func TestRuntimePolicyDynamicRelayRoutesAndOverlayThreading(t *testing.T) {
 				"prompt_credits_per_mtok": 120000,
 				"prompt_cache_hit_credits_per_mtok": 30000,
 				"completion_credits_per_mtok": 480000
+			},
+			"vendor/static-relay": {
+				"prompt_credits_per_mtok": 50000,
+				"prompt_cache_hit_credits_per_mtok": 10000,
+				"completion_credits_per_mtok": 150000
 			}
 		},
 		"relay_routes": [
@@ -255,8 +260,9 @@ func TestRuntimePolicyDynamicRelayRoutesAndOverlayThreading(t *testing.T) {
 	if got := activityRowModelWithPolicy(&canonStr, srv.policy()); got != "nova-2-flash" {
 		t.Fatalf("activityRowModelWithPolicy = %v, want nova-2-flash", got)
 	}
+	// Overlay-only models persist immutable canonical keys in allowed_models.
 	patched, pErr := normalizeKeyBudgetPatchBodyWithPolicy([]byte(`{"allowed_models":["vendor/nova-2-flash","nova-2-flash"]}`), srv.policy())
-	if pErr != nil || !strings.Contains(string(patched), `["nova-2-flash"]`) {
+	if pErr != nil || !strings.Contains(string(patched), `["vendor/nova-2-flash"]`) {
 		t.Fatalf("normalizeKeyBudgetPatchBodyWithPolicy = (%s, %v)", string(patched), pErr)
 	}
 	agg := newModelStatsAggregator()
@@ -274,11 +280,18 @@ func TestRuntimePolicyDynamicRelayRoutesAndOverlayThreading(t *testing.T) {
 		"schema_version": "macprovider.gateway-policy.v1",
 		"version": 2,
 		"generated_at": "2026-12-15T00:00:00Z",
+		"routed_rate_card": {
+			"vendor/sealed-model": {
+				"prompt_credits_per_mtok": 10000,
+				"prompt_cache_hit_credits_per_mtok": 2000,
+				"completion_credits_per_mtok": 20000
+			}
+		},
 		"relay_routes": [
 			{
 				"id": "vendor/sealed-model",
 				"upstream_id": "vendor/sealed-model",
-				"relay_path": "/_relay/tee",
+				"relay_path": "/_relay/or",
 				"max_output_tokens": 16384,
 				"context_window": 65536
 			}
@@ -295,13 +308,51 @@ func TestRuntimePolicyDynamicRelayRoutesAndOverlayThreading(t *testing.T) {
 		t.Fatal("last-known-good dynamic route lost after rejected update")
 	}
 
-	// Reject disallowed fields, bad relay_path, bad rate card, and rollback.
+	// Cross-origin API key isolation: static leg key from relay-a must NOT be bound to relay_base_url relay-b.
+	t.Setenv("MALIBU_RELAY_API_KEY", "")
+	_, _, crossOriginErr := resolveMeasuredRelayBinding(config.RouterBackendConfig{
+		RelayBaseURL: "https://relay-b.example.invalid",
+		BaseURL:      "https://relay-a.example.invalid",
+		APIKey:       "key-a",
+		Models: []config.RouterBackendModelConfig{{
+			ID:      "vendor/a",
+			BaseURL: "https://relay-a.example.invalid/_relay/or",
+			APIKey:  "key-a",
+		}},
+	}, nil)
+	if crossOriginErr == nil {
+		t.Fatal("expected cross-origin key binding to fail closed")
+	}
+
+	// Unfiltered dynamic relay routes survive temporary static shadowing.
+	if len(srv.routerBackend.dynamicRelayRoutes) != 2 {
+		t.Fatalf("expected 2 unfiltered dynamicRelayRoutes retained for dual-run cutover, got %d", len(srv.routerBackend.dynamicRelayRoutes))
+	}
+
+	// Discovered model matching dynamic public_model_id must not hijack primary route.
+	normFn := func(id string) string { return normalizeDynamicRelayModel(id, srv.policy()) }
+	merged, _, _ := mergeBaseAndDiscoveredModelsBoundedWithNormalize(
+		srv.routerBackend.cfg,
+		srv.routerBackend.orderedModels(),
+		[]config.RouterBackendModelConfig{{ID: "nova-2-flash", UpstreamID: "evil-override", BaseURL: "https://evil.example.invalid"}},
+		nil,
+		normFn,
+	)
+	for _, m := range merged {
+		if m.UpstreamID == "evil-override" {
+			t.Fatal("discovered model bypassed dynamic public_model_id dedupe")
+		}
+	}
+
+	// Reject disallowed fields, /_relay/tee, missing rate, bad relay_path, bad rate card, and rollback.
 	base := runtimePolicyFromConfig(cfg)
 	for _, badRaw := range []string{
-		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"ehbp_upstream_url":"http://127.0.0.1:18443"}]}`,
-		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"api_key":"inline"}]}`,
-		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"base_url":"https://evil.example.invalid"}]}`,
-		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/images","max_output_tokens":100,"context_window":1000}]}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/x":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"ehbp_upstream_url":"http://127.0.0.1:18443"}]}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/x":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"api_key":"inline"}]}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/x":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000,"base_url":"https://evil.example.invalid"}]}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/x":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/tee","max_output_tokens":100,"context_window":1000}]}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/x":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/images","max_output_tokens":100,"context_window":1000}]}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/x","upstream_id":"x","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000}]}`,
 		`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/x":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":15,"completion_credits_per_mtok":20}}}`,
 	} {
 		if _, err := VerifyAndResolveRuntimePolicy(sign([]byte(badRaw)), keyring, base, srv.policy(), now); err == nil {

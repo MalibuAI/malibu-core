@@ -35,16 +35,17 @@ func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
 func (s *Server) economicsSnapshotForArtifactModel(verifiedArtifactModelKey, model string) economicsSnapshot {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
-	_, cfg, routed, snapshotID := s.billingStateWithRouted()
+	snap := s.gatewayPolicy.Load()
+	_, cfg, routed, snapshotID := s.billingStateWithRoutedSnap(snap)
 	if hook := economicsResolveHookForTest; hook != nil {
 		hook()
 	}
 	resolvedArtifact := verifiedArtifactModelKey
-	if canon := s.gatewayPolicyPublicModelAlias(verifiedArtifactModelKey); canon != "" {
+	if canon := gatewayPolicyPublicModelAliasFrom(snap, verifiedArtifactModelKey); canon != "" {
 		resolvedArtifact = canon
 	}
 	resolved := model
-	if canon := s.gatewayPolicyPublicModelAlias(model); canon != "" {
+	if canon := gatewayPolicyPublicModelAliasFrom(snap, model); canon != "" {
 		resolved = canon
 	}
 	return economicsSnapshot{
@@ -61,9 +62,10 @@ func (s *Server) economicsSnapshotForArtifactModel(verifiedArtifactModelKey, mod
 func (s *Server) CurrentRewardsConfig() config.RewardsConfig {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
-	_, cfg, routed, _ := s.billingStateWithRouted()
+	snap := s.gatewayPolicy.Load()
+	_, cfg, routed, _ := s.billingStateWithRoutedSnap(snap)
 	eff := billing.EffectiveRewardsConfig(cfg, routed)
-	if snap := s.CurrentGatewayPolicy(); snap != nil && len(snap.PublicModelIDs) > 0 {
+	if snap != nil && len(snap.PublicModelIDs) > 0 {
 		copied := make(map[string]config.RateCardEntry, len(eff.RateCard)+len(snap.PublicModelIDs))
 		for k, v := range eff.RateCard {
 			copied[k] = v
@@ -84,10 +86,11 @@ func (s *Server) CurrentRewardsConfig() config.RewardsConfig {
 // rateCardServeState is what /v1/rate-card(.sig) serve: the signed feed pair
 // and, for the unsigned fallback, the table it is derived from.
 type rateCardServeState struct {
-	feeds   AutotuneFeeds
-	rewards config.RewardsConfig
-	routed  config.RoutedRateCard
-	usdPerM float64
+	feeds         AutotuneFeeds
+	rewards       config.RewardsConfig
+	routed        config.RoutedRateCard
+	usdPerM       float64
+	gatewayPolicy *GatewayPolicySnapshot
 }
 
 // rateCardServeSnapshot captures the served card in one economicsMu read
@@ -98,9 +101,10 @@ type rateCardServeState struct {
 func (s *Server) rateCardServeSnapshot() rateCardServeState {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
+	snap := s.gatewayPolicy.Load()
 	feeds := s.autotuneFeedsSnapshot()
-	rewards, routed, usdPerM := s.recommendationRateCardState()
-	return rateCardServeState{feeds: feeds, rewards: rewards, routed: routed, usdPerM: usdPerM}
+	rewards, routed, usdPerM := s.recommendationRateCardStateSnap(snap)
+	return rateCardServeState{feeds: feeds, rewards: rewards, routed: routed, usdPerM: usdPerM, gatewayPolicy: snap}
 }
 
 // PublishEconomics publishes a reload's committed pricing table (cfg +

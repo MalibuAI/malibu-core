@@ -287,7 +287,7 @@ func runCoordinator() (exitCode int) {
 			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
 			os.Exit(1)
 		}
-		if err := buyer.ValidateGatewayPolicyAgainstFeeds(bootGatewayPolicy, autotuneFeeds, cfg.Rewards.RateCard); err != nil {
+		if err := buyer.ValidateGatewayPolicyAgainstFeeds(bootGatewayPolicy, autotuneFeeds, cfg.Rewards.RateCard, cfg.Billing.RoutedRateCard); err != nil {
 			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
 			os.Exit(1)
 		}
@@ -577,7 +577,7 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "billing routed rate card: %v\n", err)
 		os.Exit(1)
 	}
-	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard), time.Now().UTC())
+	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy)), time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "billing config snapshot: %v\n", err)
 		os.Exit(1)
@@ -5098,7 +5098,11 @@ func warnDeprecatedCompatibilityFields(logger zerolog.Logger, policy config.Comp
 	}
 }
 
-var activeGatewayPolicyCfg atomic.Pointer[config.GatewayPolicyConfig]
+var (
+	activeGatewayPolicyCfg atomic.Pointer[config.GatewayPolicyConfig]
+	activeGatewayPolicyGen atomic.Uint64
+	gatewayPolicyReloadMu  sync.Mutex
+)
 
 func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 config.Tier2Config, logger zerolog.Logger, wsServer *providerws.Server, buyerServer *buyer.Server, autotuneCatalog *autotune.Catalog, autotuneEvidenceStore autotune.EvidenceStore, trustPoolAdminReloader trustpool.CreatorAdminConfigReloader, billingStores ...*billing.Store) {
 	// SPEC-016 v0.1.23 §6.5: the general SIGHUP reload must not parse,
@@ -5267,9 +5271,13 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		// written, and the force-void flag stays at its prior value.
 		// Only AFTER COMMIT do we publish the rewards / settlement
 		// in-memory configs that depend on the snapshot id.
+		var activeGP *buyer.GatewayPolicySnapshot
+		if buyerServer != nil {
+			activeGP = buyerServer.CurrentGatewayPolicy()
+		}
 		snapshotID, err := reloadBillingConfigV05(billingStores[0],
 			context.Background(),
-			billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard),
+			billing.EffectiveRewardsConfig(cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, activeGP)),
 			cfg.Billing.QuarantineResolutionForceVoidEnabled,
 			cfg.Billing.QuarantineResolutionForceCreditEnabled,
 			int64(cfg.Billing.ForceCreditSettlementHoldSeconds),
@@ -5435,9 +5443,17 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "buyer_ux_conformance_reload").
 			Msg("routing.buyer_ux_conformance_path reload: conformance records changed")
 	}
-	reloadGatewayPolicyOnBuyerServer(cfg.GatewayPolicy, buyerServer, logger)
+	gatewayPolicyReloadMu.Lock()
 	updatedGPCfg := cfg.GatewayPolicy
 	activeGatewayPolicyCfg.Store(&updatedGPCfg)
+	newGPGen := activeGatewayPolicyGen.Add(1)
+	gatewayPolicyReloadMu.Unlock()
+	reloadGatewayPolicyOnBuyerServer(cfg.GatewayPolicy, newGPGen, buyerServer, logger)
+	if activeGP := buyerServer.CurrentGatewayPolicy(); activeGP != nil {
+		if err := buyerServer.ValidateGatewayPolicySnapshot(activeGP); err != nil {
+			logger.Error().Err(err).Int64("gateway_policy_version", activeGP.Version).Msg("active gateway_policy conflicts with reloaded feeds or rate card; native/static rows retain precedence")
+		}
+	}
 	if buyerChanged, wsChanged := buyerServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS), wsServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS); buyerChanged || wsChanged {
 		logger.Info().
 			Float64("min_provider_throughput_tps", cfg.Routing.MinProviderThroughputTPS).
@@ -5767,8 +5783,13 @@ func intakeObserverFor(a *intake.Aggregator) buyer.IntakeObserver {
 	return a
 }
 
-func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServer *buyer.Server, logger zerolog.Logger) {
+func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, expectedGen uint64, buyerServer *buyer.Server, logger zerolog.Logger) {
 	if buyerServer == nil {
+		return
+	}
+	gatewayPolicyReloadMu.Lock()
+	defer gatewayPolicyReloadMu.Unlock()
+	if expectedGen > 0 && activeGatewayPolicyGen.Load() != expectedGen {
 		return
 	}
 	prev := buyerServer.CurrentGatewayPolicy()
@@ -5788,10 +5809,6 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		logger.Error().Err(err).Msg("gateway_policy config reload rejected; keeping prior policy")
 		return
 	}
-	if err := buyerServer.ValidateGatewayPolicySnapshot(next); err != nil {
-		logger.Error().Err(err).Msg("gateway_policy feed parity check rejected; keeping prior policy")
-		return
-	}
 	if prev != nil &&
 		next.Version == prev.Version &&
 		next.SHA256 == prev.SHA256 &&
@@ -5799,7 +5816,10 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		next.SignatureBase64 == prev.SignatureBase64 {
 		return
 	}
-	buyerServer.SetGatewayPolicy(next)
+	if err := buyerServer.CommitGatewayPolicy(next, true); err != nil {
+		logger.Error().Err(err).Msg("gateway_policy commit rejected; keeping prior policy")
+		return
+	}
 	logger.Info().
 		Int64("gateway_policy_version", next.Version).
 		Str("gateway_policy_sha256", next.SHA256).
@@ -5829,11 +5849,12 @@ func startGatewayPolicyPoller(ctx context.Context, cfgPtr *atomic.Pointer[config
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				gen := activeGatewayPolicyGen.Load()
 				cur := cfgPtr.Load()
 				if cur == nil || strings.TrimSpace(cur.Path) == "" {
 					continue
 				}
-				reloadGatewayPolicyOnBuyerServer(*cur, buyerServer, logger)
+				reloadGatewayPolicyOnBuyerServer(*cur, gen, buyerServer, logger)
 				if nextInterval := cur.EffectivePollInterval(); nextInterval != interval {
 					interval = nextInterval
 					ticker.Reset(interval)

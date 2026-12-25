@@ -280,6 +280,19 @@ func mergeBaseAndDiscoveredModelsFiltered(
 	enrichStaticModels bool,
 	skipAdded func(config.RouterBackendModelConfig) bool,
 ) ([]config.RouterBackendModelConfig, int) {
+	return mergeBaseAndDiscoveredModelsFilteredWithNormalize(base, discovered, presenceByLowerID, enrichStaticModels, skipAdded, config.NormalizeModelKey)
+}
+
+func mergeBaseAndDiscoveredModelsFilteredWithNormalize(
+	base, discovered []config.RouterBackendModelConfig,
+	presenceByLowerID map[string]discoveredFieldPresence,
+	enrichStaticModels bool,
+	skipAdded func(config.RouterBackendModelConfig) bool,
+	normalizeFn func(string) string,
+) ([]config.RouterBackendModelConfig, int) {
+	if normalizeFn == nil {
+		normalizeFn = config.NormalizeModelKey
+	}
 	merged := make([]config.RouterBackendModelConfig, 0, len(base)+len(discovered))
 	discByLower := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
 	discByNorm := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
@@ -293,7 +306,7 @@ func mergeBaseAndDiscoveredModelsFiltered(
 			if _, exists := discByLower[lower]; !exists {
 				discByLower[lower] = d
 			}
-			if norm := config.NormalizeModelKey(trimmed); norm != "" {
+			if norm := normalizeFn(trimmed); norm != "" {
 				if _, exists := discByNorm[norm]; !exists {
 					discByNorm[norm] = d
 				}
@@ -312,7 +325,7 @@ func mergeBaseAndDiscoveredModelsFiltered(
 			}
 		}
 		for _, raw := range candidates {
-			if norm := config.NormalizeModelKey(raw); norm != "" {
+			if norm := normalizeFn(raw); norm != "" {
 				if d, ok := discByNorm[norm]; ok {
 					return d, presenceForDiscovered(d, presenceByLowerID), true
 				}
@@ -328,13 +341,13 @@ func mergeBaseAndDiscoveredModelsFiltered(
 		}
 		merged = append(merged, m)
 		seenLower[strings.ToLower(strings.TrimSpace(m.ID))] = struct{}{}
-		seenNorm[config.NormalizeModelKey(m.ID)] = struct{}{}
+		seenNorm[normalizeFn(m.ID)] = struct{}{}
 		for _, a := range m.Aliases {
 			al := strings.ToLower(strings.TrimSpace(a))
 			if al != "" {
 				seenLower[al] = struct{}{}
 			}
-			if an := config.NormalizeModelKey(a); an != "" {
+			if an := normalizeFn(a); an != "" {
 				seenNorm[an] = struct{}{}
 			}
 		}
@@ -342,7 +355,7 @@ func mergeBaseAndDiscoveredModelsFiltered(
 	added := 0
 	for _, d := range discovered {
 		dl := strings.ToLower(strings.TrimSpace(d.ID))
-		dn := config.NormalizeModelKey(d.ID)
+		dn := normalizeFn(d.ID)
 		if dl == "" || dn == "" {
 			continue
 		}
@@ -538,19 +551,30 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		}
 	}
 	pol := m.currentPolicy()
-	if err := checkNoDynamicSealedCollision(snap.Models, m.dynamicRelayModels, pol); err != nil {
+	normFn := func(id string) string { return normalizeDynamicRelayModel(id, pol) }
+	nonShadowedDyn, ferr := filterNonShadowedDynamicRoutes(snap.Models, m.dynamicRelayRoutes, pol)
+	if ferr != nil {
 		if !dryRun {
-			m.lastReloadErr = err.Error()
+			m.lastReloadErr = ferr.Error()
 		}
-		return m.statusLocked(), err
+		return m.statusLocked(), ferr
+	}
+	hydratedDyn, herr := hydrateDynamicRelayRouteModels(m.cfg, snap.Models, nonShadowedDyn)
+	if herr != nil {
+		if !dryRun {
+			m.lastReloadErr = herr.Error()
+		}
+		return m.statusLocked(), herr
+	}
+	if verr := validateCombinedModelsWithPolicy(m.cfg, snap.Models, hydratedDyn, pol); verr != nil {
+		if !dryRun {
+			m.lastReloadErr = verr.Error()
+		}
+		return m.statusLocked(), verr
 	}
 	if dryRun {
-		filteredDyn, ferr := filterNonShadowedDynamicRoutes(snap.Models, m.dynamicRelayModels, pol)
-		if ferr != nil {
-			return m.statusLocked(), ferr
-		}
-		effBase := effectiveBaseModels(snap.Models, filteredDyn)
-		merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, effBase, m.discoveredModels, m.discoveredPresence)
+		effBase := effectiveBaseModels(snap.Models, hydratedDyn)
+		merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)
 		if len(hidden) > 0 {
 			slog.Info("router snapshot dry-run: would hide relay models that duplicate a configured model", "count", len(hidden), "ids", hidden)
 		}
@@ -577,15 +601,12 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	if cur != nil {
 		prevSlots = cur.modelSlots
 	}
-	filteredDyn, ferr := filterNonShadowedDynamicRoutes(snap.Models, m.dynamicRelayModels, pol)
-	if ferr != nil {
-		m.lastReloadErr = ferr.Error()
-		return m.statusLocked(), ferr
-	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
-	m.dynamicRelayModels = filteredDyn
+	// Keep unfiltered m.dynamicRelayRoutes intact so later snapshot removals
+	// automatically restore previously shadowed dynamic routes.
+	m.dynamicRelayModels = hydratedDyn
 	effBase := effectiveBaseModels(m.baseModels, m.dynamicRelayModels)
-	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(m.cfg, effBase, m.discoveredModels, m.discoveredPresence)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)
 	m.logHiddenDiscoveryDuplicates(hidden)
 	next := buildRouterBackendStateWithNormalize(
 		merged,
@@ -597,7 +618,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		digestHex,
 		added,
 		now.UTC(),
-		func(id string) string { return normalizeDynamicRelayModel(id, pol) },
+		normFn,
 	)
 	m.state.Store(next)
 	m.lastReloadErr = ""

@@ -162,9 +162,9 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 				err  error
 			)
 			if normalizer, ok := s.store.(interface {
-				NormalizeAllowedModels([]string) ([]string, error)
+				NormalizeKeyAllowedModels([]string) ([]string, error)
 			}); ok {
-				norm, err = normalizer.NormalizeAllowedModels(models)
+				norm, err = normalizer.NormalizeKeyAllowedModels(models)
 			} else {
 				norm, err = billing.NormalizeAllowedModels(models)
 			}

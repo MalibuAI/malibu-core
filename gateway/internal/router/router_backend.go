@@ -111,6 +111,7 @@ type routerBackendManager struct {
 	state                  atomic.Pointer[routerBackendState]
 	reloadMu               sync.Mutex
 	baseModels             []config.RouterBackendModelConfig
+	dynamicRelayRoutes     []GatewayPolicyRelayRoute
 	dynamicRelayModels     []config.RouterBackendModelConfig
 	discoveredModels       []config.RouterBackendModelConfig
 	discoveredBySource     map[string][]config.RouterBackendModelConfig
@@ -298,8 +299,16 @@ func buildRouterBackendStateWithNormalize(
 		perModelCap = 1
 	}
 	for _, m := range ordered {
-		byKey[strings.ToLower(strings.TrimSpace(m.ID))] = m
-		byKey[normalizeFn(m.ID)] = m
+		if lower := strings.ToLower(strings.TrimSpace(m.ID)); lower != "" {
+			if _, exists := byKey[lower]; !exists {
+				byKey[lower] = m
+			}
+		}
+		if norm := normalizeFn(m.ID); norm != "" {
+			if _, exists := byKey[norm]; !exists {
+				byKey[norm] = m
+			}
+		}
 		if prevSlots != nil {
 			if existing, ok := prevSlots[m.ID]; ok && existing != nil {
 				modelSlots[m.ID] = existing

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -560,7 +561,7 @@ func normalizeKeyBudgetPatchBodyWithPolicy(raw []byte, pol *RuntimePolicy) ([]by
 					continue
 				}
 				seenNorm[norm] = struct{}{}
-				if pub := pol.PublicModelIDFor(trimmed); pub != "" {
+				if pub := config.PublicModelIDFor(trimmed); pub != "" {
 					canon = append(canon, pub)
 				} else {
 					canon = append(canon, norm)

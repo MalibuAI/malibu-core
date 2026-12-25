@@ -52,7 +52,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "26c377bb855fb352c22abba8ab39a8b95d8f8aac9874130465e22e07a2c3e3c3",
+      "spec_sha256": "e47c53ecfa6953b3a71f8e2e5575656579d80fb7a43bf337c3b0eacc2fa01837",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "dc08a155b4578d40736a06961ddd77c7ad2f4bfe95908efd23f436bc5db39f9d",
       "modeled_files": [
@@ -125,7 +125,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "cfca31b42cd36e01ef0e46990aba227311af1f844d13779b816f59333e4bf4ab",
+      "spec_sha256": "fa39052753b59f488ad1b660f2950575f2afd937609b89250ed9f0dd549792c9",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -281,7 +281,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "3ead5e792b7f915c3c003e1c2eca9dfe0c371cdbf490b9009206712e5cd05308",
+      "spec_sha256": "6216a493430f340cd38b98c22ae1c979c002c49976df6f3f90392c29f91de43c",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -306,7 +306,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "79bfb5db6eb48c07db0bfba6f3df3cb7c696babc29dbdd056e0a57cc0d9f926e",
+      "spec_sha256": "243cedb820475918e46792e34597523457ec95cb351974ace29262d4a63bbe37",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "1257f3ec863b1f4a6c5602cde463b9c7aa344311cf81ec86b62e2b7d03591760",
       "modeled_files": [

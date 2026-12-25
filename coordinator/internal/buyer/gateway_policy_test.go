@@ -354,7 +354,7 @@ func TestLoadGatewayPolicyRoutedRateCardAndRelayRoutes(t *testing.T) {
 		"default":        runtimeParityEntry(100, 100, 200),
 		"native/model-a": runtimeParityEntry(50000, 10000, 150000),
 	})
-	if err := ValidateGatewayPolicyAgainstFeeds(snap, AutotuneFeeds{}, rewards.RateCard); err != nil {
+	if err := ValidateGatewayPolicyAgainstFeeds(snap, AutotuneFeeds{}, rewards.RateCard, nil); err != nil {
 		t.Fatalf("ValidateGatewayPolicyAgainstFeeds(clean) = %v", err)
 	}
 
@@ -363,8 +363,20 @@ func TestLoadGatewayPolicyRoutedRateCardAndRelayRoutes(t *testing.T) {
 		"default":             runtimeParityEntry(100, 100, 200),
 		"vendor/nova-2-flash": runtimeParityEntry(999, 100, 200),
 	})
-	if err := ValidateGatewayPolicyAgainstFeeds(snap, AutotuneFeeds{}, collidingRewards.RateCard); err == nil {
+	if err := ValidateGatewayPolicyAgainstFeeds(snap, AutotuneFeeds{}, collidingRewards.RateCard, nil); err == nil {
 		t.Fatal("expected collision with rewards.rate_card to be rejected")
+	}
+
+	// Colliding with static billing.routed_rate_card with differing rates must fail closed.
+	conflictingStatic := config.RoutedRateCard{
+		"vendor/nova-2-flash": runtimeParityEntry(99999, 10000, 200000),
+	}
+	if err := ValidateGatewayPolicyAgainstFeeds(snap, AutotuneFeeds{}, rewards.RateCard, conflictingStatic); err == nil {
+		t.Fatal("expected conflicting static billing.routed_rate_card collision to be rejected")
+	}
+	// Static billing.routed_rate_card wins on overlap in effectiveRoutedRateCard.
+	if eff := effectiveRoutedRateCard(conflictingStatic, snap); eff["vendor/nova-2-flash"].PromptCreditsPerMtok != 99999 {
+		t.Fatalf("expected static routed_rate_card precedence, got %+v", eff["vendor/nova-2-flash"])
 	}
 
 	// Colliding with native autotune-candidates.json must fail closed.
@@ -372,7 +384,7 @@ func TestLoadGatewayPolicyRoutedRateCardAndRelayRoutes(t *testing.T) {
 		AutotuneCandidatesJSON: []byte(`{"rows":{"vendor/nova-2-flash":{"model_id":"vendor/nova-2-flash","status":"recommendable"}}}`),
 		AutotuneCandidatesSig:  []byte("sig"),
 	}
-	if err := ValidateGatewayPolicyAgainstFeeds(snap, candidatesFeeds, rewards.RateCard); err == nil {
+	if err := ValidateGatewayPolicyAgainstFeeds(snap, candidatesFeeds, rewards.RateCard, nil); err == nil {
 		t.Fatal("expected collision with autotune-candidates.json to be rejected")
 	}
 
@@ -397,13 +409,17 @@ func TestLoadGatewayPolicyRoutedRateCardAndRelayRoutes(t *testing.T) {
 	if cat := srv.classifyNotFoundModelCategory("nova-2-flash"); cat != "unadvertised_known" {
 		t.Fatalf("classifyNotFoundModelCategory(nova-2-flash) = %q, want unadvertised_known", cat)
 	}
-	normAllowed, err := store.NormalizeAllowedModels([]string{"vendor/nova-2-flash", "nova-2-flash"})
-	if err != nil || len(normAllowed) != 1 || normAllowed[0] != "nova-2-flash" {
-		t.Fatalf("store.NormalizeAllowedModels = (%v, %v), want [nova-2-flash]", normAllowed, err)
+	// Overlay-only models persist immutable canonical keys in allowed_models.
+	normAllowed, err := store.NormalizeKeyAllowedModels([]string{"vendor/nova-2-flash", "nova-2-flash"})
+	if err != nil || len(normAllowed) != 1 || normAllowed[0] != "vendor/nova-2-flash" {
+		t.Fatalf("store.NormalizeKeyAllowedModels = (%v, %v), want [vendor/nova-2-flash]", normAllowed, err)
 	}
 	p2c, _ := store.PublicModelIDsOverlay()
-	if !billing.KeyModelAllowedWithOverlay(normAllowed, "vendor/nova-2-flash", p2c) {
-		t.Fatal("expected KeyModelAllowedWithOverlay to match dynamic canonical id")
+	if !billing.AllowedKeyModelWithOverlay(normAllowed, "nova-2-flash", p2c) {
+		t.Fatal("expected AllowedKeyModelWithOverlay to match dynamic public id")
+	}
+	if !billing.AllowedKeyModelWithOverlay(normAllowed, "vendor/nova-2-flash", nil) {
+		t.Fatal("expected immutable canonical allowed_models to keep matching after overlay removal")
 	}
 
 	rrModel := httptest.NewRecorder()
@@ -439,7 +455,12 @@ func TestLoadGatewayPolicyRoutedRateCardAndRelayRoutes(t *testing.T) {
 		"route path traversal": `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or/../admin","max_output_tokens":100,"context_window":1000}]}`,
 		"route non-canonical":  `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"openai/m","upstream_id":"m","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000}]}`,
 		"route dup alias":      `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","aliases":["a","a"],"max_output_tokens":100,"context_window":1000}]}`,
-		"route alias == id":    `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","aliases":["vendor/m"],"max_output_tokens":100,"context_window":1000}]}`,
+		"route alias == id":    `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/m":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","aliases":["vendor/m"],"max_output_tokens":100,"context_window":1000}]}`,
+		"route tee forbidden":  `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","routed_rate_card":{"vendor/m":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/tee","max_output_tokens":100,"context_window":1000}]}`,
+		"route missing rate":   `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","relay_routes":[{"id":"vendor/m","upstream_id":"m","relay_path":"/_relay/or","max_output_tokens":100,"context_window":1000}]}`,
+		"pub chaining":         `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"a":"b","b":"vendor/c"}}`,
+		"pub canon malibu":     `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"a":"malibu/vendor/c"}}`,
+		"alias shadows pubid":  `{"schema_version":"macprovider.gateway-policy.v1","version":11,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"foo":"vendor/a"},"routed_rate_card":{"vendor/b":{"prompt_credits_per_mtok":10,"prompt_cache_hit_credits_per_mtok":0,"completion_credits_per_mtok":20}},"relay_routes":[{"id":"vendor/b","upstream_id":"b","relay_path":"/_relay/or","aliases":["foo"],"max_output_tokens":100,"context_window":1000}]}`,
 	}
 	for name, raw := range badCases {
 		dir := t.TempDir()

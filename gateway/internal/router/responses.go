@@ -26,9 +26,10 @@ type responsesTranslationError struct {
 func (e responsesTranslationError) Error() string { return e.message }
 
 type responsesAdapter struct {
-	dst       http.ResponseWriter
-	requestID string
-	now       func() time.Time
+	dst           http.ResponseWriter
+	requestID     string
+	now           func() time.Time
+	runtimePolicy *RuntimePolicy
 
 	model               string
 	instructions        *string
@@ -455,7 +456,7 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	if !jsonRawIsEmptyValue(req.Provider) {
 		return nil, &responsesTranslationError{code: "unsupported_parameter", param: "provider", message: providerFieldUnsupportedMessage}
 	}
-	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	candidates, candErr := extractChatModelCandidatesWithPolicy(req.Models, req.Model, a.runtimePolicy)
 	if candErr != nil {
 		return nil, &responsesTranslationError{code: "invalid_request", message: candErr.Error()}
 	}

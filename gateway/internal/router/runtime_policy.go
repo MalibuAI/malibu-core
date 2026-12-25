@@ -25,7 +25,7 @@ import (
 
 var (
 	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
-	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,255}$`)
+	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/+-]{0,255}$`)
 	gatewayPolicyRoutedKeyPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._/+-]{0,255}$`)
 )
 
@@ -52,7 +52,6 @@ var allowedGatewayPolicyRelayPaths = map[string]struct{}{
 	"/_relay/gemini": {},
 	"/_relay/or":     {},
 	"/_relay/text":   {},
-	"/_relay/tee":    {},
 }
 
 // GatewayPolicyRateCardEntry carries explicit per-Mtok credit prices for one
@@ -1110,7 +1109,7 @@ func applyPolicyModels(doc *gatewayPolicyDocument, next *RuntimePolicy) error {
 			if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || config.IsPoolModelID(pub) || strings.HasPrefix(pub, "malibu/") {
 				return fmt.Errorf("public_model_ids: invalid public model id %q", pub)
 			}
-			if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || config.IsPoolModelID(canon) {
+			if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || config.IsPoolModelID(canon) || strings.HasPrefix(canon, "malibu/") {
 				return fmt.Errorf("public_model_ids[%q]: invalid canonical key %q", pub, canon)
 			}
 			if config.HasCompiledPublicModelID(pub) || config.NormalizeModelKey(pub) != pub || config.PublicModelIDFor(canon) != "" {
@@ -1118,6 +1117,9 @@ func applyPolicyModels(doc *gatewayPolicyDocument, next *RuntimePolicy) error {
 			}
 			if prevPub, dup := seenCanon[canon]; dup {
 				return fmt.Errorf("public_model_ids: canonical key %q mapped by both %q and %q", canon, prevPub, pub)
+			}
+			if _, isPub := doc.PublicModelIDs[canon]; isPub {
+				return fmt.Errorf("public_model_ids[%q]: chaining canonical key %q to another public_model_id is forbidden", pub, canon)
 			}
 			seenCanon[canon] = pub
 			pubMap[pub] = canon
@@ -1159,7 +1161,7 @@ func applyPolicyModels(doc *gatewayPolicyDocument, next *RuntimePolicy) error {
 		}
 		next.RoutedRateCard = copied
 	}
-	if err := validateGatewayPolicyRelayRoutes(doc.RelayRoutes, next.PublicModelIDs); err != nil {
+	if err := validateGatewayPolicyRelayRoutes(doc.RelayRoutes, next.PublicModelIDs, doc.RoutedRateCard); err != nil {
 		return err
 	}
 	if doc.RelayRoutes != nil {
@@ -1220,7 +1222,7 @@ func hasUnsafePolicyText(s string, allowSpace bool) bool {
 	return false
 }
 
-func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs map[string]string) error {
+func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs map[string]string, routedCard map[string]GatewayPolicyRateCardEntry) error {
 	if len(routes) == 0 {
 		return nil
 	}
@@ -1236,6 +1238,10 @@ func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs m
 		norm := config.NormalizeModelKeyWithOverlay(r.ID, pubIDs)
 		if norm == "" || norm != r.ID || norm == "default" || config.IsPoolModelID(norm) {
 			return fmt.Errorf("relay_routes[%d].id %q must be canonical (normalizes to %q)", i, r.ID, norm)
+		}
+		rate, hasRate := routedCard[r.ID]
+		if !hasRate || rate.PromptCreditsPerMtok == nil || rate.CompletionCreditsPerMtok == nil || *rate.PromptCreditsPerMtok <= 0 || *rate.CompletionCreditsPerMtok <= 0 {
+			return fmt.Errorf("relay_routes[%d].id %q requires a positive routed_rate_card row", i, r.ID)
 		}
 		if prev, dup := seenExact[strings.ToLower(r.ID)]; dup {
 			return fmt.Errorf("relay_routes[%d].id %q duplicates %q", i, r.ID, prev)
@@ -1267,7 +1273,7 @@ func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs m
 		if r.HeaderTimeoutSeconds < 0 || r.HeaderTimeoutSeconds > gatewayPolicyMaxHeaderTimeoutSec {
 			return fmt.Errorf("relay_routes[%d].header_timeout_s must be in 0..%d", i, gatewayPolicyMaxHeaderTimeoutSec)
 		}
-		if !config.ValidReasoningFieldValue(r.ReasoningField) {
+		if r.ReasoningField != "" && r.ReasoningField != "reasoning_content" {
 			return fmt.Errorf("relay_routes[%d].reasoning_field %q is invalid", i, r.ReasoningField)
 		}
 		if len(r.SupportedReasoningEfforts) > gatewayPolicyMaxRelayEfforts {
@@ -1320,6 +1326,9 @@ func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs m
 			ownAliases[lower] = struct{}{}
 			if lower == "default" || strings.HasPrefix(lower, "malibu/") || config.IsPoolModelID(lower) {
 				return fmt.Errorf("relay_routes[%d].aliases[%d] %q is reserved", i, j, rawAlias)
+			}
+			if mappedCanon, inPub := pubIDs[strings.TrimPrefix(lower, "malibu/")]; inPub && mappedCanon != owner {
+				return fmt.Errorf("relay_routes[%d].aliases[%d] %q collides with public_model_ids entry for %q", i, j, rawAlias, mappedCanon)
 			}
 			aliasNorm := config.NormalizeModelKeyWithOverlay(rawAlias, pubIDs)
 			if aliasNorm == "" || aliasNorm == "default" || config.IsPoolModelID(aliasNorm) {
@@ -1547,10 +1556,10 @@ func (s *Server) PollRuntimePolicyOnce(ctx context.Context) (RuntimePolicyStatus
 				slog.Warn("gateway runtime policy relay_routes rejected", "error", relayErr.Error(), "version", resolved.Version)
 				return out, relayErr
 			}
-			s.invalidateDerivedRateCardCache()
 		} else {
 			s.runtimePolicy.Store(resolved)
 		}
+		s.invalidateDerivedRateCardCache()
 		s.policyStateMu.Lock()
 		s.policyState.lastCheckedAt = now
 		s.policyState.reloadsOK++

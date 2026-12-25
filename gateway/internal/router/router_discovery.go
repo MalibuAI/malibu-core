@@ -454,6 +454,8 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			mgr.discoveredPresenceSrc[res.key] = res.presence
 		}
 	}
+	pol := mgr.currentPolicy()
+	normFn := func(id string) string { return normalizeDynamicRelayModel(id, pol) }
 	discoveredByNorm := make(map[string]config.RouterBackendModelConfig)
 	mergedPresence := make(map[string]discoveredFieldPresence)
 	for _, res := range results {
@@ -462,7 +464,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			if len(discoveredByNorm) >= maxDiscoveredModels {
 				break
 			}
-			norm := config.NormalizeModelKey(m.ID)
+			norm := normFn(m.ID)
 			// A discovered -free spelling of the free access paid model
 			// normalizes onto the paid key; first-seen must never let it
 			// replace (or enrich) the paid entry. The free route is built
@@ -508,9 +510,8 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			cooldown = cur.breakerCooldown
 		}
 	}
-	pol := mgr.currentPolicy()
 	effBase := effectiveBaseModels(mgr.baseModels, mgr.dynamicRelayModels)
-	merged, added, hidden := mergeBaseAndDiscoveredModelsBounded(mgr.cfg, effBase, discovered, mgr.discoveredPresence)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(mgr.cfg, effBase, discovered, mgr.discoveredPresence, normFn)
 	mgr.logHiddenDiscoveryDuplicates(hidden)
 	next := buildRouterBackendStateWithNormalize(
 		merged,
@@ -522,7 +523,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		snapSHA,
 		added,
 		s.now().UTC(),
-		func(id string) string { return normalizeDynamicRelayModel(id, pol) },
+		normFn,
 	)
 	mgr.state.Store(next)
 	mgr.reloadMu.Unlock()

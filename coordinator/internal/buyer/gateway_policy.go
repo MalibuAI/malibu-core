@@ -2,6 +2,7 @@ package buyer
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -19,11 +20,12 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 )
 
 var (
 	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
-	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,255}$`)
+	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/+-]{0,255}$`)
 	gatewayPolicyRoutedKeyPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._/+-]{0,255}$`)
 )
 
@@ -51,7 +53,6 @@ var allowedGatewayPolicyRelayPaths = map[string]struct{}{
 	"/_relay/gemini": {},
 	"/_relay/or":     {},
 	"/_relay/text":   {},
-	"/_relay/tee":    {},
 }
 
 var allowedGatewayPolicyReasoningEfforts = map[string]struct{}{
@@ -639,14 +640,17 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 		if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || isPoolScopedPolicyKey(pub) || strings.HasPrefix(pub, "malibu/") {
 			return fmt.Errorf("public_model_ids: invalid public model id %q", pub)
 		}
-		if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || isPoolScopedPolicyKey(canon) {
+		if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || isPoolScopedPolicyKey(canon) || strings.HasPrefix(canon, "malibu/") {
 			return fmt.Errorf("public_model_ids[%q]: invalid canonical key %q", pub, canon)
 		}
-		if billing.PublicModelIDFor(pub) != "" || billing.NormalizeModelKey(pub) != pub || billing.PublicModelIDFor(canon) != "" {
+		if billing.HasCompiledPublicModelID(pub) || billing.NormalizeModelKey(pub) != pub || billing.PublicModelIDFor(canon) != "" {
 			return fmt.Errorf("public_model_ids[%q]: cannot override existing compiled/signed native key", pub)
 		}
 		if prevPub, dup := seenCanon[canon]; dup {
 			return fmt.Errorf("public_model_ids: canonical key %q mapped by both %q and %q", canon, prevPub, pub)
+		}
+		if _, isPub := doc.PublicModelIDs[canon]; isPub {
+			return fmt.Errorf("public_model_ids[%q]: chaining canonical key %q to another public_model_id is forbidden", pub, canon)
 		}
 		seenCanon[canon] = pub
 	}
@@ -666,7 +670,7 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 	if err := validateGatewayPolicyRoutedRateCard(doc.RoutedRateCard, doc.PublicModelIDs); err != nil {
 		return err
 	}
-	if err := validateGatewayPolicyRelayRoutes(doc.RelayRoutes, doc.PublicModelIDs); err != nil {
+	if err := validateGatewayPolicyRelayRoutes(doc.RelayRoutes, doc.PublicModelIDs, doc.RoutedRateCard); err != nil {
 		return err
 	}
 	return nil
@@ -724,7 +728,7 @@ func hasUnsafePolicyText(s string, allowSpace bool) bool {
 	return false
 }
 
-func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs map[string]string) error {
+func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs map[string]string, routedCard map[string]GatewayPolicyRateCardEntry) error {
 	if len(routes) == 0 {
 		return nil
 	}
@@ -740,6 +744,10 @@ func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs m
 		norm := billing.NormalizeModelKeyWithOverlay(r.ID, pubIDs)
 		if norm == "" || norm != r.ID || norm == "default" || isPoolScopedPolicyKey(norm) {
 			return fmt.Errorf("relay_routes[%d].id %q must be canonical (normalizes to %q)", i, r.ID, norm)
+		}
+		rate, hasRate := routedCard[r.ID]
+		if !hasRate || rate.PromptCreditsPerMtok == nil || rate.CompletionCreditsPerMtok == nil || *rate.PromptCreditsPerMtok <= 0 || *rate.CompletionCreditsPerMtok <= 0 {
+			return fmt.Errorf("relay_routes[%d].id %q requires a positive routed_rate_card row", i, r.ID)
 		}
 		if prev, dup := seenExact[strings.ToLower(r.ID)]; dup {
 			return fmt.Errorf("relay_routes[%d].id %q duplicates %q", i, r.ID, prev)
@@ -830,6 +838,9 @@ func validateGatewayPolicyRelayRoutes(routes []GatewayPolicyRelayRoute, pubIDs m
 			if lower == "default" || strings.HasPrefix(lower, "malibu/") || isPoolScopedPolicyKey(lower) {
 				return fmt.Errorf("relay_routes[%d].aliases[%d] %q is reserved", i, j, rawAlias)
 			}
+			if mappedCanon, inPub := pubIDs[strings.TrimPrefix(lower, "malibu/")]; inPub && mappedCanon != owner {
+				return fmt.Errorf("relay_routes[%d].aliases[%d] %q collides with public_model_ids entry for %q", i, j, rawAlias, mappedCanon)
+			}
 			aliasNorm := billing.NormalizeModelKeyWithOverlay(rawAlias, pubIDs)
 			if aliasNorm == "" || aliasNorm == "default" || isPoolScopedPolicyKey(aliasNorm) {
 				return fmt.Errorf("relay_routes[%d].aliases[%d] %q normalizes to reserved key", i, j, rawAlias)
@@ -876,10 +887,16 @@ func cloneGatewayPolicyRelayRoutes(in []GatewayPolicyRelayRoute) []GatewayPolicy
 	return out
 }
 
-// ValidateGatewayPolicyAgainstFeeds rejects dynamic routed_rate_card and
-// public_model_ids entries that collide with native autotune-candidates.json,
-// signed rate-card.json, or conflicting rewards.rate_card rows.
-func ValidateGatewayPolicyAgainstFeeds(snap *GatewayPolicySnapshot, feeds AutotuneFeeds, rewardsRateCard map[string]config.RateCardEntry) error {
+// ValidateGatewayPolicyAgainstFeeds rejects dynamic routed_rate_card,
+// public_model_ids, and relay_routes entries that collide with native
+// autotune-candidates.json, signed rate-card.json, rewards.rate_card, or
+// conflicting static billing.routed_rate_card rows.
+func ValidateGatewayPolicyAgainstFeeds(
+	snap *GatewayPolicySnapshot,
+	feeds AutotuneFeeds,
+	rewardsRateCard map[string]config.RateCardEntry,
+	staticRouted config.RoutedRateCard,
+) error {
 	if snap == nil {
 		return nil
 	}
@@ -887,8 +904,13 @@ func ValidateGatewayPolicyAgainstFeeds(snap *GatewayPolicySnapshot, feeds Autotu
 		if err := ValidateRoutedRateCardAgainstFeeds(feeds, snap.RoutedRateCard, rewardsRateCard); err != nil {
 			return fmt.Errorf("gateway_policy: %w", err)
 		}
+		for key, dynEntry := range snap.RoutedRateCard {
+			if staticEntry, exists := staticRouted[key]; exists && !config.RoutedRateCardEntryIdentical(dynEntry, staticEntry) {
+				return fmt.Errorf("gateway_policy.routed_rate_card[%q]: conflicts with static billing.routed_rate_card row", key)
+			}
+		}
 	}
-	if len(snap.PublicModelIDs) == 0 {
+	if len(snap.PublicModelIDs) == 0 && len(snap.RelayRoutes) == 0 {
 		return nil
 	}
 	candidateKeys := make(map[string]string)
@@ -937,32 +959,63 @@ func ValidateGatewayPolicyAgainstFeeds(snap *GatewayPolicySnapshot, feeds Autotu
 		if src, hit := candidateKeys[pub]; hit {
 			return fmt.Errorf("gateway_policy.public_model_ids[%q]: collides with native catalog model %q", pub, src)
 		}
+		canonNorm := billing.NormalizeModelKey(canon)
 		if src, hit := candidateKeys[canon]; hit {
+			return fmt.Errorf("gateway_policy.public_model_ids[%q]: canonical key %q collides with native catalog model %q", pub, canon, src)
+		}
+		if src, hit := candidateKeys[canonNorm]; hit {
 			return fmt.Errorf("gateway_policy.public_model_ids[%q]: canonical key %q collides with native catalog model %q", pub, canon, src)
 		}
 		if src, hit := nativePubKeys[pub]; hit {
 			return fmt.Errorf("gateway_policy.public_model_ids[%q]: collides with existing rate-card key %q", pub, src)
+		}
+		if src, hit := nativePubKeys[canon]; hit {
+			return fmt.Errorf("gateway_policy.public_model_ids[%q]: canonical key %q collides with existing rate-card key %q", pub, canon, src)
+		}
+		if src, hit := nativePubKeys[canonNorm]; hit {
+			return fmt.Errorf("gateway_policy.public_model_ids[%q]: canonical key %q collides with existing rate-card key %q", pub, canon, src)
+		}
+	}
+	for i, r := range snap.RelayRoutes {
+		for _, tok := range append([]string{r.ID}, r.Aliases...) {
+			low := strings.ToLower(strings.TrimSpace(tok))
+			norm := billing.NormalizeModelKey(low)
+			if src, hit := candidateKeys[low]; hit {
+				return fmt.Errorf("gateway_policy.relay_routes[%d] (%q): collides with native catalog model %q", i, tok, src)
+			}
+			if src, hit := candidateKeys[norm]; hit {
+				return fmt.Errorf("gateway_policy.relay_routes[%d] (%q): collides with native catalog model %q", i, tok, src)
+			}
+			if src, hit := nativePubKeys[low]; hit {
+				return fmt.Errorf("gateway_policy.relay_routes[%d] (%q): collides with existing rate-card key %q", i, tok, src)
+			}
+			if src, hit := nativePubKeys[norm]; hit {
+				return fmt.Errorf("gateway_policy.relay_routes[%d] (%q): collides with existing rate-card key %q", i, tok, src)
+			}
 		}
 	}
 	return nil
 }
 
 // ValidateGatewayPolicySnapshot checks snap against the server's currently
-// active autotune feeds and rewards.rate_card.
+// active autotune feeds, rewards.rate_card, and static billing.routed_rate_card.
 func (s *Server) ValidateGatewayPolicySnapshot(snap *GatewayPolicySnapshot) error {
 	if s == nil || snap == nil {
 		return nil
 	}
 	s.economicsMu.RLock()
 	feeds := s.autotuneFeedsSnapshot()
-	_, cfg, _ := s.billingState()
+	s.billingMu.RLock()
+	cfg := s.billingCfg
+	staticRouted := s.routedRateCard
+	s.billingMu.RUnlock()
 	s.economicsMu.RUnlock()
-	return ValidateGatewayPolicyAgainstFeeds(snap, feeds, cfg.RateCard)
+	return ValidateGatewayPolicyAgainstFeeds(snap, feeds, cfg.RateCard, staticRouted)
 }
 
 func isPoolScopedPolicyKey(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
-	return lower == "pool" || strings.HasPrefix(lower, "pool/") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
+	return poolmanifest.IsPoolModelID(lower) || lower == "pool" || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
 }
 
 // WithGatewayPolicy initializes the server with a pre-verified signed gateway
@@ -976,23 +1029,104 @@ func WithGatewayPolicy(snap *GatewayPolicySnapshot) Option {
 }
 
 // SetGatewayPolicy atomically replaces the served /internal/gateway-policy snapshot,
-// syncs the billing store's dynamic public_model_ids overlay, and invalidates
-// the cached rate-card lookup index.
+// syncs the billing store's dynamic public_model_ids overlay under economicsMu,
+// and invalidates the cached rate-card lookup index.
 func (s *Server) SetGatewayPolicy(snap *GatewayPolicySnapshot) {
 	if s == nil {
 		return
 	}
+	s.economicsMu.Lock()
 	s.gatewayPolicy.Store(snap)
-	if store, _, _ := s.billingState(); store != nil {
+	s.billingMu.RLock()
+	store := s.billing
+	s.billingMu.RUnlock()
+	if store != nil {
 		if snap != nil {
 			store.SetPublicModelIDsOverlay(snap.PublicModelIDs)
 		} else {
 			store.SetPublicModelIDsOverlay(nil)
 		}
 	}
+	s.economicsMu.Unlock()
 	s.rateCardIndexMu.Lock()
 	s.rateCardIndex = nil
 	s.rateCardIndexMu.Unlock()
+}
+
+// CommitGatewayPolicy atomically enforces monotonic version/SHA CAS, optional
+// feed & static-routed parity checks, persists a billing_config_snapshots row
+// whenever the effective routed rate card changes (so billingSnapshotID stays
+// authoritative for billing finality), swaps the active policy and billing
+// overlay under economicsMu.Lock(), and invalidates rateCardIndex.
+func (s *Server) CommitGatewayPolicy(snap *GatewayPolicySnapshot, validateFeeds bool) error {
+	if s == nil || snap == nil {
+		return errors.New("gateway_policy snapshot is nil")
+	}
+	s.economicsMu.Lock()
+	cur := s.gatewayPolicy.Load()
+	if cur != nil {
+		if snap.Version < cur.Version {
+			s.economicsMu.Unlock()
+			return fmt.Errorf("gateway_policy version rollback: got %d < active %d", snap.Version, cur.Version)
+		}
+		if snap.Version == cur.Version && snap.SHA256 != cur.SHA256 {
+			s.economicsMu.Unlock()
+			return fmt.Errorf("gateway_policy version conflict: version %d sha256 %s != active %s", snap.Version, snap.SHA256, cur.SHA256)
+		}
+	}
+	feeds := s.autotuneFeedsSnapshot()
+	s.billingMu.RLock()
+	store := s.billing
+	cfg := s.billingCfg
+	staticRouted := s.routedRateCard
+	s.billingMu.RUnlock()
+	if validateFeeds {
+		if err := ValidateGatewayPolicyAgainstFeeds(snap, feeds, cfg.RateCard, staticRouted); err != nil {
+			s.economicsMu.Unlock()
+			return err
+		}
+	}
+	var newSnapshotID int64
+	if store != nil && store.HasDB() {
+		prevEff := effectiveRoutedRateCard(staticRouted, cur)
+		nextEff := effectiveRoutedRateCard(staticRouted, snap)
+		if nextEff.Digest() != prevEff.Digest() {
+			effCfg := billing.EffectiveRewardsConfig(cfg, nextEff)
+			id, err := store.InsertConfigSnapshot(context.Background(), effCfg, snap.LoadedAt)
+			if err != nil {
+				s.economicsMu.Unlock()
+				return fmt.Errorf("gateway_policy: persist billing snapshot: %w", err)
+			}
+			newSnapshotID = id
+		}
+	}
+	s.gatewayPolicy.Store(snap)
+	if newSnapshotID > 0 {
+		s.billingMu.Lock()
+		s.billingSnapshotID = newSnapshotID
+		s.billingMu.Unlock()
+	}
+	if store != nil {
+		store.SetPublicModelIDsOverlay(snap.PublicModelIDs)
+	}
+	s.economicsMu.Unlock()
+	s.rateCardIndexMu.Lock()
+	s.rateCardIndex = nil
+	s.rateCardIndexMu.Unlock()
+	return nil
+}
+
+// CurrentPublicModelIDsOverlay returns the active dynamic public_model_ids
+// map, or nil when no signed gateway policy overlay is active.
+func (s *Server) CurrentPublicModelIDsOverlay() map[string]string {
+	if s == nil {
+		return nil
+	}
+	snap := s.gatewayPolicy.Load()
+	if snap == nil || len(snap.PublicModelIDs) == 0 {
+		return nil
+	}
+	return snap.PublicModelIDs
 }
 
 // CurrentGatewayPolicy returns the currently served /internal/gateway-policy snapshot.
@@ -1003,13 +1137,16 @@ func (s *Server) CurrentGatewayPolicy() *GatewayPolicySnapshot {
 	return s.gatewayPolicy.Load()
 }
 
-func (s *Server) gatewayPolicyPublicModelAlias(model string) string {
-	snap := s.CurrentGatewayPolicy()
+func gatewayPolicyPublicModelAliasFrom(snap *GatewayPolicySnapshot, model string) string {
 	if snap == nil || len(snap.PublicModelIDs) == 0 {
 		return ""
 	}
 	trimmed := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "malibu/")
 	return snap.PublicModelIDs[trimmed]
+}
+
+func (s *Server) gatewayPolicyPublicModelAlias(model string) string {
+	return gatewayPolicyPublicModelAliasFrom(s.CurrentGatewayPolicy(), model)
 }
 
 func decodeStrictPolicyJSON(raw []byte, dst any) error {

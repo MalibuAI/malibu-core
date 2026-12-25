@@ -234,7 +234,7 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 		}
 		// Key checks (revoked key, allowed models) as on every admit; a zero
 		// bound never draws on a key budget.
-		ka, err := s.prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+		ka, err := s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 		if err != nil {
 			return err
 		}

@@ -1074,7 +1074,7 @@
         "jundot/glm-5.3-flash-oq4e-mtp",
         "zai-org/glm-5.3-flash"
       ],
-      "context_window": 1048576,
+      "context_window": 1000000,
       "created_at": 1787752741,
       "custom_tools": false,
       "discovery_enrich": false,

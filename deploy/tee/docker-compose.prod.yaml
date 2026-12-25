@@ -1020,8 +1020,8 @@ services:
 
   tee-router:
     # attested-core-commit: 536436ed9ed1f9a3eebb8375c3f4d2afa6847c02
-    # attested-overlay-commit: 82ab163dbd98bdef4191d0f10f73bb57c87b2bd6
-    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:b628c3f562a84e83d6d6aa6311b90e85d884f114938df7cc7237c291cbfcfbbb
+    # attested-overlay-commit: 3390127472d79b3deda42c69266d2a1e7347dd3b
+    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:1caf55a71cc33bbe51463e6d9663e9e77159dd1038381257bfadebfdb4d26da1
     mem_limit: 1000m
     depends_on:
       netns:
@@ -1041,7 +1041,7 @@ services:
       TEE_ROUTER_STRICT_ZDR: "true"
       TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 69413bd69d370d2d6020c22e6b39c664db7a63643c850c76174453730d7f1c0b
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 10ec8eff454f5f4b2b90c1951e0404f5aa4099abcabac8a1ef285695805256a0
     volumes:
       - type: bind
         source: /var/run/dstack.sock

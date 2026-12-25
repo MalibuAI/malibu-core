@@ -927,6 +927,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 		}
 
+		// boundPromptRate tracks the prompt rate used to size effectiveBound
+		// (scaled when a long-context prefill tier applies) while
+		// effectivePromptRate stays at the base rate stored on the hold.
+		boundPromptRate := effectivePromptRate
 		if !unlimitedApplied && in.MaxPromptTokens > 0 {
 			if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 {
 				curRate := RateCardEntry{
@@ -954,6 +958,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					// Reserve the worst-case bound while keeping base rates on
 					// the hold so CloseRoutedHold prices actual prompt tokens.
 					effectiveBound = scaledBound
+					boundPromptRate = scaledRate.PromptCreditsPerMtok
 				}
 			}
 		}
@@ -1021,11 +1026,19 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 						// override. RoutedFundingAllowance skips prepaid key admission identically
 						// to main (SPEC-052-R006).
 						if remAllow := remainingAllowance(granted, spent, held); granted > 0 && remAllow > 0 {
+							allowRate := rate
+							if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 && in.MaxPromptTokens > 0 {
+								listRate := ApplyLongContextPrefillTier(RateCardEntry{
+									PromptCreditsPerMtok:     in.PromptRatePerMtok,
+									CompletionCreditsPerMtok: in.CompletionRateMtok,
+								}, in.MaxPromptTokens, prefillTiers)
+								allowRate = routedBoundRate(listRate, in.PromptCacheWritePPM)
+							}
 							if clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
 								in.MaxPromptTokens,
 								effectiveMaxOutputTokens,
 								videoBoundCredits,
-								rate,
+								allowRate,
 								in.GlobalMultiplierPPM,
 								remAllow,
 							); ok {
@@ -1077,7 +1090,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 								effectiveMaxOutputTokens,
 								videoBoundCredits,
 								routedBoundRate(RateCardEntry{
-									PromptCreditsPerMtok:     effectivePromptRate,
+									PromptCreditsPerMtok:     boundPromptRate,
 									CompletionCreditsPerMtok: effectiveCompletionRate,
 								}, in.PromptCacheWritePPM),
 								effectiveMultiplierPPM,
@@ -1122,7 +1135,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					effectiveMaxOutputTokens,
 					videoBoundCredits,
 					routedBoundRate(RateCardEntry{
-						PromptCreditsPerMtok:     effectivePromptRate,
+						PromptCreditsPerMtok:     boundPromptRate,
 						CompletionCreditsPerMtok: effectiveCompletionRate,
 					}, in.PromptCacheWritePPM),
 					effectiveMultiplierPPM,

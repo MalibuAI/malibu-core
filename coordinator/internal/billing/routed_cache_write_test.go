@@ -290,6 +290,33 @@ func TestRoutedBillingCacheWriteBoundVariants(t *testing.T) {
 		assertMaxWriteWithinBound(t, store, h, 2000, 2500)
 	})
 
+	t.Run("long_context_tier_clamped", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		store.SetLongContextPrefillTiers([]config.LongContextPrefillTier{
+			{MinPromptTokens: 100_000, PromptMultiplierPPM: 2_000_000},
+		})
+		// Scaled prompt write cost alone = 150k * 2500 / 1e6 = 375.
+		// Output rate = 1000/mtok, max output = 100k (100 credits -> total 475).
+		// Balance 400 must clamp output using the scaled 2500 write rate (<=25k
+		// output), not the unscaled 1250 rate (which would wrongly allow 100k).
+		seedPrepaidAccount(t, store, "acct-cw-lc-clamp", 400)
+		h, err := store.AdmitRoutedHold(context.Background(), RoutedHoldAdmission{
+			AccountID: "acct-cw-lc-clamp", RequestID: "req-cw-lc-clamp",
+			Model: "anthropic/claude-sonnet-5.5", NormalizedModel: "anthropic/claude-sonnet-5.5",
+			Funding: RoutedFundingPrepaid, ClampOutputTokens: true,
+			MaxPromptTokens: 150_000, MaxOutputTokens: 100_000,
+			PromptRatePerMtok: 1000, PromptCacheHitRatePerMtok: 100, CompletionRateMtok: 1000,
+			GlobalMultiplierPPM: 1_000_000, PromptCacheWritePPM: writePPM, Now: now,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold: %v", err)
+		}
+		if h.MaxOutputTokens > 25_000 || h.MaxOutputTokens <= 0 {
+			t.Fatalf("expected long-context clamped output <= 25000, got %d (bound=%d)", h.MaxOutputTokens, h.BoundCredits)
+		}
+		assertMaxWriteWithinBound(t, store, h, 2000, 2500)
+	})
+
 	t.Run("balance_clamped", func(t *testing.T) {
 		store := openTestBillingStore(t)
 		// Prompt write cost alone = 1_000_000 * 1250 / 1e6 = 1250.

@@ -1563,10 +1563,11 @@ func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedB
 	// Preserve zero compat floor during gateway-first rolling deploys or
 	// coordinator rollbacks: an older DisallowUnknownFields coordinator rejects
 	// use_bound_observed with 400 invalid_request_body.
-	// The same holds for cache_write_prompt_tokens after a coordinator
-	// rollback: such a coordinator never froze a cache-write rate, so the
-	// tokens bill as plain prompt tokens. Log and count any drop so an
-	// unintended undercharge stays observable.
+	// The same holds for cache_write_prompt_tokens during gateway-first
+	// skew or after a coordinator rollback (even for an in-flight hold that
+	// froze prompt_cache_write_ppm, the rolled-back coordinator ignores it
+	// and closes at the plain prompt rate, strictly within the hold bound).
+	// Log and count any drop so an unintended undercharge stays observable.
 	if err != nil && (req.UseBoundObserved || req.CacheWritePromptTokens != 0) && err.RawStatus == http.StatusBadRequest && err.RawCode == "invalid_request_body" {
 		if req.CacheWritePromptTokens != 0 {
 			routedCloseCompatCacheWriteDrops.Add(1)
@@ -4147,6 +4148,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// the input rate, and admit it again without the field. Fail closed
 		// if rebuilding without breakpoints fails.
 		if !dropPromptCacheBreakpoints() {
+			releaseUncommittedClaim()
+			if spillover {
+				return false
+			}
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
 			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not prepare the request payload")
 			return true
@@ -4339,6 +4344,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	)
 	var lastCloseResp routedBillingCloseResponse
 	var confirmedZeroClose bool
+	var servedUpstreamID string
 	// observedCacheWriteTok is the served attempt's reported cache-write
 	// prompt tokens, set where its usage is read (non-streaming or SSE).
 	var observedCacheWriteTok int64
@@ -4364,7 +4370,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
 		var writeTok int64
-		if !useBound {
+		if !useBound && !promptCacheWriteOff && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(servedUpstreamID) {
 			writeTok = routedCloseCacheWriteTokens(observedCacheWriteTok, promptTok, cachedTok, admitResp.PromptCacheWritePPM)
 		}
 		var videoClose *routedVideoInputPayload
@@ -4764,7 +4770,6 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		resp                      *http.Response
 		cancelWin                 func()
 		endpoint                  string
-		servedUpstreamID          string
 		preTokenRes               *routedPreTokenProbeResult
 		attemptWallStart          = time.Now()
 		attemptHeaderDur          time.Duration
@@ -6194,6 +6199,11 @@ func relayRoutedSSEScannerWithCacheWrite(
 			}
 			if cacheWriteTok != nil && meta.cacheCreationTok > *cacheWriteTok {
 				*cacheWriteTok = meta.cacheCreationTok
+			}
+			if cacheWriteTok != nil {
+				if maxWrite := max(promptTok-cachedPromptTok, 0); *cacheWriteTok > maxWrite {
+					*cacheWriteTok = maxWrite
+				}
 			}
 			if meta.visualTok > visualTok {
 				visualTok = meta.visualTok

@@ -151,6 +151,9 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required locally"
 command -v ssh >/dev/null 2>&1 || die "ssh is required locally"
 command -v scp >/dev/null 2>&1 || die "scp is required locally"
 
+sync_rate_card_helper="$script_dir/sync_routed_rate_card.py"
+[[ -f "$sync_rate_card_helper" && ! -L "$sync_rate_card_helper" ]] || die "missing helper: $sync_rate_card_helper"
+
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/pearl-coord-deploy.XXXXXX")"
 chmod 700 "$workdir"
 remote_stage=""
@@ -544,13 +547,37 @@ case "$db_backup" in
     ;;
 esac
 
+# Extract the release commit's coordinator/dist/coordinator.yaml so
+# billing.routed_rate_card can be compared and additively synced on Pearl.
+release_yaml_local="$workdir/release-coordinator.yaml"
+has_release_yaml=false
+if [ "$(git -C "$repo_root" cat-file -t "${expected_commit}:coordinator/dist/coordinator.yaml" 2>/dev/null || true)" = "blob" ]; then
+  git -C "$repo_root" show "${expected_commit}:coordinator/dist/coordinator.yaml" >"$release_yaml_local"
+  chmod 600 "$release_yaml_local"
+  has_release_yaml=true
+fi
+
 if [[ "$dry_run" == true ]]; then
-  python3 - "$tag" "$expected_commit" "$expected_embedded_version" "$live_version" "$schema_cls" "$db_action" "$verified_meta" "$host" <<'PY'
+  routed_sync_json="$workdir/routed-sync.json"
+  if [[ "$has_release_yaml" == true ]]; then
+    live_yaml_local="$workdir/live-coordinator.yaml"
+    if ssh "$host" 'sudo python3 -c "import os,stat,sys; fd=os.open(\"/opt/macprovider/coordinator.yaml\", os.O_RDONLY|getattr(os,\"O_NOFOLLOW\",0)); st=os.fstat(fd); assert stat.S_ISREG(st.st_mode); w=sys.stdout.buffer.write; (lambda: [w(c) for c in iter(lambda: os.read(fd, 1<<20), b\"\")])(); os.close(fd)"' >"$live_yaml_local"; then
+      chmod 600 "$live_yaml_local"
+      python3 "$sync_rate_card_helper" diff --release "$release_yaml_local" --live "$live_yaml_local" >"$routed_sync_json" ||
+        die "failed to diff billing.routed_rate_card against live host"
+    else
+      die "failed to read live /opt/macprovider/coordinator.yaml for dry-run diff"
+    fi
+  else
+    printf '{"skipped":"no coordinator/dist/coordinator.yaml blob at expected commit"}\n' >"$routed_sync_json"
+  fi
+  python3 - "$tag" "$expected_commit" "$expected_embedded_version" "$live_version" "$schema_cls" "$db_action" "$verified_meta" "$host" "$routed_sync_json" <<'PY'
 import json
 import sys
 
-tag, commit, embedded, live_ver, schema_cls, db_action, meta_path, host = sys.argv[1:]
+tag, commit, embedded, live_ver, schema_cls, db_action, meta_path, host, sync_path = sys.argv[1:]
 meta = json.load(open(meta_path, encoding="utf-8"))
+sync_info = json.load(open(sync_path, encoding="utf-8"))
 print(json.dumps({
     "dry_run": True,
     "host": host,
@@ -563,6 +590,7 @@ print(json.dumps({
     "coordinator_sha256": meta["coordinator_sha256"],
     "coordinator_cli_sha256": meta["coordinator_cli_sha256"],
     "sidecars": meta["sidecars"],
+    "routed_rate_card_sync": sync_info,
 }, indent=2, sort_keys=True))
 PY
   exit 0
@@ -576,6 +604,9 @@ remote_stage="$(ssh "$host" 'd=$(mktemp -d /tmp/malibu-coord-stage.XXXXXX) && ch
   die "unexpected remote stage path: $remote_stage"
 
 scp_files=("$rel_dir/coordinator-linux-amd64" "$rel_dir/coordinator-cli-linux-amd64")
+if [[ "$has_release_yaml" == true ]]; then
+  scp_files+=("$release_yaml_local" "$sync_rate_card_helper")
+fi
 sidecar_specs=""
 while IFS= read -r spec_line; do
   [[ -z "$spec_line" ]] && continue
@@ -617,6 +648,16 @@ deploy_ok=0
 locks_acquired=0
 stopped_service=0
 swapped_binaries=0
+yaml_swapped=0
+yaml_bak=""
+yaml_owner=""
+yaml_mode=""
+yaml_orig_sha=""
+yaml_merged_sha=""
+yaml_staged="/opt/macprovider/coordinator.yaml.sync.tmp"
+validate_config_path="/opt/macprovider/coordinator.yaml"
+sync_helper="$stage_dir/sync_routed_rate_card.py"
+release_yaml="$stage_dir/release-coordinator.yaml"
 incomplete_db_bak=""
 declare -a db_pairs=()
 declare -a bin_pairs=()
@@ -725,10 +766,30 @@ on_exit() {
     if [ -n "$incomplete_db_bak" ] && [ -e "$incomplete_db_bak" ]; then
       rm -f -- "$incomplete_db_bak" || true
     fi
-    if [ "$swapped_binaries" -eq 1 ]; then
+    if [ "$yaml_swapped" -eq 1 ] && [ ! -e "$yaml_bak" ] && [ ! -L "$yaml_bak" ]; then
+      echo "[deploy-pearl-coordinator] note: no coordinator.yaml backup at $yaml_bak; live YAML was not replaced" >&2
+      yaml_swapped=0
+    fi
+    if [ "$swapped_binaries" -eq 1 ] || [ "$yaml_swapped" -eq 1 ]; then
       journalctl -u macprovider-coordinator.service -n 30 --no-pager >&2 || true
       all_qc_ok=1
-      if [ "$db_action" = "offline-copy" ] && [ "${#db_pairs[@]}" -gt 0 ]; then
+      yaml_rollback_ok=1
+      if [ "$yaml_swapped" -eq 1 ]; then
+        systemctl stop macprovider-coordinator.service || true
+        if ! python3 "$sync_helper" restore \
+          --live /opt/macprovider/coordinator.yaml \
+          --backup "$yaml_bak" \
+          --owner "$yaml_owner" \
+          --mode "$yaml_mode" \
+          --expected-orig-sha256 "$yaml_orig_sha"; then
+          echo "ERROR: coordinator.yaml rollback failed; backup kept at $yaml_bak" >&2
+          yaml_rollback_ok=0
+          all_qc_ok=0
+        else
+          echo "[deploy-pearl-coordinator] restored /opt/macprovider/coordinator.yaml from $yaml_bak" >&2
+        fi
+      fi
+      if [ "$all_qc_ok" -eq 1 ] && [ "$db_action" = "offline-copy" ] && [ "${#db_pairs[@]}" -gt 0 ]; then
         systemctl stop macprovider-coordinator.service || true
         for u in "${db_writer_units[@]}"; do
           systemctl stop "$u" 2>/dev/null || true
@@ -828,7 +889,13 @@ os.replace(sys.argv[1], dst)' "${db_path}.restore.tmp" "$db_path" || {
         restore_held_sidecar_units
         restore_quiesced_units
       else
-        echo "CRITICAL: DB rollback aborted; leaving macprovider-coordinator.service stopped to prevent split/mutated DB state" >&2
+        # Intentional fail-closed stop: never restart old or new binaries when YAML or DB rollback fails.
+        systemctl stop macprovider-coordinator.service || true
+        if [ "$yaml_rollback_ok" -ne 1 ]; then
+          echo "CRITICAL: coordinator.yaml rollback aborted; leaving macprovider-coordinator.service stopped to prevent config/binary mismatch" >&2
+        else
+          echo "CRITICAL: DB rollback aborted; leaving macprovider-coordinator.service stopped to prevent split/mutated DB state" >&2
+        fi
       fi
     elif [ "$stopped_service" -eq 1 ]; then
       systemctl start macprovider-coordinator.service || true
@@ -840,7 +907,7 @@ os.replace(sys.argv[1], dst)' "${db_path}.restore.tmp" "$db_path" || {
     fi
   fi
   if [ "$locks_acquired" -eq 1 ]; then
-    rm -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator-cli.new
+    rm -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator-cli.new "$yaml_staged"
     rm -f /opt/macprovider-stats/*.new 2>/dev/null || true
   fi
   rm -rf -- "$stage_dir"
@@ -936,6 +1003,62 @@ if [ -n "$sidecar_specs" ]; then
   done
 fi
 
+# Stage any additive billing.routed_rate_card rows from the release commit
+# before running --validate-boot, so the new binary validates against the
+# exact YAML it will run with before anything is mutated or stopped.
+# Both deploy locks are already held above (locks_acquired=1); on_exit cleans up $yaml_staged.
+if [ -f "$release_yaml" ] && [ -f "$sync_helper" ]; then
+  sync_json="$(python3 "$sync_helper" stage \
+    --release "$release_yaml" \
+    --live /opt/macprovider/coordinator.yaml \
+    --staged "$yaml_staged")" || {
+    echo "[deploy-pearl-coordinator] ERROR: billing.routed_rate_card sync check failed; nothing was stopped" >&2
+    exit 1
+  }
+  sync_fields="$(python3 - "$sync_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+print(
+    d.get("additive_count", 0),
+    d.get("divergent_count", 0),
+    d.get("orig_uid", ""),
+    d.get("orig_gid", ""),
+    d.get("orig_mode", ""),
+    d.get("orig_sha256", ""),
+    d.get("merged_sha256", ""),
+)
+PY
+)" || {
+    echo "[deploy-pearl-coordinator] ERROR: failed to parse billing.routed_rate_card sync output; nothing was stopped" >&2
+    exit 1
+  }
+  read -r rc_add rc_div rc_uid rc_gid rc_mode rc_orig_sha rc_merged_sha <<<"$sync_fields"
+  if [ "$rc_div" -gt 0 ]; then
+    python3 - "$sync_json" <<'PY' >&2
+import json, sys
+d = json.loads(sys.argv[1])
+print("[deploy-pearl-coordinator] WARNING: existing billing.routed_rate_card row(s) differ from release commit (kept live untouched): " + ", ".join(d.get("divergent_models", [])))
+PY
+  fi
+  if [ "$rc_add" -gt 0 ]; then
+    yaml_owner="${rc_uid}:${rc_gid}"
+    yaml_mode="$rc_mode"
+    yaml_orig_sha="$rc_orig_sha"
+    yaml_merged_sha="$rc_merged_sha"
+    validate_config_path="$yaml_staged"
+    python3 - "$sync_json" <<'PY' >&2
+import json, sys
+d = json.loads(sys.argv[1])
+print("[deploy-pearl-coordinator] Staged additive billing.routed_rate_card row(s): " + ", ".join(d.get("additive_models", [])))
+PY
+  fi
+elif [ -e "$release_yaml" ] || [ -e "$sync_helper" ]; then
+  echo "[deploy-pearl-coordinator] ERROR: incomplete routed_rate_card sync staging (expected both $release_yaml and $sync_helper); nothing was stopped" >&2
+  exit 1
+else
+  echo "[deploy-pearl-coordinator] note: billing.routed_rate_card sync skipped (no release coordinator.yaml/helper staged)" >&2
+fi
+
 # Run the new binary's boot checks against the live config AND the live
 # autotune feeds before anything is stopped: --validate-config alone does not
 # load the feeds, so a release that rejects a live feed would otherwise only
@@ -958,7 +1081,7 @@ run_new_coordinator_check() {
     -p EnvironmentFile=-/etc/macprovider/coordinator.env \
     -p RuntimeMaxSec=120 \
     /opt/macprovider/coordinator.new "$1" \
-    --config /opt/macprovider/coordinator.yaml \
+    --config "$validate_config_path" \
     --config-overlay /etc/macprovider/coordinator.pearl-overlays.yaml
 }
 boot_check_rc=0
@@ -991,12 +1114,12 @@ fi
 # missing file is left to the coordinator, which has its own rules for it.
 witness_path=""
 if ! grep -xE 'manifest witness: (ok|not used)' <<<"$boot_check_out"; then
-  witness_path="$(python3 - <<'PY'
-import pathlib
+  witness_path="$(python3 - "$validate_config_path" <<'PY'
+import pathlib, sys
 
 value = ""
 for path in (
-    pathlib.Path("/opt/macprovider/coordinator.yaml"),
+    pathlib.Path(sys.argv[1]),
     pathlib.Path("/etc/macprovider/coordinator.pearl-overlays.yaml"),
 ):
     if not path.is_file():
@@ -1279,6 +1402,23 @@ PY
     incomplete_db_bak=""
     db_pairs+=("${db_path}|${db_bak}|${db_owner}|${db_mode}|${copy_stat}|${copy_sha}")
   done <<<"$db_list"
+fi
+
+if [ -n "$yaml_orig_sha" ]; then
+  yaml_bak="/opt/macprovider/coordinator.yaml.bak-pre-${tag}-${stamp}"
+  # Arm rollback before commit so a post-replace failure/signal still restores live YAML
+  # whenever the backup exists (cmd_commit unlinks backup on pre-replace failure).
+  yaml_swapped=1
+  if ! python3 "$sync_helper" commit \
+    --live /opt/macprovider/coordinator.yaml \
+    --staged "$yaml_staged" \
+    --backup "$yaml_bak" \
+    --expected-orig-sha256 "$yaml_orig_sha" \
+    --expected-merged-sha256 "$yaml_merged_sha" >/dev/null; then
+    echo "[deploy-pearl-coordinator] ERROR: failed to commit synced /opt/macprovider/coordinator.yaml (see stderr above)" >&2
+    exit 1
+  fi
+  echo "[deploy-pearl-coordinator] Synced additive billing.routed_rate_card row(s) to /opt/macprovider/coordinator.yaml (backup: $yaml_bak)" >&2
 fi
 
 swapped_binaries=1

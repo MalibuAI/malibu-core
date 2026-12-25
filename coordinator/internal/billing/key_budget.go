@@ -229,25 +229,25 @@ func (s *Store) HasDB() bool {
 // NormalizeKeyAllowedModels validates and canonicalizes allowed_models using
 // the store's active public_model_ids overlay in addition to compiled baseline IDs.
 func (s *Store) NormalizeKeyAllowedModels(models []string) ([]string, error) {
-	var p2c, c2p map[string]string
+	var p2c map[string]string
 	if s != nil {
-		p2c, c2p = s.PublicModelIDsOverlay()
+		p2c, _ = s.PublicModelIDsOverlay()
 	}
-	return NormalizeAllowedKeyModelsWithOverlay(models, p2c, c2p)
+	return NormalizeAllowedKeyModelsWithOverlay(models, p2c)
 }
 
 // CanonicalAllowedModelID normalizes a model ID through NormalizeModelKey and
 // PublicModelIDFor, returning the clean public ID when registered or the
 // normalized catalog key otherwise.
 func CanonicalAllowedModelID(raw string) string {
-	return CanonicalKeyModelWithOverlay(raw, nil, nil)
+	return CanonicalKeyModelWithOverlay(raw, nil)
 }
 
 // CanonicalKeyModelWithOverlay normalizes a model ID using compiled baseline
 // IDs and an optional signed public_model_ids overlay. Permanent compiled public
 // IDs are preserved; overlay-only models return their immutable canonical key
 // so subsequent policy edits cannot brick persisted allowlists.
-func CanonicalKeyModelWithOverlay(raw string, pubToCanon, _ map[string]string) string {
+func CanonicalKeyModelWithOverlay(raw string, pubToCanon map[string]string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > MaxKeyAllowedModelLen {
 		return ""
@@ -265,7 +265,7 @@ func CanonicalKeyModelWithOverlay(raw string, pubToCanon, _ map[string]string) s
 // NormalizeAllowedModels validates, canonicalizes, deduplicates, and sorts an
 // allowed_models list. Empty or nil returns an empty non-nil slice.
 func NormalizeAllowedModels(models []string) ([]string, error) {
-	return NormalizeAllowedKeyModelsWithOverlay(models, nil, nil)
+	return NormalizeAllowedKeyModelsWithOverlay(models, nil)
 }
 
 // NormalizeAllowedKeyModelsWithOverlay validates, canonicalizes, deduplicates,
@@ -273,7 +273,7 @@ func NormalizeAllowedModels(models []string) ([]string, error) {
 // signed public_model_ids overlay. Permanent compiled public IDs are stored as
 // public IDs; overlay-only models persist their immutable canonical key so
 // removing or remapping a dynamic public ID never breaks existing keys.
-func NormalizeAllowedKeyModelsWithOverlay(models []string, pubToCanon, _ map[string]string) ([]string, error) {
+func NormalizeAllowedKeyModelsWithOverlay(models []string, pubToCanon map[string]string) ([]string, error) {
 	if len(models) > MaxKeyAllowedModels {
 		return nil, ErrKeyAllowedModelsInvalid
 	}

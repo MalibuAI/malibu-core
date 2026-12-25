@@ -766,25 +766,27 @@ on_exit() {
     if [ -n "$incomplete_db_bak" ] && [ -e "$incomplete_db_bak" ]; then
       rm -f -- "$incomplete_db_bak" || true
     fi
+    if [ "$yaml_swapped" -eq 1 ] && [ ! -e "$yaml_bak" ] && [ ! -L "$yaml_bak" ]; then
+      echo "[deploy-pearl-coordinator] note: no coordinator.yaml backup at $yaml_bak; live YAML was not replaced" >&2
+      yaml_swapped=0
+    fi
     if [ "$swapped_binaries" -eq 1 ] || [ "$yaml_swapped" -eq 1 ]; then
       journalctl -u macprovider-coordinator.service -n 30 --no-pager >&2 || true
       all_qc_ok=1
       yaml_rollback_ok=1
       if [ "$yaml_swapped" -eq 1 ]; then
-        if [ -e "$yaml_bak" ] || [ -L "$yaml_bak" ]; then
-          systemctl stop macprovider-coordinator.service || true
-          if ! python3 "$sync_helper" restore \
-            --live /opt/macprovider/coordinator.yaml \
-            --backup "$yaml_bak" \
-            --owner "$yaml_owner" \
-            --mode "$yaml_mode" \
-            --expected-orig-sha256 "$yaml_orig_sha"; then
-            echo "ERROR: coordinator.yaml rollback failed; backup kept at $yaml_bak" >&2
-            yaml_rollback_ok=0
-            all_qc_ok=0
-          else
-            echo "[deploy-pearl-coordinator] restored /opt/macprovider/coordinator.yaml from $yaml_bak" >&2
-          fi
+        systemctl stop macprovider-coordinator.service || true
+        if ! python3 "$sync_helper" restore \
+          --live /opt/macprovider/coordinator.yaml \
+          --backup "$yaml_bak" \
+          --owner "$yaml_owner" \
+          --mode "$yaml_mode" \
+          --expected-orig-sha256 "$yaml_orig_sha"; then
+          echo "ERROR: coordinator.yaml rollback failed; backup kept at $yaml_bak" >&2
+          yaml_rollback_ok=0
+          all_qc_ok=0
+        else
+          echo "[deploy-pearl-coordinator] restored /opt/macprovider/coordinator.yaml from $yaml_bak" >&2
         fi
       fi
       if [ "$all_qc_ok" -eq 1 ] && [ "$db_action" = "offline-copy" ] && [ "${#db_pairs[@]}" -gt 0 ]; then
@@ -1400,12 +1402,15 @@ if [ -n "$yaml_orig_sha" ]; then
   # Arm rollback before commit so a post-replace failure/signal still restores live YAML
   # whenever the backup exists (cmd_commit unlinks backup on pre-replace failure).
   yaml_swapped=1
-  python3 "$sync_helper" commit \
+  if ! python3 "$sync_helper" commit \
     --live /opt/macprovider/coordinator.yaml \
     --staged "$yaml_staged" \
     --backup "$yaml_bak" \
     --expected-orig-sha256 "$yaml_orig_sha" \
-    --expected-merged-sha256 "$yaml_merged_sha" >/dev/null
+    --expected-merged-sha256 "$yaml_merged_sha" >/dev/null; then
+    echo "[deploy-pearl-coordinator] ERROR: failed to commit synced /opt/macprovider/coordinator.yaml (see stderr above)" >&2
+    exit 1
+  fi
   echo "[deploy-pearl-coordinator] Synced additive billing.routed_rate_card row(s) to /opt/macprovider/coordinator.yaml (backup: $yaml_bak)" >&2
 fi
 

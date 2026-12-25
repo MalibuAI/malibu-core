@@ -1698,6 +1698,35 @@ class RoutedRateCardSyncTest(unittest.TestCase):
             state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
             self.assertEqual(state["macprovider-coordinator.service"]["active"], "inactive")
 
+        # 6. Concurrent live YAML edit before commit fails cleanly without replacing YAML or creating a backup.
+        with tempfile.TemporaryDirectory() as tmp:
+            h = harness._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            opt_mp, stage = h["opt_mp"], h["stage"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(stage, pathlib.Path)
+            live_yaml = opt_mp / "coordinator.yaml"
+            live_yaml.write_text(self.BASE_YAML, encoding="utf-8")
+            live_yaml.chmod(0o640)
+            (stage / "release-coordinator.yaml").write_text(self.RELEASE_WITH_ADD, encoding="utf-8")
+            shutil.copy2(helper_src, stage / "sync_routed_rate_card.py")
+            # Mutate live_yaml during --validate-boot to simulate a concurrent edit between stage and commit.
+            concurrent_yaml = self.BASE_YAML + "# concurrent edit\n"
+            harness._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                f'if [ "$1" = "--validate-boot" ]; then printf "%s\\n" "# concurrent edit" >> "{live_yaml}"; echo "boot: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = harness._run_remote(h, db_action="skip")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("changed concurrently since staging", proc.stderr)
+            self.assertIn("failed to commit synced", proc.stderr)
+            self.assertIn("live YAML was not replaced", proc.stderr)
+            self.assertEqual(live_yaml.read_text(encoding="utf-8"), concurrent_yaml)
+            self.assertEqual(list(opt_mp.glob("coordinator.yaml.bak-pre-*")), [])
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "active")
+
 
 if __name__ == "__main__":
     unittest.main()

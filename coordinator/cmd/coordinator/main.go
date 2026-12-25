@@ -3598,13 +3598,23 @@ func startPoolSettlementExpirySweeper(ctx context.Context, sweeper poolSettlemen
 }
 
 const (
-	routedHoldReaperInterval    = 5 * time.Minute
-	routedHoldReaperAge         = 3 * time.Hour
-	routedHoldReaperLimit       = 100
-	unlimitedHoldReaperInterval = 2 * time.Minute
-	unlimitedHoldReaperAge      = 25 * time.Minute // strictly > gateway unlimitedMaxRequestBudget (20m) + close margin
-	unlimitedHoldReaperLimit    = 100
+	routedHoldReaperInterval      = 5 * time.Minute
+	routedHoldReaperAge           = 3 * time.Hour
+	routedHoldReaperLimit         = 100
+	unlimitedHoldReaperInterval   = 2 * time.Minute
+	unlimitedHoldReaperAge        = 25 * time.Minute // strictly > gateway unlimitedMaxRequestBudget (20m) + close margin
+	unlimitedHoldReaperLimit      = 100
+	unlimitedHoldReaperEnabledEnv = "MALIBU_UNLIMITED_HOLD_REAPER_ENABLED"
 )
+
+func unlimitedHoldReaperEnabled(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
 
 type routedHoldReaper interface {
 	ReapStaleRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error)
@@ -3629,6 +3639,10 @@ func startRoutedHoldReaper(ctx context.Context, reaper routedHoldReaper, idle mo
 // budget cap. Paid/prepaid and offline holds stay on startRoutedHoldReaper.
 func startUnlimitedRoutedHoldReaper(ctx context.Context, reaper unlimitedRoutedHoldReaper, idle moneySQLiteIdleTracker, logger zerolog.Logger) {
 	if reaper == nil {
+		return
+	}
+	if !unlimitedHoldReaperEnabled(os.Getenv(unlimitedHoldReaperEnabledEnv)) {
+		logger.Info().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unlimited routed hold reaper disabled by environment gate; falling back to 3h routed hold reaper")
 		return
 	}
 	startStaleHoldReaper(ctx, "unlimited routed hold reaper", unlimitedHoldReaperInterval, func(sweepCtx context.Context, now time.Time) (int, error) {

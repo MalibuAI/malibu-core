@@ -114,9 +114,13 @@ const (
 	unlimitedPacedSSEMessage = "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after retry_after_ms (see next_admit_at for the full wait)"
 )
 
-func clampUnlimitedRequestBudget(budget time.Duration, unlimitedApplied bool) time.Duration {
-	if unlimitedApplied && budget > unlimitedMaxRequestBudget {
-		return unlimitedMaxRequestBudget
+func clampUnlimitedRequestBudget(budget time.Duration, unlimitedApplied bool, elapsedSinceAdmit time.Duration) time.Duration {
+	if !unlimitedApplied {
+		return budget
+	}
+	remaining := max(time.Duration(0), unlimitedMaxRequestBudget-max(elapsedSinceAdmit, 0))
+	if budget > remaining {
+		return remaining
 	}
 	return budget
 }

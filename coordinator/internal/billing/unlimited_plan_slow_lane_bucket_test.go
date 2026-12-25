@@ -637,6 +637,17 @@ func TestUnlimitedBucketProvisionalClampedToIncomingUnits(t *testing.T) {
 	if !errors.As(err, &pe) || pe.Reason != UnlimitedPaceReasonDailyBoundaryOpenHold {
 		t.Fatalf("zero-units request must not bypass boundary with provisional=0: got %v", err)
 	}
+	// Zero-units check must run while tiny is still open; then verify close
+	// clamps reported tokens above MaxPromptTokens/MaxOutputTokens to the
+	// hold bounds so settled units never exceed incomingUnits (500).
+	closeUnlimitedTest(t, store, tiny.HoldID, 5_000, 0, 5_000, t0.Add(3*time.Second))
+	var settledPrompt, settledComp int64
+	if err := store.db.QueryRow(`SELECT prompt_tokens, completion_tokens FROM routed_billing_charges WHERE hold_id = ?`, tiny.HoldID).Scan(&settledPrompt, &settledComp); err != nil {
+		t.Fatal(err)
+	}
+	if settledPrompt != 400 || settledComp != 400 {
+		t.Fatalf("close did not clamp oversized tokens to hold bounds: prompt=%d comp=%d, want 400/400", settledPrompt, settledComp)
+	}
 }
 
 func TestUnlimitedPaceErrorReasons(t *testing.T) {

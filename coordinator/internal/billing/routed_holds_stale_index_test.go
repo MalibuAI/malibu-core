@@ -119,6 +119,26 @@ func TestReapStaleUnlimitedRoutedHoldsIsolation(t *testing.T) {
 		t.Fatalf("admit prepaid hold: %v", err)
 	}
 
+	// 1b. Allowance (non-Unlimited) hold older than 25m must NOT be reaped.
+	seedAllowanceGrant(t, store, "acct-allow-reap", day, 10_000)
+	allowHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-allow-reap",
+		RequestID:           "req-allow-old",
+		Model:               slowLaneModel,
+		NormalizedModel:     slowLaneModel,
+		Funding:             RoutedFundingAllowance,
+		Day:                 day,
+		MaxPromptTokens:     1000,
+		MaxOutputTokens:     500,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now.Add(-40 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("admit allowance hold: %v", err)
+	}
+
 	// 2. Non-offline Unlimited hold older than 25m MUST be reaped.
 	cfg := bucketTestConfig(store, 400_000)
 	cfg.FairUseUnitsPerDay = 10_000_000
@@ -154,11 +174,24 @@ func TestReapStaleUnlimitedRoutedHoldsIsolation(t *testing.T) {
 	assertStatus(unlFresh.HoldID, "active")
 	assertStatus(unlOffline.HoldID, "active")
 	assertStatus(prepaidHold.HoldID, "active")
+	assertStatus(allowHold.HoldID, "active")
 
-	// At now+3h all 3 remaining active holds (prepaid, offline, and fresh,
-	// which is now 3h10m old) are past the 3h cutoff and are reaped.
+	// Late close on the already-reaped Unlimited hold is idempotent with 0 gross_credits.
+	lateCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           unlOld.HoldID,
+		PromptTokens:     100,
+		CompletionTokens: 50,
+		SettleReason:     "completed",
+		Now:              now.Add(time.Minute),
+	})
+	if err != nil || lateCharge.GrossCredits != 0 {
+		t.Fatalf("late close on reaped unlimited hold: err=%v charge=%+v", err, lateCharge)
+	}
+
+	// At now+3h all 4 remaining active holds (prepaid, allowance, offline, and
+	// fresh, which is now 3h10m old) are past the 3h cutoff and are reaped.
 	reapedAll, err := store.ReapStaleRoutedHolds(ctx, 3*time.Hour, 100, now.Add(3*time.Hour))
-	if err != nil || reapedAll != 3 {
-		t.Fatalf("ReapStaleRoutedHolds at 3h got reaped=%d err=%v, want 3", reapedAll, err)
+	if err != nil || reapedAll != 4 {
+		t.Fatalf("ReapStaleRoutedHolds at 3h got reaped=%d err=%v, want 4", reapedAll, err)
 	}
 }

@@ -747,13 +747,22 @@ func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
 }
 
 func TestClampUnlimitedRequestBudget(t *testing.T) {
-	if got := clampUnlimitedRequestBudget(61*time.Minute, true); got != 20*time.Minute {
-		t.Fatalf("unlimited 61m = %s, want 20m", got)
+	if got := clampUnlimitedRequestBudget(61*time.Minute, true, 0); got != 20*time.Minute {
+		t.Fatalf("unlimited 61m elapsed=0: %s, want 20m", got)
 	}
-	if got := clampUnlimitedRequestBudget(10*time.Minute, true); got != 10*time.Minute {
-		t.Fatalf("unlimited 10m = %s, want 10m", got)
+	if got := clampUnlimitedRequestBudget(61*time.Minute, true, time.Minute); got != 19*time.Minute {
+		t.Fatalf("unlimited 61m elapsed=1m: %s, want 19m", got)
 	}
-	if got := clampUnlimitedRequestBudget(61*time.Minute, false); got != 61*time.Minute {
+	if got := clampUnlimitedRequestBudget(10*time.Minute, true, 15*time.Minute); got != 5*time.Minute {
+		t.Fatalf("unlimited 10m elapsed=15m: %s, want 5m", got)
+	}
+	if got := clampUnlimitedRequestBudget(10*time.Minute, true, 25*time.Minute); got != 0 {
+		t.Fatalf("unlimited 10m elapsed=25m: %s, want 0", got)
+	}
+	if got := clampUnlimitedRequestBudget(10*time.Minute, true, 0); got != 10*time.Minute {
+		t.Fatalf("unlimited 10m elapsed=0: %s, want 10m", got)
+	}
+	if got := clampUnlimitedRequestBudget(61*time.Minute, false, 5*time.Minute); got != 61*time.Minute {
 		t.Fatalf("paid 61m = %s, want 61m", got)
 	}
 }

@@ -4348,6 +4348,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if onCommit != nil {
 		onCommit()
 	}
+	// admitCompletedAt anchors the 20m Unlimited hold lifetime budget right
+	// after the coordinator creates the hold, so all subsequent pre-dispatch
+	// waits (journal write, image fetch, slot waits, queue waits) are
+	// subtracted from upBudget before upCtx is created.
+	admitCompletedAt := s.now()
 	// A free request is served only on the coordinator's confirmation of a
 	// zero-bound free hold (an older coordinator, or any other admit, is
 	// never served as free); a free hold never serves a paid request.
@@ -4793,12 +4798,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if chat.Stream {
 		httpClient = s.routerBackend.client
 		upBudget = s.effectiveRoutedStreamBudgetWithPolicy(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput(), p)
-		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied)
+		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied, s.now().Sub(admitCompletedAt))
 	} else {
 		if nonStream := p.NonStreamRequestTimeout(); nonStream > upBudget {
 			upBudget = nonStream
 		}
-		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied)
+		upBudget = clampUnlimitedRequestBudget(upBudget, admitResp.UnlimitedApplied, s.now().Sub(admitCompletedAt))
 		if neededHeader := upBudget + 30*time.Second; neededHeader > nonStreamHeaderTimeout {
 			nonStreamHeaderTimeout = neededHeader
 			httpClient = s.routerBackend.clientForNonStreamHeader(neededHeader)

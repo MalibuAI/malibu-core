@@ -694,17 +694,23 @@ func sanitizeUpstreamErrorResponse(status int, body []byte, allowCoordExtras boo
 	})
 }
 
-func isCanonicalModelNotFoundMessage(msg string) bool {
+func isCanonicalModelNotFoundMessage(msg string, trustGatewayCodes bool) bool {
 	trimmed := strings.TrimSpace(msg)
 	if trimmed == coordinatorGenericModelNotFoundMsg {
 		return true
+	}
+	if !trustGatewayCodes {
+		return false
 	}
 	const prefix = "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including "
 	if !strings.HasPrefix(trimmed, prefix) || !strings.HasSuffix(trimmed, ".") {
 		return false
 	}
 	hint := strings.TrimSuffix(strings.TrimPrefix(trimmed, prefix), ".")
-	return hint != "" && errorParamSlugRE.MatchString(hint)
+	if hint == "" || strings.HasPrefix(hint, "/") || strings.Contains(hint, "..") || strings.Contains(hint, "//") || strings.ContainsAny(hint, "[]") {
+		return false
+	}
+	return errorParamSlugRE.MatchString(hint) && isSafeUpstreamErrorMessage(hint)
 }
 
 func isAllowedCanonicalErrorMessage(code, msg string, trustGatewayCodes bool) bool {
@@ -712,7 +718,7 @@ func isAllowedCanonicalErrorMessage(code, msg string, trustGatewayCodes bool) bo
 	if trustGatewayCodes && code == "unsupported_parameter" && trimmed == providerFieldUnsupportedMessage {
 		return true
 	}
-	if code == "model_not_found" && isCanonicalModelNotFoundMessage(trimmed) {
+	if code == "model_not_found" && isCanonicalModelNotFoundMessage(trimmed, trustGatewayCodes) {
 		return true
 	}
 	return false

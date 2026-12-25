@@ -186,23 +186,52 @@ func TestAllowedCanonicalContractMessagesPreserved(t *testing.T) {
 	}
 	assertNoBannedRouterErrorTerms(t, "spoofed unsupported_parameter", spoofEnv.Error.Message)
 
-	// Coordinator model_not_found enrichment (parity-locked with coordinator) is preserved.
+	// Coordinator/gateway model_not_found enrichment (parity-locked with coordinator) is preserved when trusted.
 	hintMsg := "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including glm-5.3-flash-uncensored."
-	_, gotNotFound := sanitizeUpstreamErrorResponse(http.StatusNotFound,
+	_, gotNotFound := sanitizeErrorEnvelopeWithOptions(http.StatusNotFound,
 		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+hintMsg+`"}}`),
-		false, false,
+		sanitizeErrorOptions{TrustGatewayCodes: true},
 	)
 	if !strings.Contains(string(gotNotFound), hintMsg) {
 		t.Fatalf("canonical model_not_found enrichment was stripped: %s", string(gotNotFound))
 	}
 
-	// Spoofed model_not_found with trailing garbage is still blocked.
-	_, gotBadHint := sanitizeUpstreamErrorResponse(http.StatusNotFound,
-		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"No provider has advertised the requested model. Call GET /v1/models to list currently available models, including seller_secret leaked."}}`),
+	// Exact generic coordinator model_not_found message is preserved even without TrustGatewayCodes.
+	_, gotGeneric := sanitizeUpstreamErrorResponse(http.StatusNotFound,
+		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+coordinatorGenericModelNotFoundMsg+`"}}`),
 		false, false,
 	)
-	if strings.Contains(string(gotBadHint), "seller_secret") {
-		t.Fatalf("spoofed model_not_found leaked text: %s", string(gotBadHint))
+	if !strings.Contains(string(gotGeneric), coordinatorGenericModelNotFoundMsg) {
+		t.Fatalf("canonical generic model_not_found message was stripped: %s", string(gotGeneric))
+	}
+
+	// Spoofed space-free hints (internal terms, secrets, paths, IPs) are blocked even when trusted.
+	for _, badHint := range []string{
+		"seller_secret",
+		"exchange_leg_2",
+		"macprovider/leg2",
+		"sk-1234567890abcdef",
+		"/etc/passwd",
+		"//10.0.0.1/secret",
+		"10.0.0.1",
+	} {
+		msg := "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including " + badHint + "."
+		_, gotBad := sanitizeErrorEnvelopeWithOptions(http.StatusNotFound,
+			[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+msg+`"}}`),
+			sanitizeErrorOptions{TrustGatewayCodes: true},
+		)
+		if strings.Contains(string(gotBad), badHint) {
+			t.Fatalf("spoofed model_not_found leaked hint %q: %s", badHint, string(gotBad))
+		}
+	}
+
+	// Untrusted upstream cannot inject an arbitrary model hint either.
+	_, gotUntrustedHint := sanitizeUpstreamErrorResponse(http.StatusNotFound,
+		[]byte(`{"error":{"code":"model_not_found","type":"invalid_request_error","message":"`+hintMsg+`"}}`),
+		false, false,
+	)
+	if strings.Contains(string(gotUntrustedHint), "glm-5.3-flash-uncensored") {
+		t.Fatalf("untrusted upstream injected model_not_found hint: %s", string(gotUntrustedHint))
 	}
 }
 

@@ -199,6 +199,20 @@
       "retired": false
     },
     {
+      "public_id": "glm-5.4",
+      "catalog_key": "z-ai/glm-5.4",
+      "registry_id": "z-ai/glm-5.4",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "glm-5.4-uncensored",
+      "catalog_key": "zai-org/glm-5.4-uncensored",
+      "registry_id": "zai-org/glm-5.4-uncensored",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
       "public_id": "gpt-5.6-sol",
       "catalog_key": "gpt-5.6-sol",
       "registry_id": "openai/gpt-5.6-sol",

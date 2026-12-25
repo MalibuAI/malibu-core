@@ -11,4 +11,5 @@ var servingPrecisions = map[string]ServingPrecision{
 	"moonshotai/kimi-k3.1-pro-uncensored":          {Quantization: "unknown", PrecisionSource: "unknown"},
 	"qwen-4-35b-a3b-uncensored":                    {Quantization: "unknown", PrecisionSource: "unknown"},
 	"zai-org/glm-5.3-uncensored":                   {Quantization: "unknown", PrecisionSource: "unknown"},
+	"zai-org/glm-5.4-uncensored":                   {Quantization: "unknown", PrecisionSource: "unknown"},
 }

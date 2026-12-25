@@ -23,6 +23,7 @@ var publicModelIDs = map[string]string{
 	"dolphin-mistral-24b-venice":          "cognitivecomputations/dolphin-mistral-24b-venice-edition",
 	"gemma-4-26b":                         "google-gemma-4-26b-a4b-it",
 	"glm-5.3-uncensored":                  "zai-org/glm-5.3-uncensored",
+	"glm-5.4-uncensored":                  "zai-org/glm-5.4-uncensored",
 	"grok-4.7":                            "x-ai/grok-4.7",
 	"kimi-k3":                             "moonshotai/kimi-k3",
 	"kimi-k3.1-pro":                       "moonshotai/kimi-k3.1-pro",
@@ -106,7 +107,9 @@ var catalogKeyToPublicID = map[string]string{
 	"z-ai/glm-4.5-air":                                         "glm-4.5-air",
 	"z-ai/glm-5.2":                                             "glm-5.2",
 	"z-ai/glm-5.3":                                             "glm-5.3",
+	"z-ai/glm-5.4":                                             "glm-5.4",
 	"zai-org/glm-5.3-flash":                                    "glm-5.3-flash",
 	"zai-org/glm-5.3-flash-uncensored":                         "glm-5.3-flash-uncensored",
 	"zai-org/glm-5.3-uncensored":                               "glm-5.3-uncensored",
+	"zai-org/glm-5.4-uncensored":                               "glm-5.4-uncensored",
 }

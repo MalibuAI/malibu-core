@@ -56,7 +56,9 @@ var routedOnlyRows = map[string]bool{
 	"xiaomi/mimo-v2.6-pro":                         true,
 	"z-ai/glm-5.2":                                 true,
 	"z-ai/glm-5.3":                                 true,
+	"z-ai/glm-5.4":                                 true,
 	"zai-org/glm-5.3-uncensored":                   true,
+	"zai-org/glm-5.4-uncensored":                   true,
 }
 
 func TestDistRoutedRateCardIsPriceNeutralHandoff(t *testing.T) {

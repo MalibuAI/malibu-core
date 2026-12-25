@@ -150,8 +150,8 @@ x-malibu-templates:
           exempt_account_ids:
     @@CONCURRENCY_EXEMPT_IDS_YAML@@
       model_max_output_tokens:
-        zai-org/glm-5.3-flash-uncensored: 65536
-        zai-org/glm-5.3-flash: 65536
+        zai-org/glm-5.3-flash-uncensored: 131072
+        zai-org/glm-5.3-flash: 131072
       max_tokens_per_request: 32768
       demo_max_tokens_per_request: 512
       max_feedback_comment_bytes: 2000

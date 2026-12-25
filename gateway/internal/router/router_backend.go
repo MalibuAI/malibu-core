@@ -4449,6 +4449,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		var cErr *routedBillingHTTPError
 		// An offline hold's close always goes to the journal: recovery
 		// sends it after the late admit (journalOfflineRoutedClose).
+		// Hard ceiling on close retries (3 x routedBillingTimeout 5s + 550ms
+		// backoff ~16s) so Unlimited holds always close well inside the 5m
+		// margin between the 20m gateway cap and the 25m coordinator reaper.
+		closeAllCtx, closeAllCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer closeAllCancel()
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
 			if admitResp.Offline {
 				break
@@ -4457,7 +4462,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				time.Sleep(delay)
 			}
 			var closeResp routedBillingCloseResponse
-			closeResp, cErr = s.closeRoutedBillingWithResponse(context.Background(), reqBody)
+			closeResp, cErr = s.closeRoutedBillingWithResponse(closeAllCtx, reqBody)
 			if cErr == nil {
 				lastCloseResp = closeResp
 				if sellerAttributed && servedSeller.attributable {

@@ -186,8 +186,10 @@ type publicModelIDOverlay struct {
 }
 
 // SetPublicModelIDsOverlay atomically replaces the store's dynamic
-// public_model_ids overlay (sourced from signed gateway_policy). Passing an
-// empty or nil map clears the overlay back to compiled baseline IDs only.
+// public_model_ids overlay (sourced from signed gateway_policy). Keys are
+// normalized via publicModelIDKey and reserved/pool/default/malibu/ entries
+// are dropped so direct callers stay safe. Passing an empty or nil map clears
+// the overlay back to compiled baseline IDs only.
 func (s *Store) SetPublicModelIDsOverlay(pubToCanon map[string]string) {
 	if s == nil {
 		return
@@ -196,15 +198,31 @@ func (s *Store) SetPublicModelIDsOverlay(pubToCanon map[string]string) {
 		s.publicModelIDOverlay.Store(nil)
 		return
 	}
-	p2c := make(map[string]string, len(pubToCanon))
-	c2p := make(map[string]string, len(pubToCanon))
-	pubs := make([]string, 0, len(pubToCanon))
-	for pub := range pubToCanon {
+	normPairs := make(map[string]string, len(pubToCanon))
+	for pub, canon := range pubToCanon {
+		normPub := publicModelIDKey(pub)
+		normCanon := strings.ToLower(strings.TrimSpace(canon))
+		if normPub == "" || normCanon == "" || normPub == "default" || normCanon == "default" {
+			continue
+		}
+		if strings.HasPrefix(normCanon, "malibu/") || isPoolScopedModelKey(normPub) || isPoolScopedModelKey(normCanon) {
+			continue
+		}
+		normPairs[normPub] = normCanon
+	}
+	if len(normPairs) == 0 {
+		s.publicModelIDOverlay.Store(nil)
+		return
+	}
+	p2c := make(map[string]string, len(normPairs))
+	c2p := make(map[string]string, len(normPairs))
+	pubs := make([]string, 0, len(normPairs))
+	for pub := range normPairs {
 		pubs = append(pubs, pub)
 	}
 	sort.Strings(pubs)
 	for _, pub := range pubs {
-		canon := pubToCanon[pub]
+		canon := normPairs[pub]
 		p2c[pub] = canon
 		if _, exists := c2p[canon]; !exists {
 			c2p[canon] = pub

@@ -59,6 +59,19 @@ func TestPublicModelIDsOverlayAllowlistImmutabilityAndPrecedence(t *testing.T) {
 	if got := NormalizeModelKeyWithOverlay("pool:p1/x", overlay); got != "pool:p1/x" {
 		t.Fatalf("pool-scoped key rewritten by overlay: got %q", got)
 	}
+
+	// SetPublicModelIDsOverlay normalizes uppercase/whitespace/malibu/ keys and drops reserved entries.
+	var normStore Store
+	normStore.SetPublicModelIDsOverlay(map[string]string{
+		"  Malibu/Nova-2  ": "  VENDOR/NOVA-2  ",
+		"default":           "vendor/bad",
+		"pool:p1/x":         "vendor/bad",
+		"bad-malibu":        "malibu/vendor/bad",
+	})
+	p2c, c2p := normStore.PublicModelIDsOverlay()
+	if len(p2c) != 1 || p2c["nova-2"] != "vendor/nova-2" || c2p["vendor/nova-2"] != "nova-2" {
+		t.Fatalf("unexpected normalized overlay: p2c=%v c2p=%v", p2c, c2p)
+	}
 }
 
 func TestRateKeyForWithOverlay(t *testing.T) {

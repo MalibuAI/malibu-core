@@ -503,13 +503,26 @@ if [ -n "${DSTACK_DOCKER_REGISTRY:-}${DSTACK_DOCKER_USERNAME:-}${DSTACK_DOCKER_P
   if [ "${DSTACK_DOCKER_REGISTRY:-}" != ghcr.io ] || [ -z "${DSTACK_DOCKER_USERNAME:-}" ] || [ -z "${DSTACK_DOCKER_PASSWORD:-}" ]; then
     malibu_fail "registry login needs DSTACK_DOCKER_REGISTRY=ghcr.io, DSTACK_DOCKER_USERNAME and DSTACK_DOCKER_PASSWORD"
   fi
-  if printf '%s' "$DSTACK_DOCKER_PASSWORD" | docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io >/dev/null 2>&1; then
+  # The dstack 0.6 rootfs is read-only, so docker login cannot create
+  # /root/.docker; keep its config on tmpfs, use it for the pull below, then
+  # remove it so the token is not left behind for the containers.
+  malibu_docker_config=/tmp/.malibu-docker
+  mkdir -p "$malibu_docker_config" || malibu_fail "mkdir $malibu_docker_config"
+  chmod 0700 "$malibu_docker_config" || malibu_fail "chmod $malibu_docker_config"
+  if printf '%s' "$DSTACK_DOCKER_PASSWORD" | DOCKER_CONFIG="$malibu_docker_config" docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io >/dev/null; then
     echo "malibu pre-launch: logged in to ghcr.io"
+    if DOCKER_CONFIG="$malibu_docker_config" docker compose -f /dstack/docker-compose.yaml pull --quiet; then
+      echo "malibu pre-launch: pulled the compose images"
+    else
+      echo "malibu pre-launch: WARNING: docker compose pull failed; only an image already on this CVM can start" >&2
+    fi
   else
     echo "malibu pre-launch: WARNING: docker login ghcr.io failed; only an image already on this CVM can start" >&2
   fi
+  DOCKER_CONFIG="$malibu_docker_config" docker logout ghcr.io >/dev/null 2>&1 || true
+  rm -rf "$malibu_docker_config"
 fi
-unset DSTACK_DOCKER_REGISTRY DSTACK_DOCKER_USERNAME DSTACK_DOCKER_PASSWORD
+unset DSTACK_DOCKER_REGISTRY DSTACK_DOCKER_USERNAME DSTACK_DOCKER_PASSWORD malibu_docker_config
 """
 
 

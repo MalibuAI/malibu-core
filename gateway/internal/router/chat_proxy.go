@@ -584,6 +584,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	dedupeEntrypoint := idlessDedupeEntrypointChat
 	dedupeBody := body
 	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+		adapter.runtimePolicy = p
 		translatedBody, translateErr := adapter.translateRequest(body)
 		if translateErr != nil {
 			if translateErr.param == "provider" {
@@ -596,6 +597,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = translatedBody
 	}
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		adapter.runtimePolicy = p
 		if adapter.modelSupportsVision == nil {
 			adapter.modelSupportsVision = s.anthropicModelSupportsVisionLocal(r)
 		}
@@ -610,7 +612,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		dedupeEntrypoint = idlessDedupeEntrypointMessages
 		body = translatedBody
 	}
-	chat, err := parseChatRequest(body)
+	chat, err := parseChatRequestWithPolicy(body, s.policy())
 	if errors.Is(err, errProviderFieldUnsupported) {
 		logProviderFieldRejected(r, accountID)
 		writeSpec019PreflightError(w, http.StatusBadRequest, "unsupported_parameter", providerFieldUnsupportedMessage, "provider")
@@ -719,7 +721,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				retranslated = rewriteChatRequestToolCallIDs(retranslated)
-				reChat, pErr := parseChatRequest(retranslated)
+				reChat, pErr := parseChatRequestWithPolicy(retranslated, s.policy())
 				if pErr != nil {
 					demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", pErr.Error())
@@ -5603,6 +5605,10 @@ func logProviderFieldRejected(r *http.Request, accountID string) {
 }
 
 func parseChatRequest(body []byte) (chatRequest, error) {
+	return parseChatRequestWithPolicy(body, nil)
+}
+
+func parseChatRequestWithPolicy(body []byte, pol *RuntimePolicy) (chatRequest, error) {
 	var req chatRequest
 	if err := validateChatRequestFieldNames(body); err != nil {
 		return req, err
@@ -5616,7 +5622,7 @@ func parseChatRequest(body []byte) (chatRequest, error) {
 	if strings.TrimSpace(req.Model) == "" && len(req.Models) == 0 {
 		return chatRequest{}, errors.New("model is required")
 	}
-	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	candidates, candErr := extractChatModelCandidatesWithPolicy(req.Models, req.Model, pol)
 	if candErr != nil {
 		return chatRequest{}, candErr
 	}

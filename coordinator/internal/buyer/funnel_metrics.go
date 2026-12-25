@@ -42,16 +42,22 @@ func (s *Server) classifyNotFoundModelCategory(rawModel string) string {
 	if len(trimmed) > maxFunnelRawModelBytes {
 		return "unmatched_catalog"
 	}
+	var pubToCanon, canonToPub map[string]string
+	if snap := s.CurrentGatewayPolicy(); snap != nil {
+		pubToCanon = snap.PublicModelIDs
+		canonToPub = snap.PublicCanonToID
+	}
 	statuses := s.autotuneFeedsSnapshot().CandidateRowStatuses
 	if len(statuses) == 0 {
-		// Fall back to the compile-time O(1) public model allowlist when no
-		// dynamic autotune catalog feed is loaded yet.
-		if billing.PublicModelIDFor(trimmed) != "" {
+		// Fall back to the compile-time O(1) public model allowlist (plus any
+		// active signed gateway_policy overlay) when no dynamic autotune catalog
+		// feed is loaded yet.
+		if billing.PublicModelIDForWithOverlay(trimmed, pubToCanon, canonToPub) != "" {
 			return "unadvertised_known"
 		}
 		return "other"
 	}
-	status, ok := statuses[billing.NormalizeModelKey(trimmed)]
+	status, ok := statuses[billing.NormalizeModelKeyWithOverlay(trimmed, pubToCanon)]
 	if ok && (status == "listed" || status == "recommendable") {
 		return "unadvertised_known"
 	}

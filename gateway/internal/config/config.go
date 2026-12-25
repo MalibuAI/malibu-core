@@ -50,9 +50,16 @@ type Config struct {
 }
 
 type RouterBackendConfig struct {
-	Enabled                  bool                         `yaml:"enabled" json:"enabled,omitempty"`
-	BaseURL                  string                       `yaml:"base_url" json:"base_url,omitempty"`
-	APIKey                   string                       `yaml:"api_key" json:"-"`
+	Enabled bool   `yaml:"enabled" json:"enabled,omitempty"`
+	BaseURL string `yaml:"base_url" json:"base_url,omitempty"`
+	APIKey  string `yaml:"api_key" json:"-"`
+	// RelayBaseURL optionally pins the measured Relay origin (scheme://host)
+	// used to hydrate dynamic relay_routes from signed runtime policy.
+	RelayBaseURL string `yaml:"relay_base_url,omitempty" json:"relay_base_url,omitempty"`
+	// RelayAPIKey optionally supplies the Relay bearer key for dynamic
+	// relay_routes (supports env:VAR). When empty, gateway checks
+	// MALIBU_RELAY_API_KEY or unique static /_relay/* leg credentials.
+	RelayAPIKey              string                       `yaml:"relay_api_key,omitempty" json:"-"`
 	TimeoutSeconds           int                          `yaml:"timeout_s" json:"timeout_s,omitempty"`
 	HeaderTimeoutSeconds     int                          `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
 	MaxConcurrency           int                          `yaml:"max_concurrency" json:"max_concurrency,omitempty"`
@@ -1483,6 +1490,7 @@ func (c *Config) resolveEnv() error {
 		{"auth.demo.signing_secret", &c.Auth.Demo.SigningSecret},
 		{"auth.wallet_sessions.wallet_fingerprint_secret", &c.Auth.WalletSessions.WalletFingerprintSecret},
 		{"router_backend.api_key", &c.RouterBackend.APIKey},
+		{"router_backend.relay_api_key", &c.RouterBackend.RelayAPIKey},
 		{"router_backend.cache_key_secret", &c.RouterBackend.CacheKeySecret},
 	} {
 		v, err := resolveEnvValue(f.field, *f.dst)
@@ -2231,6 +2239,16 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if err := validateRouterBackendURL(rb.BaseURL, "router_backend.base_url"); err != nil {
 		return err
+	}
+	if strings.TrimSpace(rb.RelayBaseURL) != "" {
+		if err := validateRouterBackendURL(rb.RelayBaseURL, "router_backend.relay_base_url"); err != nil {
+			return err
+		}
+		if pu, err := url.Parse(strings.TrimSpace(rb.RelayBaseURL)); err == nil {
+			if (pu.Path != "" && pu.Path != "/") || pu.RawQuery != "" || pu.Fragment != "" || pu.User != nil {
+				return fmt.Errorf("router_backend.relay_base_url must be a bare scheme://host origin without path, query, fragment, or userinfo")
+			}
+		}
 	}
 	if strings.TrimSpace(rb.APIKey) == "" {
 		return fmt.Errorf("router_backend.api_key must be set when router_backend.enabled is true")

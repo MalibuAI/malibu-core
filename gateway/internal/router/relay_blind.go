@@ -271,7 +271,7 @@ func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *ht
 			s.rejectRelayBlindEnvelopePrecheck(w, r, accountID, walletSession, endpointFamily, body, status, code, message)
 			return true
 		}
-	} else if !enforceKeyAllowedModel(w, allowedModels, env.Model) {
+	} else if !enforceKeyAllowedModelWithPolicy(w, allowedModels, env.Model, s.policy()) {
 		return true
 	}
 	if walletSession == nil && relayBlindTokenBoundsInvalid(env.InputTokenUpperBound, env.MaxOutputTokens, env.ReservationTokenCap, relayBlindMaxOutputTokensForRequest(s, r)) {

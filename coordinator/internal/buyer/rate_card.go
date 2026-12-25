@@ -60,13 +60,14 @@ type rateCardLookupCache struct {
 	card          recommendationRateCardResponse
 	signedVersion string
 	routedKeys    map[string]bool
+	pubToCanon    map[string]string
 	exact         map[string]recommendationRateCardRow
 	lower         map[string]rateCardIndexedRow
 	norm          map[string]rateCardIndexedRow
 	defaultRow    *rateCardIndexedRow
 }
 
-func buildRateCardLookupCache(hash [32]byte, card recommendationRateCardResponse, signedVersion string, routedKeys map[string]bool) *rateCardLookupCache {
+func buildRateCardLookupCache(hash [32]byte, card recommendationRateCardResponse, signedVersion string, routedKeys map[string]bool, pubToCanon map[string]string) *rateCardLookupCache {
 	keys := make([]string, 0, len(card.Rows))
 	for k := range card.Rows {
 		keys = append(keys, k)
@@ -78,6 +79,7 @@ func buildRateCardLookupCache(hash [32]byte, card recommendationRateCardResponse
 		card:          card,
 		signedVersion: signedVersion,
 		routedKeys:    routedKeys,
+		pubToCanon:    pubToCanon,
 		exact:         make(map[string]recommendationRateCardRow, len(card.Rows)),
 		lower:         make(map[string]rateCardIndexedRow, len(card.Rows)),
 		norm:          make(map[string]rateCardIndexedRow, len(card.Rows)),
@@ -96,7 +98,7 @@ func buildRateCardLookupCache(hash [32]byte, card recommendationRateCardResponse
 		if _, exists := built.lower[lk]; !exists {
 			built.lower[lk] = rateCardIndexedRow{key: k, row: row}
 		}
-		if nk := billing.NormalizeModelKey(k); nk != "" && !strings.EqualFold(nk, "default") {
+		if nk := billing.NormalizeModelKeyWithOverlay(k, pubToCanon); nk != "" && !strings.EqualFold(nk, "default") {
 			if _, exists := built.norm[nk]; !exists {
 				built.norm[nk] = rateCardIndexedRow{key: k, row: row}
 			}
@@ -122,7 +124,7 @@ func (c *rateCardLookupCache) lookup(model string) (string, recommendationRateCa
 	if entry, ok := c.lower[strings.ToLower(query)]; ok {
 		return entry.key, entry.row, true
 	}
-	norm := billing.NormalizeModelKey(query)
+	norm := billing.NormalizeModelKeyWithOverlay(query, c.pubToCanon)
 	if norm != "" && !strings.EqualFold(norm, "default") {
 		if row, ok := c.exact[norm]; ok {
 			return norm, row, true
@@ -144,7 +146,7 @@ func (c *rateCardLookupCache) lookup(model string) (string, recommendationRateCa
 		if entry, ok := c.lower[strings.ToLower(alias)]; ok {
 			return entry.key, entry.row, true
 		}
-		if entry, ok := c.norm[billing.NormalizeModelKey(alias)]; ok {
+		if entry, ok := c.norm[billing.NormalizeModelKeyWithOverlay(alias, c.pubToCanon)]; ok {
 			return entry.key, entry.row, true
 		}
 	}
@@ -175,7 +177,7 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		}
 		resolvedKey, row, found := index.lookup(modelQuery)
 		if !found {
-			if canon := s.gatewayPolicyPublicModelAlias(modelQuery); canon != "" {
+			if canon := gatewayPolicyPublicModelAliasFrom(served.gatewayPolicy, modelQuery); canon != "" {
 				resolvedKey, row, found = index.lookup(canon)
 			}
 		}
@@ -275,6 +277,10 @@ func rateCardIndexHash(served rateCardServeState) [32]byte {
 	h.Write([]byte(strconv.FormatInt(billing.ParseMultiplierPPM(served.rewards.GlobalMultiplier), 10)))
 	h.Write([]byte("|usd:"))
 	h.Write([]byte(strconv.FormatFloat(served.usdPerM, 'f', -1, 64)))
+	if served.gatewayPolicy != nil {
+		h.Write([]byte("|gp:"))
+		h.Write([]byte(served.gatewayPolicy.SHA256))
+	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
 	return sum
@@ -319,6 +325,10 @@ func mergeRoutedRowsIntoCard(card *recommendationRateCardResponse, rewards confi
 
 func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCardLookupCache, bool) {
 	sum := rateCardIndexHash(served)
+	var pubToCanon map[string]string
+	if served.gatewayPolicy != nil {
+		pubToCanon = served.gatewayPolicy.PublicModelIDs
+	}
 	if served.feeds.rateCardEnabled() {
 		s.rateCardIndexMu.Lock()
 		cached := s.rateCardIndex
@@ -332,7 +342,7 @@ func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCa
 		}
 		signedVersion := card.Version
 		routedKeys := mergeRoutedRowsIntoCard(&card, served.rewards, served.routed)
-		built := buildRateCardLookupCache(sum, card, signedVersion, routedKeys)
+		built := buildRateCardLookupCache(sum, card, signedVersion, routedKeys, pubToCanon)
 		s.rateCardIndexMu.Lock()
 		s.rateCardIndex = built
 		s.rateCardIndexMu.Unlock()
@@ -354,7 +364,7 @@ func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCa
 			routedKeys[k] = true
 		}
 	}
-	return buildRateCardLookupCache(sum, card, "", routedKeys), true
+	return buildRateCardLookupCache(sum, card, "", routedKeys, pubToCanon), true
 }
 
 func (s *Server) handleRateCardSig(w http.ResponseWriter, r *http.Request) {

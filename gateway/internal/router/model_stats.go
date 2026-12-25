@@ -148,10 +148,16 @@ func (a *modelStatsAggregator) addSampleLocked(samples *[]int64, seen *uint64, v
 // Models without a registered canonical public model ID (including pool/
 // private models and unknown slugs) and client-error observations are ignored.
 func (a *modelStatsAggregator) Record(now time.Time, obs modelStatsObservation) {
+	a.RecordWithPolicy(now, nil, obs)
+}
+
+// RecordWithPolicy resolves obs.Model using both compiled baseline IDs and any
+// active signed RuntimePolicy public_model_ids overlay.
+func (a *modelStatsAggregator) RecordWithPolicy(now time.Time, pol *RuntimePolicy, obs modelStatsObservation) {
 	if a == nil || obs.ExcludeFromUptime {
 		return
 	}
-	pubID := config.PublicModelIDFor(obs.Model)
+	pubID := pol.PublicModelIDFor(obs.Model)
 	if pubID == "" {
 		return
 	}

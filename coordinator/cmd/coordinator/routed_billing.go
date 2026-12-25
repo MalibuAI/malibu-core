@@ -156,6 +156,7 @@ func newRoutedBillingHandler(ctx context.Context, cfg *config.Config, store *bil
 		GatewayServiceToken:     cfg.Auth.GatewayServiceToken,
 		SellerLedgerCredentials: gatewayPayoutRouteCredentials(cfg, gwMetrics, "seller_ledger"),
 		RewardsConfig:           buyerServer.CurrentRewardsConfig,
+		PublicModelIDsOverlay:   buyerServer.CurrentPublicModelIDsOverlay,
 		SellerTransferVerifier:  verifier,
 		SellerTreasuryAddress:   treasuryAddr,
 		LateAdmit:               cfg.RoutedBilling.LateAdmit,

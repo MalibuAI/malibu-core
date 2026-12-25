@@ -60,7 +60,7 @@ func (s *Server) swarmSeatPrice(ctx context.Context, parentReq *http.Request, us
 	card := usd.card
 	row, ok := card.Rows[model]
 	if !ok {
-		row, ok = card.Rows[config.NormalizeModelKey(model)]
+		row, ok = card.Rows[s.policy().NormalizeModelKey(model)]
 	}
 	if !ok {
 		for _, alias := range config.ModelAliases(model) {

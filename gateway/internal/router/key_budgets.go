@@ -199,7 +199,9 @@ func keyModelAllowedWithPolicy(allowedModels []string, model string, pol *Runtim
 		return false
 	}
 	for _, allowed := range allowedModels {
-		if pol.NormalizeModelKey(allowed) == reqNorm {
+		// Compare stored allowlist entries strictly against compiled baseline IDs
+		// (never the mutable overlay) so a legacy alias can never widen on remap.
+		if config.NormalizeModelKey(allowed) == reqNorm {
 			return true
 		}
 	}
@@ -453,6 +455,10 @@ func (e *keyPatchValidationError) Error() string { return e.msg }
 // /v1/keys/{key_id} body so the gateway only forwards documented fields and
 // normalizes allowed_models through NormalizeModelKey / PublicModelIDFor.
 func normalizeKeyBudgetPatchBody(raw []byte) ([]byte, *keyPatchValidationError) {
+	return normalizeKeyBudgetPatchBodyWithPolicy(raw, nil)
+}
+
+func normalizeKeyBudgetPatchBodyWithPolicy(raw []byte, pol *RuntimePolicy) ([]byte, *keyPatchValidationError) {
 	var req struct {
 		BudgetCredits           json.RawMessage `json:"budget_credits"`
 		ResetSpent              *bool           `json:"reset_spent"`
@@ -546,7 +552,7 @@ func normalizeKeyBudgetPatchBody(raw []byte) ([]byte, *keyPatchValidationError) 
 						msg:  "allowed_models must contain non-empty model IDs of at most 256 characters",
 					}
 				}
-				norm := config.NormalizeModelKey(trimmed)
+				norm := pol.NormalizeModelKey(trimmed)
 				if norm == "" {
 					return nil, &keyPatchValidationError{
 						code: "invalid_allowed_models",
@@ -684,7 +690,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		writeRequestBodyReadError(w, err)
 		return
 	}
-	forwardBody, valErr := normalizeKeyBudgetPatchBody(raw)
+	forwardBody, valErr := normalizeKeyBudgetPatchBodyWithPolicy(raw, s.policy())
 	if valErr != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", valErr.code, valErr.msg)
 		return

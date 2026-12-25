@@ -125,9 +125,18 @@ func mergeBaseAndDiscoveredModelsBounded(
 	base, discovered []config.RouterBackendModelConfig,
 	presenceByLowerID map[string]discoveredFieldPresence,
 ) (merged []config.RouterBackendModelConfig, added int, hidden []string) {
+	return mergeBaseAndDiscoveredModelsBoundedWithNormalize(rb, base, discovered, presenceByLowerID, config.NormalizeModelKey)
+}
+
+func mergeBaseAndDiscoveredModelsBoundedWithNormalize(
+	rb config.RouterBackendConfig,
+	base, discovered []config.RouterBackendModelConfig,
+	presenceByLowerID map[string]discoveredFieldPresence,
+	normalizeFn func(string) string,
+) (merged []config.RouterBackendModelConfig, added int, hidden []string) {
 	disc := rb.Discovery
 	if !disc.ShouldHideCatalogDuplicates() || len(discovered) == 0 {
-		merged, added = mergeBaseAndDiscoveredModelsWithPresence(base, discovered, presenceByLowerID, disc.ShouldEnrichStaticModels())
+		merged, added = mergeBaseAndDiscoveredModelsFilteredWithNormalize(base, discovered, presenceByLowerID, disc.ShouldEnrichStaticModels(), nil, normalizeFn)
 		return merged, added, nil
 	}
 	keys := relayDuplicateKeys(rb, base)
@@ -142,7 +151,7 @@ func mergeBaseAndDiscoveredModelsBounded(
 		hidden = append(hidden, d.ID)
 		return true
 	}
-	merged, added = mergeBaseAndDiscoveredModelsFiltered(base, discovered, presenceByLowerID, disc.ShouldEnrichStaticModels(), hide)
+	merged, added = mergeBaseAndDiscoveredModelsFilteredWithNormalize(base, discovered, presenceByLowerID, disc.ShouldEnrichStaticModels(), hide, normalizeFn)
 	return merged, added, hidden
 }
 

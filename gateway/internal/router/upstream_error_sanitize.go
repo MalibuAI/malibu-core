@@ -52,7 +52,7 @@ var (
 	jwtTokenRE              = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
 	errorCodeSlugRE         = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 	errorParamSlugRE        = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
-	internalLegTermRE       = regexp.MustCompile(`(?:^|[^a-zA-Z])([Ll]egs?|[A-Z]*Legs?)(?:[^a-z]|[A-Z]|$)|[a-zA-Z](Legs?)(?:[^a-z]|[A-Z]|$)|(?:^|[^a-zA-Z])(LEG)(?:[^A-Z]|$)`)
+	internalLegTermRE       = regexp.MustCompile(`(?:^|[^a-zA-Z])([Ll]egs?)(?:[^a-z]|[A-Z]|$)|[a-zA-Z](Legs?)(?:[^a-z]|[A-Z]|$)|(?:^|[^a-zA-Z]|[a-z])(LEGS?)(?:[^A-Z]|$)`)
 	internalUnambiguousSubS = []string{"seller", "upstream", "provider", "exchange", "macprovider", "routed_backend", "routed backend", "no_eligible_offer"}
 )
 

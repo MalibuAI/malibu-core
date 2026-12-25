@@ -709,6 +709,10 @@ billing:
       prompt_credits_per_mtok: 120000
       prompt_cache_hit_credits_per_mtok: 30000
       completion_credits_per_mtok: 720000
+    tencent/hy4.1-flash:
+      prompt_credits_per_mtok: 75000
+      prompt_cache_hit_credits_per_mtok: 7500
+      completion_credits_per_mtok: 300000
     x-ai/grok-4.7:
       prompt_credits_per_mtok: 2490000
       prompt_cache_hit_credits_per_mtok: 650000

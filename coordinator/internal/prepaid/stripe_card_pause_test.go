@@ -360,3 +360,61 @@ func TestCheckoutMadeAsThePauseBeginsIsClosed(t *testing.T) {
 		})
 	}
 }
+
+// Closing a page frees the top-up amount and the promo code it held.
+func TestPauseReleasesReservations(t *testing.T) {
+	svc, store, fake, now := newPauseService(t)
+	ctx := context.Background()
+	fake.next.(*fakeUnlimitedStripe).coupons["cpn_once"] = map[string]any{"id": "cpn_once", "valid": true, "duration": "once", "percent_off": 20}
+	one := int64(1)
+	if _, err := store.CreatePromoCode(ctx, billing.CreatePromoCodeInput{Code: "ONCE20", Kind: billing.PromoKindStripePercentOff, DiscountBps: 2000, MaxRedemptionsTotal: &one, StripeCouponID: "cpn_once"}, *now); err != nil {
+		t.Fatal(err)
+	}
+	usePromo := func(account string) error {
+		_, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{AccountID: account, Mode: "monthly", Seats: 1, PromoCode: "ONCE20", SuccessURL: "https://malibu.tech/s", CancelURL: "https://malibu.tech/c"})
+		return err
+	}
+	reserve := func(id string) error {
+		_, err := store.ReserveCardTopUp(ctx, id, "acct_1", "", 9_000_000, billing.CardTopUpLimits{Per24hCredits: 9_000_000, Per30dCredits: 9_000_000}, *now)
+		return err
+	}
+	if rec := postCheckout(svc, "acct_1", `{"amount_usd":9}`); rec.Code != http.StatusCreated {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if err := usePromo("acct_1"); err != nil {
+		t.Fatal(err)
+	}
+	var limit *billing.CardTopUpLimitError
+	if err := reserve("before"); !errors.As(err, &limit) {
+		t.Fatalf("the open page must hold its amount: %v", err)
+	}
+	if err := usePromo("acct_2"); !errors.Is(err, billing.ErrPromoUsedUp) {
+		t.Fatalf("the open page must hold the code: %v", err)
+	}
+	for i := range billing.CardPaymentFailureLimit {
+		postFailed(t, svc, *now, topUpCharge(fmt.Sprintf("ch_%d", i), *now), 200, false)
+	}
+	if err := reserve("after"); err != nil {
+		t.Fatalf("top-up amount still held: %v", err)
+	}
+	if err := usePromo("acct_2"); err != nil {
+		t.Fatalf("promo code still held: %v", err)
+	}
+}
+
+// Failures are dated by Stripe, so the fourth can arrive after its pause is over.
+func TestLateFailuresStartNoPause(t *testing.T) {
+	svc, store, fake, now := newPauseService(t)
+	failedAt := *now
+	*now = now.Add(billing.CardPaymentPauseTTL)
+	fake.page("cs_open", "cus_1", "acct_1", "payment", "open")
+	for i := range billing.CardPaymentFailureLimit {
+		postFailed(t, svc, *now, topUpCharge(fmt.Sprintf("ch_%d", i), failedAt), 200, false)
+	}
+	if err := store.CardPaymentsNotPaused(context.Background(), "acct_1", *now); err != nil {
+		t.Fatal(err)
+	}
+	if fake.lists != 0 || fake.pages["cs_open"].status != "open" {
+		t.Fatal("a pause that is over must close nothing")
+	}
+}

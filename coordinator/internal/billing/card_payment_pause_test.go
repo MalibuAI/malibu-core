@@ -112,6 +112,13 @@ func TestCardPaymentFailuresPerAccount(t *testing.T) {
 	if got := until("acct_a", now.Add(time.Minute)); !got.IsZero() {
 		t.Fatalf("still paused until %v after a payment", got)
 	}
+	// Four failures from before the credit do not count, also when they arrive after it.
+	for i, c := range []string{"ch_l1", "ch_l2", "ch_l3", "ch_l4"} {
+		record(c, "cus_a", "acct_a", now.Add(-time.Duration(i+1)*time.Second), "acct_a")
+	}
+	if got := until("acct_a", now.Add(time.Minute)); !got.IsZero() {
+		t.Fatalf("failures from before the payment paused until %v", got)
+	}
 	for i, c := range []string{"ch_5", "ch_6", "ch_7", "ch_8"} {
 		record(c, "cus_a", "acct_a", now.Add(time.Duration(i+1)*time.Minute), "acct_a")
 	}

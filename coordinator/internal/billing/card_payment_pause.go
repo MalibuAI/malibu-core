@@ -104,6 +104,8 @@ func (s *Store) RecordCardPaymentFailure(ctx context.Context, f CardPaymentFailu
 // CardPaymentsNotPaused returns a *CardPaymentsPausedError while the account's
 // card checkouts are paused. Failures before its last successful payment that
 // it started itself do not count, so such a payment also ends a pause.
+// Failures carry Stripe's charge time and the payment the time it was credited.
+// That gap is meant to favour the buyer: failures inside it are forgiven.
 // Automatic charges have their own rules and do not ask.
 func (s *Store) CardPaymentsNotPaused(ctx context.Context, accountID string, now time.Time) error {
 	accountID = strings.TrimSpace(accountID)

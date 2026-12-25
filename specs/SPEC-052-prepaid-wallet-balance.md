@@ -422,8 +422,8 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
   - **Failed payments.** After 4 failed card payments within a rolling 24 hours
     the account's new top-up and Unlimited card checkouts (SPEC-005 I.11) answer
     `403 card_payments_paused` (`permission_error`) until 24 hours after the
-    fourth. The message names that time in UTC and says that crypto top-ups still
-    work. The pause ends by itself; a failure during it neither extends it nor
+    fourth. The message names that time as `after YYYY-MM-DD HH:MM UTC` (rounded up
+    to the minute; the Console reads it) and says that crypto top-ups still work. The pause ends by itself; a failure during it neither extends it nor
     counts toward the next.
     - *Counted:* a signed `charge.failed` for a card or Link payment that the
       buyer entered on a Checkout page, once per charge ID, in
@@ -439,16 +439,22 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
       I.11), since that card works for any other payment.
     - Only failures after the account's last successful payment of the same kind
       count (a credited top-up checkout, or the first granted invoice of an
-      Unlimited subscription), so such a payment also ends a pause.
+      Unlimited subscription), so such a payment also ends a pause. A failure has
+      Stripe's charge time and a payment the time it was credited, so failures
+      between a payment and its credit are forgiven too, in the buyer's favour.
     - When the limit is reached, and on every later failure during the pause, the
       coordinator expires the account's open Checkout sessions at Stripe and
       releases what they reserved. A session Stripe reports `complete` stays paid
       and is credited. When Stripe cannot be reached the webhook answers `503`, so
-      Stripe delivers the event again. A session created while the pause begins is
+      Stripe delivers the event again. When Stripe refuses a call for good (a 4xx
+      other than 429, such as a key without the permission), the webhook answers
+      `200` and logs an error: a failed subscription payment is then not counted, or
+      the open sessions end by themselves. A session created while the pause begins is
       expired and its URL is not returned.
     - Balance, crypto top-ups, API use, auto-recharge, renewals, seat changes and
       the billing portal are not affected.
-    - The Stripe endpoint must be subscribed to `charge.failed`.
+    - The Stripe endpoint must be subscribed to `charge.failed`, and the key must be
+      able to read charges with their invoice and to list and expire Checkout sessions.
   - **Product marker.** The session, its PaymentIntent and every auto-recharge
     PaymentIntent carry `metadata[product] = balance_topup`.
 - **Signed webhooks (`POST /v1/webhooks/stripe`):**

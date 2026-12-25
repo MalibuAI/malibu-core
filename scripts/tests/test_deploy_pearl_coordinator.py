@@ -1670,6 +1670,8 @@ class RoutedRateCardSyncTest(unittest.TestCase):
             self.assertEqual(live_yaml.read_text(encoding="utf-8"), self.BASE_YAML)
             self.assertEqual(live_yaml.stat().st_mode & 0o777, 0o640)
             self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            state_ok = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state_ok["macprovider-coordinator.service"]["active"], "active")
 
         # 5. Corrupt YAML backup on db_action=skip explicitly stops the service and logs YAML rollback abort.
         with tempfile.TemporaryDirectory() as tmp:

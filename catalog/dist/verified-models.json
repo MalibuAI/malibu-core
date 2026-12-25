@@ -1231,6 +1231,40 @@
       }
     },
     {
+      "id": "openuncensored/inkling-2-mini-uncensored",
+      "public_id": "inkling-2-mini-uncensored",
+      "display_name": "Inkling 2 Mini Uncensored",
+      "owned_by": "macprovider",
+      "created": 1795478400,
+      "aliases": [
+        "aug11/inkling-2-mini-oq4e-mtp-uncensored"
+      ],
+      "status": "active",
+      "trust_tier": "apple_silicon",
+      "uncensored": true,
+      "context_window": 131072,
+      "max_output_tokens": 32768,
+      "capabilities": {
+        "vision": false,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
+      }
+    },
+    {
       "id": "qwen/qwen-4-35b-a3b-uncensored",
       "public_id": "qwen-4-35b-uncensored",
       "display_name": "Qwen 4 35B A3B Uncensored",

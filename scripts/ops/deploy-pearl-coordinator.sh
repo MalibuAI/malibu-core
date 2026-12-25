@@ -1052,6 +1052,11 @@ d = json.loads(sys.argv[1])
 print("[deploy-pearl-coordinator] Staged additive billing.routed_rate_card row(s): " + ", ".join(d.get("additive_models", [])))
 PY
   fi
+elif [ -e "$release_yaml" ] || [ -e "$sync_helper" ]; then
+  echo "[deploy-pearl-coordinator] ERROR: incomplete routed_rate_card sync staging (expected both $release_yaml and $sync_helper); nothing was stopped" >&2
+  exit 1
+else
+  echo "[deploy-pearl-coordinator] note: billing.routed_rate_card sync skipped (no release coordinator.yaml/helper staged)" >&2
 fi
 
 # Run the new binary's boot checks against the live config AND the live

@@ -385,9 +385,13 @@ def cmd_commit(args: argparse.Namespace) -> int:
 
     _write_exclusive_nofollow(args.backup, live_bytes, st.st_uid, st.st_gid, mode, unlink_existing=False)
     try:
-        live_st = os.lstat(str(args.live))
-        if not stat.S_ISREG(live_st.st_mode):
-            raise ValueError(f"refusing commit: {args.live} is not a regular file")
+        recheck_bytes, recheck_st = _read_regular_nofollow(args.live)
+        if _sha256_bytes(recheck_bytes) != orig_sha or (
+            recheck_st.st_uid,
+            recheck_st.st_gid,
+            recheck_st.st_mode & 0o777,
+        ) != (st.st_uid, st.st_gid, mode):
+            raise ValueError("live coordinator.yaml changed concurrently during backup")
         os.replace(str(args.staged), str(args.live))
     except BaseException:
         try:

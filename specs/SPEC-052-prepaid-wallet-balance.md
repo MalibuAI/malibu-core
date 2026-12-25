@@ -446,10 +446,12 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
       coordinator expires the account's open Checkout sessions at Stripe and
       releases what they reserved. A session Stripe reports `complete` stays paid
       and is credited. When Stripe cannot be reached the webhook answers `503`, so
-      Stripe delivers the event again. When Stripe refuses a call for good (a 4xx
-      other than 429, such as a key without the permission), the webhook answers
-      `200` and logs an error: a failed subscription payment is then not counted, or
-      the open sessions end by themselves. A session created while the pause begins is
+      Stripe delivers the event again. When Stripe refuses for good (a 4xx other
+      than 429, such as a key without the permission) to return the charge or to list
+      the sessions, the webhook answers `200` and logs an error: a failed subscription
+      payment is then not counted, or the open sessions end by themselves. A session
+      that is still open after a failed expiry, whatever Stripe answered, is a `503`;
+      this ends when the session does, 35 minutes after it was made. A session created while the pause begins is
       expired and its URL is not returned.
     - Balance, crypto top-ups, API use, auto-recharge, renewals, seat changes and
       the billing portal are not affected.

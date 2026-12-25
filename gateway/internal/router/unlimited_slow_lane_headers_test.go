@@ -874,3 +874,40 @@ func TestCallRoutedBillingJSONPaceReasonPropagation(t *testing.T) {
 		})
 	}
 }
+
+func TestUnlimitedBudgetExhaustedBeforeDispatchClosesHold(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	t0 := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	var afterAdmitCalls int
+	e.srv.now = func() time.Time {
+		e.mu.Lock()
+		admitted := e.admits > 0
+		e.mu.Unlock()
+		if admitted {
+			afterAdmitCalls++
+			// First post-admit call records admitCompletedAt; subsequent calls
+			// jump past 20m so the pre-dispatch exhausted-budget guard fires.
+			if afterAdmitCalls >= 2 {
+				return t0.Add(21 * time.Minute)
+			}
+		}
+		return t0
+	}
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("exhausted unlimited budget: status=%d body=%s, want 504", rec.Code, rec.Body.String())
+	}
+	e.mu.Lock()
+	upCalls := len(e.classes[unlimitedTestModel])
+	var lastReason string
+	if len(e.closed) > 0 {
+		lastReason = e.closed[len(e.closed)-1].SettleReason
+	}
+	e.mu.Unlock()
+	if upCalls != 0 {
+		t.Fatalf("expected 0 upstream calls when budget exhausted before dispatch, got %d", upCalls)
+	}
+	if lastReason != "unlimited_budget_exhausted" {
+		t.Fatalf("close settle_reason = %q, want unlimited_budget_exhausted", lastReason)
+	}
+}

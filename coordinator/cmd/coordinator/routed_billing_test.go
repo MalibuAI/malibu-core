@@ -1,12 +1,56 @@
 package main
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/rs/zerolog"
 )
+
+type stubUnlimitedReaper struct {
+	calls atomic.Int32
+}
+
+func (s *stubUnlimitedReaper) ReapStaleUnlimitedRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error) {
+	s.calls.Add(1)
+	return 0, nil
+}
+
+func TestUnlimitedHoldReaperEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"", true},
+		{"true", true},
+		{"1", true},
+		{"yes", true},
+		{"on", true},
+		{"false", false},
+		{"0", false},
+		{"no", false},
+		{"off", false},
+		{" FALSE ", false},
+	} {
+		if got := unlimitedHoldReaperEnabled(tc.raw); got != tc.want {
+			t.Fatalf("unlimitedHoldReaperEnabled(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	t.Setenv(unlimitedHoldReaperEnabledEnv, "false")
+	stub := &stubUnlimitedReaper{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startUnlimitedRoutedHoldReaper(ctx, stub, nil, zerolog.Nop())
+	time.Sleep(25 * time.Millisecond)
+	if stub.calls.Load() != 0 {
+		t.Fatalf("disabled unlimited hold reaper must not run, got %d calls", stub.calls.Load())
+	}
+}
 
 func TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS(t *testing.T) {
 	p := strings.Repeat("a", 64)

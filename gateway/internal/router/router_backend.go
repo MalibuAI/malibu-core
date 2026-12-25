@@ -4755,6 +4755,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		return true
 	}
 
+	if admitResp.UnlimitedApplied && s.now().Sub(admitCompletedAt) >= unlimitedMaxRequestBudget {
+		closeHold(0, 0, 0, false, "unlimited_budget_exhausted")
+		demand.markGatewayFailure(http.StatusGatewayTimeout, "upstream_timeout")
+		writeRoutedError(http.StatusGatewayTimeout, "server_error", "upstream_timeout", "Request timed out before dispatch. Please retry.")
+		return true
+	}
+
 	journalRec := journal.Record{
 		Version:            journal.RecordVersion,
 		Kind:               journal.KindEffect,

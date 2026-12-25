@@ -687,3 +687,45 @@ func TestUnlimitedPaceErrorReasons(t *testing.T) {
 		t.Fatalf("valid reason altered: %q", got)
 	}
 }
+
+// In the slow lane (already past daily allowance), a tiny request with clamped
+// provisional still debits the exact clamped units at close and keeps bucket
+// accounting consistent.
+func TestUnlimitedBucketClampedProvisionalDebtAccounting(t *testing.T) {
+	store := openTestBillingStore(t)
+	bucketTestConfig(store, 400_000)
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	enterBucketSlowLane(t, store, "acct_slow_clamp", 1, t0)
+	t1 := t0.Add(time.Minute)
+
+	// Seed high EWMA (90_000) while keeping balance full (100_000 after wait).
+	seed := mustAdmitBucket(t, store, "acct_slow_clamp", "seed-ewma", t1)
+	closeUnlimitedTest(t, store, seed.HoldID, 0, 0, 90_000, t1)
+	before := readPaceRow(t, store, "acct_slow_clamp")
+
+	tiny, err := store.AdmitRoutedHold(context.Background(), RoutedHoldAdmission{
+		AccountID:           "acct_slow_clamp",
+		RequestID:           "tiny-slow",
+		Model:               slowLaneModel,
+		NormalizedModel:     slowLaneModel,
+		Funding:             RoutedFundingAuto,
+		MaxPromptTokens:     400,
+		MaxOutputTokens:     400,
+		PromptRatePerMtok:   50_000,
+		CompletionRateMtok:  250_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 t1,
+	})
+	if err != nil || !tiny.UnlimitedApplied || tiny.UnlimitedLane != UnlimitedLaneSlow {
+		t.Fatalf("tiny slow-lane admit failed: hold=%+v err=%v", tiny, err)
+	}
+	if got := holdProvisional(t, store, tiny.HoldID); got != 500 {
+		t.Fatalf("tiny slow-lane provisional = %d, want 500", got)
+	}
+	// Oversized close tokens clamp to (400, 400) -> 500 units debited.
+	closeUnlimitedTest(t, store, tiny.HoldID, 10_000, 0, 10_000, t1)
+	after := readPaceRow(t, store, "acct_slow_clamp")
+	if after.balance != before.balance-500 {
+		t.Fatalf("slow-lane balance = %d, want %d (exact 500-unit debit)", after.balance, before.balance-500)
+	}
+}

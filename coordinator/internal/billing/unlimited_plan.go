@@ -393,7 +393,8 @@ type UnlimitedStatus struct {
 	TrialEligible      bool   `json:"trial_eligible"`
 	// TrialCardRefusedUTC is when a trial payment of this account was last
 	// refused because its card already had a trial on another account, for
-	// UnlimitedTrialCardRefusalTTL and only while TrialEligible.
+	// UnlimitedTrialCardRefusalTTL. It is set while TrialEligible, and while the
+	// refused payment's own trial subscription is still incomplete.
 	TrialCardRefusedUTC string `json:"trial_card_refused_utc,omitempty"`
 	// SubscriptionMode and SubscriptionSeats describe the newest card
 	// subscription (seats there may differ from Agents until the next

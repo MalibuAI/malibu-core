@@ -126,10 +126,11 @@ ON CONFLICT(account_id) DO UPDATE SET stripe_charge_id=excluded.stripe_charge_id
 }
 
 // unlimitedTrialCardRefusedUTC returns when the account's last trial card was
-// refused, or "" when that is older than UnlimitedTrialCardRefusalTTL.
-func unlimitedTrialCardRefusedUTC(ctx context.Context, q allowanceDB, accountID string, now time.Time) (string, error) {
+// refused, or "" when that is older than UnlimitedTrialCardRefusalTTL or was
+// before sinceMs. Both sinceMs and the refusal are Stripe's times.
+func unlimitedTrialCardRefusedUTC(ctx context.Context, q allowanceDB, accountID string, now time.Time, sinceMs int64) (string, error) {
 	var ms int64
-	err := q.QueryRowContext(ctx, `SELECT refused_at_ms FROM unlimited_trial_card_refusals WHERE account_id=? AND refused_at_ms>?`, accountID, now.Add(-UnlimitedTrialCardRefusalTTL).UnixMilli()).Scan(&ms)
+	err := q.QueryRowContext(ctx, `SELECT refused_at_ms FROM unlimited_trial_card_refusals WHERE account_id=? AND refused_at_ms>? AND refused_at_ms>=?`, accountID, now.Add(-UnlimitedTrialCardRefusalTTL).UnixMilli(), sinceMs).Scan(&ms)
 	if unlimNoRows(err) {
 		return "", nil
 	}

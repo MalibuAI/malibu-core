@@ -128,11 +128,14 @@ unclaimed balance without mutating historical ledger rows.
 ### SPEC-055-R005 - Public Projection & Internal Routing Weights
 
 `GET /v1/stats/flop-leaderboard` MUST serve the cached in-memory projection
-with zero DB reads (`SPEC-017 §11b`), exposing `summary` (including optional
-`sybil_excluded_count`), `miners[]` (capped at `MaxFlopLeaderboardLimit = 2500`),
-Top-3 `highlights`, 7-day `race`, `methodology`, and optional backwards-compatible
-coverage metadata (`sources`, `total_indexed`, `sybil_filtered`, `eligible_count`,
-`active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. `GET /internal/flop/routing-weights` MUST be bearer-protected by
+with zero DB reads (`SPEC-017 §11b`), exposing `summary` (including
+`sybil_excluded_count`), `miners[]` (capped at `MaxFlopLeaderboardLimit = 2500`,
+with `external_unverified: true` on FLOPMesh-only zero-passive rows), Top-3
+`highlights`, 7-day `race`, `methodology`, optional `sources[]`, and explicit
+coverage counts (`total_indexed`, `sybil_filtered`, `eligible_count`,
+`active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. The unified
+`GET /v1/stats/genesis-leaderboard` endpoint caps combined rows at
+`UnifiedLeaderboardLimit = 2500`. `GET /internal/flop/routing-weights` MUST be bearer-protected by
 `GatewayInternalBearerMatches` and assign `2.0` weight to claimed clean
 unclustered miners, `1.0` default, and `0.0` (`excluded: true`) to opted-out or
 wash-flagged miners.

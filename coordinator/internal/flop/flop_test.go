@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -799,9 +801,12 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	sybAddr, _, _ := testMinerKey(t, "ms-sybil")
 	organicOpAddr, _, _ := testMinerKey(t, "ms-organic-op")
 
-	var gotUA string
-	failDir := false
-	failNetMap := false
+	var (
+		uaMu       sync.Mutex
+		gotUA      string
+		failDir    atomic.Bool
+		failNetMap atomic.Bool
+	)
 	curTime := now
 
 	fsBody, _ := json.Marshal(CatalogSnapshot{
@@ -849,13 +854,15 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uaMu.Lock()
 		gotUA = r.Header.Get("User-Agent")
+		uaMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/firstset":
 			_, _ = w.Write(fsBody)
 		case "/dir":
-			if failDir {
+			if failDir.Load() {
 				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
@@ -863,7 +870,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		case "/mesh":
 			_, _ = w.Write(meshBody)
 		case "/netmap":
-			if failNetMap {
+			if failNetMap.Load() {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -875,7 +882,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	defer srv.Close()
 
 	// Cold-start failure on configured network-map must fail closed (never award points without Sybil feed).
-	failNetMap = true
+	failNetMap.Store(true)
 	coldSvc := NewService(Config{
 		CatalogURL:            srv.URL + "/firstset",
 		DirectoryURL:          srv.URL + "/dir",
@@ -889,7 +896,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	if err := coldSvc.Refresh(context.Background()); err == nil {
 		t.Fatal("expected cold-start Refresh to fail closed when network-map is unavailable")
 	}
-	failNetMap = false
+	failNetMap.Store(false)
 
 	// Reject ok=false or empty network-map payloads.
 	if err := validateNetworkMapPayload(FlopMeshNetworkMap{OK: false}); err == nil {
@@ -930,17 +937,22 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	}
 	if got := svc.store.(*MemoryStore).ledger; len(got) > 0 {
 		var fsCount int
+		var fsEntry LedgerEntry
 		for _, e := range got {
 			if e.PubkeyHex == fsPubHex && e.Track == TrackPassivePioneer {
 				fsCount++
+				fsEntry = e
 			}
 		}
-		if fsCount != 1 {
-			t.Fatalf("expected existing v1 same-day ledger row not to double-award under v2, got %d entries", fsCount)
+		if fsCount != 1 || fsEntry.PointsMicro != 2*PointsMicroPerPoint || fsEntry.PolicyVersion != StrictPolicyVersion {
+			t.Fatalf("expected existing v1 same-day row untouched (count=1, 2 pts, %s), got count=%d entry=%+v", StrictPolicyVersion, fsCount, fsEntry)
 		}
 	}
-	if gotUA != CoordinatorUserAgent {
-		t.Fatalf("User-Agent = %q, want %q", gotUA, CoordinatorUserAgent)
+	uaMu.Lock()
+	seenUA := gotUA
+	uaMu.Unlock()
+	if seenUA != CoordinatorUserAgent {
+		t.Fatalf("User-Agent = %q, want %q", seenUA, CoordinatorUserAgent)
 	}
 	lb, err := svc.Snapshot()
 	if err != nil {
@@ -974,8 +986,8 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 
 	// Second refresh within MaxFallbackAge (and MaxSybilFallbackAge=1h) with directory returning 502
 	// and network-map returning 503 -> both reuse non-expired fallback snapshots and keep sybAddr excluded.
-	failDir = true
-	failNetMap = true
+	failDir.Store(true)
+	failNetMap.Store(true)
 	curTime = curTime.Add(30 * time.Minute)
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("fallback Refresh failed: %v", err)
@@ -1003,7 +1015,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		t.Fatal("expected Refresh to fail closed once Sybil network-map fallback exceeds MaxSybilFallbackAge")
 	}
 	// Restore network-map; refresh past MaxFallbackAge (2h) drops expired directory fallback and reports fallback_expired.
-	failNetMap = false
+	failNetMap.Store(false)
 	curTime = curTime.Add(2 * time.Hour)
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("expired fallback Refresh failed: %v", err)

@@ -167,6 +167,7 @@ func publicOnlyDialContext(dialer *net.Dialer) func(ctx context.Context, network
 var defaultCatalogHTTPClient = &http.Client{
 	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
+		Proxy:           nil, // Prevent proxy env vars from bypassing publicOnlyDialContext.
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		DialContext:     publicOnlyDialContext(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}),
 	},
@@ -193,8 +194,10 @@ func validateExternalURL(raw string) error {
 	if host == "" {
 		return errors.New("URL host is required")
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return errors.New("loopback host blocked")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home.arpa") {
+		return errors.New("internal or loopback host blocked")
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if !isPublicIP(ip) {
@@ -294,6 +297,9 @@ func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst a
 
 // BuildSybilExclusionSet extracts canonical SS58 pubkey hexes from FLOPMesh network-map
 // without falsely flagging mostly-organic operators or trusting self-claimed operator names.
+// Upstream excludedSybilOperators entries carry only sampleSs58 (no member list) and
+// closedLoopClusters[].topMiners is capped upstream, so this complements (never replaces)
+// our Firstset wash-outlier, burst-wash, and cluster-cap defenses.
 func BuildSybilExclusionSet(netMap *FlopMeshNetworkMap) SybilExclusionSet {
 	out := SybilExclusionSet{
 		Pubkeys: make(map[string]string),

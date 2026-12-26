@@ -1055,6 +1055,14 @@ test("bounded runtime unwraps utility.forceBatch, batch, and batchAll in close()
                 event: {
                   section: "computeChannel",
                   method: "Settled",
+                  data: ["0x" + "99".repeat(32), "500", "0", "1", { isTrue: true }],
+                },
+              },
+              {
+                phase: { asApplyExtrinsic: { toNumber: () => 0 } },
+                event: {
+                  section: "computeChannel",
+                  method: "Settled",
                   data: ["0x" + "11".repeat(32), "1000", "0", "42", { isTrue: true }],
                 },
               },
@@ -1184,6 +1192,14 @@ test("bounded runtime unwraps utility.forceBatch, batch, and batchAll in close()
         query: {
           system: {
             events: async () => [
+              {
+                phase: { asApplyExtrinsic: { toNumber: () => 0 } },
+                event: {
+                  section: "computeChannel",
+                  method: "Settled",
+                  data: ["0x" + "99".repeat(32), "500", "0", "1", { isTrue: true }],
+                },
+              },
               {
                 phase: { asApplyExtrinsic: { toNumber: () => 0 } },
                 event: {

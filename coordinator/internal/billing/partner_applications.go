@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS partner_applications (
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS partner_application_terms (
+    application_id INTEGER NOT NULL,
+    terms_version TEXT NOT NULL,
+    accepted_at_utc TEXT NOT NULL,
+    PRIMARY KEY (application_id, terms_version)
+);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_partner_applications_open ON partner_applications(account_id, path) WHERE status <> 'rejected';
 CREATE INDEX IF NOT EXISTS idx_partner_applications_status ON partner_applications(status, id);
 `
@@ -120,24 +126,25 @@ type PartnerApproval struct {
 }
 
 // invisibleApplicationRunes render as nothing: fillers, zero-width spaces and
-// tag characters. The zero-width joiners stay allowed, because emoji and some
-// scripts need them.
+// tag characters. Zero-width joiners and variation selectors are kept, because
+// emoji and some scripts need them.
 var invisibleApplicationRunes = &unicode.RangeTable{
 	R16: []unicode.Range16{
 		{Lo: 0x00ad, Hi: 0x00ad, Stride: 1}, {Lo: 0x034f, Hi: 0x034f, Stride: 1}, {Lo: 0x115f, Hi: 0x1160, Stride: 1},
-		{Lo: 0x17b4, Hi: 0x17b5, Stride: 1}, {Lo: 0x180b, Hi: 0x180f, Stride: 1}, {Lo: 0x200b, Hi: 0x200b, Stride: 1},
+		{Lo: 0x17b4, Hi: 0x17b5, Stride: 1}, {Lo: 0x200b, Hi: 0x200b, Stride: 1},
 		{Lo: 0x2028, Hi: 0x2029, Stride: 1}, {Lo: 0x2060, Hi: 0x206f, Stride: 1}, {Lo: 0x2800, Hi: 0x2800, Stride: 1},
 		{Lo: 0x3164, Hi: 0x3164, Stride: 1}, {Lo: 0xfeff, Hi: 0xfeff, Stride: 1}, {Lo: 0xffa0, Hi: 0xffa0, Stride: 1},
 		{Lo: 0xfff0, Hi: 0xfffb, Stride: 1},
 	},
-	R32:         []unicode.Range32{{Lo: 0xe0000, Hi: 0xe0fff, Stride: 1}},
+	R32:         []unicode.Range32{{Lo: 0xe0000, Hi: 0xe00ff, Stride: 1}},
 	LatinOffset: 1,
 }
 
-// cleanApplicationText trims s and reports whether it is minLen..maxLen
-// characters of visible text, with a letter or digit unless it may be empty.
-// Line breaks are allowed only when multiline. Control, text-direction and
-// invisible characters could disguise what an operator reads.
+// cleanApplicationText returns s as visible plain text: tabs become spaces, and
+// text-direction and invisible characters, which could disguise what an
+// operator reads, are dropped. It reports false for other control characters, a
+// length outside minLen..maxLen, or a required text without a letter or digit.
+// Line breaks are allowed only when multiline.
 func cleanApplicationText(s string, minLen, maxLen int, multiline bool) (string, bool) {
 	if !utf8.ValidString(s) {
 		return "", false
@@ -145,18 +152,21 @@ func cleanApplicationText(s string, minLen, maxLen int, multiline bool) (string,
 	if multiline {
 		s = strings.ReplaceAll(s, "\r\n", "\n")
 	}
-	s = strings.TrimSpace(s)
-	if n := utf8.RuneCountInString(s); n < minLen || n > maxLen {
-		return "", false
-	}
-	readable := minLen == 0
-	for _, r := range s {
-		if (unicode.IsControl(r) && (r != '\n' || !multiline)) || unicode.In(r, unicode.Bidi_Control, invisibleApplicationRunes) {
-			return "", false
+	readable, allowed := minLen == 0, true
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t':
+			return ' '
+		case unicode.In(r, unicode.Bidi_Control, invisibleApplicationRunes):
+			return -1
+		case unicode.IsControl(r) && (r != '\n' || !multiline):
+			allowed = false
 		}
 		readable = readable || unicode.IsLetter(r) || unicode.IsDigit(r)
-	}
-	return s, readable
+		return r
+	}, s))
+	n := utf8.RuneCountInString(s)
+	return s, allowed && readable && n >= minLen && n <= maxLen
 }
 
 func (f PartnerApplicationForm) normalize() (PartnerApplicationForm, error) {
@@ -170,7 +180,9 @@ func (f PartnerApplicationForm) normalize() (PartnerApplicationForm, error) {
 		*dst, valid = v, valid && ok
 	}
 	clean(&f.TermsVersion, 1, 32, false)
-	clean(&f.Company, 2, 120, false)
+	clean(&f.Company, 1, 120, false)
+	// An address needs no joiners, and they can hide in one.
+	f.Website = strings.NewReplacer("\u200c", "", "\u200d", "").Replace(f.Website)
 	clean(&f.Website, 0, 200, false)
 	clean(&f.Contact, 3, 200, false)
 	clean(&f.Description, 1, 1000, true)
@@ -240,6 +252,9 @@ func (s *Store) SubmitPartnerApplication(ctx context.Context, accountID string, 
 				form.Company, form.Website, form.Contact, form.Description, form.ExpectedVolume, form.TermsVersion, stamp, openID); err != nil {
 				return fmt.Errorf("partner application: update: %w", err)
 			}
+			if err := recordPartnerTermsTx(ctx, conn, openID, form.TermsVersion, stamp); err != nil {
+				return err
+			}
 			out, err = getPartnerApplicationQ(ctx, conn, openID)
 			return err
 		}
@@ -262,6 +277,9 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		if err != nil {
 			return fmt.Errorf("partner application: id: %w", err)
 		}
+		if err := recordPartnerTermsTx(ctx, conn, id, form.TermsVersion, stamp); err != nil {
+			return err
+		}
 		out, err = getPartnerApplicationQ(ctx, conn, id)
 		return err
 	})
@@ -269,6 +287,15 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		return PartnerApplicationStatus{}, err
 	}
 	return out.PartnerApplicationStatus, nil
+}
+
+// recordPartnerTermsTx keeps when an application first accepted each terms
+// version, because an update replaces the version on the application itself.
+func recordPartnerTermsTx(ctx context.Context, conn *sql.Conn, id int64, version, stamp string) error {
+	if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO partner_application_terms (application_id,terms_version,accepted_at_utc) VALUES (?,?,?)`, id, version, stamp); err != nil {
+		return fmt.Errorf("partner application: record terms: %w", err)
+	}
+	return nil
 }
 
 // PartnerApplicationsFor returns the account's latest application on each path.
@@ -393,13 +420,17 @@ func (s *Store) decidePartnerApplication(ctx context.Context, id int64, status, 
 
 // closeApplicationOfEnrolledPartnerTx marks the account's Unlimited application
 // in review as approved on the partner's terms, for a partner an operator
-// created directly. Without it that application could only be rejected.
-func closeApplicationOfEnrolledPartnerTx(ctx context.Context, conn *sql.Conn, p Partner) error {
+// created or switched on directly. Without it that application could only be
+// rejected. A partner that is off or has no share leaves it in review.
+func closeApplicationOfEnrolledPartnerTx(ctx context.Context, conn *sql.Conn, p Partner, now time.Time) error {
+	if !p.Enabled || p.UnlimitedShareBps < 1 {
+		return nil
+	}
 	if _, err := conn.ExecContext(ctx, `
 UPDATE partner_applications
    SET status='approved', partner_code=?1, share_bps=?2, term_days=?3, decided_by='operator', decision_note='enrolled directly', decided_at_utc=?4, updated_at_utc=?4
  WHERE account_id=?5 AND path='unlimited' AND status='in_review'`,
-		p.Code, p.UnlimitedShareBps, p.AttributionTermDays, p.CreatedAtUTC, p.AccountID); err != nil {
+		p.Code, p.UnlimitedShareBps, p.AttributionTermDays, utcNow(now).Format(time.RFC3339Nano), p.AccountID); err != nil {
 		return fmt.Errorf("partner application: close for enrolled partner: %w", err)
 	}
 	return nil

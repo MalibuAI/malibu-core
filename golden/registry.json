@@ -436,7 +436,8 @@
         "billing.sqlite:partners",
         "billing.sqlite:partner_attributions",
         "billing.sqlite:partner_payouts",
-        "billing.sqlite:partner_applications"
+        "billing.sqlite:partner_applications",
+        "billing.sqlite:partner_application_terms"
       ],
       "owner_files": [
         "coordinator/internal/billing/affiliate.go",

@@ -34,6 +34,9 @@ func TestPartnerApplicationResellerIsAcceptedAtOnce(t *testing.T) {
 	if got.Contact != fixed.Contact || got.TermsVersion != "2027-02-01" || got.Status != PartnerApplicationAccepted || got.UpdatedAtUTC == got.CreatedAtUTC || uQ(t, s, `SELECT COUNT(*) FROM partner_applications`) != 1 {
 		t.Fatalf("%+v", got)
 	}
+	if n := uQ(t, s, `SELECT COUNT(*) FROM partner_application_terms WHERE application_id=1`); n != 2 {
+		t.Fatal("accepted terms versions kept", n)
+	}
 	// It enrolls nobody and cannot be decided.
 	if uQ(t, s, `SELECT COUNT(*) FROM partners`) != 0 || uQ(t, s, `SELECT COUNT(*) FROM affiliate_profiles`) != 0 {
 		t.Fatal("reseller application changed partner state")
@@ -174,11 +177,8 @@ func TestPartnerApplicationValidation(t *testing.T) {
 		"generated code":  func(f *PartnerApplicationForm) { f.PreferredCode = "mb0000000a" },
 		"control":         func(f *PartnerApplicationForm) { f.Company = "a\x1bb" },
 		"newline in name": func(f *PartnerApplicationForm) { f.Company = "a\nb" },
-		"text direction":  func(f *PartnerApplicationForm) { f.Website = "a\u202egpj.exe" },
 		"zero width":      func(f *PartnerApplicationForm) { f.Company = "\u200b\u200b" },
-		"hidden inside":   func(f *PartnerApplicationForm) { f.Website = "bot\u2060co.example" },
 		"hangul filler":   func(f *PartnerApplicationForm) { f.Company = "\u3164\u3164" },
-		"tag text":        func(f *PartnerApplicationForm) { f.Description = "ok\U000e0041" },
 		"only joiners":    func(f *PartnerApplicationForm) { f.Company = "\u200d\u200d" },
 		"bad utf8":        func(f *PartnerApplicationForm) { f.Company = "ab\xff" },
 	} {
@@ -197,6 +197,11 @@ func TestPartnerApplicationValidation(t *testing.T) {
 	f.Company = "Žalias Ąžuolas 株式会社 نمی\u200cخواهم 👩\u200d💻"
 	if got, err := s.SubmitPartnerApplication(ctx, "pa", f, now); err != nil || got.Company != f.Company {
 		t.Fatal("unicode name", got.Company, err)
+	}
+	// Pasted tabs and hidden characters are cleaned up, not refused.
+	f.Company, f.Website, f.Description = "鑫", "a\u202egpj\u2060.exa\u200dmple", "one\ttwo\U000e0041\nthree"
+	if got, err := s.SubmitPartnerApplication(ctx, "pb", f, now); err != nil || got.Company != "鑫" || got.Website != "agpj.example" || got.Description != "one two\nthree" {
+		t.Fatalf("%q %q %q %v", got.Company, got.Website, got.Description, err)
 	}
 }
 
@@ -271,5 +276,31 @@ func TestPartnerApplicationClosedByDirectEnrollment(t *testing.T) {
 	}
 	if other, err := s.PartnerApplicationsFor(ctx, "pb"); err != nil || other[0].Status != PartnerApplicationInReview {
 		t.Fatal("another account's application changed", other, err)
+	}
+}
+
+// A partner that is off or has no share leaves the application in review until
+// the operator switches it on.
+func TestPartnerApplicationWaitsForActivePartner(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	_, err := s.SubmitPartnerApplication(ctx, "pa", appForm(PartnerPathUnlimited), now)
+	ok(t, err)
+	status := func() string {
+		apps, err := s.PartnerApplicationsFor(ctx, "pa")
+		ok(t, err)
+		return apps[0].Status
+	}
+	_, err = s.CreatePartner(ctx, Partner{Code: "botco", AccountID: "pa", AttributionTermDays: 90}, now)
+	ok(t, err)
+	on, share := true, 1500
+	_, err = s.UpdatePartner(ctx, "botco", PartnerUpdate{Enabled: &on}, now)
+	ok(t, err)
+	if got := status(); got != PartnerApplicationInReview {
+		t.Fatal("without a share", got)
+	}
+	_, err = s.UpdatePartner(ctx, "botco", PartnerUpdate{UnlimitedShareBps: &share}, now)
+	ok(t, err)
+	if got := status(); got != PartnerApplicationApproved {
+		t.Fatal("active partner", got)
 	}
 }

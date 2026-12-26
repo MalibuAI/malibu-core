@@ -21,7 +21,7 @@ const (
 
 var (
 	partnerAccountIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-	partnerTermsVersionPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,32}$`)
+	partnerTermsVersionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
 )
 
 // IsValidPartnerAccountID reports whether raw matches the safe partner/account ID format.

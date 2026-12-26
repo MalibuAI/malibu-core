@@ -21,7 +21,7 @@ func TestPartnersConfigDefaults(t *testing.T) {
 }
 
 func TestPartnersConfigApplicationTermsVersion(t *testing.T) {
-	for v, valid := range map[string]bool{"": true, "2027-01-05": true, "v 1": false, " v1": false} {
+	for v, valid := range map[string]bool{"": true, "2027-01-05": true, "---": false, "v 1": false, " v1": false} {
 		if err := (PartnersConfig{ApplicationTermsVersion: v}).Validate(); (err == nil) != valid {
 			t.Fatalf("%q: %v", v, err)
 		}

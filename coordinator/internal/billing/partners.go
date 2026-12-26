@@ -166,7 +166,7 @@ func (s *Store) CreatePartner(ctx context.Context, in Partner, now time.Time) (P
 		if out, err = createPartnerTx(ctx, conn, in, now); err != nil {
 			return err
 		}
-		return closeApplicationOfEnrolledPartnerTx(ctx, conn, out)
+		return closeApplicationOfEnrolledPartnerTx(ctx, conn, out, now)
 	})
 	if err != nil {
 		return Partner{}, err
@@ -261,7 +261,7 @@ func (s *Store) UpdatePartner(ctx context.Context, code string, in PartnerUpdate
 			cur.UnlimitedShareBps, cur.AttributionTermDays, enabled, cur.Notes, cur.EnabledSinceUTC, now.Format(time.RFC3339Nano), cur.Code); err != nil {
 			return fmt.Errorf("partner: update: %w", err)
 		}
-		return nil
+		return closeApplicationOfEnrolledPartnerTx(ctx, conn, cur, now)
 	})
 	if err != nil {
 		return Partner{}, err

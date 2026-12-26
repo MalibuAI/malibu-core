@@ -363,7 +363,8 @@ and submit its own partner applications, under the same key, rate, in-flight and
 - **Paths:** `api_reseller` is recorded as `accepted` at once and MUST NOT change
   any price, limit or permission. `unlimited` is recorded as `in_review`.
 - **One per path:** an account holds at most one application per path that is not
-  `rejected`. Submitting `api_reseller` again updates it; on `unlimited` a second
+  `rejected`. Submitting `api_reseller` again updates it, and
+  `partner_application_terms` keeps when each terms version was first accepted; on `unlimited` a second
   submission returns `409 application_exists`, and an enrolled partner gets
   `409 already_partner`.
 - **Decisions** are operator-only (`POST /admin/partners/applications/{id}/approve`
@@ -372,13 +373,18 @@ and submit its own partner applications, under the same key, rate, in-flight and
   share (at least 1 bps) and term; there are no default terms. It MUST create the
   partner and mark the application `approved` in one transaction. Repeating the
   same decision changes nothing; a different one returns
-  `409 application_not_in_review`. Creating the partner directly with
-  `POST /admin/partners` also approves its application in review.
+  `409 application_not_in_review`. A partner the operator creates or changes
+  directly under `/admin/partners` approves its application in review on the
+  partner's terms, once the partner is enabled with a share of at least 1 bps.
+  A later approval with the same terms returns that decision, and one with other
+  terms gets the same `409`.
 - **Operator list:** `GET /admin/partners/applications` returns up to 100, newest
   first, filtered by `status`. `next_before` is the `before` value of the next
   page, or `0` on the last. `applications` is a reserved partner code.
 - **Privacy:** applicants never receive the operator's name or note. Submitted
-  text is plain text without control, text-direction or invisible characters, and clients
+  text is plain text: control characters are refused, and text-direction and
+  invisible characters are removed, except joiners and variation selectors, which
+  some scripts and emoji need. Clients
   MUST NOT render a submitted website as a link.
 
 ### Read-Only Partner Program Stats API

@@ -42,7 +42,7 @@ func (h *Handler) handleSubmitProgramApplication(w http.ResponseWriter, r *http.
 	switch {
 	case err == nil:
 	case errors.Is(err, billing.ErrPartnerApplicationInvalid):
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_application", "Check the application: a field is missing, too long or not allowed for this path")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_application", "Check the application: a field is missing, too long, has unsupported characters or is not allowed for this path")
 		return
 	case errors.Is(err, billing.ErrPartnerApplicationExists):
 		writeError(w, http.StatusConflict, "invalid_request_error", "application_exists", "This account already applied")

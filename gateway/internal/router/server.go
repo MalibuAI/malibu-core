@@ -285,18 +285,19 @@ type Server struct {
 	// error, timeout or 5xx) and that payload stands in for it (see
 	// publicModelsStaleServeWindow); publicModelsFailUntil is the earliest
 	// time of the next background refetch.
-	publicModelsFetchedAt    time.Time
-	publicModelsFailing      bool
-	publicModelsFailUntil    time.Time
-	publicModelsFetchErrors  atomic.Int64
-	publicModelsStaleServed  atomic.Int64
-	publicModelsRouterSt     *routerBackendState
-	publicModelsEHBPEnable   bool
-	publicModelsFlight       *publicModelsFlight
-	publicModelsHintID       string
-	publicModelsHintExpires  time.Time
-	publicModelsHintRouterSt *routerBackendState
-	publicModelsHintEHBP     bool
+	publicModelsFetchedAt     time.Time
+	publicModelsFailing       bool
+	publicModelsFailUntil     time.Time
+	publicModelsFetchErrors   atomic.Int64
+	publicModelsStaleServed   atomic.Int64
+	publicModelsRouterSt      *routerBackendState
+	publicModelsEHBPEnable    bool
+	publicModelsTEESealedOnly bool
+	publicModelsFlight        *publicModelsFlight
+	publicModelsHintID        string
+	publicModelsHintExpires   time.Time
+	publicModelsHintRouterSt  *routerBackendState
+	publicModelsHintEHBP      bool
 
 	coordModelsReasoningMu        sync.RWMutex
 	coordModelsReasoningRefreshMu sync.Mutex
@@ -1118,7 +1119,7 @@ func (s *Server) cachedPublicModelsLocked(now time.Time) ([]byte, bool) {
 	if !now.Before(s.publicModelsExpiresAt) {
 		return nil, false
 	}
-	if s.publicModelsRouterSt != s.routerBackend.currentState() || s.publicModelsEHBPEnable != s.cfg.Features.EHBP.Enabled {
+	if s.publicModelsRouterSt != s.routerBackend.currentState() || s.publicModelsEHBPEnable != s.cfg.Features.EHBP.Enabled || s.publicModelsTEESealedOnly != s.teeSealedOnlyEnabled() {
 		return nil, false
 	}
 	return s.publicModelsPayload, true
@@ -1135,7 +1136,7 @@ func (s *Server) publicModelsStaleUsableLocked(now time.Time) bool {
 	if now.Sub(s.publicModelsFetchedAt) > publicModelsStaleServeWindow {
 		return false
 	}
-	return s.publicModelsRouterSt == s.routerBackend.currentState() && s.publicModelsEHBPEnable == s.cfg.Features.EHBP.Enabled
+	return s.publicModelsRouterSt == s.routerBackend.currentState() && s.publicModelsEHBPEnable == s.cfg.Features.EHBP.Enabled && s.publicModelsTEESealedOnly == s.teeSealedOnlyEnabled()
 }
 
 func writeJSONRawBytes(w http.ResponseWriter, status int, payload []byte) {
@@ -1282,7 +1283,8 @@ func (s *Server) startPublicModelsRefreshLocked(now time.Time, reqID string) {
 	s.publicModelsFlight = flight
 	state := s.routerBackend.currentState()
 	ehbp := s.cfg.Features.EHBP.Enabled
-	go s.runPublicModelsFetch(flight, reqID, state, ehbp)
+	teeSealedOnly := s.teeSealedOnlyEnabled()
+	go s.runPublicModelsFetch(flight, reqID, state, ehbp, teeSealedOnly)
 }
 
 // writeStalePublicModels answers with the last good public listing, marked
@@ -1330,8 +1332,9 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 		s.publicModelsFlight = flight
 		state := s.routerBackend.currentState()
 		ehbp := s.cfg.Features.EHBP.Enabled
+		teeSealedOnly := s.teeSealedOnlyEnabled()
 		s.publicModelsMu.Unlock()
-		s.runPublicModelsFetch(flight, requestID(r), state, ehbp)
+		s.runPublicModelsFetch(flight, requestID(r), state, ehbp, teeSealedOnly)
 	} else {
 		s.publicModelsMu.Unlock()
 	}
@@ -1357,7 +1360,7 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 // runPublicModelsFetch performs one shared public /v1/models fetch and
 // publishes its outcome on flight. It is detached from any caller's context
 // so a single aborted probe cannot poison concurrent followers.
-func (s *Server) runPublicModelsFetch(flight *publicModelsFlight, reqID string, sampledState *routerBackendState, sampledEHBP bool) {
+func (s *Server) runPublicModelsFetch(flight *publicModelsFlight, reqID string, sampledState *routerBackendState, sampledEHBP, sampledTEESealedOnly bool) {
 	var (
 		payload                  []byte
 		errStatus                int
@@ -1392,6 +1395,7 @@ func (s *Server) runPublicModelsFetch(flight *publicModelsFlight, reqID string, 
 			s.publicModelsFailUntil = time.Time{}
 			s.publicModelsRouterSt = sampledState
 			s.publicModelsEHBPEnable = sampledEHBP
+			s.publicModelsTEESealedOnly = sampledTEESealedOnly
 			flight.payload = copied
 		case coordinatorDown && s.publicModelsStaleUsableLocked(now):
 			if !s.publicModelsFailing {
@@ -1483,7 +1487,9 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
-	// must not advertise capabilities.ehbp=false.
+	// must not advertise capabilities.ehbp=false. Always strip any upstream or
+	// stale capabilities.ehbp_required; the gateway re-annotates it once below
+	// after public ID rewriting.
 	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled)
 	normalizeModelsResponse(body)
 	annotateModelServingPrecision(body)
@@ -1496,6 +1502,9 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDsWithPolicy(body, &disclosure, s.policy())
+	}
+	if s.cfg.Features.EHBP.Enabled {
+		annotateModelsEHBPRequired(body, s.modelEntryRequiresEHBP)
 	}
 	annotateModelReasoningAliases(body)
 	if poolID == "" && !authn.Demo && authn.WalletSession == nil && authn.Bearer == nil {
@@ -1658,17 +1667,38 @@ func stripModelsEHBPCapability(body map[string]any, ehbpEnabled bool) {
 		if !ok {
 			continue
 		}
-		caps, ok := model["capabilities"].(map[string]any)
+		if caps, ok := model["capabilities"].(map[string]any); ok {
+			if !ehbpEnabled {
+				delete(caps, "ehbp")
+			} else if enabled, ok := caps["ehbp"].(bool); !ok || !enabled {
+				delete(caps, "ehbp")
+			}
+			// Gateway-owned: never let upstream or stale entries advertise ehbp_required.
+			delete(caps, "ehbp_required")
+		}
+	}
+}
+
+func annotateModelsEHBPRequired(body map[string]any, modelRequiresEHBP func(string) bool) {
+	if modelRequiresEHBP == nil {
+		return
+	}
+	data, _ := body["data"].([]any)
+	for _, entry := range data {
+		model, ok := entry.(map[string]any)
 		if !ok {
 			continue
 		}
-		if !ehbpEnabled {
-			delete(caps, "ehbp")
+		id, _ := model["id"].(string)
+		if !modelRequiresEHBP(id) {
 			continue
 		}
-		if enabled, ok := caps["ehbp"].(bool); !ok || !enabled {
-			delete(caps, "ehbp")
+		caps, ok := model["capabilities"].(map[string]any)
+		if !ok {
+			caps = map[string]any{}
+			model["capabilities"] = caps
 		}
+		caps["ehbp_required"] = true
 	}
 }
 
@@ -1997,6 +2027,8 @@ func sanitizeModelCapabilities(value any) (any, bool) {
 	if ehbpCap, ok := raw["ehbp"].(bool); ok && ehbpCap {
 		out["ehbp"] = true
 	}
+	// ehbp_required is gateway-owned and intentionally excluded here so an
+	// upstream coordinator response cannot spoof it.
 	if customTools, ok := raw["custom_tools"].(bool); ok && customTools {
 		out["custom_tools"] = true
 	}

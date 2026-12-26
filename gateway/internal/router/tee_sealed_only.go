@@ -57,6 +57,31 @@ func (s *Server) teeSealedOnlyEnabled() bool {
 	return s != nil && s.cfg.Features.EHBP.TEESealedOnly
 }
 
+// modelEntryRequiresEHBP reports whether a listed GET /v1/models ID refuses
+// plaintext requests with 400 ehbp_required when features.ehbp.enabled is on.
+// Reuses the same pure (no-I/O) checks as modelRequiresSealedTEE without
+// calling resolveReasoningModelAlias, which may fetch coordinator metadata.
+func (s *Server) modelEntryRequiresEHBP(id string) bool {
+	if s == nil || !s.cfg.Features.EHBP.Enabled {
+		return false
+	}
+	if s.resolvesToGatedModelNoIO(id) {
+		return true
+	}
+	if !s.teeSealedOnlyEnabled() {
+		return false
+	}
+	if isTEESlug(id) {
+		return true
+	}
+	if s.routerBackend != nil {
+		if m, ok := s.routerBackend.matchModel(id); ok && modelConfigIsTEEOnly(m) {
+			return true
+		}
+	}
+	return false
+}
+
 // modelRequiresSealedTEE reports whether a plaintext request for model must be
 // refused: features.ehbp.tee_sealed_only is on and the name is a -tee slug,
 // or it resolves (directly or through a reasoning alias) to a TEE-only route.
@@ -231,10 +256,9 @@ func (s *Server) fetchUpstreamEvidence(ctx context.Context, m config.RouterBacke
 	return http.StatusOK, body, nil
 }
 
-// resolvesToGatedModel reports whether model names a gated-key model
-// directly, through a models-configuration alias, or through a reasoning
-// alias. Such a model is served only by its tee-router route.
-func (s *Server) resolvesToGatedModel(ctx context.Context, model string) bool {
+// resolvesToGatedModelNoIO checks the gated-key model list using only local
+// in-memory state (never calling resolveReasoningModelAlias or doing network I/O).
+func (s *Server) resolvesToGatedModelNoIO(model string) bool {
 	if gatedkey.ModelListed(model) {
 		return true
 	}
@@ -250,6 +274,19 @@ func (s *Server) resolvesToGatedModel(ctx context.Context, model string) bool {
 	// coordinator listing would resolve it.
 	if base, _, ok := config.ParseReasoningEffortAlias(model); ok && gatedkey.ModelListed(base) {
 		return true
+	}
+	return false
+}
+
+// resolvesToGatedModel reports whether model names a gated-key model
+// directly, through a models-configuration alias, or through a reasoning
+// alias. Such a model is served only by its tee-router route.
+func (s *Server) resolvesToGatedModel(ctx context.Context, model string) bool {
+	if s.resolvesToGatedModelNoIO(model) {
+		return true
+	}
+	if s == nil {
+		return false
 	}
 	if base, _, ok := s.resolveReasoningModelAlias(ctx, model); ok {
 		if gatedkey.ModelListed(base) {

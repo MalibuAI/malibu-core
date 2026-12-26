@@ -147,7 +147,9 @@ func validPartnerTerms(bps, termDays int, notes string) bool {
 
 // NormalizePartnerCode applies the affiliate code rules (3-32 characters,
 // [a-z0-9_-], what the Console keeps) and refuses codes shaped like generated
-// default affiliate codes.
+// default affiliate codes or the reserved "channel" route segment. Only
+// CreatePartner calls this, so existing rows are never broken during reads or
+// attribution reconciliation.
 func NormalizePartnerCode(raw string) (string, error) {
 	code, err := NormalizeReferralCode(raw)
 	if err != nil || code == "channel" || partnerGeneratedCodePattern.MatchString(code) {

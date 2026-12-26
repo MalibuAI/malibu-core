@@ -214,9 +214,13 @@ func TestPartnerChannelSummaryReconciliationAndPrivacy(t *testing.T) {
 	if got.CryptoPAYGCredits != 12_000_000 {
 		t.Fatalf("crypto_payg_credits=%d, want 12000000", got.CryptoPAYGCredits)
 	}
-	if got.StripePAYGGrossCredits != 25_000_000 || got.StripePAYGRefundedCredits != 9_000_000 || got.StripePAYGDisputedCredits != 7_000_000 || got.StripePAYGNetCredits != 13_000_000 {
-		t.Fatalf("stripe=gross:%d refunded:%d disputed:%d net:%d, want 25M/9M/7M/13M",
-			got.StripePAYGGrossCredits, got.StripePAYGRefundedCredits, got.StripePAYGDisputedCredits, got.StripePAYGNetCredits)
+	if got.StripePAYGGrossCredits != 25_000_000 || got.StripePAYGRefundedCredits != 9_000_000 || got.StripePAYGRefundDeferredCredits != 4_000_000 || got.StripePAYGDisputedCredits != 7_000_000 || got.StripePAYGNetCredits != 13_000_000 {
+		t.Fatalf("stripe=gross:%d refunded:%d deferred:%d disputed:%d net:%d, want 25M/9M/4M/7M/13M",
+			got.StripePAYGGrossCredits, got.StripePAYGRefundedCredits, got.StripePAYGRefundDeferredCredits, got.StripePAYGDisputedCredits, got.StripePAYGNetCredits)
+	}
+	if got.StripePAYGGrossCredits-(got.StripePAYGRefundedCredits-got.StripePAYGRefundDeferredCredits)-got.StripePAYGDisputedCredits != got.StripePAYGNetCredits {
+		t.Fatalf("stripe fields do not reconcile: gross=%d refunded=%d deferred=%d disputed=%d net=%d",
+			got.StripePAYGGrossCredits, got.StripePAYGRefundedCredits, got.StripePAYGRefundDeferredCredits, got.StripePAYGDisputedCredits, got.StripePAYGNetCredits)
 	}
 	// active_paid: buyer_2 + checkout = 2; trial_only: buyer_3 = 1 (buyer_4 incomplete excluded).
 	if got.UnlimitedActivePaidAccounts != 2 || got.UnlimitedTrialAccounts != 1 {

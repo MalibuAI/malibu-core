@@ -21,6 +21,11 @@ const (
 
 var partnerAccountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
+// IsValidPartnerAccountID reports whether raw matches the safe partner/account ID format.
+func IsValidPartnerAccountID(raw string) bool {
+	return partnerAccountIDPattern.MatchString(raw)
+}
+
 // PartnerWholesaleAccountConfig configures an optional wholesale or house-pool
 // account tracked in GET /admin/partners/channel.
 type PartnerWholesaleAccountConfig struct {

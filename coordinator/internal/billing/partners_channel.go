@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 const (
@@ -31,8 +33,9 @@ const (
 var ErrPartnerChannelInvalidWholesale = errors.New("partner channel: invalid wholesale account")
 
 // ValidateWholesaleAccountID reports whether raw matches the safe account ID format.
+// Delegates to config.IsValidPartnerAccountID so config and runtime share one rule.
 func ValidateWholesaleAccountID(raw string) bool {
-	return unlimitedAccountIDPattern.MatchString(raw)
+	return config.IsValidPartnerAccountID(raw)
 }
 
 // PartnerWholesaleAccountSpec identifies a tracked wholesale or house-pool
@@ -133,10 +136,11 @@ type PartnerChannelOverview struct {
 	EnrolledPartnersCount         int                          `json:"enrolled_partners_count"`
 	UniquePayingBuyers            int                          `json:"unique_paying_buyers"`
 	CryptoPAYGCredits             int64                        `json:"crypto_payg_credits"`
-	StripePAYGGrossCredits        int64                        `json:"stripe_payg_gross_credits"`
-	StripePAYGRefundedCredits     int64                        `json:"stripe_payg_refunded_credits"`
-	StripePAYGDisputedCredits     int64                        `json:"stripe_payg_disputed_credits"`
-	StripePAYGNetCredits          int64                        `json:"stripe_payg_net_credits"`
+	StripePAYGGrossCredits          int64                        `json:"stripe_payg_gross_credits"`
+	StripePAYGRefundedCredits       int64                        `json:"stripe_payg_refunded_credits"`
+	StripePAYGRefundDeferredCredits int64                        `json:"stripe_payg_refund_deferred_credits"`
+	StripePAYGDisputedCredits       int64                        `json:"stripe_payg_disputed_credits"`
+	StripePAYGNetCredits            int64                        `json:"stripe_payg_net_credits"`
 	UnlimitedTrialAccounts        int                          `json:"unlimited_trial_accounts"`
 	UnlimitedActivePaidAccounts   int                          `json:"unlimited_active_paid_accounts"`
 	UnlimitedTrialCents           int64                        `json:"unlimited_trial_cents"`
@@ -581,6 +585,7 @@ SELECT ea.referrer_account_id,
 SELECT ea.referrer_account_id,
        COALESCE(SUM(sp.credited_credits), 0),
        COALESCE(SUM(sp.refunded_credits), 0),
+       COALESCE(SUM(sp.refund_deferred_credits), 0),
        COALESCE(SUM(`+stripeDisputeExpr+`), 0),
        COALESCE(SUM(`+stripeNetExpr+`), 0)
   FROM prepaid_stripe_payments sp
@@ -593,13 +598,14 @@ SELECT ea.referrer_account_id,
 		}
 		for rows.Next() {
 			var ref string
-			var gross, refunded, disputed, net int64
-			if err := rows.Scan(&ref, &gross, &refunded, &disputed, &net); err != nil {
+			var gross, refunded, refundDeferred, disputed, net int64
+			if err := rows.Scan(&ref, &gross, &refunded, &refundDeferred, &disputed, &net); err != nil {
 				rows.Close()
 				return PartnerChannelOverview{}, err
 			}
 			out.StripePAYGGrossCredits += gross
 			out.StripePAYGRefundedCredits += refunded
+			out.StripePAYGRefundDeferredCredits += refundDeferred
 			out.StripePAYGDisputedCredits += disputed
 			out.StripePAYGNetCredits += net
 			if acc, ok := byAccount[ref]; ok {

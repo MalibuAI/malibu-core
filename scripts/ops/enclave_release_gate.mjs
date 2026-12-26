@@ -513,14 +513,15 @@ export function measureTarget(bytes, { reference = null, expectInstanceId = '' }
     const log = replayRtmr3(tcb.event_log);
     if (log.composeHash !== out.composeHash) tfail('Worker.Info event_log compose-hash differs from sha256(app_compose)');
     if (lowerHex(tcb.rtmr3, HEX96) !== log.rtmr3) tfail('Worker.Info event_log RTMR3 replay does not match rtmr3');
-    const instanceId = lowerHex(doc.instance_id, /^[0-9a-f]+$/) || '';
-    if (log.instanceId && instanceId !== log.instanceId) tfail('Worker.Info instance_id differs from its event log');
+    const instanceId = log.instanceId || '';
+    if (doc.instance_id !== undefined && lowerHex(doc.instance_id, /^[0-9a-f]+$/) !== instanceId) tfail('Worker.Info instance_id differs from its event log');
     checkInstance(instanceId, expectInstanceId);
     const appId = lowerHex(doc.app_id, HEX40) || '';
     if (log.appId && appId !== log.appId) tfail('Worker.Info app_id differs from its event log');
     const image = ['mrtd', 'rtmr0', 'rtmr1', 'rtmr2'].every((k) => lowerHex(tcb[k], HEX96))
       ? { mrtd: tcb.mrtd.toLowerCase(), rtmr0: tcb.rtmr0.toLowerCase(), rtmr1: tcb.rtmr1.toLowerCase(), rtmr2: tcb.rtmr2.toLowerCase() } : null;
-    checkIdentity({ appId: log.appId || appId, keyProviderId: log.keyProviderId, image }, reference);
+    // Identity comes from measured events only, never from the document's own fields.
+    checkIdentity({ appId: log.appId, keyProviderId: log.keyProviderId, image }, reference);
     return { ...out, instanceId };
   }
 
@@ -724,7 +725,7 @@ export async function runPublish(opts, log) {
     // The live current release still serves until the switch, unless revoked.
     const liveCurrent = live.releases.find((r) => r.role === 'current' && !revoked.has(r.compose_hash));
     if (!hit.listed || hit.role !== 'current' || signed.version <= Math.max(committed.version, live.version)
-        || (liveCurrent && !findRelease(signed, { composeHash: liveCurrent.compose_hash, confinementHash: liveCurrent.confinement_hashes[0] }).listed)) {
+        || (liveCurrent && !liveCurrent.confinement_hashes.every((c) => findRelease(signed, { composeHash: liveCurrent.compose_hash, confinementHash: c }).listed))) {
       fail(EXIT.PUBLISH, 'the signed manifest must list the target as current, keep the live current release, and raise the version');
     }
     version = signed.version;
@@ -854,6 +855,9 @@ export function parseArgs(argv) {
   if (o.testReleaseHex || o.testDenyHex || o.testSignerPins || o.testVerifier) {
     if (!loopback) fail(EXIT.USAGE, 'test options are accepted only with a loopback --manifest-url');
     if (o.targetUrl && checkUrl('--target-url', o.targetUrl).protocol !== 'http:') fail(EXIT.USAGE, 'test options are accepted only with a loopback target');
+  }
+  if (o.targetUrl && checkUrl('--target-url', o.targetUrl).protocol === 'http:' && !loopback) {
+    fail(EXIT.USAGE, 'an http:// --target-url is for tests only (with a loopback --manifest-url and throwaway keys)');
   }
   // A loopback manifest is for tests only: it must come with throwaway keys, never the pinned ones,
   // so a replayed (older) signed manifest or deny list can never stand in for the live one.

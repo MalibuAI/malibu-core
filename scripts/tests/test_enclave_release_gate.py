@@ -2,6 +2,7 @@
 """Hermetic tests for scripts/ops/enclave_release_gate.mjs. Throwaway keys only; loopback HTTP."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -184,6 +185,20 @@ class HelperTest(unittest.TestCase):
         self.assertIn("public_tcbinfo", proc.stderr)
         self.fx.extra["/prpc/Worker.Info"] = b'{"a":1,"a":2}'
         self.assertEqual(self.check(*self.target_url()).returncode, 14)
+        # The app-id comes only from the measured event log, never from the document's own field.
+        self.fx.publish([release(self.compose)])
+        doc = json.loads(self.info)
+        tcb = json.loads(doc["tcb_info"])
+        tcb["event_log"] = [e for e in tcb["event_log"] if e.get("event") != "app-id"]
+        acc = bytes(48)
+        for e in tcb["event_log"]:
+            if e["imr"] == 3:
+                acc = hashlib.sha384(acc + bytes.fromhex(e["digest"])).digest()
+        tcb["rtmr3"] = acc.hex()
+        doc["tcb_info"] = json.dumps(tcb)
+        self.fx.extra["/prpc/Worker.Info"] = json.dumps(doc).encode()
+        proc = self.check(*self.target_url())
+        self.assertEqual(proc.returncode, 15, proc.stderr)
 
     def test_explicit_hash_and_compose_confinement(self) -> None:
         self.fx.publish([release("ab" * 32)])
@@ -224,11 +239,20 @@ class HelperTest(unittest.TestCase):
         self.assertIn("throwaway keys", proc.stderr)
         pinned = ["--test-release-pubkey-hex", RELEASE_PUBLIC_KEY_HEX, "--test-denylist-pubkey-hex", DENYLIST_PUBLIC_KEY_HEX]
         self.assertEqual(self.check(*self.target_url(), *pinned, keys=False).returncode, 2)
+        # An http (loopback) target never goes with the live manifest.
+        proc = self.check(*self.target_url(), keys=False, url="https://malibu.tech/.well-known/" + MANIFEST)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("http:// --target-url is for tests only", proc.stderr)
         # Test hooks without throwaway keys are refused too (a target file is not fenced by URL).
         info = self.tmp / "info.json"
         info.write_bytes(self.info if isinstance(self.info, bytes) else self.info.encode())
         proc = self.check("--target-file", str(info), "--test-app-compose-verifier", "/usr/bin/true", keys=False)
         self.assertEqual(proc.returncode, 2)
+        self.assertIn("throwaway keys", proc.stderr)
+        proc = self.check("--target-file", str(info), "--test-app-compose-verifier", "/usr/bin/true", keys=False,
+                          url="https://malibu.tech/.well-known/" + MANIFEST)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("accepted only with a loopback --manifest-url", proc.stderr)
 
 
 if __name__ == "__main__":

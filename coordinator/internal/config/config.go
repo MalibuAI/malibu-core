@@ -4401,6 +4401,9 @@ func (c Config) Validate() error {
 	if err := c.MemberTiers.Validate(); err != nil {
 		return err
 	}
+	if err := c.Partners.Validate(); err != nil {
+		return err
+	}
 	if len(c.Billing.RoutedRateCard) > 0 {
 		// Every rewards key claiming a token, so the result never depends on
 		// map iteration order.

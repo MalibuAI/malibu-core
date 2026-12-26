@@ -242,6 +242,10 @@ function collectSettleCalls(method, channelId, u8aEq, state, depth = 0) {
 }
 
 function findSettleCall(method, channelId, u8aEq) {
+  if (!method || method.section !== "utility" || !BATCH_METHODS.has(method.method)) {
+    // Non-batch calls pass through unchanged so the exact claim verification below handles them.
+    return method ?? null;
+  }
   const state = { matches: [], corrupt: false };
   collectSettleCalls(method, channelId, u8aEq, state);
   return !state.corrupt && state.matches.length === 1 ? state.matches[0] : null;

@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.12.1
+**Version:** 0.13.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.12.1",
+  "version": "0.13.1",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -547,8 +547,14 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
-- 0.12.1 - SPEC-052-R005: `POST /v1/balance/account` refuses a body that is over
-  4 KiB, times out or is cut short, and creates no account for it.
+- 0.13.1 - SPEC-052-R005 (breaking): `POST /v1/balance/account` now refuses a
+  body that is over 4 KiB (`413 request_too_large`), times out (`408 request_body_timeout`),
+  or is cut short (`400 invalid_request_body`), and creates no account for it.
+  Previously, read errors (including bodies over 4 KiB) were ignored, which could
+  create an account without its referral or fail later. An absent body (`nil` or
+  `http.NoBody`) and a complete body that is not the expected JSON still create
+  an account.
+- 0.13.0 - Account closures (SPEC-005 §2.1i): a closed account has no available balance, and card payments are refused with `stripe_account_frozen`. Its open checkouts are expired.
 - 0.12.0 - SPEC-052-R008: 4 failed card payments that the buyer started within 24 hours pause new card checkouts for 24 hours (`card_payments_paused`) and close the open ones. New table `card_payment_failures`.
 - 0.11.1 - SPEC-052-R008: an operator card block (SPEC-005 §2.1g) removes the card rail for one account and refuses card payments with `card_payments_disabled`.
 - 0.11.0 - SPEC-052-R008: started top-ups reserve their amount in the limits, checkout sessions last 35 minutes and their `Idempotency-Key` names one amount and an account's unpaid ones are replaced when needed; an operator can release a disputed card for an account; Unlimited subscription disputes name their card; one refusal code, `stripe_account_frozen`, for checkout and auto-recharge.

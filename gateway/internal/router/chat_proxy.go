@@ -645,44 +645,62 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if len(candidates) == 0 && strings.TrimSpace(chat.Model) != "" {
 		candidates = []string{strings.TrimSpace(chat.Model)}
 	}
-	resolvedCandidates := s.resolveCandidateModelsWithReasoning(upCtx, candidates)
-	// Under X-Malibu-Trust: tee the trust resolution below is the stricter
-	// TEE-only filter and also maps a base model to its -tee route, so the
-	// redundant sort privacy filter must not refuse the base id first.
-	if sortMode == sortModePrivacy && trustTier != trustTierTEE {
-		resolvedCandidates = s.filterPrivacyResolvedCandidates(resolvedCandidates)
-		if len(resolvedCandidates) == 0 {
-			model = chat.Model
-			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
-			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
-			return
-		}
-	}
-	if trustTierRequiresRoutedTier(trustTier) {
-		resolvedCandidates = s.filterTrustResolvedCandidates(resolvedCandidates, trustTier)
-		if len(resolvedCandidates) == 0 {
-			model = chat.Model
-			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
-			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTier))
-			return
-		}
-	}
-	// The free model is served alone: no models[] fallback ever moves a
-	// free request onto a paid model. A free id listed after another
-	// candidate is dropped, so the buyer's paid choices keep working.
-	if len(resolvedCandidates) > 0 && s.isFreeAccessModelID(resolvedCandidates[0].model) {
-		resolvedCandidates = resolvedCandidates[:1]
-	} else if len(resolvedCandidates) > 1 {
-		kept := resolvedCandidates[:0:0]
-		for _, c := range resolvedCandidates {
-			if !s.isFreeAccessModelID(c.model) {
-				kept = append(kept, c)
+	var resolvedCandidates []resolvedChatCandidate
+	isAutoRouted := false
+	if s.autoRoutingEnabled() {
+		for _, c := range candidates {
+			if looksLikeAutoRoutingModel(c) {
+				isAutoRouted = true
+				break
 			}
 		}
-		resolvedCandidates = kept
 	}
-	if len(resolvedCandidates) > 1 {
-		resolvedCandidates = s.sortResolvedCandidateModels(upCtx, resolvedCandidates, sortMode)
+	if isAutoRouted {
+		autoCands, handled := s.resolveAutoRoutingForRequest(w, r, upCtx, p, authn, subject, requestedPrivacy, trustTier, sortMode, clientBody, body, chat, demand)
+		if handled {
+			return
+		}
+		resolvedCandidates = autoCands
+	} else {
+		resolvedCandidates = s.resolveCandidateModelsWithReasoning(upCtx, candidates)
+		// Under X-Malibu-Trust: tee the trust resolution below is the stricter
+		// TEE-only filter and also maps a base model to its -tee route, so the
+		// redundant sort privacy filter must not refuse the base id first.
+		if sortMode == sortModePrivacy && trustTier != trustTierTEE {
+			resolvedCandidates = s.filterPrivacyResolvedCandidates(resolvedCandidates)
+			if len(resolvedCandidates) == 0 {
+				model = chat.Model
+				demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+				writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
+				return
+			}
+		}
+		if trustTierRequiresRoutedTier(trustTier) {
+			resolvedCandidates = s.filterTrustResolvedCandidates(resolvedCandidates, trustTier)
+			if len(resolvedCandidates) == 0 {
+				model = chat.Model
+				demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+				writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTier))
+				return
+			}
+		}
+		// The free model is served alone: no models[] fallback ever moves a
+		// free request onto a paid model. A free id listed after another
+		// candidate is dropped, so the buyer's paid choices keep working.
+		if len(resolvedCandidates) > 0 && s.isFreeAccessModelID(resolvedCandidates[0].model) {
+			resolvedCandidates = resolvedCandidates[:1]
+		} else if len(resolvedCandidates) > 1 {
+			kept := resolvedCandidates[:0:0]
+			for _, c := range resolvedCandidates {
+				if !s.isFreeAccessModelID(c.model) {
+					kept = append(kept, c)
+				}
+			}
+			resolvedCandidates = kept
+		}
+		if len(resolvedCandidates) > 1 {
+			resolvedCandidates = s.sortResolvedCandidateModels(upCtx, resolvedCandidates, sortMode)
+		}
 	}
 	// A buyer-supplied request identity (UUID X-Request-ID or Idempotency-Key)
 	// is a durable dedupe key for exactly one dispatch. Fallback attempts run
@@ -763,9 +781,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			candBody = rewritten
 		}
 		candReq := r
+		if cand.auto != nil {
+			candReq = candReq.WithContext(withAutoRoutingContext(candReq.Context(), cand.auto))
+		}
 		if i > 0 {
 			attemptReqID := origReqID + ":fb:" + strconv.Itoa(i)
-			candReq = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, attemptReqID))
+			candReq = candReq.WithContext(context.WithValue(candReq.Context(), requestIDKey{}, attemptReqID))
 		}
 		var attemptW *fallbackAttemptWriter
 		var ledger *fallbackAttemptLedger
@@ -884,6 +905,12 @@ func (s *Server) dispatchSingleModelChat(
 	}
 	fromRoutedFailover := false
 	if s.routerBackend != nil {
+		if autoRoutingContextFrom(r.Context()) != nil {
+			// Auto-routed requests always stay on the Gateway-pinned /_relay/auto path
+			// and never fall through to the WS pool.
+			s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, body, chat, demand, false, p)
+			return
+		}
 		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
 			writeServiceUnavailable(w, r, writeError)

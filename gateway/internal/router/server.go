@@ -215,6 +215,7 @@ type Server struct {
 	modelSlots        map[string]*modelSlots
 	modelSlotWait     time.Duration
 	routerBackend     *routerBackendManager
+	autoModelsCache   autoModelsCacheState
 	runtimePolicy     atomic.Pointer[RuntimePolicy]
 	runtimePolicyBase *RuntimePolicy
 	policyPollMu      sync.Mutex // serializes PollRuntimePolicyOnce runs
@@ -737,6 +738,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
+	mux.HandleFunc(adminAccountDeletionPath, s.handleAdminAccountDeletion)
+	mux.HandleFunc(adminAccountDeletionLookupPath, s.handleAdminAccountDeletionLookup)
 	mux.HandleFunc("/admin/replication/status", s.handleAdminReplicationStatus)
 	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
 	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
@@ -3387,6 +3390,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// Layer 2 cross-model auto-routing transient/availability codes.
+	"auto_no_available_offers": true, "auto_model_index_unavailable": true,
+	"auto_routing_unavailable": true,
 	// Gated keys: per-account concurrency limit.
 	"gated_key_concurrency_limit": true,
 	// Gated keys: tee-router's safety check briefly unavailable.
@@ -3500,6 +3506,8 @@ var gatewayRetryableByCode = map[string]bool{
 	"support_store_failed":       true,
 	"support_token_failed":       true,
 	"support_unavailable":        true,
+	// SPEC-006 §5.16: nothing was deleted; the same request can be repeated.
+	"account_deletion_unavailable": true,
 	// Transient client upload timeout (HTTP 408): safe to retry on a fresh
 	// connection before any provider work or billing occurred. Distinct from
 	// request_timeout (permanent stream-ceiling cutoff).
@@ -3518,6 +3526,10 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// Layer 2 cross-model auto-routing selector/policy refusals.
+	"auto_invalid_selector": true, "auto_model_not_calibrated": true, "auto_no_model_in_range": true,
+	"auto_over_price_cap": true, "auto_excluded_by_settings": true,
+	"auto_routing_disabled": true, "auto_routing_shadow_only": true,
 	// Gated keys: route allowlist and refusals.
 	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
@@ -3596,7 +3608,9 @@ var gatewayPermanentCodes = map[string]bool{
 	"email_send_failed": true, "email_code_invalid": true, "email_code_expired": true, "email_code_locked": true,
 	"account_link_ambiguous": true,
 	"promo_signin_required":  true,
-	"invalid_request_body":   true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
+	// SPEC-006 §5.16 account deletion refusals.
+	"deletion_not_confirmed": true, "account_deletion_blocked": true, "invalid_account_deletion": true, "deletion_account_not_found": true, "seller_account_deleted": true,
+	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
 	"routed_model_demo_unsupported": true,
@@ -4257,6 +4271,7 @@ func isInternalMacProviderHeader(key string) bool {
 		strings.HasPrefix(lower, "x-malibu-internal-") ||
 		strings.HasPrefix(lower, "x-macprovider-prepaid-") ||
 		strings.HasPrefix(lower, "x-malibu-prepaid-") ||
+		strings.HasPrefix(lower, "x-malibu-auto-") ||
 		lower == "x-malibu-traffic-class" ||
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||

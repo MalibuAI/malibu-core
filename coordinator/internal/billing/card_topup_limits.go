@@ -124,7 +124,8 @@ type CardTopUpReservation struct {
 // ErrCardTopUpDisputedCard when the top-up may not start. id identifies the
 // top-up: the same id again returns the open reservation. It guards new
 // charges only: a payment that already happened is always credited
-// (CreditStripeDeposit never calls it).
+// (CreditStripeDeposit never calls it). A closed account gets
+// ErrStripeAccountFrozen.
 func (s *Store) ReserveCardTopUp(ctx context.Context, id, accountID, options string, credits int64, limits CardTopUpLimits, now time.Time) (CardTopUpReservation, error) {
 	id, accountID = strings.TrimSpace(id), strings.TrimSpace(accountID)
 	if id == "" || accountID == "" || credits <= 0 {
@@ -132,6 +133,11 @@ func (s *Store) ReserveCardTopUp(ctx context.Context, id, accountID, options str
 	}
 	var out CardTopUpReservation
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if closed, err := accountClosedQ(ctx, conn, accountID); err != nil {
+			return err
+		} else if closed {
+			return ErrStripeAccountFrozen
+		}
 		var err error
 		out, err = reserveCardTopUpTx(ctx, conn, id, accountID, "checkout", options, "", credits, limits, now)
 		return err
@@ -209,6 +215,13 @@ func (s *Store) AttachCardTopUpSession(ctx context.Context, id, sessionID string
 SELECT account_id, status, checkout_session_id, amount_credits, session_expires_unix, expires_unix FROM card_topup_reservations WHERE reservation_id = ?`, id).
 			Scan(&accountID, &status, &attached, &credits, &sessionExpires, &expires); err != nil {
 			return fmt.Errorf("prepaid stripe: attach checkout session: %w", err)
+		}
+		// An account closed since the reservation must not get a session that
+		// can be paid; the closure expired only those it could see.
+		if closed, err := accountClosedQ(ctx, conn, accountID); err != nil {
+			return err
+		} else if closed {
+			return ErrStripeAccountFrozen
 		}
 		if attached != "" && attached != sessionID {
 			return errors.New("prepaid stripe: attach checkout session: the reservation has another session")
@@ -553,10 +566,13 @@ func (s *Store) FinishStripeCardLookup(ctx context.Context, paymentIntentID, fin
 		if err := conn.QueryRowContext(ctx, `SELECT card_lookup_tries + 1 FROM prepaid_stripe_payments WHERE payment_intent_id = ?`, paymentIntentID).Scan(&tries); err != nil {
 			return fmt.Errorf("prepaid stripe: card lookup: %w", err)
 		}
+		// A closed account keeps no reference to its card once nothing uses it.
 		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_payments
-   SET card_lookup_tries = ?, card_lookup_next_unix = ?, card_lookup_method_id = CASE WHEN ? THEN '' ELSE card_lookup_method_id END
- WHERE payment_intent_id = ?`, tries, now.Add(stripeCardLookupBackoff(tries)).Unix(), final, paymentIntentID); err != nil {
+   SET card_lookup_tries = ?1, card_lookup_next_unix = ?2,
+       card_lookup_method_id = CASE WHEN ?3 OR (?1 >= ?4 AND EXISTS (SELECT 1 FROM account_closures x WHERE x.account_id = prepaid_stripe_payments.account_id))
+         THEN '' ELSE card_lookup_method_id END
+ WHERE payment_intent_id = ?5`, tries, now.Add(stripeCardLookupBackoff(tries)).Unix(), final, StripeCardLookupMaxTries, paymentIntentID); err != nil {
 			return fmt.Errorf("prepaid stripe: card lookup: %w", err)
 		}
 		return nil

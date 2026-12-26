@@ -458,6 +458,15 @@ func (s *Server) isRoutedHoldInFlight(holdID string) bool {
 	return ok
 }
 
+// resolveRelayBinding derives the measured Relay origin and bearer key under reloadMu.
+func (m *routerBackendManager) resolveRelayBinding() (origin, apiKey string, err error) {
+	m.reloadMu.Lock()
+	baseCopy := append([]config.RouterBackendModelConfig(nil), m.baseModels...)
+	cfgCopy := m.cfg
+	m.reloadMu.Unlock()
+	return resolveMeasuredRelayBinding(cfgCopy, baseCopy)
+}
+
 func (m *routerBackendManager) currentPolicy() *RuntimePolicy {
 	if m != nil && m.policyFn != nil {
 		return m.policyFn()
@@ -934,6 +943,9 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		data = append(data, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
 	}
 	for _, entry := range s.freeAccessModelEntries(created, isDemo, seenExactLower) {
+		data = append(data, entry)
+	}
+	for _, entry := range s.autoRoutingModelEntries(created, isDemo, seenExactLower) {
 		data = append(data, entry)
 	}
 	body["data"] = data
@@ -3419,6 +3431,9 @@ func (s *Server) isUpstreamToWSFailoverEligibleWithPolicy(
 	if s.routerBackend == nil || r == nil || r.Context().Err() != nil {
 		return false
 	}
+	if autoRoutingContextFrom(r.Context()) != nil {
+		return false
+	}
 	if !modelCfg.AllowSpillover || isTEERoutedModel(modelCfg) {
 		return false
 	}
@@ -3646,6 +3661,9 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 		}
 		r = r.WithContext(withFreeAccessAccountRef(r.Context(), ref))
 	}
+	if autoRoutingContextFrom(r.Context()) != nil {
+		allowWSFailover = false
+	}
 	origReqID := requestID(r)
 	wsFailoverAllowed := allowWSFailover && s.isUpstreamToWSFailoverEligibleWithPolicy(r, authn, subject, requestedPrivacy, modelCfg, p)
 	routedReq := r
@@ -3715,6 +3733,14 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	}
 	if ref := freeAccessAccountRefFrom(ctx); ref != "" && isRelayBaseURL(target.baseURL) {
 		req.Header.Set(freeAccessAccountRefHeader, ref)
+	}
+	if ac := autoRoutingContextFrom(ctx); ac != nil && isRelayBaseURL(target.baseURL) {
+		req.Header.Set(autoPinnedModelHeader, ac.PinnedRelaySlug)
+		req.Header.Set(autoSelectorHeader, ac.SelectorCanonical)
+		req.Header.Set(autoReasonHeader, ac.Reason)
+		if ac.ConversationID != "" {
+			req.Header.Set(autoConversationIDHeader, ac.ConversationID)
+		}
 	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -4020,6 +4046,58 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", err.Error())
 			return true
 		}
+	}
+
+	autoCtx := autoRoutingContextFrom(r.Context())
+	var autoMatched *routedUpstreamTarget
+	if autoCtx != nil {
+		// Verify PinnedRelaySlug matches a surviving eligible relay leg before
+		// overwriting targets with the synthetic /_relay/auto endpoint.
+		var matched *routedUpstreamTarget
+		requireZDR := autoCtx.RequireZDR || trustTierFromContext(r.Context()) == trustTierZDR
+		for i := range targets {
+			t := &targets[i]
+			if !isStrictRelayPathURL(t.baseURL) {
+				continue
+			}
+			legOrigin, err := urlOriginString(t.baseURL)
+			if err != nil || legOrigin != autoCtx.RelayOrigin {
+				continue
+			}
+			slug := strings.TrimSpace(t.upstreamID)
+			if slug == "" {
+				slug = strings.TrimSpace(modelCfg.ID)
+			}
+			if slug != autoCtx.PinnedRelaySlug {
+				continue
+			}
+			if requireZDR && !t.zdr {
+				continue
+			}
+			matched = t
+			break
+		}
+		if matched == nil {
+			if requireZDR || trustTierFromContext(r.Context()) != trustTierStandard {
+				demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+				writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTierZDR))
+				return true
+			}
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
+			return true
+		}
+		autoMatched = matched
+		// Pin upstream dispatch to Relay /_relay/auto with the exact resolved
+		// service slug so Coordinator admission, billing, and Relay dispatch agree.
+		pinned := routedUpstreamTarget{
+			baseURL:       strings.TrimRight(autoCtx.RelayOrigin, "/") + "/_relay/auto",
+			apiKey:        autoCtx.RelayAPIKey,
+			upstreamID:    autoCtx.PinnedRelaySlug,
+			headerTimeout: matched.headerTimeout,
+			zdr:           matched.zdr,
+		}
+		targets = []routedUpstreamTarget{pinned}
 	}
 
 	var nativeHints *anthropicNativeHints
@@ -4656,7 +4734,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// unlimited-eligible legs and re-acquire global/model slots.
 	if admitResp.UnlimitedApplied {
 		releaseSlot()
-		targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
+		if autoCtx == nil {
+			targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
+		} else if autoMatched == nil || len(unlimitedTargetsFor([]routedUpstreamTarget{*autoMatched}, totalConfiguredTargets)) == 0 {
+			targets = nil
+		}
 		if len(targets) == 0 {
 			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
@@ -4919,9 +5001,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			return
 		}
-		if freeAccess {
-			// The free service shares the paid model's relay base URL: its
-			// answers never move that URL's breaker or adaptive state.
+		if freeAccess || autoCtx != nil {
+			// The free service shares the paid model's relay base URL, and
+			// auto-routing shares a single /_relay/auto path across all models
+			// (Relay enforces per-leg breakers): never strike the shared URL.
 			return
 		}
 		if status == http.StatusRequestTimeout {
@@ -4989,7 +5072,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 
 	// Seller offers go first (never hedged); failures fall through below.
-	if sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
+	// Auto-routed requests must stay on /_relay/auto and never detour to sellers.
+	if autoCtx == nil && sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
 			rawBody: rawBody, remoteImageCache: remoteImageCache, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
@@ -5319,7 +5403,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				keepThinkingFor(target.upstreamID),
 			)
 			if probeErr == nil {
-				if !freeAccess {
+				if !freeAccess && autoCtx == nil {
 					s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
 				}
 				resp = attemptResp
@@ -5353,8 +5437,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		var errBody []byte
-		// Only 400/413 carry context_length_exceeded payloads; other non-failover 4xx (such as 422) pass nil errBody.
+		// Only 400/413 carry context_length_exceeded payloads; auto-routing reads 422/503 for typed auto_* errors.
 		if (attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context())) ||
+			(autoCtx != nil && (attemptResp.StatusCode == http.StatusUnprocessableEntity || attemptResp.StatusCode == http.StatusServiceUnavailable)) ||
 			attemptResp.StatusCode == http.StatusBadRequest ||
 			attemptResp.StatusCode == http.StatusRequestEntityTooLarge {
 			errBody, _ = io.ReadAll(io.LimitReader(attemptResp.Body, 64<<10))
@@ -5380,6 +5465,30 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				freeRetryAfter = freeAccessUpstreamRetryAfter(retryAfter)
 			}
 			break
+		}
+
+		if autoCtx != nil && len(errBody) > 0 &&
+			(attemptResp.StatusCode == http.StatusUnprocessableEntity || attemptResp.StatusCode == http.StatusServiceUnavailable) {
+			var env relayAutoErrorEnvelope
+			if json.Unmarshal(errBody, &env) == nil && strings.HasPrefix(strings.TrimSpace(env.Error.Code), "auto_") {
+				hadAnyAttempt = true
+				st, et, code, msg, _ := mapRelayAutoError(attemptResp.StatusCode, env)
+				if isUnlimitedTrafficClass(r.Context()) && st == http.StatusServiceUnavailable && code == "auto_no_available_offers" {
+					lastCloseReason = "unlimited_capacity_unavailable"
+					lastHTTPStatus = http.StatusServiceUnavailable
+					lastErrType = "server_error"
+					lastErrCode = "unlimited_capacity_unavailable"
+					lastErrMsg = "Service temporarily unavailable. Please try again shortly."
+				} else {
+					lastCloseReason = code
+					lastHTTPStatus = st
+					lastErrType = et
+					lastErrCode = code
+					lastErrMsg = msg
+					nonFailoverClientRejected = st >= 400 && st < 500
+				}
+				break
+			}
 		}
 
 		if attemptResp.StatusCode == http.StatusServiceUnavailable &&
@@ -5551,7 +5660,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if servedSeller != nil {
 			recordTargetOutcome(routedUpstreamTarget{}, true, http.StatusOK, 0, elapsed, false)
-		} else if !freeAccess {
+		} else if !freeAccess && autoCtx == nil {
 			s.routerBackend.recordSuccess(endpoint)
 			s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
 			s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
@@ -5588,6 +5697,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 		}
 		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		stampAutoRoutingResponseHeaders(w.Header(), resp.Header, autoCtx)
 		if rlLimit > 0 {
 			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 		}
@@ -5626,7 +5736,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
 	}
-	if servedSeller == nil && !freeAccess {
+	if servedSeller == nil && !freeAccess && autoCtx == nil {
 		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	}
 	if earlySSE != nil && earlySSE.isCommitted() {
@@ -5642,6 +5752,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 		}
 		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		stampAutoRoutingResponseHeaders(w.Header(), resp.Header, autoCtx)
 		if rlLimit > 0 {
 			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 		}

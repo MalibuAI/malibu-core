@@ -10,18 +10,20 @@ import (
 )
 
 const (
-	minCapGflopsPerSec     = 25000.0
-	minStakeFLOP           = 1000.0
-	maxMinEscrowFLOP       = 25.0
-	minReady24h            = 0.80
-	minLive7d              = 0.70
-	minSettledCount        = 10
-	minSettleRate          = 0.55
-	maxForceOpenExpireRate = 0.70
-	minCalibrationJobs     = 8
-	washPaidPerGNThreshold = 0.008
-	washPaidFLOPThreshold  = 2000.0
-	newcomerWindowDays     = 14
+	minCapGflopsPerSec       = 25000.0
+	minStakeFLOP             = 1000.0
+	maxMinEscrowFLOP         = 25.0
+	defaultMinReady24h       = 0.20
+	defaultMinLive7d         = 0.20
+	defaultMinSettledCount   = 1
+	defaultMinSettleRate     = 0.15
+	maxForceOpenExpireRate   = 0.70
+	minCalibrationJobs       = 8
+	neutralExternalTelemetry = 0.80
+	congestionPenaltyFactor  = 0.75
+	washPaidPerGNThreshold   = 0.008
+	washPaidFLOPThreshold    = 2000.0
+	newcomerWindowDays       = 14
 )
 
 // DailySnapshotMetrics holds aggregated daily delta metrics for burst-wash detection.
@@ -40,23 +42,43 @@ type DailySnapshotMetrics struct {
 
 // GateResult summarizes hard-gate eligibility and wash classification for a miner.
 type GateResult struct {
-	Eligible       bool
-	WashFlagged    bool
-	WashStatus     string
-	Reasons        []string
-	SettleRate     float64
-	CapGflopsPerS  float64
-	Ready24h       float64
-	Live7d         float64
-	SettledCount   int64
-	StakeFLOP      float64
-	GNTotal        float64
-	PaidFLOP       float64
-	RawMultiplierM float64
+	Eligible            bool
+	ExternalOnly        bool
+	WashFlagged         bool
+	InternalWashFlagged bool
+	SybilExcluded       bool
+	CongestionPenalized bool
+	WashStatus          string
+	Reasons             []string
+	SettleRate          float64
+	CapGflopsPerS       float64
+	Ready24h            float64
+	Live7d              float64
+	SettledCount        int64
+	StakeFLOP           float64
+	GNTotal             float64
+	PaidFLOP            float64
+	RawMultiplierM      float64
 }
 
-// EvaluateHardGates enforces all Play 3 anti-wash and quality hard gates.
+func hasValidHTTPSEndpoint(endpoints []SnapshotEndpoint) bool {
+	for _, ep := range endpoints {
+		if validateExternalURL(ep.Origin) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateHardGates enforces all anti-fraud, zero-slash, anti-wash, and Sybil hard gates
+// using the default congestion-resilient ScoringPolicy.
 func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingDailySettledAvg float64) GateResult {
+	return EvaluateHardGatesWithPolicy(m, dailySnap, trailingDailySettledAvg, DefaultScoringPolicy())
+}
+
+// EvaluateHardGatesWithPolicy enforces anti-fraud, zero-slash, anti-wash, and Sybil hard
+// gates parameterized by policy so congestion-resilient floors remain reversible to strict mode.
+func EvaluateHardGatesWithPolicy(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingDailySettledAvg float64, policy ScoringPolicy) GateResult {
 	res := GateResult{
 		WashStatus: WashClean,
 	}
@@ -66,6 +88,78 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 		res.Reasons = append(res.Reasons, "opted_out")
 		return res
 	}
+	if m.SybilFlagged {
+		res.SybilExcluded = true
+		res.WashFlagged = true
+		res.WashStatus = WashExcluded
+		reason := "sybil_excluded"
+		if m.SybilReason != "" {
+			reason = m.SybilReason
+		}
+		res.Reasons = append(res.Reasons, reason)
+		// Still evaluate internal wash gates (outlier & daily burst-wash) so an
+		// external Sybil listing can never mask an internal wash flag from routing weights.
+		evaluateInternalReliabilityWash(raw.Reliability, &res)
+		evaluateDailyWashGates(dailySnap, trailingDailySettledAvg, &res)
+		return res
+	}
+	if m.EphemeralHost {
+		res.Reasons = append(res.Reasons, "ephemeral_tunnel_rejected")
+	}
+
+	// External-only path: restrict strictly to FLOPMesh miners carrying a signed_offer
+	// proof, ready=true, cap_gflops>=25000, valid HTTPS endpoint, and non-Sybil status.
+	// Directory-only miners (unauthenticated community JSON) are never scored here.
+	if !m.HasFirstset && (m.FromFlopMesh || m.FromDirectory) {
+		if !policy.AllowExternalSigned {
+			res.Reasons = append(res.Reasons, "missing_firstset_telemetry")
+			return res
+		}
+		if !m.FromFlopMesh {
+			res.Reasons = append(res.Reasons, "directory_only_unverified")
+			return res
+		}
+		if !m.ExternalSignedOffer {
+			res.Reasons = append(res.Reasons, "missing_signed_offer")
+		}
+		if !hasValidHTTPSEndpoint(raw.Endpoints) {
+			res.Reasons = append(res.Reasons, "invalid_https_endpoint")
+		}
+		capGflops := m.ExternalCapGflops
+		if capGflops <= 0 {
+			capGflops = raw.EffectiveCapGflops()
+		}
+		res.CapGflopsPerS = capGflops
+		if capGflops < minCapGflopsPerSec {
+			res.Reasons = append(res.Reasons, "cap_gflops_below_25000")
+		}
+		if !m.ExternalReady {
+			res.Reasons = append(res.Reasons, "external_not_ready")
+		}
+		if raw.MinEscrow != "" {
+			if escrowFLOP, err := ParseMinEscrowFLOP(raw.MinEscrow); err != nil || escrowFLOP > maxMinEscrowFLOP {
+				if policy.CongestionPenalize {
+					res.CongestionPenalized = true
+				} else {
+					res.Reasons = append(res.Reasons, "min_escrow_exceeds_25_flop")
+				}
+			}
+		}
+		res.Ready24h = neutralExternalTelemetry
+		res.Live7d = neutralExternalTelemetry
+		res.SettleRate = neutralExternalTelemetry
+		res.ExternalOnly = true
+		evaluateDailyWashGates(dailySnap, trailingDailySettledAvg, &res)
+		if len(res.Reasons) == 0 {
+			res.Eligible = true
+			// External-only rows from third-party feeds are displayed with neutral 0.80
+			// defaults, but earn 0 passive ledger points until verified by Firstset
+			// telemetry (preventing unauthenticated feed spoofing from farming the budget).
+			res.RawMultiplierM = 0
+		}
+		return res
+	}
+
 	if !strings.EqualFold(strings.TrimSpace(raw.KeyBinding.Status), "bound") {
 		res.Reasons = append(res.Reasons, "key_not_bound")
 	}
@@ -78,15 +172,22 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 	if len(raw.Endpoints) == 0 || !strings.EqualFold(strings.TrimSpace(raw.Endpoints[0].Status), "ok") {
 		res.Reasons = append(res.Reasons, "primary_endpoint_not_ok")
 	}
-	if m.EphemeralHost {
-		res.Reasons = append(res.Reasons, "ephemeral_tunnel_rejected")
-	}
+	// Under 100x chain fee congestion, missing offers and elevated minEscrow apply a
+	// 0.75x scoring multiplier instead of hard-rejecting otherwise healthy miners.
+	// In strict mode they remain hard rejects.
 	if raw.EffectiveOffers() < 1 {
-		res.Reasons = append(res.Reasons, "no_offers")
+		if policy.CongestionPenalize {
+			res.CongestionPenalized = true
+		} else {
+			res.Reasons = append(res.Reasons, "no_offers")
+		}
 	}
-	escrowFLOP, err := ParseMinEscrowFLOP(raw.MinEscrow)
-	if err != nil || escrowFLOP > maxMinEscrowFLOP {
-		res.Reasons = append(res.Reasons, "min_escrow_exceeds_25_flop")
+	if escrowFLOP, err := ParseMinEscrowFLOP(raw.MinEscrow); err != nil || escrowFLOP > maxMinEscrowFLOP {
+		if policy.CongestionPenalize {
+			res.CongestionPenalized = true
+		} else {
+			res.Reasons = append(res.Reasons, "min_escrow_exceeds_25_flop")
+		}
 	}
 
 	res.StakeFLOP = raw.EffectiveStakeFLOP()
@@ -100,7 +201,7 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 	}
 	res.CapGflopsPerS = capGflops
 
-	if raw.Uptime == nil || raw.Uptime.Ready24h < minReady24h || raw.Uptime.Live7d < minLive7d {
+	if raw.Uptime == nil || raw.Uptime.Ready24h < policy.MinReady24h || raw.Uptime.Live7d < policy.MinLive7d {
 		res.Reasons = append(res.Reasons, "uptime_gate_failed")
 	}
 	if raw.Uptime != nil {
@@ -119,15 +220,15 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 		if rel.Slashes > 0 || rel.EffectiveDisputes() > 0 || rel.EffectiveFraud() > 0 || rel.Degraded > 0 || rel.Voided > 0 {
 			res.Reasons = append(res.Reasons, "penalty_or_fraud_nonzero")
 		}
-		if rel.Settled < minSettledCount {
-			res.Reasons = append(res.Reasons, "settled_below_10")
+		if rel.Settled < policy.MinSettledCount {
+			res.Reasons = append(res.Reasons, "settled_below_min")
 		}
 		attempts := rel.Settled + rel.Timeouts + rel.ForceOpenExpired + rel.OfferOpenFailed
 		if attempts > 0 {
 			res.SettleRate = float64(rel.Settled) / float64(attempts)
 		}
-		if res.SettleRate < minSettleRate {
-			res.Reasons = append(res.Reasons, "settle_rate_below_0.55")
+		if res.SettleRate < policy.MinSettleRate {
+			res.Reasons = append(res.Reasons, "settle_rate_below_min")
 		}
 		if rel.ChannelsOpened > 0 {
 			if float64(rel.ForceOpenExpired)/float64(rel.ChannelsOpened) >= maxForceOpenExpireRate {
@@ -141,38 +242,61 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 		if (res.GNTotal > 0 && (res.PaidFLOP/res.GNTotal) > washPaidPerGNThreshold && res.PaidFLOP > washPaidFLOPThreshold) ||
 			(res.GNTotal <= 0 && res.PaidFLOP > washPaidFLOPThreshold) {
 			res.WashFlagged = true
+			res.InternalWashFlagged = true
 			res.WashStatus = WashFlagged
 			res.Reasons = append(res.Reasons, "wash_paid_per_gn_outlier")
 		}
 	}
 
-	if dailySnap != nil {
-		paidDeltaFLOP := float64(dailySnap.PaidPlanckDelta) / 1e18
-		if dailySnap.GNDelta > 0 && (paidDeltaFLOP/dailySnap.GNDelta) > washPaidPerGNThreshold && paidDeltaFLOP > 500.0 {
-			res.WashFlagged = true
-			res.WashStatus = WashFlagged
-			res.Reasons = append(res.Reasons, "wash_daily_paid_per_gn_spike")
-		}
-		if trailingDailySettledAvg >= 5.0 && dailySnap.SettledDelta >= 50 && float64(dailySnap.SettledDelta) > 10.0*trailingDailySettledAvg {
-			res.WashFlagged = true
-			res.WashStatus = WashFlagged
-			res.Reasons = append(res.Reasons, "wash_burst_settled_spike")
-		}
-		for _, flag := range dailySnap.AnomalyFlags {
-			if strings.Contains(strings.ToLower(flag), "wash") {
-				res.WashFlagged = true
-				res.WashStatus = WashFlagged
-				res.Reasons = append(res.Reasons, "wash_anomaly_flag")
-				break
-			}
-		}
-	}
+	evaluateDailyWashGates(dailySnap, trailingDailySettledAvg, &res)
 
 	if len(res.Reasons) == 0 {
 		res.Eligible = true
 		res.RawMultiplierM = computeRawM(m, res)
 	}
 	return res
+}
+
+func evaluateInternalReliabilityWash(rel *SnapshotReliability, res *GateResult) {
+	if rel == nil || res == nil {
+		return
+	}
+	paid := rel.EffectivePaidFLOP()
+	gn := rel.EffectiveGNTotal()
+	if (gn > 0 && (paid/gn) > washPaidPerGNThreshold && paid > washPaidFLOPThreshold) ||
+		(gn <= 0 && paid > washPaidFLOPThreshold) {
+		res.WashFlagged = true
+		res.InternalWashFlagged = true
+		res.Reasons = append(res.Reasons, "wash_paid_per_gn_outlier")
+	}
+}
+
+func evaluateDailyWashGates(dailySnap *DailySnapshotMetrics, trailingDailySettledAvg float64, res *GateResult) {
+	if dailySnap == nil || res == nil {
+		return
+	}
+	paidDeltaFLOP := float64(dailySnap.PaidPlanckDelta) / 1e18
+	if dailySnap.GNDelta > 0 && (paidDeltaFLOP/dailySnap.GNDelta) > washPaidPerGNThreshold && paidDeltaFLOP > 500.0 {
+		res.WashFlagged = true
+		res.InternalWashFlagged = true
+		res.WashStatus = WashFlagged
+		res.Reasons = append(res.Reasons, "wash_daily_paid_per_gn_spike")
+	}
+	if trailingDailySettledAvg >= 5.0 && dailySnap.SettledDelta >= 50 && float64(dailySnap.SettledDelta) > 10.0*trailingDailySettledAvg {
+		res.WashFlagged = true
+		res.InternalWashFlagged = true
+		res.WashStatus = WashFlagged
+		res.Reasons = append(res.Reasons, "wash_burst_settled_spike")
+	}
+	for _, flag := range dailySnap.AnomalyFlags {
+		if strings.Contains(strings.ToLower(flag), "wash") {
+			res.WashFlagged = true
+			res.InternalWashFlagged = true
+			res.WashStatus = WashFlagged
+			res.Reasons = append(res.Reasons, "wash_anomaly_flag")
+			break
+		}
+	}
 }
 
 func computeRawM(m ParsedMiner, g GateResult) float64 {
@@ -191,7 +315,11 @@ func computeRawM(m ParsedMiner, g GateResult) float64 {
 	if m.Claimed && o >= 1.0 {
 		o = 1.10
 	}
-	return 5.0 * u * c * r * l * o
+	f := 1.0
+	if g.CongestionPenalized {
+		f = congestionPenaltyFactor
+	}
+	return 5.0 * u * c * r * l * o * f
 }
 
 func clamp01(v float64) float64 {
@@ -240,7 +368,7 @@ func AllocateDailyPassiveMicro(
 	var established, newcomers []candidate
 	for _, m := range miners {
 		g := gates[m.PubkeyHex]
-		if !g.Eligible || g.WashFlagged || m.OptOut {
+		if !g.Eligible || g.WashFlagged || m.OptOut || g.ExternalOnly || prior.PassiveTodayByPubkey[m.PubkeyHex] > 0 {
 			continue
 		}
 		isNew := isNewcomerMiner(m, minerHistoryDays[m.PubkeyHex], now)
@@ -329,6 +457,20 @@ func AllocateDailyPassiveMicro(
 	}
 
 	globalUsed := int64(0)
+	for pub, spent := range prior.PassiveTodayByPubkey {
+		if spent <= 0 {
+			continue
+		}
+		globalUsed += spent
+		if m, ok := byPub[pub]; ok {
+			if m.IPGroupID != "" {
+				hostDailyUsed[m.IPGroupID] += spent
+			}
+			if m.OrgClusterID != "" {
+				clusterDailyUsed[m.OrgClusterID] += spent
+			}
+		}
+	}
 	for _, m := range sortedMiners {
 		pub := m.PubkeyHex
 		award := out[pub]
@@ -417,7 +559,8 @@ func isNewcomerMiner(m ParsedMiner, historyDays int, now time.Time) bool {
 	return false
 }
 
-// BuildLeaderboardPayload assembles the strictly public anonymized LeaderboardPayload.
+// BuildLeaderboardPayload assembles the strictly public anonymized LeaderboardPayload
+// using DefaultScoringPolicy.
 func BuildLeaderboardPayload(
 	miners []ParsedMiner,
 	gates map[string]GateResult,
@@ -425,6 +568,20 @@ func BuildLeaderboardPayload(
 	prevRanks map[string]int,
 	now time.Time,
 	staleAfter time.Time,
+) *LeaderboardPayload {
+	return BuildLeaderboardPayloadWithPolicy(miners, gates, totals, prevRanks, now, staleAfter, DefaultScoringPolicy())
+}
+
+// BuildLeaderboardPayloadWithPolicy assembles the strictly public anonymized
+// LeaderboardPayload with Methodology accurately reflecting the active ScoringPolicy.
+func BuildLeaderboardPayloadWithPolicy(
+	miners []ParsedMiner,
+	gates map[string]GateResult,
+	totals SeasonTotals,
+	prevRanks map[string]int,
+	now time.Time,
+	staleAfter time.Time,
+	policy ScoringPolicy,
 ) *LeaderboardPayload {
 	now = now.UTC()
 	staleAfter = staleAfter.UTC()
@@ -442,6 +599,9 @@ func BuildLeaderboardPayload(
 			continue
 		}
 		if g.WashFlagged {
+			if g.SybilExcluded {
+				summary.SybilExcludedCount++
+			}
 			summary.WashExcludedMiners++
 			continue
 		}
@@ -493,35 +653,36 @@ func BuildLeaderboardPayload(
 		estTokS := EstimateFlopTokS(m.Model, g.CapGflopsPerS)
 
 		rows = append(rows, LeaderboardMiner{
-			SS58Address:      m.SS58Address,
-			SS58Short:        m.SS58Short,
-			Handle:           m.Handle,
-			DisplayHandle:    displayHandle,
-			XHandle:          xHandle,
-			ClaimStatus:      claimStatus,
-			Model:            m.Model,
-			CapGflopsPerSec:  round2(g.CapGflopsPerS),
-			Ready24h:         round4(g.Ready24h),
-			Live7d:           round4(g.Live7d),
-			SettleRate:       round4(g.SettleRate),
-			SettledCount:     g.SettledCount,
-			TotalStakeFLOP:   round2(g.StakeFLOP),
-			PassivePoints:    passivePts,
-			ActivePoints:     activePts,
-			TotalPoints:      totalPts,
-			PassiveMicro:     passiveMicro,
-			ActiveMicro:      activeMicro,
-			TotalMicro:       totalMicro,
-			ActiveTier:       tier,
-			ActiveMultiplier: mult,
-			WashStatus:       g.WashStatus,
-			BehindCDN:        m.BehindCDN,
-			ClusterSize:      m.ClusterSize,
-			LatencyMs:        latencyMs,
-			SettledGN:        math.Round(g.GNTotal),
-			EstimatedVRAMGB:  estVRAM,
-			EstimatedTokS:    estTokS,
-			SpeedEstimated:   estTokS > 0,
+			SS58Address:        m.SS58Address,
+			SS58Short:          m.SS58Short,
+			Handle:             m.Handle,
+			DisplayHandle:      displayHandle,
+			XHandle:            xHandle,
+			ClaimStatus:        claimStatus,
+			Model:              m.Model,
+			CapGflopsPerSec:    round2(g.CapGflopsPerS),
+			Ready24h:           round4(g.Ready24h),
+			Live7d:             round4(g.Live7d),
+			SettleRate:         round4(g.SettleRate),
+			SettledCount:       g.SettledCount,
+			TotalStakeFLOP:     round2(g.StakeFLOP),
+			PassivePoints:      passivePts,
+			ActivePoints:       activePts,
+			TotalPoints:        totalPts,
+			PassiveMicro:       passiveMicro,
+			ActiveMicro:        activeMicro,
+			TotalMicro:         totalMicro,
+			ActiveTier:         tier,
+			ActiveMultiplier:   mult,
+			WashStatus:         g.WashStatus,
+			BehindCDN:          m.BehindCDN,
+			ClusterSize:        m.ClusterSize,
+			LatencyMs:          latencyMs,
+			SettledGN:          math.Round(g.GNTotal),
+			EstimatedVRAMGB:    estVRAM,
+			EstimatedTokS:      estTokS,
+			SpeedEstimated:     estTokS > 0,
+			ExternalUnverified: g.ExternalOnly,
 		})
 	}
 
@@ -540,6 +701,10 @@ func BuildLeaderboardPayload(
 		pubBySS58[m.SS58Address] = m.PubkeyHex
 	}
 
+	if len(rows) > MaxFlopLeaderboardLimit {
+		rows = rows[:MaxFlopLeaderboardLimit]
+	}
+
 	for i := range rows {
 		rows[i].Rank = i + 1
 		if prev, ok := prevRanks[pubBySS58[rows[i].SS58Address]]; ok && prev > 0 {
@@ -550,22 +715,35 @@ func BuildLeaderboardPayload(
 	highlights := buildHighlights(rows)
 	race := buildSprintRace(rows, pubBySS58, totals.DailyByPubkey, now)
 
+	policyVer := policy.Version
+	if policyVer == "" {
+		policyVer = DefaultPolicyVersion
+	}
+	antiWashDesc := "Requires 0 slashes/disputes/fraud/degraded/voided, Sybil/closed-loop exclusion (FLOPMesh network-map), no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion; Firstset requires keyBinding=bound, status=ok, active=true, calibration leaseActive & >=8 jobs & >=25,000 GFLOPS, stake>=1,000 FLOP, ready24h>=0.20, live7d>=0.20, settled>=1, settle_rate>=0.15, forceOpenExpired/channelsOpened<0.70 (no_offers or minEscrow>25 apply 0.75x multiplier); FLOPMesh-only miners with signed_offer=true, cap_gflops>=25,000, ready=true, valid public HTTPS endpoint are displayed as external_unverified with neutral 0.80 defaults and earn 0 passive ledger points (directory-only miners are never eligible)"
+	if !policy.CongestionPenalize && !policy.AllowExternalSigned {
+		antiWashDesc = "Strict mode (flop-pioneer-v1): requires keyBinding=bound, status=ok, active=true, offers>=1, minEscrow<=25 FLOP, 0 slashes/disputes/fraud/degraded/voided, calibration leaseActive & >=8 jobs & >=25,000 GFLOPS, stake>=1,000 FLOP, ready24h>=0.80, live7d>=0.70, settled>=10, settle_rate>=0.55, forceOpenExpired/channelsOpened<0.70, no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion"
+	}
+
 	return &LeaderboardPayload{
-		Campaign:    CampaignName,
-		GeneratedAt: now.Format(time.RFC3339),
-		StaleAfter:  staleAfter.Format(time.RFC3339),
-		Summary:     summary,
-		Miners:      rows,
-		Highlights:  highlights,
-		Race:        race,
+		Campaign:          CampaignName,
+		GeneratedAt:       now.Format(time.RFC3339),
+		StaleAfter:        staleAfter.Format(time.RFC3339),
+		Summary:           summary,
+		Miners:            rows,
+		Highlights:        highlights,
+		Race:              race,
+		TotalIndexed:      summary.TotalMiners,
+		SybilFiltered:     summary.SybilExcludedCount,
+		EligibleCount:     summary.EligibleMiners,
+		ActiveBridgeCount: summary.ActiveBridgeMiners,
 		Methodology: Methodology{
-			Version:            DefaultPolicyVersion,
+			Version:            policyVer,
 			DailyPassiveBudget: "1,500.000000 pts/day (1 pt = 1,000,000 points_micro)",
 			EstablishedSplit:   "90% established miners (>14d) / 10% newcomers (<=14d)",
 			MinerCaps:          "5.0 pts/day and 150.0 pts/season per miner",
 			ClusterCaps:        "10.0 pts/day per host IP/tailnet; min(25.0, 10.0*sqrt(clean_ips)) pts/day and 300.0 pts/season per org_cluster",
 			ActiveTiers:        "0x passive only; 5x Play 1 FLOP bridge routed executions; 10x native malibu-node SPEC-022 verified executions",
-			AntiWashGates:      "Requires keyBinding=bound, status=ok, active=true, offers>=1, minEscrow<=25 FLOP, 0 slashes/disputes/fraud/degraded/voided, calibration leaseActive & >=8 jobs & >=25,000 GFLOPS, stake>=1,000 FLOP, ready24h>=0.80, live7d>=0.70, settled>=10, settle_rate>=0.55, forceOpenExpired/channelsOpened<0.70, no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion",
+			AntiWashGates:      antiWashDesc,
 			PrivacyBoundary:    "Public leaderboard never exposes raw IP addresses, endpoint URLs, or GitHub user IDs",
 		},
 	}

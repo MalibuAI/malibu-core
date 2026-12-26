@@ -373,18 +373,23 @@ func netStakeLocks(ctx context.Context, db *sql.DB, providerID, withdrawable str
 // including MALIBU in an unlock cooldown. A database without the stake
 // ledger (migration 032 not applied yet) has no locks.
 func stakeLockedUnits(ctx context.Context, db queryRower, providerID string) (int64, error) {
-	var present bool
-	if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.malibu_stake_events') IS NOT NULL`).Scan(&present); err != nil {
-		return 0, fmt.Errorf("stake ledger presence: %w", err)
-	}
-	if !present {
-		return 0, nil
+	present, err := stakeLedgerPresent(ctx, db)
+	if err != nil || !present {
+		return 0, err
 	}
 	var units int64
 	if err := db.QueryRowContext(ctx, lockedUnitsSQL, providerID, time.Now().UTC()).Scan(&units); err != nil {
 		return 0, fmt.Errorf("stake locks: %w", err)
 	}
 	return units, nil
+}
+
+func stakeLedgerPresent(ctx context.Context, db queryRower) (bool, error) {
+	var present bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.malibu_stake_events') IS NOT NULL`).Scan(&present); err != nil {
+		return false, fmt.Errorf("stake ledger presence: %w", err)
+	}
+	return present, nil
 }
 
 func providerDailyCapActiveToday(ctx context.Context, db *sql.DB, providerID string, cap float64) (bool, error) {

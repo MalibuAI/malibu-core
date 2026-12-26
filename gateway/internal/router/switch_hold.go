@@ -603,7 +603,17 @@ func (s *Server) forwardToPeer(w http.ResponseWriter, r *http.Request) {
 		},
 		Transport:     &dialRetryTransport{next: peer.Transport},
 		FlushInterval: -1,
-		ModifyResponse: func(*http.Response) error {
+		ModifyResponse: func(resp *http.Response) error {
+			// A cut upload reaches the peer as a cut connection, and the peer's
+			// 400 for that can come back before the transport reports the failed
+			// read. Only this gateway knows why the upload ended: a timeout is a
+			// 408, which clients send again. Any other answer stands, because the
+			// peer may have acted without reading the whole body.
+			if resp.StatusCode == http.StatusBadRequest {
+				if err := body.failed(); err != nil {
+					return err // to ErrorHandler
+				}
+			}
 			// The peer sets its own.
 			w.Header().Del("X-Request-ID")
 			return nil

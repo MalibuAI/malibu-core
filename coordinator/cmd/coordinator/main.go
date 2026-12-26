@@ -1910,9 +1910,11 @@ func runCoordinator() (exitCode int) {
 			Msg("provider referral status endpoint mounted; mutation routes remain feature-gated")
 	}
 	buyerHandler = withReferralAdvocacy(buyerHandler, referralStatus, referralChallenge, referralVerify)
-	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
+	stakeHandler, closureSteps := setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger)
+	buyerHandler = withStakeAllowance(buyerHandler, stakeHandler)
+	closureSteps = append(closureSteps, prepaid.ClosureStep{Name: "leaderboard", Run: flopService.DeleteAccountClaims})
 	var prepaidService *prepaid.Service
-	buyerHandler, prepaidService = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
+	buyerHandler, prepaidService = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, closureSteps, logger)
 	mountPromosAdmin(providerMux, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)

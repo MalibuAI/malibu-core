@@ -192,3 +192,39 @@ func TestPrepaidAccountNeedsAWholeBody(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepaidAccountAbsentBody(t *testing.T) {
+	h, _, dbPath, _ := newBoundedBodyHarness(t)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	accounts := func() (n int) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE account_id LIKE 'prepaid_%'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for i, tc := range []struct {
+		name string
+		body io.ReadCloser
+	}{
+		{"nil", nil},
+		{"http.NoBody", http.NoBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/balance/account", nil)
+			req.Body = tc.body
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"api_key"`) {
+				t.Fatalf("body=%s: status=%d resp=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if n := accounts(); n != i+1 {
+				t.Fatalf("body=%s: %d accounts, want %d", tc.name, n, i+1)
+			}
+		})
+	}
+}

@@ -279,6 +279,11 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	keyAction := ""
 	isNewAccount := false
 	account, err := s.store.LookupAccountByIdentity(r.Context(), flow.provider, identity.ProviderUserID)
+	if err == nil && account.Status == "blocked" {
+		// Its keys cannot be used, and a deletion may be waiting on a dispute.
+		s.redirectOAuthReturn(w, r, returnTo, "account_blocked")
+		return
+	}
 	if errors.Is(err, storage.ErrNotFound) {
 		if flow.provider == "google" && auth.DeliverableEmail(identity.Email) {
 			if vs, ok := s.store.(verifiedAuthStore); ok {

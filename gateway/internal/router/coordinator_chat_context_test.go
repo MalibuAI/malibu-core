@@ -83,6 +83,8 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"media_pricing.go:fetchMediaRateCard":                             true, // GET the coordinator media rate card (unsigned, display prices)
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
 		"router_backend.go:newRoutedChatRequest":                          true, // POST configured outbound router backend
+		"auto_routing.go:callRelayAutoResolve":                            true, // POST configured relay /_relay/auto/v1/resolve
+		"auto_routing.go:fetchRelayAutoModels":                            true, // GET configured relay /_relay/auto/v1/models
 		"router_backend.go:doCoordinatorBillingJSONWithBearer":            true, // POST/GET coordinator /internal/{routed,media}-billing/* and /internal/seller-ledger/hold-seller
 		"media_images.go:callImageUpstream":                               true, // POST configured image upstream /v1/images/*
 		"media_audio.go:callAudioUpstream":                                true, // POST configured voice upstream (speech, transcription)
@@ -96,6 +98,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"routed_image_fetch.go:fetchAndInline":                            true, // GET buyer-supplied public HTTPS image URL under DNS-pinned SSRF checks
 		"router_seller.go:newSellerChatRequest":                           true, // POST allowlisted seller base URL /chat/completions
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky
+		"account_deletion.go:purgeStickyRouting":                          true, // DELETE operator /internal/sticky
 		"server.go:fetchPoolz":                                            true, // GET operator /poolz
 		"runtime_policy.go:fetchCoordinatorGatewayPolicy":                 true, // GET operator /internal/gateway-policy
 		"settlement_reconcile.go:fetchCoordinatorSettlementFinalityQuery": true, // GET /internal/settlement/finality

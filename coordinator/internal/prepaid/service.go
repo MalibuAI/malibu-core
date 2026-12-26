@@ -149,7 +149,9 @@ type Config struct {
 	Stripe              StripeConfig
 	Conversions         conversions.Config
 	LeaseTTL            time.Duration
-	Logger              zerolog.Logger
+	// ClosureSteps end what a closed account holds outside the billing store.
+	ClosureSteps []ClosureStep
+	Logger       zerolog.Logger
 }
 
 type Service struct {
@@ -382,6 +384,9 @@ func (s *Service) tick(ctx context.Context) {
 		s.startTrialCardListing(ctx)
 		s.reconcileAutoRecharges(ctx, ss)
 	}
+	if cs, ok := s.store.(AccountClosureStore); ok {
+		s.reconcileAccountClosures(ctx, cs)
+	}
 	s.reportCardHoldsIfDue(ctx)
 	if us, ok := s.store.(interface {
 		UnlockPendingStripePromoGrants(ctx context.Context, limit int, now time.Time) (int, error)
@@ -507,6 +512,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case route == "balance" && r.Method == http.MethodGet:
 		s.writeBalance(w, r, account[0], http.StatusOK, "")
+	case route == "account-closure" && r.Method == http.MethodGet:
+		s.previewAccountClosure(w, r, account[0])
+	case route == "account-closure" && r.Method == http.MethodPost:
+		s.closeAccount(w, r, account[0])
 	case route == "topup" && r.Method == http.MethodPost:
 		s.topUp(w, r, account[0])
 	case route == "deposit-intent" && r.Method == http.MethodPost:

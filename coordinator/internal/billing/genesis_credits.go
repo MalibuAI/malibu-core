@@ -46,6 +46,7 @@ type genesisBillingTables struct {
 	earningsRollupState           bool
 	genesisAuxGen                 bool
 	genesisPHChanges              bool
+	accountClosures               bool
 }
 
 type sqlQuerier interface {
@@ -68,6 +69,8 @@ type genesisSelfDealContext struct {
 	referralAdj        map[string][]string
 	buyerOwners        map[string]map[int64]struct{}
 	buyerWallets       map[string]map[string]struct{}
+	// closedOwners are closed accounts whose erased GitHub user owned a provider.
+	closedOwners map[string]struct{}
 }
 
 type cachedGenesisHourBucket struct {
@@ -951,6 +954,7 @@ func loadGenesisSelfDealContext(ctx context.Context, q sqlQuerier, flags genesis
 		referralAdj:        make(map[string][]string),
 		buyerOwners:        make(map[string]map[int64]struct{}),
 		buyerWallets:       make(map[string]map[string]struct{}),
+		closedOwners:       make(map[string]struct{}),
 	}
 	if err := loadProviderOwners(ctx, q, sdCtx.providerOwners); err != nil {
 		return genesisSelfDealContext{}, err
@@ -975,6 +979,11 @@ func loadGenesisSelfDealContext(ctx context.Context, q sqlQuerier, flags genesis
 	}
 	if flags.accountGithubLinks {
 		if err := loadAccountGithubOwners(ctx, q, `SELECT DISTINCT account_id, github_user_id FROM account_github_links WHERE github_user_id > 0 AND COALESCE(account_id, '') != ''`, sdCtx.buyerOwners); err != nil {
+			return genesisSelfDealContext{}, err
+		}
+	}
+	if flags.accountClosures {
+		if err := loadClosedProviderOwners(ctx, q, sdCtx.closedOwners); err != nil {
 			return genesisSelfDealContext{}, err
 		}
 	}
@@ -1226,6 +1235,12 @@ func isGenesisBuyerSelfDealingInMem(
 		return dealt
 	}
 
+	// 0. The GitHub user of a closed account is erased, so self-dealing can no
+	// longer be ruled out if that user owned a provider: fail closed.
+	if _, closed := sdCtx.closedOwners[buyerAccountID]; closed {
+		return true
+	}
+
 	// 1. Canonical billing self-dealing for GitHub-linked buyer accounts
 	// (owned provider, shared payout wallet, or 8-hop referral cluster).
 	for gid := range sdCtx.buyerOwners[buyerAccountID] {
@@ -1402,6 +1417,7 @@ func inspectGenesisBillingTables(ctx context.Context, q sqlQuerier) (genesisBill
 		earningsRollupState:           present["provider_earnings_rollup_state"],
 		genesisAuxGen:                 present["genesis_paid_credits_aux_gen"],
 		genesisPHChanges:              present["genesis_paid_credits_ph_changes"],
+		accountClosures:               present["account_closures"],
 	}, nil
 }
 
@@ -1420,6 +1436,22 @@ func loadProviderOwners(ctx context.Context, q sqlQuerier, out map[string]int64)
 		if pid = strings.TrimSpace(pid); pid != "" {
 			out[pid] = gid
 		}
+	}
+	return rows.Err()
+}
+
+func loadClosedProviderOwners(ctx context.Context, q sqlQuerier, out map[string]struct{}) error {
+	rows, err := q.QueryContext(ctx, `SELECT account_id FROM account_closures WHERE owned_provider = 1`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var accountID string
+		if err := rows.Scan(&accountID); err != nil {
+			return err
+		}
+		out[accountID] = struct{}{}
 	}
 	return rows.Err()
 }

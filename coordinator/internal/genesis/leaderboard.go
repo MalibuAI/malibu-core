@@ -28,7 +28,7 @@ const (
 	// DefaultLeaderboardLimit bounds public payload size while preserving full Season 1 ranking.
 	DefaultLeaderboardLimit = 200
 	// UnifiedLeaderboardLimit bounds combined Apple + NVIDIA + FLOP rows on GET /v1/stats/genesis-leaderboard.
-	UnifiedLeaderboardLimit = 250
+	UnifiedLeaderboardLimit = 2500
 
 	// CreditsPerUSDC matches SPEC-016 §4.3 (1_000_000 credits == 1.00 USDC).
 	CreditsPerUSDC = 1_000_000.0
@@ -36,6 +36,28 @@ const (
 
 // DefaultSeason1StartUTC is the launch cutoff for Season 1 Genesis Points credit scans.
 var DefaultSeason1StartUTC = time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+
+// SprintEpochUTC anchors rolling 7-day Season 1 competition sprints.
+var SprintEpochUTC = time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+
+// activeSprint computes the rolling 7-day SprintInfo containing now.
+func activeSprint(now time.Time) *SprintInfo {
+	const week = 7 * 24 * time.Hour
+	utc := now.UTC()
+	weekIdx := 0
+	if !utc.Before(SprintEpochUTC) {
+		weekIdx = int(utc.Sub(SprintEpochUTC) / week)
+	}
+	start := SprintEpochUTC.Add(time.Duration(weekIdx) * week)
+	end := start.Add(week)
+	return &SprintInfo{
+		Name:          fmt.Sprintf("Week %d Sprint", weekIdx+1),
+		StartsAt:      start.Format(time.RFC3339),
+		EndsAt:        end.Format(time.RFC3339),
+		PrizePoolUSDC: 250,
+		PrizesUSDC:    []int{125, 75, 50},
+	}
+}
 
 // PoolSnapshotter is the minimal live pool dependency required by the Genesis service.
 type PoolSnapshotter interface {
@@ -772,13 +794,7 @@ func computeWithSnapshots(ctx context.Context, cfg Config, creditCache *billing.
 		}
 	}
 
-	sprint := &SprintInfo{
-		Name:          "Week 1 Sprint",
-		StartsAt:      "2026-12-08T00:00:00Z",
-		EndsAt:        "2026-12-15T00:00:00Z",
-		PrizePoolUSDC: 250,
-		PrizesUSDC:    []int{125, 75, 50},
-	}
+	sprint := activeSprint(now)
 
 	rankedSnapshots := make([]SnapshotEntry, 0, len(eligible))
 	for i, c := range eligible {

@@ -209,8 +209,14 @@ func wait(t *testing.T, c <-chan holdAnswer) holdAnswer {
 	}
 }
 
+// echo refuses a body that it could not read to the end, like the API's own
+// handlers.
 func echo(w http.ResponseWriter, r *http.Request) {
-	b, _ := io.ReadAll(r.Body)
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeRequestBodyReadError(w, err)
+		return
+	}
 	_, _ = w.Write(append([]byte("echo:"), b...))
 }
 
@@ -771,6 +777,47 @@ func TestSwitchForwardAnswersAFailedUpload(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+// The peer sees only a cut connection when an upload fails, and its answer can
+// arrive before the transport reports the failed read. The client still gets
+// the reason; every other answer of the peer passes.
+func TestSwitchForwardWhenThePeerAnswersAFailedUpload(t *testing.T) {
+	const peer = "from the peer"
+	for _, tc := range []struct {
+		name, headers, part string
+		hangUp              bool
+		peer                int
+		status, body        string
+	}{
+		{"timeout", "Content-Length: 100\r\n", "part", false, 400, " 408 ", "request_body_timeout"},
+		{"chunked timeout", "Transfer-Encoding: chunked\r\n", "4\r\npart\r\n", false, 400, " 408 ", "request_body_timeout"},
+		{"half-closed", "Content-Length: 100\r\n", "part", true, 400, " 400 ", "invalid_request_body"},
+		{"whole body", "Connection: close\r\nContent-Length: 4\r\n", "part", false, 400, " 400 ", peer},
+		{"the peer acted", "Content-Length: 100\r\n", "part", false, 200, " 200 ", peer},
+		{"the peer refused", "Content-Length: 100\r\n", "part", false, 401, " 401 ", peer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newSwitchRig(t, echo)
+			if !tc.hangUp { // its end must come first
+				rig.uploadTime = 150 * time.Millisecond
+			}
+			rig.old.replicationFence.hooks.Peer.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				return &http.Response{
+					StatusCode: tc.peer, ProtoMajor: 1, ProtoMinor: 1, Request: r,
+					Header: http.Header{}, Body: io.NopCloser(strings.NewReader(peer)), ContentLength: -1,
+				}, nil
+			})
+			rig.peerServes.Store(true)
+			rig.fence(t)
+			eventually(t, "forwarding", func() bool { return rig.old.switchHoldStatus()["forwarding"] == true })
+			got := rawPost(t, rig.public, tc.headers, tc.part, tc.hangUp)
+			if !strings.Contains(got, tc.status) || !strings.Contains(got, tc.body) || strings.Contains(got, peer) != (tc.body == peer) {
+				t.Errorf("%q", got)
+			}
+		})
+	}
 }
 
 // A held request whose client closed only its own side was not processed.

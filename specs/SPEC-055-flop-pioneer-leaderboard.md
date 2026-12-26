@@ -1,6 +1,6 @@
 # SPEC-055 - FLOP Pioneer Leaderboard and Isolated Partner Campaign
 
-**Version:** 0.1.0
+**Version:** 0.1.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/49
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 {
   "spec_id": "SPEC-055",
   "title": "FLOP Pioneer Leaderboard and Isolated Partner Campaign",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "path": "specs/SPEC-055-flop-pioneer-leaderboard.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -30,6 +30,8 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
   }
 }
 ```
+
+**Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1i) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events; run it after the coordinator deploy, because an older coordinator still writes them. Traffic of a closed buyer account earns no active-track points.
 
 ## 1. Purpose and Scope
 
@@ -96,8 +98,8 @@ stems, and claimed owner graphs, and enforce all Play 3 hard gates including:
 - `calibration.leaseActive && calibration.verifiedJobs >= 8 && capGflopsPerSec >= 25000`
 - `total_stake >= 1000 FLOP`
 - Rejection of ephemeral tunnels (`trycloudflare.com`, `ngrok*`, `loca.lt`, `serveo.net`)
-- `ready24h >= 0.80`, `live7d >= 0.70`, `settled >= 10`, `settle_rate >= 0.55`,
-  `forceOpenExpired / channelsOpened < 0.70`
+- Pubkey-only Sybil/closed-loop exclusion from FLOPMesh `/api/network-map` (`excludedSybilOperators[].sampleSs58`, `closedLoopClusters[].sampleSs58` / `topMiners[].miner`, and zero-organic `operators[].miners[]`). When the configured Sybil feed has no fresh or non-expired fallback snapshot (`DefaultMaxSybilFallbackAge = 1h`, `DefaultMaxFallbackAge = 6h` for non-Sybil feeds), prior Sybil exclusions remain enforced and passive ledger accrual pauses while the display leaderboard stays live. Unauthenticated third-party Sybil hits exclude from leaderboard/passive points only and do not unilaterally zero internal routing weights. Outbound production fetches require public HTTPS URLs (including redirect/dial checks with `Proxy: nil`); custom `MALIBU_FLOP_*_URL` overrides must use public HTTPS targets.
+- Policy-parameterized congestion floors (`flop-pioneer-v2` default, reversible to strict `flop-pioneer-v1` via `MALIBU_FLOP_SCORING_MODE=strict`): default congestion mode sets `ready24h >= 0.20`, `live7d >= 0.20`, `settled >= 1`, `settle_rate >= 0.15`, `forceOpenExpired / channelsOpened < 0.70`, and converts `no_offers` / `minEscrow > 25 FLOP` into a `0.75x` multiplier; FLOPMesh-only miners with `signed_offer == true`, `ready == true`, `cap_gflops >= 25000`, valid HTTPS endpoint, and non-Sybil status are displayed with neutral `0.80` uptime/settle defaults but earn `0` passive ledger points (`ExternalOnly = true`, `RawMultiplierM = 0`) until verified by Firstset telemetry (directory-only miners without Firstset or FLOPMesh `signed_offer` telemetry are indexed for metadata only and never eligible)
 - `#2457`/`#2560` wash-outlier exclusion (`paid_per_gn > 0.008 && paid_flop > 2000`
   or burst-wash spike)
 
@@ -123,14 +125,28 @@ GitHub-linked Malibu account (`max 10` active claims per `github_user_id`) with
 optional validated `display_handle` (case-insensitive unique, reserved words
 and `node-`/`flop-` prefixes rejected) and `@`-stripped `x_handle`. Opt-out
 appends an offsetting reversal entry with `status = 'opted_out'` zeroing
-unclaimed balance without mutating historical ledger rows.
+unclaimed balance without mutating historical ledger rows. Closing the Malibu
+account for good (SPEC-005 §2.1i) MUST delete its claims, with their handles, and
+its challenges; points stay with the public miner address, and the public
+projection drops the handles at its next refresh. Audit events MUST NOT hold the
+handles. A bridge proof recorded after the buyer account was closed MUST earn no
+points, because its links are erased.
 
 ### SPEC-055-R005 - Public Projection & Internal Routing Weights
 
 `GET /v1/stats/flop-leaderboard` MUST serve the cached in-memory projection
-with zero DB reads (`SPEC-017 §11b`), exposing `summary`, `miners[]`, Top-3
-`highlights`, 7-day `race`, and `methodology` with zero raw IPs, endpoints, or
-GitHub IDs. `GET /internal/flop/routing-weights` MUST be bearer-protected by
-`GatewayInternalBearerMatches` and assign `2.0` weight to claimed clean
-unclustered miners, `1.0` default, and `0.0` (`excluded: true`) to opted-out or
-wash-flagged miners.
+with zero DB reads (`SPEC-017 §11b`), exposing `summary` (including
+`sybil_excluded_count`), `miners[]` (capped at `MaxFlopLeaderboardLimit = 2500`,
+with `external_unverified: true` on FLOPMesh-only zero-passive rows), Top-3
+`highlights`, 7-day `race`, `methodology`, optional `sources[]`, and explicit
+coverage counts (`total_indexed`, `sybil_filtered`, `eligible_count`,
+`active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. Note that `summary` totals (`total_passive_points`, `total_active_points`,
+`total_points`, and `eligible_count`) reflect all eligible miners before row
+truncation and may exceed `len(miners)` when more than `2500` eligible miners
+exist. The unified `GET /v1/stats/genesis-leaderboard` endpoint caps combined
+rows at `UnifiedLeaderboardLimit = 2500`. `GET /internal/flop/routing-weights`
+MUST be bearer-protected by `GatewayInternalBearerMatches` and assign `2.0`
+weight to claimed clean unclustered miners, `1.0` default, `1.0` (`excluded:
+false`, `reason: "external_sybil_uncorroborated"`) to unauthenticated
+third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
+(`excluded: true`) to opted-out or internally wash-flagged miners.

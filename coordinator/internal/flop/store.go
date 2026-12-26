@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -110,6 +111,7 @@ type Store interface {
 	ReenrollMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Addr, sigHex string, now time.Time) error
 	UpdateProfile(ctx context.Context, pubkeyHex, accountID string, ghID int64, displayHandle, xHandle string, now time.Time) (MinerClaimRecord, error)
 	ListMyMiners(ctx context.Context, accountID string, ghID int64) ([]MinerClaimRecord, error)
+	DeleteAccountClaims(ctx context.Context, accountID string) error
 	LoadCampaignState(ctx context.Context, day time.Time) (claims map[string]MinerClaimRecord, optOuts map[string]bool, daily map[string]DailySnapshotMetrics, historyDays map[string]int, totals SeasonTotals, err error)
 	PersistRefresh(ctx context.Context, miners []MinerUpsert, daily []DailySnapshotMetrics, ledger []LedgerEntry, projection *LeaderboardPayload, now time.Time) error
 	AppendAuditEvent(ctx context.Context, eventType, pubkeyHex, actor string, detail any) error
@@ -351,6 +353,15 @@ func (s *MemoryStore) UpdateProfile(_ context.Context, pubkeyHex, accountID stri
 	c.UpdatedAt = now.UTC().Format(time.RFC3339)
 	s.claims[pubkeyHex] = c
 	return c, nil
+}
+
+// DeleteAccountClaims implements Store.
+func (s *MemoryStore) DeleteAccountClaims(_ context.Context, accountID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.DeleteFunc(s.challenges, func(_ string, c ChallengeRecord) bool { return c.AccountID == accountID })
+	maps.DeleteFunc(s.claims, func(_ string, c MinerClaimRecord) bool { return c.AccountID == accountID })
+	return nil
 }
 
 func (s *MemoryStore) ListMyMiners(_ context.Context, accountID string, ghID int64) ([]MinerClaimRecord, error) {
@@ -734,8 +745,8 @@ func (s *PGStore) ClaimMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Ad
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO flop_campaign_audit_events (event_type, pubkey_hex, actor, detail_json)
-		VALUES ('miner_claimed', $1, $2, $3::jsonb)`,
-		pubkeyHex, accountID, fmt.Sprintf(`{"display_handle":%q}`, displayHandle),
+		VALUES ('miner_claimed', $1, $2, '{}'::jsonb)`,
+		pubkeyHex, accountID,
 	); err != nil {
 		return MinerClaimRecord{}, err
 	}
@@ -916,6 +927,26 @@ func (s *PGStore) UpdateProfile(ctx context.Context, pubkeyHex, accountID string
 		ClaimedAt:     claimedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:     nowUTC.Format(time.RFC3339),
 	}, nil
+}
+
+// DeleteAccountClaims removes the account's challenges, then its claims with
+// their handles. A claim in flight needs its challenge row, so it either
+// commits before the second statement reads or finds no challenge.
+func (s *PGStore) DeleteAccountClaims(ctx context.Context, accountID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`DELETE FROM flop_claim_challenges WHERE account_id = $1`,
+		`DELETE FROM flop_miner_claims WHERE account_id = $1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, accountID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *PGStore) ListMyMiners(ctx context.Context, accountID string, ghID int64) ([]MinerClaimRecord, error) {

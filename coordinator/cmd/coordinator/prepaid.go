@@ -46,7 +46,7 @@ func conversionsRuntimeConfig(c config.PrepaidConversionsConfig) conversions.Con
 
 // withPrepaid mounts the SPEC-052 balance surface and starts its charge and
 // payment checks.
-func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, store *billing.Store, logger zerolog.Logger) (http.Handler, *prepaid.Service) {
+func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, store *billing.Store, closure []prepaid.ClosureStep, logger zerolog.Logger) (http.Handler, *prepaid.Service) {
 	if store == nil {
 		return base, nil
 	}
@@ -96,9 +96,10 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 			UnlimitedTrialCardListID:         cfg.Prepaid.Stripe.UnlimitedTrialCardListID,
 		},
 		// The allowance refresher renews the process lease at this interval.
-		Conversions: convCfg,
-		LeaseTTL:    3 * time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds) * time.Second,
-		Logger:      logger.With().Str("subsystem", "prepaid").Logger(),
+		Conversions:  convCfg,
+		ClosureSteps: closure,
+		LeaseTTL:     3 * time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds) * time.Second,
+		Logger:       logger.With().Str("subsystem", "prepaid").Logger(),
 	}, store)
 	go service.Run(ctx)
 	if convCfg.AnyEnabled() {

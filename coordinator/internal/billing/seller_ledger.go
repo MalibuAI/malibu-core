@@ -219,37 +219,7 @@ func validateNonZeroEVMAddress(raw string) (string, error) {
 
 func ensureSellerPayoutWalletSafeTx(ctx context.Context, conn *sql.Conn, sa, addrIn string) error {
 	addr := strings.ToLower(strings.TrimSpace(addrIn))
-	const q, bSQL = `SELECT EXISTS(SELECT 1 FROM `, `SELECT DISTINCT rbc.account_id FROM seller_earnings se JOIN routed_charge_suppliers rcs ON rcs.charge_id=se.charge_id JOIN routed_billing_charges rbc ON rbc.charge_id=rcs.charge_id WHERE se.seller_account_id=?`
-	const bIn = `account_id IN (` + bSQL + `)`
-	const rbc, rcs, spw, spwh, awl, apw, pp, pdi, agl = "routed_billing_charges", "routed_charge_suppliers", "seller_payout_wallets", "seller_payout_wallet_history", "account_wallet_links", "account_payout_wallets", "prepaid_payments", "prepaid_deposit_intents", "account_github_links"
-	hasAll := func(ts []string) (bool, error) {
-		n := 0
-		for _, t := range ts {
-			if ok, err := tableExistsTx(ctx, conn, t); err != nil {
-				return false, err
-			} else if ok {
-				n++
-			}
-		}
-		if n > 0 && n < len(ts) {
-			return false, fmt.Errorf("seller ledger: incomplete schema (%d/%d)", n, len(ts))
-		}
-		return n == len(ts), nil
-	}
-	check := func(ts []string, body string, args ...any) error {
-		if ok, err := hasAll(ts); err != nil || !ok {
-			return err
-		}
-		if hit, err := txExists(ctx, conn, q+body+`)`, args...); err != nil {
-			return slErr("self-dealing", err)
-		} else if hit {
-			return ErrSellerPayoutSelfDealing
-		}
-		return nil
-	}
-	one := func(tbl, w string, a ...any) error {
-		return check([]string{tbl}, tbl+` WHERE `+w, a...)
-	}
+	const spw, spwh, awl, apw, pp, pdi = "seller_payout_wallets", "seller_payout_wallet_history", "account_wallet_links", "account_payout_wallets", "prepaid_payments", "prepaid_deposit_intents"
 	for _, x := range []struct {
 		t, w string
 		a    []any
@@ -261,27 +231,69 @@ func ensureSellerPayoutWalletSafeTx(ctx context.Context, conn *sql.Conn, sa, add
 		{pp, `lower(payer)=? AND account_id<>?`, []any{addr, sa}},
 		{pdi, `lower(sender_address)=? AND account_id<>?`, []any{addr, sa}},
 	} {
-		if err := one(x.t, x.w, x.a...); err != nil {
+		if err := sellerSelfDealCheckTx(ctx, conn, []string{x.t}, x.t+` WHERE `+x.w, x.a...); err != nil {
 			return err
 		}
 	}
-	for _, c := range []struct {
-		t []string
-		b string
-	}{
-		{[]string{rbc, rcs}, `(` + bSQL + `) b WHERE lower(b.account_id)=lower(?)`},
-		{[]string{agl, rbc, rcs}, agl + ` sgl JOIN ` + agl + ` bgl ON bgl.github_user_id=sgl.github_user_id WHERE sgl.account_id=? AND sgl.github_user_id>0 AND bgl.` + bIn},
-	} {
-		if err := check(c.t, c.b, sa, sa); err != nil {
-			return err
+	const buyers = `SELECT DISTINCT rbc.account_id FROM seller_earnings se JOIN routed_charge_suppliers rcs ON rcs.charge_id=se.charge_id JOIN routed_billing_charges rbc ON rbc.charge_id=rcs.charge_id WHERE se.seller_account_id=?`
+	if err := sellerSelfDealCheckTx(ctx, conn, []string{"account_closure_self_dealing", "routed_billing_charges", "routed_charge_suppliers"},
+		`account_closure_self_dealing WHERE role='seller' AND payee_account_id=? AND closed_account_id IN (`+buyers+`)`, sa, sa); err != nil {
+		return err
+	}
+	return sellerBuyersSelfDealTx(ctx, conn, sa, addr, buyers, sa)
+}
+
+// sellerSelfDealCheckTx returns ErrSellerPayoutSelfDealing if a row of body
+// exists. Without any of the tables there is nothing to check.
+func sellerSelfDealCheckTx(ctx context.Context, conn *sql.Conn, tables []string, body string, args ...any) error {
+	if ok, err := sellerSelfDealTablesTx(ctx, conn, tables); err != nil || !ok {
+		return err
+	}
+	if hit, err := txExists(ctx, conn, `SELECT EXISTS(SELECT 1 FROM `+body+`)`, args...); err != nil {
+		return slErr("self-dealing", err)
+	} else if hit {
+		return ErrSellerPayoutSelfDealing
+	}
+	return nil
+}
+
+func sellerSelfDealTablesTx(ctx context.Context, conn *sql.Conn, tables []string) (bool, error) {
+	n := 0
+	for _, t := range tables {
+		if ok, err := tableExistsTx(ctx, conn, t); err != nil {
+			return false, err
+		} else if ok {
+			n++
 		}
+	}
+	if n > 0 && n < len(tables) {
+		return false, fmt.Errorf("seller ledger: incomplete schema (%d/%d)", n, len(tables))
+	}
+	return n == len(tables), nil
+}
+
+// sellerBuyersSelfDealTx returns ErrSellerPayoutSelfDealing if one of the
+// buyers is the seller, or shares its GitHub user or a wallet. buyers selects
+// their account IDs and takes buyersArg; addr is another wallet of the seller,
+// or empty.
+func sellerBuyersSelfDealTx(ctx context.Context, conn *sql.Conn, sa, addr, buyers string, buyersArg any) error {
+	bIn := `account_id IN (` + buyers + `)`
+	const rbc, rcs, spw, spwh, awl, apw, pp, pdi, agl = "routed_billing_charges", "routed_charge_suppliers", "seller_payout_wallets", "seller_payout_wallet_history", "account_wallet_links", "account_payout_wallets", "prepaid_payments", "prepaid_deposit_intents", "account_github_links"
+	check := func(ts []string, body string, args ...any) error {
+		return sellerSelfDealCheckTx(ctx, conn, ts, body, args...)
+	}
+	if err := check([]string{rbc, rcs}, `(`+buyers+`) b WHERE lower(b.account_id)=lower(?)`, buyersArg, sa); err != nil {
+		return err
+	}
+	if err := check([]string{agl, rbc, rcs}, agl+` sgl JOIN `+agl+` bgl ON bgl.github_user_id=sgl.github_user_id WHERE sgl.account_id=? AND sgl.github_user_id>0 AND bgl.`+bIn, sa, buyersArg); err != nil {
+		return err
 	}
 	sw, err := sellerAccountWalletsTx(ctx, conn, sa)
 	if err != nil {
 		return err
 	}
 	sw[addr] = true
-	args, phs := []any{sa}, []string(nil)
+	args, phs := []any{buyersArg}, []string(nil)
 	for w := range sw {
 		if w != "" {
 			phs, args = append(phs, "?"), append(args, w)
@@ -297,8 +309,8 @@ func ensureSellerPayoutWalletSafeTx(ctx context.Context, conn *sql.Conn, sa, add
 	}{
 		{pp, bIn + ` AND lower(payer) IN (` + ph + `)`, args},
 		{apw, bIn + ` AND lower(wallet_address) IN (` + ph + `)`, args},
-		{spw, `seller_account_id IN (` + bSQL + `) AND lower(payout_address) IN (` + ph + `)`, args},
-		{spwh, `seller_account_id IN (` + bSQL + `) AND payout_address_lower IN (` + ph + `)`, args},
+		{spw, `seller_account_id IN (` + buyers + `) AND lower(payout_address) IN (` + ph + `)`, args},
+		{spwh, `seller_account_id IN (` + buyers + `) AND payout_address_lower IN (` + ph + `)`, args},
 		{awl, bIn + ` AND (lower(wallet_key) IN (` + ph + `) OR lower(wallet_address) IN (` + ph + `))`, awlArgs},
 		{pdi, bIn + ` AND lower(sender_address) IN (` + ph + `)`, args},
 	} {
@@ -306,7 +318,7 @@ func ensureSellerPayoutWalletSafeTx(ctx context.Context, conn *sql.Conn, sa, add
 			return err
 		}
 	}
-	if ok, err := hasAll([]string{"provider_ownership", "provider_payout_addresses"}); err != nil || !ok {
+	if ok, err := sellerSelfDealTablesTx(ctx, conn, []string{"provider_ownership", "provider_payout_addresses"}); err != nil || !ok {
 		return err
 	}
 	return check([]string{agl, rbc, rcs}, agl+` agl JOIN provider_ownership po ON po.github_user_id=agl.github_user_id JOIN provider_payout_addresses ppa ON ppa.provider_id=po.provider_id WHERE agl.`+bIn+` AND lower(ppa.address) IN (`+ph+`)`, args...)

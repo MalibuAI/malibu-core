@@ -45,6 +45,7 @@ var routedOnlyRows = map[string]bool{
 	"gemini-4-neon":                                true,
 	"gpt-5.6-sol":                                  true,
 	"gpt-6-astra":                                  true,
+	"gpt-6-luna":                                   true,
 	"gpt-6.1-sol":                                  true,
 	"gpt-6.2-astra":                                true,
 	"gpt-6.2-sol":                                  true,

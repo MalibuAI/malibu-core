@@ -72,6 +72,7 @@ var catalogKeyToPublicID = map[string]string{
 	"google-gemma-4-26b-a4b-it":                                "gemma-4-26b",
 	"gpt-5.6-sol":                                              "gpt-5.6-sol",
 	"gpt-6-astra":                                              "gpt-6-astra",
+	"gpt-6-luna":                                               "gpt-6-luna",
 	"gpt-6.1-sol":                                              "gpt-6.1-sol",
 	"gpt-6.2-astra":                                            "gpt-6.2-astra",
 	"gpt-6.2-sol":                                              "gpt-6.2-sol",

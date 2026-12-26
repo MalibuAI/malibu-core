@@ -88,10 +88,8 @@ var (
 	ErrPartnerPayoutExists  = errors.New("partner: payout for that month is already recorded")
 	ErrPartnerNotPayable    = errors.New("partner: month is not payable yet or amount exceeds the balance due")
 
-	// generated default affiliate codes; a partner code must never look like one.
-	partnerGeneratedCodePattern = regexp.MustCompile(`^mb[0-9a-f]{8}$`)
-	partnerMonthPattern         = regexp.MustCompile(`^[0-9]{4}-(0[1-9]|1[0-2])$`)
-	partnerReferencePattern     = regexp.MustCompile(`^[A-Za-z0-9 _.:#/-]{1,128}$`)
+	partnerMonthPattern     = regexp.MustCompile(`^[0-9]{4}-(0[1-9]|1[0-2])$`)
+	partnerReferencePattern = regexp.MustCompile(`^[A-Za-z0-9 _.:#/-]{1,128}$`)
 )
 
 // Partner is one operator-set partner record.
@@ -150,7 +148,7 @@ func validPartnerTerms(bps, termDays int, notes string) bool {
 // default affiliate codes.
 func NormalizePartnerCode(raw string) (string, error) {
 	code, err := NormalizeReferralCode(raw)
-	if err != nil || partnerGeneratedCodePattern.MatchString(code) {
+	if err != nil || generatedReferralCodePattern.MatchString(code) {
 		return "", ErrPartnerInvalid
 	}
 	return code, nil
@@ -174,20 +172,21 @@ func (s *Store) CreatePartner(ctx context.Context, in Partner, now time.Time) (P
 		} else if dup {
 			return ErrPartnerExists
 		}
-		var owner string
-		err := conn.QueryRowContext(ctx, `SELECT account_id FROM affiliate_profiles WHERE code=?`, code).Scan(&owner)
-		switch {
-		case err == nil && owner != in.AccountID:
+		if owner, err := referralCodeOwnerQ(ctx, conn, code); err != nil {
+			return err
+		} else if owner != "" && owner != in.AccountID {
 			return ErrPartnerCodeTaken
-		case err != nil && !errors.Is(err, sql.ErrNoRows):
-			return fmt.Errorf("partner: code owner: %w", err)
 		}
 		// Never free a vanity code the account already hands out: links in
-		// circulation would resolve to whoever claims it next.
-		if other, err := hasRow(ctx, conn, "partner vanity", `SELECT EXISTS(SELECT 1 FROM affiliate_profiles WHERE account_id=?1 AND is_vanity=1 AND code<>?2)`, in.AccountID, code); err != nil {
+		// circulation would resolve to whoever claims it next. A generated code
+		// is kept as an alias instead, even when it is marked as vanity.
+		if prof, found, err := loadAffiliateProfile(ctx, conn, in.AccountID); err != nil {
 			return err
-		} else if other {
+		} else if found && prof.IsVanity && prof.Code != code && !generatedReferralCodePattern.MatchString(prof.Code) {
 			return ErrPartnerHasVanityCode
+		}
+		if err := retireGeneratedCodeTx(ctx, conn, in.AccountID, code, stamp); err != nil {
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc)
@@ -354,15 +353,15 @@ type PartnerReconcileResult struct {
 // partners. An account is attributed once (first touch across all partners
 // wins, by time) from an unblocked affiliate attribution to the partner
 // account (link) or the referral_code of one of its Unlimited subscriptions
-// (checkout). It is recorded blocked, earning nothing, when it is the partner
-// itself or shares its GitHub identity, Google identity, an Unlimited card
-// fingerprint (trial or paid invoice), or a wallet, or when it paid an
-// Unlimited fee before the attribution time. Rows never change afterwards.
-// A code typed at checkout also
-// cannot claim an account that already deposited or has another referrer.
-// Accounts whose first touch belongs to a disabled partner stay unattributed
-// until it is enabled, and an attribution never starts before the partner was
-// last enabled.
+// (checkout), which may be the partner's code or a retired code of its account.
+// It is recorded blocked, earning nothing, when it is the partner itself or
+// shares its GitHub identity, Google identity, an Unlimited card fingerprint
+// (trial or paid invoice), or a wallet, or when it paid an Unlimited fee before
+// the attribution time. Rows never change afterwards.
+// A code typed at checkout also cannot claim an account that already deposited
+// or has another referrer. Accounts whose first touch belongs to a disabled
+// partner stay unattributed until it is enabled, and an attribution never
+// starts before the partner was last enabled.
 // Timestamps are compared after parsing, so it does not matter when it runs.
 func (s *Store) ReconcilePartnerAttributions(ctx context.Context, now time.Time) (PartnerReconcileResult, error) {
 	now = utcNow(now)
@@ -419,10 +418,14 @@ SELECT aa.referred_account_id, aa.referrer_account_id, aa.attributed_at_utc
 		if err := lr.Err(); err != nil {
 			return err
 		}
+		// One subscription matches at most one partner: partners.account_id is
+		// unique, and an alias always has the generated shape that
+		// NormalizePartnerCode refuses, so a code is never both.
 		cr, err := conn.QueryContext(ctx, `
-SELECT u.account_id, lower(u.referral_code), u.created_at_utc
+SELECT u.account_id, p.code, u.created_at_utc
   FROM unlimited_subscriptions u
-  JOIN partners p ON p.code = lower(u.referral_code)
+  LEFT JOIN affiliate_code_aliases al ON al.code = lower(u.referral_code)
+  JOIN partners p ON p.code = lower(u.referral_code) OR p.account_id = al.account_id
  WHERE u.referral_code <> ''
    AND NOT EXISTS (SELECT 1 FROM partner_attributions pa WHERE pa.account_id = u.account_id)`)
 		if err != nil {
@@ -522,7 +525,7 @@ SELECT created_at_utc FROM prepaid_stripe_payments WHERE account_id = ?1`, accou
 			return "", err
 		}
 	}
-	rows, err := conn.QueryContext(ctx, `SELECT created_at_utc FROM plan_fee_charges WHERE account_id = ?`, account)
+	rows, err := conn.QueryContext(ctx, `SELECT created_at_utc FROM plan_fee_charges WHERE account_id = ? AND funding <> 'operator_grant'`, account)
 	if err != nil {
 		return "", fmt.Errorf("partner: prior fees: %w", err)
 	}

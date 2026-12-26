@@ -14,7 +14,7 @@ import (
 // Unlimited Plan (SPEC-005 Appendix I.9). The coordinator decides entitlement
 // at admit and reports it as unlimited_applied; the gateway then:
 //   - runs the request in a per-account pool of unlimitedSlotsPerSeat slots
-//     per agent (admit's unlimited_agents * 2, at most unlimitedSlotsPerAccount),
+//     per agent (admit's unlimited_agents * 5, at most unlimitedSlotsPerAccount),
 //     apart from the account's other routed traffic,
 //   - in the slow lane (plan_slow_lane_paced), holds the request for the
 //     coordinator's wait, up to the pace hold (paceMaxWait), and admits
@@ -79,10 +79,14 @@ var unlimitedPaceBusyBackoff = []time.Duration{
 }
 
 const (
-	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat.
-	unlimitedSlotsPerSeat = 2
-	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (5 seats x 2 streams).
-	unlimitedSlotsPerAccount      = 10
+	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat
+	// (coordinator billing.UnlimitedSlotsPerSeat).
+	unlimitedSlotsPerSeat = 5
+	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (5 seats x 5 streams).
+	unlimitedSlotsPerAccount = 25
+	// unlimitedMaxWaitersPerAccount bounds the requests one account can have
+	// queued for a busy slot (X-Wait-For-Slot); it stays fixed per account so
+	// open coordinator holds stay under its 2 x slots ceiling at every seat count.
 	unlimitedMaxWaitersPerAccount = 2
 	// unlimitedMaxPaceWaitersPerAccount bounds the requests one account can
 	// have held in the slow-lane wait at once; more get 429 at once.
@@ -372,7 +376,8 @@ func waitForUnlimitedSlot(r *http.Request) bool {
 }
 
 // unlimitedSlotLimit is the account's Unlimited slot count for an admit
-// that reported agents seats (0 from an older coordinator: 1 legacy seat = 2).
+// that reported agents seats (0 from an older coordinator: 1 legacy seat =
+// unlimitedSlotsPerSeat).
 func unlimitedSlotLimit(agents int) int {
 	if agents < 1 {
 		return unlimitedSlotsPerSeat

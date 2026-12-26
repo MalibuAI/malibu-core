@@ -1192,7 +1192,7 @@ type routedBillingAdmitResponse struct {
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
 	// UnlimitedAgents is the subscription's agent count on an Unlimited
 	// admit (0 from an older coordinator defaults to 1 legacy seat =
-	// unlimitedSlotsPerSeat, i.e. 2 concurrent slots).
+	// unlimitedSlotsPerSeat, i.e. 5 concurrent slots).
 	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
 	// UnlimitedLane ("fast" or "slow") and UnlimitedDailyResetMs come with an
 	// Unlimited admit for the X-Malibu-Priority and X-Malibu-Daily-Reset-At

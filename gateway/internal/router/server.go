@@ -285,19 +285,19 @@ type Server struct {
 	// error, timeout or 5xx) and that payload stands in for it (see
 	// publicModelsStaleServeWindow); publicModelsFailUntil is the earliest
 	// time of the next background refetch.
-	publicModelsFetchedAt    time.Time
-	publicModelsFailing      bool
-	publicModelsFailUntil    time.Time
-	publicModelsFetchErrors  atomic.Int64
-	publicModelsStaleServed  atomic.Int64
-	publicModelsRouterSt        *routerBackendState
-	publicModelsEHBPEnable      bool
-	publicModelsTEESealedOnly   bool
-	publicModelsFlight       *publicModelsFlight
-	publicModelsHintID       string
-	publicModelsHintExpires  time.Time
-	publicModelsHintRouterSt *routerBackendState
-	publicModelsHintEHBP     bool
+	publicModelsFetchedAt     time.Time
+	publicModelsFailing       bool
+	publicModelsFailUntil     time.Time
+	publicModelsFetchErrors   atomic.Int64
+	publicModelsStaleServed   atomic.Int64
+	publicModelsRouterSt      *routerBackendState
+	publicModelsEHBPEnable    bool
+	publicModelsTEESealedOnly bool
+	publicModelsFlight        *publicModelsFlight
+	publicModelsHintID        string
+	publicModelsHintExpires   time.Time
+	publicModelsHintRouterSt  *routerBackendState
+	publicModelsHintEHBP      bool
 
 	coordModelsReasoningMu        sync.RWMutex
 	coordModelsReasoningRefreshMu sync.Mutex

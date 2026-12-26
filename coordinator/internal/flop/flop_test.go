@@ -431,7 +431,7 @@ func TestPassiveAllocationCapsAndPrivacy(t *testing.T) {
 	var lowMiners []SnapshotMiner
 	for i := 0; i < 400; i++ {
 		addr, _, _ := testMinerKey(t, "lowq-"+strconv.Itoa(i))
-		m := validSnapshotMiner(addr, "https://m"+strconv.Itoa(i)+".example.com")
+		m := validSnapshotMiner(addr, "https://m"+strconv.Itoa(i)+".org"+strconv.Itoa(i)+".com")
 		m.Uptime = &SnapshotUptime{Ready24h: 0.20, Live7d: 0.20}
 		m.Reliability.Settled = 1
 		m.Reliability.Timeouts = 4
@@ -905,6 +905,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	var (
 		uaMu       sync.Mutex
 		gotUA      string
+		failFS     atomic.Bool
 		failDir    atomic.Bool
 		failNetMap atomic.Bool
 	)
@@ -961,6 +962,10 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/firstset":
+			if failFS.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			_, _ = w.Write(fsBody)
 		case "/dir":
 			if failDir.Load() {
@@ -1163,6 +1168,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("expired fallback Refresh failed: %v", err)
 	}
+	// Restored v2 Refresh succeeds after Firstset recovers; expired directory fallback drops dir-only miner.
 	lb3, _ := svc.Snapshot()
 	if lb3.TotalIndexed != 4 {
 		t.Fatalf("expected expired directory fallback to drop dir-only miner (TotalIndexed=4), got %d", lb3.TotalIndexed)
@@ -1176,4 +1182,16 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	if !sawExpired {
 		t.Fatalf("expected directory fallback_expired status, got %+v", lb3.Sources)
 	}
+
+	// Primary Firstset failure with expired fallback must fail Refresh and preserve prior cache.
+	failFS.Store(true)
+	curTime = curTime.Add(3 * time.Hour)
+	if err := svc.Refresh(context.Background()); err == nil {
+		t.Fatal("expected Refresh to fail when primary Firstset feed expires while secondary feeds succeed")
+	}
+	lbAfterFS, _ := svc.Snapshot()
+	if lbAfterFS.TotalIndexed != 4 {
+		t.Fatalf("expected prior cached snapshot (TotalIndexed=4) to be preserved on Firstset expiry, got %d", lbAfterFS.TotalIndexed)
+	}
+	failFS.Store(false)
 }

@@ -368,6 +368,12 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		}
 	}
 
+	// If the primary Firstset source is configured and has neither a fresh fetch nor
+	// a non-expired fallback, fail Refresh so we never overwrite a healthy cached
+	// leaderboard (or persist degraded daily rows) from secondary feeds alone.
+	if fsConfigured && fsSnap == nil {
+		return CatalogSnapshot{}, nil, sybil, pausePassiveAccrual, sources, fmt.Errorf("primary firstset catalog unavailable with no valid fallback")
+	}
 	merged, enrichment := MergeCatalogSources(fsSnap, dirSnap, meshSnap)
 	if configuredCount > 0 && failedCount == configuredCount && len(merged.Miners) == 0 {
 		return CatalogSnapshot{}, nil, sybil, pausePassiveAccrual, sources, fmt.Errorf("all %d flop sources failed with no fallback snapshot", configuredCount)

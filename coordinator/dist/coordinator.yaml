@@ -681,6 +681,10 @@ billing:
       prompt_credits_per_mtok: 4190000
       prompt_cache_hit_credits_per_mtok: 420000
       completion_credits_per_mtok: 20950000
+    gpt-6-luna:
+      prompt_credits_per_mtok: 120000
+      prompt_cache_hit_credits_per_mtok: 12000
+      completion_credits_per_mtok: 600000
     gpt-6.1-sol:
       prompt_credits_per_mtok: 1090000
       prompt_cache_hit_credits_per_mtok: 100000

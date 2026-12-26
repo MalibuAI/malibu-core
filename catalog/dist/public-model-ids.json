@@ -241,6 +241,13 @@
       "retired": false
     },
     {
+      "public_id": "gpt-6-luna",
+      "catalog_key": "gpt-6-luna",
+      "registry_id": "openai/gpt-6-luna",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
       "public_id": "gpt-6.1-sol",
       "catalog_key": "gpt-6.1-sol",
       "registry_id": "openai/gpt-6.1-sol",

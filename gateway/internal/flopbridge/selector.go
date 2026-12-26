@@ -91,10 +91,10 @@ type Selector struct {
 	sybilFetchMu    sync.Mutex
 	flopMeshFetchMu sync.Mutex
 	badMiners       map[[32]byte]badMinerEntry
-	catalog      *cachedCatalog
-	flopMesh     *cachedFlopMesh
-	sybilMap     *cachedSybilMap
-	weights      *cachedRoutingWeights
+	catalog         *cachedCatalog
+	flopMesh        *cachedFlopMesh
+	sybilMap        *cachedSybilMap
+	weights         *cachedRoutingWeights
 }
 
 // NewSelector constructs a miner selector from a validated Config.

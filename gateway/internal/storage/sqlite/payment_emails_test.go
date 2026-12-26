@@ -53,6 +53,9 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 	if ok, err := s.ClaimPaymentEmail(ctx, stale, tmpl, "acct_1", "2026-12-26", now.Add(22*time.Minute)); err != nil || ok {
 		t.Fatalf("stale reclaim must stop after max attempts: %v %v", ok, err)
 	}
+	if has, err := s.HasPaymentEmail(ctx, stale, tmpl, now.Add(22*time.Minute)); err != nil || !has {
+		t.Fatalf("exhausted stale claim must report handled: %v %v", has, err)
+	}
 	if err := s.FinishPaymentEmail(ctx, id, tmpl, "bogus", "", now); err == nil {
 		t.Fatal("expected invalid status error")
 	}

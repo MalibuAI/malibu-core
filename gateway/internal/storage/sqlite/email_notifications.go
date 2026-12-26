@@ -408,17 +408,17 @@ func (s *Store) FinishPaymentEmail(ctx context.Context, eventID, template, statu
 	return nil
 }
 
-// HasPaymentEmail reports whether a handled or fresh in-flight claim row
-// already exists for (eventID, template) relative to now.
+// HasPaymentEmail reports whether a handled, exhausted, or fresh in-flight
+// claim row already exists for (eventID, template) relative to now.
 func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string, now time.Time) (bool, error) {
 	staleBefore := encodeTime(now.UTC().Add(-paymentEmailClaimStaleAfter))
 	var one int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT 1 FROM payment_email_log
 		 WHERE event_id = ? AND template = ?
-		   AND (status IN ('sent', 'failed', 'skipped') OR (status = 'claimed' AND created_at > ?))
+		   AND (status IN ('sent', 'failed', 'skipped') OR (status = 'claimed' AND (attempts >= ? OR created_at > ?)))
 		 LIMIT 1`,
-		eventID, template, staleBefore).Scan(&one)
+		eventID, template, paymentEmailMaxAttempts, staleBefore).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

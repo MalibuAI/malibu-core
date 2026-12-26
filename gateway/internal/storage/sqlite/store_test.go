@@ -2054,12 +2054,12 @@ func TestValidDemandModelIDKnowsGLM53FlashIdentities(t *testing.T) {
 		"minimaxai/minimax-m3.1-flash-abliterated", "minimax/minimax-m3.1-flash-abliterated", "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated",
 		"deepseek/deepseek-v4-flash-abliterated", "qwen/qwen3.8-flash-next-abliterated", "latent-variable/Qwen3.8-Flash-Next-heretic-2-oQ4e-mtp",
 		"aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated",
-		"glm-5.3-flash", "jundot/glm-5.3-flash-oq4e-mtp", "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp", "aug11/deepseek-v4-flash-0731-mxfp4-mlx-abliterated"} {
+		"glm-5.3-flash", "z-ai/glm-5.3-flashx", "glm-5.3-flashx", "jundot/glm-5.3-flash-oq4e-mtp", "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp", "aug11/deepseek-v4-flash-0731-mxfp4-mlx-abliterated"} {
 		if !validDemandModelID(model) || sanitizeStoredDemandModelID(model, true) != model {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"z-ai/glm-5.3-flashx", "zai-org/glm-5.3",
+	for _, model := range []string{"z-ai/glm-5.3-flashy", "zai-org/glm-5.3",
 		"deepseek/deepseek-v4-flash-abliteratedx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)

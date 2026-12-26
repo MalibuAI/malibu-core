@@ -17,9 +17,20 @@ type notificationStatsStore interface {
 	EmailNotificationCounts(ctx context.Context, fromDayUTC string) ([]storage.EmailNotificationCount, error)
 }
 
+type paymentEmailStatsStore interface {
+	PaymentEmailCounts(ctx context.Context, fromDayUTC string) ([]storage.EmailNotificationCount, error)
+}
+
 var (
-	notificationStatsTemplates = []string{storage.EmailTemplateQuotaRefill, storage.EmailTemplateUnlimitedTrialNudge}
-	notificationStatsStatuses  = []string{storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped}
+	notificationStatsTemplates = []string{
+		storage.EmailTemplateQuotaRefill,
+		storage.EmailTemplateUnlimitedTrialNudge,
+		storage.EmailTemplatePaymentTopUpConfirmed,
+		storage.EmailTemplatePaymentAutoRechargeConfirmed,
+		storage.EmailTemplatePaymentPlanConfirmed,
+		storage.EmailTemplatePaymentUnlimitedConfirmed,
+	}
+	notificationStatsStatuses = []string{storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped}
 )
 
 type notificationStatsDay struct {
@@ -54,6 +65,18 @@ func (s *Server) handleNotificationStats(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "notification_stats_failed", "Could not load notification stats")
 		return
+	}
+	pStore, ok := s.readStore().(paymentEmailStatsStore)
+	if !ok {
+		pStore, ok = s.store.(paymentEmailStatsStore)
+	}
+	if ok {
+		pRows, err := pStore.PaymentEmailCounts(r.Context(), from)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "notification_stats_failed", "Could not load notification stats")
+			return
+		}
+		rows = append(rows, pRows...)
 	}
 	days := make([]notificationStatsDay, notificationStatsDays)
 	index := make(map[string]int, notificationStatsDays)

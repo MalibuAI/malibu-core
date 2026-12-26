@@ -540,6 +540,7 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		}
 		customerID = bound.StripeCustomerID
 	}
+	s.fillStripeCustomerEmail(stripeCtx, accountID, customerID, buyerEmailFromHeader(r))
 
 	successURL, cancelURL := s.deriveCheckoutRedirectURLs(r)
 	stripeReq := stripeCheckoutReq{
@@ -1293,6 +1294,11 @@ func (s *Service) patchAutoRecharge(w http.ResponseWriter, r *http.Request, acco
 	st, err := ss.PatchAutoRechargeSettings(r.Context(), accountID, patch, s.stripeAutoRechargeLimits(), s.now().UTC())
 	switch {
 	case err == nil:
+		if email := buyerEmailFromHeader(r); email != "" {
+			if cust, exists, cErr := ss.GetStripeCustomer(r.Context(), accountID); cErr == nil && exists && cust.StripeCustomerID != "" {
+				s.fillStripeCustomerEmail(r.Context(), accountID, cust.StripeCustomerID, email)
+			}
+		}
 		writeJSON(w, http.StatusOK, formatAutoRechargeResponse(st))
 	case errors.Is(err, billing.ErrStripeInvalidAutoRecharge):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_auto_recharge", "Auto-recharge bounds are invalid")

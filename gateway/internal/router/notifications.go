@@ -309,6 +309,140 @@ func (s *Server) lookupUnlimitedTrialRecipient(ctx context.Context, accountID st
 	return notifications.TrialRecipient{Eligible: false}, nil
 }
 
+const (
+	recentPaymentEventsPath   = "/internal/billing/recent-payment-events"
+	paymentEmailsMaxRespBytes = 1 << 20
+)
+
+// RunPaymentEmailNotifier runs the transactional payment confirmation email
+// poller until ctx ends. Returns at once when notifications are disabled or
+// payment_emails_disabled is true.
+func (s *Server) RunPaymentEmailNotifier(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.PaymentEmailsDisabled {
+		return
+	}
+	store, ok := s.store.(notifications.PaymentEmailStore)
+	if !ok {
+		slog.Error("payment confirmation emails disabled: store does not support payment email log")
+		return
+	}
+	sender := notifications.ResendClient{
+		APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun,
+	}
+	runner, err := notifications.NewPaymentEmailRunner(
+		cfg,
+		store,
+		sender,
+		s.fetchRecentPaymentEvents,
+		func(ctx context.Context, accountID string) (notifications.PaymentRecipient, error) {
+			return s.lookupPaymentRecipient(ctx, accountID, false)
+		},
+		s.notificationsPaused,
+	)
+	if err != nil {
+		slog.Error("payment confirmation emails disabled", "error", err)
+		return
+	}
+	runner.SetPrimaryLookup(func(ctx context.Context, accountID string) (notifications.PaymentRecipient, error) {
+		return s.lookupPaymentRecipient(ctx, accountID, true)
+	})
+	runner.SetWriteGuard(s.EnterBackgroundWriter)
+	slog.Info("payment confirmation email poller started",
+		"dry_run", cfg.DryRun,
+		"max_age_minutes", cfg.PaymentEmailsMaxAgeOrDefault(),
+		"poll_minutes", cfg.PaymentEmailsPollOrDefault(),
+	)
+	runner.Run(ctx)
+}
+
+func (s *Server) fetchRecentPaymentEvents(ctx context.Context, maxAgeMinutes, limit int) ([]notifications.PaymentEvent, error) {
+	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
+	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
+	if s.client == nil || base == "" || token == "" {
+		return nil, errors.New("coordinator recent payment events unavailable")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
+	defer cancel()
+	q := url.Values{}
+	q.Set("max_age_minutes", strconv.Itoa(maxAgeMinutes))
+	q.Set("limit", strconv.Itoa(limit))
+	target := base + recentPaymentEventsPath + "?" + q.Encode()
+	upReq, err := newInternalUpstreamRequest(reqCtx, http.MethodGet, target, recentPaymentEventsPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	upReq.Header.Set("Authorization", "Bearer "+token)
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil, errors.New("coordinator recent payment events status " + strconv.Itoa(resp.StatusCode))
+	}
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, paymentEmailsMaxRespBytes+1))
+	if err != nil || len(payload) > paymentEmailsMaxRespBytes {
+		return nil, errors.New("coordinator recent payment events response unreadable")
+	}
+	var out struct {
+		Events []notifications.PaymentEvent `json:"events"`
+	}
+	if err := json.Unmarshal(payload, &out); err != nil {
+		return nil, err
+	}
+	return out.Events, nil
+}
+
+// lookupPaymentRecipient checks that the account is active and has a verified
+// deliverable email. Unlike marketing emails, quota_refill_enabled = 0 does
+// NOT suppress transactional payment confirmations.
+func (s *Server) lookupPaymentRecipient(ctx context.Context, accountID string, usePrimary bool) (notifications.PaymentRecipient, error) {
+	src := s.readStore()
+	if usePrimary || src == nil {
+		src = s.store
+	}
+	acctStore, ok := src.(unlimitedTrialAccountStore)
+	if !ok && !usePrimary {
+		acctStore, ok = s.store.(unlimitedTrialAccountStore)
+	}
+	if !ok {
+		return notifications.PaymentRecipient{}, errors.New("account lookup unavailable")
+	}
+	acct, err := acctStore.LookupAccount(ctx, accountID)
+	if errors.Is(err, storage.ErrNotFound) {
+		return notifications.PaymentRecipient{Eligible: false}, nil
+	}
+	if err != nil {
+		return notifications.PaymentRecipient{}, err
+	}
+	if acct.Status != "active" {
+		return notifications.PaymentRecipient{Eligible: false}, nil
+	}
+
+	idStore, ok := src.(identityByProviderStore)
+	if !ok && !usePrimary {
+		idStore, ok = s.store.(identityByProviderStore)
+	}
+	if !ok {
+		return notifications.PaymentRecipient{}, errors.New("identity lookup unavailable")
+	}
+	for _, provider := range buyerEmailProviders {
+		identity, err := idStore.LookupAccountIdentityByProvider(ctx, accountID, provider)
+		if errors.Is(err, storage.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return notifications.PaymentRecipient{}, err
+		}
+		if auth.DeliverableEmail(identity.Email) {
+			return notifications.PaymentRecipient{Email: identity.Email, Eligible: true}, nil
+		}
+	}
+	return notifications.PaymentRecipient{Eligible: false}, nil
+}
+
 // unsubscribeBodyLimit bounds the RFC 8058 POST body
 // ("List-Unsubscribe=One-Click").
 const unsubscribeBodyLimit = 1 << 10

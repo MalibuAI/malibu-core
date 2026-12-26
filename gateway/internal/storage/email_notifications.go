@@ -4,8 +4,12 @@ import "time"
 
 // Email notification templates and log statuses (malibu-core#208).
 const (
-	EmailTemplateQuotaRefill         = "quota_refill"
-	EmailTemplateUnlimitedTrialNudge = "unlimited_trial_setup_nudge"
+	EmailTemplateQuotaRefill                  = "quota_refill"
+	EmailTemplateUnlimitedTrialNudge          = "unlimited_trial_setup_nudge"
+	EmailTemplatePaymentTopUpConfirmed        = "payment_topup_confirmed"
+	EmailTemplatePaymentAutoRechargeConfirmed = "payment_autorecharge_confirmed"
+	EmailTemplatePaymentPlanConfirmed         = "payment_plan_confirmed"
+	EmailTemplatePaymentUnlimitedConfirmed    = "payment_unlimited_confirmed"
 
 	EmailStatusSent    = "sent"
 	EmailStatusFailed  = "failed"

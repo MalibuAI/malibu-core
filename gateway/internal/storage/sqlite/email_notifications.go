@@ -354,3 +354,74 @@ func (s *Store) QuotaRefillStillEligible(ctx context.Context, accountID string) 
 	}
 	return err == nil, err
 }
+
+// ClaimPaymentEmail takes the per-payment send lock for (eventID, template) by
+// inserting a log row with status='failed'. It returns false when the row
+// already exists so restarts, retries, and blue/green colors never double-send.
+func (s *Store) ClaimPaymentEmail(ctx context.Context, eventID, template, accountID, dayUTC string, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO payment_email_log(event_id, template, account_id, day_utc, status, created_at)
+		VALUES(?, ?, ?, ?, 'failed', ?)
+		ON CONFLICT(event_id, template) DO NOTHING`,
+		eventID, template, accountID, dayUTC, encodeTime(now.UTC()))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// FinishPaymentEmail records the terminal outcome of a claimed payment email.
+func (s *Store) FinishPaymentEmail(ctx context.Context, eventID, template, status, providerMessageID string, _ time.Time) error {
+	switch status {
+	case storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped:
+	default:
+		return fmt.Errorf("unknown payment email status %q", status)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE payment_email_log SET status = ?, provider_message_id = ?
+		 WHERE event_id = ? AND template = ?`,
+		status, providerMessageID, eventID, template)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
+}
+
+// ReleasePaymentEmailClaim deletes an un-sent claim row (status='failed' and
+// empty provider_message_id) so a transient pre-send failure such as a primary
+// lookup error can be retried on the next poll.
+func (s *Store) ReleasePaymentEmailClaim(ctx context.Context, eventID, template string) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM payment_email_log
+		 WHERE event_id = ? AND template = ?
+		   AND status = 'failed' AND provider_message_id = ''`,
+		eventID, template)
+	return err
+}
+
+// PaymentEmailCounts returns aggregate payment_email_log row counts grouped by
+// day, template, and status for days on or after fromDayUTC.
+func (s *Store) PaymentEmailCounts(ctx context.Context, fromDayUTC string) ([]storage.EmailNotificationCount, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT day_utc, template, status, COUNT(*) FROM payment_email_log
+		 WHERE day_utc >= ?
+		 GROUP BY day_utc, template, status
+		 ORDER BY day_utc DESC, template, status`, fromDayUTC)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.EmailNotificationCount
+	for rows.Next() {
+		var c storage.EmailNotificationCount
+		if err := rows.Scan(&c.DayUTC, &c.Template, &c.Status, &c.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}

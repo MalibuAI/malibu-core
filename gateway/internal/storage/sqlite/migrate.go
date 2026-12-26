@@ -484,6 +484,19 @@ CREATE TABLE IF NOT EXISTS email_notification_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_email_notification_log_day ON email_notification_log(day_utc);
+
+CREATE TABLE IF NOT EXISTS payment_email_log (
+	event_id TEXT NOT NULL,
+	template TEXT NOT NULL,
+	account_id TEXT NOT NULL,
+	day_utc TEXT NOT NULL,
+	provider_message_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK(status IN ('sent','failed','skipped')),
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (event_id, template)
+);
+
+CREATE INDEX IF NOT EXISTS idx_payment_email_log_day ON payment_email_log(day_utc);
 `
 
 const schemaSQL = `

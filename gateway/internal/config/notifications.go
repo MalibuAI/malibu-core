@@ -43,6 +43,11 @@ type NotificationsConfig struct {
 	UnlimitedTrialNudgeMinAgeMinutes int  `yaml:"unlimited_trial_nudge_min_age_minutes"`
 	UnlimitedTrialNudgeMaxAgeMinutes int  `yaml:"unlimited_trial_nudge_max_age_minutes"`
 	UnlimitedTrialNudgePollMinutes   int  `yaml:"unlimited_trial_nudge_poll_minutes"`
+	// PaymentEmailsDisabled turns off transactional payment confirmation emails.
+	// Ships enabled whenever notifications.enabled is true.
+	PaymentEmailsDisabled      bool `yaml:"payment_emails_disabled"`
+	PaymentEmailsPollMinutes   int  `yaml:"payment_emails_poll_minutes"`
+	PaymentEmailsMaxAgeMinutes int  `yaml:"payment_emails_max_age_minutes"`
 }
 
 // Defaults for the Unlimited Plan trial setup nudge email.
@@ -51,6 +56,30 @@ const (
 	DefaultUnlimitedTrialNudgeMaxAgeMinutes = 1080
 	DefaultUnlimitedTrialNudgePollMinutes   = 15
 )
+
+// Defaults for transactional payment confirmation emails.
+const (
+	DefaultPaymentEmailsPollMinutes   = 2
+	DefaultPaymentEmailsMaxAgeMinutes = 60
+)
+
+// PaymentEmailsPollOrDefault returns the configured payment email poll
+// interval in minutes, or DefaultPaymentEmailsPollMinutes when unset (0).
+func (n NotificationsConfig) PaymentEmailsPollOrDefault() int {
+	if n.PaymentEmailsPollMinutes == 0 {
+		return DefaultPaymentEmailsPollMinutes
+	}
+	return n.PaymentEmailsPollMinutes
+}
+
+// PaymentEmailsMaxAgeOrDefault returns the configured payment email lookback
+// window in minutes, or DefaultPaymentEmailsMaxAgeMinutes when unset (0).
+func (n NotificationsConfig) PaymentEmailsMaxAgeOrDefault() int {
+	if n.PaymentEmailsMaxAgeMinutes == 0 {
+		return DefaultPaymentEmailsMaxAgeMinutes
+	}
+	return n.PaymentEmailsMaxAgeMinutes
+}
 
 // UnlimitedTrialNudgeMinAgeOrDefault returns the configured minimum age in
 // minutes, or DefaultUnlimitedTrialNudgeMinAgeMinutes when unset (0).
@@ -98,6 +127,8 @@ func DefaultNotificationsConfig() NotificationsConfig {
 		UnlimitedTrialNudgeMinAgeMinutes: DefaultUnlimitedTrialNudgeMinAgeMinutes,
 		UnlimitedTrialNudgeMaxAgeMinutes: DefaultUnlimitedTrialNudgeMaxAgeMinutes,
 		UnlimitedTrialNudgePollMinutes:   DefaultUnlimitedTrialNudgePollMinutes,
+		PaymentEmailsPollMinutes:         DefaultPaymentEmailsPollMinutes,
+		PaymentEmailsMaxAgeMinutes:       DefaultPaymentEmailsMaxAgeMinutes,
 	}
 }
 
@@ -199,6 +230,16 @@ func (n NotificationsConfig) validate() error {
 		}
 		if poll < 1 || poll > 120 {
 			return fmt.Errorf("notifications.unlimited_trial_nudge_poll_minutes must be 1-120")
+		}
+	}
+	if !n.PaymentEmailsDisabled {
+		poll := n.PaymentEmailsPollOrDefault()
+		maxAge := n.PaymentEmailsMaxAgeOrDefault()
+		if poll < 1 || poll > 60 {
+			return fmt.Errorf("notifications.payment_emails_poll_minutes must be 1-60")
+		}
+		if maxAge < 5 || maxAge > 1440 {
+			return fmt.Errorf("notifications.payment_emails_max_age_minutes must be 5-1440")
 		}
 	}
 	return nil

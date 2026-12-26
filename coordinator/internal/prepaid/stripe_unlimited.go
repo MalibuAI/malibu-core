@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/mail"
 	"strconv"
 	"strings"
 	"sync"
@@ -246,22 +247,54 @@ func (s *Service) VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.Prom
 	return nil
 }
 
-// unlimitedCustomerEmailTimeout bounds the best-effort email fill so a slow
-// Stripe cannot use up the gateway's timeout before the session exists.
-const unlimitedCustomerEmailTimeout = 3 * time.Second
+// BuyerEmailHeader carries the buyer's verified sign-in email from the
+// gateway to Stripe checkout and auto-recharge handlers.
+const BuyerEmailHeader = "X-MacProvider-Buyer-Email"
 
-// fillUnlimitedCustomerEmail puts the buyer's email on the bound Stripe
-// Customer when it has none, so Stripe can send receipts. It runs after the
-// bind (whichever customer won a race gets it), never overwrites an email,
-// and never blocks checkout: a failure is only logged.
-func (s *Service) fillUnlimitedCustomerEmail(ctx context.Context, accountID, customerID, email string) {
+const (
+	// buyerEmailMaxLen caps the forwarded buyer email length (RFC 5321).
+	buyerEmailMaxLen = 254
+	// stripeCustomerEmailTimeout bounds the best-effort email fill so a slow
+	// Stripe cannot use up the gateway's timeout before the session exists.
+	stripeCustomerEmailTimeout = 3 * time.Second
+)
+
+// buyerEmailFromHeader returns the single, well-formed buyer email the
+// gateway sent, or "" when there is none or it is malformed. A bad value
+// never blocks checkout or auto-recharge.
+func buyerEmailFromHeader(r *http.Request) string {
+	vals := r.Header.Values(BuyerEmailHeader)
+	if len(vals) != 1 {
+		return ""
+	}
+	email := vals[0]
+	if email == "" || len(email) > buyerEmailMaxLen || email != strings.TrimSpace(email) || strings.Count(email, "@") != 1 {
+		return ""
+	}
+	for _, c := range email {
+		if c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == ',' || c == '"' {
+			return ""
+		}
+	}
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email {
+		return ""
+	}
+	return email
+}
+
+// fillStripeCustomerEmail puts the buyer's email on the bound Stripe Customer
+// when it has none, so Stripe can send receipts. It runs after the bind
+// (whichever customer won a race gets it), never overwrites an email, and
+// never blocks checkout or auto-recharge: a failure is only logged.
+func (s *Service) fillStripeCustomerEmail(ctx context.Context, accountID, customerID, email string) {
 	if customerID == "" || email == "" {
 		return
 	}
-	fillCtx, cancel := context.WithTimeout(ctx, unlimitedCustomerEmailTimeout)
+	fillCtx, cancel := context.WithTimeout(ctx, stripeCustomerEmailTimeout)
 	defer cancel()
 	if err := s.stripeClient.SetCustomerEmailIfEmpty(fillCtx, customerID, email); err != nil {
-		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("unlimited checkout: could not set the stripe customer email")
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("stripe: could not set customer email")
 	}
 }
 
@@ -368,7 +401,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 		}
 		customerID = bound.StripeCustomerID
 	}
-	s.fillUnlimitedCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
+	s.fillStripeCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	expiresAtUnix := s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix()
 	if resv != nil && resv.ExpiresAtUTC != "" {
 		if exp, parseErr := time.Parse(time.RFC3339Nano, resv.ExpiresAtUTC); parseErr == nil {

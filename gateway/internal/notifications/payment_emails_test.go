@@ -195,13 +195,25 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	if _, err := cr.RunOnce(context.Background()); !errors.Is(err, context.DeadlineExceeded) || cSt.rows[events[0].EventID+"|"+storage.EmailTemplatePaymentTopUpConfirmed] != storage.EmailStatusClaimed {
 		t.Fatalf("deadline must keep claimed row: err=%v rows=%v", err, cSt.rows)
 	}
-	// FinishPaymentEmail failure after send leaves 'claimed' row without double-sending on immediate rerun.
+	// FinishPaymentEmail failure after send leaves 'claimed' row without double-sending on immediate rerun;
+	// after stale expiry, reclaim retries with the exact same Idempotency-Key and completes when storage recovers.
 	fSt, fSnd := &memPaymentEmailStore{rows: map[string]string{}, finishErr: errors.New("db err")}, &paymentRecordingSender{}
-	fr := newRunner(cfg, fSt, fSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
+	fNow := now
+	fr, err := NewPaymentEmailRunner(cfg, fSt, fSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fr.SetClock(func() time.Time { return fNow }, func(context.Context, time.Duration) error { return nil })
 	if res, err := fr.RunOnce(context.Background()); err != nil || res.Sent != 1 || fSt.rows[events[0].EventID+"|"+storage.EmailTemplatePaymentTopUpConfirmed] != storage.EmailStatusClaimed {
 		t.Fatalf("finish fail: res=%+v err=%v rows=%v", res, err, fSt.rows)
 	}
 	if res, err := fr.RunOnce(context.Background()); err != nil || res.AlreadyClaimed != 1 || len(fSnd.msgs) != 1 {
 		t.Fatalf("rerun after finish fail must not double-send: res=%+v msgs=%d", res, len(fSnd.msgs))
+	}
+	fNow = now.Add(11 * time.Minute)
+	fSt.finishErr = nil
+	delete(fSt.rows, events[0].EventID+"|"+storage.EmailTemplatePaymentTopUpConfirmed) // simulate SQLite stale reclaim
+	if res, err := fr.RunOnce(context.Background()); err != nil || res.Sent != 1 || len(fSnd.msgs) != 2 || fSnd.msgs[0].IdempotencyKey != fSnd.msgs[1].IdempotencyKey {
+		t.Fatalf("stale reclaim must reuse exact Idempotency-Key: res=%+v msgs=%d err=%v", res, len(fSnd.msgs), err)
 	}
 }

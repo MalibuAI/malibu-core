@@ -57,6 +57,7 @@ type Service struct {
 	lastGoodFlopMeshAt       time.Time
 	lastGoodNetworkMap       *FlopMeshNetworkMap
 	lastGoodNetworkMapAt     time.Time
+	lastSybilExclusions      SybilExclusionSet
 	skipURLValidationForTest bool
 }
 
@@ -131,18 +132,23 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
-func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSnapshot, map[string]MinerEnrichment, SybilExclusionSet, []SourceCoverage, error) {
+func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSnapshot, map[string]MinerEnrichment, SybilExclusionSet, bool, []SourceCoverage, error) {
 	s.mu.RLock()
 	prevFS, prevFSAt := s.lastGoodFirstset, s.lastGoodFirstsetAt
 	prevDir, prevDirAt := s.lastGoodDirectory, s.lastGoodDirectoryAt
 	prevMesh, prevMeshAt := s.lastGoodFlopMesh, s.lastGoodFlopMeshAt
 	prevNet, prevNetAt := s.lastGoodNetworkMap, s.lastGoodNetworkMapAt
+	prevSybil := s.lastSybilExclusions
 	s.mu.RUnlock()
 
 	maxAge := s.cfg.MaxFallbackAge
 	maxSybilAge := s.cfg.MaxSybilFallbackAge
 	fallbackValid := func(ts time.Time, limit time.Duration) bool {
-		return !ts.IsZero() && now.Sub(ts) <= limit
+		if ts.IsZero() {
+			return false
+		}
+		age := now.Sub(ts)
+		return age >= 0 && age <= limit
 	}
 
 	var (
@@ -339,18 +345,29 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		}
 	}
 
-	// Fail closed if the Sybil/network-map source is configured and neither a fresh
-	// fetch nor a non-expired fallback snapshot is available.
-	if netMapConfigured && netSnap == nil {
-		return CatalogSnapshot{}, nil, SybilExclusionSet{}, sources, fmt.Errorf("sybil network-map source unavailable with no valid fallback; refusing to award points")
-	}
-
+	sybilUnavailable := netMapConfigured && netSnap == nil
 	merged, enrichment := MergeCatalogSources(fsSnap, dirSnap, meshSnap)
-	sybil := BuildSybilExclusionSet(netSnap)
-	if configuredCount > 0 && failedCount == configuredCount && len(merged.Miners) == 0 {
-		return CatalogSnapshot{}, nil, sybil, sources, fmt.Errorf("all %d flop sources failed with no fallback snapshot", configuredCount)
+	var sybil SybilExclusionSet
+	if sybilUnavailable {
+		// Retain prior exclusions during an outage so previously flagged Sybils are
+		// never un-flagged on the display board, while callers pause passive awards.
+		if len(prevSybil.Pubkeys) > 0 {
+			sybil = prevSybil
+		} else {
+			sybil = SybilExclusionSet{Pubkeys: make(map[string]string)}
+		}
+	} else {
+		sybil = BuildSybilExclusionSet(netSnap)
+		if netErr == nil && netSnap != nil {
+			s.mu.Lock()
+			s.lastSybilExclusions = sybil
+			s.mu.Unlock()
+		}
 	}
-	return merged, enrichment, sybil, sources, nil
+	if configuredCount > 0 && failedCount == configuredCount && len(merged.Miners) == 0 {
+		return CatalogSnapshot{}, nil, sybil, sybilUnavailable, sources, fmt.Errorf("all %d flop sources failed with no fallback snapshot", configuredCount)
+	}
+	return merged, enrichment, sybil, sybilUnavailable, sources, nil
 }
 
 func sanitizeSourceErr(err error) string {
@@ -383,7 +400,7 @@ func (s *Service) Refresh(parent context.Context) error {
 	defer cancel()
 
 	now := s.now().UTC()
-	snap, enrichment, sybil, sources, err := s.fetchAllSources(ctx, now)
+	snap, enrichment, sybil, sybilUnavailable, sources, err := s.fetchAllSources(ctx, now)
 	if err != nil {
 		return err
 	}
@@ -471,41 +488,45 @@ func (s *Service) Refresh(parent context.Context) error {
 		dailyUpdates = append(dailyUpdates, curDaily)
 	}
 
-	dailyPassive := AllocateDailyPassiveMicro(miners, gates, historyDays, totals, now)
 	var newLedger []LedgerEntry
-	for _, m := range miners {
-		award := dailyPassive[m.PubkeyHex]
-		if award <= 0 {
-			continue
+	// Pause passive point accrual whenever the configured Sybil feed is unavailable
+	// (no fresh fetch and no non-expired fallback), while keeping the display board live.
+	if !sybilUnavailable {
+		dailyPassive := AllocateDailyPassiveMicro(miners, gates, historyDays, totals, now)
+		for _, m := range miners {
+			award := dailyPassive[m.PubkeyHex]
+			if award <= 0 {
+				continue
+			}
+			if totals.PassiveTodayByPubkey[m.PubkeyHex] > 0 {
+				// Daily passive entry already recorded for today's epoch_day.
+				continue
+			}
+			status := StatusUnclaimed
+			if m.Claimed {
+				status = StatusClaimed
+			}
+			idempKey := fmt.Sprintf("passive:%s:%s", epochDayStr, m.PubkeyHex)
+			policyVer := DefaultPolicyVersion
+			if s.cfg.ScoringPolicy != nil && s.cfg.ScoringPolicy.Version != "" {
+				policyVer = s.cfg.ScoringPolicy.Version
+			}
+			newLedger = append(newLedger, LedgerEntry{
+				PubkeyHex:      m.PubkeyHex,
+				EpochDay:       epochDay,
+				Track:          TrackPassivePioneer,
+				PointsMicro:    award,
+				IdempotencyKey: idempKey,
+				SourceRef:      "snapshot:" + epochDayStr,
+				Status:         status,
+				PolicyVersion:  policyVer,
+			})
+			totals.PassiveByPubkey[m.PubkeyHex] += award
+			if totals.DailyByPubkey[m.PubkeyHex] == nil {
+				totals.DailyByPubkey[m.PubkeyHex] = make(map[string]int64)
+			}
+			totals.DailyByPubkey[m.PubkeyHex][epochDayStr] += award
 		}
-		if totals.PassiveTodayByPubkey[m.PubkeyHex] > 0 {
-			// Daily passive entry already recorded for today's epoch_day.
-			continue
-		}
-		status := StatusUnclaimed
-		if m.Claimed {
-			status = StatusClaimed
-		}
-		idempKey := fmt.Sprintf("passive:%s:%s", epochDayStr, m.PubkeyHex)
-		policyVer := DefaultPolicyVersion
-		if s.cfg.ScoringPolicy != nil && s.cfg.ScoringPolicy.Version != "" {
-			policyVer = s.cfg.ScoringPolicy.Version
-		}
-		newLedger = append(newLedger, LedgerEntry{
-			PubkeyHex:      m.PubkeyHex,
-			EpochDay:       epochDay,
-			Track:          TrackPassivePioneer,
-			PointsMicro:    award,
-			IdempotencyKey: idempKey,
-			SourceRef:      "snapshot:" + epochDayStr,
-			Status:         status,
-			PolicyVersion:  policyVer,
-		})
-		totals.PassiveByPubkey[m.PubkeyHex] += award
-		if totals.DailyByPubkey[m.PubkeyHex] == nil {
-			totals.DailyByPubkey[m.PubkeyHex] = make(map[string]int64)
-		}
-		totals.DailyByPubkey[m.PubkeyHex][epochDayStr] += award
 	}
 
 	prevRanks := s.previousRankMap()
@@ -528,7 +549,10 @@ func (s *Service) Refresh(parent context.Context) error {
 				WashStatus:  g.WashStatus,
 				OptOut:      true,
 			})
-		case g.WashFlagged:
+		case g.WashFlagged && !g.SybilExcluded:
+			// Internal Firstset/burst-wash flags hard-exclude from routing weights.
+			// Unauthenticated third-party Sybil feed hits exclude from leaderboard/passive
+			// points without allowing an external feed to unilaterally blackhole routing.
 			weights = append(weights, RoutingWeightEntry{
 				SS58Address: m.SS58Address,
 				PubkeyHex:   m.PubkeyHex,
@@ -538,7 +562,7 @@ func (s *Service) Refresh(parent context.Context) error {
 				Claimed:     m.Claimed,
 				WashStatus:  g.WashStatus,
 			})
-		case !g.Eligible:
+		case !g.Eligible && !g.SybilExcluded:
 			weights = append(weights, RoutingWeightEntry{
 				SS58Address: m.SS58Address,
 				PubkeyHex:   m.PubkeyHex,

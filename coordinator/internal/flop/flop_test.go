@@ -891,7 +891,8 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Cold-start failure on configured network-map must fail closed (never award points without Sybil feed).
+	// Cold-start failure on configured network-map pauses passive point awards while keeping
+	// the display leaderboard available (no permanent 503 outage).
 	failNetMap.Store(true)
 	coldSvc := NewService(Config{
 		CatalogURL:            srv.URL + "/firstset",
@@ -903,8 +904,11 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		Now:                   func() time.Time { return curTime },
 	})
 	coldSvc.skipURLValidationForTest = true
-	if err := coldSvc.Refresh(context.Background()); err == nil {
-		t.Fatal("expected cold-start Refresh to fail closed when network-map is unavailable")
+	if err := coldSvc.Refresh(context.Background()); err != nil {
+		t.Fatalf("expected cold-start Refresh to stay display-available while pausing accrual, got err: %v", err)
+	}
+	if got := len(coldSvc.store.(*MemoryStore).ledger); got != 0 {
+		t.Fatalf("expected 0 passive ledger awards while Sybil feed unavailable, got %d", got)
 	}
 	failNetMap.Store(false)
 
@@ -1027,10 +1031,24 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		t.Fatalf("expected directory and network-map fallback coverage metadata, got %+v", lb2.Sources)
 	}
 
-	// Third refresh past MaxSybilFallbackAge (1h) MUST fail closed while preserving last-good snapshot.
+	// Third refresh past MaxSybilFallbackAge (1h) pauses accrual and retains prior Sybil
+	// exclusions without freezing the display leaderboard.
 	curTime = curTime.Add(45 * time.Minute)
-	if err := svc.Refresh(context.Background()); err == nil {
-		t.Fatal("expected Refresh to fail closed once Sybil network-map fallback exceeds MaxSybilFallbackAge")
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("expected Refresh past MaxSybilFallbackAge to stay display-available, got err: %v", err)
+	}
+	lbExpiredNet, _ := svc.Snapshot()
+	if lbExpiredNet.SybilFiltered != 1 {
+		t.Fatalf("expected prior Sybil exclusion to be retained during outage, got SybilFiltered=%d", lbExpiredNet.SybilFiltered)
+	}
+	var sawNetExpired bool
+	for _, s := range lbExpiredNet.Sources {
+		if s.Name == "flopmesh_network_map" && !s.OK && !s.Fallback && s.Error == "fallback_expired" {
+			sawNetExpired = true
+		}
+	}
+	if !sawNetExpired {
+		t.Fatalf("expected flopmesh_network_map fallback_expired status, got %+v", lbExpiredNet.Sources)
 	}
 	// Restore network-map; refresh past MaxFallbackAge (2h) drops expired directory fallback and reports fallback_expired.
 	failNetMap.Store(false)

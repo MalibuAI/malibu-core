@@ -881,29 +881,43 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 
 	sprintStartDay := days[0]
 
+	type raceRankKey struct {
+		pts    float64
+		total  float64
+		tokens int64
+		slot   int
+		handle string
+	}
+	raceRankLess := func(a, b raceRankKey) bool {
+		if a.pts != b.pts {
+			return a.pts > b.pts
+		}
+		if a.total != b.total {
+			return a.total > b.total
+		}
+		if a.tokens != b.tokens {
+			return a.tokens > b.tokens
+		}
+		if a.slot != b.slot {
+			if a.slot == 0 {
+				return false
+			}
+			if b.slot == 0 {
+				return true
+			}
+			return a.slot < b.slot
+		}
+		return a.handle < b.handle
+	}
+
 	ranked := make([]*providerCandidate, len(eligible))
 	copy(ranked, eligible)
 	sort.Slice(ranked, func(i, j int) bool {
 		a, b := ranked[i], ranked[j]
-		if a.weeklyPts != b.weeklyPts {
-			return a.weeklyPts > b.weeklyPts
-		}
-		if a.totalPts != b.totalPts {
-			return a.totalPts > b.totalPts
-		}
-		if a.tokensTotal != b.tokensTotal {
-			return a.tokensTotal > b.tokensTotal
-		}
-		if a.genesisSlot != b.genesisSlot {
-			if a.genesisSlot == 0 {
-				return false
-			}
-			if b.genesisSlot == 0 {
-				return true
-			}
-			return a.genesisSlot < b.genesisSlot
-		}
-		return PseudonymizeNodeHandle(a.providerID) < PseudonymizeNodeHandle(b.providerID)
+		return raceRankLess(
+			raceRankKey{pts: a.weeklyPts, total: a.totalPts, tokens: a.tokensTotal, slot: a.genesisSlot, handle: PseudonymizeNodeHandle(a.providerID)},
+			raceRankKey{pts: b.weeklyPts, total: b.totalPts, tokens: b.tokensTotal, slot: b.genesisSlot, handle: PseudonymizeNodeHandle(b.providerID)},
+		)
 	})
 
 	topN := min(10, len(ranked))
@@ -931,12 +945,8 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 	}
 
 	type dayScore struct {
-		idx       int
-		pts       float64
-		totalPts  float64
-		cumTokens int64
-		slot      int
-		handle    string
+		idx int
+		key raceRankKey
 	}
 	topIndexByPID := make(map[string]int, topN)
 	for i := 0; i < topN; i++ {
@@ -985,40 +995,23 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 				pts = round2((float64(cumCredits) / CreditsPerUSDC) * 1000.0 * uptimeWeight * float64(c.multiplier))
 			}
 			scratch[idx] = dayScore{
-				idx:       idx,
-				pts:       pts,
-				totalPts:  c.totalPts,
-				cumTokens: cumTokens,
-				slot:      c.genesisSlot,
-				handle:    PseudonymizeNodeHandle(c.providerID),
+				idx: idx,
+				key: raceRankKey{
+					pts:    pts,
+					total:  c.totalPts,
+					tokens: cumTokens,
+					slot:   c.genesisSlot,
+					handle: PseudonymizeNodeHandle(c.providerID),
+				},
 			}
 		}
 		sort.Slice(scratch, func(i, j int) bool {
-			a, b := scratch[i], scratch[j]
-			if a.pts != b.pts {
-				return a.pts > b.pts
-			}
-			if a.totalPts != b.totalPts {
-				return a.totalPts > b.totalPts
-			}
-			if a.cumTokens != b.cumTokens {
-				return a.cumTokens > b.cumTokens
-			}
-			if a.slot != b.slot {
-				if a.slot == 0 {
-					return false
-				}
-				if b.slot == 0 {
-					return true
-				}
-				return a.slot < b.slot
-			}
-			return a.handle < b.handle
+			return raceRankLess(scratch[i].key, scratch[j].key)
 		})
 		for pos, ds := range scratch {
 			pid := ranked[ds.idx].providerID
 			if lineIdx, ok := topIndexByPID[pid]; ok {
-				lines[lineIdx].Values[di] = ds.pts
+				lines[lineIdx].Values[di] = ds.key.pts
 				r := pos + 1
 				if lines[lineIdx].BestRank == 0 || r < lines[lineIdx].BestRank {
 					lines[lineIdx].BestRank = r
@@ -1052,11 +1045,14 @@ func formatFlopGPUTier(capGflops float64, vramGB int) string {
 }
 
 func computeFlopUnifiedPoints(fn FlopLeaderboardNode) float64 {
-	if fn.SettledGN == 0 && fn.CapGflopsPerSec <= 0 && fn.EstimatedVRAMGB == 0 && fn.EstimatedTokS == 0 && fn.TotalPoints > 0 {
+	isFinitePos := func(v float64) bool {
+		return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
+	if fn.SettledGN == 0 && !isFinitePos(fn.CapGflopsPerSec) && fn.EstimatedVRAMGB == 0 && fn.EstimatedTokS == 0 && isFinitePos(fn.TotalPoints) {
 		return round2(fn.TotalPoints)
 	}
 	var capBonus float64
-	if fn.CapGflopsPerSec > 0 {
+	if isFinitePos(fn.CapGflopsPerSec) {
 		capBonus = math.Min(85.0, 45.0*math.Log10(1.0+fn.CapGflopsPerSec/25000.0))
 	} else {
 		var ramBonus float64
@@ -1072,33 +1068,44 @@ func computeFlopUnifiedPoints(fn FlopLeaderboardNode) float64 {
 		case fn.EstimatedVRAMGB >= 16:
 			ramBonus = 6.0
 		}
-		speedBonus := math.Min(25.0, math.Max(0, fn.EstimatedTokS)*0.5)
+		tokS := fn.EstimatedTokS
+		if math.IsNaN(tokS) || math.IsInf(tokS, 0) || tokS < 0 {
+			tokS = 0
+		}
+		speedBonus := math.Min(25.0, tokS*0.5)
 		capBonus = ramBonus + speedBonus
 	}
 	modelBonus := 0.0
 	if strings.TrimSpace(fn.Model) != "" {
 		modelBonus = 15.0
 	}
+	live7d := fn.Live7d
+	if math.IsNaN(live7d) || math.IsInf(live7d, 0) {
+		live7d = 0
+	}
 	var uptimeFrac float64
-	if fn.Ready24h > 0 {
-		uptimeFrac = math.Max(0, math.Min(1.0, 0.5*fn.Ready24h+0.5*fn.Live7d))
+	if isFinitePos(fn.Ready24h) {
+		uptimeFrac = math.Max(0, math.Min(1.0, 0.5*fn.Ready24h+0.5*live7d))
 	} else {
-		uptimeFrac = math.Max(0, math.Min(1.0, fn.Live7d))
+		uptimeFrac = math.Max(0, math.Min(1.0, live7d))
 	}
 	uptimeBonus := math.Min(25.0, uptimeFrac*25.0)
 	readinessPts := math.Min(150.0, 25.0+capBonus+modelBonus+uptimeBonus)
 
 	effSettleRate := fn.SettleRate
-	if effSettleRate <= 0 {
+	if math.IsNaN(effSettleRate) || effSettleRate <= 0 {
 		effSettleRate = 1.0
 	} else if effSettleRate > 1.0 {
 		effSettleRate = 1.0
 	}
 	volumePts := 0.0
-	if fn.SettledGN > 0 {
+	if isFinitePos(fn.SettledGN) {
 		volumePts = math.Min(500.0, 80.0*math.Log10(1.0+fn.SettledGN/1_000_000.0)*effSettleRate)
 	}
-	activePts := math.Max(0, fn.ActivePoints)
+	activePts := fn.ActivePoints
+	if math.IsNaN(activePts) || math.IsInf(activePts, 0) || activePts < 0 {
+		activePts = 0
+	}
 	return round2(readinessPts + volumePts + activePts)
 }
 

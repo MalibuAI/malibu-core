@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1445,5 +1446,56 @@ INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id,
 	}
 	if lineNew.Values[2] != nodeByHandle[newHandle].WeeklyPoints {
 		t.Fatalf("prov_new today race value %.2f != WeeklyPoints %.2f", lineNew.Values[2], nodeByHandle[newHandle].WeeklyPoints)
+	}
+}
+
+func TestSprintRaceTieBreakAndNonFiniteFlopGuards(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	sprint := activeSprint(now)
+	eligible := []*providerCandidate{
+		{providerID: "unslotted", weeklyPts: 100, totalPts: 200, tokensTotal: 500, genesisSlot: 0},
+		{providerID: "slot_2", weeklyPts: 100, totalPts: 200, tokensTotal: 500, genesisSlot: 2},
+		{providerID: "slot_1", weeklyPts: 100, totalPts: 200, tokensTotal: 500, genesisSlot: 1},
+		{providerID: "more_tok", weeklyPts: 100, totalPts: 200, tokensTotal: 900, genesisSlot: 0},
+		{providerID: "more_total", weeklyPts: 100, totalPts: 500, tokensTotal: 100, genesisSlot: 0},
+	}
+
+	race := buildSprintRace(eligible, nil, sprint, now)
+	wantOrder := []string{
+		PseudonymizeNodeHandle("more_total"),
+		PseudonymizeNodeHandle("more_tok"),
+		PseudonymizeNodeHandle("slot_1"),
+		PseudonymizeNodeHandle("slot_2"),
+		PseudonymizeNodeHandle("unslotted"),
+	}
+	if len(race.Lines) != len(wantOrder) {
+		t.Fatalf("got %d race lines, want %d", len(race.Lines), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if race.Lines[i].Handle != want || race.Lines[i].RankNow != i+1 {
+			t.Fatalf("line[%d] = %+v, want handle=%s rank=%d", i, race.Lines[i], want, i+1)
+		}
+	}
+	// Verify eligible slice was not mutated.
+	if eligible[0].providerID != "unslotted" {
+		t.Fatalf("buildSprintRace mutated caller eligible slice: got %q at index 0", eligible[0].providerID)
+	}
+
+	// Non-finite FLOP inputs must never produce NaN or Inf.
+	bad := FlopLeaderboardNode{
+		Model:           "qwen/qwen3-8b",
+		CapGflopsPerSec: math.Inf(1),
+		Ready24h:        math.NaN(),
+		Live7d:          math.Inf(1),
+		SettleRate:      math.NaN(),
+		SettledGN:       math.Inf(1),
+		ActivePoints:    math.NaN(),
+	}
+	got := computeFlopUnifiedPoints(bad)
+	if math.IsNaN(got) || math.IsInf(got, 0) {
+		t.Fatalf("computeFlopUnifiedPoints produced non-finite value: %v", got)
+	}
+	if got != 40.0 {
+		t.Fatalf("non-finite FLOP fallback = %.2f, want 40.00 (25 base + 15 model)", got)
 	}
 }

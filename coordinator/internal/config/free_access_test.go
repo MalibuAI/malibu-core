@@ -74,6 +74,7 @@ func TestFreeAccessMultiModelConfigAndDefaults(t *testing.T) {
 			c.Models = append(c.Models, FreeAccessModelConfig{Model: "alpha-free", MinTier: FreeAccessTierProPlus, GlobalDailyRequests: 100})
 		}},
 		{"bad_suffix", func(c *FreeAccessConfig) { c.Models[0].Model = "alpha" }},
+		{"degenerate_suffix", func(c *FreeAccessConfig) { c.Models[0].Model = "-free" }},
 		{"uppercase", func(c *FreeAccessConfig) { c.Models[0].Model = "Alpha-free" }},
 		{"bad_tier", func(c *FreeAccessConfig) { c.Models[0].MinTier = "gold" }},
 		{"zero_model_cap_enabled", func(c *FreeAccessConfig) { c.Models[0].GlobalDailyRequests = 0 }},
@@ -81,6 +82,7 @@ func TestFreeAccessMultiModelConfigAndDefaults(t *testing.T) {
 		{"negative_tier_cap", func(c *FreeAccessConfig) { c.Tiers.TestDrive.PerAccountDailyRequests = -1 }},
 		{"excessive_tier_cap", func(c *FreeAccessConfig) { c.Tiers.ProPlus.GlobalDailyRequests = 20_000_000 }},
 		{"paid_model_free_suffix", func(c *FreeAccessConfig) { c.Models[0].PaidModel = "alpha-free" }},
+		{"paid_model_pool_prefix", func(c *FreeAccessConfig) { c.Models[0].PaidModel = "malibu/pool/alpha" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := base

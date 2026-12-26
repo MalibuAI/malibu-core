@@ -324,7 +324,7 @@ func runCoordinator() (exitCode int) {
 	// affected components; every start (and --validate-boot) runs them here,
 	// before storage opens, so a release that would exit on them is refused
 	// before a deploy stops the live coordinator.
-	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
+	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil, bootGatewayPolicy); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
@@ -575,6 +575,14 @@ func runCoordinator() (exitCode int) {
 	}
 	if err := buyer.ValidateRoutedRateCardAgainstFeeds(autotuneFeeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
 		fmt.Fprintf(os.Stderr, "billing routed rate card: %v\n", err)
+		os.Exit(1)
+	}
+	var bootOverlay map[string]string
+	if bootGatewayPolicy != nil {
+		bootOverlay = bootGatewayPolicy.PublicModelIDs
+	}
+	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy), bootOverlay); err != nil {
+		fmt.Fprintf(os.Stderr, "free access rate card: %v\n", err)
 		os.Exit(1)
 	}
 	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy)), time.Now().UTC())
@@ -5327,8 +5335,18 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		gatewayPolicyReloadMu.Lock()
 		gatewayPolicyReloadLocked = true
 		var activeGP *buyer.GatewayPolicySnapshot
+		var activeOverlay map[string]string
 		if buyerServer != nil {
 			activeGP = buyerServer.CurrentGatewayPolicy()
+			if activeGP != nil {
+				activeOverlay = activeGP.PublicModelIDs
+			}
+		}
+		if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, activeGP), activeOverlay); err != nil {
+			logger.Error().Err(err).Msg("free access rate card reload rejected")
+			wsServer.DiscardStagedRelease()
+			// unlockGatewayPolicyReload runs via defer registered above.
+			return
 		}
 		snapshotID, err := reloadBillingConfigV05(billingStores[0],
 			context.Background(),
@@ -5962,9 +5980,16 @@ func validateBootManifestWitness(cfg config.TrustedPoolsConfig) (string, error) 
 // validateBootPostStorageChecks repeats, for --validate-boot, the boot checks
 // that a real start runs after opening storage but that depend only on the
 // config and the loaded feeds. A real start still runs each of them in place.
-func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool) error {
+func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool, bootGatewayPolicy *buyer.GatewayPolicySnapshot) error {
 	if err := buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
 		return fmt.Errorf("billing routed rate card: %w", err)
+	}
+	var bootOverlay map[string]string
+	if bootGatewayPolicy != nil {
+		bootOverlay = bootGatewayPolicy.PublicModelIDs
+	}
+	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy), bootOverlay); err != nil {
+		return fmt.Errorf("free access rate card: %w", err)
 	}
 	if haveCatalog {
 		if _, err := cfg.AutotuneFeeds.ProviderAdmissionBridgeDeadlineTime(); err != nil {

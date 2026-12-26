@@ -964,3 +964,32 @@ func newRouterBackendManagerForTest(cfg config.RouterBackendConfig) *routerBacke
 	m.state.Store(buildRouterBackendState(cfg.Models, 1, nil, 1, time.Second, 0, "", 0, time.Time{}))
 	return m
 }
+
+func TestFreeAccessModelConfigBoundsClamping(t *testing.T) {
+	paidHigh := config.RouterBackendModelConfig{ID: "p", MaxOutputTokens: 65536, ContextWindow: 524288}
+	paidLow := config.RouterBackendModelConfig{ID: "p", MaxOutputTokens: 4096, ContextWindow: 32768}
+	paidZero := config.RouterBackendModelConfig{ID: "p"}
+
+	for _, tc := range []struct {
+		name    string
+		paid    config.RouterBackendModelConfig
+		entry   config.RouterBackendFreeAccessModelConfig
+		wantOut int64
+		wantCtx int
+	}{
+		{"test_drive_defaults_clamp_high", paidHigh, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierTestDrive}, 16384, 131072},
+		{"test_drive_defaults_fill_zero", paidZero, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierTestDrive}, 16384, 131072},
+		{"test_drive_keeps_lower_paid", paidLow, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierTestDrive}, 4096, 32768},
+		{"explicit_clamped_to_paid", paidLow, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierEntryPaid, MaxOutputTokens: 8192, ContextWindow: 65536}, 4096, 32768},
+		{"explicit_caps_high_paid", paidHigh, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierProPlus, MaxOutputTokens: 8192, ContextWindow: 65536}, 8192, 65536},
+		{"explicit_fills_zero_paid", paidZero, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierEntryPaid, MaxOutputTokens: 8192, ContextWindow: 65536}, 8192, 65536},
+		{"entry_paid_keeps_paid_when_unset", paidHigh, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierEntryPaid}, 65536, 524288},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := freeAccessModelConfig(tc.paid, tc.entry)
+			if got.MaxOutputTokens != tc.wantOut || got.ContextWindow != tc.wantCtx {
+				t.Fatalf("got (max_out=%d, ctx=%d), want (%d, %d)", got.MaxOutputTokens, got.ContextWindow, tc.wantOut, tc.wantCtx)
+			}
+		})
+	}
+}

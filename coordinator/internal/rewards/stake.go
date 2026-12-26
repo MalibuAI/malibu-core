@@ -546,10 +546,6 @@ func accountStakeByProvider(ctx context.Context, q interface {
 // It needs no current GitHub link: the account unlocks under the identity it
 // staked with, whoever owns the providers now.
 func (l *StakeLedger) Unlock(ctx context.Context, req StakeRequest) (StakeResult, error) {
-	return l.unlock(ctx, req, true)
-}
-
-func (l *StakeLedger) unlock(ctx context.Context, req StakeRequest, rateLimited bool) (StakeResult, error) {
 	if err := validateStakeRequest(req, false); err != nil {
 		return StakeResult{}, err
 	}
@@ -578,10 +574,8 @@ func (l *StakeLedger) unlock(ctx context.Context, req StakeRequest, rateLimited 
 	if err != nil {
 		return StakeResult{}, err
 	}
-	if rateLimited {
-		if err := l.checkStakeRate(ctx, tx, req.AccountID, len(alloc)); err != nil {
-			return StakeResult{}, err
-		}
+	if err := l.checkStakeRate(ctx, tx, req.AccountID, len(alloc)); err != nil {
+		return StakeResult{}, err
 	}
 	now := l.now()
 	release := now.Add(l.cooldown)
@@ -646,9 +640,6 @@ func (l *StakeLedger) ReleaseAll(ctx context.Context, accountID string) error {
 	}
 	if total == 0 {
 		return nil
-	}
-	if total > MaxStakeAmountUnits {
-		total = MaxStakeAmountUnits
 	}
 	var maxLockID int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM malibu_stake_events WHERE account_id = $1 AND event_type = 'lock'`, accountID).Scan(&maxLockID); err != nil {

@@ -302,7 +302,10 @@ func TestAccountClosureRefusesBlockedAndHonorsWaiver(t *testing.T) {
 	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_a", ""); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"affiliate_earnings_unpaid"`) || wrapped.gotOpts.WaiveReferralEarnings {
 		t.Fatalf("unwaived affiliate close: %d %s opts=%+v", rec.Code, rec.Body, wrapped.gotOpts)
 	}
-	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_a", `{"waive_referral_earnings":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"erased":true`) || !wrapped.gotOpts.WaiveReferralEarnings {
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_a", `{"waive_referral_earnings":true}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unbounded waiver must be refused: %d %s", rec.Code, rec.Body)
+	}
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_a", `{"waive_referral_earnings":true,"waive_referral_max_credits":5000000}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"erased":true`) || !wrapped.gotOpts.WaiveReferralEarnings || wrapped.gotOpts.MaxWaivedReferralCredits == nil || *wrapped.gotOpts.MaxWaivedReferralCredits != 5_000_000 {
 		t.Fatalf("waived affiliate close: %d %s opts=%+v", rec.Code, rec.Body, wrapped.gotOpts)
 	}
 }

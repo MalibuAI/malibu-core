@@ -59,9 +59,17 @@ BEFORE UPDATE ON account_closures
 WHEN NEW.account_id <> OLD.account_id OR NEW.closed_at_utc <> OLD.closed_at_utc
   OR (OLD.erased_at_utc <> '' AND NEW.erased_at_utc <> OLD.erased_at_utc)
   OR (OLD.stripe_done_at_utc <> '' AND NEW.stripe_done_at_utc <> OLD.stripe_done_at_utc)
+  OR (OLD.owned_provider = 1 AND NEW.owned_provider <> 1)
 BEGIN SELECT RAISE(ABORT, 'account_closures cannot be reopened'); END;
 CREATE TRIGGER IF NOT EXISTS account_closures_no_saved_card
 AFTER UPDATE ON prepaid_stripe_customers
+WHEN (NEW.default_payment_method_id <> '' OR NEW.card_brand <> '' OR NEW.card_last4 <> '')
+  AND EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.account_id AND erased_at_utc <> '')
+BEGIN
+    UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = NEW.account_id;
+END;
+CREATE TRIGGER IF NOT EXISTS account_closures_no_saved_card_insert
+AFTER INSERT ON prepaid_stripe_customers
 WHEN (NEW.default_payment_method_id <> '' OR NEW.card_brand <> '' OR NEW.card_last4 <> '')
   AND EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.account_id AND erased_at_utc <> '')
 BEGIN
@@ -77,6 +85,8 @@ var closureErasedTables = [][2]string{
 	{"account_google_links", "account_id"},
 	{"account_wallet_links", "account_id"},
 	{"affiliate_profiles", "account_id"},
+	{"affiliate_code_aliases", "account_id"},
+	{"partner_applications", "account_id"},
 	{"account_payout_wallets", "account_id"},
 	{"seller_payout_wallets", "seller_account_id"},
 	{"seller_payout_wallet_history", "seller_account_id"},
@@ -138,6 +148,10 @@ BEGIN DELETE FROM %[1]s WHERE %[2]s = NEW.%[2]s; END;`, t[0], t[1])
 	}
 	b.WriteString(closureClearedColumnTriggers)
 	b.WriteString(allowanceGrantClosureTriggers)
+	b.WriteString(`
+CREATE INDEX IF NOT EXISTS idx_ad_conversion_outbox_account ON ad_conversion_outbox(account_id);
+CREATE INDEX IF NOT EXISTS idx_card_topup_res_pm ON card_topup_reservations(account_id) WHERE payment_method_id <> '';
+`)
 	if _, err := s.db.ExecContext(ctx, b.String()); err != nil {
 		return fmt.Errorf("account closure triggers: %w", err)
 	}
@@ -207,6 +221,13 @@ type CloseAccountOptions struct {
 	// WaiveReferralEarnings allows closing an account with unpaid affiliate
 	// earnings when the operator explicitly recorded the waiver.
 	WaiveReferralEarnings bool
+	// MaxWaivedReferralCredits bounds the unpaid affiliate earnings that
+	// WaiveReferralEarnings may waive so commissions accrued after preview
+	// are rejected instead of silently waived.
+	MaxWaivedReferralCredits *int64
+	// WholesaleAccount reports that gateway policy currently marks this
+	// account as a wholesale partner even without a row in partners.
+	WholesaleAccount bool
 }
 
 func accountClosureBlockersTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) (affiliateUnpaid, sellerUnpaid int64, blockers []string, err error) {
@@ -333,11 +354,14 @@ func (s *Store) CloseAccountWithOptions(ctx context.Context, accountID string, n
 			return err
 		}
 		if !closed {
-			_, _, blockers, err := accountClosureBlockersTx(ctx, conn, accountID, now)
+			affiliateUnpaid, _, blockers, err := accountClosureBlockersTx(ctx, conn, accountID, now)
 			if err != nil {
 				return err
 			}
-			if opts.WaiveReferralEarnings {
+			if opts.WholesaleAccount && !slices.Contains(blockers, ClosureBlockerPartner) {
+				blockers = append(blockers, ClosureBlockerPartner)
+			}
+			if opts.WaiveReferralEarnings && (opts.MaxWaivedReferralCredits == nil || affiliateUnpaid <= *opts.MaxWaivedReferralCredits) {
 				blockers = slices.DeleteFunc(blockers, func(b string) bool { return b == ClosureBlockerAffiliateEarnings })
 			}
 			if len(blockers) > 0 {
@@ -417,6 +441,11 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 			}
 		}
 		statements := slices.Clone(closureEraseSQL)
+		if hasTerms, err := tableExistsTx(ctx, conn, "partner_application_terms"); err != nil {
+			return err
+		} else if hasTerms {
+			statements = append(statements, `DELETE FROM partner_application_terms WHERE application_id IN (SELECT id FROM partner_applications WHERE account_id = ?)`)
+		}
 		for _, t := range closureErasedTables {
 			statements = append(statements, `DELETE FROM `+t[0]+` WHERE `+t[1]+` = ?`)
 		}
@@ -455,11 +484,27 @@ func recordClosedSelfDealingTx(ctx context.Context, conn *sql.Conn, accountID st
 	record := func(role, payee string) error {
 		return txExec(ctx, conn, "record self-dealing", `INSERT OR IGNORE INTO account_closure_self_dealing (role, payee_account_id, closed_account_id) VALUES (?, ?, ?)`, role, payee, accountID)
 	}
-	sellers, err := closurePayeesTx(ctx, conn, `
+	sellerQuery := `
 SELECT DISTINCT se.seller_account_id
   FROM routed_billing_charges rbc
   JOIN seller_earnings se ON se.charge_id = rbc.charge_id
- WHERE rbc.account_id = ?`, accountID)
+ WHERE rbc.account_id = ?1`
+	hasHolds, err := tableExistsTx(ctx, conn, "routed_holds")
+	if err != nil {
+		return err
+	}
+	hasHoldSellers, err := tableExistsTx(ctx, conn, "routed_hold_sellers")
+	if err != nil {
+		return err
+	}
+	if hasHolds && hasHoldSellers {
+		sellerQuery += `
+UNION SELECT DISTINCT rhs.seller_account_id
+  FROM routed_holds rh
+  JOIN routed_hold_sellers rhs ON rhs.hold_id = rh.hold_id
+ WHERE rh.account_id = ?1 AND rhs.seller_account_id <> ''`
+	}
+	sellers, err := closurePayeesTx(ctx, conn, sellerQuery, accountID)
 	if err != nil {
 		return err
 	}
@@ -472,7 +517,13 @@ SELECT DISTINCT se.seller_account_id
 			return err
 		}
 	}
-	partners, err := closurePayeesTx(ctx, conn, `SELECT account_id FROM partners WHERE account_id <> ?`, accountID)
+	partnerQuery := `SELECT account_id FROM partners WHERE account_id <> ?1`
+	if hasApps, err := tableExistsTx(ctx, conn, "partner_applications"); err != nil {
+		return err
+	} else if hasApps {
+		partnerQuery += ` UNION SELECT account_id FROM partner_applications WHERE account_id <> ?1`
+	}
+	partners, err := closurePayeesTx(ctx, conn, partnerQuery, accountID)
 	if err != nil {
 		return err
 	}
@@ -539,6 +590,11 @@ UNION SELECT 'subscription', stripe_subscription_id FROM unlimited_subscriptions
 	return customers, liveSubscriptions, rows.Err()
 }
 
+// GetAccountClosure loads the current closure state of an account.
+func (s *Store) GetAccountClosure(ctx context.Context, accountID string) (AccountClosure, error) {
+	return accountClosureQ(ctx, s.db, accountID)
+}
+
 // MarkClosureStripeDone records that the account's Stripe customers are gone
 // and that no error is left. It keeps the time of the first call.
 func (s *Store) MarkClosureStripeDone(ctx context.Context, accountID string, now time.Time) error {
@@ -546,11 +602,31 @@ func (s *Store) MarkClosureStripeDone(ctx context.Context, accountID string, now
 UPDATE account_closures SET stripe_done_at_utc = CASE stripe_done_at_utc WHEN '' THEN ? ELSE stripe_done_at_utc END, last_error = '' WHERE account_id = ?`, now.UTC().Format(time.RFC3339Nano), accountID)
 }
 
+// MarkClosureStripeDoneIfAttempt records completion only if no concurrent
+// DeferAccountClosure incremented attempts while the closure steps ran.
+func (s *Store) MarkClosureStripeDoneIfAttempt(ctx context.Context, accountID string, expectedAttempts int, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE account_closures SET stripe_done_at_utc = CASE stripe_done_at_utc WHEN '' THEN ? ELSE stripe_done_at_utc END, last_error = ''
+ WHERE account_id = ? AND attempts = ?`, now.UTC().Format(time.RFC3339Nano), accountID, expectedAttempts)
+	if err != nil {
+		return false, fmt.Errorf("closure stripe done: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("closure stripe done: %w", err)
+	}
+	return n == 1, nil
+}
+
 // DeferAccountClosure schedules the next attempt with exponential backoff.
-// lastError is a short code, never a provider message.
+// lastError is a short code, never a provider message. Non-closed accounts are
+// ignored so callers checking AccountClosed concurrently stay clean.
 func (s *Store) DeferAccountClosure(ctx context.Context, accountID, lastError string, now time.Time) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		c, err := accountClosureQ(ctx, conn, accountID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

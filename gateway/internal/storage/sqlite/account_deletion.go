@@ -62,13 +62,23 @@ WHEN NOT (json_valid(OLD.payload_json)
 	AND NEW.payload_json IS json_remove(OLD.payload_json, '$.payout_address', '$.wallet_fingerprint', '$.client_name', '$.start_subnet')
 	AND NEW.event_id IS OLD.event_id AND NEW.request_id IS OLD.request_id AND NEW.account_id IS OLD.account_id
 	AND NEW.actor IS OLD.actor AND NEW.event_type IS OLD.event_type AND NEW.created_at IS OLD.created_at
-	AND EXISTS (SELECT 1 FROM account_deletions d WHERE d.account_id IN (OLD.account_id, json_extract(OLD.payload_json, '$.seller_account_id'))))
+	AND EXISTS (SELECT 1 FROM account_deletions d WHERE d.account_id = OLD.account_id
+		OR (OLD.event_type = 'seller_payout_wallet_bound' AND d.account_id = json_extract(OLD.payload_json, '$.seller_account_id'))))
 BEGIN
 	SELECT RAISE(ABORT, 'audit_events are append-only');
 END`
 
 func (s *Store) ensureAccountDeletionTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, accountDeletionDDL); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_audit_events_account ON audit_events(account_id);
+		CREATE INDEX IF NOT EXISTS idx_feedback_events_account ON feedback_events(account_id);
+		CREATE INDEX IF NOT EXISTS idx_signup_events_account ON signup_events(account_id);
+		CREATE INDEX IF NOT EXISTS idx_email_notification_log_account ON email_notification_log(account_id);
+		CREATE INDEX IF NOT EXISTS idx_support_tickets_visitor_email ON support_tickets(lower(visitor_email)) WHERE account_id = '';
+	`); err != nil {
 		return err
 	}
 	return s.replaceTriggers(ctx, []triggerDDL{
@@ -132,15 +142,19 @@ func (s *Store) LookupAccountDeletion(ctx context.Context, accountID string) (*s
 	var requested, erased, done int64
 	var d storage.AccountDeletionState
 	err := s.db.QueryRowContext(ctx, `
-		SELECT d.requested_at, d.erased_at, d.done_at, d.last_error,
-			EXISTS (
-				SELECT 1 FROM audit_events a
-				WHERE a.account_id = d.account_id AND a.event_type = 'account_deletion_requested'
+		SELECT d.requested_at, d.erased_at, d.done_at, d.last_error, d.attempts,
+			COALESCE((
+				SELECT json_extract(a.payload_json, '$.waived_referral_earnings')
+				FROM audit_events a
+				WHERE a.account_id = d.account_id
+					AND a.event_type IN ('account_deletion_requested', 'account_deletion_referral_waiver')
 					AND json_valid(a.payload_json)
 					AND COALESCE(json_extract(a.payload_json, '$.waived_referral_earnings'), '') != ''
-			)
+				ORDER BY a.rowid DESC LIMIT 1
+			), '')
 		FROM account_deletions d WHERE d.account_id = ?`, accountID).
-		Scan(&requested, &erased, &done, &d.LastStep, &d.WaivedReferrals)
+		Scan(&requested, &erased, &done, &d.LastStep, &d.Attempts, &d.WaivedReferralAmount)
+	d.WaivedReferrals = d.WaivedReferralAmount != ""
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -259,6 +273,34 @@ func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDel
 	return tx.Commit()
 }
 
+// RecordAccountDeletionWaiver records an operator referral-earnings waiver
+// supplied on retry after BeginAccountDeletion already committed.
+func (s *Store) RecordAccountDeletionWaiver(ctx context.Context, accountID, waivedAmount, requestID, auditEventID string, now time.Time) error {
+	payload, err := json.Marshal(map[string]string{"waived_referral_earnings": waivedAmount})
+	if err != nil {
+		return err
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var started bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM account_deletions WHERE account_id = ?)`, accountID).Scan(&started); err != nil {
+		return err
+	}
+	if !started {
+		return storage.ErrNotFound
+	}
+	if err := insertAuditEventTx(ctx, tx, storage.AuditEvent{
+		EventID: auditEventID, RequestID: requestID, AccountID: accountID, Actor: "operator",
+		Type: "account_deletion_referral_waiver", Payload: string(payload), CreatedAt: now.UTC(),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // accountEraseSQL removes the account's personal data; every statement takes
 // the account id. Wallet sessions reference their wallet identity, so both are
 // renamed to a value that says nothing about the wallet.
@@ -279,6 +321,7 @@ var accountEraseSQL = []string{
 	`DELETE FROM support_tickets WHERE account_id = ?`,
 	`DELETE FROM email_notification_prefs WHERE account_id = ?`,
 	`DELETE FROM email_notification_log WHERE account_id = ?`,
+	`UPDATE payment_email_log SET provider_message_id = '' WHERE account_id = ? AND provider_message_id != ''`,
 	`DELETE FROM account_content_hash_keys WHERE account_id = ?`,
 	`UPDATE feedback_events SET comment = '' WHERE comment != '' AND account_id = ?`,
 	`UPDATE signup_events SET client_ip = '' WHERE client_ip != '' AND account_id = ?`,
@@ -289,9 +332,15 @@ var accountEraseSQL = []string{
 // has begun. It is idempotent and does all of it every time: an operator
 // repeats it after a restore.
 func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now time.Time) error {
-	// No index serves this lookup: it reads the whole table once, and other work
-	// on this database waits for it, so it stays out of the transaction. The
-	// account is shut and writes no further events.
+	var started bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM account_deletions WHERE account_id = ?)`, accountID).Scan(&started); err != nil {
+		return err
+	}
+	if !started {
+		return storage.ErrNotFound
+	}
+	// Keep the audit lookup and batched replay IP cleanup outside the main
+	// erase transaction so long-lived sessions do not hold one large write tx.
 	events, err := s.personalAuditEvents(ctx, accountID)
 	if err != nil {
 		return fmt.Errorf("erase account: audit events: %w", err)
@@ -304,7 +353,6 @@ func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now t
 		return err
 	}
 	defer tx.Rollback()
-	var started bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM account_deletions WHERE account_id = ?)`, accountID).Scan(&started); err != nil {
 		return err
 	}
@@ -389,6 +437,22 @@ func (s *Store) MarkAccountDeletionDone(ctx context.Context, accountID string, n
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE account_deletions SET done_at = ?, last_error = '' WHERE account_id = ? AND erased_at != 0 AND done_at = 0`, now.Unix(), accountID)
 	return err
+}
+
+// MarkAccountDeletionDoneIfAttempt marks the deletion complete only if no
+// concurrent DeferAccountDeletion reopened it or incremented attempts.
+func (s *Store) MarkAccountDeletionDoneIfAttempt(ctx context.Context, accountID string, expectedAttempts int, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE account_deletions SET done_at = ?, last_error = ''
+		WHERE account_id = ? AND erased_at != 0 AND done_at = 0 AND attempts = ? AND last_error = ''`, now.Unix(), accountID, expectedAttempts)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 // DueAccountDeletions lists deletions whose clean-up should run now.

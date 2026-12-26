@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -50,8 +51,10 @@ type accountDeletionStore interface {
 	FindAccountsForDeletion(ctx context.Context, query string, wallets []string, limit int) ([]storage.DeletionCandidate, error)
 	LookupAccountDeletion(ctx context.Context, accountID string) (*storage.AccountDeletionState, error)
 	BeginAccountDeletion(ctx context.Context, req storage.AccountDeletionRequest) error
+	RecordAccountDeletionWaiver(ctx context.Context, accountID, waivedAmount, requestID, auditEventID string, now time.Time) error
 	EraseDeletedAccount(ctx context.Context, accountID string, now time.Time) error
 	MarkAccountDeletionDone(ctx context.Context, accountID string, now time.Time) error
+	MarkAccountDeletionDoneIfAttempt(ctx context.Context, accountID string, expectedAttempts int, now time.Time) (bool, error)
 	DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error)
 	DeferAccountDeletion(ctx context.Context, accountID, reason string, now time.Time) error
 }
@@ -245,23 +248,50 @@ func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Reque
 		writeDeletionUnavailable(w)
 		return
 	}
-	defer unlock()
 	state, err := store.LookupAccountDeletion(r.Context(), accountID)
 	if err != nil {
+		unlock()
 		writeDeletionUnavailable(w)
 		return
 	}
-	waiveReferrals := state != nil && state.WaivedReferrals
+	var (
+		waivedAmount  string
+		startAttempts int
+	)
 	if state == nil {
 		var started bool
-		started, waiveReferrals = s.beginAccountDeletion(w, r, store, accountID, note, req.WaiveReferralEarnings)
+		started, waivedAmount = s.beginAccountDeletion(w, r, store, accountID, note, req.WaiveReferralEarnings)
 		if !started {
+			unlock()
 			return
 		}
+	} else {
+		waivedAmount = state.WaivedReferralAmount
+		startAttempts = state.Attempts
+		if state.ErasedAt.IsZero() && req.WaiveReferralEarnings {
+			preview, perr := s.accountDeletionPreview(r.Context(), accountID, requestID(r))
+			if perr != nil {
+				unlock()
+				slog.Warn("account deletion preview failed on waiver retry", "request_id", requestID(r), "error", perr)
+				writeDeletionUnavailable(w)
+				return
+			}
+			if preview.AffiliateUnpaid != "" && preview.AffiliateUnpaid != "0" && preview.AffiliateUnpaid != "0.00" {
+				if err := store.RecordAccountDeletionWaiver(r.Context(), accountID, preview.AffiliateUnpaid, requestID(r), mustID("audit"), s.now()); err != nil {
+					unlock()
+					slog.Error("account deletion waiver audit failed", "request_id", requestID(r), "error", err)
+					writeDeletionUnavailable(w)
+					return
+				}
+				waivedAmount = preview.AffiliateUnpaid
+			}
+		}
 	}
+	// Release the striped key-management lock before calling coordinator/Stripe.
+	unlock()
 	// The account is shut. What follows must not stop if the operator leaves.
 	ctx := context.WithoutCancel(r.Context())
-	s.finishAccountDeletion(ctx, store, accountID, waiveReferrals)
+	s.finishAccountDeletion(ctx, store, accountID, waivedAmount, startAttempts)
 	status := "in_progress"
 	if state, err = store.LookupAccountDeletion(ctx, accountID); err != nil || state == nil {
 		// Begun, but its progress is unreadable; the worker goes on.
@@ -275,9 +305,9 @@ func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Reque
 }
 
 // beginAccountDeletion refuses a blocked account and shuts any other. It has
-// answered the request when it returns false. The second return value reports
-// whether unpaid referral earnings were actually present and waived.
-func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, store accountDeletionStore, accountID, note string, waiveReferrals bool) (bool, bool) {
+// answered the request when it returns false. The second return value is the
+// previewed unpaid referral amount actually waived, or "".
+func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, store accountDeletionStore, accountID, note string, waiveReferrals bool) (bool, string) {
 	walletSeller, err := s.walletSellerKnown(r.Context(), accountID)
 	if err == nil && !walletSeller {
 		_, err = s.store.LookupAccount(r.Context(), accountID)
@@ -288,13 +318,13 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 		} else {
 			writeDeletionUnavailable(w)
 		}
-		return false, false
+		return false, ""
 	}
 	preview, err := s.accountDeletionPreview(r.Context(), accountID, requestID(r))
 	if err != nil {
 		slog.Warn("account deletion preview failed", "request_id", requestID(r), "error", err)
 		writeDeletionUnavailable(w)
-		return false, false
+		return false, ""
 	}
 	waived := ""
 	if waiveReferrals && slices.Contains(preview.Blockers, deletionBlockerReferrals) {
@@ -303,7 +333,7 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 	}
 	if len(preview.Blockers) > 0 {
 		writeError(w, http.StatusConflict, "invalid_request_error", "account_deletion_blocked", "This account cannot be deleted yet: "+strings.Join(preview.Blockers, ", "))
-		return false, false
+		return false, ""
 	}
 	err = store.BeginAccountDeletion(r.Context(), storage.AccountDeletionRequest{
 		AccountID: accountID, Note: note, WaivedEarnings: waived, WalletSeller: walletSeller, RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
@@ -311,27 +341,76 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 	if err != nil && !errors.Is(err, storage.ErrAccountDeletionStarted) {
 		slog.Error("account deletion could not start", "request_id", requestID(r), "error", err)
 		writeDeletionUnavailable(w)
-		return false, false
+		return false, ""
 	}
-	return true, waived != ""
+	return true, waived
 }
 
-// validDeletionNote keeps email addresses out of the permanent audit event.
+// validDeletionNote keeps email addresses and bidi/format characters out of
+// the permanent audit event.
 func validDeletionNote(note string) bool {
-	return note != "" && len([]rune(note)) <= deletionNoteMax && !strings.Contains(note, "@") && !strings.ContainsFunc(note, unicode.IsControl)
+	if note == "" || len([]rune(note)) > deletionNoteMax {
+		return false
+	}
+	for _, r := range note {
+		if r == '@' || r == '\uFF20' || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseUSDCToCredits converts a non-negative decimal USDC string (up to 6
+// fractional digits) into exact credits (1 USDC = 1,000,000 credits).
+func parseUSDCToCredits(raw string) (int64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	wholeStr, fracStr, hasDot := strings.Cut(raw, ".")
+	if wholeStr == "" || (hasDot && (fracStr == "" || len(fracStr) > 6)) {
+		return 0, false
+	}
+	for _, r := range wholeStr + fracStr {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	whole, err := strconv.ParseInt(wholeStr, 10, 64)
+	if err != nil || whole < 0 || whole > (1<<63-1)/1_000_000 {
+		return 0, false
+	}
+	frac := int64(0)
+	if hasDot {
+		padded := fracStr + strings.Repeat("0", 6-len(fracStr))
+		frac, err = strconv.ParseInt(padded, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+	}
+	if whole*1_000_000 > (1<<63-1)-frac {
+		return 0, false
+	}
+	return whole*1_000_000 + frac, true
 }
 
 // finishAccountDeletion runs every step after the account is shut. Each step is
 // idempotent; an unfinished one is deferred for the worker.
-func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletionStore, accountID string, waiveReferrals bool) {
+func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletionStore, accountID, waivedAmount string, startAttempts int) {
 	ctx, cancel := context.WithTimeout(ctx, deletionStepTimeout)
 	defer cancel()
-	step, err := s.runAccountDeletionSteps(ctx, store, accountID, waiveReferrals)
+	step, err := s.runAccountDeletionSteps(ctx, store, accountID, waivedAmount)
 	if step == "" {
-		if err = store.MarkAccountDeletionDone(ctx, accountID, s.now()); err == nil {
+		marked, mErr := store.MarkAccountDeletionDoneIfAttempt(ctx, accountID, startAttempts, s.now())
+		if mErr != nil {
+			err = mErr
+			step = "finish"
+		} else if !marked {
+			// A concurrent DeferAccountDeletion reopened the deletion.
+			return
+		} else {
 			return
 		}
-		step = "finish"
 	}
 	slog.Warn("account deletion unfinished; retrying", "account_id", accountID, "step", step, "error", err)
 	// The step may have used up the deadline; the retry must be recorded.
@@ -342,17 +421,19 @@ func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletio
 	}
 }
 
-// runAccountDeletionSteps returns the step that did not finish, or "". A
-// failure on the seller side never keeps the billing side open: a shut account
-// must not be charged again.
-func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDeletionStore, accountID string, waiveReferrals bool) (string, error) {
-	sellerErr := s.closeSeller(ctx, accountID)
-	closure, err := s.closeBilling(ctx, accountID, waiveReferrals)
+// runAccountDeletionSteps returns the step that did not finish, or "".
+// Coordinator billing closure runs before seller-offer removal so a 409
+// blocker never destroys seller offers/keys while billing remains open.
+func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDeletionStore, accountID, waivedAmount string) (string, error) {
+	closure, err := s.closeBilling(ctx, accountID, waivedAmount)
 	switch {
 	case errors.Is(err, errDeletionBlocked):
-		return "billing_blocked", errors.Join(err, sellerErr)
+		return "billing_blocked", err
 	case err != nil:
-		return "billing", errors.Join(err, sellerErr)
+		return "billing", err
+	}
+	sellerErr := s.closeSeller(ctx, accountID)
+	switch {
 	case closure.RecordsHeld:
 		return "open_dispute", sellerErr
 	case !closure.Erased:
@@ -381,11 +462,27 @@ type billingClosure struct {
 	Complete    bool `json:"complete"`
 }
 
-func (s *Server) closeBilling(ctx context.Context, accountID string, waiveReferrals bool) (billingClosure, error) {
+func (s *Server) closeBilling(ctx context.Context, accountID, waivedAmount string) (billingClosure, error) {
 	var c billingClosure
+	payloadReq := map[string]any{}
+	if s.isWholesaleAccount(accountID) {
+		payloadReq["wholesale_account"] = true
+	}
+	if waivedAmount != "" {
+		maxCredits, ok := parseUSDCToCredits(waivedAmount)
+		if !ok {
+			return c, fmt.Errorf("%w: invalid waived referral amount %q", errDeletionBlocked, waivedAmount)
+		}
+		payloadReq["waive_referral_earnings"] = true
+		payloadReq["waive_referral_max_credits"] = maxCredits
+	}
 	var body []byte
-	if waiveReferrals {
-		body = []byte(`{"waive_referral_earnings":true}`)
+	if len(payloadReq) > 0 {
+		var err error
+		body, err = json.Marshal(payloadReq)
+		if err != nil {
+			return c, err
+		}
 	}
 	status, payload, err := s.callStripeInternal(ctx, http.MethodPost, "account-closure", accountID, mustID("req"), "", "", "", body)
 	if err != nil {
@@ -494,11 +591,16 @@ func (s *Server) recloseDeletedSeller(ctx context.Context, sm *SellerMarket, acc
 	if deletion == nil {
 		return false, nil
 	}
-	if _, err = sm.Store.CloseSellerAccount(ctx, accountID, s.now()); err != nil {
+	offers, err := sm.Store.CloseSellerAccount(ctx, accountID, s.now())
+	if err != nil {
 		// Reopen the deletion, so that the worker removes it.
 		err = errors.Join(err, store.DeferAccountDeletion(ctx, accountID, "seller_market", s.now()))
+		return true, err
 	}
-	return true, err
+	for _, id := range offers {
+		sm.Book.Invalidate(id)
+	}
+	return true, nil
 }
 
 func (s *Server) purgeStickyRouting(ctx context.Context, accountID string) error {
@@ -507,6 +609,7 @@ func (s *Server) purgeStickyRouting(ctx context.Context, accountID string) error
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	req.Header.Set("X-Request-ID", mustID("req"))
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
@@ -561,10 +664,12 @@ func (s *Server) workAccountDeletion(ctx context.Context, store accountDeletionS
 		return false
 	}
 	defer leave()
-	waived := false
+	waivedAmount := ""
+	startAttempts := 0
 	if state, err := store.LookupAccountDeletion(ctx, accountID); err == nil && state != nil {
-		waived = state.WaivedReferrals
+		waivedAmount = state.WaivedReferralAmount
+		startAttempts = state.Attempts
 	}
-	s.finishAccountDeletion(ctx, store, accountID, waived)
+	s.finishAccountDeletion(ctx, store, accountID, waivedAmount, startAttempts)
 	return true
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -542,5 +543,81 @@ func TestCloseAccountRechecksBlockersAtomically(t *testing.T) {
 	}
 	if _, err := s.CloseAccount(ctx, "acct_aff", now.Add(time.Minute)); err != nil {
 		t.Fatalf("idempotent re-close must succeed: %v", err)
+	}
+
+	// MaxWaivedReferralCredits rejects affiliate earnings above the consented cap.
+	seedPrepaidAccount(t, s, "acct_cap", 5_000_000)
+	mx(t, s, `INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc) VALUES ('acct_cap', 'r', 'fleet', 'ref3', 100, 10, 10, 1000, 0, 'starter', 'pending', 'x', 'x')`)
+	lowCap := int64(500)
+	if _, err := s.CloseAccountWithOptions(ctx, "acct_cap", now, CloseAccountOptions{WaiveReferralEarnings: true, MaxWaivedReferralCredits: &lowCap}); !errors.As(err, &blocked) || !slices.Equal(blocked.Blockers, []string{ClosureBlockerAffiliateEarnings}) {
+		t.Fatalf("expected cap rejection, got %v", err)
+	}
+	exactCap := int64(1000)
+	if _, err := s.CloseAccountWithOptions(ctx, "acct_cap", now, CloseAccountOptions{WaiveReferralEarnings: true, MaxWaivedReferralCredits: &exactCap}); err != nil {
+		t.Fatalf("exact cap close failed: %v", err)
+	}
+
+	// WholesaleAccount flag blocks closing even without a partners row.
+	if _, err := s.CloseAccountWithOptions(ctx, "acct_ws", now, CloseAccountOptions{WholesaleAccount: true}); !errors.As(err, &blocked) || !slices.Equal(blocked.Blockers, []string{ClosureBlockerPartner}) {
+		t.Fatalf("expected wholesale partner blocker, got %v", err)
+	}
+}
+
+func TestEraseClosedAccountRemovesPartnerApplicationsAndAliases(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	mx(t, s, `INSERT INTO partner_applications (account_id, path, status, company, website, contact, description, expected_volume, terms_version, created_at_utc, updated_at_utc) VALUES ('acct_pa', 'api_reseller', 'in_review', 'Acme', 'https://acme.test', 'owner@acme.test', 'd', '1k', 'v1', 'x', 'x')`)
+	var appID int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM partner_applications WHERE account_id = 'acct_pa'`).Scan(&appID); err != nil {
+		t.Fatal(err)
+	}
+	mx(t, s, `INSERT INTO partner_application_terms (application_id, terms_version, accepted_at_utc) VALUES (?, 'v1', 'x')`, appID)
+	mx(t, s, `INSERT INTO affiliate_code_aliases (code, account_id, created_at_utc) VALUES ('mb12345678', 'acct_pa', 'x')`)
+	closeAndErase(t, s, "acct_pa", now)
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM partner_applications WHERE account_id = 'acct_pa'`,
+		`SELECT COUNT(*) FROM partner_application_terms WHERE application_id = ?`,
+		`SELECT COUNT(*) FROM affiliate_code_aliases WHERE account_id = 'acct_pa'`,
+	} {
+		var n int
+		var err error
+		if strings.Contains(q, "?") {
+			err = s.db.QueryRowContext(ctx, q, appID).Scan(&n)
+		} else {
+			err = s.db.QueryRowContext(ctx, q).Scan(&n)
+		}
+		if err != nil || n != 0 {
+			t.Fatalf("expected 0 rows for %s, got %d err=%v", q, n, err)
+		}
+	}
+	// Late-write trigger deletes newly inserted partner_applications row.
+	mx(t, s, `INSERT INTO partner_applications (account_id, path, status, company, website, contact, description, expected_volume, terms_version, created_at_utc, updated_at_utc) VALUES ('acct_pa', 'api_reseller', 'in_review', 'Late', '', 'late@acme.test', 'd', '1k', 'v1', 'x', 'x')`)
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM partner_applications WHERE account_id = 'acct_pa'`); n != 0 {
+		t.Fatalf("late partner application survived: %d", n)
+	}
+}
+
+func TestMarkClosureStripeDoneIfAttemptRespectsConcurrentDefer(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	c, err := s.CloseAccount(ctx, "acct_att", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeferAccountClosure(ctx, "acct_att", "stake", now); err != nil {
+		t.Fatal(err)
+	}
+	marked, err := s.MarkClosureStripeDoneIfAttempt(ctx, "acct_att", c.Attempts, now)
+	if err != nil || marked {
+		t.Fatalf("expected stale completion to be rejected, got marked=%v err=%v", marked, err)
+	}
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM account_closures WHERE account_id = 'acct_att' AND last_error = 'stake' AND stripe_done_at_utc = ''`); n != 1 {
+		t.Fatalf("defer state was overwritten: %d", n)
+	}
+	// Non-closed account DeferAccountClosure is a clean no-op.
+	if err := s.DeferAccountClosure(ctx, "acct_never_closed", "stake", now); err != nil {
+		t.Fatalf("expected no-op for open account, got %v", err)
 	}
 }

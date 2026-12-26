@@ -548,3 +548,28 @@ func TestAccountDeletionReportsBillingBlockedOn409(t *testing.T) {
 		t.Fatalf("expected billing_blocked, got %d %v", code, out)
 	}
 }
+
+func TestAccountDeletionAllowsWaiverOnRetryAndGuardsAttempt(t *testing.T) {
+	e := newDeletionEnv(t)
+	e.closeStatus = http.StatusConflict
+	e.closeBody = `{"error":{"code":"account_deletion_blocked","message":"blocked"},"blockers":["affiliate_earnings_unpaid"]}`
+	code, out := e.delete(t, deletionTestAccount)
+	if code != http.StatusOK || out["status"] != "in_progress" {
+		t.Fatalf("initial blocked delete: %d %v", code, out)
+	}
+	// Retry with waive_referral_earnings records the waiver and completes.
+	e.preview = `{"affiliate_unpaid":"2.50","blockers":["affiliate_earnings_unpaid"]}`
+	e.closeStatus = http.StatusOK
+	e.closeBody = `{"records_held":false,"erased":true,"complete":true}`
+	code, out = e.admin(t, adminAccountDeletionPath, `{"account_id":"acct_deleteme","confirm":"acct_deleteme","note":"ticket 41","waive_referral_earnings":true}`)
+	if code != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("waiver retry failed: %d %v", code, out)
+	}
+	if n := e.count(t, `SELECT COUNT(*) FROM audit_events WHERE event_type = 'account_deletion_referral_waiver' AND json_extract(payload_json, '$.waived_referral_earnings') = '2.50'`); n != 1 {
+		t.Fatal("expected account_deletion_referral_waiver audit event")
+	}
+	// Confirm validDeletionNote rejects bidi format and fullwidth @.
+	if validDeletionNote("ticket \u202E41") || validDeletionNote("foo\uFF20bar") {
+		t.Fatal("validDeletionNote must reject bidi format and fullwidth @")
+	}
+}

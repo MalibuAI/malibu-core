@@ -91,6 +91,18 @@ type AccountClosureOptionsStore interface {
 	CloseAccountWithOptions(ctx context.Context, accountID string, now time.Time, opts billing.CloseAccountOptions) (billing.AccountClosure, error)
 }
 
+// AccountClosureReader optionally loads the persisted closure state before
+// retrying so completed Stripe clean-up is not repeated unnecessarily.
+type AccountClosureReader interface {
+	GetAccountClosure(ctx context.Context, accountID string) (billing.AccountClosure, error)
+}
+
+// AccountClosureAttemptStore optionally guards completion writes against
+// concurrent DeferAccountClosure calls.
+type AccountClosureAttemptStore interface {
+	MarkClosureStripeDoneIfAttempt(ctx context.Context, accountID string, expectedAttempts int, now time.Time) (bool, error)
+}
+
 // closeAccount closes the account at once after re-checking blockers inside
 // the billing transaction, then starts the clean-up. The answer does not wait
 // for a Stripe outage: tick finishes what is left.
@@ -100,7 +112,9 @@ func (s *Service) closeAccount(w http.ResponseWriter, r *http.Request, accountID
 		return
 	}
 	var req struct {
-		WaiveReferralEarnings bool `json:"waive_referral_earnings"`
+		WaiveReferralEarnings   bool   `json:"waive_referral_earnings"`
+		WaiveReferralMaxCredits *int64 `json:"waive_referral_max_credits"`
+		WholesaleAccount        bool   `json:"wholesale_account"`
 	}
 	if r.Body != nil {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 1025))
@@ -115,6 +129,14 @@ func (s *Service) closeAccount(w http.ResponseWriter, r *http.Request, accountID
 			}
 		}
 	}
+	if req.WaiveReferralMaxCredits != nil && *req.WaiveReferralMaxCredits < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid account closure request")
+		return
+	}
+	if req.WaiveReferralEarnings && req.WaiveReferralMaxCredits == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "waive_referral_max_credits is required when waiving referral earnings")
+		return
+	}
 	now := s.now().UTC()
 	var (
 		closure billing.AccountClosure
@@ -122,7 +144,9 @@ func (s *Service) closeAccount(w http.ResponseWriter, r *http.Request, accountID
 	)
 	if os, ok := cs.(AccountClosureOptionsStore); ok {
 		closure, err = os.CloseAccountWithOptions(r.Context(), accountID, now, billing.CloseAccountOptions{
-			WaiveReferralEarnings: req.WaiveReferralEarnings,
+			WaiveReferralEarnings:    req.WaiveReferralEarnings,
+			MaxWaivedReferralCredits: req.WaiveReferralMaxCredits,
+			WholesaleAccount:         req.WholesaleAccount,
 		})
 	} else {
 		closure, err = cs.CloseAccount(r.Context(), accountID, now)
@@ -165,7 +189,18 @@ func (s *Service) reconcileAccountClosures(ctx context.Context, cs AccountClosur
 		if ctx.Err() != nil {
 			return
 		}
-		s.finishAccountClosure(ctx, cs, billing.AccountClosure{AccountID: accountID})
+		closure := billing.AccountClosure{AccountID: accountID}
+		if reader, ok := cs.(AccountClosureReader); ok {
+			loaded, err := reader.GetAccountClosure(ctx, accountID)
+			if err != nil {
+				if ctx.Err() == nil {
+					s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("account closure load failed")
+				}
+				continue
+			}
+			closure = loaded
+		}
+		s.finishAccountClosure(ctx, cs, closure)
 	}
 }
 
@@ -177,6 +212,7 @@ func (s *Service) reconcileAccountClosures(ctx context.Context, cs AccountClosur
 func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureStore, c billing.AccountClosure) billing.AccountClosure {
 	ctx, cancel := context.WithTimeout(ctx, accountClosureCallLimit)
 	defer cancel()
+	startAttempts := c.Attempts
 	fail := func(code string, err error) billing.AccountClosure {
 		s.cfg.Logger.Warn().Err(err).Str("account_id", c.AccountID).Str("step", code).Msg("account closure step unfinished; retrying")
 		// The step may have used up the deadline; the retry must be recorded.
@@ -231,7 +267,16 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 			}
 		}
 	}
-	if err := cs.MarkClosureStripeDone(ctx, c.AccountID, s.now().UTC()); err != nil {
+	if as, ok := cs.(AccountClosureAttemptStore); ok {
+		marked, err := as.MarkClosureStripeDoneIfAttempt(ctx, c.AccountID, startAttempts, s.now().UTC())
+		if err != nil {
+			return fail("mark_done", err)
+		}
+		if !marked {
+			// A concurrent DeferAccountClosure reopened the closure during this run.
+			return c
+		}
+	} else if err := cs.MarkClosureStripeDone(ctx, c.AccountID, s.now().UTC()); err != nil {
 		return fail("mark_done", err)
 	}
 	c.StripeDone = true

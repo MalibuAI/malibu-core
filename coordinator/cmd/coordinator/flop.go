@@ -21,10 +21,12 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 	var (
 		pgMu           sync.Mutex
 		pgDB           *sql.DB
+		pgClosed       bool
 		reconnectStore func(context.Context) (flop.Store, error)
 	)
 	cleanup := func() {
 		pgMu.Lock()
+		pgClosed = true
 		db := pgDB
 		pgDB = nil
 		pgMu.Unlock()
@@ -50,6 +52,11 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 			return nil, err
 		}
 		pgMu.Lock()
+		if pgClosed {
+			pgMu.Unlock()
+			_ = db.Close()
+			return nil, context.Canceled
+		}
 		if pgDB != nil {
 			_ = pgDB.Close()
 		}

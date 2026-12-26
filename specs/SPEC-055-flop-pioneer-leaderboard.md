@@ -95,7 +95,7 @@ stems, and claimed owner graphs, and enforce all Play 3 hard gates including:
   `active == true`, `endpoints[0].status == "ok"`, `offers >= 1`,
   `minEscrow <= 25 FLOP`
 - Zero slashes, disputes, fraud, degraded, or voided counters
-- `calibration.leaseActive && calibration.verifiedJobs >= 8 && capGflopsPerSec >= 25000`
+- `calibration.leaseActive && capGflopsPerSec >= 25000` (strict `flop-pioneer-v1` also requires `calibration.verifiedJobs >= 8`)
 - `total_stake >= 1000 FLOP`
 - Rejection of ephemeral tunnels (`trycloudflare.com`, `ngrok*`, `loca.lt`, `serveo.net`)
 - Pubkey-only Sybil/closed-loop exclusion from FLOPMesh `/api/network-map` (`excludedSybilOperators[].sampleSs58`, `closedLoopClusters[].sampleSs58` / `topMiners[].miner`, and zero-organic `operators[].miners[]`). When the configured Sybil feed has no fresh or non-expired fallback snapshot (`DefaultMaxSybilFallbackAge = 1h`, `DefaultMaxFallbackAge = 6h` for non-Sybil feeds), prior Sybil exclusions remain enforced and passive ledger accrual pauses while the display leaderboard stays live. Unauthenticated third-party Sybil hits exclude from leaderboard/passive points only and do not unilaterally zero internal routing weights. Outbound production fetches require public HTTPS URLs (including redirect/dial checks with `Proxy: nil`); custom `MALIBU_FLOP_*_URL` overrides must use public HTTPS targets.

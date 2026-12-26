@@ -28,6 +28,12 @@ const (
 	DefaultCatalogURL = "https://flop-catalog.firstset.xyz/v1/snapshot.json"
 	// DefaultCatalogPickURL points to the public Firstset FLOP miner picker.
 	DefaultCatalogPickURL = "https://flop-catalog.firstset.xyz/v1/pick"
+	// DefaultFlopMeshMinersURL points to the public FLOPMesh live fleet API.
+	DefaultFlopMeshMinersURL = "https://flopmesh.com/api/miners"
+	// DefaultFlopMeshNetworkMapURL points to the public FLOPMesh Sybil/network-map API.
+	DefaultFlopMeshNetworkMapURL = "https://flopmesh.com/api/network-map"
+	// FlopBridgeUserAgent is sent on outbound discovery HTTP requests to avoid WAF blocks.
+	FlopBridgeUserAgent = "malibu-flop-bridge/1.0"
 	// DefaultRPCURL points to the public FLOP testnet Substrate WSS endpoint.
 	DefaultRPCURL = "wss://testnet.flop.network"
 )
@@ -48,6 +54,7 @@ type Config struct {
 	Wallet                 WalletConfig        `yaml:"wallet"`
 	Picker                 PickerConfig        `yaml:"picker"`
 	Catalog                CatalogConfig       `yaml:"catalog"`
+	FlopMesh               FlopMeshConfig      `yaml:"flopmesh"`
 	StaticMiners           []StaticMinerConfig `yaml:"static_miners"`
 	ExcludedMiners         []string            `yaml:"excluded_miners"`
 	ExcludedMinersFile     string              `yaml:"excluded_miners_file"`
@@ -99,6 +106,23 @@ func (c CatalogConfig) MustHaveZeroSlashes() bool {
 	return c.RequireZeroSlash == nil || *c.RequireZeroSlash
 }
 
+// FlopMeshConfig configures FLOPMesh live fleet discovery and pubkey-only
+// Sybil/closed-loop exclusion via network-map.
+type FlopMeshConfig struct {
+	Enabled           *bool  `yaml:"enabled"`
+	MinersURL         string `yaml:"miners_url"`
+	NetworkMapURL     string `yaml:"network_map_url"`
+	CacheTTLSeconds   int    `yaml:"cache_ttl_s"`
+	NetworkMapTTLSecs int    `yaml:"network_map_ttl_s"`
+	TimeoutSeconds    int    `yaml:"timeout_s"`
+	MaxOfferProbeRank int    `yaml:"max_offer_probes"`
+}
+
+// IsEnabled returns whether FLOPMesh fleet discovery and network-map Sybil filtering are enabled.
+func (f FlopMeshConfig) IsEnabled() bool {
+	return f.Enabled == nil || *f.Enabled
+}
+
 // StaticMinerConfig defines a manual fallback miner entry.
 type StaticMinerConfig struct {
 	Miner    string   `yaml:"miner"`
@@ -142,6 +166,7 @@ func DefaultConfig() Config {
 	boolTrue := true
 	boolTrue2 := true
 	boolTrue3 := true
+	boolTrue4 := true
 	return Config{
 		Listen:  DefaultListenAddr,
 		Network: DefaultNetwork,
@@ -159,6 +184,15 @@ func DefaultConfig() Config {
 			TimeoutSeconds:    10,
 			MinSettled:        3,
 			RequireZeroSlash:  &boolTrue3,
+			MaxOfferProbeRank: 6,
+		},
+		FlopMesh: FlopMeshConfig{
+			Enabled:           &boolTrue4,
+			MinersURL:         DefaultFlopMeshMinersURL,
+			NetworkMapURL:     DefaultFlopMeshNetworkMapURL,
+			CacheTTLSeconds:   60,
+			NetworkMapTTLSecs: 600,
+			TimeoutSeconds:    10,
 			MaxOfferProbeRank: 6,
 		},
 		Session: SessionConfig{
@@ -311,6 +345,24 @@ func (c *Config) ApplyDefaults() {
 	if c.Catalog.MaxOfferProbeRank == 0 {
 		c.Catalog.MaxOfferProbeRank = def.Catalog.MaxOfferProbeRank
 	}
+	if strings.TrimSpace(c.FlopMesh.MinersURL) == "" {
+		c.FlopMesh.MinersURL = def.FlopMesh.MinersURL
+		if strings.TrimSpace(c.FlopMesh.NetworkMapURL) == "" {
+			c.FlopMesh.NetworkMapURL = def.FlopMesh.NetworkMapURL
+		}
+	}
+	if c.FlopMesh.CacheTTLSeconds == 0 {
+		c.FlopMesh.CacheTTLSeconds = def.FlopMesh.CacheTTLSeconds
+	}
+	if c.FlopMesh.NetworkMapTTLSecs == 0 {
+		c.FlopMesh.NetworkMapTTLSecs = def.FlopMesh.NetworkMapTTLSecs
+	}
+	if c.FlopMesh.TimeoutSeconds == 0 {
+		c.FlopMesh.TimeoutSeconds = def.FlopMesh.TimeoutSeconds
+	}
+	if c.FlopMesh.MaxOfferProbeRank == 0 {
+		c.FlopMesh.MaxOfferProbeRank = def.FlopMesh.MaxOfferProbeRank
+	}
 	if strings.TrimSpace(c.Session.Via) == "" {
 		c.Session.Via = def.Session.Via
 	}
@@ -460,8 +512,30 @@ func (c Config) validateDiscovery() error {
 			return errors.New("catalog.max_offer_probes must be between 1 and 25")
 		}
 	}
-	if !c.Picker.IsEnabled() && !c.Catalog.IsEnabled() && len(c.StaticMiners) == 0 {
-		return errors.New("enable picker, catalog, or static_miners")
+	if c.FlopMesh.IsEnabled() {
+		if _, err := ValidateEndpointURL(c.FlopMesh.MinersURL, c.Runner.AllowLoopbackMiners); err != nil {
+			return fmt.Errorf("flopmesh.miners_url: %w", err)
+		}
+		if strings.TrimSpace(c.FlopMesh.NetworkMapURL) != "" {
+			if _, err := ValidateEndpointURL(c.FlopMesh.NetworkMapURL, c.Runner.AllowLoopbackMiners); err != nil {
+				return fmt.Errorf("flopmesh.network_map_url: %w", err)
+			}
+		}
+		if c.FlopMesh.CacheTTLSeconds < 0 || c.FlopMesh.CacheTTLSeconds > 3600 {
+			return errors.New("flopmesh.cache_ttl_s must be between 0 and 3600")
+		}
+		if c.FlopMesh.NetworkMapTTLSecs < 0 || c.FlopMesh.NetworkMapTTLSecs > 86400 {
+			return errors.New("flopmesh.network_map_ttl_s must be between 0 and 86400")
+		}
+		if c.FlopMesh.TimeoutSeconds <= 0 || c.FlopMesh.TimeoutSeconds > 60 {
+			return errors.New("flopmesh.timeout_s must be between 1 and 60")
+		}
+		if c.FlopMesh.MaxOfferProbeRank < 1 || c.FlopMesh.MaxOfferProbeRank > 25 {
+			return errors.New("flopmesh.max_offer_probes must be between 1 and 25")
+		}
+	}
+	if !c.Picker.IsEnabled() && !c.Catalog.IsEnabled() && !c.FlopMesh.IsEnabled() && len(c.StaticMiners) == 0 {
+		return errors.New("enable picker, catalog, flopmesh, or static_miners")
 	}
 	for i, sm := range c.StaticMiners {
 		if _, _, err := DecodeSS58(sm.Miner); err != nil {

@@ -31,8 +31,7 @@ type RecentPaymentEventsDeps struct {
 }
 
 // NewRecentPaymentEventsHandler serves GET /internal/billing/recent-payment-events
-// behind internal gateway bearer auth. It returns IDs, amounts, rails,
-// timestamps, and short receipt references only (no PII).
+// behind internal gateway bearer auth (no PII).
 func NewRecentPaymentEventsHandler(deps RecentPaymentEventsDeps) http.Handler {
 	if deps.Now == nil {
 		deps.Now = func() time.Time { return time.Now().UTC() }
@@ -51,57 +50,41 @@ func NewRecentPaymentEventsHandler(deps RecentPaymentEventsDeps) http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "billing_unavailable", "Billing service unavailable")
 			return
 		}
-
 		q := r.URL.Query()
 		maxAgeMin, ok := parseIntQueryParam(q.Get("max_age_minutes"), defaultRecentPaymentMaxAgeMinutes)
 		if !ok || maxAgeMin < minRecentPaymentMaxAgeMinutes || maxAgeMin > maxRecentPaymentMaxAgeMinutes {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_age_minutes", "max_age_minutes must be an integer between 5 and 1380")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_age_minutes", "max_age_minutes must be 5..1380")
 			return
 		}
 		limit, ok := parseIntQueryParam(q.Get("limit"), defaultRecentPaymentLimit)
 		if !ok || limit < 1 || limit > maxRecentPaymentLimit {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_limit", "limit must be an integer between 1 and 500")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_limit", "limit must be 1..500")
 			return
 		}
-
 		var cursor billing.PaymentEventCursor
-		rawAfterTS := strings.TrimSpace(q.Get("after_ts"))
-		rawAfterID := strings.TrimSpace(q.Get("after_event_id"))
-		if (rawAfterTS == "") != (rawAfterID == "") {
+		rawTS, rawID := strings.TrimSpace(q.Get("after_ts")), strings.TrimSpace(q.Get("after_event_id"))
+		if (rawTS == "") != (rawID == "") {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_cursor", "after_ts and after_event_id must be provided together")
 			return
 		}
-		if rawAfterTS != "" {
-			parsed, err := time.Parse(time.RFC3339Nano, rawAfterTS)
+		if rawTS != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, rawTS)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_after_ts", "after_ts must be RFC3339 or RFC3339Nano")
 				return
 			}
-			if len(rawAfterID) > 512 {
+			if len(rawID) > 512 {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_after_event_id", "after_event_id is too long")
 				return
 			}
-			cursor = billing.PaymentEventCursor{
-				AfterTS:      parsed.UTC(),
-				AfterEventID: rawAfterID,
-			}
+			cursor = billing.PaymentEventCursor{AfterTS: parsed.UTC(), AfterEventID: rawID}
 		}
-
-		events, err := deps.Store.ListRecentPaymentEvents(
-			r.Context(),
-			time.Duration(maxAgeMin)*time.Minute,
-			limit,
-			cursor,
-			deps.Now().UTC(),
-		)
+		events, err := deps.Store.ListRecentPaymentEvents(r.Context(), time.Duration(maxAgeMin)*time.Minute, limit, cursor, deps.Now().UTC())
 		if err != nil {
-			deps.Logger.Warn().Err(err).Msg("payment emails: recent payment events query failed")
+			deps.Logger.Warn().Err(err).Msg("payment emails: query failed")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "billing_unavailable", "Could not query recent payment events")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"object": "list",
-			"events": events,
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "events": events})
 	})
 }

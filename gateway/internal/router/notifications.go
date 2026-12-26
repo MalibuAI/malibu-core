@@ -348,6 +348,7 @@ func (s *Server) RunPaymentEmailNotifier(ctx context.Context) {
 		slog.Error("payment confirmation emails disabled", "error", err)
 		return
 	}
+	// Use readStore for the cheap claim pre-filter (falls back to primary).
 	if cr, ok := s.readStore().(paymentEmailClaimReaderStore); ok {
 		runner.SetClaimReader(cr.HasPaymentEmail)
 	} else if cr, ok := s.store.(paymentEmailClaimReaderStore); ok {
@@ -357,31 +358,23 @@ func (s *Server) RunPaymentEmailNotifier(ctx context.Context) {
 		return s.lookupPaymentRecipient(ctx, accountID, true)
 	})
 	runner.SetWriteGuard(s.EnterBackgroundWriter)
-	slog.Info("payment confirmation email poller started",
-		"dry_run", cfg.DryRun,
-		"max_age_minutes", cfg.PaymentEmailsMaxAgeOrDefault(),
-		"poll_minutes", cfg.PaymentEmailsPollOrDefault(),
-	)
+	slog.Info("payment confirmation email poller started", "dry_run", cfg.DryRun, "max_age_minutes", cfg.PaymentEmailsMaxAgeOrDefault(), "poll_minutes", cfg.PaymentEmailsPollOrDefault())
 	runner.Run(ctx)
 }
 
 func (s *Server) fetchRecentPaymentEvents(ctx context.Context, maxAgeMinutes, limit int, afterTS, afterEventID string) ([]notifications.PaymentEvent, error) {
-	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
-	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
+	base, token := strings.TrimRight(s.coordinatorBuyerURL(), "/"), s.cfg.Coordinator.UpstreamCoordinatorBearer()
 	if s.client == nil || base == "" || token == "" {
 		return nil, errors.New("coordinator recent payment events unavailable")
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
-	q := url.Values{}
-	q.Set("max_age_minutes", strconv.Itoa(maxAgeMinutes))
-	q.Set("limit", strconv.Itoa(limit))
+	q := url.Values{"max_age_minutes": {strconv.Itoa(maxAgeMinutes)}, "limit": {strconv.Itoa(limit)}}
 	if afterTS != "" && afterEventID != "" {
 		q.Set("after_ts", afterTS)
 		q.Set("after_event_id", afterEventID)
 	}
-	target := base + recentPaymentEventsPath + "?" + q.Encode()
-	upReq, err := newInternalUpstreamRequest(reqCtx, http.MethodGet, target, recentPaymentEventsPath, nil)
+	upReq, err := newInternalUpstreamRequest(reqCtx, http.MethodGet, base+recentPaymentEventsPath+"?"+q.Encode(), recentPaymentEventsPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -408,9 +401,7 @@ func (s *Server) fetchRecentPaymentEvents(ctx context.Context, maxAgeMinutes, li
 	return out.Events, nil
 }
 
-// lookupPaymentRecipient checks that the account is active and has a verified
-// deliverable email. Unlike marketing emails, quota_refill_enabled = 0 does
-// NOT suppress transactional payment confirmations.
+// lookupPaymentRecipient ignores quota_refill_enabled (transactional receipts).
 func (s *Server) lookupPaymentRecipient(ctx context.Context, accountID string, usePrimary bool) (notifications.PaymentRecipient, error) {
 	src := s.readStore()
 	if usePrimary || src == nil {
@@ -424,16 +415,12 @@ func (s *Server) lookupPaymentRecipient(ctx context.Context, accountID string, u
 		return notifications.PaymentRecipient{}, errors.New("account lookup unavailable")
 	}
 	acct, err := acctStore.LookupAccount(ctx, accountID)
-	if errors.Is(err, storage.ErrNotFound) {
-		return notifications.PaymentRecipient{Eligible: false}, nil
+	if errors.Is(err, storage.ErrNotFound) || (err == nil && acct.Status != "active") {
+		return notifications.PaymentRecipient{}, nil
 	}
 	if err != nil {
 		return notifications.PaymentRecipient{}, err
 	}
-	if acct.Status != "active" {
-		return notifications.PaymentRecipient{Eligible: false}, nil
-	}
-
 	idStore, ok := src.(identityByProviderStore)
 	if !ok && !usePrimary {
 		idStore, ok = s.store.(identityByProviderStore)
@@ -442,18 +429,18 @@ func (s *Server) lookupPaymentRecipient(ctx context.Context, accountID string, u
 		return notifications.PaymentRecipient{}, errors.New("identity lookup unavailable")
 	}
 	for _, provider := range buyerEmailProviders {
-		identity, err := idStore.LookupAccountIdentityByProvider(ctx, accountID, provider)
+		id, err := idStore.LookupAccountIdentityByProvider(ctx, accountID, provider)
 		if errors.Is(err, storage.ErrNotFound) {
 			continue
 		}
 		if err != nil {
 			return notifications.PaymentRecipient{}, err
 		}
-		if auth.DeliverableEmail(identity.Email) {
-			return notifications.PaymentRecipient{Email: identity.Email, Eligible: true}, nil
+		if auth.DeliverableEmail(id.Email) {
+			return notifications.PaymentRecipient{Email: id.Email, Eligible: true}, nil
 		}
 	}
-	return notifications.PaymentRecipient{Eligible: false}, nil
+	return notifications.PaymentRecipient{}, nil
 }
 
 // unsubscribeBodyLimit bounds the RFC 8058 POST body

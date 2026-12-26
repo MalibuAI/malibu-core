@@ -12,18 +12,14 @@ import (
 const (
 	defaultRecentPaymentMaxAge = 60 * time.Minute
 	minRecentPaymentMaxAge     = 5 * time.Minute
-	maxRecentPaymentMaxAge     = 23 * time.Hour
+	maxRecentPaymentMaxAge     = 23 * time.Hour // 1380m leaves safety margin inside Resend's 24h Idempotency-Key window.
 	defaultRecentPaymentLimit  = 100
 	maxRecentPaymentLimit      = 500
 	recentPaymentFutureSkew    = 2 * time.Minute
-	// sqlTimestampBuffer pads coarse SQL string bounds so RFC3339Nano
-	// fractional-second ASCII ordering ('.' < 'Z') never drops a boundary row.
-	sqlTimestampBuffer = 2 * time.Second
-	// maxPaymentScanBatches bounds per-stream SQL keyset stepping per call.
-	maxPaymentScanBatches = 25
+	sqlTimestampBuffer         = 2 * time.Second
+	maxPaymentScanBatches      = 25
 )
 
-// Payment event kinds returned by ListRecentPaymentEvents.
 const (
 	PaymentEventKindPrepaidTopUp     = "prepaid_topup"
 	PaymentEventKindAutoRecharge     = "auto_recharge"
@@ -31,7 +27,6 @@ const (
 	PaymentEventKindUnlimitedInvoice = "unlimited_invoice"
 )
 
-// Payment event rails returned by ListRecentPaymentEvents.
 const (
 	PaymentRailCard          = "card"
 	PaymentRailAutoRecharge  = "auto_recharge"
@@ -42,8 +37,7 @@ const (
 	PaymentRailUnlimitedCard = "unlimited_card"
 )
 
-// RecentPaymentEvent is one non-PII payment record eligible for transactional
-// confirmation emails. Amounts are denominated in credits (1 USD = 1_000_000).
+// RecentPaymentEvent is one non-PII payment record for confirmation emails (1 USD = 1_000_000 credits).
 type RecentPaymentEvent struct {
 	EventID       string `json:"event_id"`
 	Kind          string `json:"kind"`
@@ -65,22 +59,11 @@ type PaymentEventCursor struct {
 }
 
 const paymentEmailIndexesSQL = `
-CREATE INDEX IF NOT EXISTS idx_prepaid_payments_credited_closed_ts
-    ON prepaid_payments(closed_at_utc, payer, nonce)
-    WHERE status = 'credited' AND closed_at_utc IS NOT NULL AND closed_at_utc <> '';
-CREATE INDEX IF NOT EXISTS idx_prepaid_payments_credited_created_ts
-    ON prepaid_payments(created_at_utc, payer, nonce)
-    WHERE status = 'credited' AND (closed_at_utc IS NULL OR closed_at_utc = '');
-CREATE INDEX IF NOT EXISTS idx_plan_events_recent_ts
-    ON plan_events(created_at_utc, id)
-    WHERE event_type IN ('subscribe', 'upgrade', 'renew');
-CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_recent_ts
-    ON unlimited_subscription_invoices(created_at_utc, stripe_invoice_id)
-    WHERE invoice_kind IN ('monthly', 'annual', 'seat') AND amount_cents > 0 AND charge_id > 0;
-`
+CREATE INDEX IF NOT EXISTS idx_prepaid_payments_credited_closed_ts ON prepaid_payments(closed_at_utc, payer, nonce) WHERE status = 'credited' AND closed_at_utc IS NOT NULL AND closed_at_utc <> '';
+CREATE INDEX IF NOT EXISTS idx_prepaid_payments_credited_created_ts ON prepaid_payments(created_at_utc, payer, nonce) WHERE status = 'credited' AND (closed_at_utc IS NULL OR closed_at_utc = '');
+CREATE INDEX IF NOT EXISTS idx_plan_events_recent_ts ON plan_events(created_at_utc, id) WHERE event_type IN ('subscribe', 'upgrade', 'renew');
+CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_recent_ts ON unlimited_subscription_invoices(created_at_utc, stripe_invoice_id) WHERE invoice_kind IN ('monthly', 'annual', 'seat') AND amount_cents > 0 AND charge_id > 0;`
 
-// ensurePaymentEmailIndexes installs additive partial timestamp indexes used
-// by ListRecentPaymentEvents so polling scales O(log N + K) with table size.
 func (s *Store) ensurePaymentEmailIndexes(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, paymentEmailIndexesSQL); err != nil {
 		return fmt.Errorf("payment emails: create indexes: %w", err)
@@ -88,13 +71,9 @@ func (s *Store) ensurePaymentEmailIndexes(ctx context.Context) error {
 	return nil
 }
 
-// ListRecentPaymentEvents returns recent credited payments across prepaid
-// top-ups (card, auto-recharge, Base USDC, Tron USDT, x402), Malibu Plans
-// (subscribe/upgrade/renew), and paid Unlimited Plan invoices
-// (monthly/annual/seat, excluding $1 trials and revoked charges) inside
-// [now - maxAge, now + 2m], strictly past cursor if non-zero. Results are
-// sorted ascending by (occurredAt, eventID) and capped at limit. Queries ONLY
-// s.reader() so it stays off the writer lock.
+// ListRecentPaymentEvents returns credited prepaid top-ups, Malibu Plans, and paid
+// Unlimited invoices (excluding $1 trials, revoked charges, full refunds, and
+// open/lost disputes) in [now - maxAge, now + 2m], strictly past cursor. Uses s.reader() only.
 func (s *Store) ListRecentPaymentEvents(ctx context.Context, maxAge time.Duration, limit int, cursor PaymentEventCursor, now time.Time) ([]RecentPaymentEvent, error) {
 	if maxAge == 0 {
 		maxAge = defaultRecentPaymentMaxAge
@@ -111,42 +90,31 @@ func (s *Store) ListRecentPaymentEvents(ctx context.Context, maxAge time.Duratio
 	if cursor.AfterTS.IsZero() != (strings.TrimSpace(cursor.AfterEventID) == "") {
 		return nil, fmt.Errorf("%w: after_ts and after_event_id must be set together", ErrPlanInvalidInput)
 	}
-
 	nowUTC := now.UTC()
-	minTime := nowUTC.Add(-maxAge)
-	maxTime := nowUTC.Add(recentPaymentFutureSkew)
+	minTime, maxTime := nowUTC.Add(-maxAge), nowUTC.Add(recentPaymentFutureSkew)
 	hasCursor := !cursor.AfterTS.IsZero()
-	afterTS := cursor.AfterTS.UTC()
-	afterEventID := strings.TrimSpace(cursor.AfterEventID)
-
-	sqlLowerTime := minTime
-	if hasCursor && afterTS.After(sqlLowerTime) {
-		sqlLowerTime = afterTS
+	afterTS, afterEventID := cursor.AfterTS.UTC(), strings.TrimSpace(cursor.AfterEventID)
+	lower := minTime
+	if hasCursor && afterTS.After(lower) {
+		lower = afterTS
 	}
-	sqlCutoff := sqlLowerTime.Add(-sqlTimestampBuffer).Format(time.RFC3339)
-	sqlUpper := maxTime.Add(sqlTimestampBuffer).Format(time.RFC3339)
-
-	// Per-batch SQL window; each stream steps forward via a raw SQL keyset
-	// cursor until it collects limit accepted events or exhausts the range,
-	// so even >200 events inside a single 2-second burst never stall pagination.
-	batchLimit := limit * 2
-	if batchLimit < 200 {
-		batchLimit = 200
-	}
-	if batchLimit > 500 {
-		batchLimit = 500
+	sqlCutoff, sqlUpper := lower.Add(-sqlTimestampBuffer).Format(time.RFC3339), maxTime.Add(sqlTimestampBuffer).Format(time.RFC3339)
+	batchLimit := min(max(limit*2, 200), 500)
+	r := s.reader()
+	accept := func(rawTS, acct, evID string, amt int64) (time.Time, bool) {
+		ts, ok := parseWindowTime(rawTS, minTime, maxTime)
+		return ts, ok && acct != "" && amt > 0 && (!hasCursor || compareEventOrder(ts, evID, afterTS, afterEventID) > 0)
 	}
 
-	reader := s.reader()
-	prepaid, err := listRecentPrepaidPayments(ctx, reader, sqlCutoff, sqlUpper, limit, batchLimit, minTime, maxTime, hasCursor, afterTS, afterEventID)
+	prepaid, err := scanKeysetPrepaid(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
 	if err != nil {
 		return nil, err
 	}
-	plans, err := listRecentPlanEvents(ctx, reader, sqlCutoff, sqlUpper, limit, batchLimit, minTime, maxTime, hasCursor, afterTS, afterEventID)
+	plans, err := scanKeysetPlans(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
 	if err != nil {
 		return nil, err
 	}
-	unlimited, err := listRecentUnlimitedInvoices(ctx, reader, sqlCutoff, sqlUpper, limit, batchLimit, minTime, maxTime, hasCursor, afterTS, afterEventID)
+	unlimited, err := scanKeysetUnlimited(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
 	if err != nil {
 		return nil, err
 	}
@@ -155,12 +123,8 @@ func (s *Store) ListRecentPaymentEvents(ctx context.Context, maxAge time.Duratio
 	out = append(out, prepaid...)
 	out = append(out, plans...)
 	out = append(out, unlimited...)
-
 	sort.Slice(out, func(i, j int) bool {
-		if !out[i].occurredAt.Equal(out[j].occurredAt) {
-			return out[i].occurredAt.Before(out[j].occurredAt)
-		}
-		return out[i].EventID < out[j].EventID
+		return compareEventOrder(out[i].occurredAt, out[i].EventID, out[j].occurredAt, out[j].EventID) < 0
 	})
 	if len(out) > limit {
 		out = out[:limit]
@@ -168,134 +132,38 @@ func (s *Store) ListRecentPaymentEvents(ctx context.Context, maxAge time.Duratio
 	return out, nil
 }
 
-func afterCursor(ts time.Time, eventID string, hasCursor bool, afterTS time.Time, afterEventID string) bool {
-	if !hasCursor {
+func compareEventOrder(aTS time.Time, aID string, bTS time.Time, bID string) int {
+	if !aTS.Equal(bTS) {
+		if aTS.Before(bTS) {
+			return -1
+		}
+		return 1
+	}
+	// Compare plan:<n> numerically so Go ordering matches SQL ORDER BY id ASC.
+	if strings.HasPrefix(aID, "plan:") && strings.HasPrefix(bID, "plan:") {
+		if ai, e1 := strconv.ParseInt(strings.TrimPrefix(aID, "plan:"), 10, 64); e1 == nil {
+			if bi, e2 := strconv.ParseInt(strings.TrimPrefix(bID, "plan:"), 10, 64); e2 == nil {
+				if ai < bi {
+					return -1
+				}
+				if ai > bi {
+					return 1
+				}
+				return 0
+			}
+		}
+	}
+	return strings.Compare(aID, bID)
+}
+
+type acceptFn func(rawTS, acct, evID string, amt int64) (time.Time, bool)
+
+func doneBatch(rawCount, batchLimit, wantLimit int, lastTS string, out []RecentPaymentEvent) bool {
+	if rawCount < batchLimit {
 		return true
 	}
-	if !ts.Equal(afterTS) {
-		return ts.After(afterTS)
-	}
-	return eventID > afterEventID
-}
-
-func listRecentPrepaidPayments(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, minTime, maxTime time.Time, hasCursor bool, afterTS time.Time, afterEventID string) ([]RecentPaymentEvent, error) {
-	// Collect up to wantLimit rows *past* cursor by stepping a raw SQL keyset
-	// (occurred_at_utc, payer, nonce) across the two partial-index UNION ALL branches.
-	// Note: because raw ASCII order can differ from parsed instant within the same
-	// second ('.' < 'Z'), we only advance the raw cursor within the scan pass and
-	// collect any same-second matches inside the batch loop before sorting in Go.
-	var out []RecentPaymentEvent
-	hasRaw := 0
-	rawTS, rawPayer, rawNonce := "", "", ""
-	// When a caller passes a cursor, read strictly past any already-emitted
-	// rows; we collect the full boundary second so Go sorts RFC3339Nano ties
-	// accurately before returning up to wantLimit rows.
-	for batch := 0; batch < maxPaymentScanBatches; batch++ {
-		rows, err := db.QueryContext(ctx, `
-			SELECT p.payer, p.nonce, p.account_id, p.amount_credits, p.tx_hash,
-			       p.closed_at_utc AS occurred_at_utc,
-			       COALESCE(sp.source, '') AS stripe_source
-			  FROM prepaid_payments p
-			  LEFT JOIN prepaid_stripe_payments sp
-			    ON p.payer = 'stripe'
-			   AND p.nonce LIKE 'tx:stripe:%'
-			   AND sp.payment_intent_id = substr(p.nonce, 11)
-			 WHERE p.status = 'credited'
-			   AND p.closed_at_utc IS NOT NULL
-			   AND p.closed_at_utc <> ''
-			   AND p.closed_at_utc >= ?1
-			   AND p.closed_at_utc <= ?2
-			   AND p.amount_credits > 0
-			   AND (?4 = 0 OR p.closed_at_utc > ?5 OR (p.closed_at_utc = ?5 AND (p.payer > ?6 OR (p.payer = ?6 AND p.nonce > ?7))))
-			   AND NOT (p.payer = 'stripe' AND sp.payment_intent_id IS NOT NULL AND sp.credited_credits > 0 AND sp.refunded_credits >= sp.credited_credits)
-			   AND NOT (p.payer = 'stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (
-			       SELECT 1 FROM prepaid_stripe_disputes d
-			        WHERE d.account_id = p.account_id
-			          AND d.payment_intent_id = sp.payment_intent_id
-			          AND d.status IN ('open', 'lost')))
-			 UNION ALL
-			SELECT p.payer, p.nonce, p.account_id, p.amount_credits, p.tx_hash,
-			       p.created_at_utc AS occurred_at_utc,
-			       COALESCE(sp.source, '') AS stripe_source
-			  FROM prepaid_payments p
-			  LEFT JOIN prepaid_stripe_payments sp
-			    ON p.payer = 'stripe'
-			   AND p.nonce LIKE 'tx:stripe:%'
-			   AND sp.payment_intent_id = substr(p.nonce, 11)
-			 WHERE p.status = 'credited'
-			   AND (p.closed_at_utc IS NULL OR p.closed_at_utc = '')
-			   AND p.created_at_utc >= ?1
-			   AND p.created_at_utc <= ?2
-			   AND p.amount_credits > 0
-			   AND (?4 = 0 OR p.created_at_utc > ?5 OR (p.created_at_utc = ?5 AND (p.payer > ?6 OR (p.payer = ?6 AND p.nonce > ?7))))
-			   AND NOT (p.payer = 'stripe' AND sp.payment_intent_id IS NOT NULL AND sp.credited_credits > 0 AND sp.refunded_credits >= sp.credited_credits)
-			   AND NOT (p.payer = 'stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (
-			       SELECT 1 FROM prepaid_stripe_disputes d
-			        WHERE d.account_id = p.account_id
-			          AND d.payment_intent_id = sp.payment_intent_id
-			          AND d.status IN ('open', 'lost')))
-			 ORDER BY occurred_at_utc ASC, payer ASC, nonce ASC
-			 LIMIT ?3`,
-			sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawPayer, rawNonce,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("payment emails: query prepaid payments: %w", err)
-		}
-		rawCount := 0
-		lastTS, lastPayer, lastNonce := "", "", ""
-		for rows.Next() {
-			var payer, nonce, accountID, txHash, occurredRaw, stripeSource string
-			var amountCredits int64
-			if err := rows.Scan(&payer, &nonce, &accountID, &amountCredits, &txHash, &occurredRaw, &stripeSource); err != nil {
-				_ = rows.Close()
-				return nil, fmt.Errorf("payment emails: scan prepaid payment: %w", err)
-			}
-			rawCount++
-			lastTS, lastPayer, lastNonce = occurredRaw, payer, nonce
-			ts, ok := parseWindowTime(occurredRaw, minTime, maxTime)
-			if !ok || accountID == "" || amountCredits <= 0 {
-				continue
-			}
-			eventID := "prepaid:" + payer + ":" + nonce
-			if !afterCursor(ts, eventID, hasCursor, afterTS, afterEventID) {
-				continue
-			}
-			kind, rail, ref := classifyPrepaidPayment(payer, nonce, txHash, stripeSource)
-			out = append(out, RecentPaymentEvent{
-				EventID:       eventID,
-				Kind:          kind,
-				AccountID:     accountID,
-				Rail:          rail,
-				AmountCredits: amountCredits,
-				Reference:     ref,
-				OccurredAtUTC: ts.Format(time.RFC3339Nano),
-				occurredAt:    ts,
-			})
-		}
-		err = rows.Err()
-		_ = rows.Close()
-		if err != nil {
-			return nil, fmt.Errorf("payment emails: iterate prepaid payments: %w", err)
-		}
-		if rawCount < batchLimit {
-			break
-		}
-		// Keep reading past the current whole second so RFC3339Nano '.' vs 'Z'
-		// ordering can never split a boundary second before sorting.
-		if len(out) >= wantLimit && pastBoundarySecond(lastTS, out) {
-			break
-		}
-		hasRaw, rawTS, rawPayer, rawNonce = 1, lastTS, lastPayer, lastNonce
-	}
-	return out, nil
-}
-
-// pastBoundarySecond reports whether lastRawTS is strictly beyond the whole
-// second of the latest accepted event seen so far, ensuring '.' vs 'Z'
-// formatting ties within one second are fully collected before stopping.
-func pastBoundarySecond(lastRawTS string, out []RecentPaymentEvent) bool {
-	lastTS, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(lastRawTS))
-	if err != nil || len(out) == 0 {
+	last, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(lastTS))
+	if err != nil || len(out) < wantLimit {
 		return false
 	}
 	var maxSeen time.Time
@@ -304,100 +172,85 @@ func pastBoundarySecond(lastRawTS string, out []RecentPaymentEvent) bool {
 			maxSeen = ev.occurredAt
 		}
 	}
-	return lastTS.UTC().After(maxSeen.UTC().Truncate(time.Second).Add(sqlTimestampBuffer))
+	return last.UTC().After(maxSeen.UTC().Truncate(time.Second).Add(sqlTimestampBuffer))
 }
 
-func classifyPrepaidPayment(payer, nonce, txHash, stripeSource string) (kind, rail, ref string) {
-	switch {
-	case payer == stripePayerKey:
-		ref = strings.TrimPrefix(nonce, "tx:stripe:")
-		if stripeSource == "auto_recharge" {
-			return PaymentEventKindAutoRecharge, PaymentRailAutoRecharge, shortPaymentRef(ref)
-		}
-		return PaymentEventKindPrepaidTopUp, PaymentRailCard, shortPaymentRef(ref)
-	case strings.HasPrefix(nonce, "tx:tron_trc20:"):
-		return PaymentEventKindPrepaidTopUp, PaymentRailTronUSDT, shortPaymentRef(strings.TrimPrefix(nonce, "tx:tron_trc20:"))
-	case strings.HasPrefix(nonce, "tx:base_hd:"):
-		rest := strings.TrimPrefix(nonce, "tx:base_hd:")
-		if hashPart, _, ok := strings.Cut(rest, ":"); ok && hashPart != "" {
-			rest = hashPart
-		}
-		return PaymentEventKindPrepaidTopUp, PaymentRailBaseUSDC, shortPaymentRef(rest)
-	case strings.HasPrefix(nonce, "tx:"):
-		return PaymentEventKindPrepaidTopUp, PaymentRailBaseUSDC, shortPaymentRef(strings.TrimPrefix(nonce, "tx:"))
-	default:
-		if txHash != "" {
-			return PaymentEventKindPrepaidTopUp, PaymentRailX402, shortPaymentRef(txHash)
-		}
-		return PaymentEventKindPrepaidTopUp, PaymentRailX402, shortPaymentRef(nonce)
+func prepaidEventsSQL() string {
+	branch := func(col, cond string) string {
+		return `SELECT p.payer,p.nonce,p.account_id,p.amount_credits,p.tx_hash,p.` + col + ` AS occurred_at_utc,COALESCE(sp.source,'') FROM prepaid_payments p LEFT JOIN prepaid_stripe_payments sp ON p.payer='stripe' AND p.nonce LIKE 'tx:stripe:%' AND sp.payment_intent_id=substr(p.nonce,11) WHERE p.status='credited' AND ` + cond + ` AND p.` + col + `>=?1 AND p.` + col + `<=?2 AND p.amount_credits>0 AND (?4=0 OR p.` + col + `>?5 OR (p.` + col + `=?5 AND (p.payer>?6 OR (p.payer=?6 AND p.nonce>?7)))) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND sp.credited_credits>0 AND sp.refunded_credits>=sp.credited_credits) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id=p.account_id AND d.payment_intent_id=sp.payment_intent_id AND d.status IN ('open','lost')))`
 	}
+	return branch("closed_at_utc", "p.closed_at_utc IS NOT NULL AND p.closed_at_utc<>''") + ` UNION ALL ` + branch("created_at_utc", "(p.closed_at_utc IS NULL OR p.closed_at_utc='')") + ` ORDER BY occurred_at_utc ASC,payer ASC,nonce ASC LIMIT ?3`
 }
 
-func listRecentPlanEvents(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, minTime, maxTime time.Time, hasCursor bool, afterTS time.Time, afterEventID string) ([]RecentPaymentEvent, error) {
+func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, error) {
+	q := prepaidEventsSQL()
 	var out []RecentPaymentEvent
-	hasRaw := 0
-	rawTS := ""
-	var rawID int64
-	for batch := 0; batch < maxPaymentScanBatches; batch++ {
-		rows, err := db.QueryContext(ctx, `
-			SELECT id, account_id, event_type, tier, price_credits, created_at_utc
-			  FROM plan_events
-			 WHERE event_type IN ('subscribe', 'upgrade', 'renew')
-			   AND price_credits > 0
-			   AND LOWER(TRIM(tier)) <> ?1
-			   AND created_at_utc >= ?2
-			   AND created_at_utc <= ?3
-			   AND (?5 = 0 OR created_at_utc > ?6 OR (created_at_utc = ?6 AND id > ?7))
-			 ORDER BY created_at_utc ASC, id ASC
-			 LIMIT ?4`,
-			UnlimitedTier, sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawID,
-		)
+	hasRaw, rawTS, rawPayer, rawNonce := 0, "", "", ""
+	for range maxPaymentScanBatches {
+		rows, err := db.QueryContext(ctx, q, sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawPayer, rawNonce)
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: query plan events: %w", err)
+			return nil, fmt.Errorf("payment emails: query prepaid: %w", err)
 		}
-		rawCount := 0
-		lastTS := ""
-		var lastID int64
+		n, lastTS, lastPayer, lastNonce := 0, "", "", ""
 		for rows.Next() {
-			var id, priceCredits int64
-			var accountID, eventType, tier, occurredRaw string
-			if err := rows.Scan(&id, &accountID, &eventType, &tier, &priceCredits, &occurredRaw); err != nil {
+			var payer, nonce, acct, txHash, tsRaw, src string
+			var amt int64
+			if err := rows.Scan(&payer, &nonce, &acct, &amt, &txHash, &tsRaw, &src); err != nil {
 				_ = rows.Close()
-				return nil, fmt.Errorf("payment emails: scan plan event: %w", err)
+				return nil, fmt.Errorf("payment emails: scan prepaid: %w", err)
 			}
-			rawCount++
-			lastTS, lastID = occurredRaw, id
-			ts, ok := parseWindowTime(occurredRaw, minTime, maxTime)
-			if !ok || accountID == "" || priceCredits <= 0 {
-				continue
+			n++
+			lastTS, lastPayer, lastNonce = tsRaw, payer, nonce
+			evID := "prepaid:" + payer + ":" + nonce
+			if ts, ok := accept(tsRaw, acct, evID, amt); ok {
+				kind, rail, ref := classifyPrepaidPayment(payer, nonce, txHash, src)
+				out = append(out, RecentPaymentEvent{EventID: evID, Kind: kind, AccountID: acct, Rail: rail, AmountCredits: amt, Reference: ref, OccurredAtUTC: ts.Format(time.RFC3339Nano), occurredAt: ts})
 			}
-			idStr := strconv.FormatInt(id, 10)
-			eventID := "plan:" + idStr
-			if !afterCursor(ts, eventID, hasCursor, afterTS, afterEventID) {
-				continue
-			}
-			out = append(out, RecentPaymentEvent{
-				EventID:       eventID,
-				Kind:          PaymentEventKindMalibuPlan,
-				AccountID:     accountID,
-				Rail:          PaymentRailPlanBalance,
-				AmountCredits: priceCredits,
-				Tier:          strings.ToLower(strings.TrimSpace(tier)),
-				EventType:     eventType,
-				Reference:     "PLAN-" + idStr,
-				OccurredAtUTC: ts.Format(time.RFC3339Nano),
-				occurredAt:    ts,
-			})
 		}
 		err = rows.Err()
 		_ = rows.Close()
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: iterate plan events: %w", err)
+			return nil, fmt.Errorf("payment emails: iterate prepaid: %w", err)
 		}
-		if rawCount < batchLimit {
+		if doneBatch(n, batchLimit, wantLimit, lastTS, out) {
 			break
 		}
-		if len(out) >= wantLimit && pastBoundarySecond(lastTS, out) {
+		hasRaw, rawTS, rawPayer, rawNonce = 1, lastTS, lastPayer, lastNonce
+	}
+	return out, nil
+}
+
+func scanKeysetPlans(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, error) {
+	const q = `SELECT id, account_id, event_type, tier, price_credits, created_at_utc FROM plan_events WHERE event_type IN ('subscribe', 'upgrade', 'renew') AND price_credits > 0 AND LOWER(TRIM(tier)) <> ?1 AND created_at_utc >= ?2 AND created_at_utc <= ?3 AND (?5 = 0 OR created_at_utc > ?6 OR (created_at_utc = ?6 AND id > ?7)) ORDER BY created_at_utc ASC, id ASC LIMIT ?4`
+	var out []RecentPaymentEvent
+	hasRaw, rawTS, rawID := 0, "", int64(0)
+	for range maxPaymentScanBatches {
+		rows, err := db.QueryContext(ctx, q, UnlimitedTier, sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawID)
+		if err != nil {
+			return nil, fmt.Errorf("payment emails: query plans: %w", err)
+		}
+		n, lastTS, lastID := 0, "", int64(0)
+		for rows.Next() {
+			var id, amt int64
+			var acct, evType, tier, tsRaw string
+			if err := rows.Scan(&id, &acct, &evType, &tier, &amt, &tsRaw); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("payment emails: scan plan: %w", err)
+			}
+			n++
+			lastTS, lastID = tsRaw, id
+			idStr := strconv.FormatInt(id, 10)
+			evID := "plan:" + idStr
+			if ts, ok := accept(tsRaw, acct, evID, amt); ok {
+				out = append(out, RecentPaymentEvent{EventID: evID, Kind: PaymentEventKindMalibuPlan, AccountID: acct, Rail: PaymentRailPlanBalance, AmountCredits: amt, Tier: strings.ToLower(strings.TrimSpace(tier)), EventType: evType, Reference: "PLAN-" + idStr, OccurredAtUTC: ts.Format(time.RFC3339Nano), occurredAt: ts})
+			}
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("payment emails: iterate plans: %w", err)
+		}
+		if doneBatch(n, batchLimit, wantLimit, lastTS, out) {
 			break
 		}
 		hasRaw, rawTS, rawID = 1, lastTS, lastID
@@ -405,74 +258,65 @@ func listRecentPlanEvents(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpp
 	return out, nil
 }
 
-func listRecentUnlimitedInvoices(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, minTime, maxTime time.Time, hasCursor bool, afterTS time.Time, afterEventID string) ([]RecentPaymentEvent, error) {
+func scanKeysetUnlimited(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, error) {
+	const q = `SELECT i.stripe_invoice_id, i.account_id, i.invoice_kind, i.amount_cents, i.created_at_utc FROM unlimited_subscription_invoices i WHERE i.invoice_kind IN ('monthly', 'annual', 'seat') AND i.amount_cents > 0 AND i.charge_id > 0 AND i.created_at_utc >= ?1 AND i.created_at_utc <= ?2 AND (?4 = 0 OR i.created_at_utc > ?5 OR (i.created_at_utc = ?5 AND i.stripe_invoice_id > ?6)) AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = i.charge_id) ORDER BY i.created_at_utc ASC, i.stripe_invoice_id ASC LIMIT ?3`
 	var out []RecentPaymentEvent
-	hasRaw := 0
-	rawTS, rawInv := "", ""
-	for batch := 0; batch < maxPaymentScanBatches; batch++ {
-		rows, err := db.QueryContext(ctx, `
-			SELECT i.stripe_invoice_id, i.account_id, i.invoice_kind, i.amount_cents, i.created_at_utc
-			  FROM unlimited_subscription_invoices i
-			 WHERE i.invoice_kind IN ('monthly', 'annual', 'seat')
-			   AND i.amount_cents > 0
-			   AND i.charge_id > 0
-			   AND i.created_at_utc >= ?1
-			   AND i.created_at_utc <= ?2
-			   AND (?4 = 0 OR i.created_at_utc > ?5 OR (i.created_at_utc = ?5 AND i.stripe_invoice_id > ?6))
-			   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = i.charge_id)
-			 ORDER BY i.created_at_utc ASC, i.stripe_invoice_id ASC
-			 LIMIT ?3`,
-			sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawInv,
-		)
+	hasRaw, rawTS, rawInv := 0, "", ""
+	for range maxPaymentScanBatches {
+		rows, err := db.QueryContext(ctx, q, sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawInv)
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: query unlimited invoices: %w", err)
+			return nil, fmt.Errorf("payment emails: query unlimited: %w", err)
 		}
-		rawCount := 0
-		lastTS, lastInv := "", ""
+		n, lastTS, lastInv := 0, "", ""
 		for rows.Next() {
-			var invoiceID, accountID, invoiceKind, occurredRaw string
-			var amountCents int64
-			if err := rows.Scan(&invoiceID, &accountID, &invoiceKind, &amountCents, &occurredRaw); err != nil {
+			var invID, acct, kind, tsRaw string
+			var cents int64
+			if err := rows.Scan(&invID, &acct, &kind, &cents, &tsRaw); err != nil {
 				_ = rows.Close()
-				return nil, fmt.Errorf("payment emails: scan unlimited invoice: %w", err)
+				return nil, fmt.Errorf("payment emails: scan unlimited: %w", err)
 			}
-			rawCount++
-			lastTS, lastInv = occurredRaw, invoiceID
-			ts, ok := parseWindowTime(occurredRaw, minTime, maxTime)
-			if !ok || invoiceID == "" || accountID == "" || amountCents <= 0 {
-				continue
+			n++
+			lastTS, lastInv = tsRaw, invID
+			evID := "unlimited:" + invID
+			if invID != "" {
+				if ts, ok := accept(tsRaw, acct, evID, cents*10_000); ok {
+					out = append(out, RecentPaymentEvent{EventID: evID, Kind: PaymentEventKindUnlimitedInvoice, AccountID: acct, Rail: PaymentRailUnlimitedCard, AmountCredits: cents * 10_000, Tier: UnlimitedTier, EventType: kind, Reference: shortPaymentRef(invID), OccurredAtUTC: ts.Format(time.RFC3339Nano), occurredAt: ts})
+				}
 			}
-			eventID := "unlimited:" + invoiceID
-			if !afterCursor(ts, eventID, hasCursor, afterTS, afterEventID) {
-				continue
-			}
-			out = append(out, RecentPaymentEvent{
-				EventID:       eventID,
-				Kind:          PaymentEventKindUnlimitedInvoice,
-				AccountID:     accountID,
-				Rail:          PaymentRailUnlimitedCard,
-				AmountCredits: amountCents * 10_000,
-				Tier:          UnlimitedTier,
-				EventType:     invoiceKind,
-				Reference:     shortPaymentRef(invoiceID),
-				OccurredAtUTC: ts.Format(time.RFC3339Nano),
-				occurredAt:    ts,
-			})
 		}
 		err = rows.Err()
 		_ = rows.Close()
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: iterate unlimited invoices: %w", err)
+			return nil, fmt.Errorf("payment emails: iterate unlimited: %w", err)
 		}
-		if rawCount < batchLimit {
-			break
-		}
-		if len(out) >= wantLimit && pastBoundarySecond(lastTS, out) {
+		if doneBatch(n, batchLimit, wantLimit, lastTS, out) {
 			break
 		}
 		hasRaw, rawTS, rawInv = 1, lastTS, lastInv
 	}
 	return out, nil
+}
+
+func classifyPrepaidPayment(payer, nonce, txHash, stripeSource string) (kind, rail, ref string) {
+	switch {
+	case payer == stripePayerKey:
+		ref = shortPaymentRef(strings.TrimPrefix(nonce, "tx:stripe:"))
+		if stripeSource == "auto_recharge" {
+			return PaymentEventKindAutoRecharge, PaymentRailAutoRecharge, ref
+		}
+		return PaymentEventKindPrepaidTopUp, PaymentRailCard, ref
+	case strings.HasPrefix(nonce, "tx:tron_trc20:"):
+		return PaymentEventKindPrepaidTopUp, PaymentRailTronUSDT, shortPaymentRef(strings.TrimPrefix(nonce, "tx:tron_trc20:"))
+	case strings.HasPrefix(nonce, "tx:base_hd:"):
+		rest, _, _ := strings.Cut(strings.TrimPrefix(nonce, "tx:base_hd:"), ":")
+		return PaymentEventKindPrepaidTopUp, PaymentRailBaseUSDC, shortPaymentRef(rest)
+	case strings.HasPrefix(nonce, "tx:"):
+		return PaymentEventKindPrepaidTopUp, PaymentRailBaseUSDC, shortPaymentRef(strings.TrimPrefix(nonce, "tx:"))
+	case txHash != "":
+		return PaymentEventKindPrepaidTopUp, PaymentRailX402, shortPaymentRef(txHash)
+	default:
+		return PaymentEventKindPrepaidTopUp, PaymentRailX402, shortPaymentRef(nonce)
+	}
 }
 
 func parseWindowTime(raw string, minTime, maxTime time.Time) (time.Time, bool) {
@@ -481,10 +325,7 @@ func parseWindowTime(raw string, minTime, maxTime time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	ts = ts.UTC()
-	if ts.Before(minTime) || ts.After(maxTime) {
-		return time.Time{}, false
-	}
-	return ts, true
+	return ts, !ts.Before(minTime) && !ts.After(maxTime)
 }
 
 func shortPaymentRef(raw string) string {

@@ -63,8 +63,6 @@ const (
 	DefaultPaymentEmailsMaxAgeMinutes = 60
 )
 
-// PaymentEmailsPollOrDefault returns the configured payment email poll
-// interval in minutes, or DefaultPaymentEmailsPollMinutes when unset (0).
 func (n NotificationsConfig) PaymentEmailsPollOrDefault() int {
 	if n.PaymentEmailsPollMinutes == 0 {
 		return DefaultPaymentEmailsPollMinutes
@@ -72,8 +70,6 @@ func (n NotificationsConfig) PaymentEmailsPollOrDefault() int {
 	return n.PaymentEmailsPollMinutes
 }
 
-// PaymentEmailsMaxAgeOrDefault returns the configured payment email lookback
-// window in minutes, or DefaultPaymentEmailsMaxAgeMinutes when unset (0).
 func (n NotificationsConfig) PaymentEmailsMaxAgeOrDefault() int {
 	if n.PaymentEmailsMaxAgeMinutes == 0 {
 		return DefaultPaymentEmailsMaxAgeMinutes

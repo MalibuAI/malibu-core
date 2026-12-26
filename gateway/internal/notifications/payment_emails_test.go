@@ -12,190 +12,73 @@ import (
 )
 
 func TestFormatPaymentAmountUSD(t *testing.T) {
-	cases := []struct {
-		credits int64
-		want    string
-	}{
-		{9_000_000, "9"},
-		{19_000_000, "19"},
-		{19_500_000, "19.50"},
-		{1_010_000, "1.01"},
-		{1_234_500, "1.2345"},
-		{0, "0"},
-		{-5, "0"},
-	}
-	for _, tc := range cases {
-		if got := FormatPaymentAmountUSD(tc.credits); got != tc.want {
-			t.Fatalf("FormatPaymentAmountUSD(%d) = %q, want %q", tc.credits, got, tc.want)
+	for _, tc := range []struct {
+		c    int64
+		want string
+	}{{9e6, "9"}, {19e6, "19"}, {19_500_000, "19.50"}, {1_010_000, "1.01"}, {1_234_500, "1.2345"}, {0, "0"}, {-5, "0"}} {
+		if got := FormatPaymentAmountUSD(tc.c); got != tc.want {
+			t.Fatalf("(%d)=%q want %q", tc.c, got, tc.want)
 		}
 	}
 }
 
 func TestRenderPaymentEmailTemplatesAndBrandRules(t *testing.T) {
-	banned := []string{
-		"—", "&mdash;",
-		"delve", "foster", "leverage", "utilize", "facilitate", "empower",
-		"streamline", "robust", "cutting-edge", "game changer", "tapestry",
-		"realm", "beacon", "paramount", "transformative", "supercharge", "harness",
-		"Wholesale Pass",
+	banned := []string{"—", "&mdash;", "delve", "foster", "leverage", "utilize", "facilitate", "empower", "streamline", "robust", "cutting-edge", "game changer", "tapestry", "realm", "beacon", "paramount", "transformative", "supercharge", "harness", "Wholesale Pass"}
+	const at = "2026-12-26T03:15:00Z"
+	ev := func(id, kind, rail, tier, et, ref string, cr int64) PaymentEvent {
+		return PaymentEvent{EventID: id, Kind: kind, Rail: rail, Tier: tier, EventType: et, Reference: ref, AmountCredits: cr, OccurredAtUTC: at}
 	}
-	at := "2026-12-26T03:15:00Z"
-
-	tests := []struct {
-		name        string
-		ev          PaymentEvent
-		wantTmpl    string
-		wantSubject string
-		wantHasUses bool
-		wantContain []string
+	cases := []struct {
+		ev      PaymentEvent
+		tmpl    string
+		subj    string
+		hasUses bool
+		want    []string
 	}{
-		{
-			name: "manual card top-up",
-			ev: PaymentEvent{
-				EventID: "prepaid:stripe:tx:stripe:pi_1", Kind: "prepaid_topup",
-				AccountID: "acct_1", Rail: "card", AmountCredits: 19_000_000,
-				Reference: "pi_1<script>", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentTopUpConfirmed,
-			wantSubject: "Your $19 Malibu balance is ready",
-			wantHasUses: true,
-			wantContain: []string{"Prepaid balance top-up", "Card", "https://malibu.tech/console/images", "https://malibu.tech/console/videos", "https://malibu.tech/console/keys", "https://malibu.tech/console/chat", "https://malibu.tech/console/balance", "logo-mark-white.png", "#143A45", "#F76B57", "#4BBBD0"},
-		},
-		{
-			name: "base usdc top-up",
-			ev: PaymentEvent{
-				EventID: "prepaid:0xa:tx:0x1", Kind: "prepaid_topup",
-				AccountID: "acct_1", Rail: "base_usdc", AmountCredits: 9_000_000,
-				Reference: "0xabc123", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentTopUpConfirmed,
-			wantSubject: "Your $9 Malibu balance is ready",
-			wantHasUses: true,
-			wantContain: []string{"USDC on Base"},
-		},
-		{
-			name: "tron usdt top-up",
-			ev: PaymentEvent{
-				EventID: "prepaid:Ta:tx:tron_trc20:abc", Kind: "prepaid_topup",
-				AccountID: "acct_1", Rail: "tron_usdt", AmountCredits: 15_000_000,
-				Reference: "tron_ref", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentTopUpConfirmed,
-			wantSubject: "Your $15 Malibu balance is ready",
-			wantHasUses: true,
-			wantContain: []string{"USDT on Tron"},
-		},
-		{
-			name: "x402 top-up",
-			ev: PaymentEvent{
-				EventID: "prepaid:0xb:nonce1", Kind: "prepaid_topup",
-				AccountID: "acct_1", Rail: "x402", AmountCredits: 5_000_000,
-				Reference: "x402_ref", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentTopUpConfirmed,
-			wantSubject: "Your $5 Malibu balance is ready",
-			wantHasUses: true,
-			wantContain: []string{"x402"},
-		},
-		{
-			name: "auto-recharge compact",
-			ev: PaymentEvent{
-				EventID: "prepaid:stripe:tx:stripe:pi_ar", Kind: "auto_recharge",
-				AccountID: "acct_1", Rail: "auto_recharge", AmountCredits: 25_000_000,
-				Reference: "pi_ar", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentAutoRechargeConfirmed,
-			wantSubject: "Auto-recharge complete: $25 added to Malibu",
-			wantHasUses: false,
-			wantContain: []string{"Auto-recharge", "View Balance", "https://malibu.tech/console/balance"},
-		},
-		{
-			name: "malibu plan",
-			ev: PaymentEvent{
-				EventID: "plan:42", Kind: "malibu_plan",
-				AccountID: "acct_1", Rail: "plan_balance", AmountCredits: 49_000_000,
-				Tier: "pro", EventType: "subscribe", Reference: "PLAN-42", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentPlanConfirmed,
-			wantSubject: "Your Malibu Pro Plan is active",
-			wantHasUses: true,
-			wantContain: []string{"Your Pro Plan is active.", "Malibu Pro Plan", "credited as non-expiring balance"},
-		},
-		{
-			name: "unlimited monthly",
-			ev: PaymentEvent{
-				EventID: "unlimited:in_1", Kind: "unlimited_invoice",
-				AccountID: "acct_1", Rail: "unlimited_card", AmountCredits: 29_000_000,
-				Tier: "unlimited", EventType: "monthly", Reference: "in_1", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentUnlimitedConfirmed,
-			wantSubject: "Your Malibu Unlimited subscription is active",
-			wantHasUses: false,
-			wantContain: []string{"Malibu Unlimited (monthly)", "https://malibu.tech/unlimited/#setup", "https://malibu.tech/console/keys"},
-		},
-		{
-			name: "unlimited seat",
-			ev: PaymentEvent{
-				EventID: "unlimited:in_seat", Kind: "unlimited_invoice",
-				AccountID: "acct_1", Rail: "unlimited_card", AmountCredits: 14_500_000,
-				Tier: "unlimited", EventType: "seat", Reference: "in_seat", OccurredAtUTC: at,
-			},
-			wantTmpl:    storage.EmailTemplatePaymentUnlimitedConfirmed,
-			wantSubject: "Malibu Unlimited seat added",
-			wantHasUses: false,
-			wantContain: []string{"Malibu Unlimited (seat)", "$14.50", "additional seat is ready"},
-		},
+		{ev("p:c", "prepaid_topup", "card", "", "", "pi_1<script>", 19e6), storage.EmailTemplatePaymentTopUpConfirmed, "Your $19 Malibu balance is ready", true, []string{"Prepaid balance top-up", "Card", "console/images", "console/videos", "console/keys", "console/chat", "console/balance", "logo-mark-white.png", "#143A45", "#F76B57", "#4BBBD0"}},
+		{ev("p:b", "prepaid_topup", "base_usdc", "", "", "0x1", 9e6), storage.EmailTemplatePaymentTopUpConfirmed, "Your $9 Malibu balance is ready", true, []string{"USDC on Base"}},
+		{ev("p:t", "prepaid_topup", "tron_usdt", "", "", "tr", 15e6), storage.EmailTemplatePaymentTopUpConfirmed, "Your $15 Malibu balance is ready", true, []string{"USDT on Tron"}},
+		{ev("p:x", "prepaid_topup", "x402", "", "", "xr", 5e6), storage.EmailTemplatePaymentTopUpConfirmed, "Your $5 Malibu balance is ready", true, []string{"x402"}},
+		{ev("p:a", "auto_recharge", "auto_recharge", "", "", "pi_ar", 25e6), storage.EmailTemplatePaymentAutoRechargeConfirmed, "Auto-recharge complete: $25 added to Malibu", false, []string{"Auto-recharge", "View Balance", "console/balance"}},
+		{ev("plan:42", "malibu_plan", "plan_balance", "pro", "subscribe", "PLAN-42", 49e6), storage.EmailTemplatePaymentPlanConfirmed, "Your Malibu Pro Plan is active", true, []string{"Your Pro Plan is active.", "Malibu Pro Plan", "credited as non-expiring balance"}},
+		{ev("u:1", "unlimited_invoice", "unlimited_card", "unlimited", "monthly", "in_1", 29e6), storage.EmailTemplatePaymentUnlimitedConfirmed, "Your Malibu Unlimited subscription is active", false, []string{"Malibu Unlimited (monthly)", "unlimited/#setup", "console/keys"}},
+		{ev("u:s", "unlimited_invoice", "unlimited_card", "unlimited", "seat", "in_s", 14_500_000), storage.EmailTemplatePaymentUnlimitedConfirmed, "Malibu Unlimited seat added", false, []string{"Malibu Unlimited (seat)", "$14.50", "additional seat is ready"}},
 	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			tmpl, subj, htmlBody, textBody, ok := RenderPaymentEmail(tc.ev)
-			if !ok {
-				t.Fatal("expected ok=true")
+	for _, tc := range cases {
+		tmpl, subj, h, txt, ok := RenderPaymentEmail(tc.ev)
+		if !ok || tmpl != tc.tmpl || subj != tc.subj || strings.Contains(h, "<script>") || strings.Contains(h, "Three good first uses") != tc.hasUses {
+			t.Fatalf("%s mismatch: ok=%v tmpl=%q subj=%q", tc.ev.Kind, ok, tmpl, subj)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(h, w) {
+				t.Fatalf("%s HTML missing %q", tc.ev.Kind, w)
 			}
-			if tmpl != tc.wantTmpl || subj != tc.wantSubject {
-				t.Fatalf("got tmpl=%q subj=%q, want %q %q", tmpl, subj, tc.wantTmpl, tc.wantSubject)
+		}
+		all := strings.ToLower(subj + h + txt)
+		for _, b := range banned {
+			if strings.Contains(all, strings.ToLower(b)) {
+				t.Fatalf("%s contains banned %q", tc.ev.Kind, b)
 			}
-			if strings.Contains(htmlBody, "<script>") {
-				t.Fatalf("unescaped script tag in HTML: %s", htmlBody)
-			}
-			hasUses := strings.Contains(htmlBody, "Three good first uses")
-			if hasUses != tc.wantHasUses {
-				t.Fatalf("hasUses=%v, want %v", hasUses, tc.wantHasUses)
-			}
-			for _, want := range tc.wantContain {
-				if !strings.Contains(htmlBody, want) {
-					t.Fatalf("HTML missing %q", want)
-				}
-			}
-			combined := strings.ToLower(subj + "\n" + htmlBody + "\n" + textBody)
-			for _, b := range banned {
-				if strings.Contains(combined, strings.ToLower(b)) {
-					t.Fatalf("template %s contains banned string %q", tc.name, b)
-				}
-			}
-		})
+		}
 	}
 }
 
-type memPaymentEmailStore struct {
-	rows map[string]string
-}
+type memPaymentEmailStore struct{ rows map[string]string }
 
-func (m *memPaymentEmailStore) ClaimPaymentEmail(_ context.Context, eventID, template, _, _ string, _ time.Time) (bool, error) {
-	k := eventID + "|" + template
-	if _, exists := m.rows[k]; exists {
+func (m *memPaymentEmailStore) ClaimPaymentEmail(_ context.Context, id, tmpl, _, _ string, _ time.Time) (bool, error) {
+	k := id + "|" + tmpl
+	if _, ok := m.rows[k]; ok {
 		return false, nil
 	}
-	m.rows[k] = storage.EmailStatusFailed
+	m.rows[k] = storage.EmailStatusClaimed
 	return true, nil
 }
-func (m *memPaymentEmailStore) FinishPaymentEmail(_ context.Context, eventID, template, status, _ string, _ time.Time) error {
-	m.rows[eventID+"|"+template] = status
+func (m *memPaymentEmailStore) FinishPaymentEmail(_ context.Context, id, tmpl, st, _ string, _ time.Time) error {
+	m.rows[id+"|"+tmpl] = st
 	return nil
 }
-func (m *memPaymentEmailStore) ReleasePaymentEmailClaim(_ context.Context, eventID, template string) error {
-	delete(m.rows, eventID+"|"+template)
+func (m *memPaymentEmailStore) ReleasePaymentEmailClaim(_ context.Context, id, tmpl string) error {
+	delete(m.rows, id+"|"+tmpl)
 	return nil
 }
 
@@ -204,8 +87,8 @@ type paymentRecordingSender struct {
 	err  error
 }
 
-func (r *paymentRecordingSender) Send(_ context.Context, msg Message) (string, error) {
-	r.msgs = append(r.msgs, msg)
+func (r *paymentRecordingSender) Send(_ context.Context, m Message) (string, error) {
+	r.msgs = append(r.msgs, m)
 	if r.err != nil {
 		return "", r.err
 	}
@@ -215,188 +98,86 @@ func (r *paymentRecordingSender) Send(_ context.Context, msg Message) (string, e
 func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
 	events := []PaymentEvent{
-		{EventID: "prepaid:stripe:tx:stripe:pi_1", Kind: "prepaid_topup", AccountID: "acct_ok", Rail: "card", AmountCredits: 19_000_000, Reference: "pi_1", OccurredAtUTC: now.Add(-5 * time.Minute).Format(time.RFC3339)},
-		{EventID: "prepaid:stripe:tx:stripe:pi_2", Kind: "prepaid_topup", AccountID: "acct_blocked", Rail: "card", AmountCredits: 19_000_000, Reference: "pi_2", OccurredAtUTC: now.Add(-4 * time.Minute).Format(time.RFC3339)},
+		{EventID: "prepaid:stripe:tx:stripe:pi_1", Kind: "prepaid_topup", AccountID: "acct_ok", Rail: "card", AmountCredits: 19e6, Reference: "pi_1", OccurredAtUTC: now.Add(-5 * time.Minute).Format(time.RFC3339)},
+		{EventID: "prepaid:stripe:tx:stripe:pi_2", Kind: "prepaid_topup", AccountID: "acct_blocked", Rail: "card", AmountCredits: 19e6, Reference: "pi_2", OccurredAtUTC: now.Add(-4 * time.Minute).Format(time.RFC3339)},
 	}
-	store := &memPaymentEmailStore{rows: map[string]string{}}
-	sender := &paymentRecordingSender{}
 	cfg := config.DefaultNotificationsConfig()
 	cfg.Enabled = true
-	runner, err := NewPaymentEmailRunner(cfg, store, sender,
-		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events, nil },
-		func(_ context.Context, acct string) (PaymentRecipient, error) {
-			if acct == "acct_ok" {
-				return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
-			}
-			return PaymentRecipient{Eligible: false}, nil
-		},
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lookupCalls := 0
-	runner.SetClaimReader(func(_ context.Context, eventID, template string) (bool, error) {
-		_, exists := store.rows[eventID+"|"+template]
-		return exists, nil
-	})
-	runner.lookup = func(_ context.Context, acct string) (PaymentRecipient, error) {
-		lookupCalls++
-		if acct == "acct_ok" {
-			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+	newRunner := func(c config.NotificationsConfig, st *memPaymentEmailStore, snd *paymentRecordingSender, f PaymentEventFetcher, l PaymentRecipientLookup) *PaymentEmailRunner {
+		r, err := NewPaymentEmailRunner(c, st, snd, f, l, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return PaymentRecipient{Eligible: false}, nil
+		r.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+		return r
 	}
-	runner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
-
-	res, err := runner.RunOnce(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Sent != 1 || res.SkippedIneligible != 1 {
-		t.Fatalf("first run = %+v", res)
-	}
-	if len(sender.msgs) != 1 || !sender.msgs[0].Transactional || sender.msgs[0].UnsubscribeURL != "" {
-		t.Fatalf("sent msg = %+v", sender.msgs)
-	}
-	if want := "payment:prepaid:stripe:tx:stripe:pi_1:payment_topup_confirmed"; sender.msgs[0].IdempotencyKey != want {
-		t.Fatalf("idempotency key = %q, want %q", sender.msgs[0].IdempotencyKey, want)
+	okLookup := func(_ context.Context, a string) (PaymentRecipient, error) {
+		return PaymentRecipient{Email: "buyer@example.com", Eligible: a == "acct_ok"}, nil
 	}
 
-	// Second run must not double-send and skips recipient lookup for already-claimed event.
-	callsBefore := lookupCalls
-	res2, err := runner.RunOnce(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
+	lookups := 0
+	r := newRunner(cfg, st, snd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events, nil }, func(ctx context.Context, a string) (PaymentRecipient, error) { lookups++; return okLookup(ctx, a) })
+	r.SetClaimReader(func(_ context.Context, id, tmpl string) (bool, error) { _, ok := st.rows[id+"|"+tmpl]; return ok, nil })
+	if res, err := r.RunOnce(context.Background()); err != nil || res.Sent != 1 || res.SkippedIneligible != 1 || len(snd.msgs) != 1 || !snd.msgs[0].Transactional || snd.msgs[0].UnsubscribeURL != "" || snd.msgs[0].IdempotencyKey != "payment:prepaid:stripe:tx:stripe:pi_1:payment_topup_confirmed" {
+		t.Fatalf("first run: res=%+v msgs=%d err=%v", res, len(snd.msgs), err)
 	}
-	if res2.Sent != 0 || res2.AlreadyClaimed != 1 {
-		t.Fatalf("second run = %+v", res2)
+	before := lookups
+	if res, err := r.RunOnce(context.Background()); err != nil || res.Sent != 0 || res.AlreadyClaimed != 1 || lookups != before+1 {
+		t.Fatalf("second run: res=%+v lookups=%d err=%v", res, lookups-before, err)
 	}
-	if lookupCalls != callsBefore+1 {
-		t.Fatalf("expected only ineligible event to be looked up, delta=%d", lookupCalls-callsBefore)
-	}
-
-	// Long Idempotency-Key is hashed cleanly within Resend's 256-char limit.
-	longKey := paymentIdempotencyKey("prepaid:x402:"+strings.Repeat("x", 300), storage.EmailTemplatePaymentTopUpConfirmed)
-	if len(longKey) > 256 || !strings.HasPrefix(longKey, "payment:sha256:") {
-		t.Fatalf("long idempotency key invalid: len=%d key=%s", len(longKey), longKey)
+	if lk := paymentIdempotencyKey("prepaid:x402:"+strings.Repeat("x", 300), storage.EmailTemplatePaymentTopUpConfirmed); len(lk) > 256 || !strings.HasPrefix(lk, "payment:sha256:") {
+		t.Fatalf("long key invalid: %s", lk)
 	}
 
-	// DryRun sends nothing and records no claims.
 	dryCfg := cfg
 	dryCfg.DryRun = true
-	dryStore := &memPaymentEmailStore{rows: map[string]string{}}
-	drySender := &paymentRecordingSender{}
-	dryRunner, _ := NewPaymentEmailRunner(dryCfg, dryStore, drySender,
-		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
-		func(context.Context, string) (PaymentRecipient, error) {
-			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
-		},
-		nil,
-	)
-	dryRes, err := dryRunner.RunOnce(context.Background())
-	if err != nil || dryRes.DryRun != 1 || len(drySender.msgs) != 0 || len(dryStore.rows) != 0 {
-		t.Fatalf("dry run = %+v msgs=%d rows=%d err=%v", dryRes, len(drySender.msgs), len(dryStore.rows), err)
+	dSt, dSnd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
+	dr := newRunner(dryCfg, dSt, dSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
+	if res, err := dr.RunOnce(context.Background()); err != nil || res.DryRun != 1 || len(dSnd.msgs) != 0 || len(dSt.rows) != 0 {
+		t.Fatalf("dry run: %+v err=%v", res, err)
 	}
 
-	// ErrProviderStop pauses until next UTC day AND releases the un-sent claim.
-	stopStore := &memPaymentEmailStore{rows: map[string]string{}}
-	stopSender := &paymentRecordingSender{err: ErrProviderStop}
-	stopRunner, _ := NewPaymentEmailRunner(cfg, stopStore, stopSender,
-		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
-		func(context.Context, string) (PaymentRecipient, error) {
-			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
-		},
-		nil,
-	)
-	stopRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
-	stopRunner.tick(context.Background())
-	if stopRunner.stoppedUntil.IsZero() || !stopRunner.stoppedUntil.After(now) {
-		t.Fatalf("expected stoppedUntil after now, got %v", stopRunner.stoppedUntil)
-	}
-	if len(stopStore.rows) != 0 {
-		t.Fatalf("expected ErrProviderStop to release claim, got rows=%v", stopStore.rows)
+	sSt, sSnd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{err: ErrProviderStop}
+	sr := newRunner(cfg, sSt, sSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
+	sr.tick(context.Background())
+	if !sr.stoppedUntil.After(now) || len(sSt.rows) != 0 {
+		t.Fatalf("ErrProviderStop: until=%v rows=%v", sr.stoppedUntil, sSt.rows)
 	}
 
-	// ErrTransientSend releases claim without aborting pass, and retry succeeds.
-	transStore := &memPaymentEmailStore{rows: map[string]string{}}
-	transSender := &paymentRecordingSender{err: ErrTransientSend}
-	transRunner, _ := NewPaymentEmailRunner(cfg, transStore, transSender,
-		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
-		func(context.Context, string) (PaymentRecipient, error) {
-			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
-		},
-		nil,
-	)
-	transRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
-	transRes1, err := transRunner.RunOnce(context.Background())
-	if err != nil || transRes1.Failed != 1 || len(transStore.rows) != 0 {
-		t.Fatalf("transient fail should release claim and continue: res=%+v rows=%v err=%v", transRes1, transStore.rows, err)
+	tSt, tSnd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{err: ErrTransientSend}
+	tr := newRunner(cfg, tSt, tSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
+	if res, err := tr.RunOnce(context.Background()); err != nil || res.Failed != 1 || len(tSt.rows) != 0 {
+		t.Fatalf("transient fail: res=%+v rows=%v err=%v", res, tSt.rows, err)
 	}
-	transSender.err = nil
-	transRes2, err := transRunner.RunOnce(context.Background())
-	if err != nil || transRes2.Sent != 1 {
-		t.Fatalf("retry after transient fail should send: res=%+v err=%v", transRes2, err)
+	tSnd.err = nil
+	if res, err := tr.RunOnce(context.Background()); err != nil || res.Sent != 1 {
+		t.Fatalf("transient retry: res=%+v err=%v", res, err)
 	}
 
-	// Pagination drains past 100 events without starvation.
-	var allEvents []PaymentEvent
+	var all []PaymentEvent
 	for i := 0; i < 105; i++ {
-		allEvents = append(allEvents, PaymentEvent{
-			EventID:       "plan:" + string(rune('a'+(i%26))) + ":" + time.Duration(i).String(),
-			Kind:          "malibu_plan",
-			AccountID:     "acct_page",
-			Rail:          "plan_balance",
-			AmountCredits: 9_000_000,
-			Tier:          "starter",
-			EventType:     "subscribe",
-			Reference:     "PLAN-X",
-			OccurredAtUTC: now.Add(-50*time.Minute + time.Duration(i)*time.Second).Format(time.RFC3339Nano),
-		})
+		all = append(all, PaymentEvent{EventID: "plan:" + time.Duration(i).String(), Kind: "malibu_plan", AccountID: "acct_ok", Rail: "plan_balance", AmountCredits: 9e6, Tier: "starter", Reference: "P", OccurredAtUTC: now.Add(-50*time.Minute + time.Duration(i)*time.Second).Format(time.RFC3339Nano)})
 	}
-	pageStore := &memPaymentEmailStore{rows: map[string]string{}}
-	pageSender := &paymentRecordingSender{}
-	fetches := 0
-	pageRunner, _ := NewPaymentEmailRunner(cfg, pageStore, pageSender,
-		func(_ context.Context, _, limit int, afterTS, afterID string) ([]PaymentEvent, error) {
-			fetches++
-			if afterTS == "" {
-				return allEvents[:limit], nil
-			}
-			return allEvents[limit:], nil
-		},
-		func(context.Context, string) (PaymentRecipient, error) {
-			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
-		},
-		nil,
-	)
-	pageRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
-	pageRes, err := pageRunner.RunOnce(context.Background())
-	if err != nil || fetches != 2 || pageRes.Sent != 105 {
-		t.Fatalf("pagination = %+v fetches=%d err=%v", pageRes, fetches, err)
+	pSt, pSnd, fetches := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}, 0
+	pr := newRunner(cfg, pSt, pSnd, func(_ context.Context, _, lim int, a, _ string) ([]PaymentEvent, error) {
+		fetches++
+		if a == "" {
+			return all[:lim], nil
+		}
+		return all[lim:], nil
+	}, okLookup)
+	if res, err := pr.RunOnce(context.Background()); err != nil || fetches != 2 || res.Sent != 105 {
+		t.Fatalf("pagination: %+v %d %v", res, fetches, err)
 	}
-
-	// Primary lookup skips newly blocked account and releases on transient error.
-	primStore := &memPaymentEmailStore{rows: map[string]string{}}
-	primSender := &paymentRecordingSender{}
-	primRunner, _ := NewPaymentEmailRunner(cfg, primStore, primSender,
-		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
-		func(context.Context, string) (PaymentRecipient, error) {
-			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
-		},
-		nil,
-	)
-	primRunner.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) {
-		return PaymentRecipient{}, errors.New("db busy")
-	})
-	if _, err := primRunner.RunOnce(context.Background()); err == nil || len(primStore.rows) != 0 {
-		t.Fatalf("primary error should return err and release claim: err=%v rows=%v", err, primStore.rows)
+	pmSt, pmSnd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
+	pmr := newRunner(cfg, pmSt, pmSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
+	pmr.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) { return PaymentRecipient{}, errors.New("busy") })
+	if _, err := pmr.RunOnce(context.Background()); err == nil || len(pmSt.rows) != 0 {
+		t.Fatalf("primary err: %v %v", err, pmSt.rows)
 	}
-	primRunner.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) {
-		return PaymentRecipient{Eligible: false}, nil
-	})
-	primRes, err := primRunner.RunOnce(context.Background())
-	if err != nil || primRes.NoLongerEligible != 1 || len(primSender.msgs) != 0 {
-		t.Fatalf("primary ineligible: res=%+v msgs=%d err=%v", primRes, len(primSender.msgs), err)
+	pmr.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) { return PaymentRecipient{Eligible: false}, nil })
+	if res, err := pmr.RunOnce(context.Background()); err != nil || res.NoLongerEligible != 1 || len(pmSnd.msgs) != 0 {
+		t.Fatalf("primary skip: %+v %v", res, err)
 	}
 }

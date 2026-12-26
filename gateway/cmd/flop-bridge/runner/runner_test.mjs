@@ -934,6 +934,11 @@ test("bounded runtime forwards x-flop-session-key across info, transport, open, 
   assert.equal(seen.openHeaders["x-flop-session-key"], expectedRouteKey);
   assert.equal(seen.closeHeaders["x-flop-session-key"], expectedRouteKey);
 
+  // Route headers are scoped per channel and fail loudly when info() was not called for that channel.
+  const otherChannel = new Uint8Array(32).fill(0x98);
+  assert.throws(() => bounded.runtime.transport(otherChannel, key), /missing x-flop-session-key/);
+  await assert.rejects(() => bounded.runtime.open(otherChannel, key), /missing x-flop-session-key/);
+
   // deps.info still validates malformed enclaveKey when provided.
   const boundedMockInfo = await createBoundedDirectRuntime(
     {
@@ -1081,6 +1086,124 @@ test("bounded runtime unwraps utility.forceBatch, batch, and batchAll in close()
     assert.equal(settled.aggregateGn, 42n);
     assert.ok(!u8aEq(otherChannelId, channelId));
   }
+
+  // Negative batch cases: no matching settle, mismatched aggregateGn, depth > 4, duplicate settle for same channel.
+  const makeSettleCall = (chHex, agg = "42") => ({
+    section: "computeChannel",
+    method: "settle",
+    args: [
+      chHex,
+      "0x" + "22".repeat(32),
+      agg,
+      "0x" + "33".repeat(32),
+      "0x" + "44".repeat(64),
+      { isSome: false },
+    ],
+  });
+  const wrapDepth = (call, depth) => {
+    let cur = call;
+    for (let i = 0; i < depth; i++) {
+      cur = { section: "utility", method: "batch", args: [[cur]] };
+    }
+    return cur;
+  };
+  const negativeCases = [
+    {
+      name: "no matching settle",
+      method: { section: "utility", method: "forceBatch", args: [[makeSettleCall("0x" + "99".repeat(32))]] },
+    },
+    {
+      name: "mismatched aggregateGn",
+      method: { section: "utility", method: "forceBatch", args: [[makeSettleCall("0x" + "11".repeat(32), "99")]] },
+    },
+    {
+      name: "nested deeper than depth 4",
+      method: wrapDepth(makeSettleCall("0x" + "11".repeat(32)), 5),
+    },
+    {
+      name: "duplicate settles for same channel",
+      method: {
+        section: "utility",
+        method: "batchAll",
+        args: [[makeSettleCall("0x" + "11".repeat(32), "42"), makeSettleCall("0x" + "11".repeat(32), "99")]],
+      },
+    },
+  ];
+  for (const tc of negativeCases) {
+    let viewBlock = 100n;
+    const negApi = {
+      genesisHash: { toU8a: () => new Uint8Array(32) },
+      rpc: {
+        chain: {
+          getBlockHash: async (h) => `hash-${h}`,
+          getBlock: async () => ({
+            block: {
+              extrinsics: [{ hash: { toHex: () => batchTxHex }, method: tc.method }],
+            },
+          }),
+        },
+      },
+      at: async () => ({
+        query: {
+          system: {
+            events: async () => [
+              {
+                phase: { asApplyExtrinsic: { toNumber: () => 0 } },
+                event: {
+                  section: "computeChannel",
+                  method: "Settled",
+                  data: ["0x" + "11".repeat(32), "1000", "0", "42", { isTrue: true }],
+                },
+              },
+            ],
+          },
+        },
+      }),
+    };
+    const boundedNeg = await createBoundedDirectRuntime(
+      {
+        api: negApi,
+        signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+        miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+        endpoint: "https://miner.example.invalid",
+        model: "qwen/qwen3-14b",
+        maxFlop: 5_000_000_000_000_000_000n,
+        closeBudgetMs: 2_000,
+        closeDeliveryBudgetMs: 1_000,
+      },
+      {
+        computeChannel: { u8aEq },
+        chain: {},
+        genesisHash: new Uint8Array(32),
+        blockMs: 1000n,
+        basePerTurn: 1n,
+        view: async () => ({
+          block: viewBlock++,
+          at: {
+            query: {
+              computeChannel: {
+                channels: async () => ({
+                  isSome: true,
+                  unwrap: () => ({ openedAt: 95n, sla: { maxDuration: 1200n } }),
+                }),
+              },
+            },
+          },
+        }),
+        notifyMinerClose: async () => ({ txHash: batchTxHex }),
+      },
+    );
+    await assert.rejects(
+      () => boundedNeg.runtime.close(baseClaim, {}, 100n),
+      (err) => {
+        assert.equal(err.code, "RECONCILIATION_UNKNOWN", tc.name);
+        const scanErr = err.errors?.[0];
+        assert.ok(!(scanErr instanceof TypeError), `${tc.name} must not throw TypeError`);
+        assert.match(scanErr?.message ?? "", /does not match the verified claim/, tc.name);
+        return true;
+      },
+    );
+  }
 });
 
 test("bounded runtime wraps computeChannel tx with dynamic priority tip and mortal era", async () => {
@@ -1227,4 +1350,34 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
   );
   await noPayment.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
   assert.deepEqual(noPayment.captured[0].opts, { tip: 0n, era: 32, blockHash: "0xfinhash", nonce: 7 });
+
+  // Caller-supplied options win over wrapper defaults.
+  await mid.api.tx.computeChannel
+    .finalize("x")
+    .signAndSend({ address: "5Addr" }, { tip: 123n, era: 16, blockHash: "0xcustom", nonce: 99 });
+  assert.deepEqual(mid.captured[1].opts, { tip: 123n, era: 16, blockHash: "0xcustom", nonce: 99 });
+
+  // paymentInfo failure under >=10x congestion falls back to floor tip (0.07 FLOP) instead of 0n.
+  const failingInfo = makeApi({ multiplier: 100n * 10n ** 18n, finalized: 100n, best: 102n, refTime: 0n });
+  const origOpen = failingInfo.api.tx.computeChannel.openChannel;
+  failingInfo.api.tx.computeChannel.openChannel = () => {
+    const tx = origOpen();
+    tx.paymentInfo = async () => {
+      throw new Error("rpc timeout");
+    };
+    return tx;
+  };
+  await createBoundedDirectRuntime(
+    {
+      api: failingInfo.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await failingInfo.api.tx.computeChannel.openChannel("x").signAndSend({ address: "5Addr" });
+  assert.equal(failingInfo.captured[0].opts.tip, 70_000_000_000_000_000n);
 });

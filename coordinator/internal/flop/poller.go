@@ -200,12 +200,11 @@ func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst a
 	return nil
 }
 
-// BuildSybilExclusionSet extracts canonical SS58 pubkey hexes and named operator exclusions
-// from FLOPMesh network-map without falsely flagging mostly-organic operators.
+// BuildSybilExclusionSet extracts canonical SS58 pubkey hexes from FLOPMesh network-map
+// without falsely flagging mostly-organic operators or trusting self-claimed operator names.
 func BuildSybilExclusionSet(netMap *FlopMeshNetworkMap) SybilExclusionSet {
 	out := SybilExclusionSet{
-		Pubkeys:   make(map[string]string),
-		Operators: make(map[string]string),
+		Pubkeys: make(map[string]string),
 	}
 	if netMap == nil {
 		return out
@@ -227,11 +226,6 @@ func BuildSybilExclusionSet(netMap *FlopMeshNetworkMap) SybilExclusionSet {
 			continue
 		}
 		addAddr(op.SampleSS58, "excluded_sybil_operator")
-		if op.IsNamedOperator {
-			if name := strings.ToLower(strings.TrimSpace(op.Operator)); name != "" {
-				out.Operators[name] = "excluded_sybil_operator"
-			}
-		}
 	}
 	for _, cl := range netMap.ClosedLoopClusters {
 		reason := "closed_loop_cluster"
@@ -463,8 +457,8 @@ func boolStatus(ok bool) string {
 	return "offline"
 }
 
-// ApplyEnrichmentAndSybil attaches multi-source metadata and FLOPMesh Sybil exclusion
-// flags to parsed miners.
+// ApplyEnrichmentAndSybil attaches multi-source metadata and pubkey-matched FLOPMesh
+// Sybil exclusion flags to parsed miners.
 func ApplyEnrichmentAndSybil(miners []ParsedMiner, enrichment map[string]MinerEnrichment, sybil SybilExclusionSet) {
 	for i := range miners {
 		pm := &miners[i]
@@ -481,13 +475,6 @@ func ApplyEnrichmentAndSybil(miners []ParsedMiner, enrichment map[string]MinerEn
 		if reason, hit := sybil.Pubkeys[pm.PubkeyHex]; hit {
 			pm.SybilFlagged = true
 			pm.SybilReason = reason
-			continue
-		}
-		if pm.Operator != "" {
-			if reason, hit := sybil.Operators[strings.ToLower(strings.TrimSpace(pm.Operator))]; hit {
-				pm.SybilFlagged = true
-				pm.SybilReason = reason
-			}
 		}
 	}
 }

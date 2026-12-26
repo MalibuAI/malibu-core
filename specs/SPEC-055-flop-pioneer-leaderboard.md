@@ -96,8 +96,8 @@ stems, and claimed owner graphs, and enforce all Play 3 hard gates including:
 - `calibration.leaseActive && calibration.verifiedJobs >= 8 && capGflopsPerSec >= 25000`
 - `total_stake >= 1000 FLOP`
 - Rejection of ephemeral tunnels (`trycloudflare.com`, `ngrok*`, `loca.lt`, `serveo.net`)
-- `ready24h >= 0.80`, `live7d >= 0.70`, `settled >= 10`, `settle_rate >= 0.55`,
-  `forceOpenExpired / channelsOpened < 0.70`
+- Pubkey-only Sybil/closed-loop exclusion from FLOPMesh `/api/network-map` (`excludedSybilOperators[].sampleSs58`, `closedLoopClusters[].sampleSs58` / `topMiners[].miner`, and zero-organic `operators[].miners[]`), failing closed when the configured Sybil feed has no fresh or non-expired fallback snapshot (`DefaultMaxFallbackAge = 6h`)
+- Policy-parameterized congestion floors (`flop-pioneer-v2` default, reversible to strict `flop-pioneer-v1` via `MALIBU_FLOP_SCORING_MODE=strict`): default congestion mode sets `ready24h >= 0.20`, `live7d >= 0.20`, `settled >= 1`, `settle_rate >= 0.15`, `forceOpenExpired / channelsOpened < 0.70`, and converts `no_offers` / `minEscrow > 25 FLOP` into a `0.75x` multiplier; FLOPMesh-only miners require `signed_offer == true`, `ready == true`, `cap_gflops >= 25000`, valid HTTPS endpoint, and non-Sybil status (directory-only miners without Firstset or FLOPMesh `signed_offer` telemetry are indexed for metadata only and never scored)
 - `#2457`/`#2560` wash-outlier exclusion (`paid_per_gn > 0.008 && paid_flop > 2000`
   or burst-wash spike)
 
@@ -128,9 +128,11 @@ unclaimed balance without mutating historical ledger rows.
 ### SPEC-055-R005 - Public Projection & Internal Routing Weights
 
 `GET /v1/stats/flop-leaderboard` MUST serve the cached in-memory projection
-with zero DB reads (`SPEC-017 §11b`), exposing `summary`, `miners[]`, Top-3
-`highlights`, 7-day `race`, and `methodology` with zero raw IPs, endpoints, or
-GitHub IDs. `GET /internal/flop/routing-weights` MUST be bearer-protected by
+with zero DB reads (`SPEC-017 §11b`), exposing `summary` (including optional
+`sybil_excluded_count`), `miners[]` (capped at `MaxFlopLeaderboardLimit = 2500`),
+Top-3 `highlights`, 7-day `race`, `methodology`, and optional backwards-compatible
+coverage metadata (`sources`, `total_indexed`, `sybil_filtered`, `eligible_count`,
+`active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. `GET /internal/flop/routing-weights` MUST be bearer-protected by
 `GatewayInternalBearerMatches` and assign `2.0` weight to claimed clean
 unclustered miners, `1.0` default, and `0.0` (`excluded: true`) to opted-out or
 wash-flagged miners.

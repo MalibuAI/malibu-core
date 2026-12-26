@@ -255,6 +255,17 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		t.Fatal("expected settle_rate < 0.15 rejection")
 	}
 
+	// StrictScoringPolicy preserves v1 hard rejects for congestion-sensitive fields.
+	if g := EvaluateHardGatesWithPolicy(esc, nil, 0, StrictScoringPolicy()); g.Eligible {
+		t.Fatal("expected strict policy to reject minEscrow > 25 FLOP")
+	}
+	if g := EvaluateHardGatesWithPolicy(noOff, nil, 0, StrictScoringPolicy()); g.Eligible {
+		t.Fatal("expected strict policy to reject no_offers")
+	}
+	if g := EvaluateHardGatesWithPolicy(lowOK, nil, 0, StrictScoringPolicy()); g.Eligible {
+		t.Fatal("expected strict policy to reject lowered congestion floors")
+	}
+
 	// Sybil exclusion always hard-rejects and marks WashExcluded.
 	syb := pm
 	syb.SybilFlagged = true
@@ -263,7 +274,7 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		t.Fatalf("expected Sybil exclusion hard gate, got %+v", g)
 	}
 
-	// FLOPMesh-only verified miner passes with neutral 0.80 uptime / settle-rate defaults.
+	// FLOPMesh-only verified miner (with signed_offer) passes with neutral 0.80 uptime / settle-rate defaults.
 	extOK := ParsedMiner{
 		Raw: SnapshotMiner{
 			Account:   addr,
@@ -271,16 +282,32 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 			MinEscrow: "4.0",
 			Endpoints: []SnapshotEndpoint{{Origin: "https://m52.flopmesh.com", Status: "ok"}},
 		},
-		SS58Address:       addr,
-		Pubkey:            pub,
-		PubkeyHex:         ss58.CanonicalPubkeyHex(pub),
-		FromFlopMesh:      true,
-		ExternalReady:     true,
-		ExternalCapGflops: 65000,
+		SS58Address:         addr,
+		Pubkey:              pub,
+		PubkeyHex:           ss58.CanonicalPubkeyHex(pub),
+		FromFlopMesh:        true,
+		ExternalReady:       true,
+		ExternalSignedOffer: true,
+		ExternalCapGflops:   65000,
 	}
 	extGate := EvaluateHardGates(extOK, nil, 0)
 	if !extGate.Eligible || extGate.Ready24h != 0.80 || extGate.Live7d != 0.80 || extGate.SettleRate != 0.80 {
-		t.Fatalf("expected FLOPMesh-only verified miner to pass with 0.80 defaults, got %+v", extGate)
+		t.Fatalf("expected FLOPMesh-only signed_offer miner to pass with 0.80 defaults, got %+v", extGate)
+	}
+	extUnsigned := extOK
+	extUnsigned.ExternalSignedOffer = false
+	if g := EvaluateHardGates(extUnsigned, nil, 0); g.Eligible {
+		t.Fatal("expected FLOPMesh-only miner without signed_offer to fail")
+	}
+	extStrict := EvaluateHardGatesWithPolicy(extOK, nil, 0, StrictScoringPolicy())
+	if extStrict.Eligible {
+		t.Fatal("expected strict policy to reject external-only miner")
+	}
+	dirOnly := extOK
+	dirOnly.FromFlopMesh = false
+	dirOnly.FromDirectory = true
+	if g := EvaluateHardGates(dirOnly, nil, 0); g.Eligible {
+		t.Fatal("expected directory-only miner without Firstset or FLOPMesh signed_offer to fail")
 	}
 	extLowCap := extOK
 	extLowCap.ExternalCapGflops = 24000
@@ -752,6 +779,8 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 
 	var gotUA string
 	failDir := false
+	failNetMap := false
+	curTime := now
 
 	fsBody, _ := json.Marshal(CatalogSnapshot{
 		GeneratedAt: now.Format(time.RFC3339),
@@ -782,7 +811,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		OK:        true,
 		UpdatedAt: now.Format(time.RFC3339),
 		ExcludedSybilOperators: []NetworkMapExcludedOperator{
-			{Operator: "Unnamed GPU", IsNamedOperator: false, IsSybil: true, SampleSS58: sybAddr, SybilPctOfFleet: 100},
+			{Operator: "op-a", IsNamedOperator: true, IsSybil: true, SampleSS58: sybAddr, SybilPctOfFleet: 100},
 		},
 		Operators: []NetworkMapOperator{
 			{
@@ -812,6 +841,10 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		case "/mesh":
 			_, _ = w.Write(meshBody)
 		case "/netmap":
+			if failNetMap {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			_, _ = w.Write(netMapBody)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -819,14 +852,31 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc := NewService(Config{
+	// Cold-start failure on configured network-map must fail closed (never award points without Sybil feed).
+	failNetMap = true
+	coldSvc := NewService(Config{
 		CatalogURL:            srv.URL + "/firstset",
 		DirectoryURL:          srv.URL + "/dir",
 		FlopMeshMinersURL:     srv.URL + "/mesh",
 		FlopMeshNetworkMapURL: srv.URL + "/netmap",
 		HTTPClient:            srv.Client(),
 		Store:                 NewMemoryStore(),
-		Now:                   func() time.Time { return now },
+		Now:                   func() time.Time { return curTime },
+	})
+	if err := coldSvc.Refresh(context.Background()); err == nil {
+		t.Fatal("expected cold-start Refresh to fail closed when network-map is unavailable")
+	}
+	failNetMap = false
+
+	svc := NewService(Config{
+		CatalogURL:            srv.URL + "/firstset",
+		DirectoryURL:          srv.URL + "/dir",
+		FlopMeshMinersURL:     srv.URL + "/mesh",
+		FlopMeshNetworkMapURL: srv.URL + "/netmap",
+		MaxFallbackAge:        2 * time.Hour,
+		HTTPClient:            srv.Client(),
+		Store:                 NewMemoryStore(),
+		Now:                   func() time.Time { return curTime },
 	})
 
 	if err := svc.Refresh(context.Background()); err != nil {
@@ -840,13 +890,15 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	// Total indexed: fsAddr + sybAddr + organicOpAddr + fmAddr + dirAddr = 5 (deduped)
+	// fsAddr carries self-claimed operator "op-a" matching excludedSybilOperators[].Operator,
+	// so verifying EligibleCount==3 proves exclusion matches strictly on pubkey, never operator name.
 	if lb.TotalIndexed != 5 {
 		t.Fatalf("TotalIndexed = %d, want 5", lb.TotalIndexed)
 	}
 	if lb.SybilFiltered != 1 {
 		t.Fatalf("SybilFiltered = %d, want 1", lb.SybilFiltered)
 	}
-	// Eligible: fsAddr + organicOpAddr + fmAddr = 3 (sybAddr excluded, dir-only lacks cap_gflops/ready)
+	// Eligible: fsAddr + organicOpAddr + fmAddr = 3 (sybAddr excluded, dir-only lacks verified telemetry)
 	if lb.EligibleCount != 3 || len(lb.Miners) != 3 {
 		t.Fatalf("EligibleCount=%d len=%d, want 3", lb.EligibleCount, len(lb.Miners))
 	}
@@ -854,8 +906,9 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		t.Fatalf("Sources len=%d, want 4", len(lb.Sources))
 	}
 
-	// Second refresh with directory returning 502 -> graceful last-good fallback.
+	// Second refresh within MaxFallbackAge with directory returning 502 -> graceful last-good fallback.
 	failDir = true
+	curTime = curTime.Add(30 * time.Minute)
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("fallback Refresh failed: %v", err)
 	}
@@ -871,5 +924,24 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	}
 	if !sawDirFallback {
 		t.Fatalf("expected directory fallback coverage metadata, got %+v", lb2.Sources)
+	}
+
+	// Third refresh past MaxFallbackAge drops expired directory fallback and reports fallback_expired.
+	curTime = curTime.Add(3 * time.Hour)
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("expired fallback Refresh failed: %v", err)
+	}
+	lb3, _ := svc.Snapshot()
+	if lb3.TotalIndexed != 4 {
+		t.Fatalf("expected expired directory fallback to drop dir-only miner (TotalIndexed=4), got %d", lb3.TotalIndexed)
+	}
+	var sawExpired bool
+	for _, s := range lb3.Sources {
+		if s.Name == "directory" && !s.OK && !s.Fallback && s.Error == "fallback_expired" {
+			sawExpired = true
+		}
+	}
+	if !sawExpired {
+		t.Fatalf("expected directory fallback_expired status, got %+v", lb3.Sources)
 	}
 }

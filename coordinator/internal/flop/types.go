@@ -24,6 +24,10 @@ const (
 	MaxFlopLeaderboardLimit = 2500
 	// DefaultPolicyVersion identifies the Play 3 scoring & anti-wash policy.
 	DefaultPolicyVersion = "flop-pioneer-v2"
+	// StrictPolicyVersion identifies the strict non-congestion scoring policy.
+	StrictPolicyVersion = "flop-pioneer-v1"
+	// DefaultMaxFallbackAge bounds how long a last-good snapshot from a failed upstream may be reused.
+	DefaultMaxFallbackAge = 6 * time.Hour
 	// CampaignName is the public display name for the FLOP Pioneer campaign.
 	CampaignName = "FLOP Pioneer Campaign"
 
@@ -182,11 +186,48 @@ type NetworkMapMiner struct {
 	VSybilExcluded float64 `json:"vSybilExcluded"`
 }
 
-// SybilExclusionSet tracks canonical pubkey hexes and lowercased named operators
-// flagged for Sybil or closed-loop exclusion by FLOPMesh network-map.
+// ScoringPolicy parameterizes congestion-resilient vs strict anti-wash reliability floors.
+type ScoringPolicy struct {
+	Version             string
+	MinReady24h         float64
+	MinLive7d           float64
+	MinSettledCount     int64
+	MinSettleRate       float64
+	CongestionPenalize  bool // true: no_offers/minEscrow>25 apply 0.75x multiplier; false: hard reject
+	AllowExternalSigned bool // true: accept FLOPMesh miners with signed_offer, ready, cap>=25k, valid HTTPS
+}
+
+// DefaultScoringPolicy returns the congestion-resilient scoring policy (flop-pioneer-v2).
+func DefaultScoringPolicy() ScoringPolicy {
+	return ScoringPolicy{
+		Version:             DefaultPolicyVersion,
+		MinReady24h:         minReady24h,
+		MinLive7d:           minLive7d,
+		MinSettledCount:     minSettledCount,
+		MinSettleRate:       minSettleRate,
+		CongestionPenalize:  true,
+		AllowExternalSigned: true,
+	}
+}
+
+// StrictScoringPolicy returns the strict pre-congestion v1 scoring policy (flop-pioneer-v1).
+func StrictScoringPolicy() ScoringPolicy {
+	return ScoringPolicy{
+		Version:             StrictPolicyVersion,
+		MinReady24h:         0.80,
+		MinLive7d:           0.70,
+		MinSettledCount:     10,
+		MinSettleRate:       0.55,
+		CongestionPenalize:  false,
+		AllowExternalSigned: false,
+	}
+}
+
+// SybilExclusionSet tracks canonical pubkey hexes flagged for Sybil or closed-loop
+// exclusion by FLOPMesh network-map. Matches strictly on decoded SS58 pubkeys
+// (never on unauthenticated self-claimed operator name strings).
 type SybilExclusionSet struct {
-	Pubkeys   map[string]string
-	Operators map[string]string
+	Pubkeys map[string]string
 }
 
 // SourceCoverage exposes non-sensitive upstream ingestion telemetry.

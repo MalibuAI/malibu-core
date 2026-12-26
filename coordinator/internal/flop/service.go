@@ -27,6 +27,8 @@ type Config struct {
 	ResolveDNS            bool
 	RefreshInterval       time.Duration
 	RefreshTimeout        time.Duration
+	MaxFallbackAge        time.Duration
+	ScoringPolicy         *ScoringPolicy
 	Store                 Store
 	BridgeProofSecret     string
 	BillingReadDB         *sql.DB
@@ -42,14 +44,18 @@ type Service struct {
 	store Store
 	now   func() time.Time
 
-	mu                 sync.RWMutex
-	cached             *LeaderboardPayload
-	cachedAt           time.Time
-	weights            []RoutingWeightEntry
-	lastGoodFirstset   *CatalogSnapshot
-	lastGoodDirectory  *DirectorySnapshot
-	lastGoodFlopMesh   *FlopMeshMinersSnapshot
-	lastGoodNetworkMap *FlopMeshNetworkMap
+	mu                   sync.RWMutex
+	cached               *LeaderboardPayload
+	cachedAt             time.Time
+	weights              []RoutingWeightEntry
+	lastGoodFirstset     *CatalogSnapshot
+	lastGoodFirstsetAt   time.Time
+	lastGoodDirectory    *DirectorySnapshot
+	lastGoodDirectoryAt  time.Time
+	lastGoodFlopMesh     *FlopMeshMinersSnapshot
+	lastGoodFlopMeshAt   time.Time
+	lastGoodNetworkMap   *FlopMeshNetworkMap
+	lastGoodNetworkMapAt time.Time
 }
 
 // NewService constructs a FLOP Pioneer leaderboard and claim service.
@@ -77,6 +83,13 @@ func NewService(cfg Config) *Service {
 	}
 	if cfg.RefreshTimeout <= 0 {
 		cfg.RefreshTimeout = defaultRefreshTimeout
+	}
+	if cfg.MaxFallbackAge <= 0 {
+		cfg.MaxFallbackAge = DefaultMaxFallbackAge
+	}
+	if cfg.ScoringPolicy == nil {
+		p := DefaultScoringPolicy()
+		cfg.ScoringPolicy = &p
 	}
 	if cfg.Store == nil {
 		cfg.Store = NewMemoryStore()
@@ -113,13 +126,18 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
-func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[string]MinerEnrichment, SybilExclusionSet, []SourceCoverage, error) {
+func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSnapshot, map[string]MinerEnrichment, SybilExclusionSet, []SourceCoverage, error) {
 	s.mu.RLock()
-	prevFS := s.lastGoodFirstset
-	prevDir := s.lastGoodDirectory
-	prevMesh := s.lastGoodFlopMesh
-	prevNet := s.lastGoodNetworkMap
+	prevFS, prevFSAt := s.lastGoodFirstset, s.lastGoodFirstsetAt
+	prevDir, prevDirAt := s.lastGoodDirectory, s.lastGoodDirectoryAt
+	prevMesh, prevMeshAt := s.lastGoodFlopMesh, s.lastGoodFlopMeshAt
+	prevNet, prevNetAt := s.lastGoodNetworkMap, s.lastGoodNetworkMapAt
 	s.mu.RUnlock()
+
+	maxAge := s.cfg.MaxFallbackAge
+	fallbackValid := func(ts time.Time) bool {
+		return !ts.IsZero() && now.Sub(ts) <= maxAge
+	}
 
 	var (
 		wg       sync.WaitGroup
@@ -131,6 +149,7 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 		fsCov, dirCov, meshCov, netCov SourceCoverage
 		fsErr, dirErr, meshErr, netErr error
 		configuredCount, failedCount   int
+		netMapConfigured               bool
 	)
 
 	if url := strings.TrimSpace(s.cfg.CatalogURL); url != "" {
@@ -143,10 +162,14 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 				fsErr = err
 				fsCov = SourceCoverage{Name: "firstset", OK: false, Error: sanitizeSourceErr(err)}
 				if prevFS != nil {
-					fsSnap = prevFS
-					fsCov.Fallback = true
-					fsCov.Count = len(prevFS.Miners)
-					fsCov.UpdatedAt = prevFS.GeneratedAt
+					if fallbackValid(prevFSAt) {
+						fsSnap = prevFS
+						fsCov.Fallback = true
+						fsCov.Count = len(prevFS.Miners)
+						fsCov.UpdatedAt = prevFS.GeneratedAt
+					} else {
+						fsCov.Error = "fallback_expired"
+					}
 				}
 				return
 			}
@@ -166,10 +189,14 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 				dirErr = err
 				dirCov = SourceCoverage{Name: "directory", OK: false, Error: sanitizeSourceErr(err)}
 				if prevDir != nil {
-					dirSnap = prevDir
-					dirCov.Fallback = true
-					dirCov.Count = len(prevDir.Miners)
-					dirCov.UpdatedAt = prevDir.UpdatedAt
+					if fallbackValid(prevDirAt) {
+						dirSnap = prevDir
+						dirCov.Fallback = true
+						dirCov.Count = len(prevDir.Miners)
+						dirCov.UpdatedAt = prevDir.UpdatedAt
+					} else {
+						dirCov.Error = "fallback_expired"
+					}
 				}
 				return
 			}
@@ -189,10 +216,14 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 				meshErr = err
 				meshCov = SourceCoverage{Name: "flopmesh_miners", OK: false, Error: sanitizeSourceErr(err)}
 				if prevMesh != nil {
-					meshSnap = prevMesh
-					meshCov.Fallback = true
-					meshCov.Count = len(prevMesh.Data)
-					meshCov.UpdatedAt = prevMesh.UpdatedAt
+					if fallbackValid(prevMeshAt) {
+						meshSnap = prevMesh
+						meshCov.Fallback = true
+						meshCov.Count = len(prevMesh.Data)
+						meshCov.UpdatedAt = prevMesh.UpdatedAt
+					} else {
+						meshCov.Error = "fallback_expired"
+					}
 				}
 				return
 			}
@@ -204,6 +235,7 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 
 	if url := strings.TrimSpace(s.cfg.FlopMeshNetworkMapURL); url != "" {
 		configuredCount++
+		netMapConfigured = true
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -212,10 +244,14 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 				netErr = err
 				netCov = SourceCoverage{Name: "flopmesh_network_map", OK: false, Error: sanitizeSourceErr(err)}
 				if prevNet != nil {
-					netSnap = prevNet
-					netCov.Fallback = true
-					netCov.Count = len(prevNet.ExcludedSybilOperators)
-					netCov.UpdatedAt = prevNet.UpdatedAt
+					if fallbackValid(prevNetAt) {
+						netSnap = prevNet
+						netCov.Fallback = true
+						netCov.Count = len(prevNet.ExcludedSybilOperators)
+						netCov.UpdatedAt = prevNet.UpdatedAt
+					} else {
+						netCov.Error = "fallback_expired"
+					}
 				}
 				return
 			}
@@ -256,15 +292,19 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 	s.mu.Lock()
 	if fsErr == nil && fsSnap != nil {
 		s.lastGoodFirstset = fsSnap
+		s.lastGoodFirstsetAt = now
 	}
 	if dirErr == nil && dirSnap != nil {
 		s.lastGoodDirectory = dirSnap
+		s.lastGoodDirectoryAt = now
 	}
 	if meshErr == nil && meshSnap != nil {
 		s.lastGoodFlopMesh = meshSnap
+		s.lastGoodFlopMeshAt = now
 	}
 	if netErr == nil && netSnap != nil {
 		s.lastGoodNetworkMap = netSnap
+		s.lastGoodNetworkMapAt = now
 	}
 	s.mu.Unlock()
 
@@ -282,6 +322,12 @@ func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[str
 				s.cfg.OnWarning("flop source fetch failed: "+pair.name, pair.err)
 			}
 		}
+	}
+
+	// Fail closed if the Sybil/network-map source is configured and neither a fresh
+	// fetch nor a non-expired fallback snapshot is available.
+	if netMapConfigured && netSnap == nil {
+		return CatalogSnapshot{}, nil, SybilExclusionSet{}, sources, fmt.Errorf("sybil network-map source unavailable with no valid fallback; refusing to award points")
 	}
 
 	merged, enrichment := MergeCatalogSources(fsSnap, dirSnap, meshSnap)
@@ -317,12 +363,12 @@ func (s *Service) Refresh(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, s.cfg.RefreshTimeout)
 	defer cancel()
 
-	snap, enrichment, sybil, sources, err := s.fetchAllSources(ctx)
+	now := s.now().UTC()
+	snap, enrichment, sybil, sources, err := s.fetchAllSources(ctx, now)
 	if err != nil {
 		return err
 	}
 
-	now := s.now().UTC()
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
@@ -349,7 +395,7 @@ func (s *Service) Refresh(parent context.Context) error {
 		if hDays := historyDays[m.PubkeyHex]; hDays > 0 && m.Raw.Reliability != nil {
 			trailingAvg = float64(m.Raw.Reliability.Settled) / float64(hDays)
 		}
-		g := EvaluateHardGates(m, dSnap, trailingAvg)
+		g := EvaluateHardGatesWithPolicy(m, dSnap, trailingAvg, *s.cfg.ScoringPolicy)
 		gates[m.PubkeyHex] = g
 
 		canaryStatus := "unknown"
@@ -394,7 +440,7 @@ func (s *Service) Refresh(parent context.Context) error {
 		curDaily.PubkeyHex = m.PubkeyHex
 		curDaily.EpochDay = epochDay
 		curDaily.PollCount++
-		if g.Ready24h >= minReady24h {
+		if g.Ready24h >= s.cfg.ScoringPolicy.MinReady24h {
 			curDaily.ReadyPollCount++
 		}
 		if canaryPassed {
@@ -422,6 +468,10 @@ func (s *Service) Refresh(parent context.Context) error {
 			status = StatusClaimed
 		}
 		idempKey := fmt.Sprintf("passive:%s:%s", epochDayStr, m.PubkeyHex)
+		policyVer := DefaultPolicyVersion
+		if s.cfg.ScoringPolicy != nil && s.cfg.ScoringPolicy.Version != "" {
+			policyVer = s.cfg.ScoringPolicy.Version
+		}
 		newLedger = append(newLedger, LedgerEntry{
 			PubkeyHex:      m.PubkeyHex,
 			EpochDay:       epochDay,
@@ -430,7 +480,7 @@ func (s *Service) Refresh(parent context.Context) error {
 			IdempotencyKey: idempKey,
 			SourceRef:      "snapshot:" + epochDayStr,
 			Status:         status,
-			PolicyVersion:  DefaultPolicyVersion,
+			PolicyVersion:  policyVer,
 		})
 		totals.PassiveByPubkey[m.PubkeyHex] += award
 		if totals.DailyByPubkey[m.PubkeyHex] == nil {

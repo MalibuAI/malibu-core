@@ -74,11 +74,16 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 			return out
 		}
 	}
+	scoringPolicy := flop.DefaultScoringPolicy()
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("MALIBU_FLOP_SCORING_MODE")), "strict") {
+		scoringPolicy = flop.StrictScoringPolicy()
+	}
 	svc := flop.NewService(flop.Config{
 		CatalogURL:            catalogURL,
 		DirectoryURL:          directoryURL,
 		FlopMeshMinersURL:     meshMinersURL,
 		FlopMeshNetworkMapURL: meshNetworkMapURL,
+		ScoringPolicy:         &scoringPolicy,
 		ResolveDNS:            true,
 		Store:                 store,
 		BridgeProofSecret:     bridgeProofSecret,

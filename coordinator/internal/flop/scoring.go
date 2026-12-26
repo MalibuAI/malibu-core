@@ -71,8 +71,14 @@ func hasValidHTTPSEndpoint(endpoints []SnapshotEndpoint) bool {
 }
 
 // EvaluateHardGates enforces all anti-fraud, zero-slash, anti-wash, and Sybil hard gates
-// with congestion-resilient multipliers for offers/minEscrow and external source defaults.
+// using the default congestion-resilient ScoringPolicy.
 func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingDailySettledAvg float64) GateResult {
+	return EvaluateHardGatesWithPolicy(m, dailySnap, trailingDailySettledAvg, DefaultScoringPolicy())
+}
+
+// EvaluateHardGatesWithPolicy enforces anti-fraud, zero-slash, anti-wash, and Sybil hard
+// gates parameterized by policy so congestion-resilient floors remain reversible to strict mode.
+func EvaluateHardGatesWithPolicy(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingDailySettledAvg float64, policy ScoringPolicy) GateResult {
 	res := GateResult{
 		WashStatus: WashClean,
 	}
@@ -97,8 +103,21 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 		res.Reasons = append(res.Reasons, "ephemeral_tunnel_rejected")
 	}
 
-	// External-only path: FLOPMesh / community directory miners without Firstset telemetry.
+	// External-only path: restrict strictly to FLOPMesh miners carrying a signed_offer
+	// proof, ready=true, cap_gflops>=25000, valid HTTPS endpoint, and non-Sybil status.
+	// Directory-only miners (unauthenticated community JSON) are never scored here.
 	if !m.HasFirstset && (m.FromFlopMesh || m.FromDirectory) {
+		if !policy.AllowExternalSigned {
+			res.Reasons = append(res.Reasons, "missing_firstset_telemetry")
+			return res
+		}
+		if !m.FromFlopMesh {
+			res.Reasons = append(res.Reasons, "directory_only_unverified")
+			return res
+		}
+		if !m.ExternalSignedOffer {
+			res.Reasons = append(res.Reasons, "missing_signed_offer")
+		}
 		if !hasValidHTTPSEndpoint(raw.Endpoints) {
 			res.Reasons = append(res.Reasons, "invalid_https_endpoint")
 		}
@@ -115,7 +134,11 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 		}
 		if raw.MinEscrow != "" {
 			if escrowFLOP, err := ParseMinEscrowFLOP(raw.MinEscrow); err != nil || escrowFLOP > maxMinEscrowFLOP {
-				res.CongestionPenalized = true
+				if policy.CongestionPenalize {
+					res.CongestionPenalized = true
+				} else {
+					res.Reasons = append(res.Reasons, "min_escrow_exceeds_25_flop")
+				}
 			}
 		}
 		res.Ready24h = neutralExternalTelemetry
@@ -143,11 +166,20 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 	}
 	// Under 100x chain fee congestion, missing offers and elevated minEscrow apply a
 	// 0.75x scoring multiplier instead of hard-rejecting otherwise healthy miners.
+	// In strict mode they remain hard rejects.
 	if raw.EffectiveOffers() < 1 {
-		res.CongestionPenalized = true
+		if policy.CongestionPenalize {
+			res.CongestionPenalized = true
+		} else {
+			res.Reasons = append(res.Reasons, "no_offers")
+		}
 	}
 	if escrowFLOP, err := ParseMinEscrowFLOP(raw.MinEscrow); err != nil || escrowFLOP > maxMinEscrowFLOP {
-		res.CongestionPenalized = true
+		if policy.CongestionPenalize {
+			res.CongestionPenalized = true
+		} else {
+			res.Reasons = append(res.Reasons, "min_escrow_exceeds_25_flop")
+		}
 	}
 
 	res.StakeFLOP = raw.EffectiveStakeFLOP()
@@ -161,7 +193,7 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 	}
 	res.CapGflopsPerS = capGflops
 
-	if raw.Uptime == nil || raw.Uptime.Ready24h < minReady24h || raw.Uptime.Live7d < minLive7d {
+	if raw.Uptime == nil || raw.Uptime.Ready24h < policy.MinReady24h || raw.Uptime.Live7d < policy.MinLive7d {
 		res.Reasons = append(res.Reasons, "uptime_gate_failed")
 	}
 	if raw.Uptime != nil {
@@ -180,15 +212,15 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 		if rel.Slashes > 0 || rel.EffectiveDisputes() > 0 || rel.EffectiveFraud() > 0 || rel.Degraded > 0 || rel.Voided > 0 {
 			res.Reasons = append(res.Reasons, "penalty_or_fraud_nonzero")
 		}
-		if rel.Settled < minSettledCount {
-			res.Reasons = append(res.Reasons, "settled_below_1")
+		if rel.Settled < policy.MinSettledCount {
+			res.Reasons = append(res.Reasons, "settled_below_min")
 		}
 		attempts := rel.Settled + rel.Timeouts + rel.ForceOpenExpired + rel.OfferOpenFailed
 		if attempts > 0 {
 			res.SettleRate = float64(rel.Settled) / float64(attempts)
 		}
-		if res.SettleRate < minSettleRate {
-			res.Reasons = append(res.Reasons, "settle_rate_below_0.15")
+		if res.SettleRate < policy.MinSettleRate {
+			res.Reasons = append(res.Reasons, "settle_rate_below_min")
 		}
 		if rel.ChannelsOpened > 0 {
 			if float64(rel.ForceOpenExpired)/float64(rel.ChannelsOpened) >= maxForceOpenExpireRate {

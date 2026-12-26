@@ -250,3 +250,52 @@ func TestListRecentPaymentEvents(t *testing.T) {
 		   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = i.charge_id)
 		 ORDER BY i.created_at_utc ASC, i.stripe_invoice_id ASC LIMIT ?`, planArgs, "SCAN i", "SCAN r")
 }
+
+func TestListRecentPaymentEventsSameSecondBurst(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	base := now.Add(-10 * time.Minute).Truncate(time.Second)
+
+	// Insert 250 prepaid rows inside the same 500ms burst window to prove
+	// pagination never stalls past sqlLimit (200 at limit=100).
+	for i := 0; i < 250; i++ {
+		ts := base.Add(time.Duration(i*2) * time.Millisecond).Format(time.RFC3339Nano)
+		nonce := "tx:0xburst" + string(rune('a'+(i%26))) + time.Duration(i).String()
+		if _, err := s.db.ExecContext(ctx, `
+			INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+			VALUES ('0xburst', ?, 'acct_burst', '0xpayto', 1000000, 1, 9999999999, 'credited', ?, ?, ?, ?)`,
+			nonce, nonce, ts, ts, ts); err != nil {
+			t.Fatalf("insert burst %d: %v", i, err)
+		}
+	}
+
+	seen := map[string]bool{}
+	var cur PaymentEventCursor
+	pages := 0
+	for {
+		pages++
+		if pages > 10 {
+			t.Fatalf("pagination did not terminate after %d pages (got %d unique)", pages, len(seen))
+		}
+		chunk, err := s.ListRecentPaymentEvents(ctx, 60*time.Minute, 100, cur, now)
+		ok(t, err)
+		if len(chunk) == 0 {
+			break
+		}
+		for _, ev := range chunk {
+			if seen[ev.EventID] {
+				t.Fatalf("duplicate event across pages: %s", ev.EventID)
+			}
+			seen[ev.EventID] = true
+		}
+		if len(chunk) < 100 {
+			break
+		}
+		last := chunk[len(chunk)-1]
+		tsParsed, err := time.Parse(time.RFC3339Nano, last.OccurredAtUTC)
+		ok(t, err)
+		cur = PaymentEventCursor{AfterTS: tsParsed, AfterEventID: last.EventID}
+	}
+	if len(seen) != 250 {
+		t.Fatalf("got %d unique burst events across %d pages, want 250", len(seen), pages)
+	}
+}

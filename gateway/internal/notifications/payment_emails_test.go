@@ -318,6 +318,27 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrProviderStop to release claim, got rows=%v", stopStore.rows)
 	}
 
+	// ErrTransientSend releases claim without aborting pass, and retry succeeds.
+	transStore := &memPaymentEmailStore{rows: map[string]string{}}
+	transSender := &paymentRecordingSender{err: ErrTransientSend}
+	transRunner, _ := NewPaymentEmailRunner(cfg, transStore, transSender,
+		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
+		func(context.Context, string) (PaymentRecipient, error) {
+			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+		},
+		nil,
+	)
+	transRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	transRes1, err := transRunner.RunOnce(context.Background())
+	if err != nil || transRes1.Failed != 1 || len(transStore.rows) != 0 {
+		t.Fatalf("transient fail should release claim and continue: res=%+v rows=%v err=%v", transRes1, transStore.rows, err)
+	}
+	transSender.err = nil
+	transRes2, err := transRunner.RunOnce(context.Background())
+	if err != nil || transRes2.Sent != 1 {
+		t.Fatalf("retry after transient fail should send: res=%+v err=%v", transRes2, err)
+	}
+
 	// Pagination drains past 100 events without starvation.
 	var allEvents []PaymentEvent
 	for i := 0; i < 105; i++ {

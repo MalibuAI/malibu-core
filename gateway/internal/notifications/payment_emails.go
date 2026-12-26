@@ -325,6 +325,12 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 						r.releaseClaim(ctx, ev.EventID, template)
 						return err
 					}
+					if errors.Is(err, ErrTransientSend) {
+						// Retryable network/429/5xx failure: release so the next poll retries
+						// with the same deterministic Resend Idempotency-Key.
+						r.releaseClaim(ctx, ev.EventID, template)
+						return nil
+					}
 					r.finish(ctx, ev.EventID, template, storage.EmailStatusFailed, "")
 					return nil
 				}

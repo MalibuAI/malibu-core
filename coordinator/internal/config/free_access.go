@@ -238,8 +238,8 @@ func validateFreeAccessModelID(field, raw string, requireSuffix, requireNonEmpty
 			return fmt.Errorf("%s must be a lowercase public model id; invalid character %q", field, ch)
 		}
 	}
-	if requireSuffix && !strings.HasSuffix(model, "-free") {
-		return fmt.Errorf("%s must end in -free", field)
+	if requireSuffix && (!strings.HasSuffix(model, "-free") || strings.TrimSuffix(model, "-free") == "") {
+		return fmt.Errorf("%s must end in -free with a non-empty base name", field)
 	}
 	return nil
 }
@@ -310,6 +310,9 @@ func (c Config) validateFreeAccess() error {
 					if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '/') {
 						return fmt.Errorf("%s.paid_model must be a lowercase public model id; invalid character %q", field, ch)
 					}
+				}
+				if strings.HasPrefix(normalizeFreeAccessModelID(paid), "pool/") {
+					return fmt.Errorf("%s.paid_model must not use pool/ namespace", field)
 				}
 				if strings.HasSuffix(normalizeFreeAccessModelID(paid), "-free") {
 					return fmt.Errorf("%s.paid_model must not end in -free", field)

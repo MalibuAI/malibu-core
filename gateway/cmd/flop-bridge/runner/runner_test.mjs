@@ -478,7 +478,7 @@ test("bounded runtime aborts zero-turn refund wait immediately for miner failove
   const t0 = Date.now();
   let capturedErr;
   try {
-    await bounded.runtime.info(channelId, {});
+    await bounded.runtime.info(channelId, {}, new Uint8Array(32).fill(0x42));
     await bounded.runtime.open(channelId, {});
   } catch (openErr) {
     try {
@@ -958,6 +958,24 @@ test("bounded runtime forwards x-flop-session-key across info, transport, open, 
     },
   );
   await assert.rejects(() => boundedMockInfo.runtime.info(channelId, key, expectedRouteKey), TypeError);
+  await assert.rejects(() => boundedMockInfo.runtime.info(channelId, key, undefined), TypeError);
+
+  // Non-deps mode fails closed if cc.sessionRouteKey is missing from the SDK.
+  const boundedNoHelper = await createBoundedDirectRuntime(
+    {
+      api: { genesisHash: { toU8a: () => new Uint8Array(32) } },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 5_000_000_000_000_000_000n,
+    },
+    { computeChannel: {}, chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await assert.rejects(
+    () => boundedNoHelper.runtime.info(channelId, key, enclaveKey),
+    /sessionRouteKey is required/,
+  );
 });
 
 test("bounded runtime unwraps utility.forceBatch, batch, and batchAll in close()", async () => {
@@ -1417,9 +1435,14 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
   );
   await failingMult.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
-  assert.deepEqual(failingMult.captured[0].opts, { tip: 0n, era: 32, blockHash: "0xfinhash", nonce: 7 });
+  assert.deepEqual(failingMult.captured[0].opts, {
+    tip: 70_000_000_000_000_000n,
+    era: 32,
+    blockHash: "0xfinhash",
+    nonce: 7,
+  });
 
-  // Preflight RPC failure does not abort recovery submission; caller options pass through.
+  // Preflight RPC failure on recovery falls back to floor tip with caller options.
   const failingRpc = makeApi({ multiplier: 0n, finalized: 100n, best: 105n, refTime: 0n });
   failingRpc.api.rpc.chain.getFinalizedHead = async () => {
     throw new Error("rpc disconnected");
@@ -1436,7 +1459,7 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
   );
   await failingRpc.api.tx.computeChannel.finalize("x").signAndSend({ address: "5Addr" }, { signer: "ext" });
-  assert.deepEqual(failingRpc.captured[0].opts, { signer: "ext" });
+  assert.deepEqual(failingRpc.captured[0].opts, { tip: 70_000_000_000_000_000n, signer: "ext" });
 
   // Preflight RPC failure on an open extrinsic fails closed instead of sending immortal/untipped.
   await assert.rejects(

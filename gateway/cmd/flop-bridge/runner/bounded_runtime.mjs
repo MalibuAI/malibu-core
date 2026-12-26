@@ -131,9 +131,9 @@ function wrapComputeChannelTx(api, signer) {
                   needTip && api?.query?.transactionPayment?.nextFeeMultiplier
                     ? Promise.resolve(api.query.transactionPayment.nextFeeMultiplier()).catch((err) => {
                         process.stderr?.write?.(
-                          `flop-bridge: nextFeeMultiplier read failed on ${method}, using 0 tip: ${err?.message || err}\n`,
+                          `flop-bridge: nextFeeMultiplier read failed on ${method}, falling back to floor tip: ${err?.message || err}\n`,
                         );
-                        return 0n;
+                        return undefined;
                       })
                     : Promise.resolve(0n),
                 ]);
@@ -152,27 +152,31 @@ function wrapComputeChannelTx(api, signer) {
                     typeof nextIndex?.toNumber === "function" ? nextIndex.toNumber() : Number(nextIndex);
                 }
                 if (needTip) {
-                  let multiplierRaw = 0n;
-                  try {
-                    multiplierRaw = BigInt(rawMultiplier?.toString?.() ?? rawMultiplier ?? "0");
-                  } catch {
-                    multiplierRaw = 0n;
-                  }
-
                   let tip = 0n;
-                  if (multiplierRaw >= TEN_X_FEE_MULTIPLIER) {
-                    if (typeof tx.paymentInfo === "function") {
-                      try {
-                        const info = await tx.paymentInfo(signerAddr);
-                        tip = computePriorityTipWei(extractRefTime(info), multiplierRaw);
-                      } catch (err) {
-                        tip = TIP_FLOOR_WEI;
-                        process.stderr?.write?.(
-                          `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
-                        );
+                  if (rawMultiplier === undefined) {
+                    tip = TIP_FLOOR_WEI;
+                  } else {
+                    let multiplierRaw = 0n;
+                    try {
+                      multiplierRaw = BigInt(rawMultiplier?.toString?.() ?? rawMultiplier ?? "0");
+                    } catch {
+                      multiplierRaw = 0n;
+                    }
+
+                    if (multiplierRaw >= TEN_X_FEE_MULTIPLIER) {
+                      if (typeof tx.paymentInfo === "function") {
+                        try {
+                          const info = await tx.paymentInfo(signerAddr);
+                          tip = computePriorityTipWei(extractRefTime(info), multiplierRaw);
+                        } catch (err) {
+                          tip = TIP_FLOOR_WEI;
+                          process.stderr?.write?.(
+                            `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
+                          );
+                        }
+                      } else {
+                        tip = computePriorityTipWei(0n, multiplierRaw);
                       }
-                    } else {
-                      tip = computePriorityTipWei(0n, multiplierRaw);
                     }
                   }
                   defaults.tip = tip;
@@ -182,10 +186,13 @@ function wrapComputeChannelTx(api, signer) {
                   // Fail closed on opens so we never submit an immortal/untipped open extrinsic.
                   throw err;
                 }
+                if (needTip) {
+                  defaults.tip = TIP_FLOOR_WEI;
+                }
                 // Time-critical recovery calls (expireForceOpen/timeout/forceSettle/finalize)
-                // still proceed with caller options so transient RPC hiccups do not block refunds.
+                // still proceed with floor tip and caller options so transient RPC hiccups do not block refunds.
                 process.stderr?.write?.(
-                  `flop-bridge: tx preflight (era/nonce/tip) failed on recovery ${method}, proceeding with caller options: ${err?.message || err}\n`,
+                  `flop-bridge: tx preflight (era/nonce/tip) failed on recovery ${method}, proceeding with floor tip: ${err?.message || err}\n`,
                 );
               }
             }
@@ -496,9 +503,12 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
     }
     return headers;
   };
-  const deriveRouteKey = (enclaveKey) => {
+  const deriveRouteKey = (enclaveKey, requireSdkHelper) => {
     if (typeof cc?.sessionRouteKey === "function") {
       return cc.sessionRouteKey(enclaveKey);
+    }
+    if (requireSdkHelper) {
+      throw new Error("@flop-labs/sdk computeChannel.sessionRouteKey is required");
     }
     if (!(enclaveKey instanceof Uint8Array) || enclaveKey.length !== 32) {
       throw new TypeError("the miner session key (enclaveKey) must be a 32-byte Uint8Array");
@@ -775,19 +785,12 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
     async info(id, key, enclaveKey) {
       state.sessionPhase = true;
       const channelKey = formatHashValue(id);
-      if (deps.info) {
-        if (enclaveKey !== undefined) {
-          routeHeadersByChannel.set(channelKey, {
-            "x-flop-session-key": deriveRouteKey(enclaveKey),
-          });
-        } else {
-          routeHeadersByChannel.delete(channelKey);
-        }
-        return deps.info(id, key, enclaveKey);
-      }
-      const routeKey = deriveRouteKey(enclaveKey);
+      const routeKey = deriveRouteKey(enclaveKey, !deps.info);
       const routeHeaders = { "x-flop-session-key": routeKey };
       routeHeadersByChannel.set(channelKey, routeHeaders);
+      if (deps.info) {
+        return deps.info(id, key, enclaveKey);
+      }
       const probe = await fetchImpl(`${endpoint}/session/info`, {
         headers: { "x-flop-session-key": routeKey },
         redirect: "error",

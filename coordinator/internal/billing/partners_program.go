@@ -216,7 +216,7 @@ func (s *Store) PartnerProgramSummaryFor(ctx context.Context, accountID string, 
 	}
 	months, openCents, pendingCents := stripPartnerMonths(st.Months, "")
 	var clicks int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(clicks), 0) FROM affiliate_click_counts WHERE code = ?`, p.Code).Scan(&clicks); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(clicks), 0) FROM affiliate_click_counts WHERE `+accountClickCodes, p.Code, p.AccountID).Scan(&clicks); err != nil {
 		return PartnerProgramSummary{}, fmt.Errorf("partner: program clicks: %w", err)
 	}
 	payg, err := partnerPAYGSummaryQ(ctx, tx, p.AccountID, selfRef)
@@ -424,8 +424,8 @@ func (s *Store) PartnerProgramTimeseriesFor(ctx context.Context, accountID strin
 	}
 
 	// Clicks (affiliate_click_counts.day is YYYY-MM-DD).
-	cr, err := tx.QueryContext(ctx, `SELECT day, clicks FROM affiliate_click_counts WHERE code = ? AND day >= ? AND day <= ?`,
-		p.Code, startStr, endStr)
+	cr, err := tx.QueryContext(ctx, `SELECT day, clicks FROM affiliate_click_counts WHERE `+accountClickCodes+` AND day >= ?3 AND day <= ?4`,
+		p.Code, p.AccountID, startStr, endStr)
 	if err != nil {
 		return PartnerProgramTimeseries{}, fmt.Errorf("partner: timeseries clicks: %w", err)
 	}

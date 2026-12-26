@@ -400,6 +400,7 @@
         "billing.sqlite:promo_credit_holds",
         "billing.sqlite:promo_credit_charges",
         "billing.sqlite:affiliate_profiles",
+        "billing.sqlite:affiliate_code_aliases",
         "billing.sqlite:account_github_links",
         "billing.sqlite:account_wallet_links",
         "billing.sqlite:affiliate_click_counts",

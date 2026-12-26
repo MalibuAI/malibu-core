@@ -709,3 +709,88 @@ VALUES ('in_aseat', 's1', 'u1', 'cus_u1', ?, 'pi_aseat', ?, ?)`, firstChargeID, 
 		t.Fatalf("unexpected slice 1 month: %+v", st.Months[1])
 	}
 }
+
+// Enrolling a partner replaces its generated code; links and checkouts that
+// carry the old code must keep crediting it.
+func TestPartnerKeepsRetiredGeneratedCode(t *testing.T) {
+	for _, vanity := range []int{0, 1} {
+		s, ctx, now := pSetup(t)
+		const old = "mb00000001"
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc) VALUES ('pa',?,?,'x','x')`, old, vanity); err != nil {
+			t.Fatal(err)
+		}
+		if hit, err := s.RecordAffiliateClick(ctx, old, now); err != nil || !hit {
+			t.Fatal("click before", hit, err)
+		}
+		pCreate(t, s, "botco", "pa", 2000, 365, now)
+		for _, code := range []string{old, "botco"} {
+			if hit, err := s.RecordAffiliateClick(ctx, code, now); err != nil || !hit {
+				t.Fatalf("click %s: %v %v", code, hit, err)
+			}
+		}
+		at := uMn(now, 1)
+		for buyer, code := range map[string]string{"u1": old, "u2": "botco"} {
+			attr, isNew, err := s.AttributeReferral(ctx, buyer, 0, code, at, "link", at)
+			if err != nil || !isNew || attr.ReferrerAccountID != "pa" {
+				t.Fatalf("attribute %s: %+v %v %v", code, attr, isNew, err)
+			}
+		}
+		pSubRef(t, s, "u3", "s3", old, at)
+		uMint(t, s, uInv("i3", "s3", "u3", "p3", at), uMn(now, 2))
+		if r := pRec(t, s, uMn(now, 3)); r.Attributed != 3 || r.Blocked != 0 {
+			t.Fatal(r)
+		}
+		if st := pStmt(t, s, "botco", uMn(now, 4)); len(st.Months) != 1 || st.Months[0].ShareCents != 580 {
+			t.Fatal(st.Months)
+		}
+		sum, err := s.PartnerProgramSummaryFor(ctx, "pa", 60, uMn(now, 4))
+		if err != nil || sum.Funnel.Clicks != 3 {
+			t.Fatal("clicks", sum.Funnel.Clicks, err)
+		}
+		// The partner itself still cannot earn through its old code.
+		if _, _, err := s.AttributeReferral(ctx, "pa", 0, old, at, "link", at); err == nil {
+			t.Fatal("self-referral through the old code")
+		}
+	}
+}
+
+func TestVanityClaimKeepsGeneratedCode(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	cfg := s.AffiliateConfig()
+	cfg.PartnerMinPayingReferrals = -1 // no referral threshold in this test
+	s.SetAffiliateConfig(cfg)
+	const old = "mb00000001"
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc) VALUES ('pa',?,0,'x','x')`, old); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(acct, slug string) error {
+		_, err := s.ClaimVanityCode(ctx, acct, 0, slug, now)
+		return err
+	}
+	owner := func(code string) string {
+		o, err := referralCodeOwnerQ(ctx, s.db, code)
+		ok(t, err)
+		return o
+	}
+	ok(t, claim("pa", "first"))
+	ok(t, claim("pa", "second"))
+	// The generated code is kept; a custom code the account gave up is not.
+	if owner(old) != "pa" || owner("second") != "pa" || owner("first") != "" {
+		t.Fatal(owner(old), owner("second"), owner("first"))
+	}
+	// Nobody else can take the retired code or any code shaped like a generated one.
+	for _, slug := range []string{old, "mbdeadbeef"} {
+		if err := claim("other", slug); !errors.Is(err, ErrAffiliateCodeTaken) {
+			t.Fatalf("claim %s: %v", slug, err)
+		}
+	}
+	// The owner may go back to its own code, and it still counts once.
+	ok(t, claim("pa", old))
+	if _, err := s.RecordAffiliateClick(ctx, old, now); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.GetAffiliateDashboard(ctx, "pa", 0, 10, now)
+	if err != nil || d.Clicks != 1 {
+		t.Fatal(d.Clicks, err)
+	}
+}

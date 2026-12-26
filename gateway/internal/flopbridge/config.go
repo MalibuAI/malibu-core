@@ -153,6 +153,8 @@ type SessionConfig struct {
 }
 
 // PoolConfig configures opt-in persistent LongSession channel reuse via pool_worker.mjs.
+// In production with pool.enabled: true, set journal_dir to a persistent owner-only
+// directory (the default os.TempDir() fallback may be wiped across reboots).
 type PoolConfig struct {
 	Enabled               bool    `yaml:"enabled"`
 	ScriptPath            string  `yaml:"script_path"`
@@ -442,7 +444,7 @@ func (c *Config) ApplyDefaults() {
 		c.Session.Pool.MaxChannelFLOP = math.Max(10.0, c.Session.EscrowFLOP)
 	}
 	if c.Session.Pool.BudgetFLOP == 0 {
-		c.Session.Pool.BudgetFLOP = def.Session.Pool.BudgetFLOP
+		c.Session.Pool.BudgetFLOP = math.Max(def.Session.Pool.BudgetFLOP, c.Session.Pool.MaxChannelFLOP)
 	}
 	if c.Session.Pool.IdleTTLSeconds == 0 {
 		c.Session.Pool.IdleTTLSeconds = def.Session.Pool.IdleTTLSeconds

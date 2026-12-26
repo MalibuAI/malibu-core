@@ -65,7 +65,9 @@ session:
   pool:
     enabled: false
     # script_path: /opt/macprovider/flop-bridge/runner/pool_worker.mjs
-    # journal_dir: /tmp/flop-bridge-journal
+    # Set to a persistent owner-only directory when pool.enabled is true so
+    # FileSpendJournal survives reboots (default temp dir may be cleared on reboot).
+    # journal_dir: /var/lib/macprovider/flop-bridge-journal
     window_seconds: 1800
     min_offer_window_seconds: 600
     max_lock_seconds: 3600

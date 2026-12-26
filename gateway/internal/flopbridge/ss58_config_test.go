@@ -220,6 +220,21 @@ session:
 	if err := poolBad.Validate(); err == nil || !strings.Contains(err.Error(), "min_offer_window_seconds") {
 		t.Fatalf("expected pool min_offer_window_seconds validation error, got %v", err)
 	}
+
+	// BudgetFLOP derives from MaxChannelFLOP when unset even when MaxChannelFLOP > 500.
+	highBudget := cfg
+	highBudget.Session.Pool.Enabled = true
+	highBudget.Session.EscrowFLOP = 600
+	highBudget.Session.MaxEscrowFLOP = 700
+	highBudget.Session.Pool.MaxChannelFLOP = 600
+	highBudget.Session.Pool.BudgetFLOP = 0
+	highBudget.ApplyDefaults()
+	if highBudget.Session.Pool.BudgetFLOP != 600 {
+		t.Fatalf("expected BudgetFLOP derived as 600, got %v", highBudget.Session.Pool.BudgetFLOP)
+	}
+	if err := highBudget.Validate(); err != nil {
+		t.Fatalf("expected derived high BudgetFLOP to validate cleanly, got %v", err)
+	}
 }
 
 func TestWeiDecimalConversionExactness(t *testing.T) {

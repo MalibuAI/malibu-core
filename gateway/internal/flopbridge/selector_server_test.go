@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1603,5 +1604,83 @@ func TestServerPrefersPooledMinerEvictsOnFailureAndExposesHealthz(t *testing.T) 
 
 	if err := srv.Close(context.Background()); err != nil || !pool.closed {
 		t.Fatalf("expected Server.Close to close pool, err=%v closed=%v", err, pool.closed)
+	}
+}
+
+func TestPoolRunnerSyncsActiveOnNonFailoverErrorAndClosesCooperatively(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "cooperative-shutdown.txt")
+	script := filepath.Join(dir, "mock_pool_worker.mjs")
+	src := `import fs from "node:fs";
+import readline from "node:readline";
+const marker = ` + fmt.Sprintf("%q", marker) + `;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.op === "init") {
+    process.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n");
+  } else if (msg.op === "turn") {
+    if (msg.chat?.messages?.[0]?.content === "fail-non-failover") {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: false, code: "fee_too_high", message: "fee spike", failoverMiner: false }) + "\n");
+    } else {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true, reply: "ok", session_turns: 1, pool_active_sessions: 1 }) + "\n");
+    }
+  } else if (msg.op === "shutdown") {
+    setTimeout(() => {
+      fs.writeFileSync(marker, "clean-shutdown");
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true, pool_active_sessions: 0 }) + "\n");
+      process.exit(0);
+    }, 50);
+  }
+});
+rl.on("close", () => {
+  setTimeout(() => {
+    fs.writeFileSync(marker, "clean-eof");
+    process.exit(0);
+  }, 50);
+});
+`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Session.Pool.Enabled = true
+	cfg.Session.Pool.ScriptPath = script
+	cfg.Session.Pool.JournalDir = filepath.Join(dir, "journal")
+	cfg.ApplyDefaults()
+
+	pr, err := NewPoolRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewPoolRunner: %v", err)
+	}
+	cand := Candidate{Miner: "miner-1", Endpoint: "https://miner.example.invalid", Model: "qwen/qwen3-14b", EffectiveEscrowFLOP: 5, MaxTokens: 64}
+	// First turn starts the worker and tracks the active session.
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: cand, Chat: ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "ok"}}}}); err != nil {
+		t.Fatalf("initial RunDirectSession: %v", err)
+	}
+	if pr.ActiveSessions() != 1 {
+		t.Fatalf("expected 1 active session after successful turn, got %d", pr.ActiveSessions())
+	}
+	// Second turn returns a non-failover error; Go active map must clear to stay in sync with pool_worker.mjs.
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: cand, Chat: ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "fail-non-failover"}}}}); err == nil {
+		t.Fatalf("expected error on non-failover turn")
+	}
+	if pr.ActiveSessions() != 0 {
+		t.Fatalf("expected non-failover error to clear stale active entry, got %d", pr.ActiveSessions())
+	}
+
+	// Open another session and ensure Close waits for cooperative shutdown instead of immediate SIGKILL.
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: cand, Chat: ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "ok"}}}}); err != nil {
+		t.Fatalf("second RunDirectSession: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := pr.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || string(got) != "clean-shutdown" {
+		t.Fatalf("expected clean-shutdown marker, got %q err=%v", string(got), err)
 	}
 }

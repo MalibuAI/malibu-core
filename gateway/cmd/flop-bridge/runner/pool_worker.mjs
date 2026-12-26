@@ -177,6 +177,7 @@ export function createPoolWorker(deps = {}) {
   let sdkRef = null;
   let cfg = null;
   let activeTurn = null; // { id, controller }
+  const queuedIds = new Set();
   const canceledIds = new Set();
 
   function activeSessionList() {
@@ -400,6 +401,7 @@ export function createPoolWorker(deps = {}) {
       throw new PoolStopError("unavailable", "pool worker is not initialized", false);
     }
     if (canceledIds.delete(msg.id)) {
+      queuedIds.delete(msg.id);
       throw new PoolStopError("timeout", "turn canceled before execution", true);
     }
 
@@ -422,6 +424,7 @@ export function createPoolWorker(deps = {}) {
       await reapExpired();
       await evictLRUIfFull();
       if (canceledIds.delete(msg.id)) {
+        queuedIds.delete(msg.id);
         throw new PoolStopError("timeout", "turn canceled before opening session", true);
       }
       entry = await openPooledSession(msg);
@@ -432,6 +435,7 @@ export function createPoolWorker(deps = {}) {
     let streamed = "";
     let turnResult;
     const controller = new AbortController();
+    queuedIds.delete(msg.id);
     activeTurn = { id: msg.id, controller };
     entry.signalHolder.current = controller.signal;
     try {
@@ -446,6 +450,8 @@ export function createPoolWorker(deps = {}) {
       throw err;
     } finally {
       entry.signalHolder.current = undefined;
+      queuedIds.delete(msg.id);
+      canceledIds.delete(msg.id);
       if (activeTurn?.id === msg.id) {
         activeTurn = null;
       }
@@ -495,12 +501,25 @@ export function createPoolWorker(deps = {}) {
     return { id: msg.id, ok: true, pool_active_sessions: 0 };
   }
 
+  function markQueued(targetId) {
+    if (targetId !== undefined && targetId !== null) {
+      queuedIds.add(targetId);
+    }
+  }
+
+  function clearQueued(targetId) {
+    if (targetId !== undefined && targetId !== null) {
+      queuedIds.delete(targetId);
+      canceledIds.delete(targetId);
+    }
+  }
+
   function cancelTurn(targetId) {
     if (activeTurn && activeTurn.id === targetId) {
       activeTurn.controller.abort(new Error("turn canceled by caller"));
       return true;
     }
-    if (targetId !== undefined && targetId !== null) {
+    if (targetId !== undefined && targetId !== null && queuedIds.has(targetId)) {
       if (canceledIds.size >= 256) {
         const first = canceledIds.values().next().value;
         canceledIds.delete(first);
@@ -557,6 +576,8 @@ export function createPoolWorker(deps = {}) {
   return {
     handle,
     cancelTurn,
+    markQueued,
+    clearQueued,
     getActiveSessions: () => sessions.size,
   };
 }
@@ -584,13 +605,22 @@ async function main() {
       process.stdout.write(`${JSON.stringify({ id: msg.id, ok: true, canceled })}\n`);
       return;
     }
+    if (msg?.op === "turn" && msg.id !== undefined && msg.id !== null) {
+      worker.markQueued(msg.id);
+    }
     chain = chain.then(async () => {
-      const res = await worker.handle(msg);
-      process.stdout.write(`${JSON.stringify(res)}\n`);
-      if (msg?.op === "shutdown") {
-        shuttingDown = true;
-        rl.close();
-        process.exit(0);
+      try {
+        const res = await worker.handle(msg);
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        if (msg?.op === "shutdown") {
+          shuttingDown = true;
+          rl.close();
+          process.exit(0);
+        }
+      } finally {
+        if (msg?.op === "turn" && msg.id !== undefined && msg.id !== null) {
+          worker.clearQueued(msg.id);
+        }
       }
     });
   };

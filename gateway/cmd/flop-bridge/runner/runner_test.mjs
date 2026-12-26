@@ -1784,12 +1784,16 @@ test("pool_worker reuses sessions, rolls over at maxTurns, evicts idle/LRU/failu
     assert.equal(sawAbort, true);
     assert.equal(cancelledRes.ok, false);
     assert.equal(worker.getActiveSessions(), 0);
-    // Cancel arriving before a queued turn executes prevents opening any channel.
+    // Cancel for an unknown or already-finished turn returns false without polluting canceledIds.
+    assert.equal(worker.cancelTurn(999), false);
+    // Cancel arriving while a turn is queued prevents opening any channel.
+    worker.markQueued(16);
     assert.equal(worker.cancelTurn(16), true);
     const preCancelled = await worker.handle(turnMsg(16, "5M8"));
     assert.equal(preCancelled.ok, false);
     assert.equal(preCancelled.code, "timeout");
     assert.equal(worker.getActiveSessions(), 0);
+    assert.equal(worker.cancelTurn(16), false);
     fakeSdk.computeChannel.LongSession.open = prevOpen;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

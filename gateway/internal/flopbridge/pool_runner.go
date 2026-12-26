@@ -116,15 +116,16 @@ type PoolRunner struct {
 	seq        atomic.Int64
 	nowFunc    func() time.Time
 
-	lifeMu  sync.Mutex
-	initMu  sync.Mutex
-	closed  bool
-	ready   bool
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	gen     uint64
-	stderr  cappedBuffer
-	writeMu sync.Mutex
+	lifeMu   sync.Mutex
+	initMu   sync.Mutex
+	closed   bool
+	ready    bool
+	cmd      *exec.Cmd
+	waitDone chan struct{}
+	stdin    io.WriteCloser
+	gen      uint64
+	stderr   cappedBuffer
+	writeMu  sync.Mutex
 
 	pendMu  sync.Mutex
 	pending map[int64]chan poolReply
@@ -338,11 +339,61 @@ func (p *PoolRunner) readLoop(gen uint64, stdout io.ReadCloser) {
 		loopErr = io.EOF
 	}
 	p.lifeMu.Lock()
+	var (
+		cmd      *exec.Cmd
+		stdin    io.WriteCloser
+		waitDone chan struct{}
+	)
 	if p.gen == gen {
-		p.killWorkerLocked()
+		cmd, stdin, waitDone = p.detachWorkerLocked()
 	}
 	p.lifeMu.Unlock()
+	if cmd != nil {
+		p.stopWorkerGraceful(cmd, stdin, waitDone, defaultWorkerStopGrace)
+	}
 	p.failPending(fmt.Errorf("read pool worker response: %w", loopErr))
+}
+
+const defaultWorkerStopGrace = 5 * time.Second
+
+func (p *PoolRunner) detachWorkerLocked() (*exec.Cmd, io.WriteCloser, chan struct{}) {
+	p.ready = false
+	cmd := p.cmd
+	stdin := p.stdin
+	waitDone := p.waitDone
+	p.cmd = nil
+	p.stdin = nil
+	p.waitDone = nil
+	p.clearActive()
+	return cmd, stdin, waitDone
+}
+
+func (p *PoolRunner) stopWorkerGraceful(cmd *exec.Cmd, stdin io.WriteCloser, waitDone chan struct{}, grace time.Duration) {
+	if stdin != nil {
+		// Closing stdin triggers pool_worker.mjs's EOF handler to cooperatively
+		// close open LongSession channels before exiting.
+		_ = stdin.Close()
+	}
+	if cmd == nil {
+		return
+	}
+	if waitDone != nil && grace > 0 {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-waitDone:
+			return
+		case <-timer.C:
+		}
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if waitDone != nil {
+		<-waitDone
+	} else {
+		_ = cmd.Wait()
+	}
 }
 
 func (p *PoolRunner) ensureWorker(ctx context.Context) error {
@@ -386,9 +437,15 @@ func (p *PoolRunner) ensureWorker(ctx context.Context) error {
 
 	p.gen++
 	gen := p.gen
+	waitDone := make(chan struct{})
 	p.cmd = cmd
 	p.stdin = stdin
+	p.waitDone = waitDone
 	p.clearActive()
+	go func() {
+		_ = cmd.Wait()
+		close(waitDone)
+	}()
 	go p.readLoop(gen, stdout)
 	p.lifeMu.Unlock()
 
@@ -420,18 +477,34 @@ func (p *PoolRunner) ensureWorker(ctx context.Context) error {
 	resp, err := p.exchange(ctx, initReq)
 	if err != nil {
 		p.lifeMu.Lock()
+		var (
+			c  *exec.Cmd
+			in io.WriteCloser
+			wd chan struct{}
+		)
 		if p.gen == gen {
-			p.killWorkerLocked()
+			c, in, wd = p.detachWorkerLocked()
 		}
 		p.lifeMu.Unlock()
+		if c != nil {
+			p.stopWorkerGraceful(c, in, wd, defaultWorkerStopGrace)
+		}
 		return err
 	}
 	if !resp.OK {
 		p.lifeMu.Lock()
+		var (
+			c  *exec.Cmd
+			in io.WriteCloser
+			wd chan struct{}
+		)
 		if p.gen == gen {
-			p.killWorkerLocked()
+			c, in, wd = p.detachWorkerLocked()
 		}
 		p.lifeMu.Unlock()
+		if c != nil {
+			p.stopWorkerGraceful(c, in, wd, defaultWorkerStopGrace)
+		}
 		return mapRunnerError(runnerOutputEnvelope{
 			Code:          resp.Code,
 			Message:       resp.Message,
@@ -503,19 +576,20 @@ func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolW
 }
 
 func (p *PoolRunner) killWorkerLocked() {
-	p.ready = false
-	if p.stdin != nil {
-		_ = p.stdin.Close()
-		p.stdin = nil
+	cmd, stdin, waitDone := p.detachWorkerLocked()
+	if stdin != nil {
+		_ = stdin.Close()
 	}
-	if p.cmd != nil {
-		if p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
+	if cmd != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
 		}
-		_ = p.cmd.Wait()
-		p.cmd = nil
+		if waitDone != nil {
+			<-waitDone
+		} else {
+			_ = cmd.Wait()
+		}
 	}
-	p.clearActive()
 }
 
 // RunDirectSession executes a turn through the persistent LongSession worker,
@@ -583,9 +657,9 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 			ChannelID:            resp.ChannelID,
 			RefundableAfterBlock: resp.RefundableAfterBlock,
 		})
-		if mapped.FailoverMiner {
-			p.deleteActive(key)
-		}
+		// pool_worker.mjs closes the session entry on any turn error, so keep
+		// active strictly in sync regardless of FailoverMiner.
+		p.deleteActive(key)
 		return SessionResult{}, mapped
 	}
 
@@ -659,9 +733,18 @@ func (p *PoolRunner) Close(ctx context.Context) error {
 		ID: p.seq.Add(1),
 		Op: "shutdown",
 	})
+	grace := defaultWorkerStopGrace
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 {
+			grace = rem
+		} else {
+			grace = 0
+		}
+	}
 	p.lifeMu.Lock()
-	p.killWorkerLocked()
+	cmd, stdin, waitDone := p.detachWorkerLocked()
 	p.lifeMu.Unlock()
+	p.stopWorkerGraceful(cmd, stdin, waitDone, grace)
 	return nil
 }
 

@@ -17,7 +17,7 @@ func TestKnownDemandModelIDMatchesCatalogSpellings(t *testing.T) {
 		"Hygaard/Sage-S2.1-Flash-oQ4e-mtp", "hygaard/sage-s2.1-flash-oq4e-mtp", "sage-s2.1-flash-oq4e-mtp",
 		"glm-5.3-flash", "ZAI-ORG/GLM-5.3-Flash", "google/gemma-4-26b-a4b-it", "google-gemma-4-26b-a4b-it",
 		"openai/gpt-6.2-astra", "gpt-6.2-astra", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5",
-		"anthropic/claude-fable-5.2", "google/gemini-4-neon", "gemini-4-neon", "z-ai/glm-5.3", "z-ai/glm-5.4", "z-ai/glm-5.2", "tencent/hy4.1-flash",
+		"anthropic/claude-fable-5.2", "google/gemini-4-hydrogen", "gemini-4-hydrogen", "google/gemini-4-neon", "gemini-4-neon", "z-ai/glm-5.3", "z-ai/glm-5.3-flashx", "glm-5.3-flashx", "z-ai/glm-5.4", "z-ai/glm-5.2", "tencent/hy4.1-flash",
 		"moonshotai/kimi-k3", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214", "deepseek/deepseek-v4-pro-0813",
 		"moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-uncensored-tee", "deepseek-v4.1-flash-1214-uncensored-fast", "deepseek-v4.1-flash-1214-uncensored-tee",
 		"Qwen/Qwen3-8B", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "Qwen/Qwen3-32B-FP8", "qwen3-32b-fp8",

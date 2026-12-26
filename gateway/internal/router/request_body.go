@@ -240,6 +240,28 @@ func writeRequestBodyReadErrorWith(w http.ResponseWriter, writeErr func(http.Res
 	writeErr(w, http.StatusBadRequest, "invalid_request_error", code, fallbackMsg)
 }
 
+// readBoundedBody reads a request body of at most maxBytes. When it returns
+// false it has written the refusal: 413 request_too_large only for a body over
+// maxBytes, 408 request_body_timeout for one that timed out, and 400
+// invalid_request_body for one that was cut short.
+func readBoundedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
+	if r.Body == nil {
+		return nil, true
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+	if err == nil {
+		return raw, true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		drainOversizeRequestBody(w, r.Body, maxBytes+1)
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return nil, false
+	}
+	writeRequestBodyReadError(w, err)
+	return nil, false
+}
+
 func writeAnthropicRequestBodyReadError(w http.ResponseWriter, err error) {
 	if isRequestBodyTimeout(err) {
 		setRequestBodyTimeoutHeaders(w.Header())

@@ -232,10 +232,8 @@ func (s *Server) handlePublicAffiliateClick(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
-	if err != nil {
-		drainIfMaxBytesExceeded(w, r, err, 4<<10+1)
-		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+	raw, ok := readBoundedBody(w, r, 4<<10)
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
@@ -301,10 +299,8 @@ func (s *Server) proxyInternalAccountRoute(w http.ResponseWriter, r *http.Reques
 func (s *Server) proxyInternalAccountRouteWithOpts(w http.ResponseWriter, r *http.Request, accountID, method, upstreamPrefix, route, rawQuery string, maxResultBytes int64, onSuccess func([]byte)) {
 	var body []byte
 	if method == http.MethodPost {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, affiliateProxyMaxBody))
-		if err != nil {
-			drainIfMaxBytesExceeded(w, r, err, affiliateProxyMaxBody+1)
-			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		raw, ok := readBoundedBody(w, r, affiliateProxyMaxBody)
+		if !ok {
 			return
 		}
 		body = raw

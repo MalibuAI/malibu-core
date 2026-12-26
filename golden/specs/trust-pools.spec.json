@@ -1,4 +1,5 @@
 {
+  "request_body_read_error_note": "Request body read errors (SPEC-006 v0.9.201 §17.1): request_body.go readBoundedBody is the one bounded reader of the plans, balance deposit and account, payout, affiliate, creator, promo, stake and FLOP POST routes; it answers 413 only for a body over the limit, 408 request_body_timeout for a timeout and 400 for a cut body, before anything is forwarded or created. creator_proxy.go uses it for creator POST bodies. Modeled transitions unchanged.",
   "id": "trust-pools",
   "name": "Trust Pool Lifecycle & Emergency Root-Compromise Freeze",
   "spec_version": "1.0.5",

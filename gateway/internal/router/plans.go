@@ -85,7 +85,7 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	var body []byte
 	if method == http.MethodPost {
-		raw, ok := readPlansBody(w, r)
+		raw, ok := readBoundedBody(w, r, plansProxyMaxBody)
 		if !ok {
 			return
 		}
@@ -213,18 +213,6 @@ func writeUnlimitedSignInRequired(w http.ResponseWriter) {
 	setNoStoreHeaders(w.Header())
 	writeError(w, http.StatusForbidden, "permission_error", "unlimited_sign_in_required",
 		"Sign in to Malibu Console with GitHub, Google, or a crypto wallet to buy the Unlimited Plan. Keyless and instant-signup keys cannot buy it because a lost key cannot be recovered.")
-}
-
-// readPlansBody reads a plans POST body (at most plansProxyMaxBody) and
-// writes the 413 itself when it returns false.
-func readPlansBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, plansProxyMaxBody))
-	if err != nil {
-		drainIfMaxBytesExceeded(w, r, err, plansProxyMaxBody+1)
-		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
-		return nil, false
-	}
-	return raw, true
 }
 
 func (s *Server) proxyInternalPlansRoute(w http.ResponseWriter, r *http.Request, accountID, method, route string, body []byte, extraHeaders map[string]string, onSuccess func([]byte)) {

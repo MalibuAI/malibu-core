@@ -127,6 +127,9 @@ func (s *Store) ensureAllowanceTables(ctx context.Context) error {
 	if err := s.ensurePlanTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensurePaymentEmailIndexes(ctx); err != nil {
+		return err
+	}
 	return s.ensurePartnerTables(ctx)
 }
 

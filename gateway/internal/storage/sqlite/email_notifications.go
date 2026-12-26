@@ -354,3 +354,109 @@ func (s *Store) QuotaRefillStillEligible(ctx context.Context, accountID string) 
 	}
 	return err == nil, err
 }
+
+// paymentEmailClaimStaleAfter is how long an in-flight 'claimed' row waits
+// before another poll may re-claim it (up to paymentEmailMaxAttempts total).
+const (
+	paymentEmailClaimStaleAfter = 10 * time.Minute
+	paymentEmailMaxAttempts     = 3
+)
+
+// ClaimPaymentEmail takes the per-payment send lock for (eventID, template) by
+// inserting status='claimed' (attempts=1), or atomically re-claiming a stale
+// 'claimed' row older than paymentEmailClaimStaleAfter with empty
+// provider_message_id and attempts < paymentEmailMaxAttempts.
+func (s *Store) ClaimPaymentEmail(ctx context.Context, eventID, template, accountID, dayUTC string, now time.Time) (bool, error) {
+	nowUTC := now.UTC()
+	staleBefore := encodeTime(nowUTC.Add(-paymentEmailClaimStaleAfter))
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO payment_email_log(event_id, template, account_id, day_utc, status, attempts, created_at)
+		VALUES(?, ?, ?, ?, 'claimed', 1, ?)
+		ON CONFLICT(event_id, template) DO UPDATE SET
+			status = 'claimed',
+			attempts = payment_email_log.attempts + 1,
+			created_at = excluded.created_at
+		WHERE payment_email_log.status = 'claimed'
+		  AND payment_email_log.provider_message_id = ''
+		  AND payment_email_log.attempts < ?
+		  AND payment_email_log.created_at <= ?`,
+		eventID, template, accountID, dayUTC, encodeTime(nowUTC), paymentEmailMaxAttempts, staleBefore)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// FinishPaymentEmail records the terminal outcome of a claimed payment email.
+func (s *Store) FinishPaymentEmail(ctx context.Context, eventID, template, status, providerMessageID string, _ time.Time) error {
+	switch status {
+	case storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped:
+	default:
+		return fmt.Errorf("unknown payment email status %q", status)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE payment_email_log SET status = ?, provider_message_id = ?
+		 WHERE event_id = ? AND template = ?`,
+		status, providerMessageID, eventID, template)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
+}
+
+// HasPaymentEmail reports whether a handled, exhausted, or fresh in-flight
+// claim row already exists for (eventID, template) relative to now.
+func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string, now time.Time) (bool, error) {
+	staleBefore := encodeTime(now.UTC().Add(-paymentEmailClaimStaleAfter))
+	var one int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM payment_email_log
+		 WHERE event_id = ? AND template = ?
+		   AND (status IN ('sent', 'failed', 'skipped') OR (status = 'claimed' AND (attempts >= ? OR created_at > ?)))
+		 LIMIT 1`,
+		eventID, template, paymentEmailMaxAttempts, staleBefore).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// ReleasePaymentEmailClaim deletes an un-sent in-flight claim row
+// (status = 'claimed' and empty provider_message_id) so a retryable error can
+// be retried on the next poll. Terminal 'failed', 'sent', and 'skipped' rows
+// are never deleted.
+func (s *Store) ReleasePaymentEmailClaim(ctx context.Context, eventID, template string) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM payment_email_log
+		 WHERE event_id = ? AND template = ?
+		   AND status = 'claimed' AND provider_message_id = ''`,
+		eventID, template)
+	return err
+}
+
+// PaymentEmailCounts returns aggregate payment_email_log row counts grouped by
+// day, template, and status for days on or after fromDayUTC.
+func (s *Store) PaymentEmailCounts(ctx context.Context, fromDayUTC string) ([]storage.EmailNotificationCount, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT day_utc, template, status, COUNT(*) FROM payment_email_log
+		 WHERE day_utc >= ?
+		 GROUP BY day_utc, template, status
+		 ORDER BY day_utc DESC, template, status`, fromDayUTC)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.EmailNotificationCount
+	for rows.Next() {
+		var c storage.EmailNotificationCount
+		if err := rows.Scan(&c.DayUTC, &c.Template, &c.Status, &c.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}

@@ -101,6 +101,8 @@ func (h *PartnersAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		h.list(w, r)
 	case len(parts) == 0 && r.Method == http.MethodPost:
 		h.create(w, r)
+	// "channel" is a reserved GET-only route segment (rejected for new partners in
+	// billing.NormalizePartnerCode); operators must ensure no legacy partner row uses it.
 	case len(parts) == 1 && first == "channel" && r.Method == http.MethodGet:
 		h.channel(w, r)
 	case len(parts) == 1 && first == "channel":

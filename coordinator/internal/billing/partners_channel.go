@@ -129,40 +129,40 @@ type PartnerChannelWholesaleRow struct {
 // PartnerChannelOverview is the strictly read-only operator channel rollup
 // returned by GET /admin/partners/channel.
 type PartnerChannelOverview struct {
-	GeneratedAtUTC                string                       `json:"generated_at_utc"`
-	VerifiedClicks                int64                        `json:"verified_clicks"`
-	AttributedSignups             int                          `json:"attributed_signups"`
-	BlockedSignups                int                          `json:"blocked_signups"`
-	EnrolledPartnersCount         int                          `json:"enrolled_partners_count"`
-	UniquePayingBuyers            int                          `json:"unique_paying_buyers"`
-	CryptoPAYGCredits             int64                        `json:"crypto_payg_credits"`
+	GeneratedAtUTC                  string                       `json:"generated_at_utc"`
+	VerifiedClicks                  int64                        `json:"verified_clicks"`
+	AttributedSignups               int                          `json:"attributed_signups"`
+	BlockedSignups                  int                          `json:"blocked_signups"`
+	EnrolledPartnersCount           int                          `json:"enrolled_partners_count"`
+	UniquePayingBuyers              int                          `json:"unique_paying_buyers"`
+	CryptoPAYGCredits               int64                        `json:"crypto_payg_credits"`
 	StripePAYGGrossCredits          int64                        `json:"stripe_payg_gross_credits"`
 	StripePAYGRefundedCredits       int64                        `json:"stripe_payg_refunded_credits"`
 	StripePAYGRefundDeferredCredits int64                        `json:"stripe_payg_refund_deferred_credits"`
 	StripePAYGDisputedCredits       int64                        `json:"stripe_payg_disputed_credits"`
 	StripePAYGNetCredits            int64                        `json:"stripe_payg_net_credits"`
-	UnlimitedTrialAccounts        int                          `json:"unlimited_trial_accounts"`
-	UnlimitedActivePaidAccounts   int                          `json:"unlimited_active_paid_accounts"`
-	UnlimitedTrialCents           int64                        `json:"unlimited_trial_cents"`
-	UnlimitedSubscriptionCents    int64                        `json:"unlimited_subscription_cents"`
-	RoutedSpendCredits            int64                        `json:"routed_spend_credits"`
-	MediaSpendCredits             int64                        `json:"media_spend_credits"`
-	StandardPAYGCredits           int64                        `json:"standard_payg_credits"`
-	MemberTierCredits             int64                        `json:"member_tier_credits"`
-	LegacyWholesaleCredits        int64                        `json:"legacy_wholesale_credits"`
-	UnlimitedSpendCredits         int64                        `json:"unlimited_spend_credits"`
-	FreeAccessSpendCredits        int64                        `json:"free_access_spend_credits"`
-	EligibleUSDCSpendCredits      int64                        `json:"eligible_usdc_spend_credits"`
-	UnspentDepositCredits         int64                        `json:"unspent_deposit_credits"`
-	PromoGrantedCredits           int64                        `json:"promo_granted_credits"`
-	PromoSpentCredits             int64                        `json:"promo_spent_credits"`
-	PromoBurnCredits              int64                        `json:"promo_burn_credits"`
-	Commissions                   PartnerChannelCommissions    `json:"commissions"`
-	MemberDiscountColumnAvailable bool                         `json:"member_discount_column_available"`
-	AffiliatesTotal               int                          `json:"affiliates_total"`
-	AffiliatesTruncated           bool                         `json:"affiliates_truncated"`
-	Affiliates                    []PartnerChannelAffiliateRow `json:"affiliates"`
-	WholesaleAccounts             []PartnerChannelWholesaleRow `json:"wholesale_accounts"`
+	UnlimitedTrialAccounts          int                          `json:"unlimited_trial_accounts"`
+	UnlimitedActivePaidAccounts     int                          `json:"unlimited_active_paid_accounts"`
+	UnlimitedTrialCents             int64                        `json:"unlimited_trial_cents"`
+	UnlimitedSubscriptionCents      int64                        `json:"unlimited_subscription_cents"`
+	RoutedSpendCredits              int64                        `json:"routed_spend_credits"`
+	MediaSpendCredits               int64                        `json:"media_spend_credits"`
+	StandardPAYGCredits             int64                        `json:"standard_payg_credits"`
+	MemberTierCredits               int64                        `json:"member_tier_credits"`
+	LegacyWholesaleCredits          int64                        `json:"legacy_wholesale_credits"`
+	UnlimitedSpendCredits           int64                        `json:"unlimited_spend_credits"`
+	FreeAccessSpendCredits          int64                        `json:"free_access_spend_credits"`
+	EligibleUSDCSpendCredits        int64                        `json:"eligible_usdc_spend_credits"`
+	UnspentDepositCredits           int64                        `json:"unspent_deposit_credits"`
+	PromoGrantedCredits             int64                        `json:"promo_granted_credits"`
+	PromoSpentCredits               int64                        `json:"promo_spent_credits"`
+	PromoBurnCredits                int64                        `json:"promo_burn_credits"`
+	Commissions                     PartnerChannelCommissions    `json:"commissions"`
+	MemberDiscountColumnAvailable   bool                         `json:"member_discount_column_available"`
+	AffiliatesTotal                 int                          `json:"affiliates_total"`
+	AffiliatesTruncated             bool                         `json:"affiliates_truncated"`
+	Affiliates                      []PartnerChannelAffiliateRow `json:"affiliates"`
+	WholesaleAccounts               []PartnerChannelWholesaleRow `json:"wholesale_accounts"`
 }
 
 func columnExistsQ(ctx context.Context, q allowanceDB, table, column string) (bool, error) {

@@ -4732,6 +4732,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// unlimited-eligible legs and re-acquire global/model slots.
 	if admitResp.UnlimitedApplied {
 		releaseSlot()
+		// When autoCtx != nil, targets is already pinned to a strict /_relay/auto
+		// target verified above (which satisfies unlimitedTargetsFor via isRelayBaseURL).
 		if autoCtx == nil {
 			targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
 		}

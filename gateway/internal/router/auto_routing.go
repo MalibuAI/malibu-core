@@ -3,6 +3,8 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -15,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
 
 const (
@@ -646,6 +649,26 @@ func autoNoRedirect(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+var (
+	autoRoutingClientOnce sync.Once
+	autoRoutingClient     *http.Client
+)
+
+func sharedAutoRoutingHTTPClient() *http.Client {
+	autoRoutingClientOnce.Do(func() {
+		autoRoutingClient = &http.Client{
+			Transport:     outbound.NewTransport(),
+			CheckRedirect: autoNoRedirect,
+		}
+	})
+	return autoRoutingClient
+}
+
+func hashAutoAPIKey(apiKey string) string {
+	sum := sha256.Sum256([]byte(apiKey))
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Server) callRelayAutoResolve(
 	ctx context.Context,
 	origin string,
@@ -668,8 +691,7 @@ func (s *Server) callRelayAutoResolve(
 	if accountRef != "" {
 		req.Header.Set(freeAccessAccountRefHeader, accountRef)
 	}
-	client := &http.Client{Timeout: s.autoRoutingResolveTimeout(), CheckRedirect: autoNoRedirect}
-	resp, err := client.Do(req)
+	resp, err := sharedAutoRoutingHTTPClient().Do(req)
 	if err != nil {
 		return okResp, 0, errEnv, err
 	}
@@ -913,6 +935,7 @@ type autoModelsCacheEntry struct {
 type autoModelsCacheState struct {
 	mu          sync.Mutex
 	origin      string
+	apiKeyHash  string
 	fetching    bool
 	fetchedAt   time.Time
 	nextRetryAt time.Time
@@ -929,8 +952,7 @@ func (s *Server) fetchRelayAutoModels(ctx context.Context, origin, apiKey string
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
-	client := &http.Client{Timeout: autoRoutingModelsFetchTimeout, CheckRedirect: autoNoRedirect}
-	resp, err := client.Do(req)
+	resp, err := sharedAutoRoutingHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -973,43 +995,17 @@ func (s *Server) fetchRelayAutoModels(ctx context.Context, origin, apiKey string
 	return out, nil
 }
 
-func (s *Server) autoRoutingModelEntries(created int64, isDemo bool, seenExactLower map[string]bool) []map[string]any {
-	if isDemo || !s.autoRoutingEnabled() {
-		return nil
-	}
-	origin, apiKey, bindErr := s.autoRoutingRelayBinding()
-	if bindErr != nil {
-		return nil
-	}
-	now := s.now().UTC()
+func (s *Server) refreshAutoModelsCache(origin, apiKey, keyHash string) ([]autoModelsCacheEntry, bool) {
 	cache := &s.autoModelsCache
-	cache.mu.Lock()
-	sameOrigin := cache.origin == origin
-	fresh := sameOrigin && !cache.fetchedAt.IsZero() && now.Sub(cache.fetchedAt) < autoRoutingModelsCacheTTL
-	backingOff := sameOrigin && !cache.nextRetryAt.IsZero() && now.Before(cache.nextRetryAt)
-	if fresh || backingOff || cache.fetching {
-		var snapshot []autoModelsCacheEntry
-		if sameOrigin && !cache.fetchedAt.IsZero() && now.Sub(cache.fetchedAt) < autoRoutingModelsStaleMaxAge {
-			snapshot = append([]autoModelsCacheEntry(nil), cache.entries...)
-		}
-		cache.mu.Unlock()
-		return formatAutoModelEntries(snapshot, created, seenExactLower)
-	}
-	cache.fetching = true
-	var stale []autoModelsCacheEntry
-	if sameOrigin && !cache.fetchedAt.IsZero() && now.Sub(cache.fetchedAt) < autoRoutingModelsStaleMaxAge {
-		stale = append([]autoModelsCacheEntry(nil), cache.entries...)
-	}
-	cache.mu.Unlock()
-
 	var fetchSucceeded bool
 	var fetched []autoModelsCacheEntry
 	defer func() {
 		doneNow := s.now().UTC()
 		cache.mu.Lock()
 		cache.fetching = false
-		if cache.origin != origin {
+		if cache.origin != origin || cache.apiKeyHash != keyHash {
 			cache.origin = origin
+			cache.apiKeyHash = keyHash
 			cache.entries = nil
 			cache.fetchedAt = time.Time{}
 		}
@@ -1022,13 +1018,62 @@ func (s *Server) autoRoutingModelEntries(created int64, isDemo bool, seenExactLo
 		}
 		cache.mu.Unlock()
 	}()
-
 	var fetchErr error
 	fetched, fetchErr = s.fetchRelayAutoModels(context.Background(), origin, apiKey)
 	if fetchErr != nil {
-		return formatAutoModelEntries(stale, created, seenExactLower)
+		return nil, false
 	}
 	fetchSucceeded = true
+	return fetched, true
+}
+
+func (s *Server) autoRoutingModelEntries(created int64, isDemo bool, seenExactLower map[string]bool) []map[string]any {
+	if isDemo || !s.autoRoutingEnabled() {
+		return nil
+	}
+	origin, apiKey, bindErr := s.autoRoutingRelayBinding()
+	if bindErr != nil {
+		return nil
+	}
+	keyHash := hashAutoAPIKey(apiKey)
+	now := s.now().UTC()
+	cache := &s.autoModelsCache
+	cache.mu.Lock()
+	sameBinding := cache.origin == origin && cache.apiKeyHash == keyHash
+	fresh := sameBinding && !cache.fetchedAt.IsZero() && now.Sub(cache.fetchedAt) < autoRoutingModelsCacheTTL
+	backingOff := sameBinding && !cache.nextRetryAt.IsZero() && now.Before(cache.nextRetryAt)
+	hasStale := sameBinding && !cache.fetchedAt.IsZero() && now.Sub(cache.fetchedAt) < autoRoutingModelsStaleMaxAge
+	if fresh || backingOff || cache.fetching {
+		var snapshot []autoModelsCacheEntry
+		if hasStale {
+			snapshot = append([]autoModelsCacheEntry(nil), cache.entries...)
+		}
+		cache.mu.Unlock()
+		return formatAutoModelEntries(snapshot, created, seenExactLower)
+	}
+	cache.fetching = true
+	var stale []autoModelsCacheEntry
+	if hasStale {
+		stale = append([]autoModelsCacheEntry(nil), cache.entries...)
+	}
+	cache.mu.Unlock()
+
+	if hasStale {
+		// Stale-while-revalidate: never block warm /v1/models requests on Relay.
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("auto-routing models refresh panicked", "panic", rec)
+				}
+			}()
+			_, _ = s.refreshAutoModelsCache(origin, apiKey, keyHash)
+		}()
+		return formatAutoModelEntries(stale, created, seenExactLower)
+	}
+	fetched, ok := s.refreshAutoModelsCache(origin, apiKey, keyHash)
+	if !ok {
+		return formatAutoModelEntries(stale, created, seenExactLower)
+	}
 	return formatAutoModelEntries(fetched, created, seenExactLower)
 }
 

@@ -86,12 +86,13 @@ type Selector struct {
 	weightsHTTPClient *http.Client
 	now               func() time.Time
 
-	mu        sync.Mutex
-	badMiners map[[32]byte]badMinerEntry
-	catalog   *cachedCatalog
-	flopMesh  *cachedFlopMesh
-	sybilMap  *cachedSybilMap
-	weights   *cachedRoutingWeights
+	mu           sync.Mutex
+	sybilFetchMu sync.Mutex
+	badMiners    map[[32]byte]badMinerEntry
+	catalog      *cachedCatalog
+	flopMesh     *cachedFlopMesh
+	sybilMap     *cachedSybilMap
+	weights      *cachedRoutingWeights
 }
 
 // NewSelector constructs a miner selector from a validated Config.
@@ -992,6 +993,26 @@ func buildSybilPubkeys(netMap *flopMeshNetworkMap) (map[[32]byte]string, error) 
 	return out, nil
 }
 
+func (s *Selector) cachedSybilLocked(now time.Time, ttl time.Duration) (map[[32]byte]string, bool) {
+	cached := s.sybilMap
+	if cached != nil && ((ttl > 0 && now.Sub(cached.fetchedAt) < ttl) || (!cached.retryAt.IsZero() && now.Before(cached.retryAt))) {
+		if !cached.lastGoodAt.IsZero() && now.Sub(cached.lastGoodAt) <= maxSybilFallbackAge {
+			return cached.pubkeys, true
+		}
+		return nil, true
+	}
+	return nil, false
+}
+
+func (s *Selector) lastGoodSybilFallback(now time.Time) map[[32]byte]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sybilMap != nil && !s.sybilMap.lastGoodAt.IsZero() && now.Sub(s.sybilMap.lastGoodAt) <= maxSybilFallbackAge {
+		return s.sybilMap.pubkeys
+	}
+	return nil
+}
+
 func (s *Selector) getSybilPubkeys(ctx context.Context) map[[32]byte]string {
 	if !s.cfg.FlopMesh.IsEnabled() {
 		return nil
@@ -1001,47 +1022,61 @@ func (s *Selector) getSybilPubkeys(ctx context.Context) map[[32]byte]string {
 		return nil
 	}
 	ttl := time.Duration(s.cfg.FlopMesh.NetworkMapTTLSecs) * time.Second
-	now := s.now()
 
 	s.mu.Lock()
-	cached := s.sybilMap
-	if cached != nil && ((ttl > 0 && now.Sub(cached.fetchedAt) < ttl) || (!cached.retryAt.IsZero() && now.Before(cached.retryAt))) {
-		var out map[[32]byte]string
-		if !cached.lastGoodAt.IsZero() && now.Sub(cached.lastGoodAt) <= maxSybilFallbackAge {
-			out = cached.pubkeys
-		}
+	if out, ok := s.cachedSybilLocked(s.now(), ttl); ok {
 		s.mu.Unlock()
 		return out
 	}
 	s.mu.Unlock()
 
+	// Single-flight refresh: serialize network-map fetches and re-check cache
+	// after acquiring the lock so concurrent callers do not stampede or let a
+	// late failure overwrite a newer snapshot.
+	s.sybilFetchMu.Lock()
+	defer s.sybilFetchMu.Unlock()
+
+	s.mu.Lock()
+	if out, ok := s.cachedSybilLocked(s.now(), ttl); ok {
+		s.mu.Unlock()
+		return out
+	}
+	s.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return s.lastGoodSybilFallback(s.now())
+	}
+
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.FlopMesh.TimeoutSeconds)*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, netMapURL, nil)
 	if err != nil {
-		return s.recordSybilFetchFailure(now)
+		return s.recordSybilFetchFailure(s.now())
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", FlopBridgeUserAgent)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return s.recordSybilFetchFailure(now)
+		if ctx.Err() != nil {
+			return s.lastGoodSybilFallback(s.now())
+		}
+		return s.recordSybilFetchFailure(s.now())
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return s.recordSybilFetchFailure(now)
+		return s.recordSybilFetchFailure(s.now())
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBodyBytes+1))
 	if err != nil || len(body) > maxDiscoveryBodyBytes {
-		return s.recordSybilFetchFailure(now)
+		return s.recordSybilFetchFailure(s.now())
 	}
 	var parsed flopMeshNetworkMap
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return s.recordSybilFetchFailure(now)
+		return s.recordSybilFetchFailure(s.now())
 	}
 	pubkeys, err := buildSybilPubkeys(&parsed)
 	if err != nil {
-		return s.recordSybilFetchFailure(now)
+		return s.recordSybilFetchFailure(s.now())
 	}
 	ts := s.now()
 	s.mu.Lock()

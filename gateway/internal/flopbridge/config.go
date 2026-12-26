@@ -107,7 +107,11 @@ func (c CatalogConfig) MustHaveZeroSlashes() bool {
 }
 
 // FlopMeshConfig configures FLOPMesh live fleet discovery and pubkey-only
-// Sybil/closed-loop exclusion via network-map.
+// Sybil/closed-loop exclusion via network-map. Enabled by default when the
+// flopmesh section is omitted (matching picker and catalog); set enabled: false
+// to opt out. When a custom miners_url is set, network_map_url is not
+// defaulted automatically so custom deployments opt into Sybil fetching
+// explicitly (mirroring catalog.url / catalog.pick_url).
 type FlopMeshConfig struct {
 	Enabled           *bool  `yaml:"enabled"`
 	MinersURL         string `yaml:"miners_url"`

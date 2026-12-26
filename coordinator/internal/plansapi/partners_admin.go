@@ -52,6 +52,13 @@ func NewPartnersAdminHandler(deps PartnersAdminDeps) *PartnersAdminHandler {
 	return &PartnersAdminHandler{deps: deps}
 }
 
+func (h *PartnersAdminHandler) now() time.Time {
+	if h.deps.Now != nil {
+		return h.deps.Now()
+	}
+	return time.Now().UTC()
+}
+
 type partnerCreateRequest struct {
 	Code                string `json:"code"`
 	AccountID           string `json:"account_id"`
@@ -235,7 +242,7 @@ func (h *PartnersAdminHandler) channel(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	overview, err := h.deps.Store.PartnerChannelSummary(r.Context(), merged, h.deps.Now())
+	overview, err := h.deps.Store.PartnerChannelSummary(r.Context(), merged, h.now())
 	if err != nil {
 		if errors.Is(err, billing.ErrPartnerChannelInvalidWholesale) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts configuration or query parameter")
@@ -263,7 +270,7 @@ func (h *PartnersAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 	p, err := h.deps.Store.CreatePartner(r.Context(), billing.Partner{
 		Code: req.Code, AccountID: req.AccountID, UnlimitedShareBps: *req.UnlimitedShareBps,
 		AttributionTermDays: *req.AttributionTermDays, Enabled: enabled, Notes: req.Notes,
-	}, h.deps.Now())
+	}, h.now())
 	if err != nil {
 		h.fail(w, err, "create")
 		return
@@ -279,7 +286,7 @@ func (h *PartnersAdminHandler) update(w http.ResponseWriter, r *http.Request, co
 	}
 	p, err := h.deps.Store.UpdatePartner(r.Context(), code, billing.PartnerUpdate{
 		UnlimitedShareBps: req.UnlimitedShareBps, AttributionTermDays: req.AttributionTermDays, Enabled: req.Enabled, Notes: req.Notes,
-	}, h.deps.Now())
+	}, h.now())
 	if err != nil {
 		h.fail(w, err, "update")
 		return
@@ -289,7 +296,7 @@ func (h *PartnersAdminHandler) update(w http.ResponseWriter, r *http.Request, co
 }
 
 func (h *PartnersAdminHandler) statement(w http.ResponseWriter, r *http.Request, code string) {
-	st, err := h.deps.Store.PartnerStatementFor(r.Context(), code, h.deps.PayableAfterDays, h.deps.Now())
+	st, err := h.deps.Store.PartnerStatementFor(r.Context(), code, h.deps.PayableAfterDays, h.now())
 	if err != nil {
 		h.fail(w, err, "statement")
 		return
@@ -302,7 +309,7 @@ func (h *PartnersAdminHandler) reconcile(w http.ResponseWriter, r *http.Request,
 		h.fail(w, err, "reconcile")
 		return
 	}
-	res, err := h.deps.Store.ReconcilePartnerAttributions(r.Context(), h.deps.Now())
+	res, err := h.deps.Store.ReconcilePartnerAttributions(r.Context(), h.now())
 	if err != nil {
 		h.fail(w, err, "reconcile")
 		return
@@ -315,7 +322,7 @@ func (h *PartnersAdminHandler) payout(w http.ResponseWriter, r *http.Request, co
 	if !h.decode(w, r, &req) {
 		return
 	}
-	st, err := h.deps.Store.RecordPartnerPayout(r.Context(), code, req.Month, req.AmountCents, req.Reference, h.deps.PayableAfterDays, h.deps.Now())
+	st, err := h.deps.Store.RecordPartnerPayout(r.Context(), code, req.Month, req.AmountCents, req.Reference, h.deps.PayableAfterDays, h.now())
 	if err != nil {
 		h.fail(w, err, "payout")
 		return

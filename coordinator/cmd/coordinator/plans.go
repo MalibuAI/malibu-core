@@ -120,6 +120,7 @@ func mountPartnersAdmin(ctx context.Context, mux *http.ServeMux, cfg *config.Con
 		PayableAfterDays:  cfg.Partners.PayableAfterDaysOrDefault(),
 		WholesaleAccounts: wholesale,
 		Logger:            log,
+		Now:               func() time.Time { return time.Now().UTC() },
 	})
 	mux.Handle(plansapi.AdminPartnersPath, h)
 	mux.Handle(plansapi.AdminPartnersPath+"/", h)

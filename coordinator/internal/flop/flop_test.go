@@ -303,6 +303,15 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 	if err := validateExternalURL("https://127.0.0.1/miners.json"); err == nil {
 		t.Fatal("expected loopback external URL to be rejected")
 	}
+	if err := validateExternalURL("https://10.0.0.1/miners.json"); err == nil {
+		t.Fatal("expected private IP external URL to be rejected")
+	}
+	if err := validateExternalURL("https://100.64.0.1/miners.json"); err == nil {
+		t.Fatal("expected CGNAT IP external URL to be rejected")
+	}
+	if isPublicIP(netip.MustParseAddr("169.254.169.254")) {
+		t.Fatal("expected link-local metadata IP to be rejected by dialer helper")
+	}
 	if err := validateExternalURL("https://flopmesh.com/api/miners"); err != nil {
 		t.Fatalf("expected public https URL to pass validation: %v", err)
 	}
@@ -399,6 +408,7 @@ func TestServiceClaimsOptOutAndHandlers(t *testing.T) {
 		Store:      store,
 		Now:        func() time.Time { return now },
 	})
+	svc.skipURLValidationForTest = true
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("initial Refresh: %v", err)
 	}
@@ -875,10 +885,19 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		Store:                 NewMemoryStore(),
 		Now:                   func() time.Time { return curTime },
 	})
+	coldSvc.skipURLValidationForTest = true
 	if err := coldSvc.Refresh(context.Background()); err == nil {
 		t.Fatal("expected cold-start Refresh to fail closed when network-map is unavailable")
 	}
 	failNetMap = false
+
+	// Reject ok=false or empty network-map payloads.
+	if err := validateNetworkMapPayload(FlopMeshNetworkMap{OK: false}); err == nil {
+		t.Fatal("expected ok=false network-map to be rejected")
+	}
+	if err := validateNetworkMapPayload(FlopMeshNetworkMap{OK: true}); err == nil {
+		t.Fatal("expected empty ok=true network-map to be rejected")
+	}
 
 	svc := NewService(Config{
 		CatalogURL:            srv.URL + "/firstset",
@@ -886,13 +905,39 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 		FlopMeshMinersURL:     srv.URL + "/mesh",
 		FlopMeshNetworkMapURL: srv.URL + "/netmap",
 		MaxFallbackAge:        2 * time.Hour,
+		MaxSybilFallbackAge:   1 * time.Hour,
 		HTTPClient:            srv.Client(),
 		Store:                 NewMemoryStore(),
 		Now:                   func() time.Time { return curTime },
 	})
+	svc.skipURLValidationForTest = true
+
+	// Seed a v1 passive ledger entry for today to prove v2 policy does not double-award same-day points.
+	_, fsPub, _ := testMinerKey(t, "ms-firstset")
+	fsPubHex := ss58.CanonicalPubkeyHex(fsPub)
+	svc.store.(*MemoryStore).AppendLedgerEntryForTest(LedgerEntry{
+		PubkeyHex:      fsPubHex,
+		EpochDay:       time.Date(curTime.Year(), curTime.Month(), curTime.Day(), 0, 0, 0, 0, time.UTC),
+		Track:          TrackPassivePioneer,
+		PointsMicro:    2 * PointsMicroPerPoint,
+		IdempotencyKey: "passive:2026-12-26:" + fsPubHex,
+		Status:         StatusUnclaimed,
+		PolicyVersion:  StrictPolicyVersion,
+	})
 
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("multi-source Refresh: %v", err)
+	}
+	if got := svc.store.(*MemoryStore).ledger; len(got) > 0 {
+		var fsCount int
+		for _, e := range got {
+			if e.PubkeyHex == fsPubHex && e.Track == TrackPassivePioneer {
+				fsCount++
+			}
+		}
+		if fsCount != 1 {
+			t.Fatalf("expected existing v1 same-day ledger row not to double-award under v2, got %d entries", fsCount)
+		}
 	}
 	if gotUA != CoordinatorUserAgent {
 		t.Fatalf("User-Agent = %q, want %q", gotUA, CoordinatorUserAgent)
@@ -917,29 +962,49 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	if len(lb.Sources) != 4 {
 		t.Fatalf("Sources len=%d, want 4", len(lb.Sources))
 	}
+	var sawExternalUnverified bool
+	for _, m := range lb.Miners {
+		if m.SS58Address == fmAddr {
+			sawExternalUnverified = m.ExternalUnverified
+		}
+	}
+	if !sawExternalUnverified {
+		t.Fatal("expected FLOPMesh-only miner row to carry external_unverified=true")
+	}
 
-	// Second refresh within MaxFallbackAge with directory returning 502 -> graceful last-good fallback.
+	// Second refresh within MaxFallbackAge (and MaxSybilFallbackAge=1h) with directory returning 502
+	// and network-map returning 503 -> both reuse non-expired fallback snapshots and keep sybAddr excluded.
 	failDir = true
+	failNetMap = true
 	curTime = curTime.Add(30 * time.Minute)
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("fallback Refresh failed: %v", err)
 	}
 	lb2, _ := svc.Snapshot()
-	if lb2.TotalIndexed != 5 {
-		t.Fatalf("expected fallback to keep TotalIndexed=5, got %d", lb2.TotalIndexed)
+	if lb2.TotalIndexed != 5 || lb2.SybilFiltered != 1 {
+		t.Fatalf("expected fallback to keep TotalIndexed=5 SybilFiltered=1, got %d/%d", lb2.TotalIndexed, lb2.SybilFiltered)
 	}
-	var sawDirFallback bool
+	var sawDirFallback, sawNetFallback bool
 	for _, s := range lb2.Sources {
 		if s.Name == "directory" && !s.OK && s.Fallback && s.Count == 2 {
 			sawDirFallback = true
 		}
+		if s.Name == "flopmesh_network_map" && !s.OK && s.Fallback && s.Count == 1 {
+			sawNetFallback = true
+		}
 	}
-	if !sawDirFallback {
-		t.Fatalf("expected directory fallback coverage metadata, got %+v", lb2.Sources)
+	if !sawDirFallback || !sawNetFallback {
+		t.Fatalf("expected directory and network-map fallback coverage metadata, got %+v", lb2.Sources)
 	}
 
-	// Third refresh past MaxFallbackAge drops expired directory fallback and reports fallback_expired.
-	curTime = curTime.Add(3 * time.Hour)
+	// Third refresh past MaxSybilFallbackAge (1h) MUST fail closed while preserving last-good snapshot.
+	curTime = curTime.Add(45 * time.Minute)
+	if err := svc.Refresh(context.Background()); err == nil {
+		t.Fatal("expected Refresh to fail closed once Sybil network-map fallback exceeds MaxSybilFallbackAge")
+	}
+	// Restore network-map; refresh past MaxFallbackAge (2h) drops expired directory fallback and reports fallback_expired.
+	failNetMap = false
+	curTime = curTime.Add(2 * time.Hour)
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("expired fallback Refresh failed: %v", err)
 	}

@@ -45,18 +45,19 @@ type Service struct {
 	store Store
 	now   func() time.Time
 
-	mu                   sync.RWMutex
-	cached               *LeaderboardPayload
-	cachedAt             time.Time
-	weights              []RoutingWeightEntry
-	lastGoodFirstset     *CatalogSnapshot
-	lastGoodFirstsetAt   time.Time
-	lastGoodDirectory    *DirectorySnapshot
-	lastGoodDirectoryAt  time.Time
-	lastGoodFlopMesh     *FlopMeshMinersSnapshot
-	lastGoodFlopMeshAt   time.Time
-	lastGoodNetworkMap   *FlopMeshNetworkMap
-	lastGoodNetworkMapAt time.Time
+	mu                       sync.RWMutex
+	cached                   *LeaderboardPayload
+	cachedAt                 time.Time
+	weights                  []RoutingWeightEntry
+	lastGoodFirstset         *CatalogSnapshot
+	lastGoodFirstsetAt       time.Time
+	lastGoodDirectory        *DirectorySnapshot
+	lastGoodDirectoryAt      time.Time
+	lastGoodFlopMesh         *FlopMeshMinersSnapshot
+	lastGoodFlopMeshAt       time.Time
+	lastGoodNetworkMap       *FlopMeshNetworkMap
+	lastGoodNetworkMapAt     time.Time
+	skipURLValidationForTest bool
 }
 
 // NewService constructs a FLOP Pioneer leaderboard and claim service.
@@ -157,12 +158,15 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		netMapConfigured               bool
 	)
 
+	enforcePublic := !s.skipURLValidationForTest
+
 	if url := strings.TrimSpace(s.cfg.CatalogURL); url != "" {
 		configuredCount++
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, err := FetchSnapshot(ctx, s.cfg.HTTPClient, url)
+			var fetched CatalogSnapshot
+			err := fetchJSON(ctx, s.cfg.HTTPClient, url, &fetched, enforcePublic)
 			if err != nil {
 				fsErr = err
 				fsCov = SourceCoverage{Name: "firstset", OK: false, Error: sanitizeSourceErr(err)}
@@ -189,7 +193,8 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, err := FetchDirectory(ctx, s.cfg.HTTPClient, url)
+			var fetched DirectorySnapshot
+			err := fetchJSON(ctx, s.cfg.HTTPClient, url, &fetched, enforcePublic)
 			if err != nil {
 				dirErr = err
 				dirCov = SourceCoverage{Name: "directory", OK: false, Error: sanitizeSourceErr(err)}
@@ -216,7 +221,8 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, err := FetchFlopMeshMiners(ctx, s.cfg.HTTPClient, url)
+			var fetched FlopMeshMinersSnapshot
+			err := fetchJSON(ctx, s.cfg.HTTPClient, url, &fetched, enforcePublic)
 			if err != nil {
 				meshErr = err
 				meshCov = SourceCoverage{Name: "flopmesh_miners", OK: false, Error: sanitizeSourceErr(err)}
@@ -244,7 +250,11 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, err := FetchFlopMeshNetworkMap(ctx, s.cfg.HTTPClient, url)
+			var fetched FlopMeshNetworkMap
+			err := fetchJSON(ctx, s.cfg.HTTPClient, url, &fetched, enforcePublic)
+			if err == nil {
+				err = validateNetworkMapPayload(fetched)
+			}
 			if err != nil {
 				netErr = err
 				netCov = SourceCoverage{Name: "flopmesh_network_map", OK: false, Error: sanitizeSourceErr(err)}
@@ -355,6 +365,10 @@ func sanitizeSourceErr(err error) string {
 		return "response_too_large"
 	case strings.Contains(msg, "decode JSON"):
 		return "decode_failed"
+	case strings.Contains(msg, "network-map ok=false") || strings.Contains(msg, "network-map empty"):
+		return "invalid_sybil_feed"
+	case strings.Contains(msg, "invalid URL"):
+		return "invalid_url"
 	default:
 		return "fetch_failed"
 	}

@@ -512,10 +512,10 @@ type LeaderboardPayload struct {
 	Race              SprintRace            `json:"race"`
 	Methodology       Methodology           `json:"methodology"`
 	Sources           []SourceCoverage      `json:"sources,omitempty"`
-	TotalIndexed      int                   `json:"total_indexed,omitempty"`
-	SybilFiltered     int                   `json:"sybil_filtered,omitempty"`
-	EligibleCount     int                   `json:"eligible_count,omitempty"`
-	ActiveBridgeCount int                   `json:"active_bridge_count,omitempty"`
+	TotalIndexed      int                   `json:"total_indexed"`
+	SybilFiltered     int                   `json:"sybil_filtered"`
+	EligibleCount     int                   `json:"eligible_count"`
+	ActiveBridgeCount int                   `json:"active_bridge_count"`
 }
 
 // LeaderboardSummary aggregates public FLOP Pioneer campaign metrics.
@@ -526,7 +526,7 @@ type LeaderboardSummary struct {
 	ActiveBridgeMiners int     `json:"active_bridge_miners"`
 	ActiveNativeMiners int     `json:"active_native_miners"`
 	WashExcludedMiners int     `json:"wash_excluded_miners"`
-	SybilExcludedCount int     `json:"sybil_excluded_count,omitempty"`
+	SybilExcludedCount int     `json:"sybil_excluded_count"`
 	OptedOutMiners     int     `json:"opted_out_miners"`
 	TotalPassivePoints float64 `json:"total_passive_points"`
 	TotalActivePoints  float64 `json:"total_active_points"`
@@ -536,37 +536,38 @@ type LeaderboardSummary struct {
 
 // LeaderboardMiner is a single miner row on the public FLOP Pioneer leaderboard.
 type LeaderboardMiner struct {
-	Rank             int     `json:"rank"`
-	SS58Address      string  `json:"ss58_address"`
-	SS58Short        string  `json:"ss58_short"`
-	Handle           string  `json:"handle"`
-	DisplayHandle    string  `json:"display_handle"`
-	XHandle          string  `json:"x_handle"`
-	ClaimStatus      string  `json:"claim_status"`
-	Model            string  `json:"model"`
-	CapGflopsPerSec  float64 `json:"cap_gflops_per_sec"`
-	Ready24h         float64 `json:"ready_24h"`
-	Live7d           float64 `json:"live_7d"`
-	SettleRate       float64 `json:"settle_rate,omitempty"`
-	SettledCount     int64   `json:"settled_count"`
-	TotalStakeFLOP   float64 `json:"total_stake_flop"`
-	PassivePoints    float64 `json:"passive_points"`
-	ActivePoints     float64 `json:"active_points"`
-	TotalPoints      float64 `json:"total_points"`
-	PassiveMicro     int64   `json:"passive_points_micro"`
-	ActiveMicro      int64   `json:"active_points_micro"`
-	TotalMicro       int64   `json:"total_points_micro"`
-	ActiveTier       string  `json:"active_tier"`
-	ActiveMultiplier int     `json:"active_multiplier"`
-	RankDelta24h     int     `json:"rank_delta_24h"`
-	WashStatus       string  `json:"wash_status"`
-	BehindCDN        bool    `json:"behind_cdn"`
-	ClusterSize      int     `json:"cluster_size"`
-	LatencyMs        float64 `json:"latency_ms,omitempty"`
-	SettledGN        float64 `json:"settled_gn,omitempty"`
-	EstimatedVRAMGB  int     `json:"estimated_vram_gb,omitempty"`
-	EstimatedTokS    float64 `json:"estimated_tok_s,omitempty"`
-	SpeedEstimated   bool    `json:"speed_estimated,omitempty"`
+	Rank               int     `json:"rank"`
+	SS58Address        string  `json:"ss58_address"`
+	SS58Short          string  `json:"ss58_short"`
+	Handle             string  `json:"handle"`
+	DisplayHandle      string  `json:"display_handle"`
+	XHandle            string  `json:"x_handle"`
+	ClaimStatus        string  `json:"claim_status"`
+	Model              string  `json:"model"`
+	CapGflopsPerSec    float64 `json:"cap_gflops_per_sec"`
+	Ready24h           float64 `json:"ready_24h"`
+	Live7d             float64 `json:"live_7d"`
+	SettleRate         float64 `json:"settle_rate,omitempty"`
+	SettledCount       int64   `json:"settled_count"`
+	TotalStakeFLOP     float64 `json:"total_stake_flop"`
+	PassivePoints      float64 `json:"passive_points"`
+	ActivePoints       float64 `json:"active_points"`
+	TotalPoints        float64 `json:"total_points"`
+	PassiveMicro       int64   `json:"passive_points_micro"`
+	ActiveMicro        int64   `json:"active_points_micro"`
+	TotalMicro         int64   `json:"total_points_micro"`
+	ActiveTier         string  `json:"active_tier"`
+	ActiveMultiplier   int     `json:"active_multiplier"`
+	RankDelta24h       int     `json:"rank_delta_24h"`
+	WashStatus         string  `json:"wash_status"`
+	BehindCDN          bool    `json:"behind_cdn"`
+	ClusterSize        int     `json:"cluster_size"`
+	LatencyMs          float64 `json:"latency_ms,omitempty"`
+	SettledGN          float64 `json:"settled_gn,omitempty"`
+	EstimatedVRAMGB    int     `json:"estimated_vram_gb,omitempty"`
+	EstimatedTokS      float64 `json:"estimated_tok_s,omitempty"`
+	SpeedEstimated     bool    `json:"speed_estimated,omitempty"`
+	ExternalUnverified bool    `json:"external_unverified,omitempty"`
 }
 
 // LeaderboardHighlights exposes Top-3 featured cohorts.

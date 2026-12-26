@@ -114,10 +114,61 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 	return out
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isPublicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip.Is4() && cgnatPrefix.Contains(ip) {
+		return false
+	}
+	return true
+}
+
+func publicOnlyDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address: %w", err)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !isPublicIP(ip) {
+				return nil, errors.New("non-public IP blocked")
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("resolve host failed: %w", err)
+		}
+		var allowed []netip.Addr
+		for _, ip := range ips {
+			if isPublicIP(ip) {
+				allowed = append(allowed, ip.Unmap())
+			}
+		}
+		if len(allowed) == 0 {
+			return nil, errors.New("host resolved only to non-public IPs")
+		}
+		var lastErr error
+		for _, ip := range allowed {
+			conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			lastErr = dErr
+		}
+		return nil, lastErr
+	}
+}
+
 var defaultCatalogHTTPClient = &http.Client{
 	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext:     publicOnlyDialContext(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}),
 	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 {
@@ -146,8 +197,7 @@ func validateExternalURL(raw string) error {
 		return errors.New("loopback host blocked")
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if !isPublicIP(ip) {
 			return errors.New("non-public IP blocked")
 		}
 	}
@@ -160,7 +210,7 @@ func FetchSnapshot(ctx context.Context, client *http.Client, catalogURL string) 
 		catalogURL = DefaultCatalogURL
 	}
 	var snap CatalogSnapshot
-	if err := fetchJSON(ctx, client, catalogURL, &snap); err != nil {
+	if err := fetchJSON(ctx, client, catalogURL, &snap, true); err != nil {
 		return CatalogSnapshot{}, fmt.Errorf("catalog snapshot: %w", err)
 	}
 	return snap, nil
@@ -169,7 +219,7 @@ func FetchSnapshot(ctx context.Context, client *http.Client, catalogURL string) 
 // FetchDirectory fetches and decodes the community FLOP testnet miners directory.
 func FetchDirectory(ctx context.Context, client *http.Client, dirURL string) (DirectorySnapshot, error) {
 	var snap DirectorySnapshot
-	if err := fetchJSON(ctx, client, dirURL, &snap); err != nil {
+	if err := fetchJSON(ctx, client, dirURL, &snap, true); err != nil {
 		return DirectorySnapshot{}, fmt.Errorf("community directory: %w", err)
 	}
 	return snap, nil
@@ -178,7 +228,7 @@ func FetchDirectory(ctx context.Context, client *http.Client, dirURL string) (Di
 // FetchFlopMeshMiners fetches and decodes the FLOPMesh live fleet feed.
 func FetchFlopMeshMiners(ctx context.Context, client *http.Client, meshURL string) (FlopMeshMinersSnapshot, error) {
 	var snap FlopMeshMinersSnapshot
-	if err := fetchJSON(ctx, client, meshURL, &snap); err != nil {
+	if err := fetchJSON(ctx, client, meshURL, &snap, true); err != nil {
 		return FlopMeshMinersSnapshot{}, fmt.Errorf("flopmesh miners: %w", err)
 	}
 	return snap, nil
@@ -187,17 +237,32 @@ func FetchFlopMeshMiners(ctx context.Context, client *http.Client, meshURL strin
 // FetchFlopMeshNetworkMap fetches and decodes the FLOPMesh network-map / Sybil feed.
 func FetchFlopMeshNetworkMap(ctx context.Context, client *http.Client, netMapURL string) (FlopMeshNetworkMap, error) {
 	var snap FlopMeshNetworkMap
-	if err := fetchJSON(ctx, client, netMapURL, &snap); err != nil {
+	if err := fetchJSON(ctx, client, netMapURL, &snap, true); err != nil {
+		return FlopMeshNetworkMap{}, fmt.Errorf("flopmesh network-map: %w", err)
+	}
+	if err := validateNetworkMapPayload(snap); err != nil {
 		return FlopMeshNetworkMap{}, fmt.Errorf("flopmesh network-map: %w", err)
 	}
 	return snap, nil
 }
 
-func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst any) error {
-	if client == nil {
+func validateNetworkMapPayload(snap FlopMeshNetworkMap) error {
+	if !snap.OK {
+		return errors.New("network-map ok=false")
+	}
+	if len(snap.ExcludedSybilOperators) == 0 && len(snap.ClosedLoopClusters) == 0 && len(snap.Operators) == 0 {
+		return errors.New("network-map empty payload")
+	}
+	return nil
+}
+
+func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst any, enforcePublicURL bool) error {
+	if enforcePublicURL {
 		if err := validateExternalURL(targetURL); err != nil {
 			return fmt.Errorf("invalid URL: %w", err)
 		}
+	}
+	if client == nil {
 		client = defaultCatalogHTTPClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)

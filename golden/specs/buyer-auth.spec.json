@@ -1,4 +1,5 @@
 {
+  "auto_routing_note": "Layer 2 auto-routing CORS headers: cors.go exposes X-Malibu-Auto-Reason and X-Malibu-Auto-Model in Access-Control-Expose-Headers; authentication, OAuth, handoff, and API-key lifecycle transitions are unchanged.",
   "id": "buyer-auth",
   "name": "Buyer Signup, Handoff, and API Key Lifecycle",
   "spec_version": "1.1.45",

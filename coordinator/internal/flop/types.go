@@ -195,6 +195,7 @@ type ScoringPolicy struct {
 	MinLive7d           float64
 	MinSettledCount     int64
 	MinSettleRate       float64
+	MinCalibrationJobs  int
 	CongestionPenalize  bool // true: no_offers/minEscrow>25 apply 0.75x multiplier; false: hard reject
 	AllowExternalSigned bool // true: accept FLOPMesh miners with signed_offer, ready, cap>=25k, valid HTTPS
 }
@@ -207,6 +208,7 @@ func DefaultScoringPolicy() ScoringPolicy {
 		MinLive7d:           defaultMinLive7d,
 		MinSettledCount:     defaultMinSettledCount,
 		MinSettleRate:       defaultMinSettleRate,
+		MinCalibrationJobs:  0,
 		CongestionPenalize:  true,
 		AllowExternalSigned: true,
 	}
@@ -220,6 +222,7 @@ func StrictScoringPolicy() ScoringPolicy {
 		MinLive7d:           0.70,
 		MinSettledCount:     10,
 		MinSettleRate:       0.55,
+		MinCalibrationJobs:  minCalibrationJobs,
 		CongestionPenalize:  false,
 		AllowExternalSigned: false,
 	}

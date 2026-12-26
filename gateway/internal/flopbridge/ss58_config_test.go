@@ -178,6 +178,36 @@ session:
 	if _, err := LoadConfig(badPath); err == nil || !strings.Contains(err.Error(), "unknown_field") {
 		t.Fatalf("expected unknown field error, got %v", err)
 	}
+
+	// Verify FLOPMesh defaults when omitted (backwards compatibility).
+	if !cfg.FlopMesh.IsEnabled() || cfg.FlopMesh.MinersURL != DefaultFlopMeshMinersURL || cfg.FlopMesh.NetworkMapURL != DefaultFlopMeshNetworkMapURL {
+		t.Fatalf("unexpected default FlopMesh config: %+v", cfg.FlopMesh)
+	}
+
+	// Explicit empty network_map_url disables Sybil fetch without ApplyDefaults restoring it.
+	noNetMapPath := filepath.Join(dir, "no-netmap.yaml")
+	if err := os.WriteFile(noNetMapPath, []byte(cfgYAML+"\nflopmesh:\n  network_map_url: \"\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	noNetMapCfg, err := LoadConfig(noNetMapPath)
+	if err != nil {
+		t.Fatalf("LoadConfig no-netmap failed: %v", err)
+	}
+	if noNetMapCfg.FlopMesh.NetworkMapURL != "" {
+		t.Fatalf("expected empty FlopMesh.NetworkMapURL on explicit opt-out, got %q", noNetMapCfg.FlopMesh.NetworkMapURL)
+	}
+
+	// Invalid flopmesh URLs fail validation.
+	badMesh := cfg
+	badMesh.FlopMesh.MinersURL = "http://flopmesh.example.invalid/api/miners"
+	if err := badMesh.Validate(); err == nil || !strings.Contains(err.Error(), "flopmesh.miners_url") {
+		t.Fatalf("expected flopmesh.miners_url validation error, got %v", err)
+	}
+	badNetMap := cfg
+	badNetMap.FlopMesh.NetworkMapURL = "http://127.0.0.1/api/network-map"
+	if err := badNetMap.Validate(); err == nil || !strings.Contains(err.Error(), "flopmesh.network_map_url") {
+		t.Fatalf("expected flopmesh.network_map_url validation error, got %v", err)
+	}
 }
 
 func TestWeiDecimalConversionExactness(t *testing.T) {

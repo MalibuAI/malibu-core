@@ -192,11 +192,12 @@ var defaultCatalogHTTPClient = &http.Client{
 }
 
 // hardenedClientCopy clones a caller-supplied HTTP client without mutating it,
-// ensuring redirect validation and (for nil/*http.Transport) proxy-free public-only
-// dialing are always enforced when enforcePublicURL is true.
-func hardenedClientCopy(client *http.Client) *http.Client {
+// ensuring redirect validation and proxy-free public-only dialing are always
+// enforced when enforcePublicURL is true. Non-*http.Transport RoundTrippers are
+// rejected because their dial path cannot be hardened.
+func hardenedClientCopy(client *http.Client) (*http.Client, error) {
 	if client == nil {
-		return defaultCatalogHTTPClient
+		return defaultCatalogHTTPClient, nil
 	}
 	cp := *client
 	cp.CheckRedirect = publicCheckRedirect(client.CheckRedirect)
@@ -215,8 +216,10 @@ func hardenedClientCopy(client *http.Client) *http.Client {
 			trCopy.TLSClientConfig = tlsCfg
 		}
 		cp.Transport = trCopy
+	default:
+		return nil, errors.New("unsupported custom RoundTripper for public fetch")
 	}
-	return &cp
+	return &cp, nil
 }
 
 func validateExternalURL(raw string) error {
@@ -301,7 +304,11 @@ func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst a
 		if err := validateExternalURL(targetURL); err != nil {
 			return fmt.Errorf("invalid URL: %w", err)
 		}
-		client = hardenedClientCopy(client)
+		var err error
+		client, err = hardenedClientCopy(client)
+		if err != nil {
+			return fmt.Errorf("invalid HTTP client: %w", err)
+		}
 	} else if client == nil {
 		client = defaultCatalogHTTPClient
 	}

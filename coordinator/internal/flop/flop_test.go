@@ -112,6 +112,12 @@ func (r staticResolver) LookupNetIP(_ context.Context, _ string, host string) ([
 	return r[host], nil
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestEmbeddedIPAndClustering(t *testing.T) {
 	if ip, ok := ExtractEmbeddedIP("node-198-51-100-7.sslip.io"); !ok || ip.String() != "198.51.100.7" {
 		t.Fatalf("sslip.io dashed got (%v, %v)", ip, ok)
@@ -317,15 +323,22 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 	if err := validateExternalURL("https://flopmesh.com/api/miners"); err != nil {
 		t.Fatalf("expected public https URL to pass validation: %v", err)
 	}
-	// Verify hardenedClientCopy blocks redirects to private IPs even for custom HTTP clients.
+	// Verify hardenedClientCopy blocks redirects to private IPs even for custom HTTP clients,
+	// and rejects arbitrary RoundTrippers whose dial path cannot be hardened.
 	customClient := &http.Client{Transport: &http.Transport{}}
-	hardened := hardenedClientCopy(customClient)
+	hardened, err := hardenedClientCopy(customClient)
+	if err != nil {
+		t.Fatalf("hardenedClientCopy(*http.Transport) unexpected err: %v", err)
+	}
 	if customClient.CheckRedirect != nil {
 		t.Fatal("hardenedClientCopy must not mutate caller client")
 	}
 	badRedirReq, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/secret", nil)
 	if err := hardened.CheckRedirect(badRedirReq, []*http.Request{badRedirReq}); err == nil {
 		t.Fatal("expected hardened custom client to block redirect to loopback")
+	}
+	if _, err := hardenedClientCopy(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, nil })}); err == nil {
+		t.Fatal("expected hardenedClientCopy to reject arbitrary custom RoundTripper")
 	}
 	extUnsigned := extOK
 	extUnsigned.ExternalSignedOffer = false

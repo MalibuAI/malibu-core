@@ -133,7 +133,9 @@ with zero DB reads (`SPEC-017 §11b`), exposing `summary` (including
 with `external_unverified: true` on FLOPMesh-only zero-passive rows), Top-3
 `highlights`, 7-day `race`, `methodology`, optional `sources[]`, and explicit
 coverage counts (`total_indexed`, `sybil_filtered`, `eligible_count`,
-`active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. The unified
+`active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. Note that
+`eligible_count` reflects all eligible miners before row truncation and may
+exceed `len(miners)` when more than `2500` eligible miners exist. The unified
 `GET /v1/stats/genesis-leaderboard` endpoint caps combined rows at
 `UnifiedLeaderboardLimit = 2500`. `GET /internal/flop/routing-weights` MUST be bearer-protected by
 `GatewayInternalBearerMatches` and assign `2.0` weight to claimed clean

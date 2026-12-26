@@ -179,9 +179,12 @@ session:
 		t.Fatalf("expected unknown field error, got %v", err)
 	}
 
-	// Verify FLOPMesh defaults when omitted (backwards compatibility).
+	// Verify FLOPMesh defaults and PoolConfig defaults when omitted (backwards compatibility).
 	if !cfg.FlopMesh.IsEnabled() || cfg.FlopMesh.MinersURL != DefaultFlopMeshMinersURL || cfg.FlopMesh.NetworkMapURL != DefaultFlopMeshNetworkMapURL {
 		t.Fatalf("unexpected default FlopMesh config: %+v", cfg.FlopMesh)
+	}
+	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.WindowSeconds != 1800 {
+		t.Fatalf("unexpected default PoolConfig: %+v", cfg.Session.Pool)
 	}
 
 	// Explicit empty network_map_url disables Sybil fetch without ApplyDefaults restoring it.
@@ -207,6 +210,15 @@ session:
 	badNetMap.FlopMesh.NetworkMapURL = "http://127.0.0.1/api/network-map"
 	if err := badNetMap.Validate(); err == nil || !strings.Contains(err.Error(), "flopmesh.network_map_url") {
 		t.Fatalf("expected flopmesh.network_map_url validation error, got %v", err)
+	}
+
+	// PoolConfig validation when enabled.
+	poolBad := cfg
+	poolBad.Session.Pool.Enabled = true
+	poolBad.Session.TimeoutSeconds = 600
+	poolBad.Session.Pool.MinOfferWindowSeconds = 600
+	if err := poolBad.Validate(); err == nil || !strings.Contains(err.Error(), "min_offer_window_seconds") {
+		t.Fatalf("expected pool min_offer_window_seconds validation error, got %v", err)
 	}
 }
 

@@ -1454,3 +1454,154 @@ func TestSelectorFlopMeshSybilFilterAndFallbackExpiry(t *testing.T) {
 		t.Fatalf("expected cold-start fail-open (4 miners), got %d", len(coldCands))
 	}
 }
+
+type fakePoolRunner struct {
+	mu      sync.Mutex
+	pooled  map[string]Candidate
+	evicted []string
+	closed  bool
+	handler func(ctx context.Context, req SessionRequest) (SessionResult, error)
+}
+
+func (f *fakePoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (SessionResult, error) {
+	return f.handler(ctx, req)
+}
+
+func (f *fakePoolRunner) LookupPooled(model string) (Candidate, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.pooled[strings.ToLower(model)]
+	return c, ok
+}
+
+func (f *fakePoolRunner) Evict(_ context.Context, model, miner string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.pooled, strings.ToLower(model))
+	f.evicted = append(f.evicted, miner)
+	return nil
+}
+
+func (f *fakePoolRunner) ActiveSessions() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.pooled)
+}
+
+func (f *fakePoolRunner) Close(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func TestServerPrefersPooledMinerEvictsOnFailureAndExposesHealthz(t *testing.T) {
+	pooledAddr, pooledPub := syntheticSS58(t, 42, 171)
+	freshAddr, freshPub := syntheticSS58(t, 42, 172)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.Enabled = boolPtr(false)
+	cfg.StaticMiners = []StaticMinerConfig{{Miner: freshAddr, Endpoint: offerSrv.URL, Models: []string{"qwen/qwen3-14b"}}}
+	cfg.Session.Pool.Enabled = true
+	cfg.ApplyDefaults()
+
+	pool := &fakePoolRunner{
+		pooled: map[string]Candidate{
+			"qwen/qwen3-14b": {
+				Miner:               pooledAddr,
+				Pubkey:              pooledPub,
+				Endpoint:            offerSrv.URL,
+				Model:               "qwen/qwen3-14b",
+				EffectiveEscrowFLOP: 5.0,
+				MaxTokens:           1024,
+				Source:              "pool",
+			},
+		},
+	}
+	var failPooled atomic.Bool
+	pool.handler = func(_ context.Context, req SessionRequest) (SessionResult, error) {
+		if req.Candidate.Pubkey == pooledPub && failPooled.Load() {
+			return SessionResult{}, &SessionError{Code: "turn_failed", Message: "boom", HTTPStatus: http.StatusBadGateway, FailoverMiner: true}
+		}
+		return SessionResult{Reply: "from:" + req.Candidate.Miner, PromptTokens: 5, CompletionTokens: 3}, nil
+	}
+
+	srv, err := NewServer(cfg, pool, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// /healthz exposes pool_enabled and pool_active_sessions.
+	hRec := httptest.NewRecorder()
+	srv.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var hz map[string]any
+	_ = json.Unmarshal(hRec.Body.Bytes(), &hz)
+	if hz["pool_enabled"] != true || hz["pool_active_sessions"] != float64(1) {
+		t.Fatalf("unexpected /healthz pool status: %+v", hz)
+	}
+
+	doChat := func() string {
+		body := `{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("chat status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	// First turn reuses pooled miner directly.
+	if got := doChat(); !strings.Contains(got, "from:"+pooledAddr) {
+		t.Fatalf("expected pooled miner response, got %s", got)
+	}
+
+	// Pooled miner failure evicts, marks bad, and fails over to freshAddr.
+	failPooled.Store(true)
+	if got := doChat(); !strings.Contains(got, "from:"+freshAddr) {
+		t.Fatalf("expected failover to %s, got %s", freshAddr, got)
+	}
+	if len(pool.evicted) != 1 || pool.evicted[0] != pooledAddr {
+		t.Fatalf("expected %s evicted, got %+v", pooledAddr, pool.evicted)
+	}
+	if !srv.selector.isBad(pooledPub) || srv.selector.isBad(freshPub) {
+		t.Fatalf("expected only pooledPub marked bad")
+	}
+
+	// Non-failover buyer-side error (fee_too_high) must NOT evict or mark bad a healthy pooled session.
+	pool.mu.Lock()
+	pool.pooled["qwen/qwen3-14b"] = Candidate{
+		Miner: freshAddr, Pubkey: freshPub, Endpoint: offerSrv.URL, Model: "qwen/qwen3-14b", EffectiveEscrowFLOP: 5.0, MaxTokens: 1024, Source: "pool",
+	}
+	pool.handler = func(_ context.Context, _ SessionRequest) (SessionResult, error) {
+		return SessionResult{}, &SessionError{Code: "fee_too_high", Message: "fee spike", HTTPStatus: http.StatusServiceUnavailable, FailoverMiner: false}
+	}
+	pool.mu.Unlock()
+	feeReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`))
+	feeReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	feeRec := httptest.NewRecorder()
+	srv.ServeHTTP(feeRec, feeReq)
+	if feeRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on fee_too_high, got %d", feeRec.Code)
+	}
+	if len(pool.evicted) != 1 {
+		t.Fatalf("non-failover error must not evict healthy pooled session, evicted=%+v", pool.evicted)
+	}
+	if srv.selector.isBad(freshPub) {
+		t.Fatalf("non-failover error must not mark healthy pooled miner bad")
+	}
+
+	if err := srv.Close(context.Background()); err != nil || !pool.closed {
+		t.Fatalf("expected Server.Close to close pool, err=%v closed=%v", err, pool.closed)
+	}
+}

@@ -15,7 +15,7 @@ wallet:
 
 picker:
   enabled: true
-  url: https://flop.tensormesh.app/api/pick
+  url: https://flop.tensornet.app/api/pick
   timeout_s: 8
 
 catalog:
@@ -62,6 +62,18 @@ session:
   bad_miner_ttl_s: 3600
   max_attempts: 2
   max_queue_depth: 8
+  pool:
+    enabled: false
+    # script_path: /opt/macprovider/flop-bridge/runner/pool_worker.mjs
+    # journal_dir: /tmp/flop-bridge-journal
+    window_seconds: 1800
+    min_offer_window_seconds: 600
+    max_lock_seconds: 3600
+    max_channel_flop: 10.0
+    budget_flop: 500.0
+    idle_ttl_s: 900
+    max_turns_per_session: 20
+    max_sessions: 3
 
 models:
   - id: Qwen/Qwen3-14B

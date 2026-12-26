@@ -27,6 +27,7 @@ const PRIORITY_TIP_METHODS = [
   "openChannel",
   "openChannelWithOffer",
   "openChannelWithProfiledOffer",
+  "topUpEscrow",
   "expireForceOpen",
   "timeout",
   "forceSettle",
@@ -37,7 +38,9 @@ const OPEN_PRIORITY_METHODS = new Set([
   "openChannel",
   "openChannelWithOffer",
   "openChannelWithProfiledOffer",
+  "topUpEscrow",
 ]);
+const LOCAL_DELEGATE_ERA_PERIOD = 32n;
 const TEN_X_FEE_MULTIPLIER = 10_000_000_000_000_000_000n; // 10 * 1e18 FixedU128
 const TIP_BUFFER_WEI = 15_000_000_000_000_000n; // 0.015 FLOP
 const TIP_FLOOR_WEI = 70_000_000_000_000_000n; // 0.07 FLOP
@@ -75,12 +78,61 @@ function extractRefTime(paymentInfo) {
   }
 }
 
+function isLocalDelegateEra(era) {
+  if (!era || typeof era !== "object") {
+    return false;
+  }
+  try {
+    if (era.isMortalEra) {
+      return BigInt(era.asMortalEra.period.toString()) === LOCAL_DELEGATE_ERA_PERIOD;
+    }
+    if (era.period !== undefined && era.period !== null) {
+      return BigInt(era.period.toString()) === LOCAL_DELEGATE_ERA_PERIOD;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier) {
+  if (rawMultiplier === undefined) {
+    return TIP_FLOOR_WEI;
+  }
+  let multiplierRaw = 0n;
+  try {
+    multiplierRaw = BigInt(rawMultiplier?.toString?.() ?? rawMultiplier ?? "0");
+  } catch {
+    multiplierRaw = 0n;
+  }
+  if (multiplierRaw < TEN_X_FEE_MULTIPLIER) {
+    return 0n;
+  }
+  if (typeof tx.paymentInfo === "function") {
+    try {
+      const info = await tx.paymentInfo(signerAddr);
+      return computePriorityTipWei(extractRefTime(info), multiplierRaw);
+    } catch (err) {
+      process.stderr?.write?.(
+        `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
+      );
+      return TIP_FLOOR_WEI;
+    }
+  }
+  return computePriorityTipWei(0n, multiplierRaw);
+}
+
 /**
- * Wrap api.tx.computeChannel open/recovery extrinsics on our API instance (never
- * mutating node_modules) so signAndSend attaches flop-labs/network#4361 dynamic
- * priority tips when nextFeeMultiplier >= 10x and mortal era anchored at finality.
+ * Wrap api.tx.computeChannel open/top-up/recovery extrinsics on our API instance
+ * (never mutating node_modules) so both signAndSend AND signAsync attach
+ * flop-labs/network#4361 dynamic priority tips when nextFeeMultiplier >= 10x.
+ *
+ * For signAsync (used by FlopChainSubmitter.prepare / prepareMortal), caller
+ * nonce, blockHash, and era are preserved verbatim so tx.hash.toHex() recorded
+ * in FileSpendJournal matches the tipped signed extrinsic. Local delegate mode
+ * (32-block era) is never modified.
  */
-function wrapComputeChannelTx(api, signer) {
+export function wrapComputeChannelTx(api, signer) {
   const pallet = api?.tx?.computeChannel;
   if (!pallet || typeof pallet !== "object" || wrappedApis.has(api)) {
     return;
@@ -153,40 +205,13 @@ function wrapComputeChannelTx(api, signer) {
                     typeof nextIndex?.toNumber === "function" ? nextIndex.toNumber() : Number(nextIndex);
                 }
                 if (needTip) {
-                  let tip = 0n;
-                  if (rawMultiplier === undefined) {
-                    tip = TIP_FLOOR_WEI;
-                  } else {
-                    let multiplierRaw = 0n;
-                    try {
-                      multiplierRaw = BigInt(rawMultiplier?.toString?.() ?? rawMultiplier ?? "0");
-                    } catch {
-                      multiplierRaw = 0n;
-                    }
-
-                    if (multiplierRaw >= TEN_X_FEE_MULTIPLIER) {
-                      if (typeof tx.paymentInfo === "function") {
-                        try {
-                          const info = await tx.paymentInfo(signerAddr);
-                          tip = computePriorityTipWei(extractRefTime(info), multiplierRaw);
-                        } catch (err) {
-                          tip = TIP_FLOOR_WEI;
-                          process.stderr?.write?.(
-                            `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
-                          );
-                        }
-                      } else {
-                        tip = computePriorityTipWei(0n, multiplierRaw);
-                      }
-                    }
-                  }
-                  computed.tip = tip;
+                  computed.tip = await resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier);
                 }
                 // Commit all computed defaults atomically so a failure never leaves partial era/blockHash/nonce.
                 defaults = computed;
               } catch (err) {
                 if (OPEN_PRIORITY_METHODS.has(method)) {
-                  // Fail closed on opens so we never submit an immortal/untipped open extrinsic.
+                  // Fail closed on opens/top-ups so we never submit an immortal/untipped extrinsic.
                   throw err;
                 }
                 defaults = needTip ? { tip: TIP_FLOOR_WEI } : {};
@@ -202,6 +227,36 @@ function wrapComputeChannelTx(api, signer) {
             return callback !== undefined
               ? origSignAndSend(account, mergedOpts, callback)
               : origSignAndSend(account, mergedOpts);
+          },
+        });
+      }
+      if (tx && typeof tx.signAsync === "function") {
+        const origSignAsync = tx.signAsync.bind(tx);
+        Object.defineProperty(tx, "signAsync", {
+          configurable: true,
+          writable: true,
+          value: async function wrappedSignAsync(account, options, ...rest) {
+            const baseOpts = typeof options === "object" && options !== null ? options : undefined;
+            if (!baseOpts || baseOpts.tip !== undefined || isLocalDelegateEra(baseOpts.era)) {
+              return origSignAsync(account, options, ...rest);
+            }
+            const signerAddr =
+              typeof account === "string" ? account : account?.address ?? signer?.address;
+            let rawMultiplier = 0n;
+            if (api?.query?.transactionPayment?.nextFeeMultiplier) {
+              rawMultiplier = await Promise.resolve(api.query.transactionPayment.nextFeeMultiplier()).catch((err) => {
+                process.stderr?.write?.(
+                  `flop-bridge: nextFeeMultiplier read failed on signAsync ${method}, falling back to floor tip: ${err?.message || err}\n`,
+                );
+                return undefined;
+              });
+            }
+            const tip = await resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier);
+            if (tip > 0n) {
+              // Preserve caller's nonce, blockHash, era, and signer verbatim.
+              return origSignAsync(account, { ...baseOpts, tip }, ...rest);
+            }
+            return origSignAsync(account, options, ...rest);
           },
         });
       }

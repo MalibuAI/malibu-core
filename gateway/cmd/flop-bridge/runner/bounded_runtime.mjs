@@ -115,55 +115,66 @@ function wrapComputeChannelTx(api, signer) {
 
             const defaults = {};
             if (needTip || needEra || needBlockHash || needNonce) {
-              const finHash =
-                needBlockHash || needEra ? await api.rpc.chain.getFinalizedHead() : undefined;
-              const [finHeader, bestHeader, nextIndex, rawMultiplier] = await Promise.all([
-                needEra ? api.rpc.chain.getHeader(finHash) : Promise.resolve(undefined),
-                needEra ? api.rpc.chain.getHeader() : Promise.resolve(undefined),
-                needNonce ? api.rpc.system.accountNextIndex(signerAddr) : Promise.resolve(undefined),
-                needTip && api?.query?.transactionPayment?.nextFeeMultiplier
-                  ? api.query.transactionPayment.nextFeeMultiplier()
-                  : Promise.resolve(0n),
-              ]);
+              try {
+                const finHash =
+                  needBlockHash || needEra ? await api.rpc.chain.getFinalizedHead() : undefined;
+                const [finHeader, bestHeader, nextIndex, rawMultiplier] = await Promise.all([
+                  needEra ? api.rpc.chain.getHeader(finHash) : Promise.resolve(undefined),
+                  needEra ? api.rpc.chain.getHeader() : Promise.resolve(undefined),
+                  needNonce ? api.rpc.system.accountNextIndex(signerAddr) : Promise.resolve(undefined),
+                  needTip && api?.query?.transactionPayment?.nextFeeMultiplier
+                    ? Promise.resolve(api.query.transactionPayment.nextFeeMultiplier()).catch((err) => {
+                        process.stderr?.write?.(
+                          `flop-bridge: nextFeeMultiplier read failed on ${method}, using 0 tip: ${err?.message || err}\n`,
+                        );
+                        return 0n;
+                      })
+                    : Promise.resolve(0n),
+                ]);
 
-              if (needBlockHash) {
-                defaults.blockHash = finHash;
-              }
-              if (needEra) {
-                const finalized = BigInt(finHeader.number.toString());
-                const best = BigInt(bestHeader.number.toString());
-                defaults.era =
-                  best - finalized > FINALITY_LAG_THRESHOLD ? LAGGING_MORTAL_ERA : DEFAULT_MORTAL_ERA;
-              }
-              if (needNonce) {
-                defaults.nonce =
-                  typeof nextIndex?.toNumber === "function" ? nextIndex.toNumber() : Number(nextIndex);
-              }
-              if (needTip) {
-                let multiplierRaw = 0n;
-                try {
-                  multiplierRaw = BigInt(rawMultiplier?.toString?.() ?? rawMultiplier ?? "0");
-                } catch {
-                  multiplierRaw = 0n;
+                if (needBlockHash) {
+                  defaults.blockHash = finHash;
                 }
-
-                let tip = 0n;
-                if (multiplierRaw >= TEN_X_FEE_MULTIPLIER) {
-                  if (typeof tx.paymentInfo === "function") {
-                    try {
-                      const info = await tx.paymentInfo(signerAddr);
-                      tip = computePriorityTipWei(extractRefTime(info), multiplierRaw);
-                    } catch (err) {
-                      tip = TIP_FLOOR_WEI;
-                      process.stderr?.write?.(
-                        `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
-                      );
-                    }
-                  } else {
-                    tip = computePriorityTipWei(0n, multiplierRaw);
+                if (needEra) {
+                  const finalized = BigInt(finHeader.number.toString());
+                  const best = BigInt(bestHeader.number.toString());
+                  defaults.era =
+                    best - finalized > FINALITY_LAG_THRESHOLD ? LAGGING_MORTAL_ERA : DEFAULT_MORTAL_ERA;
+                }
+                if (needNonce) {
+                  defaults.nonce =
+                    typeof nextIndex?.toNumber === "function" ? nextIndex.toNumber() : Number(nextIndex);
+                }
+                if (needTip) {
+                  let multiplierRaw = 0n;
+                  try {
+                    multiplierRaw = BigInt(rawMultiplier?.toString?.() ?? rawMultiplier ?? "0");
+                  } catch {
+                    multiplierRaw = 0n;
                   }
+
+                  let tip = 0n;
+                  if (multiplierRaw >= TEN_X_FEE_MULTIPLIER) {
+                    if (typeof tx.paymentInfo === "function") {
+                      try {
+                        const info = await tx.paymentInfo(signerAddr);
+                        tip = computePriorityTipWei(extractRefTime(info), multiplierRaw);
+                      } catch (err) {
+                        tip = TIP_FLOOR_WEI;
+                        process.stderr?.write?.(
+                          `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
+                        );
+                      }
+                    } else {
+                      tip = computePriorityTipWei(0n, multiplierRaw);
+                    }
+                  }
+                  defaults.tip = tip;
                 }
-                defaults.tip = tip;
+              } catch (err) {
+                process.stderr?.write?.(
+                  `flop-bridge: tx preflight (era/nonce/tip) failed on ${method}, proceeding with caller options: ${err?.message || err}\n`,
+                );
               }
             }
 
@@ -192,34 +203,36 @@ function wrapComputeChannelTx(api, signer) {
   }
 }
 
-function collectSettleCalls(method, channelId, u8aEq, out = [], depth = 0) {
-  if (!method || depth > 4) return out;
+function collectSettleCalls(method, channelId, u8aEq, state, depth = 0) {
+  if (!method || depth > 4) return;
   if (method.section === "computeChannel" && method.method === "settle") {
-    if (method.args?.[0] !== undefined) {
-      try {
-        if (u8aEq(toBytes(method.args[0]), channelId)) {
-          out.push(method);
-        }
-      } catch {
-        // Ignore undecodable args; caller rejects when match count !== 1.
-      }
+    if (method.args?.[0] === undefined) {
+      state.corrupt = true;
+      return;
     }
-    return out;
+    try {
+      if (u8aEq(toBytes(method.args[0]), channelId)) {
+        state.matches.push(method);
+      }
+    } catch {
+      state.corrupt = true;
+    }
+    return;
   }
   if (method.section === "utility" && BATCH_METHODS.has(method.method)) {
     const calls = method.args?.[0];
     if (calls && typeof calls[Symbol.iterator] === "function") {
       for (const inner of calls) {
-        collectSettleCalls(inner, channelId, u8aEq, out, depth + 1);
+        collectSettleCalls(inner, channelId, u8aEq, state, depth + 1);
       }
     }
   }
-  return out;
 }
 
 function findSettleCall(method, channelId, u8aEq) {
-  const matches = collectSettleCalls(method, channelId, u8aEq);
-  return matches.length === 1 ? matches[0] : null;
+  const state = { matches: [], corrupt: false };
+  collectSettleCalls(method, channelId, u8aEq, state);
+  return !state.corrupt && state.matches.length === 1 ? state.matches[0] : null;
 }
 
 /**

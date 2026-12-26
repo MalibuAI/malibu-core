@@ -1380,4 +1380,42 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
   );
   await failingInfo.api.tx.computeChannel.openChannel("x").signAndSend({ address: "5Addr" });
   assert.equal(failingInfo.captured[0].opts.tip, 70_000_000_000_000_000n);
+
+  // nextFeeMultiplier failure does not abort time-critical recovery submission.
+  const failingMult = makeApi({ multiplier: 0n, finalized: 100n, best: 105n, refTime: 0n });
+  failingMult.api.query.transactionPayment.nextFeeMultiplier = async () => {
+    throw new Error("multiplier unavailable");
+  };
+  await createBoundedDirectRuntime(
+    {
+      api: failingMult.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await failingMult.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
+  assert.deepEqual(failingMult.captured[0].opts, { tip: 0n, era: 32, blockHash: "0xfinhash", nonce: 7 });
+
+  // Preflight RPC failure does not abort recovery submission; caller options pass through.
+  const failingRpc = makeApi({ multiplier: 0n, finalized: 100n, best: 105n, refTime: 0n });
+  failingRpc.api.rpc.chain.getFinalizedHead = async () => {
+    throw new Error("rpc disconnected");
+  };
+  await createBoundedDirectRuntime(
+    {
+      api: failingRpc.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await failingRpc.api.tx.computeChannel.finalize("x").signAndSend({ address: "5Addr" }, { signer: "ext" });
+  assert.deepEqual(failingRpc.captured[0].opts, { signer: "ext" });
 });

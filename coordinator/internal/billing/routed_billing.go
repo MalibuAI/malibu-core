@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
     global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
     wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
+    member_discount_bps INTEGER NOT NULL DEFAULT 0 CHECK(member_discount_bps >= 0 AND member_discount_bps < 10000),
     video_pricing_mode TEXT NOT NULL DEFAULT '',
     video_max_units INTEGER NOT NULL DEFAULT 0 CHECK(video_max_units >= 0),
     video_unit_rate INTEGER NOT NULL DEFAULT 0 CHECK(video_unit_rate >= 0),
@@ -232,6 +233,10 @@ type RoutedHold struct {
 	// prompt rate (0: no cache writes expected; they price as prompt).
 	PromptCacheWritePPM int64 `json:"prompt_cache_write_ppm,omitempty"`
 	WholesaleApplied    bool  `json:"wholesale_applied,omitempty"`
+	// MemberDiscountBps records the member-tier percentage discount when no
+	// legacy flat wholesale rate lowered any token class below it (0 for list
+	// pricing and legacy flat wholesale). Not serialized to S2S/API JSON.
+	MemberDiscountBps int64 `json:"-"`
 	// UnlimitedApplied marks a hold admitted under the Unlimited Plan:
 	// its bound is 0, so it settles at 0 credits while still recording usage.
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
@@ -377,6 +382,7 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		sql    string
 	}{
 		{"routed_holds", "wholesale_applied", `ALTER TABLE routed_holds ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
+		{"routed_holds", "member_discount_bps", `ALTER TABLE routed_holds ADD COLUMN member_discount_bps INTEGER NOT NULL DEFAULT 0 CHECK(member_discount_bps >= 0 AND member_discount_bps < 10000)`},
 		{"routed_holds", "prompt_cache_hit_rate_per_mtok", `ALTER TABLE routed_holds ADD COLUMN prompt_cache_hit_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_hit_rate_per_mtok >= 0)`},
 		{"routed_holds", "promo_bound_credits", `ALTER TABLE routed_holds ADD COLUMN promo_bound_credits INTEGER NOT NULL DEFAULT 0 CHECK(promo_bound_credits >= 0)`},
 		{"routed_holds", "stripe_funded", `ALTER TABLE routed_holds ADD COLUMN stripe_funded INTEGER NOT NULL DEFAULT 0 CHECK(stripe_funded IN (0,1))`},
@@ -859,6 +865,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		effectiveMaxOutputTokens := in.MaxOutputTokens
 		effectiveBound := boundCredits
 		wholesaleApplied := false
+		var memberDiscountBps int64
 
 		// Unlimited Plan: a covered text request from an entitled
 		// account is admitted on the prepaid lane with a zero bound, so it
@@ -924,7 +931,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					CompletionCreditsPerMtok: in.CompletionRateMtok,
 				}
 				baseRate.SetPromptCacheHitCreditsPerMtok(effectiveCacheRate)
-				if chosenRate, chosenMult, applied := applyMemberPricing(baseRate, in.GlobalMultiplierPPM, mp); applied {
+				if chosenRate, chosenMult, applied, discountOnlyBps := applyMemberPricing(baseRate, in.GlobalMultiplierPPM, mp); applied {
 					var wsTextBound int64
 					if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
 						var err error
@@ -946,6 +953,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					effectiveMultiplierPPM = chosenMult
 					effectiveBound = wsBound
 					wholesaleApplied = true
+					memberDiscountBps = discountOnlyBps
 				}
 			}
 		}
@@ -1071,6 +1079,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 								effectiveCompletionRate = in.CompletionRateMtok
 								effectiveMultiplierPPM = in.GlobalMultiplierPPM
 								wholesaleApplied = false
+								memberDiscountBps = 0
 								effectiveMaxOutputTokens = clampedOut
 								effectiveBound = clampedBound
 								switchedToAllowance = true
@@ -1199,14 +1208,14 @@ INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied, unlimited_provisional_units,
+    wholesale_applied, member_discount_bps, unlimited_applied, unlimited_provisional_units,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
     prompt_cache_write_ppm, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
 			in.MaxPromptTokens, effectiveMaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
-			wholesaleAppliedInt, unlimitedAppliedInt, unlimitedProvisional,
+			wholesaleAppliedInt, memberDiscountBps, unlimitedAppliedInt, unlimitedProvisional,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
 			in.PromptCacheWritePPM, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
@@ -1257,6 +1266,7 @@ INSERT INTO routed_holds (
 			GlobalMultiplierPPM:         effectiveMultiplierPPM,
 			PromptCacheWritePPM:         in.PromptCacheWritePPM,
 			WholesaleApplied:            wholesaleApplied,
+			MemberDiscountBps:           memberDiscountBps,
 			UnlimitedApplied:            unlimitedApplied,
 			UnlimitedAgents:             unlimitedAgents,
 			UnlimitedLane:               unlimited.Lane,
@@ -1643,12 +1653,13 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 		promptRate, cacheRate := in.PromptRatePerMtok, effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
 		completionRate, multiplierPPM := in.CompletionRateMtok, in.GlobalMultiplierPPM
 		wholesaleApplied := false
+		var memberDiscountBps int64
 		if mp, ok, err := s.memberPricingTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
 			return err
 		} else if ok {
 			baseRate := RateCardEntry{PromptCreditsPerMtok: promptRate, CompletionCreditsPerMtok: completionRate}
 			baseRate.SetPromptCacheHitCreditsPerMtok(cacheRate)
-			if chosenRate, chosenMult, applied := applyMemberPricing(baseRate, multiplierPPM, mp); applied {
+			if chosenRate, chosenMult, applied, discountOnlyBps := applyMemberPricing(baseRate, multiplierPPM, mp); applied {
 				// The bound stays min(offline bound, cap): wholesale rates
 				// are lower, so close charges within it.
 				promptRate = chosenRate.PromptCreditsPerMtok
@@ -1656,6 +1667,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 				completionRate = chosenRate.CompletionCreditsPerMtok
 				multiplierPPM = chosenMult
 				wholesaleApplied = true
+				memberDiscountBps = discountOnlyBps
 			}
 		}
 		bal, err := prepaidBalance(ctx, conn, in.AccountID)
@@ -1709,14 +1721,14 @@ INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied,
+    wholesale_applied, member_discount_bps, unlimited_applied,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
     offline, offline_admitted_at, status, created_at
-) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, 'active', ?)`,
 			in.HoldID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, day,
 			in.MaxPromptTokens, in.MaxOutputTokens, bound, promoBound, stripeFundedInt,
 			promptRate, cacheRate, completionRate, multiplierPPM,
-			wholesaleAppliedInt,
+			wholesaleAppliedInt, memberDiscountBps,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
 			offlineAdmittedAt, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert offline hold: %w", err)
@@ -1747,6 +1759,7 @@ INSERT INTO routed_holds (
 			CompletionRateMtok:          completionRate,
 			GlobalMultiplierPPM:         multiplierPPM,
 			WholesaleApplied:            wholesaleApplied,
+			MemberDiscountBps:           memberDiscountBps,
 			VideoPricingMode:            in.VideoPricingMode,
 			VideoMaxUnits:               in.VideoMaxUnits,
 			VideoUnitRate:               in.VideoUnitRate,
@@ -2079,11 +2092,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			if hold.Offline {
 				eligibleUSDC = 0
 			}
-			// Never pay affiliate commission on top of seller-served payouts so total
-			// treasury outflow stays bounded below 100% of collected USDC.
-			if eligibleUSDC > 0 && !hold.WholesaleApplied && supplierOfferID == "" {
+			// Never pay affiliate commission on offline holds or on top of seller-served
+			// payouts so total treasury outflow stays bounded below 100% of collected
+			// USDC. Legacy flat wholesale rates still skip affiliate commission; pure
+			// member-tier percentage discounts remain eligible with a post-discount margin cap.
+			if eligibleUSDC > 0 && !hold.Offline && supplierOfferID == "" && (!hold.WholesaleApplied || hold.MemberDiscountBps > 0) {
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
-				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, grossCredits, 0, in.Now); err != nil {
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, grossCredits, 0, hold.MemberDiscountBps, in.Now); err != nil {
 					return err
 				}
 			}
@@ -2352,7 +2367,7 @@ func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string)
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       wholesale_applied, unlimited_applied,
+       wholesale_applied, member_discount_bps, unlimited_applied,
        video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
        status, created_at, closed_at, offline, offline_admitted_at, free_access_applied, free_access_tier, free_access_model_counted, prompt_cache_write_ppm
   FROM routed_holds
@@ -2360,7 +2375,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
 		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits, &h.PromoBoundCredits, &stripeFundedInt,
 		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
-		&wholesaleAppliedInt, &unlimitedAppliedInt,
+		&wholesaleAppliedInt, &h.MemberDiscountBps, &unlimitedAppliedInt,
 		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
 		&h.Status, &h.CreatedAt, &closed, &offlineInt, &h.OfflineAdmittedAt, &freeAccessInt, &h.FreeAccessTier, &freeAccessModelCountedInt, &h.PromptCacheWritePPM,
 	)

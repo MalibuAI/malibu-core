@@ -812,7 +812,7 @@ UPDATE prepaid_holds SET card_funded = 1
 			}
 			eligiblePaidUSDC := min(paidBackedUSDC, eligibleUSDC)
 			if eligiblePaidUSDC > 0 {
-				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, eligiblePaidUSDC, credits, providerCredits, now); err != nil {
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, eligiblePaidUSDC, credits, providerCredits, 0, now); err != nil {
 					return err
 				}
 			}

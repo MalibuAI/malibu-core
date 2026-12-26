@@ -1232,10 +1232,10 @@ func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn,
 	if err != nil {
 		return err
 	}
-	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, now)
+	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, 0, now)
 }
 
-func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits int64, now time.Time) error {
+func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits, memberDiscountBps int64, now time.Time) error {
 	cfg := s.AffiliateConfig()
 	if !cfg.Enabled || usdcSpendCredits <= 0 {
 		return nil
@@ -1276,11 +1276,23 @@ SELECT referrer_account_id, blocked_reason
 		}
 	} else {
 		rateBps = routedBps
+		// DefaultRoutedMarginBps and RoutedMarginBpsByModel are gross margin
+		// estimates at list price (global_multiplier_ppm = 1_000_000).
 		marginBps := cfg.DefaultRoutedMarginBps
 		if mb, ok := cfg.RoutedMarginBpsByModel[normalizedModel]; ok && mb >= 0 {
 			marginBps = mb
 		} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
 			marginBps = mb
+		}
+		// Discounted revenue is (1 - d) * list and cost is (1 - m) * list, so
+		// post-discount margin is (m - d) / (1 - d), floored via math/big.
+		// Conservative whenever global_multiplier_ppm >= 1_000_000.
+		if memberDiscountBps != 0 {
+			if memberDiscountBps < 0 || memberDiscountBps >= 10_000 || marginBps <= memberDiscountBps {
+				marginBps = 0
+			} else {
+				marginBps = mulDivInt64(marginBps-memberDiscountBps, 10_000, 10_000-memberDiscountBps)
+			}
 		}
 		netMarginCredits = mulDivInt64(usdcSpendCredits, marginBps, 10_000)
 	}

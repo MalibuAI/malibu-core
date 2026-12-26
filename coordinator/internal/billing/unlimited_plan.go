@@ -19,7 +19,8 @@ import (
 // recorded in the append-only plan_fee_charges ledger. Balance-funded rows are
 // counted as spent in prepaidBalance, so the same credits can never also pay
 // for other models. Rows with funding stripe_subscription grant the same
-// entitlement but are excluded from prepaid balance and crypto headroom.
+// entitlement but are excluded from prepaid balance and crypto headroom, as
+// are free operator_grant rows (unlimited_grant.go).
 //
 // plan_fee_charges is the source of truth for entitlement. Each row is one
 // paid 30-day period [period_start_ms, period_end_ms); an account is entitled
@@ -33,9 +34,9 @@ CREATE TABLE IF NOT EXISTS plan_fee_charges (
     tier TEXT NOT NULL CHECK(tier = 'unlimited'),
     event_type TEXT NOT NULL CHECK(event_type IN ('subscribe','renew')),
     model TEXT NOT NULL,
-    price_credits INTEGER NOT NULL CHECK(price_credits > 0),
+    price_credits INTEGER NOT NULL CHECK(price_credits >= 0 AND (price_credits = 0) = (funding = 'operator_grant')),
     agents INTEGER NOT NULL DEFAULT 1 CHECK(agents BETWEEN 1 AND 5),
-    funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription')),
+    funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription','operator_grant')),
     period_start_ms INTEGER NOT NULL CHECK(period_start_ms > 0),
     period_end_ms INTEGER NOT NULL CHECK(period_end_ms > period_start_ms),
     idempotency_key TEXT NOT NULL DEFAULT '',
@@ -529,6 +530,9 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureUnlimitedPlanFunding(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUnlimitedGrants(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUnlimitedTrialCards(ctx); err != nil {
@@ -2488,7 +2492,12 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 		}
 	}
 	if actor == UnlimitedRevokeActorOperator {
-		if mode == unlimitedRestoreNone && reason != UnlimitedRevokeReasonOperatorAbuse {
+		// A granted period was never paid for, so there is nothing to refund.
+		paid := false
+		for _, f := range fees {
+			paid = paid || f.funding != UnlimitedFundingGrant
+		}
+		if paid && mode == unlimitedRestoreNone && reason != UnlimitedRevokeReasonOperatorAbuse {
 			var hasStripe int
 			if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripe); err != nil {
@@ -2523,7 +2532,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 			credits = unusedUnlimitedFee(f.price, f.startMs, f.endMs, nowMs)
 		}
 		key := idempotencyKey
-		if f.funding == UnlimitedFundingStripe {
+		if f.funding != UnlimitedFundingBalance {
 			credits = 0
 			if key != "" && mode != unlimitedRestoreNone {
 				key += unlimitedStripeRestoreSuffix

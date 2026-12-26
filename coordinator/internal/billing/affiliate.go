@@ -889,7 +889,8 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 		// money (never checkout creation or failed payment intents):
 		//   - plan_fee_charges: inserted only by PurchaseUnlimited (after
 		//     verifying eligible >= price), MintUnlimitedStripeInvoice, and
-		//     MintUnlimitedSeatInvoice (paid Stripe invoices only).
+		//     MintUnlimitedSeatInvoice (paid Stripe invoices only). Free
+		//     operator_grant rows (GrantUnlimited) are left out.
 		//   - prepaid_stripe_payments: inserted only by CreditStripeDeposit
 		//     with CHECK(credited_credits > 0) for settled card deposits.
 		//   - prepaid_payments: filtered to status = 'credited', so 'pending'
@@ -904,7 +905,7 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 		var alreadyFunded int
 		if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
-    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND funding <> 'operator_grant')
     OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
     OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')`, referredAccountID).Scan(&alreadyFunded); err != nil {
 			return fmt.Errorf("affiliate: check prior funding: %w", err)

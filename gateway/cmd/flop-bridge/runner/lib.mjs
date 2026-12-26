@@ -64,7 +64,12 @@ export function checkSpendableBalance(spendableWei, escrowFlop, floorFlop, feeRe
 }
 
 // Extrinsics @flop-labs/sdk may submit to open a channel (auto/offer/force paths).
-export const OPEN_CHANNEL_METHODS = ["openChannel", "openChannelWithOffer", "openChannelWithProfiledOffer"];
+export const OPEN_CHANNEL_METHODS = [
+  "openChannel",
+  "forceOpen",
+  "openChannelWithOffer",
+  "openChannelWithProfiledOffer",
+];
 export const OPEN_FEE_SAFETY_BPS = 12_000n;
 
 /**
@@ -217,6 +222,20 @@ export function normalizeSessionOutput(result) {
     const topGn = Number(result?.gn ?? result?.flopGn ?? result?.flop_gn ?? 0);
     if (Number.isFinite(topGn) && topGn > 0) {
       flopGn = topGn;
+    }
+  }
+
+  if (flopGn === 0) {
+    const rawAggregate = result?.settlement?.aggregateGn;
+    if (
+      typeof rawAggregate === "bigint" ||
+      typeof rawAggregate === "number" ||
+      (typeof rawAggregate === "string" && rawAggregate.trim() !== "")
+    ) {
+      const aggGn = Number(rawAggregate);
+      if (Number.isFinite(aggGn) && aggGn > 0) {
+        flopGn = aggGn;
+      }
     }
   }
 

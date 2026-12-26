@@ -347,7 +347,8 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 	}
 
 	sybilUnavailable := netMapConfigured && netSnap == nil
-	pausePassiveAccrual := sybilUnavailable || (fsConfigured && fsSnap == nil)
+	fsStaleOrMissing := fsConfigured && (fsSnap == nil || fsErr != nil)
+	pausePassiveAccrual := sybilUnavailable || fsStaleOrMissing
 	merged, enrichment := MergeCatalogSources(fsSnap, dirSnap, meshSnap)
 	var sybil SybilExclusionSet
 	if sybilUnavailable {
@@ -552,10 +553,20 @@ func (s *Service) Refresh(parent context.Context) error {
 				WashStatus:  g.WashStatus,
 				OptOut:      true,
 			})
-		case g.WashFlagged && !g.SybilExcluded:
-			// Internal Firstset/burst-wash flags hard-exclude from routing weights.
-			// Unauthenticated third-party Sybil feed hits exclude from leaderboard/passive
-			// points without allowing an external feed to unilaterally blackhole routing.
+		case g.SybilExcluded:
+			// Unauthenticated third-party Sybil feed hits exclude from leaderboard and
+			// passive points, but keep default 1.0 weight (never the 2.0 claimed boost) so
+			// an external feed cannot unilaterally blackhole internal routing.
+			weights = append(weights, RoutingWeightEntry{
+				SS58Address: m.SS58Address,
+				PubkeyHex:   m.PubkeyHex,
+				Weight:      1.0,
+				Excluded:    false,
+				Reason:      "external_sybil_uncorroborated",
+				Claimed:     m.Claimed,
+				WashStatus:  g.WashStatus,
+			})
+		case g.WashFlagged:
 			weights = append(weights, RoutingWeightEntry{
 				SS58Address: m.SS58Address,
 				PubkeyHex:   m.PubkeyHex,
@@ -565,7 +576,7 @@ func (s *Service) Refresh(parent context.Context) error {
 				Claimed:     m.Claimed,
 				WashStatus:  g.WashStatus,
 			})
-		case !g.Eligible && !g.SybilExcluded:
+		case !g.Eligible:
 			weights = append(weights, RoutingWeightEntry{
 				SS58Address: m.SS58Address,
 				PubkeyHex:   m.PubkeyHex,

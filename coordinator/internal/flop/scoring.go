@@ -434,6 +434,11 @@ func AllocateDailyPassiveMicro(
 	}
 
 	globalUsed := int64(0)
+	for _, spent := range prior.PassiveTodayByPubkey {
+		if spent > 0 {
+			globalUsed += spent
+		}
+	}
 	for _, m := range sortedMiners {
 		pub := m.PubkeyHex
 		award := out[pub]

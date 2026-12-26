@@ -233,6 +233,8 @@ type SybilExclusionSet struct {
 }
 
 // SourceCoverage exposes non-sensitive upstream ingestion telemetry.
+// Count reports miner record count for catalog/directory/fleet feeds and
+// excluded Sybil operator count for flopmesh_network_map.
 type SourceCoverage struct {
 	Name      string `json:"name"`
 	OK        bool   `json:"ok"`

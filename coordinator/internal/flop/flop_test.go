@@ -437,6 +437,20 @@ func TestPassiveAllocationCapsAndPrivacy(t *testing.T) {
 	if lowTotal > DailyPassiveBudgetMicro {
 		t.Fatalf("low-quality total %d exceeds daily passive budget %d", lowTotal, DailyPassiveBudgetMicro)
 	}
+
+	// Already-allocated today's budget (e.g. from earlier run under another policy version)
+	// must bound subsequent awards so the 1,500 pts/day global cap can never be exceeded.
+	priorSpent := DailyPassiveBudgetMicro - 1_000_000
+	allocRem := AllocateDailyPassiveMicro(parsedLow, gatesLow, map[string]int{}, SeasonTotals{
+		PassiveTodayByPubkey: map[string]int64{"already-awarded-today": priorSpent},
+	}, now)
+	var remTotal int64
+	for _, v := range allocRem {
+		remTotal += v
+	}
+	if priorSpent+remTotal > DailyPassiveBudgetMicro {
+		t.Fatalf("priorSpent+remTotal = %d exceeds daily budget %d", priorSpent+remTotal, DailyPassiveBudgetMicro)
+	}
 }
 
 func TestServiceClaimsOptOutAndHandlers(t *testing.T) {
@@ -1001,6 +1015,9 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	}
 	defPol := DefaultScoringPolicy()
 	svc.cfg.ScoringPolicy = &defPol
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("restore v2 Refresh: %v", err)
+	}
 	if got := svc.store.(*MemoryStore).ledger; len(got) > 0 {
 		var fsCount int
 		var fsEntry LedgerEntry
@@ -1048,6 +1065,19 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	}
 	if !sawExternalUnverified {
 		t.Fatal("expected FLOPMesh-only miner row to carry external_unverified=true")
+	}
+	// Verify Sybil-flagged miner gets explicit 1.0 (not 0.0, not 2.0) uncorroborated routing weight.
+	var sawSybWeight bool
+	for _, w := range svc.RoutingWeights().Weights {
+		if w.SS58Address == sybAddr {
+			if w.Weight != 1.0 || w.Excluded || w.Reason != "external_sybil_uncorroborated" {
+				t.Fatalf("unexpected Sybil routing weight entry: %+v", w)
+			}
+			sawSybWeight = true
+		}
+	}
+	if !sawSybWeight {
+		t.Fatal("expected explicit routing weight entry for Sybil-flagged miner")
 	}
 
 	// Second refresh within MaxFallbackAge (and MaxSybilFallbackAge=1h) with directory returning 502

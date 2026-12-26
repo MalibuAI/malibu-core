@@ -173,6 +173,13 @@ func (h *PartnersAdminHandler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *PartnersAdminHandler) channel(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.deps.Store.GetPartner(r.Context(), "channel"); err == nil {
+		writeError(w, http.StatusConflict, "invalid_request_error", "partner_code_conflict", "Legacy partner row uses reserved code 'channel'; migrate it before using /admin/partners/channel")
+		return
+	} else if !errors.Is(err, billing.ErrPartnerNotFound) {
+		h.fail(w, err, "channel")
+		return
+	}
 	if len(r.URL.RawQuery) > maxWholesaleQueryBytes {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
 		return
@@ -207,6 +214,7 @@ func (h *PartnersAdminHandler) channel(w http.ResponseWriter, r *http.Request) {
 			rem := raw
 			for {
 				tok, rest, more := strings.Cut(rem, ",")
+				tok = strings.TrimSpace(tok)
 				tokens++
 				if tokens > maxWholesaleQueryTokens || tok == "" || !billing.ValidateWholesaleAccountID(tok) {
 					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")

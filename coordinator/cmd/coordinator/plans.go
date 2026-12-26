@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"time"
 
@@ -102,13 +101,6 @@ func mountPartnersAdmin(ctx context.Context, mux *http.ServeMux, cfg *config.Con
 	log := logger.With().Str("subsystem", "partners").Logger()
 	if err := billingStore.EnsurePartnerIndexes(ctx); err != nil {
 		log.Error().Err(err).Msg("partner program not mounted: indexes failed")
-		return
-	}
-	if _, err := billingStore.GetPartner(ctx, "channel"); err == nil {
-		log.Error().Msg("partner program not mounted: legacy partner row uses reserved code 'channel'")
-		return
-	} else if !errors.Is(err, billing.ErrPartnerNotFound) {
-		log.Error().Err(err).Msg("partner program not mounted: reserved code check failed")
 		return
 	}
 	wholesale := make([]billing.PartnerWholesaleAccountSpec, len(cfg.Partners.WholesaleAccounts))

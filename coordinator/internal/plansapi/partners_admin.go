@@ -3,12 +3,18 @@ package plansapi
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/rs/zerolog"
+)
+
+const (
+	maxWholesaleQueryBytes  = 8192
+	maxWholesaleQueryTokens = 200
 )
 
 // AdminPartnersPath is the operator-only resale partner API,
@@ -86,15 +92,21 @@ func (h *PartnersAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if len(parts) == 1 && parts[0] == "" {
 		parts = nil
 	}
+	first := ""
+	if len(parts) > 0 {
+		first = strings.ToLower(strings.TrimSpace(parts[0]))
+	}
 	switch {
 	case len(parts) == 0 && r.Method == http.MethodGet:
 		h.list(w, r)
 	case len(parts) == 0 && r.Method == http.MethodPost:
 		h.create(w, r)
-	case len(parts) == 1 && parts[0] == "channel" && r.Method == http.MethodGet:
+	case len(parts) == 1 && first == "channel" && r.Method == http.MethodGet:
 		h.channel(w, r)
-	case len(parts) == 1 && parts[0] == "channel":
+	case len(parts) == 1 && first == "channel":
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+	case len(parts) >= 2 && first == "channel":
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	case len(parts) == 1 && r.Method == http.MethodPatch:
 		h.update(w, r, parts[0])
 	case len(parts) == 2 && parts[1] == "statement" && r.Method == http.MethodGet:
@@ -159,38 +171,59 @@ func (h *PartnersAdminHandler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *PartnersAdminHandler) channel(w http.ResponseWriter, r *http.Request) {
-	merged := make([]billing.PartnerWholesaleAccountSpec, 0, len(h.deps.WholesaleAccounts))
-	seen := make(map[string]struct{}, len(h.deps.WholesaleAccounts))
+	if len(r.URL.RawQuery) > maxWholesaleQueryBytes {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+		return
+	}
+	merged := make([]billing.PartnerWholesaleAccountSpec, 0, min(len(h.deps.WholesaleAccounts), billing.PartnerChannelMaxWholesaleAccounts))
+	seen := make(map[string]struct{}, min(len(h.deps.WholesaleAccounts), billing.PartnerChannelMaxWholesaleAccounts))
 	for _, spec := range h.deps.WholesaleAccounts {
 		id := strings.TrimSpace(spec.AccountID)
 		if _, dup := seen[id]; dup {
 			continue
 		}
+		spec.AccountID = id
 		seen[id] = struct{}{}
 		merged = append(merged, spec)
 	}
-	if rawVals, ok := r.URL.Query()["wholesale_accounts"]; ok {
+	if len(merged) > billing.PartnerChannelMaxWholesaleAccounts {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Too many wholesale_accounts (max 50)")
+		return
+	}
+	if rawVals, ok := q["wholesale_accounts"]; ok {
+		tokens := 0
 		for _, raw := range rawVals {
 			if raw == "" {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
 				return
 			}
-			for _, tok := range strings.Split(raw, ",") {
-				if tok == "" || !billing.ValidateWholesaleAccountID(tok) {
+			rem := raw
+			for {
+				tok, rest, more := strings.Cut(rem, ",")
+				tokens++
+				if tokens > maxWholesaleQueryTokens || tok == "" || !billing.ValidateWholesaleAccountID(tok) {
 					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
 					return
 				}
-				if _, dup := seen[tok]; dup {
-					continue
+				if _, dup := seen[tok]; !dup {
+					if len(merged) >= billing.PartnerChannelMaxWholesaleAccounts {
+						writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Too many wholesale_accounts (max 50)")
+						return
+					}
+					seen[tok] = struct{}{}
+					merged = append(merged, billing.PartnerWholesaleAccountSpec{AccountID: tok})
 				}
-				seen[tok] = struct{}{}
-				merged = append(merged, billing.PartnerWholesaleAccountSpec{AccountID: tok})
+				if !more {
+					break
+				}
+				rem = rest
 			}
 		}
-	}
-	if len(merged) > billing.PartnerChannelMaxWholesaleAccounts {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Too many wholesale_accounts (max 50)")
-		return
 	}
 	overview, err := h.deps.Store.PartnerChannelSummary(r.Context(), merged, h.deps.Now())
 	if err != nil {

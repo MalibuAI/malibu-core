@@ -16,8 +16,12 @@ const (
 	PartnerChannelMaxAffiliates = 100
 	// PartnerChannelMaxWholesaleAccounts caps tracked wholesale and house-pool accounts.
 	PartnerChannelMaxWholesaleAccounts = 50
+	// PartnerChannelMaxWholesaleInputSpecs caps raw pre-dedupe wholesale specs accepted by callers.
+	PartnerChannelMaxWholesaleInputSpecs = 200
 	// PartnerChannelMaxRebateBps caps monthly rebate basis points (50%).
 	PartnerChannelMaxRebateBps = 5000
+	// partnerChannelReadTimeout bounds a single read-only channel rollup query.
+	partnerChannelReadTimeout = 15 * time.Second
 	// partnerChannelCreditsPerCent converts USD cents ($0.01) to micro-USD credits (10,000).
 	partnerChannelCreditsPerCent int64 = 10_000
 )
@@ -70,6 +74,7 @@ type PartnerChannelAffiliateRow struct {
 	UnlimitedSubscriptionCents  int64                     `json:"unlimited_subscription_cents"`
 	RoutedSpendCredits          int64                     `json:"routed_spend_credits"`
 	MediaSpendCredits           int64                     `json:"media_spend_credits"`
+	StandardPAYGCredits         int64                     `json:"standard_payg_credits"`
 	MemberTierCredits           int64                     `json:"member_tier_credits"`
 	LegacyWholesaleCredits      int64                     `json:"legacy_wholesale_credits"`
 	UnspentDepositCredits       int64                     `json:"unspent_deposit_credits"`
@@ -130,6 +135,7 @@ type PartnerChannelOverview struct {
 	CryptoPAYGCredits             int64                        `json:"crypto_payg_credits"`
 	StripePAYGGrossCredits        int64                        `json:"stripe_payg_gross_credits"`
 	StripePAYGRefundedCredits     int64                        `json:"stripe_payg_refunded_credits"`
+	StripePAYGDisputedCredits     int64                        `json:"stripe_payg_disputed_credits"`
 	StripePAYGNetCredits          int64                        `json:"stripe_payg_net_credits"`
 	UnlimitedTrialAccounts        int                          `json:"unlimited_trial_accounts"`
 	UnlimitedActivePaidAccounts   int                          `json:"unlimited_active_paid_accounts"`
@@ -140,6 +146,8 @@ type PartnerChannelOverview struct {
 	StandardPAYGCredits           int64                        `json:"standard_payg_credits"`
 	MemberTierCredits             int64                        `json:"member_tier_credits"`
 	LegacyWholesaleCredits        int64                        `json:"legacy_wholesale_credits"`
+	UnlimitedSpendCredits         int64                        `json:"unlimited_spend_credits"`
+	FreeAccessSpendCredits        int64                        `json:"free_access_spend_credits"`
 	EligibleUSDCSpendCredits      int64                        `json:"eligible_usdc_spend_credits"`
 	UnspentDepositCredits         int64                        `json:"unspent_deposit_credits"`
 	PromoGrantedCredits           int64                        `json:"promo_granted_credits"`
@@ -147,12 +155,25 @@ type PartnerChannelOverview struct {
 	PromoBurnCredits              int64                        `json:"promo_burn_credits"`
 	Commissions                   PartnerChannelCommissions    `json:"commissions"`
 	MemberDiscountColumnAvailable bool                         `json:"member_discount_column_available"`
+	AffiliatesTotal               int                          `json:"affiliates_total"`
+	AffiliatesTruncated           bool                         `json:"affiliates_truncated"`
 	Affiliates                    []PartnerChannelAffiliateRow `json:"affiliates"`
 	WholesaleAccounts             []PartnerChannelWholesaleRow `json:"wholesale_accounts"`
 }
 
 func columnExistsQ(ctx context.Context, q allowanceDB, table, column string) (bool, error) {
-	rows, err := q.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	var pragma string
+	switch table {
+	case "routed_holds":
+		pragma = "PRAGMA table_info(routed_holds)"
+	case "routed_billing_charges":
+		pragma = "PRAGMA table_info(routed_billing_charges)"
+	case "unlimited_subscription_invoices":
+		pragma = "PRAGMA table_info(unlimited_subscription_invoices)"
+	default:
+		return false, fmt.Errorf("partner channel: disallowed table %q", table)
+	}
+	rows, err := q.QueryContext(ctx, pragma)
 	if err != nil {
 		return false, err
 	}
@@ -176,7 +197,10 @@ func normalizeWholesaleSpecs(specs []PartnerWholesaleAccountSpec) ([]PartnerWhol
 	if len(specs) == 0 {
 		return nil, nil
 	}
-	seen := make(map[string]struct{}, len(specs))
+	if len(specs) > PartnerChannelMaxWholesaleInputSpecs {
+		return nil, ErrPartnerChannelInvalidWholesale
+	}
+	seen := make(map[string]struct{}, min(len(specs), PartnerChannelMaxWholesaleAccounts))
 	out := make([]PartnerWholesaleAccountSpec, 0, min(len(specs), PartnerChannelMaxWholesaleAccounts))
 	for _, s := range specs {
 		id := strings.TrimSpace(s.AccountID)
@@ -189,6 +213,9 @@ func normalizeWholesaleSpecs(specs []PartnerWholesaleAccountSpec) ([]PartnerWhol
 		if _, dup := seen[id]; dup {
 			continue
 		}
+		if len(out) >= PartnerChannelMaxWholesaleAccounts {
+			return nil, ErrPartnerChannelInvalidWholesale
+		}
 		seen[id] = struct{}{}
 		out = append(out, PartnerWholesaleAccountSpec{
 			AccountID:               id,
@@ -198,9 +225,6 @@ func normalizeWholesaleSpecs(specs []PartnerWholesaleAccountSpec) ([]PartnerWhol
 			RebateMinMonthlyCredits: s.RebateMinMonthlyCredits,
 			RebateBps:               s.RebateBps,
 		})
-	}
-	if len(out) > PartnerChannelMaxWholesaleAccounts {
-		return nil, ErrPartnerChannelInvalidWholesale
 	}
 	return out, nil
 }
@@ -229,8 +253,36 @@ func rebateCredits(eligible int64, bps int) int64 {
 	return v.Int64()
 }
 
+// buildEffectiveAttrCTE yields at most one attribution row per end-user
+// account across link attributions (affiliate_attributions.referred_account_id PK,
+// taking precedence) and checkout-only partner attributions
+// (partner_attributions.account_id PK, source = 'checkout').
+func buildEffectiveAttrCTE(hasPartnerAttributions bool) string {
+	if !hasPartnerAttributions {
+		return `WITH effective_attributions AS (
+    SELECT referred_account_id, referrer_account_id, blocked_reason
+      FROM affiliate_attributions
+) `
+	}
+	return `WITH effective_attributions AS (
+    SELECT referred_account_id, referrer_account_id, blocked_reason
+      FROM affiliate_attributions
+    UNION ALL
+    SELECT pa.account_id AS referred_account_id,
+           p.account_id AS referrer_account_id,
+           pa.blocked_reason AS blocked_reason
+      FROM partner_attributions pa
+      JOIN partners p ON p.code = pa.partner_code
+     WHERE pa.source = 'checkout'
+       AND NOT EXISTS (
+           SELECT 1 FROM affiliate_attributions aa
+            WHERE aa.referred_account_id = pa.account_id
+       )
+) `
+}
+
 // PartnerChannelSummary computes the full strictly read-only Partners &
-// Affiliates channel rollup using batched aggregate SQL queries.
+// Affiliates channel rollup on the store's reader pool using batched SQL.
 func (s *Store) PartnerChannelSummary(ctx context.Context, trackedWholesale []PartnerWholesaleAccountSpec, now time.Time) (PartnerChannelOverview, error) {
 	now = utcNow(now)
 	wholesaleSpecs, err := normalizeWholesaleSpecs(trackedWholesale)
@@ -238,7 +290,12 @@ func (s *Store) PartnerChannelSummary(ctx context.Context, trackedWholesale []Pa
 		return PartnerChannelOverview{}, err
 	}
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, partnerChannelReadTimeout)
+		defer cancel()
+	}
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return PartnerChannelOverview{}, fmt.Errorf("partner channel: begin read tx: %w", err)
 	}
@@ -280,6 +337,28 @@ func (s *Store) PartnerChannelSummary(ctx context.Context, trackedWholesale []Pa
 	if err != nil {
 		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check plan_subscriptions: %w", err)
 	}
+	hasPartnerAttributions, err := tableExistsTx(ctx, tx, "partner_attributions")
+	if err != nil {
+		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check partner_attributions: %w", err)
+	}
+	hasStripeDisputes, err := tableExistsTx(ctx, tx, "prepaid_stripe_disputes")
+	if err != nil {
+		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check prepaid_stripe_disputes: %w", err)
+	}
+	hasStripeEvents, err := tableExistsTx(ctx, tx, "prepaid_stripe_events")
+	if err != nil {
+		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check prepaid_stripe_events: %w", err)
+	}
+	hasPlanFeeRevocations, err := tableExistsTx(ctx, tx, "plan_fee_revocations")
+	if err != nil {
+		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check plan_fee_revocations: %w", err)
+	}
+	hasPlanFeeCharges, err := tableExistsTx(ctx, tx, "plan_fee_charges")
+	if err != nil {
+		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check plan_fee_charges: %w", err)
+	}
+
+	effectiveAttrCTE := buildEffectiveAttrCTE(hasPartnerAttributions)
 
 	// Enrolled partners (code lookup + total count).
 	enrolledByCode := map[string]bool{}
@@ -303,11 +382,25 @@ func (s *Store) PartnerChannelSummary(ctx context.Context, trackedWholesale []Pa
 		}
 	}
 
-	// Affiliate profiles indexed by account_id and code.
+	// Load only active affiliate_profiles (clicks, attributions, or ledger rows)
+	// so memory scales with active referrers rather than total registered accounts.
 	byAccount := map[string]*channelAffiliateAcc{}
 	byCode := map[string]*channelAffiliateAcc{}
 	{
-		rows, err := tx.QueryContext(ctx, `SELECT account_id, code, is_vanity, created_at_utc FROM affiliate_profiles`)
+		profileQuery := effectiveAttrCTE + `
+SELECT ap.account_id, ap.code, ap.is_vanity, ap.created_at_utc
+  FROM affiliate_profiles ap
+ WHERE EXISTS (
+     SELECT 1 FROM affiliate_click_counts cc
+      WHERE lower(cc.code) = lower(ap.code) AND cc.clicks > 0
+ ) OR EXISTS (
+     SELECT 1 FROM effective_attributions ea
+      WHERE ea.referrer_account_id = ap.account_id
+ ) OR EXISTS (
+     SELECT 1 FROM affiliate_ledger al
+      WHERE al.referrer_account_id = ap.account_id
+ )`
+		rows, err := tx.QueryContext(ctx, profileQuery)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: affiliate_profiles: %w", err)
 		}
@@ -360,13 +453,13 @@ func (s *Store) PartnerChannelSummary(ctx context.Context, trackedWholesale []Pa
 		}
 	}
 
-	// Attributed vs blocked signups grouped by referrer.
+	// Attributed vs blocked signups across link + checkout-only partner attributions.
 	{
-		rows, err := tx.QueryContext(ctx, `
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
 SELECT referrer_account_id,
        COALESCE(SUM(CASE WHEN blocked_reason = '' THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN blocked_reason <> '' THEN 1 ELSE 0 END), 0)
-  FROM affiliate_attributions
+  FROM effective_attributions
  GROUP BY referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: attributions: %w", err)
@@ -435,21 +528,21 @@ SELECT referrer_account_id,
 		}
 	}
 
-	// Crypto PAYG deposits: strictly status = 'credited' and excluding Stripe rows.
+	// Crypto PAYG deposits: strictly status = 'credited' and excluding Stripe rows (case-insensitive).
 	{
-		rows, err := tx.QueryContext(ctx, `
-SELECT aa.referrer_account_id,
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
+SELECT ea.referrer_account_id,
        COALESCE(SUM(p.amount_credits), 0)
   FROM prepaid_payments p
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = p.account_id
-   AND aa.blocked_reason = ''
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = p.account_id
+   AND ea.blocked_reason = ''
  WHERE p.status = 'credited'
    AND lower(COALESCE(p.payer, '')) <> 'stripe'
-   AND COALESCE(p.tx_hash, '') NOT LIKE 'stripe:%'
-   AND COALESCE(p.nonce, '') NOT LIKE 'stripe:%'
-   AND COALESCE(p.nonce, '') NOT LIKE 'tx:stripe:%'
- GROUP BY aa.referrer_account_id`)
+   AND lower(COALESCE(p.tx_hash, '')) NOT LIKE 'stripe:%'
+   AND lower(COALESCE(p.nonce, '')) NOT LIKE 'stripe:%'
+   AND lower(COALESCE(p.nonce, '')) NOT LIKE 'tx:stripe:%'
+ GROUP BY ea.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: crypto deposits: %w", err)
 		}
@@ -471,30 +564,43 @@ SELECT aa.referrer_account_id,
 		}
 	}
 
-	// Stripe PAYG deposits: read ONLY from prepaid_stripe_payments (never joined with prepaid_payments).
+	// Stripe PAYG deposits: read ONLY from prepaid_stripe_payments (never joined with prepaid_payments),
+	// subtracting non-overlapping open/lost disputes from prepaid_stripe_disputes.
+	stripeDisputeExpr := "0"
+	if hasStripeDisputes {
+		stripeDisputeExpr = `COALESCE((SELECT SUM(d.clawed_back_credits + d.shortfall_credits)
+                                        FROM prepaid_stripe_disputes d
+                                       WHERE d.payment_intent_id = sp.payment_intent_id
+                                         AND d.status IN ('open', 'lost')), 0)`
+	}
+	stripeNetExpr := `CASE WHEN sp.credited_credits > (CASE WHEN sp.refunded_credits > sp.refund_deferred_credits THEN sp.refunded_credits - sp.refund_deferred_credits ELSE 0 END + ` + stripeDisputeExpr + `)
+                           THEN sp.credited_credits - (CASE WHEN sp.refunded_credits > sp.refund_deferred_credits THEN sp.refunded_credits - sp.refund_deferred_credits ELSE 0 END + ` + stripeDisputeExpr + `)
+                           ELSE 0 END`
 	{
-		rows, err := tx.QueryContext(ctx, `
-SELECT aa.referrer_account_id,
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
+SELECT ea.referrer_account_id,
        COALESCE(SUM(sp.credited_credits), 0),
        COALESCE(SUM(sp.refunded_credits), 0),
-       COALESCE(SUM(CASE WHEN sp.credited_credits > sp.refunded_credits THEN sp.credited_credits - sp.refunded_credits ELSE 0 END), 0)
+       COALESCE(SUM(`+stripeDisputeExpr+`), 0),
+       COALESCE(SUM(`+stripeNetExpr+`), 0)
   FROM prepaid_stripe_payments sp
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = sp.account_id
-   AND aa.blocked_reason = ''
- GROUP BY aa.referrer_account_id`)
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = sp.account_id
+   AND ea.blocked_reason = ''
+ GROUP BY ea.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: stripe deposits: %w", err)
 		}
 		for rows.Next() {
 			var ref string
-			var gross, refunded, net int64
-			if err := rows.Scan(&ref, &gross, &refunded, &net); err != nil {
+			var gross, refunded, disputed, net int64
+			if err := rows.Scan(&ref, &gross, &refunded, &disputed, &net); err != nil {
 				rows.Close()
 				return PartnerChannelOverview{}, err
 			}
 			out.StripePAYGGrossCredits += gross
 			out.StripePAYGRefundedCredits += refunded
+			out.StripePAYGDisputedCredits += disputed
 			out.StripePAYGNetCredits += net
 			if acc, ok := byAccount[ref]; ok {
 				acc.row.StripePAYGNetCredits += net
@@ -506,26 +612,52 @@ SELECT aa.referrer_account_id,
 		}
 	}
 
-	// Unlimited invoice classification expressions.
-	trialInvExpr := `i.amount_cents <= 100`
-	paidInvExpr := `i.amount_cents > 100`
+	// Unlimited invoice classification matching partners.go & unlimited_plan.go:
+	// explicit invoice_kind takes precedence; legacy invoice_kind = '' falls back
+	// to amount_cents <= UnlimitedTrialFeeCents excluding ':seat:' charges.
+	seatChargeCheck := "0"
+	if hasPlanFeeCharges {
+		seatChargeCheck = `EXISTS(SELECT 1 FROM plan_fee_charges pfc WHERE pfc.id = i.charge_id AND instr(pfc.idempotency_key, ':seat:') > 0)`
+	}
+	trialInvExpr := fmt.Sprintf(`(i.amount_cents <= %d AND NOT (%s))`, UnlimitedTrialFeeCents, seatChargeCheck)
 	if hasInvoiceKindCol {
-		trialInvExpr = `(i.invoice_kind = 'trial' OR i.amount_cents <= 100)`
-		paidInvExpr = `(i.invoice_kind <> 'trial' AND i.amount_cents > 100)`
+		trialInvExpr = fmt.Sprintf(`(i.invoice_kind = 'trial' OR (i.invoice_kind = '' AND i.amount_cents <= %d AND NOT (%s)))`, UnlimitedTrialFeeCents, seatChargeCheck)
+	}
+	paidInvExpr := `(NOT (` + trialInvExpr + `))`
+
+	// Exclude refunded, disputed, or operator/webhook-revoked Unlimited invoices.
+	var voidClauses []string
+	if hasPlanFeeRevocations {
+		voidClauses = append(voidClauses, `EXISTS(SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = i.charge_id AND r.actor IN ('operator', 'stripe_webhook'))`)
+	}
+	var piVoidClauses []string
+	if hasStripeEvents {
+		piVoidClauses = append(piVoidClauses, `EXISTS(SELECT 1 FROM prepaid_stripe_events e WHERE e.payment_intent_id = i.payment_intent_id AND e.event_type IN ('charge.refunded', 'charge.dispute.created'))`)
+	}
+	if hasStripeDisputes {
+		piVoidClauses = append(piVoidClauses, `EXISTS(SELECT 1 FROM prepaid_stripe_disputes d WHERE d.payment_intent_id = i.payment_intent_id AND d.status IN ('open', 'lost'))`)
+	}
+	if len(piVoidClauses) > 0 {
+		voidClauses = append(voidClauses, `(COALESCE(i.payment_intent_id, '') <> '' AND (`+strings.Join(piVoidClauses, " OR ")+`))`)
+	}
+	invNotVoidExpr := "1"
+	if len(voidClauses) > 0 {
+		invNotVoidExpr = `(NOT (` + strings.Join(voidClauses, " OR ") + `))`
 	}
 
-	// Unlimited trial vs paid invoice revenue (only charge_id > 0 settled invoices).
+	// Unlimited trial vs paid invoice revenue (settled charge_id > 0, non-voided).
 	{
-		rows, err := tx.QueryContext(ctx, `
-SELECT aa.referrer_account_id,
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
+SELECT ea.referrer_account_id,
        COALESCE(SUM(CASE WHEN `+trialInvExpr+` THEN i.amount_cents ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN `+paidInvExpr+` THEN i.amount_cents ELSE 0 END), 0)
   FROM unlimited_subscription_invoices i
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = i.account_id
-   AND aa.blocked_reason = ''
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = i.account_id
+   AND ea.blocked_reason = ''
  WHERE i.charge_id > 0
- GROUP BY aa.referrer_account_id`)
+   AND `+invNotVoidExpr+`
+ GROUP BY ea.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: unlimited invoices: %w", err)
 		}
@@ -549,40 +681,37 @@ SELECT aa.referrer_account_id,
 		}
 	}
 
-	// Unlimited accounts: active paid takes precedence over trial per account.
+	// Unlimited accounts driven from effective_attributions (no full-table UNION).
+	// Active paid takes precedence over trial per account; incomplete trials are excluded.
 	{
-		rows, err := tx.QueryContext(ctx, `
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
 SELECT x.referrer_account_id,
        COALESCE(SUM(CASE WHEN x.is_active_paid = 1 THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN x.is_active_paid = 0 AND x.has_trial = 1 THEN 1 ELSE 0 END), 0)
   FROM (
-    SELECT aa.referrer_account_id,
-           acct.account_id,
+    SELECT ea.referrer_account_id,
            CASE WHEN EXISTS(
                SELECT 1 FROM unlimited_subscriptions u
-                WHERE u.account_id = acct.account_id
+                WHERE u.account_id = ea.referred_account_id
                   AND u.status = 'active'
                   AND u.mode IN ('monthly','annual')
            ) THEN 1 ELSE 0 END AS is_active_paid,
            CASE WHEN EXISTS(
                SELECT 1 FROM unlimited_subscriptions u
-                WHERE u.account_id = acct.account_id
+                WHERE u.account_id = ea.referred_account_id
                   AND u.mode = 'trial'
+                  AND u.status <> 'incomplete'
            ) OR EXISTS(
                SELECT 1 FROM unlimited_subscription_invoices i
-                WHERE i.account_id = acct.account_id
+                WHERE i.account_id = ea.referred_account_id
                   AND i.charge_id > 0
+                  AND `+invNotVoidExpr+`
                   AND `+trialInvExpr+`
            ) THEN 1 ELSE 0 END AS has_trial
-      FROM (
-        SELECT account_id FROM unlimited_subscriptions
-        UNION
-        SELECT account_id FROM unlimited_subscription_invoices WHERE charge_id > 0
-      ) acct
-      JOIN affiliate_attributions aa
-        ON aa.referred_account_id = acct.account_id
-       AND aa.blocked_reason = ''
+      FROM effective_attributions ea
+     WHERE ea.blocked_reason = ''
   ) x
+ WHERE x.is_active_paid = 1 OR x.has_trial = 1
  GROUP BY x.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: unlimited accounts: %w", err)
@@ -607,35 +736,38 @@ SELECT x.referrer_account_id,
 		}
 	}
 
-	// Unique paying buyers across crypto PAYG, net-positive Stripe PAYG, and paid Unlimited invoices.
+	// Unique paying buyers across crypto PAYG, net-positive Stripe PAYG (after disputes),
+	// and non-voided positive-amount paid Unlimited invoices.
 	{
-		rows, err := tx.QueryContext(ctx, `
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
 SELECT referrer_account_id, COUNT(DISTINCT account_id)
   FROM (
-    SELECT aa.referrer_account_id, p.account_id
+    SELECT ea.referrer_account_id, p.account_id
       FROM prepaid_payments p
-      JOIN affiliate_attributions aa
-        ON aa.referred_account_id = p.account_id
-       AND aa.blocked_reason = ''
+      JOIN effective_attributions ea
+        ON ea.referred_account_id = p.account_id
+       AND ea.blocked_reason = ''
      WHERE p.status = 'credited'
        AND lower(COALESCE(p.payer, '')) <> 'stripe'
-       AND COALESCE(p.tx_hash, '') NOT LIKE 'stripe:%'
-       AND COALESCE(p.nonce, '') NOT LIKE 'stripe:%'
-       AND COALESCE(p.nonce, '') NOT LIKE 'tx:stripe:%'
+       AND lower(COALESCE(p.tx_hash, '')) NOT LIKE 'stripe:%'
+       AND lower(COALESCE(p.nonce, '')) NOT LIKE 'stripe:%'
+       AND lower(COALESCE(p.nonce, '')) NOT LIKE 'tx:stripe:%'
     UNION
-    SELECT aa.referrer_account_id, sp.account_id
+    SELECT ea.referrer_account_id, sp.account_id
       FROM prepaid_stripe_payments sp
-      JOIN affiliate_attributions aa
-        ON aa.referred_account_id = sp.account_id
-       AND aa.blocked_reason = ''
-     WHERE sp.credited_credits > sp.refunded_credits
+      JOIN effective_attributions ea
+        ON ea.referred_account_id = sp.account_id
+       AND ea.blocked_reason = ''
+     WHERE (`+stripeNetExpr+`) > 0
     UNION
-    SELECT aa.referrer_account_id, i.account_id
+    SELECT ea.referrer_account_id, i.account_id
       FROM unlimited_subscription_invoices i
-      JOIN affiliate_attributions aa
-        ON aa.referred_account_id = i.account_id
-       AND aa.blocked_reason = ''
+      JOIN effective_attributions ea
+        ON ea.referred_account_id = i.account_id
+       AND ea.blocked_reason = ''
      WHERE i.charge_id > 0
+       AND i.amount_cents > 0
+       AND `+invNotVoidExpr+`
        AND `+paidInvExpr+`
   ) buyers
  GROUP BY referrer_account_id`)
@@ -662,14 +794,14 @@ SELECT referrer_account_id, COUNT(DISTINCT account_id)
 
 	// Unspent deposit balances for attributed accounts.
 	{
-		rows, err := tx.QueryContext(ctx, `
-SELECT aa.referrer_account_id,
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
+SELECT ea.referrer_account_id,
        COALESCE(SUM(CASE WHEN pb.paid_credits > pb.spent_credits THEN pb.paid_credits - pb.spent_credits ELSE 0 END), 0)
   FROM prepaid_balances pb
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = pb.account_id
-   AND aa.blocked_reason = ''
- GROUP BY aa.referrer_account_id`)
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = pb.account_id
+   AND ea.blocked_reason = ''
+ GROUP BY ea.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: prepaid balances: %w", err)
 		}
@@ -693,15 +825,15 @@ SELECT aa.referrer_account_id,
 
 	// Promo balances for attributed accounts.
 	{
-		rows, err := tx.QueryContext(ctx, `
-SELECT aa.referrer_account_id,
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
+SELECT ea.referrer_account_id,
        COALESCE(SUM(pcb.granted_credits), 0),
        COALESCE(SUM(pcb.spent_credits), 0)
   FROM promo_credit_balances pcb
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = pcb.account_id
-   AND aa.blocked_reason = ''
- GROUP BY aa.referrer_account_id`)
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = pcb.account_id
+   AND ea.blocked_reason = ''
+ GROUP BY ea.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: promo balances: %w", err)
 		}
@@ -726,12 +858,12 @@ SELECT aa.referrer_account_id,
 
 	// Promo burn from promo_credit_charges (if table exists).
 	if hasPromoCharges {
-		rows, err := tx.QueryContext(ctx, `
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
 SELECT COALESCE(SUM(pcc.promo_credits), 0)
   FROM promo_credit_charges pcc
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = pcc.account_id
-   AND aa.blocked_reason = ''`)
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = pcc.account_id
+   AND ea.blocked_reason = ''`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: promo burn: %w", err)
 		}
@@ -747,11 +879,14 @@ SELECT COALESCE(SUM(pcc.promo_credits), 0)
 		}
 	}
 
-	// Routed prepaid spend + #592 member_discount_bps vs legacy wholesale_applied split.
+	// Routed prepaid spend + mutually-exclusive #592 split:
+	// standard_payg + member_tier + legacy_wholesale + unlimited_spend + free_access_spend == routed_spend.
 	{
 		mdExpr := "0"
+		holdsJoin := ""
 		if hasMemberDiscountCol {
 			mdExpr = "COALESCE(rh.member_discount_bps, 0)"
+			holdsJoin = "LEFT JOIN routed_holds rh ON rh.hold_id = rbc.hold_id"
 		}
 		unlimExpr := "0"
 		if hasUnlimitedAppliedCol {
@@ -761,26 +896,28 @@ SELECT COALESCE(SUM(pcc.promo_credits), 0)
 		if hasFreeAccessAppliedCol {
 			freeExpr = "rbc.free_access_applied"
 		}
-		rows, err := tx.QueryContext(ctx, `
-SELECT aa.referrer_account_id,
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
+SELECT ea.referrer_account_id,
        COALESCE(SUM(rbc.gross_credits), 0),
-       COALESCE(SUM(CASE WHEN rbc.wholesale_applied = 0 AND `+mdExpr+` = 0 AND `+unlimExpr+` = 0 AND `+freeExpr+` = 0 THEN rbc.gross_credits ELSE 0 END), 0),
-       COALESCE(SUM(CASE WHEN `+mdExpr+` > 0 THEN rbc.gross_credits ELSE 0 END), 0),
-       COALESCE(SUM(CASE WHEN rbc.wholesale_applied = 1 AND `+mdExpr+` = 0 THEN rbc.gross_credits ELSE 0 END), 0)
+       COALESCE(SUM(CASE WHEN `+unlimExpr+` = 0 AND `+freeExpr+` = 0 AND rbc.wholesale_applied = 0 AND `+mdExpr+` = 0 THEN rbc.gross_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN `+unlimExpr+` = 0 AND `+freeExpr+` = 0 AND `+mdExpr+` > 0 THEN rbc.gross_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN `+unlimExpr+` = 0 AND `+freeExpr+` = 0 AND rbc.wholesale_applied = 1 AND `+mdExpr+` = 0 THEN rbc.gross_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN `+unlimExpr+` = 1 THEN rbc.gross_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN `+unlimExpr+` = 0 AND `+freeExpr+` = 1 THEN rbc.gross_credits ELSE 0 END), 0)
   FROM routed_billing_charges rbc
-  LEFT JOIN routed_holds rh ON rh.hold_id = rbc.hold_id
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = rbc.account_id
-   AND aa.blocked_reason = ''
+  `+holdsJoin+`
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = rbc.account_id
+   AND ea.blocked_reason = ''
  WHERE rbc.funding = 'prepaid'
- GROUP BY aa.referrer_account_id`)
+ GROUP BY ea.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: routed spend: %w", err)
 		}
 		for rows.Next() {
 			var ref string
-			var total, stdPAYG, memberTier, legacyWS int64
-			if err := rows.Scan(&ref, &total, &stdPAYG, &memberTier, &legacyWS); err != nil {
+			var total, stdPAYG, memberTier, legacyWS, unlimSpend, freeSpend int64
+			if err := rows.Scan(&ref, &total, &stdPAYG, &memberTier, &legacyWS, &unlimSpend, &freeSpend); err != nil {
 				rows.Close()
 				return PartnerChannelOverview{}, err
 			}
@@ -788,8 +925,11 @@ SELECT aa.referrer_account_id,
 			out.StandardPAYGCredits += stdPAYG
 			out.MemberTierCredits += memberTier
 			out.LegacyWholesaleCredits += legacyWS
+			out.UnlimitedSpendCredits += unlimSpend
+			out.FreeAccessSpendCredits += freeSpend
 			if acc, ok := byAccount[ref]; ok {
 				acc.row.RoutedSpendCredits += total
+				acc.row.StandardPAYGCredits += stdPAYG
 				acc.row.MemberTierCredits += memberTier
 				acc.row.LegacyWholesaleCredits += legacyWS
 			}
@@ -802,15 +942,15 @@ SELECT aa.referrer_account_id,
 
 	// Media prepaid spend.
 	{
-		rows, err := tx.QueryContext(ctx, `
-SELECT aa.referrer_account_id,
+		rows, err := tx.QueryContext(ctx, effectiveAttrCTE+`
+SELECT ea.referrer_account_id,
        COALESCE(SUM(mbc.gross_credits), 0)
   FROM media_billing_charges mbc
-  JOIN affiliate_attributions aa
-    ON aa.referred_account_id = mbc.account_id
-   AND aa.blocked_reason = ''
+  JOIN effective_attributions ea
+    ON ea.referred_account_id = mbc.account_id
+   AND ea.blocked_reason = ''
  WHERE mbc.funding = 'prepaid'
- GROUP BY aa.referrer_account_id`)
+ GROUP BY ea.referrer_account_id`)
 		if err != nil {
 			return PartnerChannelOverview{}, fmt.Errorf("partner channel: media spend: %w", err)
 		}
@@ -852,14 +992,16 @@ SELECT aa.referrer_account_id,
 		}
 		return affiliates[i].Code < affiliates[j].Code
 	})
+	out.AffiliatesTotal = len(affiliates)
 	if len(affiliates) > PartnerChannelMaxAffiliates {
+		out.AffiliatesTruncated = true
 		affiliates = affiliates[:PartnerChannelMaxAffiliates]
 	}
 	out.Affiliates = affiliates
 
 	// Wholesale & house-pool accounts (batched queries + memberDepositsTx/memberStatusAt).
 	if len(wholesaleSpecs) > 0 {
-		wsRows, err := loadPartnerChannelWholesaleTx(ctx, tx, wholesaleSpecs, hasKeyBudgets, hasPlanSubs, now)
+		wsRows, err := loadPartnerChannelWholesaleTx(ctx, tx, wholesaleSpecs, hasKeyBudgets, hasPlanSubs, hasPromoCharges, hasUnlimitedAppliedCol, hasFreeAccessAppliedCol, now)
 		if err != nil {
 			return PartnerChannelOverview{}, err
 		}
@@ -875,6 +1017,9 @@ func loadPartnerChannelWholesaleTx(
 	specs []PartnerWholesaleAccountSpec,
 	hasKeyBudgets bool,
 	hasPlanSubs bool,
+	hasPromoCharges bool,
+	hasUnlimitedAppliedCol bool,
+	hasFreeAccessAppliedCol bool,
 	now time.Time,
 ) ([]PartnerChannelWholesaleRow, error) {
 	acctIDs := make([]string, len(specs))
@@ -919,6 +1064,9 @@ func loadPartnerChannelWholesaleTx(
 				return nil, err
 			}
 			r := rowsByID[id]
+			if r == nil {
+				continue
+			}
 			r.Found = true
 			r.PaidCredits = paid
 			r.SpentCredits = spent
@@ -944,6 +1092,10 @@ func loadPartnerChannelWholesaleTx(
 				return nil, err
 			}
 			r := rowsByID[id]
+			if r == nil {
+				continue
+			}
+			r.Found = true
 			r.PromoGrantedCredits = granted
 			r.PromoSpentCredits = spent
 		}
@@ -966,6 +1118,9 @@ func loadPartnerChannelWholesaleTx(
 				return nil, err
 			}
 			r := rowsByID[id]
+			if r == nil {
+				continue
+			}
 			r.Found = true
 			r.LegacyPlanTier = tier
 			r.LegacyPlanStatus = status
@@ -994,12 +1149,15 @@ SELECT account_id, key_id, budget_credits, spent_credits, budget_interval, budge
 				rows.Close()
 				return nil, err
 			}
+			r := rowsByID[id]
+			if r == nil {
+				continue
+			}
 			var budgetPtr *int64
 			if budget.Valid {
 				v := budget.Int64
 				budgetPtr = &v
 			}
-			r := rowsByID[id]
 			r.Found = true
 			r.KeyBudgets = append(r.KeyBudgets, PartnerChannelKeyBudget{
 				KeyID:                keyID,
@@ -1015,30 +1173,57 @@ SELECT account_id, key_id, budget_credits, spent_credits, budget_interval, budge
 		}
 	}
 
-	// Current UTC month routed spend per account & normalized model.
+	// Current UTC month routed spend per account & canonical model, excluding
+	// unlimited_applied and free_access_applied. Cash spend (for rebates) also
+	// subtracts promo_credit_charges.promo_credits.
 	monthRoutedByModel := make(map[string]map[string]int64, len(specs))
+	monthRoutedCashTotal := make(map[string]int64, len(specs))
 	monthArgs := append(append([]any{}, args...), monthFrom, monthTo)
 	{
+		var filterParts []string
+		if hasUnlimitedAppliedCol {
+			filterParts = append(filterParts, "rbc.unlimited_applied = 0")
+		}
+		if hasFreeAccessAppliedCol {
+			filterParts = append(filterParts, "rbc.free_access_applied = 0")
+		}
+		extraWhere := ""
+		if len(filterParts) > 0 {
+			extraWhere = " AND " + strings.Join(filterParts, " AND ")
+		}
+		promoJoin := ""
+		cashExpr := "rbc.gross_credits"
+		if hasPromoCharges {
+			promoJoin = `LEFT JOIN promo_credit_charges pcc ON pcc.account_id = rbc.account_id AND pcc.request_id = rbc.request_id AND pcc.source_type = 'routed'`
+			cashExpr = `CASE WHEN rbc.gross_credits > COALESCE(pcc.promo_credits, 0) THEN rbc.gross_credits - COALESCE(pcc.promo_credits, 0) ELSE 0 END`
+		}
 		rows, err := tx.QueryContext(ctx, `
-SELECT account_id, lower(model), lower(normalized_model), COALESCE(SUM(gross_credits), 0)
-  FROM routed_billing_charges
- WHERE account_id IN (`+ph+`)
-   AND funding = 'prepaid'
-   AND day >= ?
-   AND day < ?
- GROUP BY account_id, lower(model), lower(normalized_model)`, monthArgs...)
+SELECT rbc.account_id, lower(rbc.model), lower(rbc.normalized_model),
+       COALESCE(SUM(rbc.gross_credits), 0),
+       COALESCE(SUM(`+cashExpr+`), 0)
+  FROM routed_billing_charges rbc
+  `+promoJoin+`
+ WHERE rbc.account_id IN (`+ph+`)
+   AND rbc.funding = 'prepaid'
+   AND rbc.day >= ?
+   AND rbc.day < ?`+extraWhere+`
+ GROUP BY rbc.account_id, lower(rbc.model), lower(rbc.normalized_model)`, monthArgs...)
 		if err != nil {
 			return nil, fmt.Errorf("partner channel: wholesale routed spend: %w", err)
 		}
 		for rows.Next() {
 			var id, rawModel, normModel string
-			var credits int64
-			if err := rows.Scan(&id, &rawModel, &normModel, &credits); err != nil {
+			var grossCredits, cashCredits int64
+			if err := rows.Scan(&id, &rawModel, &normModel, &grossCredits, &cashCredits); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			r := rowsByID[id]
-			r.MonthRoutedSpendCredits += credits
+			if r == nil {
+				continue
+			}
+			r.MonthRoutedSpendCredits += grossCredits
+			monthRoutedCashTotal[id] += cashCredits
 			if monthRoutedByModel[id] == nil {
 				monthRoutedByModel[id] = map[string]int64{}
 			}
@@ -1049,7 +1234,7 @@ SELECT account_id, lower(model), lower(normalized_model), COALESCE(SUM(gross_cre
 			if norm := strings.ToLower(strings.TrimSpace(NormalizeModelKey(key))); norm != "" {
 				key = norm
 			}
-			monthRoutedByModel[id][key] += credits
+			monthRoutedByModel[id][key] += cashCredits
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -1057,29 +1242,43 @@ SELECT account_id, lower(model), lower(normalized_model), COALESCE(SUM(gross_cre
 		}
 	}
 
-	// Current UTC month media spend per account & model.
+	// Current UTC month media spend per account & model; cash spend subtracts promo_credits.
 	monthMediaByModel := make(map[string]map[string]int64, len(specs))
+	monthMediaCashTotal := make(map[string]int64, len(specs))
 	{
+		promoJoin := ""
+		cashExpr := "mbc.gross_credits"
+		if hasPromoCharges {
+			promoJoin = `LEFT JOIN promo_credit_charges pcc ON pcc.account_id = mbc.account_id AND pcc.request_id = mbc.request_id AND pcc.source_type = 'media'`
+			cashExpr = `CASE WHEN mbc.gross_credits > COALESCE(pcc.promo_credits, 0) THEN mbc.gross_credits - COALESCE(pcc.promo_credits, 0) ELSE 0 END`
+		}
 		rows, err := tx.QueryContext(ctx, `
-SELECT account_id, lower(model), COALESCE(SUM(gross_credits), 0)
-  FROM media_billing_charges
- WHERE account_id IN (`+ph+`)
-   AND funding = 'prepaid'
-   AND day >= ?
-   AND day < ?
- GROUP BY account_id, lower(model)`, monthArgs...)
+SELECT mbc.account_id, lower(mbc.model),
+       COALESCE(SUM(mbc.gross_credits), 0),
+       COALESCE(SUM(`+cashExpr+`), 0)
+  FROM media_billing_charges mbc
+  `+promoJoin+`
+ WHERE mbc.account_id IN (`+ph+`)
+   AND mbc.funding = 'prepaid'
+   AND mbc.day >= ?
+   AND mbc.day < ?
+ GROUP BY mbc.account_id, lower(mbc.model)`, monthArgs...)
 		if err != nil {
 			return nil, fmt.Errorf("partner channel: wholesale media spend: %w", err)
 		}
 		for rows.Next() {
 			var id, rawModel string
-			var credits int64
-			if err := rows.Scan(&id, &rawModel, &credits); err != nil {
+			var grossCredits, cashCredits int64
+			if err := rows.Scan(&id, &rawModel, &grossCredits, &cashCredits); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			r := rowsByID[id]
-			r.MonthMediaSpendCredits += credits
+			if r == nil {
+				continue
+			}
+			r.MonthMediaSpendCredits += grossCredits
+			monthMediaCashTotal[id] += cashCredits
 			if monthMediaByModel[id] == nil {
 				monthMediaByModel[id] = map[string]int64{}
 			}
@@ -1087,7 +1286,7 @@ SELECT account_id, lower(model), COALESCE(SUM(gross_credits), 0)
 			if key == "" {
 				key = rawModel
 			}
-			monthMediaByModel[id][key] += credits
+			monthMediaByModel[id][key] += cashCredits
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -1105,7 +1304,7 @@ SELECT account_id, lower(model), COALESCE(SUM(gross_credits), 0)
 
 		var eligible int64
 		if sp.RebateModel == "" {
-			eligible = out[i].MonthRoutedSpendCredits + out[i].MonthMediaSpendCredits
+			eligible = monthRoutedCashTotal[sp.AccountID] + monthMediaCashTotal[sp.AccountID]
 		} else {
 			normKey := strings.ToLower(strings.TrimSpace(NormalizeModelKey(sp.RebateModel)))
 			if normKey == "" {

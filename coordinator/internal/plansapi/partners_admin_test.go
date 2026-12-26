@@ -143,11 +143,17 @@ func TestPartnersAdminChannelRoute(t *testing.T) {
 		t.Fatalf("wrong auth: %d", rec.Code)
 	}
 
-	// Strictly GET only.
+	// Strictly GET only (including mixed-case channel guard).
 	for _, method := range []string{http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete} {
 		if rec := do(method, AdminPartnersPath+"/channel", "op-secret"); rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s /channel: %d %s", method, rec.Code, rec.Body)
 		}
+	}
+	if rec := do(http.MethodPatch, AdminPartnersPath+"/CHANNEL", "op-secret"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PATCH /CHANNEL: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodGet, AdminPartnersPath+"/channel/extra", "op-secret"); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /channel/extra: %d %s", rec.Code, rec.Body)
 	}
 
 	// Invalid query params rejected with 400 invalid_wholesale_account.
@@ -155,11 +161,17 @@ func TestPartnersAdminChannelRoute(t *testing.T) {
 	for i := range tooMany {
 		tooMany[i] = fmt.Sprintf("acct_extra_%d", i)
 	}
+	tooManyDups := make([]string, maxWholesaleQueryTokens+1)
+	for i := range tooManyDups {
+		tooManyDups[i] = "acct_dup"
+	}
 	for _, path := range []string{
 		AdminPartnersPath + "/channel?wholesale_accounts=",
 		AdminPartnersPath + "/channel?wholesale_accounts=acct_ok,",
 		AdminPartnersPath + "/channel?wholesale_accounts=bad%20id",
+		AdminPartnersPath + "/channel?wholesale_accounts=bad%ZZ",
 		AdminPartnersPath + "/channel?wholesale_accounts=" + strings.Join(tooMany, ","),
+		AdminPartnersPath + "/channel?wholesale_accounts=" + strings.Join(tooManyDups, ","),
 	} {
 		rec := do(http.MethodGet, path, "op-secret")
 		if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte(`"invalid_wholesale_account"`)) {

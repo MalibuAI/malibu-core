@@ -63,4 +63,10 @@ func TestPartnersConfigWholesaleValidation(t *testing.T) {
 			t.Errorf("%s: expected validation error", name)
 		}
 	}
+	// Verify top-level Config.Validate() enforces Partners.Validate().
+	top := validTestConfig()
+	top.Partners.WholesaleAccounts = []PartnerWholesaleAccountConfig{{AccountID: "bad id!"}}
+	if err := top.Validate(); err == nil || !strings.Contains(err.Error(), "partners.wholesale_accounts") {
+		t.Fatalf("expected Config.Validate to reject invalid partners.wholesale_accounts, got: %v", err)
+	}
 }

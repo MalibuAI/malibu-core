@@ -633,6 +633,10 @@ function sha256File(p) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Builtins that load or run other code; a pinned signer may not import them. */
+const LOADER_BUILTINS = new Set(['node:vm', 'node:module', 'node:worker_threads', 'node:child_process', 'node:inspector', 'node:wasi']);
+const DYNAMIC_LOAD_RE = /\bimport\s*\(|\brequire\s*\(|createRequire|\beval\s*\(|\bFunction\s*\(|process\.(?:binding|dlopen|_linkedBinding)|WebAssembly/;
+
 /** Verifier and signer get no credentials: PATH, HOME and LANG only. */
 function localEnv() {
   return { PATH: process.env.PATH, HOME: process.env.HOME || os.homedir(), LANG: 'C' };
@@ -703,11 +707,14 @@ export async function runPublish(opts, log) {
       if (sha256File(path.join(wt, rel)) !== want) {
         fail(EXIT.PUBLISH, `${rel} on origin/main is not the version pinned in enclave_release_gate.mjs; review it and bump SIGNER_SHA256`);
       }
-      // The signer sees the key path: everything it loads must be pinned too (node: builtins aside).
+      // The sha256 pins are the control: the signer sees the key path, so only reviewed bytes run.
+      // As a backstop, a pinned script may load only node: builtins (no code loaders) and other
+      // pinned scripts, through static imports; any dynamic loading refuses.
       const src = fs.readFileSync(path.join(wt, rel), 'utf8');
-      for (const m of src.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]/g)) {
-        const spec = m[1];
-        if (spec.startsWith('node:')) continue;
+      if (DYNAMIC_LOAD_RE.test(src)) fail(EXIT.PUBLISH, `${rel} loads code dynamically; refusing to hand it the signing key`);
+      for (const m of src.matchAll(/\bfrom\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]/g)) {
+        const spec = m[1] || m[2];
+        if (spec.startsWith('node:') && !LOADER_BUILTINS.has(spec)) continue;
         const dep = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec));
         if (!spec.startsWith('./') || !Object.hasOwn(pins, dep)) {
           fail(EXIT.PUBLISH, `${rel} loads ${spec}, which is not pinned; refusing to hand it the signing key`);

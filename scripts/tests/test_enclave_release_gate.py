@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,12 +14,15 @@ from pathlib import Path
 
 from scripts.tests.enclave_manifest_fixture import (
     CONFINEMENT,
+    STUB_SIGNER,
     INSTANCE,
     MANIFEST,
     REFERENCE_PATH,
     ManifestFixture,
     app_compose_bytes,
     attestation_bundle,
+    fake_malibu,
+    publish_stubs,
     release,
     worker_info,
 )
@@ -253,6 +258,95 @@ class HelperTest(unittest.TestCase):
                           url="https://malibu.tech/.well-known/" + MANIFEST)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("accepted only with a loopback --manifest-url", proc.stderr)
+
+
+class HelperPublishTest(unittest.TestCase):
+    """publish against a fake MalibuAI/malibu clone, a stub signer and a stub gh."""
+
+    def setUp(self) -> None:
+        self.fx = ManifestFixture()
+        self.addCleanup(self.fx.close)
+        self.info, self.compose = worker_info()
+        self.fx.extra["/prpc/Worker.Info"] = self.info
+        self.fx.publish([release("ab" * 32)])
+        self.root = Path(tempfile.mkdtemp())
+        self.gh_log = self.root / "gh.log"
+
+    def gh(self, rc: int = 0) -> Path:
+        gh = self.root / f"gh{rc}"
+        gh.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{self.gh_log}'\n"
+                      + ("echo https://github.com/MalibuAI/malibu/pull/990\n" if rc == 0 else f"exit {rc}\n"))
+        gh.chmod(0o755)
+        return gh
+
+    def publish(self, signer: str = STUB_SIGNER, gh_rc: int = 0, pins: str | None = None) -> subprocess.CompletedProcess:
+        verifier, stub_pins = publish_stubs(self.root, 0, signer)
+        args = ["node", str(HELPER), "publish", "--manifest-url", self.fx.manifest_url,
+                "--target-url", f"{self.fx.origin}/prpc/Worker.Info", "--expect-instance-id", INSTANCE,
+                "--reference", str(REFERENCE_PATH), "--commit", "2" * 40, "--malibu-repo", str(self.root / "malibu"),
+                "--app-compose-verifier", str(verifier), "--test-app-compose-verifier", str(verifier),
+                "--test-signer-pins", pins or stub_pins, "--gh-bin", str(self.gh(gh_rc)), "--no-wait",
+                *self.fx.helper_keys()]
+        env = {**os.environ, "MALIBU_RELEASE_SIGNING_KEY_FILE": str(self.fx.release_key)}
+        return subprocess.run(args, capture_output=True, text=True, timeout=120, env=env)
+
+    def remote_branches(self) -> str:
+        return subprocess.run(["git", "--git-dir", str(self.root / "origin.git"), "branch"],
+                              capture_output=True, text=True).stdout
+
+    def test_publish_signs_and_opens_a_pr(self) -> None:
+        fake_malibu(self.fx, self.root)
+        proc = self.publish()
+        # --no-wait: the PR is open but the site does not list the target yet.
+        self.assertEqual(proc.returncode, 10, proc.stderr + proc.stdout)
+        self.assertIn("signed manifest v6 lists the target as current", proc.stdout + proc.stderr)
+        self.assertIn("pr create -R MalibuAI/malibu", self.gh_log.read_text())
+        self.assertIn("enclave-release/", self.remote_branches())
+        self.assertNotIn(str(self.fx.release_key), proc.stdout + proc.stderr)
+
+    def test_publish_refuses_a_signer_that_is_not_pinned(self) -> None:
+        fake_malibu(self.fx, self.root)
+        proc = self.publish(pins=f"scripts/sign-enclave-releases.mjs={'0' * 64}")
+        self.assertEqual(proc.returncode, 12)
+        self.assertIn("not the version pinned", proc.stderr)
+        for loader in ("const m = await import('./x.mjs');\n", "import vm from 'node:vm';\n"):
+            with self.subTest(loader=loader):
+                shutil.rmtree(self.root / "malibu"); shutil.rmtree(self.root / "origin.git")
+                fake_malibu(self.fx, self.root, loader + STUB_SIGNER)
+                proc = self.publish(signer=loader + STUB_SIGNER)
+                self.assertEqual(proc.returncode, 12)
+                self.assertIn("refusing to hand it the signing key", proc.stderr)
+        self.assertFalse(self.gh_log.exists())
+
+    def test_publish_refuses_a_main_behind_the_site(self) -> None:
+        fake_malibu(self.fx, self.root)
+        self.fx.publish([release("ab" * 32)], version=9)
+        proc = self.publish()
+        self.assertEqual(proc.returncode, 12)
+        self.assertIn("origin/main holds manifest v5 but the site serves v9", proc.stderr)
+
+    def test_publish_refuses_a_signed_result_that_drops_the_live_current(self) -> None:
+        dropping = STUB_SIGNER.replace("...rest];", "];")
+        fake_malibu(self.fx, self.root, dropping)
+        proc = self.publish(signer=dropping)
+        self.assertEqual(proc.returncode, 12, proc.stderr)
+        self.assertNotIn("enclave-release/", self.remote_branches())
+        self.assertFalse(self.gh_log.exists())
+
+    def test_publish_refuses_unexpected_changed_files(self) -> None:
+        extra = STUB_SIGNER + "fs.writeFileSync(`${out}/extra.txt`, 'x');\n"
+        fake_malibu(self.fx, self.root, extra)
+        proc = self.publish(signer=extra)
+        self.assertEqual(proc.returncode, 12, proc.stderr)
+        self.assertNotIn("enclave-release/", self.remote_branches())
+
+    def test_publish_deletes_the_pushed_branch_when_the_pr_fails(self) -> None:
+        fake_malibu(self.fx, self.root)
+        proc = self.publish(gh_rc=1)
+        self.assertEqual(proc.returncode, 12, proc.stderr)
+        self.assertNotIn("enclave-release/", self.remote_branches())
+        wts = subprocess.run(["git", "-C", str(self.root / "malibu"), "worktree", "list"], capture_output=True, text=True).stdout
+        self.assertEqual(len(wts.strip().splitlines()), 1, wts)
 
 
 if __name__ == "__main__":

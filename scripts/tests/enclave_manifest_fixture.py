@@ -186,3 +186,60 @@ class ManifestFixture:
         self.srv.shutdown()
         self.srv.server_close()
         self._tmp.cleanup()
+
+
+# Stand-in for MalibuAI/malibu scripts/sign-enclave-releases.mjs --add-release
+# (that script pins the real key; its own tests cover it).
+STUB_SIGNER = r"""
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+const a = process.argv.slice(2);
+const v = (f) => a[a.indexOf(f) + 1];
+const out = v('--out');
+const file = `${out}/malibu-enclave-releases.json`;
+const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+const denyFile = `${out}/malibu-enclave-denylist.json`;
+const revoked = fs.existsSync(denyFile) ? JSON.parse(fs.readFileSync(denyFile, 'utf8')).revoked : [];
+const rest = m.releases.filter((r) => r.compose_hash !== v('--compose-hash') && !revoked.includes(r.compose_hash))
+  .map((r) => ({ ...r, role: r.role === 'current' ? 'previous' : r.role }));
+m.releases = [{ compose_hash: v('--compose-hash'), role: 'current', malibu_core_commit: v('--commit'),
+  confinement_hashes: [v('--confinement-hash')] }, ...rest];
+m.version += 1;
+m.issued_at = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+const bytes = Buffer.from(JSON.stringify(m) + '\n');
+fs.writeFileSync(file, bytes);
+fs.writeFileSync(`${file}.sig`, crypto.sign(null, bytes, crypto.createPrivateKey(fs.readFileSync(v('--key')))));
+"""
+
+
+def fake_malibu(fx: "ManifestFixture", root: Path, signer: str = STUB_SIGNER) -> Path:
+    """A local MalibuAI/malibu clone whose origin URL is the GitHub one, rewritten to a local bare repo."""
+    origin = root / "origin.git"
+    work = root / "malibu"
+    git = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)  # noqa: E731
+    git("init", "--quiet", "--bare", "-b", "main", str(origin))
+    git("init", "--quiet", "-b", "main", str(work))
+    for k, v in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        git("config", k, v, cwd=work)
+    wk = work / "public" / ".well-known"
+    wk.mkdir(parents=True)
+    for name in (MANIFEST, f"{MANIFEST}.sig", DENYLIST, f"{DENYLIST}.sig"):
+        if (fx.www / name).exists():
+            (wk / name).write_bytes((fx.www / name).read_bytes())
+    (work / "scripts").mkdir()
+    (work / "scripts" / "sign-enclave-releases.mjs").write_text(signer)
+    git("add", "-A", cwd=work)
+    git("commit", "--quiet", "-m", "init", cwd=work)
+    git("remote", "add", "origin", "https://github.com/MalibuAI/malibu.git", cwd=work)
+    git("config", f"url.{origin}.insteadOf", "https://github.com/MalibuAI/malibu.git", cwd=work)
+    git("push", "--quiet", "origin", "main", cwd=work)
+    return origin
+
+
+def publish_stubs(root: Path, verifier_rc: int = 0, signer: str = STUB_SIGNER) -> tuple[Path, str]:
+    """A stub verify_app_compose.py exiting verifier_rc, and the signer pin for the stub signer."""
+    verifier = root / f"verify_stub_{verifier_rc}.py"
+    verifier.write_text("import sys, json\njson.load(open(sys.argv[1]))\n"
+                        "assert sys.argv[2:6] == ['--target', 'prod', '--commit', sys.argv[5]]\n"
+                        f"sys.exit({verifier_rc})\n")
+    return verifier, f"scripts/sign-enclave-releases.mjs={hashlib.sha256(signer.encode()).hexdigest()}"

@@ -190,6 +190,19 @@ func TestStoreCallsThePeerAfterTheHandover(t *testing.T) {
 	}
 }
 
+// nonAnswerSentinels lists auth/signup-only storage errors that are never
+// returned by Answers or SellerWrites. They stay out of wire.go:sentinels
+// because contractHash hashes sentinels into handoff.Contract, so keeping them
+// excluded preserves live zero-wait handoff parity.
+var nonAnswerSentinels = map[string]bool{
+	"ErrAccountInactive":      true,
+	"ErrAccountLinkAmbiguous": true,
+	"ErrAppleTokenReused":     true,
+	"ErrEmailCodeInvalid":     true,
+	"ErrEmailCodeExpired":     true,
+	"ErrEmailCodeLocked":      true,
+}
+
 func TestSentinelsAreComplete(t *testing.T) {
 	files, err := filepath.Glob("../*.go")
 	if err != nil || len(files) == 0 {
@@ -215,7 +228,14 @@ func TestSentinelsAreComplete(t *testing.T) {
 				return true
 			}
 			found++
-			if text := strings.Trim(lit.Value, `"`); sentinels[text] == nil {
+			text := strings.Trim(lit.Value, `"`)
+			if nonAnswerSentinels[spec.Names[0].Name] {
+				if sentinels[text] != nil {
+					t.Errorf("%s is in nonAnswerSentinels and must not be in sentinels", spec.Names[0].Name)
+				}
+				return true
+			}
+			if sentinels[text] == nil {
 				t.Errorf("%s is not in sentinels", spec.Names[0].Name)
 			}
 			return true

@@ -15,8 +15,8 @@ import (
 //
 // The gateway admits a routed hold before it picks a seller offer, so the
 // seller cannot be part of the admit. Once a seller offer has served the
-// request, and before any of it reaches the buyer, the gateway records who
-// is paid on the hold with POST /internal/seller-ledger/hold-seller, which
+// request, and before the close, the gateway records who is paid on the
+// hold with POST /internal/seller-ledger/hold-seller, which
 // takes the seller-ledger (payout) credential. The record is written once
 // and never changed. A close that names a seller must then name exactly the
 // recorded one; a close of a hold with no record that names a seller is the

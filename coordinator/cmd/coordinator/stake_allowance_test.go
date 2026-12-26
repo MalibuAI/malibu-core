@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -64,5 +65,42 @@ func TestStakeRoutingIdentityUnreachableLedgerFallsBack(t *testing.T) {
 	}
 	if got := store.RoutingStakeIdentityFallbacks(); got != 1 {
 		t.Fatalf("fallbacks=%d", got)
+	}
+}
+
+func TestFailedStakeReleaseIsScheduledAgain(t *testing.T) {
+	store := stakeRoutingFixture(t, 168)
+	ctx := context.Background()
+	release := releaseStakeIfClosed(store, func(context.Context, string) error { return errors.New("rewards down") })
+	if closed, err := release(ctx, "acct_1"); closed || err != nil {
+		t.Fatalf("open account: closed=%v err=%v", closed, err)
+	}
+	now := time.Now().UTC()
+	if _, err := store.CloseAccount(ctx, "acct_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.EraseClosedAccount(ctx, "acct_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkClosureStripeDone(ctx, "acct_1", now); err != nil {
+		t.Fatal(err)
+	}
+	// A check that ran out of time schedules the closure too.
+	expired, cancel := context.WithTimeout(ctx, -time.Second)
+	defer cancel()
+	if closed, err := release(expired, "acct_1"); closed || err == nil {
+		t.Fatalf("expired check: closed=%v err=%v", closed, err)
+	}
+	if due, err := store.DueAccountClosures(ctx, now.Add(time.Hour), 5); err != nil || len(due) != 1 {
+		t.Fatalf("due after an expired check: %v err=%v", due, err)
+	}
+	if err := store.MarkClosureStripeDone(ctx, "acct_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if closed, err := release(ctx, "acct_1"); !closed || err == nil {
+		t.Fatalf("closed account: closed=%v err=%v", closed, err)
+	}
+	if due, err := store.DueAccountClosures(ctx, now.Add(time.Hour), 5); err != nil || len(due) != 1 {
+		t.Fatalf("due %v err=%v", due, err)
 	}
 }

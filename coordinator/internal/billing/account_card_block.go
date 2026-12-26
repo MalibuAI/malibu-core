@@ -58,6 +58,9 @@ type AccountCardBlockStatus struct {
 	// AccountKnown is false when the account never had a balance or a Stripe
 	// customer, which usually means a mistyped ID.
 	AccountKnown bool `json:"account_known"`
+	// Closed reports a closed account (SPEC-005 §2.1i), which pays by card no
+	// more, whatever the blocks say.
+	Closed bool `json:"closed"`
 	// SpendBlocked is an open dispute, owed clawback or freeze: the account
 	// cannot spend, crypto top-ups included. Only card payments pay off
 	// ClawbackOwedCredits.
@@ -169,6 +172,9 @@ func (s *Store) AccountCardBlockStatusFor(ctx context.Context, accountID string)
 		if out.AccountKnown, err = hasRow(ctx, s.db, "stripe customer", `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_customers WHERE account_id = ?)`, accountID); err != nil {
 			return AccountCardBlockStatus{}, err
 		}
+	}
+	if out.Closed, err = accountClosedQ(ctx, s.db, accountID); err != nil {
+		return AccountCardBlockStatus{}, err
 	}
 	if out.CardsBlocked, err = accountCardsBlockedQ(ctx, s.db, accountID); err != nil {
 		return AccountCardBlockStatus{}, err

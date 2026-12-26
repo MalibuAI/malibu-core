@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.199 (2026-12-26, Flag-gated Layer 2 cross-model auto-routing)
+**Version:** 0.9.200 (2026-12-26, Account deletion by an operator)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.200 (2026-12-26):** §5.16 (new): permanent account deletion by an operator, `POST /admin/accounts/deletion/lookup` and `POST /admin/accounts/deletion`. Forwards `waive_referral_earnings` to the coordinator only when unpaid referral earnings were present in preview and recorded in the audit event; records `billing_blocked` if the coordinator refuses closure with `409 account_deletion_blocked`. An OAuth sign-in to a blocked account now returns `?error=account_blocked` instead of a key that cannot be used. New error codes: `account_deletion_unavailable` (retryable), `account_deletion_blocked`, `deletion_not_confirmed`, `deletion_account_not_found`, `invalid_account_deletion`, and `seller_account_deleted` when a wallet signs in for a seller key after its seller account was deleted. New gateway table `account_deletions`. `audit_events` stays append-only except that the wallet, device name and network in the payloads of a deleted account are removed.
 
 **Change log v0.9.199 (2026-12-26):** Adds flag-gated Layer 2 cross-model auto-routing (`SPEC-006-R044`) behind `router_backend.auto_routing_enabled` (default `false`).
 
@@ -1013,6 +1015,8 @@ changing them:
   (§6.6a, v0.9.143, `Related: MalibuAI/malibu-core#300`).
 - `SPEC-006-R041` — Routed voice: speech, transcription and realtime
   sessions on the media lane (§5.15, v0.9.170).
+- `SPEC-006-R045` — Permanent account deletion by an operator (§5.16,
+  v0.9.200).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
   domain-separated Ed25519 verification, monotonic anti-rollback, enclave
@@ -4009,6 +4013,17 @@ Asynchronous video generation (`SPEC-006-R033`): create, poll, list, cancel and 
 ### 5.15 `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /v1/realtime`
 
 Routed voice (`SPEC-006-R041`) on the operator's configured voice upstreams, billed per character or per second through the media lane. These routes never reach provider Macs.
+
+### 5.16 `/admin/accounts/deletion` permanent account deletion
+
+An owner asks for deletion by email. An operator checks that the account is theirs and deletes it here (`SPEC-006-R045`). There is no buyer route, no waiting period and no undo. Both routes take the general operator key (SPEC-006-R042) and only `POST`.
+
+1. **Lookup.** `POST /admin/accounts/deletion/lookup` with `{"query"}`, which is an account id, a sign-in email (any case) or a wallet address, matched whole. It returns at most 5 `accounts` (`more: true` when there are others), each with its status, sign-ins, `preview` (SPEC-005 §2.1i; `null` when the coordinator cannot be asked) and the state of a started `deletion`. A sign-in email that was only typed in (`instant_email`, SPEC-006-R031) carries `unverified: true`: it proves nothing about ownership. A seller who signed in with a wallet only (SPEC-056) has no account row; such an account, `seller_wallet_…`, is found by its wallet address or id, and beside an account that signs in with the same wallet. It is a `POST` so that the email stays out of URLs and access logs. For an account with no sign-in the operator needs other proof of ownership: an API key alone is not enough.
+2. **Deletion.** `POST /admin/accounts/deletion` with `{"account_id","confirm","note","waive_referral_earnings"}`. `confirm` MUST repeat the account id (`400` `deletion_not_confirmed`). `note` is the operator's reference for the request, at most 200 characters; it is kept for good in the audit event, so a note with an `@` is refused (`400` `invalid_account_deletion`). An unknown account answers `404` `deletion_account_not_found`, a preview with blockers `409` `account_deletion_blocked`, and an unreachable coordinator `503` `account_deletion_unavailable`. Nothing is changed in any of these cases. The gateway adds the blocker `partner_account` for a wholesale account. Referred customers keep earning the owner a commission, so `affiliate_earnings_unpaid` may never clear by itself: with `waive_referral_earnings: true`, which the operator sets only when the owner gave the earnings up in writing, that one blocker is lifted and the amount is recorded in the audit event. An account whose billing side is already closed has no blockers, in the lookup as well.
+3. **At once, in one transaction:** the account is blocked, its API keys and wallet sessions are revoked, and pending sign-ins, the email address and support chats written while signed out under a verified address of the account are removed. No request authenticates as the account after that, and an OAuth sign-in to a blocked account returns `?error=account_blocked`.
+4. **Then:** the coordinator closes the billing side first (forwarding `wholesale_account` and any audited `waive_referral_max_credits` cap; on `409 account_deletion_blocked`, seller offers/keys are left intact and `waiting_on` records `billing_blocked`), which cancels the subscription, expires unpaid checkouts and refunds a plan payment that still arrives (SPEC-005 §2.1i). Once billing commits, seller offers and seller keys are removed, sticky routing is purged, and the gateway erases the sign-ins, signup IP, key labels, support threads, email log (`payment_email_log.provider_message_id` cleared while keeping idempotency rows), feedback comments, wallet fingerprints and content hash key, and removes the wallet address or fingerprint, device name and network from the payloads of the account's audit events. The answer is `status: "deleted"` with `deletion.completed_at` once every step is done, also at Stripe. Until then it is `"in_progress"`, with `deletion.erased_at` once the personal data here is gone and `deletion.waiting_on` naming the step that is left: `open_dispute` while a card dispute holds the records, `stripe` while the subscription or customer is still there. A worker retries every minute at first and at most every 6 hours later. Repeating the call, also for a finished deletion, runs every step again, the erasure included, and reports the state (and accepts `waive_referral_earnings: true` before erasure to record an `account_deletion_referral_waiver` event). A seller offer or key that a request in flight still wrote is removed again (`403` `seller_account_deleted`).
+5. **What stays:** the account id with its usage, quota, payment and key-event rows, and audit events without the fields above. The id of a wallet-only seller is made from the wallet address, so its payment records keep that address, and the wallet cannot open a new seller account (`403` `seller_account_deleted`). Everyone else can open a new account.
+6. **Restores and failovers.** After restoring a backup the operator MUST delete again the accounts deleted since it was taken, before serving traffic. The same holds when a gateway goes on with databases that miss the last writes: after a promotion without a final sync, a forced demotion or a forced unfence. It may serve by itself then, so the operator does this right after the failover. A planned role switch carries every deletion over. After a restore of the coordinator database alone, repeating the call closes the billing side again.
 
 ## 6. Identity and auth
 

@@ -396,10 +396,14 @@ func (s *Service) writeCheckoutRefusal(w http.ResponseWriter, accountID string, 
 	switch {
 	case errors.As(err, &pausedErr):
 		writeError(w, http.StatusForbidden, "permission_error", billing.CardPaymentsPausedCode, pausedErr.Message())
+	case errors.Is(err, billing.ErrStripeCardsDisabled):
+		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
 	case errors.As(err, &limitErr):
 		writeError(w, http.StatusForbidden, "invalid_request_error", billing.CardTopUpLimitCode, cardTopUpLimitMessage(limitErr, s.stripeMinTopUpCredits))
 	case errors.Is(err, billing.ErrCardTopUpKeyReused):
 		writeError(w, http.StatusConflict, "invalid_request_error", "idempotency_key_reused", "Idempotency-Key was already used for another top-up; send a new one")
+	case errors.Is(err, billing.ErrStripeAccountFrozen):
+		writeError(w, http.StatusForbidden, "permission_error", billing.CardTopUpReviewCode, "Card payments are suspended while this account is under payment review")
 	case errors.Is(err, billing.ErrCardTopUpDisputedCard):
 		s.cfg.Logger.Warn().Str("account_id", accountID).Msg("stripe checkout refused: card has an open or lost dispute")
 		writeError(w, http.StatusForbidden, "permission_error", billing.CardTopUpReviewCode, "Card payments are suspended while this account is under payment review")

@@ -738,6 +738,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
+	mux.HandleFunc(adminAccountDeletionPath, s.handleAdminAccountDeletion)
+	mux.HandleFunc(adminAccountDeletionLookupPath, s.handleAdminAccountDeletionLookup)
 	mux.HandleFunc("/admin/replication/status", s.handleAdminReplicationStatus)
 	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
 	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
@@ -3504,6 +3506,8 @@ var gatewayRetryableByCode = map[string]bool{
 	"support_store_failed":       true,
 	"support_token_failed":       true,
 	"support_unavailable":        true,
+	// SPEC-006 §5.16: nothing was deleted; the same request can be repeated.
+	"account_deletion_unavailable": true,
 	// Transient client upload timeout (HTTP 408): safe to retry on a fresh
 	// connection before any provider work or billing occurred. Distinct from
 	// request_timeout (permanent stream-ceiling cutoff).
@@ -3604,7 +3608,9 @@ var gatewayPermanentCodes = map[string]bool{
 	"email_send_failed": true, "email_code_invalid": true, "email_code_expired": true, "email_code_locked": true,
 	"account_link_ambiguous": true,
 	"promo_signin_required":  true,
-	"invalid_request_body":   true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
+	// SPEC-006 §5.16 account deletion refusals.
+	"deletion_not_confirmed": true, "account_deletion_blocked": true, "invalid_account_deletion": true, "deletion_account_not_found": true, "seller_account_deleted": true,
+	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
 	"routed_model_demo_unsupported": true,

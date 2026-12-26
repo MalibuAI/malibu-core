@@ -2526,20 +2526,26 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	if hasStripeInt == 0 {
 		return 0, false, nil
 	}
+	headroom, err := readCryptoHeadroomTx(ctx, conn, accountID, bal)
+	return headroom, true, err
+}
+
+// readCryptoHeadroomTx is the unspent crypto headroom net of active holds. It
+// writes nothing: an unseeded pool is computed, not stored.
+func readCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string, bal PrepaidBalance) (int64, error) {
 	attr, err := cryptoAttributionTx(ctx, conn, accountID)
 	if err != nil {
-		return 0, true, err
+		return 0, err
 	}
-	cryptoPaid, alreadyAttribs := attr.cryptoPaid, attr.alreadyAttribs
 	var remaining int64
 	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
 	if errors.Is(err, sql.ErrNoRows) {
-		remaining = cryptoHeadroomSeed(cryptoPaid, bal.SpentCredits, alreadyAttribs, 0, 0)
+		remaining = cryptoHeadroomSeed(attr.cryptoPaid, bal.SpentCredits, attr.alreadyAttribs, 0, 0)
 	} else if err != nil {
-		return 0, true, fmt.Errorf("billing: lookup persisted crypto headroom: %w", err)
+		return 0, fmt.Errorf("billing: lookup persisted crypto headroom: %w", err)
 	}
-	attribCap := max(cryptoPaid-alreadyAttribs, 0)
-	return max(min(remaining, attribCap)-bal.HeldCredits, 0), true, nil
+	attribCap := max(attr.cryptoPaid-attr.alreadyAttribs, 0)
+	return max(min(remaining, attribCap)-bal.HeldCredits, 0), nil
 }
 
 // isSelfDealingSupplierTx prevents cross-namespace buyer/seller self-dealing across

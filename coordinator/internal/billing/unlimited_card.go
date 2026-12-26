@@ -236,8 +236,8 @@ func UnlimitedCardPriceCents(mode string, seats int) int64 {
 // row (same start, higher id) sets the seats and fair-use counters carry on.
 // The invoice amount is split over the siblings. A seat invoice that cannot
 // grant (no live granted period, seats not raised, amount above the full
-// price of the added seats, or the subscription canceled) is recorded with
-// charge_id 0, and the caller refunds it.
+// price of the added seats, the subscription canceled, or the account closed)
+// is recorded with charge_id 0, and the caller refunds it.
 func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoiceInput, now time.Time) (UnlimitedStatus, error) {
 	in.InvoiceID, in.SubscriptionID, in.AccountID = unlimTrim(in.InvoiceID), unlimTrim(in.SubscriptionID), unlimTrim(in.AccountID)
 	in.CustomerID, in.PaymentIntentID = unlimTrim(in.CustomerID), unlimTrim(in.PaymentIntentID)
@@ -312,6 +312,11 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 			}
 		}
 		if in.AmountCents > maxCents {
+			grant = false
+		}
+		if closed, err := accountClosedQ(ctx, conn, in.AccountID); err != nil {
+			return err
+		} else if closed {
 			grant = false
 		}
 		// Each sibling row must carry at least one credit (amount in credits

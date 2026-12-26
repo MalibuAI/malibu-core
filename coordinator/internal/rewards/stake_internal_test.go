@@ -116,3 +116,24 @@ func TestStakeRequestDigestBindsKindAndAmount(t *testing.T) {
 		t.Fatal("digest must bind the amount")
 	}
 }
+
+func TestReleaseAllIdempotencyKeyIsDeterministicAndValid(t *testing.T) {
+	k1 := releaseAllIdempotencyKey("acct_1", 42)
+	k2 := releaseAllIdempotencyKey("acct_1", 42)
+	if k1 != k2 {
+		t.Fatalf("key not deterministic: %q != %q", k1, k2)
+	}
+	if !stakeIdempotencyPattern.MatchString(k1) {
+		t.Fatalf("key %q does not match stakeIdempotencyPattern", k1)
+	}
+	if k1 == releaseAllIdempotencyKey("acct_1", 43) {
+		t.Fatal("key must distinguish new lock events")
+	}
+	if k1 == releaseAllIdempotencyKey("acct_2", 42) {
+		t.Fatal("key must distinguish accounts")
+	}
+	longAcct := string(make([]byte, 128))
+	if kl := releaseAllIdempotencyKey(longAcct, 999); !stakeIdempotencyPattern.MatchString(kl) {
+		t.Fatalf("long account key %q (len %d) invalid", kl, len(kl))
+	}
+}

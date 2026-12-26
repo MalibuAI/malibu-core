@@ -62,6 +62,8 @@ type AllowanceRefreshTotals struct {
 	ScalePPM            int64
 }
 
+// allowanceSchema leaves the update guard of allowance_grants to
+// ensureAccountClosureLateWriteTriggers, which lets an erasure clear one column.
 const allowanceSchema = `
 CREATE TABLE IF NOT EXISTS allowance_refresh_runs (
     day TEXT PRIMARY KEY CHECK(length(day) = 10),
@@ -90,8 +92,6 @@ CREATE TRIGGER IF NOT EXISTS allowance_refresh_runs_append_only_update
 BEFORE UPDATE ON allowance_refresh_runs BEGIN SELECT RAISE(ABORT, 'allowance_refresh_runs is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS allowance_refresh_runs_append_only_delete
 BEFORE DELETE ON allowance_refresh_runs BEGIN SELECT RAISE(ABORT, 'allowance_refresh_runs is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS allowance_grants_append_only_update
-BEFORE UPDATE ON allowance_grants BEGIN SELECT RAISE(ABORT, 'allowance_grants is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS allowance_grants_append_only_delete
 BEFORE DELETE ON allowance_grants BEGIN SELECT RAISE(ABORT, 'allowance_grants is append-only'); END;
 `

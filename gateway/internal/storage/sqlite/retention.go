@@ -99,10 +99,17 @@ func (s *Store) ensureRetentionDeleteTriggers(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, usageDailyRollupsDDL); err != nil {
 		return err
 	}
-	for _, trigger := range []struct{ name, ddl string }{
+	return s.replaceTriggers(ctx, []triggerDDL{
 		{"usage_events_no_delete", usageEventsNoDeleteTriggerDDL},
 		{"concurrency_reservations_no_delete", concurrencyReservationsNoDeleteTriggerDDL},
-	} {
+	})
+}
+
+type triggerDDL struct{ name, ddl string }
+
+// replaceTriggers rewrites each trigger whose stored text differs from ddl.
+func (s *Store) replaceTriggers(ctx context.Context, triggers []triggerDDL) error {
+	for _, trigger := range triggers {
 		var stored string
 		err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`, trigger.name).Scan(&stored)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

@@ -596,6 +596,85 @@ func (l *StakeLedger) Unlock(ctx context.Context, req StakeRequest) (StakeResult
 	return StakeResult{Events: events}, nil
 }
 
+// releaseAllIdempotencyKey derives a deterministic idempotency key from the
+// account and its latest lock event id so repeated and concurrent ReleaseAll
+// calls converge safely while any late in-flight lock committed afterward can
+// still be released on retry.
+func releaseAllIdempotencyKey(accountID string, maxLockID int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", accountID, maxLockID)))
+	return fmt.Sprintf("account-closure-%x", sum[:])
+}
+
+// ReleaseAll unlocks the whole stake of an account that is being closed
+// (SPEC-005 §2.1i), so that the MALIBU goes back to its providers after the
+// usual cooldown. It reads the position inside the account's advisory-locked
+// transaction, uses a deterministic idempotency key, is safe under repeated
+// and concurrent calls, and is not subject to the rate limit of the account's
+// own changes. Lock keeps the stake within MaxStakeAmountUnits.
+func (l *StakeLedger) ReleaseAll(ctx context.Context, accountID string) error {
+	if accountID == "" || len(accountID) > 128 {
+		return ErrStakeInvalidAccount
+	}
+	present, err := stakeLedgerPresent(ctx, l.db)
+	if err != nil || !present {
+		return err
+	}
+	tx, err := l.begin(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	identity, err := accountIdentity(ctx, tx, accountID)
+	if err != nil || identity == 0 {
+		return err
+	}
+	stakes, err := accountStakeByProvider(ctx, tx, accountID)
+	if err != nil {
+		return err
+	}
+	var total int64
+	for _, s := range stakes {
+		if s.Units > 0 {
+			total = saturatingAdd(total, s.Units)
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	var maxLockID int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM malibu_stake_events WHERE account_id = $1 AND event_type = 'lock'`, accountID).Scan(&maxLockID); err != nil {
+		return fmt.Errorf("stake: max lock id: %w", err)
+	}
+	req := StakeRequest{
+		AccountID:      accountID,
+		GitHubUserID:   identity,
+		AmountUnits:    total,
+		IdempotencyKey: releaseAllIdempotencyKey(accountID, maxLockID),
+	}
+	digest := stakeRequestDigest(stakeEventUnlock, req)
+	if _, ok, err := replayStakeEvents(ctx, tx, req.AccountID, req.IdempotencyKey, digest); err != nil || ok {
+		return err
+	}
+	alloc, err := allocateStake(stakes, req.AmountUnits)
+	if err != nil {
+		return err
+	}
+	now := l.now()
+	release := now.Add(l.cooldown)
+	for _, a := range alloc {
+		if _, err := insertStakeEvent(ctx, tx, StakeEvent{
+			AccountID: req.AccountID, GitHubUserID: identity, ProviderID: a.ProviderID,
+			EventType: stakeEventUnlock, AmountUnits: a.Units, CreatedAt: now, ReleaseAt: &release,
+		}, req.IdempotencyKey, digest); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("stake: commit: %w", err)
+	}
+	return nil
+}
+
 // Position reports the account's stake for the account view.
 func (l *StakeLedger) Position(ctx context.Context, accountID string, ownedProviderIDs []string) (StakePosition, error) {
 	now := l.now()

@@ -881,6 +881,60 @@ func (s *Store) DeleteOffer(ctx context.Context, sellerAccountID, offerID string
 	})
 }
 
+// SellerAccountKnown reports whether the account has or had a seller key or
+// offer.
+func (s *Store) SellerAccountKnown(ctx context.Context, sellerAccountID string) (bool, error) {
+	var known bool
+	err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM seller_api_keys WHERE seller_account_id = ?1)
+    OR EXISTS (SELECT 1 FROM seller_offers WHERE seller_account_id = ?1)
+    OR EXISTS (SELECT 1 FROM seller_key_holders WHERE seller_account_id = ?1)`, sellerAccountID).Scan(&known)
+	return known, err
+}
+
+// CloseSellerAccount removes a deleted account's offers with their stored
+// vendor keys, and revokes its seller keys without their wallet and label. It
+// returns the removed offer ids and is idempotent.
+func (s *Store) CloseSellerAccount(ctx context.Context, sellerAccountID string, now time.Time) ([]string, error) {
+	var ids []string
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `SELECT id, key_fingerprint FROM seller_offers WHERE seller_account_id = ?`, sellerAccountID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var fingerprints []string
+		for rows.Next() {
+			var id, fp string
+			if err := rows.Scan(&id, &fp); err != nil {
+				return err
+			}
+			ids, fingerprints = append(ids, id), append(fingerprints, fp)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		// As in DeleteOffer: a later stolen-key report must still find the holder.
+		for _, fp := range fingerprints {
+			if err := recordKeyHolderTx(ctx, conn, fp, sellerAccountID, now.UTC()); err != nil {
+				return err
+			}
+		}
+		for _, q := range []string{
+			`DELETE FROM seller_offers WHERE seller_account_id = ?`,
+			`DELETE FROM seller_bind_tickets WHERE seller_account_id = ?`,
+			`DELETE FROM seller_siwe_challenges WHERE lower(wallet_address) IN (SELECT lower(wallet_address) FROM seller_api_keys WHERE seller_account_id = ? AND wallet_address <> '')`,
+			`UPDATE seller_api_keys SET status = '` + SellerKeyStatusRevoked + `', wallet_address = '', label = '' WHERE seller_account_id = ?`,
+		} {
+			if _, err := conn.ExecContext(ctx, q, sellerAccountID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return ids, err
+}
+
 // AddOfferDailySpend adds deltaCredits to the daily spend, returning the stored
 // day and total. Only a later day resets it; an earlier day adds to the current one.
 func (s *Store) AddOfferDailySpend(ctx context.Context, offerID, day string, deltaCredits int64) (string, int64, error) {

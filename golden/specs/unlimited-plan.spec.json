@@ -10,8 +10,8 @@
   "dynamic_gateway_policy_note": "Dynamic gateway-policy overlay Part 1A (SPEC-006 v0.9.193): adds gateway-policy-v1 schema, config poll interval, dynamic public_model_ids overlay helpers in billing (persisting immutable canonical keys for overlay-only models), KeyBudgetStore.NormalizeKeyAllowedModels, and routedbilling overlay lookup. Modeled transitions and invariants are unchanged.",
   "routed_cache_write_note": "Routed cache-write pricing (SPEC-005 v0.6.87, split Part B of #546): routed_billing.go and service.go add the optional cache-write rate to routed holds and charges. A zero-bound Unlimited hold still reserves and charges nothing; no Unlimited transition changes.",
   "routed_hold_seller_note": "Routed hold seller record (SPEC-005 v0.6.88 Appendix H.3, #542): routed_billing.go checks seller binding on close. Unlimited holds never route to sellers; no Unlimited transition changes. SPEC-005 v0.6.94: the gateway records the seller in the background with one retry and names it at close unless the record was refused with a 4xx; the coordinator only cuts logged ids at 256 bytes. Modeled transitions are unchanged.",
-  "spec_version": "1.1.22",
-  "spec_note": "Payable view refactor (SPEC-022 v0.4.26): coordinator/internal/billing/store.go moves the evidence clause shared by the qualified and payable credit views into a SQL function so an earnings rollup trigger can reuse it; the text of both views is byte-identical, and no modeled Unlimited state or invariant changes. Earlier: Settlement maturity and card top-up limits (SPEC-005 v0.6.78 §7.9, SPEC-052 v0.10.0): prepaid.go, prepaid_stripe.go and store.go record the funding of Fleet prepaid holds and the card of a top-up. Plan fees, zero-bound admission and plan holds are not Fleet prepaid holds and are unaffected; modeled transitions unchanged. Earlier: Google Data Manager API v1 offline conversions (SPEC-005 v0.6.76): migrates Google server-side uploads to datamanager.googleapis.com/v1/events:ingest (no required developer-token, dispatch-time validateOnly, legacy payload guard), adds optional google_paid_after_trial_action_id scoped to the first granted unrevoked post-trial invoice via IsFirstPaidPostTrialInvoice (ordered by period_start_ms, charge_id, rowid) with trial_end proximity guard and per-subscription outbox key, and enforces atomic cancel/revocation guards in EnqueueAdConversionEvents and handleUnlimitedInvoicePaid/enforceUnlimitedCancel. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Account freezes (SPEC-005 v0.6.74 \u00a72.1f): account_freezes makes StripeBlocked() true, so new admissions and card payments are refused until an operator releases the freeze. A freeze only disables admit actions and moves no balance, so every reachable state is one already modeled; refunds, closes and deposits are unchanged. The gateway moves a frozen wallet account off the free tier until the release. Earlier: Read-only explorer sales query optimization (PR #477): explorer/sales.go replaces correlated plan_fee_charges/plan_fee_revocations subqueries with pre-grouped LEFT JOINs and collapses duplicate rowid-bounded prepaid_holds scans into a single pass over min(sinceDay, sinceHour[:10]) merged in Go with strict int64/float64 bounds, saturating addSatInt64 sums, NULL account_id skipping matching SQL COUNT(DISTINCT), exact original substr(created_at_utc, 1, 13) >= sinceHour and substr(..., 1, 10) >= sinceDay semantics (verified against legacy SQL by TestSalesHourlyCutoffEquivalence and TestSalesBalancesGroupedJoinParity), and independent boundary checks for spend_truncated and daily_spend_truncated against the shared salesHoldsRowWindow boundary row; no billing transitions or invariants changed. Earlier: Explorer routed-charge rollup integration: billing/store.go invokes O(1) ensureRoutedChargeRollups and routed_billing.go calls applyRoutedChargePromoRollupTx after settlePromoHoldWithIDTx when promoCharge > 0; RunRoutedChargeRollupMaintenance runs epoch/force-fenced chunked backfill, cursor-advanced pending drains with anomaly checks, 210-day bounded multi-batch hourly pruning, busy backoff, and keyset-chunked 8-column drift checks; explorer/sales.go and plans_usage.go fail closed inside one read-only snapshot with 503 rollup_not_ready while backfill_complete = 0 or force_rebuild = 1, and migrate-indexes --check reports the additive read indexes read-only. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Unlimited Plan slow-lane concurrency deadlock fix & FIFO waiter serialization (PR #472): coordinator admitUnlimitedBucketTx gates concurrent slow-lane admissions (up to inflight) on lim.admitReady(b) && satAdd(b.deferred, provisionalOpen) <= lim.deferredMax when lim.deferOn() is enabled (keeping satAdd(b.bal, -provisionalOpen) > 0 when !lim.deferOn()), preserving the 24h unit conservation bound; gateway waitUnlimitedPace serializes per-account slow-lane waiters in a FIFO queue with 2s->4s->5s busy-retry backoff and +50ms wake margin, and clarifies plan_slow_lane_paced 429 error text. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Ad conversion Stripe wiring & buyer IP capture (Part 3 of 3, SPEC-005 v0.6.72): persists canonical public client_ip on ad_checkout_attributions (wiped without marketing consent), binds subscriptions on checkout.session.completed with canceled/reversed-safe latest-invoice backfill, enqueues conversions post-grant under an explicit billing_reason allowlist (subscription_create/subscription_cycle), and cancels unsent rows on refund/dispute. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Additive ad attribution and conversion outbox tables (Part 1 of 3): billing/store.go ensures additive ad_checkout_attributions (stripping all tracking IDs/hashed emails unless marketing_consent=true; delayed true replays cannot overwrite bound subscriptions) and ad_conversion_outbox (unique per event_key and provider+stripe_invoice_id; lease-fenced crash-safe claims that increment attempts only on delivery failure; scrubbed payloads on refund/dispute cancel). Checkout/webhook wiring and async delivery follow in Parts 2\u20133. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Read-only explorer sales query update: explorer/sales.go replaces correlated lifetime routed/media subqueries with LEFT JOIN prepaid_ledger_totals matching billing.prepaidBalance; no billing transitions or invariants changed. Earlier: Phase 2B (SPEC-005 v0.6.69): prepaid_stripe.go records card fingerprints and hooks Stripe PAYG Spend-to-Unlock promo booking/clawbacks/dispute-won restore; Unlimited Plan transitions and invariants are unchanged. Earlier: SPEC-005 v0.6.68 (Appendix I.14): Trial-to-paid carryover reset clears rolling unlimited_usage_hourly buckets and unlimited_pace once when an account transitions from an unrevoked $1 trial to its first paid Unlimited period (eagerly when now_ms >= period_start_ms, or lazily on the first covered paid admission when minted early), and suppresses post-conversion hourly/pace writes from in-flight or stale-reaped trial holds; modeled fee, admission, slot, fair-use, and revocation invariants are unchanged. Earlier: Phase 2A (SPEC-005 v0.6.67): Fleet admission (prepaid.go) is USDC-only (C5) and routed_billing.go excludes PromoAvailable() from PrepaidAvailableCredits; Unlimited Plan transitions and invariants are unchanged. Earlier: Read-only explorer sales reporting update: coordinator/internal/explorer/sales.go now includes refunded stripe_subscription plan_fee_revocations in daily_refunds (SUM(c.price_credits), zero double-counting across annual slices) and exposes net-of-promo daily_spend; no billing transitions or invariants changed. Earlier: Late-admit open-hold wording (SPEC-005 v0.6.58) and #68 Unlimited Plan V1.",
+  "spec_version": "1.1.23",
+  "spec_note": "Account closures (SPEC-005 v0.6.96 §2.1i): a closed account is treated as frozen, its subscription is cancelled at Stripe through the modeled cancellation, and auto-renewal is turned off. Modeled transitions are unchanged. A plan invoice paid for a closed account is stored without a grant and refunded, the modeled non-granting invoice. Earlier: Payable view refactor (SPEC-022 v0.4.26): coordinator/internal/billing/store.go moves the evidence clause shared by the qualified and payable credit views into a SQL function so an earnings rollup trigger can reuse it; the text of both views is byte-identical, and no modeled Unlimited state or invariant changes. Earlier: Settlement maturity and card top-up limits (SPEC-005 v0.6.78 §7.9, SPEC-052 v0.10.0): prepaid.go, prepaid_stripe.go and store.go record the funding of Fleet prepaid holds and the card of a top-up. Plan fees, zero-bound admission and plan holds are not Fleet prepaid holds and are unaffected; modeled transitions unchanged. Earlier: Google Data Manager API v1 offline conversions (SPEC-005 v0.6.76): migrates Google server-side uploads to datamanager.googleapis.com/v1/events:ingest (no required developer-token, dispatch-time validateOnly, legacy payload guard), adds optional google_paid_after_trial_action_id scoped to the first granted unrevoked post-trial invoice via IsFirstPaidPostTrialInvoice (ordered by period_start_ms, charge_id, rowid) with trial_end proximity guard and per-subscription outbox key, and enforces atomic cancel/revocation guards in EnqueueAdConversionEvents and handleUnlimitedInvoicePaid/enforceUnlimitedCancel. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Account freezes (SPEC-005 v0.6.74 §2.1f): account_freezes makes StripeBlocked() true, so new admissions and card payments are refused until an operator releases the freeze. A freeze only disables admit actions and moves no balance, so every reachable state is one already modeled; refunds, closes and deposits are unchanged. The gateway moves a frozen wallet account off the free tier until the release. Earlier: Read-only explorer sales query optimization (PR #477): explorer/sales.go replaces correlated plan_fee_charges/plan_fee_revocations subqueries with pre-grouped LEFT JOINs and collapses duplicate rowid-bounded prepaid_holds scans into a single pass over min(sinceDay, sinceHour[:10]) merged in Go with strict int64/float64 bounds, saturating addSatInt64 sums, NULL account_id skipping matching SQL COUNT(DISTINCT), exact original substr(created_at_utc, 1, 13) >= sinceHour and substr(..., 1, 10) >= sinceDay semantics (verified against legacy SQL by TestSalesHourlyCutoffEquivalence and TestSalesBalancesGroupedJoinParity), and independent boundary checks for spend_truncated and daily_spend_truncated against the shared salesHoldsRowWindow boundary row; no billing transitions or invariants changed. Earlier: Explorer routed-charge rollup integration: billing/store.go invokes O(1) ensureRoutedChargeRollups and routed_billing.go calls applyRoutedChargePromoRollupTx after settlePromoHoldWithIDTx when promoCharge > 0; RunRoutedChargeRollupMaintenance runs epoch/force-fenced chunked backfill, cursor-advanced pending drains with anomaly checks, 210-day bounded multi-batch hourly pruning, busy backoff, and keyset-chunked 8-column drift checks; explorer/sales.go and plans_usage.go fail closed inside one read-only snapshot with 503 rollup_not_ready while backfill_complete = 0 or force_rebuild = 1, and migrate-indexes --check reports the additive read indexes read-only. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Unlimited Plan slow-lane concurrency deadlock fix & FIFO waiter serialization (PR #472): coordinator admitUnlimitedBucketTx gates concurrent slow-lane admissions (up to inflight) on lim.admitReady(b) && satAdd(b.deferred, provisionalOpen) <= lim.deferredMax when lim.deferOn() is enabled (keeping satAdd(b.bal, -provisionalOpen) > 0 when !lim.deferOn()), preserving the 24h unit conservation bound; gateway waitUnlimitedPace serializes per-account slow-lane waiters in a FIFO queue with 2s->4s->5s busy-retry backoff and +50ms wake margin, and clarifies plan_slow_lane_paced 429 error text. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Ad conversion Stripe wiring & buyer IP capture (Part 3 of 3, SPEC-005 v0.6.72): persists canonical public client_ip on ad_checkout_attributions (wiped without marketing consent), binds subscriptions on checkout.session.completed with canceled/reversed-safe latest-invoice backfill, enqueues conversions post-grant under an explicit billing_reason allowlist (subscription_create/subscription_cycle), and cancels unsent rows on refund/dispute. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Additive ad attribution and conversion outbox tables (Part 1 of 3): billing/store.go ensures additive ad_checkout_attributions (stripping all tracking IDs/hashed emails unless marketing_consent=true; delayed true replays cannot overwrite bound subscriptions) and ad_conversion_outbox (unique per event_key and provider+stripe_invoice_id; lease-fenced crash-safe claims that increment attempts only on delivery failure; scrubbed payloads on refund/dispute cancel). Checkout/webhook wiring and async delivery follow in Parts 2–3. Modeled Unlimited fee, admission, fair-use, and revocation invariants are unchanged. Earlier: Read-only explorer sales query update: explorer/sales.go replaces correlated lifetime routed/media subqueries with LEFT JOIN prepaid_ledger_totals matching billing.prepaidBalance; no billing transitions or invariants changed. Earlier: Phase 2B (SPEC-005 v0.6.69): prepaid_stripe.go records card fingerprints and hooks Stripe PAYG Spend-to-Unlock promo booking/clawbacks/dispute-won restore; Unlimited Plan transitions and invariants are unchanged. Earlier: SPEC-005 v0.6.68 (Appendix I.14): Trial-to-paid carryover reset clears rolling unlimited_usage_hourly buckets and unlimited_pace once when an account transitions from an unrevoked $1 trial to its first paid Unlimited period (eagerly when now_ms >= period_start_ms, or lazily on the first covered paid admission when minted early), and suppresses post-conversion hourly/pace writes from in-flight or stale-reaped trial holds; modeled fee, admission, slot, fair-use, and revocation invariants are unchanged. Earlier: Phase 2A (SPEC-005 v0.6.67): Fleet admission (prepaid.go) is USDC-only (C5) and routed_billing.go excludes PromoAvailable() from PrepaidAvailableCredits; Unlimited Plan transitions and invariants are unchanged. Earlier: Read-only explorer sales reporting update: coordinator/internal/explorer/sales.go now includes refunded stripe_subscription plan_fee_revocations in daily_refunds (SUM(c.price_credits), zero double-counting across annual slices) and exposes net-of-promo daily_spend; no billing transitions or invariants changed. Earlier: Late-admit open-hold wording (SPEC-005 v0.6.58) and #68 Unlimited Plan V1.",
   "description": "One account and one unit = the Unlimited Plan price (UnlimitedPriceCredits, $29). The fee is paid from available paid balance (Stripe card top-ups, Base USDC, or Tron USDT deposits; promo credits excluded, and Stripe dispute/clawback blocks apply) and is written as one append-only plan_fee_charges row per 30-day period that prepaidBalance counts as spent; paid_credits is never decremented by a fee or an operator revocation. CreditCryptoDeposit models the crypto-funded case that also accrues crypto headroom for normal paid usage. A new subscription needs no current period; a renewal is allowed while a period is current (within 7 days of paid-through) and starts when the last period ends, so it never re-grants fair use inside the current period. While a period covers now, settled unlimited_usage.fair_use_units is below fair_use_units_per_period with settled + reserved open-hold + incoming worst-case weighted units <= fair_use_units_per_period, and rolling 24-hour unlimited_usage_hourly.fair_use_units is below fair_use_units_per_day with 24h settled + reserved + incoming <= fair_use_units_per_day (when > 0), a covered deepseek/deepseek-v4.1-flash text request is admitted on the prepaid lane with bound_credits = 0 and unlimited_applied = 1: it needs no available balance (Stripe dispute/clawback blocks still apply), writes no promo hold, and closes at gross_credits = 0 while adding non-zero weighted token usage to unlimited_usage and unlimited_usage_hourly, which may exhaust fair use. Once period or rolling daily fair use is exhausted (or remaining headroom cannot cover an incoming request) or the period ends, covered requests are admitted and charged like any prepaid routed request. Provider and seller credits on an unlimited close are 0: the covered model is served by operator-paid upstream legs paid for out of the fee. The gateway must not route an unlimited_applied hold to a seller offer; if one arrives anyway the close has no eligible crypto USDC, so the seller ledger accrues nothing. Seller earnings therefore come only from paid usage charges, never from plan fees or unlimited closes. Revocation (plan_fee_revocations, append-only, UNIQUE charge_id) ends every live (active or future, unrevoked) fee period at once: by operator RevokeUnlimited (POST /admin/plans/unlimited/revoke, operator key) with restore_credits = 0 (money returned outside the ledger) or restore_credits = price_credits (convert to PAYG: the fee stops counting as spent, paid_credits is untouched and crypto headroom is not re-credited; refused while a Stripe dispute is open or a clawback is owed), or automatically when a one-unit Stripe refund (charge.refunded) or the still-owed shortfall of a lost dispute (charge.dispute.closed lost, only for an account with a live plan) exceeds unspent balance: the handler revokes every live period, restores each fee's unused value (unstarted periods in full, the current one pro rata to whole days not yet served; modeled as freshly bought, so in full), and deducts the refund or shortfall from it in the same transaction, so paid credits drop by the refund, served days stay paid for, and any unused value the refund does not need stays as balance; an open dispute only freezes admission and a won dispute leaves the plan. All revocation writes are gated by unlimited_plan.revocation_enabled (default false), turned on only once every Coordinator colour reads plan_fee_revocations. A revoked period grants no entitlement and holds no subscriber seat, so the account may subscribe again; an unlimited_applied hold admitted before revocation still closes at gross_credits = 0.",
   "card_subscription_note": "Card (Stripe subscription) periods are modeled by stripe_fee_units / stripe_live_fee_units only, because stripe-funded fee rows never touch paid_credits, prepaid balance, crypto headroom or spent_units. A card renewal is ExpireStripeUnlimitedPeriod followed by a grant with the same effect as MintStripeUnlimitedFee on every modeled variable; the model allows one mint to stay inside the verifier budget, and BalanceConservation and FundingMutuallyExclusive do not depend on how many card periods occur. A non-granting invoice (stored with charge_id 0: a second trial, a cap or sales-closed refusal, an invoice after a revoked period, a seat invoice that cannot grant, an invoice that can never mint) changes no modeled variable, so it is a stutter step; the Stripe-side refund of that invoice is outside the ledger. A refund, lost dispute or opened dispute of a card period is RevokeStripeUnlimitedFee (restore 0, period expired); the customer freeze and the Stripe-side cancel that follow write no modeled variable. Seat sibling rows share their base period's window and end with it; a Stripe refund or dispute of the base period revokes them with it, and a refunded seat invoice revokes only its siblings. The DB trace test TestGoldenDBTrace_UnlimitedPlanStripe and the unit tests in unlimited_subscription_test.go and unlimited_card_test.go cover these cases.",
   "db_state_mapping": {
@@ -32,19 +32,73 @@
   "offline_admit_v2_note": "Offline admit v2 (SPEC-005 v0.6.81), modeled: LateAdmitRoutedUnlimitedOfflineHold records a zero-bound offline Unlimited hold only while the plan covers the request (UnlimitedOfflineHoldHoldsNothing), and its close (CloseRoutedUnlimitedOfflineHold, or its ...ExhaustingDailyAllowance / ...ExhaustingFairUse variants) charges nothing and records the usage. AdmitRoutedFreeAccessHold and LateAdmitRoutedFreeAccessOfflineHold count a free request only below the daily limit (FreeAccessWithinDailyLimit: the coordinator refuses a late admit at the limit), and ZeroCloseRoutedFreeAccessHold gives it back. Planted defects: a late admit without the plan check, a free late admit past the limit, an offline Unlimited close that charges. DB trace: TestGoldenDBTrace_UnlimitedPlanOffline. admitUnlimitedCheckTx no longer counts offline holds (already served) as open requests; every live hold still counts.",
   "allowance_day_totals_note": "Allowance day totals: routed_billing.go and store.go add a trigger-maintained per-(account, day) allowance balance cache (allowance_day_totals) read by allowance admits. Unlimited admission, fair-use units, offline classes and plan fee transitions do not read or write it and are unchanged.",
   "variables": {
-    "crypto_paid_units": [0, 1, 2],
-    "fee_units": [0, 1, 2],
-    "spent_units": [0, 1, 2],
-    "period": ["none", "active", "slow_lane", "fair_use_exhausted", "expired"],
-    "routed_hold": ["none", "unlimited_active", "unlimited_offline", "free_active", "free_offline", "paid_active", "charged"],
-    "free_used": [0, 1, 2],
-    "routed_usdc_held": [0, 1],
-    "seller_earned_units": [0, 1],
-    "live_fee_units": [0, 1, 2],
-    "stripe_fee_units": [0, 1],
-    "stripe_live_fee_units": [0, 1],
-    "revoked_units": [0, 1, 2],
-    "restored_units": [0, 1, 2]
+    "crypto_paid_units": [
+      0,
+      1,
+      2
+    ],
+    "fee_units": [
+      0,
+      1,
+      2
+    ],
+    "spent_units": [
+      0,
+      1,
+      2
+    ],
+    "period": [
+      "none",
+      "active",
+      "slow_lane",
+      "fair_use_exhausted",
+      "expired"
+    ],
+    "routed_hold": [
+      "none",
+      "unlimited_active",
+      "unlimited_offline",
+      "free_active",
+      "free_offline",
+      "paid_active",
+      "charged"
+    ],
+    "free_used": [
+      0,
+      1,
+      2
+    ],
+    "routed_usdc_held": [
+      0,
+      1
+    ],
+    "seller_earned_units": [
+      0,
+      1
+    ],
+    "live_fee_units": [
+      0,
+      1,
+      2
+    ],
+    "stripe_fee_units": [
+      0,
+      1
+    ],
+    "stripe_live_fee_units": [
+      0,
+      1
+    ],
+    "revoked_units": [
+      0,
+      1,
+      2
+    ],
+    "restored_units": [
+      0,
+      1,
+      2
+    ]
   },
   "initial": {
     "crypto_paid_units": 0,
@@ -62,57 +116,334 @@
     "restored_units": 0
   },
   "actions": [
-    {"name": "CreditCryptoDeposit", "guard": "crypto_paid_units < 2", "updates": {"crypto_paid_units": "crypto_paid_units + 1"}},
-    {"name": "SubscribeUnlimited", "guard": "period in ['none', 'expired'] and stripe_live_fee_units == 0 and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"fee_units": "fee_units + 1", "spent_units": "spent_units + 1", "period": "'active'", "live_fee_units": "1"}},
-    {"name": "MintStripeUnlimitedFee", "guard": "period in ['none', 'expired'] and live_fee_units == 0 and stripe_live_fee_units == 0 and stripe_fee_units == 0", "updates": {"stripe_fee_units": "1", "stripe_live_fee_units": "1", "period": "'active'"}},
-    {"name": "RenewUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and stripe_live_fee_units == 0 and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"fee_units": "fee_units + 1", "spent_units": "spent_units + 1", "live_fee_units": "live_fee_units + 1"}},
-    {"name": "AdmitRoutedUnlimitedHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane']", "updates": {"routed_hold": "'unlimited_active'"}},
-    {"name": "CloseRoutedUnlimitedHold", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'"}},
-    {"name": "CloseRoutedUnlimitedHoldExhaustingFairUse", "guard": "routed_hold == 'unlimited_active' and period in ['active', 'slow_lane']", "updates": {"routed_hold": "'charged'", "period": "'fair_use_exhausted'"}},
-    {"name": "CloseRoutedUnlimitedHoldExhaustingDailyAllowance", "guard": "routed_hold == 'unlimited_active' and period == 'active'", "updates": {"routed_hold": "'charged'", "period": "'slow_lane'"}},
-    {"name": "SlowLaneWindowRecovers", "guard": "period == 'slow_lane'", "updates": {"period": "'active'"}},
-    {"name": "CloseRoutedUnlimitedHoldSellerServed", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'"}},
-    {"name": "LateAdmitRoutedUnlimitedOfflineHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane', 'fair_use_exhausted']", "updates": {"routed_hold": "'unlimited_offline'"}},
-    {"name": "CloseRoutedUnlimitedOfflineHold", "guard": "routed_hold == 'unlimited_offline'", "updates": {"routed_hold": "'charged'"}},
-    {"name": "CloseRoutedUnlimitedOfflineHoldExhaustingDailyAllowance", "guard": "routed_hold == 'unlimited_offline' and period == 'active'", "updates": {"routed_hold": "'charged'", "period": "'slow_lane'"}},
-    {"name": "CloseRoutedUnlimitedOfflineHoldExhaustingFairUse", "guard": "routed_hold == 'unlimited_offline' and period in ['active', 'slow_lane']", "updates": {"routed_hold": "'charged'", "period": "'fair_use_exhausted'"}},
-    {"name": "AdmitRoutedFreeAccessHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane', 'fair_use_exhausted'] and free_used < 1", "updates": {"routed_hold": "'free_active'", "free_used": "free_used + 1"}},
-    {"name": "LateAdmitRoutedFreeAccessOfflineHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane', 'fair_use_exhausted'] and free_used < 1", "updates": {"routed_hold": "'free_offline'", "free_used": "free_used + 1"}},
-    {"name": "CloseRoutedFreeAccessHold", "guard": "routed_hold in ['free_active', 'free_offline']", "updates": {"routed_hold": "'charged'"}},
-    {"name": "ZeroCloseRoutedFreeAccessHold", "guard": "routed_hold in ['free_active', 'free_offline'] and free_used >= 1", "updates": {"routed_hold": "'charged'", "free_used": "free_used - 1"}},
-    {"name": "RollFreeAccessDay", "guard": "routed_hold not in ['free_active', 'free_offline'] and free_used >= 1", "updates": {"free_used": "0"}},
-    {"name": "ExpireUnlimitedPeriod", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units == 1 and stripe_live_fee_units == 0", "updates": {"period": "'expired'", "live_fee_units": "0"}},
-    {"name": "ExpireStripeUnlimitedPeriod", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and stripe_live_fee_units == 1 and live_fee_units == 0", "updates": {"period": "'expired'", "stripe_live_fee_units": "0"}},
-    {"name": "ExpireIntoRenewedPeriod", "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units == 2", "updates": {"live_fee_units": "1", "period": "'active'"}},
-    {"name": "ExpireIntoRenewedPeriodInSlowLane", "guard": "period == 'slow_lane' and live_fee_units == 2", "updates": {"live_fee_units": "1"}},
-    {"name": "RevokeUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1", "updates": {"revoked_units": "revoked_units + live_fee_units", "live_fee_units": "0", "period": "'expired'"}},
-    {"name": "RevokeStripeUnlimitedFee", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and stripe_live_fee_units == 1", "updates": {"stripe_live_fee_units": "0", "period": "'expired'"}},
-    {"name": "RevokeUnlimitedRestoreFee", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1", "updates": {"revoked_units": "revoked_units + live_fee_units", "live_fee_units": "0", "period": "'expired'", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units"}},
-    {"name": "StripeDisputeLostAutoRevokeUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0", "updates": {"revoked_units": "revoked_units + live_fee_units", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units", "crypto_paid_units": "crypto_paid_units - 1", "live_fee_units": "0", "period": "'expired'"}},
-    {"name": "StripeRefundShortfallAutoRevokeUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0", "updates": {"revoked_units": "revoked_units + live_fee_units", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units", "crypto_paid_units": "crypto_paid_units - 1", "live_fee_units": "0", "period": "'expired'"}},
-    {"name": "AdmitRoutedPaidHold", "guard": "routed_hold in ['none', 'charged'] and period != 'active' and period != 'slow_lane' and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"routed_hold": "'paid_active'", "routed_usdc_held": "1"}},
-    {"name": "CloseRoutedPaidHold", "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1", "updates": {"routed_hold": "'charged'", "routed_usdc_held": "0", "spent_units": "spent_units + 1"}},
-    {"name": "CloseRoutedPaidHoldSellerServed", "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1", "updates": {"routed_hold": "'charged'", "routed_usdc_held": "0", "spent_units": "spent_units + 1", "seller_earned_units": "1"}}
+    {
+      "name": "CreditCryptoDeposit",
+      "guard": "crypto_paid_units < 2",
+      "updates": {
+        "crypto_paid_units": "crypto_paid_units + 1"
+      }
+    },
+    {
+      "name": "SubscribeUnlimited",
+      "guard": "period in ['none', 'expired'] and stripe_live_fee_units == 0 and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1",
+      "updates": {
+        "fee_units": "fee_units + 1",
+        "spent_units": "spent_units + 1",
+        "period": "'active'",
+        "live_fee_units": "1"
+      }
+    },
+    {
+      "name": "MintStripeUnlimitedFee",
+      "guard": "period in ['none', 'expired'] and live_fee_units == 0 and stripe_live_fee_units == 0 and stripe_fee_units == 0",
+      "updates": {
+        "stripe_fee_units": "1",
+        "stripe_live_fee_units": "1",
+        "period": "'active'"
+      }
+    },
+    {
+      "name": "RenewUnlimited",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and stripe_live_fee_units == 0 and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1",
+      "updates": {
+        "fee_units": "fee_units + 1",
+        "spent_units": "spent_units + 1",
+        "live_fee_units": "live_fee_units + 1"
+      }
+    },
+    {
+      "name": "AdmitRoutedUnlimitedHold",
+      "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane']",
+      "updates": {
+        "routed_hold": "'unlimited_active'"
+      }
+    },
+    {
+      "name": "CloseRoutedUnlimitedHold",
+      "guard": "routed_hold == 'unlimited_active'",
+      "updates": {
+        "routed_hold": "'charged'"
+      }
+    },
+    {
+      "name": "CloseRoutedUnlimitedHoldExhaustingFairUse",
+      "guard": "routed_hold == 'unlimited_active' and period in ['active', 'slow_lane']",
+      "updates": {
+        "routed_hold": "'charged'",
+        "period": "'fair_use_exhausted'"
+      }
+    },
+    {
+      "name": "CloseRoutedUnlimitedHoldExhaustingDailyAllowance",
+      "guard": "routed_hold == 'unlimited_active' and period == 'active'",
+      "updates": {
+        "routed_hold": "'charged'",
+        "period": "'slow_lane'"
+      }
+    },
+    {
+      "name": "SlowLaneWindowRecovers",
+      "guard": "period == 'slow_lane'",
+      "updates": {
+        "period": "'active'"
+      }
+    },
+    {
+      "name": "CloseRoutedUnlimitedHoldSellerServed",
+      "guard": "routed_hold == 'unlimited_active'",
+      "updates": {
+        "routed_hold": "'charged'"
+      }
+    },
+    {
+      "name": "LateAdmitRoutedUnlimitedOfflineHold",
+      "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane', 'fair_use_exhausted']",
+      "updates": {
+        "routed_hold": "'unlimited_offline'"
+      }
+    },
+    {
+      "name": "CloseRoutedUnlimitedOfflineHold",
+      "guard": "routed_hold == 'unlimited_offline'",
+      "updates": {
+        "routed_hold": "'charged'"
+      }
+    },
+    {
+      "name": "CloseRoutedUnlimitedOfflineHoldExhaustingDailyAllowance",
+      "guard": "routed_hold == 'unlimited_offline' and period == 'active'",
+      "updates": {
+        "routed_hold": "'charged'",
+        "period": "'slow_lane'"
+      }
+    },
+    {
+      "name": "CloseRoutedUnlimitedOfflineHoldExhaustingFairUse",
+      "guard": "routed_hold == 'unlimited_offline' and period in ['active', 'slow_lane']",
+      "updates": {
+        "routed_hold": "'charged'",
+        "period": "'fair_use_exhausted'"
+      }
+    },
+    {
+      "name": "AdmitRoutedFreeAccessHold",
+      "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane', 'fair_use_exhausted'] and free_used < 1",
+      "updates": {
+        "routed_hold": "'free_active'",
+        "free_used": "free_used + 1"
+      }
+    },
+    {
+      "name": "LateAdmitRoutedFreeAccessOfflineHold",
+      "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane', 'fair_use_exhausted'] and free_used < 1",
+      "updates": {
+        "routed_hold": "'free_offline'",
+        "free_used": "free_used + 1"
+      }
+    },
+    {
+      "name": "CloseRoutedFreeAccessHold",
+      "guard": "routed_hold in ['free_active', 'free_offline']",
+      "updates": {
+        "routed_hold": "'charged'"
+      }
+    },
+    {
+      "name": "ZeroCloseRoutedFreeAccessHold",
+      "guard": "routed_hold in ['free_active', 'free_offline'] and free_used >= 1",
+      "updates": {
+        "routed_hold": "'charged'",
+        "free_used": "free_used - 1"
+      }
+    },
+    {
+      "name": "RollFreeAccessDay",
+      "guard": "routed_hold not in ['free_active', 'free_offline'] and free_used >= 1",
+      "updates": {
+        "free_used": "0"
+      }
+    },
+    {
+      "name": "ExpireUnlimitedPeriod",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units == 1 and stripe_live_fee_units == 0",
+      "updates": {
+        "period": "'expired'",
+        "live_fee_units": "0"
+      }
+    },
+    {
+      "name": "ExpireStripeUnlimitedPeriod",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and stripe_live_fee_units == 1 and live_fee_units == 0",
+      "updates": {
+        "period": "'expired'",
+        "stripe_live_fee_units": "0"
+      }
+    },
+    {
+      "name": "ExpireIntoRenewedPeriod",
+      "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units == 2",
+      "updates": {
+        "live_fee_units": "1",
+        "period": "'active'"
+      }
+    },
+    {
+      "name": "ExpireIntoRenewedPeriodInSlowLane",
+      "guard": "period == 'slow_lane' and live_fee_units == 2",
+      "updates": {
+        "live_fee_units": "1"
+      }
+    },
+    {
+      "name": "RevokeUnlimited",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1",
+      "updates": {
+        "revoked_units": "revoked_units + live_fee_units",
+        "live_fee_units": "0",
+        "period": "'expired'"
+      }
+    },
+    {
+      "name": "RevokeStripeUnlimitedFee",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and stripe_live_fee_units == 1",
+      "updates": {
+        "stripe_live_fee_units": "0",
+        "period": "'expired'"
+      }
+    },
+    {
+      "name": "RevokeUnlimitedRestoreFee",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1",
+      "updates": {
+        "revoked_units": "revoked_units + live_fee_units",
+        "live_fee_units": "0",
+        "period": "'expired'",
+        "restored_units": "restored_units + live_fee_units",
+        "spent_units": "spent_units - live_fee_units"
+      }
+    },
+    {
+      "name": "StripeDisputeLostAutoRevokeUnlimited",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0",
+      "updates": {
+        "revoked_units": "revoked_units + live_fee_units",
+        "restored_units": "restored_units + live_fee_units",
+        "spent_units": "spent_units - live_fee_units",
+        "crypto_paid_units": "crypto_paid_units - 1",
+        "live_fee_units": "0",
+        "period": "'expired'"
+      }
+    },
+    {
+      "name": "StripeRefundShortfallAutoRevokeUnlimited",
+      "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0",
+      "updates": {
+        "revoked_units": "revoked_units + live_fee_units",
+        "restored_units": "restored_units + live_fee_units",
+        "spent_units": "spent_units - live_fee_units",
+        "crypto_paid_units": "crypto_paid_units - 1",
+        "live_fee_units": "0",
+        "period": "'expired'"
+      }
+    },
+    {
+      "name": "AdmitRoutedPaidHold",
+      "guard": "routed_hold in ['none', 'charged'] and period != 'active' and period != 'slow_lane' and (crypto_paid_units - spent_units - routed_usdc_held) >= 1",
+      "updates": {
+        "routed_hold": "'paid_active'",
+        "routed_usdc_held": "1"
+      }
+    },
+    {
+      "name": "CloseRoutedPaidHold",
+      "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1",
+      "updates": {
+        "routed_hold": "'charged'",
+        "routed_usdc_held": "0",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "CloseRoutedPaidHoldSellerServed",
+      "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1",
+      "updates": {
+        "routed_hold": "'charged'",
+        "routed_usdc_held": "0",
+        "spent_units": "spent_units + 1",
+        "seller_earned_units": "1"
+      }
+    }
   ],
   "invariants": [
-    {"name": "BalanceConservation", "expr": "spent_units + routed_usdc_held <= crypto_paid_units", "description": "Plan fees, paid charges and active paid holds never exceed crypto-funded paid credits; the fee is consumed, not retained."},
-    {"name": "FeeCountedAsSpent", "expr": "fee_units - restored_units <= spent_units", "description": "Every plan_fee_charges row not restored to PAYG by a revocation is counted in spent credits, so the fee can never also pay for other models."},
-    {"name": "EntitlementRequiresConsumedFee", "expr": "period in ['none', 'expired'] or (live_fee_units + stripe_live_fee_units) >= 1", "description": "No Unlimited period exists without a live unrevoked unexpired fee."},
-    {"name": "UnlimitedHoldHoldsNothing", "expr": "routed_hold != 'unlimited_active' or (routed_usdc_held == 0 and (fee_units + stripe_fee_units) >= 1)", "description": "An unlimited_applied hold is zero-bound and requires a paid fee."},
-    {"name": "UnlimitedOfflineHoldHoldsNothing", "expr": "routed_hold != 'unlimited_offline' or (routed_usdc_held == 0 and (fee_units + stripe_fee_units) >= 1)", "description": "An offline (late-admitted) Unlimited hold is zero-bound and exists only for an account that bought a plan (coverage itself is judged at the served time; an account that never had a plan is refused, never recorded)."},
-    {"name": "FreeAccessWithinDailyLimit", "expr": "free_used <= 1", "description": "Online admits and late admits of free requests together never push the day's free access count past the daily limit."},
-    {"name": "FreeAccessHoldHoldsNothing", "expr": "routed_hold not in ['free_active', 'free_offline'] or (routed_usdc_held == 0 and free_used >= 1)", "description": "A free access hold, online or offline, holds no paid credit and is counted in the day's usage."},
-    {"name": "NoRoutedHoldLeak", "expr": "(routed_usdc_held == 1) == (routed_hold == 'paid_active')", "description": "Paid credit is held exactly while a paid routed hold is active."},
-    {"name": "SellerEarningOnlyFromPaidUsage", "expr": "seller_earned_units <= spent_units - fee_units + restored_units", "description": "Seller earnings come only from paid usage charges, never from a plan fee or an unlimited close."},
-    {"name": "RevocationBounded", "expr": "restored_units <= revoked_units and revoked_units + live_fee_units <= fee_units", "description": "Each fee charge is revoked at most once and restores at most its own price; restored credits never exceed revoked fees."},
-    {"name": "SlowLaneNeverBillsCoveredRequests", "expr": "period != 'slow_lane' or routed_hold != 'paid_active'", "description": "Past the daily allowance with the slow lane on, covered requests are paced, never admitted on the paid lane: an entitled subscriber is not charged for the covered model."},
-    {"name": "FundingMutuallyExclusive", "expr": "live_fee_units == 0 or stripe_live_fee_units == 0", "description": "Live balance and Stripe card fees never overlap."}
+    {
+      "name": "BalanceConservation",
+      "expr": "spent_units + routed_usdc_held <= crypto_paid_units",
+      "description": "Plan fees, paid charges and active paid holds never exceed crypto-funded paid credits; the fee is consumed, not retained."
+    },
+    {
+      "name": "FeeCountedAsSpent",
+      "expr": "fee_units - restored_units <= spent_units",
+      "description": "Every plan_fee_charges row not restored to PAYG by a revocation is counted in spent credits, so the fee can never also pay for other models."
+    },
+    {
+      "name": "EntitlementRequiresConsumedFee",
+      "expr": "period in ['none', 'expired'] or (live_fee_units + stripe_live_fee_units) >= 1",
+      "description": "No Unlimited period exists without a live unrevoked unexpired fee."
+    },
+    {
+      "name": "UnlimitedHoldHoldsNothing",
+      "expr": "routed_hold != 'unlimited_active' or (routed_usdc_held == 0 and (fee_units + stripe_fee_units) >= 1)",
+      "description": "An unlimited_applied hold is zero-bound and requires a paid fee."
+    },
+    {
+      "name": "UnlimitedOfflineHoldHoldsNothing",
+      "expr": "routed_hold != 'unlimited_offline' or (routed_usdc_held == 0 and (fee_units + stripe_fee_units) >= 1)",
+      "description": "An offline (late-admitted) Unlimited hold is zero-bound and exists only for an account that bought a plan (coverage itself is judged at the served time; an account that never had a plan is refused, never recorded)."
+    },
+    {
+      "name": "FreeAccessWithinDailyLimit",
+      "expr": "free_used <= 1",
+      "description": "Online admits and late admits of free requests together never push the day's free access count past the daily limit."
+    },
+    {
+      "name": "FreeAccessHoldHoldsNothing",
+      "expr": "routed_hold not in ['free_active', 'free_offline'] or (routed_usdc_held == 0 and free_used >= 1)",
+      "description": "A free access hold, online or offline, holds no paid credit and is counted in the day's usage."
+    },
+    {
+      "name": "NoRoutedHoldLeak",
+      "expr": "(routed_usdc_held == 1) == (routed_hold == 'paid_active')",
+      "description": "Paid credit is held exactly while a paid routed hold is active."
+    },
+    {
+      "name": "SellerEarningOnlyFromPaidUsage",
+      "expr": "seller_earned_units <= spent_units - fee_units + restored_units",
+      "description": "Seller earnings come only from paid usage charges, never from a plan fee or an unlimited close."
+    },
+    {
+      "name": "RevocationBounded",
+      "expr": "restored_units <= revoked_units and revoked_units + live_fee_units <= fee_units",
+      "description": "Each fee charge is revoked at most once and restores at most its own price; restored credits never exceed revoked fees."
+    },
+    {
+      "name": "SlowLaneNeverBillsCoveredRequests",
+      "expr": "period != 'slow_lane' or routed_hold != 'paid_active'",
+      "description": "Past the daily allowance with the slow lane on, covered requests are paced, never admitted on the paid lane: an entitled subscriber is not charged for the covered model."
+    },
+    {
+      "name": "FundingMutuallyExclusive",
+      "expr": "live_fee_units == 0 or stripe_live_fee_units == 0",
+      "description": "Live balance and Stripe card fees never overlap."
+    }
   ],
   "terminal_states": [
     "routed_hold in ['none', 'charged'] and period in ['none', 'expired'] and crypto_paid_units == 2 and (crypto_paid_units - spent_units) == 0",
     "routed_hold in ['none', 'charged'] and period == 'expired' and fee_units == 2 and crypto_paid_units == 2"
   ],
-  "related_specs": ["billing-settlement", "seller-ledger"],
+  "related_specs": [
+    "billing-settlement",
+    "seller-ledger"
+  ],
   "latest_change_note": "SPEC-005 v0.6.86 (Appendix I.11): /internal/plans/me also returns trial_card_refused_utc while the refused payment's own trial subscription is still incomplete. Read-only status field; no write, fee, entitlement or eligibility changes. Modeled transitions are unchanged. Earlier: SPEC-005 v0.6.84 (Appendix I.11): POST /internal/prepaid/stripe/webhook records a charge.failed that Stripe Radar blocked for a card that already had a trial on another account (unlimited_trial_card_refusals, shown as trial_card_refused_utc by /internal/plans/me), and a background pass copies trial card fingerprints to the Radar value list prepaid.stripe.unlimited_trial_card_list_id. A blocked charge collected nothing, so no fee, entitlement or balance changes. Modeled transitions are unchanged. Earlier: SPEC-005 v0.6.83 (Appendix I.11): POST /internal/plans/unlimited/cancel ends a past_due, unpaid, incomplete or paused card subscription (or an active one whose current-period renewal is unpaid) at once in Stripe and voids its open invoices with nothing paid; trialing and active ones keep cancel_at_period_end. Subscription events end a subscription set to cancel at period end once it goes delinquent, and void the open unpaid invoices of any ended Unlimited subscription. It grants and revokes no entitlement and writes only the unlimited_subscriptions status row and a lifecycle event; voided invoices were never paid, so no plan_fee_charges row exists for them. Modeled transitions are unchanged. Earlier: SPEC-005 v0.6.82 (Appendix I.11): POST /internal/plans/unlimited/resume clears cancel_at_period_end on a live card subscription that Stripe reports active or trialing. It grants no entitlement, charges nothing and writes only the unlimited_subscriptions status row and a lifecycle event; the later renewal is the already-modeled invoice.paid grant. Card-blocked, frozen and disputed accounts are refused. Modeled transitions are unchanged. Earlier: SPEC-005 v0.6.71 (Appendix I.15): upstream-fault Unlimited UseBound closes record (0,0,0) and skip usage/pace updates; non-fault closes (incl. response_byte_cap_exceeded, kept billable to prevent free >8MiB upstream-burn retries) with use_bound_observed=true (Unlimited-only, 400 fallback) clamp estimates without (0,0) fallback; unobserved falls back omitted prompt to max_prompt and (0,0) to bounds; updateEWMA=false. Modeled invariants unchanged. Earlier: Member tiers (SPEC-005 v0.6.70 §5.6.3; off by default): while member_tiers is enabled, POST /internal/plans/subscribe refuses the Starter/Builder/Pro/Max deposit plans with 410 plans_replaced_by_member_tiers; Unlimited subscribe, fees, coverage, fair use and revocation are unchanged, and Unlimited fees are not counted in member-tier math. The plans catalog adds member_tiers and the account summary adds member. Modeled transitions are unchanged. Earlier: SPEC-005 v0.6.68 (Appendix I.14): Trial-to-paid carryover reset clears rolling unlimited_usage_hourly buckets (<= floor_hour(period_start_ms)) and unlimited_pace once per unrevoked $1 trial when entering the first paid Unlimited period (eagerly at grant when now_ms >= period_start_ms, or lazily on the first covered paid admission and reflected read-only in status while preserving buckets strictly after floor_hour(period_start_ms) when minted early), and skips hourly/pace writes for in-flight or stale-reaped trial holds closing at or after paid period start. Modeled fee, admission, slot, fair-use, and revocation invariants are unchanged (no schema change or compat floor).",
   "card_payment_pause_note": "Card payment pause (SPEC-052 v0.12.0 R008, SPEC-005 v0.6.85): 4 failed card payments that the buyer started within 24 hours (charge.failed, one card_payment_failures row per charge) refuse new top-up and Unlimited card checkouts with 403 card_payments_paused for 24 hours and expire the account's open Checkout sessions. It only disables the card checkout action; renewals, seat changes, revocation, the portal and buying from the balance do not check it, so every reachable state is one already modeled.",
   "account_card_block_note": "Account card blocks (SPEC-005 v0.6.80 §2.1g): account_card_blocks refuses new card payments for one account (403 card_payments_disabled) and removes the card rail from its balance. It only disables card checkout, seat increase, renewal resume and auto-recharge actions and changes no balance or admission, so every reachable state is one already modeled.",

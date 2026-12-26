@@ -161,6 +161,15 @@ func TestCardBlockStopsAutoRechargeAndUnlimitedCheckout(t *testing.T) {
 		if sent, err := store.MarkAutoRechargeSent(ctx, "acct_ar", attempt, now); err != nil || !sent {
 			t.Fatalf("MarkAutoRechargeSent after clearing gates: sent=%v err=%v", sent, err)
 		}
+		if _, err := store.CloseAccount(ctx, "acct_ar", now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`UPDATE prepaid_stripe_auto_recharge SET enabled = 1 WHERE account_id = 'acct_ar'`); err != nil {
+			t.Fatal(err)
+		}
+		if sent, err := store.MarkAutoRechargeSent(ctx, "acct_ar", attempt, now); err != nil || sent {
+			t.Fatalf("MarkAutoRechargeSent after the closure: sent=%v err=%v", sent, err)
+		}
 	}
 }
 

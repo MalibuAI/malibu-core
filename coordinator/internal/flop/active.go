@@ -479,6 +479,14 @@ func isActiveBuyerSelfDealing(ctx context.Context, billingReadDB *sql.DB, buyerA
 		return true, nil
 	}
 
+	// The links of a closed account are erased, so nothing can be ruled out.
+	if tables["account_closures"] {
+		var closed bool
+		if err := billingReadDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_closures WHERE account_id = ?)`, buyerAccountID).Scan(&closed); err != nil || closed {
+			return true, nil
+		}
+	}
+
 	claimantAccounts := make(map[string]bool)
 	claimantGHIDs := make(map[int64]bool)
 	for _, c := range clusterClaims {

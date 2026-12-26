@@ -154,7 +154,7 @@ func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r
 	codeChallenge := strings.TrimSpace(r.URL.Query().Get("code_challenge"))
 	codeChallengeMethod := strings.TrimSpace(r.URL.Query().Get("code_challenge_method"))
 	if isCustomSchemeURL(returnTo) && action == oauthActionSellerBind {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "Custom-scheme callbacks are not allowed for seller bind")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "Custom-scheme callbacks are not allowed for this action")
 		return
 	}
 	if isCustomSchemeURL(returnTo) && codeChallenge == "" {
@@ -427,6 +427,9 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	var handoff storage.OAuthHandoff
 	if pkceStore, ok := s.store.(oauthPKCEStore); ok {
 		handoff, err = pkceStore.ConsumeOAuthHandoffPKCE(r.Context(), auth.StateHash(req.Handoff), key, s.now(), req.CodeVerifier)
+	} else if req.CodeVerifier != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_handoff", "Handoff token is invalid")
+		return
 	} else {
 		handoff, err = s.store.ConsumeOAuthHandoff(r.Context(), auth.StateHash(req.Handoff), key, s.now())
 	}

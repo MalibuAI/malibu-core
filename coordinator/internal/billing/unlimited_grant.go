@@ -142,9 +142,7 @@ SELECT c.id, c.period_start_ms, c.period_end_ms, COALESCE(g.note, '')
 			return ErrUnlimitedRevocationDisabled
 		}
 
-		known, err := hasRow(ctx, conn, "grant account", `SELECT EXISTS(SELECT 1 FROM account_github_links WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM account_google_links WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, in.AccountID)
+		known, err := accountHasSignInTx(ctx, conn, in.AccountID)
 		if err != nil {
 			return err
 		}

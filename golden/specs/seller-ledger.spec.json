@@ -1,4 +1,5 @@
 {
+  "auth_email_unfunded_402_note": "AdmitRoutedHold returns ErrRoutedInsufficientPrepaid instead of ErrRoutedBillingUnsupported for unfunded accounts; no seller-ledger transition changes.",
   "unlimited_reaper_pacing_note": "SPEC-005 v0.6.90: coordinator routed billing wires OnUnlimitedPaced counter hook and 25m ReapStaleUnlimitedRoutedHolds alongside unchanged 3h reaper. Seller ledger transitions unchanged.",
   "free_access_hardening_note": "Free-access hardening: routedbilling fallback is scoped to configured free-access requests (zero-bound, zero seller attribution). Transitions unchanged.",
   "gateway_route_credentials_note": "Gateway route credentials: every /internal/seller-ledger/* route (summary, payouts, withdraw, wallet bind, convert credits, config, accounts, freeze) accepts auth.gateway_payout_token when set, instead of the general gateway token (accepted too only while gateway_payout_rollout is on); the operator key is refused there when it equals an accepted gateway token. Routes may move to the loopback internal listener. Seller attribution, maturation, holds, caps, withdrawals and earnings transitions are unchanged.",

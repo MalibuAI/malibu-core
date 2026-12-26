@@ -178,7 +178,7 @@ func TestRoutedBillingServiceAuthPricingAdmitAndClose(t *testing.T) {
 		t.Fatalf("expected 409 on duplicate request_id, got %d body=%s", recDup.Code, recDup.Body.String())
 	}
 
-	// M5: Donation / unbacked account gets 403 routed_model_billing_unsupported.
+	// M5: Unfunded account with neither allowance nor prepaid balance gets 402 insufficient_balance.
 	recDonation := doReq(t, svc, "svc-token-test", "admit", admitRequest{
 		AccountID:            "acct-donation",
 		RequestID:            "req-donation-1",
@@ -187,8 +187,8 @@ func TestRoutedBillingServiceAuthPricingAdmitAndClose(t *testing.T) {
 		MaxPromptTokensBound: 1000,
 		MaxOutputTokensBound: 1000,
 	})
-	if recDonation.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 routed_model_billing_unsupported, got %d body=%s", recDonation.Code, recDonation.Body.String())
+	if recDonation.Code != http.StatusPaymentRequired || !strings.Contains(recDonation.Body.String(), "insufficient_balance") || !strings.Contains(recDonation.Body.String(), `"unclampable":true`) {
+		t.Fatalf("expected 402 insufficient_balance with unclampable=true, got %d body=%s", recDonation.Code, recDonation.Body.String())
 	}
 }
 

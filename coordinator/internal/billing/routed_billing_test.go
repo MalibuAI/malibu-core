@@ -290,7 +290,7 @@ func TestRoutedBillingOverageOptOutDonationZeroBalanceAndReaper(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	day := "2026-12-06"
 
-	// M5: Account with neither prepaid balance nor allowance grant is refused as unsupported.
+	// M5: Account with neither prepaid balance nor allowance grant returns insufficient prepaid (402).
 	_, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 		AccountID:           "acct-donation",
 		RequestID:           "routed-donation-1",
@@ -305,8 +305,8 @@ func TestRoutedBillingOverageOptOutDonationZeroBalanceAndReaper(t *testing.T) {
 		GlobalMultiplierPPM: 1_000_000,
 		Now:                 now,
 	})
-	if !errors.Is(err, ErrRoutedBillingUnsupported) {
-		t.Fatalf("expected ErrRoutedBillingUnsupported for donation account, got %v", err)
+	if !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("expected ErrRoutedInsufficientPrepaid for unfunded account, got %v", err)
 	}
 
 	// H4: Auto funding respects allowanceOverage=false even when prepaid balance exists.
@@ -1045,6 +1045,36 @@ func TestRoutedBillingAutoAllowanceKeyBudgetAndCancelByRequestID(t *testing.T) {
 	if err != nil || hNoPre.Funding != RoutedFundingAllowance || hNoPre.MaxOutputTokens != 19_000 {
 		t.Fatalf("staker without prepaid failed: %+v err=%v", hNoPre, err)
 	}
+	// 2b. Staker with prepaid row drained to $0 (overage=true) and positive remaining allowance:
+	// Attempt 1 (ClampOutputTokens=false) returns clampable ErrRoutedInsufficientPrepaid (NOT ErrRoutedNoPrepaidAccount)
+	// so the gateway still runs Attempt 2 and switches cleanly to clamped allowance.
+	seedAllowanceGrant(t, store, "acct-allow-zero-pre", day, 200_000)
+	seedPrepaidAccount(t, store, "acct-allow-zero-pre", 10)
+	if _, err := store.AdmitPrepaid(ctx, "acct-allow-zero-pre", "drain-1", "m", 10, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-allow-zero-pre", RequestID: "req-allow-zero-pre-1",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) || errors.Is(err, ErrRoutedNoPrepaidAccount) {
+		t.Fatalf("expected clampable ErrRoutedInsufficientPrepaid (not ErrRoutedNoPrepaidAccount), got %v", err)
+	}
+	hZeroPre, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-allow-zero-pre", RequestID: "req-allow-zero-pre-2",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	})
+	if err != nil || hZeroPre.Funding != RoutedFundingAllowance || hZeroPre.MaxOutputTokens != 19_000 {
+		t.Fatalf("expected Attempt 2 to switch and clamp into allowance: %+v err=%v", hZeroPre, err)
+	}
+
 	// Remaining allowance is now 0 -> overage=false returns ErrRoutedAllowanceExhausted;
 	// exhausted allowance with prepaid balance falls through and clamps against prepaid.
 	if err := store.SetAllowanceOverage(ctx, "acct-allow-nopre", false, now); err != nil {

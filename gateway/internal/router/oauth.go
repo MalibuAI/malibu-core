@@ -402,11 +402,16 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	}
 }
 
+type accountEmailStore interface {
+	PrimaryAccountEmail(ctx context.Context, accountID string) (string, error)
+}
+
 func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
+	setNoStoreHeaders(w.Header())
 	var req struct {
 		Handoff      string `json:"handoff"`
 		CodeVerifier string `json:"code_verifier"`
@@ -448,13 +453,18 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Ref) != "" {
 		s.attributeReferralBestEffort(r.Context(), handoff.AccountID, req.Ref, req.FirstClickAt, "oauth_handoff")
 	}
-	setNoStoreHeaders(w.Header())
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"api_key":        apiKey,
 		"key_id":         key.KeyID,
 		"key_prefix":     key.KeyHashPrefix,
 		"is_new_account": handoff.IsNewAccount,
-	})
+	}
+	if es, ok := s.store.(accountEmailStore); ok {
+		if email, err := es.PrimaryAccountEmail(r.Context(), handoff.AccountID); err == nil && email != "" {
+			resp["email"] = email
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) recordOAuthKeyMint(r *http.Request, accountID string, key storage.APIKey) {

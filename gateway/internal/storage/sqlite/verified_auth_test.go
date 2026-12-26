@@ -165,3 +165,81 @@ func TestEmailAuthCodeAttemptsAndAppleNonceReplay(t *testing.T) {
 		t.Fatalf("expected newer OTP ec_new to remain usable, got %v", err)
 	}
 }
+
+func TestPrimaryAccountEmailPrecedenceAndVerifiedResultEmail(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Account with only noreply GitHub email returns "".
+	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_noreply", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_noreply", Provider: "github", ProviderUserID: "gh-noreply", Email: "12345+dev@users.noreply.github.com", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.PrimaryAccountEmail(ctx, "acct_noreply")
+	if err != nil || got != "" {
+		t.Fatalf("expected empty email for noreply GitHub, got (%q, %v)", got, err)
+	}
+
+	// Precedence: google > email > apple > github.
+	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_prec", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		provider, sub, email, want string
+		offset                     time.Duration
+	}{
+		{"github", "gh-1", "gh@example.com", "gh@example.com", 0},
+		{"apple", "ap-1", "ap@example.com", "ap@example.com", time.Second},
+		{"email", "em@example.com", "em@example.com", "em@example.com", 2 * time.Second},
+		{"google", "gg-1", "gg@example.com", "gg@example.com", 3 * time.Second},
+	} {
+		if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_prec", Provider: tc.provider, ProviderUserID: tc.sub, Email: tc.email, CreatedAt: now.Add(tc.offset)}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.PrimaryAccountEmail(ctx, "acct_prec")
+		if err != nil || got != tc.want {
+			t.Fatalf("after adding %s: got (%q, %v), want %q", tc.provider, got, err, tc.want)
+		}
+	}
+
+	// Create, link, and repeat login (with empty email on repeat Apple token) return Email.
+	created, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
+		Provider: "google", ProviderUserID: "g-mail", Email: "carol@example.com",
+		LinkByEmail: true, AccountID: "acct_carol", SignupEventID: "se_carol", ClientIP: "1.2.3.4",
+		WindowStart: now.Add(-24 * time.Hour), Now: now,
+	})
+	if err != nil || created.Email != "carol@example.com" {
+		t.Fatalf("create email: res=%+v err=%v", created, err)
+	}
+	linked, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
+		Provider: "apple", ProviderUserID: "ap-carol", Email: "carol@example.com",
+		LinkByEmail: true, AccountID: "acct_carol_2", SignupEventID: "se_carol_2", ClientIP: "1.2.3.4",
+		WindowStart: now.Add(-24 * time.Hour), Now: now.Add(time.Second),
+	})
+	if err != nil || !linked.LinkedExisting || linked.Email != "carol@example.com" {
+		t.Fatalf("link email: res=%+v err=%v", linked, err)
+	}
+	repeat, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
+		Provider: "apple", ProviderUserID: "ap-carol", Email: "",
+		LinkByEmail: false, AccountID: "acct_carol_3", SignupEventID: "se_carol_3", ClientIP: "1.2.3.4",
+		WindowStart: now.Add(-24 * time.Hour), Now: now.Add(2 * time.Second),
+	})
+	if err != nil || repeat.Email != "carol@example.com" {
+		t.Fatalf("repeat email: res=%+v err=%v", repeat, err)
+	}
+	// Repeat Apple login when Apple row itself has empty email falls back to PrimaryAccountEmail.
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_carol", Provider: "apple", ProviderUserID: "ap-carol-empty", Email: "", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	fallback, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
+		Provider: "apple", ProviderUserID: "ap-carol-empty", Email: "",
+		LinkByEmail: false, AccountID: "acct_carol_4", SignupEventID: "se_carol_4", ClientIP: "1.2.3.4",
+		WindowStart: now.Add(-24 * time.Hour), Now: now.Add(3 * time.Second),
+	})
+	if err != nil || fallback.Email != "carol@example.com" {
+		t.Fatalf("fallback email: res=%+v err=%v", fallback, err)
+	}
+}

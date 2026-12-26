@@ -341,11 +341,19 @@ func (s *Server) handleEmailAuthVerify(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Ref) != "" {
 		s.attributeReferralBestEffort(ctx, res.Account.AccountID, req.Ref, req.FirstClickAt, "email_otp")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	outEmail := res.Email
+	if outEmail == "" {
+		outEmail = email
+	}
+	resp := map[string]any{
 		"api_key":                 fullKey,
 		"key_id":                  key.KeyID,
 		"key_prefix":              key.KeyHashPrefix,
 		"is_new_account":          res.IsNewAccount,
 		"linked_existing_account": res.LinkedExisting,
-	})
+	}
+	if outEmail != "" {
+		resp["email"] = outEmail
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

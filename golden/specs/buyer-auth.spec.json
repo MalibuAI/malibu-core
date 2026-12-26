@@ -1,4 +1,5 @@
 {
+  "auth_email_unfunded_402_note": "Returns optional email on POST /v1/auth/apple/exchange, POST /v1/auth/email/verify, and POST /auth/handoff/exchange (via PrimaryAccountEmail: google > email > apple > github, excluding @users.noreply.github.com; no handoff.Contract change). Modeled auth, OAuth, handoff, and API-key lifecycle transitions are unchanged.",
   "request_body_read_error_note": "Request body read errors (SPEC-006 v0.9.201 §17.1): request_body.go readBoundedBody is the one bounded reader of the plans, balance deposit and account, payout, affiliate, creator, promo, stake and FLOP POST routes; it answers 413 only for a body over the limit, 408 request_body_timeout for a timeout and 400 for a cut body, before anything is forwarded or created. POST /v1/balance/account no longer creates an account from an incomplete or >4 KiB body. Modeled transitions unchanged.",
   "auto_routing_note": "Layer 2 auto-routing CORS headers: cors.go exposes X-Malibu-Auto-Reason and X-Malibu-Auto-Model in Access-Control-Expose-Headers; authentication, OAuth, handoff, and API-key lifecycle transitions are unchanged.",
   "id": "buyer-auth",

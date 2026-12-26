@@ -169,6 +169,8 @@
 
 **Change log v0.9.171 (2026-12-22, Related: MalibuAI/malibu-core#424):** §5.4.6 item 5: a non-empty top-level `provider` field on `/v1/chat/completions`, `/v1/responses` and `/v1/messages` is `400` `unsupported_parameter`, before any reservation, dispatch or charge. It used to be dropped silently, so a constraint such as `{"data_collection":"deny"}` looked accepted. On `/v1/messages` this is the one exception to ignoring unknown top-level keys (§5.4a).
 
+**Change log v0.9.198 (2026-12-26):** `POST /v1/auth/apple/exchange`, `POST /v1/auth/email/verify`, and `POST /auth/handoff/exchange` include optional `"email"` in `200 OK` JSON responses (resolved via `PrimaryAccountEmail`: `google > email > apple > github`, oldest first; omitted when empty or matching `@users.noreply.github.com`).
+
 **Change log v0.9.170 (2026-12-22):** Add `SPEC-006-R041` and §5.15, routed voice: `POST /v1/audio/speech` (per input character), `POST /v1/audio/transcriptions` (per second of audio) and the WebSocket `GET /v1/realtime` (per session second), served by the operator-configured `router_backend.audio_models` and billed on the media lane (SPEC-005 §2.1e item 12). `GET /v1/models` gains the modalities `speech`, `transcription` and `realtime`; the media rate card gains `audio` rows; `GET /v1/activity` accepts the three kinds. New codes: `audio_model_not_found`, `audio_request_rejected`, `audio_upstream_error`, `audio_upstream_timeout`, `websocket_required`. With no `audio_models` configured the voice routes serve nothing (`404` `audio_model_not_found`).
 
 **Change log v0.9.169 (2026-12-22):** `POST /v1/plans/unlimited/checkout` forwards the gateway-derived buyer IP (`s.clientIP(r)`, canonicalized without zone suffix, unmapped IPv4-mapped IPv6) as `X-MacProvider-Buyer-IP` on its own upstream request only on that route (caller-supplied copies are ignored). The coordinator stores and forwards `client_ip` exclusively when `marketing_consent` is true and `webhook.PublicAddr` holds (see SPEC-005 v0.6.72).
@@ -6922,7 +6924,7 @@ later phases.
    - `WalletSession` (`mps_`) callers -> HTTP 403 `routed_model_wallet_session_forbidden`
    - `/v1/messages`, `/v1/responses`, `/v1/swarm/*`, or hosted swarm seats -> HTTP 400 `routed_model_endpoint_unsupported`
    - `relay_blind` / SPEC-049 privacy-class callers -> HTTP 400 `privacy_mode_unsatisfied`
-   - Trusted pool / engine selectors and free `donation` / `wholesale_postpaid` accounts -> HTTP 403 `routed_model_billing_unsupported`
+   - Trusted pool / engine selectors and `wholesale_postpaid` accounts -> HTTP 403 `routed_model_billing_unsupported` (unfunded accounts with neither a prepaid balance record nor an allowance grant -> HTTP 402 `insufficient_balance`)
    - Non-positive `max_tokens` or `max_completion_tokens` (`< 1`) -> HTTP 400 `max_tokens_exceeded`
    - Non-text multimodal `content` parts (such as `image_url`) -> HTTP 400 `unsupported_media`
    Only authenticated prepaid (`SPEC-052`) and active stake-allowance (`SPEC-050`)

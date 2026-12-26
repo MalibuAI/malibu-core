@@ -992,14 +992,14 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 		t.Fatalf("gate checks hit upstream: %d -> %d", hitsBeforeGates, upstreamHits.Load())
 	}
 
-	// M5: Coordinator routed_model_billing_unsupported propagates as 403.
+	// M5: Legacy Coordinator routed_model_billing_unsupported maps to 402 insufficient_balance.
 	admitStatus.Store(http.StatusForbidden)
 	admitErrCode.Store("routed_model_billing_unsupported")
 	recM5 := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
-	if recM5.Code != http.StatusForbidden {
-		t.Fatalf("M5 expected 403, got %d %s", recM5.Code, recM5.Body.String())
+	if recM5.Code != http.StatusPaymentRequired {
+		t.Fatalf("M5 expected 402, got %d %s", recM5.Code, recM5.Body.String())
 	}
-	assertErrorCode(t, recM5.Body.String(), "routed_model_billing_unsupported")
+	assertErrorCode(t, recM5.Body.String(), "insufficient_balance")
 	admitStatus.Store(0)
 
 	// H5: Authoritative coordinator-first precedence on cold/flushed /poolz cache & fail-closed on /poolz outage.

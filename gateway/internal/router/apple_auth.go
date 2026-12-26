@@ -157,11 +157,15 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Ref) != "" {
 		s.attributeReferralBestEffort(ctx, res.Account.AccountID, req.Ref, req.FirstClickAt, "apple_auth")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"api_key":                 fullKey,
 		"key_id":                  key.KeyID,
 		"key_prefix":              key.KeyHashPrefix,
 		"is_new_account":          res.IsNewAccount,
 		"linked_existing_account": res.LinkedExisting,
-	})
+	}
+	if res.Email != "" {
+		resp["email"] = res.Email
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

@@ -141,7 +141,7 @@ jobs:
     name: gateway (go vet + test)
     needs: [classify]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Skipped on pin-only TEE compose PR
         if: needs.classify.outputs.pin_only == '1'

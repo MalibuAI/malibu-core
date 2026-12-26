@@ -1378,6 +1378,10 @@ type routedBillingHTTPError struct {
 	// classification on plan_slow_lane_paced (logs/busy-retry only; never
 	// emitted in buyer-facing responses).
 	PaceReason string
+	// Unclampable marks an internal 402 refusal where retrying with
+	// ClampOutputTokens=true cannot succeed (no prepaid row, zero available,
+	// Stripe-blocked, or legacy routed_model_billing_unsupported).
+	Unclampable bool
 	// ClampRetry marks the error of the clamped second admit attempt; an
 	// offline admit never follows it.
 	ClampRetry bool
@@ -1431,7 +1435,8 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 	if err == nil {
 		return resp, nil
 	}
-	if (err.Code != "insufficient_balance" && err.Code != "allowance_exhausted" && err.Code != "key_budget_exceeded") || req.MaxOutputTokensBound <= 1 {
+	if (err.Code != "insufficient_balance" && err.Code != "allowance_exhausted" && err.Code != "key_budget_exceeded") ||
+		err.Unclampable || err.RawCode == "routed_model_billing_unsupported" || req.MaxOutputTokensBound <= 1 {
 		return routedBillingAdmitResponse{}, err
 	}
 	clampHoldID, idErr := newGatewayRoutedHoldID()
@@ -1758,6 +1763,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			Message      string `json:"message"`
 			RetryAfterMs int64  `json:"retry_after_ms"`
 			PaceReason   string `json:"pace_reason"`
+			Unclampable  bool   `json:"unclampable"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(call.body, &env)
@@ -1775,11 +1781,17 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		st, typ, code, msg := buyerBalanceRefusal(env.Error.Code, "this request")
-		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg, RawStatus: call.status, RawCode: env.Error.Code}
+		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg, RawStatus: call.status, RawCode: env.Error.Code, Unclampable: env.Error.Unclampable}
 	case "model_not_allowed_for_key":
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage, RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_model_billing_unsupported":
-		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "This account's current billing mode does not cover this request (this model may require a Pay-As-You-Go credit balance rather than the Unlimited Plan)", RawStatus: call.status, RawCode: env.Error.Code}
+		// Legacy Coordinator compatibility during rolling deploys: an unfunded
+		// account with no allowance grant or prepaid balance row maps to 402
+		// insufficient_balance while preserving RawStatus/RawCode for offline
+		// refusal observation. Gateway-side wholesale/selector checks still
+		// emit 403 routed_model_billing_unsupported directly.
+		st, typ, code, msg := buyerBalanceRefusal("insufficient_balance", "this request")
+		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg, RawStatus: call.status, RawCode: env.Error.Code, Unclampable: true}
 	case "plan_slots_busy":
 		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "All Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_conflict":

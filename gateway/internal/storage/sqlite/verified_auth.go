@@ -37,6 +37,39 @@ type VerifiedAccountResult struct {
 	Account        storage.Account
 	IsNewAccount   bool
 	LinkedExisting bool
+	Email          string
+}
+
+func primaryAccountEmailTx(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, accountID string) (string, error) {
+	var email string
+	err := q.QueryRowContext(ctx, `
+		SELECT email FROM account_identities
+		WHERE account_id = ?
+		  AND trim(email) <> ''
+		  AND lower(trim(email)) NOT LIKE '%@users.noreply.github.com'
+		ORDER BY CASE provider
+			WHEN 'google' THEN 1
+			WHEN 'email' THEN 2
+			WHEN 'apple' THEN 3
+			WHEN 'github' THEN 4
+			ELSE 5
+		END, julianday(created_at) ASC, provider_user_id ASC
+		LIMIT 1`, accountID).Scan(&email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(email), nil
+}
+
+// PrimaryAccountEmail returns the account's preferred non-noreply email address
+// (google > email > apple > github, oldest first), or "" if none is stored.
+func (s *Store) PrimaryAccountEmail(ctx context.Context, accountID string) (string, error) {
+	return primaryAccountEmailTx(ctx, s.db, accountID)
 }
 
 func isApplePrivateRelayEmail(email string) bool {
@@ -183,7 +216,17 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 				return VerifiedAccountResult{}, err
 			}
 		}
-		return VerifiedAccountResult{Account: existing}, nil
+		resEmail := strings.TrimSpace(storedEmail)
+		if resEmail == "" {
+			resEmail = email
+		}
+		if resEmail == "" {
+			resEmail, err = primaryAccountEmailTx(ctx, tx, existing.AccountID)
+			if err != nil {
+				return VerifiedAccountResult{}, err
+			}
+		}
+		return VerifiedAccountResult{Account: existing, Email: resEmail}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return VerifiedAccountResult{}, err
@@ -265,7 +308,7 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 					target.AccountID, req.Provider, req.ProviderUserID, email, encodeTime(now)); err != nil {
 					return VerifiedAccountResult{}, err
 				}
-				return VerifiedAccountResult{Account: target, LinkedExisting: true}, nil
+				return VerifiedAccountResult{Account: target, LinkedExisting: true, Email: email}, nil
 			}
 		}
 	}
@@ -313,7 +356,7 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 			return VerifiedAccountResult{}, err
 		}
 	}
-	return VerifiedAccountResult{Account: acct, IsNewAccount: true}, nil
+	return VerifiedAccountResult{Account: acct, IsNewAccount: true, Email: email}, nil
 }
 
 // StoreEmailAuthCode prunes expired codes, checks start rate limits, and

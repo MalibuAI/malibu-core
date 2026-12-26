@@ -317,6 +317,16 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 	if err := validateExternalURL("https://flopmesh.com/api/miners"); err != nil {
 		t.Fatalf("expected public https URL to pass validation: %v", err)
 	}
+	// Verify hardenedClientCopy blocks redirects to private IPs even for custom HTTP clients.
+	customClient := &http.Client{Transport: &http.Transport{}}
+	hardened := hardenedClientCopy(customClient)
+	if customClient.CheckRedirect != nil {
+		t.Fatal("hardenedClientCopy must not mutate caller client")
+	}
+	badRedirReq, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/secret", nil)
+	if err := hardened.CheckRedirect(badRedirReq, []*http.Request{badRedirReq}); err == nil {
+		t.Fatal("expected hardened custom client to block redirect to loopback")
+	}
 	extUnsigned := extOK
 	extUnsigned.ExternalSignedOffer = false
 	if g := EvaluateHardGates(extUnsigned, nil, 0); g.Eligible {
@@ -935,6 +945,14 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("multi-source Refresh: %v", err)
 	}
+	// Flip scoring policy mid-day from v2 back to strict v1 -> must not duplicate or overwrite same-day row.
+	strict := StrictScoringPolicy()
+	svc.cfg.ScoringPolicy = &strict
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("mid-day strict Refresh: %v", err)
+	}
+	defPol := DefaultScoringPolicy()
+	svc.cfg.ScoringPolicy = &defPol
 	if got := svc.store.(*MemoryStore).ledger; len(got) > 0 {
 		var fsCount int
 		var fsEntry LedgerEntry
@@ -945,7 +963,7 @@ func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
 			}
 		}
 		if fsCount != 1 || fsEntry.PointsMicro != 2*PointsMicroPerPoint || fsEntry.PolicyVersion != StrictPolicyVersion {
-			t.Fatalf("expected existing v1 same-day row untouched (count=1, 2 pts, %s), got count=%d entry=%+v", StrictPolicyVersion, fsCount, fsEntry)
+			t.Fatalf("expected existing v1 same-day row untouched after v2+strict flip (count=1, 2 pts, %s), got count=%d entry=%+v", StrictPolicyVersion, fsCount, fsEntry)
 		}
 	}
 	uaMu.Lock()

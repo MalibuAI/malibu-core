@@ -164,22 +164,59 @@ func publicOnlyDialContext(dialer *net.Dialer) func(ctx context.Context, network
 	}
 }
 
-var defaultCatalogHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		Proxy:           nil, // Prevent proxy env vars from bypassing publicOnlyDialContext.
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		DialContext:     publicOnlyDialContext(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}),
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+var publicOnlyTransport = &http.Transport{
+	Proxy:           nil, // Prevent proxy env vars from bypassing publicOnlyDialContext.
+	TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+	DialContext:     publicOnlyDialContext(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}),
+}
+
+func publicCheckRedirect(prev func(req *http.Request, via []*http.Request) error) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 {
 			return errors.New("too many redirects")
 		}
 		if err := validateExternalURL(req.URL.String()); err != nil {
 			return fmt.Errorf("blocked redirect: %w", err)
 		}
+		if prev != nil {
+			return prev(req, via)
+		}
 		return nil
-	},
+	}
+}
+
+var defaultCatalogHTTPClient = &http.Client{
+	Timeout:       10 * time.Second,
+	Transport:     publicOnlyTransport,
+	CheckRedirect: publicCheckRedirect(nil),
+}
+
+// hardenedClientCopy clones a caller-supplied HTTP client without mutating it,
+// ensuring redirect validation and (for nil/*http.Transport) proxy-free public-only
+// dialing are always enforced when enforcePublicURL is true.
+func hardenedClientCopy(client *http.Client) *http.Client {
+	if client == nil {
+		return defaultCatalogHTTPClient
+	}
+	cp := *client
+	cp.CheckRedirect = publicCheckRedirect(client.CheckRedirect)
+	switch tr := client.Transport.(type) {
+	case nil:
+		cp.Transport = publicOnlyTransport
+	case *http.Transport:
+		trCopy := tr.Clone()
+		trCopy.Proxy = nil
+		trCopy.DialContext = publicOnlyDialContext(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second})
+		if trCopy.TLSClientConfig == nil {
+			trCopy.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		} else if trCopy.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+			tlsCfg := trCopy.TLSClientConfig.Clone()
+			tlsCfg.MinVersion = tls.VersionTLS12
+			trCopy.TLSClientConfig = tlsCfg
+		}
+		cp.Transport = trCopy
+	}
+	return &cp
 }
 
 func validateExternalURL(raw string) error {
@@ -264,8 +301,8 @@ func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst a
 		if err := validateExternalURL(targetURL); err != nil {
 			return fmt.Errorf("invalid URL: %w", err)
 		}
-	}
-	if client == nil {
+		client = hardenedClientCopy(client)
+	} else if client == nil {
 		client = defaultCatalogHTTPClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)

@@ -1,6 +1,7 @@
 {
   "unlimited_reaper_pacing_note": "SPEC-005 v0.6.90: adds 25m ReapStaleUnlimitedRoutedHolds (non-offline Unlimited holds only, reuses idx_routed_holds_active_created; deploy gateway before coordinator), min(provisional, incomingUnits) clamp when incomingUnits > 0 (no stale-hold boundary exemption), and internal pace_reason telemetry/classification.",
   "payment_emails_stripe_backfill_note": "Stripe customer email helper consolidation: exports canonical prepaid.BuyerEmailHeader and prepaid.BuyerEmailFromHeader (reused by plansapi/handler.go and plansapi/unlimited_card.go) and generalizes fillUnlimitedCustomerEmail to fillStripeCustomerEmail. Unlimited Plan fees, entitlement, admission, fair-use, and revocation transitions are unchanged.",
+  "free_access_hardening_note": "Free-access hardening: adds LookupFreeAccessModel, ValidateFreeAccessRateCard, and scoped routedbilling fallback. Modeled transitions unchanged.",
   "gateway_route_credentials_note": "Gateway route credentials: routedbilling/service.go picks the accepted gateway bearer per route prefix (seller-ledger routes use the payout route tokens; all other routed-billing routes keep the general gateway token). Unlimited admission, fair-use units, offline classes and plan fee transitions are unchanged.",
   "id": "unlimited-plan",
   "name": "Unlimited Plan Consumed Fee, Zero-Bound Admission, Fair Use, Revocation & Seller Isolation",

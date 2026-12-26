@@ -45,6 +45,10 @@ type videoInputRateCardReader interface {
 	VideoInputRateCard() config.VideoInputRateCard
 }
 
+type freeAccessModelReader interface {
+	LookupFreeAccessModel(model string) (config.FreeAccessModelConfig, bool)
+}
+
 type Config struct {
 	GatewayServiceToken string
 	// SellerLedgerCredentials are the gateway credentials the seller-ledger
@@ -571,8 +575,29 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		overlay = s.cfg.PublicModelIDsOverlay()
 	}
 	rewards := s.cfg.RewardsConfig()
+	validRate := func(k string, e config.RateCardEntry) bool {
+		return k != "" && k != "default" && e.PromptCreditsPerMtok > 0 && e.CompletionCreditsPerMtok > 0
+	}
 	matchedKey, entry := billing.RateKeyForWithOverlay(rewards.RateCard, req.Model, overlay)
-	if matchedKey == "" || matchedKey == "default" || entry.PromptCreditsPerMtok <= 0 || entry.CompletionCreditsPerMtok <= 0 {
+	if req.FreeAccess && !validRate(matchedKey, entry) {
+		if reader, ok := s.store.(freeAccessModelReader); ok {
+			if modelCfg, found := reader.LookupFreeAccessModel(req.Model); found {
+				if paid := strings.TrimSpace(modelCfg.PaidModel); paid != "" {
+					matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, paid, overlay)
+				}
+				if !validRate(matchedKey, entry) {
+					lowerModel := strings.ToLower(strings.TrimSpace(req.Model))
+					if rest, ok := strings.CutPrefix(lowerModel, "malibu/"); ok && !strings.HasPrefix(rest, "pool/") {
+						lowerModel = rest
+					}
+					if base, isFree := strings.CutSuffix(lowerModel, "-free"); isFree && base != "" {
+						matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, base, overlay)
+					}
+				}
+			}
+		}
+	}
+	if !validRate(matchedKey, entry) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Routed model has no active positive rate-card row")
 		return billing.RoutedHoldAdmission{}, false
 	}

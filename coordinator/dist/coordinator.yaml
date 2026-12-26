@@ -665,6 +665,10 @@ billing:
       prompt_credits_per_mtok: 2490000
       prompt_cache_hit_credits_per_mtok: 150000
       completion_credits_per_mtok: 12490000
+    gemini-4-hydrogen:
+      prompt_credits_per_mtok: 160000
+      prompt_cache_hit_credits_per_mtok: 8000
+      completion_credits_per_mtok: 800000
     gemini-4-neon:
       prompt_credits_per_mtok: 1860000
       prompt_cache_hit_credits_per_mtok: 95000
@@ -677,6 +681,10 @@ billing:
       prompt_credits_per_mtok: 4190000
       prompt_cache_hit_credits_per_mtok: 420000
       completion_credits_per_mtok: 20950000
+    gpt-6-luna:
+      prompt_credits_per_mtok: 120000
+      prompt_cache_hit_credits_per_mtok: 12000
+      completion_credits_per_mtok: 600000
     gpt-6.1-sol:
       prompt_credits_per_mtok: 1090000
       prompt_cache_hit_credits_per_mtok: 100000
@@ -729,6 +737,10 @@ billing:
       prompt_credits_per_mtok: 550000
       prompt_cache_hit_credits_per_mtok: 90000
       completion_credits_per_mtok: 2150000
+    z-ai/glm-5.3-flashx:
+      prompt_credits_per_mtok: 340000
+      prompt_cache_hit_credits_per_mtok: 68000
+      completion_credits_per_mtok: 1150000
     z-ai/glm-5.4:
       prompt_credits_per_mtok: 1350000
       prompt_cache_hit_credits_per_mtok: 240000

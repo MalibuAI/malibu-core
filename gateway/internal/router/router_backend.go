@@ -1192,7 +1192,7 @@ type routedBillingAdmitResponse struct {
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
 	// UnlimitedAgents is the subscription's agent count on an Unlimited
 	// admit (0 from an older coordinator defaults to 1 legacy seat =
-	// unlimitedSlotsPerSeat, i.e. 2 concurrent slots).
+	// unlimitedSlotsPerSeat, i.e. 5 concurrent slots).
 	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
 	// UnlimitedLane ("fast" or "slow") and UnlimitedDailyResetMs come with an
 	// Unlimited admit for the X-Malibu-Priority and X-Malibu-Daily-Reset-At
@@ -4672,6 +4672,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		defer releaseUnlimited()
+		releaseUnlimitedInflight, inflightOK := s.unlimitedSlots.tryAcquireGatewayInflight(s.cfg.RouterBackend.UnlimitedMaxInflight)
+		if !inflightOK {
+			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Service temporarily unavailable. Please try again shortly.")
+			return true
+		}
+		defer releaseUnlimitedInflight()
 		rlLimit, rlRemaining = unlimitedLimit, unlimitedRemaining
 		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
 		resumeWait := slotWait

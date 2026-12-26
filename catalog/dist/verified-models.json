@@ -650,6 +650,38 @@
       }
     },
     {
+      "id": "google/gemini-4-hydrogen",
+      "public_id": "gemini-4-hydrogen",
+      "display_name": "Gemini 4 Hydrogen",
+      "owned_by": "google",
+      "created": 1798260764,
+      "aliases": [
+        "gemini-4-hydrogen"
+      ],
+      "status": "active",
+      "trust_tier": "routed",
+      "uncensored": false,
+      "context_window": 1000000,
+      "max_output_tokens": 65536,
+      "capabilities": {
+        "vision": true,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
+      }
+    },
+    {
       "id": "google/gemini-4-neon",
       "public_id": "gemini-4-neon",
       "display_name": "Gemini 4 Neon",
@@ -1041,6 +1073,40 @@
       "trust_tier": "routed",
       "uncensored": false,
       "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "capabilities": {
+        "vision": true,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "openai/gpt-6-luna",
+      "public_id": "gpt-6-luna",
+      "display_name": "GPT-6 Luna",
+      "owned_by": "openai",
+      "created": 1798263989,
+      "aliases": [
+        "gpt-6-luna"
+      ],
+      "status": "active",
+      "trust_tier": "routed",
+      "uncensored": false,
+      "context_window": 272000,
       "max_output_tokens": 128000,
       "capabilities": {
         "vision": true,
@@ -1903,6 +1969,38 @@
         "status": "verified",
         "verified_at": "2026-12-25T06:54:16Z",
         "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/51742981907"
+      }
+    },
+    {
+      "id": "z-ai/glm-5.3-flashx",
+      "public_id": "glm-5.3-flashx",
+      "display_name": "GLM-5.3 FlashX",
+      "owned_by": "z-ai",
+      "created": 1798260764,
+      "aliases": [
+        "glm-5.3-flashx"
+      ],
+      "status": "active",
+      "trust_tier": "routed",
+      "uncensored": false,
+      "context_window": 1000000,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "vision": true,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {

@@ -818,7 +818,7 @@ func computeWithSnapshots(ctx context.Context, cfg Config, creditCache *billing.
 		Nodes:       nodes,
 		Methodology: Methodology{
 			Version:               "genesis-s1-v4",
-			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a hardware-weighted 1x online readiness score (25-150 pts, scaling with verified RAM/VRAM tier, live tok/s, warm model, and active days). Eligible anti-wash-filtered FLOP miners score on the same unified scale: 25-150 readiness pts plus up to 500 pts from verified settled GN volume (and 5x gateway-routed / 10x native active points once claimed). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
+			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a hardware-weighted 1x online readiness score (25-150 pts, scaling with verified RAM/VRAM tier, live tok/s, warm model, and active days). Eligible anti-wash-filtered FLOP miners score on the same unified scale with 25-150 readiness pts from continuous capacity (reported GFLOP/s, active model, and blended 24h/7d uptime, falling back to VRAM and speed when capacity is absent), plus up to 500 log-scaled pts from verified settled GN volume and 5x gateway-routed / 10x native active points once claimed. Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
 			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory; 32 GB+ / 64 GB+ recommended), coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM), and anti-wash-filtered FLOP testnet miners (Top-3 sprint prizes won by unclaimed FLOP miners are held until claimed via sr25519 + Base wallet bind).",
 			GenesisMultiplierRule: "The first 100 eligible verified Apple Silicon and NVIDIA (16 GB+) nodes claim permanent Season 1 2x Genesis slots (revocable only if token custody or hardware trust is revoked).",
 			ReferralRule:          "Referring another verified Apple Silicon or NVIDIA (16 GB+) node earns +10% bonus Genesis Points on that node's base Season 1 points.",
@@ -879,10 +879,37 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 		days = []string{today}
 	}
 
-	topN := min(10, len(eligible))
+	sprintStartDay := days[0]
+
+	ranked := make([]*providerCandidate, len(eligible))
+	copy(ranked, eligible)
+	sort.Slice(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.weeklyPts != b.weeklyPts {
+			return a.weeklyPts > b.weeklyPts
+		}
+		if a.totalPts != b.totalPts {
+			return a.totalPts > b.totalPts
+		}
+		if a.tokensTotal != b.tokensTotal {
+			return a.tokensTotal > b.tokensTotal
+		}
+		if a.genesisSlot != b.genesisSlot {
+			if a.genesisSlot == 0 {
+				return false
+			}
+			if b.genesisSlot == 0 {
+				return true
+			}
+			return a.genesisSlot < b.genesisSlot
+		}
+		return PseudonymizeNodeHandle(a.providerID) < PseudonymizeNodeHandle(b.providerID)
+	})
+
+	topN := min(10, len(ranked))
 	lines := make([]SprintRaceLine, topN)
 	for i := 0; i < topN; i++ {
-		c := eligible[i]
+		c := ranked[i]
 		var displayHandle, xHandle string
 		if prof, ok := profiles[c.providerID]; ok {
 			displayHandle = prof.DisplayHandle
@@ -906,21 +933,22 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 	type dayScore struct {
 		idx       int
 		pts       float64
+		totalPts  float64
 		cumTokens int64
 		slot      int
 		handle    string
 	}
 	topIndexByPID := make(map[string]int, topN)
 	for i := 0; i < topN; i++ {
-		topIndexByPID[eligible[i].providerID] = i
+		topIndexByPID[ranked[i].providerID] = i
 	}
 
-	scratch := make([]dayScore, len(eligible))
+	scratch := make([]dayScore, len(ranked))
 	for di, day := range days {
 		if day == today {
-			for pos, c := range eligible {
+			for pos, c := range ranked {
 				if lineIdx, ok := topIndexByPID[c.providerID]; ok {
-					lines[lineIdx].Values[di] = c.totalPts
+					lines[lineIdx].Values[di] = c.weeklyPts
 					r := pos + 1
 					if lines[lineIdx].BestRank == 0 || r < lines[lineIdx].BestRank {
 						lines[lineIdx].BestRank = r
@@ -933,21 +961,21 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 			continue
 		}
 
-		for idx, c := range eligible {
+		for idx, c := range ranked {
 			var cumCredits, cumTokens int64
 			for rowDay, cr := range c.dailyCredits {
-				if rowDay <= day {
+				if rowDay >= sprintStartDay && rowDay <= day {
 					cumCredits += cr
 				}
 			}
 			for rowDay, tok := range c.dailyTokens {
-				if rowDay <= day {
+				if rowDay >= sprintStartDay && rowDay <= day {
 					cumTokens += tok
 				}
 			}
 			activeUpTo := 0
 			for activeDay := range c.activeDays {
-				if activeDay <= day {
+				if activeDay >= sprintStartDay && activeDay <= day {
 					activeUpTo++
 				}
 			}
@@ -959,6 +987,7 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 			scratch[idx] = dayScore{
 				idx:       idx,
 				pts:       pts,
+				totalPts:  c.totalPts,
 				cumTokens: cumTokens,
 				slot:      c.genesisSlot,
 				handle:    PseudonymizeNodeHandle(c.providerID),
@@ -968,6 +997,9 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 			a, b := scratch[i], scratch[j]
 			if a.pts != b.pts {
 				return a.pts > b.pts
+			}
+			if a.totalPts != b.totalPts {
+				return a.totalPts > b.totalPts
 			}
 			if a.cumTokens != b.cumTokens {
 				return a.cumTokens > b.cumTokens
@@ -984,7 +1016,7 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 			return a.handle < b.handle
 		})
 		for pos, ds := range scratch {
-			pid := eligible[ds.idx].providerID
+			pid := ranked[ds.idx].providerID
 			if lineIdx, ok := topIndexByPID[pid]; ok {
 				lines[lineIdx].Values[di] = ds.pts
 				r := pos + 1
@@ -1020,30 +1052,41 @@ func formatFlopGPUTier(capGflops float64, vramGB int) string {
 }
 
 func computeFlopUnifiedPoints(fn FlopLeaderboardNode) float64 {
-	if fn.SettledGN == 0 && fn.EstimatedVRAMGB == 0 && fn.EstimatedTokS == 0 && fn.TotalPoints > 0 {
+	if fn.SettledGN == 0 && fn.CapGflopsPerSec <= 0 && fn.EstimatedVRAMGB == 0 && fn.EstimatedTokS == 0 && fn.TotalPoints > 0 {
 		return round2(fn.TotalPoints)
 	}
-	var ramBonus float64
-	switch {
-	case fn.EstimatedVRAMGB >= 192:
-		ramBonus = 60.0
-	case fn.EstimatedVRAMGB >= 96:
-		ramBonus = 40.0
-	case fn.EstimatedVRAMGB >= 48:
-		ramBonus = 25.0
-	case fn.EstimatedVRAMGB >= 24:
-		ramBonus = 12.0
-	case fn.EstimatedVRAMGB >= 16:
-		ramBonus = 6.0
+	var capBonus float64
+	if fn.CapGflopsPerSec > 0 {
+		capBonus = math.Min(85.0, 45.0*math.Log10(1.0+fn.CapGflopsPerSec/25000.0))
+	} else {
+		var ramBonus float64
+		switch {
+		case fn.EstimatedVRAMGB >= 192:
+			ramBonus = 60.0
+		case fn.EstimatedVRAMGB >= 96:
+			ramBonus = 40.0
+		case fn.EstimatedVRAMGB >= 48:
+			ramBonus = 25.0
+		case fn.EstimatedVRAMGB >= 24:
+			ramBonus = 12.0
+		case fn.EstimatedVRAMGB >= 16:
+			ramBonus = 6.0
+		}
+		speedBonus := math.Min(25.0, math.Max(0, fn.EstimatedTokS)*0.5)
+		capBonus = ramBonus + speedBonus
 	}
-	speedBonus := math.Min(25.0, math.Max(0, fn.EstimatedTokS)*0.5)
 	modelBonus := 0.0
 	if strings.TrimSpace(fn.Model) != "" {
 		modelBonus = 15.0
 	}
-	uptimeFrac := math.Max(0, math.Min(1.0, fn.Live7d))
+	var uptimeFrac float64
+	if fn.Ready24h > 0 {
+		uptimeFrac = math.Max(0, math.Min(1.0, 0.5*fn.Ready24h+0.5*fn.Live7d))
+	} else {
+		uptimeFrac = math.Max(0, math.Min(1.0, fn.Live7d))
+	}
 	uptimeBonus := math.Min(25.0, uptimeFrac*25.0)
-	readinessPts := math.Min(150.0, 25.0+ramBonus+speedBonus+modelBonus+uptimeBonus)
+	readinessPts := math.Min(150.0, 25.0+capBonus+modelBonus+uptimeBonus)
 
 	effSettleRate := fn.SettleRate
 	if effSettleRate <= 0 {
@@ -1053,7 +1096,7 @@ func computeFlopUnifiedPoints(fn FlopLeaderboardNode) float64 {
 	}
 	volumePts := 0.0
 	if fn.SettledGN > 0 {
-		volumePts = math.Min(500.0, 12.0*math.Sqrt(fn.SettledGN/100000.0)*effSettleRate)
+		volumePts = math.Min(500.0, 80.0*math.Log10(1.0+fn.SettledGN/1_000_000.0)*effSettleRate)
 	}
 	activePts := math.Max(0, fn.ActivePoints)
 	return round2(readinessPts + volumePts + activePts)

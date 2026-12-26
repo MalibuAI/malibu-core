@@ -1281,3 +1281,169 @@ func TestActiveSprintRollsWeeklyAndUnifiedLimitIs2500(t *testing.T) {
 		t.Fatalf("pre-epoch sprint mismatch: %+v", pre)
 	}
 }
+
+func TestComputeFlopUnifiedPointsSmoothScaling(t *testing.T) {
+	base := FlopLeaderboardNode{
+		Model:           "qwen/qwen3-8b",
+		CapGflopsPerSec: 400_000,
+		Ready24h:        0.90,
+		Live7d:          0.90,
+		SettleRate:      1.0,
+		Online:          true,
+	}
+
+	m36 := base
+	m36.SettledGN = 3_600_000_000
+	m150 := base
+	m150.SettledGN = 15_000_000_000
+	m216 := base
+	m216.SettledGN = 21_600_000_000
+
+	p36 := computeFlopUnifiedPoints(m36)
+	p150 := computeFlopUnifiedPoints(m150)
+	p216 := computeFlopUnifiedPoints(m216)
+
+	if !(p36 < p150 && p150 < p216) {
+		t.Fatalf("expected strictly increasing scores for 3.6B/15B/21.6B GN, got %.2f / %.2f / %.2f", p36, p150, p216)
+	}
+	if p36 >= 615.0 || p150 >= 615.0 || p216 >= 615.0 {
+		t.Fatalf("expected high-volume miners below the old 615.00 saturation cliff, got %.2f / %.2f / %.2f", p36, p150, p216)
+	}
+
+	// Capacity scaling: 400 TF/s vs 660 TF/s vs 1,054 TF/s yield distinct increasing scores.
+	c400 := base
+	c400.CapGflopsPerSec = 400_000
+	c660 := base
+	c660.CapGflopsPerSec = 660_000
+	c1054 := base
+	c1054.CapGflopsPerSec = 1_054_000
+
+	pc400 := computeFlopUnifiedPoints(c400)
+	pc660 := computeFlopUnifiedPoints(c660)
+	pc1054 := computeFlopUnifiedPoints(c1054)
+
+	if !(pc400 < pc660 && pc660 < pc1054) {
+		t.Fatalf("expected strictly increasing capacity bonuses for 400/660/1054 TF/s, got %.2f / %.2f / %.2f", pc400, pc660, pc1054)
+	}
+
+	// Blended Ready24h + Live7d vs Live7d-only when Ready24h == 0.
+	blended := base
+	blended.Ready24h = 0.60
+	blended.Live7d = 1.00
+	liveOnly := base
+	liveOnly.Ready24h = 0
+	liveOnly.Live7d = 1.00
+	if !(computeFlopUnifiedPoints(blended) < computeFlopUnifiedPoints(liveOnly)) {
+		t.Fatalf("expected blended uptime (0.60/1.00) < live-only (1.00): %.2f vs %.2f",
+			computeFlopUnifiedPoints(blended), computeFlopUnifiedPoints(liveOnly))
+	}
+
+	// Legacy VRAM + tok/s fallback still applies when CapGflopsPerSec <= 0.
+	legacy := FlopLeaderboardNode{
+		Model:           "qwen/qwen3-8b",
+		EstimatedVRAMGB: 192,
+		EstimatedTokS:   50,
+		Live7d:          1.0,
+		SettleRate:      1.0,
+		SettledGN:       0,
+	}
+	if got := computeFlopUnifiedPoints(legacy); got != 150.0 {
+		t.Fatalf("legacy fallback readiness = %.2f, want 150.00", got)
+	}
+}
+
+func TestSprintRaceExcludesPreSprintCreditsAndMatchesWeeklyPts(t *testing.T) {
+	readDB, writeDB := setupTestDB(t)
+	_, err := writeDB.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES
+  ('t1', 'h1', 'p1', 'prov_old', '2026-12-01T00:00:00Z'),
+  ('t2', 'h2', 'p2', 'prov_new', '2026-12-01T00:00:01Z');
+INSERT INTO allowance_grants (account_id, github_user_id) VALUES ('acct_b', 900);
+INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES
+  ('req-old-pre', 0, 'ext-old-pre', 'acct_b'),
+  ('req-old-w2', 0, 'ext-old-w2', 'acct_b'),
+  ('req-new-w2', 0, 'ext-new-w2', 'acct_b');
+INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES
+  ('acct_b', 'ext-old-pre', 0, 'charged', 100000000),
+  ('acct_b', 'ext-old-w2', 0, 'charged', 1000000),
+  ('acct_b', 'ext-new-w2', 0, 'charged', 5000000);
+INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, completion_tokens, provider_credits) VALUES
+  ('req-old-pre', 0, 'prov_old', '2026-12-09T10:00:00Z', 'qwen3-32b', 1000, 1000, 100000000),
+  ('req-old-w2', 0, 'prov_old', '2026-12-15T10:00:00Z', 'qwen3-32b', 1000, 1000, 1000000),
+  ('req-new-w2', 0, 'prov_new', '2026-12-15T11:00:00Z', 'qwen3-32b', 1000, 1000, 5000000);
+`)
+	if err != nil {
+		t.Fatalf("seed week 2 sprint race: %v", err)
+	}
+
+	// Week 2 Sprint runs 2026-12-15..2026-12-22. Today is Day 3 (2026-12-17).
+	// 2026-12-09 is both before sprintStartDay and outside the rolling 7d weekly window.
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	payload, err := Compute(context.Background(), Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		SeasonStart: DefaultSeason1StartUTC,
+		LivePool: &stubPool{providers: []pool.Provider{
+			{
+				ProviderID: "prov_old", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 64, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 max",
+				ThroughputTPSSinceLast: 40,
+			},
+			{
+				ProviderID: "prov_new", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 64, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 max",
+				ThroughputTPSSinceLast: 40,
+			},
+		}},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+
+	// Caller board ordering (all-time GenesisPoints) stays untouched: prov_old is rank 1 in Nodes.
+	oldHandle := PseudonymizeNodeHandle("prov_old")
+	newHandle := PseudonymizeNodeHandle("prov_new")
+	if len(payload.Nodes) != 2 || payload.Nodes[0].Handle != oldHandle {
+		t.Fatalf("expected Nodes sorted by all-time GenesisPoints (prov_old first), got %+v", payload.Nodes)
+	}
+	nodeByHandle := map[string]LeaderboardNode{}
+	for _, n := range payload.Nodes {
+		nodeByHandle[n.Handle] = n
+	}
+
+	if payload.Race == nil || len(payload.Race.Days) != 3 {
+		t.Fatalf("expected 3 sprint days, got %+v", payload.Race)
+	}
+	if payload.Race.Days[0] != "2026-12-15" || payload.Race.Days[2] != "2026-12-17" {
+		t.Fatalf("unexpected Week 2 sprint days: %v", payload.Race.Days)
+	}
+
+	linesByHandle := map[string]SprintRaceLine{}
+	for _, l := range payload.Race.Lines {
+		linesByHandle[l.Handle] = l
+	}
+	lineOld := linesByHandle[oldHandle]
+	lineNew := linesByHandle[newHandle]
+
+	// Race lines ordered by weeklyPts: prov_new leads despite prov_old's pre-sprint $100.
+	if payload.Race.Lines[0].Handle != newHandle || lineNew.RankNow != 1 || lineNew.DaysAtTop != 3 {
+		t.Fatalf("expected prov_new leading all 3 sprint days, got %+v", payload.Race.Lines)
+	}
+	if lineOld.RankNow != 2 || lineOld.DaysAtTop != 0 {
+		t.Fatalf("unexpected prov_old race stats: %+v", lineOld)
+	}
+	// Historical Day 1 & Day 2 exclude pre-sprint credits (1 active day in sprint window -> 1 * 1000 * 1.02 * 2 = 2040).
+	if lineOld.Values[0] != 2040 || lineOld.Values[1] != 2040 {
+		t.Fatalf("prov_old Day 1/2 should exclude pre-sprint credits (want 2040), got %v", lineOld.Values)
+	}
+	// Today plots weeklyPts matching the Week N Sprint podium card.
+	if lineOld.Values[2] != nodeByHandle[oldHandle].WeeklyPoints {
+		t.Fatalf("prov_old today race value %.2f != WeeklyPoints %.2f", lineOld.Values[2], nodeByHandle[oldHandle].WeeklyPoints)
+	}
+	if lineNew.Values[2] != nodeByHandle[newHandle].WeeklyPoints {
+		t.Fatalf("prov_new today race value %.2f != WeeklyPoints %.2f", lineNew.Values[2], nodeByHandle[newHandle].WeeklyPoints)
+	}
+}

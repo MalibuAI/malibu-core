@@ -4,14 +4,14 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   BoundedDirectError,
   createBoundedDirectRuntime,
   parseSignedOfferRow,
   wrapComputeChannelTx,
 } from "./bounded_runtime.mjs";
-import { createPoolWorker } from "./pool_worker.mjs";
+import { createPoolWorker, resolveModelIdentity } from "./pool_worker.mjs";
 import {
   checkFeeMultiplier,
   checkSpendableBalance,
@@ -1878,4 +1878,80 @@ test("pool_worker feeds pre-probed signedOffer once, falls back on baseRt.offers
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("resolveModelIdentity normalizes requestedSlug and sets backendModelName matching registryModel", async (t) => {
+  const modelHash = new Uint8Array(32).fill(0x11);
+  const measuredRoot = new Uint8Array(32).fill(0x22);
+  const decodePolicyHash = new Uint8Array(32).fill(0x33);
+  const registryName = "Qwen/Qwen3-14B";
+  const registryVersion = "1";
+
+  const mockEntry = {
+    modelName: registryName,
+    version: registryVersion,
+    status: { toString: () => "Verified" },
+    supportedPrecisions: [{ toString: () => "BF16" }],
+  };
+  const mockApi = {
+    rpc: { chain: { getFinalizedHead: async () => "0xhead" } },
+    at: async () => ({
+      query: {
+        modelRegistry: {
+          models: {
+            entries: async () => [[{ args: [modelHash] }, { isSome: true, unwrap: () => mockEntry }]],
+          },
+          allowedDecodePolicies: async () => ({ isSome: true, unwrap: () => [decodePolicyHash] }),
+          measuredRoots: async (_hash, precisionName) =>
+            precisionName === "BF16" ? { isSome: true, unwrap: () => measuredRoot } : { isSome: false },
+        },
+      },
+    }),
+  };
+  const mockComputeChannel = {
+    modelPrecisionCode: (label) => (label === "BF16" ? 2 : -1),
+  };
+
+  const identity = await resolveModelIdentity(mockApi, "  Qwen/Qwen3-14B  ", mockComputeChannel);
+  assert.equal(identity.requestedSlug, "qwen/qwen3-14b");
+  assert.equal(identity.registryModel, registryName);
+  assert.equal(identity.backendModelName, registryName);
+  assert.equal(identity.registryVersion, registryVersion);
+  assert.equal(identity.precision, 2);
+  assert.deepEqual(identity.modelHash, modelHash);
+  assert.deepEqual(identity.measuredRoot, measuredRoot);
+  assert.deepEqual(identity.decodePolicyHash, decodePolicyHash);
+
+  await t.test("matches @flop-labs/sdk modelIdentityHash and differs when backendModelName is omitted", async (st) => {
+    const sdkMinerAdmissionPath = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "node_modules",
+      "@flop-labs",
+      "sdk",
+      "dist",
+      "miner-admission.js",
+    );
+    if (!fs.existsSync(sdkMinerAdmissionPath)) {
+      st.skip("@flop-labs/sdk is not installed in runner/node_modules");
+      return;
+    }
+    const { modelIdentityHash } = await import(pathToFileURL(sdkMinerAdmissionPath).href);
+    const actualHash = modelIdentityHash(identity);
+    const expectedHash = modelIdentityHash({
+      requestedSlug: "qwen/qwen3-14b",
+      registryModel: registryName,
+      registryVersion,
+      modelHash,
+      measuredRoot,
+      decodePolicyHash,
+      precision: 2,
+      backendModelName: registryName,
+    });
+    const missingBackend = { ...identity };
+    delete missingBackend.backendModelName;
+    const omittedHash = modelIdentityHash(missingBackend);
+
+    assert.deepEqual(actualHash, expectedHash);
+    assert.notDeepEqual(actualHash, omittedHash);
+  });
 });

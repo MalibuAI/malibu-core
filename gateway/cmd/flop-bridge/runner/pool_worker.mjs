@@ -81,11 +81,12 @@ async function loadSigner(wallet, keyringMod, utilCryptoMod) {
   throw new PoolStopError("unavailable", "buyer wallet credentials missing", false);
 }
 
-async function resolveModelIdentity(api, model, computeChannel) {
+export async function resolveModelIdentity(api, model, computeChannel) {
   const hash = await api.rpc.chain.getFinalizedHead();
   const at = await api.at(hash);
   const registry = at.query.modelRegistry;
   const entries = await registry.models.entries();
+  const requestedSlug = String(model).trim().toLowerCase();
   const candidates = [];
   for (const [storageKey, raw] of entries) {
     if (!raw.isSome) continue;
@@ -93,9 +94,9 @@ async function resolveModelIdentity(api, model, computeChannel) {
     const modelHash = toBytes(storageKey.args[0]);
     const name = decodeChainText(entry.get?.("modelName") ?? entry.modelName);
     const slugMatch =
-      u8aToHex(modelHash).toLowerCase() === model.toLowerCase() ||
-      name.toLowerCase() === model.toLowerCase() ||
-      name.split("/").pop().toLowerCase() === model.split("/").pop().toLowerCase();
+      u8aToHex(modelHash).toLowerCase() === requestedSlug ||
+      name.toLowerCase() === requestedSlug ||
+      name.split("/").pop().toLowerCase() === requestedSlug.split("/").pop();
     if (!slugMatch || entry.status.toString() !== "Verified") continue;
     const policies = await registry.allowedDecodePolicies(modelHash);
     if (!policies.isSome) continue;
@@ -107,13 +108,14 @@ async function resolveModelIdentity(api, model, computeChannel) {
       const root = await registry.measuredRoots(modelHash, PRECISIONS[code]);
       if (!root.isSome) continue;
       candidates.push({
-        requestedSlug: model,
+        requestedSlug,
         registryModel: name,
         registryVersion: decodeChainText(entry.get?.("version") ?? entry.version),
         modelHash,
         measuredRoot: toBytes(root.unwrap()),
         decodePolicyHash: policy,
         precision: code,
+        backendModelName: name,
       });
     }
   }

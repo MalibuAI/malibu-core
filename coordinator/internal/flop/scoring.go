@@ -2,7 +2,6 @@ package flop
 
 import (
 	"math"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -63,8 +62,7 @@ type GateResult struct {
 
 func hasValidHTTPSEndpoint(endpoints []SnapshotEndpoint) bool {
 	for _, ep := range endpoints {
-		u, err := url.Parse(strings.TrimSpace(ep.Origin))
-		if err == nil && strings.EqualFold(u.Scheme, "https") && strings.TrimSpace(u.Hostname()) != "" {
+		if validateExternalURL(ep.Origin) == nil {
 			return true
 		}
 	}

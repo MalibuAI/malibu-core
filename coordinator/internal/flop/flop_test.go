@@ -406,6 +406,37 @@ func TestPassiveAllocationCapsAndPrivacy(t *testing.T) {
 	if sumMicro == 0 {
 		t.Fatal("expected non-zero passive allocation")
 	}
+
+	// Many low-quality miners clearing lowered congestion floors (settled=1, settle_rate=0.20,
+	// ready24h/live7d=0.20) must remain strictly bounded by DailyPassiveBudgetMicro.
+	var lowMiners []SnapshotMiner
+	for i := 0; i < 400; i++ {
+		addr, _, _ := testMinerKey(t, "lowq-"+strconv.Itoa(i))
+		m := validSnapshotMiner(addr, "https://m"+strconv.Itoa(i)+".example.com")
+		m.Uptime = &SnapshotUptime{Ready24h: 0.20, Live7d: 0.20}
+		m.Reliability.Settled = 1
+		m.Reliability.Timeouts = 4
+		m.Reliability.ForceOpenExpired = 0
+		m.Reliability.OfferOpenFailed = 0
+		m.Reliability.ChannelsOpened = 5
+		lowMiners = append(lowMiners, m)
+	}
+	parsedLow := ParseAndClusterMiners(context.Background(), CatalogSnapshot{Miners: lowMiners}, nil, nil, nil, false)
+	gatesLow := make(map[string]GateResult, len(parsedLow))
+	for _, pm := range parsedLow {
+		gatesLow[pm.PubkeyHex] = EvaluateHardGates(pm, nil, 0)
+	}
+	allocLow := AllocateDailyPassiveMicro(parsedLow, gatesLow, map[string]int{}, SeasonTotals{}, now)
+	var lowTotal int64
+	for _, v := range allocLow {
+		if v > MaxMinerDailyMicro {
+			t.Fatalf("low-quality miner award %d exceeds daily cap", v)
+		}
+		lowTotal += v
+	}
+	if lowTotal > DailyPassiveBudgetMicro {
+		t.Fatalf("low-quality total %d exceeds daily passive budget %d", lowTotal, DailyPassiveBudgetMicro)
+	}
 }
 
 func TestServiceClaimsOptOutAndHandlers(t *testing.T) {

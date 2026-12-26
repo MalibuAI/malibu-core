@@ -161,13 +161,14 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		fsCov, dirCov, meshCov, netCov SourceCoverage
 		fsErr, dirErr, meshErr, netErr error
 		configuredCount, failedCount   int
-		netMapConfigured               bool
+		fsConfigured, netMapConfigured bool
 	)
 
 	enforcePublic := !s.skipURLValidationForTest
 
 	if url := strings.TrimSpace(s.cfg.CatalogURL); url != "" {
 		configuredCount++
+		fsConfigured = true
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -346,6 +347,7 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 	}
 
 	sybilUnavailable := netMapConfigured && netSnap == nil
+	pausePassiveAccrual := sybilUnavailable || (fsConfigured && fsSnap == nil)
 	merged, enrichment := MergeCatalogSources(fsSnap, dirSnap, meshSnap)
 	var sybil SybilExclusionSet
 	if sybilUnavailable {
@@ -365,9 +367,9 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		}
 	}
 	if configuredCount > 0 && failedCount == configuredCount && len(merged.Miners) == 0 {
-		return CatalogSnapshot{}, nil, sybil, sybilUnavailable, sources, fmt.Errorf("all %d flop sources failed with no fallback snapshot", configuredCount)
+		return CatalogSnapshot{}, nil, sybil, pausePassiveAccrual, sources, fmt.Errorf("all %d flop sources failed with no fallback snapshot", configuredCount)
 	}
-	return merged, enrichment, sybil, sybilUnavailable, sources, nil
+	return merged, enrichment, sybil, pausePassiveAccrual, sources, nil
 }
 
 func sanitizeSourceErr(err error) string {
@@ -400,7 +402,7 @@ func (s *Service) Refresh(parent context.Context) error {
 	defer cancel()
 
 	now := s.now().UTC()
-	snap, enrichment, sybil, sybilUnavailable, sources, err := s.fetchAllSources(ctx, now)
+	snap, enrichment, sybil, pausePassiveAccrual, sources, err := s.fetchAllSources(ctx, now)
 	if err != nil {
 		return err
 	}
@@ -489,9 +491,10 @@ func (s *Service) Refresh(parent context.Context) error {
 	}
 
 	var newLedger []LedgerEntry
-	// Pause passive point accrual whenever the configured Sybil feed is unavailable
-	// (no fresh fetch and no non-expired fallback), while keeping the display board live.
-	if !sybilUnavailable {
+	// Pause passive point accrual whenever the configured Sybil feed or primary Firstset
+	// feed is unavailable (no fresh fetch and no non-expired fallback), while keeping the
+	// display board live and avoiding budget skew across partial cohorts.
+	if !pausePassiveAccrual {
 		dailyPassive := AllocateDailyPassiveMicro(miners, gates, historyDays, totals, now)
 		for _, m := range miners {
 			award := dailyPassive[m.PubkeyHex]

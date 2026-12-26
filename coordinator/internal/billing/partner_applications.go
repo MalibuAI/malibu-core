@@ -20,6 +20,7 @@ import (
 //     code, share and term, which creates the partner record, or rejects it.
 //
 // An account has at most one application per path that is not rejected.
+// Submitting the reseller form again updates it in place.
 const partnerApplicationSchema = `
 CREATE TABLE IF NOT EXISTS partner_applications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -41,7 +42,8 @@ CREATE TABLE IF NOT EXISTS partner_applications (
     decided_by TEXT NOT NULL DEFAULT '',
     decision_note TEXT NOT NULL DEFAULT '',
     decided_at_utc TEXT NOT NULL DEFAULT '',
-    created_at_utc TEXT NOT NULL
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_partner_applications_open ON partner_applications(account_id, path) WHERE status <> 'rejected';
 CREATE INDEX IF NOT EXISTS idx_partner_applications_status ON partner_applications(status, id);
@@ -67,8 +69,7 @@ var (
 	ErrPartnerApplicationExists   = errors.New("partner application: one is already open for this path")
 	ErrPartnerApplicationDecided  = errors.New("partner application: not in review")
 
-	partnerDeciderPattern      = regexp.MustCompile(`^[A-Za-z0-9 _.@-]{1,64}$`)
-	partnerTermsVersionPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,32}$`)
+	partnerDeciderPattern = regexp.MustCompile(`^[A-Za-z0-9 _.@-]{1,64}$`)
 )
 
 // PartnerApplicationForm is what the applicant fills in. Every text is stored
@@ -94,6 +95,7 @@ type PartnerApplicationStatus struct {
 	PartnerCode  string `json:"partner_code"`
 	DecidedAtUTC string `json:"decided_at_utc"`
 	CreatedAtUTC string `json:"created_at_utc"`
+	UpdatedAtUTC string `json:"updated_at_utc"`
 }
 
 // PartnerApplication is the operator's view.
@@ -117,9 +119,25 @@ type PartnerApproval struct {
 	Note      string
 }
 
+// invisibleApplicationRunes render as nothing: fillers, zero-width spaces and
+// tag characters. The zero-width joiners stay allowed, because emoji and some
+// scripts need them.
+var invisibleApplicationRunes = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{Lo: 0x00ad, Hi: 0x00ad, Stride: 1}, {Lo: 0x034f, Hi: 0x034f, Stride: 1}, {Lo: 0x115f, Hi: 0x1160, Stride: 1},
+		{Lo: 0x17b4, Hi: 0x17b5, Stride: 1}, {Lo: 0x180b, Hi: 0x180f, Stride: 1}, {Lo: 0x200b, Hi: 0x200b, Stride: 1},
+		{Lo: 0x2028, Hi: 0x2029, Stride: 1}, {Lo: 0x2060, Hi: 0x206f, Stride: 1}, {Lo: 0x2800, Hi: 0x2800, Stride: 1},
+		{Lo: 0x3164, Hi: 0x3164, Stride: 1}, {Lo: 0xfeff, Hi: 0xfeff, Stride: 1}, {Lo: 0xffa0, Hi: 0xffa0, Stride: 1},
+		{Lo: 0xfff0, Hi: 0xfffb, Stride: 1},
+	},
+	R32:         []unicode.Range32{{Lo: 0xe0000, Hi: 0xe0fff, Stride: 1}},
+	LatinOffset: 1,
+}
+
 // cleanApplicationText trims s and reports whether it is minLen..maxLen
-// characters of printable text. Line breaks are allowed only when multiline.
-// Control and text-direction characters could disguise what an operator reads.
+// characters of visible text, with a letter or digit unless it may be empty.
+// Line breaks are allowed only when multiline. Control, text-direction and
+// invisible characters could disguise what an operator reads.
 func cleanApplicationText(s string, minLen, maxLen int, multiline bool) (string, bool) {
 	if !utf8.ValidString(s) {
 		return "", false
@@ -131,12 +149,14 @@ func cleanApplicationText(s string, minLen, maxLen int, multiline bool) (string,
 	if n := utf8.RuneCountInString(s); n < minLen || n > maxLen {
 		return "", false
 	}
+	readable := minLen == 0
 	for _, r := range s {
-		if (unicode.IsControl(r) && (r != '\n' || !multiline)) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029' {
+		if (unicode.IsControl(r) && (r != '\n' || !multiline)) || unicode.In(r, unicode.Bidi_Control, invisibleApplicationRunes) {
 			return "", false
 		}
+		readable = readable || unicode.IsLetter(r) || unicode.IsDigit(r)
 	}
-	return s, true
+	return s, readable
 }
 
 func (f PartnerApplicationForm) normalize() (PartnerApplicationForm, error) {
@@ -144,11 +164,12 @@ func (f PartnerApplicationForm) normalize() (PartnerApplicationForm, error) {
 	if !unlimited && f.Path != PartnerPathAPIReseller {
 		return f, ErrPartnerApplicationInvalid
 	}
-	valid := partnerTermsVersionPattern.MatchString(f.TermsVersion)
+	valid := true
 	clean := func(dst *string, minLen, maxLen int, multiline bool) {
 		v, ok := cleanApplicationText(*dst, minLen, maxLen, multiline)
 		*dst, valid = v, valid && ok
 	}
+	clean(&f.TermsVersion, 1, 32, false)
 	clean(&f.Company, 2, 120, false)
 	clean(&f.Website, 0, 200, false)
 	clean(&f.Contact, 3, 200, false)
@@ -169,13 +190,13 @@ func (f PartnerApplicationForm) normalize() (PartnerApplicationForm, error) {
 	return f, nil
 }
 
-const partnerApplicationCols = `id,account_id,path,status,company,website,contact,description,expected_volume,promotion,needs_integration,preferred_code,terms_version,partner_code,share_bps,term_days,decided_by,decision_note,decided_at_utc,created_at_utc`
+const partnerApplicationCols = `id,account_id,path,status,company,website,contact,description,expected_volume,promotion,needs_integration,preferred_code,terms_version,partner_code,share_bps,term_days,decided_by,decision_note,decided_at_utc,created_at_utc,updated_at_utc`
 
 func scanPartnerApplication(row interface{ Scan(...any) error }) (PartnerApplication, error) {
 	var a PartnerApplication
 	err := row.Scan(&a.ID, &a.AccountID, &a.Path, &a.Status, &a.Company, &a.Website, &a.Contact, &a.Description,
 		&a.ExpectedVolume, &a.Promotion, &a.NeedsIntegration, &a.PreferredCode, &a.TermsVersion, &a.PartnerCode,
-		&a.ShareBps, &a.TermDays, &a.DecidedBy, &a.DecisionNote, &a.DecidedAtUTC, &a.CreatedAtUTC)
+		&a.ShareBps, &a.TermDays, &a.DecidedBy, &a.DecisionNote, &a.DecidedAtUTC, &a.CreatedAtUTC, &a.UpdatedAtUTC)
 	return a, err
 }
 
@@ -190,9 +211,10 @@ func getPartnerApplicationQ(ctx context.Context, q allowanceDB, id int64) (Partn
 	return a, nil
 }
 
-// SubmitPartnerApplication records an application. It returns
-// ErrPartnerApplicationExists while one is open on the same path, and
-// ErrPartnerExists when an Unlimited applicant is already a partner.
+// SubmitPartnerApplication records an application. A reseller who already
+// applied updates that application. On the unlimited path it returns
+// ErrPartnerApplicationExists while one is not rejected, and ErrPartnerExists
+// when the account is already a partner.
 func (s *Store) SubmitPartnerApplication(ctx context.Context, accountID string, form PartnerApplicationForm, now time.Time) (PartnerApplicationStatus, error) {
 	form, err := form.normalize()
 	if err != nil || !unlimitedAccountIDPattern.MatchString(accountID) {
@@ -202,12 +224,24 @@ func (s *Store) SubmitPartnerApplication(ctx context.Context, accountID string, 
 	if form.Path == PartnerPathUnlimited {
 		status = PartnerApplicationInReview
 	}
+	stamp := utcNow(now).Format(time.RFC3339Nano)
 	var out PartnerApplication
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if open, err := hasRow(ctx, conn, "partner application open", `SELECT EXISTS(SELECT 1 FROM partner_applications WHERE account_id=?1 AND path=?2 AND status<>'rejected')`, accountID, form.Path); err != nil {
+		var openID int64
+		err := conn.QueryRowContext(ctx, `SELECT id FROM partner_applications WHERE account_id=? AND path=? AND status<>'rejected'`, accountID, form.Path).Scan(&openID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("partner application: open: %w", err)
+		}
+		if err == nil {
+			if form.Path != PartnerPathAPIReseller {
+				return ErrPartnerApplicationExists
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE partner_applications SET company=?, website=?, contact=?, description=?, expected_volume=?, terms_version=?, updated_at_utc=? WHERE id=?`,
+				form.Company, form.Website, form.Contact, form.Description, form.ExpectedVolume, form.TermsVersion, stamp, openID); err != nil {
+				return fmt.Errorf("partner application: update: %w", err)
+			}
+			out, err = getPartnerApplicationQ(ctx, conn, openID)
 			return err
-		} else if open {
-			return ErrPartnerApplicationExists
 		}
 		if form.Path == PartnerPathUnlimited {
 			if enrolled, err := hasRow(ctx, conn, "partner application enrolled", `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id=?1)`, accountID); err != nil {
@@ -217,10 +251,10 @@ func (s *Store) SubmitPartnerApplication(ctx context.Context, accountID string, 
 			}
 		}
 		res, err := conn.ExecContext(ctx, `
-INSERT INTO partner_applications (account_id,path,status,company,website,contact,description,expected_volume,promotion,needs_integration,preferred_code,terms_version,created_at_utc)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+INSERT INTO partner_applications (account_id,path,status,company,website,contact,description,expected_volume,promotion,needs_integration,preferred_code,terms_version,created_at_utc,updated_at_utc)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			accountID, form.Path, status, form.Company, form.Website, form.Contact, form.Description, form.ExpectedVolume,
-			form.Promotion, form.NeedsIntegration, form.PreferredCode, form.TermsVersion, utcNow(now).Format(time.RFC3339Nano))
+			form.Promotion, form.NeedsIntegration, form.PreferredCode, form.TermsVersion, stamp, stamp)
 		if err != nil {
 			return fmt.Errorf("partner application: insert: %w", err)
 		}
@@ -327,6 +361,7 @@ func (s *Store) decidePartnerApplication(ctx context.Context, id int64, status, 
 	if !ok || !partnerDeciderPattern.MatchString(decidedBy) {
 		return PartnerApplication{}, ErrPartnerApplicationInvalid
 	}
+	stamp := utcNow(now).Format(time.RFC3339Nano)
 	var out PartnerApplication
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		a, err := getPartnerApplicationQ(ctx, conn, id)
@@ -343,8 +378,8 @@ func (s *Store) decidePartnerApplication(ctx context.Context, id int64, status, 
 		if err := apply(conn, &a); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE partner_applications SET status=?, partner_code=?, share_bps=?, term_days=?, decided_by=?, decision_note=?, decided_at_utc=? WHERE id=?`,
-			status, a.PartnerCode, a.ShareBps, a.TermDays, decidedBy, note, utcNow(now).Format(time.RFC3339Nano), id); err != nil {
+		if _, err := conn.ExecContext(ctx, `UPDATE partner_applications SET status=?, partner_code=?, share_bps=?, term_days=?, decided_by=?, decision_note=?, decided_at_utc=?, updated_at_utc=? WHERE id=?`,
+			status, a.PartnerCode, a.ShareBps, a.TermDays, decidedBy, note, stamp, stamp, id); err != nil {
 			return fmt.Errorf("partner application: decide: %w", err)
 		}
 		out, err = getPartnerApplicationQ(ctx, conn, id)
@@ -354,4 +389,18 @@ func (s *Store) decidePartnerApplication(ctx context.Context, id int64, status, 
 		return PartnerApplication{}, err
 	}
 	return out, nil
+}
+
+// closeApplicationOfEnrolledPartnerTx marks the account's Unlimited application
+// in review as approved on the partner's terms, for a partner an operator
+// created directly. Without it that application could only be rejected.
+func closeApplicationOfEnrolledPartnerTx(ctx context.Context, conn *sql.Conn, p Partner) error {
+	if _, err := conn.ExecContext(ctx, `
+UPDATE partner_applications
+   SET status='approved', partner_code=?1, share_bps=?2, term_days=?3, decided_by='operator', decision_note='enrolled directly', decided_at_utc=?4, updated_at_utc=?4
+ WHERE account_id=?5 AND path='unlimited' AND status='in_review'`,
+		p.Code, p.UnlimitedShareBps, p.AttributionTermDays, p.CreatedAtUTC, p.AccountID); err != nil {
+		return fmt.Errorf("partner application: close for enrolled partner: %w", err)
+	}
+	return nil
 }

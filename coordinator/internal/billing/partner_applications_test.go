@@ -26,8 +26,13 @@ func TestPartnerApplicationResellerIsAcceptedAtOnce(t *testing.T) {
 	if got.Status != PartnerApplicationAccepted || got.Company != "Bot Co" || got.Description != "Sells a bot.\nTo shops." {
 		t.Fatalf("%+v", got)
 	}
-	if _, err := s.SubmitPartnerApplication(ctx, "pa", appForm(PartnerPathAPIReseller), now); !errors.Is(err, ErrPartnerApplicationExists) {
-		t.Fatal("second application", err)
+	// Submitting again corrects the same application.
+	fixed := appForm(PartnerPathAPIReseller)
+	fixed.Contact, fixed.TermsVersion = "sales@botco.example", "2027-02-01"
+	got, err = s.SubmitPartnerApplication(ctx, "pa", fixed, uMn(now, 1))
+	ok(t, err)
+	if got.Contact != fixed.Contact || got.TermsVersion != "2027-02-01" || got.Status != PartnerApplicationAccepted || got.UpdatedAtUTC == got.CreatedAtUTC || uQ(t, s, `SELECT COUNT(*) FROM partner_applications`) != 1 {
+		t.Fatalf("%+v", got)
 	}
 	// It enrolls nobody and cannot be decided.
 	if uQ(t, s, `SELECT COUNT(*) FROM partners`) != 0 || uQ(t, s, `SELECT COUNT(*) FROM affiliate_profiles`) != 0 {
@@ -170,6 +175,11 @@ func TestPartnerApplicationValidation(t *testing.T) {
 		"control":         func(f *PartnerApplicationForm) { f.Company = "a\x1bb" },
 		"newline in name": func(f *PartnerApplicationForm) { f.Company = "a\nb" },
 		"text direction":  func(f *PartnerApplicationForm) { f.Website = "a\u202egpj.exe" },
+		"zero width":      func(f *PartnerApplicationForm) { f.Company = "\u200b\u200b" },
+		"hidden inside":   func(f *PartnerApplicationForm) { f.Website = "bot\u2060co.example" },
+		"hangul filler":   func(f *PartnerApplicationForm) { f.Company = "\u3164\u3164" },
+		"tag text":        func(f *PartnerApplicationForm) { f.Description = "ok\U000e0041" },
+		"only joiners":    func(f *PartnerApplicationForm) { f.Company = "\u200d\u200d" },
 		"bad utf8":        func(f *PartnerApplicationForm) { f.Company = "ab\xff" },
 	} {
 		f := appForm(PartnerPathUnlimited)
@@ -184,7 +194,7 @@ func TestPartnerApplicationValidation(t *testing.T) {
 		t.Fatal("reseller with a code", err)
 	}
 	f = appForm(PartnerPathUnlimited)
-	f.Company = "Žalias Ąžuolas 株式会社"
+	f.Company = "Žalias Ąžuolas 株式会社 نمی\u200cخواهم 👩\u200d💻"
 	if got, err := s.SubmitPartnerApplication(ctx, "pa", f, now); err != nil || got.Company != f.Company {
 		t.Fatal("unicode name", got.Company, err)
 	}
@@ -215,8 +225,8 @@ func TestPartnerApplicationConcurrentSubmitAndPaging(t *testing.T) {
 	}
 	if _, err := s.db.ExecContext(ctx, `
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 149)
-INSERT INTO partner_applications (account_id,path,status,company,contact,description,expected_volume,terms_version,created_at_utc)
-SELECT 'acct'||i,'api_reseller','accepted','c','c','d','v','t','x' FROM n`); err != nil {
+INSERT INTO partner_applications (account_id,path,status,company,contact,description,expected_volume,terms_version,created_at_utc,updated_at_utc)
+SELECT 'acct'||i,'api_reseller','accepted','c','c','d','v','t','x','x' FROM n`); err != nil {
 		t.Fatal(err)
 	}
 	page, err := s.ListPartnerApplications(ctx, "", 0)
@@ -236,5 +246,30 @@ SELECT 'acct'||i,'api_reseller','accepted','c','c','d','v','t','x' FROM n`); err
 	}
 	if _, err := s.ListPartnerApplications(ctx, "nope", 0); !errors.Is(err, ErrPartnerApplicationInvalid) {
 		t.Fatal(err)
+	}
+}
+
+// A partner the operator creates directly closes the application in review.
+func TestPartnerApplicationClosedByDirectEnrollment(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	for _, acct := range []string{"pa", "pb"} {
+		_, err := s.SubmitPartnerApplication(ctx, acct, appForm(PartnerPathUnlimited), now)
+		ok(t, err)
+	}
+	_, err := s.SubmitPartnerApplication(ctx, "pa", appForm(PartnerPathAPIReseller), now)
+	ok(t, err)
+	pCreate(t, s, "botco", "pa", 1500, 90, uMn(now, 1))
+	mine, err := s.PartnerApplicationsFor(ctx, "pa")
+	ok(t, err)
+	if len(mine) != 2 || mine[0].Status != PartnerApplicationAccepted || mine[1].Status != PartnerApplicationApproved || mine[1].PartnerCode != "botco" || mine[1].DecidedAtUTC == "" {
+		t.Fatalf("%+v", mine)
+	}
+	got, err := s.ApprovePartnerApplication(ctx, 1, PartnerApproval{Code: "botco", ShareBps: 1500, TermDays: 90, DecidedBy: "op"}, uMn(now, 2))
+	ok(t, err)
+	if got.DecidedBy != "operator" {
+		t.Fatalf("%+v", got)
+	}
+	if other, err := s.PartnerApplicationsFor(ctx, "pb"); err != nil || other[0].Status != PartnerApplicationInReview {
+		t.Fatal("another account's application changed", other, err)
 	}
 }

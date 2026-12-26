@@ -325,6 +325,19 @@ func TestAffiliateProgramProxyAndUnrestrictedKeyGate(t *testing.T) {
 		t.Fatalf("allowlist key = %d cc=%q %s", aRec.Code, aRec.Header().Get("Cache-Control"), aRec.Body.String())
 	}
 
+	// Applications follow the same rule, to read and to submit.
+	for name, key := range map[string]string{"budgeted": budgetKey, "allowlist": allowKey} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			req := httptest.NewRequest(method, "/v1/affiliate/program/application", strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "program_restricted_key") {
+				t.Fatalf("%s key %s application = %d %s", name, method, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
 	// 6. Key-budget lookup failure fails closed with 503 and Cache-Control: no-store.
 	mu.Lock()
 	budgetsDown = true

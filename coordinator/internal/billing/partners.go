@@ -163,8 +163,10 @@ func (s *Store) CreatePartner(ctx context.Context, in Partner, now time.Time) (P
 	var out Partner
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var err error
-		out, err = createPartnerTx(ctx, conn, in, now)
-		return err
+		if out, err = createPartnerTx(ctx, conn, in, now); err != nil {
+			return err
+		}
+		return closeApplicationOfEnrolledPartnerTx(ctx, conn, out)
 	})
 	if err != nil {
 		return Partner{}, err

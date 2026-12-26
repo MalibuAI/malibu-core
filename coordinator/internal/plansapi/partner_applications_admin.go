@@ -1,6 +1,7 @@
 package plansapi
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -67,6 +68,11 @@ func (h *PartnersAdminHandler) listApplications(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]any{"applications": apps, "next_before": next})
 }
 
+func writeInvalidApproval(w http.ResponseWriter) {
+	writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_partner",
+		"Approval needs the agreed code (3-32 of [a-z0-9_-], not a generated or reserved one), share (1-5000 bps) and term (1-1095 days)")
+}
+
 func (h *PartnersAdminHandler) decideApplication(w http.ResponseWriter, r *http.Request, rawID, action string) {
 	id, err := strconv.ParseInt(rawID, 10, 64)
 	if err != nil || id <= 0 {
@@ -80,7 +86,7 @@ func (h *PartnersAdminHandler) decideApplication(w http.ResponseWriter, r *http.
 			return
 		}
 		if req.UnlimitedShareBps == nil || req.AttributionTermDays == nil {
-			h.fail(w, billing.ErrPartnerInvalid, action)
+			writeInvalidApproval(w)
 			return
 		}
 		app, err = h.deps.Store.ApprovePartnerApplication(r.Context(), id, billing.PartnerApproval{
@@ -93,6 +99,10 @@ func (h *PartnersAdminHandler) decideApplication(w http.ResponseWriter, r *http.
 			return
 		}
 		app, err = h.deps.Store.RejectPartnerApplication(r.Context(), id, req.DecidedBy, req.Note, h.deps.Now())
+	}
+	if errors.Is(err, billing.ErrPartnerInvalid) {
+		writeInvalidApproval(w)
+		return
 	}
 	if err != nil {
 		h.fail(w, err, action)

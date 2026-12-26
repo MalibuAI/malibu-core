@@ -48,6 +48,7 @@ func TestPartnerApplicationsAdminRoutes(t *testing.T) {
 
 	const agreed = `{"code":"botco","unlimited_share_bps":1500,"attribution_term_days":180,"decided_by":"op","note":"call"}`
 	want(http.MethodPost, base+"/1/approve", `{"code":"botco","decided_by":"op"}`, http.StatusBadRequest, "invalid_partner")
+	want(http.MethodPost, base+"/1/approve", `{"code":"botco","unlimited_share_bps":0,"attribution_term_days":180,"decided_by":"op"}`, http.StatusBadRequest, "1-5000 bps")
 	want(http.MethodPost, base+"/9/approve", agreed, http.StatusNotFound, "application_not_found")
 	want(http.MethodPost, base+"/x/reject", `{"decided_by":"op"}`, http.StatusNotFound, "application_not_found")
 	want(http.MethodGet, base+"/1/approve", "", http.StatusMethodNotAllowed, "method_not_allowed")

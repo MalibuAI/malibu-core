@@ -1,7 +1,9 @@
 package affiliateapi
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
@@ -28,7 +30,7 @@ func (h *Handler) handleSubmitProgramApplication(w http.ResponseWriter, r *http.
 		return
 	}
 	var form billing.PartnerApplicationForm
-	if err := decodeJSON(r.Body, &form); err != nil {
+	if err := decodeSingleJSON(r.Body, &form); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
 		return
 	}
@@ -49,9 +51,23 @@ func (h *Handler) handleSubmitProgramApplication(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusConflict, "invalid_request_error", "already_partner", "This account is already a partner")
 		return
 	default:
-		h.programFail(w, err, "program_application_submit")
+		h.deps.Logger.Warn().Err(err).Msg("partner application submit failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "application_unavailable", "Could not save the application, try again")
 		return
 	}
 	h.deps.Logger.Info().Str("account_id", accountID).Str("path", app.Path).Str("status", app.Status).Msg("partner application submitted")
-	writeJSON(w, http.StatusCreated, app)
+	writeJSON(w, http.StatusOK, app)
+}
+
+// decodeSingleJSON decodes exactly one JSON object with known fields.
+func decodeSingleJSON(body io.Reader, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing content after JSON body")
+	}
+	return nil
 }

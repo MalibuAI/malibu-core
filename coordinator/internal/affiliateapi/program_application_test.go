@@ -42,7 +42,8 @@ func TestProgramApplicationRoutes(t *testing.T) {
 	want(post(h, "acct_a", strings.Replace(form, `"v1"`, `"v0"`, 1)), http.StatusConflict, "terms_not_accepted")
 	want(post(h, "acct_a", strings.Replace(form, `"Bot Co"`, `""`, 1)), http.StatusBadRequest, "invalid_application")
 	want(post(h, "acct_a", strings.Replace(form, `{`, `{"status":"approved",`, 1)), http.StatusBadRequest, "invalid_json")
-	want(post(h, "acct_a", form), http.StatusCreated, `"status":"in_review"`)
+	want(post(h, "acct_a", form+` {"status":"approved"}`), http.StatusBadRequest, "invalid_json")
+	want(post(h, "acct_a", form), http.StatusOK, `"status":"in_review"`)
 	want(post(h, "acct_a", form), http.StatusConflict, "application_exists")
 
 	apps, err := store.ListPartnerApplications(context.Background(), "", 0)

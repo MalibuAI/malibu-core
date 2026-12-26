@@ -3247,8 +3247,22 @@ def check_standby(
                     if not isinstance(entry, str):
                         continue
                     parts = urlsplit(entry)
-                    if parts.scheme.lower() not in ("http", "https"):
-                        # Native app custom callback schemes do not send CORS requests.
+                    scheme = parts.scheme.lower()
+                    if scheme not in ("http", "https"):
+                        # Native app custom callback schemes do not send CORS requests,
+                        # but must still forbid dangerous schemes, userinfo, query, fragment, backslash, and dot segments.
+                        if scheme in ("javascript", "data", "file", "vbscript", "blob", "about") or not parts.netloc:
+                            errors.append(
+                                f"docker-compose.standby.yaml: gateway_yaml.auth.oauth.return_to_allowlist invalid custom scheme entry {entry!r}"
+                            )
+                        elif "@" in parts.netloc or parts.query or parts.fragment or "?" in entry or "#" in entry or "\\" in entry:
+                            errors.append(
+                                f"docker-compose.standby.yaml: gateway_yaml.auth.oauth.return_to_allowlist custom scheme entry {entry!r} has forbidden components"
+                            )
+                        elif any(seg.lower() in (".", "..", "%2e", "%2e%2e") for seg in parts.path.split("/")):
+                            errors.append(
+                                f"docker-compose.standby.yaml: gateway_yaml.auth.oauth.return_to_allowlist custom scheme entry {entry!r} has dot segment"
+                            )
                         continue
                     origin = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else entry
                     if origin not in allowed_origins:

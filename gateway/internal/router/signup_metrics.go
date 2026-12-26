@@ -207,9 +207,7 @@ func signupSourceForProvider(provider string) string {
 	switch provider {
 	case instantSignupProvider:
 		return signupSourceInstant
-	case "github", "google", "apple":
-		return signupSourceOAuth
-	case "email":
+	case "github", "google", "apple", "email":
 		return signupSourceOAuth
 	case "evm", "solana":
 		return signupSourceWallet

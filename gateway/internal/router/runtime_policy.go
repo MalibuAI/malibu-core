@@ -220,6 +220,12 @@ type gatewayPolicyQuotas struct {
 	GoogleSignupAccountsPerIPPerDay     *int   `json:"google_signup_accounts_per_ip_per_day,omitempty"`
 	GoogleSignupAccountsPerSubnetPerDay *int   `json:"google_signup_accounts_per_subnet_per_day,omitempty"`
 	GoogleSignupGlobalPerDay            *int   `json:"google_signup_global_per_day,omitempty"`
+	AppleSignupAccountsPerIPPerDay      *int   `json:"apple_signup_accounts_per_ip_per_day,omitempty"`
+	AppleSignupAccountsPerSubnetPerDay  *int   `json:"apple_signup_accounts_per_subnet_per_day,omitempty"`
+	AppleSignupGlobalPerDay             *int   `json:"apple_signup_global_per_day,omitempty"`
+	EmailSignupAccountsPerIPPerDay      *int   `json:"email_signup_accounts_per_ip_per_day,omitempty"`
+	EmailSignupAccountsPerSubnetPerDay  *int   `json:"email_signup_accounts_per_subnet_per_day,omitempty"`
+	EmailSignupGlobalPerDay             *int   `json:"email_signup_global_per_day,omitempty"`
 	WalletSignupAccountsPerIPPerDay     *int   `json:"wallet_signup_accounts_per_ip_per_day,omitempty"`
 	WalletSignupAccountsPerSubnetPerDay *int   `json:"wallet_signup_accounts_per_subnet_per_day,omitempty"`
 	WalletSignupGlobalPerDay            *int   `json:"wallet_signup_global_per_day,omitempty"`
@@ -964,6 +970,12 @@ func applyPolicyQuotas(q *gatewayPolicyQuotas, next *RuntimePolicy, clamped *[]s
 		{"quotas.google_signup_accounts_per_ip_per_day", q.GoogleSignupAccountsPerIPPerDay, &next.Quotas.GoogleSignupAccountsPerIPPerDay, 1, 10_000},
 		{"quotas.google_signup_accounts_per_subnet_per_day", q.GoogleSignupAccountsPerSubnetPerDay, &next.Quotas.GoogleSignupAccountsPerSubnetPerDay, 1, 100_000},
 		{"quotas.google_signup_global_per_day", q.GoogleSignupGlobalPerDay, &next.Quotas.GoogleSignupGlobalPerDay, 1, 1_000_000},
+		{"quotas.apple_signup_accounts_per_ip_per_day", q.AppleSignupAccountsPerIPPerDay, &next.Quotas.AppleSignupAccountsPerIPPerDay, 1, 10_000},
+		{"quotas.apple_signup_accounts_per_subnet_per_day", q.AppleSignupAccountsPerSubnetPerDay, &next.Quotas.AppleSignupAccountsPerSubnetPerDay, 1, 100_000},
+		{"quotas.apple_signup_global_per_day", q.AppleSignupGlobalPerDay, &next.Quotas.AppleSignupGlobalPerDay, 1, 1_000_000},
+		{"quotas.email_signup_accounts_per_ip_per_day", q.EmailSignupAccountsPerIPPerDay, &next.Quotas.EmailSignupAccountsPerIPPerDay, 1, 10_000},
+		{"quotas.email_signup_accounts_per_subnet_per_day", q.EmailSignupAccountsPerSubnetPerDay, &next.Quotas.EmailSignupAccountsPerSubnetPerDay, 1, 100_000},
+		{"quotas.email_signup_global_per_day", q.EmailSignupGlobalPerDay, &next.Quotas.EmailSignupGlobalPerDay, 1, 1_000_000},
 		{"quotas.wallet_signup_accounts_per_ip_per_day", q.WalletSignupAccountsPerIPPerDay, &next.Quotas.WalletSignupAccountsPerIPPerDay, 1, 10_000},
 		{"quotas.wallet_signup_accounts_per_subnet_per_day", q.WalletSignupAccountsPerSubnetPerDay, &next.Quotas.WalletSignupAccountsPerSubnetPerDay, 1, 100_000},
 		{"quotas.wallet_signup_global_per_day", q.WalletSignupGlobalPerDay, &next.Quotas.WalletSignupGlobalPerDay, 1, 1_000_000},

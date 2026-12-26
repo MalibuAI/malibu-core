@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
@@ -29,12 +30,15 @@ const (
 	emailOTPStartPerIPPerHr    = 10
 	emailOTPStartPerSubPerHr   = 25
 	emailOTPStartPerEmailPerHr = 5
+	emailOTPStartGlobalPerHr   = 500
 	emailOTPVerifyPerIPPerHr   = 30
 	emailProviderName          = "email"
 )
 
 type emailAuthStore interface {
 	StoreEmailAuthCode(ctx context.Context, code storage.EmailAuthCode, windowStart time.Time, caps []storage.IssuanceCap) error
+	ConsumePriorEmailAuthCodes(ctx context.Context, canonicalEmail, keepCodeID string, now time.Time) error
+	DiscardEmailAuthCode(ctx context.Context, codeID string) error
 	VerifyAndConsumeEmailAuthCode(ctx context.Context, req sqlite.EmailOTPVerifyRequest) (sqlite.VerifiedAccountResult, error)
 }
 
@@ -154,7 +158,7 @@ func (s *Server) handleEmailAuthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_email", "Enter a valid email address")
 		return
 	}
-	if blockedSignupEmailDomain(emailDomain(email)) {
+	if blockedSignupEmailDomain(emailDomain(email)) || auth.IsApplePrivateRelayAddress(email) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "email_not_accepted", "Use a permanent email address")
 		return
 	}
@@ -168,6 +172,7 @@ func (s *Server) handleEmailAuthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caps := []storage.IssuanceCap{
+		{Surface: storage.SignupSurfaceEmailOTPStartGlobal, Key: "all", Limit: emailOTPStartGlobalPerHr},
 		{Surface: storage.SignupSurfaceEmailOTPStartIP, Key: signupIPKey(ip), Limit: emailOTPStartPerIPPerHr},
 		{Surface: storage.SignupSurfaceEmailOTPStartSubnet, Key: signupSubnetKey(ip), Limit: emailOTPStartPerSubPerHr},
 		{Surface: storage.SignupSurfaceEmailOTPStartEmail, Key: s.signupEmailKey(canonical), Limit: emailOTPStartPerEmailPerHr},
@@ -194,10 +199,12 @@ func (s *Server) handleEmailAuthStart(w http.ResponseWriter, r *http.Request) {
 	msg := emailOTPMessage(email, code)
 	msg.IdempotencyKey = "email_otp:" + codeID
 	if _, err := sender.Send(ctx, msg); err != nil {
+		_ = store.DiscardEmailAuthCode(ctx, codeID)
 		slog.Warn("email otp send failed", "error", err)
 		writeError(w, http.StatusBadGateway, "server_error", "email_send_failed", "Could not send sign-in code email")
 		return
 	}
+	_ = store.ConsumePriorEmailAuthCodes(ctx, canonical, codeID, now)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id": codeID,
 		"expires_in":   int(emailAuthCodeTTL.Seconds()),
@@ -242,6 +249,21 @@ func (s *Server) handleEmailAuthVerify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must be a single JSON object")
 		return
 	}
+	ctx := r.Context()
+	ip, now := s.clientIP(r), s.now().UTC()
+	// Reserve the per-IP verify cap in its own committed transaction so invalid,
+	// expired, locked, or mismatched probes still count against the limit.
+	if err := s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
+		Surface: storage.SignupSurfaceEmailOTPVerifyIP, ClientIP: signupIPKey(ip),
+		WindowStart: now.Add(-time.Hour), Limit: emailOTPVerifyPerIPPerHr, CreatedAt: now,
+	}); err != nil {
+		if errors.Is(err, storage.ErrRateLimit) {
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "email_auth_rate_limited", "Too many verification attempts. Try again later.")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not verify sign-in code")
+		return
+	}
 	req.ChallengeID = strings.TrimSpace(req.ChallengeID)
 	req.Code = strings.TrimSpace(req.Code)
 	email, canonical, valid := normalizeSignupEmail(req.Email)
@@ -250,8 +272,6 @@ func (s *Server) handleEmailAuthVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
-	ip, now := s.clientIP(r), s.now().UTC()
 	fullKey, key, err := s.keyMgr.Generate("")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")
@@ -263,14 +283,10 @@ func (s *Server) handleEmailAuthVerify(w http.ResponseWriter, r *http.Request) {
 		{Surface: storage.SignupSurfaceEmail, Key: signupIPKey(ip), Limit: q.EmailSignupAccountsPerIPPerDay},
 		{Surface: storage.SignupSurfaceEmailSubnet, Key: signupSubnetKey(ip), Limit: q.EmailSignupAccountsPerSubnetPerDay},
 	}
-	verifyCaps := []storage.IssuanceCap{
-		{Surface: storage.SignupSurfaceEmailOTPVerifyIP, Key: signupIPKey(ip), Limit: emailOTPVerifyPerIPPerHr},
-	}
 	res, err := store.VerifyAndConsumeEmailAuthCode(ctx, sqlite.EmailOTPVerifyRequest{
 		CodeID:         req.ChallengeID,
 		CanonicalEmail: canonical,
 		CodeHash:       s.emailOTPCodeHash(req.ChallengeID, canonical, req.Code),
-		VerifyCaps:     verifyCaps,
 		AccountReq: sqlite.VerifiedAccountRequest{
 			Provider:       emailProviderName,
 			ProviderUserID: canonical,
@@ -301,7 +317,7 @@ func (s *Server) handleEmailAuthVerify(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, storage.ErrAccountInactive):
 			writeError(w, http.StatusForbidden, "authentication_error", "account_inactive", "Account is not active")
 		case errors.Is(err, storage.ErrAccountLinkAmbiguous):
-			writeError(w, http.StatusConflict, "invalid_request_error", "account_link_ambiguous", "Multiple accounts match this email. Sign in with Google instead.")
+			writeError(w, http.StatusConflict, "invalid_request_error", "account_link_ambiguous", "Multiple accounts match this email. Contact support or sign in with your original method.")
 		default:
 			writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not finish email sign-in")
 		}

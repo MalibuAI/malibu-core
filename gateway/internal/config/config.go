@@ -1334,9 +1334,9 @@ func Default() Config {
 			MaxRowsPerPass:          100_000,
 		}},
 		Auth: AuthConfig{
-			KeyPrefix:          "mp_",
-			KeyHash:            "hmac_sha256",
-			GitHubOAuthEnabled: true,
+			KeyPrefix:           "mp_",
+			KeyHash:             "hmac_sha256",
+			GitHubOAuthEnabled:  true,
 			GoogleOAuthEnabled:  false,
 			AppleAuthEnabled:    false,
 			EmailOTPAuthEnabled: false,
@@ -2000,8 +2000,19 @@ func (c Config) Validate() error {
 		if err := requireHTTPSURL("auth.apple.jwks_url", c.Auth.Apple.JWKSURL); err != nil {
 			return err
 		}
+		if jwksU, err := url.Parse(c.Auth.Apple.JWKSURL); err != nil || !strings.EqualFold(jwksU.Hostname(), "appleid.apple.com") {
+			return fmt.Errorf("auth.apple.jwks_url host must be appleid.apple.com")
+		}
 		if strings.TrimSpace(c.Auth.Apple.Issuer) != "https://appleid.apple.com" {
 			return fmt.Errorf("auth.apple.issuer must be https://appleid.apple.com")
+		}
+	}
+	if c.Auth.EmailOTPAuthEnabled {
+		if strings.TrimSpace(c.Auth.KeyHashSecret) == "" {
+			return fmt.Errorf("auth.key_hash_secret must be set when email OTP auth is enabled")
+		}
+		if !c.Notifications.Enabled || strings.TrimSpace(c.Notifications.APIKey) == "" || strings.TrimSpace(c.Notifications.From) == "" {
+			return fmt.Errorf("notifications.enabled, api_key, and from must be set when email OTP auth is enabled")
 		}
 	}
 	if c.Auth.OAuth.StateMaxPerIP <= 0 {
@@ -3129,8 +3140,13 @@ func validateReturnToAllowlistEntry(field, raw string) error {
 			return fmt.Errorf("%s uses invalid custom scheme %q", field, scheme)
 		}
 	}
-	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
-		return fmt.Errorf("%s custom-scheme URL must not contain userinfo, query, or fragment", field)
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#\\") {
+		return fmt.Errorf("%s custom-scheme URL must not contain userinfo, query, fragment, or backslash", field)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("%s custom-scheme URL must not contain whitespace or control characters", field)
+		}
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
 		lower := strings.ToLower(seg)

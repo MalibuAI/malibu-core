@@ -18,15 +18,14 @@ import (
 )
 
 const (
-	appleAuthMaxBodyBytes    = 8 << 10
-	appleExchangePerIPPerHr  = 20
-	appleProviderName        = "apple"
+	appleAuthMaxBodyBytes   = 8 << 10
+	appleExchangePerIPPerHr = 20
+	appleProviderName       = "apple"
 )
 
 type verifiedAuthStore interface {
 	ResolveOrCreateVerifiedAccount(ctx context.Context, req sqlite.VerifiedAccountRequest) (sqlite.VerifiedAccountResult, error)
 	ResolveVerifiedAccountAndMintKey(ctx context.Context, req sqlite.VerifiedAccountRequest, key storage.APIKey) (sqlite.VerifiedAccountResult, error)
-	ConsumeAppleTokenHash(ctx context.Context, tokenHash []byte, expiresAt, now time.Time) error
 }
 
 // WithAppleVerifier overrides the Apple Sign-In JWT verifier (used in tests).
@@ -42,7 +41,7 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	if !s.cfg.Auth.AppleAuthEnabled {
+	if !s.cfg.Auth.AppleAuthEnabled || s.cfg.Auth.KeyHashSecret == "" {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "apple_auth_disabled", "Sign in with Apple is not enabled")
 		return
 	}
@@ -99,14 +98,10 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "apple_token_invalid", "Apple identity token is invalid")
 		return
 	}
-	tokenHash := sha256.Sum256([]byte(req.IdentityToken))
-	if err := store.ConsumeAppleTokenHash(ctx, tokenHash[:], identity.ExpiresAt, now); err != nil {
-		if errors.Is(err, storage.ErrAppleTokenReused) {
-			writeError(w, http.StatusUnauthorized, "authentication_error", "apple_token_reused", "Apple identity token was already used")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "server_error", "apple_auth_check_failed", "Could not verify Apple sign-in")
-		return
+	tokenHash := identity.TokenHash
+	if len(tokenHash) == 0 {
+		sum := sha256.Sum256([]byte(req.IdentityToken))
+		tokenHash = sum[:]
 	}
 
 	fullKey, key, err := s.keyMgr.Generate("")
@@ -132,9 +127,13 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 		WindowStart:    now.Add(-24 * time.Hour),
 		Caps:           caps,
 		Now:            now,
+		TokenHash:      tokenHash,
+		TokenExpiresAt: identity.ExpiresAt,
 	}, key)
 	if err != nil {
 		switch {
+		case errors.Is(err, storage.ErrAppleTokenReused):
+			writeError(w, http.StatusUnauthorized, "authentication_error", "apple_token_reused", "Apple identity token was already used")
 		case errors.Is(err, storage.ErrQuotaExceeded):
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.")
 		case errors.Is(err, storage.ErrRateLimit):
@@ -143,7 +142,7 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, storage.ErrAccountInactive):
 			writeError(w, http.StatusForbidden, "authentication_error", "account_inactive", "Account is not active")
 		case errors.Is(err, storage.ErrAccountLinkAmbiguous):
-			writeError(w, http.StatusConflict, "invalid_request_error", "account_link_ambiguous", "Multiple accounts match this email. Sign in with Google instead.")
+			writeError(w, http.StatusConflict, "invalid_request_error", "account_link_ambiguous", "Multiple accounts match this email. Contact support or sign in with your original method.")
 		default:
 			writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not complete Apple sign-in")
 		}

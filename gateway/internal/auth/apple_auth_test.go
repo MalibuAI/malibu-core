@@ -102,4 +102,12 @@ func TestAppleVerifierValidAndFailures(t *testing.T) {
 	if err != nil || !relayID.IsPrivateEmail {
 		t.Fatalf("expected private relay true, got id=%+v err=%v", relayID, err)
 	}
+
+	// Non-canonical whitespace in signature segment must be rejected.
+	if _, err := verifier.Verify(context.Background(), tok+"\n", rawNonce, now); err == nil {
+		t.Fatal("expected trailing newline in JWT to be rejected")
+	}
+	if len(id.TokenHash) != 32 {
+		t.Fatalf("expected 32-byte canonical TokenHash, got %d", len(id.TokenHash))
+	}
 }

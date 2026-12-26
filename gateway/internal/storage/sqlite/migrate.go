@@ -445,6 +445,7 @@ CREATE TABLE IF NOT EXISTS oauth_handoffs (
 	account_id TEXT NOT NULL REFERENCES accounts(account_id),
 	action TEXT NOT NULL DEFAULT '' CHECK (action IN ('', 'mint')),
 	is_new_account INTEGER NOT NULL DEFAULT 0 CHECK (is_new_account IN (0, 1)),
+	code_challenge TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	expires_at TEXT NOT NULL,
 	consumed_at TEXT NOT NULL DEFAULT ''
@@ -527,6 +528,7 @@ CREATE TABLE IF NOT EXISTS account_identities (
 );
 
 CREATE INDEX IF NOT EXISTS idx_account_identities_account ON account_identities(account_id);
+CREATE INDEX IF NOT EXISTS idx_account_identities_provider_email ON account_identities(provider, lower(email)) WHERE email <> '';
 
 CREATE TABLE IF NOT EXISTS oauth_states (
 	state_hash BLOB PRIMARY KEY,
@@ -537,7 +539,8 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 	created_at TEXT NOT NULL,
 	expires_at TEXT NOT NULL,
 	consumed_at TEXT NOT NULL DEFAULT '',
-	action TEXT NOT NULL DEFAULT ''
+	action TEXT NOT NULL DEFAULT '',
+	code_challenge TEXT NOT NULL DEFAULT ''
 );
 
 ` + oauthHandoffsTableDDL + `
@@ -555,6 +558,7 @@ CREATE TABLE IF NOT EXISTS email_auth_codes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_email_auth_codes_email_created ON email_auth_codes(canonical_email, created_at);
+CREATE INDEX IF NOT EXISTS idx_email_auth_codes_expires ON email_auth_codes(expires_at);
 
 CREATE TABLE IF NOT EXISTS apple_auth_nonces (
 	token_hash BLOB PRIMARY KEY,

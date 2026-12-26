@@ -29,6 +29,25 @@ func TestAppleAuthConfigValidation(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid apple config rejected: %v", err)
 	}
+
+	cfg.Auth.Apple.JWKSURL = "https://evil.example/auth/keys"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "appleid.apple.com") {
+		t.Fatalf("expected jwks_url host pin error, got %v", err)
+	}
+	cfg.Auth.Apple.JWKSURL = "https://appleid.apple.com/auth/keys"
+
+	cfg.Auth.EmailOTPAuthEnabled = true
+	cfg.Notifications.Enabled = false
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "notifications") {
+		t.Fatalf("expected notifications required error for email OTP, got %v", err)
+	}
+	cfg.Notifications.Enabled = true
+	cfg.Notifications.APIKey = "re_test"
+	cfg.Notifications.From = "Malibu <hello@mail.malibu.tech>"
+	cfg.Notifications.UnsubscribeHMACSecret = "0123456789abcdef0123456789abcdef"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid email OTP config rejected: %v", err)
+	}
 }
 
 func TestReturnToAllowlistCustomNativeScheme(t *testing.T) {

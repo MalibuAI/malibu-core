@@ -100,15 +100,15 @@ type Server struct {
 	// invoked via readStore() is a COMPILE error, not a runtime mode=ro
 	// driver error. The DSN-level mode=ro+query_only(1) guard in
 	// internal/storage/sqlite stays as defense in depth.
-	readOnlyStore ReadStore
-	keyMgr        auth.KeyManager
-	demoMgr       auth.DemoManager
+	readOnlyStore   ReadStore
+	keyMgr          auth.KeyManager
+	demoMgr         auth.DemoManager
 	oauth           auth.OAuthProvider
 	googleOAuth     auth.OAuthProvider
 	appleVerifier   auth.AppleTokenVerifier
 	emailAuthSender notifications.Sender
-	now           func() time.Time
-	client        *http.Client
+	now             func() time.Time
+	client          *http.Client
 	// allowance caches SPEC-050 admission answers (SPEC-050-R014).
 	allowance        allowanceCache
 	trustedProxyNets []*net.IPNet
@@ -3585,6 +3585,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"not_found": true, "session_id_untyped": true, "query_timeout": true,
 	"oauth_callback_not_allowed": true, "oauth_action_unknown": true,
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,
+	"oauth_pkce_required": true, "oauth_pkce_invalid": true,
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	// SPEC-006-R031 instant signup refusals.
 	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
@@ -3594,8 +3595,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"email_auth_disabled": true, "email_auth_rate_limited": true, "email_code_store_failed": true,
 	"email_send_failed": true, "email_code_invalid": true, "email_code_expired": true, "email_code_locked": true,
 	"account_link_ambiguous": true,
-	"promo_signin_required": true,
-	"invalid_request_body":  true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
+	"promo_signin_required":  true,
+	"invalid_request_body":   true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
 	"routed_model_demo_unsupported": true,

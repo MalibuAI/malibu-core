@@ -373,6 +373,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureOAuthHandoffsIsNewAccountColumn(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureOAuthPKCEColumns(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureUsageEventsCompositePK(ctx); err != nil {
 		return err
 	}

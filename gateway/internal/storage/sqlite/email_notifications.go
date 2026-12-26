@@ -91,6 +91,9 @@ func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefill
 				   AND i.email <> ''
 				   AND lower(i.email) NOT LIKE '%@users.noreply.github.com'
 				   AND lower(i.email) NOT LIKE '%@privaterelay.appleid.com'
+				   AND lower(i.email) NOT LIKE '%.privaterelay.appleid.com'
+				   AND lower(rtrim(i.email, '.')) NOT LIKE '%@privaterelay.appleid.com'
+				   AND lower(rtrim(i.email, '.')) NOT LIKE '%.privaterelay.appleid.com'
 				 GROUP BY i.account_id
 			) gh
 			JOIN accounts a ON a.account_id = gh.account_id

@@ -25,6 +25,10 @@ type VerifiedAccountRequest struct {
 	WindowStart    time.Time
 	Caps           []storage.IssuanceCap
 	Now            time.Time
+	// Optional single-use Apple identity token hash to consume in the same
+	// transaction as account resolution and key minting.
+	TokenHash      []byte
+	TokenExpiresAt time.Time
 }
 
 // VerifiedAccountResult summarizes how ResolveOrCreateVerifiedAccount settled
@@ -37,7 +41,12 @@ type VerifiedAccountResult struct {
 
 func isApplePrivateRelayEmail(email string) bool {
 	e := strings.ToLower(strings.TrimSpace(email))
-	return strings.HasSuffix(e, "@privaterelay.appleid.com")
+	at := strings.LastIndexByte(e, '@')
+	if at < 0 {
+		return false
+	}
+	domain := strings.TrimRight(e[at+1:], ".")
+	return domain == "privaterelay.appleid.com" || strings.HasSuffix(domain, ".privaterelay.appleid.com")
 }
 
 func isVerifiedLinkProvider(provider string) bool {
@@ -47,6 +56,29 @@ func isVerifiedLinkProvider(provider string) bool {
 	default:
 		return false
 	}
+}
+
+func consumeAppleTokenHashTx(ctx context.Context, tx *immediateTx, tokenHash []byte, expiresAt, now time.Time) error {
+	if len(tokenHash) == 0 {
+		return errors.New("apple token hash required")
+	}
+	exp := expiresAt.UTC().Truncate(time.Second)
+	cur := now.UTC().Truncate(time.Second)
+	if exp.IsZero() || !exp.After(cur) {
+		return errors.New("apple token expiry must be in the future")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM apple_auth_nonces WHERE expires_at <= ?`, encodeTime(cur)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO apple_auth_nonces(token_hash, expires_at) VALUES(?, ?)`,
+		tokenHash, encodeTime(exp)); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
+			return storage.ErrAppleTokenReused
+		}
+		return err
+	}
+	return nil
 }
 
 // ResolveOrCreateVerifiedAccount atomically looks up (provider, provider_user_id),
@@ -69,23 +101,30 @@ func (s *Store) ResolveOrCreateVerifiedAccount(ctx context.Context, req Verified
 	return res, nil
 }
 
-// ResolveVerifiedAccountAndMintKey performs ResolveOrCreateVerifiedAccount and
-// inserts the freshly generated API key in the same BEGIN IMMEDIATE transaction.
+// ResolveVerifiedAccountAndMintKey optionally consumes an Apple token hash,
+// resolves/links/creates the verified account, and inserts the freshly
+// generated API key in the same BEGIN IMMEDIATE transaction.
 func (s *Store) ResolveVerifiedAccountAndMintKey(ctx context.Context, req VerifiedAccountRequest, key storage.APIKey) (VerifiedAccountResult, error) {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return VerifiedAccountResult{}, err
 	}
 	defer tx.Rollback()
+	now := req.Now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	req.Now = now
+	if len(req.TokenHash) > 0 {
+		if err := consumeAppleTokenHashTx(ctx, tx, req.TokenHash, req.TokenExpiresAt, now); err != nil {
+			return VerifiedAccountResult{}, err
+		}
+	}
 	res, err := s.resolveOrCreateVerifiedAccountTx(ctx, tx, req)
 	if err != nil {
 		return VerifiedAccountResult{}, err
 	}
 	key.AccountID = res.Account.AccountID
-	now := req.Now.UTC()
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	if err := insertVerifiedAuthAPIKeyTx(ctx, tx, key, now); err != nil {
 		return VerifiedAccountResult{}, err
 	}
@@ -151,74 +190,83 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 	}
 
 	// 2. Symmetric verified-email link across ('google', 'apple', 'email').
+	// Scan ALL matching accounts in those three providers (including accounts
+	// that already hold req.Provider) so a suspended/blocked account can never
+	// be bypassed by signing in with another identity sharing the same email.
 	if req.LinkByEmail && email != "" && !emailPrivate {
 		canonical := storage.CanonicalEmail(email)
-		matched := map[string]storage.Account{}
-		for _, domain := range storage.DomainsForCanonicalEmail(canonical) {
-			domain = strings.ToLower(strings.TrimSpace(domain))
-			if domain == "" || strings.ContainsAny(domain, "%_\\") {
-				continue
-			}
-			rows, err := tx.QueryContext(ctx, `
-				SELECT a.account_id, a.status, a.quota_class, a.concurrency_class, a.privacy_required, a.created_at, i.email
-				FROM account_identities i
-				JOIN accounts a ON a.account_id = i.account_id
-				WHERE i.provider IN ('google', 'apple', 'email')
-				  AND i.provider <> ?
-				  AND i.email <> ''
-				  AND lower(i.email) LIKE ?
-				  AND NOT EXISTS (
-				      SELECT 1 FROM account_identities j
-				      WHERE j.account_id = a.account_id AND j.provider = ?
-				  )`, req.Provider, "%@"+domain, req.Provider)
-			if err != nil {
-				return VerifiedAccountResult{}, err
-			}
-			for rows.Next() {
-				var acct storage.Account
-				var rowEmail, rowCreated string
-				var rowPrivacy int
-				if err := rows.Scan(&acct.AccountID, &acct.Status, &acct.QuotaClass, &acct.ConcurrencyClass, &rowPrivacy, &rowCreated, &rowEmail); err != nil {
+		if canonical != "" && !strings.HasPrefix(canonical, "@") {
+			matched := map[string]storage.Account{}
+			hasSameProvider := map[string]bool{}
+			for _, domain := range storage.DomainsForCanonicalEmail(canonical) {
+				domain = strings.ToLower(strings.TrimSpace(domain))
+				if domain == "" || strings.ContainsAny(domain, "%_\\") {
+					continue
+				}
+				rows, err := tx.QueryContext(ctx, `
+					SELECT a.account_id, a.status, a.quota_class, a.concurrency_class, a.privacy_required, a.created_at, i.provider, i.email
+					FROM account_identities i
+					JOIN accounts a ON a.account_id = i.account_id
+					WHERE i.provider IN ('google', 'apple', 'email')
+					  AND i.email <> ''
+					  AND lower(i.email) LIKE ?`, "%@"+domain)
+				if err != nil {
+					return VerifiedAccountResult{}, err
+				}
+				for rows.Next() {
+					var acct storage.Account
+					var rowProvider, rowEmail, rowCreated string
+					var rowPrivacy int
+					if err := rows.Scan(&acct.AccountID, &acct.Status, &acct.QuotaClass, &acct.ConcurrencyClass, &rowPrivacy, &rowCreated, &rowProvider, &rowEmail); err != nil {
+						rows.Close()
+						return VerifiedAccountResult{}, err
+					}
+					if isApplePrivateRelayEmail(rowEmail) {
+						continue
+					}
+					if storage.CanonicalEmail(rowEmail) != canonical {
+						continue
+					}
+					acct.PrivacyRequired = rowPrivacy == 1
+					acct.CreatedAt = decodeTime(rowCreated)
+					matched[acct.AccountID] = acct
+					if rowProvider == req.Provider {
+						hasSameProvider[acct.AccountID] = true
+					}
+				}
+				if err := rows.Err(); err != nil {
 					rows.Close()
 					return VerifiedAccountResult{}, err
 				}
-				if isApplePrivateRelayEmail(rowEmail) {
-					continue
-				}
-				if storage.CanonicalEmail(rowEmail) != canonical {
-					continue
-				}
-				acct.PrivacyRequired = rowPrivacy == 1
-				acct.CreatedAt = decodeTime(rowCreated)
-				matched[acct.AccountID] = acct
-			}
-			if err := rows.Err(); err != nil {
 				rows.Close()
-				return VerifiedAccountResult{}, err
 			}
-			rows.Close()
-		}
-		// Refuse ban evasion: if any matching account is inactive/blocked, fail closed.
-		for _, acct := range matched {
-			if acct.Status != "active" {
-				return VerifiedAccountResult{}, storage.ErrAccountInactive
-			}
-		}
-		if len(matched) > 1 {
-			return VerifiedAccountResult{}, storage.ErrAccountLinkAmbiguous
-		}
-		if len(matched) == 1 {
-			var target storage.Account
+			// Refuse ban evasion: if any matching account is inactive/blocked, fail closed.
 			for _, acct := range matched {
-				target = acct
+				if acct.Status != "active" {
+					return VerifiedAccountResult{}, storage.ErrAccountInactive
+				}
 			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
-				VALUES(?, ?, ?, ?, ?)`,
-				target.AccountID, req.Provider, req.ProviderUserID, email, encodeTime(now)); err != nil {
-				return VerifiedAccountResult{}, err
+			// Only link cross-provider: never attach a second distinct sub of
+			// the same provider onto an existing active account.
+			var candidates []storage.Account
+			for id, acct := range matched {
+				if !hasSameProvider[id] {
+					candidates = append(candidates, acct)
+				}
 			}
-			return VerifiedAccountResult{Account: target, LinkedExisting: true}, nil
+			if len(candidates) > 1 {
+				return VerifiedAccountResult{}, storage.ErrAccountLinkAmbiguous
+			}
+			if len(candidates) == 1 {
+				target := candidates[0]
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
+					VALUES(?, ?, ?, ?, ?)`,
+					target.AccountID, req.Provider, req.ProviderUserID, email, encodeTime(now)); err != nil {
+					return VerifiedAccountResult{}, err
+				}
+				return VerifiedAccountResult{Account: target, LinkedExisting: true}, nil
+			}
 		}
 	}
 
@@ -268,8 +316,9 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 	return VerifiedAccountResult{Account: acct, IsNewAccount: true}, nil
 }
 
-// StoreEmailAuthCode checks start rate limits, consumes any previous live OTP
-// challenges for the same canonical email, and stores the new code atomically.
+// StoreEmailAuthCode prunes expired codes, checks start rate limits, and
+// inserts the new OTP challenge atomically without invalidating the user's
+// previous live code (ConsumePriorEmailAuthCodes runs after delivery succeeds).
 func (s *Store) StoreEmailAuthCode(ctx context.Context, code storage.EmailAuthCode, windowStart time.Time, caps []storage.IssuanceCap) error {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
@@ -280,17 +329,13 @@ func (s *Store) StoreEmailAuthCode(ctx context.Context, code storage.EmailAuthCo
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM email_auth_codes WHERE expires_at <= ?`, encodeTime(now)); err != nil {
+		return err
+	}
 	if len(caps) > 0 {
 		if err := s.checkIssuanceCapsTx(ctx, tx, encodeTime(windowStart.UTC()), caps); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE email_auth_codes
-		SET consumed_at = ?
-		WHERE canonical_email = ? AND consumed_at = ''`,
-		encodeTime(now), code.CanonicalEmail); err != nil {
-		return err
 	}
 	maxAttempts := code.MaxAttempts
 	if maxAttempts <= 0 {
@@ -310,13 +355,58 @@ func (s *Store) StoreEmailAuthCode(ctx context.Context, code storage.EmailAuthCo
 	return tx.Commit()
 }
 
+// ConsumePriorEmailAuthCodes invalidates older unconsumed codes for canonicalEmail
+// once the replacement email has been delivered successfully.
+func (s *Store) ConsumePriorEmailAuthCodes(ctx context.Context, canonicalEmail, keepCodeID string, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE email_auth_codes
+		SET consumed_at = ?
+		WHERE canonical_email = ? AND code_id <> ? AND consumed_at = ''`,
+		encodeTime(now.UTC()), canonicalEmail, keepCodeID)
+	return err
+}
+
+// DiscardEmailAuthCode removes an undelivered OTP challenge after a send failure.
+func (s *Store) DiscardEmailAuthCode(ctx context.Context, codeID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM email_auth_codes WHERE code_id = ? AND consumed_at = ''`, codeID)
+	return err
+}
+
+// PruneExpiredEmailAuthCodes deletes expired email OTP rows.
+func (s *Store) PruneExpiredEmailAuthCodes(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM email_auth_codes WHERE expires_at <= ?`, encodeTime(now.UTC()))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// PruneExpiredAppleAuthNonces deletes expired Apple token replay rows.
+func (s *Store) PruneExpiredAppleAuthNonces(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM apple_auth_nonces WHERE expires_at <= ?`, encodeTime(now.UTC().Truncate(time.Second)))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // EmailOTPVerifyRequest holds parameters for atomic OTP verification,
 // verified-email account resolution/linking, and API key minting.
+// Callers must reserve email_otp_verify_ip rate limits separately before
+// invoking this method so invalid/expired/locked probes still consume caps.
 type EmailOTPVerifyRequest struct {
 	CodeID         string
 	CanonicalEmail string
 	CodeHash       []byte
-	VerifyCaps     []storage.IssuanceCap
 	AccountReq     VerifiedAccountRequest
 	APIKey         storage.APIKey
 }
@@ -333,14 +423,6 @@ func (s *Store) VerifyAndConsumeEmailAuthCode(ctx context.Context, req EmailOTPV
 	now := req.AccountReq.Now.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
-	}
-	if len(req.VerifyCaps) > 0 {
-		if err := s.checkIssuanceCapsTx(ctx, tx, encodeTime(now.Add(-time.Hour)), req.VerifyCaps); err != nil {
-			return VerifiedAccountResult{}, err
-		}
-		if err := insertIssuanceCapsTx(ctx, tx, req.VerifyCaps, now); err != nil {
-			return VerifiedAccountResult{}, err
-		}
 	}
 	var storedEmail, storedCanonical, expiresAt, consumedAt string
 	var storedHash []byte
@@ -407,26 +489,15 @@ func (s *Store) VerifyAndConsumeEmailAuthCode(ctx context.Context, req EmailOTPV
 	return res, nil
 }
 
-// ConsumeAppleTokenHash records sha256(identity_token) until token expiry so a
+// ConsumeAppleTokenHash records sha256(header.payload) until token expiry so a
 // captured Apple identity token cannot be replayed against /v1/auth/apple/exchange.
 func (s *Store) ConsumeAppleTokenHash(ctx context.Context, tokenHash []byte, expiresAt, now time.Time) error {
-	if len(tokenHash) == 0 {
-		return errors.New("apple token hash required")
-	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM apple_auth_nonces WHERE expires_at <= ?`, encodeTime(now.UTC())); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO apple_auth_nonces(token_hash, expires_at) VALUES(?, ?)`,
-		tokenHash, encodeTime(expiresAt.UTC())); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "primary key") {
-			return storage.ErrAppleTokenReused
-		}
+	if err := consumeAppleTokenHashTx(ctx, tx, tokenHash, expiresAt, now); err != nil {
 		return err
 	}
 	return tx.Commit()

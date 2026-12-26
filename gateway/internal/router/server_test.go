@@ -7953,6 +7953,7 @@ var gatewayEmittedErrorCodes = []string{
 	"missing_bearer_token", "n_must_be_1", "no_provider_available",
 	"nonce_unavailable", "not_found", "oauth_action_unknown",
 	"oauth_callback_not_allowed", "oauth_exchange_failed", "oauth_return_to_not_allowed",
+	"oauth_pkce_required", "oauth_pkce_invalid",
 	"oauth_scope_forbidden", "oauth_state_invalid", "oauth_state_rate_limited",
 	"oauth_state_store_failed", "provider_disconnected", "provider_timeout",
 	"public_api_paused", "query_timeout", "quota_exhausted",

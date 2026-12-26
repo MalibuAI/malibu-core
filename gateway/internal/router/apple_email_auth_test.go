@@ -3,6 +3,8 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -252,8 +254,8 @@ func TestGoogleOAuthLinksToExistingEmailAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Google sign-in with dotted Gmail + action=mint links to the same account!
-	ggState, ggCookie := startGoogleOAuthWithQuery(t, h, "&action=mint")
+	// Google sign-in with dotted Gmail (even without action=mint!) links and mints a key.
+	ggState, ggCookie := startGoogleOAuthWithQuery(t, h, "")
 	ggReq := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=ok&state="+url.QueryEscape(ggState), nil)
 	ggReq.AddCookie(ggCookie)
 	ggResp := httptest.NewRecorder()
@@ -264,6 +266,105 @@ func TestGoogleOAuthLinksToExistingEmailAccount(t *testing.T) {
 	ggAcct, err := store.LookupAccountByIdentity(context.Background(), "google", "gg-new")
 	if err != nil || ggAcct.AccountID != emailAcct.AccountID {
 		t.Fatalf("expected google to link to emailAcct=%s, got %+v err=%v", emailAcct.AccountID, ggAcct, err)
+	}
+}
+
+func TestEmailAuthVerifyCapCountsFailedProbesAndRejectsPrivateRelay(t *testing.T) {
+	mailer := &captureEmailSender{}
+	h, _, _, _ := newTestHarnessConfig(t,
+		fakeOAuth{},
+		enableAppleAndEmailTestAuth,
+		WithEmailAuthSender(mailer),
+	)
+
+	// Private relay rejected on email/start.
+	relayRec := postJSON(h, "/v1/auth/email/start", map[string]any{"email": "hidden@sub.privaterelay.appleid.com"})
+	if relayRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for private relay email, got %d %s", relayRec.Code, relayRec.Body.String())
+	}
+
+	// Repeated unknown challenge probes hit 429 email_auth_rate_limited.
+	hitLimit := false
+	for i := 0; i < emailOTPVerifyPerIPPerHr+2; i++ {
+		rec := postJSON(h, "/v1/auth/email/verify", map[string]any{
+			"challenge_id": "eotp_missing",
+			"email":        "probe@example.com",
+			"code":         "123456",
+		})
+		if rec.Code == http.StatusTooManyRequests {
+			assertErrorCode(t, rec.Body.String(), "email_auth_rate_limited")
+			hitLimit = true
+			break
+		}
+	}
+	if !hitLimit {
+		t.Fatal("expected email_otp_verify_ip cap to fire on repeated invalid probes")
+	}
+}
+
+func TestCustomSchemeOAuthRequiresAndEnforcesPKCE(t *testing.T) {
+	ggID := auth.OAuthIdentity{ProviderUserID: "gg-pkce", Email: "pkce@gmail.com", Scopes: []string{"openid", "email"}}
+	h, _, _, _ := newTestHarnessConfig(t,
+		fakeOAuth{},
+		enableAppleAndEmailTestAuth,
+		WithGoogleOAuthProvider(fakeOAuth{identity: ggID}),
+	)
+
+	// Custom scheme without code_challenge is rejected.
+	noPKCE := httptest.NewRecorder()
+	h.ServeHTTP(noPKCE, httptest.NewRequest(http.MethodGet, "/auth/google/start?return_to="+url.QueryEscape("malibu-signin://auth/callback"), nil))
+	if noPKCE.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 oauth_pkce_required, got %d %s", noPKCE.Code, noPKCE.Body.String())
+	}
+	assertErrorCode(t, noPKCE.Body.String(), "oauth_pkce_required")
+
+	// Start with valid S256 PKCE.
+	verifier := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	startURL := "/auth/google/start?return_to=" + url.QueryEscape("malibu-signin://auth/callback") +
+		"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, startURL, nil))
+	if startRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 start with PKCE, got %d %s", startRec.Code, startRec.Body.String())
+	}
+	loc, _ := url.Parse(startRec.Header().Get("Location"))
+	var cookie *http.Cookie
+	for _, c := range startRec.Result().Cookies() {
+		if c.Name == "mp_google_oauth_session" {
+			cookie = c
+		}
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=ok&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+	cbReq.AddCookie(cookie)
+	cbResp := httptest.NewRecorder()
+	h.ServeHTTP(cbResp, cbReq)
+	if cbResp.Code != http.StatusFound {
+		t.Fatalf("expected 302 callback, got %d %s", cbResp.Code, cbResp.Body.String())
+	}
+	retLoc, _ := url.Parse(cbResp.Header().Get("Location"))
+	handoff := retLoc.Query().Get("handoff")
+	if retLoc.Scheme != "malibu-signin" || handoff == "" || retLoc.Fragment != "" {
+		t.Fatalf("unexpected custom-scheme redirect: %s", cbResp.Header().Get("Location"))
+	}
+
+	// Wrong verifier fails 400 invalid_handoff and does NOT consume the handoff.
+	badEx := postJSON(h, "/auth/handoff/exchange", map[string]any{
+		"handoff":       handoff,
+		"code_verifier": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+	})
+	if badEx.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on bad verifier, got %d %s", badEx.Code, badEx.Body.String())
+	}
+
+	// Correct verifier succeeds 200 and returns the minted key.
+	goodEx := postJSON(h, "/auth/handoff/exchange", map[string]any{
+		"handoff":       handoff,
+		"code_verifier": verifier,
+	})
+	if goodEx.Code != http.StatusOK || !strings.Contains(goodEx.Body.String(), `"mp_`) {
+		t.Fatalf("expected 200 with mp_ key, got %d %s", goodEx.Code, goodEx.Body.String())
 	}
 }
 

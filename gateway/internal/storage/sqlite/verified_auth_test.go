@@ -126,4 +126,19 @@ func TestEmailAuthCodeAttemptsAndAppleNonceReplay(t *testing.T) {
 	if err := store.ConsumeAppleTokenHash(ctx, th[:], now.Add(time.Hour), now); !errors.Is(err, storage.ErrAppleTokenReused) {
 		t.Fatalf("expected ErrAppleTokenReused, got %v", err)
 	}
+
+	// Blocked account cannot be bypassed by a second sub of the same provider sharing canonical email.
+	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_banned", Status: "blocked", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_banned", Provider: "google", ProviderUserID: "g-banned-1", Email: "banned.user@gmail.com", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
+		Provider: "google", ProviderUserID: "g-banned-2", Email: "banneduser@gmail.com",
+		LinkByEmail: true, AccountID: "acct_evasion", SignupEventID: "se_evasion", ClientIP: "1.2.3.4",
+		WindowStart: now.Add(-24 * time.Hour), Now: now,
+	}); !errors.Is(err, storage.ErrAccountInactive) {
+		t.Fatalf("expected ErrAccountInactive on banned email evasion, got %v", err)
+	}
 }

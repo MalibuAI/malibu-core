@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"strings"
@@ -33,13 +34,15 @@ const (
 )
 
 // AppleIdentity is the verified subset of claims extracted from an Apple Sign-In
-// RS256 identity token.
+// RS256 identity token. TokenHash is the SHA-256 of the canonical signed payload
+// (header.payload) so non-canonical signature encodings cannot bypass replay checks.
 type AppleIdentity struct {
 	Sub            string
 	Email          string
 	EmailVerified  bool
 	IsPrivateEmail bool
 	ExpiresAt      time.Time
+	TokenHash      []byte
 }
 
 // AppleTokenVerifier validates an Apple Sign-In identity token bound to the
@@ -49,15 +52,17 @@ type AppleTokenVerifier interface {
 }
 
 // AppleVerifier verifies Apple RS256 identity tokens against Apple's JWKS with
-// in-memory caching and a single cooldown-gated refresh on unknown kid.
+// non-blocking cache reads and a single cooldown-gated background refresh on
+// unknown kid or cache expiration.
 type AppleVerifier struct {
 	cfg    config.AppleAuthConfig
 	client *http.Client
 
-	mu            sync.Mutex
+	mu            sync.RWMutex
 	keys          map[string]*rsa.PublicKey
 	fetchedAt     time.Time
 	lastRefreshAt time.Time
+	refreshMu     sync.Mutex
 }
 
 // NewAppleVerifier constructs an AppleVerifier for cfg.
@@ -95,17 +100,48 @@ func validAppleNonce(raw string) bool {
 	return true
 }
 
-// Verify checks header, signature, issuer, audience, timestamps, subject, and
-// SHA-256(rawNonce) binding for an Apple identity token.
+func isBase64URLSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// IsApplePrivateRelayAddress reports whether email belongs to Apple's
+// Hide My Email relay domain or any subdomain (ignoring trailing dots/case).
+func IsApplePrivateRelayAddress(email string) bool {
+	e := strings.ToLower(strings.TrimSpace(email))
+	at := strings.LastIndexByte(e, '@')
+	if at < 0 {
+		return false
+	}
+	domain := strings.TrimRight(e[at+1:], ".")
+	return domain == "privaterelay.appleid.com" || strings.HasSuffix(domain, ".privaterelay.appleid.com")
+}
+
+// Verify checks strict JWT encoding, header, RS256 signature, issuer, audience,
+// timestamps, subject, and SHA-256(rawNonce) binding for an Apple identity token.
 func (v *AppleVerifier) Verify(ctx context.Context, identityToken, rawNonce string, now time.Time) (AppleIdentity, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
 	if !validAppleNonce(rawNonce) {
 		return AppleIdentity{}, errors.New("apple nonce invalid")
 	}
 	parts := strings.Split(identityToken, ".")
-	if len(parts) != 3 {
+	if len(parts) != 3 || !isBase64URLSegment(parts[0]) || !isBase64URLSegment(parts[1]) || !isBase64URLSegment(parts[2]) {
 		return AppleIdentity{}, errors.New("apple token malformed")
 	}
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	headerBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return AppleIdentity{}, errors.New("apple token header invalid")
 	}
@@ -119,23 +155,24 @@ func (v *AppleVerifier) Verify(ctx context.Context, identityToken, rawNonce stri
 	if header.Alg != "RS256" || strings.TrimSpace(header.Kid) == "" {
 		return AppleIdentity{}, errors.New("apple token alg or kid unsupported")
 	}
-	pub, err := v.keyForKID(ctx, header.Kid, now)
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || base64.RawURLEncoding.EncodeToString(sig) != parts[2] {
+		return AppleIdentity{}, errors.New("apple token signature invalid")
+	}
+	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	if err != nil {
+		return AppleIdentity{}, errors.New("apple token payload invalid")
+	}
+	pub, err := v.keyForKID(header.Kid, now)
 	if err != nil {
 		return AppleIdentity{}, err
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return AppleIdentity{}, errors.New("apple token signature invalid")
-	}
-	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	signedInput := []byte(parts[0] + "." + parts[1])
+	digest := sha256.Sum256(signedInput)
 	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig); err != nil {
 		return AppleIdentity{}, errors.New("apple token signature mismatch")
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return AppleIdentity{}, errors.New("apple token payload invalid")
-	}
 	var claims struct {
 		Iss            string          `json:"iss"`
 		Aud            string          `json:"aud"`
@@ -163,9 +200,6 @@ func (v *AppleVerifier) Verify(ctx context.Context, identityToken, rawNonce stri
 	if !audOK {
 		return AppleIdentity{}, errors.New("apple token audience mismatch")
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	expTime := time.Unix(claims.Exp, 0).UTC()
 	iatTime := time.Unix(claims.Iat, 0).UTC()
 	if !expTime.After(now) {
@@ -186,17 +220,20 @@ func (v *AppleVerifier) Verify(ctx context.Context, identityToken, rawNonce stri
 	}
 	email := strings.TrimSpace(claims.Email)
 	emailVerified := parseAppleBool(claims.EmailVerified)
-	isPrivate := parseAppleBool(claims.IsPrivateEmail) || strings.HasSuffix(strings.ToLower(email), "@privaterelay.appleid.com")
+	isPrivate := parseAppleBool(claims.IsPrivateEmail) || IsApplePrivateRelayAddress(email)
 	if !emailVerified || !DeliverableEmail(email) {
 		email = ""
 		emailVerified = false
 	}
+	hashCopy := make([]byte, len(digest))
+	copy(hashCopy, digest[:])
 	return AppleIdentity{
 		Sub:            sub,
 		Email:          email,
 		EmailVerified:  emailVerified,
 		IsPrivateEmail: isPrivate,
 		ExpiresAt:      expTime,
+		TokenHash:      hashCopy,
 	}, nil
 }
 
@@ -205,46 +242,75 @@ func parseAppleBool(raw json.RawMessage) bool {
 	return strings.EqualFold(s, "true")
 }
 
-func (v *AppleVerifier) keyForKID(ctx context.Context, kid string, now time.Time) (*rsa.PublicKey, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if pub, ok := v.keys[kid]; ok && now.Sub(v.fetchedAt) < appleJWKSCacheTTL {
+func (v *AppleVerifier) keyForKID(kid string, now time.Time) (*rsa.PublicKey, error) {
+	v.mu.RLock()
+	pub, ok := v.keys[kid]
+	fresh := !v.fetchedAt.IsZero() && now.Sub(v.fetchedAt) < appleJWKSCacheTTL
+	v.mu.RUnlock()
+	if ok && fresh {
 		return pub, nil
 	}
-	if !v.lastRefreshAt.IsZero() && now.Sub(v.lastRefreshAt) < appleRefreshCooldown {
-		if pub, ok := v.keys[kid]; ok {
+
+	// Serialize outbound JWKS refreshes without holding v.mu so cache hits
+	// never block behind network latency, and use a bounded background context
+	// so one client disconnect cannot cancel a shared refresh.
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	v.mu.RLock()
+	pub, ok = v.keys[kid]
+	fresh = !v.fetchedAt.IsZero() && now.Sub(v.fetchedAt) < appleJWKSCacheTTL
+	coolingDown := !v.lastRefreshAt.IsZero() && now.Sub(v.lastRefreshAt) < appleRefreshCooldown
+	v.mu.RUnlock()
+	if ok && fresh {
+		return pub, nil
+	}
+	if coolingDown {
+		if ok {
 			return pub, nil
 		}
 		return nil, errors.New("apple jwks unknown kid")
 	}
-	if err := v.refreshJWKSLocked(ctx, now); err != nil {
-		if pub, ok := v.keys[kid]; ok {
+
+	fetchCtx, cancel := context.WithTimeout(context.Background(), appleJWKSTimeout)
+	defer cancel()
+	parsed, err := v.fetchJWKS(fetchCtx)
+
+	v.mu.Lock()
+	v.lastRefreshAt = now
+	if err == nil {
+		v.keys = parsed
+		v.fetchedAt = now
+	}
+	pub, ok = v.keys[kid]
+	v.mu.Unlock()
+
+	if err != nil {
+		if ok {
 			return pub, nil
 		}
 		return nil, err
 	}
-	pub, ok := v.keys[kid]
 	if !ok {
 		return nil, errors.New("apple jwks unknown kid")
 	}
 	return pub, nil
 }
 
-func (v *AppleVerifier) refreshJWKSLocked(ctx context.Context, now time.Time) error {
-	v.lastRefreshAt = now
+func (v *AppleVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.cfg.JWKSURL, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := v.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		return fmt.Errorf("apple jwks status %d", resp.StatusCode)
+		return nil, fmt.Errorf("apple jwks status %d", resp.StatusCode)
 	}
 	var jwks struct {
 		Keys []struct {
@@ -255,32 +321,34 @@ func (v *AppleVerifier) refreshJWKSLocked(ctx context.Context, now time.Time) er
 		} `json:"keys"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, appleJWKSBodyLimit)).Decode(&jwks); err != nil {
-		return err
+		return nil, err
 	}
 	parsed := make(map[string]*rsa.PublicKey, len(jwks.Keys))
 	for _, k := range jwks.Keys {
 		if k.Kty != "RSA" || strings.TrimSpace(k.Kid) == "" {
 			continue
 		}
-		nb, err := base64.RawURLEncoding.DecodeString(k.N)
+		nb, err := base64.RawURLEncoding.Strict().DecodeString(k.N)
 		if err != nil || len(nb) == 0 {
 			continue
 		}
-		eb, err := base64.RawURLEncoding.DecodeString(k.E)
+		eb, err := base64.RawURLEncoding.Strict().DecodeString(k.E)
 		if err != nil || len(eb) == 0 {
 			continue
 		}
 		n := new(big.Int).SetBytes(nb)
-		e := int(new(big.Int).SetBytes(eb).Int64())
-		if n.BitLen() < appleMinRSABits || e < 3 || e%2 == 0 {
+		eBig := new(big.Int).SetBytes(eb)
+		if !eBig.IsInt64() {
 			continue
 		}
-		parsed[k.Kid] = &rsa.PublicKey{N: n, E: e}
+		e64 := eBig.Int64()
+		if n.BitLen() < appleMinRSABits || e64 < 3 || e64 > math.MaxInt32 || e64%2 == 0 {
+			continue
+		}
+		parsed[k.Kid] = &rsa.PublicKey{N: n, E: int(e64)}
 	}
 	if len(parsed) == 0 {
-		return errors.New("apple jwks contained no valid rsa keys")
+		return nil, errors.New("apple jwks contained no valid rsa keys")
 	}
-	v.keys = parsed
-	v.fetchedAt = now
-	return nil
+	return parsed, nil
 }

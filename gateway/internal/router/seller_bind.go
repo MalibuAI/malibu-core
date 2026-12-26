@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -56,7 +57,12 @@ func (s *Server) optionalSellerBindFragment(r *http.Request, returnTo, accountID
 	if s.sellerMarket.Load() == nil || s.sellerMarketplacePaused() {
 		return nil
 	}
-	if target, _, err := returnTarget(returnTo); err != nil || target.Fragment != "" || target.RawFragment != "" {
+	target, _, err := returnTarget(returnTo)
+	if err != nil || target.Fragment != "" || target.RawFragment != "" {
+		return nil
+	}
+	if scheme := strings.ToLower(target.Scheme); scheme != "http" && scheme != "https" {
+		// Never attach seller_bind tickets onto custom native app callback schemes.
 		return nil
 	}
 	// A slow or locked seller store must never hold up the sign-in.

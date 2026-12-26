@@ -189,6 +189,7 @@ const (
 	SignupSurfaceEmailOTPStartIP     = "email_otp_start_ip"
 	SignupSurfaceEmailOTPStartSubnet = "email_otp_start_subnet"
 	SignupSurfaceEmailOTPStartEmail  = "email_otp_start_email"
+	SignupSurfaceEmailOTPStartGlobal = "email_otp_start_global"
 	SignupSurfaceEmailOTPVerifyIP    = "email_otp_verify_ip"
 	SignupSurfaceAppleExchangeIP     = "apple_exchange_ip"
 

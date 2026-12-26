@@ -2092,11 +2092,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			if hold.Offline {
 				eligibleUSDC = 0
 			}
-			// Never pay affiliate commission on top of seller-served payouts so total
-			// treasury outflow stays bounded below 100% of collected USDC. Legacy flat
-			// wholesale rates still skip affiliate commission; pure member-tier
-			// percentage discounts remain eligible with a post-discount margin cap.
-			if eligibleUSDC > 0 && supplierOfferID == "" && (!hold.WholesaleApplied || hold.MemberDiscountBps > 0) {
+			// Never pay affiliate commission on offline holds or on top of seller-served
+			// payouts so total treasury outflow stays bounded below 100% of collected
+			// USDC. Legacy flat wholesale rates still skip affiliate commission; pure
+			// member-tier percentage discounts remain eligible with a post-discount margin cap.
+			if eligibleUSDC > 0 && !hold.Offline && supplierOfferID == "" && (!hold.WholesaleApplied || hold.MemberDiscountBps > 0) {
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
 				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, grossCredits, 0, hold.MemberDiscountBps, in.Now); err != nil {
 					return err

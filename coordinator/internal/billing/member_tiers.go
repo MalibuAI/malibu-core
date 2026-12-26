@@ -383,6 +383,12 @@ func applyMemberPricing(base RateCardEntry, multiplierPPM int64, mp memberPricin
 	if !applied || prompt <= 0 || completion <= 0 {
 		return base, multiplierPPM, false, 0
 	}
+	// Margin config is defined at list price (global_multiplier_ppm = 1_000_000).
+	// When a below-list multiplier stacks with a member discount, fail closed so
+	// affiliate accrual cannot overestimate post-discount margin.
+	if multiplierPPM < globalMultiplierDenom {
+		memberDiscountOnlyBps = 0
+	}
 	out := RateCardEntry{PromptCreditsPerMtok: prompt, CompletionCreditsPerMtok: completion}
 	// Preserve an explicit zero cache-hit rate: EffectivePromptCacheHitCreditsPerMtok
 	// already expands unset cache-hit rates to PromptCreditsPerMtok above, whereas

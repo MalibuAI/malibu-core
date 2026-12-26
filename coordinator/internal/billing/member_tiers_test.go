@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
 	"math/rand"
 	"strings"
@@ -1959,7 +1960,7 @@ func TestMemberTiersAffiliateLowMarginAndLegacyOverlap(t *testing.T) {
 		}
 		for _, badBps := range []int64{-1, -500, 10_000, 15_000} {
 			if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-				return store.accrueAffiliateCommissionEligibleTx(ctx, conn, "acct_oob", "routed", "routed:oob:"+strings.Repeat("x", int(max(badBps%5+1, 1)))+time.Duration(badBps).String(), model, model, 10_000_000, 10_000_000, 0, badBps, now)
+				return store.accrueAffiliateCommissionEligibleTx(ctx, conn, "acct_oob", "routed", fmt.Sprintf("routed:oob:%d", badBps), model, model, 10_000_000, 10_000_000, 0, badBps, now)
 			}); err != nil {
 				t.Fatalf("accrue(badBps=%d): %v", badBps, err)
 			}
@@ -2118,6 +2119,111 @@ func TestMemberTiersAffiliateLowMarginAndLegacyOverlap(t *testing.T) {
 		}
 		if gotNetMargin != wantNetMargin || gotComm != wantComm {
 			t.Fatalf("ledger net_margin=%d comm=%d, want %d/%d", gotNetMargin, gotComm, wantNetMargin, wantComm)
+		}
+	})
+
+	// 5. Below-1.0 global multiplier fails closed: MemberDiscountBps=0 and 0 affiliate commission.
+	t.Run("below_unit_multiplier_skips_member_affiliate", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		store.SetMemberTiersConfig(memberTestConfig())
+		cfg := store.AffiliateConfig()
+		cfg.Enabled = true
+		cfg.DefaultRoutedMarginBps = 2000
+		cfg.FirstDepositBonusBps = 0
+		store.SetAffiliateConfig(cfg)
+
+		dash, err := store.GetAffiliateDashboard(ctx, "acct_ref", 101, 20, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.AttributeReferral(ctx, "acct_sale", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil {
+			t.Fatal(err)
+		}
+		seedAdditionalPrepaidDeposit(t, store, "acct_sale", "nonce_sale", 49_000_000, now) // pro = 1000 bps
+
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct_sale", RequestID: "req_sale_1", Model: model, NormalizedModel: model,
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
+			PromptRatePerMtok: 2_000_000, CompletionRateMtok: 2_000_000,
+			GlobalMultiplierPPM: 500_000, Now: now.Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hold.WholesaleApplied || hold.MemberDiscountBps != 0 {
+			t.Fatalf("expected wholesale=true member_discount_bps=0 for below-1.0 multiplier, got %+v", hold)
+		}
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hold.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+			SettleReason: "completed", Now: now.Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var cnt int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_sale'`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected 0 commissions for below-1.0 multiplier, got %d", cnt)
+		}
+	})
+
+	// 6. Offline late-admitted member-tier hold persists member_discount_bps and accrues 0 commission.
+	t.Run("offline_late_admit_skips_affiliate", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		store.SetMemberTiersConfig(memberTestConfig())
+		cfg := store.AffiliateConfig()
+		cfg.Enabled = true
+		cfg.DefaultRoutedMarginBps = 2000
+		cfg.FirstDepositBonusBps = 0
+		store.SetAffiliateConfig(cfg)
+
+		dash, err := store.GetAffiliateDashboard(ctx, "acct_ref", 101, 20, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.AttributeReferral(ctx, "acct_off", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil {
+			t.Fatal(err)
+		}
+		seedAdditionalPrepaidDeposit(t, store, "acct_off", "nonce_off", 19_000_000, now) // builder = 800 bps
+
+		hold, err := store.LateAdmitRoutedHold(ctx, RoutedLateAdmission{
+			RoutedHoldAdmission: RoutedHoldAdmission{
+				HoldID: "rh_00000000000000000000000000000001", AccountID: "acct_off", RequestID: "req_off_mem_1",
+				Model: model, NormalizedModel: model, Funding: RoutedFundingPrepaid,
+				MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
+				PromptRatePerMtok: 1_000_000, CompletionRateMtok: 1_000_000,
+				GlobalMultiplierPPM: 1_000_000, Now: now.Add(time.Minute),
+			},
+			OfflineBoundCredits: 2_000_000,
+			OfflineAdmittedAt:   now.Add(time.Minute),
+			CapCredits:          5_000_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hold.Offline || !hold.WholesaleApplied || hold.MemberDiscountBps != 800 {
+			t.Fatalf("unexpected offline member hold: %+v", hold)
+		}
+		var dbBps int64
+		if err := store.db.QueryRowContext(ctx, `SELECT member_discount_bps FROM routed_holds WHERE hold_id = ?`, hold.HoldID).Scan(&dbBps); err != nil {
+			t.Fatal(err)
+		}
+		if dbBps != 800 {
+			t.Fatalf("db member_discount_bps=%d, want 800", dbBps)
+		}
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hold.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+			SettleReason: "completed", Now: now.Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var cnt int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_off'`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected 0 commissions on offline member-tier hold, got %d", cnt)
 		}
 	})
 }

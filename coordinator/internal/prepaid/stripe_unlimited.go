@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"net/mail"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,76 +246,22 @@ func (s *Service) VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.Prom
 	return nil
 }
 
-// BuyerEmailHeader carries the buyer's verified sign-in email from the
-// gateway to Stripe checkout and auto-recharge handlers.
-const BuyerEmailHeader = "X-MacProvider-Buyer-Email"
+// unlimitedCustomerEmailTimeout bounds the best-effort email fill so a slow
+// Stripe cannot use up the gateway's timeout before the session exists.
+const unlimitedCustomerEmailTimeout = 3 * time.Second
 
-const (
-	buyerEmailMaxLen            = 254
-	stripeCustomerEmailTimeout  = 3 * time.Second
-	stripeCustomerEmailCooldown = 10 * time.Minute
-	stripeCustomerEmailMaxCache = 4096
-)
-
-// BuyerEmailFromHeader returns the validated single buyer email header, or "".
-func BuyerEmailFromHeader(r *http.Request) string {
-	vals := r.Header.Values(BuyerEmailHeader)
-	if len(vals) != 1 {
-		return ""
-	}
-	email := vals[0]
-	if email == "" || len(email) > buyerEmailMaxLen || email != strings.TrimSpace(email) || strings.Count(email, "@") != 1 {
-		return ""
-	}
-	for _, c := range email {
-		if c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == ',' || c == '"' {
-			return ""
-		}
-	}
-	addr, err := mail.ParseAddress(email)
-	if err != nil || addr.Address != email {
-		return ""
-	}
-	return email
-}
-
-// allowCustomerEmailFill enforces a bounded per-account cooldown for
-// best-effort Stripe email backfills on auto-recharge PATCH requests.
-func (s *Service) allowCustomerEmailFill(accountID string, now time.Time) bool {
-	s.emailFillCooldown.Lock()
-	defer s.emailFillCooldown.Unlock()
-	if s.emailFillLastByAcct == nil {
-		s.emailFillLastByAcct = map[string]time.Time{}
-	}
-	if last, ok := s.emailFillLastByAcct[accountID]; ok && now.Sub(last) < stripeCustomerEmailCooldown {
-		return false
-	}
-	if len(s.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
-		for k, v := range s.emailFillLastByAcct {
-			if now.Sub(v) >= stripeCustomerEmailCooldown {
-				delete(s.emailFillLastByAcct, k)
-			}
-		}
-		if len(s.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
-			clear(s.emailFillLastByAcct)
-		}
-	}
-	s.emailFillLastByAcct[accountID] = now
-	return true
-}
-
-// fillStripeCustomerEmail puts the buyer's email on the bound Stripe Customer
-// when it has none, so Stripe can send receipts. It runs after the bind
-// (whichever customer won a race gets it), never overwrites an email, and
-// never blocks checkout or auto-recharge: a failure is only logged.
-func (s *Service) fillStripeCustomerEmail(ctx context.Context, accountID, customerID, email string) {
+// fillUnlimitedCustomerEmail puts the buyer's email on the bound Stripe
+// Customer when it has none, so Stripe can send receipts. It runs after the
+// bind (whichever customer won a race gets it), never overwrites an email,
+// and never blocks checkout: a failure is only logged.
+func (s *Service) fillUnlimitedCustomerEmail(ctx context.Context, accountID, customerID, email string) {
 	if customerID == "" || email == "" {
 		return
 	}
-	fillCtx, cancel := context.WithTimeout(ctx, stripeCustomerEmailTimeout)
+	fillCtx, cancel := context.WithTimeout(ctx, unlimitedCustomerEmailTimeout)
 	defer cancel()
 	if err := s.stripeClient.SetCustomerEmailIfEmpty(fillCtx, customerID, email); err != nil {
-		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("stripe: could not set customer email")
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("unlimited checkout: could not set the stripe customer email")
 	}
 }
 
@@ -423,7 +368,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 		}
 		customerID = bound.StripeCustomerID
 	}
-	s.fillStripeCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
+	s.fillUnlimitedCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	expiresAtUnix := s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix()
 	if resv != nil && resv.ExpiresAtUTC != "" {
 		if exp, parseErr := time.Parse(time.RFC3339Nano, resv.ExpiresAtUTC); parseErr == nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"regexp"
 	"strings"
@@ -50,6 +51,32 @@ func validUnlimitedRedirectURL(raw string) bool {
 		return false
 	}
 	return strings.HasPrefix(u.EscapedPath(), "/") && !strings.HasPrefix(u.EscapedPath(), "//")
+}
+
+const buyerEmailMaxLen = 254
+
+// buyerEmailFromHeader returns the single, well-formed buyer email the
+// gateway sent, or "" when there is none or it is malformed. A bad value
+// never blocks checkout: the Customer is then created without an email.
+func buyerEmailFromHeader(r *http.Request) string {
+	vals := r.Header.Values(BuyerEmailHeader)
+	if len(vals) != 1 {
+		return ""
+	}
+	email := vals[0]
+	if email == "" || len(email) > buyerEmailMaxLen || email != strings.TrimSpace(email) || strings.Count(email, "@") != 1 {
+		return ""
+	}
+	for _, c := range email {
+		if c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == ',' || c == '"' {
+			return ""
+		}
+	}
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email {
+		return ""
+	}
+	return email
 }
 
 func (h *Handler) serveUnlimited(w http.ResponseWriter, r *http.Request, route string) {
@@ -285,7 +312,7 @@ func (h *Handler) handleUnlimitedCheckout(w http.ResponseWriter, r *http.Request
 		AccountID: accountID, Mode: mode, Seats: seats, Src: src, ReferralCode: ref,
 		PromoCode: promoCode, IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		SuccessURL: success, CancelURL: cancel,
-		BuyerEmail:  prepaid.BuyerEmailFromHeader(r),
+		BuyerEmail:  buyerEmailFromHeader(r),
 		Attribution: req.Attribution.toBilling(r.UserAgent(), buyerClientIPFromHeader(r)),
 	})
 	if err != nil {

@@ -42,7 +42,7 @@ func writeStripeUnavailable(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Card top-ups are unavailable; retry shortly")
 }
 
-func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig, idempotencyKey, buyerEmail string, body []byte) (int, []byte, error) {
+func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig, idempotencyKey string, body []byte) (int, []byte, error) {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
 	if base == "" || token == "" {
@@ -70,9 +70,6 @@ func (s *Server) callStripeInternal(ctx context.Context, method, route, accountI
 	}
 	if idempotencyKey != "" {
 		upReq.Header.Set("Idempotency-Key", idempotencyKey)
-	}
-	if buyerEmail != "" {
-		upReq.Header.Set(plansBuyerEmailHeader, buyerEmail)
 	}
 	if len(body) > 0 {
 		upReq.Header.Set("Content-Type", "application/json")
@@ -146,8 +143,7 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	buyerEmail := s.unlimitedBuyerEmail(r.Context(), validation.AccountID)
-	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", idemKey, buyerEmail, raw)
+	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", idemKey, raw)
 	if err != nil {
 		writeStripeUnavailable(w)
 		return
@@ -240,11 +236,7 @@ func (s *Server) handleAutoRecharge(w http.ResponseWriter, r *http.Request) {
 		writeKeyBudgetLocked(w)
 		return
 	}
-	buyerEmail := ""
-	if r.Method == http.MethodPatch {
-		buyerEmail = s.unlimitedBuyerEmail(r.Context(), validation.AccountID)
-	}
-	status, payload, err := s.callStripeInternal(r.Context(), r.Method, "auto-recharge", validation.AccountID, requestID(r), "", "", buyerEmail, raw)
+	status, payload, err := s.callStripeInternal(r.Context(), r.Method, "auto-recharge", validation.AccountID, requestID(r), "", "", raw)
 	if err != nil {
 		writeStripeUnavailable(w)
 		return
@@ -325,7 +317,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		hookCtx, cancel = context.WithTimeout(hookCtx, stripeInvoiceCreatedTimeout)
 		defer cancel()
 	}
-	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, "", "", raw)
+	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, "", raw)
 	if err != nil {
 		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 		return

@@ -203,10 +203,10 @@ type ScoringPolicy struct {
 func DefaultScoringPolicy() ScoringPolicy {
 	return ScoringPolicy{
 		Version:             DefaultPolicyVersion,
-		MinReady24h:         minReady24h,
-		MinLive7d:           minLive7d,
-		MinSettledCount:     minSettledCount,
-		MinSettleRate:       minSettleRate,
+		MinReady24h:         defaultMinReady24h,
+		MinLive7d:           defaultMinLive7d,
+		MinSettledCount:     defaultMinSettledCount,
+		MinSettleRate:       defaultMinSettleRate,
 		CongestionPenalize:  true,
 		AllowExternalSigned: true,
 	}

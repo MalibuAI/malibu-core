@@ -553,6 +553,18 @@ func (s *Service) Refresh(parent context.Context) error {
 				WashStatus:  g.WashStatus,
 				OptOut:      true,
 			})
+		case g.InternalWashFlagged:
+			// Internal Firstset/burst-wash flags always hard-exclude from routing, even if
+			// also listed by the external Sybil feed.
+			weights = append(weights, RoutingWeightEntry{
+				SS58Address: m.SS58Address,
+				PubkeyHex:   m.PubkeyHex,
+				Weight:      0.0,
+				Excluded:    true,
+				Reason:      "wash_flagged",
+				Claimed:     m.Claimed,
+				WashStatus:  g.WashStatus,
+			})
 		case g.SybilExcluded:
 			// Unauthenticated third-party Sybil feed hits exclude from leaderboard and
 			// passive points, but keep default 1.0 weight (never the 2.0 claimed boost) so

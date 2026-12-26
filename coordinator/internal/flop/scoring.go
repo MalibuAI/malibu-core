@@ -13,10 +13,10 @@ const (
 	minCapGflopsPerSec       = 25000.0
 	minStakeFLOP             = 1000.0
 	maxMinEscrowFLOP         = 25.0
-	minReady24h              = 0.20
-	minLive7d                = 0.20
-	minSettledCount          = 1
-	minSettleRate            = 0.15
+	defaultMinReady24h       = 0.20
+	defaultMinLive7d         = 0.20
+	defaultMinSettledCount   = 1
+	defaultMinSettleRate     = 0.15
 	maxForceOpenExpireRate   = 0.70
 	minCalibrationJobs       = 8
 	neutralExternalTelemetry = 0.80
@@ -45,6 +45,7 @@ type GateResult struct {
 	Eligible            bool
 	ExternalOnly        bool
 	WashFlagged         bool
+	InternalWashFlagged bool
 	SybilExcluded       bool
 	CongestionPenalized bool
 	WashStatus          string
@@ -96,6 +97,10 @@ func EvaluateHardGatesWithPolicy(m ParsedMiner, dailySnap *DailySnapshotMetrics,
 			reason = m.SybilReason
 		}
 		res.Reasons = append(res.Reasons, reason)
+		// Still evaluate internal wash gates (outlier & daily burst-wash) so an
+		// external Sybil listing can never mask an internal wash flag from routing weights.
+		evaluateInternalReliabilityWash(raw.Reliability, &res)
+		evaluateDailyWashGates(dailySnap, trailingDailySettledAvg, &res)
 		return res
 	}
 	if m.EphemeralHost {
@@ -237,6 +242,7 @@ func EvaluateHardGatesWithPolicy(m ParsedMiner, dailySnap *DailySnapshotMetrics,
 		if (res.GNTotal > 0 && (res.PaidFLOP/res.GNTotal) > washPaidPerGNThreshold && res.PaidFLOP > washPaidFLOPThreshold) ||
 			(res.GNTotal <= 0 && res.PaidFLOP > washPaidFLOPThreshold) {
 			res.WashFlagged = true
+			res.InternalWashFlagged = true
 			res.WashStatus = WashFlagged
 			res.Reasons = append(res.Reasons, "wash_paid_per_gn_outlier")
 		}
@@ -251,6 +257,20 @@ func EvaluateHardGatesWithPolicy(m ParsedMiner, dailySnap *DailySnapshotMetrics,
 	return res
 }
 
+func evaluateInternalReliabilityWash(rel *SnapshotReliability, res *GateResult) {
+	if rel == nil || res == nil {
+		return
+	}
+	paid := rel.EffectivePaidFLOP()
+	gn := rel.EffectiveGNTotal()
+	if (gn > 0 && (paid/gn) > washPaidPerGNThreshold && paid > washPaidFLOPThreshold) ||
+		(gn <= 0 && paid > washPaidFLOPThreshold) {
+		res.WashFlagged = true
+		res.InternalWashFlagged = true
+		res.Reasons = append(res.Reasons, "wash_paid_per_gn_outlier")
+	}
+}
+
 func evaluateDailyWashGates(dailySnap *DailySnapshotMetrics, trailingDailySettledAvg float64, res *GateResult) {
 	if dailySnap == nil || res == nil {
 		return
@@ -258,17 +278,20 @@ func evaluateDailyWashGates(dailySnap *DailySnapshotMetrics, trailingDailySettle
 	paidDeltaFLOP := float64(dailySnap.PaidPlanckDelta) / 1e18
 	if dailySnap.GNDelta > 0 && (paidDeltaFLOP/dailySnap.GNDelta) > washPaidPerGNThreshold && paidDeltaFLOP > 500.0 {
 		res.WashFlagged = true
+		res.InternalWashFlagged = true
 		res.WashStatus = WashFlagged
 		res.Reasons = append(res.Reasons, "wash_daily_paid_per_gn_spike")
 	}
 	if trailingDailySettledAvg >= 5.0 && dailySnap.SettledDelta >= 50 && float64(dailySnap.SettledDelta) > 10.0*trailingDailySettledAvg {
 		res.WashFlagged = true
+		res.InternalWashFlagged = true
 		res.WashStatus = WashFlagged
 		res.Reasons = append(res.Reasons, "wash_burst_settled_spike")
 	}
 	for _, flag := range dailySnap.AnomalyFlags {
 		if strings.Contains(strings.ToLower(flag), "wash") {
 			res.WashFlagged = true
+			res.InternalWashFlagged = true
 			res.WashStatus = WashFlagged
 			res.Reasons = append(res.Reasons, "wash_anomaly_flag")
 			break

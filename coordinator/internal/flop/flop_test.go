@@ -276,12 +276,19 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		t.Fatal("expected strict policy to reject lowered congestion floors")
 	}
 
-	// Sybil exclusion always hard-rejects and marks WashExcluded.
+	// Sybil exclusion always hard-rejects and marks WashExcluded; when ALSO internally
+	// wash-flagged, InternalWashFlagged must still be true so routing weights stay 0.0.
 	syb := pm
 	syb.SybilFlagged = true
 	syb.SybilReason = "excluded_sybil_operator"
-	if g := EvaluateHardGates(syb, nil, 0); g.Eligible || !g.WashFlagged || !g.SybilExcluded || g.WashStatus != WashExcluded {
-		t.Fatalf("expected Sybil exclusion hard gate, got %+v", g)
+	if g := EvaluateHardGates(syb, nil, 0); g.Eligible || !g.WashFlagged || !g.SybilExcluded || g.InternalWashFlagged || g.WashStatus != WashExcluded {
+		t.Fatalf("expected Sybil exclusion hard gate (without internal wash), got %+v", g)
+	}
+	sybWash := wash
+	sybWash.SybilFlagged = true
+	sybWash.SybilReason = "excluded_sybil_operator"
+	if g := EvaluateHardGates(sybWash, nil, 0); g.Eligible || !g.SybilExcluded || !g.InternalWashFlagged || !g.WashFlagged {
+		t.Fatalf("expected both SybilExcluded and InternalWashFlagged when externally listed and internally wash-flagged, got %+v", g)
 	}
 
 	// FLOPMesh-only verified miner (with signed_offer) passes with neutral 0.80 uptime / settle-rate defaults.

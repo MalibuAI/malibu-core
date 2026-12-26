@@ -314,6 +314,10 @@ const (
 	paymentEmailsMaxRespBytes = 1 << 20
 )
 
+type paymentEmailClaimReaderStore interface {
+	HasPaymentEmail(ctx context.Context, eventID, template string) (bool, error)
+}
+
 // RunPaymentEmailNotifier runs the transactional payment confirmation email
 // poller until ctx ends. Returns at once when notifications are disabled or
 // payment_emails_disabled is true.
@@ -344,6 +348,11 @@ func (s *Server) RunPaymentEmailNotifier(ctx context.Context) {
 		slog.Error("payment confirmation emails disabled", "error", err)
 		return
 	}
+	if cr, ok := s.readStore().(paymentEmailClaimReaderStore); ok {
+		runner.SetClaimReader(cr.HasPaymentEmail)
+	} else if cr, ok := s.store.(paymentEmailClaimReaderStore); ok {
+		runner.SetClaimReader(cr.HasPaymentEmail)
+	}
 	runner.SetPrimaryLookup(func(ctx context.Context, accountID string) (notifications.PaymentRecipient, error) {
 		return s.lookupPaymentRecipient(ctx, accountID, true)
 	})
@@ -356,7 +365,7 @@ func (s *Server) RunPaymentEmailNotifier(ctx context.Context) {
 	runner.Run(ctx)
 }
 
-func (s *Server) fetchRecentPaymentEvents(ctx context.Context, maxAgeMinutes, limit int) ([]notifications.PaymentEvent, error) {
+func (s *Server) fetchRecentPaymentEvents(ctx context.Context, maxAgeMinutes, limit int, afterTS, afterEventID string) ([]notifications.PaymentEvent, error) {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
 	if s.client == nil || base == "" || token == "" {
@@ -367,6 +376,10 @@ func (s *Server) fetchRecentPaymentEvents(ctx context.Context, maxAgeMinutes, li
 	q := url.Values{}
 	q.Set("max_age_minutes", strconv.Itoa(maxAgeMinutes))
 	q.Set("limit", strconv.Itoa(limit))
+	if afterTS != "" && afterEventID != "" {
+		q.Set("after_ts", afterTS)
+		q.Set("after_event_id", afterEventID)
+	}
 	target := base + recentPaymentEventsPath + "?" + q.Encode()
 	upReq, err := newInternalUpstreamRequest(reqCtx, http.MethodGet, target, recentPaymentEventsPath, nil)
 	if err != nil {

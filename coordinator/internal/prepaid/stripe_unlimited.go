@@ -257,12 +257,16 @@ const (
 	// stripeCustomerEmailTimeout bounds the best-effort email fill so a slow
 	// Stripe cannot use up the gateway's timeout before the session exists.
 	stripeCustomerEmailTimeout = 3 * time.Second
+	// stripeCustomerEmailCooldown bounds auto-recharge PATCH email backfill
+	// calls per account so repeated PATCHes cannot amplify Stripe API traffic.
+	stripeCustomerEmailCooldown = 10 * time.Minute
+	stripeCustomerEmailMaxCache = 4096
 )
 
-// buyerEmailFromHeader returns the single, well-formed buyer email the
+// BuyerEmailFromHeader returns the single, well-formed buyer email the
 // gateway sent, or "" when there is none or it is malformed. A bad value
 // never blocks checkout or auto-recharge.
-func buyerEmailFromHeader(r *http.Request) string {
+func BuyerEmailFromHeader(r *http.Request) string {
 	vals := r.Header.Values(BuyerEmailHeader)
 	if len(vals) != 1 {
 		return ""
@@ -281,6 +285,31 @@ func buyerEmailFromHeader(r *http.Request) string {
 		return ""
 	}
 	return email
+}
+
+// allowCustomerEmailFill enforces a bounded per-account cooldown for
+// best-effort Stripe email backfills on auto-recharge PATCH requests.
+func (s *Service) allowCustomerEmailFill(accountID string, now time.Time) bool {
+	s.emailFillCooldown.Lock()
+	defer s.emailFillCooldown.Unlock()
+	if s.emailFillLastByAcct == nil {
+		s.emailFillLastByAcct = map[string]time.Time{}
+	}
+	if last, ok := s.emailFillLastByAcct[accountID]; ok && now.Sub(last) < stripeCustomerEmailCooldown {
+		return false
+	}
+	if len(s.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
+		for k, v := range s.emailFillLastByAcct {
+			if now.Sub(v) >= stripeCustomerEmailCooldown {
+				delete(s.emailFillLastByAcct, k)
+			}
+		}
+		if len(s.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
+			clear(s.emailFillLastByAcct)
+		}
+	}
+	s.emailFillLastByAcct[accountID] = now
+	return true
 }
 
 // fillStripeCustomerEmail puts the buyer's email on the bound Stripe Customer

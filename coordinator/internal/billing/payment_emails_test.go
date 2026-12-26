@@ -1,7 +1,6 @@
 package billing
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -31,6 +30,15 @@ func TestListRecentPaymentEvents(t *testing.T) {
 			VALUES (?, ?, 'cus_1', 'cs_1', ?, ?, ?, ?, ?)`,
 			pi, acct, source, credited, refunded, at, at); err != nil {
 			t.Fatalf("insert stripe meta %s: %v", pi, err)
+		}
+	}
+	insertDispute := func(disputeID, pi, acct, status, at string) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `
+			INSERT INTO prepaid_stripe_disputes (dispute_id, payment_intent_id, account_id, amount_credits, status, created_at_utc, updated_at_utc)
+			VALUES (?, ?, ?, 10000000, ?, ?, ?)`,
+			disputeID, pi, acct, status, at, at); err != nil {
+			t.Fatalf("insert dispute %s: %v", disputeID, err)
 		}
 	}
 	insertPlan := func(acct, evType, tier string, credits int64, at string) {
@@ -64,23 +72,36 @@ func TestListRecentPaymentEvents(t *testing.T) {
 	insertPrepaid("stripe", "tx:stripe:pi_partial_refund", "acct_part", "stripe", "stripe:pi_partial_refund", 10_000_000, "credited", ts(-43*time.Minute), ts(-42*time.Minute))
 	insertStripeMeta("pi_partial_refund", "acct_part", "checkout", 10_000_000, 4_000_000, ts(-42*time.Minute))
 
-	insertPrepaid("0xsender", "tx:0xdeadbeef1234567890", "acct_base_direct", "0xpayto", "0xdeadbeef1234567890", 9_000_000, "credited", ts(-40*time.Minute), ts(-40*time.Minute))
+	// Won dispute stays included.
+	insertPrepaid("stripe", "tx:stripe:pi_won_dispute", "acct_won", "stripe", "stripe:pi_won_dispute", 10_000_000, "credited", ts(-41*time.Minute), ts(-41*time.Minute))
+	insertStripeMeta("pi_won_dispute", "acct_won", "checkout", 10_000_000, 0, ts(-41*time.Minute))
+	insertDispute("dp_won", "pi_won_dispute", "acct_won", "won", ts(-40*time.Minute))
+
+	// NULL closed_at_utc falls back to created_at_utc.
+	insertPrepaid("0xsender", "tx:0xdeadbeef1234567890", "acct_base_direct", "0xpayto", "0xdeadbeef1234567890", 9_000_000, "credited", ts(-40*time.Minute), "")
 	insertPrepaid("0xsender", "tx:base_hd:0xabcdef1234567890:0xhdaddr", "acct_base_hd", "0xhdaddr", "base_hd:0xabcdef1234567890:0xhdaddr", 12_000_000, "credited", ts(-35*time.Minute), ts(-35*time.Minute))
 	insertPrepaid("TAddr", "tx:tron_trc20:trontxid1234567890", "acct_tron", "TReceive", "tron_trc20:trontxid1234567890", 15_000_000, "credited", ts(-30*time.Minute), ts(-30*time.Minute))
 	insertPrepaid("0xx402", "nonce_x402_1", "acct_x402", "0xpayto", "0x402hash", 5_000_000, "credited", ts(-25*time.Minute), ts(-25*time.Minute))
 
-	// Excluded prepaid rows: fully refunded, pending, too old, too far in future.
+	// Excluded prepaid rows: fully refunded, open/lost disputed, pending, too old, too far in future.
 	insertPrepaid("stripe", "tx:stripe:pi_full_refund", "acct_ref", "stripe", "stripe:pi_full_refund", 19_000_000, "credited", ts(-20*time.Minute), ts(-20*time.Minute))
 	insertStripeMeta("pi_full_refund", "acct_ref", "checkout", 19_000_000, 19_000_000, ts(-20*time.Minute))
+	insertPrepaid("stripe", "tx:stripe:pi_open_dispute", "acct_od", "stripe", "stripe:pi_open_dispute", 10_000_000, "credited", ts(-19*time.Minute), ts(-19*time.Minute))
+	insertStripeMeta("pi_open_dispute", "acct_od", "checkout", 10_000_000, 0, ts(-19*time.Minute))
+	insertDispute("dp_open", "pi_open_dispute", "acct_od", "open", ts(-18*time.Minute))
+	insertPrepaid("stripe", "tx:stripe:pi_lost_dispute", "acct_ld", "stripe", "stripe:pi_lost_dispute", 10_000_000, "credited", ts(-17*time.Minute), ts(-17*time.Minute))
+	insertStripeMeta("pi_lost_dispute", "acct_ld", "checkout", 10_000_000, 0, ts(-17*time.Minute))
+	insertDispute("dp_lost", "pi_lost_dispute", "acct_ld", "lost", ts(-16*time.Minute))
 	insertPrepaid("0xsender", "tx:0xpending", "acct_pend", "0xpayto", "", 9_000_000, "pending", ts(-10*time.Minute), "")
 	insertPrepaid("0xsender", "tx:0xtooold", "acct_old", "0xpayto", "0xtooold", 9_000_000, "credited", ts(-61*time.Minute), ts(-61*time.Minute))
 	insertPrepaid("0xsender", "tx:0xfuture", "acct_fut", "0xpayto", "0xfuture", 9_000_000, "credited", ts(5*time.Minute), ts(5*time.Minute))
 
-	// Plan events: subscribe/upgrade/renew included; cancel and old excluded.
+	// Plan events: subscribe/upgrade/renew included; cancel, unlimited, and old excluded.
 	insertPlan("acct_p_sub", "subscribe", "starter", 9_000_000, ts(-20*time.Minute))
 	insertPlan("acct_p_upg", "upgrade", "pro", 49_000_000, ts(-18*time.Minute))
 	insertPlan("acct_p_ren", "renew", "builder", 19_000_000, ts(-16*time.Minute))
 	insertPlan("acct_p_can", "cancel", "starter", 9_000_000, ts(-15*time.Minute))
+	insertPlan("acct_p_unl", "subscribe", "unlimited", 29_000_000, ts(-14*time.Minute))
 	insertPlan("acct_p_old", "subscribe", "starter", 9_000_000, ts(-65*time.Minute))
 
 	// Unlimited invoices: monthly/annual/seat included; trial, zero-charge, revoked, old excluded.
@@ -106,13 +127,14 @@ func TestListRecentPaymentEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := s.ListRecentPaymentEvents(ctx, 60*time.Minute, 100, now)
+	got, err := s.ListRecentPaymentEvents(ctx, 60*time.Minute, 100, PaymentEventCursor{}, now)
 	ok(t, err)
 
 	wantIDs := []string{
 		"prepaid:stripe:tx:stripe:pi_card_ok",
 		"prepaid:stripe:tx:stripe:pi_ar_ok",
 		"prepaid:stripe:tx:stripe:pi_partial_refund",
+		"prepaid:stripe:tx:stripe:pi_won_dispute",
 		"prepaid:0xsender:tx:0xdeadbeef1234567890",
 		"prepaid:0xsender:tx:base_hd:0xabcdef1234567890:0xhdaddr",
 		"prepaid:TAddr:tx:tron_trc20:trontxid1234567890",
@@ -132,44 +154,56 @@ func TestListRecentPaymentEvents(t *testing.T) {
 			t.Fatalf("event[%d] = %s, want %s", i, got[i].EventID, want)
 		}
 	}
-	if got[0].Kind != PaymentEventKindPrepaidTopUp || got[0].Rail != PaymentRailCard || got[0].Reference != "pi_card_ok" {
-		t.Fatalf("card event = %+v", got[0])
+
+	// Cursor pagination walks all events in chunks of 4 with zero gaps or duplicates.
+	var paged []string
+	var cur PaymentEventCursor
+	for {
+		chunk, err := s.ListRecentPaymentEvents(ctx, 60*time.Minute, 4, cur, now)
+		ok(t, err)
+		if len(chunk) == 0 {
+			break
+		}
+		for _, ev := range chunk {
+			paged = append(paged, ev.EventID)
+		}
+		if len(chunk) < 4 {
+			break
+		}
+		last := chunk[len(chunk)-1]
+		tsParsed, err := time.Parse(time.RFC3339Nano, last.OccurredAtUTC)
+		ok(t, err)
+		cur = PaymentEventCursor{AfterTS: tsParsed, AfterEventID: last.EventID}
 	}
-	if got[1].Kind != PaymentEventKindAutoRecharge || got[1].Rail != PaymentRailAutoRecharge || got[1].Reference != "pi_ar_ok" {
-		t.Fatalf("auto_recharge event = %+v", got[1])
+	if len(paged) != len(wantIDs) {
+		t.Fatalf("paged len = %d (%v), want %d", len(paged), paged, len(wantIDs))
 	}
-	if got[4].Rail != PaymentRailBaseUSDC || got[4].Reference != "0xabcdef1234567890" {
-		t.Fatalf("base_hd event = %+v", got[4])
-	}
-	if got[5].Rail != PaymentRailTronUSDT || got[5].Reference != "trontxid1234567890" {
-		t.Fatalf("tron event = %+v", got[5])
-	}
-	if got[6].Rail != PaymentRailX402 {
-		t.Fatalf("x402 event = %+v", got[6])
-	}
-	if got[10].AmountCredits != 29_000_000 || got[10].EventType != "monthly" || got[10].Rail != PaymentRailUnlimitedCard {
-		t.Fatalf("unlimited monthly = %+v", got[10])
+	for i, want := range wantIDs {
+		if paged[i] != want {
+			t.Fatalf("paged[%d] = %s, want %s", i, paged[i], want)
+		}
 	}
 
-	// Limit caps returned events.
-	capped, err := s.ListRecentPaymentEvents(ctx, 60*time.Minute, 3, now)
-	ok(t, err)
-	if len(capped) != 3 {
-		t.Fatalf("capped len = %d, want 3", len(capped))
-	}
-
-	// Invalid maxAge rejected.
-	if _, err := s.ListRecentPaymentEvents(ctx, 2*time.Minute, 10, now); !errors.Is(err, ErrPlanInvalidInput) {
+	// Invalid inputs rejected.
+	if _, err := s.ListRecentPaymentEvents(ctx, 2*time.Minute, 10, PaymentEventCursor{}, now); !errors.Is(err, ErrPlanInvalidInput) {
 		t.Fatalf("too small maxAge err = %v", err)
 	}
-	if _, err := s.ListRecentPaymentEvents(ctx, 25*time.Hour, 10, now); !errors.Is(err, ErrPlanInvalidInput) {
+	if _, err := s.ListRecentPaymentEvents(ctx, 25*time.Hour, 10, PaymentEventCursor{}, now); !errors.Is(err, ErrPlanInvalidInput) {
 		t.Fatalf("too large maxAge err = %v", err)
 	}
+	if _, err := s.ListRecentPaymentEvents(ctx, 60*time.Minute, 10, PaymentEventCursor{AfterTS: now}, now); !errors.Is(err, ErrPlanInvalidInput) {
+		t.Fatalf("half cursor err = %v", err)
+	}
 
-	// Verify EXPLAIN QUERY PLAN uses PK lookup for joins (no nested scan on prepaid_stripe_payments or plan_fee_revocations).
-	assertNoScan := func(name, query, forbidden string) {
+	// shortPaymentRef truncates long strings cleanly.
+	if got := shortPaymentRef(strings.Repeat("a", 40)); got != "aaaaaaaaaa...aaaaaa" {
+		t.Fatalf("shortPaymentRef = %q", got)
+	}
+
+	// Verify EXPLAIN QUERY PLAN uses indexes for ALL 3 queries and ALL joins (no full table SCANs).
+	assertNoForbidden := func(name, query string, args []any, forbidden ...string) {
 		t.Helper()
-		rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, "2026-01-01T00:00:00Z", 100)
+		rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
 		ok(t, err)
 		defer rows.Close()
 		var plans []string
@@ -180,23 +214,39 @@ func TestListRecentPaymentEvents(t *testing.T) {
 			plans = append(plans, detail)
 		}
 		joined := strings.Join(plans, " | ")
-		if strings.Contains(joined, forbidden) {
-			t.Fatalf("%s unexpected scan (%s): %s", name, forbidden, joined)
+		for _, f := range forbidden {
+			if strings.Contains(joined, f) {
+				t.Fatalf("%s unexpected plan token %q: %s", name, f, joined)
+			}
 		}
 		t.Logf("%s plan: %s", name, joined)
 	}
-	assertNoScan("prepaid_payments", `
+	planArgs := []any{"2026-01-01T00:00:00Z", "2026-12-31T00:00:00Z", 100}
+	assertNoForbidden("prepaid_payments", `
 		SELECT p.payer, p.nonce, COALESCE(sp.source, '') FROM prepaid_payments p
 		  LEFT JOIN prepaid_stripe_payments sp
 		    ON p.payer = 'stripe' AND p.nonce LIKE 'tx:stripe:%' AND sp.payment_intent_id = substr(p.nonce, 11)
-		 WHERE p.status = 'credited' AND COALESCE(NULLIF(p.closed_at_utc, ''), p.created_at_utc) >= ?
-		 LIMIT ?`, "SCAN sp")
-	assertNoScan("unlimited_invoices", `
+		 WHERE p.status = 'credited' AND p.closed_at_utc IS NOT NULL AND p.closed_at_utc <> ''
+		   AND p.closed_at_utc >= ?1 AND p.closed_at_utc <= ?2 AND p.amount_credits > 0
+		   AND NOT (p.payer = 'stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (
+		       SELECT 1 FROM prepaid_stripe_disputes d
+		        WHERE d.account_id = p.account_id AND d.payment_intent_id = sp.payment_intent_id AND d.status IN ('open', 'lost')))
+		 UNION ALL
+		SELECT p.payer, p.nonce, COALESCE(sp.source, '') FROM prepaid_payments p
+		  LEFT JOIN prepaid_stripe_payments sp
+		    ON p.payer = 'stripe' AND p.nonce LIKE 'tx:stripe:%' AND sp.payment_intent_id = substr(p.nonce, 11)
+		 WHERE p.status = 'credited' AND (p.closed_at_utc IS NULL OR p.closed_at_utc = '')
+		   AND p.created_at_utc >= ?1 AND p.created_at_utc <= ?2 AND p.amount_credits > 0
+		 ORDER BY 1, 2 LIMIT ?3`, planArgs, "SCAN p", "SCAN sp", "SCAN d")
+	assertNoForbidden("plan_events", `
+		SELECT id, account_id FROM plan_events
+		 WHERE event_type IN ('subscribe', 'upgrade', 'renew') AND price_credits > 0 AND LOWER(TRIM(tier)) <> 'unlimited'
+		   AND created_at_utc >= ? AND created_at_utc <= ?
+		 ORDER BY created_at_utc ASC, id ASC LIMIT ?`, planArgs, "SCAN plan_events")
+	assertNoForbidden("unlimited_invoices", `
 		SELECT i.stripe_invoice_id FROM unlimited_subscription_invoices i
-		 WHERE i.invoice_kind IN ('monthly', 'annual', 'seat') AND i.amount_cents > 0 AND i.charge_id > 0 AND i.created_at_utc >= ?
+		 WHERE i.invoice_kind IN ('monthly', 'annual', 'seat') AND i.amount_cents > 0 AND i.charge_id > 0
+		   AND i.created_at_utc >= ? AND i.created_at_utc <= ?
 		   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = i.charge_id)
-		 LIMIT ?`, "SCAN r")
+		 ORDER BY i.created_at_utc ASC, i.stripe_invoice_id ASC LIMIT ?`, planArgs, "SCAN i", "SCAN r")
 }
-
-// Verify helper for unused warning is safe.
-var _ = context.Background

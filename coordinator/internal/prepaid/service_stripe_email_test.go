@@ -23,7 +23,7 @@ func TestBuyerEmailFromHeaderValidation(t *testing.T) {
 	for _, v := range valid {
 		req := httptest.NewRequest(http.MethodPost, "/", nil)
 		req.Header.Set(BuyerEmailHeader, v)
-		if got := buyerEmailFromHeader(req); got != v {
+		if got := BuyerEmailFromHeader(req); got != v {
 			t.Fatalf("valid %q -> %q", v, got)
 		}
 	}
@@ -45,7 +45,7 @@ func TestBuyerEmailFromHeaderValidation(t *testing.T) {
 		for _, v := range vals {
 			req.Header.Add(BuyerEmailHeader, v)
 		}
-		if got := buyerEmailFromHeader(req); got != "" {
+		if got := BuyerEmailFromHeader(req); got != "" {
 			t.Fatalf("invalid %v -> %q, want empty", vals, got)
 		}
 	}
@@ -193,6 +193,20 @@ func TestStripeCheckoutAndAutoRechargeFillCustomerEmail(t *testing.T) {
 	mu.Lock()
 	if customers["cus_ar"] != "ar@example.com" {
 		t.Fatalf("auto-recharge customer email = %q", customers["cus_ar"])
+	}
+	mu.Unlock()
+
+	// 5b. Cooldown prevents repeated empty PATCHes from amplifying Stripe GET calls.
+	arEmpty := httptest.NewRequest(http.MethodPatch, Prefix+"auto-recharge", bytes.NewBufferString(`{}`))
+	arEmpty.Header.Set(BuyerEmailHeader, "ar@example.com")
+	arEmptyRec := httptest.NewRecorder()
+	svc.patchAutoRecharge(arEmptyRec, arEmpty, "acct_ar")
+	if arEmptyRec.Code != http.StatusOK {
+		t.Fatalf("patchAutoRecharge empty: %d %s", arEmptyRec.Code, arEmptyRec.Body.String())
+	}
+	mu.Lock()
+	if updatePosts["cus_ar"] != 1 {
+		t.Fatalf("expected cooldown to skip repeat email fill, posts=%d", updatePosts["cus_ar"])
 	}
 	mu.Unlock()
 

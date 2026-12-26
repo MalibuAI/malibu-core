@@ -52,6 +52,9 @@ func TestRecentPaymentEventsHandler(t *testing.T) {
 		"?limit=0",
 		"?limit=501",
 		"?limit=nope",
+		"?after_ts=2026-12-26T02:00:00Z",
+		"?after_event_id=plan:1",
+		"?after_ts=not-a-time&after_event_id=plan:1",
 	} {
 		if rec := do(http.MethodGet, RecentPaymentEventsPath+bad, token); rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s: got %d, want 400", bad, rec.Code)

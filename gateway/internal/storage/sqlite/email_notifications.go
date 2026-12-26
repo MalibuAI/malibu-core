@@ -391,6 +391,21 @@ func (s *Store) FinishPaymentEmail(ctx context.Context, eventID, template, statu
 	return nil
 }
 
+// HasPaymentEmail reports whether a claim/delivery row already exists for
+// (eventID, template). Callers use this as a fast read-only pre-filter before
+// recipient lookups, rate-limit sleeps, and writer-lock claims.
+func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM payment_email_log
+		 WHERE event_id = ? AND template = ? LIMIT 1`,
+		eventID, template).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // ReleasePaymentEmailClaim deletes an un-sent claim row (status='failed' and
 // empty provider_message_id) so a transient pre-send failure such as a primary
 // lookup error can be retried on the next poll.

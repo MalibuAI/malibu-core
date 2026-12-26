@@ -143,7 +143,7 @@ func TestRenderPaymentEmailTemplatesAndBrandRules(t *testing.T) {
 			wantTmpl:    storage.EmailTemplatePaymentUnlimitedConfirmed,
 			wantSubject: "Malibu Unlimited seat added",
 			wantHasUses: false,
-			wantContain: []string{"Malibu Unlimited (seat)", "$14.50"},
+			wantContain: []string{"Malibu Unlimited (seat)", "$14.50", "additional seat is ready"},
 		},
 	}
 
@@ -223,7 +223,7 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	cfg := config.DefaultNotificationsConfig()
 	cfg.Enabled = true
 	runner, err := NewPaymentEmailRunner(cfg, store, sender,
-		func(context.Context, int, int) ([]PaymentEvent, error) { return events, nil },
+		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events, nil },
 		func(_ context.Context, acct string) (PaymentRecipient, error) {
 			if acct == "acct_ok" {
 				return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
@@ -234,6 +234,18 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	lookupCalls := 0
+	runner.SetClaimReader(func(_ context.Context, eventID, template string) (bool, error) {
+		_, exists := store.rows[eventID+"|"+template]
+		return exists, nil
+	})
+	runner.lookup = func(_ context.Context, acct string) (PaymentRecipient, error) {
+		lookupCalls++
+		if acct == "acct_ok" {
+			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+		}
+		return PaymentRecipient{Eligible: false}, nil
 	}
 	runner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
 
@@ -251,13 +263,23 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 		t.Fatalf("idempotency key = %q, want %q", sender.msgs[0].IdempotencyKey, want)
 	}
 
-	// Second run must not double-send.
+	// Second run must not double-send and skips recipient lookup for already-claimed event.
+	callsBefore := lookupCalls
 	res2, err := runner.RunOnce(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res2.Sent != 0 || res2.AlreadyClaimed != 1 {
 		t.Fatalf("second run = %+v", res2)
+	}
+	if lookupCalls != callsBefore+1 {
+		t.Fatalf("expected only ineligible event to be looked up, delta=%d", lookupCalls-callsBefore)
+	}
+
+	// Long Idempotency-Key is hashed cleanly within Resend's 256-char limit.
+	longKey := paymentIdempotencyKey("prepaid:x402:"+strings.Repeat("x", 300), storage.EmailTemplatePaymentTopUpConfirmed)
+	if len(longKey) > 256 || !strings.HasPrefix(longKey, "payment:sha256:") {
+		t.Fatalf("long idempotency key invalid: len=%d key=%s", len(longKey), longKey)
 	}
 
 	// DryRun sends nothing and records no claims.
@@ -266,7 +288,7 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	dryStore := &memPaymentEmailStore{rows: map[string]string{}}
 	drySender := &paymentRecordingSender{}
 	dryRunner, _ := NewPaymentEmailRunner(dryCfg, dryStore, drySender,
-		func(context.Context, int, int) ([]PaymentEvent, error) { return events[:1], nil },
+		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
 		func(context.Context, string) (PaymentRecipient, error) {
 			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
 		},
@@ -277,12 +299,11 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 		t.Fatalf("dry run = %+v msgs=%d rows=%d err=%v", dryRes, len(drySender.msgs), len(dryStore.rows), err)
 	}
 
-	// ErrProviderStop pauses until next UTC day.
+	// ErrProviderStop pauses until next UTC day AND releases the un-sent claim.
 	stopStore := &memPaymentEmailStore{rows: map[string]string{}}
-	stopSender := &paymentRecordingSender{err: errors.New("boom")}
-	stopSender.err = ErrProviderStop
+	stopSender := &paymentRecordingSender{err: ErrProviderStop}
 	stopRunner, _ := NewPaymentEmailRunner(cfg, stopStore, stopSender,
-		func(context.Context, int, int) ([]PaymentEvent, error) { return events[:1], nil },
+		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
 		func(context.Context, string) (PaymentRecipient, error) {
 			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
 		},
@@ -292,5 +313,69 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	stopRunner.tick(context.Background())
 	if stopRunner.stoppedUntil.IsZero() || !stopRunner.stoppedUntil.After(now) {
 		t.Fatalf("expected stoppedUntil after now, got %v", stopRunner.stoppedUntil)
+	}
+	if len(stopStore.rows) != 0 {
+		t.Fatalf("expected ErrProviderStop to release claim, got rows=%v", stopStore.rows)
+	}
+
+	// Pagination drains past 100 events without starvation.
+	var allEvents []PaymentEvent
+	for i := 0; i < 105; i++ {
+		allEvents = append(allEvents, PaymentEvent{
+			EventID:       "plan:" + string(rune('a'+(i%26))) + ":" + time.Duration(i).String(),
+			Kind:          "malibu_plan",
+			AccountID:     "acct_page",
+			Rail:          "plan_balance",
+			AmountCredits: 9_000_000,
+			Tier:          "starter",
+			EventType:     "subscribe",
+			Reference:     "PLAN-X",
+			OccurredAtUTC: now.Add(-50*time.Minute + time.Duration(i)*time.Second).Format(time.RFC3339Nano),
+		})
+	}
+	pageStore := &memPaymentEmailStore{rows: map[string]string{}}
+	pageSender := &paymentRecordingSender{}
+	fetches := 0
+	pageRunner, _ := NewPaymentEmailRunner(cfg, pageStore, pageSender,
+		func(_ context.Context, _, limit int, afterTS, afterID string) ([]PaymentEvent, error) {
+			fetches++
+			if afterTS == "" {
+				return allEvents[:limit], nil
+			}
+			return allEvents[limit:], nil
+		},
+		func(context.Context, string) (PaymentRecipient, error) {
+			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+		},
+		nil,
+	)
+	pageRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	pageRes, err := pageRunner.RunOnce(context.Background())
+	if err != nil || fetches != 2 || pageRes.Sent != 105 {
+		t.Fatalf("pagination = %+v fetches=%d err=%v", pageRes, fetches, err)
+	}
+
+	// Primary lookup skips newly blocked account and releases on transient error.
+	primStore := &memPaymentEmailStore{rows: map[string]string{}}
+	primSender := &paymentRecordingSender{}
+	primRunner, _ := NewPaymentEmailRunner(cfg, primStore, primSender,
+		func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil },
+		func(context.Context, string) (PaymentRecipient, error) {
+			return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+		},
+		nil,
+	)
+	primRunner.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) {
+		return PaymentRecipient{}, errors.New("db busy")
+	})
+	if _, err := primRunner.RunOnce(context.Background()); err == nil || len(primStore.rows) != 0 {
+		t.Fatalf("primary error should return err and release claim: err=%v rows=%v", err, primStore.rows)
+	}
+	primRunner.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) {
+		return PaymentRecipient{Eligible: false}, nil
+	})
+	primRes, err := primRunner.RunOnce(context.Background())
+	if err != nil || primRes.NoLongerEligible != 1 || len(primSender.msgs) != 0 {
+		t.Fatalf("primary ineligible: res=%+v msgs=%d err=%v", primRes, len(primSender.msgs), err)
 	}
 }

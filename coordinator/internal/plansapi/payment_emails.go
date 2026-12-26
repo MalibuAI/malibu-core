@@ -2,6 +2,7 @@ package plansapi
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
@@ -63,10 +64,34 @@ func NewRecentPaymentEventsHandler(deps RecentPaymentEventsDeps) http.Handler {
 			return
 		}
 
+		var cursor billing.PaymentEventCursor
+		rawAfterTS := strings.TrimSpace(q.Get("after_ts"))
+		rawAfterID := strings.TrimSpace(q.Get("after_event_id"))
+		if (rawAfterTS == "") != (rawAfterID == "") {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_cursor", "after_ts and after_event_id must be provided together")
+			return
+		}
+		if rawAfterTS != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, rawAfterTS)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_after_ts", "after_ts must be RFC3339 or RFC3339Nano")
+				return
+			}
+			if len(rawAfterID) > 512 {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_after_event_id", "after_event_id is too long")
+				return
+			}
+			cursor = billing.PaymentEventCursor{
+				AfterTS:      parsed.UTC(),
+				AfterEventID: rawAfterID,
+			}
+		}
+
 		events, err := deps.Store.ListRecentPaymentEvents(
 			r.Context(),
 			time.Duration(maxAgeMin)*time.Minute,
 			limit,
+			cursor,
 			deps.Now().UTC(),
 		)
 		if err != nil {

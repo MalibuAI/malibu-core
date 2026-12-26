@@ -25,6 +25,15 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 	if err != nil || again {
 		t.Fatalf("duplicate claim: again=%v err=%v", again, err)
 	}
+	// HasPaymentEmail reflects claimed state.
+	has, err := s.HasPaymentEmail(ctx, evID, tmpl)
+	if err != nil || !has {
+		t.Fatalf("HasPaymentEmail claimed: has=%v err=%v", has, err)
+	}
+	hasOther, err := s.HasPaymentEmail(ctx, "prepaid:other", tmpl)
+	if err != nil || hasOther {
+		t.Fatalf("HasPaymentEmail missing: has=%v err=%v", hasOther, err)
+	}
 	// Release deletes un-sent failed row so next poll can retry.
 	if err := s.ReleasePaymentEmailClaim(ctx, evID, tmpl); err != nil {
 		t.Fatalf("release: %v", err)

@@ -29,10 +29,8 @@ func FormatPaymentAmountUSD(credits int64) string {
 
 func paymentMethodLabel(rail string) string {
 	switch rail {
-	case "card", "unlimited_card":
+	case "card", "unlimited_card", "auto_recharge":
 		return "Card"
-	case "auto_recharge":
-		return "Card (auto-recharge)"
 	case "base_usdc":
 		return "USDC on Base"
 	case "tron_usdt":
@@ -193,7 +191,11 @@ func RenderPaymentEmail(ev PaymentEvent) (template, subject, htmlBody, textBody 
 			spec.itemLabel = "Malibu Unlimited"
 		}
 		spec.preview = fmt.Sprintf("Payment of $%s confirmed for %s.", amount, spec.itemLabel)
-		spec.subhead = "Pick your coding agent and copy the setup prompt to connect with your API key."
+		if kind == "seat" {
+			spec.subhead = "Your additional seat is ready on your Malibu Unlimited plan."
+		} else {
+			spec.subhead = "Pick your coding agent and copy the setup prompt to connect with your API key."
+		}
 		spec.amountLine = "$" + amount
 		spec.methodLabel = "Card"
 		spec.showUses = false

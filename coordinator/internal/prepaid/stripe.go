@@ -540,7 +540,7 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		}
 		customerID = bound.StripeCustomerID
 	}
-	s.fillStripeCustomerEmail(stripeCtx, accountID, customerID, buyerEmailFromHeader(r))
+	s.fillStripeCustomerEmail(stripeCtx, accountID, customerID, BuyerEmailFromHeader(r))
 
 	successURL, cancelURL := s.deriveCheckoutRedirectURLs(r)
 	stripeReq := stripeCheckoutReq{
@@ -1294,7 +1294,7 @@ func (s *Service) patchAutoRecharge(w http.ResponseWriter, r *http.Request, acco
 	st, err := ss.PatchAutoRechargeSettings(r.Context(), accountID, patch, s.stripeAutoRechargeLimits(), s.now().UTC())
 	switch {
 	case err == nil:
-		if email := buyerEmailFromHeader(r); email != "" {
+		if email := BuyerEmailFromHeader(r); email != "" && s.allowCustomerEmailFill(accountID, s.now().UTC()) {
 			if cust, exists, cErr := ss.GetStripeCustomer(r.Context(), accountID); cErr == nil && exists && cust.StripeCustomerID != "" {
 				s.fillStripeCustomerEmail(r.Context(), accountID, cust.StripeCustomerID, email)
 			}

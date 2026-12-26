@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -244,6 +245,165 @@ func TestSentinelsAreComplete(t *testing.T) {
 	if found < 30 {
 		t.Fatalf("only %d errors found", found)
 	}
+}
+
+// TestNonAnswerSentinelsUnreachableFromWire checks that no sentinel excluded in
+// nonAnswerSentinels can be returned by Answers (including transitively via
+// helpers in internal/storage/sqlite) or by the SellerWrites implementation.
+func TestNonAnswerSentinelsUnreachableFromWire(t *testing.T) {
+	const storageImport = "github.com/augstar/macprovider-gateway/internal/storage"
+
+	type fnInfo struct {
+		name      string
+		calls     map[string]bool
+		sentinels map[string]bool
+	}
+	funcsByName := map[string][]*fnInfo{}
+	storeMethods := map[string][]*fnInfo{}
+
+	files, err := filepath.Glob("../sqlite/*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("glob sqlite files: %v %v", files, err)
+	}
+	fset := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storageAliases := map[string]bool{}
+		for _, imp := range f.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || path != storageImport {
+				continue
+			}
+			alias := "storage"
+			if imp.Name != nil {
+				alias = imp.Name.Name
+			}
+			storageAliases[alias] = true
+		}
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			info := &fnInfo{
+				name:      fd.Name.Name,
+				calls:     map[string]bool{},
+				sentinels: map[string]bool{},
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.CallExpr:
+					switch fun := node.Fun.(type) {
+					case *ast.Ident:
+						info.calls[fun.Name] = true
+					case *ast.SelectorExpr:
+						info.calls[fun.Sel.Name] = true
+					}
+				case *ast.SelectorExpr:
+					if ident, ok := node.X.(*ast.Ident); ok && storageAliases[ident.Name] && nonAnswerSentinels[node.Sel.Name] {
+						info.sentinels[node.Sel.Name] = true
+					}
+				case *ast.Ident:
+					if storageAliases["."] && nonAnswerSentinels[node.Name] {
+						info.sentinels[node.Name] = true
+					}
+				}
+				return true
+			})
+			funcsByName[fd.Name.Name] = append(funcsByName[fd.Name.Name], info)
+			if fd.Recv != nil && len(fd.Recv.List) > 0 {
+				if isStoreReceiver(fd.Recv.List[0].Type) {
+					storeMethods[fd.Name.Name] = append(storeMethods[fd.Name.Name], info)
+				}
+			}
+		}
+	}
+
+	queue := make([]*fnInfo, 0, answersType.NumMethod())
+	seen := map[*fnInfo]bool{}
+	for i := range answersType.NumMethod() {
+		name := answersType.Method(i).Name
+		impls := storeMethods[name]
+		if len(impls) == 0 {
+			t.Fatalf("Answers method %s not found on sqlite.Store", name)
+		}
+		for _, fn := range impls {
+			if !seen[fn] {
+				seen[fn] = true
+				queue = append(queue, fn)
+			}
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for sentinel := range cur.sentinels {
+			t.Errorf("nonAnswerSentinel %s is reachable from Answers via sqlite.%s", sentinel, cur.name)
+		}
+		for callee := range cur.calls {
+			for _, next := range funcsByName[callee] {
+				if !seen[next] {
+					seen[next] = true
+					queue = append(queue, next)
+				}
+			}
+		}
+	}
+
+	// Verify SellerWrites implementation files do not reference nonAnswerSentinels.
+	sellerFiles := []string{"../../router/answer_handoff.go"}
+	marketFiles, err := filepath.Glob("../../sellermarket/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range marketFiles {
+		if !strings.HasSuffix(mf, "_test.go") {
+			sellerFiles = append(sellerFiles, mf)
+		}
+	}
+	for _, sf := range sellerFiles {
+		f, err := parser.ParseFile(fset, sf, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storageAliases := map[string]bool{}
+		for _, imp := range f.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || path != storageImport {
+				continue
+			}
+			alias := "storage"
+			if imp.Name != nil {
+				alias = imp.Name.Name
+			}
+			storageAliases[alias] = true
+		}
+		if len(storageAliases) == 0 {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if ident, ok := sel.X.(*ast.Ident); ok && storageAliases[ident.Name] && nonAnswerSentinels[sel.Sel.Name] {
+					t.Errorf("nonAnswerSentinel %s is referenced in SellerWrites path %s", sel.Sel.Name, sf)
+				}
+			}
+			return true
+		})
+	}
+}
+
+func isStoreReceiver(expr ast.Expr) bool {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	ident, ok := expr.(*ast.Ident)
+	return ok && ident.Name == "Store"
 }
 
 func TestErrorsOnTheWire(t *testing.T) {

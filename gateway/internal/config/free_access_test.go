@@ -61,9 +61,75 @@ func TestRouterBackendFreeAccessValidation(t *testing.T) {
 		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
 			{ModelID: "Alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free"},
 		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", MaxOutputTokens: -1},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", MaxOutputTokens: ModelMaxOutputTokensCeiling + 1},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", ContextWindow: -1},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", ContextWindow: FreeAccessMaxContextWindowCeiling + 1},
+		}},
 	} {
 		if err := validateRouterBackendFreeAccess(bad); err == nil {
 			t.Fatalf("expected error for %+v", bad)
+		}
+	}
+
+	bounded := RouterBackendFreeAccessConfig{
+		Enabled: true,
+		Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", MaxOutputTokens: 8192, ContextWindow: 65536},
+		},
+	}
+	if err := validateRouterBackendFreeAccess(bounded); err != nil {
+		t.Fatalf("valid bounded config failed: %v", err)
+	}
+	if got := bounded.EffectiveModels(); got[0].MaxOutputTokens != 8192 || got[0].ContextWindow != 65536 {
+		t.Fatalf("EffectiveModels dropped bounds: %+v", got[0])
+	}
+
+	models := []RouterBackendModelConfig{
+		{ID: "deepseek/deepseek-v4.1-flash-1214", Aliases: []string{"deepseek-v4.1-flash-1214"}},
+	}
+	for _, tc := range []struct {
+		name string
+		rb   RouterBackendConfig
+		ok   bool
+	}{
+		{"match_alias_malibu_prefix", RouterBackendConfig{
+			Models: models,
+			FreeAccess: RouterBackendFreeAccessConfig{
+				Enabled: true,
+				Models:  []RouterBackendFreeAccessModelConfig{{ModelID: "x-free", PaidModelID: "malibu/DEEPSEEK-V4.1-FLASH-1214", UpstreamID: "x-free"}},
+			},
+		}, true},
+		{"missing_paid_model", RouterBackendConfig{
+			Models: models,
+			FreeAccess: RouterBackendFreeAccessConfig{
+				Enabled: true,
+				Models:  []RouterBackendFreeAccessModelConfig{{ModelID: "x-free", PaidModelID: "nonexistent", UpstreamID: "x-free"}},
+			},
+		}, false},
+		{"disabled_skips_cross_check", RouterBackendConfig{
+			Models: models,
+			FreeAccess: RouterBackendFreeAccessConfig{
+				Enabled: false,
+				Models:  []RouterBackendFreeAccessModelConfig{{ModelID: "x-free", PaidModelID: "nonexistent", UpstreamID: "x-free"}},
+			},
+		}, true},
+		{"empty_models_skips_cross_check", RouterBackendConfig{
+			FreeAccess: RouterBackendFreeAccessConfig{
+				Enabled: true,
+				Models:  []RouterBackendFreeAccessModelConfig{{ModelID: "x-free", PaidModelID: "nonexistent", UpstreamID: "x-free"}},
+			},
+		}, true},
+	} {
+		if err := validateRouterBackendFreeAccessModels(tc.rb); (err == nil) != tc.ok {
+			t.Fatalf("%s: want ok=%v, got err=%v", tc.name, tc.ok, err)
 		}
 	}
 }

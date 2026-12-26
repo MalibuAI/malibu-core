@@ -86,6 +86,12 @@ func (s *Store) IsFreeAccessModel(model string) bool {
 	return isFreeAccessModelFor(s.freeAccessConfig(), model)
 }
 
+// LookupFreeAccessModel returns the configured free access entry for model
+// (one leading "malibu/" allowed, case-insensitive).
+func (s *Store) LookupFreeAccessModel(model string) (config.FreeAccessModelConfig, bool) {
+	return s.freeAccessConfig().LookupModel(model)
+}
+
 func isFreeAccessModelFor(cfg config.FreeAccessConfig, model string) bool {
 	_, ok := cfg.LookupModel(model)
 	return ok

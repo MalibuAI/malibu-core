@@ -316,6 +316,11 @@ func (c Config) validateFreeAccess() error {
 				}
 			}
 		}
+		if f.Enabled && len(c.Rewards.RateCard) > 0 {
+			if err := validateFreeAccessRateCard(f, c.Rewards.RateCard, c.Billing.RoutedRateCard); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
@@ -324,6 +329,60 @@ func (c Config) validateFreeAccess() error {
 	}
 	if f.Enabled && (f.PerAccountDailyRequests == 0 || f.GlobalDailyRequests == 0) {
 		return fmt.Errorf("free_access daily limits must be positive when free_access.enabled is true")
+	}
+	if f.Enabled && len(c.Rewards.RateCard) > 0 {
+		if err := validateFreeAccessRateCard(f, c.Rewards.RateCard, c.Billing.RoutedRateCard); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateFreeAccessRateCard verifies every effective free model resolves to a
+// positive non-default rate-card row (via model, paid_model, or stripped -free
+// base) without importing billing (avoiding a config -> billing import cycle).
+func validateFreeAccessRateCard(f FreeAccessConfig, rateCard map[string]RateCardEntry, routedCard RoutedRateCard) error {
+	exact := make(map[string]struct{}, len(rateCard)+len(routedCard))
+	bare := make(map[string]struct{}, len(rateCard)+len(routedCard))
+	addKey := func(raw string, prompt, completion int64) {
+		if raw == "default" || prompt <= 0 || completion <= 0 {
+			return
+		}
+		norm := normalizeFreeAccessModelID(raw)
+		if norm == "" || norm == "default" {
+			return
+		}
+		exact[norm] = struct{}{}
+		if _, after, ok := strings.Cut(norm, "/"); ok && after != "" && after != "default" {
+			bare[after] = struct{}{}
+		}
+	}
+	for k, e := range rateCard {
+		addKey(k, e.PromptCreditsPerMtok, e.CompletionCreditsPerMtok)
+	}
+	for k, e := range routedCard {
+		addKey(k, e.PromptCreditsPerMtok, e.CompletionCreditsPerMtok)
+	}
+	hasRow := func(candidate string) bool {
+		norm := normalizeFreeAccessModelID(candidate)
+		if norm == "" || norm == "default" {
+			return false
+		}
+		if _, ok := exact[norm]; ok {
+			return true
+		}
+		if !strings.Contains(norm, "/") {
+			_, ok := bare[norm]
+			return ok
+		}
+		return false
+	}
+	for _, m := range f.EffectiveModels() {
+		stripped := strings.TrimSuffix(normalizeFreeAccessModelID(m.Model), "-free")
+		if hasRow(m.Model) || hasRow(m.PaidModel) || hasRow(stripped) {
+			continue
+		}
+		return fmt.Errorf("free_access model %q has no positive non-default rate-card row", m.Model)
 	}
 	return nil
 }

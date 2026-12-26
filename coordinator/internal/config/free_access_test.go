@@ -92,3 +92,61 @@ func TestFreeAccessMultiModelConfigAndDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestFreeAccessRateCardCrossValidation(t *testing.T) {
+	pos := RateCardEntry{PromptCreditsPerMtok: 100, CompletionCreditsPerMtok: 200}
+	zero := RateCardEntry{PromptCreditsPerMtok: 0, CompletionCreditsPerMtok: 200}
+	rates := map[string]RateCardEntry{
+		"default":                           pos,
+		"deepseek/deepseek-v4.1-flash-1214": pos,
+		"deepseek/deepseek-v4.1-flash":      pos,
+		"org-a/zero-model":                  zero,
+	}
+	routed := RoutedRateCard{
+		"routed-only": {PromptCreditsPerMtok: 100, CompletionCreditsPerMtok: 200},
+	}
+
+	valid := Config{
+		FreeAccess: FreeAccessConfig{
+			Enabled: true,
+			Models: []FreeAccessModelConfig{
+				{Model: "deepseek-v4.1-flash-1214-free", MinTier: FreeAccessTierTestDrive, GlobalDailyRequests: 100},
+				{Model: "deepseek-v4.1-flash-1017-free", PaidModel: "deepseek-v4.1-flash", MinTier: FreeAccessTierEntryPaid, GlobalDailyRequests: 100},
+				{Model: "routed-only-free", MinTier: FreeAccessTierProPlus, GlobalDailyRequests: 100},
+			},
+		},
+		Rewards: RewardsConfig{RateCard: rates},
+		Billing: BillingConfig{RoutedRateCard: routed},
+	}
+	if err := valid.validateFreeAccess(); err != nil {
+		t.Fatalf("valid cross-validated config failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"unpriced", Config{
+			FreeAccess: FreeAccessConfig{Enabled: true, Models: []FreeAccessModelConfig{{Model: "missing-free", GlobalDailyRequests: 10}}},
+			Rewards:    RewardsConfig{RateCard: rates},
+		}},
+		{"default_only", Config{
+			FreeAccess: FreeAccessConfig{Enabled: true, Models: []FreeAccessModelConfig{{Model: "alpha-free", GlobalDailyRequests: 10}}},
+			Rewards:    RewardsConfig{RateCard: map[string]RateCardEntry{"default": pos}},
+		}},
+		{"zero_rate", Config{
+			FreeAccess: FreeAccessConfig{Enabled: true, Models: []FreeAccessModelConfig{{Model: "zero-model-free", GlobalDailyRequests: 10}}},
+			Rewards:    RewardsConfig{RateCard: rates},
+		}},
+		{"mismatched_namespace", Config{
+			FreeAccess: FreeAccessConfig{Enabled: true, Models: []FreeAccessModelConfig{{Model: "x-free", PaidModel: "org-b/deepseek-v4.1-flash", GlobalDailyRequests: 10}}},
+			Rewards:    RewardsConfig{RateCard: rates},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.validateFreeAccess(); err == nil {
+				t.Fatalf("case %s should fail rate-card cross-validation", tc.name)
+			}
+		})
+	}
+}

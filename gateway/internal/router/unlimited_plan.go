@@ -82,12 +82,23 @@ const (
 	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat
 	// (coordinator billing.UnlimitedSlotsPerSeat).
 	unlimitedSlotsPerSeat = 5
+	// unlimitedMaxSeats is the most seats one subscription can have
+	// (coordinator billing.UnlimitedMaxAgents).
+	unlimitedMaxSeats = 5
 	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (5 seats x 5 streams).
-	unlimitedSlotsPerAccount = 25
+	unlimitedSlotsPerAccount = unlimitedMaxSeats * unlimitedSlotsPerSeat
 	// unlimitedMaxWaitersPerAccount bounds the requests one account can have
 	// queued for a busy slot (X-Wait-For-Slot); it stays fixed per account so
 	// open coordinator holds stay under its 2 x slots ceiling at every seat count.
 	unlimitedMaxWaitersPerAccount = 2
+	// unlimitedMaxPreAdmitProbesPerAccount bounds the concurrent pre-admit
+	// probes an account past its routed concurrency cap may run (each holds a
+	// global/model slot and a coordinator admit). It stays at the earlier
+	// 10 rather than following unlimitedSlotsPerAccount, so accounts with no
+	// Unlimited subscription cannot push more requests past their cap; a
+	// probe is released right after admit, so it does not limit in-flight
+	// Unlimited requests.
+	unlimitedMaxPreAdmitProbesPerAccount = 10
 	// unlimitedMaxPaceWaitersPerAccount bounds the requests one account can
 	// have held in the slow-lane wait at once; more get 429 at once.
 	// Tightened to 4 to protect connection limits under longer streaming holds.
@@ -848,6 +859,32 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 type unlimitedSlots struct {
 	mu       sync.Mutex
 	accounts map[string]*unlimitedAccountSlots
+	// inflight counts Unlimited requests holding a gateway-wide slot under
+	// router_backend.unlimited_max_inflight.
+	inflight int
+}
+
+// tryAcquireGatewayInflight takes one of max gateway-wide Unlimited slots
+// (max <= 0: no cap). The release is idempotent.
+func (u *unlimitedSlots) tryAcquireGatewayInflight(max int) (func(), bool) {
+	if max <= 0 {
+		return func() {}, true
+	}
+	u.mu.Lock()
+	if u.inflight >= max {
+		u.mu.Unlock()
+		return nil, false
+	}
+	u.inflight++
+	u.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u.mu.Lock()
+			u.inflight--
+			u.mu.Unlock()
+		})
+	}, true
 }
 
 type unlimitedPaceWaiter struct {
@@ -956,11 +993,12 @@ func (u *unlimitedSlots) unref(accountID string, a *unlimitedAccountSlots) {
 
 // tryAcquirePreAdmitProbe reserves a bounded pre-admit slot so an account whose
 // general routed concurrency is capped (e.g. free/instant or full PAYG) can
-// still probe coordinator admission for UnlimitedApplied up to unlimitedSlotsPerAccount concurrent checks.
+// still probe coordinator admission for UnlimitedApplied up to
+// unlimitedMaxPreAdmitProbesPerAccount concurrent checks.
 func (u *unlimitedSlots) tryAcquirePreAdmitProbe(accountID string) (func(), bool) {
 	a := u.ref(accountID)
 	u.mu.Lock()
-	if a.probing >= unlimitedSlotsPerAccount {
+	if a.probing >= unlimitedMaxPreAdmitProbesPerAccount {
 		u.mu.Unlock()
 		u.unref(accountID, a)
 		return nil, false

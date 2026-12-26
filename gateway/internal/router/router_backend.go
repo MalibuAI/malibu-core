@@ -4672,6 +4672,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		defer releaseUnlimited()
+		releaseUnlimitedInflight, inflightOK := s.unlimitedSlots.tryAcquireGatewayInflight(s.cfg.RouterBackend.UnlimitedMaxInflight)
+		if !inflightOK {
+			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Service temporarily unavailable. Please try again shortly.")
+			return true
+		}
+		defer releaseUnlimitedInflight()
 		rlLimit, rlRemaining = unlimitedLimit, unlimitedRemaining
 		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
 		resumeWait := slotWait

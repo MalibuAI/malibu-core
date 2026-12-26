@@ -1504,3 +1504,91 @@ func TestUnlimitedFiveSeatSlotCeiling(t *testing.T) {
 		t.Fatalf("inFlight after release = %d, want 0", got)
 	}
 }
+
+// The pre-admit probe bound stays at 10 per account, apart from the larger
+// Unlimited slot pool, so accounts past their routed cap gain no extra probes.
+func TestUnlimitedPreAdmitProbeBoundIsSeparateFromSlotPool(t *testing.T) {
+	if unlimitedMaxPreAdmitProbesPerAccount != 10 || unlimitedSlotsPerAccount != 25 {
+		t.Fatalf("probe bound = %d, slot pool = %d; want 10 and 25", unlimitedMaxPreAdmitProbesPerAccount, unlimitedSlotsPerAccount)
+	}
+	var u unlimitedSlots
+	var releases []func()
+	for i := 0; i < unlimitedMaxPreAdmitProbesPerAccount; i++ {
+		rel, ok := u.tryAcquirePreAdmitProbe("acct_probe")
+		if !ok {
+			t.Fatalf("probe %d denied", i+1)
+		}
+		releases = append(releases, rel)
+	}
+	if _, ok := u.tryAcquirePreAdmitProbe("acct_probe"); ok {
+		t.Fatal("probe past unlimitedMaxPreAdmitProbesPerAccount must be denied")
+	}
+	for _, rel := range releases {
+		rel()
+	}
+	u.mu.Lock()
+	left := len(u.accounts)
+	u.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("leaked probe entries: %d", left)
+	}
+}
+
+// The coordinator refuses an Unlimited admit at 2 x slots open holds
+// (billing.UnlimitedSlotsPerSeat, kept equal to unlimitedSlotsPerSeat), so a
+// full slot pool plus its bounded waiters must fit under that ceiling at every
+// seat count, or the gateway would see plan_slots_busy below its own limit.
+func TestUnlimitedSlotsAndWaitersFitCoordinatorCeiling(t *testing.T) {
+	for agents := 1; agents*unlimitedSlotsPerSeat <= unlimitedSlotsPerAccount; agents++ {
+		slots := unlimitedSlotLimit(agents)
+		if slots+unlimitedMaxWaitersPerAccount > 2*agents*unlimitedSlotsPerSeat {
+			t.Fatalf("agents=%d: %d slots + %d waiters exceed coordinator ceiling %d", agents, slots, unlimitedMaxWaitersPerAccount, 2*agents*unlimitedSlotsPerSeat)
+		}
+	}
+}
+
+// router_backend.unlimited_max_inflight caps Unlimited requests in flight on
+// the gateway across accounts: past it a request is closed at zero and gets
+// 503 unlimited_capacity_unavailable, and pay-as-you-go traffic still runs.
+func TestUnlimitedGatewayInflightCap(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	e.srv.cfg.RouterBackend.UnlimitedMaxInflight = 1
+	done := make(chan int, 1)
+	go func() { done <- e.do(unlimitedTestModel, "block", nil).Code }()
+	select {
+	case <-e.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first unlimited request did not reach the upstream")
+	}
+	rec := e.do(unlimitedTestModel, "second", nil)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "unlimited_capacity_unavailable") || rec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("over gateway Unlimited cap: %d %s %v", rec.Code, rec.Body.String(), rec.Header())
+	}
+	e.mu.Lock()
+	var capClose *routedBillingCloseRequest
+	for i := range e.closed {
+		if e.closed[i].SettleReason == "unlimited_capacity_unavailable" {
+			capClose = &e.closed[i]
+		}
+	}
+	e.mu.Unlock()
+	if capClose == nil || capClose.PromptTokens != 0 || capClose.CompletionTokens != 0 {
+		t.Fatalf("capped hold must be closed at zero, got %+v", capClose)
+	}
+	if rec := e.do(paygTestModel, "hi", nil); rec.Code != http.StatusOK {
+		t.Fatalf("PAYG under Unlimited cap: %d %s", rec.Code, rec.Body.String())
+	}
+	close(e.release)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("in-flight unlimited request: %d", code)
+	}
+	e.srv.unlimitedSlots.mu.Lock()
+	n := e.srv.unlimitedSlots.inflight
+	e.srv.unlimitedSlots.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("gateway Unlimited inflight after release = %d", n)
+	}
+	if rec := e.do(unlimitedTestModel, "after", nil); rec.Code != http.StatusOK {
+		t.Fatalf("unlimited after release: %d %s", rec.Code, rec.Body.String())
+	}
+}

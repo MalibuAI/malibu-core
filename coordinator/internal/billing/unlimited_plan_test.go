@@ -396,7 +396,7 @@ func TestUnlimitedCrossTierIdempotencyConcurrencyVideoAndReap(t *testing.T) {
 		t.Fatalf("video input must be excluded from Unlimited, got %v", err)
 	}
 	// Stale hold reaper settles an Unlimited hold at 0 credits while charging max bounds to usage.
-	if _, err := store.ReapStaleRoutedHolds(ctx, 2*time.Hour, 10, now.Add(4*time.Hour)); err != nil {
+	if _, err := store.ReapStaleRoutedHolds(ctx, 2*time.Hour, UnlimitedSlotsPerSeat*2, now.Add(4*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	stAfterReap, err := store.GetUnlimitedStatus(ctx, "acct_conc", now.Add(4*time.Hour))

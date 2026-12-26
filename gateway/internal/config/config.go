@@ -90,6 +90,12 @@ type RouterBackendConfig struct {
 	// At most MaxUnlimitedPaceMaxWaitSeconds: agent clients count the wait
 	// for response headers against a 5 minute idle timeout.
 	UnlimitedPaceMaxWaitSeconds int `yaml:"unlimited_pace_max_wait_s,omitempty" json:"unlimited_pace_max_wait_s,omitempty"`
+	// UnlimitedMaxInflight caps the Unlimited Plan requests in flight on this
+	// gateway across all accounts (0 = no cap, the default), so subscribers
+	// cannot fill the shared global/model slots paid traffic also needs. A
+	// request over the cap is closed at zero and answered 503
+	// unlimited_capacity_unavailable (Retry-After: 5).
+	UnlimitedMaxInflight int `yaml:"unlimited_max_inflight,omitempty" json:"unlimited_max_inflight,omitempty"`
 	// ImageModels are routed image-generation models (SPEC-006 §5.12).
 	ImageModels []RouterBackendImageModelConfig `yaml:"image_models,omitempty" json:"image_models,omitempty"`
 	// ImageMaxConcurrency caps image jobs in flight per gateway instance,
@@ -2417,6 +2423,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.DefaultOmittedMaxOutputTokens < 0 || rb.DefaultOmittedMaxOutputTokens > ModelMaxOutputTokensCeiling {
 		return fmt.Errorf("router_backend.default_omitted_max_output_tokens must be in [0, %d] (0 = default %d)", ModelMaxOutputTokensCeiling, DefaultRoutedOmittedMaxOutputTokens)
+	}
+	if rb.UnlimitedMaxInflight < 0 {
+		return fmt.Errorf("router_backend.unlimited_max_inflight must be >= 0 (0 = no cap)")
 	}
 	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
 		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)

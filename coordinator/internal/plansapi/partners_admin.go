@@ -3,6 +3,7 @@ package plansapi
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -11,11 +12,17 @@ import (
 	"github.com/rs/zerolog"
 )
 
+const (
+	maxWholesaleQueryBytes  = 8192
+	maxWholesaleQueryTokens = 200
+)
+
 // AdminPartnersPath is the operator-only resale partner API,
 // on the provider surface next to /admin/plans/*:
 //
 //	GET   /admin/partners                       list
 //	POST  /admin/partners                       create
+//	GET   /admin/partners/channel               read-only channel rollup
 //	PATCH /admin/partners/{code}                change terms
 //	GET   /admin/partners/{code}/statement      funnel + monthly share
 //	POST  /admin/partners/{code}/reconcile      attribute new accounts now (all partners)
@@ -24,11 +31,12 @@ const AdminPartnersPath = "/admin/partners"
 
 // PartnersAdminDeps injects coordinator dependencies.
 type PartnersAdminDeps struct {
-	OperatorKey      string
-	Store            *billing.Store
-	PayableAfterDays int
-	Logger           zerolog.Logger
-	Now              func() time.Time
+	OperatorKey       string
+	Store             *billing.Store
+	PayableAfterDays  int
+	WholesaleAccounts []billing.PartnerWholesaleAccountSpec
+	Logger            zerolog.Logger
+	Now               func() time.Time
 }
 
 // PartnersAdminHandler serves AdminPartnersPath.
@@ -42,6 +50,13 @@ func NewPartnersAdminHandler(deps PartnersAdminDeps) *PartnersAdminHandler {
 		deps.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &PartnersAdminHandler{deps: deps}
+}
+
+func (h *PartnersAdminHandler) now() time.Time {
+	if h.deps.Now != nil {
+		return h.deps.Now()
+	}
+	return time.Now().UTC()
 }
 
 type partnerCreateRequest struct {
@@ -84,11 +99,23 @@ func (h *PartnersAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	if len(parts) == 1 && parts[0] == "" {
 		parts = nil
 	}
+	first := ""
+	if len(parts) > 0 {
+		first = strings.ToLower(strings.TrimSpace(parts[0]))
+	}
 	switch {
 	case len(parts) == 0 && r.Method == http.MethodGet:
 		h.list(w, r)
 	case len(parts) == 0 && r.Method == http.MethodPost:
 		h.create(w, r)
+	// "channel" is a reserved GET-only route segment (rejected for new partners in
+	// billing.NormalizePartnerCode); operators must ensure no legacy partner row uses it.
+	case len(parts) == 1 && first == "channel" && r.Method == http.MethodGet:
+		h.channel(w, r)
+	case len(parts) == 1 && first == "channel":
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+	case len(parts) >= 2 && first == "channel":
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	case len(parts) == 1 && r.Method == http.MethodPatch:
 		h.update(w, r, parts[0])
 	case len(parts) == 2 && parts[1] == "statement" && r.Method == http.MethodGet:
@@ -152,6 +179,81 @@ func (h *PartnersAdminHandler) list(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"partners": ps})
 }
 
+func (h *PartnersAdminHandler) channel(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.deps.Store.GetPartner(r.Context(), "channel"); err == nil {
+		writeError(w, http.StatusConflict, "invalid_request_error", "partner_code_conflict", "Legacy partner row uses reserved code 'channel'; migrate it before using /admin/partners/channel")
+		return
+	} else if !errors.Is(err, billing.ErrPartnerNotFound) {
+		h.fail(w, err, "channel")
+		return
+	}
+	if len(r.URL.RawQuery) > maxWholesaleQueryBytes {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+		return
+	}
+	merged := make([]billing.PartnerWholesaleAccountSpec, 0, min(len(h.deps.WholesaleAccounts), billing.PartnerChannelMaxWholesaleAccounts))
+	seen := make(map[string]struct{}, min(len(h.deps.WholesaleAccounts), billing.PartnerChannelMaxWholesaleAccounts))
+	for _, spec := range h.deps.WholesaleAccounts {
+		id := strings.TrimSpace(spec.AccountID)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		spec.AccountID = id
+		seen[id] = struct{}{}
+		merged = append(merged, spec)
+	}
+	if len(merged) > billing.PartnerChannelMaxWholesaleAccounts {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Too many wholesale_accounts (max 50)")
+		return
+	}
+	if rawVals, ok := q["wholesale_accounts"]; ok {
+		tokens := 0
+		for _, raw := range rawVals {
+			if raw == "" {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+				return
+			}
+			rem := raw
+			for {
+				tok, rest, more := strings.Cut(rem, ",")
+				tok = strings.TrimSpace(tok)
+				tokens++
+				if tokens > maxWholesaleQueryTokens || tok == "" || !billing.ValidateWholesaleAccountID(tok) {
+					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+					return
+				}
+				if _, dup := seen[tok]; !dup {
+					if len(merged) >= billing.PartnerChannelMaxWholesaleAccounts {
+						writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Too many wholesale_accounts (max 50)")
+						return
+					}
+					seen[tok] = struct{}{}
+					merged = append(merged, billing.PartnerWholesaleAccountSpec{AccountID: tok})
+				}
+				if !more {
+					break
+				}
+				rem = rest
+			}
+		}
+	}
+	overview, err := h.deps.Store.PartnerChannelSummary(r.Context(), merged, h.now())
+	if err != nil {
+		if errors.Is(err, billing.ErrPartnerChannelInvalidWholesale) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts configuration or query parameter")
+			return
+		}
+		h.fail(w, err, "channel")
+		return
+	}
+	writeJSON(w, http.StatusOK, overview)
+}
+
 func (h *PartnersAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 	var req partnerCreateRequest
 	if !h.decode(w, r, &req) {
@@ -168,7 +270,7 @@ func (h *PartnersAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 	p, err := h.deps.Store.CreatePartner(r.Context(), billing.Partner{
 		Code: req.Code, AccountID: req.AccountID, UnlimitedShareBps: *req.UnlimitedShareBps,
 		AttributionTermDays: *req.AttributionTermDays, Enabled: enabled, Notes: req.Notes,
-	}, h.deps.Now())
+	}, h.now())
 	if err != nil {
 		h.fail(w, err, "create")
 		return
@@ -184,7 +286,7 @@ func (h *PartnersAdminHandler) update(w http.ResponseWriter, r *http.Request, co
 	}
 	p, err := h.deps.Store.UpdatePartner(r.Context(), code, billing.PartnerUpdate{
 		UnlimitedShareBps: req.UnlimitedShareBps, AttributionTermDays: req.AttributionTermDays, Enabled: req.Enabled, Notes: req.Notes,
-	}, h.deps.Now())
+	}, h.now())
 	if err != nil {
 		h.fail(w, err, "update")
 		return
@@ -194,7 +296,7 @@ func (h *PartnersAdminHandler) update(w http.ResponseWriter, r *http.Request, co
 }
 
 func (h *PartnersAdminHandler) statement(w http.ResponseWriter, r *http.Request, code string) {
-	st, err := h.deps.Store.PartnerStatementFor(r.Context(), code, h.deps.PayableAfterDays, h.deps.Now())
+	st, err := h.deps.Store.PartnerStatementFor(r.Context(), code, h.deps.PayableAfterDays, h.now())
 	if err != nil {
 		h.fail(w, err, "statement")
 		return
@@ -207,7 +309,7 @@ func (h *PartnersAdminHandler) reconcile(w http.ResponseWriter, r *http.Request,
 		h.fail(w, err, "reconcile")
 		return
 	}
-	res, err := h.deps.Store.ReconcilePartnerAttributions(r.Context(), h.deps.Now())
+	res, err := h.deps.Store.ReconcilePartnerAttributions(r.Context(), h.now())
 	if err != nil {
 		h.fail(w, err, "reconcile")
 		return
@@ -220,7 +322,7 @@ func (h *PartnersAdminHandler) payout(w http.ResponseWriter, r *http.Request, co
 	if !h.decode(w, r, &req) {
 		return
 	}
-	st, err := h.deps.Store.RecordPartnerPayout(r.Context(), code, req.Month, req.AmountCents, req.Reference, h.deps.PayableAfterDays, h.deps.Now())
+	st, err := h.deps.Store.RecordPartnerPayout(r.Context(), code, req.Month, req.AmountCents, req.Reference, h.deps.PayableAfterDays, h.now())
 	if err != nil {
 		h.fail(w, err, "payout")
 		return

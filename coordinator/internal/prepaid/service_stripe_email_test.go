@@ -128,10 +128,20 @@ func TestStripeCheckoutAndAutoRechargeFillCustomerEmail(t *testing.T) {
 	if svc.allowCustomerEmailFill("acct_cd", t0.Add(10*time.Minute+30*time.Second)) || !svc.allowCustomerEmailFill("acct_cd", t0.Add(11*time.Minute)) {
 		t.Fatal("1m failure cooldown mismatch")
 	}
-	for i := 0; i < stripeCustomerEmailMaxCache+5; i++ {
+	// At capacity with active entries, new fills are skipped instead of clearing active cooldowns.
+	for i := 0; i < stripeCustomerEmailMaxCache; i++ {
 		svc.allowCustomerEmailFill("acct_ev_"+strings.Repeat("x", i%4)+time.Duration(i).String(), t0.Add(20*time.Minute))
 	}
-	if len(svc.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
-		t.Fatalf("expected cache eviction below cap, got %d", len(svc.emailFillLastByAcct))
+	if svc.allowCustomerEmailFill("acct_overflow", t0.Add(20*time.Minute)) {
+		t.Fatal("expected full active cache to skip new fill instead of clearing")
+	}
+	if len(svc.emailFillUntilByAcct) != stripeCustomerEmailMaxCache {
+		t.Fatalf("expected active cache preserved at cap, got %d", len(svc.emailFillUntilByAcct))
+	}
+	if !svc.allowCustomerEmailFill("acct_overflow", t0.Add(31*time.Minute)) {
+		t.Fatal("expected expired entries to sweep out after cooldown")
+	}
+	if len(svc.emailFillUntilByAcct) != 1 {
+		t.Fatalf("expected expired entries evicted leaving 1 entry, got %d", len(svc.emailFillUntilByAcct))
 	}
 }

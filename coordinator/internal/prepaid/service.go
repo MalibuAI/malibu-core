@@ -197,9 +197,11 @@ type Service struct {
 	cardHoldReport      sync.Mutex
 	cardHoldsReportedAt time.Time
 	// emailFillCooldown limits best-effort Stripe customer email fills on
-	// auto-recharge PATCH so repeated empty PATCHes cannot amplify Stripe API calls.
-	emailFillCooldown   sync.Mutex
-	emailFillLastByAcct map[string]time.Time
+	// existing customers (repeat checkout and auto-recharge PATCH) so repeated
+	// requests cannot amplify Stripe API calls.
+	emailFillCooldown    sync.Mutex
+	emailFillUntilByAcct map[string]time.Time
+	emailFillLastSweep   time.Time
 }
 
 func New(cfg Config, store Store) *Service {

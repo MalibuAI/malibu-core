@@ -22,13 +22,20 @@ const (
 func TestUnlimitedSlotsArePerAccountAndBounded(t *testing.T) {
 	var u unlimitedSlots
 	ctx := context.Background()
-	r1, ok1 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
-	r2, ok2 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
-	if !ok1 || !ok2 {
-		t.Fatal("the first two slots must be free")
+	if unlimitedSlotsPerSeat != 5 {
+		t.Fatalf("unlimitedSlotsPerSeat = %d, want 5", unlimitedSlotsPerSeat)
 	}
+	held := make([]func(), 0, unlimitedSlotsPerSeat)
+	for i := 0; i < unlimitedSlotsPerSeat; i++ {
+		r, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
+		if !ok {
+			t.Fatalf("slot %d of %d must be free", i+1, unlimitedSlotsPerSeat)
+		}
+		held = append(held, r)
+	}
+	r1 := held[0]
 	if _, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0); ok {
-		t.Fatal("a third fail-fast request must be refused")
+		t.Fatal("a fail-fast request past the seat's slots must be refused")
 	}
 	if rb, ok := u.acquire(ctx, "b", unlimitedSlotsPerSeat, false, 0); !ok {
 		t.Fatal("another account has its own slots")
@@ -57,7 +64,9 @@ func TestUnlimitedSlotsArePerAccountAndBounded(t *testing.T) {
 	if !<-done {
 		t.Fatal("a waiting request must take a slot that frees up")
 	}
-	r2()
+	for _, r := range held[1:] {
+		r()
+	}
 	if n := u.inFlight("a"); n != 0 {
 		t.Fatalf("all slots must be free, got %d", n)
 	}
@@ -260,24 +269,24 @@ func TestUnlimitedSlotsFailFastAndDoNotBlockPAYG(t *testing.T) {
 	// account_concurrency 2: before this change two Unlimited agents filled
 	// the account's routed pool and blocked its pay-as-you-go calls.
 	e := newUnlimitedHarness(t, 2)
-	results := make(chan int, 2)
-	for range 2 {
+	results := make(chan int, unlimitedSlotsPerSeat)
+	for range unlimitedSlotsPerSeat {
 		go func() { results <- e.do(unlimitedTestModel, "block", nil).Code }()
 	}
-	for range 2 {
+	for range unlimitedSlotsPerSeat {
 		select {
 		case <-e.started:
 		case <-time.After(5 * time.Second):
 			t.Fatal("unlimited requests did not reach the upstream")
 		}
 	}
-	if n := e.srv.unlimitedSlots.inFlight("acct_unlimited"); n != 2 {
-		t.Fatalf("unlimited slots in flight = %d, want 2", n)
+	if n := e.srv.unlimitedSlots.inFlight("acct_unlimited"); n != unlimitedSlotsPerSeat {
+		t.Fatalf("unlimited slots in flight = %d, want %d", n, unlimitedSlotsPerSeat)
 	}
 
-	rec := e.do(unlimitedTestModel, "third", map[string]string{waitForSlotHeader: "false"})
+	rec := e.do(unlimitedTestModel, "sixth", map[string]string{waitForSlotHeader: "false"})
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") {
-		t.Fatalf("third unlimited request: %d %s, want 429 plan_slots_busy", rec.Code, rec.Body.String())
+		t.Fatalf("sixth unlimited request: %d %s, want 429 plan_slots_busy", rec.Code, rec.Body.String())
 	}
 	e.mu.Lock()
 	var busyClose *routedBillingCloseRequest
@@ -292,11 +301,11 @@ func TestUnlimitedSlotsFailFastAndDoNotBlockPAYG(t *testing.T) {
 	}
 
 	if rec := e.do(paygTestModel, "hi", nil); rec.Code != http.StatusOK {
-		t.Fatalf("pay-as-you-go call during two Unlimited agents: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("pay-as-you-go call during full Unlimited slots: %d %s", rec.Code, rec.Body.String())
 	}
 
 	close(e.release)
-	for range 2 {
+	for range unlimitedSlotsPerSeat {
 		if code := <-results; code != http.StatusOK {
 			t.Fatalf("blocked unlimited request finished with %d", code)
 		}
@@ -331,12 +340,20 @@ func TestUnlimitedAdmitLiftsFreeBoundsOnCoveredModelOnly(t *testing.T) {
 func TestUnlimitedWaiterCapFailsFast(t *testing.T) {
 	var u unlimitedSlots
 	ctx := context.Background()
-	r1, ok1 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
-	r2, ok2 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
-	if !ok1 || !ok2 {
-		t.Fatal("first two slots must be acquired")
+	held := make([]func(), 0, unlimitedSlotsPerSeat)
+	for i := 0; i < unlimitedSlotsPerSeat; i++ {
+		r, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
+		if !ok {
+			t.Fatalf("slot %d of %d must be acquired", i+1, unlimitedSlotsPerSeat)
+		}
+		held = append(held, r)
 	}
-	defer r2()
+	r1 := held[0]
+	defer func() {
+		for _, r := range held[1:] {
+			r()
+		}
+	}()
 	// Fill the 2-waiter queue.
 	waitDone := make(chan bool, 2)
 	for range 2 {
@@ -379,14 +396,16 @@ func TestUnlimitedWaiterCapFailsFast(t *testing.T) {
 
 func TestUnlimitedWaiterReleasesRoutedLeaseBeforeWaiting(t *testing.T) {
 	e := newUnlimitedHarness(t, 1)
-	e.srv.routerBackend.slots = newRoutedSlotPool(3, 0, 0)
+	// One routed slot more than the seat's Unlimited slots: the in-flight
+	// Unlimited requests hold all but one, which is left for the PAYG call.
+	e.srv.routerBackend.slots = newRoutedSlotPool(unlimitedSlotsPerSeat+1, 0, 0)
 	e.srv.modelSlotWait = 150 * time.Millisecond
 
-	slotRes := make(chan int, 2)
-	for range 2 {
+	slotRes := make(chan int, unlimitedSlotsPerSeat)
+	for range unlimitedSlotsPerSeat {
 		go func() { slotRes <- e.do(unlimitedTestModel, "block", nil).Code }()
 	}
-	for range 2 {
+	for range unlimitedSlotsPerSeat {
 		select {
 		case <-e.started:
 		case <-time.After(5 * time.Second):
@@ -394,9 +413,9 @@ func TestUnlimitedWaiterReleasesRoutedLeaseBeforeWaiting(t *testing.T) {
 		}
 	}
 
-	// Start a waiting 3rd Unlimited request; while it sleeps on unlimitedSlots,
+	// Start a waiting 6th Unlimited request; while it sleeps on unlimitedSlots,
 	// PAYG traffic must still succeed even with AccountConcurrency=1 and
-	// MaxConcurrency=3 because releaseSlot() freed globalSem/modelSem/acctInFlight.
+	// MaxConcurrency=6 because releaseSlot() freed globalSem/modelSem/acctInFlight.
 	waitCode := make(chan int, 1)
 	go func() {
 		waitCode <- e.do(unlimitedTestModel, "third-wait", nil).Code
@@ -422,7 +441,7 @@ func TestUnlimitedWaiterReleasesRoutedLeaseBeforeWaiting(t *testing.T) {
 	}
 
 	close(e.release)
-	for range 2 {
+	for range unlimitedSlotsPerSeat {
 		if code := <-slotRes; code != http.StatusOK {
 			t.Fatalf("blocked unlimited slot code=%d", code)
 		}
@@ -551,7 +570,7 @@ func TestUnlimitedCoordinatorPlanSlotsBusyMaps429WithHeaders(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") {
 		t.Fatalf("coordinator plan_slots_busy: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec.Header().Get("Retry-After") != "1" || rec.Header().Get("X-RateLimit-Limit-Requests") != "10" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" || rec.Header().Get("X-RateLimit-Reset-Requests") == "" {
+	if rec.Header().Get("Retry-After") != "1" || rec.Header().Get("X-RateLimit-Limit-Requests") != "25" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" || rec.Header().Get("X-RateLimit-Reset-Requests") == "" {
 		t.Fatalf("missing expected 429 rate-limit headers: %+v", rec.Header())
 	}
 }
@@ -1017,8 +1036,8 @@ func TestUnlimitedSlotsHonourLimitAndWakeWaiters(t *testing.T) {
 	if _, ok := u.acquire(ctx, "one", 1, false, 0); ok {
 		t.Fatal("a 1-agent account has one slot")
 	}
-	if unlimitedSlotLimit(0) != 2 || unlimitedSlotLimit(1) != 2 || unlimitedSlotLimit(2) != 4 || unlimitedSlotLimit(5) != 10 || unlimitedSlotLimit(9) != 10 {
-		t.Fatal("unlimitedSlotLimit must map seats*2 and clamp to 10")
+	if unlimitedSlotLimit(0) != 5 || unlimitedSlotLimit(1) != 5 || unlimitedSlotLimit(2) != 10 || unlimitedSlotLimit(5) != 25 || unlimitedSlotLimit(9) != 25 {
+		t.Fatal("unlimitedSlotLimit must map seats*5 and clamp to 25")
 	}
 	got := make(chan bool, 1)
 	go func() {
@@ -1038,13 +1057,15 @@ func TestUnlimitedSlotsHonourLimitAndWakeWaiters(t *testing.T) {
 	}
 }
 
-func TestUnlimitedOneSeatAdmitGetsTwoSlots(t *testing.T) {
+// A 1-seat account runs 5 concurrent Unlimited streams; the 6th gets 429
+// plan_slots_busy with X-RateLimit-Limit-Requests: 5.
+func TestUnlimitedOneSeatAdmitGetsFiveSlots(t *testing.T) {
 	e := newUnlimitedHarness(t, 4)
 	e.mu.Lock()
 	e.agents = 1
 	e.mu.Unlock()
-	first := make(chan int, 2)
-	for i := 0; i < 2; i++ {
+	first := make(chan int, unlimitedSlotsPerSeat)
+	for i := 0; i < unlimitedSlotsPerSeat; i++ {
 		go func() { first <- e.do(unlimitedTestModel, "block", nil).Code }()
 		select {
 		case <-e.started:
@@ -1052,13 +1073,16 @@ func TestUnlimitedOneSeatAdmitGetsTwoSlots(t *testing.T) {
 			t.Fatalf("request %d did not reach the upstream", i+1)
 		}
 	}
-	rec := e.do(unlimitedTestModel, "third", map[string]string{waitForSlotHeader: "false"})
+	if n := e.srv.unlimitedSlots.inFlight("acct_unlimited"); n != 5 {
+		t.Fatalf("unlimited slots in flight on 1 seat = %d, want 5", n)
+	}
+	rec := e.do(unlimitedTestModel, "sixth", map[string]string{waitForSlotHeader: "false"})
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") ||
-		rec.Header().Get("X-RateLimit-Limit-Requests") != "2" {
-		t.Fatalf("third request on 1 seat: %d %s %v", rec.Code, rec.Body.String(), rec.Header())
+		rec.Header().Get("X-RateLimit-Limit-Requests") != "5" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" {
+		t.Fatalf("sixth request on 1 seat: %d %s %v", rec.Code, rec.Body.String(), rec.Header())
 	}
 	close(e.release)
-	for i := 0; i < 2; i++ {
+	for i := 0; i < unlimitedSlotsPerSeat; i++ {
 		if code := <-first; code != http.StatusOK {
 			t.Fatalf("in-flight request: %d", code)
 		}
@@ -1383,7 +1407,7 @@ func (e *unlimitedHarness) doPath(path, body string, headers map[string]string) 
 // TestUnlimitedCoversChatMessagesAndResponsesAlike proves /v1/responses (and
 // /v1/messages) get the same Unlimited admission as /v1/chat/completions:
 // the gateway-owned traffic class upstream, the per-account slot pool of
-// 2 slots per agent, and the slow-lane pace wait.
+// 5 slots per agent, and the slow-lane pace wait.
 func TestUnlimitedCoversChatMessagesAndResponsesAlike(t *testing.T) {
 	for _, ep := range unlimitedEndpointBodies {
 		t.Run(ep.name+"/traffic_class_and_pace", func(t *testing.T) {
@@ -1427,8 +1451,8 @@ func TestUnlimitedCoversChatMessagesAndResponsesAlike(t *testing.T) {
 			e.mu.Lock()
 			e.agents = 1
 			e.mu.Unlock()
-			first := make(chan int, 2)
-			for i := 0; i < 2; i++ {
+			first := make(chan int, unlimitedSlotsPerSeat)
+			for i := 0; i < unlimitedSlotsPerSeat; i++ {
 				go func() { first <- e.doPath(ep.path, ep.body(unlimitedTestModel, "block"), nil).Code }()
 				select {
 				case <-e.started:
@@ -1436,12 +1460,12 @@ func TestUnlimitedCoversChatMessagesAndResponsesAlike(t *testing.T) {
 					t.Fatalf("%s request %d did not reach the upstream", ep.path, i+1)
 				}
 			}
-			rec := e.doPath(ep.path, ep.body(unlimitedTestModel, "third"), map[string]string{waitForSlotHeader: "false"})
+			rec := e.doPath(ep.path, ep.body(unlimitedTestModel, "sixth"), map[string]string{waitForSlotHeader: "false"})
 			if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") {
-				t.Fatalf("%s third request on 1 agent (2 slots): %d %s", ep.path, rec.Code, rec.Body.String())
+				t.Fatalf("%s sixth request on 1 agent (5 slots): %d %s", ep.path, rec.Code, rec.Body.String())
 			}
 			close(e.release)
-			for i := 0; i < 2; i++ {
+			for i := 0; i < unlimitedSlotsPerSeat; i++ {
 				if code := <-first; code != http.StatusOK {
 					t.Fatalf("%s in-flight request: %d", ep.path, code)
 				}
@@ -1451,32 +1475,120 @@ func TestUnlimitedCoversChatMessagesAndResponsesAlike(t *testing.T) {
 }
 
 func TestUnlimitedFiveSeatSlotCeiling(t *testing.T) {
-	if got := unlimitedSlotLimit(5); got != 10 {
-		t.Fatalf("unlimitedSlotLimit(5) = %d, want 10", got)
+	if got := unlimitedSlotLimit(5); got != 25 {
+		t.Fatalf("unlimitedSlotLimit(5) = %d, want 25", got)
 	}
-	if got := unlimitedSlotLimit(6); got != 10 {
-		t.Fatalf("unlimitedSlotLimit(6) = %d, want clamped 10", got)
+	if got := unlimitedSlotLimit(6); got != 25 {
+		t.Fatalf("unlimitedSlotLimit(6) = %d, want clamped 25", got)
 	}
 	var u unlimitedSlots
 	ctx := context.Background()
 	var releases []func()
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 25; i++ {
 		rel, rem, ok := u.acquireWithRemaining(ctx, "acct_five", unlimitedSlotLimit(5), false, 0)
 		if !ok {
-			t.Fatalf("slot %d of 10 denied", i+1)
+			t.Fatalf("slot %d of 25 denied", i+1)
 		}
-		if rem != 9-i {
-			t.Fatalf("slot %d remaining = %d, want %d", i+1, rem, 9-i)
+		if rem != 24-i {
+			t.Fatalf("slot %d remaining = %d, want %d", i+1, rem, 24-i)
 		}
 		releases = append(releases, rel)
 	}
 	if _, _, ok := u.acquireWithRemaining(ctx, "acct_five", unlimitedSlotLimit(6), false, 0); ok {
-		t.Fatal("11th concurrent slot must be denied even when agents=6")
+		t.Fatal("26th concurrent slot must be denied even when agents=6")
 	}
 	for _, rel := range releases {
 		rel()
 	}
 	if got := u.inFlight("acct_five"); got != 0 {
 		t.Fatalf("inFlight after release = %d, want 0", got)
+	}
+}
+
+// The pre-admit probe bound stays at 10 per account, apart from the larger
+// Unlimited slot pool, so accounts past their routed cap gain no extra probes.
+func TestUnlimitedPreAdmitProbeBoundIsSeparateFromSlotPool(t *testing.T) {
+	if unlimitedMaxPreAdmitProbesPerAccount != 10 || unlimitedSlotsPerAccount != 25 {
+		t.Fatalf("probe bound = %d, slot pool = %d; want 10 and 25", unlimitedMaxPreAdmitProbesPerAccount, unlimitedSlotsPerAccount)
+	}
+	var u unlimitedSlots
+	var releases []func()
+	for i := 0; i < unlimitedMaxPreAdmitProbesPerAccount; i++ {
+		rel, ok := u.tryAcquirePreAdmitProbe("acct_probe")
+		if !ok {
+			t.Fatalf("probe %d denied", i+1)
+		}
+		releases = append(releases, rel)
+	}
+	if _, ok := u.tryAcquirePreAdmitProbe("acct_probe"); ok {
+		t.Fatal("probe past unlimitedMaxPreAdmitProbesPerAccount must be denied")
+	}
+	for _, rel := range releases {
+		rel()
+	}
+	u.mu.Lock()
+	left := len(u.accounts)
+	u.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("leaked probe entries: %d", left)
+	}
+}
+
+// The coordinator refuses an Unlimited admit at 2 x slots open holds
+// (billing.UnlimitedSlotsPerSeat, kept equal to unlimitedSlotsPerSeat), so a
+// full slot pool plus its bounded waiters must fit under that ceiling at every
+// seat count, or the gateway would see plan_slots_busy below its own limit.
+func TestUnlimitedSlotsAndWaitersFitCoordinatorCeiling(t *testing.T) {
+	for agents := 1; agents*unlimitedSlotsPerSeat <= unlimitedSlotsPerAccount; agents++ {
+		slots := unlimitedSlotLimit(agents)
+		if slots+unlimitedMaxWaitersPerAccount > 2*agents*unlimitedSlotsPerSeat {
+			t.Fatalf("agents=%d: %d slots + %d waiters exceed coordinator ceiling %d", agents, slots, unlimitedMaxWaitersPerAccount, 2*agents*unlimitedSlotsPerSeat)
+		}
+	}
+}
+
+// router_backend.unlimited_max_inflight caps Unlimited requests in flight on
+// the gateway across accounts: past it a request is closed at zero and gets
+// 503 unlimited_capacity_unavailable, and pay-as-you-go traffic still runs.
+func TestUnlimitedGatewayInflightCap(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	e.srv.cfg.RouterBackend.UnlimitedMaxInflight = 1
+	done := make(chan int, 1)
+	go func() { done <- e.do(unlimitedTestModel, "block", nil).Code }()
+	select {
+	case <-e.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first unlimited request did not reach the upstream")
+	}
+	rec := e.do(unlimitedTestModel, "second", nil)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "unlimited_capacity_unavailable") || rec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("over gateway Unlimited cap: %d %s %v", rec.Code, rec.Body.String(), rec.Header())
+	}
+	e.mu.Lock()
+	var capClose *routedBillingCloseRequest
+	for i := range e.closed {
+		if e.closed[i].SettleReason == "unlimited_capacity_unavailable" {
+			capClose = &e.closed[i]
+		}
+	}
+	e.mu.Unlock()
+	if capClose == nil || capClose.PromptTokens != 0 || capClose.CompletionTokens != 0 {
+		t.Fatalf("capped hold must be closed at zero, got %+v", capClose)
+	}
+	if rec := e.do(paygTestModel, "hi", nil); rec.Code != http.StatusOK {
+		t.Fatalf("PAYG under Unlimited cap: %d %s", rec.Code, rec.Body.String())
+	}
+	close(e.release)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("in-flight unlimited request: %d", code)
+	}
+	e.srv.unlimitedSlots.mu.Lock()
+	n := e.srv.unlimitedSlots.inflight
+	e.srv.unlimitedSlots.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("gateway Unlimited inflight after release = %d", n)
+	}
+	if rec := e.do(unlimitedTestModel, "after", nil); rec.Code != http.StatusOK {
+		t.Fatalf("unlimited after release: %d %s", rec.Code, rec.Body.String())
 	}
 }

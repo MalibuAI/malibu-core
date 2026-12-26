@@ -540,7 +540,11 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		}
 		customerID = bound.StripeCustomerID
 	}
-	_ = s.fillStripeCustomerEmail(stripeCtx, accountID, customerID, BuyerEmailFromHeader(r))
+	if email := BuyerEmailFromHeader(r); email != "" && (!exists || s.allowCustomerEmailFill(accountID, s.now().UTC())) {
+		if err := s.fillStripeCustomerEmail(stripeCtx, accountID, customerID, email); err != nil && exists {
+			s.shortenCustomerEmailCooldown(accountID, s.now().UTC())
+		}
+	}
 
 	successURL, cancelURL := s.deriveCheckoutRedirectURLs(r)
 	stripeReq := stripeCheckoutReq{

@@ -252,11 +252,12 @@ func (s *Service) VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.Prom
 const BuyerEmailHeader = "X-MacProvider-Buyer-Email"
 
 const (
-	buyerEmailMaxLen                = 254
-	stripeCustomerEmailTimeout      = 3 * time.Second
-	stripeCustomerEmailCooldown     = 10 * time.Minute
-	stripeCustomerEmailFailCooldown = 1 * time.Minute
-	stripeCustomerEmailMaxCache     = 4096
+	buyerEmailMaxLen                 = 254
+	stripeCustomerEmailTimeout       = 3 * time.Second
+	stripeCustomerEmailCooldown      = 10 * time.Minute
+	stripeCustomerEmailFailCooldown  = 1 * time.Minute
+	stripeCustomerEmailSweepInterval = 10 * time.Second
+	stripeCustomerEmailMaxCache      = 4096
 )
 
 // BuyerEmailFromHeader returns the validated single buyer email header, or "".
@@ -282,37 +283,42 @@ func BuyerEmailFromHeader(r *http.Request) string {
 }
 
 // allowCustomerEmailFill enforces a bounded per-account cooldown for
-// best-effort Stripe email backfills on auto-recharge PATCH requests.
+// best-effort Stripe email backfills on existing customers. When full of
+// active entries, it refuses new best-effort fills instead of clearing active
+// cooldowns, and rate-limits sweeps to stripeCustomerEmailSweepInterval.
 func (s *Service) allowCustomerEmailFill(accountID string, now time.Time) bool {
 	s.emailFillCooldown.Lock()
 	defer s.emailFillCooldown.Unlock()
-	if s.emailFillLastByAcct == nil {
-		s.emailFillLastByAcct = map[string]time.Time{}
+	if s.emailFillUntilByAcct == nil {
+		s.emailFillUntilByAcct = map[string]time.Time{}
 	}
-	if last, ok := s.emailFillLastByAcct[accountID]; ok && now.Before(last) {
+	if until, ok := s.emailFillUntilByAcct[accountID]; ok && now.Before(until) {
 		return false
 	}
-	if len(s.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
-		for k, until := range s.emailFillLastByAcct {
-			if !now.Before(until) {
-				delete(s.emailFillLastByAcct, k)
+	if len(s.emailFillUntilByAcct) >= stripeCustomerEmailMaxCache {
+		if now.Sub(s.emailFillLastSweep) >= stripeCustomerEmailSweepInterval {
+			s.emailFillLastSweep = now
+			for k, until := range s.emailFillUntilByAcct {
+				if !now.Before(until) {
+					delete(s.emailFillUntilByAcct, k)
+				}
 			}
 		}
-		if len(s.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
-			clear(s.emailFillLastByAcct)
+		if len(s.emailFillUntilByAcct) >= stripeCustomerEmailMaxCache {
+			return false
 		}
 	}
-	s.emailFillLastByAcct[accountID] = now.Add(stripeCustomerEmailCooldown)
+	s.emailFillUntilByAcct[accountID] = now.Add(stripeCustomerEmailCooldown)
 	return true
 }
 
 // shortenCustomerEmailCooldown lowers an account's cooldown after a transient
-// fill error so a later PATCH can retry sooner without amplifying Stripe calls.
+// fill error so a later retry can run sooner without amplifying Stripe calls.
 func (s *Service) shortenCustomerEmailCooldown(accountID string, now time.Time) {
 	s.emailFillCooldown.Lock()
 	defer s.emailFillCooldown.Unlock()
-	if _, ok := s.emailFillLastByAcct[accountID]; ok {
-		s.emailFillLastByAcct[accountID] = now.Add(stripeCustomerEmailFailCooldown)
+	if _, ok := s.emailFillUntilByAcct[accountID]; ok {
+		s.emailFillUntilByAcct[accountID] = now.Add(stripeCustomerEmailFailCooldown)
 	}
 }
 
@@ -436,7 +442,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 		}
 		customerID = bound.StripeCustomerID
 	}
-	s.fillStripeCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
+	_ = s.fillStripeCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	expiresAtUnix := s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix()
 	if resv != nil && resv.ExpiresAtUTC != "" {
 		if exp, parseErr := time.Parse(time.RFC3339Nano, resv.ExpiresAtUTC); parseErr == nil {

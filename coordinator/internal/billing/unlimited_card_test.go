@@ -108,7 +108,7 @@ func TestUnlimitedSeatInvoiceAddsSiblingsAndRefundsEndThem(t *testing.T) {
 	mid := uDy(now, 15)
 	st, err := s.MintUnlimitedSeatInvoice(ctx, uSeatInv("is2", "ss1", "as", "ps2", 2, UnlimitedMonthlyCentsPerSeat/2), mid)
 	ok(t, err)
-	if !st.Active || st.Agents != 2 || st.MaxConcurrentSlots != 4 || st.SubscriptionSeats != 2 {
+	if !st.Active || st.Agents != 2 || st.MaxConcurrentSlots != 2*UnlimitedSlotsPerSeat || st.SubscriptionSeats != 2 {
 		t.Fatalf("after seat invoice: %+v", st)
 	}
 	// Replay is a no-op.

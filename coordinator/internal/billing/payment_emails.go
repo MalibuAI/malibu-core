@@ -176,10 +176,10 @@ func doneBatch(rawCount, batchLimit, wantLimit int, lastTS string, out []RecentP
 }
 
 func prepaidEventsSQL() string {
-	branch := func(col, cond string) string {
-		return `SELECT p.payer,p.nonce,p.account_id,p.amount_credits,p.tx_hash,p.` + col + ` AS occurred_at_utc,COALESCE(sp.source,'') FROM prepaid_payments p LEFT JOIN prepaid_stripe_payments sp ON p.payer='stripe' AND p.nonce LIKE 'tx:stripe:%' AND sp.payment_intent_id=substr(p.nonce,11) WHERE p.status='credited' AND ` + cond + ` AND p.` + col + `>=?1 AND p.` + col + `<=?2 AND p.amount_credits>0 AND (?4=0 OR p.` + col + `>?5 OR (p.` + col + `=?5 AND (p.payer>?6 OR (p.payer=?6 AND p.nonce>?7)))) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND sp.credited_credits>0 AND sp.refunded_credits>=sp.credited_credits) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id=p.account_id AND d.payment_intent_id=sp.payment_intent_id AND d.status IN ('open','lost')))`
+	b := func(c, w string) string {
+		return `SELECT p.payer,p.nonce,p.account_id,p.amount_credits,p.tx_hash,p.` + c + ` AS occurred_at_utc,COALESCE(sp.source,'') FROM prepaid_payments p LEFT JOIN prepaid_stripe_payments sp ON p.payer='stripe' AND p.nonce LIKE 'tx:stripe:%' AND sp.payment_intent_id=substr(p.nonce,11) WHERE p.status='credited' AND ` + w + ` AND p.` + c + `>=?1 AND p.` + c + `<=?2 AND p.amount_credits>0 AND (?4=0 OR p.` + c + `>?5 OR (p.` + c + `=?5 AND (p.payer>?6 OR (p.payer=?6 AND p.nonce>?7)))) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND sp.credited_credits>0 AND sp.refunded_credits>=sp.credited_credits) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id=p.account_id AND d.payment_intent_id=sp.payment_intent_id AND d.status IN ('open','lost')))`
 	}
-	return branch("closed_at_utc", "p.closed_at_utc IS NOT NULL AND p.closed_at_utc<>''") + ` UNION ALL ` + branch("created_at_utc", "(p.closed_at_utc IS NULL OR p.closed_at_utc='')") + ` ORDER BY occurred_at_utc ASC,payer ASC,nonce ASC LIMIT ?3`
+	return b("closed_at_utc", "p.closed_at_utc IS NOT NULL AND p.closed_at_utc<>''") + ` UNION ALL ` + b("created_at_utc", "(p.closed_at_utc IS NULL OR p.closed_at_utc='')") + ` ORDER BY occurred_at_utc ASC,payer ASC,nonce ASC LIMIT ?3`
 }
 
 func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, error) {

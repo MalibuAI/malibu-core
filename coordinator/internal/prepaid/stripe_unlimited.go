@@ -252,20 +252,13 @@ func (s *Service) VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.Prom
 const BuyerEmailHeader = "X-MacProvider-Buyer-Email"
 
 const (
-	// buyerEmailMaxLen caps the forwarded buyer email length (RFC 5321).
-	buyerEmailMaxLen = 254
-	// stripeCustomerEmailTimeout bounds the best-effort email fill so a slow
-	// Stripe cannot use up the gateway's timeout before the session exists.
-	stripeCustomerEmailTimeout = 3 * time.Second
-	// stripeCustomerEmailCooldown bounds auto-recharge PATCH email backfill
-	// calls per account so repeated PATCHes cannot amplify Stripe API traffic.
+	buyerEmailMaxLen            = 254
+	stripeCustomerEmailTimeout  = 3 * time.Second
 	stripeCustomerEmailCooldown = 10 * time.Minute
 	stripeCustomerEmailMaxCache = 4096
 )
 
-// BuyerEmailFromHeader returns the single, well-formed buyer email the
-// gateway sent, or "" when there is none or it is malformed. A bad value
-// never blocks checkout or auto-recharge.
+// BuyerEmailFromHeader returns the validated single buyer email header, or "".
 func BuyerEmailFromHeader(r *http.Request) string {
 	vals := r.Header.Values(BuyerEmailHeader)
 	if len(vals) != 1 {

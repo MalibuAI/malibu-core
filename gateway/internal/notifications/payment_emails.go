@@ -14,11 +14,12 @@ import (
 )
 
 const (
-	paymentEmailsInitialDelay  = 30 * time.Second
-	paymentEmailsFetchLimit    = 100
-	paymentEmailsMaxPages      = 50
-	paymentEmailsFinishTimeout = 5 * time.Second
-	resendMaxIdempotencyKeyLen = 256
+	paymentEmailsInitialDelay        = 30 * time.Second
+	paymentEmailsFetchLimit          = 100
+	paymentEmailsMaxPages            = 50
+	paymentEmailsMaxConsecutiveTrans = 3
+	paymentEmailsFinishTimeout       = 5 * time.Second
+	resendMaxIdempotencyKeyLen       = 256
 )
 
 // PaymentEvent is one non-PII payment returned by /internal/billing/recent-payment-events.
@@ -137,7 +138,7 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 	}
 	maxAge := r.cfg.PaymentEmailsMaxAgeOrDefault()
 	interval := time.Second / time.Duration(r.cfg.RateLimitPerSec)
-	attempted, afterTS, afterID := false, "", ""
+	attempted, consecTrans, afterTS, afterID := false, 0, "", ""
 	for range paymentEmailsMaxPages {
 		events, err := r.fetcher(ctx, maxAge, paymentEmailsFetchLimit, afterTS, afterID)
 		if err != nil || len(events) == 0 {
@@ -189,9 +190,13 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 				}
 			}
 			attempted = true
-			if err := r.sendOne(ctx, ev, tmpl, subj, htmlBody, textBody, occurredAt.UTC().Format("2006-01-02"), rec.Email, &res); err != nil {
+			if err := r.sendOne(ctx, ev, tmpl, subj, htmlBody, textBody, occurredAt.UTC().Format("2006-01-02"), rec.Email, &res, &consecTrans); err != nil {
 				if errors.Is(err, ErrProviderStop) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || (r.paused != nil && r.paused()) {
 					return res, err
+				}
+				if consecTrans >= paymentEmailsMaxConsecutiveTrans {
+					slog.Warn("payment confirmation pass stopping after repeated transient failures", "count", consecTrans)
+					return res, nil
 				}
 				slog.Warn("payment confirmation skipped after per-event error", "event_id", ev.EventID, "template", tmpl, "error", err)
 				continue
@@ -209,7 +214,7 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 	return res, nil
 }
 
-func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl, subj, htmlBody, textBody, dayUTC, toEmail string, res *PaymentEmailResult) error {
+func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl, subj, htmlBody, textBody, dayUTC, toEmail string, res *PaymentEmailResult, consecTrans *int) error {
 	if r.writeGuard != nil {
 		leave, admitted := r.writeGuard()
 		if !admitted {
@@ -253,11 +258,16 @@ func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl,
 		}
 		if errors.Is(err, ErrTransientSend) {
 			r.releaseClaim(ctx, ev.EventID, tmpl)
+			*consecTrans++
+			if *consecTrans >= paymentEmailsMaxConsecutiveTrans {
+				return err
+			}
 			return nil
 		}
 		r.finish(ctx, ev.EventID, tmpl, storage.EmailStatusFailed, "")
 		return nil
 	}
+	*consecTrans = 0
 	res.Sent++
 	r.finish(ctx, ev.EventID, tmpl, storage.EmailStatusSent, msgID)
 	return nil

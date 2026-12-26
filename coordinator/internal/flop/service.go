@@ -535,7 +535,7 @@ func (s *Service) Refresh(parent context.Context) error {
 
 	prevRanks := s.previousRankMap()
 	staleAfter := now.Add(s.cfg.RefreshInterval)
-	payload := BuildLeaderboardPayload(miners, gates, totals, prevRanks, now, staleAfter)
+	payload := BuildLeaderboardPayloadWithPolicy(miners, gates, totals, prevRanks, now, staleAfter, *s.cfg.ScoringPolicy)
 	payload.Sources = sources
 
 	weights := make([]RoutingWeightEntry, 0, len(miners))

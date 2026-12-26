@@ -207,12 +207,19 @@ func hardenedClientCopy(client *http.Client) (*http.Client, error) {
 	case *http.Transport:
 		trCopy := tr.Clone()
 		trCopy.Proxy = nil
+		trCopy.DialTLSContext = nil
+		trCopy.DialTLS = nil
 		trCopy.DialContext = publicOnlyDialContext(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second})
 		if trCopy.TLSClientConfig == nil {
 			trCopy.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		} else if trCopy.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		} else {
 			tlsCfg := trCopy.TLSClientConfig.Clone()
-			tlsCfg.MinVersion = tls.VersionTLS12
+			tlsCfg.InsecureSkipVerify = false
+			tlsCfg.RootCAs = nil
+			tlsCfg.ServerName = ""
+			if tlsCfg.MinVersion < tls.VersionTLS12 {
+				tlsCfg.MinVersion = tls.VersionTLS12
+			}
 			trCopy.TLSClientConfig = tlsCfg
 		}
 		cp.Transport = trCopy

@@ -527,7 +527,8 @@ func isNewcomerMiner(m ParsedMiner, historyDays int, now time.Time) bool {
 	return false
 }
 
-// BuildLeaderboardPayload assembles the strictly public anonymized LeaderboardPayload.
+// BuildLeaderboardPayload assembles the strictly public anonymized LeaderboardPayload
+// using DefaultScoringPolicy.
 func BuildLeaderboardPayload(
 	miners []ParsedMiner,
 	gates map[string]GateResult,
@@ -535,6 +536,20 @@ func BuildLeaderboardPayload(
 	prevRanks map[string]int,
 	now time.Time,
 	staleAfter time.Time,
+) *LeaderboardPayload {
+	return BuildLeaderboardPayloadWithPolicy(miners, gates, totals, prevRanks, now, staleAfter, DefaultScoringPolicy())
+}
+
+// BuildLeaderboardPayloadWithPolicy assembles the strictly public anonymized
+// LeaderboardPayload with Methodology accurately reflecting the active ScoringPolicy.
+func BuildLeaderboardPayloadWithPolicy(
+	miners []ParsedMiner,
+	gates map[string]GateResult,
+	totals SeasonTotals,
+	prevRanks map[string]int,
+	now time.Time,
+	staleAfter time.Time,
+	policy ScoringPolicy,
 ) *LeaderboardPayload {
 	now = now.UTC()
 	staleAfter = staleAfter.UTC()
@@ -668,6 +683,15 @@ func BuildLeaderboardPayload(
 	highlights := buildHighlights(rows)
 	race := buildSprintRace(rows, pubBySS58, totals.DailyByPubkey, now)
 
+	policyVer := policy.Version
+	if policyVer == "" {
+		policyVer = DefaultPolicyVersion
+	}
+	antiWashDesc := "Requires 0 slashes/disputes/fraud/degraded/voided, Sybil/closed-loop exclusion (FLOPMesh network-map), no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion; Firstset requires keyBinding=bound, status=ok, active=true, calibration leaseActive & >=8 jobs & >=25,000 GFLOPS, stake>=1,000 FLOP, ready24h>=0.20, live7d>=0.20, settled>=1, settle_rate>=0.15, forceOpenExpired/channelsOpened<0.70 (no_offers or minEscrow>25 apply 0.75x multiplier); FLOPMesh-only miners with signed_offer=true, cap_gflops>=25,000, ready=true, valid public HTTPS endpoint are displayed as external_unverified with neutral 0.80 defaults and earn 0 passive ledger points (directory-only miners are never eligible)"
+	if !policy.CongestionPenalize && !policy.AllowExternalSigned {
+		antiWashDesc = "Strict mode (flop-pioneer-v1): requires keyBinding=bound, status=ok, active=true, offers>=1, minEscrow<=25 FLOP, 0 slashes/disputes/fraud/degraded/voided, calibration leaseActive & >=8 jobs & >=25,000 GFLOPS, stake>=1,000 FLOP, ready24h>=0.80, live7d>=0.70, settled>=10, settle_rate>=0.55, forceOpenExpired/channelsOpened<0.70, no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion"
+	}
+
 	return &LeaderboardPayload{
 		Campaign:          CampaignName,
 		GeneratedAt:       now.Format(time.RFC3339),
@@ -681,13 +705,13 @@ func BuildLeaderboardPayload(
 		EligibleCount:     summary.EligibleMiners,
 		ActiveBridgeCount: summary.ActiveBridgeMiners,
 		Methodology: Methodology{
-			Version:            DefaultPolicyVersion,
+			Version:            policyVer,
 			DailyPassiveBudget: "1,500.000000 pts/day (1 pt = 1,000,000 points_micro)",
 			EstablishedSplit:   "90% established miners (>14d) / 10% newcomers (<=14d)",
 			MinerCaps:          "5.0 pts/day and 150.0 pts/season per miner",
 			ClusterCaps:        "10.0 pts/day per host IP/tailnet; min(25.0, 10.0*sqrt(clean_ips)) pts/day and 300.0 pts/season per org_cluster",
 			ActiveTiers:        "0x passive only; 5x Play 1 FLOP bridge routed executions; 10x native malibu-node SPEC-022 verified executions",
-			AntiWashGates:      "Requires 0 slashes/disputes/fraud/degraded/voided, Sybil/closed-loop exclusion (FLOPMesh network-map), no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion; Firstset requires keyBinding=bound, status=ok, active=true, calibration leaseActive & >=8 jobs & >=25,000 GFLOPS, stake>=1,000 FLOP, ready24h>=0.20, live7d>=0.20, settled>=1, settle_rate>=0.15, forceOpenExpired/channelsOpened<0.70 (no_offers or minEscrow>25 apply 0.75x multiplier); FLOPMesh/directory-only verified miners require cap_gflops>=25,000, ready=true, valid HTTPS endpoint using neutral 0.80 uptime/settle defaults",
+			AntiWashGates:      antiWashDesc,
 			PrivacyBoundary:    "Public leaderboard never exposes raw IP addresses, endpoint URLs, or GitHub user IDs",
 		},
 	}

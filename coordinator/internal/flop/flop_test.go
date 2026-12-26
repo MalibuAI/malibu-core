@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -324,14 +326,24 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		t.Fatalf("expected public https URL to pass validation: %v", err)
 	}
 	// Verify hardenedClientCopy blocks redirects to private IPs even for custom HTTP clients,
-	// and rejects arbitrary RoundTrippers whose dial path cannot be hardened.
-	customClient := &http.Client{Transport: &http.Transport{}}
+	// strips DialTLSContext/InsecureSkipVerify overrides, and rejects arbitrary RoundTrippers.
+	customClient := &http.Client{Transport: &http.Transport{
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, nil },
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // test verifies hardenedClientCopy clears it
+			MinVersion:         tls.VersionTLS10,
+		},
+	}}
 	hardened, err := hardenedClientCopy(customClient)
 	if err != nil {
 		t.Fatalf("hardenedClientCopy(*http.Transport) unexpected err: %v", err)
 	}
 	if customClient.CheckRedirect != nil {
 		t.Fatal("hardenedClientCopy must not mutate caller client")
+	}
+	ht := hardened.Transport.(*http.Transport)
+	if ht.DialTLSContext != nil || ht.DialTLS != nil || ht.TLSClientConfig.InsecureSkipVerify || ht.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("hardened transport failed to strip DialTLS/InsecureSkipVerify/old TLS: %+v", ht.TLSClientConfig)
 	}
 	badRedirReq, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/secret", nil)
 	if err := hardened.CheckRedirect(badRedirReq, []*http.Request{badRedirReq}); err == nil {
@@ -442,7 +454,13 @@ func TestPassiveAllocationCapsAndPrivacy(t *testing.T) {
 	// must bound subsequent awards AND exclude already-paid miners from consuming budget twice.
 	priorSpent := DailyPassiveBudgetMicro - 1_000_000
 	alreadyPaidPub := parsedLow[0].PubkeyHex
-	unpaidPub := parsedLow[1].PubkeyHex
+	// Pick the lexicographically smallest unpaid pubkey (allocation iterates in pubkeyHex order).
+	unpaidPub := ""
+	for _, pm := range parsedLow[1:] {
+		if unpaidPub == "" || pm.PubkeyHex < unpaidPub {
+			unpaidPub = pm.PubkeyHex
+		}
+	}
 	allocRem := AllocateDailyPassiveMicro(parsedLow, gatesLow, map[string]int{}, SeasonTotals{
 		PassiveTodayByPubkey: map[string]int64{alreadyPaidPub: priorSpent},
 	}, now)
@@ -450,7 +468,7 @@ func TestPassiveAllocationCapsAndPrivacy(t *testing.T) {
 		t.Fatalf("already-paid miner received duplicate allocation %d", allocRem[alreadyPaidPub])
 	}
 	if allocRem[unpaidPub] == 0 {
-		t.Fatal("expected unpaid miner to receive remaining budget without already-paid miner consuming it")
+		t.Fatal("expected lexicographically first unpaid miner to receive remaining budget without already-paid miner consuming it")
 	}
 	var remTotal int64
 	for _, v := range allocRem {

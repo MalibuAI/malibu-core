@@ -26,8 +26,10 @@ const (
 	DefaultPolicyVersion = "flop-pioneer-v2"
 	// StrictPolicyVersion identifies the strict non-congestion scoring policy.
 	StrictPolicyVersion = "flop-pioneer-v1"
-	// DefaultMaxFallbackAge bounds how long a last-good snapshot from a failed upstream may be reused.
+	// DefaultMaxFallbackAge bounds how long a last-good snapshot from a failed catalog/directory/fleet upstream may be reused.
 	DefaultMaxFallbackAge = 6 * time.Hour
+	// DefaultMaxSybilFallbackAge bounds how long a last-good Sybil/network-map snapshot may be reused.
+	DefaultMaxSybilFallbackAge = 1 * time.Hour
 	// CampaignName is the public display name for the FLOP Pioneer campaign.
 	CampaignName = "FLOP Pioneer Campaign"
 

@@ -291,8 +291,20 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		ExternalCapGflops:   65000,
 	}
 	extGate := EvaluateHardGates(extOK, nil, 0)
-	if !extGate.Eligible || extGate.Ready24h != 0.80 || extGate.Live7d != 0.80 || extGate.SettleRate != 0.80 {
-		t.Fatalf("expected FLOPMesh-only signed_offer miner to pass with 0.80 defaults, got %+v", extGate)
+	if !extGate.Eligible || !extGate.ExternalOnly || extGate.RawMultiplierM != 0 || extGate.Ready24h != 0.80 || extGate.Live7d != 0.80 || extGate.SettleRate != 0.80 {
+		t.Fatalf("expected FLOPMesh-only signed_offer miner to be display-eligible with 0 passive multiplier and 0.80 defaults, got %+v", extGate)
+	}
+	if alloc := AllocateDailyPassiveMicro([]ParsedMiner{extOK}, map[string]GateResult{extOK.PubkeyHex: extGate}, nil, SeasonTotals{}, time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)); alloc[extOK.PubkeyHex] != 0 {
+		t.Fatalf("expected external-only miner to receive 0 passive ledger points, got %d", alloc[extOK.PubkeyHex])
+	}
+	if err := validateExternalURL("http://example.com/miners.json"); err == nil {
+		t.Fatal("expected non-https external URL to be rejected")
+	}
+	if err := validateExternalURL("https://127.0.0.1/miners.json"); err == nil {
+		t.Fatal("expected loopback external URL to be rejected")
+	}
+	if err := validateExternalURL("https://flopmesh.com/api/miners"); err != nil {
+		t.Fatalf("expected public https URL to pass validation: %v", err)
 	}
 	extUnsigned := extOK
 	extUnsigned.ExternalSignedOffer = false

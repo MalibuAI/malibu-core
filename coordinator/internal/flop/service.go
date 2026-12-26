@@ -28,6 +28,7 @@ type Config struct {
 	RefreshInterval       time.Duration
 	RefreshTimeout        time.Duration
 	MaxFallbackAge        time.Duration
+	MaxSybilFallbackAge   time.Duration
 	ScoringPolicy         *ScoringPolicy
 	Store                 Store
 	BridgeProofSecret     string
@@ -87,6 +88,9 @@ func NewService(cfg Config) *Service {
 	if cfg.MaxFallbackAge <= 0 {
 		cfg.MaxFallbackAge = DefaultMaxFallbackAge
 	}
+	if cfg.MaxSybilFallbackAge <= 0 {
+		cfg.MaxSybilFallbackAge = DefaultMaxSybilFallbackAge
+	}
 	if cfg.ScoringPolicy == nil {
 		p := DefaultScoringPolicy()
 		cfg.ScoringPolicy = &p
@@ -135,8 +139,9 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 	s.mu.RUnlock()
 
 	maxAge := s.cfg.MaxFallbackAge
-	fallbackValid := func(ts time.Time) bool {
-		return !ts.IsZero() && now.Sub(ts) <= maxAge
+	maxSybilAge := s.cfg.MaxSybilFallbackAge
+	fallbackValid := func(ts time.Time, limit time.Duration) bool {
+		return !ts.IsZero() && now.Sub(ts) <= limit
 	}
 
 	var (
@@ -162,7 +167,7 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 				fsErr = err
 				fsCov = SourceCoverage{Name: "firstset", OK: false, Error: sanitizeSourceErr(err)}
 				if prevFS != nil {
-					if fallbackValid(prevFSAt) {
+					if fallbackValid(prevFSAt, maxAge) {
 						fsSnap = prevFS
 						fsCov.Fallback = true
 						fsCov.Count = len(prevFS.Miners)
@@ -189,7 +194,7 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 				dirErr = err
 				dirCov = SourceCoverage{Name: "directory", OK: false, Error: sanitizeSourceErr(err)}
 				if prevDir != nil {
-					if fallbackValid(prevDirAt) {
+					if fallbackValid(prevDirAt, maxAge) {
 						dirSnap = prevDir
 						dirCov.Fallback = true
 						dirCov.Count = len(prevDir.Miners)
@@ -216,7 +221,7 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 				meshErr = err
 				meshCov = SourceCoverage{Name: "flopmesh_miners", OK: false, Error: sanitizeSourceErr(err)}
 				if prevMesh != nil {
-					if fallbackValid(prevMeshAt) {
+					if fallbackValid(prevMeshAt, maxAge) {
 						meshSnap = prevMesh
 						meshCov.Fallback = true
 						meshCov.Count = len(prevMesh.Data)
@@ -244,7 +249,7 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 				netErr = err
 				netCov = SourceCoverage{Name: "flopmesh_network_map", OK: false, Error: sanitizeSourceErr(err)}
 				if prevNet != nil {
-					if fallbackValid(prevNetAt) {
+					if fallbackValid(prevNetAt, maxSybilAge) {
 						netSnap = prevNet
 						netCov.Fallback = true
 						netCov.Count = len(prevNet.ExcludedSybilOperators)

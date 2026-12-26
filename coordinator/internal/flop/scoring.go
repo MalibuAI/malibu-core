@@ -44,6 +44,7 @@ type DailySnapshotMetrics struct {
 // GateResult summarizes hard-gate eligibility and wash classification for a miner.
 type GateResult struct {
 	Eligible            bool
+	ExternalOnly        bool
 	WashFlagged         bool
 	SybilExcluded       bool
 	CongestionPenalized bool
@@ -144,10 +145,14 @@ func EvaluateHardGatesWithPolicy(m ParsedMiner, dailySnap *DailySnapshotMetrics,
 		res.Ready24h = neutralExternalTelemetry
 		res.Live7d = neutralExternalTelemetry
 		res.SettleRate = neutralExternalTelemetry
+		res.ExternalOnly = true
 		evaluateDailyWashGates(dailySnap, trailingDailySettledAvg, &res)
 		if len(res.Reasons) == 0 {
 			res.Eligible = true
-			res.RawMultiplierM = computeRawM(m, res)
+			// External-only rows from third-party feeds are displayed with neutral 0.80
+			// defaults, but earn 0 passive ledger points until verified by Firstset
+			// telemetry (preventing unauthenticated feed spoofing from farming the budget).
+			res.RawMultiplierM = 0
 		}
 		return res
 	}
@@ -342,7 +347,7 @@ func AllocateDailyPassiveMicro(
 	var established, newcomers []candidate
 	for _, m := range miners {
 		g := gates[m.PubkeyHex]
-		if !g.Eligible || g.WashFlagged || m.OptOut {
+		if !g.Eligible || g.WashFlagged || m.OptOut || g.ExternalOnly {
 			continue
 		}
 		isNew := isNewcomerMiner(m, minerHistoryDays[m.PubkeyHex], now)

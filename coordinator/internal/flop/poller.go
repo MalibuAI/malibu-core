@@ -123,11 +123,35 @@ var defaultCatalogHTTPClient = &http.Client{
 		if len(via) >= 3 {
 			return errors.New("too many redirects")
 		}
-		if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return errors.New("blocked insecure redirect")
+		if err := validateExternalURL(req.URL.String()); err != nil {
+			return fmt.Errorf("blocked redirect: %w", err)
 		}
 		return nil
 	},
+}
+
+func validateExternalURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return errors.New("invalid URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errors.New("URL scheme must be https")
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return errors.New("URL host is required")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return errors.New("loopback host blocked")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return errors.New("non-public IP blocked")
+		}
+	}
+	return nil
 }
 
 // FetchSnapshot fetches and decodes the CC0 FLOP catalog snapshot.
@@ -171,6 +195,9 @@ func FetchFlopMeshNetworkMap(ctx context.Context, client *http.Client, netMapURL
 
 func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst any) error {
 	if client == nil {
+		if err := validateExternalURL(targetURL); err != nil {
+			return fmt.Errorf("invalid URL: %w", err)
+		}
 		client = defaultCatalogHTTPClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)

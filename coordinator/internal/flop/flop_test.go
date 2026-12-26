@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,6 +115,12 @@ func (r staticResolver) LookupNetIP(_ context.Context, _ string, host string) ([
 	return r[host], nil
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestEmbeddedIPAndClustering(t *testing.T) {
 	if ip, ok := ExtractEmbeddedIP("node-198-51-100-7.sslip.io"); !ok || ip.String() != "198.51.100.7" {
 		t.Fatalf("sslip.io dashed got (%v, %v)", ip, ok)
@@ -206,13 +216,174 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		t.Fatal("expected forceOpenExpired >= 0.70 rejection")
 	}
 
-	// MinEscrow > 25 FLOP
+	// MinEscrow > 25 FLOP and no_offers are congestion-resilient 0.75x multiplier factors, not hard rejects.
+	baseGate := EvaluateHardGates(pm, nil, 0)
+	if !baseGate.Eligible || baseGate.CongestionPenalized {
+		t.Fatalf("expected unpenalized base miner, got %+v", baseGate)
+	}
 	esc := pm
 	escRaw := validSnapshotMiner(addr, "https://198-51-100-20.sslip.io")
 	escRaw.MinEscrow = "26000000000000000000"
 	esc.Raw = escRaw
-	if g := EvaluateHardGates(esc, nil, 0); g.Eligible {
-		t.Fatal("expected minEscrow > 25 FLOP rejection")
+	escGate := EvaluateHardGates(esc, nil, 0)
+	if !escGate.Eligible || !escGate.CongestionPenalized {
+		t.Fatalf("expected minEscrow > 25 FLOP to remain eligible with congestion penalty, got %+v", escGate)
+	}
+	if ratio := escGate.RawMultiplierM / baseGate.RawMultiplierM; ratio < 0.749 || ratio > 0.751 {
+		t.Fatalf("expected 0.75x multiplier for minEscrow > 25 FLOP, got ratio=%v (%v vs %v)", ratio, escGate.RawMultiplierM, baseGate.RawMultiplierM)
+	}
+
+	noOff := pm
+	noOffRaw := validSnapshotMiner(addr, "https://198-51-100-20.sslip.io")
+	noOffRaw.Offers = 0
+	noOff.Raw = noOffRaw
+	noOffGate := EvaluateHardGates(noOff, nil, 0)
+	if !noOffGate.Eligible || !noOffGate.CongestionPenalized {
+		t.Fatalf("expected no_offers to remain eligible with congestion penalty, got %+v", noOffGate)
+	}
+	if ratio := noOffGate.RawMultiplierM / baseGate.RawMultiplierM; ratio < 0.749 || ratio > 0.751 {
+		t.Fatalf("expected 0.75x multiplier for no_offers, got ratio=%v", ratio)
+	}
+
+	// Lowered congestion floors: ready24h=0.20, live7d=0.20, settled=1, settle_rate>=0.15 pass; below rejects.
+	lowOK := pm
+	lowOKRaw := validSnapshotMiner(addr, "https://198-51-100-20.sslip.io")
+	lowOKRaw.Uptime = &SnapshotUptime{Ready24h: 0.20, Live7d: 0.20}
+	lowOKRaw.Reliability.Settled = 1
+	lowOKRaw.Reliability.Timeouts = 4 // settle rate = 1/5 = 0.20 >= 0.15
+	lowOKRaw.Reliability.ForceOpenExpired = 0
+	lowOKRaw.Reliability.OfferOpenFailed = 0
+	lowOKRaw.Reliability.ChannelsOpened = 5
+	lowOK.Raw = lowOKRaw
+	if g := EvaluateHardGates(lowOK, nil, 0); !g.Eligible {
+		t.Fatalf("expected lowered congestion floor miner to pass, got %+v", g)
+	}
+	lowBad := lowOK
+	lowBadRaw := *lowOKRaw.Reliability
+	lowBadRaw.Timeouts = 10 // settle rate = 1/11 = 0.09 < 0.15
+	lowBad.Raw.Reliability = &lowBadRaw
+	if g := EvaluateHardGates(lowBad, nil, 0); g.Eligible {
+		t.Fatal("expected settle_rate < 0.15 rejection")
+	}
+
+	// StrictScoringPolicy preserves v1 hard rejects for congestion-sensitive fields.
+	if g := EvaluateHardGatesWithPolicy(esc, nil, 0, StrictScoringPolicy()); g.Eligible {
+		t.Fatal("expected strict policy to reject minEscrow > 25 FLOP")
+	}
+	if g := EvaluateHardGatesWithPolicy(noOff, nil, 0, StrictScoringPolicy()); g.Eligible {
+		t.Fatal("expected strict policy to reject no_offers")
+	}
+	if g := EvaluateHardGatesWithPolicy(lowOK, nil, 0, StrictScoringPolicy()); g.Eligible {
+		t.Fatal("expected strict policy to reject lowered congestion floors")
+	}
+
+	// Sybil exclusion always hard-rejects and marks WashExcluded; when ALSO internally
+	// wash-flagged, InternalWashFlagged must still be true so routing weights stay 0.0.
+	syb := pm
+	syb.SybilFlagged = true
+	syb.SybilReason = "excluded_sybil_operator"
+	if g := EvaluateHardGates(syb, nil, 0); g.Eligible || !g.WashFlagged || !g.SybilExcluded || g.InternalWashFlagged || g.WashStatus != WashExcluded {
+		t.Fatalf("expected Sybil exclusion hard gate (without internal wash), got %+v", g)
+	}
+	sybWash := wash
+	sybWash.SybilFlagged = true
+	sybWash.SybilReason = "excluded_sybil_operator"
+	if g := EvaluateHardGates(sybWash, nil, 0); g.Eligible || !g.SybilExcluded || !g.InternalWashFlagged || !g.WashFlagged {
+		t.Fatalf("expected both SybilExcluded and InternalWashFlagged when externally listed and internally wash-flagged, got %+v", g)
+	}
+
+	// FLOPMesh-only verified miner (with signed_offer) passes with neutral 0.80 uptime / settle-rate defaults.
+	extOK := ParsedMiner{
+		Raw: SnapshotMiner{
+			Account:   addr,
+			Model:     "qwen/qwen3-14b",
+			MinEscrow: "4.0",
+			Endpoints: []SnapshotEndpoint{{Origin: "https://m52.flopmesh.com", Status: "ok"}},
+		},
+		SS58Address:         addr,
+		Pubkey:              pub,
+		PubkeyHex:           ss58.CanonicalPubkeyHex(pub),
+		FromFlopMesh:        true,
+		ExternalReady:       true,
+		ExternalSignedOffer: true,
+		ExternalCapGflops:   65000,
+	}
+	extGate := EvaluateHardGates(extOK, nil, 0)
+	if !extGate.Eligible || !extGate.ExternalOnly || extGate.RawMultiplierM != 0 || extGate.Ready24h != 0.80 || extGate.Live7d != 0.80 || extGate.SettleRate != 0.80 {
+		t.Fatalf("expected FLOPMesh-only signed_offer miner to be display-eligible with 0 passive multiplier and 0.80 defaults, got %+v", extGate)
+	}
+	if alloc := AllocateDailyPassiveMicro([]ParsedMiner{extOK}, map[string]GateResult{extOK.PubkeyHex: extGate}, nil, SeasonTotals{}, time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)); alloc[extOK.PubkeyHex] != 0 {
+		t.Fatalf("expected external-only miner to receive 0 passive ledger points, got %d", alloc[extOK.PubkeyHex])
+	}
+	if err := validateExternalURL("http://example.com/miners.json"); err == nil {
+		t.Fatal("expected non-https external URL to be rejected")
+	}
+	if err := validateExternalURL("https://127.0.0.1/miners.json"); err == nil {
+		t.Fatal("expected loopback external URL to be rejected")
+	}
+	if err := validateExternalURL("https://10.0.0.1/miners.json"); err == nil {
+		t.Fatal("expected private IP external URL to be rejected")
+	}
+	if err := validateExternalURL("https://100.64.0.1/miners.json"); err == nil {
+		t.Fatal("expected CGNAT IP external URL to be rejected")
+	}
+	if isPublicIP(netip.MustParseAddr("169.254.169.254")) {
+		t.Fatal("expected link-local metadata IP to be rejected by dialer helper")
+	}
+	if err := validateExternalURL("https://flopmesh.com/api/miners"); err != nil {
+		t.Fatalf("expected public https URL to pass validation: %v", err)
+	}
+	// Verify hardenedClientCopy blocks redirects to private IPs even for custom HTTP clients,
+	// strips DialTLSContext/InsecureSkipVerify overrides, and rejects arbitrary RoundTrippers.
+	customClient := &http.Client{Transport: &http.Transport{
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, nil },
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // test verifies hardenedClientCopy clears it
+			MinVersion:         tls.VersionTLS10,
+		},
+	}}
+	hardened, err := hardenedClientCopy(customClient)
+	if err != nil {
+		t.Fatalf("hardenedClientCopy(*http.Transport) unexpected err: %v", err)
+	}
+	if customClient.CheckRedirect != nil {
+		t.Fatal("hardenedClientCopy must not mutate caller client")
+	}
+	ht := hardened.Transport.(*http.Transport)
+	if ht.DialTLSContext != nil || ht.DialTLS != nil || ht.TLSClientConfig.InsecureSkipVerify || ht.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("hardened transport failed to strip DialTLS/InsecureSkipVerify/old TLS: %+v", ht.TLSClientConfig)
+	}
+	badRedirReq, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/secret", nil)
+	if err := hardened.CheckRedirect(badRedirReq, []*http.Request{badRedirReq}); err == nil {
+		t.Fatal("expected hardened custom client to block redirect to loopback")
+	}
+	if _, err := hardenedClientCopy(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, nil })}); err == nil {
+		t.Fatal("expected hardenedClientCopy to reject arbitrary custom RoundTripper")
+	}
+	extUnsigned := extOK
+	extUnsigned.ExternalSignedOffer = false
+	if g := EvaluateHardGates(extUnsigned, nil, 0); g.Eligible {
+		t.Fatal("expected FLOPMesh-only miner without signed_offer to fail")
+	}
+	extStrict := EvaluateHardGatesWithPolicy(extOK, nil, 0, StrictScoringPolicy())
+	if extStrict.Eligible {
+		t.Fatal("expected strict policy to reject external-only miner")
+	}
+	dirOnly := extOK
+	dirOnly.FromFlopMesh = false
+	dirOnly.FromDirectory = true
+	if g := EvaluateHardGates(dirOnly, nil, 0); g.Eligible {
+		t.Fatal("expected directory-only miner without Firstset or FLOPMesh signed_offer to fail")
+	}
+	extLowCap := extOK
+	extLowCap.ExternalCapGflops = 24000
+	if g := EvaluateHardGates(extLowCap, nil, 0); g.Eligible {
+		t.Fatal("expected FLOPMesh-only miner with cap_gflops < 25000 to fail")
+	}
+	extHTTP := extOK
+	extHTTP.Raw.Endpoints = []SnapshotEndpoint{{Origin: "http://insecure.example.com", Status: "ok"}}
+	if g := EvaluateHardGates(extHTTP, nil, 0); g.Eligible {
+		t.Fatal("expected FLOPMesh-only miner without HTTPS endpoint to fail")
 	}
 
 	// Stake < 1000 FLOP
@@ -255,6 +426,65 @@ func TestPassiveAllocationCapsAndPrivacy(t *testing.T) {
 	if sumMicro == 0 {
 		t.Fatal("expected non-zero passive allocation")
 	}
+
+	// Many low-quality miners clearing lowered congestion floors (settled=1, settle_rate=0.20,
+	// ready24h/live7d=0.20) must remain strictly bounded by DailyPassiveBudgetMicro.
+	var lowMiners []SnapshotMiner
+	for i := 0; i < 400; i++ {
+		addr, _, _ := testMinerKey(t, "lowq-"+strconv.Itoa(i))
+		m := validSnapshotMiner(addr, "https://m"+strconv.Itoa(i)+".org"+strconv.Itoa(i)+".com")
+		m.Uptime = &SnapshotUptime{Ready24h: 0.20, Live7d: 0.20}
+		m.Reliability.Settled = 1
+		m.Reliability.Timeouts = 4
+		m.Reliability.ForceOpenExpired = 0
+		m.Reliability.OfferOpenFailed = 0
+		m.Reliability.ChannelsOpened = 5
+		lowMiners = append(lowMiners, m)
+	}
+	parsedLow := ParseAndClusterMiners(context.Background(), CatalogSnapshot{Miners: lowMiners}, nil, nil, nil, false)
+	gatesLow := make(map[string]GateResult, len(parsedLow))
+	for _, pm := range parsedLow {
+		gatesLow[pm.PubkeyHex] = EvaluateHardGates(pm, nil, 0)
+	}
+	allocLow := AllocateDailyPassiveMicro(parsedLow, gatesLow, map[string]int{}, SeasonTotals{}, now)
+	var lowTotal int64
+	for _, v := range allocLow {
+		if v > MaxMinerDailyMicro {
+			t.Fatalf("low-quality miner award %d exceeds daily cap", v)
+		}
+		lowTotal += v
+	}
+	if lowTotal > DailyPassiveBudgetMicro {
+		t.Fatalf("low-quality total %d exceeds daily passive budget %d", lowTotal, DailyPassiveBudgetMicro)
+	}
+
+	// Already-allocated today's budget (e.g. from earlier run under another policy version)
+	// must bound subsequent awards AND exclude already-paid miners from consuming budget twice.
+	priorSpent := DailyPassiveBudgetMicro - 1_000_000
+	alreadyPaidPub := parsedLow[0].PubkeyHex
+	// Pick the lexicographically smallest unpaid pubkey (allocation iterates in pubkeyHex order).
+	unpaidPub := ""
+	for _, pm := range parsedLow[1:] {
+		if unpaidPub == "" || pm.PubkeyHex < unpaidPub {
+			unpaidPub = pm.PubkeyHex
+		}
+	}
+	allocRem := AllocateDailyPassiveMicro(parsedLow, gatesLow, map[string]int{}, SeasonTotals{
+		PassiveTodayByPubkey: map[string]int64{alreadyPaidPub: priorSpent},
+	}, now)
+	if allocRem[alreadyPaidPub] != 0 {
+		t.Fatalf("already-paid miner received duplicate allocation %d", allocRem[alreadyPaidPub])
+	}
+	if allocRem[unpaidPub] == 0 {
+		t.Fatal("expected lexicographically first unpaid miner to receive remaining budget without already-paid miner consuming it")
+	}
+	var remTotal int64
+	for _, v := range allocRem {
+		remTotal += v
+	}
+	if priorSpent+remTotal > DailyPassiveBudgetMicro {
+		t.Fatalf("priorSpent+remTotal = %d exceeds daily budget %d", priorSpent+remTotal, DailyPassiveBudgetMicro)
+	}
 }
 
 func TestServiceClaimsOptOutAndHandlers(t *testing.T) {
@@ -282,6 +512,7 @@ func TestServiceClaimsOptOutAndHandlers(t *testing.T) {
 		Store:      store,
 		Now:        func() time.Time { return now },
 	})
+	svc.skipURLValidationForTest = true
 	if err := svc.Refresh(context.Background()); err != nil {
 		t.Fatalf("initial Refresh: %v", err)
 	}
@@ -704,4 +935,306 @@ func TestDeleteAccountClaimsRemovesHandles(t *testing.T) {
 	if _, left := recovered.claims["pk_c"]; left {
 		t.Fatalf("recovered store still has claim: %v", recovered.claims)
 	}
+}
+
+func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	fsAddr, _, _ := testMinerKey(t, "ms-firstset")
+	fmAddr, _, _ := testMinerKey(t, "ms-flopmesh")
+	dirAddr, _, _ := testMinerKey(t, "ms-dir")
+	sybAddr, _, _ := testMinerKey(t, "ms-sybil")
+	organicOpAddr, _, _ := testMinerKey(t, "ms-organic-op")
+
+	var (
+		uaMu       sync.Mutex
+		gotUA      string
+		failFS     atomic.Bool
+		failDir    atomic.Bool
+		failNetMap atomic.Bool
+	)
+	curTime := now
+
+	fsBody, _ := json.Marshal(CatalogSnapshot{
+		GeneratedAt: now.Format(time.RFC3339),
+		Miners: []SnapshotMiner{
+			validSnapshotMiner(fsAddr, "https://198-51-100-10.sslip.io"),
+			validSnapshotMiner(sybAddr, "https://198-51-100-11.sslip.io"),
+			validSnapshotMiner(organicOpAddr, "https://198-51-100-12.sslip.io"),
+		},
+	})
+	dirBody, _ := json.Marshal(DirectorySnapshot{
+		UpdatedAt: now.Format(time.RFC3339),
+		Count:     2,
+		Miners: []DirectoryMiner{
+			{Name: "dup-fs", Operator: "op-a", Miner: fsAddr, Endpoint: "https://dup.example.com", Model: "qwen/qwen3-14b", MinEscrowFlop: 4.0},
+			{Name: "dir-only", Operator: "op-b", Miner: dirAddr, Endpoint: "https://dir.example.com", Model: "qwen/qwen3-14b", MinEscrowFlop: 3.5},
+		},
+	})
+	meshBody, _ := json.Marshal(FlopMeshMinersSnapshot{
+		UpdatedAt:  now.Format(time.RFC3339),
+		ReadyCount: 2,
+		Data: []FlopMeshMinerItem{
+			{Name: "fm-only", Operator: "flopmesh", Miner: fmAddr, Endpoint: "https://m01.flopmesh.com", Model: "qwen/qwen3-14b", Ready: true, CapGflops: 150000, MinEscrowFlop: 4.0, SignedOffer: true},
+			{Name: "fs-dup-mesh", Operator: "flopmesh", Miner: fsAddr, Endpoint: "https://m02.flopmesh.com", Model: "qwen/qwen3-14b", Ready: true, CapGflops: 150000, MinEscrowFlop: 4.0},
+		},
+	})
+	primaryCID := "RING_4_Sleeper_Faucet_Self_Target"
+	netMapBody, _ := json.Marshal(FlopMeshNetworkMap{
+		OK:        true,
+		UpdatedAt: now.Format(time.RFC3339),
+		ExcludedSybilOperators: []NetworkMapExcludedOperator{
+			{Operator: "op-a", IsNamedOperator: true, IsSybil: true, SampleSS58: sybAddr, SybilPctOfFleet: 100},
+		},
+		Operators: []NetworkMapOperator{
+			{
+				Operator:        "MostlyOrganicOp",
+				PrimarySybilCid: &primaryCID,
+				VOrganic:        37480,
+				VSybilExcluded:  81,
+				Miners: []NetworkMapMiner{
+					{Miner: organicOpAddr, VOrganic: 4972, VSybilExcluded: 26},
+				},
+			},
+		},
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uaMu.Lock()
+		gotUA = r.Header.Get("User-Agent")
+		uaMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/firstset":
+			if failFS.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write(fsBody)
+		case "/dir":
+			if failDir.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write(dirBody)
+		case "/mesh":
+			_, _ = w.Write(meshBody)
+		case "/netmap":
+			if failNetMap.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write(netMapBody)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Cold-start failure on configured network-map pauses passive point awards while keeping
+	// the display leaderboard available (no permanent 503 outage).
+	failNetMap.Store(true)
+	coldSvc := NewService(Config{
+		CatalogURL:            srv.URL + "/firstset",
+		DirectoryURL:          srv.URL + "/dir",
+		FlopMeshMinersURL:     srv.URL + "/mesh",
+		FlopMeshNetworkMapURL: srv.URL + "/netmap",
+		HTTPClient:            srv.Client(),
+		Store:                 NewMemoryStore(),
+		Now:                   func() time.Time { return curTime },
+	})
+	coldSvc.skipURLValidationForTest = true
+	if err := coldSvc.Refresh(context.Background()); err != nil {
+		t.Fatalf("expected cold-start Refresh to stay display-available while pausing accrual, got err: %v", err)
+	}
+	if got := len(coldSvc.store.(*MemoryStore).ledger); got != 0 {
+		t.Fatalf("expected 0 passive ledger awards while Sybil feed unavailable, got %d", got)
+	}
+	failNetMap.Store(false)
+
+	// Reject ok=false or empty network-map payloads.
+	if err := validateNetworkMapPayload(FlopMeshNetworkMap{OK: false}); err == nil {
+		t.Fatal("expected ok=false network-map to be rejected")
+	}
+	if err := validateNetworkMapPayload(FlopMeshNetworkMap{OK: true}); err == nil {
+		t.Fatal("expected empty ok=true network-map to be rejected")
+	}
+
+	svc := NewService(Config{
+		CatalogURL:            srv.URL + "/firstset",
+		DirectoryURL:          srv.URL + "/dir",
+		FlopMeshMinersURL:     srv.URL + "/mesh",
+		FlopMeshNetworkMapURL: srv.URL + "/netmap",
+		MaxFallbackAge:        2 * time.Hour,
+		MaxSybilFallbackAge:   1 * time.Hour,
+		HTTPClient:            srv.Client(),
+		Store:                 NewMemoryStore(),
+		Now:                   func() time.Time { return curTime },
+	})
+	svc.skipURLValidationForTest = true
+
+	// Seed a v1 passive ledger entry for today to prove v2 policy does not double-award same-day points.
+	_, fsPub, _ := testMinerKey(t, "ms-firstset")
+	fsPubHex := ss58.CanonicalPubkeyHex(fsPub)
+	svc.store.(*MemoryStore).AppendLedgerEntryForTest(LedgerEntry{
+		PubkeyHex:      fsPubHex,
+		EpochDay:       time.Date(curTime.Year(), curTime.Month(), curTime.Day(), 0, 0, 0, 0, time.UTC),
+		Track:          TrackPassivePioneer,
+		PointsMicro:    2 * PointsMicroPerPoint,
+		IdempotencyKey: "passive:2026-12-26:" + fsPubHex,
+		Status:         StatusUnclaimed,
+		PolicyVersion:  StrictPolicyVersion,
+	})
+
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("multi-source Refresh: %v", err)
+	}
+	// Flip scoring policy mid-day from v2 back to strict v1 -> must not duplicate or overwrite same-day row.
+	strict := StrictScoringPolicy()
+	svc.cfg.ScoringPolicy = &strict
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("mid-day strict Refresh: %v", err)
+	}
+	defPol := DefaultScoringPolicy()
+	svc.cfg.ScoringPolicy = &defPol
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("restore v2 Refresh: %v", err)
+	}
+	if got := svc.store.(*MemoryStore).ledger; len(got) > 0 {
+		var fsCount int
+		var fsEntry LedgerEntry
+		for _, e := range got {
+			if e.PubkeyHex == fsPubHex && e.Track == TrackPassivePioneer {
+				fsCount++
+				fsEntry = e
+			}
+		}
+		if fsCount != 1 || fsEntry.PointsMicro != 2*PointsMicroPerPoint || fsEntry.PolicyVersion != StrictPolicyVersion {
+			t.Fatalf("expected existing v1 same-day row untouched after v2+strict flip (count=1, 2 pts, %s), got count=%d entry=%+v", StrictPolicyVersion, fsCount, fsEntry)
+		}
+	}
+	uaMu.Lock()
+	seenUA := gotUA
+	uaMu.Unlock()
+	if seenUA != CoordinatorUserAgent {
+		t.Fatalf("User-Agent = %q, want %q", seenUA, CoordinatorUserAgent)
+	}
+	lb, err := svc.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	// Total indexed: fsAddr + sybAddr + organicOpAddr + fmAddr + dirAddr = 5 (deduped)
+	// fsAddr carries self-claimed operator "op-a" matching excludedSybilOperators[].Operator,
+	// so verifying EligibleCount==3 proves exclusion matches strictly on pubkey, never operator name.
+	if lb.TotalIndexed != 5 {
+		t.Fatalf("TotalIndexed = %d, want 5", lb.TotalIndexed)
+	}
+	if lb.SybilFiltered != 1 {
+		t.Fatalf("SybilFiltered = %d, want 1", lb.SybilFiltered)
+	}
+	// Eligible: fsAddr + organicOpAddr + fmAddr = 3 (sybAddr excluded, dir-only lacks verified telemetry)
+	if lb.EligibleCount != 3 || len(lb.Miners) != 3 {
+		t.Fatalf("EligibleCount=%d len=%d, want 3", lb.EligibleCount, len(lb.Miners))
+	}
+	if len(lb.Sources) != 4 {
+		t.Fatalf("Sources len=%d, want 4", len(lb.Sources))
+	}
+	var sawExternalUnverified bool
+	for _, m := range lb.Miners {
+		if m.SS58Address == fmAddr {
+			sawExternalUnverified = m.ExternalUnverified
+		}
+	}
+	if !sawExternalUnverified {
+		t.Fatal("expected FLOPMesh-only miner row to carry external_unverified=true")
+	}
+	// Verify Sybil-flagged miner gets explicit 1.0 (not 0.0, not 2.0) uncorroborated routing weight.
+	var sawSybWeight bool
+	for _, w := range svc.RoutingWeights().Weights {
+		if w.SS58Address == sybAddr {
+			if w.Weight != 1.0 || w.Excluded || w.Reason != "external_sybil_uncorroborated" {
+				t.Fatalf("unexpected Sybil routing weight entry: %+v", w)
+			}
+			sawSybWeight = true
+		}
+	}
+	if !sawSybWeight {
+		t.Fatal("expected explicit routing weight entry for Sybil-flagged miner")
+	}
+
+	// Second refresh within MaxFallbackAge (and MaxSybilFallbackAge=1h) with directory returning 502
+	// and network-map returning 503 -> both reuse non-expired fallback snapshots and keep sybAddr excluded.
+	failDir.Store(true)
+	failNetMap.Store(true)
+	curTime = curTime.Add(30 * time.Minute)
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("fallback Refresh failed: %v", err)
+	}
+	lb2, _ := svc.Snapshot()
+	if lb2.TotalIndexed != 5 || lb2.SybilFiltered != 1 {
+		t.Fatalf("expected fallback to keep TotalIndexed=5 SybilFiltered=1, got %d/%d", lb2.TotalIndexed, lb2.SybilFiltered)
+	}
+	var sawDirFallback, sawNetFallback bool
+	for _, s := range lb2.Sources {
+		if s.Name == "directory" && !s.OK && s.Fallback && s.Count == 2 {
+			sawDirFallback = true
+		}
+		if s.Name == "flopmesh_network_map" && !s.OK && s.Fallback && s.Count == 1 {
+			sawNetFallback = true
+		}
+	}
+	if !sawDirFallback || !sawNetFallback {
+		t.Fatalf("expected directory and network-map fallback coverage metadata, got %+v", lb2.Sources)
+	}
+
+	// Third refresh past MaxSybilFallbackAge (1h) pauses accrual and retains prior Sybil
+	// exclusions without freezing the display leaderboard.
+	curTime = curTime.Add(45 * time.Minute)
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("expected Refresh past MaxSybilFallbackAge to stay display-available, got err: %v", err)
+	}
+	lbExpiredNet, _ := svc.Snapshot()
+	if lbExpiredNet.SybilFiltered != 1 {
+		t.Fatalf("expected prior Sybil exclusion to be retained during outage, got SybilFiltered=%d", lbExpiredNet.SybilFiltered)
+	}
+	var sawNetExpired bool
+	for _, s := range lbExpiredNet.Sources {
+		if s.Name == "flopmesh_network_map" && !s.OK && !s.Fallback && s.Error == "fallback_expired" {
+			sawNetExpired = true
+		}
+	}
+	if !sawNetExpired {
+		t.Fatalf("expected flopmesh_network_map fallback_expired status, got %+v", lbExpiredNet.Sources)
+	}
+	// Restore network-map; refresh past MaxFallbackAge (2h) drops expired directory fallback and reports fallback_expired.
+	failNetMap.Store(false)
+	curTime = curTime.Add(2 * time.Hour)
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("expired fallback Refresh failed: %v", err)
+	}
+	// Restored v2 Refresh succeeds after Firstset recovers; expired directory fallback drops dir-only miner.
+	lb3, _ := svc.Snapshot()
+	if lb3.TotalIndexed != 4 {
+		t.Fatalf("expected expired directory fallback to drop dir-only miner (TotalIndexed=4), got %d", lb3.TotalIndexed)
+	}
+	var sawExpired bool
+	for _, s := range lb3.Sources {
+		if s.Name == "directory" && !s.OK && !s.Fallback && s.Error == "fallback_expired" {
+			sawExpired = true
+		}
+	}
+	if !sawExpired {
+		t.Fatalf("expected directory fallback_expired status, got %+v", lb3.Sources)
+	}
+
+	// Primary Firstset failure with expired fallback must fail Refresh and preserve prior cache.
+	failFS.Store(true)
+	curTime = curTime.Add(3 * time.Hour)
+	if err := svc.Refresh(context.Background()); err == nil {
+		t.Fatal("expected Refresh to fail when primary Firstset feed expires while secondary feeds succeed")
+	}
+	lbAfterFS, _ := svc.Snapshot()
+	if lbAfterFS.TotalIndexed != 4 {
+		t.Fatalf("expected prior cached snapshot (TotalIndexed=4) to be preserved on Firstset expiry, got %d", lbAfterFS.TotalIndexed)
+	}
+	failFS.Store(false)
 }

@@ -12,8 +12,24 @@ import (
 const (
 	// DefaultCatalogURL is the public Firstset FLOP catalog snapshot URL.
 	DefaultCatalogURL = "https://flop-catalog.firstset.xyz/v1/snapshot.json"
+	// DefaultDirectoryURL is the community FLOP testnet miners directory JSON URL.
+	DefaultDirectoryURL = "https://raw.githubusercontent.com/joachimber/flop-testnet-miners/main/miners.json"
+	// DefaultFlopMeshMinersURL is the FLOPMesh live fleet API URL.
+	DefaultFlopMeshMinersURL = "https://flopmesh.com/api/miners"
+	// DefaultFlopMeshNetworkMapURL is the FLOPMesh Sybil and network map API URL.
+	DefaultFlopMeshNetworkMapURL = "https://flopmesh.com/api/network-map"
+	// CoordinatorUserAgent is sent on outbound public catalog/directory HTTP requests.
+	CoordinatorUserAgent = "malibu-coordinator/1.0"
+	// MaxFlopLeaderboardLimit caps rows returned on GET /v1/stats/flop-leaderboard.
+	MaxFlopLeaderboardLimit = 2500
 	// DefaultPolicyVersion identifies the Play 3 scoring & anti-wash policy.
-	DefaultPolicyVersion = "flop-pioneer-v1"
+	DefaultPolicyVersion = "flop-pioneer-v2"
+	// StrictPolicyVersion identifies the strict non-congestion scoring policy.
+	StrictPolicyVersion = "flop-pioneer-v1"
+	// DefaultMaxFallbackAge bounds how long a last-good snapshot from a failed catalog/directory/fleet upstream may be reused.
+	DefaultMaxFallbackAge = 6 * time.Hour
+	// DefaultMaxSybilFallbackAge bounds how long a last-good Sybil/network-map snapshot may be reused.
+	DefaultMaxSybilFallbackAge = 1 * time.Hour
 	// CampaignName is the public display name for the FLOP Pioneer campaign.
 	CampaignName = "FLOP Pioneer Campaign"
 
@@ -89,6 +105,157 @@ const (
 type CatalogSnapshot struct {
 	GeneratedAt string          `json:"generatedAt"`
 	Miners      []SnapshotMiner `json:"miners"`
+}
+
+// DirectorySnapshot models the community flop-testnet-miners miners.json feed.
+type DirectorySnapshot struct {
+	UpdatedAt string           `json:"updated_at"`
+	Count     int              `json:"count"`
+	Miners    []DirectoryMiner `json:"miners"`
+}
+
+// DirectoryMiner models a single record in the community miners directory.
+type DirectoryMiner struct {
+	Name                  string        `json:"name"`
+	Operator              string        `json:"operator"`
+	Miner                 string        `json:"miner"`
+	Endpoint              string        `json:"endpoint"`
+	Model                 string        `json:"model"`
+	MinEscrowFlop         FlexibleFloat `json:"minEscrowFlop"`
+	RecommendedEscrowFlop FlexibleFloat `json:"recommendedEscrowFlop"`
+}
+
+// FlopMeshMinersSnapshot models GET https://flopmesh.com/api/miners.
+type FlopMeshMinersSnapshot struct {
+	UpdatedAt  string              `json:"updatedAt"`
+	ReadyCount int                 `json:"readyCount"`
+	Data       []FlopMeshMinerItem `json:"data"`
+}
+
+// FlopMeshMinerItem models a single fleet entry from FLOPMesh.
+type FlopMeshMinerItem struct {
+	Name          string        `json:"name"`
+	Operator      string        `json:"operator"`
+	Miner         string        `json:"miner"`
+	Endpoint      string        `json:"endpoint"`
+	Model         string        `json:"model"`
+	Ready         bool          `json:"ready"`
+	GasPaused     bool          `json:"gasPaused"`
+	CapGflops     FlexibleFloat `json:"cap_gflops"`
+	LatencyMs     FlexibleFloat `json:"latencyMs"`
+	MinEscrowFlop FlexibleFloat `json:"minEscrowFlop"`
+	SignedOffer   bool          `json:"signed_offer"`
+}
+
+// FlopMeshNetworkMap models GET https://flopmesh.com/api/network-map.
+type FlopMeshNetworkMap struct {
+	OK                     bool                         `json:"ok"`
+	UpdatedAt              string                       `json:"updatedAt"`
+	Operators              []NetworkMapOperator         `json:"operators"`
+	ExcludedSybilOperators []NetworkMapExcludedOperator `json:"excludedSybilOperators"`
+	ClosedLoopClusters     []NetworkMapCluster          `json:"closedLoopClusters"`
+}
+
+// NetworkMapOperator models an operator aggregate in FLOPMesh network-map.
+type NetworkMapOperator struct {
+	Operator        string            `json:"operator"`
+	PrimarySybilCid *string           `json:"primarySybilCid"`
+	VOrganic        float64           `json:"vOrganic"`
+	VSybilExcluded  float64           `json:"vSybilExcluded"`
+	Miners          []NetworkMapMiner `json:"miners"`
+}
+
+// NetworkMapExcludedOperator models an entry in excludedSybilOperators.
+type NetworkMapExcludedOperator struct {
+	Operator        string  `json:"operator"`
+	IsNamedOperator bool    `json:"isNamedOperator"`
+	IsSybil         bool    `json:"isSybil"`
+	SampleSS58      string  `json:"sampleSs58"`
+	SybilPctOfFleet float64 `json:"sybilPctOfFleet"`
+}
+
+// NetworkMapCluster models an entry in closedLoopClusters.
+type NetworkMapCluster struct {
+	ClusterID  string            `json:"clusterId"`
+	SampleSS58 string            `json:"sampleSs58"`
+	TopMiners  []NetworkMapMiner `json:"topMiners"`
+}
+
+// NetworkMapMiner models a miner entry within network-map clusters or operators.
+type NetworkMapMiner struct {
+	Miner          string  `json:"miner"`
+	VOrganic       float64 `json:"vOrganic"`
+	VSybilExcluded float64 `json:"vSybilExcluded"`
+}
+
+// ScoringPolicy parameterizes congestion-resilient vs strict anti-wash reliability floors.
+type ScoringPolicy struct {
+	Version             string
+	MinReady24h         float64
+	MinLive7d           float64
+	MinSettledCount     int64
+	MinSettleRate       float64
+	CongestionPenalize  bool // true: no_offers/minEscrow>25 apply 0.75x multiplier; false: hard reject
+	AllowExternalSigned bool // true: accept FLOPMesh miners with signed_offer, ready, cap>=25k, valid HTTPS
+}
+
+// DefaultScoringPolicy returns the congestion-resilient scoring policy (flop-pioneer-v2).
+func DefaultScoringPolicy() ScoringPolicy {
+	return ScoringPolicy{
+		Version:             DefaultPolicyVersion,
+		MinReady24h:         defaultMinReady24h,
+		MinLive7d:           defaultMinLive7d,
+		MinSettledCount:     defaultMinSettledCount,
+		MinSettleRate:       defaultMinSettleRate,
+		CongestionPenalize:  true,
+		AllowExternalSigned: true,
+	}
+}
+
+// StrictScoringPolicy returns the strict pre-congestion v1 scoring policy (flop-pioneer-v1).
+func StrictScoringPolicy() ScoringPolicy {
+	return ScoringPolicy{
+		Version:             StrictPolicyVersion,
+		MinReady24h:         0.80,
+		MinLive7d:           0.70,
+		MinSettledCount:     10,
+		MinSettleRate:       0.55,
+		CongestionPenalize:  false,
+		AllowExternalSigned: false,
+	}
+}
+
+// SybilExclusionSet tracks canonical pubkey hexes flagged for Sybil or closed-loop
+// exclusion by FLOPMesh network-map. Matches strictly on decoded SS58 pubkeys
+// (never on unauthenticated self-claimed operator name strings).
+type SybilExclusionSet struct {
+	Pubkeys map[string]string
+}
+
+// SourceCoverage exposes non-sensitive upstream ingestion telemetry.
+// Count reports miner record count for catalog/directory/fleet feeds and
+// excluded Sybil operator count for flopmesh_network_map.
+type SourceCoverage struct {
+	Name      string `json:"name"`
+	OK        bool   `json:"ok"`
+	Count     int    `json:"count"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Fallback  bool   `json:"fallback,omitempty"`
+}
+
+// MinerEnrichment tracks non-Firstset metadata merged from secondary sources.
+type MinerEnrichment struct {
+	Operator      string
+	Sources       []string
+	HasFirstset   bool
+	FromFlopMesh  bool
+	FromDirectory bool
+	Ready         bool
+	GasPaused     bool
+	CapGflops     float64
+	SignedOffer   bool
+	LatencyMs     float64
 }
 
 // SnapshotMiner models a single miner record in the CC0 catalog snapshot.
@@ -338,14 +505,19 @@ func (f *FlexibleFloat) UnmarshalJSON(data []byte) error {
 // LeaderboardPayload is the strictly public read-only response for GET /v1/stats/flop-leaderboard.
 // It never contains raw IP addresses, endpoint URLs, or GitHub user IDs.
 type LeaderboardPayload struct {
-	Campaign    string                `json:"campaign"`
-	GeneratedAt string                `json:"generated_at"`
-	StaleAfter  string                `json:"stale_after"`
-	Summary     LeaderboardSummary    `json:"summary"`
-	Miners      []LeaderboardMiner    `json:"miners"`
-	Highlights  LeaderboardHighlights `json:"highlights"`
-	Race        SprintRace            `json:"race"`
-	Methodology Methodology           `json:"methodology"`
+	Campaign          string                `json:"campaign"`
+	GeneratedAt       string                `json:"generated_at"`
+	StaleAfter        string                `json:"stale_after"`
+	Summary           LeaderboardSummary    `json:"summary"`
+	Miners            []LeaderboardMiner    `json:"miners"`
+	Highlights        LeaderboardHighlights `json:"highlights"`
+	Race              SprintRace            `json:"race"`
+	Methodology       Methodology           `json:"methodology"`
+	Sources           []SourceCoverage      `json:"sources,omitempty"`
+	TotalIndexed      int                   `json:"total_indexed"`
+	SybilFiltered     int                   `json:"sybil_filtered"`
+	EligibleCount     int                   `json:"eligible_count"`
+	ActiveBridgeCount int                   `json:"active_bridge_count"`
 }
 
 // LeaderboardSummary aggregates public FLOP Pioneer campaign metrics.
@@ -356,6 +528,7 @@ type LeaderboardSummary struct {
 	ActiveBridgeMiners int     `json:"active_bridge_miners"`
 	ActiveNativeMiners int     `json:"active_native_miners"`
 	WashExcludedMiners int     `json:"wash_excluded_miners"`
+	SybilExcludedCount int     `json:"sybil_excluded_count"`
 	OptedOutMiners     int     `json:"opted_out_miners"`
 	TotalPassivePoints float64 `json:"total_passive_points"`
 	TotalActivePoints  float64 `json:"total_active_points"`
@@ -365,37 +538,38 @@ type LeaderboardSummary struct {
 
 // LeaderboardMiner is a single miner row on the public FLOP Pioneer leaderboard.
 type LeaderboardMiner struct {
-	Rank             int     `json:"rank"`
-	SS58Address      string  `json:"ss58_address"`
-	SS58Short        string  `json:"ss58_short"`
-	Handle           string  `json:"handle"`
-	DisplayHandle    string  `json:"display_handle"`
-	XHandle          string  `json:"x_handle"`
-	ClaimStatus      string  `json:"claim_status"`
-	Model            string  `json:"model"`
-	CapGflopsPerSec  float64 `json:"cap_gflops_per_sec"`
-	Ready24h         float64 `json:"ready_24h"`
-	Live7d           float64 `json:"live_7d"`
-	SettleRate       float64 `json:"settle_rate,omitempty"`
-	SettledCount     int64   `json:"settled_count"`
-	TotalStakeFLOP   float64 `json:"total_stake_flop"`
-	PassivePoints    float64 `json:"passive_points"`
-	ActivePoints     float64 `json:"active_points"`
-	TotalPoints      float64 `json:"total_points"`
-	PassiveMicro     int64   `json:"passive_points_micro"`
-	ActiveMicro      int64   `json:"active_points_micro"`
-	TotalMicro       int64   `json:"total_points_micro"`
-	ActiveTier       string  `json:"active_tier"`
-	ActiveMultiplier int     `json:"active_multiplier"`
-	RankDelta24h     int     `json:"rank_delta_24h"`
-	WashStatus       string  `json:"wash_status"`
-	BehindCDN        bool    `json:"behind_cdn"`
-	ClusterSize      int     `json:"cluster_size"`
-	LatencyMs        float64 `json:"latency_ms,omitempty"`
-	SettledGN        float64 `json:"settled_gn,omitempty"`
-	EstimatedVRAMGB  int     `json:"estimated_vram_gb,omitempty"`
-	EstimatedTokS    float64 `json:"estimated_tok_s,omitempty"`
-	SpeedEstimated   bool    `json:"speed_estimated,omitempty"`
+	Rank               int     `json:"rank"`
+	SS58Address        string  `json:"ss58_address"`
+	SS58Short          string  `json:"ss58_short"`
+	Handle             string  `json:"handle"`
+	DisplayHandle      string  `json:"display_handle"`
+	XHandle            string  `json:"x_handle"`
+	ClaimStatus        string  `json:"claim_status"`
+	Model              string  `json:"model"`
+	CapGflopsPerSec    float64 `json:"cap_gflops_per_sec"`
+	Ready24h           float64 `json:"ready_24h"`
+	Live7d             float64 `json:"live_7d"`
+	SettleRate         float64 `json:"settle_rate,omitempty"`
+	SettledCount       int64   `json:"settled_count"`
+	TotalStakeFLOP     float64 `json:"total_stake_flop"`
+	PassivePoints      float64 `json:"passive_points"`
+	ActivePoints       float64 `json:"active_points"`
+	TotalPoints        float64 `json:"total_points"`
+	PassiveMicro       int64   `json:"passive_points_micro"`
+	ActiveMicro        int64   `json:"active_points_micro"`
+	TotalMicro         int64   `json:"total_points_micro"`
+	ActiveTier         string  `json:"active_tier"`
+	ActiveMultiplier   int     `json:"active_multiplier"`
+	RankDelta24h       int     `json:"rank_delta_24h"`
+	WashStatus         string  `json:"wash_status"`
+	BehindCDN          bool    `json:"behind_cdn"`
+	ClusterSize        int     `json:"cluster_size"`
+	LatencyMs          float64 `json:"latency_ms,omitempty"`
+	SettledGN          float64 `json:"settled_gn,omitempty"`
+	EstimatedVRAMGB    int     `json:"estimated_vram_gb,omitempty"`
+	EstimatedTokS      float64 `json:"estimated_tok_s,omitempty"`
+	SpeedEstimated     bool    `json:"speed_estimated,omitempty"`
+	ExternalUnverified bool    `json:"external_unverified,omitempty"`
 }
 
 // LeaderboardHighlights exposes Top-3 featured cohorts.

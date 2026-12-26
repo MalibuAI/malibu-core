@@ -78,6 +78,18 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 	}
 
 	catalogURL := strings.TrimSpace(os.Getenv("MALIBU_FLOP_CATALOG_URL"))
+	directoryURL := strings.TrimSpace(os.Getenv("MALIBU_FLOP_DIRECTORY_URL"))
+	if directoryURL == "" {
+		directoryURL = flop.DefaultDirectoryURL
+	}
+	meshMinersURL := strings.TrimSpace(os.Getenv("MALIBU_FLOP_MESH_MINERS_URL"))
+	if meshMinersURL == "" {
+		meshMinersURL = flop.DefaultFlopMeshMinersURL
+	}
+	meshNetworkMapURL := strings.TrimSpace(os.Getenv("MALIBU_FLOP_MESH_NETWORK_MAP_URL"))
+	if meshNetworkMapURL == "" {
+		meshNetworkMapURL = flop.DefaultFlopMeshNetworkMapURL
+	}
 	bridgeProofSecret := strings.TrimSpace(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET"))
 	var liveSPEC022Fn func() map[string]bool
 	if registry != nil {
@@ -98,15 +110,23 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 			return out
 		}
 	}
+	scoringPolicy := flop.DefaultScoringPolicy()
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("MALIBU_FLOP_SCORING_MODE")), "strict") {
+		scoringPolicy = flop.StrictScoringPolicy()
+	}
 	svc := flop.NewService(flop.Config{
-		CatalogURL:           catalogURL,
-		ResolveDNS:           true,
-		Store:                store,
-		StoreUnavailable:     storeUnavailable,
-		ReconnectStore:       reconnectStore,
-		BridgeProofSecret:    bridgeProofSecret,
-		BillingReadDB:        billingReadDB,
-		LiveSPEC022Providers: liveSPEC022Fn,
+		CatalogURL:            catalogURL,
+		DirectoryURL:          directoryURL,
+		FlopMeshMinersURL:     meshMinersURL,
+		FlopMeshNetworkMapURL: meshNetworkMapURL,
+		ScoringPolicy:         &scoringPolicy,
+		ResolveDNS:            true,
+		Store:                 store,
+		StoreUnavailable:      storeUnavailable,
+		ReconnectStore:        reconnectStore,
+		BridgeProofSecret:     bridgeProofSecret,
+		BillingReadDB:         billingReadDB,
+		LiveSPEC022Providers:  liveSPEC022Fn,
 		OnWarning: func(msg string, err error) {
 			logger.Warn().Err(err).Msg(msg)
 		},

@@ -197,6 +197,7 @@ func TestActiveRoutedExecutionProofBillingAndRates(t *testing.T) {
 		BillingReadDB:     billingDB,
 		Now:               func() time.Time { return now },
 	})
+	svc.skipURLValidationForTest = true
 
 	// Claim mBridge under acct_claim_bridge (no SPEC-022 provider -> 5x).
 	ch1, _ := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: mBridgeAddr, Action: ActionClaim}, "acct_claim_bridge", 501)

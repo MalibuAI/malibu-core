@@ -262,9 +262,9 @@ func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
 //     ignores it; holds of jobs no newer gateway closes are refunded by the
 //     coordinator's stale-hold reaper. Rows are inserted with
 //     synchronous=FULL because they stand in for sealed journal records.
-//   - email_notification_prefs / email_notification_log (tables,
-//     migrate.go emailNotificationsDDL; malibu-core#208). An older gateway
-//     ignores them and sends no mail.
+//   - email_notification_prefs / email_notification_log / payment_email_log
+//     (tables, migrate.go emailNotificationsDDL; malibu-core#208). An older
+//     gateway ignores them and sends no mail.
 //   - device_authorizations / api_key_labels (tables, device_auth.go
 //     deviceAuthorizationsDDL; SPEC-006-R040, malibu-core#300). An older
 //     gateway ignores them: it serves no device routes, and its key list

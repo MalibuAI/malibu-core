@@ -318,8 +318,11 @@ func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
 					return err
 				}
 			}
-			if modelID != strings.ToLower(modelID) || !strings.HasSuffix(modelID, "-free") || strings.Contains(modelID, "/") {
+			if modelID != strings.ToLower(modelID) || !strings.HasSuffix(modelID, "-free") || strings.TrimSuffix(modelID, "-free") == "" || strings.Contains(modelID, "/") {
 				return fmt.Errorf("%s.model_id must be a bare lowercase model id ending in -free", prefix)
+			}
+			if strings.HasPrefix(StripMalibuModelPrefix(paidID), "pool/") {
+				return fmt.Errorf("%s.paid_model_id must not use pool/ namespace", prefix)
 			}
 			if strings.HasSuffix(strings.ToLower(paidID), "-free") {
 				return fmt.Errorf("%s.paid_model_id must not end in -free", prefix)
@@ -350,8 +353,11 @@ func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
 			return err
 		}
 	}
-	if !strings.HasSuffix(e.ModelID, "-free") || strings.Contains(e.ModelID, "/") {
+	if !strings.HasSuffix(e.ModelID, "-free") || strings.TrimSuffix(e.ModelID, "-free") == "" || strings.Contains(e.ModelID, "/") {
 		return fmt.Errorf("router_backend.free_access.model_id must be a bare model id ending in -free")
+	}
+	if strings.HasPrefix(StripMalibuModelPrefix(e.PaidModelID), "pool/") {
+		return fmt.Errorf("router_backend.free_access.paid_model_id must not use pool/ namespace")
 	}
 	if strings.HasSuffix(strings.ToLower(e.PaidModelID), "-free") {
 		return fmt.Errorf("router_backend.free_access.paid_model_id must not end in -free")
@@ -2496,25 +2502,33 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 }
 
 // validateRouterBackendFreeAccessModels checks that every enabled free access
-// model's paid_model_id matches a configured model id or alias in rb.Models.
+// model's paid_model_id matches a configured model id or alias in rb.Models
+// when static models are the sole source of truth (no discovery or snapshot).
 func validateRouterBackendFreeAccessModels(rb RouterBackendConfig) error {
-	if !rb.FreeAccess.Enabled || len(rb.Models) == 0 {
+	if !rb.FreeAccess.Enabled || len(rb.Models) == 0 || rb.Discovery.Enabled || strings.TrimSpace(rb.SnapshotPath) != "" {
 		return nil
 	}
-	known := make(map[string]struct{}, len(rb.Models)*2)
-	for _, m := range rb.Models {
-		if id := StripMalibuModelPrefix(m.ID); id != "" {
-			known[id] = struct{}{}
+	known := make(map[string]struct{}, len(rb.Models)*4)
+	add := func(v string) {
+		if s := StripMalibuModelPrefix(v); s != "" {
+			known[s] = struct{}{}
 		}
+		if n := NormalizeModelKey(v); n != "" {
+			known[n] = struct{}{}
+		}
+	}
+	for _, m := range rb.Models {
+		add(m.ID)
 		for _, alias := range m.Aliases {
-			if a := StripMalibuModelPrefix(alias); a != "" {
-				known[a] = struct{}{}
-			}
+			add(alias)
 		}
 	}
 	for _, entry := range rb.FreeAccess.EffectiveModels() {
 		paid := StripMalibuModelPrefix(entry.PaidModelID)
-		if _, ok := known[paid]; !ok {
+		paidNorm := NormalizeModelKey(entry.PaidModelID)
+		_, okExact := known[paid]
+		_, okNorm := known[paidNorm]
+		if !okExact && !okNorm {
 			return fmt.Errorf("router_backend.free_access model %q paid_model_id %q does not match any model id or alias in router_backend.models", entry.ModelID, entry.PaidModelID)
 		}
 	}

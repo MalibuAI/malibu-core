@@ -92,6 +92,42 @@ func (s *Store) LookupFreeAccessModel(model string) (config.FreeAccessModelConfi
 	return s.freeAccessConfig().LookupModel(model)
 }
 
+// ValidateFreeAccessRateCard verifies every effective free access model
+// resolves via RateKeyForWithOverlay on the effective rate card to a positive,
+// non-default row (matching routed admission). When paid_model is set, it must
+// itself resolve so typos are caught.
+func ValidateFreeAccessRateCard(cfg config.FreeAccessConfig, rewards config.RewardsConfig, routed config.RoutedRateCard, overlay map[string]string) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	eff := EffectiveRewardsConfig(rewards, routed)
+	valid := func(k string, e config.RateCardEntry) bool {
+		return k != "" && k != "default" && e.PromptCreditsPerMtok > 0 && e.CompletionCreditsPerMtok > 0
+	}
+	for _, m := range cfg.EffectiveModels() {
+		if paid := strings.TrimSpace(m.PaidModel); paid != "" {
+			if k, e := RateKeyForWithOverlay(eff.RateCard, paid, overlay); valid(k, e) {
+				continue
+			}
+			return fmt.Errorf("free_access model %q paid_model %q has no positive non-default rate-card row", m.Model, m.PaidModel)
+		}
+		if k, e := RateKeyForWithOverlay(eff.RateCard, m.Model, overlay); valid(k, e) {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(m.Model))
+		if rest, ok := strings.CutPrefix(lower, "malibu/"); ok && !strings.HasPrefix(rest, "pool/") {
+			lower = rest
+		}
+		if base, isFree := strings.CutSuffix(lower, "-free"); isFree && base != "" {
+			if k, e := RateKeyForWithOverlay(eff.RateCard, base, overlay); valid(k, e) {
+				continue
+			}
+		}
+		return fmt.Errorf("free_access model %q has no positive non-default rate-card row", m.Model)
+	}
+	return nil
+}
+
 func isFreeAccessModelFor(cfg config.FreeAccessConfig, model string) bool {
 	_, ok := cfg.LookupModel(model)
 	return ok

@@ -577,6 +577,11 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "billing routed rate card: %v\n", err)
 		os.Exit(1)
 	}
+	bootOverlay, _ := billingStore.PublicModelIDsOverlay()
+	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy), bootOverlay); err != nil {
+		fmt.Fprintf(os.Stderr, "free access rate card: %v\n", err)
+		os.Exit(1)
+	}
 	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy)), time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "billing config snapshot: %v\n", err)
@@ -5327,8 +5332,17 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		gatewayPolicyReloadMu.Lock()
 		gatewayPolicyReloadLocked = true
 		var activeGP *buyer.GatewayPolicySnapshot
+		var activeOverlay map[string]string
 		if buyerServer != nil {
 			activeGP = buyerServer.CurrentGatewayPolicy()
+			if activeGP != nil {
+				activeOverlay = activeGP.PublicModelIDs
+			}
+		}
+		if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, activeGP), activeOverlay); err != nil {
+			logger.Error().Err(err).Msg("free access rate card reload rejected")
+			wsServer.DiscardStagedRelease()
+			return
 		}
 		snapshotID, err := reloadBillingConfigV05(billingStores[0],
 			context.Background(),
@@ -5965,6 +5979,9 @@ func validateBootManifestWitness(cfg config.TrustedPoolsConfig) (string, error) 
 func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool) error {
 	if err := buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
 		return fmt.Errorf("billing routed rate card: %w", err)
+	}
+	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, cfg.Billing.RoutedRateCard, nil); err != nil {
+		return fmt.Errorf("free access rate card: %w", err)
 	}
 	if haveCatalog {
 		if _, err := cfg.AutotuneFeeds.ProviderAdmissionBridgeDeadlineTime(); err != nil {

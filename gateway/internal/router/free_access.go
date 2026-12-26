@@ -185,16 +185,17 @@ func freeAccessModelConfig(paid config.RouterBackendModelConfig, entry config.Ro
 	c.FreeAccessPaidModelID = entry.PaidModelID
 	c.FreeAccessMinTier = entry.MinTier
 	if entry.MaxOutputTokens > 0 {
-		if paid.MaxOutputTokens > 0 && paid.MaxOutputTokens < entry.MaxOutputTokens {
+		want := min(entry.MaxOutputTokens, config.ModelMaxOutputTokensCeiling)
+		if paid.MaxOutputTokens > 0 && paid.MaxOutputTokens < want {
 			c.MaxOutputTokens = paid.MaxOutputTokens
 		} else {
-			c.MaxOutputTokens = entry.MaxOutputTokens
+			c.MaxOutputTokens = want
 		}
 	} else if entry.MinTier == config.FreeAccessTierTestDrive && (paid.MaxOutputTokens == 0 || paid.MaxOutputTokens > freeAccessTestDriveMaxOutputTokens) {
 		c.MaxOutputTokens = freeAccessTestDriveMaxOutputTokens
 	}
-	if entry.ContextWindow > 0 && entry.ContextWindow <= config.FreeAccessMaxContextWindowCeiling {
-		want := int(entry.ContextWindow)
+	if entry.ContextWindow > 0 {
+		want := int(min(entry.ContextWindow, config.FreeAccessMaxContextWindowCeiling))
 		if paid.ContextWindow > 0 && paid.ContextWindow < want {
 			c.ContextWindow = paid.ContextWindow
 		} else {

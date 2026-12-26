@@ -109,11 +109,11 @@ func TestRoutedBillingFreeAccessRateCardResolution(t *testing.T) {
 		t.Fatalf("error code = %q, want routed_model_unpriced", errResp.Error.Code)
 	}
 
-	// 4. Unconfigured -free model still fails closed (400 routed_model_unpriced) and never bills paid.
+	// 4. Unconfigured -free spelling (even of a priced model) still fails closed with 400 routed_model_unpriced.
 	rec = doReq(t, svc, "svc-token-test", "admit", admitRequest{
 		AccountID:            "acct-1",
 		RequestID:            "req-free-unconfigured",
-		Model:                "unknown-model-free",
+		Model:                "deepseek-v4.1-flash-free",
 		Funding:              "auto",
 		MaxPromptTokensBound: 1000,
 		MaxOutputTokensBound: 1000,
@@ -122,5 +122,19 @@ func TestRoutedBillingFreeAccessRateCardResolution(t *testing.T) {
 	})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unconfigured free model, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Configured free model with free_access=false still fails closed with 400 routed_model_unpriced.
+	rec = doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID:            "acct-1",
+		RequestID:            "req-free-flag-false",
+		Model:                "deepseek-v4.1-flash-1214-free",
+		Funding:              "prepaid",
+		MaxPromptTokensBound: 1000,
+		MaxOutputTokensBound: 1000,
+		FreeAccess:           false,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for free model with free_access=false, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }

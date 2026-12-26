@@ -581,15 +581,19 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 	matchedKey, entry := billing.RateKeyForWithOverlay(rewards.RateCard, req.Model, overlay)
 	if req.FreeAccess && !validRate(matchedKey, entry) {
 		if reader, ok := s.store.(freeAccessModelReader); ok {
-			if modelCfg, found := reader.LookupFreeAccessModel(req.Model); found && strings.TrimSpace(modelCfg.PaidModel) != "" {
-				matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, modelCfg.PaidModel, overlay)
-			}
-		}
-		if !validRate(matchedKey, entry) {
-			lowerModel := strings.ToLower(strings.TrimSpace(req.Model))
-			stripped := strings.TrimSuffix(strings.TrimPrefix(lowerModel, "malibu/"), "-free")
-			if stripped != "" && stripped != lowerModel {
-				matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, stripped, overlay)
+			if modelCfg, found := reader.LookupFreeAccessModel(req.Model); found {
+				if paid := strings.TrimSpace(modelCfg.PaidModel); paid != "" {
+					matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, paid, overlay)
+				}
+				if !validRate(matchedKey, entry) {
+					lowerModel := strings.ToLower(strings.TrimSpace(req.Model))
+					if rest, ok := strings.CutPrefix(lowerModel, "malibu/"); ok && !strings.HasPrefix(rest, "pool/") {
+						lowerModel = rest
+					}
+					if base, isFree := strings.CutSuffix(lowerModel, "-free"); isFree && base != "" {
+						matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, base, overlay)
+					}
+				}
 			}
 		}
 	}

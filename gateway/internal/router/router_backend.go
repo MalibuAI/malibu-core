@@ -4049,6 +4049,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 
 	autoCtx := autoRoutingContextFrom(r.Context())
+	var autoMatched *routedUpstreamTarget
 	if autoCtx != nil {
 		// Verify PinnedRelaySlug matches a surviving eligible relay leg before
 		// overwriting targets with the synthetic /_relay/auto endpoint.
@@ -4086,6 +4087,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 			return true
 		}
+		autoMatched = matched
 		// Pin upstream dispatch to Relay /_relay/auto with the exact resolved
 		// service slug so Coordinator admission, billing, and Relay dispatch agree.
 		pinned := routedUpstreamTarget{
@@ -4734,8 +4736,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		releaseSlot()
 		if autoCtx == nil {
 			targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
-		} else if len(targets) == 0 || !isRelayBaseURL(targets[0].baseURL) {
-			// Match unlimitedTargetsFor's relay/unlimited-eligible predicate explicitly.
+		} else if autoMatched == nil || len(unlimitedTargetsFor([]routedUpstreamTarget{*autoMatched}, totalConfiguredTargets)) == 0 {
 			targets = nil
 		}
 		if len(targets) == 0 {

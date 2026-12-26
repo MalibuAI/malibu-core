@@ -375,6 +375,19 @@ func TestAutoRoutingPreByteFailoverAndIdempotencyClamp(t *testing.T) {
 	if len(e2.admits) != 1 {
 		t.Fatalf("expected exactly 1 admit with Idempotency-Key, got %d", len(e2.admits))
 	}
+
+	// Client-supplied UUID X-Request-ID also clamps fallback to 1 attempt.
+	e3 := newAutoRoutingHarness(t, true)
+	e3.mu.Lock()
+	e3.failFirstChat = true
+	e3.mu.Unlock()
+	rec3 := e3.postChat(
+		`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{"X-Request-ID": "11111111-2222-4333-8444-555555555555"},
+	)
+	if rec3.Code == http.StatusOK || len(e3.admits) != 1 {
+		t.Fatalf("expected single attempt failure with client UUID X-Request-ID, got status=%d admits=%d", rec3.Code, len(e3.admits))
+	}
 }
 
 func TestAutoRoutingZeroChargeErrorsAndTrustFilter(t *testing.T) {

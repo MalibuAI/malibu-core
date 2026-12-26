@@ -925,6 +925,11 @@ func TestAutoRoutingRound3Regressions(t *testing.T) {
 	if _, _, ok := compactAutoResolvePayload(denseMsgs, nil); ok {
 		t.Fatalf("expected dense oversized messages payload to fail budget check")
 	}
+	// Oversized selector model rejected with 400 auto_invalid_selector before marshaling /resolve payload.
+	recSel := e2.postChat(`{"model":"aa:`+strings.Repeat("5", 200)+`","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recSel.Code != http.StatusBadRequest || !strings.Contains(recSel.Body.String(), "auto_invalid_selector") || len(e2.resolveCalls) != 0 {
+		t.Fatalf("expected 400 auto_invalid_selector with 0 resolve calls for oversized selector, got %d calls=%d body=%s", recSel.Code, len(e2.resolveCalls), recSel.Body.String())
+	}
 	// Oversized scalar max_completion_tokens rejected before marshaling /resolve payload.
 	recMCT := e2.postChat(`{"model":"aa:50:cheapest","max_completion_tokens":"`+strings.Repeat("1", 300)+`","messages":[{"role":"user","content":"hi"}]}`, nil)
 	if recMCT.Code != http.StatusBadRequest || len(e2.resolveCalls) != 0 {

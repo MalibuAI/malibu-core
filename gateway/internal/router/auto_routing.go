@@ -390,7 +390,7 @@ func compactAutoResolveJSONStrings(src []byte, maxOut int) ([]byte, bool) {
 }
 
 func compactAutoResolvePayload(messages, tools json.RawMessage) (json.RawMessage, json.RawMessage, bool) {
-	const budget = autoRoutingMaxResolveBodyBytes - (64 << 10)
+	const budget = autoRoutingMaxResolveBodyBytes - (96 << 10)
 	if len(messages)+len(tools) <= budget {
 		return messages, tools, true
 	}
@@ -726,6 +726,11 @@ func (s *Server) resolveAutoRoutingForRequest(
 	selectorModel := strings.TrimSpace(chat.Model)
 	if selectorModel == "" && len(chat.Candidates) == 1 {
 		selectorModel = strings.TrimSpace(chat.Candidates[0])
+	}
+	if len(selectorModel) > autoRoutingMaxSelectorTargetLen {
+		demand.markGatewayFailure(http.StatusBadRequest, "auto_invalid_selector")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "auto_invalid_selector", "Auto-routing selector exceeds maximum length")
+		return nil, true
 	}
 	if trustTier == trustTierTEE || sortMode == sortModePrivacy || selectorRequestsTEE(selectorModel) {
 		demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)

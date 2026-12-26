@@ -32,6 +32,12 @@ const PRIORITY_TIP_METHODS = [
   "forceSettle",
   "finalize",
 ];
+const OPEN_PRIORITY_METHODS = new Set([
+  "forceOpen",
+  "openChannel",
+  "openChannelWithOffer",
+  "openChannelWithProfiledOffer",
+]);
 const TEN_X_FEE_MULTIPLIER = 10_000_000_000_000_000_000n; // 10 * 1e18 FixedU128
 const TIP_BUFFER_WEI = 15_000_000_000_000_000n; // 0.015 FLOP
 const TIP_FLOOR_WEI = 70_000_000_000_000_000n; // 0.07 FLOP
@@ -172,8 +178,14 @@ function wrapComputeChannelTx(api, signer) {
                   defaults.tip = tip;
                 }
               } catch (err) {
+                if (OPEN_PRIORITY_METHODS.has(method)) {
+                  // Fail closed on opens so we never submit an immortal/untipped open extrinsic.
+                  throw err;
+                }
+                // Time-critical recovery calls (expireForceOpen/timeout/forceSettle/finalize)
+                // still proceed with caller options so transient RPC hiccups do not block refunds.
                 process.stderr?.write?.(
-                  `flop-bridge: tx preflight (era/nonce/tip) failed on ${method}, proceeding with caller options: ${err?.message || err}\n`,
+                  `flop-bridge: tx preflight (era/nonce/tip) failed on recovery ${method}, proceeding with caller options: ${err?.message || err}\n`,
                 );
               }
             }
@@ -379,8 +391,11 @@ async function beforeDeadline(operation, deadlineMs, message = "operation deadli
 }
 
 function isPermanentHttpOpenError(err) {
+  if (err && typeof err === "object" && err.code === "MISSING_ROUTE_KEY") {
+    return true;
+  }
   const msg = String(err?.message || err || "");
-  return /\b4(0[013456789]|1[0-9]|2[0-8])\b|another miner|missing x-flop-session-key/i.test(msg);
+  return /\b4(0[013456789]|1[0-9]|2[0-8])\b|another miner/i.test(msg);
 }
 
 /**
@@ -468,8 +483,11 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
   const requireRouteHeaders = (id) => {
     const headers = routeHeadersByChannel.get(formatHashValue(id));
     if (!headers) {
-      throw new Error(
-        "missing x-flop-session-key route header for channel; call info(id, key, enclaveKey) first",
+      throw Object.assign(
+        new Error(
+          "missing x-flop-session-key route header for channel; call info(id, key, enclaveKey) first",
+        ),
+        { code: "MISSING_ROUTE_KEY" },
       );
     }
     return headers;

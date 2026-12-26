@@ -1128,6 +1128,25 @@ test("bounded runtime unwraps utility.forceBatch, batch, and batchAll in close()
         args: [[makeSettleCall("0x" + "11".repeat(32), "42"), makeSettleCall("0x" + "11".repeat(32), "99")]],
       },
     },
+    {
+      name: "mismatched finalRoot in batch",
+      method: {
+        section: "utility",
+        method: "forceBatch",
+        args: [[{
+          section: "computeChannel",
+          method: "settle",
+          args: [
+            "0x" + "11".repeat(32),
+            "0x" + "ff".repeat(32),
+            "42",
+            "0x" + "33".repeat(32),
+            "0x" + "44".repeat(64),
+            { isSome: false },
+          ],
+        }]],
+      },
+    },
   ];
   for (const tc of negativeCases) {
     let viewBlock = 100n;
@@ -1418,4 +1437,11 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
   );
   await failingRpc.api.tx.computeChannel.finalize("x").signAndSend({ address: "5Addr" }, { signer: "ext" });
   assert.deepEqual(failingRpc.captured[0].opts, { signer: "ext" });
+
+  // Preflight RPC failure on an open extrinsic fails closed instead of sending immortal/untipped.
+  await assert.rejects(
+    () => failingRpc.api.tx.computeChannel.openChannel("x").signAndSend({ address: "5Addr" }),
+    /rpc disconnected/,
+  );
+  assert.equal(failingRpc.captured.length, 1);
 });

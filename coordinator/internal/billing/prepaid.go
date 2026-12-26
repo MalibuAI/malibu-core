@@ -215,6 +215,14 @@ func (b PrepaidBalance) Available() int64 {
 	return b.USDCAvailable() + b.PromoAvailable()
 }
 
+// accountHasSignInTx reports whether a GitHub, Google or wallet sign-in is
+// recorded for the account.
+func accountHasSignInTx(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	return hasRow(ctx, q, "grant account", `SELECT EXISTS(SELECT 1 FROM account_github_links WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM account_google_links WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, accountID)
+}
+
 func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, prepaidSchema); err != nil {
 		return fmt.Errorf("prepaid schema: %w", err)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/rs/zerolog"
 )
 
@@ -24,10 +25,8 @@ const (
 	AccountIDHeader = "X-MacProvider-Affiliate-Account-ID"
 
 	// BuyerEmailHeader carries the buyer's verified sign-in email from the
-	// gateway's identity record on unlimited/checkout only. The gateway sets it
-	// on a fresh upstream request, so a client cannot supply it. It is put on
-	// the Stripe Customer so Stripe can send receipts.
-	BuyerEmailHeader = "X-MacProvider-Buyer-Email"
+	// gateway's identity record (single canonical constant in package prepaid).
+	BuyerEmailHeader = prepaid.BuyerEmailHeader
 
 	// BuyerClientIPHeader carries the gateway-derived buyer IP on
 	// unlimited/checkout only, for consent-gated Meta CAPI matching.

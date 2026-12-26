@@ -117,7 +117,9 @@ type PoolRunner struct {
 	nowFunc    func() time.Time
 
 	lifeMu  sync.Mutex
+	initMu  sync.Mutex
 	closed  bool
+	ready   bool
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	gen     uint64
@@ -279,7 +281,10 @@ func (p *PoolRunner) failPending(err error) {
 	defer p.pendMu.Unlock()
 	for id, ch := range p.pending {
 		delete(p.pending, id)
-		ch <- poolReply{err: err}
+		select {
+		case ch <- poolReply{err: err}:
+		default:
+		}
 	}
 }
 
@@ -321,7 +326,10 @@ func (p *PoolRunner) readLoop(gen uint64, stdout io.ReadCloser) {
 		}
 		p.pendMu.Unlock()
 		if ok {
-			ch <- poolReply{resp: out}
+			select {
+			case ch <- poolReply{resp: out}:
+			default:
+			}
 		}
 	}
 
@@ -338,12 +346,15 @@ func (p *PoolRunner) readLoop(gen uint64, stdout io.ReadCloser) {
 }
 
 func (p *PoolRunner) ensureWorker(ctx context.Context) error {
+	p.initMu.Lock()
+	defer p.initMu.Unlock()
+
 	p.lifeMu.Lock()
 	if p.closed {
 		p.lifeMu.Unlock()
 		return errors.New("pool runner is closed")
 	}
-	if p.cmd != nil && p.stdin != nil {
+	if p.ready && p.cmd != nil && p.stdin != nil {
 		p.lifeMu.Unlock()
 		return nil
 	}
@@ -427,6 +438,11 @@ func (p *PoolRunner) ensureWorker(ctx context.Context) error {
 			FailoverMiner: resp.FailoverMiner,
 		})
 	}
+	p.lifeMu.Lock()
+	if p.gen == gen {
+		p.ready = true
+	}
+	p.lifeMu.Unlock()
 	return nil
 }
 
@@ -487,6 +503,7 @@ func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolW
 }
 
 func (p *PoolRunner) killWorkerLocked() {
+	p.ready = false
 	if p.stdin != nil {
 		_ = p.stdin.Close()
 		p.stdin = nil
@@ -541,6 +558,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	})
 	if err != nil {
 		if ctx.Err() != nil {
+			p.deleteActive(key)
 			return SessionResult{}, &SessionError{
 				Code:          "timeout",
 				Message:       "FLOP pooled session timed out",
@@ -548,6 +566,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 				FailoverMiner: true,
 			}
 		}
+		p.deleteActive(key)
 		return SessionResult{}, &SessionError{
 			Code:          "unavailable",
 			Message:       "FLOP pool worker disconnected during turn",

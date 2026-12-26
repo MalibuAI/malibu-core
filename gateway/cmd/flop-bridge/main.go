@@ -70,7 +70,7 @@ func main() {
 		poolCtx, poolCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer poolCancel()
 		if err := srvHandler.Close(poolCtx); err != nil {
-			logger.Fatalf("flop-bridge pool shutdown error: %v", err)
+			logger.Printf("flop-bridge pool shutdown error: %v", err)
 		}
 	}
 }

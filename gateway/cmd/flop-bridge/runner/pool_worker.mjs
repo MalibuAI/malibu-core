@@ -177,6 +177,7 @@ export function createPoolWorker(deps = {}) {
   let sdkRef = null;
   let cfg = null;
   let activeTurn = null; // { id, controller }
+  const canceledIds = new Set();
 
   function activeSessionList() {
     return Array.from(sessions.values()).map((e) => ({
@@ -398,6 +399,9 @@ export function createPoolWorker(deps = {}) {
     if (!initialized) {
       throw new PoolStopError("unavailable", "pool worker is not initialized", false);
     }
+    if (canceledIds.delete(msg.id)) {
+      throw new PoolStopError("timeout", "turn canceled before execution", true);
+    }
 
     const key = sessionKey(msg.model, msg.miner);
     let entry = sessions.get(key);
@@ -417,6 +421,9 @@ export function createPoolWorker(deps = {}) {
     } else {
       await reapExpired();
       await evictLRUIfFull();
+      if (canceledIds.delete(msg.id)) {
+        throw new PoolStopError("timeout", "turn canceled before opening session", true);
+      }
       entry = await openPooledSession(msg);
     }
 
@@ -491,6 +498,14 @@ export function createPoolWorker(deps = {}) {
   function cancelTurn(targetId) {
     if (activeTurn && activeTurn.id === targetId) {
       activeTurn.controller.abort(new Error("turn canceled by caller"));
+      return true;
+    }
+    if (targetId !== undefined && targetId !== null) {
+      if (canceledIds.size >= 256) {
+        const first = canceledIds.values().next().value;
+        canceledIds.delete(first);
+      }
+      canceledIds.add(targetId);
       return true;
     }
     return false;

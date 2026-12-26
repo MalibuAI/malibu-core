@@ -1736,6 +1736,55 @@ test("pool_worker reuses sessions, rolls over at maxTurns, evicts idle/LRU/failu
     assert.equal(sd.pool_active_sessions, 0);
     assert.equal(closed, 7);
     assert.equal(disconnected, true);
+
+    // Re-init and verify cancelTurn aborts active turnSignal without shutting down the worker.
+    let sawAbort = false;
+    const prevOpen = fakeSdk.computeChannel.LongSession.open;
+    fakeSdk.computeChannel.LongSession.open = async (cfg) => ({
+      turn: async () =>
+        new Promise((resolve, reject) => {
+          const sig = cfg.turnSignal;
+          if (!sig) {
+            resolve({ channelId: "0x00", receipt: { promptTokens: 1, completionTokens: 1 } });
+            return;
+          }
+          sig.addEventListener("abort", () => {
+            sawAbort = true;
+            reject(sig.reason ?? new Error("aborted"));
+          });
+        }),
+      close: async () => {
+        closed += 1;
+      },
+    });
+    await worker.handle({
+      id: 14,
+      op: "init",
+      config: {
+        network: "local",
+        rpcUrl: "ws://127.0.0.1:9944",
+        journalDir: tmpDir,
+        maxFeeMultiplier: 1.5,
+        balanceFloorFlop: 10,
+        timeoutSeconds: 15,
+        windowSeconds: 1800,
+        minOfferWindowSeconds: 600,
+        maxLockSeconds: 3600,
+        maxChannelFlop: 10,
+        budgetFlop: 100,
+        idleTtlSeconds: 10,
+        maxTurnsPerSession: 2,
+        maxSessions: 2,
+      },
+    });
+    const turnPromise = worker.handle(turnMsg(15, "5M7"));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(worker.cancelTurn(15), true);
+    const cancelledRes = await turnPromise;
+    assert.equal(sawAbort, true);
+    assert.equal(cancelledRes.ok, false);
+    assert.equal(worker.getActiveSessions(), 0);
+    fakeSdk.computeChannel.LongSession.open = prevOpen;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -282,7 +282,6 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 				return pooled, res, nil
 			}
 			lastErr = runErr
-			_ = pool.Evict(ctx, parsed.ModelCfg.UpstreamID, pooled.Miner)
 
 			var se *SessionError
 			if errors.As(runErr, &se) {
@@ -292,8 +291,14 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 				if !se.FailoverMiner {
 					return Candidate{}, SessionResult{}, se
 				}
+				evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, pooled.Miner)
+				evictCancel()
 				s.selector.MarkBad(pooled.Pubkey, se.Code)
 			} else {
+				evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, pooled.Miner)
+				evictCancel()
 				if ctx.Err() != nil {
 					return Candidate{}, SessionResult{}, ctx.Err()
 				}
@@ -330,9 +335,6 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 			return cand, res, nil
 		}
 		lastErr = runErr
-		if hasPool {
-			_ = pool.Evict(ctx, parsed.ModelCfg.UpstreamID, cand.Miner)
-		}
 
 		var se *SessionError
 		if errors.As(runErr, &se) {
@@ -342,8 +344,18 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 			if !se.FailoverMiner {
 				return Candidate{}, SessionResult{}, se
 			}
+			if hasPool {
+				evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, cand.Miner)
+				evictCancel()
+			}
 			s.selector.MarkBad(cand.Pubkey, se.Code)
 			continue
+		}
+		if hasPool {
+			evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, cand.Miner)
+			evictCancel()
 		}
 		if ctx.Err() != nil {
 			return Candidate{}, SessionResult{}, ctx.Err()

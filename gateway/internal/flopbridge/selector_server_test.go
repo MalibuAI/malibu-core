@@ -1564,6 +1564,29 @@ func TestServerPrefersPooledMinerEvictsOnFailureAndExposesHealthz(t *testing.T) 
 		t.Fatalf("expected only pooledPub marked bad")
 	}
 
+	// Non-failover buyer-side error (fee_too_high) must NOT evict or mark bad a healthy pooled session.
+	pool.mu.Lock()
+	pool.pooled["qwen/qwen3-14b"] = Candidate{
+		Miner: freshAddr, Pubkey: freshPub, Endpoint: offerSrv.URL, Model: "qwen/qwen3-14b", EffectiveEscrowFLOP: 5.0, MaxTokens: 1024, Source: "pool",
+	}
+	pool.handler = func(_ context.Context, _ SessionRequest) (SessionResult, error) {
+		return SessionResult{}, &SessionError{Code: "fee_too_high", Message: "fee spike", HTTPStatus: http.StatusServiceUnavailable, FailoverMiner: false}
+	}
+	pool.mu.Unlock()
+	feeReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`))
+	feeReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	feeRec := httptest.NewRecorder()
+	srv.ServeHTTP(feeRec, feeReq)
+	if feeRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on fee_too_high, got %d", feeRec.Code)
+	}
+	if len(pool.evicted) != 1 {
+		t.Fatalf("non-failover error must not evict healthy pooled session, evicted=%+v", pool.evicted)
+	}
+	if srv.selector.isBad(freshPub) {
+		t.Fatalf("non-failover error must not mark healthy pooled miner bad")
+	}
+
 	if err := srv.Close(context.Background()); err != nil || !pool.closed {
 		t.Fatalf("expected Server.Close to close pool, err=%v closed=%v", err, pool.closed)
 	}

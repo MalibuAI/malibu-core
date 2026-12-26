@@ -52,6 +52,7 @@ type poolWorkerInitConfig struct {
 type poolWorkerRequest struct {
 	ID         int64                 `json:"id"`
 	Op         string                `json:"op"`
+	TargetID   int64                 `json:"targetId,omitempty"`
 	Config     *poolWorkerInitConfig `json:"config,omitempty"`
 	RequestID  string                `json:"requestId,omitempty"`
 	Miner      string                `json:"miner,omitempty"`
@@ -85,6 +86,11 @@ type poolWorkerResponse struct {
 	RefundableAfterBlock uint64     `json:"refundable_after_block,omitempty"`
 }
 
+type poolReply struct {
+	resp poolWorkerResponse
+	err  error
+}
+
 type trackedPooledSession struct {
 	candidate Candidate
 	turns     int
@@ -93,20 +99,36 @@ type trackedPooledSession struct {
 
 // PoolRunner manages a persistent Node pool_worker.mjs subprocess over NDJSON
 // stdin/stdout to reuse open LongSession compute channels across turns.
+//
+// Lock discipline:
+//   - activeMu guards active map only so LookupPooled/ActiveSessions (/healthz)
+//     never block behind in-flight turns.
+//   - lifeMu guards worker process start/stop and generation counter.
+//   - writeMu serializes writes to worker stdin.
+//   - pendMu guards pending response waiters matched by request ID.
+//
+// Caller context cancellation cancels only that turn via op:"cancel" without
+// killing the worker process and orphaning other healthy pooled channels.
 type PoolRunner struct {
 	cfg        Config
 	scriptPath string
 	journalDir string
 	seq        atomic.Int64
+	nowFunc    func() time.Time
 
-	mu      sync.Mutex
+	lifeMu  sync.Mutex
 	closed  bool
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
-	reader  *bufio.Reader
+	gen     uint64
 	stderr  cappedBuffer
-	active  map[string]trackedPooledSession
-	nowFunc func() time.Time
+	writeMu sync.Mutex
+
+	pendMu  sync.Mutex
+	pending map[int64]chan poolReply
+
+	activeMu sync.Mutex
+	active   map[string]trackedPooledSession
 }
 
 // NewPoolRunner resolves pool_worker.mjs and prepares the owner-only journal directory.
@@ -129,6 +151,7 @@ func NewPoolRunner(cfg Config) (*PoolRunner, error) {
 		cfg:        cfg,
 		scriptPath: resolved,
 		journalDir: journalDir,
+		pending:    make(map[int64]chan poolReply),
 		active:     make(map[string]trackedPooledSession),
 		nowFunc:    time.Now,
 	}, nil
@@ -177,11 +200,30 @@ func poolKey(model, miner string) string {
 	return strings.ToLower(strings.TrimSpace(model)) + "\n" + strings.TrimSpace(miner)
 }
 
+func (p *PoolRunner) clearActive() {
+	p.activeMu.Lock()
+	clear(p.active)
+	p.activeMu.Unlock()
+}
+
+func (p *PoolRunner) deleteActive(key string) {
+	p.activeMu.Lock()
+	delete(p.active, key)
+	p.activeMu.Unlock()
+}
+
+func (p *PoolRunner) setActive(key string, entry trackedPooledSession) {
+	p.activeMu.Lock()
+	p.active[key] = entry
+	p.activeMu.Unlock()
+}
+
 // LookupPooled returns the most recently used healthy pooled miner candidate for model.
+// Never blocks behind in-flight worker I/O.
 func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || len(p.active) == 0 {
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	if len(p.active) == 0 {
 		return Candidate{}, false
 	}
 	now := p.nowFunc()
@@ -215,9 +257,10 @@ func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
 }
 
 // ActiveSessions returns the number of currently tracked non-expired pooled sessions.
+// Never blocks behind in-flight worker I/O.
 func (p *PoolRunner) ActiveSessions() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
 	now := p.nowFunc()
 	idleTTL := time.Duration(p.cfg.Session.Pool.IdleTTLSeconds) * time.Second
 	count := 0
@@ -231,13 +274,80 @@ func (p *PoolRunner) ActiveSessions() int {
 	return count
 }
 
-func (p *PoolRunner) ensureWorkerLocked(ctx context.Context) error {
+func (p *PoolRunner) failPending(err error) {
+	p.pendMu.Lock()
+	defer p.pendMu.Unlock()
+	for id, ch := range p.pending {
+		delete(p.pending, id)
+		ch <- poolReply{err: err}
+	}
+}
+
+func (p *PoolRunner) readLoop(gen uint64, stdout io.ReadCloser) {
+	reader := bufio.NewReaderSize(stdout, 64<<10)
+	var loopErr error
+	for {
+		var buf []byte
+		for {
+			part, isPrefix, rErr := reader.ReadLine()
+			if len(buf)+len(part) > maxPoolLineBytes {
+				loopErr = errors.New("pool worker response exceeds line limit")
+				break
+			}
+			buf = append(buf, part...)
+			if rErr != nil {
+				loopErr = rErr
+				break
+			}
+			if !isPrefix {
+				break
+			}
+		}
+		if loopErr != nil {
+			break
+		}
+		if len(buf) == 0 {
+			continue
+		}
+		var out poolWorkerResponse
+		if err := json.Unmarshal(buf, &out); err != nil {
+			loopErr = fmt.Errorf("decode pool worker response: %w", err)
+			break
+		}
+		p.pendMu.Lock()
+		ch, ok := p.pending[out.ID]
+		if ok {
+			delete(p.pending, out.ID)
+		}
+		p.pendMu.Unlock()
+		if ok {
+			ch <- poolReply{resp: out}
+		}
+	}
+
+	_ = stdout.Close()
+	if loopErr == nil {
+		loopErr = io.EOF
+	}
+	p.lifeMu.Lock()
+	if p.gen == gen {
+		p.killWorkerLocked()
+	}
+	p.lifeMu.Unlock()
+	p.failPending(fmt.Errorf("read pool worker response: %w", loopErr))
+}
+
+func (p *PoolRunner) ensureWorker(ctx context.Context) error {
+	p.lifeMu.Lock()
 	if p.closed {
+		p.lifeMu.Unlock()
 		return errors.New("pool runner is closed")
 	}
-	if p.cmd != nil && p.cmd.ProcessState == nil && p.stdin != nil && p.reader != nil {
+	if p.cmd != nil && p.stdin != nil {
+		p.lifeMu.Unlock()
 		return nil
 	}
+
 	p.killWorkerLocked()
 
 	cmd := exec.Command(p.cfg.Runner.NodeBinary, p.scriptPath)
@@ -247,22 +357,29 @@ func (p *PoolRunner) ensureWorkerLocked(ctx context.Context) error {
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		p.lifeMu.Unlock()
 		return fmt.Errorf("pool worker stdin pipe: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		p.lifeMu.Unlock()
 		return fmt.Errorf("pool worker stdout pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
+		p.lifeMu.Unlock()
 		return fmt.Errorf("start pool worker: %w", err)
 	}
 
+	p.gen++
+	gen := p.gen
 	p.cmd = cmd
 	p.stdin = stdin
-	p.reader = bufio.NewReaderSize(stdout, 64<<10)
-	clear(p.active)
+	p.clearActive()
+	go p.readLoop(gen, stdout)
+	p.lifeMu.Unlock()
 
 	initReq := poolWorkerRequest{
 		ID: p.seq.Add(1),
@@ -289,13 +406,21 @@ func (p *PoolRunner) ensureWorkerLocked(ctx context.Context) error {
 			MaxSessions:           p.cfg.Session.Pool.MaxSessions,
 		},
 	}
-	resp, err := p.exchangeLocked(ctx, initReq)
+	resp, err := p.exchange(ctx, initReq)
 	if err != nil {
-		p.killWorkerLocked()
+		p.lifeMu.Lock()
+		if p.gen == gen {
+			p.killWorkerLocked()
+		}
+		p.lifeMu.Unlock()
 		return err
 	}
 	if !resp.OK {
-		p.killWorkerLocked()
+		p.lifeMu.Lock()
+		if p.gen == gen {
+			p.killWorkerLocked()
+		}
+		p.lifeMu.Unlock()
 		return mapRunnerError(runnerOutputEnvelope{
 			Code:          resp.Code,
 			Message:       resp.Message,
@@ -305,59 +430,59 @@ func (p *PoolRunner) ensureWorkerLocked(ctx context.Context) error {
 	return nil
 }
 
-func (p *PoolRunner) exchangeLocked(ctx context.Context, req poolWorkerRequest) (poolWorkerResponse, error) {
-	if p.stdin == nil || p.reader == nil {
-		return poolWorkerResponse{}, errors.New("pool worker is not running")
-	}
+func (p *PoolRunner) writeRequest(req poolWorkerRequest) error {
 	raw, err := json.Marshal(req)
 	if err != nil {
-		return poolWorkerResponse{}, fmt.Errorf("encode pool worker request: %w", err)
+		return fmt.Errorf("encode pool worker request: %w", err)
 	}
-	if _, err := p.stdin.Write(append(raw, '\n')); err != nil {
-		return poolWorkerResponse{}, fmt.Errorf("write pool worker request: %w", err)
+	p.lifeMu.Lock()
+	stdin := p.stdin
+	p.lifeMu.Unlock()
+	if stdin == nil {
+		return errors.New("pool worker is not running")
 	}
+	p.writeMu.Lock()
+	_, err = stdin.Write(append(raw, '\n'))
+	p.writeMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("write pool worker request: %w", err)
+	}
+	return nil
+}
 
-	type readResult struct {
-		line []byte
-		err  error
+func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolWorkerResponse, error) {
+	ch := make(chan poolReply, 1)
+	p.pendMu.Lock()
+	p.pending[req.ID] = ch
+	p.pendMu.Unlock()
+
+	if err := p.writeRequest(req); err != nil {
+		p.pendMu.Lock()
+		delete(p.pending, req.ID)
+		p.pendMu.Unlock()
+		return poolWorkerResponse{}, err
 	}
-	ch := make(chan readResult, 1)
-	reader := p.reader
-	go func() {
-		var buf []byte
-		for {
-			part, isPrefix, rErr := reader.ReadLine()
-			if len(buf)+len(part) > maxPoolLineBytes {
-				ch <- readResult{err: errors.New("pool worker response exceeds line limit")}
-				return
-			}
-			buf = append(buf, part...)
-			if rErr != nil {
-				ch <- readResult{err: rErr}
-				return
-			}
-			if !isPrefix {
-				ch <- readResult{line: buf}
-				return
-			}
-		}
-	}()
 
 	select {
 	case <-ctx.Done():
-		p.killWorkerLocked()
+		p.pendMu.Lock()
+		delete(p.pending, req.ID)
+		p.pendMu.Unlock()
+		// Request cooperative per-turn abort without killing the worker or
+		// orphaning other healthy pooled sessions.
+		if req.Op == "turn" {
+			_ = p.writeRequest(poolWorkerRequest{
+				ID:       p.seq.Add(1),
+				Op:       "cancel",
+				TargetID: req.ID,
+			})
+		}
 		return poolWorkerResponse{}, ctx.Err()
-	case res := <-ch:
-		if res.err != nil {
-			p.killWorkerLocked()
-			return poolWorkerResponse{}, fmt.Errorf("read pool worker response: %w", res.err)
+	case reply := <-ch:
+		if reply.err != nil {
+			return poolWorkerResponse{}, reply.err
 		}
-		var out poolWorkerResponse
-		if err := json.Unmarshal(res.line, &out); err != nil {
-			p.killWorkerLocked()
-			return poolWorkerResponse{}, fmt.Errorf("decode pool worker response: %w", err)
-		}
-		return out, nil
+		return reply.resp, nil
 	}
 }
 
@@ -373,17 +498,13 @@ func (p *PoolRunner) killWorkerLocked() {
 		_ = p.cmd.Wait()
 		p.cmd = nil
 	}
-	p.reader = nil
-	clear(p.active)
+	p.clearActive()
 }
 
 // RunDirectSession executes a turn through the persistent LongSession worker,
 // reusing an existing healthy channel for (model, miner) whenever available.
 func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (SessionResult, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if err := p.ensureWorkerLocked(ctx); err != nil {
+	if err := p.ensureWorker(ctx); err != nil {
 		if ctx.Err() != nil {
 			return SessionResult{}, &SessionError{
 				Code:          "timeout",
@@ -407,7 +528,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	chat := req.Chat
 	turnID := p.seq.Add(1)
 	key := poolKey(req.Candidate.Model, req.Candidate.Miner)
-	resp, err := p.exchangeLocked(ctx, poolWorkerRequest{
+	resp, err := p.exchange(ctx, poolWorkerRequest{
 		ID:         turnID,
 		Op:         "turn",
 		RequestID:  fmt.Sprintf("fb-%d-%d", p.nowFunc().UnixNano(), turnID),
@@ -436,25 +557,28 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	}
 
 	if !resp.OK {
-		delete(p.active, key)
-		return SessionResult{}, mapRunnerError(runnerOutputEnvelope{
+		mapped := mapRunnerError(runnerOutputEnvelope{
 			Code:                 resp.Code,
 			Message:              resp.Message,
 			FailoverMiner:        resp.FailoverMiner,
 			ChannelID:            resp.ChannelID,
 			RefundableAfterBlock: resp.RefundableAfterBlock,
 		})
+		if mapped.FailoverMiner {
+			p.deleteActive(key)
+		}
+		return SessionResult{}, mapped
 	}
 
 	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
 	if maxTurns > 0 && resp.SessionTurns >= maxTurns {
-		delete(p.active, key)
+		p.deleteActive(key)
 	} else {
-		p.active[key] = trackedPooledSession{
+		p.setActive(key, trackedPooledSession{
 			candidate: req.Candidate,
 			turns:     resp.SessionTurns,
 			lastUsed:  p.nowFunc(),
-		}
+		})
 	}
 
 	finish := strings.TrimSpace(resp.FinishReason)
@@ -480,14 +604,15 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 
 // Evict cooperatively closes and removes a failed/bad pooled session.
 func (p *PoolRunner) Evict(ctx context.Context, model, miner string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	key := poolKey(model, miner)
-	delete(p.active, key)
-	if p.cmd == nil || p.stdin == nil || p.reader == nil {
+	p.deleteActive(key)
+	p.lifeMu.Lock()
+	running := p.cmd != nil && p.stdin != nil
+	p.lifeMu.Unlock()
+	if !running {
 		return nil
 	}
-	_, err := p.exchangeLocked(ctx, poolWorkerRequest{
+	_, err := p.exchange(ctx, poolWorkerRequest{
 		ID:    p.seq.Add(1),
 		Op:    "evict",
 		Model: model,
@@ -498,25 +623,26 @@ func (p *PoolRunner) Evict(ctx context.Context, model, miner string) error {
 
 // Close cooperatively shuts down all pooled sessions and disconnects the worker.
 func (p *PoolRunner) Close(ctx context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.lifeMu.Lock()
 	if p.closed {
+		p.lifeMu.Unlock()
 		return nil
 	}
 	p.closed = true
-	clear(p.active)
-	if p.cmd == nil {
+	running := p.cmd != nil && p.stdin != nil
+	p.lifeMu.Unlock()
+
+	p.clearActive()
+	if !running {
 		return nil
 	}
-	if p.stdin != nil && p.reader != nil {
-		_, _ = p.exchangeLocked(ctx, poolWorkerRequest{
-			ID: p.seq.Add(1),
-			Op: "shutdown",
-		})
-	}
-	if p.cmd != nil {
-		p.killWorkerLocked()
-	}
+	_, _ = p.exchange(ctx, poolWorkerRequest{
+		ID: p.seq.Add(1),
+		Op: "shutdown",
+	})
+	p.lifeMu.Lock()
+	p.killWorkerLocked()
+	p.lifeMu.Unlock()
 	return nil
 }
 

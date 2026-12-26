@@ -62,12 +62,14 @@ func main() {
 		}
 	case sig := <-sigCh:
 		logger.Printf("flop-bridge shutting down on signal %v", sig)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(ctx); err != nil {
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := httpSrv.Shutdown(httpCtx); err != nil {
 			logger.Printf("flop-bridge graceful HTTP shutdown error: %v", err)
 		}
-		if err := srvHandler.Close(ctx); err != nil {
+		httpCancel()
+		poolCtx, poolCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer poolCancel()
+		if err := srvHandler.Close(poolCtx); err != nil {
 			logger.Fatalf("flop-bridge pool shutdown error: %v", err)
 		}
 	}

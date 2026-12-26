@@ -169,13 +169,14 @@ function defaultWorstCaseTurnGn(envelope, encodeEnvelope) {
  */
 export function createPoolWorker(deps = {}) {
   const now = deps.now ?? (() => Date.now());
-  const sessions = new Map(); // key -> { key, model, miner, endpoint, session, turns, createdAt, lastUsedAt }
+  const sessions = new Map(); // key -> { key, model, miner, endpoint, session, turns, createdAt, lastUsedAt, signalHolder }
   let initialized = false;
   let client = null;
   let api = null;
   let pair = null;
   let sdkRef = null;
   let cfg = null;
+  let activeTurn = null; // { id, controller }
 
   function activeSessionList() {
     return Array.from(sessions.values()).map((e) => ({
@@ -294,7 +295,8 @@ export function createPoolWorker(deps = {}) {
       ? deps.worstCaseTurnGn
       : (env) => defaultWorstCaseTurnGn(env, cc.encodeChatTurnEnvelope);
 
-    const session = await cc.LongSession.open({
+    const signalHolder = { current: undefined };
+    const openCfg = {
       api,
       submitter,
       journal,
@@ -314,10 +316,14 @@ export function createPoolWorker(deps = {}) {
       // Explicitly keep walletEvidence disabled: @flop-labs/sdk@0.19.0
       // wallet-reconciliation.js strictly rejects nonzero priority tips.
       walletEvidence: false,
+      get turnSignal() {
+        return signalHolder.current;
+      },
       beforeSpend: async () => {
         await checkBeforeSpend(escrowFlop);
       },
-    });
+    };
+    const session = await cc.LongSession.open(openCfg);
 
     const ts = now();
     const entry = {
@@ -326,6 +332,7 @@ export function createPoolWorker(deps = {}) {
       miner: req.miner,
       endpoint: req.endpoint,
       session,
+      signalHolder,
       turns: 0,
       createdAt: ts,
       lastUsedAt: ts,
@@ -391,18 +398,24 @@ export function createPoolWorker(deps = {}) {
     if (!initialized) {
       throw new PoolStopError("unavailable", "pool worker is not initialized", false);
     }
-    await reapExpired();
 
     const key = sessionKey(msg.model, msg.miner);
     let entry = sessions.get(key);
     let reused = false;
-    if (entry && entry.endpoint !== msg.endpoint) {
+    const cutoff = now() - cfg.idleTtlMs;
+    if (
+      entry &&
+      (entry.endpoint !== msg.endpoint ||
+        entry.lastUsedAt <= cutoff ||
+        entry.turns >= cfg.maxTurnsPerSession)
+    ) {
       await closeEntry(key);
       entry = undefined;
     }
     if (entry) {
       reused = true;
     } else {
+      await reapExpired();
       await evictLRUIfFull();
       entry = await openPooledSession(msg);
     }
@@ -411,6 +424,9 @@ export function createPoolWorker(deps = {}) {
     const requestId = String(msg.requestId || `req-${now()}-${entry.turns + 1}`);
     let streamed = "";
     let turnResult;
+    const controller = new AbortController();
+    activeTurn = { id: msg.id, controller };
+    entry.signalHolder.current = controller.signal;
     try {
       turnResult = await entry.session.turn(chat, {
         requestId,
@@ -421,6 +437,11 @@ export function createPoolWorker(deps = {}) {
     } catch (err) {
       await closeEntry(key);
       throw err;
+    } finally {
+      entry.signalHolder.current = undefined;
+      if (activeTurn?.id === msg.id) {
+        activeTurn = null;
+      }
     }
 
     entry.turns += 1;
@@ -467,6 +488,14 @@ export function createPoolWorker(deps = {}) {
     return { id: msg.id, ok: true, pool_active_sessions: 0 };
   }
 
+  function cancelTurn(targetId) {
+    if (activeTurn && activeTurn.id === targetId) {
+      activeTurn.controller.abort(new Error("turn canceled by caller"));
+      return true;
+    }
+    return false;
+  }
+
   async function handle(msg) {
     if (!msg || typeof msg !== "object") {
       return { id: null, ok: false, code: "turn_failed", message: "invalid message", failoverMiner: true };
@@ -477,6 +506,8 @@ export function createPoolWorker(deps = {}) {
           return await handleInit(msg);
         case "turn":
           return await handleTurn(msg);
+        case "cancel":
+          return { id: msg.id, ok: true, canceled: cancelTurn(msg.targetId), pool_active_sessions: sessions.size };
         case "evict":
           return await handleEvict(msg);
         case "status":
@@ -510,6 +541,7 @@ export function createPoolWorker(deps = {}) {
 
   return {
     handle,
+    cancelTurn,
     getActiveSessions: () => sessions.size,
   };
 }
@@ -521,17 +553,23 @@ async function main() {
   let shuttingDown = false;
 
   const enqueue = (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      process.stdout.write(
+        `${JSON.stringify({ id: null, ok: false, code: "turn_failed", message: "malformed NDJSON input", failoverMiner: false })}\n`,
+      );
+      return;
+    }
+    // Handle per-turn cancel immediately without waiting behind the running turn.
+    if (msg?.op === "cancel") {
+      const canceled = worker.cancelTurn(msg.targetId);
+      process.stdout.write(`${JSON.stringify({ id: msg.id, ok: true, canceled })}\n`);
+      return;
+    }
     chain = chain.then(async () => {
-      if (!line.trim()) return;
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        process.stdout.write(
-          `${JSON.stringify({ id: null, ok: false, code: "turn_failed", message: "malformed NDJSON input", failoverMiner: false })}\n`,
-        );
-        return;
-      }
       const res = await worker.handle(msg);
       process.stdout.write(`${JSON.stringify(res)}\n`);
       if (msg?.op === "shutdown") {

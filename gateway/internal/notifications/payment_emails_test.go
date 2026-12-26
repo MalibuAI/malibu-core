@@ -173,8 +173,8 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	pmSt, pmSnd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
 	pmr := newRunner(cfg, pmSt, pmSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
 	pmr.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) { return PaymentRecipient{}, errors.New("busy") })
-	if _, err := pmr.RunOnce(context.Background()); err == nil || len(pmSt.rows) != 0 {
-		t.Fatalf("primary err: %v %v", err, pmSt.rows)
+	if _, err := pmr.RunOnce(context.Background()); err != nil || len(pmSt.rows) != 0 {
+		t.Fatalf("primary err should release and continue: %v %v", err, pmSt.rows)
 	}
 	pmr.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) { return PaymentRecipient{Eligible: false}, nil })
 	if res, err := pmr.RunOnce(context.Background()); err != nil || res.NoLongerEligible != 1 || len(pmSnd.msgs) != 0 {

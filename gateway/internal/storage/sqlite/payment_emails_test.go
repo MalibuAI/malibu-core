@@ -50,4 +50,17 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 	if err := s.FinishPaymentEmail(ctx, id, tmpl, "bogus", "", now); err == nil {
 		t.Fatal("expected invalid status error")
 	}
+	failID := "prepaid:stripe:tx:stripe:pi_term_fail"
+	if ok, err := s.ClaimPaymentEmail(ctx, failID, tmpl, "acct_1", "2026-12-26", now); err != nil || !ok {
+		t.Fatalf("claim fail: %v %v", ok, err)
+	}
+	if err := s.FinishPaymentEmail(ctx, failID, tmpl, storage.EmailStatusFailed, "", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleasePaymentEmailClaim(ctx, failID, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasPaymentEmail(ctx, failID, tmpl); err != nil || !has {
+		t.Fatalf("terminal failed row must survive ReleasePaymentEmailClaim: has=%v err=%v", has, err)
+	}
 }

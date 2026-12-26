@@ -190,7 +190,11 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 			}
 			attempted = true
 			if err := r.sendOne(ctx, ev, tmpl, subj, htmlBody, textBody, occurredAt.UTC().Format("2006-01-02"), rec.Email, &res); err != nil {
-				return res, err
+				if errors.Is(err, ErrProviderStop) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || (r.paused != nil && r.paused()) {
+					return res, err
+				}
+				slog.Warn("payment confirmation skipped after per-event error", "event_id", ev.EventID, "template", tmpl, "error", err)
+				continue
 			}
 		}
 		if len(events) < paymentEmailsFetchLimit {

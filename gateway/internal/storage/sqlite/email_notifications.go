@@ -424,13 +424,15 @@ func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string) (
 	return err == nil, err
 }
 
-// ReleasePaymentEmailClaim deletes an un-sent claim row (status IN ('claimed','failed')
-// and empty provider_message_id) so a retryable failure can be retried on the next poll.
+// ReleasePaymentEmailClaim deletes an un-sent in-flight claim row
+// (status = 'claimed' and empty provider_message_id) so a retryable error can
+// be retried on the next poll. Terminal 'failed', 'sent', and 'skipped' rows
+// are never deleted.
 func (s *Store) ReleasePaymentEmailClaim(ctx context.Context, eventID, template string) error {
 	_, err := s.db.ExecContext(ctx, `
 		DELETE FROM payment_email_log
 		 WHERE event_id = ? AND template = ?
-		   AND status IN ('claimed', 'failed') AND provider_message_id = ''`,
+		   AND status = 'claimed' AND provider_message_id = ''`,
 		eventID, template)
 	return err
 }

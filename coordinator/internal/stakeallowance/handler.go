@@ -63,6 +63,9 @@ type Deps struct {
 	// PayoutAddresses lists the payout addresses of the given providers
 	// (the account's linked wallets).
 	PayoutAddresses func(ctx context.Context, providerIDs []string) ([]string, error)
+	// ReleaseIfClosed releases a stake that was locked while the account was
+	// being closed for good, and reports whether it is closed (optional).
+	ReleaseIfClosed func(ctx context.Context, accountID string) (bool, error)
 	Now             func() time.Time
 	Logger          zerolog.Logger
 }
@@ -229,6 +232,24 @@ func (h *handler) handleStake(w http.ResponseWriter, r *http.Request, p principa
 		result, err = h.deps.Ledger.Lock(r.Context(), req)
 		if h.writeStakeError(w, err) {
 			return
+		}
+		if h.deps.ReleaseIfClosed != nil {
+			// The lock is committed: the check must not stop with the caller.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			closed, err := h.deps.ReleaseIfClosed(ctx, p.AccountID)
+			if err != nil {
+				h.deps.Logger.Error().Err(err).Str("account_id", p.AccountID).Msg("stake: account closure check after a lock failed")
+			}
+			if closed {
+				writeError(w, http.StatusForbidden, "permission_error", "account_closed", "This account is closed")
+				return
+			}
+			if err != nil {
+				// A retry with the same key replays the lock and checks again.
+				writeError(w, http.StatusServiceUnavailable, "api_error", "stake_source_unavailable", "Staking is not available right now")
+				return
+			}
 		}
 	} else {
 		result, err = h.deps.Ledger.Unlock(r.Context(), req)

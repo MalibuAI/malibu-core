@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
@@ -17,27 +18,69 @@ import (
 
 func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool.Registry, logger zerolog.Logger) (*flop.Service, func()) {
 	var store flop.Store = flop.NewMemoryStore()
-	cleanup := func() {}
+	var (
+		pgMu           sync.Mutex
+		pgDB           *sql.DB
+		pgClosed       bool
+		reconnectStore func(context.Context) (flop.Store, error)
+	)
+	cleanup := func() {
+		pgMu.Lock()
+		pgClosed = true
+		db := pgDB
+		pgDB = nil
+		pgMu.Unlock()
+		if db != nil {
+			_ = db.Close()
+		}
+	}
+	storeUnavailable := false
 
-	if dsn := strings.TrimSpace(os.Getenv("MALIBU_FLOP_CAMPAIGN_WRITER_DSN")); dsn != "" {
+	connectPG := func(cctx context.Context, dsn string) (*sql.DB, error) {
 		db, err := sql.Open("postgres", dsn)
 		if err != nil {
-			logger.Warn().Err(err).Msg("flop campaign postgres open failed; falling back to in-memory store")
-		} else {
-			db.SetMaxOpenConns(8)
-			db.SetMaxIdleConns(4)
-			db.SetConnMaxLifetime(30 * time.Minute)
-			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err = db.PingContext(pingCtx)
-			cancel()
+			return nil, err
+		}
+		db.SetMaxOpenConns(8)
+		db.SetMaxIdleConns(4)
+		db.SetConnMaxLifetime(30 * time.Minute)
+		pingCtx, cancel := context.WithTimeout(cctx, 5*time.Second)
+		err = db.PingContext(pingCtx)
+		cancel()
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		pgMu.Lock()
+		if pgClosed {
+			pgMu.Unlock()
+			_ = db.Close()
+			return nil, context.Canceled
+		}
+		if pgDB != nil {
+			_ = pgDB.Close()
+		}
+		pgDB = db
+		pgMu.Unlock()
+		return db, nil
+	}
+
+	if dsn := strings.TrimSpace(os.Getenv("MALIBU_FLOP_CAMPAIGN_WRITER_DSN")); dsn != "" {
+		storeUnavailable = true
+		reconnectStore = func(rctx context.Context) (flop.Store, error) {
+			db, err := connectPG(rctx, dsn)
 			if err != nil {
-				logger.Warn().Err(err).Msg("flop campaign postgres ping failed; falling back to in-memory store")
-				_ = db.Close()
-			} else {
-				store = flop.NewPGStore(db)
-				cleanup = func() { _ = db.Close() }
-				logger.Info().Msg("flop campaign postgres store connected as flop_campaign_writer")
+				return nil, err
 			}
+			logger.Info().Msg("flop campaign postgres store reconnected as flop_campaign_writer")
+			return flop.NewPGStore(db), nil
+		}
+		db, err := connectPG(ctx, dsn)
+		if err != nil {
+			logger.Warn().Err(err).Msg("flop campaign postgres connect failed; falling back to in-memory store (deletions fail closed until reconnect succeeds)")
+		} else {
+			store, storeUnavailable = flop.NewPGStore(db), false
+			logger.Info().Msg("flop campaign postgres store connected as flop_campaign_writer")
 		}
 	}
 
@@ -86,6 +129,8 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 		ScoringPolicy:         &scoringPolicy,
 		ResolveDNS:            true,
 		Store:                 store,
+		StoreUnavailable:      storeUnavailable,
+		ReconnectStore:        reconnectStore,
 		BridgeProofSecret:     bridgeProofSecret,
 		BillingReadDB:         billingReadDB,
 		LiveSPEC022Providers:  liveSPEC022Fn,

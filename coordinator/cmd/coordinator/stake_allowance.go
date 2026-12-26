@@ -10,6 +10,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/augstar/macprovider-coordinator/internal/rewards"
 	"github.com/augstar/macprovider-coordinator/internal/stakeallowance"
 	prom "github.com/prometheus/client_golang/prometheus"
@@ -19,8 +20,9 @@ import (
 // setupStakeAllowance wires SPEC-050: the stake ledger over the rewards
 // database, the daily allowance refresh, and the internal handler. Without a
 // rewards database the stake source is unavailable: stake calls answer 503
-// and no allowance is granted; the rest of the coordinator is unaffected.
-func setupStakeAllowance(ctx context.Context, cfg *config.Config, coordinatorDB, rewardsDB *sql.DB, billingStore *billing.Store, logger zerolog.Logger) http.Handler {
+// and no allowance is granted; the rest of the coordinator is unaffected. It
+// also returns the step that releases the stake of a closed account.
+func setupStakeAllowance(ctx context.Context, cfg *config.Config, coordinatorDB, rewardsDB *sql.DB, billingStore *billing.Store, logger zerolog.Logger) (http.Handler, []prepaid.ClosureStep) {
 	logger = logger.With().Str("subsystem", "stake_allowance").Logger()
 	deps := stakeallowance.Deps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
@@ -32,6 +34,7 @@ func setupStakeAllowance(ctx context.Context, cfg *config.Config, coordinatorDB,
 		deps.Allowance = billingStore
 	}
 	var source billing.AllowanceStakeSource
+	var closure []prepaid.ClosureStep
 	if rewardsDB != nil {
 		ledger, err := rewards.NewStakeLedger(rewardsDB,
 			time.Duration(cfg.StakeAllowance.UnlockCooldownHours)*time.Hour,
@@ -40,6 +43,10 @@ func setupStakeAllowance(ctx context.Context, cfg *config.Config, coordinatorDB,
 			logger.Warn().Err(err).Msg("SPEC-050 stake ledger unavailable")
 		} else {
 			deps.Ledger = ledger
+			closure = append(closure, prepaid.ClosureStep{Name: "stake", Run: ledger.ReleaseAll})
+			if billingStore != nil {
+				deps.ReleaseIfClosed = releaseStakeIfClosed(billingStore, ledger.ReleaseAll)
+			}
 			source = stakeSourceAdapter{ledger: ledger}
 			installRoutingStakeIdentity(billingStore, ledger, logger)
 		}
@@ -50,7 +57,7 @@ func setupStakeAllowance(ctx context.Context, cfg *config.Config, coordinatorDB,
 		startAllowanceRefresher(ctx, billingStore, source, allowancePolicy(cfg.StakeAllowance),
 			time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds)*time.Second, logger)
 	}
-	return stakeallowance.NewHandler(deps)
+	return stakeallowance.NewHandler(deps), closure
 }
 
 // installRoutingStakeIdentity adds the stake ledger as a dispatch ownership
@@ -73,6 +80,33 @@ func installRoutingStakeIdentity(billingStore *billing.Store, ledger *rewards.St
 		logger.Warn().Err(err).Str("account_id", accountID).Int64("fallbacks_total", total).
 			Msg("SPEC-002-R008 stake identity read failed; ownership uses gateway identities, allowance grants and trust-pool owners")
 	})
+}
+
+// releaseStakeIfClosed releases the stake of a closed account. If that or the
+// check fails, it schedules the closure again, so that the closure worker
+// releases it. Scheduling changes nothing for an account that is not closed.
+func releaseStakeIfClosed(billingStore *billing.Store, release func(context.Context, string) error) func(context.Context, string) (bool, error) {
+	return func(ctx context.Context, accountID string) (bool, error) {
+		again := func(err error) error {
+			// The failed step may have used up the deadline.
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			return errors.Join(err, billingStore.DeferAccountClosure(dctx, accountID, "stake", time.Now().UTC()))
+		}
+		closed, err := billingStore.AccountClosed(ctx, accountID)
+		if err != nil {
+			return false, again(err)
+		}
+		if !closed {
+			return false, nil
+		}
+		releaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := release(releaseCtx, accountID); err != nil {
+			return true, again(err)
+		}
+		return true, nil
+	}
 }
 
 func allowancePolicy(c config.StakeAllowanceConfig) billing.AllowancePolicy {

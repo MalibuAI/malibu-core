@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -891,6 +892,48 @@ func TestLiveSnapshotSchemaDecodingAndTelemetryEstimates(t *testing.T) {
 	}
 	if m.LatencyMs != 551 {
 		t.Fatalf("LatencyMs = %v, want 551", m.LatencyMs)
+	}
+}
+
+func TestDeleteAccountClaimsRemovesHandles(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	store.claims["pk_a"] = MinerClaimRecord{PubkeyHex: "pk_a", AccountID: "acct_a", GitHubUserID: 7, DisplayHandle: "owner", XHandle: "owner_x", Status: "active"}
+	store.claims["pk_b"] = MinerClaimRecord{PubkeyHex: "pk_b", AccountID: "acct_b", GitHubUserID: 8, DisplayHandle: "other", Status: "active"}
+	store.challenges["n"] = ChallengeRecord{AccountID: "acct_a", GitHubUserID: 7}
+	if err := NewService(Config{Store: store}).DeleteAccountClaims(ctx, "acct_a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, left := store.claims["pk_a"]; left || len(store.claims) != 1 || len(store.challenges) != 0 {
+		t.Fatalf("claims %v challenges %v", store.claims, store.challenges)
+	}
+	// The in-memory store must not pass for a database that is down.
+	if err := NewService(Config{Store: store, StoreUnavailable: true}).DeleteAccountClaims(ctx, "acct_b"); err == nil {
+		t.Fatal("an unreachable campaign database must fail the deletion step")
+	}
+	// When ReconnectStore recovers, DeleteAccountClaims succeeds against it.
+	recovered := NewMemoryStore()
+	recovered.claims["pk_c"] = MinerClaimRecord{PubkeyHex: "pk_c", AccountID: "acct_c", GitHubUserID: 9, DisplayHandle: "rec", Status: "active"}
+	reconnected := false
+	svc := NewService(Config{
+		Store:            NewMemoryStore(),
+		StoreUnavailable: true,
+		ReconnectStore: func(_ context.Context) (Store, error) {
+			if !reconnected {
+				return nil, errors.New("still down")
+			}
+			return recovered, nil
+		},
+	})
+	if err := svc.DeleteAccountClaims(ctx, "acct_c"); err == nil {
+		t.Fatal("must fail closed while reconnect still fails")
+	}
+	reconnected = true
+	if err := svc.DeleteAccountClaims(ctx, "acct_c"); err != nil {
+		t.Fatalf("expected reconnect recovery to succeed, got %v", err)
+	}
+	if _, left := recovered.claims["pk_c"]; left {
+		t.Fatalf("recovered store still has claim: %v", recovered.claims)
 	}
 }
 

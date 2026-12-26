@@ -353,3 +353,100 @@ func TestStakeRateBoundCountsEveryAppendedEvent(t *testing.T) {
 		t.Fatalf("single-event lock at 199: %v", err)
 	}
 }
+
+func TestReleaseAllUnlocksTheStakeOfAClosedAccount(t *testing.T) {
+	fx, _ := startPostgres(t)
+	db := openRewardsWriter(t, fx)
+	ctx := context.Background()
+	seedWithdrawableMALIBU(t, db, "p_a", "10")
+	seedWithdrawableMALIBU(t, db, "p_b", "5")
+	ledger, err := rewards.NewStakeLedger(db, 168*time.Hour, staticOwner(map[string]int64{"p_a": 7, "p_b": 7}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Lock(ctx, rewards.StakeRequest{AccountID: "acct_1", GitHubUserID: 7, OwnedProviderIDs: []string{"p_a", "p_b"}, AmountUnits: mustUnits(t, "12"), IdempotencyKey: "k1"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // idempotent
+		if err := ledger.ReleaseAll(ctx, "acct_1"); err != nil {
+			t.Fatal(err)
+		}
+		pos, err := ledger.Position(ctx, "acct_1", nil)
+		if err != nil || pos.StakedUnits != 0 || pos.UnlockingUnits != mustUnits(t, "12") {
+			t.Fatalf("position %+v err=%v", pos, err)
+		}
+	}
+	if err := ledger.ReleaseAll(ctx, "acct_never"); err != nil {
+		t.Fatalf("an account without a stake: %v", err)
+	}
+}
+
+func TestReleaseAllConcurrentCallsNeverOverUnlock(t *testing.T) {
+	fx, _ := startPostgres(t)
+	db := openRewardsWriter(t, fx)
+	ctx := context.Background()
+	seedWithdrawableMALIBU(t, db, "p_a", "10")
+	seedWithdrawableMALIBU(t, db, "p_b", "5")
+	ledger, err := rewards.NewStakeLedger(db, 168*time.Hour, staticOwner(map[string]int64{"p_a": 7, "p_b": 7}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Lock(ctx, rewards.StakeRequest{AccountID: "acct_conc", GitHubUserID: 7, OwnedProviderIDs: []string{"p_a", "p_b"}, AmountUnits: mustUnits(t, "12"), IdempotencyKey: "k1"}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = ledger.ReleaseAll(ctx, "acct_conc")
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent ReleaseAll[%d]: %v", i, err)
+		}
+	}
+	pos, err := ledger.Position(ctx, "acct_conc", nil)
+	if err != nil || pos.StakedUnits != 0 || pos.UnlockingUnits != mustUnits(t, "12") {
+		t.Fatalf("position %+v err=%v", pos, err)
+	}
+	var unlockRows int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM malibu_stake_events WHERE account_id = 'acct_conc' AND event_type = 'unlock'`).Scan(&unlockRows); err != nil {
+		t.Fatal(err)
+	}
+	if unlockRows != 2 {
+		t.Fatalf("unlock rows = %d, want 2 (one per staked provider)", unlockRows)
+	}
+}
+
+// The closure's release is not one of the account's own rate-limited changes.
+func TestReleaseAllIgnoresTheStakeRateLimit(t *testing.T) {
+	fx, _ := startPostgres(t)
+	db := openRewardsWriter(t, fx)
+	ctx := context.Background()
+	seedWithdrawableMALIBU(t, db, "p_a", "500")
+	ledger, err := rewards.NewStakeLedger(db, 168*time.Hour, staticOwner(map[string]int64{"p_a": 7}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := rewards.StakeRequest{AccountID: "acct_1", GitHubUserID: 7, OwnedProviderIDs: []string{"p_a"}, AmountUnits: mustUnits(t, "1")}
+	for i := range 200 {
+		req.IdempotencyKey = fmt.Sprintf("k%d", i)
+		if _, err := ledger.Lock(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req.IdempotencyKey = "over"
+	if _, err := ledger.Unlock(ctx, req); !errors.Is(err, rewards.ErrStakeRateLimited) {
+		t.Fatalf("own change over the limit: %v", err)
+	}
+	if err := ledger.ReleaseAll(ctx, "acct_1"); err != nil {
+		t.Fatal(err)
+	}
+	if pos, err := ledger.Position(ctx, "acct_1", nil); err != nil || pos.StakedUnits != 0 {
+		t.Fatalf("position %+v err=%v", pos, err)
+	}
+}

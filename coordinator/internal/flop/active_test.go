@@ -399,14 +399,16 @@ func TestActiveSelfDealingAndConcentrationCap(t *testing.T) {
 		`INSERT INTO account_github_links (account_id, github_user_id) VALUES ('acct_self_ref', 888)`,
 		`INSERT INTO referral_issuers (issuer_id, provider_id, code_type) VALUES ('iss_1', 'p_claim_ref', 'P')`,
 		`INSERT INTO referral_redemptions (issuer_id, provider_id) VALUES ('iss_1', 'p_buyer_ref')`,
+		`CREATE TABLE account_closures (account_id TEXT PRIMARY KEY)`,
+		`INSERT INTO account_closures VALUES ('acct_closed')`,
 	} {
 		if _, err := billingDB.Exec(q); err != nil {
 			t.Fatalf("exec self-deal fixture %q: %v", q, err)
 		}
 	}
 
-	// All 4 self-dealing buyers routing to m2 (which is unclaimed, but in cluster-A with m1!) MUST earn 0 pts!
-	for i, acct := range []string{"acct_claim1", "acct_self_gh", "acct_self_wallet", "acct_self_ref"} {
+	// acct_closed has no links left. All 5 buyers routing to m2 (which is unclaimed, but in cluster-A with m1!) MUST earn 0 pts!
+	for i, acct := range []string{"acct_claim1", "acct_self_gh", "acct_self_wallet", "acct_self_ref", "acct_closed"} {
 		reqID := "sd_" + acct
 		insertTestRoutedCharge(t, billingDB, "hold_"+reqID, reqID, acct, "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 1_000_000, 0, "completed")
 		proof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{

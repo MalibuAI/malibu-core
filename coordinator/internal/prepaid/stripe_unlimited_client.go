@@ -422,6 +422,17 @@ func (c *stripeAPIClient) CancelSubscriptionNow(ctx context.Context, id string) 
 	return s, err
 }
 
+// DeleteCustomer deletes a Stripe customer with its saved cards. Stripe also
+// ends any subscription it still has. A customer that is already gone is a
+// success.
+func (c *stripeAPIClient) DeleteCustomer(ctx context.Context, id string) error {
+	apiErr, err := c.doUnlimited(ctx, http.MethodDelete, "/v1/customers/"+url.PathEscape(id), nil, "", nil)
+	if apiErr != nil && apiErr.HTTPStatus == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
 // stripeOpenInvoicePageLimit is the page size of ListOpenSubscriptionInvoices.
 const stripeOpenInvoicePageLimit = 20
 

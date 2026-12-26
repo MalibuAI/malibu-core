@@ -882,6 +882,13 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 		if referrerAccountID == "" {
 			return ErrAffiliateNotFound
 		}
+		// The code of a closed account lives on until its erasure, which an
+		// open dispute can hold.
+		if closed, err := accountClosedQ(ctx, conn, referrerAccountID); err != nil {
+			return err
+		} else if closed {
+			return ErrAffiliateNotFound
+		}
 
 		// Block retroactive attribution of already-funded buyer accounts (M4),
 		// including Stripe Unlimited subscribers (paid_credits == 0) and prior
@@ -1110,7 +1117,7 @@ SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
 	if err != nil {
 		return 0, false, fmt.Errorf("affiliate: deposit bonus lookup: %w", err)
 	}
-	if blockedReason != "" || granted == 1 {
+	if (blockedReason != "" && blockedReason != affiliateBlockedReferrerClosed) || granted == 1 {
 		return 0, false, nil
 	}
 

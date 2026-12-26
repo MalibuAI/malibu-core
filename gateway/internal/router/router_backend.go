@@ -4050,15 +4050,50 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 	autoCtx := autoRoutingContextFrom(r.Context())
 	if autoCtx != nil {
+		// Verify PinnedRelaySlug matches a surviving eligible relay leg before
+		// overwriting targets with the synthetic /_relay/auto endpoint.
+		var matched *routedUpstreamTarget
+		requireZDR := autoCtx.RequireZDR || trustTierFromContext(r.Context()) == trustTierZDR
+		for i := range targets {
+			t := &targets[i]
+			if !isStrictRelayPathURL(t.baseURL) {
+				continue
+			}
+			legOrigin, err := urlOriginString(t.baseURL)
+			if err != nil || legOrigin != autoCtx.RelayOrigin {
+				continue
+			}
+			slug := strings.TrimSpace(t.upstreamID)
+			if slug == "" {
+				slug = strings.TrimSpace(modelCfg.ID)
+			}
+			if slug != autoCtx.PinnedRelaySlug {
+				continue
+			}
+			if requireZDR && !t.zdr {
+				continue
+			}
+			matched = t
+			break
+		}
+		if matched == nil {
+			if requireZDR || trustTierFromContext(r.Context()) != trustTierStandard {
+				demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+				writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTierZDR))
+				return true
+			}
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
+			return true
+		}
 		// Pin upstream dispatch to Relay /_relay/auto with the exact resolved
 		// service slug so Coordinator admission, billing, and Relay dispatch agree.
-		// Inherit headerTimeout and zdr strictly from the matching relay target.
 		pinned := routedUpstreamTarget{
 			baseURL:       strings.TrimRight(autoCtx.RelayOrigin, "/") + "/_relay/auto",
 			apiKey:        autoCtx.RelayAPIKey,
 			upstreamID:    autoCtx.PinnedRelaySlug,
-			headerTimeout: autoCtx.HeaderTimeout,
-			zdr:           autoCtx.ZDR,
+			headerTimeout: matched.headerTimeout,
+			zdr:           matched.zdr,
 		}
 		targets = []routedUpstreamTarget{pinned}
 	}
@@ -5364,7 +5399,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				keepThinkingFor(target.upstreamID),
 			)
 			if probeErr == nil {
-				if !freeAccess {
+				if !freeAccess && autoCtx == nil {
 					s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
 				}
 				resp = attemptResp
@@ -5621,7 +5656,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if servedSeller != nil {
 			recordTargetOutcome(routedUpstreamTarget{}, true, http.StatusOK, 0, elapsed, false)
-		} else if !freeAccess {
+		} else if !freeAccess && autoCtx == nil {
 			s.routerBackend.recordSuccess(endpoint)
 			s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
 			s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
@@ -5697,7 +5732,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
 	}
-	if servedSeller == nil && !freeAccess {
+	if servedSeller == nil && !freeAccess && autoCtx == nil {
 		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	}
 	if earlySSE != nil && earlySSE.isCommitted() {

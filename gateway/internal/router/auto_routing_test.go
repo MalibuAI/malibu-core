@@ -194,7 +194,7 @@ func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
 	models := []config.RouterBackendModelConfig{
 		{
 			ID: "anthropic/claude-sonnet-5.5", UpstreamID: "claude-sonnet-5.5",
-			ContextWindow: 200000, MaxOutputTokens: 8192, BaseURL: relaySrv.URL + "/_relay/claude", APIKey: "sk-relay",
+			ContextWindow: 200000, MaxOutputTokens: 8192, Vision: true, BaseURL: relaySrv.URL + "/_relay/claude", APIKey: "sk-relay",
 		},
 		{
 			ID: "google/gemini-4-neon", UpstreamID: "gemini-4-neon",
@@ -782,5 +782,157 @@ func TestAutoRoutingModelsCacheAndFailSoft(t *testing.T) {
 	e2.srv.mergeRouterBackendModels(map[string]any{"data": []any{}}, "", false)
 	if e2.modelsHitCount != 1 {
 		t.Fatalf("expected 1 Relay /models fetch during failure backoff, got %d", e2.modelsHitCount)
+	}
+}
+
+func TestAutoRoutingRound3Regressions(t *testing.T) {
+	// 1. Non-existent malibu/auto-zdr is not recognized as a built-in preset.
+	if looksLikeAutoRoutingModel("malibu/auto-zdr") {
+		t.Fatalf("malibu/auto-zdr must not be recognized as a built-in preset")
+	}
+
+	// 2. Non-relay primary + non-equivalent ZDR secondary relay leg excluded under both standard and zdr,
+	//    and invalid Relay slug chars are skipped cleanly from allowed_models.
+	e := newAutoRoutingHarness(t, true)
+	falseVal := false
+	extra := []config.RouterBackendModelConfig{
+		{
+			ID: "equiv/mismatch", UpstreamID: "mismatch-primary",
+			ContextWindow: 128000, MaxOutputTokens: 4096, BaseURL: e.otherURL + "/direct", APIKey: "sk-other",
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: e.otherURL + "/direct", UpstreamID: "mismatch-primary", ZDR: true, EquivalentGroup: "g1"},
+				{BaseURL: e.relayURL + "/_relay/mismatch", UpstreamID: "mismatch-secondary", ZDR: true, EquivalentGroup: "g2", VerifiedEquivalent: &falseVal},
+			},
+		},
+		{
+			ID: "bad/slug-chars", UpstreamID: "bad@slug",
+			ContextWindow: 128000, MaxOutputTokens: 4096, BaseURL: e.relayURL + "/_relay/bad", APIKey: "sk-relay",
+		},
+		{
+			ID: "bad/leading-dot", UpstreamID: ".leading-dot",
+			ContextWindow: 128000, MaxOutputTokens: 4096, BaseURL: e.relayURL + "/_relay/dot", APIKey: "sk-relay",
+		},
+	}
+	e.srv.routerBackend.reloadMu.Lock()
+	st := e.srv.routerBackend.currentState()
+	next := *st
+	next.ordered = append(append([]config.RouterBackendModelConfig(nil), st.ordered...), extra...)
+	e.srv.routerBackend.state.Store(&next)
+	e.srv.routerBackend.reloadMu.Unlock()
+
+	for _, hdr := range []map[string]string{nil, {"X-Malibu-Trust": "zdr"}} {
+		e.mu.Lock()
+		e.resolveCalls = nil
+		e.resolveResp = map[string]any{
+			"selected_model":     "gemini-4-neon",
+			"reason":             "cold-start",
+			"selector_canonical": "aa:50+zdr:balanced",
+			"modifiers":          map[string]any{"zdr": true},
+		}
+		e.mu.Unlock()
+		rec := e.postChat(`{"model":"aa:50+zdr","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, hdr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("hdr=%v status=%d body=%s", hdr, rec.Code, rec.Body.String())
+		}
+		allowed, _ := e.resolveCalls[0]["allowed_models"].([]any)
+		if len(allowed) != 1 || allowed[0] != "gemini-4-neon" {
+			t.Fatalf("hdr=%v expected only gemini-4-neon (no non-equivalent/bad-slug leak), got %v", hdr, allowed)
+		}
+	}
+
+	// 3. Explicit aa:50+zdr without X-Malibu-Trust: zdr still requires modifiers.zdr confirmation.
+	e.mu.Lock()
+	e.resolveResp = map[string]any{
+		"selected_model":     "gemini-4-neon",
+		"reason":             "cold-start",
+		"selector_canonical": "aa:50:balanced",
+	}
+	admitsBefore := len(e.admits)
+	e.mu.Unlock()
+	recNoZDR := e.postChat(`{"model":"aa:50+zdr","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recNoZDR.Code != http.StatusServiceUnavailable || len(e.admits) != admitsBefore {
+		t.Fatalf("expected 503 with 0 new admits when +zdr lacks modifiers.zdr, got %d body=%s", recNoZDR.Code, recNoZDR.Body.String())
+	}
+
+	// 4. Auto-routed 200 success never writes synthetic /_relay/auto URL into prefixAffinity or breaker state.
+	e.mu.Lock()
+	e.resolveResp = map[string]any{
+		"selected_model":     "claude-sonnet-5.5",
+		"reason":             "cold-start",
+		"selector_canonical": "aa:50:cheapest",
+	}
+	e.mu.Unlock()
+	recOK := e.postChat(`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recOK.Code, recOK.Body.String())
+	}
+	autoURL := e.relayURL + "/_relay/auto"
+	e.srv.routerBackend.breakerMu.Lock()
+	_, inBreakers := e.srv.routerBackend.breakers[autoURL]
+	e.srv.routerBackend.breakerMu.Unlock()
+	if inBreakers {
+		t.Fatalf("synthetic %s leaked into breakers map", autoURL)
+	}
+	if pa := e.srv.routerBackend.prefixAffinity; pa != nil {
+		pa.mu.Lock()
+		for k, elem := range pa.entries {
+			ent := elem.Value.(*routedPrefixAffinityEntry)
+			if ent.baseURL == autoURL {
+				pa.mu.Unlock()
+				t.Fatalf("synthetic %s leaked into prefixAffinity[%q]", autoURL, k)
+			}
+		}
+		pa.mu.Unlock()
+	}
+
+	// 5. Duplicate, case-variant, empty, and BiDi conversation_id rejected 400 with 0 resolve/admit calls.
+	e2 := newAutoRoutingHarness(t, true)
+	for _, body := range []string{
+		`{"model":"aa:50","conversation_id":"bad\u0000","conversation_id":"ok","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"aa:50","Conversation_ID":"abc","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"aa:50","conversation_id":"","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
+		"{\"model\":\"aa:50\",\"conversation_id\":\"bad\u202eid\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+	} {
+		rec := e2.postChat(body, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for body=%q, got %d body=%s", body, rec.Code, rec.Body.String())
+		}
+	}
+	if len(e2.resolveCalls) != 0 || len(e2.admits) != 0 {
+		t.Fatalf("expected 0 resolve and 0 admit calls for invalid conversation_id")
+	}
+
+	// 6. Large multimodal data: URL compacted before POSTing to /resolve; uncompactable >1 MiB text rejected 400.
+	bigData := "data:image/png;base64," + strings.Repeat("A", 1<<20+4096)
+	recMM := e2.postChat(`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"`+bigData+`"}}]}]}`, nil)
+	if recMM.Code != http.StatusOK {
+		t.Fatalf("expected compacted multimodal auto-route 200, got %d body=%s", recMM.Code, recMM.Body.String())
+	}
+	rawMsgs, _ := json.Marshal(e2.resolveCalls[0]["messages"])
+	if !strings.Contains(string(rawMsgs), "data:image/png;base64,AA==") || len(rawMsgs) > 1024 {
+		t.Fatalf("expected compacted data URL in /resolve payload, got len=%d", len(rawMsgs))
+	}
+	bigText := strings.Repeat("x", autoRoutingMaxResolveBodyBytes+4096)
+	e2.mu.Lock()
+	e2.resolveCalls = nil
+	e2.mu.Unlock()
+	recBig := e2.postChat(`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":"`+bigText+`"}]}`, nil)
+	if recBig.Code != http.StatusBadRequest || len(e2.resolveCalls) != 0 {
+		t.Fatalf("expected 400 with 0 resolve calls for oversized text payload, got %d calls=%d", recBig.Code, len(e2.resolveCalls))
+	}
+
+	// 7. auto_routing_disabled on dispatch does not retry fallback candidate (only 1 admit).
+	e3 := newAutoRoutingHarness(t, true)
+	e3.mu.Lock()
+	e3.failFirstChat = true
+	e3.failChatStatus = http.StatusServiceUnavailable
+	e3.failChatCode = "auto_routing_disabled"
+	e3.mu.Unlock()
+	recDisabled := e3.postChat(`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recDisabled.Code != http.StatusServiceUnavailable || !strings.Contains(recDisabled.Body.String(), "auto_routing_disabled") {
+		t.Fatalf("expected 503 auto_routing_disabled, got %d body=%s", recDisabled.Code, recDisabled.Body.String())
+	}
+	if len(e3.admits) != 1 {
+		t.Fatalf("expected exactly 1 admit (no fallback retry on auto_routing_disabled), got %d", len(e3.admits))
 	}
 }

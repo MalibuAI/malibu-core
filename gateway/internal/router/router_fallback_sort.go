@@ -460,7 +460,8 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.
 		return ledger.isFreeQuotaExhausted()
 	case "auto_no_available_offers":
 		return true
-	case "duplicate_request_id", "wallet_session_storage_conflict",
+	case "auto_routing_disabled", "auto_routing_shadow_only",
+		"duplicate_request_id", "wallet_session_storage_conflict",
 		"invalid_request", "invalid_request_body", "invalid_sort_header", "invalid_trust_header", "zdr_stateful_unsupported", "enclave_cache_route_unsupported",
 		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
 		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped", "routed_billing_unavailable",

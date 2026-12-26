@@ -19,8 +19,10 @@ const (
 	// UnlimitedFundingGrant marks a period an operator gave away.
 	UnlimitedFundingGrant = "operator_grant"
 
-	// unlimitedGrantKeyPrefix keeps operator keys apart from buyer and
-	// Stripe keys, which share the per-account unique index.
+	// unlimitedGrantKeyPrefix separates operator keys from buyer and Stripe
+	// keys, which share the per-account unique index. It is not reserved: a
+	// buyer key that starts with it makes the grant fail with
+	// ErrPlanIdempotencyConflict, and another key works.
 	unlimitedGrantKeyPrefix = "grant:"
 )
 
@@ -97,8 +99,9 @@ type GrantUnlimitedResult struct {
 
 // GrantUnlimited gives the account one free 30-day, one-seat Unlimited period
 // starting now. It moves no money and never renews by itself. sales_enabled
-// does not apply; max_active_subscribers does. Reusing an idempotency key with
-// another note returns ErrPlanIdempotencyConflict.
+// does not apply; max_active_subscribers does, and so does revocation_enabled:
+// a mistaken grant must be reversible. Reusing an idempotency key with another
+// note returns ErrPlanIdempotencyConflict.
 func (s *Store) GrantUnlimited(ctx context.Context, in GrantUnlimitedInput, now time.Time) (GrantUnlimitedResult, error) {
 	in.AccountID, in.Note, in.IdempotencyKey = strings.TrimSpace(in.AccountID), strings.TrimSpace(in.Note), strings.TrimSpace(in.IdempotencyKey)
 	key := unlimitedGrantKeyPrefix + in.IdempotencyKey
@@ -134,6 +137,9 @@ SELECT c.id, c.period_start_ms, c.period_end_ms, COALESCE(g.note, '')
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("unlimited grant: idempotency lookup: %w", err)
+		}
+		if !cfg.RevocationEnabled {
+			return ErrUnlimitedRevocationDisabled
 		}
 
 		known, err := hasRow(ctx, conn, "grant account", `SELECT EXISTS(SELECT 1 FROM account_github_links WHERE account_id = ?1)

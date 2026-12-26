@@ -112,6 +112,12 @@ func TestGrantUnlimitedRefusals(t *testing.T) {
 		t.Fatalf("live card plan: %v", err)
 	}
 
+	cfg.RevocationEnabled = false
+	store.SetUnlimitedPlanConfig(cfg)
+	if err := grant(GrantUnlimitedInput{AccountID: "acct_typo", Note: "n", IdempotencyKey: "k"}); !errors.Is(err, ErrUnlimitedRevocationDisabled) {
+		t.Fatalf("revocation off: %v", err)
+	}
+	cfg.RevocationEnabled = true
 	cfg.MaxActiveSubscribers = 1
 	store.SetUnlimitedPlanConfig(cfg)
 	seedGoogleSignInForTest(t, store, "acct_cap", "1004")
@@ -132,6 +138,14 @@ func TestGrantUnlimitedIsNotAPurchase(t *testing.T) {
 
 	if prior, err := hasPriorPurchaseTx(ctx, store.db, "acct_g"); err != nil || prior {
 		t.Fatalf("prior purchase = %v %v", prior, err)
+	}
+	conn, err := store.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := hasPriorPurchaseExcludingStripePITx(ctx, conn, "acct_g", "pi_other")
+	if cerr := conn.Close(); err != nil || cerr != nil || prior {
+		t.Fatalf("prior purchase excluding pi = %v %v %v", prior, err, cerr)
 	}
 	if _, err := store.db.ExecContext(ctx, `INSERT INTO affiliate_profiles (account_id, code, created_at_utc, updated_at_utc) VALUES ('acct_ref','refcode1',?,?)`, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
@@ -154,9 +168,24 @@ func TestGrantUnlimitedIsNotAPurchase(t *testing.T) {
 	// Near the end the buyer can go on from the balance, right after the gift.
 	seedPrepaidAccount(t, store, "acct_g", UnlimitedPriceCredits)
 	late := grantTestNow.Add(PlanDuration - 24*time.Hour)
-	st, err := store.SubscribeUnlimited(ctx, "acct_g", "buy", late)
+	st, err := store.SubscribeUnlimited(ctx, "acct_g", "grant:k9", late)
 	if err != nil || st.Agents != 1 || st.PaidThroughUTC != grantTestNow.Add(2*PlanDuration).Format(time.RFC3339) {
 		t.Fatalf("renewal after a grant = %+v %v", st, err)
+	}
+	// A purchase that already used the stored key is not reported as a grant.
+	if _, err := store.GrantUnlimited(ctx, GrantUnlimitedInput{AccountID: "acct_g", Note: "goodwill", IdempotencyKey: "k9"}, late); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("grant on a purchase key: %v", err)
+	}
+
+	// Ending the gift and the paid renewal together returns only the paid fee.
+	res, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_g", Reason: UnlimitedRevokeReasonOperatorOther, RestoreCredits: true, IdempotencyKey: "rv"}, late)
+	if err != nil || res.RevokedCount != 2 || res.RestoredCredits != UnlimitedPriceCredits {
+		t.Fatalf("revoke gift and renewal = %+v %v", res, err)
+	}
+	// The grant key still answers for the ended period and does not grant again.
+	again := grantUnlimitedForTest(t, store, "acct_g", "k1", late.Add(time.Minute))
+	if !again.Replayed || again.Unlimited.Active {
+		t.Fatalf("replay after revoke = %+v", again)
 	}
 }
 
@@ -242,5 +271,52 @@ func TestGrantUnlimitedWidensLegacyChecks(t *testing.T) {
 		if _, err := store.db.ExecContext(ctx, stmt); err == nil {
 			t.Fatalf("append-only table accepted %q", stmt)
 		}
+	}
+}
+
+// The first production shape of the fee table had no agents or funding column;
+// both arrive through ALTER TABLE before the grant CHECKs are widened.
+func TestGrantUnlimitedMigratesOriginalFeeTable(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	enableUnlimitedSalesForTest(t, store)
+	for _, stmt := range []string{
+		`DROP TABLE plan_fee_grants`, `DROP TABLE plan_fee_revocations`, `DROP TABLE plan_fee_charges`,
+		`CREATE TABLE plan_fee_charges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier = 'unlimited'),
+    event_type TEXT NOT NULL CHECK(event_type IN ('subscribe','renew')),
+    model TEXT NOT NULL,
+    price_credits INTEGER NOT NULL CHECK(price_credits > 0),
+    period_start_ms INTEGER NOT NULL CHECK(period_start_ms > 0),
+    period_end_ms INTEGER NOT NULL CHECK(period_end_ms > period_start_ms),
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL
+)`,
+	} {
+		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO plan_fee_charges (account_id,tier,event_type,model,price_credits,period_start_ms,period_end_ms,created_at_utc) VALUES ('acct_old','unlimited','subscribe',?,29000000,?,?,'t')`,
+		UnlimitedModel, grantTestNow.UnixMilli(), grantTestNow.Add(PlanDuration).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.ensureUnlimitedPlanTables(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_old", grantTestNow); err != nil || !st.Active {
+		t.Fatalf("existing plan: %+v %v", st, err)
+	}
+	seedGoogleSignInForTest(t, store, "acct_g", "1001")
+	if res := grantUnlimitedForTest(t, store, "acct_g", "k1", grantTestNow); !res.Unlimited.Active {
+		t.Fatalf("grant = %+v", res)
+	}
+	var check string
+	if err := store.db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("integrity_check = %q %v", check, err)
 	}
 }

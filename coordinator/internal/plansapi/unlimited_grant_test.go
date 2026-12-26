@@ -10,11 +10,15 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/rs/zerolog"
 )
 
 func TestAdminUnlimitedGrant(t *testing.T) {
 	store := openTestBillingStore(t)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.RevocationEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	if err := store.SyncAccountGoogle(context.Background(), "acct_gift", "1001", now); err != nil {
 		t.Fatal(err)
@@ -52,6 +56,11 @@ func TestAdminUnlimitedGrant(t *testing.T) {
 		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.want) {
 			t.Fatalf("%s: %d %s", tc.name, rec.Code, rec.Body.String())
 		}
+	}
+	cfg.RevocationEnabled = false
+	store.SetUnlimitedPlanConfig(cfg)
+	if rec := do(op, http.MethodPost, AdminUnlimitedGrantPath, op, strings.Replace(body, "gift-1", "gift-3", 1)); rec.Code != 503 || !strings.Contains(rec.Body.String(), "revocation_disabled") {
+		t.Fatalf("revocation off: %d %s", rec.Code, rec.Body.String())
 	}
 	var res billing.GrantUnlimitedResult
 	rec := do(op, http.MethodPost, AdminUnlimitedGrantPath, op, body)

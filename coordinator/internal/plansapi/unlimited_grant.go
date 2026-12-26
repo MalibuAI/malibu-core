@@ -76,6 +76,8 @@ func (h *UnlimitedGrantHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidInput):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "note (1 to 500 characters without control characters) and idempotency_key (1 to 122 bytes) are required")
+		case errors.Is(err, billing.ErrUnlimitedRevocationDisabled):
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "revocation_disabled", "Unlimited plan revocation is disabled (unlimited_plan.revocation_enabled), so a grant could not be undone")
 		case errors.Is(err, billing.ErrUnlimitedGrantUnknownAccount):
 			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "No GitHub, Google or wallet sign-in is recorded for this account. Check the ID; if it is right, have the owner sign in to the console first")
 		case errors.Is(err, billing.ErrUnlimitedGrantPlanLive):
@@ -85,7 +87,7 @@ func (h *UnlimitedGrantHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		case errors.Is(err, billing.ErrUnlimitedSoldOut):
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_sold_out", "The Unlimited subscriber cap is reached")
 		case errors.Is(err, billing.ErrPlanIdempotencyConflict):
-			writeError(w, http.StatusConflict, "invalid_request_error", "plan_idempotency_conflict", "idempotency_key was already used with a different note")
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_idempotency_conflict", "idempotency_key was already used on this account, by another grant or by a purchase. Use a new key")
 		default:
 			h.deps.Logger.Warn().Err(err).Str("account_id", req.AccountID).Msg("unlimited plan grant failed")
 			writeError(w, http.StatusServiceUnavailable, "server_error", "plans_grant_failed", "Could not grant plan")

@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.3
+**Version:** 0.3.4
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -154,6 +154,11 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   (same account, same GitHub user, shared funding/payout wallet, or circular
   rings of any length), and rejects retroactive attribution on already-funded
   accounts.
+- When a generated default code (`mb` + 8 hex) is replaced by a custom or
+  partner code, the old code MUST keep crediting the same account for clicks,
+  signups and Unlimited checkout, and MUST NOT be issued to or claimed by
+  another account. Codes of that shape cannot be claimed as custom codes, except
+  by the account that already holds them (v0.3.4).
 - Public referral click tracking (`POST /v1/affiliate/click`) MUST be rate
   limited per client IP at the gateway.
 - Commissions accrue strictly on paid USDC spend (`paid_spend_credits > 0`) and

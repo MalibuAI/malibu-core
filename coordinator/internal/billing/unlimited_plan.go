@@ -13,7 +13,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
-// Unlimited Plan: a flat monthly fee per seat (1 to 5 agents; 2 concurrent
+// Unlimited Plan: a flat monthly fee per seat (1 to 5 agents; 5 concurrent
 // request slots per seat) for unmetered use of one routed model. Every limit
 // scales with the seat count. Unlike the deposit plans in plans.go, the fee is consumed: it is
 // recorded in the append-only plan_fee_charges ledger. Balance-funded rows are
@@ -200,13 +200,13 @@ const (
 	// earlier binaries; writing agents above it records compat floor 19.
 	unlimitedLegacyMaxAgents = 2
 	// UnlimitedSlotsPerSeat is the number of concurrent streams included per seat.
-	UnlimitedSlotsPerSeat = 2
+	UnlimitedSlotsPerSeat = 5
 	// UnlimitedMaxConcurrentSlots is the largest per-account in-flight limit
 	// the gateway enforces on requests billed under the plan.
 	UnlimitedMaxConcurrentSlots = UnlimitedMaxAgents * UnlimitedSlotsPerSeat
 	// unlimitedLegacyAgents is the agents value of fee rows written before
 	// the agents column existed ($25 periods sold with 2 slots): legacy
-	// subscribers map to 1 seat (= UnlimitedSlotsPerSeat = 2 slots) and
+	// subscribers map to 1 seat (= UnlimitedSlotsPerSeat slots) and
 	// renew at 1 seat, at the current UnlimitedPriceCredits.
 	unlimitedLegacyAgents = 1
 	// UnlimitedMaxPaceDebt caps how far one close can push the legacy
@@ -499,8 +499,8 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Fee rows written before agents existed represent 1 seat (2 slots),
-	// matching UnlimitedSlotsPerSeat = 2 so active buyers keep 2 slots and
+	// Fee rows written before agents existed represent 1 seat
+	// (UnlimitedSlotsPerSeat slots), so active buyers keep one seat and
 	// renew at one seat's price instead of being bumped to 2 seats. Legacy agents=1
 	// rows stay rollback-safe under contract 11; floor 12 is recorded lazily
 	// only when a contract-12 feature (agents>1 or custom model) is exercised.
@@ -1541,8 +1541,9 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	if lim.dailyUnits > 0 && !lim.slowLaneOn() && needed > lim.dailyUnits-dailyUnits {
 		return UnlimitedAdmit{}, nil
 	}
-	// Hard coordinator ceiling allows gateway-side bounded waiters while
-	// stopping unbounded concurrency even across multiple gateway replicas.
+	// Hard coordinator ceiling (2 x slots open holds) allows gateway-side
+	// bounded waiters while stopping unbounded concurrency even across
+	// multiple gateway replicas.
 	slots := cur.agents * UnlimitedSlotsPerSeat
 	if openCount >= slots*2 {
 		return UnlimitedAdmit{}, ErrUnlimitedSlotsBusy

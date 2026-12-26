@@ -51,6 +51,9 @@ const (
 	errCodeFreeModelSubscription = "free_model_requires_subscription"
 
 	freeAccessRetryAfterUnavailable = 60 * time.Second
+
+	freeAccessTestDriveMaxOutputTokens int64 = 16_384
+	freeAccessTestDriveContextWindow   int   = 131_072
 )
 
 type verifiedIdentityLookup interface {
@@ -181,6 +184,26 @@ func freeAccessModelConfig(paid config.RouterBackendModelConfig, entry config.Ro
 	c.FreeAccess = true
 	c.FreeAccessPaidModelID = entry.PaidModelID
 	c.FreeAccessMinTier = entry.MinTier
+	if entry.MaxOutputTokens > 0 {
+		want := min(entry.MaxOutputTokens, config.ModelMaxOutputTokensCeiling)
+		if paid.MaxOutputTokens > 0 && paid.MaxOutputTokens < want {
+			c.MaxOutputTokens = paid.MaxOutputTokens
+		} else {
+			c.MaxOutputTokens = want
+		}
+	} else if entry.MinTier == config.FreeAccessTierTestDrive && (paid.MaxOutputTokens == 0 || paid.MaxOutputTokens > freeAccessTestDriveMaxOutputTokens) {
+		c.MaxOutputTokens = freeAccessTestDriveMaxOutputTokens
+	}
+	if entry.ContextWindow > 0 {
+		want := int(min(entry.ContextWindow, config.FreeAccessMaxContextWindowCeiling))
+		if paid.ContextWindow > 0 && paid.ContextWindow < want {
+			c.ContextWindow = paid.ContextWindow
+		} else {
+			c.ContextWindow = want
+		}
+	} else if entry.MinTier == config.FreeAccessTierTestDrive && (paid.ContextWindow == 0 || paid.ContextWindow > freeAccessTestDriveContextWindow) {
+		c.ContextWindow = freeAccessTestDriveContextWindow
+	}
 	c.Upstreams = nil
 	for _, u := range paid.Upstreams {
 		if !isRelayBaseURL(u.BaseURL) {

@@ -694,3 +694,57 @@ func TestFreeAccessCounterMetadataAndLateAdmitBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateFreeAccessRateCard(t *testing.T) {
+	pos := config.RateCardEntry{PromptCreditsPerMtok: 100, CompletionCreditsPerMtok: 200}
+	zero := config.RateCardEntry{PromptCreditsPerMtok: 0, CompletionCreditsPerMtok: 200}
+	rewards := config.RewardsConfig{
+		RateCard: map[string]config.RateCardEntry{
+			"default":                           pos,
+			"deepseek/deepseek-v4.1-flash-1214": pos,
+			"deepseek/deepseek-v4.1-flash":      pos,
+			"zai-org/glm-5.3-flash":             pos,
+			"vendor/unmapped-model":             pos,
+			"shared-key":                        zero,
+		},
+	}
+	routed := config.RoutedRateCard{
+		"routed-only": pos,
+		"shared-key":  pos, // overridden to zero by rewards.RateCard
+	}
+	valid := config.FreeAccessConfig{
+		Enabled: true,
+		Models: []config.FreeAccessModelConfig{
+			{Model: "deepseek-v4.1-flash-1214-free", MinTier: config.FreeAccessTierTestDrive, GlobalDailyRequests: 100},
+			{Model: "deepseek-v4.1-flash-1017-free", PaidModel: "deepseek-v4.1-flash", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 100},
+			{Model: "glm-5.3-flash-free", PaidModel: "z-ai/glm-5.3-flash", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 100},
+			{Model: "routed-only-free", MinTier: config.FreeAccessTierProPlus, GlobalDailyRequests: 100},
+		},
+	}
+	if err := ValidateFreeAccessRateCard(valid, rewards, routed, nil); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		model   config.FreeAccessModelConfig
+		overlay map[string]string
+	}{
+		{"unpriced", config.FreeAccessModelConfig{Model: "missing-free", GlobalDailyRequests: 10}, nil},
+		{"typo_paid_model_not_masked", config.FreeAccessModelConfig{Model: "deepseek-v4.1-flash-1214-free", PaidModel: "deepseek/typo", GlobalDailyRequests: 10}, nil},
+		{"rewards_zero_overrides_routed", config.FreeAccessModelConfig{Model: "shared-key-free", GlobalDailyRequests: 10}, nil},
+		{"unmapped_vendor_namespace", config.FreeAccessModelConfig{Model: "unmapped-model-free", GlobalDailyRequests: 10}, nil},
+		{"mismatched_namespace", config.FreeAccessModelConfig{Model: "x-free", PaidModel: "org-b/deepseek-v4.1-flash", GlobalDailyRequests: 10}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.FreeAccessConfig{Enabled: true, Models: []config.FreeAccessModelConfig{tc.model}}
+			if err := ValidateFreeAccessRateCard(cfg, rewards, routed, tc.overlay); err == nil {
+				t.Fatalf("case %s should fail validation", tc.name)
+			}
+		})
+	}
+	// Dynamic overlay resolves an otherwise unmapped vendor namespace.
+	overlayCfg := config.FreeAccessConfig{Enabled: true, Models: []config.FreeAccessModelConfig{{Model: "unmapped-model-free", GlobalDailyRequests: 10}}}
+	if err := ValidateFreeAccessRateCard(overlayCfg, rewards, routed, map[string]string{"unmapped-model": "vendor/unmapped-model"}); err != nil {
+		t.Fatalf("overlay-backed model rejected: %v", err)
+	}
+}

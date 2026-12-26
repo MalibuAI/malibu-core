@@ -370,7 +370,7 @@ func TestRoutedServerTimingAndRateLimitHeadersEndToEnd(t *testing.T) {
 		t.Fatalf("stream upstream Accept-Encoding=%q, want identity", gotAE)
 	}
 
-	// Unlimited 200 emits Unlimited concurrency slot headers (1 agent = 2 slots -> remaining 1).
+	// Unlimited 200 emits Unlimited concurrency slot headers (1 agent = 5 slots -> remaining 4).
 	unlimitedMode.Store("on", true)
 	reqU := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false}`))
 	reqU.Header.Set("Authorization", "Bearer "+key)

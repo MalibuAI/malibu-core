@@ -90,6 +90,14 @@ type RouterBackendConfig struct {
 	// At most MaxUnlimitedPaceMaxWaitSeconds: agent clients count the wait
 	// for response headers against a 5 minute idle timeout.
 	UnlimitedPaceMaxWaitSeconds int `yaml:"unlimited_pace_max_wait_s,omitempty" json:"unlimited_pace_max_wait_s,omitempty"`
+	// UnlimitedMaxInflight caps the Unlimited Plan requests in flight per
+	// gateway instance across all accounts (0 = no cap, the default), so subscribers
+	// cannot fill the shared global/model slots paid traffic also needs. A
+	// request over the cap is closed at zero and answered 503
+	// unlimited_capacity_unavailable (Retry-After: 5) at once, without waiting.
+	// The cap is first come, first served across accounts (no per-account
+	// share), so size it well above one large account's 25 slots.
+	UnlimitedMaxInflight int `yaml:"unlimited_max_inflight,omitempty" json:"unlimited_max_inflight,omitempty"`
 	// ImageModels are routed image-generation models (SPEC-006 §5.12).
 	ImageModels []RouterBackendImageModelConfig `yaml:"image_models,omitempty" json:"image_models,omitempty"`
 	// ImageMaxConcurrency caps image jobs in flight per gateway instance,
@@ -170,6 +178,12 @@ type RouterBackendFreeAccessModelConfig struct {
 	// MinTier is the minimum tier advertised in /v1/models (test_drive,
 	// entry_paid, or pro_plus; defaults to entry_paid).
 	MinTier string `yaml:"min_tier,omitempty" json:"min_tier,omitempty"`
+	// MaxOutputTokens optionally caps output tokens on this free model (clamped
+	// to the paid model's ceiling when positive).
+	MaxOutputTokens int64 `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	// ContextWindow optionally caps context tokens on this free model (clamped
+	// to the paid model's ceiling when positive).
+	ContextWindow int64 `yaml:"context_window,omitempty" json:"context_window,omitempty"`
 }
 
 // RouterBackendFreeAccessConfig serves one or more ModelIDs at no charge to
@@ -210,6 +224,9 @@ const (
 	FreeAccessTierTestDrive = "test_drive"
 	FreeAccessTierEntryPaid = "entry_paid"
 	FreeAccessTierProPlus   = "pro_plus"
+
+	// FreeAccessMaxContextWindowCeiling bounds per-model free_access context_window overrides.
+	FreeAccessMaxContextWindowCeiling int64 = 2_000_000
 )
 
 // Effective returns the legacy single-model config with defaults filled in for
@@ -242,10 +259,12 @@ func (f RouterBackendFreeAccessConfig) EffectiveModels() []RouterBackendFreeAcce
 				minTier = FreeAccessTierEntryPaid
 			}
 			out = append(out, RouterBackendFreeAccessModelConfig{
-				ModelID:     strings.ToLower(strings.TrimSpace(m.ModelID)),
-				PaidModelID: strings.TrimSpace(m.PaidModelID),
-				UpstreamID:  strings.TrimSpace(m.UpstreamID),
-				MinTier:     minTier,
+				ModelID:         strings.ToLower(strings.TrimSpace(m.ModelID)),
+				PaidModelID:     strings.TrimSpace(m.PaidModelID),
+				UpstreamID:      strings.TrimSpace(m.UpstreamID),
+				MinTier:         minTier,
+				MaxOutputTokens: m.MaxOutputTokens,
+				ContextWindow:   m.ContextWindow,
 			})
 		}
 		return out
@@ -307,14 +326,23 @@ func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
 					return err
 				}
 			}
-			if modelID != strings.ToLower(modelID) || !strings.HasSuffix(modelID, "-free") || strings.Contains(modelID, "/") {
+			if modelID != strings.ToLower(modelID) || !strings.HasSuffix(modelID, "-free") || strings.TrimSuffix(modelID, "-free") == "" || strings.Contains(modelID, "/") {
 				return fmt.Errorf("%s.model_id must be a bare lowercase model id ending in -free", prefix)
+			}
+			if strings.HasPrefix(StripMalibuModelPrefix(paidID), "pool/") {
+				return fmt.Errorf("%s.paid_model_id must not use pool/ namespace", prefix)
 			}
 			if strings.HasSuffix(strings.ToLower(paidID), "-free") {
 				return fmt.Errorf("%s.paid_model_id must not end in -free", prefix)
 			}
 			if err := validateFreeAccessTier(prefix+".min_tier", raw.MinTier); err != nil {
 				return err
+			}
+			if raw.MaxOutputTokens < 0 || raw.MaxOutputTokens > ModelMaxOutputTokensCeiling {
+				return fmt.Errorf("%s.max_output_tokens must be in [0, %d]", prefix, ModelMaxOutputTokensCeiling)
+			}
+			if raw.ContextWindow < 0 || raw.ContextWindow > FreeAccessMaxContextWindowCeiling {
+				return fmt.Errorf("%s.context_window must be in [0, %d]", prefix, FreeAccessMaxContextWindowCeiling)
 			}
 			if _, dup := seen[modelID]; dup {
 				return fmt.Errorf("%s.model_id duplicates %q", prefix, modelID)
@@ -333,8 +361,11 @@ func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
 			return err
 		}
 	}
-	if !strings.HasSuffix(e.ModelID, "-free") || strings.Contains(e.ModelID, "/") {
+	if !strings.HasSuffix(e.ModelID, "-free") || strings.TrimSuffix(e.ModelID, "-free") == "" || strings.Contains(e.ModelID, "/") {
 		return fmt.Errorf("router_backend.free_access.model_id must be a bare model id ending in -free")
+	}
+	if strings.HasPrefix(StripMalibuModelPrefix(e.PaidModelID), "pool/") {
+		return fmt.Errorf("router_backend.free_access.paid_model_id must not use pool/ namespace")
 	}
 	if strings.HasSuffix(strings.ToLower(e.PaidModelID), "-free") {
 		return fmt.Errorf("router_backend.free_access.paid_model_id must not end in -free")
@@ -2395,6 +2426,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if rb.DefaultOmittedMaxOutputTokens < 0 || rb.DefaultOmittedMaxOutputTokens > ModelMaxOutputTokensCeiling {
 		return fmt.Errorf("router_backend.default_omitted_max_output_tokens must be in [0, %d] (0 = default %d)", ModelMaxOutputTokensCeiling, DefaultRoutedOmittedMaxOutputTokens)
 	}
+	if rb.UnlimitedMaxInflight < 0 {
+		return fmt.Errorf("router_backend.unlimited_max_inflight must be >= 0 (0 = no cap)")
+	}
 	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
 		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)
 	}
@@ -2472,7 +2506,44 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if err := ValidateRouterBackendAudioModels(rb); err != nil {
 		return err
 	}
-	return ValidateRouterBackendModels(rb, rb.Models)
+	if err := ValidateRouterBackendModels(rb, rb.Models); err != nil {
+		return err
+	}
+	return validateRouterBackendFreeAccessModels(rb)
+}
+
+// validateRouterBackendFreeAccessModels checks that every enabled free access
+// model's paid_model_id matches a configured model id or alias in rb.Models
+// when static models are the sole source of truth (no discovery or snapshot).
+func validateRouterBackendFreeAccessModels(rb RouterBackendConfig) error {
+	if !rb.FreeAccess.Enabled || len(rb.Models) == 0 || rb.Discovery.Enabled || strings.TrimSpace(rb.SnapshotPath) != "" {
+		return nil
+	}
+	known := make(map[string]struct{}, len(rb.Models)*4)
+	add := func(v string) {
+		if s := StripMalibuModelPrefix(v); s != "" {
+			known[s] = struct{}{}
+		}
+		if n := NormalizeModelKey(v); n != "" {
+			known[n] = struct{}{}
+		}
+	}
+	for _, m := range rb.Models {
+		add(m.ID)
+		for _, alias := range m.Aliases {
+			add(alias)
+		}
+	}
+	for _, entry := range rb.FreeAccess.EffectiveModels() {
+		paid := StripMalibuModelPrefix(entry.PaidModelID)
+		paidNorm := NormalizeModelKey(entry.PaidModelID)
+		_, okExact := known[paid]
+		_, okNorm := known[paidNorm]
+		if !okExact && !okNorm {
+			return fmt.Errorf("router_backend.free_access model %q paid_model_id %q does not match any model id or alias in router_backend.models", entry.ModelID, entry.PaidModelID)
+		}
+	}
+	return nil
 }
 
 // ValidateRouterBackendModels enforces the canonical model/alias/upstream

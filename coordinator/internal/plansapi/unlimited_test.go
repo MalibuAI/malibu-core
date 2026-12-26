@@ -57,7 +57,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	}
 	u := catResp.Unlimited
 	if u.Tier != "unlimited" || u.BillingMode != "subscription_fee" || u.PriceCredits != billing.UnlimitedPriceCredits ||
-		u.MaxConcurrentSlots != 2 || u.MaxAgents != billing.UnlimitedMaxAgents || u.FairUseUnitsPerDay != 15_000_000 ||
+		u.MaxConcurrentSlots != 5 || u.MaxAgents != billing.UnlimitedMaxAgents || u.FairUseUnitsPerDay != 15_000_000 ||
 		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew ||
 		u.TrialEnabled || u.AnnualEnabled {
 		t.Fatalf("unexpected default unlimited catalog entry (want sales_enabled=false): %+v", u)
@@ -103,7 +103,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
 		t.Fatal(err)
 	}
-	if summary.Active || summary.Unlimited == nil || !summary.Unlimited.Active || summary.Unlimited.Agents != 2 || summary.Unlimited.MaxConcurrentSlots != 4 ||
+	if summary.Active || summary.Unlimited == nil || !summary.Unlimited.Active || summary.Unlimited.Agents != 2 || summary.Unlimited.MaxConcurrentSlots != 10 ||
 		summary.Unlimited.FairUseUnitsPerDay != 3_500_000 {
 		t.Fatalf("unexpected summary after subscribe: %+v", summary)
 	}
@@ -136,7 +136,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	}
 
 	// Renewal within the renewal window omitting agents inherits the current period's agent count (2),
-	// whereas a fresh subscriber with agents=1 gets 1 agent (2 concurrent slots).
+	// whereas a fresh subscriber with agents=1 gets 1 agent (5 concurrent slots).
 	now = now.Add(time.Duration(billing.PlanDurationDays-2) * 24 * time.Hour)
 	seedDeposit(t, store, "acct_unl", "n-renew", billing.UnlimitedPriceFor(2), now)
 	if rec := do(http.MethodPost, "subscribe", `{"tier":"unlimited"}`, "k-renew"); rec.Code != http.StatusOK {
@@ -146,7 +146,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &renewed); err != nil {
 			t.Fatal(err)
 		}
-		if renewed.Unlimited == nil || renewed.Unlimited.Agents != 2 || renewed.Unlimited.MaxConcurrentSlots != 4 {
+		if renewed.Unlimited == nil || renewed.Unlimited.Agents != 2 || renewed.Unlimited.MaxConcurrentSlots != 10 {
 			t.Fatalf("omitted-agents renewal must inherit 2 agents: %+v", renewed.Unlimited)
 		}
 	}
@@ -167,7 +167,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	if err := json.Unmarshal(rec1.Body.Bytes(), &oneSeat); err != nil {
 		t.Fatal(err)
 	}
-	if oneSeat.Unlimited == nil || oneSeat.Unlimited.Agents != 1 || oneSeat.Unlimited.MaxConcurrentSlots != 2 {
+	if oneSeat.Unlimited == nil || oneSeat.Unlimited.Agents != 1 || oneSeat.Unlimited.MaxConcurrentSlots != 5 {
 		t.Fatalf("1-seat subscribe summary: %+v", oneSeat.Unlimited)
 	}
 }

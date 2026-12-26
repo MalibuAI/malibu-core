@@ -143,6 +143,13 @@
       "retired": false
     },
     {
+      "public_id": "gemini-4-hydrogen",
+      "catalog_key": "gemini-4-hydrogen",
+      "registry_id": "google/gemini-4-hydrogen",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
       "public_id": "gemini-4-neon",
       "catalog_key": "gemini-4-neon",
       "registry_id": "google/gemini-4-neon",
@@ -192,6 +199,13 @@
       "retired": false
     },
     {
+      "public_id": "glm-5.3-flashx",
+      "catalog_key": "z-ai/glm-5.3-flashx",
+      "registry_id": "z-ai/glm-5.3-flashx",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
       "public_id": "glm-5.3-uncensored",
       "catalog_key": "zai-org/glm-5.3-uncensored",
       "registry_id": "zai-org/glm-5.3-uncensored",
@@ -223,6 +237,13 @@
       "public_id": "gpt-6-astra",
       "catalog_key": "gpt-6-astra",
       "registry_id": "openai/gpt-6-astra",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "gpt-6-luna",
+      "catalog_key": "gpt-6-luna",
+      "registry_id": "openai/gpt-6-luna",
       "resolves_without_table": true,
       "retired": false
     },

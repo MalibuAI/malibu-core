@@ -137,4 +137,31 @@ func TestRoutedBillingFreeAccessRateCardResolution(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for free model with free_access=false, got %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 6. Configured free model with free_access=true but ineligible caller (no
+	// verified identity or paid plan) must be refused and never billed at the paid rate.
+	rec = doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		HoldID:               "rh_free_ineligible_0001",
+		AccountID:            "acct-1",
+		RequestID:            "req-free-ineligible",
+		Model:                "deepseek-v4.1-flash-1017-free",
+		Funding:              "auto",
+		MaxPromptTokensBound: 1000,
+		MaxOutputTokensBound: 1000,
+		FreeAccess:           true,
+		AccountVerified:      false,
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for ineligible free_access caller, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, found, err := store.LookupRoutedHold(t.Context(), "rh_free_ineligible_0001"); err != nil || found {
+		t.Fatalf("expected no hold for ineligible free_access caller, found=%v err=%v", found, err)
+	}
+	bal, err := store.PrepaidBalanceFor(t.Context(), "acct-1")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if bal.PaidCredits != 1000 || bal.SpentCredits != 0 || bal.HeldCredits != 0 {
+		t.Fatalf("ineligible free_access request mutated balance: %+v", bal)
+	}
 }

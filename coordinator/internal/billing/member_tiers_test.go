@@ -176,6 +176,13 @@ func TestApplyMemberPricing(t *testing.T) {
 		t.Fatalf("member beats legacy: %+v cache=%d discOnly=%d", got, got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
 	}
 
+	// Both where legacy rates exactly tie the member-discounted rates on all token classes -> discOnly=discountBps.
+	legacyTie := memberPricing{legacy: true, legacyPrompt: 90_000, legacyCompletion: 360_000, legacyCache: 18_000, discountBps: 1000}
+	got, _, ok, discOnly = applyMemberPricing(base, 1_000_000, legacyTie)
+	if !ok || discOnly != 1000 || got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 18_000 {
+		t.Fatalf("legacy tie: %+v cache=%d discOnly=%d", got, got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
+	}
+
 	// Never above pay-as-you-go, even with a legacy rate above it.
 	high := memberPricing{legacy: true, legacyPrompt: 500_000, legacyCompletion: 900_000, discountBps: 500}
 	got, _, ok, discOnly = applyMemberPricing(base, 1_000_000, high)
@@ -2049,6 +2056,68 @@ func TestMemberTiersAffiliateLowMarginAndLegacyOverlap(t *testing.T) {
 		}
 		if cnt != 1 {
 			t.Fatalf("expected 1 commission when member discount beats legacy on all token classes, got %d", cnt)
+		}
+	})
+
+	// 4. Non-1.0 global multiplier with per-model RoutedMarginBpsByModel override and cache-hit tokens.
+	t.Run("non_unit_multiplier_and_model_margin_override", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		store.SetMemberTiersConfig(memberTestConfig())
+		cfg := store.AffiliateConfig()
+		cfg.Enabled = true
+		cfg.DefaultRoutedMarginBps = 2000
+		cfg.RoutedMarginBpsByModel = map[string]int64{model: 2500}
+		cfg.MaxNetMarginShareBps = 5000
+		cfg.StarterRoutedBps = 500
+		cfg.FirstDepositBonusBps = 0
+		store.SetAffiliateConfig(cfg)
+
+		dash, err := store.GetAffiliateDashboard(ctx, "acct_ref", 101, 20, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.AttributeReferral(ctx, "acct_mult", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil {
+			t.Fatal(err)
+		}
+		seedAdditionalPrepaidDeposit(t, store, "acct_mult", "nonce_mult", 49_000_000, now) // pro = 1000 bps
+
+		// Base rates scaled by 1.5x before 10% member discount:
+		// prompt: 2M * 1.5 * 0.9 = 2.7M; cache: 1M * 1.5 * 0.9 = 1.35M; completion: 2M * 1.5 * 0.9 = 2.7M
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct_mult", RequestID: "req_mult_1", Model: model, NormalizedModel: model,
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 2_000_000, MaxOutputTokens: 1_000_000,
+			PromptRatePerMtok: 2_000_000, PromptCacheHitRatePerMtok: 1_000_000, CompletionRateMtok: 2_000_000,
+			GlobalMultiplierPPM: 1_500_000, Now: now.Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hold.WholesaleApplied || hold.MemberDiscountBps != 1000 || hold.GlobalMultiplierPPM != 1_000_000 {
+			t.Fatalf("unexpected hold: %+v", hold)
+		}
+		if hold.PromptRatePerMtok != 2_700_000 || hold.PromptCacheHitRatePerMtok != 1_350_000 || hold.CompletionRateMtok != 2_700_000 {
+			t.Fatalf("unexpected discounted scaled rates: %+v", hold)
+		}
+		// 1M uncached prompt (2.7M) + 1M cached prompt (1.35M) + 1M completion (2.7M) = 6.75M gross.
+		charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hold.HoldID, PromptTokens: 2_000_000, CachedPromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+			SettleReason: "completed", Now: now.Add(2 * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if charge.GrossCredits != 6_750_000 || charge.USDCChargeCredits != 6_750_000 {
+			t.Fatalf("unexpected charge: %+v", charge)
+		}
+		// effectiveMarginBps = floor((2500 - 1000) * 10000 / 9000) = 1666 bps.
+		wantNetMargin := mulDivInt64(6_750_000, 1666, 10_000) // 1_124_550
+		wantComm := mulDivInt64(6_750_000, 500, 10_000)       // 337_500 (< 50% cap 562_275)
+		var gotNetMargin, gotComm int64
+		if err := store.db.QueryRowContext(ctx, `SELECT net_margin_credits, commission_credits FROM affiliate_ledger WHERE referred_account_id = 'acct_mult'`).Scan(&gotNetMargin, &gotComm); err != nil {
+			t.Fatal(err)
+		}
+		if gotNetMargin != wantNetMargin || gotComm != wantComm {
+			t.Fatalf("ledger net_margin=%d comm=%d, want %d/%d", gotNetMargin, gotComm, wantNetMargin, wantComm)
 		}
 	})
 }

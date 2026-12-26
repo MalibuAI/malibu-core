@@ -1276,12 +1276,17 @@ SELECT referrer_account_id, blocked_reason
 		}
 	} else {
 		rateBps = routedBps
+		// DefaultRoutedMarginBps and RoutedMarginBpsByModel are gross margin
+		// estimates at list price (global_multiplier_ppm = 1_000_000).
 		marginBps := cfg.DefaultRoutedMarginBps
 		if mb, ok := cfg.RoutedMarginBpsByModel[normalizedModel]; ok && mb >= 0 {
 			marginBps = mb
 		} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
 			marginBps = mb
 		}
+		// Discounted revenue is (1 - d) * list and cost is (1 - m) * list, so
+		// post-discount margin is (m - d) / (1 - d), floored via math/big.
+		// Conservative whenever global_multiplier_ppm >= 1_000_000.
 		if memberDiscountBps != 0 {
 			if memberDiscountBps < 0 || memberDiscountBps >= 10_000 || marginBps <= memberDiscountBps {
 				marginBps = 0

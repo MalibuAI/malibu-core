@@ -1,5 +1,12 @@
 package config
 
+import (
+	"fmt"
+	"regexp"
+)
+
+var partnerTermsVersionPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,32}$`)
+
 // PartnersConfig gates the resale partner program: the
 // operator routes under /admin/partners and the attribution reconcile loop.
 // Off by default; the tables exist either way and stay empty.
@@ -11,6 +18,10 @@ type PartnersConfig struct {
 	// ReconcileIntervalSeconds is how often attributions are reconciled
 	// (default 900).
 	ReconcileIntervalSeconds int `yaml:"reconcile_interval_seconds"`
+	// ApplicationTermsVersion opens partner applications and names the partner
+	// terms version an applicant must accept, such as "2027-01-05". Empty (the
+	// default) keeps applications closed.
+	ApplicationTermsVersion string `yaml:"application_terms_version"`
 }
 
 // PayableAfterDaysOrDefault returns PayableAfterDays, or 120 when unset.
@@ -31,4 +42,11 @@ func (c PartnersConfig) ReconcileIntervalOrDefault() int {
 		return 60
 	}
 	return c.ReconcileIntervalSeconds
+}
+
+func (c PartnersConfig) validate() error {
+	if c.ApplicationTermsVersion != "" && !partnerTermsVersionPattern.MatchString(c.ApplicationTermsVersion) {
+		return fmt.Errorf("partners.application_terms_version must be 1-32 of [A-Za-z0-9._-]")
+	}
+	return nil
 }

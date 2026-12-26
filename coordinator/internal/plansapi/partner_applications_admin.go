@@ -1,0 +1,80 @@
+package plansapi
+
+import (
+	"net/http"
+	"strconv"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+)
+
+type partnerApplicationApproveRequest struct {
+	Code                string `json:"code"`
+	UnlimitedShareBps   *int   `json:"unlimited_share_bps"`
+	AttributionTermDays *int   `json:"attribution_term_days"`
+	DecidedBy           string `json:"decided_by"`
+	Note                string `json:"note"`
+}
+
+type partnerApplicationRejectRequest struct {
+	DecidedBy string `json:"decided_by"`
+	Note      string `json:"note"`
+}
+
+func (h *PartnersAdminHandler) listApplications(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	before := int64(0)
+	if raw := q.Get("before"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			h.fail(w, billing.ErrPartnerApplicationInvalid, "applications")
+			return
+		}
+		before = n
+	}
+	apps, err := h.deps.Store.ListPartnerApplications(r.Context(), q.Get("status"), before)
+	if err != nil {
+		h.fail(w, err, "applications")
+		return
+	}
+	next := int64(0)
+	if len(apps) == billing.PartnerApplicationPageSize {
+		next = apps[len(apps)-1].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"applications": apps, "next_before": next})
+}
+
+func (h *PartnersAdminHandler) decideApplication(w http.ResponseWriter, r *http.Request, rawID, action string) {
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
+		h.fail(w, billing.ErrPartnerApplicationNotFound, action)
+		return
+	}
+	var app billing.PartnerApplication
+	if action == "approve" {
+		var req partnerApplicationApproveRequest
+		if !h.decode(w, r, &req) {
+			return
+		}
+		if req.UnlimitedShareBps == nil || req.AttributionTermDays == nil {
+			h.fail(w, billing.ErrPartnerInvalid, action)
+			return
+		}
+		app, err = h.deps.Store.ApprovePartnerApplication(r.Context(), id, billing.PartnerApproval{
+			Code: req.Code, ShareBps: *req.UnlimitedShareBps, TermDays: *req.AttributionTermDays,
+			DecidedBy: req.DecidedBy, Note: req.Note,
+		}, h.deps.Now())
+	} else {
+		var req partnerApplicationRejectRequest
+		if !h.decode(w, r, &req) {
+			return
+		}
+		app, err = h.deps.Store.RejectPartnerApplication(r.Context(), id, req.DecidedBy, req.Note, h.deps.Now())
+	}
+	if err != nil {
+		h.fail(w, err, action)
+		return
+	}
+	h.deps.Logger.Info().Int64("application", app.ID).Str("account_id", app.AccountID).Str("status", app.Status).
+		Str("partner", app.PartnerCode).Int("share_bps", app.ShareBps).Msg("partner application decided by operator")
+	writeJSON(w, http.StatusOK, app)
+}

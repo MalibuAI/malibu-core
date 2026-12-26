@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.4
+**Version:** 0.3.5
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -348,6 +348,31 @@ shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
     `below_min_deposit` rows in `prepaid_base_hd_rejected_txs` when
     `min_deposit_credits` is lowered (`ReevaluableBaseHDRejectedTxHashes`), pruning
     settled rows inside `CreditBaseHDDeposit`.
+
+### Partner applications (v0.3.5)
+
+`GET` and `POST /v1/affiliate/program/application` let a signed-in account read
+and submit its own partner applications, under the same key, rate, in-flight and
+`no-store` rules as the program stats API below. They exist only while
+`partners.enabled` is true.
+
+- **Opening:** `partners.application_terms_version` names the partner terms an
+  applicant MUST accept. While it is empty (the default), `GET` reports
+  `open: false` and `POST` returns `403 applications_closed`. A `POST` naming any
+  other version returns `409 terms_not_accepted`.
+- **Paths:** `api_reseller` is recorded as `accepted` at once and MUST NOT change
+  any price, limit or permission. `unlimited` is recorded as `in_review`.
+- **One per path:** an account holds at most one application per path that is not
+  `rejected`; an enrolled partner cannot apply on `unlimited`.
+- **Decisions** are operator-only (`POST /admin/partners/applications/{id}/approve`
+  and `/reject`) and need the operator's name. Approval requires the agreed code,
+  share (at least 1 bps) and term; there are no default terms. It MUST create the
+  partner and mark the application `approved` in one transaction. Repeating the
+  same decision changes nothing; a different one returns
+  `409 application_not_in_review`.
+- **Privacy:** applicants never receive the operator's name or note. Submitted
+  text is plain text without control or text-direction characters, and clients
+  MUST NOT render a submitted website as a link.
 
 ### Read-Only Partner Program Stats API
 

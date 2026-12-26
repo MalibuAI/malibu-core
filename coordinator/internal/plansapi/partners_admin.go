@@ -20,6 +20,9 @@ import (
 //	GET   /admin/partners/{code}/statement      funnel + monthly share
 //	POST  /admin/partners/{code}/reconcile      attribute new accounts now (all partners)
 //	POST  /admin/partners/{code}/payouts        record a manual payout
+//	GET   /admin/partners/applications          list applications (?status=&before=)
+//	POST  /admin/partners/applications/{id}/approve  create the partner on the agreed terms
+//	POST  /admin/partners/applications/{id}/reject   turn the application down
 const AdminPartnersPath = "/admin/partners"
 
 // PartnersAdminDeps injects coordinator dependencies.
@@ -89,6 +92,14 @@ func (h *PartnersAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		h.list(w, r)
 	case len(parts) == 0 && r.Method == http.MethodPost:
 		h.create(w, r)
+	case len(parts) == 1 && parts[0] == "applications" && r.Method == http.MethodGet:
+		h.listApplications(w, r)
+	case len(parts) == 3 && parts[0] == "applications" && (parts[2] == "approve" || parts[2] == "reject"):
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		h.decideApplication(w, r, parts[1], parts[2])
 	case len(parts) == 1 && r.Method == http.MethodPatch:
 		h.update(w, r, parts[0])
 	case len(parts) == 2 && parts[1] == "statement" && r.Method == http.MethodGet:
@@ -123,6 +134,13 @@ func (h *PartnersAdminHandler) fail(w http.ResponseWriter, err error, op string)
 	case errors.Is(err, billing.ErrPartnerInvalid):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_partner",
 			"Invalid partner input: code 3-32 of [a-z0-9_-] (not a generated mb<hex> code), share 0-5000 bps, term 1-1095 days, notes up to 500 chars, month YYYY-MM, reference 1-128 safe chars")
+	case errors.Is(err, billing.ErrPartnerApplicationInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_application",
+			"Invalid application input: decided_by 1-64 of [A-Za-z0-9 _.@-], note up to 500 chars, status accepted|in_review|approved|rejected, before a positive id")
+	case errors.Is(err, billing.ErrPartnerApplicationNotFound):
+		writeError(w, http.StatusNotFound, "invalid_request_error", "application_not_found", "Application not found")
+	case errors.Is(err, billing.ErrPartnerApplicationDecided):
+		writeError(w, http.StatusConflict, "invalid_request_error", "application_not_in_review", "That application is not in review, or was already decided differently")
 	case errors.Is(err, billing.ErrPartnerNotFound):
 		writeError(w, http.StatusNotFound, "invalid_request_error", "partner_not_found", "Partner not found")
 	case errors.Is(err, billing.ErrPartnerExists):

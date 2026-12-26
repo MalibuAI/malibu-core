@@ -12,3 +12,11 @@ func TestPartnersConfigDefaults(t *testing.T) {
 		t.Fatal(c.PayableAfterDaysOrDefault(), c.ReconcileIntervalOrDefault())
 	}
 }
+
+func TestPartnersConfigApplicationTermsVersion(t *testing.T) {
+	for v, valid := range map[string]bool{"": true, "2027-01-05": true, "v 1": false, " v1": false} {
+		if err := (PartnersConfig{ApplicationTermsVersion: v}).validate(); (err == nil) != valid {
+			t.Fatalf("%q: %v", v, err)
+		}
+	}
+}

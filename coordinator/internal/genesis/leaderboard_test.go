@@ -1259,3 +1259,25 @@ INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id,
 			snap2.Nodes[0].RequestsTotal, snap2.Nodes[0].TokensTotal)
 	}
 }
+
+func TestActiveSprintRollsWeeklyAndUnifiedLimitIs2500(t *testing.T) {
+	if UnifiedLeaderboardLimit != 2500 {
+		t.Fatalf("UnifiedLeaderboardLimit = %d, want 2500", UnifiedLeaderboardLimit)
+	}
+	s1 := activeSprint(time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC))
+	if s1.Name != "Week 1 Sprint" || s1.StartsAt != "2026-12-08T00:00:00Z" || s1.EndsAt != "2026-12-15T00:00:00Z" {
+		t.Fatalf("Week 1 sprint mismatch: %+v", s1)
+	}
+	s2 := activeSprint(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))
+	if s2.Name != "Week 2 Sprint" || s2.StartsAt != "2026-12-15T00:00:00Z" || s2.EndsAt != "2026-12-22T00:00:00Z" {
+		t.Fatalf("Week 2 sprint mismatch: %+v", s2)
+	}
+	s3 := activeSprint(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	if s3.Name != "Week 3 Sprint" || s3.StartsAt != "2026-12-22T00:00:00Z" || s3.EndsAt != "2026-12-29T00:00:00Z" {
+		t.Fatalf("Week 3 sprint mismatch: %+v", s3)
+	}
+	pre := activeSprint(time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC))
+	if pre.Name != "Week 1 Sprint" || pre.StartsAt != "2026-12-08T00:00:00Z" {
+		t.Fatalf("pre-epoch sprint mismatch: %+v", pre)
+	}
+}

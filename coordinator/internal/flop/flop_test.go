@@ -205,13 +205,92 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		t.Fatal("expected forceOpenExpired >= 0.70 rejection")
 	}
 
-	// MinEscrow > 25 FLOP
+	// MinEscrow > 25 FLOP and no_offers are congestion-resilient 0.75x multiplier factors, not hard rejects.
+	baseGate := EvaluateHardGates(pm, nil, 0)
+	if !baseGate.Eligible || baseGate.CongestionPenalized {
+		t.Fatalf("expected unpenalized base miner, got %+v", baseGate)
+	}
 	esc := pm
 	escRaw := validSnapshotMiner(addr, "https://198-51-100-20.sslip.io")
 	escRaw.MinEscrow = "26000000000000000000"
 	esc.Raw = escRaw
-	if g := EvaluateHardGates(esc, nil, 0); g.Eligible {
-		t.Fatal("expected minEscrow > 25 FLOP rejection")
+	escGate := EvaluateHardGates(esc, nil, 0)
+	if !escGate.Eligible || !escGate.CongestionPenalized {
+		t.Fatalf("expected minEscrow > 25 FLOP to remain eligible with congestion penalty, got %+v", escGate)
+	}
+	if ratio := escGate.RawMultiplierM / baseGate.RawMultiplierM; ratio < 0.749 || ratio > 0.751 {
+		t.Fatalf("expected 0.75x multiplier for minEscrow > 25 FLOP, got ratio=%v (%v vs %v)", ratio, escGate.RawMultiplierM, baseGate.RawMultiplierM)
+	}
+
+	noOff := pm
+	noOffRaw := validSnapshotMiner(addr, "https://198-51-100-20.sslip.io")
+	noOffRaw.Offers = 0
+	noOff.Raw = noOffRaw
+	noOffGate := EvaluateHardGates(noOff, nil, 0)
+	if !noOffGate.Eligible || !noOffGate.CongestionPenalized {
+		t.Fatalf("expected no_offers to remain eligible with congestion penalty, got %+v", noOffGate)
+	}
+	if ratio := noOffGate.RawMultiplierM / baseGate.RawMultiplierM; ratio < 0.749 || ratio > 0.751 {
+		t.Fatalf("expected 0.75x multiplier for no_offers, got ratio=%v", ratio)
+	}
+
+	// Lowered congestion floors: ready24h=0.20, live7d=0.20, settled=1, settle_rate>=0.15 pass; below rejects.
+	lowOK := pm
+	lowOKRaw := validSnapshotMiner(addr, "https://198-51-100-20.sslip.io")
+	lowOKRaw.Uptime = &SnapshotUptime{Ready24h: 0.20, Live7d: 0.20}
+	lowOKRaw.Reliability.Settled = 1
+	lowOKRaw.Reliability.Timeouts = 4 // settle rate = 1/5 = 0.20 >= 0.15
+	lowOKRaw.Reliability.ForceOpenExpired = 0
+	lowOKRaw.Reliability.OfferOpenFailed = 0
+	lowOKRaw.Reliability.ChannelsOpened = 5
+	lowOK.Raw = lowOKRaw
+	if g := EvaluateHardGates(lowOK, nil, 0); !g.Eligible {
+		t.Fatalf("expected lowered congestion floor miner to pass, got %+v", g)
+	}
+	lowBad := lowOK
+	lowBadRaw := *lowOKRaw.Reliability
+	lowBadRaw.Timeouts = 10 // settle rate = 1/11 = 0.09 < 0.15
+	lowBad.Raw.Reliability = &lowBadRaw
+	if g := EvaluateHardGates(lowBad, nil, 0); g.Eligible {
+		t.Fatal("expected settle_rate < 0.15 rejection")
+	}
+
+	// Sybil exclusion always hard-rejects and marks WashExcluded.
+	syb := pm
+	syb.SybilFlagged = true
+	syb.SybilReason = "excluded_sybil_operator"
+	if g := EvaluateHardGates(syb, nil, 0); g.Eligible || !g.WashFlagged || !g.SybilExcluded || g.WashStatus != WashExcluded {
+		t.Fatalf("expected Sybil exclusion hard gate, got %+v", g)
+	}
+
+	// FLOPMesh-only verified miner passes with neutral 0.80 uptime / settle-rate defaults.
+	extOK := ParsedMiner{
+		Raw: SnapshotMiner{
+			Account:   addr,
+			Model:     "qwen/qwen3-14b",
+			MinEscrow: "4.0",
+			Endpoints: []SnapshotEndpoint{{Origin: "https://m52.flopmesh.com", Status: "ok"}},
+		},
+		SS58Address:       addr,
+		Pubkey:            pub,
+		PubkeyHex:         ss58.CanonicalPubkeyHex(pub),
+		FromFlopMesh:      true,
+		ExternalReady:     true,
+		ExternalCapGflops: 65000,
+	}
+	extGate := EvaluateHardGates(extOK, nil, 0)
+	if !extGate.Eligible || extGate.Ready24h != 0.80 || extGate.Live7d != 0.80 || extGate.SettleRate != 0.80 {
+		t.Fatalf("expected FLOPMesh-only verified miner to pass with 0.80 defaults, got %+v", extGate)
+	}
+	extLowCap := extOK
+	extLowCap.ExternalCapGflops = 24000
+	if g := EvaluateHardGates(extLowCap, nil, 0); g.Eligible {
+		t.Fatal("expected FLOPMesh-only miner with cap_gflops < 25000 to fail")
+	}
+	extHTTP := extOK
+	extHTTP.Raw.Endpoints = []SnapshotEndpoint{{Origin: "http://insecure.example.com", Status: "ok"}}
+	if g := EvaluateHardGates(extHTTP, nil, 0); g.Eligible {
+		t.Fatal("expected FLOPMesh-only miner without HTTPS endpoint to fail")
 	}
 
 	// Stake < 1000 FLOP
@@ -660,5 +739,137 @@ func TestLiveSnapshotSchemaDecodingAndTelemetryEstimates(t *testing.T) {
 	}
 	if m.LatencyMs != 551 {
 		t.Fatalf("LatencyMs = %v, want 551", m.LatencyMs)
+	}
+}
+
+func TestMultiSourceMergeDedupeSybilAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	fsAddr, _, _ := testMinerKey(t, "ms-firstset")
+	fmAddr, _, _ := testMinerKey(t, "ms-flopmesh")
+	dirAddr, _, _ := testMinerKey(t, "ms-dir")
+	sybAddr, _, _ := testMinerKey(t, "ms-sybil")
+	organicOpAddr, _, _ := testMinerKey(t, "ms-organic-op")
+
+	var gotUA string
+	failDir := false
+
+	fsBody, _ := json.Marshal(CatalogSnapshot{
+		GeneratedAt: now.Format(time.RFC3339),
+		Miners: []SnapshotMiner{
+			validSnapshotMiner(fsAddr, "https://198-51-100-10.sslip.io"),
+			validSnapshotMiner(sybAddr, "https://198-51-100-11.sslip.io"),
+			validSnapshotMiner(organicOpAddr, "https://198-51-100-12.sslip.io"),
+		},
+	})
+	dirBody, _ := json.Marshal(DirectorySnapshot{
+		UpdatedAt: now.Format(time.RFC3339),
+		Count:     2,
+		Miners: []DirectoryMiner{
+			{Name: "dup-fs", Operator: "op-a", Miner: fsAddr, Endpoint: "https://dup.example.com", Model: "qwen/qwen3-14b", MinEscrowFlop: 4.0},
+			{Name: "dir-only", Operator: "op-b", Miner: dirAddr, Endpoint: "https://dir.example.com", Model: "qwen/qwen3-14b", MinEscrowFlop: 3.5},
+		},
+	})
+	meshBody, _ := json.Marshal(FlopMeshMinersSnapshot{
+		UpdatedAt:  now.Format(time.RFC3339),
+		ReadyCount: 2,
+		Data: []FlopMeshMinerItem{
+			{Name: "fm-only", Operator: "flopmesh", Miner: fmAddr, Endpoint: "https://m01.flopmesh.com", Model: "qwen/qwen3-14b", Ready: true, CapGflops: 150000, MinEscrowFlop: 4.0, SignedOffer: true},
+			{Name: "fs-dup-mesh", Operator: "flopmesh", Miner: fsAddr, Endpoint: "https://m02.flopmesh.com", Model: "qwen/qwen3-14b", Ready: true, CapGflops: 150000, MinEscrowFlop: 4.0},
+		},
+	})
+	primaryCID := "RING_4_Sleeper_Faucet_Self_Target"
+	netMapBody, _ := json.Marshal(FlopMeshNetworkMap{
+		OK:        true,
+		UpdatedAt: now.Format(time.RFC3339),
+		ExcludedSybilOperators: []NetworkMapExcludedOperator{
+			{Operator: "Unnamed GPU", IsNamedOperator: false, IsSybil: true, SampleSS58: sybAddr, SybilPctOfFleet: 100},
+		},
+		Operators: []NetworkMapOperator{
+			{
+				Operator:        "MostlyOrganicOp",
+				PrimarySybilCid: &primaryCID,
+				VOrganic:        37480,
+				VSybilExcluded:  81,
+				Miners: []NetworkMapMiner{
+					{Miner: organicOpAddr, VOrganic: 4972, VSybilExcluded: 26},
+				},
+			},
+		},
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/firstset":
+			_, _ = w.Write(fsBody)
+		case "/dir":
+			if failDir {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write(dirBody)
+		case "/mesh":
+			_, _ = w.Write(meshBody)
+		case "/netmap":
+			_, _ = w.Write(netMapBody)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(Config{
+		CatalogURL:            srv.URL + "/firstset",
+		DirectoryURL:          srv.URL + "/dir",
+		FlopMeshMinersURL:     srv.URL + "/mesh",
+		FlopMeshNetworkMapURL: srv.URL + "/netmap",
+		HTTPClient:            srv.Client(),
+		Store:                 NewMemoryStore(),
+		Now:                   func() time.Time { return now },
+	})
+
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("multi-source Refresh: %v", err)
+	}
+	if gotUA != CoordinatorUserAgent {
+		t.Fatalf("User-Agent = %q, want %q", gotUA, CoordinatorUserAgent)
+	}
+	lb, err := svc.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	// Total indexed: fsAddr + sybAddr + organicOpAddr + fmAddr + dirAddr = 5 (deduped)
+	if lb.TotalIndexed != 5 {
+		t.Fatalf("TotalIndexed = %d, want 5", lb.TotalIndexed)
+	}
+	if lb.SybilFiltered != 1 {
+		t.Fatalf("SybilFiltered = %d, want 1", lb.SybilFiltered)
+	}
+	// Eligible: fsAddr + organicOpAddr + fmAddr = 3 (sybAddr excluded, dir-only lacks cap_gflops/ready)
+	if lb.EligibleCount != 3 || len(lb.Miners) != 3 {
+		t.Fatalf("EligibleCount=%d len=%d, want 3", lb.EligibleCount, len(lb.Miners))
+	}
+	if len(lb.Sources) != 4 {
+		t.Fatalf("Sources len=%d, want 4", len(lb.Sources))
+	}
+
+	// Second refresh with directory returning 502 -> graceful last-good fallback.
+	failDir = true
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("fallback Refresh failed: %v", err)
+	}
+	lb2, _ := svc.Snapshot()
+	if lb2.TotalIndexed != 5 {
+		t.Fatalf("expected fallback to keep TotalIndexed=5, got %d", lb2.TotalIndexed)
+	}
+	var sawDirFallback bool
+	for _, s := range lb2.Sources {
+		if s.Name == "directory" && !s.OK && s.Fallback && s.Count == 2 {
+			sawDirFallback = true
+		}
+	}
+	if !sawDirFallback {
+		t.Fatalf("expected directory fallback coverage metadata, got %+v", lb2.Sources)
 	}
 }

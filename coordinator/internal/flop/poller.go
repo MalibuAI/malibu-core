@@ -22,7 +22,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
-const maxSnapshotBodyBytes = 8 << 20
+const maxSnapshotBodyBytes = 16 << 20
 
 // HostResolver resolves hostnames to IP addresses for anti-wash clustering.
 type HostResolver interface {
@@ -132,60 +132,397 @@ var defaultCatalogHTTPClient = &http.Client{
 
 // FetchSnapshot fetches and decodes the CC0 FLOP catalog snapshot.
 func FetchSnapshot(ctx context.Context, client *http.Client, catalogURL string) (CatalogSnapshot, error) {
-	if client == nil {
-		client = defaultCatalogHTTPClient
-	}
 	if strings.TrimSpace(catalogURL) == "" {
 		catalogURL = DefaultCatalogURL
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, catalogURL, nil)
+	var snap CatalogSnapshot
+	if err := fetchJSON(ctx, client, catalogURL, &snap); err != nil {
+		return CatalogSnapshot{}, fmt.Errorf("catalog snapshot: %w", err)
+	}
+	return snap, nil
+}
+
+// FetchDirectory fetches and decodes the community FLOP testnet miners directory.
+func FetchDirectory(ctx context.Context, client *http.Client, dirURL string) (DirectorySnapshot, error) {
+	var snap DirectorySnapshot
+	if err := fetchJSON(ctx, client, dirURL, &snap); err != nil {
+		return DirectorySnapshot{}, fmt.Errorf("community directory: %w", err)
+	}
+	return snap, nil
+}
+
+// FetchFlopMeshMiners fetches and decodes the FLOPMesh live fleet feed.
+func FetchFlopMeshMiners(ctx context.Context, client *http.Client, meshURL string) (FlopMeshMinersSnapshot, error) {
+	var snap FlopMeshMinersSnapshot
+	if err := fetchJSON(ctx, client, meshURL, &snap); err != nil {
+		return FlopMeshMinersSnapshot{}, fmt.Errorf("flopmesh miners: %w", err)
+	}
+	return snap, nil
+}
+
+// FetchFlopMeshNetworkMap fetches and decodes the FLOPMesh network-map / Sybil feed.
+func FetchFlopMeshNetworkMap(ctx context.Context, client *http.Client, netMapURL string) (FlopMeshNetworkMap, error) {
+	var snap FlopMeshNetworkMap
+	if err := fetchJSON(ctx, client, netMapURL, &snap); err != nil {
+		return FlopMeshNetworkMap{}, fmt.Errorf("flopmesh network-map: %w", err)
+	}
+	return snap, nil
+}
+
+func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst any) error {
+	if client == nil {
+		client = defaultCatalogHTTPClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return CatalogSnapshot{}, fmt.Errorf("build catalog request: %w", err)
+		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", CoordinatorUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
-		return CatalogSnapshot{}, fmt.Errorf("fetch catalog snapshot: %w", err)
+		return fmt.Errorf("fetch failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return CatalogSnapshot{}, fmt.Errorf("catalog snapshot HTTP %d", resp.StatusCode)
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapshotBodyBytes+1))
 	if err != nil {
-		return CatalogSnapshot{}, fmt.Errorf("read catalog snapshot: %w", err)
+		return fmt.Errorf("read body: %w", err)
 	}
 	if len(body) > maxSnapshotBodyBytes {
-		return CatalogSnapshot{}, fmt.Errorf("catalog snapshot exceeds %d bytes", maxSnapshotBodyBytes)
+		return fmt.Errorf("response exceeds %d bytes", maxSnapshotBodyBytes)
 	}
-	var snap CatalogSnapshot
-	if err := json.Unmarshal(body, &snap); err != nil {
-		return CatalogSnapshot{}, fmt.Errorf("decode catalog snapshot: %w", err)
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("decode JSON: %w", err)
 	}
-	return snap, nil
+	return nil
+}
+
+// BuildSybilExclusionSet extracts canonical SS58 pubkey hexes and named operator exclusions
+// from FLOPMesh network-map without falsely flagging mostly-organic operators.
+func BuildSybilExclusionSet(netMap *FlopMeshNetworkMap) SybilExclusionSet {
+	out := SybilExclusionSet{
+		Pubkeys:   make(map[string]string),
+		Operators: make(map[string]string),
+	}
+	if netMap == nil {
+		return out
+	}
+	addAddr := func(addr, reason string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		if _, pub, err := ss58.DecodeSS58(addr); err == nil {
+			pubHex := ss58.CanonicalPubkeyHex(pub)
+			if _, exists := out.Pubkeys[pubHex]; !exists {
+				out.Pubkeys[pubHex] = reason
+			}
+		}
+	}
+	for _, op := range netMap.ExcludedSybilOperators {
+		if !op.IsSybil {
+			continue
+		}
+		addAddr(op.SampleSS58, "excluded_sybil_operator")
+		if op.IsNamedOperator {
+			if name := strings.ToLower(strings.TrimSpace(op.Operator)); name != "" {
+				out.Operators[name] = "excluded_sybil_operator"
+			}
+		}
+	}
+	for _, cl := range netMap.ClosedLoopClusters {
+		reason := "closed_loop_cluster"
+		if cid := strings.TrimSpace(cl.ClusterID); cid != "" {
+			reason = "closed_loop_cluster:" + cid
+		}
+		addAddr(cl.SampleSS58, reason)
+		for _, tm := range cl.TopMiners {
+			addAddr(tm.Miner, reason)
+		}
+	}
+	for _, op := range netMap.Operators {
+		opAllSybil := op.PrimarySybilCid != nil && strings.TrimSpace(*op.PrimarySybilCid) != "" && op.VOrganic == 0 && op.VSybilExcluded > 0
+		for _, m := range op.Miners {
+			if opAllSybil || (m.VSybilExcluded > 0 && m.VOrganic == 0) {
+				addAddr(m.Miner, "network_map_sybil_only")
+			}
+		}
+	}
+	return out
+}
+
+// MergeCatalogSources merges Firstset, community directory, and FLOPMesh fleet feeds
+// deduplicating miners by canonical SS58 pubkey hex.
+func MergeCatalogSources(
+	firstset *CatalogSnapshot,
+	dir *DirectorySnapshot,
+	mesh *FlopMeshMinersSnapshot,
+) (CatalogSnapshot, map[string]MinerEnrichment) {
+	merged := CatalogSnapshot{}
+	if firstset != nil {
+		merged.GeneratedAt = firstset.GeneratedAt
+	}
+	if merged.GeneratedAt == "" && mesh != nil {
+		merged.GeneratedAt = mesh.UpdatedAt
+	}
+	if merged.GeneratedAt == "" && dir != nil {
+		merged.GeneratedAt = dir.UpdatedAt
+	}
+
+	byPub := make(map[string]*SnapshotMiner)
+	order := make([]string, 0)
+	enrichment := make(map[string]MinerEnrichment)
+
+	ensurePub := func(addr string) (string, bool) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return "", false
+		}
+		_, pub, err := ss58.DecodeSS58(addr)
+		if err != nil {
+			return "", false
+		}
+		pubHex := ss58.CanonicalPubkeyHex(pub)
+		if _, exists := byPub[pubHex]; !exists {
+			order = append(order, pubHex)
+		}
+		return pubHex, true
+	}
+
+	appendUniqueSource := func(e *MinerEnrichment, src string) {
+		for _, existing := range e.Sources {
+			if existing == src {
+				return
+			}
+		}
+		e.Sources = append(e.Sources, src)
+	}
+
+	// 1. Primary: Firstset snapshot
+	if firstset != nil {
+		for _, rec := range firstset.Miners {
+			pubHex, ok := ensurePub(rec.Account)
+			if !ok {
+				continue
+			}
+			if _, exists := byPub[pubHex]; !exists {
+				cp := rec
+				cp.Account = strings.TrimSpace(rec.Account)
+				byPub[pubHex] = &cp
+			}
+			e := enrichment[pubHex]
+			e.HasFirstset = true
+			appendUniqueSource(&e, "firstset")
+			enrichment[pubHex] = e
+		}
+	}
+
+	// 2. Secondary: FLOPMesh live fleet
+	if mesh != nil {
+		for _, fm := range mesh.Data {
+			pubHex, ok := ensurePub(fm.Miner)
+			if !ok {
+				continue
+			}
+			e := enrichment[pubHex]
+			e.FromFlopMesh = true
+			appendUniqueSource(&e, "flopmesh")
+			if op := strings.TrimSpace(fm.Operator); op != "" {
+				e.Operator = op
+			}
+			if fm.Ready {
+				e.Ready = true
+			}
+			e.GasPaused = e.GasPaused || fm.GasPaused
+			if float64(fm.CapGflops) > e.CapGflops {
+				e.CapGflops = float64(fm.CapGflops)
+			}
+			if fm.SignedOffer {
+				e.SignedOffer = true
+			}
+			if float64(fm.LatencyMs) > 0 {
+				e.LatencyMs = float64(fm.LatencyMs)
+			}
+			enrichment[pubHex] = e
+
+			existing, exists := byPub[pubHex]
+			epURL := strings.TrimSpace(fm.Endpoint)
+			if !exists {
+				rec := SnapshotMiner{
+					Account:         strings.TrimSpace(fm.Miner),
+					Handle:          strings.TrimSpace(fm.Name),
+					Status:          boolStatus(fm.Ready),
+					Active:          fm.Ready,
+					Model:           strings.TrimSpace(fm.Model),
+					CapGflopsPerSec: float64(fm.CapGflops),
+				}
+				if float64(fm.MinEscrowFlop) > 0 {
+					rec.MinEscrow = strconv.FormatFloat(float64(fm.MinEscrowFlop), 'f', -1, 64)
+				}
+				if epURL != "" {
+					rec.Endpoints = []SnapshotEndpoint{{
+						Origin:    epURL,
+						Status:    boolStatus(fm.Ready),
+						LatencyMs: float64(fm.LatencyMs),
+					}}
+				}
+				byPub[pubHex] = &rec
+				continue
+			}
+			// Enrich existing Firstset record only when fields are missing.
+			if existing.Handle == "" && strings.TrimSpace(fm.Name) != "" {
+				existing.Handle = strings.TrimSpace(fm.Name)
+			}
+			if existing.Model == "" && strings.TrimSpace(fm.Model) != "" {
+				existing.Model = strings.TrimSpace(fm.Model)
+			}
+			if existing.CapGflopsPerSec <= 0 && float64(fm.CapGflops) > 0 {
+				existing.CapGflopsPerSec = float64(fm.CapGflops)
+			}
+			if len(existing.Endpoints) == 0 && epURL != "" {
+				existing.Endpoints = []SnapshotEndpoint{{
+					Origin:    epURL,
+					Status:    boolStatus(fm.Ready),
+					LatencyMs: float64(fm.LatencyMs),
+				}}
+			}
+		}
+	}
+
+	// 3. Tertiary: Community directory (503+ miners, 102+ operators)
+	if dir != nil {
+		for _, dm := range dir.Miners {
+			pubHex, ok := ensurePub(dm.Miner)
+			if !ok {
+				continue
+			}
+			e := enrichment[pubHex]
+			e.FromDirectory = true
+			appendUniqueSource(&e, "directory")
+			if e.Operator == "" && strings.TrimSpace(dm.Operator) != "" {
+				e.Operator = strings.TrimSpace(dm.Operator)
+			}
+			enrichment[pubHex] = e
+
+			existing, exists := byPub[pubHex]
+			epURL := strings.TrimSpace(dm.Endpoint)
+			if !exists {
+				rec := SnapshotMiner{
+					Account: strings.TrimSpace(dm.Miner),
+					Handle:  strings.TrimSpace(dm.Name),
+					Status:  "unknown",
+					Active:  false,
+					Model:   strings.TrimSpace(dm.Model),
+				}
+				if float64(dm.MinEscrowFlop) > 0 {
+					rec.MinEscrow = strconv.FormatFloat(float64(dm.MinEscrowFlop), 'f', -1, 64)
+				}
+				if epURL != "" {
+					rec.Endpoints = []SnapshotEndpoint{{
+						Origin: epURL,
+						Status: "unknown",
+					}}
+				}
+				byPub[pubHex] = &rec
+				continue
+			}
+			if existing.Handle == "" && strings.TrimSpace(dm.Name) != "" {
+				existing.Handle = strings.TrimSpace(dm.Name)
+			}
+			if existing.Model == "" && strings.TrimSpace(dm.Model) != "" {
+				existing.Model = strings.TrimSpace(dm.Model)
+			}
+			if existing.MinEscrow == "" && float64(dm.MinEscrowFlop) > 0 {
+				existing.MinEscrow = strconv.FormatFloat(float64(dm.MinEscrowFlop), 'f', -1, 64)
+			}
+			if len(existing.Endpoints) == 0 && epURL != "" {
+				existing.Endpoints = []SnapshotEndpoint{{
+					Origin: epURL,
+					Status: "unknown",
+				}}
+			}
+		}
+	}
+
+	merged.Miners = make([]SnapshotMiner, 0, len(order))
+	for _, pubHex := range order {
+		if m, ok := byPub[pubHex]; ok && m != nil {
+			merged.Miners = append(merged.Miners, *m)
+		}
+	}
+	return merged, enrichment
+}
+
+func boolStatus(ok bool) string {
+	if ok {
+		return "ok"
+	}
+	return "offline"
+}
+
+// ApplyEnrichmentAndSybil attaches multi-source metadata and FLOPMesh Sybil exclusion
+// flags to parsed miners.
+func ApplyEnrichmentAndSybil(miners []ParsedMiner, enrichment map[string]MinerEnrichment, sybil SybilExclusionSet) {
+	for i := range miners {
+		pm := &miners[i]
+		if e, ok := enrichment[pm.PubkeyHex]; ok {
+			pm.Operator = e.Operator
+			pm.Sources = e.Sources
+			pm.HasFirstset = e.HasFirstset
+			pm.FromFlopMesh = e.FromFlopMesh
+			pm.FromDirectory = e.FromDirectory
+			pm.ExternalReady = e.Ready && !e.GasPaused
+			pm.ExternalCapGflops = e.CapGflops
+			pm.ExternalSignedOffer = e.SignedOffer
+		}
+		if reason, hit := sybil.Pubkeys[pm.PubkeyHex]; hit {
+			pm.SybilFlagged = true
+			pm.SybilReason = reason
+			continue
+		}
+		if pm.Operator != "" {
+			if reason, hit := sybil.Operators[strings.ToLower(strings.TrimSpace(pm.Operator))]; hit {
+				pm.SybilFlagged = true
+				pm.SybilReason = reason
+			}
+		}
+	}
 }
 
 // ParsedMiner is a snapshot miner enriched with SS58 decoding, network normalization,
 // and union-find cluster metadata.
 type ParsedMiner struct {
-	Raw             SnapshotMiner
-	SS58Address     string
-	SS58Short       string
-	Pubkey          [32]byte
-	PubkeyHex       string
-	Handle          string
-	Model           string
-	EndpointHost    string
-	EphemeralHost   bool
-	NormalizedIP    string
-	IPGroupID       string
-	OrgClusterID    string
-	ClusterSize     int
-	ClusterCleanIPs int
-	BehindCDN       bool
-	OptOut          bool
-	Claimed         bool
-	ClaimInfo       *MinerClaimRecord
+	Raw                 SnapshotMiner
+	SS58Address         string
+	SS58Short           string
+	Pubkey              [32]byte
+	PubkeyHex           string
+	Handle              string
+	Model               string
+	EndpointHost        string
+	EphemeralHost       bool
+	NormalizedIP        string
+	IPGroupID           string
+	OrgClusterID        string
+	ClusterSize         int
+	ClusterCleanIPs     int
+	BehindCDN           bool
+	OptOut              bool
+	Claimed             bool
+	ClaimInfo           *MinerClaimRecord
+	Operator            string
+	Sources             []string
+	HasFirstset         bool
+	FromFlopMesh        bool
+	FromDirectory       bool
+	ExternalReady       bool
+	ExternalCapGflops   float64
+	ExternalSignedOffer bool
+	SybilFlagged        bool
+	SybilReason         string
 }
 
 // ParseAndClusterMiners decodes SS58 identities, extracts/normalizes endpoint IPs

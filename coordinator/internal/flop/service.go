@@ -18,18 +18,21 @@ const (
 
 // Config configures the FLOP Pioneer leaderboard poller, scorer, and store.
 type Config struct {
-	CatalogURL           string
-	HTTPClient           *http.Client
-	Resolver             HostResolver
-	ResolveDNS           bool
-	RefreshInterval      time.Duration
-	RefreshTimeout       time.Duration
-	Store                Store
-	BridgeProofSecret    string
-	BillingReadDB        *sql.DB
-	LiveSPEC022Providers func() map[string]bool
-	Now                  func() time.Time
-	OnWarning            func(msg string, err error)
+	CatalogURL            string
+	DirectoryURL          string
+	FlopMeshMinersURL     string
+	FlopMeshNetworkMapURL string
+	HTTPClient            *http.Client
+	Resolver              HostResolver
+	ResolveDNS            bool
+	RefreshInterval       time.Duration
+	RefreshTimeout        time.Duration
+	Store                 Store
+	BridgeProofSecret     string
+	BillingReadDB         *sql.DB
+	LiveSPEC022Providers  func() map[string]bool
+	Now                   func() time.Time
+	OnWarning             func(msg string, err error)
 }
 
 // Service refreshes the FLOP Pioneer leaderboard strictly on a background timer
@@ -39,16 +42,35 @@ type Service struct {
 	store Store
 	now   func() time.Time
 
-	mu       sync.RWMutex
-	cached   *LeaderboardPayload
-	cachedAt time.Time
-	weights  []RoutingWeightEntry
+	mu                 sync.RWMutex
+	cached             *LeaderboardPayload
+	cachedAt           time.Time
+	weights            []RoutingWeightEntry
+	lastGoodFirstset   *CatalogSnapshot
+	lastGoodDirectory  *DirectorySnapshot
+	lastGoodFlopMesh   *FlopMeshMinersSnapshot
+	lastGoodNetworkMap *FlopMeshNetworkMap
 }
 
 // NewService constructs a FLOP Pioneer leaderboard and claim service.
 func NewService(cfg Config) *Service {
-	if strings.TrimSpace(cfg.CatalogURL) == "" {
+	rawCatalog := strings.TrimSpace(cfg.CatalogURL)
+	if rawCatalog == "" {
 		cfg.CatalogURL = DefaultCatalogURL
+	}
+	// When all secondary URLs are unset and CatalogURL is empty or the default Firstset URL,
+	// enable all 4 public feeds. Custom test CatalogURLs stay isolated unless secondary URLs
+	// are explicitly provided.
+	if rawCatalog == "" || rawCatalog == DefaultCatalogURL {
+		if strings.TrimSpace(cfg.DirectoryURL) == "" {
+			cfg.DirectoryURL = DefaultDirectoryURL
+		}
+		if strings.TrimSpace(cfg.FlopMeshMinersURL) == "" {
+			cfg.FlopMeshMinersURL = DefaultFlopMeshMinersURL
+		}
+		if strings.TrimSpace(cfg.FlopMeshNetworkMapURL) == "" {
+			cfg.FlopMeshNetworkMapURL = DefaultFlopMeshNetworkMapURL
+		}
 	}
 	if cfg.RefreshInterval <= 0 {
 		cfg.RefreshInterval = defaultRefreshInterval
@@ -91,14 +113,211 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
-// Refresh fetches the CC0 catalog snapshot, runs anti-wash clustering and gates,
-// awards bounded daily passive Pioneer points, persists isolated campaign tables,
-// and atomically publishes the new in-memory leaderboard projection.
+func (s *Service) fetchAllSources(ctx context.Context) (CatalogSnapshot, map[string]MinerEnrichment, SybilExclusionSet, []SourceCoverage, error) {
+	s.mu.RLock()
+	prevFS := s.lastGoodFirstset
+	prevDir := s.lastGoodDirectory
+	prevMesh := s.lastGoodFlopMesh
+	prevNet := s.lastGoodNetworkMap
+	s.mu.RUnlock()
+
+	var (
+		wg       sync.WaitGroup
+		fsSnap   *CatalogSnapshot
+		dirSnap  *DirectorySnapshot
+		meshSnap *FlopMeshMinersSnapshot
+		netSnap  *FlopMeshNetworkMap
+
+		fsCov, dirCov, meshCov, netCov SourceCoverage
+		fsErr, dirErr, meshErr, netErr error
+		configuredCount, failedCount   int
+	)
+
+	if url := strings.TrimSpace(s.cfg.CatalogURL); url != "" {
+		configuredCount++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetched, err := FetchSnapshot(ctx, s.cfg.HTTPClient, url)
+			if err != nil {
+				fsErr = err
+				fsCov = SourceCoverage{Name: "firstset", OK: false, Error: sanitizeSourceErr(err)}
+				if prevFS != nil {
+					fsSnap = prevFS
+					fsCov.Fallback = true
+					fsCov.Count = len(prevFS.Miners)
+					fsCov.UpdatedAt = prevFS.GeneratedAt
+				}
+				return
+			}
+			cp := fetched
+			fsSnap = &cp
+			fsCov = SourceCoverage{Name: "firstset", OK: true, Count: len(cp.Miners), UpdatedAt: cp.GeneratedAt}
+		}()
+	}
+
+	if url := strings.TrimSpace(s.cfg.DirectoryURL); url != "" {
+		configuredCount++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetched, err := FetchDirectory(ctx, s.cfg.HTTPClient, url)
+			if err != nil {
+				dirErr = err
+				dirCov = SourceCoverage{Name: "directory", OK: false, Error: sanitizeSourceErr(err)}
+				if prevDir != nil {
+					dirSnap = prevDir
+					dirCov.Fallback = true
+					dirCov.Count = len(prevDir.Miners)
+					dirCov.UpdatedAt = prevDir.UpdatedAt
+				}
+				return
+			}
+			cp := fetched
+			dirSnap = &cp
+			dirCov = SourceCoverage{Name: "directory", OK: true, Count: len(cp.Miners), UpdatedAt: cp.UpdatedAt}
+		}()
+	}
+
+	if url := strings.TrimSpace(s.cfg.FlopMeshMinersURL); url != "" {
+		configuredCount++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetched, err := FetchFlopMeshMiners(ctx, s.cfg.HTTPClient, url)
+			if err != nil {
+				meshErr = err
+				meshCov = SourceCoverage{Name: "flopmesh_miners", OK: false, Error: sanitizeSourceErr(err)}
+				if prevMesh != nil {
+					meshSnap = prevMesh
+					meshCov.Fallback = true
+					meshCov.Count = len(prevMesh.Data)
+					meshCov.UpdatedAt = prevMesh.UpdatedAt
+				}
+				return
+			}
+			cp := fetched
+			meshSnap = &cp
+			meshCov = SourceCoverage{Name: "flopmesh_miners", OK: true, Count: len(cp.Data), UpdatedAt: cp.UpdatedAt}
+		}()
+	}
+
+	if url := strings.TrimSpace(s.cfg.FlopMeshNetworkMapURL); url != "" {
+		configuredCount++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetched, err := FetchFlopMeshNetworkMap(ctx, s.cfg.HTTPClient, url)
+			if err != nil {
+				netErr = err
+				netCov = SourceCoverage{Name: "flopmesh_network_map", OK: false, Error: sanitizeSourceErr(err)}
+				if prevNet != nil {
+					netSnap = prevNet
+					netCov.Fallback = true
+					netCov.Count = len(prevNet.ExcludedSybilOperators)
+					netCov.UpdatedAt = prevNet.UpdatedAt
+				}
+				return
+			}
+			cp := fetched
+			netSnap = &cp
+			netCov = SourceCoverage{Name: "flopmesh_network_map", OK: true, Count: len(cp.ExcludedSybilOperators), UpdatedAt: cp.UpdatedAt}
+		}()
+	}
+
+	wg.Wait()
+
+	var sources []SourceCoverage
+	if fsCov.Name != "" {
+		sources = append(sources, fsCov)
+		if fsErr != nil {
+			failedCount++
+		}
+	}
+	if dirCov.Name != "" {
+		sources = append(sources, dirCov)
+		if dirErr != nil {
+			failedCount++
+		}
+	}
+	if meshCov.Name != "" {
+		sources = append(sources, meshCov)
+		if meshErr != nil {
+			failedCount++
+		}
+	}
+	if netCov.Name != "" {
+		sources = append(sources, netCov)
+		if netErr != nil {
+			failedCount++
+		}
+	}
+
+	s.mu.Lock()
+	if fsErr == nil && fsSnap != nil {
+		s.lastGoodFirstset = fsSnap
+	}
+	if dirErr == nil && dirSnap != nil {
+		s.lastGoodDirectory = dirSnap
+	}
+	if meshErr == nil && meshSnap != nil {
+		s.lastGoodFlopMesh = meshSnap
+	}
+	if netErr == nil && netSnap != nil {
+		s.lastGoodNetworkMap = netSnap
+	}
+	s.mu.Unlock()
+
+	if s.cfg.OnWarning != nil {
+		for _, pair := range []struct {
+			name string
+			err  error
+		}{
+			{"firstset", fsErr},
+			{"directory", dirErr},
+			{"flopmesh_miners", meshErr},
+			{"flopmesh_network_map", netErr},
+		} {
+			if pair.err != nil {
+				s.cfg.OnWarning("flop source fetch failed: "+pair.name, pair.err)
+			}
+		}
+	}
+
+	merged, enrichment := MergeCatalogSources(fsSnap, dirSnap, meshSnap)
+	sybil := BuildSybilExclusionSet(netSnap)
+	if configuredCount > 0 && failedCount == configuredCount && len(merged.Miners) == 0 {
+		return CatalogSnapshot{}, nil, sybil, sources, fmt.Errorf("all %d flop sources failed with no fallback snapshot", configuredCount)
+	}
+	return merged, enrichment, sybil, sources, nil
+}
+
+func sanitizeSourceErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "HTTP "):
+		return msg
+	case strings.Contains(msg, "exceeds "):
+		return "response_too_large"
+	case strings.Contains(msg, "decode JSON"):
+		return "decode_failed"
+	default:
+		return "fetch_failed"
+	}
+}
+
+// Refresh fetches all configured FLOP catalog/directory/fleet/Sybil sources with graceful
+// per-source fallback, runs anti-wash clustering and gates, awards bounded daily passive
+// Pioneer points, persists isolated campaign tables, and atomically publishes the new
+// in-memory leaderboard projection.
 func (s *Service) Refresh(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, s.cfg.RefreshTimeout)
 	defer cancel()
 
-	snap, err := FetchSnapshot(ctx, s.cfg.HTTPClient, s.cfg.CatalogURL)
+	snap, enrichment, sybil, sources, err := s.fetchAllSources(ctx)
 	if err != nil {
 		return err
 	}
@@ -113,6 +332,7 @@ func (s *Service) Refresh(parent context.Context) error {
 	}
 
 	miners := ParseAndClusterMiners(ctx, snap, claims, optOuts, s.cfg.Resolver, s.cfg.ResolveDNS)
+	ApplyEnrichmentAndSybil(miners, enrichment, sybil)
 
 	gates := make(map[string]GateResult, len(miners))
 	upserts := make([]MinerUpsert, 0, len(miners))
@@ -222,6 +442,7 @@ func (s *Service) Refresh(parent context.Context) error {
 	prevRanks := s.previousRankMap()
 	staleAfter := now.Add(s.cfg.RefreshInterval)
 	payload := BuildLeaderboardPayload(miners, gates, totals, prevRanks, now, staleAfter)
+	payload.Sources = sources
 
 	weights := make([]RoutingWeightEntry, 0, len(miners))
 	for _, m := range miners {

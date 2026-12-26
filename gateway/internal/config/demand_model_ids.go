@@ -169,6 +169,8 @@ var knownDemandModelSpellings = []string{
 	"gpt-6.1-sol",
 	"openai/gpt-6-astra",
 	"gpt-6-astra",
+	"openai/gpt-6-luna",
+	"gpt-6-luna",
 	"openai/gpt-5.6-sol",
 	"gpt-5.6-sol",
 	"anthropic/claude-sonnet-5",

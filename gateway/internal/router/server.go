@@ -215,6 +215,7 @@ type Server struct {
 	modelSlots        map[string]*modelSlots
 	modelSlotWait     time.Duration
 	routerBackend     *routerBackendManager
+	autoModelsCache   autoModelsCacheState
 	runtimePolicy     atomic.Pointer[RuntimePolicy]
 	runtimePolicyBase *RuntimePolicy
 	policyPollMu      sync.Mutex // serializes PollRuntimePolicyOnce runs
@@ -3387,6 +3388,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// Layer 2 cross-model auto-routing transient/availability codes.
+	"auto_no_available_offers": true, "auto_model_index_unavailable": true,
+	"auto_routing_disabled": true, "auto_routing_shadow_only": true, "auto_routing_unavailable": true,
 	// Gated keys: per-account concurrency limit.
 	"gated_key_concurrency_limit": true,
 	// Gated keys: tee-router's safety check briefly unavailable.
@@ -3518,6 +3522,9 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// Layer 2 cross-model auto-routing selector/policy refusals.
+	"auto_invalid_selector": true, "auto_model_not_calibrated": true, "auto_no_model_in_range": true,
+	"auto_over_price_cap": true, "auto_excluded_by_settings": true,
 	// Gated keys: route allowlist and refusals.
 	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
@@ -4257,6 +4264,7 @@ func isInternalMacProviderHeader(key string) bool {
 		strings.HasPrefix(lower, "x-malibu-internal-") ||
 		strings.HasPrefix(lower, "x-macprovider-prepaid-") ||
 		strings.HasPrefix(lower, "x-malibu-prepaid-") ||
+		strings.HasPrefix(lower, "x-malibu-auto-") ||
 		lower == "x-malibu-traffic-class" ||
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||

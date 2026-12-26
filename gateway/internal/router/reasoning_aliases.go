@@ -24,6 +24,7 @@ type resolvedChatCandidate struct {
 	rawModel    string
 	model       string
 	aliasEffort string
+	auto        *autoRoutingContext
 }
 
 func (s *Server) recordCoordinatorReasoningFromModelsBody(body map[string]any, capturedAt time.Time) {

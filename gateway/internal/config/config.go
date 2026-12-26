@@ -150,6 +150,12 @@ type RouterBackendConfig struct {
 	// value up to the ceiling is unchanged. 0 = default 16384; at most
 	// ModelMaxOutputTokensCeiling (set it to that to keep the full ceiling).
 	DefaultOmittedMaxOutputTokens int64 `yaml:"default_omitted_max_output_tokens,omitempty" json:"default_omitted_max_output_tokens,omitempty"`
+	// AutoRoutingEnabled enables Layer 2 cross-model auto-routing selectors
+	// and virtual presets backed by Relay /_relay/auto/v1/*. Off by default.
+	AutoRoutingEnabled bool `yaml:"auto_routing_enabled,omitempty" json:"auto_routing_enabled,omitempty"`
+	// AutoRoutingTimeoutMs bounds the Relay /_relay/auto/v1/resolve call
+	// (0 = default 1500 ms; max 10000 ms).
+	AutoRoutingTimeoutMs int `yaml:"auto_routing_timeout_ms,omitempty" json:"auto_routing_timeout_ms,omitempty"`
 }
 
 // DefaultRoutedOmittedMaxOutputTokens is the default for
@@ -2474,6 +2480,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.SlotQueueMaxDepth < 0 || rb.SlotQueueMaxDepth > 512 {
 		return fmt.Errorf("router_backend.slot_queue_max_depth must be in [0, 512]")
+	}
+	if rb.AutoRoutingTimeoutMs < 0 || rb.AutoRoutingTimeoutMs > 10000 {
+		return fmt.Errorf("router_backend.auto_routing_timeout_ms must be in [0, 10000]")
 	}
 	if (rb.SlotQueueMaxWaitMs > 0) != (rb.SlotQueueMaxDepth > 0) {
 		return fmt.Errorf("router_backend.slot_queue_max_wait_ms and slot_queue_max_depth must both be 0 (queue off) or both > 0")

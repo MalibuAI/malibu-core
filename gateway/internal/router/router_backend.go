@@ -936,6 +936,9 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	for _, entry := range s.freeAccessModelEntries(created, isDemo, seenExactLower) {
 		data = append(data, entry)
 	}
+	for _, entry := range s.autoRoutingModelEntries(created, isDemo, seenExactLower) {
+		data = append(data, entry)
+	}
 	body["data"] = data
 }
 
@@ -3716,6 +3719,14 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	if ref := freeAccessAccountRefFrom(ctx); ref != "" && isRelayBaseURL(target.baseURL) {
 		req.Header.Set(freeAccessAccountRefHeader, ref)
 	}
+	if ac := autoRoutingContextFrom(ctx); ac != nil && isRelayBaseURL(target.baseURL) {
+		req.Header.Set(autoPinnedModelHeader, ac.PinnedRelaySlug)
+		req.Header.Set(autoSelectorHeader, ac.SelectorCanonical)
+		req.Header.Set(autoReasonHeader, ac.Reason)
+		if ac.ConversationID != "" {
+			req.Header.Set(autoConversationIDHeader, ac.ConversationID)
+		}
+	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
 		req.Header.Set("Accept-Encoding", "identity")
@@ -4020,6 +4031,20 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", err.Error())
 			return true
 		}
+	}
+
+	autoCtx := autoRoutingContextFrom(r.Context())
+	if autoCtx != nil {
+		// Pin upstream dispatch to Relay /_relay/auto with the exact resolved
+		// service slug so Coordinator admission, billing, and Relay dispatch agree.
+		pinned := routedUpstreamTarget{
+			baseURL:       strings.TrimRight(autoCtx.RelayOrigin, "/") + "/_relay/auto",
+			apiKey:        autoCtx.RelayAPIKey,
+			upstreamID:    autoCtx.PinnedRelaySlug,
+			headerTimeout: targets[0].headerTimeout,
+			zdr:           targets[0].zdr,
+		}
+		targets = []routedUpstreamTarget{pinned}
 	}
 
 	var nativeHints *anthropicNativeHints
@@ -5588,6 +5613,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 		}
 		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		stampAutoRoutingResponseHeaders(w.Header(), resp.Header, autoCtx)
 		if rlLimit > 0 {
 			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 		}
@@ -5642,6 +5668,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 		}
 		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		stampAutoRoutingResponseHeaders(w.Header(), resp.Header, autoCtx)
 		if rlLimit > 0 {
 			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 		}

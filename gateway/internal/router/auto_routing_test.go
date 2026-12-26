@@ -925,6 +925,11 @@ func TestAutoRoutingRound3Regressions(t *testing.T) {
 	if _, _, ok := compactAutoResolvePayload(denseMsgs, nil); ok {
 		t.Fatalf("expected dense oversized messages payload to fail budget check")
 	}
+	// Oversized scalar max_completion_tokens rejected before marshaling /resolve payload.
+	recMCT := e2.postChat(`{"model":"aa:50:cheapest","max_completion_tokens":"`+strings.Repeat("1", 300)+`","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recMCT.Code != http.StatusBadRequest || len(e2.resolveCalls) != 0 {
+		t.Fatalf("expected 400 with 0 resolve calls for oversized max_completion_tokens, got %d calls=%d", recMCT.Code, len(e2.resolveCalls))
+	}
 
 	// 7. auto_routing_disabled on dispatch does not retry fallback candidate (only 1 admit).
 	e3 := newAutoRoutingHarness(t, true)

@@ -791,6 +791,11 @@ func (s *Server) resolveAutoRoutingForRequest(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Malformed JSON request body")
 		return nil, true
 	}
+	if len(fields["max_tokens"])+len(fields["max_completion_tokens"])+len(fields["stream"]) > 256 {
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid scalar request parameters")
+		return nil, true
+	}
 	resolveMsgs, resolveTools, fits := compactAutoResolvePayload(fields["messages"], fields["tools"])
 	if !fits {
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")

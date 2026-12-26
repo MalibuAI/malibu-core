@@ -278,8 +278,10 @@ type sellerServed struct {
 	recordedPayoutAddress   string
 	// record carries the outcome of the hold-seller record running in the
 	// background (startHoldSellerRecord); nil once resolved, or when no
-	// record was started.
-	record chan bool
+	// record was started. recordMu makes resolveHoldSeller safe to call
+	// from more than one goroutine: every caller sees the same outcome.
+	record   chan bool
+	recordMu sync.Mutex
 }
 
 // routedHoldSellerPath records the seller of a routed hold on the
@@ -347,6 +349,8 @@ func (sv *sellerServed) resolveHoldSeller() bool {
 	if sv == nil {
 		return false
 	}
+	sv.recordMu.Lock()
+	defer sv.recordMu.Unlock()
 	if sv.record != nil {
 		t := time.NewTimer(holdSellerCloseWait)
 		select {

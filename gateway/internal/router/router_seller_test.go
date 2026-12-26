@@ -468,7 +468,7 @@ func TestSellerRecordedOnHoldBeforeClose(t *testing.T) {
 // before, and so does a record with no definite outcome (the coordinator
 // decides). A 4xx refusal serves the buyer and closes without seller
 // attribution, and the request does not use up the offer's daily cap. A
-// transport error or 5xx is tried once more.
+// transport error, 5xx or other non-200, non-4xx answer is tried once more.
 func TestSellerHoldRecordFallbacks(t *testing.T) {
 	for _, tc := range []struct {
 		mode       string

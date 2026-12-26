@@ -703,6 +703,7 @@ jobs:
             scripts.tests.test_prod_caddy_supervisor \
             scripts.tests.test_gateway_roll \
             scripts.tests.test_enclave_release_gate \
+            scripts.tests.test_gateway_roll_manifest \
             scripts.tests.test_gated_key_marker_check
 
   tee-classifier:

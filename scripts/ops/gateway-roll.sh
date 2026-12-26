@@ -39,6 +39,28 @@ Modes:
                   Promotes --standby-cvm-id onto prod compose.
   rollback        Fail-closed roll back to an older ref; refuses unless
                   schema_rollback_safe is true (no override flag).
+  manifest-check  Check that the target's compose_hash and confinement hash are
+                  listed in the signed enclave release manifest (see below).
+  manifest-publish
+                  manifest-check; when not listed, sign manifest v(N+1) in a
+                  temporary worktree of --malibu-repo, open a PR on
+                  MalibuAI/malibu and wait until the site serves it. It never
+                  merges that PR.
+
+Enclave release manifest gate: pinned Malibu apps stop chatting with an
+enclave whose compose_hash and confinement hash are not listed in
+https://malibu.tech/.well-known/malibu-enclave-releases.json (Ed25519-signed),
+that the signed deny list revokes, or whose app-id, KMS or dstack image differ
+from sdk/reference/malibu-tee-reference.json. Before --mode switch hands
+traffic to the standby, the script measures the standby (its dstack guest
+agent Worker.Info, tied to its instance id) and refuses unless all of that
+holds; any fetch or verify failure also refuses. --mode roll and rollback put
+a compose live that cannot be measured first and need
+--allow-unlisted-compose-hash. --mode deploy-prod needs --standby-url (checked
+to answer as the standby) and then reports whether a switch will pass.
+Typical release:
+  deploy-prod onto the standby -> manifest-publish (same --standby-url) ->
+  merge the PR it opens -> switch (the gate passes once the site serves it).
 
 Options:
   --mode MODE                  Required mode (see above)
@@ -113,6 +135,47 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
   --skip-public-check          Skip the checks that pull images during preflight
                                (image_inputs.py check-public, check_tee_caddyfile.py)
   --dry-run                    Validate and print planned commands without mutating CVMs
+  --target-attestation-url URL The standby CVM's measurement, read with GET: its dstack
+                               guest agent /prpc/Worker.Info. Default for switch,
+                               deploy-prod and manifest-publish when --standby-url is
+                               https://<instance-id>-8080.<domain>:
+                               https://<instance-id>-8090.<domain>/prpc/Worker.Info.
+  --target-attestation-file PATH
+                               The same document saved byte for byte
+                               (manifest-publish, manifest-check, preflight; not
+                               switch, which measures live).
+  --standby-instance-id HEX    The standby's dstack instance id; the measured document
+                               must come from it, and deploy-prod checks that
+                               --prod-cvm-id is it. Default (and must match): the
+                               first label of --standby-url when it is
+                               <instance-id>-8080.
+  --target-compose-hash HEX    manifest-check / preflight only: check a given hash.
+  --target-confinement-hash HEX
+                               With --target-compose-hash; default: the
+                               TEE_ROUTER_CONFINEMENT_HASH of docker-compose.prod.yaml.
+  --manifest-url URL           Release manifest URL (default: the malibu.tech one).
+  --allow-unlisted-compose-hash
+                               EMERGENCY ONLY (switch, roll, rollback, deploy-prod):
+                               go on although the target is not listed or the
+                               manifest cannot be verified (switch), or without any
+                               check (roll, rollback, deploy-prod without
+                               --standby-url). Pinned apps refuse to chat until the
+                               serving compose_hash is listed. Switch still refuses a
+                               revoked hash, an unverifiable deny list, a missing
+                               measurement or a different app identity.
+  --malibu-repo PATH           manifest-publish: local MalibuAI/malibu checkout (origin
+                               must be github.com/MalibuAI/malibu). Its signing script
+                               must match the sha256 pinned in enclave_release_gate.mjs.
+                               The measured app_compose is first checked with
+                               deploy/tee/verify_app_compose.py --target prod against
+                               --to-ref (required).
+  --release-key-file PATH      manifest-publish: release-manifest signing key (PEM,
+                               mode 600); else MALIBU_RELEASE_SIGNING_KEY_FILE. Only the
+                               path is passed on (to the pinned signing script).
+  --manifest-publish-timeout SECONDS
+                               manifest-publish: wait this long for the site, 0..86400
+                               (default 1800)
+  --node-bin PATH              Node.js executable for the manifest gate (default: node)
   -h, --help                   Show help
 EOF
 }
@@ -212,6 +275,18 @@ allow_one_way=false
 allow_transition_key=false
 skip_public_check=false
 dry_run=false
+target_attestation_url=""
+target_attestation_file=""
+target_compose_hash=""
+target_confinement_hash=""
+standby_instance_id=""
+manifest_url="https://malibu.tech/.well-known/malibu-enclave-releases.json"
+allow_unlisted_compose_hash=false
+malibu_repo=""
+release_key_file="${MALIBU_RELEASE_SIGNING_KEY_FILE:-}"
+manifest_publish_timeout="1800"
+node_bin="node"
+gh_bin="gh"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -250,15 +325,121 @@ while [[ $# -gt 0 ]]; do
     --allow-transition-key) allow_transition_key=true; shift ;;
     --skip-public-check) skip_public_check=true; shift ;;
     --dry-run) dry_run=true; shift ;;
+    --target-attestation-url) require_value "$#" "$1"; target_attestation_url="$2"; shift 2 ;;
+    --target-attestation-file) require_value "$#" "$1"; target_attestation_file="$2"; shift 2 ;;
+    --target-compose-hash) require_value "$#" "$1"; target_compose_hash="$2"; shift 2 ;;
+    --target-confinement-hash) require_value "$#" "$1"; target_confinement_hash="$2"; shift 2 ;;
+    --standby-instance-id) require_value "$#" "$1"; standby_instance_id="$2"; shift 2 ;;
+    --manifest-url) require_value "$#" "$1"; manifest_url="$2"; shift 2 ;;
+    --allow-unlisted-compose-hash) allow_unlisted_compose_hash=true; shift ;;
+    --malibu-repo) require_value "$#" "$1"; malibu_repo="$2"; shift 2 ;;
+    --release-key-file) require_value "$#" "$1"; release_key_file="$2"; shift 2 ;;
+    --manifest-publish-timeout) require_value "$#" "$1"; manifest_publish_timeout="$2"; shift 2 ;;
+    --node-bin) require_value "$#" "$1"; node_bin="$2"; shift 2 ;;
+    --gh-bin) require_value "$#" "$1"; gh_bin="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; die "unknown argument: $1" ;;
   esac
 done
 
 case "$mode" in
-  preflight|fence|unfence|deploy-standby|deploy-prod|demote-primary|switch|roll|rollback) ;;
-  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, switch, roll, or rollback" ;;
+  preflight|fence|unfence|deploy-standby|deploy-prod|demote-primary|switch|roll|rollback|manifest-check|manifest-publish) ;;
+  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, switch, roll, rollback, manifest-check, or manifest-publish" ;;
 esac
+
+# --- enclave release manifest gate options ----------------------------------
+[[ -z "$standby_instance_id" || "$standby_instance_id" =~ ^[0-9a-fA-F]{16,128}$ ]] || die "--standby-instance-id must be hex"
+standby_instance_id="$(printf '%s' "$standby_instance_id" | tr '[:upper:]' '[:lower:]')"
+# The CVM that will serve after a switch (and that deploy-prod and
+# manifest-publish measure) is the one behind --standby-url. A Phala instance
+# origin's first label is <instance-id>-<port>: take the instance id from it,
+# and its guest agent (port 8090) as the default measurement source.
+expect_instance_id="$standby_instance_id"
+derived_target_url=""
+if [[ -n "$standby_url" ]]; then
+  standby_host="${standby_url#*://}"
+  standby_host="${standby_host%%/*}"
+  standby_host="${standby_host%%:*}"
+  standby_host="$(printf '%s' "$standby_host" | tr 'A-Z' 'a-z')"
+  standby_label="${standby_host%%.*}"
+  if [[ "$standby_label" =~ ^([0-9a-f]{40})-8080s?$ && "$standby_host" == *.* ]]; then
+    if [[ -n "$expect_instance_id" && "$expect_instance_id" != "${BASH_REMATCH[1]}" ]]; then
+      die "--standby-instance-id differs from the instance id in --standby-url (${BASH_REMATCH[1]}); refusing to measure one CVM and act on another"
+    fi
+    expect_instance_id="${BASH_REMATCH[1]}"
+    derived_target_url="https://${BASH_REMATCH[1]}-8090.${standby_host#*.}/prpc/Worker.Info"
+  fi
+fi
+target_sources=0
+[[ -z "$target_attestation_url" ]] || target_sources=$((target_sources + 1))
+[[ -z "$target_attestation_file" ]] || target_sources=$((target_sources + 1))
+[[ -z "$target_compose_hash" ]] || target_sources=$((target_sources + 1))
+if [[ "$target_sources" -gt 1 ]]; then
+  die "give only one of --target-attestation-url, --target-attestation-file, --target-compose-hash"
+fi
+if [[ -n "$target_confinement_hash" && -z "$target_compose_hash" ]]; then
+  die "--target-confinement-hash goes with --target-compose-hash"
+fi
+for hv in "$target_compose_hash" "$target_confinement_hash"; do
+  [[ -z "$hv" || "$hv" =~ ^[0-9a-fA-F]{64}$ ]] || die "--target-compose-hash / --target-confinement-hash must be 64 hex"
+done
+case "$mode" in
+  switch|manifest-publish|deploy-prod)
+    if [[ "$target_sources" -eq 0 && -n "$derived_target_url" ]]; then
+      target_attestation_url="$derived_target_url"
+      target_sources=1
+    fi
+    ;;
+esac
+if [[ "$target_sources" -gt 0 || -n "$standby_instance_id" ]]; then
+  case "$mode" in
+    preflight|deploy-prod|switch|manifest-check|manifest-publish) ;;
+    *) die "the --target-* and --standby-instance-id options are used only with --mode preflight, deploy-prod, switch, manifest-check or manifest-publish" ;;
+  esac
+fi
+if [[ "$allow_unlisted_compose_hash" == "true" ]]; then
+  case "$mode" in
+    switch|roll|rollback|deploy-prod) ;;
+    *) die "--allow-unlisted-compose-hash is used only with --mode switch, roll, rollback or deploy-prod" ;;
+  esac
+fi
+case "$mode" in
+  switch|manifest-publish)
+    [[ -z "$target_compose_hash" ]] || die "--mode $mode measures the target: give --target-attestation-url or --target-attestation-file (the standby's guest agent Worker.Info), not --target-compose-hash"
+    if [[ "$mode" == "switch" && -n "$target_attestation_file" ]]; then
+      die "--mode switch measures the standby live: a saved --target-attestation-file may predate a redeploy; give --target-attestation-url or a --standby-url to derive it from"
+    fi
+    if [[ "$mode" == "switch" && -n "$derived_target_url" && "$target_attestation_url" != "$derived_target_url" ]]; then
+      die "--mode switch measures the standby's own guest agent ($derived_target_url); do not give another --target-attestation-url"
+    fi
+    if [[ "$target_sources" -gt 0 && -z "$expect_instance_id" ]]; then
+      die "--mode $mode needs the standby's dstack instance id to tie the measurement to the CVM that will serve: give --standby-instance-id (the first label of --standby-url is not <instance-id>-8080)"
+    fi
+    ;;
+  deploy-prod)
+    [[ -z "$target_compose_hash$target_attestation_file" ]] || die "--mode deploy-prod measures the deployed CVM after the deploy: give --target-attestation-url (or a --standby-url it can be derived from)"
+    if [[ -n "$target_attestation_url" && -z "$expect_instance_id" ]]; then
+      die "--mode deploy-prod needs --standby-instance-id with --target-attestation-url"
+    fi
+    ;;
+esac
+if [[ "$mode" == "manifest-check" && "$target_sources" -ne 1 ]]; then
+  die "--mode manifest-check needs --target-attestation-url, --target-attestation-file or --target-compose-hash"
+fi
+if [[ "$mode" == "manifest-publish" ]]; then
+  [[ "$target_sources" -eq 1 ]] || die "--mode manifest-publish needs --target-attestation-url or --target-attestation-file (or a --standby-url to derive it from)"
+  [[ -n "$to_ref" ]] || die "--mode manifest-publish needs --to-ref (the reviewed commit deployed on the target)"
+  [[ -n "$malibu_repo" ]] || die "--mode manifest-publish needs --malibu-repo (a local MalibuAI/malibu checkout)"
+  [[ -d "$malibu_repo" ]] || die "--malibu-repo must be a directory"
+  [[ -n "$release_key_file" ]] || die "--mode manifest-publish needs --release-key-file or MALIBU_RELEASE_SIGNING_KEY_FILE"
+  [[ -f "$release_key_file" && ! -L "$release_key_file" ]] || die "the release signing key file must be a regular non-symlink file"
+fi
+if [[ ! "$manifest_publish_timeout" =~ ^[0-9]{1,5}$ ]] || [ "$manifest_publish_timeout" -gt 86400 ]; then
+  die "--manifest-publish-timeout must be an integer between 0 and 86400"
+fi
+for _bin_flag in "--node-bin:$node_bin" "--gh-bin:$gh_bin"; do
+  refuse_destructive_cmd "${_bin_flag%%:*}" "${_bin_flag#*:}"
+done
 
 if [[ -n "$phala_bin" ]]; then
   refuse_destructive_cmd "--phala-bin" "$phala_bin"
@@ -493,6 +674,11 @@ case "$mode" in
       require_key replication primary
       require_key monitor standby
       require_key replication standby
+    fi
+    ;;
+  deploy-prod)
+    if [[ "$dry_run" != "true" && -n "$standby_url" ]]; then
+      require_key monitor standby
     fi
     ;;
   roll|rollback)
@@ -841,6 +1027,197 @@ PY
       printf '[gateway-roll] WARNING: proceeding across non-additive schema (%s) under --allow-one-way-migration\n' "$cls" >&2
     fi
   fi
+}
+
+# --- enclave release manifest gate ------------------------------------------
+# scripts/ops/enclave_release_gate.mjs verifies the signed manifest and deny
+# list and measures the target; it needs only Node.js (no packages).
+
+gate_target_args() {
+  if [[ -n "$target_attestation_url" ]]; then
+    printf '%s\n' --target-url "$target_attestation_url"
+  elif [[ -n "$target_attestation_file" ]]; then
+    printf '%s\n' --target-file "$target_attestation_file"
+  elif [[ -n "$target_compose_hash" ]]; then
+    printf '%s\n' --target-compose-hash "$target_compose_hash"
+    if [[ -n "$target_confinement_hash" ]]; then
+      printf '%s\n' --target-confinement-hash "$target_confinement_hash"
+    else
+      printf '%s\n' --confinement-from-compose "$tee_dir/docker-compose.prod.yaml"
+    fi
+  fi
+  if [[ -n "$expect_instance_id" ]]; then
+    printf '%s\n' --expect-instance-id "$expect_instance_id"
+  fi
+}
+
+# Exit codes of enclave_release_gate.mjs: 0 listed, 3 manifest unavailable or
+# unverified, 10 not listed, 11 revoked, 13 deny list unavailable or
+# unverified, 14 target not measured or not the expected CVM, 15 app/KMS/image
+# identity differs (an app update is needed, not a manifest bump).
+run_enclave_gate() {
+  local sub="$1"
+  shift
+  command -v "$node_bin" >/dev/null 2>&1 || { printf '[gateway-roll] ERROR: Node.js (%s) is required for the enclave release manifest gate\n' "$node_bin" >&2; return 2; }
+  local -a args=("$sub" --manifest-url "$manifest_url" --reference "$repo_root/sdk/reference/malibu-tee-reference.json")
+  local line
+  while IFS= read -r line; do
+    args+=("$line")
+  done < <(gate_target_args)
+  # Tests only; the helper refuses them unless the manifest URL is loopback.
+  [[ -z "${GATEWAY_ROLL_TEST_RELEASE_PUBKEY_HEX:-}" ]] || args+=(--test-release-pubkey-hex "$GATEWAY_ROLL_TEST_RELEASE_PUBKEY_HEX")
+  [[ -z "${GATEWAY_ROLL_TEST_DENYLIST_PUBKEY_HEX:-}" ]] || args+=(--test-denylist-pubkey-hex "$GATEWAY_ROLL_TEST_DENYLIST_PUBKEY_HEX")
+  [[ -z "${GATEWAY_ROLL_TEST_SIGNER_PINS:-}" ]] || args+=(--test-signer-pins "$GATEWAY_ROLL_TEST_SIGNER_PINS")
+  [[ -z "${GATEWAY_ROLL_TEST_APP_COMPOSE_VERIFIER:-}" ]] || args+=(--test-app-compose-verifier "$GATEWAY_ROLL_TEST_APP_COMPOSE_VERIFIER")
+  env "${scrub_env[@]}" "$node_bin" "$script_dir/enclave_release_gate.mjs" "${args[@]}" "$@"
+}
+
+print_publish_hint() {
+  printf '[gateway-roll] publish the target first (opens a MalibuAI/malibu PR and waits until the site serves it):\n' >&2
+  printf '[gateway-roll]   scripts/ops/gateway-roll.sh --mode manifest-publish --standby-url <standby :8080> [--target-attestation-url <its guest agent>/prpc/Worker.Info] --to-ref <deployed commit> --malibu-repo <malibu checkout> --release-key-file <key-path>\n' >&2
+}
+
+warn_unlisted_bypass() {
+  {
+    printf '[gateway-roll] ************************************************************\n'
+    printf '[gateway-roll] WARNING: --allow-unlisted-compose-hash: %s\n' "$1"
+    printf '[gateway-roll] WARNING: pinned Malibu apps will show "Update Malibu to keep chatting"\n'
+    printf '[gateway-roll] WARNING: until the compose_hash that serves is listed. Publish it now.\n'
+    printf '[gateway-roll] ************************************************************\n'
+  } >&2
+  print_publish_hint
+}
+
+# enclave_gate CONTEXT: refuses (exit) unless the target is listed. Under
+# --allow-unlisted-compose-hash only "not listed" (10) and "manifest
+# unavailable or unverified" (3) go on, loudly; a missing measurement, a deny
+# list that cannot be verified, a revoked hash or a different app identity
+# always refuse.
+enclave_gate() {
+  local context="$1"
+  if [[ "$target_sources" -eq 0 ]]; then
+    die "$context needs the target's measurement for the enclave release manifest gate: give --standby-url <instance-id>-8080 origin (its guest agent is measured) or --target-attestation-url / --target-attestation-file with --standby-instance-id"
+  fi
+  local rc=0
+  run_enclave_gate check || rc=$?
+  case "$rc" in
+    0)
+      printf '[gateway-roll] enclave release manifest gate passed for %s\n' "$context"
+      return 0
+      ;;
+    11) die "$context refused: the target compose_hash is revoked in the signed deny list" ;;
+    13) die "$context refused: the signed deny list could not be fetched or verified, so revocation is unknown" ;;
+    14) die "$context refused: the target could not be measured or is not the expected CVM (the guest agent URL must be the standby's <instance-id>-8090 origin, not the shared <app-id>-8090 one)" ;;
+    15) die "$context refused: the target's app-id, KMS or dstack image differs from sdk/reference/malibu-tee-reference.json; pinned apps need an app update" ;;
+    3|10)
+      if [[ "$allow_unlisted_compose_hash" == "true" ]]; then
+        warn_unlisted_bypass "$context goes on although the enclave release manifest gate failed (rc=$rc)"
+        return 0
+      fi
+      [[ "$rc" -ne 10 ]] || print_publish_hint
+      die "$context refused by the enclave release manifest gate (rc=$rc); --allow-unlisted-compose-hash only in an emergency"
+      ;;
+    *) die "$context refused: the enclave release manifest gate failed (rc=$rc)" ;;
+  esac
+}
+
+# After a deploy-prod onto the standby: say whether a switch to it will pass.
+# Advisory (the deploy is done); only a revoked hash fails the run.
+report_deployed_target() {
+  local fatal_revoked="${1:-true}"
+  local rc=0 attempt
+  for attempt in 1 2 3 4 5 6; do
+    rc=0
+    run_enclave_gate check || rc=$?
+    [[ "$rc" -eq 14 || "$rc" -eq 3 || "$rc" -eq 13 ]] || break
+    [[ "$attempt" -lt 6 ]] && sleep 10
+  done
+  case "$rc" in
+    0) printf '[gateway-roll] the deployed CVM runs a listed compose_hash: --mode switch to it will pass the gate\n' ;;
+    10)
+      printf '[gateway-roll] the deployed CVM runs a compose_hash that is NOT listed yet; do not switch to it before publishing:\n' >&2
+      print_publish_hint
+      ;;
+    11)
+      if [[ "$fatal_revoked" == "true" ]]; then
+        die "the deployed CVM runs a compose_hash that is REVOKED in the signed deny list; do not switch to it"
+      fi
+      printf '[gateway-roll] CRITICAL: the deployed CVM runs a compose_hash that is REVOKED in the signed deny list; pinned apps refuse it\n' >&2
+      ;;
+    15) printf '[gateway-roll] WARNING: the deployed CVM has a different app-id, KMS or dstack image than the reference; pinned apps need an app update before a switch\n' >&2 ;;
+    *) printf '[gateway-roll] WARNING: could not check the deployed CVM against the release manifest (rc=%s); run --mode manifest-check before --mode switch\n' "$rc" >&2 ;;
+  esac
+}
+
+# deploy-prod: the CVM named by --prod-cvm-id must be the instance behind
+# --standby-url (its `phala cvms get --json` names that instance id).
+require_prod_cvm_is_standby() {
+  validate_cvm_id "--prod-cvm-id" "$prod_cvm_id"
+  if [[ -z "$expect_instance_id" ]]; then
+    if [[ "$allow_unlisted_compose_hash" == "true" ]]; then
+      warn_unlisted_bypass "--mode deploy-prod cannot tie --prod-cvm-id to the standby (no instance id)"
+      return 0
+    fi
+    die "--mode deploy-prod needs the standby's instance id to tie --prod-cvm-id to it: give --standby-instance-id (the first label of --standby-url is not <instance-id>-8080)"
+  fi
+  local info_file="$tmp_root/cvm-info.json" rc=0
+  env "${scrub_env[@]}" "$phala_bin" cvms get "$prod_cvm_id" --json > "$info_file" 2>/dev/null || rc=$?
+  if [[ "$rc" -eq 0 ]] && python3 -B - "$info_file" "$expect_instance_id" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        doc = json.load(f)
+except Exception:
+    raise SystemExit(1)
+found = set()
+def walk(v):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if k == "instance_id" and isinstance(x, str):
+                found.add(x.lower().removeprefix("0x"))
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk(doc)
+if found == {sys.argv[2]}:
+    raise SystemExit(0)
+raise SystemExit(2 if found else 1)
+PY
+  then
+    printf '[gateway-roll] --prod-cvm-id %s is instance %s (the standby)\n' "$prod_cvm_id" "$expect_instance_id"
+    return 0
+  else
+    rc=$?
+  fi
+  if [[ "$rc" -eq 2 ]]; then
+    die "--prod-cvm-id $prod_cvm_id is a different instance than the standby $expect_instance_id (phala cvms get --json); refusing to deploy onto a CVM that may serve, even with --allow-unlisted-compose-hash"
+  fi
+  if [[ "$allow_unlisted_compose_hash" == "true" ]]; then
+    warn_unlisted_bypass "--mode deploy-prod could not confirm that --prod-cvm-id is the standby instance $expect_instance_id"
+    return 0
+  fi
+  die "--prod-cvm-id $prod_cvm_id is not confirmed to be the standby instance $expect_instance_id (phala cvms get --json); refusing to deploy onto a CVM that may serve"
+}
+
+run_manifest_publish() {
+  local commit
+  commit="$(git -C "$repo_root" rev-parse --verify --end-of-options "${to_ref}^{commit}")" || die "cannot resolve --to-ref $to_ref"
+  printf '[gateway-roll] manifest-publish: malibu_core_commit=%s\n' "$commit"
+  local rc=0
+  if [[ "$dry_run" == "true" ]]; then
+    run_enclave_gate check || rc=$?
+    case "$rc" in
+      0) printf '[gateway-roll] DRY-RUN the target is already listed; nothing to publish\n' ;;
+      10) printf '[gateway-roll] DRY-RUN would verify the app_compose for %s, sign manifest v(N+1), open a MalibuAI/malibu PR and wait up to %ss for the site\n' "$commit" "$manifest_publish_timeout" ;;
+      *) die "manifest-publish would refuse (rc=$rc)" ;;
+    esac
+    return 0
+  fi
+  MALIBU_RELEASE_SIGNING_KEY_FILE="$release_key_file" run_enclave_gate publish --commit "$commit" --malibu-repo "$malibu_repo" \
+    --app-compose-verifier "$tee_dir/verify_app_compose.py" --live-timeout "$manifest_publish_timeout" --gh-bin "$gh_bin" || rc=$?
+  [[ "$rc" -eq 0 ]] || die "manifest-publish failed (rc=$rc)"
+  printf '[gateway-roll] manifest-publish complete: the live manifest lists the target\n'
 }
 
 check_primary_status() {
@@ -1317,6 +1694,9 @@ print("[gateway-roll] standby gateway image is publicly pullable")
 PY
     env "${scrub_env[@]}" python3 -B -P "$tee_dir/image_inputs.py" check-public --compose "$tee_dir/docker-compose.prod.yaml"
   fi
+  if [[ "$mode" == "preflight" && "$target_sources" -gt 0 ]]; then
+    enclave_gate "--mode preflight"
+  fi
   if [[ -n "$primary_url" ]]; then
     if [[ "$dry_run" == "true" && -z "$(call_keys monitor primary)" ]]; then
       printf '[gateway-roll] DRY-RUN skip live primary status check (no key provided)\n'
@@ -1615,6 +1995,11 @@ run_switch() {
   check_distinct_origins
   check_schema_gate
   if [[ "$dry_run" == "true" ]]; then
+    if [[ "$target_sources" -gt 0 ]]; then
+      enclave_gate "--mode switch"
+    else
+      printf '[gateway-roll] DRY-RUN enclave release manifest gate not run (no --target-* option); a real switch needs one\n'
+    fi
     printf '[gateway-roll] DRY-RUN switch: %s hands over to %s\n' "$primary_instance_url" "$standby_url"
     write_roll_marker "${roll_target:-switch}"
     printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (prepare_only=true); wait for a pass of the standby\n' "$primary_instance_url"
@@ -1627,6 +2012,8 @@ run_switch() {
   fi
   local prev_gens_file="$tmp_root/primary-gens.json"
   local new_gens_file="$tmp_root/new-primary-gens.json"
+  # Before anything is fenced: the standby must run a listed compose_hash.
+  enclave_gate "--mode switch"
   require_automatic_role primary "$primary_instance_url"
   require_automatic_role standby "$standby_url"
   check_primary_status "$primary_instance_url"
@@ -1714,7 +2101,33 @@ PY
     fi
     do_demote_primary "$target_inst" "$gens_file"
     ;;
+  manifest-check)
+    enclave_gate "--mode manifest-check"
+    ;;
+  manifest-publish)
+    run_manifest_publish
+    ;;
   deploy-prod)
+    # Never onto the CVM that serves: the compose would go live unlisted.
+    if [[ "$dry_run" == "true" ]]; then
+      if [[ -z "$standby_url" && "$allow_unlisted_compose_hash" != "true" ]]; then
+        printf '[gateway-roll] DRY-RUN a real run refuses: --mode deploy-prod needs --standby-url\n' >&2
+      elif [[ -n "$standby_url" && -z "$expect_instance_id" && "$allow_unlisted_compose_hash" != "true" ]]; then
+        printf '[gateway-roll] DRY-RUN a real run refuses: --mode deploy-prod needs the standby'"'"'s instance id (--standby-instance-id)\n' >&2
+      elif [[ -n "$expect_instance_id" ]]; then
+        printf '[gateway-roll] DRY-RUN check that --prod-cvm-id %s has instance id %s and that %s answers as a standby\n' "$prod_cvm_id" "$expect_instance_id" "$standby_url"
+        [[ -z "$target_attestation_url" ]] || printf '[gateway-roll] DRY-RUN after the deploy, measure %s\n' "$target_attestation_url"
+      fi
+    else
+      if [[ -n "$standby_url" ]]; then
+        check_standby_status "$standby_url" false || die "--standby-url does not answer as a standby; refusing --mode deploy-prod onto a CVM that may serve"
+        require_prod_cvm_is_standby
+      elif [[ "$allow_unlisted_compose_hash" == "true" ]]; then
+        warn_unlisted_bypass "--mode deploy-prod without --standby-url: the target CVM is not confirmed to be the standby"
+      else
+        die "--mode deploy-prod needs --standby-url (the target CVM's instance origin, checked to be the standby) so an unlisted compose never goes live; --allow-unlisted-compose-hash only for the legacy promote-then-deploy sequence"
+      fi
+    fi
     stage_and_deploy prod "$prod_cvm_id" "$prod_env"
     if [[ -n "$roll_marker" ]]; then
       if [[ "$dry_run" == "true" ]]; then
@@ -1723,6 +2136,11 @@ PY
         marker_written=true
         remove_roll_marker || true
       fi
+    fi
+    if [[ -n "$target_attestation_url" && "$dry_run" != "true" ]]; then
+      report_deployed_target
+    elif [[ "$target_sources" -eq 0 ]]; then
+      printf '[gateway-roll] note: --mode switch checks the enclave release manifest before it hands traffic to this CVM; run --mode manifest-publish for it first\n'
     fi
     ;;
   switch)
@@ -1751,6 +2169,16 @@ PY
     fi
     check_working_tree_matches_to_ref
     run_preflight
+    # The prod compose goes live during this run and cannot be measured
+    # first; releases go deploy-prod onto the standby -> manifest-publish ->
+    # switch instead.
+    if [[ "$allow_unlisted_compose_hash" == "true" ]]; then
+      warn_unlisted_bypass "--mode $mode puts a compose live that is not measured or checked against the release manifest or deny list"
+    elif [[ "$dry_run" == "true" ]]; then
+      printf '[gateway-roll] DRY-RUN a real --mode %s needs --allow-unlisted-compose-hash (its compose cannot be checked against the release manifest before it goes live)\n' "$mode"
+    else
+      die "--mode $mode puts a compose live that cannot be checked against the enclave release manifest first; use deploy-prod onto the standby, manifest-publish and switch, or pass --allow-unlisted-compose-hash in an emergency"
+    fi
     if [[ -n "$standby_url" ]]; then
       if [[ "$dry_run" == "true" ]]; then
         printf '[gateway-roll] DRY-RUN zero-SSH roll: preflight %s and %s\n' "$primary_instance_url" "$standby_url"
@@ -1792,6 +2220,12 @@ PY
       verify_public_primary_multi "$primary_url" "$new_gens_file"
       fenced_this_run=false
       remove_roll_marker
+      if [[ -n "$derived_target_url" ]]; then
+        # Done and unfenced; the promoted CVM serves this compose: say whether apps accept it.
+        target_attestation_url="$derived_target_url"
+        target_sources=1
+        report_deployed_target false
+      fi
       exit 0
     fi
     target_lbl="${roll_target:-$standby_cvm_id}"
@@ -1816,7 +2250,7 @@ PY
       printf '[gateway-roll] running standby sync-final and promote hook\n'
       env "${scrub_env[@]}" bash -c "$standby_exec_cmd"
     else
-      die "standby fenced and updated; run stop -> -sync-final -> -promote-dry-run -> -promote with --env-file $standby_env (see deploy/tee/README.md), then re-run with --mode deploy-prod --prod-cvm-id $standby_cvm_id"
+      die "standby fenced and updated; run stop -> -sync-final -> -promote-dry-run -> -promote with --env-file $standby_env (see deploy/tee/README.md), then re-run with --mode deploy-prod --prod-cvm-id $standby_cvm_id --allow-unlisted-compose-hash"
     fi
     stage_and_deploy prod "$standby_cvm_id" "$prod_env"
     verify_post_roll

@@ -18,6 +18,8 @@ import time
 import unittest
 from pathlib import Path
 
+from scripts.tests.enclave_manifest_fixture import INSTANCE, ManifestFixture, release, worker_info
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ops" / "gateway-roll.sh"
 
@@ -688,7 +690,10 @@ cat > /dev/null
     def test_zero_ssh_roll_proves_the_standby_control_key_before_fence(self) -> None:
         self._zero_ssh_roll(rotate_keys=True, standby_refuses_control=True)
 
-    def _zero_ssh_roll(self, rotate_keys: bool, standby_refuses_control: bool = False) -> None:
+    def test_roll_without_the_emergency_flag_is_refused_before_any_deploy(self) -> None:
+        self._zero_ssh_roll(rotate_keys=False, gate="none")
+
+    def _zero_ssh_roll(self, rotate_keys: bool, standby_refuses_control: bool = False, gate: str = "bypass") -> None:
         """With rotate_keys, an instance accepts the single key until it is
         redeployed and only the scoped keys afterwards. With
         standby_refuses_control, the standby already holds scoped keys, takes
@@ -917,10 +922,16 @@ fi
                 encoding="utf-8",
             )
             phala_stub.chmod(0o755)
+            fx = ManifestFixture()
+            self.addCleanup(fx.close)
+            gate_args = ["--manifest-url", fx.manifest_url]
+            if gate == "bypass":
+                gate_args.append("--allow-unlisted-compose-hash")
             proc = subprocess.run(
                 [
                     "bash", str(SCRIPT),
                     "--mode", "roll",
+                    *gate_args,
                     "--primary-url", url_pub,
                     "--primary-instance-url", url_a,
                     "--standby-url", url_b,
@@ -939,8 +950,15 @@ fi
                 capture_output=True,
                 text=True,
                 timeout=60,
-                env={**os.environ, **_NO_KEY_ENV, "PATH": _stand_in_policy_path(td)},
+                env={**os.environ, **_NO_KEY_ENV, **fx.env(), "PATH": _stand_in_policy_path(td)},
             )
+            if gate == "none":
+                self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn("--mode roll puts a compose live that cannot be checked", proc.stderr)
+                self.assertEqual(events, [])
+                self.assertFalse(event_log.exists() and event_log.read_text(encoding="utf-8").strip())
+                return
+            self.assertIn("WARNING: --allow-unlisted-compose-hash: --mode roll puts a compose live", proc.stderr)
             if standby_refuses_control:
                 self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                 self.assertIn("the control key for the standby was not accepted", proc.stderr)
@@ -1181,17 +1199,27 @@ class SwitchModeTest(unittest.TestCase):
         self.key = Path(tmp.name) / "replication.key"
         self.key.write_text(self.pair.KEY.removeprefix("Bearer ") + "\n")
         self.marker = Path(tmp.name) / "marker.json"
+        # The standby's guest agent and a signed manifest that lists it.
+        self.fx = ManifestFixture()
+        self.addCleanup(self.fx.close)
+        info, self.standby_compose = worker_info()
+        self.fx.extra["/prpc/Worker.Info"] = info
+        self.fx.publish([release(self.standby_compose), release("aa" * 32, "previous")])
+        self.gate = ["--manifest-url", self.fx.manifest_url,
+                     "--target-attestation-url", f"{self.fx.origin}/prpc/Worker.Info", "--standby-instance-id", INSTANCE]
 
-    def start(self, *extra: str, mode: str = "switch") -> subprocess.Popen:
+    def start(self, *extra: str, mode: str = "switch", gate: list[str] | None = None) -> subprocess.Popen:
         return subprocess.Popen(
             ["bash", str(SCRIPT), "--mode", mode, "--primary-url", self.urls["pub"],
              "--primary-instance-url", self.urls["a"], "--standby-url", self.urls["b"],
-             "--replication-key-file", str(self.key), "--roll-marker", str(self.marker), *extra],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **_NO_KEY_ENV},
+             "--replication-key-file", str(self.key), "--roll-marker", str(self.marker),
+             *(self.gate if gate is None and mode == "switch" else gate or []), *extra],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**os.environ, **_NO_KEY_ENV, **self.fx.env()},
         )
 
-    def switch(self, *extra: str, mode: str = "switch") -> tuple[int, str]:
-        proc = self.start(*extra, mode=mode)
+    def switch(self, *extra: str, mode: str = "switch", gate: list[str] | None = None) -> tuple[int, str]:
+        proc = self.start(*extra, mode=mode, gate=gate)
         out, err = proc.communicate(timeout=60)
         self.assertNotIn(self.pair.KEY.split()[1], out + err)
         self.assertFalse(self.marker.exists())
@@ -1218,6 +1246,75 @@ class SwitchModeTest(unittest.TestCase):
         rc, out = self.switch()
         self.assert_switched(rc, out)
         self.assertEqual(self.pair.events, ["prepare_a", "fence_a", "promote_b", "demote-reset_a"])
+
+    def assert_gate_refused(self, rc: int, out: str) -> None:
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(self.pair.events, [])
+        self.assertEqual(self.pair.role, {"a": "primary", "b": "standby"})
+        self.assertFalse(self.pair.fenced["a"])
+
+    def test_switch_passes_the_manifest_gate(self) -> None:
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertIn(f"target compose_hash={self.standby_compose}", out)
+        self.assertIn("enclave release manifest gate passed for --mode switch", out)
+        self.assertLess(out.index("gate passed"), out.index("switch complete"))
+
+    def test_unlisted_standby_is_not_switched_to(self) -> None:
+        self.fx.publish([release("aa" * 32)])
+        rc, out = self.switch()
+        self.assert_gate_refused(rc, out)
+        self.assertIn("compose_hash is not listed", out)
+        self.assertIn("--mode manifest-publish", out)
+        self.assertIn("--mode switch refused by the enclave release manifest gate (rc=10)", out)
+
+    def test_bad_manifest_signature_or_fetch_failure_is_not_switched_to(self) -> None:
+        self.fx.publish([release(self.standby_compose)], key=self.fx.deny_key)
+        rc, out = self.switch()
+        self.assert_gate_refused(rc, out)
+        self.assertIn("does not verify under the pinned release-manifest key", out)
+        self.fx.publish([release(self.standby_compose)])
+        self.fx.missing = {"/.well-known/malibu-enclave-releases.json.sig"}
+        rc, out = self.switch()
+        self.assert_gate_refused(rc, out)
+        self.assertIn("rc=3", out)
+
+    def test_switch_without_a_target_measurement_is_refused(self) -> None:
+        rc, out = self.switch(gate=[])
+        self.assert_gate_refused(rc, out)
+        self.assertIn("needs the target's measurement", out)
+        rc, out = self.switch("--dry-run", gate=[])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DRY-RUN enclave release manifest gate not run", out)
+
+    def test_measurement_of_another_cvm_is_refused(self) -> None:
+        info, compose = worker_info(instance="ef" * 20)
+        self.fx.extra["/prpc/Worker.Info"] = info
+        self.fx.publish([release(compose)])
+        rc, out = self.switch("--allow-unlisted-compose-hash")
+        self.assert_gate_refused(rc, out)
+        self.assertIn("not the expected", out)
+        rc, out = self.switch(gate=["--manifest-url", self.fx.manifest_url, "--target-attestation-url",
+                                    f"{self.fx.origin}/prpc/Worker.Info"])
+        self.assert_gate_refused(rc, out)
+        self.assertIn("needs the standby's dstack instance id", out)
+        rc, out = self.switch(gate=["--manifest-url", self.fx.manifest_url, "--target-compose-hash", compose,
+                                    "--standby-instance-id", INSTANCE])
+        self.assert_gate_refused(rc, out)
+        self.assertIn("not --target-compose-hash", out)
+
+    def test_emergency_bypass_switches_loudly(self) -> None:
+        self.fx.publish([release("aa" * 32)])
+        rc, out = self.switch("--allow-unlisted-compose-hash")
+        self.assert_switched(rc, out)
+        self.assertIn("WARNING: --allow-unlisted-compose-hash", out)
+        self.assertIn("Update Malibu to keep chatting", out)
+
+    def test_revoked_standby_is_refused_even_with_the_bypass(self) -> None:
+        self.fx.deny([self.standby_compose])
+        rc, out = self.switch("--allow-unlisted-compose-hash")
+        self.assert_gate_refused(rc, out)
+        self.assertIn("revoked in the signed deny list", out)
 
     def test_without_a_new_public_listener_nothing_is_demoted(self) -> None:
         self.pair.new_listener = False

@@ -1050,9 +1050,58 @@ databases and C1 TLS storage directly under the production compose file.
     are held only when both sides run v0.9.182 or later; with an older standby
     they get `503` at once.
   - *Deploy a release:* `--mode deploy-prod` onto the standby CVM, wait until
-    its status is verified again, `--mode switch`, then `--mode deploy-prod`
-    onto the other CVM, which is the standby now. Never deploy onto the CVM
-    that serves.
+    its status is verified again, publish its release (below), `--mode
+    switch`, then `--mode deploy-prod` onto the other CVM, which is the
+    standby now. Never deploy onto the CVM that serves.
+  - *Enclave release manifest gate:* pinned Malibu apps stop chatting with
+    an enclave whose `compose_hash` and confinement hash are not listed in
+    the signed `https://malibu.tech/.well-known/malibu-enclave-releases.json`,
+    that the signed deny list revokes, or whose app-id, KMS key provider or
+    dstack image differ from `sdk/reference/malibu-tee-reference.json`.
+    `--mode switch` measures the standby before anything is fenced: its
+    dstack guest agent `/prpc/Worker.Info` (`compose_hash` =
+    sha256 of `tcb_info.app_compose`, checked against the RTMR3 event log;
+    confinement = the measured `TEE_ROUTER_CONFINEMENT_HASH`), which must
+    carry the standby's instance id. With `--standby-url
+    https://<instance-id>-8080.<domain>` both the guest agent URL
+    (`<instance-id>-8090`) and the instance id are derived; otherwise give
+    `--target-attestation-url` and `--standby-instance-id` (the guest agent
+    must be the instance's `<instance-id>-8090` origin, not the shared
+    `<app-id>-8090` one). It measures live; a saved
+    `--target-attestation-file`, or another URL than the one derived from
+    `--standby-url`, is refused for a switch. Only the exact malibu.tech
+    manifest URL is accepted (a loopback one only with throwaway test keys). It refuses unless
+    all of the above hold; a fetch or signature failure also refuses.
+    `--mode deploy-prod` needs `--standby-url` (it must answer as the
+    standby) and the standby's instance id, checks with `phala cvms get
+    --json` that `--prod-cvm-id` is that instance, and afterwards reports
+    whether a switch to it will pass.
+    `--mode roll` and `rollback` put a compose live that cannot be measured
+    first and need `--allow-unlisted-compose-hash`; a zero-SSH roll
+    (`--standby-url`) reports afterwards whether apps accept the promoted
+    CVM. To go back without the bypass, `--mode deploy-prod` the older commit
+    onto the standby (from a checkout of that commit; older tooling may lack
+    the standby checks, so confirm the target by hand), then run `--mode
+    manifest-check` (an earlier release stays listed as `previous`) and
+    `--mode switch` from current main. Never revert the manifest file itself: apps keep the
+    highest version they saw and refuse an older one, so a fix always rolls
+    forward with a new version.
+  - *Publishing a release:* after `--mode deploy-prod` onto the standby, run
+    `--mode manifest-publish --standby-url <standby :8080> --to-ref <deployed
+    commit> --malibu-repo <malibu checkout> --release-key-file <key-path>`
+    (mode 600) from a clean checkout of that commit on `origin/main`. It
+    checks the measured `app_compose` with `verify_app_compose.py --target
+    prod --commit <deployed commit>`, signs manifest v(N+1) with
+    MalibuAI/malibu's `scripts/sign-enclave-releases.mjs --add-release` in a
+    temporary worktree (that script must match the sha256 pinned in
+    `scripts/ops/enclave_release_gate.mjs`; bump the pin in a reviewed PR
+    when it changes), opens a PR there and waits (default 30 min) until the
+    site serves it. Merge that PR (the script never merges it), then
+    `--mode switch`. `--allow-unlisted-compose-hash` is for emergencies only
+    and prints a warning; on a switch it still refuses a revoked hash, an
+    unverifiable deny list, a missing measurement or a different app
+    identity. The gate needs Node.js (`scripts/ops/enclave_release_gate.mjs`,
+    no packages; tests: `scripts/tests/test_enclave_release_gate.py`).
   - *First move to this compose:* an older primary has no automatic role, so
     this one deploy still uses the sequence below. The standby compose stays
     for it and for going back to an older image.

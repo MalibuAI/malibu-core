@@ -433,6 +433,10 @@ test("parseSignedOfferRow validates and decodes miner /session/offer payload", (
   assert.equal(decoded.offer.maxDuration, 1200n);
   assert.equal(decoded.offer.modelHash.length, 32);
   assert.equal(decoded.minerSignature.length, 64);
+  assert.equal(decoded.offer.forward, false);
+  const undefRow = { offer: { ...decoded.offer, modelHash: "0x" + "11".repeat(32), enclaveKey: "0x" + "22".repeat(32), minEscrow: "1", maxDuration: "1", expiry: "1", nonce: "1" }, minerSignature: "0x" + "33".repeat(64) };
+  delete undefRow.offer.forward;
+  assert.equal(parseSignedOfferRow(undefRow).offer.forward, undefined);
   assert.throws(() => parseSignedOfferRow({ offer: { miner: "x", modelHash: "bad" }, minerSignature: "0x00" }));
 });
 
@@ -1795,6 +1799,82 @@ test("pool_worker reuses sessions, rolls over at maxTurns, evicts idle/LRU/failu
     assert.equal(worker.getActiveSessions(), 0);
     assert.equal(worker.cancelTurn(16), false);
     fakeSdk.computeChannel.LongSession.open = prevOpen;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("pool_worker feeds pre-probed signedOffer once, falls back on baseRt.offers error, and forwards indexerUrl", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-offer-test-"));
+  try {
+    let requestOfferCalls = 0, baseOffersCalls = 0, failBaseOffers = false;
+    const rtCfgs = [], openCfgs = [], firstOffers = [], secondOffers = [], secondErrs = [];
+    const row = (nonce) => ({
+      offer: {
+        miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+        modelHash: "0x" + "11".repeat(32), precision: 2, enclaveKey: "0x" + "22".repeat(32),
+        minEscrow: "5000000000000000000", maxTurns: 4, maxDuration: "1800",
+        reattestEvery: 1, capacityHint: 1, expiry: "99999999", nonce: String(nonce), feeProfile: 1, forward: false,
+      },
+      minerSignature: "0x" + "33".repeat(64),
+    });
+    const fakeSdk = {
+      FlopClient: { createWithKeypair: async () => ({
+        api: { genesisHash: { toU8a: () => new Uint8Array(32).fill(1) }, query: {
+          transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+          system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+        } },
+        disconnect: async () => {},
+      }) },
+      computeChannel: {
+        createLongSessionRuntime: async (cfg) => {
+          rtCfgs.push(cfg);
+          return {
+            async offers() {
+              baseOffersCalls += 1;
+              if (failBaseOffers) throw new Error("indexer offline");
+              return [{ offer: { nonce: 777n }, minerSignature: new Uint8Array(64) }];
+            },
+            async requestOffer() { requestOfferCalls += 1; return []; },
+          };
+        },
+        LongSession: { open: async (cfg) => {
+          openCfgs.push(cfg);
+          firstOffers.push(await cfg.runtime.offers({ modelHash: new Uint8Array(32) }));
+          try { secondOffers.push(await cfg.runtime.offers({ modelHash: new Uint8Array(32) })); secondErrs.push(null); }
+          catch (err) { secondErrs.push(err); }
+          return {
+            turn: async (_env, opts) => { opts.onText?.("ok"); return { channelId: "0x01", receipt: { promptTokens: 2, completionTokens: 1, finishReason: "stop" } }; },
+            close: async () => {},
+          };
+        } },
+        FileSpendJournal: class FakeJournal {},
+        FlopChainSubmitter: class FakeSubmitter {},
+      },
+    };
+    const worker = createPoolWorker({
+      sdk: fakeSdk, signer: { address: "5Buyer" }, journalFactory: () => ({}), submitterFactory: () => ({}),
+      resolveModelIdentity: async (_api, model) => ({ requestedSlug: model, registryModel: model, registryVersion: "1", modelHash: new Uint8Array(32).fill(0x11), measuredRoot: new Uint8Array(32), decodePolicyHash: new Uint8Array(32), precision: 2 }),
+    });
+    assert.equal((await worker.handle({ id: 1, op: "init", config: { network: "local", rpcUrl: "ws://127.0.0.1:9944", journalDir: tmpDir, indexerUrl: "https://flopmesh.com", maxFeeMultiplier: 1.5, balanceFloorFlop: 10, timeoutSeconds: 15, windowSeconds: 1800, minOfferWindowSeconds: 600, maxChannelFlop: 10, budgetFlop: 100, idleTtlSeconds: 10, maxTurnsPerSession: 2, maxSessions: 2 } })).ok, true);
+
+    const t1 = await worker.handle({ id: 2, op: "turn", requestId: "r-1", miner: "5M1", endpoint: "https://miner.example.invalid", model: "qwen/qwen3-14b", escrowFlop: 5, maxTokens: 128, signedOffer: row(42), chat: { messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(t1.ok, true);
+    assert.equal(openCfgs[0].indexerUrl, "https://flopmesh.com");
+    assert.equal(rtCfgs[0].indexerUrl, "https://flopmesh.com");
+    assert.equal(openCfgs[0].maxLockSeconds, 14400);
+    assert.equal(requestOfferCalls, 0);
+    assert.equal(baseOffersCalls, 2);
+    assert.deepEqual(firstOffers[0].map((o) => o.offer.nonce), [42n, 777n]);
+    assert.deepEqual(secondOffers[0].map((o) => o.offer.nonce), [777n]);
+    assert.equal(secondErrs[0], null);
+
+    failBaseOffers = true;
+    const t2 = await worker.handle({ id: 3, op: "turn", requestId: "r-2", miner: "5M2", endpoint: "https://miner.example.invalid", model: "qwen/qwen3-14b", escrowFlop: 5, maxTokens: 128, signedOffer: row(99), chat: { messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(t2.ok, true);
+    assert.deepEqual(firstOffers[1].map((o) => o.offer.nonce), [99n]);
+    assert.match(String(secondErrs[1]?.message || ""), /indexer offline/);
+    await worker.handle({ id: 4, op: "shutdown" });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

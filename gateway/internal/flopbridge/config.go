@@ -159,6 +159,7 @@ type PoolConfig struct {
 	Enabled               bool    `yaml:"enabled"`
 	ScriptPath            string  `yaml:"script_path"`
 	JournalDir            string  `yaml:"journal_dir"`
+	IndexerURL            string  `yaml:"indexer_url"`
 	WindowSeconds         int     `yaml:"window_seconds"`
 	MinOfferWindowSeconds int     `yaml:"min_offer_window_seconds"`
 	MaxLockSeconds        int     `yaml:"max_lock_seconds"`
@@ -235,7 +236,7 @@ func DefaultConfig() Config {
 				JournalDir:            filepath.Join(os.TempDir(), "flop-bridge-journal"),
 				WindowSeconds:         1800,
 				MinOfferWindowSeconds: 600,
-				MaxLockSeconds:        3600,
+				MaxLockSeconds:        14400,
 				MaxChannelFLOP:        10.0,
 				BudgetFLOP:            500.0,
 				IdleTTLSeconds:        900,
@@ -648,6 +649,11 @@ func (c Config) validateSession() error {
 	}
 	if c.Session.Pool.Enabled {
 		p := c.Session.Pool
+		if rawIndexerURL := strings.TrimSpace(p.IndexerURL); rawIndexerURL != "" {
+			if _, err := ValidateEndpointURL(rawIndexerURL, c.Runner.AllowLoopbackMiners); err != nil {
+				return fmt.Errorf("session.pool.indexer_url: %w", err)
+			}
+		}
 		if p.WindowSeconds <= 0 || p.WindowSeconds > 86400 {
 			return errors.New("session.pool.window_seconds must be between 1 and 86400")
 		}

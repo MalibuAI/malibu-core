@@ -39,6 +39,7 @@ type poolWorkerInitConfig struct {
 	MaxFeeMultiplier      float64           `json:"maxFeeMultiplier"`
 	TimeoutSeconds        int               `json:"timeoutSeconds"`
 	JournalDir            string            `json:"journalDir"`
+	IndexerURL            string            `json:"indexerUrl,omitempty"`
 	WindowSeconds         int               `json:"windowSeconds"`
 	MinOfferWindowSeconds int               `json:"minOfferWindowSeconds"`
 	MaxLockSeconds        int               `json:"maxLockSeconds"`
@@ -50,17 +51,18 @@ type poolWorkerInitConfig struct {
 }
 
 type poolWorkerRequest struct {
-	ID         int64                 `json:"id"`
-	Op         string                `json:"op"`
-	TargetID   int64                 `json:"targetId,omitempty"`
-	Config     *poolWorkerInitConfig `json:"config,omitempty"`
-	RequestID  string                `json:"requestId,omitempty"`
-	Miner      string                `json:"miner,omitempty"`
-	Endpoint   string                `json:"endpoint,omitempty"`
-	Model      string                `json:"model,omitempty"`
-	EscrowFLOP float64               `json:"escrowFlop,omitempty"`
-	MaxTokens  int                   `json:"maxTokens,omitempty"`
-	Chat       *ChatTurnPayload      `json:"chat,omitempty"`
+	ID          int64                 `json:"id"`
+	Op          string                `json:"op"`
+	TargetID    int64                 `json:"targetId,omitempty"`
+	Config      *poolWorkerInitConfig `json:"config,omitempty"`
+	RequestID   string                `json:"requestId,omitempty"`
+	Miner       string                `json:"miner,omitempty"`
+	Endpoint    string                `json:"endpoint,omitempty"`
+	Model       string                `json:"model,omitempty"`
+	EscrowFLOP  float64               `json:"escrowFlop,omitempty"`
+	MaxTokens   int                   `json:"maxTokens,omitempty"`
+	SignedOffer json.RawMessage       `json:"signedOffer,omitempty"`
+	Chat        *ChatTurnPayload      `json:"chat,omitempty"`
 }
 
 type poolWorkerResponse struct {
@@ -464,6 +466,7 @@ func (p *PoolRunner) ensureWorker(ctx context.Context) error {
 			MaxFeeMultiplier:      p.cfg.Session.MaxFeeMultiplier,
 			TimeoutSeconds:        p.cfg.Session.TimeoutSeconds,
 			JournalDir:            p.journalDir,
+			IndexerURL:            strings.TrimSpace(p.cfg.Session.Pool.IndexerURL),
 			WindowSeconds:         p.cfg.Session.Pool.WindowSeconds,
 			MinOfferWindowSeconds: p.cfg.Session.Pool.MinOfferWindowSeconds,
 			MaxLockSeconds:        p.cfg.Session.Pool.MaxLockSeconds,
@@ -620,15 +623,16 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	turnID := p.seq.Add(1)
 	key := poolKey(req.Candidate.Model, req.Candidate.Miner)
 	resp, err := p.exchange(ctx, poolWorkerRequest{
-		ID:         turnID,
-		Op:         "turn",
-		RequestID:  fmt.Sprintf("fb-%d-%d", p.nowFunc().UnixNano(), turnID),
-		Miner:      req.Candidate.Miner,
-		Endpoint:   req.Candidate.Endpoint,
-		Model:      req.Candidate.Model,
-		EscrowFLOP: req.Candidate.EffectiveEscrowFLOP,
-		MaxTokens:  req.Candidate.MaxTokens,
-		Chat:       &chat,
+		ID:          turnID,
+		Op:          "turn",
+		RequestID:   fmt.Sprintf("fb-%d-%d", p.nowFunc().UnixNano(), turnID),
+		Miner:       req.Candidate.Miner,
+		Endpoint:    req.Candidate.Endpoint,
+		Model:       req.Candidate.Model,
+		EscrowFLOP:  req.Candidate.EffectiveEscrowFLOP,
+		MaxTokens:   req.Candidate.MaxTokens,
+		SignedOffer: req.Candidate.SignedOffer,
+		Chat:        &chat,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -667,8 +671,10 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	if maxTurns > 0 && resp.SessionTurns >= maxTurns {
 		p.deleteActive(key)
 	} else {
+		trackedCand := req.Candidate
+		trackedCand.SignedOffer = nil
 		p.setActive(key, trackedPooledSession{
-			candidate: req.Candidate,
+			candidate: trackedCand,
 			turns:     resp.SessionTurns,
 			lastUsed:  p.nowFunc(),
 		})

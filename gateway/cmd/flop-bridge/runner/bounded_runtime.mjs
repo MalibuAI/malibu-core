@@ -402,7 +402,7 @@ export function parseSignedOfferRow(row) {
       expiry: parseUnsignedBigInt(raw.expiry),
       nonce: parseUnsignedBigInt(raw.nonce),
       feeProfile: raw.feeProfile,
-      forward: Boolean(raw.forward),
+      forward: raw.forward,
     },
   };
 }

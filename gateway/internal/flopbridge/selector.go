@@ -42,6 +42,7 @@ type Candidate struct {
 	EffectiveEscrowFLOP float64
 	MaxTokens           int
 	Source              string
+	SignedOffer         json.RawMessage
 }
 
 type badMinerEntry struct {
@@ -1402,6 +1403,7 @@ func (s *Selector) probeCandidateOffer(ctx context.Context, cand Candidate, maxE
 	if parsed.Offer.MaxTokens > 0 && parsed.Offer.MaxTokens < cand.MaxTokens {
 		cand.MaxTokens = parsed.Offer.MaxTokens
 	}
+	cand.SignedOffer = json.RawMessage(bytes.Clone(body))
 	return cand, true
 }
 

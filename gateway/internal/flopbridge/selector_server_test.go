@@ -208,6 +208,12 @@ func TestSelectorExcludesCrossPrefixAndSelectsCatalogWithOfferProbe(t *testing.T
 	if cands[1].Miner != healthyLowAddr || cands[1].MaxTokens != 1500 {
 		t.Fatalf("expected second ranked miner capped at 1500 tokens, got %+v", cands[1])
 	}
+	if !strings.Contains(string(cands[0].SignedOffer), `"minerSignature":"0x02"`) {
+		t.Fatalf("expected raw SignedOffer preserved on probed candidate, got %q", string(cands[0].SignedOffer))
+	}
+	if !strings.Contains(string(cands[1].SignedOffer), `"minerSignature":"0x01"`) {
+		t.Fatalf("expected raw SignedOffer preserved on second probed candidate, got %q", string(cands[1].SignedOffer))
+	}
 
 	// Second selection should use cached catalog (still 1 HTTP hit) and keep deadAddr in cooldown.
 	if _, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 1); err != nil {
@@ -1682,5 +1688,63 @@ rl.on("close", () => {
 	got, err := os.ReadFile(marker)
 	if err != nil || string(got) != "clean-shutdown" {
 		t.Fatalf("expected clean-shutdown marker, got %q err=%v", string(got), err)
+	}
+}
+
+func TestPoolRunnerForwardsIndexerURLAndSignedOffer(t *testing.T) {
+	dir := t.TempDir()
+	capture := filepath.Join(dir, "capture.ndjson")
+	script := filepath.Join(dir, "capture_pool_worker.mjs")
+	src := `import fs from "node:fs"; import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const m = JSON.parse(line); fs.appendFileSync(` + fmt.Sprintf("%q", capture) + `, line + "\n");
+  if (m.op === "init") process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
+  else if (m.op === "turn") process.stdout.write(JSON.stringify({ id: m.id, ok: true, reply: "ok", session_turns: 1, pool_active_sessions: 1 }) + "\n");
+  else if (m.op === "shutdown") { process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n"); process.exit(0); }
+});`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Session.Pool.Enabled = true
+	cfg.Session.Pool.ScriptPath = script
+	cfg.Session.Pool.JournalDir = filepath.Join(dir, "journal")
+	cfg.Session.Pool.IndexerURL = "https://flopmesh.com"
+	cfg.ApplyDefaults()
+
+	pr, err := NewPoolRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewPoolRunner: %v", err)
+	}
+	cand := Candidate{
+		Miner: "miner-1", Endpoint: "https://miner.example.invalid", Model: "qwen/qwen3-14b",
+		EffectiveEscrowFLOP: 5, MaxTokens: 64,
+		SignedOffer: json.RawMessage(`{"offer":{"miner":"miner-1","nonce":"42"},"minerSignature":"0xaa"}`),
+	}
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: cand, Chat: ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "hi"}}}}); err != nil {
+		t.Fatalf("RunDirectSession: %v", err)
+	}
+	if pooled, ok := pr.LookupPooled("qwen/qwen3-14b"); !ok || len(pooled.SignedOffer) != 0 {
+		t.Fatalf("expected pooled candidate without stale SignedOffer, ok=%v len=%d", ok, len(pooled.SignedOffer))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = pr.Close(ctx)
+
+	data, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected init and turn messages, got %d", len(lines))
+	}
+	var initMsg, turnMsg poolWorkerRequest
+	if err := json.Unmarshal([]byte(lines[0]), &initMsg); err != nil || initMsg.Config == nil || initMsg.Config.IndexerURL != "https://flopmesh.com" {
+		t.Fatalf("expected indexerUrl forwarded in init, got %+v err=%v", initMsg.Config, err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &turnMsg); err != nil || !strings.Contains(string(turnMsg.SignedOffer), `"nonce":"42"`) || !strings.Contains(string(turnMsg.SignedOffer), `"minerSignature":"0xaa"`) {
+		t.Fatalf("expected signedOffer forwarded in turn, got %q err=%v", string(turnMsg.SignedOffer), err)
 	}
 }

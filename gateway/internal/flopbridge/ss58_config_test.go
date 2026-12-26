@@ -183,7 +183,7 @@ session:
 	if !cfg.FlopMesh.IsEnabled() || cfg.FlopMesh.MinersURL != DefaultFlopMeshMinersURL || cfg.FlopMesh.NetworkMapURL != DefaultFlopMeshNetworkMapURL {
 		t.Fatalf("unexpected default FlopMesh config: %+v", cfg.FlopMesh)
 	}
-	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.WindowSeconds != 1800 {
+	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.WindowSeconds != 1800 || cfg.Session.Pool.MaxLockSeconds != 14400 {
 		t.Fatalf("unexpected default PoolConfig: %+v", cfg.Session.Pool)
 	}
 
@@ -219,6 +219,23 @@ session:
 	poolBad.Session.Pool.MinOfferWindowSeconds = 600
 	if err := poolBad.Validate(); err == nil || !strings.Contains(err.Error(), "min_offer_window_seconds") {
 		t.Fatalf("expected pool min_offer_window_seconds validation error, got %v", err)
+	}
+
+	// Pool indexer_url accepts empty or HTTPS, and rejects insecure HTTP.
+	poolIndexerOK := cfg
+	poolIndexerOK.Session.Pool.Enabled = true
+	poolIndexerOK.Session.Pool.IndexerURL = ""
+	if err := poolIndexerOK.Validate(); err != nil {
+		t.Fatalf("expected empty pool indexer_url to pass validation, got %v", err)
+	}
+	poolIndexerOK.Session.Pool.IndexerURL = "https://flopmesh.com"
+	if err := poolIndexerOK.Validate(); err != nil {
+		t.Fatalf("expected HTTPS pool indexer_url to pass validation, got %v", err)
+	}
+	poolIndexerBad := poolIndexerOK
+	poolIndexerBad.Session.Pool.IndexerURL = "http://flopmesh.com"
+	if err := poolIndexerBad.Validate(); err == nil || !strings.Contains(err.Error(), "session.pool.indexer_url") {
+		t.Fatalf("expected session.pool.indexer_url validation error for HTTP, got %v", err)
 	}
 
 	// BudgetFLOP derives from MaxChannelFLOP when unset even when MaxChannelFLOP > 500.

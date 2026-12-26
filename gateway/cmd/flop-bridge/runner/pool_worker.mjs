@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
-import { wrapComputeChannelTx } from "./bounded_runtime.mjs";
+import { parseSignedOfferRow, wrapComputeChannelTx } from "./bounded_runtime.mjs";
 import {
   checkFeeMultiplier,
   checkSpendableBalance,
@@ -325,6 +325,39 @@ export function createPoolWorker(deps = {}) {
         await checkBeforeSpend(escrowFlop);
       },
     };
+    if (cfg.indexerUrl) {
+      openCfg.indexerUrl = cfg.indexerUrl;
+    }
+
+    let preprobedOffer;
+    if (req.signedOffer) {
+      try {
+        preprobedOffer = parseSignedOfferRow(req.signedOffer);
+      } catch {
+        preprobedOffer = undefined;
+      }
+    }
+    const runtimeFactory = deps.runtimeFactory ?? cc.createLongSessionRuntime;
+    if (preprobedOffer && typeof runtimeFactory === "function") {
+      const baseRt = await runtimeFactory(openCfg);
+      let pendingOffer = preprobedOffer;
+      openCfg.runtime = {
+        ...baseRt,
+        async offers(identity) {
+          const seed = pendingOffer;
+          pendingOffer = undefined;
+          let listed = [];
+          try {
+            const rawListed = await baseRt.offers?.(identity);
+            listed = Array.isArray(rawListed) ? rawListed : [];
+          } catch (err) {
+            if (!seed) throw err;
+          }
+          return seed ? [seed, ...listed] : listed;
+        },
+      };
+    }
+
     const session = await cc.LongSession.open(openCfg);
 
     const ts = now();
@@ -378,14 +411,17 @@ export function createPoolWorker(deps = {}) {
     const journalDir = path.resolve(c.journalDir || path.join(os.tmpdir(), "flop-bridge-journal"));
     await fs.mkdir(journalDir, { recursive: true, mode: 0o700 });
 
+    const indexerUrl =
+      typeof c.indexerUrl === "string" && c.indexerUrl.trim() ? c.indexerUrl.trim() : undefined;
     cfg = {
       journalDir,
+      indexerUrl,
       balanceFloorFlop: Number(c.balanceFloorFlop ?? 0),
       maxFeeMultiplier: Number(c.maxFeeMultiplier ?? 1.5),
       turnTimeoutSeconds: Math.max(1, Number(c.timeoutSeconds ?? 360)),
       windowSeconds: Math.max(1, Number(c.windowSeconds ?? 1800)),
       minOfferWindowSeconds: Math.max(1, Number(c.minOfferWindowSeconds ?? 600)),
-      maxLockSeconds: Math.max(1, Number(c.maxLockSeconds ?? 3600)),
+      maxLockSeconds: Math.max(1, Number(c.maxLockSeconds ?? 14400)),
       maxChannelFlop: Math.max(0.01, Number(c.maxChannelFlop ?? 10)),
       budgetFlop: Math.max(0.01, Number(c.budgetFlop ?? 500)),
       idleTtlMs: Math.max(1, Number(c.idleTtlSeconds ?? 900)) * 1000,

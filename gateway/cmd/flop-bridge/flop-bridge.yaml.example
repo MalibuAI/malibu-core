@@ -68,9 +68,11 @@ session:
     # Set to a persistent owner-only directory when pool.enabled is true so
     # FileSpendJournal survives reboots (default temp dir may be cleared on reboot).
     # journal_dir: /var/lib/macprovider/flop-bridge-journal
+    # Optional offer-indexer origin URL (SDK appends /api/session-offers?...).
+    # indexer_url: https://flopmesh.com
     window_seconds: 1800
     min_offer_window_seconds: 600
-    max_lock_seconds: 3600
+    max_lock_seconds: 14400
     max_channel_flop: 10.0
     budget_flop: 500.0
     idle_ttl_s: 900

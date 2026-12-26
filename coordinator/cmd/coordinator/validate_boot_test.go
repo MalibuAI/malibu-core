@@ -139,18 +139,35 @@ func TestValidateBootAndValidateConfigAreExclusive(t *testing.T) {
 
 func TestValidateBootPostStorageChecksRefuseWhatAStartWouldRefuse(t *testing.T) {
 	var cfg config.Config
-	if err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false); err != nil {
+	if err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false, nil); err != nil {
 		t.Fatalf("empty config: %v", err)
 	}
 	cfg.ProofOfWeights.RequireAutotuneHelloGate = true
-	err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false)
+	err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "require_autotune_hello_gate") {
 		t.Fatalf("hello gate without catalog: got %v", err)
 	}
 	cfg.ProofOfWeights.RequireAutotuneHelloGate = false
 	cfg.ProofOfWeights.TelemetryDrift.Enabled = true
-	err = validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false)
+	err = validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "telemetry_drift") {
 		t.Fatalf("telemetry drift without catalog: got %v", err)
+	}
+	cfg.ProofOfWeights.TelemetryDrift.Enabled = false
+	cfg.FreeAccess = config.FreeAccessConfig{
+		Enabled: true,
+		Models:  []config.FreeAccessModelConfig{{Model: "overlay-model-free", GlobalDailyRequests: 10}},
+	}
+	if err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false, nil); err == nil {
+		t.Fatal("free model without gateway policy rate card/overlay should fail")
+	}
+	gp := &buyer.GatewayPolicySnapshot{
+		RoutedRateCard: config.RoutedRateCard{
+			"vendor/overlay-model": {PromptCreditsPerMtok: 100, CompletionCreditsPerMtok: 200},
+		},
+		PublicModelIDs: map[string]string{"overlay-model": "vendor/overlay-model"},
+	}
+	if err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false, gp); err != nil {
+		t.Fatalf("free model backed by gateway policy rate card+overlay rejected: %v", err)
 	}
 }

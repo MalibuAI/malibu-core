@@ -324,7 +324,7 @@ func runCoordinator() (exitCode int) {
 	// affected components; every start (and --validate-boot) runs them here,
 	// before storage opens, so a release that would exit on them is refused
 	// before a deploy stops the live coordinator.
-	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
+	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil, bootGatewayPolicy); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
@@ -577,7 +577,10 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "billing routed rate card: %v\n", err)
 		os.Exit(1)
 	}
-	bootOverlay, _ := billingStore.PublicModelIDsOverlay()
+	var bootOverlay map[string]string
+	if bootGatewayPolicy != nil {
+		bootOverlay = bootGatewayPolicy.PublicModelIDs
+	}
 	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy), bootOverlay); err != nil {
 		fmt.Fprintf(os.Stderr, "free access rate card: %v\n", err)
 		os.Exit(1)
@@ -5976,11 +5979,15 @@ func validateBootManifestWitness(cfg config.TrustedPoolsConfig) (string, error) 
 // validateBootPostStorageChecks repeats, for --validate-boot, the boot checks
 // that a real start runs after opening storage but that depend only on the
 // config and the loaded feeds. A real start still runs each of them in place.
-func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool) error {
+func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool, bootGatewayPolicy *buyer.GatewayPolicySnapshot) error {
 	if err := buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
 		return fmt.Errorf("billing routed rate card: %w", err)
 	}
-	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, cfg.Billing.RoutedRateCard, nil); err != nil {
+	var bootOverlay map[string]string
+	if bootGatewayPolicy != nil {
+		bootOverlay = bootGatewayPolicy.PublicModelIDs
+	}
+	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy), bootOverlay); err != nil {
 		return fmt.Errorf("free access rate card: %w", err)
 	}
 	if haveCatalog {

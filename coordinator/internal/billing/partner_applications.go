@@ -232,7 +232,7 @@ func getPartnerApplicationQ(ctx context.Context, q allowanceDB, id int64) (Partn
 }
 
 // SubmitPartnerApplication records an application. A reseller who already
-// applied updates that application. On the unlimited path it returns
+// applied updates that application while it is accepted. On the unlimited path it returns
 // ErrPartnerApplicationExists while one is not rejected, and ErrPartnerExists
 // when the account is already a partner.
 func (s *Store) SubmitPartnerApplication(ctx context.Context, accountID string, form PartnerApplicationForm, now time.Time) (PartnerApplicationStatus, error) {
@@ -256,11 +256,17 @@ func (s *Store) SubmitPartnerApplication(ctx context.Context, accountID string, 
 			if form.Path != PartnerPathAPIReseller {
 				return ErrPartnerApplicationExists
 			}
-			// Reseller applications are accepted on submission and never decided,
-			// and this transaction holds the write lock.
-			if _, err := conn.ExecContext(ctx, `UPDATE partner_applications SET company=?, website=?, contact=?, description=?, expected_volume=?, terms_version=?, updated_at_utc=? WHERE id=?`,
-				form.Company, form.Website, form.Contact, form.Description, form.ExpectedVolume, form.TermsVersion, stamp, openID); err != nil {
+			// Reseller applications are accepted on submission and never decided.
+			// A row in any other state is not the applicant's to change.
+			res, err := conn.ExecContext(ctx, `UPDATE partner_applications SET company=?, website=?, contact=?, description=?, expected_volume=?, terms_version=?, updated_at_utc=? WHERE id=? AND status=?`,
+				form.Company, form.Website, form.Contact, form.Description, form.ExpectedVolume, form.TermsVersion, stamp, openID, PartnerApplicationAccepted)
+			if err != nil {
 				return fmt.Errorf("partner application: update: %w", err)
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return fmt.Errorf("partner application: update: %w", err)
+			} else if n == 0 {
+				return ErrPartnerApplicationExists
 			}
 			if err := recordPartnerTermsTx(ctx, conn, openID, form.TermsVersion, stamp); err != nil {
 				return err

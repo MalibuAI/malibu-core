@@ -43,6 +43,19 @@ func TestPartnerApplicationResellerIsAcceptedAtOnce(t *testing.T) {
 	if n := uQ(t, s, `SELECT COUNT(*) FROM partner_application_terms WHERE application_id=1`); n != 2 {
 		t.Fatal("accepted terms versions kept", n)
 	}
+	// Only an accepted application is updated.
+	_, err = s.db.ExecContext(ctx, `UPDATE partner_applications SET status='in_review' WHERE id=1`)
+	ok(t, err)
+	other := appForm(PartnerPathAPIReseller)
+	other.TermsVersion = "2027-03-01"
+	if _, err := s.SubmitPartnerApplication(ctx, "pa", other, uMn(now, 3)); !errors.Is(err, ErrPartnerApplicationExists) {
+		t.Fatal("update of an application that is not accepted", err)
+	}
+	if n := uQ(t, s, `SELECT COUNT(*) FROM partner_applications a JOIN partner_application_terms t ON t.application_id=a.id WHERE a.contact='sales@botco.example' AND a.terms_version='2027-02-01'`); n != 2 {
+		t.Fatal("refused update changed the application", n)
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE partner_applications SET status='accepted' WHERE id=1`)
+	ok(t, err)
 	// It enrolls nobody and cannot be decided.
 	if uQ(t, s, `SELECT COUNT(*) FROM partners`) != 0 || uQ(t, s, `SELECT COUNT(*) FROM affiliate_profiles`) != 0 {
 		t.Fatal("reseller application changed partner state")

@@ -59,7 +59,8 @@ func (h *Handler) handleSubmitProgramApplication(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, app)
 }
 
-// decodeSingleJSON decodes exactly one JSON object with known fields.
+// decodeSingleJSON decodes exactly one JSON object with known fields. The
+// gateway, the only caller, already refuses a body over 16 KiB with 413.
 func decodeSingleJSON(body io.Reader, dst any) error {
 	dec := json.NewDecoder(io.LimitReader(body, 64<<10))
 	dec.DisallowUnknownFields()

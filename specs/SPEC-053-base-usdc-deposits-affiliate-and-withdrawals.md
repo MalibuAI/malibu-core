@@ -365,8 +365,8 @@ and submit its own partner applications, under the same key, rate, in-flight and
 - **One per path:** an account holds at most one application per path that is not
   `rejected`. Submitting `api_reseller` again updates it, and
   `partner_application_terms` keeps when each terms version was first accepted; on `unlimited` a second
-  submission returns `409 application_exists`, and an enrolled partner gets
-  `409 already_partner`.
+  submission returns `409 application_exists`, and an enrolled partner
+  without one gets `409 already_partner`.
 - **Decisions** are operator-only (`POST /admin/partners/applications/{id}/approve`
   and `/reject`) and need `decided_by`, a name the operator tool supplies for the
   record; it is not proof of identity. Approval requires the agreed code,
@@ -376,8 +376,8 @@ and submit its own partner applications, under the same key, rate, in-flight and
   `409 application_not_in_review`. A partner the operator creates or changes
   directly under `/admin/partners` approves its application in review on the
   partner's terms, once the partner is enabled with a share of at least 1 bps.
-  A later approval with the same terms returns that decision, and one with other
-  terms gets the same `409`.
+  It is recorded with `decided_by` `(direct enrollment)`, and approving it later
+  gets the same `409`.
 - **Operator list:** `GET /admin/partners/applications` returns up to 100, newest
   first, filtered by `status`. `next_before` is the `before` value of the next
   page, or `0` on the last. `applications` is a reserved partner code.
@@ -385,7 +385,7 @@ and submit its own partner applications, under the same key, rate, in-flight and
   text is plain text: tabs become spaces, other control characters are refused
   except line breaks in the long texts, and text-direction and
   invisible characters are removed, except joiners and variation selectors, which
-  some scripts and emoji need. Clients
+  some scripts and emoji need (a website keeps no joiners). Clients
   MUST NOT render a submitted website as a link.
 
 ### Read-Only Partner Program Stats API

@@ -67,6 +67,11 @@ const (
 	// PartnerApplicationPageSize is how many applications one operator list
 	// page holds.
 	PartnerApplicationPageSize = 100
+
+	// partnerDirectEnrollment is decided_by when an operator enrolled the
+	// partner directly instead of deciding the application. No operator name can
+	// equal it, because partnerDeciderPattern refuses parentheses.
+	partnerDirectEnrollment = "(direct enrollment)"
 )
 
 var (
@@ -132,17 +137,18 @@ var invisibleApplicationRunes = &unicode.RangeTable{
 	R16: []unicode.Range16{
 		{Lo: 0x00ad, Hi: 0x00ad, Stride: 1}, {Lo: 0x034f, Hi: 0x034f, Stride: 1}, {Lo: 0x115f, Hi: 0x1160, Stride: 1},
 		{Lo: 0x17b4, Hi: 0x17b5, Stride: 1}, {Lo: 0x180e, Hi: 0x180e, Stride: 1}, {Lo: 0x200b, Hi: 0x200b, Stride: 1},
-		{Lo: 0x2028, Hi: 0x2029, Stride: 1}, {Lo: 0x2060, Hi: 0x206f, Stride: 1}, {Lo: 0x2800, Hi: 0x2800, Stride: 1},
+		{Lo: 0x2060, Hi: 0x206f, Stride: 1}, {Lo: 0x2800, Hi: 0x2800, Stride: 1},
 		{Lo: 0x3164, Hi: 0x3164, Stride: 1}, {Lo: 0xfeff, Hi: 0xfeff, Stride: 1}, {Lo: 0xffa0, Hi: 0xffa0, Stride: 1},
 		{Lo: 0xfff0, Hi: 0xfffb, Stride: 1},
 	},
 	R32: []unicode.Range32{
 		{Lo: 0x1bca0, Hi: 0x1bca3, Stride: 1}, {Lo: 0x1d173, Hi: 0x1d17a, Stride: 1}, {Lo: 0xe0000, Hi: 0xe00ff, Stride: 1},
+		{Lo: 0xe01f0, Hi: 0xe0fff, Stride: 1},
 	},
 	LatinOffset: 1,
 }
 
-// cleanApplicationText returns s as visible plain text: tabs become spaces, and
+// cleanApplicationText returns s as visible plain text: tabs and Unicode line separators become spaces, and
 // text-direction and invisible characters, which could disguise what an
 // operator reads, are dropped. It reports false for other control characters, a
 // length outside minLen..maxLen, or a required text without a letter or digit.
@@ -157,7 +163,7 @@ func cleanApplicationText(s string, minLen, maxLen int, multiline bool) (string,
 	readable, allowed := minLen == 0, true
 	s = strings.TrimSpace(strings.Map(func(r rune) rune {
 		switch {
-		case r == '\t':
+		case r == '\t' || r == '\u2028' || r == '\u2029':
 			return ' '
 		case unicode.In(r, unicode.Bidi_Control, invisibleApplicationRunes):
 			return -1
@@ -250,6 +256,8 @@ func (s *Store) SubmitPartnerApplication(ctx context.Context, accountID string, 
 			if form.Path != PartnerPathAPIReseller {
 				return ErrPartnerApplicationExists
 			}
+			// Reseller applications are accepted on submission and never decided,
+			// and this transaction holds the write lock.
 			if _, err := conn.ExecContext(ctx, `UPDATE partner_applications SET company=?, website=?, contact=?, description=?, expected_volume=?, terms_version=?, updated_at_utc=? WHERE id=?`,
 				form.Company, form.Website, form.Contact, form.Description, form.ExpectedVolume, form.TermsVersion, stamp, openID); err != nil {
 				return fmt.Errorf("partner application: update: %w", err)
@@ -349,7 +357,8 @@ func (s *Store) queryPartnerApplications(ctx context.Context, where string, args
 // ApprovePartnerApplication creates the partner with the agreed terms and marks
 // the application approved, in one transaction. Repeating the same approval
 // returns the recorded result and changes nothing; any other decision on a
-// decided application is ErrPartnerApplicationDecided.
+// decided application, or on one closed by a direct enrollment, is
+// ErrPartnerApplicationDecided.
 func (s *Store) ApprovePartnerApplication(ctx context.Context, id int64, in PartnerApproval, now time.Time) (PartnerApplication, error) {
 	code, err := NormalizePartnerCode(in.Code)
 	if err != nil || in.ShareBps < 1 || !validPartnerTerms(in.ShareBps, in.TermDays, "") {
@@ -357,7 +366,7 @@ func (s *Store) ApprovePartnerApplication(ctx context.Context, id int64, in Part
 	}
 	return s.decidePartnerApplication(ctx, id, PartnerApplicationApproved, in.DecidedBy, in.Note, now,
 		func(a PartnerApplication) bool {
-			return a.PartnerCode == code && a.ShareBps == in.ShareBps && a.TermDays == in.TermDays
+			return a.DecidedBy != partnerDirectEnrollment && a.PartnerCode == code && a.ShareBps == in.ShareBps && a.TermDays == in.TermDays
 		},
 		func(conn *sql.Conn, a *PartnerApplication) error {
 			p, err := createPartnerTx(ctx, conn, Partner{
@@ -425,17 +434,17 @@ func (s *Store) decidePartnerApplication(ctx context.Context, id int64, status, 
 // created or switched on directly. Without it that application could only be
 // rejected. A partner that is off or has no share leaves it in review. The
 // unique open index allows one such application, and a decided one never
-// changes here. decided_by stays 'operator' because those routes take no name:
-// a later approval with the same terms returns this record, not its own name.
+// changes here. Those routes take no name, so the record says how it was
+// closed instead of naming someone who approved it.
 func closeApplicationOfEnrolledPartnerTx(ctx context.Context, conn *sql.Conn, p Partner, now time.Time) error {
 	if !p.Enabled || p.UnlimitedShareBps < 1 {
 		return nil
 	}
 	if _, err := conn.ExecContext(ctx, `
 UPDATE partner_applications
-   SET status='approved', partner_code=?1, share_bps=?2, term_days=?3, decided_by='operator', decision_note='enrolled directly', decided_at_utc=?4, updated_at_utc=?4
+   SET status='approved', partner_code=?1, share_bps=?2, term_days=?3, decided_by=?6, decided_at_utc=?4, updated_at_utc=?4
  WHERE account_id=?5 AND path='unlimited' AND status='in_review'`,
-		p.Code, p.UnlimitedShareBps, p.AttributionTermDays, utcNow(now).Format(time.RFC3339Nano), p.AccountID); err != nil {
+		p.Code, p.UnlimitedShareBps, p.AttributionTermDays, utcNow(now).Format(time.RFC3339Nano), p.AccountID, partnerDirectEnrollment); err != nil {
 		return fmt.Errorf("partner application: close for enrolled partner: %w", err)
 	}
 	return nil

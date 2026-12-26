@@ -205,8 +205,8 @@ func TestPartnerApplicationValidation(t *testing.T) {
 		t.Fatal("unicode name", got.Company, err)
 	}
 	// Pasted tabs and hidden characters are cleaned up, not refused.
-	f.Company, f.Website, f.Description = "鑫\u180e\n", "a\u202egpj\u2060.exa\u200dmple", "one\ttwo\U000e0041\nthree"
-	if got, err := s.SubmitPartnerApplication(ctx, "pb", f, now); err != nil || got.Company != "鑫" || got.Website != "agpj.example" || got.Description != "one two\nthree" {
+	f.Company, f.Website, f.Description = "鑫\u180e\n", "a\u202egpj\u2060.exa\u200dmple", "one\ttwo\U000e0041\nthree\u2028four"
+	if got, err := s.SubmitPartnerApplication(ctx, "pb", f, now); err != nil || got.Company != "鑫" || got.Website != "agpj.example" || got.Description != "one two\nthree four" {
 		t.Fatalf("%q %q %q %v", got.Company, got.Website, got.Description, err)
 	}
 }
@@ -275,10 +275,12 @@ func TestPartnerApplicationClosedByDirectEnrollment(t *testing.T) {
 	if len(mine) != 2 || mine[0].Status != PartnerApplicationAccepted || mine[1].Status != PartnerApplicationApproved || mine[1].PartnerCode != "botco" || mine[1].DecidedAtUTC == "" {
 		t.Fatalf("%+v", mine)
 	}
-	got, err := s.ApprovePartnerApplication(ctx, 1, PartnerApproval{Code: "botco", ShareBps: 1500, TermDays: 90, DecidedBy: "op"}, uMn(now, 2))
-	ok(t, err)
-	if got.DecidedBy != "operator" {
-		t.Fatalf("%+v", got)
+	// The record is not presented as an approval someone made by name.
+	if n := uQ(t, s, `SELECT COUNT(*) FROM partner_applications WHERE id=1 AND decided_by='`+partnerDirectEnrollment+`'`); n != 1 || partnerDeciderPattern.MatchString(partnerDirectEnrollment) {
+		t.Fatal("direct enrollment is not recorded as such")
+	}
+	if _, err := s.ApprovePartnerApplication(ctx, 1, PartnerApproval{Code: "botco", ShareBps: 1500, TermDays: 90, DecidedBy: "op"}, uMn(now, 2)); !errors.Is(err, ErrPartnerApplicationDecided) {
+		t.Fatal("approval after direct enrollment", err)
 	}
 	if other, err := s.PartnerApplicationsFor(ctx, "pb"); err != nil || other[0].Status != PartnerApplicationInReview {
 		t.Fatal("another account's application changed", other, err)

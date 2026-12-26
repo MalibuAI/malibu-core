@@ -1016,6 +1016,17 @@ class ProdComposeTest(unittest.TestCase):
                     self.assertEqual(ok["quotas"]["github_signup_accounts_per_ip_per_day"], 5)
                     self.assertEqual(ok["quotas"]["google_signup_accounts_per_ip_per_day"], 5)
 
+    def test_prod_and_standby_auto_routing_enabled(self) -> None:
+        for path in (ctc.DEFAULT_PROD_COMPOSE, ctc.DEFAULT_STANDBY_COMPOSE):
+            with self.subTest(compose=path.name):
+                doc = yaml.safe_load(path.read_text())
+                tmpl = doc["x-malibu-templates"]["gateway_yaml"]
+                rendered = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+                rendered = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", rendered)
+                ok = yaml.safe_load(rendered + "  models:\n    - id: sample\n      upstream_id: sample\n")
+                self.assertIs(ok["router_backend"]["auto_routing_enabled"], True)
+                self.assertEqual(len(ok["router_backend"]["models"]), 1)
+
     def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
         old = "  image_max_concurrency: 16\n"
         for new in ("", "  image_max_concurrency: 4\n", "  image_max_concurrency: 15\n",

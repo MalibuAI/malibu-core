@@ -476,7 +476,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "fe5e1742dc6c36d37d88153ec79527f291b1ff171f88b2637c67a57cdb2e4136"
+PROD_CANONICAL_SHA256 = "a62c4e4f88bb7c2b8b971ac37221ad512da345b746291d606d4814b3a7df6bbc"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1941,7 +1941,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "af3c9e55c8a0784fdd7cb867d2c4e43f08fa565f85f287ade63b85ebbfccab10"
+STANDBY_CANONICAL_SHA256 = "915c69a2c1757fb621989396a846313fb7583d661fc13dc5152006907e7b35c6"
 
 
 def prod_is_attested(services: Any) -> bool:

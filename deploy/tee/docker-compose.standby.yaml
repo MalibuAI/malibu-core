@@ -205,6 +205,11 @@ x-malibu-templates:
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
       video_input_reference_max_total_bytes: 67108864
+      # Layer 2 cross-model auto-routing (SPEC-006-R044). Gated dynamically by
+      # relay auto_routing_mode (off | shadow | live) so rollout and rollback
+      # require no CVM compose_hash rotation.
+      # Measured here: config-init drops it from ROUTER_BACKEND_MODELS_YAML_B64.
+      auto_routing_enabled: true
 
   caddyfile: &caddyfile_template |
     {
@@ -295,6 +300,7 @@ services:
         if grep -q '@@' /tmp/models.yaml; then fail "placeholder token in models fragment"; fi
         if grep -Eq '^[^ ]' /tmp/models.yaml; then fail "models fragment must be indented under router_backend"; fi
         if grep -Eq '^ *image_max_concurrency *:' /tmp/models.yaml; then sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml; echo "config-init: dropped image_max_concurrency from the models fragment (the measured template sets it)"; fi
+        if grep -Eq '^ *auto_routing_enabled *:' /tmp/models.yaml; then sed -i '/^ *auto_routing_enabled *:/d' /tmp/models.yaml; echo "config-init: dropped auto_routing_enabled from the models fragment (the measured template sets it)"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
           -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
           -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \

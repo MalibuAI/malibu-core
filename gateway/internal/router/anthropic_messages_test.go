@@ -3388,6 +3388,9 @@ func TestAnthropicMessagesTruncatedJSONValidationAndNonStreamingLengthParity(t *
 func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 	var upstreamBody string
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v1/chat/completions" {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","data":[]}`), nil
+		}
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Fatalf("read upstream body: %v", err)
@@ -3420,6 +3423,9 @@ func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 		resp := postAnthropicMessages(t, h, key, body, nil)
 		if resp.Code != http.StatusOK {
 			t.Fatalf("/v1/messages status=%d want 200 body=%s", resp.Code, resp.Body.String())
+		}
+		if upstreamBody == "" {
+			t.Fatal("expected upstream request body to be captured")
 		}
 		if strings.Contains(upstreamBody, "citations") {
 			t.Fatalf("forwarded OpenAI payload must omit citations, got: %s", upstreamBody)
@@ -3485,9 +3491,11 @@ func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 		if hints == nil {
 			t.Fatal("expected native hints to be extracted")
 		}
-		rawHints := map[string]any{
-			"system": hints.systemBlocks,
-			"msgs":   hints.msgCacheControls,
+		if len(hints.systemBlocks) != 1 {
+			t.Fatalf("len(systemBlocks)=%d want 1", len(hints.systemBlocks))
+		}
+		if len(hints.msgCacheControls) != 2 {
+			t.Fatalf("len(msgCacheControls)=%d want 2", len(hints.msgCacheControls))
 		}
 		out := map[string]any{
 			"messages": []map[string]any{
@@ -3505,9 +3513,12 @@ func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 		if strings.Contains(string(encodedOut), "citations") {
 			t.Fatalf("native Claude payload must omit citations, got: %s", string(encodedOut))
 		}
+		if !strings.Contains(string(encodedOut), "cited reply") || !strings.Contains(string(encodedOut), "cache_control") {
+			t.Fatalf("native Claude payload must preserve text and cache_control, got: %s", string(encodedOut))
+		}
 		for _, b := range hints.systemBlocks {
 			if _, has := b["citations"]; has {
-				t.Fatalf("system native hint retained citations: %v (raw=%v)", b, rawHints)
+				t.Fatalf("system native hint retained citations: %v", b)
 			}
 		}
 		for idx, h := range hints.msgCacheControls {
@@ -3520,10 +3531,10 @@ func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 	})
 
 	t.Run("assistant_empty_and_null_citations_accepted", func(t *testing.T) {
-		for _, citeVal := range []string{`[]`, `null`} {
+		for _, citeVal := range []string{`[]`, `null`, `  null `} {
 			body := `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"messages":[` +
 				`{"role":"user","content":"hi"},` +
-				`{"role":"assistant","content":[{"type":"text","text":"prev","citations":` + citeVal + `}]},` +
+				`{"role":" assistant ","content":[{"type":"text","text":"prev","citations":` + citeVal + `}]},` +
 				`{"role":"user","content":"next"}]}`
 			assertAccepted(t, body)
 		}
@@ -3539,6 +3550,8 @@ func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 			{"object", `{"enabled":true}`, "messages[1].content[0].citations must be an array of objects"},
 			{"array_string", `["not-an-object"]`, "messages[1].content[0].citations[0] must be an object"},
 			{"array_null", `[null]`, "messages[1].content[0].citations[0] must be an object"},
+			{"array_nested", `[[]]`, "messages[1].content[0].citations[0] must be an object"},
+			{"array_number", `[1]`, "messages[1].content[0].citations[0] must be an object"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				body := `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"messages":[` +
@@ -3559,14 +3572,24 @@ func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 				{"role":"system","content":[{"type":"text","text":"mid sys","citations":null}]},
 				{"role":"user","content":[{"type":"text","text":"hi","citations":null}]},
 				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}]},
-				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"ok","citations":null}]}]}
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+					{"type":"text","text":"ok","citations":null},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+				]}]}
 			]
 		}`
 		assertAccepted(t, body)
 	})
 
 	t.Run("non_assistant_non_null_citations_rejected", func(t *testing.T) {
-		for _, val := range []string{`{"enabled":true}`, `[{"type":"char_location"}]`, `[]`} {
+		for _, tcVal := range []struct {
+			label string
+			val   string
+		}{
+			{"object", `{"enabled":true}`},
+			{"array_obj", `[{"type":"char_location"}]`},
+			{"empty_array", `[]`},
+		} {
 			cases := []struct {
 				name string
 				body string
@@ -3574,29 +3597,29 @@ func TestAnthropicMessagesTextBlockCitations(t *testing.T) {
 			}{
 				{
 					name: "user",
-					body: `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hi","citations":` + val + `}]}]}`,
+					body: `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hi","citations":` + tcVal.val + `}]}]}`,
 					want: "messages[0].content[0].citations is not supported",
 				},
 				{
 					name: "top_system",
-					body: `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"system":[{"type":"text","text":"sys","citations":` + val + `}],"messages":[{"role":"user","content":"hi"}]}`,
+					body: `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"system":[{"type":"text","text":"sys","citations":` + tcVal.val + `}],"messages":[{"role":"user","content":"hi"}]}`,
 					want: "system[0].citations is not supported",
 				},
 				{
 					name: "role_system",
-					body: `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"messages":[{"role":"system","content":[{"type":"text","text":"sys","citations":` + val + `}]},{"role":"user","content":"hi"}]}`,
+					body: `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"messages":[{"role":"system","content":[{"type":"text","text":"sys","citations":` + tcVal.val + `}]},{"role":"user","content":"hi"}]}`,
 					want: "messages[0].content[0].citations is not supported",
 				},
 				{
 					name: "tool_result",
 					body: `{"model":"claude-3-5-sonnet-latest","max_tokens":16,"messages":[` +
 						`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}]},` +
-						`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"ok","citations":` + val + `}]}]}]}`,
+						`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"ok","citations":` + tcVal.val + `}]}]}]}`,
 					want: "messages[1].content[0].content[0].citations is not supported",
 				},
 			}
 			for _, tc := range cases {
-				t.Run(tc.name+"_"+val, func(t *testing.T) {
+				t.Run(tc.name+"_"+tcVal.label, func(t *testing.T) {
 					assertRejected(t, tc.body, tc.want)
 				})
 			}

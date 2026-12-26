@@ -67,16 +67,6 @@ func (s *Server) handleFlopProxy(w http.ResponseWriter, r *http.Request) {
 	s.proxyAuthenticatedFlopRoute(w, r, expectedMethod, route, rawBody)
 }
 
-func readBoundedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
-	if err != nil {
-		drainIfMaxBytesExceeded(w, r, err, maxBytes+1)
-		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
-		return nil, false
-	}
-	return raw, true
-}
-
 func (s *Server) proxyAuthenticatedFlopRoute(w http.ResponseWriter, r *http.Request, method, route string, rawBody []byte) {
 	validation, ok := s.rejectEphemeralTokensForBilling(w, r)
 	if !ok {

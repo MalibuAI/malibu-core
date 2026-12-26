@@ -76,11 +76,8 @@ func (s *Server) proxyPromoRequest(w http.ResponseWriter, r *http.Request, metho
 func (s *Server) forwardPromoUpstream(w http.ResponseWriter, r *http.Request, method, upstreamPath, accountID string, readBody bool) {
 	var body []byte
 	if readBody {
-		var err error
-		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, promoValidateMaxBody))
-		if err != nil {
-			drainIfMaxBytesExceeded(w, r, err, promoValidateMaxBody+1)
-			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		var ok bool
+		if body, ok = readBoundedBody(w, r, promoValidateMaxBody); !ok {
 			return
 		}
 	}

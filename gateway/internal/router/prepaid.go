@@ -36,6 +36,8 @@ const (
 	prepaidMarker = "prepaid"
 
 	prepaidTopUpTimeout = 75 * time.Second
+
+	prepaidAccountMaxBody = 4 << 10
 )
 
 func isPrepaidAccount(accountID string) bool {
@@ -95,10 +97,8 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	var reqBody []byte
 	if forwardBody {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, affiliateProxyMaxBody))
-		if err != nil {
-			drainIfMaxBytesExceeded(w, r, err, affiliateProxyMaxBody+1)
-			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		raw, ok := readBoundedBody(w, r, affiliateProxyMaxBody)
+		if !ok {
 			return
 		}
 		reqBody = raw
@@ -854,7 +854,12 @@ func (s *Server) handlePrepaidAccount(w http.ResponseWriter, r *http.Request) {
 		FirstClickAt string `json:"first_click_at"`
 	}
 	if r.Body != nil {
-		raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+		// A body that did not arrive whole must not create an account: the
+		// client would send the request again and get a second one.
+		raw, ok := readBoundedBody(w, r, prepaidAccountMaxBody)
+		if !ok {
+			return
+		}
 		if len(strings.TrimSpace(string(raw))) > 0 {
 			_ = json.Unmarshal(raw, &optRef)
 		}

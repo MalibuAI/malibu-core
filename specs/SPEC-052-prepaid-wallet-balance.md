@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.12.0
+**Version:** 0.12.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -110,7 +110,9 @@ optional `base_hd` watch-only BIP-44 Base USDC address metadata
 `min_confirmations`, `min_deposit_usdt`, `min_deposit_units`) as specified in
 **SPEC-053-R006**.
 `POST /v1/balance/account` issues an API key without a sign-in. It counts toward
-the SPEC-006 signup limit and closes with signup. Such an account has no free quota, and its key is the only way to
+the SPEC-006 signup limit and closes with signup. Its body is optional, but one
+that is over 4 KiB, times out or is cut short is refused (SPEC-006 §17.1) and
+creates no account. Such an account has no free quota, and its key is the only way to
 its balance. The key is issued before any payment and never in exchange for a
 wallet signature, so nobody can reach a balance by having a buyer sign something.
 The coordinator's internal routes MUST accept only the gateway's service
@@ -545,6 +547,8 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.12.1 - SPEC-052-R005: `POST /v1/balance/account` refuses a body that is over
+  4 KiB, times out or is cut short, and creates no account for it.
 - 0.12.0 - SPEC-052-R008: 4 failed card payments that the buyer started within 24 hours pause new card checkouts for 24 hours (`card_payments_paused`) and close the open ones. New table `card_payment_failures`.
 - 0.11.1 - SPEC-052-R008: an operator card block (SPEC-005 §2.1g) removes the card rail for one account and refuses card payments with `card_payments_disabled`.
 - 0.11.0 - SPEC-052-R008: started top-ups reserve their amount in the limits, checkout sessions last 35 minutes and their `Idempotency-Key` names one amount and an account's unpaid ones are replaced when needed; an operator can release a disputed card for an account; Unlimited subscription disputes name their card; one refusal code, `stripe_account_frozen`, for checkout and auto-recharge.

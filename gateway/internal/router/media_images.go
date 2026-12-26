@@ -189,9 +189,16 @@ type imageRequestError struct {
 	msg    string
 	// written means the response was already written.
 	written bool
+	// readErr is set when the request body could not be read. A timeout is
+	// then written as 408 request_body_timeout instead of the fields above.
+	readErr error
 }
 
 func (e *imageRequestError) write(w http.ResponseWriter) {
+	if e.readErr != nil {
+		writeRequestBodyReadErrorWith(w, writeError, e.readErr, e.code, e.msg)
+		return
+	}
 	writeError(w, e.status, e.typ, e.code, e.msg)
 }
 
@@ -471,8 +478,14 @@ type imageGenerationBody struct {
 func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request, accountID string) (imageJob, *imageRequestError) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, imageGenerationsMaxBody))
 	if err != nil {
-		drainIfMaxBytesExceeded(w, r, err, imageGenerationsMaxBody+1)
-		return imageJob{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: "Request body too large"}
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			drainOversizeRequestBody(w, r.Body, imageGenerationsMaxBody+1)
+			return imageJob{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: "Request body too large"}
+		}
+		reqErr := badImageRequest("request body could not be read")
+		reqErr.readErr = err
+		return imageJob{}, reqErr
 	}
 	var body imageGenerationBody
 	dec := json.NewDecoder(bytes.NewReader(raw))

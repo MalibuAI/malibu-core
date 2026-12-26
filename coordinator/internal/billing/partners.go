@@ -150,7 +150,7 @@ func validPartnerTerms(bps, termDays int, notes string) bool {
 // default affiliate codes.
 func NormalizePartnerCode(raw string) (string, error) {
 	code, err := NormalizeReferralCode(raw)
-	if err != nil || partnerGeneratedCodePattern.MatchString(code) {
+	if err != nil || code == "channel" || partnerGeneratedCodePattern.MatchString(code) {
 		return "", ErrPartnerInvalid
 	}
 	return code, nil

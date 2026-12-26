@@ -103,11 +103,23 @@ func mountPartnersAdmin(ctx context.Context, mux *http.ServeMux, cfg *config.Con
 		log.Error().Err(err).Msg("partner program not mounted: indexes failed")
 		return
 	}
+	wholesale := make([]billing.PartnerWholesaleAccountSpec, len(cfg.Partners.WholesaleAccounts))
+	for i, w := range cfg.Partners.WholesaleAccounts {
+		wholesale[i] = billing.PartnerWholesaleAccountSpec{
+			AccountID:               w.AccountID,
+			Label:                   w.Label,
+			Notes:                   w.Notes,
+			RebateModel:             w.RebateModel,
+			RebateMinMonthlyCredits: w.RebateMinMonthlyCredits,
+			RebateBps:               w.RebateBps,
+		}
+	}
 	h := plansapi.NewPartnersAdminHandler(plansapi.PartnersAdminDeps{
-		OperatorKey:      cfg.Auth.OperatorKey,
-		Store:            billingStore,
-		PayableAfterDays: cfg.Partners.PayableAfterDaysOrDefault(),
-		Logger:           log,
+		OperatorKey:       cfg.Auth.OperatorKey,
+		Store:             billingStore,
+		PayableAfterDays:  cfg.Partners.PayableAfterDaysOrDefault(),
+		WholesaleAccounts: wholesale,
+		Logger:            log,
 	})
 	mux.Handle(plansapi.AdminPartnersPath, h)
 	mux.Handle(plansapi.AdminPartnersPath+"/", h)

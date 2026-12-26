@@ -16,6 +16,7 @@ import (
 //
 //	GET   /admin/partners                       list
 //	POST  /admin/partners                       create
+//	GET   /admin/partners/channel               read-only channel rollup
 //	PATCH /admin/partners/{code}                change terms
 //	GET   /admin/partners/{code}/statement      funnel + monthly share
 //	POST  /admin/partners/{code}/reconcile      attribute new accounts now (all partners)
@@ -24,11 +25,12 @@ const AdminPartnersPath = "/admin/partners"
 
 // PartnersAdminDeps injects coordinator dependencies.
 type PartnersAdminDeps struct {
-	OperatorKey      string
-	Store            *billing.Store
-	PayableAfterDays int
-	Logger           zerolog.Logger
-	Now              func() time.Time
+	OperatorKey       string
+	Store             *billing.Store
+	PayableAfterDays  int
+	WholesaleAccounts []billing.PartnerWholesaleAccountSpec
+	Logger            zerolog.Logger
+	Now               func() time.Time
 }
 
 // PartnersAdminHandler serves AdminPartnersPath.
@@ -89,6 +91,10 @@ func (h *PartnersAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		h.list(w, r)
 	case len(parts) == 0 && r.Method == http.MethodPost:
 		h.create(w, r)
+	case len(parts) == 1 && parts[0] == "channel" && r.Method == http.MethodGet:
+		h.channel(w, r)
+	case len(parts) == 1 && parts[0] == "channel":
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 	case len(parts) == 1 && r.Method == http.MethodPatch:
 		h.update(w, r, parts[0])
 	case len(parts) == 2 && parts[1] == "statement" && r.Method == http.MethodGet:
@@ -150,6 +156,52 @@ func (h *PartnersAdminHandler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"partners": ps})
+}
+
+func (h *PartnersAdminHandler) channel(w http.ResponseWriter, r *http.Request) {
+	merged := make([]billing.PartnerWholesaleAccountSpec, 0, len(h.deps.WholesaleAccounts))
+	seen := make(map[string]struct{}, len(h.deps.WholesaleAccounts))
+	for _, spec := range h.deps.WholesaleAccounts {
+		id := strings.TrimSpace(spec.AccountID)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		merged = append(merged, spec)
+	}
+	if rawVals, ok := r.URL.Query()["wholesale_accounts"]; ok {
+		for _, raw := range rawVals {
+			if raw == "" {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+				return
+			}
+			for _, tok := range strings.Split(raw, ",") {
+				if tok == "" || !billing.ValidateWholesaleAccountID(tok) {
+					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts query parameter")
+					return
+				}
+				if _, dup := seen[tok]; dup {
+					continue
+				}
+				seen[tok] = struct{}{}
+				merged = append(merged, billing.PartnerWholesaleAccountSpec{AccountID: tok})
+			}
+		}
+	}
+	if len(merged) > billing.PartnerChannelMaxWholesaleAccounts {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Too many wholesale_accounts (max 50)")
+		return
+	}
+	overview, err := h.deps.Store.PartnerChannelSummary(r.Context(), merged, h.deps.Now())
+	if err != nil {
+		if errors.Is(err, billing.ErrPartnerChannelInvalidWholesale) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wholesale_account", "Invalid wholesale_accounts configuration or query parameter")
+			return
+		}
+		h.fail(w, err, "channel")
+		return
+	}
+	writeJSON(w, http.StatusOK, overview)
 }
 
 func (h *PartnersAdminHandler) create(w http.ResponseWriter, r *http.Request) {

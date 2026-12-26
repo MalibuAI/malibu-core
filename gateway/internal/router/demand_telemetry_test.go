@@ -502,7 +502,7 @@ func TestDemandTelemetryKnowsGLM53FlashIdentities(t *testing.T) {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"z-ai/glm-5.3-flashy", "zai-org/glm-5.3"} {
+	for _, model := range []string{"z-ai/glm-5.3-flashy", "z-ai/glm-5.3-flashxx", "glm-5.3-flashxx", "zai-org/glm-5.3"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}

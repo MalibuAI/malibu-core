@@ -2059,7 +2059,7 @@ func TestValidDemandModelIDKnowsGLM53FlashIdentities(t *testing.T) {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"z-ai/glm-5.3-flashy", "zai-org/glm-5.3",
+	for _, model := range []string{"z-ai/glm-5.3-flashy", "z-ai/glm-5.3-flashxx", "glm-5.3-flashxx", "zai-org/glm-5.3",
 		"deepseek/deepseek-v4-flash-abliteratedx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)

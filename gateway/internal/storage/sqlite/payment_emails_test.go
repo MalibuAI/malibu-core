@@ -45,7 +45,13 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 		t.Fatalf("stale has: %v %v", has, err)
 	}
 	if ok, err := s.ClaimPaymentEmail(ctx, stale, tmpl, "acct_1", "2026-12-26", now); err != nil || !ok {
-		t.Fatalf("stale reclaim: %v %v", ok, err)
+		t.Fatalf("stale reclaim 2: %v %v", ok, err)
+	}
+	if ok, err := s.ClaimPaymentEmail(ctx, stale, tmpl, "acct_1", "2026-12-26", now.Add(11*time.Minute)); err != nil || !ok {
+		t.Fatalf("stale reclaim 3: %v %v", ok, err)
+	}
+	if ok, err := s.ClaimPaymentEmail(ctx, stale, tmpl, "acct_1", "2026-12-26", now.Add(22*time.Minute)); err != nil || ok {
+		t.Fatalf("stale reclaim must stop after max attempts: %v %v", ok, err)
 	}
 	if err := s.FinishPaymentEmail(ctx, id, tmpl, "bogus", "", now); err == nil {
 		t.Fatal("expected invalid status error")

@@ -355,28 +355,32 @@ func (s *Store) QuotaRefillStillEligible(ctx context.Context, accountID string) 
 	return err == nil, err
 }
 
-// paymentEmailClaimStaleAfter is how long an in-flight 'claimed' row (crash
-// between ClaimPaymentEmail and FinishPaymentEmail) waits before another poll
-// may re-claim it; Resend's 24h Idempotency-Key prevents duplicate delivery.
-const paymentEmailClaimStaleAfter = 10 * time.Minute
+// paymentEmailClaimStaleAfter is how long an in-flight 'claimed' row waits
+// before another poll may re-claim it (up to paymentEmailMaxAttempts total).
+const (
+	paymentEmailClaimStaleAfter = 10 * time.Minute
+	paymentEmailMaxAttempts     = 3
+)
 
 // ClaimPaymentEmail takes the per-payment send lock for (eventID, template) by
-// inserting a log row with status='claimed' (or atomically re-claiming a stale
+// inserting status='claimed' (attempts=1), or atomically re-claiming a stale
 // 'claimed' row older than paymentEmailClaimStaleAfter with empty
-// provider_message_id). Sent, skipped, and terminal failed rows never re-claim.
+// provider_message_id and attempts < paymentEmailMaxAttempts.
 func (s *Store) ClaimPaymentEmail(ctx context.Context, eventID, template, accountID, dayUTC string, now time.Time) (bool, error) {
 	nowUTC := now.UTC()
 	staleBefore := encodeTime(nowUTC.Add(-paymentEmailClaimStaleAfter))
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO payment_email_log(event_id, template, account_id, day_utc, status, created_at)
-		VALUES(?, ?, ?, ?, 'claimed', ?)
+		INSERT INTO payment_email_log(event_id, template, account_id, day_utc, status, attempts, created_at)
+		VALUES(?, ?, ?, ?, 'claimed', 1, ?)
 		ON CONFLICT(event_id, template) DO UPDATE SET
 			status = 'claimed',
+			attempts = payment_email_log.attempts + 1,
 			created_at = excluded.created_at
 		WHERE payment_email_log.status = 'claimed'
 		  AND payment_email_log.provider_message_id = ''
+		  AND payment_email_log.attempts < ?
 		  AND payment_email_log.created_at <= ?`,
-		eventID, template, accountID, dayUTC, encodeTime(nowUTC), staleBefore)
+		eventID, template, accountID, dayUTC, encodeTime(nowUTC), paymentEmailMaxAttempts, staleBefore)
 	if err != nil {
 		return false, err
 	}

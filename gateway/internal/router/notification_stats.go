@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -77,6 +78,8 @@ func (s *Server) handleNotificationStats(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		rows = append(rows, pRows...)
+	} else {
+		slog.Warn("notification stats: store does not implement PaymentEmailCounts")
 	}
 	days := make([]notificationStatsDay, notificationStatsDays)
 	index := make(map[string]int, notificationStatsDays)

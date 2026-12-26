@@ -3,7 +3,6 @@ package billing
 import (
 	"context"
 	"fmt"
-	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -217,7 +216,7 @@ func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper 
 			break
 		}
 		if batch == maxPaymentScanBatches-1 {
-			log.Printf("payment emails: prepaid scan reached %d-batch cap (collected=%d)", maxPaymentScanBatches, len(out))
+			return nil, fmt.Errorf("payment emails: prepaid scan exceeded %d-batch cap", maxPaymentScanBatches)
 		}
 		hasRaw, rawTS, rawPayer, rawNonce = 1, lastTS, lastPayer, lastNonce
 	}
@@ -258,7 +257,7 @@ func scanKeysetPlans(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper st
 			break
 		}
 		if batch == maxPaymentScanBatches-1 {
-			log.Printf("payment emails: plans scan reached %d-batch cap (collected=%d)", maxPaymentScanBatches, len(out))
+			return nil, fmt.Errorf("payment emails: plans scan exceeded %d-batch cap", maxPaymentScanBatches)
 		}
 		hasRaw, rawTS, rawID = 1, lastTS, lastID
 	}
@@ -300,7 +299,7 @@ func scanKeysetUnlimited(ctx context.Context, db allowanceDB, sqlCutoff, sqlUppe
 			break
 		}
 		if batch == maxPaymentScanBatches-1 {
-			log.Printf("payment emails: unlimited scan reached %d-batch cap (collected=%d)", maxPaymentScanBatches, len(out))
+			return nil, fmt.Errorf("payment emails: unlimited scan exceeded %d-batch cap", maxPaymentScanBatches)
 		}
 		hasRaw, rawTS, rawInv = 1, lastTS, lastInv
 	}

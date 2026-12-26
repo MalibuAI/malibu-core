@@ -65,7 +65,10 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(ctx); err != nil {
-			logger.Fatalf("flop-bridge graceful shutdown error: %v", err)
+			logger.Printf("flop-bridge graceful HTTP shutdown error: %v", err)
+		}
+		if err := srvHandler.Close(ctx); err != nil {
+			logger.Fatalf("flop-bridge pool shutdown error: %v", err)
 		}
 	}
 }

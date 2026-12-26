@@ -277,6 +277,34 @@ func TestHardGatesAndWashExclusion(t *testing.T) {
 		t.Fatal("expected strict policy to reject lowered congestion floors")
 	}
 
+	// DefaultScoringPolicy (v2) trusts authoritative on-chain leaseActive && capGflops >= 25000
+	// even when Firstset reports calibration.verifiedJobs == 0; StrictScoringPolicy (v1) rejects < 8 jobs.
+	calZero := pm
+	calZeroRaw := validSnapshotMiner(addr, "https://198-51-100-20.sslip.io")
+	calZeroRaw.Calibration = &SnapshotCalibration{
+		LeaseActive:     true,
+		VerifiedJobs:    0,
+		CapGflopsPerSec: 169354,
+	}
+	calZero.Raw = calZeroRaw
+	if g := EvaluateHardGatesWithPolicy(calZero, nil, 0, DefaultScoringPolicy()); !g.Eligible {
+		t.Fatalf("expected v2 default policy to accept leaseActive=true, verifiedJobs=0, capGflops=169354, got %+v", g)
+	}
+	if g := EvaluateHardGatesWithPolicy(calZero, nil, 0, StrictScoringPolicy()); g.Eligible {
+		t.Fatalf("expected v1 strict policy to reject verifiedJobs=0, got %+v", g)
+	}
+	calZeroInactive := calZero
+	calZeroInactiveRaw := calZeroRaw
+	calZeroInactiveRaw.Calibration = &SnapshotCalibration{
+		LeaseActive:     false,
+		VerifiedJobs:    0,
+		CapGflopsPerSec: 169354,
+	}
+	calZeroInactive.Raw = calZeroInactiveRaw
+	if g := EvaluateHardGatesWithPolicy(calZeroInactive, nil, 0, DefaultScoringPolicy()); g.Eligible {
+		t.Fatalf("expected v2 default policy to reject leaseActive=false even with capGflops=169354, got %+v", g)
+	}
+
 	// Sybil exclusion always hard-rejects and marks WashExcluded; when ALSO internally
 	// wash-flagged, InternalWashFlagged must still be true so routing weights stay 0.0.
 	syb := pm

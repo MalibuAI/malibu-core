@@ -9,7 +9,9 @@ import {
   BoundedDirectError,
   createBoundedDirectRuntime,
   parseSignedOfferRow,
+  wrapComputeChannelTx,
 } from "./bounded_runtime.mjs";
+import { createPoolWorker } from "./pool_worker.mjs";
 import {
   checkFeeMultiplier,
   checkSpendableBalance,
@@ -1500,4 +1502,241 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
   );
   await badHeader.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" }, { signer: "ext" });
   assert.deepEqual(badHeader.captured[0].opts, { tip: 70_000_000_000_000_000n, signer: "ext" });
+});
+
+test("wrapComputeChannelTx signAsync injects dynamic tip under >=10x preserving mortal params and skipping local delegate", async () => {
+  const makeSignAsyncApi = ({ multiplier, refTime }) => {
+    const calls = [];
+    const makeTx = () => ({
+      paymentInfo: async () => ({ weight: { refTime: { toString: () => String(refTime) } } }),
+      signAndSend: async () => {},
+      signAsync: async (account, opts) => {
+        calls.push({ account, opts });
+        return "0xsigned";
+      },
+    });
+    const api = {
+      rpc: {
+        chain: {
+          getFinalizedHead: async () => "0xfinhash",
+          getHeader: async () => ({ number: { toString: () => "100" } }),
+        },
+        system: { accountNextIndex: async () => 7 },
+      },
+      query: {
+        transactionPayment: { nextFeeMultiplier: async () => multiplier },
+      },
+      tx: {
+        computeChannel: {
+          openChannelWithOffer: makeTx,
+          topUpEscrow: makeTx,
+        },
+      },
+    };
+    return { api, calls };
+  };
+
+  // High congestion (>=10x): injects tip while preserving nonce, blockHash, era, signer.
+  const high = makeSignAsyncApi({ multiplier: 100n * 10n ** 18n, refTime: 10_000_000_000n });
+  wrapComputeChannelTx(high.api, { address: "5Addr" });
+  const era64 = { isMortalEra: true, asMortalEra: { period: { toString: () => "64" } } };
+  await high.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "12", blockHash: "0xabc", era: era64, signer: "ext" });
+  assert.equal(high.calls.length, 1);
+  assert.equal(high.calls[0].opts.nonce, "12");
+  assert.equal(high.calls[0].opts.blockHash, "0xabc");
+  assert.equal(high.calls[0].opts.era, era64);
+  assert.equal(high.calls[0].opts.signer, "ext");
+  assert.ok(high.calls[0].opts.tip >= 70_000_000_000_000_000n);
+  assert.ok(high.calls[0].opts.tip <= 450_000_000_000_000_000n);
+
+  // topUpEscrow also receives tip under >=10x congestion.
+  await high.api.tx.computeChannel
+    .topUpEscrow("c", 10n)
+    .signAsync("5Addr", { nonce: "13", blockHash: "0xdef", era: era64 });
+  assert.ok(high.calls[1].opts.tip >= 70_000_000_000_000_000n);
+
+  // Local delegate mode (32-block era) is never altered.
+  const era32 = { isMortalEra: true, asMortalEra: { period: { toString: () => "32" } } };
+  await high.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "14", blockHash: "0x123", era: era32 });
+  assert.equal(high.calls[2].opts.tip, undefined);
+
+  // Explicit caller tip is preserved verbatim.
+  await high.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "15", blockHash: "0x456", era: era64, tip: 42n });
+  assert.equal(high.calls[3].opts.tip, 42n);
+
+  // Low fee multiplier (<10x) leaves options unchanged.
+  const low = makeSignAsyncApi({ multiplier: 1_500_000_000_000_000_000n, refTime: 10_000_000_000n });
+  wrapComputeChannelTx(low.api, { address: "5Addr" });
+  const lowOpts = { nonce: "1", blockHash: "0x001", era: era64 };
+  await low.api.tx.computeChannel.openChannelWithOffer("x").signAsync("5Addr", lowOpts);
+  assert.equal(low.calls[0].opts.tip, undefined);
+});
+
+test("pool_worker reuses sessions, rolls over at maxTurns, evicts idle/LRU/failures, and shuts down cleanly", async () => {
+  let clock = 1_000;
+  let opened = 0;
+  let closed = 0;
+  let disconnected = false;
+  let failNextTurn = false;
+  const openConfigs = [];
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-test-"));
+
+  try {
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+            },
+          },
+          disconnect: async () => {
+            disconnected = true;
+          },
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async (cfg) => {
+            openConfigs.push(cfg);
+            const id = ++opened;
+            return {
+              turn: async (_env, opts) => {
+                if (failNextTurn) {
+                  failNextTurn = false;
+                  throw new Error("miner rejected turn");
+                }
+                opts.onText?.(`reply-${id}`);
+                return {
+                  channelId: `0x${String(id).padStart(64, "0")}`,
+                  receipt: { promptTokens: 4, completionTokens: 2, gn: 10, finishReason: "stop" },
+                };
+              },
+              close: async () => {
+                closed += 1;
+              },
+            };
+          },
+        },
+        FileSpendJournal: class FakeJournal {},
+        FlopChainSubmitter: class FakeSubmitter {},
+      },
+    };
+
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      now: () => clock,
+      journalFactory: () => ({}),
+      submitterFactory: () => ({}),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 0,
+      }),
+    });
+
+    const initRes = await worker.handle({
+      id: 1,
+      op: "init",
+      config: {
+        network: "local",
+        rpcUrl: "ws://127.0.0.1:9944",
+        journalDir: tmpDir,
+        maxFeeMultiplier: 1.5,
+        balanceFloorFlop: 10,
+        timeoutSeconds: 15,
+        windowSeconds: 1800,
+        minOfferWindowSeconds: 600,
+        maxLockSeconds: 3600,
+        maxChannelFlop: 10,
+        budgetFlop: 100,
+        idleTtlSeconds: 10,
+        maxTurnsPerSession: 2,
+        maxSessions: 2,
+      },
+    });
+    assert.equal(initRes.ok, true);
+
+    const turnMsg = (id, miner, model = "qwen/qwen3-14b") => ({
+      id,
+      op: "turn",
+      requestId: `r-${id}`,
+      miner,
+      endpoint: "https://miner.example.invalid",
+      model,
+      escrowFlop: 5,
+      maxTokens: 128,
+      chat: { messages: [{ role: "user", content: "hi" }] },
+    });
+
+    // Turn 1 opens session #1 with walletEvidence explicitly disabled.
+    const t1 = await worker.handle(turnMsg(2, "5M1"));
+    assert.equal(t1.ok, true);
+    assert.equal(t1.reused, false);
+    assert.equal(t1.session_turns, 1);
+    assert.equal(openConfigs[0].walletEvidence, false);
+
+    // Turn 2 reuses session #1 and rolls over (closes) upon reaching maxTurnsPerSession=2.
+    clock += 1_000;
+    const t2 = await worker.handle(turnMsg(3, "5M1"));
+    assert.equal(t2.ok, true);
+    assert.equal(t2.reused, true);
+    assert.equal(t2.session_turns, 2);
+    assert.equal(closed, 1);
+    assert.equal(worker.getActiveSessions(), 0);
+
+    // LRU eviction: open 5M1 (s2), 5M2 (s3), then 5M3 (s4) evicts oldest (5M1).
+    clock += 1_000;
+    await worker.handle(turnMsg(4, "5M1"));
+    clock += 1_000;
+    await worker.handle(turnMsg(5, "5M2"));
+    clock += 1_000;
+    await worker.handle(turnMsg(6, "5M3"));
+    assert.equal(opened, 4);
+    assert.equal(closed, 2);
+    assert.equal(worker.getActiveSessions(), 2);
+
+    // Idle close: advance past idleTtlSeconds (10s) and verify status reaps both.
+    clock += 15_000;
+    const st = await worker.handle({ id: 7, op: "status" });
+    assert.equal(st.pool_active_sessions, 0);
+    assert.equal(closed, 4);
+
+    // Turn failure closes and evicts the failed session cleanly.
+    const tOpen = await worker.handle(turnMsg(8, "5M4"));
+    assert.equal(tOpen.ok, true);
+    failNextTurn = true;
+    const tFail = await worker.handle(turnMsg(9, "5M4"));
+    assert.equal(tFail.ok, false);
+    assert.equal(worker.getActiveSessions(), 0);
+    assert.equal(closed, 5);
+
+    // Explicit evict + graceful shutdown close remaining sessions and disconnect client.
+    await worker.handle(turnMsg(10, "5M5"));
+    const ev = await worker.handle({ id: 11, op: "evict", model: "qwen/qwen3-14b", miner: "5M5" });
+    assert.equal(ev.evicted, true);
+    assert.equal(closed, 6);
+
+    await worker.handle(turnMsg(12, "5M6"));
+    const sd = await worker.handle({ id: 13, op: "shutdown" });
+    assert.equal(sd.ok, true);
+    assert.equal(sd.pool_active_sessions, 0);
+    assert.equal(closed, 7);
+    assert.equal(disconnected, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

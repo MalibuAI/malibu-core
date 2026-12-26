@@ -21,12 +21,14 @@ import (
 )
 
 const (
-	maxDiscoveryBodyBytes    = 8 << 20 // 8 MiB snapshot cap
+	maxDiscoveryBodyBytes    = 16 << 20 // 16 MiB snapshot cap
 	maxOfferBodyBytes        = 256 << 10
 	maxWeightsBodyBytes      = 2 << 20
 	routingWeightsTTL        = 60 * time.Second
 	routingWeightsRetryDelay = 10 * time.Second
 	routingWeightsTimeout    = 3 * time.Second
+	sybilRetryDelay          = 30 * time.Second
+	maxSybilFallbackAge      = 1 * time.Hour
 )
 
 // Candidate represents a verified, eligible FLOP miner ready for a session.
@@ -62,8 +64,21 @@ type cachedRoutingWeights struct {
 	byPubkey  map[[32]byte]routingWeightInfo
 }
 
+type cachedFlopMesh struct {
+	fetchedAt time.Time
+	miners    []flopMeshMinerItem
+}
+
+type cachedSybilMap struct {
+	fetchedAt  time.Time
+	lastGoodAt time.Time
+	retryAt    time.Time
+	pubkeys    map[[32]byte]string
+}
+
 // Selector discovers, filters, ranks, and liveness-checks FLOP miners using
-// TensorMesh picker, Firstset catalog snapshots, and static fallbacks.
+// TensorMesh picker, Firstset catalog snapshots, FLOPMesh fleet + network-map,
+// and static fallbacks.
 type Selector struct {
 	cfg               Config
 	excludedPubkeys   map[[32]byte]struct{}
@@ -74,6 +89,8 @@ type Selector struct {
 	mu        sync.Mutex
 	badMiners map[[32]byte]badMinerEntry
 	catalog   *cachedCatalog
+	flopMesh  *cachedFlopMesh
+	sybilMap  *cachedSybilMap
 	weights   *cachedRoutingWeights
 }
 
@@ -85,7 +102,7 @@ func NewSelector(cfg Config, httpClient *http.Client) (*Selector, error) {
 	}
 	weightsClient := httpClient
 	if httpClient == nil {
-		timeout := time.Duration(max(cfg.Catalog.TimeoutSeconds, cfg.Picker.TimeoutSeconds)) * time.Second
+		timeout := time.Duration(max(cfg.Catalog.TimeoutSeconds, cfg.Picker.TimeoutSeconds, cfg.FlopMesh.TimeoutSeconds)) * time.Second
 		httpClient = NewSafeHTTPClient(timeout, cfg.Runner.AllowLoopbackMiners)
 		allowLoopbackWeights := cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.RoutingWeightsURL)
 		weightsClient = NewSafeHTTPClient(routingWeightsTimeout, allowLoopbackWeights)
@@ -122,8 +139,11 @@ func (s *Selector) ClearBad(pubkey [32]byte) {
 	delete(s.badMiners, pubkey)
 }
 
-func (s *Selector) isEligible(pub [32]byte, attempted map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo) bool {
+func (s *Selector) isEligible(pub [32]byte, attempted map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, sybil map[[32]byte]string) bool {
 	if _, excluded := s.excludedPubkeys[pub]; excluded {
+		return false
+	}
+	if _, flagged := sybil[pub]; flagged {
 		return false
 	}
 	if w, ok := weights[pub]; ok && (w.excluded || w.weight <= 0) {
@@ -136,6 +156,14 @@ func (s *Selector) isEligible(pub [32]byte, attempted map[[32]byte]struct{}, wei
 		return false
 	}
 	return true
+}
+
+// IsMinerEligible checks whether a miner pubkey is currently eligible (not
+// excluded, not Sybil-flagged, not zero-weighted, not attempted, not bad).
+func (s *Selector) IsMinerEligible(ctx context.Context, pub [32]byte, attempted map[[32]byte]struct{}) bool {
+	weights := s.getRoutingWeights(ctx)
+	sybil := s.getSybilPubkeys(ctx)
+	return s.isEligible(pub, attempted, weights, sybil)
 }
 
 func routingPriorityWeight(pub [32]byte, weights map[[32]byte]routingWeightInfo) float64 {
@@ -276,6 +304,7 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 		return nil, err
 	}
 	weights := s.getRoutingWeights(ctx)
+	sybil := s.getSybilPubkeys(ctx)
 	selected := make([]Candidate, 0, limit)
 	seenInCall := make(map[[32]byte]struct{})
 	for k := range attempted {
@@ -284,13 +313,13 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 
 	hasPrioritized := false
 	if s.cfg.Picker.IsEnabled() {
-		if cand, ok := s.pickCandidate(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights); ok {
+		if cand, ok := s.pickCandidate(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, sybil); ok {
 			selected = append(selected, cand)
 			seenInCall[cand.Pubkey] = struct{}{}
 			if routingPriorityWeight(cand.Pubkey, weights) > 1.0 {
 				hasPrioritized = true
 			}
-			if len(selected) >= limit && (len(weights) == 0 || hasPrioritized || !s.cfg.Catalog.IsEnabled()) {
+			if len(selected) >= limit && (len(weights) == 0 || hasPrioritized || (!s.cfg.Catalog.IsEnabled() && !s.cfg.FlopMesh.IsEnabled())) {
 				return selected, nil
 			}
 		}
@@ -301,9 +330,26 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 		if need < 1 {
 			need = 1
 		}
-		fromPick, err := s.selectFromFirstsetPick(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, need)
+		fromPick, err := s.selectFromFirstsetPick(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, sybil, need)
 		if err == nil {
 			for _, cand := range fromPick {
+				selected = append(selected, cand)
+				seenInCall[cand.Pubkey] = struct{}{}
+				if routingPriorityWeight(cand.Pubkey, weights) > 1.0 {
+					hasPrioritized = true
+				}
+			}
+		}
+	}
+
+	if s.cfg.FlopMesh.IsEnabled() && (len(selected) < limit || (len(weights) > 0 && !hasPrioritized)) {
+		need := limit - len(selected)
+		if need < 1 {
+			need = 1
+		}
+		fromMesh, err := s.selectFromFlopMesh(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, sybil, need)
+		if err == nil {
+			for _, cand := range fromMesh {
 				selected = append(selected, cand)
 				seenInCall[cand.Pubkey] = struct{}{}
 				if routingPriorityWeight(cand.Pubkey, weights) > 1.0 {
@@ -318,7 +364,7 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 		if need < 1 {
 			need = 1
 		}
-		fromCat, err := s.selectFromCatalog(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, need)
+		fromCat, err := s.selectFromCatalog(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, sybil, need)
 		if err == nil {
 			for _, cand := range fromCat {
 				selected = append(selected, cand)
@@ -331,7 +377,7 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 	}
 
 	if len(s.cfg.StaticMiners) > 0 && len(selected) < limit {
-		fromStatic := s.selectFromStatic(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, limit-len(selected))
+		fromStatic := s.selectFromStatic(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, sybil, limit-len(selected))
 		selected = append(selected, fromStatic...)
 	}
 
@@ -362,7 +408,7 @@ type pickerResponse struct {
 	RetryAfterSeconds int     `json:"retry_after_seconds"`
 }
 
-func (s *Selector) pickCandidate(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo) (Candidate, bool) {
+func (s *Selector) pickCandidate(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, sybil map[[32]byte]string) (Candidate, bool) {
 	escrow := s.cfg.Session.EscrowFLOP
 	resp, err := s.queryPicker(ctx, model, escrow)
 	if err != nil {
@@ -391,7 +437,7 @@ func (s *Selector) pickCandidate(ctx context.Context, model string, requestedMax
 	if err != nil {
 		return Candidate{}, false
 	}
-	if !s.isEligible(pub, seen, weights) {
+	if !s.isEligible(pub, seen, weights, sybil) {
 		return Candidate{}, false
 	}
 	endpoint, err := ValidateEndpointURL(resp.Endpoint, s.cfg.Runner.AllowLoopbackMiners)
@@ -436,6 +482,7 @@ func (s *Selector) queryPicker(ctx context.Context, model string, escrow float64
 		return pickerResponse{}, err
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", FlopBridgeUserAgent)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return pickerResponse{}, err
@@ -482,7 +529,7 @@ type firstsetPickResponse struct {
 	Fallbacks  []firstsetPickItem `json:"fallbacks"`
 }
 
-func (s *Selector) selectFromFirstsetPick(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, limit int) ([]Candidate, error) {
+func (s *Selector) selectFromFirstsetPick(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, sybil map[[32]byte]string, limit int) ([]Candidate, error) {
 	pickURL := strings.TrimSpace(s.cfg.Catalog.PickURL)
 	if pickURL == "" {
 		return nil, nil
@@ -511,6 +558,7 @@ func (s *Selector) selectFromFirstsetPick(ctx context.Context, model string, req
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", FlopBridgeUserAgent)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -550,7 +598,7 @@ func (s *Selector) selectFromFirstsetPick(ctx context.Context, model string, req
 		if _, dup := localSeen[pub]; dup {
 			continue
 		}
-		if !s.isEligible(pub, seen, weights) {
+		if !s.isEligible(pub, seen, weights, sybil) {
 			continue
 		}
 		endpoint, err := ValidateEndpointURL(item.Origin, s.cfg.Runner.AllowLoopbackMiners)
@@ -639,7 +687,7 @@ type scoredCatalogCandidate struct {
 	settled int
 }
 
-func (s *Selector) selectFromCatalog(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, limit int) ([]Candidate, error) {
+func (s *Selector) selectFromCatalog(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, sybil map[[32]byte]string, limit int) ([]Candidate, error) {
 	records, err := s.getCatalogMiners(ctx)
 	if err != nil {
 		return nil, err
@@ -650,7 +698,7 @@ func (s *Selector) selectFromCatalog(ctx context.Context, model string, requeste
 	}
 	var ranked []scoredCatalogCandidate
 	for _, rec := range records {
-		cand, score, settled, ok := s.evalCatalogRecord(rec, model, requestedMaxTokens, baseEscrowWei, maxEscrowWei, seen, weights)
+		cand, score, settled, ok := s.evalCatalogRecord(rec, model, requestedMaxTokens, baseEscrowWei, maxEscrowWei, seen, weights, sybil)
 		if !ok {
 			continue
 		}
@@ -693,7 +741,7 @@ func (s *Selector) selectFromCatalog(ctx context.Context, model string, requeste
 	return out, nil
 }
 
-func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, requestedMaxTokens int, baseEscrowWei, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo) (Candidate, float64, int, bool) {
+func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, requestedMaxTokens int, baseEscrowWei, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, sybil map[[32]byte]string) (Candidate, float64, int, bool) {
 	if !strings.EqualFold(strings.TrimSpace(rec.Status), "ok") || !rec.Active {
 		return Candidate{}, 0, 0, false
 	}
@@ -707,7 +755,7 @@ func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, reque
 	if err != nil {
 		return Candidate{}, 0, 0, false
 	}
-	if !s.isEligible(pub, seen, weights) {
+	if !s.isEligible(pub, seen, weights, sybil) {
 		return Candidate{}, 0, 0, false
 	}
 	settled := 0
@@ -797,6 +845,7 @@ func (s *Selector) getCatalogMiners(ctx context.Context) ([]catalogMinerRecord, 
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", FlopBridgeUserAgent)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -821,7 +870,370 @@ func (s *Selector) getCatalogMiners(ctx context.Context) ([]catalogMinerRecord, 
 	return snap.Miners, nil
 }
 
-func (s *Selector) selectFromStatic(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, limit int) []Candidate {
+type flexibleFloat float64
+
+func (f *flexibleFloat) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = 0
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexibleFloat(v)
+		return nil
+	}
+	var v float64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*f = flexibleFloat(v)
+	return nil
+}
+
+type flopMeshMinersEnvelope struct {
+	UpdatedAt  string              `json:"updatedAt"`
+	ReadyCount int                 `json:"readyCount"`
+	Data       []flopMeshMinerItem `json:"data"`
+}
+
+type flopMeshMinerItem struct {
+	Miner             string        `json:"miner"`
+	Endpoint          string        `json:"endpoint"`
+	Model             string        `json:"model"`
+	Ready             bool          `json:"ready"`
+	GasPaused         bool          `json:"gasPaused"`
+	SignedOffer       bool          `json:"signed_offer"`
+	CapacityFits      bool          `json:"capacity_fits"`
+	CapacityFreeSlots int           `json:"capacity_free_slots"`
+	MinEscrowFlop     flexibleFloat `json:"minEscrowFlop"`
+	InProgress        int           `json:"in_progress"`
+	LatencyMs         flexibleFloat `json:"latencyMs"`
+}
+
+type flopMeshNetworkMap struct {
+	OK        bool   `json:"ok"`
+	UpdatedAt string `json:"updatedAt"`
+	Operators []struct {
+		Operator        string  `json:"operator"`
+		PrimarySybilCid *string `json:"primarySybilCid"`
+		VOrganic        float64 `json:"vOrganic"`
+		VSybilExcluded  float64 `json:"vSybilExcluded"`
+		Miners          []struct {
+			Miner          string  `json:"miner"`
+			VOrganic       float64 `json:"vOrganic"`
+			VSybilExcluded float64 `json:"vSybilExcluded"`
+		} `json:"miners"`
+	} `json:"operators"`
+	ExcludedSybilOperators []struct {
+		Operator   string `json:"operator"`
+		IsSybil    bool   `json:"isSybil"`
+		SampleSS58 string `json:"sampleSs58"`
+	} `json:"excludedSybilOperators"`
+	ClosedLoopClusters []struct {
+		ClusterID  string `json:"clusterId"`
+		SampleSS58 string `json:"sampleSs58"`
+		TopMiners  []struct {
+			Miner string `json:"miner"`
+		} `json:"topMiners"`
+	} `json:"closedLoopClusters"`
+}
+
+// buildSybilPubkeys extracts canonical [32]byte SS58 pubkeys from FLOPMesh network-map,
+// mirroring coordinator/internal/flop/poller.go:BuildSybilExclusionSet.
+// Never matches on unauthenticated operator name strings.
+func buildSybilPubkeys(netMap *flopMeshNetworkMap) (map[[32]byte]string, error) {
+	if netMap == nil || !netMap.OK {
+		return nil, errors.New("network-map ok=false")
+	}
+	if len(netMap.ExcludedSybilOperators) == 0 && len(netMap.ClosedLoopClusters) == 0 && len(netMap.Operators) == 0 {
+		return nil, errors.New("network-map empty payload")
+	}
+	out := make(map[[32]byte]string)
+	addAddr := func(addr, reason string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		if _, pub, err := DecodeSS58(addr); err == nil {
+			if _, exists := out[pub]; !exists {
+				out[pub] = reason
+			}
+		}
+	}
+	for _, op := range netMap.ExcludedSybilOperators {
+		if !op.IsSybil {
+			continue
+		}
+		addAddr(op.SampleSS58, "excluded_sybil_operator")
+	}
+	for _, cl := range netMap.ClosedLoopClusters {
+		reason := "closed_loop_cluster"
+		if cid := strings.TrimSpace(cl.ClusterID); cid != "" {
+			reason = "closed_loop_cluster:" + cid
+		}
+		addAddr(cl.SampleSS58, reason)
+		for _, tm := range cl.TopMiners {
+			addAddr(tm.Miner, reason)
+		}
+	}
+	for _, op := range netMap.Operators {
+		opAllSybil := op.PrimarySybilCid != nil && strings.TrimSpace(*op.PrimarySybilCid) != "" && op.VOrganic == 0 && op.VSybilExcluded > 0
+		for _, m := range op.Miners {
+			if opAllSybil || (m.VSybilExcluded > 0 && m.VOrganic == 0) {
+				addAddr(m.Miner, "network_map_sybil_only")
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Selector) getSybilPubkeys(ctx context.Context) map[[32]byte]string {
+	if !s.cfg.FlopMesh.IsEnabled() {
+		return nil
+	}
+	netMapURL := strings.TrimSpace(s.cfg.FlopMesh.NetworkMapURL)
+	if netMapURL == "" {
+		return nil
+	}
+	ttl := time.Duration(s.cfg.FlopMesh.NetworkMapTTLSecs) * time.Second
+	now := s.now()
+
+	s.mu.Lock()
+	cached := s.sybilMap
+	if cached != nil && ((ttl > 0 && now.Sub(cached.fetchedAt) < ttl) || (!cached.retryAt.IsZero() && now.Before(cached.retryAt))) {
+		var out map[[32]byte]string
+		if !cached.lastGoodAt.IsZero() && now.Sub(cached.lastGoodAt) <= maxSybilFallbackAge {
+			out = cached.pubkeys
+		}
+		s.mu.Unlock()
+		return out
+	}
+	s.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.FlopMesh.TimeoutSeconds)*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, netMapURL, nil)
+	if err != nil {
+		return s.recordSybilFetchFailure(now)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", FlopBridgeUserAgent)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return s.recordSybilFetchFailure(now)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return s.recordSybilFetchFailure(now)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBodyBytes+1))
+	if err != nil || len(body) > maxDiscoveryBodyBytes {
+		return s.recordSybilFetchFailure(now)
+	}
+	var parsed flopMeshNetworkMap
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return s.recordSybilFetchFailure(now)
+	}
+	pubkeys, err := buildSybilPubkeys(&parsed)
+	if err != nil {
+		return s.recordSybilFetchFailure(now)
+	}
+	ts := s.now()
+	s.mu.Lock()
+	s.sybilMap = &cachedSybilMap{
+		fetchedAt:  ts,
+		lastGoodAt: ts,
+		pubkeys:    pubkeys,
+	}
+	s.mu.Unlock()
+	return pubkeys
+}
+
+func (s *Selector) recordSybilFetchFailure(now time.Time) map[[32]byte]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Bounded last-good fallback (1h max age); fail-open after expiry so outages never halt routing.
+	if s.sybilMap != nil && !s.sybilMap.lastGoodAt.IsZero() && now.Sub(s.sybilMap.lastGoodAt) <= maxSybilFallbackAge {
+		s.sybilMap = &cachedSybilMap{
+			fetchedAt:  s.sybilMap.fetchedAt,
+			lastGoodAt: s.sybilMap.lastGoodAt,
+			retryAt:    now.Add(sybilRetryDelay),
+			pubkeys:    s.sybilMap.pubkeys,
+		}
+		return s.sybilMap.pubkeys
+	}
+	s.sybilMap = &cachedSybilMap{
+		retryAt: now.Add(sybilRetryDelay),
+		pubkeys: nil,
+	}
+	return nil
+}
+
+func (s *Selector) getFlopMeshMiners(ctx context.Context) ([]flopMeshMinerItem, error) {
+	ttl := time.Duration(s.cfg.FlopMesh.CacheTTLSeconds) * time.Second
+	now := s.now()
+	if ttl > 0 {
+		s.mu.Lock()
+		cached := s.flopMesh
+		if cached != nil && now.Sub(cached.fetchedAt) < ttl {
+			out := cached.miners
+			s.mu.Unlock()
+			return out, nil
+		}
+		s.mu.Unlock()
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.FlopMesh.TimeoutSeconds)*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, s.cfg.FlopMesh.MinersURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", FlopBridgeUserAgent)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("flopmesh miners HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxDiscoveryBodyBytes {
+		return nil, fmt.Errorf("flopmesh miners response exceeds %d bytes", maxDiscoveryBodyBytes)
+	}
+	var snap flopMeshMinersEnvelope
+	if err := json.Unmarshal(body, &snap); err != nil {
+		return nil, fmt.Errorf("decode flopmesh miners: %w", err)
+	}
+	if ttl > 0 {
+		s.mu.Lock()
+		s.flopMesh = &cachedFlopMesh{fetchedAt: s.now(), miners: snap.Data}
+		s.mu.Unlock()
+	}
+	return snap.Data, nil
+}
+
+func (s *Selector) selectFromFlopMesh(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, sybil map[[32]byte]string, limit int) ([]Candidate, error) {
+	items, err := s.getFlopMeshMiners(ctx)
+	if err != nil {
+		return nil, err
+	}
+	type rankedMesh struct {
+		cand       Candidate
+		weight     float64
+		minEscrow  float64
+		inProgress int
+		latencyMs  float64
+	}
+	localSeen := make(map[[32]byte]struct{}, len(items))
+	var ranked []rankedMesh
+	for _, item := range items {
+		if !item.Ready || item.GasPaused || !item.SignedOffer || !item.CapacityFits || item.CapacityFreeSlots <= 0 {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(item.Model), strings.TrimSpace(model)) {
+			continue
+		}
+		minEscrow := float64(item.MinEscrowFlop)
+		if math.IsNaN(minEscrow) || math.IsInf(minEscrow, 0) || minEscrow < 0 || minEscrow > s.cfg.Session.MaxEscrowFLOP {
+			continue
+		}
+		_, pub, err := DecodeSS58(item.Miner)
+		if err != nil {
+			continue
+		}
+		if _, dup := localSeen[pub]; dup {
+			continue
+		}
+		if !s.isEligible(pub, seen, weights, sybil) {
+			continue
+		}
+		endpoint, err := ValidateEndpointURL(item.Endpoint, s.cfg.Runner.AllowLoopbackMiners)
+		if err != nil {
+			continue
+		}
+		minWei, err := FlopDecimalToWei(minEscrow)
+		if err != nil || minWei.Cmp(maxEscrowWei) > 0 {
+			continue
+		}
+		latency := float64(item.LatencyMs)
+		if math.IsNaN(latency) || math.IsInf(latency, 0) || latency <= 0 {
+			latency = math.MaxFloat64
+		}
+		localSeen[pub] = struct{}{}
+		ranked = append(ranked, rankedMesh{
+			cand: Candidate{
+				Miner:               strings.TrimSpace(item.Miner),
+				Pubkey:              pub,
+				Endpoint:            endpoint,
+				Model:               model,
+				MinEscrowWei:        minWei,
+				EffectiveEscrowFLOP: math.Max(s.cfg.Session.EscrowFLOP, minEscrow),
+				MaxTokens:           clampPositiveTokens(requestedMaxTokens, 0, s.cfg.Session.MaxTokens),
+				Source:              "flopmesh",
+			},
+			weight:     routingPriorityWeight(pub, weights),
+			minEscrow:  minEscrow,
+			inProgress: item.InProgress,
+			latencyMs:  latency,
+		})
+	}
+	slices.SortFunc(ranked, func(a, b rankedMesh) int {
+		if c := cmp.Compare(b.weight, a.weight); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.minEscrow, b.minEscrow); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.inProgress, b.inProgress); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.latencyMs, b.latencyMs); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.cand.Miner, b.cand.Miner)
+	})
+	maxProbes := s.cfg.FlopMesh.MaxOfferProbeRank
+	if len(ranked) > maxProbes {
+		ranked = ranked[:maxProbes]
+	}
+	out := make([]Candidate, 0, limit)
+	for _, item := range ranked {
+		if ctx.Err() != nil {
+			break
+		}
+		probed, ok := s.probeCandidateOffer(ctx, item.cand, maxEscrowWei)
+		if !ok {
+			s.MarkBad(item.cand.Pubkey, "flopmesh offer probe failed")
+			continue
+		}
+		out = append(out, probed)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (s *Selector) selectFromStatic(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, sybil map[[32]byte]string, limit int) []Candidate {
 	type weightedStatic struct {
 		cfg    StaticMinerConfig
 		pub    [32]byte
@@ -836,7 +1248,7 @@ func (s *Selector) selectFromStatic(ctx context.Context, model string, requested
 			continue
 		}
 		_, pub, err := DecodeSS58(sm.Miner)
-		if err != nil || !s.isEligible(pub, seen, weights) {
+		if err != nil || !s.isEligible(pub, seen, weights, sybil) {
 			continue
 		}
 		endpoint, err := ValidateEndpointURL(sm.Endpoint, s.cfg.Runner.AllowLoopbackMiners)

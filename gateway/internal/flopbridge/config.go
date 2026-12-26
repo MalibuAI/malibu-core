@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,12 @@ const (
 	DefaultCatalogURL = "https://flop-catalog.firstset.xyz/v1/snapshot.json"
 	// DefaultCatalogPickURL points to the public Firstset FLOP miner picker.
 	DefaultCatalogPickURL = "https://flop-catalog.firstset.xyz/v1/pick"
+	// DefaultFlopMeshMinersURL points to the public FLOPMesh live fleet API.
+	DefaultFlopMeshMinersURL = "https://flopmesh.com/api/miners"
+	// DefaultFlopMeshNetworkMapURL points to the public FLOPMesh Sybil/network-map API.
+	DefaultFlopMeshNetworkMapURL = "https://flopmesh.com/api/network-map"
+	// FlopBridgeUserAgent is sent on outbound discovery HTTP requests to avoid WAF blocks.
+	FlopBridgeUserAgent = "malibu-flop-bridge/1.0"
 	// DefaultRPCURL points to the public FLOP testnet Substrate WSS endpoint.
 	DefaultRPCURL = "wss://testnet.flop.network"
 )
@@ -48,6 +55,7 @@ type Config struct {
 	Wallet                 WalletConfig        `yaml:"wallet"`
 	Picker                 PickerConfig        `yaml:"picker"`
 	Catalog                CatalogConfig       `yaml:"catalog"`
+	FlopMesh               FlopMeshConfig      `yaml:"flopmesh"`
 	StaticMiners           []StaticMinerConfig `yaml:"static_miners"`
 	ExcludedMiners         []string            `yaml:"excluded_miners"`
 	ExcludedMinersFile     string              `yaml:"excluded_miners_file"`
@@ -99,6 +107,23 @@ func (c CatalogConfig) MustHaveZeroSlashes() bool {
 	return c.RequireZeroSlash == nil || *c.RequireZeroSlash
 }
 
+// FlopMeshConfig configures FLOPMesh live fleet discovery and pubkey-only
+// Sybil/closed-loop exclusion via network-map.
+type FlopMeshConfig struct {
+	Enabled           *bool  `yaml:"enabled"`
+	MinersURL         string `yaml:"miners_url"`
+	NetworkMapURL     string `yaml:"network_map_url"`
+	CacheTTLSeconds   int    `yaml:"cache_ttl_s"`
+	NetworkMapTTLSecs int    `yaml:"network_map_ttl_s"`
+	TimeoutSeconds    int    `yaml:"timeout_s"`
+	MaxOfferProbeRank int    `yaml:"max_offer_probes"`
+}
+
+// IsEnabled returns whether FLOPMesh fleet discovery and network-map Sybil filtering are enabled.
+func (f FlopMeshConfig) IsEnabled() bool {
+	return f.Enabled == nil || *f.Enabled
+}
+
 // StaticMinerConfig defines a manual fallback miner entry.
 type StaticMinerConfig struct {
 	Miner    string   `yaml:"miner"`
@@ -109,17 +134,33 @@ type StaticMinerConfig struct {
 // SessionConfig bounds channel escrow, fee spike protection, wallet balance
 // safety floors, per-request token limits, queue depth, and retries.
 type SessionConfig struct {
-	Via                   string  `yaml:"via"`
-	EscrowFLOP            float64 `yaml:"escrow_flop"`
-	MaxEscrowFLOP         float64 `yaml:"max_escrow_flop"`
-	BalanceFloorFLOP      float64 `yaml:"balance_floor_flop"`
-	MaxFeeMultiplier      float64 `yaml:"max_fee_multiplier"`
-	MaxTokens             int     `yaml:"max_tokens"`
-	TimeoutSeconds        int     `yaml:"timeout_s"`
-	OfferProbeTimeoutSecs int     `yaml:"offer_probe_timeout_s"`
-	BadMinerTTLSeconds    int     `yaml:"bad_miner_ttl_s"`
-	MaxAttempts           int     `yaml:"max_attempts"`
-	MaxQueueDepth         int     `yaml:"max_queue_depth"`
+	Via                   string     `yaml:"via"`
+	EscrowFLOP            float64    `yaml:"escrow_flop"`
+	MaxEscrowFLOP         float64    `yaml:"max_escrow_flop"`
+	BalanceFloorFLOP      float64    `yaml:"balance_floor_flop"`
+	MaxFeeMultiplier      float64    `yaml:"max_fee_multiplier"`
+	MaxTokens             int        `yaml:"max_tokens"`
+	TimeoutSeconds        int        `yaml:"timeout_s"`
+	OfferProbeTimeoutSecs int        `yaml:"offer_probe_timeout_s"`
+	BadMinerTTLSeconds    int        `yaml:"bad_miner_ttl_s"`
+	MaxAttempts           int        `yaml:"max_attempts"`
+	MaxQueueDepth         int        `yaml:"max_queue_depth"`
+	Pool                  PoolConfig `yaml:"pool"`
+}
+
+// PoolConfig configures opt-in persistent LongSession channel reuse via pool_worker.mjs.
+type PoolConfig struct {
+	Enabled               bool    `yaml:"enabled"`
+	ScriptPath            string  `yaml:"script_path"`
+	JournalDir            string  `yaml:"journal_dir"`
+	WindowSeconds         int     `yaml:"window_seconds"`
+	MinOfferWindowSeconds int     `yaml:"min_offer_window_seconds"`
+	MaxLockSeconds        int     `yaml:"max_lock_seconds"`
+	MaxChannelFLOP        float64 `yaml:"max_channel_flop"`
+	BudgetFLOP            float64 `yaml:"budget_flop"`
+	IdleTTLSeconds        int     `yaml:"idle_ttl_s"`
+	MaxTurnsPerSession    int     `yaml:"max_turns_per_session"`
+	MaxSessions           int     `yaml:"max_sessions"`
 }
 
 // ModelConfig exposes an OpenAI model ID mapped to a canonical FLOP model ID.
@@ -142,6 +183,7 @@ func DefaultConfig() Config {
 	boolTrue := true
 	boolTrue2 := true
 	boolTrue3 := true
+	boolTrue4 := true
 	return Config{
 		Listen:  DefaultListenAddr,
 		Network: DefaultNetwork,
@@ -161,6 +203,15 @@ func DefaultConfig() Config {
 			RequireZeroSlash:  &boolTrue3,
 			MaxOfferProbeRank: 6,
 		},
+		FlopMesh: FlopMeshConfig{
+			Enabled:           &boolTrue4,
+			MinersURL:         DefaultFlopMeshMinersURL,
+			NetworkMapURL:     DefaultFlopMeshNetworkMapURL,
+			CacheTTLSeconds:   60,
+			NetworkMapTTLSecs: 600,
+			TimeoutSeconds:    10,
+			MaxOfferProbeRank: 6,
+		},
 		Session: SessionConfig{
 			Via:                   "auto",
 			EscrowFLOP:            5.0,
@@ -173,6 +224,18 @@ func DefaultConfig() Config {
 			BadMinerTTLSeconds:    3600,
 			MaxAttempts:           2,
 			MaxQueueDepth:         8,
+			Pool: PoolConfig{
+				Enabled:               false,
+				JournalDir:            filepath.Join(os.TempDir(), "flop-bridge-journal"),
+				WindowSeconds:         1800,
+				MinOfferWindowSeconds: 600,
+				MaxLockSeconds:        3600,
+				MaxChannelFLOP:        10.0,
+				BudgetFLOP:            500.0,
+				IdleTTLSeconds:        900,
+				MaxTurnsPerSession:    20,
+				MaxSessions:           3,
+			},
 		},
 		Models: []ModelConfig{
 			{ID: "Qwen/Qwen3-14B", UpstreamID: "qwen/qwen3-14b", MaxTokens: 4096},
@@ -311,6 +374,24 @@ func (c *Config) ApplyDefaults() {
 	if c.Catalog.MaxOfferProbeRank == 0 {
 		c.Catalog.MaxOfferProbeRank = def.Catalog.MaxOfferProbeRank
 	}
+	if strings.TrimSpace(c.FlopMesh.MinersURL) == "" {
+		c.FlopMesh.MinersURL = def.FlopMesh.MinersURL
+		if strings.TrimSpace(c.FlopMesh.NetworkMapURL) == "" {
+			c.FlopMesh.NetworkMapURL = def.FlopMesh.NetworkMapURL
+		}
+	}
+	if c.FlopMesh.CacheTTLSeconds == 0 {
+		c.FlopMesh.CacheTTLSeconds = def.FlopMesh.CacheTTLSeconds
+	}
+	if c.FlopMesh.NetworkMapTTLSecs == 0 {
+		c.FlopMesh.NetworkMapTTLSecs = def.FlopMesh.NetworkMapTTLSecs
+	}
+	if c.FlopMesh.TimeoutSeconds == 0 {
+		c.FlopMesh.TimeoutSeconds = def.FlopMesh.TimeoutSeconds
+	}
+	if c.FlopMesh.MaxOfferProbeRank == 0 {
+		c.FlopMesh.MaxOfferProbeRank = def.FlopMesh.MaxOfferProbeRank
+	}
 	if strings.TrimSpace(c.Session.Via) == "" {
 		c.Session.Via = def.Session.Via
 	}
@@ -340,6 +421,33 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Session.MaxQueueDepth == 0 {
 		c.Session.MaxQueueDepth = def.Session.MaxQueueDepth
+	}
+	if strings.TrimSpace(c.Session.Pool.JournalDir) == "" {
+		c.Session.Pool.JournalDir = def.Session.Pool.JournalDir
+	}
+	if c.Session.Pool.WindowSeconds == 0 {
+		c.Session.Pool.WindowSeconds = def.Session.Pool.WindowSeconds
+	}
+	if c.Session.Pool.MinOfferWindowSeconds == 0 {
+		c.Session.Pool.MinOfferWindowSeconds = def.Session.Pool.MinOfferWindowSeconds
+	}
+	if c.Session.Pool.MaxLockSeconds == 0 {
+		c.Session.Pool.MaxLockSeconds = def.Session.Pool.MaxLockSeconds
+	}
+	if c.Session.Pool.MaxChannelFLOP == 0 {
+		c.Session.Pool.MaxChannelFLOP = math.Max(10.0, c.Session.EscrowFLOP)
+	}
+	if c.Session.Pool.BudgetFLOP == 0 {
+		c.Session.Pool.BudgetFLOP = def.Session.Pool.BudgetFLOP
+	}
+	if c.Session.Pool.IdleTTLSeconds == 0 {
+		c.Session.Pool.IdleTTLSeconds = def.Session.Pool.IdleTTLSeconds
+	}
+	if c.Session.Pool.MaxTurnsPerSession == 0 {
+		c.Session.Pool.MaxTurnsPerSession = def.Session.Pool.MaxTurnsPerSession
+	}
+	if c.Session.Pool.MaxSessions == 0 {
+		c.Session.Pool.MaxSessions = def.Session.Pool.MaxSessions
 	}
 	if len(c.Models) == 0 {
 		c.Models = append([]ModelConfig(nil), def.Models...)
@@ -460,8 +568,30 @@ func (c Config) validateDiscovery() error {
 			return errors.New("catalog.max_offer_probes must be between 1 and 25")
 		}
 	}
-	if !c.Picker.IsEnabled() && !c.Catalog.IsEnabled() && len(c.StaticMiners) == 0 {
-		return errors.New("enable picker, catalog, or static_miners")
+	if c.FlopMesh.IsEnabled() {
+		if _, err := ValidateEndpointURL(c.FlopMesh.MinersURL, c.Runner.AllowLoopbackMiners); err != nil {
+			return fmt.Errorf("flopmesh.miners_url: %w", err)
+		}
+		if strings.TrimSpace(c.FlopMesh.NetworkMapURL) != "" {
+			if _, err := ValidateEndpointURL(c.FlopMesh.NetworkMapURL, c.Runner.AllowLoopbackMiners); err != nil {
+				return fmt.Errorf("flopmesh.network_map_url: %w", err)
+			}
+		}
+		if c.FlopMesh.CacheTTLSeconds < 0 || c.FlopMesh.CacheTTLSeconds > 3600 {
+			return errors.New("flopmesh.cache_ttl_s must be between 0 and 3600")
+		}
+		if c.FlopMesh.NetworkMapTTLSecs < 0 || c.FlopMesh.NetworkMapTTLSecs > 86400 {
+			return errors.New("flopmesh.network_map_ttl_s must be between 0 and 86400")
+		}
+		if c.FlopMesh.TimeoutSeconds <= 0 || c.FlopMesh.TimeoutSeconds > 60 {
+			return errors.New("flopmesh.timeout_s must be between 1 and 60")
+		}
+		if c.FlopMesh.MaxOfferProbeRank < 1 || c.FlopMesh.MaxOfferProbeRank > 25 {
+			return errors.New("flopmesh.max_offer_probes must be between 1 and 25")
+		}
+	}
+	if !c.Picker.IsEnabled() && !c.Catalog.IsEnabled() && !c.FlopMesh.IsEnabled() && len(c.StaticMiners) == 0 {
+		return errors.New("enable picker, catalog, flopmesh, or static_miners")
 	}
 	for i, sm := range c.StaticMiners {
 		if _, _, err := DecodeSS58(sm.Miner); err != nil {
@@ -509,6 +639,36 @@ func (c Config) validateSession() error {
 	}
 	if c.Session.MaxQueueDepth < 1 || c.Session.MaxQueueDepth > 128 {
 		return errors.New("session.max_queue_depth must be between 1 and 128")
+	}
+	if c.Session.Pool.Enabled {
+		p := c.Session.Pool
+		if p.WindowSeconds <= 0 || p.WindowSeconds > 86400 {
+			return errors.New("session.pool.window_seconds must be between 1 and 86400")
+		}
+		if p.MinOfferWindowSeconds <= 0 || p.MinOfferWindowSeconds > p.WindowSeconds {
+			return errors.New("session.pool.min_offer_window_seconds must be between 1 and session.pool.window_seconds")
+		}
+		if p.MinOfferWindowSeconds <= c.Session.TimeoutSeconds {
+			return errors.New("session.pool.min_offer_window_seconds must exceed session.timeout_s")
+		}
+		if p.MaxLockSeconds < p.WindowSeconds || p.MaxLockSeconds > 86400 {
+			return errors.New("session.pool.max_lock_seconds must be between session.pool.window_seconds and 86400")
+		}
+		if math.IsNaN(p.MaxChannelFLOP) || math.IsInf(p.MaxChannelFLOP, 0) || p.MaxChannelFLOP < c.Session.EscrowFLOP {
+			return errors.New("session.pool.max_channel_flop must be >= session.escrow_flop")
+		}
+		if math.IsNaN(p.BudgetFLOP) || math.IsInf(p.BudgetFLOP, 0) || p.BudgetFLOP < p.MaxChannelFLOP {
+			return errors.New("session.pool.budget_flop must be >= session.pool.max_channel_flop")
+		}
+		if p.IdleTTLSeconds <= 0 || p.IdleTTLSeconds > 86400 {
+			return errors.New("session.pool.idle_ttl_s must be between 1 and 86400")
+		}
+		if p.MaxTurnsPerSession < 1 || p.MaxTurnsPerSession > 1000 {
+			return errors.New("session.pool.max_turns_per_session must be between 1 and 1000")
+		}
+		if p.MaxSessions < 1 || p.MaxSessions > 32 {
+			return errors.New("session.pool.max_sessions must be between 1 and 32")
+		}
 	}
 	return nil
 }

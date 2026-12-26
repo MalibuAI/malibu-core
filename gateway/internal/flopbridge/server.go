@@ -78,11 +78,19 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 		return nil, err
 	}
 	if runner == nil {
-		nr, err := NewNodeRunner(cfg)
-		if err != nil {
-			return nil, err
+		if cfg.Session.Pool.Enabled {
+			pr, err := NewPoolRunner(cfg)
+			if err != nil {
+				return nil, err
+			}
+			runner = pr
+		} else {
+			nr, err := NewNodeRunner(cfg)
+			if err != nil {
+				return nil, err
+			}
+			runner = nr
 		}
-		runner = nr
 	}
 	if logger == nil {
 		logger = log.Default()
@@ -105,6 +113,14 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 // ServeHTTP dispatches HTTP requests to registered bridge routes.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
+}
+
+// Close gracefully shuts down any persistent session pool worker.
+func (s *Server) Close(ctx context.Context) error {
+	if pool, ok := s.runner.(PooledSessionRunner); ok {
+		return pool.Close(ctx)
+	}
+	return nil
 }
 
 func (s *Server) authorize(r *http.Request) bool {
@@ -130,12 +146,18 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	for _, m := range s.cfg.Models {
 		models = append(models, m.ID)
 	}
+	poolActive := 0
+	if pool, ok := s.runner.(PooledSessionRunner); ok {
+		poolActive = pool.ActiveSessions()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"service":     "macprovider-flop-bridge",
-		"network":     s.cfg.Network,
-		"queue_depth": s.queue.Depth(),
-		"models":      models,
+		"ok":                   true,
+		"service":              "macprovider-flop-bridge",
+		"network":              s.cfg.Network,
+		"queue_depth":          s.queue.Depth(),
+		"pool_enabled":         s.cfg.Session.Pool.Enabled,
+		"pool_active_sessions": poolActive,
+		"models":               models,
 	})
 }
 
@@ -238,13 +260,56 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput) (Candidate, SessionResult, error) {
-	attempted := make(map[[32]byte]struct{}, s.cfg.Session.MaxAttempts)
+	attempted := make(map[[32]byte]struct{}, s.cfg.Session.MaxAttempts+1)
+	var lastErr error
+	pool, hasPool := s.runner.(PooledSessionRunner)
+
+	// Prefer any healthy active pooled miner for this model when eligible
+	// (not bad, not Sybil-flagged, not excluded, not zero-weighted).
+	if hasPool {
+		if pooled, ok := pool.LookupPooled(parsed.ModelCfg.UpstreamID); ok && s.selector.IsMinerEligible(ctx, pooled.Pubkey, attempted) {
+			attempted[pooled.Pubkey] = struct{}{}
+			pooled.MaxTokens = clampPositiveTokens(parsed.RequestedTokens, pooled.MaxTokens, s.cfg.Session.MaxTokens)
+			chatCopy := parsed.Chat
+			if chatCopy.MaxTokens == 0 || chatCopy.MaxTokens > pooled.MaxTokens {
+				chatCopy.MaxTokens = pooled.MaxTokens
+			}
+			res, runErr := pool.RunDirectSession(ctx, SessionRequest{
+				Candidate: pooled,
+				Chat:      chatCopy,
+			})
+			if runErr == nil {
+				return pooled, res, nil
+			}
+			lastErr = runErr
+			_ = pool.Evict(ctx, parsed.ModelCfg.UpstreamID, pooled.Miner)
+
+			var se *SessionError
+			if errors.As(runErr, &se) {
+				if se.ChannelID != "" {
+					s.logger.Printf("flop-bridge deferred refund model=%s channel=%s refundable_after_block=%d code=%s", parsed.ModelCfg.UpstreamID, se.ChannelID, se.RefundableAfterBlock, se.Code)
+				}
+				if !se.FailoverMiner {
+					return Candidate{}, SessionResult{}, se
+				}
+				s.selector.MarkBad(pooled.Pubkey, se.Code)
+			} else {
+				if ctx.Err() != nil {
+					return Candidate{}, SessionResult{}, ctx.Err()
+				}
+				s.selector.MarkBad(pooled.Pubkey, "pooled_session_failed")
+			}
+		}
+	}
+
 	candidates, err := s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, attempted, s.cfg.Session.MaxAttempts)
 	if err != nil {
+		if lastErr != nil {
+			return Candidate{}, SessionResult{}, lastErr
+		}
 		return Candidate{}, SessionResult{}, err
 	}
 
-	var lastErr error
 	for idx := 0; idx < s.cfg.Session.MaxAttempts && idx < len(candidates); idx++ {
 		if ctx.Err() != nil {
 			return Candidate{}, SessionResult{}, ctx.Err()
@@ -265,6 +330,9 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 			return cand, res, nil
 		}
 		lastErr = runErr
+		if hasPool {
+			_ = pool.Evict(ctx, parsed.ModelCfg.UpstreamID, cand.Miner)
+		}
 
 		var se *SessionError
 		if errors.As(runErr, &se) {

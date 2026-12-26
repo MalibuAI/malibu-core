@@ -58,6 +58,13 @@ func testBridgeConfig(t *testing.T, pickerURL, catalogURL string, excluded, stat
 		RequireZeroSlash:  boolPtr(true),
 		MaxOfferProbeRank: 6,
 	}
+	cfg.FlopMesh = FlopMeshConfig{
+		Enabled:           boolPtr(false),
+		CacheTTLSeconds:   60,
+		NetworkMapTTLSecs: 600,
+		TimeoutSeconds:    4,
+		MaxOfferProbeRank: 6,
+	}
 	cfg.ExcludedMiners = excluded
 	cfg.Session.MaxAttempts = 2
 	cfg.Session.MaxQueueDepth = 4
@@ -1240,5 +1247,324 @@ func TestSelectorFirstsetPickChecksSnapshotForBoostedRoutingWeights(t *testing.T
 	}
 	if len(cands) != 1 || cands[0].Miner != boostedAddr {
 		t.Fatalf("expected 2.0x boosted miner %s first, got %+v", boostedAddr, cands)
+	}
+}
+
+func TestSelectorFlopMeshDiscoveryRankingAndUserAgent(t *testing.T) {
+	boostedAddr, boostedPub := syntheticSS58(t, 42, 151)
+	cheapAddr, _ := syntheticSS58(t, 42, 152)
+	busyAddr, _ := syntheticSS58(t, 42, 153)
+	slowAddr, _ := syntheticSS58(t, 42, 154)
+	pausedAddr, _ := syntheticSS58(t, 42, 155)
+	unsignedAddr, _ := syntheticSS58(t, 42, 156)
+	fullAddr, _ := syntheticSS58(t, 42, 157)
+	expAddr, _ := syntheticSS58(t, 42, 158)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "3000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	var gotUA string
+	meshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"updatedAt":  "2026-12-26T00:00:00Z",
+			"readyCount": 8,
+			"data": []map[string]any{
+				{"miner": pausedAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": true, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 1.0, "in_progress": 0, "latencyMs": 10},
+				{"miner": unsignedAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": false, "signed_offer": false, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 1.0, "in_progress": 0, "latencyMs": 10},
+				{"miner": fullAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": false, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 0, "minEscrowFlop": 1.0, "in_progress": 0, "latencyMs": 10},
+				{"miner": expAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": false, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 25.0, "in_progress": 0, "latencyMs": 10},
+				{"miner": slowAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": false, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 2.0, "in_progress": 0, "latencyMs": 200},
+				{"miner": busyAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": false, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 2.0, "in_progress": 3, "latencyMs": 20},
+				{"miner": cheapAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": false, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 2.0, "in_progress": 0, "latencyMs": 50},
+				{"miner": boostedAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "gasPaused": false, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 8.0, "in_progress": 1, "latencyMs": 90},
+			},
+		})
+	}))
+	defer meshSrv.Close()
+
+	weightsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"weights": []map[string]any{
+				{"ss58_address": boostedAddr, "pubkey_hex": hex.EncodeToString(boostedPub[:]), "weight": 2.0, "excluded": false},
+			},
+		})
+	}))
+	defer weightsSrv.Close()
+
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.Enabled = boolPtr(false)
+	cfg.FlopMesh = FlopMeshConfig{
+		Enabled:           boolPtr(true),
+		MinersURL:         meshSrv.URL,
+		CacheTTLSeconds:   60,
+		NetworkMapTTLSecs: 600,
+		TimeoutSeconds:    4,
+		MaxOfferProbeRank: 6,
+	}
+	cfg.RoutingWeightsURL = weightsSrv.URL
+
+	sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 4)
+	if err != nil {
+		t.Fatalf("SelectCandidates: %v", err)
+	}
+	if gotUA != FlopBridgeUserAgent {
+		t.Fatalf("FLOPMesh User-Agent=%q want %q", gotUA, FlopBridgeUserAgent)
+	}
+	wantOrder := []string{boostedAddr, cheapAddr, slowAddr, busyAddr}
+	if len(cands) != len(wantOrder) {
+		t.Fatalf("got %d candidates, want %d: %+v", len(cands), len(wantOrder), cands)
+	}
+	for i, want := range wantOrder {
+		if cands[i].Miner != want || cands[i].Source != "flopmesh" {
+			t.Fatalf("rank %d got %s (%s), want %s (flopmesh)", i, cands[i].Miner, cands[i].Source, want)
+		}
+	}
+}
+
+func TestSelectorFlopMeshSybilFilterAndFallbackExpiry(t *testing.T) {
+	sybOpAddr, _ := syntheticSS58(t, 42, 161)
+	clusterAddr, _ := syntheticSS58(t, 42, 162)
+	zeroOrgAddr, _ := syntheticSS58(t, 42, 163)
+	cleanAddr, _ := syntheticSS58(t, 42, 164)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "3000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	meshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{"miner": sybOpAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 1.0, "latencyMs": 10},
+				{"miner": clusterAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 1.0, "latencyMs": 11},
+				{"miner": zeroOrgAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 1.0, "latencyMs": 12},
+				{"miner": cleanAddr, "endpoint": offerSrv.URL, "model": "qwen/qwen3-14b", "ready": true, "signed_offer": true, "capacity_fits": true, "capacity_free_slots": 2, "minEscrowFlop": 5.0, "latencyMs": 90},
+			},
+		})
+	}))
+	defer meshSrv.Close()
+
+	var failMode atomic.Int32 // 0=ok, 1=ok:false, 2=503
+	netMapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch failMode.Load() {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false})
+			return
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"excludedSybilOperators": []map[string]any{
+				{"operator": "spoofed-name", "isSybil": true, "sampleSs58": sybOpAddr},
+			},
+			"closedLoopClusters": []map[string]any{
+				{"clusterId": "c1", "topMiners": []map[string]any{{"miner": clusterAddr}}},
+			},
+			"operators": []map[string]any{
+				{
+					"operator": "mixed-op",
+					"vOrganic": 10,
+					"miners": []map[string]any{
+						{"miner": zeroOrgAddr, "vOrganic": 0, "vSybilExcluded": 50},
+						{"miner": cleanAddr, "vOrganic": 10, "vSybilExcluded": 2},
+					},
+				},
+			},
+		})
+	}))
+	defer netMapSrv.Close()
+
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.Enabled = boolPtr(false)
+	cfg.FlopMesh = FlopMeshConfig{
+		Enabled:           boolPtr(true),
+		MinersURL:         meshSrv.URL,
+		NetworkMapURL:     netMapSrv.URL,
+		CacheTTLSeconds:   60,
+		NetworkMapTTLSecs: 600,
+		TimeoutSeconds:    4,
+		MaxOfferProbeRank: 6,
+	}
+
+	sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	cur := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	sel.now = func() time.Time { return cur }
+
+	cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 4)
+	if err != nil {
+		t.Fatalf("SelectCandidates: %v", err)
+	}
+	if len(cands) != 1 || cands[0].Miner != cleanAddr {
+		t.Fatalf("expected only cleanAddr %s after Sybil filtering, got %+v", cleanAddr, cands)
+	}
+
+	// Outage within 1h fallback window keeps last-good Sybil exclusions even on ok:false.
+	failMode.Store(1)
+	cur = cur.Add(20 * time.Minute)
+	candsFallback, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 4)
+	if err != nil {
+		t.Fatalf("SelectCandidates fallback: %v", err)
+	}
+	if len(candsFallback) != 1 || candsFallback[0].Miner != cleanAddr {
+		t.Fatalf("expected fallback to keep Sybil exclusions, got %+v", candsFallback)
+	}
+
+	// Outage past 1h fallback expiry fails open so routing never halts.
+	failMode.Store(2)
+	cur = cur.Add(45 * time.Minute)
+	candsOpen, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 4)
+	if err != nil {
+		t.Fatalf("SelectCandidates fail-open: %v", err)
+	}
+	if len(candsOpen) != 4 {
+		t.Fatalf("expected fail-open after 1h Sybil outage expiry (4 miners), got %d", len(candsOpen))
+	}
+}
+
+type fakePoolRunner struct {
+	mu      sync.Mutex
+	pooled  map[string]Candidate
+	evicted []string
+	closed  bool
+	handler func(ctx context.Context, req SessionRequest) (SessionResult, error)
+}
+
+func (f *fakePoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (SessionResult, error) {
+	return f.handler(ctx, req)
+}
+
+func (f *fakePoolRunner) LookupPooled(model string) (Candidate, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.pooled[strings.ToLower(model)]
+	return c, ok
+}
+
+func (f *fakePoolRunner) Evict(_ context.Context, model, miner string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.pooled, strings.ToLower(model))
+	f.evicted = append(f.evicted, miner)
+	return nil
+}
+
+func (f *fakePoolRunner) ActiveSessions() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.pooled)
+}
+
+func (f *fakePoolRunner) Close(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func TestServerPrefersPooledMinerEvictsOnFailureAndExposesHealthz(t *testing.T) {
+	pooledAddr, pooledPub := syntheticSS58(t, 42, 171)
+	freshAddr, freshPub := syntheticSS58(t, 42, 172)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.Enabled = boolPtr(false)
+	cfg.StaticMiners = []StaticMinerConfig{{Miner: freshAddr, Endpoint: offerSrv.URL, Models: []string{"qwen/qwen3-14b"}}}
+	cfg.Session.Pool.Enabled = true
+	cfg.ApplyDefaults()
+
+	pool := &fakePoolRunner{
+		pooled: map[string]Candidate{
+			"qwen/qwen3-14b": {
+				Miner:               pooledAddr,
+				Pubkey:              pooledPub,
+				Endpoint:            offerSrv.URL,
+				Model:               "qwen/qwen3-14b",
+				EffectiveEscrowFLOP: 5.0,
+				MaxTokens:           1024,
+				Source:              "pool",
+			},
+		},
+	}
+	var failPooled atomic.Bool
+	pool.handler = func(_ context.Context, req SessionRequest) (SessionResult, error) {
+		if req.Candidate.Pubkey == pooledPub && failPooled.Load() {
+			return SessionResult{}, &SessionError{Code: "turn_failed", Message: "boom", HTTPStatus: http.StatusBadGateway, FailoverMiner: true}
+		}
+		return SessionResult{Reply: "from:" + req.Candidate.Miner, PromptTokens: 5, CompletionTokens: 3}, nil
+	}
+
+	srv, err := NewServer(cfg, pool, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// /healthz exposes pool_enabled and pool_active_sessions.
+	hRec := httptest.NewRecorder()
+	srv.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var hz map[string]any
+	_ = json.Unmarshal(hRec.Body.Bytes(), &hz)
+	if hz["pool_enabled"] != true || hz["pool_active_sessions"] != float64(1) {
+		t.Fatalf("unexpected /healthz pool status: %+v", hz)
+	}
+
+	doChat := func() string {
+		body := `{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("chat status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	// First turn reuses pooled miner directly.
+	if got := doChat(); !strings.Contains(got, "from:"+pooledAddr) {
+		t.Fatalf("expected pooled miner response, got %s", got)
+	}
+
+	// Pooled miner failure evicts, marks bad, and fails over to freshAddr.
+	failPooled.Store(true)
+	if got := doChat(); !strings.Contains(got, "from:"+freshAddr) {
+		t.Fatalf("expected failover to %s, got %s", freshAddr, got)
+	}
+	if len(pool.evicted) != 1 || pool.evicted[0] != pooledAddr {
+		t.Fatalf("expected %s evicted, got %+v", pooledAddr, pool.evicted)
+	}
+	if !srv.selector.isBad(pooledPub) || srv.selector.isBad(freshPub) {
+		t.Fatalf("expected only pooledPub marked bad")
+	}
+
+	if err := srv.Close(context.Background()); err != nil || !pool.closed {
+		t.Fatalf("expected Server.Close to close pool, err=%v closed=%v", err, pool.closed)
 	}
 }

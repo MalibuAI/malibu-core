@@ -1,0 +1,565 @@
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+import { wrapComputeChannelTx } from "./bounded_runtime.mjs";
+import {
+  checkFeeMultiplier,
+  checkSpendableBalance,
+  classifyRunnerError,
+  estimateOpenFeeWei,
+  feeMultiplierToFixedU128,
+  flopToWeiBigInt,
+  formatHashValue,
+  normalizeSessionOutput,
+  sanitizeChatPayload,
+} from "./lib.mjs";
+
+const PRECISIONS = ["FP32", "FP16", "BF16", "INT8", "INT4", "Mixed"];
+const CLOSE_TIMEOUT_MS = 30_000;
+
+class PoolStopError extends Error {
+  constructor(bridgeCode, bridgeMessage, failoverMiner = false) {
+    super(bridgeMessage);
+    this.bridgeCode = bridgeCode;
+    this.bridgeMessage = bridgeMessage;
+    this.failoverMiner = failoverMiner;
+  }
+}
+
+function toBytes(v) {
+  if (v instanceof Uint8Array) return v;
+  if (typeof v === "string") {
+    const clean = v.startsWith("0x") ? v.slice(2) : v;
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  return v.toU8a(true);
+}
+
+function u8aToHex(bytes) {
+  return `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function decodeChainText(value) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string" && !value.startsWith("0x")) return value;
+  const bytes = toBytes(value);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function extractSpendableWei(accountInfo) {
+  const data = accountInfo?.data;
+  if (!data) return 0n;
+  const free = BigInt(data.free?.toString?.() ?? data.free ?? "0");
+  const frozen = BigInt(data.frozen?.toString?.() ?? data.frozen ?? "0");
+  const miscFrozen = BigInt(data.miscFrozen?.toString?.() ?? data.miscFrozen ?? "0");
+  const feeFrozen = BigInt(data.feeFrozen?.toString?.() ?? data.feeFrozen ?? "0");
+  const locked = [frozen, miscFrozen, feeFrozen].reduce((a, b) => (a > b ? a : b), 0n);
+  return free > locked ? free - locked : 0n;
+}
+
+async function loadSigner(wallet, keyringMod, utilCryptoMod) {
+  await utilCryptoMod.cryptoWaitReady();
+  const Keyring = keyringMod.Keyring;
+  const keyring = new Keyring({ type: "sr25519" });
+  if (wallet?.keystorePath) {
+    const raw = await fs.readFile(wallet.keystorePath, "utf8");
+    const pair = keyring.addFromJson(JSON.parse(raw));
+    pair.unlock(String(wallet.keystorePassword || ""));
+    return pair;
+  }
+  if (wallet?.uri) {
+    return keyring.addFromUri(String(wallet.uri));
+  }
+  throw new PoolStopError("unavailable", "buyer wallet credentials missing", false);
+}
+
+async function resolveModelIdentity(api, model, computeChannel) {
+  const hash = await api.rpc.chain.getFinalizedHead();
+  const at = await api.at(hash);
+  const registry = at.query.modelRegistry;
+  const entries = await registry.models.entries();
+  const candidates = [];
+  for (const [storageKey, raw] of entries) {
+    if (!raw.isSome) continue;
+    const entry = raw.unwrap();
+    const modelHash = toBytes(storageKey.args[0]);
+    const name = decodeChainText(entry.get?.("modelName") ?? entry.modelName);
+    const slugMatch =
+      u8aToHex(modelHash).toLowerCase() === model.toLowerCase() ||
+      name.toLowerCase() === model.toLowerCase() ||
+      name.split("/").pop().toLowerCase() === model.split("/").pop().toLowerCase();
+    if (!slugMatch || entry.status.toString() !== "Verified") continue;
+    const policies = await registry.allowedDecodePolicies(modelHash);
+    if (!policies.isSome) continue;
+    const allowed = Array.from(policies.unwrap(), toBytes);
+    if (allowed.length !== 1) continue;
+    const policy = allowed[0];
+    for (const precision of entry.supportedPrecisions) {
+      const code = computeChannel.modelPrecisionCode(precision.toString());
+      const root = await registry.measuredRoots(modelHash, PRECISIONS[code]);
+      if (!root.isSome) continue;
+      candidates.push({
+        requestedSlug: model,
+        registryModel: name,
+        registryVersion: decodeChainText(entry.get?.("version") ?? entry.version),
+        modelHash,
+        measuredRoot: toBytes(root.unwrap()),
+        decodePolicyHash: policy,
+        precision: code,
+      });
+    }
+  }
+  if (candidates.length !== 1) {
+    throw new Error("model must resolve to one verified registry identity, measured root and decode policy");
+  }
+  return candidates[0];
+}
+
+function sessionKey(model, miner) {
+  return `${String(model || "").trim().toLowerCase()}\n${String(miner || "").trim()}`;
+}
+
+function slotHash(key) {
+  return createHash("sha256").update(key).digest("hex").slice(0, 24);
+}
+
+async function closeWithTimeout(session, timeoutMs = CLOSE_TIMEOUT_MS) {
+  if (!session || typeof session.close !== "function") return;
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve(session.close()),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("session close timed out")), timeoutMs);
+      }),
+    ]);
+  } catch {
+    // Cooperative close failed or timed out; session leaves channel for timeout refund.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function defaultWorstCaseTurnGn(envelope, encodeEnvelope) {
+  let bytes = 0;
+  if (typeof encodeEnvelope === "function") {
+    try {
+      bytes = encodeEnvelope(envelope).length;
+    } catch {
+      bytes = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+    }
+  } else {
+    bytes = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+  }
+  const maxTokens = Math.max(1, Number(envelope?.max_tokens || 1024));
+  return BigInt(Math.max(1, bytes + maxTokens));
+}
+
+/**
+ * Create an in-memory pooled LongSession worker handler.
+ * Accepts injectable SDK dependencies for unit testing.
+ */
+export function createPoolWorker(deps = {}) {
+  const now = deps.now ?? (() => Date.now());
+  const sessions = new Map(); // key -> { key, model, miner, endpoint, session, turns, createdAt, lastUsedAt }
+  let initialized = false;
+  let client = null;
+  let api = null;
+  let pair = null;
+  let sdkRef = null;
+  let cfg = null;
+
+  function activeSessionList() {
+    return Array.from(sessions.values()).map((e) => ({
+      model: e.model,
+      miner: e.miner,
+      turns: e.turns,
+      last_used_at: e.lastUsedAt,
+    }));
+  }
+
+  async function closeEntry(key) {
+    const entry = sessions.get(key);
+    if (!entry) return false;
+    sessions.delete(key);
+    await closeWithTimeout(entry.session, deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS);
+    return true;
+  }
+
+  async function reapExpired() {
+    if (!cfg) return;
+    const cutoff = now() - cfg.idleTtlMs;
+    const toClose = [];
+    for (const [key, entry] of sessions.entries()) {
+      if (entry.lastUsedAt <= cutoff || entry.turns >= cfg.maxTurnsPerSession) {
+        toClose.push(key);
+      }
+    }
+    for (const key of toClose) {
+      await closeEntry(key);
+    }
+  }
+
+  async function evictLRUIfFull() {
+    while (sessions.size >= cfg.maxSessions) {
+      let oldestKey = null;
+      let oldestAt = Infinity;
+      for (const [key, entry] of sessions.entries()) {
+        if (entry.lastUsedAt < oldestAt) {
+          oldestAt = entry.lastUsedAt;
+          oldestKey = key;
+        }
+      }
+      if (!oldestKey) break;
+      await closeEntry(oldestKey);
+    }
+  }
+
+  async function checkBeforeSpend(escrowFlop) {
+    if (!api) return;
+    if (api?.query?.transactionPayment?.nextFeeMultiplier) {
+      const currentMultiplierRaw = await api.query.transactionPayment.nextFeeMultiplier();
+      const feeCheck = checkFeeMultiplier(
+        currentMultiplierRaw?.toString?.() ?? currentMultiplierRaw,
+        cfg.maxFeeMultiplier,
+      );
+      if (!feeCheck.ok) {
+        throw new PoolStopError("fee_too_high", "FLOP fee multiplier exceeds configured limit", false);
+      }
+    }
+    if (api?.query?.system?.account) {
+      let feeReserveWei = 0n;
+      if (api?.tx) {
+        const { feeWei, failed } = await estimateOpenFeeWei(api, pair.address);
+        if (feeWei === null) {
+          throw new PoolStopError(
+            "fee_too_high",
+            `FLOP channel open fee could not be estimated (${failed.join(", ")}); refusing to open`,
+            false,
+          );
+        }
+        feeReserveWei = feeWei;
+      }
+      const accountInfo = await api.query.system.account(pair.address);
+      const spendableWei = extractSpendableWei(accountInfo);
+      const balCheck = checkSpendableBalance(spendableWei, escrowFlop, cfg.balanceFloorFlop, feeReserveWei);
+      if (!balCheck.ok) {
+        throw new PoolStopError(
+          "insufficient_balance",
+          "FLOP buyer wallet balance is below required escrow, floor and open fee",
+          false,
+        );
+      }
+    }
+  }
+
+  async function openPooledSession(req) {
+    const cc = sdkRef.computeChannel;
+    const key = sessionKey(req.model, req.miner);
+    const slot = slotHash(key);
+    const slotDir = path.join(cfg.journalDir, "slots", slot);
+    const payersRoot = path.join(cfg.journalDir, "payers", slot);
+    await fs.mkdir(slotDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(payersRoot, { recursive: true, mode: 0o700 });
+
+    const genesisHex = formatHashValue(api?.genesisHash?.toU8a?.() ?? api?.genesisHash);
+    const journal = deps.journalFactory
+      ? deps.journalFactory(slotDir, genesisHex, pair.address, payersRoot)
+      : new cc.FileSpendJournal(slotDir, genesisHex, pair.address, { payersRoot });
+
+    // Non-delegate FlopChainSubmitter (waitForFinality=true). Never enable local delegate mode here.
+    const submitter = deps.submitterFactory
+      ? deps.submitterFactory(api, pair)
+      : new cc.FlopChainSubmitter(api, pair, true);
+
+    const modelIdentity = deps.resolveModelIdentity
+      ? await deps.resolveModelIdentity(api, req.model, cc)
+      : await resolveModelIdentity(api, req.model, cc);
+
+    const escrowFlop = Number(req.escrowFlop ?? cfg.maxChannelFlop);
+    const maxChannelFlop = Math.max(cfg.maxChannelFlop, escrowFlop);
+    const toPlanck = sdkRef.flopToRaw ?? flopToWeiBigInt;
+    const maxChannelPlanck = toPlanck(maxChannelFlop);
+    const budgetPlanck = toPlanck(cfg.budgetFlop);
+    const maxFeeMultiplierRaw = feeMultiplierToFixedU128(cfg.maxFeeMultiplier);
+    const worstFn = deps.worstCaseTurnGn
+      ? deps.worstCaseTurnGn
+      : (env) => defaultWorstCaseTurnGn(env, cc.encodeChatTurnEnvelope);
+
+    const session = await cc.LongSession.open({
+      api,
+      submitter,
+      journal,
+      miner: req.miner,
+      endpoint: req.endpoint,
+      modelIdentity,
+      windowSeconds: cfg.windowSeconds,
+      minOfferWindowSeconds: cfg.minOfferWindowSeconds,
+      maxLockSeconds: cfg.maxLockSeconds,
+      maxChannelPlanck,
+      topUpPlanck: "required",
+      budgetPlanck,
+      maxFeeMultiplierRaw,
+      maxTurns: cfg.maxTurnsPerSession,
+      turnTimeoutSeconds: cfg.turnTimeoutSeconds,
+      worstCaseTurnGn: worstFn,
+      // Explicitly keep walletEvidence disabled: @flop-labs/sdk@0.19.0
+      // wallet-reconciliation.js strictly rejects nonzero priority tips.
+      walletEvidence: false,
+      beforeSpend: async () => {
+        await checkBeforeSpend(escrowFlop);
+      },
+    });
+
+    const ts = now();
+    const entry = {
+      key,
+      model: req.model,
+      miner: req.miner,
+      endpoint: req.endpoint,
+      session,
+      turns: 0,
+      createdAt: ts,
+      lastUsedAt: ts,
+    };
+    sessions.set(key, entry);
+    return entry;
+  }
+
+  async function handleInit(msg) {
+    if (initialized) {
+      return { id: msg.id, ok: true, payer: pair?.address ?? "" };
+    }
+    const c = msg.config || {};
+    const sdk = await (deps.sdk ?? import("@flop-labs/sdk"));
+    sdkRef = sdk;
+    if (deps.signer) {
+      pair = deps.signer;
+    } else {
+      const [keyringMod, utilCryptoMod] = await Promise.all([
+        deps.keyring ?? import("@polkadot/keyring"),
+        deps.utilCrypto ?? import("@polkadot/util-crypto"),
+      ]);
+      pair = await loadSigner(c.wallet, keyringMod, utilCryptoMod);
+    }
+
+    const network = c.network || "testnet";
+    const profile = sdk.getFlopNetworkProfile ? sdk.getFlopNetworkProfile(network) : undefined;
+    const rpc = c.rpcUrl || profile?.rpc;
+    if (!rpc) {
+      throw new PoolStopError("unavailable", "missing FLOP RPC URL", false);
+    }
+    const createOpts = {};
+    if (profile?.expectedGenesisHash && (!c.rpcUrl || c.rpcUrl === profile.rpc)) {
+      createOpts.expectedGenesisHash = profile.expectedGenesisHash;
+    }
+
+    client = await sdk.FlopClient.createWithKeypair(rpc, pair, createOpts);
+    api = client.api;
+    wrapComputeChannelTx(api, pair);
+
+    const journalDir = path.resolve(c.journalDir || path.join(os.tmpdir(), "flop-bridge-journal"));
+    await fs.mkdir(journalDir, { recursive: true, mode: 0o700 });
+
+    cfg = {
+      journalDir,
+      balanceFloorFlop: Number(c.balanceFloorFlop ?? 0),
+      maxFeeMultiplier: Number(c.maxFeeMultiplier ?? 1.5),
+      turnTimeoutSeconds: Math.max(1, Number(c.timeoutSeconds ?? 360)),
+      windowSeconds: Math.max(1, Number(c.windowSeconds ?? 1800)),
+      minOfferWindowSeconds: Math.max(1, Number(c.minOfferWindowSeconds ?? 600)),
+      maxLockSeconds: Math.max(1, Number(c.maxLockSeconds ?? 3600)),
+      maxChannelFlop: Math.max(0.01, Number(c.maxChannelFlop ?? 10)),
+      budgetFlop: Math.max(0.01, Number(c.budgetFlop ?? 500)),
+      idleTtlMs: Math.max(1, Number(c.idleTtlSeconds ?? 900)) * 1000,
+      maxTurnsPerSession: Math.max(1, Number(c.maxTurnsPerSession ?? 20)),
+      maxSessions: Math.max(1, Number(c.maxSessions ?? 3)),
+    };
+    initialized = true;
+    return { id: msg.id, ok: true, payer: pair.address };
+  }
+
+  async function handleTurn(msg) {
+    if (!initialized) {
+      throw new PoolStopError("unavailable", "pool worker is not initialized", false);
+    }
+    await reapExpired();
+
+    const key = sessionKey(msg.model, msg.miner);
+    let entry = sessions.get(key);
+    let reused = false;
+    if (entry && entry.endpoint !== msg.endpoint) {
+      await closeEntry(key);
+      entry = undefined;
+    }
+    if (entry) {
+      reused = true;
+    } else {
+      await evictLRUIfFull();
+      entry = await openPooledSession(msg);
+    }
+
+    const chat = sanitizeChatPayload(msg.chat, msg.model, msg.maxTokens);
+    const requestId = String(msg.requestId || `req-${now()}-${entry.turns + 1}`);
+    let streamed = "";
+    let turnResult;
+    try {
+      turnResult = await entry.session.turn(chat, {
+        requestId,
+        onText: (chunk) => {
+          streamed += chunk;
+        },
+      });
+    } catch (err) {
+      await closeEntry(key);
+      throw err;
+    }
+
+    entry.turns += 1;
+    entry.lastUsedAt = now();
+    const out = normalizeSessionOutput({
+      reply: streamed,
+      channelId: turnResult?.channelId,
+      receipts: turnResult?.receipt ? [turnResult.receipt] : [],
+      settleTx: turnResult?.settleTx,
+    });
+    if (entry.turns >= cfg.maxTurnsPerSession) {
+      await closeEntry(key);
+    }
+    return {
+      id: msg.id,
+      ...out,
+      reused,
+      session_turns: entry.turns,
+      pool_active_sessions: sessions.size,
+    };
+  }
+
+  async function handleEvict(msg) {
+    const key = sessionKey(msg.model, msg.miner);
+    const evicted = await closeEntry(key);
+    return { id: msg.id, ok: true, evicted, pool_active_sessions: sessions.size };
+  }
+
+  async function handleShutdown(msg) {
+    const keys = Array.from(sessions.keys());
+    for (const key of keys) {
+      await closeEntry(key);
+    }
+    if (client && typeof client.disconnect === "function") {
+      try {
+        await client.disconnect();
+      } catch {
+        // Ignore teardown errors on shutdown.
+      }
+    }
+    client = null;
+    api = null;
+    initialized = false;
+    return { id: msg.id, ok: true, pool_active_sessions: 0 };
+  }
+
+  async function handle(msg) {
+    if (!msg || typeof msg !== "object") {
+      return { id: null, ok: false, code: "turn_failed", message: "invalid message", failoverMiner: true };
+    }
+    try {
+      switch (msg.op) {
+        case "init":
+          return await handleInit(msg);
+        case "turn":
+          return await handleTurn(msg);
+        case "evict":
+          return await handleEvict(msg);
+        case "status":
+          await reapExpired();
+          return {
+            id: msg.id,
+            ok: true,
+            pool_active_sessions: sessions.size,
+            sessions: activeSessionList(),
+          };
+        case "shutdown":
+          return await handleShutdown(msg);
+        default:
+          return {
+            id: msg.id ?? null,
+            ok: false,
+            code: "turn_failed",
+            message: `unsupported pool worker op: ${String(msg.op)}`,
+            failoverMiner: false,
+          };
+      }
+    } catch (err) {
+      const classified = classifyRunnerError(err);
+      return {
+        id: msg.id ?? null,
+        ...classified,
+        pool_active_sessions: sessions.size,
+      };
+    }
+  }
+
+  return {
+    handle,
+    getActiveSessions: () => sessions.size,
+  };
+}
+
+async function main() {
+  const worker = createPoolWorker();
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let chain = Promise.resolve();
+  let shuttingDown = false;
+
+  const enqueue = (line) => {
+    chain = chain.then(async () => {
+      if (!line.trim()) return;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        process.stdout.write(
+          `${JSON.stringify({ id: null, ok: false, code: "turn_failed", message: "malformed NDJSON input", failoverMiner: false })}\n`,
+        );
+        return;
+      }
+      const res = await worker.handle(msg);
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+      if (msg?.op === "shutdown") {
+        shuttingDown = true;
+        rl.close();
+        process.exit(0);
+      }
+    });
+  };
+
+  rl.on("line", enqueue);
+  rl.on("close", async () => {
+    await chain;
+    if (!shuttingDown) {
+      await worker.handle({ id: "eof", op: "shutdown" });
+      process.exit(0);
+    }
+  });
+}
+
+let isMain = false;
+if (process.argv[1]) {
+  try {
+    isMain = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    isMain = import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+if (isMain) {
+  await main();
+}

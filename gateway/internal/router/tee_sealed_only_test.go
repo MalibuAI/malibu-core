@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -798,5 +799,229 @@ func TestRelayBlindDisabledEndpointRefusesTEEModel(t *testing.T) {
 	}
 	if got := countAuditEvents(t, dbPath, "relay_blind_required_rejected"); got != 1 {
 		t.Fatalf("audit rows=%d want 1", got)
+	}
+}
+
+func TestModelsEHBPRequiredCapability(t *testing.T) {
+	fetchModels := func(t *testing.T, ehbpEnabled, teeSealedOnly bool) map[string]map[string]any {
+		t.Helper()
+		coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"object": "list",
+					"data": []any{
+						map[string]any{
+							"id":       "coord-nocaps-tee",
+							"object":   "model",
+							"owned_by": "malibu",
+						},
+						map[string]any{
+							"id":       "coord-spoofed",
+							"object":   "model",
+							"owned_by": "malibu",
+							"capabilities": map[string]any{
+								"tools":           true,
+								"reasoning":       false,
+								"response_format": true,
+								"vision":          false,
+								"context_length":  32768,
+								"tool_choice":     []string{"auto", "none"},
+								"ehbp":            true,
+								"ehbp_required":   true,
+							},
+						},
+						map[string]any{
+							"id":       "coord-caps-tee",
+							"object":   "model",
+							"owned_by": "malibu",
+							"capabilities": map[string]any{
+								"tools":           false,
+								"reasoning":       false,
+								"response_format": false,
+								"vision":          false,
+								"context_length":  16384,
+								"tool_choice":     []string{},
+								"ehbp":            true,
+								"ehbp_required":   true,
+							},
+						},
+					},
+				})
+			default:
+				writeJSON(w, http.StatusOK, map[string]any{})
+			}
+		}))
+		t.Cleanup(coordSrv.Close)
+
+		teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}))
+		t.Cleanup(teeSrv.Close)
+
+		h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+			c.Coordinator.BuyerURL = coordSrv.URL
+			c.Coordinator.OperatorURL = coordSrv.URL
+			c.Features.EHBP = config.EHBPConfig{
+				Enabled:         ehbpEnabled,
+				TEESealedOnly:   teeSealedOnly,
+				MaxRequestBytes: 4 << 20,
+			}
+			c.RouterBackend = config.RouterBackendConfig{
+				Enabled:             true,
+				TimeoutSeconds:      10,
+				MaxConcurrency:      4,
+				PerModelConcurrency: 2,
+				Models: []config.RouterBackendModelConfig{
+					{
+						ID: "secure-tee", UpstreamID: "secure", MaxOutputTokens: 1024, ContextWindow: 65536,
+						EHBPEnabled: true, EHBPUpstreamURL: teeSrv.URL,
+					},
+					{
+						ID: "vault", UpstreamID: "vault", MaxOutputTokens: 1024, ContextWindow: 32768,
+						EHBPEnabled: true, EHBPUpstreamURL: teeSrv.URL,
+					},
+					{
+						ID: "aliased", UpstreamID: "aliased", Aliases: []string{"aliased-tee"},
+						MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: teeSrv.URL,
+					},
+					{
+						ID: "upstreamed", UpstreamID: "vendor/Upstreamed-TEE",
+						MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: teeSrv.URL,
+					},
+					{
+						ID: "plain-only", UpstreamID: "plain-only",
+						MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: teeSrv.URL,
+					},
+				},
+			}
+		})
+		apiKey := createAccountAndKey(t, store, cfg, "acct-models-ehbp-req")
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/models status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var parsed struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+			t.Fatalf("decode /v1/models: %v", err)
+		}
+		byID := make(map[string]map[string]any, len(parsed.Data))
+		for _, entry := range parsed.Data {
+			if id, _ := entry["id"].(string); id != "" {
+				byID[id] = entry
+			}
+		}
+		return byID
+	}
+
+	assertCaps := func(t *testing.T, byID map[string]map[string]any, id string, wantEHBP, wantEHBPRequired bool) {
+		t.Helper()
+		entry, ok := byID[id]
+		if !ok {
+			t.Fatalf("model %q missing from /v1/models (must not be hidden)", id)
+		}
+		caps, _ := entry["capabilities"].(map[string]any)
+		gotEHBP, hasEHBP := caps["ehbp"]
+		if wantEHBP {
+			if !hasEHBP || gotEHBP != true {
+				t.Fatalf("%s: capabilities.ehbp=%v (present=%v), want true", id, gotEHBP, hasEHBP)
+			}
+		} else if hasEHBP {
+			t.Fatalf("%s: capabilities.ehbp=%v, want absent", id, gotEHBP)
+		}
+		gotReq, hasReq := caps["ehbp_required"]
+		if wantEHBPRequired {
+			if !hasReq || gotReq != true {
+				t.Fatalf("%s: capabilities.ehbp_required=%v (present=%v), want true", id, gotReq, hasReq)
+			}
+		} else if hasReq {
+			t.Fatalf("%s: capabilities.ehbp_required=%v, want absent", id, gotReq)
+		}
+	}
+
+	t.Run("ehbp on and tee_sealed_only on", func(t *testing.T) {
+		byID := fetchModels(t, true, true)
+		assertCaps(t, byID, "secure-tee", true, true)
+		assertCaps(t, byID, "vault", true, true)
+		assertCaps(t, byID, "aliased", false, true)
+		assertCaps(t, byID, "coord-nocaps-tee", false, true)
+		assertCaps(t, byID, "coord-caps-tee", true, true)
+		assertCaps(t, byID, "coord-spoofed", true, false)
+		assertCaps(t, byID, "upstreamed", false, false)
+		assertCaps(t, byID, "plain-only", false, false)
+	})
+
+	t.Run("ehbp on and tee_sealed_only off", func(t *testing.T) {
+		byID := fetchModels(t, true, false)
+		assertCaps(t, byID, "secure-tee", true, false)
+		assertCaps(t, byID, "vault", true, false)
+		assertCaps(t, byID, "aliased", false, false)
+		assertCaps(t, byID, "coord-nocaps-tee", false, false)
+		assertCaps(t, byID, "coord-caps-tee", true, false)
+		assertCaps(t, byID, "coord-spoofed", true, false)
+		assertCaps(t, byID, "upstreamed", false, false)
+		assertCaps(t, byID, "plain-only", false, false)
+	})
+
+	t.Run("ehbp off and tee_sealed_only on", func(t *testing.T) {
+		byID := fetchModels(t, false, true)
+		assertCaps(t, byID, "secure-tee", false, false)
+		assertCaps(t, byID, "vault", false, false)
+		assertCaps(t, byID, "aliased", false, false)
+		assertCaps(t, byID, "coord-nocaps-tee", false, false)
+		assertCaps(t, byID, "coord-caps-tee", false, false)
+		assertCaps(t, byID, "coord-spoofed", false, false)
+		assertCaps(t, byID, "plain-only", false, false)
+	})
+
+	t.Run("ehbp off and tee_sealed_only off", func(t *testing.T) {
+		byID := fetchModels(t, false, false)
+		assertCaps(t, byID, "secure-tee", false, false)
+		assertCaps(t, byID, "coord-caps-tee", false, false)
+		assertCaps(t, byID, "coord-spoofed", false, false)
+	})
+}
+
+func TestStripModelsEHBPCapabilitySanitizesAndCreatesCaps(t *testing.T) {
+	body := map[string]any{
+		"data": []any{
+			map[string]any{"id": "UPPER-TEE"},
+			map[string]any{"id": "plain", "capabilities": map[string]any{"ehbp": false, "ehbp_required": "bogus"}},
+			map[string]any{"id": "other", "capabilities": map[string]any{"ehbp": true, "ehbp_required": true}},
+		},
+	}
+	stripModelsEHBPCapability(body, true, true, isTEESlug)
+	data := body["data"].([]any)
+	upperCaps := data[0].(map[string]any)["capabilities"].(map[string]any)
+	if upperCaps["ehbp_required"] != true {
+		t.Fatalf("UPPER-TEE caps=%+v, want ehbp_required=true", upperCaps)
+	}
+	if _, has := upperCaps["ehbp"]; has {
+		t.Fatalf("UPPER-TEE caps should not invent ehbp: %+v", upperCaps)
+	}
+	plainCaps := data[1].(map[string]any)["capabilities"].(map[string]any)
+	if _, has := plainCaps["ehbp"]; has {
+		t.Fatalf("plain ehbp=false should be stripped: %+v", plainCaps)
+	}
+	if _, has := plainCaps["ehbp_required"]; has {
+		t.Fatalf("plain ehbp_required should be stripped: %+v", plainCaps)
+	}
+	otherCaps := data[2].(map[string]any)["capabilities"].(map[string]any)
+	if otherCaps["ehbp"] != true {
+		t.Fatalf("other ehbp=true should be kept: %+v", otherCaps)
+	}
+	if _, has := otherCaps["ehbp_required"]; has {
+		t.Fatalf("other ehbp_required should be stripped: %+v", otherCaps)
+	}
+
+	// Turning tee_sealed_only off strips ehbp_required even on -tee slugs.
+	stripModelsEHBPCapability(body, true, false, isTEESlug)
+	if _, has := upperCaps["ehbp_required"]; has {
+		t.Fatalf("UPPER-TEE ehbp_required should be stripped when tee_sealed_only is false: %+v", upperCaps)
 	}
 }

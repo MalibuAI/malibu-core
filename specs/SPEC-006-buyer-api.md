@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.201 (2026-12-26, 413 only for a body that is too large)
+**Version:** 0.9.202 (2026-12-26, advertise `capabilities.ehbp_required` on `/v1/models`)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.202 (2026-12-26):** §5.4.7: `GET /v1/models` advertises `capabilities.ehbp_required: true` for models that refuse plaintext requests with `400 ehbp_required` when both `features.ehbp.enabled` and `features.ehbp.tee_sealed_only` are enabled (any `-tee` slug, or any routed model whose config is TEE-only, creating `capabilities` if absent while preserving `capabilities.ehbp` semantics and keeping `-tee` slugs listed). When either `features.ehbp.enabled` or `features.ehbp.tee_sealed_only` is `false`, `ehbp_required` is stripped/omitted, and the coordinator capability allowlist always excludes `ehbp_required` so upstream cannot spoof it.
 
 **Change log v0.9.201 (2026-12-26):** §17.1: a request body that timed out or was cut short is no longer answered `413 request_too_large`.
 - **Routes:** the plans, balance deposit, payout, affiliate, creator, promo, stake and FLOP `POST` routes, and `/v1/images/generations`. A body over the route's limit is still `413`. A body that timed out is now the retryable `408 request_body_timeout`, and one that was cut short is `400`.
@@ -2765,6 +2767,13 @@ case); its `upstream_id`, the backend's own model name, does not count
 (v0.9.192). It is TEE-routed when it has `ehbp_enabled` and an
 `ehbp_upstream_url`. So `tee` is satisfiable only with EHBP, and `zdr` is
 satisfied on plaintext only by non-TEE legs flagged `zdr: true`.
+When both `features.ehbp.enabled` and `features.ehbp.tee_sealed_only` are on,
+`GET /v1/models` keeps `-tee` models listed and sets
+`capabilities.ehbp_required: true` on each model whose `id` ends in `-tee` or
+whose routed config is TEE-only (without altering `capabilities.ehbp` and
+creating `capabilities` if absent); when either flag is off, `ehbp_required`
+is omitted. `ehbp_required` is gateway-owned and stripped from upstream
+coordinator responses so it cannot be spoofed (v0.9.202).
 
 #### 5.4.8 `X-Malibu-TEE` and the gateway-owned `X-Malibu-*` namespace (`SPEC-006-R039`)
 

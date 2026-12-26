@@ -1483,8 +1483,10 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
-	// must not advertise capabilities.ehbp=false.
-	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled)
+	// must not advertise capabilities.ehbp=false. When both ehbp and
+	// tee_sealed_only are enabled, advertise capabilities.ehbp_required=true on
+	// models that refuse plaintext with 400 ehbp_required; otherwise strip it.
+	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled, s.teeSealedOnlyEnabled(), s.modelEntryRequiresEHBP)
 	normalizeModelsResponse(body)
 	annotateModelServingPrecision(body)
 	if authn.WalletSession != nil {
@@ -1496,6 +1498,9 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDsWithPolicy(body, &disclosure, s.policy())
+		if s.cfg.Features.EHBP.Enabled && s.teeSealedOnlyEnabled() {
+			annotateModelsEHBPRequired(body, s.modelEntryRequiresEHBP)
+		}
 	}
 	annotateModelReasoningAliases(body)
 	if poolID == "" && !authn.Demo && authn.WalletSession == nil && authn.Bearer == nil {
@@ -1651,24 +1656,67 @@ func extractStringSlice(v any) []string {
 	}
 }
 
-func stripModelsEHBPCapability(body map[string]any, ehbpEnabled bool) {
+// modelEntryRequiresEHBP reports whether a listed /v1/models ID refuses
+// plaintext requests with 400 ehbp_required under features.ehbp.tee_sealed_only.
+// Reuses tee_sealed_only.go helpers without calling resolveReasoningModelAlias
+// (which may trigger coordinator cache fetches while building /v1/models).
+func (s *Server) modelEntryRequiresEHBP(id string) bool {
+	if s == nil || !s.cfg.Features.EHBP.Enabled || !s.teeSealedOnlyEnabled() {
+		return false
+	}
+	if isTEESlug(id) {
+		return true
+	}
+	if s.routerBackend != nil {
+		if m, ok := s.routerBackend.matchModel(id); ok && modelConfigIsTEEOnly(m) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripModelsEHBPCapability(body map[string]any, ehbpEnabled, teeSealedOnly bool, modelRequiresEHBP func(string) bool) {
 	data, _ := body["data"].([]any)
 	for _, entry := range data {
 		model, ok := entry.(map[string]any)
 		if !ok {
 			continue
 		}
-		caps, ok := model["capabilities"].(map[string]any)
+		if caps, ok := model["capabilities"].(map[string]any); ok {
+			if !ehbpEnabled {
+				delete(caps, "ehbp")
+			} else if enabled, ok := caps["ehbp"].(bool); !ok || !enabled {
+				delete(caps, "ehbp")
+			}
+			// Gateway-owned: never let upstream or stale entries advertise ehbp_required.
+			delete(caps, "ehbp_required")
+		}
+	}
+	if ehbpEnabled && teeSealedOnly {
+		annotateModelsEHBPRequired(body, modelRequiresEHBP)
+	}
+}
+
+func annotateModelsEHBPRequired(body map[string]any, modelRequiresEHBP func(string) bool) {
+	if modelRequiresEHBP == nil {
+		return
+	}
+	data, _ := body["data"].([]any)
+	for _, entry := range data {
+		model, ok := entry.(map[string]any)
 		if !ok {
 			continue
 		}
-		if !ehbpEnabled {
-			delete(caps, "ehbp")
+		id, _ := model["id"].(string)
+		if !modelRequiresEHBP(id) {
 			continue
 		}
-		if enabled, ok := caps["ehbp"].(bool); !ok || !enabled {
-			delete(caps, "ehbp")
+		caps, ok := model["capabilities"].(map[string]any)
+		if !ok {
+			caps = map[string]any{}
+			model["capabilities"] = caps
 		}
+		caps["ehbp_required"] = true
 	}
 }
 
@@ -1997,6 +2045,8 @@ func sanitizeModelCapabilities(value any) (any, bool) {
 	if ehbpCap, ok := raw["ehbp"].(bool); ok && ehbpCap {
 		out["ehbp"] = true
 	}
+	// ehbp_required is gateway-owned and intentionally excluded here so an
+	// upstream coordinator response cannot spoof it.
 	if customTools, ok := raw["custom_tools"].(bool); ok && customTools {
 		out["custom_tools"] = true
 	}

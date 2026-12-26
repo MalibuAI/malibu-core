@@ -406,6 +406,7 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
+	setNoStoreHeaders(w.Header())
 	var req struct {
 		Handoff      string `json:"handoff"`
 		CodeVerifier string `json:"code_verifier"`
@@ -458,7 +459,6 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 			resp["email"] = email
 		}
 	}
-	setNoStoreHeaders(w.Header())
 	writeJSON(w, http.StatusOK, resp)
 }
 

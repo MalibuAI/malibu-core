@@ -187,8 +187,8 @@ func TestRoutedBillingServiceAuthPricingAdmitAndClose(t *testing.T) {
 		MaxPromptTokensBound: 1000,
 		MaxOutputTokensBound: 1000,
 	})
-	if recDonation.Code != http.StatusPaymentRequired || !strings.Contains(recDonation.Body.String(), "insufficient_balance") {
-		t.Fatalf("expected 402 insufficient_balance, got %d body=%s", recDonation.Code, recDonation.Body.String())
+	if recDonation.Code != http.StatusPaymentRequired || !strings.Contains(recDonation.Body.String(), "insufficient_balance") || !strings.Contains(recDonation.Body.String(), `"unclampable":true`) {
+		t.Fatalf("expected 402 insufficient_balance with unclampable=true, got %d body=%s", recDonation.Code, recDonation.Body.String())
 	}
 }
 

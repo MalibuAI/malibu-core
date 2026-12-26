@@ -47,15 +47,15 @@ func primaryAccountEmailTx(ctx context.Context, q interface {
 	err := q.QueryRowContext(ctx, `
 		SELECT email FROM account_identities
 		WHERE account_id = ?
-		  AND email <> ''
-		  AND lower(email) NOT LIKE '%@users.noreply.github.com'
+		  AND trim(email) <> ''
+		  AND lower(trim(email)) NOT LIKE '%@users.noreply.github.com'
 		ORDER BY CASE provider
 			WHEN 'google' THEN 1
 			WHEN 'email' THEN 2
 			WHEN 'apple' THEN 3
 			WHEN 'github' THEN 4
 			ELSE 5
-		END, created_at ASC
+		END, julianday(created_at) ASC, provider_user_id ASC
 		LIMIT 1`, accountID).Scan(&email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil

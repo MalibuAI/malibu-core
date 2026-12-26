@@ -113,8 +113,12 @@ var (
 	ErrRoutedHoldNotFound        = errors.New("routed billing: hold not found")
 	ErrRoutedHoldConflict        = errors.New("routed billing: hold conflict")
 	ErrRoutedInsufficientPrepaid = errors.New("routed billing: insufficient prepaid balance")
-	ErrRoutedAllowanceExhausted  = errors.New("routed billing: allowance exhausted")
-	ErrRoutedBillingUnsupported  = errors.New("routed billing: account billing mode unsupported")
+	// ErrRoutedNoPrepaidAccount wraps ErrRoutedInsufficientPrepaid when the
+	// account has no prepaid balance row, is Stripe-blocked, or has available <= 0,
+	// so retrying with ClampOutputTokens=true cannot succeed.
+	ErrRoutedNoPrepaidAccount   = fmt.Errorf("%w: no spendable prepaid balance", ErrRoutedInsufficientPrepaid)
+	ErrRoutedAllowanceExhausted = errors.New("routed billing: allowance exhausted")
+	ErrRoutedBillingUnsupported = errors.New("routed billing: account billing mode unsupported")
 	// ErrRoutedAccountNotFound reports a late admit for an account the
 	// coordinator cannot bill on the prepaid lane (SPEC-005 §2.1d item 6).
 	ErrRoutedAccountNotFound = errors.New("routed billing: account not found")
@@ -916,7 +920,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			case errors.Is(selErr, errAutoAllowanceExhausted):
 				return ErrRoutedAllowanceExhausted
 			case errors.Is(selErr, errAutoBillingUnsupported):
-				return ErrRoutedInsufficientPrepaid
+				return ErrRoutedNoPrepaidAccount
 			case selErr != nil:
 				return selErr
 			}
@@ -1008,7 +1012,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					return err
 				}
 				if !prepaidKnown {
-					return ErrRoutedInsufficientPrepaid
+					return ErrRoutedNoPrepaidAccount
 				}
 			}
 			bal, err := prepaidBalance(ctx, conn, in.AccountID)
@@ -1020,7 +1024,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				// No balance is needed, but an open dispute or clawback
 				// still blocks the account.
 				if bal.StripeBlocked() {
-					return ErrRoutedInsufficientPrepaid
+					return ErrRoutedNoPrepaidAccount
 				}
 				ka, err = s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 				if err != nil {
@@ -1029,7 +1033,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			} else {
 				available := bal.Available()
 				if !in.ClampOutputTokens {
-					if available <= 0 || effectiveBound > available {
+					if available <= 0 {
+						return ErrRoutedNoPrepaidAccount
+					}
+					if effectiveBound > available {
 						return ErrRoutedInsufficientPrepaid
 					}
 					cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID, bal)

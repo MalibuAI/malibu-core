@@ -673,7 +673,17 @@ type unlimitedPacedFlusher interface {
 func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, requestID string) {
 	switch {
 	case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
-		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
+		errObj := map[string]any{
+			"type":    "insufficient_balance",
+			"code":    "insufficient_balance",
+			"message": "Insufficient prepaid balance",
+		}
+		if errors.Is(err, billing.ErrRoutedNoPrepaidAccount) {
+			// Internal coordinator->gateway wire hint so the gateway skips a
+			// doomed ClampOutputTokens retry; never emitted to buyers.
+			errObj["unclampable"] = true
+		}
+		writeJSON(w, http.StatusPaymentRequired, map[string]any{"error": errObj})
 	case errors.Is(err, billing.ErrKeyModelNotAllowed):
 		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
 	case errors.Is(err, billing.ErrKeyBudgetExceeded):

@@ -245,6 +245,9 @@ func writeRequestBodyReadErrorWith(w http.ResponseWriter, writeErr func(http.Res
 // maxBytes, 408 request_body_timeout for one that timed out, and 400
 // invalid_request_body for one that was cut short.
 func readBoundedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
+	if r.Body == nil {
+		return nil, true
+	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
 	if err == nil {
 		return raw, true

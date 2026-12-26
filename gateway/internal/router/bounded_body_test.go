@@ -207,7 +207,7 @@ func TestPrepaidAccountAbsentBody(t *testing.T) {
 		}
 		return n
 	}
-	for i, tc := range []struct {
+	for _, tc := range []struct {
 		name string
 		body io.ReadCloser
 	}{
@@ -215,6 +215,7 @@ func TestPrepaidAccountAbsentBody(t *testing.T) {
 		{"http.NoBody", http.NoBody},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := accounts()
 			req := httptest.NewRequest(http.MethodPost, "/v1/balance/account", nil)
 			req.Body = tc.body
 			rec := httptest.NewRecorder()
@@ -222,9 +223,32 @@ func TestPrepaidAccountAbsentBody(t *testing.T) {
 			if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"api_key"`) {
 				t.Fatalf("body=%s: status=%d resp=%s", tc.name, rec.Code, rec.Body.String())
 			}
-			if n := accounts(); n != i+1 {
-				t.Fatalf("body=%s: %d accounts, want %d", tc.name, n, i+1)
+			if n := accounts(); n != before+1 {
+				t.Fatalf("body=%s: %d accounts, want %d", tc.name, n, before+1)
 			}
 		})
+	}
+}
+
+func TestImageGenerationOversizeDrainDoesNotChargeBudget(t *testing.T) {
+	rawBody := strings.NewReader(strings.Repeat("x", imageGenerationsMaxBody*2))
+	budget := newByteBudget(imageGenerationsMaxBody + 1)
+	hold := budget.newHold("acct_img")
+	defer hold.release()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", hold.reader(io.NopCloser(rawBody)))
+	req.ContentLength = -1
+	rec := httptest.NewRecorder()
+
+	var s Server
+	_, reqErr := s.parseImageGeneration(rec, req, rawBody, "acct_img", hold)
+	if reqErr == nil || reqErr.status != http.StatusRequestEntityTooLarge || reqErr.code != "request_too_large" {
+		t.Fatalf("reqErr=%+v, want 413 request_too_large", reqErr)
+	}
+	if hold.refused {
+		t.Fatal("oversize drain charged imageBodyBudget and set hold.refused")
+	}
+	if rest, err := io.ReadAll(rawBody); err != nil || len(rest) != 0 {
+		t.Fatalf("rawBody not drained: len=%d err=%v", len(rest), err)
 	}
 }

@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.13.1
+**Version:** 0.14.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -547,7 +547,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
-- 0.13.1 - SPEC-052-R005 (breaking): `POST /v1/balance/account` now refuses a
+- 0.14.0 - SPEC-052-R005 (breaking): `POST /v1/balance/account` now refuses a
   body that is over 4 KiB (`413 request_too_large`), times out (`408 request_body_timeout`),
   or is cut short (`400 invalid_request_body`), and creates no account for it.
   Previously, read errors (including bodies over 4 KiB) were ignored, which could

@@ -439,11 +439,19 @@ func TestPassiveAllocationCapsAndPrivacy(t *testing.T) {
 	}
 
 	// Already-allocated today's budget (e.g. from earlier run under another policy version)
-	// must bound subsequent awards so the 1,500 pts/day global cap can never be exceeded.
+	// must bound subsequent awards AND exclude already-paid miners from consuming budget twice.
 	priorSpent := DailyPassiveBudgetMicro - 1_000_000
+	alreadyPaidPub := parsedLow[0].PubkeyHex
+	unpaidPub := parsedLow[1].PubkeyHex
 	allocRem := AllocateDailyPassiveMicro(parsedLow, gatesLow, map[string]int{}, SeasonTotals{
-		PassiveTodayByPubkey: map[string]int64{"already-awarded-today": priorSpent},
+		PassiveTodayByPubkey: map[string]int64{alreadyPaidPub: priorSpent},
 	}, now)
+	if allocRem[alreadyPaidPub] != 0 {
+		t.Fatalf("already-paid miner received duplicate allocation %d", allocRem[alreadyPaidPub])
+	}
+	if allocRem[unpaidPub] == 0 {
+		t.Fatal("expected unpaid miner to receive remaining budget without already-paid miner consuming it")
+	}
 	var remTotal int64
 	for _, v := range allocRem {
 		remTotal += v

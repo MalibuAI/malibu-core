@@ -345,7 +345,7 @@ func AllocateDailyPassiveMicro(
 	var established, newcomers []candidate
 	for _, m := range miners {
 		g := gates[m.PubkeyHex]
-		if !g.Eligible || g.WashFlagged || m.OptOut || g.ExternalOnly {
+		if !g.Eligible || g.WashFlagged || m.OptOut || g.ExternalOnly || prior.PassiveTodayByPubkey[m.PubkeyHex] > 0 {
 			continue
 		}
 		isNew := isNewcomerMiner(m, minerHistoryDays[m.PubkeyHex], now)

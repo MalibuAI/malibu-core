@@ -905,6 +905,8 @@ func (s *Server) resolveAutoRoutingForRequest(
 	}
 	fbSlug := strings.TrimSpace(resolved.FallbackModel)
 	if fbSlug != "" && fbSlug != primaryEntry.relaySlug {
+		// Relay selects fallback_model from the same constraint-filtered candidate list
+		// and re-validates floor/cap/margin/breaker/channel on pinned dispatch.
 		if fbEntry, exists := bySlug[fbSlug]; exists && fbEntry.cfg.ID != primaryEntry.cfg.ID {
 			out = append(out, resolvedChatCandidate{
 				rawModel: selectorModel,
@@ -1003,8 +1005,8 @@ func (s *Server) refreshAutoModelsCache(origin, apiKey, keyHash string) ([]autoM
 		doneNow := s.now().UTC()
 		cache.mu.Lock()
 		cache.fetching = false
+		// Callers return early under cache.mu while cache.fetching is true, so origin/apiKeyHash stay invariant here.
 		if cache.origin != origin || cache.apiKeyHash != keyHash {
-			// A newer binding claimed the cache while this fetch was in flight; never overwrite it.
 			cache.mu.Unlock()
 			return
 		}

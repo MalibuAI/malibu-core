@@ -761,8 +761,11 @@ func TestAutoRoutingModelsCacheAndFailSoft(t *testing.T) {
 	// Second call hits cache (no extra Relay fetch)
 	body2 := map[string]any{"data": []any{}}
 	e.srv.mergeRouterBackendModels(body2, "", false)
-	if e.modelsHitCount != 1 {
-		t.Fatalf("expected cached /v1/models fetch count 1, got %d", e.modelsHitCount)
+	e.mu.Lock()
+	hits1 := e.modelsHitCount
+	e.mu.Unlock()
+	if hits1 != 1 {
+		t.Fatalf("expected cached /v1/models fetch count 1, got %d", hits1)
 	}
 	// Demo callers never see auto presets
 	bodyDemo := map[string]any{"data": []any{}}
@@ -780,8 +783,11 @@ func TestAutoRoutingModelsCacheAndFailSoft(t *testing.T) {
 	e2.mu.Unlock()
 	e2.srv.mergeRouterBackendModels(map[string]any{"data": []any{}}, "", false)
 	e2.srv.mergeRouterBackendModels(map[string]any{"data": []any{}}, "", false)
-	if e2.modelsHitCount != 1 {
-		t.Fatalf("expected 1 Relay /models fetch during failure backoff, got %d", e2.modelsHitCount)
+	e2.mu.Lock()
+	hits2 := e2.modelsHitCount
+	e2.mu.Unlock()
+	if hits2 != 1 {
+		t.Fatalf("expected 1 Relay /models fetch during failure backoff, got %d", hits2)
 	}
 }
 

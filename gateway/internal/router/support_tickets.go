@@ -90,7 +90,7 @@ var supportHandlerModes = map[string]bool{"agent_auto": true, "agent_copilot": t
 var supportPriorities = map[string]bool{"low": true, "normal": true, "high": true, "urgent": true}
 
 // supportEmailProviders checks verified OAuth providers first, then instant_email.
-var supportEmailProviders = []string{"github", "google", "instant_email"}
+var supportEmailProviders = []string{"github", "google", "apple", "email", "instant_email"}
 
 func (s *Server) supportWebhook() *supportWebhookDispatcher {
 	s.supportHookOnce.Do(func() {

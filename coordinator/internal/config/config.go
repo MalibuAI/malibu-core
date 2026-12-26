@@ -2200,6 +2200,24 @@ type RateCardEntry struct {
 	promptCacheHitRateSet bool
 }
 
+// DefaultPromptCacheWriteMultiplierPPM prices a prompt token written to an
+// upstream prompt cache (Claude-style cache_creation_input_tokens) at 1.25x
+// the row's prompt rate, the usual price of a five-minute Claude cache
+// write (the only lifetime the gateway forwards). The rate card has no
+// per-model cache-write price yet; the routed hold freezes this multiple,
+// so a per-model price can replace it without a schema change.
+const DefaultPromptCacheWriteMultiplierPPM int64 = 1_250_000
+
+// PromptCacheWriteMultiplierPPM is the cache-write price of this row as a
+// multiple of its prompt rate in parts per million, or 0 for a row with no
+// positive prompt rate.
+func (e RateCardEntry) PromptCacheWriteMultiplierPPM() int64 {
+	if e.PromptCreditsPerMtok <= 0 {
+		return 0
+	}
+	return DefaultPromptCacheWriteMultiplierPPM
+}
+
 func (e RateCardEntry) EffectivePromptCacheHitCreditsPerMtok() int64 {
 	if e.promptCacheHitRateSet || e.PromptCacheHitCreditsPerMtok != 0 || e.PromptCreditsPerMtok == 0 {
 		return e.PromptCacheHitCreditsPerMtok
@@ -4381,6 +4399,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.MemberTiers.Validate(); err != nil {
+		return err
+	}
+	if err := c.Partners.Validate(); err != nil {
 		return err
 	}
 	if len(c.Billing.RoutedRateCard) > 0 {

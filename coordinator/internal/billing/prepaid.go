@@ -215,6 +215,14 @@ func (b PrepaidBalance) Available() int64 {
 	return b.USDCAvailable() + b.PromoAvailable()
 }
 
+// accountHasSignInTx reports whether a GitHub, Google or wallet sign-in is
+// recorded for the account.
+func accountHasSignInTx(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	return hasRow(ctx, q, "grant account", `SELECT EXISTS(SELECT 1 FROM account_github_links WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM account_google_links WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, accountID)
+}
+
 func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, prepaidSchema); err != nil {
 		return fmt.Errorf("prepaid schema: %w", err)
@@ -552,7 +560,7 @@ SELECT bound_credits FROM promo_credit_holds
 			d.Short = true
 			return nil
 		case known:
-			ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
+			ka, err := s.storePrepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 			if err != nil {
 				return err
 			}
@@ -595,7 +603,7 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			d.Short = canStart
 			return nil
 		}
-		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
+		ka, err := s.storePrepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 		if err != nil {
 			return err
 		}
@@ -815,7 +823,7 @@ UPDATE prepaid_holds SET card_funded = 1
 			}
 			eligiblePaidUSDC := min(paidBackedUSDC, eligibleUSDC)
 			if eligiblePaidUSDC > 0 {
-				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, eligiblePaidUSDC, credits, providerCredits, now); err != nil {
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, eligiblePaidUSDC, credits, providerCredits, 0, now); err != nil {
 					return err
 				}
 			}

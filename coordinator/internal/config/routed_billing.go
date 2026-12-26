@@ -13,6 +13,14 @@ const maxRoutedLateAdmitMaxCredits int64 = 1_000_000_000
 // RoutedBillingConfig is the routed_billing namespace (SPEC-005 §2.1d).
 type RoutedBillingConfig struct {
 	LateAdmit RoutedLateAdmitConfig `yaml:"late_admit"`
+	// RequireSellerBinding refuses a routed close that names a seller on a
+	// hold with no seller recorded through POST
+	// /internal/seller-ledger/hold-seller (SPEC-005 Appendix H.3). Off
+	// (default) accepts such a close as before, for holds admitted before
+	// the record existed and gateways that do not record yet; a close that
+	// names a seller other than the recorded one is refused either way.
+	// Read at startup.
+	RequireSellerBinding bool `yaml:"require_seller_binding"`
 }
 
 // RoutedLateAdmitConfig gates POST /internal/routed-billing/late-admit, the

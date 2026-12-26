@@ -240,7 +240,7 @@ Per FR-B6, when a provider disconnects mid-stream the coordinator
 MUST emit:
 
 ```
-data: {"error":{"message":"Provider disconnected during streaming","type":"server_error","code":"provider_disconnected"}}
+data: {"error":{"message":"Stream interrupted. Please try again.","type":"server_error","code":"provider_disconnected"}}
 
 data: [DONE]
 

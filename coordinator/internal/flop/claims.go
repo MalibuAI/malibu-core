@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -267,12 +266,16 @@ func (s *Service) UpdateProfile(ctx context.Context, req ProfileUpdateRequest, a
 }
 
 // DeleteAccountClaims removes the claims and handles of an account that is
-// being closed (SPEC-005 §2.1h). The leaderboard drops them at its next refresh.
+// being closed (SPEC-005 §2.1i). The leaderboard drops them at its next refresh.
+// It fails closed while a configured campaign database is unreachable (after
+// attempting a reconnect) so closure never reports handles deleted against the
+// empty in-memory fallback.
 func (s *Service) DeleteAccountClaims(ctx context.Context, accountID string) error {
-	if s.cfg.StoreUnavailable {
-		return errors.New("flop: campaign store unavailable")
+	store, err := s.currentStore(ctx, true)
+	if err != nil {
+		return err
 	}
-	return s.store.DeleteAccountClaims(ctx, strings.TrimSpace(accountID))
+	return store.DeleteAccountClaims(ctx, strings.TrimSpace(accountID))
 }
 
 // MyMiners lists all active miner claims owned by the authenticated GitHub user.

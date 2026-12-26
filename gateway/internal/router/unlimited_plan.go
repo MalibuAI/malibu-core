@@ -14,7 +14,7 @@ import (
 // Unlimited Plan (SPEC-005 Appendix I.9). The coordinator decides entitlement
 // at admit and reports it as unlimited_applied; the gateway then:
 //   - runs the request in a per-account pool of unlimitedSlotsPerSeat slots
-//     per agent (admit's unlimited_agents * 2, at most unlimitedSlotsPerAccount),
+//     per agent (admit's unlimited_agents * 5, at most unlimitedSlotsPerAccount),
 //     apart from the account's other routed traffic,
 //   - in the slow lane (plan_slow_lane_paced), holds the request for the
 //     coordinator's wait, up to the pace hold (paceMaxWait), and admits
@@ -79,11 +79,26 @@ var unlimitedPaceBusyBackoff = []time.Duration{
 }
 
 const (
-	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat.
-	unlimitedSlotsPerSeat = 2
-	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (5 seats x 2 streams).
-	unlimitedSlotsPerAccount      = 10
+	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat
+	// (coordinator billing.UnlimitedSlotsPerSeat).
+	unlimitedSlotsPerSeat = 5
+	// unlimitedMaxSeats is the most seats one subscription can have
+	// (coordinator billing.UnlimitedMaxAgents).
+	unlimitedMaxSeats = 5
+	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (5 seats x 5 streams).
+	unlimitedSlotsPerAccount = unlimitedMaxSeats * unlimitedSlotsPerSeat
+	// unlimitedMaxWaitersPerAccount bounds the requests one account can have
+	// queued for a busy slot (X-Wait-For-Slot); it stays fixed per account so
+	// open coordinator holds stay under its 2 x slots ceiling at every seat count.
 	unlimitedMaxWaitersPerAccount = 2
+	// unlimitedMaxPreAdmitProbesPerAccount bounds the concurrent pre-admit
+	// probes an account past its routed concurrency cap may run (each holds a
+	// global/model slot and a coordinator admit). It stays at the earlier
+	// 10 rather than following unlimitedSlotsPerAccount, so accounts with no
+	// Unlimited subscription cannot push more requests past their cap; a
+	// probe is released right after admit, so it does not limit in-flight
+	// Unlimited requests.
+	unlimitedMaxPreAdmitProbesPerAccount = 10
 	// unlimitedMaxPaceWaitersPerAccount bounds the requests one account can
 	// have held in the slow-lane wait at once; more get 429 at once.
 	// Tightened to 4 to protect connection limits under longer streaming holds.
@@ -97,7 +112,62 @@ const (
 	// unlimitedEntitlementTTL bounds how long an Unlimited admit lifts the
 	// free-account bounds for the covered model without another admit.
 	unlimitedEntitlementTTL = 5 * time.Minute
+	// unlimitedMaxRequestBudget caps the upstream request context budget on
+	// Unlimited-admitted requests (streaming and non-streaming) so worst-case
+	// preDispatchWait (~60s: 5s admit + 15s image fetch + 10s unlimited slot
+	// + 30s routed queue) + upBudget (20m) + closeMargin (~16s) stays strictly
+	// below the coordinator's 25m Unlimited stale-hold reaper age.
+	// router_backend.go (shared by /v1/chat/completions, /v1/messages, and
+	// /v1/responses) is the only gateway path that dispatches a non-offline
+	// UnlimitedApplied hold: ehbp.go refuses and closes UnlimitedApplied holds
+	// immediately with 503, routed_offline_admit.go sets offline=1 (excluded
+	// from the 25m reaper), and media routes use media_holds.
+	unlimitedMaxRequestBudget = 20 * time.Minute
+	// unlimitedPacedSSEMessage is emitted on post-200 inline SSE
+	// plan_slow_lane_paced errors where HTTP headers can no longer carry
+	// Retry-After / X-Malibu-Next-Admit-At.
+	unlimitedPacedSSEMessage = "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after retry_after_ms (see next_admit_at for the full wait)"
 )
+
+func clampUnlimitedRequestBudget(budget time.Duration, unlimitedApplied bool, elapsedSinceAdmit time.Duration) time.Duration {
+	if !unlimitedApplied {
+		return budget
+	}
+	remaining := max(time.Duration(0), unlimitedMaxRequestBudget-max(elapsedSinceAdmit, 0))
+	if budget > remaining {
+		return remaining
+	}
+	return budget
+}
+
+// normalizeInternalPaceReason validates the coordinator's internal
+// pace_reason against the closed vocabulary (never sent to buyers).
+// Keep in sync with coordinator/internal/billing/unlimited_plan.go
+// (UnlimitedPaceReasons).
+func normalizeInternalPaceReason(reason string) string {
+	switch reason {
+	case "daily_boundary_open_hold",
+		"slow_lane_inflight",
+		"slow_lane_provisional",
+		"slow_lane_bucket",
+		"slow_lane_clock":
+		return reason
+	default:
+		return ""
+	}
+}
+
+func isBusyPaceReason(retryAfter time.Duration, paceReason string) bool {
+	if paceReason != "" {
+		switch paceReason {
+		case "daily_boundary_open_hold", "slow_lane_inflight", "slow_lane_provisional":
+			return true
+		default:
+			return false
+		}
+	}
+	return unlimitedPaceBusyRetryThreshold > 0 && retryAfter == unlimitedPaceBusyRetryThreshold
+}
 
 // Response headers on Unlimited-covered requests.
 const (
@@ -131,6 +201,53 @@ func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
 	}
 }
 
+type unlimitedPacedTiming struct {
+	retryAfterS  int64
+	retryAfterMs int64
+	nextAdmitAt  string
+}
+
+// computeUnlimitedPacedTiming is the single canonical timing calculation
+// shared by HTTP 429 headers (Retry-After / X-Malibu-Next-Admit-At) and
+// post-200 inline SSE plan_slow_lane_paced error payloads (retry_after_ms /
+// next_admit_at): normalize wait <= 0 (and < 1s) to 1s, clamp retry_after_ms
+// to [1000, 3_600_000], and format next_admit_at as now.Add(wait) rounded up
+// to whole RFC 3339 UTC seconds (preserving the uncapped full wait for
+// next_admit_at / X-Malibu-Next-Admit-At so HTTP header semantics never change;
+// callRoutedBillingJSON also caps coordinator wire waits at 3_600_000 ms).
+// Retry-After is intentionally capped at 60s (unlimitedPacedRetryAfterMax)
+// because agent clients abort on larger Retry-After headers; retry_after_ms
+// is capped at 3_600_000ms (matching the coordinator wire cap); next_admit_at
+// / X-Malibu-Next-Admit-At keeps the uncapped full wait rounded up to whole
+// RFC 3339 UTC seconds.
+func computeUnlimitedPacedTiming(wait time.Duration, now time.Time) unlimitedPacedTiming {
+	if wait < time.Second {
+		wait = time.Second
+	}
+	reportedS := int64((min(wait, unlimitedPacedRetryAfterMax) + time.Second - 1) / time.Second)
+	retryAfterMs := min(max(wait.Milliseconds(), int64(1000)), int64(3_600_000))
+	at := now.Add(wait)
+	if t := at.Truncate(time.Second); !t.Equal(at) {
+		at = t.Add(time.Second)
+	}
+	return unlimitedPacedTiming{
+		retryAfterS:  reportedS,
+		retryAfterMs: retryAfterMs,
+		nextAdmitAt:  at.UTC().Format(time.RFC3339),
+	}
+}
+
+// applyUnlimitedPacedSSEFields adds retry_after_ms and next_admit_at to an
+// inline SSE error object strictly when code == "plan_slow_lane_paced" and
+// timing is available. Non-paced errors omit both fields completely.
+func applyUnlimitedPacedSSEFields(errObj map[string]any, code string, paced *unlimitedPacedTiming) {
+	if code != "plan_slow_lane_paced" || paced == nil {
+		return
+	}
+	errObj["retry_after_ms"] = paced.retryAfterMs
+	errObj["next_admit_at"] = paced.nextAdmitAt
+}
+
 // setUnlimitedPacedHeaders sets, on a paced 429: Retry-After (whole
 // seconds, rounded up, 1 when the coordinator gave no wait, at most
 // unlimitedPacedRetryAfterMax), X-Should-Retry: true (the request was never
@@ -138,18 +255,11 @@ func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
 // the full wait, rounded up to the second). It returns the Retry-After value
 // in seconds sent to the client.
 func setUnlimitedPacedHeaders(h http.Header, wait time.Duration, now time.Time) int64 {
-	if wait <= 0 {
-		wait = time.Second
-	}
-	reportedS := int64((min(wait, unlimitedPacedRetryAfterMax) + time.Second - 1) / time.Second)
-	h.Set("Retry-After", strconv.FormatInt(reportedS, 10))
+	t := computeUnlimitedPacedTiming(wait, now)
+	h.Set("Retry-After", strconv.FormatInt(t.retryAfterS, 10))
 	h.Set(shouldRetryHeader, "true")
-	at := now.Add(wait)
-	if t := at.Truncate(time.Second); !t.Equal(at) {
-		at = t.Add(time.Second)
-	}
-	h.Set(unlimitedNextAdmitHeader, at.UTC().Format(time.RFC3339))
-	return reportedS
+	h.Set(unlimitedNextAdmitHeader, t.nextAdmitAt)
+	return t.retryAfterS
 }
 
 const (
@@ -217,7 +327,7 @@ type unlimitedPaceTrace struct {
 	waiterCapped  bool
 }
 
-func (s *Server) logUnlimitedPacedRefusal(r *http.Request, accountID, reqID, model, lane, outcome string, retryAfter time.Duration, reportedRetryAfterS int64, trace unlimitedPaceTrace) {
+func (s *Server) logUnlimitedPacedRefusal(r *http.Request, accountID, reqID, model, lane, outcome string, retryAfter time.Duration, reportedRetryAfterS int64, trace unlimitedPaceTrace, paceReason string) {
 	now := time.Now()
 	if s != nil && s.now != nil {
 		now = s.now()
@@ -244,6 +354,9 @@ func (s *Server) logUnlimitedPacedRefusal(r *http.Request, accountID, reqID, mod
 		"admit_attempts", trace.attempts,
 		"wait_for_slot", waitForUnlimitedSlot(r),
 		"pace_waiter_capped", trace.waiterCapped,
+	}
+	if paceReason != "" {
+		attrs = append(attrs, "pace_reason", paceReason)
 	}
 	if suppressed > 0 {
 		attrs = append(attrs, "suppressed_logs", suppressed)
@@ -274,7 +387,8 @@ func waitForUnlimitedSlot(r *http.Request) bool {
 }
 
 // unlimitedSlotLimit is the account's Unlimited slot count for an admit
-// that reported agents seats (0 from an older coordinator: 1 legacy seat = 2).
+// that reported agents seats (0 from an older coordinator: 1 legacy seat =
+// unlimitedSlotsPerSeat).
 func unlimitedSlotLimit(agents int) int {
 	if agents < 1 {
 		return unlimitedSlotsPerSeat
@@ -343,7 +457,7 @@ func (s *Server) paceHoldBudgetFor(earlySSEEligible bool) time.Duration {
 type earlySSEKeepaliveWriter interface {
 	startEarlySSEKeepalive() error
 	writeRawSSEKeepalive() error
-	writeEarlySSEError(status int, errType, code, msg string)
+	writeEarlySSEError(status int, errType, code, msg string, paced *unlimitedPacedTiming)
 	markEarlySSEDisconnected()
 }
 
@@ -428,6 +542,7 @@ func (e *earlySSEHold) commit() {
 		return
 	}
 	e.committed = true
+	stampAutoRoutingResponseHeaders(e.w.Header(), nil, autoRoutingContextFrom(e.ctx))
 	if e.adapter != nil {
 		_ = e.adapter.startEarlySSEKeepalive()
 		markRoutedWriteTrackerCommitted(e.w)
@@ -514,13 +629,29 @@ func (e *earlySSEHold) stop() {
 // writeError stops keepalives and emits a valid per-surface SSE terminal error
 // frame after early HTTP 200 commit.
 func (e *earlySSEHold) writeError(status int, errType, code, msg string) {
+	e.writeErrorWithPacedTiming(status, errType, code, msg, nil)
+}
+
+// writePacedError stops keepalives and emits a valid per-surface SSE terminal
+// error frame carrying canonical retry_after_ms and next_admit_at timing when
+// code == "plan_slow_lane_paced".
+func (e *earlySSEHold) writePacedError(status int, errType, code, msg string, wait time.Duration, now time.Time) {
+	var paced *unlimitedPacedTiming
+	if code == "plan_slow_lane_paced" {
+		t := computeUnlimitedPacedTiming(wait, now)
+		paced = &t
+	}
+	e.writeErrorWithPacedTiming(status, errType, code, msg, paced)
+}
+
+func (e *earlySSEHold) writeErrorWithPacedTiming(status int, errType, code, msg string, paced *unlimitedPacedTiming) {
 	if e == nil {
 		return
 	}
 	e.stop()
 	poisonDedupeCapture(e.w)
 	if e.adapter != nil {
-		e.adapter.writeEarlySSEError(status, errType, code, msg)
+		e.adapter.writeEarlySSEError(status, errType, code, msg, paced)
 		return
 	}
 	if errType == "" {
@@ -529,13 +660,15 @@ func (e *earlySSEHold) writeError(status int, errType, code, msg string) {
 	if msg == "" {
 		msg = "Request failed"
 	}
+	errObj := map[string]any{
+		"type":      errType,
+		"code":      code,
+		"message":   msg,
+		"retryable": gatewayRetryable(code),
+	}
+	applyUnlimitedPacedSSEFields(errObj, code, paced)
 	payload, err := json.Marshal(map[string]any{
-		"error": map[string]any{
-			"type":      errType,
-			"code":      code,
-			"message":   msg,
-			"retryable": gatewayRetryable(code),
-		},
+		"error": errObj,
 	})
 	if err == nil {
 		_, _ = e.w.Write([]byte("data: "))
@@ -564,10 +697,17 @@ func (e *earlySSEHold) markDisconnected() {
 // backing off repeated busy-retry responses (2 s -> 4 s -> 5 s) and adding
 // unlimitedPaceWakeMargin to avoid clock-skew double-admits.
 func paceWaitDuration(retryAfter time.Duration, busyStreak int) (time.Duration, int) {
+	return paceWaitDurationForReason(retryAfter, "", busyStreak)
+}
+
+// paceWaitDurationForReason uses the coordinator's closed-vocabulary internal
+// pace_reason for exact busy-retry classification when present, falling back
+// to retryAfter == unlimitedPaceBusyRetryThreshold for older coordinators.
+func paceWaitDurationForReason(retryAfter time.Duration, paceReason string, busyStreak int) (time.Duration, int) {
 	if retryAfter <= 0 {
 		return time.Second + unlimitedPaceWakeMargin, 0
 	}
-	if unlimitedPaceBusyRetryThreshold > 0 && retryAfter == unlimitedPaceBusyRetryThreshold && len(unlimitedPaceBusyBackoff) > 0 {
+	if isBusyPaceReason(retryAfter, paceReason) && len(unlimitedPaceBusyBackoff) > 0 {
 		idx := min(busyStreak, len(unlimitedPaceBusyBackoff)-1)
 		return unlimitedPaceBusyBackoff[idx] + unlimitedPaceWakeMargin, busyStreak + 1
 	}
@@ -680,7 +820,7 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 				break
 			}
 			var wait time.Duration
-			wait, busyStreak = paceWaitDuration(admitErr.RetryAfter, busyStreak)
+			wait, busyStreak = paceWaitDurationForReason(admitErr.RetryAfter, admitErr.PaceReason, busyStreak)
 			wait = min(wait, left)
 			if wait > 0 {
 				timer := time.NewTimer(wait)
@@ -720,6 +860,32 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 type unlimitedSlots struct {
 	mu       sync.Mutex
 	accounts map[string]*unlimitedAccountSlots
+	// inflight counts Unlimited requests holding a gateway-wide slot under
+	// router_backend.unlimited_max_inflight.
+	inflight int
+}
+
+// tryAcquireGatewayInflight takes one of max gateway-wide Unlimited slots
+// (max <= 0: no cap). The release is idempotent.
+func (u *unlimitedSlots) tryAcquireGatewayInflight(max int) (func(), bool) {
+	if max <= 0 {
+		return func() {}, true
+	}
+	u.mu.Lock()
+	if u.inflight >= max {
+		u.mu.Unlock()
+		return nil, false
+	}
+	u.inflight++
+	u.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u.mu.Lock()
+			u.inflight--
+			u.mu.Unlock()
+		})
+	}, true
 }
 
 type unlimitedPaceWaiter struct {
@@ -828,11 +994,12 @@ func (u *unlimitedSlots) unref(accountID string, a *unlimitedAccountSlots) {
 
 // tryAcquirePreAdmitProbe reserves a bounded pre-admit slot so an account whose
 // general routed concurrency is capped (e.g. free/instant or full PAYG) can
-// still probe coordinator admission for UnlimitedApplied up to unlimitedSlotsPerAccount concurrent checks.
+// still probe coordinator admission for UnlimitedApplied up to
+// unlimitedMaxPreAdmitProbesPerAccount concurrent checks.
 func (u *unlimitedSlots) tryAcquirePreAdmitProbe(accountID string) (func(), bool) {
 	a := u.ref(accountID)
 	u.mu.Lock()
-	if a.probing >= unlimitedSlotsPerAccount {
+	if a.probing >= unlimitedMaxPreAdmitProbesPerAccount {
 		u.mu.Unlock()
 		u.unref(accountID, a)
 		return nil, false

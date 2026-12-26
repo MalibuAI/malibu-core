@@ -27,10 +27,11 @@ type AccountDeletionRequest struct {
 // personal data is left here, DoneAt while any step is left anywhere. LastStep
 // names the step that did not finish.
 type AccountDeletionState struct {
-	RequestedAt time.Time
-	ErasedAt    time.Time
-	DoneAt      time.Time
-	LastStep    string
+	RequestedAt     time.Time
+	ErasedAt        time.Time
+	DoneAt          time.Time
+	LastStep        string
+	WaivedReferrals bool
 }
 
 // DeletionCandidate is an account an operator looked up for deletion.

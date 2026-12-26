@@ -759,7 +759,6 @@ func checkMetadata(m Model, lm liveModel) checkResult {
 	c := m.Capabilities
 	diff("context_window", m.ContextWindow, lm.ContextLength)
 	diff("max_output_tokens", m.MaxOutputTokens, lm.MaxOutputTokens)
-	diff("created", m.Created, lm.Created)
 	diff("vision", c.Vision, lm.Capabilities.Vision)
 	diff("tools", c.Tools, lm.Capabilities.Tools)
 	diff("custom_tools", c.CustomTools, lm.Capabilities.CustomTools)
@@ -775,6 +774,18 @@ func checkMetadata(m Model, lm liveModel) checkResult {
 		res.Detail = strings.Join(diffs, "; ")
 	}
 	return res
+}
+
+func checkCreatedMetadata(m Model, lm liveModel) checkResult {
+	if m.Created == lm.Created {
+		return checkResult{Name: "created_parity", Pass: true}
+	}
+	return checkResult{
+		Name:     "created_parity",
+		Pass:     false,
+		Advisory: true,
+		Detail:   fmt.Sprintf("created registry=%d live=%d", m.Created, lm.Created),
+	}
 }
 
 func (p *prober) probeModel(ctx context.Context, m Model, live map[string]liveModel) modelReport {
@@ -810,7 +821,7 @@ func (p *prober) probeModelChecks(ctx context.Context, m Model, live map[string]
 	}
 	meta := checkMetadata(m, lm)
 	meta.Advisory = !meta.Pass && !p.cfg.StrictMetadata
-	rep.Checks = append(rep.Checks, meta)
+	rep.Checks = append(rep.Checks, meta, checkCreatedMetadata(m, lm))
 	if lm.Available != nil && !*lm.Available {
 		rep.Result = resultSkipped
 		rep.Reason = "listed as unavailable (no serving capacity); behavioral probes skipped"

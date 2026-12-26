@@ -491,3 +491,56 @@ func TestClosedAccountDropsGivenUpCardLookup(t *testing.T) {
 		t.Fatalf("%d references after the last try, want the open account's", n)
 	}
 }
+
+func TestCloseAccountRechecksBlockersAtomically(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	seedPrepaidAccount(t, s, "acct_race", 5_000_000)
+	mx(t, s, `INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc) VALUES ('acct_race', 'r', 'fleet', 'ref1', 100, 10, 10, 9, 2, 'starter', 'pending', 'x', 'x')`)
+	seedSellerEarningRow(t, s, 1, "acct_race", "of", 300, now.Add(-time.Hour), now.Add(time.Hour))
+	if _, err := s.FreezeAccount(ctx, "acct_race", "review", now); err != nil {
+		t.Fatal(err)
+	}
+	mx(t, s, `INSERT INTO partners (code, account_id, unlimited_share_bps, attribution_term_days, created_at_utc, updated_at_utc) VALUES ('p1', 'acct_race', 1000, 30, 'x', 'x')`)
+
+	var blocked *AccountClosureBlockedError
+	if _, err := s.CloseAccount(ctx, "acct_race", now); !errors.As(err, &blocked) {
+		t.Fatalf("expected AccountClosureBlockedError, got %v", err)
+	}
+	wantAll := []string{ClosureBlockerUnderReview, ClosureBlockerAffiliateEarnings, ClosureBlockerSellerEarnings, ClosureBlockerPartner}
+	if !slices.Equal(blocked.Blockers, wantAll) {
+		t.Fatalf("blockers = %v, want %v", blocked.Blockers, wantAll)
+	}
+	if closed, err := s.AccountClosed(ctx, "acct_race"); err != nil || closed {
+		t.Fatalf("blocked account must not be closed: closed=%v err=%v", closed, err)
+	}
+
+	// WaiveReferralEarnings only waives affiliate earnings.
+	if _, err := s.CloseAccountWithOptions(ctx, "acct_race", now, CloseAccountOptions{WaiveReferralEarnings: true}); !errors.As(err, &blocked) {
+		t.Fatalf("expected AccountClosureBlockedError with waive, got %v", err)
+	}
+	wantNoAff := []string{ClosureBlockerUnderReview, ClosureBlockerSellerEarnings, ClosureBlockerPartner}
+	if !slices.Equal(blocked.Blockers, wantNoAff) {
+		t.Fatalf("blockers with waive = %v, want %v", blocked.Blockers, wantNoAff)
+	}
+
+	// Affiliate-only account can be closed when waived, not otherwise.
+	seedPrepaidAccount(t, s, "acct_aff", 5_000_000)
+	mx(t, s, `INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc) VALUES ('acct_aff', 'r', 'fleet', 'ref2', 100, 10, 10, 5, 0, 'starter', 'pending', 'x', 'x')`)
+	if _, err := s.CloseAccount(ctx, "acct_aff", now); !errors.As(err, &blocked) || !slices.Equal(blocked.Blockers, []string{ClosureBlockerAffiliateEarnings}) {
+		t.Fatalf("affiliate blocker err = %v", err)
+	}
+	if _, err := s.CloseAccountWithOptions(ctx, "acct_aff", now, CloseAccountOptions{WaiveReferralEarnings: true}); err != nil {
+		t.Fatalf("waived close failed: %v", err)
+	}
+
+	// Already-closed account stays idempotent even if a blocker appears later.
+	if _, err := s.FreezeAccount(ctx, "acct_aff", "late", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseAccount(ctx, "acct_aff", now.Add(time.Minute)); err != nil {
+		t.Fatalf("idempotent re-close must succeed: %v", err)
+	}
+}

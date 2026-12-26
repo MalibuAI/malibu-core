@@ -67,6 +67,10 @@ func parseMalibuSortHeader(r *http.Request) (mode, errCode, errMsg string) {
 // PublicModelIDFor and NormalizeModelKey for deduplication and gating, while
 // preserving the trimmed buyer-supplied ID for dispatch and response echo.
 func normalizeCandidateModelID(raw string) (canonical, dedupeKey string) {
+	return normalizeCandidateModelIDWithPolicy(raw, nil)
+}
+
+func normalizeCandidateModelIDWithPolicy(raw string, pol *RuntimePolicy) (canonical, dedupeKey string) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", ""
@@ -74,9 +78,9 @@ func normalizeCandidateModelID(raw string) (canonical, dedupeKey string) {
 	if config.IsPoolModelID(trimmed) {
 		return trimmed, strings.ToLower(trimmed)
 	}
-	norm := config.NormalizeModelKey(trimmed)
+	norm := pol.NormalizeModelKey(trimmed)
 	if norm == "" {
-		if pub := config.PublicModelIDFor(trimmed); pub != "" {
+		if pub := pol.PublicModelIDFor(trimmed); pub != "" {
 			norm = strings.ToLower(pub)
 		} else {
 			norm = strings.ToLower(trimmed)
@@ -90,6 +94,10 @@ func normalizeCandidateModelID(raw string) (canonical, dedupeKey string) {
 // fail-closed, normalizes each entry through PublicModelIDFor/NormalizeModelKey,
 // and deduplicates while preserving buyer preference order.
 func extractChatModelCandidates(rawModels json.RawMessage, primaryModel string) ([]string, error) {
+	return extractChatModelCandidatesWithPolicy(rawModels, primaryModel, nil)
+}
+
+func extractChatModelCandidatesWithPolicy(rawModels json.RawMessage, primaryModel string, pol *RuntimePolicy) ([]string, error) {
 	hasModelsField := len(rawModels) > 0
 	var parsedModels []string
 	if hasModelsField {
@@ -133,7 +141,7 @@ func extractChatModelCandidates(rawModels json.RawMessage, primaryModel string) 
 	out := make([]string, 0, len(rawList))
 	seen := make(map[string]struct{}, len(rawList))
 	for _, raw := range rawList {
-		canon, dedupeKey := normalizeCandidateModelID(raw)
+		canon, dedupeKey := normalizeCandidateModelIDWithPolicy(raw, pol)
 		if canon == "" {
 			continue
 		}
@@ -186,7 +194,7 @@ func privacyTargets(modelCfg config.RouterBackendModelConfig, targets []routedUp
 }
 
 func (s *Server) candidateModelPriceRank(rateCache *publicRateCardDerivedCache, model string) float64 {
-	norm := config.NormalizeModelKey(model)
+	norm := s.policy().NormalizeModelKey(model)
 	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), "-free") || strings.HasSuffix(norm, "-free") {
 		return 0
 	}
@@ -450,7 +458,10 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.
 	case "quota_exhausted":
 		// Fall back pre-stream only for uncharged local free-SKU daily quota exhaustion.
 		return ledger.isFreeQuotaExhausted()
-	case "duplicate_request_id", "wallet_session_storage_conflict",
+	case "auto_no_available_offers":
+		return true
+	case "auto_routing_disabled", "auto_routing_shadow_only",
+		"duplicate_request_id", "wallet_session_storage_conflict",
 		"invalid_request", "invalid_request_body", "invalid_sort_header", "invalid_trust_header", "zdr_stateful_unsupported", "enclave_cache_route_unsupported",
 		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
 		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped", "routed_billing_unavailable",

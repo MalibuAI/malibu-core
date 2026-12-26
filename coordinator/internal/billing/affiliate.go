@@ -26,6 +26,15 @@ CREATE TABLE IF NOT EXISTS affiliate_profiles (
 );
 CREATE INDEX IF NOT EXISTS idx_ap_code ON affiliate_profiles(code);
 
+-- Generated default codes an account handed out before its code changed. They
+-- keep resolving to the account, so links in circulation still credit it.
+CREATE TABLE IF NOT EXISTS affiliate_code_aliases (
+    code TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_aca_account ON affiliate_code_aliases(account_id);
+
 CREATE TABLE IF NOT EXISTS account_github_links (
     account_id TEXT PRIMARY KEY,
     github_user_id INTEGER NOT NULL,
@@ -343,6 +352,51 @@ func NormalizeReferralCode(raw string) (string, error) {
 	return code, nil
 }
 
+// generatedReferralCodePattern matches the codes generateDefaultReferralCode makes.
+var generatedReferralCodePattern = regexp.MustCompile(`^mb[0-9a-f]{8}$`)
+
+// referralCodeOwnerQ resolves a normalized referral code, current or retired,
+// to the account it credits. It returns "" when nobody holds the code.
+func referralCodeOwnerQ(ctx context.Context, q allowanceDB, code string) (string, error) {
+	var owner string
+	err := q.QueryRowContext(ctx, `
+SELECT account_id FROM affiliate_profiles WHERE code = ?1
+UNION ALL
+SELECT account_id FROM affiliate_code_aliases WHERE code = ?1
+LIMIT 1`, code).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("affiliate: lookup code owner: %w", err)
+	}
+	return owner, nil
+}
+
+// accountClickCodes selects the click rows of one account: its current code (?1)
+// and the retired codes of the account (?2).
+const accountClickCodes = `(code = ?1 OR code IN (SELECT code FROM affiliate_code_aliases WHERE account_id = ?2))`
+
+// retireGeneratedCodeTx keeps an account's generated code resolving to it after
+// newCode replaces it. Custom codes are not kept: an account can claim many, so
+// keeping each would let it hold names it no longer uses.
+func retireGeneratedCodeTx(ctx context.Context, conn *sql.Conn, accountID, newCode, stamp string) error {
+	prof, found, err := loadAffiliateProfile(ctx, conn, accountID)
+	if err != nil {
+		return err
+	}
+	if !found || prof.Code == newCode || !generatedReferralCodePattern.MatchString(prof.Code) {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_code_aliases (code, account_id, created_at_utc)
+VALUES (?, ?, ?)
+ON CONFLICT(code) DO NOTHING`, prof.Code, accountID, stamp); err != nil {
+		return fmt.Errorf("affiliate: retire code: %w", err)
+	}
+	return nil
+}
+
 func generateDefaultReferralCode() (string, error) {
 	var raw [4]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -527,11 +581,14 @@ SELECT account_id, code, is_vanity, created_at_utc, updated_at_utc
 		if err != nil {
 			return AffiliateProfile{}, fmt.Errorf("affiliate: generate code: %w", err)
 		}
+		// No row is inserted when the code is taken, as a current or a retired
+		// code; either way the next attempt draws a new one.
 		res, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc)
-VALUES (?, ?, 0, ?, ?)
+SELECT ?1, ?2, 0, ?3, ?3
+ WHERE NOT EXISTS (SELECT 1 FROM affiliate_code_aliases WHERE code = ?2)
 ON CONFLICT(code) DO NOTHING`,
-			accountID, code, stamp, stamp)
+			accountID, code, stamp)
 		if err != nil {
 			return AffiliateProfile{}, fmt.Errorf("affiliate: insert profile: %w", err)
 		}
@@ -562,11 +619,11 @@ func (s *Store) RecordAffiliateClick(ctx context.Context, rawCode string, now ti
 		now = time.Now().UTC()
 	}
 	day := now.UTC().Format("2006-01-02")
-	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM affiliate_profiles WHERE code = ?)`, code).Scan(&exists); err != nil {
-		return false, fmt.Errorf("affiliate: click code lookup: %w", err)
+	owner, err := referralCodeOwnerQ(ctx, s.db, code)
+	if err != nil {
+		return false, err
 	}
-	if exists == 0 {
+	if owner == "" {
 		return false, nil
 	}
 	if _, err := s.db.ExecContext(ctx, `
@@ -818,13 +875,12 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 			return fmt.Errorf("affiliate: attribution lookup: %w", err)
 		}
 
-		var referrerAccountID string
-		err = conn.QueryRowContext(ctx, `SELECT account_id FROM affiliate_profiles WHERE code = ?`, code).Scan(&referrerAccountID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrAffiliateNotFound
-		}
+		referrerAccountID, err := referralCodeOwnerQ(ctx, conn, code)
 		if err != nil {
-			return fmt.Errorf("affiliate: lookup code owner: %w", err)
+			return err
+		}
+		if referrerAccountID == "" {
+			return ErrAffiliateNotFound
 		}
 		// The code of a closed account lives on until its erasure, which an
 		// open dispute can hold.
@@ -840,7 +896,8 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 		// money (never checkout creation or failed payment intents):
 		//   - plan_fee_charges: inserted only by PurchaseUnlimited (after
 		//     verifying eligible >= price), MintUnlimitedStripeInvoice, and
-		//     MintUnlimitedSeatInvoice (paid Stripe invoices only).
+		//     MintUnlimitedSeatInvoice (paid Stripe invoices only). Free
+		//     operator_grant rows (GrantUnlimited) are left out.
 		//   - prepaid_stripe_payments: inserted only by CreditStripeDeposit
 		//     with CHECK(credited_credits > 0) for settled card deposits.
 		//   - prepaid_payments: filtered to status = 'credited', so 'pending'
@@ -855,7 +912,7 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 		var alreadyFunded int
 		if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
-    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND funding <> 'operator_grant')
     OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
     OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')`, referredAccountID).Scan(&alreadyFunded); err != nil {
 			return fmt.Errorf("affiliate: check prior funding: %w", err)
@@ -1013,15 +1070,19 @@ func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUse
 		} else if held {
 			return ErrAffiliateCodeTaken
 		}
-		var owner string
-		err = conn.QueryRowContext(ctx, `SELECT account_id FROM affiliate_profiles WHERE code = ?`, slug).Scan(&owner)
-		if err == nil && owner != accountID {
+		owner, err := referralCodeOwnerQ(ctx, conn, slug)
+		if err != nil {
+			return err
+		}
+		// Codes shaped like generated ones are never claimable by choice; an
+		// account may only go back to its own.
+		if owner != accountID && (owner != "" || generatedReferralCodePattern.MatchString(slug)) {
 			return ErrAffiliateCodeTaken
 		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("affiliate: check code availability: %w", err)
-		}
 		stamp := now.UTC().Format(time.RFC3339Nano)
+		if err := retireGeneratedCodeTx(ctx, conn, accountID, slug, stamp); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE affiliate_profiles
    SET code = ?, is_vanity = 1, updated_at_utc = ?
@@ -1239,10 +1300,10 @@ func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn,
 	if err != nil {
 		return err
 	}
-	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, now)
+	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, 0, now)
 }
 
-func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits int64, now time.Time) error {
+func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits, memberDiscountBps int64, now time.Time) error {
 	cfg := s.AffiliateConfig()
 	if !cfg.Enabled || usdcSpendCredits <= 0 {
 		return nil
@@ -1283,11 +1344,23 @@ SELECT referrer_account_id, blocked_reason
 		}
 	} else {
 		rateBps = routedBps
+		// DefaultRoutedMarginBps and RoutedMarginBpsByModel are gross margin
+		// estimates at list price (global_multiplier_ppm = 1_000_000).
 		marginBps := cfg.DefaultRoutedMarginBps
 		if mb, ok := cfg.RoutedMarginBpsByModel[normalizedModel]; ok && mb >= 0 {
 			marginBps = mb
 		} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
 			marginBps = mb
+		}
+		// Discounted revenue is (1 - d) * list and cost is (1 - m) * list, so
+		// post-discount margin is (m - d) / (1 - d), floored via math/big.
+		// Conservative whenever global_multiplier_ppm >= 1_000_000.
+		if memberDiscountBps != 0 {
+			if memberDiscountBps < 0 || memberDiscountBps >= 10_000 || marginBps <= memberDiscountBps {
+				marginBps = 0
+			} else {
+				marginBps = mulDivInt64(marginBps-memberDiscountBps, 10_000, 10_000-memberDiscountBps)
+			}
 		}
 		netMarginCredits = mulDivInt64(usdcSpendCredits, marginBps, 10_000)
 	}
@@ -1564,7 +1637,7 @@ func loadAffiliateDashboard(ctx context.Context, q allowanceDB, cfg config.Affil
 	tier, fleetBps, routedBps := tierRatesForCount(cfg, paying)
 
 	var clicks, signups int64
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(clicks), 0) FROM affiliate_click_counts WHERE code = ?`, prof.Code).Scan(&clicks); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(clicks), 0) FROM affiliate_click_counts WHERE `+accountClickCodes, prof.Code, accountID).Scan(&clicks); err != nil {
 		return AffiliateDashboard{}, fmt.Errorf("affiliate: clicks sum: %w", err)
 	}
 	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_attributions WHERE referrer_account_id = ? AND blocked_reason = ''`, accountID).Scan(&signups); err != nil {

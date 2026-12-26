@@ -22,7 +22,7 @@ import (
 // SPEC-006 §5.16 permanent account deletion. An owner asks by email and an
 // operator, who has checked that the account is theirs, deletes it here; there
 // is no buyer route. The account is shut at once, the coordinator closes the
-// billing side (SPEC-005 §2.1h), then the personal data is erased. A
+// billing side (SPEC-005 §2.1i), then the personal data is erased. A
 // background worker finishes whatever a failure, Stripe or an open card dispute
 // left over.
 
@@ -41,7 +41,10 @@ const (
 	deletionBlockerReferrals = "affiliate_earnings_unpaid"
 )
 
-var errDeletionCoordinator = errors.New("account deletion: coordinator refused or unavailable")
+var (
+	errDeletionCoordinator = errors.New("account deletion: coordinator refused or unavailable")
+	errDeletionBlocked     = errors.New("account deletion: coordinator reported blocker")
+)
 
 type accountDeletionStore interface {
 	FindAccountsForDeletion(ctx context.Context, query string, wallets []string, limit int) ([]storage.DeletionCandidate, error)
@@ -74,7 +77,7 @@ type accountDeletionPreview struct {
 
 func (s *Server) accountDeletionPreview(ctx context.Context, accountID, reqID string) (accountDeletionPreview, error) {
 	var p accountDeletionPreview
-	status, payload, err := s.callStripeInternal(ctx, http.MethodGet, "account-closure", accountID, reqID, "", "", nil)
+	status, payload, err := s.callStripeInternal(ctx, http.MethodGet, "account-closure", accountID, reqID, "", "", "", nil)
 	if err != nil {
 		return p, err
 	}
@@ -248,12 +251,17 @@ func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Reque
 		writeDeletionUnavailable(w)
 		return
 	}
-	if state == nil && !s.beginAccountDeletion(w, r, store, accountID, note, req.WaiveReferralEarnings) {
-		return
+	waiveReferrals := state != nil && state.WaivedReferrals
+	if state == nil {
+		var started bool
+		started, waiveReferrals = s.beginAccountDeletion(w, r, store, accountID, note, req.WaiveReferralEarnings)
+		if !started {
+			return
+		}
 	}
 	// The account is shut. What follows must not stop if the operator leaves.
 	ctx := context.WithoutCancel(r.Context())
-	s.finishAccountDeletion(ctx, store, accountID)
+	s.finishAccountDeletion(ctx, store, accountID, waiveReferrals)
 	status := "in_progress"
 	if state, err = store.LookupAccountDeletion(ctx, accountID); err != nil || state == nil {
 		// Begun, but its progress is unreadable; the worker goes on.
@@ -267,8 +275,9 @@ func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Reque
 }
 
 // beginAccountDeletion refuses a blocked account and shuts any other. It has
-// answered the request when it returns false.
-func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, store accountDeletionStore, accountID, note string, waiveReferrals bool) bool {
+// answered the request when it returns false. The second return value reports
+// whether unpaid referral earnings were actually present and waived.
+func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, store accountDeletionStore, accountID, note string, waiveReferrals bool) (bool, bool) {
 	walletSeller, err := s.walletSellerKnown(r.Context(), accountID)
 	if err == nil && !walletSeller {
 		_, err = s.store.LookupAccount(r.Context(), accountID)
@@ -279,13 +288,13 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 		} else {
 			writeDeletionUnavailable(w)
 		}
-		return false
+		return false, false
 	}
 	preview, err := s.accountDeletionPreview(r.Context(), accountID, requestID(r))
 	if err != nil {
 		slog.Warn("account deletion preview failed", "request_id", requestID(r), "error", err)
 		writeDeletionUnavailable(w)
-		return false
+		return false, false
 	}
 	waived := ""
 	if waiveReferrals && slices.Contains(preview.Blockers, deletionBlockerReferrals) {
@@ -294,7 +303,7 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 	}
 	if len(preview.Blockers) > 0 {
 		writeError(w, http.StatusConflict, "invalid_request_error", "account_deletion_blocked", "This account cannot be deleted yet: "+strings.Join(preview.Blockers, ", "))
-		return false
+		return false, false
 	}
 	err = store.BeginAccountDeletion(r.Context(), storage.AccountDeletionRequest{
 		AccountID: accountID, Note: note, WaivedEarnings: waived, WalletSeller: walletSeller, RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
@@ -302,9 +311,9 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 	if err != nil && !errors.Is(err, storage.ErrAccountDeletionStarted) {
 		slog.Error("account deletion could not start", "request_id", requestID(r), "error", err)
 		writeDeletionUnavailable(w)
-		return false
+		return false, false
 	}
-	return true
+	return true, waived != ""
 }
 
 // validDeletionNote keeps email addresses out of the permanent audit event.
@@ -314,10 +323,10 @@ func validDeletionNote(note string) bool {
 
 // finishAccountDeletion runs every step after the account is shut. Each step is
 // idempotent; an unfinished one is deferred for the worker.
-func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletionStore, accountID string) {
+func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletionStore, accountID string, waiveReferrals bool) {
 	ctx, cancel := context.WithTimeout(ctx, deletionStepTimeout)
 	defer cancel()
-	step, err := s.runAccountDeletionSteps(ctx, store, accountID)
+	step, err := s.runAccountDeletionSteps(ctx, store, accountID, waiveReferrals)
 	if step == "" {
 		if err = store.MarkAccountDeletionDone(ctx, accountID, s.now()); err == nil {
 			return
@@ -336,10 +345,12 @@ func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletio
 // runAccountDeletionSteps returns the step that did not finish, or "". A
 // failure on the seller side never keeps the billing side open: a shut account
 // must not be charged again.
-func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDeletionStore, accountID string) (string, error) {
+func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDeletionStore, accountID string, waiveReferrals bool) (string, error) {
 	sellerErr := s.closeSeller(ctx, accountID)
-	closure, err := s.closeBilling(ctx, accountID)
+	closure, err := s.closeBilling(ctx, accountID, waiveReferrals)
 	switch {
+	case errors.Is(err, errDeletionBlocked):
+		return "billing_blocked", errors.Join(err, sellerErr)
 	case err != nil:
 		return "billing", errors.Join(err, sellerErr)
 	case closure.RecordsHeld:
@@ -370,11 +381,18 @@ type billingClosure struct {
 	Complete    bool `json:"complete"`
 }
 
-func (s *Server) closeBilling(ctx context.Context, accountID string) (billingClosure, error) {
+func (s *Server) closeBilling(ctx context.Context, accountID string, waiveReferrals bool) (billingClosure, error) {
 	var c billingClosure
-	status, payload, err := s.callStripeInternal(ctx, http.MethodPost, "account-closure", accountID, mustID("req"), "", "", nil)
+	var body []byte
+	if waiveReferrals {
+		body = []byte(`{"waive_referral_earnings":true}`)
+	}
+	status, payload, err := s.callStripeInternal(ctx, http.MethodPost, "account-closure", accountID, mustID("req"), "", "", "", body)
 	if err != nil {
 		return c, err
+	}
+	if status == http.StatusConflict {
+		return c, fmt.Errorf("%w: status %d", errDeletionBlocked, status)
 	}
 	if status != http.StatusOK {
 		return c, fmt.Errorf("%w: status %d", errDeletionCoordinator, status)
@@ -543,6 +561,10 @@ func (s *Server) workAccountDeletion(ctx context.Context, store accountDeletionS
 		return false
 	}
 	defer leave()
-	s.finishAccountDeletion(ctx, store, accountID)
+	waived := false
+	if state, err := store.LookupAccountDeletion(ctx, accountID); err == nil && state != nil {
+		waived = state.WaivedReferrals
+	}
+	s.finishAccountDeletion(ctx, store, accountID, waived)
 	return true
 }

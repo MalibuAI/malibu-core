@@ -493,6 +493,39 @@ func TestStampVerificationBindsClaims(t *testing.T) {
 	requireErrContaining(t, loadAndValidate(t, root), "claims changed since verification")
 }
 
+func TestStampVerificationAcceptsAdvisoryCreatedMismatch(t *testing.T) {
+	root := fixtureRoot(t)
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	var widget Model
+	for _, m := range reg.Models {
+		if m.ID == "acme/widget-1" {
+			widget = m
+		}
+	}
+	report := probeReport{SchemaVersion: probeReportSchema, FinishedAt: "2026-12-10T00:00:00Z", Models: []modelReport{
+		{
+			ID:           "acme/widget-1",
+			Result:       resultPass,
+			ClaimsSHA256: ClaimsSHA256(widget),
+			Checks: []checkResult{
+				{Name: "metadata_parity", Pass: true},
+				{Name: "created_parity", Pass: false, Advisory: true, Detail: "created registry=1790000000 live=1790012345"},
+			},
+		},
+	}}
+	raw, _ := json.Marshal(report)
+	stamped, refused, err := StampVerification(root, reg, raw, "https://github.com/MalibuAI/malibu-core/actions/runs/42")
+	if err != nil || len(stamped) != 1 || stamped[0] != "acme/widget-1" || len(refused) != 0 {
+		t.Fatalf("stamped=%v refused=%v err=%v", stamped, refused, err)
+	}
+	if errs := loadAndValidate(t, root); len(errs) != 0 {
+		t.Fatalf("stamped registry must validate: %v", errs)
+	}
+}
+
 func TestStampVerificationRefusesTEEModels(t *testing.T) {
 	root := fixtureRoot(t)
 	reg, errs := LoadRegistry(root)

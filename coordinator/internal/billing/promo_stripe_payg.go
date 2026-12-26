@@ -189,7 +189,7 @@ SELECT COALESCE((SELECT credited_credits - clawback_offset_credits FROM prepaid_
 		EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > ?4)
 		OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND tx_hash <> ?2)
 		OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1 AND payment_intent_id <> ?3)
-		OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+		OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND funding <> 'operator_grant')
 		OR EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE account_id = ?1 AND charge_id > 0)`,
 		accountID, txHashKey, piID, max(thisNetPaid, 0))
 }

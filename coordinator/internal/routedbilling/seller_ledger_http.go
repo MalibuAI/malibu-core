@@ -27,6 +27,19 @@ type SellerLedgerStore interface {
 	ConvertSellerCredits(ctx context.Context, sellerAccountID, idempotencyKey string, amountCredits int64, now time.Time) (billing.SellerCreditConversion, error)
 }
 
+// HoldSellerStore records the seller of a routed hold (SPEC-005 Appendix
+// H.3); implemented by *billing.Store.
+type HoldSellerStore interface {
+	BindRoutedHoldSeller(ctx context.Context, in billing.RoutedHoldSellerInput) (billing.RoutedHoldSeller, error)
+}
+
+type holdSellerRequest struct {
+	HoldID              string `json:"hold_id"`
+	SupplierOfferID     string `json:"supplier_offer_id"`
+	SellerAccountID     string `json:"seller_account_id"`
+	SellerPayoutAddress string `json:"seller_payout_address,omitempty"`
+}
+
 type sellerWalletBindRequest struct {
 	SellerAccountID string `json:"seller_account_id"`
 	PayoutAddress   string `json:"payout_address"`
@@ -95,6 +108,10 @@ func (s *Service) serveSellerLedger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.utcNow()
+	if strings.TrimPrefix(r.URL.Path, SellerLedgerPrefix) == "hold-seller" {
+		s.serveHoldSeller(w, r, now)
+		return
+	}
 	requireOwned := func(sa, pid string) error {
 		_, err := sl.GetSellerPayout(r.Context(), sa, pid)
 		return err
@@ -155,6 +172,54 @@ func (s *Service) serveSellerLedger(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
+}
+
+// serveHoldSeller records who is paid for a routed hold before its close
+// (SPEC-005 Appendix H.3). It takes the seller-ledger credential, so the
+// general gateway token alone cannot choose the seller of a hold.
+func (s *Service) serveHoldSeller(w http.ResponseWriter, r *http.Request, now time.Time) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	store, ok := s.store.(HoldSellerStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+		return
+	}
+	var req holdSellerRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
+		return
+	}
+	rec, err := store.BindRoutedHoldSeller(r.Context(), billing.RoutedHoldSellerInput{
+		HoldID:          req.HoldID,
+		SupplierOfferID: req.SupplierOfferID,
+		SellerAccountID: req.SellerAccountID,
+		PayoutAddress:   req.SellerPayoutAddress,
+		Now:             now,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, billing.ErrRoutedSellerMismatch):
+			s.logSellerMismatch(err, "hold-seller")
+			s.countSellerBinding(SellerBindingMismatch)
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_seller_mismatch", "A different seller is already recorded on the hold")
+		case errors.Is(err, billing.ErrRoutedHoldNotFound):
+			writeError(w, http.StatusNotFound, "invalid_request_error", "routed_hold_not_found", "Routed hold not found")
+		case errors.Is(err, billing.ErrRoutedHoldConflict):
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", "Routed hold is closed")
+		case errors.Is(err, billing.ErrRoutedInvalid):
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		default:
+			s.cfg.Logger.Warn().Err(err).Str("hold_id", cutLogValue(req.HoldID)).Msg("routed hold seller record failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+		}
+		return
+	}
+	s.countSellerBinding(SellerBindingRecorded)
+	writeJSON(w, http.StatusOK, rec)
 }
 
 const sellerErrInvalid, sellerErrRate, sellerErrSrv = "invalid_request_error", "rate_limit_error", "server_error"
@@ -254,6 +319,7 @@ func (h sellerAccountsHandler) operatorKeyIsGatewayToken(creds auth.GatewayRoute
 var sellerLedgerRouteAuth = map[string]string{
 	"wallet": "gateway", "summary": "gateway", "payouts": "gateway",
 	"convert-credits":  "gateway",
+	"hold-seller":      "gateway", // seller of a routed hold (Appendix H.3)
 	"payouts/withdraw": "gateway", "payouts/submit": "gateway",
 	"payouts/fail": "gateway", "payouts/confirm": "gateway",
 	"accounts": "gateway_read", "config": "gateway_read",

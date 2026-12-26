@@ -262,9 +262,9 @@ func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
 //     ignores it; holds of jobs no newer gateway closes are refunded by the
 //     coordinator's stale-hold reaper. Rows are inserted with
 //     synchronous=FULL because they stand in for sealed journal records.
-//   - email_notification_prefs / email_notification_log (tables,
-//     migrate.go emailNotificationsDDL; malibu-core#208). An older gateway
-//     ignores them and sends no mail.
+//   - email_notification_prefs / email_notification_log / payment_email_log
+//     (tables, migrate.go emailNotificationsDDL; malibu-core#208). An older
+//     gateway ignores them and sends no mail.
 //   - device_authorizations / api_key_labels (tables, device_auth.go
 //     deviceAuthorizationsDDL; SPEC-006-R040, malibu-core#300). An older
 //     gateway ignores them: it serves no device routes, and its key list
@@ -371,6 +371,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureOAuthHandoffsIsNewAccountColumn(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureOAuthPKCEColumns(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUsageEventsCompositePK(ctx); err != nil {
@@ -2322,11 +2325,15 @@ func (s *Store) legacyPublicIssuanceCountTx(ctx context.Context, tx *immediateTx
 	// neither forgets recent signups nor counts one rail's against another.
 	switch surface {
 	case storage.SignupSurfaceShared:
-		query = `SELECT COUNT(*) FROM signup_events WHERE provider NOT IN ('github', 'google', 'evm', 'solana', 'instant_email') AND client_ip = ? AND created_at >= ?`
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider NOT IN ('github', 'google', 'apple', 'email', 'evm', 'solana', 'instant_email') AND client_ip = ? AND created_at >= ?`
 	case storage.SignupSurfaceGitHub:
 		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'github' AND client_ip = ? AND created_at >= ?`
 	case storage.SignupSurfaceGoogle:
 		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'google' AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceApple:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'apple' AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceEmail:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'email' AND client_ip = ? AND created_at >= ?`
 	case storage.SignupSurfaceWallet:
 		query = `SELECT COUNT(*) FROM signup_events WHERE provider IN ('evm', 'solana') AND client_ip = ? AND created_at >= ?`
 	case storage.SignupSurfaceInstant:

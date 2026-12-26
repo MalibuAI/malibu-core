@@ -65,13 +65,16 @@ func PublicModelIDForWithOverlay(model string, overlayPubToCanon, overlayCanonTo
 		return ""
 	}
 	norm := NormalizeModelKeyWithOverlay(model, overlayPubToCanon)
-	if norm == "" {
+	if norm == "" || IsPoolModelID(norm) {
 		return ""
 	}
 	if pub, ok := overlayCanonToPub[norm]; ok {
 		return pub
 	}
 	if canon, ok := overlayPubToCanon[publicModelIDKey(model)]; ok {
+		if IsPoolModelID(canon) {
+			return ""
+		}
 		if pub, exists := overlayCanonToPub[canon]; exists {
 			return pub
 		}

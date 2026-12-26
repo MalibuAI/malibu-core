@@ -287,6 +287,10 @@ func runCoordinator() (exitCode int) {
 			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
 			os.Exit(1)
 		}
+		if err := buyer.ValidateGatewayPolicyAgainstFeeds(bootGatewayPolicy, autotuneFeeds, cfg.Rewards.RateCard, cfg.Billing.RoutedRateCard); err != nil {
+			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
+			os.Exit(1)
+		}
 	}
 	providerhttp.Init(cfg.ProviderHTTP.TimeoutS)
 
@@ -320,7 +324,7 @@ func runCoordinator() (exitCode int) {
 	// affected components; every start (and --validate-boot) runs them here,
 	// before storage opens, so a release that would exit on them is refused
 	// before a deploy stops the live coordinator.
-	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
+	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil, bootGatewayPolicy); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
@@ -573,7 +577,15 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "billing routed rate card: %v\n", err)
 		os.Exit(1)
 	}
-	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard), time.Now().UTC())
+	var bootOverlay map[string]string
+	if bootGatewayPolicy != nil {
+		bootOverlay = bootGatewayPolicy.PublicModelIDs
+	}
+	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy), bootOverlay); err != nil {
+		fmt.Fprintf(os.Stderr, "free access rate card: %v\n", err)
+		os.Exit(1)
+	}
+	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy)), time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "billing config snapshot: %v\n", err)
 		os.Exit(1)
@@ -1439,6 +1451,7 @@ func runCoordinator() (exitCode int) {
 	// because disabling it is one way to stop pool traffic before a rollback.
 	startPoolSettlementExpirySweeper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	startUnlimitedRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if billingStore != nil {
 		startSellerPromotionJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	}
@@ -1451,6 +1464,9 @@ func runCoordinator() (exitCode int) {
 		buyerOpts = append(buyerOpts, buyer.WithGatewayPolicy(bootGatewayPolicy))
 	}
 	buyerServer := buyer.NewServer(registry, logger, startedAt, buyerOpts...)
+	bootGPCfg := cfg.GatewayPolicy
+	activeGatewayPolicyCfg.Store(&bootGPCfg)
+	startGatewayPolicyPoller(shutdownCtx, &activeGatewayPolicyCfg, buyerServer, logger)
 	wsServer.SetCatalogMaterialRoutingGate(buyerServer.CatalogMaterialMissingUnderEnforce)
 	wsServer.SetBuyerUXConformanceStatus(buyerServer.BuyerUXConformanceStatus)
 	startComputeScoring(shutdownCtx, cfg.ComputeIntegrity.Scoring, reqLogStore.DB(), wsServer, buyerServer, tokenStore, billingStore, metricsHandle, logger)
@@ -3592,13 +3608,32 @@ func startPoolSettlementExpirySweeper(ctx context.Context, sweeper poolSettlemen
 }
 
 const (
-	routedHoldReaperInterval = 5 * time.Minute
-	routedHoldReaperAge      = 3 * time.Hour
-	routedHoldReaperLimit    = 100
+	routedHoldReaperInterval      = 5 * time.Minute
+	routedHoldReaperAge           = 3 * time.Hour
+	routedHoldReaperLimit         = 100
+	unlimitedHoldReaperInterval   = 2 * time.Minute
+	unlimitedHoldReaperAge        = 25 * time.Minute // strictly > gateway unlimitedMaxRequestBudget (20m) + close margin
+	unlimitedHoldReaperLimit      = 100
+	unlimitedHoldReaperEnabledEnv = "MALIBU_UNLIMITED_HOLD_REAPER_ENABLED"
 )
+
+func unlimitedHoldReaperEnabled(raw string) (enabled bool, valid bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
 
 type routedHoldReaper interface {
 	ReapStaleRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error)
+}
+
+type unlimitedRoutedHoldReaper interface {
+	ReapStaleUnlimitedRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error)
 }
 
 // startRoutedHoldReaper closes stale active routed holds at bound credits.
@@ -3609,6 +3644,28 @@ func startRoutedHoldReaper(ctx context.Context, reaper routedHoldReaper, idle mo
 	startStaleHoldReaper(ctx, "routed hold reaper", routedHoldReaperInterval, func(sweepCtx context.Context, now time.Time) (int, error) {
 		return reaper.ReapStaleRoutedHolds(sweepCtx, routedHoldReaperAge, routedHoldReaperLimit, now)
 	}, "reaped stale active routed holds at bound credits", idle, logger)
+}
+
+// startUnlimitedRoutedHoldReaper closes stale active non-offline Unlimited
+// holds on a shorter window paired with the gateway's 20m Unlimited request
+// budget cap. Paid/prepaid and offline holds stay on startRoutedHoldReaper.
+func startUnlimitedRoutedHoldReaper(ctx context.Context, reaper unlimitedRoutedHoldReaper, idle moneySQLiteIdleTracker, logger zerolog.Logger) {
+	if reaper == nil {
+		return
+	}
+	rawGate := os.Getenv(unlimitedHoldReaperEnabledEnv)
+	enabled, valid := unlimitedHoldReaperEnabled(rawGate)
+	if !valid {
+		logger.Warn().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unrecognized unlimited routed hold reaper gate value; keeping 25m reaper disabled and falling back to 3h routed hold reaper")
+		return
+	}
+	if !enabled {
+		logger.Info().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unlimited routed hold reaper disabled by environment rollback gate; falling back to 3h routed hold reaper")
+		return
+	}
+	startStaleHoldReaper(ctx, "unlimited routed hold reaper", unlimitedHoldReaperInterval, func(sweepCtx context.Context, now time.Time) (int, error) {
+		return reaper.ReapStaleUnlimitedRoutedHolds(sweepCtx, unlimitedHoldReaperAge, unlimitedHoldReaperLimit, now)
+	}, "reaped stale active unlimited routed holds at bound credits", idle, logger)
 }
 
 type providerEarningsRollupRefresher interface {
@@ -5093,6 +5150,12 @@ func warnDeprecatedCompatibilityFields(logger zerolog.Logger, policy config.Comp
 	}
 }
 
+var (
+	activeGatewayPolicyCfg atomic.Pointer[config.GatewayPolicyConfig]
+	activeGatewayPolicyGen atomic.Uint64
+	gatewayPolicyReloadMu  sync.Mutex
+)
+
 func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 config.Tier2Config, logger zerolog.Logger, wsServer *providerws.Server, buyerServer *buyer.Server, autotuneCatalog *autotune.Catalog, autotuneEvidenceStore autotune.EvidenceStore, trustPoolAdminReloader trustpool.CreatorAdminConfigReloader, billingStores ...*billing.Store) {
 	// SPEC-016 v0.1.23 §6.5: the general SIGHUP reload must not parse,
 	// env-resolve, or validate payout.security.*, and a payout.* key
@@ -5243,6 +5306,14 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 	// commits: a rejected reload leaves every one of them as it was.
 	billingSnapshotCommitted := false
 	var billingSnapshotID int64
+	gatewayPolicyReloadLocked := false
+	unlockGatewayPolicyReload := func() {
+		if gatewayPolicyReloadLocked {
+			gatewayPolicyReloadMu.Unlock()
+			gatewayPolicyReloadLocked = false
+		}
+	}
+	defer unlockGatewayPolicyReload()
 	if len(billingStores) > 0 && billingStores[0] != nil {
 		if err := buyer.ValidateRoutedRateCardAgainstFeeds(
 			candidateAutotuneFeedsForRuntimeParity(buyerServer, haveReloadedAutotune, reloadedAutotuneFeeds),
@@ -5260,9 +5331,28 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		// written, and the force-void flag stays at its prior value.
 		// Only AFTER COMMIT do we publish the rewards / settlement
 		// in-memory configs that depend on the snapshot id.
+		// Hold gatewayPolicyReloadMu across activeGP read -> snapshot write ->
+		// PublishEconomicsWithRouted -> gatewayPolicy reload so a concurrent
+		// background poller cannot regress billingSnapshotID.
+		gatewayPolicyReloadMu.Lock()
+		gatewayPolicyReloadLocked = true
+		var activeGP *buyer.GatewayPolicySnapshot
+		var activeOverlay map[string]string
+		if buyerServer != nil {
+			activeGP = buyerServer.CurrentGatewayPolicy()
+			if activeGP != nil {
+				activeOverlay = activeGP.PublicModelIDs
+			}
+		}
+		if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, activeGP), activeOverlay); err != nil {
+			logger.Error().Err(err).Msg("free access rate card reload rejected")
+			wsServer.DiscardStagedRelease()
+			// unlockGatewayPolicyReload runs via defer registered above.
+			return
+		}
 		snapshotID, err := reloadBillingConfigV05(billingStores[0],
 			context.Background(),
-			billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard),
+			billing.EffectiveRewardsConfig(cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, activeGP)),
 			cfg.Billing.QuarantineResolutionForceVoidEnabled,
 			cfg.Billing.QuarantineResolutionForceCreditEnabled,
 			int64(cfg.Billing.ForceCreditSettlementHoldSeconds),
@@ -5428,7 +5518,23 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "buyer_ux_conformance_reload").
 			Msg("routing.buyer_ux_conformance_path reload: conformance records changed")
 	}
-	reloadGatewayPolicyOnBuyerServer(cfg.GatewayPolicy, buyerServer, logger)
+	// Strict lock order everywhere: gatewayPolicyReloadMu -> economicsMu -> billingMu.
+	// When the billing branch did not already acquire gatewayPolicyReloadMu, take
+	// it now; the function-scope defer guarantees release on every exit path.
+	if !gatewayPolicyReloadLocked {
+		gatewayPolicyReloadMu.Lock()
+		gatewayPolicyReloadLocked = true
+	}
+	updatedGPCfg := cfg.GatewayPolicy
+	activeGatewayPolicyCfg.Store(&updatedGPCfg)
+	newGPGen := activeGatewayPolicyGen.Add(1)
+	reloadGatewayPolicyOnBuyerServerLocked(cfg.GatewayPolicy, newGPGen, buyerServer, logger)
+	unlockGatewayPolicyReload()
+	if activeGP := buyerServer.CurrentGatewayPolicy(); activeGP != nil {
+		if err := buyerServer.ValidateGatewayPolicySnapshot(activeGP); err != nil {
+			logger.Error().Err(err).Int64("gateway_policy_version", activeGP.Version).Msg("active gateway_policy conflicts with reloaded feeds or rate card; native/static rows retain precedence")
+		}
+	}
 	if buyerChanged, wsChanged := buyerServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS), wsServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS); buyerChanged || wsChanged {
 		logger.Info().
 			Float64("min_provider_throughput_tps", cfg.Routing.MinProviderThroughputTPS).
@@ -5758,8 +5864,20 @@ func intakeObserverFor(a *intake.Aggregator) buyer.IntakeObserver {
 	return a
 }
 
-func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServer *buyer.Server, logger zerolog.Logger) {
+func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, expectedGen uint64, buyerServer *buyer.Server, logger zerolog.Logger) {
 	if buyerServer == nil {
+		return
+	}
+	gatewayPolicyReloadMu.Lock()
+	defer gatewayPolicyReloadMu.Unlock()
+	reloadGatewayPolicyOnBuyerServerLocked(cfg, expectedGen, buyerServer, logger)
+}
+
+func reloadGatewayPolicyOnBuyerServerLocked(cfg config.GatewayPolicyConfig, expectedGen uint64, buyerServer *buyer.Server, logger zerolog.Logger) {
+	if buyerServer == nil {
+		return
+	}
+	if expectedGen > 0 && activeGatewayPolicyGen.Load() != expectedGen {
 		return
 	}
 	prev := buyerServer.CurrentGatewayPolicy()
@@ -5786,13 +5904,65 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		next.SignatureBase64 == prev.SignatureBase64 {
 		return
 	}
-	buyerServer.SetGatewayPolicy(next)
+	if err := buyerServer.CommitGatewayPolicy(next, true); err != nil {
+		logger.Error().Err(err).Msg("gateway_policy commit rejected; keeping prior policy")
+		return
+	}
 	logger.Info().
 		Int64("gateway_policy_version", next.Version).
 		Str("gateway_policy_sha256", next.SHA256).
 		Str("gateway_policy_key_id", next.KeyID).
 		Str("event", "gateway_policy_sighup_reload").
 		Msg("gateway_policy signed runtime policy reloaded without restart")
+}
+
+func reloadGatewayPolicyFromPtr(cfgPtr *atomic.Pointer[config.GatewayPolicyConfig], buyerServer *buyer.Server, logger zerolog.Logger) *config.GatewayPolicyConfig {
+	if cfgPtr == nil || buyerServer == nil {
+		return nil
+	}
+	gatewayPolicyReloadMu.Lock()
+	defer gatewayPolicyReloadMu.Unlock()
+	cur := cfgPtr.Load()
+	if cur == nil || strings.TrimSpace(cur.Path) == "" {
+		return cur
+	}
+	gen := activeGatewayPolicyGen.Load()
+	reloadGatewayPolicyOnBuyerServerLocked(*cur, gen, buyerServer, logger)
+	return cur
+}
+
+// startGatewayPolicyPoller polls gateway_policy.path + signature_path on
+// EffectivePollInterval (default 20s) so signed dynamic model/rate-card/route
+// bundles hot-reload without requiring SIGHUP or coordinator restart. Invalid
+// signatures, rollbacks, schema errors, or feed collisions fail closed while
+// retaining the last-known-good snapshot.
+func startGatewayPolicyPoller(ctx context.Context, cfgPtr *atomic.Pointer[config.GatewayPolicyConfig], buyerServer *buyer.Server, logger zerolog.Logger) {
+	if ctx == nil || cfgPtr == nil || buyerServer == nil {
+		return
+	}
+	interval := config.DefaultGatewayPolicyPollSeconds * time.Second
+	if initCfg := cfgPtr.Load(); initCfg != nil && strings.TrimSpace(initCfg.Path) != "" {
+		interval = initCfg.EffectivePollInterval()
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cur := reloadGatewayPolicyFromPtr(cfgPtr, buyerServer, logger)
+				if cur == nil || strings.TrimSpace(cur.Path) == "" {
+					continue
+				}
+				if nextInterval := cur.EffectivePollInterval(); nextInterval != interval {
+					interval = nextInterval
+					ticker.Reset(interval)
+				}
+			}
+		}
+	}()
 }
 
 // validateBootManifestWitness checks, for --validate-boot only, the access a
@@ -5812,9 +5982,16 @@ func validateBootManifestWitness(cfg config.TrustedPoolsConfig) (string, error) 
 // validateBootPostStorageChecks repeats, for --validate-boot, the boot checks
 // that a real start runs after opening storage but that depend only on the
 // config and the loaded feeds. A real start still runs each of them in place.
-func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool) error {
+func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool, bootGatewayPolicy *buyer.GatewayPolicySnapshot) error {
 	if err := buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
 		return fmt.Errorf("billing routed rate card: %w", err)
+	}
+	var bootOverlay map[string]string
+	if bootGatewayPolicy != nil {
+		bootOverlay = bootGatewayPolicy.PublicModelIDs
+	}
+	if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, bootGatewayPolicy), bootOverlay); err != nil {
+		return fmt.Errorf("free access rate card: %w", err)
 	}
 	if haveCatalog {
 		if _, err := cfg.AutotuneFeeds.ProviderAdmissionBridgeDeadlineTime(); err != nil {

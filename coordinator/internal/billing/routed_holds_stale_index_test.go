@@ -1,6 +1,7 @@
 package billing
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"strings"
@@ -81,5 +82,116 @@ func TestStaleRoutedHoldQueriesUseActiveCreatedIndex(t *testing.T) {
 	plan = routedHoldsQueryPlan(t, db, countStaleRoutedHoldsSQL, cutoff)
 	if !strings.Contains(plan, "SEARCH routed_holds USING COVERING INDEX idx_routed_holds_active_created (created_at<?)") {
 		t.Fatalf("stale hold count is not answered from idx_routed_holds_active_created:\n%s", plan)
+	}
+
+	plan = routedHoldsQueryPlan(t, db, listStaleUnlimitedRoutedHoldsSQL, cutoff, 100)
+	if !strings.Contains(plan, "SEARCH routed_holds USING INDEX idx_routed_holds_active_created (created_at<?)") {
+		t.Fatalf("stale unlimited hold list does not seek idx_routed_holds_active_created:\n%s", plan)
+	}
+	if strings.Contains(plan, "SCAN routed_holds") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Fatalf("stale unlimited hold list scans or sorts routed_holds:\n%s", plan)
+	}
+}
+
+func TestReapStaleUnlimitedRoutedHoldsIsolation(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	day := now.Format("2006-01-02")
+
+	// 1. Prepaid hold older than 25m must NOT be reaped by the Unlimited reaper.
+	seedPrepaidAccount(t, store, "acct-prepaid-reap", 10_000)
+	prepaidHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-prepaid-reap",
+		RequestID:           "req-prepaid-old",
+		Model:               slowLaneModel,
+		NormalizedModel:     slowLaneModel,
+		Funding:             RoutedFundingPrepaid,
+		Day:                 day,
+		MaxPromptTokens:     1000,
+		MaxOutputTokens:     500,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now.Add(-40 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("admit prepaid hold: %v", err)
+	}
+
+	// 1b. Allowance (non-Unlimited) hold older than 25m must NOT be reaped.
+	seedAllowanceGrant(t, store, "acct-allow-reap", day, 10_000)
+	allowHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-allow-reap",
+		RequestID:           "req-allow-old",
+		Model:               slowLaneModel,
+		NormalizedModel:     slowLaneModel,
+		Funding:             RoutedFundingAllowance,
+		Day:                 day,
+		MaxPromptTokens:     1000,
+		MaxOutputTokens:     500,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now.Add(-40 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("admit allowance hold: %v", err)
+	}
+
+	// 2. Non-offline Unlimited hold older than 25m MUST be reaped.
+	cfg := bucketTestConfig(store, 400_000)
+	cfg.FairUseUnitsPerDay = 10_000_000
+	store.SetUnlimitedPlanConfig(cfg)
+	subscribeAgentsForTest(t, store, "acct-unl-reap", 1, now.Add(-2*time.Hour))
+	unlOld := mustAdmitBucket(t, store, "acct-unl-reap", "req-unl-old", now.Add(-30*time.Minute))
+
+	// 3. Offline Unlimited hold older than 25m must NOT be reaped by the Unlimited reaper.
+	unlOffline := mustAdmitBucket(t, store, "acct-unl-reap", "req-unl-offline", now.Add(-40*time.Minute))
+	if _, err := store.db.ExecContext(ctx, `UPDATE routed_holds SET offline = 1 WHERE hold_id = ?`, unlOffline.HoldID); err != nil {
+		t.Fatalf("mark offline hold: %v", err)
+	}
+
+	// 4. Fresh non-offline Unlimited hold (10m old) must NOT be reaped.
+	unlFresh := mustAdmitBucket(t, store, "acct-unl-reap", "req-unl-fresh", now.Add(-10*time.Minute))
+
+	reaped, err := store.ReapStaleUnlimitedRoutedHolds(ctx, 25*time.Minute, 100, now)
+	if err != nil || reaped != 1 {
+		t.Fatalf("ReapStaleUnlimitedRoutedHolds got reaped=%d err=%v, want 1", reaped, err)
+	}
+
+	assertStatus := func(holdID, want string) {
+		t.Helper()
+		var got string
+		if err := store.db.QueryRowContext(ctx, `SELECT status FROM routed_holds WHERE hold_id = ?`, holdID).Scan(&got); err != nil {
+			t.Fatalf("status lookup %s: %v", holdID, err)
+		}
+		if got != want {
+			t.Fatalf("hold %s status = %q, want %q", holdID, got, want)
+		}
+	}
+	assertStatus(unlOld.HoldID, "closed")
+	assertStatus(unlFresh.HoldID, "active")
+	assertStatus(unlOffline.HoldID, "active")
+	assertStatus(prepaidHold.HoldID, "active")
+	assertStatus(allowHold.HoldID, "active")
+
+	// Late close on the already-reaped Unlimited hold is idempotent with 0 gross_credits.
+	lateCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           unlOld.HoldID,
+		PromptTokens:     100,
+		CompletionTokens: 50,
+		SettleReason:     "completed",
+		Now:              now.Add(time.Minute),
+	})
+	if err != nil || lateCharge.GrossCredits != 0 {
+		t.Fatalf("late close on reaped unlimited hold: err=%v charge=%+v", err, lateCharge)
+	}
+
+	// At now+3h all 4 remaining active holds (prepaid, allowance, offline, and
+	// fresh, which is now 3h10m old) are past the 3h cutoff and are reaped.
+	reapedAll, err := store.ReapStaleRoutedHolds(ctx, 3*time.Hour, 100, now.Add(3*time.Hour))
+	if err != nil || reapedAll != 4 {
+		t.Fatalf("ReapStaleRoutedHolds at 3h got reaped=%d err=%v, want 4", reapedAll, err)
 	}
 }

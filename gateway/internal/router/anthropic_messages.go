@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ type anthropicMessagesAdapter struct {
 	dst                 http.ResponseWriter
 	requestID           string
 	now                 func() time.Time
+	runtimePolicy       *RuntimePolicy
 	modelSupportsVision func(candidates []string, hasTools bool) bool
 
 	model                   string
@@ -90,6 +92,9 @@ type anthropicMessagesAdapter struct {
 	// by the routed lane when the serving upstream is a Claude model.
 	structuredThinkingAllowed bool
 	nativeHints               *anthropicNativeHints
+	// errorParam preserves the param field from gateway-authored translation
+	// errors when the adapter re-emits the buffered error envelope.
+	errorParam string
 }
 
 // anthropicNativeHints captures Anthropic-native request metadata (cache_control
@@ -104,6 +109,28 @@ type anthropicNativeHints struct {
 	// assistantThinkingBlocks maps translated chat message index -> original
 	// thinking / redacted_thinking blocks (preserving signatures and opaque data).
 	assistantThinkingBlocks map[int][]map[string]any
+}
+
+// carriesCacheControl reports whether any hinted block carries a buyer
+// cache_control breakpoint (thinking blocks included).
+func (h *anthropicNativeHints) carriesCacheControl() bool {
+	if h == nil {
+		return false
+	}
+	if anthropicBlocksCarryCacheControl(h.systemBlocks) {
+		return true
+	}
+	for _, hint := range h.msgCacheControls {
+		if anthropicBlocksCarryCacheControl(hint.blocks) {
+			return true
+		}
+	}
+	for _, tb := range h.assistantThinkingBlocks {
+		if anthropicBlocksCarryCacheControl(tb) {
+			return true
+		}
+	}
+	return false
 }
 
 type anthropicMessageCacheHint struct {
@@ -272,6 +299,10 @@ func anthropicMessagesAdapterFromContext(ctx context.Context) *anthropicMessages
 }
 
 func writeAnthropicMessagesError(w http.ResponseWriter, status int, typ, code, message string, retryableOverride ...bool) {
+	writeAnthropicMessagesErrorWithParam(w, status, typ, code, message, "", retryableOverride...)
+}
+
+func writeAnthropicMessagesErrorWithParam(w http.ResponseWriter, status int, typ, code, message, param string, retryableOverride ...bool) {
 	if typ == "" {
 		typ = "invalid_request_error"
 	}
@@ -283,14 +314,18 @@ func writeAnthropicMessagesError(w http.ResponseWriter, status int, typ, code, m
 		retryable = retryableOverride[0]
 	}
 	setGatewayRetryAfter(w, status, code, retryable)
+	errBody := map[string]any{
+		"type":      typ,
+		"message":   message,
+		"code":      code,
+		"retryable": retryable,
+	}
+	if param != "" {
+		errBody["param"] = param
+	}
 	writeJSON(w, status, map[string]any{
-		"type": "error",
-		"error": map[string]any{
-			"type":      typ,
-			"message":   message,
-			"code":      code,
-			"retryable": retryable,
-		},
+		"type":  "error",
+		"error": errBody,
 	})
 }
 
@@ -435,7 +470,7 @@ func (a *anthropicMessagesAdapter) writeRawSSEKeepalive() error {
 
 // writeEarlySSEError emits a valid Anthropic SSE error frame when a request
 // fails after early HTTP 200 keepalive commit.
-func (a *anthropicMessagesAdapter) writeEarlySSEError(status int, errType, code, msg string) {
+func (a *anthropicMessagesAdapter) writeEarlySSEError(status int, errType, code, msg string, paced *unlimitedPacedTiming) {
 	if !a.stream || a.replayBody || a.streamDone {
 		return
 	}
@@ -447,14 +482,16 @@ func (a *anthropicMessagesAdapter) writeEarlySSEError(status int, errType, code,
 		msg = "Request failed"
 	}
 	retryable := gatewayRetryable(code)
+	errObj := map[string]any{
+		"type":      typ,
+		"message":   msg,
+		"code":      code,
+		"retryable": retryable,
+	}
+	applyUnlimitedPacedSSEFields(errObj, code, paced)
 	a.emitSSE("error", map[string]any{
-		"type": "error",
-		"error": map[string]any{
-			"type":      typ,
-			"message":   msg,
-			"code":      code,
-			"retryable": retryable,
-		},
+		"type":  "error",
+		"error": errObj,
 	})
 	a.streamDone = true
 	a.flush()
@@ -521,7 +558,7 @@ func (a *anthropicMessagesAdapter) finish() {
 		body, err := a.translateNonStreamingResponse(a.body.Bytes())
 		if err != nil {
 			a.dst.Header().Del(malibuTEEHeader)
-			writeAnthropicMessagesError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
+			writeAnthropicMessagesError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Service returned an invalid response. Please try again.")
 			return
 		}
 		a.dst.Header().Set("Content-Type", "application/json")
@@ -558,7 +595,8 @@ func (a *anthropicMessagesAdapter) writeBufferedAnthropicError(status int) {
 		a.wroteBody = true
 		return
 	}
-	writeAnthropicMessagesError(a.dst, outStatus, typ, code, msg, retryable)
+	writeAnthropicMessagesErrorWithParam(a.dst, outStatus, typ, code, msg, a.errorParam, retryable)
+	a.errorParam = ""
 	a.wroteBody = true
 }
 
@@ -645,6 +683,10 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 	}
 	if err := anthropicValidateNestedRequest(raw); err != nil {
+		var typed *anthropicMessagesTranslationError
+		if errors.As(err, &typed) {
+			return nil, typed
+		}
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 	}
 	var req struct {
@@ -664,7 +706,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request_body", message: "Malformed JSON"}
 	}
-	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	candidates, candErr := extractChatModelCandidatesWithPolicy(req.Models, req.Model, a.runtimePolicy)
 	if candErr != nil {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: candErr.Error()}
 	}
@@ -738,6 +780,10 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if len(req.Tools) > 0 {
 		tools, err := anthropicToolsToChatTools(req.Tools)
 		if err != nil {
+			var typed *anthropicMessagesTranslationError
+			if errors.As(err, &typed) {
+				return nil, typed
+			}
 			return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
 		}
 		chat["tools"] = tools
@@ -1167,6 +1213,15 @@ func anthropicValidateNestedRequest(raw map[string]json.RawMessage) error {
 			m, err := anthropicRawObject(toolRaw)
 			if err != nil {
 				return fmt.Errorf("tools[%d] must be an object", i)
+			}
+			// Server tools (web search, code execution, bash, computer use,
+			// text editor and the like) carry unpriced fees: refuse them
+			// before any other field check.
+			if v, ok := m["type"]; ok && !anthropicRawIsNull(v) {
+				var typ string
+				if err := json.Unmarshal(v, &typ); err == nil && typ != "" && typ != "custom" {
+					return anthropicUnsupportedToolTypeError(i, typ)
+				}
 			}
 			if err := anthropicRejectUnknownKeys(m, fmt.Sprintf("tools[%d]", i), "type", "name", "description", "input_schema", "cache_control"); err != nil {
 				return err
@@ -2032,11 +2087,22 @@ func anthropicToolResultContentToChat(v any, isError bool, includeImages bool) (
 	}
 }
 
+// anthropicUnsupportedToolTypeError refuses an Anthropic server tool: only
+// client tools (no type, or "custom") translate to priced function tools.
+func anthropicUnsupportedToolTypeError(index int, typ string) error {
+	return &anthropicMessagesTranslationError{
+		typ:     "invalid_request_error",
+		code:    "unsupported_tool_type",
+		message: fmt.Sprintf("tools[%d].type %q is not supported; only client tools (no type, or \"custom\") are supported", index, typ),
+		param:   fmt.Sprintf("tools[%d].type", index),
+	}
+}
+
 func anthropicToolsToChatTools(tools []map[string]any) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(tools))
 	for i, tool := range tools {
 		if typ, _ := tool["type"].(string); typ != "" && typ != "custom" {
-			return nil, fmt.Errorf("tools[%d].type %q is not supported", i, typ)
+			return nil, anthropicUnsupportedToolTypeError(i, typ)
 		}
 		name, _ := tool["name"].(string)
 		if strings.TrimSpace(name) == "" {
@@ -2248,7 +2314,8 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if data == "[DONE]" {
 		if err := a.validateStreamComplete(); err != nil {
-			a.emitInvalidProviderResponse(err.Error())
+			slog.Warn("anthropic stream rejected incomplete stream at DONE", "request_id", a.requestID, "error", err)
+			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
 		a.emitMessageStop()
@@ -2293,11 +2360,12 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	if anthropicRawHasDuplicateKeys([]byte(data)) {
-		a.emitInvalidProviderResponse("Upstream provider returned ambiguous stream data")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if err := anthropicValidateStreamProviderRaw([]byte(data)); err != nil {
-		a.emitInvalidProviderResponse(err.Error())
+		slog.Warn("anthropic stream rejected provider chunk", "request_id", a.requestID, "error", err)
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	var chunk struct {
@@ -2312,7 +2380,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-		a.emitInvalidProviderResponse("Upstream provider returned malformed stream data")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if id := anthropicStringFromAny(chunk.ID); id != "" && a.messageID == "" {
@@ -2322,7 +2390,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		a.model = model
 	}
 	if len(bytes.TrimSpace(chunk.Error)) > 0 && !anthropicRawIsNull(chunk.Error) {
-		a.emitInvalidProviderResponse("Upstream provider returned mixed stream error")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if len(bytes.TrimSpace(chunk.Usage)) > 0 && !anthropicRawIsNull(chunk.Usage) {
@@ -2334,21 +2402,21 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if len(chunk.Choices) == 0 {
 		if len(bytes.TrimSpace(chunk.Usage)) == 0 || anthropicRawIsNull(chunk.Usage) {
-			a.emitInvalidProviderResponse("Upstream provider returned stream data without choices")
+			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		}
 		return
 	}
 	if len(chunk.Choices) != 1 {
-		a.emitInvalidProviderResponse("Upstream provider returned multiple stream choices")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	delta := chunk.Choices[0].Delta
 	if a.finished && anthropicDeltaHasMeaningfulContent(delta) {
-		a.emitInvalidProviderResponse("Upstream provider returned stream content after finish_reason")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if _, ok := delta["function_call"]; ok {
-		a.emitInvalidProviderResponse("Upstream provider returned unsupported stream tool-call shape")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if a.thinkingRequested {
@@ -2377,7 +2445,8 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	toolDeltas, err := anthropicToolCallDeltasFromAny(delta["tool_calls"])
 	if err != nil {
-		a.emitInvalidProviderResponse(err.Error())
+		slog.Warn("anthropic stream rejected malformed tool-call delta", "request_id", a.requestID, "error", err)
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	for _, tc := range toolDeltas {
@@ -2385,11 +2454,12 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if finish := strings.TrimSpace(anthropicStringFromAny(chunk.Choices[0].FinishReason)); finish != "" {
 		if _, err := anthropicStopReasonStrict(finish, a.hasStreamToolUse()); err != nil {
-			a.emitInvalidProviderResponse(err.Error())
+			slog.Warn("anthropic stream rejected unsupported finish_reason", "request_id", a.requestID, "error", err)
+			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
 		if a.finished && finish != a.finishReason {
-			a.emitInvalidProviderResponse("Upstream provider changed stream finish_reason")
+			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
 		if !a.finished {
@@ -2580,7 +2650,7 @@ func (a *anthropicMessagesAdapter) emitToolCallDelta(index int, id, name, argume
 	tc := a.toolCalls[index]
 	if tc == nil {
 		if id == "" {
-			a.emitInvalidProviderResponse("Upstream provider returned tool call without id")
+			a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 			return
 		}
 		tc = &anthropicStreamToolCall{ID: id, Name: name, Index: -1, ProviderID: true}
@@ -2588,15 +2658,15 @@ func (a *anthropicMessagesAdapter) emitToolCallDelta(index int, id, name, argume
 		a.toolOrder = append(a.toolOrder, index)
 	}
 	if tc.Closed {
-		a.emitInvalidProviderResponse("Upstream provider returned tool-call delta after content block stop")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if id != "" && id != tc.ID {
-		a.emitInvalidProviderResponse("Upstream provider changed tool-call id")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if name != "" && tc.Opened && name != tc.Name {
-		a.emitInvalidProviderResponse("Upstream provider changed tool-call name")
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	if name != "" {
@@ -2664,7 +2734,8 @@ func (a *anthropicMessagesAdapter) emitMessageStop() {
 		return
 	}
 	if err := a.validateStreamComplete(); err != nil {
-		a.emitInvalidProviderResponse(err.Error())
+		slog.Warn("anthropic stream rejected incomplete stream at message_stop", "request_id", a.requestID, "error", err)
+		a.emitInvalidProviderResponse("Service returned an invalid response. Please try again.")
 		return
 	}
 	a.emitTerminalMessageStop()
@@ -2733,7 +2804,7 @@ func (a *anthropicMessagesAdapter) validateStreamComplete() error {
 		}
 	}
 	if strings.TrimSpace(a.finishReason) == "" {
-		return fmt.Errorf("Upstream provider stream ended without finish_reason")
+		return fmt.Errorf("stream ended without finish_reason")
 	}
 	seenIDs := map[string]struct{}{}
 	for idx, index := range a.toolOrder {
@@ -2742,22 +2813,22 @@ func (a *anthropicMessagesAdapter) validateStreamComplete() error {
 			continue
 		}
 		if !tc.ProviderID || strings.TrimSpace(tc.ID) == "" {
-			return fmt.Errorf("Upstream provider stream ended with tool call missing id")
+			return fmt.Errorf("stream ended with tool call missing id")
 		}
 		if _, ok := seenIDs[tc.ID]; ok {
-			return fmt.Errorf("Upstream provider stream returned duplicate tool call id")
+			return fmt.Errorf("stream returned duplicate tool call id")
 		}
 		seenIDs[tc.ID] = struct{}{}
 		if strings.TrimSpace(tc.Name) == "" {
-			return fmt.Errorf("Upstream provider stream ended with incomplete tool call")
+			return fmt.Errorf("stream ended with incomplete tool call")
 		}
 		if trimmedArgs := strings.TrimSpace(tc.Arguments); trimmedArgs != "" {
 			if a.finishReason == "length" && idx == len(a.toolOrder)-1 && !tc.Closed {
 				if !anthropicRawIsTruncatedJSONObjectNoDuplicate([]byte(tc.Arguments)) {
-					return fmt.Errorf("Upstream provider stream returned invalid tool arguments")
+					return fmt.Errorf("stream returned invalid truncated tool arguments")
 				}
 			} else if !anthropicRawIsSingleJSONObjectNoDuplicate([]byte(tc.Arguments)) {
-				return fmt.Errorf("Upstream provider stream returned invalid tool arguments")
+				return fmt.Errorf("stream returned invalid tool arguments")
 			}
 		}
 	}
@@ -2924,7 +2995,7 @@ func (a *anthropicMessagesAdapter) emitInvalidProviderResponse(message string) {
 	a.poisoned = true
 	poisonDedupeCapture(a.dst)
 	if strings.TrimSpace(message) == "" {
-		message = "Upstream provider returned invalid response"
+		message = "Service returned an invalid response. Please try again."
 	}
 	a.streamInvalid = &anthropicMessagesTranslationError{typ: "api_error", code: "invalid_provider_response", message: message}
 	a.finishReason = "stop"
@@ -3227,7 +3298,7 @@ func anthropicErrorFromUpstream(status int, body []byte) (int, string, string, s
 	if err := json.Unmarshal(sanitizedBody, &env); err == nil && env.Error != nil {
 		return outStatus, anthropicErrorTypeFromOpenAI(env.Error.Type, env.Error.Code), env.Error.Code, env.Error.Message, env.Error.Retryable
 	}
-	return outStatus, "api_error", "upstream_provider_error", "Upstream provider failed", gatewayRetryable("upstream_provider_error")
+	return outStatus, "api_error", "upstream_provider_error", "Service temporarily unavailable. Please try again shortly.", gatewayRetryable("upstream_provider_error")
 }
 
 func anthropicErrorTypeFromOpenAI(openAIType, code string) string {
@@ -3272,35 +3343,35 @@ func anthropicToolCallDeltasFromAny(v any) ([]anthropicToolCallDelta, error) {
 	}
 	items, ok := v.([]any)
 	if !ok {
-		return nil, fmt.Errorf("Upstream provider returned malformed stream tool calls")
+		return nil, fmt.Errorf("malformed stream tool calls")
 	}
 	out := make([]anthropicToolCallDelta, 0, len(items))
 	for _, item := range items {
 		m, ok := item.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("Upstream provider returned malformed stream tool call")
+			return nil, fmt.Errorf("malformed stream tool call")
 		}
 		if typ := anthropicStringFromAny(m["type"]); typ != "" && typ != "function" {
-			return nil, fmt.Errorf("Upstream provider returned unsupported stream tool-call type")
+			return nil, fmt.Errorf("unsupported stream tool-call type")
 		}
 		index, ok := anthropicIntFromAny(m["index"])
 		if !ok {
-			return nil, fmt.Errorf("Upstream provider returned stream tool call without index")
+			return nil, fmt.Errorf("stream tool call missing index")
 		}
 		delta := anthropicToolCallDelta{index: index, id: anthropicStringFromAny(m["id"])}
 		if rawFn, ok := m["function"]; ok && rawFn != nil {
 			fn, ok := rawFn.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("Upstream provider returned malformed stream tool-call function")
+				return nil, fmt.Errorf("malformed stream tool-call function")
 			}
 			delta.name = anthropicStringFromAny(fn["name"])
 			delta.arguments = anthropicStringFromAny(fn["arguments"])
 			if rawName, ok := fn["name"]; ok && rawName != nil && delta.name == "" {
-				return nil, fmt.Errorf("Upstream provider returned malformed stream tool-call name")
+				return nil, fmt.Errorf("malformed stream tool-call name")
 			}
 			if rawArgs, ok := fn["arguments"]; ok && rawArgs != nil {
 				if _, ok := rawArgs.(string); !ok {
-					return nil, fmt.Errorf("Upstream provider returned malformed stream tool-call arguments")
+					return nil, fmt.Errorf("malformed stream tool-call arguments")
 				}
 			}
 		}
@@ -3372,15 +3443,15 @@ func anthropicValidateNonStreamingProviderRaw(raw json.RawMessage) error {
 func anthropicValidateStreamProviderRaw(raw json.RawMessage) error {
 	root, err := anthropicRawObject(raw)
 	if err != nil {
-		return fmt.Errorf("Upstream provider returned malformed stream data")
+		return fmt.Errorf("malformed stream data")
 	}
 	if choicesRaw, ok := root["choices"]; ok {
 		var choices []json.RawMessage
 		if err := json.Unmarshal(choicesRaw, &choices); err != nil {
-			return fmt.Errorf("Upstream provider returned malformed stream choices")
+			return fmt.Errorf("malformed stream choices")
 		}
 		if len(choices) > 1 {
-			return fmt.Errorf("Upstream provider returned multiple stream choices")
+			return fmt.Errorf("multiple stream choices")
 		}
 		if len(choices) == 1 {
 			if err := anthropicValidateProviderChoiceRaw("stream chunk.choices[0]", choices[0], true); err != nil {
@@ -4115,7 +4186,7 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 
 	inputTokens, tErr := estimateAnthropicCountTokensForVision(body, s.anthropicModelSupportsVisionLocal(r))
 	if tErr != nil {
-		writeAnthropicMessagesError(w, http.StatusBadRequest, tErr.typ, tErr.code, tErr.message)
+		writeAnthropicMessagesErrorWithParam(w, http.StatusBadRequest, tErr.typ, tErr.code, tErr.message, tErr.param)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

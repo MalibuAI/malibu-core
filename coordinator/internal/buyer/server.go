@@ -915,6 +915,9 @@ func WithBilling(store *billing.Store, cfg config.RewardsConfig) Option {
 		defer s.billingMu.Unlock()
 		s.billing = store
 		s.billingCfg = cfg
+		if snap := s.gatewayPolicy.Load(); snap != nil && store != nil {
+			store.SetPublicModelIDsOverlay(snap.PublicModelIDs)
+		}
 		if store != nil && s.buyerOwnership == nil {
 			s.buyerOwnership = store.BuyerOwnedProviders
 		}
@@ -1016,16 +1019,45 @@ func (s *Server) billingState() (*billing.Store, config.RewardsConfig, int64) {
 	return s.billing, s.billingCfg, s.billingSnapshotID
 }
 
-func (s *Server) billingStateWithRouted() (*billing.Store, config.RewardsConfig, config.RoutedRateCard, int64) {
+// EffectiveRoutedRateCard merges dynamic gateway_policy routed_rate_card rows
+// with static billing.routed_rate_card. Static rows ALWAYS win on overlap so
+// dual-run precedence matches Gateway's static-over-dynamic route precedence.
+func EffectiveRoutedRateCard(static config.RoutedRateCard, snap *GatewayPolicySnapshot) config.RoutedRateCard {
+	if snap == nil || len(snap.RoutedRateCard) == 0 {
+		return static
+	}
+	merged := make(config.RoutedRateCard, len(static)+len(snap.RoutedRateCard))
+	for k, v := range snap.RoutedRateCard {
+		merged[k] = v
+	}
+	for k, v := range static {
+		merged[k] = v
+	}
+	return merged
+}
+
+func effectiveRoutedRateCard(static config.RoutedRateCard, snap *GatewayPolicySnapshot) config.RoutedRateCard {
+	return EffectiveRoutedRateCard(static, snap)
+}
+
+func (s *Server) billingStateWithRoutedSnap(snap *GatewayPolicySnapshot) (*billing.Store, config.RewardsConfig, config.RoutedRateCard, int64) {
 	s.billingMu.RLock()
 	defer s.billingMu.RUnlock()
-	return s.billing, s.billingCfg, s.routedRateCard, s.billingSnapshotID
+	return s.billing, s.billingCfg, effectiveRoutedRateCard(s.routedRateCard, snap), s.billingSnapshotID
+}
+
+func (s *Server) billingStateWithRouted() (*billing.Store, config.RewardsConfig, config.RoutedRateCard, int64) {
+	return s.billingStateWithRoutedSnap(s.gatewayPolicy.Load())
+}
+
+func (s *Server) recommendationRateCardStateSnap(snap *GatewayPolicySnapshot) (config.RewardsConfig, config.RoutedRateCard, float64) {
+	s.billingMu.RLock()
+	defer s.billingMu.RUnlock()
+	return s.billingCfg, effectiveRoutedRateCard(s.routedRateCard, snap), s.rateCardUSDPerM
 }
 
 func (s *Server) recommendationRateCardState() (config.RewardsConfig, config.RoutedRateCard, float64) {
-	s.billingMu.RLock()
-	defer s.billingMu.RUnlock()
-	return s.billingCfg, s.routedRateCard, s.rateCardUSDPerM
+	return s.recommendationRateCardStateSnap(s.gatewayPolicy.Load())
 }
 
 func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Time, opts ...Option) *Server {
@@ -5301,7 +5333,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 				if !committed {
 					return wsForwardProviderDisconnected, requestLogAttempt{Status: http.StatusBadGateway, Error: "Selected provider disconnected; buyer should retry", EstimatedCompTokens: s.estimatedCompletionTokensFromBytes(acct.deliveredBytes()), FaultFlag: billing.FaultBreakerQualifying}
 				}
-				writeSSEError(w, "Provider disconnected during streaming", "provider_disconnected")
+				writeSSEError(w, "Stream interrupted. Please try again.", "provider_disconnected")
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -6343,7 +6375,7 @@ func (s *Server) forwardStreaming(w http.ResponseWriter, r *http.Request, reques
 			s.log.Warn().Err(err).Str("request_id", requestID).Str("provider_id", provider.ProviderID).Msg("provider disconnected during streaming")
 			s.recordBreakerFault(provider, breakerFaultHTTPStreamDead, requestID)
 		}
-		writeSSEError(w, "Provider disconnected during streaming", "provider_disconnected")
+		writeSSEError(w, "Stream interrupted. Please try again.", "provider_disconnected")
 		if flusher != nil {
 			flusher.Flush()
 		}

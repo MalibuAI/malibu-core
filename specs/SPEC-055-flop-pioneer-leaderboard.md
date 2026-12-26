@@ -31,7 +31,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 }
 ```
 
-**Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1h) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events; run it after the coordinator deploy, because an older coordinator still writes them. Traffic of a closed buyer account earns no active-track points.
+**Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1i) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events; run it after the coordinator deploy, because an older coordinator still writes them. Traffic of a closed buyer account earns no active-track points.
 
 ## 1. Purpose and Scope
 
@@ -126,7 +126,7 @@ optional validated `display_handle` (case-insensitive unique, reserved words
 and `node-`/`flop-` prefixes rejected) and `@`-stripped `x_handle`. Opt-out
 appends an offsetting reversal entry with `status = 'opted_out'` zeroing
 unclaimed balance without mutating historical ledger rows. Closing the Malibu
-account for good (SPEC-005 §2.1h) MUST delete its claims, with their handles, and
+account for good (SPEC-005 §2.1i) MUST delete its claims, with their handles, and
 its challenges; points stay with the public miner address, and the public
 projection drops the handles at its next refresh. Audit events MUST NOT hold the
 handles. A bridge proof recorded after the buyer account was closed MUST earn no

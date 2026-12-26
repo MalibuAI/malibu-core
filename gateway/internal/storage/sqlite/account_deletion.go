@@ -131,8 +131,16 @@ func (s *Store) FindAccountsForDeletion(ctx context.Context, query string, walle
 func (s *Store) LookupAccountDeletion(ctx context.Context, accountID string) (*storage.AccountDeletionState, error) {
 	var requested, erased, done int64
 	var d storage.AccountDeletionState
-	err := s.db.QueryRowContext(ctx, `SELECT requested_at, erased_at, done_at, last_error FROM account_deletions WHERE account_id = ?`, accountID).
-		Scan(&requested, &erased, &done, &d.LastStep)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT d.requested_at, d.erased_at, d.done_at, d.last_error,
+			EXISTS (
+				SELECT 1 FROM audit_events a
+				WHERE a.account_id = d.account_id AND a.event_type = 'account_deletion_requested'
+					AND json_valid(a.payload_json)
+					AND COALESCE(json_extract(a.payload_json, '$.waived_referral_earnings'), '') != ''
+			)
+		FROM account_deletions d WHERE d.account_id = ?`, accountID).
+		Scan(&requested, &erased, &done, &d.LastStep, &d.WaivedReferrals)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

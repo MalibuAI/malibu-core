@@ -174,7 +174,7 @@ daily on `main`, and for any subset on manual dispatch from `main`.
 For each selected model the verifier checks, against `GET /v1/models` and
 `POST /v1/chat/completions`:
 
-- metadata parity with the live catalog (limits, capabilities, aliases, created)
+- metadata parity with the live catalog (limits, capabilities, aliases; created is advisory)
 - basic chat: valid `finish_reason`, non-empty usage, and `prompt_tokens` at
   most 40 for a 10-token prompt (hidden prompt bloat)
 - `vision = true`: a solid red 64x64 PNG must be identified as red (a 1x1

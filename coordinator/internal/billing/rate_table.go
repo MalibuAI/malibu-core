@@ -52,13 +52,20 @@ func RateTableDigest(cfg RewardsConfig) (string, error) {
 // normalized key, then "default") and also returns the row key it matched,
 // "" when nothing matched. It does not log. A test pins it to RateFor.
 func RateKeyFor(rateCard map[string]RateCardEntry, model string) (string, RateCardEntry) {
+	return RateKeyForWithOverlay(rateCard, model, nil)
+}
+
+// RateKeyForWithOverlay resolves model using compiled baseline IDs and an
+// optional dynamic public_model_ids overlay (exact key, normalized key, then
+// "default").
+func RateKeyForWithOverlay(rateCard map[string]RateCardEntry, model string, overlayPubToCanon map[string]string) (string, RateCardEntry) {
 	if rateCard == nil {
 		return "", RateCardEntry{}
 	}
 	if entry, ok := rateCard[model]; ok {
 		return model, entry
 	}
-	if normalized := NormalizeModelKey(model); normalized != model {
+	if normalized := NormalizeModelKeyWithOverlay(model, overlayPubToCanon); normalized != model {
 		if entry, ok := rateCard[normalized]; ok {
 			return normalized, entry
 		}

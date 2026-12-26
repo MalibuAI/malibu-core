@@ -325,6 +325,24 @@ func TestAffiliateProgramProxyAndUnrestrictedKeyGate(t *testing.T) {
 		t.Fatalf("allowlist key = %d cc=%q %s", aRec.Code, aRec.Header().Get("Cache-Control"), aRec.Body.String())
 	}
 
+	// Applications follow the same rule, to read and to submit, for every kind of
+	// restricted key.
+	tierKey, tierRec := issueKey(t, store, cfg, "acct_prog")
+	if _, err := db.Exec(`UPDATE api_key_allowed_models SET default_trust_tier = 'tee' WHERE key_id = ?`, tierRec.KeyID); err != nil {
+		t.Fatalf("set trust tier: %v", err)
+	}
+	for name, key := range map[string]string{"budgeted": budgetKey, "allowlist": allowKey, "trust tier": tierKey} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			req := httptest.NewRequest(method, "/v1/affiliate/program/application", strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "program_restricted_key") {
+				t.Fatalf("%s key %s application = %d %s", name, method, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
 	// 6. Key-budget lookup failure fails closed with 503 and Cache-Control: no-store.
 	mu.Lock()
 	budgetsDown = true
@@ -446,5 +464,62 @@ func TestGatewayAffiliateGoogleHeaderForwardingAndParity(t *testing.T) {
 	}
 	if coordHeader != affiliateGoogleHeader {
 		t.Fatalf("gateway affiliateGoogleHeader %q != coordinator GoogleUserIDHeader %q", affiliateGoogleHeader, coordHeader)
+	}
+}
+
+func TestGatewayPartnerApplicationProxy(t *testing.T) {
+	var got []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hdr := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path != "/internal/affiliate/program/application" {
+			return responseWithBody(http.StatusNotFound, hdr, `{}`), nil
+		}
+		var raw []byte
+		if r.Body != nil {
+			raw, _ = io.ReadAll(r.Body)
+		}
+		got = append(got, r.Method+" "+r.Header.Get(affiliateAccountHeader)+" "+string(raw))
+		return responseWithBody(http.StatusOK, hdr, `{"ok":true}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_apply")
+	do := func(method, body string, hdrs map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/v1/affiliate/program/application", strings.NewReader(body))
+		// A caller cannot apply for another account.
+		req.Header.Set(affiliateAccountHeader, "acct_victim")
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: Cache-Control %q", method, rec.Header().Get("Cache-Control"))
+		}
+		return rec
+	}
+	signedIn := map[string]string{"Authorization": "Bearer " + key}
+	if rec := do(http.MethodPost, `{"path":"api_reseller"}`, signedIn); rec.Code != http.StatusOK {
+		t.Fatalf("POST = %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodGet, "", signedIn); rec.Code != http.StatusOK {
+		t.Fatalf("GET = %d %s", rec.Code, rec.Body)
+	}
+	if want := []string{`POST acct_apply {"path":"api_reseller"}`, "GET acct_apply "}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("upstream got %q, want %q", got, want)
+	}
+	if rec := do(http.MethodDelete, "", signedIn); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, POST" {
+		t.Fatalf("DELETE = %d allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+	if rec := do(http.MethodPost, `{}`, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("signed out = %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, `{}`, map[string]string{"X-Demo-Token": "demo"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("demo = %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, strings.Repeat("a", affiliateProxyMaxBody+1), signedIn); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized = %d", rec.Code)
+	}
+	if len(got) != 2 {
+		t.Fatalf("a refused request reached the coordinator: %q", got)
 	}
 }

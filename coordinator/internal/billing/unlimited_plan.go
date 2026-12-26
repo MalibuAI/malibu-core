@@ -13,13 +13,14 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
-// Unlimited Plan: a flat monthly fee per seat (1 to 5 agents; 2 concurrent
+// Unlimited Plan: a flat monthly fee per seat (1 to 5 agents; 5 concurrent
 // request slots per seat) for unmetered use of one routed model. Every limit
 // scales with the seat count. Unlike the deposit plans in plans.go, the fee is consumed: it is
 // recorded in the append-only plan_fee_charges ledger. Balance-funded rows are
 // counted as spent in prepaidBalance, so the same credits can never also pay
 // for other models. Rows with funding stripe_subscription grant the same
-// entitlement but are excluded from prepaid balance and crypto headroom.
+// entitlement but are excluded from prepaid balance and crypto headroom, as
+// are free operator_grant rows (unlimited_grant.go).
 //
 // plan_fee_charges is the source of truth for entitlement. Each row is one
 // paid 30-day period [period_start_ms, period_end_ms); an account is entitled
@@ -33,9 +34,9 @@ CREATE TABLE IF NOT EXISTS plan_fee_charges (
     tier TEXT NOT NULL CHECK(tier = 'unlimited'),
     event_type TEXT NOT NULL CHECK(event_type IN ('subscribe','renew')),
     model TEXT NOT NULL,
-    price_credits INTEGER NOT NULL CHECK(price_credits > 0),
+    price_credits INTEGER NOT NULL CHECK(price_credits >= 0 AND (price_credits = 0) = (funding = 'operator_grant')),
     agents INTEGER NOT NULL DEFAULT 1 CHECK(agents BETWEEN 1 AND 5),
-    funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription')),
+    funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription','operator_grant')),
     period_start_ms INTEGER NOT NULL CHECK(period_start_ms > 0),
     period_end_ms INTEGER NOT NULL CHECK(period_end_ms > period_start_ms),
     idempotency_key TEXT NOT NULL DEFAULT '',
@@ -199,13 +200,13 @@ const (
 	// earlier binaries; writing agents above it records compat floor 19.
 	unlimitedLegacyMaxAgents = 2
 	// UnlimitedSlotsPerSeat is the number of concurrent streams included per seat.
-	UnlimitedSlotsPerSeat = 2
+	UnlimitedSlotsPerSeat = 5
 	// UnlimitedMaxConcurrentSlots is the largest per-account in-flight limit
 	// the gateway enforces on requests billed under the plan.
 	UnlimitedMaxConcurrentSlots = UnlimitedMaxAgents * UnlimitedSlotsPerSeat
 	// unlimitedLegacyAgents is the agents value of fee rows written before
 	// the agents column existed ($25 periods sold with 2 slots): legacy
-	// subscribers map to 1 seat (= UnlimitedSlotsPerSeat = 2 slots) and
+	// subscribers map to 1 seat (= UnlimitedSlotsPerSeat slots) and
 	// renew at 1 seat, at the current UnlimitedPriceCredits.
 	unlimitedLegacyAgents = 1
 	// UnlimitedMaxPaceDebt caps how far one close can push the legacy
@@ -285,11 +286,51 @@ type UnlimitedAdmit struct {
 	OfflineUnits int64
 }
 
+// Closed-vocabulary internal pace reasons attached to UnlimitedPaceError for
+// operator telemetry and gateway busy-retry classification (never sent to
+// buyer-facing responses).
+const (
+	UnlimitedPaceReasonDailyBoundaryOpenHold = "daily_boundary_open_hold"
+	UnlimitedPaceReasonSlowLaneInflight      = "slow_lane_inflight"
+	UnlimitedPaceReasonSlowLaneProvisional   = "slow_lane_provisional"
+	UnlimitedPaceReasonSlowLaneBucket        = "slow_lane_bucket"
+	UnlimitedPaceReasonSlowLaneClock         = "slow_lane_clock"
+)
+
+// UnlimitedPaceReasons enumerates every valid closed-vocabulary pace reason.
+// Keep in sync with gateway/internal/router/unlimited_plan.go
+// (normalizeInternalPaceReason, isBusyPaceReason).
+var UnlimitedPaceReasons = []string{
+	UnlimitedPaceReasonDailyBoundaryOpenHold,
+	UnlimitedPaceReasonSlowLaneInflight,
+	UnlimitedPaceReasonSlowLaneProvisional,
+	UnlimitedPaceReasonSlowLaneBucket,
+	UnlimitedPaceReasonSlowLaneClock,
+}
+
+// NormalizeUnlimitedPaceReason maps any non-canonical or empty pace reason to
+// "unknown" so Prometheus label cardinality stays strictly bounded.
+func NormalizeUnlimitedPaceReason(reason string) string {
+	switch reason {
+	case UnlimitedPaceReasonDailyBoundaryOpenHold,
+		UnlimitedPaceReasonSlowLaneInflight,
+		UnlimitedPaceReasonSlowLaneProvisional,
+		UnlimitedPaceReasonSlowLaneBucket,
+		UnlimitedPaceReasonSlowLaneClock:
+		return reason
+	default:
+		return "unknown"
+	}
+}
+
 // UnlimitedPaceError is returned by admission while the account is in the
 // slow lane and its pacing clock is ahead of now.
 type UnlimitedPaceError struct {
 	// RetryAfter is how long until the next covered request is admitted.
 	RetryAfter time.Duration
+	// Reason is a closed-vocabulary internal classification of why the
+	// request was paced (never exposed to buyers).
+	Reason string
 }
 
 func (e *UnlimitedPaceError) Error() string {
@@ -458,8 +499,8 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Fee rows written before agents existed represent 1 seat (2 slots),
-	// matching UnlimitedSlotsPerSeat = 2 so active buyers keep 2 slots and
+	// Fee rows written before agents existed represent 1 seat
+	// (UnlimitedSlotsPerSeat slots), so active buyers keep one seat and
 	// renew at one seat's price instead of being bumped to 2 seats. Legacy agents=1
 	// rows stay rollback-safe under contract 11; floor 12 is recorded lazily
 	// only when a contract-12 feature (agents>1 or custom model) is exercised.
@@ -489,6 +530,9 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureUnlimitedPlanFunding(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUnlimitedGrants(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUnlimitedTrialCards(ctx); err != nil {
@@ -1497,8 +1541,9 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	if lim.dailyUnits > 0 && !lim.slowLaneOn() && needed > lim.dailyUnits-dailyUnits {
 		return UnlimitedAdmit{}, nil
 	}
-	// Hard coordinator ceiling allows gateway-side bounded waiters while
-	// stopping unbounded concurrency even across multiple gateway replicas.
+	// Hard coordinator ceiling (2 x slots open holds) allows gateway-side
+	// bounded waiters while stopping unbounded concurrency even across
+	// multiple gateway replicas.
 	slots := cur.agents * UnlimitedSlotsPerSeat
 	if openCount >= slots*2 {
 		return UnlimitedAdmit{}, ErrUnlimitedSlotsBusy
@@ -1511,14 +1556,17 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		return fast, nil
 	}
 	if lim.slowLaneBucketOn() {
-		return admitUnlimitedBucketTx(ctx, conn, lim, accountID, nowMs, dailyUnits, openCount, provisionalOpen, fast)
+		return admitUnlimitedBucketTx(ctx, conn, lim, accountID, nowMs, dailyUnits, openCount, provisionalOpen, incomingUnits, fast)
 	}
 	if dailyUnits < lim.dailyUnits {
 		// Wait for existing holds to settle if combined reserved + incoming
 		// worst-case exceeds remaining daily allowance, bounding burst
 		// overshoot to at most a single request across openCount == 0.
 		if openCount > 0 && needed > lim.dailyUnits-dailyUnits {
-			return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+			return UnlimitedAdmit{}, &UnlimitedPaceError{
+				RetryAfter: unlimitedSlowLaneBusyRetry,
+				Reason:     UnlimitedPaceReasonDailyBoundaryOpenHold,
+			}
 		}
 		return fast, nil
 	}
@@ -1526,7 +1574,10 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	// close, so concurrent admits would all pass it; a second request waits
 	// for the open one to close and pay its pace.
 	if openCount > 0 {
-		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+		return UnlimitedAdmit{}, &UnlimitedPaceError{
+			RetryAfter: unlimitedSlowLaneBusyRetry,
+			Reason:     UnlimitedPaceReasonSlowLaneInflight,
+		}
 	}
 	next, err := unlimitedNextAdmitTx(ctx, conn, accountID)
 	if err != nil {
@@ -1537,7 +1588,10 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	}
 	waitMs := min(next-nowMs, lim.maxWaitMs)
 	wait := time.Duration(waitMs) * time.Millisecond
-	return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: wait}
+	return UnlimitedAdmit{}, &UnlimitedPaceError{
+		RetryAfter: wait,
+		Reason:     UnlimitedPaceReasonSlowLaneClock,
+	}
 }
 
 // admitUnlimitedBucketTx is the token-bucket admission of a covered request
@@ -1558,21 +1612,30 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 //     *UnlimitedPaceError with the wait until both hold (the 2 s busy wait
 //     when only open holds block), capped at the reported-wait limit. The debt
 //     itself is never capped.
-func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits int64, openCount int, provisionalOpen int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
+func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits int64, openCount int, provisionalOpen, incomingUnits int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
 	row, err := unlimitedPaceTx(ctx, q, accountID)
 	if err != nil {
 		return UnlimitedAdmit{}, err
 	}
 	provisional := lim.provisionalUnits(row.ewma)
+	if incomingUnits > 0 {
+		provisional = min(provisional, incomingUnits)
+	}
 	if dailyUnits < lim.dailyUnits {
 		if openCount > 0 && satAdd(provisionalOpen, provisional) > lim.dailyUnits-dailyUnits {
-			return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+			return UnlimitedAdmit{}, &UnlimitedPaceError{
+				RetryAfter: unlimitedSlowLaneBusyRetry,
+				Reason:     UnlimitedPaceReasonDailyBoundaryOpenHold,
+			}
 		}
 		fast.ProvisionalUnits = provisional
 		return fast, nil
 	}
 	if openCount >= lim.inflight {
-		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+		return UnlimitedAdmit{}, &UnlimitedPaceError{
+			RetryAfter: unlimitedSlowLaneBusyRetry,
+			Reason:     UnlimitedPaceReasonSlowLaneInflight,
+		}
 	}
 	rate := lim.slowLaneRate(dailyUnits - lim.dailyUnits)
 	b := row.bucketAt(nowMs, lim, rate)
@@ -1586,10 +1649,16 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 		}
 		// Only the open requests' provisional charges block: their closes
 		// settle the real units, so look again shortly.
-		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+		return UnlimitedAdmit{}, &UnlimitedPaceError{
+			RetryAfter: unlimitedSlowLaneBusyRetry,
+			Reason:     UnlimitedPaceReasonSlowLaneProvisional,
+		}
 	}
 	waitMs := min(max(satAdd(lim.nextAdmitMs(nowMs, b, rate), -nowMs), 1), lim.maxWaitMs)
-	return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: time.Duration(waitMs) * time.Millisecond}
+	return UnlimitedAdmit{}, &UnlimitedPaceError{
+		RetryAfter: time.Duration(waitMs) * time.Millisecond,
+		Reason:     UnlimitedPaceReasonSlowLaneBucket,
+	}
 }
 
 // unlimitedOfflineUnits is a fast-lane admit's offline headroom: what is
@@ -2423,7 +2492,12 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 		}
 	}
 	if actor == UnlimitedRevokeActorOperator {
-		if mode == unlimitedRestoreNone && reason != UnlimitedRevokeReasonOperatorAbuse {
+		// A granted period was never paid for, so there is nothing to refund.
+		paid := false
+		for _, f := range fees {
+			paid = paid || f.funding != UnlimitedFundingGrant
+		}
+		if paid && mode == unlimitedRestoreNone && reason != UnlimitedRevokeReasonOperatorAbuse {
 			var hasStripe int
 			if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripe); err != nil {
@@ -2458,7 +2532,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 			credits = unusedUnlimitedFee(f.price, f.startMs, f.endMs, nowMs)
 		}
 		key := idempotencyKey
-		if f.funding == UnlimitedFundingStripe {
+		if f.funding != UnlimitedFundingBalance {
 			credits = 0
 			if key != "" && mode != unlimitedRestoreNone {
 				key += unlimitedStripeRestoreSuffix

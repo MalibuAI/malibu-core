@@ -12,6 +12,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 // consoleSignInURL opens the console's sign-in dialog, which shows the Tier 1
@@ -81,6 +82,36 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	s.handleOAuthCallback(s.googleOAuthFlow(), w, r)
 }
 
+type oauthPKCEStore interface {
+	StoreOAuthStatePKCE(ctx context.Context, state storage.OAuthState, maxPerIP int, now time.Time, codeChallenge string) error
+	ConsumeOAuthStatePKCE(ctx context.Context, stateHash []byte, sessionID string, now time.Time) (string, string, string, string, error)
+	StoreOAuthHandoffPKCE(ctx context.Context, handoff storage.OAuthHandoff, codeChallenge string) error
+	ConsumeOAuthHandoffPKCE(ctx context.Context, tokenHash []byte, key storage.APIKey, now time.Time, codeVerifier string) (storage.OAuthHandoff, error)
+}
+
+func isValidS256CodeChallenge(challenge string) bool {
+	if len(challenge) != 43 {
+		return false
+	}
+	for i := 0; i < len(challenge); i++ {
+		c := challenge[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isCustomSchemeURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return scheme != "" && scheme != "http" && scheme != "https"
+}
+
 func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r *http.Request) {
 	if !flow.enabled {
 		http.Error(w, "oauth_disabled", http.StatusServiceUnavailable)
@@ -120,6 +151,25 @@ func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
 		return
 	}
+	codeChallenge := strings.TrimSpace(r.URL.Query().Get("code_challenge"))
+	codeChallengeMethod := strings.TrimSpace(r.URL.Query().Get("code_challenge_method"))
+	if isCustomSchemeURL(returnTo) && action == oauthActionSellerBind {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "Custom-scheme callbacks are not allowed for this action")
+		return
+	}
+	if isCustomSchemeURL(returnTo) && codeChallenge == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_pkce_required", "PKCE S256 code_challenge is required for custom-scheme callbacks")
+		return
+	}
+	if codeChallenge != "" {
+		if codeChallengeMethod != "S256" || !isValidS256CodeChallenge(codeChallenge) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_pkce_invalid", "code_challenge must be a 43-character base64url S256 digest with code_challenge_method=S256")
+			return
+		}
+	} else if codeChallengeMethod != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_pkce_invalid", "code_challenge_method requires code_challenge")
+		return
+	}
 	state, err := auth.StateToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "state_generation_failed", "Could not start OAuth flow")
@@ -131,10 +181,19 @@ func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r
 		return
 	}
 	now := s.now()
-	if err := s.store.StoreOAuthStateWithCap(r.Context(), storage.OAuthState{
+	oauthState := storage.OAuthState{
 		StateHash: auth.StateHash(state), SessionID: sessionID, RedirectURI: redirectURI,
 		ReturnTo: returnTo, ClientIP: s.clientIP(r), Action: action, CreatedAt: now, ExpiresAt: auth.OAuthStateExpiry(now),
-	}, s.cfg.Auth.OAuth.StateMaxPerIP, now); err != nil {
+	}
+	if pkceStore, ok := s.store.(oauthPKCEStore); ok {
+		err = pkceStore.StoreOAuthStatePKCE(r.Context(), oauthState, s.cfg.Auth.OAuth.StateMaxPerIP, now, codeChallenge)
+	} else if codeChallenge != "" {
+		writeError(w, http.StatusInternalServerError, "server_error", "oauth_state_store_failed", "Could not store PKCE challenge")
+		return
+	} else {
+		err = s.store.StoreOAuthStateWithCap(r.Context(), oauthState, s.cfg.Auth.OAuth.StateMaxPerIP, now)
+	}
+	if err != nil {
 		if errors.Is(err, storage.ErrOAuthStateCap) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "oauth_state_rate_limited", "OAuth start limit exceeded")
 			return
@@ -169,7 +228,12 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	// returns the action bound to it at /auth/<provider>/start time. Action lives
 	// in the state row exactly so it is single-use and impossible to leak
 	// across browser tabs, stale cookies, or early callback failures.
-	redirectURI, action, returnTo, err := s.store.ConsumeOAuthState(r.Context(), auth.StateHash(state), cookie.Value, s.now())
+	var redirectURI, action, returnTo, codeChallenge string
+	if pkceStore, ok := s.store.(oauthPKCEStore); ok {
+		redirectURI, action, returnTo, codeChallenge, err = pkceStore.ConsumeOAuthStatePKCE(r.Context(), auth.StateHash(state), cookie.Value, s.now())
+	} else {
+		redirectURI, action, returnTo, err = s.store.ConsumeOAuthState(r.Context(), auth.StateHash(state), cookie.Value, s.now())
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_state_invalid", "OAuth state is invalid")
 		return
@@ -180,6 +244,10 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	}
 	if !s.returnToAllowed(returnTo) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
+		return
+	}
+	if isCustomSchemeURL(returnTo) && (action == oauthActionSellerBind || codeChallenge == "") {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_pkce_required", "PKCE S256 code_challenge is required for custom-scheme callbacks")
 		return
 	}
 	if action != "" && action != "mint" && !(flow.allowSeller && action == oauthActionSellerBind) {
@@ -217,14 +285,69 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 		return
 	}
 	if errors.Is(err, storage.ErrNotFound) {
-		var ref *signupRefusal
-		account, ref = s.createSignupAccount(r.Context(), r, flow.provider, identity)
-		if ref != nil {
-			s.redirectOAuthReturn(w, r, returnTo, ref.code)
-			return
+		if flow.provider == "google" && auth.DeliverableEmail(identity.Email) {
+			if vs, ok := s.store.(verifiedAuthStore); ok {
+				ip, now := s.clientIP(r), s.now().UTC()
+				q := s.policy().Quotas
+				res, verr := vs.ResolveOrCreateVerifiedAccount(r.Context(), sqlite.VerifiedAccountRequest{
+					Provider:       "google",
+					ProviderUserID: identity.ProviderUserID,
+					Email:          identity.Email,
+					LinkByEmail:    true,
+					AccountID:      mustID("acct"),
+					SignupEventID:  mustID("signup"),
+					ClientIP:       ip,
+					WindowStart:    now.Add(-24 * time.Hour),
+					Caps: []storage.IssuanceCap{
+						{Surface: storage.SignupSurfaceGoogleGlobal, Key: "all", Limit: q.GoogleSignupGlobalPerDay},
+						{Surface: storage.SignupSurfaceGoogle, Key: signupIPKey(ip), Limit: q.GoogleSignupAccountsPerIPPerDay},
+						{Surface: storage.SignupSurfaceGoogleSubnet, Key: signupSubnetKey(ip), Limit: q.GoogleSignupAccountsPerSubnetPerDay},
+					},
+					Now: now,
+				})
+				switch {
+				case verr == nil:
+					account = res.Account
+					issueKey = res.IsNewAccount || res.LinkedExisting || action == "mint"
+					isNewAccount = res.IsNewAccount
+					if !res.IsNewAccount && action == "mint" {
+						keyAction = "mint"
+					}
+					if res.LinkedExisting {
+						_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
+							EventID: mustID("audit"), RequestID: requestID(r), AccountID: res.Account.AccountID, Actor: "google_oauth",
+							Type: "account_linked_via_verified_email", Payload: `{"provider":"google"}`, CreatedAt: now,
+						})
+					}
+				case errors.Is(verr, storage.ErrQuotaExceeded):
+					s.redirectOAuthReturn(w, r, returnTo, "capacity_signup_closed")
+					return
+				case errors.Is(verr, storage.ErrRateLimit):
+					s.signupDenials.record(signupRailGoogle, now)
+					s.redirectOAuthReturn(w, r, returnTo, "signup_rate_limited")
+					return
+				case errors.Is(verr, storage.ErrAccountInactive):
+					s.redirectOAuthReturn(w, r, returnTo, "account_inactive")
+					return
+				case errors.Is(verr, storage.ErrAccountLinkAmbiguous):
+					s.redirectOAuthReturn(w, r, returnTo, "account_link_ambiguous")
+					return
+				default:
+					s.redirectOAuthReturn(w, r, returnTo, "account_create_failed")
+					return
+				}
+			}
 		}
-		issueKey = true
-		isNewAccount = true
+		if account.AccountID == "" {
+			var ref *signupRefusal
+			account, ref = s.createSignupAccount(r.Context(), r, flow.provider, identity)
+			if ref != nil {
+				s.redirectOAuthReturn(w, r, returnTo, ref.code)
+				return
+			}
+			issueKey = true
+			isNewAccount = true
+		}
 	} else if err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "account_lookup_failed")
 		return
@@ -242,7 +365,7 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	// before gaining seller scope or a seller_bind ticket (SPEC-056 v0.4.19).
 	googleUnverified := flow.provider == "google" && !auth.DeliverableEmail(identity.Email)
 	var extra, fragment url.Values
-	if flow.allowSeller && action == oauthActionSellerBind {
+	if flow.allowSeller && action == oauthActionSellerBind && !isCustomSchemeURL(returnTo) {
 		var ticket, code string
 		if googleUnverified {
 			code = "seller_console_auth_required"
@@ -274,7 +397,7 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	}
 	// The key is created when the console exchanges the handoff, so a failure
 	// here leaves no key behind.
-	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction, isNewAccount, extra, fragment); err != nil {
+	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction, isNewAccount, codeChallenge, extra, fragment); err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
 	}
 }
@@ -286,6 +409,7 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Handoff      string `json:"handoff"`
+		CodeVerifier string `json:"code_verifier"`
 		Ref          string `json:"ref"`
 		FirstClickAt string `json:"first_click_at"`
 	}
@@ -295,6 +419,7 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Handoff = strings.TrimSpace(req.Handoff)
+	req.CodeVerifier = strings.TrimSpace(req.CodeVerifier)
 	if req.Handoff == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_handoff", "Handoff token is invalid")
 		return
@@ -304,7 +429,15 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")
 		return
 	}
-	handoff, err := s.store.ConsumeOAuthHandoff(r.Context(), auth.StateHash(req.Handoff), key, s.now())
+	var handoff storage.OAuthHandoff
+	if pkceStore, ok := s.store.(oauthPKCEStore); ok {
+		handoff, err = pkceStore.ConsumeOAuthHandoffPKCE(r.Context(), auth.StateHash(req.Handoff), key, s.now(), req.CodeVerifier)
+	} else if req.CodeVerifier != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_handoff", "Handoff token is invalid")
+		return
+	} else {
+		handoff, err = s.store.ConsumeOAuthHandoff(r.Context(), auth.StateHash(req.Handoff), key, s.now())
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_handoff", "Handoff token is invalid")
 		return
@@ -318,6 +451,8 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"api_key":        apiKey,
+		"key_id":         key.KeyID,
+		"key_prefix":     key.KeyHashPrefix,
 		"is_new_account": handoff.IsNewAccount,
 	})
 }
@@ -679,20 +814,26 @@ func (s *Server) callbackAllowedFor(provider, callback string) bool {
 	return u.Path != "/auth/google/callback"
 }
 
-func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string, isNewAccount bool, extra, fragment url.Values) error {
+func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string, isNewAccount bool, codeChallenge string, extra, fragment url.Values) error {
 	token, err := auth.StateToken()
 	if err != nil {
 		return err
 	}
 	now := s.now()
-	if err := s.store.StoreOAuthHandoff(ctx, storage.OAuthHandoff{
+	handoff := storage.OAuthHandoff{
 		TokenHash:    auth.StateHash(token),
 		AccountID:    accountID,
 		Action:       action,
 		IsNewAccount: isNewAccount,
 		CreatedAt:    now,
 		ExpiresAt:    now.Add(5 * time.Minute),
-	}); err != nil {
+	}
+	if pkceStore, ok := s.store.(oauthPKCEStore); ok {
+		err = pkceStore.StoreOAuthHandoffPKCE(ctx, handoff, codeChallenge)
+	} else {
+		err = s.store.StoreOAuthHandoff(ctx, handoff)
+	}
+	if err != nil {
 		return err
 	}
 	params := url.Values{"handoff": {token}}
@@ -764,6 +905,8 @@ func (s *Server) redirectOAuthReturn(w http.ResponseWriter, r *http.Request, ret
 	}
 	values.Set("error", errCode)
 	target.RawQuery = values.Encode()
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	setNoStoreHeaders(w.Header())
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 
@@ -786,6 +929,9 @@ func (s *Server) returnToAllowed(returnTo string) bool {
 		return false
 	}
 	if hasDotSegment(target.Path) || hasDotSegment(target.EscapedPath()) {
+		return false
+	}
+	if isCustomSchemeURL(returnTo) && strings.Contains(returnTo, "\\") {
 		return false
 	}
 	for _, allowed := range s.cfg.Auth.OAuth.ReturnToAllowlist {

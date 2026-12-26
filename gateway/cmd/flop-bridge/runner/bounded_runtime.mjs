@@ -22,6 +22,243 @@ const DEFAULT_DIRECT_DURATION_BLOCKS = 3600n;
 const MAX_OFFER_RESPONSE_BYTES = 256 * 1024;
 const FORCE_OPEN_ACK_WINDOW_BLOCKS = 600n;
 
+const PRIORITY_TIP_METHODS = [
+  "forceOpen",
+  "openChannel",
+  "openChannelWithOffer",
+  "openChannelWithProfiledOffer",
+  "expireForceOpen",
+  "timeout",
+  "forceSettle",
+  "finalize",
+];
+const OPEN_PRIORITY_METHODS = new Set([
+  "forceOpen",
+  "openChannel",
+  "openChannelWithOffer",
+  "openChannelWithProfiledOffer",
+]);
+const TEN_X_FEE_MULTIPLIER = 10_000_000_000_000_000_000n; // 10 * 1e18 FixedU128
+const TIP_BUFFER_WEI = 15_000_000_000_000_000n; // 0.015 FLOP
+const TIP_FLOOR_WEI = 70_000_000_000_000_000n; // 0.07 FLOP
+const TIP_CAP_WEI = 450_000_000_000_000_000n; // 0.45 FLOP
+const MAX_U64 = (1n << 64n) - 1n;
+const PRIORITY_REF_TIME_NUM = 750_000_000_000n;
+const FALLBACK_SAT_TIP_WEI = 10n ** 17n;
+const DEFAULT_MORTAL_ERA = 32;
+const LAGGING_MORTAL_ERA = 64;
+const FINALITY_LAG_THRESHOLD = 24n;
+const BATCH_METHODS = new Set(["forceBatch", "batch", "batchAll"]);
+const wrappedApis = new WeakSet();
+
+function computePriorityTipWei(refTime, multiplierRaw) {
+  if (multiplierRaw < TEN_X_FEE_MULTIPLIER) {
+    return 0n;
+  }
+  const factor = refTime > 0n ? PRIORITY_REF_TIME_NUM / refTime : 1n;
+  const satTip = factor > 0n ? MAX_U64 / factor : FALLBACK_SAT_TIP_WEI;
+  let tip = satTip + TIP_BUFFER_WEI;
+  if (tip < TIP_FLOOR_WEI) tip = TIP_FLOOR_WEI;
+  if (tip > TIP_CAP_WEI) tip = TIP_CAP_WEI;
+  return tip;
+}
+
+function extractRefTime(paymentInfo) {
+  const rawWeight = paymentInfo?.weight;
+  const rawRefTime =
+    rawWeight?.refTime?.toString?.() ?? rawWeight?.refTime ?? rawWeight?.toString?.() ?? "0";
+  try {
+    const val = BigInt(rawRefTime);
+    return val > 0n ? val : 0n;
+  } catch {
+    return 0n;
+  }
+}
+
+/**
+ * Wrap api.tx.computeChannel open/recovery extrinsics on our API instance (never
+ * mutating node_modules) so signAndSend attaches flop-labs/network#4361 dynamic
+ * priority tips when nextFeeMultiplier >= 10x and mortal era anchored at finality.
+ */
+function wrapComputeChannelTx(api, signer) {
+  const pallet = api?.tx?.computeChannel;
+  if (!pallet || typeof pallet !== "object" || wrappedApis.has(api)) {
+    return;
+  }
+  const hasRpc =
+    typeof api?.rpc?.chain?.getFinalizedHead === "function" &&
+    typeof api?.rpc?.chain?.getHeader === "function" &&
+    typeof api?.rpc?.system?.accountNextIndex === "function";
+  if (!hasRpc) {
+    return;
+  }
+
+  let wrappedAny = false;
+  for (const method of PRIORITY_TIP_METHODS) {
+    const origCall = pallet[method];
+    if (typeof origCall !== "function") continue;
+    const desc = Object.getOwnPropertyDescriptor(pallet, method);
+    if (desc && !desc.configurable) continue;
+
+    const wrappedCall = function (...args) {
+      const tx = origCall.apply(this, args);
+      if (tx && typeof tx.signAndSend === "function") {
+        const origSignAndSend = tx.signAndSend.bind(tx);
+        Object.defineProperty(tx, "signAndSend", {
+          configurable: true,
+          writable: true,
+          value: async function wrappedSignAndSend(account, optionsOrCb, maybeCb) {
+            const hasOpts = typeof optionsOrCb === "object" && optionsOrCb !== null;
+            const baseOpts = hasOpts ? optionsOrCb : {};
+            const callback = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
+            const signerAddr =
+              typeof account === "string" ? account : account?.address ?? signer?.address;
+
+            const needTip = baseOpts.tip === undefined;
+            const needEra = baseOpts.era === undefined;
+            const needBlockHash = baseOpts.blockHash === undefined;
+            const needNonce = baseOpts.nonce === undefined;
+
+            let defaults = {};
+            if (needTip || needEra || needBlockHash || needNonce) {
+              try {
+                const computed = {};
+                const finHash =
+                  needBlockHash || needEra ? await api.rpc.chain.getFinalizedHead() : undefined;
+                const [finHeader, bestHeader, nextIndex, rawMultiplier] = await Promise.all([
+                  needEra ? api.rpc.chain.getHeader(finHash) : Promise.resolve(undefined),
+                  needEra ? api.rpc.chain.getHeader() : Promise.resolve(undefined),
+                  needNonce ? api.rpc.system.accountNextIndex(signerAddr) : Promise.resolve(undefined),
+                  needTip && api?.query?.transactionPayment?.nextFeeMultiplier
+                    ? Promise.resolve(api.query.transactionPayment.nextFeeMultiplier()).catch((err) => {
+                        process.stderr?.write?.(
+                          `flop-bridge: nextFeeMultiplier read failed on ${method}, falling back to floor tip: ${err?.message || err}\n`,
+                        );
+                        return undefined;
+                      })
+                    : Promise.resolve(0n),
+                ]);
+
+                if (needBlockHash) {
+                  computed.blockHash = finHash;
+                }
+                if (needEra) {
+                  const finalized = BigInt(finHeader.number.toString());
+                  const best = BigInt(bestHeader.number.toString());
+                  computed.era =
+                    best - finalized > FINALITY_LAG_THRESHOLD ? LAGGING_MORTAL_ERA : DEFAULT_MORTAL_ERA;
+                }
+                if (needNonce) {
+                  computed.nonce =
+                    typeof nextIndex?.toNumber === "function" ? nextIndex.toNumber() : Number(nextIndex);
+                }
+                if (needTip) {
+                  let tip = 0n;
+                  if (rawMultiplier === undefined) {
+                    tip = TIP_FLOOR_WEI;
+                  } else {
+                    let multiplierRaw = 0n;
+                    try {
+                      multiplierRaw = BigInt(rawMultiplier?.toString?.() ?? rawMultiplier ?? "0");
+                    } catch {
+                      multiplierRaw = 0n;
+                    }
+
+                    if (multiplierRaw >= TEN_X_FEE_MULTIPLIER) {
+                      if (typeof tx.paymentInfo === "function") {
+                        try {
+                          const info = await tx.paymentInfo(signerAddr);
+                          tip = computePriorityTipWei(extractRefTime(info), multiplierRaw);
+                        } catch (err) {
+                          tip = TIP_FLOOR_WEI;
+                          process.stderr?.write?.(
+                            `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
+                          );
+                        }
+                      } else {
+                        tip = computePriorityTipWei(0n, multiplierRaw);
+                      }
+                    }
+                  }
+                  computed.tip = tip;
+                }
+                // Commit all computed defaults atomically so a failure never leaves partial era/blockHash/nonce.
+                defaults = computed;
+              } catch (err) {
+                if (OPEN_PRIORITY_METHODS.has(method)) {
+                  // Fail closed on opens so we never submit an immortal/untipped open extrinsic.
+                  throw err;
+                }
+                defaults = needTip ? { tip: TIP_FLOOR_WEI } : {};
+                // Time-critical recovery calls (expireForceOpen/timeout/forceSettle/finalize)
+                // still proceed with floor tip and caller options so transient RPC hiccups do not block refunds.
+                process.stderr?.write?.(
+                  `flop-bridge: tx preflight (era/nonce/tip) failed on recovery ${method}, proceeding with floor tip: ${err?.message || err}\n`,
+                );
+              }
+            }
+
+            const mergedOpts = { ...defaults, ...baseOpts };
+            return callback !== undefined
+              ? origSignAndSend(account, mergedOpts, callback)
+              : origSignAndSend(account, mergedOpts);
+          },
+        });
+      }
+      return tx;
+    };
+    if (origCall.meta !== undefined) {
+      wrappedCall.meta = origCall.meta;
+    }
+    Object.defineProperty(pallet, method, {
+      value: wrappedCall,
+      configurable: true,
+      writable: true,
+      enumerable: true,
+    });
+    wrappedAny = true;
+  }
+  if (wrappedAny) {
+    wrappedApis.add(api);
+  }
+}
+
+function collectSettleCalls(method, channelId, u8aEq, state, depth = 0) {
+  if (!method || depth > 4) return;
+  if (method.section === "computeChannel" && method.method === "settle") {
+    if (method.args?.[0] === undefined) {
+      state.corrupt = true;
+      return;
+    }
+    try {
+      if (u8aEq(toBytes(method.args[0]), channelId)) {
+        state.matches.push(method);
+      }
+    } catch {
+      state.corrupt = true;
+    }
+    return;
+  }
+  if (method.section === "utility" && BATCH_METHODS.has(method.method)) {
+    const calls = method.args?.[0];
+    if (calls && typeof calls[Symbol.iterator] === "function") {
+      for (const inner of calls) {
+        collectSettleCalls(inner, channelId, u8aEq, state, depth + 1);
+      }
+    }
+  }
+}
+
+function findSettleCall(method, channelId, u8aEq) {
+  if (!method || method.section !== "utility" || !BATCH_METHODS.has(method.method)) {
+    // Non-batch calls pass through unchanged so the exact claim verification below handles them.
+    return method ?? null;
+  }
+  const state = { matches: [], corrupt: false };
+  collectSettleCalls(method, channelId, u8aEq, state);
+  return !state.corrupt && state.matches.length === 1 ? state.matches[0] : null;
+}
+
 /**
  * Structured error carrying bridge failover classification and any on-chain
  * channel whose refund deadline has not yet elapsed.
@@ -166,6 +403,9 @@ async function beforeDeadline(operation, deadlineMs, message = "operation deadli
 }
 
 function isPermanentHttpOpenError(err) {
+  if (err && typeof err === "object" && err.code === "MISSING_ROUTE_KEY") {
+    return true;
+  }
   const msg = String(err?.message || err || "");
   return /\b4(0[013456789]|1[0-9]|2[0-8])\b|another miner/i.test(msg);
 }
@@ -248,7 +488,34 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
     maxDuration = (BigInt(sec) * 1000n + blockMs - 1n) / blockMs;
   }
 
+  wrapComputeChannelTx(api, signer);
+
   let challenge;
+  const routeHeadersByChannel = new Map();
+  const requireRouteHeaders = (id) => {
+    const headers = routeHeadersByChannel.get(formatHashValue(id));
+    if (!headers) {
+      throw Object.assign(
+        new Error(
+          "missing x-flop-session-key route header for channel; call info(id, key, enclaveKey) first",
+        ),
+        { code: "MISSING_ROUTE_KEY" },
+      );
+    }
+    return headers;
+  };
+  const deriveRouteKey = (enclaveKey, requireSdkHelper) => {
+    if (typeof cc?.sessionRouteKey === "function") {
+      return cc.sessionRouteKey(enclaveKey);
+    }
+    if (requireSdkHelper) {
+      throw new Error("@flop-labs/sdk computeChannel.sessionRouteKey is required");
+    }
+    if (!(enclaveKey instanceof Uint8Array) || enclaveKey.length !== 32) {
+      throw new TypeError("the miner session key (enclaveKey) must be a 32-byte Uint8Array");
+    }
+    return u8aToHex(enclaveKey);
+  };
   const signedHeaders = (id, key) => (method, path, body) => {
     if (!challenge) {
       throw new Error("miner did not advertise a session authentication challenge");
@@ -516,12 +783,17 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
 
     pause: () => new Promise((resolve) => setTimeout(resolve, pauseMs)),
 
-    async info(id, key) {
+    async info(id, key, enclaveKey) {
       state.sessionPhase = true;
+      const channelKey = formatHashValue(id);
+      const routeKey = deriveRouteKey(enclaveKey, !deps.info);
+      const routeHeaders = { "x-flop-session-key": routeKey };
+      routeHeadersByChannel.set(channelKey, routeHeaders);
       if (deps.info) {
-        return deps.info(id, key);
+        return deps.info(id, key, enclaveKey);
       }
       const probe = await fetchImpl(`${endpoint}/session/info`, {
+        headers: { "x-flop-session-key": routeKey },
         redirect: "error",
         signal: AbortSignal.timeout(10_000),
       });
@@ -529,7 +801,7 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
       await probe.body?.cancel();
       return cc.fetchMinerSessionInfo(
         endpoint,
-        signedHeaders(id, key)("GET", "/session/info", ""),
+        { ...routeHeaders, ...signedHeaders(id, key)("GET", "/session/info", "") },
         AbortSignal.timeout(30_000),
       );
     },
@@ -540,6 +812,7 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
         return deps.transport(id, key);
       }
       const tr = new cc.HttpSessionTransport(endpoint, 60_000, {
+        headers: requireRouteHeaders(id),
         requestHeaders: signedHeaders(id, key),
       });
       tr.bind(id);
@@ -550,7 +823,15 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
       state.sessionPhase = true;
       const openFn = deps.open
         ? deps.open
-        : (cid, k) => cc.notifyMinerOpen(endpoint, cid, k.publicKey, undefined, AbortSignal.timeout(30_000), signedHeaders(cid, k));
+        : (cid, k) =>
+            cc.notifyMinerOpen(
+              endpoint,
+              cid,
+              k.publicKey,
+              requireRouteHeaders(cid),
+              AbortSignal.timeout(30_000),
+              signedHeaders(cid, k),
+            );
       let lastErr;
       for (let attempt = 0; attempt <= openMaxRetries; attempt++) {
         try {
@@ -601,7 +882,7 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
             : cc.notifyMinerClose(
                 endpoint,
                 claim,
-                undefined,
+                requireRouteHeaders(claim.channelId),
                 notifySignal,
                 signedHeaders(claim.channelId, key),
               ),
@@ -652,9 +933,12 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
                   });
                 }
                 const aggregateGn = BigInt(event.data[3].toString());
-                const call = extrinsic.method;
-                const ref = call.args[5];
-                const publishedRef = ref.isSome ? ref.unwrap() : null;
+                const call = findSettleCall(extrinsic.method, claim.channelId, cc.u8aEq);
+                if (!call) {
+                  throw new Error("finalized settlement does not match the verified claim");
+                }
+                const ref = call.args?.[5];
+                const publishedRef = ref?.isSome ? ref.unwrap() : null;
                 if (
                   call.section !== "computeChannel" ||
                   call.method !== "settle" ||

@@ -351,6 +351,9 @@ func TestGoldenPath_BillingSettlement_SeededDB(t *testing.T) {
 		settlementEnforceMode:              true,
 		settlementReconcileIntervalSeconds: 1,
 		pendingDeadlineSeconds:             1,
+		coordinatorConfig: func(_ *scenario, cfg map[string]any) {
+			cfg["partners"] = map[string]any{"enabled": true, "application_terms_version": "e2e-1"}
+		},
 	})
 	defer s.shutdown()
 
@@ -441,6 +444,60 @@ func TestGoldenPath_BillingSettlement_SeededDB(t *testing.T) {
 	status, _, body = s.jsonRequest(http.MethodPost, "/v1/balance/deposit-intent", refHdr, `{"mode":"address","amount":"10"}`)
 	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "deposits_closed") {
 		t.Fatalf("POST /v1/balance/deposit-intent status=%d body=%s, want 503 deposits_closed", status, string(body))
+	}
+
+	// Partner applications (SPEC-053): a reseller application changes nothing
+	// else; approving an Unlimited one creates exactly one partner on those terms.
+	dbCount := func(query string) (n int) {
+		t.Helper()
+		if err := coord.QueryRow(query).Scan(&n); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+		return n
+	}
+	apply := func(path, extra string) {
+		t.Helper()
+		status, _, body := s.jsonRequest(http.MethodPost, "/v1/affiliate/program/application", refHdr,
+			fmt.Sprintf(`{"path":%q,"company":"E2E Co","contact":"e2e@example.com","description":"e2e","expected_volume":"small","terms_version":"e2e-1"%s}`, path, extra))
+		if status != http.StatusOK {
+			t.Fatalf("apply %s status=%d body=%s", path, status, body)
+		}
+	}
+	operator := func(path, payload string, want int) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, s.coordProvURL+path, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+s.operatorKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if raw, _ := io.ReadAll(resp.Body); resp.StatusCode != want {
+			t.Fatalf("%s status=%d want %d body=%s", path, resp.StatusCode, want, raw)
+		}
+	}
+	money := `SELECT (SELECT COUNT(*) FROM promo_credit_events) + (SELECT COUNT(*) FROM affiliate_ledger) + (SELECT COALESCE(SUM(paid_credits),0) FROM prepaid_balances)`
+	moneyBefore := dbCount(money)
+	apply("api_reseller", "")
+	if n := dbCount(`SELECT COUNT(*) FROM partners`); n != 0 {
+		t.Fatalf("reseller application created %d partners", n)
+	}
+	apply("unlimited", `,"promotion":"e2e"`)
+	id := dbCount(`SELECT id FROM partner_applications WHERE path='unlimited' AND status='in_review'`)
+	approval := `{"code":"e2epartner","unlimited_share_bps":1500,"attribution_term_days":90,"decided_by":"e2e"}`
+	for range 2 {
+		operator(fmt.Sprintf("/admin/partners/applications/%d/approve", id), approval, http.StatusOK)
+	}
+	operator(fmt.Sprintf("/admin/partners/applications/%d/reject", id), `{"decided_by":"e2e"}`, http.StatusConflict)
+	if n := dbCount(`SELECT COUNT(*) FROM partners p JOIN partner_applications a ON a.account_id=p.account_id AND a.partner_code=p.code AND a.share_bps=p.unlimited_share_bps WHERE p.code='e2epartner' AND p.enabled=1 AND a.status='approved'`); n != 1 || dbCount(`SELECT COUNT(*) FROM partners`) != 1 {
+		t.Fatalf("approved partner rows = %d", n)
+	}
+	if n := dbCount(`SELECT COUNT(*) FROM partner_application_terms WHERE terms_version='e2e-1'`); n != 2 {
+		t.Fatalf("accepted terms records = %d", n)
+	}
+	if after := dbCount(money); after != moneyBefore {
+		t.Fatalf("applications moved money: %d -> %d", moneyBefore, after)
 	}
 
 	// Routed admit with clamp_output_tokens clamps an over-budget max_output_tokens_bound to available balance (#268).

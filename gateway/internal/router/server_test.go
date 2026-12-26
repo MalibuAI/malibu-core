@@ -6153,7 +6153,7 @@ func TestStreamingMidStreamProviderDisconnectEmitsFRB6Envelope(t *testing.T) {
 	if !strings.Contains(preDone, `"type":"server_error"`) {
 		t.Fatalf("FR-B6 envelope missing type=server_error before [DONE]; preDone=%s", preDone)
 	}
-	if !strings.Contains(preDone, `"message":"Provider disconnected during streaming"`) {
+	if !strings.Contains(preDone, `"message":"Stream interrupted. Please try again."`) {
 		t.Fatalf("FR-B6 envelope missing canonical message before [DONE]; preDone=%s", preDone)
 	}
 
@@ -7869,6 +7869,8 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
+	// Layer 2 cross-model auto-routing (auto_routing.go).
+	"auto_routing_unavailable", "auto_invalid_selector", "auto_no_available_offers", "auto_excluded_by_settings",
 	// SPEC-006 v0.9.188 request-body budget (body_budget.go).
 	"gateway_busy",
 	// SPEC-006-R040 device authorization.
@@ -7953,6 +7955,7 @@ var gatewayEmittedErrorCodes = []string{
 	"missing_bearer_token", "n_must_be_1", "no_provider_available",
 	"nonce_unavailable", "not_found", "oauth_action_unknown",
 	"oauth_callback_not_allowed", "oauth_exchange_failed", "oauth_return_to_not_allowed",
+	"oauth_pkce_required", "oauth_pkce_invalid",
 	"oauth_scope_forbidden", "oauth_state_invalid", "oauth_state_rate_limited",
 	"oauth_state_store_failed", "provider_disconnected", "provider_timeout",
 	"public_api_paused", "query_timeout", "quota_exhausted",
@@ -8008,6 +8011,12 @@ var gatewayEmittedErrorCodes = []string{
 	"upstream_evidence_unavailable", "upstream_evidence_not_found", "upstream_evidence_route_absent",
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
+	// Apple Sign-In and Email OTP auth.
+	"apple_auth_disabled", "apple_auth_rate_limited", "apple_auth_check_failed",
+	"apple_token_invalid", "apple_token_reused",
+	"email_auth_disabled", "email_auth_rate_limited", "email_code_store_failed",
+	"email_send_failed", "email_code_invalid", "email_code_expired", "email_code_locked",
+	"account_link_ambiguous",
 	"promo_signin_required",
 	"deletion_not_confirmed", "account_deletion_blocked", "account_deletion_unavailable", "invalid_account_deletion", "deletion_account_not_found", "seller_account_deleted",
 	// SPEC-006 v0.9.166 replication fence.

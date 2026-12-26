@@ -76,7 +76,7 @@ func TestScrubRoutedUpstreamErrorWithBody(t *testing.T) {
 			wantStatus: http.StatusUnprocessableEntity,
 			wantType:   "invalid_request_error",
 			wantCode:   "routed_backend_error",
-			wantMsg:    "Unprocessable request parameters rejected by routed backend",
+			wantMsg:    "Invalid request. Please check your parameters and try again.",
 		},
 		{
 			name:       "non-400/413 status 500 is scrubbed to 502",
@@ -85,7 +85,7 @@ func TestScrubRoutedUpstreamErrorWithBody(t *testing.T) {
 			wantStatus: http.StatusBadGateway,
 			wantType:   "api_error",
 			wantCode:   "routed_backend_unavailable",
-			wantMsg:    "Routed backend temporarily unavailable",
+			wantMsg:    "Service temporarily unavailable. Please try again shortly.",
 		},
 		{
 			name:       "non-400/413 status 502 is scrubbed to 502",
@@ -94,7 +94,7 @@ func TestScrubRoutedUpstreamErrorWithBody(t *testing.T) {
 			wantStatus: http.StatusBadGateway,
 			wantType:   "api_error",
 			wantCode:   "routed_backend_unavailable",
-			wantMsg:    "Routed backend temporarily unavailable",
+			wantMsg:    "Service temporarily unavailable. Please try again shortly.",
 		},
 		{
 			name:       "non-400/413 status 503 is scrubbed to 502",
@@ -103,7 +103,7 @@ func TestScrubRoutedUpstreamErrorWithBody(t *testing.T) {
 			wantStatus: http.StatusBadGateway,
 			wantType:   "api_error",
 			wantCode:   "routed_backend_unavailable",
-			wantMsg:    "Routed backend temporarily unavailable",
+			wantMsg:    "Service temporarily unavailable. Please try again shortly.",
 		},
 		{
 			name:       "generic 400 stays routed_backend_error",
@@ -112,7 +112,7 @@ func TestScrubRoutedUpstreamErrorWithBody(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
 			wantCode:   "routed_backend_error",
-			wantMsg:    "Request rejected by routed backend",
+			wantMsg:    "Invalid request. Please check your parameters and try again.",
 		},
 	}
 

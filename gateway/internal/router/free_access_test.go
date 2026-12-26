@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
@@ -460,7 +461,11 @@ func TestFreeAccessModelsListOrderSlotsAndDiscovery(t *testing.T) {
 		t.Fatalf("paid-first list must be served as paid: %+v", admits)
 	}
 	// Free requests share the paid model's per-model slot cap.
-	if got := e.srv.routerBackend.freeAccessSlotModelID(); got != freeTestPaidModel {
+	freeCfg, ok, _ := e.srv.routerBackend.matchFreeAccessModel(freeTestModel)
+	if !ok {
+		t.Fatalf("expected free route for %s", freeTestModel)
+	}
+	if got := e.srv.routerBackend.freeAccessSlotModelIDFor(freeCfg); got != freeTestPaidModel {
 		t.Fatalf("free slot model = %q, want the paid model", got)
 	}
 	// Discovery never lets a -free spelling of the paid model replace it.
@@ -671,3 +676,320 @@ func TestRelayAccountRefSkippedForDemoAndWalletSubjects(t *testing.T) {
 }
 
 func int64Ptr(v int64) *int64 { return &v }
+
+func TestFreeAccessMultiModelExpiredAndVerifiedIdentity(t *testing.T) {
+	const (
+		paidA     = "alpha-model"
+		freeA     = "alpha-model-free"
+		upstreamA = "alpha-free-upstream"
+		paidB     = "beta-model"
+		freeB     = "beta-model-free"
+		upstreamB = "beta-free-upstream"
+		paidExp   = "deepseek-v4.1-flash-1214"
+		freeExp   = "deepseek-v4.1-flash-1214-free"
+	)
+	var (
+		mu          sync.Mutex
+		admits      []routedBillingAdmitRequest
+		relayModels []string
+	)
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			admits = append(admits, req)
+			mu.Unlock()
+			resp := routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0,
+				FreeAccessApplied: req.FreeAccess,
+			}
+			writeJSON(w, http.StatusOK, resp)
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, map[string]any{"hold_id": req.HoldID, "gross_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		relayModels = append(relayModels, body.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"`+body.Model+`","usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(relaySrv.Close)
+	relayURL := relaySrv.URL + "/_relay/text"
+
+	models := []config.RouterBackendModelConfig{
+		{ID: paidA, UpstreamID: "alpha/paid", ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up", Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: relayURL, UpstreamID: "alpha/paid"}}},
+		{ID: paidB, UpstreamID: "beta/paid", ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up", Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: relayURL, UpstreamID: "beta/paid"}}},
+		{ID: paidExp, UpstreamID: "deepseek/deepseek-v4.1-flash-1214", ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up", Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: relayURL, UpstreamID: "deepseek/deepseek-v4.1-flash-1214"}}},
+	}
+	var srv *Server
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: relayURL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "multi-free-secret",
+			BreakerFailureThreshold: 2, BreakerCooldownSeconds: 30, RateLimitCooldownSeconds: 30,
+			Models: models,
+			FreeAccess: config.RouterBackendFreeAccessConfig{
+				Enabled: true,
+				Models: []config.RouterBackendFreeAccessModelConfig{
+					{ModelID: freeA, PaidModelID: paidA, UpstreamID: upstreamA, MinTier: config.FreeAccessTierTestDrive},
+					{ModelID: freeB, PaidModelID: paidB, UpstreamID: upstreamB, MinTier: config.FreeAccessTierProPlus},
+				},
+			},
+		}
+	}, func(s *Server) { srv = s })
+
+	keyOAuth := createAccountAndKey(t, store, cfg, "acct_oauth")
+	keyInstant := createAccountAndKey(t, store, cfg, "acct_instant")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_oauth", Provider: "github", ProviderUserID: "42", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_instant", Provider: "instant_email", ProviderUserID: "i@example.com", Email: "i@example.com", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(key, model string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Both active free models target their own UpstreamID.
+	if rec := call(keyOAuth, freeA); rec.Code != http.StatusOK {
+		t.Fatalf("freeA oauth: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(keyInstant, freeB); rec.Code != http.StatusOK {
+		t.Fatalf("freeB instant: %d %s", rec.Code, rec.Body.String())
+	}
+	// Expired / unconfigured *-free slug refuses 429 pointing at its paid model, never billed as paid.
+	recExp := call(keyOAuth, freeExp)
+	if recExp.Code != http.StatusTooManyRequests || freeErrorCode(t, recExp) != errCodeFreeModelUnavailable {
+		t.Fatalf("expired free model must return 429 free_model_unavailable: %d %s", recExp.Code, recExp.Body.String())
+	}
+	if got := recExp.Header().Get(freeAccessPaidAlternativeHeader); got != paidExp {
+		t.Fatalf("expired free model %s = %q, want %q", freeAccessPaidAlternativeHeader, got, paidExp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(admits) != 2 {
+		t.Fatalf("expected 2 admits (expired must not admit), got %d: %+v", len(admits), admits)
+	}
+	if !admits[0].AccountVerified || admits[0].Model != freeA {
+		t.Fatalf("oauth admit must forward AccountVerified=true: %+v", admits[0])
+	}
+	if admits[1].AccountVerified || admits[1].Model != freeB {
+		t.Fatalf("instant_email admit must forward AccountVerified=false: %+v", admits[1])
+	}
+	if len(relayModels) != 2 || relayModels[0] != upstreamA || relayModels[1] != upstreamB {
+		t.Fatalf("matched UpstreamID targeting mismatch: got %v, want [%s %s]", relayModels, upstreamA, upstreamB)
+	}
+
+	// /v1/models lists both active free models with min_tier, requires, and paid_alternative.
+	body := map[string]any{"data": []any{}}
+	srv.mergeRouterBackendModels(body, "", false)
+	var foundA, foundB map[string]any
+	for _, raw := range body["data"].([]any) {
+		m := raw.(map[string]any)
+		switch m["id"] {
+		case freeA:
+			foundA = m
+		case freeB:
+			foundB = m
+		}
+	}
+	if foundA == nil || foundB == nil {
+		t.Fatalf("expected both free models in /v1/models: A=%v B=%v", foundA != nil, foundB != nil)
+	}
+	metaA := foundA["free_access"].(map[string]any)
+	metaB := foundB["free_access"].(map[string]any)
+	if metaA["min_tier"] != config.FreeAccessTierTestDrive || metaA["paid_alternative"] != paidA || metaA["requires"] != "verified_account" {
+		t.Fatalf("unexpected freeA metadata: %+v", metaA)
+	}
+	if metaB["min_tier"] != config.FreeAccessTierProPlus || metaB["paid_alternative"] != paidB || metaB["requires"] != "pro_max_or_unlimited_subscription" {
+		t.Fatalf("unexpected freeB metadata: %+v", metaB)
+	}
+	// Each model's refusal names its own PaidModelID.
+	recRefB := httptest.NewRecorder()
+	srv.writeFreeAccessRefusal(recRefB, http.StatusForbidden, errCodeFreeModelSubscription, 0, paidB)
+	if got := recRefB.Header().Get(freeAccessPaidAlternativeHeader); got != paidB {
+		t.Fatalf("refusal paid header = %q, want %q", got, paidB)
+	}
+	// A missing PaidModelID in router_backend still fails closed (claimed as unroutable FreeAccess).
+	srv.routerBackend.cfg.FreeAccess.Models = append(srv.routerBackend.cfg.FreeAccess.Models, config.RouterBackendFreeAccessModelConfig{
+		ModelID: "ghost-free", PaidModelID: "ghost-paid", UpstreamID: "ghost-up", MinTier: config.FreeAccessTierEntryPaid,
+	})
+	ghostCfg, ghostOK, ghostHandled := srv.routerBackend.matchFreeAccessModel("ghost-free")
+	if !ghostOK || !ghostHandled || !ghostCfg.FreeAccess || len(ghostCfg.Upstreams) != 0 || ghostCfg.FreeAccessPaidModelID != "ghost-paid" {
+		t.Fatalf("missing PaidModelID must fail closed as unroutable FreeAccess: ok=%v handled=%v cfg=%+v", ghostOK, ghostHandled, ghostCfg)
+	}
+	// A multi-model / test_drive non-eligible admit must NOT wipe legacy st.freeGlobal.
+	srv.cfg.RouterBackend.OfflineAdmit.Enabled = true
+	srv.offlineAdmit.mu.Lock()
+	srv.offlineAdmit.freeGlobal = 42
+	srv.offlineAdmit.mu.Unlock()
+	srv.observeRoutedAdmitForOfflineSince(
+		routedBillingAdmitRequest{AccountID: "acct_oauth", Model: freeA, FreeAccess: true, AccountVerified: true},
+		routedBillingAdmitResponse{Funding: "prepaid", FreeAccessApplied: true, FreeAccessTier: config.FreeAccessTierTestDrive, OfflineEligible: false},
+		nil, nil,
+	)
+	srv.offlineAdmit.mu.Lock()
+	gotGlobal := srv.offlineAdmit.freeGlobal
+	srv.offlineAdmit.mu.Unlock()
+	if gotGlobal != 42 {
+		t.Fatalf("test_drive admit must not wipe st.freeGlobal: got %d, want 42", gotGlobal)
+	}
+}
+
+func TestFreeAccessAccountVerifiedCompatRetry(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		admits []routedBillingAdmitRequest
+	)
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			admits = append(admits, req)
+			mu.Unlock()
+			if req.AccountVerified {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "invalid_request_body", "message": "unknown field"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0, FreeAccessApplied: req.FreeAccess,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"`+freeTestModel+`","usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(relaySrv.Close)
+	relayURL := relaySrv.URL + "/_relay/text"
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: relayURL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "compat-secret",
+			Models: []config.RouterBackendModelConfig{{
+				ID: freeTestPaidModel, UpstreamID: freeTestPaidUpstream, ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up",
+				Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: relayURL, UpstreamID: freeTestPaidUpstream}},
+			}},
+			FreeAccess: config.RouterBackendFreeAccessConfig{Enabled: true},
+		}
+	}, func(*Server) {})
+	key := createAccountAndKey(t, store, cfg, "acct_compat")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_compat", Provider: "github", ProviderUserID: "99", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+freeTestModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("compat retry must succeed for paid-tier free access: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(admits) != 2 || !admits[0].AccountVerified || admits[1].AccountVerified {
+		t.Fatalf("expected [AccountVerified=true, AccountVerified=false], got %+v", admits)
+	}
+	// Empty paidAlt in multi-model mode must not fall back to the legacy default model.
+	recEmpty := httptest.NewRecorder()
+	srvEmpty := &Server{routerBackend: &routerBackendManager{cfg: config.RouterBackendConfig{
+		FreeAccess: config.RouterBackendFreeAccessConfig{
+			Enabled: true,
+			Models:  []config.RouterBackendFreeAccessModelConfig{{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free"}},
+		},
+	}}}
+	srvEmpty.writeFreeAccessRefusal(recEmpty, http.StatusTooManyRequests, errCodeFreeModelUnavailable, 0, "")
+	if got := recEmpty.Header().Get(freeAccessPaidAlternativeHeader); got != "" {
+		t.Fatalf("multi-model empty paidAlt must not emit legacy %s header, got %q", freeAccessPaidAlternativeHeader, got)
+	}
+	// Exact registered routed model whose own ID ends in -free is never shadowed.
+	mgrExact := newRouterBackendManagerForTest(config.RouterBackendConfig{
+		Enabled: true,
+		Models: []config.RouterBackendModelConfig{
+			{ID: "special-free", UpstreamID: "special/paid"},
+			{ID: "special", UpstreamID: "special/base"},
+		},
+	})
+	if _, _, handled := mgrExact.matchFreeAccessModel("special-free"); handled {
+		t.Fatal("exact registered -free model ID must not be shadowed")
+	}
+}
+
+func newRouterBackendManagerForTest(cfg config.RouterBackendConfig) *routerBackendManager {
+	m := &routerBackendManager{cfg: cfg}
+	m.state.Store(buildRouterBackendState(cfg.Models, 1, nil, 1, time.Second, 0, "", 0, time.Time{}))
+	return m
+}
+
+func TestFreeAccessModelConfigBoundsClamping(t *testing.T) {
+	paidHigh := config.RouterBackendModelConfig{ID: "p", MaxOutputTokens: 65536, ContextWindow: 524288}
+	paidLow := config.RouterBackendModelConfig{ID: "p", MaxOutputTokens: 4096, ContextWindow: 32768}
+	paidZero := config.RouterBackendModelConfig{ID: "p"}
+
+	for _, tc := range []struct {
+		name    string
+		paid    config.RouterBackendModelConfig
+		entry   config.RouterBackendFreeAccessModelConfig
+		wantOut int64
+		wantCtx int
+	}{
+		{"test_drive_defaults_clamp_high", paidHigh, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierTestDrive}, 16384, 131072},
+		{"test_drive_defaults_fill_zero", paidZero, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierTestDrive}, 16384, 131072},
+		{"test_drive_keeps_lower_paid", paidLow, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierTestDrive}, 4096, 32768},
+		{"explicit_clamped_to_paid", paidLow, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierEntryPaid, MaxOutputTokens: 8192, ContextWindow: 65536}, 4096, 32768},
+		{"explicit_caps_high_paid", paidHigh, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierProPlus, MaxOutputTokens: 8192, ContextWindow: 65536}, 8192, 65536},
+		{"explicit_fills_zero_paid", paidZero, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierEntryPaid, MaxOutputTokens: 8192, ContextWindow: 65536}, 8192, 65536},
+		{"entry_paid_keeps_paid_when_unset", paidHigh, config.RouterBackendFreeAccessModelConfig{ModelID: "m-free", MinTier: config.FreeAccessTierEntryPaid}, 65536, 524288},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := freeAccessModelConfig(tc.paid, tc.entry)
+			if got.MaxOutputTokens != tc.wantOut || got.ContextWindow != tc.wantCtx {
+				t.Fatalf("got (max_out=%d, ctx=%d), want (%d, %d)", got.MaxOutputTokens, got.ContextWindow, tc.wantOut, tc.wantCtx)
+			}
+		})
+	}
+}

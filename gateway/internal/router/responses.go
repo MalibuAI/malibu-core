@@ -26,9 +26,10 @@ type responsesTranslationError struct {
 func (e responsesTranslationError) Error() string { return e.message }
 
 type responsesAdapter struct {
-	dst       http.ResponseWriter
-	requestID string
-	now       func() time.Time
+	dst           http.ResponseWriter
+	requestID     string
+	now           func() time.Time
+	runtimePolicy *RuntimePolicy
 
 	model               string
 	instructions        *string
@@ -289,7 +290,7 @@ func (a *responsesAdapter) writeRawSSEKeepalive() error {
 
 // writeEarlySSEError emits a valid Responses SSE response.failed error event
 // when a gateway-owned refusal occurs after early HTTP 200 keepalive commit.
-func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string) {
+func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string, paced *unlimitedPacedTiming) {
 	if !a.stream || a.passthrough || a.streamTerminal {
 		return
 	}
@@ -308,6 +309,7 @@ func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string) 
 		"type":      errType,
 		"retryable": gatewayRetryable(code),
 	}
+	applyUnlimitedPacedSSEFields(errorObject, code, paced)
 	response := a.responseObjectWith(a.effectiveResponseID(), a.now().Unix(), "failed", nil, a.streamUsage)
 	response["error"] = errorObject
 	a.emitResponsesSSE("response.failed", map[string]any{
@@ -384,7 +386,7 @@ func (a *responsesAdapter) finish() {
 		}
 		if err != nil {
 			a.dst.Header().Del(malibuTEEHeader)
-			writeError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
+			writeError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Service returned an invalid response. Please try again.")
 			return
 		}
 		a.dst.Header().Set("Content-Type", "application/json")
@@ -455,7 +457,7 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	if !jsonRawIsEmptyValue(req.Provider) {
 		return nil, &responsesTranslationError{code: "unsupported_parameter", param: "provider", message: providerFieldUnsupportedMessage}
 	}
-	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	candidates, candErr := extractChatModelCandidatesWithPolicy(req.Models, req.Model, a.runtimePolicy)
 	if candErr != nil {
 		return nil, &responsesTranslationError{code: "invalid_request", message: candErr.Error()}
 	}
@@ -1722,7 +1724,7 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-		a.emitStreamFailed(&responsesStreamError{Message: "Upstream stream returned malformed data", Type: "api_error", Code: "stream_malformed"})
+		a.emitStreamFailed(&responsesStreamError{Message: "Service returned an invalid response. Please try again.", Type: "api_error", Code: "stream_malformed"})
 		return
 	}
 	if chunk.ID != "" && a.responseID == "" {
@@ -1955,7 +1957,7 @@ func (a *responsesAdapter) emitTruncatedStreamFailed() bool {
 	}
 	a.streamOutcome = "invalid_provider_response"
 	a.emitStreamFailed(&responsesStreamError{
-		Message:   "Upstream provider stream ended without finish_reason",
+		Message:   "Service returned an invalid response. Please try again.",
 		Type:      "api_error",
 		Code:      "invalid_provider_response",
 		Retryable: true,

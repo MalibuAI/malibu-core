@@ -26,6 +26,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -99,13 +100,15 @@ type Server struct {
 	// invoked via readStore() is a COMPILE error, not a runtime mode=ro
 	// driver error. The DSN-level mode=ro+query_only(1) guard in
 	// internal/storage/sqlite stays as defense in depth.
-	readOnlyStore ReadStore
-	keyMgr        auth.KeyManager
-	demoMgr       auth.DemoManager
-	oauth         auth.OAuthProvider
-	googleOAuth   auth.OAuthProvider
-	now           func() time.Time
-	client        *http.Client
+	readOnlyStore   ReadStore
+	keyMgr          auth.KeyManager
+	demoMgr         auth.DemoManager
+	oauth           auth.OAuthProvider
+	googleOAuth     auth.OAuthProvider
+	appleVerifier   auth.AppleTokenVerifier
+	emailAuthSender notifications.Sender
+	now             func() time.Time
+	client          *http.Client
 	// allowance caches SPEC-050 admission answers (SPEC-050-R014).
 	allowance        allowanceCache
 	trustedProxyNets []*net.IPNet
@@ -212,6 +215,7 @@ type Server struct {
 	modelSlots        map[string]*modelSlots
 	modelSlotWait     time.Duration
 	routerBackend     *routerBackendManager
+	autoModelsCache   autoModelsCacheState
 	runtimePolicy     atomic.Pointer[RuntimePolicy]
 	runtimePolicyBase *RuntimePolicy
 	policyPollMu      sync.Mutex // serializes PollRuntimePolicyOnce runs
@@ -547,6 +551,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	if s.googleOAuth == nil {
 		s.googleOAuth = auth.NewGoogleProvider(cfg.Auth.OAuth.Google, nil)
 	}
+	if s.appleVerifier == nil && cfg.Auth.AppleAuthEnabled {
+		s.appleVerifier = auth.NewAppleVerifier(cfg.Auth.Apple, nil)
+	}
 	s.runtimePolicyBase = runtimePolicyFromConfig(cfg)
 	s.runtimePolicy.Store(s.runtimePolicyBase)
 	s.applyCoordinatorClientCert()
@@ -618,6 +625,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/auth/device/poll", s.handleDeviceAuthPoll)
 	mux.Handle("/v1/auth/device/lookup", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthLookup)))
 	mux.Handle("/v1/auth/device/approve", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthApprove)))
+	mux.Handle("/v1/auth/apple/exchange", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAppleExchange)))
+	mux.Handle("/v1/auth/email/start", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleEmailAuthStart)))
+	mux.Handle("/v1/auth/email/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleEmailAuthVerify)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
@@ -3380,6 +3390,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// Layer 2 cross-model auto-routing transient/availability codes.
+	"auto_no_available_offers": true, "auto_model_index_unavailable": true,
+	"auto_routing_unavailable": true,
 	// Gated keys: per-account concurrency limit.
 	"gated_key_concurrency_limit": true,
 	// Gated keys: tee-router's safety check briefly unavailable.
@@ -3513,6 +3526,10 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// Layer 2 cross-model auto-routing selector/policy refusals.
+	"auto_invalid_selector": true, "auto_model_not_calibrated": true, "auto_no_model_in_range": true,
+	"auto_over_price_cap": true, "auto_excluded_by_settings": true,
+	"auto_routing_disabled": true, "auto_routing_shadow_only": true,
 	// Gated keys: route allowlist and refusals.
 	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
@@ -3580,10 +3597,17 @@ var gatewayPermanentCodes = map[string]bool{
 	"not_found": true, "session_id_untyped": true, "query_timeout": true,
 	"oauth_callback_not_allowed": true, "oauth_action_unknown": true,
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,
+	"oauth_pkce_required": true, "oauth_pkce_invalid": true,
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	// SPEC-006-R031 instant signup refusals.
 	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
-	"promo_signin_required": true,
+	// Apple Sign-In and Email OTP auth refusals.
+	"apple_auth_disabled": true, "apple_auth_rate_limited": true, "apple_auth_check_failed": true,
+	"apple_token_invalid": true, "apple_token_reused": true,
+	"email_auth_disabled": true, "email_auth_rate_limited": true, "email_code_store_failed": true,
+	"email_send_failed": true, "email_code_invalid": true, "email_code_expired": true, "email_code_locked": true,
+	"account_link_ambiguous": true,
+	"promo_signin_required":  true,
 	// SPEC-006 §5.16 account deletion refusals.
 	"deletion_not_confirmed": true, "account_deletion_blocked": true, "invalid_account_deletion": true, "deletion_account_not_found": true, "seller_account_deleted": true,
 	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
@@ -4247,6 +4271,7 @@ func isInternalMacProviderHeader(key string) bool {
 		strings.HasPrefix(lower, "x-malibu-internal-") ||
 		strings.HasPrefix(lower, "x-macprovider-prepaid-") ||
 		strings.HasPrefix(lower, "x-malibu-prepaid-") ||
+		strings.HasPrefix(lower, "x-malibu-auto-") ||
 		lower == "x-malibu-traffic-class" ||
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||

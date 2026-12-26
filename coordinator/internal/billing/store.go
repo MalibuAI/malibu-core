@@ -45,10 +45,13 @@ type Store struct {
 	freeAccessCapLoggedDay atomic.Pointer[string]
 	// keySpendAlertNotify wakes the async key spend-alert delivery worker after commit.
 	keySpendAlertNotify atomic.Pointer[func()]
-	db                  *sql.DB
-	readDB              atomic.Pointer[sql.DB]
-	now                 func() time.Time
-	sqliteMetric        SQLiteMetrics
+	// publicModelIDOverlay holds the optional signed gateway_policy
+	// public_model_ids mapping (deep-copied, immutable after store).
+	publicModelIDOverlay atomic.Pointer[publicModelIDOverlay]
+	db                   *sql.DB
+	readDB               atomic.Pointer[sql.DB]
+	now                  func() time.Time
+	sqliteMetric         SQLiteMetrics
 	// routeSnapshotDB is an optional same-file SQLite handle reserved for
 	// durable pre-dispatch route snapshots. It avoids queueing those writes
 	// behind request_log pool users while SQLite still serializes the writer

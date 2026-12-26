@@ -26,8 +26,13 @@ type Config struct {
 	RefreshTimeout  time.Duration
 	Store           Store
 	// StoreUnavailable: Store stands in for a campaign database that is
-	// configured but could not be reached at start.
-	StoreUnavailable     bool
+	// configured but could not be reached at start. Account deletion fails
+	// closed while unavailable so handles in Postgres are never reported deleted
+	// against an empty in-memory fallback.
+	StoreUnavailable bool
+	// ReconnectStore optionally retries connecting to the campaign database
+	// when StoreUnavailable is true so runtime recovery works without restart.
+	ReconnectStore       func(ctx context.Context) (Store, error)
 	BridgeProofSecret    string
 	BillingReadDB        *sql.DB
 	LiveSPEC022Providers func() map[string]bool
@@ -41,6 +46,9 @@ type Service struct {
 	cfg   Config
 	store Store
 	now   func() time.Time
+
+	storeMu          sync.RWMutex
+	storeUnavailable bool
 
 	mu       sync.RWMutex
 	cached   *LeaderboardPayload
@@ -66,10 +74,45 @@ func NewService(cfg Config) *Service {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
-		cfg:   cfg,
-		store: cfg.Store,
-		now:   cfg.Now,
+		cfg:              cfg,
+		store:            cfg.Store,
+		storeUnavailable: cfg.StoreUnavailable,
+		now:              cfg.Now,
 	}
+}
+
+func (s *Service) currentStore(ctx context.Context, requirePersistent bool) (Store, error) {
+	s.storeMu.RLock()
+	store := s.store
+	unavailable := s.storeUnavailable
+	s.storeMu.RUnlock()
+	if !unavailable {
+		return store, nil
+	}
+	if s.cfg.ReconnectStore != nil {
+		s.storeMu.Lock()
+		if !s.storeUnavailable {
+			store = s.store
+			s.storeMu.Unlock()
+			return store, nil
+		}
+		reconnected, err := s.cfg.ReconnectStore(ctx)
+		if err == nil && reconnected != nil {
+			s.store = reconnected
+			s.storeUnavailable = false
+			store = reconnected
+			s.storeMu.Unlock()
+			return store, nil
+		}
+		if err != nil && s.cfg.OnWarning != nil {
+			s.cfg.OnWarning("flop campaign postgres reconnect failed; keeping fail-closed fallback", err)
+		}
+		s.storeMu.Unlock()
+	}
+	if requirePersistent {
+		return nil, fmt.Errorf("flop: campaign store unavailable")
+	}
+	return store, nil
 }
 
 // Start launches the background refresher, running an immediate initial refresh
@@ -110,7 +153,8 @@ func (s *Service) Refresh(parent context.Context) error {
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
-	claims, optOuts, existingDaily, historyDays, totals, err := s.store.LoadCampaignState(ctx, epochDay)
+	store, _ := s.currentStore(ctx, false)
+	claims, optOuts, existingDaily, historyDays, totals, err := store.LoadCampaignState(ctx, epochDay)
 	if err != nil {
 		return fmt.Errorf("load flop campaign state: %w", err)
 	}
@@ -282,7 +326,7 @@ func (s *Service) Refresh(parent context.Context) error {
 		}
 	}
 
-	if err := s.store.PersistRefresh(ctx, upserts, dailyUpdates, newLedger, payload, now); err != nil {
+	if err := store.PersistRefresh(ctx, upserts, dailyUpdates, newLedger, payload, now); err != nil {
 		return fmt.Errorf("persist flop refresh: %w", err)
 	}
 

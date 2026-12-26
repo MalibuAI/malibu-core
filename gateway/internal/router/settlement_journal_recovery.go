@@ -593,11 +593,14 @@ func routedCloseRequestFromRecord(rec journal.Record) routedBillingCloseRequest 
 		HoldID:             rec.RoutedHoldID,
 		PromptTokens:       rec.PromptTokens,
 		CachedPromptTokens: routedRedriveCachedTokens(rec.RoutedCachedPromptTokens, rec.RoutedPromptCacheHitRatePerMtok),
-		CompletionTokens:   rec.CompletionTokens,
-		VideoInput:         videoInput,
-		UseBound:           rec.RoutedUseBound,
-		UseBoundObserved:   rec.RoutedUseBoundObserved,
-		SettleReason:       reason,
+		// Journaled only for a cache_write hold, so a redrive sends it as
+		// the inline close did.
+		CacheWritePromptTokens: max(rec.RoutedCacheWritePromptTokens, 0),
+		CompletionTokens:       rec.CompletionTokens,
+		VideoInput:             videoInput,
+		UseBound:               rec.RoutedUseBound,
+		UseBoundObserved:       rec.RoutedUseBoundObserved,
+		SettleReason:           reason,
 
 		SupplierOfferID:     rec.RoutedSupplierOfferID,
 		SellerAccountID:     rec.RoutedSellerAccountID,

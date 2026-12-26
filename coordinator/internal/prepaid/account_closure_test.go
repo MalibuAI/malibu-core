@@ -272,3 +272,37 @@ func TestAccountClosureEndsCheckoutInFlight(t *testing.T) {
 		t.Fatalf("checkout during a closure: %d %s expired=%d", rec.Code, rec.Body, expired.Load())
 	}
 }
+
+type fakeClosureOptionsStore struct {
+	*billing.Store
+	blocked bool
+	gotOpts billing.CloseAccountOptions
+}
+
+func (f *fakeClosureOptionsStore) CloseAccountWithOptions(ctx context.Context, accountID string, now time.Time, opts billing.CloseAccountOptions) (billing.AccountClosure, error) {
+	f.gotOpts = opts
+	if f.blocked && !opts.WaiveReferralEarnings {
+		return billing.AccountClosure{}, &billing.AccountClosureBlockedError{Blockers: []string{billing.ClosureBlockerAffiliateEarnings}}
+	}
+	return f.Store.CloseAccountWithOptions(ctx, accountID, now, opts)
+}
+
+func TestAccountClosureRefusesBlockedAndHonorsWaiver(t *testing.T) {
+	svc, store, now := newTestStripeService(t, "http://127.0.0.1:0")
+	ctx := context.Background()
+	if _, err := store.FreezeAccount(ctx, "acct_f", "review", *now); err != nil {
+		t.Fatal(err)
+	}
+	rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_f", "")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"account_deletion_blocked"`) || !strings.Contains(rec.Body.String(), `"account_under_review"`) {
+		t.Fatalf("frozen close: %d %s", rec.Code, rec.Body)
+	}
+	wrapped := &fakeClosureOptionsStore{Store: store, blocked: true}
+	svc.store = wrapped
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_a", ""); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"affiliate_earnings_unpaid"`) || wrapped.gotOpts.WaiveReferralEarnings {
+		t.Fatalf("unwaived affiliate close: %d %s opts=%+v", rec.Code, rec.Body, wrapped.gotOpts)
+	}
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_a", `{"waive_referral_earnings":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"erased":true`) || !wrapped.gotOpts.WaiveReferralEarnings {
+		t.Fatalf("waived affiliate close: %d %s opts=%+v", rec.Code, rec.Body, wrapped.gotOpts)
+	}
+}

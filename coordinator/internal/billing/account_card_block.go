@@ -58,7 +58,7 @@ type AccountCardBlockStatus struct {
 	// AccountKnown is false when the account never had a balance or a Stripe
 	// customer, which usually means a mistyped ID.
 	AccountKnown bool `json:"account_known"`
-	// Closed reports a closed account (SPEC-005 §2.1h), which pays by card no
+	// Closed reports a closed account (SPEC-005 §2.1i), which pays by card no
 	// more, whatever the blocks say.
 	Closed bool `json:"closed"`
 	// SpendBlocked is an open dispute, owed clawback or freeze: the account

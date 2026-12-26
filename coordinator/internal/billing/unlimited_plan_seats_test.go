@@ -44,26 +44,47 @@ func TestUnlimitedTwoAgentsDoubleSlotsAndAllowance(t *testing.T) {
 
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
-	subscribeAgentsForTest(t, store, "acct_two", 2, t0)
+	// Coordinator allows 2x gateway slots (= 10 * agents = 20 open holds) for
+	// 2 seats; the 21st is refused. The daily allowance is off for this
+	// account so only the open-hold ceiling can refuse.
+	cfgSlots := cfg
+	cfgSlots.FairUseUnitsPerDay = 0
+	store.SetUnlimitedPlanConfig(cfgSlots)
+	subscribeAgentsForTest(t, store, "acct_two_slots", 2, t0)
+	slotHolds := make([]RoutedHold, 0, 2*2*UnlimitedSlotsPerSeat)
+	for i := 0; i < 2*2*UnlimitedSlotsPerSeat; i++ {
+		h, err := admitUnlimitedTest(t, store, "acct_two_slots", fmt.Sprintf("req_two_slots_%d", i), seatsCustomModel, t0)
+		if err != nil || !h.UnlimitedApplied || h.UnlimitedAgents != 2 {
+			t.Fatalf("slot hold %d: %+v %v", i, h, err)
+		}
+		slotHolds = append(slotHolds, h)
+	}
+	if len(slotHolds) != 20 {
+		t.Fatalf("2 seats admitted %d open holds, want 20", len(slotHolds))
+	}
+	if _, err := admitUnlimitedTest(t, store, "acct_two_slots", "req_two_slots_over", seatsCustomModel, t0); !errors.Is(err, ErrUnlimitedSlotsBusy) {
+		t.Fatalf("21st open hold: %v, want ErrUnlimitedSlotsBusy", err)
+	}
+	for _, h := range slotHolds {
+		closeUnlimitedTest(t, store, h.HoldID, 0, 0, 0, t0)
+	}
+	store.SetUnlimitedPlanConfig(cfg)
 
-	// Coordinator allows 2x gateway slots (= 4 * agents = 8 holds) for 2 seats.
-	// admitUnlimitedTest worst-case = 200k*0.25 + 50k = 100k/hold -> 800k <= 1M daily allowance.
-	holds := make([]RoutedHold, 0, UnlimitedSlotsPerSeat*2*2)
-	for i := 0; i < UnlimitedSlotsPerSeat*2*2; i++ {
+	subscribeAgentsForTest(t, store, "acct_two", 2, t0)
+	// admitUnlimitedTest worst-case = 200k*0.25 + 50k = 100k/hold -> 8 holds = 800k <= 1M daily allowance.
+	holds := make([]RoutedHold, 0, 8)
+	for i := 0; i < 8; i++ {
 		h, err := admitUnlimitedTest(t, store, "acct_two", fmt.Sprintf("req_two_%d", i), seatsCustomModel, t0)
 		if err != nil || !h.UnlimitedApplied || h.UnlimitedAgents != 2 {
 			t.Fatalf("hold %d: %+v %v", i, h, err)
 		}
 		holds = append(holds, h)
 	}
-	if _, err := admitUnlimitedTest(t, store, "acct_two", "req_two_over", seatsCustomModel, t0); !errors.Is(err, ErrUnlimitedSlotsBusy) {
-		t.Fatalf("9th open hold: %v, want ErrUnlimitedSlotsBusy", err)
-	}
 	for _, h := range holds {
 		closeUnlimitedTest(t, store, h.HoldID, 200_000, 0, 50_000, t0.Add(time.Second))
 	}
 	st, err := store.GetUnlimitedStatus(ctx, "acct_two", t0.Add(2*time.Second))
-	if err != nil || st.Agents != 2 || st.MaxConcurrentSlots != 4 || st.FairUseUnitsPerDay != 1_000_000 || st.FairUseDailyExceeded || st.FairUseUnits != 800_000 {
+	if err != nil || st.Agents != 2 || st.MaxConcurrentSlots != 2*UnlimitedSlotsPerSeat || st.FairUseUnitsPerDay != 1_000_000 || st.FairUseDailyExceeded || st.FairUseUnits != 800_000 {
 		t.Fatalf("2-agent status: %+v %v", st, err)
 	}
 	// Exceeding the doubled 1_000_000 daily allowance flips to normal paid billing.
@@ -296,7 +317,7 @@ VALUES ('acct_legacy', 'unlimited', 'subscribe', ?, ?, ?, ?, 'legacy-1', ?)`,
 	store.SetUnlimitedPlanConfig(cfg)
 
 	st, err := store.GetUnlimitedStatus(ctx, "acct_legacy", t0.Add(time.Hour))
-	if err != nil || !st.Active || st.Model != UnlimitedModel || st.Agents != 1 || st.MaxConcurrentSlots != 2 {
+	if err != nil || !st.Active || st.Model != UnlimitedModel || st.Agents != 1 || st.MaxConcurrentSlots != UnlimitedSlotsPerSeat {
 		t.Fatalf("legacy status after SIGHUP model change = %+v %v", st, err)
 	}
 	hOld, err := admitUnlimitedTest(t, store, "acct_legacy", "req_legacy_ok", UnlimitedModel, t0.Add(time.Hour))
@@ -421,7 +442,7 @@ func TestUnlimitedFiveSeatMigrationAndCompatFloor(t *testing.T) {
 	}
 	seedAdditionalPrepaidDeposit(t, sMig, "acct_five_bal", "dep-five-bal", UnlimitedPriceFor(5), t0)
 	stFive, err := sMig.SubscribeUnlimitedAgents(ctx, "acct_five_bal", 5, "k-five", t0)
-	if err != nil || stFive.Agents != 5 || stFive.MaxConcurrentSlots != 10 {
+	if err != nil || stFive.Agents != 5 || stFive.MaxConcurrentSlots != UnlimitedMaxConcurrentSlots || UnlimitedMaxConcurrentSlots != 25 {
 		t.Fatalf("5-seat subscribe = %+v, %v", stFive, err)
 	}
 	if f := compatFloorForTest(t, sMig); f != billingCompatContractUnlimitedMultiSeat {
@@ -487,14 +508,14 @@ func TestUnlimitedFiveSeatMigrationAndCompatFloor(t *testing.T) {
 		t.Fatalf("status5 agents=%d err=%v floor=%d", gotAgents, err, compatFloorForTest(t, sStat))
 	}
 	sInv := open18()
-	if st, err := sInv.MintUnlimitedSubscriptionInvoice(ctx, invIn("in_five_1", "sub_five_1", "acct_inv5", UnlimitedMonthlyCentsPerSeat*5, 5, "subscription_create"), t0); err != nil || st.Agents != 5 || st.MaxConcurrentSlots != 10 || compatFloorForTest(t, sInv) != billingCompatContractUnlimitedMultiSeat {
+	if st, err := sInv.MintUnlimitedSubscriptionInvoice(ctx, invIn("in_five_1", "sub_five_1", "acct_inv5", UnlimitedMonthlyCentsPerSeat*5, 5, "subscription_create"), t0); err != nil || st.Agents != 5 || st.MaxConcurrentSlots != 25 || compatFloorForTest(t, sInv) != billingCompatContractUnlimitedMultiSeat {
 		t.Fatalf("inv5=%+v err=%v floor=%d", st, err, compatFloorForTest(t, sInv))
 	}
 	sSeat := open18()
 	if _, err := sSeat.MintUnlimitedSubscriptionInvoice(ctx, invIn("in_base_2", "sub_seat_5", "acct_seat5", UnlimitedMonthlyCentsPerSeat*2, 2, "subscription_create"), t0); err != nil || compatFloorForTest(t, sSeat) != billingCompatContractVoiceMedia {
 		t.Fatalf("inv2 err=%v floor=%d", err, compatFloorForTest(t, sSeat))
 	}
-	if st, err := sSeat.MintUnlimitedSeatInvoice(ctx, invIn("in_seat_5", "sub_seat_5", "acct_seat5", UnlimitedMonthlyCentsPerSeat*3, 5, "subscription_update"), t0.Add(time.Minute)); err != nil || st.Agents != 5 || st.MaxConcurrentSlots != 10 || compatFloorForTest(t, sSeat) != billingCompatContractUnlimitedMultiSeat {
+	if st, err := sSeat.MintUnlimitedSeatInvoice(ctx, invIn("in_seat_5", "sub_seat_5", "acct_seat5", UnlimitedMonthlyCentsPerSeat*3, 5, "subscription_update"), t0.Add(time.Minute)); err != nil || st.Agents != 5 || st.MaxConcurrentSlots != 25 || compatFloorForTest(t, sSeat) != billingCompatContractUnlimitedMultiSeat {
 		t.Fatalf("seat5=%+v err=%v floor=%d", st, err, compatFloorForTest(t, sSeat))
 	}
 	// (d) Reject agents == 6 everywhere and keep trial restricted to 1 seat.

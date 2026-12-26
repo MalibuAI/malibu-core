@@ -50,9 +50,16 @@ type Config struct {
 }
 
 type RouterBackendConfig struct {
-	Enabled                  bool                         `yaml:"enabled" json:"enabled,omitempty"`
-	BaseURL                  string                       `yaml:"base_url" json:"base_url,omitempty"`
-	APIKey                   string                       `yaml:"api_key" json:"-"`
+	Enabled bool   `yaml:"enabled" json:"enabled,omitempty"`
+	BaseURL string `yaml:"base_url" json:"base_url,omitempty"`
+	APIKey  string `yaml:"api_key" json:"-"`
+	// RelayBaseURL optionally pins the measured Relay origin (scheme://host)
+	// used to hydrate dynamic relay_routes from signed runtime policy.
+	RelayBaseURL string `yaml:"relay_base_url,omitempty" json:"relay_base_url,omitempty"`
+	// RelayAPIKey optionally supplies the Relay bearer key for dynamic
+	// relay_routes (supports env:VAR). When empty, gateway checks
+	// MALIBU_RELAY_API_KEY or unique static /_relay/* leg credentials.
+	RelayAPIKey              string                       `yaml:"relay_api_key,omitempty" json:"-"`
 	TimeoutSeconds           int                          `yaml:"timeout_s" json:"timeout_s,omitempty"`
 	HeaderTimeoutSeconds     int                          `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
 	MaxConcurrency           int                          `yaml:"max_concurrency" json:"max_concurrency,omitempty"`
@@ -83,6 +90,14 @@ type RouterBackendConfig struct {
 	// At most MaxUnlimitedPaceMaxWaitSeconds: agent clients count the wait
 	// for response headers against a 5 minute idle timeout.
 	UnlimitedPaceMaxWaitSeconds int `yaml:"unlimited_pace_max_wait_s,omitempty" json:"unlimited_pace_max_wait_s,omitempty"`
+	// UnlimitedMaxInflight caps the Unlimited Plan requests in flight per
+	// gateway instance across all accounts (0 = no cap, the default), so subscribers
+	// cannot fill the shared global/model slots paid traffic also needs. A
+	// request over the cap is closed at zero and answered 503
+	// unlimited_capacity_unavailable (Retry-After: 5) at once, without waiting.
+	// The cap is first come, first served across accounts (no per-account
+	// share), so size it well above one large account's 25 slots.
+	UnlimitedMaxInflight int `yaml:"unlimited_max_inflight,omitempty" json:"unlimited_max_inflight,omitempty"`
 	// ImageModels are routed image-generation models (SPEC-006 §5.12).
 	ImageModels []RouterBackendImageModelConfig `yaml:"image_models,omitempty" json:"image_models,omitempty"`
 	// ImageMaxConcurrency caps image jobs in flight per gateway instance,
@@ -135,6 +150,12 @@ type RouterBackendConfig struct {
 	// value up to the ceiling is unchanged. 0 = default 16384; at most
 	// ModelMaxOutputTokensCeiling (set it to that to keep the full ceiling).
 	DefaultOmittedMaxOutputTokens int64 `yaml:"default_omitted_max_output_tokens,omitempty" json:"default_omitted_max_output_tokens,omitempty"`
+	// AutoRoutingEnabled enables Layer 2 cross-model auto-routing selectors
+	// and virtual presets backed by Relay /_relay/auto/v1/*. Off by default.
+	AutoRoutingEnabled bool `yaml:"auto_routing_enabled,omitempty" json:"auto_routing_enabled,omitempty"`
+	// AutoRoutingTimeoutMs bounds the Relay /_relay/auto/v1/resolve call
+	// (0 = default 1500 ms; max 10000 ms).
+	AutoRoutingTimeoutMs int `yaml:"auto_routing_timeout_ms,omitempty" json:"auto_routing_timeout_ms,omitempty"`
 }
 
 // DefaultRoutedOmittedMaxOutputTokens is the default for
@@ -150,39 +171,72 @@ func (rb RouterBackendConfig) EffectiveDefaultOmittedMaxOutputTokens() int64 {
 	return DefaultRoutedOmittedMaxOutputTokens
 }
 
-// RouterBackendFreeAccessConfig serves ModelID at no charge to accounts with
-// an active paid subscription. The coordinator decides entitlement and the
-// daily limits (free_access.*) and admits a zero-bound hold; the gateway sends
-// the request only to the relay leg of PaidModelID, re-pointed at the relay's
+// RouterBackendFreeAccessModelConfig configures one free model in multi-model
+// free access mode.
+type RouterBackendFreeAccessModelConfig struct {
+	// ModelID is the public free model id (bare lowercase slug ending in "-free").
+	ModelID string `yaml:"model_id" json:"model_id"`
+	// PaidModelID is the routed paid model the free one shadows and that 429s
+	// point to. Must not end in "-free".
+	PaidModelID string `yaml:"paid_model_id" json:"paid_model_id"`
+	// UpstreamID is the relay's free service slug.
+	UpstreamID string `yaml:"upstream_id" json:"upstream_id"`
+	// MinTier is the minimum tier advertised in /v1/models (test_drive,
+	// entry_paid, or pro_plus; defaults to entry_paid).
+	MinTier string `yaml:"min_tier,omitempty" json:"min_tier,omitempty"`
+	// MaxOutputTokens optionally caps output tokens on this free model (clamped
+	// to the paid model's ceiling when positive).
+	MaxOutputTokens int64 `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	// ContextWindow optionally caps context tokens on this free model (clamped
+	// to the paid model's ceiling when positive).
+	ContextWindow int64 `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+}
+
+// RouterBackendFreeAccessConfig serves one or more ModelIDs at no charge to
+// entitled accounts. The coordinator decides entitlement and daily limits
+// (free_access.*) and admits a zero-bound hold; the gateway sends each
+// request only to the relay leg of its PaidModelID, re-pointed at the relay's
 // free service UpstreamID, with an opaque per-account reference. There is no
 // fallback: when the free service is off, busy, gone or over its limit the
 // gateway answers 429 naming PaidModelID.
 //
-// ModelID, and every "-free" spelling that resolves to PaidModelID, is always
-// claimed by this feature, so a free request is never billed as the paid
-// model even while Enabled is false.
+// Every configured ModelID, and every "-free" spelling that resolves to a
+// known paid model in router_backend, is claimed by this feature, so a free
+// or expired "-free" request is never routed or billed as a paid model even
+// while Enabled is false.
 type RouterBackendFreeAccessConfig struct {
-	// Enabled serves the free model and lists it in /v1/models. Default false.
+	// Enabled serves the free model(s) and lists them in /v1/models. Default false.
 	Enabled bool `yaml:"enabled" json:"enabled,omitempty"`
-	// ModelID is the public free model id (default
-	// deepseek-v4.1-flash-1214-free). It must end in "-free".
+	// ModelID is the legacy public free model id (default
+	// deepseek-v4.1-flash-1214-free). Used when Models is empty.
 	ModelID string `yaml:"model_id,omitempty" json:"model_id,omitempty"`
-	// PaidModelID is the routed paid model the free one shadows and that 429s
-	// point to (default deepseek-v4.1-flash-1214).
+	// PaidModelID is the legacy routed paid model the free one shadows and
+	// that 429s point to (default deepseek-v4.1-flash-1214). Used when Models is empty.
 	PaidModelID string `yaml:"paid_model_id,omitempty" json:"paid_model_id,omitempty"`
-	// UpstreamID is the relay's free service slug (default
-	// deepseek-v4.1-flash-1214-free).
+	// UpstreamID is the legacy relay's free service slug (default
+	// deepseek-v4.1-flash-1214-free). Used when Models is empty.
 	UpstreamID string `yaml:"upstream_id,omitempty" json:"upstream_id,omitempty"`
+	// Models configures multi-model free access. When non-empty, it supersedes
+	// the legacy single-model fields above.
+	Models []RouterBackendFreeAccessModelConfig `yaml:"models,omitempty" json:"models,omitempty"`
 }
 
-// Free access defaults.
+// Free access defaults and tier names.
 const (
 	DefaultFreeAccessModelID     = "deepseek-v4.1-flash-1214-free"
 	DefaultFreeAccessPaidModelID = "deepseek-v4.1-flash-1214"
 	DefaultFreeAccessUpstreamID  = "deepseek-v4.1-flash-1214-free"
+
+	FreeAccessTierTestDrive = "test_drive"
+	FreeAccessTierEntryPaid = "entry_paid"
+	FreeAccessTierProPlus   = "pro_plus"
+
+	// FreeAccessMaxContextWindowCeiling bounds per-model free_access context_window overrides.
+	FreeAccessMaxContextWindowCeiling int64 = 2_000_000
 )
 
-// Effective returns the config with defaults filled in for empty ids.
+// Effective returns the legacy single-model config with defaults filled in for
+// empty ids.
 func (f RouterBackendFreeAccessConfig) Effective() RouterBackendFreeAccessConfig {
 	f.ModelID = strings.ToLower(strings.TrimSpace(f.ModelID))
 	if f.ModelID == "" {
@@ -199,25 +253,125 @@ func (f RouterBackendFreeAccessConfig) Effective() RouterBackendFreeAccessConfig
 	return f
 }
 
+// EffectiveModels returns the normalized list of free access models. When
+// Models is non-empty, it is returned normalized; otherwise the legacy
+// single-model fields are mapped to a 1-element slice with min_tier entry_paid.
+func (f RouterBackendFreeAccessConfig) EffectiveModels() []RouterBackendFreeAccessModelConfig {
+	if len(f.Models) > 0 {
+		out := make([]RouterBackendFreeAccessModelConfig, 0, len(f.Models))
+		for _, m := range f.Models {
+			minTier := strings.ToLower(strings.TrimSpace(m.MinTier))
+			if minTier == "" {
+				minTier = FreeAccessTierEntryPaid
+			}
+			out = append(out, RouterBackendFreeAccessModelConfig{
+				ModelID:         strings.ToLower(strings.TrimSpace(m.ModelID)),
+				PaidModelID:     strings.TrimSpace(m.PaidModelID),
+				UpstreamID:      strings.TrimSpace(m.UpstreamID),
+				MinTier:         minTier,
+				MaxOutputTokens: m.MaxOutputTokens,
+				ContextWindow:   m.ContextWindow,
+			})
+		}
+		return out
+	}
+	e := f.Effective()
+	return []RouterBackendFreeAccessModelConfig{{
+		ModelID:     e.ModelID,
+		PaidModelID: e.PaidModelID,
+		UpstreamID:  e.UpstreamID,
+		MinTier:     FreeAccessTierEntryPaid,
+	}}
+}
+
+func validateFreeAccessToken(name, v string) error {
+	if len(v) > 128 {
+		return fmt.Errorf("%s must be at most 128 characters", name)
+	}
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '/') {
+			return fmt.Errorf("%s contains invalid character %q", name, ch)
+		}
+	}
+	return nil
+}
+
+func validateFreeAccessTier(name, tier string) error {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "", FreeAccessTierTestDrive, FreeAccessTierEntryPaid, FreeAccessTierProPlus:
+		return nil
+	default:
+		return fmt.Errorf("%s must be one of %q, %q, %q", name, FreeAccessTierTestDrive, FreeAccessTierEntryPaid, FreeAccessTierProPlus)
+	}
+}
+
 func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
+	if len(f.Models) > 0 {
+		seen := make(map[string]struct{}, len(f.Models))
+		for i, raw := range f.Models {
+			prefix := fmt.Sprintf("router_backend.free_access.models[%d]", i)
+			modelID := strings.TrimSpace(raw.ModelID)
+			paidID := strings.TrimSpace(raw.PaidModelID)
+			upstreamID := strings.TrimSpace(raw.UpstreamID)
+			if modelID == "" {
+				return fmt.Errorf("%s.model_id is required", prefix)
+			}
+			if paidID == "" {
+				return fmt.Errorf("%s.paid_model_id is required", prefix)
+			}
+			if upstreamID == "" {
+				return fmt.Errorf("%s.upstream_id is required", prefix)
+			}
+			for _, item := range []struct{ name, v string }{
+				{prefix + ".model_id", modelID},
+				{prefix + ".paid_model_id", paidID},
+				{prefix + ".upstream_id", upstreamID},
+			} {
+				if err := validateFreeAccessToken(item.name, item.v); err != nil {
+					return err
+				}
+			}
+			if modelID != strings.ToLower(modelID) || !strings.HasSuffix(modelID, "-free") || strings.TrimSuffix(modelID, "-free") == "" || strings.Contains(modelID, "/") {
+				return fmt.Errorf("%s.model_id must be a bare lowercase model id ending in -free", prefix)
+			}
+			if strings.HasPrefix(StripMalibuModelPrefix(paidID), "pool/") {
+				return fmt.Errorf("%s.paid_model_id must not use pool/ namespace", prefix)
+			}
+			if strings.HasSuffix(strings.ToLower(paidID), "-free") {
+				return fmt.Errorf("%s.paid_model_id must not end in -free", prefix)
+			}
+			if err := validateFreeAccessTier(prefix+".min_tier", raw.MinTier); err != nil {
+				return err
+			}
+			if raw.MaxOutputTokens < 0 || raw.MaxOutputTokens > ModelMaxOutputTokensCeiling {
+				return fmt.Errorf("%s.max_output_tokens must be in [0, %d]", prefix, ModelMaxOutputTokensCeiling)
+			}
+			if raw.ContextWindow < 0 || raw.ContextWindow > FreeAccessMaxContextWindowCeiling {
+				return fmt.Errorf("%s.context_window must be in [0, %d]", prefix, FreeAccessMaxContextWindowCeiling)
+			}
+			if _, dup := seen[modelID]; dup {
+				return fmt.Errorf("%s.model_id duplicates %q", prefix, modelID)
+			}
+			seen[modelID] = struct{}{}
+		}
+		return nil
+	}
 	e := f.Effective()
 	for _, item := range []struct{ name, v string }{
 		{"router_backend.free_access.model_id", e.ModelID},
 		{"router_backend.free_access.paid_model_id", e.PaidModelID},
 		{"router_backend.free_access.upstream_id", e.UpstreamID},
 	} {
-		if len(item.v) > 128 {
-			return fmt.Errorf("%s must be at most 128 characters", item.name)
-		}
-		for i := 0; i < len(item.v); i++ {
-			ch := item.v[i]
-			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '/') {
-				return fmt.Errorf("%s contains invalid character %q", item.name, ch)
-			}
+		if err := validateFreeAccessToken(item.name, item.v); err != nil {
+			return err
 		}
 	}
-	if !strings.HasSuffix(e.ModelID, "-free") || strings.Contains(e.ModelID, "/") {
+	if !strings.HasSuffix(e.ModelID, "-free") || strings.TrimSuffix(e.ModelID, "-free") == "" || strings.Contains(e.ModelID, "/") {
 		return fmt.Errorf("router_backend.free_access.model_id must be a bare model id ending in -free")
+	}
+	if strings.HasPrefix(StripMalibuModelPrefix(e.PaidModelID), "pool/") {
+		return fmt.Errorf("router_backend.free_access.paid_model_id must not use pool/ namespace")
 	}
 	if strings.HasSuffix(strings.ToLower(e.PaidModelID), "-free") {
 		return fmt.Errorf("router_backend.free_access.paid_model_id must not end in -free")
@@ -408,7 +562,9 @@ type RouterBackendModelConfig struct {
 	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
 	// FreeAccess marks the gateway-built free access route
 	// (router_backend.free_access). Never read from config or a snapshot.
-	FreeAccess bool `yaml:"-" json:"-"`
+	FreeAccess            bool   `yaml:"-" json:"-"`
+	FreeAccessPaidModelID string `yaml:"-" json:"-"`
+	FreeAccessMinTier     string `yaml:"-" json:"-"`
 }
 
 // EffectiveInlineRemoteImageURLs reports whether the gateway should fetch,
@@ -624,6 +780,9 @@ type AuthConfig struct {
 	KeyHashSecret       string               `yaml:"key_hash_secret"`
 	GitHubOAuthEnabled  bool                 `yaml:"github_oauth_enabled"`
 	GoogleOAuthEnabled  bool                 `yaml:"google_oauth_enabled"`
+	AppleAuthEnabled    bool                 `yaml:"apple_auth_enabled"`
+	Apple               AppleAuthConfig      `yaml:"apple"`
+	EmailOTPAuthEnabled bool                 `yaml:"email_otp_auth_enabled"`
 	OAuth               OAuthConfig          `yaml:"oauth"`
 	Demo                DemoConfig           `yaml:"demo"`
 	WalletSessions      WalletSessionsConfig `yaml:"wallet_sessions"`
@@ -663,6 +822,12 @@ type OAuthConfig struct {
 	StateMaxPerIP     int               `yaml:"state_max_per_ip"`
 	GitHub            GitHubOAuthConfig `yaml:"github"`
 	Google            GoogleOAuthConfig `yaml:"google"`
+}
+
+type AppleAuthConfig struct {
+	AllowedAudiences []string `yaml:"allowed_audiences"`
+	JWKSURL          string   `yaml:"jwks_url"`
+	Issuer           string   `yaml:"issuer"`
 }
 
 type GoogleOAuthConfig struct {
@@ -718,6 +883,12 @@ type QuotasConfig struct {
 	GoogleSignupAccountsPerIPPerDay     int `yaml:"google_signup_accounts_per_ip_per_day"`
 	GoogleSignupAccountsPerSubnetPerDay int `yaml:"google_signup_accounts_per_subnet_per_day"`
 	GoogleSignupGlobalPerDay            int `yaml:"google_signup_global_per_day"`
+	AppleSignupAccountsPerIPPerDay      int `yaml:"apple_signup_accounts_per_ip_per_day"`
+	AppleSignupAccountsPerSubnetPerDay  int `yaml:"apple_signup_accounts_per_subnet_per_day"`
+	AppleSignupGlobalPerDay             int `yaml:"apple_signup_global_per_day"`
+	EmailSignupAccountsPerIPPerDay      int `yaml:"email_signup_accounts_per_ip_per_day"`
+	EmailSignupAccountsPerSubnetPerDay  int `yaml:"email_signup_accounts_per_subnet_per_day"`
+	EmailSignupGlobalPerDay             int `yaml:"email_signup_global_per_day"`
 	// WalletSignupAccountsPerIPPerDay caps new wallet sign-in accounts per
 	// client IP (IPv6 /64) over 24h (surface signup_wallet). A wallet keypair
 	// costs nothing to make and each new account gets the free daily
@@ -1169,10 +1340,16 @@ func Default() Config {
 			MaxRowsPerPass:          100_000,
 		}},
 		Auth: AuthConfig{
-			KeyPrefix:          "mp_",
-			KeyHash:            "hmac_sha256",
-			GitHubOAuthEnabled: true,
-			GoogleOAuthEnabled: false,
+			KeyPrefix:           "mp_",
+			KeyHash:             "hmac_sha256",
+			GitHubOAuthEnabled:  true,
+			GoogleOAuthEnabled:  false,
+			AppleAuthEnabled:    false,
+			EmailOTPAuthEnabled: false,
+			Apple: AppleAuthConfig{
+				JWKSURL: "https://appleid.apple.com/auth/keys",
+				Issuer:  "https://appleid.apple.com",
+			},
 			OAuth: OAuthConfig{StateMaxPerIP: 20, CallbackAllowlist: []string{
 				"https://api.malibu.tech/auth/github/callback",
 			}, GitHub: GitHubOAuthConfig{
@@ -1235,6 +1412,12 @@ func Default() Config {
 			GoogleSignupAccountsPerIPPerDay:     20,
 			GoogleSignupAccountsPerSubnetPerDay: 40,
 			GoogleSignupGlobalPerDay:            2000,
+			AppleSignupAccountsPerIPPerDay:      20,
+			AppleSignupAccountsPerSubnetPerDay:  40,
+			AppleSignupGlobalPerDay:             2000,
+			EmailSignupAccountsPerIPPerDay:      10,
+			EmailSignupAccountsPerSubnetPerDay:  25,
+			EmailSignupGlobalPerDay:             1000,
 			WalletSignupAccountsPerIPPerDay:     10,
 			WalletSignupAccountsPerSubnetPerDay: 40,
 			WalletSignupGlobalPerDay:            1000,
@@ -1483,6 +1666,7 @@ func (c *Config) resolveEnv() error {
 		{"auth.demo.signing_secret", &c.Auth.Demo.SigningSecret},
 		{"auth.wallet_sessions.wallet_fingerprint_secret", &c.Auth.WalletSessions.WalletFingerprintSecret},
 		{"router_backend.api_key", &c.RouterBackend.APIKey},
+		{"router_backend.relay_api_key", &c.RouterBackend.RelayAPIKey},
 		{"router_backend.cache_key_secret", &c.RouterBackend.CacheKeySecret},
 	} {
 		v, err := resolveEnvValue(f.field, *f.dst)
@@ -1765,7 +1949,7 @@ func (c Config) Validate() error {
 		}
 	}
 	for i, returnTo := range c.Auth.OAuth.ReturnToAllowlist {
-		if err := requireURL(fmt.Sprintf("auth.oauth.return_to_allowlist[%d]", i), returnTo); err != nil {
+		if err := validateReturnToAllowlistEntry(fmt.Sprintf("auth.oauth.return_to_allowlist[%d]", i), returnTo); err != nil {
 			return err
 		}
 	}
@@ -1810,6 +1994,33 @@ func (c Config) Validate() error {
 			return fmt.Errorf("auth.oauth.callback_allowlist must include a /auth/google/callback entry when Google OAuth is enabled")
 		}
 	}
+	if c.Auth.AppleAuthEnabled {
+		if len(c.Auth.Apple.AllowedAudiences) == 0 {
+			return fmt.Errorf("auth.apple.allowed_audiences must not be empty when Apple auth is enabled")
+		}
+		for i, aud := range c.Auth.Apple.AllowedAudiences {
+			if strings.TrimSpace(aud) == "" {
+				return fmt.Errorf("auth.apple.allowed_audiences[%d] must not be empty", i)
+			}
+		}
+		if err := requireHTTPSURL("auth.apple.jwks_url", c.Auth.Apple.JWKSURL); err != nil {
+			return err
+		}
+		if jwksU, err := url.Parse(c.Auth.Apple.JWKSURL); err != nil || !strings.EqualFold(jwksU.Hostname(), "appleid.apple.com") {
+			return fmt.Errorf("auth.apple.jwks_url host must be appleid.apple.com")
+		}
+		if strings.TrimSpace(c.Auth.Apple.Issuer) != "https://appleid.apple.com" {
+			return fmt.Errorf("auth.apple.issuer must be https://appleid.apple.com")
+		}
+	}
+	if c.Auth.EmailOTPAuthEnabled {
+		if strings.TrimSpace(c.Auth.KeyHashSecret) == "" {
+			return fmt.Errorf("auth.key_hash_secret must be set when email OTP auth is enabled")
+		}
+		if !c.Notifications.Enabled || strings.TrimSpace(c.Notifications.APIKey) == "" || strings.TrimSpace(c.Notifications.From) == "" {
+			return fmt.Errorf("notifications.enabled, api_key, and from must be set when email OTP auth is enabled")
+		}
+	}
 	if c.Auth.OAuth.StateMaxPerIP <= 0 {
 		return fmt.Errorf("auth.oauth.state_max_per_ip must be > 0")
 	}
@@ -1821,8 +2032,10 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.GitHubSignupAccountsPerIPPerDay <= 0 || c.Quotas.GitHubSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GitHubSignupGlobalPerDay <= 0 ||
 		c.Quotas.GoogleSignupAccountsPerIPPerDay <= 0 || c.Quotas.GoogleSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GoogleSignupGlobalPerDay <= 0 ||
+		c.Quotas.AppleSignupAccountsPerIPPerDay <= 0 || c.Quotas.AppleSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.AppleSignupGlobalPerDay <= 0 ||
+		c.Quotas.EmailSignupAccountsPerIPPerDay <= 0 || c.Quotas.EmailSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.EmailSignupGlobalPerDay <= 0 ||
 		c.Quotas.WalletSignupAccountsPerIPPerDay <= 0 || c.Quotas.WalletSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.WalletSignupGlobalPerDay <= 0 {
-		return fmt.Errorf("quotas.github_signup_*, quotas.google_signup_* and quotas.wallet_signup_* must be positive")
+		return fmt.Errorf("quotas.github_signup_*, quotas.google_signup_*, quotas.apple_signup_*, quotas.email_signup_* and quotas.wallet_signup_* must be positive")
 	}
 	if c.Quotas.AccountRequestRatePerSecond <= 0 {
 		return fmt.Errorf("quotas.account_request_rate_per_second must be positive")
@@ -2133,9 +2346,14 @@ func (c Config) Validate() error {
 	for i, returnTo := range c.Auth.OAuth.ReturnToAllowlist {
 		u, err := url.Parse(returnTo)
 		if err != nil || u.Scheme == "" || u.Host == "" {
-			continue // requireURL above already covered this.
+			continue // validateReturnToAllowlistEntry above already covered this.
 		}
-		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			// Native app custom callback schemes do not make CORS browser calls.
+			continue
+		}
+		origin := scheme + "://" + strings.ToLower(u.Host)
 		if _, ok := corsOrigins[origin]; !ok {
 			return fmt.Errorf("auth.oauth.return_to_allowlist[%d] origin %q missing matching cors.allowed_origins entry", i, origin)
 		}
@@ -2232,6 +2450,16 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if err := validateRouterBackendURL(rb.BaseURL, "router_backend.base_url"); err != nil {
 		return err
 	}
+	if strings.TrimSpace(rb.RelayBaseURL) != "" {
+		if err := validateRouterBackendURL(rb.RelayBaseURL, "router_backend.relay_base_url"); err != nil {
+			return err
+		}
+		if pu, err := url.Parse(strings.TrimSpace(rb.RelayBaseURL)); err == nil {
+			if (pu.Path != "" && pu.Path != "/") || pu.RawQuery != "" || pu.Fragment != "" || pu.User != nil {
+				return fmt.Errorf("router_backend.relay_base_url must be a bare scheme://host origin without path, query, fragment, or userinfo")
+			}
+		}
+	}
 	if strings.TrimSpace(rb.APIKey) == "" {
 		return fmt.Errorf("router_backend.api_key must be set when router_backend.enabled is true")
 	}
@@ -2253,6 +2481,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if rb.SlotQueueMaxDepth < 0 || rb.SlotQueueMaxDepth > 512 {
 		return fmt.Errorf("router_backend.slot_queue_max_depth must be in [0, 512]")
 	}
+	if rb.AutoRoutingTimeoutMs < 0 || rb.AutoRoutingTimeoutMs > 10000 {
+		return fmt.Errorf("router_backend.auto_routing_timeout_ms must be in [0, 10000]")
+	}
 	if (rb.SlotQueueMaxWaitMs > 0) != (rb.SlotQueueMaxDepth > 0) {
 		return fmt.Errorf("router_backend.slot_queue_max_wait_ms and slot_queue_max_depth must both be 0 (queue off) or both > 0")
 	}
@@ -2264,6 +2495,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.DefaultOmittedMaxOutputTokens < 0 || rb.DefaultOmittedMaxOutputTokens > ModelMaxOutputTokensCeiling {
 		return fmt.Errorf("router_backend.default_omitted_max_output_tokens must be in [0, %d] (0 = default %d)", ModelMaxOutputTokensCeiling, DefaultRoutedOmittedMaxOutputTokens)
+	}
+	if rb.UnlimitedMaxInflight < 0 {
+		return fmt.Errorf("router_backend.unlimited_max_inflight must be >= 0 (0 = no cap)")
 	}
 	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
 		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)
@@ -2342,7 +2576,44 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if err := ValidateRouterBackendAudioModels(rb); err != nil {
 		return err
 	}
-	return ValidateRouterBackendModels(rb, rb.Models)
+	if err := ValidateRouterBackendModels(rb, rb.Models); err != nil {
+		return err
+	}
+	return validateRouterBackendFreeAccessModels(rb)
+}
+
+// validateRouterBackendFreeAccessModels checks that every enabled free access
+// model's paid_model_id matches a configured model id or alias in rb.Models
+// when static models are the sole source of truth (no discovery or snapshot).
+func validateRouterBackendFreeAccessModels(rb RouterBackendConfig) error {
+	if !rb.FreeAccess.Enabled || len(rb.Models) == 0 || rb.Discovery.Enabled || strings.TrimSpace(rb.SnapshotPath) != "" {
+		return nil
+	}
+	known := make(map[string]struct{}, len(rb.Models)*4)
+	add := func(v string) {
+		if s := StripMalibuModelPrefix(v); s != "" {
+			known[s] = struct{}{}
+		}
+		if n := NormalizeModelKey(v); n != "" {
+			known[n] = struct{}{}
+		}
+	}
+	for _, m := range rb.Models {
+		add(m.ID)
+		for _, alias := range m.Aliases {
+			add(alias)
+		}
+	}
+	for _, entry := range rb.FreeAccess.EffectiveModels() {
+		paid := StripMalibuModelPrefix(entry.PaidModelID)
+		paidNorm := NormalizeModelKey(entry.PaidModelID)
+		_, okExact := known[paid]
+		_, okNorm := known[paidNorm]
+		if !okExact && !okNorm {
+			return fmt.Errorf("router_backend.free_access model %q paid_model_id %q does not match any model id or alias in router_backend.models", entry.ModelID, entry.PaidModelID)
+		}
+	}
+	return nil
 }
 
 // ValidateRouterBackendModels enforces the canonical model/alias/upstream
@@ -2851,6 +3122,46 @@ func requireURL(field, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("%s must be an absolute URL", field)
+	}
+	return nil
+}
+
+func validateReturnToAllowlistEntry(field, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("%s must be an absolute URL", field)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "http" || scheme == "https" {
+		return nil
+	}
+	switch scheme {
+	case "javascript", "data", "file", "vbscript", "blob", "about":
+		return fmt.Errorf("%s uses forbidden scheme %q", field, scheme)
+	}
+	if len(scheme) == 0 || scheme[0] < 'a' || scheme[0] > 'z' {
+		return fmt.Errorf("%s uses invalid custom scheme %q", field, scheme)
+	}
+	for i := 1; i < len(scheme); i++ {
+		c := scheme[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+		if !isValid {
+			return fmt.Errorf("%s uses invalid custom scheme %q", field, scheme)
+		}
+	}
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#\\") {
+		return fmt.Errorf("%s custom-scheme URL must not contain userinfo, query, fragment, or backslash", field)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("%s custom-scheme URL must not contain whitespace or control characters", field)
+		}
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		lower := strings.ToLower(seg)
+		if seg == "." || seg == ".." || lower == "%2e" || lower == "%2e%2e" {
+			return fmt.Errorf("%s custom-scheme URL must not contain dot segments", field)
+		}
 	}
 	return nil
 }

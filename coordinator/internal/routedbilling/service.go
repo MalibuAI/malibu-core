@@ -45,6 +45,10 @@ type videoInputRateCardReader interface {
 	VideoInputRateCard() config.VideoInputRateCard
 }
 
+type freeAccessModelReader interface {
+	LookupFreeAccessModel(model string) (config.FreeAccessModelConfig, bool)
+}
+
 type Config struct {
 	GatewayServiceToken string
 	// SellerLedgerCredentials are the gateway credentials the seller-ledger
@@ -52,12 +56,65 @@ type Config struct {
 	// GatewayServiceToken, as before.
 	SellerLedgerCredentials auth.GatewayRouteCredentials
 	RewardsConfig           func() config.RewardsConfig
+	PublicModelIDsOverlay   func() map[string]string
 	SellerTransferVerifier  billing.BaseTransferVerifier
 	SellerTreasuryAddress   string
 	SellerPayoutLimits      billing.SellerPayoutLimits
 	// LateAdmit is routed_billing.late_admit (SPEC-005 §2.1d item 6).
 	LateAdmit config.RoutedLateAdmitConfig
-	Logger    zerolog.Logger
+	// RequireSellerBinding is routed_billing.require_seller_binding: a close
+	// that names a seller on a hold with no recorded seller is refused.
+	RequireSellerBinding bool
+	// OnSellerBinding, when set, counts each hold-seller record and each
+	// close that names a seller, by outcome ("recorded", "matched",
+	// "legacy_unbound", "mismatch").
+	OnSellerBinding func(outcome string)
+	// OnUnlimitedPaced, when set, counts each Unlimited paced refusal by
+	// closed-vocabulary internal reason.
+	OnUnlimitedPaced func(reason string)
+	Logger           zerolog.Logger
+}
+
+// Seller binding outcomes counted through Config.OnSellerBinding.
+const (
+	SellerBindingRecorded = "recorded"
+	SellerBindingMismatch = "mismatch"
+)
+
+func (s *Service) countSellerBinding(outcome string) {
+	if outcome != "" && s.cfg.OnSellerBinding != nil {
+		s.cfg.OnSellerBinding(outcome)
+	}
+}
+
+// cutLogValue cuts a logged id at 256 bytes: a close does not bound them.
+func cutLogValue(v string) string {
+	if len(v) > 256 {
+		return v[:256]
+	}
+	return v
+}
+
+// logSellerMismatch records a refused seller: the hold, what differed and
+// both sides. Seller and offer ids are not secrets; no credential is logged.
+func (s *Service) logSellerMismatch(err error, route string) {
+	var me *billing.RoutedSellerMismatchError
+	if !errors.As(err, &me) {
+		return
+	}
+	c := cutLogValue
+	s.cfg.Logger.Warn().
+		Str("event", "routed_seller_mismatch").
+		Str("route", route).
+		Str("hold_id", c(me.HoldID)).
+		Str("reason", me.Reason).
+		Str("bound_offer_id", c(me.Bound.SupplierOfferID)).
+		Str("bound_seller_account_id", c(me.Bound.SellerAccountID)).
+		Str("bound_payout_address", c(me.Bound.PayoutAddress)).
+		Str("requested_offer_id", c(me.Requested.SupplierOfferID)).
+		Str("requested_seller_account_id", c(me.Requested.SellerAccountID)).
+		Str("requested_payout_address", c(me.Requested.PayoutAddress)).
+		Msg("routed hold seller refused: it does not match the seller recorded on the hold")
 }
 
 const (
@@ -290,8 +347,16 @@ type admitRequest struct {
 	// VideoInput carries optional video input bounds for multimodal requests (#64).
 	VideoInput *billing.VideoInputUsage `json:"video_input,omitempty"`
 	// FreeAccess asks for the free access admit (free_access.*); model must
-	// be the configured free model. Refused, never billed, otherwise.
+	// be a configured free model. Refused, never billed, otherwise.
 	FreeAccess bool `json:"free_access,omitempty"`
+	// AccountVerified reports whether the gateway verified an OAuth identity
+	// (github or google) for account_id (defaults false, fail-closed).
+	AccountVerified bool `json:"account_verified,omitempty"`
+	// CacheWrite says the gateway forwards prompt-cache breakpoints, so the
+	// upstream may write its prompt cache: the hold reserves every prompt token
+	// at the model's cache-write rate and the close prices reported
+	// cache-write tokens at it. Refused on late admit.
+	CacheWrite bool `json:"cache_write,omitempty"`
 }
 
 type admitResponse struct {
@@ -310,7 +375,11 @@ type admitResponse struct {
 	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	// PromptCacheWritePPM is the hold's cache-write multiple of the prompt
+	// rate (only with cache_write); the gateway sends
+	// cache_write_prompt_tokens at close only when it is set.
+	PromptCacheWritePPM int64 `json:"prompt_cache_write_ppm,omitempty"`
+	WholesaleApplied    bool  `json:"wholesale_applied,omitempty"`
 	// UnlimitedApplied tells the gateway the request is billed under the
 	// Unlimited Plan, for its slot limit and traffic-class header.
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
@@ -324,6 +393,7 @@ type admitResponse struct {
 	// FreeAccessApplied confirms a free access admit: bound 0, settled at 0.
 	// The gateway refuses to serve a free request without it.
 	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
+	FreeAccessTier              string `json:"free_access_tier,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -372,40 +442,45 @@ type lateAdmitRequest struct {
 }
 
 type closeRequest struct {
-	HoldID              string                   `json:"hold_id"`
-	PromptTokens        int64                    `json:"prompt_tokens"`
-	CachedPromptTokens  int64                    `json:"cached_prompt_tokens"`
-	CompletionTokens    int64                    `json:"completion_tokens"`
-	VideoInput          *billing.VideoInputUsage `json:"video_input,omitempty"`
-	UseBound            bool                     `json:"use_bound"`
-	UseBoundObserved    bool                     `json:"use_bound_observed,omitempty"`
-	SettleReason        string                   `json:"settle_reason"`
-	SupplierOfferID     string                   `json:"supplier_offer_id,omitempty"`
-	SellerAccountID     string                   `json:"seller_account_id,omitempty"`
-	SellerPayoutAddress string                   `json:"seller_payout_address,omitempty"`
-	SellerEarnedCredits int64                    `json:"seller_earned_credits,omitempty"`
+	HoldID             string `json:"hold_id"`
+	PromptTokens       int64  `json:"prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+	// CacheWritePromptTokens: prompt tokens the upstream wrote to its prompt
+	// cache, priced at the hold's cache-write rate.
+	CacheWritePromptTokens int64                    `json:"cache_write_prompt_tokens,omitempty"`
+	CompletionTokens       int64                    `json:"completion_tokens"`
+	VideoInput             *billing.VideoInputUsage `json:"video_input,omitempty"`
+	UseBound               bool                     `json:"use_bound"`
+	UseBoundObserved       bool                     `json:"use_bound_observed,omitempty"`
+	SettleReason           string                   `json:"settle_reason"`
+	SupplierOfferID        string                   `json:"supplier_offer_id,omitempty"`
+	SellerAccountID        string                   `json:"seller_account_id,omitempty"`
+	SellerPayoutAddress    string                   `json:"seller_payout_address,omitempty"`
+	SellerEarnedCredits    int64                    `json:"seller_earned_credits,omitempty"`
 }
 
 type closeResponse struct {
-	ChargeID                  int64  `json:"charge_id"`
-	HoldID                    string `json:"hold_id"`
-	RequestID                 string `json:"request_id"`
-	Funding                   string `json:"funding"`
-	PromptTokens              int64  `json:"prompt_tokens"`
-	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
-	CompletionTokens          int64  `json:"completion_tokens"`
-	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
-	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
-	VideoCredits              int64  `json:"video_credits,omitempty"`
-	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
-	GrossCredits              int64  `json:"gross_credits"`
-	USDCChargeCredits         int64  `json:"usdc_charge_credits,omitempty"`
-	ProviderCredits           int64  `json:"provider_credits"`
-	OperatorCredits           int64  `json:"operator_credits"`
-	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
-	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
-	OverdraftCredits          int64  `json:"overdraft_credits,omitempty"`
-	SettleReason              string `json:"settle_reason"`
+	ChargeID                    int64  `json:"charge_id"`
+	HoldID                      string `json:"hold_id"`
+	RequestID                   string `json:"request_id"`
+	Funding                     string `json:"funding"`
+	PromptTokens                int64  `json:"prompt_tokens"`
+	CachedPromptTokens          int64  `json:"cached_prompt_tokens"`
+	CompletionTokens            int64  `json:"completion_tokens"`
+	CacheWritePromptTokens      int64  `json:"cache_write_prompt_tokens,omitempty"`
+	PromptCacheWriteRatePerMtok int64  `json:"prompt_cache_write_rate_per_mtok,omitempty"`
+	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits            int64  `json:"video_billed_units,omitempty"`
+	VideoCredits                int64  `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted   int64  `json:"video_visual_tokens_deducted,omitempty"`
+	GrossCredits                int64  `json:"gross_credits"`
+	USDCChargeCredits           int64  `json:"usdc_charge_credits,omitempty"`
+	ProviderCredits             int64  `json:"provider_credits"`
+	OperatorCredits             int64  `json:"operator_credits"`
+	SupplierOfferID             string `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits         int64  `json:"seller_earned_credits,omitempty"`
+	OverdraftCredits            int64  `json:"overdraft_credits,omitempty"`
+	SettleReason                string `json:"settle_reason"`
 }
 
 // sellerLedgerCredentials returns the credentials the seller-ledger routes
@@ -436,6 +511,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
@@ -503,9 +579,34 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Rate card unavailable")
 		return billing.RoutedHoldAdmission{}, false
 	}
+	var overlay map[string]string
+	if s.cfg.PublicModelIDsOverlay != nil {
+		overlay = s.cfg.PublicModelIDsOverlay()
+	}
 	rewards := s.cfg.RewardsConfig()
-	matchedKey, entry := billing.RateKeyFor(rewards.RateCard, req.Model)
-	if matchedKey == "" || matchedKey == "default" || entry.PromptCreditsPerMtok <= 0 || entry.CompletionCreditsPerMtok <= 0 {
+	validRate := func(k string, e config.RateCardEntry) bool {
+		return k != "" && k != "default" && e.PromptCreditsPerMtok > 0 && e.CompletionCreditsPerMtok > 0
+	}
+	matchedKey, entry := billing.RateKeyForWithOverlay(rewards.RateCard, req.Model, overlay)
+	if req.FreeAccess && !validRate(matchedKey, entry) {
+		if reader, ok := s.store.(freeAccessModelReader); ok {
+			if modelCfg, found := reader.LookupFreeAccessModel(req.Model); found {
+				if paid := strings.TrimSpace(modelCfg.PaidModel); paid != "" {
+					matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, paid, overlay)
+				}
+				if !validRate(matchedKey, entry) {
+					lowerModel := strings.ToLower(strings.TrimSpace(req.Model))
+					if rest, ok := strings.CutPrefix(lowerModel, "malibu/"); ok && !strings.HasPrefix(rest, "pool/") {
+						lowerModel = rest
+					}
+					if base, isFree := strings.CutSuffix(lowerModel, "-free"); isFree && base != "" {
+						matchedKey, entry = billing.RateKeyForWithOverlay(rewards.RateCard, base, overlay)
+					}
+				}
+			}
+		}
+	}
+	if !validRate(matchedKey, entry) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Routed model has no active positive rate-card row")
 		return billing.RoutedHoldAdmission{}, false
 	}
@@ -531,7 +632,11 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		GlobalMultiplierPPM:       multiplierPPM,
 		KeyID:                     req.KeyID,
 		FreeAccess:                req.FreeAccess,
+		AccountVerified:           req.AccountVerified,
 		Now:                       s.now(),
+	}
+	if req.CacheWrite {
+		admission.PromptCacheWritePPM = entry.PromptCacheWriteMultiplierPPM()
 	}
 	if req.VideoInput != nil {
 		var card config.VideoInputRateCard
@@ -577,9 +682,17 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		// Slow lane: the request is free but must wait. The gateway
 		// holds it for retry_after_ms (bounded) and admits again.
 		wait := time.Second
+		rawReason := ""
 		var pe *billing.UnlimitedPaceError
-		if errors.As(err, &pe) && pe.RetryAfter > 0 {
-			wait = pe.RetryAfter
+		if errors.As(err, &pe) {
+			if pe.RetryAfter > 0 {
+				wait = pe.RetryAfter
+			}
+			rawReason = pe.Reason
+		}
+		reason := billing.NormalizeUnlimitedPaceReason(rawReason)
+		if s.cfg.OnUnlimitedPaced != nil {
+			s.cfg.OnUnlimitedPaced(reason)
 		}
 		if wait > billing.UnlimitedMaxReportedWait {
 			wait = billing.UnlimitedMaxReportedWait
@@ -589,6 +702,7 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 			Str("account_id", accountID).
 			Str("request_id", requestID).
 			Int64("retry_after_ms", waitMs).
+			Str("pace_reason", reason).
 			Msg("unlimited slow lane paced refusal")
 		now := time.Now().UTC()
 		if s.now != nil {
@@ -597,12 +711,18 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		s.enqueuePacedRefusal(accountID, waitMs, now)
 		secs := int64((wait + time.Second - 1) / time.Second)
 		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+		errObj := map[string]any{
 			"type":           "rate_limit_exceeded",
 			"code":           "plan_slow_lane_paced",
 			"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
 			"retry_after_ms": waitMs,
-		}})
+		}
+		if rawReason != "" {
+			// Internal coordinator->gateway wire only; gateway strips this
+			// before writing any buyer-facing HTTP or SSE response.
+			errObj["pace_reason"] = reason
+		}
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": errObj})
 	case errors.Is(err, billing.ErrFreeAccessUnavailable):
 		writeError(w, http.StatusForbidden, "permission_error", "free_access_unavailable", "The free model is not available")
 	case errors.Is(err, billing.ErrFreeAccessNotEntitled):
@@ -652,12 +772,14 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		PromptCacheHitRatePerMtok:   hold.PromptCacheHitRatePerMtok,
 		CompletionRateMtok:          hold.CompletionRateMtok,
 		GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
+		PromptCacheWritePPM:         hold.PromptCacheWritePPM,
 		WholesaleApplied:            hold.WholesaleApplied,
 		UnlimitedApplied:            hold.UnlimitedApplied,
 		UnlimitedAgents:             hold.UnlimitedAgents,
 		UnlimitedLane:               hold.UnlimitedLane,
 		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
 		FreeAccessApplied:           hold.FreeAccessApplied,
+		FreeAccessTier:              hold.FreeAccessTier,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,
@@ -769,22 +891,28 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	charge, err := s.store.CloseRoutedHold(r.Context(), billing.RoutedCloseInput{
-		HoldID:              req.HoldID,
-		PromptTokens:        req.PromptTokens,
-		CachedPromptTokens:  req.CachedPromptTokens,
-		CompletionTokens:    req.CompletionTokens,
-		VideoInput:          req.VideoInput,
-		UseBound:            req.UseBound,
-		UseBoundObserved:    req.UseBoundObserved,
-		SettleReason:        req.SettleReason,
-		SupplierOfferID:     req.SupplierOfferID,
-		SellerAccountID:     req.SellerAccountID,
-		SellerPayoutAddress: req.SellerPayoutAddress,
-		SellerEarnedCredits: req.SellerEarnedCredits,
-		Now:                 s.now(),
+		HoldID:                 req.HoldID,
+		PromptTokens:           req.PromptTokens,
+		CachedPromptTokens:     req.CachedPromptTokens,
+		CacheWritePromptTokens: req.CacheWritePromptTokens,
+		CompletionTokens:       req.CompletionTokens,
+		VideoInput:             req.VideoInput,
+		UseBound:               req.UseBound,
+		UseBoundObserved:       req.UseBoundObserved,
+		SettleReason:           req.SettleReason,
+		SupplierOfferID:        req.SupplierOfferID,
+		SellerAccountID:        req.SellerAccountID,
+		SellerPayoutAddress:    req.SellerPayoutAddress,
+		SellerEarnedCredits:    req.SellerEarnedCredits,
+		RequireSellerBinding:   s.cfg.RequireSellerBinding,
+		Now:                    s.now(),
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, billing.ErrRoutedSellerMismatch):
+			s.logSellerMismatch(err, "close")
+			s.countSellerBinding(SellerBindingMismatch)
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_seller_mismatch", "Seller does not match the seller recorded on the hold")
 		case errors.Is(err, billing.ErrRoutedHoldNotFound):
 			writeError(w, http.StatusNotFound, "invalid_request_error", "routed_hold_not_found", "Routed hold not found")
 		case errors.Is(err, billing.ErrRoutedHoldConflict):
@@ -797,26 +925,36 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.countSellerBinding(charge.SellerBinding)
+	if charge.SellerBinding == billing.RoutedSellerBindingLegacy {
+		s.cfg.Logger.Info().
+			Str("event", "routed_seller_legacy_close").
+			Str("hold_id", cutLogValue(charge.HoldID)).
+			Str("supplier_offer_id", cutLogValue(charge.SupplierOfferID)).
+			Msg("routed close named a seller on a hold with no recorded seller (accepted: routed_billing.require_seller_binding is off)")
+	}
 	writeJSON(w, http.StatusOK, closeResponse{
-		ChargeID:                  charge.ChargeID,
-		HoldID:                    charge.HoldID,
-		RequestID:                 charge.RequestID,
-		Funding:                   charge.Funding,
-		PromptTokens:              charge.PromptTokens,
-		CachedPromptTokens:        charge.CachedPromptTokens,
-		CompletionTokens:          charge.CompletionTokens,
-		VideoPricingMode:          charge.VideoPricingMode,
-		VideoBilledUnits:          charge.VideoBilledUnits,
-		VideoCredits:              charge.VideoCredits,
-		VideoVisualTokensDeducted: charge.VideoVisualTokensDeducted,
-		GrossCredits:              charge.GrossCredits,
-		USDCChargeCredits:         charge.USDCChargeCredits,
-		ProviderCredits:           charge.ProviderCredits,
-		OperatorCredits:           charge.OperatorCredits,
-		SupplierOfferID:           charge.SupplierOfferID,
-		SellerEarnedCredits:       charge.SellerEarnedCredits,
-		OverdraftCredits:          charge.OverdraftCredits,
-		SettleReason:              charge.SettleReason,
+		ChargeID:                    charge.ChargeID,
+		HoldID:                      charge.HoldID,
+		RequestID:                   charge.RequestID,
+		Funding:                     charge.Funding,
+		PromptTokens:                charge.PromptTokens,
+		CachedPromptTokens:          charge.CachedPromptTokens,
+		CompletionTokens:            charge.CompletionTokens,
+		CacheWritePromptTokens:      charge.CacheWritePromptTokens,
+		PromptCacheWriteRatePerMtok: charge.PromptCacheWriteRatePerMtok,
+		VideoPricingMode:            charge.VideoPricingMode,
+		VideoBilledUnits:            charge.VideoBilledUnits,
+		VideoCredits:                charge.VideoCredits,
+		VideoVisualTokensDeducted:   charge.VideoVisualTokensDeducted,
+		GrossCredits:                charge.GrossCredits,
+		USDCChargeCredits:           charge.USDCChargeCredits,
+		ProviderCredits:             charge.ProviderCredits,
+		OperatorCredits:             charge.OperatorCredits,
+		SupplierOfferID:             charge.SupplierOfferID,
+		SellerEarnedCredits:         charge.SellerEarnedCredits,
+		OverdraftCredits:            charge.OverdraftCredits,
+		SettleReason:                charge.SettleReason,
 	})
 }
 

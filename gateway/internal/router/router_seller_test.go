@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +74,17 @@ type sellerTestEnv struct {
 	closes       []routedBillingCloseRequest
 	sellerBodies []map[string]any
 	sellerAuth   []string
+	// holdSellerMode: "ok" (default), "notfound" (coordinator without the
+	// route), "conflict", "closed", "badrequest", "unauthorized", "down",
+	// "flaky" (first try 503, then ok) or "slow" (ok after holdSellerDelay).
+	holdSellerMode  atomic.Value
+	holdSellerDelay time.Duration
+	// closeRefusesSeller: a close that names a seller is answered 409
+	// routed_hold_seller_mismatch (no record while records are required).
+	closeRefusesSeller atomic.Bool
+	holdSellers        []routedHoldSellerRequest
+	holdSellerAuth     []string
+	coordEvents        []string // hold-seller / close, in arrival order
 }
 
 func (e *sellerTestEnv) lastClose(t *testing.T) routedBillingCloseRequest {
@@ -85,10 +97,11 @@ func (e *sellerTestEnv) lastClose(t *testing.T) routedBillingCloseRequest {
 	return e.closes[len(e.closes)-1]
 }
 
-func newSellerTestEnv(t *testing.T) *sellerTestEnv {
+func newSellerTestEnv(t *testing.T, mutate ...func(*config.Config)) *sellerTestEnv {
 	t.Helper()
 	e := &sellerTestEnv{}
 	e.sellerMode.Store("ok")
+	e.holdSellerMode.Store("ok")
 	e.admit.Store(routedBillingAdmitResponse{
 		HoldID: "rh_seller", Funding: "prepaid", Day: "2026-12-14", BoundCredits: 5000,
 		PromptRatePerMtok: 1_000_000, PromptCacheHitRatePerMtok: 0, CompletionRateMtok: 2_000_000, GlobalMultiplierPPM: 1_000_000,
@@ -145,12 +158,54 @@ func newSellerTestEnv(t *testing.T) *sellerTestEnv {
 		switch r.URL.Path {
 		case "/internal/routed-billing/admit":
 			writeJSON(w, http.StatusOK, e.admit.Load().(routedBillingAdmitResponse))
+		case routedHoldSellerPath:
+			var hs routedHoldSellerRequest
+			_ = json.NewDecoder(r.Body).Decode(&hs)
+			e.mu.Lock()
+			e.holdSellers = append(e.holdSellers, hs)
+			e.holdSellerAuth = append(e.holdSellerAuth, r.Header.Get("Authorization"))
+			e.coordEvents = append(e.coordEvents, "hold-seller")
+			tries := len(e.holdSellers)
+			e.mu.Unlock()
+			switch e.holdSellerMode.Load().(string) {
+			case "closed":
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_conflict", "message": "x"}})
+			case "badrequest":
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "invalid_request", "message": "x"}})
+			case "unauthorized":
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{"type": "authentication_error", "code": "unauthorized", "message": "x"}})
+			case "flaky":
+				if tries == 1 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				} else {
+					writeJSON(w, http.StatusOK, hs)
+				}
+			case "slow":
+				time.Sleep(e.holdSellerDelay)
+				e.mu.Lock()
+				e.coordEvents = append(e.coordEvents, "hold-seller-done")
+				e.mu.Unlock()
+				writeJSON(w, http.StatusOK, hs)
+			case "notfound":
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "not_found", "message": "Not found"}})
+			case "conflict":
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_seller_mismatch", "message": "x"}})
+			case "down":
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			default:
+				writeJSON(w, http.StatusOK, hs)
+			}
 		case "/internal/routed-billing/close":
 			var c routedBillingCloseRequest
 			_ = json.NewDecoder(r.Body).Decode(&c)
 			e.mu.Lock()
 			e.closes = append(e.closes, c)
+			e.coordEvents = append(e.coordEvents, "close")
 			e.mu.Unlock()
+			if e.closeRefusesSeller.Load() && (c.SupplierOfferID != "" || c.SellerAccountID != "") {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_seller_mismatch", "message": "x"}})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 200, "settle_reason": c.SettleReason})
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{})
@@ -190,7 +245,13 @@ func newSellerTestEnv(t *testing.T) *sellerTestEnv {
 	target, _ := url.Parse(seller.URL)
 	client := &http.Client{Transport: &sellerRewriteTransport{target: target}}
 
-	h, gwStore, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, testRouterBackendConfig(coord.URL, malibu.URL), WithSellerMarketplace(book, client))
+	base := testRouterBackendConfig(coord.URL, malibu.URL)
+	h, gwStore, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		base(c)
+		for _, m := range mutate {
+			m(c)
+		}
+	}, WithSellerMarketplace(book, client))
 	e.h = h
 	e.key = createAccountAndKey(t, gwStore, cfg, "acct-buyer")
 	return e
@@ -372,5 +433,305 @@ func TestSellerClientRefusesRedirects(t *testing.T) {
 	m := &routerBackendManager{}
 	if m.SetSellerMarketplace(&sellermarket.OrderBook{}, &http.Client{}); m.sellerMarketplace().client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
 		t.Fatal("seller egress followed a redirect")
+	}
+}
+
+// The serving seller is recorded on the hold with the payout credential
+// before the close, and the close names exactly that seller.
+func TestSellerRecordedOnHoldBeforeClose(t *testing.T) {
+	const payoutTok = "gw-payout-token-0123456789abcdefABCDEF"
+	for _, stream := range []bool{false, true} {
+		e := newSellerTestEnv(t, func(c *config.Config) { c.Coordinator.PayoutToken = payoutTok })
+		if rec := e.call(t, stream, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from seller") {
+			t.Fatalf("stream=%v status=%d body=%s", stream, rec.Code, rec.Body.String())
+		}
+		c := e.lastClose(t)
+		e.mu.Lock()
+		hs, auth, events := e.holdSellers, e.holdSellerAuth, append([]string(nil), e.coordEvents...)
+		e.mu.Unlock()
+		if len(hs) != 1 || hs[0].HoldID != "rh_seller" || hs[0].SupplierOfferID != "off_1" || hs[0].SellerAccountID != "seller_wallet_test" || hs[0].SellerPayoutAddress != sellerTestPayout {
+			t.Fatalf("stream=%v hold-seller: %+v", stream, hs)
+		}
+		if auth[0] != "Bearer "+payoutTok {
+			t.Fatalf("stream=%v hold-seller sent %q, want the payout credential", stream, auth[0])
+		}
+		if len(events) < 2 || events[0] != "hold-seller" || events[len(events)-1] != "close" {
+			t.Fatalf("stream=%v order: %v", stream, events)
+		}
+		if c.SupplierOfferID != hs[0].SupplierOfferID || c.SellerAccountID != hs[0].SellerAccountID || c.SellerPayoutAddress != hs[0].SellerPayoutAddress || c.SellerEarnedCredits <= 0 {
+			t.Fatalf("stream=%v close %+v does not name the recorded seller", stream, c)
+		}
+	}
+}
+
+// A coordinator without the route settles the seller from the close as
+// before, and so does a record with no definite outcome (the coordinator
+// decides). A 4xx refusal serves the buyer and closes without seller
+// attribution, and the request does not use up the offer's daily cap. A
+// transport error, 5xx or other non-200, non-4xx answer is tried once more.
+func TestSellerHoldRecordFallbacks(t *testing.T) {
+	for _, tc := range []struct {
+		mode       string
+		attributed bool
+		tries      int
+	}{
+		{"notfound", true, 1},
+		{"flaky", true, 2},
+		{"conflict", false, 1},
+		{"closed", false, 1},
+		{"badrequest", false, 1},
+		{"unauthorized", false, 1},
+		{"down", true, 2}, // unknown outcome after the retry
+	} {
+		for _, stream := range []bool{false, true} {
+			e := newSellerTestEnv(t)
+			e.holdSellerMode.Store(tc.mode)
+			rec := e.call(t, stream, nil)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from seller") {
+				t.Fatalf("%s stream=%v: status=%d body=%s", tc.mode, stream, rec.Code, rec.Body.String())
+			}
+			c := e.lastClose(t)
+			e.mu.Lock()
+			tries := len(e.holdSellers)
+			e.mu.Unlock()
+			if tries != tc.tries {
+				t.Fatalf("%s stream=%v: %d record tries, want %d", tc.mode, stream, tries, tc.tries)
+			}
+			if got := c.SupplierOfferID != ""; got != tc.attributed {
+				t.Fatalf("%s stream=%v: attributed=%v, want %v (%+v)", tc.mode, stream, got, tc.attributed, c)
+			}
+			if !tc.attributed && (c.SellerAccountID != "" || c.SellerPayoutAddress != "" || c.SellerEarnedCredits != 0) {
+				t.Fatalf("%s stream=%v: seller fields left on close: %+v", tc.mode, stream, c)
+			}
+			if tc.attributed && (c.SellerAccountID != "seller_wallet_test" || c.SellerPayoutAddress != sellerTestPayout) {
+				t.Fatalf("%s stream=%v: close does not name the serving seller: %+v", tc.mode, stream, c)
+			}
+			if c.PromptTokens != 100 || c.CompletionTokens == 0 {
+				t.Fatalf("%s stream=%v: buyer usage not closed: %+v", tc.mode, stream, c)
+			}
+			if tc.attributed {
+				if !waitFor(t, func() bool { return e.offer().DailySpentCredits == 200 }) {
+					t.Fatalf("%s stream=%v: spend %d", tc.mode, stream, e.offer().DailySpentCredits)
+				}
+			} else if time.Sleep(100 * time.Millisecond); e.offer().DailySpentCredits != 0 {
+				t.Fatalf("%s stream=%v: spend %d counted for an unpaid request", tc.mode, stream, e.offer().DailySpentCredits)
+			}
+		}
+	}
+}
+
+// A record still running when the close's wait ends is an unknown outcome:
+// the close names the seller and the coordinator decides.
+func TestSellerHoldRecordCloseWaitBounded(t *testing.T) {
+	prevWait := holdSellerCloseWait
+	holdSellerCloseWait = 50 * time.Millisecond
+	t.Cleanup(func() { holdSellerCloseWait = prevWait })
+	for _, stream := range []bool{false, true} {
+		e := newSellerTestEnv(t)
+		e.holdSellerDelay = 400 * time.Millisecond
+		e.holdSellerMode.Store("slow")
+		start := time.Now()
+		rec := e.call(t, stream, nil)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from seller") {
+			t.Fatalf("stream=%v: status=%d body=%s", stream, rec.Code, rec.Body.String())
+		}
+		c := e.lastClose(t)
+		if c.SupplierOfferID != "off_1" || c.SellerAccountID != "seller_wallet_test" {
+			t.Fatalf("stream=%v: close %+v does not name the serving seller", stream, c)
+		}
+		if d := time.Since(start); d >= 400*time.Millisecond {
+			t.Fatalf("stream=%v: close waited %v for the record", stream, d)
+		}
+	}
+}
+
+// A close that names no seller (untrustworthy seller usage) still waits for
+// the record, so it cannot overtake it and turn it into a refusal.
+func TestSellerUnattributedCloseWaitsForRecord(t *testing.T) {
+	e := newSellerTestEnv(t)
+	e.sellerMode.Store("absurd")
+	e.holdSellerDelay = 300 * time.Millisecond
+	e.holdSellerMode.Store("slow")
+	failedBefore := sellerMetrics.holdSellerFailed.Load()
+	if rec := e.call(t, true, nil); !strings.Contains(rec.Body.String(), "from seller") {
+		t.Fatalf("body=%s", rec.Body.String())
+	}
+	if c := e.lastClose(t); c.SupplierOfferID != "" || c.SellerEarnedCredits != 0 {
+		t.Fatalf("close must name no seller: %+v", c)
+	}
+	e.mu.Lock()
+	events := append([]string(nil), e.coordEvents...)
+	e.mu.Unlock()
+	done, closed := slices.Index(events, "hold-seller-done"), slices.Index(events, "close")
+	if done < 0 || closed < 0 || done > closed {
+		t.Fatalf("close did not wait for the record: %v", events)
+	}
+	if sellerMetrics.holdSellerFailed.Load() != failedBefore {
+		t.Fatal("record counted as refused")
+	}
+}
+
+// A seller the coordinator refuses at close (no record while records are
+// required) is dropped from the close: the buyer's usage settles and the
+// request does not use up the offer's daily cap.
+func TestSellerRefusedAtCloseSettlesBuyer(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		e := newSellerTestEnv(t)
+		e.holdSellerMode.Store("down")
+		e.closeRefusesSeller.Store(true)
+		rec := e.call(t, stream, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("stream=%v: status=%d body=%s", stream, rec.Code, rec.Body.String())
+		}
+		e.mu.Lock()
+		closes := append([]routedBillingCloseRequest(nil), e.closes...)
+		e.mu.Unlock()
+		if len(closes) != 2 || closes[0].SupplierOfferID == "" || closes[1].SupplierOfferID != "" || closes[1].SellerEarnedCredits != 0 {
+			t.Fatalf("stream=%v: closes %+v, want a seller close then a seller-less one", stream, closes)
+		}
+		if closes[1].PromptTokens != 100 || closes[1].CompletionTokens == 0 {
+			t.Fatalf("stream=%v: buyer usage not closed: %+v", stream, closes[1])
+		}
+		if time.Sleep(100 * time.Millisecond); e.offer().DailySpentCredits != 0 {
+			t.Fatalf("stream=%v: spend %d counted for an unpaid request", stream, e.offer().DailySpentCredits)
+		}
+	}
+}
+
+// The record is not tied to the buyer's connection.
+func TestSellerHoldRecordOutlivesRequestContext(t *testing.T) {
+	var hits atomic.Int32
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != routedHoldSellerPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		hits.Add(1)
+		var hs routedHoldSellerRequest
+		_ = json.NewDecoder(r.Body).Decode(&hs)
+		writeJSON(w, http.StatusOK, hs)
+	}))
+	t.Cleanup(coordSrv.Close)
+	srv := &Server{cfg: config.Config{Coordinator: config.CoordinatorConfig{BuyerURL: coordSrv.URL, ServiceToken: "svc-tok"}}}
+	sv := &sellerServed{lease: sellermarket.Lease{Offer: sellermarket.Offer{ID: "off_1", SellerAccountID: "acct_s"}, PayoutAddress: sellerTestPayout}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv.startHoldSellerRecord(ctx, "rh_ctx", sv)
+	if !sv.resolveHoldSeller() || sv.recordedOfferID != "off_1" || sv.recordedSellerAccountID != "acct_s" || sv.recordedPayoutAddress != sellerTestPayout {
+		t.Fatalf("record not resolved as recorded: %+v", sv)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("record tries %d, want 1 (a cancelled request must not cancel it)", n)
+	}
+}
+
+func TestHoldSellerOutcomeUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		call    coordinatorBillingCall
+		unknown bool
+	}{
+		{coordinatorBillingCall{transportFailed: true}, true},
+		{coordinatorBillingCall{status: 200}, false},
+		{coordinatorBillingCall{status: 204}, true},
+		{coordinatorBillingCall{status: 302}, true},
+		{coordinatorBillingCall{status: 400}, false},
+		{coordinatorBillingCall{status: 401}, false},
+		{coordinatorBillingCall{status: 409}, false},
+		{coordinatorBillingCall{status: 429}, false},
+		{coordinatorBillingCall{status: 500}, true},
+		{coordinatorBillingCall{status: 503}, true},
+	} {
+		if got := holdSellerOutcomeUnknown(tc.call); got != tc.unknown {
+			t.Errorf("%+v: unknown=%v, want %v", tc.call, got, tc.unknown)
+		}
+	}
+	if got := cutHoldSellerLogValue(strings.Repeat("x", 300)); len(got) != 256 {
+		t.Fatalf("cut to %d bytes", len(got))
+	}
+}
+
+func TestIsExactCoordinatorNotFoundBody(t *testing.T) {
+	if !isExactCoordinatorNotFoundBody([]byte(`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found"}}`)) {
+		t.Fatal("expected exact coordinator 404 body to match")
+	}
+	for _, body := range []string{
+		`{"error":{"code":"not_found"}}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"upstream missing"}}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found"},"extra":1}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found","retryable":false}}`,
+		`{"error":{"type":"invalid_request_error","code":"not_found","message":"Not found"}}{}`,
+		`not found`,
+		`{}`,
+	} {
+		if isExactCoordinatorNotFoundBody([]byte(body)) {
+			t.Fatalf("expected non-exact 404 body to be rejected: %s", body)
+		}
+	}
+}
+
+func TestSellerCloseAttributionReusesRecordedValues(t *testing.T) {
+	sv := &sellerServed{
+		attributable:            true,
+		recordedOfferID:         "offer-recorded",
+		recordedSellerAccountID: "acct-recorded",
+		recordedPayoutAddress:   "0x1111111111111111111111111111111111111111",
+	}
+	// Mutate lease values after recording to simulate a wallet/offer rebind.
+	sv.lease.Offer.ID = "offer-mutated"
+	sv.lease.Offer.SellerAccountID = "acct-mutated"
+	sv.lease.PayoutAddress = "0x2222222222222222222222222222222222222222"
+	var req routedBillingCloseRequest
+	sellerCloseAttribution(&req, sv, routedBillingAdmitResponse{}, 100, 100)
+	if req.SupplierOfferID != "offer-recorded" || req.SellerAccountID != "acct-recorded" || req.SellerPayoutAddress != "0x1111111111111111111111111111111111111111" {
+		t.Fatalf("close did not reuse recorded values: %+v", req)
+	}
+}
+
+func TestCloseRoutedBillingRetriesWithoutSellerOnMismatch(t *testing.T) {
+	var mu sync.Mutex
+	var closes []routedBillingCloseRequest
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != routedBillingClosePath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req routedBillingCloseRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		closes = append(closes, req)
+		mu.Unlock()
+		if req.SupplierOfferID != "" || req.SellerAccountID != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{
+				"type": "invalid_request_error", "code": "routed_hold_seller_mismatch", "message": "mismatch",
+			}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 42})
+	}))
+	t.Cleanup(coordSrv.Close)
+	srv := &Server{
+		cfg:           config.Config{Coordinator: config.CoordinatorConfig{BuyerURL: coordSrv.URL, ServiceToken: "svc-tok"}},
+		routerBackend: &routerBackendManager{billingClient: coordSrv.Client()},
+	}
+	resp, cErr := srv.closeRoutedBillingWithResponse(context.Background(), routedBillingCloseRequest{
+		HoldID:              "rh_mismatch",
+		PromptTokens:        100,
+		CompletionTokens:    20,
+		SettleReason:        "completed",
+		SupplierOfferID:     "off_1",
+		SellerAccountID:     "acct_s",
+		SellerPayoutAddress: "0x1111111111111111111111111111111111111111",
+		SellerEarnedCredits: 10,
+	})
+	if cErr != nil || resp.GrossCredits != 42 {
+		t.Fatalf("resp=%+v err=%v, want gross_credits=42", resp, cErr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(closes) != 2 {
+		t.Fatalf("closes=%+v, want 2 attempts", closes)
+	}
+	if closes[1].SupplierOfferID != "" || closes[1].SellerAccountID != "" || closes[1].SellerPayoutAddress != "" || closes[1].SellerEarnedCredits != 0 {
+		t.Fatalf("retry left seller fields: %+v", closes[1])
 	}
 }

@@ -2,8 +2,11 @@ package prepaid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
@@ -25,7 +28,7 @@ type ClosureStep struct {
 }
 
 // AccountClosureStore is optionally implemented by billing.Store to close
-// accounts for good (SPEC-005 §2.1h).
+// accounts for good (SPEC-005 §2.1i).
 type AccountClosureStore interface {
 	PreviewAccountClosure(ctx context.Context, accountID string, now time.Time) (billing.AccountClosurePreview, error)
 	CloseAccount(ctx context.Context, accountID string, now time.Time) (billing.AccountClosure, error)
@@ -82,16 +85,61 @@ func (s *Service) previewAccountClosure(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, body)
 }
 
-// closeAccount closes the account at once and starts the clean-up. The
-// gateway has checked the blockers. The answer does not wait for
-// a Stripe outage: tick finishes what is left.
+// AccountClosureOptionsStore is optionally implemented by billing.Store to
+// honor closure options while atomically re-checking blockers.
+type AccountClosureOptionsStore interface {
+	CloseAccountWithOptions(ctx context.Context, accountID string, now time.Time, opts billing.CloseAccountOptions) (billing.AccountClosure, error)
+}
+
+// closeAccount closes the account at once after re-checking blockers inside
+// the billing transaction, then starts the clean-up. The answer does not wait
+// for a Stripe outage: tick finishes what is left.
 func (s *Service) closeAccount(w http.ResponseWriter, r *http.Request, accountID string) {
 	cs, ok := s.accountClosureStore(w)
 	if !ok {
 		return
 	}
-	closure, err := cs.CloseAccount(r.Context(), accountID, s.now().UTC())
+	var req struct {
+		WaiveReferralEarnings bool `json:"waive_referral_earnings"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1025))
+		if err != nil || len(raw) > 1024 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid account closure request")
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid account closure request")
+				return
+			}
+		}
+	}
+	now := s.now().UTC()
+	var (
+		closure billing.AccountClosure
+		err     error
+	)
+	if os, ok := cs.(AccountClosureOptionsStore); ok {
+		closure, err = os.CloseAccountWithOptions(r.Context(), accountID, now, billing.CloseAccountOptions{
+			WaiveReferralEarnings: req.WaiveReferralEarnings,
+		})
+	} else {
+		closure, err = cs.CloseAccount(r.Context(), accountID, now)
+	}
 	if err != nil {
+		var blocked *billing.AccountClosureBlockedError
+		if errors.As(err, &blocked) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "account_deletion_blocked",
+					"message": "This account cannot be deleted yet: " + strings.Join(blocked.Blockers, ", "),
+				},
+				"blockers": blocked.Blockers,
+			})
+			return
+		}
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("account closure failed")
 		s.accountClosureUnavailable(w)
 		return

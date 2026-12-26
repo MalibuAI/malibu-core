@@ -226,8 +226,7 @@
         "high",
         "max"
       ],
-      "tools": true,
-      "vision": true
+      "tools": true
     },
     {
       "context_window": 1048576,
@@ -251,9 +250,6 @@
       "vision": true
     },
     {
-      "aliases": [
-        "deepseek-v4.1-flash-abliterated"
-      ],
       "context_window": 1048576,
       "created_at": 1797299297,
       "custom_tools": false,
@@ -344,6 +340,28 @@
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "google/gemini-4-carbon",
+      "max_output_tokens": 65536,
+      "owned_by": "google",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gemini-4-hydrogen"
+      ],
+      "context_window": 1000000,
+      "created_at": 1798260764,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "google/gemini-4-hydrogen",
       "max_output_tokens": 65536,
       "owned_by": "google",
       "reasoning": true,
@@ -569,6 +587,30 @@
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "openai/gpt-6-astra",
+      "max_output_tokens": 128000,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gpt-6-luna"
+      ],
+      "context_window": 272000,
+      "created_at": 1798263989,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-6-luna",
       "max_output_tokens": 128000,
       "owned_by": "openai",
       "reasoning": true,
@@ -1079,6 +1121,28 @@
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "z-ai/glm-5.3-flash",
+      "max_output_tokens": 131072,
+      "owned_by": "z-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "glm-5.3-flashx"
+      ],
+      "context_window": 1000000,
+      "created_at": 1798260764,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "z-ai/glm-5.3-flashx",
       "max_output_tokens": 131072,
       "owned_by": "z-ai",
       "reasoning": true,

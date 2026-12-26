@@ -34,6 +34,11 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 		Store:               billingStore,
 		Logger:              logger.With().Str("subsystem", "plans_nudge").Logger(),
 	}))
+	mux.Handle(plansapi.RecentPaymentEventsPath, plansapi.NewRecentPaymentEventsHandler(plansapi.RecentPaymentEventsDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "payment_emails").Logger(),
+	}))
 	mux.Handle(plansapi.PlansPrefix, handler)
 	var cryptoAnchor plansapi.CryptoAnchorProvider
 	if card != nil {
@@ -68,8 +73,8 @@ func mountPromosAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *bill
 	mux.Handle(plansapi.AdminPromosPath+"/", h)
 }
 
-// mountPlansAdmin mounts the operator-only Unlimited Plan revoke route and the
-// account freeze, card review and card block routes on the provider surface next to /admin/ledger/*.
+// mountPlansAdmin mounts the operator-only Unlimited Plan revoke and grant routes and the
+// account credit grant, freeze, card review and card block routes on the provider surface next to /admin/ledger/*.
 func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) {
 	if mux == nil || billingStore == nil || cfg == nil {
 		return
@@ -80,6 +85,8 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 		Logger:      logger.With().Str("subsystem", "plans_admin").Logger(),
 	}
 	mux.Handle(plansapi.AdminUnlimitedRevokePath, plansapi.NewAdminHandler(deps))
+	mux.Handle(plansapi.AdminUnlimitedGrantPath, plansapi.NewUnlimitedGrantHandler(deps))
+	mux.Handle(plansapi.AdminCreditGrantPath, plansapi.NewCreditGrantHandler(deps))
 	freeze := plansapi.NewAccountFreezeHandler(deps)
 	mux.Handle(plansapi.AdminAccountFreezePath, freeze)
 	mux.Handle(plansapi.AdminAccountUnfreezePath, freeze)
@@ -103,11 +110,24 @@ func mountPartnersAdmin(ctx context.Context, mux *http.ServeMux, cfg *config.Con
 		log.Error().Err(err).Msg("partner program not mounted: indexes failed")
 		return
 	}
+	wholesale := make([]billing.PartnerWholesaleAccountSpec, len(cfg.Partners.WholesaleAccounts))
+	for i, w := range cfg.Partners.WholesaleAccounts {
+		wholesale[i] = billing.PartnerWholesaleAccountSpec{
+			AccountID:               w.AccountID,
+			Label:                   w.Label,
+			Notes:                   w.Notes,
+			RebateModel:             w.RebateModel,
+			RebateMinMonthlyCredits: w.RebateMinMonthlyCredits,
+			RebateBps:               w.RebateBps,
+		}
+	}
 	h := plansapi.NewPartnersAdminHandler(plansapi.PartnersAdminDeps{
-		OperatorKey:      cfg.Auth.OperatorKey,
-		Store:            billingStore,
-		PayableAfterDays: cfg.Partners.PayableAfterDaysOrDefault(),
-		Logger:           log,
+		OperatorKey:       cfg.Auth.OperatorKey,
+		Store:             billingStore,
+		PayableAfterDays:  cfg.Partners.PayableAfterDaysOrDefault(),
+		WholesaleAccounts: wholesale,
+		Logger:            log,
+		Now:               func() time.Time { return time.Now().UTC() },
 	})
 	mux.Handle(plansapi.AdminPartnersPath, h)
 	mux.Handle(plansapi.AdminPartnersPath+"/", h)

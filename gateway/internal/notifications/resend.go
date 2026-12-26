@@ -43,6 +43,11 @@ type ResendClient struct {
 	Client  *http.Client
 }
 
+// ErrTransientSend marks a retryable delivery failure (network error, HTTP 429,
+// or HTTP 5xx) where the provider may not have accepted the message. Callers
+// that supply a deterministic Idempotency-Key can safely retry later.
+var ErrTransientSend = errors.New("email provider transient failure")
+
 // ErrProviderStop marks a provider answer that will fail every remaining
 // send of the run: the API key is missing, invalid or revoked (401/403), or
 // the account's daily or monthly sending quota is used up. The scheduler
@@ -181,7 +186,7 @@ func (c ResendClient) post(ctx context.Context, client *http.Client, body []byte
 	req.Header = headers.Clone()
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", resendDefaultBackoff, errors.New("resend request failed")
+		return "", resendDefaultBackoff, fmt.Errorf("resend request failed: %w", ErrTransientSend)
 	}
 	defer resp.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, resendResponseLimit))
@@ -194,7 +199,7 @@ func (c ResendClient) post(ctx context.Context, client *http.Client, body []byte
 		}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return "", retryAfterDelay(resp.Header.Get("Retry-After")), fmt.Errorf("resend status %d", resp.StatusCode)
+		return "", retryAfterDelay(resp.Header.Get("Retry-After")), fmt.Errorf("resend status %d: %w", resp.StatusCode, ErrTransientSend)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return "", -1, fmt.Errorf("resend status %d", resp.StatusCode)

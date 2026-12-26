@@ -431,6 +431,7 @@ func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCac
 		lower:       make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
 		norm:        make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
 	}
+	pol := s.policy()
 	for _, k := range keys {
 		row := doc.Rows[k]
 		if strings.EqualFold(k, "default") {
@@ -445,7 +446,7 @@ func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCac
 		if _, exists := built.lower[lk]; !exists {
 			built.lower[lk] = publicRateCardIndexedRow{key: k, row: row}
 		}
-		if nk := config.NormalizeModelKey(k); nk != "" && !strings.EqualFold(nk, "default") {
+		if nk := pol.NormalizeModelKey(k); nk != "" && !strings.EqualFold(nk, "default") {
 			if _, exists := built.norm[nk]; !exists {
 				built.norm[nk] = publicRateCardIndexedRow{key: k, row: row}
 			}
@@ -628,7 +629,7 @@ func (s *Server) lookupPublicRateCardRowCached(cache *publicRateCardDerivedCache
 			if entry, ok := cache.lower[strings.ToLower(alias)]; ok {
 				return entry.key, entry.row, true
 			}
-			if entry, ok := cache.norm[config.NormalizeModelKey(alias)]; ok {
+			if entry, ok := cache.norm[pol.NormalizeModelKey(alias)]; ok {
 				return entry.key, entry.row, true
 			}
 		}

@@ -74,11 +74,17 @@ x-malibu-templates:
       key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
       github_oauth_enabled: true
       google_oauth_enabled: true
+      apple_auth_enabled: true
+      apple:
+        allowed_audiences:
+          - tech.malibu.ios
+      email_otp_auth_enabled: true
       email_magic_link_enabled: false
       oauth:
         return_to_allowlist:
           - https://malibu.tech/console/auth/callback.html
           - https://www.malibu.tech/console/auth/callback.html
+          - malibu-signin://auth/callback
         callback_allowlist:
           - https://api.malibu.tech/auth/github/callback
           - https://api.malibu.tech/auth/google/callback
@@ -168,6 +174,34 @@ x-malibu-templates:
       slot_queue_max_wait_ms: 5000
       slot_queue_max_depth: 128
       image_max_concurrency: 16
+      offline_admit:
+        enabled: true
+        max_credits_per_account: 5000000
+      free_access:
+        enabled: true
+        models:
+          - model_id: glm-5.3-flash-free
+            paid_model_id: glm-5.3-flash
+            upstream_id: glm-5.3-flash-free
+            min_tier: test_drive
+            max_output_tokens: 16384
+            context_window: 131072
+          - model_id: deepseek-v4.1-flash-1214-free
+            paid_model_id: deepseek-v4.1-flash-1214
+            upstream_id: deepseek-v4.1-flash-1214-free
+            min_tier: entry_paid
+          - model_id: deepseek-v4.1-flash-1214-uncensored-free
+            paid_model_id: deepseek-v4.1-flash-1214-uncensored
+            upstream_id: deepseek-v4.1-flash-1214-uncensored-free
+            min_tier: pro_plus
+            max_output_tokens: 65536
+            context_window: 131072
+          - model_id: gpt-6-luna-free
+            paid_model_id: gpt-6-luna
+            upstream_id: gpt-6-luna-free
+            min_tier: pro_plus
+            max_output_tokens: 32768
+            context_window: 131072
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
       video_input_reference_max_total_bytes: 67108864
@@ -382,9 +416,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 102cbce593ed0a777c45302a017eaf15e496f603
-    # image-inputs-id: e8497bbc980614ccef2fd81f5b947c315159566fed6e42e746a44392b57de1ca
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:1177ed8caf8077c8d8368f6e63f3c98ed438ccf7e033f835be5d04133da2be10
+    # image-source-commit: d608ec4474de905c20d4a848124ee41343fe7e43
+    # image-inputs-id: 69af41a7b065b693e632651c6ea996885a8afdfca73950720136147f92774345
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:d51a419f3dd9a9049cdec3757ed4a9e89d104e41ab80f8bed6178f7082589b97
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:

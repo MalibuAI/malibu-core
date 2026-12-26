@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Account closures (SPEC-005 §2.1h). A closure is the permanent counterpart
+// Account closures (SPEC-005 §2.1i). A closure is the permanent counterpart
 // of a freeze: the account can never spend or pay by card again.
 // Contact, card and identity data is erased. Payment, usage and ledger rows
 // stay, and so do the card fingerprints that stop repeat trials.
@@ -192,6 +192,58 @@ func openCardDisputeQ(ctx context.Context, q allowanceDB, accountID string) (boo
 	return hasRow(ctx, q, "account closure dispute", `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE account_id = ? AND status = 'open')`, accountID)
 }
 
+// AccountClosureBlockedError is returned by CloseAccount when an account that
+// is not yet closed has one or more active closure blockers.
+type AccountClosureBlockedError struct {
+	Blockers []string
+}
+
+func (e *AccountClosureBlockedError) Error() string {
+	return "account closure blocked: " + strings.Join(e.Blockers, ", ")
+}
+
+// CloseAccountOptions configures CloseAccount.
+type CloseAccountOptions struct {
+	// WaiveReferralEarnings allows closing an account with unpaid affiliate
+	// earnings when the operator explicitly recorded the waiver.
+	WaiveReferralEarnings bool
+}
+
+func accountClosureBlockersTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) (affiliateUnpaid, sellerUnpaid int64, blockers []string, err error) {
+	if err = conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ? AND status IN ('pending', 'available')`, accountID).Scan(&affiliateUnpaid); err != nil {
+		return 0, 0, nil, fmt.Errorf("account closure: affiliate balance: %w", err)
+	}
+	seller, err := sellerBalancesFullTx(ctx, conn, accountID, now)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	sellerUnpaid = seller.Pending + seller.Available + seller.InFlight
+	frozen, err := hasRow(ctx, conn, "account closure freeze", `SELECT EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ? AND released_at_utc = '')`, accountID)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	if frozen {
+		blockers = append(blockers, ClosureBlockerUnderReview)
+	}
+	if affiliateUnpaid > 0 {
+		blockers = append(blockers, ClosureBlockerAffiliateEarnings)
+	}
+	if sellerUnpaid > 0 {
+		blockers = append(blockers, ClosureBlockerSellerEarnings)
+	}
+	partner, err := hasRow(ctx, conn, "account closure partner", `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id = ?)`, accountID)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	if partner {
+		blockers = append(blockers, ClosureBlockerPartner)
+	}
+	return affiliateUnpaid, sellerUnpaid, blockers, nil
+}
+
 // PreviewAccountClosure reads what closing the account would end and what
 // stands in the way. It changes nothing.
 func (s *Store) PreviewAccountClosure(ctx context.Context, accountID string, now time.Time) (AccountClosurePreview, error) {
@@ -224,17 +276,10 @@ SELECT COALESCE(SUM(clawback_owed_credits), 0) FROM prepaid_stripe_customers WHE
 		return AccountClosurePreview{}, fmt.Errorf("account closure: amount owed: %w", err)
 	}
 
-	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
-  FROM affiliate_ledger
- WHERE referrer_account_id = ? AND status IN ('pending', 'available')`, accountID).Scan(&out.AffiliateUnpaidCredits); err != nil {
-		return AccountClosurePreview{}, fmt.Errorf("account closure: affiliate balance: %w", err)
-	}
-	seller, err := sellerBalancesFullTx(ctx, conn, accountID, now)
+	out.AffiliateUnpaidCredits, out.SellerUnpaidCredits, out.Blockers, err = accountClosureBlockersTx(ctx, conn, accountID, now)
 	if err != nil {
 		return AccountClosurePreview{}, err
 	}
-	out.SellerUnpaidCredits = seller.Pending + seller.Available + seller.InFlight
 
 	err = conn.QueryRowContext(ctx, `
 SELECT current_period_end_ms FROM unlimited_subscriptions
@@ -261,33 +306,21 @@ SELECT current_period_end_ms FROM unlimited_subscriptions
 	if out.OpenDispute, err = openCardDisputeQ(ctx, conn, accountID); err != nil {
 		return AccountClosurePreview{}, err
 	}
-	frozen, err := hasRow(ctx, conn, "account closure freeze", `SELECT EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ? AND released_at_utc = '')`, accountID)
-	if err != nil {
-		return AccountClosurePreview{}, err
-	}
-	if frozen {
-		out.Blockers = append(out.Blockers, ClosureBlockerUnderReview)
-	}
-	if out.AffiliateUnpaidCredits > 0 {
-		out.Blockers = append(out.Blockers, ClosureBlockerAffiliateEarnings)
-	}
-	if out.SellerUnpaidCredits > 0 {
-		out.Blockers = append(out.Blockers, ClosureBlockerSellerEarnings)
-	}
-	partner, err := hasRow(ctx, conn, "account closure partner", `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id = ?)`, accountID)
-	if err != nil {
-		return AccountClosurePreview{}, err
-	}
-	if partner {
-		out.Blockers = append(out.Blockers, ClosureBlockerPartner)
-	}
 	return out, nil
 }
 
 // CloseAccount closes the account for good and stops its renewals. It is
-// idempotent. The caller then runs EraseClosedAccount and the Stripe steps;
+// idempotent and refuses to close an account that still has active blockers.
+// The caller then runs EraseClosedAccount and the Stripe steps;
 // DueAccountClosures finds closures where either is still missing.
 func (s *Store) CloseAccount(ctx context.Context, accountID string, now time.Time) (AccountClosure, error) {
+	return s.CloseAccountWithOptions(ctx, accountID, now, CloseAccountOptions{})
+}
+
+// CloseAccountWithOptions closes the account for good after re-checking
+// blockers atomically inside the write transaction. Already-closed accounts
+// bypass blocker checks so retries and post-restore replays remain idempotent.
+func (s *Store) CloseAccountWithOptions(ctx context.Context, accountID string, now time.Time, opts CloseAccountOptions) (AccountClosure, error) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		return AccountClosure{}, ErrPrepaidInvalid
@@ -295,6 +328,22 @@ func (s *Store) CloseAccount(ctx context.Context, accountID string, now time.Tim
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	var out AccountClosure
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		closed, err := accountClosedQ(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		if !closed {
+			_, _, blockers, err := accountClosureBlockersTx(ctx, conn, accountID, now)
+			if err != nil {
+				return err
+			}
+			if opts.WaiveReferralEarnings {
+				blockers = slices.DeleteFunc(blockers, func(b string) bool { return b == ClosureBlockerAffiliateEarnings })
+			}
+			if len(blockers) > 0 {
+				return &AccountClosureBlockedError{Blockers: blockers}
+			}
+		}
 		if err := txExec(ctx, conn, "close account", `
 INSERT INTO account_closures (account_id, closed_at_utc) VALUES (?, ?) ON CONFLICT(account_id) DO NOTHING`, accountID, stamp); err != nil {
 			return err
@@ -312,7 +361,6 @@ UPDATE plan_subscriptions SET auto_renew = 0, updated_at_utc = ? WHERE account_i
 UPDATE affiliate_attributions SET blocked_reason = ? WHERE referrer_account_id = ? AND blocked_reason = ''`, affiliateBlockedReferrerClosed, accountID); err != nil {
 			return err
 		}
-		var err error
 		out, err = accountClosureQ(ctx, conn, accountID)
 		return err
 	})

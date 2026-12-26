@@ -3,11 +3,14 @@ package plansapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/rs/zerolog"
 )
 
@@ -98,5 +101,103 @@ func TestPartnersAdminRoutes(t *testing.T) {
 	}
 	if rec := do(http.MethodGet, "/admin/partnersx", op, ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("prefix sibling: %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, AdminPartnersPath, op, `{"code":"channel","account_id":"acct_ch","unlimited_share_bps":2000,"attribution_term_days":365}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("reserved channel code: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestPartnersAdminChannelRoute(t *testing.T) {
+	store := openTestBillingStore(t)
+	at := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	h := NewPartnersAdminHandler(PartnersAdminDeps{
+		OperatorKey:      "op-secret",
+		Store:            store,
+		PayableAfterDays: 60,
+		WholesaleAccounts: []billing.PartnerWholesaleAccountSpec{
+			{
+				AccountID:               "acct_cfg_pool",
+				Label:                   "Configured Pool",
+				RebateMinMonthlyCredits: 1_000_000,
+				RebateBps:               250,
+			},
+		},
+		Logger: zerolog.Nop(),
+		Now:    func() time.Time { return at },
+	})
+	do := func(method, path, bearer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Auth required.
+	if rec := do(http.MethodGet, AdminPartnersPath+"/channel", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing auth: %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, AdminPartnersPath+"/channel", "wrong"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong auth: %d", rec.Code)
+	}
+
+	// Strictly GET only (including mixed-case channel guard).
+	for _, method := range []string{http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete} {
+		if rec := do(method, AdminPartnersPath+"/channel", "op-secret"); rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /channel: %d %s", method, rec.Code, rec.Body)
+		}
+	}
+	if rec := do(http.MethodPatch, AdminPartnersPath+"/CHANNEL", "op-secret"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PATCH /CHANNEL: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodGet, AdminPartnersPath+"/channel/extra", "op-secret"); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /channel/extra: %d %s", rec.Code, rec.Body)
+	}
+
+	// Invalid query params rejected with 400 invalid_wholesale_account.
+	tooMany := make([]string, billing.PartnerChannelMaxWholesaleAccounts)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("acct_extra_%d", i)
+	}
+	tooManyDups := make([]string, maxWholesaleQueryTokens+1)
+	for i := range tooManyDups {
+		tooManyDups[i] = "acct_dup"
+	}
+	for _, path := range []string{
+		AdminPartnersPath + "/channel?wholesale_accounts=",
+		AdminPartnersPath + "/channel?wholesale_accounts=acct_ok,",
+		AdminPartnersPath + "/channel?wholesale_accounts=bad%20id",
+		AdminPartnersPath + "/channel?wholesale_accounts=bad%ZZ",
+		AdminPartnersPath + "/channel?wholesale_accounts=" + strings.Join(tooMany, ","),
+		AdminPartnersPath + "/channel?wholesale_accounts=" + strings.Join(tooManyDups, ","),
+	} {
+		rec := do(http.MethodGet, path, "op-secret")
+		if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte(`"invalid_wholesale_account"`)) {
+			t.Fatalf("%s: got %d %s", path, rec.Code, rec.Body)
+		}
+	}
+
+	// Valid GET merges & dedupes query param with config metadata preserved.
+	rec := do(http.MethodGet, AdminPartnersPath+"/channel?wholesale_accounts=acct_cfg_pool,acct_query_1", "op-secret")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid GET /channel: %d %s", rec.Code, rec.Body)
+	}
+	var got billing.PartnerChannelOverview
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.WholesaleAccounts) != 2 {
+		t.Fatalf("wholesale len=%d, want 2: %+v", len(got.WholesaleAccounts), got.WholesaleAccounts)
+	}
+	if got.WholesaleAccounts[0].AccountID != "acct_cfg_pool" || got.WholesaleAccounts[0].Label != "Configured Pool" || got.WholesaleAccounts[0].Rebate.RebateBps != 250 {
+		t.Fatalf("config metadata lost: %+v", got.WholesaleAccounts[0])
+	}
+	if got.WholesaleAccounts[1].AccountID != "acct_query_1" || got.WholesaleAccounts[1].Found {
+		t.Fatalf("query account unexpected: %+v", got.WholesaleAccounts[1])
+	}
+	if got.Affiliates == nil {
+		t.Fatalf("affiliates should serialize as [], not null")
 	}
 }

@@ -344,40 +344,57 @@ func (s *Store) memberPricingTx(ctx context.Context, q allowanceDB, accountID, n
 // discount off the scaled pay-as-you-go rate, the legacy plan rate, or, when
 // both apply, the lower of the two per token class. Members never pay more
 // than pay-as-you-go. The returned entry carries already-scaled rates with
-// multiplier globalMultiplierDenom.
-func applyMemberPricing(base RateCardEntry, multiplierPPM int64, mp memberPricing) (RateCardEntry, int64, bool) {
+// multiplier globalMultiplierDenom. The 4th return value
+// (memberDiscountOnlyBps) is non-zero strictly when a member-tier percentage
+// discount applied and no legacy flat wholesale rate lowered any token class
+// below it, letting routed close accrue margin-safe affiliate commission.
+func applyMemberPricing(base RateCardEntry, multiplierPPM int64, mp memberPricing) (RateCardEntry, int64, bool, int64) {
 	normalPrompt := scaleRateByMultiplierPPM(base.PromptCreditsPerMtok, multiplierPPM)
 	normalCache := scaleRateByMultiplierPPM(base.EffectivePromptCacheHitCreditsPerMtok(), multiplierPPM)
 	normalCompletion := scaleRateByMultiplierPPM(base.CompletionCreditsPerMtok, multiplierPPM)
 	if normalPrompt <= 0 || normalCompletion <= 0 {
-		return base, multiplierPPM, false
+		return base, multiplierPPM, false, 0
 	}
 	prompt, cache, completion := normalPrompt, min(normalCache, normalPrompt), normalCompletion
 	applied := false
+	var memberDiscountOnlyBps int64
 	if mp.discountBps > 0 && mp.discountBps < 10_000 {
 		keep := 10_000 - mp.discountBps
 		prompt = discountRate(normalPrompt, keep)
 		cache = discountRate(min(normalCache, normalPrompt), keep)
 		completion = discountRate(normalCompletion, keep)
 		applied = true
+		memberDiscountOnlyBps = mp.discountBps
 	}
 	if mp.legacy {
 		if legacyRate, _, ok := applyWholesaleRateOverride(base, multiplierPPM, mp.legacyPrompt, mp.legacyCompletion, mp.legacyCache); ok {
+			legacyCache := legacyRate.EffectivePromptCacheHitCreditsPerMtok()
+			if legacyRate.PromptCreditsPerMtok < prompt ||
+				legacyCache < cache ||
+				legacyRate.CompletionCreditsPerMtok < completion {
+				memberDiscountOnlyBps = 0
+			}
 			prompt = min(prompt, legacyRate.PromptCreditsPerMtok)
-			cache = min(cache, legacyRate.EffectivePromptCacheHitCreditsPerMtok())
+			cache = min(cache, legacyCache)
 			completion = min(completion, legacyRate.CompletionCreditsPerMtok)
 			applied = true
 		}
 	}
 	if !applied || prompt <= 0 || completion <= 0 {
-		return base, multiplierPPM, false
+		return base, multiplierPPM, false, 0
+	}
+	// Margin config is defined at list price (global_multiplier_ppm = 1_000_000).
+	// When a below-list multiplier stacks with a member discount, fail closed so
+	// affiliate accrual cannot overestimate post-discount margin.
+	if multiplierPPM < globalMultiplierDenom {
+		memberDiscountOnlyBps = 0
 	}
 	out := RateCardEntry{PromptCreditsPerMtok: prompt, CompletionCreditsPerMtok: completion}
 	// Preserve an explicit zero cache-hit rate: EffectivePromptCacheHitCreditsPerMtok
 	// already expands unset cache-hit rates to PromptCreditsPerMtok above, whereas
 	// effectiveRoutedCacheRate would clamp an explicit 0 back up to prompt.
 	out.SetPromptCacheHitCreditsPerMtok(min(max(cache, 0), prompt))
-	return out, globalMultiplierDenom, true
+	return out, globalMultiplierDenom, true, memberDiscountOnlyBps
 }
 
 // discountRate keeps keepBps/10000 of rate, rounding down (the member's way),

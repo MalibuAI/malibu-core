@@ -506,14 +506,14 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 					}
 					return ErrMediaInsufficientPrepaid
 				}
-				if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
+				if ka, err = s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
 					return err
 				}
 			} else {
 				if bal.Available() <= 0 || bound > bal.Available() {
 					return ErrMediaInsufficientPrepaid
 				}
-				if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
+				if ka, err = s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
 					return err
 				}
 				if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "media", min(bound, bal.PromoAvailable()), true, in.Now); err != nil {

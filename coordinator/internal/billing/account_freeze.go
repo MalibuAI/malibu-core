@@ -96,7 +96,7 @@ func (s *Store) ensureAccountFreezeTables(ctx context.Context) error {
 }
 
 // accountFrozenSQL is true while account ?1 is frozen or closed (SPEC-005
-// §2.1h): a closed account is blocked everywhere a frozen one is.
+// §2.1i): a closed account is blocked everywhere a frozen one is.
 const accountFrozenSQL = `(EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ?1 AND released_at_utc = '')
     OR EXISTS(SELECT 1 FROM account_closures WHERE account_id = ?1))`
 

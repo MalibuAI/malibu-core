@@ -396,7 +396,7 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery invalid"
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, "", "", http.StatusNotFound, "ehbp_keys_unavailable", "No EHBP-capable provider is currently available"
+		return nil, "", "", http.StatusNotFound, "ehbp_keys_unavailable", "No encrypted-inference service is currently available"
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
@@ -633,12 +633,12 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	}
 	if authn.WalletSession != nil {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_wallet_session_forbidden")
-		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions are unsupported on routed EHBP models")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions are unsupported on this EHBP model")
 		return
 	}
 	if s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_billing_unsupported")
-		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on this model")
 		return
 	}
 	// A route on tee-router's enclave cache serves only chat completions
@@ -676,7 +676,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 
 	if s.routerBackend.breakerOpen(endpoint, now) {
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	release, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p), s.routedSlotWaitFor(r, subject.AccountID, false, len(encBody)))
@@ -687,7 +687,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 		s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
-		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Routed backend concurrency limit reached")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Service is temporarily busy. Please try again shortly.")
 		return
 	}
 	defer release()
@@ -700,7 +700,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		now = s.now().UTC()
 		if s.routerBackend.breakerOpen(endpoint, now) {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 			return
 		}
 	}
@@ -737,7 +737,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
 			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
-			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{})
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{}, admitErr.PaceReason)
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
@@ -925,7 +925,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_error")
-		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP backend temporarily unavailable")
+		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests ||
@@ -933,7 +933,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_error")
-		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP backend temporarily unavailable")
+		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
 	if resp.StatusCode != http.StatusOK {

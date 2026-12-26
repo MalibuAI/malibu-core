@@ -8,7 +8,7 @@ context_window = 131072
 max_output_tokens = 117964
 trust_tier = "routed"
 uncensored = false
-status = "active"
+status = "deprecated"
 
 [capabilities]
 vision = false
@@ -23,8 +23,3 @@ response_format = true
 [probe]
 max_prompt_tokens = 64
 reason = "Llama 3.1 chat template injects a fixed knowledge-cutoff and current-date system header."
-
-[verification]
-verified_at = "2026-12-10T02:22:45Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
-claims_sha256 = "6467c7fc54049bd4cdd50f2893f861bbbadb0b545aa025382c0bd529fcce77ef"

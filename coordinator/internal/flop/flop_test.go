@@ -6,6 +6,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -678,5 +679,29 @@ func TestDeleteAccountClaimsRemovesHandles(t *testing.T) {
 	// The in-memory store must not pass for a database that is down.
 	if err := NewService(Config{Store: store, StoreUnavailable: true}).DeleteAccountClaims(ctx, "acct_b"); err == nil {
 		t.Fatal("an unreachable campaign database must fail the deletion step")
+	}
+	// When ReconnectStore recovers, DeleteAccountClaims succeeds against it.
+	recovered := NewMemoryStore()
+	recovered.claims["pk_c"] = MinerClaimRecord{PubkeyHex: "pk_c", AccountID: "acct_c", GitHubUserID: 9, DisplayHandle: "rec", Status: "active"}
+	reconnected := false
+	svc := NewService(Config{
+		Store:            NewMemoryStore(),
+		StoreUnavailable: true,
+		ReconnectStore: func(_ context.Context) (Store, error) {
+			if !reconnected {
+				return nil, errors.New("still down")
+			}
+			return recovered, nil
+		},
+	})
+	if err := svc.DeleteAccountClaims(ctx, "acct_c"); err == nil {
+		t.Fatal("must fail closed while reconnect still fails")
+	}
+	reconnected = true
+	if err := svc.DeleteAccountClaims(ctx, "acct_c"); err != nil {
+		t.Fatalf("expected reconnect recovery to succeed, got %v", err)
+	}
+	if _, left := recovered.claims["pk_c"]; left {
+		t.Fatalf("recovered store still has claim: %v", recovered.claims)
 	}
 }

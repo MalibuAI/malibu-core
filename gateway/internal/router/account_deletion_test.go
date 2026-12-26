@@ -537,3 +537,14 @@ func TestSellerOfferInFlightDuringDeletionIsRemoved(t *testing.T) {
 		t.Fatalf("due after the fault: %v %v", due, err)
 	}
 }
+
+func TestAccountDeletionReportsBillingBlockedOn409(t *testing.T) {
+	e := newDeletionEnv(t)
+	e.closeStatus = http.StatusConflict
+	e.closeBody = `{"error":{"code":"account_deletion_blocked","message":"blocked"},"blockers":["seller_earnings_unpaid"]}`
+	code, out := e.delete(t, deletionTestAccount)
+	state, _ := out["deletion"].(map[string]any)
+	if code != http.StatusOK || out["status"] != "in_progress" || state["waiting_on"] != "billing_blocked" {
+		t.Fatalf("expected billing_blocked, got %d %v", code, out)
+	}
+}

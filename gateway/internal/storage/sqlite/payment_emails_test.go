@@ -9,7 +9,7 @@ import (
 )
 
 func TestPaymentEmailLogLifecycle(t *testing.T) {
-	s, ctx, now := newTestStore(t), context.Background(), time.Now().UTC()
+	s, ctx, now := newTestStore(t), context.Background(), time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
 	id, tmpl := "prepaid:stripe:tx:stripe:pi_abc", storage.EmailTemplatePaymentTopUpConfirmed
 	if ok, err := s.ClaimPaymentEmail(ctx, id, tmpl, "acct_1", "2026-12-26", now); err != nil || !ok {
 		t.Fatalf("claim: %v %v", ok, err)
@@ -17,7 +17,7 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 	if ok, err := s.ClaimPaymentEmail(ctx, id, tmpl, "acct_1", "2026-12-26", now); err != nil || ok {
 		t.Fatalf("dup claim: %v %v", ok, err)
 	}
-	if has, err := s.HasPaymentEmail(ctx, id, tmpl); err != nil || !has {
+	if has, err := s.HasPaymentEmail(ctx, id, tmpl, now); err != nil || !has {
 		t.Fatalf("has: %v %v", has, err)
 	}
 	if err := s.ReleasePaymentEmailClaim(ctx, id, tmpl); err != nil {
@@ -41,7 +41,7 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 	if ok, err := s.ClaimPaymentEmail(ctx, stale, tmpl, "acct_1", "2026-12-26", now.Add(-11*time.Minute)); err != nil || !ok {
 		t.Fatalf("seed stale: %v %v", ok, err)
 	}
-	if has, err := s.HasPaymentEmail(ctx, stale, tmpl); err != nil || has {
+	if has, err := s.HasPaymentEmail(ctx, stale, tmpl, now); err != nil || has {
 		t.Fatalf("stale has: %v %v", has, err)
 	}
 	if ok, err := s.ClaimPaymentEmail(ctx, stale, tmpl, "acct_1", "2026-12-26", now); err != nil || !ok {
@@ -60,7 +60,7 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 	if err := s.ReleasePaymentEmailClaim(ctx, failID, tmpl); err != nil {
 		t.Fatal(err)
 	}
-	if has, err := s.HasPaymentEmail(ctx, failID, tmpl); err != nil || !has {
+	if has, err := s.HasPaymentEmail(ctx, failID, tmpl, now); err != nil || !has {
 		t.Fatalf("terminal failed row must survive ReleasePaymentEmailClaim: has=%v err=%v", has, err)
 	}
 }

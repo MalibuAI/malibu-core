@@ -315,7 +315,7 @@ const (
 )
 
 type paymentEmailClaimReaderStore interface {
-	HasPaymentEmail(ctx context.Context, eventID, template string) (bool, error)
+	HasPaymentEmail(ctx context.Context, eventID, template string, now time.Time) (bool, error)
 }
 
 // RunPaymentEmailNotifier runs the transactional payment confirmation email

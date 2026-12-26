@@ -27,7 +27,7 @@ func TestRecentPaymentEventsHandler(t *testing.T) {
 	if do("GET", RecentPaymentEventsPath, "").Code != 401 || do("GET", RecentPaymentEventsPath, "bad").Code != 401 || do("POST", RecentPaymentEventsPath, tok).Code != 405 {
 		t.Fatal("auth/method checks failed")
 	}
-	for _, q := range []string{"?max_age_minutes=4", "?max_age_minutes=1381", "?max_age_minutes=abc", "?limit=0", "?limit=501", "?after_ts=2026-12-26T02:00:00Z", "?after_event_id=plan:1", "?after_ts=bad&after_event_id=plan:1"} {
+	for _, q := range []string{"?max_age_minutes=4", "?max_age_minutes=1201", "?max_age_minutes=abc", "?limit=0", "?limit=501", "?after_ts=2026-12-26T02:00:00Z", "?after_event_id=plan:1", "?after_ts=bad&after_event_id=plan:1"} {
 		if do("GET", RecentPaymentEventsPath+q, tok).Code != 400 {
 			t.Fatalf("%s expected 400", q)
 		}

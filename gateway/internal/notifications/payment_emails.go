@@ -41,7 +41,7 @@ type PaymentRecipient struct {
 	Eligible bool
 }
 type PaymentRecipientLookup func(ctx context.Context, accountID string) (PaymentRecipient, error)
-type PaymentEmailClaimReader func(ctx context.Context, eventID, template string) (bool, error)
+type PaymentEmailClaimReader func(ctx context.Context, eventID, template string, now time.Time) (bool, error)
 
 type PaymentEmailStore interface {
 	ClaimPaymentEmail(ctx context.Context, eventID, template, accountID, dayUTC string, now time.Time) (bool, error)
@@ -163,7 +163,7 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 				continue
 			}
 			if r.claimReader != nil {
-				if exists, err := r.claimReader(ctx, ev.EventID, tmpl); err == nil && exists {
+				if exists, err := r.claimReader(ctx, ev.EventID, tmpl, r.now().UTC()); err == nil && exists {
 					res.AlreadyClaimed++
 					continue
 				} else if err != nil {
@@ -252,8 +252,13 @@ func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl,
 	if err != nil {
 		res.Failed++
 		slog.Warn("payment confirmation send failed", "event_id", ev.EventID, "template", tmpl, "account_id", ev.AccountID, "error", err)
-		if errors.Is(err, ErrProviderStop) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, ErrProviderStop) {
 			r.releaseClaim(ctx, ev.EventID, tmpl)
+			return err
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// Resend may have accepted the send; leave status='claimed' rather
+			// than releasing immediately so stale-reclaim handles it safely.
 			return err
 		}
 		if errors.Is(err, ErrTransientSend) {

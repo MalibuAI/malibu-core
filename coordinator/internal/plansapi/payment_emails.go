@@ -17,7 +17,7 @@ const RecentPaymentEventsPath = "/internal/billing/recent-payment-events"
 const (
 	defaultRecentPaymentMaxAgeMinutes = 60
 	minRecentPaymentMaxAgeMinutes     = 5
-	maxRecentPaymentMaxAgeMinutes     = 1380
+	maxRecentPaymentMaxAgeMinutes     = 1200
 	defaultRecentPaymentLimit         = 100
 	maxRecentPaymentLimit             = 500
 )
@@ -53,7 +53,7 @@ func NewRecentPaymentEventsHandler(deps RecentPaymentEventsDeps) http.Handler {
 		q := r.URL.Query()
 		maxAgeMin, ok := parseIntQueryParam(q.Get("max_age_minutes"), defaultRecentPaymentMaxAgeMinutes)
 		if !ok || maxAgeMin < minRecentPaymentMaxAgeMinutes || maxAgeMin > maxRecentPaymentMaxAgeMinutes {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_age_minutes", "max_age_minutes must be 5..1380")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_age_minutes", "max_age_minutes must be 5..1200")
 			return
 		}
 		limit, ok := parseIntQueryParam(q.Get("limit"), defaultRecentPaymentLimit)

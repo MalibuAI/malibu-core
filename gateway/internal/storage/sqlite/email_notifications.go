@@ -405,12 +405,9 @@ func (s *Store) FinishPaymentEmail(ctx context.Context, eventID, template, statu
 }
 
 // HasPaymentEmail reports whether a handled or fresh in-flight claim row
-// already exists for (eventID, template). Stale 'claimed' rows older than
-// paymentEmailClaimStaleAfter return false so ClaimPaymentEmail can re-claim
-// them. Callers use this as a fast read-only pre-filter before lookups,
-// sleeps, and writer-lock claims.
-func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string) (bool, error) {
-	staleBefore := encodeTime(time.Now().UTC().Add(-paymentEmailClaimStaleAfter))
+// already exists for (eventID, template) relative to now.
+func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string, now time.Time) (bool, error) {
+	staleBefore := encodeTime(now.UTC().Add(-paymentEmailClaimStaleAfter))
 	var one int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT 1 FROM payment_email_log

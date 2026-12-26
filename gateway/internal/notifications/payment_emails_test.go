@@ -63,7 +63,10 @@ func TestRenderPaymentEmailTemplatesAndBrandRules(t *testing.T) {
 	}
 }
 
-type memPaymentEmailStore struct{ rows map[string]string }
+type memPaymentEmailStore struct {
+	rows      map[string]string
+	finishErr error
+}
 
 func (m *memPaymentEmailStore) ClaimPaymentEmail(_ context.Context, id, tmpl, _, _ string, _ time.Time) (bool, error) {
 	k := id + "|" + tmpl
@@ -74,6 +77,9 @@ func (m *memPaymentEmailStore) ClaimPaymentEmail(_ context.Context, id, tmpl, _,
 	return true, nil
 }
 func (m *memPaymentEmailStore) FinishPaymentEmail(_ context.Context, id, tmpl, st, _ string, _ time.Time) error {
+	if m.finishErr != nil {
+		return m.finishErr
+	}
 	m.rows[id+"|"+tmpl] = st
 	return nil
 }
@@ -118,7 +124,10 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
 	lookups := 0
 	r := newRunner(cfg, st, snd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events, nil }, func(ctx context.Context, a string) (PaymentRecipient, error) { lookups++; return okLookup(ctx, a) })
-	r.SetClaimReader(func(_ context.Context, id, tmpl string) (bool, error) { _, ok := st.rows[id+"|"+tmpl]; return ok, nil })
+	r.SetClaimReader(func(_ context.Context, id, tmpl string, _ time.Time) (bool, error) {
+		_, ok := st.rows[id+"|"+tmpl]
+		return ok, nil
+	})
 	if res, err := r.RunOnce(context.Background()); err != nil || res.Sent != 1 || res.SkippedIneligible != 1 || len(snd.msgs) != 1 || !snd.msgs[0].Transactional || snd.msgs[0].UnsubscribeURL != "" || snd.msgs[0].IdempotencyKey != "payment:prepaid:stripe:tx:stripe:pi_1:payment_topup_confirmed" {
 		t.Fatalf("first run: res=%+v msgs=%d err=%v", res, len(snd.msgs), err)
 	}
@@ -179,5 +188,20 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	pmr.SetPrimaryLookup(func(context.Context, string) (PaymentRecipient, error) { return PaymentRecipient{Eligible: false}, nil })
 	if res, err := pmr.RunOnce(context.Background()); err != nil || res.NoLongerEligible != 1 || len(pmSnd.msgs) != 0 {
 		t.Fatalf("primary skip: %+v %v", res, err)
+	}
+	// Context cancellation/deadline keeps row 'claimed' (never released immediately).
+	cSt, cSnd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{err: context.DeadlineExceeded}
+	cr := newRunner(cfg, cSt, cSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
+	if _, err := cr.RunOnce(context.Background()); !errors.Is(err, context.DeadlineExceeded) || cSt.rows[events[0].EventID+"|"+storage.EmailTemplatePaymentTopUpConfirmed] != storage.EmailStatusClaimed {
+		t.Fatalf("deadline must keep claimed row: err=%v rows=%v", err, cSt.rows)
+	}
+	// FinishPaymentEmail failure after send leaves 'claimed' row without double-sending on immediate rerun.
+	fSt, fSnd := &memPaymentEmailStore{rows: map[string]string{}, finishErr: errors.New("db err")}, &paymentRecordingSender{}
+	fr := newRunner(cfg, fSt, fSnd, func(context.Context, int, int, string, string) ([]PaymentEvent, error) { return events[:1], nil }, okLookup)
+	if res, err := fr.RunOnce(context.Background()); err != nil || res.Sent != 1 || fSt.rows[events[0].EventID+"|"+storage.EmailTemplatePaymentTopUpConfirmed] != storage.EmailStatusClaimed {
+		t.Fatalf("finish fail: res=%+v err=%v rows=%v", res, err, fSt.rows)
+	}
+	if res, err := fr.RunOnce(context.Background()); err != nil || res.AlreadyClaimed != 1 || len(fSnd.msgs) != 1 {
+		t.Fatalf("rerun after finish fail must not double-send: res=%+v msgs=%d", res, len(fSnd.msgs))
 	}
 }

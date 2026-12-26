@@ -581,6 +581,8 @@ SELECT account_id, code, is_vanity, created_at_utc, updated_at_utc
 		if err != nil {
 			return AffiliateProfile{}, fmt.Errorf("affiliate: generate code: %w", err)
 		}
+		// No row is inserted when the code is taken, as a current or a retired
+		// code; either way the next attempt draws a new one.
 		res, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc)
 SELECT ?1, ?2, 0, ?3, ?3

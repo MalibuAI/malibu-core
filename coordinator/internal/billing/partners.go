@@ -354,14 +354,14 @@ type PartnerReconcileResult struct {
 // wins, by time) from an unblocked affiliate attribution to the partner
 // account (link) or the referral_code of one of its Unlimited subscriptions
 // (checkout), which may be the partner's code or a retired code of its account.
-// It is recorded blocked, earning nothing, when it is the partner itself or shares its GitHub identity, Google identity, an Unlimited card
-// fingerprint (trial or paid invoice), or a wallet, or when it paid an
-// Unlimited fee before the attribution time. Rows never change afterwards.
-// A code typed at checkout also
-// cannot claim an account that already deposited or has another referrer.
-// Accounts whose first touch belongs to a disabled partner stay unattributed
-// until it is enabled, and an attribution never starts before the partner was
-// last enabled.
+// It is recorded blocked, earning nothing, when it is the partner itself or
+// shares its GitHub identity, Google identity, an Unlimited card fingerprint
+// (trial or paid invoice), or a wallet, or when it paid an Unlimited fee before
+// the attribution time. Rows never change afterwards.
+// A code typed at checkout also cannot claim an account that already deposited
+// or has another referrer. Accounts whose first touch belongs to a disabled
+// partner stay unattributed until it is enabled, and an attribution never
+// starts before the partner was last enabled.
 // Timestamps are compared after parsing, so it does not matter when it runs.
 func (s *Store) ReconcilePartnerAttributions(ctx context.Context, now time.Time) (PartnerReconcileResult, error) {
 	now = utcNow(now)
@@ -418,6 +418,9 @@ SELECT aa.referred_account_id, aa.referrer_account_id, aa.attributed_at_utc
 		if err := lr.Err(); err != nil {
 			return err
 		}
+		// One subscription matches at most one partner: partners.account_id is
+		// unique, and an alias always has the generated shape that
+		// NormalizePartnerCode refuses, so a code is never both.
 		cr, err := conn.QueryContext(ctx, `
 SELECT u.account_id, p.code, u.created_at_utc
   FROM unlimited_subscriptions u

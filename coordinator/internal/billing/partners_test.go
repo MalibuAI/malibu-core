@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -735,7 +736,7 @@ func TestPartnerKeepsRetiredGeneratedCode(t *testing.T) {
 				t.Fatalf("attribute %s: %+v %v %v", code, attr, isNew, err)
 			}
 		}
-		pSubRef(t, s, "u3", "s3", old, at)
+		pSubRef(t, s, "u3", "s3", strings.ToUpper(old), at)
 		uMint(t, s, uInv("i3", "s3", "u3", "p3", at), uMn(now, 2))
 		if r := pRec(t, s, uMn(now, 3)); r.Attributed != 3 || r.Blocked != 0 {
 			t.Fatal(r)
@@ -746,6 +747,15 @@ func TestPartnerKeepsRetiredGeneratedCode(t *testing.T) {
 		sum, err := s.PartnerProgramSummaryFor(ctx, "pa", 60, uMn(now, 4))
 		if err != nil || sum.Funnel.Clicks != 3 {
 			t.Fatal("clicks", sum.Funnel.Clicks, err)
+		}
+		ts, err := s.PartnerProgramTimeseriesFor(ctx, "pa", "day", 7, uMn(now, 4))
+		ok(t, err)
+		var tsClicks int64
+		for _, b := range ts.Buckets {
+			tsClicks += b.Clicks
+		}
+		if tsClicks != 3 {
+			t.Fatal("timeseries clicks", tsClicks)
 		}
 		// The partner itself still cannot earn through its old code.
 		if _, _, err := s.AttributeReferral(ctx, "pa", 0, old, at, "link", at); err == nil {
@@ -792,5 +802,31 @@ func TestVanityClaimKeepsGeneratedCode(t *testing.T) {
 	d, err := s.GetAffiliateDashboard(ctx, "pa", 0, 10, now)
 	if err != nil || d.Clicks != 1 {
 		t.Fatal(d.Clicks, err)
+	}
+}
+
+// A retired code and a second partner never make one subscription count twice.
+func TestPartnerRetiredCodeAttributesOncePerSubscription(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	for acct, code := range map[string]string{"pa": "mb00000001", "pb": "mb00000002"} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc) VALUES (?,?,0,'x','x')`, acct, code); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	pCreate(t, s, "acme", "pb", 2000, 365, now)
+	pSubRef(t, s, "u1", "s1", "mb00000001", uMn(now, 1))
+	if _, err := s.db.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status='canceled' WHERE stripe_subscription_id='s1'`); err != nil {
+		t.Fatal(err)
+	}
+	pSubRef(t, s, "u1", "s2", "acme", uMn(now, 2))
+	if r := pRec(t, s, uMn(now, 3)); r.Attributed != 1 || r.Blocked != 0 {
+		t.Fatal(r)
+	}
+	if r := pRec(t, s, uMn(now, 4)); r.Attributed+r.Blocked != 0 {
+		t.Fatal("reconcile not idempotent", r)
+	}
+	if uQ(t, s, `SELECT COUNT(*) FROM partner_attributions WHERE account_id='u1' AND partner_code='botco'`) != 1 {
+		t.Fatal("first touch through the retired code did not win")
 	}
 }

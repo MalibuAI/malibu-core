@@ -211,5 +211,14 @@ class CheckEnvFileTest(unittest.TestCase):
                      "deploy/tee/docker-compose.staging.yaml"):
             self.assertIn("${COORDINATOR_PAYOUT_TOKEN:-}", (ROOT / path).read_text(), path)
 
+    def test_models_fragment_drops_auto_routing_enabled_before_char_rules(self):
+        frag = "  auto_routing_enabled: false # !\n  models:\n    - id: sample\n"
+        env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(frag.encode()).decode()}
+        self.assertEqual(mod.check_models_fragment(env), [])
+        # A non-dropped line with the same forbidden character still fails.
+        bad = "  other_key: false # !\n  models:\n    - id: sample\n"
+        bad_env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(bad.encode()).decode()}
+        self.assertTrue(mod.check_models_fragment(bad_env))
+
 if __name__ == "__main__":
     unittest.main()

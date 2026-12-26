@@ -1027,6 +1027,45 @@ class ProdComposeTest(unittest.TestCase):
                 self.assertIs(ok["router_backend"]["auto_routing_enabled"], True)
                 self.assertEqual(len(ok["router_backend"]["models"]), 1)
 
+    def test_prod_and_standby_config_init_strips_auto_routing_enabled(self) -> None:
+        # Wrap GNU `sed -i` for BSD sed when running locally on macOS.
+        sed_shim = (
+            'if ! sed --version >/dev/null 2>&1; then '
+            'sed() { if [ "$1" = "-i" ]; then shift; command sed -i "" "$@"; '
+            'else command sed "$@"; fi; }; fi\n'
+        )
+        fragment = (
+            "  auto_routing_enabled: false\n"
+            "    auto_routing_enabled : true\n"
+            "  models:\n"
+            "    - id: sample\n"
+            "      upstream_id: sample\n"
+        )
+        for path in (ctc.DEFAULT_PROD_COMPOSE, ctc.DEFAULT_STANDBY_COMPOSE):
+            with self.subTest(compose=path.name):
+                doc = yaml.safe_load(path.read_text())
+                script = doc["services"]["config-init"]["command"][0]
+                strip_lines = [
+                    line.strip()
+                    for line in script.splitlines()
+                    if "auto_routing_enabled" in line and "sed -i" in line
+                ]
+                self.assertEqual(len(strip_lines), 1)
+                with TemporaryDirectory() as tmp:
+                    models_path = Path(tmp) / "models.yaml"
+                    models_path.write_text(fragment)
+                    cmd = strip_lines[0].replace("/tmp/models.yaml", str(models_path))
+                    proc = subprocess.run(
+                        ["/bin/sh", "-c", sed_shim + cmd],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("dropped auto_routing_enabled", proc.stdout)
+                    self.assertEqual(
+                        models_path.read_text(),
+                        "  models:\n    - id: sample\n      upstream_id: sample\n",
+                    )
+
     def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
         old = "  image_max_concurrency: 16\n"
         for new in ("", "  image_max_concurrency: 4\n", "  image_max_concurrency: 15\n",

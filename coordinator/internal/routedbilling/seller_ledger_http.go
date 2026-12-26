@@ -213,7 +213,7 @@ func (s *Service) serveHoldSeller(w http.ResponseWriter, r *http.Request, now ti
 		case errors.Is(err, billing.ErrRoutedInvalid):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		default:
-			s.cfg.Logger.Warn().Err(err).Str("hold_id", req.HoldID).Msg("routed hold seller record failed")
+			s.cfg.Logger.Warn().Err(err).Str("hold_id", cutLogValue(req.HoldID)).Msg("routed hold seller record failed")
 			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
 		}
 		return

@@ -458,6 +458,15 @@ func (s *Server) isRoutedHoldInFlight(holdID string) bool {
 	return ok
 }
 
+// resolveRelayBinding derives the measured Relay origin and bearer key under reloadMu.
+func (m *routerBackendManager) resolveRelayBinding() (origin, apiKey string, err error) {
+	m.reloadMu.Lock()
+	baseCopy := append([]config.RouterBackendModelConfig(nil), m.baseModels...)
+	cfgCopy := m.cfg
+	m.reloadMu.Unlock()
+	return resolveMeasuredRelayBinding(cfgCopy, baseCopy)
+}
+
 func (m *routerBackendManager) currentPolicy() *RuntimePolicy {
 	if m != nil && m.policyFn != nil {
 		return m.policyFn()
@@ -3422,6 +3431,9 @@ func (s *Server) isUpstreamToWSFailoverEligibleWithPolicy(
 	if s.routerBackend == nil || r == nil || r.Context().Err() != nil {
 		return false
 	}
+	if autoRoutingContextFrom(r.Context()) != nil {
+		return false
+	}
 	if !modelCfg.AllowSpillover || isTEERoutedModel(modelCfg) {
 		return false
 	}
@@ -3648,6 +3660,9 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 			return true
 		}
 		r = r.WithContext(withFreeAccessAccountRef(r.Context(), ref))
+	}
+	if autoRoutingContextFrom(r.Context()) != nil {
+		allowWSFailover = false
 	}
 	origReqID := requestID(r)
 	wsFailoverAllowed := allowWSFailover && s.isUpstreamToWSFailoverEligibleWithPolicy(r, authn, subject, requestedPrivacy, modelCfg, p)
@@ -4037,12 +4052,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if autoCtx != nil {
 		// Pin upstream dispatch to Relay /_relay/auto with the exact resolved
 		// service slug so Coordinator admission, billing, and Relay dispatch agree.
+		// Inherit headerTimeout and zdr strictly from the matching relay target.
 		pinned := routedUpstreamTarget{
 			baseURL:       strings.TrimRight(autoCtx.RelayOrigin, "/") + "/_relay/auto",
 			apiKey:        autoCtx.RelayAPIKey,
 			upstreamID:    autoCtx.PinnedRelaySlug,
-			headerTimeout: targets[0].headerTimeout,
-			zdr:           targets[0].zdr,
+			headerTimeout: autoCtx.HeaderTimeout,
+			zdr:           autoCtx.ZDR,
 		}
 		targets = []routedUpstreamTarget{pinned}
 	}
@@ -4681,7 +4697,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// unlimited-eligible legs and re-acquire global/model slots.
 	if admitResp.UnlimitedApplied {
 		releaseSlot()
-		targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
+		if autoCtx == nil {
+			targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
+		}
 		if len(targets) == 0 {
 			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
@@ -4944,9 +4962,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			return
 		}
-		if freeAccess {
-			// The free service shares the paid model's relay base URL: its
-			// answers never move that URL's breaker or adaptive state.
+		if freeAccess || autoCtx != nil {
+			// The free service shares the paid model's relay base URL, and
+			// auto-routing shares a single /_relay/auto path across all models
+			// (Relay enforces per-leg breakers): never strike the shared URL.
 			return
 		}
 		if status == http.StatusRequestTimeout {
@@ -5014,7 +5033,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 
 	// Seller offers go first (never hedged); failures fall through below.
-	if sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
+	// Auto-routed requests must stay on /_relay/auto and never detour to sellers.
+	if autoCtx == nil && sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
 			rawBody: rawBody, remoteImageCache: remoteImageCache, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
@@ -5378,8 +5398,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		var errBody []byte
-		// Only 400/413 carry context_length_exceeded payloads; other non-failover 4xx (such as 422) pass nil errBody.
+		// Only 400/413 carry context_length_exceeded payloads; auto-routing reads 422/503 for typed auto_* errors.
 		if (attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context())) ||
+			(autoCtx != nil && (attemptResp.StatusCode == http.StatusUnprocessableEntity || attemptResp.StatusCode == http.StatusServiceUnavailable)) ||
 			attemptResp.StatusCode == http.StatusBadRequest ||
 			attemptResp.StatusCode == http.StatusRequestEntityTooLarge {
 			errBody, _ = io.ReadAll(io.LimitReader(attemptResp.Body, 64<<10))
@@ -5405,6 +5426,30 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				freeRetryAfter = freeAccessUpstreamRetryAfter(retryAfter)
 			}
 			break
+		}
+
+		if autoCtx != nil && len(errBody) > 0 &&
+			(attemptResp.StatusCode == http.StatusUnprocessableEntity || attemptResp.StatusCode == http.StatusServiceUnavailable) {
+			var env relayAutoErrorEnvelope
+			if json.Unmarshal(errBody, &env) == nil && strings.HasPrefix(strings.TrimSpace(env.Error.Code), "auto_") {
+				hadAnyAttempt = true
+				st, et, code, msg, _ := mapRelayAutoError(attemptResp.StatusCode, env)
+				if isUnlimitedTrafficClass(r.Context()) && st == http.StatusServiceUnavailable && code == "auto_no_available_offers" {
+					lastCloseReason = "unlimited_capacity_unavailable"
+					lastHTTPStatus = http.StatusServiceUnavailable
+					lastErrType = "server_error"
+					lastErrCode = "unlimited_capacity_unavailable"
+					lastErrMsg = "Service temporarily unavailable. Please try again shortly."
+				} else {
+					lastCloseReason = code
+					lastHTTPStatus = st
+					lastErrType = et
+					lastErrCode = code
+					lastErrMsg = msg
+					nonFailoverClientRejected = st >= 400 && st < 500
+				}
+				break
+			}
 		}
 
 		if attemptResp.StatusCode == http.StatusServiceUnavailable &&

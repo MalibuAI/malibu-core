@@ -656,10 +656,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if isAutoRouted {
-		if sortMode != "" {
-			r = r.WithContext(withMalibuSortMode(r.Context(), sortMode))
-		}
-		autoCands, handled := s.resolveAutoRoutingForRequest(w, r, upCtx, p, authn, subject, trustTier, sortMode, body, chat, demand)
+		autoCands, handled := s.resolveAutoRoutingForRequest(w, r, upCtx, p, authn, subject, requestedPrivacy, trustTier, sortMode, clientBody, body, chat, demand)
 		if handled {
 			return
 		}
@@ -908,6 +905,12 @@ func (s *Server) dispatchSingleModelChat(
 	}
 	fromRoutedFailover := false
 	if s.routerBackend != nil {
+		if autoRoutingContextFrom(r.Context()) != nil {
+			// Auto-routed requests always stay on the Gateway-pinned /_relay/auto path
+			// and never fall through to the WS pool.
+			s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, body, chat, demand, false, p)
+			return
+		}
 		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
 			writeServiceUnavailable(w, r, writeError)

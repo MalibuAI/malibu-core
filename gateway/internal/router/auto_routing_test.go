@@ -7,31 +7,40 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 type autoRoutingHarness struct {
-	h   http.Handler
-	srv *Server
-	cfg config.Config
-	key string
+	h        http.Handler
+	srv      *Server
+	store    *sqlite.Store
+	cfg      config.Config
+	key      string
+	relayURL string
+	otherURL string
 
-	mu             sync.Mutex
-	admits         []routedBillingAdmitRequest
-	closes         []routedBillingCloseRequest
-	resolveCalls   []map[string]any
-	resolveRefs    []string
-	resolveStatus  int
-	resolveResp    map[string]any
-	chatHeaders    []http.Header
-	chatModels     []string
-	failFirstChat  bool
-	chatCount      int
-	modelsStatus   int
-	modelsResp     map[string]any
-	modelsHitCount int
-	sseMode        bool
+	mu               sync.Mutex
+	admits           []routedBillingAdmitRequest
+	closes           []routedBillingCloseRequest
+	unlimitedApplied bool
+	unlimitedAgents  int
+	resolveCalls     []map[string]any
+	resolveRefs      []string
+	resolveStatus    int
+	resolveResp      map[string]any
+	chatHeaders      []http.Header
+	chatModels       []string
+	failFirstChat    bool
+	failChatStatus   int
+	failChatCode     string
+	chatCount        int
+	modelsStatus     int
+	modelsResp       map[string]any
+	modelsHitCount   int
+	sseMode          bool
 }
 
 func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
@@ -44,7 +53,9 @@ func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
 			"reason":             "cold-start",
 			"selector_canonical": "aa:50:cheapest",
 		},
-		modelsStatus: http.StatusOK,
+		failChatStatus: http.StatusServiceUnavailable,
+		failChatCode:   "auto_no_available_offers",
+		modelsStatus:   http.StatusOK,
 		modelsResp: map[string]any{
 			"object": "list",
 			"data": []any{
@@ -70,8 +81,10 @@ func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			e.mu.Lock()
 			e.admits = append(e.admits, req)
+			unlimited := e.unlimitedApplied
+			agents := e.unlimitedAgents
 			e.mu.Unlock()
-			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+			resp := routedBillingAdmitResponse{
 				HoldID:                    "hold-" + req.RequestID,
 				AccountID:                 req.AccountID,
 				RequestID:                 req.RequestID,
@@ -84,7 +97,13 @@ func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
 				PromptCacheHitRatePerMtok: 10,
 				CompletionRateMtok:        200,
 				GlobalMultiplierPPM:       1_000_000,
-			})
+			}
+			if unlimited {
+				resp.UnlimitedApplied = true
+				resp.UnlimitedAgents = agents
+				resp.BoundCredits = 0
+			}
+			writeJSON(w, http.StatusOK, resp)
 		case routedBillingClosePath:
 			var req routedBillingCloseRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -131,11 +150,13 @@ func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
 			e.chatCount++
 			attempt := e.chatCount
 			shouldFail := e.failFirstChat && attempt == 1
+			failSt := e.failChatStatus
+			failCode := e.failChatCode
 			sse := e.sseMode
 			e.mu.Unlock()
 			if shouldFail {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-					"error": map[string]any{"type": "server_error", "code": "auto_no_available_offers", "message": "temp down"},
+				writeJSON(w, failSt, map[string]any{
+					"error": map[string]any{"type": "server_error", "code": failCode, "message": "temp down"},
 				})
 				return
 			}
@@ -161,6 +182,14 @@ func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
 		}
 	}))
 	t.Cleanup(relaySrv.Close)
+
+	otherRelaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(otherRelaySrv.Close)
+
+	e.relayURL = relaySrv.URL
+	e.otherURL = otherRelaySrv.URL
 
 	models := []config.RouterBackendModelConfig{
 		{
@@ -201,6 +230,7 @@ func newAutoRoutingHarness(t *testing.T, enabled bool) *autoRoutingHarness {
 		}
 	}, func(s *Server) { e.srv = s })
 	e.h = h
+	e.store = store
 	e.cfg = cfg
 	e.key = createAccountAndKey(t, store, cfg, "acct_auto")
 	return e
@@ -394,10 +424,15 @@ func TestAutoRoutingZeroChargeErrorsAndTrustFilter(t *testing.T) {
 		t.Fatalf("expected 400 for selector in models[], got %d body=%s", recMulti.Code, recMulti.Body.String())
 	}
 
-	// X-Malibu-Trust: zdr restricts allowed_models sent to /v1/resolve
+	// X-Malibu-Trust: zdr restricts allowed_models sent to /v1/resolve and requires modifiers.zdr confirmation.
 	e.mu.Lock()
 	e.resolveStatus = http.StatusOK
-	e.resolveResp = map[string]any{"selected_model": "gemini-4-neon", "reason": "cold-start", "selector_canonical": "aa:50+zdr"}
+	e.resolveResp = map[string]any{
+		"selected_model":     "gemini-4-neon",
+		"reason":             "cold-start",
+		"selector_canonical": "aa:50+zdr",
+		"modifiers":          map[string]any{"zdr": true},
+	}
 	e.resolveCalls = nil
 	e.mu.Unlock()
 	recZDR := e.postChat(`{"model":"aa:50+zdr","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Malibu-Trust": "zdr"})
@@ -408,16 +443,316 @@ func TestAutoRoutingZeroChargeErrorsAndTrustFilter(t *testing.T) {
 	if len(allowed) != 1 || allowed[0] != "gemini-4-neon" {
 		t.Fatalf("expected only gemini-4-neon under zdr, got %v", allowed)
 	}
+	// Verify sanitizeAutoErrorDetails strips unknown keys and keeps allowlisted scalars.
+	if got := sanitizeAutoErrorDetails("auto_over_price_cap", map[string]any{
+		"cap_usd_per_1m": "1.50",
+		"k":              "v",
+		"nested":         map[string]any{"a": 1},
+	}); len(got) != 1 || got["cap_usd_per_1m"] != "1.50" {
+		t.Fatalf("unexpected sanitized details: %+v", got)
+	}
+}
+
+func TestAutoRoutingSelectorHelpers(t *testing.T) {
+	for _, m := range []string{
+		"auto", "malibu/auto", "malibu/auto:fastest", "auto+zdr",
+		"malibu/auto-coding+tools:cheapest", "malibu/auto-tee:fastest", "aa:50:cheapest",
+	} {
+		if !looksLikeAutoRoutingModel(m) {
+			t.Errorf("looksLikeAutoRoutingModel(%q) = false, want true", m)
+		}
+	}
+	for _, m := range []string{"deepseek/deepseek-v4.1-flash:fastest", "gpt-6.2-astra", ""} {
+		if looksLikeAutoRoutingModel(m) {
+			t.Errorf("looksLikeAutoRoutingModel(%q) = true, want false", m)
+		}
+	}
+	for _, m := range []string{"malibu/auto-tee", "malibu/auto-tee:fastest", "aa:50+tee:cheapest", "malibu/auto+tee"} {
+		if !selectorRequestsTEE(m) {
+			t.Errorf("selectorRequestsTEE(%q) = false, want true", m)
+		}
+	}
+	if selectorRequestsTEE("aa:50+teeth:cheapest") {
+		t.Errorf("selectorRequestsTEE must match full modifier tokens only")
+	}
+	zdrCases := map[string]string{
+		"malibu/auto":                "malibu/auto+zdr",
+		"malibu/auto-coding:fastest": "malibu/auto-coding+zdr:fastest",
+		"aa:50:1.50:cheapest":        "aa:50:1.50+zdr:cheapest",
+		"aa:50+zdr:fastest":          "aa:50+zdr:fastest",
+	}
+	for in, want := range zdrCases {
+		if got := enforceZDRInSelector(in); got != want {
+			t.Errorf("enforceZDRInSelector(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAutoRoutingMixedLegZDRAndCrossOriginExcluded(t *testing.T) {
+	e := newAutoRoutingHarness(t, true)
+	// Inject a mixed-leg model (non-relay ZDR + non-ZDR relay) and a cross-origin relay model.
+	extra := []config.RouterBackendModelConfig{
+		{
+			ID: "mixed/zdr-leak", UpstreamID: "zdr-leak",
+			ContextWindow: 128000, MaxOutputTokens: 4096, BaseURL: e.otherURL + "/direct", APIKey: "sk-other",
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: e.otherURL + "/direct", UpstreamID: "zdr-leak", ZDR: true},
+				{BaseURL: e.relayURL + "/_relay/mixed", UpstreamID: "zdr-leak", ZDR: false},
+			},
+		},
+		{
+			ID: "other/cross-origin", UpstreamID: "cross-origin",
+			ContextWindow: 128000, MaxOutputTokens: 4096, BaseURL: e.otherURL + "/_relay/other", APIKey: "sk-other",
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: e.otherURL + "/_relay/other", UpstreamID: "cross-origin", ZDR: true},
+			},
+		},
+	}
+	e.srv.routerBackend.reloadMu.Lock()
+	st := e.srv.routerBackend.currentState()
+	next := *st
+	next.ordered = append(append([]config.RouterBackendModelConfig(nil), st.ordered...), extra...)
+	e.srv.routerBackend.state.Store(&next)
+	e.srv.routerBackend.reloadMu.Unlock()
+
+	e.mu.Lock()
+	e.resolveStatus = http.StatusOK
+	e.resolveResp = map[string]any{
+		"selected_model":     "gemini-4-neon",
+		"reason":             "cold-start",
+		"selector_canonical": "malibu/auto+zdr:balanced",
+		"modifiers":          map[string]any{"zdr": true},
+	}
+	e.resolveCalls = nil
+	e.mu.Unlock()
+	rec := e.postChat(`{"model":"malibu/auto","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Malibu-Trust": "zdr"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := e.resolveCalls[0]["model"]; got != "malibu/auto+zdr" {
+		t.Fatalf("expected ZDR-enforced selector malibu/auto+zdr, got %v", got)
+	}
+	allowed, _ := e.resolveCalls[0]["allowed_models"].([]any)
+	if len(allowed) != 1 || allowed[0] != "gemini-4-neon" {
+		t.Fatalf("expected only gemini-4-neon, got %v", allowed)
+	}
+
+	// Missing modifiers.zdr confirmation fails closed 503 with 0 admits.
+	e.mu.Lock()
+	e.resolveResp = map[string]any{
+		"selected_model":     "gemini-4-neon",
+		"reason":             "cold-start",
+		"selector_canonical": "aa:50:balanced",
+	}
+	admitsBefore := len(e.admits)
+	e.mu.Unlock()
+	recMissing := e.postChat(`{"model":"malibu/auto","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Malibu-Trust": "zdr"})
+	if recMissing.Code != http.StatusServiceUnavailable || len(e.admits) != admitsBefore {
+		t.Fatalf("expected 503 with 0 new admits when modifiers.zdr missing, got %d body=%s", recMissing.Code, recMissing.Body.String())
+	}
+}
+
+func TestAutoRoutingTEERefusalsAndPreResolveFastFails(t *testing.T) {
+	e := newAutoRoutingHarness(t, true)
+	teeCases := []struct {
+		body string
+		hdr  map[string]string
+	}{
+		{`{"model":"malibu/auto","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Malibu-Trust": "tee"}},
+		{`{"model":"malibu/auto","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Malibu-Sort": "privacy"}},
+		{`{"model":"malibu/auto-tee","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil},
+		{`{"model":"malibu/auto-tee:fastest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil},
+		{`{"model":"aa:50+tee:cheapest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil},
+	}
+	for _, tc := range teeCases {
+		rec := e.postChat(tc.body, tc.hdr)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), privacyModeUnsatisfied) {
+			t.Fatalf("expected 400 %s for body=%s hdr=%v, got %d body=%s", privacyModeUnsatisfied, tc.body, tc.hdr, rec.Code, rec.Body.String())
+		}
+	}
+	if len(e.resolveCalls) != 0 || len(e.admits) != 0 {
+		t.Fatalf("expected 0 resolve and 0 admit calls for TEE refusals")
+	}
+
+	// WalletSession refused pre-resolve 403.
+	recWS := httptest.NewRecorder()
+	reqWS := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"aa:50","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	reqWS.Header.Set("Content-Type", "application/json")
+	demand := newDemandTelemetryState(sNowUTC(e.srv), "req-ws")
+	_, handled := e.srv.resolveAutoRoutingForRequest(
+		recWS, reqWS, reqWS.Context(), e.srv.policy(),
+		authResult{WalletSession: &walletSessionAuth{}}, usageSubject{AccountID: "acct_ws"},
+		"", trustTierStandard, "", nil, []byte(`{"model":"aa:50","messages":[{"role":"user","content":"hi"}]}`),
+		chatRequest{Model: "aa:50"}, demand,
+	)
+	if !handled || recWS.Code != http.StatusForbidden || !strings.Contains(recWS.Body.String(), "routed_model_wallet_session_forbidden") {
+		t.Fatalf("expected 403 routed_model_wallet_session_forbidden, got handled=%v status=%d body=%s", handled, recWS.Code, recWS.Body.String())
+	}
+
+	// Empty allowedSlugs due to key AllowedModels fast-fails 422 auto_excluded_by_settings with 0 resolve calls.
+	restrictedKey, summary := issueKey(t, e.store, e.cfg, "acct_auto")
+	if err := e.store.SetAPIKeyAllowedModels(t.Context(), summary.KeyID, []string{"some/unrelated-model"}, "standard", fixedNow()); err != nil {
+		t.Fatalf("SetAPIKeyAllowedModels: %v", err)
+	}
+	reqExcl := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"aa:50","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	reqExcl.Header.Set("Authorization", "Bearer "+restrictedKey)
+	reqExcl.Header.Set("Content-Type", "application/json")
+	recExcl := httptest.NewRecorder()
+	e.h.ServeHTTP(recExcl, reqExcl)
+	if recExcl.Code != http.StatusUnprocessableEntity || !strings.Contains(recExcl.Body.String(), "auto_excluded_by_settings") {
+		t.Fatalf("expected 422 auto_excluded_by_settings, got %d body=%s", recExcl.Code, recExcl.Body.String())
+	}
+	if len(e.resolveCalls) != 0 {
+		t.Fatalf("expected 0 resolve calls when allowedSlugs empty due to settings")
+	}
+
+	// Empty allowedSlugs due to open breakers fast-fails 503 auto_no_available_offers with 0 resolve calls.
+	now := e.srv.now().UTC()
+	for _, u := range []string{e.relayURL + "/_relay/claude", e.relayURL + "/_relay/gemini"} {
+		e.srv.routerBackend.recordFailure(u, now)
+		e.srv.routerBackend.recordFailure(u, now)
+	}
+	recDown := e.postChat(`{"model":"aa:50","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recDown.Code != http.StatusServiceUnavailable || !strings.Contains(recDown.Body.String(), "auto_no_available_offers") {
+		t.Fatalf("expected 503 auto_no_available_offers, got %d body=%s", recDown.Code, recDown.Body.String())
+	}
+	if len(e.resolveCalls) != 0 {
+		t.Fatalf("expected 0 resolve calls when all breakers open")
+	}
+}
+
+func sNowUTC(s *Server) time.Time { return s.now().UTC() }
+
+func TestAutoRoutingExplicitResolvePayloadAndBreakerExemption(t *testing.T) {
+	e := newAutoRoutingHarness(t, true)
+	rec := e.postChat(`{"model":"aa:50:cheapest","conversation_id":"conv-clean","allowed_model\u017f":["evil"],"extra_key":123,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	call := e.resolveCalls[0]
+	if call["conversation_id"] != "conv-clean" {
+		t.Fatalf("expected conversation_id=conv-clean, got %v", call["conversation_id"])
+	}
+	if _, leaked := call["allowed_model\u017f"]; leaked {
+		t.Fatalf("unicode-confusable key leaked to /resolve: %+v", call)
+	}
+	if _, leaked := call["extra_key"]; leaked {
+		t.Fatalf("arbitrary buyer key leaked to /resolve: %+v", call)
+	}
+
+	// Repeated 503 failures on /_relay/auto must not trip the shared /_relay/auto breaker.
+	e.mu.Lock()
+	e.failFirstChat = true
+	e.resolveResp = map[string]any{
+		"selected_model":     "claude-sonnet-5.5",
+		"reason":             "cold-start",
+		"selector_canonical": "aa:50:cheapest",
+	}
+	e.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		e.mu.Lock()
+		e.chatCount = 0
+		e.mu.Unlock()
+		_ = e.postChat(`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	}
+	if e.srv.routerBackend.breakerOpen(e.relayURL+"/_relay/auto", e.srv.now().UTC()) {
+		t.Fatalf("shared /_relay/auto breaker must not open on auto-routed failures")
+	}
+
+	// Relay 422 auto_over_price_cap on dispatch surfaces cleanly.
+	e.mu.Lock()
+	e.chatCount = 0
+	e.failFirstChat = true
+	e.failChatStatus = http.StatusUnprocessableEntity
+	e.failChatCode = "auto_over_price_cap"
+	e.mu.Unlock()
+	rec422 := e.postChat(`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec422.Code != http.StatusUnprocessableEntity || !strings.Contains(rec422.Body.String(), "auto_over_price_cap") {
+		t.Fatalf("expected 422 auto_over_price_cap, got %d body=%s", rec422.Code, rec422.Body.String())
+	}
+}
+
+func TestAutoRoutingUnlimitedAndEarlySSEHeaders(t *testing.T) {
+	e := newAutoRoutingHarness(t, true)
+	e.mu.Lock()
+	e.unlimitedApplied = true
+	e.unlimitedAgents = 2
+	e.sseMode = true
+	e.mu.Unlock()
+	rec := e.postChat(`{"model":"aa:50:cheapest","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlimited auto status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := e.chatHeaders[0].Get(autoPinnedModelHeader); got != "claude-sonnet-5.5" {
+		t.Fatalf("expected pinned header claude-sonnet-5.5, got %q", got)
+	}
+	if got := e.chatHeaders[0].Get(trafficClassHeader); got != trafficClassUnlimited {
+		t.Fatalf("expected traffic class unlimited, got %q", got)
+	}
+	if got := rec.Header().Get(autoModelHeader); got != "claude-sonnet-5.5" {
+		t.Fatalf("expected X-Malibu-Auto-Model=claude-sonnet-5.5, got %q", got)
+	}
+	if got := rec.Header().Get(autoReasonHeader); got != "cold-start" {
+		t.Fatalf("expected X-Malibu-Auto-Reason=cold-start, got %q", got)
+	}
+
+	// Verify earlySSEHold.commit() stamps X-Malibu-Auto-* headers before WriteHeader(200).
+	rw := httptest.NewRecorder()
+	ctx := withAutoRoutingContext(t.Context(), &autoRoutingContext{
+		PublicModelID: "claude-sonnet-5.5",
+		Reason:        "incumbent",
+	})
+	hold := &earlySSEHold{w: rw, ctx: ctx}
+	hold.commit()
+	if got := rw.Header().Get(autoModelHeader); got != "claude-sonnet-5.5" {
+		t.Fatalf("earlySSE X-Malibu-Auto-Model=%q, want claude-sonnet-5.5", got)
+	}
+	if got := rw.Header().Get(autoReasonHeader); got != "incumbent" {
+		t.Fatalf("earlySSE X-Malibu-Auto-Reason=%q, want incumbent", got)
+	}
+
+	// Relay 503 auto_no_available_offers under Unlimited maps to 503 unlimited_capacity_unavailable.
+	e.mu.Lock()
+	e.chatCount = 0
+	e.failFirstChat = true
+	e.failChatStatus = http.StatusServiceUnavailable
+	e.failChatCode = "auto_no_available_offers"
+	e.resolveResp = map[string]any{
+		"selected_model":     "claude-sonnet-5.5",
+		"reason":             "cold-start",
+		"selector_canonical": "aa:50:cheapest",
+	}
+	e.mu.Unlock()
+	rec503 := e.postChat(`{"model":"aa:50:cheapest","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec503.Code != http.StatusServiceUnavailable || !strings.Contains(rec503.Body.String(), "unlimited_capacity_unavailable") {
+		t.Fatalf("expected 503 unlimited_capacity_unavailable, got %d body=%s", rec503.Code, rec503.Body.String())
+	}
 }
 
 func TestAutoRoutingModelsCacheAndFailSoft(t *testing.T) {
 	e := newAutoRoutingHarness(t, true)
+	// Invalid/non-malibu/auto preset IDs are filtered out.
+	e.mu.Lock()
+	e.modelsResp = map[string]any{
+		"object": "list",
+		"data": []any{
+			map[string]any{"id": "malibu/auto", "object": "model", "owned_by": "malibu", "auto_routing_preset": true, "selector_target": "aa:45:balanced"},
+			map[string]any{"id": "evil/auto", "object": "model", "owned_by": "malibu", "auto_routing_preset": true, "selector_target": "aa:45:balanced"},
+			map[string]any{"id": "malibu/auto BAD!", "object": "model", "owned_by": "malibu", "auto_routing_preset": true, "selector_target": "aa:45:balanced"},
+		},
+	}
+	e.mu.Unlock()
 	body1 := map[string]any{"data": []any{}}
 	e.srv.mergeRouterBackendModels(body1, "", false)
 	found := false
 	for _, raw := range body1["data"].([]any) {
-		if m, ok := raw.(map[string]any); ok && m["id"] == "malibu/auto" {
-			found = true
+		if m, ok := raw.(map[string]any); ok {
+			if m["id"] == "malibu/auto" {
+				found = true
+			}
+			if m["id"] == "evil/auto" || m["id"] == "malibu/auto BAD!" {
+				t.Fatalf("invalid preset leaked into /v1/models: %+v", m)
+			}
 		}
 	}
 	if !found {
@@ -436,5 +771,16 @@ func TestAutoRoutingModelsCacheAndFailSoft(t *testing.T) {
 		if m, ok := raw.(map[string]any); ok && m["id"] == "malibu/auto" {
 			t.Fatalf("demo caller must not see malibu/auto")
 		}
+	}
+
+	// Failure backoff: 500 from Relay prevents immediate re-fetch for 10s.
+	e2 := newAutoRoutingHarness(t, true)
+	e2.mu.Lock()
+	e2.modelsStatus = http.StatusInternalServerError
+	e2.mu.Unlock()
+	e2.srv.mergeRouterBackendModels(map[string]any{"data": []any{}}, "", false)
+	e2.srv.mergeRouterBackendModels(map[string]any{"data": []any{}}, "", false)
+	if e2.modelsHitCount != 1 {
+		t.Fatalf("expected 1 Relay /models fetch during failure backoff, got %d", e2.modelsHitCount)
 	}
 }

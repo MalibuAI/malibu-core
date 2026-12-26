@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -26,10 +27,13 @@ const (
 	autoRoutingDefaultResolveTimeout = 1500 * time.Millisecond
 	autoRoutingModelsFetchTimeout    = 800 * time.Millisecond
 	autoRoutingModelsCacheTTL        = 30 * time.Second
+	autoRoutingModelsFailureBackoff  = 10 * time.Second
 	autoRoutingModelsStaleMaxAge     = 5 * time.Minute
 	autoRoutingMaxResponseBytes      = 64 << 10
 	autoRoutingMaxAllowedModels      = 512
 	autoRoutingMaxConvIDBytes        = 256
+	autoRoutingMaxPresets            = 16
+	autoRoutingMaxSelectorTargetLen  = 128
 )
 
 var autoRoutingPresetIDs = map[string]bool{
@@ -60,6 +64,29 @@ var autoRoutingKnownReasons = map[string]bool{
 	"failover":      true,
 }
 
+var autoPresetIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9/._-]{0,63}$`)
+
+var autoAllowedDetailKeysByCode = map[string]map[string]bool{
+	"auto_model_not_calibrated": {
+		"metric": true,
+	},
+	"auto_no_model_in_range": {
+		"metric":              true,
+		"floor":               true,
+		"max_available_score": true,
+	},
+	"auto_over_price_cap": {
+		"cap_usd_per_1m":                true,
+		"cheapest_qualifying_model":     true,
+		"cheapest_effective_usd_per_1m": true,
+	},
+	"auto_excluded_by_settings": {
+		"metric":         true,
+		"floor":          true,
+		"excluded_count": true,
+	},
+}
+
 type autoRoutingContextKey struct{}
 
 // autoRoutingContext carries the Gateway-validated Layer 2 resolution from
@@ -73,6 +100,15 @@ type autoRoutingContext struct {
 	RelayOrigin       string
 	RelayAPIKey       string
 	PublicModelID     string
+	HeaderTimeout     time.Duration
+	ZDR               bool
+}
+
+type autoAllowedModelEntry struct {
+	cfg           config.RouterBackendModelConfig
+	relaySlug     string
+	headerTimeout time.Duration
+	zdr           bool
 }
 
 func withAutoRoutingContext(ctx context.Context, ac *autoRoutingContext) context.Context {
@@ -101,12 +137,39 @@ func (s *Server) autoRoutingResolveTimeout() time.Duration {
 	return autoRoutingDefaultResolveTimeout
 }
 
+func autoSelectorPresetBase(low string) string {
+	end := len(low)
+	if idx := strings.IndexByte(low, '+'); idx != -1 && idx < end {
+		end = idx
+	}
+	if idx := strings.IndexByte(low, ':'); idx != -1 && idx < end {
+		end = idx
+	}
+	return low[:end]
+}
+
+func hasSelectorModifier(low, mod string) bool {
+	needle := "+" + mod
+	offset := 0
+	for {
+		idx := strings.Index(low[offset:], needle)
+		if idx == -1 {
+			return false
+		}
+		after := offset + idx + len(needle)
+		if after == len(low) || low[after] == '+' || low[after] == ':' {
+			return true
+		}
+		offset += idx + 1
+	}
+}
+
 func looksLikeAutoRoutingModel(model string) bool {
 	low := strings.ToLower(strings.TrimSpace(model))
 	if low == "" {
 		return false
 	}
-	if autoRoutingPresetIDs[low] {
+	if autoRoutingPresetIDs[autoSelectorPresetBase(low)] {
 		return true
 	}
 	for _, prefix := range autoRoutingMetricPrefixes {
@@ -117,15 +180,29 @@ func looksLikeAutoRoutingModel(model string) bool {
 	return false
 }
 
-func validAutoRoutingReason(r string) bool {
-	return autoRoutingKnownReasons[strings.TrimSpace(r)]
+func selectorRequestsTEE(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	return autoSelectorPresetBase(low) == "malibu/auto-tee" || hasSelectorModifier(low, "tee")
 }
 
-func autoRoutingRelaySlug(m config.RouterBackendModelConfig) string {
-	if u := strings.TrimSpace(m.UpstreamID); u != "" {
-		return u
+// enforceZDRInSelector ensures X-Malibu-Trust: zdr is enforced inside Relay's
+// Layer 2 selector, not just Gateway's allowed_models list.
+func enforceZDRInSelector(model string) string {
+	trimmed := strings.TrimSpace(model)
+	low := strings.ToLower(trimmed)
+	if autoSelectorPresetBase(low) == "malibu/auto-zdr" || hasSelectorModifier(low, "zdr") {
+		return trimmed
 	}
-	return strings.TrimSpace(m.ID)
+	for _, obj := range []string{":cheapest", ":balanced", ":fastest"} {
+		if strings.HasSuffix(low, obj) {
+			return trimmed[:len(trimmed)-len(obj)] + "+zdr" + trimmed[len(trimmed)-len(obj):]
+		}
+	}
+	return trimmed + "+zdr"
+}
+
+func validAutoRoutingReason(r string) bool {
+	return autoRoutingKnownReasons[strings.TrimSpace(r)]
 }
 
 func autoRoutingPublicModelID(m config.RouterBackendModelConfig) string {
@@ -168,7 +245,7 @@ func extractAutoConversationIDFromBody(rawBody []byte) (string, bool, bool) {
 }
 
 // stampAutoRoutingResponseHeaders emits buyer-visible X-Malibu-Auto-* headers
-// after a 2xx pinned auto-routing response.
+// after a 2xx pinned auto-routing response (or earlySSE commit).
 func stampAutoRoutingResponseHeaders(dst, upstream http.Header, ac *autoRoutingContext) {
 	if dst == nil || ac == nil {
 		return
@@ -188,33 +265,29 @@ func stampAutoRoutingResponseHeaders(dst, upstream http.Header, ac *autoRoutingC
 }
 
 func (s *Server) autoRoutingRelayBinding() (origin, apiKey string, err error) {
-	return resolveMeasuredRelayBinding(s.cfg.RouterBackend, s.routerBackend.baseModels)
+	return s.routerBackend.resolveRelayBinding()
 }
 
+// autoRoutingAllowedRelayModels filters Gateway models strictly to legs on the
+// measured Relay origin before applying trust, breaker, and slug extraction.
 func (s *Server) autoRoutingAllowedRelayModels(
+	origin string,
 	p *RuntimePolicy,
 	authn authResult,
 	trustTier string,
-	sortMode string,
 	now time.Time,
-) (allowedSlugs []string, bySlug map[string]config.RouterBackendModelConfig, anyExcluded bool) {
+) (allowedSlugs []string, bySlug map[string]autoAllowedModelEntry, anyExcluded bool) {
 	st := s.routerBackend.currentState()
 	if st == nil {
 		return nil, nil, false
 	}
-	bySlug = make(map[string]config.RouterBackendModelConfig, len(st.ordered))
+	bySlug = make(map[string]autoAllowedModelEntry, len(st.ordered))
 	var keyAllow []string
 	if authn.Bearer != nil {
 		keyAllow = authn.Bearer.AllowedModels
 	}
 	for _, m := range st.ordered {
-		if m.FreeAccess {
-			continue
-		}
-		if isSealedStaticModel(m) {
-			continue
-		}
-		if s.routerBackend.allBreakersOpen(m, now) {
+		if m.FreeAccess || isSealedStaticModel(m) {
 			continue
 		}
 		if len(keyAllow) > 0 && !keyModelAllowedWithPolicy(keyAllow, m.ID, p) {
@@ -222,42 +295,61 @@ func (s *Server) autoRoutingAllowedRelayModels(
 			continue
 		}
 		rawTargets := s.routerBackend.upstreamsFor(m)
-		hasRelayTarget := false
+		relayTargets := make([]routedUpstreamTarget, 0, len(rawTargets))
 		for _, t := range rawTargets {
-			if isStrictRelayPathURL(t.baseURL) {
-				hasRelayTarget = true
-				break
+			if !isStrictRelayPathURL(t.baseURL) {
+				continue
 			}
+			legOrigin, err := urlOriginString(t.baseURL)
+			if err != nil || legOrigin != origin {
+				continue
+			}
+			relayTargets = append(relayTargets, t)
 		}
-		if !hasRelayTarget {
+		if len(relayTargets) == 0 {
 			continue
 		}
 		if trustTier != trustTierStandard {
-			if _, ok := s.trustTargets(trustTier, m, rawTargets); !ok {
+			trusted, ok := s.trustTargets(trustTier, m, relayTargets)
+			if !ok || len(trusted) == 0 {
 				anyExcluded = true
 				continue
 			}
+			relayTargets = trusted
 		}
-		if sortMode == sortModePrivacy {
-			if !s.cfg.Features.EHBP.Enabled || len(privacyTargets(m, rawTargets)) == 0 {
-				anyExcluded = true
-				continue
+		var chosen *routedUpstreamTarget
+		for i := range relayTargets {
+			if !s.routerBackend.breakerOpen(relayTargets[i].baseURL, now) &&
+				!s.routerBackend.rateLimitCooldownOpen(relayTargets[i].baseURL, now) {
+				chosen = &relayTargets[i]
+				break
 			}
 		}
-		slug := autoRoutingRelaySlug(m)
+		if chosen == nil {
+			continue
+		}
+		slug := strings.TrimSpace(chosen.upstreamID)
+		if slug == "" {
+			slug = strings.TrimSpace(m.ID)
+		}
 		if slug == "" || len(slug) > 128 {
 			continue
 		}
 		if _, exists := bySlug[slug]; exists {
 			continue
 		}
-		bySlug[slug] = m
+		bySlug[slug] = autoAllowedModelEntry{
+			cfg:           m,
+			relaySlug:     slug,
+			headerTimeout: chosen.headerTimeout,
+			zdr:           chosen.zdr,
+		}
 		allowedSlugs = append(allowedSlugs, slug)
 	}
 	sort.Strings(allowedSlugs)
 	if len(allowedSlugs) > autoRoutingMaxAllowedModels {
 		allowedSlugs = allowedSlugs[:autoRoutingMaxAllowedModels]
-		trimmed := make(map[string]config.RouterBackendModelConfig, len(allowedSlugs))
+		trimmed := make(map[string]autoAllowedModelEntry, len(allowedSlugs))
 		for _, slug := range allowedSlugs {
 			trimmed[slug] = bySlug[slug]
 		}
@@ -266,11 +358,25 @@ func (s *Server) autoRoutingAllowedRelayModels(
 	return allowedSlugs, bySlug, anyExcluded
 }
 
+type relayAutoResolveRequest struct {
+	Model               string          `json:"model"`
+	Messages            json.RawMessage `json:"messages"`
+	Tools               json.RawMessage `json:"tools,omitempty"`
+	MaxTokens           json.RawMessage `json:"max_tokens,omitempty"`
+	MaxCompletionTokens json.RawMessage `json:"max_completion_tokens,omitempty"`
+	Stream              json.RawMessage `json:"stream,omitempty"`
+	ConversationID      string          `json:"conversation_id,omitempty"`
+	AllowedModels       []string        `json:"allowed_models"`
+}
+
 type relayAutoResolveResponse struct {
 	SelectedModel     string `json:"selected_model"`
 	FallbackModel     string `json:"fallback_model"`
 	Reason            string `json:"reason"`
 	SelectorCanonical string `json:"selector_canonical"`
+	Modifiers         struct {
+		ZDR bool `json:"zdr"`
+	} `json:"modifiers"`
 }
 
 type relayAutoErrorEnvelope struct {
@@ -283,19 +389,44 @@ type relayAutoErrorEnvelope struct {
 	} `json:"error"`
 }
 
+func sanitizeAutoErrorDetails(code string, raw map[string]any) map[string]any {
+	allow := autoAllowedDetailKeysByCode[code]
+	if len(allow) == 0 || len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(allow))
+	for k, v := range raw {
+		if !allow[k] {
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			if len(val) <= 128 && !strings.ContainsAny(val, "\r\n\x00") {
+				out[k] = val
+			}
+		case float64, int, int64, bool:
+			out[k] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func mapRelayAutoError(httpStatus int, raw relayAutoErrorEnvelope) (status int, errType, code, msg string, details map[string]any) {
 	c := strings.TrimSpace(raw.Error.Code)
 	switch c {
 	case "auto_invalid_selector":
-		return http.StatusBadRequest, "invalid_request_error", c, "Invalid auto-routing selector or preset", raw.Error.Details
+		return http.StatusBadRequest, "invalid_request_error", c, "Invalid auto-routing selector or preset", nil
 	case "auto_model_not_calibrated":
-		return http.StatusUnprocessableEntity, "invalid_request_error", c, "Requested auto-routing metric is not calibrated", raw.Error.Details
+		return http.StatusUnprocessableEntity, "invalid_request_error", c, "Requested auto-routing metric is not calibrated", sanitizeAutoErrorDetails(c, raw.Error.Details)
 	case "auto_no_model_in_range":
-		return http.StatusUnprocessableEntity, "invalid_request_error", c, "No calibrated models satisfy the requested intelligence floor", raw.Error.Details
+		return http.StatusUnprocessableEntity, "invalid_request_error", c, "No calibrated models satisfy the requested intelligence floor", sanitizeAutoErrorDetails(c, raw.Error.Details)
 	case "auto_over_price_cap":
-		return http.StatusUnprocessableEntity, "invalid_request_error", c, "No qualifying model fits within the requested price cap", raw.Error.Details
+		return http.StatusUnprocessableEntity, "invalid_request_error", c, "No qualifying model fits within the requested price cap", sanitizeAutoErrorDetails(c, raw.Error.Details)
 	case "auto_excluded_by_settings":
-		return http.StatusUnprocessableEntity, "invalid_request_error", c, "All qualifying models are excluded by account or key settings", raw.Error.Details
+		return http.StatusUnprocessableEntity, "invalid_request_error", c, "All qualifying models are excluded by account or key settings", sanitizeAutoErrorDetails(c, raw.Error.Details)
 	case "auto_no_available_offers":
 		st := http.StatusServiceUnavailable
 		et := "server_error"
@@ -303,7 +434,7 @@ func mapRelayAutoError(httpStatus int, raw relayAutoErrorEnvelope) (status int, 
 			st = http.StatusUnprocessableEntity
 			et = "invalid_request_error"
 		}
-		return st, et, c, "No healthy models currently satisfy this selector", raw.Error.Details
+		return st, et, c, "No healthy models currently satisfy this selector", nil
 	case "auto_model_index_unavailable":
 		return http.StatusServiceUnavailable, "server_error", c, "Auto-routing benchmark index is temporarily unavailable", nil
 	case "auto_routing_disabled":
@@ -322,7 +453,7 @@ func writeAutoRoutingError(w http.ResponseWriter, status int, errType, code, msg
 		writeError(w, status, errType, code, msg)
 		return
 	}
-	retryable := gatewayRetryable(code)
+	retryable := status == http.StatusServiceUnavailable && gatewayRetryable(code)
 	setGatewayRetryAfter(w, status, code, retryable)
 	payload := map[string]any{
 		"message":   msg,
@@ -388,8 +519,10 @@ func (s *Server) resolveAutoRoutingForRequest(
 	p *RuntimePolicy,
 	authn authResult,
 	subject usageSubject,
+	requestedPrivacy string,
 	trustTier string,
 	sortMode string,
+	clientBody []byte,
 	body []byte,
 	chat chatRequest,
 	demand *demandTelemetryState,
@@ -399,10 +532,32 @@ func (s *Server) resolveAutoRoutingForRequest(
 		writeError(w, http.StatusForbidden, "permission_error", "auto_excluded_by_settings", "Auto-routing selectors require an authenticated account")
 		return nil, true
 	}
-	if len(chat.Candidates) > 1 || len(chat.Models) > 1 {
+	if authn.WalletSession != nil {
+		demand.markGatewayFailure(http.StatusForbidden, "routed_model_wallet_session_forbidden")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions cannot access auto-routing selectors")
+		return nil, true
+	}
+	if ref := s.routedLaneRefusalForWithPolicy(r, subject.AccountID, requestedPrivacy, false, p); ref != nil {
+		demand.markGatewayFailure(ref.status, ref.code)
+		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
+		return nil, true
+	}
+	if len(chat.Candidates) > 1 {
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Auto-routing selectors cannot be combined with a models fallback array")
 		return nil, true
+	}
+	selectorModel := strings.TrimSpace(chat.Model)
+	if selectorModel == "" && len(chat.Candidates) == 1 {
+		selectorModel = strings.TrimSpace(chat.Candidates[0])
+	}
+	if trustTier == trustTierTEE || sortMode == sortModePrivacy || selectorRequestsTEE(selectorModel) {
+		demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+		writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "Auto-routing does not support attested TEE sealed routing")
+		return nil, true
+	}
+	if trustTier == trustTierZDR {
+		selectorModel = enforceZDRInSelector(selectorModel)
 	}
 	if authn.Bearer != nil {
 		if err := s.syncKeyAllowedModels(r.Context(), authn.Bearer, requestID(r)); err != nil {
@@ -411,6 +566,9 @@ func (s *Server) resolveAutoRoutingForRequest(
 		}
 	}
 	convID, hasConvID, convOK := extractAutoConversationIDFromBody(body)
+	if !hasConvID && len(clientBody) > 0 {
+		convID, hasConvID, convOK = extractAutoConversationIDFromBody(clientBody)
+	}
 	if hasConvID && !convOK {
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid conversation_id")
@@ -423,18 +581,34 @@ func (s *Server) resolveAutoRoutingForRequest(
 		writeError(w, http.StatusServiceUnavailable, "server_error", "auto_routing_unavailable", "Auto-routing is temporarily unavailable")
 		return nil, true
 	}
-	allowedSlugs, bySlug, _ := s.autoRoutingAllowedRelayModels(p, authn, trustTier, sortMode, s.now().UTC())
-	var payloadMap map[string]any
-	if err := json.Unmarshal(body, &payloadMap); err != nil || payloadMap == nil {
+	allowedSlugs, bySlug, anyExcluded := s.autoRoutingAllowedRelayModels(origin, p, authn, trustTier, s.now().UTC())
+	if len(allowedSlugs) == 0 {
+		if anyExcluded {
+			demand.markGatewayFailure(http.StatusUnprocessableEntity, "auto_excluded_by_settings")
+			writeError(w, http.StatusUnprocessableEntity, "invalid_request_error", "auto_excluded_by_settings", "All qualifying models are excluded by account or key settings")
+			return nil, true
+		}
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "auto_no_available_offers")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "auto_no_available_offers", "No healthy models currently satisfy this selector")
+		return nil, true
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Malformed JSON request body")
 		return nil, true
 	}
-	if allowedSlugs == nil {
-		allowedSlugs = []string{}
+	reqPayload := relayAutoResolveRequest{
+		Model:               selectorModel,
+		Messages:            fields["messages"],
+		Tools:               fields["tools"],
+		MaxTokens:           fields["max_tokens"],
+		MaxCompletionTokens: fields["max_completion_tokens"],
+		Stream:              fields["stream"],
+		ConversationID:      convID,
+		AllowedModels:       allowedSlugs,
 	}
-	payloadMap["allowed_models"] = allowedSlugs
-	resolveBody, err := json.Marshal(payloadMap)
+	resolveBody, err := json.Marshal(reqPayload)
 	if err != nil {
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Could not encode auto-routing request")
@@ -457,7 +631,13 @@ func (s *Server) resolveAutoRoutingForRequest(
 		writeAutoRoutingError(w, st, et, code, msg, details)
 		return nil, true
 	}
-	primaryCfg, ok := bySlug[strings.TrimSpace(resolved.SelectedModel)]
+	if trustTier == trustTierZDR && !resolved.Modifiers.ZDR {
+		slog.Warn("auto-routing resolve did not confirm ZDR modifier", "request_id", requestID(r))
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "auto_routing_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "auto_routing_unavailable", "Auto-routing is temporarily unavailable")
+		return nil, true
+	}
+	primaryEntry, ok := bySlug[strings.TrimSpace(resolved.SelectedModel)]
 	if !ok || !validAutoRoutingReason(resolved.Reason) || strings.TrimSpace(resolved.SelectorCanonical) == "" {
 		slog.Warn("auto-routing resolve returned unmapped or invalid model",
 			"request_id", requestID(r), "selected_model", resolved.SelectedModel, "reason", resolved.Reason)
@@ -467,33 +647,37 @@ func (s *Server) resolveAutoRoutingForRequest(
 	}
 	out := []resolvedChatCandidate{
 		{
-			rawModel: chat.Model,
-			model:    primaryCfg.ID,
+			rawModel: selectorModel,
+			model:    primaryEntry.cfg.ID,
 			auto: &autoRoutingContext{
 				SelectorCanonical: strings.TrimSpace(resolved.SelectorCanonical),
-				PinnedRelaySlug:   strings.TrimSpace(resolved.SelectedModel),
+				PinnedRelaySlug:   primaryEntry.relaySlug,
 				Reason:            strings.TrimSpace(resolved.Reason),
 				ConversationID:    convID,
 				RelayOrigin:       origin,
 				RelayAPIKey:       apiKey,
-				PublicModelID:     autoRoutingPublicModelID(primaryCfg),
+				PublicModelID:     autoRoutingPublicModelID(primaryEntry.cfg),
+				HeaderTimeout:     primaryEntry.headerTimeout,
+				ZDR:               primaryEntry.zdr,
 			},
 		},
 	}
 	fbSlug := strings.TrimSpace(resolved.FallbackModel)
-	if fbSlug != "" && fbSlug != strings.TrimSpace(resolved.SelectedModel) {
-		if fbCfg, exists := bySlug[fbSlug]; exists && fbCfg.ID != primaryCfg.ID {
+	if fbSlug != "" && fbSlug != primaryEntry.relaySlug {
+		if fbEntry, exists := bySlug[fbSlug]; exists && fbEntry.cfg.ID != primaryEntry.cfg.ID {
 			out = append(out, resolvedChatCandidate{
-				rawModel: chat.Model,
-				model:    fbCfg.ID,
+				rawModel: selectorModel,
+				model:    fbEntry.cfg.ID,
 				auto: &autoRoutingContext{
 					SelectorCanonical: strings.TrimSpace(resolved.SelectorCanonical),
-					PinnedRelaySlug:   fbSlug,
+					PinnedRelaySlug:   fbEntry.relaySlug,
 					Reason:            "failover",
 					ConversationID:    convID,
 					RelayOrigin:       origin,
 					RelayAPIKey:       apiKey,
-					PublicModelID:     autoRoutingPublicModelID(fbCfg),
+					PublicModelID:     autoRoutingPublicModelID(fbEntry.cfg),
+					HeaderTimeout:     fbEntry.headerTimeout,
+					ZDR:               fbEntry.zdr,
 				},
 			})
 		}
@@ -507,10 +691,11 @@ type autoModelsCacheEntry struct {
 }
 
 type autoModelsCacheState struct {
-	mu        sync.Mutex
-	fetching  bool
-	fetchedAt time.Time
-	entries   []autoModelsCacheEntry
+	mu          sync.Mutex
+	fetching    bool
+	fetchedAt   time.Time
+	nextRetryAt time.Time
+	entries     []autoModelsCacheEntry
 }
 
 func (s *Server) fetchRelayAutoModels(ctx context.Context, origin, apiKey string) ([]autoModelsCacheEntry, error) {
@@ -546,15 +731,22 @@ func (s *Server) fetchRelayAutoModels(ctx context.Context, origin, apiKey string
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
 	}
-	out := make([]autoModelsCacheEntry, 0, len(parsed.Data))
+	out := make([]autoModelsCacheEntry, 0, min(len(parsed.Data), autoRoutingMaxPresets))
 	for _, item := range parsed.Data {
+		if len(out) >= autoRoutingMaxPresets {
+			break
+		}
 		id := strings.TrimSpace(item.ID)
-		if !item.AutoRoutingPreset || !strings.HasPrefix(id, "malibu/auto") || len(id) > 64 {
+		if !item.AutoRoutingPreset || !strings.HasPrefix(id, "malibu/auto") || !autoPresetIDPattern.MatchString(id) {
 			continue
+		}
+		target := strings.TrimSpace(item.SelectorTarget)
+		if len(target) > autoRoutingMaxSelectorTargetLen || strings.ContainsAny(target, "\r\n\x00") {
+			target = ""
 		}
 		out = append(out, autoModelsCacheEntry{
 			ID:             id,
-			SelectorTarget: strings.TrimSpace(item.SelectorTarget),
+			SelectorTarget: target,
 		})
 	}
 	return out, nil
@@ -568,7 +760,8 @@ func (s *Server) autoRoutingModelEntries(created int64, isDemo bool, seenExactLo
 	cache := &s.autoModelsCache
 	cache.mu.Lock()
 	fresh := !cache.fetchedAt.IsZero() && now.Sub(cache.fetchedAt) < autoRoutingModelsCacheTTL
-	if fresh || cache.fetching {
+	backingOff := !cache.nextRetryAt.IsZero() && now.Before(cache.nextRetryAt)
+	if fresh || backingOff || cache.fetching {
 		var snapshot []autoModelsCacheEntry
 		if !cache.fetchedAt.IsZero() && now.Sub(cache.fetchedAt) < autoRoutingModelsStaleMaxAge {
 			snapshot = append([]autoModelsCacheEntry(nil), cache.entries...)
@@ -583,26 +776,32 @@ func (s *Server) autoRoutingModelEntries(created int64, isDemo bool, seenExactLo
 	}
 	cache.mu.Unlock()
 
-	origin, apiKey, bindErr := s.autoRoutingRelayBinding()
+	var fetchSucceeded bool
 	var fetched []autoModelsCacheEntry
-	var fetchErr error
-	if bindErr != nil {
-		fetchErr = bindErr
-	} else {
-		fetched, fetchErr = s.fetchRelayAutoModels(context.Background(), origin, apiKey)
-	}
-
-	cache.mu.Lock()
-	cache.fetching = false
-	if fetchErr == nil {
-		cache.entries = fetched
-		cache.fetchedAt = now
-		snapshot := append([]autoModelsCacheEntry(nil), fetched...)
+	defer func() {
+		cache.mu.Lock()
+		cache.fetching = false
+		if fetchSucceeded {
+			cache.entries = fetched
+			cache.fetchedAt = now
+			cache.nextRetryAt = time.Time{}
+		} else {
+			cache.nextRetryAt = now.Add(autoRoutingModelsFailureBackoff)
+		}
 		cache.mu.Unlock()
-		return formatAutoModelEntries(snapshot, created, seenExactLower)
+	}()
+
+	origin, apiKey, bindErr := s.autoRoutingRelayBinding()
+	if bindErr != nil {
+		return formatAutoModelEntries(stale, created, seenExactLower)
 	}
-	cache.mu.Unlock()
-	return formatAutoModelEntries(stale, created, seenExactLower)
+	var fetchErr error
+	fetched, fetchErr = s.fetchRelayAutoModels(context.Background(), origin, apiKey)
+	if fetchErr != nil {
+		return formatAutoModelEntries(stale, created, seenExactLower)
+	}
+	fetchSucceeded = true
+	return formatAutoModelEntries(fetched, created, seenExactLower)
 }
 
 func formatAutoModelEntries(entries []autoModelsCacheEntry, created int64, seenExactLower map[string]bool) []map[string]any {

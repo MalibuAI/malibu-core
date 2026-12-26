@@ -3390,7 +3390,7 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 var gatewayRetryableByCode = map[string]bool{
 	// Layer 2 cross-model auto-routing transient/availability codes.
 	"auto_no_available_offers": true, "auto_model_index_unavailable": true,
-	"auto_routing_disabled": true, "auto_routing_shadow_only": true, "auto_routing_unavailable": true,
+	"auto_routing_unavailable": true,
 	// Gated keys: per-account concurrency limit.
 	"gated_key_concurrency_limit": true,
 	// Gated keys: tee-router's safety check briefly unavailable.
@@ -3525,6 +3525,7 @@ var gatewayPermanentCodes = map[string]bool{
 	// Layer 2 cross-model auto-routing selector/policy refusals.
 	"auto_invalid_selector": true, "auto_model_not_calibrated": true, "auto_no_model_in_range": true,
 	"auto_over_price_cap": true, "auto_excluded_by_settings": true,
+	"auto_routing_disabled": true, "auto_routing_shadow_only": true,
 	// Gated keys: route allowlist and refusals.
 	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.

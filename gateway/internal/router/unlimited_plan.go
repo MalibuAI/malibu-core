@@ -542,6 +542,7 @@ func (e *earlySSEHold) commit() {
 		return
 	}
 	e.committed = true
+	stampAutoRoutingResponseHeaders(e.w.Header(), nil, autoRoutingContextFrom(e.ctx))
 	if e.adapter != nil {
 		_ = e.adapter.startEarlySSEKeepalive()
 		markRoutedWriteTrackerCommitted(e.w)

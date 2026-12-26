@@ -525,7 +525,7 @@ SELECT created_at_utc FROM prepaid_stripe_payments WHERE account_id = ?1`, accou
 			return "", err
 		}
 	}
-	rows, err := conn.QueryContext(ctx, `SELECT created_at_utc FROM plan_fee_charges WHERE account_id = ?`, account)
+	rows, err := conn.QueryContext(ctx, `SELECT created_at_utc FROM plan_fee_charges WHERE account_id = ? AND funding <> 'operator_grant'`, account)
 	if err != nil {
 		return "", fmt.Errorf("partner: prior fees: %w", err)
 	}

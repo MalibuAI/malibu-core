@@ -354,7 +354,7 @@ func hasPriorPurchaseTx(ctx context.Context, q allowanceDB, accountID string) (b
 		EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
 		OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')
 		OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
-		OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+		OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND funding <> 'operator_grant')
 		OR EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE account_id = ?1 AND charge_id > 0)`, accountID)
 }
 

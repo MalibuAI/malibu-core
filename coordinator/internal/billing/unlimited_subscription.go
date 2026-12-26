@@ -177,7 +177,7 @@ func (s *Store) ensureUnlimitedPlanFunding(ctx context.Context) error {
 		if has, err := hasRow(ctx, conn, "chk funding", `SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_fee_charges') WHERE name='funding')`); err != nil || has {
 			return err
 		}
-		return txExec(ctx, conn, "add funding", `ALTER TABLE plan_fee_charges ADD COLUMN funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription'))`)
+		return txExec(ctx, conn, "add funding", `ALTER TABLE plan_fee_charges ADD COLUMN funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription','operator_grant'))`)
 	})
 }
 
@@ -585,7 +585,8 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 			}
 			noGrant = true
 		}
-		balLive, err := hasRow(ctx, conn, "balance fee", `SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+`)`, in.AccountID, UnlimitedFundingBalance, now.UnixMilli())
+		// A live balance or granted period: a card payment now would overlap it.
+		balLive, err := hasRow(ctx, conn, "balance fee", `SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding<>? AND period_end_ms>? AND `+unrevokedFeeSQL+`)`, in.AccountID, UnlimitedFundingStripe, now.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -687,7 +688,7 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		if err != nil {
 			return err
 		}
-		prior, err := hasRow(ctx, conn, "prior fee", `SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited')`, in.AccountID)
+		prior, err := hasRow(ctx, conn, "prior fee", `SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding<>?)`, in.AccountID, UnlimitedFundingGrant)
 		if err != nil {
 			return err
 		}

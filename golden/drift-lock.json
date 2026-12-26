@@ -125,7 +125,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "9ab1b13b9ff539d7da41435fdc40f88f75bf840f69c6bbda2756074996954384",
+      "spec_sha256": "18a28d29f118d5de456fbb35edba63ecbe7a297392e22f2c53e5697658692ce6",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -308,7 +308,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "2ca574e8f21320d12f244ac106875552168b0f4cacff074db701c5478239e47e",
+      "spec_sha256": "471fbadef0396dd5c400058fad01a7035c0841dbf23b9ba14d3979e40679889f",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "1257f3ec863b1f4a6c5602cde463b9c7aa344311cf81ec86b62e2b7d03591760",
       "modeled_files": [
@@ -322,6 +322,7 @@
         "coordinator/internal/billing/routed_charge_rollup.go",
         "coordinator/internal/billing/store.go",
         "coordinator/internal/billing/unlimited_card.go",
+        "coordinator/internal/billing/unlimited_grant.go",
         "coordinator/internal/billing/unlimited_plan.go",
         "coordinator/internal/billing/unlimited_subscription.go",
         "coordinator/internal/billing/unlimited_trial_cards.go",
@@ -330,6 +331,7 @@
         "coordinator/internal/plansapi/admin.go",
         "coordinator/internal/plansapi/handler.go",
         "coordinator/internal/plansapi/unlimited_card.go",
+        "coordinator/internal/plansapi/unlimited_grant.go",
         "coordinator/internal/prepaid/stripe_card_pause.go",
         "coordinator/internal/prepaid/stripe_trial_cards.go",
         "coordinator/internal/prepaid/stripe_unlimited.go",

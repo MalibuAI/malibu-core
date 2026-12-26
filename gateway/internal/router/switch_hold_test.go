@@ -783,24 +783,11 @@ func TestSwitchForwardAnswersAFailedUpload(t *testing.T) {
 // arrive before the transport reports the failed read. The client still gets
 // the reason; every other answer of the peer passes.
 func TestSwitchForwardWhenThePeerAnswersAFailedUpload(t *testing.T) {
-	rig := newSwitchRig(t, echo)
-	rig.uploadTime = 150 * time.Millisecond
-	var status atomic.Int64
-	rig.old.replicationFence.hooks.Peer.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		return &http.Response{
-			StatusCode: int(status.Load()), ProtoMajor: 1, ProtoMinor: 1, Request: r,
-			Header: http.Header{}, Body: io.NopCloser(strings.NewReader("from the peer")), ContentLength: -1,
-		}, nil
-	})
-	rig.peerServes.Store(true)
-	rig.fence(t)
-	eventually(t, "forwarding", func() bool { return rig.old.switchHoldStatus()["forwarding"] == true })
 	const peer = "from the peer"
 	for _, tc := range []struct {
 		name, headers, part string
 		hangUp              bool
-		peer                int64
+		peer                int
 		status, body        string
 	}{
 		{"timeout", "Content-Length: 100\r\n", "part", false, 400, " 408 ", "request_body_timeout"},
@@ -810,11 +797,26 @@ func TestSwitchForwardWhenThePeerAnswersAFailedUpload(t *testing.T) {
 		{"the peer acted", "Content-Length: 100\r\n", "part", false, 200, " 200 ", peer},
 		{"the peer refused", "Content-Length: 100\r\n", "part", false, 401, " 401 ", peer},
 	} {
-		status.Store(tc.peer)
-		got := rawPost(t, rig.public, tc.headers, tc.part, tc.hangUp)
-		if !strings.Contains(got, tc.status) || !strings.Contains(got, tc.body) || strings.Contains(got, peer) != (tc.body == peer) {
-			t.Errorf("%s: %q", tc.name, got)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newSwitchRig(t, echo)
+			if !tc.hangUp { // its end must come first
+				rig.uploadTime = 150 * time.Millisecond
+			}
+			rig.old.replicationFence.hooks.Peer.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				return &http.Response{
+					StatusCode: tc.peer, ProtoMajor: 1, ProtoMinor: 1, Request: r,
+					Header: http.Header{}, Body: io.NopCloser(strings.NewReader(peer)), ContentLength: -1,
+				}, nil
+			})
+			rig.peerServes.Store(true)
+			rig.fence(t)
+			eventually(t, "forwarding", func() bool { return rig.old.switchHoldStatus()["forwarding"] == true })
+			got := rawPost(t, rig.public, tc.headers, tc.part, tc.hangUp)
+			if !strings.Contains(got, tc.status) || !strings.Contains(got, tc.body) || strings.Contains(got, peer) != (tc.body == peer) {
+				t.Errorf("%q", got)
+			}
+		})
 	}
 }
 

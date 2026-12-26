@@ -99,3 +99,62 @@ func TestRoutedBillingServiceCoalescesAndFlushesPacedRefusals(t *testing.T) {
 		t.Fatalf("coalesced entry = %+v, want (acct_paced, count=4, long=2, max=300000, last=%d)", got, fixed.UnixMilli())
 	}
 }
+
+func TestRoutedBillingServiceReportsInternalPaceReasonAndMetric(t *testing.T) {
+	var counted []string
+	svc := &Service{
+		cfg: Config{
+			OnUnlimitedPaced: func(reason string) {
+				counted = append(counted, reason)
+			},
+		},
+	}
+
+	// Known reason is counted and emitted on internal coordinator->gateway 429 JSON.
+	rec := httptest.NewRecorder()
+	svc.writeAdmitError(rec, &billing.UnlimitedPaceError{
+		RetryAfter: 2 * time.Second,
+		Reason:     billing.UnlimitedPaceReasonDailyBoundaryOpenHold,
+	}, "acct", "req-1")
+	var body struct {
+		Error map[string]any `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := body.Error["pace_reason"].(string); got != billing.UnlimitedPaceReasonDailyBoundaryOpenHold {
+		t.Fatalf("pace_reason = %q, want %q", got, billing.UnlimitedPaceReasonDailyBoundaryOpenHold)
+	}
+
+	// Unknown reason normalizes to "unknown" for bounded Prometheus cardinality.
+	rec2 := httptest.NewRecorder()
+	svc.writeAdmitError(rec2, &billing.UnlimitedPaceError{
+		RetryAfter: 2 * time.Second,
+		Reason:     "unexpected_internal_reason",
+	}, "acct", "req-2")
+	body.Error = nil
+	if err := json.Unmarshal(rec2.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := body.Error["pace_reason"].(string); got != "unknown" {
+		t.Fatalf("unknown pace_reason = %q, want unknown", got)
+	}
+
+	// Empty reason omits pace_reason from JSON and counts "unknown".
+	rec3 := httptest.NewRecorder()
+	svc.writeAdmitError(rec3, &billing.UnlimitedPaceError{
+		RetryAfter: 2 * time.Second,
+	}, "acct", "req-3")
+	body.Error = nil
+	if err := json.Unmarshal(rec3.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := body.Error["pace_reason"]; exists {
+		t.Fatalf("empty reason must omit pace_reason from JSON, got %+v", body.Error)
+	}
+
+	want := []string{billing.UnlimitedPaceReasonDailyBoundaryOpenHold, "unknown", "unknown"}
+	if len(counted) != len(want) || counted[0] != want[0] || counted[1] != want[1] || counted[2] != want[2] {
+		t.Fatalf("counted reasons = %v, want %v", counted, want)
+	}
+}

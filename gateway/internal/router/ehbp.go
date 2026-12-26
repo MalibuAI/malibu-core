@@ -737,7 +737,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
 			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
-			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{})
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{}, admitErr.PaceReason)
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)

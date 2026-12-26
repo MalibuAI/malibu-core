@@ -2196,11 +2196,12 @@ INSERT INTO routed_charge_suppliers (
 // Stale-hold reads seek the partial index idx_routed_holds_active_created
 // (active holds only, by created_at), so the reaper reads only active holds
 // past the cutoff in created_at order instead of scanning every hold the
-// table has ever recorded. Both statements must keep the literal
+// table has ever recorded. All statements must keep the literal
 // status = 'active' predicate for the planner to use the partial index.
 const (
-	countStaleRoutedHoldsSQL = `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`
-	listStaleRoutedHoldsSQL  = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`
+	countStaleRoutedHoldsSQL         = `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`
+	listStaleRoutedHoldsSQL          = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`
+	listStaleUnlimitedRoutedHoldsSQL = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND unlimited_applied = 1 AND offline = 0 AND created_at < ? ORDER BY created_at ASC LIMIT ?`
 )
 
 // CountStaleRoutedHolds returns the number of active routed holds older than olderThan.
@@ -2219,6 +2220,19 @@ func (s *Store) CountStaleRoutedHolds(ctx context.Context, olderThan time.Durati
 // ReapStaleRoutedHolds closes up to limit active routed holds older than
 // olderThan at their bound credits so abandoned requests never strand funds.
 func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duration, limit int, now time.Time) (int, error) {
+	return s.reapStaleRoutedHoldsQuery(ctx, listStaleRoutedHoldsSQL, olderThan, limit, now)
+}
+
+// ReapStaleUnlimitedRoutedHolds closes up to limit active non-offline
+// Unlimited routed holds older than olderThan at their bound credits so
+// orphaned holds from interrupted gateways cannot pin accounts at the daily
+// fast/slow boundary for hours. Offline holds and paid/prepaid holds stay on
+// ReapStaleRoutedHolds's longer safety window.
+func (s *Store) ReapStaleUnlimitedRoutedHolds(ctx context.Context, olderThan time.Duration, limit int, now time.Time) (int, error) {
+	return s.reapStaleRoutedHoldsQuery(ctx, listStaleUnlimitedRoutedHoldsSQL, olderThan, limit, now)
+}
+
+func (s *Store) reapStaleRoutedHoldsQuery(ctx context.Context, query string, olderThan time.Duration, limit int, now time.Time) (int, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -2226,7 +2240,7 @@ func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duratio
 		limit = 100
 	}
 	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339Nano)
-	rows, err := s.db.QueryContext(ctx, listStaleRoutedHoldsSQL, cutoff, limit)
+	rows, err := s.db.QueryContext(ctx, query, cutoff, limit)
 	if err != nil {
 		return 0, fmt.Errorf("routed billing: list stale holds: %w", err)
 	}

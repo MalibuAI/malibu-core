@@ -470,7 +470,7 @@ func (a *anthropicMessagesAdapter) writeRawSSEKeepalive() error {
 
 // writeEarlySSEError emits a valid Anthropic SSE error frame when a request
 // fails after early HTTP 200 keepalive commit.
-func (a *anthropicMessagesAdapter) writeEarlySSEError(status int, errType, code, msg string) {
+func (a *anthropicMessagesAdapter) writeEarlySSEError(status int, errType, code, msg string, paced *unlimitedPacedTiming) {
 	if !a.stream || a.replayBody || a.streamDone {
 		return
 	}
@@ -482,14 +482,16 @@ func (a *anthropicMessagesAdapter) writeEarlySSEError(status int, errType, code,
 		msg = "Request failed"
 	}
 	retryable := gatewayRetryable(code)
+	errObj := map[string]any{
+		"type":      typ,
+		"message":   msg,
+		"code":      code,
+		"retryable": retryable,
+	}
+	applyUnlimitedPacedSSEFields(errObj, code, paced)
 	a.emitSSE("error", map[string]any{
-		"type": "error",
-		"error": map[string]any{
-			"type":      typ,
-			"message":   msg,
-			"code":      code,
-			"retryable": retryable,
-		},
+		"type":  "error",
+		"error": errObj,
 	})
 	a.streamDone = true
 	a.flush()

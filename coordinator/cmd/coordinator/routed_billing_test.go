@@ -1,12 +1,60 @@
 package main
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/rs/zerolog"
 )
+
+type stubUnlimitedReaper struct {
+	calls atomic.Int32
+}
+
+func (s *stubUnlimitedReaper) ReapStaleUnlimitedRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error) {
+	s.calls.Add(1)
+	return 0, nil
+}
+
+func TestUnlimitedHoldReaperEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		raw       string
+		want      bool
+		wantValid bool
+	}{
+		{"", true, true},
+		{"true", true, true},
+		{"1", true, true},
+		{"yes", true, true},
+		{"on", true, true},
+		{" TRUE ", true, true},
+		{"false", false, true},
+		{"0", false, true},
+		{"no", false, true},
+		{"off", false, true},
+		{" FALSE ", false, true},
+		{"typo", false, false},
+	} {
+		got, valid := unlimitedHoldReaperEnabled(tc.raw)
+		if got != tc.want || valid != tc.wantValid {
+			t.Fatalf("unlimitedHoldReaperEnabled(%q) = (%v, %v), want (%v, %v)", tc.raw, got, valid, tc.want, tc.wantValid)
+		}
+	}
+
+	t.Setenv(unlimitedHoldReaperEnabledEnv, "false")
+	stub := &stubUnlimitedReaper{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startUnlimitedRoutedHoldReaper(ctx, stub, nil, zerolog.Nop())
+	time.Sleep(25 * time.Millisecond)
+	if stub.calls.Load() != 0 {
+		t.Fatalf("rollback-disabled unlimited hold reaper must not run, got %d calls", stub.calls.Load())
+	}
+}
 
 func TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS(t *testing.T) {
 	p := strings.Repeat("a", 64)

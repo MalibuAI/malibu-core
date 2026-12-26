@@ -745,3 +745,169 @@ func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
 		t.Fatalf("leaked unlimited slot entries after head cancel: %d", leaked)
 	}
 }
+
+func TestClampUnlimitedRequestBudget(t *testing.T) {
+	if got := clampUnlimitedRequestBudget(61*time.Minute, true, 0); got != 20*time.Minute {
+		t.Fatalf("unlimited 61m elapsed=0: %s, want 20m", got)
+	}
+	if got := clampUnlimitedRequestBudget(61*time.Minute, true, time.Minute); got != 19*time.Minute {
+		t.Fatalf("unlimited 61m elapsed=1m: %s, want 19m", got)
+	}
+	if got := clampUnlimitedRequestBudget(10*time.Minute, true, 15*time.Minute); got != 5*time.Minute {
+		t.Fatalf("unlimited 10m elapsed=15m: %s, want 5m", got)
+	}
+	if got := clampUnlimitedRequestBudget(10*time.Minute, true, 25*time.Minute); got != 0 {
+		t.Fatalf("unlimited 10m elapsed=25m: %s, want 0", got)
+	}
+	if got := clampUnlimitedRequestBudget(10*time.Minute, true, 0); got != 10*time.Minute {
+		t.Fatalf("unlimited 10m elapsed=0: %s, want 10m", got)
+	}
+	if got := clampUnlimitedRequestBudget(61*time.Minute, false, 5*time.Minute); got != 61*time.Minute {
+		t.Fatalf("paid 61m = %s, want 61m", got)
+	}
+}
+
+func TestPaceWaitDurationForReason(t *testing.T) {
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceWakeMargin = 50 * time.Millisecond
+	t.Cleanup(func() { unlimitedPaceWakeMargin = oldMargin })
+
+	// Busy reasons trigger backoff schedule (2s -> 4s -> 5s).
+	for _, reason := range []string{"daily_boundary_open_hold", "slow_lane_inflight", "slow_lane_provisional"} {
+		w1, s1 := paceWaitDurationForReason(2*time.Second, reason, 0)
+		w2, s2 := paceWaitDurationForReason(2*time.Second, reason, s1)
+		if w1 != 2050*time.Millisecond || w2 != 4050*time.Millisecond || s2 != 2 {
+			t.Fatalf("reason %s: got (%s,%d) (%s,%d)", reason, w1, s1, w2, s2)
+		}
+	}
+
+	// Real bucket/clock waits NEVER trigger busy backoff even when exactly 2s.
+	for _, reason := range []string{"slow_lane_bucket", "slow_lane_clock"} {
+		w1, s1 := paceWaitDurationForReason(2*time.Second, reason, 2)
+		if w1 != 2050*time.Millisecond || s1 != 0 {
+			t.Fatalf("reason %s at 2s: got (%s,%d), want (2.05s, 0)", reason, w1, s1)
+		}
+	}
+
+	// Empty reason (older coordinator) falls back to retryAfter == 2s.
+	w, s := paceWaitDurationForReason(2*time.Second, "", 1)
+	if w != 4050*time.Millisecond || s != 2 {
+		t.Fatalf("empty reason fallback: got (%s,%d), want (4.05s, 2)", w, s)
+	}
+
+	// Unknown reason string is rejected by normalizeInternalPaceReason.
+	if got := normalizeInternalPaceReason("something_else"); got != "" {
+		t.Fatalf("normalizeInternalPaceReason(something_else) = %q, want empty", got)
+	}
+}
+
+func TestComputeUnlimitedPacedTimingCanonical(t *testing.T) {
+	now := time.Date(2026, 12, 25, 14, 0, 0, 500_000_000, time.UTC)
+	for _, tc := range []struct {
+		wait   time.Duration
+		wantMs int64
+		wantS  int64
+		wantAt string
+	}{
+		{0, 1000, 1, "2026-12-25T14:00:02Z"},
+		{200 * time.Millisecond, 1000, 1, "2026-12-25T14:00:02Z"},
+		{90_500 * time.Millisecond, 90_500, 60, "2026-12-25T14:01:31Z"},
+		{2 * time.Hour, 3_600_000, 60, "2026-12-25T16:00:01Z"},
+	} {
+		got := computeUnlimitedPacedTiming(tc.wait, now)
+		if got.retryAfterMs != tc.wantMs || got.retryAfterS != tc.wantS || got.nextAdmitAt != tc.wantAt {
+			t.Fatalf("wait %s: got %+v, want ms=%d s=%d at=%s", tc.wait, got, tc.wantMs, tc.wantS, tc.wantAt)
+		}
+		h := http.Header{}
+		setUnlimitedPacedHeaders(h, tc.wait, now)
+		if h.Get(unlimitedNextAdmitHeader) != got.nextAdmitAt {
+			t.Fatalf("wait %s: header %q != timing %q", tc.wait, h.Get(unlimitedNextAdmitHeader), got.nextAdmitAt)
+		}
+	}
+}
+
+func TestCallRoutedBillingJSONPaceReasonPropagation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		body     string
+		want     string
+		wantWait time.Duration
+	}{
+		{
+			name:     "known_reason",
+			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":2000,"pace_reason":"daily_boundary_open_hold"}}`,
+			want:     "daily_boundary_open_hold",
+			wantWait: 2 * time.Second,
+		},
+		{
+			name:     "unknown_reason_normalized_empty",
+			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":2000,"pace_reason":"future_reason"}}`,
+			want:     "",
+			wantWait: 2 * time.Second,
+		},
+		{
+			name:     "absent_reason_older_coordinator",
+			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":3500}}`,
+			want:     "",
+			wantWait: 3500 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(coord.Close)
+			s := &Server{}
+			s.cfg.Coordinator.BuyerURL = coord.URL
+			s.cfg.Coordinator.ServiceToken = "svc-tok"
+			var out routedBillingAdmitResponse
+			err := s.callRoutedBillingJSON(context.Background(), routedBillingAdmitPath, routedBillingAdmitRequest{AccountID: "acct", RequestID: "req"}, &out)
+			if err == nil {
+				t.Fatal("expected *routedBillingHTTPError, got nil")
+			}
+			if err.Code != "plan_slow_lane_paced" || err.PaceReason != tc.want || err.RetryAfter != tc.wantWait {
+				t.Fatalf("got code=%q pace_reason=%q retry_after=%s; want pace_reason=%q retry_after=%s",
+					err.Code, err.PaceReason, err.RetryAfter, tc.want, tc.wantWait)
+			}
+		})
+	}
+}
+
+func TestUnlimitedBudgetExhaustedBeforeDispatchClosesHold(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	t0 := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	var afterAdmitCalls int
+	e.srv.now = func() time.Time {
+		e.mu.Lock()
+		admitted := e.admits > 0
+		e.mu.Unlock()
+		if admitted {
+			afterAdmitCalls++
+			// First post-admit call records admitCompletedAt; subsequent calls
+			// jump past 20m so the pre-dispatch exhausted-budget guard fires.
+			if afterAdmitCalls >= 2 {
+				return t0.Add(21 * time.Minute)
+			}
+		}
+		return t0
+	}
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("exhausted unlimited budget: status=%d body=%s, want 504", rec.Code, rec.Body.String())
+	}
+	e.mu.Lock()
+	upCalls := len(e.classes[unlimitedTestModel])
+	var lastReason string
+	if len(e.closed) > 0 {
+		lastReason = e.closed[len(e.closed)-1].SettleReason
+	}
+	e.mu.Unlock()
+	if upCalls != 0 {
+		t.Fatalf("expected 0 upstream calls when budget exhausted before dispatch, got %d", upCalls)
+	}
+	if lastReason != "unlimited_budget_exhausted" {
+		t.Fatalf("close settle_reason = %q, want unlimited_budget_exhausted", lastReason)
+	}
+}

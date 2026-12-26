@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
@@ -196,6 +197,8 @@ type gatewayInternalMetrics struct {
 	// holdSellers counts hold-seller records and closes that name a seller,
 	// by outcome (recorded, matched, legacy_unbound, mismatch).
 	holdSellers *prometheus.CounterVec
+	// unlimitedPaced counts Unlimited paced refusals by internal reason.
+	unlimitedPaced *prometheus.CounterVec
 }
 
 func registerGatewayInternalMetrics(reg prometheus.Registerer) gatewayInternalMetrics {
@@ -212,10 +215,18 @@ func registerGatewayInternalMetrics(reg prometheus.Registerer) gatewayInternalMe
 			Name: "coordinator_routed_hold_seller_total",
 			Help: "Routed hold seller records and closes that name a seller, by outcome (recorded, matched, legacy_unbound, mismatch).",
 		}, []string{"outcome"}),
+		unlimitedPaced: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "coordinator_unlimited_paced_refusals_total",
+			Help: "Unlimited slow-lane and daily-boundary paced refusals by closed-vocabulary internal reason.",
+		}, []string{"reason"}),
 	}
 	if reg != nil {
-		reg.MustRegister(m.requests, m.payoutRequests, m.holdSellers)
+		reg.MustRegister(m.requests, m.payoutRequests, m.holdSellers, m.unlimitedPaced)
 	}
+	for _, r := range billing.UnlimitedPaceReasons {
+		m.unlimitedPaced.WithLabelValues(r)
+	}
+	m.unlimitedPaced.WithLabelValues("unknown")
 	for _, o := range []string{"recorded", "matched", "legacy_unbound", "mismatch"} {
 		m.holdSellers.WithLabelValues(o)
 	}
@@ -236,6 +247,17 @@ func (m gatewayInternalMetrics) holdSellerCounter() func(string) {
 		return nil
 	}
 	return func(outcome string) { m.holdSellers.WithLabelValues(outcome).Inc() }
+}
+
+// unlimitedPacedCounter returns the hook that counts one Unlimited paced
+// refusal by normalized internal reason.
+func (m gatewayInternalMetrics) unlimitedPacedCounter() func(string) {
+	if m.unlimitedPaced == nil {
+		return nil
+	}
+	return func(reason string) {
+		m.unlimitedPaced.WithLabelValues(billing.NormalizeUnlimitedPaceReason(reason)).Inc()
+	}
 }
 
 // payoutRouteCounter returns the hook that counts one payout-route request

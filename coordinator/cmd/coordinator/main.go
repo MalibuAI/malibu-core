@@ -1443,6 +1443,7 @@ func runCoordinator() (exitCode int) {
 	// because disabling it is one way to stop pool traffic before a rollback.
 	startPoolSettlementExpirySweeper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	startUnlimitedRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if billingStore != nil {
 		startSellerPromotionJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	}
@@ -3597,13 +3598,32 @@ func startPoolSettlementExpirySweeper(ctx context.Context, sweeper poolSettlemen
 }
 
 const (
-	routedHoldReaperInterval = 5 * time.Minute
-	routedHoldReaperAge      = 3 * time.Hour
-	routedHoldReaperLimit    = 100
+	routedHoldReaperInterval      = 5 * time.Minute
+	routedHoldReaperAge           = 3 * time.Hour
+	routedHoldReaperLimit         = 100
+	unlimitedHoldReaperInterval   = 2 * time.Minute
+	unlimitedHoldReaperAge        = 25 * time.Minute // strictly > gateway unlimitedMaxRequestBudget (20m) + close margin
+	unlimitedHoldReaperLimit      = 100
+	unlimitedHoldReaperEnabledEnv = "MALIBU_UNLIMITED_HOLD_REAPER_ENABLED"
 )
+
+func unlimitedHoldReaperEnabled(raw string) (enabled bool, valid bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
 
 type routedHoldReaper interface {
 	ReapStaleRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error)
+}
+
+type unlimitedRoutedHoldReaper interface {
+	ReapStaleUnlimitedRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error)
 }
 
 // startRoutedHoldReaper closes stale active routed holds at bound credits.
@@ -3614,6 +3634,28 @@ func startRoutedHoldReaper(ctx context.Context, reaper routedHoldReaper, idle mo
 	startStaleHoldReaper(ctx, "routed hold reaper", routedHoldReaperInterval, func(sweepCtx context.Context, now time.Time) (int, error) {
 		return reaper.ReapStaleRoutedHolds(sweepCtx, routedHoldReaperAge, routedHoldReaperLimit, now)
 	}, "reaped stale active routed holds at bound credits", idle, logger)
+}
+
+// startUnlimitedRoutedHoldReaper closes stale active non-offline Unlimited
+// holds on a shorter window paired with the gateway's 20m Unlimited request
+// budget cap. Paid/prepaid and offline holds stay on startRoutedHoldReaper.
+func startUnlimitedRoutedHoldReaper(ctx context.Context, reaper unlimitedRoutedHoldReaper, idle moneySQLiteIdleTracker, logger zerolog.Logger) {
+	if reaper == nil {
+		return
+	}
+	rawGate := os.Getenv(unlimitedHoldReaperEnabledEnv)
+	enabled, valid := unlimitedHoldReaperEnabled(rawGate)
+	if !valid {
+		logger.Warn().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unrecognized unlimited routed hold reaper gate value; keeping 25m reaper disabled and falling back to 3h routed hold reaper")
+		return
+	}
+	if !enabled {
+		logger.Info().Str("env", unlimitedHoldReaperEnabledEnv).Msg("unlimited routed hold reaper disabled by environment rollback gate; falling back to 3h routed hold reaper")
+		return
+	}
+	startStaleHoldReaper(ctx, "unlimited routed hold reaper", unlimitedHoldReaperInterval, func(sweepCtx context.Context, now time.Time) (int, error) {
+		return reaper.ReapStaleUnlimitedRoutedHolds(sweepCtx, unlimitedHoldReaperAge, unlimitedHoldReaperLimit, now)
+	}, "reaped stale active unlimited routed holds at bound credits", idle, logger)
 }
 
 type providerEarningsRollupRefresher interface {

@@ -340,6 +340,12 @@ func TestUnlimitedEarlySSEPost200ErrorFramingAndTelemetry(t *testing.T) {
 			if !strings.Contains(body, ep.errorToken) || !strings.Contains(body, "plan_slow_lane_paced") {
 				t.Fatalf("%s: missing valid SSE error frame (%s + plan_slow_lane_paced):\n%s", ep.name, ep.errorToken, body)
 			}
+			if !strings.Contains(body, `"retry_after_ms":1000`) || !strings.Contains(body, `"next_admit_at":"`) {
+				t.Fatalf("%s: inline plan_slow_lane_paced SSE error missing retry_after_ms/next_admit_at:\n%s", ep.name, body)
+			}
+			if !strings.Contains(body, "retry after retry_after_ms (see next_admit_at for the full wait)") || strings.Contains(body, "pace_reason") {
+				t.Fatalf("%s: inline plan_slow_lane_paced SSE error copy invalid or leaked pace_reason:\n%s", ep.name, body)
+			}
 			if ep.name == "messages" && strings.Contains(body, "event: ping") {
 				t.Fatalf("messages: must never emit event: ping before message_start:\n%s", body)
 			}
@@ -470,4 +476,118 @@ func TestUnlimitedEarlySSEExclusions(t *testing.T) {
 			t.Fatalf("non-final models fallback waited too long: %s", time.Since(start))
 		}
 	})
+}
+
+func TestUnlimitedEarlySSEErrorTimingAllSurfacesAndOmissionOnNonPaced(t *testing.T) {
+	now := time.Date(2026, 12, 25, 15, 0, 0, 250_000_000, time.UTC)
+	wait := 90_500 * time.Millisecond
+	want := computeUnlimitedPacedTiming(wait, now)
+	if want.retryAfterMs != 90_500 || want.nextAdmitAt != "2026-12-25T15:01:31Z" {
+		t.Fatalf("unexpected canonical timing: %+v", want)
+	}
+
+	makeSurface := func(surface string) (*httptest.ResponseRecorder, *earlySSEHold) {
+		rec := httptest.NewRecorder()
+		switch surface {
+		case "chat_completions":
+			return rec, newEarlySSEHold(context.Background(), rec)
+		case "messages":
+			a := newAnthropicMessagesAdapter(rec, "req-msg", func() time.Time { return now })
+			a.stream = true
+			return rec, newEarlySSEHold(context.Background(), a)
+		case "responses":
+			a := newResponsesAdapter(rec, "req-resp", func() time.Time { return now })
+			a.stream = true
+			return rec, newEarlySSEHold(context.Background(), a)
+		default:
+			t.Fatalf("unknown surface %s", surface)
+			return nil, nil
+		}
+	}
+
+	for _, surface := range []string{"chat_completions", "messages", "responses"} {
+		t.Run(surface+"_paced", func(t *testing.T) {
+			rec, hold := makeSurface(surface)
+			hold.commit()
+			hold.writePacedError(http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slow_lane_paced", unlimitedPacedSSEMessage, wait, now)
+			body := rec.Body.String()
+			if !strings.Contains(body, `"retry_after_ms":90500`) {
+				t.Fatalf("%s: missing retry_after_ms:90500 in %s", surface, body)
+			}
+			if !strings.Contains(body, `"next_admit_at":"2026-12-25T15:01:31Z"`) {
+				t.Fatalf("%s: missing next_admit_at in %s", surface, body)
+			}
+			if strings.Contains(body, "pace_reason") {
+				t.Fatalf("%s: leaked pace_reason in %s", surface, body)
+			}
+			if strings.Contains(body, "Retry-After") || strings.Contains(body, "X-Malibu-Next-Admit-At") {
+				t.Fatalf("%s: inline SSE copy must reference retry_after_ms/next_admit_at, not HTTP headers: %s", surface, body)
+			}
+		})
+
+		t.Run(surface+"_non_paced_omits_fields", func(t *testing.T) {
+			rec, hold := makeSurface(surface)
+			hold.commit()
+			hold.writePacedError(http.StatusServiceUnavailable, "server_error", "routed_backend_unavailable", "Service temporarily unavailable.", wait, now)
+			body := rec.Body.String()
+			if strings.Contains(body, "retry_after_ms") || strings.Contains(body, "next_admit_at") || strings.Contains(body, "pace_reason") {
+				t.Fatalf("%s: non-paced SSE error must omit retry_after_ms/next_admit_at/pace_reason: %s", surface, body)
+			}
+		})
+	}
+}
+
+func TestUnlimitedBudgetExhaustedWithEarlySSEEmitsValidErrorFrame(t *testing.T) {
+	oldStreamMax := unlimitedPaceStreamMaxWait
+	oldThreshold := unlimitedEarlySSEThreshold
+	oldTrigger := unlimitedEarlySSERetryTrigger
+	oldInterval := unlimitedEarlySSEKeepaliveInterval
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceStreamMaxWait = 2 * time.Second
+	unlimitedEarlySSEThreshold = 15 * time.Millisecond
+	unlimitedEarlySSERetryTrigger = 50 * time.Millisecond
+	unlimitedEarlySSEKeepaliveInterval = 20 * time.Millisecond
+	unlimitedPaceWakeMargin = 5 * time.Millisecond
+	t.Cleanup(func() {
+		unlimitedPaceStreamMaxWait = oldStreamMax
+		unlimitedEarlySSEThreshold = oldThreshold
+		unlimitedEarlySSERetryTrigger = oldTrigger
+		unlimitedEarlySSEKeepaliveInterval = oldInterval
+		unlimitedPaceWakeMargin = oldMargin
+	})
+
+	e := newEarlySSEHarness(t)
+	t0 := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+	var admittedAt int
+	e.mu.Lock()
+	e.paced, e.paceMs = 1, 80 // activates early SSE keepalive, then admits on 2nd attempt
+	e.mu.Unlock()
+	var afterAdmit int
+	e.srv.now = func() time.Time {
+		e.mu.Lock()
+		admitted := e.admits >= 2
+		e.mu.Unlock()
+		if admitted {
+			afterAdmit++
+			if admittedAt == 0 {
+				admittedAt = afterAdmit
+			}
+			if afterAdmit >= admittedAt+1 {
+				return t0.Add(21 * time.Minute)
+			}
+		}
+		return t0
+	}
+
+	rec := e.doStream(context.Background(), "/v1/chat/completions", `{"model":"`+unlimitedTestModel+`","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("committed early SSE must keep HTTP 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, ": keepalive\n\n") || !strings.Contains(body, `"code":"upstream_timeout"`) || !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("expected valid SSE upstream_timeout frame after keepalive, got:\n%s", body)
+	}
+	if strings.Contains(body, "retry_after_ms") || strings.Contains(body, "next_admit_at") {
+		t.Fatalf("non-paced upstream_timeout SSE error must omit retry_after_ms/next_admit_at:\n%s", body)
+	}
 }

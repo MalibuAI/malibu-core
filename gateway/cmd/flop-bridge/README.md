@@ -12,7 +12,7 @@ compute channels with FLOP miners.
 ## How It Works
 
 1. **Miner Selection & Liveness**:
-   - Queries TensorMesh picker (`https://flop.tensormesh.app/api/pick`) with
+   - Queries TensorMesh picker (`https://flop.tensornet.app/api/pick`) with
      dynamic `min_flop_now` adjustment capped at `session.max_escrow_flop`.
    - Queries Firstset's pick endpoint (`catalog.pick_url`, default
      `https://flop-catalog.firstset.xyz/v1/pick`) with `max_escrow` in planck

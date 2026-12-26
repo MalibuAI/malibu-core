@@ -164,6 +164,14 @@ func (s *Selector) isEligible(pub [32]byte, attempted map[[32]byte]struct{}, wei
 	return true
 }
 
+// IsMinerEligible reports whether a miner pubkey is currently eligible for routing
+// (not excluded, not Sybil-flagged, not zero-weighted, not already attempted, not in cooldown).
+func (s *Selector) IsMinerEligible(ctx context.Context, pub [32]byte, attempted map[[32]byte]struct{}) bool {
+	weights := s.getRoutingWeights(ctx)
+	sybil := s.getSybilPubkeys(ctx)
+	return s.isEligible(pub, attempted, weights, sybil)
+}
+
 func routingPriorityWeight(pub [32]byte, weights map[[32]byte]routingWeightInfo) float64 {
 	if w, ok := weights[pub]; ok && !w.excluded && w.weight > 0 {
 		if w.weight > 1.0 {

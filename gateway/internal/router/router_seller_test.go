@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,11 +75,16 @@ type sellerTestEnv struct {
 	sellerBodies []map[string]any
 	sellerAuth   []string
 	// holdSellerMode: "ok" (default), "notfound" (coordinator without the
-	// route), "conflict" or "down".
-	holdSellerMode atomic.Value
-	holdSellers    []routedHoldSellerRequest
-	holdSellerAuth []string
-	coordEvents    []string // hold-seller / close, in arrival order
+	// route), "conflict", "closed", "badrequest", "unauthorized", "down",
+	// "flaky" (first try 503, then ok) or "slow" (ok after holdSellerDelay).
+	holdSellerMode  atomic.Value
+	holdSellerDelay time.Duration
+	// closeRefusesSeller: a close that names a seller is answered 409
+	// routed_hold_seller_mismatch (no record while records are required).
+	closeRefusesSeller atomic.Bool
+	holdSellers        []routedHoldSellerRequest
+	holdSellerAuth     []string
+	coordEvents        []string // hold-seller / close, in arrival order
 }
 
 func (e *sellerTestEnv) lastClose(t *testing.T) routedBillingCloseRequest {
@@ -159,8 +165,27 @@ func newSellerTestEnv(t *testing.T, mutate ...func(*config.Config)) *sellerTestE
 			e.holdSellers = append(e.holdSellers, hs)
 			e.holdSellerAuth = append(e.holdSellerAuth, r.Header.Get("Authorization"))
 			e.coordEvents = append(e.coordEvents, "hold-seller")
+			tries := len(e.holdSellers)
 			e.mu.Unlock()
 			switch e.holdSellerMode.Load().(string) {
+			case "closed":
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_conflict", "message": "x"}})
+			case "badrequest":
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "invalid_request", "message": "x"}})
+			case "unauthorized":
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{"type": "authentication_error", "code": "unauthorized", "message": "x"}})
+			case "flaky":
+				if tries == 1 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				} else {
+					writeJSON(w, http.StatusOK, hs)
+				}
+			case "slow":
+				time.Sleep(e.holdSellerDelay)
+				e.mu.Lock()
+				e.coordEvents = append(e.coordEvents, "hold-seller-done")
+				e.mu.Unlock()
+				writeJSON(w, http.StatusOK, hs)
 			case "notfound":
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "not_found", "message": "Not found"}})
 			case "conflict":
@@ -177,6 +202,10 @@ func newSellerTestEnv(t *testing.T, mutate ...func(*config.Config)) *sellerTestE
 			e.closes = append(e.closes, c)
 			e.coordEvents = append(e.coordEvents, "close")
 			e.mu.Unlock()
+			if e.closeRefusesSeller.Load() && (c.SupplierOfferID != "" || c.SellerAccountID != "") {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_seller_mismatch", "message": "x"}})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 200, "settle_reason": c.SettleReason})
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{})
@@ -436,16 +465,23 @@ func TestSellerRecordedOnHoldBeforeClose(t *testing.T) {
 }
 
 // A coordinator without the route settles the seller from the close as
-// before; any other failure to record serves the buyer and closes without
-// seller attribution.
+// before, and so does a record with no definite outcome (the coordinator
+// decides). A 4xx refusal serves the buyer and closes without seller
+// attribution, and the request does not use up the offer's daily cap. A
+// transport error or 5xx is tried once more.
 func TestSellerHoldRecordFallbacks(t *testing.T) {
 	for _, tc := range []struct {
 		mode       string
 		attributed bool
+		tries      int
 	}{
-		{"notfound", true},
-		{"conflict", false},
-		{"down", false},
+		{"notfound", true, 1},
+		{"flaky", true, 2},
+		{"conflict", false, 1},
+		{"closed", false, 1},
+		{"badrequest", false, 1},
+		{"unauthorized", false, 1},
+		{"down", true, 2}, // unknown outcome after the retry
 	} {
 		for _, stream := range []bool{false, true} {
 			e := newSellerTestEnv(t)
@@ -455,16 +491,162 @@ func TestSellerHoldRecordFallbacks(t *testing.T) {
 				t.Fatalf("%s stream=%v: status=%d body=%s", tc.mode, stream, rec.Code, rec.Body.String())
 			}
 			c := e.lastClose(t)
+			e.mu.Lock()
+			tries := len(e.holdSellers)
+			e.mu.Unlock()
+			if tries != tc.tries {
+				t.Fatalf("%s stream=%v: %d record tries, want %d", tc.mode, stream, tries, tc.tries)
+			}
 			if got := c.SupplierOfferID != ""; got != tc.attributed {
 				t.Fatalf("%s stream=%v: attributed=%v, want %v (%+v)", tc.mode, stream, got, tc.attributed, c)
 			}
 			if !tc.attributed && (c.SellerAccountID != "" || c.SellerPayoutAddress != "" || c.SellerEarnedCredits != 0) {
 				t.Fatalf("%s stream=%v: seller fields left on close: %+v", tc.mode, stream, c)
 			}
+			if tc.attributed && (c.SellerAccountID != "seller_wallet_test" || c.SellerPayoutAddress != sellerTestPayout) {
+				t.Fatalf("%s stream=%v: close does not name the serving seller: %+v", tc.mode, stream, c)
+			}
 			if c.PromptTokens != 100 || c.CompletionTokens == 0 {
 				t.Fatalf("%s stream=%v: buyer usage not closed: %+v", tc.mode, stream, c)
 			}
+			if tc.attributed {
+				if !waitFor(t, func() bool { return e.offer().DailySpentCredits == 200 }) {
+					t.Fatalf("%s stream=%v: spend %d", tc.mode, stream, e.offer().DailySpentCredits)
+				}
+			} else if time.Sleep(100 * time.Millisecond); e.offer().DailySpentCredits != 0 {
+				t.Fatalf("%s stream=%v: spend %d counted for an unpaid request", tc.mode, stream, e.offer().DailySpentCredits)
+			}
 		}
+	}
+}
+
+// A record still running when the close's wait ends is an unknown outcome:
+// the close names the seller and the coordinator decides.
+func TestSellerHoldRecordCloseWaitBounded(t *testing.T) {
+	prevWait := holdSellerCloseWait
+	holdSellerCloseWait = 50 * time.Millisecond
+	t.Cleanup(func() { holdSellerCloseWait = prevWait })
+	for _, stream := range []bool{false, true} {
+		e := newSellerTestEnv(t)
+		e.holdSellerDelay = 400 * time.Millisecond
+		e.holdSellerMode.Store("slow")
+		start := time.Now()
+		rec := e.call(t, stream, nil)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from seller") {
+			t.Fatalf("stream=%v: status=%d body=%s", stream, rec.Code, rec.Body.String())
+		}
+		c := e.lastClose(t)
+		if c.SupplierOfferID != "off_1" || c.SellerAccountID != "seller_wallet_test" {
+			t.Fatalf("stream=%v: close %+v does not name the serving seller", stream, c)
+		}
+		if d := time.Since(start); d >= 400*time.Millisecond {
+			t.Fatalf("stream=%v: close waited %v for the record", stream, d)
+		}
+	}
+}
+
+// A close that names no seller (untrustworthy seller usage) still waits for
+// the record, so it cannot overtake it and turn it into a refusal.
+func TestSellerUnattributedCloseWaitsForRecord(t *testing.T) {
+	e := newSellerTestEnv(t)
+	e.sellerMode.Store("absurd")
+	e.holdSellerDelay = 300 * time.Millisecond
+	e.holdSellerMode.Store("slow")
+	failedBefore := sellerMetrics.holdSellerFailed.Load()
+	if rec := e.call(t, true, nil); !strings.Contains(rec.Body.String(), "from seller") {
+		t.Fatalf("body=%s", rec.Body.String())
+	}
+	if c := e.lastClose(t); c.SupplierOfferID != "" || c.SellerEarnedCredits != 0 {
+		t.Fatalf("close must name no seller: %+v", c)
+	}
+	e.mu.Lock()
+	events := append([]string(nil), e.coordEvents...)
+	e.mu.Unlock()
+	done, closed := slices.Index(events, "hold-seller-done"), slices.Index(events, "close")
+	if done < 0 || closed < 0 || done > closed {
+		t.Fatalf("close did not wait for the record: %v", events)
+	}
+	if sellerMetrics.holdSellerFailed.Load() != failedBefore {
+		t.Fatal("record counted as refused")
+	}
+}
+
+// A seller the coordinator refuses at close (no record while records are
+// required) is dropped from the close: the buyer's usage settles and the
+// request does not use up the offer's daily cap.
+func TestSellerRefusedAtCloseSettlesBuyer(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		e := newSellerTestEnv(t)
+		e.holdSellerMode.Store("down")
+		e.closeRefusesSeller.Store(true)
+		rec := e.call(t, stream, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("stream=%v: status=%d body=%s", stream, rec.Code, rec.Body.String())
+		}
+		e.mu.Lock()
+		closes := append([]routedBillingCloseRequest(nil), e.closes...)
+		e.mu.Unlock()
+		if len(closes) != 2 || closes[0].SupplierOfferID == "" || closes[1].SupplierOfferID != "" || closes[1].SellerEarnedCredits != 0 {
+			t.Fatalf("stream=%v: closes %+v, want a seller close then a seller-less one", stream, closes)
+		}
+		if closes[1].PromptTokens != 100 || closes[1].CompletionTokens == 0 {
+			t.Fatalf("stream=%v: buyer usage not closed: %+v", stream, closes[1])
+		}
+		if time.Sleep(100 * time.Millisecond); e.offer().DailySpentCredits != 0 {
+			t.Fatalf("stream=%v: spend %d counted for an unpaid request", stream, e.offer().DailySpentCredits)
+		}
+	}
+}
+
+// The record is not tied to the buyer's connection.
+func TestSellerHoldRecordOutlivesRequestContext(t *testing.T) {
+	var hits atomic.Int32
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != routedHoldSellerPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		hits.Add(1)
+		var hs routedHoldSellerRequest
+		_ = json.NewDecoder(r.Body).Decode(&hs)
+		writeJSON(w, http.StatusOK, hs)
+	}))
+	t.Cleanup(coordSrv.Close)
+	srv := &Server{cfg: config.Config{Coordinator: config.CoordinatorConfig{BuyerURL: coordSrv.URL, ServiceToken: "svc-tok"}}}
+	sv := &sellerServed{lease: sellermarket.Lease{Offer: sellermarket.Offer{ID: "off_1", SellerAccountID: "acct_s"}, PayoutAddress: sellerTestPayout}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv.startHoldSellerRecord(ctx, "rh_ctx", sv)
+	if !sv.resolveHoldSeller() || sv.recordedOfferID != "off_1" || sv.recordedSellerAccountID != "acct_s" || sv.recordedPayoutAddress != sellerTestPayout {
+		t.Fatalf("record not resolved as recorded: %+v", sv)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("record tries %d, want 1 (a cancelled request must not cancel it)", n)
+	}
+}
+
+func TestHoldSellerOutcomeUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		call    coordinatorBillingCall
+		unknown bool
+	}{
+		{coordinatorBillingCall{transportFailed: true}, true},
+		{coordinatorBillingCall{status: 200}, false},
+		{coordinatorBillingCall{status: 204}, true},
+		{coordinatorBillingCall{status: 302}, true},
+		{coordinatorBillingCall{status: 400}, false},
+		{coordinatorBillingCall{status: 401}, false},
+		{coordinatorBillingCall{status: 409}, false},
+		{coordinatorBillingCall{status: 429}, false},
+		{coordinatorBillingCall{status: 500}, true},
+		{coordinatorBillingCall{status: 503}, true},
+	} {
+		if got := holdSellerOutcomeUnknown(tc.call); got != tc.unknown {
+			t.Errorf("%+v: unknown=%v, want %v", tc.call, got, tc.unknown)
+		}
+	}
+	if got := cutHoldSellerLogValue(strings.Repeat("x", 300)); len(got) != 256 {
+		t.Fatalf("cut to %d bytes", len(got))
 	}
 }
 

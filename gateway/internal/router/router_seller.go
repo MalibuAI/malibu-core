@@ -267,13 +267,19 @@ type sellerServed struct {
 	start  time.Time
 	cancel context.CancelFunc
 	text   int64 // delivered text bytes; caps seller-reported completion
-	// attributable: the seller is recorded on the hold (or the coordinator
-	// predates the record), so the close may name it. Otherwise the close
-	// names no seller and the seller is not paid for this request.
+	// attributable: the close may name the seller (it is recorded on the
+	// hold, the coordinator predates the record, or the outcome of the
+	// record is unknown and the coordinator decides). Otherwise the close
+	// names no seller and the seller is not paid for this request. Valid
+	// once resolveHoldSeller has run.
 	attributable            bool
 	recordedOfferID         string
 	recordedSellerAccountID string
 	recordedPayoutAddress   string
+	// record carries the outcome of the hold-seller record running in the
+	// background (startHoldSellerRecord); nil once resolved, or when no
+	// record was started.
+	record chan bool
 }
 
 // routedHoldSellerPath records the seller of a routed hold on the
@@ -281,9 +287,26 @@ type sellerServed struct {
 // gateway sends the payout credential.
 const routedHoldSellerPath = "/internal/seller-ledger/hold-seller"
 
-// holdSellerTimeout bounds the record; it runs before the buyer receives
-// the seller's response.
-const holdSellerTimeout = 2 * time.Second
+const (
+	// holdSellerAttempts: the record is idempotent (the same seller again
+	// returns the record), so a transport error, a 5xx or any other answer
+	// that is neither 200 nor a 4xx is tried once more.
+	holdSellerAttempts   = 2
+	holdSellerRetryDelay = 250 * time.Millisecond
+	// holdSellerLogValueMax cuts logged ids.
+	holdSellerLogValueMax = 256
+)
+
+// Variables only so tests can shorten them.
+var (
+	// holdSellerAttemptTimeout is longer than the coordinator's database
+	// lock wait (busy_timeout 5 s), so a slow write is not given up while it
+	// may still commit.
+	holdSellerAttemptTimeout = 6 * time.Second
+	// holdSellerCloseWait bounds how long the close waits for the record:
+	// both attempts and the delay between them, plus a margin.
+	holdSellerCloseWait = holdSellerAttempts*holdSellerAttemptTimeout + holdSellerRetryDelay + time.Second
+)
 
 type routedHoldSellerRequest struct {
 	HoldID              string `json:"hold_id"`
@@ -292,36 +315,102 @@ type routedHoldSellerRequest struct {
 	SellerPayoutAddress string `json:"seller_payout_address,omitempty"`
 }
 
-// recordHoldSeller records the serving seller on the hold and reports
-// whether the close may name it. A coordinator without the route (exact 404
-// not_found envelope) settles sellers from the close as before, so the close
-// names the seller. Any other failure leaves the seller out of the close: the
-// buyer is still served and charged, and the seller is not paid.
-func (s *Server) recordHoldSeller(reqCtx context.Context, holdID string, sv *sellerServed) bool {
-	if sv == nil || strings.TrimSpace(holdID) == "" {
+// startHoldSellerRecord records the serving seller on the hold in the
+// background, so a streamed response does not wait for it; the close waits
+// for it
+// (resolveHoldSeller). The record is not tied to the buyer's connection: a
+// buyer who leaves is still charged at close.
+func (s *Server) startHoldSellerRecord(reqCtx context.Context, holdID string, sv *sellerServed) {
+	if sv == nil {
+		return
+	}
+	ctx := context.Background()
+	if reqCtx != nil {
+		ctx = context.WithoutCancel(reqCtx)
+	}
+	done := make(chan bool, 1)
+	sv.record = done
+	// The close names exactly what is recorded, even if the lease changes.
+	lease := sv.lease
+	sv.recordedOfferID = lease.Offer.ID
+	sv.recordedSellerAccountID = lease.Offer.SellerAccountID
+	sv.recordedPayoutAddress = lease.PayoutAddress
+	attemptTimeout := holdSellerAttemptTimeout
+	go func() { done <- s.recordHoldSeller(ctx, holdID, lease, attemptTimeout) }()
+}
+
+// resolveHoldSeller reports whether the close may name the seller, waiting
+// at most holdSellerCloseWait for a record still running. A record still
+// running then is an unknown outcome: the close names the seller and the
+// coordinator decides. The record counts its own outcome when it finishes.
+func (sv *sellerServed) resolveHoldSeller() bool {
+	if sv == nil {
 		return false
 	}
-	if reqCtx == nil {
-		reqCtx = context.Background()
+	if sv.record != nil {
+		t := time.NewTimer(holdSellerCloseWait)
+		select {
+		case ok := <-sv.record:
+			sv.attributable = ok
+		case <-t.C:
+			sv.attributable = true
+			slog.Warn("seller record on routed hold still running at close; the close names the seller and the coordinator decides",
+				"offer_id", cutHoldSellerLogValue(sv.recordedOfferID))
+		}
+		t.Stop()
+		sv.record = nil
 	}
-	ctx, cancel := context.WithTimeout(reqCtx, holdSellerTimeout)
-	defer cancel()
-	o := sv.lease.Offer
-	payoutAddr := sv.lease.PayoutAddress
-	call := s.doCoordinatorBillingJSONWithBearer(ctx, http.MethodPost, routedHoldSellerPath, routedHoldSellerRequest{
-		HoldID: holdID, SupplierOfferID: o.ID, SellerAccountID: o.SellerAccountID, SellerPayoutAddress: payoutAddr,
-	}, holdSellerTimeout, 64<<10, s.cfg.Coordinator.PayoutRouteBearer())
+	return sv.attributable
+}
+
+// recordHoldSeller records the serving seller on the hold and reports
+// whether the close may name it. A transport error, a 5xx or any other
+// answer that is neither 200 nor a 4xx is tried once more (the record is
+// idempotent).
+//
+//   - 200: the seller is recorded; the close names it.
+//   - 404 with the coordinator's exact not_found envelope: a coordinator
+//     without the route, which pays the seller from the close as before.
+//   - Any other 4xx (another seller recorded, a closed, charged or unknown
+//     hold, an invalid request, or a refused payout credential): a definite
+//     refusal, nothing was recorded. The close names no seller: the buyer is
+//     still served and charged, and the seller is not paid.
+//   - Anything else (transport error, timeout, 5xx after the retry): the
+//     outcome is unknown, the record may have been written. The close still
+//     names the seller and the coordinator decides: it pays only the seller
+//     recorded on the hold, and a seller on a hold without a record only
+//     while routed_billing.require_seller_binding is off. A refused seller
+//     is dropped from the close (closeRoutedBillingWithResponse), so the
+//     buyer's usage still settles.
+//
+// It reads only its arguments, so it can run in the background.
+func (s *Server) recordHoldSeller(ctx context.Context, holdID string, lease sellermarket.Lease, attemptTimeout time.Duration) bool {
+	if strings.TrimSpace(holdID) == "" {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	o := lease.Offer
+	body := routedHoldSellerRequest{
+		HoldID: holdID, SupplierOfferID: o.ID, SellerAccountID: o.SellerAccountID, SellerPayoutAddress: lease.PayoutAddress,
+	}
+	var call coordinatorBillingCall
+	for attempt := 0; attempt < holdSellerAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(holdSellerRetryDelay)
+		}
+		call = s.doCoordinatorBillingJSONWithBearer(ctx, http.MethodPost, routedHoldSellerPath, body,
+			attemptTimeout, 64<<10, s.cfg.Coordinator.PayoutRouteBearer())
+		if !holdSellerOutcomeUnknown(call) {
+			break
+		}
+	}
 	if !call.transportFailed && call.status == http.StatusOK {
-		sv.recordedOfferID = o.ID
-		sv.recordedSellerAccountID = o.SellerAccountID
-		sv.recordedPayoutAddress = payoutAddr
 		sellerMetrics.holdSellerRecorded.Add(1)
 		return true
 	}
 	if !call.transportFailed && call.status == http.StatusNotFound && isExactCoordinatorNotFoundBody(call.body) {
-		sv.recordedOfferID = o.ID
-		sv.recordedSellerAccountID = o.SellerAccountID
-		sv.recordedPayoutAddress = payoutAddr
 		sellerMetrics.holdSellerLegacy.Add(1)
 		return true
 	}
@@ -333,10 +422,38 @@ func (s *Server) recordHoldSeller(reqCtx context.Context, holdID string, sv *sel
 	if !call.transportFailed {
 		_ = json.Unmarshal(call.body, &env)
 	}
+	if holdSellerOutcomeUnknown(call) {
+		sellerMetrics.holdSellerUnknown.Add(1)
+		slog.Warn("seller record on routed hold has no definite outcome; the close names the seller and the coordinator decides",
+			"hold_id", cutHoldSellerLogValue(holdID), "offer_id", cutHoldSellerLogValue(o.ID), "status", call.status,
+			"code", cutHoldSellerLogValue(env.Error.Code), "transport_failed", call.transportFailed)
+		return true
+	}
 	sellerMetrics.holdSellerFailed.Add(1)
-	slog.Warn("seller not recorded on routed hold; closing without seller attribution",
-		"hold_id", holdID, "offer_id", o.ID, "status", call.status, "code", env.Error.Code, "transport_failed", call.transportFailed)
+	slog.Warn("seller refused on routed hold; closing without seller attribution",
+		"hold_id", cutHoldSellerLogValue(holdID), "offer_id", cutHoldSellerLogValue(o.ID), "status", call.status,
+		"code", cutHoldSellerLogValue(env.Error.Code))
 	return false
+}
+
+// holdSellerOutcomeUnknown reports a record whose outcome is not known: no
+// usable answer, or a status other than 200 and 4xx.
+func holdSellerOutcomeUnknown(call coordinatorBillingCall) bool {
+	if call.transportFailed {
+		return true
+	}
+	if call.status == http.StatusOK {
+		return false
+	}
+	return call.status < 400 || call.status >= 500
+}
+
+// cutHoldSellerLogValue cuts a logged value at holdSellerLogValueMax bytes.
+func cutHoldSellerLogValue(v string) string {
+	if len(v) > holdSellerLogValueMax {
+		return v[:holdSellerLogValueMax]
+	}
+	return v
 }
 
 // isExactCoordinatorNotFoundBody matches only the coordinator's strict
@@ -734,7 +851,7 @@ func estimateRoutedGrossCredits(admit routedBillingAdmitResponse, promptTok, cac
 // sellerCloseAttribution fills the seller close fields; the quote is
 // provisional and the Coordinator clamps or zeroes it.
 func sellerCloseAttribution(req *routedBillingCloseRequest, sv *sellerServed, admit routedBillingAdmitResponse, maxPrompt, maxOutput int64) {
-	if !sv.attributable {
+	if !sv.resolveHoldSeller() {
 		return
 	}
 	gross := estimateRoutedGrossCredits(admit, req.PromptTokens, req.CachedPromptTokens, req.CompletionTokens, req.UseBound, maxPrompt, maxOutput)

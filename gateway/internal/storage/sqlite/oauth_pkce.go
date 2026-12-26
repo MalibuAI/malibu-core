@@ -89,10 +89,10 @@ func pkceS256Matches(challenge, verifier string) bool {
 // StoreOAuthStatePKCE stores an OAuth state row (including optional S256 PKCE
 // code_challenge) subject to the per-IP active-state cap atomically.
 func (s *Store) StoreOAuthStatePKCE(ctx context.Context, state storage.OAuthState, maxPerIP int, now time.Time, codeChallenge string) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	if state.CreatedAt.IsZero() {
-		if now.IsZero() {
-			now = time.Now().UTC()
-		}
 		state.CreatedAt = now.UTC()
 	}
 	if state.ExpiresAt.IsZero() {

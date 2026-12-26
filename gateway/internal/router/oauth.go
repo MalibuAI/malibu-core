@@ -153,6 +153,10 @@ func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r
 	}
 	codeChallenge := strings.TrimSpace(r.URL.Query().Get("code_challenge"))
 	codeChallengeMethod := strings.TrimSpace(r.URL.Query().Get("code_challenge_method"))
+	if isCustomSchemeURL(returnTo) && action == oauthActionSellerBind {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "Custom-scheme callbacks are not allowed for seller bind")
+		return
+	}
 	if isCustomSchemeURL(returnTo) && codeChallenge == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_pkce_required", "PKCE S256 code_challenge is required for custom-scheme callbacks")
 		return
@@ -240,6 +244,10 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	}
 	if !s.returnToAllowed(returnTo) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
+		return
+	}
+	if isCustomSchemeURL(returnTo) && (action == oauthActionSellerBind || codeChallenge == "") {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_pkce_required", "PKCE S256 code_challenge is required for custom-scheme callbacks")
 		return
 	}
 	if action != "" && action != "mint" && !(flow.allowSeller && action == oauthActionSellerBind) {
@@ -352,7 +360,7 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	// before gaining seller scope or a seller_bind ticket (SPEC-056 v0.4.19).
 	googleUnverified := flow.provider == "google" && !auth.DeliverableEmail(identity.Email)
 	var extra, fragment url.Values
-	if flow.allowSeller && action == oauthActionSellerBind {
+	if flow.allowSeller && action == oauthActionSellerBind && !isCustomSchemeURL(returnTo) {
 		var ticket, code string
 		if googleUnverified {
 			code = "seller_console_auth_required"
@@ -913,6 +921,9 @@ func (s *Server) returnToAllowed(returnTo string) bool {
 		return false
 	}
 	if hasDotSegment(target.Path) || hasDotSegment(target.EscapedPath()) {
+		return false
+	}
+	if isCustomSchemeURL(returnTo) && strings.Contains(returnTo, "\\") {
 		return false
 	}
 	for _, allowed := range s.cfg.Auth.OAuth.ReturnToAllowlist {

@@ -199,12 +199,20 @@ func (s *Server) handleEmailAuthStart(w http.ResponseWriter, r *http.Request) {
 	msg := emailOTPMessage(email, code)
 	msg.IdempotencyKey = "email_otp:" + codeID
 	if _, err := sender.Send(ctx, msg); err != nil {
-		_ = store.DiscardEmailAuthCode(ctx, codeID)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if derr := store.DiscardEmailAuthCode(cleanupCtx, codeID); derr != nil {
+			slog.Warn("email otp discard failed", "error", derr)
+		}
 		slog.Warn("email otp send failed", "error", err)
 		writeError(w, http.StatusBadGateway, "server_error", "email_send_failed", "Could not send sign-in code email")
 		return
 	}
-	_ = store.ConsumePriorEmailAuthCodes(ctx, canonical, codeID, now)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if cerr := store.ConsumePriorEmailAuthCodes(cleanupCtx, canonical, codeID, now); cerr != nil {
+		slog.Warn("email otp consume prior failed", "error", cerr)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id": codeID,
 		"expires_in":   int(emailAuthCodeTTL.Seconds()),

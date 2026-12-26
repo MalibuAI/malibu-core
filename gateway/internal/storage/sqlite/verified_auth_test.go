@@ -141,4 +141,27 @@ func TestEmailAuthCodeAttemptsAndAppleNonceReplay(t *testing.T) {
 	}); !errors.Is(err, storage.ErrAccountInactive) {
 		t.Fatalf("expected ErrAccountInactive on banned email evasion, got %v", err)
 	}
+
+	// Out-of-order ConsumePriorEmailAuthCodes for an older code must NOT consume the newer code.
+	c1 := storage.EmailAuthCode{CodeID: "ec_old", CanonicalEmail: "race@example.com", Email: "race@example.com", CodeHash: codeHash[:], ClientIP: "1.2.3.4", MaxAttempts: 5, CreatedAt: now, ExpiresAt: now.Add(10 * time.Minute)}
+	c2 := storage.EmailAuthCode{CodeID: "ec_new", CanonicalEmail: "race@example.com", Email: "race@example.com", CodeHash: codeHash[:], ClientIP: "1.2.3.4", MaxAttempts: 5, CreatedAt: now.Add(time.Second), ExpiresAt: now.Add(10 * time.Minute)}
+	if err := store.StoreEmailAuthCode(ctx, c1, now.Add(-time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreEmailAuthCode(ctx, c2, now.Add(-time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConsumePriorEmailAuthCodes(ctx, "race@example.com", "ec_new", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConsumePriorEmailAuthCodes(ctx, "race@example.com", "ec_old", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.VerifyAndConsumeEmailAuthCode(ctx, EmailOTPVerifyRequest{
+		CodeID: "ec_new", CanonicalEmail: "race@example.com", CodeHash: codeHash[:],
+		AccountReq: VerifiedAccountRequest{AccountID: "acct_race", SignupEventID: "se_race", Now: now},
+		APIKey:     storage.APIKey{KeyID: "k_race", KeyHash: []byte("kh_race"), KeyHashPrefix: "mp_r"},
+	}); err != nil {
+		t.Fatalf("expected newer OTP ec_new to remain usable, got %v", err)
+	}
 }

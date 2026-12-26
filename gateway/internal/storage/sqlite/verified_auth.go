@@ -364,8 +364,14 @@ func (s *Store) ConsumePriorEmailAuthCodes(ctx context.Context, canonicalEmail, 
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE email_auth_codes
 		SET consumed_at = ?
-		WHERE canonical_email = ? AND code_id <> ? AND consumed_at = ''`,
-		encodeTime(now.UTC()), canonicalEmail, keepCodeID)
+		WHERE canonical_email = ?
+		  AND code_id <> ?
+		  AND consumed_at = ''
+		  AND EXISTS (
+		      SELECT 1 FROM email_auth_codes k
+		      WHERE k.code_id = ? AND k.consumed_at = '' AND email_auth_codes.rowid < k.rowid
+		  )`,
+		encodeTime(now.UTC()), canonicalEmail, keepCodeID, keepCodeID)
 	return err
 }
 

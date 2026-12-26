@@ -89,6 +89,7 @@ func TestAppleAndEmailAuthLinkToGoogleAccountAndIsolateGitHub(t *testing.T) {
 	ghID := auth.OAuthIdentity{ProviderUserID: "gh-alice", Email: "alice.smith@gmail.com", Scopes: []string{"read:user", "user:email"}}
 	apple := &fakeAppleVerifier{identity: auth.AppleIdentity{
 		Sub: "apple-alice", Email: "alicesmith@gmail.com", EmailVerified: true, IsPrivateEmail: false, ExpiresAt: now.Add(time.Hour),
+		TokenHash: func() []byte { s := sha256.Sum256([]byte("tok-apple-1")); return s[:] }(),
 	}}
 	mailer := &captureEmailSender{}
 
@@ -318,10 +319,18 @@ func TestCustomSchemeOAuthRequiresAndEnforcesPKCE(t *testing.T) {
 	}
 	assertErrorCode(t, noPKCE.Body.String(), "oauth_pkce_required")
 
-	// Start with valid S256 PKCE.
+	// Custom scheme with action=seller_bind is always rejected even with PKCE.
 	verifier := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	sellerBind := httptest.NewRecorder()
+	h.ServeHTTP(sellerBind, httptest.NewRequest(http.MethodGet, "/auth/google/start?action=seller_bind&return_to="+url.QueryEscape("malibu-signin://auth/callback")+"&code_challenge="+url.QueryEscape(challenge)+"&code_challenge_method=S256", nil))
+	if sellerBind.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on custom-scheme seller_bind, got %d %s", sellerBind.Code, sellerBind.Body.String())
+	}
+	assertErrorCode(t, sellerBind.Body.String(), "oauth_return_to_not_allowed")
+
+	// Start with valid S256 PKCE.
 	startURL := "/auth/google/start?return_to=" + url.QueryEscape("malibu-signin://auth/callback") +
 		"&code_challenge=" + url.QueryEscape(challenge) + "&code_challenge_method=S256"
 	startRec := httptest.NewRecorder()

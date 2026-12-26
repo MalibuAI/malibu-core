@@ -2,7 +2,6 @@ package router
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,8 +99,8 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	tokenHash := identity.TokenHash
 	if len(tokenHash) == 0 {
-		sum := sha256.Sum256([]byte(req.IdentityToken))
-		tokenHash = sum[:]
+		writeError(w, http.StatusUnauthorized, "authentication_error", "apple_token_invalid", "Apple identity token is invalid")
+		return
 	}
 
 	fullKey, key, err := s.keyMgr.Generate("")

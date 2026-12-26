@@ -116,6 +116,7 @@ func TestStripeCheckoutAndAutoRechargeFillCustomerEmail(t *testing.T) {
 	patch("acct_ar", `{"trigger_usd":5,"recharge_usd":20,"monthly_cap_usd":100}`, "ar@example.com")
 	patch("acct_ar", `{}`, "ar@example.com")
 	patch("acct_fail", `{"trigger_usd":5}`, "fail@example.com")
+	svc.background.Wait()
 	if custs["cus_ar"] != "ar@example.com" || posts["cus_ar"] != 1 {
 		t.Fatalf("ar: email=%q posts=%d", custs["cus_ar"], posts["cus_ar"])
 	}

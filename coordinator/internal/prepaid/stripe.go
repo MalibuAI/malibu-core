@@ -1300,9 +1300,15 @@ func (s *Service) patchAutoRecharge(w http.ResponseWriter, r *http.Request, acco
 	case err == nil:
 		if email := BuyerEmailFromHeader(r); email != "" {
 			if cust, exists, cErr := ss.GetStripeCustomer(r.Context(), accountID); cErr == nil && exists && cust.StripeCustomerID != "" && s.allowCustomerEmailFill(accountID, s.now().UTC()) {
-				if err := s.fillStripeCustomerEmail(r.Context(), accountID, cust.StripeCustomerID, email); err != nil {
-					s.shortenCustomerEmailCooldown(accountID, s.now().UTC())
-				}
+				fillCtx := context.WithoutCancel(r.Context())
+				custID := cust.StripeCustomerID
+				s.background.Add(1)
+				go func() {
+					defer s.background.Done()
+					if err := s.fillStripeCustomerEmail(fillCtx, accountID, custID, email); err != nil {
+						s.shortenCustomerEmailCooldown(accountID, s.now().UTC())
+					}
+				}()
 			}
 		}
 		writeJSON(w, http.StatusOK, formatAutoRechargeResponse(st))

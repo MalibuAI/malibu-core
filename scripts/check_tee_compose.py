@@ -476,7 +476,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "5371ec9c79656aa3e907f45b1fb671151c76df5c9062bd73a5cd5d97d1c613fb"
+PROD_CANONICAL_SHA256 = "e252bd8b30b5ae9f9814b6bb6b3e83bbc4578711d3a869cc1b90707a6f024f0d"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1941,7 +1941,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "1edacdedf3ba608228935e23e2738780607de4393800b96f0c72511d8adbb406"
+STANDBY_CANONICAL_SHA256 = "8df82aed6be827e90186935478ad23289cf1d45b1215c3bdcc38129cbeec8b55"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -3247,6 +3247,23 @@ def check_standby(
                     if not isinstance(entry, str):
                         continue
                     parts = urlsplit(entry)
+                    scheme = parts.scheme.lower()
+                    if scheme not in ("http", "https"):
+                        # Native app custom callback schemes do not send CORS requests,
+                        # but must still forbid dangerous schemes, userinfo, query, fragment, backslash, and dot segments.
+                        if scheme in ("javascript", "data", "file", "vbscript", "blob", "about") or not parts.netloc:
+                            errors.append(
+                                f"docker-compose.standby.yaml: gateway_yaml.auth.oauth.return_to_allowlist invalid custom scheme entry {entry!r}"
+                            )
+                        elif "@" in parts.netloc or parts.query or parts.fragment or "?" in entry or "#" in entry or "\\" in entry:
+                            errors.append(
+                                f"docker-compose.standby.yaml: gateway_yaml.auth.oauth.return_to_allowlist custom scheme entry {entry!r} has forbidden components"
+                            )
+                        elif any(seg.lower() in (".", "..", "%2e", "%2e%2e") for seg in parts.path.split("/")):
+                            errors.append(
+                                f"docker-compose.standby.yaml: gateway_yaml.auth.oauth.return_to_allowlist custom scheme entry {entry!r} has dot segment"
+                            )
+                        continue
                     origin = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else entry
                     if origin not in allowed_origins:
                         errors.append(

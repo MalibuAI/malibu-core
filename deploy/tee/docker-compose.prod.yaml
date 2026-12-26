@@ -87,11 +87,17 @@ x-malibu-templates:
       key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
       github_oauth_enabled: true
       google_oauth_enabled: true
+      apple_auth_enabled: true
+      apple:
+        allowed_audiences:
+          - tech.malibu.ios
+      email_otp_auth_enabled: true
       email_magic_link_enabled: false
       oauth:
         return_to_allowlist:
           - https://malibu.tech/console/auth/callback.html
           - https://www.malibu.tech/console/auth/callback.html
+          - malibu-signin://auth/callback
         callback_allowlist:
           - https://api.malibu.tech/auth/github/callback
           - https://api.malibu.tech/auth/google/callback

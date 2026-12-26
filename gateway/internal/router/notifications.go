@@ -605,7 +605,7 @@ func (s *Server) handleAccountNotifications(w http.ResponseWriter, r *http.Reque
 	}
 	emailOnFile := false
 	if idStore, ok := s.store.(identityByProviderStore); ok {
-		for _, provider := range []string{"github", "google"} {
+		for _, provider := range []string{"github", "google", "apple", "email"} {
 			identity, err := idStore.LookupAccountIdentityByProvider(r.Context(), validation.AccountID, provider)
 			if err == nil {
 				if auth.DeliverableEmail(identity.Email) {

@@ -39,11 +39,11 @@ const (
 // recoverableLoginProviders are the sign-in methods that can get a key back
 // for an account in a new browser: OAuth (GitHub, Google) and wallet login.
 // An instant-signup email identity is not one: no sign-in reuses it.
-var recoverableLoginProviders = []string{"github", "google", "evm", "solana"}
+var recoverableLoginProviders = []string{"github", "google", "apple", "email", "evm", "solana"}
 
 // buyerEmailProviders are the identities whose email is verified by the
 // provider, in the order they are preferred for the Stripe Customer.
-var buyerEmailProviders = []string{"github", "google"}
+var buyerEmailProviders = []string{"github", "google", "apple", "email"}
 
 func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == plansProxyPath || r.URL.Path == plansProxyPrefix || r.URL.Path == plansProxyPrefix+"catalog" {

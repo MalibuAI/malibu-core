@@ -1415,6 +1415,24 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 				slog.Info("expired wallet auth challenges pruned", "count", deleted)
 			}
 		}
+		if emailPruner, ok := store.(interface {
+			PruneExpiredEmailAuthCodes(context.Context, time.Time) (int64, error)
+		}); ok {
+			if deleted, err := emailPruner.PruneExpiredEmailAuthCodes(ctx, now); err != nil {
+				slog.Warn("email auth code prune failed", "error", err)
+			} else if deleted > 0 {
+				slog.Info("expired email auth codes pruned", "count", deleted)
+			}
+		}
+		if applePruner, ok := store.(interface {
+			PruneExpiredAppleAuthNonces(context.Context, time.Time) (int64, error)
+		}); ok {
+			if deleted, err := applePruner.PruneExpiredAppleAuthNonces(ctx, now); err != nil {
+				slog.Warn("apple auth nonce prune failed", "error", err)
+			} else if deleted > 0 {
+				slog.Info("expired apple auth nonces pruned", "count", deleted)
+			}
+		}
 	}
 	prune()
 	ticker := time.NewTicker(interval)

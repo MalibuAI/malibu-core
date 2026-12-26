@@ -774,6 +774,9 @@ type AuthConfig struct {
 	KeyHashSecret       string               `yaml:"key_hash_secret"`
 	GitHubOAuthEnabled  bool                 `yaml:"github_oauth_enabled"`
 	GoogleOAuthEnabled  bool                 `yaml:"google_oauth_enabled"`
+	AppleAuthEnabled    bool                 `yaml:"apple_auth_enabled"`
+	Apple               AppleAuthConfig      `yaml:"apple"`
+	EmailOTPAuthEnabled bool                 `yaml:"email_otp_auth_enabled"`
 	OAuth               OAuthConfig          `yaml:"oauth"`
 	Demo                DemoConfig           `yaml:"demo"`
 	WalletSessions      WalletSessionsConfig `yaml:"wallet_sessions"`
@@ -813,6 +816,12 @@ type OAuthConfig struct {
 	StateMaxPerIP     int               `yaml:"state_max_per_ip"`
 	GitHub            GitHubOAuthConfig `yaml:"github"`
 	Google            GoogleOAuthConfig `yaml:"google"`
+}
+
+type AppleAuthConfig struct {
+	AllowedAudiences []string `yaml:"allowed_audiences"`
+	JWKSURL          string   `yaml:"jwks_url"`
+	Issuer           string   `yaml:"issuer"`
 }
 
 type GoogleOAuthConfig struct {
@@ -868,6 +877,12 @@ type QuotasConfig struct {
 	GoogleSignupAccountsPerIPPerDay     int `yaml:"google_signup_accounts_per_ip_per_day"`
 	GoogleSignupAccountsPerSubnetPerDay int `yaml:"google_signup_accounts_per_subnet_per_day"`
 	GoogleSignupGlobalPerDay            int `yaml:"google_signup_global_per_day"`
+	AppleSignupAccountsPerIPPerDay      int `yaml:"apple_signup_accounts_per_ip_per_day"`
+	AppleSignupAccountsPerSubnetPerDay  int `yaml:"apple_signup_accounts_per_subnet_per_day"`
+	AppleSignupGlobalPerDay             int `yaml:"apple_signup_global_per_day"`
+	EmailSignupAccountsPerIPPerDay      int `yaml:"email_signup_accounts_per_ip_per_day"`
+	EmailSignupAccountsPerSubnetPerDay  int `yaml:"email_signup_accounts_per_subnet_per_day"`
+	EmailSignupGlobalPerDay             int `yaml:"email_signup_global_per_day"`
 	// WalletSignupAccountsPerIPPerDay caps new wallet sign-in accounts per
 	// client IP (IPv6 /64) over 24h (surface signup_wallet). A wallet keypair
 	// costs nothing to make and each new account gets the free daily
@@ -1319,10 +1334,16 @@ func Default() Config {
 			MaxRowsPerPass:          100_000,
 		}},
 		Auth: AuthConfig{
-			KeyPrefix:          "mp_",
-			KeyHash:            "hmac_sha256",
-			GitHubOAuthEnabled: true,
-			GoogleOAuthEnabled: false,
+			KeyPrefix:           "mp_",
+			KeyHash:             "hmac_sha256",
+			GitHubOAuthEnabled:  true,
+			GoogleOAuthEnabled:  false,
+			AppleAuthEnabled:    false,
+			EmailOTPAuthEnabled: false,
+			Apple: AppleAuthConfig{
+				JWKSURL: "https://appleid.apple.com/auth/keys",
+				Issuer:  "https://appleid.apple.com",
+			},
 			OAuth: OAuthConfig{StateMaxPerIP: 20, CallbackAllowlist: []string{
 				"https://api.malibu.tech/auth/github/callback",
 			}, GitHub: GitHubOAuthConfig{
@@ -1385,6 +1406,12 @@ func Default() Config {
 			GoogleSignupAccountsPerIPPerDay:     20,
 			GoogleSignupAccountsPerSubnetPerDay: 40,
 			GoogleSignupGlobalPerDay:            2000,
+			AppleSignupAccountsPerIPPerDay:      20,
+			AppleSignupAccountsPerSubnetPerDay:  40,
+			AppleSignupGlobalPerDay:             2000,
+			EmailSignupAccountsPerIPPerDay:      10,
+			EmailSignupAccountsPerSubnetPerDay:  25,
+			EmailSignupGlobalPerDay:             1000,
 			WalletSignupAccountsPerIPPerDay:     10,
 			WalletSignupAccountsPerSubnetPerDay: 40,
 			WalletSignupGlobalPerDay:            1000,
@@ -1916,7 +1943,7 @@ func (c Config) Validate() error {
 		}
 	}
 	for i, returnTo := range c.Auth.OAuth.ReturnToAllowlist {
-		if err := requireURL(fmt.Sprintf("auth.oauth.return_to_allowlist[%d]", i), returnTo); err != nil {
+		if err := validateReturnToAllowlistEntry(fmt.Sprintf("auth.oauth.return_to_allowlist[%d]", i), returnTo); err != nil {
 			return err
 		}
 	}
@@ -1961,6 +1988,33 @@ func (c Config) Validate() error {
 			return fmt.Errorf("auth.oauth.callback_allowlist must include a /auth/google/callback entry when Google OAuth is enabled")
 		}
 	}
+	if c.Auth.AppleAuthEnabled {
+		if len(c.Auth.Apple.AllowedAudiences) == 0 {
+			return fmt.Errorf("auth.apple.allowed_audiences must not be empty when Apple auth is enabled")
+		}
+		for i, aud := range c.Auth.Apple.AllowedAudiences {
+			if strings.TrimSpace(aud) == "" {
+				return fmt.Errorf("auth.apple.allowed_audiences[%d] must not be empty", i)
+			}
+		}
+		if err := requireHTTPSURL("auth.apple.jwks_url", c.Auth.Apple.JWKSURL); err != nil {
+			return err
+		}
+		if jwksU, err := url.Parse(c.Auth.Apple.JWKSURL); err != nil || !strings.EqualFold(jwksU.Hostname(), "appleid.apple.com") {
+			return fmt.Errorf("auth.apple.jwks_url host must be appleid.apple.com")
+		}
+		if strings.TrimSpace(c.Auth.Apple.Issuer) != "https://appleid.apple.com" {
+			return fmt.Errorf("auth.apple.issuer must be https://appleid.apple.com")
+		}
+	}
+	if c.Auth.EmailOTPAuthEnabled {
+		if strings.TrimSpace(c.Auth.KeyHashSecret) == "" {
+			return fmt.Errorf("auth.key_hash_secret must be set when email OTP auth is enabled")
+		}
+		if !c.Notifications.Enabled || strings.TrimSpace(c.Notifications.APIKey) == "" || strings.TrimSpace(c.Notifications.From) == "" {
+			return fmt.Errorf("notifications.enabled, api_key, and from must be set when email OTP auth is enabled")
+		}
+	}
 	if c.Auth.OAuth.StateMaxPerIP <= 0 {
 		return fmt.Errorf("auth.oauth.state_max_per_ip must be > 0")
 	}
@@ -1972,8 +2026,10 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.GitHubSignupAccountsPerIPPerDay <= 0 || c.Quotas.GitHubSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GitHubSignupGlobalPerDay <= 0 ||
 		c.Quotas.GoogleSignupAccountsPerIPPerDay <= 0 || c.Quotas.GoogleSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GoogleSignupGlobalPerDay <= 0 ||
+		c.Quotas.AppleSignupAccountsPerIPPerDay <= 0 || c.Quotas.AppleSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.AppleSignupGlobalPerDay <= 0 ||
+		c.Quotas.EmailSignupAccountsPerIPPerDay <= 0 || c.Quotas.EmailSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.EmailSignupGlobalPerDay <= 0 ||
 		c.Quotas.WalletSignupAccountsPerIPPerDay <= 0 || c.Quotas.WalletSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.WalletSignupGlobalPerDay <= 0 {
-		return fmt.Errorf("quotas.github_signup_*, quotas.google_signup_* and quotas.wallet_signup_* must be positive")
+		return fmt.Errorf("quotas.github_signup_*, quotas.google_signup_*, quotas.apple_signup_*, quotas.email_signup_* and quotas.wallet_signup_* must be positive")
 	}
 	if c.Quotas.AccountRequestRatePerSecond <= 0 {
 		return fmt.Errorf("quotas.account_request_rate_per_second must be positive")
@@ -2284,9 +2340,14 @@ func (c Config) Validate() error {
 	for i, returnTo := range c.Auth.OAuth.ReturnToAllowlist {
 		u, err := url.Parse(returnTo)
 		if err != nil || u.Scheme == "" || u.Host == "" {
-			continue // requireURL above already covered this.
+			continue // validateReturnToAllowlistEntry above already covered this.
 		}
-		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			// Native app custom callback schemes do not make CORS browser calls.
+			continue
+		}
+		origin := scheme + "://" + strings.ToLower(u.Host)
 		if _, ok := corsOrigins[origin]; !ok {
 			return fmt.Errorf("auth.oauth.return_to_allowlist[%d] origin %q missing matching cors.allowed_origins entry", i, origin)
 		}
@@ -3052,6 +3113,46 @@ func requireURL(field, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("%s must be an absolute URL", field)
+	}
+	return nil
+}
+
+func validateReturnToAllowlistEntry(field, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("%s must be an absolute URL", field)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "http" || scheme == "https" {
+		return nil
+	}
+	switch scheme {
+	case "javascript", "data", "file", "vbscript", "blob", "about":
+		return fmt.Errorf("%s uses forbidden scheme %q", field, scheme)
+	}
+	if len(scheme) == 0 || scheme[0] < 'a' || scheme[0] > 'z' {
+		return fmt.Errorf("%s uses invalid custom scheme %q", field, scheme)
+	}
+	for i := 1; i < len(scheme); i++ {
+		c := scheme[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+		if !isValid {
+			return fmt.Errorf("%s uses invalid custom scheme %q", field, scheme)
+		}
+	}
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#\\") {
+		return fmt.Errorf("%s custom-scheme URL must not contain userinfo, query, fragment, or backslash", field)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("%s custom-scheme URL must not contain whitespace or control characters", field)
+		}
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		lower := strings.ToLower(seg)
+		if seg == "." || seg == ".." || lower == "%2e" || lower == "%2e%2e" {
+			return fmt.Errorf("%s custom-scheme URL must not contain dot segments", field)
+		}
 	}
 	return nil
 }

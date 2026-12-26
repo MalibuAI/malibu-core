@@ -66,4 +66,11 @@ var (
 	ErrSupportVisitorCapacity     = errors.New("anonymous support chat is at capacity")
 	ErrSupportDraftNotPending     = errors.New("support draft is not pending")
 	ErrSupportDraftLimitReached   = errors.New("support ticket pending draft limit reached")
+	// Verified-email account linking, Apple Sign-In, and Email OTP errors.
+	ErrAccountInactive      = errors.New("account is not active")
+	ErrAccountLinkAmbiguous = errors.New("multiple accounts match this verified email")
+	ErrAppleTokenReused     = errors.New("apple identity token already used")
+	ErrEmailCodeInvalid     = errors.New("email verification code is invalid")
+	ErrEmailCodeExpired     = errors.New("email verification code has expired")
+	ErrEmailCodeLocked      = errors.New("email verification code locked after too many attempts")
 )

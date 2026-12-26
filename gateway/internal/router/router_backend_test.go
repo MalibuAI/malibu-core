@@ -3177,6 +3177,7 @@ func TestRouterBackend_FLOPBridgeEndToEnd(t *testing.T) {
 	bridgeCfg.Runner.AllowLoopbackMiners = true
 	pickerFalse := false
 	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
+	bridgeCfg.FlopMesh = flopbridge.FlopMeshConfig{Enabled: &pickerFalse}
 	bridgeCfg.Catalog.URL = catalogSrv.URL
 	bridgeCfg.Catalog.PickURL = ""
 	bridgeCfg.Catalog.TimeoutSeconds = 5
@@ -3347,6 +3348,7 @@ func TestRouterFlopProofStrippedAndSubmittedAsync(t *testing.T) {
 	bridgeCfg.Runner.AllowLoopbackMiners = true
 	pickerFalse := false
 	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
+	bridgeCfg.FlopMesh = flopbridge.FlopMeshConfig{Enabled: &pickerFalse}
 	bridgeCfg.Catalog.URL = catalogSrv.URL
 	bridgeCfg.Catalog.PickURL = ""
 	bridgeCfg.Catalog.TimeoutSeconds = 5

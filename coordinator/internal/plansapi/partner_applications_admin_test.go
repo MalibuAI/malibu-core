@@ -58,4 +58,6 @@ func TestPartnerApplicationsAdminRoutes(t *testing.T) {
 	want(http.MethodPost, base+"/2/approve", agreed, http.StatusConflict, "partner_exists")
 	want(http.MethodPost, base+"/2/reject", `{"decided_by":"op","note":"later"}`, http.StatusOK, `"status":"rejected"`)
 	want(http.MethodGet, AdminPartnersPath, "", http.StatusOK, `"code":"botco"`)
+	want(http.MethodPatch, base, `{}`, http.StatusMethodNotAllowed, "method_not_allowed")
+	want(http.MethodGet, base+"/statement", "", http.StatusNotFound, "not_found")
 }

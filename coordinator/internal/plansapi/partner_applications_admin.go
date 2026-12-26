@@ -20,6 +20,30 @@ type partnerApplicationRejectRequest struct {
 	Note      string `json:"note"`
 }
 
+// serveApplications routes AdminPartnersPath/applications/*; rest is the path
+// after "applications".
+func (h *PartnersAdminHandler) serveApplications(w http.ResponseWriter, r *http.Request, rest []string) {
+	method := ""
+	switch {
+	case len(rest) == 0:
+		method = http.MethodGet
+	case len(rest) == 2 && (rest[1] == "approve" || rest[1] == "reject"):
+		method = http.MethodPost
+	default:
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+		return
+	}
+	if r.Method != method {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if len(rest) == 0 {
+		h.listApplications(w, r)
+		return
+	}
+	h.decideApplication(w, r, rest[0], rest[1])
+}
+
 func (h *PartnersAdminHandler) listApplications(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	before := int64(0)

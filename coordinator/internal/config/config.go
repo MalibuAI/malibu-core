@@ -3849,9 +3849,6 @@ func (c Config) Validate() error {
 	if c.Auth.OperatorKey == "" {
 		return fmt.Errorf("auth.operator_key must be set")
 	}
-	if err := c.Partners.validate(); err != nil {
-		return err
-	}
 	// After PR #172 (issue #87 item 3), the legacy
 	// operator_key fallback on /internal/* is gone, so the coordinator
 	// MUST have a distinct gateway_service_token or every /internal/*
@@ -4402,6 +4399,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.MemberTiers.Validate(); err != nil {
+		return err
+	}
+	if err := c.Partners.Validate(); err != nil {
 		return err
 	}
 	if len(c.Billing.RoutedRateCard) > 0 {

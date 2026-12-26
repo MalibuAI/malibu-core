@@ -165,6 +165,7 @@ func TestPartnerApplicationValidation(t *testing.T) {
 		"no volume":       func(f *PartnerApplicationForm) { f.ExpectedVolume = "" },
 		"no promotion":    func(f *PartnerApplicationForm) { f.Promotion = "" },
 		"no terms":        func(f *PartnerApplicationForm) { f.TermsVersion = "" },
+		"reserved code":   func(f *PartnerApplicationForm) { f.PreferredCode = "applications" },
 		"generated code":  func(f *PartnerApplicationForm) { f.PreferredCode = "mb0000000a" },
 		"control":         func(f *PartnerApplicationForm) { f.Company = "a\x1bb" },
 		"newline in name": func(f *PartnerApplicationForm) { f.Company = "a\nb" },

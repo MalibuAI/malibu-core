@@ -107,23 +107,43 @@ func (s *Store) ListRecentPaymentEvents(ctx context.Context, maxAge time.Duratio
 		return ts, ok && acct != "" && amt > 0 && (!hasCursor || compareEventOrder(ts, evID, afterTS, afterEventID) > 0)
 	}
 
-	prepaid, err := scanKeysetPrepaid(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
+	prepaid, pTrunc, pFloor, err := scanKeysetPrepaid(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
 	if err != nil {
 		return nil, err
 	}
-	plans, err := scanKeysetPlans(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
+	plans, plTrunc, plFloor, err := scanKeysetPlans(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
 	if err != nil {
 		return nil, err
 	}
-	unlimited, err := scanKeysetUnlimited(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
+	unlimited, uTrunc, uFloor, err := scanKeysetUnlimited(ctx, r, sqlCutoff, sqlUpper, limit, batchLimit, accept)
 	if err != nil {
 		return nil, err
+	}
+
+	var hasCapFloor bool
+	var capFloor time.Time
+	for _, sc := range []struct {
+		trunc bool
+		floor time.Time
+	}{{pTrunc, pFloor}, {plTrunc, plFloor}, {uTrunc, uFloor}} {
+		if sc.trunc && (!hasCapFloor || sc.floor.Before(capFloor)) {
+			hasCapFloor, capFloor = true, sc.floor
+		}
 	}
 
 	out := make([]RecentPaymentEvent, 0, len(prepaid)+len(plans)+len(unlimited))
 	out = append(out, prepaid...)
 	out = append(out, plans...)
 	out = append(out, unlimited...)
+	if hasCapFloor {
+		filtered := out[:0]
+		for _, ev := range out {
+			if !ev.occurredAt.After(capFloor) {
+				filtered = append(filtered, ev)
+			}
+		}
+		out = filtered
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return compareEventOrder(out[i].occurredAt, out[i].EventID, out[j].occurredAt, out[j].EventID) < 0
 	})
@@ -183,14 +203,24 @@ func prepaidEventsSQL() string {
 	return b("closed_at_utc", "p.closed_at_utc IS NOT NULL AND p.closed_at_utc<>''") + ` UNION ALL ` + b("created_at_utc", "(p.closed_at_utc IS NULL OR p.closed_at_utc='')") + ` ORDER BY occurred_at_utc ASC,payer ASC,nonce ASC LIMIT ?3`
 }
 
-func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, error) {
+func cappedFloor(out []RecentPaymentEvent) time.Time {
+	var maxTS time.Time
+	for _, ev := range out {
+		if ev.occurredAt.After(maxTS) {
+			maxTS = ev.occurredAt
+		}
+	}
+	return maxTS
+}
+
+func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, bool, time.Time, error) {
 	q := prepaidEventsSQL()
 	var out []RecentPaymentEvent
 	hasRaw, rawTS, rawPayer, rawNonce := 0, "", "", ""
 	for batch := range maxPaymentScanBatches {
 		rows, err := db.QueryContext(ctx, q, sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawPayer, rawNonce)
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: query prepaid: %w", err)
+			return nil, false, time.Time{}, fmt.Errorf("payment emails: query prepaid: %w", err)
 		}
 		n, lastTS, lastPayer, lastNonce := 0, "", "", ""
 		for rows.Next() {
@@ -198,7 +228,7 @@ func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper 
 			var amt int64
 			if err := rows.Scan(&payer, &nonce, &acct, &amt, &txHash, &tsRaw, &src); err != nil {
 				_ = rows.Close()
-				return nil, fmt.Errorf("payment emails: scan prepaid: %w", err)
+				return nil, false, time.Time{}, fmt.Errorf("payment emails: scan prepaid: %w", err)
 			}
 			n++
 			lastTS, lastPayer, lastNonce = tsRaw, payer, nonce
@@ -211,30 +241,31 @@ func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper 
 		err = rows.Err()
 		_ = rows.Close()
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: iterate prepaid: %w", err)
+			return nil, false, time.Time{}, fmt.Errorf("payment emails: iterate prepaid: %w", err)
 		}
 		if doneBatch(n, batchLimit, wantLimit, lastTS, out) {
 			break
 		}
 		if batch == maxPaymentScanBatches-1 {
 			if len(out) == 0 {
-				return nil, fmt.Errorf("payment emails: prepaid scan exceeded %d-batch cap with 0 events", maxPaymentScanBatches)
+				return nil, false, time.Time{}, fmt.Errorf("payment emails: prepaid scan exceeded %d-batch cap with 0 events", maxPaymentScanBatches)
 			}
 			log.Printf("payment emails: prepaid scan reached %d-batch cap (collected=%d)", maxPaymentScanBatches, len(out))
+			return out, true, cappedFloor(out), nil
 		}
 		hasRaw, rawTS, rawPayer, rawNonce = 1, lastTS, lastPayer, lastNonce
 	}
-	return out, nil
+	return out, false, time.Time{}, nil
 }
 
-func scanKeysetPlans(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, error) {
+func scanKeysetPlans(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, bool, time.Time, error) {
 	const q = `SELECT id, account_id, event_type, tier, price_credits, created_at_utc FROM plan_events WHERE event_type IN ('subscribe', 'upgrade', 'renew') AND price_credits > 0 AND LOWER(TRIM(tier)) <> ?1 AND created_at_utc >= ?2 AND created_at_utc <= ?3 AND (?5 = 0 OR created_at_utc > ?6 OR (created_at_utc = ?6 AND id > ?7)) ORDER BY created_at_utc ASC, id ASC LIMIT ?4`
 	var out []RecentPaymentEvent
 	hasRaw, rawTS, rawID := 0, "", int64(0)
 	for batch := range maxPaymentScanBatches {
 		rows, err := db.QueryContext(ctx, q, UnlimitedTier, sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawID)
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: query plans: %w", err)
+			return nil, false, time.Time{}, fmt.Errorf("payment emails: query plans: %w", err)
 		}
 		n, lastTS, lastID := 0, "", int64(0)
 		for rows.Next() {
@@ -242,7 +273,7 @@ func scanKeysetPlans(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper st
 			var acct, evType, tier, tsRaw string
 			if err := rows.Scan(&id, &acct, &evType, &tier, &amt, &tsRaw); err != nil {
 				_ = rows.Close()
-				return nil, fmt.Errorf("payment emails: scan plan: %w", err)
+				return nil, false, time.Time{}, fmt.Errorf("payment emails: scan plan: %w", err)
 			}
 			n++
 			lastTS, lastID = tsRaw, id
@@ -255,30 +286,31 @@ func scanKeysetPlans(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper st
 		err = rows.Err()
 		_ = rows.Close()
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: iterate plans: %w", err)
+			return nil, false, time.Time{}, fmt.Errorf("payment emails: iterate plans: %w", err)
 		}
 		if doneBatch(n, batchLimit, wantLimit, lastTS, out) {
 			break
 		}
 		if batch == maxPaymentScanBatches-1 {
 			if len(out) == 0 {
-				return nil, fmt.Errorf("payment emails: plans scan exceeded %d-batch cap with 0 events", maxPaymentScanBatches)
+				return nil, false, time.Time{}, fmt.Errorf("payment emails: plans scan exceeded %d-batch cap with 0 events", maxPaymentScanBatches)
 			}
 			log.Printf("payment emails: plans scan reached %d-batch cap (collected=%d)", maxPaymentScanBatches, len(out))
+			return out, true, cappedFloor(out), nil
 		}
 		hasRaw, rawTS, rawID = 1, lastTS, lastID
 	}
-	return out, nil
+	return out, false, time.Time{}, nil
 }
 
-func scanKeysetUnlimited(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, error) {
+func scanKeysetUnlimited(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper string, wantLimit, batchLimit int, accept acceptFn) ([]RecentPaymentEvent, bool, time.Time, error) {
 	const q = `SELECT i.stripe_invoice_id, i.account_id, i.invoice_kind, i.amount_cents, i.created_at_utc FROM unlimited_subscription_invoices i WHERE i.invoice_kind IN ('monthly', 'annual', 'seat') AND i.amount_cents > 0 AND i.charge_id > 0 AND i.created_at_utc >= ?1 AND i.created_at_utc <= ?2 AND (?4 = 0 OR i.created_at_utc > ?5 OR (i.created_at_utc = ?5 AND i.stripe_invoice_id > ?6)) AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = i.charge_id) ORDER BY i.created_at_utc ASC, i.stripe_invoice_id ASC LIMIT ?3`
 	var out []RecentPaymentEvent
 	hasRaw, rawTS, rawInv := 0, "", ""
 	for batch := range maxPaymentScanBatches {
 		rows, err := db.QueryContext(ctx, q, sqlCutoff, sqlUpper, batchLimit, hasRaw, rawTS, rawInv)
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: query unlimited: %w", err)
+			return nil, false, time.Time{}, fmt.Errorf("payment emails: query unlimited: %w", err)
 		}
 		n, lastTS, lastInv := 0, "", ""
 		for rows.Next() {
@@ -286,7 +318,7 @@ func scanKeysetUnlimited(ctx context.Context, db allowanceDB, sqlCutoff, sqlUppe
 			var cents int64
 			if err := rows.Scan(&invID, &acct, &kind, &cents, &tsRaw); err != nil {
 				_ = rows.Close()
-				return nil, fmt.Errorf("payment emails: scan unlimited: %w", err)
+				return nil, false, time.Time{}, fmt.Errorf("payment emails: scan unlimited: %w", err)
 			}
 			n++
 			lastTS, lastInv = tsRaw, invID
@@ -300,20 +332,21 @@ func scanKeysetUnlimited(ctx context.Context, db allowanceDB, sqlCutoff, sqlUppe
 		err = rows.Err()
 		_ = rows.Close()
 		if err != nil {
-			return nil, fmt.Errorf("payment emails: iterate unlimited: %w", err)
+			return nil, false, time.Time{}, fmt.Errorf("payment emails: iterate unlimited: %w", err)
 		}
 		if doneBatch(n, batchLimit, wantLimit, lastTS, out) {
 			break
 		}
 		if batch == maxPaymentScanBatches-1 {
 			if len(out) == 0 {
-				return nil, fmt.Errorf("payment emails: unlimited scan exceeded %d-batch cap with 0 events", maxPaymentScanBatches)
+				return nil, false, time.Time{}, fmt.Errorf("payment emails: unlimited scan exceeded %d-batch cap with 0 events", maxPaymentScanBatches)
 			}
 			log.Printf("payment emails: unlimited scan reached %d-batch cap (collected=%d)", maxPaymentScanBatches, len(out))
+			return out, true, cappedFloor(out), nil
 		}
 		hasRaw, rawTS, rawInv = 1, lastTS, lastInv
 	}
-	return out, nil
+	return out, false, time.Time{}, nil
 }
 
 func classifyPrepaidPayment(payer, nonce, txHash, stripeSource string) (kind, rail, ref string) {

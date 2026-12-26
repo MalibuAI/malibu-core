@@ -3,6 +3,8 @@ package notifications
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -215,5 +217,28 @@ func TestPaymentEmailRunnerLifecycle(t *testing.T) {
 	delete(fSt.rows, events[0].EventID+"|"+storage.EmailTemplatePaymentTopUpConfirmed) // simulate SQLite stale reclaim
 	if res, err := fr.RunOnce(context.Background()); err != nil || res.Sent != 1 || len(fSnd.msgs) != 2 || fSnd.msgs[0].IdempotencyKey != fSnd.msgs[1].IdempotencyKey {
 		t.Fatalf("stale reclaim must reuse exact Idempotency-Key: res=%+v msgs=%d err=%v", res, len(fSnd.msgs), err)
+	}
+}
+
+func TestResendClientSendsIdempotencyKeyOnRetry(t *testing.T) {
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		if len(keys) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"re_ok_1"}`))
+	}))
+	defer srv.Close()
+	msg := Message{To: "buyer@example.com", Subject: "Hi", HTML: "<p>Hi</p>", Text: "Hi", Transactional: true, IdempotencyKey: "payment:prepaid:stripe:pi_1:payment_topup_confirmed"}
+	c := ResendClient{APIURL: srv.URL, APIKey: "re_test", From: "Malibu <hello@mail.malibu.tech>", Client: srv.Client()}
+	if id, err := c.Send(context.Background(), msg); err != nil || id != "re_ok_1" || len(keys) != 2 || keys[0] != msg.IdempotencyKey || keys[1] != msg.IdempotencyKey {
+		t.Fatalf("retry idempotency mismatch: id=%q keys=%v err=%v", id, keys, err)
+	}
+	c.DryRun = true
+	if id, err := c.Send(context.Background(), msg); err != nil || id != DryRunMessageID || len(keys) != 2 {
+		t.Fatalf("dry-run hit network: id=%q keys=%v err=%v", id, keys, err)
 	}
 }

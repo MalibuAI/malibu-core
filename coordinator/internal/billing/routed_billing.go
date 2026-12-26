@@ -1034,6 +1034,18 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				available := bal.Available()
 				if !in.ClampOutputTokens {
 					if available <= 0 {
+						// Preserve the two-step ClampOutputTokens fallback into
+						// remaining stake allowance for auto-funded stakers with
+						// $0 available prepaid balance.
+						if in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
+							granted, spent, held, aErr := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
+							if aErr != nil {
+								return aErr
+							}
+							if granted > 0 && remainingAllowance(granted, spent, held) > 0 {
+								return ErrRoutedInsufficientPrepaid
+							}
+						}
 						return ErrRoutedNoPrepaidAccount
 					}
 					if effectiveBound > available {

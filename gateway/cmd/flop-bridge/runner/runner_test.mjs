@@ -1923,18 +1923,23 @@ test("resolveModelIdentity normalizes requestedSlug and sets backendModelName ma
   assert.deepEqual(identity.decodePolicyHash, decodePolicyHash);
 
   await t.test("matches @flop-labs/sdk modelIdentityHash and differs when backendModelName is omitted", async (st) => {
-    const sdkMinerAdmissionPath = path.join(
+    const sdkRoot = path.join(
       path.dirname(fileURLToPath(import.meta.url)),
       "node_modules",
       "@flop-labs",
       "sdk",
-      "dist",
-      "miner-admission.js",
     );
-    if (!fs.existsSync(sdkMinerAdmissionPath)) {
+    const sdkMinerAdmissionPath = path.join(sdkRoot, "dist", "miner-admission.js");
+    if (!fs.existsSync(sdkRoot)) {
       st.skip("@flop-labs/sdk is not installed in runner/node_modules");
       return;
     }
+    // Fail loudly if the SDK is installed but its internal miner-admission layout changed.
+    assert.equal(
+      fs.existsSync(sdkMinerAdmissionPath),
+      true,
+      "expected @flop-labs/sdk/dist/miner-admission.js when @flop-labs/sdk is installed",
+    );
     const { modelIdentityHash } = await import(pathToFileURL(sdkMinerAdmissionPath).href);
     const actualHash = modelIdentityHash(identity);
     const expectedHash = modelIdentityHash({

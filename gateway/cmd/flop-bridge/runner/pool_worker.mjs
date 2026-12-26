@@ -86,6 +86,8 @@ export async function resolveModelIdentity(api, model, computeChannel) {
   const at = await api.at(hash);
   const registry = at.query.modelRegistry;
   const entries = await registry.models.entries();
+  // @flop-labs/sdk@0.19.0 compares requestedSlug in lowercase (qwen4-chat, metered-pricing)
+  // and hashes both requestedSlug and backendModelName in modelIdentityHash().
   const requestedSlug = String(model).trim().toLowerCase();
   const candidates = [];
   for (const [storageKey, raw] of entries) {

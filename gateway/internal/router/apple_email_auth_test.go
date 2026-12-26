@@ -116,11 +116,12 @@ func TestAppleAndEmailAuthLinkToGoogleAccountAndIsolateGitHub(t *testing.T) {
 		APIKey    string `json:"api_key"`
 		KeyID     string `json:"key_id"`
 		KeyPrefix string `json:"key_prefix"`
+		Email     string `json:"email"`
 	}
 	if err := json.Unmarshal(handoffRec.Body.Bytes(), &handoffBody); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(handoffBody.APIKey, "mp_") || handoffBody.KeyID == "" || handoffBody.KeyPrefix == "" {
+	if !strings.HasPrefix(handoffBody.APIKey, "mp_") || handoffBody.KeyID == "" || handoffBody.KeyPrefix == "" || handoffBody.Email != "alice.smith@gmail.com" {
 		t.Fatalf("unexpected handoff body: %+v", handoffBody)
 	}
 	ggAcct, err := store.LookupAccountByIdentity(context.Background(), "google", "gg-alice")
@@ -151,13 +152,14 @@ func TestAppleAndEmailAuthLinkToGoogleAccountAndIsolateGitHub(t *testing.T) {
 		APIKey         string `json:"api_key"`
 		KeyID          string `json:"key_id"`
 		KeyPrefix      string `json:"key_prefix"`
+		Email          string `json:"email"`
 		IsNew          bool   `json:"is_new_account"`
 		LinkedExisting bool   `json:"linked_existing_account"`
 	}
 	if err := json.Unmarshal(appleRec.Body.Bytes(), &appleBody); err != nil {
 		t.Fatal(err)
 	}
-	if appleBody.IsNew || !appleBody.LinkedExisting || !strings.HasPrefix(appleBody.APIKey, "mp_") {
+	if appleBody.IsNew || !appleBody.LinkedExisting || !strings.HasPrefix(appleBody.APIKey, "mp_") || appleBody.Email != "alicesmith@gmail.com" {
 		t.Fatalf("expected apple link to existing google account: %+v", appleBody)
 	}
 	appleAcct, err := store.LookupAccountByIdentity(context.Background(), "apple", "apple-alice")
@@ -199,13 +201,14 @@ func TestAppleAndEmailAuthLinkToGoogleAccountAndIsolateGitHub(t *testing.T) {
 	}
 	var verifyBody struct {
 		APIKey         string `json:"api_key"`
+		Email          string `json:"email"`
 		IsNew          bool   `json:"is_new_account"`
 		LinkedExisting bool   `json:"linked_existing_account"`
 	}
 	if err := json.Unmarshal(verifyRec.Body.Bytes(), &verifyBody); err != nil {
 		t.Fatal(err)
 	}
-	if verifyBody.IsNew || !verifyBody.LinkedExisting || !strings.HasPrefix(verifyBody.APIKey, "mp_") {
+	if verifyBody.IsNew || !verifyBody.LinkedExisting || !strings.HasPrefix(verifyBody.APIKey, "mp_") || verifyBody.Email != "alice.smith+ios@googlemail.com" {
 		t.Fatalf("expected email OTP link to google account: %+v", verifyBody)
 	}
 	emailAcct, err := store.LookupAccountByIdentity(context.Background(), "email", storage.CanonicalEmail("alice.smith+ios@googlemail.com"))
@@ -367,13 +370,50 @@ func TestCustomSchemeOAuthRequiresAndEnforcesPKCE(t *testing.T) {
 		t.Fatalf("expected 400 on bad verifier, got %d %s", badEx.Code, badEx.Body.String())
 	}
 
-	// Correct verifier succeeds 200 and returns the minted key.
+	// Correct verifier succeeds 200 and returns the minted key and email.
 	goodEx := postJSON(h, "/auth/handoff/exchange", map[string]any{
 		"handoff":       handoff,
 		"code_verifier": verifier,
 	})
-	if goodEx.Code != http.StatusOK || !strings.Contains(goodEx.Body.String(), `"mp_`) {
-		t.Fatalf("expected 200 with mp_ key, got %d %s", goodEx.Code, goodEx.Body.String())
+	if goodEx.Code != http.StatusOK || !strings.Contains(goodEx.Body.String(), `"mp_`) || !strings.Contains(goodEx.Body.String(), `"email":"pkce@gmail.com"`) {
+		t.Fatalf("expected 200 with mp_ key and email, got %d %s", goodEx.Code, goodEx.Body.String())
+	}
+}
+
+func TestHandoffOmitsNoReplyEmailAndRepeatAppleReturnsStoredEmail(t *testing.T) {
+	now := time.Now().UTC()
+	ghID := auth.OAuthIdentity{ProviderUserID: "gh-noreply-1", Email: "999+dev@users.noreply.github.com", Scopes: []string{"read:user", "user:email"}}
+	apple := &fakeAppleVerifier{identity: auth.AppleIdentity{
+		Sub: "apple-repeat", Email: "repeat@example.com", EmailVerified: true, IsPrivateEmail: false, ExpiresAt: now.Add(time.Hour),
+		TokenHash: func() []byte { s := sha256.Sum256([]byte("tok-rep-1")); return s[:] }(),
+	}}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{identity: ghID}, enableAppleAndEmailTestAuth, WithAppleVerifier(apple))
+
+	// GitHub account with noreply email omits "email" on handoff exchange.
+	ghState, ghCookie := startOAuth(t, h, "https://api.malibu.tech/auth/github/callback")
+	ghReq := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=ok&state="+url.QueryEscape(ghState), nil)
+	ghReq.AddCookie(ghCookie)
+	ghResp := httptest.NewRecorder()
+	h.ServeHTTP(ghResp, ghReq)
+	loc, _ := url.Parse(ghResp.Header().Get("Location"))
+	exRec := postJSON(h, "/auth/handoff/exchange", map[string]any{"handoff": loc.Query().Get("handoff")})
+	if exRec.Code != http.StatusOK || strings.Contains(exRec.Body.String(), `"email"`) {
+		t.Fatalf("expected noreply GitHub handoff to omit email, got %d %s", exRec.Code, exRec.Body.String())
+	}
+
+	// First Apple sign-in stores email and returns it.
+	first := postJSON(h, "/v1/auth/apple/exchange", map[string]any{"identity_token": "tok-rep-1", "nonce": "nonce-1"})
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"email":"repeat@example.com"`) {
+		t.Fatalf("expected first apple exchange to return email, got %d %s", first.Code, first.Body.String())
+	}
+	// Repeat Apple sign-in omits email claim in JWT; gateway still returns stored email.
+	apple.mu.Lock()
+	apple.identity.Email = ""
+	apple.identity.TokenHash = func() []byte { s := sha256.Sum256([]byte("tok-rep-2")); return s[:] }()
+	apple.mu.Unlock()
+	second := postJSON(h, "/v1/auth/apple/exchange", map[string]any{"identity_token": "tok-rep-2", "nonce": "nonce-2"})
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"email":"repeat@example.com"`) {
+		t.Fatalf("expected repeat apple exchange to return stored email, got %d %s", second.Code, second.Body.String())
 	}
 }
 

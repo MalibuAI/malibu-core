@@ -1,4 +1,5 @@
 {
+  "auth_email_unfunded_402_note": "Returns optional email on POST /v1/auth/apple/exchange, POST /v1/auth/email/verify, and POST /auth/handoff/exchange (via PrimaryAccountEmail: google > email > apple > github, excluding @users.noreply.github.com; no handoff.Contract change). Modeled auth, OAuth, handoff, and API-key lifecycle transitions are unchanged.",
   "auto_routing_note": "Layer 2 auto-routing CORS headers: cors.go exposes X-Malibu-Auto-Reason and X-Malibu-Auto-Model in Access-Control-Expose-Headers; authentication, OAuth, handoff, and API-key lifecycle transitions are unchanged.",
   "id": "buyer-auth",
   "name": "Buyer Signup, Handoff, and API Key Lifecycle",

@@ -218,7 +218,7 @@ func TestUnlimitedCardAdmitScopingAndGuards(t *testing.T) {
 	if !uBal(t, s, a).StripeBlocked() {
 		t.Fatal("blocked")
 	}
-	ok(t, e2(admitUnlimitedTest(t, s, a, "r2", UnlimitedModel, uMn(now, 9))), ErrRoutedBillingUnsupported)
+	ok(t, e2(admitUnlimitedTest(t, s, a, "r2", UnlimitedModel, uMn(now, 9))), ErrRoutedInsufficientPrepaid)
 	ok(t, uCD(s, "edw", "dpc2", "won", uMn(now, 10)))
 	uDisp(t, s, "ed3", "dpc2", "pc2", 25_000_000, uMn(now, 11))
 	if uBal(t, s, a).StripeBlocked() {

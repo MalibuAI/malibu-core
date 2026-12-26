@@ -6901,7 +6901,7 @@ later phases.
    - `WalletSession` (`mps_`) callers -> HTTP 403 `routed_model_wallet_session_forbidden`
    - `/v1/messages`, `/v1/responses`, `/v1/swarm/*`, or hosted swarm seats -> HTTP 400 `routed_model_endpoint_unsupported`
    - `relay_blind` / SPEC-049 privacy-class callers -> HTTP 400 `privacy_mode_unsatisfied`
-   - Trusted pool / engine selectors and free `donation` / `wholesale_postpaid` accounts -> HTTP 403 `routed_model_billing_unsupported`
+   - Trusted pool / engine selectors and `wholesale_postpaid` accounts -> HTTP 403 `routed_model_billing_unsupported` (unfunded accounts with neither a prepaid balance record nor an allowance grant -> HTTP 402 `insufficient_balance`)
    - Non-positive `max_tokens` or `max_completion_tokens` (`< 1`) -> HTTP 400 `max_tokens_exceeded`
    - Non-text multimodal `content` parts (such as `image_url`) -> HTTP 400 `unsupported_media`
    Only authenticated prepaid (`SPEC-052`) and active stake-allowance (`SPEC-050`)

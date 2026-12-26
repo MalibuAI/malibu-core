@@ -916,7 +916,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			case errors.Is(selErr, errAutoAllowanceExhausted):
 				return ErrRoutedAllowanceExhausted
 			case errors.Is(selErr, errAutoBillingUnsupported):
-				return ErrRoutedBillingUnsupported
+				return ErrRoutedInsufficientPrepaid
 			case selErr != nil:
 				return selErr
 			}
@@ -1008,7 +1008,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					return err
 				}
 				if !prepaidKnown {
-					return ErrRoutedBillingUnsupported
+					return ErrRoutedInsufficientPrepaid
 				}
 			}
 			bal, err := prepaidBalance(ctx, conn, in.AccountID)

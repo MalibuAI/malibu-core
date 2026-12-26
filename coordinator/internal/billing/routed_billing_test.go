@@ -290,7 +290,7 @@ func TestRoutedBillingOverageOptOutDonationZeroBalanceAndReaper(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	day := "2026-12-06"
 
-	// M5: Account with neither prepaid balance nor allowance grant is refused as unsupported.
+	// M5: Account with neither prepaid balance nor allowance grant returns insufficient prepaid (402).
 	_, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 		AccountID:           "acct-donation",
 		RequestID:           "routed-donation-1",
@@ -305,8 +305,8 @@ func TestRoutedBillingOverageOptOutDonationZeroBalanceAndReaper(t *testing.T) {
 		GlobalMultiplierPPM: 1_000_000,
 		Now:                 now,
 	})
-	if !errors.Is(err, ErrRoutedBillingUnsupported) {
-		t.Fatalf("expected ErrRoutedBillingUnsupported for donation account, got %v", err)
+	if !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("expected ErrRoutedInsufficientPrepaid for unfunded account, got %v", err)
 	}
 
 	// H4: Auto funding respects allowanceOverage=false even when prepaid balance exists.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestBuyerEmailFromHeaderValidation(t *testing.T) {
@@ -117,5 +118,20 @@ func TestStripeCheckoutAndAutoRechargeFillCustomerEmail(t *testing.T) {
 	patch("acct_fail", `{"trigger_usd":5}`, "fail@example.com")
 	if custs["cus_ar"] != "ar@example.com" || posts["cus_ar"] != 1 {
 		t.Fatalf("ar: email=%q posts=%d", custs["cus_ar"], posts["cus_ar"])
+	}
+	// Cooldown expires after 10m, shortens to 1m on failure, and evicts at 4096 entries.
+	t0 := *nowp
+	if !svc.allowCustomerEmailFill("acct_cd", t0) || svc.allowCustomerEmailFill("acct_cd", t0.Add(9*time.Minute)) || !svc.allowCustomerEmailFill("acct_cd", t0.Add(10*time.Minute)) {
+		t.Fatal("10m cooldown expiry mismatch")
+	}
+	svc.shortenCustomerEmailCooldown("acct_cd", t0.Add(10*time.Minute))
+	if svc.allowCustomerEmailFill("acct_cd", t0.Add(10*time.Minute+30*time.Second)) || !svc.allowCustomerEmailFill("acct_cd", t0.Add(11*time.Minute)) {
+		t.Fatal("1m failure cooldown mismatch")
+	}
+	for i := 0; i < stripeCustomerEmailMaxCache+5; i++ {
+		svc.allowCustomerEmailFill("acct_ev_"+strings.Repeat("x", i%4)+time.Duration(i).String(), t0.Add(20*time.Minute))
+	}
+	if len(svc.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
+		t.Fatalf("expected cache eviction below cap, got %d", len(svc.emailFillLastByAcct))
 	}
 }

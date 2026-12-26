@@ -252,10 +252,11 @@ func (s *Service) VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.Prom
 const BuyerEmailHeader = "X-MacProvider-Buyer-Email"
 
 const (
-	buyerEmailMaxLen            = 254
-	stripeCustomerEmailTimeout  = 3 * time.Second
-	stripeCustomerEmailCooldown = 10 * time.Minute
-	stripeCustomerEmailMaxCache = 4096
+	buyerEmailMaxLen                = 254
+	stripeCustomerEmailTimeout      = 3 * time.Second
+	stripeCustomerEmailCooldown     = 10 * time.Minute
+	stripeCustomerEmailFailCooldown = 1 * time.Minute
+	stripeCustomerEmailMaxCache     = 4096
 )
 
 // BuyerEmailFromHeader returns the validated single buyer email header, or "".
@@ -288,12 +289,12 @@ func (s *Service) allowCustomerEmailFill(accountID string, now time.Time) bool {
 	if s.emailFillLastByAcct == nil {
 		s.emailFillLastByAcct = map[string]time.Time{}
 	}
-	if last, ok := s.emailFillLastByAcct[accountID]; ok && now.Sub(last) < stripeCustomerEmailCooldown {
+	if last, ok := s.emailFillLastByAcct[accountID]; ok && now.Before(last) {
 		return false
 	}
 	if len(s.emailFillLastByAcct) >= stripeCustomerEmailMaxCache {
-		for k, v := range s.emailFillLastByAcct {
-			if now.Sub(v) >= stripeCustomerEmailCooldown {
+		for k, until := range s.emailFillLastByAcct {
+			if !now.Before(until) {
 				delete(s.emailFillLastByAcct, k)
 			}
 		}
@@ -301,23 +302,35 @@ func (s *Service) allowCustomerEmailFill(accountID string, now time.Time) bool {
 			clear(s.emailFillLastByAcct)
 		}
 	}
-	s.emailFillLastByAcct[accountID] = now
+	s.emailFillLastByAcct[accountID] = now.Add(stripeCustomerEmailCooldown)
 	return true
+}
+
+// shortenCustomerEmailCooldown lowers an account's cooldown after a transient
+// fill error so a later PATCH can retry sooner without amplifying Stripe calls.
+func (s *Service) shortenCustomerEmailCooldown(accountID string, now time.Time) {
+	s.emailFillCooldown.Lock()
+	defer s.emailFillCooldown.Unlock()
+	if _, ok := s.emailFillLastByAcct[accountID]; ok {
+		s.emailFillLastByAcct[accountID] = now.Add(stripeCustomerEmailFailCooldown)
+	}
 }
 
 // fillStripeCustomerEmail puts the buyer's email on the bound Stripe Customer
 // when it has none, so Stripe can send receipts. It runs after the bind
 // (whichever customer won a race gets it), never overwrites an email, and
 // never blocks checkout or auto-recharge: a failure is only logged.
-func (s *Service) fillStripeCustomerEmail(ctx context.Context, accountID, customerID, email string) {
+func (s *Service) fillStripeCustomerEmail(ctx context.Context, accountID, customerID, email string) error {
 	if customerID == "" || email == "" {
-		return
+		return nil
 	}
 	fillCtx, cancel := context.WithTimeout(ctx, stripeCustomerEmailTimeout)
 	defer cancel()
 	if err := s.stripeClient.SetCustomerEmailIfEmpty(fillCtx, customerID, email); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("stripe: could not set customer email")
+		return err
 	}
+	return nil
 }
 
 func scopedUnlimitedCheckoutIdemKey(accountID, rawKey string) string {

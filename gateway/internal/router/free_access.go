@@ -13,24 +13,27 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
-// Free access (router_backend.free_access): one model id served at no charge
-// to accounts with an active paid subscription.
+// Free access (router_backend.free_access): one or more model ids served at
+// no charge to entitled accounts.
 //
-//   - Every "-free" spelling whose base resolves to the paid model is claimed
-//     here (matchModel), so it is never routed, admitted or billed as the paid
-//     model, whether or not the feature is on.
-//   - The coordinator decides entitlement and the per-account and global
-//     daily limits, and admits a zero-bound hold (free_access_applied); the
-//     gateway refuses to serve without that confirmation.
-//   - The request goes only to the paid model's relay leg, re-pointed at the
+//   - Every configured "-free" model, every "-free" spelling whose base
+//     resolves to a configured model's paid model, and any unconfigured
+//     "*-free" spelling whose base resolves to a known paid model in
+//     router_backend is claimed here (matchModel), so it is never routed,
+//     admitted or billed as the paid model, whether or not the feature is on.
+//   - The coordinator decides entitlement (including tier) and daily limits,
+//     and admits a zero-bound hold (free_access_applied); the gateway refuses
+//     to serve without that confirmation.
+//   - Each request goes only to its paid model's relay leg, re-pointed at the
 //     relay's free service, with an opaque per-account reference the relay
 //     counts against its own daily limits. No other leg, no seller offer, no
 //     fleet spillover and no models[] fallback.
-//   - In a coordinator outage a free request is admitted offline only within
-//     the account's and the coordinator's daily requests left at the last
-//     admit (offline admit v2, class free_access); the late admit counts it.
-//   - Every refusal is a 429 (403 without a subscription) naming the paid
-//     model; the free service's answers never touch the paid model's breaker,
+//   - In a coordinator outage a paid-tier free request is admitted offline
+//     only within the account's and the coordinator's daily requests left at
+//     the last admit (offline admit v2, class free_access); test_drive is
+//     never offline-eligible.
+//   - Every refusal is a 429 (403 without entitlement) naming the paid model;
+//     the free service's answers never touch the paid model's breaker,
 //     cooldown or adaptive state, which share the relay's base URL.
 
 const (
@@ -50,7 +53,33 @@ const (
 	freeAccessRetryAfterUnavailable = 60 * time.Second
 )
 
-// freeAccessConfig is router_backend.free_access with defaults filled in.
+type verifiedIdentityLookup interface {
+	HasVerifiedIdentity(ctx context.Context, accountID string) (bool, error)
+}
+
+// accountHasVerifiedIdentity reports whether accountID holds a verified OAuth
+// identity (github or google). Fails closed to false on empty/demo accounts,
+// missing lookup support, or any error.
+func (s *Server) accountHasVerifiedIdentity(ctx context.Context, accountID string) bool {
+	if s == nil || accountID == "" || strings.HasPrefix(accountID, "demo:") {
+		return false
+	}
+	rs := s.readStore()
+	if rs == nil {
+		return false
+	}
+	lookup, ok := rs.(verifiedIdentityLookup)
+	if !ok {
+		return false
+	}
+	verified, err := lookup.HasVerifiedIdentity(ctx, accountID)
+	if err != nil {
+		return false
+	}
+	return verified
+}
+
+// freeAccessConfig is router_backend.free_access with legacy defaults filled in.
 func (m *routerBackendManager) freeAccessConfig() config.RouterBackendFreeAccessConfig {
 	if m == nil {
 		return config.RouterBackendFreeAccessConfig{}.Effective()
@@ -58,41 +87,69 @@ func (m *routerBackendManager) freeAccessConfig() config.RouterBackendFreeAccess
 	return m.cfg.FreeAccess.Effective()
 }
 
-// freeAccessEnabled reports whether the free model is served.
+// freeAccessModels returns all normalized configured free access entries.
+func (m *routerBackendManager) freeAccessModels() []config.RouterBackendFreeAccessModelConfig {
+	if m == nil {
+		return config.RouterBackendFreeAccessConfig{}.EffectiveModels()
+	}
+	return m.cfg.FreeAccess.EffectiveModels()
+}
+
+// freeAccessEnabled reports whether free access is enabled.
 func (m *routerBackendManager) freeAccessEnabled() bool {
 	return m != nil && m.cfg.FreeAccess.Enabled
 }
 
-// matchFreeAccessModel claims model when it is a "-free" spelling of the
-// paid model. handled is false for every other model.
+// matchFreeAccessModel claims model when it matches any configured free model,
+// any "-free" spelling whose base resolves to a configured entry's paid model,
+// or any unconfigured "*-free" spelling whose base resolves to a known paid
+// model in router_backend (returning an unroutable FreeAccess route so it
+// cleanly refuses 429 pointing at the paid model and is never billed as paid).
 func (m *routerBackendManager) matchFreeAccessModel(model string) (cfg config.RouterBackendModelConfig, ok, handled bool) {
 	lower := config.StripMalibuModelPrefix(model)
+	entries := m.freeAccessModels()
+	// 1. Exact match against a configured free model id.
+	for _, entry := range entries {
+		if lower == entry.ModelID {
+			paid, paidOK := m.matchModelBase(entry.PaidModelID)
+			if !paidOK {
+				return expiredFreeAccessModelConfig(config.RouterBackendModelConfig{ID: entry.PaidModelID}, lower), true, true
+			}
+			return freeAccessModelConfig(paid, entry), true, true
+		}
+	}
+	// 2. Any "-free" spelling whose base resolves to a configured entry's paid
+	// model, or to any known paid model in router_backend.
 	base, isFree := strings.CutSuffix(lower, "-free")
 	if !isFree || base == "" {
 		return config.RouterBackendModelConfig{}, false, false
 	}
-	fa := m.freeAccessConfig()
-	paid, paidOK := m.matchModelBase(fa.PaidModelID)
-	if !paidOK {
+	// Never shadow an exact registered routed model whose own id ends in -free.
+	if direct, directOK := m.matchModelBase(lower); directOK && strings.EqualFold(direct.ID, lower) {
 		return config.RouterBackendModelConfig{}, false, false
 	}
-	if lower != fa.ModelID {
-		baseCfg, baseOK := m.matchModelBase(base)
-		if !baseOK || baseCfg.ID != paid.ID {
-			return config.RouterBackendModelConfig{}, false, false
+	baseCfg, baseOK := m.matchModelBase(base)
+	if !baseOK {
+		return config.RouterBackendModelConfig{}, false, false
+	}
+	for _, entry := range entries {
+		if paid, paidOK := m.matchModelBase(entry.PaidModelID); paidOK && paid.ID == baseCfg.ID {
+			return freeAccessModelConfig(paid, entry), true, true
 		}
 	}
-	return freeAccessModelConfig(paid, fa), true, true
+	// Unconfigured / expired "*-free" spelling of a known paid model: claim it
+	// with no upstreams so it refuses 429 with X-Malibu-Paid-Alternative and
+	// is never routed or billed as paid.
+	return expiredFreeAccessModelConfig(baseCfg, lower), true, true
 }
 
-// freeAccessModelConfig builds the free route from the paid one: the paid
-// model's limits and capabilities, but only its first relay leg, pointed at
-// the relay's free service, with every alternative path removed.
-func freeAccessModelConfig(paid config.RouterBackendModelConfig, fa config.RouterBackendFreeAccessConfig) config.RouterBackendModelConfig {
+// expiredFreeAccessModelConfig builds an unroutable free-access route for an
+// unconfigured or retired "*-free" spelling of a known paid model.
+func expiredFreeAccessModelConfig(paid config.RouterBackendModelConfig, lowerID string) config.RouterBackendModelConfig {
 	c := paid
-	c.ID = fa.ModelID
+	c.ID = lowerID
 	c.Aliases = nil
-	c.UpstreamID = fa.UpstreamID
+	c.UpstreamID = ""
 	c.AllowSpillover = false
 	c.EHBPEnabled = false
 	c.EHBPUpstreamURL = ""
@@ -100,6 +157,30 @@ func freeAccessModelConfig(paid config.RouterBackendModelConfig, fa config.Route
 	c.EHBPEnclaveCache = false
 	c.ZDR = false
 	c.FreeAccess = true
+	c.FreeAccessPaidModelID = paid.ID
+	c.FreeAccessMinTier = ""
+	c.Upstreams = nil
+	c.BaseURL = ""
+	return c
+}
+
+// freeAccessModelConfig builds the free route from the paid one: the paid
+// model's limits and capabilities, but only its first relay leg, pointed at
+// the relay's free service, with every alternative path removed.
+func freeAccessModelConfig(paid config.RouterBackendModelConfig, entry config.RouterBackendFreeAccessModelConfig) config.RouterBackendModelConfig {
+	c := paid
+	c.ID = entry.ModelID
+	c.Aliases = nil
+	c.UpstreamID = entry.UpstreamID
+	c.AllowSpillover = false
+	c.EHBPEnabled = false
+	c.EHBPUpstreamURL = ""
+	c.EHBPInboundToken = ""
+	c.EHBPEnclaveCache = false
+	c.ZDR = false
+	c.FreeAccess = true
+	c.FreeAccessPaidModelID = entry.PaidModelID
+	c.FreeAccessMinTier = entry.MinTier
 	c.Upstreams = nil
 	for _, u := range paid.Upstreams {
 		if !isRelayBaseURL(u.BaseURL) {
@@ -108,7 +189,7 @@ func freeAccessModelConfig(paid config.RouterBackendModelConfig, fa config.Route
 		c.Upstreams = []config.RouterBackendUpstreamConfig{{
 			BaseURL:              u.BaseURL,
 			APIKey:               u.APIKey,
-			UpstreamID:           fa.UpstreamID,
+			UpstreamID:           entry.UpstreamID,
 			HeaderTimeoutSeconds: u.HeaderTimeoutSeconds,
 		}}
 		break
@@ -122,12 +203,12 @@ func freeAccessModelConfig(paid config.RouterBackendModelConfig, fa config.Route
 
 // freeAccessTargets returns the one relay target of a free route, or none.
 func (m *routerBackendManager) freeAccessTargets(modelCfg config.RouterBackendModelConfig) []routedUpstreamTarget {
-	if len(modelCfg.Upstreams) == 0 && strings.TrimSpace(modelCfg.BaseURL) == "" {
+	if modelCfg.UpstreamID == "" || (len(modelCfg.Upstreams) == 0 && strings.TrimSpace(modelCfg.BaseURL) == "") {
 		return nil
 	}
 	var out []routedUpstreamTarget
 	for _, t := range m.upstreamsFor(modelCfg) {
-		if isRelayBaseURL(t.baseURL) && t.upstreamID == m.freeAccessConfig().UpstreamID {
+		if isRelayBaseURL(t.baseURL) && t.upstreamID == modelCfg.UpstreamID {
 			t.equivalentGroup, t.verifiedEquiv, t.unlimitedEligible, t.zdr = "", nil, false, false
 			out = append(out, t)
 			break
@@ -171,23 +252,32 @@ func (s *Server) isFreeAccessModelID(model string) bool {
 
 // writeFreeAccessRefusal answers a free request the free path cannot serve,
 // naming the paid model. It never offers or performs a paid fallback.
-func (s *Server) writeFreeAccessRefusal(w http.ResponseWriter, status int, code string, retryAfter time.Duration) {
-	paid := s.routerBackend.freeAccessConfig().PaidModelID
+func (s *Server) writeFreeAccessRefusal(w http.ResponseWriter, status int, code string, retryAfter time.Duration, paidAlt string) {
+	paid := strings.TrimSpace(paidAlt)
+	if paid == "" && (s.routerBackend == nil || len(s.routerBackend.cfg.FreeAccess.Models) == 0) {
+		paid = s.routerBackend.freeAccessConfig().PaidModelID
+	}
+	altClause := "Use the paid model instead."
+	if paid != "" {
+		altClause = "Use " + paid + " (paid) instead."
+	}
 	typ := "rate_limit_exceeded"
 	var msg string
 	switch code {
 	case errCodeFreeModelSubscription:
 		typ = "permission_error"
-		msg = "The free model needs an active paid subscription. Use " + paid + " (paid) instead."
+		msg = "The free model needs an active paid subscription. " + altClause
 	case errCodeFreeModelDailyLimit:
-		msg = "Daily free request limit reached. Use " + paid + " (paid) instead."
+		msg = "Daily free request limit reached. " + altClause
 	default:
-		msg = "Free capacity is unavailable right now. Use " + paid + " (paid) instead."
+		msg = "Free capacity is unavailable right now. " + altClause
 	}
 	if retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.FormatInt(int64((retryAfter+time.Second-1)/time.Second), 10))
 	}
-	w.Header().Set(freeAccessPaidAlternativeHeader, paid)
+	if paid != "" {
+		w.Header().Set(freeAccessPaidAlternativeHeader, paid)
+	}
 	writeError(w, status, typ, code, msg)
 }
 
@@ -231,45 +321,68 @@ func freeAccessUpstreamRetryAfter(d time.Duration) time.Duration {
 	return min(d, 24*time.Hour)
 }
 
-// freeAccessModelEntry is the /v1/models entry of the free model: listed only
-// while free access is on and its relay route exists, never for demo callers,
-// with no aliases (each "-free" spelling still resolves to it).
-func (s *Server) freeAccessModelEntry(created int64, isDemo bool, seenExactLower map[string]bool) map[string]any {
+func freeAccessRequiresLabel(minTier string) string {
+	switch strings.ToLower(strings.TrimSpace(minTier)) {
+	case config.FreeAccessTierTestDrive:
+		return "verified_account"
+	case config.FreeAccessTierProPlus:
+		return "pro_max_or_unlimited_subscription"
+	default:
+		return "active_paid_subscription_or_deposit"
+	}
+}
+
+// freeAccessModelEntries returns the /v1/models entries for all active
+// configured free models: listed only while free access is on and each model's
+// relay route exists, never for demo callers, with no aliases (each "-free"
+// spelling still resolves to it).
+func (s *Server) freeAccessModelEntries(created int64, isDemo bool, seenExactLower map[string]bool) []map[string]any {
 	if isDemo || s.routerBackend == nil || !s.routerBackend.freeAccessEnabled() {
 		return nil
 	}
-	fa := s.routerBackend.freeAccessConfig()
-	cfg, ok, _ := s.routerBackend.matchFreeAccessModel(fa.ModelID)
-	if !ok || len(s.routerBackend.freeAccessTargets(cfg)) == 0 || seenExactLower[strings.ToLower(cfg.ID)] {
-		return nil
+	var out []map[string]any
+	for _, fa := range s.routerBackend.freeAccessModels() {
+		cfg, ok, _ := s.routerBackend.matchFreeAccessModel(fa.ModelID)
+		if !ok || len(s.routerBackend.freeAccessTargets(cfg)) == 0 || seenExactLower[strings.ToLower(cfg.ID)] {
+			continue
+		}
+		seenExactLower[strings.ToLower(cfg.ID)] = true
+		entry := s.buildRoutedModelEntry(cfg, created, isDemo, map[string]bool{})
+		entry["aliases"] = []string{}
+		entry["free_access"] = map[string]any{
+			"min_tier":         fa.MinTier,
+			"requires":         freeAccessRequiresLabel(fa.MinTier),
+			"paid_alternative": fa.PaidModelID,
+		}
+		out = append(out, entry)
 	}
-	seenExactLower[strings.ToLower(cfg.ID)] = true
-	entry := s.buildRoutedModelEntry(cfg, created, isDemo, map[string]bool{})
-	entry["aliases"] = []string{}
-	entry["free_access"] = map[string]any{
-		"requires":         "active_paid_subscription",
-		"paid_alternative": fa.PaidModelID,
-	}
-	return entry
+	return out
 }
 
-// freeAccessSlotModelID is the model id whose per-model routed slot cap free
-// requests share: the paid model's, else the free id itself.
-func (m *routerBackendManager) freeAccessSlotModelID() string {
-	fa := m.freeAccessConfig()
-	if paid, ok := m.matchModelBase(fa.PaidModelID); ok && paid.ID != "" {
-		return paid.ID
+// freeAccessSlotModelIDFor is the model id whose per-model routed slot cap
+// free requests for modelCfg share: the paid model's, else the free id itself.
+func (m *routerBackendManager) freeAccessSlotModelIDFor(modelCfg config.RouterBackendModelConfig) string {
+	if modelCfg.FreeAccessPaidModelID != "" {
+		if paid, ok := m.matchModelBase(modelCfg.FreeAccessPaidModelID); ok && paid.ID != "" {
+			return paid.ID
+		}
 	}
-	return fa.ModelID
+	return modelCfg.ID
 }
 
-// isFreeAccessSpelling reports whether id is a -free spelling of the free
-// access paid model (norm is id's normalized key), enabled or not.
+// isFreeAccessSpelling reports whether id is a -free spelling of any
+// configured free access model or known routed paid model, enabled or not.
 func (m *routerBackendManager) isFreeAccessSpelling(id, norm string) bool {
 	lower := config.StripMalibuModelPrefix(id)
-	if !strings.HasSuffix(lower, "-free") {
+	base, isFree := strings.CutSuffix(lower, "-free")
+	if !isFree || base == "" {
 		return false
 	}
-	fa := m.freeAccessConfig()
-	return norm == config.NormalizeModelKey(fa.PaidModelID) || lower == fa.ModelID
+	for _, fa := range m.freeAccessModels() {
+		if lower == fa.ModelID || norm == config.NormalizeModelKey(fa.PaidModelID) {
+			return true
+		}
+	}
+	_, ok := m.matchModelBase(base)
+	return ok
 }

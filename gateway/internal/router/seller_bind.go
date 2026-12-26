@@ -100,7 +100,7 @@ func (s *Server) sellerWalletBound(r *http.Request, accountID, wallet, via strin
 		ctx, cancel := context.WithTimeout(context.Background(), sellerBindNoticeTimeout)
 		defer cancel()
 		var email string
-		for _, provider := range []string{"github", "google"} {
+		for _, provider := range []string{"github", "google", "apple", "email"} {
 			identity, err := idStore.LookupAccountIdentityByProvider(ctx, accountID, provider)
 			if err == nil && auth.DeliverableEmail(identity.Email) {
 				email = identity.Email

@@ -12,6 +12,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 // consoleSignInURL opens the console's sign-in dialog, which shows the Tier 1
@@ -212,14 +213,63 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	isNewAccount := false
 	account, err := s.store.LookupAccountByIdentity(r.Context(), flow.provider, identity.ProviderUserID)
 	if errors.Is(err, storage.ErrNotFound) {
-		var ref *signupRefusal
-		account, ref = s.createSignupAccount(r.Context(), r, flow.provider, identity)
-		if ref != nil {
-			s.redirectOAuthReturn(w, r, returnTo, ref.code)
-			return
+		if flow.provider == "google" && auth.DeliverableEmail(identity.Email) {
+			if vs, ok := s.store.(verifiedAuthStore); ok {
+				ip, now := s.clientIP(r), s.now().UTC()
+				q := s.policy().Quotas
+				res, verr := vs.ResolveOrCreateVerifiedAccount(r.Context(), sqlite.VerifiedAccountRequest{
+					Provider:       "google",
+					ProviderUserID: identity.ProviderUserID,
+					Email:          identity.Email,
+					LinkByEmail:    true,
+					AccountID:      mustID("acct"),
+					SignupEventID:  mustID("signup"),
+					ClientIP:       ip,
+					WindowStart:    now.Add(-24 * time.Hour),
+					Caps: []storage.IssuanceCap{
+						{Surface: storage.SignupSurfaceGoogleGlobal, Key: "all", Limit: q.GoogleSignupGlobalPerDay},
+						{Surface: storage.SignupSurfaceGoogle, Key: signupIPKey(ip), Limit: q.GoogleSignupAccountsPerIPPerDay},
+						{Surface: storage.SignupSurfaceGoogleSubnet, Key: signupSubnetKey(ip), Limit: q.GoogleSignupAccountsPerSubnetPerDay},
+					},
+					Now: now,
+				})
+				switch {
+				case verr == nil:
+					account = res.Account
+					issueKey = res.IsNewAccount || action == "mint"
+					isNewAccount = res.IsNewAccount
+					if !res.IsNewAccount && action == "mint" {
+						keyAction = "mint"
+					}
+				case errors.Is(verr, storage.ErrQuotaExceeded):
+					s.redirectOAuthReturn(w, r, returnTo, "capacity_signup_closed")
+					return
+				case errors.Is(verr, storage.ErrRateLimit):
+					s.signupDenials.record(signupRailGoogle, now)
+					s.redirectOAuthReturn(w, r, returnTo, "signup_rate_limited")
+					return
+				case errors.Is(verr, storage.ErrAccountInactive):
+					s.redirectOAuthReturn(w, r, returnTo, "account_inactive")
+					return
+				case errors.Is(verr, storage.ErrAccountLinkAmbiguous):
+					s.redirectOAuthReturn(w, r, returnTo, "account_link_ambiguous")
+					return
+				default:
+					s.redirectOAuthReturn(w, r, returnTo, "account_create_failed")
+					return
+				}
+			}
 		}
-		issueKey = true
-		isNewAccount = true
+		if account.AccountID == "" {
+			var ref *signupRefusal
+			account, ref = s.createSignupAccount(r.Context(), r, flow.provider, identity)
+			if ref != nil {
+				s.redirectOAuthReturn(w, r, returnTo, ref.code)
+				return
+			}
+			issueKey = true
+			isNewAccount = true
+		}
 	} else if err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "account_lookup_failed")
 		return
@@ -313,6 +363,8 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"api_key":        apiKey,
+		"key_id":         key.KeyID,
+		"key_prefix":     key.KeyHashPrefix,
 		"is_new_account": handoff.IsNewAccount,
 	})
 }

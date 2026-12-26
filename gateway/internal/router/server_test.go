@@ -8008,6 +8008,12 @@ var gatewayEmittedErrorCodes = []string{
 	"upstream_evidence_unavailable", "upstream_evidence_not_found", "upstream_evidence_route_absent",
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
+	// Apple Sign-In and Email OTP auth.
+	"apple_auth_disabled", "apple_auth_rate_limited", "apple_auth_check_failed",
+	"apple_token_invalid", "apple_token_reused",
+	"email_auth_disabled", "email_auth_rate_limited", "email_code_store_failed",
+	"email_send_failed", "email_code_invalid", "email_code_expired", "email_code_locked",
+	"account_link_ambiguous",
 	"promo_signin_required",
 	// SPEC-006 v0.9.166 replication fence.
 	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted", "replication_fence_prepare_failed",

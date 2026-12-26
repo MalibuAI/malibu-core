@@ -541,6 +541,28 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 );
 
 ` + oauthHandoffsTableDDL + `
+CREATE TABLE IF NOT EXISTS email_auth_codes (
+	code_id TEXT PRIMARY KEY,
+	canonical_email TEXT NOT NULL,
+	email TEXT NOT NULL,
+	code_hash BLOB NOT NULL,
+	client_ip TEXT NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	max_attempts INTEGER NOT NULL DEFAULT 5,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	consumed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_auth_codes_email_created ON email_auth_codes(canonical_email, created_at);
+
+CREATE TABLE IF NOT EXISTS apple_auth_nonces (
+	token_hash BLOB PRIMARY KEY,
+	expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_apple_auth_nonces_expires ON apple_auth_nonces(expires_at);
+
 CREATE TABLE IF NOT EXISTS public_issuance_events (
 	event_id INTEGER PRIMARY KEY AUTOINCREMENT,
 	surface TEXT NOT NULL,

@@ -26,6 +26,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -102,8 +103,10 @@ type Server struct {
 	readOnlyStore ReadStore
 	keyMgr        auth.KeyManager
 	demoMgr       auth.DemoManager
-	oauth         auth.OAuthProvider
-	googleOAuth   auth.OAuthProvider
+	oauth           auth.OAuthProvider
+	googleOAuth     auth.OAuthProvider
+	appleVerifier   auth.AppleTokenVerifier
+	emailAuthSender notifications.Sender
 	now           func() time.Time
 	client        *http.Client
 	// allowance caches SPEC-050 admission answers (SPEC-050-R014).
@@ -547,6 +550,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	if s.googleOAuth == nil {
 		s.googleOAuth = auth.NewGoogleProvider(cfg.Auth.OAuth.Google, nil)
 	}
+	if s.appleVerifier == nil && cfg.Auth.AppleAuthEnabled {
+		s.appleVerifier = auth.NewAppleVerifier(cfg.Auth.Apple, nil)
+	}
 	s.runtimePolicyBase = runtimePolicyFromConfig(cfg)
 	s.runtimePolicy.Store(s.runtimePolicyBase)
 	s.applyCoordinatorClientCert()
@@ -618,6 +624,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/auth/device/poll", s.handleDeviceAuthPoll)
 	mux.Handle("/v1/auth/device/lookup", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthLookup)))
 	mux.Handle("/v1/auth/device/approve", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthApprove)))
+	mux.Handle("/v1/auth/apple/exchange", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAppleExchange)))
+	mux.Handle("/v1/auth/email/start", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleEmailAuthStart)))
+	mux.Handle("/v1/auth/email/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleEmailAuthVerify)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
@@ -3579,6 +3588,12 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	// SPEC-006-R031 instant signup refusals.
 	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
+	// Apple Sign-In and Email OTP auth refusals.
+	"apple_auth_disabled": true, "apple_auth_rate_limited": true, "apple_auth_check_failed": true,
+	"apple_token_invalid": true, "apple_token_reused": true,
+	"email_auth_disabled": true, "email_auth_rate_limited": true, "email_code_store_failed": true,
+	"email_send_failed": true, "email_code_invalid": true, "email_code_expired": true, "email_code_locked": true,
+	"account_link_ambiguous": true,
 	"promo_signin_required": true,
 	"invalid_request_body":  true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,

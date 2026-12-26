@@ -178,6 +178,20 @@ const (
 	SignupSurfaceGoogleSubnet = "signup_google_subnet"
 	SignupSurfaceGoogleGlobal = "signup_google_global"
 
+	SignupSurfaceApple       = "signup_apple"
+	SignupSurfaceAppleSubnet = "signup_apple_subnet"
+	SignupSurfaceAppleGlobal = "signup_apple_global"
+
+	SignupSurfaceEmail       = "signup_email"
+	SignupSurfaceEmailSubnet = "signup_email_subnet"
+	SignupSurfaceEmailGlobal = "signup_email_global"
+
+	SignupSurfaceEmailOTPStartIP     = "email_otp_start_ip"
+	SignupSurfaceEmailOTPStartSubnet = "email_otp_start_subnet"
+	SignupSurfaceEmailOTPStartEmail  = "email_otp_start_email"
+	SignupSurfaceEmailOTPVerifyIP    = "email_otp_verify_ip"
+	SignupSurfaceAppleExchangeIP     = "apple_exchange_ip"
+
 	SignupSurfaceWallet       = "signup_wallet"
 	SignupSurfaceWalletSubnet = "signup_wallet_subnet"
 	SignupSurfaceWalletGlobal = "signup_wallet_global"
@@ -204,9 +218,24 @@ var SignupMetricSurfaces = []string{
 	SignupSurfaceShared,
 	SignupSurfaceGitHub, SignupSurfaceGitHubSubnet, SignupSurfaceGitHubGlobal,
 	SignupSurfaceGoogle, SignupSurfaceGoogleSubnet, SignupSurfaceGoogleGlobal,
+	SignupSurfaceApple, SignupSurfaceAppleSubnet, SignupSurfaceAppleGlobal,
+	SignupSurfaceEmail, SignupSurfaceEmailSubnet, SignupSurfaceEmailGlobal,
 	SignupSurfaceWallet, SignupSurfaceWalletSubnet, SignupSurfaceWalletGlobal,
 	SignupSurfaceInstant, SignupSurfaceInstantSubnet, SignupSurfaceInstantEmail, SignupSurfaceInstantGlobal,
 	SignupSurfaceInstantProbe, SignupSurfaceInstantProbeSubnet, SignupSurfaceInstantProbeGlobal,
+}
+
+type EmailAuthCode struct {
+	CodeID         string
+	CanonicalEmail string
+	Email          string
+	CodeHash       []byte
+	ClientIP       string
+	Attempts       int
+	MaxAttempts    int
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+	ConsumedAt     *time.Time
 }
 
 // IssuanceCap is one bucket a sign-up must fit: Key's rows on Surface inside

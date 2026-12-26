@@ -11,6 +11,7 @@ const (
 	EmailTemplatePaymentPlanConfirmed         = "payment_plan_confirmed"
 	EmailTemplatePaymentUnlimitedConfirmed    = "payment_unlimited_confirmed"
 
+	EmailStatusClaimed = "claimed"
 	EmailStatusSent    = "sent"
 	EmailStatusFailed  = "failed"
 	EmailStatusSkipped = "skipped"

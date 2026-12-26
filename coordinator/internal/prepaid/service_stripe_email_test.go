@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
 func TestBuyerEmailFromHeaderValidation(t *testing.T) {
@@ -218,7 +216,4 @@ func TestStripeCheckoutAndAutoRechargeFillCustomerEmail(t *testing.T) {
 	if arFailRec.Code != http.StatusOK {
 		t.Fatalf("patchAutoRecharge fail blocked: %d %s", arFailRec.Code, arFailRec.Body.String())
 	}
-
-	// Ensure unused import guard stays clean if Store changes.
-	var _ = billing.AutoRechargeSettings{}
 }

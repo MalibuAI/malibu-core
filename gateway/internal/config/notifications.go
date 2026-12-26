@@ -238,8 +238,8 @@ func (n NotificationsConfig) validate() error {
 		if poll < 1 || poll > 60 {
 			return fmt.Errorf("notifications.payment_emails_poll_minutes must be 1-60")
 		}
-		if maxAge < 5 || maxAge > 1440 {
-			return fmt.Errorf("notifications.payment_emails_max_age_minutes must be 5-1440")
+		if maxAge < 5 || maxAge > 1380 {
+			return fmt.Errorf("notifications.payment_emails_max_age_minutes must be 5-1380")
 		}
 	}
 	return nil

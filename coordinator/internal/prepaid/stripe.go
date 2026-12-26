@@ -1294,8 +1294,8 @@ func (s *Service) patchAutoRecharge(w http.ResponseWriter, r *http.Request, acco
 	st, err := ss.PatchAutoRechargeSettings(r.Context(), accountID, patch, s.stripeAutoRechargeLimits(), s.now().UTC())
 	switch {
 	case err == nil:
-		if email := BuyerEmailFromHeader(r); email != "" && s.allowCustomerEmailFill(accountID, s.now().UTC()) {
-			if cust, exists, cErr := ss.GetStripeCustomer(r.Context(), accountID); cErr == nil && exists && cust.StripeCustomerID != "" {
+		if email := BuyerEmailFromHeader(r); email != "" {
+			if cust, exists, cErr := ss.GetStripeCustomer(r.Context(), accountID); cErr == nil && exists && cust.StripeCustomerID != "" && s.allowCustomerEmailFill(accountID, s.now().UTC()) {
 				s.fillStripeCustomerEmail(r.Context(), accountID, cust.StripeCustomerID, email)
 			}
 		}

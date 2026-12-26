@@ -11,7 +11,7 @@ import (
 func TestPaymentEmailLogLifecycle(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
-	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 
 	evID := "prepaid:stripe:tx:stripe:pi_abc"
 	tmpl := storage.EmailTemplatePaymentTopUpConfirmed
@@ -61,6 +61,22 @@ func TestPaymentEmailLogLifecycle(t *testing.T) {
 	}
 	if len(counts) != 1 || counts[0].Template != tmpl || counts[0].Status != storage.EmailStatusSent || counts[0].Count != 1 {
 		t.Fatalf("counts = %+v", counts)
+	}
+
+	// Stale 'claimed' row (crash between claim and finish) is eligible for reclaim.
+	wallNow := time.Now().UTC()
+	staleID := "prepaid:stripe:tx:stripe:pi_stale"
+	if ok, err := s.ClaimPaymentEmail(ctx, staleID, tmpl, "acct_1", "2026-12-26", wallNow.Add(-11*time.Minute)); err != nil || !ok {
+		t.Fatalf("seed stale claim: ok=%v err=%v", ok, err)
+	}
+	if has, err := s.HasPaymentEmail(ctx, staleID, tmpl); err != nil || has {
+		t.Fatalf("stale claim should not block HasPaymentEmail: has=%v err=%v", has, err)
+	}
+	if reclaimed, err := s.ClaimPaymentEmail(ctx, staleID, tmpl, "acct_1", "2026-12-26", wallNow); err != nil || !reclaimed {
+		t.Fatalf("stale claim should be reclaimable: reclaimed=%v err=%v", reclaimed, err)
+	}
+	if has, err := s.HasPaymentEmail(ctx, staleID, tmpl); err != nil || !has {
+		t.Fatalf("fresh claim should block HasPaymentEmail: has=%v err=%v", has, err)
 	}
 
 	// Invalid status rejected.

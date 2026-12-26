@@ -299,3 +299,62 @@ func TestListRecentPaymentEventsSameSecondBurst(t *testing.T) {
 		t.Fatalf("got %d unique burst events across %d pages, want 250", len(seen), pages)
 	}
 }
+
+func TestListRecentPaymentEventsMixedRFC3339Ordering(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	sec := now.Add(-5 * time.Minute).Truncate(time.Second)
+
+	// Insert mixed Z and fractional-second timestamps in the exact same second
+	// (where ASCII '.' < 'Z' disagrees with chronological order).
+	inputs := []struct {
+		nonce string
+		rawTS string
+	}{
+		{"tx:0xmix_000", sec.Format(time.RFC3339)},                                 // ...00Z (chronologically 1st, ASCII last)
+		{"tx:0xmix_100", sec.Add(100 * time.Millisecond).Format(time.RFC3339Nano)}, // ...00.1Z (2nd)
+		{"tx:0xmix_500", sec.Add(500 * time.Millisecond).Format(time.RFC3339Nano)}, // ...00.5Z (3rd)
+		{"tx:0xmix_900", sec.Add(900 * time.Millisecond).Format(time.RFC3339Nano)}, // ...00.9Z (4th)
+	}
+	for _, in := range inputs {
+		if _, err := s.db.ExecContext(ctx, `
+			INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+			VALUES ('0xmix', ?, 'acct_mix', '0xpayto', 1000000, 1, 9999999999, 'credited', ?, ?, ?, ?)`,
+			in.nonce, in.nonce, in.rawTS, in.rawTS, in.rawTS); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var got []string
+	var cur PaymentEventCursor
+	for {
+		chunk, err := s.ListRecentPaymentEvents(ctx, 60*time.Minute, 2, cur, now)
+		ok(t, err)
+		if len(chunk) == 0 {
+			break
+		}
+		for _, ev := range chunk {
+			got = append(got, ev.EventID)
+		}
+		if len(chunk) < 2 {
+			break
+		}
+		last := chunk[len(chunk)-1]
+		tsParsed, err := time.Parse(time.RFC3339Nano, last.OccurredAtUTC)
+		ok(t, err)
+		cur = PaymentEventCursor{AfterTS: tsParsed, AfterEventID: last.EventID}
+	}
+	want := []string{
+		"prepaid:0xmix:tx:0xmix_000",
+		"prepaid:0xmix:tx:0xmix_100",
+		"prepaid:0xmix:tx:0xmix_500",
+		"prepaid:0xmix:tx:0xmix_900",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("mixed RFC3339 got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("mixed RFC3339[%d] = %s, want %s (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}

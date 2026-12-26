@@ -491,7 +491,7 @@ CREATE TABLE IF NOT EXISTS payment_email_log (
 	account_id TEXT NOT NULL,
 	day_utc TEXT NOT NULL,
 	provider_message_id TEXT NOT NULL DEFAULT '',
-	status TEXT NOT NULL CHECK(status IN ('sent','failed','skipped')),
+	status TEXT NOT NULL CHECK(status IN ('claimed','sent','failed','skipped')),
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (event_id, template)
 );

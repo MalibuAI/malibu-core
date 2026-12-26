@@ -355,15 +355,28 @@ func (s *Store) QuotaRefillStillEligible(ctx context.Context, accountID string) 
 	return err == nil, err
 }
 
+// paymentEmailClaimStaleAfter is how long an in-flight 'claimed' row (crash
+// between ClaimPaymentEmail and FinishPaymentEmail) waits before another poll
+// may re-claim it; Resend's 24h Idempotency-Key prevents duplicate delivery.
+const paymentEmailClaimStaleAfter = 10 * time.Minute
+
 // ClaimPaymentEmail takes the per-payment send lock for (eventID, template) by
-// inserting a log row with status='failed'. It returns false when the row
-// already exists so restarts, retries, and blue/green colors never double-send.
+// inserting a log row with status='claimed' (or atomically re-claiming a stale
+// 'claimed' row older than paymentEmailClaimStaleAfter with empty
+// provider_message_id). Sent, skipped, and terminal failed rows never re-claim.
 func (s *Store) ClaimPaymentEmail(ctx context.Context, eventID, template, accountID, dayUTC string, now time.Time) (bool, error) {
+	nowUTC := now.UTC()
+	staleBefore := encodeTime(nowUTC.Add(-paymentEmailClaimStaleAfter))
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO payment_email_log(event_id, template, account_id, day_utc, status, created_at)
-		VALUES(?, ?, ?, ?, 'failed', ?)
-		ON CONFLICT(event_id, template) DO NOTHING`,
-		eventID, template, accountID, dayUTC, encodeTime(now.UTC()))
+		VALUES(?, ?, ?, ?, 'claimed', ?)
+		ON CONFLICT(event_id, template) DO UPDATE SET
+			status = 'claimed',
+			created_at = excluded.created_at
+		WHERE payment_email_log.status = 'claimed'
+		  AND payment_email_log.provider_message_id = ''
+		  AND payment_email_log.created_at <= ?`,
+		eventID, template, accountID, dayUTC, encodeTime(nowUTC), staleBefore)
 	if err != nil {
 		return false, err
 	}
@@ -391,29 +404,33 @@ func (s *Store) FinishPaymentEmail(ctx context.Context, eventID, template, statu
 	return nil
 }
 
-// HasPaymentEmail reports whether a claim/delivery row already exists for
-// (eventID, template). Callers use this as a fast read-only pre-filter before
-// recipient lookups, rate-limit sleeps, and writer-lock claims.
+// HasPaymentEmail reports whether a handled or fresh in-flight claim row
+// already exists for (eventID, template). Stale 'claimed' rows older than
+// paymentEmailClaimStaleAfter return false so ClaimPaymentEmail can re-claim
+// them. Callers use this as a fast read-only pre-filter before lookups,
+// sleeps, and writer-lock claims.
 func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string) (bool, error) {
+	staleBefore := encodeTime(time.Now().UTC().Add(-paymentEmailClaimStaleAfter))
 	var one int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT 1 FROM payment_email_log
-		 WHERE event_id = ? AND template = ? LIMIT 1`,
-		eventID, template).Scan(&one)
+		 WHERE event_id = ? AND template = ?
+		   AND (status IN ('sent', 'failed', 'skipped') OR (status = 'claimed' AND created_at > ?))
+		 LIMIT 1`,
+		eventID, template, staleBefore).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-// ReleasePaymentEmailClaim deletes an un-sent claim row (status='failed' and
-// empty provider_message_id) so a transient pre-send failure such as a primary
-// lookup error can be retried on the next poll.
+// ReleasePaymentEmailClaim deletes an un-sent claim row (status IN ('claimed','failed')
+// and empty provider_message_id) so a retryable failure can be retried on the next poll.
 func (s *Store) ReleasePaymentEmailClaim(ctx context.Context, eventID, template string) error {
 	_, err := s.db.ExecContext(ctx, `
 		DELETE FROM payment_email_log
 		 WHERE event_id = ? AND template = ?
-		   AND status = 'failed' AND provider_message_id = ''`,
+		   AND status IN ('claimed', 'failed') AND provider_message_id = ''`,
 		eventID, template)
 	return err
 }

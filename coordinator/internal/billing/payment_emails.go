@@ -12,7 +12,7 @@ import (
 const (
 	defaultRecentPaymentMaxAge = 60 * time.Minute
 	minRecentPaymentMaxAge     = 5 * time.Minute
-	maxRecentPaymentMaxAge     = 24 * time.Hour
+	maxRecentPaymentMaxAge     = 23 * time.Hour
 	defaultRecentPaymentLimit  = 100
 	maxRecentPaymentLimit      = 500
 	recentPaymentFutureSkew    = 2 * time.Minute

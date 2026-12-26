@@ -47,7 +47,7 @@ func TestRecentPaymentEventsHandler(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"?max_age_minutes=4",
-		"?max_age_minutes=1441",
+		"?max_age_minutes=1381",
 		"?max_age_minutes=abc",
 		"?limit=0",
 		"?limit=501",

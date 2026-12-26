@@ -103,7 +103,7 @@ func TestUnlimitedFeeIsConsumedNotRetained(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubscribeUnlimited: %v", err)
 	}
-	if !st.Active || st.Model != UnlimitedModel || st.MaxConcurrentSlots != 2 {
+	if !st.Active || st.Model != UnlimitedModel || st.MaxConcurrentSlots != UnlimitedSlotsPerSeat || UnlimitedSlotsPerSeat != 5 {
 		t.Fatalf("unexpected status %+v", st)
 	}
 	bal, err := store.PrepaidBalanceFor(ctx, "acct_u")
@@ -363,7 +363,7 @@ func TestUnlimitedCrossTierIdempotencyConcurrencyVideoAndReap(t *testing.T) {
 		t.Fatalf("unlimited->deposit shared idempotency key must conflict, got %v", err)
 	}
 
-	// Concurrent active hold limit (2 * UnlimitedMaxConcurrentSlots = 4) and zero-close request count.
+	// Concurrent active hold limit (2 * UnlimitedSlotsPerSeat = 10 for one seat) and zero-close request count.
 	seedAdditionalPrepaidDeposit(t, store, "acct_conc", "n_conc", UnlimitedPriceCredits, now)
 	if _, err := store.SubscribeUnlimited(ctx, "acct_conc", "", now); err != nil {
 		t.Fatal(err)
@@ -377,7 +377,7 @@ func TestUnlimitedCrossTierIdempotencyConcurrencyVideoAndReap(t *testing.T) {
 		holds = append(holds, h)
 	}
 	if _, err := admitUnlimitedTest(t, store, "acct_conc", "req_conc_over", unlimitedTestModel, now.Add(time.Minute)); !errors.Is(err, ErrUnlimitedSlotsBusy) {
-		t.Fatalf("5th concurrent open hold must return ErrUnlimitedSlotsBusy, got %v", err)
+		t.Fatalf("11th concurrent open hold must return ErrUnlimitedSlotsBusy, got %v", err)
 	}
 	// Pre-dispatch zero close does not increment served requests.
 	closeUnlimitedTest(t, store, holds[0].HoldID, 0, 0, 0, now.Add(2*time.Minute))
@@ -396,12 +396,12 @@ func TestUnlimitedCrossTierIdempotencyConcurrencyVideoAndReap(t *testing.T) {
 		t.Fatalf("video input must be excluded from Unlimited, got %v", err)
 	}
 	// Stale hold reaper settles an Unlimited hold at 0 credits while charging max bounds to usage.
-	if _, err := store.ReapStaleRoutedHolds(ctx, 2*time.Hour, 10, now.Add(4*time.Hour)); err != nil {
+	if _, err := store.ReapStaleRoutedHolds(ctx, 2*time.Hour, UnlimitedSlotsPerSeat*2, now.Add(4*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	stAfterReap, err := store.GetUnlimitedStatus(ctx, "acct_conc", now.Add(4*time.Hour))
-	if err != nil || stAfterReap.Requests != 3 || stAfterReap.FairUseUnits <= 0 {
-		t.Fatalf("reap must record usage on remaining 3 holds: %+v err=%v", stAfterReap, err)
+	if err != nil || stAfterReap.Requests != UnlimitedSlotsPerSeat*2-1 || stAfterReap.FairUseUnits <= 0 {
+		t.Fatalf("reap must record usage on the remaining %d holds: %+v err=%v", UnlimitedSlotsPerSeat*2-1, stAfterReap, err)
 	}
 }
 

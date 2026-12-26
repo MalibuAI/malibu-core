@@ -276,7 +276,7 @@ func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Reque
 				writeDeletionUnavailable(w)
 				return
 			}
-			if preview.AffiliateUnpaid != "" && preview.AffiliateUnpaid != "0" && preview.AffiliateUnpaid != "0.00" {
+			if credits, ok := parseUSDCToCredits(preview.AffiliateUnpaid); ok && credits > 0 {
 				if err := store.RecordAccountDeletionWaiver(r.Context(), accountID, preview.AffiliateUnpaid, requestID(r), mustID("audit"), s.now()); err != nil {
 					unlock()
 					slog.Error("account deletion waiver audit failed", "request_id", requestID(r), "error", err)
@@ -664,12 +664,16 @@ func (s *Server) workAccountDeletion(ctx context.Context, store accountDeletionS
 		return false
 	}
 	defer leave()
-	waivedAmount := ""
-	startAttempts := 0
-	if state, err := store.LookupAccountDeletion(ctx, accountID); err == nil && state != nil {
-		waivedAmount = state.WaivedReferralAmount
-		startAttempts = state.Attempts
+	state, err := store.LookupAccountDeletion(ctx, accountID)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("account deletion state read failed", "account_id", accountID, "error", err)
+		}
+		return true
 	}
-	s.finishAccountDeletion(ctx, store, accountID, waivedAmount, startAttempts)
+	if state == nil {
+		return true
+	}
+	s.finishAccountDeletion(ctx, store, accountID, state.WaivedReferralAmount, state.Attempts)
 	return true
 }

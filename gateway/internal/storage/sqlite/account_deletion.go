@@ -74,6 +74,7 @@ func (s *Store) ensureAccountDeletionTables(ctx context.Context) error {
 	}
 	if _, err := s.db.ExecContext(ctx, `
 		CREATE INDEX IF NOT EXISTS idx_audit_events_account ON audit_events(account_id);
+		CREATE INDEX IF NOT EXISTS idx_audit_events_seller_wallet_bound ON audit_events(event_id) WHERE event_type = 'seller_payout_wallet_bound';
 		CREATE INDEX IF NOT EXISTS idx_feedback_events_account ON feedback_events(account_id);
 		CREATE INDEX IF NOT EXISTS idx_signup_events_account ON signup_events(account_id);
 		CREATE INDEX IF NOT EXISTS idx_email_notification_log_account ON email_notification_log(account_id);
@@ -422,9 +423,15 @@ func (s *Store) eraseReplayIPBatch(ctx context.Context, session, after string) (
 func (s *Store) personalAuditEvents(ctx context.Context, accountID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT event_id FROM audit_events
-		WHERE (account_id = ?1 OR event_type = 'seller_payout_wallet_bound')
+		WHERE account_id = ?1
 			AND CASE WHEN json_valid(payload_json)
-				THEN (account_id = ?1 OR json_extract(payload_json, '$.seller_account_id') = ?1) AND payload_json IS NOT `+auditRedactSQL+`
+				THEN payload_json IS NOT `+auditRedactSQL+`
+				ELSE 0 END
+		UNION
+		SELECT event_id FROM audit_events
+		WHERE event_type = 'seller_payout_wallet_bound'
+			AND CASE WHEN json_valid(payload_json)
+				THEN json_extract(payload_json, '$.seller_account_id') = ?1 AND payload_json IS NOT `+auditRedactSQL+`
 				ELSE 0 END`, accountID)
 	if err != nil {
 		return nil, err

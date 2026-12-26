@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.202 (2026-12-26, advertise `capabilities.ehbp_required` on `/v1/models`)
+**Version:** 0.9.203 (2026-12-26, accept replayed assistant `citations` metadata on `/v1/messages` text blocks)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.203 (2026-12-26, Related: MalibuAI/malibu-core#623):** §5.4a: `POST /v1/messages` and `POST /v1/messages/count_tokens` accept `citations` on `role: "assistant"` `text` blocks when `null` or a JSON array of objects, and drop it before forwarding to both OpenAI-compatible upstreams and native Claude routes. Malformed non-array or non-object-element assistant `citations` return `400 unsupported_content_shape`. On `role: "user"`, `role: "system"` (top-level or in `messages[]`), and `tool_result` `text` blocks, `citations: null` is tolerated while any non-null value returns `400 unsupported_content_shape`.
 
 **Change log v0.9.202 (2026-12-26):** §5.4.7: `GET /v1/models` advertises `capabilities.ehbp_required: true` when `features.ehbp.enabled` is `true` for models that refuse plaintext requests with `400 ehbp_required`: any gated-key model (`SPEC-006-R043`, even when `features.ehbp.tee_sealed_only` is `false`), and—when `features.ehbp.tee_sealed_only` is also `true`—any `-tee` slug or any routed model whose config is TEE-only (creating `capabilities` if absent after normalization and public-ID rewriting, preserving `capabilities.ehbp` semantics, and keeping `-tee` slugs listed). When `features.ehbp.enabled` is `false` (or `tee_sealed_only` is `false` for non-gated models), `ehbp_required` is stripped/omitted, and the coordinator capability allowlist always excludes `ehbp_required` so upstream cannot spoof it.
 
@@ -2876,7 +2878,14 @@ without data), such as one produced by a non-Claude model, forwards no thinking
 blocks and keeps the plain reasoning text instead. Responses surface signatures
 and redacted/encrypted reasoning only when the serving routed upstream is a
 Claude model whose route has not opted out; reasoning from any other upstream
-(including fleet providers) is returned as plain thinking text. `count_tokens` accepts
+(including fleet providers) is returned as plain thinking text. On
+`role: "assistant"` `text` blocks, replayed `citations` metadata is accepted
+when `null` or a JSON array of objects and dropped before forwarding to both
+OpenAI-compatible upstreams and native Claude routes; malformed assistant
+`citations` return `400 unsupported_content_shape`. On `role: "user"`,
+`role: "system"` (top-level or in `messages[]`), and `tool_result` `text`
+blocks, `citations: null` is tolerated while any non-null value returns
+`400 unsupported_content_shape` (v0.9.203, #623). `count_tokens` accepts
 exactly the bodies `/v1/messages` accepts, with `max_tokens` optional. When
 `features.anthropic_messages_enabled` is true, `POST /v1/messages/count_tokens`
 is also mounted (authenticated, bounded by `limits.request_body_bytes`, zero

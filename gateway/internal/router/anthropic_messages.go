@@ -1305,7 +1305,7 @@ func anthropicValidateContentRaw(path string, raw json.RawMessage, role string, 
 		blockPath := fmt.Sprintf("%s[%d]", path, i)
 		switch typ {
 		case "text":
-			if err := anthropicRejectUnknownKeys(m, blockPath, "type", "text", "cache_control"); err != nil {
+			if err := anthropicRejectUnknownKeys(m, blockPath, "type", "text", "cache_control", "citations"); err != nil {
 				return err
 			}
 			if v, ok := m["text"]; ok {
@@ -1316,6 +1316,20 @@ func anthropicValidateContentRaw(path string, raw json.RawMessage, role string, 
 			if v, ok := m["cache_control"]; ok {
 				if err := anthropicValidateCacheControlRaw(blockPath+".cache_control", v); err != nil {
 					return err
+				}
+			}
+			if v, ok := m["citations"]; ok && !anthropicRawIsNull(v) {
+				if role != "assistant" {
+					return fmt.Errorf("%s.citations is not supported", blockPath)
+				}
+				var citations []json.RawMessage
+				if err := json.Unmarshal(v, &citations); err != nil {
+					return fmt.Errorf("%s.citations must be an array of objects", blockPath)
+				}
+				for idx, elem := range citations {
+					if _, err := anthropicRawObject(elem); err != nil {
+						return fmt.Errorf("%s.citations[%d] must be an object", blockPath, idx)
+					}
 				}
 			}
 		case "tool_use":
@@ -1529,7 +1543,7 @@ func anthropicValidateToolResultContentRaw(path string, raw json.RawMessage, bud
 		}
 		switch typ {
 		case "text":
-			if err := anthropicRejectUnknownKeys(m, blockPath, "type", "text", "cache_control"); err != nil {
+			if err := anthropicRejectUnknownKeys(m, blockPath, "type", "text", "cache_control", "citations"); err != nil {
 				return err
 			}
 			v, hasText := m["text"]
@@ -1543,6 +1557,9 @@ func anthropicValidateToolResultContentRaw(path string, raw json.RawMessage, bud
 				if err := anthropicValidateCacheControlRaw(blockPath+".cache_control", v); err != nil {
 					return err
 				}
+			}
+			if v, ok := m["citations"]; ok && !anthropicRawIsNull(v) {
+				return fmt.Errorf("%s.citations is not supported", blockPath)
 			}
 		case "image":
 			if err := anthropicValidateImageBlockRaw(blockPath, m, budget); err != nil {

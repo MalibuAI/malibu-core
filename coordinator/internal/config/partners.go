@@ -19,7 +19,10 @@ const (
 	MaxPartnerWholesaleRebateModelLen = 128
 )
 
-var partnerAccountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+var (
+	partnerAccountIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+	partnerTermsVersionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
+)
 
 // IsValidPartnerAccountID reports whether raw matches the safe partner/account ID format.
 func IsValidPartnerAccountID(raw string) bool {
@@ -48,6 +51,10 @@ type PartnersConfig struct {
 	// ReconcileIntervalSeconds is how often attributions are reconciled
 	// (default 900).
 	ReconcileIntervalSeconds int `yaml:"reconcile_interval_seconds"`
+	// ApplicationTermsVersion opens partner applications and names the partner
+	// terms version an applicant must accept, such as "2027-01-05". Empty (the
+	// default) keeps applications closed.
+	ApplicationTermsVersion string `yaml:"application_terms_version"`
 	// WholesaleAccounts lists optional wholesale or house-pool accounts
 	// tracked by GET /admin/partners/channel.
 	WholesaleAccounts []PartnerWholesaleAccountConfig `yaml:"wholesale_accounts"`
@@ -55,6 +62,9 @@ type PartnersConfig struct {
 
 // Validate checks PartnersConfig bounds (including optional wholesale_accounts).
 func (c PartnersConfig) Validate() error {
+	if c.ApplicationTermsVersion != "" && !partnerTermsVersionPattern.MatchString(c.ApplicationTermsVersion) {
+		return fmt.Errorf("partners.application_terms_version must be 1-32 of [A-Za-z0-9._-]")
+	}
 	if len(c.WholesaleAccounts) > MaxPartnerWholesaleAccounts {
 		return fmt.Errorf("partners.wholesale_accounts has %d entries (max %d)", len(c.WholesaleAccounts), MaxPartnerWholesaleAccounts)
 	}

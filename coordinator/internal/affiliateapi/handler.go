@@ -59,8 +59,11 @@ type Deps struct {
 	ProviderHardware         func(providerID string) (hardwareClass string, known bool)
 	PartnersEnabled          bool
 	PartnersPayableAfterDays int
-	Logger                   zerolog.Logger
-	Now                      func() time.Time
+	// PartnerApplicationTermsVersion is the partner terms version an applicant
+	// must accept. Empty means applications are closed.
+	PartnerApplicationTermsVersion string
+	Logger                         zerolog.Logger
+	Now                            func() time.Time
 }
 
 // Handler serves /internal/affiliate/* and /internal/payout-account/*.
@@ -162,6 +165,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleProgramStatements(w, r, accountID)
 		case route == "program/timeseries" && r.Method == http.MethodGet:
 			h.handleProgramTimeseries(w, r, accountID)
+		case route == "program/application" && r.Method == http.MethodGet:
+			h.handleProgramApplications(w, r, accountID)
+		case route == "program/application" && r.Method == http.MethodPost:
+			h.handleSubmitProgramApplication(w, r, accountID)
 		default:
 			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		}

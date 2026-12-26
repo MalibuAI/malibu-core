@@ -133,7 +133,7 @@ func (s *Store) EnsurePartnerIndexes(ctx context.Context) error {
 }
 
 func (s *Store) ensurePartnerTables(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, partnerSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, partnerSchema+partnerApplicationSchema); err != nil {
 		return fmt.Errorf("partner schema: %w", err)
 	}
 	return nil
@@ -145,12 +145,12 @@ func validPartnerTerms(bps, termDays int, notes string) bool {
 
 // NormalizePartnerCode applies the affiliate code rules (3-32 characters,
 // [a-z0-9_-], what the Console keeps) and refuses codes shaped like generated
-// default affiliate codes or the reserved "channel" route segment. Only
-// CreatePartner calls this, so existing rows are never broken during reads or
-// attribution reconciliation.
+// default affiliate codes or the reserved "channel" and "applications" route
+// segments. Only new partners and applications go through it, so existing rows
+// are never broken during reads or attribution reconciliation.
 func NormalizePartnerCode(raw string) (string, error) {
 	code, err := NormalizeReferralCode(raw)
-	if err != nil || code == "channel" || generatedReferralCodePattern.MatchString(code) {
+	if err != nil || code == "channel" || code == "applications" || generatedReferralCodePattern.MatchString(code) {
 		return "", ErrPartnerInvalid
 	}
 	return code, nil
@@ -160,62 +160,70 @@ func NormalizePartnerCode(raw string) (string, error) {
 // account's affiliate code, so ?ref=<code> resolves to the partner and no
 // other account can hold or claim it.
 func (s *Store) CreatePartner(ctx context.Context, in Partner, now time.Time) (Partner, error) {
-	now = utcNow(now)
+	var out Partner
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var err error
+		if out, err = createPartnerTx(ctx, conn, in, now); err != nil {
+			return err
+		}
+		return closeApplicationOfEnrolledPartnerTx(ctx, conn, out, now)
+	})
+	if err != nil {
+		return Partner{}, err
+	}
+	return out, nil
+}
+
+// createPartnerTx validates and records a partner in the caller's transaction.
+func createPartnerTx(ctx context.Context, conn *sql.Conn, in Partner, now time.Time) (Partner, error) {
 	code, err := NormalizePartnerCode(in.Code)
 	in.AccountID, in.Notes = strings.TrimSpace(in.AccountID), strings.TrimSpace(in.Notes)
 	if err != nil || !unlimitedAccountIDPattern.MatchString(in.AccountID) || !validPartnerTerms(in.UnlimitedShareBps, in.AttributionTermDays, in.Notes) {
 		return Partner{}, ErrPartnerInvalid
 	}
-	in.Code = code
-	stamp := now.Format(time.RFC3339Nano)
-	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if dup, err := hasRow(ctx, conn, "partner dup", `SELECT EXISTS(SELECT 1 FROM partners WHERE code=?1 OR account_id=?2)`, code, in.AccountID); err != nil {
-			return err
-		} else if dup {
-			return ErrPartnerExists
-		}
-		if owner, err := referralCodeOwnerQ(ctx, conn, code); err != nil {
-			return err
-		} else if owner != "" && owner != in.AccountID {
-			return ErrPartnerCodeTaken
-		}
-		// Never free a vanity code the account already hands out: links in
-		// circulation would resolve to whoever claims it next. A generated code
-		// is kept as an alias instead, even when it is marked as vanity.
-		if prof, found, err := loadAffiliateProfile(ctx, conn, in.AccountID); err != nil {
-			return err
-		} else if found && prof.IsVanity && prof.Code != code && !generatedReferralCodePattern.MatchString(prof.Code) {
-			return ErrPartnerHasVanityCode
-		}
-		if err := retireGeneratedCodeTx(ctx, conn, in.AccountID, code, stamp); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `
+	stamp := utcNow(now).Format(time.RFC3339Nano)
+	if dup, err := hasRow(ctx, conn, "partner dup", `SELECT EXISTS(SELECT 1 FROM partners WHERE code=?1 OR account_id=?2)`, code, in.AccountID); err != nil {
+		return Partner{}, err
+	} else if dup {
+		return Partner{}, ErrPartnerExists
+	}
+	if owner, err := referralCodeOwnerQ(ctx, conn, code); err != nil {
+		return Partner{}, err
+	} else if owner != "" && owner != in.AccountID {
+		return Partner{}, ErrPartnerCodeTaken
+	}
+	// Never free a vanity code the account already hands out: links in
+	// circulation would resolve to whoever claims it next. A generated code
+	// is kept as an alias instead, even when it is marked as vanity.
+	if prof, found, err := loadAffiliateProfile(ctx, conn, in.AccountID); err != nil {
+		return Partner{}, err
+	} else if found && prof.IsVanity && prof.Code != code && !generatedReferralCodePattern.MatchString(prof.Code) {
+		return Partner{}, ErrPartnerHasVanityCode
+	}
+	if err := retireGeneratedCodeTx(ctx, conn, in.AccountID, code, stamp); err != nil {
+		return Partner{}, err
+	}
+	if _, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc)
 VALUES (?1, ?2, 1, ?3, ?3)
 ON CONFLICT(account_id) DO UPDATE SET code=excluded.code, is_vanity=1, updated_at_utc=excluded.updated_at_utc`,
-			in.AccountID, code, stamp); err != nil {
-			return fmt.Errorf("partner: reserve code: %w", err)
-		}
-		enabled := 0
-		if in.Enabled {
-			enabled = 1
-		}
-		since := ""
-		if in.Enabled {
-			since = stamp
-		}
-		_, err = conn.ExecContext(ctx, `INSERT INTO partners (code,account_id,unlimited_share_bps,attribution_term_days,enabled,notes,enabled_since_utc,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?)`,
-			code, in.AccountID, in.UnlimitedShareBps, in.AttributionTermDays, enabled, in.Notes, since, stamp, stamp)
-		if err != nil {
-			return fmt.Errorf("partner: insert: %w", err)
-		}
-		return nil
-	})
-	if err != nil {
-		return Partner{}, err
+		in.AccountID, code, stamp); err != nil {
+		return Partner{}, fmt.Errorf("partner: reserve code: %w", err)
 	}
-	return s.GetPartner(ctx, code)
+	enabled := 0
+	if in.Enabled {
+		enabled = 1
+	}
+	since := ""
+	if in.Enabled {
+		since = stamp
+	}
+	_, err = conn.ExecContext(ctx, `INSERT INTO partners (code,account_id,unlimited_share_bps,attribution_term_days,enabled,notes,enabled_since_utc,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?)`,
+		code, in.AccountID, in.UnlimitedShareBps, in.AttributionTermDays, enabled, in.Notes, since, stamp, stamp)
+	if err != nil {
+		return Partner{}, fmt.Errorf("partner: insert: %w", err)
+	}
+	return getPartnerQ(ctx, conn, code)
 }
 
 // UpdatePartner changes a partner's terms. A new share or term applies to
@@ -253,7 +261,7 @@ func (s *Store) UpdatePartner(ctx context.Context, code string, in PartnerUpdate
 			cur.UnlimitedShareBps, cur.AttributionTermDays, enabled, cur.Notes, cur.EnabledSinceUTC, now.Format(time.RFC3339Nano), cur.Code); err != nil {
 			return fmt.Errorf("partner: update: %w", err)
 		}
-		return nil
+		return closeApplicationOfEnrolledPartnerTx(ctx, conn, cur, now)
 	})
 	if err != nil {
 		return Partner{}, err

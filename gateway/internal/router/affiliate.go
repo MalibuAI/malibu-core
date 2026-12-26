@@ -95,12 +95,21 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 		method = http.MethodGet
 	case "attribute", "claim-code", "convert-to-credit":
 		method = http.MethodPost
+	case "program/application":
+		method = http.MethodGet
+		if r.Method == http.MethodPost {
+			method = http.MethodPost
+		}
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not Found")
 		return
 	}
 	if r.Method != method {
-		w.Header().Set("Allow", method)
+		allow := method
+		if route == "program/application" {
+			allow = "GET, POST"
+		}
+		w.Header().Set("Allow", allow)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
@@ -131,7 +140,7 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if restricted {
 			writeError(w, http.StatusForbidden, "permission_error", "program_restricted_key",
-				"A key with spending, model or trust-tier restrictions cannot read program stats; use an unrestricted key")
+				"A key with spending, model or trust-tier restrictions cannot use the partner program; use an unrestricted key")
 			return
 		}
 		var okQuery bool

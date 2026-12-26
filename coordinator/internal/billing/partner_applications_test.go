@@ -34,6 +34,12 @@ func TestPartnerApplicationResellerIsAcceptedAtOnce(t *testing.T) {
 	if got.Contact != fixed.Contact || got.TermsVersion != "2027-02-01" || got.Status != PartnerApplicationAccepted || got.UpdatedAtUTC == got.CreatedAtUTC || uQ(t, s, `SELECT COUNT(*) FROM partner_applications`) != 1 {
 		t.Fatalf("%+v", got)
 	}
+	// The first acceptance of each version is kept, also when it is sent again.
+	_, err = s.SubmitPartnerApplication(ctx, "pa", fixed, uMn(now, 2))
+	ok(t, err)
+	if n := uQ(t, s, `SELECT COUNT(*) FROM partner_application_terms WHERE accepted_at_utc='`+got.UpdatedAtUTC+`' AND terms_version='2027-02-01'`); n != 1 {
+		t.Fatal("first acceptance of the new version")
+	}
 	if n := uQ(t, s, `SELECT COUNT(*) FROM partner_application_terms WHERE application_id=1`); n != 2 {
 		t.Fatal("accepted terms versions kept", n)
 	}
@@ -199,7 +205,7 @@ func TestPartnerApplicationValidation(t *testing.T) {
 		t.Fatal("unicode name", got.Company, err)
 	}
 	// Pasted tabs and hidden characters are cleaned up, not refused.
-	f.Company, f.Website, f.Description = "鑫", "a\u202egpj\u2060.exa\u200dmple", "one\ttwo\U000e0041\nthree"
+	f.Company, f.Website, f.Description = "鑫\u180e\n", "a\u202egpj\u2060.exa\u200dmple", "one\ttwo\U000e0041\nthree"
 	if got, err := s.SubmitPartnerApplication(ctx, "pb", f, now); err != nil || got.Company != "鑫" || got.Website != "agpj.example" || got.Description != "one two\nthree" {
 		t.Fatalf("%q %q %q %v", got.Company, got.Website, got.Description, err)
 	}

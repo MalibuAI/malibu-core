@@ -382,7 +382,8 @@ and submit its own partner applications, under the same key, rate, in-flight and
   first, filtered by `status`. `next_before` is the `before` value of the next
   page, or `0` on the last. `applications` is a reserved partner code.
 - **Privacy:** applicants never receive the operator's name or note. Submitted
-  text is plain text: control characters are refused, and text-direction and
+  text is plain text: tabs become spaces, other control characters are refused
+  except line breaks in the long texts, and text-direction and
   invisible characters are removed, except joiners and variation selectors, which
   some scripts and emoji need. Clients
   MUST NOT render a submitted website as a link.

@@ -325,8 +325,13 @@ func TestAffiliateProgramProxyAndUnrestrictedKeyGate(t *testing.T) {
 		t.Fatalf("allowlist key = %d cc=%q %s", aRec.Code, aRec.Header().Get("Cache-Control"), aRec.Body.String())
 	}
 
-	// Applications follow the same rule, to read and to submit.
-	for name, key := range map[string]string{"budgeted": budgetKey, "allowlist": allowKey} {
+	// Applications follow the same rule, to read and to submit, for every kind of
+	// restricted key.
+	tierKey, tierRec := issueKey(t, store, cfg, "acct_prog")
+	if _, err := db.Exec(`UPDATE api_key_allowed_models SET default_trust_tier = 'tee' WHERE key_id = ?`, tierRec.KeyID); err != nil {
+		t.Fatalf("set trust tier: %v", err)
+	}
+	for name, key := range map[string]string{"budgeted": budgetKey, "allowlist": allowKey, "trust tier": tierKey} {
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
 			req := httptest.NewRequest(method, "/v1/affiliate/program/application", strings.NewReader(`{}`))
 			req.Header.Set("Authorization", "Bearer "+key)

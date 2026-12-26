@@ -131,12 +131,14 @@ type PartnerApproval struct {
 var invisibleApplicationRunes = &unicode.RangeTable{
 	R16: []unicode.Range16{
 		{Lo: 0x00ad, Hi: 0x00ad, Stride: 1}, {Lo: 0x034f, Hi: 0x034f, Stride: 1}, {Lo: 0x115f, Hi: 0x1160, Stride: 1},
-		{Lo: 0x17b4, Hi: 0x17b5, Stride: 1}, {Lo: 0x200b, Hi: 0x200b, Stride: 1},
+		{Lo: 0x17b4, Hi: 0x17b5, Stride: 1}, {Lo: 0x180e, Hi: 0x180e, Stride: 1}, {Lo: 0x200b, Hi: 0x200b, Stride: 1},
 		{Lo: 0x2028, Hi: 0x2029, Stride: 1}, {Lo: 0x2060, Hi: 0x206f, Stride: 1}, {Lo: 0x2800, Hi: 0x2800, Stride: 1},
 		{Lo: 0x3164, Hi: 0x3164, Stride: 1}, {Lo: 0xfeff, Hi: 0xfeff, Stride: 1}, {Lo: 0xffa0, Hi: 0xffa0, Stride: 1},
 		{Lo: 0xfff0, Hi: 0xfffb, Stride: 1},
 	},
-	R32:         []unicode.Range32{{Lo: 0xe0000, Hi: 0xe00ff, Stride: 1}},
+	R32: []unicode.Range32{
+		{Lo: 0x1bca0, Hi: 0x1bca3, Stride: 1}, {Lo: 0x1d173, Hi: 0x1d17a, Stride: 1}, {Lo: 0xe0000, Hi: 0xe00ff, Stride: 1},
+	},
 	LatinOffset: 1,
 }
 
@@ -164,7 +166,7 @@ func cleanApplicationText(s string, minLen, maxLen int, multiline bool) (string,
 		}
 		readable = readable || unicode.IsLetter(r) || unicode.IsDigit(r)
 		return r
-	}, s))
+	}, strings.TrimSpace(s)))
 	n := utf8.RuneCountInString(s)
 	return s, allowed && readable && n >= minLen && n <= maxLen
 }
@@ -421,7 +423,10 @@ func (s *Store) decidePartnerApplication(ctx context.Context, id int64, status, 
 // closeApplicationOfEnrolledPartnerTx marks the account's Unlimited application
 // in review as approved on the partner's terms, for a partner an operator
 // created or switched on directly. Without it that application could only be
-// rejected. A partner that is off or has no share leaves it in review.
+// rejected. A partner that is off or has no share leaves it in review. The
+// unique open index allows one such application, and a decided one never
+// changes here. decided_by stays 'operator' because those routes take no name:
+// a later approval with the same terms returns this record, not its own name.
 func closeApplicationOfEnrolledPartnerTx(ctx context.Context, conn *sql.Conn, p Partner, now time.Time) error {
 	if !p.Enabled || p.UnlimitedShareBps < 1 {
 		return nil

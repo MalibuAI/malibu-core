@@ -342,7 +342,7 @@ the payout credential, and the close can only pay that seller:
 | `POST /internal/seller-ledger/hold-seller` `{hold_id, supplier_offer_id, seller_account_id, seller_payout_address?}` | coordinator | A seller-ledger route, so it takes `auth.gateway_payout_token` (and the general token only while `auth.gateway_payout_rollout` is on, or while no payout token is set). Records the seller once on an active, uncharged hold. The same seller again returns the record; a different offer, seller or address is `409 routed_hold_seller_mismatch`; a closed or charged hold is `409 routed_hold_conflict`; an unknown hold `404 routed_hold_not_found`. The address is read as the close reads it (EIP-55, an invalid or zero address is recorded as none). |
 | `close` | coordinator | A close that names a seller (offer or seller account) on a hold with a record must name the recorded offer, seller and address, otherwise `409 routed_hold_seller_mismatch` and nothing is written: the hold stays open for the real close or the reaper. A close that names no seller is always accepted (the seller is not paid). A replayed close of a charged hold returns the stored charge as before. |
 | `routed_billing.require_seller_binding` | coordinator | Default `false`. `false`: a close that names a seller on a hold **without** a record is accepted as before (legacy path: holds admitted before this change, gateways that do not record yet). `true`: such a close is refused with `409 routed_hold_seller_mismatch`. Read at startup. |
-| Gateway | gateway | After a seller offer has served the request, and before any of its output reaches the buyer, records the seller on the hold with the payout credential (2 s timeout). On `200` the close names that seller. On `404 not_found` (a coordinator without the route) the close names the seller as before. On any other answer the buyer is still served and charged, the close names no seller, and the seller is not paid for that request. |
+| Gateway | gateway | As soon as a seller offer has served the request, starts recording the seller on the hold with the payout credential, in the background: a streamed response does not wait for it (a non-streamed response is written after its close, so it can), and a buyer who leaves does not cancel it. 6 s per try (longer than the coordinator's 5 s database lock wait), one retry on a transport error, a `5xx` or any other answer that is neither `200` nor a `4xx`. Every close of the hold waits for the record (at most 13.25 s), also one that names no seller. On `200` the close names that seller. On `404 not_found` (a coordinator without the route) the close names the seller as before. On any other `4xx` (definite refusal, nothing recorded: another seller recorded, closed or unknown hold, invalid request, refused payout credential) the buyer is still served and charged, the close names no seller, the seller is not paid for that request and it does not count against the offer's daily cap. When the outcome is unknown (transport error, timeout or `5xx` after the retry, or the record still running when the close's wait ends) the close names the seller and the coordinator decides: recorded seller, paid; no record, paid only while `require_seller_binding` is `false`. A close answered `409 routed_hold_seller_mismatch` is sent once more without the seller, so the buyer's usage settles. |
 
 Every refusal is logged at `WARN` with `event=routed_seller_mismatch`, the
 route, the hold, the reason (`offer`, `seller`, `payout_address`, `unbound`)
@@ -356,9 +356,11 @@ Metrics:
   `legacy_unbound` (closes that named a seller on a hold without a record),
   `mismatch` (refusals, on either route).
 - gateway `gateway_seller_hold_recorded_total`,
-  `gateway_seller_hold_legacy_total` (coordinator without the route) and
-  `gateway_seller_hold_record_failed_total` (closed without seller
-  attribution).
+  `gateway_seller_hold_legacy_total` (coordinator without the route),
+  `gateway_seller_hold_record_failed_total` (refused with a `4xx`; closed
+  without seller attribution) and `gateway_seller_hold_record_unknown_total`
+  (no definite outcome after the retry; the close names the seller and the
+  coordinator decides). Ids in these log lines are cut at 256 bytes.
 
 ### Why not at admit
 
@@ -407,9 +409,14 @@ with no coordinated deploy.
    seller at close (`gateway_seller_hold_legacy_total` grows).
 3. **Require the record.** Gate: `legacy_unbound` has not grown for at least
    one hour of seller traffic while `matched` grew, and
-   `gateway_seller_hold_record_failed_total` is flat. Set
+   `gateway_seller_hold_record_failed_total` and
+   `gateway_seller_hold_record_unknown_total` are flat (with the flag on, a
+   seller whose record failed is not paid). Set
    `routed_billing.require_seller_binding: true` in the overlay and restart
-   the coordinator. Verify `mismatch` stays flat and seller earnings still
+   the coordinator. Verify `mismatch` stays flat (with the flag on, a seller
+   record with no definite outcome that was not written adds one `mismatch`
+   at close; the close is then resent without the seller, so it tracks
+   `gateway_seller_hold_record_unknown_total`) and seller earnings still
    accrue.
 
 The protection is complete only with step 5 of section 3 done as well (the

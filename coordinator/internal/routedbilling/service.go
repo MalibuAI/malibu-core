@@ -87,6 +87,14 @@ func (s *Service) countSellerBinding(outcome string) {
 	}
 }
 
+// cutLogValue cuts a logged id at 256 bytes: a close does not bound them.
+func cutLogValue(v string) string {
+	if len(v) > 256 {
+		return v[:256]
+	}
+	return v
+}
+
 // logSellerMismatch records a refused seller: the hold, what differed and
 // both sides. Seller and offer ids are not secrets; no credential is logged.
 func (s *Service) logSellerMismatch(err error, route string) {
@@ -94,17 +102,18 @@ func (s *Service) logSellerMismatch(err error, route string) {
 	if !errors.As(err, &me) {
 		return
 	}
+	c := cutLogValue
 	s.cfg.Logger.Warn().
 		Str("event", "routed_seller_mismatch").
 		Str("route", route).
-		Str("hold_id", me.HoldID).
+		Str("hold_id", c(me.HoldID)).
 		Str("reason", me.Reason).
-		Str("bound_offer_id", me.Bound.SupplierOfferID).
-		Str("bound_seller_account_id", me.Bound.SellerAccountID).
-		Str("bound_payout_address", me.Bound.PayoutAddress).
-		Str("requested_offer_id", me.Requested.SupplierOfferID).
-		Str("requested_seller_account_id", me.Requested.SellerAccountID).
-		Str("requested_payout_address", me.Requested.PayoutAddress).
+		Str("bound_offer_id", c(me.Bound.SupplierOfferID)).
+		Str("bound_seller_account_id", c(me.Bound.SellerAccountID)).
+		Str("bound_payout_address", c(me.Bound.PayoutAddress)).
+		Str("requested_offer_id", c(me.Requested.SupplierOfferID)).
+		Str("requested_seller_account_id", c(me.Requested.SellerAccountID)).
+		Str("requested_payout_address", c(me.Requested.PayoutAddress)).
 		Msg("routed hold seller refused: it does not match the seller recorded on the hold")
 }
 
@@ -920,8 +929,8 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 	if charge.SellerBinding == billing.RoutedSellerBindingLegacy {
 		s.cfg.Logger.Info().
 			Str("event", "routed_seller_legacy_close").
-			Str("hold_id", charge.HoldID).
-			Str("supplier_offer_id", charge.SupplierOfferID).
+			Str("hold_id", cutLogValue(charge.HoldID)).
+			Str("supplier_offer_id", cutLogValue(charge.SupplierOfferID)).
 			Msg("routed close named a seller on a hold with no recorded seller (accepted: routed_billing.require_seller_binding is off)")
 	}
 	writeJSON(w, http.StatusOK, closeResponse{

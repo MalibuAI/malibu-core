@@ -1347,6 +1347,10 @@ type routedBillingCloseResponse struct {
 	// OverdraftCredits is the USDC deficit increase an offline hold's close
 	// caused (SPEC-005 §2.1d item 6); absent on every other close.
 	OverdraftCredits int64 `json:"overdraft_credits,omitempty"`
+	// sellerDropped: the coordinator refused the seller the close named and
+	// the close settled without it (closeRoutedBillingWithResponse). Not
+	// part of the wire answer.
+	sellerDropped bool
 }
 
 type routedBillingHTTPError struct {
@@ -1599,8 +1603,8 @@ func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedB
 	if err != nil && err.RawStatus == http.StatusConflict && err.RawCode == "routed_hold_seller_mismatch" &&
 		(req.SupplierOfferID != "" || req.SellerAccountID != "" || req.SellerPayoutAddress != "") {
 		slog.Warn("routed billing close hit seller mismatch; retrying without seller attribution",
-			"hold_id", req.HoldID,
-			"offer_id", req.SupplierOfferID,
+			"hold_id", cutHoldSellerLogValue(req.HoldID),
+			"offer_id", cutHoldSellerLogValue(req.SupplierOfferID),
 			"settle_reason", req.SettleReason,
 		)
 		noSeller := req
@@ -1608,7 +1612,9 @@ func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedB
 		noSeller.SellerAccountID = ""
 		noSeller.SellerPayoutAddress = ""
 		noSeller.SellerEarnedCredits = 0
-		return s.closeRoutedBillingWithResponse(ctx, noSeller)
+		out, err = s.closeRoutedBillingWithResponse(ctx, noSeller)
+		out.sellerDropped = err == nil
+		return out, err
 	}
 	return out, err
 }
@@ -4406,6 +4412,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	closeHoldWithVisualObserved := func(promptTok, cachedTok, compTok, visualTok int64, useBound, useBoundObserved bool, reason string) {
 		sellerAttributed := false
 		if servedSeller != nil {
+			// Every close of a seller-served hold waits for the record, also
+			// one that names no seller: a close that overtook the record
+			// would turn it into a refusal (routed_hold_conflict).
+			servedSeller.resolveHoldSeller()
 			var implausible bool
 			promptTok, cachedTok, compTok, visualTok, useBound, sellerAttributed, implausible = sellerSettlement(promptTok, cachedTok, compTok, visualTok, useBound, reason, promptBound, effectiveMaxTokens, servedSeller.text)
 			if implausible {
@@ -4465,7 +4475,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeResp, cErr = s.closeRoutedBillingWithResponse(closeAllCtx, reqBody)
 			if cErr == nil {
 				lastCloseResp = closeResp
-				if sellerAttributed && servedSeller.attributable {
+				if sellerAttributed && servedSeller.attributable && !closeResp.sellerDropped {
 					s.recordSellerSpend(sellerRoute, servedSeller, closeResp.GrossCredits)
 				}
 			}
@@ -4512,7 +4522,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			RoutedSellerPayoutAddress:       reqBody.SellerPayoutAddress,
 			RoutedSellerEarnedCredits:       reqBody.SellerEarnedCredits,
 		}
-		if sellerAttributed {
+		if sellerAttributed && servedSeller.attributable {
 			s.recordSellerSpend(sellerRoute, servedSeller, estimateRoutedGrossCredits(admitResp, promptTok, cachedTok, compTok, useBound, promptBound, effectiveMaxTokens))
 		}
 		if videoClose != nil {
@@ -4995,9 +5005,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if sv != nil {
 			servedSeller = sv
-			// Who is paid is recorded on the hold before any seller output
-			// reaches the buyer; the close may only name this seller.
-			sv.attributable = s.recordHoldSeller(r.Context(), admitResp.HoldID, sv)
+			// Who is paid is recorded on the hold before the close, which
+			// may only name this seller; a streamed response does not wait
+			// for it.
+			s.startHoldSellerRecord(r.Context(), admitResp.HoldID, sv)
 			defer sv.done()
 			defer func() {
 				if sellerOutcome.set {

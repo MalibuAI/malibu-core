@@ -965,6 +965,57 @@ class ProdComposeTest(unittest.TestCase):
                 with self.assertRaises(yaml.YAMLError):
                     yaml.safe_load(rendered + "    balance_percent: 100\n")
 
+    def test_prod_and_standby_free_access_closed_before_fragment_and_oauth_caps(self) -> None:
+        want_free_access = {
+            "enabled": True,
+            "models": [
+                {
+                    "model_id": "glm-5.3-flash-free",
+                    "paid_model_id": "glm-5.3-flash",
+                    "upstream_id": "glm-5.3-flash-free",
+                    "min_tier": "test_drive",
+                    "max_output_tokens": 16384,
+                    "context_window": 131072,
+                },
+                {
+                    "model_id": "deepseek-v4.1-flash-1214-free",
+                    "paid_model_id": "deepseek-v4.1-flash-1214",
+                    "upstream_id": "deepseek-v4.1-flash-1214-free",
+                    "min_tier": "entry_paid",
+                },
+                {
+                    "model_id": "deepseek-v4.1-flash-1214-uncensored-free",
+                    "paid_model_id": "deepseek-v4.1-flash-1214-uncensored",
+                    "upstream_id": "deepseek-v4.1-flash-1214-uncensored-free",
+                    "min_tier": "pro_plus",
+                    "max_output_tokens": 65536,
+                    "context_window": 131072,
+                },
+                {
+                    "model_id": "gpt-6-luna-free",
+                    "paid_model_id": "gpt-6-luna",
+                    "upstream_id": "gpt-6-luna-free",
+                    "min_tier": "pro_plus",
+                    "max_output_tokens": 32768,
+                    "context_window": 131072,
+                },
+            ],
+        }
+        for path in (ctc.DEFAULT_PROD_COMPOSE, ctc.DEFAULT_STANDBY_COMPOSE):
+            with self.subTest(compose=path.name):
+                doc = yaml.safe_load(path.read_text())
+                tmpl = doc["x-malibu-templates"]["gateway_yaml"]
+                rendered = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+                rendered = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", rendered)
+                ok = yaml.safe_load(rendered + "  models:\n    - id: sample\n      upstream_id: sample\n")
+                self.assertEqual(ok["router_backend"]["free_access"], want_free_access)
+                self.assertEqual(len(ok["router_backend"]["models"]), 1)
+                with self.assertRaises(yaml.YAMLError):
+                    yaml.safe_load(rendered + "    - model_id: extra-free\n")
+                if path == ctc.DEFAULT_PROD_COMPOSE:
+                    self.assertEqual(ok["quotas"]["github_signup_accounts_per_ip_per_day"], 5)
+                    self.assertEqual(ok["quotas"]["google_signup_accounts_per_ip_per_day"], 5)
+
     def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
         old = "  image_max_concurrency: 16\n"
         for new in ("", "  image_max_concurrency: 4\n", "  image_max_concurrency: 15\n",

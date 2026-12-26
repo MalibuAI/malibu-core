@@ -370,7 +370,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			if mp, ok, err := s.memberPricingTx(ctx, conn, acctID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
 				return err
 			} else if ok {
-				if chosenRate, chosenMult, applied := applyMemberPricing(rateEntry, effectiveMultiplierPPM, mp); applied {
+				if chosenRate, chosenMult, applied, _ := applyMemberPricing(rateEntry, effectiveMultiplierPPM, mp); applied {
 					rateEntry = chosenRate
 					effectiveMultiplierPPM = chosenMult
 					in.MemberPricingApplied = true

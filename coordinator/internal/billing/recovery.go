@@ -1206,7 +1206,7 @@ func (s *Store) recoverLedgerRequestBatch(ctx context.Context, in RecoverInput, 
 			if mp, ok, err := s.memberPricingTx(ctx, tx, strings.TrimSpace(row.accountID.String), NormalizeModelKey(row.model), ts); err != nil {
 				return recoveryStats{}, time.Time{}, err
 			} else if ok {
-				if chosenRate, chosenMult, applied := applyMemberPricing(input.RateEntry, input.MultiplierPPM, mp); applied {
+				if chosenRate, chosenMult, applied, _ := applyMemberPricing(input.RateEntry, input.MultiplierPPM, mp); applied {
 					input.RateEntry = chosenRate
 					input.MultiplierPPM = chosenMult
 					input.MemberPricingApplied = true

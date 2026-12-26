@@ -124,75 +124,102 @@ func TestApplyMemberPricing(t *testing.T) {
 	base.SetPromptCacheHitCreditsPerMtok(20_000)
 
 	// 10% off every token class.
-	got, mult, ok := applyMemberPricing(base, 1_000_000, memberPricing{discountBps: 1000})
-	if !ok || mult != globalMultiplierDenom {
-		t.Fatalf("discount not applied: ok=%v mult=%d", ok, mult)
+	got, mult, ok, discOnly := applyMemberPricing(base, 1_000_000, memberPricing{discountBps: 1000})
+	if !ok || mult != globalMultiplierDenom || discOnly != 1000 {
+		t.Fatalf("discount not applied: ok=%v mult=%d discOnly=%d", ok, mult, discOnly)
 	}
 	if got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 18_000 {
 		t.Fatalf("10%% off: %+v cache=%d", got, got.EffectivePromptCacheHitCreditsPerMtok())
 	}
 
 	// The global multiplier scales before the discount.
-	got, _, ok = applyMemberPricing(base, 2_000_000, memberPricing{discountBps: 500})
-	if !ok || got.PromptCreditsPerMtok != 190_000 || got.CompletionCreditsPerMtok != 760_000 {
-		t.Fatalf("multiplier then 5%% off: %+v", got)
+	got, _, ok, discOnly = applyMemberPricing(base, 2_000_000, memberPricing{discountBps: 500})
+	if !ok || discOnly != 500 || got.PromptCreditsPerMtok != 190_000 || got.CompletionCreditsPerMtok != 760_000 {
+		t.Fatalf("multiplier then 5%% off: %+v discOnly=%d", got, discOnly)
 	}
 
 	// Nothing to apply.
-	if _, _, ok := applyMemberPricing(base, 1_000_000, memberPricing{}); ok {
-		t.Fatalf("empty pricing applied")
+	if _, _, ok, discOnly := applyMemberPricing(base, 1_000_000, memberPricing{}); ok || discOnly != 0 {
+		t.Fatalf("empty pricing applied: ok=%v discOnly=%d", ok, discOnly)
 	}
 
-	// Legacy plan rate alone matches the legacy path.
+	// Legacy plan rate alone matches the legacy path and reports discOnly=0.
 	legacy := memberPricing{legacy: true, legacyPrompt: 40_000, legacyCompletion: 300_000}
-	got, _, ok = applyMemberPricing(base, 1_000_000, legacy)
+	got, _, ok, discOnly = applyMemberPricing(base, 1_000_000, legacy)
 	want, _, wantOK := applyWholesaleRateOverride(base, 1_000_000, 40_000, 300_000, 0)
-	if !ok || !wantOK || got != want {
-		t.Fatalf("legacy only: got %+v, want %+v", got, want)
+	if !ok || !wantOK || discOnly != 0 || got != want {
+		t.Fatalf("legacy only: got %+v discOnly=%d, want %+v", got, discOnly, want)
 	}
 
-	// Both: the lower rate per token class.
+	// Both: the lower rate per token class; legacy wins so discOnly=0.
 	both := legacy
 	both.discountBps = 1200 // 88_000 / 352_000 / 17_600
-	got, _, ok = applyMemberPricing(base, 1_000_000, both)
-	if !ok || got.PromptCreditsPerMtok != 40_000 || got.CompletionCreditsPerMtok != 300_000 {
-		t.Fatalf("both: %+v", got)
+	got, _, ok, discOnly = applyMemberPricing(base, 1_000_000, both)
+	if !ok || discOnly != 0 || got.PromptCreditsPerMtok != 40_000 || got.CompletionCreditsPerMtok != 300_000 {
+		t.Fatalf("both: %+v discOnly=%d", got, discOnly)
 	}
 	if got.EffectivePromptCacheHitCreditsPerMtok() > 17_600 {
 		t.Fatalf("both: cache %d above the discounted cache rate", got.EffectivePromptCacheHitCreditsPerMtok())
 	}
 
+	// Both where legacy beats ONLY cache-hit rate -> discOnly=0.
+	legacyCacheWins := memberPricing{legacy: true, legacyPrompt: 95_000, legacyCompletion: 390_000, legacyCache: 15_000, discountBps: 1000}
+	got, _, ok, discOnly = applyMemberPricing(base, 1_000_000, legacyCacheWins)
+	if !ok || discOnly != 0 || got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 15_000 {
+		t.Fatalf("legacy cache wins: %+v cache=%d discOnly=%d", got, got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
+	}
+
+	// Both where member tier beats legacy on all token classes -> discOnly=discountBps.
+	memberBeatsLegacy := memberPricing{legacy: true, legacyPrompt: 95_000, legacyCompletion: 380_000, legacyCache: 19_000, discountBps: 1000}
+	got, _, ok, discOnly = applyMemberPricing(base, 1_000_000, memberBeatsLegacy)
+	if !ok || discOnly != 1000 || got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 18_000 {
+		t.Fatalf("member beats legacy: %+v cache=%d discOnly=%d", got, got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
+	}
+
 	// Never above pay-as-you-go, even with a legacy rate above it.
 	high := memberPricing{legacy: true, legacyPrompt: 500_000, legacyCompletion: 900_000, discountBps: 500}
-	got, _, ok = applyMemberPricing(base, 1_000_000, high)
-	if !ok || got.PromptCreditsPerMtok > 100_000 || got.CompletionCreditsPerMtok > 400_000 {
-		t.Fatalf("above PAYG: %+v", got)
+	got, _, ok, discOnly = applyMemberPricing(base, 1_000_000, high)
+	if !ok || discOnly != 500 || got.PromptCreditsPerMtok > 100_000 || got.CompletionCreditsPerMtok > 400_000 {
+		t.Fatalf("above PAYG: %+v discOnly=%d", got, discOnly)
+	}
+
+	// Out-of-bounds member discount fails closed (discOnly=0).
+	if _, _, ok, discOnly := applyMemberPricing(base, 1_000_000, memberPricing{discountBps: 10_000}); ok || discOnly != 0 {
+		t.Fatalf("100%% discount should not apply: ok=%v discOnly=%d", ok, discOnly)
+	}
+	if _, _, ok, discOnly := applyMemberPricing(base, 1_000_000, memberPricing{discountBps: -500}); ok || discOnly != 0 {
+		t.Fatalf("negative discount should not apply: ok=%v discOnly=%d", ok, discOnly)
 	}
 
 	// A free model stays free and untouched.
 	free := RateCardEntry{}
-	if _, _, ok := applyMemberPricing(free, 1_000_000, memberPricing{discountBps: 1000}); ok {
-		t.Fatalf("free model discounted")
+	if _, _, ok, discOnly := applyMemberPricing(free, 1_000_000, memberPricing{discountBps: 1000}); ok || discOnly != 0 {
+		t.Fatalf("free model discounted: ok=%v discOnly=%d", ok, discOnly)
 	}
 
 	// Explicit zero cache-hit rate stays 0 under member discount and under
 	// legacy+member overlap (never clamped back up to prompt rate).
 	zeroCache := RateCardEntry{PromptCreditsPerMtok: 100_000, CompletionCreditsPerMtok: 400_000}
 	zeroCache.SetPromptCacheHitCreditsPerMtok(0)
-	got, _, ok = applyMemberPricing(zeroCache, 1_000_000, memberPricing{discountBps: 1000})
-	if !ok || got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 0 {
-		t.Fatalf("explicit zero cache-hit under member tier: %+v cache=%d", got, got.EffectivePromptCacheHitCreditsPerMtok())
+	got, _, ok, discOnly = applyMemberPricing(zeroCache, 1_000_000, memberPricing{discountBps: 1000})
+	if !ok || discOnly != 1000 || got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 0 {
+		t.Fatalf("explicit zero cache-hit under member tier: %+v cache=%d discOnly=%d", got, got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
 	}
-	got, _, ok = applyMemberPricing(zeroCache, 1_000_000, memberPricing{legacy: true, legacyPrompt: 40_000, legacyCompletion: 300_000, legacyCache: 20_000, discountBps: 1000})
-	if !ok || got.PromptCreditsPerMtok != 40_000 || got.CompletionCreditsPerMtok != 300_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 0 {
-		t.Fatalf("explicit zero cache-hit under legacy+member: %+v cache=%d", got, got.EffectivePromptCacheHitCreditsPerMtok())
+	got, _, ok, discOnly = applyMemberPricing(zeroCache, 1_000_000, memberPricing{legacy: true, legacyPrompt: 40_000, legacyCompletion: 300_000, legacyCache: 20_000, discountBps: 1000})
+	if !ok || discOnly != 0 || got.PromptCreditsPerMtok != 40_000 || got.CompletionCreditsPerMtok != 300_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 0 {
+		t.Fatalf("explicit zero cache-hit under legacy+member: %+v cache=%d discOnly=%d", got, got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
+	}
+	// Explicit zero cache-hit rate where legacy does NOT beat prompt/completion keeps discOnly=1000.
+	got, _, ok, discOnly = applyMemberPricing(zeroCache, 1_000_000, memberPricing{legacy: true, legacyPrompt: 95_000, legacyCompletion: 390_000, legacyCache: 0, discountBps: 1000})
+	if !ok || discOnly != 1000 || got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 0 {
+		t.Fatalf("explicit zero cache-hit where member beats legacy: %+v cache=%d discOnly=%d", got, got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
 	}
 
 	// Unset cache-hit rate expands to prompt rate and receives the member discount.
 	unsetCache := RateCardEntry{PromptCreditsPerMtok: 100_000, CompletionCreditsPerMtok: 400_000}
-	got, _, ok = applyMemberPricing(unsetCache, 1_000_000, memberPricing{discountBps: 1000})
-	if !ok || got.EffectivePromptCacheHitCreditsPerMtok() != 90_000 {
-		t.Fatalf("unset cache-hit under member tier: cache=%d, want 90000", got.EffectivePromptCacheHitCreditsPerMtok())
+	got, _, ok, discOnly = applyMemberPricing(unsetCache, 1_000_000, memberPricing{discountBps: 1000})
+	if !ok || discOnly != 1000 || got.EffectivePromptCacheHitCreditsPerMtok() != 90_000 {
+		t.Fatalf("unset cache-hit under member tier: cache=%d discOnly=%d, want 90000/1000", got.EffectivePromptCacheHitCreditsPerMtok(), discOnly)
 	}
 }
 
@@ -1690,5 +1717,393 @@ func TestMemberRateBoundsMatchRejectsTamperedCacheRate(t *testing.T) {
 	}
 	if !memberRateBoundsMatch(base, 1_000_000, 8000, 1_000_000, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Int64: 18_000, Valid: true}) {
 		t.Fatal("expected valid discounted member rate to match")
+	}
+}
+
+func TestMemberTiersAffiliateCommissionAllTiersAndMarginCap(t *testing.T) {
+	model := "deepseek/deepseek-v4.1-flash-1214"
+	cases := []struct {
+		name               string
+		deposit            int64
+		wantDiscountBps    int64
+		wantMarginBps      int64
+		wantStarterComm    int64
+		wantPartnerComm    int64
+		grossListPerMtok   int64
+		wantChargedCredits int64
+	}{
+		{
+			name:               "starter_5pct",
+			deposit:            9_000_000,
+			wantDiscountBps:    500,
+			wantMarginBps:      1578,    // (2000-500)*10000/9500
+			wantStarterComm:    380_000, // 5% of 7_600_000 (cap 599_640)
+			wantPartnerComm:    599_640, // 50% of (7_600_000 * 1578 / 10000)
+			grossListPerMtok:   4_000_000,
+			wantChargedCredits: 7_600_000,
+		},
+		{
+			name:               "builder_8pct",
+			deposit:            19_000_000,
+			wantDiscountBps:    800,
+			wantMarginBps:      1304,    // (2000-800)*10000/9200
+			wantStarterComm:    460_000, // 5% of 9_200_000 (cap 599_840)
+			wantPartnerComm:    599_840, // 50% of (9_200_000 * 1304 / 10000)
+			grossListPerMtok:   5_000_000,
+			wantChargedCredits: 9_200_000,
+		},
+		{
+			name:               "pro_10pct",
+			deposit:            49_000_000,
+			wantDiscountBps:    1000,
+			wantMarginBps:      1111,    // (2000-1000)*10000/9000
+			wantStarterComm:    450_000, // 5% of 9_000_000 (cap 499_950)
+			wantPartnerComm:    499_950, // 50% of (9_000_000 * 1111 / 10000)
+			grossListPerMtok:   5_000_000,
+			wantChargedCredits: 9_000_000,
+		},
+		{
+			name:               "max_12pct",
+			deposit:            149_000_000,
+			wantDiscountBps:    1200,
+			wantMarginBps:      909,     // (2000-1200)*10000/8800
+			wantStarterComm:    399_960, // capped at 50% of (8_800_000 * 909 / 10000)
+			wantPartnerComm:    399_960, // capped identically
+			grossListPerMtok:   5_000_000,
+			wantChargedCredits: 8_800_000,
+		},
+	}
+
+	for _, partner := range []bool{false, true} {
+		for _, tc := range cases {
+			tierLabel := "starter_aff"
+			if partner {
+				tierLabel = "partner_aff"
+			}
+			t.Run(tc.name+"/"+tierLabel, func(t *testing.T) {
+				store := openTestBillingStore(t)
+				store.SetMemberTiersConfig(memberTestConfig())
+				cfg := store.AffiliateConfig()
+				cfg.Enabled = true
+				cfg.DefaultRoutedMarginBps = 2000
+				cfg.MaxNetMarginShareBps = 5000
+				cfg.StarterRoutedBps = 500
+				cfg.PartnerRoutedBps = 1000
+				cfg.PartnerMinPayingReferrals = 2
+				cfg.PartnerMinReferralSpendCredits = 10_000_000
+				cfg.FirstDepositBonusBps = 0
+				store.SetAffiliateConfig(cfg)
+
+				ctx := context.Background()
+				now := memberDay(1)
+				dash, err := store.GetAffiliateDashboard(ctx, "acct_ref", 101, 20, now)
+				if err != nil {
+					t.Fatalf("GetAffiliateDashboard: %v", err)
+				}
+				if partner {
+					// Seed 2 paying referrals so acct_ref qualifies for partner tier (10%).
+					for i, other := range []string{"acct_p1", "acct_p2"} {
+						if _, _, err := store.AttributeReferral(ctx, other, int64(300+i), dash.Code, now.Add(-time.Hour), "link", now); err != nil {
+							t.Fatalf("AttributeReferral(%s): %v", other, err)
+						}
+						if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+							_, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_ledger (
+    referrer_account_id, referred_account_id, source_type, source_ref_id, model,
+    paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits,
+    tier_at_accrual, status, accrued_at_utc, mature_at_utc
+) VALUES ('acct_ref', ?, 'routed', ?, 'm', 10000000, 2000000, 500, 500000, 0, 'starter', 'available', ?, ?)`,
+								other, "seed:"+other, now.Format(time.RFC3339Nano), now.Add(24*time.Hour).Format(time.RFC3339Nano))
+							return err
+						}); err != nil {
+							t.Fatalf("seed partner ledger: %v", err)
+						}
+					}
+				}
+				if _, created, err := store.AttributeReferral(ctx, "acct_buyer", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil || !created {
+					t.Fatalf("AttributeReferral: created=%v err=%v", created, err)
+				}
+				seedAdditionalPrepaidDeposit(t, store, "acct_buyer", "nonce_"+tc.name, tc.deposit, now)
+
+				hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+					AccountID:           "acct_buyer",
+					RequestID:           "req_" + tc.name,
+					Model:               model,
+					NormalizedModel:     model,
+					Funding:             RoutedFundingPrepaid,
+					MaxPromptTokens:     1_000_000,
+					MaxOutputTokens:     1_000_000,
+					PromptRatePerMtok:   tc.grossListPerMtok,
+					CompletionRateMtok:  tc.grossListPerMtok,
+					GlobalMultiplierPPM: 1_000_000,
+					Now:                 now.Add(time.Minute),
+				})
+				if err != nil {
+					t.Fatalf("AdmitRoutedHold: %v", err)
+				}
+				if !hold.WholesaleApplied || hold.MemberDiscountBps != tc.wantDiscountBps {
+					t.Fatalf("hold flags: wholesale=%v member_discount_bps=%d, want true/%d", hold.WholesaleApplied, hold.MemberDiscountBps, tc.wantDiscountBps)
+				}
+
+				// Confirm DB persistence via direct scan.
+				var dbBps int64
+				if err := store.db.QueryRowContext(ctx, `SELECT member_discount_bps FROM routed_holds WHERE hold_id = ?`, hold.HoldID).Scan(&dbBps); err != nil {
+					t.Fatalf("query member_discount_bps: %v", err)
+				}
+				if dbBps != tc.wantDiscountBps {
+					t.Fatalf("db member_discount_bps=%d, want %d", dbBps, tc.wantDiscountBps)
+				}
+
+				charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+					HoldID:           hold.HoldID,
+					PromptTokens:     1_000_000,
+					CompletionTokens: 1_000_000,
+					SettleReason:     "completed",
+					Now:              now.Add(2 * time.Minute),
+				})
+				if err != nil {
+					t.Fatalf("CloseRoutedHold: %v", err)
+				}
+				if !charge.WholesaleApplied || charge.GrossCredits != tc.wantChargedCredits {
+					t.Fatalf("charge: wholesale=%v gross=%d, want true/%d", charge.WholesaleApplied, charge.GrossCredits, tc.wantChargedCredits)
+				}
+
+				wantNetMargin := mulDivInt64(tc.wantChargedCredits, tc.wantMarginBps, 10_000)
+				wantComm := tc.wantStarterComm
+				if partner {
+					wantComm = tc.wantPartnerComm
+				}
+				var gotNetMargin, gotComm int64
+				var gotTier string
+				if err := store.db.QueryRowContext(ctx, `
+SELECT net_margin_credits, commission_credits, tier_at_accrual
+  FROM affiliate_ledger
+ WHERE referred_account_id = 'acct_buyer'`).Scan(&gotNetMargin, &gotComm, &gotTier); err != nil {
+					t.Fatalf("query affiliate_ledger: %v", err)
+				}
+				if gotNetMargin != wantNetMargin || gotComm != wantComm {
+					t.Fatalf("ledger net_margin=%d comm=%d tier=%s, want %d/%d", gotNetMargin, gotComm, gotTier, wantNetMargin, wantComm)
+				}
+			})
+		}
+	}
+}
+
+func TestMemberTiersAffiliateLowMarginAndLegacyOverlap(t *testing.T) {
+	ctx := context.Background()
+	now := memberDay(1)
+	model := "deepseek/deepseek-v4.1-flash-1214"
+
+	// 1. Low-margin model (marginBps <= memberDiscountBps) clamps to 0 commission.
+	t.Run("low_margin_clamps_to_zero", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		store.SetMemberTiersConfig(memberTestConfig())
+		cfg := store.AffiliateConfig()
+		cfg.Enabled = true
+		cfg.RoutedMarginBpsByModel = map[string]int64{model: 800}
+		cfg.FirstDepositBonusBps = 0
+		store.SetAffiliateConfig(cfg)
+
+		dash, _ := store.GetAffiliateDashboard(ctx, "acct_ref", 101, 20, now)
+		if _, _, err := store.AttributeReferral(ctx, "acct_low", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil {
+			t.Fatal(err)
+		}
+		seedAdditionalPrepaidDeposit(t, store, "acct_low", "nonce_low", 19_000_000, now) // builder = 800 bps
+
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct_low", RequestID: "req_low_1", Model: model, NormalizedModel: model,
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
+			PromptRatePerMtok: 5_000_000, CompletionRateMtok: 5_000_000, GlobalMultiplierPPM: 1_000_000,
+			Now: now.Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hold.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+			SettleReason: "completed", Now: now.Add(2 * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if charge.USDCChargeCredits <= 0 {
+			t.Fatalf("expected real USDC spend, got %+v", charge)
+		}
+		var cnt int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_low'`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected 0 commissions when marginBps <= memberDiscountBps, got %d", cnt)
+		}
+	})
+
+	// 2. Out-of-bounds memberDiscountBps fails closed to 0 margin/commission.
+	t.Run("out_of_bounds_discount_fails_closed", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		cfg := store.AffiliateConfig()
+		cfg.Enabled = true
+		cfg.DefaultRoutedMarginBps = 2000
+		cfg.FirstDepositBonusBps = 0
+		store.SetAffiliateConfig(cfg)
+		dash, _ := store.GetAffiliateDashboard(ctx, "acct_ref", 101, 20, now)
+		if _, _, err := store.AttributeReferral(ctx, "acct_oob", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil {
+			t.Fatal(err)
+		}
+		for _, badBps := range []int64{-1, -500, 10_000, 15_000} {
+			if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+				return store.accrueAffiliateCommissionEligibleTx(ctx, conn, "acct_oob", "routed", "routed:oob:"+strings.Repeat("x", int(max(badBps%5+1, 1)))+time.Duration(badBps).String(), model, model, 10_000_000, 10_000_000, 0, badBps, now)
+			}); err != nil {
+				t.Fatalf("accrue(badBps=%d): %v", badBps, err)
+			}
+		}
+		var cnt int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_oob'`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected 0 commissions for out-of-bounds memberDiscountBps, got %d", cnt)
+		}
+	})
+
+	// 3. Account with BOTH legacy SubscribePlan and member_tiers:
+	//    - legacy rate wins -> 0 commission
+	//    - member tier beats legacy on all token classes -> accrues with memberDiscountBps
+	t.Run("legacy_plus_member_overlap", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		store.SetMemberTiersConfig(memberTestConfig())
+		cfg := store.AffiliateConfig()
+		cfg.Enabled = true
+		cfg.DefaultRoutedMarginBps = 2000
+		cfg.FirstDepositBonusBps = 0
+		store.SetAffiliateConfig(cfg)
+
+		dash, _ := store.GetAffiliateDashboard(ctx, "acct_ref", 101, 20, now)
+		if _, _, err := store.AttributeReferral(ctx, "acct_both", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil {
+			t.Fatal(err)
+		}
+		seedAdditionalPrepaidDeposit(t, store, "acct_both", "nonce_both", 49_000_000, now) // pro = 1000 bps
+		if _, err := store.SubscribePlan(ctx, "acct_both", "builder", true, now); err != nil {
+			t.Fatalf("SubscribePlan: %v", err)
+		}
+
+		// Legacy builder plan covers deepseek/deepseek-v4.1-flash (much lower flat rate).
+		wsModel := "deepseek/deepseek-v4.1-flash"
+		mc := memberTestConfig()
+		mc.Models = append(mc.Models, wsModel)
+		store.SetMemberTiersConfig(mc)
+
+		// 3a. Legacy flat rate beats member discount -> member_discount_bps=0 -> 0 commission.
+		hLegacy, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct_both", RequestID: "req_both_legacy", Model: wsModel, NormalizedModel: wsModel,
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
+			PromptRatePerMtok: 50_000, CompletionRateMtok: 250_000, GlobalMultiplierPPM: 1_000_000,
+			Now: now.Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hLegacy.WholesaleApplied || hLegacy.MemberDiscountBps != 0 {
+			t.Fatalf("legacy win: wholesale=%v bps=%d, want true/0", hLegacy.WholesaleApplied, hLegacy.MemberDiscountBps)
+		}
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hLegacy.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+			SettleReason: "completed", Now: now.Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var cnt int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_both'`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected 0 commissions when legacy beats member discount, got %d", cnt)
+		}
+
+		// 3b. When list price is low enough that 10% off member tier beats legacy flat rate on all token classes,
+		// member_discount_bps=1000 and commission accrues.
+		hMember, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct_both", RequestID: "req_both_member", Model: wsModel, NormalizedModel: wsModel,
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
+			PromptRatePerMtok: 1_000, CompletionRateMtok: 1_000, GlobalMultiplierPPM: 1_000_000,
+			Now: now.Add(3 * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hMember.WholesaleApplied || hMember.MemberDiscountBps != 1000 {
+			t.Fatalf("member win: wholesale=%v bps=%d, want true/1000", hMember.WholesaleApplied, hMember.MemberDiscountBps)
+		}
+		mCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hMember.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+			SettleReason: "completed", Now: now.Add(4 * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mCharge.USDCChargeCredits <= 0 {
+			t.Fatalf("expected real USDC spend on member-win call, got %+v", mCharge)
+		}
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_both'`).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 1 {
+			t.Fatalf("expected 1 commission when member discount beats legacy on all token classes, got %d", cnt)
+		}
+	})
+}
+
+func TestMemberDiscountBpsMigrationIdempotent(t *testing.T) {
+	ctx := context.Background()
+	store := openTestBillingStore(t)
+
+	// Simulate a legacy routed_holds table without member_discount_bps.
+	if _, err := store.db.ExecContext(ctx, `DROP TABLE routed_holds`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+CREATE TABLE routed_holds (
+    hold_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE,
+    model TEXT NOT NULL,
+    normalized_model TEXT NOT NULL,
+    funding TEXT NOT NULL CHECK(funding IN ('prepaid','allowance')),
+    day TEXT NOT NULL,
+    max_prompt_tokens INTEGER NOT NULL CHECK(max_prompt_tokens >= 0),
+    max_output_tokens INTEGER NOT NULL CHECK(max_output_tokens >= 0),
+    bound_credits INTEGER NOT NULL CHECK(bound_credits >= 0),
+    prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
+    completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
+    global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
+    status TEXT NOT NULL CHECK(status IN ('active','closed')),
+    created_at TEXT NOT NULL,
+    closed_at TEXT NULL
+)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO routed_holds (
+    hold_id, account_id, request_id, model, normalized_model, funding, day,
+    max_prompt_tokens, max_output_tokens, bound_credits,
+    prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    status, created_at
+) VALUES ('h_leg', 'acct_leg', 'req_leg', 'm', 'm', 'prepaid', '2027-01-01', 100, 100, 10, 100, 100, 1000000, 'active', '2027-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run migration twice for idempotency.
+	if err := store.ensureRoutedBillingTables(ctx); err != nil {
+		t.Fatalf("first migration: %v", err)
+	}
+	if err := store.ensureRoutedBillingTables(ctx); err != nil {
+		t.Fatalf("second migration: %v", err)
+	}
+	var bps int64
+	if err := store.db.QueryRowContext(ctx, `SELECT member_discount_bps FROM routed_holds WHERE hold_id = 'h_leg'`).Scan(&bps); err != nil {
+		t.Fatalf("read migrated row: %v", err)
+	}
+	if bps != 0 {
+		t.Fatalf("migrated default member_discount_bps=%d, want 0", bps)
 	}
 }

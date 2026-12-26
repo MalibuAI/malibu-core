@@ -1232,10 +1232,10 @@ func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn,
 	if err != nil {
 		return err
 	}
-	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, now)
+	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, 0, now)
 }
 
-func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits int64, now time.Time) error {
+func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits, memberDiscountBps int64, now time.Time) error {
 	cfg := s.AffiliateConfig()
 	if !cfg.Enabled || usdcSpendCredits <= 0 {
 		return nil
@@ -1281,6 +1281,13 @@ SELECT referrer_account_id, blocked_reason
 			marginBps = mb
 		} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
 			marginBps = mb
+		}
+		if memberDiscountBps != 0 {
+			if memberDiscountBps < 0 || memberDiscountBps >= 10_000 || marginBps <= memberDiscountBps {
+				marginBps = 0
+			} else {
+				marginBps = mulDivInt64(marginBps-memberDiscountBps, 10_000, 10_000-memberDiscountBps)
+			}
 		}
 		netMarginCredits = mulDivInt64(usdcSpendCredits, marginBps, 10_000)
 	}

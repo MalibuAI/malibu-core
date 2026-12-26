@@ -5345,6 +5345,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		if err := billing.ValidateFreeAccessRateCard(cfg.FreeAccess, cfg.Rewards, buyer.EffectiveRoutedRateCard(cfg.Billing.RoutedRateCard, activeGP), activeOverlay); err != nil {
 			logger.Error().Err(err).Msg("free access rate card reload rejected")
 			wsServer.DiscardStagedRelease()
+			// unlockGatewayPolicyReload runs via defer registered above.
 			return
 		}
 		snapshotID, err := reloadBillingConfigV05(billingStores[0],

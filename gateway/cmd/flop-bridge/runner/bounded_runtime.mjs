@@ -119,9 +119,10 @@ function wrapComputeChannelTx(api, signer) {
             const needBlockHash = baseOpts.blockHash === undefined;
             const needNonce = baseOpts.nonce === undefined;
 
-            const defaults = {};
+            let defaults = {};
             if (needTip || needEra || needBlockHash || needNonce) {
               try {
+                const computed = {};
                 const finHash =
                   needBlockHash || needEra ? await api.rpc.chain.getFinalizedHead() : undefined;
                 const [finHeader, bestHeader, nextIndex, rawMultiplier] = await Promise.all([
@@ -139,16 +140,16 @@ function wrapComputeChannelTx(api, signer) {
                 ]);
 
                 if (needBlockHash) {
-                  defaults.blockHash = finHash;
+                  computed.blockHash = finHash;
                 }
                 if (needEra) {
                   const finalized = BigInt(finHeader.number.toString());
                   const best = BigInt(bestHeader.number.toString());
-                  defaults.era =
+                  computed.era =
                     best - finalized > FINALITY_LAG_THRESHOLD ? LAGGING_MORTAL_ERA : DEFAULT_MORTAL_ERA;
                 }
                 if (needNonce) {
-                  defaults.nonce =
+                  computed.nonce =
                     typeof nextIndex?.toNumber === "function" ? nextIndex.toNumber() : Number(nextIndex);
                 }
                 if (needTip) {
@@ -179,16 +180,16 @@ function wrapComputeChannelTx(api, signer) {
                       }
                     }
                   }
-                  defaults.tip = tip;
+                  computed.tip = tip;
                 }
+                // Commit all computed defaults atomically so a failure never leaves partial era/blockHash/nonce.
+                defaults = computed;
               } catch (err) {
                 if (OPEN_PRIORITY_METHODS.has(method)) {
                   // Fail closed on opens so we never submit an immortal/untipped open extrinsic.
                   throw err;
                 }
-                if (needTip) {
-                  defaults.tip = TIP_FLOOR_WEI;
-                }
+                defaults = needTip ? { tip: TIP_FLOOR_WEI } : {};
                 // Time-critical recovery calls (expireForceOpen/timeout/forceSettle/finalize)
                 // still proceed with floor tip and caller options so transient RPC hiccups do not block refunds.
                 process.stderr?.write?.(

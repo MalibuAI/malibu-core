@@ -1483,4 +1483,21 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     /rpc disconnected/,
   );
   assert.equal(failingRpc.captured.length, 1);
+
+  // Malformed header during recovery preflight must not leave partial blockHash/era/nonce defaults.
+  const badHeader = makeApi({ multiplier: 0n, finalized: 100n, best: 105n, refTime: 0n });
+  badHeader.api.rpc.chain.getHeader = async () => ({ number: { toString: () => "not-a-number" } });
+  await createBoundedDirectRuntime(
+    {
+      api: badHeader.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await badHeader.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" }, { signer: "ext" });
+  assert.deepEqual(badHeader.captured[0].opts, { tip: 70_000_000_000_000_000n, signer: "ext" });
 });

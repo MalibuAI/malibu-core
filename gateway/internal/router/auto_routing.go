@@ -1004,10 +1004,9 @@ func (s *Server) refreshAutoModelsCache(origin, apiKey, keyHash string) ([]autoM
 		cache.mu.Lock()
 		cache.fetching = false
 		if cache.origin != origin || cache.apiKeyHash != keyHash {
-			cache.origin = origin
-			cache.apiKeyHash = keyHash
-			cache.entries = nil
-			cache.fetchedAt = time.Time{}
+			// A newer binding claimed the cache while this fetch was in flight; never overwrite it.
+			cache.mu.Unlock()
+			return
 		}
 		if fetchSucceeded {
 			cache.entries = fetched
@@ -1052,6 +1051,13 @@ func (s *Server) autoRoutingModelEntries(created int64, isDemo bool, seenExactLo
 		return formatAutoModelEntries(snapshot, created, seenExactLower)
 	}
 	cache.fetching = true
+	if !sameBinding {
+		cache.origin = origin
+		cache.apiKeyHash = keyHash
+		cache.entries = nil
+		cache.fetchedAt = time.Time{}
+		cache.nextRetryAt = time.Time{}
+	}
 	var stale []autoModelsCacheEntry
 	if hasStale {
 		stale = append([]autoModelsCacheEntry(nil), cache.entries...)

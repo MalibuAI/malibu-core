@@ -7869,6 +7869,8 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
+	// Layer 2 cross-model auto-routing (auto_routing.go).
+	"auto_routing_unavailable", "auto_invalid_selector", "auto_no_available_offers", "auto_excluded_by_settings",
 	// SPEC-006 v0.9.188 request-body budget (body_budget.go).
 	"gateway_busy",
 	// SPEC-006-R040 device authorization.

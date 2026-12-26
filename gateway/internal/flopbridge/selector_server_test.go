@@ -1439,4 +1439,18 @@ func TestSelectorFlopMeshSybilFilterAndFallbackExpiry(t *testing.T) {
 	if len(candsOpen) != 4 {
 		t.Fatalf("expected fail-open after 1h Sybil outage expiry (4 miners), got %d", len(candsOpen))
 	}
+
+	// Cold-start outage (no prior good snapshot) also fails open so routing can proceed.
+	coldSel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector cold: %v", err)
+	}
+	coldSel.now = func() time.Time { return cur }
+	coldCands, err := coldSel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 4)
+	if err != nil {
+		t.Fatalf("SelectCandidates cold-start fail-open: %v", err)
+	}
+	if len(coldCands) != 4 {
+		t.Fatalf("expected cold-start fail-open (4 miners), got %d", len(coldCands))
+	}
 }

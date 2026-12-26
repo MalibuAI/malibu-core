@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"math/big"
 	"net/http"
@@ -86,9 +87,10 @@ type Selector struct {
 	weightsHTTPClient *http.Client
 	now               func() time.Time
 
-	mu           sync.Mutex
-	sybilFetchMu sync.Mutex
-	badMiners    map[[32]byte]badMinerEntry
+	mu              sync.Mutex
+	sybilFetchMu    sync.Mutex
+	flopMeshFetchMu sync.Mutex
+	badMiners       map[[32]byte]badMinerEntry
 	catalog      *cachedCatalog
 	flopMesh     *cachedFlopMesh
 	sybilMap     *cachedSybilMap
@@ -107,6 +109,9 @@ func NewSelector(cfg Config, httpClient *http.Client) (*Selector, error) {
 		httpClient = NewSafeHTTPClient(timeout, cfg.Runner.AllowLoopbackMiners)
 		allowLoopbackWeights := cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.RoutingWeightsURL)
 		weightsClient = NewSafeHTTPClient(routingWeightsTimeout, allowLoopbackWeights)
+	}
+	if cfg.FlopMesh.IsEnabled() && strings.TrimSpace(cfg.FlopMesh.MinersURL) != DefaultFlopMeshMinersURL && strings.TrimSpace(cfg.FlopMesh.NetworkMapURL) == "" {
+		log.Printf("flopbridge: warning: custom flopmesh.miners_url set with empty flopmesh.network_map_url; Sybil filtering is disabled")
 	}
 	return &Selector{
 		cfg:               cfg,
@@ -1030,10 +1035,15 @@ func (s *Selector) getSybilPubkeys(ctx context.Context) map[[32]byte]string {
 	}
 	s.mu.Unlock()
 
-	// Single-flight refresh: serialize network-map fetches and re-check cache
-	// after acquiring the lock so concurrent callers do not stampede or let a
-	// late failure overwrite a newer snapshot.
-	s.sybilFetchMu.Lock()
+	// Single-flight refresh with non-blocking stale-while-revalidate: if a
+	// refresh is already running and we have a non-expired fallback snapshot,
+	// return it immediately instead of blocking hot routing requests.
+	if !s.sybilFetchMu.TryLock() {
+		if fb := s.lastGoodSybilFallback(s.now()); fb != nil {
+			return fb
+		}
+		s.sybilFetchMu.Lock()
+	}
 	defer s.sybilFetchMu.Unlock()
 
 	s.mu.Lock()
@@ -1111,11 +1121,26 @@ func (s *Selector) recordSybilFetchFailure(now time.Time) map[[32]byte]string {
 
 func (s *Selector) getFlopMeshMiners(ctx context.Context) ([]flopMeshMinerItem, error) {
 	ttl := time.Duration(s.cfg.FlopMesh.CacheTTLSeconds) * time.Second
-	now := s.now()
 	if ttl > 0 {
 		s.mu.Lock()
 		cached := s.flopMesh
-		if cached != nil && now.Sub(cached.fetchedAt) < ttl {
+		if cached != nil && s.now().Sub(cached.fetchedAt) < ttl {
+			out := cached.miners
+			s.mu.Unlock()
+			return out, nil
+		}
+		s.mu.Unlock()
+	}
+
+	// Single-flight miners fetch so concurrent cold-cache requests do not each
+	// buffer up to maxDiscoveryBodyBytes.
+	s.flopMeshFetchMu.Lock()
+	defer s.flopMeshFetchMu.Unlock()
+
+	if ttl > 0 {
+		s.mu.Lock()
+		cached := s.flopMesh
+		if cached != nil && s.now().Sub(cached.fetchedAt) < ttl {
 			out := cached.miners
 			s.mu.Unlock()
 			return out, nil

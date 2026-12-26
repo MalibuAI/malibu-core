@@ -725,7 +725,7 @@ func BuildLeaderboardPayloadWithPolicy(
 	}
 	antiWashDesc := "Requires 0 slashes/disputes/fraud/degraded/voided, Sybil/closed-loop exclusion (FLOPMesh network-map), no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion; Firstset requires keyBinding=bound, status=ok, active=true, " + calClause + ", stake>=1,000 FLOP, ready24h>=0.20, live7d>=0.20, settled>=1, settle_rate>=0.15, forceOpenExpired/channelsOpened<0.70 (no_offers or minEscrow>25 apply 0.75x multiplier); FLOPMesh-only miners with signed_offer=true, cap_gflops>=25,000, ready=true, valid public HTTPS endpoint are displayed as external_unverified with neutral 0.80 defaults and earn 0 passive ledger points (directory-only miners are never eligible)"
 	if !policy.CongestionPenalize && !policy.AllowExternalSigned {
-		antiWashDesc = "Strict mode (flop-pioneer-v1): requires keyBinding=bound, status=ok, active=true, offers>=1, minEscrow<=25 FLOP, 0 slashes/disputes/fraud/degraded/voided, " + calClause + ", stake>=1,000 FLOP, ready24h>=0.80, live7d>=0.70, settled>=10, settle_rate>=0.55, forceOpenExpired/channelsOpened<0.70, no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion"
+		antiWashDesc = "Strict mode (" + policyVer + "): requires keyBinding=bound, status=ok, active=true, offers>=1, minEscrow<=25 FLOP, 0 slashes/disputes/fraud/degraded/voided, " + calClause + ", stake>=1,000 FLOP, ready24h>=0.80, live7d>=0.70, settled>=10, settle_rate>=0.55, forceOpenExpired/channelsOpened<0.70, no ephemeral tunnels, #2457/#2560 paid-per-GN outlier exclusion"
 	}
 
 	return &LeaderboardPayload{

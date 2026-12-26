@@ -665,6 +665,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The enclave release manifest gate (scripts/ops/enclave_release_gate.mjs) runs on Node.
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
       - name: Install Python test dependencies
         run: python3 -m pip install --quiet --require-hashes --only-binary=pyyaml -r deploy/tee/requirements-check.txt
 
@@ -687,14 +693,16 @@ jobs:
             scripts.tests.test_verify_app_compose \
             scripts.tests.test_classify_pr_changes
 
-      # bash, curl, git and python only; the HTTP servers and the phala and ssh
-      # commands are stubs.
+      # bash, curl, git, node and python only; the HTTP servers and the phala,
+      # ssh and gh commands are stubs, and the manifest keys are throwaway.
       - name: Env-file check and roll-script tests
         run: |
+          node --version
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
             scripts.tests.test_check_env_file \
             scripts.tests.test_prod_caddy_supervisor \
             scripts.tests.test_gateway_roll \
+            scripts.tests.test_enclave_release_gate \
             scripts.tests.test_gated_key_marker_check
 
   tee-classifier:

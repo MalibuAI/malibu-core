@@ -633,6 +633,12 @@ function sha256File(p) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Verifier and signer get no credentials: PATH, HOME and LANG only. */
+function localEnv() {
+  return { PATH: process.env.PATH, HOME: process.env.HOME || os.homedir(), LANG: 'C' };
+}
+
+/** git and gh: the credentials they need to fetch, push and open the PR. */
 function childEnv() {
   const env = { PATH: process.env.PATH, HOME: process.env.HOME || os.homedir(), LANG: 'C', GIT_TERMINAL_PROMPT: '0' };
   for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'SSH_AUTH_SOCK', 'GIT_SSH_COMMAND', 'XDG_CONFIG_HOME']) {
@@ -681,7 +687,7 @@ export async function runPublish(opts, log) {
     log(`verifying the measured app_compose against malibu-core ${commit} (${path.basename(opts.verifier)} --target prod)`);
     try {
       execFileSync(opts.pythonBin, ['-I', '-B', opts.verifier, appComposePath, '--target', 'prod', '--commit', commit],
-        { cwd: verifierRepo, env, stdio: ['ignore', 'inherit', 'inherit'] });
+        { cwd: verifierRepo, env: localEnv(), stdio: ['ignore', 'inherit', 'inherit'] });
     } catch (e) {
       fail(EXIT.PUBLISH, `the measured app_compose is not the reviewed deployment of ${commit} (verify_app_compose exit ${e.status}); nothing was signed`);
     }
@@ -696,6 +702,16 @@ export async function runPublish(opts, log) {
     for (const [rel, want] of Object.entries(pins)) {
       if (sha256File(path.join(wt, rel)) !== want) {
         fail(EXIT.PUBLISH, `${rel} on origin/main is not the version pinned in enclave_release_gate.mjs; review it and bump SIGNER_SHA256`);
+      }
+      // The signer sees the key path: everything it loads must be pinned too (node: builtins aside).
+      const src = fs.readFileSync(path.join(wt, rel), 'utf8');
+      for (const m of src.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]/g)) {
+        const spec = m[1];
+        if (spec.startsWith('node:')) continue;
+        const dep = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec));
+        if (!spec.startsWith('./') || !Object.hasOwn(pins, dep)) {
+          fail(EXIT.PUBLISH, `${rel} loads ${spec}, which is not pinned; refusing to hand it the signing key`);
+        }
       }
     }
 
@@ -712,7 +728,7 @@ export async function runPublish(opts, log) {
     const signArgs = ['scripts/sign-enclave-releases.mjs', '--key', keyAbs, '--out', 'public/.well-known', '--add-release',
       '--compose-hash', target.composeHash, '--confinement-hash', target.confinementHash, '--commit', commit];
     try {
-      execFileSync(opts.nodeBin, signArgs, { cwd: wt, env, stdio: ['ignore', 'inherit', 'inherit'] });
+      execFileSync(opts.nodeBin, signArgs, { cwd: wt, env: localEnv(), stdio: ['ignore', 'inherit', 'inherit'] });
     } catch (e) {
       fail(EXIT.PUBLISH, `sign-enclave-releases.mjs --add-release failed (exit ${e.status}${e.status === 2 ? ': usage; is --add-release on origin/main?' : ''})`);
     }

@@ -457,9 +457,18 @@ func AllocateDailyPassiveMicro(
 	}
 
 	globalUsed := int64(0)
-	for _, spent := range prior.PassiveTodayByPubkey {
-		if spent > 0 {
-			globalUsed += spent
+	for pub, spent := range prior.PassiveTodayByPubkey {
+		if spent <= 0 {
+			continue
+		}
+		globalUsed += spent
+		if m, ok := byPub[pub]; ok {
+			if m.IPGroupID != "" {
+				hostDailyUsed[m.IPGroupID] += spent
+			}
+			if m.OrgClusterID != "" {
+				clusterDailyUsed[m.OrgClusterID] += spent
+			}
 		}
 	}
 	for _, m := range sortedMiners {

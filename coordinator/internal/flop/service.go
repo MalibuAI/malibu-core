@@ -46,6 +46,7 @@ type Service struct {
 	now   func() time.Time
 
 	mu                       sync.RWMutex
+	refreshMu                sync.Mutex
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
 	weights                  []RoutingWeightEntry
@@ -328,6 +329,24 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 		s.lastGoodNetworkMap = netSnap
 		s.lastGoodNetworkMapAt = now
 	}
+	sybilUnavailable := netMapConfigured && netSnap == nil
+	fsStaleOrMissing := fsConfigured && (fsSnap == nil || fsErr != nil)
+	pausePassiveAccrual := sybilUnavailable || fsStaleOrMissing
+	var sybil SybilExclusionSet
+	if sybilUnavailable {
+		// Retain prior exclusions during an outage so previously flagged Sybils are
+		// never un-flagged on the display board, while callers pause passive awards.
+		if len(prevSybil.Pubkeys) > 0 {
+			sybil = prevSybil
+		} else {
+			sybil = SybilExclusionSet{Pubkeys: make(map[string]string)}
+		}
+	} else {
+		sybil = BuildSybilExclusionSet(netSnap)
+		if netErr == nil && netSnap != nil {
+			s.lastSybilExclusions = sybil
+		}
+	}
 	s.mu.Unlock()
 
 	if s.cfg.OnWarning != nil {
@@ -344,29 +363,12 @@ func (s *Service) fetchAllSources(ctx context.Context, now time.Time) (CatalogSn
 				s.cfg.OnWarning("flop source fetch failed: "+pair.name, pair.err)
 			}
 		}
+		if pausePassiveAccrual {
+			s.cfg.OnWarning("flop passive accrual paused: primary firstset or sybil feed unavailable/stale", nil)
+		}
 	}
 
-	sybilUnavailable := netMapConfigured && netSnap == nil
-	fsStaleOrMissing := fsConfigured && (fsSnap == nil || fsErr != nil)
-	pausePassiveAccrual := sybilUnavailable || fsStaleOrMissing
 	merged, enrichment := MergeCatalogSources(fsSnap, dirSnap, meshSnap)
-	var sybil SybilExclusionSet
-	if sybilUnavailable {
-		// Retain prior exclusions during an outage so previously flagged Sybils are
-		// never un-flagged on the display board, while callers pause passive awards.
-		if len(prevSybil.Pubkeys) > 0 {
-			sybil = prevSybil
-		} else {
-			sybil = SybilExclusionSet{Pubkeys: make(map[string]string)}
-		}
-	} else {
-		sybil = BuildSybilExclusionSet(netSnap)
-		if netErr == nil && netSnap != nil {
-			s.mu.Lock()
-			s.lastSybilExclusions = sybil
-			s.mu.Unlock()
-		}
-	}
 	if configuredCount > 0 && failedCount == configuredCount && len(merged.Miners) == 0 {
 		return CatalogSnapshot{}, nil, sybil, pausePassiveAccrual, sources, fmt.Errorf("all %d flop sources failed with no fallback snapshot", configuredCount)
 	}
@@ -399,6 +401,9 @@ func sanitizeSourceErr(err error) string {
 // Pioneer points, persists isolated campaign tables, and atomically publishes the new
 // in-memory leaderboard projection.
 func (s *Service) Refresh(parent context.Context) error {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(parent, s.cfg.RefreshTimeout)
 	defer cancel()
 
@@ -485,7 +490,9 @@ func (s *Service) Refresh(parent context.Context) error {
 		if canaryPassed {
 			curDaily.CanaryPassedCount++
 		}
-		if g.WashFlagged {
+		if g.InternalWashFlagged {
+			// Persist only internal wash anomalies so an unauthenticated external Sybil
+			// listing cannot poison daily AnomalyFlags into an internal routing blackhole.
 			curDaily.AnomalyFlags = appendUniqueFlag(curDaily.AnomalyFlags, "wash_flagged")
 		}
 		dailyUpdates = append(dailyUpdates, curDaily)

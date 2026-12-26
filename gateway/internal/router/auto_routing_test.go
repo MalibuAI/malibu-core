@@ -920,6 +920,11 @@ func TestAutoRoutingRound3Regressions(t *testing.T) {
 	if recBig.Code != http.StatusBadRequest || len(e2.resolveCalls) != 0 {
 		t.Fatalf("expected 400 with 0 resolve calls for oversized text payload, got %d calls=%d", recBig.Code, len(e2.resolveCalls))
 	}
+	// Dense non-data JSON elements over budget abort cleanly without AST allocation.
+	denseMsgs := json.RawMessage("[" + strings.Repeat("{},", 350_000) + "{}]")
+	if _, _, ok := compactAutoResolvePayload(denseMsgs, nil); ok {
+		t.Fatalf("expected dense oversized messages payload to fail budget check")
+	}
 
 	// 7. auto_routing_disabled on dispatch does not retry fallback candidate (only 1 admit).
 	e3 := newAutoRoutingHarness(t, true)

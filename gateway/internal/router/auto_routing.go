@@ -286,51 +286,133 @@ func extractAutoConversationIDFromBody(rawBody []byte) (string, bool, bool) {
 	return clean, true, ok
 }
 
-func compactAutoResolveValue(v any) any {
-	switch x := v.(type) {
-	case string:
-		if strings.HasPrefix(x, "data:") && len(x) > 256 {
-			if idx := strings.Index(x, ";base64,"); idx != -1 && idx < 96 {
-				return x[:idx+len(";base64,")] + "AA=="
-			}
-			return "data:application/octet-stream;base64,AA=="
-		}
-		return x
-	case []any:
-		for i := range x {
-			x[i] = compactAutoResolveValue(x[i])
-		}
-		return x
-	case map[string]any:
-		for k, val := range x {
-			x[k] = compactAutoResolveValue(val)
-		}
-		return x
-	default:
-		return v
+func safeDataURLBase64Prefix(inner []byte) []byte {
+	const marker = ";base64,"
+	if len(inner) < 5+len(marker) {
+		return nil
 	}
+	limit := len(inner)
+	if limit > 96 {
+		limit = 96
+	}
+	prefix := inner[:limit]
+	idx := bytes.Index(bytes.ToLower(prefix), []byte(marker))
+	if idx < 5 {
+		return nil
+	}
+	for _, b := range inner[5:idx] {
+		isSafe := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '/' || b == '+' || b == '.' || b == '_' || b == '-'
+		if !isSafe {
+			return nil
+		}
+	}
+	return inner[:idx+len(marker)]
 }
 
-func compactAutoResolvePayload(messages, tools json.RawMessage) (json.RawMessage, json.RawMessage) {
+// compactAutoResolveJSONStrings streams over valid JSON bytes with zero AST
+// allocation, shrinking oversized data: URL string literals and aborting as soon
+// as output would exceed maxOut bytes.
+func compactAutoResolveJSONStrings(src []byte, maxOut int) ([]byte, bool) {
+	if maxOut <= 0 {
+		return nil, false
+	}
+	capHint := len(src)
+	if capHint > maxOut {
+		capHint = maxOut
+	}
+	var out bytes.Buffer
+	out.Grow(capHint)
+	i := 0
+	n := len(src)
+	for i < n {
+		if src[i] != '"' {
+			start := i
+			for i < n && src[i] != '"' {
+				i++
+			}
+			if out.Len()+(i-start) > maxOut {
+				return nil, false
+			}
+			out.Write(src[start:i])
+			continue
+		}
+		// Scan JSON string literal starting at src[i] == '"'.
+		strStart := i
+		i++
+		escaped := false
+		for i < n {
+			c := src[i]
+			if escaped {
+				escaped = false
+				i++
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				i++
+				continue
+			}
+			if c == '"' {
+				break
+			}
+			i++
+		}
+		if i >= n {
+			return nil, false
+		}
+		inner := src[strStart+1 : i]
+		i++ // advance past closing quote
+		if len(inner) > 256 && len(inner) >= 5 && bytes.EqualFold(inner[:5], []byte("data:")) {
+			replacement := []byte(`"data:application/octet-stream;base64,AA=="`)
+			if prefix := safeDataURLBase64Prefix(inner); prefix != nil {
+				if out.Len()+1+len(prefix)+5 > maxOut {
+					return nil, false
+				}
+				out.WriteByte('"')
+				out.Write(prefix)
+				out.WriteString(`AA=="`)
+				continue
+			}
+			if out.Len()+len(replacement) > maxOut {
+				return nil, false
+			}
+			out.Write(replacement)
+			continue
+		}
+		tokLen := i - strStart
+		if out.Len()+tokLen > maxOut {
+			return nil, false
+		}
+		out.Write(src[strStart:i])
+	}
+	return out.Bytes(), true
+}
+
+func compactAutoResolvePayload(messages, tools json.RawMessage) (json.RawMessage, json.RawMessage, bool) {
 	const budget = autoRoutingMaxResolveBodyBytes - (64 << 10)
 	if len(messages)+len(tools) <= budget {
-		return messages, tools
-	}
-	if len(messages) > 0 {
-		var parsed any
-		if err := json.Unmarshal(messages, &parsed); err == nil {
-			if compacted, err := json.Marshal(compactAutoResolveValue(parsed)); err == nil {
-				messages = compacted
-			}
-		}
+		return messages, tools, true
 	}
 	if len(tools) > 64<<10 {
-		var toolList []json.RawMessage
-		if err := json.Unmarshal(tools, &toolList); err == nil && len(toolList) > 0 {
+		trimmed := bytes.TrimSpace(tools)
+		if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' &&
+			len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0 {
 			tools = json.RawMessage(`[{"type":"function","function":{"name":"_"}}]`)
 		}
 	}
-	return messages, tools
+	remaining := budget - len(tools)
+	if remaining <= 0 {
+		return nil, nil, false
+	}
+	if len(messages) > remaining {
+		compacted, ok := compactAutoResolveJSONStrings(messages, remaining)
+		if !ok {
+			return nil, nil, false
+		}
+		messages = compacted
+	}
+	return messages, tools, len(messages)+len(tools) <= budget
 }
 
 // stampAutoRoutingResponseHeaders emits buyer-visible X-Malibu-Auto-* headers
@@ -709,7 +791,12 @@ func (s *Server) resolveAutoRoutingForRequest(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Malformed JSON request body")
 		return nil, true
 	}
-	resolveMsgs, resolveTools := compactAutoResolvePayload(fields["messages"], fields["tools"])
+	resolveMsgs, resolveTools, fits := compactAutoResolvePayload(fields["messages"], fields["tools"])
+	if !fits {
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Auto-routing request metadata exceeds maximum size")
+		return nil, true
+	}
 	reqPayload := relayAutoResolveRequest{
 		Model:               selectorModel,
 		Messages:            resolveMsgs,

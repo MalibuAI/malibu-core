@@ -602,9 +602,9 @@ billing:
   # has a rewards.rate_card row must be identical to it; rewards rows win.
   routed_rate_card:
     anthropic/claude-fable-5.1:
-      prompt_credits_per_mtok: 7950000
-      prompt_cache_hit_credits_per_mtok: 200000
-      completion_credits_per_mtok: 39750000
+      prompt_credits_per_mtok: 11200000
+      prompt_cache_hit_credits_per_mtok: 280000
+      completion_credits_per_mtok: 56000000
     anthropic/claude-fable-5.2:
       prompt_credits_per_mtok: 6350000
       prompt_cache_hit_credits_per_mtok: 160000
@@ -658,9 +658,9 @@ billing:
       prompt_cache_hit_credits_per_mtok: 82000
       completion_credits_per_mtok: 1790000
     gemini-4-argon:
-      prompt_credits_per_mtok: 2490000
-      prompt_cache_hit_credits_per_mtok: 130000
-      completion_credits_per_mtok: 12450000
+      prompt_credits_per_mtok: 4490000
+      prompt_cache_hit_credits_per_mtok: 230000
+      completion_credits_per_mtok: 22440000
     gemini-4-carbon:
       prompt_credits_per_mtok: 2490000
       prompt_cache_hit_credits_per_mtok: 150000

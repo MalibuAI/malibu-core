@@ -203,6 +203,14 @@ var nonAnswerSentinels = map[string]bool{
 	"ErrEmailCodeInvalid":       true,
 	"ErrEmailCodeExpired":       true,
 	"ErrEmailCodeLocked":        true,
+	// SPEC-006-R046 guest chat: not in the answer set in this release, so
+	// the handoff contract stays unchanged for zero-downtime handover.
+	"ErrAppAttestReplay":    true,
+	"ErrAppAttestBlocked":   true,
+	"ErrAppAttestLimit":     true,
+	"ErrAppFreeDeviceLimit": true,
+	"ErrAppFreeGlobalLimit": true,
+	"ErrAppFreeDuplicate":   true,
 }
 
 func TestSentinelsAreComplete(t *testing.T) {

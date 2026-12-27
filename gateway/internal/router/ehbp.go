@@ -641,6 +641,20 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on this model")
 		return
 	}
+	// SPEC-006-R046: a guest key is served only by the free lane, checked
+	// here before any slot or hold.
+	var guestDev storage.AppAttestDevice
+	var guestCfg config.AppAttestGuestConfig
+	var guestStore storage.AppAttestStore
+	isGuest := authn.Bearer != nil && authn.Bearer.ConcurrencyClass == appGuestConcurrencyClass
+	if isGuest {
+		var ok bool
+		guestDev, guestCfg, guestStore, ok = s.appGuestDevice(w, r, writeError, authn.Bearer, modelCfg.ID)
+		if !ok {
+			demand.markGatewayFailure(http.StatusForbidden, "app_free_refused")
+			return
+		}
+	}
 	// A route on tee-router's enclave cache serves only chat completions
 	// (SPEC-054-R009 item 4). Refuse other families here, before any hold,
 	// as a permanent 4xx so they never count against the shared breaker.
@@ -674,12 +688,51 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	promptBound := max(int64(len(encBody)/4), 256)
 	demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
 
+	// free is the reserved free message when the free lane serves this
+	// request (SPEC-006-R046); nil on the paid path.
+	var free *appFreeLane
+	var wroteRequest atomic.Bool
+	defer func() { free.settle(wroteRequest.Load(), 0, 0) }()
+	// useFree reserves a free message and caps the output at the free
+	// lane's limit. quiet leaves a refusal unwritten (the caller keeps its
+	// paid answer); otherwise the refusal is written.
+	useFree := func(cfg config.AppAttestGuestConfig, st storage.AppAttestStore, dev storage.AppAttestDevice, quiet bool) bool {
+		lane, refusal := s.appFreeReserve(cfg, st, dev, len(encBody))
+		if refusal != nil {
+			if !quiet {
+				demand.markGatewayFailure(refusal.status, refusal.code)
+				refusal.write(w, writeError)
+			}
+			return false
+		}
+		free = lane
+		if int64(cfg.FreeMaxOutputTokens) < effectiveMaxTokens {
+			effectiveMaxTokens = int64(cfg.FreeMaxOutputTokens)
+			demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+		}
+		return true
+	}
+	// A guest takes its free message (device, global and in-flight caps)
+	// before any routed slot, and never waits in the slot queue, so free
+	// traffic that is out of messages never holds or queues for paid slots.
+	// A message reserved here is given back if no slot is taken (nothing
+	// was written to tee-router).
+	// The breaker is checked first, so an open breaker never costs a guest
+	// a message or a give-back.
 	if s.routerBackend.breakerOpen(endpoint, now) {
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Service temporarily unavailable. Please try again shortly.")
 		return
 	}
-	release, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p), s.routedSlotWaitFor(r, subject.AccountID, false, len(encBody)))
+	var slotWait routedSlotWait
+	if isGuest {
+		if !useFree(guestCfg, guestStore, guestDev, false) {
+			return
+		}
+	} else {
+		slotWait = s.routedSlotWaitFor(r, subject.AccountID, false, len(encBody))
+	}
+	release, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p), slotWait)
 	if !acquired {
 		if r.Context().Err() != nil && s.routerBackend.slots.queueEnabled() {
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
@@ -705,6 +758,39 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 	}
 
+	var admitResp routedBillingAdmitResponse
+	if !isGuest && !s.admitEHBPPaidOrFree(w, r, writeError, authn, subject, modelCfg, reqID, now, promptBound, &effectiveMaxTokens, demand, &admitResp, useFree) {
+		return
+	}
+	if free == nil {
+		untrack := s.trackRoutedHold(admitResp.HoldID)
+		defer untrack()
+	}
+	s.serveEHBPTEE(w, r, p, subject, modelCfg, family, streamHint, encBody, demand, writeError, reqID, now, endpoint, promptBound, effectiveMaxTokens, admitResp, free, &wroteRequest)
+}
+
+// admitEHBPPaidOrFree admits a sealed request with the coordinator. When an
+// unfunded linked account key would be refused for balance, served a clamped
+// short answer, or refused for Unlimited or a coordinator outage, it moves
+// the request to the free lane instead (SPEC-006-R046 R058). It answers any
+// refusal itself and returns false.
+func (s *Server) admitEHBPPaidOrFree(
+	w http.ResponseWriter,
+	r *http.Request,
+	writeError ehbpErrorFunc,
+	authn authResult,
+	subject usageSubject,
+	modelCfg config.RouterBackendModelConfig,
+	reqID string,
+	now time.Time,
+	promptBound int64,
+	effectiveMaxTokensP *int64,
+	demand *demandTelemetryState,
+	admitRespOut *routedBillingAdmitResponse,
+	useFree func(config.AppAttestGuestConfig, storage.AppAttestStore, storage.AppAttestDevice, bool) bool,
+) bool {
+	effectiveMaxTokens := *effectiveMaxTokensP
+	defer func() { *effectiveMaxTokensP = max(min(effectiveMaxTokens, *effectiveMaxTokensP), 0) }()
 	admitReq := routedBillingAdmitRequest{
 		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
@@ -717,7 +803,8 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		KeyID:                subject.KeyID,
 	}
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
-	if admitErr != nil && routedOfflineTrigger(admitErr) {
+	outage := admitErr != nil && routedOfflineTrigger(admitErr)
+	if outage {
 		// Coordinator admit outage: same offline admit as the plaintext
 		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
 		offlineReq := admitReq
@@ -726,6 +813,21 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 			admitResp, admitErr = offlineResp, nil
 		} else {
 			s.journalAmbiguousAdmitCancel(admitReq, admitErr)
+		}
+	}
+	// A clamp retry that fails is an outage for the free lane only when the
+	// first refusal was insufficient_balance; key budgets and allowances
+	// never move a request to it.
+	freeOutage := outage && admitErr != nil && (!admitErr.ClampRetry || admitErr.clampAfter == "insufficient_balance")
+	if admitErr != nil && ((admitErr.Status == http.StatusPaymentRequired && admitErr.Code == "insufficient_balance") || freeOutage) {
+		if dev, cfg, st, ok := s.appLinkedCandidate(r, authn.Bearer, modelCfg.ID); ok {
+			if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+				s.maybeProbeAccountFundingAsync(subject.AccountID)
+			}
+			*effectiveMaxTokensP = effectiveMaxTokens
+			ok := useFree(cfg, st, dev, false)
+			effectiveMaxTokens = *effectiveMaxTokensP
+			return ok
 		}
 	}
 	if admitErr != nil {
@@ -741,19 +843,74 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
-		return
+		return false
+	}
+	if admitResp.clampedAfter == "insufficient_balance" || admitResp.UnlimitedApplied {
+		if dev, cfg, st, ok := s.appLinkedCandidate(r, authn.Bearer, modelCfg.ID); ok {
+			switch {
+			case admitResp.UnlimitedApplied:
+				// Unlimited is not offered on EHBP: close the hold at zero and
+				// serve free instead of the 503.
+				s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "unlimited_unsupported_on_ehbp", admitResp.Funding, admitResp.Day, true)
+				*effectiveMaxTokensP = effectiveMaxTokens
+				ok := useFree(cfg, st, dev, false)
+				effectiveMaxTokens = *effectiveMaxTokensP
+				return ok
+			case admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < int64(cfg.FreeMaxOutputTokens):
+				// A near-empty balance never gets a shorter answer than a
+				// guest: the free message is reserved first, and only then
+				// is the clamped hold cancelled. If the free lane refuses,
+				// the shorter paid answer is served as before.
+				*effectiveMaxTokensP = effectiveMaxTokens
+				if useFree(cfg, st, dev, true) {
+					effectiveMaxTokens = *effectiveMaxTokensP
+					s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "app_free_fallback", admitResp.Funding, admitResp.Day, true)
+					return true
+				}
+			}
+		}
 	}
 	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
 		effectiveMaxTokens = admitResp.MaxOutputTokens
 		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
 	}
-	untrack := s.trackRoutedHold(admitResp.HoldID)
-	defer untrack()
+	*admitRespOut = admitResp
+	return true
+}
+
+// serveEHBPTEE forwards an admitted sealed request to tee-router and relays
+// the answer. free is the reserved free message when the free lane serves
+// the request; the paid hold is closed otherwise.
+func (s *Server) serveEHBPTEE(
+	w http.ResponseWriter,
+	r *http.Request,
+	p *RuntimePolicy,
+	subject usageSubject,
+	modelCfg config.RouterBackendModelConfig,
+	family string,
+	streamHint bool,
+	encBody []byte,
+	demand *demandTelemetryState,
+	writeError ehbpErrorFunc,
+	reqID string,
+	now time.Time,
+	endpoint string,
+	promptBound int64,
+	effectiveMaxTokens int64,
+	admitResp routedBillingAdmitResponse,
+	free *appFreeLane,
+	wroteRequestP *atomic.Bool,
+) {
+	wroteRequest := wroteRequestP
 
 	// closeCachedTok is the tee-router reported cached share of the prompt
 	// for a completed request (0 otherwise), clamped to the billed prompt.
 	var closeCachedTok int64
 	closeHold := func(promptTok, compTok int64, useBound bool, reason string) {
+		if free != nil {
+			free.settle(wroteRequest.Load(), promptTok, compTok)
+			return
+		}
 		// Send the cached share only when the admit priced a cache hit, as the
 		// plaintext close does: an older coordinator rejects the field.
 		cachedTok := routedCloseCachedTokens(min(max(closeCachedTok, 0), promptTok), admitResp.PromptCacheHitRatePerMtok)
@@ -821,14 +978,17 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		_ = cErr
 	}
 
-	if admitResp.UnlimitedApplied {
+	if free == nil && admitResp.UnlimitedApplied {
 		closeHold(0, 0, false, "unlimited_unsupported_on_ehbp")
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan is not available on this route")
 		return
 	}
 
-	if err := s.journal.WriteEffect(journal.Record{
+	if free != nil {
+		// The free lane has no hold and no journal dispatch: its daily
+		// counts are the record.
+	} else if err := s.journal.WriteEffect(journal.Record{
 		Version:            journal.RecordVersion,
 		Kind:               journal.KindEffect,
 		AccountID:          subject.AccountID,
@@ -861,6 +1021,9 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	} else if s.routerBackend != nil {
 		httpClient = s.routerBackend.clientForNonStreamHeader(upBudget + 30*time.Second)
 	}
+	if free != nil {
+		upBudget = min(upBudget, time.Duration(max(free.cfg.FreeMaxSeconds, 1))*time.Second)
+	}
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
 	defer upCancel()
 
@@ -874,12 +1037,20 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 		writeError(w, status, errType, errCode, msg)
 	}
-	var wroteRequest atomic.Bool
-	resp, err := s.forwardEHBPToTEEWithClient(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, &wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
+	resp, err := s.forwardEHBPToTEEWithClient(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
 	if err != nil {
 		if r.Context().Err() != nil {
 			closeHold(0, 0, wroteRequest.Load(), "client_disconnect")
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return
+		}
+		if free != nil && errors.Is(upCtx.Err(), context.DeadlineExceeded) {
+			// The free lane's own time limit is not a tee-router failure:
+			// it never counts against the shared breaker, so free traffic
+			// cannot shut out paid sealed chat. The message stays counted
+			// once the request was written.
+			closeHold(0, 0, wroteRequest.Load(), "app_free_deadline")
+			writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP request failed")
 			return
 		}
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())

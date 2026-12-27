@@ -1192,6 +1192,9 @@ type routedBillingAdmitRequest struct {
 }
 
 type routedBillingAdmitResponse struct {
+	// clampedAfter is the refusal code a clamped retry answered (set by
+	// admitRoutedBillingWithBalanceClamp, never sent on the wire).
+	clampedAfter      string
 	HoldID            string `json:"hold_id"`
 	AccountID         string `json:"account_id"`
 	RequestID         string `json:"request_id"`
@@ -1390,6 +1393,10 @@ type routedBillingHTTPError struct {
 	// ClampRetry marks the error of the clamped second admit attempt; an
 	// offline admit never follows it.
 	ClampRetry bool
+	// clampAfter is the first attempt's refusal code on a ClampRetry error
+	// (SPEC-006-R046 item 6: only insufficient_balance may move an
+	// unreachable clamp retry to the free lane).
+	clampAfter string
 	// NeverConnected marks a transport failure that proves the request never
 	// reached the coordinator (no connection was made, or it was never sent).
 	NeverConnected bool
@@ -1454,6 +1461,7 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 			Code:       "routed_billing_unavailable",
 			Message:    "Service temporarily unavailable. Please try again shortly.",
 			ClampRetry: true,
+			clampAfter: err.Code,
 		}
 	}
 	clampReq := req
@@ -1475,8 +1483,10 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 				Code:       "routed_billing_unavailable",
 				Message:    "Service temporarily unavailable. Please try again shortly.",
 				ClampRetry: true,
+				clampAfter: err.Code,
 			}
 		}
+		resp2.clampedAfter = err.Code
 		return resp2, nil
 	}
 	// Attempt 1 already validated the base JSON schema on the coordinator, so a
@@ -1495,6 +1505,7 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 		s.offlineAdmit.markRequestKnown(req.AccountID, req.RequestID)
 	}
 	err2.ClampRetry = true
+	err2.clampAfter = err.Code
 	return routedBillingAdmitResponse{}, err2
 }
 

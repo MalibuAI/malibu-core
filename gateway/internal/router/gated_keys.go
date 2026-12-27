@@ -112,6 +112,13 @@ func gatedRouteAllowed(method, path string) bool {
 		return true
 	case method == http.MethodGet && (path == "/v1/models" || path == "/v1/balance" || path == "/v1/plans/me"):
 		return true
+	case method == http.MethodGet && path == "/v1/app/free-quota":
+		return true
+	case method == http.MethodPost && path == "/v1/auth/appattest/link":
+		return true
+	case method == http.MethodGet && strings.HasPrefix(path, upstreamEvidencePathPrefix):
+		// SPEC-006-R046: the Hop-2 evidence fetch, one sha256:<hex> segment.
+		return upstreamEvidenceSegmentOK(strings.TrimPrefix(path, upstreamEvidencePathPrefix))
 	case method == http.MethodPost && strings.HasPrefix(path, "/auth/api-keys/") && strings.HasSuffix(path, "/revoke"):
 		keyID := strings.TrimSuffix(strings.TrimPrefix(path, "/auth/api-keys/"), "/revoke")
 		return keyID != "" && !strings.Contains(keyID, "/")
@@ -130,7 +137,24 @@ func (s *Server) refuseGatedRoute(w http.ResponseWriter, r *http.Request) (*http
 		writeError(w, http.StatusForbidden, "permission_error", errCodeGatedKeyForbidden, "This key can only be used for sealed chat with its listed models")
 		return r, false
 	}
+	if r.Method == http.MethodGet && (r.URL.Path == "/v1/balance" || r.URL.Path == "/v1/plans/me") && s.gatedKeyIsAppGuest(r) {
+		// SPEC-006-R046: a guest key has no account to show.
+		writeError(w, http.StatusForbidden, "permission_error", "app_guest_no_account", "Guest keys have no account; sign in to see a balance or plan")
+		return r, false
+	}
 	return r.WithContext(withGatedKey(r.Context())), true
+}
+
+// gatedKeyIsAppGuest reports whether the request's bearer is a guest key
+// (SPEC-006-R046). Any lookup failure answers false and leaves the request
+// to its handler's own authentication.
+func (s *Server) gatedKeyIsAppGuest(r *http.Request) bool {
+	token, ok := extractBearerToken(r.Header.Get("Authorization"))
+	if !ok || token == "" {
+		return false
+	}
+	v, err := s.keyMgr.Validate(r.Context(), s.readStore(), token)
+	return err == nil && v.ConcurrencyClass == appGuestConcurrencyClass
 }
 
 func writeGatedKeyForbidden(w http.ResponseWriter, msg string) {
@@ -195,4 +219,19 @@ func bearerTokenOf(r *http.Request) string {
 		return ""
 	}
 	return tok
+}
+
+// upstreamEvidenceSegmentOK accepts exactly "sha256:" and 64 lowercase hex
+// characters, the only evidence id a gated key may fetch.
+func upstreamEvidenceSegmentOK(seg string) bool {
+	hexPart, ok := strings.CutPrefix(seg, "sha256:")
+	if !ok || len(hexPart) != 64 {
+		return false
+	}
+	for _, c := range hexPart {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }

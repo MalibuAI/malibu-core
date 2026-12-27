@@ -281,6 +281,27 @@ type DeviceAuthStore interface {
 	PruneExpiredDeviceAuthorizations(ctx context.Context, now time.Time) (int64, error)
 }
 
+// AppAttestStore holds SPEC-006-R046 App Attest guest chat state: attested
+// devices, guest keys, links to signed-in account keys, and the free
+// lane's daily counts.
+type AppAttestStore interface {
+	// ConsumeAppAttestChallenge marks a (stateless, caller-checked)
+	// challenge used until its expiry; false when it was already used or
+	// has expired.
+	ConsumeAppAttestChallenge(ctx context.Context, hash []byte, expiresAt, now time.Time) (bool, error)
+	LookupAppAttestDevice(ctx context.Context, keyID string) (AppAttestDevice, error)
+	AppGuestDeviceForAccount(ctx context.Context, accountID string) (AppAttestDevice, error)
+	AppLinkedDeviceForKey(ctx context.Context, keyID string) (AppAttestDevice, error)
+	MintAppAttestGuest(ctx context.Context, m AppAttestMint) (AppAttestMintResult, error)
+	LinkAppAttestDevice(ctx context.Context, l AppAttestLink) (string, error)
+	ReserveAppFreeMessage(ctx context.Context, r AppFreeReserve) (AppFreeUsage, error)
+	SettleAppFreeMessage(ctx context.Context, st AppFreeSettle) error
+	AppFreeUsageFor(ctx context.Context, day, deviceKeyID string) (AppFreeUsage, error)
+	BlockAppAttestDevice(ctx context.Context, keyID string, now time.Time) error
+	AppFreeSummary(ctx context.Context, days int, now time.Time) ([]AppFreeDay, error)
+	PruneAppAttest(ctx context.Context, now time.Time) error
+}
+
 // SupportTicketStore persists unified support chat and ticket threads.
 type SupportTicketStore interface {
 	CreateSupportTicket(ctx context.Context, ticket SupportTicket, firstMsg SupportTicketMessage, maxOpenPerAccount int, visitor SupportVisitorLimits) error

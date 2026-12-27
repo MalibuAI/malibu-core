@@ -257,6 +257,8 @@ func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDel
 			WHERE account_id = ? AND status = 'active'`, []any{at, id}},
 		{`DELETE FROM oauth_handoffs WHERE account_id = ?`, []any{id}},
 		{`DELETE FROM device_authorizations WHERE account_id = ?`, []any{id}},
+		// SPEC-006-R046: deleting an account removes its device links.
+		{`UPDATE app_attest_devices SET linked_account_id = '', linked_key_id = '', linked_at = '' WHERE linked_account_id = ?`, []any{id}},
 		// An instant signup is identified by its email address.
 		{`UPDATE account_identities SET email = '',
 			provider_user_id = CASE WHEN provider = 'instant_email' THEN 'deleted:' || rowid ELSE provider_user_id END

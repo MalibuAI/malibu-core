@@ -168,6 +168,9 @@ func TestGatedKeyRouteAllowlistOverEveryRegisteredRoute(t *testing.T) {
 		"GET /v1/plans/me":                       true,
 		"POST /auth/api-keys/key_x/revoke":       true,
 		"POST /auth/api-keys/key_abc_123/revoke": true,
+		"GET /v1/app/free-quota":                 true,
+		"POST /v1/auth/appattest/link":           true,
+		"GET /v1/ehbp/upstream-evidence/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": true,
 	}
 	var paths []string
 	for _, p := range registeredRoutePaths(t) {
@@ -178,7 +181,9 @@ func TestGatedKeyRouteAllowlistOverEveryRegisteredRoute(t *testing.T) {
 	}
 	// Spellings that are not the allowed routes.
 	paths = append(paths, "/v1/chat/completions/", "/v1/models/x", "/v1/balance/topup", "/v1/plans", "/v1/plans/me/x",
-		"/auth/api-keys", "/auth/api-keys/", "/auth/api-keys//revoke", "/auth/api-keys/a/b/revoke", "/V1/models", "/admin/policy")
+		"/auth/api-keys", "/auth/api-keys/", "/auth/api-keys//revoke", "/auth/api-keys/a/b/revoke", "/V1/models", "/admin/policy",
+		"/v1/ehbp/upstream-evidence/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "/v1/ehbp/upstream-evidence/sha256:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+		"/v1/ehbp/upstream-evidence/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/x", "/v1/ehbp/upstream-evidence/sha256:abc", "/v1/app/free-quota/x", "/v1/auth/appattest/link/")
 	checked := 0
 	for _, path := range paths {
 		for _, method := range methods {
@@ -368,6 +373,12 @@ func newGatedTEEHarness(t *testing.T) *gatedTEEHarness {
 // server is built.
 func newGatedTEEHarnessWith(t *testing.T, mutate func(*config.RouterBackendConfig)) *gatedTEEHarness {
 	t.Helper()
+	return newGatedTEEHarnessFull(t, mutate, nil)
+}
+
+// newGatedTEEHarnessFull also lets a test change the whole config.
+func newGatedTEEHarnessFull(t *testing.T, mutate func(*config.RouterBackendConfig), mutateCfg func(*config.Config)) *gatedTEEHarness {
+	t.Helper()
 	g := &gatedTEEHarness{t: t, block: make(chan struct{})}
 	g.mode.Store("ok")
 	g.gateHdr.Store("")
@@ -491,6 +502,9 @@ func newGatedTEEHarnessWith(t *testing.T, mutate func(*config.RouterBackendConfi
 	}
 	if mutate != nil {
 		mutate(&cfg.RouterBackend)
+	}
+	if mutateCfg != nil {
+		mutateCfg(&cfg)
 	}
 	store, err := sqlite.Open(context.Background(), cfg.Storage.DBPath)
 	if err != nil {

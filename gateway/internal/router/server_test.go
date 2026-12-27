@@ -7873,6 +7873,11 @@ var gatewayEmittedErrorCodes = []string{
 	"auto_routing_unavailable", "auto_invalid_selector", "auto_no_available_offers", "auto_excluded_by_settings",
 	// SPEC-006 v0.9.188 request-body budget (body_budget.go).
 	"gateway_busy",
+	// SPEC-006-R046 iOS guest chat (app_attest.go, app_free_lane.go).
+	"appattest_disabled", "appattest_rate_limited", "appattest_failed", "appattest_invalid",
+	"appattest_challenge_invalid", "appattest_unknown_key", "appattest_device_blocked",
+	"app_guest_no_account", "app_attest_link_gated_only", "app_free_unavailable", "app_free_failed",
+	"app_free_not_linked", "app_free_model_unavailable", "app_guest_key_expired",
 	// SPEC-006-R040 device authorization.
 	"device_auth_failed", "device_auth_busy",
 	"invalid_client_name", "device_code_not_found", "invalid_decision",

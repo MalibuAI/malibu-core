@@ -139,6 +139,7 @@ type Server struct {
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
+	appAttest                *appAttestState
 	devicePollCodeLimits     *requestRateLimiter
 	deviceAuthFailures       *deviceFailureLimiter
 	programInflightMu        sync.Mutex
@@ -527,6 +528,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
+		appAttest:                newAppAttestState(),
 		devicePollCodeLimits:     newRequestRateLimiter(),
 		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
@@ -623,6 +625,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
 	// SPEC-006-R040: RFC 8628 device authorization (features.device_auth).
 	mux.HandleFunc("/v1/auth/device/start", s.handleDeviceAuthStart)
+	mux.HandleFunc("/v1/auth/appattest/challenge", s.handleAppAttestChallenge)
+	mux.HandleFunc("/v1/auth/appattest/guest", s.handleAppAttestGuest)
+	mux.HandleFunc("/v1/auth/appattest/link", s.handleAppAttestLink)
+	mux.HandleFunc("/v1/app/free-quota", s.handleAppFreeQuota)
 	mux.HandleFunc("/v1/auth/device/poll", s.handleDeviceAuthPoll)
 	mux.Handle("/v1/auth/device/lookup", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthLookup)))
 	mux.Handle("/v1/auth/device/approve", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthApprove)))
@@ -756,6 +762,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/router-backend/status", s.handleRouterBackendStatus)
 	mux.HandleFunc("/admin/router-backend/reload", s.handleRouterBackendReload)
 	mux.HandleFunc("/admin/policy", s.handleAdminPolicyStatus)
+	mux.HandleFunc("/admin/app-attest/summary", s.handleAdminAppAttestSummary)
+	mux.HandleFunc("/admin/app-attest/block", s.handleAdminAppAttestBlock)
+	mux.HandleFunc("/admin/app-attest/override", s.handleAdminAppAttestOverride)
 	mux.HandleFunc("/admin/policy/reload", s.handleAdminPolicyReload)
 	if s.cfg.Explorer.Enabled {
 		mux.HandleFunc("/admin/explorer/buyers", s.handleExplorerBuyers)
@@ -3427,6 +3436,8 @@ var gatewayRetryableByCode = map[string]bool{
 	"auto_routing_unavailable": true,
 	// Gated keys: per-account concurrency limit.
 	"gated_key_concurrency_limit": true,
+	// SPEC-006-R046 iOS guest chat: transient guest-lane failures.
+	"appattest_rate_limited": true, "appattest_failed": true, "app_free_failed": true, "app_free_busy": true,
 	// Gated keys: tee-router's safety check briefly unavailable.
 	"safety_check_unavailable": true,
 	// malibu-core#18 attested upstream: no TEE route or evidence relay
@@ -3562,6 +3573,12 @@ var gatewayPermanentCodes = map[string]bool{
 	"auto_invalid_selector": true, "auto_model_not_calibrated": true, "auto_no_model_in_range": true,
 	"auto_over_price_cap": true, "auto_excluded_by_settings": true,
 	"auto_routing_disabled": true, "auto_routing_shadow_only": true,
+	// SPEC-006-R046 iOS guest chat refusals.
+	"appattest_disabled": true, "appattest_invalid": true, "appattest_challenge_invalid": true,
+	"appattest_unknown_key": true, "appattest_device_blocked": true, "app_guest_no_account": true,
+	"app_attest_link_gated_only": true, "app_free_unavailable": true, "app_free_model_unavailable": true,
+	"app_guest_key_expired": true, "app_free_not_linked": true, "app_free_device_limit": true,
+	"app_free_global_limit": true, "app_free_request_too_large": true,
 	// Gated keys: route allowlist and refusals.
 	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.

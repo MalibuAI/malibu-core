@@ -417,6 +417,7 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		CodeVerifier string `json:"code_verifier"`
 		Ref          string `json:"ref"`
 		FirstClickAt string `json:"first_click_at"`
+		ClientName   string `json:"client_name"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		drainIfMaxBytesExceeded(w, r, err, 1<<20+1)
@@ -429,7 +430,7 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_handoff", "Handoff token is invalid")
 		return
 	}
-	apiKey, key, err := s.keyMgr.Generate("")
+	apiKey, key, err := s.signInKeyMinter(req.ClientName)("")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")
 		return

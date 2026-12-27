@@ -67,6 +67,7 @@ var adminReadPaths = map[string]struct{}{
 	"/admin/signups/summary":     {},
 	"/admin/notifications/stats": {},
 	"/admin/metrics":             {},
+	"/admin/app-attest/summary":  {},
 }
 
 // adminReplicationPaths are the replication control routes.

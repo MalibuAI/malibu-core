@@ -13,12 +13,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 )
 
 type Config struct {
@@ -1213,6 +1216,127 @@ type FeaturesConfig struct {
 	EHBP                     EHBPConfig               `yaml:"ehbp"`
 	InstantSignup            InstantSignupConfig      `yaml:"instant_signup"`
 	DeviceAuth               DeviceAuthConfig         `yaml:"device_auth"`
+	AppAttestGuest           AppAttestGuestConfig     `yaml:"app_attest_guest"`
+}
+
+// AppAttestGuestConfig configures SPEC-006-R046 guest chat for the Malibu
+// iPhone app: a signed-out app proves with Apple App Attest that it is a
+// genuine app on genuine Apple hardware and gets a gated guest key with a
+// small free daily quota on one sealed TEE model, paid for by Malibu.
+// Every switch is off by default.
+//
+// AppIDs is a comma-separated list of App IDs ("<team prefix>.<bundle id>")
+// whose attestations are accepted; it is set only from the private deploy
+// environment ("env:NAME") and never in public config. AllowDevelopment
+// accepts the development App Attest environment (tests and staging only;
+// the production compose check refuses it). UnfundedAccounts serves the
+// same free lane to a signed-in account key linked to an attested device
+// when it cannot pay; guests cannot be turned on without it, so a
+// signed-in account never has less than a guest.
+type AppAttestGuestConfig struct {
+	Enabled                  bool   `yaml:"enabled"`
+	AppIDs                   string `yaml:"app_ids"`
+	AllowDevelopment         bool   `yaml:"allow_development"`
+	UnfundedAccounts         bool   `yaml:"unfunded_accounts"`
+	Model                    string `yaml:"model"`
+	PerDeviceDailyMessages   int    `yaml:"per_device_daily_messages"`
+	GlobalDailyMessages      int    `yaml:"global_daily_messages"`
+	NewDeviceSharePercent    int    `yaml:"new_device_share_percent"`
+	GlobalDailyNewDevices    int    `yaml:"global_daily_new_devices"`
+	NewDevicesPerIPPerDay    int    `yaml:"new_devices_per_ip_per_day"`
+	MintsPerDevicePerDay     int    `yaml:"mints_per_device_per_day"`
+	MaxGiveBacksPerDevice    int    `yaml:"max_give_backs_per_device"`
+	FreeMaxOutputTokens      int    `yaml:"free_max_output_tokens"`
+	FreeMaxRequestBytes      int64  `yaml:"free_max_request_bytes"`
+	FreeMaxInFlight          int    `yaml:"free_max_in_flight"`
+	FreeMaxSeconds           int    `yaml:"free_max_seconds"`
+	GuestKeyTTLMinutes       int    `yaml:"guest_key_ttl_minutes"`
+	ChallengePerIPPerMinute  int    `yaml:"challenge_per_ip_per_minute"`
+	MintPerIPPerMinute       int    `yaml:"mint_per_ip_per_minute"`
+	ChallengeGlobalPerMinute int    `yaml:"challenge_global_per_minute"`
+	MintGlobalPerMinute      int    `yaml:"mint_global_per_minute"`
+}
+
+// AppAttestGuestAppIDPattern is the shape of one accepted App ID: a
+// ten-character team prefix, a dot, and a reverse-DNS bundle id.
+var appAttestGuestAppIDPattern = regexp.MustCompile(`^[A-Z0-9]{10}\.[A-Za-z0-9][A-Za-z0-9.-]{0,154}$`)
+
+// AppIDList returns the configured App IDs, trimmed, without empties.
+func (a AppAttestGuestConfig) AppIDList() []string {
+	var out []string
+	for _, id := range strings.Split(a.AppIDs, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// NewDeviceDailyMessages is the new-device share of the global cap.
+func (a AppAttestGuestConfig) NewDeviceDailyMessages() int {
+	n := a.GlobalDailyMessages * a.NewDeviceSharePercent / 100
+	if n < 1 && a.GlobalDailyMessages > 0 && a.NewDeviceSharePercent > 0 {
+		n = 1
+	}
+	return n
+}
+
+func (a AppAttestGuestConfig) validate() error {
+	if !a.Enabled {
+		return nil
+	}
+	ids := a.AppIDList()
+	if len(ids) == 0 {
+		return fmt.Errorf("features.app_attest_guest.app_ids must list at least one App ID when enabled")
+	}
+	for _, id := range ids {
+		if !appAttestGuestAppIDPattern.MatchString(id) {
+			return fmt.Errorf("features.app_attest_guest.app_ids: %q is not <team prefix>.<bundle id>", id)
+		}
+	}
+	if !a.UnfundedAccounts {
+		return fmt.Errorf("features.app_attest_guest.unfunded_accounts must be true when guests are enabled (a signed-in account must never have less than a guest)")
+	}
+	if !gatedkey.ModelListed(a.Model) {
+		return fmt.Errorf("features.app_attest_guest.model must be on the gated-key model list")
+	}
+	for _, v := range []struct {
+		name string
+		n    int64
+	}{
+		{"per_device_daily_messages", int64(a.PerDeviceDailyMessages)},
+		{"global_daily_messages", int64(a.GlobalDailyMessages)},
+		{"new_device_share_percent", int64(a.NewDeviceSharePercent)},
+		{"global_daily_new_devices", int64(a.GlobalDailyNewDevices)},
+		{"new_devices_per_ip_per_day", int64(a.NewDevicesPerIPPerDay)},
+		{"mints_per_device_per_day", int64(a.MintsPerDevicePerDay)},
+		{"free_max_output_tokens", int64(a.FreeMaxOutputTokens)},
+		{"free_max_request_bytes", a.FreeMaxRequestBytes},
+		{"free_max_in_flight", int64(a.FreeMaxInFlight)},
+		{"free_max_seconds", int64(a.FreeMaxSeconds)},
+		{"guest_key_ttl_minutes", int64(a.GuestKeyTTLMinutes)},
+		{"challenge_per_ip_per_minute", int64(a.ChallengePerIPPerMinute)},
+		{"mint_per_ip_per_minute", int64(a.MintPerIPPerMinute)},
+		{"challenge_global_per_minute", int64(a.ChallengeGlobalPerMinute)},
+		{"mint_global_per_minute", int64(a.MintGlobalPerMinute)},
+	} {
+		if v.n <= 0 {
+			return fmt.Errorf("features.app_attest_guest.%s must be > 0 when enabled", v.name)
+		}
+	}
+	if a.MaxGiveBacksPerDevice < 0 {
+		return fmt.Errorf("features.app_attest_guest.max_give_backs_per_device must be >= 0")
+	}
+	if a.NewDeviceSharePercent > 100 {
+		return fmt.Errorf("features.app_attest_guest.new_device_share_percent must be <= 100")
+	}
+	if a.GuestKeyTTLMinutes > 7*24*60 {
+		return fmt.Errorf("features.app_attest_guest.guest_key_ttl_minutes must be <= 10080")
+	}
+	if a.FreeMaxRequestBytes > 4<<20 {
+		return fmt.Errorf("features.app_attest_guest.free_max_request_bytes must be <= 4 MiB")
+	}
+	return nil
 }
 
 // DeviceAuthConfig configures SPEC-006-R040 RFC 8628 device authorization
@@ -1240,6 +1364,30 @@ type DeviceAuthConfig struct {
 	DecidePerAccountPerMinute int    `yaml:"decide_per_account_per_minute"`
 	MaxActiveKeysPerAccount   int    `yaml:"max_active_keys_per_account"`
 	MaxLivePerSubnet          int    `yaml:"max_live_per_subnet"`
+}
+
+// AppAttestGuestDefaults is the guest chat block with every switch off
+// and the SPEC-006-R046 default limits.
+func AppAttestGuestDefaults() AppAttestGuestConfig {
+	return AppAttestGuestConfig{
+		Model:                    "deepseek-v4.1-flash-1214-uncensored-tee",
+		PerDeviceDailyMessages:   10,
+		GlobalDailyMessages:      2000,
+		NewDeviceSharePercent:    25,
+		GlobalDailyNewDevices:    500,
+		NewDevicesPerIPPerDay:    3,
+		MintsPerDevicePerDay:     5,
+		MaxGiveBacksPerDevice:    5,
+		FreeMaxOutputTokens:      16384,
+		FreeMaxRequestBytes:      65536,
+		FreeMaxInFlight:          8,
+		FreeMaxSeconds:           300,
+		GuestKeyTTLMinutes:       1440,
+		ChallengePerIPPerMinute:  30,
+		MintPerIPPerMinute:       10,
+		ChallengeGlobalPerMinute: 600,
+		MintGlobalPerMinute:      300,
+	}
 }
 
 // PublishPublicModelIDs reports whether GET /v1/models emits clean canonical
@@ -1549,7 +1697,7 @@ func Default() Config {
 			DecidePerAccountPerMinute: 30,
 			MaxActiveKeysPerAccount:   25,
 			MaxLivePerSubnet:          20,
-		}},
+		}, AppAttestGuest: AppAttestGuestDefaults()},
 		Notifications: DefaultNotificationsConfig(),
 		Support:       DefaultSupportConfig(),
 		RouterBackend: RouterBackendConfig{
@@ -1674,6 +1822,7 @@ func (c *Config) resolveEnv() error {
 		{"coordinator.service_token", &c.Coordinator.ServiceToken},
 		{"coordinator.client_cert_pem", &c.Coordinator.ClientCertPEM},
 		{"coordinator.client_key_pem", &c.Coordinator.ClientKeyPEM},
+		{"features.app_attest_guest.app_ids", &c.Features.AppAttestGuest.AppIDs},
 		{"auth.key_hash_secret", &c.Auth.KeyHashSecret},
 		{"auth.oauth.github.client_id", &c.Auth.OAuth.GitHub.ClientID},
 		{"auth.oauth.github.client_secret", &c.Auth.OAuth.GitHub.ClientSecret},
@@ -2072,6 +2221,14 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.WholesaleAccountConcurrency < 0 {
 		return fmt.Errorf("quotas.wholesale_account_concurrency must be >= 0")
+	}
+	// The challenge HMAC and the per-address subject are subkeys of the
+	// key-hash secret (SPEC-006-R046): without one the block cannot run.
+	if c.Features.AppAttestGuest.Enabled && strings.TrimSpace(c.Auth.KeyHashSecret) == "" {
+		return fmt.Errorf("auth.key_hash_secret must be set when features.app_attest_guest is enabled")
+	}
+	if err := c.Features.AppAttestGuest.validate(); err != nil {
+		return err
 	}
 	if d := c.Features.DeviceAuth; d.Enabled {
 		parsed, err := url.Parse(strings.TrimSpace(d.VerificationURI))

@@ -697,6 +697,8 @@ func TestFreeAccessMultiModelExpiredAndVerifiedIdentity(t *testing.T) {
 		switch r.URL.Path {
 		case "/poolz":
 			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
 		case routedBillingAdmitPath:
 			var req routedBillingAdmitRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -842,6 +844,44 @@ func TestFreeAccessMultiModelExpiredAndVerifiedIdentity(t *testing.T) {
 	}
 	if val, ok := metaB["expires_at"]; !ok || val != nil {
 		t.Fatalf("freeB has no expiry, expires_at must be present as nil (present=%v val=%v): %+v", ok, val, metaB)
+	}
+	// Also verify the serialized HTTP GET /v1/models wire format preserves explicit JSON null for expires_at.
+	modelsReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	modelsReq.Header.Set("Authorization", "Bearer "+keyOAuth)
+	modelsRec := httptest.NewRecorder()
+	h.ServeHTTP(modelsRec, modelsReq)
+	if modelsRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models: %d %s", modelsRec.Code, modelsRec.Body.String())
+	}
+	var modelsWire struct {
+		Data []struct {
+			ID         string                     `json:"id"`
+			FreeAccess map[string]json.RawMessage `json:"free_access"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(modelsRec.Body.Bytes(), &modelsWire); err != nil {
+		t.Fatalf("decode GET /v1/models: %v\nbody=%s", err, modelsRec.Body.String())
+	}
+	var wireA, wireB map[string]json.RawMessage
+	for _, m := range modelsWire.Data {
+		switch m.ID {
+		case freeA:
+			wireA = m.FreeAccess
+		case freeB:
+			wireB = m.FreeAccess
+		}
+	}
+	if wireA == nil || wireB == nil {
+		t.Fatalf("GET /v1/models missing free models: A=%v B=%v body=%s", wireA != nil, wireB != nil, modelsRec.Body.String())
+	}
+	if string(wireA["starts_at"]) != `"2026-12-01T00:00:00Z"` || string(wireA["expires_at"]) != `"2027-01-15T00:00:00Z"` {
+		t.Fatalf("wire freeA window: starts_at=%s expires_at=%s", wireA["starts_at"], wireA["expires_at"])
+	}
+	if _, ok := wireB["starts_at"]; ok {
+		t.Fatalf("wire freeB must omit starts_at: %s", wireB["starts_at"])
+	}
+	if rawExp, ok := wireB["expires_at"]; !ok || string(rawExp) != "null" {
+		t.Fatalf("wire freeB must serialize expires_at as explicit JSON null (present=%v raw=%q)", ok, string(rawExp))
 	}
 	// Each model's refusal names its own PaidModelID.
 	recRefB := httptest.NewRecorder()

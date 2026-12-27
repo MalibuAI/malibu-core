@@ -225,7 +225,11 @@ class VerifyAppComposeTest(unittest.TestCase):
         self.assertNotIn("DB_IMPORT_EVENT_SOCKET", GOOD["allowed_envs"])
         # The config-init script's escaped `$${NAME:-}` is not a reference.
         self.assertIn("$${GATEWAY_PUBLIC_BASE_URL:-}", COMPOSE)
-        self.assertEqual(vac.optional_env_refs(COMPOSE), set(vac.OPTIONAL_ENVS))
+        # The relay buyer reference values are prod and standby only.
+        prod_only = {"MALIBU_RELAY_BASE_URLS", "MALIBU_RELAY_BUYER_REF_SECRET"}
+        self.assertEqual(vac.optional_env_refs(COMPOSE), set(vac.OPTIONAL_ENVS) - prod_only)
+        for path in ("docker-compose.prod.yaml", "docker-compose.standby.yaml"):
+            self.assertTrue(prod_only <= vac.optional_env_refs((vac.DEPLOY_DIR / path).read_text()), path)
 
     def test_missing_optional_envs_explained(self) -> None:
         envs = [e for e in GOOD["allowed_envs"] if e not in vac.OPTIONAL_ENVS]

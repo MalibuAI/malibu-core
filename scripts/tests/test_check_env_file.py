@@ -245,6 +245,14 @@ class CheckEnvFileTest(unittest.TestCase):
                 b64 = base64.b64encode(frag.encode()).decode()
                 _, errs = mod.check(standby_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={b64}\n")
                 self.assertTrue(any(e.startswith("ROUTER_BACKEND_MODELS_YAML_B64:") for e in errs), errs)
+        # Standby has no ehbp_upstream_url guard in config-init, so check_env_file only
+        # enforces the sealed-route rule when SEALED_ROUTE_GUARD is present.
+        sealed_b64 = base64.b64encode(b"  ehbp_upstream_url: https://other.test\n").decode()
+        _, standby_errs = mod.check(standby_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={sealed_b64}\n")
+        self.assertFalse(any("ehbp_upstream_url" in e for e in standby_errs), standby_errs)
+        prod_compose = (ROOT / "deploy/tee/docker-compose.prod.yaml").read_text()
+        _, prod_errs = mod.check(prod_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={sealed_b64}\n")
+        self.assertTrue(any("ehbp_upstream_url" in e for e in prod_errs), prod_errs)
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,8 +143,8 @@ def check_sealed_routes_in_policy(policy, env):
     return errors
 
 
-def check_models_fragment(env):
-    """The rules of the prod config-init (both modes), before the deploy."""
+def check_models_fragment(env, *, check_sealed_routes=True):
+    """The rules of the config-init fragment guard, before the deploy."""
     errors = []
     fragment = _b64(_unquoted(env.get("ROUTER_BACKEND_MODELS_YAML_B64", "")))
     lines = (fragment or b"").decode("utf-8", "replace").split("\n")
@@ -162,7 +162,7 @@ def check_models_fragment(env):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not load a route snapshot; config-init refuses it")
     if any("coordinator_flop_submit_url" in line for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not override coordinator_flop_submit_url; config-init refuses it")
-    if any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
+    if check_sealed_routes and any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: every ehbp_upstream_url must be http://127.0.0.1:18443; config-init refuses it")
     return errors
 
@@ -256,7 +256,7 @@ def check(compose_text, env_text):
     if ATTESTED_IMAGE in compose_text:
         errors += check_attested(compose_text, env)
     if (SEALED_ROUTE_GUARD in compose_text or FLOP_SUBMIT_URL_GUARD in compose_text) and env.get("ROUTER_BACKEND_MODELS_YAML_B64", "").strip():
-        errors += check_models_fragment(env)
+        errors += check_models_fragment(env, check_sealed_routes=SEALED_ROUTE_GUARD in compose_text)
     seen = {}
     for name in OTHER_CREDENTIALS + SCOPED_KEYS:
         val = _unquoted(env.get(name, ""))

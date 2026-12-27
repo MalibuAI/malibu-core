@@ -863,10 +863,11 @@ if [[ "$is_mutating_mode" == "true" && "$dry_run" != "true" ]]; then
     if [[ "$force_break_lock" == "true" ]]; then
       run_lock_args+=("--force-break-lock")
     fi
-    # Unset unused secret env vars before exec; the 3 remaining vars
-    # (GATEWAY_REPLICATION_KEY, GATEWAY_ADMIN_READ_KEY, PHALA_CLOUD_API_KEY)
-    # are forwarded to the re-exec'd child only and scrubbed from the wrapper
-    # process environment immediately after Popen() inside gateway_deploy_lock.py.
+    # GATEWAY_OPERATOR_KEY, GATEWAY_ADMIN_KEY, and COORDINATOR_OPERATOR_KEY are
+    # never read by this script, so unset them before exec. The 3 vars it does
+    # read (GATEWAY_REPLICATION_KEY, GATEWAY_ADMIN_READ_KEY, PHALA_CLOUD_API_KEY)
+    # are forwarded to the re-exec'd child and scrubbed from the wrapper process
+    # environment immediately after Popen() inside gateway_deploy_lock.py.
     unset GATEWAY_OPERATOR_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY
     exec python3 -I -B "$script_dir/gateway_deploy_lock.py" run "${run_lock_args[@]}" -- "${BASH:-bash}" -- "$script_dir/gateway-roll.sh" "${orig_args[@]}"
   fi

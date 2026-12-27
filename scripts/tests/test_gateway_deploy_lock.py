@@ -524,11 +524,14 @@ class GatewayDeployLockTest(unittest.TestCase):
     def test_fence_force_break_lock_end_to_end_preserves_other_owners_lease(self) -> None:
         self.assertEqual(self._roll("--mode", "lock-acquire", "--lock-owner", "other-session", "--lock-ttl", "600", "--lock-reason", "ongoing work").returncode, 0)
         before_lease = self.lease_file.read_text(encoding="utf-8")
-        url, key = self._start_mock_gateway(), self._make_key("fb.key")
-        refused = self._roll("--mode", "fence", "--primary-instance-url", url, "--replication-key-file", str(key), "--lock-owner", "override-session")
+        url = self._start_mock_gateway()
+        # Supply the replication key via env (not --replication-key-file) to prove
+        # the re-exec path preserves GATEWAY_REPLICATION_KEY while unsetting unused vars.
+        env_key = {"GATEWAY_REPLICATION_KEY": "e" * 40, "GATEWAY_OPERATOR_KEY": "unused-op-" + "x" * 32}
+        refused = self._roll("--mode", "fence", "--primary-instance-url", url, "--lock-owner", "override-session", env=env_key)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("other-session", refused.stderr)
-        forced = self._roll("--mode", "fence", "--primary-instance-url", url, "--replication-key-file", str(key), "--lock-owner", "override-session", "--force-break-lock")
+        forced = self._roll("--mode", "fence", "--primary-instance-url", url, "--lock-owner", "override-session", "--force-break-lock", env=env_key)
         self.assertEqual(forced.returncode, 0, forced.stderr + forced.stdout)
         self.assertIn("WARNING", forced.stderr)
         self.assertIn("other-session", forced.stderr)

@@ -1206,7 +1206,7 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 					return unlimitedFail(vErr)
 				}
 				recordEv("", 0)
-				return unlimitedEventResult{handled: true}
+				return s.healDuplicateSubscriptionInvoice(ctx, us, eventID, st)
 			}
 			canceledSub, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID)
 			if cErr != nil {
@@ -1226,6 +1226,12 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 			}
 			recordEv("canceled", canceledMs)
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: duplicate live subscription canceled")
+			if res := s.healDuplicateSubscriptionInvoice(ctx, us, eventID, st); res.status != 0 {
+				return res
+			}
+			if cid := canceledSub.latestInvoiceID(); cid != "" && cid != st.latestInvoiceID() {
+				return s.healDuplicateSubscriptionInvoice(ctx, us, eventID, canceledSub)
+			}
 			return unlimitedEventResult{handled: true}
 		}
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("event_type", eventType).Str("subscription_id", st.ID).Msg("unlimited webhook: subscription sync failed")
@@ -1283,6 +1289,9 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		if res := s.enqueueBoundLatestInvoiceConversions(ctx, us, eventID, st, accountID); res.status != 0 {
 			return res
 		}
+	}
+	if !stripeSubscriptionLive(st.Status) {
+		return s.healDuplicateSubscriptionInvoice(ctx, us, eventID, st)
 	}
 	return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
 }
@@ -1357,6 +1366,58 @@ func (s *Service) healUnlimitedLatestInvoice(ctx context.Context, us UnlimitedCa
 		// invoice.paid retries (or an operator resend) carry the fix, so a
 		// stuck invoice never holds subscription events hostage.
 		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Int("status", res.status).Str("code", res.code).Msg("unlimited webhook: could not apply the latest invoice; left for invoice.paid retry")
+	}
+	return done
+}
+
+// healDuplicateSubscriptionInvoice ensures a duplicate subscription's paid
+// latest_invoice is recorded non-granting and idempotently refunded. Unlike
+// healUnlimitedLatestInvoice, it propagates transient refund/DB failures so
+// Stripe retries the webhook, and retries refunds for already-recorded
+// ungranted invoices.
+func (s *Service) healDuplicateSubscriptionInvoice(ctx context.Context, us UnlimitedCardStore, eventID string, st stripeSubscription) unlimitedEventResult {
+	done := unlimitedEventResult{handled: true}
+	invID := st.latestInvoiceID()
+	if invID == "" {
+		return done
+	}
+	g, err := us.GetUnlimitedInvoiceGrant(ctx, invID)
+	if err != nil {
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			return done
+		}
+		return unlimitedFail(err)
+	}
+	if g.Found && g.Granted {
+		return done
+	}
+	inv, err := s.stripeClient.RetrieveInvoice(ctx, invID)
+	if err != nil {
+		return unlimitedFail(err)
+	}
+	if !inv.Paid || inv.Status != "paid" || inv.AmountPaid <= 0 || inv.chargeReversed() {
+		return done
+	}
+	if g.Found {
+		pi := g.PaymentIntentID
+		if pi == "" {
+			pi = inv.PaymentIntent
+		}
+		if pi == "" {
+			return done
+		}
+		if err := s.stripeClient.RefundPaymentIntent(ctx, pi, "unlim-refund:"+invID); err != nil {
+			var apiErr *stripeAPIError
+			if !errors.As(err, &apiErr) || apiErr.Code != "charge_already_refunded" {
+				s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", invID).Msg("unlimited webhook: duplicate invoice refund retry failed")
+				return unlimitedFail(err)
+			}
+		}
+		return done
+	}
+	s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Msg("unlimited webhook: duplicate paid invoice missing from the ledger; applying and refunding")
+	if res := s.handleUnlimitedInvoicePaid(ctx, eventID, invID); res.status != 0 {
+		return res
 	}
 	return done
 }

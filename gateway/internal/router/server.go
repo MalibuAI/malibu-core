@@ -138,6 +138,7 @@ type Server struct {
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
+	supportGrantLimits       *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
 	appAttest                *appAttestState
 	devicePollCodeLimits     *requestRateLimiter
@@ -530,6 +531,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
+		supportGrantLimits:       newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
 		appAttest:                newAppAttestState(),
 		devicePollCodeLimits:     newRequestRateLimiter(),
@@ -746,6 +748,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/feedback-summary", s.handleFeedbackSummary)
 	mux.HandleFunc("/admin/tickets", s.handleAdminTickets)
 	mux.HandleFunc("/admin/tickets/", s.handleAdminTicketItem)
+	mux.HandleFunc(adminSupportCreditGrantPath, s.handleAdminSupportCreditGrant)
+	mux.HandleFunc(adminSupportUnlimitedGrantPath, s.handleAdminSupportUnlimitedGrant)
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)

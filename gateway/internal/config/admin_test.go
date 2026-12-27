@@ -83,6 +83,10 @@ func TestAdminConfigValidation(t *testing.T) {
 			c.Support.ApproverToken = adminTestKey("p")
 			c.Admin.OperatorKey = c.Support.ApproverToken
 		}, "admin.operator_key must differ from support.approver_token"},
+		{"operator equals support grant token", func(c *Config) {
+			c.Support.GrantToken = adminTestKey("z")
+			c.Admin.OperatorKey = c.Support.GrantToken
+		}, "admin.operator_key must differ from support.grant_token"},
 		{"legacy off without operator key", func(c *Config) {
 			off := false
 			c.Admin.AcceptLegacyOperatorKey = &off

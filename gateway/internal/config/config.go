@@ -2114,6 +2114,7 @@ func (c Config) Validate() error {
 		for _, other := range []struct{ name, value string }{
 			{"support.agent_token", c.Support.AgentToken},
 			{"support.approver_token", c.Support.ApproverToken},
+			{"support.grant_token", c.Support.GrantToken},
 			{"auth.key_hash_secret", c.Auth.KeyHashSecret},
 		} {
 			if payoutToken == strings.TrimSpace(other.value) {
@@ -2124,6 +2125,18 @@ func (c Config) Validate() error {
 	if approverToken := strings.TrimSpace(c.Support.ApproverToken); approverToken != "" &&
 		approverToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
 		return fmt.Errorf("support.approver_token must differ from coordinator.operator_key")
+	}
+	if grantToken := strings.TrimSpace(c.Support.GrantToken); grantToken != "" {
+		for _, other := range []struct{ name, value string }{
+			{"coordinator.operator_key", c.Coordinator.OperatorKey},
+			{"coordinator.service_token", c.Coordinator.ServiceToken},
+			{"coordinator.upstream_bearer", c.Coordinator.UpstreamCoordinatorBearer()},
+			{"auth.key_hash_secret", c.Auth.KeyHashSecret},
+		} {
+			if grantToken == strings.TrimSpace(other.value) {
+				return fmt.Errorf("support.grant_token must differ from %s", other.name)
+			}
+		}
 	}
 	if err := c.validateAdmin(); err != nil {
 		return err

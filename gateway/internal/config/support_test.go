@@ -101,6 +101,51 @@ func TestSupportConfigValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("grant token validation and distinctness", func(t *testing.T) {
+		c := DefaultSupportConfig()
+		c.GrantToken = "short"
+		if err := c.validate(); err == nil {
+			t.Fatal("expected error for short grant_token")
+		}
+		tok := strings.Repeat("g", MinSupportGrantTokenBytes)
+		c.AgentToken = tok
+		c.GrantToken = " " + tok + " "
+		if err := c.validate(); err == nil {
+			t.Fatal("expected error when grant_token equals agent_token")
+		}
+		c.AgentToken = strings.Repeat("a", MinSupportAgentTokenBytes)
+		c.ApproverToken = tok
+		c.GrantToken = tok
+		if err := c.validate(); err == nil {
+			t.Fatal("expected error when grant_token equals approver_token")
+		}
+		c.ApproverToken = strings.Repeat("p", MinSupportApproverTokenBytes)
+		c.WebhookSecret = tok
+		if err := c.validate(); err == nil {
+			t.Fatal("expected error when grant_token equals webhook_secret")
+		}
+		c.WebhookSecret = strings.Repeat("w", MinSupportWebhookSecretBytes)
+		if err := c.validate(); err != nil {
+			t.Fatalf("unexpected error for distinct grant_token: %v", err)
+		}
+
+		full := validTestConfig()
+		full.Coordinator.OperatorKey = tok
+		full.Support.GrantToken = tok
+		if err := full.Validate(); err == nil {
+			t.Fatal("expected error when grant_token equals coordinator.operator_key")
+		}
+		full.Coordinator.OperatorKey = strings.Repeat("k", MinSupportGrantTokenBytes)
+		full.Coordinator.ServiceToken = tok
+		if err := full.Validate(); err == nil {
+			t.Fatal("expected error when grant_token equals coordinator.service_token")
+		}
+		full.Coordinator.ServiceToken = strings.Repeat("s", MinSupportGrantTokenBytes)
+		if err := full.Validate(); err != nil {
+			t.Fatalf("unexpected Config.Validate error for distinct grant_token: %v", err)
+		}
+	})
+
 	t.Run("rejects webhook url without secret", func(t *testing.T) {
 		c := DefaultSupportConfig()
 		c.WebhookURL = "https://example.com/support-webhook"

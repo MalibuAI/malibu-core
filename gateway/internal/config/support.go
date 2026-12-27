@@ -24,6 +24,10 @@ type SupportConfig struct {
 	// clear human_only). It cannot reopen closed tickets or access any other
 	// /admin/* route. Normally env:MALIBU_SUPPORT_APPROVER_TOKEN.
 	ApproverToken string `yaml:"approver_token"`
+	// GrantToken is a narrowly scoped bearer that authorizes only
+	// /admin/support/grants/{credit,unlimited} (capped server-side by the
+	// Coordinator). Normally env:MALIBU_SUPPORT_GRANT_TOKEN.
+	GrantToken string `yaml:"grant_token"`
 	// DefaultHandlerMode controls initial routing for new tickets:
 	// "agent_copilot" (default), "agent_auto", or "human_only".
 	DefaultHandlerMode string `yaml:"default_handler_mode"`
@@ -49,6 +53,8 @@ const (
 	MinSupportAgentTokenBytes = 32
 	// MinSupportApproverTokenBytes is the shortest accepted support approver bearer token.
 	MinSupportApproverTokenBytes = 32
+	// MinSupportGrantTokenBytes is the shortest accepted support grant bearer token.
+	MinSupportGrantTokenBytes = 32
 
 	DefaultSupportMaxOpenVisitorTickets = 500
 	DefaultSupportVisitorMessagesPerDay = 5000
@@ -81,6 +87,13 @@ func (s *SupportConfig) resolveEnv() error {
 			return err
 		}
 		s.ApproverToken = strings.TrimSpace(v)
+	}
+	if s.GrantToken != "" {
+		v, err := resolveEnvValue("support.grant_token", s.GrantToken)
+		if err != nil {
+			return err
+		}
+		s.GrantToken = strings.TrimSpace(v)
 	}
 	if s.WebhookURL != "" {
 		v, err := resolveEnvValue("support.webhook_url", s.WebhookURL)
@@ -135,6 +148,24 @@ func (s SupportConfig) validate() error {
 	if s.ApproverToken != "" && s.AgentToken != "" &&
 		strings.TrimSpace(s.ApproverToken) == strings.TrimSpace(s.AgentToken) {
 		return fmt.Errorf("support.approver_token must differ from support.agent_token")
+	}
+	if strings.HasPrefix(s.GrantToken, "env:") {
+		return fmt.Errorf("support.grant_token contains unresolved env: reference")
+	}
+	if s.GrantToken != "" && len(strings.TrimSpace(s.GrantToken)) < MinSupportGrantTokenBytes {
+		return fmt.Errorf("support.grant_token must be at least %d bytes", MinSupportGrantTokenBytes)
+	}
+	if s.GrantToken != "" && s.AgentToken != "" &&
+		strings.TrimSpace(s.GrantToken) == strings.TrimSpace(s.AgentToken) {
+		return fmt.Errorf("support.grant_token must differ from support.agent_token")
+	}
+	if s.GrantToken != "" && s.ApproverToken != "" &&
+		strings.TrimSpace(s.GrantToken) == strings.TrimSpace(s.ApproverToken) {
+		return fmt.Errorf("support.grant_token must differ from support.approver_token")
+	}
+	if s.GrantToken != "" && s.WebhookSecret != "" &&
+		strings.TrimSpace(s.GrantToken) == strings.TrimSpace(s.WebhookSecret) {
+		return fmt.Errorf("support.grant_token must differ from support.webhook_secret")
 	}
 	if s.ConsoleBaseURL != "" {
 		cu, err := url.Parse(s.ConsoleBaseURL)

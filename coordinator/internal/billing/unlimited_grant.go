@@ -103,8 +103,12 @@ type GrantUnlimitedResult struct {
 // a mistaken grant must be reversible. Reusing an idempotency key with another
 // note returns ErrPlanIdempotencyConflict.
 func (s *Store) GrantUnlimited(ctx context.Context, in GrantUnlimitedInput, now time.Time) (GrantUnlimitedResult, error) {
+	return s.grantUnlimitedWithPrefix(ctx, in, unlimitedGrantKeyPrefix, "", 0, now)
+}
+
+func (s *Store) grantUnlimitedWithPrefix(ctx context.Context, in GrantUnlimitedInput, keyPrefix, keyUpper string, dailyLimit int, now time.Time) (GrantUnlimitedResult, error) {
 	in.AccountID, in.Note, in.IdempotencyKey = strings.TrimSpace(in.AccountID), strings.TrimSpace(in.Note), strings.TrimSpace(in.IdempotencyKey)
-	key := unlimitedGrantKeyPrefix + in.IdempotencyKey
+	key := keyPrefix + in.IdempotencyKey
 	if !unlimitedAccountIDPattern.MatchString(in.AccountID) || !validAccountFreezeNote(in.Note) ||
 		in.IdempotencyKey == "" || len(key) > maxPlanIdempotencyKeyLen {
 		return GrantUnlimitedResult{}, ErrPlanInvalidInput
@@ -137,6 +141,27 @@ SELECT c.id, c.period_start_ms, c.period_end_ms, COALESCE(g.note, '')
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("unlimited grant: idempotency lookup: %w", err)
+		}
+		// period_end_ms > cutoffMs leverages idx_plan_fee_charges_end (lossless under
+		// CHECK(period_end_ms > period_start_ms)); operator_grant rows always set startMs = nowMs.
+		if dailyLimit > 0 {
+			var count int
+			cutoffMs := nowMs - (24 * time.Hour).Milliseconds()
+			if err := conn.QueryRowContext(ctx, `
+SELECT COUNT(*)
+  FROM plan_fee_charges
+ WHERE period_end_ms > ?
+   AND period_start_ms >= ?
+   AND funding = ?
+   AND idempotency_key >= ?
+   AND idempotency_key < ?`,
+				cutoffMs, cutoffMs, UnlimitedFundingGrant, keyPrefix, keyUpper,
+			).Scan(&count); err != nil {
+				return fmt.Errorf("unlimited grant: daily cap check: %w", err)
+			}
+			if count >= dailyLimit {
+				return ErrSupportGrantDailyLimitExceeded
+			}
 		}
 		if !cfg.RevocationEnabled {
 			return ErrUnlimitedRevocationDisabled

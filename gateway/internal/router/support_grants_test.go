@@ -1,0 +1,155 @@
+package router
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+)
+
+const (
+	testGrantTok    = "grant-token-0123456789abcdef0123456789"
+	testApproverTok = "approver-token-0123456789abcdef0123456"
+	testAdminOpTok  = "admin-op-token-0123456789abcdef0123456"
+)
+
+func TestSupportGrantsAuthValidationAndProxy(t *testing.T) {
+	var seenPaths []string
+	var seenBodies []string
+	var seenAuths []string
+	var upstreamStatus int = http.StatusOK
+	var upstreamBody string = `{"account_id":"acct_1","grant_id":42,"replayed":false}`
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/internal/plans/support-grants/") {
+			b, _ := io.ReadAll(r.Body)
+			seenPaths = append(seenPaths, r.URL.Path)
+			seenBodies = append(seenBodies, string(b))
+			seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+			return &http.Response{
+				StatusCode: upstreamStatus,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"data":[]}`)),
+		}, nil
+	})}
+
+	// Unset grant token fails closed 401.
+	hUnset, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Support.AgentToken = hardeningAgentTok
+		c.Support.ApproverToken = testApproverTok
+		c.Admin.OperatorKey = testAdminOpTok
+		c.Support.GrantToken = ""
+	}, WithHTTPClient(client))
+	reqUnset := httptest.NewRequest(http.MethodPost, adminSupportCreditGrantPath, strings.NewReader(`{"account_id":"acct_1","amount_usd":5,"note":"n","idempotency_key":"k1"}`))
+	reqUnset.Header.Set("Authorization", "Bearer "+testAdminOpTok)
+	recUnset := httptest.NewRecorder()
+	hUnset.ServeHTTP(recUnset, reqUnset)
+	if recUnset.Code != http.StatusUnauthorized {
+		t.Fatalf("unset grant token = %d %s", recUnset.Code, recUnset.Body.String())
+	}
+
+	var nowNanos = fixedNow().UnixNano()
+	h, _, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Support.AgentToken = hardeningAgentTok
+		c.Support.ApproverToken = testApproverTok
+		c.Admin.OperatorKey = testAdminOpTok
+		c.Support.GrantToken = testGrantTok
+	}, WithHTTPClient(client), WithNow(func() time.Time { return time.Unix(0, nowNanos).UTC() }))
+
+	do := func(method, path, tok, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	validCredit := `{"account_id":"acct_1","amount_usd":25,"note":"outage","idempotency_key":"tgop:abc"}`
+	// Other credentials are strictly rejected.
+	for _, badTok := range []string{"", hardeningAgentTok, testApproverTok, testAdminOpTok, cfg.Coordinator.OperatorKey} {
+		if rec := do(http.MethodPost, adminSupportCreditGrantPath, badTok, validCredit); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for wrong token, got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// Bad inputs fail before hitting Coordinator.
+	if rec := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, `{"account_id":"acct_1","amount_usd":26,"note":"x","idempotency_key":"k"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("$26 = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, `{"account_id":"acct_1","amount_usd":0,"note":"x","idempotency_key":"k"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("$0 = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, `{"account_id":"acct_1","amount_usd":5,"note":"x","idempotency_key":"k","extra":true}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(seenPaths) != 0 {
+		t.Fatalf("expected no upstream calls for invalid inputs, got %v", seenPaths)
+	}
+
+	// Valid credit and unlimited calls forward cleanly.
+	rec1 := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit)
+	if rec1.Code != http.StatusOK || rec1.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("credit = %d cc=%q %s", rec1.Code, rec1.Header().Get("Cache-Control"), rec1.Body.String())
+	}
+	validUnlim := `{"account_id":"acct_1","note":"vip","idempotency_key":"tgop:def"}`
+	rec2 := do(http.MethodPost, adminSupportUnlimitedGrantPath, testGrantTok, validUnlim)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("unlimited = %d %s", rec2.Code, rec2.Body.String())
+	}
+	if len(seenPaths) != 2 || seenPaths[0] != internalSupportCreditGrantPath || seenPaths[1] != internalSupportUnlimitedGrantPath {
+		t.Fatalf("seenPaths = %v", seenPaths)
+	}
+	wantUpstreamAuth := "Bearer " + cfg.Coordinator.UpstreamCoordinatorBearer()
+	if seenAuths[0] != wantUpstreamAuth || seenAuths[0] == "Bearer "+testGrantTok {
+		t.Fatalf("expected upstream Authorization to use coordinator bearer, got %q", seenAuths[0])
+	}
+	var forwarded map[string]any
+	if err := json.Unmarshal([]byte(seenBodies[0]), &forwarded); err != nil || forwarded["amount_usd"] != float64(25) {
+		t.Fatalf("forwarded = %s err=%v", seenBodies[0], err)
+	}
+
+	// Advance past the 1-minute limiter window to verify upstream 429 passthrough and 500 masking.
+	nowNanos += int64(2 * time.Minute)
+	upstreamStatus = http.StatusTooManyRequests
+	upstreamBody = `{"error":{"type":"rate_limit_error","code":"daily_limit_exceeded","message":"Daily limit"}}`
+	rec3 := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit)
+	if rec3.Code != http.StatusTooManyRequests || !strings.Contains(rec3.Body.String(), "daily_limit_exceeded") {
+		t.Fatalf("upstream 429 = %d %s", rec3.Code, rec3.Body.String())
+	}
+	for _, unexpected := range []int{http.StatusUnauthorized, http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout} {
+		upstreamStatus = unexpected
+		upstreamBody = `{"error":{"message":"internal detail"}}`
+		recU := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit)
+		if recU.Code != http.StatusBadGateway || strings.Contains(recU.Body.String(), "internal detail") {
+			t.Fatalf("unexpected status %d = %d %s", unexpected, recU.Code, recU.Body.String())
+		}
+	}
+
+	// Exhaust 5/min global gateway rate limit in a fresh minute.
+	nowNanos += int64(2 * time.Minute)
+	upstreamStatus = http.StatusOK
+	upstreamBody = `{"account_id":"acct_1","grant_id":43,"replayed":false}`
+	for i := 0; i < supportGrantLimitRPM; i++ {
+		if rec := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit); rec.Code != http.StatusOK {
+			t.Fatalf("req %d before limit = %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	recRL := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit)
+	if recRL.Code != http.StatusTooManyRequests || recRL.Header().Get("Retry-After") == "" {
+		t.Fatalf("rate limit = %d retry=%q %s", recRL.Code, recRL.Header().Get("Retry-After"), recRL.Body.String())
+	}
+}

@@ -377,7 +377,7 @@ sleep 15
             # Send SIGTERM to wrapper; child cleanup trap must remove roll marker and release flock.
             p1.send_signal(signal.SIGTERM)
             out1, err1 = p1.communicate(timeout=20)
-            self.assertNotEqual(p1.returncode, 0)
+            self.assertEqual(p1.returncode, 143, out1 + err1)
             self.assertIn("cleaning up", out1)
             self.assertFalse(marker.exists(), "roll marker should be removed by child cleanup trap on SIGTERM")
             self.assertNotIn("nonce", out1 + err1)
@@ -404,13 +404,48 @@ sleep 15
         self.assertIn("ERROR", proc.stderr)
         self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
 
-        # Even if a lock IS actively held by another process, a spoofed nonce fails closed.
-        ver = self._helper(
-            "verify",
-            "--lock-file", str(self.lock_file),
-            env={"_MALIBU_LOCK_NONCE": "deadbeef" * 8},
+        # While a lock IS actively held by another process, a spoofed nonce
+        # (and even the real nonce from a different PPID) fails closed.
+        ready = self.td / "holder-ready"
+        holder = subprocess.Popen(
+            [
+                sys.executable, "-I", "-B", str(LOCK_HELPER),
+                "run", "--lock-file", str(self.lock_file), "--owner", "real-holder", "--mode", "test",
+                "--", sys.executable, "-c",
+                f"import pathlib, time; pathlib.Path({str(ready)!r}).write_text('ok'); time.sleep(10)",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
         )
-        self.assertNotEqual(ver.returncode, 0)
+        try:
+            deadline = time.time() + 10
+            while not ready.exists() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), "lock holder did not start")
+
+            ver = self._helper(
+                "verify",
+                "--lock-file", str(self.lock_file),
+                env={"_MALIBU_LOCK_NONCE": "deadbeef" * 8},
+            )
+            self.assertNotEqual(ver.returncode, 0)
+            self.assertIn("nonce mismatch", ver.stderr)
+
+            # Even if an unrelated process reads the real nonce from the 0600 lock
+            # file, verify fails closed because its PPID is not the holder.
+            meta = json.loads(self.lock_file.read_text(encoding="utf-8"))
+            replay = self._helper(
+                "verify",
+                "--lock-file", str(self.lock_file),
+                env={"_MALIBU_LOCK_NONCE": meta["nonce"]},
+            )
+            self.assertNotEqual(replay.returncode, 0)
+            self.assertIn("caller process does not match", replay.stderr)
+        finally:
+            holder.terminate()
+            holder.communicate(timeout=10)
 
     def test_security_symlinks_permissions_and_hardlinks_refused(self) -> None:
         # Symlink lock file.
@@ -467,18 +502,116 @@ sleep 15
         self.assertNotEqual(p_pd.returncode, 0)
         self.assertIn("symlink", p_pd.stderr)
 
+        # World-readable existing parent directory (0755) refused.
+        open_dir = self.td / "open_dir"
+        open_dir.mkdir(mode=0o755)
+        open_dir.chmod(0o755)
+        p_od = self._roll("--mode", "lock-acquire", "--lock-file", str(open_dir / "deploy.lock"))
+        self.assertNotEqual(p_od.returncode, 0)
+        self.assertIn("0700", p_od.stderr)
+
+    def test_malformed_oversized_and_extreme_timestamp_lease_recovery(self) -> None:
+        self.lock_file.write_bytes(b"")
+        self.lock_file.chmod(0o600)
+
+        for label, content in (
+            ("empty", ""),
+            ("bad_json", "{not json"),
+            ("non_object", "[]"),
+            ("oversized", "x" * 70000),
+            (
+                "extreme_offset",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "owner": "weird",
+                        "expires_at": "9999-12-31T23:59:59-01:00",
+                    }
+                ),
+            ),
+        ):
+            with self.subTest(label=label):
+                self.lease_file.write_text(content, encoding="utf-8")
+                self.lease_file.chmod(0o600)
+                st = self._roll("--mode", "lock-status")
+                self.assertEqual(st.returncode, 0, st.stderr)
+                self.assertIsNotNone(json.loads(st.stdout)["lease_error"])
+                refused = self._roll("--mode", "lock-acquire", "--lock-owner", "recover-owner")
+                self.assertNotEqual(refused.returncode, 0)
+                recovered = self._roll(
+                    "--mode", "lock-acquire", "--lock-owner", "recover-owner", "--force-break-lock"
+                )
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                self.assertIn("WARNING", recovered.stderr)
+
+    def test_orphaned_lease_release_and_run_missing_exec(self) -> None:
+        # Orphaned lease file with no lock file can still be released safely.
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        exp = now + dt.timedelta(seconds=300)
+        self.lease_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "owner": "orphan-owner",
+                    "expires_at": exp.isoformat().replace("+00:00", "Z"),
+                    "ttl_seconds": 300,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.lease_file.chmod(0o600)
+        self.assertFalse(self.lock_file.exists())
+        rel = self._roll("--mode", "lock-release", "--lock-owner", "orphan-owner")
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        self.assertFalse(self.lease_file.exists())
+
+        # Missing executable under run returns 127 cleanly.
+        missing = self._helper(
+            "run", "--lock-file", str(self.lock_file), "--owner", "exec-test", "--mode", "test",
+            "--", "/nonexistent/malibu-no-such-bin",
+        )
+        self.assertEqual(missing.returncode, 127, missing.stderr)
+
+    def test_macos_tmp_subdir_creation_and_home_fallback(self) -> None:
+        # Creating a missing directory under /tmp (a symlink on macOS) works cleanly.
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp_root:
+            nested = Path(tmp_root) / "nested" / "sub" / "deploy.lock"
+            proc = self._roll("--mode", "lock-acquire", "--lock-file", str(nested), "--lock-owner", "tmp-test")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(nested.parent.stat().st_mode & 0o777, 0o700)
+
+        # HOME fallback works when XDG_STATE_HOME is absent or relative.
+        fake_home = self.td / "home"
+        fake_home.mkdir(mode=0o700)
+        env = {**os.environ, **_BASE_ENV_SCRUB, "HOME": str(fake_home), "XDG_STATE_HOME": "relative/path"}
+        env.pop("MALIBU_GATEWAY_DEPLOY_LOCK", None)
+        proc = subprocess.run(
+            ["bash", str(ROLL_SCRIPT), "--mode", "lock-acquire", "--lock-owner", "home-test"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((fake_home / ".local" / "state" / "malibu" / "gateway-deploy.lock").is_file())
+
     def test_invalid_inputs_and_flag_combinations_refused(self) -> None:
         cases = [
             ["--mode", "lock-acquire", "--lock-owner", "has space"],
             ["--mode", "lock-acquire", "--lock-owner", "bad\nline"],
+            ["--mode", "lock-acquire", "--lock-owner", "trailing\n"],
             ["--mode", "lock-acquire", "--lock-owner", ""],
             ["--mode", "lock-acquire", "--lock-owner", "a" * 129],
             ["--mode", "lock-acquire", "--lock-ttl", "59"],
             ["--mode", "lock-acquire", "--lock-ttl", "7201"],
             ["--mode", "lock-acquire", "--lock-ttl", "abc"],
+            ["--mode", "lock-acquire", "--lock-ttl", " 120 "],
+            ["--mode", "lock-acquire", "--lock-ttl", "1_2_0"],
+            ["--mode", "lock-acquire", "--lock-ttl", ""],
             ["--mode", "lock-acquire", "--lock-reason", "bad\nreason"],
             ["--mode", "lock-acquire", "--lock-reason", "x" * 257],
             ["--mode", "lock-acquire", "--lock-file", "-bad.lock"],
+            ["--mode", "lock-acquire", "--lock-file", "relative.lock"],
             ["--mode", "lock-acquire", "--lock-file", ""],
             ["--mode", "lock-acquire", "--dry-run"],
             ["--mode", "lock-acquire", "--primary-url", "https://example.com"],

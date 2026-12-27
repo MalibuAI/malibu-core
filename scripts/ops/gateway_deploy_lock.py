@@ -8,7 +8,9 @@ without relying on /usr/bin/flock):
   2. Active process lock (fcntl.flock LOCK_EX on <lock_file>): prevents
      concurrent mutating gateway-roll.sh processes even for the same owner.
 
-Never prints secrets, tokens, environment values, or internal lock nonces.
+Timeouts or operator kills should signal the entire process group rather than
+only the wrapper PID. Never prints secrets, tokens, environment values, or
+internal lock nonces.
 """
 from __future__ import annotations
 
@@ -26,7 +28,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_TTL = 1800
@@ -43,8 +44,42 @@ OWNER_ENV_VAR = "MALIBU_GATEWAY_LOCK_OWNER"
 CONV_ENV_VAR = "ANTIGRAVITY_CONVERSATION_ID"
 NONCE_ENV_VAR = "_MALIBU_LOCK_NONCE"
 
-_OWNER_RE = re.compile(r"^[!-~]{1,128}$")
-_MODE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SECRET_ENV_VARS = (
+    "GATEWAY_OPERATOR_KEY",
+    "GATEWAY_REPLICATION_KEY",
+    "GATEWAY_ADMIN_READ_KEY",
+    "GATEWAY_ADMIN_KEY",
+    "COORDINATOR_OPERATOR_KEY",
+    "PHALA_CLOUD_API_KEY",
+)
+
+_PUBLIC_PROC_FIELDS = (
+    "wrapper_pid",
+    "child_pid",
+    "owner",
+    "mode",
+    "host",
+    "started_at",
+)
+
+_OWNER_RE = re.compile(r"\A[!-~]{1,128}\Z")
+_MODE_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+_TTL_RE = re.compile(r"\A[0-9]{1,5}\Z")
+
+_FORWARDED_SIGNALS = tuple(
+    sig
+    for sig in (
+        signal.SIGINT,
+        signal.SIGTERM,
+        signal.SIGHUP,
+        getattr(signal, "SIGQUIT", None),
+        getattr(signal, "SIGUSR1", None),
+        getattr(signal, "SIGUSR2", None),
+        getattr(signal, "SIGXCPU", None),
+        getattr(signal, "SIGXFSZ", None),
+    )
+    if sig is not None
+)
 
 _EXEC_WAIT_SCRIPT = (
     "import os, sys\n"
@@ -82,11 +117,11 @@ def _parse_iso_utc(raw: Any) -> Optional[dt.datetime]:
     text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
         parsed = dt.datetime.fromisoformat(text)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(dt.timezone.utc)
 
 
 def _hostname() -> str:
@@ -99,6 +134,12 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def _sanitize_text(raw: Any, max_len: int = 128) -> str:
+    text = str(raw)
+    cleaned = "".join(ch if ch.isprintable() else "?" for ch in text)
+    return cleaned[:max_len]
+
+
 def _validate_path(raw: str, label: str = "lock file path") -> str:
     if not raw:
         raise LockError(f"{label} must not be empty")
@@ -106,12 +147,14 @@ def _validate_path(raw: str, label: str = "lock file path") -> str:
         raise LockError(f"{label} must not contain control or NUL characters")
     if raw.startswith("-"):
         raise LockError(f"{label} must not start with '-'")
+    if not os.path.isabs(raw):
+        raise LockError(f"{label} must be an absolute path")
     if raw.endswith(os.sep):
         raise LockError(f"{label} must not be a directory path")
     base = os.path.basename(raw)
     if base in ("", ".", ".."):
         raise LockError(f"{label} must name a regular file")
-    return os.path.abspath(raw)
+    return os.path.normpath(raw)
 
 
 def resolve_lock_path(arg_path: Optional[str]) -> str:
@@ -121,15 +164,20 @@ def resolve_lock_path(arg_path: Optional[str]) -> str:
     if env_path is not None:
         return _validate_path(env_path, LOCK_ENV_VAR)
     xdg = os.environ.get("XDG_STATE_HOME", "")
-    if xdg:
-        state_root = _validate_path(xdg, "XDG_STATE_HOME") if not xdg.endswith(os.sep) else _validate_path(xdg.rstrip(os.sep), "XDG_STATE_HOME")
+    # Per XDG Base Directory spec, relative XDG_STATE_HOME values must be ignored.
+    if xdg and os.path.isabs(xdg) and not _has_control_chars(xdg) and "\x00" not in xdg and not xdg.startswith("-"):
+        trimmed = xdg.rstrip(os.sep)
+        if trimmed:
+            state_root = os.path.normpath(trimmed)
+        else:
+            raise LockError("XDG_STATE_HOME must not be the filesystem root")
     else:
         home = os.environ.get("HOME", "")
         if not home:
-            raise LockError("cannot determine default lock path: neither XDG_STATE_HOME nor HOME is set")
-        if _has_control_chars(home) or "\x00" in home or home.startswith("-"):
-            raise LockError("HOME contains disallowed characters")
-        state_root = os.path.join(os.path.abspath(home), ".local", "state")
+            raise LockError("cannot determine default lock path: neither absolute XDG_STATE_HOME nor HOME is set")
+        if _has_control_chars(home) or "\x00" in home or home.startswith("-") or not os.path.isabs(home):
+            raise LockError("HOME must be an absolute path without disallowed characters")
+        state_root = os.path.join(os.path.normpath(home), ".local", "state")
     return _validate_path(os.path.join(state_root, "malibu", "gateway-deploy.lock"), "default lock file path")
 
 
@@ -139,17 +187,17 @@ def lease_path_for(lock_path: str) -> str:
 
 def resolve_owner(arg_owner: Optional[str]) -> str:
     if arg_owner is not None:
-        if not _OWNER_RE.match(arg_owner):
+        if not _OWNER_RE.fullmatch(arg_owner):
             raise LockError("--lock-owner must be 1..128 printable ASCII characters without whitespace or control characters")
         return arg_owner
     env_owner = os.environ.get(OWNER_ENV_VAR, "")
     if env_owner:
-        if not _OWNER_RE.match(env_owner):
+        if not _OWNER_RE.fullmatch(env_owner):
             raise LockError(f"{OWNER_ENV_VAR} must be 1..128 printable ASCII characters without whitespace or control characters")
         return env_owner
     conv_id = os.environ.get(CONV_ENV_VAR, "")
     if conv_id:
-        if not _OWNER_RE.match(conv_id):
+        if not _OWNER_RE.fullmatch(conv_id):
             raise LockError(f"{CONV_ENV_VAR} must be 1..128 printable ASCII characters without whitespace or control characters")
         return conv_id
     user = os.environ.get("USER") or "unknown"
@@ -161,9 +209,13 @@ def resolve_owner(arg_owner: Optional[str]) -> str:
 def validate_ttl(raw: Any) -> int:
     if isinstance(raw, bool):
         raise LockError(f"--lock-ttl must be an integer between {MIN_TTL} and {MAX_TTL}")
-    try:
+    if isinstance(raw, str):
+        if not _TTL_RE.fullmatch(raw):
+            raise LockError(f"--lock-ttl must be an integer between {MIN_TTL} and {MAX_TTL}")
         val = int(raw)
-    except (TypeError, ValueError):
+    elif isinstance(raw, int):
+        val = raw
+    else:
         raise LockError(f"--lock-ttl must be an integer between {MIN_TTL} and {MAX_TTL}")
     if val < MIN_TTL or val > MAX_TTL:
         raise LockError(f"--lock-ttl must be an integer between {MIN_TTL} and {MAX_TTL}")
@@ -183,36 +235,55 @@ def validate_reason(raw: Optional[str]) -> str:
 def validate_mode(raw: Optional[str]) -> str:
     if raw is None:
         return "unknown"
-    if not _MODE_RE.match(raw):
+    if not _MODE_RE.fullmatch(raw):
         raise LockError("--mode must be 1..64 characters matching [A-Za-z0-9._-]")
     return raw
 
 
-def _check_parent_exists_safe(parent: str) -> bool:
-    """Return True if parent exists and is a safe real directory, False if missing.
-
-    Raises LockError if parent exists as a symlink or non-directory.
-    """
-    try:
-        st = os.lstat(parent)
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        raise LockError(f"cannot inspect lock directory {parent}: {exc.strerror or type(exc).__name__}")
+def _verify_parent_dir_stat(st: os.stat_result, parent: str) -> None:
     if stat.S_ISLNK(st.st_mode):
         raise LockError(f"refusing lock directory symlink: {parent}")
     if not stat.S_ISDIR(st.st_mode):
         raise LockError(f"lock parent path is not a directory: {parent}")
-    return True
+    if st.st_uid != os.getuid():
+        raise LockError(f"refusing lock directory not owned by current user: {parent}")
+    if (st.st_mode & 0o077) != 0:
+        raise LockError(
+            f"refusing lock directory with unsafe permissions {oct(stat.S_IMODE(st.st_mode))} (must be 0700): {parent}"
+        )
 
 
-def _ensure_parent_dir(lock_path: str) -> str:
+def _open_parent_dir_if_exists(parent: str) -> int:
+    """Open parent directory anchored via O_DIRECTORY | O_NOFOLLOW, or return -1 if missing."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(parent, flags)
+    except FileNotFoundError:
+        return -1
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LockError(f"refusing lock directory symlink: {parent}")
+        if exc.errno == errno.ENOTDIR:
+            raise LockError(f"lock parent path is not a directory: {parent}")
+        raise LockError(f"cannot open lock directory {parent}: {exc.strerror or type(exc).__name__}")
+    try:
+        _verify_parent_dir_stat(os.fstat(dir_fd), parent)
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def _ensure_parent_dir_fd(lock_path: str) -> int:
+    """Ensure lock parent directory exists (0700, owned by uid, non-symlink) and return dir_fd."""
     parent = os.path.dirname(lock_path)
     missing: List[str] = []
     cur = parent
     while True:
         try:
-            st = os.lstat(cur)
+            # Reject symlinks on parent itself; allow pre-existing OS root symlinks
+            # (such as /tmp -> /private/tmp and /var -> /private/var on macOS).
+            st = os.lstat(cur) if cur == parent else os.stat(cur)
         except FileNotFoundError:
             missing.append(cur)
             nxt = os.path.dirname(cur)
@@ -228,6 +299,7 @@ def _ensure_parent_dir(lock_path: str) -> str:
             raise LockError(f"lock parent path is not a directory: {cur}")
         break
 
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for path in reversed(missing):
         try:
             os.mkdir(path, 0o700)
@@ -235,20 +307,40 @@ def _ensure_parent_dir(lock_path: str) -> str:
             pass
         except OSError as exc:
             raise LockError(f"cannot create lock directory {path}: {exc.strerror or type(exc).__name__}")
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise LockError(f"refusing unsafe lock directory: {path}")
-        if st.st_uid != os.getuid():
-            raise LockError(f"lock directory not owned by current user: {path}")
-        if (st.st_mode & 0o077) != 0:
-            os.chmod(path, 0o700)
+        try:
+            dfd = os.open(path, dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise LockError(f"refusing lock directory symlink: {path}")
+            raise LockError(f"cannot open lock directory {path}: {exc.strerror or type(exc).__name__}")
+        try:
+            st = os.fstat(dfd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise LockError(f"refusing unsafe lock directory: {path}")
+            if st.st_uid != os.getuid():
+                raise LockError(f"lock directory not owned by current user: {path}")
+            if (st.st_mode & 0o077) != 0:
+                os.fchmod(dfd, 0o700)
+        except OSError as exc:
+            os.close(dfd)
+            raise LockError(f"cannot secure lock directory {path}: {exc.strerror or type(exc).__name__}")
+        except Exception:
+            os.close(dfd)
+            raise
+        os.close(dfd)
 
-    final_st = os.lstat(parent)
-    if stat.S_ISLNK(final_st.st_mode):
-        raise LockError(f"refusing lock directory symlink: {parent}")
-    if not stat.S_ISDIR(final_st.st_mode):
-        raise LockError(f"lock parent path is not a directory: {parent}")
-    return parent
+    dir_fd = _open_parent_dir_if_exists(parent)
+    if dir_fd < 0:
+        raise LockError(f"lock parent directory disappeared: {parent}")
+    return dir_fd
+
+
+def _fsync_dir_fd(dir_fd: int) -> None:
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise LockError(f"cannot sync lock directory: {exc.strerror or type(exc).__name__}")
 
 
 def _verify_regular_file_stat(st: os.stat_result, path: str, label: str) -> None:
@@ -262,63 +354,72 @@ def _verify_regular_file_stat(st: os.stat_result, path: str, label: str) -> None
         raise LockError(f"refusing {label} with unsafe permissions {oct(stat.S_IMODE(st.st_mode))} (must be 0600): {path}")
 
 
-def _open_safe_file(path: str, flags: int, label: str, mode: int = 0o600) -> int:
+def _open_safe_file(dir_fd: int, name: str, display_path: str, flags: int, label: str, mode: int = 0o600) -> int:
     open_flags = flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, open_flags, mode)
+        fd = os.open(name, open_flags, mode, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise LockError(f"refusing symlink {label}: {path}")
+            raise LockError(f"refusing symlink {label}: {display_path}")
         if exc.errno == errno.ENOENT:
             raise
-        raise LockError(f"cannot open {label} {path}: {exc.strerror or type(exc).__name__}")
+        raise LockError(f"cannot open {label} {display_path}: {exc.strerror or type(exc).__name__}")
     try:
         st = os.fstat(fd)
-        _verify_regular_file_stat(st, path, label)
+        _verify_regular_file_stat(st, display_path, label)
+    except OSError as exc:
+        os.close(fd)
+        raise LockError(f"cannot stat {label} {display_path}: {exc.strerror or type(exc).__name__}")
     except Exception:
         os.close(fd)
         raise
     return fd
 
 
-def _check_fd_matches_path(fd: int, path: str, label: str) -> None:
+def _check_fd_matches_path(fd: int, dir_fd: int, name: str, display_path: str, label: str) -> None:
     try:
-        path_st = os.lstat(path)
+        path_st = os.lstat(name, dir_fd=dir_fd)
+        fd_st = os.fstat(fd)
     except OSError as exc:
-        raise LockError(f"cannot verify {label} path {path}: {exc.strerror or type(exc).__name__}")
+        raise LockError(f"cannot verify {label} path {display_path}: {exc.strerror or type(exc).__name__}")
     if stat.S_ISLNK(path_st.st_mode):
-        raise LockError(f"refusing symlink {label}: {path}")
-    fd_st = os.fstat(fd)
+        raise LockError(f"refusing symlink {label}: {display_path}")
     if path_st.st_dev != fd_st.st_dev or path_st.st_ino != fd_st.st_ino:
-        raise LockError(f"{label} was replaced concurrently: {path}")
+        raise LockError(f"{label} was replaced concurrently: {display_path}")
 
 
 def _read_bounded_fd(fd: int, label: str) -> bytes:
-    os.lseek(fd, 0, os.SEEK_SET)
-    chunks: List[bytes] = []
-    total = 0
-    while True:
-        chunk = os.read(fd, 8192)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > MAX_FILE_BYTES:
-            raise LockError(f"{label} exceeds maximum size of {MAX_FILE_BYTES} bytes")
-        chunks.append(chunk)
-    return b"".join(chunks)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise LockError(f"{label} exceeds maximum size of {MAX_FILE_BYTES} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise LockError(f"cannot read {label}: {exc.strerror or type(exc).__name__}")
 
 
-def _read_safe_json_file(path: str, label: str) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+def _read_safe_json_file(dir_fd: int, name: str, display_path: str, label: str) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
     """Read and parse a JSON object from a safe regular 0600 file.
 
-    Returns (exists, data, parse_error). Raises LockError on filesystem safety violations.
+    Returns (exists, data, parse_or_size_error). Raises LockError on fs safety violations.
     """
     try:
-        fd = _open_safe_file(path, os.O_RDONLY, label)
+        fd = _open_safe_file(dir_fd, name, display_path, os.O_RDONLY, label)
     except FileNotFoundError:
         return False, None, None
     try:
-        raw = _read_bounded_fd(fd, label)
+        try:
+            raw = _read_bounded_fd(fd, label)
+        except LockError as exc:
+            return True, None, str(exc)
     finally:
         os.close(fd)
     if not raw.strip():
@@ -352,40 +453,60 @@ def _write_json_to_locked_fd(fd: int, payload: Dict[str, Any]) -> None:
     raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
     if len(raw) > MAX_FILE_BYTES:
         raise LockError("lock metadata exceeds maximum size")
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.ftruncate(fd, 0)
-    view = memoryview(raw)
-    written = 0
-    while written < len(raw):
-        n = os.write(fd, view[written:])
-        if n <= 0:
-            raise LockError("short write updating lock metadata")
-        written += n
-    os.fsync(fd)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise LockError("short write updating lock metadata")
+            written += n
+        os.fsync(fd)
+    except OSError as exc:
+        raise LockError(f"cannot write lock metadata: {exc.strerror or type(exc).__name__}")
 
 
 def _truncate_locked_fd(fd: int) -> None:
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.ftruncate(fd, 0)
-    os.fsync(fd)
-
-
-def _atomic_write_lease(lease_path: str, payload: Dict[str, Any]) -> None:
-    parent = os.path.dirname(lease_path)
-    # If a lease file already exists, refuse to overwrite unsafe targets (symlinks, etc.).
     try:
-        existing_st = os.lstat(lease_path)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+    except OSError as exc:
+        raise LockError(f"cannot truncate lock metadata: {exc.strerror or type(exc).__name__}")
+
+
+def _atomic_write_lease(dir_fd: int, lease_name: str, display_path: str, payload: Dict[str, Any]) -> None:
+    # Refuse to overwrite an existing unsafe target (symlink, hardlink, wrong mode/owner).
+    try:
+        existing_st = os.lstat(lease_name, dir_fd=dir_fd)
     except FileNotFoundError:
         existing_st = None
+    except OSError as exc:
+        raise LockError(f"cannot inspect lease file {display_path}: {exc.strerror or type(exc).__name__}")
     if existing_st is not None:
-        _verify_regular_file_stat(existing_st, lease_path, "lease file")
+        _verify_regular_file_stat(existing_st, display_path, "lease file")
 
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     if len(raw) > MAX_FILE_BYTES:
         raise LockError("lease metadata exceeds maximum size")
 
-    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".gateway-deploy-lease.", dir=parent)
+    tmp_name = ""
+    tmp_fd = -1
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
+        for _ in range(16):
+            candidate = f".gateway-deploy-lease.{secrets.token_hex(8)}.tmp"
+            try:
+                tmp_fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0:
+            raise LockError("could not allocate temporary lease file")
+
         os.fchmod(tmp_fd, 0o600)
         view = memoryview(raw)
         written = 0
@@ -397,32 +518,43 @@ def _atomic_write_lease(lease_path: str, payload: Dict[str, Any]) -> None:
         os.fsync(tmp_fd)
         os.close(tmp_fd)
         tmp_fd = -1
-        os.replace(tmp_path, lease_path)
-        tmp_path = ""
+        os.replace(tmp_name, lease_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = ""
+        _fsync_dir_fd(dir_fd)
+    except OSError as exc:
+        raise LockError(f"cannot write lease file {display_path}: {exc.strerror or type(exc).__name__}")
     finally:
         if tmp_fd >= 0:
             os.close(tmp_fd)
-        if tmp_path:
+        if tmp_name:
             try:
-                os.unlink(tmp_path)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
 
 
-def _safe_unlink_lease(lease_path: str) -> bool:
+def _safe_unlink_lease(dir_fd: int, lease_name: str, display_path: str) -> bool:
     try:
-        st = os.lstat(lease_path)
+        st = os.lstat(lease_name, dir_fd=dir_fd)
     except FileNotFoundError:
         return False
-    _verify_regular_file_stat(st, lease_path, "lease file")
-    os.unlink(lease_path)
+    except OSError as exc:
+        raise LockError(f"cannot inspect lease file {display_path}: {exc.strerror or type(exc).__name__}")
+    _verify_regular_file_stat(st, display_path, "lease file")
+    try:
+        os.unlink(lease_name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise LockError(f"cannot remove lease file {display_path}: {exc.strerror or type(exc).__name__}")
+    _fsync_dir_fd(dir_fd)
     return True
 
 
 def _strip_nonce(proc_meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if proc_meta is None:
         return None
-    return {k: v for k, v in proc_meta.items() if k != "nonce"}
+    return {k: proc_meta[k] for k in _PUBLIC_PROC_FIELDS if k in proc_meta}
 
 
 def _evaluate_lease(data: Dict[str, Any], now: dt.datetime) -> Dict[str, Any]:
@@ -435,7 +567,7 @@ def _evaluate_lease(data: Dict[str, Any], now: dt.datetime) -> Dict[str, Any]:
     pid = data.get("pid")
 
     exp_dt = _parse_iso_utc(expires_at)
-    if not isinstance(owner, str) or not _OWNER_RE.match(owner) or exp_dt is None:
+    if not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner) or exp_dt is None:
         return {
             "valid": False,
             "error": "lease file is missing required fields (owner/expires_at)",
@@ -450,10 +582,10 @@ def _evaluate_lease(data: Dict[str, Any], now: dt.datetime) -> Dict[str, Any]:
         "valid": True,
         "version": data.get("version"),
         "owner": owner,
-        "reason": reason if isinstance(reason, str) else "",
-        "host": host if isinstance(host, str) else "",
+        "reason": _sanitize_text(reason, MAX_REASON_LEN) if isinstance(reason, str) else "",
+        "host": _sanitize_text(host, 64) if isinstance(host, str) else "",
         "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
-        "acquired_at": acquired_at if isinstance(acquired_at, str) else "",
+        "acquired_at": _sanitize_text(acquired_at, 64) if isinstance(acquired_at, str) else "",
         "expires_at": _format_iso_utc(exp_dt),
         "ttl_seconds": ttl_seconds if isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool) else None,
         "active": active,
@@ -463,13 +595,13 @@ def _evaluate_lease(data: Dict[str, Any], now: dt.datetime) -> Dict[str, Any]:
 
 
 def _format_holder_details(info: Dict[str, Any]) -> str:
-    parts = [f"owner={info.get('owner', '<unknown>')}"]
+    parts = [f"owner={_sanitize_text(info.get('owner', '<unknown>'))!r}"]
     if info.get("reason"):
-        parts.append(f"reason={info['reason']!r}")
+        parts.append(f"reason={_sanitize_text(info['reason'], MAX_REASON_LEN)!r}")
     if info.get("acquired_at"):
-        parts.append(f"acquired_at={info['acquired_at']}")
+        parts.append(f"acquired_at={_sanitize_text(info['acquired_at'], 64)!r}")
     if info.get("expires_at"):
-        parts.append(f"expires_at={info['expires_at']}")
+        parts.append(f"expires_at={_sanitize_text(info['expires_at'], 64)!r}")
     if info.get("remaining_seconds") is not None:
         parts.append(f"remaining_seconds={info['remaining_seconds']}")
     return ", ".join(parts)
@@ -480,10 +612,13 @@ def _format_proc_details(proc_meta: Optional[Dict[str, Any]]) -> str:
         return "active holder metadata unavailable"
     clean = _strip_nonce(proc_meta) or {}
     parts: List[str] = []
-    for key in ("owner", "mode", "wrapper_pid", "child_pid", "host", "started_at"):
+    for key in _PUBLIC_PROC_FIELDS:
         val = clean.get(key)
         if val is not None and val != "":
-            parts.append(f"{key}={val}")
+            if isinstance(val, int) and not isinstance(val, bool):
+                parts.append(f"{key}={val}")
+            else:
+                parts.append(f"{key}={_sanitize_text(val)!r}")
     return ", ".join(parts) if parts else "active holder metadata unavailable"
 
 
@@ -511,7 +646,14 @@ def _try_flock_sh(fd: int) -> bool:
         raise LockError(f"flock probe failed: {exc.strerror or type(exc).__name__}")
 
 
+def _scrub_wrapper_secret_env() -> None:
+    for name in _SECRET_ENV_VARS:
+        os.environ.pop(name, None)
+
+
 def _check_lease_for_owner(
+    dir_fd: int,
+    lease_name: str,
     lease_path: str,
     owner: str,
     force_break: bool,
@@ -521,29 +663,31 @@ def _check_lease_for_owner(
 
     Returns (existed, evaluated_info). Raises LockError if blocked.
     """
-    exists, data, parse_err = _read_safe_json_file(lease_path, "lease file")
+    exists, data, parse_err = _read_safe_json_file(dir_fd, lease_name, lease_path, "lease file")
     if not exists:
         return False, None
     if parse_err or data is None:
+        safe_err = _sanitize_text(parse_err or "invalid lease file", 256)
         if not force_break:
             raise LockError(
-                f"gateway deploy lease file is malformed ({parse_err}); "
+                f"gateway deploy lease file is malformed ({safe_err}); "
                 "inspect it before overriding or pass --force-break-lock"
             )
         sys.stderr.write(
-            f"[gateway-lock] WARNING: --force-break-lock overriding malformed lease file ({parse_err}) during {action}\n"
+            f"[gateway-lock] WARNING: --force-break-lock overriding malformed lease file ({safe_err}) during {action}\n"
         )
         return True, None
 
     info = _evaluate_lease(data, _utc_now())
     if not info["valid"]:
+        safe_err = _sanitize_text(info["error"], 256)
         if not force_break:
             raise LockError(
-                f"gateway deploy lease file is invalid ({info['error']}); "
+                f"gateway deploy lease file is invalid ({safe_err}); "
                 "inspect it before overriding or pass --force-break-lock"
             )
         sys.stderr.write(
-            f"[gateway-lock] WARNING: --force-break-lock overriding invalid lease file ({info['error']}) during {action}\n"
+            f"[gateway-lock] WARNING: --force-break-lock overriding invalid lease file ({safe_err}) during {action}\n"
         )
         return True, info
 
@@ -560,22 +704,29 @@ def _check_lease_for_owner(
     return True, info
 
 
+def _split_names(lock_path: str) -> Tuple[str, str, str]:
+    lease_path = lease_path_for(lock_path)
+    lock_name = os.path.basename(lock_path)
+    lease_name = f"{lock_name}.lease.json"
+    return lease_path, lock_name, lease_name
+
+
 def cmd_acquire(args: argparse.Namespace) -> int:
     lock_path = resolve_lock_path(args.lock_file)
-    lease_path = lease_path_for(lock_path)
+    lease_path, lock_name, lease_name = _split_names(lock_path)
     owner = resolve_owner(args.owner)
     ttl = validate_ttl(args.ttl)
     reason = validate_reason(args.reason)
-    _ensure_parent_dir(lock_path)
-
-    fd = _open_safe_file(lock_path, os.O_CREAT | os.O_RDWR, "lock file", 0o600)
+    dir_fd = _ensure_parent_dir_fd(lock_path)
+    fd = -1
     try:
+        fd = _open_safe_file(dir_fd, lock_name, lock_path, os.O_CREAT | os.O_RDWR, "lock file", 0o600)
         if not _try_flock_ex(fd):
             meta, _ = _read_json_from_open_fd(fd, "lock file")
             raise LockError(f"gateway deploy lock is busy ({_format_proc_details(meta)})")
-        _check_fd_matches_path(fd, lock_path, "lock file")
+        _check_fd_matches_path(fd, dir_fd, lock_name, lock_path, "lock file")
 
-        existed, prev_info = _check_lease_for_owner(lease_path, owner, args.force_break_lock, "acquire")
+        existed, prev_info = _check_lease_for_owner(dir_fd, lease_name, lease_path, owner, args.force_break_lock, "acquire")
         now = _utc_now()
         exp = now + dt.timedelta(seconds=ttl)
         payload = {
@@ -588,7 +739,7 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             "expires_at": _format_iso_utc(exp),
             "ttl_seconds": ttl,
         }
-        _atomic_write_lease(lease_path, payload)
+        _atomic_write_lease(dir_fd, lease_name, lease_path, payload)
         renewed = bool(existed and prev_info and prev_info.get("valid") and prev_info.get("active") and prev_info.get("owner") == owner)
         verb = "renewed" if renewed else "acquired"
         print(
@@ -597,59 +748,67 @@ def cmd_acquire(args: argparse.Namespace) -> int:
         )
         return 0
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
+        if fd >= 0:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+        os.close(dir_fd)
 
 
 def cmd_release(args: argparse.Namespace) -> int:
     lock_path = resolve_lock_path(args.lock_file)
-    lease_path = lease_path_for(lock_path)
+    lease_path, lock_name, lease_name = _split_names(lock_path)
     owner = resolve_owner(args.owner)
     parent = os.path.dirname(lock_path)
 
-    if not _check_parent_exists_safe(parent):
+    dir_fd = _open_parent_dir_if_exists(parent)
+    if dir_fd < 0:
         print("[gateway-lock] no active gateway deploy lease")
         return 0
 
+    fd = -1
     try:
-        fd = _open_safe_file(lock_path, os.O_RDWR, "lock file")
-    except FileNotFoundError:
-        # Check whether an orphaned lease file exists before reporting none.
-        existed, _ = _check_lease_for_owner(lease_path, owner, args.force_break_lock, "release")
-        if not existed:
-            print("[gateway-lock] no active gateway deploy lease")
-            return 0
-        _safe_unlink_lease(lease_path)
-        print(f"[gateway-lock] released lease (owner={owner})")
-        return 0
+        try:
+            fd = _open_safe_file(dir_fd, lock_name, lock_path, os.O_RDWR, "lock file")
+        except FileNotFoundError:
+            # Avoid creating lock_file if no lease exists either; if an orphaned
+            # lease exists, create & lock lock_file first to prevent TOCTOU races.
+            try:
+                os.lstat(lease_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                print("[gateway-lock] no active gateway deploy lease")
+                return 0
+            except OSError as exc:
+                raise LockError(f"cannot inspect lease file {lease_path}: {exc.strerror or type(exc).__name__}")
+            fd = _open_safe_file(dir_fd, lock_name, lock_path, os.O_CREAT | os.O_RDWR, "lock file", 0o600)
 
-    try:
         if not _try_flock_ex(fd):
             meta, _ = _read_json_from_open_fd(fd, "lock file")
             raise LockError(f"gateway deploy lock is busy ({_format_proc_details(meta)}); refusing release")
-        _check_fd_matches_path(fd, lock_path, "lock file")
+        _check_fd_matches_path(fd, dir_fd, lock_name, lock_path, "lock file")
 
-        existed, _ = _check_lease_for_owner(lease_path, owner, args.force_break_lock, "release")
+        existed, _ = _check_lease_for_owner(dir_fd, lease_name, lease_path, owner, args.force_break_lock, "release")
         if not existed:
             print("[gateway-lock] no active gateway deploy lease")
             return 0
-        _safe_unlink_lease(lease_path)
+        _safe_unlink_lease(dir_fd, lease_name, lease_path)
         print(f"[gateway-lock] released lease (owner={owner})")
         return 0
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
+        if fd >= 0:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+        os.close(dir_fd)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     lock_path = resolve_lock_path(args.lock_file)
-    lease_path = lease_path_for(lock_path)
+    lease_path, lock_name, lease_name = _split_names(lock_path)
     parent = os.path.dirname(lock_path)
 
     result: Dict[str, Any] = {
@@ -663,40 +822,44 @@ def cmd_status(args: argparse.Namespace) -> int:
         "lease_error": None,
     }
 
-    if not _check_parent_exists_safe(parent):
+    dir_fd = _open_parent_dir_if_exists(parent)
+    if dir_fd < 0:
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
 
     try:
-        fd = _open_safe_file(lock_path, os.O_RDONLY, "lock file")
-    except FileNotFoundError:
-        fd = -1
-
-    if fd >= 0:
         try:
-            if _try_flock_sh(fd):
-                result["process_locked"] = False
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            else:
-                result["process_locked"] = True
-                meta, err = _read_json_from_open_fd(fd, "lock file")
-                result["process"] = _strip_nonce(meta)
-                result["process_error"] = err
-        finally:
-            os.close(fd)
+            fd = _open_safe_file(dir_fd, lock_name, lock_path, os.O_RDONLY, "lock file")
+        except FileNotFoundError:
+            fd = -1
 
-    exists, data, parse_err = _read_safe_json_file(lease_path, "lease file")
-    if exists:
-        if parse_err or data is None:
-            result["lease_error"] = parse_err or "invalid lease file"
-        else:
-            info = _evaluate_lease(data, _utc_now())
-            if not info["valid"]:
-                result["lease_error"] = info["error"]
+        if fd >= 0:
+            try:
+                if _try_flock_sh(fd):
+                    result["process_locked"] = False
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                else:
+                    result["process_locked"] = True
+                    meta, err = _read_json_from_open_fd(fd, "lock file")
+                    result["process"] = _strip_nonce(meta)
+                    result["process_error"] = err
+            finally:
+                os.close(fd)
+
+        exists, data, parse_err = _read_safe_json_file(dir_fd, lease_name, lease_path, "lease file")
+        if exists:
+            if parse_err or data is None:
+                result["lease_error"] = parse_err or "invalid lease file"
             else:
-                info.pop("valid", None)
-                result["lease_active"] = bool(info["active"])
-                result["lease"] = info
+                info = _evaluate_lease(data, _utc_now())
+                if not info["valid"]:
+                    result["lease_error"] = info["error"]
+                else:
+                    info.pop("valid", None)
+                    result["lease_active"] = bool(info["active"])
+                    result["lease"] = info
+    finally:
+        os.close(dir_fd)
 
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
@@ -704,20 +867,24 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     lock_path = resolve_lock_path(args.lock_file)
+    _, lock_name, _ = _split_names(lock_path)
     parent = os.path.dirname(lock_path)
     env_nonce = os.environ.get(NONCE_ENV_VAR, "")
     if not isinstance(env_nonce, str) or not env_nonce:
         raise LockError("missing lock verification nonce")
-    if not _check_parent_exists_safe(parent):
+
+    dir_fd = _open_parent_dir_if_exists(parent)
+    if dir_fd < 0:
         raise LockError("lock directory does not exist during verification")
 
+    fd = -1
     try:
-        fd = _open_safe_file(lock_path, os.O_RDONLY, "lock file")
-    except FileNotFoundError:
-        raise LockError("lock file does not exist during verification")
+        try:
+            fd = _open_safe_file(dir_fd, lock_name, lock_path, os.O_RDONLY, "lock file")
+        except FileNotFoundError:
+            raise LockError("lock file does not exist during verification")
 
-    try:
-        _check_fd_matches_path(fd, lock_path, "lock file")
+        _check_fd_matches_path(fd, dir_fd, lock_name, lock_path, "lock file")
         if _try_flock_ex(fd):
             fcntl.flock(fd, fcntl.LOCK_UN)
             raise LockError("lock verification failed: lock is not actively held")
@@ -741,7 +908,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
             raise LockError("lock verification failed: caller process does not match active lock holder")
         return 0
     finally:
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -752,21 +921,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise LockError("run requires a command after '--'")
 
     lock_path = resolve_lock_path(args.lock_file)
-    lease_path = lease_path_for(lock_path)
+    lease_path, lock_name, lease_name = _split_names(lock_path)
     owner = resolve_owner(args.owner)
     mode = validate_mode(args.mode)
-    _ensure_parent_dir(lock_path)
+    dir_fd = _ensure_parent_dir_fd(lock_path)
 
-    fd = _open_safe_file(lock_path, os.O_CREAT | os.O_RDWR, "lock file", 0o600)
+    fd = -1
     child: Optional[subprocess.Popen[bytes]] = None
     prev_handlers: Dict[int, Any] = {}
     pending_signals: List[int] = []
+    child_released = False
     r_fd = -1
     w_fd = -1
     wrote_metadata = False
 
     def _forward_signal(signum: int, _frame: Any) -> None:
-        if child is None:
+        if not child_released or child is None:
             pending_signals.append(signum)
             return
         if child.poll() is None:
@@ -776,22 +946,27 @@ def cmd_run(args: argparse.Namespace) -> int:
                 pass
 
     try:
+        fd = _open_safe_file(dir_fd, lock_name, lock_path, os.O_CREAT | os.O_RDWR, "lock file", 0o600)
         if not _try_flock_ex(fd):
             meta, _ = _read_json_from_open_fd(fd, "lock file")
             raise LockError(f"gateway deploy lock is busy ({_format_proc_details(meta)})")
-        _check_fd_matches_path(fd, lock_path, "lock file")
+        _check_fd_matches_path(fd, dir_fd, lock_name, lock_path, "lock file")
 
-        _check_lease_for_owner(lease_path, owner, args.force_break_lock, f"run ({mode})")
+        _check_lease_for_owner(dir_fd, lease_name, lease_path, owner, args.force_break_lock, f"run ({mode})")
 
         nonce = secrets.token_hex(32)
         child_env = os.environ.copy()
         child_env[NONCE_ENV_VAR] = nonce
 
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for sig in _FORWARDED_SIGNALS:
             prev_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, _forward_signal)
 
-        r_fd, w_fd = os.pipe()
+        try:
+            r_fd, w_fd = os.pipe()
+        except OSError as exc:
+            raise LockError(f"failed to create startup pipe: {exc.strerror or type(exc).__name__}")
+
         trampoline = [sys.executable, "-I", "-B", "-c", _EXEC_WAIT_SCRIPT, str(r_fd), *cmd]
         try:
             child = subprocess.Popen(
@@ -803,6 +978,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         except OSError as exc:
             raise LockError(f"failed to start command: {exc.strerror or type(exc).__name__}")
         finally:
+            child_env.clear()
+            _scrub_wrapper_secret_env()
             os.close(r_fd)
             r_fd = -1
 
@@ -815,12 +992,41 @@ def cmd_run(args: argparse.Namespace) -> int:
             "started_at": _format_iso_utc(_utc_now()),
             "nonce": nonce,
         }
-        _write_json_to_locked_fd(fd, meta_payload)
         wrote_metadata = True
+        _write_json_to_locked_fd(fd, meta_payload)
 
-        os.write(w_fd, b"1")
+        # If a termination signal arrived before we released the trampoline,
+        # abort cleanly without ever exec'ing the mutating command.
+        if pending_signals:
+            sig = pending_signals[0]
+            os.close(w_fd)
+            w_fd = -1
+            while True:
+                try:
+                    child.wait()
+                    break
+                except InterruptedError:
+                    continue
+            return 128 + sig
+
+        try:
+            os.write(w_fd, b"1")
+        except BrokenPipeError:
+            os.close(w_fd)
+            w_fd = -1
+            while True:
+                try:
+                    rc = child.wait()
+                    break
+                except InterruptedError:
+                    continue
+            return 128 + (-rc) if rc < 0 else (rc or 1)
+        except OSError as exc:
+            raise LockError(f"failed to release child process: {exc.strerror or type(exc).__name__}")
+
         os.close(w_fd)
         w_fd = -1
+        child_released = True
 
         for sig in pending_signals:
             if child.poll() is None:
@@ -849,6 +1055,16 @@ def cmd_run(args: argparse.Namespace) -> int:
                 child.terminate()
                 while True:
                     try:
+                        child.wait(timeout=30)
+                        break
+                    except InterruptedError:
+                        continue
+            except subprocess.TimeoutExpired:
+                sys.stderr.write(
+                    f"[gateway-lock] WARNING: child pid {child.pid} did not exit within 30s after SIGTERM; waiting\n"
+                )
+                while True:
+                    try:
                         child.wait()
                         break
                     except InterruptedError:
@@ -860,16 +1076,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                 signal.signal(sig, handler)
             except (OSError, ValueError):
                 pass
-        if wrote_metadata:
+        if wrote_metadata and fd >= 0:
             try:
                 _truncate_locked_fd(fd)
             except (LockError, OSError):
                 pass
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
+        if fd >= 0:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+        os.close(dir_fd)
 
 
 def _build_parser() -> argparse.ArgumentParser:

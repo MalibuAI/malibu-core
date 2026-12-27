@@ -30,7 +30,8 @@ from scripts.tests.enclave_manifest_fixture import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ops" / "gateway-roll.sh"
 _NO_KEY_ENV = {"GATEWAY_OPERATOR_KEY": "", "GATEWAY_REPLICATION_KEY": "", "GATEWAY_ADMIN_READ_KEY": "",
-               "MALIBU_RELEASE_SIGNING_KEY_FILE": "", "MALIBU_GATEWAY_LOCK_OWNER": "", "_MALIBU_LOCK_NONCE": ""}
+               "MALIBU_RELEASE_SIGNING_KEY_FILE": "", "MALIBU_GATEWAY_LOCK_OWNER": "",
+               "ANTIGRAVITY_CONVERSATION_ID": "", "_MALIBU_LOCK_NONCE": ""}
 
 class RollModesTest(unittest.TestCase):
     def setUp(self) -> None:

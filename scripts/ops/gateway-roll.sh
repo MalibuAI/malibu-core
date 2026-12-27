@@ -235,7 +235,7 @@ require_value() {
 validate_origin_url() {
   local label="$1"
   local raw="$2"
-  python3 -B - "$label" "$raw" <<'PY'
+  python3 -I -B - "$label" "$raw" <<'PY'
 import sys, urllib.parse
 label, raw = sys.argv[1], sys.argv[2]
 if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in ("\\", "{", "}") for ch in raw):
@@ -389,7 +389,8 @@ case "$mode" in
   *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, switch, roll, rollback, manifest-check, manifest-publish, lock-acquire, lock-release, or lock-status" ;;
 esac
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+script_dir="$(python3 -I -B -c 'import os,sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "${BASH_SOURCE[0]}" 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P))"
+scrub_secret_env=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY -u PHALA_CLOUD_API_KEY)
 scrub_env_base=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY -u _MALIBU_LOCK_NONCE)
 scrub_env=("${scrub_env_base[@]}" -u PHALA_CLOUD_API_KEY)
 scrub_node_env=(-u NODE_OPTIONS -u NODE_TLS_REJECT_UNAUTHORIZED -u NODE_USE_ENV_PROXY -u NODE_EXTRA_CA_CERTS -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy)
@@ -598,7 +599,7 @@ require_primary_instance_url() {
     die "--primary-instance-url is required for $what"
   fi
   [[ -n "$primary_url" ]] || return 0
-  python3 -B - "$primary_url" "$primary_instance_url" "$what" <<'PY'
+  python3 -I -B - "$primary_url" "$primary_instance_url" "$what" <<'PY'
 import sys, urllib.parse
 def canon(raw):
     p = urllib.parse.urlsplit(raw)
@@ -636,7 +637,7 @@ read_key_file() {
   local min_bytes="$3"
   [[ -f "$path" && ! -L "$path" && -r "$path" ]] || \
     die "$flag must be a readable regular non-symlink file"
-  python3 -B - "$flag" "$path" "$min_bytes" <<'PY'
+  python3 -I -B - "$flag" "$path" "$min_bytes" <<'PY'
 import os, stat, sys
 flag, path, min_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
 fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -810,13 +811,28 @@ esac
 # --- machine-wide deploy lock (mutating non-dry-run modes only) -------------
 # Must run after flag/URL/key validation and BEFORE unsetting caller key env
 # vars, creating tmp_root, or making any network call/mutation.
+malibu_lock_wrapper_pid=""
+in_switch_cleanup=false
+require_lock_wrapper_alive() {
+  [[ -n "$malibu_lock_wrapper_pid" && "$in_switch_cleanup" != "true" ]] || return 0
+  local live_ppid=""
+  live_ppid="$(ps -o ppid= -p "$$" 2>/dev/null | tr -d '[:space:]')" || true
+  if [[ -z "$live_ppid" ]]; then
+    live_ppid="$(python3 -I -B -c 'import os; print(os.getppid())' 2>/dev/null)" || true
+  fi
+  if [[ "$live_ppid" != "$malibu_lock_wrapper_pid" ]]; then
+    die "gateway deploy lock wrapper (pid $malibu_lock_wrapper_pid) exited unexpectedly (current ppid=${live_ppid:-unknown}); aborting before next mutation"
+  fi
+}
+
 if [[ "$is_mutating_mode" == "true" && "$dry_run" != "true" ]]; then
   if [[ -n "${_MALIBU_LOCK_NONCE:-}" ]]; then
     verify_args=()
     if [[ "$lock_file_set" == "true" ]]; then
       verify_args+=("--lock-file=$lock_file")
     fi
-    python3 -I -B "$script_dir/gateway_deploy_lock.py" verify ${verify_args[@]+"${verify_args[@]}"} || exit 1
+    env "${scrub_secret_env[@]}" python3 -I -B "$script_dir/gateway_deploy_lock.py" verify ${verify_args[@]+"${verify_args[@]}"} || exit 1
+    malibu_lock_wrapper_pid="$PPID"
     unset _MALIBU_LOCK_NONCE
   else
     run_lock_args=("--mode=$mode")
@@ -829,7 +845,8 @@ if [[ "$is_mutating_mode" == "true" && "$dry_run" != "true" ]]; then
     if [[ "$force_break_lock" == "true" ]]; then
       run_lock_args+=("--force-break-lock")
     fi
-    exec python3 -I -B "$script_dir/gateway_deploy_lock.py" run "${run_lock_args[@]}" -- bash "$0" "${orig_args[@]}"
+    unset GATEWAY_OPERATOR_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY
+    exec python3 -I -B "$script_dir/gateway_deploy_lock.py" run "${run_lock_args[@]}" -- "${BASH:-bash}" -- "$script_dir/gateway-roll.sh" "${orig_args[@]}"
   fi
 fi
 unset _MALIBU_LOCK_NONCE
@@ -1542,6 +1559,7 @@ wait_demote_done() {
 }
 
 do_demote_primary() {
+  require_lock_wrapper_alive
   local target_url="$1"
   local expected_gens_file="$2"
   local body_file="$tmp_root/demote-body.json"
@@ -1692,6 +1710,7 @@ do_fence() {
     printf '[gateway-roll] DRY-RUN verify drained=true and journal_{pending,quarantined,malformed,torn_tails}==0\n'
     return 0
   fi
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/fence.json"
   local code
   # Older primaries reject unknown fields, so the option is sent only when set.
@@ -1761,6 +1780,7 @@ do_unfence() {
     printf '[gateway-roll] DRY-RUN POST %s/admin/replication/unfence\n' "$primary_instance_url"
     return 0
   fi
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/unfence.json"
   local code
   local body="{}"
@@ -1782,6 +1802,7 @@ stage_and_deploy() {
   local role="$1"
   local cvm_id="$2"
   local env_file="$3"
+  [[ "$dry_run" == "true" ]] || require_lock_wrapper_alive
   local phala_src compose_name
   if [[ "$role" == "standby" ]]; then
     phala_src="phala.standby.toml"
@@ -1992,6 +2013,7 @@ PY
 # known: switch_phase is "promoted" on return. When the standby reports that
 # it was not promoted, it sets "fenced" and stops the script, which unfences.
 switch_promote() {
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/switch-promote.json"
   local sync_final=true
   local sends=0
@@ -2120,6 +2142,7 @@ switch_demote() {
 # switch_cleanup reports, and undoes a fence that no promotion followed. The
 # primary itself refuses an unfence once a peer took over.
 switch_cleanup() {
+  in_switch_cleanup=true
   case "$switch_phase" in
     fenced)
       printf '[gateway-roll] the standby was not promoted; unfencing the primary\n' >&2

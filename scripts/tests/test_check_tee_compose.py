@@ -1293,8 +1293,33 @@ class ProdComposeTest(unittest.TestCase):
                 "features.app_attest_guest.unfunded_accounts must be true when enabled",
             ),
             (
+                "    unfunded_accounts: true\n",
+                "",
+                "features.app_attest_guest.unfunded_accounts must be true when enabled",
+            ),
+            (
+                "  app_attest_guest:\n    enabled: true\n",
+                '  app_attest_guest:\n    enabled: "true"\n',
+                "features.app_attest_guest.enabled must be a boolean",
+            ),
+            (
+                "    app_ids: env:APPATTEST_GUEST_APP_IDS\n",
+                "",
+                "features.app_attest_guest.app_ids must be 'env:APPATTEST_GUEST_APP_IDS' when enabled",
+            ),
+            (
                 "    app_ids: env:APPATTEST_GUEST_APP_IDS\n",
                 "    app_ids: env:APPATTEST_GUEST_APP_IDS\n    allow_development: true\n",
+                "features.app_attest_guest.allow_development must be false or absent",
+            ),
+            (
+                "    app_ids: env:APPATTEST_GUEST_APP_IDS\n",
+                '    app_ids: env:APPATTEST_GUEST_APP_IDS\n    allow_development: "false"\n',
+                "features.app_attest_guest.allow_development must be false or absent",
+            ),
+            (
+                "    app_ids: env:APPATTEST_GUEST_APP_IDS\n",
+                "    app_ids: env:APPATTEST_GUEST_APP_IDS\n    allow_development: 1\n",
                 "features.app_attest_guest.allow_development must be false or absent",
             ),
             (

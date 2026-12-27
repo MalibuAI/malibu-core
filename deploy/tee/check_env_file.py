@@ -61,7 +61,7 @@ OTHER_CREDENTIALS = (
 )
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL", "MACPROVIDER_GATEWAY_PEER_URL")
 APPATTEST_APP_ID_ENV = "APPATTEST_GUEST_APP_IDS"
-APPATTEST_APP_ID_RE = re.compile(r"^[A-Z0-9]{10}\.[A-Za-z0-9][A-Za-z0-9.-]{0,154}$")
+APPATTEST_APP_ID_RE = re.compile(r"\A[A-Z0-9]{10}\.[A-Za-z0-9][A-Za-z0-9.-]{0,154}\Z")
 # Optional gateway credential (`${NAME:-}` in the compose file): the name must
 # be in the env file (allowed_envs is built from its keys), the value may be
 # empty; when set it must be long enough, not repetitive, and differ from
@@ -540,7 +540,8 @@ def check(compose_text, env_text):
             ):
                 errors.append(f"{name}: must be https://host[:port] without a path or query")
         if name == APPATTEST_APP_ID_ENV:
-            items = [item.strip() for item in _unquoted(val).split(",") if item.strip()]
+            # parse_env_entries already stripped one surrounding quote pair (matching dotenv_parse).
+            items = [item.strip() for item in val.split(",") if item.strip()]
             if not items or any(not APPATTEST_APP_ID_RE.fullmatch(item) for item in items):
                 errors.append(f"{name}: must be a comma-separated list of <TEAMID>.<bundle.id> App IDs")
     if re.search(r"\$\{" + OPTIONAL_PAYOUT_TOKEN + r":-\}", compose_text):

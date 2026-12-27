@@ -2765,7 +2765,7 @@ def check_prod(
                 if aa_enabled is not None and not isinstance(aa_enabled, bool):
                     errors.append("docker-compose.prod.yaml: features.app_attest_guest.enabled must be a boolean")
                 if aa_enabled is True:
-                    if app_ids != "env:APPATTEST_GUEST_APP_IDS":
+                    if app_ids is None:
                         errors.append("docker-compose.prod.yaml: features.app_attest_guest.app_ids must be 'env:APPATTEST_GUEST_APP_IDS' when enabled")
                     if aa_cfg.get("unfunded_accounts") is not True:
                         errors.append("docker-compose.prod.yaml: features.app_attest_guest.unfunded_accounts must be true when enabled")

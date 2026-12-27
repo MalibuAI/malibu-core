@@ -30,15 +30,18 @@
  *                        GET https://cloud-api.phala.com/api/v1/cvms/<uuid>/attestation
  *                        (X-API-Key from PHALA_CLOUD_API_KEY or
  *                        ~/.phala-cloud/credentials.json, mode 0600; override path
- *                        with --phala-credentials-file).
+ *                        with --phala-credentials-file). Requires a present,
+ *                        self-consistent TDX quote in app_certificates.
  *   --target-file PATH   the same documents, saved byte for byte.
  *   --target-compose-hash HEX (check only) with --target-confinement-hash HEX or
  *                        --confinement-from-compose PATH.
  * --expect-instance-id HEX binds the document to one CVM (its dstack instance id).
  *
  * A deploy-safety check on the operator's own instance, not a trust decision:
- * the TDX quote signature is not verified here (the apps verify it). Publish
- * relies on verify_app_compose.py to tie the measurement to reviewed code.
+ * the TDX quote signature and certificate chain are not verified here (the
+ * apps verify the quote signature via DCAP). Quote/RTMR3/MRTD checks here are
+ * self-consistency checks against the fetched document. Publish relies on
+ * verify_app_compose.py to tie the measurement to reviewed code.
  *
  * Exit codes: 0 listed (or published and live), 1 internal error, 2 usage, 3 manifest fetch or
  * verify failure, 10 not listed, 11 revoked, 12 publish failed or not live in
@@ -71,7 +74,7 @@ const PHALA_CLOUD_API_ORIGIN = 'https://cloud-api.phala.com';
 const PHALA_API_VERSION = '2026-06-23';
 const PHALA_USER_AGENT = 'phala-cli/1.3.1';
 const PHALA_CVM_UUID_RE = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
-const PHALA_TOKEN_BAD_RE = /[\s\x00-\x1f\x7f]/;
+const PHALA_TOKEN_BAD_RE = /[^\x21-\x7e]/;
 /**
  * sha256 of the MalibuAI/malibu signing scripts that publish may run with the
  * release key. A change to either script there needs a reviewed bump here.
@@ -220,17 +223,30 @@ export function httpGet(url, { maxBytes = MAX_DOC_BYTES, timeoutMs = 20000, head
   });
 }
 
-function readFileBounded(label, p, maxBytes) {
+function readFileBounded(label, p, maxBytes, { requirePrivateMode = false, sizeErrorCode = EXIT.VERIFY } = {}) {
   let fd;
   try {
-    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     const st = fs.fstatSync(fd);
-    if (!st.isFile()) fail(EXIT.USAGE, `${label} must be a regular file`);
-    if (st.size > maxBytes) fail(EXIT.VERIFY, `${label} exceeds ${maxBytes} bytes`);
-    return fs.readFileSync(fd);
+    if (!st.isFile()) fail(EXIT.USAGE, `${label} must be a regular, non-symlink file`);
+    if (requirePrivateMode && (st.mode & 0o077) !== 0) {
+      fail(EXIT.USAGE, `${label} must not be readable by group or others (chmod 600)`);
+    }
+    if (st.size > maxBytes) fail(sizeErrorCode, `${label} exceeds ${maxBytes} bytes`);
+    const chunks = [];
+    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
+    let total = 0;
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, maxBytes + 1 - total), null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) fail(sizeErrorCode, `${label} exceeds ${maxBytes} bytes`);
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total);
   } catch (e) {
     if (e instanceof GateError) throw e;
-    fail(EXIT.USAGE, `${label} could not be read (regular, non-symlink file required)`);
+    fail(EXIT.USAGE, `${label} could not be read (regular, non-symlink${requirePrivateMode ? ', mode 0600' : ''} file required)`);
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -248,25 +264,11 @@ function loadPhalaApiToken(credentialsFile) {
   if (typeof envRaw === 'string' && envRaw.length > 0) {
     const token = envRaw.trim();
     if (!token) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must not be empty or whitespace');
-    if (PHALA_TOKEN_BAD_RE.test(token)) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must not contain whitespace or control characters');
+    if (PHALA_TOKEN_BAD_RE.test(token)) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must contain only printable ASCII characters without whitespace');
     return token;
   }
   const p = credentialsFile || path.join(os.homedir(), '.phala-cloud', 'credentials.json');
-  let fd;
-  let bytes;
-  try {
-    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) fail(EXIT.USAGE, 'Phala credentials file must be a regular, non-symlink file');
-    if ((st.mode & 0o077) !== 0) fail(EXIT.USAGE, 'Phala credentials file must not be readable by group or others (chmod 600)');
-    if (st.size > MAX_DOC_BYTES) fail(EXIT.USAGE, 'Phala credentials file is too large');
-    bytes = fs.readFileSync(fd);
-  } catch (e) {
-    if (e instanceof GateError) throw e;
-    fail(EXIT.USAGE, 'Phala credentials file could not be read (regular, non-symlink, mode 0600 file required)');
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
+  const bytes = readFileBounded('Phala credentials file', p, MAX_DOC_BYTES, { requirePrivateMode: true, sizeErrorCode: EXIT.USAGE });
   let doc;
   try {
     doc = parseJsonStrict(bytes.toString('utf8'));
@@ -277,9 +279,11 @@ function loadPhalaApiToken(credentialsFile) {
       || !Object.hasOwn(doc.profiles, doc.current_profile) || !isObj(doc.profiles[doc.current_profile])) {
     fail(EXIT.USAGE, 'Phala credentials file is missing profiles[current_profile]');
   }
-  const rawToken = doc.profiles[doc.current_profile].token;
-  if (typeof rawToken !== 'string') fail(EXIT.USAGE, 'Phala credentials file profile is missing token');
-  const token = rawToken.trim();
+  const profile = doc.profiles[doc.current_profile];
+  if (!Object.hasOwn(profile, 'token') || typeof profile.token !== 'string') {
+    fail(EXIT.USAGE, 'Phala credentials file profile is missing token');
+  }
+  const token = profile.token.trim();
   if (!token || PHALA_TOKEN_BAD_RE.test(token)) fail(EXIT.USAGE, 'Phala credentials file token is empty or contains invalid characters');
   return token;
 }
@@ -396,7 +400,7 @@ const tfail = (msg) => fail(EXIT.TARGET, msg);
 /** Decodes a dstack key-provider payload (hex of {"name":"kms","id":"<hex>"}) to its id, or ''. */
 function keyProviderId(payloadHex) {
   try {
-    const obj = JSON.parse(Buffer.from(payloadHex, 'hex').toString('utf8'));
+    const obj = parseJsonStrict(Buffer.from(payloadHex, 'hex').toString('utf8'));
     return isObj(obj) && obj.name === 'kms' && typeof obj.id === 'string' && /^[0-9a-f]+$/.test(obj.id) ? obj.id : '';
   } catch {
     return '';
@@ -413,9 +417,9 @@ export function replayRtmr3(eventLog) {
   let entries = eventLog;
   if (typeof entries === 'string') {
     try {
-      entries = JSON.parse(entries);
+      entries = parseJsonStrict(entries);
     } catch {
-      tfail('event_log is not valid JSON');
+      tfail('event_log is not valid strict JSON');
     }
   }
   if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_EVENT_LOG_ENTRIES) tfail('event_log must be a non-empty array');
@@ -517,12 +521,32 @@ function checkInstance(instanceId, expect) {
   if (instanceId !== expect) tfail(`the target document is from instance ${instanceId}, not the expected ${expect}`);
 }
 
+function checkPhalaQuote(rawQuote, tcb, replayedRtmr3) {
+  const quote = typeof rawQuote === 'string' && /^[0-9a-fA-F]+$/.test(rawQuote) && rawQuote.length % 2 === 0
+    ? Buffer.from(rawQuote, 'hex') : null;
+  if (!quote || quote.length < REPORT_DATA_OFFSET + 64) tfail('Phala Cloud CVM attestation quote is malformed');
+  const qm = (off) => quote.subarray(off, off + MEASUREMENT_BYTES).toString('hex');
+  const checks = [
+    ['mrtd', MRTD_OFFSET],
+    ['rtmr0', RTMR0_OFFSET],
+    ['rtmr1', RTMR0_OFFSET + 48],
+    ['rtmr2', RTMR0_OFFSET + 96],
+    ['rtmr3', RTMR3_OFFSET],
+  ];
+  for (const [k, off] of checks) {
+    if (lowerHex(tcb[k], HEX96) !== qm(off)) tfail(`Phala Cloud CVM attestation quote ${k.toUpperCase()} differs from tcb_info.${k}`);
+  }
+  if (replayedRtmr3 !== qm(RTMR3_OFFSET)) tfail('Phala Cloud CVM attestation event_log RTMR3 replay does not match the quote');
+}
+
 /**
- * Measures a target document (attestation bundle, Worker.Info, or app_compose).
- * With `reference`, checks app-id, key provider and image; with
- * `expectInstanceId`, requires the document to come from that instance.
+ * Measures a target document (attestation bundle, Worker.Info, Phala Cloud CVM
+ * attestation, or app_compose). With `reference`, checks app-id, key provider
+ * and image; with `expectInstanceId`, requires the document to come from that
+ * instance; with `expectKind === 'phala'`, requires the Phala Cloud attestation
+ * envelope; with `requireQuote`, requires a valid self-consistent TDX quote.
  */
-export function measureTarget(bytes, { reference = null, expectInstanceId = '' } = {}) {
+export function measureTarget(bytes, { reference = null, expectInstanceId = '', expectKind = null, requireQuote = false } = {}) {
   if (bytes.length > MAX_ATTESTATION_BYTES) tfail('target document is too large');
   let doc;
   try {
@@ -531,6 +555,10 @@ export function measureTarget(bytes, { reference = null, expectInstanceId = '' }
     tfail(`target document is not strict JSON: ${e.message}`);
   }
   if (!isObj(doc)) tfail('target document must be a JSON object');
+
+  if (expectKind === 'phala' && !isObj(doc.tcb_info)) {
+    tfail('Phala Cloud CVM attestation response is missing tcb_info object');
+  }
 
   if ('quote' in doc && 'event_log' in doc) {
     if (doc.attested !== true) tfail('attestation bundle is not attested');
@@ -585,7 +613,7 @@ export function measureTarget(bytes, { reference = null, expectInstanceId = '' }
   }
 
   if (isObj(doc.tcb_info)) {
-    if (doc.is_online !== undefined && doc.is_online !== true) tfail('Phala Cloud CVM attestation reports the CVM is not online');
+    if (doc.is_online !== true) tfail('Phala Cloud CVM attestation must report is_online: true');
     if (doc.error !== undefined && doc.error !== null && doc.error !== '') tfail('Phala Cloud CVM attestation reported an error');
     const tcb = doc.tcb_info;
     if (typeof tcb.app_compose !== 'string') tfail('Phala Cloud CVM attestation tcb_info has no app_compose');
@@ -605,37 +633,42 @@ export function measureTarget(bytes, { reference = null, expectInstanceId = '' }
       tfail('Phala Cloud CVM attestation instance_id differs from its event log');
     }
     checkInstance(instanceId, expectInstanceId);
-    if (doc.app_id !== undefined && doc.app_id !== null && log.appId && lowerHex(doc.app_id, HEX40) !== log.appId) {
+    if (doc.app_id !== undefined && doc.app_id !== null && (!log.appId || lowerHex(doc.app_id, HEX40) !== log.appId)) {
       tfail('Phala Cloud CVM attestation app_id differs from its event log');
     }
-    if (Array.isArray(doc.app_certificates) && doc.app_certificates.length > 0 && isObj(doc.app_certificates[0])) {
-      const cert0 = doc.app_certificates[0];
-      if (cert0.app_id !== undefined && cert0.app_id !== null && log.appId && lowerHex(cert0.app_id, HEX40) !== log.appId) {
-        tfail('Phala Cloud CVM attestation app_certificates[0].app_id differs from its event log');
-      }
-      if (cert0.quote !== undefined && cert0.quote !== null && cert0.quote !== '') {
-        const quote = typeof cert0.quote === 'string' && /^[0-9a-fA-F]+$/.test(cert0.quote) && cert0.quote.length % 2 === 0
-          ? Buffer.from(cert0.quote, 'hex') : null;
-        if (!quote || quote.length < REPORT_DATA_OFFSET + 64) tfail('Phala Cloud CVM attestation quote is malformed');
-        const qm = (off) => quote.subarray(off, off + MEASUREMENT_BYTES).toString('hex');
-        const checks = [
-          ['mrtd', MRTD_OFFSET],
-          ['rtmr0', RTMR0_OFFSET],
-          ['rtmr1', RTMR0_OFFSET + 48],
-          ['rtmr2', RTMR0_OFFSET + 96],
-          ['rtmr3', RTMR3_OFFSET],
-        ];
-        for (const [k, off] of checks) {
-          if (lowerHex(tcb[k], HEX96) !== qm(off)) tfail(`Phala Cloud CVM attestation quote ${k.toUpperCase()} differs from tcb_info.${k}`);
+    let hasQuote = false;
+    if (doc.app_certificates !== undefined && doc.app_certificates !== null) {
+      if (!Array.isArray(doc.app_certificates)) tfail('Phala Cloud CVM attestation app_certificates must be an array');
+      if (doc.app_certificates.length > 0) {
+        for (let i = 0; i < doc.app_certificates.length; i++) {
+          const cert = doc.app_certificates[i];
+          if (!isObj(cert)) tfail(`Phala Cloud CVM attestation app_certificates[${i}] must be an object`);
+          if (cert.app_id !== undefined && cert.app_id !== null && (!log.appId || lowerHex(cert.app_id, HEX40) !== log.appId)) {
+            tfail(`Phala Cloud CVM attestation app_certificates[${i}].app_id differs from its event log`);
+          }
+          if (cert.quote !== undefined && cert.quote !== null) {
+            checkPhalaQuote(cert.quote, tcb, log.rtmr3);
+            hasQuote = true;
+          }
         }
-        if (log.rtmr3 !== qm(RTMR3_OFFSET)) tfail('Phala Cloud CVM attestation event_log RTMR3 replay does not match the quote');
+        const hasPositions = doc.app_certificates.some((c) => c.position_in_chain !== undefined && c.position_in_chain !== null);
+        if (hasPositions) {
+          const leaves = doc.app_certificates.filter((c) => c.position_in_chain === 0);
+          if (leaves.length !== 1) tfail('Phala Cloud CVM attestation app_certificates must contain exactly one entry with position_in_chain 0');
+          if (requireQuote && (leaves[0].quote === undefined || leaves[0].quote === null)) {
+            tfail('Phala Cloud CVM attestation leaf certificate is missing a TDX quote');
+          }
+        } else if (requireQuote && (doc.app_certificates[0].quote === undefined || doc.app_certificates[0].quote === null)) {
+          tfail('Phala Cloud CVM attestation leaf certificate is missing a TDX quote');
+        }
       }
     }
+    if (requireQuote && !hasQuote) tfail('Phala Cloud CVM attestation is missing a TDX quote in app_certificates');
     const image = ['mrtd', 'rtmr0', 'rtmr1', 'rtmr2'].every((k) => lowerHex(tcb[k], HEX96))
       ? { mrtd: tcb.mrtd.toLowerCase(), rtmr0: tcb.rtmr0.toLowerCase(), rtmr1: tcb.rtmr1.toLowerCase(), rtmr2: tcb.rtmr2.toLowerCase() } : null;
     // Identity comes from measured events only, never from the document's own fields.
     checkIdentity({ appId: log.appId, keyProviderId: log.keyProviderId, image }, reference);
-    return { ...out, instanceId };
+    return { ...out, instanceId, hasQuote };
   }
 
   if (typeof doc.docker_compose_file === 'string') {
@@ -668,9 +701,8 @@ async function measure(opts, timeoutMs) {
     return measureTarget(bytes, mopts);
   }
   if (opts.targetPhalaCvmId) {
-    const baseRaw = opts.testPhalaApiBaseUrl || PHALA_CLOUD_API_ORIGIN;
-    const baseUrl = checkUrl('--test-phala-api-base-url', baseRaw);
-    const isProdOrigin = baseUrl.origin === PHALA_CLOUD_API_ORIGIN;
+    const baseUrl = opts.testPhalaApiBaseUrl ? checkUrl('--test-phala-api-base-url', opts.testPhalaApiBaseUrl) : new URL(PHALA_CLOUD_API_ORIGIN);
+    const isProdOrigin = !opts.testPhalaApiBaseUrl && baseUrl.origin === PHALA_CLOUD_API_ORIGIN;
     const isLoopbackTest = Boolean(opts.testPhalaApiBaseUrl) && opts.manifestLoopback && baseUrl.protocol === 'http:' && isLoopbackHost(baseUrl.hostname);
     if (!isProdOrigin && !isLoopbackTest) fail(EXIT.USAGE, 'refusing to send Phala Cloud API key to an unexpected origin');
     const u = new URL(`/api/v1/cvms/${opts.targetPhalaCvmId}/attestation`, baseUrl.origin);
@@ -694,7 +726,7 @@ async function measure(opts, timeoutMs) {
       if (e instanceof GateError && e.code === EXIT.VERIFY) throw new GateError(EXIT.TARGET, `target: ${e.message}`);
       throw e;
     }
-    return measureTarget(bytes, mopts);
+    return measureTarget(bytes, { ...mopts, expectKind: 'phala', requireQuote: true });
   }
   if (opts.targetFile) {
     let bytes;
@@ -813,6 +845,9 @@ export async function runPublish(opts, log) {
   log(first.message);
   const { target, manifest: live, revoked } = first;
   if (!target.appCompose) fail(EXIT.USAGE, 'publish needs the app_compose document: use the guest agent Worker.Info or Phala Cloud CVM attestation');
+  if (target.source === 'Phala Cloud CVM attestation' && !target.hasQuote) {
+    fail(EXIT.TARGET, 'publish requires a present, self-consistent TDX quote in Phala Cloud CVM attestation');
+  }
 
   const env = childEnv();
   // 1. The measured app_compose must be the reviewed deployment of --commit.

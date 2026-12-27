@@ -427,11 +427,17 @@ class PhalaCvmAttestationTest(unittest.TestCase):
         proto_profile.write_text(json.dumps({"current_profile": "__proto__", "profiles": {"prod": {"token": self.token}}}))
         proto_profile.chmod(0o600)
         self.assertEqual(self.run_gate("--phala-credentials-file", str(proto_profile)).returncode, 2)
-        for bad_tok in ("tok\nheader", "tok with space", "   "):
+        for bad_tok in ("tok\nheader", "tok with space", "   ", "tok\u0085x", "tok\u200bx"):
             with self.subTest(bad_tok=bad_tok):
                 proc = self.run_gate(env={"PHALA_CLOUD_API_KEY": bad_tok})
                 self.assertEqual(proc.returncode, 2)
                 self.assertNotIn("tok", proc.stderr)
+        # FIFO credentials file must fail fast (O_NONBLOCK), never hang.
+        fifo = self.tmp / "creds.fifo"
+        os.mkfifo(fifo)
+        fifo.chmod(0o600)
+        proc = self.run_gate("--phala-credentials-file", str(fifo))
+        self.assertEqual(proc.returncode, 2)
         # --phala-credentials-file without --target-phala-cvm-id
         info, _ = worker_info()
         info_path = self.tmp / "info.json"
@@ -465,12 +471,16 @@ class PhalaCvmAttestationTest(unittest.TestCase):
             self.assertEqual(proc.returncode, expect_rc, proc.stderr + proc.stdout)
             return proc
 
-        # Offline / error
+        # Offline / missing is_online / error
         d = json.loads(json.dumps(base)); d["is_online"] = False; check_doc(d)
+        d = json.loads(json.dumps(base)); del d["is_online"]; check_doc(d)
         d = json.loads(json.dumps(base)); d["error"] = "cvm unavailable"; check_doc(d)
+        for bad_err in ({}, [], False, 0):
+            with self.subTest(bad_err=bad_err):
+                d = json.loads(json.dumps(base)); d["error"] = bad_err; check_doc(d)
         # Instance id mismatch
         d = json.loads(json.dumps(base)); d["instance_id"] = "ab" * 20; check_doc(d)
-        # app_id mismatch (top-level and cert0)
+        # app_id mismatch (top-level and cert0, and when event_log lacks app-id)
         d = json.loads(json.dumps(base)); d["app_id"] = "12" * 20; check_doc(d)
         d = json.loads(json.dumps(base)); d["app_certificates"][0]["app_id"] = "12" * 20; check_doc(d)
         # compose_hash mismatch
@@ -483,23 +493,44 @@ class PhalaCvmAttestationTest(unittest.TestCase):
         # Tampered rtmr0 / mrtd (fails quote check with 14)
         d = json.loads(json.dumps(base)); d["tcb_info"]["rtmr0"] = "56" * 48; check_doc(d)
         d = json.loads(json.dumps(base)); d["tcb_info"]["mrtd"] = "34" * 48; check_doc(d)
-        # Tampered rtmr0 / mrtd without quote (fails identity check with 15)
+        # Missing quote via --target-phala-cvm-id fails closed (14)
         att_no_quote, compose_nq = phala_cvm_attestation(mrtd="34" * 48, include_quote=False)
         self.fx.publish([release(compose_nq)])
         self.fx.extra[self.API_PATH] = att_no_quote
-        self.assertEqual(self.run_gate("--phala-credentials-file", str(self.creds)).returncode, 15)
+        self.assertEqual(self.run_gate("--phala-credentials-file", str(self.creds)).returncode, 14)
+        # --target-file without quote still reaches identity check (15) on check
+        nq_path = self.tmp / "phala-no-quote.json"
+        nq_path.write_bytes(att_no_quote)
+        proc = subprocess.run(["node", str(HELPER), "check", "--manifest-url", self.fx.manifest_url,
+                               "--target-file", str(nq_path), "--reference", str(REFERENCE_PATH),
+                               *self.fx.helper_keys()], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 15, proc.stderr + proc.stdout)
         # Restore valid manifest
         self.fx.publish([release(self.compose)])
-        # Malformed quote
+        # Non-Phala shapes returned by the Phala endpoint fail closed (14)
+        raw_compose = app_compose_bytes()
+        self.fx.extra[self.API_PATH] = raw_compose
+        self.assertEqual(self.run_gate("--phala-credentials-file", str(self.creds)).returncode, 14)
+        wi, _ = worker_info()
+        self.fx.extra[self.API_PATH] = wi
+        self.assertEqual(self.run_gate("--phala-credentials-file", str(self.creds)).returncode, 14)
+        # app_certificates structural checks and reordered chain
+        d = json.loads(json.dumps(base)); d["app_certificates"] = {}; check_doc(d)
+        d = json.loads(json.dumps(base)); d["app_certificates"] = []; check_doc(d)
+        d = json.loads(json.dumps(base)); d["app_certificates"] = [None, base["app_certificates"][0]]; check_doc(d)
+        d = json.loads(json.dumps(base)); d["app_certificates"] = [base["app_certificates"][0], {**base["app_certificates"][0]}]; check_doc(d)
+        d = json.loads(json.dumps(base)); d["app_certificates"] = [{"position_in_chain": 1, "is_ca": True}, base["app_certificates"][0]]; check_doc(d, 0)
+        d = json.loads(json.dumps(base)); d["app_certificates"] = [base["app_certificates"][0], {"position_in_chain": 1, "is_ca": True, "app_id": "12" * 20}]; check_doc(d)
+        # Empty / malformed quote
+        d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = ""; check_doc(d)
         d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = "zzzz"; check_doc(d)
         d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = "00" * 100; check_doc(d)
-        # Mismatched quote MRTD / RTMR3
-        q = bytearray(bytes.fromhex(base["app_certificates"][0]["quote"]))
-        q[48 + 136] ^= 0xff
-        d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = bytes(q).hex(); check_doc(d)
-        q = bytearray(bytes.fromhex(base["app_certificates"][0]["quote"]))
-        q[48 + 472] ^= 0xff
-        d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = bytes(q).hex(); check_doc(d)
+        # Mismatched quote MRTD / RTMR1 / RTMR2 / RTMR3
+        for off in (48 + 136, 48 + 328 + 48, 48 + 328 + 96, 48 + 472):
+            with self.subTest(quote_off=off):
+                q = bytearray(bytes.fromhex(base["app_certificates"][0]["quote"]))
+                q[off] ^= 0xff
+                d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = bytes(q).hex(); check_doc(d)
 
     def test_publish_with_phala_cvm_id_does_not_leak_token_to_children(self) -> None:
         self.fx.publish([release("ab" * 32)])

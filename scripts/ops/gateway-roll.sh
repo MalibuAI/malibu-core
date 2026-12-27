@@ -335,8 +335,8 @@ while [[ $# -gt 0 ]]; do
     --skip-public-check) skip_public_check=true; shift ;;
     --dry-run) dry_run=true; shift ;;
     --target-attestation-url) require_value "$#" "$1"; target_attestation_url="$2"; shift 2 ;;
-    --target-phala-cvm-id) require_value "$#" "$1"; target_phala_cvm_id="$2"; shift 2 ;;
-    --phala-credentials-file) require_value "$#" "$1"; phala_credentials_file="$2"; shift 2 ;;
+    --target-phala-cvm-id) require_value "$#" "$1"; [[ -n "$2" ]] || die "$1 requires a non-empty value"; target_phala_cvm_id="$2"; shift 2 ;;
+    --phala-credentials-file) require_value "$#" "$1"; [[ -n "$2" ]] || die "$1 requires a non-empty value"; phala_credentials_file="$2"; shift 2 ;;
     --target-attestation-file) require_value "$#" "$1"; target_attestation_file="$2"; shift 2 ;;
     --target-compose-hash) require_value "$#" "$1"; target_compose_hash="$2"; shift 2 ;;
     --target-confinement-hash) require_value "$#" "$1"; target_confinement_hash="$2"; shift 2 ;;
@@ -384,7 +384,7 @@ fi
 if [[ -n "$target_phala_cvm_id" ]]; then
   [[ "$target_phala_cvm_id" =~ ^([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$ ]] \
     || die "--target-phala-cvm-id must be a UUID (32 hex digits, with or without hyphens)"
-  target_phala_cvm_id="$(printf '%s' "$target_phala_cvm_id" | tr -d '-' | tr '[:upper:]' '[:lower:]')"
+  target_phala_cvm_id="$(printf '%s' "$target_phala_cvm_id" | tr -d '-' | LC_ALL=C tr '[:upper:]' '[:lower:]')"
 fi
 target_sources=0
 [[ -z "$target_attestation_url" ]] || target_sources=$((target_sources + 1))
@@ -437,9 +437,15 @@ case "$mode" in
     fi
     ;;
   deploy-prod)
-    [[ -z "$target_compose_hash$target_attestation_file" ]] || die "--mode deploy-prod measures the deployed CVM after the deploy: give --target-attestation-url, --target-phala-cvm-id (or a --standby-url it can be derived from)"
+    [[ -z "$target_compose_hash$target_attestation_file" ]] || die "--mode deploy-prod measures the deployed CVM after the deploy: give --target-attestation-url or --target-phala-cvm-id (or a --standby-url it can be derived from)"
     if [[ ( -n "$target_attestation_url" || -n "$target_phala_cvm_id" ) && -z "$expect_instance_id" ]]; then
       die "--mode deploy-prod needs --standby-instance-id with --target-attestation-url or --target-phala-cvm-id"
+    fi
+    if [[ -n "$target_phala_cvm_id" && "$prod_cvm_id" =~ ^([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$ ]]; then
+      prod_cvm_norm="$(printf '%s' "$prod_cvm_id" | tr -d '-' | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+      if [[ "$prod_cvm_norm" != "$target_phala_cvm_id" ]]; then
+        die "--target-phala-cvm-id ($target_phala_cvm_id) differs from --prod-cvm-id ($prod_cvm_id); refusing to deploy one CVM and measure another"
+      fi
     fi
     ;;
 esac
@@ -638,7 +644,9 @@ load_key key_transition_standby --standby-operator-key-file "$standby_operator_k
 # Child processes never need these.
 phala_cloud_api_key="${PHALA_CLOUD_API_KEY:-}"
 unset GATEWAY_OPERATOR_KEY GATEWAY_REPLICATION_KEY GATEWAY_ADMIN_READ_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY PHALA_CLOUD_API_KEY
-scrub_env=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY -u PHALA_CLOUD_API_KEY)
+scrub_env_base=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY)
+scrub_env=("${scrub_env_base[@]}" -u PHALA_CLOUD_API_KEY)
+scrub_node_env=(-u NODE_OPTIONS -u NODE_TLS_REJECT_UNAUTHORIZED -u NODE_USE_ENV_PROXY -u NODE_EXTRA_CA_CERTS -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy)
 
 # call_keys SCOPE TARGET prints "class key" lines, in the order they are
 # tried: the key of the call's own class for that target, then the target's
@@ -1095,11 +1103,12 @@ run_enclave_gate() {
   [[ -z "${GATEWAY_ROLL_TEST_SIGNER_PINS:-}" ]] || args+=(--test-signer-pins "$GATEWAY_ROLL_TEST_SIGNER_PINS")
   [[ -z "${GATEWAY_ROLL_TEST_APP_COMPOSE_VERIFIER:-}" ]] || args+=(--test-app-compose-verifier "$GATEWAY_ROLL_TEST_APP_COMPOSE_VERIFIER")
   [[ -z "$target_phala_cvm_id" || -z "${GATEWAY_ROLL_TEST_PHALA_API_BASE_URL:-}" ]] || args+=(--test-phala-api-base-url "$GATEWAY_ROLL_TEST_PHALA_API_BASE_URL")
-  local -a gate_env=("${scrub_env[@]}")
+  # Pass PHALA_CLOUD_API_KEY via shell env prefix (envp), never as an env argv argument.
   if [[ -n "$target_phala_cvm_id" && -n "$phala_cloud_api_key" ]]; then
-    gate_env+=("PHALA_CLOUD_API_KEY=$phala_cloud_api_key")
+    PHALA_CLOUD_API_KEY="$phala_cloud_api_key" env "${scrub_env_base[@]}" "${scrub_node_env[@]}" "$node_bin" "$script_dir/enclave_release_gate.mjs" "${args[@]}" "$@"
+  else
+    env "${scrub_env[@]}" "${scrub_node_env[@]}" "$node_bin" "$script_dir/enclave_release_gate.mjs" "${args[@]}" "$@"
   fi
-  env "${gate_env[@]}" "$node_bin" "$script_dir/enclave_release_gate.mjs" "${args[@]}" "$@"
 }
 
 print_publish_hint() {
@@ -1174,6 +1183,7 @@ report_deployed_target() {
       fi
       printf '[gateway-roll] CRITICAL: the deployed CVM runs a compose_hash that is REVOKED in the signed deny list; pinned apps refuse it\n' >&2
       ;;
+    2) die "could not run the enclave release manifest check (usage or credentials error, rc=2)" ;;
     15) printf '[gateway-roll] WARNING: the deployed CVM has a different app-id, KMS or dstack image than the reference; pinned apps need an app update before a switch\n' >&2 ;;
     *) printf '[gateway-roll] WARNING: could not check the deployed CVM against the release manifest (rc=%s); run --mode manifest-check before --mode switch\n' "$rc" >&2 ;;
   esac

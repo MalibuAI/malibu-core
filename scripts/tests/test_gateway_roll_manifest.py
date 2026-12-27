@@ -69,10 +69,13 @@ class RollModesTest(unittest.TestCase):
             (["--mode", "manifest-publish", "--target-attestation-url", "https://x.example/prpc/Worker.Info", "--to-ref", "HEAD"], "needs the standby's dstack instance id"),
             (["--mode", "deploy-prod", "--target-attestation-file", "/nonexistent"], "measures the deployed CVM"),
             (["--mode", "manifest-check", "--target-phala-cvm-id", "not-a-uuid"], "must be a UUID"),
+            (["--mode", "manifest-check", "--target-phala-cvm-id", ""], "requires a non-empty value"),
+            (["--mode", "manifest-check", "--target-phala-cvm-id", "01234567-89ab-cdef-0123-456789abcdef", "--phala-credentials-file", ""], "requires a non-empty value"),
             (["--mode", "manifest-check", *self.target, "--target-phala-cvm-id", "01234567-89ab-cdef-0123-456789abcdef"], "give only one of"),
             (["--mode", "manifest-check", *self.target, "--phala-credentials-file", "/tmp/c.json"], "--phala-credentials-file goes with --target-phala-cvm-id"),
             (["--mode", "roll", "--target-phala-cvm-id", "01234567-89ab-cdef-0123-456789abcdef"], "used only with --mode preflight"),
             (["--mode", "manifest-publish", "--target-phala-cvm-id", "01234567-89ab-cdef-0123-456789abcdef", "--to-ref", "HEAD"], "needs the standby's dstack instance id"),
+            (["--mode", "deploy-prod", "--prod-cvm-id", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "--target-phala-cvm-id", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "--standby-instance-id", INSTANCE], "differs from --prod-cvm-id"),
         ]
         for args, msg in cases:
             with self.subTest(args=args):
@@ -360,18 +363,29 @@ echo https://github.com/MalibuAI/malibu/pull/999
             self.assertNotIn(token, proc.stdout + proc.stderr)
 
             # switch --dry-run with <instance-id>-8080 standby-url and --target-phala-cvm-id
+            # Also verify Node runtime/TLS/proxy env vars are scrubbed before calling node.
             repl_key = root / "repl.key"
             repl_key.write_text("r" * 40 + "\n")
+            node_env = root / "node.env"
+            node_wrap = root / "node-wrap"
+            node_wrap.write_text(f"#!/usr/bin/env bash\nenv > '{node_env}'\nexec node \"$@\"\n")
+            node_wrap.chmod(0o755)
             proc = self.run_roll("--mode", "switch",
                                  "--primary-url", "https://primary.example.test",
                                  "--primary-instance-url", f"https://{'ab' * 20}-8080.example.test",
                                  "--standby-url", f"https://{INSTANCE}-8080.example.test",
                                  "--replication-key-file", str(repl_key),
                                  "--target-phala-cvm-id", cvm_uuid,
-                                 "--dry-run", env=base_env)
+                                 "--node-bin", str(node_wrap),
+                                 "--dry-run",
+                                 env={**base_env, "NODE_TLS_REJECT_UNAUTHORIZED": "0", "NODE_OPTIONS": "--require /nonexistent"})
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertIn("gate passed for --mode switch", proc.stdout)
             self.assertNotIn(token, proc.stdout + proc.stderr)
+            dumped_node_env = node_env.read_text()
+            self.assertIn(f"PHALA_CLOUD_API_KEY={token}", dumped_node_env)
+            self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", dumped_node_env)
+            self.assertNotIn("NODE_OPTIONS", dumped_node_env)
 
             # switch rejects missing instance binding when standby-url is not <instance-id>-8080
             proc = self.run_roll("--mode", "switch",
@@ -416,7 +430,7 @@ echo https://github.com/MalibuAI/malibu/pull/992
                 "#!/usr/bin/env bash\n"
                 f"env >> '{phala_env}'\n"
                 "if [[ \"$1 $2\" == 'cvms get' ]]; then\n"
-                f"  printf '%s\\n' '{json.dumps({'id': 'cvm-standby-12345', 'instance_id': INSTANCE})}'\n"
+                f"  printf '%s\\n' '{json.dumps({'id': cvm_uuid, 'instance_id': INSTANCE})}'\n"
                 "  exit 0\nfi\n")
             phala.chmod(0o755)
             key = root / "monitor.key"
@@ -437,7 +451,7 @@ echo https://github.com/MalibuAI/malibu/pull/992
             self.addCleanup(srv.server_close)
             self.addCleanup(srv.shutdown)
             policy_path = _stand_in_policy_path(root)
-            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", "cvm-standby-12345",
+            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", cvm_uuid,
                                  "--prod-env", str(env_file), "--phala-bin", str(phala),
                                  "--standby-url", f"http://127.0.0.1:{srv.server_port}",
                                  "--standby-monitor-key-file", str(key),
@@ -450,7 +464,7 @@ echo https://github.com/MalibuAI/malibu/pull/992
             self.assertNotIn("PHALA_CLOUD_API_KEY", phala_env.read_text())
 
             # deploy-prod dry-run mentions Phala Cloud CVM attestation
-            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", "cvm-standby-12345",
+            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", cvm_uuid,
                                  "--prod-env", str(env_file),
                                  "--standby-url", f"https://{INSTANCE}-8080.example.test",
                                  "--target-phala-cvm-id", cvm_uuid, "--dry-run",

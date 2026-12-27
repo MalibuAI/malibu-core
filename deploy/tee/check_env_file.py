@@ -170,9 +170,10 @@ def check_sealed_routes_in_policy(policy, env):
 
 
 def relay_env_value(env, name):
-    """A relay value as the gateway receives it. parse_env applies the Compose
-    env-file rule (one pair of surrounding quotes removed, an unquoted " #"
-    starts a comment), and Compose passes the result to the gateway as is.
+    """A relay value as the gateway receives it. Within the strict subset
+    env_syntax_errors enforces, parse_env reads a value as the deploy tooling
+    does (one pair of surrounding quotes removed, an unquoted " #" starts a
+    comment), and it reaches the gateway as is.
     The per-file checks, the comparison and the fingerprint all use this."""
     return env.get(name, "")
 
@@ -319,12 +320,15 @@ def check_same_relay_ref(env_texts):
     normalized relay bases. Returns (fingerprint or None, errors); never
     returns a secret."""
     errors, digests, bases = [], set(), set()
-    for text in env_texts:
+    for n, text in enumerate(env_texts, 1):
+        errors += [f"env file {n}: {e}" for e in env_syntax_errors(text)]
         env = parse_env(text)
         secret = relay_env_value(env, OPTIONAL_RELAY_BUYER_REF_SECRET)
         digests.add(hashlib.sha256(secret.encode()).hexdigest() if secret else "")
         raw = relay_env_value(env, OPTIONAL_RELAY_BASE_URLS)
         bases.add(frozenset(_normalize_video_base(p) for p in raw.split(",") if p.strip()))
+    if errors:
+        return None, errors
     if len(digests) > 1:
         if "" in digests:
             errors.append(f"{OPTIONAL_RELAY_BUYER_REF_SECRET}: set in some gateway env files but not all; "
@@ -365,6 +369,48 @@ def check_models_fragment(env, *, check_sealed_routes=True):
             errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the TEE env is its only source); config-init refuses it")
     if check_sealed_routes and any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: every ehbp_upstream_url must be http://127.0.0.1:18443; config-init refuses it")
+    return errors
+
+
+ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]*\s*=")
+# Characters that some readers take as a line break and others do not (or
+# that have no business in an env file): refused anywhere.
+ENV_BAD_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029`]")
+
+
+def env_syntax_errors(text):
+    """The strict env-file subset every TEE env file must stay within, so the
+    deploy tooling (phala's dotenv reader) and this checker read the same
+    values: KEY=VALUE lines (optionally `export KEY=VALUE`), comments and
+    blank lines; CRLF line ends are accepted when every line uses them. No
+    `KEY: VALUE` lines, no control characters (form feed, vertical tab,
+    NEL, U+2028/2029, stray CR), no backticks, no quote left open at the end
+    of its line (no multi-line values) and no key set twice. Errors name the
+    line number or key only, never a value."""
+    errors = []
+    lines = text.split("\n")
+    if any(l.endswith("\r") for l in lines[:-1]) and all(l.endswith("\r") for l in lines if l):
+        lines = [l[:-1] if l.endswith("\r") else l for l in lines]
+    seen, dups = set(), []
+    for i, line in enumerate(lines, 1):
+        if ENV_BAD_CHARS_RE.search(line):
+            errors.append(f"line {i}: control character or backtick (refused in TEE env files)")
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not ENV_LINE_RE.match(line):
+            errors.append(f"line {i}: not a KEY=VALUE line")
+            continue
+        k, v = line.split("=", 1)
+        k = re.sub(r"^\s*export\s+", "", k).strip()
+        v = v.strip()
+        if v[:1] in ("'", '"') and v.find(v[0], 1) < 0:
+            errors.append(f"line {i}: quote not closed on the same line")
+        if k in seen and k not in dups:
+            dups.append(k)
+        seen.add(k)
+    errors += [f"{k}: duplicate key in env file" for k in dups]
     return errors
 
 
@@ -412,16 +458,12 @@ def check(compose_text, env_text):
     required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):?\?[^}]*\}", compose_text)))
     entries = parse_env_entries(env_text)
     env = {}
-    errors = []
+    errors = env_syntax_errors(env_text)
     forbidden_seen = set()
-    dup_seen = set()
     for k, v in entries:
         if k in FORBIDDEN_TEE_ENVS and k not in forbidden_seen:
             forbidden_seen.add(k)
             errors.append(f"{k}: forbidden in TEE env files (use peer-key-init and MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE)")
-        if k in env and k not in dup_seen:
-            dup_seen.add(k)
-            errors.append(f"{k}: duplicate key in env file")
         env[k] = v
     for name in required:
         val = env.get(name, "")
@@ -472,14 +514,21 @@ def check(compose_text, env_text):
 
 def main(argv):
     if len(argv) == 3 and argv[1] == "--sets-relay-ref":
-        with open(argv[2], encoding="utf-8") as f:
-            env = parse_env(f.read())
+        # Exit 0: a relay value is set; 1: none is; 2: the file is refused.
+        with open(argv[2], encoding="utf-8", newline="") as f:
+            text = f.read()
+        syntax = env_syntax_errors(text)
+        for e in syntax:
+            print(f"check_env_file: {e}", file=sys.stderr)
+        if syntax:
+            return 2
+        env = parse_env(text)
         names = (OPTIONAL_RELAY_BASE_URLS, OPTIONAL_RELAY_BUYER_REF_SECRET)
         return 0 if any(relay_env_value(env, n).strip() for n in names) else 1
     if len(argv) >= 4 and argv[1] == "--same-relay-ref":
         texts = []
         for path in argv[2:]:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8", newline="") as f:
                 texts.append(f.read())
         fingerprint, errors = check_same_relay_ref(texts)
         for e in errors:
@@ -497,7 +546,7 @@ def main(argv):
         return 2
     with open(argv[1], encoding="utf-8") as f:
         compose_text = f.read()
-    with open(argv[2], encoding="utf-8") as f:
+    with open(argv[2], encoding="utf-8", newline="") as f:
         env_text = f.read()
     required, errors = check(compose_text, env_text)
     for e in errors:

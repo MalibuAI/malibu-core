@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -560,5 +561,29 @@ func TestVideoCreateBodyOfExactlyThePlainLimit(t *testing.T) {
 	}
 	if rec := vr.create(body + " "); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("one byte over: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Only the validated image is served: a second image appended after the
+// first is not stored, and Content-Length matches the bytes kept.
+func TestVideoStartFrameServesOnlyTheFirstImage(t *testing.T) {
+	small := pngOfSize(t, 8, 8)
+	small2 := jpegOfSize(t, 64, 48)
+	for name, c := range map[string]struct{ upload, want []byte }{
+		"PNG then a large PNG":           {append(append([]byte(nil), small...), pngOfSize(t, 4097, 16)...), small},
+		"JPEG, a stray byte, large JPEG": {append(append(append([]byte(nil), small2...), 0x01), jpegOfSize(t, 4200, 16)...), small2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			vr := inputRefRig(t, "")
+			rec := vr.createWithFrame(t, c.upload)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+			}
+			got := vr.fetchFrame(vr.up.creates[0]["input_reference"])
+			if got.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), c.want) ||
+				got.Header().Get("Content-Length") != strconv.Itoa(len(c.want)) {
+				t.Fatalf("served %d bytes (Content-Length %s), want %d", got.Body.Len(), got.Header().Get("Content-Length"), len(c.want))
+			}
+		})
 	}
 }

@@ -399,41 +399,40 @@ func readInputRefChunks(r io.Reader) (chunks [][]byte, size int64, tooLarge bool
 
 // sniffImageChunks is sniffImage over a chunked frame (see sniffStartFrame).
 func sniffImageChunks(chunks [][]byte) (ct string, width, height int, ok bool) {
-	ct, width, height, err := sniffStartFrame(chunks)
+	ct, width, height, _, err := sniffStartFrame(chunks)
 	return ct, width, height, err == nil
 }
 
 // sniffStartFrame sniffs a chunked start frame and walks its structure
-// (frameDimensions). The width and height it reports are the largest any
-// decoder could take from the file, which the pixel cap applies to. It
-// returns errFrameAnimated for an animated image and errFrameInvalid for
-// anything else it refuses.
-func sniffStartFrame(chunks [][]byte) (ct string, width, height int, err error) {
+// (frameDimensions), so the size it reports is the one every decoder sees.
+// It returns the frame cut to its validated image (see frameDimensions),
+// which is what must be stored and served. It returns errFrameAnimated for
+// an animated image and errFrameInvalid for anything else it refuses.
+func sniffStartFrame(chunks [][]byte) (ct string, width, height int, frame [][]byte, err error) {
 	if len(chunks) == 0 {
-		return "", 0, 0, errFrameInvalid
+		return "", 0, 0, nil, errFrameInvalid
 	}
 	head := chunks[0]
 	ct = http.DetectContentType(head)
 	switch ct {
 	case "image/png", "image/jpeg":
-		w, h, mw, mh, err := frameDimensions(ct, chunks)
-		if err != nil {
-			return "", 0, 0, err
-		}
-		cfg, _, derr := image.DecodeConfig(chunksReader(chunks))
-		if derr != nil || cfg.Width != w || cfg.Height != h {
-			return "", 0, 0, errFrameInvalid
-		}
-		return ct, mw, mh, nil
 	case "image/webp":
 		if _, ok := sniffImage(head); !ok {
-			return "", 0, 0, errFrameInvalid
+			return "", 0, 0, nil, errFrameInvalid
 		}
-		_, _, mw, mh, err := frameDimensions(ct, chunks)
-		if err != nil {
-			return "", 0, 0, err
-		}
-		return ct, mw, mh, nil
+	default:
+		return "", 0, 0, nil, errFrameInvalid
 	}
-	return "", 0, 0, errFrameInvalid
+	w, h, n, err := frameDimensions(ct, chunks)
+	if err != nil {
+		return "", 0, 0, nil, err
+	}
+	frame = truncateChunks(chunks, n)
+	if ct != "image/webp" {
+		cfg, _, derr := image.DecodeConfig(chunksReader(frame))
+		if derr != nil || cfg.Width != w || cfg.Height != h {
+			return "", 0, 0, nil, errFrameInvalid
+		}
+	}
+	return ct, w, h, frame, nil
 }

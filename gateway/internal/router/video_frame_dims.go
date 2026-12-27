@@ -14,12 +14,15 @@ import (
 // two ways is refused. Only headers are read, never pixels.
 //   - JPEG: every segment's length must match its contents exactly (DQT,
 //     DHT, DRI, SOF, SOS), only known markers may appear, there is exactly
-//     one SOF, and none appears in or between scans before the first EOI.
-//     Data after the first EOI (multi-picture, gain-map or motion-photo
-//     trailers) is ignored, as decoders ignore it.
+//     one SOF, and none appears in or between scans before the EOI.
 //   - PNG: IHDR first, IEND reached, no second IHDR, no APNG chunks.
 //   - WebP: simple lossy or lossless, or extended without animation, with
 //     exactly one image chunk of the canvas size; the RIFF size must match.
+//
+// Only the validated image is kept: bytes after a JPEG's EOI or a PNG's
+// IEND (multi-picture images, gain maps, motion-photo video, anything
+// appended) are cut off before the frame is stored, so a decoder that would
+// read on past the first image never sees them.
 
 var (
 	errFrameInvalid  = errors.New("invalid frame")
@@ -42,31 +45,68 @@ func chunksLen(chunks [][]byte) int64 {
 	return n
 }
 
-// frameDimensions returns the frame's width and height, the largest width
-// and height of any image a decoder could take from the file (the pixel cap
-// applies to those; they differ from the first only for a JPEG with
-// appended JPEGs), or errFrameAnimated for an animated image, or
-// errFrameInvalid when the structure is malformed or ambiguous.
-func frameDimensions(ct string, chunks [][]byte) (width, height, maxW, maxH int, err error) {
-	r := bufio.NewReaderSize(chunksReader(chunks), 64<<10)
+// countingReader counts the bytes read from r.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// frameDimensions returns the frame's width and height and the length of
+// its validated image (the bytes to keep), or errFrameAnimated for an
+// animated image, or errFrameInvalid when the structure is malformed or
+// ambiguous.
+func frameDimensions(ct string, chunks [][]byte) (width, height int, length int64, err error) {
+	total := chunksLen(chunks)
+	cr := &countingReader{r: chunksReader(chunks)}
+	r := bufio.NewReaderSize(cr, 64<<10)
+	pos := func() int64 { return cr.n - int64(r.Buffered()) }
 	switch ct {
 	case "image/jpeg":
-		w, h, mw, mh, ok := jpegDimensions(r)
+		w, h, eoi, ok := jpegImage(r)
 		if !ok {
-			return 0, 0, 0, 0, errFrameInvalid
+			return 0, 0, 0, errFrameInvalid
 		}
-		return w, h, mw, mh, nil
+		length = total // a cut file ends where the data ends
+		if eoi {
+			length = pos()
+		}
+		return w, h, length, nil
 	case "image/png":
 		width, height, err = pngDimensions(r)
+		length = pos()
 	case "image/webp":
-		width, height, err = webpFrameDimensions(r, chunksLen(chunks))
+		width, height, err = webpFrameDimensions(r, total)
+		length = total // the RIFF size equals the file size
 	default:
 		err = errFrameInvalid
 	}
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
-	return width, height, width, height, nil
+	return width, height, length, nil
+}
+
+// truncateChunks returns chunks cut to their first n bytes, without
+// copying.
+func truncateChunks(chunks [][]byte, n int64) [][]byte {
+	var out [][]byte
+	for _, c := range chunks {
+		if n <= 0 {
+			break
+		}
+		if int64(len(c)) > n {
+			c = c[:n]
+		}
+		out = append(out, c)
+		n -= int64(len(c))
+	}
+	return out
 }
 
 // ---- JPEG ------------------------------------------------------------------
@@ -149,8 +189,8 @@ func jpegTablesValid(m byte, p []byte) bool {
 			for _, c := range p[1:17] {
 				total += int(c)
 			}
-			if total > 256 || len(p) < 17+total {
-				return false
+			if total > 256 || len(p) < 17+total || bytes.IndexByte(p[17:17+total], 0xff) >= 0 {
+				return false // a 0xFF symbol value never occurs in a real table
 			}
 			p = p[17+total:]
 		default:
@@ -214,45 +254,6 @@ func jpegOtherSegment(m byte, p []byte) bool {
 		return len(p) == 2
 	}
 	return false // DAC, DNL, DHP, EXP, JPGn, TEM, RSTn, ... before or between scans
-}
-
-// jpegMaxImages bounds the JPEGs walked in one file (a multi-picture
-// file's primary image and the images appended after it).
-const jpegMaxImages = 8
-
-// jpegDimensions walks the primary JPEG and returns its size, and the
-// largest width and height over it and any JPEG appended after its EOI
-// (multi-picture, gain-map). A decoder that splits a stream at EOI/SOI
-// decodes those too, so the pixel cap applies to all of them. Bytes after
-// an EOI that do not start a JPEG (after any zero padding) are ignored.
-func jpegDimensions(r *bufio.Reader) (width, height, maxW, maxH int, ok bool) {
-	for i := 0; i < jpegMaxImages; i++ {
-		w, h, eoi, ok := jpegImage(r)
-		if !ok {
-			return 0, 0, 0, 0, false
-		}
-		if i == 0 {
-			width, height = w, h
-		}
-		maxW, maxH = max(maxW, w), max(maxH, h)
-		if !eoi || !jpegNextIsSOI(r) {
-			return width, height, maxW, maxH, true
-		}
-	}
-	return 0, 0, 0, 0, false
-}
-
-// jpegNextIsSOI skips zero padding and reports whether a JPEG starts next.
-func jpegNextIsSOI(r *bufio.Reader) bool {
-	for {
-		b, err := r.Peek(1)
-		if err != nil || b[0] != 0x00 {
-			break
-		}
-		_, _ = r.Discard(1)
-	}
-	b, err := r.Peek(2)
-	return err == nil && b[0] == 0xff && b[1] == 0xd8
 }
 
 // jpegImage walks one JPEG's markers from SOI. Before the first scan it
@@ -388,7 +389,10 @@ func pngDimensions(r *bufio.Reader) (width, height int, err error) {
 		case typ == "IHDR":
 			return 0, 0, errFrameInvalid
 		case typ == "IEND":
-			if width <= 0 || height <= 0 {
+			if width <= 0 || height <= 0 || n != 0 {
+				return 0, 0, errFrameInvalid
+			}
+			if _, err := r.Discard(4); err != nil { // CRC
 				return 0, 0, errFrameInvalid
 			}
 			return width, height, nil

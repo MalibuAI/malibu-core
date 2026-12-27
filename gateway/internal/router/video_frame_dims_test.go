@@ -266,21 +266,18 @@ func TestFrameStructureJPEGHonestUploads(t *testing.T) {
 			t.Errorf("%s: %q %dx%d ok=%v, want 64x48", name, ct, w, h, ok)
 		}
 	}
-	// A JPEG appended after EOI (multi-picture, gain map) is walked too, and
-	// the size reported for the cap is the largest image.
+	// Anything after the EOI (a second picture, after any stray byte, a
+	// gain map, a video) is cut off: only the first image is kept.
 	for name, b := range map[string][]byte{
-		"second JPEG after EOI":          append(append([]byte(nil), small...), large...),
-		"second JPEG after zero padding": append(append(append([]byte(nil), small...), make([]byte, 16)...), large...),
-		"smaller second JPEG (gain map)": append(append([]byte(nil), large...), small...),
-		"three images":                   append(append(append([]byte(nil), large...), small...), small...),
+		"second JPEG after EOI":            append(append([]byte(nil), small...), large...),
+		"second JPEG after one stray byte": append(append(append([]byte(nil), small...), 0x01), large...),
+		"second JPEG after zero padding":   append(append(append([]byte(nil), small...), make([]byte, 16)...), large...),
+		"malformed JPEG after EOI":         append(append([]byte(nil), small...), 0xff, 0xd8, 0xff, 0xc0, 0x00),
 	} {
-		if _, w, h, ok := sniffOne(b); !ok || w != 640 || h != 480 {
-			t.Errorf("%s: %dx%d ok=%v, want 640x480", name, w, h, ok)
+		ct, w, h, frame, err := sniffStartFrame([][]byte{b[:len(b)/3], b[len(b)/3:]})
+		if err != nil || ct != "image/jpeg" || w != 64 || h != 48 || !bytes.Equal(bytes.Join(frame, nil), small) {
+			t.Errorf("%s: %q %dx%d err=%v kept %d bytes, want 64x48 and %d bytes", name, ct, w, h, err, len(bytes.Join(frame, nil)), len(small))
 		}
-	}
-	broken := append(append([]byte(nil), small...), 0xff, 0xd8, 0xff, 0xc0, 0x00)
-	if _, _, _, ok := sniffOne(broken); ok {
-		t.Fatal("malformed appended JPEG accepted")
 	}
 	if _, _, _, ok := sniffOne(insertAt(small, at, make([]byte, jpegJunkMax+2))); ok {
 		t.Fatal("unbounded junk accepted")
@@ -308,7 +305,7 @@ func TestFrameStructureWebPStrictness(t *testing.T) {
 	}
 	// Still image, then an animation frame: refused as animated.
 	stillThenANMF := riffWebP(webpChunk("VP8X", vp8xPayload(0, 64, 64)), webpChunk("VP8 ", vp8Payload(64, 64)), webpChunk("ANMF", make([]byte, 24)))
-	if _, _, _, err := sniffStartFrame([][]byte{stillThenANMF}); err != errFrameAnimated {
+	if _, _, _, _, err := sniffStartFrame([][]byte{stillThenANMF}); err != errFrameAnimated {
 		t.Fatalf("still then ANMF: %v", err)
 	}
 	// An odd-sized chunk with its pad byte is fine; without it, it is not.
@@ -439,5 +436,38 @@ func TestFrameStructurePNGChunkLengthLimit(t *testing.T) {
 	binary.BigEndian.PutUint32(huge[at:at+4], 1<<31)
 	if _, _, _, ok := sniffOne(huge); ok {
 		t.Fatal("chunk length past 2^31-1 accepted")
+	}
+}
+
+// A PNG keeps only its bytes up to IEND and its CRC; a PNG appended after it
+// is cut off. A PNG whose IEND has no CRC is refused.
+func TestFrameStructurePNGKeepsOnlyTheFirstImage(t *testing.T) {
+	small, large := pngOfSize(t, 8, 8), pngOfSize(t, 640, 480)
+	for name, b := range map[string][]byte{
+		"PNG after IEND": append(append([]byte(nil), small...), large...),
+		"trailing bytes": append(append([]byte(nil), small...), "trailer"...),
+	} {
+		ct, w, h, frame, err := sniffStartFrame([][]byte{b})
+		if err != nil || ct != "image/png" || w != 8 || h != 8 || !bytes.Equal(bytes.Join(frame, nil), small) {
+			t.Errorf("%s: %q %dx%d err=%v kept %d bytes, want %d", name, ct, w, h, err, len(bytes.Join(frame, nil)), len(small))
+		}
+	}
+	if _, _, _, ok := sniffOne(small[:len(small)-2]); ok {
+		t.Fatal("IEND without its CRC accepted")
+	}
+	// The stored frame is the same slices, not a copy.
+	b := append(append([]byte(nil), small...), large...)
+	_, _, _, frame, _ := sniffStartFrame([][]byte{b})
+	if len(frame) != 1 || &frame[0][0] != &b[0] {
+		t.Fatal("frame was copied")
+	}
+}
+
+func TestFrameStructureDHTSymbolFF(t *testing.T) {
+	base := jpegOfSize(t, 64, 48)
+	at := jpegMarkerAt(t, base, 0xc0)
+	dht := append(append([]byte{0x00}, append([]byte{1}, make([]byte, 15)...)...), 0xff)
+	if _, _, _, ok := sniffOne(insertAt(base, at, jpegSegmentBytes(0xc4, dht))); ok {
+		t.Fatal("DHT with a 0xFF symbol accepted")
 	}
 }

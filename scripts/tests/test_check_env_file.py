@@ -1,8 +1,12 @@
 import base64
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
+import os
 import pathlib
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -322,6 +326,67 @@ class CheckEnvFileTest(unittest.TestCase):
                    "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
         hexsecret = "0123456789abcdef" * 4
         self.assertEqual(mod.check(compose, f'MALIBU_RELAY_BUYER_REF_SECRET="{hexsecret}"\nMALIBU_RELAY_BASE_URLS="{base}"\n')[1], [])
+
+    def test_env_syntax_strict_subset(self):
+        a = "0123456789abcdef" * 4
+        b = "fedcba9876543210" * 4
+        S = "MALIBU_RELAY_BUYER_REF_SECRET"
+        base = "MALIBU_RELAY_BASE_URLS=https://relay.example\n"
+        refused = {
+            "colon line after the value": f"{base}{S}={a}\n{S}: {b}\n",
+            "colon line only": f"{base}{S}: {b}\n",
+            "form feed": f"{base}{S}={a}\fX=1\n",
+            "vertical tab": f"{base}{S}={a}\vX=1\n",
+            "NEL": f"{base}{S}={a}\x85X=1\n",
+            "line separator": f"{base}{S}={a}\u2028X=1\n",
+            "stray CR": f"{base}{S}={a}\rX=1\n",
+            "backtick": f"{base}{S}=`{a}`\n",
+            "open quote hides a line": f'{base}{S}={a}\nNOTE="x\n{S}={b}\n"\n',
+            "unterminated quote": f'{base}{S}="{a}\n',
+            "duplicate key": f"{base}{S}={b}\n{S}={a}\n",
+            "duplicate after export": f"{base}{S}={b}\nexport {S}={a}\n",
+        }
+        for name, text in refused.items():
+            with self.subTest(name=name):
+                errs = mod.env_syntax_errors(text)
+                self.assertTrue(errs, name)
+                self.assertFalse(any(a in e or b in e for e in errs))
+                # Every entry point refuses it: per-file check, comparison, --sets-relay-ref.
+                self.assertTrue(mod.check("", text)[1])
+                fp, cerrs = mod.check_same_relay_ref([text, f"{base}{S}={a}\n"])
+                self.assertIsNone(fp)
+                self.assertTrue(cerrs)
+                self.assertFalse(any(a in e or b in e for e in cerrs))
+                with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False, encoding="utf-8", newline="") as f:
+                    f.write(text)
+                try:
+                    out = io.StringIO()
+                    with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+                        self.assertEqual(mod.main(["x", "--sets-relay-ref", f.name]), 2)
+                    self.assertNotIn(a, out.getvalue())
+                    self.assertNotIn(b, out.getvalue())
+                finally:
+                    os.unlink(f.name)
+        accepted = {
+            "plain": f"{base}{S}={a}\n",
+            "CRLF everywhere": f"{base}{S}={a}\n".replace("\n", "\r\n"),
+            "export and tab": f"{base}export\t{S}={a}\n",
+            "comment and blank": f"# note\n\n{base}{S}='{a}'\n",
+            "spaces around": f"{base}  {S} = {a}  \n",
+            "quoted with comment": f'{base}{S}="{a}" # c\n',
+        }
+        for name, text in accepted.items():
+            with self.subTest(name=name):
+                self.assertEqual(mod.env_syntax_errors(text), [])
+        # An empty value plus a colon line is refused, not "not set".
+        hidden = f"{base.replace('https://relay.example', '')}{S}=\n{S}: {b}\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False, encoding="utf-8") as f:
+            f.write(hidden)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mod.main(["x", "--sets-relay-ref", f.name]), 2)
+        finally:
+            os.unlink(f.name)
 
     def test_same_relay_ref(self):
         secret = "test-only-buyer-ref-secret-0123456789abcdef"

@@ -348,13 +348,18 @@ they differ or if only some files set the secret):
 - `--mode deploy-prod` and `--mode deploy-standby` need `--peer-env <the
   other CVM's env file>` whenever the env being deployed sets either value,
   and compare the two (plus `--standby-env` in `deploy-prod`, if given)
-  before anything is deployed;
+  before anything is deployed. `--peer-env` may not be the deployed file
+  itself;
 - every mode given two or more env files (`--standby-env`, `--prod-env`,
   `--former-primary-standby-env`, `--peer-env`) compares them: `preflight`,
   `roll`, `rollback` and `switch` included.
 
 It prints only the secret's fingerprint (8 hex digits, not secret); record
-it with the rollout. Rotate the secret in both files in one roll. Rotation gives every account a new
+it with the rollout. Every env file it reads, `--peer-env` included, must
+stay within a strict syntax that the deploy tooling reads the same way:
+`KEY=VALUE` lines (optionally `export KEY=VALUE`), comments and blank lines;
+no `KEY: VALUE` lines, control characters, backticks, multi-line quoted
+values or repeated keys. Rotate the secret in both files in one roll. Rotation gives every account a new
 reference, which resets the relay's per-buyer history.
 
 While either value is empty, no reference is sent and start frames to relay
@@ -369,8 +374,9 @@ checked, so the gateway's own startup check is the backstop.
 
 **Rollback** to a gateway without this feature, in this order:
 
-1. Start from the current `.env.prod` and `.env.standby`, not older copies,
-   so model changes made since are kept.
+1. Start from each CVM's current env file (its `.env.prod`, or
+   `.env.standby` where one is used), not older copies, so model changes made
+   since are kept.
 2. In their models fragment, set `input_reference: false` on every
    relay-backed video model and drop any `buyer_ref` keys (an older gateway
    refuses unknown keys), so no start frame reaches a relay without the
@@ -937,8 +943,10 @@ Then deploy, one CVM at a time. In the env file of **each** CVM add
 `docker login` and pull the private image with the values read from that
 env file before deploying it.
 
-1. `gateway-roll.sh --mode deploy-prod` onto the CVM that is the standby. Wait
-   until its replication status is verified again.
+1. `gateway-roll.sh --mode deploy-prod` onto the CVM that is the standby,
+   with `--peer-env <the other CVM's .env.prod>` when the env sets a relay
+   buyer reference value (see "Relay video buyer reference"). Wait until its
+   replication status is verified again.
 2. `--mode switch`, at a time when few long answers run (`running_answers` in
    the primary's status). The status says nothing about tee-router, and the
    standby has no public listener, so a tee-router that cannot start or cannot
@@ -952,7 +960,8 @@ env file before deploying it.
    again, which can take about an hour while long answers end there.
 4. Let it run for a while before step 5. The way back to the old file by a
    switch ends there.
-5. `--mode deploy-prod` onto the other CVM, which is the standby now.
+5. `--mode deploy-prod` onto the other CVM, which is the standby now (again
+   with `--peer-env`, now the first CVM's `.env.prod`).
 6. Once its status is verified, `--mode switch` to it as well and repeat the
    sealed request: it has its own env file, and a fault in it would otherwise
    show only at the next failover. If it fails, switch back to the CVM that
@@ -1117,7 +1126,9 @@ databases and C1 TLS storage directly under the production compose file.
   - *Deploy a release:* `--mode deploy-prod` onto the standby CVM, wait until
     its status is verified again, publish its release (below), `--mode
     switch`, then `--mode deploy-prod` onto the other CVM, which is the
-    standby now. Never deploy onto the CVM that serves.
+    standby now. Never deploy onto the CVM that serves. Each `deploy-prod`
+    takes `--peer-env <the other CVM's env file>` when relay buyer reference
+    values are set.
   - *Enclave release manifest gate:* pinned Malibu apps stop chatting with
     an enclave whose `compose_hash` and confinement hash are not listed in
     the signed `https://malibu.tech/.well-known/malibu-enclave-releases.json`,

@@ -990,6 +990,15 @@ check_same_relay_ref() {
   for f in "${files[@]}"; do
     [[ -e "$f" && ! -L "$f" && -f "$f" && -r "$f" ]] || die "env file must be a readable regular non-symlink file: $f"
   done
+  # The peer env must be another CVM's file, not the deployed one again.
+  if [[ -n "$peer_env" ]]; then
+    # --peer-env is the last entry of files.
+    for f in "${files[@]:0:${#files[@]}-1}"; do
+      if [[ "$f" -ef "$peer_env" ]]; then
+        die "--peer-env is the same file as another env file given; it must be the other gateway CVM's env file"
+      fi
+    done
+  fi
   env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" --same-relay-ref "${files[@]}" || \
     die "the gateway env files must carry the same MALIBU_RELAY_BUYER_REF_SECRET and MALIBU_RELAY_BASE_URLS"
 }
@@ -999,9 +1008,13 @@ check_same_relay_ref() {
 require_peer_env_for_relay_ref() {
   local env_file="$1"
   [[ -z "$peer_env" ]] || return 0
-  if env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" --sets-relay-ref "$env_file"; then
-    die "--mode $mode: $env_file sets MALIBU_RELAY_BUYER_REF_SECRET or MALIBU_RELAY_BASE_URLS; give --peer-env (the other gateway CVM's env file) so both are checked to carry the same values"
-  fi
+  local rc=0
+  env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" --sets-relay-ref "$env_file" || rc=$?
+  case "$rc" in
+    0) die "--mode $mode: $env_file sets MALIBU_RELAY_BUYER_REF_SECRET or MALIBU_RELAY_BASE_URLS; give --peer-env (the other gateway CVM's env file) so both are checked to carry the same values" ;;
+    1) ;;
+    *) die "--mode $mode: $env_file is outside the env-file syntax the TEE tooling accepts" ;;
+  esac
 }
 
 validate_cvm_id() {
@@ -2507,7 +2520,7 @@ PY
       printf '[gateway-roll] running standby sync-final and promote hook\n'
       env "${scrub_env[@]}" bash -c "$standby_exec_cmd"
     else
-      die "standby fenced and updated; run stop -> -sync-final -> -promote-dry-run -> -promote with --env-file $standby_env (see deploy/tee/README.md), then re-run with --mode deploy-prod --prod-cvm-id $standby_cvm_id --allow-unlisted-compose-hash"
+      die "standby fenced and updated; run stop -> -sync-final -> -promote-dry-run -> -promote with --env-file $standby_env (see deploy/tee/README.md), then re-run with --mode deploy-prod --prod-cvm-id $standby_cvm_id --allow-unlisted-compose-hash (plus --peer-env <the other CVM's env file> when relay buyer reference values are set)"
     fi
     stage_and_deploy prod "$standby_cvm_id" "$prod_env"
     verify_post_roll

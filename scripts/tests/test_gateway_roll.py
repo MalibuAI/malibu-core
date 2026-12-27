@@ -723,6 +723,13 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
             prod_empty = env_file("d.env.prod", "prod", {})
             standby_a = env_file("a.env.standby", "standby", same)
             standby_b = env_file("b.env.standby", "standby", {**same, "MALIBU_RELAY_BUYER_REF_SECRET": secret_b})
+            # Outside the strict env syntax: a colon line hiding another
+            # secret, and an open quote hiding a line.
+            prod_colon = env_file("e.env.prod", "prod", {"MALIBU_RELAY_BUYER_REF_SECRET": ""})
+            prod_colon.write_text(prod_colon.read_text(encoding="utf-8") + f"MALIBU_RELAY_BUYER_REF_SECRET: {secret_b}\n", encoding="utf-8")
+            peer_hide = env_file("f.env.prod", "prod", same)
+            peer_hide.write_text(peer_hide.read_text(encoding="utf-8") + f'NOTE="x\nMALIBU_RELAY_BUYER_REF_SECRET={secret_b}\n"\n',
+                                 encoding="utf-8")
 
             def run(mode: str, *args: str) -> subprocess.CompletedProcess:
                 if log_file.exists():
@@ -739,6 +746,10 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_empty)], "set in some gateway env files but not all"),
                 ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_a2), "--standby-env", str(standby_b)],
                  "differs between the gateway env files"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_a)], "--peer-env is the same file"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(td / "." / "a.env.prod")], "--peer-env is the same file"),
+                ("deploy-prod", ["--prod-env", str(prod_colon)], "not a KEY=VALUE line"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(peer_hide)], "quote not closed on the same line"),
                 ("deploy-standby", ["--standby-env", str(standby_a)], "give --peer-env"),
                 ("deploy-standby", ["--standby-env", str(standby_a), "--peer-env", str(prod_b)], "differs between the gateway env files"),
             )

@@ -852,7 +852,7 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				if len(chunks) == 0 {
 					return videoRequest{}, badImageRequest("input_reference must not be empty")
 				}
-				ctype, fw, fh, ferr := sniffStartFrame(chunks)
+				ctype, fw, fh, frame, ferr := sniffStartFrame(chunks)
 				if errors.Is(ferr, errFrameAnimated) {
 					return videoRequest{}, badImageRequest("input_reference must be a still PNG, JPEG or WebP image")
 				}
@@ -862,7 +862,8 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				if dim := s.routerBackend.cfg.VideoInputReferenceDimension(); fw > dim || fh > dim {
 					return videoRequest{}, badImageRequest(fmt.Sprintf("input_reference must be at most %dx%d pixels", dim, dim))
 				}
-				s.inputRefs.store(ref, chunks, ctype)
+				// Only the validated image is stored and served.
+				s.inputRefs.store(ref, frame, ctype)
 				// The stored frame holds only its chunks; the rest of the
 				// body is back to the form-field allowance.
 				body.limit = body.read + inputRefMultipartOverhead

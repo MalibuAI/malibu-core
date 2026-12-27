@@ -177,7 +177,9 @@ func (s *Server) handleAdminSupportGrant(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusUnauthorized {
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+	default:
 		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach the plans service")
 		return
 	}

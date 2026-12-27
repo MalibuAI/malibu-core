@@ -2130,6 +2130,7 @@ func (c Config) Validate() error {
 		for _, other := range []struct{ name, value string }{
 			{"coordinator.operator_key", c.Coordinator.OperatorKey},
 			{"coordinator.service_token", c.Coordinator.ServiceToken},
+			{"coordinator.upstream_bearer", c.Coordinator.UpstreamCoordinatorBearer()},
 			{"auth.key_hash_secret", c.Auth.KeyHashSecret},
 		} {
 			if grantToken == strings.TrimSpace(other.value) {

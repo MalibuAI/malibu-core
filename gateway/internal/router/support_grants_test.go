@@ -122,13 +122,21 @@ func TestSupportGrantsAuthValidationAndProxy(t *testing.T) {
 		t.Fatalf("forwarded = %s err=%v", seenBodies[0], err)
 	}
 
-	// Advance past the 1-minute limiter window to verify upstream 429 passthrough.
+	// Advance past the 1-minute limiter window to verify upstream 429 passthrough and 500 masking.
 	nowNanos += int64(2 * time.Minute)
 	upstreamStatus = http.StatusTooManyRequests
 	upstreamBody = `{"error":{"type":"rate_limit_error","code":"daily_limit_exceeded","message":"Daily limit"}}`
 	rec3 := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit)
 	if rec3.Code != http.StatusTooManyRequests || !strings.Contains(rec3.Body.String(), "daily_limit_exceeded") {
 		t.Fatalf("upstream 429 = %d %s", rec3.Code, rec3.Body.String())
+	}
+	for _, unexpected := range []int{http.StatusUnauthorized, http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout} {
+		upstreamStatus = unexpected
+		upstreamBody = `{"error":{"message":"internal detail"}}`
+		recU := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit)
+		if recU.Code != http.StatusBadGateway || strings.Contains(recU.Body.String(), "internal detail") {
+			t.Fatalf("unexpected status %d = %d %s", unexpected, recU.Code, recU.Body.String())
+		}
 	}
 
 	// Exhaust 5/min global gateway rate limit in a fresh minute.

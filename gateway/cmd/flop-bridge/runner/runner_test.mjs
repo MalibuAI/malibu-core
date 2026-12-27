@@ -2305,6 +2305,8 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
     let closed = 0;
     let turnCalls = [];
     let failNextTurn = false;
+    let lastOpenCfg = null;
+    let onTurnStart = null;
     let clock = 1_000_000;
     const channelBytes = new Uint8Array(32).fill(0x22);
     const root0 = new Uint8Array(32).fill(0xaa);
@@ -2324,11 +2326,17 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
       },
       computeChannel: {
         LongSession: {
-          open: async () => {
+          open: async (openCfg) => {
             opened += 1;
+            lastOpenCfg = openCfg;
             return {
               turn: async (env, opts) => {
                 turnCalls.push({ env, opts });
+                if (onTurnStart) {
+                  const hook = onTurnStart;
+                  onTurnStart = null;
+                  return await hook(openCfg, env, opts);
+                }
                 if (failNextTurn) {
                   failNextTurn = false;
                   throw new Error("warmup miner unavailable");
@@ -2513,6 +2521,34 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
     assert.equal(opened, 4);
     assert.equal(closed, 4);
 
+    // Cooperative cancel aborts the in-flight warmup via openCfg.turnSignal and cleans up the entry.
+    let observedAbort = false;
+    onTurnStart = (openCfg) =>
+      new Promise((_resolve, reject) => {
+        const sig = openCfg.turnSignal;
+        assert.ok(sig instanceof AbortSignal);
+        sig.addEventListener("abort", () => {
+          observedAbort = true;
+          reject(new Error("aborted"));
+        });
+        assert.equal(worker.cancelTurn(10), true);
+      });
+    const pCanceled = await worker.handle({
+      id: 10,
+      op: "prewarm",
+      miner: "5M4",
+      endpoint: "https://miner-e.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 256,
+    });
+    assert.equal(pCanceled.ok, false);
+    assert.equal(observedAbort, true);
+    assert.equal(pCanceled.pool_active_sessions, 0);
+    assert.equal(lastOpenCfg.turnSignal, undefined);
+    assert.equal(opened, 5);
+    assert.equal(closed, 5);
+
     await worker.handle({ id: 9, op: "shutdown" });
 
     // maxTurnsPerSession < 2 rejects op:prewarm cleanly without opening a session.
@@ -2547,7 +2583,7 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
     assert.equal(rejected.failoverMiner, false);
     assert.match(rejected.message, /max_turns_per_session >= 2/);
     assert.equal(rejected.pool_active_sessions, 0);
-    assert.equal(opened, 4);
+    assert.equal(opened, 5);
     await smallWorker.handle({ id: 3, op: "shutdown" });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

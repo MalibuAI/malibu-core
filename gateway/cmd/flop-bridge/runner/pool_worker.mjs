@@ -445,6 +445,7 @@ export function createPoolWorker(deps = {}) {
       queuedIds.delete(msg.id);
       throw new PoolStopError("timeout", "prewarm canceled before execution", true);
     }
+    // handleInit clamps maxTurnsPerSession >= 1 (Go config defaults 0 to 20 and enforces 1..1000).
     if (cfg.maxTurnsPerSession < 2) {
       throw new PoolStopError("turn_failed", "prewarm requires max_turns_per_session >= 2", false);
     }
@@ -484,6 +485,7 @@ export function createPoolWorker(deps = {}) {
     const controller = new AbortController();
     queuedIds.delete(msg.id);
     activeTurn = { id: msg.id, controller };
+    // Match handleTurn: @flop-labs/sdk reads abort state via openCfg.turnSignal -> signalHolder.current.
     entry.signalHolder.current = controller.signal;
     let turnResult;
     try {

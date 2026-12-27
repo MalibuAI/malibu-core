@@ -79,6 +79,18 @@ func TestRouterBackendFreeAccessValidation(t *testing.T) {
 		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
 			{ModelID: "alpha-free", PaidModelID: "malibu/pool/alpha", UpstreamID: "alpha-free"},
 		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", StartsAt: "2026-12-01"},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", ExpiresAt: "tomorrow"},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", StartsAt: "2027-01-01T00:00:00Z", ExpiresAt: "2027-01-01T00:00:00Z"},
+		}},
+		{Enabled: true, Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", StartsAt: "2027-01-02T00:00:00Z", ExpiresAt: "2027-01-01T00:00:00Z"},
+		}},
 	} {
 		if err := validateRouterBackendFreeAccess(bad); err == nil {
 			t.Fatalf("expected error for %+v", bad)
@@ -96,6 +108,24 @@ func TestRouterBackendFreeAccessValidation(t *testing.T) {
 	}
 	if got := bounded.EffectiveModels(); got[0].MaxOutputTokens != 8192 || got[0].ContextWindow != 65536 {
 		t.Fatalf("EffectiveModels dropped bounds: %+v", got[0])
+	}
+
+	windowed := RouterBackendFreeAccessConfig{
+		Enabled: true,
+		Models: []RouterBackendFreeAccessModelConfig{
+			{ModelID: "alpha-free", PaidModelID: "alpha", UpstreamID: "alpha-free", StartsAt: " 2026-12-31T19:00:00-05:00 ", ExpiresAt: "2027-02-01T00:00:00.9Z"},
+			{ModelID: "beta-free", PaidModelID: "beta", UpstreamID: "beta-free", ExpiresAt: "2027-03-01T12:00:00Z"},
+		},
+	}
+	if err := validateRouterBackendFreeAccess(windowed); err != nil {
+		t.Fatalf("valid windowed config failed: %v", err)
+	}
+	gotWin := windowed.EffectiveModels()
+	if gotWin[0].StartsAt != "2027-01-01T00:00:00Z" || gotWin[0].ExpiresAt != "2027-02-01T00:00:00Z" {
+		t.Fatalf("EffectiveModels must normalize window to RFC 3339 UTC: %+v", gotWin[0])
+	}
+	if gotWin[1].StartsAt != "" || gotWin[1].ExpiresAt != "2027-03-01T12:00:00Z" {
+		t.Fatalf("open-ended start must stay empty: %+v", gotWin[1])
 	}
 
 	models := []RouterBackendModelConfig{

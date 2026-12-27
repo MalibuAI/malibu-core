@@ -753,7 +753,7 @@ func TestFreeAccessMultiModelExpiredAndVerifiedIdentity(t *testing.T) {
 			FreeAccess: config.RouterBackendFreeAccessConfig{
 				Enabled: true,
 				Models: []config.RouterBackendFreeAccessModelConfig{
-					{ModelID: freeA, PaidModelID: paidA, UpstreamID: upstreamA, MinTier: config.FreeAccessTierTestDrive},
+					{ModelID: freeA, PaidModelID: paidA, UpstreamID: upstreamA, MinTier: config.FreeAccessTierTestDrive, StartsAt: "2026-12-01T00:00:00Z", ExpiresAt: "2027-01-15T08:00:00+08:00"},
 					{ModelID: freeB, PaidModelID: paidB, UpstreamID: upstreamB, MinTier: config.FreeAccessTierProPlus},
 				},
 			},
@@ -832,6 +832,16 @@ func TestFreeAccessMultiModelExpiredAndVerifiedIdentity(t *testing.T) {
 	}
 	if metaB["min_tier"] != config.FreeAccessTierProPlus || metaB["paid_alternative"] != paidB || metaB["requires"] != "pro_max_or_unlimited_subscription" {
 		t.Fatalf("unexpected freeB metadata: %+v", metaB)
+	}
+	// Rotation window: surfaced as RFC 3339 UTC when configured, omitted when open-ended.
+	if metaA["starts_at"] != "2026-12-01T00:00:00Z" || metaA["expires_at"] != "2027-01-15T00:00:00Z" {
+		t.Fatalf("freeA window: starts_at=%v expires_at=%v", metaA["starts_at"], metaA["expires_at"])
+	}
+	if _, ok := metaB["starts_at"]; ok {
+		t.Fatalf("freeB has no window, starts_at must be omitted: %+v", metaB)
+	}
+	if _, ok := metaB["expires_at"]; ok {
+		t.Fatalf("freeB has no window, expires_at must be omitted: %+v", metaB)
 	}
 	// Each model's refusal names its own PaidModelID.
 	recRefB := httptest.NewRecorder()

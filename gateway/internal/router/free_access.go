@@ -358,7 +358,9 @@ func freeAccessRequiresLabel(minTier string) string {
 // freeAccessModelEntries returns the /v1/models entries for all active
 // configured free models: listed only while free access is on and each model's
 // relay route exists, never for demo callers, with no aliases (each "-free"
-// spelling still resolves to it).
+// spelling still resolves to it). free_access carries min_tier, requires and
+// paid_alternative, plus starts_at / expires_at when a rotation window is
+// configured.
 func (s *Server) freeAccessModelEntries(created int64, isDemo bool, seenExactLower map[string]bool) []map[string]any {
 	if isDemo || s.routerBackend == nil || !s.routerBackend.freeAccessEnabled() {
 		return nil
@@ -372,11 +374,19 @@ func (s *Server) freeAccessModelEntries(created int64, isDemo bool, seenExactLow
 		seenExactLower[strings.ToLower(cfg.ID)] = true
 		entry := s.buildRoutedModelEntry(cfg, created, isDemo, map[string]bool{})
 		entry["aliases"] = []string{}
-		entry["free_access"] = map[string]any{
+		meta := map[string]any{
 			"min_tier":         fa.MinTier,
 			"requires":         freeAccessRequiresLabel(fa.MinTier),
 			"paid_alternative": fa.PaidModelID,
 		}
+		// Optional scheduled rotation window (RFC 3339 UTC); omitted when open-ended.
+		if fa.StartsAt != "" {
+			meta["starts_at"] = fa.StartsAt
+		}
+		if fa.ExpiresAt != "" {
+			meta["expires_at"] = fa.ExpiresAt
+		}
+		entry["free_access"] = meta
 		out = append(out, entry)
 	}
 	return out

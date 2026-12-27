@@ -193,6 +193,13 @@ type RouterBackendFreeAccessModelConfig struct {
 	// ContextWindow optionally caps context tokens on this free model (clamped
 	// to the paid model's ceiling when positive).
 	ContextWindow int64 `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+	// StartsAt and ExpiresAt optionally announce a scheduled rotation window
+	// as RFC 3339 timestamps (normalized to UTC). They are advertised under
+	// free_access in /v1/models so clients can switch to PaidModelID ahead of
+	// a rotation; empty means open-ended. Informational only: routing and
+	// admission are unchanged.
+	StartsAt  string `yaml:"starts_at,omitempty" json:"starts_at,omitempty"`
+	ExpiresAt string `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
 }
 
 // RouterBackendFreeAccessConfig serves one or more ModelIDs at no charge to
@@ -274,6 +281,8 @@ func (f RouterBackendFreeAccessConfig) EffectiveModels() []RouterBackendFreeAcce
 				MinTier:         minTier,
 				MaxOutputTokens: m.MaxOutputTokens,
 				ContextWindow:   m.ContextWindow,
+				StartsAt:        normalizeFreeAccessTimestamp(m.StartsAt),
+				ExpiresAt:       normalizeFreeAccessTimestamp(m.ExpiresAt),
 			})
 		}
 		return out
@@ -285,6 +294,30 @@ func (f RouterBackendFreeAccessConfig) EffectiveModels() []RouterBackendFreeAcce
 		UpstreamID:  e.UpstreamID,
 		MinTier:     FreeAccessTierEntryPaid,
 	}}
+}
+
+// parseFreeAccessTimestamp parses an optional RFC 3339 free_access window
+// timestamp; empty (after trimming) yields the zero time.
+func parseFreeAccessTimestamp(v string) (time.Time, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+// normalizeFreeAccessTimestamp renders a valid timestamp as RFC 3339 UTC
+// (second precision) and anything empty or unparsable as "".
+func normalizeFreeAccessTimestamp(v string) string {
+	t, err := parseFreeAccessTimestamp(v)
+	if err != nil || t.IsZero() {
+		return ""
+	}
+	return t.Truncate(time.Second).Format(time.RFC3339)
 }
 
 func validateFreeAccessToken(name, v string) error {
@@ -352,6 +385,17 @@ func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
 			}
 			if raw.ContextWindow < 0 || raw.ContextWindow > FreeAccessMaxContextWindowCeiling {
 				return fmt.Errorf("%s.context_window must be in [0, %d]", prefix, FreeAccessMaxContextWindowCeiling)
+			}
+			startsAt, err := parseFreeAccessTimestamp(raw.StartsAt)
+			if err != nil {
+				return fmt.Errorf("%s.starts_at must be an RFC 3339 timestamp: %w", prefix, err)
+			}
+			expiresAt, err := parseFreeAccessTimestamp(raw.ExpiresAt)
+			if err != nil {
+				return fmt.Errorf("%s.expires_at must be an RFC 3339 timestamp: %w", prefix, err)
+			}
+			if !startsAt.IsZero() && !expiresAt.IsZero() && !startsAt.Truncate(time.Second).Before(expiresAt.Truncate(time.Second)) {
+				return fmt.Errorf("%s.starts_at must be before expires_at", prefix)
 			}
 			if _, dup := seen[modelID]; dup {
 				return fmt.Errorf("%s.model_id duplicates %q", prefix, modelID)

@@ -848,6 +848,7 @@ export async function runPublish(opts, log) {
   let worktreeAdded = false;
   let pushed = false;
   let prUrl = '';
+  let minDenyVersion = denyVersion;
   let version = 0;
   try {
     const appComposePath = path.join(scratch, 'app_compose.json');
@@ -896,6 +897,22 @@ export async function runPublish(opts, log) {
     );
     if (committed.version < live.version) {
       fail(EXIT.PUBLISH, `origin/main holds manifest v${committed.version} but the site serves v${live.version}; apps would ignore a bump from it`);
+    }
+    const committedDenyPath = path.join(wellKnown, DENYLIST_NAME);
+    const committedDenySigPath = path.join(wellKnown, `${DENYLIST_NAME}.sig`);
+    if (fs.existsSync(committedDenyPath) || fs.existsSync(committedDenySigPath)) {
+      const committedDeny = verifyDenyListDoc(
+        readFileBounded('committed deny list', committedDenyPath, MAX_DOC_BYTES),
+        readFileBounded('committed deny list signature', committedDenySigPath, 64),
+        opts.denyKey,
+      );
+      if (committedDeny.revoked.has(target.composeHash)) {
+        fail(EXIT.REVOKED, `target compose_hash is REVOKED in origin/main deny list v${committedDeny.version}`);
+      }
+      if (denyVersion < committedDeny.version) {
+        fail(EXIT.DENYLIST, `deny list version regressed: origin/main holds v${committedDeny.version} but the site served v${denyVersion}`);
+      }
+      minDenyVersion = Math.max(minDenyVersion, committedDeny.version);
     }
     const signArgs = ['scripts/sign-enclave-releases.mjs', '--key', keyAbs, '--out', 'public/.well-known', '--add-release',
       '--compose-hash', target.composeHash, '--confinement-hash', target.confinementHash, '--commit', commit];
@@ -963,8 +980,8 @@ export async function runPublish(opts, log) {
       const now = await fetchManifest(manifestUrl, opts.releaseKey, { timeoutMs: pollTimeout() });
       if (now.version >= version && findRelease(now, target).listed) {
         const nowDeny = await fetchDenyListDoc(manifestUrl, opts.denyKey, { timeoutMs: pollTimeout() });
-        if (nowDeny.version < denyVersion) {
-          fail(EXIT.DENYLIST, `deny list version regressed from v${denyVersion} to v${nowDeny.version}`);
+        if (nowDeny.version < minDenyVersion) {
+          fail(EXIT.DENYLIST, `deny list version regressed from v${minDenyVersion} to v${nowDeny.version}`);
         }
         if (nowDeny.revoked.has(target.composeHash)) {
           fail(EXIT.REVOKED, 'target compose_hash was REVOKED in the signed deny list while waiting for the manifest');

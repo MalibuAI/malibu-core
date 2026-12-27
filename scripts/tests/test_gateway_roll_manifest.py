@@ -327,6 +327,12 @@ echo https://github.com/MalibuAI/malibu/pull/999
                                      "--standby-instance-id", INSTANCE, env=phala_env)
                 self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                 self.assertIn("gate passed for --mode manifest-check", proc.stdout)
+        # Non-loopback GATEWAY_ROLL_TEST_PHALA_API_URL is rejected by the gate
+        proc = self.run_roll("--mode", "manifest-check", "--standby-cvm-id", CVM_UUID,
+                             "--standby-instance-id", INSTANCE,
+                             env={"GATEWAY_ROLL_TEST_PHALA_API_URL": "https://evil.example"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--test-phala-api-url must be an http:// loopback URL", proc.stderr)
         # Bad --standby-cvm-id rejected on manifest-check / switch / manifest-publish
         for bad_cid in ("app_12345678", "../bad"):
             for mode in ("manifest-check", "switch", "manifest-publish"):

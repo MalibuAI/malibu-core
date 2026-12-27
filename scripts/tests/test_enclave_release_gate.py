@@ -533,6 +533,38 @@ echo https://github.com/MalibuAI/malibu/pull/1004
         self.assertEqual(proc.returncode, 13, proc.stderr + proc.stdout)
         self.assertIn("deny list version regressed from v2 to v1", proc.stdout + proc.stderr)
 
+    def test_publish_rejects_stale_live_denylist_behind_origin_main(self) -> None:
+        self.fx.publish([release("ab" * 32)])
+        # Build origin/main with deny list v3, while live site serves older validly signed v2.
+        fake_malibu(self.fx, self.tmp)
+        wk = self.tmp / "malibu" / "public" / ".well-known"
+        d3 = wk / "malibu-enclave-denylist.json"
+        d3.write_text(json.dumps({"version": 3, "issued_at": "2026-12-26T00:00:00Z", "revoked": []}))
+        subprocess.run(["node", "-e",
+                        "const c=require('node:crypto'),f=require('node:fs');"
+                        "f.writeFileSync(process.argv[2]+'.sig',c.sign(null,f.readFileSync(process.argv[2]),c.createPrivateKey(f.readFileSync(process.argv[1]))));",
+                        str(self.fx.deny_key), str(d3)], check=True)
+        subprocess.run(["git", "-C", str(self.tmp / "malibu"), "add", "public/.well-known/malibu-enclave-denylist.json",
+                        "public/.well-known/malibu-enclave-denylist.json.sig"], check=True)
+        subprocess.run(["git", "-C", str(self.tmp / "malibu"), "commit", "--quiet", "-m", "bump denylist v3"], check=True)
+        subprocess.run(["git", "-C", str(self.tmp / "malibu"), "push", "--quiet", "origin", "main"], check=True)
+        verifier, pins = publish_stubs(self.tmp, 0, STUB_SIGNER)
+        gh = self.tmp / "gh_never"
+        gh.write_text("#!/usr/bin/env bash\nexit 99\n")
+        gh.chmod(0o755)
+        args = ["node", str(HELPER), "publish", "--manifest-url", self.fx.manifest_url,
+                "--target-phala-cvm", CVM_UUID, "--test-phala-api-url", self.fx.origin,
+                "--expect-instance-id", INSTANCE, "--reference", str(REFERENCE_PATH),
+                "--commit", "2" * 40, "--malibu-repo", str(self.tmp / "malibu"),
+                "--app-compose-verifier", str(verifier), "--test-app-compose-verifier", str(verifier),
+                "--test-signer-pins", pins, "--gh-bin", str(gh), "--no-wait",
+                *self.fx.helper_keys()]
+        env = {**os.environ, "HOME": str(self.tmp), "PHALA_CLOUD_API_KEY": self.api_key,
+               "MALIBU_RELEASE_SIGNING_KEY_FILE": str(self.fx.release_key)}
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(proc.returncode, 13, proc.stderr + proc.stdout)
+        self.assertIn("origin/main holds v3 but the site served v2", proc.stderr)
+
 
 class HelperPublishTest(unittest.TestCase):
     """publish against a fake MalibuAI/malibu clone, a stub signer and a stub gh."""

@@ -84,6 +84,7 @@ func (c Config) validateAdmin() error {
 		{name: "coordinator.payout_token", value: strings.TrimSpace(c.Coordinator.PayoutToken)},
 		{name: "support.agent_token", value: strings.TrimSpace(c.Support.AgentToken)},
 		{name: "support.approver_token", value: strings.TrimSpace(c.Support.ApproverToken)},
+		{name: "support.grant_token", value: strings.TrimSpace(c.Support.GrantToken)},
 	}
 	for i, f := range scoped {
 		v := strings.TrimSpace(*f.dst)

@@ -39,6 +39,13 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 		Store:               billingStore,
 		Logger:              logger.With().Str("subsystem", "payment_emails").Logger(),
 	}))
+	supportGrants := plansapi.NewSupportGrantsHandler(plansapi.SupportGrantsDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "support_grants").Logger(),
+	})
+	mux.Handle(plansapi.InternalSupportCreditGrantPath, supportGrants)
+	mux.Handle(plansapi.InternalSupportUnlimitedGrantPath, supportGrants)
 	mux.Handle(plansapi.PlansPrefix, handler)
 	var cryptoAnchor plansapi.CryptoAnchorProvider
 	if card != nil {

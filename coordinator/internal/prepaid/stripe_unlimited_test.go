@@ -1617,3 +1617,80 @@ func TestUnlimitedCancelLeavesManualCollectionInvoice(t *testing.T) {
 		t.Fatalf("manual-collection invoice = %v, want open", got)
 	}
 }
+
+func TestUnlimitedDuplicateLiveSubscriptionRefundsPaidTrialInvoice(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(24 * time.Hour)
+
+	// Primary live subscription on acct_dup.
+	fake.addSub("sub_dup_1", "acct_dup", "trial", "trialing", 1, *now, end)
+	fake.addInvoice("in_dup_1", "sub_dup_1", "acct_dup", "pi_dup_1", "trial", "fp_dup_1", billing.UnlimitedTrialFeeCents, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_dup_cs1", "checkout.session.completed", map[string]any{"id": "cs_dup_1", "mode": "subscription", "subscription": "sub_dup_1"}); rec.Code != 200 {
+		t.Fatalf("primary checkout %d %s", rec.Code, rec.Body)
+	}
+	if rec := postStripeEvent(t, svc, *now, "evt_dup_inv1", "invoice.paid", map[string]any{"id": "in_dup_1"}); rec.Code != 200 {
+		t.Fatalf("primary invoice.paid %d %s", rec.Code, rec.Body)
+	}
+
+	// Duplicate live subscription with an already-paid $1 trial latest_invoice
+	// (no separate invoice.paid event delivered).
+	fake.addSub("sub_dup_2", "acct_dup", "trial", "trialing", 1, *now, end)
+	fake.addInvoice("in_dup_2", "sub_dup_2", "acct_dup", "pi_dup_2", "trial", "fp_dup_2", billing.UnlimitedTrialFeeCents, 1, *now, end)
+	fake.mu.Lock()
+	fake.subs["sub_dup_2"]["latest_invoice"] = "in_dup_2"
+	fake.mu.Unlock()
+
+	if rec := postStripeEvent(t, svc, *now, "evt_dup_sub2", "customer.subscription.created", map[string]any{"id": "sub_dup_2"}); rec.Code != 200 {
+		t.Fatalf("duplicate subscription.created %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.deleted) != 1 || fake.deleted[0] != "sub_dup_2" {
+		t.Fatalf("expected sub_dup_2 canceled, got %v", fake.deleted)
+	}
+	if len(fake.refunds) != 1 || fake.refunds[0] != "pi_dup_2" || fake.refundKey[0] != "unlim-refund:in_dup_2" {
+		t.Fatalf("expected pi_dup_2 refunded once, got refunds=%v keys=%v", fake.refunds, fake.refundKey)
+	}
+	if g, err := store.GetUnlimitedInvoiceGrant(ctx, "in_dup_2"); err != nil || !g.Found || g.Granted {
+		t.Fatalf("duplicate invoice grant row = %+v err=%v, want found & not granted", g, err)
+	}
+
+	// Replaying the duplicate subscription event does not double-refund.
+	if rec := postStripeEvent(t, svc, *now, "evt_dup_sub2_replay", "customer.subscription.updated", map[string]any{"id": "sub_dup_2"}); rec.Code != 200 {
+		t.Fatalf("replay %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.refunds) != 1 {
+		t.Fatalf("expected no double refund on replay, got %v", fake.refunds)
+	}
+}
+
+func TestUnlimitedDuplicateCanceledSubscriptionRefundsPaidTrialInvoice(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(24 * time.Hour)
+
+	fake.addSub("sub_dupc_1", "acct_dupc", "trial", "trialing", 1, *now, end)
+	fake.addInvoice("in_dupc_1", "sub_dupc_1", "acct_dupc", "pi_dupc_1", "trial", "fp_dupc_1", billing.UnlimitedTrialFeeCents, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_dupc_cs1", "checkout.session.completed", map[string]any{"id": "cs_dupc_1", "mode": "subscription", "subscription": "sub_dupc_1"}); rec.Code != 200 {
+		t.Fatalf("primary checkout %d %s", rec.Code, rec.Body)
+	}
+	if rec := postStripeEvent(t, svc, *now, "evt_dupc_inv1", "invoice.paid", map[string]any{"id": "in_dupc_1"}); rec.Code != 200 {
+		t.Fatalf("primary invoice.paid %d %s", rec.Code, rec.Body)
+	}
+
+	// Duplicate subscription is already canceled, but its $1 trial invoice was paid and never ingested.
+	fake.addSub("sub_dupc_2", "acct_dupc", "trial", "canceled", 1, *now, end)
+	fake.addInvoice("in_dupc_2", "sub_dupc_2", "acct_dupc", "pi_dupc_2", "trial", "fp_dupc_2", billing.UnlimitedTrialFeeCents, 1, *now, end)
+	fake.mu.Lock()
+	fake.subs["sub_dupc_2"]["latest_invoice"] = "in_dupc_2"
+	fake.mu.Unlock()
+
+	if rec := postStripeEvent(t, svc, *now, "evt_dupc_sub2", "customer.subscription.deleted", map[string]any{"id": "sub_dupc_2"}); rec.Code != 200 {
+		t.Fatalf("duplicate canceled event %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.refunds) != 1 || fake.refunds[0] != "pi_dupc_2" || fake.refundKey[0] != "unlim-refund:in_dupc_2" {
+		t.Fatalf("expected pi_dupc_2 refunded once, got refunds=%v keys=%v", fake.refunds, fake.refundKey)
+	}
+	if g, err := store.GetUnlimitedInvoiceGrant(ctx, "in_dupc_2"); err != nil || !g.Found || g.Granted {
+		t.Fatalf("duplicate invoice grant row = %+v err=%v, want found & not granted", g, err)
+	}
+}

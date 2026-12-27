@@ -1206,7 +1206,7 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 					return unlimitedFail(vErr)
 				}
 				recordEv("", 0)
-				return unlimitedEventResult{handled: true}
+				return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
 			}
 			canceledSub, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID)
 			if cErr != nil {
@@ -1226,7 +1226,11 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 			}
 			recordEv("canceled", canceledMs)
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: duplicate live subscription canceled")
-			return unlimitedEventResult{handled: true}
+			healSub := st
+			if canceledSub.latestInvoiceID() != "" {
+				healSub = canceledSub
+			}
+			return s.healUnlimitedLatestInvoice(ctx, us, eventID, healSub)
 		}
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("event_type", eventType).Str("subscription_id", st.ID).Msg("unlimited webhook: subscription sync failed")
 		return unlimitedFail(err)

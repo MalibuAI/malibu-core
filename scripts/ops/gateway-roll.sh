@@ -444,6 +444,8 @@ case "$mode" in
     if [[ "$force_break_lock" == "true" ]]; then
       lock_cmd_args+=("--force-break-lock")
     fi
+    # scrub_env strips _MALIBU_LOCK_NONCE and all secret env vars; lock-*
+    # subcommands always acquire LOCK_EX | LOCK_NB and ignore any caller nonce.
     exec env "${scrub_env[@]}" python3 -I -B "$script_dir/gateway_deploy_lock.py" "$lock_subcmd" ${lock_cmd_args[@]+"${lock_cmd_args[@]}"}
     ;;
 esac
@@ -811,9 +813,16 @@ esac
 # --- machine-wide deploy lock (mutating non-dry-run modes only) -------------
 # Must run after flag/URL/key validation and BEFORE unsetting caller key env
 # vars, creating tmp_root, or making any network call/mutation.
+# Threat model: advisory single-UID protection; _MALIBU_LOCK_NONCE is only
+# accepted when verify confirms an active LOCK_EX holder, matching nonce, and
+# matching wrapper_pid/child_pid PPID.
 malibu_lock_wrapper_pid=""
 in_switch_cleanup=false
 require_lock_wrapper_alive() {
+  # Checks live PPID before each mutating step so a SIGKILLed wrapper stops
+  # the child before the next mutation (an already-in-flight HTTP/CLI call may
+  # still finish; timeouts must signal the full process group). Theoretical
+  # limitation: PID reuse matching the dead wrapper's exact PID could pass.
   [[ -n "$malibu_lock_wrapper_pid" && "$in_switch_cleanup" != "true" ]] || return 0
   local live_ppid=""
   live_ppid="$(ps -o ppid= -p "$$" 2>/dev/null | tr -d '[:space:]')" || true

@@ -118,8 +118,8 @@ class GatewayDeployLockTest(unittest.TestCase):
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockGatewayHandler)
         srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.shutdown)
         self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{srv.server_port}"
 
     def _make_key(self, name: str = "repl.key") -> Path:
@@ -708,6 +708,9 @@ exec "{sys.executable}" "$@"
                 return 0
 
             def wait(self) -> int:
+                # Assert wrapper already scrubbed all secret env vars while child is live.
+                for name in secret_vars:
+                    assert name not in os.environ, f"{name} still in wrapper env during child.wait()"
                 return 0
 
         def _fake_popen(*_a: object, **kw: object) -> _FakeChild:
@@ -817,13 +820,23 @@ exec "{sys.executable}" "$@"
             srv.role = name  # type: ignore[attr-defined]
             srv.daemon_threads = True
             threading.Thread(target=srv.serve_forever, daemon=True).start()
-            self.addCleanup(srv.shutdown)
             self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
             servers[name] = f"http://127.0.0.1:{srv.server_port}"
 
         key = self._make_key("sw.key")
         err_log = self.td / "child-err.log"
         out_log = self.td / "child-out.log"
+        child_pid_box: list[int] = []
+
+        def _cleanup_child() -> None:
+            for cpid in child_pid_box:
+                try:
+                    os.kill(cpid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        self.addCleanup(_cleanup_child)
         with open(out_log, "w", encoding="utf-8") as fout, open(err_log, "w", encoding="utf-8") as ferr:
             proc = subprocess.Popen(
                 [
@@ -841,14 +854,23 @@ exec "{sys.executable}" "$@"
                 stderr=ferr,
                 env=self._env(fx.env()),
             )
-            rc = proc.wait(timeout=20)
+            try:
+                rc = proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise
             self.assertEqual(rc, -signal.SIGKILL)
             self.assertTrue(killed.is_set(), "wrapper was never SIGKILLed")
+            if self.lock_file.exists():
+                raw = self.lock_file.read_text(encoding="utf-8").strip()
+                if raw:
+                    child_pid_box.append(int(json.loads(raw)["child_pid"]))
             # Wait for the orphaned child to detect dead wrapper and abort.
             deadline = time.time() + 15
             while time.time() < deadline:
                 text = err_log.read_text(encoding="utf-8")
-                if "exited unexpectedly" in text or "aborting before next mutation" in text:
+                if "exited unexpectedly" in text and "aborting before next mutation" in text:
                     break
                 time.sleep(0.1)
 
@@ -856,6 +878,42 @@ exec "{sys.executable}" "$@"
         self.assertIn("exited unexpectedly", err_text)
         self.assertIn("aborting before next mutation", err_text)
         self.assertEqual(posts, [], f"expected zero mutating POSTs after wrapper SIGKILL, got {posts}")
+
+    def test_fence_force_break_lock_end_to_end_preserves_other_owners_lease(self) -> None:
+        acq = self._roll(
+            "--mode", "lock-acquire",
+            "--lock-owner", "other-session",
+            "--lock-ttl", "600",
+            "--lock-reason", "ongoing work",
+        )
+        self.assertEqual(acq.returncode, 0, acq.stderr)
+        before_lease = self.lease_file.read_text(encoding="utf-8")
+        url = self._start_mock_gateway()
+        key = self._make_key("fb.key")
+
+        # Without --force-break-lock, fence fails closed naming the holder.
+        refused = self._roll(
+            "--mode", "fence",
+            "--primary-instance-url", url,
+            "--replication-key-file", str(key),
+            "--lock-owner", "override-session",
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("other-session", refused.stderr)
+
+        # With --force-break-lock, fence warns loudly, succeeds, and leaves the
+        # other owner's lease file untouched on disk.
+        forced = self._roll(
+            "--mode", "fence",
+            "--primary-instance-url", url,
+            "--replication-key-file", str(key),
+            "--lock-owner", "override-session",
+            "--force-break-lock",
+        )
+        self.assertEqual(forced.returncode, 0, forced.stderr + forced.stdout)
+        self.assertIn("WARNING", forced.stderr)
+        self.assertIn("other-session", forced.stderr)
+        self.assertEqual(self.lease_file.read_text(encoding="utf-8"), before_lease)
 
     def test_cmd_run_force_break_malformed_lease_warns_and_leaves_file(self) -> None:
         self.lock_file.write_bytes(b"")

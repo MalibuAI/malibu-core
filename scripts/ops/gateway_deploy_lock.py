@@ -885,6 +885,15 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    """Verify active lock ownership from inside a locked child.
+
+    Threat model: advisory single-UID protection. Same-UID callers are trusted
+    (they can already read the 0600 lock file); verify defends against
+    accidental bypass, unheld locks, and cross-process nonce replay by checking
+    (1) LOCK_EX | LOCK_NB raises BlockingIOError (an active holder exists),
+    (2) hmac.compare_digest on the 256-bit nonce, and (3) os.getppid() matches
+    wrapper_pid (direct child) or child_pid (exec'd gateway-roll.sh child).
+    """
     lock_path = resolve_lock_path(args.lock_file)
     _, lock_name, _ = _split_names(lock_path)
     parent = os.path.dirname(lock_path)
@@ -1002,6 +1011,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         except OSError as exc:
             raise LockError(f"failed to create startup pipe: {exc.strerror or type(exc).__name__}")
 
+        # close_fds=True is intentional so operational children (phala, curl,
+        # ssh) can never inherit and wedge the lock FD. Catchable fatal signals
+        # are forwarded and awaited before unlocking. If the wrapper PID alone
+        # (not the process group) is SIGKILLed, the kernel drops flock; the
+        # child's require_lock_wrapper_alive guard aborts before its next
+        # mutating step, though an already-in-flight command can finish.
+        # Operators/timeouts must therefore signal the whole process group.
         trampoline = [sys.executable, "-I", "-B", "-c", _EXEC_WAIT_SCRIPT, str(r_fd), *cmd]
         try:
             child = subprocess.Popen(

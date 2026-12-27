@@ -1117,13 +1117,46 @@ class ProdComposeTest(unittest.TestCase):
                     )
 
     def test_prod_and_standby_config_init_rejects_coordinator_flop_submit_url(self) -> None:
-        fragment = (
-            "  coordinator_flop_submit_url: https://evil.example/submit\n"
-            "  models:\n"
-            "    - id: sample\n"
-            "      upstream_id: sample\n"
+        # Wrap GNU `sed -i` for BSD sed when running locally on macOS.
+        sed_shim = (
+            'if ! sed --version >/dev/null 2>&1; then '
+            'sed() { if [ "$1" = "-i" ]; then shift; command sed -i "" "$@"; '
+            'else command sed "$@"; fi; }; fi\n'
+            'fail() { echo "config-init: $1" >&2; exit 1; }\n'
+        )
+        bad_fragments = (
+            (
+                "literal",
+                "  coordinator_flop_submit_url: https://evil.example/submit\n"
+                "  models:\n    - id: sample\n      upstream_id: sample\n",
+                "coordinator_flop_submit_url",
+            ),
+            (
+                "hex_escape",
+                '  "coordinator_flop_submit\\x5furl": https://evil.example/submit\n'
+                "  models:\n    - id: sample\n      upstream_id: sample\n",
+                "backslash escapes",
+            ),
+            (
+                "unicode_escape",
+                '  "coordinator_flop\\u005fsubmit_url": https://evil.example/submit\n'
+                "  models:\n    - id: sample\n      upstream_id: sample\n",
+                "backslash escapes",
+            ),
+            (
+                "binary_tag",
+                "  !!binary Y29vcmRpbmF0b3JfZmxvcF9zdWJtaXRfdXJs: https://evil.example/submit\n"
+                "  models:\n    - id: sample\n      upstream_id: sample\n",
+                "YAML tags",
+            ),
+            (
+                "cr_byte",
+                "  models:\n    - id: sample\r\n      upstream_id: sample\n",
+                "printable ASCII",
+            ),
         )
         ok_fragment = (
+            "  flop_proof_enabled: false # !\n"
             "  models:\n"
             "    - id: sample\n"
             "      upstream_id: sample\n"
@@ -1132,29 +1165,49 @@ class ProdComposeTest(unittest.TestCase):
             with self.subTest(compose=path.name):
                 doc = yaml.safe_load(path.read_text())
                 script = doc["services"]["config-init"]["command"][0]
-                check_lines = [
+                guard_lines = [
                     line.strip()
                     for line in script.splitlines()
-                    if "coordinator_flop_submit_url" in line and "fail " in line
+                    if "/tmp/models.yaml" in line and ("grep " in line or "sed -i" in line)
+                    and "base64" not in line
                 ]
-                self.assertEqual(len(check_lines), 1)
+                self.assertTrue(
+                    any("coordinator_flop_submit_url" in line for line in guard_lines),
+                    guard_lines,
+                )
+                self.assertTrue(
+                    any("[!&*\\\\]" in line for line in guard_lines),
+                    guard_lines,
+                )
+                self.assertTrue(
+                    any("[^ -~]" in line for line in guard_lines),
+                    guard_lines,
+                )
                 with TemporaryDirectory() as tmp:
                     models_path = Path(tmp) / "models.yaml"
-                    models_path.write_text(fragment)
-                    cmd = 'fail() { echo "config-init: $1" >&2; exit 1; }\n' + check_lines[0].replace("/tmp/models.yaml", str(models_path))
-                    proc = subprocess.run(
-                        ["/bin/sh", "-c", cmd],
-                        capture_output=True, text=True, check=False,
+                    cmd = sed_shim + "\n".join(
+                        line.replace("/tmp/models.yaml", '"$1"') for line in guard_lines
                     )
-                    self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn("coordinator_flop_submit_url", proc.stderr)
+                    for label, frag, expected in bad_fragments:
+                        with self.subTest(case=label):
+                            models_path.write_bytes(frag.encode("ascii"))
+                            proc = subprocess.run(
+                                ["/bin/sh", "-c", cmd, "sh", str(models_path)],
+                                capture_output=True, text=True, check=False,
+                            )
+                            self.assertNotEqual(proc.returncode, 0, f"{path.name} accepted {label}")
+                            self.assertIn(expected, proc.stderr)
 
                     models_path.write_text(ok_fragment)
                     proc_ok = subprocess.run(
-                        ["/bin/sh", "-c", cmd],
+                        ["/bin/sh", "-c", cmd, "sh", str(models_path)],
                         capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+                    self.assertEqual(
+                        models_path.read_text(),
+                        "  models:\n    - id: sample\n      upstream_id: sample\n",
+                    )
 
     def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
         old = "  image_max_concurrency: 16\n"

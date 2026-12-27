@@ -235,5 +235,16 @@ class CheckEnvFileTest(unittest.TestCase):
         errs = mod.check_models_fragment(env)
         self.assertTrue(any("coordinator_flop_submit_url" in e for e in errs), errs)
 
+    def test_standby_compose_runs_models_fragment_checks(self):
+        standby_compose = (ROOT / "deploy/tee/docker-compose.standby.yaml").read_text()
+        for frag in (
+            "  coordinator_flop_submit_url: https://evil.example/submit\n",
+            '  "coordinator_flop_submit\\x5furl": https://evil.example/submit\n',
+        ):
+            with self.subTest(frag=frag.strip()):
+                b64 = base64.b64encode(frag.encode()).decode()
+                _, errs = mod.check(standby_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={b64}\n")
+                self.assertTrue(any(e.startswith("ROUTER_BACKEND_MODELS_YAML_B64:") for e in errs), errs)
+
 if __name__ == "__main__":
     unittest.main()

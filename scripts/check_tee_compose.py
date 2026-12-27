@@ -1941,7 +1941,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "75d24dd7eac7d05006cb397acb57546e7b341c8edfbbe4fb7bbf1b3176fbdfe5"
+STANDBY_CANONICAL_SHA256 = "db79eda7537d5e0ef4a0db45e513db9fd727ee20970fdb9836a452b9a0807aee"
 
 
 def prod_is_attested(services: Any) -> bool:

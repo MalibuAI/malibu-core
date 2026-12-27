@@ -67,6 +67,7 @@ FORBIDDEN_TEE_ENVS = (
 ATTESTED_IMAGE = "ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:"
 POLICY_SHA_LINE = re.compile(r'^ *TEE_ROUTER_UPSTREAM_POLICY_SHA256: "([0-9a-f]{64})"$', re.M)
 SEALED_ROUTE_GUARD = "grep 'ehbp_upstream_url' /tmp/models.yaml"
+FLOP_SUBMIT_URL_GUARD = "grep -q 'coordinator_flop_submit_url' /tmp/models.yaml"
 SEALED_ROUTE_LINE = re.compile(r"^ +ehbp_upstream_url: http://127\.0\.0\.1:18443$")
 
 
@@ -254,7 +255,7 @@ def check(compose_text, env_text):
                         errors.append(f"{OPTIONAL_PAYOUT_TOKEN}: must differ from {other}")
     if ATTESTED_IMAGE in compose_text:
         errors += check_attested(compose_text, env)
-    if SEALED_ROUTE_GUARD in compose_text and env.get("ROUTER_BACKEND_MODELS_YAML_B64", "").strip():
+    if (SEALED_ROUTE_GUARD in compose_text or FLOP_SUBMIT_URL_GUARD in compose_text) and env.get("ROUTER_BACKEND_MODELS_YAML_B64", "").strip():
         errors += check_models_fragment(env)
     seen = {}
     for name in OTHER_CREDENTIALS + SCOPED_KEYS:

@@ -211,6 +211,39 @@ class CheckEnvFileTest(unittest.TestCase):
                      "deploy/tee/docker-compose.staging.yaml"):
             self.assertIn("${COORDINATOR_PAYOUT_TOKEN:-}", (ROOT / path).read_text(), path)
 
+    def test_optional_relay_buyer_ref(self):
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        good = "0123456789abcdef" * 4
+        base = "https://relay.example/_relay/video"
+
+        def errs_for(env):
+            return mod.check(compose, env)[1]
+
+        self.assertEqual(errs_for("MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET=\n"), [])
+        self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS={base}, https://relay2.example/_relay/video\n"
+                                  f"MALIBU_RELAY_BUYER_REF_SECRET={good}\n"), [])
+        self.assertEqual(errs_for("MALIBU_RELAY_BUYER_REF_SECRET=\n"),
+                         ["MALIBU_RELAY_BASE_URLS: missing (keep the name in the env file; an empty value is allowed)"])
+        self.assertEqual(errs_for("MALIBU_RELAY_BASE_URLS=\n"),
+                         ["MALIBU_RELAY_BUYER_REF_SECRET: missing (keep the name in the env file; an empty value is allowed)"])
+        for bad in ("http://relay.example/_relay/video", base + "?k=1", "https://u:p@relay.example/x", "relay.example/x"):
+            errs = errs_for(f"MALIBU_RELAY_BASE_URLS={base},{bad}\nMALIBU_RELAY_BUYER_REF_SECRET=\n")
+            self.assertEqual(errs, ["MALIBU_RELAY_BASE_URLS: entry 2 must be an absolute https URL without userinfo, query or fragment"], bad)
+        self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={'0123456789abcdef'}\n"),
+                         ["MALIBU_RELAY_BUYER_REF_SECRET: shorter than 32 bytes"])
+        self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={'r' * 40}\n"),
+                         ["MALIBU_RELAY_BUYER_REF_SECRET: too repetitive (generate it with openssl rand -hex 32)"])
+        errs = errs_for(f"MALIBU_ROUTER_API_KEY={good}\nMALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={good}\n")
+        self.assertEqual(errs, ["MALIBU_RELAY_BUYER_REF_SECRET: must differ from MALIBU_ROUTER_API_KEY"])
+        self.assertFalse(any(good in e for e in errs))
+        # Not checked when the compose file has no such reference.
+        self.assertEqual(mod.check("A: ${A:?required}\n", "A=1\n")[1], [])
+        for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml"):
+            text = (ROOT / path).read_text()
+            self.assertIn("${MALIBU_RELAY_BASE_URLS:-}", text, path)
+            self.assertIn("${MALIBU_RELAY_BUYER_REF_SECRET:-}", text, path)
+
     def test_models_fragment_drops_auto_routing_enabled_before_char_rules(self):
         frag = "  auto_routing_enabled: false # !\n  models:\n    - id: sample\n"
         env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(frag.encode()).decode()}

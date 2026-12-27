@@ -54,6 +54,13 @@ HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL", "MACPROVIDER_GATEWAY_PEER_URL")
 # credentials at startup; the file holds more of them than the gateway sees).
 OPTIONAL_PAYOUT_TOKEN = "COORDINATOR_PAYOUT_TOKEN"
 OPTIONAL_PAYOUT_TOKEN_MIN_BYTES = 32
+# Optional relay video buyer reference (`${NAME:-}`, SPEC-006-R033): both
+# names must be in the env file; empty values send no reference and refuse
+# relay start frames. When set, the secret follows the payout-token rules and
+# every base is an absolute https URL without userinfo, query or fragment.
+OPTIONAL_RELAY_BASE_URLS = "MALIBU_RELAY_BASE_URLS"
+OPTIONAL_RELAY_BUYER_REF_SECRET = "MALIBU_RELAY_BUYER_REF_SECRET"
+OPTIONAL_RELAY_BUYER_REF_SECRET_MIN_BYTES = 32
 # In TEE deployments, the peer replication seed is derived in-enclave by
 # peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
 # tmpfs file. Env-supplied seeds are refused because os.Unsetenv does not hide
@@ -140,6 +147,35 @@ def check_sealed_routes_in_policy(policy, env):
     for route, model in sealed_route_models(fragment.decode("utf-8", "replace")):
         if model.lower() not in models:
             errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: sealed route {route!r} sends a model the upstream policy does not allow; drop its ehbp_upstream_url or extend the policy")
+    return errors
+
+
+def check_relay_buyer_ref(compose_text: str, env: dict[str, str]) -> list[str]:
+    errors: list[str] = []
+    if re.search(r"\$\{" + OPTIONAL_RELAY_BASE_URLS + r":-\}", compose_text):
+        if OPTIONAL_RELAY_BASE_URLS not in env:
+            errors.append(f"{OPTIONAL_RELAY_BASE_URLS}: missing (keep the name in the env file; an empty value is allowed)")
+        else:
+            for i, raw in enumerate(p.strip() for p in _unquoted(env[OPTIONAL_RELAY_BASE_URLS]).split(",")):
+                if not raw:
+                    continue
+                u = urlsplit(raw)
+                if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment or "?" in raw or "#" in raw:
+                    errors.append(f"{OPTIONAL_RELAY_BASE_URLS}: entry {i + 1} must be an absolute https URL without userinfo, query or fragment")
+    name = OPTIONAL_RELAY_BUYER_REF_SECRET
+    if re.search(r"\$\{" + name + r":-\}", compose_text):
+        if name not in env:
+            errors.append(f"{name}: missing (keep the name in the env file; an empty value is allowed)")
+        else:
+            secret = _unquoted(env[name]).strip()
+            if secret:
+                if len(secret.encode()) < OPTIONAL_RELAY_BUYER_REF_SECRET_MIN_BYTES:
+                    errors.append(f"{name}: shorter than {OPTIONAL_RELAY_BUYER_REF_SECRET_MIN_BYTES} bytes")
+                elif _entropy_bits_per_byte(secret) < 3.5:
+                    errors.append(f"{name}: too repetitive (generate it with openssl rand -hex 32)")
+                for other in sorted(env):
+                    if other != name and secret == _unquoted(env[other]).strip():
+                        errors.append(f"{name}: must differ from {other}")
     return errors
 
 
@@ -253,6 +289,7 @@ def check(compose_text, env_text):
                 for other in sorted(env):
                     if other != OPTIONAL_PAYOUT_TOKEN and payout == _unquoted(env[other]).strip():
                         errors.append(f"{OPTIONAL_PAYOUT_TOKEN}: must differ from {other}")
+    errors += check_relay_buyer_ref(compose_text, env)
     if ATTESTED_IMAGE in compose_text:
         errors += check_attested(compose_text, env)
     if (SEALED_ROUTE_GUARD in compose_text or FLOP_SUBMIT_URL_GUARD in compose_text) and env.get("ROUTER_BACKEND_MODELS_YAML_B64", "").strip():

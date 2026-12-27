@@ -115,7 +115,7 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 	for _, m := range visibleVideos {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
-			entry := videoModelEntry(m, created, aliases, s.videoInputReferenceEnabled(m))
+			entry := videoModelEntry(m, created, aliases, s.videoInputReferenceEnabled(m) && !s.videoStartFrameBlocked(m))
 			if p := prices.videoPricing(m); p != nil {
 				entry["pricing"] = p
 			}

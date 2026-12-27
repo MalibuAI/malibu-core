@@ -165,10 +165,15 @@ def _one_of(value: Any, allowed: list[Any]) -> bool:
 
 # The only `${NAME:-}` references (empty default) the compose file may hold:
 # the optional one-time gateway.db import of the db-import service
-# (deploy/tee/DB-IMPORT.md) and the gateway's optional payout-route
-# credential (empty: the gateway sends the service token there). Every other
-# reference is `${NAME:?...}`.
-OPTIONAL_ENVS = frozenset({"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256", "COORDINATOR_PAYOUT_TOKEN"})
+# (deploy/tee/DB-IMPORT.md), the gateway's optional payout-route
+# credential (empty: the gateway sends the service token there), and the
+# gateway's relay video bases and buyer reference secret (empty: no reference
+# is sent and relay start frames are refused). Every other reference is
+# `${NAME:?...}`.
+OPTIONAL_ENVS = frozenset({
+    "DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256", "COORDINATOR_PAYOUT_TOKEN",
+    "MALIBU_RELAY_BASE_URLS", "MALIBU_RELAY_BUYER_REF_SECRET",
+})
 # `$${...}` is an escaped dollar (the config-init script), not a reference.
 REQUIRED_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):\?")
 OPTIONAL_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):-\}")
@@ -423,7 +428,8 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
         if missing_optional:
             errors.append(
                 f"allowed_envs lacks the optional names {missing_optional}: keep DB_IMPORT_URL, "
-                "DB_IMPORT_KEY, DB_IMPORT_SHA256 and COORDINATOR_PAYOUT_TOKEN in the encrypted env file "
+                "DB_IMPORT_KEY, DB_IMPORT_SHA256, COORDINATOR_PAYOUT_TOKEN, MALIBU_RELAY_BASE_URLS and "
+                "MALIBU_RELAY_BUYER_REF_SECRET in the encrypted env file "
                 "(EMPTY values when unused; blank the import values after an import, do not remove "
                 "them); see deploy/tee/README.md"
             )

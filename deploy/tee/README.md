@@ -315,6 +315,25 @@ state: an operator change through `/admin/kill-switch` is persisted in
 setting for wallet sign-in (`/v1/auth/wallet/challenge` + `/verify`) in
 `gateway/internal/config`.
 
+### Relay video buyer reference (prod and standby)
+
+The prod and standby gateways take two optional values (`${NAME:-}`,
+SPEC-006-R033 item 13). Both names must ALWAYS be in `.env.prod` (empty is
+allowed); `check_env_file.py` and `verify_app_compose.py` require them.
+
+- `MALIBU_RELAY_BASE_URLS`: comma-separated relay video bases, each the exact
+  `base_url` of the video models served by a relay (for example
+  `https://<relay-host>/_relay/video`). Only an exact scheme, host and path
+  match makes a model a relay target.
+- `MALIBU_RELAY_BUYER_REF_SECRET`: the buyer reference key, at least 32 bytes
+  (`openssl rand -hex 32`), distinct from every other value. It never leaves
+  the gateway. Rotating it gives every account a new reference at the relay.
+
+While either is empty, no reference is sent and start frames to relay models
+are refused (`503 video_start_frame_unavailable`); text-to-video keeps
+working. Set `buyer_ref: true` on a relay video model in the models fragment
+to make a missing value a startup error instead.
+
 ## Port policy and deploy
 
 `phala.toml` declares `restrict_mode = true` with two ports:

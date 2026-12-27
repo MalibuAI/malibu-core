@@ -33,6 +33,9 @@ type videoUpstream struct {
 	createCode      int
 	jobs            map[string]map[string]any
 	nextID          int
+	// buyerRefs records, per request, "METHOD rest" and the buyer
+	// reference header ("" when absent).
+	buyerRefs [][2]string
 }
 
 func (u *videoUpstream) set(id string, fields map[string]any) {
@@ -48,7 +51,12 @@ func (u *videoUpstream) handler(t *testing.T) http.HandlerFunc {
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		u.auth = append(u.auth, r.Header.Get("Authorization"))
-		rest := strings.TrimPrefix(r.URL.Path, "/v1/videos")
+		// A base may carry a path prefix (a relay facade).
+		rest := r.URL.Path
+		if i := strings.Index(rest, "/v1/videos"); i >= 0 {
+			rest = rest[i+len("/v1/videos"):]
+		}
+		u.buyerRefs = append(u.buyerRefs, [2]string{r.Method + " " + rest, r.Header.Get(videoBuyerRefHeader)})
 		switch {
 		case r.Method == http.MethodPost && rest == "":
 			fields := map[string]string{}

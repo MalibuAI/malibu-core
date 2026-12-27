@@ -399,12 +399,12 @@ func readInputRefChunks(r io.Reader) (chunks [][]byte, size int64, tooLarge bool
 }
 
 // sniffImageChunks is sniffImage over a chunked frame.
-func sniffImageChunks(chunks [][]byte) (string, bool) {
+func sniffImageChunks(chunks [][]byte) (ct string, width, height int, ok bool) {
 	if len(chunks) == 0 {
-		return "", false
+		return "", 0, 0, false
 	}
 	head := chunks[0]
-	ct := http.DetectContentType(head)
+	ct = http.DetectContentType(head)
 	switch ct {
 	case "image/png", "image/jpeg":
 		rs := make([]io.Reader, len(chunks))
@@ -412,9 +412,48 @@ func sniffImageChunks(chunks [][]byte) (string, bool) {
 			rs[i] = bytes.NewReader(c)
 		}
 		cfg, _, err := image.DecodeConfig(io.MultiReader(rs...))
-		return ct, err == nil && cfg.Width > 0 && cfg.Height > 0
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			return "", 0, 0, false
+		}
+		return ct, cfg.Width, cfg.Height, true
 	case "image/webp":
-		return sniffImage(head)
+		if _, ok := sniffImage(head); !ok {
+			return "", 0, 0, false
+		}
+		w, h, ok := webpDimensions(head)
+		if !ok {
+			return "", 0, 0, false
+		}
+		return ct, w, h, true
 	}
-	return "", false
+	return "", 0, 0, false
+}
+
+// webpDimensions reads the canvas size from a WebP header (lossy VP8,
+// lossless VP8L or extended VP8X), without decoding the image.
+func webpDimensions(b []byte) (width, height int, ok bool) {
+	if len(b) < 30 || string(b[0:4]) != "RIFF" || string(b[8:12]) != "WEBP" {
+		return 0, 0, false
+	}
+	le16 := func(i int) int { return int(b[i]) | int(b[i+1])<<8 }
+	le24 := func(i int) int { return int(b[i]) | int(b[i+1])<<8 | int(b[i+2])<<16 }
+	switch string(b[12:16]) {
+	case "VP8 ":
+		// Frame tag (3 bytes), start code 9d 01 2a, then 14-bit sizes.
+		if b[23] != 0x9d || b[24] != 0x01 || b[25] != 0x2a {
+			return 0, 0, false
+		}
+		width, height = le16(26)&0x3fff, le16(28)&0x3fff
+	case "VP8L":
+		if b[20] != 0x2f {
+			return 0, 0, false
+		}
+		bits := uint32(b[21]) | uint32(b[22])<<8 | uint32(b[23])<<16 | uint32(b[24])<<24
+		width, height = int(bits&0x3fff)+1, int((bits>>14)&0x3fff)+1
+	case "VP8X":
+		width, height = le24(24)+1, le24(27)+1
+	default:
+		return 0, 0, false
+	}
+	return width, height, width > 0 && height > 0
 }

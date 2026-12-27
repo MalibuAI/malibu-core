@@ -1,0 +1,149 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+const (
+	testRelayBase      = "https://relay.example/_relay/video"
+	testBuyerRefSecret = "test-only-buyer-ref-secret-0123456789abcdef"
+)
+
+func relayVideoModel() RouterBackendVideoModelConfig {
+	return RouterBackendVideoModelConfig{
+		ID: "org/relay-vid", UpstreamID: "up", BaseURL: testRelayBase, APIKey: "k",
+		Sizes: []string{"720x1280"}, Seconds: []int{4}, InputReference: true, BuyerRef: true,
+	}
+}
+
+func TestVideoBuyerRefConfigValidation(t *testing.T) {
+	good := RouterBackendConfig{
+		VideoRelayBaseURLs:  []string{"HTTPS://Relay.Example:443/_relay/video/"},
+		VideoBuyerRefSecret: testBuyerRefSecret,
+		VideoModels:         []RouterBackendVideoModelConfig{relayVideoModel()},
+	}
+	if err := ValidateRouterBackendVideoModels(good); err != nil {
+		t.Fatalf("good config: %v", err)
+	}
+	cases := map[string]func(*RouterBackendConfig){
+		"buyer_ref without bases":  func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = nil },
+		"buyer_ref without secret": func(rb *RouterBackendConfig) { rb.VideoBuyerRefSecret = "" },
+		"buyer_ref short secret": func(rb *RouterBackendConfig) {
+			rb.VideoBuyerRefSecret = strings.Repeat("s", MinVideoBuyerRefSecretBytes-1)
+		},
+		"buyer_ref other path":      func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = []string{"https://relay.example/_relay/other"} },
+		"buyer_ref host-only match": func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = []string{"https://relay.example"} },
+		"buyer_ref other host":      func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = []string{"https://relay2.example/_relay/video"} },
+		"http relay base":           func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = []string{"http://relay.example/_relay/video"} },
+		"relay base with query":     func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = []string{testRelayBase + "?x=1"} },
+		"relay base not absolute":   func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = []string{"relay.example/_relay/video"} },
+		"relay base twice":          func(rb *RouterBackendConfig) { rb.VideoRelayBaseURLs = []string{testRelayBase, testRelayBase + "/"} },
+		"dimension too small": func(rb *RouterBackendConfig) {
+			rb.VideoInputReferenceMaxDimension = MinVideoInputReferenceMaxDimension - 1
+		},
+		"dimension too large": func(rb *RouterBackendConfig) {
+			rb.VideoInputReferenceMaxDimension = MaxVideoInputReferenceMaxDimension + 1
+		},
+		"dimension negative": func(rb *RouterBackendConfig) { rb.VideoInputReferenceMaxDimension = -1 },
+	}
+	for name, mut := range cases {
+		rb := good
+		rb.VideoRelayBaseURLs = append([]string(nil), good.VideoRelayBaseURLs...)
+		mut(&rb)
+		err := ValidateRouterBackendVideoModels(rb)
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if strings.Contains(err.Error(), "relay.example") || strings.Contains(err.Error(), testBuyerRefSecret) {
+			t.Errorf("%s: error echoes a base URL or the secret: %v", name, err)
+		}
+	}
+	// Without the flag, missing buyer reference configuration is a runtime
+	// refusal of start frames, not a startup error.
+	noFlag := relayVideoModel()
+	noFlag.BuyerRef = false
+	if err := ValidateRouterBackendVideoModels(RouterBackendConfig{VideoModels: []RouterBackendVideoModelConfig{noFlag}}); err != nil {
+		t.Fatalf("relay model without buyer_ref and without secret: %v", err)
+	}
+	if d := (RouterBackendConfig{}).VideoInputReferenceDimension(); d != DefaultVideoInputReferenceMaxDimension {
+		t.Fatalf("default dimension = %d", d)
+	}
+	if d := (RouterBackendConfig{VideoInputReferenceMaxDimension: 8192}).VideoInputReferenceDimension(); d != 8192 {
+		t.Fatalf("dimension = %d", d)
+	}
+}
+
+func TestIsVideoRelayBaseExactMatch(t *testing.T) {
+	rb := RouterBackendConfig{VideoRelayBaseURLs: []string{testRelayBase}}
+	for base, want := range map[string]bool{
+		testRelayBase:                             true,
+		testRelayBase + "/":                       true,
+		"HTTPS://RELAY.EXAMPLE:443/_relay/video":  true,
+		"https://relay.example":                   false,
+		"https://relay.example/_relay/video/v1":   false,
+		"https://relay.example/_relay/videos":     false,
+		"http://relay.example/_relay/video":       false,
+		"https://relay.example:8443/_relay/video": false,
+		"https://evil.example/_relay/video":       false,
+		"https://relay.example.evil/_relay/video": false,
+		"": false,
+	} {
+		if got := rb.IsVideoRelayBase(base); got != want {
+			t.Errorf("IsVideoRelayBase(%q) = %v, want %v", base, got, want)
+		}
+	}
+	if (RouterBackendConfig{}).IsVideoRelayBase(testRelayBase) {
+		t.Fatal("empty base list matched")
+	}
+	if !LooksLikeVideoRelayBase(testRelayBase) || !LooksLikeVideoRelayBase("https://x.example/_relay") || LooksLikeVideoRelayBase("https://x.example/v1") {
+		t.Fatal("LooksLikeVideoRelayBase")
+	}
+}
+
+func TestVideoBuyerRefKeyLength(t *testing.T) {
+	if _, ok := (RouterBackendConfig{VideoBuyerRefSecret: strings.Repeat("s", 31)}).VideoBuyerRefKey(); ok {
+		t.Fatal("31-byte secret accepted")
+	}
+	if k, ok := (RouterBackendConfig{VideoBuyerRefSecret: strings.Repeat("s", 32)}).VideoBuyerRefKey(); !ok || len(k) != 32 {
+		t.Fatal("32-byte secret refused")
+	}
+}
+
+func TestResolveVideoRelayEnv(t *testing.T) {
+	t.Setenv(EnvVideoBuyerRefSecret, testBuyerRefSecret)
+	t.Setenv(EnvVideoRelayBaseURLs, " "+testRelayBase+" ,, https://relay2.example/_relay/video ,")
+	var rb RouterBackendConfig
+	if err := rb.resolveVideoRelayEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if rb.VideoBuyerRefSecret != testBuyerRefSecret {
+		t.Fatal("secret not read from the environment")
+	}
+	if len(rb.VideoRelayBaseURLs) != 2 || rb.VideoRelayBaseURLs[0] != testRelayBase || rb.VideoRelayBaseURLs[1] != "https://relay2.example/_relay/video" {
+		t.Fatalf("bases = %q", rb.VideoRelayBaseURLs)
+	}
+
+	// Explicit config wins over the environment.
+	explicit := RouterBackendConfig{VideoRelayBaseURLs: []string{"https://cfg.example/_relay/video"}, VideoBuyerRefSecret: "env:TEST_BUYER_REF_ALT"}
+	t.Setenv("TEST_BUYER_REF_ALT", strings.Repeat("a", 40))
+	if err := explicit.resolveVideoRelayEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if explicit.VideoBuyerRefSecret != strings.Repeat("a", 40) || len(explicit.VideoRelayBaseURLs) != 1 {
+		t.Fatalf("explicit config overridden: %+v", explicit.VideoRelayBaseURLs)
+	}
+	// An explicit env: reference to an unset variable fails the load.
+	missing := RouterBackendConfig{VideoBuyerRefSecret: "env:TEST_BUYER_REF_UNSET_VAR"}
+	if err := missing.resolveVideoRelayEnv(); err == nil {
+		t.Fatal("unset env reference accepted")
+	}
+	// Nothing configured anywhere: both stay empty.
+	t.Setenv(EnvVideoBuyerRefSecret, "")
+	t.Setenv(EnvVideoRelayBaseURLs, "")
+	var empty RouterBackendConfig
+	if err := empty.resolveVideoRelayEnv(); err != nil || empty.VideoBuyerRefSecret != "" || len(empty.VideoRelayBaseURLs) != 0 {
+		t.Fatalf("empty env: %v %+v", err, empty)
+	}
+}

@@ -111,14 +111,14 @@ func TestExpectedImagesTupleMatchingAndPrecedence(t *testing.T) {
 	}
 	run := func(img ImagePin, opts VerifyOptions) (map[string]bool, Result) {
 		res := makeRes(img)
-		pass := func(name, detail string) {
+		onPass := func(name, detail string) {
 			res.Checks = append(res.Checks, CheckResult{Name: name, Passed: true, Detail: detail})
 		}
-		fail := func(name, detail string) {
+		onFail := func(name, detail string) {
 			res.Checks = append(res.Checks, CheckResult{Name: name, Passed: false, Detail: detail})
 			res.Reasons = append(res.Reasons, detail)
 		}
-		matched := checkMeasurementPins(&res, opts, pass, fail)
+		matched := checkMeasurementPins(&res, opts, onPass, onFail)
 		return matched, res
 	}
 

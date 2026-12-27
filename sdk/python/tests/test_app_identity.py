@@ -94,6 +94,7 @@ def test_constants_equal_reference_file_and_deploy_kms_pin() -> None:
         ImagePin(mrtd=im["mrtd"], rtmr0=im["rtmr0"], rtmr1=im["rtmr1"], rtmr2=im["rtmr2"])
         for im in REFERENCE["images"]
     )
+    assert len(MALIBU_TEE_IMAGES) == len(REFERENCE["images"])
     assert MALIBU_TEE_IMAGES == expected_images
     assert MALIBU_TEE_IMAGE_PINS.expected_images == expected_images
     assert MALIBU_TEE_IMAGE_PINS.expected_mrtd is None

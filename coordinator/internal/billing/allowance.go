@@ -121,6 +121,9 @@ func (s *Store) ensureAllowanceTables(ctx context.Context) error {
 	if err := s.ensureBalanceAlertTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureUnlimitedBusySettingsTable(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureAffiliateTables(ctx); err != nil {
 		return err
 	}

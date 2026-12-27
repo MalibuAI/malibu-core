@@ -26,6 +26,20 @@
       "override_actions": [
         {"name": "CloseRoutedUnlimitedOfflineHold", "guard": "routed_hold == 'unlimited_offline'", "updates": {"routed_hold": "'charged'", "spent_units": "spent_units + 1"}}
       ]
+    },
+    {
+      "bug_description": "Planted defect: a PAYG overflow is admitted without checking the paid balance, so busy Unlimited slots let a subscriber spend credit it does not have.",
+      "expected_violation": "BalanceConservation",
+      "override_actions": [
+        {"name": "AdmitRoutedPaygOverflowHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane'] and overflow_opt_in != 'off'", "updates": {"routed_hold": "'overflow_active'", "routed_usdc_held": "1"}}
+      ]
+    },
+    {
+      "bug_description": "Planted defect: a PAYG overflow is admitted as a zero-bound hold (holding no paid credit), so the overflow escapes billing like an Unlimited request.",
+      "expected_violation": "NoRoutedHoldLeak",
+      "override_actions": [
+        {"name": "AdmitRoutedPaygOverflowHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane'] and overflow_opt_in != 'off' and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"routed_hold": "'overflow_active'"}}
+      ]
     }
   ]
 }

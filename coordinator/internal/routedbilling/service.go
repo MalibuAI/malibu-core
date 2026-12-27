@@ -357,6 +357,16 @@ type admitRequest struct {
 	// at the model's cache-write rate and the close prices reported
 	// cache-write tokens at it. Refused on late admit.
 	CacheWrite bool `json:"cache_write,omitempty"`
+	// UnlimitedOverflow says the request has no X-Wait-For-Slot header, so
+	// the account's Unlimited busy behavior applies to it: with
+	// payg_overflow, a covered request refused for busy slots (or slow-lane
+	// pacing with slow_lane_overflow) is admitted as an ordinary prepaid
+	// hold (billing_mode payg_overflow). Ignored on late admit.
+	UnlimitedOverflow bool `json:"unlimited_overflow,omitempty"`
+	// UnlimitedSlotsFull says the gateway's Unlimited slots for the account
+	// are all taken (meaningful only with unlimited_overflow). Ignored on
+	// late admit.
+	UnlimitedSlotsFull bool `json:"unlimited_slots_full,omitempty"`
 }
 
 type admitResponse struct {
@@ -390,6 +400,14 @@ type admitResponse struct {
 	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers.
 	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// BillingMode is "payg_overflow" on a prepaid hold an Unlimited
+	// subscriber's busy slots or slow lane overflowed onto PAYG credits
+	// (never with unlimited_applied); the gateway labels the response.
+	BillingMode string `json:"billing_mode,omitempty"`
+	// BusyBehavior is the account's Unlimited busy behavior ("wait",
+	// "fail_fast" or "payg_overflow") on an Unlimited or overflow admit;
+	// internal coordinator->gateway wire only.
+	BusyBehavior string `json:"busy_behavior,omitempty"`
 	// FreeAccessApplied confirms a free access admit: bound 0, settled at 0.
 	// The gateway refuses to serve a free request without it.
 	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
@@ -633,6 +651,8 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		KeyID:                     req.KeyID,
 		FreeAccess:                req.FreeAccess,
 		AccountVerified:           req.AccountVerified,
+		UnlimitedOverflow:         req.UnlimitedOverflow,
+		UnlimitedSlotsFull:        req.UnlimitedOverflow && req.UnlimitedSlotsFull,
 		Now:                       s.now(),
 	}
 	if req.CacheWrite {
@@ -732,6 +752,7 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 			// before writing any buyer-facing HTTP or SSE response.
 			errObj["pace_reason"] = reason
 		}
+		addUnlimitedBusyFields(errObj, err)
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": errObj})
 	case errors.Is(err, billing.ErrFreeAccessUnavailable):
 		writeError(w, http.StatusForbidden, "permission_error", "free_access_unavailable", "The free model is not available")
@@ -750,7 +771,13 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
 	case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
 		w.Header().Set("Retry-After", "1")
-		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Unlimited plan concurrent slot limit reached")
+		errObj := map[string]any{
+			"type":    "rate_limit_exceeded",
+			"code":    "plan_slots_busy",
+			"message": "Unlimited plan concurrent slot limit reached",
+		}
+		addUnlimitedBusyFields(errObj, err)
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": errObj})
 	case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
 		writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
 	case errors.Is(err, billing.ErrRoutedBillingUnsupported):
@@ -762,6 +789,23 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 	default:
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("request_id", requestID).Msg("routed billing admit failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+	}
+}
+
+// addUnlimitedBusyFields adds the account's busy behavior, and whether a PAYG
+// overflow was tried and could not be funded, to a busy-slots or slow-lane
+// refusal (internal coordinator->gateway wire only; the gateway writes its
+// own buyer-facing error body).
+func addUnlimitedBusyFields(errObj map[string]any, err error) {
+	var be *billing.UnlimitedBusyError
+	if !errors.As(err, &be) {
+		return
+	}
+	if billing.ValidUnlimitedBusyBehavior(be.BusyBehavior) {
+		errObj["busy_behavior"] = be.BusyBehavior
+	}
+	if be.OverflowDeclined {
+		errObj["overflow_declined"] = true
 	}
 }
 
@@ -788,6 +832,8 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		UnlimitedAgents:             hold.UnlimitedAgents,
 		UnlimitedLane:               hold.UnlimitedLane,
 		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
+		BillingMode:                 hold.BillingMode,
+		BusyBehavior:                hold.UnlimitedBusyBehavior,
 		FreeAccessApplied:           hold.FreeAccessApplied,
 		FreeAccessTier:              hold.FreeAccessTier,
 		VideoPricingMode:            hold.VideoPricingMode,
@@ -849,6 +895,9 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// PAYG overflow is an online decision only: late admit re-checks the
+	// plan itself and never overflows a covered request.
+	admission.UnlimitedOverflow, admission.UnlimitedSlotsFull = false, false
 	hold, err := store.LateAdmitRoutedHold(r.Context(), billing.RoutedLateAdmission{
 		RoutedHoldAdmission: admission,
 		OfflineBoundCredits: req.OfflineBoundCredits,

@@ -53,6 +53,10 @@ func validUnlimitedRedirectURL(raw string) bool {
 }
 
 func (h *Handler) serveUnlimited(w http.ResponseWriter, r *http.Request, route string) {
+	if route == "busy-behavior" {
+		h.serveUnlimitedBusyBehavior(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")

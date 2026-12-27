@@ -186,3 +186,131 @@ func TestVideoStartFrameCraftedLargeFrameRefused(t *testing.T) {
 		t.Fatalf("large VP8: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// insertAt returns b with ins inserted at offset i.
+func insertAt(b []byte, i int, ins ...[]byte) []byte {
+	out := append([]byte(nil), b[:i]...)
+	for _, x := range ins {
+		out = append(out, x...)
+	}
+	return append(out, b[i:]...)
+}
+
+func jpegSegmentBytes(m byte, payload []byte) []byte {
+	seg := []byte{0xff, m}
+	seg = binary.BigEndian.AppendUint16(seg, uint16(len(payload)+2))
+	return append(seg, payload...)
+}
+
+func TestFrameStructureJPEGSegmentLengths(t *testing.T) {
+	big := jpegOfSize(t, 64, 64)
+	at := jpegMarkerAt(t, big, 0xc0)
+	sofLen := 2 + int(binary.BigEndian.Uint16(big[at+2:at+4]))
+	withoutSOF := append(append([]byte(nil), big[:at]...), big[at+sofLen:]...)
+	table := append([]byte{0x00}, make([]byte, 64)...) // one 8-bit table
+
+	// A visible small SOF, then a DQT whose slack after one valid table
+	// carries a large SOF: decoders that read table by table would find it.
+	dqtLeftover := insertAt(withoutSOF, at, sof0(8, 8), jpegSegmentBytes(0xdb, append(append([]byte(nil), table...), sof0(9000, 9000)...)))
+	// The same with a DHT: one table of 1 symbol, then slack.
+	dht := append(append([]byte{0x00}, append([]byte{1}, make([]byte, 15)...)...), 0x00)
+	dhtLeftover := insertAt(big, at, jpegSegmentBytes(0xc4, append(append([]byte(nil), dht...), 1, 2, 3)))
+	sos := jpegMarkerAt(t, big, 0xda)
+	sosLong := append([]byte(nil), big...)
+	binary.BigEndian.PutUint16(sosLong[sos+2:sos+4], binary.BigEndian.Uint16(big[sos+2:sos+4])+2)
+	for name, b := range map[string][]byte{
+		"DQT slack hides a large SOF":   dqtLeftover,
+		"DHT slack":                     dhtLeftover,
+		"DQT precision 2":               insertAt(big, at, jpegSegmentBytes(0xdb, append([]byte{0x20}, make([]byte, 64)...))),
+		"DQT short table":               insertAt(big, at, jpegSegmentBytes(0xdb, append([]byte{0x01}, make([]byte, 63)...))),
+		"DRI wrong length":              insertAt(big, at, jpegSegmentBytes(0xdd, []byte{0, 4, 0})),
+		"DAC before the scan":           insertAt(big, at, jpegSegmentBytes(0xcc, []byte{0, 0})),
+		"DNL before the scan":           insertAt(big, at, jpegSegmentBytes(0xdc, []byte{0, 8})),
+		"SOS header length mismatch":    sosLong,
+		"SOF length mismatch":           insertAt(withoutSOF, at, jpegSegmentBytes(0xc0, append(sof0(64, 64)[4:], sof0(9000, 9000)[4:7]...))), // Nc=1 but 3 extra bytes
+		"arithmetic SOF (unsupported)":  insertAt(withoutSOF, at, append([]byte{0xff, 0xc9}, sof0(64, 64)[2:]...)),
+		"SOF between progressive scans": insertAt(big, len(big)-2, jpegSegmentBytes(0xc4, dht), sof0(9000, 9000)),
+	} {
+		if ct, w, h, ok := sniffOne(b); ok {
+			t.Errorf("%s: accepted as %s %dx%d", name, ct, w, h)
+		}
+	}
+	// A valid extra DQT and a DRI of the right length are fine.
+	ok := insertAt(big, at, jpegSegmentBytes(0xdb, append(append([]byte(nil), table...), append([]byte{0x11}, make([]byte, 128)...)...)), jpegSegmentBytes(0xdd, []byte{0, 0}))
+	if _, w, h, good := sniffOne(ok); !good || w != 64 || h != 64 {
+		t.Fatalf("valid tables refused: %dx%d %v", w, h, good)
+	}
+}
+
+func TestFrameStructureJPEGHonestUploads(t *testing.T) {
+	small := jpegOfSize(t, 64, 48)
+	large := jpegOfSize(t, 640, 480)
+	trailer := make([]byte, 64<<10)
+	for i := range trailer {
+		trailer[i] = byte((i * 2654435761) >> 13) // deterministic noise
+	}
+	copy(trailer[100:], sof0(9000, 9000)) // and a SOF-looking sequence
+	if !bytes.Contains(trailer, []byte{0xff, 0xc0}) {
+		t.Fatal("trailer has no FF C0 pair; the test would prove nothing")
+	}
+	at := jpegMarkerAt(t, small, 0xc0)
+	for name, b := range map[string][]byte{
+		"second JPEG after EOI (multi-picture)": append(append([]byte(nil), small...), large...),
+		"random bytes after EOI (motion photo)": append(append([]byte(nil), small...), trailer...),
+		"zeros after EOI":                       append(append([]byte(nil), small...), make([]byte, 1000)...),
+		"stray bytes between segments":          insertAt(small, at, []byte{0x00, 0x00}),
+		"fill bytes before a marker":            insertAt(small, at, []byte{0xff, 0xff}),
+		"APP segment holding a thumbnail":       insertAt(small, at, jpegSegmentBytes(0xe1, append([]byte("Exif\x00\x00"), large...))),
+	} {
+		ct, w, h, ok := sniffOne(b)
+		if !ok || ct != "image/jpeg" || w != 64 || h != 48 {
+			t.Errorf("%s: %q %dx%d ok=%v, want 64x48", name, ct, w, h, ok)
+		}
+	}
+	if _, _, _, ok := sniffOne(insertAt(small, at, make([]byte, jpegJunkMax+2))); ok {
+		t.Fatal("unbounded junk accepted")
+	}
+}
+
+func TestFrameStructureWebPStrictness(t *testing.T) {
+	interframe := vp8Payload(64, 64)
+	interframe[0] |= 1
+	version := vp8lPayload(64, 64)
+	version[4] |= 0x20 // version bits
+	short := riffWebP(webpChunk("VP8 ", vp8Payload(64, 64)))
+	binary.LittleEndian.PutUint32(short[4:8], binary.LittleEndian.Uint32(short[4:8])-4)
+	for name, b := range map[string][]byte{
+		"VP8 interframe":                riffWebP(webpChunk("VP8 ", interframe)),
+		"VP8L version not 0":            riffWebP(webpChunk("VP8L", version)),
+		"RIFF size shorter than chunks": short,
+		"simple VP8 then a chunk":       riffWebP(webpChunk("VP8 ", vp8Payload(64, 64)), webpChunk("EXIF", make([]byte, 4))),
+		"simple VP8 then VP8X":          riffWebP(webpChunk("VP8 ", vp8Payload(64, 64)), webpChunk("VP8X", vp8xPayload(0, 9000, 9000))),
+		"VP8X with two images":          riffWebP(webpChunk("VP8X", vp8xPayload(0, 64, 64)), webpChunk("VP8 ", vp8Payload(64, 64)), webpChunk("VP8 ", vp8Payload(64, 64))),
+	} {
+		if ct, w, h, ok := sniffOne(b); ok {
+			t.Errorf("%s: accepted as %s %dx%d", name, ct, w, h)
+		}
+	}
+	// Still image, then an animation frame: refused as animated.
+	stillThenANMF := riffWebP(webpChunk("VP8X", vp8xPayload(0, 64, 64)), webpChunk("VP8 ", vp8Payload(64, 64)), webpChunk("ANMF", make([]byte, 24)))
+	if _, _, _, err := sniffStartFrame([][]byte{stillThenANMF}); err != errFrameAnimated {
+		t.Fatalf("still then ANMF: %v", err)
+	}
+	// A missing final pad byte is tolerated.
+	odd := riffWebP(webpChunk("VP8L", append(vp8lPayload(64, 64), 0)))
+	if _, w, _, ok := sniffOne(odd[:len(odd)-1]); !ok || w != 64 {
+		t.Fatalf("missing final pad byte refused")
+	}
+}
+
+func TestVideoStartFrameAnimatedMessage(t *testing.T) {
+	vr := inputRefRig(t, "")
+	apng := splicePNG(t, pngOfSize(t, 8, 8), pngChunk("acTL", []byte{0, 0, 0, 1, 0, 0, 0, 0}))
+	anim := riffWebP(webpChunk("VP8X", vp8xPayload(webpFlagAnimation, 64, 64)), webpChunk("ANIM", make([]byte, 6)))
+	for name, b := range map[string][]byte{"apng": apng, "animated webp": anim} {
+		rec := vr.createWithFrame(t, b)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "must be a still PNG, JPEG or WebP image") {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+}

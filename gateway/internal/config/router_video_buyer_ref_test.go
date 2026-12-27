@@ -120,7 +120,8 @@ func TestVideoBuyerRefKeyRules(t *testing.T) {
 	}
 	rb := RouterBackendConfig{VideoBuyerRefSecret: testBuyerRefSecret}
 	fp, ok := rb.VideoBuyerRefFingerprint()
-	if !ok || len(fp) != 8 || strings.Contains(testBuyerRefSecret, fp) {
+	// Pinned: deploy/tee/check_env_file.py computes the same value.
+	if !ok || fp != "8221b6af" {
 		t.Fatalf("fingerprint = %q %v", fp, ok)
 	}
 	if fp2, _ := (RouterBackendConfig{VideoBuyerRefSecret: testBuyerRefSecret + "x"}).VideoBuyerRefFingerprint(); fp2 == fp {

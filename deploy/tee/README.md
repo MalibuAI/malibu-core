@@ -334,26 +334,37 @@ config-init refuses `video_relay_base_urls` and `video_buyer_ref_secret` in
 
 **The same secret in both files.** Prod and standby MUST carry the same
 `MALIBU_RELAY_BUYER_REF_SECRET`: with two values, one account gets two
-references and twice its per-buyer allowance at the relay. Each gateway logs
-`relay buyer reference active` with a `secret_fingerprint` (8 hex digits, not
-secret) at startup; check that both gateways show the same one. Rotate the
-secret in both files in one roll. Rotation gives every account a new
+references and twice its per-buyer allowance at the relay. The same goes for
+`MALIBU_RELAY_BASE_URLS`. The TEE discards gateway logs, so the check is the
+`gateway-roll.sh` preflight: given `--standby-env` and `--prod-env` (and the
+former primary's standby env), it runs
+`check_env_file.py --same-relay-ref` and fails the roll if the secrets differ
+(compared by digest), if only one file sets it, or if the relay bases differ.
+It prints only the secret's fingerprint (8 hex digits, not secret); record it
+with the rollout. Rotate the secret in both files in one roll. Rotation gives every account a new
 reference, which resets the relay's per-buyer history.
 
 While either value is empty, no reference is sent and start frames to relay
 models are refused (`503 video_start_frame_unavailable`); text-to-video keeps
 working. Set `buyer_ref: true` on a relay video model in the models fragment
 to make a missing value a startup error instead (`check_env_file.py` then
-requires both values).
+requires both values and that the model's `base_url` is listed). The
+preflight reads the models fragment with PyYAML when it is installed (CI and
+`requirements-check.txt` install it); without it, a flow-style entry such as
+`{id: x, buyer_ref: true}` still needs both values, but its base is not
+checked, so the gateway's own startup check is the backstop.
 
 **Rollback** to a gateway without this feature, in this order:
 
-1. Set `input_reference: false` on every relay-backed video model in the
-   models fragment, and drop any `buyer_ref` keys (an older gateway refuses
-   unknown keys), so no start frame reaches a relay without the reference.
-2. Keep the previous `.env.prod` and `.env.standby` (an older compose file
-   does not list the two names in `allowed_envs`).
-3. Confirm that the previous compose hash is still authorized.
+1. Start from the current `.env.prod` and `.env.standby`, not older copies,
+   so model changes made since are kept.
+2. In their models fragment, set `input_reference: false` on every
+   relay-backed video model and drop any `buyer_ref` keys (an older gateway
+   refuses unknown keys), so no start frame reaches a relay without the
+   reference.
+3. Remove the `MALIBU_RELAY_BASE_URLS` and `MALIBU_RELAY_BUYER_REF_SECRET`
+   lines (an older compose file does not list them in `allowed_envs`), and
+   confirm that the previous compose hash is still authorized.
 4. Roll back (standby first, then the primary).
 
 ## Port policy and deploy

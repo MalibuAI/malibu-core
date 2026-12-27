@@ -13,6 +13,13 @@ hashes to the measured literal, and that TEE_ROUTER_UPSTREAM_URL is gone. In
 both prod modes it applies config-init's rules to the models fragment.
 
 Prints only variable NAMES, never values. Exit 0 = OK, 1 = problems.
+
+    python3 deploy/tee/check_env_file.py --same-relay-ref <env-file> <env-file> [...]
+
+checks that every gateway env file carries the same relay buyer reference
+(MALIBU_RELAY_BUYER_REF_SECRET, compared by digest, and the same normalized
+MALIBU_RELAY_BASE_URLS), and prints only the secret's 8-hex fingerprint, the
+one the gateway computes. The gateway-roll preflight runs it.
 """
 import base64
 import binascii
@@ -21,6 +28,11 @@ import json
 import math
 import re
 import sys
+
+try:  # Used for the models fragment when available (CI installs it).
+    import yaml
+except ImportError:  # pragma: no cover - the line-based fallback is used
+    yaml = None
 from urllib.parse import urlsplit
 
 MIN_BYTES = {
@@ -168,12 +180,47 @@ def _normalize_video_base(raw):
     return f"{scheme}://{host}{u.path.rstrip('/')}"
 
 
-def _fragment_sets_buyer_ref(env):
+def _fragment_buyer_ref_models(env):
+    """The video models of the models fragment that set buyer_ref: true, as
+    (id, base_url or None). Parsed with PyYAML when it is installed, which
+    handles every YAML form. Without it, a line-based reading covers block
+    style only (one key per line); a flow-style mapping such as
+    `{id: x, buyer_ref: true}` is then still seen through its buyer_ref text
+    but its base_url is not, so the base check is skipped for it."""
     fragment = _b64(_unquoted(env.get("ROUTER_BACKEND_MODELS_YAML_B64", "")))
     if not fragment:
-        return False
+        return []
     text = fragment.decode("utf-8", "replace")
-    return re.search(r"^ *(?:- +)?buyer_ref *: *(?:true|True|TRUE|yes|on)\b", text, re.M) is not None
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError:
+            doc = None
+        if isinstance(doc, dict):
+            out = []
+            for m in doc.get("video_models") or []:
+                if isinstance(m, dict) and m.get("buyer_ref") is True:
+                    base = m.get("base_url")
+                    out.append((str(m.get("id", "")), base if isinstance(base, str) and base.strip() else None))
+            return out
+    out, current = [], None
+    for line in text.split("\n"):
+        item = re.match(r"^ *- +(.*)$", line)
+        body = item.group(1) if item else line.strip()
+        if item:
+            current = {"id": "", "base_url": None, "buyer_ref": False}
+            out.append(current)
+        if re.search(r"(?:^|[{,] *)buyer_ref *: *(?:true|True|TRUE)\b", body):
+            if current is None:
+                current = {"id": "", "base_url": None, "buyer_ref": False}
+                out.append(current)
+            current["buyer_ref"] = True
+        if current is not None:
+            if m := re.match(r"^id *: *(\S+)", body):
+                current["id"] = m.group(1).strip("'\"")
+            if m := re.match(r"^base_url *: *(\S+)", body):
+                current["base_url"] = m.group(1).strip("'\"")
+    return [(m["id"], m["base_url"]) for m in out if m["buyer_ref"]]
 
 
 def check_relay_buyer_ref(compose_text: str, env: dict[str, str]) -> list[str]:
@@ -184,11 +231,11 @@ def check_relay_buyer_ref(compose_text: str, env: dict[str, str]) -> list[str]:
     has_bases = re.search(r"\$\{" + bases_name + r":-\}", compose_text) is not None
     has_secret = re.search(r"\$\{" + secret_name + r":-\}", compose_text) is not None
     bases_ok = secret_ok = False
+    seen: set[str] = set()
     if has_bases:
         if bases_name not in env:
             errors.append(f"{bases_name}: missing (keep the name in the env file; an empty value is allowed)")
         else:
-            seen = set()
             for i, raw in enumerate(p.strip() for p in _unquoted(env[bases_name]).split(",")):
                 if not raw:
                     continue
@@ -217,10 +264,51 @@ def check_relay_buyer_ref(compose_text: str, env: dict[str, str]) -> list[str]:
                 for other in sorted(env):
                     if other != secret_name and secret == _unquoted(env[other]).strip():
                         errors.append(f"{secret_name}: must differ from {other}")
-    if has_bases and has_secret and _fragment_sets_buyer_ref(env) and not (bases_ok and secret_ok):
+    flagged = _fragment_buyer_ref_models(env) if has_bases and has_secret else []
+    if flagged and not (bases_ok and secret_ok):
         errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: a video model sets buyer_ref: true, so {bases_name} and "
                       f"{secret_name} must both be set and valid; the gateway refuses to start otherwise")
+    elif flagged:
+        default_base = _unquoted(env.get("ROUTER_BACKEND_BASE_URL", "")).strip()
+        for i, (_, base) in enumerate(flagged):
+            base = base or default_base
+            if base and _normalize_video_base(base) not in seen:
+                errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: buyer_ref model {i + 1} has a base_url that is not in "
+                              f"{bases_name}; the gateway refuses to start")
     return errors
+
+
+def relay_ref_fingerprint(secret):
+    """The gateway's VideoBuyerRefFingerprint: 8 hex of SHA-256("fingerprint:" + secret)."""
+    return hashlib.sha256(b"fingerprint:" + secret.encode()).hexdigest()[:8]
+
+
+def check_same_relay_ref(env_texts):
+    """Every gateway env file must carry the same relay buyer reference: the
+    same secret (compared by digest) or none in all, and the same set of
+    normalized relay bases. Returns (fingerprint or None, errors); never
+    returns a secret."""
+    errors, digests, bases = [], set(), set()
+    for text in env_texts:
+        env = parse_env(text)
+        secret = env.get(OPTIONAL_RELAY_BUYER_REF_SECRET, "")
+        digests.add(hashlib.sha256(secret.encode()).hexdigest() if secret else "")
+        raw = _unquoted(env.get(OPTIONAL_RELAY_BASE_URLS, ""))
+        bases.add(frozenset(_normalize_video_base(p) for p in raw.split(",") if p.strip()))
+    if len(digests) > 1:
+        if "" in digests:
+            errors.append(f"{OPTIONAL_RELAY_BUYER_REF_SECRET}: set in some gateway env files but not all; "
+                          "every gateway must use the same value")
+        else:
+            errors.append(f"{OPTIONAL_RELAY_BUYER_REF_SECRET}: differs between the gateway env files; "
+                          "every gateway must use the same value")
+    if len(bases) > 1:
+        errors.append(f"{OPTIONAL_RELAY_BASE_URLS}: differs between the gateway env files")
+    fingerprint = None
+    if not errors and digests != {""}:
+        env = parse_env(env_texts[0])
+        fingerprint = relay_ref_fingerprint(env[OPTIONAL_RELAY_BUYER_REF_SECRET])
+    return fingerprint, errors
 
 
 def check_models_fragment(env, *, check_sealed_routes=True):
@@ -353,6 +441,22 @@ def check(compose_text, env_text):
 
 
 def main(argv):
+    if len(argv) >= 4 and argv[1] == "--same-relay-ref":
+        texts = []
+        for path in argv[2:]:
+            with open(path, encoding="utf-8") as f:
+                texts.append(f.read())
+        fingerprint, errors = check_same_relay_ref(texts)
+        for e in errors:
+            print(f"check_env_file: {e}", file=sys.stderr)
+        if errors:
+            print("check_env_file: FAIL (relay buyer reference differs between gateways)", file=sys.stderr)
+            return 1
+        if fingerprint:
+            print(f"check_env_file: OK (relay buyer reference secret fingerprint {fingerprint} in {len(texts)} env files)")
+        else:
+            print(f"check_env_file: OK (no relay buyer reference secret in {len(texts)} env files)")
+        return 0
     if len(argv) != 3:
         print(__doc__.strip(), file=sys.stderr)
         return 2

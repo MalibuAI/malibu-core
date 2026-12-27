@@ -260,6 +260,53 @@ class CheckEnvFileTest(unittest.TestCase):
             self.assertIn("${MALIBU_RELAY_BUYER_REF_SECRET:-}", text, path)
             self.assertIn("grep -Eq 'video_relay_base_urls|video_buyer_ref_secret' /tmp/models.yaml", text, path)
 
+    def test_relay_buyer_ref_fragment_base_must_be_listed(self):
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        secret = "0123456789abcdef" * 4
+        base = "https://relay.example/_relay/video"
+        listed = f"MALIBU_RELAY_BASE_URLS={base}\nMALIBU_RELAY_BUYER_REF_SECRET={secret}\n"
+        not_listed = ["ROUTER_BACKEND_MODELS_YAML_B64: buyer_ref model 1 has a base_url that is not in "
+                      "MALIBU_RELAY_BASE_URLS; the gateway refuses to start"]
+
+        def errs(fragment, extra=""):
+            frag = base64.b64encode(fragment.encode()).decode()
+            return mod.check(compose, f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\n{listed}{extra}")[1]
+
+        block = "  video_models:\n    - id: org/vid\n      base_url: {b}\n      buyer_ref: true\n"
+        self.assertEqual(errs(block.format(b=base + "/")), [])
+        self.assertEqual(errs(block.format(b="https://other.example/_relay/video")), not_listed)
+        # No base_url: the model uses router_backend.base_url.
+        nobase = "  video_models:\n    - id: org/vid\n      buyer_ref: true\n"
+        self.assertEqual(errs(nobase, f"ROUTER_BACKEND_BASE_URL={base}\n"), [])
+        self.assertEqual(errs(nobase, "ROUTER_BACKEND_BASE_URL=https://router.example\n"), not_listed)
+        # buyer_ref false or absent is not checked.
+        self.assertEqual(errs(block.format(b="https://other.example/x").replace("true", "false")), [])
+        flow = "  video_models:\n    - {id: org/vid, base_url: https://other.example/_relay/video, buyer_ref: true}\n"
+        if mod.yaml is not None:
+            self.assertEqual(errs(flow), not_listed)
+        # Either way, a flow-style buyer_ref still needs both values.
+        frag = base64.b64encode(flow.encode()).decode()
+        self.assertTrue(mod.check(compose, f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS=\n"
+                                           f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\n")[1])
+
+    def test_same_relay_ref(self):
+        secret = "test-only-buyer-ref-secret-0123456789abcdef"
+        base = "https://relay.example/_relay/video"
+        a = f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\nMALIBU_RELAY_BASE_URLS={base}\n"
+        # The gateway's fingerprint of this secret (pinned in the Go tests too).
+        self.assertEqual(mod.relay_ref_fingerprint(secret), "8221b6af")
+        self.assertEqual(mod.check_same_relay_ref([a, a.replace(base, base.upper().replace("/_RELAY/VIDEO", "/_relay/video") + "/")]), ("8221b6af", []))
+        self.assertEqual(mod.check_same_relay_ref(["X=1\n", "MALIBU_RELAY_BUYER_REF_SECRET=\n"]), (None, []))
+        fp, errs = mod.check_same_relay_ref([a, a.replace(secret, secret[:-1] + "0")])
+        self.assertIsNone(fp)
+        self.assertEqual(errs, ["MALIBU_RELAY_BUYER_REF_SECRET: differs between the gateway env files; every gateway must use the same value"])
+        _, errs = mod.check_same_relay_ref([a, f"MALIBU_RELAY_BASE_URLS={base}\n"])
+        self.assertEqual(errs, ["MALIBU_RELAY_BUYER_REF_SECRET: set in some gateway env files but not all; every gateway must use the same value"])
+        _, errs = mod.check_same_relay_ref([a, a.replace(base, base + ",https://relay2.example/_relay/video")])
+        self.assertEqual(errs, ["MALIBU_RELAY_BASE_URLS: differs between the gateway env files"])
+        self.assertFalse(any(secret in e for e in errs))
+
     def test_models_fragment_refuses_relay_buyer_ref_keys(self):
         for key in mod.RELAY_FRAGMENT_KEYS:
             frag = base64.b64encode(f"  {key}: x\n".encode()).decode()

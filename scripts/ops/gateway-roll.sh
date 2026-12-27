@@ -812,6 +812,20 @@ validate_env_file() {
   env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" "$compose_file" "$env_file"
 }
 
+# Every gateway must carry the same relay buyer reference secret and relay
+# bases (SPEC-006-R033 item 13): two values would give one account two
+# references. The TEE discards gateway logs, so this is where the operator
+# sees the secret's fingerprint; the secret itself is never printed.
+check_same_relay_ref() {
+  local files=()
+  [[ -n "$standby_env" ]] && files+=("$standby_env")
+  [[ -n "$prod_env" ]] && files+=("$prod_env")
+  [[ -n "$former_primary_standby_env" ]] && files+=("$former_primary_standby_env")
+  [[ "${#files[@]}" -ge 2 ]] || return 0
+  env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" --same-relay-ref "${files[@]}" || \
+    die "the gateway env files must carry the same MALIBU_RELAY_BUYER_REF_SECRET and MALIBU_RELAY_BASE_URLS"
+}
+
 validate_cvm_id() {
   local label="$1"
   local cid="$2"
@@ -1713,6 +1727,7 @@ run_preflight() {
   if [[ -n "$prod_env" ]]; then
     validate_env_file "$tee_dir/docker-compose.prod.yaml" "$prod_env"
   fi
+  check_same_relay_ref
   check_schema_gate
   if [[ "$skip_public_check" != "true" ]]; then
     # Parses the rendered Caddyfiles with the pinned Caddy image; says so and

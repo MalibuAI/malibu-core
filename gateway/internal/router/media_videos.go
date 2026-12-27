@@ -852,8 +852,11 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				if len(chunks) == 0 {
 					return videoRequest{}, badImageRequest("input_reference must not be empty")
 				}
-				ctype, fw, fh, ok := sniffImageChunks(chunks)
-				if !ok {
+				ctype, fw, fh, ferr := sniffStartFrame(chunks)
+				if errors.Is(ferr, errFrameAnimated) {
+					return videoRequest{}, badImageRequest("input_reference must be a still PNG, JPEG or WebP image")
+				}
+				if ferr != nil {
 					return videoRequest{}, badImageRequest("input_reference must be a valid PNG, JPEG or WebP image")
 				}
 				if dim := s.routerBackend.cfg.VideoInputReferenceDimension(); fw > dim || fh > dim {

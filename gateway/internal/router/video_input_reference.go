@@ -397,35 +397,42 @@ func readInputRefChunks(r io.Reader) (chunks [][]byte, size int64, tooLarge bool
 	}
 }
 
-// sniffImageChunks is sniffImage over a chunked frame. It also walks the
-// frame's structure (frameDimensions), so the size it reports is the one
-// every decoder sees: a frame whose headers disagree is refused.
+// sniffImageChunks is sniffImage over a chunked frame (see sniffStartFrame).
 func sniffImageChunks(chunks [][]byte) (ct string, width, height int, ok bool) {
+	ct, width, height, err := sniffStartFrame(chunks)
+	return ct, width, height, err == nil
+}
+
+// sniffStartFrame sniffs a chunked start frame and walks its structure
+// (frameDimensions), so the size it reports is the one every decoder sees.
+// It returns errFrameAnimated for an animated image and errFrameInvalid for
+// anything else it refuses.
+func sniffStartFrame(chunks [][]byte) (ct string, width, height int, err error) {
 	if len(chunks) == 0 {
-		return "", 0, 0, false
+		return "", 0, 0, errFrameInvalid
 	}
 	head := chunks[0]
 	ct = http.DetectContentType(head)
 	switch ct {
 	case "image/png", "image/jpeg":
-		cfg, _, err := image.DecodeConfig(chunksReader(chunks))
-		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-			return "", 0, 0, false
+		w, h, err := frameDimensions(ct, chunks)
+		if err != nil {
+			return "", 0, 0, err
 		}
-		w, h, ok := frameDimensions(ct, chunks)
-		if !ok || w != cfg.Width || h != cfg.Height {
-			return "", 0, 0, false
+		cfg, _, derr := image.DecodeConfig(chunksReader(chunks))
+		if derr != nil || cfg.Width != w || cfg.Height != h {
+			return "", 0, 0, errFrameInvalid
 		}
-		return ct, w, h, true
+		return ct, w, h, nil
 	case "image/webp":
 		if _, ok := sniffImage(head); !ok {
-			return "", 0, 0, false
+			return "", 0, 0, errFrameInvalid
 		}
-		w, h, ok := frameDimensions(ct, chunks)
-		if !ok {
-			return "", 0, 0, false
+		w, h, err := frameDimensions(ct, chunks)
+		if err != nil {
+			return "", 0, 0, err
 		}
-		return ct, w, h, true
+		return ct, w, h, nil
 	}
-	return "", 0, 0, false
+	return "", 0, 0, errFrameInvalid
 }

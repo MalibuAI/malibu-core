@@ -208,7 +208,7 @@ func TestRunTEEAppIdentityFlags(t *testing.T) {
 		t.Fatalf("default run (exit %d): %s", code, out)
 	}
 
-	// Explicit pins override the preset.
+	// Explicit app-id / key-provider flags override the preset; image flags are enforced strictly alongside the reference tuples.
 	if code, out = run("--require-app-identity", "--expected-app-id", strings.Repeat("ab", 20)); code != exitInvalid || !strings.Contains(out, "app-id does not match") {
 		t.Fatalf("wrong --expected-app-id exit = %d: %s", code, out)
 	}
@@ -234,7 +234,7 @@ func TestRunTEEAppIdentityFlags(t *testing.T) {
 		t.Fatalf("tdx.small --expected-rtmr0 on tdx.small bundle (exit %d): %s", code, out)
 	}
 	code, out = run("--require-app-identity", "--expected-app-id", strings.Repeat("ab", 20), "--expected-rtmr1", strings.Repeat("00", 48))
-	if code != exitInvalid || !strings.Contains(out, "NOTE: app identity pinned to caller-supplied values, not Malibu's reference (--expected-rtmr1, --expected-app-id)") {
+	if code != exitInvalid || !strings.Contains(out, "NOTE: caller-supplied app-identity flags differ from Malibu's reference (--expected-rtmr1, --expected-app-id); image flags are enforced strictly alongside the reference tuples") {
 		t.Fatalf("caller-supplied pins text (exit %d): %s", code, out)
 	}
 	code, out = run("--require-app-identity", "--expected-key-provider-id", "abcd", "--json")

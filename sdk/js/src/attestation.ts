@@ -380,6 +380,7 @@ export async function verifyAttestationBundle(
   // or malformed entry fails closed; explicit single-register failures are
   // never overridden.
   if (policy.expectedImages !== undefined) {
+    let expectedImagesOk = false;
     if (!Array.isArray(policy.expectedImages) || policy.expectedImages.length === 0) {
       reasons.push("expectedImages must be a non-empty array of image tuples");
     } else {
@@ -395,7 +396,9 @@ export async function verifyAttestationBundle(
         }
         const tuple = {} as Record<(typeof imageFields)[number], Uint8Array>;
         for (const f of imageFields) {
-          const raw = (entry as unknown as Record<string, unknown>)[f];
+          const raw = Object.prototype.hasOwnProperty.call(entry, f)
+            ? (entry as unknown as Record<string, unknown>)[f]
+            : undefined;
           const b = typeof raw === "string" ? hexToBytes(raw) : null;
           if (!b || b.length !== MEASUREMENT_BYTES) {
             reasons.push(`expectedImages[${i}].${f} must be ${MEASUREMENT_HEX_LENGTH} hex characters`);
@@ -432,6 +435,7 @@ export async function verifyAttestationBundle(
               matched |= eq;
             }
             if (matched === 1) {
+              expectedImagesOk = true;
               for (const f of imageFields) {
                 if (!failedImageFields.has(f)) {
                   matchedAllPins.add(f);
@@ -443,6 +447,12 @@ export async function verifyAttestationBundle(
             }
           }
         }
+      }
+    }
+    if (!expectedImagesOk) {
+      for (const f of ["mrtd", "rtmr0", "rtmr1", "rtmr2"] as const) {
+        matchedAllPins.delete(f);
+        matchedImageFields.delete(f);
       }
     }
   }

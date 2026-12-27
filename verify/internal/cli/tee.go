@@ -248,7 +248,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 				fmt.Fprintf(stdout, "  key_provider_id: %s\n", res.KeyProviderID)
 			}
 			if len(res.AppIdentityCallerPins) > 0 {
-				fmt.Fprintf(stdout, "  NOTE: app identity pinned to caller-supplied values, not Malibu's reference (%s)\n", strings.Join(res.AppIdentityCallerPins, ", "))
+				fmt.Fprintf(stdout, "  NOTE: caller-supplied app-identity flags differ from Malibu's reference (%s); image flags are enforced strictly alongside the reference tuples\n", strings.Join(res.AppIdentityCallerPins, ", "))
 			}
 			if res.QuoteSignatureVerified {
 				fmt.Fprintf(stdout, "  note: Intel DCAP quote, TD Quoting Enclave identity, PCK chain to pinned Intel SGX Root CA, and %s verified\n", tdPolicyText)

@@ -719,7 +719,12 @@ export function renderProofCard(
     : `${c.red}${rtmrMatchedCount}/4 RTMR replay${c.reset}`;
   const imgTag = report.imagePinsMatched
     ? `${c.green}dstack image pin MATCH${c.reset}`
-    : report.reasons.some((r) => r.includes("MALIBU_TEE_IMAGE_PINS"))
+    : report.reasons.some(
+          (r) =>
+            r.includes("MALIBU_TEE_IMAGE_PINS") ||
+            r.includes("do not match any entry in expectedImages") ||
+            r.includes("does not match DCAP-verified TDX quote measurement"),
+        )
       ? `${c.red}dstack image pin MISMATCH${c.reset}`
       : `${c.yellow}image UNPINNED (not enforced)${c.reset}`;
 

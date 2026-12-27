@@ -684,8 +684,8 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 			continue
 		}
 		wantBytes, _ := hex.DecodeString(trimASCII(p.want))
-		gotBytes, _ := hex.DecodeString(res.TDXMeasurements.field(p.name))
-		if len(gotBytes) != tdxMeasurementSize || subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
+		gotBytes, gErr := hex.DecodeString(res.TDXMeasurements.field(p.name))
+		if gErr != nil || len(gotBytes) != tdxMeasurementSize || subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
 			failedSingle[p.name] = true
 			fail(p.name, fmt.Sprintf("%s does not match DCAP-verified quote measurement", strings.TrimPrefix(p.name, "expected_")))
 			continue
@@ -693,7 +693,12 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 		matched[p.name] = true
 		pass(p.name, asciiLower(trimASCII(p.want)))
 	}
-	checkExpectedImages(res, opts.ExpectedImages, matched, failedSingle, pass, fail)
+	expectedImagesOK := checkExpectedImages(res, opts.ExpectedImages, matched, failedSingle, pass, fail)
+	if !expectedImagesOK {
+		for _, name := range imageIdentityPins {
+			delete(matched, name)
+		}
+	}
 	res.CodeIdentityPinned = res.QuoteSignatureVerified
 	for _, name := range codeIdentityPins {
 		res.CodeIdentityPinned = res.CodeIdentityPinned && matched[name]
@@ -704,13 +709,13 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 // checkExpectedImages enforces full 4-register tuple matching against
 // opts.ExpectedImages. Any empty slice or malformed entry fails closed.
 // Explicit single-register pin failures are never overridden.
-func checkExpectedImages(res *Result, images []ImagePin, matched, failedSingle map[string]bool, pass, fail func(name, detail string)) {
+func checkExpectedImages(res *Result, images []ImagePin, matched, failedSingle map[string]bool, pass, fail func(name, detail string)) bool {
 	if images == nil {
-		return
+		return true
 	}
 	if len(images) == 0 {
 		fail("expected_images", "expected_images must contain at least one image tuple")
-		return
+		return false
 	}
 	type decodedImage struct {
 		mrtd, rtmr0, rtmr1, rtmr2 []byte
@@ -739,11 +744,11 @@ func checkExpectedImages(res *Result, images []ImagePin, matched, failedSingle m
 		}
 	}
 	if !allValid {
-		return
+		return false
 	}
 	if !res.QuoteSignatureVerified || res.TDXMeasurements == nil {
 		fail("expected_images", "measurement pins require a DCAP-verified TDX quote bound to the served key")
-		return
+		return false
 	}
 	gotMRTD, err0 := hex.DecodeString(res.TDXMeasurements.MRTD)
 	gotRTMR0, err1 := hex.DecodeString(res.TDXMeasurements.RTMR0)
@@ -753,7 +758,7 @@ func checkExpectedImages(res *Result, images []ImagePin, matched, failedSingle m
 		len(gotMRTD) != tdxMeasurementSize || len(gotRTMR0) != tdxMeasurementSize ||
 		len(gotRTMR1) != tdxMeasurementSize || len(gotRTMR2) != tdxMeasurementSize {
 		fail("expected_images", "quote image measurements (MRTD, RTMR0-2) do not match any entry in expected_images")
-		return
+		return false
 	}
 	matchedIdx := -1
 	for i, d := range decoded {
@@ -767,7 +772,7 @@ func checkExpectedImages(res *Result, images []ImagePin, matched, failedSingle m
 	}
 	if matchedIdx < 0 {
 		fail("expected_images", "quote image measurements (MRTD, RTMR0-2) do not match any entry in expected_images")
-		return
+		return false
 	}
 	for _, name := range imageIdentityPins {
 		if !failedSingle[name] {
@@ -775,6 +780,7 @@ func checkExpectedImages(res *Result, images []ImagePin, matched, failedSingle m
 		}
 	}
 	pass("expected_images", fmt.Sprintf("matched expected_images[%d] (MRTD, RTMR0-2)", matchedIdx))
+	return true
 }
 
 // keyBindingChecks run before the quote is checked; all must pass, and

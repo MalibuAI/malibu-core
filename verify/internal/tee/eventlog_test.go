@@ -95,9 +95,8 @@ func TestMalibuReferenceConstantsMatchSharedFiles(t *testing.T) {
 }
 
 func TestExpectedImagesTupleMatchingAndPrecedence(t *testing.T) {
-	ref := loadReference(t)
-	small := ImagePin{MRTD: ref.Images[0].MRTD, RTMR0: ref.Images[0].RTMR0, RTMR1: ref.Images[0].RTMR1, RTMR2: ref.Images[0].RTMR2}
-	medium := ImagePin{MRTD: ref.Images[1].MRTD, RTMR0: ref.Images[1].RTMR0, RTMR1: ref.Images[1].RTMR1, RTMR2: ref.Images[1].RTMR2}
+	small := ImagePin{MRTD: MalibuImageMRTD, RTMR0: MalibuImageRTMR0, RTMR1: MalibuImageRTMR1, RTMR2: MalibuImageRTMR2}
+	medium := ImagePin{MRTD: MalibuImageMRTD, RTMR0: MalibuImageRTMR0Medium, RTMR1: MalibuImageRTMR1, RTMR2: MalibuImageRTMR2}
 	makeRes := func(img ImagePin) Result {
 		return Result{
 			QuoteSignatureVerified: true,

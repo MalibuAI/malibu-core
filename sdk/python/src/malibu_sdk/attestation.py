@@ -355,8 +355,8 @@ def verify_attestation_bundle(
                 failed_image_fields.add(field_name)
             reasons.append(f"{pin_name} requires a DCAP-verified TDX quote bound to the served key")
             continue
-        got_bytes = bytes.fromhex(getattr(measurements, field_name))
-        if len(got_bytes) != MEASUREMENT_BYTES or not hmac.compare_digest(want_bytes, got_bytes):
+        got_bytes = _hex_to_bytes(getattr(measurements, field_name))
+        if got_bytes is None or len(got_bytes) != MEASUREMENT_BYTES or not hmac.compare_digest(want_bytes, got_bytes):
             if field_name != "rtmr3":
                 failed_image_fields.add(field_name)
             reasons.append(f"{field_name} does not match DCAP-verified TDX quote measurement")
@@ -369,6 +369,7 @@ def verify_attestation_bundle(
     # collection or malformed entry fails closed; explicit single-register
     # failures are never overridden.
     if pol.expected_images is not None:
+        expected_images_ok = False
         if not isinstance(pol.expected_images, (tuple, list)) or len(pol.expected_images) == 0:
             reasons.append("expected_images must be a non-empty sequence of ImagePin tuples")
         else:
@@ -415,6 +416,7 @@ def verify_attestation_bundle(
                             )
                             matched |= eq
                         if matched == 1:
+                            expected_images_ok = True
                             for f in image_fields:
                                 if f not in failed_image_fields:
                                     matched_all_pins.add(f)
@@ -423,6 +425,10 @@ def verify_attestation_bundle(
                             reasons.append(
                                 "quote image measurements (MRTD, RTMR0-2) do not match any entry in expected_images"
                             )
+        if not expected_images_ok:
+            for f in ("mrtd", "rtmr0", "rtmr1", "rtmr2"):
+                matched_all_pins.discard(f)
+                matched_image_fields.discard(f)
 
     # Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
     # RTMR3 the application (same rule as the Go verifier).

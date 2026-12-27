@@ -181,9 +181,10 @@ type Result struct {
 	KeyProviderID string `json:"key_provider_id,omitempty"`
 	// AppIdentityCallerPins lists the app-identity pin flags (for example
 	// "--expected-app-id") whose caller-supplied value differs from the Malibu
-	// reference value. Set only by the CLI under --require-app-identity: when
-	// non-empty, app identity was pinned to the caller's values, not Malibu's
-	// reference.
+	// reference value. Set only by the CLI under --require-app-identity.
+	// Image flags (--expected-mrtd, --expected-rtmr0..2) are enforced strictly
+	// alongside the reference tuples; --expected-app-id and
+	// --expected-key-provider-id override the reference defaults.
 	AppIdentityCallerPins []string      `json:"app_identity_caller_pins,omitempty"`
 	Limitations           []string      `json:"limitations,omitempty"`
 	Checks                []CheckResult `json:"checks"`

@@ -833,15 +833,15 @@ func TestFreeAccessMultiModelExpiredAndVerifiedIdentity(t *testing.T) {
 	if metaB["min_tier"] != config.FreeAccessTierProPlus || metaB["paid_alternative"] != paidB || metaB["requires"] != "pro_max_or_unlimited_subscription" {
 		t.Fatalf("unexpected freeB metadata: %+v", metaB)
 	}
-	// Rotation window: surfaced as RFC 3339 UTC when configured, omitted when open-ended.
+	// Rotation window: starts_at is omitted when unset; expires_at is always emitted (RFC 3339 UTC or explicit null).
 	if metaA["starts_at"] != "2026-12-01T00:00:00Z" || metaA["expires_at"] != "2027-01-15T00:00:00Z" {
 		t.Fatalf("freeA window: starts_at=%v expires_at=%v", metaA["starts_at"], metaA["expires_at"])
 	}
 	if _, ok := metaB["starts_at"]; ok {
 		t.Fatalf("freeB has no window, starts_at must be omitted: %+v", metaB)
 	}
-	if _, ok := metaB["expires_at"]; ok {
-		t.Fatalf("freeB has no window, expires_at must be omitted: %+v", metaB)
+	if val, ok := metaB["expires_at"]; !ok || val != nil {
+		t.Fatalf("freeB has no expiry, expires_at must be present as nil (present=%v val=%v): %+v", ok, val, metaB)
 	}
 	// Each model's refusal names its own PaidModelID.
 	recRefB := httptest.NewRecorder()

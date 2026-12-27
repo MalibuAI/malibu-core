@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.205 (2026-12-27, `free_access` rotation window in `/v1/models`)
+**Version:** 0.9.206 (2026-12-27, explicit `expires_at: null` in `/v1/models` `free_access`)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.206 (2026-12-27, Related: MalibuAI/malibu-core#648, #649):** `GET /v1/models` `free_access` always emits `expires_at` (`string` RFC 3339 UTC when a rotation end is scheduled, or explicit `null` when open-ended) so clients can distinguish open-ended entries from legacy API responses where `expires_at` is absent. `starts_at` remains optional and omitted when unset. `expires_at` stays advisory metadata (no hard routing cutoff), supporting a 24-hour overlap window when rotating `-free` IDs.
 
 **Change log v0.9.205 (2026-12-27, Related: MalibuAI/malibu-core#648):** `router_backend.free_access.models[]` entries accept optional `starts_at` and `expires_at`, RFC 3339 timestamps of a scheduled rotation window. Config load rejects a value that is not RFC 3339 and a window whose `starts_at` is not before `expires_at`. Values are normalized to UTC at second precision (`2027-01-15T08:00:00+08:00` → `2027-01-15T00:00:00Z`). `GET /v1/models` adds them under each listed `-free` model's `free_access` (`{ min_tier, requires, paid_alternative, starts_at?, expires_at? }`) and omits each one that is not set; a missing timestamp means open-ended (no scheduled start or expiry). The fields are informational: listing, routing, admission and refusals are unchanged, so a `-free` model is still served before `starts_at` and after `expires_at` until the operator changes the config. Clients that use `-free` routes as a backup can switch to `paid_alternative` before `expires_at`. The legacy single-model fields take no window. The existing `free_access` fields are unchanged.
 

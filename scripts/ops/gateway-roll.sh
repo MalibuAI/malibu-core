@@ -110,7 +110,8 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
   --standby-cvm-id ID          Target standby CVM UUID or cvm_<id> (deploy-standby,
                                roll, rollback; also selects Phala Cloud API
                                attestation on switch, manifest-check, and
-                               manifest-publish when no explicit --target-* is given)
+                               manifest-publish, mutually exclusive with explicit
+                               --target-*)
   --prod-cvm-id ID             Target prod CVM UUID or cvm_<id> (required for deploy-prod and zero-SSH roll)
   --standby-env PATH           Path to .env.standby (validated by check_env_file.py)
   --prod-env PATH              Path to .env.prod (validated by check_env_file.py)
@@ -406,16 +407,17 @@ for hv in "$target_compose_hash" "$target_confinement_hash"; do
 done
 case "$mode" in
   switch|manifest-publish|manifest-check)
-    if [[ "$target_sources" -eq 0 ]]; then
-      if [[ -n "$standby_cvm_id" ]]; then
-        validate_cvm_id "--standby-cvm-id" "$standby_cvm_id"
-        is_phala_cvm_id "$standby_cvm_id" || die "--standby-cvm-id for --mode $mode must be a Phala CVM UUID or cvm_<id>"
-        target_phala_cvm="$standby_cvm_id"
-        target_sources=1
-      elif [[ -n "$derived_target_url" ]]; then
-        target_attestation_url="$derived_target_url"
-        target_sources=1
+    if [[ -n "$standby_cvm_id" ]]; then
+      validate_cvm_id "--standby-cvm-id" "$standby_cvm_id"
+      is_phala_cvm_id "$standby_cvm_id" || die "--standby-cvm-id for --mode $mode must be a Phala CVM UUID or cvm_<id>"
+      if [[ "$target_sources" -gt 0 ]]; then
+        die "--standby-cvm-id selects Phala Cloud API attestation; do not combine it with --target-attestation-url, --target-attestation-file, or --target-compose-hash"
       fi
+      target_phala_cvm="$standby_cvm_id"
+      target_sources=1
+    elif [[ "$target_sources" -eq 0 && -n "$derived_target_url" ]]; then
+      target_attestation_url="$derived_target_url"
+      target_sources=1
     fi
     ;;
   deploy-prod)
@@ -2260,15 +2262,14 @@ PY
       verify_public_primary_multi "$primary_url" "$new_gens_file"
       fenced_this_run=false
       remove_roll_marker
-      if [[ -n "$standby_cvm_id" ]] && is_phala_cvm_id "$standby_cvm_id"; then
+      if [[ -n "$derived_target_url" ]]; then
         # Done and unfenced; the promoted CVM serves this compose: say whether apps accept it.
-        target_phala_cvm="$standby_cvm_id"
-        target_attestation_url=""
-        target_sources=1
-        report_deployed_target false
-      elif [[ -n "$derived_target_url" ]]; then
-        # Done and unfenced; the promoted CVM serves this compose: say whether apps accept it.
-        target_attestation_url="$derived_target_url"
+        if [[ -n "$standby_cvm_id" ]] && is_phala_cvm_id "$standby_cvm_id"; then
+          target_phala_cvm="$standby_cvm_id"
+          target_attestation_url=""
+        else
+          target_attestation_url="$derived_target_url"
+        fi
         target_sources=1
         report_deployed_target false
       fi

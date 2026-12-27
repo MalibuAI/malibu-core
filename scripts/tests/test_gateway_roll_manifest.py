@@ -340,6 +340,22 @@ echo https://github.com/MalibuAI/malibu/pull/999
                     proc = self.run_roll("--mode", mode, "--standby-cvm-id", bad_cid,
                                          "--standby-instance-id", INSTANCE, env=phala_env)
                     self.assertNotEqual(proc.returncode, 0)
+        # Combining --standby-cvm-id with explicit --target-* is refused (never silently ignored)
+        for mode in ("manifest-check", "switch", "manifest-publish"):
+            for extra in (["--target-attestation-url", f"{self.fx.origin}/prpc/Worker.Info"],
+                          ["--target-attestation-file", "/nonexistent"],
+                          ["--target-compose-hash", "ab" * 32]):
+                with self.subTest(mode=mode, extra=extra):
+                    proc = self.run_roll("--mode", mode, "--standby-cvm-id", CVM_UUID,
+                                         "--standby-url", f"https://{INSTANCE}-8080.example.test",
+                                         *extra, env=phala_env)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("do not combine it with", proc.stderr)
+        # Malformed --standby-cvm-id is still rejected even when an explicit --target-* is passed
+        proc = self.run_roll("--mode", "manifest-check", "--standby-cvm-id", "app_12345678",
+                             "--target-attestation-url", f"{self.fx.origin}/prpc/Worker.Info", env=phala_env)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Phala CVM UUID or cvm_<id>", proc.stderr)
         # manifest-check --standby-url auto-derives guest agent URL and instance id
         inst = "ef" * 20
         with tempfile.TemporaryDirectory() as td:

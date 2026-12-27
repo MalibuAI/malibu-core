@@ -67,6 +67,8 @@ def _make_fake_env(compose_path: Path, out_path: Path) -> None:
             lines.append(f"{n}=" + ("a" * 36))
         elif n in ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY"):
             lines.append(f"{n}={n.lower()}-" + ("k" * 32))
+        elif n == "APPATTEST_GUEST_APP_IDS":
+            lines.append(f"{n}=ABCDE12345.tech.malibu.ios")
         else:
             value = "https://peer.example.invalid:9444" if n == "MACPROVIDER_GATEWAY_PEER_URL" else "dummy-value"
             lines.append(f"{n}={value}")

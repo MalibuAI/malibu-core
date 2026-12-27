@@ -467,6 +467,9 @@ esac
 if [[ "$mode" == "manifest-check" && "$target_sources" -ne 1 ]]; then
   die "--mode manifest-check needs --standby-cvm-id, --standby-url, --target-attestation-url, --target-attestation-file or --target-compose-hash"
 fi
+if [[ "$mode" == "manifest-check" && -n "$target_phala_cvm" && -z "$expect_instance_id" ]]; then
+  die "--mode manifest-check with --standby-cvm-id needs --standby-url (<instance-id>-8080) or --standby-instance-id to bind the measurement"
+fi
 if [[ "$mode" == "manifest-publish" ]]; then
   [[ "$target_sources" -eq 1 ]] || die "--mode manifest-publish needs --standby-cvm-id, --target-attestation-url or --target-attestation-file (or a --standby-url to derive it from)"
   [[ -n "$to_ref" ]] || die "--mode manifest-publish needs --to-ref (the reviewed commit deployed on the target)"

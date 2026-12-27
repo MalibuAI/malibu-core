@@ -356,6 +356,10 @@ echo https://github.com/MalibuAI/malibu/pull/999
                              "--target-attestation-url", f"{self.fx.origin}/prpc/Worker.Info", env=phala_env)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Phala CVM UUID or cvm_<id>", proc.stderr)
+        # manifest-check --standby-cvm-id requires instance binding
+        proc = self.run_roll("--mode", "manifest-check", "--standby-cvm-id", CVM_UUID, env=phala_env)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("to bind the measurement", proc.stderr)
         # manifest-check --standby-url auto-derives guest agent URL and instance id
         inst = "ef" * 20
         with tempfile.TemporaryDirectory() as td:

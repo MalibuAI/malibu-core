@@ -26,6 +26,11 @@
  *                        docker_compose_file), a tee-router /v1/ehbp/attestation
  *                        bundle (RTMR3 replay equal to the quote's; confinement =
  *                        report data tail), or a raw app_compose.json.
+ *   --target-phala-cvm-id UUID
+ *                        GET https://cloud-api.phala.com/api/v1/cvms/<uuid>/attestation
+ *                        (X-API-Key from PHALA_CLOUD_API_KEY or
+ *                        ~/.phala-cloud/credentials.json, mode 0600; override path
+ *                        with --phala-credentials-file).
  *   --target-file PATH   the same documents, saved byte for byte.
  *   --target-compose-hash HEX (check only) with --target-confinement-hash HEX or
  *                        --confinement-from-compose PATH.
@@ -62,6 +67,11 @@ export const SCHEMA_VERSION = 1;
 export const EXIT = Object.freeze({ OK: 0, INTERNAL: 1, USAGE: 2, VERIFY: 3, UNLISTED: 10, REVOKED: 11, PUBLISH: 12, DENYLIST: 13, TARGET: 14, IDENTITY: 15 });
 /** Accepted manifest hosts; http:// to loopback is accepted for tests only. */
 const MANIFEST_HOSTS = new Set(['malibu.tech']);
+const PHALA_CLOUD_API_ORIGIN = 'https://cloud-api.phala.com';
+const PHALA_API_VERSION = '2026-06-23';
+const PHALA_USER_AGENT = 'phala-cli/1.3.1';
+const PHALA_CVM_UUID_RE = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+const PHALA_TOKEN_BAD_RE = /[\s\x00-\x1f\x7f]/;
 /**
  * sha256 of the MalibuAI/malibu signing scripts that publish may run with the
  * release key. A change to either script there needs a reviewed bump here.
@@ -180,11 +190,12 @@ export function checkUrl(label, raw, { hosts = null } = {}) {
 }
 
 /** GET with a size cap and timeout; no redirects; 200 only. */
-export function httpGet(url, { maxBytes = MAX_DOC_BYTES, timeoutMs = 20000 } = {}) {
+export function httpGet(url, { maxBytes = MAX_DOC_BYTES, timeoutMs = 20000, headers = {} } = {}) {
   const u = url instanceof URL ? url : new URL(url);
   const mod = u.protocol === 'https:' ? https : http;
+  const reqHeaders = { 'Cache-Control': 'no-cache', Pragma: 'no-cache', Accept: '*/*', 'User-Agent': 'malibu-enclave-release-gate', ...headers };
   return new Promise((resolve, reject) => {
-    const req = mod.get(u, { headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache', Accept: '*/*', 'User-Agent': 'malibu-enclave-release-gate' }, timeout: timeoutMs }, (res) => {
+    const req = mod.get(u, { headers: reqHeaders, timeout: timeoutMs }, (res) => {
       if (res.statusCode !== 200) {
         res.resume();
         reject(new GateError(EXIT.VERIFY, `GET ${u.origin}${u.pathname} returned HTTP ${res.statusCode}`));
@@ -223,6 +234,54 @@ function readFileBounded(label, p, maxBytes) {
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+function normalizePhalaCvmId(raw) {
+  if (typeof raw !== 'string' || !PHALA_CVM_UUID_RE.test(raw)) {
+    fail(EXIT.USAGE, '--target-phala-cvm-id must be a UUID (32 hex digits, with or without hyphens)');
+  }
+  return raw.replace(/-/g, '').toLowerCase();
+}
+
+function loadPhalaApiToken(credentialsFile) {
+  const envRaw = process.env.PHALA_CLOUD_API_KEY;
+  if (typeof envRaw === 'string' && envRaw.length > 0) {
+    const token = envRaw.trim();
+    if (!token) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must not be empty or whitespace');
+    if (PHALA_TOKEN_BAD_RE.test(token)) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must not contain whitespace or control characters');
+    return token;
+  }
+  const p = credentialsFile || path.join(os.homedir(), '.phala-cloud', 'credentials.json');
+  let fd;
+  let bytes;
+  try {
+    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) fail(EXIT.USAGE, 'Phala credentials file must be a regular, non-symlink file');
+    if ((st.mode & 0o077) !== 0) fail(EXIT.USAGE, 'Phala credentials file must not be readable by group or others (chmod 600)');
+    if (st.size > MAX_DOC_BYTES) fail(EXIT.USAGE, 'Phala credentials file is too large');
+    bytes = fs.readFileSync(fd);
+  } catch (e) {
+    if (e instanceof GateError) throw e;
+    fail(EXIT.USAGE, 'Phala credentials file could not be read (regular, non-symlink, mode 0600 file required)');
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  let doc;
+  try {
+    doc = parseJsonStrict(bytes.toString('utf8'));
+  } catch {
+    fail(EXIT.USAGE, 'Phala credentials file is not valid strict JSON');
+  }
+  if (!isObj(doc) || typeof doc.current_profile !== 'string' || doc.current_profile === '' || !isObj(doc.profiles)
+      || !Object.hasOwn(doc.profiles, doc.current_profile) || !isObj(doc.profiles[doc.current_profile])) {
+    fail(EXIT.USAGE, 'Phala credentials file is missing profiles[current_profile]');
+  }
+  const rawToken = doc.profiles[doc.current_profile].token;
+  if (typeof rawToken !== 'string') fail(EXIT.USAGE, 'Phala credentials file profile is missing token');
+  const token = rawToken.trim();
+  if (!token || PHALA_TOKEN_BAD_RE.test(token)) fail(EXIT.USAGE, 'Phala credentials file token is empty or contains invalid characters');
+  return token;
 }
 
 // --- manifest and deny list ------------------------------------------------
@@ -525,11 +584,65 @@ export function measureTarget(bytes, { reference = null, expectInstanceId = '' }
     return { ...out, instanceId };
   }
 
+  if (isObj(doc.tcb_info)) {
+    if (doc.is_online !== undefined && doc.is_online !== true) tfail('Phala Cloud CVM attestation reports the CVM is not online');
+    if (doc.error !== undefined && doc.error !== null && doc.error !== '') tfail('Phala Cloud CVM attestation reported an error');
+    const tcb = doc.tcb_info;
+    if (typeof tcb.app_compose !== 'string') tfail('Phala Cloud CVM attestation tcb_info has no app_compose');
+    const out = measureAppCompose(Buffer.from(tcb.app_compose, 'utf8'), 'Phala Cloud CVM attestation');
+    if (doc.compose_hash !== undefined && doc.compose_hash !== null && lowerHex(doc.compose_hash, HEX64) !== out.composeHash) {
+      tfail('Phala Cloud CVM attestation compose_hash is not sha256(app_compose)');
+    }
+    if (tcb.compose_hash !== undefined && tcb.compose_hash !== null && lowerHex(tcb.compose_hash, HEX64) !== out.composeHash) {
+      tfail('Phala Cloud CVM attestation tcb_info.compose_hash is not sha256(app_compose)');
+    }
+    if (tcb.event_log === undefined) tfail('Phala Cloud CVM attestation tcb_info has no event_log');
+    const log = replayRtmr3(tcb.event_log);
+    if (log.composeHash !== out.composeHash) tfail('Phala Cloud CVM attestation event_log compose-hash differs from sha256(app_compose)');
+    if (lowerHex(tcb.rtmr3, HEX96) !== log.rtmr3) tfail('Phala Cloud CVM attestation event_log RTMR3 replay does not match rtmr3');
+    const instanceId = log.instanceId || '';
+    if (doc.instance_id !== undefined && doc.instance_id !== null && lowerHex(doc.instance_id, /^[0-9a-f]+$/) !== instanceId) {
+      tfail('Phala Cloud CVM attestation instance_id differs from its event log');
+    }
+    checkInstance(instanceId, expectInstanceId);
+    if (doc.app_id !== undefined && doc.app_id !== null && log.appId && lowerHex(doc.app_id, HEX40) !== log.appId) {
+      tfail('Phala Cloud CVM attestation app_id differs from its event log');
+    }
+    if (Array.isArray(doc.app_certificates) && doc.app_certificates.length > 0 && isObj(doc.app_certificates[0])) {
+      const cert0 = doc.app_certificates[0];
+      if (cert0.app_id !== undefined && cert0.app_id !== null && log.appId && lowerHex(cert0.app_id, HEX40) !== log.appId) {
+        tfail('Phala Cloud CVM attestation app_certificates[0].app_id differs from its event log');
+      }
+      if (cert0.quote !== undefined && cert0.quote !== null && cert0.quote !== '') {
+        const quote = typeof cert0.quote === 'string' && /^[0-9a-fA-F]+$/.test(cert0.quote) && cert0.quote.length % 2 === 0
+          ? Buffer.from(cert0.quote, 'hex') : null;
+        if (!quote || quote.length < REPORT_DATA_OFFSET + 64) tfail('Phala Cloud CVM attestation quote is malformed');
+        const qm = (off) => quote.subarray(off, off + MEASUREMENT_BYTES).toString('hex');
+        const checks = [
+          ['mrtd', MRTD_OFFSET],
+          ['rtmr0', RTMR0_OFFSET],
+          ['rtmr1', RTMR0_OFFSET + 48],
+          ['rtmr2', RTMR0_OFFSET + 96],
+          ['rtmr3', RTMR3_OFFSET],
+        ];
+        for (const [k, off] of checks) {
+          if (lowerHex(tcb[k], HEX96) !== qm(off)) tfail(`Phala Cloud CVM attestation quote ${k.toUpperCase()} differs from tcb_info.${k}`);
+        }
+        if (log.rtmr3 !== qm(RTMR3_OFFSET)) tfail('Phala Cloud CVM attestation event_log RTMR3 replay does not match the quote');
+      }
+    }
+    const image = ['mrtd', 'rtmr0', 'rtmr1', 'rtmr2'].every((k) => lowerHex(tcb[k], HEX96))
+      ? { mrtd: tcb.mrtd.toLowerCase(), rtmr0: tcb.rtmr0.toLowerCase(), rtmr1: tcb.rtmr1.toLowerCase(), rtmr2: tcb.rtmr2.toLowerCase() } : null;
+    // Identity comes from measured events only, never from the document's own fields.
+    checkIdentity({ appId: log.appId, keyProviderId: log.keyProviderId, image }, reference);
+    return { ...out, instanceId };
+  }
+
   if (typeof doc.docker_compose_file === 'string') {
     checkInstance('', expectInstanceId);
     return { ...measureAppCompose(bytes, 'app_compose.json'), identityUnchecked: true };
   }
-  tfail('target document is neither an attestation bundle, a guest agent Worker.Info, nor an app_compose.json');
+  tfail('target document is neither an attestation bundle, a guest agent Worker.Info, a Phala Cloud CVM attestation, nor an app_compose.json');
 }
 
 // --- check ----------------------------------------------------------------
@@ -548,6 +661,35 @@ async function measure(opts, timeoutMs) {
     let bytes;
     try {
       bytes = await httpGet(u, { maxBytes: MAX_ATTESTATION_BYTES, timeoutMs });
+    } catch (e) {
+      if (e instanceof GateError && e.code === EXIT.VERIFY) throw new GateError(EXIT.TARGET, `target: ${e.message}`);
+      throw e;
+    }
+    return measureTarget(bytes, mopts);
+  }
+  if (opts.targetPhalaCvmId) {
+    const baseRaw = opts.testPhalaApiBaseUrl || PHALA_CLOUD_API_ORIGIN;
+    const baseUrl = checkUrl('--test-phala-api-base-url', baseRaw);
+    const isProdOrigin = baseUrl.origin === PHALA_CLOUD_API_ORIGIN;
+    const isLoopbackTest = Boolean(opts.testPhalaApiBaseUrl) && opts.manifestLoopback && baseUrl.protocol === 'http:' && isLoopbackHost(baseUrl.hostname);
+    if (!isProdOrigin && !isLoopbackTest) fail(EXIT.USAGE, 'refusing to send Phala Cloud API key to an unexpected origin');
+    const u = new URL(`/api/v1/cvms/${opts.targetPhalaCvmId}/attestation`, baseUrl.origin);
+    if (u.origin !== baseUrl.origin) fail(EXIT.USAGE, 'resolved Phala Cloud API URL origin mismatch');
+    const token = loadPhalaApiToken(opts.phalaCredentialsFile);
+    let bytes;
+    try {
+      bytes = await httpGet(u, {
+        maxBytes: MAX_ATTESTATION_BYTES,
+        timeoutMs,
+        headers: {
+          'X-API-Key': token,
+          'X-Phala-Version': PHALA_API_VERSION,
+          'User-Agent': PHALA_USER_AGENT,
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+        },
+      });
     } catch (e) {
       if (e instanceof GateError && e.code === EXIT.VERIFY) throw new GateError(EXIT.TARGET, `target: ${e.message}`);
       throw e;
@@ -652,7 +794,7 @@ function childEnv() {
 }
 
 export async function runPublish(opts, log) {
-  if (opts.composeHash) fail(EXIT.USAGE, 'publish signs only a measured target: give --target-url or --target-file (a guest agent Worker.Info)');
+  if (opts.composeHash) fail(EXIT.USAGE, 'publish signs only a measured target: give --target-url, --target-phala-cvm-id or --target-file (a guest agent Worker.Info or Phala Cloud CVM attestation)');
   if (!opts.expectInstanceId) fail(EXIT.USAGE, 'publish needs --expect-instance-id (the CVM whose measurement is signed)');
   const commit = lowerHex(opts.commit, HEX40);
   if (!commit || commit === '0'.repeat(40)) fail(EXIT.USAGE, '--commit must be the 40-hex reviewed malibu-core commit deployed on the target');
@@ -670,7 +812,7 @@ export async function runPublish(opts, log) {
   if (first.code === EXIT.REVOKED) fail(EXIT.REVOKED, first.message);
   log(first.message);
   const { target, manifest: live, revoked } = first;
-  if (!target.appCompose) fail(EXIT.USAGE, 'publish needs the app_compose document: use the guest agent Worker.Info');
+  if (!target.appCompose) fail(EXIT.USAGE, 'publish needs the app_compose document: use the guest agent Worker.Info or Phala Cloud CVM attestation');
 
   const env = childEnv();
   // 1. The measured app_compose must be the reviewed deployment of --commit.
@@ -809,8 +951,10 @@ export async function runPublish(opts, log) {
 // --- CLI ------------------------------------------------------------------
 
 const USAGE = `usage: enclave_release_gate.mjs check|publish [options]
-  target (one): --target-url URL | --target-file PATH |
+  target (one): --target-url URL | --target-phala-cvm-id UUID | --target-file PATH |
                 --target-compose-hash HEX (--target-confinement-hash HEX | --confinement-from-compose PATH)  (check only)
+  --phala-credentials-file PATH
+                            with --target-phala-cvm-id (default ~/.phala-cloud/credentials.json, mode 0600)
   --expect-instance-id HEX  require the target document to come from this dstack instance
   --reference PATH          sdk/reference/malibu-tee-reference.json (app-id, KMS, image pins)
   --manifest-url URL        default ${DEFAULT_MANIFEST_URL}
@@ -819,25 +963,29 @@ const USAGE = `usage: enclave_release_gate.mjs check|publish [options]
            [--github-repo OWNER/NAME] [--live-timeout SECONDS (default 1800)] [--poll-interval SECONDS (default 15)]
            [--no-wait] [--gh-bin PATH] [--git-bin PATH] [--node-bin PATH] [--python-bin PATH]
   tests only (loopback --manifest-url): --test-release-pubkey-hex HEX --test-denylist-pubkey-hex HEX
-           --test-signer-pins PATH=SHA256[,PATH=SHA256] --test-app-compose-verifier PATH`;
+           --test-signer-pins PATH=SHA256[,PATH=SHA256] --test-app-compose-verifier PATH
+           --test-phala-api-base-url URL`;
 
 export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === '-h' || cmd === '--help') return { help: true };
   if (cmd !== 'check' && cmd !== 'publish') fail(EXIT.USAGE, 'first argument must be check or publish');
   const o = {
-    cmd, manifestUrl: DEFAULT_MANIFEST_URL, timeout: 20, targetUrl: '', targetFile: '', composeHash: '', confinementHash: '',
-    confinementFromCompose: '', expectInstanceId: '', referencePath: '', commit: '', malibuRepo: '', verifier: '',
-    githubRepo: 'MalibuAI/malibu', liveTimeout: 1800, pollInterval: 15, noWait: false, ghBin: 'gh', gitBin: 'git',
-    nodeBin: process.execPath, pythonBin: 'python3', testReleaseHex: '', testDenyHex: '', testSignerPins: '', testVerifier: '',
+    cmd, manifestUrl: DEFAULT_MANIFEST_URL, timeout: 20, targetUrl: '', targetPhalaCvmId: '', phalaCredentialsFile: '',
+    targetFile: '', composeHash: '', confinementHash: '', confinementFromCompose: '', expectInstanceId: '',
+    referencePath: '', commit: '', malibuRepo: '', verifier: '', githubRepo: 'MalibuAI/malibu', liveTimeout: 1800,
+    pollInterval: 15, noWait: false, ghBin: 'gh', gitBin: 'git', nodeBin: process.execPath, pythonBin: 'python3',
+    testReleaseHex: '', testDenyHex: '', testSignerPins: '', testVerifier: '', testPhalaApiBaseUrl: '',
   };
   const flags = {
-    '--manifest-url': 'manifestUrl', '--target-url': 'targetUrl', '--target-file': 'targetFile', '--target-compose-hash': 'composeHash',
+    '--manifest-url': 'manifestUrl', '--target-url': 'targetUrl', '--target-phala-cvm-id': 'targetPhalaCvmId',
+    '--phala-credentials-file': 'phalaCredentialsFile', '--target-file': 'targetFile', '--target-compose-hash': 'composeHash',
     '--target-confinement-hash': 'confinementHash', '--confinement-from-compose': 'confinementFromCompose', '--commit': 'commit',
     '--expect-instance-id': 'expectInstanceId', '--reference': 'referencePath', '--app-compose-verifier': 'verifier',
     '--malibu-repo': 'malibuRepo', '--github-repo': 'githubRepo', '--gh-bin': 'ghBin', '--git-bin': 'gitBin',
     '--node-bin': 'nodeBin', '--python-bin': 'pythonBin', '--test-release-pubkey-hex': 'testReleaseHex',
     '--test-denylist-pubkey-hex': 'testDenyHex', '--test-signer-pins': 'testSignerPins', '--test-app-compose-verifier': 'testVerifier',
+    '--test-phala-api-base-url': 'testPhalaApiBaseUrl',
   };
   const ints = { '--timeout': ['timeout', 1, 120], '--live-timeout': ['liveTimeout', 0, 86400], '--poll-interval': ['pollInterval', 1, 600] };
   const seen = new Set();
@@ -857,8 +1005,10 @@ export function parseArgs(argv) {
       o[flags[a]] = v;
     }
   }
-  const sources = [o.targetUrl, o.targetFile, o.composeHash].filter(Boolean).length;
-  if (sources !== 1) fail(EXIT.USAGE, 'give exactly one target: --target-url, --target-file or --target-compose-hash');
+  const sources = [o.targetUrl, o.targetPhalaCvmId, o.targetFile, o.composeHash].filter(Boolean).length;
+  if (sources !== 1) fail(EXIT.USAGE, 'give exactly one target: --target-url, --target-phala-cvm-id, --target-file or --target-compose-hash');
+  if (o.targetPhalaCvmId) o.targetPhalaCvmId = normalizePhalaCvmId(o.targetPhalaCvmId);
+  if (o.phalaCredentialsFile && !o.targetPhalaCvmId) fail(EXIT.USAGE, '--phala-credentials-file goes with --target-phala-cvm-id');
   if (o.composeHash && Boolean(o.confinementHash) === Boolean(o.confinementFromCompose)) {
     fail(EXIT.USAGE, '--target-compose-hash needs exactly one of --target-confinement-hash or --confinement-from-compose');
   }
@@ -872,12 +1022,20 @@ export function parseArgs(argv) {
   const mu = checkUrl('--manifest-url', o.manifestUrl, { hosts: MANIFEST_HOSTS });
   if (!mu.pathname.endsWith(`/${MANIFEST_NAME}`) || mu.search) fail(EXIT.USAGE, `--manifest-url must end in /${MANIFEST_NAME} without a query`);
   const loopback = mu.protocol === 'http:';
+  o.manifestLoopback = loopback;
   if (!loopback && (mu.port || mu.pathname !== `/.well-known/${MANIFEST_NAME}`)) {
     fail(EXIT.USAGE, `--manifest-url must be https://malibu.tech/.well-known/${MANIFEST_NAME}`);
   }
-  if (o.testReleaseHex || o.testDenyHex || o.testSignerPins || o.testVerifier) {
+  if (o.testReleaseHex || o.testDenyHex || o.testSignerPins || o.testVerifier || o.testPhalaApiBaseUrl) {
     if (!loopback) fail(EXIT.USAGE, 'test options are accepted only with a loopback --manifest-url');
     if (o.targetUrl && checkUrl('--target-url', o.targetUrl).protocol !== 'http:') fail(EXIT.USAGE, 'test options are accepted only with a loopback target');
+  }
+  if (o.testPhalaApiBaseUrl) {
+    const pb = checkUrl('--test-phala-api-base-url', o.testPhalaApiBaseUrl);
+    if (pb.protocol !== 'http:' || !isLoopbackHost(pb.hostname) || pb.search || (pb.pathname && pb.pathname !== '/')) {
+      fail(EXIT.USAGE, '--test-phala-api-base-url must be a loopback http:// origin without path, query, fragment or userinfo');
+    }
+    o.testPhalaApiBaseUrl = pb.origin;
   }
   if (o.targetUrl && checkUrl('--target-url', o.targetUrl).protocol === 'http:' && !loopback) {
     fail(EXIT.USAGE, 'an http:// --target-url is for tests only (with a loopback --manifest-url and throwaway keys)');

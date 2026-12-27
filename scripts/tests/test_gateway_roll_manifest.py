@@ -21,6 +21,7 @@ from scripts.tests.enclave_manifest_fixture import (
     STUB_SIGNER,
     ManifestFixture,
     fake_malibu,
+    phala_cvm_attestation,
     publish_stubs,
     release,
     worker_info,
@@ -67,6 +68,11 @@ class RollModesTest(unittest.TestCase):
             (["--mode", "manifest-publish", "--target-compose-hash", "ab" * 32, "--to-ref", "HEAD"], "measures the target"),
             (["--mode", "manifest-publish", "--target-attestation-url", "https://x.example/prpc/Worker.Info", "--to-ref", "HEAD"], "needs the standby's dstack instance id"),
             (["--mode", "deploy-prod", "--target-attestation-file", "/nonexistent"], "measures the deployed CVM"),
+            (["--mode", "manifest-check", "--target-phala-cvm-id", "not-a-uuid"], "must be a UUID"),
+            (["--mode", "manifest-check", *self.target, "--target-phala-cvm-id", "01234567-89ab-cdef-0123-456789abcdef"], "give only one of"),
+            (["--mode", "manifest-check", *self.target, "--phala-credentials-file", "/tmp/c.json"], "--phala-credentials-file goes with --target-phala-cvm-id"),
+            (["--mode", "roll", "--target-phala-cvm-id", "01234567-89ab-cdef-0123-456789abcdef"], "used only with --mode preflight"),
+            (["--mode", "manifest-publish", "--target-phala-cvm-id", "01234567-89ab-cdef-0123-456789abcdef", "--to-ref", "HEAD"], "needs the standby's dstack instance id"),
         ]
         for args, msg in cases:
             with self.subTest(args=args):
@@ -319,6 +325,138 @@ echo https://github.com/MalibuAI/malibu/pull/999
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("origin/main holds manifest v5 but the site serves v9", proc.stderr)
             self.assertIn("manifest-publish failed (rc=12)", proc.stderr)
+
+    def test_phala_cvm_attestation_modes_and_secret_scrubbing(self) -> None:
+        cvm_uuid = "01234567-89AB-CDEF-0123-456789ABCDEF"
+        cvm_hex = "0123456789abcdef0123456789abcdef"
+        token = "phala-roll-secret-token-xyzzy"
+        att, compose = phala_cvm_attestation()
+        self.fx.extra[f"/api/v1/cvms/{cvm_hex}/attestation"] = att
+        self.fx.publish([release(compose)])
+        base_env = {
+            "GATEWAY_ROLL_TEST_PHALA_API_BASE_URL": self.fx.origin,
+            "PHALA_CLOUD_API_KEY": token,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            creds = root / "credentials.json"
+            creds.write_text(json.dumps({"current_profile": "prod", "profiles": {"prod": {"token": token}}}))
+            creds.chmod(0o600)
+
+            # manifest-check with env token
+            proc = self.run_roll("--mode", "manifest-check", "--target-phala-cvm-id", cvm_uuid,
+                                 "--standby-instance-id", INSTANCE, env=base_env)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("from Phala Cloud CVM attestation", proc.stdout)
+            self.assertIn("gate passed for --mode manifest-check", proc.stdout)
+            self.assertNotIn(token, proc.stdout + proc.stderr)
+
+            # manifest-check with explicit credentials file
+            proc = self.run_roll("--mode", "manifest-check", "--target-phala-cvm-id", cvm_uuid,
+                                 "--phala-credentials-file", str(creds),
+                                 "--standby-instance-id", INSTANCE,
+                                 env={**base_env, "PHALA_CLOUD_API_KEY": ""})
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertNotIn(token, proc.stdout + proc.stderr)
+
+            # switch --dry-run with <instance-id>-8080 standby-url and --target-phala-cvm-id
+            repl_key = root / "repl.key"
+            repl_key.write_text("r" * 40 + "\n")
+            proc = self.run_roll("--mode", "switch",
+                                 "--primary-url", "https://primary.example.test",
+                                 "--primary-instance-url", f"https://{'ab' * 20}-8080.example.test",
+                                 "--standby-url", f"https://{INSTANCE}-8080.example.test",
+                                 "--replication-key-file", str(repl_key),
+                                 "--target-phala-cvm-id", cvm_uuid,
+                                 "--dry-run", env=base_env)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("gate passed for --mode switch", proc.stdout)
+            self.assertNotIn(token, proc.stdout + proc.stderr)
+
+            # switch rejects missing instance binding when standby-url is not <instance-id>-8080
+            proc = self.run_roll("--mode", "switch",
+                                 "--standby-url", "https://standby.example.test",
+                                 "--target-phala-cvm-id", cvm_uuid,
+                                 "--dry-run", env=base_env)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("needs the standby's dstack instance id", proc.stderr)
+
+            # manifest-publish with --target-phala-cvm-id scrubs PHALA_CLOUD_API_KEY from gh
+            self.fx.publish([release("ab" * 32)])
+            origin = self._fake_malibu(root)
+            gh_env = root / "gh.env"
+            gh = root / "gh"
+            gh.write_text(f"""#!/usr/bin/env bash
+env > "{gh_env}"
+head=""; while [[ $# -gt 0 ]]; do [[ "$1" == --head ]] && head="$2"; shift; done
+for f in {MANIFEST} {MANIFEST}.sig; do
+  git --git-dir="{origin}" show "$head:public/.well-known/$f" > "{self.fx.www}/$f"
+done
+echo https://github.com/MalibuAI/malibu/pull/992
+""")
+            gh.chmod(0o755)
+            proc = self.run_roll("--mode", "manifest-publish",
+                                 "--standby-url", f"https://{INSTANCE}-8080.example.test",
+                                 "--target-phala-cvm-id", cvm_uuid,
+                                 "--malibu-repo", str(root / "malibu"),
+                                 "--gh-bin", str(gh), "--manifest-publish-timeout", "30",
+                                 "--to-ref", "HEAD", "--release-key-file", str(self.fx.release_key),
+                                 env={**base_env, **self.publish_env(root)})
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("live manifest v6 lists the target", proc.stdout + proc.stderr)
+            self.assertNotIn(token, proc.stdout + proc.stderr)
+            self.assertNotIn("PHALA_CLOUD_API_KEY", gh_env.read_text())
+
+            # deploy-prod with --target-phala-cvm-id scrubs PHALA_CLOUD_API_KEY from phala CLI
+            env_file = root / "env.prod"
+            _make_fake_env(REPO_ROOT / "deploy" / "tee" / "docker-compose.prod.yaml", env_file)
+            phala_env = root / "phala.env"
+            phala = root / "phala"
+            phala.write_text(
+                "#!/usr/bin/env bash\n"
+                f"env >> '{phala_env}'\n"
+                "if [[ \"$1 $2\" == 'cvms get' ]]; then\n"
+                f"  printf '%s\\n' '{json.dumps({'id': 'cvm-standby-12345', 'instance_id': INSTANCE})}'\n"
+                "  exit 0\nfi\n")
+            phala.chmod(0o755)
+            key = root / "monitor.key"
+            key.write_text("m" * 40 + "\n")
+
+            class _H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_a) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    ok = self.headers.get("Authorization") == "Bearer " + "m" * 40
+                    self.send_response(200 if ok else 401)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"ok": True, "role": "standby"}).encode())
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            policy_path = _stand_in_policy_path(root)
+            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", "cvm-standby-12345",
+                                 "--prod-env", str(env_file), "--phala-bin", str(phala),
+                                 "--standby-url", f"http://127.0.0.1:{srv.server_port}",
+                                 "--standby-monitor-key-file", str(key),
+                                 "--standby-instance-id", INSTANCE,
+                                 "--target-phala-cvm-id", cvm_uuid,
+                                 env={**base_env, "PATH": policy_path})
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("--mode switch to it will pass the gate", proc.stdout)
+            self.assertNotIn(token, proc.stdout + proc.stderr)
+            self.assertNotIn("PHALA_CLOUD_API_KEY", phala_env.read_text())
+
+            # deploy-prod dry-run mentions Phala Cloud CVM attestation
+            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", "cvm-standby-12345",
+                                 "--prod-env", str(env_file),
+                                 "--standby-url", f"https://{INSTANCE}-8080.example.test",
+                                 "--target-phala-cvm-id", cvm_uuid, "--dry-run",
+                                 env={**base_env, "PATH": policy_path})
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn(f"measure Phala Cloud CVM attestation for {cvm_hex}", proc.stdout)
 
 
 if __name__ == "__main__":

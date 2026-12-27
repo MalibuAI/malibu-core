@@ -104,17 +104,40 @@ def worker_info(conf: str = CONFINEMENT, name: str = "malibu", instance: str = I
     return json.dumps(doc).encode(), compose_hash
 
 
+def tdx_quote(mrtd: str, rtmr0: str, rtmr1: str, rtmr2: str, rtmr3: str, report_data: bytes = bytes(64)) -> bytes:
+    quote = bytearray(48 + 584 + 64)
+    quote[48 + 136:48 + 184] = bytes.fromhex(mrtd)
+    for i, val in enumerate((rtmr0, rtmr1, rtmr2)):
+        quote[48 + 328 + 48 * i:48 + 376 + 48 * i] = bytes.fromhex(val)
+    quote[48 + 472:48 + 520] = bytes.fromhex(rtmr3)
+    quote[48 + 520:48 + 584] = report_data
+    return bytes(quote)
+
+
 def attestation_bundle(compose_hash: str, conf: str = CONFINEMENT, bad_rtmr: bool = False) -> bytes:
     entries, rtmr3 = event_log(compose_hash)
-    quote = bytearray(48 + 584 + 64)
-    quote[48 + 136:48 + 184] = bytes.fromhex(IMAGE["mrtd"])
-    for i, k in enumerate(("rtmr0", "rtmr1", "rtmr2")):
-        quote[48 + 328 + 48 * i:48 + 376 + 48 * i] = bytes.fromhex(IMAGE[k])
-    quote[48 + 472:48 + 520] = bytes.fromhex("ee" * 48 if bad_rtmr else rtmr3)
     report_data = bytes.fromhex("aa" * 32 + conf)
-    quote[48 + 520:48 + 584] = report_data
+    quote = tdx_quote(IMAGE["mrtd"], IMAGE["rtmr0"], IMAGE["rtmr1"], IMAGE["rtmr2"], "ee" * 48 if bad_rtmr else rtmr3, report_data)
     return json.dumps({"ohttp_keys_sha256": "aa" * 32, "report_data_hex": report_data.hex(), "confinement_hash": conf,
-                       "attested": True, "quote": bytes(quote).hex(), "event_log": json.dumps(entries)}).encode()
+                       "attested": True, "quote": quote.hex(), "event_log": json.dumps(entries)}).encode()
+
+
+def phala_cvm_attestation(conf: str = CONFINEMENT, name: str = "malibu", instance: str = INSTANCE,
+                          app_id: str = APP_ID, mrtd: str | None = None, rtmr0: str | None = None,
+                          include_quote: bool = True) -> tuple[bytes, str]:
+    app_compose = app_compose_bytes(conf, name)
+    compose_hash = hashlib.sha256(app_compose).hexdigest()
+    entries, rtmr3 = event_log(compose_hash, instance, app_id)
+    eff_mrtd = mrtd or IMAGE["mrtd"]
+    eff_rtmr0 = rtmr0 or IMAGE["rtmr0"]
+    tcb = {"mrtd": eff_mrtd, "rootfs_hash": None, "rtmr0": eff_rtmr0, "rtmr1": IMAGE["rtmr1"],
+           "rtmr2": IMAGE["rtmr2"], "rtmr3": rtmr3, "app_compose": app_compose.decode(), "event_log": entries}
+    cert0: dict = {"position_in_chain": 0, "app_id": app_id}
+    if include_quote:
+        cert0["quote"] = tdx_quote(eff_mrtd, eff_rtmr0, IMAGE["rtmr1"], IMAGE["rtmr2"], rtmr3).hex()
+    doc = {"is_online": True, "is_public": True, "error": None, "app_certificates": [cert0],
+           "tcb_info": tcb, "compose_file": app_compose.decode()}
+    return json.dumps(doc).encode(), compose_hash
 
 
 class ManifestFixture:
@@ -133,6 +156,7 @@ class ManifestFixture:
         self.extra: dict[str, bytes] = {}
         self.missing: set[str] = set()
         self.requests: list[str] = []
+        self.request_headers: list[tuple[str, dict[str, str]]] = []
         fixture = self
 
         class _H(http.server.BaseHTTPRequestHandler):
@@ -141,6 +165,7 @@ class ManifestFixture:
 
             def do_GET(self) -> None:
                 fixture.requests.append(self.path)
+                fixture.request_headers.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
                 body = fixture.extra.get(self.path)
                 if body is None and self.path.startswith("/.well-known/") and self.path not in fixture.missing:
                     p = fixture.www / self.path.removeprefix("/.well-known/")

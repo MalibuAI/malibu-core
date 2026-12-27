@@ -22,6 +22,7 @@ from scripts.tests.enclave_manifest_fixture import (
     app_compose_bytes,
     attestation_bundle,
     fake_malibu,
+    phala_cvm_attestation,
     publish_stubs,
     release,
     worker_info,
@@ -317,6 +318,212 @@ class HelperTest(unittest.TestCase):
                           url="https://malibu.tech/.well-known/" + MANIFEST)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("accepted only with a loopback --manifest-url", proc.stderr)
+
+
+class PhalaCvmAttestationTest(unittest.TestCase):
+    CVM_UUID_HYPHEN = "01234567-89AB-CDEF-0123-456789ABCDEF"
+    CVM_UUID_HEX = "0123456789abcdef0123456789abcdef"
+    API_PATH = f"/api/v1/cvms/{CVM_UUID_HEX}/attestation"
+
+    def setUp(self) -> None:
+        self.fx = ManifestFixture()
+        self.addCleanup(self.fx.close)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.att, self.compose = phala_cvm_attestation()
+        self.fx.extra[self.API_PATH] = self.att
+        self.fx.publish([release(self.compose)])
+        self.token = "phala-secret-token-for-test-only-12345"
+        self.creds = self.tmp / "credentials.json"
+        self.creds.write_text(json.dumps({
+            "current_profile": "prod",
+            "profiles": {"prod": {"token": self.token}},
+        }))
+        self.creds.chmod(0o600)
+
+    def run_gate(self, *extra: str, env: dict[str, str] | None = None, use_test_base: bool = True,
+                 url: str | None = None, keys: bool = True, cvm_id: str | None = None) -> subprocess.CompletedProcess:
+        args = ["node", str(HELPER), "check", "--manifest-url", url or self.fx.manifest_url,
+                "--target-phala-cvm-id", self.CVM_UUID_HYPHEN if cvm_id is None else cvm_id,
+                "--reference", str(REFERENCE_PATH)]
+        if use_test_base:
+            args += ["--test-phala-api-base-url", self.fx.origin]
+        if keys:
+            args += self.fx.helper_keys()
+        args += list(extra)
+        run_env = {**os.environ, "PHALA_CLOUD_API_KEY": ""}
+        if env:
+            run_env.update(env)
+        return subprocess.run(args, capture_output=True, text=True, timeout=60, env=run_env)
+
+    def last_api_headers(self) -> dict[str, str]:
+        matches = [h for p, h in self.fx.request_headers if p == self.API_PATH]
+        self.assertTrue(matches, f"no request seen for {self.API_PATH}: {self.fx.requests}")
+        return matches[-1]
+
+    def test_live_fetch_with_credentials_file_and_headers(self) -> None:
+        proc = self.run_gate("--phala-credentials-file", str(self.creds), "--expect-instance-id", INSTANCE)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("from Phala Cloud CVM attestation", proc.stdout)
+        self.assertIn(f"instance {INSTANCE}", proc.stdout)
+        self.assertNotIn(self.token, proc.stdout + proc.stderr)
+        h = self.last_api_headers()
+        self.assertEqual(h.get("x-api-key"), self.token)
+        self.assertEqual(h.get("x-phala-version"), "2026-06-23")
+        self.assertEqual(h.get("user-agent"), "phala-cli/1.3.1")
+        self.assertEqual(h.get("accept"), "application/json")
+
+    def test_live_fetch_default_home_credentials(self) -> None:
+        fake_home = self.tmp / "home"
+        default_dir = fake_home / ".phala-cloud"
+        default_dir.mkdir(parents=True)
+        default_creds = default_dir / "credentials.json"
+        default_creds.write_bytes(self.creds.read_bytes())
+        default_creds.chmod(0o600)
+        proc = self.run_gate(env={"HOME": str(fake_home)})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.last_api_headers().get("x-api-key"), self.token)
+        self.assertNotIn(self.token, proc.stdout + proc.stderr)
+
+    def test_env_token_overrides_credentials_file(self) -> None:
+        env_token = "phala-env-override-token-98765"
+        bad_creds = self.tmp / "missing.json"
+        proc = self.run_gate("--phala-credentials-file", str(bad_creds), env={"PHALA_CLOUD_API_KEY": f"  {env_token}  "})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(self.last_api_headers().get("x-api-key"), env_token)
+        self.assertNotIn(env_token, proc.stdout + proc.stderr)
+
+    def test_token_never_printed_on_http_error(self) -> None:
+        del self.fx.extra[self.API_PATH]
+        proc = self.run_gate("--phala-credentials-file", str(self.creds))
+        self.assertEqual(proc.returncode, 14)
+        self.assertIn("HTTP 404", proc.stderr)
+        self.assertNotIn(self.token, proc.stdout + proc.stderr)
+
+    def test_credential_and_uuid_validation(self) -> None:
+        # Bad UUID formats
+        for bad_uuid in ("not-a-uuid", "0123456789abcdef", "01234567-89ab-cdef0123-456789abcdef",
+                         "01234567-89ab-cdef-0123-456789abcdeg"):
+            with self.subTest(bad_uuid=bad_uuid):
+                proc = self.run_gate("--phala-credentials-file", str(self.creds), cvm_id=bad_uuid)
+                self.assertEqual(proc.returncode, 2)
+        # Non-0600 permissions
+        self.creds.chmod(0o644)
+        proc = self.run_gate("--phala-credentials-file", str(self.creds))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("chmod 600", proc.stderr)
+        self.creds.chmod(0o600)
+        # Symlink credentials file
+        link = self.tmp / "creds-link.json"
+        link.symlink_to(self.creds)
+        proc = self.run_gate("--phala-credentials-file", str(link))
+        self.assertEqual(proc.returncode, 2)
+        # Missing profile / missing token / invalid env token
+        bad_profile = self.tmp / "bad-profile.json"
+        bad_profile.write_text(json.dumps({"current_profile": "other", "profiles": {"prod": {"token": self.token}}}))
+        bad_profile.chmod(0o600)
+        self.assertEqual(self.run_gate("--phala-credentials-file", str(bad_profile)).returncode, 2)
+        proto_profile = self.tmp / "proto-profile.json"
+        proto_profile.write_text(json.dumps({"current_profile": "__proto__", "profiles": {"prod": {"token": self.token}}}))
+        proto_profile.chmod(0o600)
+        self.assertEqual(self.run_gate("--phala-credentials-file", str(proto_profile)).returncode, 2)
+        for bad_tok in ("tok\nheader", "tok with space", "   "):
+            with self.subTest(bad_tok=bad_tok):
+                proc = self.run_gate(env={"PHALA_CLOUD_API_KEY": bad_tok})
+                self.assertEqual(proc.returncode, 2)
+                self.assertNotIn("tok", proc.stderr)
+        # --phala-credentials-file without --target-phala-cvm-id
+        info, _ = worker_info()
+        info_path = self.tmp / "info.json"
+        info_path.write_bytes(info)
+        proc = subprocess.run(["node", str(HELPER), "check", "--manifest-url", self.fx.manifest_url,
+                               "--target-file", str(info_path), "--phala-credentials-file", str(self.creds),
+                               *self.fx.helper_keys()], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 2)
+        # --test-phala-api-base-url guards
+        for bad_base in ("https://example.com", "http://example.com", f"{self.fx.origin}/sub",
+                         f"{self.fx.origin}?x=1", f"http://user:pass@127.0.0.1:{self.fx.srv.server_port}"):
+            with self.subTest(bad_base=bad_base):
+                proc = subprocess.run(["node", str(HELPER), "check", "--manifest-url", self.fx.manifest_url,
+                                       "--target-phala-cvm-id", self.CVM_UUID_HEX,
+                                       "--test-phala-api-base-url", bad_base,
+                                       "--phala-credentials-file", str(self.creds),
+                                       *self.fx.helper_keys()], capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 2)
+        # --test-phala-api-base-url rejected with non-loopback manifest-url
+        proc = self.run_gate("--phala-credentials-file", str(self.creds),
+                             url="https://malibu.tech/.well-known/" + MANIFEST, keys=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("loopback", proc.stderr)
+
+    def test_inconsistencies_and_quote_checks_fail_closed(self) -> None:
+        base = json.loads(self.att)
+
+        def check_doc(doc: dict, expect_rc: int = 14) -> subprocess.CompletedProcess:
+            self.fx.extra[self.API_PATH] = json.dumps(doc).encode()
+            proc = self.run_gate("--phala-credentials-file", str(self.creds), "--expect-instance-id", INSTANCE)
+            self.assertEqual(proc.returncode, expect_rc, proc.stderr + proc.stdout)
+            return proc
+
+        # Offline / error
+        d = json.loads(json.dumps(base)); d["is_online"] = False; check_doc(d)
+        d = json.loads(json.dumps(base)); d["error"] = "cvm unavailable"; check_doc(d)
+        # Instance id mismatch
+        d = json.loads(json.dumps(base)); d["instance_id"] = "ab" * 20; check_doc(d)
+        # app_id mismatch (top-level and cert0)
+        d = json.loads(json.dumps(base)); d["app_id"] = "12" * 20; check_doc(d)
+        d = json.loads(json.dumps(base)); d["app_certificates"][0]["app_id"] = "12" * 20; check_doc(d)
+        # compose_hash mismatch
+        d = json.loads(json.dumps(base)); d["compose_hash"] = "ff" * 32; check_doc(d)
+        d = json.loads(json.dumps(base)); d["tcb_info"]["compose_hash"] = "ff" * 32; check_doc(d)
+        # Tampered app_compose
+        d = json.loads(json.dumps(base)); d["tcb_info"]["app_compose"] = d["tcb_info"]["app_compose"] + " "; check_doc(d)
+        # Tampered rtmr3
+        d = json.loads(json.dumps(base)); d["tcb_info"]["rtmr3"] = "ee" * 48; check_doc(d)
+        # Tampered rtmr0 / mrtd (fails quote check with 14)
+        d = json.loads(json.dumps(base)); d["tcb_info"]["rtmr0"] = "56" * 48; check_doc(d)
+        d = json.loads(json.dumps(base)); d["tcb_info"]["mrtd"] = "34" * 48; check_doc(d)
+        # Tampered rtmr0 / mrtd without quote (fails identity check with 15)
+        att_no_quote, compose_nq = phala_cvm_attestation(mrtd="34" * 48, include_quote=False)
+        self.fx.publish([release(compose_nq)])
+        self.fx.extra[self.API_PATH] = att_no_quote
+        self.assertEqual(self.run_gate("--phala-credentials-file", str(self.creds)).returncode, 15)
+        # Restore valid manifest
+        self.fx.publish([release(self.compose)])
+        # Malformed quote
+        d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = "zzzz"; check_doc(d)
+        d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = "00" * 100; check_doc(d)
+        # Mismatched quote MRTD / RTMR3
+        q = bytearray(bytes.fromhex(base["app_certificates"][0]["quote"]))
+        q[48 + 136] ^= 0xff
+        d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = bytes(q).hex(); check_doc(d)
+        q = bytearray(bytes.fromhex(base["app_certificates"][0]["quote"]))
+        q[48 + 472] ^= 0xff
+        d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = bytes(q).hex(); check_doc(d)
+
+    def test_publish_with_phala_cvm_id_does_not_leak_token_to_children(self) -> None:
+        self.fx.publish([release("ab" * 32)])
+        fake_malibu(self.fx, self.tmp)
+        env_dump = self.tmp / "gh-env.txt"
+        gh = self.tmp / "gh"
+        gh.write_text(f"#!/usr/bin/env bash\nenv > '{env_dump}'\necho https://github.com/MalibuAI/malibu/pull/991\n")
+        gh.chmod(0o755)
+        verifier, stub_pins = publish_stubs(self.tmp, 0, STUB_SIGNER)
+        args = ["node", str(HELPER), "publish", "--manifest-url", self.fx.manifest_url,
+                "--target-phala-cvm-id", self.CVM_UUID_HYPHEN, "--test-phala-api-base-url", self.fx.origin,
+                "--expect-instance-id", INSTANCE, "--reference", str(REFERENCE_PATH),
+                "--commit", "2" * 40, "--malibu-repo", str(self.tmp / "malibu"),
+                "--app-compose-verifier", str(verifier), "--test-app-compose-verifier", str(verifier),
+                "--test-signer-pins", stub_pins, "--gh-bin", str(gh), "--no-wait",
+                *self.fx.helper_keys()]
+        env = {**os.environ, "MALIBU_RELEASE_SIGNING_KEY_FILE": str(self.fx.release_key),
+               "PHALA_CLOUD_API_KEY": self.token}
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(proc.returncode, 10, proc.stderr + proc.stdout)
+        self.assertIn("from Phala Cloud CVM attestation", proc.stdout)
+        self.assertIn("signed manifest v6 lists the target as current", proc.stdout + proc.stderr)
+        self.assertNotIn(self.token, proc.stdout + proc.stderr)
+        self.assertNotIn("PHALA_CLOUD_API_KEY", env_dump.read_text())
 
 
 class HelperPublishTest(unittest.TestCase):

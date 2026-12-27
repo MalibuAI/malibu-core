@@ -4,6 +4,7 @@ import {
   type AttestationVerificationResult,
   MALIBU_TEE_APP_IDENTITY,
   MALIBU_TEE_IMAGE_PINS,
+  MALIBU_TEE_IMAGES,
   MAX_ATTESTATION_BYTES,
   MEASUREMENT_BYTES,
   MEASUREMENT_HEX_LENGTH,
@@ -209,20 +210,34 @@ function shortHex(hex: string, head = 16, tail = 8): string {
 }
 
 function matchesMalibuImagePins(measurements: TDXMeasurements | null): boolean {
-  if (!measurements) return false;
-  const checks: Array<[string | undefined, string]> = [
-    [MALIBU_TEE_IMAGE_PINS.expectedMrtd, measurements.mrtd],
-    [MALIBU_TEE_IMAGE_PINS.expectedRtmr0, measurements.rtmr0],
-    [MALIBU_TEE_IMAGE_PINS.expectedRtmr1, measurements.rtmr1],
-    [MALIBU_TEE_IMAGE_PINS.expectedRtmr2, measurements.rtmr2],
-  ];
-  for (const [want, got] of checks) {
-    if (!want) return false;
-    const wb = hexToBytes(want);
-    const gb = hexToBytes(got);
-    if (!wb || !gb || !constantTimeEqual(wb, gb)) return false;
+  if (!measurements || MALIBU_TEE_IMAGES.length === 0) return false;
+  const gotMrtd = hexToBytes(measurements.mrtd);
+  const gotRtmr0 = hexToBytes(measurements.rtmr0);
+  const gotRtmr1 = hexToBytes(measurements.rtmr1);
+  const gotRtmr2 = hexToBytes(measurements.rtmr2);
+  if (
+    !gotMrtd || gotMrtd.length !== MEASUREMENT_BYTES ||
+    !gotRtmr0 || gotRtmr0.length !== MEASUREMENT_BYTES ||
+    !gotRtmr1 || gotRtmr1.length !== MEASUREMENT_BYTES ||
+    !gotRtmr2 || gotRtmr2.length !== MEASUREMENT_BYTES
+  ) {
+    return false;
   }
-  return true;
+  let matched = 0;
+  for (const img of MALIBU_TEE_IMAGES) {
+    const wm = hexToBytes(img.mrtd);
+    const w0 = hexToBytes(img.rtmr0);
+    const w1 = hexToBytes(img.rtmr1);
+    const w2 = hexToBytes(img.rtmr2);
+    if (!wm || !w0 || !w1 || !w2) return false;
+    const eq =
+      (constantTimeEqual(wm, gotMrtd) ? 1 : 0) &
+      (constantTimeEqual(w0, gotRtmr0) ? 1 : 0) &
+      (constantTimeEqual(w1, gotRtmr1) ? 1 : 0) &
+      (constantTimeEqual(w2, gotRtmr2) ? 1 : 0);
+    matched |= eq;
+  }
+  return matched === 1;
 }
 
 async function fetchBoundedResponse(
@@ -568,7 +583,11 @@ export async function verifyMalibuProof(
   if (
     options.requireImagePins &&
     !imagePinsMatched &&
-    !reasons.some((r) => r.includes("does not match DCAP-verified TDX quote measurement"))
+    !reasons.some(
+      (r) =>
+        r.includes("does not match DCAP-verified TDX quote measurement") ||
+        r.includes("do not match any entry in expectedImages"),
+    )
   ) {
     reasons.push("quote MRTD/RTMR0-2 measurements do not match MALIBU_TEE_IMAGE_PINS");
   }

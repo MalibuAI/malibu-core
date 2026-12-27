@@ -25,10 +25,12 @@ from .event_log import verify_event_log
 
 __all__ = [
     "MALIBU_TEE_APP_IDENTITY",
+    "MALIBU_TEE_IMAGES",
     "MALIBU_TEE_IMAGE_PINS",
     "AttestationPolicy",
     "AttestationVerificationResult",
     "INTEL_SGX_ROOT_CA_SHA256",
+    "ImagePin",
     "MAX_ATTESTATION_BYTES",
     "MAX_QUOTE_BYTES",
     "MEASUREMENT_BYTES",
@@ -61,6 +63,16 @@ def _is_all_zero(data: bytes) -> bool:
 
 
 @dataclass(frozen=True)
+class ImagePin:
+    """Complete 4-register Intel TDX firmware/OS image tuple (MRTD, RTMR0-2)."""
+
+    mrtd: str
+    rtmr0: str
+    rtmr1: str
+    rtmr2: str
+
+
+@dataclass(frozen=True)
 class AttestationPolicy:
     """Optional pinning policy for /v1/ehbp/attestation verification."""
 
@@ -71,6 +83,11 @@ class AttestationPolicy:
     expected_rtmr2: str | None = None
     expected_rtmr3: str | None = None
     expected_rtmr: tuple[str | None, ...] | list[str | None] | None = None
+    # Optional tuple/list of accepted complete 4-register image tuples (MRTD,
+    # RTMR0-2). An empty collection or any malformed entry fails closed. A quote
+    # satisfies expected_images only when a single entry matches all four
+    # registers simultaneously. Combined with single-register pins via strict AND.
+    expected_images: tuple[ImagePin, ...] | list[ImagePin] | None = None
     require_measurement_pins: bool = False
     now: datetime.datetime | None = None
     # Expected 40-hex dstack app-id, read from the replayed RTMR3 event log
@@ -84,19 +101,32 @@ class AttestationPolicy:
     require_app_identity: bool = False
 
 
-# Malibu's published MRTD and RTMR0-2 for the production gateway, as listed on
-# https://malibu.tech/verify. They measure the TDX firmware and the dstack OS
-# image (kernel, boot configuration), which other CVMs on the same image share,
-# so they do NOT pin Malibu's application: that is RTMR3, which changes with
-# every release. Opt-in only: pass them as a policy to reject TDX machines on
-# any other image, and add an RTMR3 pin for full code identity. A CVM image
-# upgrade changes these values.
-MALIBU_TEE_IMAGE_PINS = AttestationPolicy(
-    expected_mrtd="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
-    expected_rtmr0="68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96",
-    expected_rtmr1="21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
-    expected_rtmr2="d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+# All reference dstack OS image tuples from sdk/reference/malibu-tee-reference.json
+# (tdx.small, tdx.medium). Ordered with the primary image first.
+MALIBU_TEE_IMAGES: tuple[ImagePin, ...] = (
+    ImagePin(
+        mrtd="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+        rtmr0="68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96",
+        rtmr1="21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+        rtmr2="d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+    ),
+    ImagePin(
+        mrtd="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+        rtmr0="027b610ab0555482f8a3868524093bdf3cdbe2539f81dfeeb886864654cb2fe3422f7fc36d4bab6fa46683aad11d1ba7",
+        rtmr1="21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+        rtmr2="d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+    ),
 )
+
+# Malibu's published MRTD and RTMR0-2 tuples for the production gateway
+# (sdk/reference/malibu-tee-reference.json). They measure the TDX firmware and
+# the dstack OS image (kernel, boot configuration), which other CVMs on the
+# same image share, so they do NOT pin Malibu's application: that is RTMR3,
+# which changes with every release. Opt-in only: pass them as a policy to
+# reject TDX machines on any other image, and add an RTMR3 pin for full code
+# identity. Single-register fields are left unset so any explicit caller
+# override is combined with expected_images via strict AND.
+MALIBU_TEE_IMAGE_PINS = AttestationPolicy(expected_images=MALIBU_TEE_IMAGES)
 
 # Malibu's app identity for the production gateway: the image registers plus the
 # app-id and KMS key-provider id from the replayed RTMR3 event log, with
@@ -241,8 +271,9 @@ def verify_attestation_bundle(
     quote_signature_verified = False
     pck_root_sha256 = ""
     measurements: TDXMeasurements | None = None
-    matched_pin_count = 0
+    matched_all_pins: set[str] = set()
     matched_image_fields: set[str] = set()
+    failed_image_fields: set[str] = set()
 
     if not ohttp_keys_bytes:
         reasons.append("ohttp-keys payload is empty")
@@ -315,22 +346,87 @@ def verify_attestation_bundle(
             continue
         want_bytes = _hex_to_bytes(expected)
         if want_bytes is None or len(want_bytes) != MEASUREMENT_BYTES:
+            if field_name != "rtmr3":
+                failed_image_fields.add(field_name)
             reasons.append(f"{pin_name} must be {MEASUREMENT_HEX_LENGTH} hex characters")
             continue
         if not quote_signature_verified or measurements is None:
+            if field_name != "rtmr3":
+                failed_image_fields.add(field_name)
             reasons.append(f"{pin_name} requires a DCAP-verified TDX quote bound to the served key")
             continue
         got_bytes = bytes.fromhex(getattr(measurements, field_name))
-        if not hmac.compare_digest(want_bytes, got_bytes):
+        if len(got_bytes) != MEASUREMENT_BYTES or not hmac.compare_digest(want_bytes, got_bytes):
+            if field_name != "rtmr3":
+                failed_image_fields.add(field_name)
             reasons.append(f"{field_name} does not match DCAP-verified TDX quote measurement")
         else:
-            matched_pin_count += 1
+            matched_all_pins.add(field_name)
             if field_name != "rtmr3":
                 matched_image_fields.add(field_name)
 
+    # Optional full 4-register image tuple list (MRTD, RTMR0-2). Any empty
+    # collection or malformed entry fails closed; explicit single-register
+    # failures are never overridden.
+    if pol.expected_images is not None:
+        if not isinstance(pol.expected_images, (tuple, list)) or len(pol.expected_images) == 0:
+            reasons.append("expected_images must be a non-empty sequence of ImagePin tuples")
+        else:
+            image_fields = ("mrtd", "rtmr0", "rtmr1", "rtmr2")
+            decoded: list[dict[str, bytes]] = []
+            all_valid = True
+            for idx, entry in enumerate(pol.expected_images):
+                if not isinstance(entry, ImagePin):
+                    reasons.append(f"expected_images[{idx}] must be an ImagePin")
+                    all_valid = False
+                    continue
+                tup: dict[str, bytes] = {}
+                for f in image_fields:
+                    b = _hex_to_bytes(getattr(entry, f))
+                    if b is None or len(b) != MEASUREMENT_BYTES:
+                        reasons.append(f"expected_images[{idx}].{f} must be {MEASUREMENT_HEX_LENGTH} hex characters")
+                        all_valid = False
+                        continue
+                    tup[f] = b
+                decoded.append(tup)
+            if all_valid:
+                if not quote_signature_verified or measurements is None:
+                    reasons.append("expected_images requires a DCAP-verified TDX quote bound to the served key")
+                else:
+                    got_mrtd = _hex_to_bytes(measurements.mrtd)
+                    got_rtmr0 = _hex_to_bytes(measurements.rtmr0)
+                    got_rtmr1 = _hex_to_bytes(measurements.rtmr1)
+                    got_rtmr2 = _hex_to_bytes(measurements.rtmr2)
+                    if (
+                        got_mrtd is None or len(got_mrtd) != MEASUREMENT_BYTES
+                        or got_rtmr0 is None or len(got_rtmr0) != MEASUREMENT_BYTES
+                        or got_rtmr1 is None or len(got_rtmr1) != MEASUREMENT_BYTES
+                        or got_rtmr2 is None or len(got_rtmr2) != MEASUREMENT_BYTES
+                    ):
+                        reasons.append("quote image measurements (MRTD, RTMR0-2) do not match any entry in expected_images")
+                    else:
+                        matched = 0
+                        for d in decoded:
+                            eq = (
+                                int(hmac.compare_digest(d["mrtd"], got_mrtd))
+                                & int(hmac.compare_digest(d["rtmr0"], got_rtmr0))
+                                & int(hmac.compare_digest(d["rtmr1"], got_rtmr1))
+                                & int(hmac.compare_digest(d["rtmr2"], got_rtmr2))
+                            )
+                            matched |= eq
+                        if matched == 1:
+                            for f in image_fields:
+                                if f not in failed_image_fields:
+                                    matched_all_pins.add(f)
+                                    matched_image_fields.add(f)
+                        else:
+                            reasons.append(
+                                "quote image measurements (MRTD, RTMR0-2) do not match any entry in expected_images"
+                            )
+
     # Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
     # RTMR3 the application (same rule as the Go verifier).
-    code_identity_pinned = quote_signature_verified and matched_pin_count == len(pin_checks)
+    code_identity_pinned = quote_signature_verified and len(matched_all_pins) == len(pin_checks)
     if pol.require_measurement_pins and not code_identity_pinned:
         reasons.append("require_measurement_pins is enabled but MRTD and RTMR0-3 are not all pinned and matched")
 

@@ -225,6 +225,14 @@ func TestRunTEEAppIdentityFlags(t *testing.T) {
 	if code, out = run("--require-app-identity", "--expected-app-id", tee.MalibuAppID, "--expected-mrtd", strings.ToUpper(tee.MalibuImageMRTD)); code != exitPartial || strings.Contains(out, "NOTE:") {
 		t.Fatalf("reference-equal explicit pins (exit %d): %s", code, out)
 	}
+	// Pinning to a different reference image's RTMR0 (tdx.medium) rejects the tdx.small bundle (strict AND).
+	if code, out = run("--require-app-identity", "--expected-rtmr0", tee.MalibuImageRTMR0Medium); code != exitInvalid || strings.Contains(out, "NOTE:") {
+		t.Fatalf("tdx.medium --expected-rtmr0 on tdx.small bundle (exit %d): %s", code, out)
+	}
+	// Pinning explicitly to tdx.small's RTMR0 passes on the tdx.small bundle.
+	if code, out = run("--require-app-identity", "--expected-rtmr0", tee.MalibuImageRTMR0); code != exitPartial || strings.Contains(out, "NOTE:") {
+		t.Fatalf("tdx.small --expected-rtmr0 on tdx.small bundle (exit %d): %s", code, out)
+	}
 	code, out = run("--require-app-identity", "--expected-app-id", strings.Repeat("ab", 20), "--expected-rtmr1", strings.Repeat("00", 48))
 	if code != exitInvalid || !strings.Contains(out, "NOTE: app identity pinned to caller-supplied values, not Malibu's reference (--expected-rtmr1, --expected-app-id)") {
 		t.Fatalf("caller-supplied pins text (exit %d): %s", code, out)

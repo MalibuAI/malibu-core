@@ -6,8 +6,10 @@ import { fileURLToPath } from "node:url";
 
 import {
   type AttestationPolicy,
+  type ImagePin,
   MALIBU_TEE_APP_IDENTITY,
   MALIBU_TEE_IMAGE_PINS,
+  MALIBU_TEE_IMAGES,
   type TDXMeasurements,
   verifyAttestationBundle,
 } from "../src/attestation.js";
@@ -71,14 +73,79 @@ function corpusPolicy(p: Record<string, unknown>, nowMs: number): AttestationPol
 
 describe("reference values", () => {
   it("SDK constants equal sdk/reference/malibu-tee-reference.json and the deploy KMS pin", () => {
-    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedMrtd, reference.images[0].mrtd);
-    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedRtmr0, reference.images[0].rtmr0);
-    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedRtmr1, reference.images[0].rtmr1);
-    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedRtmr2, reference.images[0].rtmr2);
+    const expectedImages = reference.images.map((im: ImagePin) => ({
+      mrtd: im.mrtd,
+      rtmr0: im.rtmr0,
+      rtmr1: im.rtmr1,
+      rtmr2: im.rtmr2,
+    }));
+    assert.deepEqual(MALIBU_TEE_IMAGES, expectedImages);
+    assert.deepEqual(MALIBU_TEE_IMAGE_PINS.expectedImages, expectedImages);
+    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedMrtd, undefined);
+    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedRtmr0, undefined);
+    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedRtmr1, undefined);
+    assert.equal(MALIBU_TEE_IMAGE_PINS.expectedRtmr2, undefined);
+    assert.deepEqual(MALIBU_TEE_APP_IDENTITY.expectedImages, expectedImages);
     assert.equal(MALIBU_TEE_APP_IDENTITY.expectedAppId, reference.app.app_id);
     assert.equal(MALIBU_TEE_APP_IDENTITY.expectedKeyProviderId, reference.app.key_provider_id);
     assert.equal(reference.app.key_provider_id, kmsPin);
     assert.equal(MALIBU_TEE_APP_IDENTITY.requireAppIdentity, true);
+  });
+});
+
+describe("multi-image tuple pinning", () => {
+  const keys = hexToBytes(corpus.ohttp_keys_hex)!;
+  const img0: ImagePin = {
+    mrtd: reference.images[0].mrtd,
+    rtmr0: reference.images[0].rtmr0,
+    rtmr1: reference.images[0].rtmr1,
+    rtmr2: reference.images[0].rtmr2,
+  };
+  const alt: ImagePin = {
+    mrtd: "11".repeat(48),
+    rtmr0: "22".repeat(48),
+    rtmr1: img0.rtmr1,
+    rtmr2: img0.rtmr2,
+  };
+
+  it("accepts a matching tuple at any index", async () => {
+    const res = await verifyAttestationBundle(keys, corpus.bundle, {
+      ...MALIBU_TEE_APP_IDENTITY,
+      expectedImages: [alt, img0],
+      nowMs: corpus.now_ms,
+    });
+    assert.equal(res.valid, true, res.reasons.join("; "));
+    assert.equal(res.appIdentityPinned, true);
+  });
+
+  it("rejects hybrid cross-image tuples, empty lists, and malformed entries", async () => {
+    const hybridA: ImagePin = { ...img0, rtmr0: alt.rtmr0 };
+    const hybridB: ImagePin = { ...img0, mrtd: alt.mrtd };
+    for (const [label, images] of [
+      ["hybrids", [hybridA, hybridB]],
+      ["empty", []],
+      ["malformed", [img0, { ...alt, rtmr2: "abcd" }]],
+    ] as Array<[string, ImagePin[]]>) {
+      const res = await verifyAttestationBundle(keys, corpus.bundle, {
+        ...MALIBU_TEE_APP_IDENTITY,
+        expectedImages: images,
+        nowMs: corpus.now_ms,
+      });
+      assert.equal(res.valid, false, `${label} must fail closed`);
+      assert.equal(res.appIdentityPinned, false, `${label} must not pin app identity`);
+    }
+  });
+
+  it("enforces strict AND when single-register pins are combined with expectedImages", async () => {
+    const res = await verifyAttestationBundle(keys, corpus.bundle, {
+      ...MALIBU_TEE_APP_IDENTITY,
+      expectedRtmr0: "33".repeat(48),
+      nowMs: corpus.now_ms,
+    });
+    assert.equal(res.valid, false);
+    assert.equal(res.appIdentityPinned, false);
+    assert.equal(res.codeIdentityPinned, false);
+    assert.ok(res.reasons.some((r) => r.startsWith("rtmr0 does not match")), res.reasons.join("; "));
   });
 });
 

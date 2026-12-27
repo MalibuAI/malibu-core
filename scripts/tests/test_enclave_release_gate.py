@@ -154,7 +154,6 @@ class HelperTest(unittest.TestCase):
 
     def test_reference_accepts_all_listed_images(self) -> None:
         ref = json.loads(REFERENCE_PATH.read_text())
-        self.assertGreaterEqual(len(ref["images"]), 2)
         for idx, img in enumerate(ref["images"]):
             with self.subTest(image_index=idx):
                 info, compose = worker_info(mrtd=img["mrtd"], rtmr0=img["rtmr0"])
@@ -168,6 +167,49 @@ class HelperTest(unittest.TestCase):
         proc = self.check(*self.target_url())
         self.assertEqual(proc.returncode, 15, proc.stderr + proc.stdout)
         self.assertIn("app update", proc.stderr)
+
+    def test_reference_matches_full_image_tuples(self) -> None:
+        ref = json.loads(REFERENCE_PATH.read_text())
+        img_a = {
+            "mrtd": "11" * 48,
+            "rtmr0": "22" * 48,
+            "rtmr1": ref["images"][0]["rtmr1"],
+            "rtmr2": ref["images"][0]["rtmr2"],
+        }
+        img_b = {
+            "mrtd": "33" * 48,
+            "rtmr0": "44" * 48,
+            "rtmr1": ref["images"][0]["rtmr1"],
+            "rtmr2": ref["images"][0]["rtmr2"],
+        }
+        syn_ref = self.tmp / "synthetic-reference.json"
+        syn_ref.write_text(json.dumps({**ref, "images": [img_a, img_b]}))
+
+        def check_syn(mrtd: str, rtmr0: str) -> subprocess.CompletedProcess:
+            info, compose = worker_info(mrtd=mrtd, rtmr0=rtmr0)
+            self.fx.extra["/prpc/Worker.Info"] = info
+            self.fx.publish([release(compose)])
+            args = [
+                "node", str(HELPER), "check",
+                "--manifest-url", self.fx.manifest_url,
+                *self.target_url(),
+                "--reference", str(syn_ref),
+                *self.fx.helper_keys(),
+            ]
+            return subprocess.run(args, capture_output=True, text=True, timeout=60)
+
+        for label, img in (("img_a", img_a), ("img_b", img_b)):
+            with self.subTest(valid=label):
+                proc = check_syn(img["mrtd"], img["rtmr0"])
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        for label, mrtd, rtmr0 in (
+            ("a_mrtd_b_rtmr0", img_a["mrtd"], img_b["rtmr0"]),
+            ("b_mrtd_a_rtmr0", img_b["mrtd"], img_a["rtmr0"]),
+        ):
+            with self.subTest(hybrid=label):
+                proc = check_syn(mrtd, rtmr0)
+                self.assertEqual(proc.returncode, 15, proc.stderr + proc.stdout)
+                self.assertIn("app update", proc.stderr)
 
     def test_attestation_bundle_and_app_compose_sources(self) -> None:
         compose = "5e" * 32

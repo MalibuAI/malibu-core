@@ -14,8 +14,10 @@ import pytest
 
 from malibu_sdk import (
     MALIBU_TEE_APP_IDENTITY,
+    MALIBU_TEE_IMAGES,
     MALIBU_TEE_IMAGE_PINS,
     AttestationPolicy,
+    ImagePin,
     TDXMeasurements,
     parse_key_provider_payload,
     verify_attestation_bundle,
@@ -88,20 +90,65 @@ def _corpus_policy(p: dict[str, Any], now_ms: int) -> AttestationPolicy:
 
 
 def test_constants_equal_reference_file_and_deploy_kms_pin() -> None:
-    image = REFERENCE["images"][0]
-    assert MALIBU_TEE_IMAGE_PINS.expected_mrtd == image["mrtd"]
-    assert MALIBU_TEE_IMAGE_PINS.expected_rtmr0 == image["rtmr0"]
-    assert MALIBU_TEE_IMAGE_PINS.expected_rtmr1 == image["rtmr1"]
-    assert MALIBU_TEE_IMAGE_PINS.expected_rtmr2 == image["rtmr2"]
-    assert MALIBU_TEE_APP_IDENTITY.expected_mrtd == image["mrtd"]
-    assert MALIBU_TEE_APP_IDENTITY.expected_rtmr0 == image["rtmr0"]
-    assert MALIBU_TEE_APP_IDENTITY.expected_rtmr1 == image["rtmr1"]
-    assert MALIBU_TEE_APP_IDENTITY.expected_rtmr2 == image["rtmr2"]
+    expected_images = tuple(
+        ImagePin(mrtd=im["mrtd"], rtmr0=im["rtmr0"], rtmr1=im["rtmr1"], rtmr2=im["rtmr2"])
+        for im in REFERENCE["images"]
+    )
+    assert MALIBU_TEE_IMAGES == expected_images
+    assert MALIBU_TEE_IMAGE_PINS.expected_images == expected_images
+    assert MALIBU_TEE_IMAGE_PINS.expected_mrtd is None
+    assert MALIBU_TEE_IMAGE_PINS.expected_rtmr0 is None
+    assert MALIBU_TEE_IMAGE_PINS.expected_rtmr1 is None
+    assert MALIBU_TEE_IMAGE_PINS.expected_rtmr2 is None
+    assert MALIBU_TEE_APP_IDENTITY.expected_images == expected_images
+    assert MALIBU_TEE_APP_IDENTITY.expected_mrtd is None
+    assert MALIBU_TEE_APP_IDENTITY.expected_rtmr0 is None
+    assert MALIBU_TEE_APP_IDENTITY.expected_rtmr1 is None
+    assert MALIBU_TEE_APP_IDENTITY.expected_rtmr2 is None
     assert MALIBU_TEE_APP_IDENTITY.expected_rtmr3 is None
     assert MALIBU_TEE_APP_IDENTITY.expected_app_id == REFERENCE["app"]["app_id"]
     assert MALIBU_TEE_APP_IDENTITY.expected_key_provider_id == REFERENCE["app"]["key_provider_id"]
     assert REFERENCE["app"]["key_provider_id"] == KMS_PIN
     assert MALIBU_TEE_APP_IDENTITY.require_app_identity is True
+
+
+def test_multi_image_tuple_matching_and_precedence() -> None:
+    keys = bytes.fromhex(CORPUS["ohttp_keys_hex"])
+    now = datetime.datetime.fromtimestamp(CORPUS["now_ms"] / 1000, tz=datetime.timezone.utc)
+    img0 = MALIBU_TEE_IMAGES[0]
+    alt = ImagePin(mrtd="11" * 48, rtmr0="22" * 48, rtmr1=img0.rtmr1, rtmr2=img0.rtmr2)
+
+    # Matching tuple at non-zero index passes.
+    res = verify_attestation_bundle(
+        keys,
+        CORPUS["bundle"],
+        dataclasses.replace(MALIBU_TEE_APP_IDENTITY, expected_images=(alt, img0), now=now),
+    )
+    assert res.valid and res.app_identity_pinned, res.reasons
+
+    # Hybrid cross-image tuples, empty lists, and malformed entries fail closed.
+    hybrid_a = dataclasses.replace(img0, rtmr0=alt.rtmr0)
+    hybrid_b = dataclasses.replace(img0, mrtd=alt.mrtd)
+    for bad_images in (
+        (hybrid_a, hybrid_b),
+        (),
+        (img0, dataclasses.replace(alt, rtmr2="abcd")),
+    ):
+        res = verify_attestation_bundle(
+            keys,
+            CORPUS["bundle"],
+            dataclasses.replace(MALIBU_TEE_APP_IDENTITY, expected_images=bad_images, now=now),
+        )
+        assert not res.valid and not res.app_identity_pinned, (bad_images, res.reasons)
+
+    # Strict AND: expected_images cannot bypass an explicit single-register override.
+    res = verify_attestation_bundle(
+        keys,
+        CORPUS["bundle"],
+        dataclasses.replace(MALIBU_TEE_APP_IDENTITY, expected_rtmr0="33" * 48, now=now),
+    )
+    assert not res.valid and not res.app_identity_pinned and not res.code_identity_pinned
+    assert any(r.startswith("rtmr0 does not match") for r in res.reasons), res.reasons
 
 
 @pytest.mark.parametrize("case", CORPUS["cases"], ids=[c["name"] for c in CORPUS["cases"]])

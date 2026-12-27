@@ -65,14 +65,19 @@ code identity.
 ## Reference values
 
 `sdk/reference/malibu-tee-reference.json` is the source of truth. The SDK and
-verifier constants (`MALIBU_TEE_IMAGE_PINS`, `MALIBU_TEE_APP_IDENTITY`) must
-equal it (its first `images` entry), and its `key_provider_id` must equal
-`deploy/tee/kms-key-provider-id.txt`; tests in each package enforce this.
-`images` is a list so a next image can be published ahead of an upgrade;
-accepting more than one listed image is the step towards default-on below.
+verifier image-tuple lists (`MALIBU_TEE_IMAGES`, `MalibuImages()`) and presets
+(`MALIBU_TEE_IMAGE_PINS`, `MALIBU_TEE_APP_IDENTITY`, `MalibuAppIdentityOptions()`)
+must match all entries of `images[]`, and `key_provider_id` must equal
+`deploy/tee/kms-key-provider-id.txt`; tests in each package enforce this. A
+quote matches `expected_images` only when a single entry matches all four
+registers (`MRTD`, `RTMR0-2`) simultaneously; when combined with explicit
+single-register pins, both must pass (strict AND). The Go standalone image
+constants (`MalibuImageMRTD`, `MalibuImageRTMR0..2`) continue pointing to
+`images[0]`.
 
-An empty expected value is a malformed pin in the SDKs (verification fails);
-the Go CLI and `tee.VerifyOptions` treat an empty string as unset.
+An empty expected value (or empty/malformed `expected_images` list) fails
+closed; the Go CLI and `tee.VerifyOptions` treat an empty single-register
+string as unset (while a non-nil empty `ExpectedImages` slice fails closed).
 
 ## Default-on
 

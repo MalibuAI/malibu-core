@@ -1,5 +1,5 @@
 {
-  "_comment": "Malibu production gateway TEE reference values. Source of truth for MALIBU_TEE_IMAGE_PINS / MALIBU_TEE_APP_IDENTITY in sdk/js, sdk/python and verify/. Update with the runbook step in deploy/tee/README.md ('Publishing reference values') before a CVM image or app change. 'images' is a list so a next image can be published before an upgrade; the SDK and verifier presets pin images[0] today.",
+  "_comment": "Malibu production gateway TEE reference values. Source of truth for MALIBU_TEE_IMAGES / MALIBU_TEE_IMAGE_PINS / MALIBU_TEE_APP_IDENTITY in sdk/js, sdk/python and verify/. Update with the runbook step in deploy/tee/README.md ('Publishing reference values') before a CVM image or app change. 'images' is a list of complete 4-register tuples (MRTD, RTMR0-2); verifiers accept a quote only when a single entry matches all four registers simultaneously.",
   "images": [
     {
       "mrtd": "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",

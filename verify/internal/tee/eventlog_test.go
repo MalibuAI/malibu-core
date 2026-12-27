@@ -70,9 +70,112 @@ func TestMalibuReferenceConstantsMatchSharedFiles(t *testing.T) {
 		}
 	}
 	o := MalibuAppIdentityOptions()
-	if !o.RequireAppIdentity || o.ExpectedMRTD != ref.Images[0].MRTD || o.ExpectedRTMR != [4]string{ref.Images[0].RTMR0, ref.Images[0].RTMR1, ref.Images[0].RTMR2, ""} ||
+	if !o.RequireAppIdentity || o.ExpectedMRTD != "" || o.ExpectedRTMR != ([4]string{}) ||
 		o.ExpectedAppID != ref.App.AppID || o.ExpectedKeyProviderID != ref.App.KeyProviderID {
 		t.Fatalf("MalibuAppIdentityOptions = %+v", o)
+	}
+	wantImages := make([]ImagePin, len(ref.Images))
+	for i, img := range ref.Images {
+		wantImages[i] = ImagePin{MRTD: img.MRTD, RTMR0: img.RTMR0, RTMR1: img.RTMR1, RTMR2: img.RTMR2}
+	}
+	gotImages := MalibuImages()
+	if len(gotImages) != len(wantImages) {
+		t.Fatalf("MalibuImages len = %d, want %d", len(gotImages), len(wantImages))
+	}
+	for i := range wantImages {
+		if gotImages[i] != wantImages[i] || o.ExpectedImages[i] != wantImages[i] {
+			t.Fatalf("image[%d]: MalibuImages=%+v opts=%+v want=%+v", i, gotImages[i], o.ExpectedImages[i], wantImages[i])
+		}
+	}
+	// Mutating the returned slice must not affect subsequent calls.
+	gotImages[0].MRTD = "00"
+	if MalibuImages()[0].MRTD != ref.Images[0].MRTD {
+		t.Fatal("MalibuImages returned an aliased slice")
+	}
+}
+
+func TestExpectedImagesTupleMatchingAndPrecedence(t *testing.T) {
+	ref := loadReference(t)
+	small := ImagePin{MRTD: ref.Images[0].MRTD, RTMR0: ref.Images[0].RTMR0, RTMR1: ref.Images[0].RTMR1, RTMR2: ref.Images[0].RTMR2}
+	medium := ImagePin{MRTD: ref.Images[1].MRTD, RTMR0: ref.Images[1].RTMR0, RTMR1: ref.Images[1].RTMR1, RTMR2: ref.Images[1].RTMR2}
+	makeRes := func(img ImagePin) Result {
+		return Result{
+			QuoteSignatureVerified: true,
+			TDXMeasurements: &TDXMeasurements{
+				MRTD:  img.MRTD,
+				RTMR0: img.RTMR0,
+				RTMR1: img.RTMR1,
+				RTMR2: img.RTMR2,
+				RTMR3: strings.Repeat("ee", 48),
+			},
+		}
+	}
+	run := func(img ImagePin, opts VerifyOptions) (map[string]bool, Result) {
+		res := makeRes(img)
+		pass := func(name, detail string) {
+			res.Checks = append(res.Checks, CheckResult{Name: name, Passed: true, Detail: detail})
+		}
+		fail := func(name, detail string) {
+			res.Checks = append(res.Checks, CheckResult{Name: name, Passed: false, Detail: detail})
+			res.Reasons = append(res.Reasons, detail)
+		}
+		matched := checkMeasurementPins(&res, opts, pass, fail)
+		return matched, res
+	}
+
+	// Both reference entries match as full tuples.
+	for name, img := range map[string]ImagePin{"tdx.small": small, "tdx.medium": medium} {
+		matched, res := run(img, VerifyOptions{ExpectedImages: MalibuImages()})
+		if len(res.Reasons) != 0 || !matched["expected_mrtd"] || !matched["expected_rtmr0"] || !matched["expected_rtmr1"] || !matched["expected_rtmr2"] {
+			t.Fatalf("%s failed: matched=%v reasons=%v", name, matched, res.Reasons)
+		}
+	}
+
+	// Unknown RTMR0 fails.
+	unknown := medium
+	unknown.RTMR0 = strings.Repeat("99", 48)
+	if matched, res := run(unknown, VerifyOptions{ExpectedImages: MalibuImages()}); len(res.Reasons) == 0 || matched["expected_rtmr0"] {
+		t.Fatalf("unknown RTMR0 passed: matched=%v reasons=%v", matched, res.Reasons)
+	}
+
+	// Hybrid cross-image tuples (MRTD from A + RTMR0 from B, and vice versa) fail.
+	a := ImagePin{MRTD: strings.Repeat("11", 48), RTMR0: strings.Repeat("22", 48), RTMR1: small.RTMR1, RTMR2: small.RTMR2}
+	b := ImagePin{MRTD: strings.Repeat("33", 48), RTMR0: strings.Repeat("44", 48), RTMR1: small.RTMR1, RTMR2: small.RTMR2}
+	for name, hybrid := range map[string]ImagePin{
+		"a_mrtd_b_rtmr0": {MRTD: a.MRTD, RTMR0: b.RTMR0, RTMR1: small.RTMR1, RTMR2: small.RTMR2},
+		"b_mrtd_a_rtmr0": {MRTD: b.MRTD, RTMR0: a.RTMR0, RTMR1: small.RTMR1, RTMR2: small.RTMR2},
+	} {
+		if matched, res := run(hybrid, VerifyOptions{ExpectedImages: []ImagePin{a, b}}); len(res.Reasons) == 0 || len(matched) != 0 {
+			t.Fatalf("hybrid %s passed: matched=%v reasons=%v", name, matched, res.Reasons)
+		}
+	}
+
+	// Empty non-nil slice and malformed entries fail closed even alongside a valid entry.
+	for name, imgs := range map[string][]ImagePin{
+		"empty":     {},
+		"malformed": {small, {MRTD: medium.MRTD, RTMR0: "abcd", RTMR1: medium.RTMR1, RTMR2: medium.RTMR2}},
+	} {
+		if matched, res := run(small, VerifyOptions{ExpectedImages: imgs}); len(res.Reasons) == 0 || len(matched) != 0 {
+			t.Fatalf("%s expected_images passed: matched=%v reasons=%v", name, matched, res.Reasons)
+		}
+	}
+
+	// Strict AND: ExpectedImages cannot bypass an explicit single-register override.
+	matched, res := run(medium, VerifyOptions{
+		ExpectedImages: MalibuImages(),
+		ExpectedRTMR:   [4]string{small.RTMR0, "", "", ""},
+	})
+	if len(res.Reasons) == 0 || matched["expected_rtmr0"] {
+		t.Fatalf("ExpectedImages bypassed explicit ExpectedRTMR[0]: matched=%v reasons=%v", matched, res.Reasons)
+	}
+	// Combined with matching RTMR3 sets CodeIdentityPinned.
+	rtmr3 := strings.Repeat("ee", 48)
+	matched, res = run(medium, VerifyOptions{
+		ExpectedImages: MalibuImages(),
+		ExpectedRTMR:   [4]string{"", "", "", rtmr3},
+	})
+	if len(res.Reasons) != 0 || !res.CodeIdentityPinned || !matched["expected_rtmr3"] {
+		t.Fatalf("ExpectedImages + RTMR3 failed: matched=%v codePinned=%v reasons=%v", matched, res.CodeIdentityPinned, res.Reasons)
 	}
 }
 

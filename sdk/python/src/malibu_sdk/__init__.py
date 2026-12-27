@@ -2,10 +2,12 @@
 
 from .attestation import (
     INTEL_SGX_ROOT_CA_SHA256,
+    ImagePin,
     MAX_ATTESTATION_BYTES,
     MAX_QUOTE_BYTES,
     MEASUREMENT_BYTES,
     MALIBU_TEE_APP_IDENTITY,
+    MALIBU_TEE_IMAGES,
     MALIBU_TEE_IMAGE_PINS,
     MEASUREMENT_HEX_LENGTH,
     REPORT_DATA_SIZE,
@@ -90,6 +92,7 @@ __all__ = [
     "AsyncMalibuKeyManager",
     "AttestationPolicy",
     "MALIBU_TEE_APP_IDENTITY",
+    "MALIBU_TEE_IMAGES",
     "MALIBU_TEE_IMAGE_PINS",
     "AttestationVerificationResult",
     "CachedKeyState",
@@ -106,6 +109,7 @@ __all__ = [
     "HPKESender",
     "HPKE_REQUEST_INFO",
     "INTEL_SGX_ROOT_CA_SHA256",
+    "ImagePin",
     "KDF_ID_HKDF_SHA256",
     "KEM_ID_DHKEM_X25519",
     "KEYS_MEDIA_TYPE",

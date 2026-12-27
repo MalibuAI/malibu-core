@@ -55,7 +55,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	fs.StringVar(&expectedMROwnerConfig, "expected-mrownerconfig", "", "optional 96-hex Intel TDX MROWNERCONFIG to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedAppID, "expected-app-id", "", "optional 40-hex (lowercase) dstack app-id to pin, read from the replayed RTMR3 event log (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedKeyProviderID, "expected-key-provider-id", "", "optional lowercase-hex KMS key-provider id to pin, read from the replayed RTMR3 event log (requires a DCAP-verified quote)")
-	fs.BoolVar(&requireAppIdentity, "require-app-identity", false, "require Malibu app identity: replay the event log and pin MRTD, RTMR0-2, app-id and key-provider id. Any of those pins not given defaults to the Malibu production reference value (sdk/reference/malibu-tee-reference.json). Does not pin the release (RTMR3 / compose_hash)")
+	fs.BoolVar(&requireAppIdentity, "require-app-identity", false, "require Malibu app identity: replay the event log and pin MRTD, RTMR0-2 (any image tuple listed in sdk/reference/malibu-tee-reference.json), app-id and key-provider id. Explicit pin flags are enforced strictly alongside the reference values. Does not pin the release (RTMR3 / compose_hash)")
 	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD-under-debug attribute bits, Intel-signed TDX module). false records DCAP failures (including TD policy failures) as advisory and the result is at best PARTIAL")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
@@ -123,15 +123,42 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		return exitUsage
 	}
 	var callerPins []string
+	var expectedImages []tee.ImagePin
 	if requireAppIdentity {
 		preset := tee.MalibuAppIdentityOptions()
+		expectedImages = preset.ExpectedImages
 		// Pins the caller set to something other than the Malibu reference:
 		// app identity is then pinned to the caller's values, which the output says.
+		inReferenceImage := func(field, val string) bool {
+			for _, img := range preset.ExpectedImages {
+				var ref string
+				switch field {
+				case "--expected-mrtd":
+					ref = img.MRTD
+				case "--expected-rtmr0":
+					ref = img.RTMR0
+				case "--expected-rtmr1":
+					ref = img.RTMR1
+				case "--expected-rtmr2":
+					ref = img.RTMR2
+				}
+				if val == ref {
+					return true
+				}
+			}
+			return false
+		}
+		for _, p := range []struct{ flagName, val string }{
+			{"--expected-mrtd", expectedMRTD},
+			{"--expected-rtmr0", expectedRTMR[0]},
+			{"--expected-rtmr1", expectedRTMR[1]},
+			{"--expected-rtmr2", expectedRTMR[2]},
+		} {
+			if v := strings.ToLower(tee.TrimASCII(p.val)); v != "" && !inReferenceImage(p.flagName, v) {
+				callerPins = append(callerPins, p.flagName)
+			}
+		}
 		for _, p := range []struct{ flagName, val, ref string }{
-			{"--expected-mrtd", expectedMRTD, preset.ExpectedMRTD},
-			{"--expected-rtmr0", expectedRTMR[0], preset.ExpectedRTMR[0]},
-			{"--expected-rtmr1", expectedRTMR[1], preset.ExpectedRTMR[1]},
-			{"--expected-rtmr2", expectedRTMR[2], preset.ExpectedRTMR[2]},
 			{"--expected-app-id", expectedAppID, preset.ExpectedAppID},
 			{"--expected-key-provider-id", expectedKeyProviderID, preset.ExpectedKeyProviderID},
 		} {
@@ -143,10 +170,6 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 			if tee.TrimASCII(*dst) == "" {
 				*dst = v
 			}
-		}
-		fill(&expectedMRTD, preset.ExpectedMRTD)
-		for i := 0; i < 3; i++ {
-			fill(&expectedRTMR[i], preset.ExpectedRTMR[i])
 		}
 		fill(&expectedAppID, preset.ExpectedAppID)
 		fill(&expectedKeyProviderID, preset.ExpectedKeyProviderID)
@@ -164,6 +187,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		ExpectedBinaryProofHash: expectedProof,
 		ExpectedMRTD:            expectedMRTD,
 		ExpectedRTMR:            expectedRTMR,
+		ExpectedImages:          expectedImages,
 		ExpectedMRConfigID:      expectedMRConfigID,
 		ExpectedMROwner:         expectedMROwner,
 		ExpectedMROwnerConfig:   expectedMROwnerConfig,

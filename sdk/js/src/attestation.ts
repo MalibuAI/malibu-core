@@ -47,6 +47,14 @@ export interface AttestationBundle {
   event_log?: string;
 }
 
+/** Complete 4-register Intel TDX firmware/OS image tuple (MRTD, RTMR0-2). */
+export interface ImagePin {
+  readonly mrtd: string;
+  readonly rtmr0: string;
+  readonly rtmr1: string;
+  readonly rtmr2: string;
+}
+
 export interface AttestationPolicy {
   /** Expected 64-hex-char confinement hash in report_data[32:64]. */
   expectedConfinementHash?: string;
@@ -62,6 +70,14 @@ export interface AttestationPolicy {
   expectedRtmr3?: string;
   /** Optional array [rtmr0, rtmr1, rtmr2, rtmr3] alternative to individual fields. */
   expectedRtmr?: readonly (string | undefined)[];
+  /**
+   * Optional list of accepted complete 4-register image tuples (MRTD, RTMR0-2).
+   * An empty array or any malformed entry fails closed. A quote satisfies
+   * expectedImages only when a single entry matches all four registers
+   * simultaneously. When combined with single-register pins (expectedMrtd,
+   * expectedRtmr0-2), both must pass (strict AND).
+   */
+  expectedImages?: readonly ImagePin[];
   /**
    * When true, fail closed unless MRTD and RTMR0-3 are all pinned and match
    * (full code identity). expectedConfinementHash never satisfies it: it is
@@ -84,19 +100,36 @@ export interface AttestationPolicy {
 }
 
 /**
- * Malibu's published MRTD and RTMR0-2 for the production gateway, as listed on
- * https://malibu.tech/verify. They measure the TDX firmware and the dstack OS
- * image (kernel, boot configuration), which other CVMs on the same image share,
- * so they do NOT pin Malibu's application: that is RTMR3, which changes with
- * every release. Opt-in only: pass them as a policy to reject TDX machines on
- * any other image, and add an RTMR3 pin for full code identity. A CVM image
- * upgrade changes these values.
+ * All reference dstack OS image tuples from sdk/reference/malibu-tee-reference.json
+ * (tdx.small, tdx.medium). Ordered with the primary image first.
+ */
+export const MALIBU_TEE_IMAGES: readonly Readonly<ImagePin>[] = Object.freeze([
+  Object.freeze({
+    mrtd: "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+    rtmr0: "68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96",
+    rtmr1: "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+    rtmr2: "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+  }),
+  Object.freeze({
+    mrtd: "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+    rtmr0: "027b610ab0555482f8a3868524093bdf3cdbe2539f81dfeeb886864654cb2fe3422f7fc36d4bab6fa46683aad11d1ba7",
+    rtmr1: "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+    rtmr2: "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+  }),
+]);
+
+/**
+ * Malibu's published MRTD and RTMR0-2 tuples for the production gateway
+ * (sdk/reference/malibu-tee-reference.json). They measure the TDX firmware and
+ * the dstack OS image (kernel, boot configuration), which other CVMs on the
+ * same image share, so they do NOT pin Malibu's application: that is RTMR3,
+ * which changes with every release. Opt-in only: pass them as a policy to
+ * reject TDX machines on any other image, and add an RTMR3 pin for full code
+ * identity. Single-register fields are left unset so any explicit caller
+ * override is combined with expectedImages via strict AND.
  */
 export const MALIBU_TEE_IMAGE_PINS: Readonly<AttestationPolicy> = Object.freeze({
-  expectedMrtd: "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
-  expectedRtmr0: "68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96",
-  expectedRtmr1: "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
-  expectedRtmr2: "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+  expectedImages: MALIBU_TEE_IMAGES,
 });
 
 /**
@@ -234,8 +267,9 @@ export async function verifyAttestationBundle(
   let nonDebugPolicyVerified = false;
   let pckRootSha256 = "";
   let measurements: TDXMeasurements | null = null;
-  let matchedPinCount = 0;
+  const matchedAllPins = new Set<string>();
   const matchedImageFields = new Set<string>();
+  const failedImageFields = new Set<string>();
 
   if (!ohttpKeysBytes || ohttpKeysBytes.length === 0) {
     reasons.push("ohttp-keys payload is empty");
@@ -323,25 +357,99 @@ export async function verifyAttestationBundle(
     if (expected === undefined) continue; // an empty string is a malformed pin, not "unset"
     const wantBytes = hexToBytes(expected);
     if (!wantBytes || wantBytes.length !== MEASUREMENT_BYTES) {
+      if (field !== "rtmr3") failedImageFields.add(field);
       reasons.push(`${pinName} must be ${MEASUREMENT_HEX_LENGTH} hex characters`);
       continue;
     }
     if (!quoteSignatureVerified || !measurements) {
+      if (field !== "rtmr3") failedImageFields.add(field);
       reasons.push(`${pinName} requires a DCAP-verified TDX quote bound to the served key`);
       continue;
     }
     const gotBytes = hexToBytes(measurements[field]);
-    if (!gotBytes || !constantTimeEqual(wantBytes, gotBytes)) {
+    if (!gotBytes || gotBytes.length !== MEASUREMENT_BYTES || !constantTimeEqual(wantBytes, gotBytes)) {
+      if (field !== "rtmr3") failedImageFields.add(field);
       reasons.push(`${field} does not match DCAP-verified TDX quote measurement`);
     } else {
-      matchedPinCount++;
+      matchedAllPins.add(field);
       if (field !== "rtmr3") matchedImageFields.add(field);
+    }
+  }
+
+  // Optional full 4-register image tuple list (MRTD, RTMR0-2). Any empty array
+  // or malformed entry fails closed; explicit single-register failures are
+  // never overridden.
+  if (policy.expectedImages !== undefined) {
+    if (!Array.isArray(policy.expectedImages) || policy.expectedImages.length === 0) {
+      reasons.push("expectedImages must be a non-empty array of image tuples");
+    } else {
+      const imageFields = ["mrtd", "rtmr0", "rtmr1", "rtmr2"] as const;
+      const decoded: Array<Record<(typeof imageFields)[number], Uint8Array>> = [];
+      let allValid = true;
+      for (let i = 0; i < policy.expectedImages.length; i++) {
+        const entry = policy.expectedImages[i];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          reasons.push(`expectedImages[${i}] must be an object with mrtd, rtmr0, rtmr1 and rtmr2`);
+          allValid = false;
+          continue;
+        }
+        const tuple = {} as Record<(typeof imageFields)[number], Uint8Array>;
+        for (const f of imageFields) {
+          const raw = (entry as unknown as Record<string, unknown>)[f];
+          const b = typeof raw === "string" ? hexToBytes(raw) : null;
+          if (!b || b.length !== MEASUREMENT_BYTES) {
+            reasons.push(`expectedImages[${i}].${f} must be ${MEASUREMENT_HEX_LENGTH} hex characters`);
+            allValid = false;
+            continue;
+          }
+          tuple[f] = b;
+        }
+        decoded.push(tuple);
+      }
+      if (allValid) {
+        if (!quoteSignatureVerified || !measurements) {
+          reasons.push("expectedImages requires a DCAP-verified TDX quote bound to the served key");
+        } else {
+          const gotMrtd = hexToBytes(measurements.mrtd);
+          const gotRtmr0 = hexToBytes(measurements.rtmr0);
+          const gotRtmr1 = hexToBytes(measurements.rtmr1);
+          const gotRtmr2 = hexToBytes(measurements.rtmr2);
+          const gotValid =
+            gotMrtd !== null && gotMrtd.length === MEASUREMENT_BYTES &&
+            gotRtmr0 !== null && gotRtmr0.length === MEASUREMENT_BYTES &&
+            gotRtmr1 !== null && gotRtmr1.length === MEASUREMENT_BYTES &&
+            gotRtmr2 !== null && gotRtmr2.length === MEASUREMENT_BYTES;
+          if (!gotValid) {
+            reasons.push("quote image measurements (MRTD, RTMR0-2) do not match any entry in expectedImages");
+          } else {
+            let matched = 0;
+            for (const d of decoded) {
+              const eq =
+                (constantTimeEqual(d.mrtd, gotMrtd) ? 1 : 0) &
+                (constantTimeEqual(d.rtmr0, gotRtmr0) ? 1 : 0) &
+                (constantTimeEqual(d.rtmr1, gotRtmr1) ? 1 : 0) &
+                (constantTimeEqual(d.rtmr2, gotRtmr2) ? 1 : 0);
+              matched |= eq;
+            }
+            if (matched === 1) {
+              for (const f of imageFields) {
+                if (!failedImageFields.has(f)) {
+                  matchedAllPins.add(f);
+                  matchedImageFields.add(f);
+                }
+              }
+            } else {
+              reasons.push("quote image measurements (MRTD, RTMR0-2) do not match any entry in expectedImages");
+            }
+          }
+        }
+      }
     }
   }
 
   // Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
   // RTMR3 the application (same rule as the Go verifier).
-  const codeIdentityPinned = quoteSignatureVerified && matchedPinCount === pinChecks.length;
+  const codeIdentityPinned = quoteSignatureVerified && matchedAllPins.size === pinChecks.length;
   if (policy.requireMeasurementPins && !codeIdentityPinned) {
     reasons.push("requireMeasurementPins is enabled but MRTD and RTMR0-3 are not all pinned and matched");
   }

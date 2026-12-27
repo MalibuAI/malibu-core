@@ -1285,6 +1285,44 @@ class ProdComposeTest(unittest.TestCase):
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("db-import: must not receive GOOGLE_OAUTH_CLIENT_SECRET" in e for e in errs), errs)
 
+    def test_prod_app_attest_guest_checks(self):
+        cases = (
+            (
+                "    unfunded_accounts: true\n",
+                "    unfunded_accounts: false\n",
+                "features.app_attest_guest.unfunded_accounts must be true when enabled",
+            ),
+            (
+                "    app_ids: env:APPATTEST_GUEST_APP_IDS\n",
+                "    app_ids: env:APPATTEST_GUEST_APP_IDS\n    allow_development: true\n",
+                "features.app_attest_guest.allow_development must be false or absent",
+            ),
+            (
+                "    app_ids: env:APPATTEST_GUEST_APP_IDS\n",
+                "    app_ids: ABCDE12345.tech.malibu.ios\n",
+                "features.app_attest_guest.app_ids must be 'env:APPATTEST_GUEST_APP_IDS'",
+            ),
+        )
+        for old, new, want in cases:
+            with self.subTest(want=want):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIn(old, tmpl)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl.replace(old, new, 1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        del prod_doc["services"]["gateway"]["environment"]["APPATTEST_GUEST_APP_IDS"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("APPATTEST_GUEST_APP_IDS must be" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["db-import"]["environment"]["APPATTEST_GUEST_APP_IDS"] = "${APPATTEST_GUEST_APP_IDS:?required}"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("db-import: must not receive APPATTEST_GUEST_APP_IDS" in e for e in errs), errs)
+
 
 ATT_PROOF = "5a" * 32  # a proof with a letter: an all-digit one parses as an int
 STAGING_PROOF = re.search(r"^      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: ([0-9a-f]{64})$",

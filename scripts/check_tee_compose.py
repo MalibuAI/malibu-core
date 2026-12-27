@@ -480,7 +480,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "6a41390ddac42ea9ac56dd25fc62b10eef20b3ceb6e44e72e351c0f3b7a00845"
+PROD_CANONICAL_SHA256 = "8c6b07db4145a6bd82ac9268022b184429bbb9e8325b20cdd0fa619a330a4158"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -2750,6 +2750,26 @@ def check_prod(
 
         errors += _check_admin_keys_block("docker-compose.prod.yaml", gw_cfg)
 
+        aa_cfg = _dig(gw_cfg, ("features", "app_attest_guest"))
+        if aa_cfg is not None:
+            if not isinstance(aa_cfg, dict):
+                errors.append("docker-compose.prod.yaml: features.app_attest_guest must be a mapping")
+            else:
+                allow_dev = aa_cfg.get("allow_development")
+                if allow_dev is not None and allow_dev is not False:
+                    errors.append("docker-compose.prod.yaml: features.app_attest_guest.allow_development must be false or absent")
+                app_ids = aa_cfg.get("app_ids")
+                if app_ids is not None and app_ids != "env:APPATTEST_GUEST_APP_IDS":
+                    errors.append("docker-compose.prod.yaml: features.app_attest_guest.app_ids must be 'env:APPATTEST_GUEST_APP_IDS'")
+                aa_enabled = aa_cfg.get("enabled")
+                if aa_enabled is not None and not isinstance(aa_enabled, bool):
+                    errors.append("docker-compose.prod.yaml: features.app_attest_guest.enabled must be a boolean")
+                if aa_enabled is True:
+                    if app_ids != "env:APPATTEST_GUEST_APP_IDS":
+                        errors.append("docker-compose.prod.yaml: features.app_attest_guest.app_ids must be 'env:APPATTEST_GUEST_APP_IDS' when enabled")
+                    if aa_cfg.get("unfunded_accounts") is not True:
+                        errors.append("docker-compose.prod.yaml: features.app_attest_guest.unfunded_accounts must be true when enabled")
+
         auth_cfg = gw_cfg.get("auth")
         if not isinstance(auth_cfg, dict) or auth_cfg.get("google_oauth_enabled") is not True:
             errors.append("docker-compose.prod.yaml: gateway_yaml auth.google_oauth_enabled must be true")
@@ -2830,6 +2850,7 @@ def check_prod(
         "MALIBU_SUPPORT_WEBHOOK_SECRET",
         "MALIBU_SUPPORT_AGENT_TOKEN",
         "MALIBU_SUPPORT_APPROVER_TOKEN",
+        "APPATTEST_GUEST_APP_IDS",
         *ADMIN_KEY_ENV.values(),
     )
     for env_name in gateway_only_env_names:

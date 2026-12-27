@@ -227,6 +227,14 @@ x-malibu-templates:
       device_auth:
         enabled: true
         verification_uri: https://malibu.tech/console/connect
+      # SPEC-006-R046: iOS App Attest guest chat and the free lane.
+      # app_ids comes from the encrypted env only; allow_development stays
+      # off (absent). Limits stay at the gateway defaults (10/device/day,
+      # 2000/day global, deepseek-v4.1-flash-1214-uncensored-tee).
+      app_attest_guest:
+        enabled: true
+        unfunded_accounts: true
+        app_ids: env:APPATTEST_GUEST_APP_IDS
 
     settlement:
       reconcile_enabled: true
@@ -980,6 +988,7 @@ services:
       MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}
       MALIBU_SUPPORT_APPROVER_TOKEN: ${MALIBU_SUPPORT_APPROVER_TOKEN:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
+      APPATTEST_GUEST_APP_IDS: ${APPATTEST_GUEST_APP_IDS:?required}
     volumes:
       - prod-config:/etc/malibu:ro
       - gateway-data:/var/lib/malibu-gateway

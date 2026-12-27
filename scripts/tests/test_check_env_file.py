@@ -501,5 +501,20 @@ class CheckEnvFileTest(unittest.TestCase):
         _, prod_errs = mod.check(prod_compose, f"ROUTER_BACKEND_MODELS_YAML_B64={sealed_b64}\n")
         self.assertTrue(any("ehbp_upstream_url" in e for e in prod_errs), prod_errs)
 
+    def test_appattest_guest_app_ids_check(self):
+        prod_compose = (ROOT / "deploy/tee/docker-compose.prod.yaml").read_text()
+        req, _ = mod.check(prod_compose, "")
+        self.assertIn("APPATTEST_GUEST_APP_IDS", req)
+        compose = "a: ${APPATTEST_GUEST_APP_IDS:?required}\n"
+        self.assertEqual(mod.check(compose, "APPATTEST_GUEST_APP_IDS=ABCDE12345.tech.malibu.ios\n")[1], [])
+        self.assertEqual(mod.check(compose, "APPATTEST_GUEST_APP_IDS=ABCDE12345.tech.malibu.ios,FGHIJ67890.tech.malibu.dev\n")[1], [])
+        for bad in ("tech.malibu.ios", "abcde12345.tech.malibu.ios", "ABCDE12345.tech.malibu.ios,"):
+            _, errs = mod.check(compose, f"APPATTEST_GUEST_APP_IDS={bad}\n")
+            if bad.endswith(","):
+                self.assertEqual(errs, [])
+                continue
+            self.assertEqual(len(errs), 1, bad)
+            self.assertNotIn(bad, errs[0])
+
 if __name__ == "__main__":
     unittest.main()

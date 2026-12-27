@@ -63,6 +63,8 @@ func prodGatewayYAMLForTest(t *testing.T, fragment string) string {
 		case m[1] == "COORDINATOR_PAYOUT_TOKEN":
 			// The payout token must pass the entropy check.
 			v = strings.Repeat("0123456789abcdef", 4)
+		case m[1] == "APPATTEST_GUEST_APP_IDS":
+			v = "ABCDE12345.tech.malibu.ios"
 		}
 		t.Setenv(m[1], v)
 	}

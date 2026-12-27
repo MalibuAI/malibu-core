@@ -41,3 +41,7 @@ reason = "Not served by GET /v1/models; drop from the next signed rate-card rele
 [[orphan]]
 id = "qwen2.5-coder-32b-instruct"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "qwen3-14b"
+reason = "Priced for the FLOP Network routed lane; not yet listed as a canonical GET /v1/models registry entry."

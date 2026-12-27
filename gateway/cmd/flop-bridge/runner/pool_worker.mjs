@@ -14,6 +14,7 @@ import {
   feeMultiplierToFixedU128,
   flopToWeiBigInt,
   formatHashValue,
+  normalizeHex32,
   normalizeSessionOutput,
   sanitizeChatPayload,
 } from "./lib.mjs";
@@ -499,11 +500,11 @@ export function createPoolWorker(deps = {}) {
 
     entry.turns += 1;
     entry.lastUsedAt = now();
-    const explicitSettleTx = formatHashValue(turnResult?.settleTx).trim();
-    const runningRoot = formatHashValue(turnResult?.receipt?.runningRoot).trim();
+    const explicitSettleTx = normalizeHex32(turnResult?.settleTx);
+    const runningRoot = normalizeHex32(turnResult?.receipt?.runningRoot);
     const turnIdx = turnResult?.receipt?.turnIndex;
     const pooledSettleRef =
-      !explicitSettleTx && runningRoot && Number.isInteger(turnIdx) && turnIdx >= 0
+      !explicitSettleTx && runningRoot && Number.isSafeInteger(turnIdx) && turnIdx >= 0
         ? `turn:${turnIdx}:${runningRoot}`
         : undefined;
     const out = normalizeSessionOutput({

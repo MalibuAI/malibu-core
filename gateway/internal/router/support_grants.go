@@ -25,7 +25,7 @@ const (
 	supportGrantMaxCreditUSD = int64(25)
 	supportGrantMaxNoteChars = 500
 	supportGrantMaxKeyBytes  = 128
-	supportGrantUnlimMaxKey  = 118
+	supportGrantUnlimMaxKey  = 119
 )
 
 var supportGrantAccountIDRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
@@ -95,13 +95,15 @@ func (s *Server) handleAdminSupportGrant(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	if s.plansLimits != nil {
-		decision := s.plansLimits.allowPerMinute("support-grant|global", supportGrantLimitRPM, s.now())
-		if !decision.Admitted {
-			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
-			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many support grant requests")
-			return
-		}
+	if s.supportGrantLimits == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "rate_limiter_unavailable", "Support grant limiter unavailable")
+		return
+	}
+	decision := s.supportGrantLimits.allowPerMinute("support-grant|global", supportGrantLimitRPM, s.now())
+	if !decision.Admitted {
+		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many support grant requests")
+		return
 	}
 	raw, ok := readBoundedBody(w, r, supportGrantMaxBody)
 	if !ok {
@@ -147,7 +149,7 @@ func (s *Server) handleAdminSupportGrant(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if !validSupportGrantNote(req.Note) || req.IdempotencyKey == "" || len(req.IdempotencyKey) > supportGrantUnlimMaxKey {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "note (1 to 500 characters without control characters) and idempotency_key (1 to 118 bytes) are required")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "note (1 to 500 characters without control characters) and idempotency_key (1 to 119 bytes) are required")
 			return
 		}
 		upstreamPath = internalSupportUnlimitedGrantPath

@@ -77,11 +77,16 @@ func TestGrantSupportUnlimitedCapsAndReplay(t *testing.T) {
 		seedGoogleSignInForTest(t, store, fmt.Sprintf("acct_sup_u_%d", i), fmt.Sprintf("300%d", i))
 	}
 
-	// Direct operator grant does not consume the support daily cap.
+	// Direct operator grant with "sup:" prefix neither collides with nor consumes the support daily cap.
 	if _, err := store.GrantUnlimited(ctx, GrantUnlimitedInput{
-		AccountID: "acct_sup_u_0", Note: "op comp", IdempotencyKey: "op-u-1",
+		AccountID: "acct_sup_u_0", Note: "op comp", IdempotencyKey: "sup:op-u-1",
 	}, grantTestNow); err != nil {
 		t.Fatalf("operator unlimited grant: %v", err)
+	}
+	if _, err := store.GrantSupportUnlimited(ctx, GrantUnlimitedInput{
+		AccountID: "acct_sup_u_0", Note: "different note", IdempotencyKey: "op-u-1",
+	}, grantTestNow); !errors.Is(err, ErrUnlimitedGrantPlanLive) {
+		t.Fatalf("support key matching operator sup: suffix should hit live-plan check, not key conflict: %v", err)
 	}
 
 	for i := 1; i <= SupportDailyUnlimitedGrantLimit; i++ {

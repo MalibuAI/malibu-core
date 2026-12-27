@@ -22,6 +22,7 @@ const (
 func TestSupportGrantsAuthValidationAndProxy(t *testing.T) {
 	var seenPaths []string
 	var seenBodies []string
+	var seenAuths []string
 	var upstreamStatus int = http.StatusOK
 	var upstreamBody string = `{"account_id":"acct_1","grant_id":42,"replayed":false}`
 
@@ -30,6 +31,7 @@ func TestSupportGrantsAuthValidationAndProxy(t *testing.T) {
 			b, _ := io.ReadAll(r.Body)
 			seenPaths = append(seenPaths, r.URL.Path)
 			seenBodies = append(seenBodies, string(b))
+			seenAuths = append(seenAuths, r.Header.Get("Authorization"))
 			return &http.Response{
 				StatusCode: upstreamStatus,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -110,6 +112,10 @@ func TestSupportGrantsAuthValidationAndProxy(t *testing.T) {
 	}
 	if len(seenPaths) != 2 || seenPaths[0] != internalSupportCreditGrantPath || seenPaths[1] != internalSupportUnlimitedGrantPath {
 		t.Fatalf("seenPaths = %v", seenPaths)
+	}
+	wantUpstreamAuth := "Bearer " + cfg.Coordinator.UpstreamCoordinatorBearer()
+	if seenAuths[0] != wantUpstreamAuth || seenAuths[0] == "Bearer "+testGrantTok {
+		t.Fatalf("expected upstream Authorization to use coordinator bearer, got %q", seenAuths[0])
 	}
 	var forwarded map[string]any
 	if err := json.Unmarshal([]byte(seenBodies[0]), &forwarded); err != nil || forwarded["amount_usd"] != float64(25) {

@@ -23,7 +23,9 @@ const (
 	SupportDailyUnlimitedGrantLimit int = 5
 
 	supportCreditGrantEventKeyPrefix = "support_grant:"
-	supportUnlimitedGrantKeyPrefix   = "grant:sup:"
+	supportCreditGrantEventKeyUpper  = "support_grant;"
+	supportUnlimitedGrantKeyPrefix   = "supgrant:"
+	supportUnlimitedGrantKeyUpper    = "supgrant;"
 )
 
 // ErrSupportGrantDailyLimitExceeded indicates the rolling 24h support grant budget is exhausted.
@@ -88,14 +90,15 @@ SELECT id, amount_credits, metadata_json, created_at_utc
 		if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(amount_credits), 0)
   FROM promo_credit_events
- WHERE source = ?
-   AND substr(idempotency_key, 1, ?) = ?
-   AND julianday(created_at_utc) >= julianday(?)`,
-			promoCreditSourceAdmin, len(supportCreditGrantEventKeyPrefix), supportCreditGrantEventKeyPrefix, cutoff,
+ WHERE idempotency_key >= ?
+   AND idempotency_key < ?
+   AND source = ?
+   AND COALESCE(julianday(created_at_utc), 1e30) >= julianday(?)`,
+			supportCreditGrantEventKeyPrefix, supportCreditGrantEventKeyUpper, promoCreditSourceAdmin, cutoff,
 		).Scan(&usedCredits); err != nil {
 			return fmt.Errorf("support credit grant: daily cap check: %w", err)
 		}
-		if usedCredits+amount > SupportDailyCreditGrantLimitUSD*usdcBaseUnitsPerUSDC {
+		if usedCredits > SupportDailyCreditGrantLimitUSD*usdcBaseUnitsPerUSDC-amount {
 			return ErrSupportGrantDailyLimitExceeded
 		}
 
@@ -132,5 +135,5 @@ SELECT COALESCE(SUM(amount_credits), 0)
 // subject to SupportDailyUnlimitedGrantLimit per rolling 24h window.
 // Replays of an existing idempotency key never count against or fail the daily cap.
 func (s *Store) GrantSupportUnlimited(ctx context.Context, in GrantUnlimitedInput, now time.Time) (GrantUnlimitedResult, error) {
-	return s.grantUnlimitedWithPrefix(ctx, in, supportUnlimitedGrantKeyPrefix, SupportDailyUnlimitedGrantLimit, now)
+	return s.grantUnlimitedWithPrefix(ctx, in, supportUnlimitedGrantKeyPrefix, supportUnlimitedGrantKeyUpper, SupportDailyUnlimitedGrantLimit, now)
 }

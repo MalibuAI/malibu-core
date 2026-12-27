@@ -134,7 +134,7 @@ func (h *SupportGrantsHandler) handleUnlimited(w http.ResponseWriter, r *http.Re
 	if err != nil {
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidInput):
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "note (1 to 500 characters without control characters) and idempotency_key (1 to 118 bytes) are required")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "note (1 to 500 characters without control characters) and idempotency_key (1 to 119 bytes) are required")
 		case errors.Is(err, billing.ErrSupportGrantDailyLimitExceeded):
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "daily_limit_exceeded", "Daily support Unlimited grant limit reached")
 		case errors.Is(err, billing.ErrUnlimitedRevocationDisabled):

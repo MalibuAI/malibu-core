@@ -163,6 +163,10 @@ func (s SupportConfig) validate() error {
 		strings.TrimSpace(s.GrantToken) == strings.TrimSpace(s.ApproverToken) {
 		return fmt.Errorf("support.grant_token must differ from support.approver_token")
 	}
+	if s.GrantToken != "" && s.WebhookSecret != "" &&
+		strings.TrimSpace(s.GrantToken) == strings.TrimSpace(s.WebhookSecret) {
+		return fmt.Errorf("support.grant_token must differ from support.webhook_secret")
+	}
 	if s.ConsoleBaseURL != "" {
 		cu, err := url.Parse(s.ConsoleBaseURL)
 		if err != nil || cu.Scheme != "https" || cu.Host == "" || cu.User != nil || cu.Fragment != "" || cu.RawQuery != "" {

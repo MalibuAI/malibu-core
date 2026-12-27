@@ -103,10 +103,10 @@ type GrantUnlimitedResult struct {
 // a mistaken grant must be reversible. Reusing an idempotency key with another
 // note returns ErrPlanIdempotencyConflict.
 func (s *Store) GrantUnlimited(ctx context.Context, in GrantUnlimitedInput, now time.Time) (GrantUnlimitedResult, error) {
-	return s.grantUnlimitedWithPrefix(ctx, in, unlimitedGrantKeyPrefix, 0, now)
+	return s.grantUnlimitedWithPrefix(ctx, in, unlimitedGrantKeyPrefix, "", 0, now)
 }
 
-func (s *Store) grantUnlimitedWithPrefix(ctx context.Context, in GrantUnlimitedInput, keyPrefix string, dailyLimit int, now time.Time) (GrantUnlimitedResult, error) {
+func (s *Store) grantUnlimitedWithPrefix(ctx context.Context, in GrantUnlimitedInput, keyPrefix, keyUpper string, dailyLimit int, now time.Time) (GrantUnlimitedResult, error) {
 	in.AccountID, in.Note, in.IdempotencyKey = strings.TrimSpace(in.AccountID), strings.TrimSpace(in.Note), strings.TrimSpace(in.IdempotencyKey)
 	key := keyPrefix + in.IdempotencyKey
 	if !unlimitedAccountIDPattern.MatchString(in.AccountID) || !validAccountFreezeNote(in.Note) ||
@@ -148,10 +148,12 @@ SELECT c.id, c.period_start_ms, c.period_end_ms, COALESCE(g.note, '')
 			if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*)
   FROM plan_fee_charges
- WHERE funding = ?
-   AND substr(idempotency_key, 1, ?) = ?
-   AND period_start_ms >= ?`,
-				UnlimitedFundingGrant, len(keyPrefix), keyPrefix, cutoffMs,
+ WHERE period_end_ms > ?
+   AND period_start_ms >= ?
+   AND funding = ?
+   AND idempotency_key >= ?
+   AND idempotency_key < ?`,
+				cutoffMs, cutoffMs, UnlimitedFundingGrant, keyPrefix, keyUpper,
 			).Scan(&count); err != nil {
 				return fmt.Errorf("unlimited grant: daily cap check: %w", err)
 			}

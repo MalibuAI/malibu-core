@@ -120,6 +120,11 @@ func TestSupportConfigValidation(t *testing.T) {
 			t.Fatal("expected error when grant_token equals approver_token")
 		}
 		c.ApproverToken = strings.Repeat("p", MinSupportApproverTokenBytes)
+		c.WebhookSecret = tok
+		if err := c.validate(); err == nil {
+			t.Fatal("expected error when grant_token equals webhook_secret")
+		}
+		c.WebhookSecret = strings.Repeat("w", MinSupportWebhookSecretBytes)
 		if err := c.validate(); err != nil {
 			t.Fatalf("unexpected error for distinct grant_token: %v", err)
 		}

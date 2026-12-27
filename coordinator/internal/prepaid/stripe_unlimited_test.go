@@ -1654,12 +1654,15 @@ func TestUnlimitedDuplicateLiveSubscriptionRefundsPaidTrialInvoice(t *testing.T)
 		t.Fatalf("duplicate invoice grant row = %+v err=%v, want found & not granted", g, err)
 	}
 
-	// Replaying the duplicate subscription event does not double-refund.
+	// Replaying the duplicate subscription event uses the exact same idempotency
+	// key (and Stripe skips already-refunded charges via chargeReversed()).
 	if rec := postStripeEvent(t, svc, *now, "evt_dup_sub2_replay", "customer.subscription.updated", map[string]any{"id": "sub_dup_2"}); rec.Code != 200 {
 		t.Fatalf("replay %d %s", rec.Code, rec.Body)
 	}
-	if len(fake.refunds) != 1 {
-		t.Fatalf("expected no double refund on replay, got %v", fake.refunds)
+	for i, k := range fake.refundKey {
+		if fake.refunds[i] != "pi_dup_2" || k != "unlim-refund:in_dup_2" {
+			t.Fatalf("unexpected refund call %d: pi=%q key=%q", i, fake.refunds[i], k)
+		}
 	}
 }
 
@@ -1692,5 +1695,43 @@ func TestUnlimitedDuplicateCanceledSubscriptionRefundsPaidTrialInvoice(t *testin
 	}
 	if g, err := store.GetUnlimitedInvoiceGrant(ctx, "in_dupc_2"); err != nil || !g.Found || g.Granted {
 		t.Fatalf("duplicate invoice grant row = %+v err=%v, want found & not granted", g, err)
+	}
+}
+
+func TestUnlimitedDuplicateLiveSubscriptionRetriesTransientRefund(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(24 * time.Hour)
+
+	fake.addSub("sub_dupr_1", "acct_dupr", "trial", "trialing", 1, *now, end)
+	fake.addInvoice("in_dupr_1", "sub_dupr_1", "acct_dupr", "pi_dupr_1", "trial", "fp_dupr_1", billing.UnlimitedTrialFeeCents, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_dupr_cs1", "checkout.session.completed", map[string]any{"id": "cs_dupr_1", "mode": "subscription", "subscription": "sub_dupr_1"}); rec.Code != 200 {
+		t.Fatalf("primary checkout %d %s", rec.Code, rec.Body)
+	}
+	if rec := postStripeEvent(t, svc, *now, "evt_dupr_inv1", "invoice.paid", map[string]any{"id": "in_dupr_1"}); rec.Code != 200 {
+		t.Fatalf("primary invoice.paid %d %s", rec.Code, rec.Body)
+	}
+
+	fake.addSub("sub_dupr_2", "acct_dupr", "trial", "trialing", 1, *now, end)
+	fake.addInvoice("in_dupr_2", "sub_dupr_2", "acct_dupr", "pi_dupr_2", "trial", "fp_dupr_2", billing.UnlimitedTrialFeeCents, 1, *now, end)
+	fake.mu.Lock()
+	fake.subs["sub_dupr_2"]["latest_invoice"] = "in_dupr_2"
+	fake.failRefunds = 1
+	fake.mu.Unlock()
+
+	// First delivery hits a transient refund failure and must return non-200 so Stripe retries.
+	if rec := postStripeEvent(t, svc, *now, "evt_dupr_sub2", "customer.subscription.created", map[string]any{"id": "sub_dupr_2"}); rec.Code < 500 {
+		t.Fatalf("expected 5xx on transient duplicate refund failure, got %d %s", rec.Code, rec.Body)
+	}
+	if g, err := store.GetUnlimitedInvoiceGrant(ctx, "in_dupr_2"); err != nil || !g.Found || g.Granted {
+		t.Fatalf("expected recorded ungranted invoice after transient refund error, got %+v err=%v", g, err)
+	}
+
+	// Retry succeeds and refunds the already-recorded ungranted invoice with the same idempotency key.
+	if rec := postStripeEvent(t, svc, *now, "evt_dupr_sub2_r", "customer.subscription.created", map[string]any{"id": "sub_dupr_2"}); rec.Code != 200 {
+		t.Fatalf("expected 200 on duplicate refund retry, got %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.refunds) != 1 || fake.refunds[0] != "pi_dupr_2" || fake.refundKey[0] != "unlim-refund:in_dupr_2" {
+		t.Fatalf("expected pi_dupr_2 refunded on retry, got refunds=%v keys=%v", fake.refunds, fake.refundKey)
 	}
 }

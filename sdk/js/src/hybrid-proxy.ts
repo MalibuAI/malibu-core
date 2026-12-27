@@ -34,13 +34,8 @@ const MAX_MODELS_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_SSE_LINE_BYTES = 256 * 1024;
 const MAX_MEMORY_RECORDS = 5000;
 
-const ROUTES: ReadonlyMap<string, HybridWireFormat> = new Map([
-  ["/v1/messages", "anthropic"],
-  ["/v1/messages/count_tokens", "anthropic"],
-  ["/v1/responses", "openai-responses"],
-  ["/v1/chat/completions", "openai-chat"],
-]);
-
+const nonEmpty = (v: string | undefined): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
+const ROUTES: ReadonlyMap<string, HybridWireFormat> = new Map([["/v1/messages", "anthropic"], ["/v1/messages/count_tokens", "anthropic"], ["/v1/responses", "openai-responses"], ["/v1/chat/completions", "openai-chat"]]);
 const SAFE_REQUEST_HEADERS = new Set(["accept", "idempotency-key", "x-request-id"]);
 const SAFE_RESPONSE_HEADERS = new Set(["content-type", "retry-after", "x-request-id", "openai-processing-ms", "openai-version", "x-malibu-tee"]);
 const SAFE_RESPONSE_PREFIXES = ["x-ratelimit-", "anthropic-ratelimit-"];
@@ -49,24 +44,9 @@ export type HybridByokProviderMode = HybridProvider | "auto";
 
 export interface HybridProxyOptions { host?: string; port?: number; malibuBaseURL?: string; malibuApiKey?: string; byokProvider?: HybridByokProviderMode; anthropicBaseURL?: string; anthropicApiKey?: string; openaiBaseURL?: string; openaiApiKey?: string; malibuModel?: string; policy?: HybridPolicy; cacheTtlMs?: number; fallbackToMalibu?: boolean; maxBodyBytes?: number; maxConnections?: number; headersTimeoutMs?: number; requestTimeoutMs?: number; usageStore?: HybridUsageStore | null; stickiness?: HybridStickinessStore; log?: (line: string) => void; fetch?: typeof globalThis.fetch; now?: () => number; }
 
-export interface HybridProxy {
-  readonly url: string;
-  readonly port: number;
-  readonly host: string;
-  close(): Promise<void>;
-}
-
-class HybridRefusal extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
-    super(message);
-  }
-}
-
-interface ExtractedUsage {
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-}
+export interface HybridProxy { readonly url: string; readonly port: number; readonly host: string; close(): Promise<void>; }
+class HybridRefusal extends Error { constructor(readonly status: number, readonly code: string, message: string) { super(message); } }
+interface ExtractedUsage { inputTokens: number; cachedInputTokens: number; outputTokens: number; }
 
 function normalizeBindHost(host: string): string {
   const h = host.trim().toLowerCase();
@@ -252,14 +232,10 @@ async function writeWithBackpressure(res: ServerResponse, chunk: Uint8Array | st
   return !res.destroyed && !signal.aborted;
 }
 
-const nonEmpty = (v: string | undefined): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
-
-/** Starts the loopback hybrid split-routing proxy with strict per-lane credential isolation. */
 export async function startHybridProxy(options: HybridProxyOptions = {}): Promise<HybridProxy> {
   const host = normalizeBindHost(options.host ?? "127.0.0.1");
   const requestedPort = options.port ?? DEFAULT_HYBRID_PROXY_PORT;
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) throw new Error(`invalid port: ${String(options.port)}`);
-
   const malibuOrigin = parseAndValidateOrigin(options.malibuBaseURL ?? DEFAULT_MALIBU_ORIGIN).origin;
   const anthropicOrigin = parseAndValidateOrigin(options.anthropicBaseURL ?? DEFAULT_ANTHROPIC_ORIGIN).origin;
   const openaiOrigin = parseAndValidateOrigin(options.openaiBaseURL ?? DEFAULT_OPENAI_ORIGIN).origin;
@@ -279,17 +255,16 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
   const now = options.now ?? (() => Date.now());
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
 
-  const recordUsage = (entry: { lane: HybridLane; provider: HybridProvider; wire: HybridWireFormat; model: string; baselineModel: string; reason: HybridReason; usage: ExtractedUsage }): void => {
+  const recordUsage = (e: { lane: HybridLane; provider: HybridProvider; wire: HybridWireFormat; model: string; baselineModel: string; reason: HybridReason; usage: ExtractedUsage }): void => {
     const ts = new Date(now()).toISOString();
-    let rec: HybridUsageRecord;
-    if (usageStore) {
-      rec = usageStore.append({ ts, lane: entry.lane, provider: entry.provider, wire: entry.wire, model: entry.model, baselineModel: entry.baselineModel, reason: entry.reason, ...entry.usage });
-    } else {
-      const inputTokens = Math.max(0, Math.round(entry.usage.inputTokens));
-      const cachedInputTokens = Math.max(0, Math.min(inputTokens, Math.round(entry.usage.cachedInputTokens)));
-      const outputTokens = Math.max(0, Math.round(entry.usage.outputTokens));
-      rec = { ts, lane: entry.lane, provider: entry.provider, wire: entry.wire, model: entry.model, baselineModel: entry.baselineModel, reason: entry.reason, inputTokens, cachedInputTokens, outputTokens, ...computeHybridUsageCosts({ lane: entry.lane, model: entry.model, baselineModel: entry.baselineModel, inputTokens, cachedInputTokens, outputTokens }) };
-    }
+    const rec: HybridUsageRecord = usageStore
+      ? usageStore.append({ ts, lane: e.lane, provider: e.provider, wire: e.wire, model: e.model, baselineModel: e.baselineModel, reason: e.reason, ...e.usage })
+      : (() => {
+          const inputTokens = Math.max(0, Math.round(e.usage.inputTokens));
+          const cachedInputTokens = Math.max(0, Math.min(inputTokens, Math.round(e.usage.cachedInputTokens)));
+          const outputTokens = Math.max(0, Math.round(e.usage.outputTokens));
+          return { ts, lane: e.lane, provider: e.provider, wire: e.wire, model: e.model, baselineModel: e.baselineModel, reason: e.reason, inputTokens, cachedInputTokens, outputTokens, ...computeHybridUsageCosts({ lane: e.lane, model: e.model, baselineModel: e.baselineModel, inputTokens, cachedInputTokens, outputTokens }) };
+        })();
     if (memoryRecords.length >= MAX_MEMORY_RECORDS) memoryRecords.shift();
     memoryRecords.push(rec);
   };

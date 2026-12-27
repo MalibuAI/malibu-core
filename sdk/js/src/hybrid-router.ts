@@ -9,20 +9,7 @@ export type HybridProvider = "anthropic" | "openai";
 export type HybridPolicy = "balanced" | "conservative" | "aggressive";
 export type HybridWireFormat = "anthropic" | "openai-chat" | "openai-responses";
 
-export type HybridReason =
-  | "explicit_malibu"
-  | "explicit_byok"
-  | "provider_bound_artifacts"
-  | "fast_slot_offload"
-  | "sticky_byok_cache"
-  | "sticky_malibu_cache"
-  | "escalation_thinking"
-  | "escalation_reasoning_high"
-  | "escalation_flagship_model"
-  | "escalation_complexity"
-  | "cold_start_byok"
-  | "cold_start_malibu"
-  | "byok_fallback_to_malibu";
+export type HybridReason = "explicit_malibu" | "explicit_byok" | "provider_bound_artifacts" | "fast_slot_offload" | "sticky_byok_cache" | "sticky_malibu_cache" | "escalation_thinking" | "escalation_reasoning_high" | "escalation_flagship_model" | "escalation_complexity" | "cold_start_byok" | "cold_start_malibu" | "byok_fallback_to_malibu";
 
 export const DEFAULT_HYBRID_PROXY_PORT = 8474;
 export const DEFAULT_HYBRID_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -46,11 +33,7 @@ const POLICY_THRESHOLDS: Record<HybridPolicy, { coldByok: number; escalateByok: 
 };
 
 /** Approximate public list pricing (USD / 1M tokens) for offline estimation only, not billing truth. */
-export interface ModelReferencePrice {
-  readonly inputPerM: number;
-  readonly cachedInputPerM: number;
-  readonly outputPerM: number;
-}
+export interface ModelReferencePrice { readonly inputPerM: number; readonly cachedInputPerM: number; readonly outputPerM: number; }
 
 const REFERENCE_PRICES: readonly [RegExp, number, number, number][] = [
   [/opus/i, 15, 1.5, 75],
@@ -110,14 +93,7 @@ export function computeHybridUsageCosts(params: {
   return { estimatedActualUsd, estimatedClosedUsd, estimatedSavingsUsd: roundUsd(estimatedClosedUsd - estimatedActualUsd) };
 }
 
-export interface HybridConfig {
-  version: 1;
-  harness?: string;
-  policy?: HybridPolicy;
-  malibuModel?: string;
-  port?: number;
-  updatedAt?: string;
-}
+export interface HybridConfig { version: 1; harness?: string; policy?: HybridPolicy; malibuModel?: string; port?: number; updatedAt?: string; }
 
 export function hybridConfigPath(env: Record<string, string | undefined> = process.env): string {
   return join(malibuConfigDir(env), "hybrid.json");
@@ -145,13 +121,7 @@ export function readHybridConfig(env: Record<string, string | undefined> = proce
   }
 }
 
-export interface StickinessEntry {
-  lane: HybridLane;
-  model: string;
-  reason: HybridReason;
-  updatedAtMs: number;
-  expiresAtMs: number;
-}
+export interface StickinessEntry { lane: HybridLane; model: string; reason: HybridReason; updatedAtMs: number; expiresAtMs: number; }
 
 /** Bounded LRU mapping opaque SHA-256 conversation keys to active lanes. Never stores prompts. */
 export class HybridStickinessStore {
@@ -191,26 +161,8 @@ export class HybridStickinessStore {
   clear(): void { this.entries.clear(); }
 }
 
-export interface ClassifyHybridTurnInput {
-  wire: HybridWireFormat;
-  provider: HybridProvider;
-  body: Record<string, unknown>;
-  headers?: Record<string, string | string[] | undefined>;
-  policy?: HybridPolicy;
-  malibuModel?: string;
-  stickiness?: HybridStickinessStore;
-  cacheTtlMs?: number;
-  nowMs?: number;
-}
-
-export interface HybridClassification {
-  lane: HybridLane;
-  model: string;
-  baselineClosedModel: string;
-  reason: HybridReason;
-  sticky: boolean;
-  conversationKey: string;
-}
+export interface ClassifyHybridTurnInput { wire: HybridWireFormat; provider: HybridProvider; body: Record<string, unknown>; headers?: Record<string, string | string[] | undefined>; policy?: HybridPolicy; malibuModel?: string; stickiness?: HybridStickinessStore; cacheTtlMs?: number; nowMs?: number; }
+export interface HybridClassification { lane: HybridLane; model: string; baselineClosedModel: string; reason: HybridReason; sticky: boolean; conversationKey: string; }
 
 const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -457,21 +409,7 @@ export function hybridUsagePath(env: Record<string, string | undefined> = proces
 function isValidUsageRecord(value: unknown): value is HybridUsageRecord {
   if (!value || typeof value !== "object") return false;
   const r = value as Record<string, unknown>;
-  return (
-    typeof r.ts === "string" &&
-    (r.lane === "malibu" || r.lane === "byok") &&
-    (r.provider === "anthropic" || r.provider === "openai") &&
-    (r.wire === "anthropic" || r.wire === "openai-chat" || r.wire === "openai-responses") &&
-    typeof r.model === "string" &&
-    typeof r.baselineModel === "string" &&
-    typeof r.reason === "string" &&
-    typeof r.inputTokens === "number" &&
-    typeof r.cachedInputTokens === "number" &&
-    typeof r.outputTokens === "number" &&
-    typeof r.estimatedActualUsd === "number" &&
-    typeof r.estimatedClosedUsd === "number" &&
-    typeof r.estimatedSavingsUsd === "number"
-  );
+  return typeof r.ts === "string" && (r.lane === "malibu" || r.lane === "byok") && (r.provider === "anthropic" || r.provider === "openai") && (r.wire === "anthropic" || r.wire === "openai-chat" || r.wire === "openai-responses") && typeof r.model === "string" && typeof r.baselineModel === "string" && typeof r.reason === "string" && typeof r.inputTokens === "number" && typeof r.cachedInputTokens === "number" && typeof r.outputTokens === "number" && typeof r.estimatedActualUsd === "number" && typeof r.estimatedClosedUsd === "number" && typeof r.estimatedSavingsUsd === "number";
 }
 
 /** Append-only JSONL ledger (0600 file in 0700 dir) writing allowlisted numeric/metadata fields only. */
@@ -487,19 +425,7 @@ export class HybridUsageStore {
     const cachedInputTokens = Math.max(0, Math.min(inputTokens, Math.round(Number.isFinite(input.cachedInputTokens ?? 0) ? (input.cachedInputTokens ?? 0) : 0)));
     const outputTokens = Math.max(0, Math.round(Number.isFinite(input.outputTokens) ? input.outputTokens : 0));
     const costs = computeHybridUsageCosts({ lane: input.lane, model: input.model, baselineModel: input.baselineModel, inputTokens, cachedInputTokens, outputTokens });
-    const record: HybridUsageRecord = {
-      ts: input.ts ?? new Date().toISOString(),
-      lane: input.lane,
-      provider: input.provider,
-      wire: input.wire,
-      model: input.model,
-      baselineModel: input.baselineModel,
-      reason: input.reason,
-      inputTokens,
-      cachedInputTokens,
-      outputTokens,
-      ...costs,
-    };
+    const record: HybridUsageRecord = { ts: input.ts ?? new Date().toISOString(), lane: input.lane, provider: input.provider, wire: input.wire, model: input.model, baselineModel: input.baselineModel, reason: input.reason, inputTokens, cachedInputTokens, outputTokens, ...costs };
     ensurePrivateDir(join(this.path, ".."));
     const fd = openSync(this.path, "a", 0o600);
     try { writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8"); } finally { closeSync(fd); }
@@ -560,20 +486,7 @@ export function summarizeHybridUsage(records: readonly HybridUsageRecord[], opti
     }
   }
 
-  return {
-    requests,
-    malibuRequests,
-    byokRequests,
-    malibuShare: requests === 0 ? 0 : Math.round((malibuRequests / requests) * 1000) / 1000,
-    inputTokens,
-    cachedInputTokens,
-    outputTokens,
-    estimatedActualUsd: roundUsd(estimatedActualUsd),
-    estimatedClosedUsd: roundUsd(estimatedClosedUsd),
-    estimatedSavingsUsd: roundUsd(estimatedSavingsUsd),
-    byReason,
-    byModel,
-  };
+  return { requests, malibuRequests, byokRequests, malibuShare: requests === 0 ? 0 : Math.round((malibuRequests / requests) * 1000) / 1000, inputTokens, cachedInputTokens, outputTokens, estimatedActualUsd: roundUsd(estimatedActualUsd), estimatedClosedUsd: roundUsd(estimatedClosedUsd), estimatedSavingsUsd: roundUsd(estimatedSavingsUsd), byReason, byModel };
 }
 
 const fmtUsd = (v: number): string => `$${v.toFixed(4)}`;

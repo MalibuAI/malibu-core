@@ -1,18 +1,6 @@
 import { type AttestationPolicy, MALIBU_TEE_APP_IDENTITY } from "./attestation.js";
-import {
-  DEFAULT_ANTHROPIC_ORIGIN,
-  DEFAULT_OPENAI_ORIGIN,
-  type HybridByokProviderMode,
-  type HybridProxy,
-  startHybridProxy,
-} from "./hybrid-proxy.js";
-import {
-  DEFAULT_HYBRID_MALIBU_MODEL,
-  DEFAULT_HYBRID_PROXY_PORT,
-  HYBRID_POLICIES,
-  type HybridPolicy,
-  readHybridConfig,
-} from "./hybrid-router.js";
+import { DEFAULT_ANTHROPIC_ORIGIN, DEFAULT_OPENAI_ORIGIN, type HybridByokProviderMode, type HybridProxy, startHybridProxy } from "./hybrid-proxy.js";
+import { DEFAULT_HYBRID_MALIBU_MODEL, DEFAULT_HYBRID_PROXY_PORT, HYBRID_POLICIES, type HybridPolicy, readHybridConfig } from "./hybrid-router.js";
 import { DEFAULT_MALIBU_ORIGIN, parseAndValidateOrigin } from "./key-manager.js";
 import {
   DEFAULT_PROXY_PORT,
@@ -47,22 +35,19 @@ Options:
   --port <n>               Port on 127.0.0.1 (default: ${DEFAULT_PROXY_PORT}; ${DEFAULT_HYBRID_PROXY_PORT} with --hybrid)
   --host <addr>            127.0.0.1 (default) or ::1; other addresses are refused
   --url <origin>           Malibu gateway (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN})
-  --hardware-only          Check the TDX quote and key binding only, without
-                           Malibu's app identity (incompatible with --hybrid)
+  --hardware-only          Check TDX quote and key binding only (incompatible with --hybrid)
   --timeout-ms <ms>        Key and attestation discovery timeout (default: 10000)
   --quiet                  Do not log one line per request
   -h, --help               Show this help
 
 Hybrid options (require --hybrid):
-  --hybrid                             Run local BYOK + Malibu split-routing proxy
-  --byok-provider <anthropic|openai|auto>
-                                       Force BYOK provider or infer from route (default: auto)
-  --malibu-model <id>                  Target Malibu model for auto-offloaded turns (default: ${DEFAULT_HYBRID_MALIBU_MODEL})
-  --hybrid-policy <balanced|conservative|aggressive>
-                                       Split-routing policy (default: balanced)
-  --anthropic-url <url>                Anthropic API origin (default: ${DEFAULT_ANTHROPIC_ORIGIN})
-  --openai-url <url>                   OpenAI API origin (default: ${DEFAULT_OPENAI_ORIGIN})
-  --fallback-to-malibu                 Fall back to Malibu if a BYOK key is missing (default: fail 401)
+  --hybrid                 Run local BYOK + Malibu split-routing proxy
+  --byok-provider <mode>   anthropic, openai, or auto (default: auto)
+  --malibu-model <id>      Target Malibu model for auto-offloaded turns (default: ${DEFAULT_HYBRID_MALIBU_MODEL})
+  --hybrid-policy <policy> balanced, conservative, or aggressive (default: balanced)
+  --anthropic-url <url>    Anthropic API origin (default: ${DEFAULT_ANTHROPIC_ORIGIN})
+  --openai-url <url>       OpenAI API origin (default: ${DEFAULT_OPENAI_ORIGIN})
+  --fallback-to-malibu     Fall back to Malibu on missing BYOK key (default: fail 401)
 
 API key: MALIBU_API_KEY, else $XDG_CONFIG_HOME/malibu/api_key (default
 ~/.config/malibu/api_key). With --hybrid, BYOK keys are read from
@@ -282,22 +267,14 @@ export async function runMalibuProxyCli(args: readonly string[], io: ProxyCliIO)
       return 1;
     }
 
-    io.stdout(
-      [
-        `Malibu hybrid split-routing proxy listening on ${proxy.url}`,
-        `  policy:       ${policy}`,
-        `  malibu model: ${malibuModel} (${upstream}, key: ${apiKey ? "configured" : "not set"})`,
-        `  byok mode:    ${byokProvider}`,
-        `  anthropic:    ${anthropicUrl} (key: ${anthropicApiKey ? "configured" : "not set"})`,
-        `  openai:       ${openaiUrl} (key: ${openaiApiKey ? "configured" : "not set"})`,
-        `  fallback:     ${parsed.fallbackToMalibu ? "malibu on missing BYOK key" : "fail closed (401)"}`,
-        `  Anthropic:    ${proxy.url}/v1/messages`,
-        `  OpenAI Resp:  ${proxy.url}/v1/responses`,
-        `  OpenAI Chat:  ${proxy.url}/v1/chat/completions`,
-        `  Stats:        ${proxy.url}/_malibu/hybrid/stats`,
-        "",
-      ].join("\n"),
-    );
+    io.stdout([
+      `Malibu hybrid split-routing proxy listening on ${proxy.url}`,
+      `  policy: ${policy}  malibu: ${malibuModel} (${upstream}, key: ${apiKey ? "configured" : "not set"})`,
+      `  byok: ${byokProvider}  anthropic: ${anthropicUrl} (${anthropicApiKey ? "configured" : "not set"})  openai: ${openaiUrl} (${openaiApiKey ? "configured" : "not set"})`,
+      `  fallback: ${parsed.fallbackToMalibu ? "malibu on missing BYOK key" : "fail closed (401)"}`,
+      `  endpoints: ${proxy.url}/v1/messages | /v1/responses | /v1/chat/completions | /_malibu/hybrid/stats`,
+      "",
+    ].join("\n"));
 
     await (io.untilShutdown ?? defaultUntilShutdown)(proxy);
     await proxy.close();

@@ -55,6 +55,27 @@ func (q *WalletQueue) Acquire(ctx context.Context) (func(), error) {
 	}
 }
 
+// TryAcquire acquires the single wallet execution slot only when no request
+// is active or waiting. It never blocks or queues behind live traffic.
+func (q *WalletQueue) TryAcquire() (func(), bool) {
+	if !q.depth.CompareAndSwap(0, 1) {
+		return nil, false
+	}
+	select {
+	case <-q.slot:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				q.depth.Add(-1)
+				q.slot <- struct{}{}
+			})
+		}, true
+	default:
+		q.depth.Add(-1)
+		return nil, false
+	}
+}
+
 // Depth reports the current count of active plus waiting requests.
 func (q *WalletQueue) Depth() int64 {
 	return q.depth.Load()

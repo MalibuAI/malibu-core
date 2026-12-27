@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2211,5 +2213,398 @@ func TestSelectorMailboxOfferFallbackEdgeCases(t *testing.T) {
 	selBadNums, _ := NewSelector(cfgBadNums, NewSafeHTTPClient(5*time.Second, true))
 	if _, ok := selBadNums.probeCandidateOffer(context.Background(), cand, maxWei); ok {
 		t.Fatalf("expected decimal float, exponent, and oversized int rows to be rejected")
+	}
+}
+
+func TestWalletQueueTryAcquire(t *testing.T) {
+	q := NewWalletQueue(2)
+	if q.Depth() != 0 {
+		t.Fatalf("expected initial depth 0, got %d", q.Depth())
+	}
+
+	rel, ok := q.TryAcquire()
+	if !ok || rel == nil {
+		t.Fatalf("expected TryAcquire to succeed on idle queue")
+	}
+	if q.Depth() != 1 {
+		t.Fatalf("expected depth 1 while held, got %d", q.Depth())
+	}
+	if _, ok := q.TryAcquire(); ok {
+		t.Fatalf("expected TryAcquire to fail while slot is held")
+	}
+
+	// Idempotent release returns queue to idle.
+	rel()
+	rel()
+	if q.Depth() != 0 {
+		t.Fatalf("expected depth 0 after release, got %d", q.Depth())
+	}
+
+	// Hold via Acquire and queue a waiter; TryAcquire must fail immediately.
+	holder, err := q.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	waitCtx, cancel := context.WithCancel(context.Background())
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_, _ = q.Acquire(waitCtx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for q.Depth() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := q.TryAcquire(); ok {
+		t.Fatalf("expected TryAcquire to fail when queue has active and waiting callers")
+	}
+	cancel()
+	<-waitDone
+	holder()
+	if q.Depth() != 0 {
+		t.Fatalf("expected depth 0 after cleanup, got %d", q.Depth())
+	}
+
+	rel2, ok := q.TryAcquire()
+	if !ok || rel2 == nil {
+		t.Fatalf("expected TryAcquire to succeed again once idle")
+	}
+	rel2()
+}
+
+func TestPoolRunnerPrewarmAndReapExpired(t *testing.T) {
+	dir := t.TempDir()
+	capture := filepath.Join(dir, "capture.ndjson")
+	script := filepath.Join(dir, "prewarm_pool_worker.mjs")
+	src := `import fs from "node:fs"; import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  fs.appendFileSync(` + fmt.Sprintf("%q", capture) + `, line + "\n");
+  if (m.op === "init") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
+  } else if (m.op === "prewarm") {
+    if (m.miner === "fail-miner") {
+      process.stdout.write(JSON.stringify({ id: m.id, ok: false, code: "turn_failed", message: "boom", failoverMiner: true }) + "\n");
+    } else if (m.miner === "reuse-miner") {
+      process.stdout.write(JSON.stringify({ id: m.id, ok: true, reused: true, session_turns: 2, pool_active_sessions: 1 }) + "\n");
+    } else {
+      process.stdout.write(JSON.stringify({ id: m.id, ok: true, reused: false, session_turns: 0, pool_active_sessions: 1 }) + "\n");
+    }
+  } else if (m.op === "status") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 1 }) + "\n");
+  } else if (m.op === "shutdown") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n");
+    process.exit(0);
+  }
+});`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Session.Pool.Enabled = true
+	cfg.Session.Pool.ScriptPath = script
+	cfg.Session.Pool.JournalDir = filepath.Join(dir, "journal")
+	cfg.ApplyDefaults()
+
+	pr, err := NewPoolRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewPoolRunner: %v", err)
+	}
+	cur := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	pr.nowFunc = func() time.Time { return cur }
+
+	// ReapExpired before worker start is a no-op.
+	if err := pr.ReapExpired(context.Background()); err != nil {
+		t.Fatalf("ReapExpired before start: %v", err)
+	}
+
+	cand := Candidate{
+		Miner: "miner-1", Endpoint: "https://miner.example.invalid", Model: "qwen/qwen3-14b",
+		EffectiveEscrowFLOP: 5, MaxTokens: 128,
+		SignedOffer: json.RawMessage(`{"offer":{"miner":"miner-1","nonce":"99"},"minerSignature":"0xbb"}`),
+	}
+	if err := pr.Prewarm(context.Background(), cand); err != nil {
+		t.Fatalf("Prewarm: %v", err)
+	}
+	if pooled, ok := pr.LookupPooled("qwen/qwen3-14b"); !ok || pooled.Miner != "miner-1" || len(pooled.SignedOffer) != 0 {
+		t.Fatalf("expected prewarmed candidate without SignedOffer, ok=%v pooled=%+v", ok, pooled)
+	}
+
+	// Reused prewarm preserves existing lastUsed timestamp.
+	reuseCand := Candidate{
+		Miner: "reuse-miner", Endpoint: "https://miner.example.invalid", Model: "qwen/qwen3-8b",
+		EffectiveEscrowFLOP: 5, MaxTokens: 128,
+	}
+	existingTime := cur.Add(-2 * time.Minute)
+	pr.setActive(poolKey(reuseCand.Model, reuseCand.Miner), trackedPooledSession{
+		candidate: reuseCand,
+		turns:     1,
+		lastUsed:  existingTime,
+	})
+	if err := pr.Prewarm(context.Background(), reuseCand); err != nil {
+		t.Fatalf("Prewarm reused: %v", err)
+	}
+	pr.activeMu.Lock()
+	gotEntry := pr.active[poolKey(reuseCand.Model, reuseCand.Miner)]
+	pr.activeMu.Unlock()
+	if !gotEntry.lastUsed.Equal(existingTime) || gotEntry.turns != 2 {
+		t.Fatalf("expected reused prewarm to preserve lastUsed=%v and update turns=2, got %+v", existingTime, gotEntry)
+	}
+
+	// Failing prewarm clears any stale active entry and maps SessionError.
+	failCand := Candidate{
+		Miner: "fail-miner", Endpoint: "https://miner.example.invalid", Model: "qwen/qwen3-14b",
+		EffectiveEscrowFLOP: 5, MaxTokens: 128,
+	}
+	pr.setActive(poolKey(failCand.Model, failCand.Miner), trackedPooledSession{
+		candidate: failCand,
+		lastUsed:  cur,
+	})
+	err = pr.Prewarm(context.Background(), failCand)
+	var se *SessionError
+	if !errors.As(err, &se) || se.Code != "turn_failed" || !se.FailoverMiner {
+		t.Fatalf("expected mapped SessionError turn_failed, got %v", err)
+	}
+	pr.activeMu.Lock()
+	_, stillPresent := pr.active[poolKey(failCand.Model, failCand.Miner)]
+	pr.activeMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected failing prewarm to delete stale active entry")
+	}
+
+	// ReapExpired sends op:status to running worker.
+	if err := pr.ReapExpired(context.Background()); err != nil {
+		t.Fatalf("ReapExpired running: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = pr.Close(ctx)
+
+	data, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	var ops []string
+	var sawSignedOffer bool
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var msg poolWorkerRequest
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			t.Fatalf("decode capture line %q: %v", line, err)
+		}
+		ops = append(ops, msg.Op)
+		if msg.Op == "prewarm" && msg.Miner == "miner-1" && strings.Contains(string(msg.SignedOffer), `"nonce":"99"`) {
+			sawSignedOffer = true
+		}
+	}
+	if !sawSignedOffer {
+		t.Fatalf("expected signedOffer forwarded in prewarm request")
+	}
+	if !slices.Contains(ops, "prewarm") || !slices.Contains(ops, "status") {
+		t.Fatalf("expected prewarm and status ops, got %v", ops)
+	}
+}
+
+type fakePrewarmPoolRunner struct {
+	*fakePoolRunner
+	prewarmFn func(ctx context.Context, cand Candidate) error
+	reapFn    func(ctx context.Context) error
+	prewarms  []Candidate
+	reaps     int
+}
+
+func (f *fakePrewarmPoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
+	f.mu.Lock()
+	f.prewarms = append(f.prewarms, cand)
+	fn := f.prewarmFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, cand)
+	}
+	f.mu.Lock()
+	c := cand
+	c.SignedOffer = nil
+	f.pooled[strings.ToLower(cand.Model)] = c
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakePrewarmPoolRunner) ReapExpired(ctx context.Context) error {
+	f.mu.Lock()
+	f.reaps++
+	fn := f.reapFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return nil
+}
+
+func TestServerPrewarmerLifecycleCapsAndFailover(t *testing.T) {
+	miner1Addr, miner1Pub := syntheticSS58(t, 42, 181)
+	miner2Addr, miner2Pub := syntheticSS58(t, 42, 182)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	baseCfg := func() Config {
+		cfg := testBridgeConfig(t, "", "", nil, nil)
+		cfg.Picker.Enabled = boolPtr(false)
+		cfg.Catalog.Enabled = boolPtr(false)
+		cfg.StaticMiners = []StaticMinerConfig{
+			{Miner: miner1Addr, Endpoint: offerSrv.URL, Models: []string{"qwen/qwen3-14b"}},
+			{Miner: miner2Addr, Endpoint: offerSrv.URL, Models: []string{"qwen/qwen3-14b"}},
+		}
+		cfg.Session.Pool.Enabled = true
+		cfg.Session.Pool.PrewarmIntervalSeconds = 60
+		cfg.Session.Pool.PrewarmMaxOpensPerHour = 2
+		cfg.ApplyDefaults()
+		return cfg
+	}
+
+	// 1) Prewarm tick behavior: skips busy queue, skips warm model, enforces cap,
+	//    fails over on failover error, stops on non-failover error without marking bad.
+	cfg := baseCfg()
+	cfg.Session.Pool.PrewarmModels = nil // drive ticks deterministically
+	pool := &fakePrewarmPoolRunner{
+		fakePoolRunner: &fakePoolRunner{
+			pooled:  make(map[string]Candidate),
+			handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) { return SessionResult{}, nil },
+		},
+	}
+	srv, err := NewServer(cfg, pool, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.cfg.Session.Pool.PrewarmModels = []string{"Qwen/Qwen3-14B", "qwen/qwen3-14b"}
+	cur := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	srv.prewarmNow = func() time.Time { return cur }
+
+	// Busy queue skips both reaping and prewarming.
+	rel, err := srv.queue.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	srv.prewarmTick(context.Background(), pool)
+	rel()
+	if pool.reaps != 0 || len(pool.prewarms) != 0 {
+		t.Fatalf("expected busy queue to skip tick, reaps=%d prewarms=%d", pool.reaps, len(pool.prewarms))
+	}
+
+	// Cold model opens once; duplicate model entry in PrewarmModels is deduplicated.
+	srv.prewarmTick(context.Background(), pool)
+	if pool.reaps != 1 || len(pool.prewarms) != 1 {
+		t.Fatalf("expected 1 reap and 1 prewarm, got reaps=%d prewarms=%d", pool.reaps, len(pool.prewarms))
+	}
+
+	// Already-warm model skips prewarming (still reaps).
+	srv.prewarmTick(context.Background(), pool)
+	if pool.reaps != 2 || len(pool.prewarms) != 1 {
+		t.Fatalf("expected warm model to skip prewarm, got reaps=%d prewarms=%d", pool.reaps, len(pool.prewarms))
+	}
+
+	// Evict and test non-failover error stops candidate loop without marking bad.
+	_ = pool.Evict(context.Background(), "qwen/qwen3-14b", pool.prewarms[0].Miner)
+	pool.prewarmFn = func(_ context.Context, _ Candidate) error {
+		return &SessionError{Code: "fee_too_high", Message: "fee spike", HTTPStatus: http.StatusServiceUnavailable, FailoverMiner: false}
+	}
+	srv.prewarmTick(context.Background(), pool)
+	if len(pool.prewarms) != 2 {
+		t.Fatalf("expected non-failover error to stop trying further candidates, got %d total prewarms", len(pool.prewarms))
+	}
+	if srv.selector.isBad(miner1Pub) || srv.selector.isBad(miner2Pub) {
+		t.Fatalf("non-failover error must not mark miner bad")
+	}
+
+	// Hourly cap (2 opens in sliding 1h window) blocks further opens until window advances.
+	pool.prewarmFn = nil
+	srv.prewarmTick(context.Background(), pool)
+	if len(pool.prewarms) != 2 {
+		t.Fatalf("expected hourly cap to block 3rd open, got %d", len(pool.prewarms))
+	}
+
+	// Advance past 1h window; first candidate fails with failover error, second succeeds.
+	cur = cur.Add(61 * time.Minute)
+	var firstFailed atomic.Bool
+	var failedPub [32]byte
+	pool.prewarmFn = func(_ context.Context, cand Candidate) error {
+		if firstFailed.CompareAndSwap(false, true) {
+			failedPub = cand.Pubkey
+			return &SessionError{Code: "turn_failed", Message: "miner down", HTTPStatus: http.StatusBadGateway, FailoverMiner: true}
+		}
+		pool.mu.Lock()
+		pool.pooled[strings.ToLower(cand.Model)] = cand
+		pool.mu.Unlock()
+		return nil
+	}
+	srv.prewarmTick(context.Background(), pool)
+	if len(pool.prewarms) != 4 {
+		t.Fatalf("expected failover to second candidate (4 total prewarms), got %d", len(pool.prewarms))
+	}
+	if !srv.selector.isBad(failedPub) {
+		t.Fatalf("expected failing candidate to be marked bad")
+	}
+	if _, ok := pool.LookupPooled("qwen/qwen3-14b"); !ok {
+		t.Fatalf("expected second candidate to be active after failover")
+	}
+
+	// 2) Startup goroutine launches when PrewarmModels is configured and closes cleanly (idempotent).
+	startupCfg := baseCfg()
+	startupCfg.Session.Pool.PrewarmModels = []string{"Qwen/Qwen3-14B"}
+	startupDone := make(chan struct{}, 1)
+	startupPool := &fakePrewarmPoolRunner{
+		fakePoolRunner: &fakePoolRunner{
+			pooled:  make(map[string]Candidate),
+			handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) { return SessionResult{}, nil },
+		},
+		prewarmFn: func(_ context.Context, cand Candidate) error {
+			select {
+			case startupDone <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	}
+	startupSrv, err := NewServer(startupCfg, startupPool, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer startup: %v", err)
+	}
+	select {
+	case <-startupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected startup prewarmer to run initial tick")
+	}
+	if err := startupSrv.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := startupSrv.Close(context.Background()); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if !startupPool.closed {
+		t.Fatalf("expected pool closed on Server.Close")
+	}
+
+	// 3) Close before initial delay cancels goroutine without running prewarm.
+	cancelPool := &fakePrewarmPoolRunner{
+		fakePoolRunner: &fakePoolRunner{
+			pooled:  make(map[string]Candidate),
+			handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) { return SessionResult{}, nil },
+		},
+	}
+	cancelSrv, err := NewServer(startupCfg, cancelPool, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer cancel: %v", err)
+	}
+	if err := cancelSrv.Close(context.Background()); err != nil {
+		t.Fatalf("Close cancelSrv: %v", err)
+	}
+	if cancelPool.reaps != 0 || len(cancelPool.prewarms) != 0 {
+		t.Fatalf("expected Close before delay to prevent prewarm tick, reaps=%d prewarms=%d", cancelPool.reaps, len(cancelPool.prewarms))
 	}
 }

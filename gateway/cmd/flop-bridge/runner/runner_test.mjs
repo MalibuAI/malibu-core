@@ -2297,3 +2297,173 @@ test("normalizeHex32 enforces canonical non-zero 32-byte hex and pool_worker fai
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("pool_worker op:prewarm opens once, deduplicates repeats, handles endpoint change, and lets turn reuse channel", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-prewarm-test-"));
+  try {
+    let opened = 0;
+    let closed = 0;
+    let clock = 1_000_000;
+    const channelBytes = new Uint8Array(32).fill(0x22);
+    const root0 = new Uint8Array(32).fill(0xaa);
+
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+            },
+          },
+          disconnect: async () => {},
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async () => {
+            opened += 1;
+            return {
+              turn: async (_env, opts) => {
+                opts.onText?.("warm-reply");
+                return {
+                  channelId: channelBytes,
+                  receipt: {
+                    turnIndex: 0,
+                    runningRoot: root0,
+                    gN: 12345n,
+                    promptTokens: 6,
+                    completionTokens: 4,
+                    finishReason: "stop",
+                  },
+                };
+              },
+              close: async () => {
+                closed += 1;
+              },
+            };
+          },
+        },
+        FileSpendJournal: class FakeJournal {},
+        FlopChainSubmitter: class FakeSubmitter {},
+      },
+    };
+
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      now: () => clock,
+      journalFactory: () => ({}),
+      submitterFactory: () => ({}),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32).fill(0x11),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 2,
+      }),
+    });
+
+    // Reject prewarm before init.
+    const uninit = await worker.handle({
+      id: 0,
+      op: "prewarm",
+      miner: "5M1",
+      endpoint: "https://miner-a.example.invalid",
+      model: "qwen/qwen3-14b",
+    });
+    assert.equal(uninit.ok, false);
+    assert.equal(uninit.code, "unavailable");
+
+    assert.equal(
+      (
+        await worker.handle({
+          id: 1,
+          op: "init",
+          config: {
+            network: "local",
+            rpcUrl: "ws://127.0.0.1:9944",
+            journalDir: tmpDir,
+            maxFeeMultiplier: 1.5,
+            balanceFloorFlop: 10,
+            timeoutSeconds: 15,
+            windowSeconds: 1800,
+            minOfferWindowSeconds: 600,
+            maxChannelFlop: 10,
+            budgetFlop: 100,
+            idleTtlSeconds: 60,
+            maxTurnsPerSession: 5,
+            maxSessions: 2,
+          },
+        })
+      ).ok,
+      true,
+    );
+
+    const prewarmMsg = (id, endpoint = "https://miner-a.example.invalid") => ({
+      id,
+      op: "prewarm",
+      miner: "5M1",
+      endpoint,
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 256,
+    });
+
+    // First prewarm opens a fresh session with 0 turns.
+    const p1 = await worker.handle(prewarmMsg(2));
+    assert.equal(p1.ok, true);
+    assert.equal(p1.reused, false);
+    assert.equal(p1.session_turns, 0);
+    assert.equal(p1.pool_active_sessions, 1);
+    assert.equal(opened, 1);
+    assert.equal(closed, 0);
+
+    // Duplicate prewarm for same (model, miner, endpoint) reuses without reopening.
+    clock += 5_000;
+    const p2 = await worker.handle(prewarmMsg(3));
+    assert.equal(p2.ok, true);
+    assert.equal(p2.reused, true);
+    assert.equal(p2.session_turns, 0);
+    assert.equal(p2.pool_active_sessions, 1);
+    assert.equal(opened, 1);
+    assert.equal(closed, 0);
+
+    // Subsequent turn reuses the prewarmed channel and produces a valid settle_tx.
+    const t1 = await worker.handle({
+      id: 4,
+      op: "turn",
+      requestId: "warm-turn-1",
+      miner: "5M1",
+      endpoint: "https://miner-a.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 256,
+      chat: { messages: [{ role: "user", content: "hello" }] },
+    });
+    assert.equal(t1.ok, true);
+    assert.equal(t1.reused, true);
+    assert.equal(t1.session_turns, 1);
+    assert.equal(t1.reply, "warm-reply");
+    assert.equal(t1.settle_tx, `turn:0:0x${"aa".repeat(32)}`);
+    assert.equal(opened, 1);
+    assert.equal(closed, 0);
+
+    // Prewarm with a changed endpoint closes the stale session and opens a fresh one.
+    const p3 = await worker.handle(prewarmMsg(5, "https://miner-b.example.invalid"));
+    assert.equal(p3.ok, true);
+    assert.equal(p3.reused, false);
+    assert.equal(p3.session_turns, 0);
+    assert.equal(p3.pool_active_sessions, 1);
+    assert.equal(opened, 2);
+    assert.equal(closed, 1);
+
+    await worker.handle({ id: 6, op: "shutdown" });
+    assert.equal(closed, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

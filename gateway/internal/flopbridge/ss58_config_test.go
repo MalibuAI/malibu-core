@@ -186,6 +186,47 @@ session:
 	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.WindowSeconds != 1800 || cfg.Session.Pool.MaxLockSeconds != 14400 {
 		t.Fatalf("unexpected default PoolConfig: %+v", cfg.Session.Pool)
 	}
+	if len(cfg.Session.Pool.PrewarmModels) != 0 || cfg.Session.Pool.PrewarmIntervalSeconds != 60 || cfg.Session.Pool.PrewarmMaxOpensPerHour != 4 {
+		t.Fatalf("unexpected default PoolConfig prewarm settings: %+v", cfg.Session.Pool)
+	}
+
+	// PrewarmModels validation.
+	prewarmDisabled := cfg
+	prewarmDisabled.Session.Pool.Enabled = false
+	prewarmDisabled.Session.Pool.PrewarmModels = []string{"Qwen/Qwen3-14B"}
+	if err := prewarmDisabled.Validate(); err == nil || !strings.Contains(err.Error(), "prewarm_models requires session.pool.enabled: true") {
+		t.Fatalf("expected prewarm_models disabled-pool error, got %v", err)
+	}
+	prewarmOK := cfg
+	prewarmOK.Session.Pool.Enabled = true
+	prewarmOK.Session.Pool.PrewarmModels = []string{"Qwen/Qwen3-14B", "qwen/qwen3-8b"}
+	if err := prewarmOK.Validate(); err != nil {
+		t.Fatalf("expected valid prewarm config to pass, got %v", err)
+	}
+	prewarmEmpty := prewarmOK
+	prewarmEmpty.Session.Pool.PrewarmModels = []string{"  "}
+	if err := prewarmEmpty.Validate(); err == nil || !strings.Contains(err.Error(), "non-empty") {
+		t.Fatalf("expected empty prewarm_models entry error, got %v", err)
+	}
+	prewarmUnknown := prewarmOK
+	prewarmUnknown.Session.Pool.PrewarmModels = []string{"unknown/model"}
+	if err := prewarmUnknown.Validate(); err == nil || !strings.Contains(err.Error(), "unknown model") {
+		t.Fatalf("expected unknown prewarm model error, got %v", err)
+	}
+	for _, badInterval := range []int{14, 3601} {
+		bad := prewarmOK
+		bad.Session.Pool.PrewarmIntervalSeconds = badInterval
+		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "prewarm_interval_s") {
+			t.Fatalf("expected prewarm_interval_s error for %d, got %v", badInterval, err)
+		}
+	}
+	for _, badCap := range []int{0, 31} {
+		bad := prewarmOK
+		bad.Session.Pool.PrewarmMaxOpensPerHour = badCap
+		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "prewarm_max_opens_per_hour") {
+			t.Fatalf("expected prewarm_max_opens_per_hour error for %d, got %v", badCap, err)
+		}
+	}
 
 	// Explicit empty network_map_url disables Sybil fetch without ApplyDefaults restoring it.
 	noNetMapPath := filepath.Join(dir, "no-netmap.yaml")

@@ -1086,7 +1086,9 @@ databases and C1 TLS storage directly under the production compose file.
     standby) and the standby's instance id, checks with `phala cvms get
     --json` that `--prod-cvm-id` is that instance, defaults to measuring
     `--prod-cvm-id` via the Phala Cloud API (when it is a Phala CVM UUID or
-    `cvm_<id>`), and afterwards reports whether a switch to it will pass.
+    `cvm_<id>`; pass `--target-attestation-url https://<instance-id>-8090.<domain>/prpc/Worker.Info`
+    explicitly to use the guest-agent path instead), and afterwards reports
+    whether a switch to it will pass.
     `--mode roll` and `rollback` put a compose live that cannot be measured
     first and need `--allow-unlisted-compose-hash`; a zero-SSH roll
     (`--standby-url`) reports afterwards whether apps accept the promoted

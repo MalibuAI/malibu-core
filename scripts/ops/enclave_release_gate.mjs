@@ -909,7 +909,12 @@ export async function runPublish(opts, log) {
     }
     const committedDenyPath = path.join(wellKnown, DENYLIST_NAME);
     const committedDenySigPath = path.join(wellKnown, `${DENYLIST_NAME}.sig`);
-    if (fs.existsSync(committedDenyPath) || fs.existsSync(committedDenySigPath)) {
+    const hasDeny = fs.existsSync(committedDenyPath);
+    const hasDenySig = fs.existsSync(committedDenySigPath);
+    if (hasDeny || hasDenySig) {
+      if (!hasDeny || !hasDenySig) {
+        fail(EXIT.DENYLIST, `origin/main is missing ${hasDeny ? `${DENYLIST_NAME}.sig` : DENYLIST_NAME}`);
+      }
       const committedDeny = verifyDenyListDoc(
         readFileBounded('committed deny list', committedDenyPath, MAX_DOC_BYTES),
         readFileBounded('committed deny list signature', committedDenySigPath, 64),

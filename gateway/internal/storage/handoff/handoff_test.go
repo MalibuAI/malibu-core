@@ -203,14 +203,6 @@ var nonAnswerSentinels = map[string]bool{
 	"ErrEmailCodeInvalid":       true,
 	"ErrEmailCodeExpired":       true,
 	"ErrEmailCodeLocked":        true,
-	// SPEC-006-R046 guest chat: not in the answer set in this release, so
-	// the handoff contract stays unchanged for zero-downtime handover.
-	"ErrAppAttestReplay":    true,
-	"ErrAppAttestBlocked":   true,
-	"ErrAppAttestLimit":     true,
-	"ErrAppFreeDeviceLimit": true,
-	"ErrAppFreeGlobalLimit": true,
-	"ErrAppFreeDuplicate":   true,
 }
 
 func TestSentinelsAreComplete(t *testing.T) {
@@ -816,5 +808,264 @@ func TestSettlementHoldsWaitLonger(t *testing.T) {
 	}
 	if rememberFor <= SettleWait {
 		t.Error("a result is forgotten while its call is still repeated")
+	}
+}
+
+func TestAppAttestSentinelsOnTheWire(t *testing.T) {
+	round := func(err error) error {
+		raw, mErr := json.Marshal(toWireError(err))
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		var w *wireError
+		if uErr := json.Unmarshal(raw, &w); uErr != nil {
+			t.Fatal(uErr)
+		}
+		return w.err()
+	}
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"ErrAppAttestReplay", storage.ErrAppAttestReplay},
+		{"ErrAppAttestBlocked", storage.ErrAppAttestBlocked},
+		{"ErrAppAttestLimit", storage.ErrAppAttestLimit},
+		{"ErrAppFreeDeviceLimit", storage.ErrAppFreeDeviceLimit},
+		{"ErrAppFreeGlobalLimit", storage.ErrAppFreeGlobalLimit},
+		{"ErrAppFreeDuplicate", storage.ErrAppFreeDuplicate},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := round(tc.err); got != tc.err { //nolint:errorlint // exact sentinel identity is required
+				t.Fatalf("round-trip %s: got %v, want %v", tc.name, got, tc.err)
+			}
+			wrapped := fmt.Errorf("%w: newdev", tc.err)
+			got := round(wrapped)
+			if got.Error() != wrapped.Error() || !errors.Is(got, tc.err) {
+				t.Fatalf("wrapped %s: got %v (is=%t), want %v", tc.name, got, errors.Is(got, tc.err), wrapped)
+			}
+		})
+	}
+}
+
+func TestAppAttestContractSurface(t *testing.T) {
+	included := []string{
+		"AppAttestOverride",
+		"AppGuestDeviceForAccount",
+		"AppLinkedDeviceForKey",
+		"ReserveAppFreeMessage",
+		"SettleAppFreeMessage",
+	}
+	for _, name := range included {
+		if _, ok := answersType.MethodByName(name); !ok {
+			t.Errorf("%s must be in handoff.Answers", name)
+		}
+	}
+	// Auth, quota, admin, and pruner calls are not answer-path calls and stay
+	// off the peer RPC surface.
+	excluded := []string{
+		"ConsumeAppAttestChallenge",
+		"LookupAppAttestDevice",
+		"MintAppAttestGuest",
+		"LinkAppAttestDevice",
+		"AppFreeUsageFor",
+		"BlockAppAttestDevice",
+		"AppFreeSummary",
+		"SetAppAttestOverride",
+		"PruneAppAttest",
+	}
+	for _, name := range excluded {
+		if _, ok := answersType.MethodByName(name); ok {
+			t.Errorf("%s must stay out of handoff.Answers", name)
+		}
+	}
+}
+
+func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
+	p := newPair(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	day := now.Format("2006-01-02")
+
+	// Seed a different override value on oldDB vs newDB so we can verify reads
+	// move to newDB once handed over.
+	if err := p.oldDB.SetAppAttestOverride(ctx, `{"disabled":false}`, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.newDB.SetAppAttestOverride(ctx, `{"disabled":true}`, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mint a guest device and a linked device on newDB only (post-handover
+	// target), plus a matching guest key on oldDB to prove lookups route to
+	// newDB after HandOver.
+	pubKey := make([]byte, 65)
+	pubKey[0] = 0x04
+	keyHash := make([]byte, 32)
+	keyHash[0] = 0x01
+	mint := storage.AppAttestMint{
+		Device: storage.AppAttestDevice{
+			KeyID:     "dev-guest-1",
+			PublicKey: pubKey,
+			AppID:     "TEAM.com.malibu.app",
+		},
+		New:     true,
+		IPKey:   "ip-hash-1",
+		Day:     day,
+		Limits:  storage.AppAttestLimits{NewDevicesGlobal: 10, NewDevicesPerIP: 5, MintsPerDevice: 5},
+		Account: storage.Account{AccountID: "acct-guest-new", QuotaClass: "prepaid", ConcurrencyClass: "app_guest"},
+		Key:     storage.APIKey{KeyID: "key-guest-new", KeyHash: keyHash, KeyHashPrefix: "mb_g1"},
+		Now:     now,
+	}
+	if _, err := p.newDB.MintAppAttestGuest(ctx, mint); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.newDB.CreateAccount(ctx, storage.Account{AccountID: "acct-linked", Status: "active", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	link := storage.AppAttestLink{
+		Device:       storage.AppAttestDevice{KeyID: "dev-linked-1", PublicKey: pubKey, AppID: "TEAM.com.malibu.app"},
+		New:          true,
+		AccountID:    "acct-linked",
+		AccountKeyID: "key-linked-1",
+		IPKey:        "ip-hash-2",
+		Day:          day,
+		Limits:       storage.AppAttestLimits{NewDevicesGlobal: 10, NewDevicesPerIP: 5, MintsPerDevice: 5},
+		Now:          now,
+	}
+	if _, err := p.newDB.LinkAppAttestDevice(ctx, link); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-freeze reads hit oldDB.
+	ov, err := p.store.AppAttestOverride(ctx)
+	if err != nil || ov != `{"disabled":false}` {
+		t.Fatalf("pre-freeze override = %q, %v", ov, err)
+	}
+
+	if err := p.h.Freeze(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Reads during freeze still hit oldDB.
+	if ov, err := p.store.AppAttestOverride(ctx); err != nil || ov != `{"disabled":false}` {
+		t.Fatalf("frozen override = %q, %v", ov, err)
+	}
+
+	// Queue a ReserveAppFreeMessage while frozen; it must wait and then run on
+	// newDB once HandOver happens.
+	resReq := storage.AppFreeReserve{
+		Day:         day,
+		Token:       "afr-tok-1",
+		DeviceKeyID: "dev-guest-1",
+		NewToday:    true,
+		Limits:      storage.AppFreeLimits{PerDevice: 1, Global: 10, NewDeviceGlobal: 10},
+		Now:         now,
+	}
+	reserveDone := make(chan error, 1)
+	var reservedUsage storage.AppFreeUsage
+	go func() {
+		var rErr error
+		reservedUsage, rErr = p.store.ReserveAppFreeMessage(ctx, resReq)
+		reserveDone <- rErr
+	}()
+	for p.h.Waiting() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+
+	p.h.HandOver()
+	p.serving.Store(true)
+
+	if err := <-reserveDone; err != nil {
+		t.Fatalf("reserve after handover: %v", err)
+	}
+	if reservedUsage.DeviceUsed != 1 || reservedUsage.GlobalUsed != 1 {
+		t.Fatalf("reserved usage = %+v, want {1 1}", reservedUsage)
+	}
+	if u, err := p.oldDB.AppFreeUsageFor(ctx, day, "dev-guest-1"); err != nil || u.DeviceUsed != 0 || u.GlobalUsed != 0 {
+		t.Fatalf("oldDB must stay untouched: %+v, %v", u, err)
+	}
+	if u, err := p.newDB.AppFreeUsageFor(ctx, day, "dev-guest-1"); err != nil || u.DeviceUsed != 1 || u.GlobalUsed != 1 {
+		t.Fatalf("newDB missing reservation: %+v, %v", u, err)
+	}
+
+	// Post-handover reads hit newDB.
+	if ov, err := p.store.AppAttestOverride(ctx); err != nil || ov != `{"disabled":true}` {
+		t.Fatalf("post-handover override = %q, %v", ov, err)
+	}
+	if dev, err := p.store.AppGuestDeviceForAccount(ctx, "acct-guest-new"); err != nil || dev.KeyID != "dev-guest-1" || dev.GuestKeyID != "key-guest-new" || len(dev.PublicKey) != 65 {
+		t.Fatalf("post-handover guest lookup = %+v, %v", dev, err)
+	}
+	if _, err := p.store.AppGuestDeviceForAccount(ctx, "missing"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("missing guest lookup err = %v, want ErrNotFound", err)
+	}
+	if dev, err := p.store.AppLinkedDeviceForKey(ctx, "key-linked-1"); err != nil || dev.KeyID != "dev-linked-1" || dev.LinkedAccountID != "acct-linked" {
+		t.Fatalf("post-handover linked lookup = %+v, %v", dev, err)
+	}
+
+	// Duplicate token returns ErrAppFreeDuplicate with usage populated.
+	dupUsage, err := p.store.ReserveAppFreeMessage(ctx, resReq)
+	if !errors.Is(err, storage.ErrAppFreeDuplicate) || dupUsage.DeviceUsed != 1 || dupUsage.GlobalUsed != 1 {
+		t.Fatalf("duplicate reserve = %+v, %v", dupUsage, err)
+	}
+
+	// Device limit error round-trips over the wire.
+	devLimitReq := resReq
+	devLimitReq.Token = "afr-tok-2"
+	if u, err := p.store.ReserveAppFreeMessage(ctx, devLimitReq); !errors.Is(err, storage.ErrAppFreeDeviceLimit) || u.DeviceUsed != 1 {
+		t.Fatalf("device limit reserve = %+v, %v", u, err)
+	}
+
+	// Global / new-device limit error round-trips over the wire.
+	globalLimitReq := resReq
+	globalLimitReq.Token = "afr-tok-3"
+	globalLimitReq.Limits.PerDevice = 5
+	globalLimitReq.Limits.Global = 1
+	if u, err := p.store.ReserveAppFreeMessage(ctx, globalLimitReq); !errors.Is(err, storage.ErrAppFreeGlobalLimit) || u.GlobalUsed != 1 {
+		t.Fatalf("global limit reserve = %+v, %v", u, err)
+	}
+
+	// Settle with GiveBack runs on newDB and is idempotent on replay.
+	settleReq := storage.AppFreeSettle{
+		Day:          day,
+		Token:        "afr-tok-1",
+		DeviceKeyID:  "dev-guest-1",
+		NewToday:     true,
+		GiveBack:     true,
+		MaxGiveBacks: 1,
+		Reached:      false,
+	}
+	if err := p.store.SettleAppFreeMessage(ctx, settleReq); err != nil {
+		t.Fatalf("settle giveback: %v", err)
+	}
+	if err := p.store.SettleAppFreeMessage(ctx, settleReq); err != nil {
+		t.Fatalf("settle replay: %v", err)
+	}
+	if u, err := p.newDB.AppFreeUsageFor(ctx, day, "dev-guest-1"); err != nil || u.DeviceUsed != 0 || u.GlobalUsed != 0 {
+		t.Fatalf("newDB after giveback = %+v, %v", u, err)
+	}
+
+	// Reserve and settle a reached request to verify cost row updates on newDB.
+	reachedReq := resReq
+	reachedReq.Token = "afr-tok-4"
+	if _, err := p.store.ReserveAppFreeMessage(ctx, reachedReq); err != nil {
+		t.Fatalf("reserve reached: %v", err)
+	}
+	if err := p.store.SettleAppFreeMessage(ctx, storage.AppFreeSettle{
+		Day:              day,
+		Token:            "afr-tok-4",
+		DeviceKeyID:      "dev-guest-1",
+		NewToday:         true,
+		Reached:          true,
+		PromptTokens:     123,
+		CompletionTokens: 45,
+	}); err != nil {
+		t.Fatalf("settle reached: %v", err)
+	}
+	days, err := p.newDB.AppFreeSummary(ctx, 1, now)
+	if err != nil || len(days) != 1 || days[0].Requests != 1 || days[0].PromptTokens != 123 || days[0].CompletionTokens != 45 || days[0].GiveBacks != 1 {
+		t.Fatalf("newDB summary = %+v, %v", days, err)
+	}
+	if oldDays, err := p.oldDB.AppFreeSummary(ctx, 1, now); err != nil || len(oldDays) != 0 {
+		t.Fatalf("oldDB summary must stay empty: %+v, %v", oldDays, err)
 	}
 }

@@ -16,6 +16,9 @@ type Answers interface {
 	AdmitWalletSessionInference(ctx context.Context, req storage.WalletSessionAdmissionRequest) (storage.WalletSessionAdmissionDecision, error)
 	AdmitWalletSessionMetadata(ctx context.Context, req storage.WalletSessionMetadataAdmissionRequest) error
 	AllowanceDayActive(ctx context.Context, accountID, day string) (bool, error)
+	AppAttestOverride(ctx context.Context) (string, error)
+	AppGuestDeviceForAccount(ctx context.Context, accountID string) (storage.AppAttestDevice, error)
+	AppLinkedDeviceForKey(ctx context.Context, keyID string) (storage.AppAttestDevice, error)
 	ArmWalletSessionDispatch(ctx context.Context, arm storage.WalletSessionDispatchArm) error
 	BatchInsertDemandEvents(ctx context.Context, events []storage.DemandEvent) error
 	ClampReservationExpiry(ctx context.Context, accountID, requestID string, expiresAt time.Time) error
@@ -66,10 +69,12 @@ type Answers interface {
 	RefundWalletSessionReservationForDrain(ctx context.Context, reservation storage.ActiveReservation, refundedAt time.Time, reconcileResult string) error
 	RelayBlindReplaySeen(ctx context.Context, replay storage.RelayBlindReplayMaterial) (bool, error)
 	ReleaseConcurrency(ctx context.Context, accountID, requestID string, releasedAt time.Time) error
+	ReserveAppFreeMessage(ctx context.Context, r storage.AppFreeReserve) (storage.AppFreeUsage, error)
 	ReserveQuota(ctx context.Context, req storage.ReservationRequest) (storage.QuotaDecision, error)
 	RoutingGitHubIdentities(ctx context.Context, accountID string) ([]int64, error)
 	SaveSettlementFallbackCandidate(ctx context.Context, candidate storage.SettlementFallbackCandidate) error
 	SealWalletSessionUsageEvent(ctx context.Context, accountID, sessionID, requestID string, settledTokens int64, sealedAt time.Time) error
+	SettleAppFreeMessage(ctx context.Context, st storage.AppFreeSettle) error
 	SettleDemoReservation(ctx context.Context, settlement storage.ReservationSettlement, demo storage.DemoUsageEvent) error
 	SettleDemoReservationForDrain(ctx context.Context, settlement storage.ReservationSettlement, demo storage.DemoUsageEvent, reconcileResult string) error
 	SettleReservation(ctx context.Context, settlement storage.ReservationSettlement) error
@@ -106,6 +111,30 @@ func (s *Store) AllowanceDayActive(ctx context.Context, accountID, day string) (
 		r0, err = s.Store.AllowanceDayActive(ctx, accountID, day)
 		return err
 	}, []any{&r0}, accountID, day)
+	return r0, err
+}
+
+func (s *Store) AppAttestOverride(ctx context.Context) (r0 string, err error) {
+	err = s.h.do(ctx, "AppAttestOverride", true, func(ctx context.Context) (err error) {
+		r0, err = s.Store.AppAttestOverride(ctx)
+		return err
+	}, []any{&r0})
+	return r0, err
+}
+
+func (s *Store) AppGuestDeviceForAccount(ctx context.Context, accountID string) (r0 storage.AppAttestDevice, err error) {
+	err = s.h.do(ctx, "AppGuestDeviceForAccount", true, func(ctx context.Context) (err error) {
+		r0, err = s.Store.AppGuestDeviceForAccount(ctx, accountID)
+		return err
+	}, []any{&r0}, accountID)
+	return r0, err
+}
+
+func (s *Store) AppLinkedDeviceForKey(ctx context.Context, keyID string) (r0 storage.AppAttestDevice, err error) {
+	err = s.h.do(ctx, "AppLinkedDeviceForKey", true, func(ctx context.Context) (err error) {
+		r0, err = s.Store.AppLinkedDeviceForKey(ctx, keyID)
+		return err
+	}, []any{&r0}, keyID)
 	return r0, err
 }
 
@@ -445,6 +474,14 @@ func (s *Store) ReleaseConcurrency(ctx context.Context, accountID, requestID str
 	}, nil, accountID, requestID, releasedAt)
 }
 
+func (s *Store) ReserveAppFreeMessage(ctx context.Context, r storage.AppFreeReserve) (r0 storage.AppFreeUsage, err error) {
+	err = s.h.do(ctx, "ReserveAppFreeMessage", false, func(ctx context.Context) (err error) {
+		r0, err = s.Store.ReserveAppFreeMessage(ctx, r)
+		return err
+	}, []any{&r0}, r)
+	return r0, err
+}
+
 func (s *Store) ReserveQuota(ctx context.Context, req storage.ReservationRequest) (r0 storage.QuotaDecision, err error) {
 	err = s.h.do(ctx, "ReserveQuota", false, func(ctx context.Context) (err error) {
 		r0, err = s.Store.ReserveQuota(ctx, req)
@@ -471,6 +508,12 @@ func (s *Store) SealWalletSessionUsageEvent(ctx context.Context, accountID, sess
 	return s.h.do(ctx, "SealWalletSessionUsageEvent", false, func(ctx context.Context) error {
 		return s.Store.SealWalletSessionUsageEvent(ctx, accountID, sessionID, requestID, settledTokens, sealedAt)
 	}, nil, accountID, sessionID, requestID, settledTokens, sealedAt)
+}
+
+func (s *Store) SettleAppFreeMessage(ctx context.Context, st storage.AppFreeSettle) error {
+	return s.h.do(ctx, "SettleAppFreeMessage", false, func(ctx context.Context) error {
+		return s.Store.SettleAppFreeMessage(ctx, st)
+	}, nil, st)
 }
 
 func (s *Store) SettleDemoReservation(ctx context.Context, settlement storage.ReservationSettlement, demo storage.DemoUsageEvent) error {

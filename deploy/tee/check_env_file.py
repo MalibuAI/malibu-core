@@ -151,14 +151,16 @@ def check_models_fragment(env):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: placeholder token (@@); config-init refuses it")
     if any(line and not line.startswith(" ") for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must be indented under router_backend; config-init refuses it")
-    # config-init drops image_max_concurrency and auto_routing_enabled lines before the character rules.
-    lines = [line for line in lines if not re.match(r"^ *(?:image_max_concurrency|auto_routing_enabled) *:", line)]
+    # config-init drops image_max_concurrency, auto_routing_enabled, and flop_proof_enabled lines before the character rules.
+    lines = [line for line in lines if not re.match(r"^ *(?:image_max_concurrency|auto_routing_enabled|flop_proof_enabled) *:", line)]
     if fragment is None or any(c in line for line in lines for c in "!&*\\"):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: not base64, or uses YAML tags, anchors, aliases or backslash escapes; config-init refuses it")
     if fragment is not None and any(b not in range(0x20, 0x7f) and b != 0x0a for b in fragment):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must be printable ASCII (no CR or other line breaks); config-init refuses it")
     if any("snapshot_" in line for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not load a route snapshot; config-init refuses it")
+    if any("coordinator_flop_submit_url" in line for line in lines):
+        errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not override coordinator_flop_submit_url; config-init refuses it")
     if any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: every ehbp_upstream_url must be http://127.0.0.1:18443; config-init refuses it")
     return errors

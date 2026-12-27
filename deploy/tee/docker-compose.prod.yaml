@@ -393,6 +393,11 @@ x-malibu-templates:
       # require no CVM compose_hash rotation.
       # Measured here: config-init drops it from ROUTER_BACKEND_MODELS_YAML_B64.
       auto_routing_enabled: true
+      # Forward signed X-Malibu-Flop-Proof headers from flop-bridge to
+      # Coordinator /internal/flop/routed-execution (async; buyer headers stripped).
+      # Measured here: config-init drops it from ROUTER_BACKEND_MODELS_YAML_B64
+      # and refuses coordinator_flop_submit_url overrides.
+      flop_proof_enabled: true
 
   caddyfile: &caddyfile_template |
     {
@@ -665,8 +670,10 @@ services:
         if grep -Eq '^[^ ]' /tmp/models.yaml; then fail "models fragment must be indented under router_backend"; fi
         if grep -Eq '^ *image_max_concurrency *:' /tmp/models.yaml; then sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml; echo "config-init: dropped image_max_concurrency from the models fragment (the measured template sets it)"; fi
         if grep -Eq '^ *auto_routing_enabled *:' /tmp/models.yaml; then sed -i '/^ *auto_routing_enabled *:/d' /tmp/models.yaml; echo "config-init: dropped auto_routing_enabled from the models fragment (the measured template sets it)"; fi
+        if grep -Eq '^ *flop_proof_enabled *:' /tmp/models.yaml; then sed -i '/^ *flop_proof_enabled *:/d' /tmp/models.yaml; echo "config-init: dropped flop_proof_enabled from the models fragment (the measured template sets it)"; fi
         if grep -q '[!&*\\]' /tmp/models.yaml; then fail "models fragment must not use YAML tags, anchors, aliases or backslash escapes"; fi
         if grep -q 'snapshot_' /tmp/models.yaml; then fail "models fragment must not load a route snapshot"; fi
+        if grep -q 'coordinator_flop_submit_url' /tmp/models.yaml; then fail "models fragment must not override coordinator_flop_submit_url"; fi
         if LC_ALL=C grep -q '[^ -~]' /tmp/models.yaml; then fail "models fragment must be printable ASCII (no CR or other line breaks)"; fi
         if grep 'ehbp_upstream_url' /tmp/models.yaml | grep -Evq '^ +ehbp_upstream_url: http://127\.0\.0\.1:18443$$'; then fail "every ehbp_upstream_url must be http://127.0.0.1:18443"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \

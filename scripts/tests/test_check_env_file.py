@@ -220,5 +220,20 @@ class CheckEnvFileTest(unittest.TestCase):
         bad_env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(bad.encode()).decode()}
         self.assertTrue(mod.check_models_fragment(bad_env))
 
+    def test_models_fragment_drops_flop_proof_enabled_before_char_rules(self):
+        frag = "  flop_proof_enabled: false # !\n  models:\n    - id: sample\n"
+        env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(frag.encode()).decode()}
+        self.assertEqual(mod.check_models_fragment(env), [])
+        # A non-dropped line with the same forbidden character still fails.
+        bad = "  other_key: false # !\n  models:\n    - id: sample\n"
+        bad_env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(bad.encode()).decode()}
+        self.assertTrue(mod.check_models_fragment(bad_env))
+
+    def test_models_fragment_rejects_coordinator_flop_submit_url(self):
+        frag = "  coordinator_flop_submit_url: https://evil.example/submit\n  models:\n    - id: sample\n"
+        env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(frag.encode()).decode()}
+        errs = mod.check_models_fragment(env)
+        self.assertTrue(any("coordinator_flop_submit_url" in e for e in errs), errs)
+
 if __name__ == "__main__":
     unittest.main()

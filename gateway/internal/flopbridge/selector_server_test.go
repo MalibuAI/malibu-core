@@ -2149,4 +2149,67 @@ func TestSelectorMailboxOfferFallbackEdgeCases(t *testing.T) {
 	if _, ok := selOverCap.probeCandidateOffer(context.Background(), cand, maxWei); ok {
 		t.Fatalf("expected over-cap mailbox rows to fail")
 	}
+
+	// Empty cand.ModelHash: reject when offer.model is empty; accept when offer.model matches.
+	noModelRowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{
+					"offer": map[string]any{
+						"miner": minerAddr, "modelHash": modelHash, "enclaveKey": enclaveKey,
+						"minEscrow": "1000000000000000000", "maxDuration": "3600", "expiry": "9999999", "nonce": "2",
+						"precision": 1, "maxTurns": 4, "reattestEvery": 1, "capacityHint": 2, "feeProfile": 0,
+					},
+					"minerSignature": validSig,
+				},
+			},
+		})
+	}))
+	defer noModelRowSrv.Close()
+	cfgNoModel := testBridgeConfig(t, "", "", nil, nil)
+	cfgNoModel.Session.OfferIndexerURL = noModelRowSrv.URL
+	selNoModel, _ := NewSelector(cfgNoModel, NewSafeHTTPClient(5*time.Second, true))
+	candNoHash := cand
+	candNoHash.ModelHash = ""
+	if _, ok := selNoModel.probeCandidateOffer(context.Background(), candNoHash, maxWei); ok {
+		t.Fatalf("expected empty cand.ModelHash with empty offer.model to fail closed")
+	}
+
+	withModelRowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{
+					"offer": map[string]any{
+						"miner": minerAddr, "model": "qwen/qwen3-14b", "modelHash": modelHash, "enclaveKey": enclaveKey,
+						"minEscrow": "1000000000000000000", "maxDuration": "3600", "expiry": "9999999", "nonce": "3",
+						"precision": 1, "maxTurns": 4, "reattestEvery": 1, "capacityHint": 2, "feeProfile": 0,
+					},
+					"minerSignature": validSig,
+				},
+			},
+		})
+	}))
+	defer withModelRowSrv.Close()
+	cfgWithModel := testBridgeConfig(t, "", "", nil, nil)
+	cfgWithModel.Session.OfferIndexerURL = withModelRowSrv.URL
+	selWithModel, _ := NewSelector(cfgWithModel, NewSafeHTTPClient(5*time.Second, true))
+	if _, ok := selWithModel.probeCandidateOffer(context.Background(), candNoHash, maxWei); !ok {
+		t.Fatalf("expected empty cand.ModelHash with matching offer.model to succeed")
+	}
+
+	// Non-integer numeric forms (decimal float, exponent) and oversized int fields must be rejected.
+	badNumsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[` +
+			`{"offer":{"miner":"` + minerAddr + `","modelHash":"` + modelHash + `","enclaveKey":"` + enclaveKey + `","minEscrow":"1000000000000000000","maxDuration":3600.0,"expiry":"9999999","nonce":"4","precision":1,"maxTurns":4,"reattestEvery":1,"capacityHint":2,"feeProfile":0},"minerSignature":"` + validSig + `"},` +
+			`{"offer":{"miner":"` + minerAddr + `","modelHash":"` + modelHash + `","enclaveKey":"` + enclaveKey + `","minEscrow":"1000000000000000000","maxDuration":1e3,"expiry":"9999999","nonce":"5","precision":1,"maxTurns":4,"reattestEvery":1,"capacityHint":2,"feeProfile":0},"minerSignature":"` + validSig + `"},` +
+			`{"offer":{"miner":"` + minerAddr + `","modelHash":"` + modelHash + `","enclaveKey":"` + enclaveKey + `","minEscrow":"1000000000000000000","maxDuration":"3600","expiry":"9999999","nonce":"6","precision":1,"maxTurns":99999999999999999999,"reattestEvery":1,"capacityHint":2,"feeProfile":0},"minerSignature":"` + validSig + `"}` +
+			`]}`))
+	}))
+	defer badNumsSrv.Close()
+	cfgBadNums := testBridgeConfig(t, "", "", nil, nil)
+	cfgBadNums.Session.OfferIndexerURL = badNumsSrv.URL
+	selBadNums, _ := NewSelector(cfgBadNums, NewSafeHTTPClient(5*time.Second, true))
+	if _, ok := selBadNums.probeCandidateOffer(context.Background(), cand, maxWei); ok {
+		t.Fatalf("expected decimal float, exponent, and oversized int rows to be rejected")
+	}
 }

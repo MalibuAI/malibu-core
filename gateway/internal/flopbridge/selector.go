@@ -1473,7 +1473,7 @@ func (s *Selector) probeCandidateOffer(ctx context.Context, cand Candidate, maxE
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable && strings.TrimSpace(s.cfg.Session.OfferIndexerURL) != "" {
 		_ = resp.Body.Close()
-		return s.probeMailboxOffer(ctx, cand, maxEscrowWei)
+		return s.probeMailboxOffer(probeCtx, cand, maxEscrowWei)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -1523,9 +1523,7 @@ func (s *Selector) probeMailboxOffer(ctx context.Context, cand Candidate, maxEsc
 	q.Set("limit", "10")
 	u.RawQuery = q.Encode()
 
-	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Session.OfferProbeTimeoutSecs)*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return Candidate{}, false
 	}
@@ -1617,10 +1615,14 @@ func validateMailboxOfferRow(row mailboxOfferRow, cand Candidate, maxEscrowWei *
 	if !isHexBytes(parsed.ModelHash, 32) || !isHexBytes(parsed.EnclaveKey, 32) {
 		return validatedMailboxOffer{}, false
 	}
-	if strings.TrimSpace(cand.ModelHash) != "" && !strings.EqualFold(strings.TrimSpace(parsed.ModelHash), strings.TrimSpace(cand.ModelHash)) {
-		return validatedMailboxOffer{}, false
-	}
-	if parsed.Model != "" && !strings.EqualFold(strings.TrimSpace(parsed.Model), strings.TrimSpace(cand.Model)) {
+	if strings.TrimSpace(cand.ModelHash) != "" {
+		if !strings.EqualFold(strings.TrimSpace(parsed.ModelHash), strings.TrimSpace(cand.ModelHash)) {
+			return validatedMailboxOffer{}, false
+		}
+		if parsed.Model != "" && !strings.EqualFold(strings.TrimSpace(parsed.Model), strings.TrimSpace(cand.Model)) {
+			return validatedMailboxOffer{}, false
+		}
+	} else if parsed.Model == "" || !strings.EqualFold(strings.TrimSpace(parsed.Model), strings.TrimSpace(cand.Model)) {
 		return validatedMailboxOffer{}, false
 	}
 	if parsed.MaxTurns < 1 || parsed.Precision < 0 || parsed.ReattestEvery < 0 || parsed.CapacityHint < 0 {

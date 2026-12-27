@@ -21,10 +21,13 @@ from scripts.tests.enclave_manifest_fixture import (
     STUB_SIGNER,
     ManifestFixture,
     fake_malibu,
+    phala_cvm_attestation,
     publish_stubs,
     release,
     worker_info,
 )
+
+CVM_UUID = "11111111-2222-3333-4444-555555555555"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ops" / "gateway-roll.sh"
@@ -56,7 +59,7 @@ class RollModesTest(unittest.TestCase):
 
     def test_option_validation(self) -> None:
         cases = [
-            (["--mode", "manifest-check"], "needs --target-attestation-url"),
+            (["--mode", "manifest-check"], "needs --standby-cvm-id, --standby-url, --target-attestation-url"),
             (["--mode", "manifest-check", *self.target, "--target-compose-hash", "ab" * 32], "give only one of"),
             (["--mode", "manifest-check", "--target-compose-hash", "xyz"], "must be 64 hex"),
             (["--mode", "manifest-check", *self.target, "--allow-unlisted-compose-hash"], "used only with --mode switch, roll, rollback or deploy-prod"),
@@ -304,6 +307,125 @@ echo https://github.com/MalibuAI/malibu/pull/999
                              "--standby-instance-id", INSTANCE, "--dry-run")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("a saved --target-attestation-file may predate a redeploy", proc.stderr)
+
+    def test_standby_cvm_id_and_manifest_check_auto_derive(self) -> None:
+        att, compose = phala_cvm_attestation()
+        self.fx.extra[f"/api/v1/cvms/{CVM_UUID}/attestation"] = att
+        cvm_prefix = "cvm_standby-02_xy"
+        self.fx.extra[f"/api/v1/cvms/{cvm_prefix}/attestation"] = att
+        phala_env = {"GATEWAY_ROLL_TEST_PHALA_API_URL": self.fx.origin, "PHALA_CLOUD_API_KEY": "phak_roll_test_key"}
+
+        # manifest-check with --standby-cvm-id (UUID and cvm_*)
+        proc = self.run_roll("--mode", "manifest-check", "--standby-cvm-id", CVM_UUID,
+                             "--standby-instance-id", INSTANCE, env=phala_env)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("rc=10", proc.stderr)
+        self.fx.publish([release(compose)])
+        for cid in (CVM_UUID, cvm_prefix):
+            with self.subTest(cid=cid):
+                proc = self.run_roll("--mode", "manifest-check", "--standby-cvm-id", cid,
+                                     "--standby-instance-id", INSTANCE, env=phala_env)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn("gate passed for --mode manifest-check", proc.stdout)
+        # Bad --standby-cvm-id rejected on manifest-check / switch / manifest-publish
+        for bad_cid in ("app_12345678", "../bad"):
+            for mode in ("manifest-check", "switch", "manifest-publish"):
+                with self.subTest(bad_cid=bad_cid, mode=mode):
+                    proc = self.run_roll("--mode", mode, "--standby-cvm-id", bad_cid,
+                                         "--standby-instance-id", INSTANCE, env=phala_env)
+                    self.assertNotEqual(proc.returncode, 0)
+        # manifest-check --standby-url auto-derives guest agent URL and instance id
+        inst = "ef" * 20
+        with tempfile.TemporaryDirectory() as td:
+            stub_node = Path(td) / "node-stub"
+            stub_node.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\"\nexit 0\n")
+            stub_node.chmod(0o755)
+            proc = self.run_roll("--mode", "manifest-check", "--standby-url", f"https://{inst}-8080.example.test",
+                                 "--node-bin", str(stub_node))
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn(f"--target-url https://{inst}-8090.example.test/prpc/Worker.Info", proc.stdout)
+            self.assertIn(f"--expect-instance-id {inst}", proc.stdout)
+
+        # switch --standby-cvm-id --standby-url --dry-run uses Phala Cloud API (bound to instance id)
+        proc = self.run_roll("--mode", "switch", "--standby-cvm-id", CVM_UUID,
+                             "--standby-url", f"https://{INSTANCE}-8080.example.test",
+                             "--primary-url", "https://primary.example.test",
+                             "--primary-instance-url", f"https://{'aa' * 20}-8080.example.test",
+                             "--dry-run", env=phala_env)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("gate passed for --mode switch", proc.stdout + proc.stderr)
+
+        # manifest-publish --standby-cvm-id works end-to-end
+        self.fx.publish([release("ab" * 32)])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            origin = self._fake_malibu(root)
+            gh = root / "gh"
+            gh.write_text(f"""#!/usr/bin/env bash
+head=""; while [[ $# -gt 0 ]]; do [[ "$1" == --head ]] && head="$2"; shift; done
+for f in {MANIFEST} {MANIFEST}.sig; do
+  git --git-dir="{origin}" show "$head:public/.well-known/$f" > "{self.fx.www}/$f"
+done
+echo https://github.com/MalibuAI/malibu/pull/1003
+""")
+            gh.chmod(0o755)
+            proc = self.run_roll("--mode", "manifest-publish", "--standby-cvm-id", CVM_UUID,
+                                 "--standby-instance-id", INSTANCE, "--malibu-repo", str(root / "malibu"),
+                                 "--gh-bin", str(gh), "--manifest-publish-timeout", "30", "--to-ref", "HEAD",
+                                 "--release-key-file", str(self.fx.release_key),
+                                 env={**phala_env, **self.publish_env(root)})
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("live manifest v6 lists the target", proc.stdout + proc.stderr)
+
+    def test_deploy_prod_uuid_defaults_to_phala_cloud_api(self) -> None:
+        att, compose = phala_cvm_attestation()
+        self.fx.extra[f"/api/v1/cvms/{CVM_UUID}/attestation"] = att
+        self.fx.publish([release(compose)])
+        phala_env = {"GATEWAY_ROLL_TEST_PHALA_API_URL": self.fx.origin, "PHALA_CLOUD_API_KEY": "phak_deploy_test"}
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            env_file = td_path / "env.prod"
+            _make_fake_env(REPO_ROOT / "deploy" / "tee" / "docker-compose.prod.yaml", env_file)
+            path_env = {"PATH": _stand_in_policy_path(td_path), **phala_env}
+            # Dry-run shows Phala Cloud API measurement
+            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", CVM_UUID, "--prod-env", str(env_file),
+                                 "--standby-url", f"https://{INSTANCE}-8080.example.test", "--dry-run", env=path_env)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn(f"measure Phala Cloud CVM {CVM_UUID}", proc.stdout)
+
+            # Real deploy-prod (with loopback standby status) measures via Phala Cloud API
+            deployed = td_path / "deployed"
+            phala = td_path / "phala"
+            phala.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \"$1 $2\" == 'cvms get' ]]; then\n"
+                f"  printf '%s\\n' '{json.dumps({'id': CVM_UUID, 'instance_id': INSTANCE})}'\n"
+                "  exit 0\nfi\n"
+                f"touch '{deployed}'\n"
+            )
+            phala.chmod(0o755)
+            key = td_path / "monitor.key"
+            key.write_text("m" * 40 + "\n")
+
+            class _H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_a) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"ok": True, "role": "standby"}).encode())
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            proc = self.run_roll("--mode", "deploy-prod", "--prod-cvm-id", CVM_UUID, "--prod-env", str(env_file),
+                                 "--phala-bin", str(phala), "--standby-url", f"http://127.0.0.1:{srv.server_port}",
+                                 "--standby-instance-id", INSTANCE, "--standby-monitor-key-file", str(key), env=path_env)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertTrue(deployed.exists())
+            self.assertIn("--mode switch to it will pass the gate", proc.stdout)
 
     def test_manifest_publish_refuses_a_main_behind_the_site(self) -> None:
         with tempfile.TemporaryDirectory() as td:

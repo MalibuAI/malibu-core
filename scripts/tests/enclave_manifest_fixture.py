@@ -104,6 +104,29 @@ def worker_info(conf: str = CONFINEMENT, name: str = "malibu", instance: str = I
     return json.dumps(doc).encode(), compose_hash
 
 
+def phala_cvm_attestation(conf: str = CONFINEMENT, name: str = "malibu", instance: str = INSTANCE,
+                          app_id: str = APP_ID, mrtd: str | None = None,
+                          omit_event_log: bool = False, omit_rtmr3: bool = False,
+                          omit_app_compose: bool = False, bad_rtmr3: bool = False,
+                          extra_top: dict | None = None, extra_tcb: dict | None = None) -> tuple[bytes, str]:
+    app_compose = app_compose_bytes(conf, name)
+    compose_hash = hashlib.sha256(app_compose).hexdigest()
+    entries, rtmr3 = event_log(compose_hash, instance, app_id)
+    tcb: dict = {"mrtd": mrtd or IMAGE["mrtd"], "rtmr0": IMAGE["rtmr0"], "rtmr1": IMAGE["rtmr1"], "rtmr2": IMAGE["rtmr2"]}
+    if not omit_rtmr3:
+        tcb["rtmr3"] = ("ee" * 48) if bad_rtmr3 else rtmr3
+    if not omit_app_compose:
+        tcb["app_compose"] = app_compose.decode()
+    if not omit_event_log:
+        tcb["event_log"] = entries
+    if extra_tcb:
+        tcb.update(extra_tcb)
+    doc: dict = {"tcb_info": tcb}
+    if extra_top:
+        doc.update(extra_top)
+    return json.dumps(doc).encode(), compose_hash
+
+
 def attestation_bundle(compose_hash: str, conf: str = CONFINEMENT, bad_rtmr: bool = False) -> bytes:
     entries, rtmr3 = event_log(compose_hash)
     quote = bytearray(48 + 584 + 64)
@@ -131,8 +154,10 @@ class ManifestFixture:
         self.www = self.dir / "www" / ".well-known"
         self.www.mkdir(parents=True)
         self.extra: dict[str, bytes] = {}
+        self.responses: dict[str, tuple[int, dict[str, str], bytes]] = {}
         self.missing: set[str] = set()
         self.requests: list[str] = []
+        self.request_headers: list[tuple[str, dict[str, str]]] = []
         fixture = self
 
         class _H(http.server.BaseHTTPRequestHandler):
@@ -141,6 +166,16 @@ class ManifestFixture:
 
             def do_GET(self) -> None:
                 fixture.requests.append(self.path)
+                fixture.request_headers.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                if self.path in fixture.responses:
+                    status, hdrs, body = fixture.responses[self.path]
+                    self.send_response(status)
+                    for k, v in hdrs.items():
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 body = fixture.extra.get(self.path)
                 if body is None and self.path.startswith("/.well-known/") and self.path not in fixture.missing:
                     p = fixture.www / self.path.removeprefix("/.well-known/")

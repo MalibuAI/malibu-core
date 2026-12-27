@@ -1058,24 +1058,30 @@ databases and C1 TLS storage directly under the production compose file.
     the signed `https://malibu.tech/.well-known/malibu-enclave-releases.json`,
     that the signed deny list revokes, or whose app-id, KMS key provider or
     dstack image differ from `sdk/reference/malibu-tee-reference.json`.
-    `--mode switch` measures the standby before anything is fenced: its
-    dstack guest agent `/prpc/Worker.Info` (`compose_hash` =
-    sha256 of `tcb_info.app_compose`, checked against the RTMR3 event log;
-    confinement = the measured `TEE_ROUTER_CONFINEMENT_HASH`), which must
-    carry the standby's instance id. With `--standby-url
-    https://<instance-id>-8080.<domain>` both the guest agent URL
-    (`<instance-id>-8090`) and the instance id are derived; otherwise give
-    `--target-attestation-url` and `--standby-instance-id` (the guest agent
-    must be the instance's `<instance-id>-8090` origin, not the shared
-    `<app-id>-8090` one). It measures live; a saved
+    `--mode switch` measures the standby before anything is fenced: via
+    Phala Cloud API `GET /api/v1/cvms/<cvm-id>/attestation` when
+    `--standby-cvm-id` is given (reading `PHALA_CLOUD_API_KEY` or
+    `~/.phala-cloud/credentials.json`), or via its dstack guest agent
+    `/prpc/Worker.Info` (`compose_hash` = sha256 of `tcb_info.app_compose`,
+    checked against the RTMR3 event log; confinement = the measured
+    `TEE_ROUTER_CONFINEMENT_HASH`), which must carry the standby's instance id.
+    With `--standby-url https://<instance-id>-8080.<domain>` the instance id
+    (and, without `--standby-cvm-id`, the `<instance-id>-8090` guest agent URL)
+    is derived; otherwise give `--standby-cvm-id` or `--target-attestation-url`
+    together with `--standby-instance-id` (the guest agent must be the
+    instance's `<instance-id>-8090` origin, not the shared `<app-id>-8090`
+    one). On clusters where guest-agent port `8090` resets TLS, pass
+    `--standby-cvm-id <cvm-id>` on `--mode manifest-check`,
+    `--mode manifest-publish`, and `--mode switch`. It measures live; a saved
     `--target-attestation-file`, or another URL than the one derived from
     `--standby-url`, is refused for a switch. Only the exact malibu.tech
     manifest URL is accepted (a loopback one only with throwaway test keys). It refuses unless
     all of the above hold; a fetch or signature failure also refuses.
     `--mode deploy-prod` needs `--standby-url` (it must answer as the
     standby) and the standby's instance id, checks with `phala cvms get
-    --json` that `--prod-cvm-id` is that instance, and afterwards reports
-    whether a switch to it will pass.
+    --json` that `--prod-cvm-id` is that instance, defaults to measuring
+    `--prod-cvm-id` via the Phala Cloud API (when it is a Phala CVM UUID or
+    `cvm_<id>`), and afterwards reports whether a switch to it will pass.
     `--mode roll` and `rollback` put a compose live that cannot be measured
     first and need `--allow-unlisted-compose-hash`; a zero-SSH roll
     (`--standby-url`) reports afterwards whether apps accept the promoted
@@ -1087,9 +1093,11 @@ databases and C1 TLS storage directly under the production compose file.
     highest version they saw and refuse an older one, so a fix always rolls
     forward with a new version.
   - *Publishing a release:* after `--mode deploy-prod` onto the standby, run
-    `--mode manifest-publish --standby-url <standby :8080> --to-ref <deployed
-    commit> --malibu-repo <malibu checkout> --release-key-file <key-path>`
-    (mode 600) from a clean checkout of that commit on `origin/main`. It
+    `--mode manifest-publish --standby-cvm-id <standby cvm id> --standby-url
+    <standby :8080> --to-ref <deployed commit> --malibu-repo <malibu checkout>
+    --release-key-file <key-path>` (mode 600) from a clean checkout of that
+    commit on `origin/main` (omit `--standby-cvm-id` only when measuring port
+    `8090` `/prpc/Worker.Info` directly). It
     checks the measured `app_compose` with `verify_app_compose.py --target
     prod --commit <deployed commit>`, signs manifest v(N+1) with
     MalibuAI/malibu's `scripts/sign-enclave-releases.mjs --add-release` in a

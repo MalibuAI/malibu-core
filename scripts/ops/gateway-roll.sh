@@ -52,14 +52,18 @@ enclave whose compose_hash and confinement hash are not listed in
 https://malibu.tech/.well-known/malibu-enclave-releases.json (Ed25519-signed),
 that the signed deny list revokes, or whose app-id, KMS or dstack image differ
 from sdk/reference/malibu-tee-reference.json. Before --mode switch hands
-traffic to the standby, the script measures the standby (its dstack guest
-agent Worker.Info, tied to its instance id) and refuses unless all of that
+traffic to the standby, the script measures the standby (via Phala Cloud API
+attestation when --standby-cvm-id is given, or its dstack guest agent
+Worker.Info, tied to its instance id) and refuses unless all of that
 holds; any fetch or verify failure also refuses. --mode roll and rollback put
 a compose live that cannot be measured first and need
 --allow-unlisted-compose-hash. --mode deploy-prod needs --standby-url (checked
-to answer as the standby) and then reports whether a switch will pass.
+to answer as the standby), defaults to measuring --prod-cvm-id via the Phala
+Cloud API when it is a Phala CVM UUID or cvm_<id>, and then reports whether a
+switch will pass.
 Typical release:
-  deploy-prod onto the standby -> manifest-publish (same --standby-url) ->
+  deploy-prod (--prod-cvm-id <cvm-id> --standby-url <standby :8080>) ->
+  manifest-publish (--standby-cvm-id <same cvm-id> --standby-url <same URL>) ->
   merge the PR it opens -> switch (the gate passes once the site serves it).
 
 Options:
@@ -103,8 +107,11 @@ symlink, one line; a scoped key holds at least 32 bytes) and a bad one stops
 the script before any request. A call presents only the key of its own class
 for its own target. Keys of one target are never sent to the other, and the
 GATEWAY_OPERATOR_KEY environment variable is not read.
-  --standby-cvm-id ID          Target standby CVM UUID (for deploy-standby/roll/rollback)
-  --prod-cvm-id ID             Target prod CVM UUID (required for deploy-prod and zero-SSH roll)
+  --standby-cvm-id ID          Target standby CVM UUID or cvm_<id> (deploy-standby,
+                               roll, rollback; also selects Phala Cloud API
+                               attestation on switch, manifest-check, and
+                               manifest-publish when no explicit --target-* is given)
+  --prod-cvm-id ID             Target prod CVM UUID or cvm_<id> (required for deploy-prod and zero-SSH roll)
   --standby-env PATH           Path to .env.standby (validated by check_env_file.py)
   --prod-env PATH              Path to .env.prod (validated by check_env_file.py)
   --former-primary-standby-env PATH  Standby .env for demoting former primary onto standby compose
@@ -136,10 +143,12 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
                                (image_inputs.py check-public, check_tee_caddyfile.py)
   --dry-run                    Validate and print planned commands without mutating CVMs
   --target-attestation-url URL The standby CVM's measurement, read with GET: its dstack
-                               guest agent /prpc/Worker.Info. Default for switch,
-                               deploy-prod and manifest-publish when --standby-url is
+                               guest agent /prpc/Worker.Info. Used when
+                               --standby-cvm-id is not given (and default for
+                               switch, manifest-check, manifest-publish, and
+                               deploy-prod when --standby-url is
                                https://<instance-id>-8080.<domain>:
-                               https://<instance-id>-8090.<domain>/prpc/Worker.Info.
+                               https://<instance-id>-8090.<domain>/prpc/Worker.Info).
   --target-attestation-file PATH
                                The same document saved byte for byte
                                (manifest-publish, manifest-check, preflight; not
@@ -238,6 +247,17 @@ if p.scheme == "http" and p.hostname.lower() not in ("127.0.0.1", "localhost", "
 PY
 }
 
+validate_cvm_id() {
+  local label="$1"
+  local cid="$2"
+  [[ -n "$cid" ]] || die "$label is required"
+  [[ "$cid" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{5,127}$ ]] || die "$label has invalid characters"
+}
+
+is_phala_cvm_id() {
+  [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ || "$1" =~ ^cvm_[A-Za-z0-9_-]{4,64}$ ]]
+}
+
 mode=""
 primary_url=""
 primary_instance_url=""
@@ -277,6 +297,7 @@ skip_public_check=false
 dry_run=false
 target_attestation_url=""
 target_attestation_file=""
+target_phala_cvm=""
 target_compose_hash=""
 target_confinement_hash=""
 standby_instance_id=""
@@ -384,10 +405,28 @@ for hv in "$target_compose_hash" "$target_confinement_hash"; do
   [[ -z "$hv" || "$hv" =~ ^[0-9a-fA-F]{64}$ ]] || die "--target-compose-hash / --target-confinement-hash must be 64 hex"
 done
 case "$mode" in
-  switch|manifest-publish|deploy-prod)
-    if [[ "$target_sources" -eq 0 && -n "$derived_target_url" ]]; then
-      target_attestation_url="$derived_target_url"
-      target_sources=1
+  switch|manifest-publish|manifest-check)
+    if [[ "$target_sources" -eq 0 ]]; then
+      if [[ -n "$standby_cvm_id" ]]; then
+        validate_cvm_id "--standby-cvm-id" "$standby_cvm_id"
+        is_phala_cvm_id "$standby_cvm_id" || die "--standby-cvm-id for --mode $mode must be a Phala CVM UUID or cvm_<id>"
+        target_phala_cvm="$standby_cvm_id"
+        target_sources=1
+      elif [[ -n "$derived_target_url" ]]; then
+        target_attestation_url="$derived_target_url"
+        target_sources=1
+      fi
+    fi
+    ;;
+  deploy-prod)
+    if [[ "$target_sources" -eq 0 ]]; then
+      if [[ -n "$expect_instance_id" && -n "$prod_cvm_id" ]] && is_phala_cvm_id "$prod_cvm_id"; then
+        target_phala_cvm="$prod_cvm_id"
+        target_sources=1
+      elif [[ -n "$derived_target_url" ]]; then
+        target_attestation_url="$derived_target_url"
+        target_sources=1
+      fi
     fi
     ;;
 esac
@@ -405,11 +444,11 @@ if [[ "$allow_unlisted_compose_hash" == "true" ]]; then
 fi
 case "$mode" in
   switch|manifest-publish)
-    [[ -z "$target_compose_hash" ]] || die "--mode $mode measures the target: give --target-attestation-url or --target-attestation-file (the standby's guest agent Worker.Info), not --target-compose-hash"
+    [[ -z "$target_compose_hash" ]] || die "--mode $mode measures the target: give --standby-cvm-id, --target-attestation-url or --target-attestation-file (the standby's Phala Cloud attestation or guest agent Worker.Info), not --target-compose-hash"
     if [[ "$mode" == "switch" && -n "$target_attestation_file" ]]; then
-      die "--mode switch measures the standby live: a saved --target-attestation-file may predate a redeploy; give --target-attestation-url or a --standby-url to derive it from"
+      die "--mode switch measures the standby live: a saved --target-attestation-file may predate a redeploy; give --standby-cvm-id, --target-attestation-url or a --standby-url to derive it from"
     fi
-    if [[ "$mode" == "switch" && -n "$derived_target_url" && "$target_attestation_url" != "$derived_target_url" ]]; then
+    if [[ "$mode" == "switch" && -n "$derived_target_url" && -n "$target_attestation_url" && "$target_attestation_url" != "$derived_target_url" ]]; then
       die "--mode switch measures the standby's own guest agent ($derived_target_url); do not give another --target-attestation-url"
     fi
     if [[ "$target_sources" -gt 0 && -z "$expect_instance_id" ]]; then
@@ -417,17 +456,17 @@ case "$mode" in
     fi
     ;;
   deploy-prod)
-    [[ -z "$target_compose_hash$target_attestation_file" ]] || die "--mode deploy-prod measures the deployed CVM after the deploy: give --target-attestation-url (or a --standby-url it can be derived from)"
-    if [[ -n "$target_attestation_url" && -z "$expect_instance_id" ]]; then
-      die "--mode deploy-prod needs --standby-instance-id with --target-attestation-url"
+    [[ -z "$target_compose_hash$target_attestation_file" ]] || die "--mode deploy-prod measures the deployed CVM after the deploy: give --prod-cvm-id (Phala Cloud API), --target-attestation-url, or a --standby-url it can be derived from"
+    if [[ ( -n "$target_attestation_url" || -n "$target_phala_cvm" ) && -z "$expect_instance_id" ]]; then
+      die "--mode deploy-prod needs --standby-instance-id with --target-attestation-url or Phala Cloud CVM measurement"
     fi
     ;;
 esac
 if [[ "$mode" == "manifest-check" && "$target_sources" -ne 1 ]]; then
-  die "--mode manifest-check needs --target-attestation-url, --target-attestation-file or --target-compose-hash"
+  die "--mode manifest-check needs --standby-cvm-id, --standby-url, --target-attestation-url, --target-attestation-file or --target-compose-hash"
 fi
 if [[ "$mode" == "manifest-publish" ]]; then
-  [[ "$target_sources" -eq 1 ]] || die "--mode manifest-publish needs --target-attestation-url or --target-attestation-file (or a --standby-url to derive it from)"
+  [[ "$target_sources" -eq 1 ]] || die "--mode manifest-publish needs --standby-cvm-id, --target-attestation-url or --target-attestation-file (or a --standby-url to derive it from)"
   [[ -n "$to_ref" ]] || die "--mode manifest-publish needs --to-ref (the reviewed commit deployed on the target)"
   [[ -n "$malibu_repo" ]] || die "--mode manifest-publish needs --malibu-repo (a local MalibuAI/malibu checkout)"
   [[ -d "$malibu_repo" ]] || die "--malibu-repo must be a directory"
@@ -783,13 +822,6 @@ validate_env_file() {
   env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" "$compose_file" "$env_file"
 }
 
-validate_cvm_id() {
-  local label="$1"
-  local cid="$2"
-  [[ -n "$cid" ]] || die "$label is required"
-  [[ "$cid" =~ ^[A-Za-z0-9][A-Za-z0-9-]{5,127}$ ]] || die "$label has invalid characters"
-}
-
 # curl_with_auth SCOPE TARGET METHOD URL BODY OUT_FILE [MAX_TIME] [EXTRA_FLAG]
 # prints the HTTP status. SCOPE is "replication" or "monitor", TARGET is
 # "primary" or "standby". The keys come from call_keys; a 401 means the
@@ -1034,7 +1066,9 @@ PY
 # list and measures the target; it needs only Node.js (no packages).
 
 gate_target_args() {
-  if [[ -n "$target_attestation_url" ]]; then
+  if [[ -n "$target_phala_cvm" ]]; then
+    printf '%s\n' --target-phala-cvm "$target_phala_cvm"
+  elif [[ -n "$target_attestation_url" ]]; then
     printf '%s\n' --target-url "$target_attestation_url"
   elif [[ -n "$target_attestation_file" ]]; then
     printf '%s\n' --target-file "$target_attestation_file"
@@ -1069,12 +1103,14 @@ run_enclave_gate() {
   [[ -z "${GATEWAY_ROLL_TEST_DENYLIST_PUBKEY_HEX:-}" ]] || args+=(--test-denylist-pubkey-hex "$GATEWAY_ROLL_TEST_DENYLIST_PUBKEY_HEX")
   [[ -z "${GATEWAY_ROLL_TEST_SIGNER_PINS:-}" ]] || args+=(--test-signer-pins "$GATEWAY_ROLL_TEST_SIGNER_PINS")
   [[ -z "${GATEWAY_ROLL_TEST_APP_COMPOSE_VERIFIER:-}" ]] || args+=(--test-app-compose-verifier "$GATEWAY_ROLL_TEST_APP_COMPOSE_VERIFIER")
+  [[ -z "${GATEWAY_ROLL_TEST_PHALA_API_URL:-}" ]] || args+=(--test-phala-api-url "$GATEWAY_ROLL_TEST_PHALA_API_URL")
   env "${scrub_env[@]}" "$node_bin" "$script_dir/enclave_release_gate.mjs" "${args[@]}" "$@"
 }
 
 print_publish_hint() {
   printf '[gateway-roll] publish the target first (opens a MalibuAI/malibu PR and waits until the site serves it):\n' >&2
-  printf '[gateway-roll]   scripts/ops/gateway-roll.sh --mode manifest-publish --standby-url <standby :8080> [--target-attestation-url <its guest agent>/prpc/Worker.Info] --to-ref <deployed commit> --malibu-repo <malibu checkout> --release-key-file <key-path>\n' >&2
+  printf '[gateway-roll]   scripts/ops/gateway-roll.sh --mode manifest-publish --standby-cvm-id <standby cvm id> --standby-url <standby :8080> --to-ref <deployed commit> --malibu-repo <malibu checkout> --release-key-file <key-path>\n' >&2
+  printf '[gateway-roll]   (omit --standby-cvm-id to pass --target-attestation-url <its guest agent>/prpc/Worker.Info directly)\n' >&2
 }
 
 warn_unlisted_bypass() {
@@ -1096,7 +1132,7 @@ warn_unlisted_bypass() {
 enclave_gate() {
   local context="$1"
   if [[ "$target_sources" -eq 0 ]]; then
-    die "$context needs the target's measurement for the enclave release manifest gate: give --standby-url <instance-id>-8080 origin (its guest agent is measured) or --target-attestation-url / --target-attestation-file with --standby-instance-id"
+    die "$context needs the target's measurement for the enclave release manifest gate: give --standby-cvm-id <cvm-id> with --standby-url (or --standby-instance-id), --standby-url <instance-id>-8080 origin (its guest agent is measured), or --target-attestation-url / --target-attestation-file with --standby-instance-id"
   fi
   local rc=0
   run_enclave_gate check || rc=$?
@@ -1107,7 +1143,7 @@ enclave_gate() {
       ;;
     11) die "$context refused: the target compose_hash is revoked in the signed deny list" ;;
     13) die "$context refused: the signed deny list could not be fetched or verified, so revocation is unknown" ;;
-    14) die "$context refused: the target could not be measured or is not the expected CVM (the guest agent URL must be the standby's <instance-id>-8090 origin, not the shared <app-id>-8090 one)" ;;
+    14) die "$context refused: the target could not be measured or is not the expected CVM (use --standby-cvm-id for Phala Cloud API attestation, or the standby's <instance-id>-8090 guest agent URL, not the shared <app-id>-8090 one)" ;;
     15) die "$context refused: the target's app-id, KMS or dstack image differs from sdk/reference/malibu-tee-reference.json; pinned apps need an app update" ;;
     3|10)
       if [[ "$allow_unlisted_compose_hash" == "true" ]]; then
@@ -2116,7 +2152,11 @@ PY
         printf '[gateway-roll] DRY-RUN a real run refuses: --mode deploy-prod needs the standby'"'"'s instance id (--standby-instance-id)\n' >&2
       elif [[ -n "$expect_instance_id" ]]; then
         printf '[gateway-roll] DRY-RUN check that --prod-cvm-id %s has instance id %s and that %s answers as a standby\n' "$prod_cvm_id" "$expect_instance_id" "$standby_url"
-        [[ -z "$target_attestation_url" ]] || printf '[gateway-roll] DRY-RUN after the deploy, measure %s\n' "$target_attestation_url"
+        if [[ -n "$target_phala_cvm" ]]; then
+          printf '[gateway-roll] DRY-RUN after the deploy, measure Phala Cloud CVM %s\n' "$target_phala_cvm"
+        elif [[ -n "$target_attestation_url" ]]; then
+          printf '[gateway-roll] DRY-RUN after the deploy, measure %s\n' "$target_attestation_url"
+        fi
       fi
     else
       if [[ -n "$standby_url" ]]; then
@@ -2137,7 +2177,7 @@ PY
         remove_roll_marker || true
       fi
     fi
-    if [[ -n "$target_attestation_url" && "$dry_run" != "true" ]]; then
+    if [[ ( -n "$target_phala_cvm" || -n "$target_attestation_url" ) && "$dry_run" != "true" ]]; then
       report_deployed_target
     elif [[ "$target_sources" -eq 0 ]]; then
       printf '[gateway-roll] note: --mode switch checks the enclave release manifest before it hands traffic to this CVM; run --mode manifest-publish for it first\n'
@@ -2220,7 +2260,13 @@ PY
       verify_public_primary_multi "$primary_url" "$new_gens_file"
       fenced_this_run=false
       remove_roll_marker
-      if [[ -n "$derived_target_url" ]]; then
+      if [[ -n "$standby_cvm_id" ]] && is_phala_cvm_id "$standby_cvm_id"; then
+        # Done and unfenced; the promoted CVM serves this compose: say whether apps accept it.
+        target_phala_cvm="$standby_cvm_id"
+        target_attestation_url=""
+        target_sources=1
+        report_deployed_target false
+      elif [[ -n "$derived_target_url" ]]; then
         # Done and unfenced; the promoted CVM serves this compose: say whether apps accept it.
         target_attestation_url="$derived_target_url"
         target_sources=1

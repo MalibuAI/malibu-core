@@ -22,10 +22,14 @@ from scripts.tests.enclave_manifest_fixture import (
     app_compose_bytes,
     attestation_bundle,
     fake_malibu,
+    phala_cvm_attestation,
     publish_stubs,
     release,
     worker_info,
 )
+
+CVM_UUID = "11111111-2222-3333-4444-555555555555"
+CVM_PREFIX_ID = "cvm_standby-01_ab"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _PINNED = (REPO_ROOT / "scripts" / "ops" / "enclave_release_gate.mjs").read_text()
@@ -258,6 +262,276 @@ class HelperTest(unittest.TestCase):
                           url="https://malibu.tech/.well-known/" + MANIFEST)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("accepted only with a loopback --manifest-url", proc.stderr)
+
+
+class PhalaCvmAttestationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = ManifestFixture()
+        self.addCleanup(self.fx.close)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.att, self.compose = phala_cvm_attestation()
+        self.api_path = f"/api/v1/cvms/{CVM_UUID}/attestation"
+        self.fx.extra[self.api_path] = self.att
+        self.api_key = "phak_test_secret_value_12345"
+
+    def _run_check(self, *extra: str, cvm_id: str = CVM_UUID, api_url: str | None = None,
+                   manifest_url: str | None = None, env: dict[str, str] | None = None,
+                   keys: bool = True, ref: bool = True) -> subprocess.CompletedProcess:
+        args = ["node", str(HELPER), "check", "--manifest-url", manifest_url or self.fx.manifest_url,
+                "--target-phala-cvm", cvm_id, *extra]
+        if api_url is not None:
+            args += ["--test-phala-api-url", api_url]
+        elif manifest_url is None:
+            args += ["--test-phala-api-url", self.fx.origin]
+        if ref:
+            args += ["--reference", str(REFERENCE_PATH)]
+        if keys:
+            args += self.fx.helper_keys()
+        run_env = {**os.environ, "HOME": str(self.tmp), "PHALA_CLOUD_API_KEY": self.api_key, **(env or {})}
+        return subprocess.run(args, capture_output=True, text=True, timeout=60, env=run_env)
+
+    def _write_creds(self, data: dict, mode: int = 0o600) -> Path:
+        cred_dir = self.tmp / ".phala-cloud"
+        cred_dir.mkdir(parents=True, exist_ok=True)
+        p = cred_dir / "credentials.json"
+        p.write_text(json.dumps(data))
+        p.chmod(mode)
+        return p
+
+    def test_phala_api_object_tcb_info_passes_and_sends_required_headers(self) -> None:
+        self.fx.publish([release(self.compose)])
+        proc = self._run_check("--expect-instance-id", INSTANCE, cvm_id=CVM_UUID.upper())
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("from Phala Cloud CVM attestation", proc.stdout)
+        self.assertIn(f"instance {INSTANCE}", proc.stdout)
+        matching = [h for p, h in self.fx.request_headers if p == self.api_path]
+        self.assertEqual(len(matching), 1)
+        hdrs = matching[0]
+        self.assertEqual(hdrs.get("x-api-key"), self.api_key)
+        self.assertEqual(hdrs.get("x-phala-version"), "2026-11-11")
+        self.assertEqual(hdrs.get("user-agent"), "malibu-enclave-gate/1")
+        self.assertEqual(hdrs.get("accept"), "application/json")
+        self.assertNotIn(self.api_key, proc.stdout + proc.stderr)
+
+    def test_phala_api_cvm_prefix_id_passes(self) -> None:
+        self.fx.publish([release(self.compose)])
+        self.fx.extra[f"/api/v1/cvms/{CVM_PREFIX_ID}/attestation"] = self.att
+        proc = self._run_check("--expect-instance-id", INSTANCE, cvm_id=CVM_PREFIX_ID)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+    def test_phala_api_validation_rejects_bad_docs(self) -> None:
+        self.fx.publish([release(self.compose)])
+        bad_cases = {
+            "missing event_log": phala_cvm_attestation(omit_event_log=True)[0],
+            "missing rtmr3": phala_cvm_attestation(omit_rtmr3=True)[0],
+            "missing app_compose": phala_cvm_attestation(omit_app_compose=True)[0],
+            "bad rtmr3": phala_cvm_attestation(bad_rtmr3=True)[0],
+            "wrong optional doc compose_hash": phala_cvm_attestation(extra_top={"compose_hash": "ff" * 32})[0],
+            "wrong optional tcb compose_hash": phala_cvm_attestation(extra_tcb={"compose_hash": "ff" * 32})[0],
+            "wrong optional app_id": phala_cvm_attestation(extra_top={"app_id": "12" * 20})[0],
+            "wrong optional instance_id": phala_cvm_attestation(extra_top={"instance_id": "ef" * 20})[0],
+            "raw app_compose rejected": app_compose_bytes(),
+        }
+        for name, body in bad_cases.items():
+            with self.subTest(name=name):
+                self.fx.extra[self.api_path] = body
+                proc = self._run_check()
+                self.assertEqual(proc.returncode, 14, f"{name}: {proc.stderr + proc.stdout}")
+        # Instance mismatch
+        self.fx.extra[self.api_path] = self.att
+        self.assertEqual(self._run_check("--expect-instance-id", "ef" * 20).returncode, 14)
+        # Identity mismatches (app_id, mrtd)
+        for kw in (dict(app_id="12" * 20), dict(mrtd="34" * 48)):
+            with self.subTest(**kw):
+                att, compose = phala_cvm_attestation(**kw)
+                self.fx.extra[self.api_path] = att
+                self.fx.publish([release(compose)])
+                self.assertEqual(self._run_check().returncode, 15)
+
+    def test_cvm_id_and_test_api_url_validation(self) -> None:
+        self.fx.publish([release(self.compose)])
+        for bad_id in ("app_1234567890", "../cvms/x", "cvm_a/b", "cvm_abc?x=1", "cvm_ab cd", "cvm_a", "cvm-hyphen-12345"):
+            with self.subTest(bad_id=bad_id):
+                proc = self._run_check(cvm_id=bad_id)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+        # Mutual exclusion
+        proc = self._run_check("--target-url", f"{self.fx.origin}/prpc/Worker.Info")
+        self.assertEqual(proc.returncode, 2)
+        # Non-loopback --test-phala-api-url rejected
+        for bad_url in ("https://example.com", "http://example.com", f"{self.fx.origin}?foo=1"):
+            with self.subTest(bad_url=bad_url):
+                self.assertEqual(self._run_check(api_url=bad_url).returncode, 2)
+        # --test-phala-api-url rejected with non-loopback --manifest-url
+        proc = self._run_check(api_url=self.fx.origin, manifest_url=f"https://malibu.tech/.well-known/{MANIFEST}", keys=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("loopback --manifest-url", proc.stderr)
+
+    def test_phala_api_refuses_redirects_without_forwarding_key(self) -> None:
+        fx2 = ManifestFixture()
+        self.addCleanup(fx2.close)
+        fx2.extra["/stolen"] = self.att
+        self.fx.responses[self.api_path] = (302, {"Location": f"{fx2.origin}/stolen"}, b"")
+        proc = self._run_check()
+        self.assertEqual(proc.returncode, 14, proc.stderr + proc.stdout)
+        self.assertIn("redirects are refused", proc.stderr)
+        self.assertEqual(fx2.requests, [])
+        self.assertNotIn(self.api_key, proc.stdout + proc.stderr)
+
+    def test_api_key_loading_credentials_json_and_symlink_refusal(self) -> None:
+        self.fx.publish([release(self.compose)])
+        no_env = {"PHALA_CLOUD_API_KEY": ""}
+        for field in ("apiKey", "api_key", "token"):
+            with self.subTest(field=field):
+                self._write_creds({
+                    "schema_version": 1,
+                    "current_profile": "prod",
+                    "profiles": {"prod": {field: f"key_{field}_xyz"}},
+                })
+                proc = self._run_check(env=no_env)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                last_hdrs = [h for p, h in self.fx.request_headers if p == self.api_path][-1]
+                self.assertEqual(last_hdrs.get("x-api-key"), f"key_{field}_xyz")
+        # PHALA_CLOUD_PROFILE selects alternate profile
+        self._write_creds({
+            "schema_version": 1,
+            "current_profile": "default",
+            "profiles": {"default": {"apiKey": "def_key"}, "alt": {"api_key": "alt_key"}},
+        })
+        proc = self._run_check(env={**no_env, "PHALA_CLOUD_PROFILE": "alt"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual([h for p, h in self.fx.request_headers if p == self.api_path][-1].get("x-api-key"), "alt_key")
+        # Symlink credentials.json is refused
+        real = self.tmp / "real-creds.json"
+        real.write_text(json.dumps({"current_profile": "p", "profiles": {"p": {"apiKey": "sym_key"}}}))
+        cred = self.tmp / ".phala-cloud" / "credentials.json"
+        cred.unlink()
+        cred.symlink_to(real)
+        proc = self._run_check(env=no_env)
+        self.assertEqual(proc.returncode, 14, proc.stderr + proc.stdout)
+        self.assertNotIn("sym_key", proc.stdout + proc.stderr)
+        # Missing credentials fails closed with exit 14
+        cred.unlink()
+        proc = self._run_check(env=no_env)
+        self.assertEqual(proc.returncode, 14)
+        # Invalid key chars (incl. non-ASCII) rejected cleanly with exit 14 without leaking the secret
+        for bad_key in ("secret\nInjected: bad", "secret\u2028key"):
+            with self.subTest(bad_key=repr(bad_key)):
+                proc = self._run_check(env={"PHALA_CLOUD_API_KEY": bad_key})
+                self.assertEqual(proc.returncode, 14)
+                self.assertNotIn("secret", proc.stderr + proc.stdout)
+
+    def test_publish_with_phala_cvm_does_not_leak_key_and_rechecks_denylist_after_wait(self) -> None:
+        self.fx.publish([release("ab" * 32)])
+        origin = fake_malibu(self.fx, self.tmp)
+        secret = "phak_do_not_leak_98765"
+        profile = "prod-secret-profile"
+        verifier = self.tmp / "verify_env_check.py"
+        verifier.write_text(
+            "import sys, os, json\n"
+            "assert 'PHALA_CLOUD_API_KEY' not in os.environ, 'leaked api key'\n"
+            "assert 'PHALA_CLOUD_PROFILE' not in os.environ, 'leaked profile'\n"
+            "json.load(open(sys.argv[1]))\n"
+            "sys.exit(0)\n"
+        )
+        pins = f"scripts/sign-enclave-releases.mjs={hashlib.sha256(STUB_SIGNER.encode()).hexdigest()}"
+        gh = self.tmp / "gh_revoke"
+        # "Merge" the PR so manifest v6 lists the target, AND simultaneously revoke it in the deny list!
+        gh.write_text(f"""#!/usr/bin/env bash
+if [[ -n "${{PHALA_CLOUD_API_KEY:-}}" || -n "${{PHALA_CLOUD_PROFILE:-}}" ]]; then
+  echo "leaked phala env to gh" >&2
+  exit 99
+fi
+head=""; while [[ $# -gt 0 ]]; do [[ "$1" == --head ]] && head="$2"; shift; done
+for f in {MANIFEST} {MANIFEST}.sig; do
+  git --git-dir="{origin}" show "$head:public/.well-known/$f" > "{self.fx.www}/$f"
+done
+node -e "
+const crypto = require('node:crypto'), fs = require('node:fs');
+const body = Buffer.from(JSON.stringify({{version: 3, issued_at: '2026-12-26T12:00:00Z', revoked: ['{self.compose}']}}));
+fs.writeFileSync('{self.fx.www}/malibu-enclave-denylist.json', body);
+fs.writeFileSync('{self.fx.www}/malibu-enclave-denylist.json.sig', crypto.sign(null, body, crypto.createPrivateKey(fs.readFileSync('{self.fx.deny_key}'))));
+"
+echo https://github.com/MalibuAI/malibu/pull/1001
+""")
+        gh.chmod(0o755)
+        args = ["node", str(HELPER), "publish", "--manifest-url", self.fx.manifest_url,
+                "--target-phala-cvm", CVM_UUID, "--test-phala-api-url", self.fx.origin,
+                "--expect-instance-id", INSTANCE, "--reference", str(REFERENCE_PATH),
+                "--commit", "2" * 40, "--malibu-repo", str(self.tmp / "malibu"),
+                "--app-compose-verifier", str(verifier), "--test-app-compose-verifier", str(verifier),
+                "--test-signer-pins", pins, "--gh-bin", str(gh),
+                "--live-timeout", "30", "--poll-interval", "1",
+                *self.fx.helper_keys()]
+        env = {**os.environ, "HOME": str(self.tmp), "PHALA_CLOUD_API_KEY": secret,
+               "PHALA_CLOUD_PROFILE": profile, "MALIBU_RELEASE_SIGNING_KEY_FILE": str(self.fx.release_key)}
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(proc.returncode, 11, proc.stderr + proc.stdout)
+        self.assertIn("REVOKED", proc.stderr)
+        self.assertNotIn(secret, proc.stdout + proc.stderr)
+        self.assertNotIn(profile, proc.stdout + proc.stderr)
+
+    def test_publish_waits_and_fails_if_denylist_unavailable_after_manifest_live(self) -> None:
+        self.fx.publish([release("ab" * 32)])
+        origin = fake_malibu(self.fx, self.tmp)
+        verifier, pins = publish_stubs(self.tmp, 0, STUB_SIGNER)
+        gh = self.tmp / "gh_drop_deny"
+        gh.write_text(f"""#!/usr/bin/env bash
+head=""; while [[ $# -gt 0 ]]; do [[ "$1" == --head ]] && head="$2"; shift; done
+for f in {MANIFEST} {MANIFEST}.sig; do
+  git --git-dir="{origin}" show "$head:public/.well-known/$f" > "{self.fx.www}/$f"
+done
+rm -f "{self.fx.www}/malibu-enclave-denylist.json"
+echo https://github.com/MalibuAI/malibu/pull/1002
+""")
+        gh.chmod(0o755)
+        args = ["node", str(HELPER), "publish", "--manifest-url", self.fx.manifest_url,
+                "--target-phala-cvm", CVM_UUID, "--test-phala-api-url", self.fx.origin,
+                "--expect-instance-id", INSTANCE, "--reference", str(REFERENCE_PATH),
+                "--commit", "2" * 40, "--malibu-repo", str(self.tmp / "malibu"),
+                "--app-compose-verifier", str(verifier), "--test-app-compose-verifier", str(verifier),
+                "--test-signer-pins", pins, "--gh-bin", str(gh),
+                "--live-timeout", "2", "--poll-interval", "1",
+                *self.fx.helper_keys()]
+        env = {**os.environ, "HOME": str(self.tmp), "PHALA_CLOUD_API_KEY": self.api_key,
+               "MALIBU_RELEASE_SIGNING_KEY_FILE": str(self.fx.release_key)}
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(proc.returncode, 12, proc.stderr + proc.stdout)
+        self.assertIn("poll: deny list:", proc.stdout + proc.stderr)
+
+    def test_publish_rejects_regressed_denylist_version_after_manifest_live(self) -> None:
+        self.fx.publish([release("ab" * 32)])
+        origin = fake_malibu(self.fx, self.tmp)
+        verifier, pins = publish_stubs(self.tmp, 0, STUB_SIGNER)
+        gh = self.tmp / "gh_regress_deny"
+        # Initial fixture deny list is version 2; after merge, serve validly signed version 1!
+        gh.write_text(f"""#!/usr/bin/env bash
+head=""; while [[ $# -gt 0 ]]; do [[ "$1" == --head ]] && head="$2"; shift; done
+for f in {MANIFEST} {MANIFEST}.sig; do
+  git --git-dir="{origin}" show "$head:public/.well-known/$f" > "{self.fx.www}/$f"
+done
+node -e "
+const crypto = require('node:crypto'), fs = require('node:fs');
+const body = Buffer.from(JSON.stringify({{version: 1, issued_at: '2026-12-24T00:00:00Z', revoked: []}}));
+fs.writeFileSync('{self.fx.www}/malibu-enclave-denylist.json', body);
+fs.writeFileSync('{self.fx.www}/malibu-enclave-denylist.json.sig', crypto.sign(null, body, crypto.createPrivateKey(fs.readFileSync('{self.fx.deny_key}'))));
+"
+echo https://github.com/MalibuAI/malibu/pull/1004
+""")
+        gh.chmod(0o755)
+        args = ["node", str(HELPER), "publish", "--manifest-url", self.fx.manifest_url,
+                "--target-phala-cvm", CVM_UUID, "--test-phala-api-url", self.fx.origin,
+                "--expect-instance-id", INSTANCE, "--reference", str(REFERENCE_PATH),
+                "--commit", "2" * 40, "--malibu-repo", str(self.tmp / "malibu"),
+                "--app-compose-verifier", str(verifier), "--test-app-compose-verifier", str(verifier),
+                "--test-signer-pins", pins, "--gh-bin", str(gh),
+                "--live-timeout", "2", "--poll-interval", "1",
+                *self.fx.helper_keys()]
+        env = {**os.environ, "HOME": str(self.tmp), "PHALA_CLOUD_API_KEY": self.api_key,
+               "MALIBU_RELEASE_SIGNING_KEY_FILE": str(self.fx.release_key)}
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(proc.returncode, 12, proc.stderr + proc.stdout)
+        self.assertIn("deny list version regressed from v2 to v1", proc.stdout + proc.stderr)
 
 
 class HelperPublishTest(unittest.TestCase):

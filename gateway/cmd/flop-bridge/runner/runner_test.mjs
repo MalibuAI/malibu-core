@@ -2307,6 +2307,7 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
     let failNextTurn = false;
     let lastOpenCfg = null;
     let onTurnStart = null;
+    let onOpen = null;
     let clock = 1_000_000;
     const channelBytes = new Uint8Array(32).fill(0x22);
     const root0 = new Uint8Array(32).fill(0xaa);
@@ -2329,6 +2330,11 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
           open: async (openCfg) => {
             opened += 1;
             lastOpenCfg = openCfg;
+            if (onOpen) {
+              const hook = onOpen;
+              onOpen = null;
+              await hook();
+            }
             return {
               turn: async (env, opts) => {
                 turnCalls.push({ env, opts });
@@ -2549,6 +2555,29 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
     assert.equal(opened, 5);
     assert.equal(closed, 5);
 
+    // Cancel arriving during openPooledSession closes the entry without running a warmup turn.
+    const turnsBeforeOpenCancel = turnCalls.length;
+    onOpen = async () => {
+      worker.markQueued(11);
+      assert.equal(worker.cancelTurn(11), true);
+    };
+    const pOpenCanceled = await worker.handle({
+      id: 11,
+      op: "prewarm",
+      miner: "5M5",
+      endpoint: "https://miner-f.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 256,
+    });
+    assert.equal(pOpenCanceled.ok, false);
+    assert.equal(pOpenCanceled.code, "timeout");
+    assert.equal(pOpenCanceled.failoverMiner, true);
+    assert.equal(pOpenCanceled.pool_active_sessions, 0);
+    assert.equal(turnCalls.length, turnsBeforeOpenCancel);
+    assert.equal(opened, 6);
+    assert.equal(closed, 6);
+
     await worker.handle({ id: 9, op: "shutdown" });
 
     // maxTurnsPerSession < 2 rejects op:prewarm cleanly without opening a session.
@@ -2583,7 +2612,7 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
     assert.equal(rejected.failoverMiner, false);
     assert.match(rejected.message, /max_turns_per_session >= 2/);
     assert.equal(rejected.pool_active_sessions, 0);
-    assert.equal(opened, 5);
+    assert.equal(opened, 6);
     await smallWorker.handle({ id: 3, op: "shutdown" });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

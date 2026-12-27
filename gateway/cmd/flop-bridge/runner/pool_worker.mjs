@@ -476,6 +476,11 @@ export function createPoolWorker(deps = {}) {
       throw new PoolStopError("timeout", "prewarm canceled before opening session", true);
     }
     entry = await openPooledSession(msg);
+    if (canceledIds.delete(msg.id)) {
+      queuedIds.delete(msg.id);
+      await closeEntry(key);
+      throw new PoolStopError("timeout", "prewarm canceled before warmup turn", true);
+    }
     const warmupChat = sanitizeChatPayload(
       { model: msg.model, messages: [{ role: "user", content: "ok" }], max_tokens: 1, temperature: 0 },
       msg.model,

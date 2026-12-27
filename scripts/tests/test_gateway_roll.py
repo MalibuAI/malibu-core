@@ -651,6 +651,132 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
             self.assertIn("-promote-dry-run", dry.stdout)
             self.assertIn("schema_rollback_safe=true", dry.stdout)
 
+    def test_preflight_requires_the_same_relay_buyer_ref(self) -> None:
+        secret_a = "0123456789abcdef" * 4
+        secret_b = "fedcba9876543210" * 4
+        base = "https://relay.example/_relay/video"
+
+        def run(standby_vals: dict[str, str], prod_vals: dict[str, str]) -> subprocess.CompletedProcess:
+            with tempfile.TemporaryDirectory() as tmp:
+                td = Path(tmp)
+                files = {}
+                for role, vals in (("standby", standby_vals), ("prod", prod_vals)):
+                    f = td / f"env.{role}"
+                    _make_fake_env(REPO_ROOT / "deploy" / "tee" / f"docker-compose.{role}.yaml", f)
+                    text = f.read_text(encoding="utf-8")
+                    for k, v in vals.items():
+                        text = re.sub(rf"^{k}=.*$", f"{k}={v}", text, flags=re.M)
+                    f.write_text(text, encoding="utf-8")
+                    files[role] = f
+                return subprocess.run(
+                    ["bash", str(SCRIPT), "--mode", "preflight", "--skip-public-check",
+                     "--standby-env", str(files["standby"]), "--prod-env", str(files["prod"])],
+                    capture_output=True, text=True, timeout=120,
+                    env={**os.environ, **_NO_KEY_ENV, "PATH": _stand_in_policy_path(td)},
+                )
+
+        same = {"MALIBU_RELAY_BUYER_REF_SECRET": secret_a, "MALIBU_RELAY_BASE_URLS": base}
+        proc = run(same, {**same, "MALIBU_RELAY_BASE_URLS": base + "/"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("secret fingerprint 98240764", proc.stdout)
+        out = proc.stdout + proc.stderr
+        self.assertNotIn(secret_a, out)
+        for standby_vals, prod_vals, want in (
+            (same, {**same, "MALIBU_RELAY_BUYER_REF_SECRET": secret_b}, "differs between the gateway env files"),
+            (same, {"MALIBU_RELAY_BUYER_REF_SECRET": "", "MALIBU_RELAY_BASE_URLS": base}, "set in some gateway env files but not all"),
+            (same, {**same, "MALIBU_RELAY_BASE_URLS": "https://relay2.example/_relay/video"}, "MALIBU_RELAY_BASE_URLS: differs"),
+        ):
+            with self.subTest(want=want):
+                proc = run(standby_vals, prod_vals)
+                out = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, out)
+                self.assertIn(want, out)
+                self.assertIn("must carry the same MALIBU_RELAY_BUYER_REF_SECRET", out)
+                self.assertNotIn(secret_a, out)
+                self.assertNotIn(secret_b, out)
+
+    def test_deploy_modes_compare_the_relay_buyer_ref_with_the_peer_env(self) -> None:
+        secret_a = "0123456789abcdef" * 4
+        secret_b = "fedcba9876543210" * 4
+        base = "https://relay.example/_relay/video"
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            path = _stand_in_policy_path(td)
+            log_file = td / "phala.log"
+            stub = td / "phala-stub"
+            stub.write_text(f"#!/usr/bin/env bash\nprintf 'ARGS=%s\\n' \"$*\" >> \"{log_file}\"\n", encoding="utf-8")
+            stub.chmod(0o755)
+
+            def env_file(name: str, role: str, vals: dict[str, str]) -> Path:
+                f = td / name
+                _make_fake_env(REPO_ROOT / "deploy" / "tee" / f"docker-compose.{role}.yaml", f)
+                text = f.read_text(encoding="utf-8")
+                for k, v in vals.items():
+                    text = re.sub(rf"^{k}=.*$", f"{k}={v}", text, flags=re.M)
+                f.write_text(text, encoding="utf-8")
+                return f
+
+            same = {"MALIBU_RELAY_BUYER_REF_SECRET": secret_a, "MALIBU_RELAY_BASE_URLS": base}
+            prod_a = env_file("a.env.prod", "prod", same)
+            prod_a2 = env_file("b.env.prod", "prod", same)
+            prod_b = env_file("c.env.prod", "prod", {**same, "MALIBU_RELAY_BUYER_REF_SECRET": secret_b})
+            prod_empty = env_file("d.env.prod", "prod", {})
+            standby_a = env_file("a.env.standby", "standby", same)
+            standby_b = env_file("b.env.standby", "standby", {**same, "MALIBU_RELAY_BUYER_REF_SECRET": secret_b})
+            # Outside the strict env syntax: a colon line hiding another
+            # secret, and an open quote hiding a line.
+            prod_colon = env_file("e.env.prod", "prod", {"MALIBU_RELAY_BUYER_REF_SECRET": ""})
+            prod_colon.write_text(prod_colon.read_text(encoding="utf-8") + f"MALIBU_RELAY_BUYER_REF_SECRET: {secret_b}\n", encoding="utf-8")
+            peer_hide = env_file("f.env.prod", "prod", same)
+            peer_hide.write_text(peer_hide.read_text(encoding="utf-8") + f'NOTE="x\nMALIBU_RELAY_BUYER_REF_SECRET={secret_b}\n"\n',
+                                 encoding="utf-8")
+
+            def run(mode: str, *args: str) -> subprocess.CompletedProcess:
+                if log_file.exists():
+                    log_file.unlink()
+                extra = (["--prod-cvm-id", "cvm-prod-12345", "--allow-unlisted-compose-hash"] if mode == "deploy-prod"
+                         else ["--standby-cvm-id", "cvm-standby-12345"])
+                return subprocess.run(["bash", str(SCRIPT), "--mode", mode, "--phala-bin", str(stub), *extra, *args],
+                                      capture_output=True, text=True, timeout=120,
+                                      env={**os.environ, **_NO_KEY_ENV, "PATH": path})
+
+            refused = (
+                ("deploy-prod", ["--prod-env", str(prod_a)], "give --peer-env"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_b)], "differs between the gateway env files"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_empty)], "set in some gateway env files but not all"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_a2), "--standby-env", str(standby_b)],
+                 "differs between the gateway env files"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_a)], "--peer-env is the same file"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(td / "." / "a.env.prod")], "--peer-env is the same file"),
+                ("deploy-prod", ["--prod-env", str(prod_colon)], "not a KEY=VALUE line"),
+                ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(peer_hide)], "quote not closed on the same line"),
+                ("deploy-standby", ["--standby-env", str(standby_a)], "give --peer-env"),
+                ("deploy-standby", ["--standby-env", str(standby_a), "--peer-env", str(prod_b)], "differs between the gateway env files"),
+            )
+            for mode, args, want in refused:
+                with self.subTest(mode=mode, want=want, n=len(args)):
+                    proc = run(mode, *args)
+                    out = proc.stdout + proc.stderr
+                    self.assertNotEqual(proc.returncode, 0, out)
+                    self.assertIn(want, out)
+                    self.assertFalse(log_file.exists(), "nothing may be deployed")
+                    self.assertNotIn(secret_a, out)
+                    self.assertNotIn(secret_b, out)
+
+            # Matching peer env: compared, fingerprint printed, deployed.
+            for mode, args in (("deploy-standby", ["--standby-env", str(standby_a), "--peer-env", str(prod_a)]),
+                               ("deploy-prod", ["--prod-env", str(prod_a), "--peer-env", str(prod_a2)])):
+                with self.subTest(mode=mode, ok=True):
+                    proc = run(mode, *args)
+                    out = proc.stdout + proc.stderr
+                    self.assertIn("secret fingerprint 98240764 in 2 env files", out)
+                    self.assertTrue(log_file.exists(), out)
+                    self.assertNotIn(secret_a, out)
+            # No relay values: no peer env needed.
+            proc = run("deploy-prod", "--prod-env", str(prod_empty))
+            self.assertNotIn("give --peer-env", proc.stdout + proc.stderr)
+            self.assertTrue(log_file.exists(), proc.stdout + proc.stderr)
+
     def test_bash_syntax(self) -> None:
         proc = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)

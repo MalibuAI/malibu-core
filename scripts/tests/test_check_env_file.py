@@ -1,7 +1,13 @@
 import base64
+import contextlib
 import hashlib
 import importlib.util
+import io
+import json
+import os
 import pathlib
+import random
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -26,7 +32,8 @@ class CheckEnvFileTest(unittest.TestCase):
     def test_url_needs_host_no_userinfo(self):
         for bad in ("https://<worker-url>/x", "https://", "https://u:p@h.test/x", "https://h.test/x#f"):
             _, errs = mod.check(COMPOSE, f"FOO=1\nMALIBU_SUPPORT_AGENT_TOKEN={TOK}\nMALIBU_SUPPORT_WEBHOOK_URL={bad}\n")
-            self.assertEqual(len(errs), 1, bad)
+            # "#f" also reads differently for the deploy tooling (it cuts at #).
+            self.assertEqual(len(errs), 2 if "#" in bad else 1, bad)
 
     def test_inline_comment_and_other_required_forms(self):
         compose = "a: ${FOO:?}\nb: ${BAR?must set}\nc: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}\n"
@@ -210,6 +217,246 @@ class CheckEnvFileTest(unittest.TestCase):
         for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml",
                      "deploy/tee/docker-compose.staging.yaml"):
             self.assertIn("${COORDINATOR_PAYOUT_TOKEN:-}", (ROOT / path).read_text(), path)
+
+    def test_optional_relay_buyer_ref(self):
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        hexsecret = "0123456789abcdef" * 4
+        b64secret = "Zm9vYmFyYmF6cXV4LXRlc3Qtb25seS1zZWNyZXQtdjE"  # 43 base64url chars
+        base = "https://relay.example/_relay/video"
+        secret_msg = ("MALIBU_RELAY_BUYER_REF_SECRET: the TEE rule is 64 hex characters or at least 43 base64url "
+                      "characters, stricter than the gateway's own check; generate one with openssl rand -hex 32")
+
+        def errs_for(env):
+            return mod.check(compose, env)[1]
+
+        self.assertEqual(errs_for("MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET=\n"), [])
+        for secret in (hexsecret, hexsecret.upper(), b64secret):
+            self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS={base}, https://relay2.example/_relay/video\n"
+                                      f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\n"), [], secret)
+        self.assertEqual(errs_for("MALIBU_RELAY_BUYER_REF_SECRET=\n"),
+                         ["MALIBU_RELAY_BASE_URLS: missing (keep the name in the env file; an empty value is allowed)"])
+        self.assertEqual(errs_for("MALIBU_RELAY_BASE_URLS=\n"),
+                         ["MALIBU_RELAY_BUYER_REF_SECRET: missing (keep the name in the env file; an empty value is allowed)"])
+        for bad in ("http://relay.example/_relay/video", base + "?k=1", "https://u:p@relay.example/x", "relay.example/x"):
+            errs = errs_for(f"MALIBU_RELAY_BASE_URLS={base},{bad}\nMALIBU_RELAY_BUYER_REF_SECRET=\n")
+            self.assertEqual(errs, ["MALIBU_RELAY_BASE_URLS: entry 2 must be an absolute https URL without userinfo, query or fragment"], bad)
+        # Duplicates after the gateway's normalization stop it from booting.
+        for dup in (base + "/", "HTTPS://Relay.Example:443/_relay/video"):
+            self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS={base},{dup}\nMALIBU_RELAY_BUYER_REF_SECRET=\n"),
+                             ["MALIBU_RELAY_BASE_URLS: entry 2 repeats an earlier base (after normalization); the gateway refuses to start"], dup)
+        # Valid random hex is accepted (no entropy heuristic); other shapes are not.
+        for bad in ("0" * 64, hexsecret[:42] + "+", b64secret[:42], b64secret + "=", "a b" * 22,
+                    "'" + hexsecret + " '"):
+            self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={bad}\n"), [secret_msg], bad)
+        errs = errs_for(f"MALIBU_ROUTER_API_KEY={hexsecret}\nMALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={hexsecret}\n")
+        self.assertEqual(errs, ["MALIBU_RELAY_BUYER_REF_SECRET: must differ from MALIBU_ROUTER_API_KEY"])
+        self.assertFalse(any(hexsecret in e for e in errs))
+        # buyer_ref: true in the models fragment needs both values.
+        frag = base64.b64encode(b"  video_models:\n    - id: org/vid\n      buyer_ref: true\n").decode()
+        need = ("ROUTER_BACKEND_MODELS_YAML_B64: a video model sets buyer_ref: true, so MALIBU_RELAY_BASE_URLS and "
+                "MALIBU_RELAY_BUYER_REF_SECRET must both be set and valid; the gateway refuses to start otherwise")
+        self.assertEqual(errs_for(f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={hexsecret}\n"), [need])
+        self.assertEqual(errs_for(f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS={base}\nMALIBU_RELAY_BUYER_REF_SECRET=\n"), [need])
+        self.assertEqual(errs_for(f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS={base}\nMALIBU_RELAY_BUYER_REF_SECRET={hexsecret}\n"), [])
+        # Not checked when the compose file has no such reference.
+        self.assertEqual(mod.check("A: ${A:?required}\n", "A=1\n")[1], [])
+        for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml"):
+            text = (ROOT / path).read_text()
+            self.assertIn("${MALIBU_RELAY_BASE_URLS:-}", text, path)
+            self.assertIn("${MALIBU_RELAY_BUYER_REF_SECRET:-}", text, path)
+            self.assertIn("grep -Eq 'video_relay_base_urls|video_buyer_ref_secret' /tmp/models.yaml", text, path)
+
+    def test_relay_buyer_ref_fragment_base_must_be_listed(self):
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        secret = "0123456789abcdef" * 4
+        base = "https://relay.example/_relay/video"
+        listed = f"MALIBU_RELAY_BASE_URLS={base}\nMALIBU_RELAY_BUYER_REF_SECRET={secret}\n"
+        not_listed = ["ROUTER_BACKEND_MODELS_YAML_B64: buyer_ref model 1 has a base_url that is not in "
+                      "MALIBU_RELAY_BASE_URLS; the gateway refuses to start"]
+
+        def errs(fragment, extra=""):
+            frag = base64.b64encode(fragment.encode()).decode()
+            return mod.check(compose, f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\n{listed}{extra}")[1]
+
+        block = "  video_models:\n    - id: org/vid\n      base_url: {b}\n      buyer_ref: true\n"
+        self.assertEqual(errs(block.format(b=base + "/")), [])
+        self.assertEqual(errs(block.format(b="https://other.example/_relay/video")), not_listed)
+        # No base_url: the model uses router_backend.base_url.
+        nobase = "  video_models:\n    - id: org/vid\n      buyer_ref: true\n"
+        self.assertEqual(errs(nobase, f"ROUTER_BACKEND_BASE_URL={base}\n"), [])
+        self.assertEqual(errs(nobase, "ROUTER_BACKEND_BASE_URL=https://router.example\n"), not_listed)
+        # buyer_ref false or absent is not checked.
+        self.assertEqual(errs(block.format(b="https://other.example/x").replace("true", "false")), [])
+        self.assertEqual(errs(block.format(b="https://other.example/_relay/video").replace("true", '"true"')), not_listed)
+        flow = "  video_models:\n    - {id: org/vid, base_url: https://other.example/_relay/video, buyer_ref: true}\n"
+        if mod.yaml is not None:
+            self.assertEqual(errs(flow), not_listed)
+        # Either way, a flow-style buyer_ref still needs both values.
+        frag = base64.b64encode(flow.encode()).decode()
+        self.assertTrue(mod.check(compose, f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS=\n"
+                                           f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\n")[1])
+
+    def test_relay_base_shared_vectors(self):
+        # The same cases as the gateway's TestVideoRelayBaseSharedVectors.
+        path = pathlib.Path(__file__).resolve().parents[2] / "gateway/internal/config/testdata/relay_base_vectors.json"
+        vectors = json.loads(path.read_text(encoding="utf-8"))["vectors"]
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        for v in vectors:
+            with self.subTest(url=v["url"]):
+                self.assertFalse(v["tee"] and not v["gateway"], "the TEE checker may not accept what the gateway refuses")
+                env = f"MALIBU_RELAY_BASE_URLS={v['url'].strip()}\nMALIBU_RELAY_BUYER_REF_SECRET=\n"
+                self.assertEqual(mod.check(compose, env)[1] == [], v["tee"])
+                if v["tee"] and v.get("normalized"):
+                    self.assertEqual(mod._normalize_video_base(v["url"]), v["normalized"])
+
+    def test_same_relay_ref_quoting(self):
+        # Compose strips one pair of quotes, so a quoted and an unquoted
+        # secret are the same bytes at the gateway: same fingerprint, no error.
+        secret = "test-only-buyer-ref-secret-0123456789abcdef"
+        base = "https://relay.example/_relay/video"
+        plain = f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\nMALIBU_RELAY_BASE_URLS={base}\n"
+        for quoted in (f'MALIBU_RELAY_BUYER_REF_SECRET="{secret}"\nMALIBU_RELAY_BASE_URLS="{base}"\n',
+                       f"MALIBU_RELAY_BUYER_REF_SECRET='{secret}'\nMALIBU_RELAY_BASE_URLS='{base}'\n"):
+            with self.subTest(quoted=quoted[:32]):
+                self.assertEqual(mod.check_same_relay_ref([plain, quoted]), ("8221b6af", []))
+                self.assertEqual(mod.check_same_relay_ref([quoted, plain]), ("8221b6af", []))
+        # The per-file check reads the same value.
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        hexsecret = "0123456789abcdef" * 4
+        self.assertEqual(mod.check(compose, f'MALIBU_RELAY_BUYER_REF_SECRET="{hexsecret}"\nMALIBU_RELAY_BASE_URLS="{base}"\n')[1], [])
+
+    def test_env_syntax_strict_subset(self):
+        a = "0123456789abcdef" * 4
+        b = "fedcba9876543210" * 4
+        S = "MALIBU_RELAY_BUYER_REF_SECRET"
+        base = "MALIBU_RELAY_BASE_URLS=https://relay.example\n"
+        refused = {
+            "colon line after the value": f"{base}{S}={a}\n{S}: {b}\n",
+            "colon line only": f"{base}{S}: {b}\n",
+            "form feed": f"{base}{S}={a}\fX=1\n",
+            "vertical tab": f"{base}{S}={a}\vX=1\n",
+            "NEL": f"{base}{S}={a}\x85X=1\n",
+            "line separator": f"{base}{S}={a}\u2028X=1\n",
+            "stray CR": f"{base}{S}={a}\rX=1\n",
+            "backtick": f"{base}{S}=`{a}`\n",
+            "open quote hides a line": f'{base}{S}={a}\nNOTE="x\n{S}={b}\n"\n',
+            "unterminated quote": f'{base}{S}="{a}\n',
+            "duplicate key": f"{base}{S}={b}\n{S}={a}\n",
+            "duplicate after export": f"{base}{S}={b}\nexport {S}={a}\n",
+            # The deploy tooling reads these differently from the checker.
+            "single-quoted backslash swallows lines": f"NOTE='C:\\tmp\\'\n{base}{S}={a}\nEND=\\''\n",
+            "double-quoted backslash": f'NOTE="C:\\tmp\\"\n{base}{S}={a}\nEND=\\""\n',
+            "byte order mark before a quote": f"NOTE=\ufeff'x\n{base}{S}={a}\nEND='\n",
+            "hash without a space": f"{base}{S}={a}#c\n",
+            "quoted value then comment": f'{base}{S}="{a}" # c\n',
+            "newline escape in double quotes": f'{base}{S}={a}\nNOTE="x\\ny"\n',
+        }
+        for name, text in refused.items():
+            with self.subTest(name=name):
+                errs = mod.env_syntax_errors(text)
+                self.assertTrue(errs, name)
+                self.assertFalse(any(a in e or b in e for e in errs))
+                # Every entry point refuses it: per-file check, comparison, --sets-relay-ref.
+                self.assertTrue(mod.check("", text)[1])
+                fp, cerrs = mod.check_same_relay_ref([text, f"{base}{S}={a}\n"])
+                self.assertIsNone(fp)
+                self.assertTrue(cerrs)
+                self.assertFalse(any(a in e or b in e for e in cerrs))
+                with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False, encoding="utf-8", newline="") as f:
+                    f.write(text)
+                try:
+                    out = io.StringIO()
+                    with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+                        self.assertEqual(mod.main(["x", "--sets-relay-ref", f.name]), 2)
+                    self.assertNotIn(a, out.getvalue())
+                    self.assertNotIn(b, out.getvalue())
+                finally:
+                    os.unlink(f.name)
+        accepted = {
+            "plain": f"{base}{S}={a}\n",
+            "CRLF everywhere": f"{base}{S}={a}\n".replace("\n", "\r\n"),
+            "export and tab": f"{base}export\t{S}={a}\n",
+            "comment and blank": f"# note\n\n{base}{S}='{a}'\n",
+            "spaces around": f"{base}  {S} = {a}  \n",
+        }
+        for name, text in accepted.items():
+            with self.subTest(name=name):
+                self.assertEqual(mod.env_syntax_errors(text), [])
+        # An empty value plus a colon line is refused, not "not set".
+        hidden = f"{base.replace('https://relay.example', '')}{S}=\n{S}: {b}\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False, encoding="utf-8") as f:
+            f.write(hidden)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mod.main(["x", "--sets-relay-ref", f.name]), 2)
+        finally:
+            os.unlink(f.name)
+
+    def test_dotenv_port_agrees_on_accepted_files(self):
+        # Seeded property test: random env files built from the characters
+        # where the two readers can differ. Every file the checker accepts
+        # reads the same under both; the check refuses the rest.
+        rng = random.Random(642)
+        pieces = ["K", "OTHER", "export ", " ", "\t", "=", ":", "'", '"', "`", "\\", "#", " #", "\\n", "\n", "\r\n",
+                  "\ufeff", "\x0c", "abc", "0123456789abcdef" * 4, "-", "."]
+        accepted = 0
+        for _ in range(4000):
+            text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+            if not mod.env_syntax_errors(text):
+                accepted += 1
+                self.assertEqual(mod.parse_env(text), mod.dotenv_parse(text), repr(text))
+        self.assertGreater(accepted, 100)
+
+    def test_dotenv_port_reference_cases(self):
+        # Values the deploy tooling's reader produces (dotenv v16 parse()).
+        for text, want in (
+            ("K=v\n", {"K": "v"}),
+            ("export K=v # c\n", {"K": "v"}),
+            ("K=v#c\n", {"K": "v"}),
+            ('K="a\\nb"\n', {"K": "a\nb"}),
+            ("K='a\\nb'\n", {"K": "a\\nb"}),
+            ("K: v\n", {"K": "v"}),
+            ("K='a\\'\nX=1\nE=\\''\n", {"K": "a\\'\nX=1\nE=\\'"}),
+            ("\ufeffK=v\n", {"K": "v"}),
+            ("K=  v  \r\nJ=w\r\n", {"K": "v", "J": "w"}),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(mod.dotenv_parse(text), want)
+
+    def test_same_relay_ref_applies_the_secret_rule(self):
+        base = "MALIBU_RELAY_BASE_URLS=https://relay.example\n"
+        weak = "MALIBU_RELAY_BUYER_REF_SECRET=" + "a" * 64 + "\n"
+        fp, errs = mod.check_same_relay_ref([base + weak, base + weak])
+        self.assertIsNone(fp)
+        self.assertTrue(any("TEE rule" in e for e in errs))
+        self.assertFalse(any("a" * 64 in e for e in errs))
+
+    def test_same_relay_ref(self):
+        secret = "test-only-buyer-ref-secret-0123456789abcdef"
+        base = "https://relay.example/_relay/video"
+        a = f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\nMALIBU_RELAY_BASE_URLS={base}\n"
+        # The gateway's fingerprint of this secret (pinned in the Go tests too).
+        self.assertEqual(mod.relay_ref_fingerprint(secret), "8221b6af")
+        self.assertEqual(mod.check_same_relay_ref([a, a.replace(base, base.upper().replace("/_RELAY/VIDEO", "/_relay/video") + "/")]), ("8221b6af", []))
+        self.assertEqual(mod.check_same_relay_ref(["X=1\n", "MALIBU_RELAY_BUYER_REF_SECRET=\n"]), (None, []))
+        fp, errs = mod.check_same_relay_ref([a, a.replace(secret, secret[:-1] + "0")])
+        self.assertIsNone(fp)
+        self.assertEqual(errs, ["MALIBU_RELAY_BUYER_REF_SECRET: differs between the gateway env files; every gateway must use the same value"])
+        _, errs = mod.check_same_relay_ref([a, f"MALIBU_RELAY_BASE_URLS={base}\n"])
+        self.assertEqual(errs, ["MALIBU_RELAY_BUYER_REF_SECRET: set in some gateway env files but not all; every gateway must use the same value"])
+        _, errs = mod.check_same_relay_ref([a, a.replace(base, base + ",https://relay2.example/_relay/video")])
+        self.assertEqual(errs, ["MALIBU_RELAY_BASE_URLS: differs between the gateway env files"])
+        self.assertFalse(any(secret in e for e in errs))
+
+    def test_models_fragment_refuses_relay_buyer_ref_keys(self):
+        for key in mod.RELAY_FRAGMENT_KEYS:
+            frag = base64.b64encode(f"  {key}: x\n".encode()).decode()
+            errs = mod.check_models_fragment({"ROUTER_BACKEND_MODELS_YAML_B64": frag})
+            self.assertEqual(errs, [f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the TEE env is its only source); config-init refuses it"])
 
     def test_models_fragment_drops_auto_routing_enabled_before_char_rules(self):
         frag = "  auto_routing_enabled: false # !\n  models:\n    - id: sample\n"

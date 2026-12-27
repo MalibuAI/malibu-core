@@ -315,6 +315,82 @@ state: an operator change through `/admin/kill-switch` is persisted in
 setting for wallet sign-in (`/v1/auth/wallet/challenge` + `/verify`) in
 `gateway/internal/config`.
 
+## Relay video buyer reference (prod and standby)
+
+The prod and standby gateways take two optional values (`${NAME:-}`,
+SPEC-006-R033 item 13). Both names must ALWAYS be in every gateway env file
+(each CVM's `.env.prod`, and any `.env.standby`; empty is allowed); `check_env_file.py` and
+`verify_app_compose.py` require them. The TEE takes them from the env only:
+config-init refuses `video_relay_base_urls` and `video_buyer_ref_secret` in
+`ROUTER_BACKEND_MODELS_YAML_B64`.
+
+- `MALIBU_RELAY_BASE_URLS`: comma-separated relay video bases, each the exact
+  `base_url` of the video models served by a relay (for example
+  `https://<relay-host>/_relay/video`), each listed once. Only an exact
+  scheme, host and path match makes a model a relay target. The TEE rule is
+  https only; the gateway itself also accepts http on a loopback host, for
+  local runs.
+- `MALIBU_RELAY_BUYER_REF_SECRET`: the buyer reference key. The TEE rule is
+  64 hex characters (`openssl rand -hex 32`) or at least 43 base64url
+  characters, with no whitespace, distinct from every other value. This is
+  stricter on purpose than the gateway's own check (at least 32 bytes), so a
+  typed password is refused at preflight. It never leaves the gateway.
+
+**The same secret on both CVMs.** Both gateway CVMs MUST carry the same
+`MALIBU_RELAY_BUYER_REF_SECRET`: with two values, one account gets two
+references and twice its per-buyer allowance at the relay. The same goes for
+`MALIBU_RELAY_BASE_URLS`. With both CVMs on `docker-compose.prod.yaml`, that
+means the two `.env.prod` files. The TEE discards gateway logs, so
+`gateway-roll.sh` checks it with `check_env_file.py --same-relay-ref`
+(secrets compared by digest, relay bases after normalization; it fails if
+they differ or if only some files set the secret):
+
+- `--mode deploy-prod` and `--mode deploy-standby` need `--peer-env <the
+  other CVM's env file>` whenever the env being deployed sets either value,
+  and compare the two (plus `--standby-env` in `deploy-prod`, if given)
+  before anything is deployed. `--peer-env` may not be the deployed file
+  itself;
+- every mode given two or more env files (`--standby-env`, `--prod-env`,
+  `--former-primary-standby-env`, `--peer-env`) compares them: `preflight`,
+  `roll`, `rollback` and `switch` included.
+
+It prints only the secret's fingerprint (8 hex digits, not secret); record
+it with the rollout. Every env file it reads, `--peer-env` included, must
+stay within a strict syntax that the deploy tooling reads the same way:
+`KEY=VALUE` lines (optionally `export KEY=VALUE`), comments and blank lines;
+no `KEY: VALUE` lines, control characters (U+FEFF included), backticks,
+multi-line quoted values, backslashes in quoted values or repeated keys.
+The checker also reads each file with a port of the deploy tooling's own
+reader (the dotenv parser of the phala CLI) and refuses the file when the
+two disagree on any key or value, for example `K=v#c`, `K="v" # c` or a
+`\n` in double quotes; write such values as plain `KEY=VALUE`. The
+fingerprint and the comparison use the values the deploy tooling delivers. Rotate the secret in both files in one roll. Rotation gives every account a new
+reference, which resets the relay's per-buyer history.
+
+While either value is empty, no reference is sent and start frames to relay
+models are refused (`503 video_start_frame_unavailable`); text-to-video keeps
+working. Set `buyer_ref: true` on a relay video model in the models fragment
+to make a missing value a startup error instead (`check_env_file.py` then
+requires both values and that the model's `base_url` is listed). The
+preflight reads the models fragment with PyYAML when it is installed (CI and
+`requirements-check.txt` install it); without it, a flow-style entry such as
+`{id: x, buyer_ref: true}` still needs both values, but its base is not
+checked, so the gateway's own startup check is the backstop.
+
+**Rollback** to a gateway without this feature, in this order:
+
+1. Start from each CVM's current env file (its `.env.prod`, or
+   `.env.standby` where one is used), not older copies, so model changes made
+   since are kept.
+2. In their models fragment, set `input_reference: false` on every
+   relay-backed video model and drop any `buyer_ref` keys (an older gateway
+   refuses unknown keys), so no start frame reaches a relay without the
+   reference.
+3. Remove the `MALIBU_RELAY_BASE_URLS` and `MALIBU_RELAY_BUYER_REF_SECRET`
+   lines (an older compose file does not list them in `allowed_envs`), and
+   confirm that the previous compose hash is still authorized.
+4. Roll back (standby first, then the primary).
+
 ## Port policy and deploy
 
 `phala.toml` declares `restrict_mode = true` with two ports:
@@ -872,8 +948,10 @@ Then deploy, one CVM at a time. In the env file of **each** CVM add
 `docker login` and pull the private image with the values read from that
 env file before deploying it.
 
-1. `gateway-roll.sh --mode deploy-prod` onto the CVM that is the standby. Wait
-   until its replication status is verified again.
+1. `gateway-roll.sh --mode deploy-prod` onto the CVM that is the standby,
+   with `--peer-env <the other CVM's .env.prod>` when the env sets a relay
+   buyer reference value (see "Relay video buyer reference"). Wait until its
+   replication status is verified again.
 2. `--mode switch`, at a time when few long answers run (`running_answers` in
    the primary's status). The status says nothing about tee-router, and the
    standby has no public listener, so a tee-router that cannot start or cannot
@@ -887,7 +965,8 @@ env file before deploying it.
    again, which can take about an hour while long answers end there.
 4. Let it run for a while before step 5. The way back to the old file by a
    switch ends there.
-5. `--mode deploy-prod` onto the other CVM, which is the standby now.
+5. `--mode deploy-prod` onto the other CVM, which is the standby now (again
+   with `--peer-env`, now the first CVM's `.env.prod`).
 6. Once its status is verified, `--mode switch` to it as well and repeat the
    sealed request: it has its own env file, and a fault in it would otherwise
    show only at the next failover. If it fails, switch back to the CVM that
@@ -1052,7 +1131,9 @@ databases and C1 TLS storage directly under the production compose file.
   - *Deploy a release:* `--mode deploy-prod` onto the standby CVM, wait until
     its status is verified again, publish its release (below), `--mode
     switch`, then `--mode deploy-prod` onto the other CVM, which is the
-    standby now. Never deploy onto the CVM that serves.
+    standby now. Never deploy onto the CVM that serves. Each `deploy-prod`
+    takes `--peer-env <the other CVM's env file>` when relay buyer reference
+    values are set.
   - *Enclave release manifest gate:* pinned Malibu apps stop chatting with
     an enclave whose `compose_hash` and confinement hash are not listed in
     the signed `https://malibu.tech/.well-known/malibu-enclave-releases.json`,

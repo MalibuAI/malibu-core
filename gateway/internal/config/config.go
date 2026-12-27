@@ -125,6 +125,20 @@ type RouterBackendConfig struct {
 	// VideoInputReferenceMaxTotalBytes caps the memory all held start
 	// frames may use together (default 64 MiB, at most 128 MiB).
 	VideoInputReferenceMaxTotalBytes int64 `yaml:"video_input_reference_max_total_bytes,omitempty" json:"video_input_reference_max_total_bytes,omitempty"`
+	// VideoInputReferenceMaxDimension caps a start frame's width and height
+	// in pixels (default 4096, at most 8192), read from the image header on
+	// upload.
+	VideoInputReferenceMaxDimension int `yaml:"video_input_reference_max_dimension,omitempty" json:"video_input_reference_max_dimension,omitempty"`
+	// VideoRelayBaseURLs lists the upstream video bases that are Malibu
+	// relay facades. A video model whose effective base_url, normalized
+	// with NormalizeVideoBaseURL, equals one of them exactly is a relay
+	// target and gets the per-account buyer reference on video creates.
+	// Unset: the comma-separated MALIBU_RELAY_BASE_URLS environment value.
+	VideoRelayBaseURLs []string `yaml:"video_relay_base_urls,omitempty" json:"-"`
+	// VideoBuyerRefSecret keys the buyer reference (HMAC-SHA256, at least
+	// 32 bytes; env:VAR supported). It is never logged or sent anywhere.
+	// Unset: the MALIBU_RELAY_BUYER_REF_SECRET environment value.
+	VideoBuyerRefSecret string `yaml:"video_buyer_ref_secret,omitempty" json:"-"`
 	// SlotQueueMaxWaitMs ([0, 30000]) and SlotQueueMaxDepth ([0, 512]) bound
 	// the FIFO wait for a routed concurrency slot (SPEC-006-R030 item 5).
 	// Both 0 (default) refuses at once with 429 routed_backend_busy; both
@@ -1966,6 +1980,9 @@ func (c *Config) resolveEnv() error {
 			return err
 		}
 		c.RouterBackend.VideoModels[i].APIKey = resolved
+	}
+	if err := c.RouterBackend.resolveVideoRelayEnv(); err != nil {
+		return err
 	}
 	for i := range c.RouterBackend.AudioModels {
 		for j := range c.RouterBackend.AudioModels[i].Upstreams {

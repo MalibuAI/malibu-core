@@ -1,8 +1,11 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 )
 
@@ -44,6 +47,13 @@ type RouterBackendVideoModelConfig struct {
 	// AllowedAccounts, when non-empty, restricts discovery and invocation of
 	// this model strictly to the listed account IDs. Empty allows any account.
 	AllowedAccounts []string `yaml:"allowed_accounts,omitempty" json:"allowed_accounts,omitempty"`
+	// BuyerRef requires the per-account buyer reference on this model's
+	// creates: config validation fails unless the model's effective base
+	// is listed in router_backend.video_relay_base_urls and the buyer
+	// reference secret is set (at least 32 bytes). Relay targets get the
+	// reference whenever the secret is valid; this flag makes a missing
+	// secret or base list a startup error instead of a runtime refusal.
+	BuyerRef bool `yaml:"buyer_ref,omitempty" json:"buyer_ref,omitempty"`
 }
 
 // IsRestricted reports whether the model is restricted to specific accounts.
@@ -82,6 +92,114 @@ func (rb RouterBackendConfig) VideoInputReferenceTotalBytes() int64 {
 		return DefaultVideoInputReferenceTotalBytes
 	}
 	return rb.VideoInputReferenceMaxTotalBytes
+}
+
+// Start-frame pixel bounds: width and height are each capped, read from
+// the image header before the frame is accepted.
+const (
+	DefaultVideoInputReferenceMaxDimension = 4096
+	MinVideoInputReferenceMaxDimension     = 256
+	MaxVideoInputReferenceMaxDimension     = 8192
+)
+
+// VideoInputReferenceDimension returns the effective per-side pixel cap
+// for start frames.
+func (rb RouterBackendConfig) VideoInputReferenceDimension() int {
+	if rb.VideoInputReferenceMaxDimension <= 0 {
+		return DefaultVideoInputReferenceMaxDimension
+	}
+	return rb.VideoInputReferenceMaxDimension
+}
+
+// Relay buyer reference (SPEC-006-R033): a keyed, non-reversible
+// per-account reference sent to relay video upstreams on create.
+const (
+	EnvVideoRelayBaseURLs       = "MALIBU_RELAY_BASE_URLS"
+	EnvVideoBuyerRefSecret      = "MALIBU_RELAY_BUYER_REF_SECRET"
+	MinVideoBuyerRefSecretBytes = 32
+)
+
+// resolveVideoRelayEnv fills the relay base list and buyer reference
+// secret from the environment when the config leaves them unset, and
+// expands an explicit env: reference (an empty value means not set).
+func (rb *RouterBackendConfig) resolveVideoRelayEnv() error {
+	if rb.VideoBuyerRefSecret == "" {
+		rb.VideoBuyerRefSecret = os.Getenv(EnvVideoBuyerRefSecret)
+	} else {
+		v, err := resolveOptionalEnvValue("router_backend.video_buyer_ref_secret", rb.VideoBuyerRefSecret)
+		if err != nil {
+			return err
+		}
+		rb.VideoBuyerRefSecret = v
+	}
+	if len(rb.VideoRelayBaseURLs) == 0 {
+		rb.VideoRelayBaseURLs = SplitVideoRelayBaseURLs(os.Getenv(EnvVideoRelayBaseURLs))
+	}
+	return nil
+}
+
+// SplitVideoRelayBaseURLs parses a comma-separated base list, dropping
+// blank entries.
+func SplitVideoRelayBaseURLs(raw string) []string {
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// IsVideoRelayBase reports whether base is exactly one of the configured
+// relay bases (scheme, host and path prefix, after NormalizeVideoBaseURL).
+// The host alone never decides it.
+func (rb RouterBackendConfig) IsVideoRelayBase(base string) bool {
+	n := NormalizeVideoBaseURL(base)
+	if n == "" {
+		return false
+	}
+	for _, r := range rb.VideoRelayBaseURLs {
+		if NormalizeVideoBaseURL(r) == n {
+			return true
+		}
+	}
+	return false
+}
+
+// LooksLikeVideoRelayBase reports a base whose path names a relay route.
+// It is used only to fail closed (no start frames to such a base unless it
+// is a listed relay base), never to decide where the reference is sent.
+func LooksLikeVideoRelayBase(base string) bool {
+	u, err := url.Parse(strings.TrimSpace(base))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(u.Path)+"/", "/_relay/")
+}
+
+// VideoBuyerRefKey returns the buyer reference secret when it is usable:
+// at least MinVideoBuyerRefSecretBytes bytes, no leading or trailing
+// whitespace (two gateways whose env files differ only in whitespace would
+// give one account two references), and not one repeated byte. An unusable
+// secret counts as missing.
+func (rb RouterBackendConfig) VideoBuyerRefKey() ([]byte, bool) {
+	s := rb.VideoBuyerRefSecret
+	if len(s) < MinVideoBuyerRefSecretBytes || strings.TrimSpace(s) != s || strings.Count(s, s[:1]) == len(s) {
+		return nil, false
+	}
+	return []byte(s), true
+}
+
+// VideoBuyerRefFingerprint is a short, non-secret id of the usable secret
+// (the first 8 hex digits of SHA-256 over "fingerprint:" + secret), logged
+// at startup so gateways that must share the secret can be compared.
+func (rb RouterBackendConfig) VideoBuyerRefFingerprint() (string, bool) {
+	key, ok := rb.VideoBuyerRefKey()
+	if !ok {
+		return "", false
+	}
+	sum := sha256.Sum256(append([]byte("fingerprint:"), key...))
+	return hex.EncodeToString(sum[:])[:8], true
 }
 
 // MaxVideoModelSeconds mirrors the coordinator's MaxMediaVideoSeconds.
@@ -195,6 +313,22 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 	if t := rb.VideoInputReferenceTotalBytes(); t < MaxVideoInputReferenceBytes {
 		return fmt.Errorf("router_backend.video_input_reference_max_total_bytes must be at least %d (one start frame)", MaxVideoInputReferenceBytes)
 	}
+	if d := rb.VideoInputReferenceMaxDimension; d != 0 && (d < MinVideoInputReferenceMaxDimension || d > MaxVideoInputReferenceMaxDimension) {
+		return fmt.Errorf("router_backend.video_input_reference_max_dimension must be 0 or in [%d, %d]", MinVideoInputReferenceMaxDimension, MaxVideoInputReferenceMaxDimension)
+	}
+	// Relay base URLs are not echoed in errors: they name internal hosts.
+	relayBases := map[string]bool{}
+	for i, raw := range rb.VideoRelayBaseURLs {
+		field := fmt.Sprintf("router_backend.video_relay_base_urls[%d]", i)
+		if err := validateRouterBackendURL(raw, field); err != nil {
+			return err
+		}
+		n := NormalizeVideoBaseURL(raw)
+		if relayBases[n] {
+			return fmt.Errorf("%s is listed twice", field)
+		}
+		relayBases[n] = true
+	}
 	seen := map[string]bool{}
 	for _, m := range rb.ImageModels {
 		for _, k := range append([]string{m.ID}, m.Aliases...) {
@@ -275,6 +409,14 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		if err := validateMediaAllowedAccounts(m.AllowedAccounts, field+".allowed_accounts"); err != nil {
 			return err
+		}
+		if m.BuyerRef {
+			if !relayBases[base] {
+				return fmt.Errorf("%s.buyer_ref needs the model's base_url listed in router_backend.video_relay_base_urls (or %s)", field, EnvVideoRelayBaseURLs)
+			}
+			if _, ok := rb.VideoBuyerRefKey(); !ok {
+				return fmt.Errorf("%s.buyer_ref needs router_backend.video_buyer_ref_secret (or %s): at least %d bytes, no surrounding whitespace, not one repeated byte", field, EnvVideoBuyerRefSecret, MinVideoBuyerRefSecretBytes)
+			}
 		}
 	}
 	return nil

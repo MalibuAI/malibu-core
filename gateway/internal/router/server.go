@@ -563,6 +563,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	s.wrapCoordinatorBillingTransport()
 	if s.routerBackend != nil {
 		s.routerBackend.policyFn = s.policy
+		s.logVideoBuyerRefConfig()
 	}
 	s.createdAt = s.now().Unix()
 	s.requestBodyBudget = newKeyedByteBudget(cfg.Limits.InflightRequestBodyBytes)

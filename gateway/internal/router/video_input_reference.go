@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -398,23 +397,42 @@ func readInputRefChunks(r io.Reader) (chunks [][]byte, size int64, tooLarge bool
 	}
 }
 
-// sniffImageChunks is sniffImage over a chunked frame.
-func sniffImageChunks(chunks [][]byte) (string, bool) {
+// sniffImageChunks is sniffImage over a chunked frame (see sniffStartFrame).
+func sniffImageChunks(chunks [][]byte) (ct string, width, height int, ok bool) {
+	ct, width, height, _, err := sniffStartFrame(chunks)
+	return ct, width, height, err == nil
+}
+
+// sniffStartFrame sniffs a chunked start frame and walks its structure
+// (frameDimensions), so the size it reports is the one every decoder sees.
+// It returns the frame cut to its validated image (see frameDimensions),
+// which is what must be stored and served. It returns errFrameAnimated for
+// an animated image and errFrameInvalid for anything else it refuses.
+func sniffStartFrame(chunks [][]byte) (ct string, width, height int, frame [][]byte, err error) {
 	if len(chunks) == 0 {
-		return "", false
+		return "", 0, 0, nil, errFrameInvalid
 	}
 	head := chunks[0]
-	ct := http.DetectContentType(head)
+	ct = http.DetectContentType(head)
 	switch ct {
 	case "image/png", "image/jpeg":
-		rs := make([]io.Reader, len(chunks))
-		for i, c := range chunks {
-			rs[i] = bytes.NewReader(c)
-		}
-		cfg, _, err := image.DecodeConfig(io.MultiReader(rs...))
-		return ct, err == nil && cfg.Width > 0 && cfg.Height > 0
 	case "image/webp":
-		return sniffImage(head)
+		if _, ok := sniffImage(head); !ok {
+			return "", 0, 0, nil, errFrameInvalid
+		}
+	default:
+		return "", 0, 0, nil, errFrameInvalid
 	}
-	return "", false
+	w, h, n, err := frameDimensions(ct, chunks)
+	if err != nil {
+		return "", 0, 0, nil, err
+	}
+	frame = truncateChunks(chunks, n)
+	if ct != "image/webp" {
+		cfg, _, derr := image.DecodeConfig(chunksReader(frame))
+		if derr != nil || cfg.Width != w || cfg.Height != h {
+			return "", 0, 0, nil, errFrameInvalid
+		}
+	}
+	return ct, w, h, frame, nil
 }

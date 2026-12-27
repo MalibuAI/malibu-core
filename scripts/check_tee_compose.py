@@ -458,7 +458,11 @@ GATEWAY_ENV = {
 # the separate credential for the coordinator seller-ledger and account
 # payout routes. An empty value leaves it unset (the gateway then sends the
 # service token there), so a deploy may carry the name before the secret.
-GATEWAY_OPTIONAL_ENV = {"COORDINATOR_PAYOUT_TOKEN"}
+# MALIBU_RELAY_BASE_URLS and MALIBU_RELAY_BUYER_REF_SECRET: the relay video
+# bases and the key of the per-account buyer reference sent to them
+# (SPEC-006-R033). Empty: no reference is sent and relay start frames are
+# refused; text-to-video is unaffected.
+GATEWAY_OPTIONAL_ENV = {"COORDINATOR_PAYOUT_TOKEN", "MALIBU_RELAY_BASE_URLS", "MALIBU_RELAY_BUYER_REF_SECRET"}
 # GOMEMLIMIT is a soft limit for Caddy's Go runtime (no mem_limit is set):
 # GC works harder near it instead of letting the heap grow unbounded.
 CADDY_ENV = {"GOMEMLIMIT": "256MiB", "XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
@@ -476,7 +480,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "13690ac31baacc45e238b4b3164f0db25823ca5a0519c6c38a463fab0a939728"
+PROD_CANONICAL_SHA256 = "6a41390ddac42ea9ac56dd25fc62b10eef20b3ceb6e44e72e351c0f3b7a00845"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1941,7 +1945,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "db79eda7537d5e0ef4a0db45e513db9fd727ee20970fdb9836a452b9a0807aee"
+STANDBY_CANONICAL_SHA256 = "40dd09cc47392c0935dc59e738e0dab310a7d2ecf4e66ec4882a29b83aa1d10e"
 
 
 def prod_is_attested(services: Any) -> bool:

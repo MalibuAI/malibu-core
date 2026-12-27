@@ -1,0 +1,29 @@
+{
+  "_comment": "Relay video base URL rules, shared by gateway/internal/config (gateway: router_backend.video_relay_base_urls) and scripts/tests/test_check_env_file.py (tee: the MALIBU_RELAY_BASE_URLS preflight). Every URL the TEE checker accepts, the gateway must accept with the same normalized form.",
+  "vectors": [
+    {"url": "https://relay.example/_relay/video", "gateway": true, "tee": true, "normalized": "https://relay.example/_relay/video"},
+    {"url": "https://relay.example/_relay/video/", "gateway": true, "tee": true, "normalized": "https://relay.example/_relay/video"},
+    {"url": "https://relay.example/_relay/video//", "gateway": true, "tee": true, "normalized": "https://relay.example/_relay/video"},
+    {"url": "HTTPS://Relay.Example/_relay/video", "gateway": true, "tee": true, "normalized": "https://relay.example/_relay/video"},
+    {"url": "https://relay.example/_RELAY/Video", "gateway": true, "tee": true, "normalized": "https://relay.example/_RELAY/Video"},
+    {"url": "https://relay.example:443/_relay/video", "gateway": true, "tee": true, "normalized": "https://relay.example/_relay/video"},
+    {"url": "https://relay.example:8443/_relay/video", "gateway": true, "tee": true, "normalized": "https://relay.example:8443/_relay/video"},
+    {"url": "https://relay.example", "gateway": true, "tee": true, "normalized": "https://relay.example"},
+    {"url": "https://relay.example/a/b/_relay/video", "gateway": true, "tee": true, "normalized": "https://relay.example/a/b/_relay/video"},
+    {"url": "  https://relay.example/_relay/video  ", "gateway": true, "tee": true, "normalized": "https://relay.example/_relay/video"},
+    {"url": "http://127.0.0.1:9000/_relay/video", "gateway": true, "tee": false, "normalized": "http://127.0.0.1:9000/_relay/video"},
+    {"url": "http://localhost/_relay/video", "gateway": true, "tee": false, "normalized": "http://localhost/_relay/video"},
+    {"url": "http://relay.example/_relay/video", "gateway": false, "tee": false},
+    {"url": "ftp://relay.example/_relay/video", "gateway": false, "tee": false},
+    {"url": "https://user:pass@relay.example/_relay/video", "gateway": false, "tee": false},
+    {"url": "https://user@relay.example/_relay/video", "gateway": false, "tee": false},
+    {"url": "https://relay.example/_relay/video?x=1", "gateway": false, "tee": false},
+    {"url": "https://relay.example/_relay/video?", "gateway": false, "tee": false},
+    {"url": "https://relay.example/_relay/video#frag", "gateway": false, "tee": false},
+    {"url": "https://relay.example/_relay/video#", "gateway": false, "tee": false},
+    {"url": "https://relay.example:abc/_relay/video", "gateway": false, "tee": false},
+    {"url": "https://:443/_relay/video", "gateway": true, "tee": false},
+    {"url": "relay.example/_relay/video", "gateway": false, "tee": false},
+    {"url": "/_relay/video", "gateway": false, "tee": false}
+  ]
+}

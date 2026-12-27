@@ -457,6 +457,8 @@ type videoRequest struct {
 	// ref is the held start frame, or nil. createVideo owns it: it is
 	// released on every path except a successful upstream create.
 	ref *inputRefHandle
+	// accountID keys the relay buyer reference; empty sends none.
+	accountID string
 }
 
 func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJobStore, validation storage.KeyValidation) {
@@ -824,6 +826,8 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 					return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
 				case !s.videoInputReferenceEnabled(m):
 					return videoRequest{}, badImageRequest("input_reference is not supported for this model")
+				case s.videoStartFrameRefused(m, accountID):
+					return videoRequest{}, videoStartFrameUnavailable()
 				}
 				if beforeFrame != nil {
 					if perr := beforeFrame(m); perr != nil {
@@ -848,11 +852,18 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				if len(chunks) == 0 {
 					return videoRequest{}, badImageRequest("input_reference must not be empty")
 				}
-				ctype, ok := sniffImageChunks(chunks)
-				if !ok {
+				ctype, fw, fh, frame, ferr := sniffStartFrame(chunks)
+				if errors.Is(ferr, errFrameAnimated) {
+					return videoRequest{}, badImageRequest("input_reference must be a still PNG, JPEG or WebP image")
+				}
+				if ferr != nil {
 					return videoRequest{}, badImageRequest("input_reference must be a valid PNG, JPEG or WebP image")
 				}
-				s.inputRefs.store(ref, chunks, ctype)
+				if dim := s.routerBackend.cfg.VideoInputReferenceDimension(); fw > dim || fh > dim {
+					return videoRequest{}, badImageRequest(fmt.Sprintf("input_reference must be at most %dx%d pixels", dim, dim))
+				}
+				// Only the validated image is stored and served.
+				s.inputRefs.store(ref, frame, ctype)
 				// The stored frame holds only its chunks; the rest of the
 				// body is back to the form-field allowance.
 				body.limit = body.read + inputRefMultipartOverhead
@@ -903,7 +914,10 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	if ref != nil && !s.videoInputReferenceEnabled(m) {
 		return videoRequest{}, badImageRequest("input_reference is not supported for this model")
 	}
-	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref}
+	if ref != nil && s.videoStartFrameRefused(m, accountID) {
+		return videoRequest{}, videoStartFrameUnavailable()
+	}
+	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref, accountID: accountID}
 	if seconds != "" {
 		n, err := strconv.Atoi(seconds)
 		if err != nil || !m.HasSeconds(n) {
@@ -976,6 +990,10 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	if !ok {
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
+	// A start frame never goes to a relay without the buyer reference.
+	if req.ref != nil && s.videoStartFrameRefused(req.model, req.accountID) {
+		return upstreamVideo{}, videoStartFrameUnavailable()
+	}
 	var body bytes.Buffer
 	contentType := ""
 	if req.ref != nil && req.model.InputReferenceModeOrDefault() == config.InputReferenceModeMetadataContent {
@@ -1014,6 +1032,7 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	hreq.Header.Set("Authorization", "Bearer "+apiKey)
 	hreq.Header.Set("Content-Type", contentType)
 	hreq.Header.Set("Accept", "application/json")
+	s.setVideoBuyerRef(hreq.Header, baseURL, req.accountID)
 	resp, err := videoUpstreamClient().Do(hreq)
 	if err != nil {
 		return upstreamVideo{}, videoUpstreamFailed()
@@ -1045,6 +1064,12 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 		v.status = storage.VideoStatusQueued
 	}
 	return v, nil
+}
+
+// videoStartFrameUnavailable refuses a start frame for a model whose relay
+// buyer reference is not configured; text-to-video still works.
+func videoStartFrameUnavailable() *imageRequestError {
+	return &imageRequestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "video_start_frame_unavailable", msg: "Start frames are temporarily unavailable for this model; text-to-video still works. You were not charged"}
 }
 
 func videoUpstreamFailed() *imageRequestError {

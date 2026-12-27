@@ -734,10 +734,11 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 		}
 		return fail(status, reason, false)
 	}
+	allowLogprobs := p.modelCfg.EffectiveLogprobs(p.modelCfg.ID, p.modelCfg.UpstreamID) && routedPayloadRequestsLogprobs(body)
 	sv := &sellerServed{lease: lease, resp: resp, start: start, cancel: cancel}
 	if p.chat.Stream {
-		probe, perr := probeRoutedSSEPreToken(attemptCtx, resp.Body, cutoff, start, p.chat.Model, p.gatewayRespID,
-			p.maxTokens, p.maxStreamBytes, p.maxPreChunks, p.maxPreBytes, p.anthropicSingleChoice, p.keepThinking(o.UpstreamModel))
+		probe, perr := probeRoutedSSEPreTokenWithLogprobs(attemptCtx, resp.Body, cutoff, start, p.chat.Model, p.gatewayRespID,
+			p.maxTokens, p.maxStreamBytes, p.maxPreChunks, p.maxPreBytes, p.anthropicSingleChoice, p.keepThinking(o.UpstreamModel), allowLogprobs)
 		if perr != nil {
 			_ = resp.Body.Close()
 			status := http.StatusBadGateway
@@ -754,7 +755,7 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 		if rerr != nil || int64(len(raw)) > routedMaxResponseBytes {
 			return fail(http.StatusBadGateway, "response read failed", true)
 		}
-		clean, pTok, _, _, cTok, hasUsage, _, nerr := normalizeRoutedCompletionJSONDetailed(raw, p.chat.Model, p.gatewayRespID, p.keepThinking(o.UpstreamModel))
+		clean, pTok, _, _, cTok, hasUsage, _, nerr := normalizeRoutedCompletionJSONDetailedWithLogprobs(raw, p.chat.Model, p.gatewayRespID, p.keepThinking(o.UpstreamModel), allowLogprobs)
 		if nerr != nil || !sellerUsagePlausible(hasUsage, pTok, cTok, p.promptBound, p.maxTokens) {
 			return fail(http.StatusBadGateway, "invalid response or usage", false)
 		}

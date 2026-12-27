@@ -1199,6 +1199,25 @@ func probeRoutedSSEPreToken(
 	anthropicSingleChoice bool,
 	keepStructuredThinking bool,
 ) (routedPreTokenProbeResult, error) {
+	return probeRoutedSSEPreTokenWithLogprobs(
+		upCtx, body, ttftCutoff, wallStart, canonicalModel, gatewayRespID,
+		maxOutputTokens, maxStreamBytes, maxBufferedChunks, maxBufferedBytes,
+		anthropicSingleChoice, keepStructuredThinking, false,
+	)
+}
+
+func probeRoutedSSEPreTokenWithLogprobs(
+	upCtx context.Context,
+	body io.ReadCloser,
+	ttftCutoff time.Duration,
+	wallStart time.Time,
+	canonicalModel, gatewayRespID string,
+	maxOutputTokens, maxStreamBytes int64,
+	maxBufferedChunks, maxBufferedBytes int,
+	anthropicSingleChoice bool,
+	keepStructuredThinking bool,
+	allowLogprobs bool,
+) (routedPreTokenProbeResult, error) {
 	if maxStreamBytes <= 0 {
 		maxStreamBytes = routedMaxStreamBytes
 	}
@@ -1284,7 +1303,7 @@ func probeRoutedSSEPreToken(
 			res.scanner = nil
 			return false, errRoutedPreTokenEOF
 		}
-		meta, parseErr := normalizeRoutedSSEChunkWithState([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, res.sawReasoningDelta, res.sawVisibleDelta, res.sawFinishReason)
+		meta, parseErr := normalizeRoutedSSEChunkWithStateAndLogprobs([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, allowLogprobs, res.sawReasoningDelta, res.sawVisibleDelta, res.sawFinishReason)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -1578,7 +1597,8 @@ func (s *Server) tryHedgedStreamPair(
 			return out
 		}
 		out.upstreamStarted = true
-		probeRes, probeErr := probeRoutedSSEPreToken(
+		allowLogprobs := modelCfg.EffectiveLogprobs(modelCfg.ID, modelCfg.UpstreamID) && routedPayloadRequestsLogprobs(bodyBytes)
+		probeRes, probeErr := probeRoutedSSEPreTokenWithLogprobs(
 			ctx,
 			resp.Body,
 			ttft,
@@ -1591,6 +1611,7 @@ func (s *Server) tryHedgedStreamPair(
 			maxBufBytes,
 			anthropicSingleChoice,
 			anthropicSingleChoice && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(target.upstreamID),
+			allowLogprobs,
 		)
 		out.elapsed = time.Since(start)
 		if probeErr != nil {

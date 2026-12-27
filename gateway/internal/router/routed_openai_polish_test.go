@@ -21,91 +21,132 @@ func TestRoutedOpenAIPolish_LogprobsValidation(t *testing.T) {
 		Tools:      true,
 		Reasoning:  true,
 	}
+	otherModelCfg := config.RouterBackendModelConfig{
+		ID:         "openai/gpt-5",
+		UpstreamID: "gpt-5",
+		Tools:      true,
+		Reasoning:  true,
+	}
+	boolTrue := true
+	boolFalse := false
+	optedInOtherCfg := otherModelCfg
+	optedInOtherCfg.Logprobs = &boolTrue
+	optedOut1214Cfg := modelCfg
+	optedOut1214Cfg.Logprobs = &boolFalse
 
 	rejectCases := []struct {
 		name     string
+		cfg      config.RouterBackendModelConfig
 		body     string
 		wantCode string
 	}{
 		{
-			name:     "non-stream logprobs true",
+			name:     "non-stream logprobs true without cap",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true}`,
+			wantCode: "invalid_request",
+		},
+		{
+			name:     "non-stream logprobs true with cap above 512",
+			cfg:      modelCfg,
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"max_tokens":1024}`,
+			wantCode: "invalid_request",
+		},
+		{
+			name:     "other model stream logprobs true rejected",
+			cfg:      otherModelCfg,
+			body:     `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true}`,
 			wantCode: "unsupported_parameter",
 		},
 		{
-			name:     "stream logprobs true",
+			name:     "other model bounded non-stream logprobs true rejected",
+			cfg:      otherModelCfg,
+			body:     `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"max_tokens":64}`,
+			wantCode: "unsupported_parameter",
+		},
+		{
+			name:     "opted-out 1214 model rejects logprobs true",
+			cfg:      optedOut1214Cfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true}`,
 			wantCode: "unsupported_parameter",
 		},
 		{
 			name:     "logprobs non-boolean",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":"yes"}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs without logprobs true",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"top_logprobs":5}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs with logprobs false",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":false,"top_logprobs":1}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs out of range",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":21}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs negative",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":-1}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs float",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":1.5}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs string",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":"3"}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs boolean",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":true}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs scientific notation",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":1e1}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs negative zero",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":-0}`,
 			wantCode: "invalid_request",
 		},
 		{
 			name:     "top_logprobs overflow",
+			cfg:      modelCfg,
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":18446744073709551616}`,
 			wantCode: "invalid_request",
 		},
 		{
-			name:     "logprobs true with null top_logprobs",
-			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":null}`,
-			wantCode: "unsupported_parameter",
+			name:     "non-stream logprobs true with null max_tokens",
+			cfg:      modelCfg,
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"max_tokens":null}`,
+			wantCode: "invalid_request",
 		},
 		{
-			name:     "logprobs true with valid top_logprobs 0",
-			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":0}`,
-			wantCode: "unsupported_parameter",
-		},
-		{
-			name:     "logprobs true with valid top_logprobs 20",
-			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":20}`,
-			wantCode: "unsupported_parameter",
+			name:     "non-stream logprobs true with invalid max_tokens",
+			cfg:      modelCfg,
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"max_tokens":128,"max_completion_tokens":0}`,
+			wantCode: "invalid_request",
 		},
 	}
 
@@ -115,7 +156,7 @@ func TestRoutedOpenAIPolish_LogprobsValidation(t *testing.T) {
 			if err := json.Unmarshal([]byte(tc.body), &chat); err != nil {
 				t.Fatalf("unmarshal chat: %v", err)
 			}
-			_, _, err := buildRoutedRequestPayloadDetailed([]byte(tc.body), chat, modelCfg, modelCfg.UpstreamID, 128, "", nil, "")
+			_, _, err := buildRoutedRequestPayloadDetailed([]byte(tc.body), chat, tc.cfg, tc.cfg.UpstreamID, 128, "", nil, "")
 			if err == nil {
 				t.Fatalf("expected error code %q, got nil", tc.wantCode)
 			}
@@ -125,6 +166,83 @@ func TestRoutedOpenAIPolish_LogprobsValidation(t *testing.T) {
 			}
 			if clientErr.code != tc.wantCode {
 				t.Fatalf("error code = %q, want %q (msg=%q)", clientErr.code, tc.wantCode, clientErr.message)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name        string
+		cfg         config.RouterBackendModelConfig
+		body        string
+		wantTopSet  bool
+		wantTopVal  float64
+	}{
+		{
+			name: "1214 stream logprobs true with null top_logprobs",
+			cfg:  modelCfg,
+			body: `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true,"top_logprobs":null}`,
+		},
+		{
+			name:       "1214 stream logprobs true with top_logprobs 0",
+			cfg:        modelCfg,
+			body:       `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true,"top_logprobs":0}`,
+			wantTopSet: true,
+			wantTopVal: 0,
+		},
+		{
+			name:       "1214 stream logprobs true with top_logprobs 20",
+			cfg:        modelCfg,
+			body:       `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true,"top_logprobs":20}`,
+			wantTopSet: true,
+			wantTopVal: 20,
+		},
+		{
+			name:       "1214 bounded non-stream max_tokens 256",
+			cfg:        modelCfg,
+			body:       `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"top_logprobs":5,"max_tokens":256}`,
+			wantTopSet: true,
+			wantTopVal: 5,
+		},
+		{
+			name: "1214 bounded non-stream max_tokens 512",
+			cfg:  modelCfg,
+			body: `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"max_tokens":512}`,
+		},
+		{
+			name: "1214 bounded non-stream uses min of max_tokens and max_completion_tokens",
+			cfg:  modelCfg,
+			body: `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"max_tokens":1024,"max_completion_tokens":256}`,
+		},
+		{
+			name: "explicit opt-in model allows stream logprobs",
+			cfg:  optedInOtherCfg,
+			body: `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true}`,
+		},
+	}
+
+	for _, tc := range allowCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var chat chatRequest
+			if err := json.Unmarshal([]byte(tc.body), &chat); err != nil {
+				t.Fatalf("unmarshal chat: %v", err)
+			}
+			out, _, err := buildRoutedRequestPayloadDetailed([]byte(tc.body), chat, tc.cfg, tc.cfg.UpstreamID, 128, "", nil, "")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(out, &decoded); err != nil {
+				t.Fatalf("unmarshal out: %v", err)
+			}
+			if decoded["logprobs"] != true {
+				t.Fatalf("expected outbound logprobs=true, got %v", decoded["logprobs"])
+			}
+			gotTop, hasTop := decoded["top_logprobs"]
+			if hasTop != tc.wantTopSet {
+				t.Fatalf("outbound top_logprobs present=%v, want %v (%s)", hasTop, tc.wantTopSet, out)
+			}
+			if tc.wantTopSet && gotTop != tc.wantTopVal {
+				t.Fatalf("outbound top_logprobs=%v, want %v", gotTop, tc.wantTopVal)
 			}
 		})
 	}
@@ -157,6 +275,91 @@ func TestRoutedOpenAIPolish_LogprobsValidation(t *testing.T) {
 		if err := validateChatRequestFieldNames([]byte(body)); err == nil {
 			t.Fatalf("expected validateChatRequestFieldNames error for %s", body)
 		}
+	}
+}
+
+func TestRoutedOpenAIPolish_LogprobsChoiceSanitization(t *testing.T) {
+	// Build 25 top_logprobs entries to confirm the sanitizer caps at 20.
+	tops := make([]string, 0, 25)
+	for i := 0; i < 25; i++ {
+		tops = append(tops, `{"token":"t","logprob":-0.5,"bytes":[116],"extra":"drop"}`)
+	}
+	rawChoices := json.RawMessage(`[{
+		"index": 0,
+		"finish_reason": "stop",
+		"message": {"role": "assistant", "content": "hi"},
+		"logprobs": {
+			"forged_provider": "upstream-secret",
+			"refusal": [{"token":"no","logprob":-1.0}],
+			"content": [
+				{
+					"token": "hi",
+					"logprob": -0.1,
+					"bytes": [104, 105],
+					"metadata": {"leak": true},
+					"top_logprobs": [` + strings.Join(tops, ",") + `]
+				},
+				{
+					"token": "ok",
+					"logprob": -0.2,
+					"bytes": null
+				},
+				{
+					"token": "bad_bytes",
+					"logprob": -0.3,
+					"bytes": [256]
+				},
+				{
+					"token": "bad_lp",
+					"logprob": 1e309
+				}
+			]
+		}
+	}]`)
+
+	// When allowLogprobs=false, logprobs is completely omitted.
+	omitted, _, _, _, err := rebuildAllowlistedChoicesWithMeta(rawChoices, false, false, false)
+	if err != nil {
+		t.Fatalf("rebuild allowLogprobs=false: %v", err)
+	}
+	if _, exists := omitted[0]["logprobs"]; exists {
+		t.Fatalf("expected logprobs omitted when allowLogprobs=false, got %#v", omitted[0]["logprobs"])
+	}
+
+	// When allowLogprobs=true, valid fields are kept and forged/extra/invalid entries are stripped.
+	sanitized, _, _, _, err := rebuildAllowlistedChoicesWithMeta(rawChoices, false, false, true)
+	if err != nil {
+		t.Fatalf("rebuild allowLogprobs=true: %v", err)
+	}
+	lp, ok := sanitized[0]["logprobs"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected sanitized logprobs map, got %#v", sanitized[0]["logprobs"])
+	}
+	if len(lp) != 1 {
+		t.Fatalf("expected only content key in logprobs, got %#v", lp)
+	}
+	content, ok := lp["content"].([]map[string]any)
+	if !ok || len(content) != 3 {
+		t.Fatalf("expected 3 valid content entries (bad_lp dropped), got %#v", lp["content"])
+	}
+	if _, exists := content[0]["metadata"]; exists {
+		t.Fatalf("expected metadata stripped from content[0]: %#v", content[0])
+	}
+	if bs, ok := content[0]["bytes"].([]int); !ok || len(bs) != 2 || bs[0] != 104 || bs[1] != 105 {
+		t.Fatalf("expected clean bytes [104 105], got %#v", content[0]["bytes"])
+	}
+	gotTops, ok := content[0]["top_logprobs"].([]map[string]any)
+	if !ok || len(gotTops) != 20 {
+		t.Fatalf("expected top_logprobs capped at 20, got %#v", content[0]["top_logprobs"])
+	}
+	if _, exists := gotTops[0]["extra"]; exists {
+		t.Fatalf("expected extra key stripped from top_logprobs[0]: %#v", gotTops[0])
+	}
+	if val, exists := content[1]["bytes"]; !exists || val != nil {
+		t.Fatalf("expected bytes: null preserved on content[1], got exists=%v val=%#v", exists, val)
+	}
+	if _, exists := content[2]["bytes"]; exists {
+		t.Fatalf("expected out-of-range bytes dropped on content[2], got %#v", content[2])
 	}
 }
 

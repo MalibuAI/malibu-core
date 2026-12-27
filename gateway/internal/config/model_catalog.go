@@ -102,6 +102,18 @@ func IsOpenAICustomToolModel(ids ...string) bool {
 	return IsOpenAIGPT5Or6Model(ids...)
 }
 
+// IsLogprobsModel reports whether any candidate model identifier supports
+// OpenAI chat logprobs/top_logprobs passthrough by default.
+func IsLogprobsModel(ids ...string) bool {
+	for _, raw := range ids {
+		switch StripMalibuModelPrefix(raw) {
+		case "deepseek/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4.1-flash-1214-uncensored":
+			return true
+		}
+	}
+	return false
+}
+
 // RestrictiveReasoningEfforts returns the upstream-accepted effort levels for
 // known models that reject standard client effort defaults (such as "medium"),
 // or nil when no upstream restriction is known.

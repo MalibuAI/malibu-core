@@ -543,6 +543,7 @@ type RouterBackendModelConfig struct {
 	ReasoningField            string                        `yaml:"reasoning_field,omitempty" json:"reasoning_field,omitempty"`
 	Tools                     bool                          `yaml:"tools" json:"tools,omitempty"`
 	CustomTools               *bool                         `yaml:"custom_tools,omitempty" json:"custom_tools,omitempty"`
+	Logprobs                  *bool                         `yaml:"logprobs,omitempty" json:"logprobs,omitempty"`
 	ResponseFormat            bool                          `yaml:"response_format" json:"response_format,omitempty"`
 	CreatedAt                 int64                         `yaml:"created_at,omitempty" json:"created_at,omitempty"`
 	DiscoveryEnrich           *bool                         `yaml:"discovery_enrich,omitempty" json:"discovery_enrich,omitempty"`
@@ -590,6 +591,19 @@ func (m RouterBackendModelConfig) EffectiveCustomTools() bool {
 		return *m.CustomTools
 	}
 	return IsOpenAICustomToolModel(m.ID, m.UpstreamID)
+}
+
+// EffectiveLogprobs reports whether OpenAI chat logprobs/top_logprobs
+// passthrough is enabled for this model. Any extra candidate IDs are checked
+// when Logprobs is not explicitly configured.
+func (m RouterBackendModelConfig) EffectiveLogprobs(ids ...string) bool {
+	if m.Logprobs != nil {
+		return *m.Logprobs
+	}
+	candidates := make([]string, 0, 2+len(ids))
+	candidates = append(candidates, m.ID, m.UpstreamID)
+	candidates = append(candidates, ids...)
+	return IsLogprobsModel(candidates...)
 }
 
 // EffectiveSupportedReasoningEfforts returns the model's supported

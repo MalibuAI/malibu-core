@@ -745,7 +745,10 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
 
   const hybridCfgPath = hybridConfigPath(env);
   const hybridPolicy: HybridPolicy = parsed.hybridPolicy ?? "balanced";
-  const hybridMalibuModel = parsed.model ?? DEFAULT_HYBRID_MALIBU_MODEL;
+  const hybridMalibuModel =
+    parsed.model && (parsed.model === "auto" || parsed.model.toLowerCase().startsWith("malibu/"))
+      ? parsed.model
+      : DEFAULT_HYBRID_MALIBU_MODEL;
 
   if (parsed.dryRun) {
     const lines = [`Dry run: malibu connect ${harness} would change:`];

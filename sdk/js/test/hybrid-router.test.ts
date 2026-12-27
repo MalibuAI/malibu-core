@@ -100,7 +100,9 @@ describe("hybrid-router classifier", () => {
     assert.deepEqual([escT.lane, escT.reason], ["byok", "escalation_thinking"]);
     const stickyB = classifyHybridTurn({ wire: "anthropic", provider: "anthropic", stickiness, body: base, nowMs: t0 + 120_000 });
     assert.deepEqual([stickyB.lane, stickyB.reason, stickyB.sticky], ["byok", "sticky_byok_cache", true]);
-    const exp = classifyHybridTurn({ wire: "anthropic", provider: "anthropic", stickiness, body: base, nowMs: t0 + 120_000 + DEFAULT_HYBRID_CACHE_TTL_MS + 1 });
+    const fastOnByok = classifyHybridTurn({ wire: "anthropic", provider: "anthropic", stickiness, body: { ...base, model: "claude-haiku-4-5" }, nowMs: t0 + 150_000 });
+    assert.deepEqual([fastOnByok.lane, fastOnByok.reason, fastOnByok.sticky], ["byok", "sticky_byok_cache", true]);
+    const exp = classifyHybridTurn({ wire: "anthropic", provider: "anthropic", stickiness, body: base, nowMs: t0 + 150_000 + DEFAULT_HYBRID_CACHE_TTL_MS + 1 });
     assert.deepEqual([exp.lane, exp.reason, exp.sticky], ["malibu", "cold_start_malibu", false]);
   });
 

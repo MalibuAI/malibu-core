@@ -47,30 +47,7 @@ const SAFE_RESPONSE_PREFIXES = ["x-ratelimit-", "anthropic-ratelimit-"];
 
 export type HybridByokProviderMode = HybridProvider | "auto";
 
-export interface HybridProxyOptions {
-  host?: string;
-  port?: number;
-  malibuBaseURL?: string;
-  malibuApiKey?: string;
-  byokProvider?: HybridByokProviderMode;
-  anthropicBaseURL?: string;
-  anthropicApiKey?: string;
-  openaiBaseURL?: string;
-  openaiApiKey?: string;
-  malibuModel?: string;
-  policy?: HybridPolicy;
-  cacheTtlMs?: number;
-  fallbackToMalibu?: boolean;
-  maxBodyBytes?: number;
-  maxConnections?: number;
-  headersTimeoutMs?: number;
-  requestTimeoutMs?: number;
-  usageStore?: HybridUsageStore | null;
-  stickiness?: HybridStickinessStore;
-  log?: (line: string) => void;
-  fetch?: typeof globalThis.fetch;
-  now?: () => number;
-}
+export interface HybridProxyOptions { host?: string; port?: number; malibuBaseURL?: string; malibuApiKey?: string; byokProvider?: HybridByokProviderMode; anthropicBaseURL?: string; anthropicApiKey?: string; openaiBaseURL?: string; openaiApiKey?: string; malibuModel?: string; policy?: HybridPolicy; cacheTtlMs?: number; fallbackToMalibu?: boolean; maxBodyBytes?: number; maxConnections?: number; headersTimeoutMs?: number; requestTimeoutMs?: number; usageStore?: HybridUsageStore | null; stickiness?: HybridStickinessStore; log?: (line: string) => void; fetch?: typeof globalThis.fetch; now?: () => number; }
 
 export interface HybridProxy {
   readonly url: string;
@@ -445,10 +422,14 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
       logModel = targetModel;
       logReason = reason;
 
+      const forwardPayload: Record<string, unknown> = { ...body, model: targetModel };
+      if (routeWire === "openai-chat" && body.stream === true && body.stream_options === undefined) {
+        forwardPayload.stream_options = { include_usage: true };
+      }
       const upstream = await fetchImpl(upstreamURL!, {
         method: "POST",
         headers: upstreamHeaders,
-        body: JSON.stringify({ ...body, model: targetModel }),
+        body: JSON.stringify(forwardPayload),
         redirect: "manual",
         signal: controller.signal,
       });

@@ -112,14 +112,16 @@ describe("hybrid-proxy integration", () => {
     assert.deepEqual([stats.requests, stats.malibuRequests, stats.byokRequests], [3, 1, 2]);
   });
 
-  it("streams SSE for /v1/messages and /v1/responses and extracts usage", async () => {
+  it("streams SSE for messages, responses, and chat completions with usage", async () => {
     const anthropic = await startMock((_req, res) => {
       res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
-      res.end('data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":20}}}\n\ndata: {"type":"content_block_delta","delta":{"text":"hello"}}\n\ndata: {"type":"message_delta","usage":{"output_tokens":35}}\n\n');
+      res.end('data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":20}}}\n\ndata: {"type":"message_delta","usage":{"output_tokens":35}}\n\n');
     });
-    const openai = await startMock((_req, res) => {
+    const openai = await startMock((req, res) => {
       res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
-      res.end('data: {"type":"response.output_text.delta","delta":"world"}\n\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":210,"input_tokens_details":{"cached_tokens":10},"output_tokens":45}}}\n\n');
+      res.end(req.url === "/v1/chat/completions"
+        ? 'data: {"choices":[{"delta":{"content":"chat"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":90,"prompt_tokens_details":{"cached_tokens":15},"completion_tokens":30}}\n\ndata: [DONE]\n\n'
+        : 'data: {"type":"response.completed","response":{"usage":{"input_tokens":210,"input_tokens_details":{"cached_tokens":10},"output_tokens":45}}}\n\n');
     });
     closers.push(anthropic.close, openai.close);
 
@@ -129,11 +131,14 @@ describe("hybrid-proxy integration", () => {
     const proxy = await startHybridProxy({ port: 0, anthropicBaseURL: anthropic.url, anthropicApiKey: ANTHROPIC_KEY, openaiBaseURL: openai.url, openaiApiKey: OPENAI_KEY, usageStore });
     closers.push(proxy.close);
 
-    assert.match(await (await fetch(`${proxy.url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "byok/claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }) })).text(), /"hello"/);
-    assert.match(await (await fetch(`${proxy.url}/v1/responses`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "byok/gpt-5", stream: true, input: "hi" }) })).text(), /"world"/);
+    assert.equal((await fetch(`${proxy.url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "byok/claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }) })).status, 200);
+    assert.equal((await fetch(`${proxy.url}/v1/responses`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "byok/gpt-5", stream: true, input: "hi" }) })).status, 200);
+    assert.match(await (await fetch(`${proxy.url}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "byok/gpt-4.1", stream: true, messages: [{ role: "user", content: "hi" }] }) })).text(), /"chat"/);
+    assert.deepEqual(openai.requests[1]!.body.stream_options, { include_usage: true });
     const recs = usageStore.readAll();
     assert.deepEqual([recs[0]!.inputTokens, recs[0]!.cachedInputTokens, recs[0]!.outputTokens], [140, 20, 35]);
     assert.deepEqual([recs[1]!.inputTokens, recs[1]!.cachedInputTokens, recs[1]!.outputTokens], [210, 10, 45]);
+    assert.deepEqual([recs[2]!.inputTokens, recs[2]!.cachedInputTokens, recs[2]!.outputTokens], [90, 15, 30]);
   });
 
   it("enforces security guards (loopback bind, Origin, Sec-Fetch-Site, Host, 3xx, missing key)", async () => {

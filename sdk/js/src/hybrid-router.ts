@@ -415,18 +415,20 @@ export function classifyHybridTurn(input: ClassifyHybridTurnInput): HybridClassi
     return done("byok", byokModel, "provider_bound_artifacts", true);
   }
 
-  // 4. Score complexity before fast-slot offload so explicit thinking or high/xhigh effort escalates.
+  // 4. Stickiness check before fast-slot offload so active BYOK pins stay warm on BYOK.
   const thresholds = POLICY_THRESHOLDS[policy];
   const complexity = scoreComplexity(input.body, rawModel);
   const activePin = input.stickiness?.get(conversationKey, nowMs);
 
+  if (activePin?.lane === "byok") {
+    return done("byok", rawModel || activePin.model || baselineClosedModel, "sticky_byok_cache", true);
+  }
   if (rawModel !== "" && FAST_SLOT_RE.test(lowerModel) && !complexity.thinkingEnabled && !complexity.highReasoning) {
     return done("malibu", configuredMalibu, "fast_slot_offload", false, !activePin);
   }
 
-  // 5. Cache-aware conversation stickiness.
+  // 5. Active Malibu pin stays warm unless a strong escalation signal fires.
   if (activePin) {
-    if (activePin.lane === "byok") return done("byok", rawModel || activePin.model || baselineClosedModel, "sticky_byok_cache", true);
     if (complexity.thinkingEnabled) return done("byok", byokModel, "escalation_thinking", false);
     if (complexity.highReasoning) return done("byok", byokModel, "escalation_reasoning_high", false);
     if (complexity.flagshipModel) return done("byok", byokModel, "escalation_flagship_model", false);
@@ -444,49 +446,9 @@ export function classifyHybridTurn(input: ClassifyHybridTurnInput): HybridClassi
 // ---------------------------------------------------------------------------
 // Local aggregate usage ledger
 
-export interface HybridUsageRecord {
-  ts: string;
-  lane: HybridLane;
-  provider: HybridProvider;
-  wire: HybridWireFormat;
-  model: string;
-  baselineModel: string;
-  reason: HybridReason;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  estimatedActualUsd: number;
-  estimatedClosedUsd: number;
-  estimatedSavingsUsd: number;
-}
-
-export interface HybridUsageInput {
-  ts?: string;
-  lane: HybridLane;
-  provider: HybridProvider;
-  wire: HybridWireFormat;
-  model: string;
-  baselineModel: string;
-  reason: HybridReason;
-  inputTokens: number;
-  cachedInputTokens?: number;
-  outputTokens: number;
-}
-
-export interface HybridUsageSummary {
-  requests: number;
-  malibuRequests: number;
-  byokRequests: number;
-  malibuShare: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  estimatedActualUsd: number;
-  estimatedClosedUsd: number;
-  estimatedSavingsUsd: number;
-  byReason: Record<string, number>;
-  byModel: Record<string, { requests: number; lane: HybridLane; estimatedActualUsd: number; estimatedSavingsUsd: number }>;
-}
+export interface HybridUsageRecord { ts: string; lane: HybridLane; provider: HybridProvider; wire: HybridWireFormat; model: string; baselineModel: string; reason: HybridReason; inputTokens: number; cachedInputTokens: number; outputTokens: number; estimatedActualUsd: number; estimatedClosedUsd: number; estimatedSavingsUsd: number; }
+export interface HybridUsageInput { ts?: string; lane: HybridLane; provider: HybridProvider; wire: HybridWireFormat; model: string; baselineModel: string; reason: HybridReason; inputTokens: number; cachedInputTokens?: number; outputTokens: number; }
+export interface HybridUsageSummary { requests: number; malibuRequests: number; byokRequests: number; malibuShare: number; inputTokens: number; cachedInputTokens: number; outputTokens: number; estimatedActualUsd: number; estimatedClosedUsd: number; estimatedSavingsUsd: number; byReason: Record<string, number>; byModel: Record<string, { requests: number; lane: HybridLane; estimatedActualUsd: number; estimatedSavingsUsd: number }>; }
 
 export function hybridUsagePath(env: Record<string, string | undefined> = process.env): string {
   return join(malibuConfigDir(env), "hybrid-usage.jsonl");

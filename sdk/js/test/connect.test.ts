@@ -466,7 +466,7 @@ describe("connect --hybrid", () => {
     const original = '# existing\nmodel = "gpt-5"\n';
     put(codexPath, original);
 
-    const r = await connect(env, ["codex", "--hybrid", "--hybrid-policy", "conservative"]);
+    const r = await connect(env, ["codex", "--hybrid", "--hybrid-policy", "conservative", "--model", "gpt-5"]);
     assert.equal(r.code, 0);
     const t = read(codexPath);
     assert.match(t, new RegExp(`base_url = "${HYBRID_PROXY_ORIGIN}/v1"`));
@@ -476,6 +476,7 @@ describe("connect --hybrid", () => {
     const cfg = JSON.parse(read(hybridConfigPath(env)));
     assert.equal(cfg.policy, "conservative");
     assert.equal(cfg.harness, "codex");
+    assert.equal(cfg.malibuModel, "auto", "closed harness --model must not become malibuModel");
 
     const d = await disconnect(env, "codex");
     assert.equal(d.code, 0);

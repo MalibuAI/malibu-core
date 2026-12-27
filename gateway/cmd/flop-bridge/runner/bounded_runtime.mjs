@@ -50,6 +50,10 @@ const PRIORITY_REF_TIME_NUM = 750_000_000_000n;
 const FALLBACK_SAT_TIP_WEI = 10n ** 17n;
 const DEFAULT_MORTAL_ERA = 32;
 const LAGGING_MORTAL_ERA = 64;
+const SHORT_CONGESTION_ERA_PERIOD = 16;
+const MID_CONGESTION_ERA_PERIOD = 32;
+const SHORT_ERA_MAX_LAG = 3n;
+const MID_ERA_MAX_LAG = 10n;
 const FINALITY_LAG_THRESHOLD = 24n;
 const BATCH_METHODS = new Set(["forceBatch", "batch", "batchAll"]);
 const wrappedApis = new WeakSet();
@@ -78,21 +82,65 @@ function extractRefTime(paymentInfo) {
   }
 }
 
-function isLocalDelegateEra(era) {
+function extractMortalPeriod(era) {
   if (!era || typeof era !== "object") {
-    return false;
+    return null;
   }
   try {
-    if (era.isMortalEra) {
-      return BigInt(era.asMortalEra.period.toString()) === LOCAL_DELEGATE_ERA_PERIOD;
+    const rawPeriod = era.isMortalEra ? era.asMortalEra?.period : era.period;
+    if (rawPeriod === undefined || rawPeriod === null) {
+      return null;
     }
-    if (era.period !== undefined && era.period !== null) {
-      return BigInt(era.period.toString()) === LOCAL_DELEGATE_ERA_PERIOD;
-    }
+    return BigInt(rawPeriod.toString());
   } catch {
-    return false;
+    return null;
   }
-  return false;
+}
+
+function isLocalDelegateEra(era) {
+  return extractMortalPeriod(era) === LOCAL_DELEGATE_ERA_PERIOD;
+}
+
+async function resolveCongestionEra(api, method, baseOpts, tip) {
+  // Under >=10x congestion, equal u64::MAX priority transactions are ordered by
+  // shortest mortal longevity (flop-labs/network#4173). LOCAL_DELEGATE_ERA_PERIOD
+  // (32n) is skipped by isLocalDelegateEra before reaching this helper, and
+  // FileSpendJournal still tracks the caller's original eraPeriod for safe ambiguity recovery.
+  if (
+    !OPEN_PRIORITY_METHODS.has(method) ||
+    tip <= 0n ||
+    baseOpts.signer !== undefined ||
+    baseOpts.blockHash === undefined ||
+    baseOpts.blockHash === null ||
+    typeof api?.registry?.createType !== "function"
+  ) {
+    return undefined;
+  }
+  const period = extractMortalPeriod(baseOpts.era);
+  if (period === null || period <= LOCAL_DELEGATE_ERA_PERIOD) {
+    return undefined;
+  }
+  try {
+    const [birthHeader, bestHeader] = await Promise.all([
+      api.rpc.chain.getHeader(baseOpts.blockHash),
+      api.rpc.chain.getHeader(),
+    ]);
+    const birthNum = BigInt(birthHeader.number.toString());
+    const bestNum = BigInt(bestHeader.number.toString());
+    const lag = bestNum - birthNum;
+    const targetPeriod =
+      lag >= 0n && lag <= SHORT_ERA_MAX_LAG
+        ? SHORT_CONGESTION_ERA_PERIOD
+        : lag > SHORT_ERA_MAX_LAG && lag <= MID_ERA_MAX_LAG
+          ? MID_CONGESTION_ERA_PERIOD
+          : undefined;
+    if (!targetPeriod || birthNum < 0n || birthNum > BigInt(Number.MAX_SAFE_INTEGER)) {
+      return undefined;
+    }
+    return api.registry.createType("ExtrinsicEra", { current: Number(birthNum), period: targetPeriod });
+  } catch {
+    return undefined;
+  }
 }
 
 async function resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier) {
@@ -128,9 +176,9 @@ async function resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier) {
  * flop-labs/network#4361 dynamic priority tips when nextFeeMultiplier >= 10x.
  *
  * For signAsync (used by FlopChainSubmitter.prepare / prepareMortal), caller
- * nonce, blockHash, and era are preserved verbatim so tx.hash.toHex() recorded
- * in FileSpendJournal matches the tipped signed extrinsic. Local delegate mode
- * (32-block era) is never modified.
+ * nonce, blockHash, and signer are preserved verbatim. Under >=10x congestion,
+ * open/top-up calls without an external signer may shorten >32-block mortal
+ * eras to 16 or 32 blocks; local delegate mode (32-block era) is never modified.
  */
 export function wrapComputeChannelTx(api, signer) {
   const pallet = api?.tx?.computeChannel;
@@ -253,8 +301,13 @@ export function wrapComputeChannelTx(api, signer) {
             }
             const tip = await resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier);
             if (tip > 0n) {
-              // Preserve caller's nonce, blockHash, era, and signer verbatim.
-              return origSignAsync(account, { ...baseOpts, tip }, ...rest);
+              const shortEra = await resolveCongestionEra(api, method, baseOpts, tip);
+              // Preserve caller's nonce, blockHash, and signer verbatim.
+              return origSignAsync(
+                account,
+                shortEra ? { ...baseOpts, era: shortEra, tip } : { ...baseOpts, tip },
+                ...rest,
+              );
             }
             return origSignAsync(account, options, ...rest);
           },

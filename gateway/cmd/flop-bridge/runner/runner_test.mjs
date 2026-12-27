@@ -1583,6 +1583,134 @@ test("wrapComputeChannelTx signAsync injects dynamic tip under >=10x preserving 
   assert.equal(low.calls[0].opts.tip, undefined);
 });
 
+test("wrapComputeChannelTx signAsync adapts mortal era (16/32/64) under >=10x congestion", async () => {
+  const makeAdaptiveApi = ({ multiplier, refTime, birth, best, getHeaderError }) => {
+    const calls = [];
+    const createdTypes = [];
+    const makeTx = () => ({
+      paymentInfo: async () => ({ weight: { refTime: { toString: () => String(refTime) } } }),
+      signAndSend: async () => {},
+      signAsync: async (account, opts) => {
+        calls.push({ account, opts });
+        return "0xsigned";
+      },
+    });
+    const api = {
+      registry: {
+        createType: (type, value) => {
+          const obj = { type, value };
+          createdTypes.push(obj);
+          return obj;
+        },
+      },
+      rpc: {
+        chain: {
+          getFinalizedHead: async () => "0xfinhash",
+          getHeader: async (hash) => {
+            if (getHeaderError) throw getHeaderError;
+            const n = hash ? birth : best;
+            return { number: { toString: () => String(n) } };
+          },
+        },
+        system: { accountNextIndex: async () => 7 },
+      },
+      query: {
+        transactionPayment: { nextFeeMultiplier: async () => multiplier },
+      },
+      tx: {
+        computeChannel: {
+          openChannelWithOffer: makeTx,
+          timeout: makeTx,
+        },
+      },
+    };
+    return { api, calls, createdTypes };
+  };
+
+  const era64 = { isMortalEra: true, asMortalEra: { period: { toString: () => "64" } } };
+  const highMult = 100n * 10n ** 18n;
+  const lowMult = 1_500_000_000_000_000_000n;
+
+  // lag = 2 (birth=100, best=102, 100x, era64, no external signer) -> period 16 + tip injected.
+  const short = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 102 });
+  wrapComputeChannelTx(short.api, { address: "5Addr" });
+  await short.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "1", blockHash: "0xbirth", era: era64 });
+  assert.deepEqual(short.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 16 } }]);
+  assert.deepEqual(short.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 16 } });
+  assert.equal(short.calls[0].opts.nonce, "1");
+  assert.equal(short.calls[0].opts.blockHash, "0xbirth");
+  assert.ok(short.calls[0].opts.tip >= 70_000_000_000_000_000n);
+
+  // lag = 6 (birth=100, best=106, 100x, era64) -> period 32 + tip injected.
+  const mid = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 106 });
+  wrapComputeChannelTx(mid.api, { address: "5Addr" });
+  await mid.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "2", blockHash: "0xbirth", era: era64 });
+  assert.deepEqual(mid.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 32 } }]);
+  assert.deepEqual(mid.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 32 } });
+  assert.ok(mid.calls[0].opts.tip >= 70_000_000_000_000_000n);
+
+  // lag = 15 (birth=100, best=115, 100x, era64) -> preserves original era64 + tip injected.
+  const wide = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 115 });
+  wrapComputeChannelTx(wide.api, { address: "5Addr" });
+  await wide.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "3", blockHash: "0xbirth", era: era64 });
+  assert.equal(wide.createdTypes.length, 0);
+  assert.equal(wide.calls[0].opts.era, era64);
+  assert.ok(wide.calls[0].opts.tip >= 70_000_000_000_000_000n);
+
+  // External signer preserves original era64 even at lag = 2.
+  const ext = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 102 });
+  wrapComputeChannelTx(ext.api, { address: "5Addr" });
+  await ext.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "4", blockHash: "0xbirth", era: era64, signer: "ext" });
+  assert.equal(ext.createdTypes.length, 0);
+  assert.equal(ext.calls[0].opts.era, era64);
+  assert.equal(ext.calls[0].opts.signer, "ext");
+  assert.ok(ext.calls[0].opts.tip >= 70_000_000_000_000_000n);
+
+  // < 10x fee multiplier leaves original era64 and omits tip.
+  const low = makeAdaptiveApi({ multiplier: lowMult, refTime: 10_000_000_000n, birth: 100, best: 102 });
+  wrapComputeChannelTx(low.api, { address: "5Addr" });
+  await low.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "5", blockHash: "0xbirth", era: era64 });
+  assert.equal(low.createdTypes.length, 0);
+  assert.equal(low.calls[0].opts.era, era64);
+  assert.equal(low.calls[0].opts.tip, undefined);
+
+  // Non-open method (timeout) preserves original era64 while injecting tip.
+  const recovery = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 102 });
+  wrapComputeChannelTx(recovery.api, { address: "5Addr" });
+  await recovery.api.tx.computeChannel
+    .timeout("c")
+    .signAsync("5Addr", { nonce: "6", blockHash: "0xbirth", era: era64 });
+  assert.equal(recovery.createdTypes.length, 0);
+  assert.equal(recovery.calls[0].opts.era, era64);
+  assert.ok(recovery.calls[0].opts.tip >= 70_000_000_000_000_000n);
+
+  // getHeader failure preserves original era64 while injecting tip.
+  const failed = makeAdaptiveApi({
+    multiplier: highMult,
+    refTime: 10_000_000_000n,
+    birth: 100,
+    best: 102,
+    getHeaderError: new Error("rpc unavailable"),
+  });
+  wrapComputeChannelTx(failed.api, { address: "5Addr" });
+  await failed.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "7", blockHash: "0xbirth", era: era64 });
+  assert.equal(failed.createdTypes.length, 0);
+  assert.equal(failed.calls[0].opts.era, era64);
+  assert.ok(failed.calls[0].opts.tip >= 70_000_000_000_000_000n);
+});
+
 test("pool_worker reuses sessions, rolls over at maxTurns, evicts idle/LRU/failures, and shuts down cleanly", async () => {
   let clock = 1_000;
   let opened = 0;

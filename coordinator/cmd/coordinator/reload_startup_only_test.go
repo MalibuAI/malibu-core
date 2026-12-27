@@ -62,6 +62,14 @@ func TestStartupOnlyConfigDrift(t *testing.T) {
 	reloadable.Billing.RoutedRateCard = config.RoutedRateCard{
 		"grok-4.7": {PromptCreditsPerMtok: 120000, CompletionCreditsPerMtok: 600000},
 	}
+	reloadable.Billing.MediaRateCard = config.MediaRateCard{
+		"img-model": {
+			Kind: config.MediaKindImage,
+			Images: []config.MediaImageRate{
+				{Size: "1024x1024", Quality: "standard", CreditsPerImage: 40000},
+			},
+		},
+	}
 	reloadable.Storage.RequestLogRetentionDays = startup.Storage.RequestLogRetentionDays + 1
 	if got := startupOnlyConfigDrift(baseline, reloadCandidate(t, reloadable)); len(got) != 0 {
 		t.Fatalf("reloadable edits report startup-only drift %v", got)
@@ -153,5 +161,31 @@ func TestReloadCoordinatorConfigAppliesUnlimitedPlan(t *testing.T) {
 	}
 	if !cat.SalesEnabled {
 		t.Fatalf("reloaded unlimited sales_enabled not applied: %+v", cat)
+	}
+}
+
+func TestReloadCoordinatorConfigAppliesMediaRateCard(t *testing.T) {
+	defer tier2.ResetForTest()
+	h := newPricingReloadHarness(t, config.Default().Rewards)
+	h.store.SetMediaRateCard(h.startup.Billing.MediaRateCard)
+	_, baseline := reloadBaselineFor(t, h.startup)
+	reloadStartupOnlyBaseline.Store(&baseline)
+	defer reloadStartupOnlyBaseline.Store(nil)
+
+	want := config.MediaRateCard{
+		"img-model": {
+			Kind: config.MediaKindImage,
+			Images: []config.MediaImageRate{
+				{Size: "1024x1024", Quality: "standard", CreditsPerImage: 40000},
+			},
+		},
+	}
+	next := h.startup
+	next.Billing.MediaRateCard = want
+	reloadCoordinatorConfig(writeReloadConfig(t, next), "", h.startup.Tier2, zerolog.Nop(), h.ws, h.buyer, nil, nil, nil, h.store)
+
+	got := h.store.MediaRateCard()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reloaded media_rate_card = %+v, want %+v", got, want)
 	}
 }

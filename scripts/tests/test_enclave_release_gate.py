@@ -366,6 +366,19 @@ class PhalaCvmAttestationTest(unittest.TestCase):
         proc = self._run_check(api_url=self.fx.origin, manifest_url=f"https://malibu.tech/.well-known/{MANIFEST}", keys=False)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("loopback --manifest-url", proc.stderr)
+        # Production buildPhalaAttestationUrl pins https://cloud-api.phala.com and rejects bad URLs/IDs
+        js = (
+            f"import({json.dumps(HELPER.as_uri())}).then(m => {{"
+            f"  const u = m.buildPhalaAttestationUrl({json.dumps(CVM_UUID)});"
+            f"  if (u.href !== 'https://cloud-api.phala.com/api/v1/cvms/{CVM_UUID}/attestation') process.exit(10);"
+            f"  for (const bad of ['https://evil.example', 'http://evil.example', 'http://127.0.0.1:9?x=1', 'http://127.0.0.1:9#f']) {{"
+            f"    let threw = false; try {{ m.buildPhalaAttestationUrl({json.dumps(CVM_UUID)}, bad); }} catch {{ threw = true; }}"
+            f"    if (!threw) process.exit(11);"
+            f"  }}"
+            f"}})"
+        )
+        proc = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
 
     def test_phala_api_refuses_redirects_without_forwarding_key(self) -> None:
         fx2 = ManifestFixture()

@@ -40,10 +40,12 @@
  * guest-agent Worker.Info and Phala Cloud API CVM attestation rely on TLS to
  * the respective endpoint plus RTMR3 event-log replay, instance-id binding,
  * and reference identity checks; in the Phala Cloud API response, top-level
- * compose_hash, app_id, and instance_id are omitted and derived from
+ * compose_hash, app_id, and instance_id may be omitted and are derived from
  * sha256(tcb_info.app_compose) and the RTMR3-replayed event_log (any present
- * top-level fields are still cross-checked). Publish relies on
- * verify_app_compose.py to tie the measured app_compose to reviewed code.
+ * top-level fields are still cross-checked). Neither path signs unreviewed
+ * code: publish relies on verify_app_compose.py to tie the measured
+ * app_compose to the reviewed commit on main, while pinned client apps still
+ * verify the hardware TDX quote signature at runtime.
  *
  * Exit codes: 0 listed (or published and live), 1 internal error, 2 usage, 3 manifest fetch or
  * verify failure, 10 not listed, 11 revoked, 12 publish failed or not live in
@@ -107,9 +109,10 @@ const DIGEST_RE = /^[^@\s]+@sha256:[0-9a-fA-F]{64}$/;
 const ZERO64 = '0'.repeat(64);
 
 export class GateError extends Error {
-  constructor(code, message) {
+  constructor(code, message, { fatal = false } = {}) {
     super(message);
     this.code = code;
+    this.fatal = fatal;
   }
 }
 
@@ -687,6 +690,12 @@ async function measure(opts, timeoutMs) {
   const mopts = { reference: opts.reference, expectInstanceId: opts.expectInstanceId };
   if (opts.targetPhalaCvm) {
     const u = buildPhalaAttestationUrl(opts.targetPhalaCvm, opts.testPhalaApiUrl);
+    if (!opts.testPhalaApiUrl && (u.protocol !== 'https:' || !PHALA_API_HOSTS.has(u.hostname.toLowerCase()))) {
+      fail(EXIT.USAGE, 'refusing to send Phala Cloud API key to a non-Phala host');
+    }
+    if (opts.testPhalaApiUrl && (u.protocol !== 'http:' || !isLoopbackHost(u.hostname))) {
+      fail(EXIT.USAGE, 'refusing to send Phala Cloud API key to a non-loopback test URL');
+    }
     const apiKey = readPhalaApiKey();
     let bytes;
     try {
@@ -981,16 +990,16 @@ export async function runPublish(opts, log) {
       if (now.version >= version && findRelease(now, target).listed) {
         const nowDeny = await fetchDenyListDoc(manifestUrl, opts.denyKey, { timeoutMs: pollTimeout() });
         if (nowDeny.version < minDenyVersion) {
-          fail(EXIT.DENYLIST, `deny list version regressed from v${minDenyVersion} to v${nowDeny.version}`);
+          throw new GateError(EXIT.DENYLIST, `deny list version regressed from v${minDenyVersion} to v${nowDeny.version}`, { fatal: true });
         }
         if (nowDeny.revoked.has(target.composeHash)) {
-          fail(EXIT.REVOKED, 'target compose_hash was REVOKED in the signed deny list while waiting for the manifest');
+          throw new GateError(EXIT.REVOKED, 'target compose_hash was REVOKED in the signed deny list while waiting for the manifest', { fatal: true });
         }
         log(`live manifest v${now.version} lists the target`);
         return EXIT.OK;
       }
     } catch (e) {
-      if (e instanceof GateError && (e.code === EXIT.REVOKED || (e.code === EXIT.DENYLIST && e.message.startsWith('deny list version regressed')))) throw e;
+      if (e instanceof GateError && (e.code === EXIT.REVOKED || e.fatal)) throw e;
       if (!(e instanceof GateError)) throw e;
       lastPollErr = e.message;
       log(`poll: ${e.message}`);

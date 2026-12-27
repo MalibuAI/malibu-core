@@ -252,6 +252,35 @@ session:
 	if err := highBudget.Validate(); err != nil {
 		t.Fatalf("expected derived high BudgetFLOP to validate cleanly, got %v", err)
 	}
+
+	// Session.OfferIndexerURL defaults to DefaultOfferIndexerURL on testnet,
+	// stays empty on local, and rejects insecure HTTP/loopback when disabled.
+	if cfg.Session.OfferIndexerURL != DefaultOfferIndexerURL {
+		t.Fatalf("expected testnet OfferIndexerURL=%q, got %q", DefaultOfferIndexerURL, cfg.Session.OfferIndexerURL)
+	}
+	localCfg := DefaultConfig()
+	localCfg.APIKey = "local-key"
+	localCfg.Network = "local"
+	localCfg.RPCURL = "ws://127.0.0.1:9944"
+	localCfg.Wallet = WalletConfig{URI: "//Alice"}
+	localCfg.ApplyDefaults()
+	if localCfg.Session.OfferIndexerURL != "" {
+		t.Fatalf("expected empty OfferIndexerURL for local network, got %q", localCfg.Session.OfferIndexerURL)
+	}
+	if def := DefaultConfig(); def.Session.OfferIndexerURL != "" {
+		t.Fatalf("expected DefaultConfig OfferIndexerURL to remain empty, got %q", def.Session.OfferIndexerURL)
+	}
+	badIndexer := cfg
+	badIndexer.Runner.AllowLoopbackMiners = false
+	badIndexer.Session.OfferIndexerURL = "http://127.0.0.1:9999"
+	if err := badIndexer.Validate(); err == nil || !strings.Contains(err.Error(), "session.offer_indexer_url") {
+		t.Fatalf("expected session.offer_indexer_url validation error for loopback HTTP, got %v", err)
+	}
+	httpsIndexer := cfg
+	httpsIndexer.Session.OfferIndexerURL = "https://mailbox.example.invalid"
+	if err := httpsIndexer.Validate(); err != nil {
+		t.Fatalf("expected HTTPS session.offer_indexer_url to pass validation, got %v", err)
+	}
 }
 
 func TestWeiDecimalConversionExactness(t *testing.T) {

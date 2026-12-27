@@ -30,10 +30,14 @@ from scripts.tests.enclave_manifest_fixture import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ops" / "gateway-roll.sh"
 _NO_KEY_ENV = {"GATEWAY_OPERATOR_KEY": "", "GATEWAY_REPLICATION_KEY": "", "GATEWAY_ADMIN_READ_KEY": "",
-               "MALIBU_RELEASE_SIGNING_KEY_FILE": ""}
+               "MALIBU_RELEASE_SIGNING_KEY_FILE": "", "MALIBU_GATEWAY_LOCK_OWNER": "",
+               "ANTIGRAVITY_CONVERSATION_ID": "", "_MALIBU_LOCK_NONCE": ""}
 
 class RollModesTest(unittest.TestCase):
     def setUp(self) -> None:
+        lock_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(lock_tmp.cleanup)
+        self.lock_file = Path(lock_tmp.name) / "gateway-deploy.lock"
         self.fx = ManifestFixture()
         self.addCleanup(self.fx.close)
         self.info, self.compose = worker_info()
@@ -43,7 +47,8 @@ class RollModesTest(unittest.TestCase):
     def run_roll(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", str(SCRIPT), "--manifest-url", self.fx.manifest_url, *args],
                               capture_output=True, text=True, timeout=120,
-                              env={**os.environ, **_NO_KEY_ENV, **self.fx.env(), **(env or {})})
+                              env={**os.environ, **_NO_KEY_ENV, **self.fx.env(),
+                                   "MALIBU_GATEWAY_DEPLOY_LOCK": str(self.lock_file), **(env or {})})
 
     def test_manifest_check_mode(self) -> None:
         proc = self.run_roll("--mode", "manifest-check", *self.target)

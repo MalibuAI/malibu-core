@@ -33,6 +33,8 @@ const (
 	DefaultFlopMeshMinersURL = "https://flopmesh.com/api/miners"
 	// DefaultFlopMeshNetworkMapURL points to the public FLOPMesh Sybil/network-map API.
 	DefaultFlopMeshNetworkMapURL = "https://flopmesh.com/api/network-map"
+	// DefaultOfferIndexerURL points to the public FLOP testnet mailbox offer indexer.
+	DefaultOfferIndexerURL = "https://mailbox.testnet.flop.network"
 	// FlopBridgeUserAgent is sent on outbound discovery HTTP requests to avoid WAF blocks.
 	FlopBridgeUserAgent = "malibu-flop-bridge/1.0"
 	// DefaultRPCURL points to the public FLOP testnet Substrate WSS endpoint.
@@ -146,6 +148,7 @@ type SessionConfig struct {
 	MaxTokens             int        `yaml:"max_tokens"`
 	TimeoutSeconds        int        `yaml:"timeout_s"`
 	OfferProbeTimeoutSecs int        `yaml:"offer_probe_timeout_s"`
+	OfferIndexerURL       string     `yaml:"offer_indexer_url"`
 	BadMinerTTLSeconds    int        `yaml:"bad_miner_ttl_s"`
 	MaxAttempts           int        `yaml:"max_attempts"`
 	MaxQueueDepth         int        `yaml:"max_queue_depth"`
@@ -420,6 +423,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Session.OfferProbeTimeoutSecs == 0 {
 		c.Session.OfferProbeTimeoutSecs = def.Session.OfferProbeTimeoutSecs
 	}
+	if strings.TrimSpace(c.Session.OfferIndexerURL) == "" && strings.EqualFold(strings.TrimSpace(c.Network), "testnet") {
+		c.Session.OfferIndexerURL = DefaultOfferIndexerURL
+	}
 	if c.Session.BadMinerTTLSeconds == 0 {
 		c.Session.BadMinerTTLSeconds = def.Session.BadMinerTTLSeconds
 	}
@@ -637,6 +643,11 @@ func (c Config) validateSession() error {
 	}
 	if c.Session.OfferProbeTimeoutSecs <= 0 || c.Session.OfferProbeTimeoutSecs > 30 {
 		return errors.New("session.offer_probe_timeout_s must be between 1 and 30")
+	}
+	if rawOfferIndexerURL := strings.TrimSpace(c.Session.OfferIndexerURL); rawOfferIndexerURL != "" {
+		if _, err := ValidateEndpointURL(rawOfferIndexerURL, c.Runner.AllowLoopbackMiners); err != nil {
+			return fmt.Errorf("session.offer_indexer_url: %w", err)
+		}
 	}
 	if c.Session.BadMinerTTLSeconds < 0 || c.Session.BadMinerTTLSeconds > 86400 {
 		return errors.New("session.bad_miner_ttl_s must be between 0 and 86400")

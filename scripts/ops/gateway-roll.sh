@@ -46,6 +46,11 @@ Modes:
                   temporary worktree of --malibu-repo, open a PR on
                   MalibuAI/malibu and wait until the site serves it. It never
                   merges that PR.
+  lock-acquire    Acquire or renew the machine-wide gateway deploy session lease
+                  (no gateway keys or URLs required).
+  lock-release    Release the machine-wide gateway deploy session lease (fails
+                  closed if held by another owner without --force-break-lock).
+  lock-status     Print active process lock and session lease status as JSON.
 
 Enclave release manifest gate: pinned Malibu apps stop chatting with an
 enclave whose compose_hash and confinement hash are not listed in
@@ -190,6 +195,20 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
                                manifest-publish: wait this long for the site, 0..86400
                                (default 1800)
   --node-bin PATH              Node.js executable for the manifest gate (default: node)
+  --lock-file PATH             Override machine-wide gateway deploy lock path
+                               (default: $MALIBU_GATEWAY_DEPLOY_LOCK or
+                               ${XDG_STATE_HOME:-$HOME/.local/state}/malibu/gateway-deploy.lock)
+  --lock-owner OWNER           Override lock owner identifier (default:
+                               $MALIBU_GATEWAY_LOCK_OWNER, $ANTIGRAVITY_CONVERSATION_ID,
+                               or ${USER:-unknown}@<hostname>)
+  --lock-ttl SECONDS           lock-acquire: lease TTL, 60..7200 (default: 1800)
+  --lock-reason TEXT           lock-acquire: optional human-readable reason (<= 256 chars)
+  --force-break-lock           EMERGENCY ONLY: override another owner's unexpired
+                               session lease (prints loud warning to stderr).
+                               Mutating modes proceed under flock when no lease
+                               exists; on mutating modes --force-break-lock warns
+                               and leaves the lease file untouched (use
+                               lock-acquire/lock-release to replace or remove it).
   -h, --help                   Show help
 EOF
 }
@@ -227,7 +246,7 @@ require_value() {
 validate_origin_url() {
   local label="$1"
   local raw="$2"
-  python3 -B - "$label" "$raw" <<'PY'
+  python3 -I -B - "$label" "$raw" <<'PY'
 import sys, urllib.parse
 label, raw = sys.argv[1], sys.argv[2]
 if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in ("\\", "{", "}") for ch in raw):
@@ -252,7 +271,18 @@ if p.scheme == "http" and p.hostname.lower() not in ("127.0.0.1", "localhost", "
 PY
 }
 
+orig_args=("$@")
 mode=""
+lock_file=""
+lock_file_set=false
+lock_owner=""
+lock_owner_set=false
+lock_ttl=""
+lock_ttl_set=false
+lock_reason=""
+lock_reason_set=false
+force_break_lock=false
+non_lock_flag_set=false
 primary_url=""
 primary_instance_url=""
 standby_url=""
@@ -308,63 +338,129 @@ gh_bin="gh"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) require_value "$#" "$1"; mode="$2"; shift 2 ;;
-    --primary-url) require_value "$#" "$1"; primary_url="${2%/}"; shift 2 ;;
-    --primary-instance-url) require_value "$#" "$1"; primary_instance_url="${2%/}"; shift 2 ;;
-    --standby-url) require_value "$#" "$1"; standby_url="${2%/}"; shift 2 ;;
-    --operator-key-file) require_value "$#" "$1"; operator_key_file="$2"; shift 2 ;;
-    --primary-operator-key-file) require_value "$#" "$1"; primary_operator_key_file="$2"; shift 2 ;;
-    --standby-operator-key-file) require_value "$#" "$1"; standby_operator_key_file="$2"; shift 2 ;;
-    --replication-key-file) require_value "$#" "$1"; replication_key_file="$2"; shift 2 ;;
-    --primary-replication-key-file) require_value "$#" "$1"; primary_replication_key_file="$2"; shift 2 ;;
-    --standby-replication-key-file) require_value "$#" "$1"; standby_replication_key_file="$2"; shift 2 ;;
-    --monitor-key-file) require_value "$#" "$1"; monitor_key_file="$2"; shift 2 ;;
-    --primary-monitor-key-file) require_value "$#" "$1"; primary_monitor_key_file="$2"; shift 2 ;;
-    --standby-monitor-key-file) require_value "$#" "$1"; standby_monitor_key_file="$2"; shift 2 ;;
-    --standby-cvm-id) require_value "$#" "$1"; standby_cvm_id="$2"; shift 2 ;;
-    --prod-cvm-id) require_value "$#" "$1"; prod_cvm_id="$2"; shift 2 ;;
-    --standby-env) require_value "$#" "$1"; standby_env="$2"; shift 2 ;;
-    --prod-env) require_value "$#" "$1"; prod_env="$2"; shift 2 ;;
-    --former-primary-standby-env) require_value "$#" "$1"; former_primary_standby_env="$2"; shift 2 ;;
-    --peer-env) require_value "$#" "$1"; peer_env="$2"; shift 2 ;;
-    --from-ref) require_value "$#" "$1"; from_ref="$2"; shift 2 ;;
-    --to-ref) require_value "$#" "$1"; to_ref="$2"; shift 2 ;;
-    --skip-full-hash) skip_full_hash=true; shift ;;
-    --force) force=true; shift ;;
-    --accept-pending-journal) accept_pending_journal=true; shift ;;
-    --drain-timeout) require_value "$#" "$1"; drain_timeout="$2"; shift 2 ;;
-    --roll-marker) require_value "$#" "$1"; roll_marker="$2"; shift 2 ;;
-    --roll-marker-ssh) require_value "$#" "$1"; roll_marker_ssh="$2"; shift 2 ;;
-    --roll-marker-ttl) require_value "$#" "$1"; roll_marker_ttl="$2"; shift 2 ;;
-    --roll-target) require_value "$#" "$1"; roll_target="$2"; shift 2 ;;
-    --standby-exec-cmd) require_value "$#" "$1"; standby_exec_cmd="$2"; shift 2 ;;
-    --phala-bin) require_value "$#" "$1"; phala_bin="$2"; shift 2 ;;
-    --ssh-bin) require_value "$#" "$1"; ssh_bin="$2"; shift 2 ;;
-    --allow-one-way-migration) allow_one_way=true; shift ;;
-    --allow-transition-key) allow_transition_key=true; shift ;;
-    --skip-public-check) skip_public_check=true; shift ;;
-    --dry-run) dry_run=true; shift ;;
-    --target-attestation-url) require_value "$#" "$1"; target_attestation_url="$2"; shift 2 ;;
-    --target-phala-cvm-id) require_value "$#" "$1"; [[ -n "$2" ]] || die "$1 requires a non-empty value"; target_phala_cvm_id="$2"; shift 2 ;;
-    --phala-credentials-file) require_value "$#" "$1"; [[ -n "$2" ]] || die "$1 requires a non-empty value"; phala_credentials_file="$2"; shift 2 ;;
-    --target-attestation-file) require_value "$#" "$1"; target_attestation_file="$2"; shift 2 ;;
-    --target-compose-hash) require_value "$#" "$1"; target_compose_hash="$2"; shift 2 ;;
-    --target-confinement-hash) require_value "$#" "$1"; target_confinement_hash="$2"; shift 2 ;;
-    --standby-instance-id) require_value "$#" "$1"; standby_instance_id="$2"; shift 2 ;;
-    --manifest-url) require_value "$#" "$1"; manifest_url="$2"; shift 2 ;;
-    --allow-unlisted-compose-hash) allow_unlisted_compose_hash=true; shift ;;
-    --malibu-repo) require_value "$#" "$1"; malibu_repo="$2"; shift 2 ;;
-    --release-key-file) require_value "$#" "$1"; release_key_file="$2"; shift 2 ;;
-    --manifest-publish-timeout) require_value "$#" "$1"; manifest_publish_timeout="$2"; shift 2 ;;
-    --node-bin) require_value "$#" "$1"; node_bin="$2"; shift 2 ;;
-    --gh-bin) require_value "$#" "$1"; gh_bin="$2"; shift 2 ;;
+    --lock-file) require_value "$#" "$1"; lock_file="$2"; lock_file_set=true; shift 2 ;;
+    --lock-owner) require_value "$#" "$1"; lock_owner="$2"; lock_owner_set=true; shift 2 ;;
+    --lock-ttl) require_value "$#" "$1"; lock_ttl="$2"; lock_ttl_set=true; shift 2 ;;
+    --lock-reason) require_value "$#" "$1"; lock_reason="$2"; lock_reason_set=true; shift 2 ;;
+    --force-break-lock) force_break_lock=true; shift ;;
+    --primary-url) require_value "$#" "$1"; primary_url="${2%/}"; non_lock_flag_set=true; shift 2 ;;
+    --primary-instance-url) require_value "$#" "$1"; primary_instance_url="${2%/}"; non_lock_flag_set=true; shift 2 ;;
+    --standby-url) require_value "$#" "$1"; standby_url="${2%/}"; non_lock_flag_set=true; shift 2 ;;
+    --operator-key-file) require_value "$#" "$1"; operator_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --primary-operator-key-file) require_value "$#" "$1"; primary_operator_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --standby-operator-key-file) require_value "$#" "$1"; standby_operator_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --replication-key-file) require_value "$#" "$1"; replication_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --primary-replication-key-file) require_value "$#" "$1"; primary_replication_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --standby-replication-key-file) require_value "$#" "$1"; standby_replication_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --monitor-key-file) require_value "$#" "$1"; monitor_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --primary-monitor-key-file) require_value "$#" "$1"; primary_monitor_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --standby-monitor-key-file) require_value "$#" "$1"; standby_monitor_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --standby-cvm-id) require_value "$#" "$1"; standby_cvm_id="$2"; non_lock_flag_set=true; shift 2 ;;
+    --prod-cvm-id) require_value "$#" "$1"; prod_cvm_id="$2"; non_lock_flag_set=true; shift 2 ;;
+    --standby-env) require_value "$#" "$1"; standby_env="$2"; non_lock_flag_set=true; shift 2 ;;
+    --prod-env) require_value "$#" "$1"; prod_env="$2"; non_lock_flag_set=true; shift 2 ;;
+    --former-primary-standby-env) require_value "$#" "$1"; former_primary_standby_env="$2"; non_lock_flag_set=true; shift 2 ;;
+    --peer-env) require_value "$#" "$1"; peer_env="$2"; non_lock_flag_set=true; shift 2 ;;
+    --from-ref) require_value "$#" "$1"; from_ref="$2"; non_lock_flag_set=true; shift 2 ;;
+    --to-ref) require_value "$#" "$1"; to_ref="$2"; non_lock_flag_set=true; shift 2 ;;
+    --skip-full-hash) skip_full_hash=true; non_lock_flag_set=true; shift ;;
+    --force) force=true; non_lock_flag_set=true; shift ;;
+    --accept-pending-journal) accept_pending_journal=true; non_lock_flag_set=true; shift ;;
+    --drain-timeout) require_value "$#" "$1"; drain_timeout="$2"; non_lock_flag_set=true; shift 2 ;;
+    --roll-marker) require_value "$#" "$1"; roll_marker="$2"; non_lock_flag_set=true; shift 2 ;;
+    --roll-marker-ssh) require_value "$#" "$1"; roll_marker_ssh="$2"; non_lock_flag_set=true; shift 2 ;;
+    --roll-marker-ttl) require_value "$#" "$1"; roll_marker_ttl="$2"; non_lock_flag_set=true; shift 2 ;;
+    --roll-target) require_value "$#" "$1"; roll_target="$2"; non_lock_flag_set=true; shift 2 ;;
+    --standby-exec-cmd) require_value "$#" "$1"; standby_exec_cmd="$2"; non_lock_flag_set=true; shift 2 ;;
+    --phala-bin) require_value "$#" "$1"; phala_bin="$2"; non_lock_flag_set=true; shift 2 ;;
+    --ssh-bin) require_value "$#" "$1"; ssh_bin="$2"; non_lock_flag_set=true; shift 2 ;;
+    --allow-one-way-migration) allow_one_way=true; non_lock_flag_set=true; shift ;;
+    --allow-transition-key) allow_transition_key=true; non_lock_flag_set=true; shift ;;
+    --skip-public-check) skip_public_check=true; non_lock_flag_set=true; shift ;;
+    --dry-run) dry_run=true; non_lock_flag_set=true; shift ;;
+    --target-attestation-url) require_value "$#" "$1"; target_attestation_url="$2"; non_lock_flag_set=true; shift 2 ;;
+    --target-phala-cvm-id) require_value "$#" "$1"; [[ -n "$2" ]] || die "$1 requires a non-empty value"; target_phala_cvm_id="$2"; non_lock_flag_set=true; shift 2 ;;
+    --phala-credentials-file) require_value "$#" "$1"; [[ -n "$2" ]] || die "$1 requires a non-empty value"; phala_credentials_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --target-attestation-file) require_value "$#" "$1"; target_attestation_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --target-compose-hash) require_value "$#" "$1"; target_compose_hash="$2"; non_lock_flag_set=true; shift 2 ;;
+    --target-confinement-hash) require_value "$#" "$1"; target_confinement_hash="$2"; non_lock_flag_set=true; shift 2 ;;
+    --standby-instance-id) require_value "$#" "$1"; standby_instance_id="$2"; non_lock_flag_set=true; shift 2 ;;
+    --manifest-url) require_value "$#" "$1"; manifest_url="$2"; non_lock_flag_set=true; shift 2 ;;
+    --allow-unlisted-compose-hash) allow_unlisted_compose_hash=true; non_lock_flag_set=true; shift ;;
+    --malibu-repo) require_value "$#" "$1"; malibu_repo="$2"; non_lock_flag_set=true; shift 2 ;;
+    --release-key-file) require_value "$#" "$1"; release_key_file="$2"; non_lock_flag_set=true; shift 2 ;;
+    --manifest-publish-timeout) require_value "$#" "$1"; manifest_publish_timeout="$2"; non_lock_flag_set=true; shift 2 ;;
+    --node-bin) require_value "$#" "$1"; node_bin="$2"; non_lock_flag_set=true; shift 2 ;;
+    --gh-bin) require_value "$#" "$1"; gh_bin="$2"; non_lock_flag_set=true; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; die "unknown argument: $1" ;;
   esac
 done
 
 case "$mode" in
-  preflight|fence|unfence|deploy-standby|deploy-prod|demote-primary|switch|roll|rollback|manifest-check|manifest-publish) ;;
-  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, switch, roll, rollback, manifest-check, or manifest-publish" ;;
+  preflight|fence|unfence|deploy-standby|deploy-prod|demote-primary|switch|roll|rollback|manifest-check|manifest-publish|lock-acquire|lock-release|lock-status) ;;
+  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, switch, roll, rollback, manifest-check, manifest-publish, lock-acquire, lock-release, or lock-status" ;;
+esac
+
+script_dir="$(python3 -I -B -c 'import os,sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "${BASH_SOURCE[0]}" 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P))"
+scrub_secret_env=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY -u PHALA_CLOUD_API_KEY)
+scrub_env_base=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY -u _MALIBU_LOCK_NONCE)
+scrub_env=("${scrub_env_base[@]}" -u PHALA_CLOUD_API_KEY)
+scrub_node_env=(-u NODE_OPTIONS -u NODE_TLS_REJECT_UNAUTHORIZED -u NODE_USE_ENV_PROXY -u NODE_EXTRA_CA_CERTS -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy)
+
+# --- gateway deploy lock option validation & lock modes ---------------------
+if [[ "$lock_file_set" == "true" && -z "$lock_file" ]]; then
+  die "--lock-file requires a non-empty value"
+fi
+if [[ "$lock_owner_set" == "true" && -z "$lock_owner" ]]; then
+  die "--lock-owner requires a non-empty value"
+fi
+if [[ "$lock_ttl_set" == "true" && -z "$lock_ttl" ]]; then
+  die "--lock-ttl requires a non-empty value"
+fi
+if [[ "$lock_ttl_set" == "true" && "$mode" != "lock-acquire" ]]; then
+  die "--lock-ttl is used only with --mode lock-acquire"
+fi
+if [[ "$lock_reason_set" == "true" && "$mode" != "lock-acquire" ]]; then
+  die "--lock-reason is used only with --mode lock-acquire"
+fi
+is_mutating_mode=false
+case "$mode" in
+  fence|unfence|deploy-standby|deploy-prod|demote-primary|switch|roll|rollback) is_mutating_mode=true ;;
+esac
+if [[ "$force_break_lock" == "true" && "$mode" != "lock-acquire" && "$mode" != "lock-release" && "$is_mutating_mode" != "true" ]]; then
+  die "--force-break-lock is used only with lock-acquire, lock-release, or mutating modes"
+fi
+case "$mode" in
+  lock-acquire|lock-release|lock-status)
+    if [[ "$non_lock_flag_set" == "true" ]]; then
+      die "--mode $mode does not accept gateway/deploy/manifest/dry-run flags"
+    fi
+    lock_subcmd="${mode#lock-}"
+    lock_cmd_args=()
+    if [[ "$lock_file_set" == "true" ]]; then
+      lock_cmd_args+=("--lock-file=$lock_file")
+    fi
+    if [[ "$mode" != "lock-status" && "$lock_owner_set" == "true" ]]; then
+      lock_cmd_args+=("--owner=$lock_owner")
+    elif [[ "$mode" == "lock-status" && "$lock_owner_set" == "true" ]]; then
+      die "--lock-owner is not used with --mode lock-status"
+    fi
+    if [[ "$mode" == "lock-acquire" ]]; then
+      if [[ "$lock_ttl_set" == "true" ]]; then
+        lock_cmd_args+=("--ttl=$lock_ttl")
+      fi
+      if [[ "$lock_reason_set" == "true" ]]; then
+        lock_cmd_args+=("--reason=$lock_reason")
+      fi
+    fi
+    if [[ "$force_break_lock" == "true" ]]; then
+      lock_cmd_args+=("--force-break-lock")
+    fi
+    # scrub_env strips _MALIBU_LOCK_NONCE and all secret env vars; lock-*
+    # subcommands always acquire LOCK_EX | LOCK_NB and ignore any caller nonce.
+    exec env "${scrub_env[@]}" python3 -I -B "$script_dir/gateway_deploy_lock.py" "$lock_subcmd" ${lock_cmd_args[@]+"${lock_cmd_args[@]}"}
+    ;;
 esac
 
 # --- enclave release manifest gate options ----------------------------------
@@ -518,7 +614,7 @@ require_primary_instance_url() {
     die "--primary-instance-url is required for $what"
   fi
   [[ -n "$primary_url" ]] || return 0
-  python3 -B - "$primary_url" "$primary_instance_url" "$what" <<'PY'
+  python3 -I -B - "$primary_url" "$primary_instance_url" "$what" <<'PY'
 import sys, urllib.parse
 def canon(raw):
     p = urllib.parse.urlsplit(raw)
@@ -556,7 +652,7 @@ read_key_file() {
   local min_bytes="$3"
   [[ -f "$path" && ! -L "$path" && -r "$path" ]] || \
     die "$flag must be a readable regular non-symlink file"
-  python3 -B - "$flag" "$path" "$min_bytes" <<'PY'
+  python3 -I -B - "$flag" "$path" "$min_bytes" <<'PY'
 import os, stat, sys
 flag, path, min_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
 fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -652,10 +748,6 @@ load_key key_transition_primary --primary-operator-key-file "$primary_operator_k
 load_key key_transition_standby --standby-operator-key-file "$standby_operator_key_file" 1
 # Child processes never need these.
 phala_cloud_api_key="${PHALA_CLOUD_API_KEY:-}"
-unset GATEWAY_OPERATOR_KEY GATEWAY_REPLICATION_KEY GATEWAY_ADMIN_READ_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY PHALA_CLOUD_API_KEY
-scrub_env_base=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY)
-scrub_env=("${scrub_env_base[@]}" -u PHALA_CLOUD_API_KEY)
-scrub_node_env=(-u NODE_OPTIONS -u NODE_TLS_REJECT_UNAUTHORIZED -u NODE_USE_ENV_PROXY -u NODE_EXTRA_CA_CERTS -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy)
 
 # call_keys SCOPE TARGET prints "class key" lines, in the order they are
 # tried: the key of the call's own class for that target, then the target's
@@ -731,7 +823,67 @@ case "$mode" in
     ;;
 esac
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# --- machine-wide deploy lock (mutating non-dry-run modes only) -------------
+# Must run after flag/URL/key validation and BEFORE unsetting caller key env
+# vars, creating tmp_root, or making any network call/mutation.
+# Threat model: advisory single-UID protection; _MALIBU_LOCK_NONCE is only
+# accepted when verify confirms an active LOCK_EX holder, matching nonce, and
+# matching wrapper_pid/child_pid PPID.
+malibu_lock_wrapper_pid=""
+in_switch_cleanup=false
+require_lock_wrapper_alive() {
+  # Checks live PPID before each mutating step so a SIGKILLed wrapper stops
+  # the child before the next mutation (an already-in-flight HTTP/CLI call may
+  # still finish; timeouts must signal the full process group). Theoretical
+  # limitation: PID reuse matching the dead wrapper's exact PID could pass.
+  [[ -n "$malibu_lock_wrapper_pid" && "$in_switch_cleanup" != "true" ]] || return 0
+  local live_ppid=""
+  live_ppid="$(ps -o ppid= -p "$$" 2>/dev/null | tr -d '[:space:]')" || true
+  if [[ -z "$live_ppid" && -r "/proc/$$/status" ]]; then
+    live_ppid="$(awk '/^PPid:/{print $2; exit}' "/proc/$$/status" 2>/dev/null | tr -d '[:space:]')" || true
+  fi
+  if [[ -z "$live_ppid" ]]; then
+    die "could not determine live parent PID for gateway deploy lock wrapper check (expected pid $malibu_lock_wrapper_pid); aborting before next mutation"
+  fi
+  if [[ "$live_ppid" != "$malibu_lock_wrapper_pid" ]]; then
+    die "gateway deploy lock wrapper (pid $malibu_lock_wrapper_pid) exited unexpectedly (current ppid=$live_ppid); aborting before next mutation"
+  fi
+}
+
+if [[ "$is_mutating_mode" == "true" && "$dry_run" != "true" ]]; then
+  if [[ -n "${_MALIBU_LOCK_NONCE:-}" ]]; then
+    verify_args=()
+    if [[ "$lock_file_set" == "true" ]]; then
+      verify_args+=("--lock-file=$lock_file")
+    fi
+    # scrub_secret_env strips all 6 operator/cloud secret env vars while
+    # intentionally preserving _MALIBU_LOCK_NONCE for verify (unset right after).
+    env "${scrub_secret_env[@]}" python3 -I -B "$script_dir/gateway_deploy_lock.py" verify ${verify_args[@]+"${verify_args[@]}"} || exit 1
+    malibu_lock_wrapper_pid="$PPID"
+    unset _MALIBU_LOCK_NONCE
+  else
+    run_lock_args=("--mode=$mode")
+    if [[ "$lock_file_set" == "true" ]]; then
+      run_lock_args+=("--lock-file=$lock_file")
+    fi
+    if [[ "$lock_owner_set" == "true" ]]; then
+      run_lock_args+=("--owner=$lock_owner")
+    fi
+    if [[ "$force_break_lock" == "true" ]]; then
+      run_lock_args+=("--force-break-lock")
+    fi
+    # GATEWAY_OPERATOR_KEY, GATEWAY_ADMIN_KEY, and COORDINATOR_OPERATOR_KEY are
+    # never read by this script, so unset them before exec. The 3 vars it does
+    # read (GATEWAY_REPLICATION_KEY, GATEWAY_ADMIN_READ_KEY, PHALA_CLOUD_API_KEY)
+    # are forwarded to the re-exec'd child and scrubbed from the wrapper process
+    # environment immediately after Popen() inside gateway_deploy_lock.py.
+    unset GATEWAY_OPERATOR_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY
+    exec python3 -I -B "$script_dir/gateway_deploy_lock.py" run "${run_lock_args[@]}" -- "${BASH:-bash}" -- "$script_dir/gateway-roll.sh" "${orig_args[@]}"
+  fi
+fi
+unset _MALIBU_LOCK_NONCE
+unset GATEWAY_OPERATOR_KEY GATEWAY_REPLICATION_KEY GATEWAY_ADMIN_READ_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY PHALA_CLOUD_API_KEY
+
 repo_root="$(cd "$script_dir/../.." && pwd -P)"
 tee_dir="$repo_root/deploy/tee"
 
@@ -1393,6 +1545,7 @@ do_standby_promote_http() {
   # 330s gives 30s headroom over the gateway's 300s write deadline
   # (pause 30s + sync_final 180s + commit 60s = 270s worst-case server budget).
   if [[ "$dry_flag" == "false" ]]; then
+    require_lock_wrapper_alive
     promoted_live=true
   fi
   code="$(curl_with_auth replication standby POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 330)" || die "could not send the request"
@@ -1470,6 +1623,7 @@ wait_demote_done() {
 }
 
 do_demote_primary() {
+  require_lock_wrapper_alive
   local target_url="$1"
   local expected_gens_file="$2"
   local body_file="$tmp_root/demote-body.json"
@@ -1620,6 +1774,7 @@ do_fence() {
     printf '[gateway-roll] DRY-RUN verify drained=true and journal_{pending,quarantined,malformed,torn_tails}==0\n'
     return 0
   fi
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/fence.json"
   local code
   # Older primaries reject unknown fields, so the option is sent only when set.
@@ -1689,6 +1844,7 @@ do_unfence() {
     printf '[gateway-roll] DRY-RUN POST %s/admin/replication/unfence\n' "$primary_instance_url"
     return 0
   fi
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/unfence.json"
   local code
   local body="{}"
@@ -1710,6 +1866,7 @@ stage_and_deploy() {
   local role="$1"
   local cvm_id="$2"
   local env_file="$3"
+  [[ "$dry_run" == "true" ]] || require_lock_wrapper_alive
   local phala_src compose_name
   if [[ "$role" == "standby" ]]; then
     phala_src="phala.standby.toml"
@@ -1892,6 +2049,7 @@ PY
 # The fenced final pass is left with the last changes. Nothing depends on it
 # but the length of the interruption.
 switch_prepare() {
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/switch-prepare.json"
   local code before now deadline
   # Also refuses when the primary reaches no standby.
@@ -1921,6 +2079,7 @@ PY
 # known: switch_phase is "promoted" on return. When the standby reports that
 # it was not promoted, it sets "fenced" and stops the script, which unfences.
 switch_promote() {
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/switch-promote.json"
   local sync_final=true
   local sends=0
@@ -2031,6 +2190,7 @@ switch_demote() {
   local attempt demote_state
   switch_hold_counters
   for attempt in 1 2 3 4 5; do
+    require_lock_wrapper_alive
     if ( do_demote_primary "$primary_instance_url" "$1" ); then
       return 0
     fi
@@ -2049,6 +2209,7 @@ switch_demote() {
 # switch_cleanup reports, and undoes a fence that no promotion followed. The
 # primary itself refuses an unfence once a peer took over.
 switch_cleanup() {
+  in_switch_cleanup=true
   case "$switch_phase" in
     fenced)
       printf '[gateway-roll] the standby was not promoted; unfencing the primary\n' >&2
@@ -2342,6 +2503,7 @@ PY
       exit 0
     fi
     if [[ -n "$standby_exec_cmd" ]]; then
+      require_lock_wrapper_alive
       printf '[gateway-roll] running standby sync-final and promote hook\n'
       env "${scrub_env[@]}" bash -c "$standby_exec_cmd"
     else

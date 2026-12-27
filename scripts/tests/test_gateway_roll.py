@@ -76,7 +76,14 @@ def _make_fake_env(compose_path: Path, out_path: Path) -> None:
 
 
 # The key variables the script reads, emptied so a caller's shell cannot leak in.
-_NO_KEY_ENV = {"GATEWAY_OPERATOR_KEY": "", "GATEWAY_REPLICATION_KEY": "", "GATEWAY_ADMIN_READ_KEY": ""}
+_NO_KEY_ENV = {
+    "GATEWAY_OPERATOR_KEY": "",
+    "GATEWAY_REPLICATION_KEY": "",
+    "GATEWAY_ADMIN_READ_KEY": "",
+    "MALIBU_GATEWAY_LOCK_OWNER": "",
+    "ANTIGRAVITY_CONVERSATION_ID": "",
+    "_MALIBU_LOCK_NONCE": "",
+}
 
 
 class _MockPrimary(http.server.ThreadingHTTPServer):
@@ -176,6 +183,19 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
 
 
 class GatewayRollScriptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        lock_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(lock_tmp.cleanup)
+        self.lock_file = Path(lock_tmp.name) / "gateway-deploy.lock"
+
+    def _lock_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        return {
+            **os.environ,
+            **_NO_KEY_ENV,
+            "MALIBU_GATEWAY_DEPLOY_LOCK": str(self.lock_file),
+            **(extra or {}),
+        }
+
     def _start_primary(self, quarantined: int = 0) -> tuple[_MockPrimary, str]:
         srv = _MockPrimary(("127.0.0.1", 0), _PrimaryHandler)
         srv.journal_quarantined = quarantined
@@ -201,6 +221,7 @@ class GatewayRollScriptTest(unittest.TestCase):
                     ["bash", str(SCRIPT), "--mode", "preflight", flag, val],
                     capture_output=True,
                     text=True,
+                    env=self._lock_env(),
                 )
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("refused", proc.stderr)
@@ -220,6 +241,7 @@ class GatewayRollScriptTest(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=self._lock_env(),
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("journal_quarantined=2", proc.stderr)
@@ -238,6 +260,7 @@ class GatewayRollScriptTest(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=self._lock_env(),
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("all 4 journal counters == 0", ok.stdout)
@@ -250,14 +273,14 @@ class GatewayRollScriptTest(unittest.TestCase):
             key_file.write_text("op-secret-token\n", encoding="utf-8")
             cmd = ["bash", str(SCRIPT), "--mode", "fence", "--primary-instance-url", url,
                    "--primary-operator-key-file", str(key_file), "--allow-transition-key"]
-            proc = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **_NO_KEY_ENV})
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=self._lock_env())
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("it is NOT fenced", proc.stderr)
             self.assertNotIn("remains FENCED", proc.stderr)
             self.assertNotIn(b"skip_full_hash", srv.last_body)
 
             ok = subprocess.run([*cmd, "--skip-full-hash"], capture_output=True, text=True,
-                                env={**os.environ, **_NO_KEY_ENV})
+                                env=self._lock_env())
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("WARNING: gateway: not tracked", ok.stderr)
             self.assertEqual(json.loads(srv.last_body), {"drain_timeout_seconds": 45, "skip_full_hash": True})
@@ -290,6 +313,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 ],
                 capture_output=True,
                 text=True,
+                env=self._lock_env(),
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             logged = log_file.read_text(encoding="utf-8")
@@ -316,13 +340,14 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 ],
                 capture_output=True,
                 text=True,
+                env=self._lock_env(),
             )
             self.assertNotEqual(fproc.returncode, 0)
             self.assertFalse(marker.exists(), "roll marker must be cleaned up on failure")
 
     def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True,
-                              env={**os.environ, **_NO_KEY_ENV, **(env or {})}, timeout=60)
+                              env=self._lock_env(env), timeout=60)
 
     def test_control_calls_need_the_instance_url(self) -> None:
         srv, url = self._start_primary()
@@ -559,6 +584,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
             child = seen_env.read_text(encoding="utf-8")
             for n in names:
                 self.assertNotIn(f"{n}=", child)
+            self.assertNotIn("_MALIBU_LOCK_NONCE=", child)
             self.assertNotIn("child-env-probe", child + proc.stdout + proc.stderr)
 
     def test_roll_dry_run_and_rollback_override_refused(self) -> None:
@@ -566,6 +592,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
             ["bash", str(SCRIPT), "--mode", "rollback", "--allow-one-way-migration"],
             capture_output=True,
             text=True,
+            env=self._lock_env(),
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("not allowed with --mode rollback", proc.stderr)
@@ -594,6 +621,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 ],
                 capture_output=True,
                 text=True,
+                env=self._lock_env(),
             )
             self.assertNotEqual(same_id.returncode, 0)
             self.assertIn("must differ", same_id.stderr)
@@ -615,7 +643,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 ],
                 capture_output=True,
                 text=True,
-                env={**os.environ, **_NO_KEY_ENV, "PATH": _stand_in_policy_path(td)},
+                env=self._lock_env({"PATH": _stand_in_policy_path(td)}),
             )
             self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
             self.assertIn(f"--env-file {st_env}", dry.stdout)
@@ -754,6 +782,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                     ["bash", str(SCRIPT), "--mode", "preflight", *bad_args],
                     capture_output=True,
                     text=True,
+                    env=self._lock_env(),
                 )
                 self.assertNotEqual(proc.returncode, 0)
 
@@ -788,6 +817,7 @@ cat > /dev/null
                 ],
                 capture_output=True,
                 text=True,
+                env=self._lock_env(),
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             lines = ssh_log.read_text(encoding="utf-8").splitlines()
@@ -1065,7 +1095,7 @@ fi
                 capture_output=True,
                 text=True,
                 timeout=60,
-                env={**os.environ, **_NO_KEY_ENV, **fx.env(), "PATH": _stand_in_policy_path(td)},
+                env=self._lock_env({**fx.env(), "PATH": _stand_in_policy_path(td)}),
             )
             if gate == "none":
                 self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
@@ -1127,7 +1157,7 @@ fi
                 ],
                 capture_output=True,
                 text=True,
-                env={**os.environ, **_NO_KEY_ENV},
+                env=self._lock_env(),
             )
             self.assertNotEqual(unf.returncode, 0)
             self.assertIn("fenced+drained", unf.stderr)
@@ -1314,6 +1344,7 @@ class SwitchModeTest(unittest.TestCase):
         self.key = Path(tmp.name) / "replication.key"
         self.key.write_text(self.pair.KEY.removeprefix("Bearer ") + "\n")
         self.marker = Path(tmp.name) / "marker.json"
+        self.lock_file = Path(tmp.name) / "gateway-deploy.lock"
         # The standby's guest agent and a signed manifest that lists it.
         self.fx = ManifestFixture()
         self.addCleanup(self.fx.close)
@@ -1330,7 +1361,7 @@ class SwitchModeTest(unittest.TestCase):
              "--replication-key-file", str(self.key), "--roll-marker", str(self.marker),
              *(self.gate if gate is None and mode == "switch" else gate or []), *extra],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env={**os.environ, **_NO_KEY_ENV, **self.fx.env()},
+            env={**os.environ, **_NO_KEY_ENV, **self.fx.env(), "MALIBU_GATEWAY_DEPLOY_LOCK": str(self.lock_file)},
         )
 
     def switch(self, *extra: str, mode: str = "switch", gate: list[str] | None = None) -> tuple[int, str]:

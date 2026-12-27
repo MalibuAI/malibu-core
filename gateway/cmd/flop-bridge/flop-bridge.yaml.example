@@ -59,6 +59,9 @@ session:
   max_tokens: 2048
   timeout_s: 360
   offer_probe_timeout_s: 4
+  # Offer-indexer origin URL queried on HTTP 503 from a miner's /session/offer endpoint.
+  # Defaults to https://mailbox.testnet.flop.network when network is testnet.
+  offer_indexer_url: https://mailbox.testnet.flop.network
   bad_miner_ttl_s: 3600
   max_attempts: 2
   max_queue_depth: 8
@@ -69,7 +72,7 @@ session:
     # FileSpendJournal survives reboots (default temp dir may be cleared on reboot).
     # journal_dir: /var/lib/macprovider/flop-bridge-journal
     # Optional offer-indexer origin URL (SDK appends /api/session-offers?...).
-    # indexer_url: https://flopmesh.com
+    # indexer_url: https://mailbox.testnet.flop.network
     window_seconds: 1800
     min_offer_window_seconds: 600
     max_lock_seconds: 14400

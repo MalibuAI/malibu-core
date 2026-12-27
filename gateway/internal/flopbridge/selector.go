@@ -38,6 +38,7 @@ type Candidate struct {
 	Pubkey              [32]byte
 	Endpoint            string
 	Model               string
+	ModelHash           string
 	MinEscrowWei        *big.Int
 	EffectiveEscrowFLOP float64
 	MaxTokens           int
@@ -627,6 +628,7 @@ func (s *Selector) selectFromFirstsetPick(ctx context.Context, model string, req
 			Pubkey:              pub,
 			Endpoint:            endpoint,
 			Model:               model,
+			ModelHash:           strings.TrimSpace(item.ModelHash),
 			MinEscrowWei:        minWei,
 			EffectiveEscrowFLOP: effFLOP,
 			MaxTokens:           clampPositiveTokens(requestedMaxTokens, 0, s.cfg.Session.MaxTokens),
@@ -671,6 +673,7 @@ type catalogMinerRecord struct {
 		Status string `json:"status"`
 	} `json:"keyBinding"`
 	Model     string  `json:"model"`
+	ModelHash string  `json:"modelHash"`
 	MinEscrow *string `json:"minEscrow"`
 	Uptime    *struct {
 		Ready24h float64 `json:"ready24h"`
@@ -824,6 +827,7 @@ func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, reque
 		Pubkey:              pub,
 		Endpoint:            endpoint,
 		Model:               model,
+		ModelHash:           strings.TrimSpace(rec.ModelHash),
 		MinEscrowWei:        minWei,
 		EffectiveEscrowFLOP: effFLOP,
 		MaxTokens:           clampPositiveTokens(requestedMaxTokens, 0, s.cfg.Session.MaxTokens),
@@ -1361,6 +1365,99 @@ type sessionOfferEnvelope struct {
 	MinerSignature string `json:"minerSignature"`
 }
 
+type mailboxOffersEnvelope struct {
+	Data []mailboxOfferRow `json:"data"`
+}
+
+type mailboxOfferRow struct {
+	Offer          json.RawMessage `json:"offer"`
+	MinerSignature string          `json:"minerSignature"`
+	OnChainFacts   *struct {
+		Active      *bool `json:"active"`
+		Blacklisted bool  `json:"blacklisted"`
+	} `json:"onChainFacts"`
+}
+
+type unsignedIntString string
+
+func (u *unsignedIntString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*u = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		if !isAllASCIIDigits(s) {
+			return fmt.Errorf("invalid unsigned integer string %q", s)
+		}
+		*u = unsignedIntString(s)
+		return nil
+	}
+	if !isAllASCIIDigits(string(trimmed)) {
+		return fmt.Errorf("invalid unsigned integer literal %q", string(trimmed))
+	}
+	*u = unsignedIntString(trimmed)
+	return nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexBytes(s string, byteLen int) bool {
+	if byteLen < 0 || !strings.HasPrefix(s, "0x") || len(s) != 2+byteLen*2 {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return true
+}
+
+type mailboxOfferPayload struct {
+	Miner         string            `json:"miner"`
+	Model         string            `json:"model"`
+	ModelHash     string            `json:"modelHash"`
+	EnclaveKey    string            `json:"enclaveKey"`
+	MinEscrow     unsignedIntString `json:"minEscrow"`
+	MaxDuration   unsignedIntString `json:"maxDuration"`
+	Expiry        unsignedIntString `json:"expiry"`
+	Nonce         unsignedIntString `json:"nonce"`
+	Precision     int               `json:"precision"`
+	MaxTurns      int               `json:"maxTurns"`
+	ReattestEvery int               `json:"reattestEvery"`
+	CapacityHint  int               `json:"capacityHint"`
+	MaxTokens     int               `json:"maxTokens"`
+	Forward       json.RawMessage   `json:"forward"`
+}
+
+type validatedMailboxOffer struct {
+	offerRaw       json.RawMessage
+	minerSignature string
+	minEscrowWei   *big.Int
+	expiry         *big.Int
+	maxTurns       int
+	maxTokens      int
+}
+
 func (s *Selector) probeCandidateOffer(ctx context.Context, cand Candidate, maxEscrowWei *big.Int) (Candidate, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Session.OfferProbeTimeoutSecs)*time.Second)
 	defer cancel()
@@ -1373,6 +1470,10 @@ func (s *Selector) probeCandidateOffer(ctx context.Context, cand Candidate, maxE
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return Candidate{}, false
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable && strings.TrimSpace(s.cfg.Session.OfferIndexerURL) != "" {
+		_ = resp.Body.Close()
+		return s.probeMailboxOffer(probeCtx, cand, maxEscrowWei)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -1405,6 +1506,168 @@ func (s *Selector) probeCandidateOffer(ctx context.Context, cand Candidate, maxE
 	}
 	cand.SignedOffer = json.RawMessage(bytes.Clone(body))
 	return cand, true
+}
+
+func (s *Selector) probeMailboxOffer(ctx context.Context, cand Candidate, maxEscrowWei *big.Int) (Candidate, bool) {
+	baseURL := strings.TrimSpace(s.cfg.Session.OfferIndexerURL)
+	if baseURL == "" {
+		return Candidate{}, false
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return Candidate{}, false
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/session-offers"
+	q := url.Values{}
+	q.Set("miner", cand.Miner)
+	q.Set("limit", "10")
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return Candidate{}, false
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", FlopBridgeUserAgent)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return Candidate{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Candidate{}, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOfferBodyBytes+1))
+	if err != nil || len(body) > maxOfferBodyBytes {
+		return Candidate{}, false
+	}
+	var env mailboxOffersEnvelope
+	if err := json.Unmarshal(body, &env); err != nil || len(env.Data) == 0 {
+		return Candidate{}, false
+	}
+
+	var best *validatedMailboxOffer
+	for _, row := range env.Data {
+		candOffer, ok := validateMailboxOfferRow(row, cand, maxEscrowWei)
+		if !ok {
+			continue
+		}
+		if best == nil || isBetterMailboxOffer(candOffer, *best, s.cfg.Session.Pool.Enabled) {
+			copied := candOffer
+			best = &copied
+		}
+	}
+	if best == nil {
+		return Candidate{}, false
+	}
+
+	cleanEnvelope, err := json.Marshal(struct {
+		Offer          json.RawMessage `json:"offer"`
+		MinerSignature string          `json:"minerSignature"`
+	}{
+		Offer:          best.offerRaw,
+		MinerSignature: best.minerSignature,
+	})
+	if err != nil {
+		return Candidate{}, false
+	}
+	cand.MinEscrowWei = best.minEscrowWei
+	if offerFLOP := WeiToFLOPFloat(best.minEscrowWei); offerFLOP > cand.EffectiveEscrowFLOP {
+		cand.EffectiveEscrowFLOP = offerFLOP
+	}
+	if best.maxTokens > 0 && best.maxTokens < cand.MaxTokens {
+		cand.MaxTokens = best.maxTokens
+	}
+	cand.SignedOffer = json.RawMessage(cleanEnvelope)
+	return cand, true
+}
+
+// validateMailboxOfferRow performs stateless pre-flight validation on a single
+// mailbox indexer row. Because Selector holds no Substrate RPC client, offer
+// fields that depend on live chain state — block-height expiry (`offer.expiry > block`),
+// `feeProfile`, `usedOfferNonces`, exact `modelHash` when the discovery source
+// omitted it, and cryptographic sr25519 verification of `minerSignature` against
+// `sessionOfferMessage(genesisHash, offer)` — are enforced downstream by the
+// Node runner (@flop-labs/sdk / bounded_runtime.mjs) and on-chain before any
+// funds are escrowed.
+func validateMailboxOfferRow(row mailboxOfferRow, cand Candidate, maxEscrowWei *big.Int) (validatedMailboxOffer, bool) {
+	offerTrimmed := bytes.TrimSpace(row.Offer)
+	if len(offerTrimmed) == 0 || offerTrimmed[0] != '{' {
+		return validatedMailboxOffer{}, false
+	}
+	if !isHexBytes(row.MinerSignature, 64) {
+		return validatedMailboxOffer{}, false
+	}
+	if row.OnChainFacts != nil && (row.OnChainFacts.Blacklisted || (row.OnChainFacts.Active != nil && !*row.OnChainFacts.Active)) {
+		return validatedMailboxOffer{}, false
+	}
+	var parsed mailboxOfferPayload
+	if err := json.Unmarshal(offerTrimmed, &parsed); err != nil {
+		return validatedMailboxOffer{}, false
+	}
+	if fwd := bytes.TrimSpace(parsed.Forward); len(fwd) > 0 && !bytes.Equal(fwd, []byte("null")) && !bytes.Equal(fwd, []byte("false")) {
+		return validatedMailboxOffer{}, false
+	}
+	_, offerPub, err := DecodeSS58(parsed.Miner)
+	if err != nil || offerPub != cand.Pubkey {
+		return validatedMailboxOffer{}, false
+	}
+	if !isHexBytes(parsed.ModelHash, 32) || !isHexBytes(parsed.EnclaveKey, 32) {
+		return validatedMailboxOffer{}, false
+	}
+	if strings.TrimSpace(cand.ModelHash) != "" {
+		if !strings.EqualFold(strings.TrimSpace(parsed.ModelHash), strings.TrimSpace(cand.ModelHash)) {
+			return validatedMailboxOffer{}, false
+		}
+		if parsed.Model != "" && !strings.EqualFold(strings.TrimSpace(parsed.Model), strings.TrimSpace(cand.Model)) {
+			return validatedMailboxOffer{}, false
+		}
+	} else if parsed.Model == "" || !strings.EqualFold(strings.TrimSpace(parsed.Model), strings.TrimSpace(cand.Model)) {
+		return validatedMailboxOffer{}, false
+	}
+	if parsed.MaxTurns < 1 || parsed.Precision < 0 || parsed.ReattestEvery < 0 || parsed.CapacityHint < 0 {
+		return validatedMailboxOffer{}, false
+	}
+	minEscrowWei, err := ParseWeiString(string(parsed.MinEscrow))
+	if err != nil || minEscrowWei.Cmp(maxEscrowWei) > 0 {
+		return validatedMailboxOffer{}, false
+	}
+	maxDuration, err := ParseWeiString(string(parsed.MaxDuration))
+	if err != nil || maxDuration.Sign() <= 0 {
+		return validatedMailboxOffer{}, false
+	}
+	expiry, err := ParseWeiString(string(parsed.Expiry))
+	if err != nil || expiry.Sign() <= 0 {
+		return validatedMailboxOffer{}, false
+	}
+	if _, err := ParseWeiString(string(parsed.Nonce)); err != nil {
+		return validatedMailboxOffer{}, false
+	}
+	return validatedMailboxOffer{
+		offerRaw:       json.RawMessage(bytes.Clone(offerTrimmed)),
+		minerSignature: row.MinerSignature,
+		minEscrowWei:   minEscrowWei,
+		expiry:         expiry,
+		maxTurns:       parsed.MaxTurns,
+		maxTokens:      parsed.MaxTokens,
+	}, true
+}
+
+func isBetterMailboxOffer(a, b validatedMailboxOffer, preferMultiTurn bool) bool {
+	if preferMultiTurn {
+		aMulti := a.maxTurns > 1
+		bMulti := b.maxTurns > 1
+		if aMulti != bMulti {
+			return aMulti
+		}
+	}
+	if c := a.minEscrowWei.Cmp(b.minEscrowWei); c != 0 {
+		return c < 0
+	}
+	if a.maxTurns != b.maxTurns {
+		return a.maxTurns > b.maxTurns
+	}
+	return a.expiry.Cmp(b.expiry) > 0
 }
 
 func clampPositiveTokens(requested, upstreamCap, configCap int) int {

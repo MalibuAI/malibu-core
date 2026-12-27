@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **`malibu login` / `malibu logout`**: browser sign-in through the gateway's
+  RFC 8628 device flow (`/v1/auth/device/start` and `/poll`, client name
+  `malibu-cli`). The key is saved to `$XDG_CONFIG_HOME/malibu/api_key`
+  (default `~/.config/malibu/api_key`, mode 0600 in a 0700 directory), the
+  same file `malibu proxy` reads. `--key-stdin` and `MALIBU_API_KEY` cover
+  headless use.
+- **`malibu connect <harness>` / `malibu disconnect <harness>`** for
+  `claude-code`, `codex`, `opencode` and `hermes` (`cursor` prints manual
+  steps). Options `--model auto|<id>`, `--tee` (local EHBP proxy, `-tee`
+  models only) and `--dry-run`. Each file is backed up before the first
+  change; disconnect restores it byte for byte.
 - **Multi-image tuple pinning (`ImagePin`, `MALIBU_TEE_IMAGES`).**
   `MALIBU_TEE_IMAGE_PINS` and `MALIBU_TEE_APP_IDENTITY` now match any complete
   4-register tuple (`mrtd`, `rtmr0-2`) in `MALIBU_TEE_IMAGES` (synced with

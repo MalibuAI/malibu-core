@@ -71,6 +71,32 @@ const openai = await createOpenAI({ apiKey: process.env.MALIBU_API_KEY });
 const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 ```
 
+## Set up a coding agent in one command (`malibu login`, `malibu connect`)
+
+```bash
+npm install -g @malibu-ai/sdk     # or prefix each command with: npx @malibu-ai/sdk
+malibu login                      # browser sign-in; saves the key to ~/.config/malibu/api_key (0600)
+malibu connect claude-code        # or: codex, opencode, hermes, cursor
+```
+
+`malibu login` uses the OAuth device flow (RFC 8628): it prints a link and a short code, opens your browser, and waits for you to approve the code in the Malibu Console. The key Malibu issues is listed as `malibu-cli` at [Console API keys](https://malibu.tech/console/keys), where you can revoke it. It is never printed. Headless: `malibu login --key-stdin < keyfile`, or run `malibu login` with `MALIBU_API_KEY` set. `malibu logout` deletes the saved key file (revoke the key itself in the Console).
+
+`malibu connect <harness> [--model auto|<id>] [--tee] [--dry-run]` edits the harness config:
+
+| Harness | File | What is set |
+|---|---|---|
+| `claude-code` | `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR`) | `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`; with `--model` or `--tee`, every model slot (`ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_OPUS/SONNET/HAIKU_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`). Without `--model`, Claude Code's own slots are kept. `ANTHROPIC_API_KEY` and the Bedrock/Vertex switches are removed from the `env` block. |
+| `codex` | `~/.codex/config.toml` (`$CODEX_HOME`) | `model_provider = "malibu"`, `model`, and a `[model_providers.malibu]` table (Responses API, key from `MALIBU_API_KEY`) in marked blocks |
+| `opencode` | `~/.config/opencode/opencode.json` | `provider.malibu` (`@ai-sdk/openai-compatible`, key read from the key file) and `model` |
+| `hermes` | `~/.hermes/.env`, `~/.hermes/config.yaml` (`$HERMES_HOME`) | `MALIBU_API_KEY` and `MALIBU_BASE_URL`; `model.provider: malibu`, `model.default`. Needs the [hermes-malibu](https://github.com/malibu-integrations/hermes-malibu) plugin. |
+| `cursor` | none | Cursor keeps these settings in an internal database, so connect prints the base URL, model and key location to enter by hand. |
+
+- `--model` defaults to `auto`, Malibu's auto-router, which picks a concrete model per request (`malibu/auto` for Cursor, which has its own "Auto").
+- `--tee` points the harness at the local EHBP proxy on `http://127.0.0.1:8473` and needs a `-tee` model (default `deepseek-v4.1-flash-1214-uncensored-tee`). Run `malibu proxy` and keep it running. Codex is not supported with `--tee` (it only speaks the Responses API, which the proxy does not seal), nor is Cursor (it calls custom base URLs from its own servers).
+- Every file is backed up under `~/.config/malibu/connect/` before the first change, with a small state file listing what was touched. Edits merge into your config and keep other settings; running connect again gives the same result. Invalid JSON, `opencode.jsonc`, or a hand-written `[model_providers.malibu]` table are refused rather than rewritten.
+- `malibu disconnect <harness>` restores each file byte for byte (or deletes it if connect created it). If you edited a file after connect, your edited version is kept next to the backups as `*.before-disconnect`.
+- `claude-code` and `hermes` hold the key in their config files, which are written with mode 0600.
+
 ## Local proxy for coding agents (`malibu proxy`)
 
 Tools that only speak plain OpenAI or Anthropic HTTP (Claude Code, Cline, OpenCode and other OpenAI-compatible agents) can send their requests encrypted to Malibu's attested TEE router through a local proxy:

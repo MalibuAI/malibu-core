@@ -5,6 +5,8 @@ import {
   verifyMalibuProof,
   type VerifyMalibuProofOptions,
 } from "./proof.js";
+import { connectBackupDir, connectedHarnesses, keptCopies, runMalibuConnectCli, runMalibuDisconnectCli } from "./connect.js";
+import { runMalibuLoginCli, runMalibuLogoutCli } from "./login.js";
 import { runMalibuProxyCli } from "./proxy-cli.js";
 import { runMalibuSellCli } from "./sell.js";
 
@@ -19,14 +21,22 @@ export interface CliRunIO {
 }
 
 const USAGE = `Usage:
+  malibu login [--key-stdin] [--no-browser] [--force]
+  malibu connect <claude-code|codex|cursor|opencode|hermes> [--model auto|<id>] [--tee] [--dry-run]
+  malibu disconnect <harness>
+  malibu logout
   malibu verify [options]
   malibu sell --provider <id> --key-env <ENV_VAR> [options]
   malibu proxy [options]
 
 Commands:
-  verify   Verify live Intel TDX DCAP attestation, RTMR0-3 replay, and EHBP key binding
-  sell     Check a provider key locally (--check-only) or list offers on Malibu Earn
-  proxy    Local 127.0.0.1 proxy that seals OpenAI/Anthropic requests with EHBP to a verified TEE
+  login       Sign in through your browser and save an API key (0600) for the other commands
+  connect     Point a coding harness at Malibu (backs up every file it changes)
+  disconnect  Restore the harness config that connect backed up
+  logout      Delete the saved API key file
+  verify      Verify live Intel TDX DCAP attestation, RTMR0-3 replay, and EHBP key binding
+  sell        Check a provider key locally (--check-only) or list offers on Malibu Earn
+  proxy       Local 127.0.0.1 proxy that seals OpenAI/Anthropic requests with EHBP to a verified TEE
 
 Run "malibu <command> --help" for command options.
 
@@ -155,6 +165,22 @@ export async function runMalibuCli(
   if (!cmd || cmd === "-h" || cmd === "--help") {
     io.stdout(USAGE);
     return 0;
+  }
+
+  if (cmd === "login") {
+    return runMalibuLoginCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env, fetch: io.fetch });
+  }
+
+  if (cmd === "logout") {
+    return runMalibuLogoutCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env, connected: connectedHarnesses(env), backupDir: connectBackupDir(env), keptCopies: keptCopies(env) });
+  }
+
+  if (cmd === "connect") {
+    return runMalibuConnectCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env });
+  }
+
+  if (cmd === "disconnect") {
+    return runMalibuDisconnectCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env });
   }
 
   if (cmd === "sell") {

@@ -441,6 +441,14 @@ export function createPoolWorker(deps = {}) {
     if (!initialized) {
       throw new PoolStopError("unavailable", "pool worker is not initialized", false);
     }
+    if (canceledIds.delete(msg.id)) {
+      queuedIds.delete(msg.id);
+      throw new PoolStopError("timeout", "prewarm canceled before execution", true);
+    }
+    // handleInit clamps maxTurnsPerSession >= 1 (Go config defaults 0 to 20 and enforces 1..1000).
+    if (cfg.maxTurnsPerSession < 2) {
+      throw new PoolStopError("turn_failed", "prewarm requires max_turns_per_session >= 2", false);
+    }
     await reapExpired();
     const key = sessionKey(msg.model, msg.miner);
     let entry = sessions.get(key);
@@ -463,11 +471,48 @@ export function createPoolWorker(deps = {}) {
       await closeEntry(key);
     }
     await evictLRUIfFull();
+    if (canceledIds.delete(msg.id)) {
+      queuedIds.delete(msg.id);
+      throw new PoolStopError("timeout", "prewarm canceled before opening session", true);
+    }
     entry = await openPooledSession(msg);
+    if (canceledIds.delete(msg.id)) {
+      queuedIds.delete(msg.id);
+      await closeEntry(key);
+      throw new PoolStopError("timeout", "prewarm canceled before warmup turn", true);
+    }
+    const warmupChat = sanitizeChatPayload(
+      { model: msg.model, messages: [{ role: "user", content: "ok" }], max_tokens: 1, temperature: 0 },
+      msg.model,
+      1,
+    );
+    const requestId = `prewarm-${now()}-${msg.id}`;
+    const controller = new AbortController();
+    queuedIds.delete(msg.id);
+    activeTurn = { id: msg.id, controller };
+    // Match handleTurn: @flop-labs/sdk reads abort state via openCfg.turnSignal -> signalHolder.current.
+    entry.signalHolder.current = controller.signal;
+    let turnResult;
+    try {
+      turnResult = await entry.session.turn(warmupChat, { requestId });
+    } catch (err) {
+      await closeEntry(key);
+      throw err;
+    } finally {
+      entry.signalHolder.current = undefined;
+      queuedIds.delete(msg.id);
+      canceledIds.delete(msg.id);
+      if (activeTurn?.id === msg.id) {
+        activeTurn = null;
+      }
+    }
+    entry.turns += 1;
+    entry.lastUsedAt = now();
     return {
       id: msg.id,
       ok: true,
       reused: false,
+      channel_id: formatHashValue(turnResult?.channelId),
       session_turns: entry.turns,
       pool_active_sessions: sessions.size,
     };
@@ -691,7 +736,7 @@ async function main() {
       process.stdout.write(`${JSON.stringify({ id: msg.id, ok: true, canceled })}\n`);
       return;
     }
-    if (msg?.op === "turn" && msg.id !== undefined && msg.id !== null) {
+    if ((msg?.op === "turn" || msg?.op === "prewarm") && msg.id !== undefined && msg.id !== null) {
       worker.markQueued(msg.id);
     }
     chain = chain.then(async () => {
@@ -704,7 +749,7 @@ async function main() {
           process.exit(0);
         }
       } finally {
-        if (msg?.op === "turn" && msg.id !== undefined && msg.id !== null) {
+        if ((msg?.op === "turn" || msg?.op === "prewarm") && msg.id !== undefined && msg.id !== null) {
           worker.clearQueued(msg.id);
         }
       }

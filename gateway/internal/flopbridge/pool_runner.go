@@ -568,9 +568,9 @@ func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolW
 		p.pendMu.Lock()
 		delete(p.pending, req.ID)
 		p.pendMu.Unlock()
-		// Request cooperative per-turn abort without killing the worker or
+		// Request cooperative per-turn/prewarm abort without killing the worker or
 		// orphaning other healthy pooled sessions.
-		if req.Op == "turn" {
+		if req.Op == "turn" || req.Op == "prewarm" {
 			_ = p.writeRequest(poolWorkerRequest{
 				ID:       p.seq.Add(1),
 				Op:       "cancel",
@@ -709,8 +709,8 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	}, nil
 }
 
-// Prewarm opens (or confirms an existing healthy) pooled LongSession for cand
-// without sending an inference turn.
+// Prewarm opens (or confirms an existing healthy) pooled LongSession for cand,
+// running one minimal warmup turn to eagerly open the on-chain channel.
 func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	if err := p.ensureWorker(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -770,6 +770,13 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 			ChannelID:            resp.ChannelID,
 			RefundableAfterBlock: resp.RefundableAfterBlock,
 		})
+	}
+
+	if maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession; maxTurns > 0 && resp.SessionTurns >= maxTurns {
+		// Defensive cleanup: if the worker ever returns an exhausted session,
+		// drop Go-side tracking and evict it from the worker so it does not linger.
+		_ = p.Evict(ctx, cand.Model, cand.Miner)
+		return nil
 	}
 
 	trackedCand := cand

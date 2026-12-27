@@ -375,7 +375,8 @@ cors:
 #     upstream_id: deepseek-v4.1-flash-1214-free
 #     # Multi-model form (supersedes the legacy fields above). starts_at and
 #     # expires_at are optional RFC 3339 timestamps (normalized to UTC),
-#     # advertised under free_access in GET /v1/models; omit for open-ended.
+#     # advertised under free_access in GET /v1/models; omit starts_at to
+#     # leave it omitted, and omit expires_at for open-ended (emitted as null).
 #     # models:
 #     #   - model_id: deepseek-v4.1-flash-1214-free
 #     #     paid_model_id: deepseek-v4.1-flash-1214

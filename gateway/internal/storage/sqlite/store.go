@@ -269,6 +269,9 @@ func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
 //     deviceAuthorizationsDDL; SPEC-006-R040, malibu-core#300). An older
 //     gateway ignores them: it serves no device routes, and its key list
 //     omits the label.
+//   - app_attest_challenges / app_attest_devices / app_free_counts /
+//     app_free_cost (tables, app_attest.go appAttestDDL; SPEC-006-R046).
+//     An older gateway ignores them and serves no app attest routes.
 //   - usage_events_no_delete / concurrency_reservations_no_delete guarded
 //     by a fixed retention floor, and usage_daily_rollups (retention.go;
 //     decision log Entry 77A). The triggers keep their names, so an older
@@ -433,6 +436,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, deviceAuthorizationsDDL); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, appAttestDDL); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, supportTicketsDDL); err != nil {

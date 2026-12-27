@@ -57,6 +57,10 @@ var (
 	// ProductionAAGUID is "appattest" followed by seven zero bytes.
 	productionAAGUID = [16]byte{'a', 'p', 'p', 'a', 't', 't', 'e', 's', 't'}
 
+	// developmentAAGUID is "appattestdevelop": Apple's development
+	// environment, never accepted by the macOS policy.
+	developmentAAGUID = [16]byte{'a', 'p', 'p', 'a', 't', 't', 'e', 's', 't', 'd', 'e', 'v', 'e', 'l', 'o', 'p'}
+
 	// requiredACL is the aclBlob octet string Apple documents for a key
 	// attested on macOS with SIP and Full Security on (SPEC-033 §5.7.2).
 	requiredACL = mustBase64("MEAMAjExMDowCQwCb2uhAwEB/zAJDAJvYaEDAQH/MAsMBG9kZWyhAwEB/zAVDARvc2duoAYMBHJzZWMwBaYDAgEB")
@@ -91,6 +95,10 @@ type AttestedKey struct {
 	PublicKey     []byte
 	LeafNotBefore time.Time
 	LeafNotAfter  time.Time
+	// Development is true only for an iOS attestation made in Apple's
+	// development environment, which VerifyIOSAttestation accepts only
+	// when asked to.
+	Development bool
 }
 
 // attestPolicy relaxes the two SPEC-033 §5.7.2 policy checks that Apple's own
@@ -98,6 +106,10 @@ type AttestedKey struct {
 type attestPolicy struct {
 	anyCategory bool
 	skipACL     bool
+	// allowDevelopmentAAGUID also accepts the development AAGUID
+	// ("appattestdevelop"). Only VerifyIOSAttestation sets it, and only
+	// when its caller asks.
+	allowDevelopmentAAGUID bool
 }
 
 var strictPolicy = attestPolicy{}
@@ -213,8 +225,12 @@ func verifyAttestation(in AttestationInput, policy attestPolicy) (AttestedKey, e
 	if auth.counter != 0 {
 		return AttestedKey{}, attestFail("counter is not 0")
 	}
+	development := false
 	if !bytes.Equal(auth.aaguid, productionAAGUID[:]) {
-		return AttestedKey{}, attestFail("aaguid is not production")
+		if !policy.allowDevelopmentAAGUID || !bytes.Equal(auth.aaguid, developmentAAGUID[:]) {
+			return AttestedKey{}, attestFail("aaguid is not production")
+		}
+		development = true
 	}
 	if len(auth.credentialID) != KeyIDBytes || !bytes.Equal(auth.credentialID, in.KeyID) {
 		return AttestedKey{}, attestFail("credentialId")
@@ -247,6 +263,7 @@ func verifyAttestation(in AttestationInput, policy attestPolicy) (AttestedKey, e
 		PublicKey:     point,
 		LeafNotBefore: leaf.NotBefore,
 		LeafNotAfter:  leaf.NotAfter,
+		Development:   development,
 	}, nil
 }
 

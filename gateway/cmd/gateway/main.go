@@ -1408,6 +1408,15 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 				slog.Info("expired device authorizations pruned", "count", deleted)
 			}
 		}
+		if appAttestPruner, ok := store.(interface {
+			PruneAppAttest(context.Context, time.Time) error
+		}); ok {
+			// SPEC-006-R046: used challenges past expiry, idle devices
+			// (30 days) and daily counts (8 days).
+			if err := appAttestPruner.PruneAppAttest(ctx, now); err != nil {
+				slog.Warn("app attest prune failed", "error", err)
+			}
+		}
 		if walletPruner, ok := store.(interface {
 			PruneExpiredWalletAuthChallenges(context.Context, time.Time) (int64, error)
 		}); ok {

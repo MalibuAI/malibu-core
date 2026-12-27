@@ -59,6 +59,7 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 		Nonce         string `json:"nonce"`
 		Ref           string `json:"ref"`
 		FirstClickAt  string `json:"first_click_at"`
+		ClientName    string `json:"client_name"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, appleAuthMaxBodyBytes))
 	dec.DisallowUnknownFields()
@@ -103,7 +104,7 @@ func (s *Server) handleAppleExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fullKey, key, err := s.keyMgr.Generate("")
+	fullKey, key, err := s.signInKeyMinter(req.ClientName)("")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")
 		return

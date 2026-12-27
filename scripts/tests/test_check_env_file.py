@@ -214,15 +214,19 @@ class CheckEnvFileTest(unittest.TestCase):
     def test_optional_relay_buyer_ref(self):
         compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
                    "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
-        good = "0123456789abcdef" * 4
+        hexsecret = "0123456789abcdef" * 4
+        b64secret = "Zm9vYmFyYmF6cXV4LXRlc3Qtb25seS1zZWNyZXQtdjE"  # 43 base64url chars
         base = "https://relay.example/_relay/video"
+        secret_msg = ("MALIBU_RELAY_BUYER_REF_SECRET: must be 64 hex characters or at least 43 base64url "
+                      "characters (generate it with openssl rand -hex 32)")
 
         def errs_for(env):
             return mod.check(compose, env)[1]
 
         self.assertEqual(errs_for("MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET=\n"), [])
-        self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS={base}, https://relay2.example/_relay/video\n"
-                                  f"MALIBU_RELAY_BUYER_REF_SECRET={good}\n"), [])
+        for secret in (hexsecret, hexsecret.upper(), b64secret):
+            self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS={base}, https://relay2.example/_relay/video\n"
+                                      f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\n"), [], secret)
         self.assertEqual(errs_for("MALIBU_RELAY_BUYER_REF_SECRET=\n"),
                          ["MALIBU_RELAY_BASE_URLS: missing (keep the name in the env file; an empty value is allowed)"])
         self.assertEqual(errs_for("MALIBU_RELAY_BASE_URLS=\n"),
@@ -230,19 +234,37 @@ class CheckEnvFileTest(unittest.TestCase):
         for bad in ("http://relay.example/_relay/video", base + "?k=1", "https://u:p@relay.example/x", "relay.example/x"):
             errs = errs_for(f"MALIBU_RELAY_BASE_URLS={base},{bad}\nMALIBU_RELAY_BUYER_REF_SECRET=\n")
             self.assertEqual(errs, ["MALIBU_RELAY_BASE_URLS: entry 2 must be an absolute https URL without userinfo, query or fragment"], bad)
-        self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={'0123456789abcdef'}\n"),
-                         ["MALIBU_RELAY_BUYER_REF_SECRET: shorter than 32 bytes"])
-        self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={'r' * 40}\n"),
-                         ["MALIBU_RELAY_BUYER_REF_SECRET: too repetitive (generate it with openssl rand -hex 32)"])
-        errs = errs_for(f"MALIBU_ROUTER_API_KEY={good}\nMALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={good}\n")
+        # Duplicates after the gateway's normalization stop it from booting.
+        for dup in (base + "/", "HTTPS://Relay.Example:443/_relay/video"):
+            self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS={base},{dup}\nMALIBU_RELAY_BUYER_REF_SECRET=\n"),
+                             ["MALIBU_RELAY_BASE_URLS: entry 2 repeats an earlier base (after normalization); the gateway refuses to start"], dup)
+        # Valid random hex is accepted (no entropy heuristic); other shapes are not.
+        for bad in ("0" * 64, hexsecret[:42] + "+", b64secret[:42], b64secret + "=", "a b" * 22,
+                    "'" + hexsecret + " '"):
+            self.assertEqual(errs_for(f"MALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={bad}\n"), [secret_msg], bad)
+        errs = errs_for(f"MALIBU_ROUTER_API_KEY={hexsecret}\nMALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={hexsecret}\n")
         self.assertEqual(errs, ["MALIBU_RELAY_BUYER_REF_SECRET: must differ from MALIBU_ROUTER_API_KEY"])
-        self.assertFalse(any(good in e for e in errs))
+        self.assertFalse(any(hexsecret in e for e in errs))
+        # buyer_ref: true in the models fragment needs both values.
+        frag = base64.b64encode(b"  video_models:\n    - id: org/vid\n      buyer_ref: true\n").decode()
+        need = ("ROUTER_BACKEND_MODELS_YAML_B64: a video model sets buyer_ref: true, so MALIBU_RELAY_BASE_URLS and "
+                "MALIBU_RELAY_BUYER_REF_SECRET must both be set and valid; the gateway refuses to start otherwise")
+        self.assertEqual(errs_for(f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS=\nMALIBU_RELAY_BUYER_REF_SECRET={hexsecret}\n"), [need])
+        self.assertEqual(errs_for(f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS={base}\nMALIBU_RELAY_BUYER_REF_SECRET=\n"), [need])
+        self.assertEqual(errs_for(f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS={base}\nMALIBU_RELAY_BUYER_REF_SECRET={hexsecret}\n"), [])
         # Not checked when the compose file has no such reference.
         self.assertEqual(mod.check("A: ${A:?required}\n", "A=1\n")[1], [])
         for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml"):
             text = (ROOT / path).read_text()
             self.assertIn("${MALIBU_RELAY_BASE_URLS:-}", text, path)
             self.assertIn("${MALIBU_RELAY_BUYER_REF_SECRET:-}", text, path)
+            self.assertIn("grep -Eq 'video_relay_base_urls|video_buyer_ref_secret' /tmp/models.yaml", text, path)
+
+    def test_models_fragment_refuses_relay_buyer_ref_keys(self):
+        for key in mod.RELAY_FRAGMENT_KEYS:
+            frag = base64.b64encode(f"  {key}: x\n".encode()).decode()
+            errs = mod.check_models_fragment({"ROUTER_BACKEND_MODELS_YAML_B64": frag})
+            self.assertEqual(errs, [f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the TEE env is its only source); config-init refuses it"])
 
     def test_models_fragment_drops_auto_routing_enabled_before_char_rules(self):
         frag = "  auto_routing_enabled: false # !\n  models:\n    - id: sample\n"

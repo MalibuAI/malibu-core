@@ -49,6 +49,16 @@ func (s *Server) videoStartFrameBlocked(m config.RouterBackendVideoModelConfig) 
 	return config.LooksLikeVideoRelayBase(base)
 }
 
+// videoStartFrameRefused reports a start frame that must not be sent for
+// this caller: the model is blocked, or it is a relay target and the
+// account id is empty (the relay would count the frame as anonymous).
+func (s *Server) videoStartFrameRefused(m config.RouterBackendVideoModelConfig, accountID string) bool {
+	if s.videoStartFrameBlocked(m) {
+		return true
+	}
+	return m.InputReference && accountID == "" && s.videoRelayTarget(s.videoModelBase(m))
+}
+
 // setVideoBuyerRef adds the buyer reference to an upstream create bound
 // for a relay base. It is never set on polls, content fetches or deletes,
 // never for another base, and not when the account id is empty.
@@ -63,23 +73,36 @@ func (s *Server) setVideoBuyerRef(h http.Header, base, accountID string) {
 	h.Set(videoBuyerRefHeader, videoBuyerRef(key, accountID))
 }
 
-// logVideoBuyerRefConfig logs once at startup which start-frame models are
-// refused for want of buyer reference configuration. No secret material
-// and no base URL is logged.
+// logVideoBuyerRefConfig logs once at startup: the start-frame models
+// refused for want of buyer reference configuration (ERROR), a secret that
+// is set but unusable (WARN, its length only), and how many relay models
+// get the reference, with the secret's fingerprint (INFO). No secret
+// material and no base URL is logged.
 func (s *Server) logVideoBuyerRefConfig() {
+	cfg := s.routerBackend.cfg
 	var blocked []string
+	relay := 0
 	for _, m := range s.videoModels() {
-		if s.videoStartFrameBlocked(m) {
+		if s.videoInputReferenceEnabled(m) && s.videoStartFrameBlocked(m) {
 			blocked = append(blocked, m.ID)
 		}
+		if s.videoRelayTarget(s.videoModelBase(m)) {
+			relay++
+		}
 	}
-	if len(blocked) == 0 {
-		return
+	_, secretOK := cfg.VideoBuyerRefKey()
+	if cfg.VideoBuyerRefSecret != "" && !secretOK {
+		slog.Warn("relay buyer reference secret is set but unusable (needs at least 32 bytes, no surrounding whitespace, not one repeated byte); it is treated as missing",
+			"secret_bytes", len(cfg.VideoBuyerRefSecret), "secret_env", config.EnvVideoBuyerRefSecret)
 	}
-	_, secretOK := s.routerBackend.cfg.VideoBuyerRefKey()
-	slog.Error("relay video start frames are refused: the buyer reference is not configured for these models; text-to-video is unaffected",
-		"models", blocked,
-		"buyer_ref_secret_valid", secretOK,
-		"relay_base_urls_configured", len(s.routerBackend.cfg.VideoRelayBaseURLs),
-		"secret_env", config.EnvVideoBuyerRefSecret, "bases_env", config.EnvVideoRelayBaseURLs)
+	if len(blocked) > 0 {
+		slog.Error("relay video start frames are refused: the buyer reference is not configured for these models; text-to-video is unaffected",
+			"models", blocked,
+			"buyer_ref_secret_valid", secretOK,
+			"relay_base_urls_configured", len(cfg.VideoRelayBaseURLs),
+			"secret_env", config.EnvVideoBuyerRefSecret, "bases_env", config.EnvVideoRelayBaseURLs)
+	}
+	if fp, ok := cfg.VideoBuyerRefFingerprint(); ok && relay > 0 {
+		slog.Info("relay buyer reference active", "relay_models", relay, "secret_fingerprint", fp)
+	}
 }

@@ -318,21 +318,43 @@ setting for wallet sign-in (`/v1/auth/wallet/challenge` + `/verify`) in
 ## Relay video buyer reference (prod and standby)
 
 The prod and standby gateways take two optional values (`${NAME:-}`,
-SPEC-006-R033 item 13). Both names must ALWAYS be in `.env.prod` (empty is
-allowed); `check_env_file.py` and `verify_app_compose.py` require them.
+SPEC-006-R033 item 13). Both names must ALWAYS be in `.env.prod` and
+`.env.standby` (empty is allowed); `check_env_file.py` and
+`verify_app_compose.py` require them. The TEE takes them from the env only:
+config-init refuses `video_relay_base_urls` and `video_buyer_ref_secret` in
+`ROUTER_BACKEND_MODELS_YAML_B64`.
 
 - `MALIBU_RELAY_BASE_URLS`: comma-separated relay video bases, each the exact
   `base_url` of the video models served by a relay (for example
-  `https://<relay-host>/_relay/video`). Only an exact scheme, host and path
-  match makes a model a relay target.
-- `MALIBU_RELAY_BUYER_REF_SECRET`: the buyer reference key, at least 32 bytes
-  (`openssl rand -hex 32`), distinct from every other value. It never leaves
-  the gateway. Rotating it gives every account a new reference at the relay.
+  `https://<relay-host>/_relay/video`), each listed once. Only an exact
+  scheme, host and path match makes a model a relay target.
+- `MALIBU_RELAY_BUYER_REF_SECRET`: the buyer reference key, 64 hex characters
+  (`openssl rand -hex 32`) or at least 43 base64url characters, with no
+  whitespace, distinct from every other value. It never leaves the gateway.
 
-While either is empty, no reference is sent and start frames to relay models
-are refused (`503 video_start_frame_unavailable`); text-to-video keeps
+**The same secret in both files.** Prod and standby MUST carry the same
+`MALIBU_RELAY_BUYER_REF_SECRET`: with two values, one account gets two
+references and twice its per-buyer allowance at the relay. Each gateway logs
+`relay buyer reference active` with a `secret_fingerprint` (8 hex digits, not
+secret) at startup; check that both gateways show the same one. Rotate the
+secret in both files in one roll. Rotation gives every account a new
+reference, which resets the relay's per-buyer history.
+
+While either value is empty, no reference is sent and start frames to relay
+models are refused (`503 video_start_frame_unavailable`); text-to-video keeps
 working. Set `buyer_ref: true` on a relay video model in the models fragment
-to make a missing value a startup error instead.
+to make a missing value a startup error instead (`check_env_file.py` then
+requires both values).
+
+**Rollback** to a gateway without this feature, in this order:
+
+1. Set `input_reference: false` on every relay-backed video model in the
+   models fragment, and drop any `buyer_ref` keys (an older gateway refuses
+   unknown keys), so no start frame reaches a relay without the reference.
+2. Keep the previous `.env.prod` and `.env.standby` (an older compose file
+   does not list the two names in `allowed_envs`).
+3. Confirm that the previous compose hash is still authorized.
+4. Roll back (standby first, then the primary).
 
 ## Port policy and deploy
 

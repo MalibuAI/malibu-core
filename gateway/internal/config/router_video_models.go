@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"os"
@@ -172,16 +174,32 @@ func LooksLikeVideoRelayBase(base string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.Contains(u.Path+"/", "/_relay/")
+	return strings.Contains(strings.ToLower(u.Path)+"/", "/_relay/")
 }
 
-// VideoBuyerRefKey returns the buyer reference secret when it is usable
-// (at least MinVideoBuyerRefSecretBytes bytes).
+// VideoBuyerRefKey returns the buyer reference secret when it is usable:
+// at least MinVideoBuyerRefSecretBytes bytes, no leading or trailing
+// whitespace (two gateways whose env files differ only in whitespace would
+// give one account two references), and not one repeated byte. An unusable
+// secret counts as missing.
 func (rb RouterBackendConfig) VideoBuyerRefKey() ([]byte, bool) {
-	if len(rb.VideoBuyerRefSecret) < MinVideoBuyerRefSecretBytes {
+	s := rb.VideoBuyerRefSecret
+	if len(s) < MinVideoBuyerRefSecretBytes || strings.TrimSpace(s) != s || strings.Count(s, s[:1]) == len(s) {
 		return nil, false
 	}
-	return []byte(rb.VideoBuyerRefSecret), true
+	return []byte(s), true
+}
+
+// VideoBuyerRefFingerprint is a short, non-secret id of the usable secret
+// (the first 8 hex digits of SHA-256 over "fingerprint:" + secret), logged
+// at startup so gateways that must share the secret can be compared.
+func (rb RouterBackendConfig) VideoBuyerRefFingerprint() (string, bool) {
+	key, ok := rb.VideoBuyerRefKey()
+	if !ok {
+		return "", false
+	}
+	sum := sha256.Sum256(append([]byte("fingerprint:"), key...))
+	return hex.EncodeToString(sum[:])[:8], true
 }
 
 // MaxVideoModelSeconds mirrors the coordinator's MaxMediaVideoSeconds.
@@ -397,7 +415,7 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 				return fmt.Errorf("%s.buyer_ref needs the model's base_url listed in router_backend.video_relay_base_urls (or %s)", field, EnvVideoRelayBaseURLs)
 			}
 			if _, ok := rb.VideoBuyerRefKey(); !ok {
-				return fmt.Errorf("%s.buyer_ref needs router_backend.video_buyer_ref_secret (or %s) of at least %d bytes", field, EnvVideoBuyerRefSecret, MinVideoBuyerRefSecretBytes)
+				return fmt.Errorf("%s.buyer_ref needs router_backend.video_buyer_ref_secret (or %s): at least %d bytes, no surrounding whitespace, not one repeated byte", field, EnvVideoBuyerRefSecret, MinVideoBuyerRefSecretBytes)
 			}
 		}
 	}

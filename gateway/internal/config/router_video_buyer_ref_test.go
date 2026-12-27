@@ -97,16 +97,54 @@ func TestIsVideoRelayBaseExactMatch(t *testing.T) {
 	if (RouterBackendConfig{}).IsVideoRelayBase(testRelayBase) {
 		t.Fatal("empty base list matched")
 	}
-	if !LooksLikeVideoRelayBase(testRelayBase) || !LooksLikeVideoRelayBase("https://x.example/_relay") || LooksLikeVideoRelayBase("https://x.example/v1") {
+	if !LooksLikeVideoRelayBase(testRelayBase) || !LooksLikeVideoRelayBase("https://x.example/_relay") || LooksLikeVideoRelayBase("https://x.example/v1") || !LooksLikeVideoRelayBase("https://x.example/_RELAY/Video") {
 		t.Fatal("LooksLikeVideoRelayBase")
 	}
 }
 
+func TestVideoBuyerRefKeyRules(t *testing.T) {
+	for name, secret := range map[string]string{
+		"leading space":  " " + testBuyerRefSecret,
+		"trailing CR":    testBuyerRefSecret + "\r",
+		"trailing LF":    testBuyerRefSecret + "\n",
+		"all whitespace": strings.Repeat(" ", 40),
+		"one byte":       strings.Repeat("s", 64),
+		"one zero byte":  strings.Repeat("0", 64),
+	} {
+		if _, ok := (RouterBackendConfig{VideoBuyerRefSecret: secret}).VideoBuyerRefKey(); ok {
+			t.Errorf("%s: accepted", name)
+		}
+		if _, ok := (RouterBackendConfig{VideoBuyerRefSecret: secret}).VideoBuyerRefFingerprint(); ok {
+			t.Errorf("%s: fingerprinted", name)
+		}
+	}
+	rb := RouterBackendConfig{VideoBuyerRefSecret: testBuyerRefSecret}
+	fp, ok := rb.VideoBuyerRefFingerprint()
+	if !ok || len(fp) != 8 || strings.Contains(testBuyerRefSecret, fp) {
+		t.Fatalf("fingerprint = %q %v", fp, ok)
+	}
+	if fp2, _ := (RouterBackendConfig{VideoBuyerRefSecret: testBuyerRefSecret + "x"}).VideoBuyerRefFingerprint(); fp2 == fp {
+		t.Fatal("fingerprint does not depend on the secret")
+	}
+	if fp3, _ := rb.VideoBuyerRefFingerprint(); fp3 != fp {
+		t.Fatal("fingerprint is not stable")
+	}
+	// buyer_ref with a whitespace-padded secret fails validation.
+	bad := RouterBackendConfig{
+		VideoRelayBaseURLs:  []string{testRelayBase},
+		VideoBuyerRefSecret: testBuyerRefSecret + " ",
+		VideoModels:         []RouterBackendVideoModelConfig{relayVideoModel()},
+	}
+	if err := ValidateRouterBackendVideoModels(bad); err == nil {
+		t.Fatal("buyer_ref with a padded secret accepted")
+	}
+}
+
 func TestVideoBuyerRefKeyLength(t *testing.T) {
-	if _, ok := (RouterBackendConfig{VideoBuyerRefSecret: strings.Repeat("s", 31)}).VideoBuyerRefKey(); ok {
+	if _, ok := (RouterBackendConfig{VideoBuyerRefSecret: testBuyerRefSecret[:31]}).VideoBuyerRefKey(); ok {
 		t.Fatal("31-byte secret accepted")
 	}
-	if k, ok := (RouterBackendConfig{VideoBuyerRefSecret: strings.Repeat("s", 32)}).VideoBuyerRefKey(); !ok || len(k) != 32 {
+	if k, ok := (RouterBackendConfig{VideoBuyerRefSecret: testBuyerRefSecret[:32]}).VideoBuyerRefKey(); !ok || len(k) != 32 {
 		t.Fatal("32-byte secret refused")
 	}
 }

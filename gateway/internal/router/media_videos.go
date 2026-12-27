@@ -826,7 +826,7 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 					return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
 				case !s.videoInputReferenceEnabled(m):
 					return videoRequest{}, badImageRequest("input_reference is not supported for this model")
-				case s.videoStartFrameBlocked(m):
+				case s.videoStartFrameRefused(m, accountID):
 					return videoRequest{}, videoStartFrameUnavailable()
 				}
 				if beforeFrame != nil {
@@ -910,7 +910,7 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	if ref != nil && !s.videoInputReferenceEnabled(m) {
 		return videoRequest{}, badImageRequest("input_reference is not supported for this model")
 	}
-	if ref != nil && s.videoStartFrameBlocked(m) {
+	if ref != nil && s.videoStartFrameRefused(m, accountID) {
 		return videoRequest{}, videoStartFrameUnavailable()
 	}
 	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref, accountID: accountID}
@@ -987,7 +987,7 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
 	// A start frame never goes to a relay without the buyer reference.
-	if req.ref != nil && s.videoStartFrameBlocked(req.model) {
+	if req.ref != nil && s.videoStartFrameRefused(req.model, req.accountID) {
 		return upstreamVideo{}, videoStartFrameUnavailable()
 	}
 	var body bytes.Buffer

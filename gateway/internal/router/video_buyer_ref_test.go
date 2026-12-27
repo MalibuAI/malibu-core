@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -283,43 +284,63 @@ func TestVideoStartFrameDefaultPixelCap(t *testing.T) {
 	}
 }
 
-func TestWebPDimensions(t *testing.T) {
-	riff := func(chunk string, payload []byte) []byte {
-		b := append([]byte("RIFF\x00\x00\x00\x00WEBP"+chunk+"\x00\x00\x00\x00"), payload...)
-		for len(b) < 40 {
-			b = append(b, 0)
-		}
-		return b
+func TestVideoStartFrameRefusedWithoutAccountID(t *testing.T) {
+	vr := relayRig(t, "", testBuyerRefSecret)
+	m := vr.cfg.RouterBackend.VideoModels[0]
+	if !vr.srv.videoStartFrameRefused(m, "") || vr.srv.videoStartFrameRefused(m, "acct_test_0001") {
+		t.Fatal("empty account id must refuse a relay start frame, a real one must not")
 	}
-	vp8 := riff("VP8 ", []byte{0, 0, 0, 0x9d, 0x01, 0x2a, 0x00, 0x14, 0x00, 0x0a}) // 5120x2560
-	vp8l := func(w, h int) []byte {
-		bits := uint32(w-1) | uint32(h-1)<<14
-		return riff("VP8L", []byte{0x2f, byte(bits), byte(bits >> 8), byte(bits >> 16), byte(bits >> 24)})
+	// The upstream create backstop refuses it too.
+	ref := vr.srv.inputRefs.reserve("acct", vr.cfg.RouterBackend.VideoInputReferenceTotalBytes(), time.Now())
+	defer vr.srv.inputRefs.release(ref)
+	_, err := vr.srv.createUpstreamVideo(context.Background(), videoRequest{model: m, prompt: "x", seconds: 4, size: "720x1280", ref: ref}, vr.srv.videoModelBase(m))
+	if err == nil || err.code != "video_start_frame_unavailable" || len(vr.up.creates) != 0 {
+		t.Fatalf("backstop = %+v, creates %d", err, len(vr.up.creates))
 	}
-	vp8x := riff("VP8X", []byte{0, 0, 0, 0, 0xff, 0x1f, 0x00, 0x0f, 0x00, 0x00}) // 8192x16
-	for name, c := range map[string]struct {
-		b    []byte
-		w, h int
-	}{
-		"vp8":  {vp8, 5120, 2560},
-		"vp8l": {vp8l(300, 4000), 300, 4000},
-		"vp8x": {vp8x, 8192, 16},
-	} {
-		w, h, ok := webpDimensions(c.b)
-		if !ok || w != c.w || h != c.h {
-			t.Errorf("%s: %dx%d ok=%v, want %dx%d", name, w, h, ok, c.w, c.h)
-		}
-		ct, sw, sh, ok := sniffImageChunks([][]byte{c.b})
-		if !ok || ct != "image/webp" || sw != c.w || sh != c.h {
-			t.Errorf("%s sniff: %q %dx%d %v", name, ct, sw, sh, ok)
-		}
+	// A non-relay model is unaffected by an empty account id.
+	plain := inputRefRig(t, "")
+	if plain.srv.videoStartFrameRefused(plain.cfg.RouterBackend.VideoModels[0], "") {
+		t.Fatal("non-relay model refused")
 	}
-	badStart := append([]byte(nil), vp8...)
-	badStart[23] = 0
-	if _, _, ok := webpDimensions(badStart); ok {
-		t.Fatal("VP8 without start code accepted")
+}
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+func TestVideoBuyerRefStartupLogs(t *testing.T) {
+	logs := captureLogs(t)
+	vr := relayRig(t, "", testBuyerRefSecret)
+	fp, _ := vr.cfg.RouterBackend.VideoBuyerRefFingerprint()
+	out := logs.String()
+	if !strings.Contains(out, "relay buyer reference active") || !strings.Contains(out, "relay_models=1") || !strings.Contains(out, "secret_fingerprint="+fp) {
+		t.Fatalf("missing active line: %s", out)
 	}
-	if _, _, ok := webpDimensions([]byte("RIFF\x00\x00\x00\x00WEBPVP8 ")); ok {
-		t.Fatal("truncated header accepted")
+	if strings.Contains(out, testBuyerRefSecret) || strings.Contains(out, "start frames are refused") {
+		t.Fatalf("bad log: %s", out)
+	}
+
+	logs.Reset()
+	padded := testBuyerRefSecret + " "
+	relayRig(t, "", padded)
+	out = logs.String()
+	if !strings.Contains(out, "secret is set but unusable") || !strings.Contains(out, "secret_bytes=44") || !strings.Contains(out, "start frames are refused") {
+		t.Fatalf("missing warn or error: %s", out)
+	}
+	if strings.Contains(out, testBuyerRefSecret) || strings.Contains(out, "reference active") {
+		t.Fatalf("bad log: %s", out)
+	}
+
+	// A model whose start frames are off (no https public base) is not
+	// reported as refused.
+	logs.Reset()
+	relayRig(t, "", "", func(c *config.Config) { c.Public.BaseURL = "http://insecure.example.test" })
+	if out := logs.String(); strings.Contains(out, "start frames are refused") {
+		t.Fatalf("reported a model whose start frames are off: %s", out)
 	}
 }

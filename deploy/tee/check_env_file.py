@@ -56,11 +56,17 @@ OPTIONAL_PAYOUT_TOKEN = "COORDINATOR_PAYOUT_TOKEN"
 OPTIONAL_PAYOUT_TOKEN_MIN_BYTES = 32
 # Optional relay video buyer reference (`${NAME:-}`, SPEC-006-R033): both
 # names must be in the env file; empty values send no reference and refuse
-# relay start frames. When set, the secret follows the payout-token rules and
-# every base is an absolute https URL without userinfo, query or fragment.
+# relay start frames. When set, every base is an absolute https URL without
+# userinfo, query or fragment, listed once after normalization, and the
+# secret matches RELAY_BUYER_REF_SECRET_RE and differs from every other value.
 OPTIONAL_RELAY_BASE_URLS = "MALIBU_RELAY_BASE_URLS"
 OPTIONAL_RELAY_BUYER_REF_SECRET = "MALIBU_RELAY_BUYER_REF_SECRET"
-OPTIONAL_RELAY_BUYER_REF_SECRET_MIN_BYTES = 32
+# 64 hex (openssl rand -hex 32) or at least 43 base64url characters
+# (32 random bytes); always at least 32 bytes, with no whitespace.
+RELAY_BUYER_REF_SECRET_RE = re.compile(r"[0-9A-Fa-f]{64}|[A-Za-z0-9_-]{43,}")
+# The TEE takes the relay bases and the secret from the env only; the
+# models fragment must not set them (config-init refuses it).
+RELAY_FRAGMENT_KEYS = ("video_relay_base_urls", "video_buyer_ref_secret")
 # In TEE deployments, the peer replication seed is derived in-enclave by
 # peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
 # tmpfs file. Env-supplied seeds are refused because os.Unsetenv does not hide
@@ -150,32 +156,70 @@ def check_sealed_routes_in_policy(policy, env):
     return errors
 
 
+def _normalize_video_base(raw):
+    """The gateway's NormalizeVideoBaseURL: scheme and host lowercased, the
+    default port and trailing slashes dropped, the path kept."""
+    u = urlsplit(raw.strip())
+    scheme, host = u.scheme.lower(), u.netloc.lower()
+    if scheme == "https" and host.endswith(":443"):
+        host = host[:-4]
+    elif scheme == "http" and host.endswith(":80"):
+        host = host[:-3]
+    return f"{scheme}://{host}{u.path.rstrip('/')}"
+
+
+def _fragment_sets_buyer_ref(env):
+    fragment = _b64(_unquoted(env.get("ROUTER_BACKEND_MODELS_YAML_B64", "")))
+    if not fragment:
+        return False
+    text = fragment.decode("utf-8", "replace")
+    return re.search(r"^ *(?:- +)?buyer_ref *: *(?:true|True|TRUE|yes|on)\b", text, re.M) is not None
+
+
 def check_relay_buyer_ref(compose_text: str, env: dict[str, str]) -> list[str]:
+    """Mirror the gateway's startup rules for the relay buyer reference, so
+    an env file that passes here cannot stop the gateway from booting."""
     errors: list[str] = []
-    if re.search(r"\$\{" + OPTIONAL_RELAY_BASE_URLS + r":-\}", compose_text):
-        if OPTIONAL_RELAY_BASE_URLS not in env:
-            errors.append(f"{OPTIONAL_RELAY_BASE_URLS}: missing (keep the name in the env file; an empty value is allowed)")
+    bases_name, secret_name = OPTIONAL_RELAY_BASE_URLS, OPTIONAL_RELAY_BUYER_REF_SECRET
+    has_bases = re.search(r"\$\{" + bases_name + r":-\}", compose_text) is not None
+    has_secret = re.search(r"\$\{" + secret_name + r":-\}", compose_text) is not None
+    bases_ok = secret_ok = False
+    if has_bases:
+        if bases_name not in env:
+            errors.append(f"{bases_name}: missing (keep the name in the env file; an empty value is allowed)")
         else:
-            for i, raw in enumerate(p.strip() for p in _unquoted(env[OPTIONAL_RELAY_BASE_URLS]).split(",")):
+            seen = set()
+            for i, raw in enumerate(p.strip() for p in _unquoted(env[bases_name]).split(",")):
                 if not raw:
                     continue
                 u = urlsplit(raw)
                 if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment or "?" in raw or "#" in raw:
-                    errors.append(f"{OPTIONAL_RELAY_BASE_URLS}: entry {i + 1} must be an absolute https URL without userinfo, query or fragment")
-    name = OPTIONAL_RELAY_BUYER_REF_SECRET
-    if re.search(r"\$\{" + name + r":-\}", compose_text):
-        if name not in env:
-            errors.append(f"{name}: missing (keep the name in the env file; an empty value is allowed)")
+                    errors.append(f"{bases_name}: entry {i + 1} must be an absolute https URL without userinfo, query or fragment")
+                    continue
+                norm = _normalize_video_base(raw)
+                if norm in seen:
+                    errors.append(f"{bases_name}: entry {i + 1} repeats an earlier base (after normalization); the gateway refuses to start")
+                seen.add(norm)
+            bases_ok = bool(seen)
+    if has_secret:
+        if secret_name not in env:
+            errors.append(f"{secret_name}: missing (keep the name in the env file; an empty value is allowed)")
         else:
-            secret = _unquoted(env[name]).strip()
+            # The value exactly as the gateway reads it: no stripping, so
+            # stray whitespace is refused here as it is there.
+            secret = env[secret_name]
             if secret:
-                if len(secret.encode()) < OPTIONAL_RELAY_BUYER_REF_SECRET_MIN_BYTES:
-                    errors.append(f"{name}: shorter than {OPTIONAL_RELAY_BUYER_REF_SECRET_MIN_BYTES} bytes")
-                elif _entropy_bits_per_byte(secret) < 3.5:
-                    errors.append(f"{name}: too repetitive (generate it with openssl rand -hex 32)")
+                if not RELAY_BUYER_REF_SECRET_RE.fullmatch(secret) or len(set(secret)) == 1:
+                    errors.append(f"{secret_name}: must be 64 hex characters or at least 43 base64url characters "
+                                  "(generate it with openssl rand -hex 32)")
+                else:
+                    secret_ok = True
                 for other in sorted(env):
-                    if other != name and secret == _unquoted(env[other]).strip():
-                        errors.append(f"{name}: must differ from {other}")
+                    if other != secret_name and secret == _unquoted(env[other]).strip():
+                        errors.append(f"{secret_name}: must differ from {other}")
+    if has_bases and has_secret and _fragment_sets_buyer_ref(env) and not (bases_ok and secret_ok):
+        errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: a video model sets buyer_ref: true, so {bases_name} and "
+                      f"{secret_name} must both be set and valid; the gateway refuses to start otherwise")
     return errors
 
 
@@ -198,6 +242,9 @@ def check_models_fragment(env, *, check_sealed_routes=True):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not load a route snapshot; config-init refuses it")
     if any("coordinator_flop_submit_url" in line for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: must not override coordinator_flop_submit_url; config-init refuses it")
+    for key in RELAY_FRAGMENT_KEYS:
+        if any(key in line for line in lines):
+            errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the TEE env is its only source); config-init refuses it")
     if check_sealed_routes and any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: every ehbp_upstream_url must be http://127.0.0.1:18443; config-init refuses it")
     return errors

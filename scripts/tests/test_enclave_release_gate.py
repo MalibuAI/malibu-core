@@ -521,6 +521,10 @@ class PhalaCvmAttestationTest(unittest.TestCase):
         d = json.loads(json.dumps(base)); d["app_certificates"] = [base["app_certificates"][0], {**base["app_certificates"][0]}]; check_doc(d)
         d = json.loads(json.dumps(base)); d["app_certificates"] = [{"position_in_chain": 1, "is_ca": True}, base["app_certificates"][0]]; check_doc(d, 0)
         d = json.loads(json.dumps(base)); d["app_certificates"] = [base["app_certificates"][0], {"position_in_chain": 1, "is_ca": True, "app_id": "12" * 20}]; check_doc(d)
+        # Quote only on a non-leaf cert (leaf lacks quote) must fail closed (14)
+        d = json.loads(json.dumps(base)); d["app_certificates"] = [{"position_in_chain": 0, "is_ca": False}, {"position_in_chain": 1, "is_ca": True, "quote": base["app_certificates"][0]["quote"]}]; check_doc(d)
+        # Mixed positioned and unpositioned entries must fail closed (14)
+        d = json.loads(json.dumps(base)); d["app_certificates"] = [base["app_certificates"][0], {"is_ca": True}]; check_doc(d)
         # Empty / malformed quote
         d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = ""; check_doc(d)
         d = json.loads(json.dumps(base)); d["app_certificates"][0]["quote"] = "zzzz"; check_doc(d)

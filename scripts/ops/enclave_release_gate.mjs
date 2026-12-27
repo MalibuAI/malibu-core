@@ -39,9 +39,13 @@
  *
  * A deploy-safety check on the operator's own instance, not a trust decision:
  * the TDX quote signature and certificate chain are not verified here (the
- * apps verify the quote signature via DCAP). Quote/RTMR3/MRTD checks here are
- * self-consistency checks against the fetched document. Publish relies on
- * verify_app_compose.py to tie the measurement to reviewed code.
+ * apps verify the quote signature via DCAP). For --target-phala-cvm-id, trust
+ * rests on TLS + X-API-Key to https://cloud-api.phala.com (analogous to TLS
+ * to the guest agent for --target-url); quote/RTMR3/MRTD checks here are
+ * self-consistency checks against the fetched document. The Phala app-cert
+ * quote's report_data is KMS/cert metadata (not the gateway confinement hash).
+ * Publish relies on verify_app_compose.py to tie the measurement to reviewed
+ * code, and requires a present, self-consistent quote on the leaf certificate.
  *
  * Exit codes: 0 listed (or published and live), 1 internal error, 2 usage, 3 manifest fetch or
  * verify failure, 10 not listed, 11 revoked, 12 publish failed or not live in
@@ -74,7 +78,13 @@ const PHALA_CLOUD_API_ORIGIN = 'https://cloud-api.phala.com';
 const PHALA_API_VERSION = '2026-06-23';
 const PHALA_USER_AGENT = 'phala-cli/1.3.1';
 const PHALA_CVM_UUID_RE = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
-const PHALA_TOKEN_BAD_RE = /[^\x21-\x7e]/;
+function isInvalidPhalaToken(token) {
+  for (let i = 0; i < token.length; i++) {
+    const c = token.charCodeAt(i);
+    if (c < 0x21 || c > 0x7e) return true;
+  }
+  return false;
+}
 /**
  * sha256 of the MalibuAI/malibu signing scripts that publish may run with the
  * release key. A change to either script there needs a reviewed bump here.
@@ -264,7 +274,7 @@ function loadPhalaApiToken(credentialsFile) {
   if (typeof envRaw === 'string' && envRaw.length > 0) {
     const token = envRaw.trim();
     if (!token) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must not be empty or whitespace');
-    if (PHALA_TOKEN_BAD_RE.test(token)) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must contain only printable ASCII characters without whitespace');
+    if (isInvalidPhalaToken(token)) fail(EXIT.USAGE, 'PHALA_CLOUD_API_KEY must contain only printable ASCII characters without whitespace');
     return token;
   }
   const p = credentialsFile || path.join(os.homedir(), '.phala-cloud', 'credentials.json');
@@ -284,7 +294,7 @@ function loadPhalaApiToken(credentialsFile) {
     fail(EXIT.USAGE, 'Phala credentials file profile is missing token');
   }
   const token = profile.token.trim();
-  if (!token || PHALA_TOKEN_BAD_RE.test(token)) fail(EXIT.USAGE, 'Phala credentials file token is empty or contains invalid characters');
+  if (!token || isInvalidPhalaToken(token)) fail(EXIT.USAGE, 'Phala credentials file token is empty or contains invalid characters');
   return token;
 }
 
@@ -640,25 +650,32 @@ export function measureTarget(bytes, { reference = null, expectInstanceId = '', 
     if (doc.app_certificates !== undefined && doc.app_certificates !== null) {
       if (!Array.isArray(doc.app_certificates)) tfail('Phala Cloud CVM attestation app_certificates must be an array');
       if (doc.app_certificates.length > 0) {
+        const positionedCount = doc.app_certificates.filter((c) => isObj(c) && c.position_in_chain !== undefined && c.position_in_chain !== null).length;
         for (let i = 0; i < doc.app_certificates.length; i++) {
           const cert = doc.app_certificates[i];
           if (!isObj(cert)) tfail(`Phala Cloud CVM attestation app_certificates[${i}] must be an object`);
           if (cert.app_id !== undefined && cert.app_id !== null && (!log.appId || lowerHex(cert.app_id, HEX40) !== log.appId)) {
             tfail(`Phala Cloud CVM attestation app_certificates[${i}].app_id differs from its event log`);
           }
-          if (cert.quote !== undefined && cert.quote !== null) {
-            checkPhalaQuote(cert.quote, tcb, log.rtmr3);
-            hasQuote = true;
+          if (positionedCount > 0 && !Number.isInteger(cert.position_in_chain)) {
+            tfail(`Phala Cloud CVM attestation app_certificates[${i}].position_in_chain must be an integer`);
           }
         }
-        const hasPositions = doc.app_certificates.some((c) => c.position_in_chain !== undefined && c.position_in_chain !== null);
-        if (hasPositions) {
+        let leaf;
+        if (positionedCount > 0) {
           const leaves = doc.app_certificates.filter((c) => c.position_in_chain === 0);
           if (leaves.length !== 1) tfail('Phala Cloud CVM attestation app_certificates must contain exactly one entry with position_in_chain 0');
-          if (requireQuote && (leaves[0].quote === undefined || leaves[0].quote === null)) {
-            tfail('Phala Cloud CVM attestation leaf certificate is missing a TDX quote');
+          leaf = leaves[0];
+        } else {
+          leaf = doc.app_certificates[0];
+        }
+        for (const cert of doc.app_certificates) {
+          if (cert.quote !== undefined && cert.quote !== null) {
+            checkPhalaQuote(cert.quote, tcb, log.rtmr3);
+            if (cert === leaf) hasQuote = true;
           }
-        } else if (requireQuote && (doc.app_certificates[0].quote === undefined || doc.app_certificates[0].quote === null)) {
+        }
+        if (requireQuote && !hasQuote) {
           tfail('Phala Cloud CVM attestation leaf certificate is missing a TDX quote');
         }
       }

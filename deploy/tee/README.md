@@ -1072,7 +1072,12 @@ databases and C1 TLS storage directly under the production compose file.
     instance's `<instance-id>-8090` origin, not the shared `<app-id>-8090`
     one). On clusters where guest-agent port `8090` resets TLS, pass
     `--standby-cvm-id <cvm-id>` on `--mode manifest-check`,
-    `--mode manifest-publish`, and `--mode switch`. It measures live; a saved
+    `--mode manifest-publish`, and `--mode switch`. (Like `Worker.Info`, this
+    is a deploy-safety check over TLS rather than a TDX quote verification:
+    `compose_hash`, `app_id`, and `instance_id` are derived from
+    `sha256(tcb_info.app_compose)` and the RTMR3-replayed `event_log`,
+    `verify_app_compose.py` ties `app_compose` to reviewed code during publish,
+    and pinned client apps still verify the hardware TDX quote signature.) It measures live; a saved
     `--target-attestation-file`, or another URL than the one derived from
     `--standby-url`, is refused for a switch. Only the exact malibu.tech
     manifest URL is accepted (a loopback one only with throwaway test keys). It refuses unless

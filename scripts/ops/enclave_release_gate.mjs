@@ -36,8 +36,14 @@
  * --expect-instance-id HEX binds the document to one CVM (its dstack instance id).
  *
  * A deploy-safety check on the operator's own instance, not a trust decision:
- * the TDX quote signature is not verified here (the apps verify it). Publish
- * relies on verify_app_compose.py to tie the measurement to reviewed code.
+ * the TDX quote signature is not verified here (the apps verify it). Both
+ * guest-agent Worker.Info and Phala Cloud API CVM attestation rely on TLS to
+ * the respective endpoint plus RTMR3 event-log replay, instance-id binding,
+ * and reference identity checks; in the Phala Cloud API response, top-level
+ * compose_hash, app_id, and instance_id are omitted and derived from
+ * sha256(tcb_info.app_compose) and the RTMR3-replayed event_log (any present
+ * top-level fields are still cross-checked). Publish relies on
+ * verify_app_compose.py to tie the measured app_compose to reviewed code.
  *
  * Exit codes: 0 listed (or published and live), 1 internal error, 2 usage, 3 manifest fetch or
  * verify failure, 10 not listed, 11 revoked, 12 publish failed or not live in
@@ -967,7 +973,7 @@ export async function runPublish(opts, log) {
         return EXIT.OK;
       }
     } catch (e) {
-      if (e instanceof GateError && e.code === EXIT.REVOKED) throw e;
+      if (e instanceof GateError && (e.code === EXIT.REVOKED || (e.code === EXIT.DENYLIST && e.message.startsWith('deny list version regressed')))) throw e;
       if (!(e instanceof GateError)) throw e;
       lastPollErr = e.message;
       log(`poll: ${e.message}`);

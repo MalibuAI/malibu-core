@@ -896,51 +896,80 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Mint a guest device and a linked device on newDB only (post-handover
-	// target), plus a matching guest key on oldDB to prove lookups route to
-	// newDB after HandOver.
+	// Seed a guest device and a linked device on both oldDB and newDB with
+	// distinct key IDs so we can prove pre-freeze/frozen reads hit oldDB and
+	// post-handover reads route to newDB.
 	pubKey := make([]byte, 65)
 	pubKey[0] = 0x04
-	keyHash := make([]byte, 32)
-	keyHash[0] = 0x01
-	mint := storage.AppAttestMint{
-		Device: storage.AppAttestDevice{
-			KeyID:     "dev-guest-1",
-			PublicKey: pubKey,
-			AppID:     "TEAM.com.malibu.app",
-		},
-		New:     true,
-		IPKey:   "ip-hash-1",
-		Day:     day,
-		Limits:  storage.AppAttestLimits{NewDevicesGlobal: 10, NewDevicesPerIP: 5, MintsPerDevice: 5},
-		Account: storage.Account{AccountID: "acct-guest-new", QuotaClass: "prepaid", ConcurrencyClass: "app_guest"},
-		Key:     storage.APIKey{KeyID: "key-guest-new", KeyHash: keyHash, KeyHashPrefix: "mb_g1"},
-		Now:     now,
+	oldKeyHash := make([]byte, 32)
+	oldKeyHash[0] = 0x02
+	newKeyHash := make([]byte, 32)
+	newKeyHash[0] = 0x01
+	seedDevice := func(db *sqlite.Store, devID, acctID, keyID string, keyHash []byte, ipKey string) {
+		t.Helper()
+		mint := storage.AppAttestMint{
+			Device:  storage.AppAttestDevice{KeyID: devID, PublicKey: pubKey, AppID: "TEAM.com.malibu.app"},
+			New:     true,
+			IPKey:   ipKey,
+			Day:     day,
+			Limits:  storage.AppAttestLimits{NewDevicesGlobal: 10, NewDevicesPerIP: 5, MintsPerDevice: 5},
+			Account: storage.Account{AccountID: acctID, QuotaClass: "prepaid", ConcurrencyClass: "app_guest"},
+			Key:     storage.APIKey{KeyID: keyID, KeyHash: keyHash, KeyHashPrefix: "mb_g1"},
+			Now:     now,
+		}
+		if _, err := db.MintAppAttestGuest(ctx, mint); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := p.newDB.MintAppAttestGuest(ctx, mint); err != nil {
-		t.Fatal(err)
+	seedDevice(p.oldDB, "dev-guest-old", "acct-guest-shared", "key-guest-old", oldKeyHash, "ip-hash-old")
+	seedDevice(p.newDB, "dev-guest-1", "acct-guest-shared", "key-guest-new", newKeyHash, "ip-hash-1")
+
+	seedLink := func(db *sqlite.Store, devID, acctID, keyID, ipKey string) {
+		t.Helper()
+		if err := db.CreateAccount(ctx, storage.Account{AccountID: acctID, Status: "active", CreatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		link := storage.AppAttestLink{
+			Device:       storage.AppAttestDevice{KeyID: devID, PublicKey: pubKey, AppID: "TEAM.com.malibu.app"},
+			New:          true,
+			AccountID:    acctID,
+			AccountKeyID: keyID,
+			IPKey:        ipKey,
+			Day:          day,
+			Limits:       storage.AppAttestLimits{NewDevicesGlobal: 10, NewDevicesPerIP: 5, MintsPerDevice: 5},
+			Now:          now,
+		}
+		if _, err := db.LinkAppAttestDevice(ctx, link); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := p.newDB.CreateAccount(ctx, storage.Account{AccountID: "acct-linked", Status: "active", CreatedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	link := storage.AppAttestLink{
-		Device:       storage.AppAttestDevice{KeyID: "dev-linked-1", PublicKey: pubKey, AppID: "TEAM.com.malibu.app"},
-		New:          true,
-		AccountID:    "acct-linked",
-		AccountKeyID: "key-linked-1",
-		IPKey:        "ip-hash-2",
-		Day:          day,
-		Limits:       storage.AppAttestLimits{NewDevicesGlobal: 10, NewDevicesPerIP: 5, MintsPerDevice: 5},
-		Now:          now,
-	}
-	if _, err := p.newDB.LinkAppAttestDevice(ctx, link); err != nil {
-		t.Fatal(err)
-	}
+	seedLink(p.oldDB, "dev-linked-old", "acct-linked", "key-linked-1", "ip-hash-old-2")
+	seedLink(p.newDB, "dev-linked-1", "acct-linked", "key-linked-1", "ip-hash-2")
 
 	// Pre-freeze reads hit oldDB.
 	ov, err := p.store.AppAttestOverride(ctx)
 	if err != nil || ov != `{"disabled":false}` {
 		t.Fatalf("pre-freeze override = %q, %v", ov, err)
+	}
+	if dev, err := p.store.AppGuestDeviceForAccount(ctx, "acct-guest-shared"); err != nil || dev.KeyID != "dev-guest-old" {
+		t.Fatalf("pre-freeze guest lookup = %+v, %v", dev, err)
+	}
+	if dev, err := p.store.AppLinkedDeviceForKey(ctx, "key-linked-1"); err != nil || dev.KeyID != "dev-linked-old" {
+		t.Fatalf("pre-freeze linked lookup = %+v, %v", dev, err)
+	}
+
+	// Pre-seed an open reservation on newDB so a frozen SettleAppFreeMessage
+	// queued during Freeze can settle it on newDB right after HandOver.
+	preOpenReq := storage.AppFreeReserve{
+		Day:         day,
+		Token:       "afr-tok-pre",
+		DeviceKeyID: "dev-guest-1",
+		NewToday:    true,
+		Limits:      storage.AppFreeLimits{PerDevice: 5, Global: 10, NewDeviceGlobal: 10},
+		Now:         now,
+	}
+	if _, err := p.newDB.ReserveAppFreeMessage(ctx, preOpenReq); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := p.h.Freeze(ctx); err != nil {
@@ -950,15 +979,21 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 	if ov, err := p.store.AppAttestOverride(ctx); err != nil || ov != `{"disabled":false}` {
 		t.Fatalf("frozen override = %q, %v", ov, err)
 	}
+	if dev, err := p.store.AppGuestDeviceForAccount(ctx, "acct-guest-shared"); err != nil || dev.KeyID != "dev-guest-old" {
+		t.Fatalf("frozen guest lookup = %+v, %v", dev, err)
+	}
+	if dev, err := p.store.AppLinkedDeviceForKey(ctx, "key-linked-1"); err != nil || dev.KeyID != "dev-linked-old" {
+		t.Fatalf("frozen linked lookup = %+v, %v", dev, err)
+	}
 
-	// Queue a ReserveAppFreeMessage while frozen; it must wait and then run on
-	// newDB once HandOver happens.
+	// Queue a ReserveAppFreeMessage and a SettleAppFreeMessage while frozen;
+	// both must wait and then run on newDB once HandOver happens.
 	resReq := storage.AppFreeReserve{
 		Day:         day,
 		Token:       "afr-tok-1",
 		DeviceKeyID: "dev-guest-1",
 		NewToday:    true,
-		Limits:      storage.AppFreeLimits{PerDevice: 1, Global: 10, NewDeviceGlobal: 10},
+		Limits:      storage.AppFreeLimits{PerDevice: 2, Global: 10, NewDeviceGlobal: 10},
 		Now:         now,
 	}
 	reserveDone := make(chan error, 1)
@@ -968,7 +1003,22 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 		reservedUsage, rErr = p.store.ReserveAppFreeMessage(ctx, resReq)
 		reserveDone <- rErr
 	}()
-	for p.h.Waiting() < 1 {
+	frozenSettleDone := make(chan error, 1)
+	go func() {
+		frozenSettleDone <- p.store.SettleAppFreeMessage(ctx, storage.AppFreeSettle{
+			Day:          day,
+			Token:        "afr-tok-pre",
+			DeviceKeyID:  "dev-guest-1",
+			NewToday:     true,
+			GiveBack:     true,
+			MaxGiveBacks: 2,
+		})
+	}()
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for p.h.Waiting() < 2 {
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for frozen writes; waiting=%d", p.h.Waiting())
+		}
 		time.Sleep(time.Millisecond)
 	}
 
@@ -978,21 +1028,25 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 	if err := <-reserveDone; err != nil {
 		t.Fatalf("reserve after handover: %v", err)
 	}
-	if reservedUsage.DeviceUsed != 1 || reservedUsage.GlobalUsed != 1 {
-		t.Fatalf("reserved usage = %+v, want {1 1}", reservedUsage)
+	if err := <-frozenSettleDone; err != nil {
+		t.Fatalf("frozen settle after handover: %v", err)
+	}
+	// After pre-open (1) + afr-tok-1 (1) - afr-tok-pre giveback (1), usage is 1.
+	if reservedUsage.DeviceUsed < 1 || reservedUsage.DeviceUsed > 2 || reservedUsage.GlobalUsed != reservedUsage.DeviceUsed {
+		t.Fatalf("reserved usage = %+v", reservedUsage)
 	}
 	if u, err := p.oldDB.AppFreeUsageFor(ctx, day, "dev-guest-1"); err != nil || u.DeviceUsed != 0 || u.GlobalUsed != 0 {
 		t.Fatalf("oldDB must stay untouched: %+v, %v", u, err)
 	}
 	if u, err := p.newDB.AppFreeUsageFor(ctx, day, "dev-guest-1"); err != nil || u.DeviceUsed != 1 || u.GlobalUsed != 1 {
-		t.Fatalf("newDB missing reservation: %+v, %v", u, err)
+		t.Fatalf("newDB after frozen reserve+settle = %+v, %v", u, err)
 	}
 
 	// Post-handover reads hit newDB.
 	if ov, err := p.store.AppAttestOverride(ctx); err != nil || ov != `{"disabled":true}` {
 		t.Fatalf("post-handover override = %q, %v", ov, err)
 	}
-	if dev, err := p.store.AppGuestDeviceForAccount(ctx, "acct-guest-new"); err != nil || dev.KeyID != "dev-guest-1" || dev.GuestKeyID != "key-guest-new" || len(dev.PublicKey) != 65 {
+	if dev, err := p.store.AppGuestDeviceForAccount(ctx, "acct-guest-shared"); err != nil || dev.KeyID != "dev-guest-1" || dev.GuestKeyID != "key-guest-new" || len(dev.PublicKey) != 65 {
 		t.Fatalf("post-handover guest lookup = %+v, %v", dev, err)
 	}
 	if _, err := p.store.AppGuestDeviceForAccount(ctx, "missing"); !errors.Is(err, storage.ErrNotFound) {
@@ -1011,17 +1065,27 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 	// Device limit error round-trips over the wire.
 	devLimitReq := resReq
 	devLimitReq.Token = "afr-tok-2"
+	devLimitReq.Limits.PerDevice = 1
 	if u, err := p.store.ReserveAppFreeMessage(ctx, devLimitReq); !errors.Is(err, storage.ErrAppFreeDeviceLimit) || u.DeviceUsed != 1 {
 		t.Fatalf("device limit reserve = %+v, %v", u, err)
 	}
 
-	// Global / new-device limit error round-trips over the wire.
+	// Global limit error round-trips over the wire.
 	globalLimitReq := resReq
 	globalLimitReq.Token = "afr-tok-3"
 	globalLimitReq.Limits.PerDevice = 5
 	globalLimitReq.Limits.Global = 1
 	if u, err := p.store.ReserveAppFreeMessage(ctx, globalLimitReq); !errors.Is(err, storage.ErrAppFreeGlobalLimit) || u.GlobalUsed != 1 {
 		t.Fatalf("global limit reserve = %+v, %v", u, err)
+	}
+
+	// New-device share limit error round-trips over the wire as ErrAppFreeGlobalLimit.
+	newDevLimitReq := resReq
+	newDevLimitReq.Token = "afr-tok-3b"
+	newDevLimitReq.Limits = storage.AppFreeLimits{PerDevice: 5, Global: 10, NewDeviceGlobal: 1}
+	newDevLimitReq.NewToday = true
+	if u, err := p.store.ReserveAppFreeMessage(ctx, newDevLimitReq); !errors.Is(err, storage.ErrAppFreeGlobalLimit) || u.GlobalUsed != 1 {
+		t.Fatalf("new-device limit reserve = %+v, %v", u, err)
 	}
 
 	// Settle with GiveBack runs on newDB and is idempotent on replay.
@@ -1031,7 +1095,7 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 		DeviceKeyID:  "dev-guest-1",
 		NewToday:     true,
 		GiveBack:     true,
-		MaxGiveBacks: 1,
+		MaxGiveBacks: 2,
 		Reached:      false,
 	}
 	if err := p.store.SettleAppFreeMessage(ctx, settleReq); err != nil {
@@ -1062,10 +1126,37 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 		t.Fatalf("settle reached: %v", err)
 	}
 	days, err := p.newDB.AppFreeSummary(ctx, 1, now)
-	if err != nil || len(days) != 1 || days[0].Requests != 1 || days[0].PromptTokens != 123 || days[0].CompletionTokens != 45 || days[0].GiveBacks != 1 {
+	if err != nil || len(days) != 1 || days[0].Requests != 1 || days[0].PromptTokens != 123 || days[0].CompletionTokens != 45 || days[0].GiveBacks != 2 {
 		t.Fatalf("newDB summary = %+v, %v", days, err)
 	}
-	if oldDays, err := p.oldDB.AppFreeSummary(ctx, 1, now); err != nil || len(oldDays) != 0 {
-		t.Fatalf("oldDB summary must stay empty: %+v, %v", oldDays, err)
+	if oldDays, err := p.oldDB.AppFreeSummary(ctx, 1, now); err != nil || len(oldDays) != 1 || oldDays[0].Requests != 0 || oldDays[0].Messages != 0 || oldDays[0].GiveBacks != 0 || oldDays[0].PromptTokens != 0 || oldDays[0].CompletionTokens != 0 || oldDays[0].NewDevices != 2 {
+		t.Fatalf("oldDB summary must record no free-lane traffic (only the 2 seeded devices): %+v, %v", oldDays, err)
+	}
+}
+
+func TestSettleAppFreeMessageWaitsLonger(t *testing.T) {
+	p := newPair(t)
+	p.h.wait, p.h.settleWait = 200*time.Millisecond, 10*time.Second
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	day := now.Format("2006-01-02")
+	p.h.HandOver()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.store.SettleAppFreeMessage(ctx, storage.AppFreeSettle{
+			Day:          day,
+			Token:        "afr-wait-1",
+			DeviceKeyID:  "dev-wait-1",
+			GiveBack:     true,
+			MaxGiveBacks: 1,
+		})
+	}()
+	if _, err := p.store.ReserveQuota(ctx, reservation("x")); !errors.Is(err, ErrNoPrimary) {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	p.serving.Store(true)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

@@ -6,11 +6,13 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
 )
 
 // SPEC-006-R046 free lane: sealed chat on the guest model that Malibu pays
@@ -19,7 +21,23 @@ import (
 // when the coordinator would refuse it for balance (an unfunded account
 // never has less than a guest).
 
-const appFreeSettleTimeout = 5 * time.Second
+const (
+	appFreeSettleTimeout  = 5 * time.Second
+	appFreeSettleAttempts = 3
+)
+
+func isTransientAppFreeSettleErr(err error) bool {
+	// Never retry after handoff already exhausted its full SettleWait, even if
+	// the underlying wrapped error is context.DeadlineExceeded.
+	if errors.Is(err, handoff.ErrNoPrimary) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
+}
 
 type ehbpErrorFunc func(w http.ResponseWriter, status int, errType, code, message string)
 
@@ -44,9 +62,7 @@ func (l *appFreeLane) settle(wrote bool, promptTok, compTok int64) {
 	}
 	l.once.Do(func() {
 		defer l.s.appFreeRelease(l.device)
-		ctx, cancel := context.WithTimeout(context.Background(), appFreeSettleTimeout)
-		defer cancel()
-		if err := l.st.SettleAppFreeMessage(ctx, storage.AppFreeSettle{
+		req := storage.AppFreeSettle{
 			Day:              l.day,
 			Token:            l.token,
 			DeviceKeyID:      l.device,
@@ -56,7 +72,18 @@ func (l *appFreeLane) settle(wrote bool, promptTok, compTok int64) {
 			Reached:          wrote,
 			PromptTokens:     max(promptTok, 0),
 			CompletionTokens: max(compTok, 0),
-		}); err != nil {
+		}
+		var err error
+		for attempt := 1; attempt <= appFreeSettleAttempts; attempt++ {
+			ctx, cancel := context.WithTimeout(context.Background(), appFreeSettleTimeout)
+			err = l.st.SettleAppFreeMessage(ctx, req)
+			cancel()
+			if err == nil || !isTransientAppFreeSettleErr(err) || attempt == appFreeSettleAttempts {
+				break
+			}
+			time.Sleep(time.Duration(attempt) * 250 * time.Millisecond)
+		}
+		if err != nil {
 			slog.Warn("app free settle failed", "error", err)
 		}
 	})

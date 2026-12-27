@@ -70,13 +70,14 @@ func New(db *sqlite.Store, remote *Client, wait, settleWait time.Duration) *Hand
 	return &Handoff{db: db, remote: remote, wait: wait, settleWait: settleWait, changed: make(chan struct{})}
 }
 
-// settleCalls keep the reservation of an answer whose charge is not known yet.
-// No journal has them, unlike the settlements.
+// settleCalls keep the reservation of an answer whose charge is not known yet,
+// or finalize a free-lane message. No journal has them, unlike the settlements.
 var settleCalls = map[string]bool{
 	"SaveSettlementFallbackCandidate":    true,
 	"MarkReservationSettlementHold":      true,
 	"HoldWalletSessionReservation":       true,
 	"QuarantineWalletSessionReservation": true,
+	"SettleAppFreeMessage":               true,
 }
 
 func (h *Handoff) wakeLocked() {

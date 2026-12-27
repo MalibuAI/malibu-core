@@ -196,12 +196,13 @@ func TestStoreCallsThePeerAfterTheHandover(t *testing.T) {
 // because contractHash hashes sentinels into handoff.Contract, so keeping them
 // excluded preserves live zero-wait handoff parity.
 var nonAnswerSentinels = map[string]bool{
-	"ErrAccountInactive":      true,
-	"ErrAccountLinkAmbiguous": true,
-	"ErrAppleTokenReused":     true,
-	"ErrEmailCodeInvalid":     true,
-	"ErrEmailCodeExpired":     true,
-	"ErrEmailCodeLocked":      true,
+	"ErrAccountDeletionStarted": true,
+	"ErrAccountInactive":        true,
+	"ErrAccountLinkAmbiguous":   true,
+	"ErrAppleTokenReused":       true,
+	"ErrEmailCodeInvalid":       true,
+	"ErrEmailCodeExpired":       true,
+	"ErrEmailCodeLocked":        true,
 }
 
 func TestSentinelsAreComplete(t *testing.T) {

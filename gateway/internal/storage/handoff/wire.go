@@ -76,7 +76,6 @@ var sentinels = func() map[string]error {
 		storage.ErrSupportTicketClosed, storage.ErrSupportHumanTakeover, storage.ErrSupportVisitorCapacity,
 		storage.ErrSupportDraftNotPending, storage.ErrSupportDraftLimitReached,
 		storage.ErrAccountBlocked, storage.ErrWalletCapacityClosed, storage.ErrVideoUpstreamTaken,
-		storage.ErrAccountDeletionStarted,
 	} {
 		out[err.Error()] = err
 	}

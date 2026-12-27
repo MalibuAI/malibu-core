@@ -773,7 +773,9 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	}
 
 	if maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession; maxTurns > 0 && resp.SessionTurns >= maxTurns {
-		p.deleteActive(key)
+		// Defensive cleanup: if the worker ever returns an exhausted session,
+		// drop Go-side tracking and evict it from the worker so it does not linger.
+		_ = p.Evict(ctx, cand.Model, cand.Miner)
 		return nil
 	}
 

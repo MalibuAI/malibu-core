@@ -2286,11 +2286,15 @@ rl.on("line", (line) => {
   } else if (m.op === "prewarm") {
     if (m.miner === "fail-miner") {
       process.stdout.write(JSON.stringify({ id: m.id, ok: false, code: "turn_failed", message: "boom", failoverMiner: true }) + "\n");
+    } else if (m.miner === "exhausted-miner") {
+      process.stdout.write(JSON.stringify({ id: m.id, ok: true, reused: false, session_turns: 20, pool_active_sessions: 1 }) + "\n");
     } else if (m.miner === "reuse-miner") {
       process.stdout.write(JSON.stringify({ id: m.id, ok: true, reused: true, session_turns: 2, pool_active_sessions: 1 }) + "\n");
     } else {
-      process.stdout.write(JSON.stringify({ id: m.id, ok: true, reused: false, session_turns: 0, pool_active_sessions: 1 }) + "\n");
+      process.stdout.write(JSON.stringify({ id: m.id, ok: true, reused: false, session_turns: 1, pool_active_sessions: 1 }) + "\n");
     }
+  } else if (m.op === "evict") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, evicted: true, pool_active_sessions: 0 }) + "\n");
   } else if (m.op === "status") {
     process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 1 }) + "\n");
   } else if (m.op === "shutdown") {
@@ -2373,6 +2377,21 @@ rl.on("line", (line) => {
 		t.Fatalf("expected failing prewarm to delete stale active entry")
 	}
 
+	// Exhausted prewarm response drops local tracking and evicts from the worker.
+	exhaustedCand := Candidate{
+		Miner: "exhausted-miner", Endpoint: "https://miner.example.invalid", Model: "qwen/qwen3-14b",
+		EffectiveEscrowFLOP: 5, MaxTokens: 128,
+	}
+	if err := pr.Prewarm(context.Background(), exhaustedCand); err != nil {
+		t.Fatalf("Prewarm exhausted: %v", err)
+	}
+	pr.activeMu.Lock()
+	_, exhaustedTracked := pr.active[poolKey(exhaustedCand.Model, exhaustedCand.Miner)]
+	pr.activeMu.Unlock()
+	if exhaustedTracked {
+		t.Fatalf("expected exhausted prewarm to drop active tracking")
+	}
+
 	// ReapExpired sends op:status to running worker.
 	if err := pr.ReapExpired(context.Background()); err != nil {
 		t.Fatalf("ReapExpired running: %v", err)
@@ -2401,8 +2420,8 @@ rl.on("line", (line) => {
 	if !sawSignedOffer {
 		t.Fatalf("expected signedOffer forwarded in prewarm request")
 	}
-	if !slices.Contains(ops, "prewarm") || !slices.Contains(ops, "status") {
-		t.Fatalf("expected prewarm and status ops, got %v", ops)
+	if !slices.Contains(ops, "prewarm") || !slices.Contains(ops, "evict") || !slices.Contains(ops, "status") {
+		t.Fatalf("expected prewarm, evict, and status ops, got %v", ops)
 	}
 }
 

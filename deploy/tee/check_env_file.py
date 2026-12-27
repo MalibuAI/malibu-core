@@ -321,9 +321,13 @@ def check_same_relay_ref(env_texts):
     returns a secret."""
     errors, digests, bases = [], set(), set()
     for n, text in enumerate(env_texts, 1):
-        errors += [f"env file {n}: {e}" for e in env_syntax_errors(text)]
-        env = parse_env(text)
+        syntax = env_syntax_errors(text)
+        errors += [f"env file {n}: {e}" for e in syntax]
+        env = dotenv_parse(text)  # the values the deploy tooling delivers
         secret = relay_env_value(env, OPTIONAL_RELAY_BUYER_REF_SECRET)
+        if secret and not syntax and (not RELAY_BUYER_REF_SECRET_RE.fullmatch(secret) or len(set(secret)) == 1):
+            errors.append(f"env file {n}: {OPTIONAL_RELAY_BUYER_REF_SECRET}: the TEE rule is 64 hex characters or at "
+                          "least 43 base64url characters; generate one with openssl rand -hex 32")
         digests.add(hashlib.sha256(secret.encode()).hexdigest() if secret else "")
         raw = relay_env_value(env, OPTIONAL_RELAY_BASE_URLS)
         bases.add(frozenset(_normalize_video_base(p) for p in raw.split(",") if p.strip()))
@@ -340,7 +344,7 @@ def check_same_relay_ref(env_texts):
         errors.append(f"{OPTIONAL_RELAY_BASE_URLS}: differs between the gateway env files")
     fingerprint = None
     if not errors and digests != {""}:
-        env = parse_env(env_texts[0])
+        env = dotenv_parse(env_texts[0])
         fingerprint = relay_ref_fingerprint(relay_env_value(env, OPTIONAL_RELAY_BUYER_REF_SECRET))
     return fingerprint, errors
 
@@ -372,10 +376,47 @@ def check_models_fragment(env, *, check_sealed_routes=True):
     return errors
 
 
+# ---- Port of the deploy tooling's env-file reader ---------------------------
+#
+# `phala deploy -e <file>` (phala CLI 1.3.x) reads the env file with the
+# dotenv v16 `parse()` function: one global, multiline regex over the whole
+# text, then trimming, unquoting and, for double-quoted values, \n and \r
+# expansion. dotenv_parse() mirrors it, including JavaScript's regex
+# semantics, which differ from Python's: `\s` is JavaScript's whitespace set
+# (U+FEFF included), `\w` is ASCII, and with the m flag `^`/`$` also match at
+# \r, U+2028 and U+2029, which `.` does not cross.
+_JS_WS = "\t\n\x0b\x0c\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_JS_LT = "\n\r\u2028\u2029"
+_JS_BOL = f"(?:\\A|(?<=[{_JS_LT}]))"
+_JS_EOL = f"(?=[{_JS_LT}]|\\Z)"
+_JS_WS_CHARS = _JS_WS.replace("\u2000-\u200a", "".join(map(chr, range(0x2000, 0x200b))))
+_S = f"[{_JS_WS}]"
+_DOTENV_LINE_RE = re.compile(
+    f"{_JS_BOL}{_S}*(?:export{_S}+)?([A-Za-z0-9_.-]+)(?:{_S}*={_S}*?|:{_S}+?)"
+    f"({_S}*'(?:\\\\'|[^'])*'|{_S}*\"(?:\\\\\"|[^\"])*\"|{_S}*`(?:\\\\`|[^`])*`|[^#\r\n]+)?"
+    f"{_S}*(?:#[^{_JS_LT}]*)?{_JS_EOL}")
+_DOTENV_UNQUOTE_RE = re.compile(f"{_JS_BOL}(['\"`])([\\s\\S]*)\\1{_JS_EOL}")
+
+
+def dotenv_parse(text):
+    """Port of dotenv v16 parse(), as used by the phala CLI (1.3.x) to read
+    the env file it deploys. Returns the key -> value mapping it delivers."""
+    out = {}
+    text = re.sub(r"\r\n?", "\n", text)
+    for m in _DOTENV_LINE_RE.finditer(text):
+        value = (m.group(2) or "").strip(_JS_WS_CHARS)  # String.prototype.trim
+        quote = value[:1]
+        value = _DOTENV_UNQUOTE_RE.sub(lambda q: q.group(2), value)
+        if quote == '"':
+            value = value.replace("\\n", "\n").replace("\\r", "\r")
+        out[m.group(1)] = value
+    return out
+
+
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]*\s*=")
 # Characters that some readers take as a line break and others do not (or
 # that have no business in an env file): refused anywhere.
-ENV_BAD_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029`]")
+ENV_BAD_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029\ufeff`]")
 
 
 def env_syntax_errors(text):
@@ -384,9 +425,12 @@ def env_syntax_errors(text):
     values: KEY=VALUE lines (optionally `export KEY=VALUE`), comments and
     blank lines; CRLF line ends are accepted when every line uses them. No
     `KEY: VALUE` lines, no control characters (form feed, vertical tab,
-    NEL, U+2028/2029, stray CR), no backticks, no quote left open at the end
-    of its line (no multi-line values) and no key set twice. Errors name the
-    line number or key only, never a value."""
+    NEL, U+2028/2029, U+FEFF, stray CR), no backticks, no quote left open at
+    the end of its line (no multi-line values), no backslash in a quoted
+    value and no key set twice. Finally the file must read the same under
+    parse_env and under dotenv_parse (the deploy tooling's reader): the same
+    keys with the same values. Errors name the line number or key only,
+    never a value."""
     errors = []
     lines = text.split("\n")
     if any(l.endswith("\r") for l in lines[:-1]) and all(l.endswith("\r") for l in lines if l):
@@ -407,10 +451,20 @@ def env_syntax_errors(text):
         v = v.strip()
         if v[:1] in ("'", '"') and v.find(v[0], 1) < 0:
             errors.append(f"line {i}: quote not closed on the same line")
+        elif v[:1] in ("'", '"') and "\\" in v:
+            errors.append(f"line {i}: backslash in a quoted value")
         if k in seen and k not in dups:
             dups.append(k)
         seen.add(k)
     errors += [f"{k}: duplicate key in env file" for k in dups]
+    if not errors:
+        strict, deployed = parse_env(text), dotenv_parse(text)
+        for k in sorted(set(strict) | set(deployed)):
+            if strict.get(k) != deployed.get(k):
+                where = next((i for i, l in enumerate(lines, 1) if re.match(rf"^\s*(?:export\s+)?{re.escape(k)}\s*=", l)), None)
+                at = f"line {where}" if where else "a line"
+                errors.append(f"{at}: the deploy tooling reads {k} differently (quotes, # or escapes); "
+                              "write it as a plain KEY=VALUE")
     return errors
 
 
@@ -522,7 +576,7 @@ def main(argv):
             print(f"check_env_file: {e}", file=sys.stderr)
         if syntax:
             return 2
-        env = parse_env(text)
+        env = dotenv_parse(text)
         names = (OPTIONAL_RELAY_BASE_URLS, OPTIONAL_RELAY_BUYER_REF_SECRET)
         return 0 if any(relay_env_value(env, n).strip() for n in names) else 1
     if len(argv) >= 4 and argv[1] == "--same-relay-ref":

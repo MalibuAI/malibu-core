@@ -358,8 +358,13 @@ It prints only the secret's fingerprint (8 hex digits, not secret); record
 it with the rollout. Every env file it reads, `--peer-env` included, must
 stay within a strict syntax that the deploy tooling reads the same way:
 `KEY=VALUE` lines (optionally `export KEY=VALUE`), comments and blank lines;
-no `KEY: VALUE` lines, control characters, backticks, multi-line quoted
-values or repeated keys. Rotate the secret in both files in one roll. Rotation gives every account a new
+no `KEY: VALUE` lines, control characters (U+FEFF included), backticks,
+multi-line quoted values, backslashes in quoted values or repeated keys.
+The checker also reads each file with a port of the deploy tooling's own
+reader (the dotenv parser of the phala CLI) and refuses the file when the
+two disagree on any key or value, for example `K=v#c`, `K="v" # c` or a
+`\n` in double quotes; write such values as plain `KEY=VALUE`. The
+fingerprint and the comparison use the values the deploy tooling delivers. Rotate the secret in both files in one roll. Rotation gives every account a new
 reference, which resets the relay's per-buyer history.
 
 While either value is empty, no reference is sent and start frames to relay

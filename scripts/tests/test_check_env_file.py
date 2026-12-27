@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import random
 import tempfile
 import unittest
 
@@ -31,7 +32,8 @@ class CheckEnvFileTest(unittest.TestCase):
     def test_url_needs_host_no_userinfo(self):
         for bad in ("https://<worker-url>/x", "https://", "https://u:p@h.test/x", "https://h.test/x#f"):
             _, errs = mod.check(COMPOSE, f"FOO=1\nMALIBU_SUPPORT_AGENT_TOKEN={TOK}\nMALIBU_SUPPORT_WEBHOOK_URL={bad}\n")
-            self.assertEqual(len(errs), 1, bad)
+            # "#f" also reads differently for the deploy tooling (it cuts at #).
+            self.assertEqual(len(errs), 2 if "#" in bad else 1, bad)
 
     def test_inline_comment_and_other_required_forms(self):
         compose = "a: ${FOO:?}\nb: ${BAR?must set}\nc: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}\n"
@@ -345,6 +347,13 @@ class CheckEnvFileTest(unittest.TestCase):
             "unterminated quote": f'{base}{S}="{a}\n',
             "duplicate key": f"{base}{S}={b}\n{S}={a}\n",
             "duplicate after export": f"{base}{S}={b}\nexport {S}={a}\n",
+            # The deploy tooling reads these differently from the checker.
+            "single-quoted backslash swallows lines": f"NOTE='C:\\tmp\\'\n{base}{S}={a}\nEND=\\''\n",
+            "double-quoted backslash": f'NOTE="C:\\tmp\\"\n{base}{S}={a}\nEND=\\""\n',
+            "byte order mark before a quote": f"NOTE=\ufeff'x\n{base}{S}={a}\nEND='\n",
+            "hash without a space": f"{base}{S}={a}#c\n",
+            "quoted value then comment": f'{base}{S}="{a}" # c\n',
+            "newline escape in double quotes": f'{base}{S}={a}\nNOTE="x\\ny"\n',
         }
         for name, text in refused.items():
             with self.subTest(name=name):
@@ -373,7 +382,6 @@ class CheckEnvFileTest(unittest.TestCase):
             "export and tab": f"{base}export\t{S}={a}\n",
             "comment and blank": f"# note\n\n{base}{S}='{a}'\n",
             "spaces around": f"{base}  {S} = {a}  \n",
-            "quoted with comment": f'{base}{S}="{a}" # c\n',
         }
         for name, text in accepted.items():
             with self.subTest(name=name):
@@ -387,6 +395,45 @@ class CheckEnvFileTest(unittest.TestCase):
                 self.assertEqual(mod.main(["x", "--sets-relay-ref", f.name]), 2)
         finally:
             os.unlink(f.name)
+
+    def test_dotenv_port_agrees_on_accepted_files(self):
+        # Seeded property test: random env files built from the characters
+        # where the two readers can differ. Every file the checker accepts
+        # reads the same under both; the check refuses the rest.
+        rng = random.Random(642)
+        pieces = ["K", "OTHER", "export ", " ", "\t", "=", ":", "'", '"', "`", "\\", "#", " #", "\\n", "\n", "\r\n",
+                  "\ufeff", "\x0c", "abc", "0123456789abcdef" * 4, "-", "."]
+        accepted = 0
+        for _ in range(4000):
+            text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+            if not mod.env_syntax_errors(text):
+                accepted += 1
+                self.assertEqual(mod.parse_env(text), mod.dotenv_parse(text), repr(text))
+        self.assertGreater(accepted, 100)
+
+    def test_dotenv_port_reference_cases(self):
+        # Values the deploy tooling's reader produces (dotenv v16 parse()).
+        for text, want in (
+            ("K=v\n", {"K": "v"}),
+            ("export K=v # c\n", {"K": "v"}),
+            ("K=v#c\n", {"K": "v"}),
+            ('K="a\\nb"\n', {"K": "a\nb"}),
+            ("K='a\\nb'\n", {"K": "a\\nb"}),
+            ("K: v\n", {"K": "v"}),
+            ("K='a\\'\nX=1\nE=\\''\n", {"K": "a\\'\nX=1\nE=\\'"}),
+            ("\ufeffK=v\n", {"K": "v"}),
+            ("K=  v  \r\nJ=w\r\n", {"K": "v", "J": "w"}),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(mod.dotenv_parse(text), want)
+
+    def test_same_relay_ref_applies_the_secret_rule(self):
+        base = "MALIBU_RELAY_BASE_URLS=https://relay.example\n"
+        weak = "MALIBU_RELAY_BUYER_REF_SECRET=" + "a" * 64 + "\n"
+        fp, errs = mod.check_same_relay_ref([base + weak, base + weak])
+        self.assertIsNone(fp)
+        self.assertTrue(any("TEE rule" in e for e in errs))
+        self.assertFalse(any("a" * 64 in e for e in errs))
 
     def test_same_relay_ref(self):
         secret = "test-only-buyer-ref-secret-0123456789abcdef"

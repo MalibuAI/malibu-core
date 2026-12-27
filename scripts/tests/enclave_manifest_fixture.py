@@ -93,11 +93,11 @@ def app_compose_bytes(conf: str = CONFINEMENT, name: str = "malibu") -> bytes:
 
 
 def worker_info(conf: str = CONFINEMENT, name: str = "malibu", instance: str = INSTANCE,
-                app_id: str = APP_ID, mrtd: str | None = None) -> tuple[bytes, str]:
+                app_id: str = APP_ID, mrtd: str | None = None, rtmr0: str | None = None) -> tuple[bytes, str]:
     app_compose = app_compose_bytes(conf, name)
     compose_hash = hashlib.sha256(app_compose).hexdigest()
     entries, rtmr3 = event_log(compose_hash, instance, app_id)
-    tcb = {"mrtd": mrtd or IMAGE["mrtd"], "rtmr0": IMAGE["rtmr0"], "rtmr1": IMAGE["rtmr1"], "rtmr2": IMAGE["rtmr2"],
+    tcb = {"mrtd": mrtd or IMAGE["mrtd"], "rtmr0": rtmr0 or IMAGE["rtmr0"], "rtmr1": IMAGE["rtmr1"], "rtmr2": IMAGE["rtmr2"],
            "rtmr3": rtmr3, "compose_hash": compose_hash, "app_compose": app_compose.decode(), "event_log": entries}
     doc = {"app_id": app_id, "instance_id": instance, "compose_hash": compose_hash,
            "tcb_info": json.dumps(tcb, indent=2)}

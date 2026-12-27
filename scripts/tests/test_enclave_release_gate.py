@@ -152,6 +152,23 @@ class HelperTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 15, proc.stderr + proc.stdout)
                 self.assertIn("app update", proc.stderr)
 
+    def test_reference_accepts_all_listed_images(self) -> None:
+        ref = json.loads(REFERENCE_PATH.read_text())
+        self.assertGreaterEqual(len(ref["images"]), 2)
+        for idx, img in enumerate(ref["images"]):
+            with self.subTest(image_index=idx):
+                info, compose = worker_info(mrtd=img["mrtd"], rtmr0=img["rtmr0"])
+                self.fx.extra["/prpc/Worker.Info"] = info
+                self.fx.publish([release(compose)])
+                proc = self.check(*self.target_url())
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        info, compose = worker_info(rtmr0="56" * 48)
+        self.fx.extra["/prpc/Worker.Info"] = info
+        self.fx.publish([release(compose)])
+        proc = self.check(*self.target_url())
+        self.assertEqual(proc.returncode, 15, proc.stderr + proc.stdout)
+        self.assertIn("app update", proc.stderr)
+
     def test_attestation_bundle_and_app_compose_sources(self) -> None:
         compose = "5e" * 32
         self.fx.publish([release(compose)])

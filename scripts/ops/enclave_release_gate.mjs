@@ -986,6 +986,7 @@ export async function runPublish(opts, log) {
   }
   const deadline = Date.now() + opts.liveTimeout * 1000;
   let lastPollErr = '';
+  let lastPollCode = EXIT.PUBLISH;
   log(`waiting up to ${opts.liveTimeout}s for the site to serve manifest v${version} (merge ${prUrl})`);
   for (;;) {
     try {
@@ -1003,15 +1004,19 @@ export async function runPublish(opts, log) {
         log(`live manifest v${now.version} lists the target`);
         return EXIT.OK;
       }
+      lastPollCode = EXIT.PUBLISH;
+      lastPollErr = '';
     } catch (e) {
       if (e instanceof GateError && (e.code === EXIT.REVOKED || e.fatal)) throw e;
       if (!(e instanceof GateError)) throw e;
       lastPollErr = e.message;
+      lastPollCode = e.code === EXIT.DENYLIST ? EXIT.DENYLIST : EXIT.PUBLISH;
       log(`poll: ${e.message}`);
     }
     if (Date.now() >= deadline) {
       const suffix = lastPollErr ? ` (last error: ${lastPollErr})` : '';
-      fail(EXIT.PUBLISH, `the site does not serve manifest v${version} with the target after ${opts.liveTimeout}s${suffix}; PR: ${prUrl}`);
+      const what = lastPollCode === EXIT.DENYLIST ? 'a verified deny list' : 'the target';
+      fail(lastPollCode, `the site does not serve manifest v${version} with ${what} after ${opts.liveTimeout}s${suffix}; PR: ${prUrl}`);
     }
     await sleep(Math.min(opts.pollInterval * 1000, Math.max(0, deadline - Date.now())));
   }

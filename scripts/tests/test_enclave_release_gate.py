@@ -509,7 +509,7 @@ echo https://github.com/MalibuAI/malibu/pull/1002
         env = {**os.environ, "HOME": str(self.tmp), "PHALA_CLOUD_API_KEY": self.api_key,
                "MALIBU_RELEASE_SIGNING_KEY_FILE": str(self.fx.release_key)}
         proc = subprocess.run(args, capture_output=True, text=True, timeout=120, env=env)
-        self.assertEqual(proc.returncode, 12, proc.stderr + proc.stdout)
+        self.assertEqual(proc.returncode, 13, proc.stderr + proc.stdout)
         self.assertIn("poll: deny list:", proc.stdout + proc.stderr)
 
     def test_publish_rejects_regressed_denylist_version_after_manifest_live(self) -> None:

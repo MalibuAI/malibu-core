@@ -2298,11 +2298,13 @@ test("normalizeHex32 enforces canonical non-zero 32-byte hex and pool_worker fai
   }
 });
 
-test("pool_worker op:prewarm opens once, deduplicates repeats, handles endpoint change, and lets turn reuse channel", async () => {
+test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, handles failure and endpoint change, rejects maxTurns<2, and lets turn reuse channel", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-prewarm-test-"));
   try {
     let opened = 0;
     let closed = 0;
+    let turnCalls = [];
+    let failNextTurn = false;
     let clock = 1_000_000;
     const channelBytes = new Uint8Array(32).fill(0x22);
     const root0 = new Uint8Array(32).fill(0xaa);
@@ -2325,12 +2327,17 @@ test("pool_worker op:prewarm opens once, deduplicates repeats, handles endpoint 
           open: async () => {
             opened += 1;
             return {
-              turn: async (_env, opts) => {
+              turn: async (env, opts) => {
+                turnCalls.push({ env, opts });
+                if (failNextTurn) {
+                  failNextTurn = false;
+                  throw new Error("warmup miner unavailable");
+                }
                 opts.onText?.("warm-reply");
                 return {
                   channelId: channelBytes,
                   receipt: {
-                    turnIndex: 0,
+                    turnIndex: turnCalls.length - 1,
                     runningRoot: root0,
                     gN: 12345n,
                     promptTokens: 6,
@@ -2350,22 +2357,25 @@ test("pool_worker op:prewarm opens once, deduplicates repeats, handles endpoint 
       },
     };
 
-    const worker = createPoolWorker({
-      sdk: fakeSdk,
-      signer: { address: "5Buyer" },
-      now: () => clock,
-      journalFactory: () => ({}),
-      submitterFactory: () => ({}),
-      resolveModelIdentity: async (_api, model) => ({
-        requestedSlug: model,
-        registryModel: model,
-        registryVersion: "1",
-        modelHash: new Uint8Array(32).fill(0x11),
-        measuredRoot: new Uint8Array(32),
-        decodePolicyHash: new Uint8Array(32),
-        precision: 2,
-      }),
-    });
+    const makeWorker = () =>
+      createPoolWorker({
+        sdk: fakeSdk,
+        signer: { address: "5Buyer" },
+        now: () => clock,
+        journalFactory: () => ({}),
+        submitterFactory: () => ({}),
+        resolveModelIdentity: async (_api, model) => ({
+          requestedSlug: model,
+          registryModel: model,
+          registryVersion: "1",
+          modelHash: new Uint8Array(32).fill(0x11),
+          measuredRoot: new Uint8Array(32),
+          decodePolicyHash: new Uint8Array(32),
+          precision: 2,
+        }),
+      });
+
+    const worker = makeWorker();
 
     // Reject prewarm before init.
     const uninit = await worker.handle({
@@ -2413,26 +2423,31 @@ test("pool_worker op:prewarm opens once, deduplicates repeats, handles endpoint 
       maxTokens: 256,
     });
 
-    // First prewarm opens a fresh session with 0 turns.
+    // First prewarm opens a fresh session and runs one minimal warmup turn (max_tokens: 1).
     const p1 = await worker.handle(prewarmMsg(2));
     assert.equal(p1.ok, true);
     assert.equal(p1.reused, false);
-    assert.equal(p1.session_turns, 0);
+    assert.equal(p1.channel_id, `0x${"22".repeat(32)}`);
+    assert.equal(p1.session_turns, 1);
     assert.equal(p1.pool_active_sessions, 1);
     assert.equal(opened, 1);
     assert.equal(closed, 0);
+    assert.equal(turnCalls.length, 1);
+    assert.equal(turnCalls[0].env.max_tokens, 1);
+    assert.match(turnCalls[0].opts.requestId, /^prewarm-\d+-2$/);
 
-    // Duplicate prewarm for same (model, miner, endpoint) reuses without reopening.
+    // Duplicate prewarm for same (model, miner, endpoint) reuses without reopening or calling turn again.
     clock += 5_000;
     const p2 = await worker.handle(prewarmMsg(3));
     assert.equal(p2.ok, true);
     assert.equal(p2.reused, true);
-    assert.equal(p2.session_turns, 0);
+    assert.equal(p2.session_turns, 1);
     assert.equal(p2.pool_active_sessions, 1);
     assert.equal(opened, 1);
     assert.equal(closed, 0);
+    assert.equal(turnCalls.length, 1);
 
-    // Subsequent turn reuses the prewarmed channel and produces a valid settle_tx.
+    // Subsequent turn reuses the prewarmed channel and increments session_turns to 2.
     const t1 = await worker.handle({
       id: 4,
       op: "turn",
@@ -2446,23 +2461,94 @@ test("pool_worker op:prewarm opens once, deduplicates repeats, handles endpoint 
     });
     assert.equal(t1.ok, true);
     assert.equal(t1.reused, true);
-    assert.equal(t1.session_turns, 1);
+    assert.equal(t1.session_turns, 2);
     assert.equal(t1.reply, "warm-reply");
-    assert.equal(t1.settle_tx, `turn:0:0x${"aa".repeat(32)}`);
+    assert.equal(t1.settle_tx, `turn:1:0x${"aa".repeat(32)}`);
     assert.equal(opened, 1);
     assert.equal(closed, 0);
+    assert.equal(turnCalls.length, 2);
 
-    // Prewarm with a changed endpoint closes the stale session and opens a fresh one.
+    // Prewarm with a changed endpoint closes the stale session, opens a fresh one, and warms it up.
     const p3 = await worker.handle(prewarmMsg(5, "https://miner-b.example.invalid"));
     assert.equal(p3.ok, true);
     assert.equal(p3.reused, false);
-    assert.equal(p3.session_turns, 0);
+    assert.equal(p3.channel_id, `0x${"22".repeat(32)}`);
+    assert.equal(p3.session_turns, 1);
     assert.equal(p3.pool_active_sessions, 1);
     assert.equal(opened, 2);
     assert.equal(closed, 1);
+    assert.equal(turnCalls.length, 3);
+    assert.equal(turnCalls[2].env.max_tokens, 1);
 
-    await worker.handle({ id: 6, op: "shutdown" });
+    // Warmup turn failure closes and removes the entry cleanly.
+    failNextTurn = true;
+    const pFail = await worker.handle({
+      id: 6,
+      op: "prewarm",
+      miner: "5M2",
+      endpoint: "https://miner-c.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 256,
+    });
+    assert.equal(pFail.ok, false);
+    assert.equal(opened, 3);
     assert.equal(closed, 2);
+    assert.equal(pFail.pool_active_sessions, 1); // only 5M1 remains
+
+    // Evict 5M1 then confirm failed prewarm leaves pool_active_sessions: 0.
+    await worker.handle({ id: 7, op: "evict", miner: "5M1", model: "qwen/qwen3-14b" });
+    failNextTurn = true;
+    const pFailZero = await worker.handle({
+      id: 8,
+      op: "prewarm",
+      miner: "5M3",
+      endpoint: "https://miner-d.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 256,
+    });
+    assert.equal(pFailZero.ok, false);
+    assert.equal(pFailZero.pool_active_sessions, 0);
+    assert.equal(opened, 4);
+    assert.equal(closed, 4);
+
+    await worker.handle({ id: 9, op: "shutdown" });
+
+    // maxTurnsPerSession < 2 rejects op:prewarm cleanly without opening a session.
+    const smallWorker = makeWorker();
+    assert.equal(
+      (
+        await smallWorker.handle({
+          id: 1,
+          op: "init",
+          config: {
+            network: "local",
+            rpcUrl: "ws://127.0.0.1:9944",
+            journalDir: tmpDir,
+            maxFeeMultiplier: 1.5,
+            balanceFloorFlop: 10,
+            timeoutSeconds: 15,
+            windowSeconds: 1800,
+            minOfferWindowSeconds: 600,
+            maxChannelFlop: 10,
+            budgetFlop: 100,
+            idleTtlSeconds: 60,
+            maxTurnsPerSession: 1,
+            maxSessions: 2,
+          },
+        })
+      ).ok,
+      true,
+    );
+    const rejected = await smallWorker.handle(prewarmMsg(2));
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, "turn_failed");
+    assert.equal(rejected.failoverMiner, false);
+    assert.match(rejected.message, /max_turns_per_session >= 2/);
+    assert.equal(rejected.pool_active_sessions, 0);
+    assert.equal(opened, 4);
+    await smallWorker.handle({ id: 3, op: "shutdown" });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

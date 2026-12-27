@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Multi-image tuple pinning (`ImagePin`, `MALIBU_TEE_IMAGES`).**
+  `MALIBU_TEE_IMAGE_PINS` and `MALIBU_TEE_APP_IDENTITY` now match any complete
+  4-register tuple (`mrtd`, `rtmr0-2`) in `MALIBU_TEE_IMAGES` (synced with
+  `sdk/reference/malibu-tee-reference.json`, including `tdx.small` and
+  `tdx.medium`).
+- **Breaking value change:** `MALIBU_TEE_IMAGE_PINS` and
+  `MALIBU_TEE_APP_IDENTITY` leave the single-register fields (`expected_mrtd`,
+  `expected_rtmr0-2`) unset (`None`) so explicit caller overrides combine via
+  strict AND instead of being bypassed. Read `MALIBU_TEE_IMAGES[0]` for the
+  primary single-image register values.
 - **Behaviour change:** the key manager now sends `keys_query` (for example
   `model=...`) on the attestation request as well as the key request, so the
   verified quote belongs to the same route as the key.

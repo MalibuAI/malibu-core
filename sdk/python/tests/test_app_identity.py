@@ -127,13 +127,16 @@ def test_multi_image_tuple_matching_and_precedence() -> None:
     )
     assert res.valid and res.app_identity_pinned, res.reasons
 
-    # Hybrid cross-image tuples, empty lists, and malformed entries fail closed.
+    # Hybrid cross-image tuples, empty lists, and malformed entries (including
+    # non-string fields) fail closed without raising.
     hybrid_a = dataclasses.replace(img0, rtmr0=alt.rtmr0)
     hybrid_b = dataclasses.replace(img0, mrtd=alt.mrtd)
     for bad_images in (
         (hybrid_a, hybrid_b),
         (),
         (img0, dataclasses.replace(alt, rtmr2="abcd")),
+        (img0, dataclasses.replace(alt, rtmr2=None)),  # type: ignore[arg-type]
+        (img0, dataclasses.replace(alt, rtmr2=123)),  # type: ignore[arg-type]
     ):
         res = verify_attestation_bundle(
             keys,

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Multi-image tuple pinning (`ImagePin`, `MALIBU_TEE_IMAGES`).**
+  `MALIBU_TEE_IMAGE_PINS` and `MALIBU_TEE_APP_IDENTITY` now match any complete
+  4-register tuple (`mrtd`, `rtmr0-2`) in `MALIBU_TEE_IMAGES` (synced with
+  `sdk/reference/malibu-tee-reference.json`, including `tdx.small` and
+  `tdx.medium`).
+- **Breaking value change:** `MALIBU_TEE_IMAGE_PINS` and
+  `MALIBU_TEE_APP_IDENTITY` leave the single-register fields (`expectedMrtd`,
+  `expectedRtmr0-2`) unset (`undefined`) so explicit caller overrides combine
+  via strict AND instead of being bypassed. Read `MALIBU_TEE_IMAGES[0]` for the
+  primary single-image register values.
+
 ## 0.4.0
 
 - **`malibu verify` receipt status**: with `MALIBU_API_KEY` set, the proof card

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import importlib.util
+import json
 import pathlib
 import unittest
 
@@ -217,8 +218,8 @@ class CheckEnvFileTest(unittest.TestCase):
         hexsecret = "0123456789abcdef" * 4
         b64secret = "Zm9vYmFyYmF6cXV4LXRlc3Qtb25seS1zZWNyZXQtdjE"  # 43 base64url chars
         base = "https://relay.example/_relay/video"
-        secret_msg = ("MALIBU_RELAY_BUYER_REF_SECRET: must be 64 hex characters or at least 43 base64url "
-                      "characters (generate it with openssl rand -hex 32)")
+        secret_msg = ("MALIBU_RELAY_BUYER_REF_SECRET: the TEE rule is 64 hex characters or at least 43 base64url "
+                      "characters, stricter than the gateway's own check; generate one with openssl rand -hex 32")
 
         def errs_for(env):
             return mod.check(compose, env)[1]
@@ -290,6 +291,37 @@ class CheckEnvFileTest(unittest.TestCase):
         frag = base64.b64encode(flow.encode()).decode()
         self.assertTrue(mod.check(compose, f"ROUTER_BACKEND_MODELS_YAML_B64={frag}\nMALIBU_RELAY_BASE_URLS=\n"
                                            f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\n")[1])
+
+    def test_relay_base_shared_vectors(self):
+        # The same cases as the gateway's TestVideoRelayBaseSharedVectors.
+        path = pathlib.Path(__file__).resolve().parents[2] / "gateway/internal/config/testdata/relay_base_vectors.json"
+        vectors = json.loads(path.read_text(encoding="utf-8"))["vectors"]
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        for v in vectors:
+            with self.subTest(url=v["url"]):
+                self.assertFalse(v["tee"] and not v["gateway"], "the TEE checker may not accept what the gateway refuses")
+                env = f"MALIBU_RELAY_BASE_URLS={v['url'].strip()}\nMALIBU_RELAY_BUYER_REF_SECRET=\n"
+                self.assertEqual(mod.check(compose, env)[1] == [], v["tee"])
+                if v["tee"] and v.get("normalized"):
+                    self.assertEqual(mod._normalize_video_base(v["url"]), v["normalized"])
+
+    def test_same_relay_ref_quoting(self):
+        # Compose strips one pair of quotes, so a quoted and an unquoted
+        # secret are the same bytes at the gateway: same fingerprint, no error.
+        secret = "test-only-buyer-ref-secret-0123456789abcdef"
+        base = "https://relay.example/_relay/video"
+        plain = f"MALIBU_RELAY_BUYER_REF_SECRET={secret}\nMALIBU_RELAY_BASE_URLS={base}\n"
+        for quoted in (f'MALIBU_RELAY_BUYER_REF_SECRET="{secret}"\nMALIBU_RELAY_BASE_URLS="{base}"\n',
+                       f"MALIBU_RELAY_BUYER_REF_SECRET='{secret}'\nMALIBU_RELAY_BASE_URLS='{base}'\n"):
+            with self.subTest(quoted=quoted[:32]):
+                self.assertEqual(mod.check_same_relay_ref([plain, quoted]), ("8221b6af", []))
+                self.assertEqual(mod.check_same_relay_ref([quoted, plain]), ("8221b6af", []))
+        # The per-file check reads the same value.
+        compose = ("MALIBU_RELAY_BASE_URLS: ${MALIBU_RELAY_BASE_URLS:-}\n"
+                   "MALIBU_RELAY_BUYER_REF_SECRET: ${MALIBU_RELAY_BUYER_REF_SECRET:-}\n")
+        hexsecret = "0123456789abcdef" * 4
+        self.assertEqual(mod.check(compose, f'MALIBU_RELAY_BUYER_REF_SECRET="{hexsecret}"\nMALIBU_RELAY_BASE_URLS="{base}"\n')[1], [])
 
     def test_same_relay_ref(self):
         secret = "test-only-buyer-ref-secret-0123456789abcdef"

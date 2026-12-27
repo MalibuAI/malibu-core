@@ -42,24 +42,31 @@ func chunksLen(chunks [][]byte) int64 {
 	return n
 }
 
-// frameDimensions returns the frame's single width and height, or
-// errFrameAnimated for an animated image, or errFrameInvalid when the
-// structure is malformed or ambiguous.
-func frameDimensions(ct string, chunks [][]byte) (width, height int, err error) {
+// frameDimensions returns the frame's width and height, the largest width
+// and height of any image a decoder could take from the file (the pixel cap
+// applies to those; they differ from the first only for a JPEG with
+// appended JPEGs), or errFrameAnimated for an animated image, or
+// errFrameInvalid when the structure is malformed or ambiguous.
+func frameDimensions(ct string, chunks [][]byte) (width, height, maxW, maxH int, err error) {
 	r := bufio.NewReaderSize(chunksReader(chunks), 64<<10)
-	var ok bool
 	switch ct {
 	case "image/jpeg":
-		width, height, ok = jpegDimensions(r)
+		w, h, mw, mh, ok := jpegDimensions(r)
+		if !ok {
+			return 0, 0, 0, 0, errFrameInvalid
+		}
+		return w, h, mw, mh, nil
 	case "image/png":
-		return pngDimensions(r)
+		width, height, err = pngDimensions(r)
 	case "image/webp":
-		return webpFrameDimensions(r, chunksLen(chunks))
+		width, height, err = webpFrameDimensions(r, chunksLen(chunks))
+	default:
+		err = errFrameInvalid
 	}
-	if !ok {
-		return 0, 0, errFrameInvalid
+	if err != nil {
+		return 0, 0, 0, 0, err
 	}
-	return width, height, nil
+	return width, height, width, height, nil
 }
 
 // ---- JPEG ------------------------------------------------------------------
@@ -153,13 +160,46 @@ func jpegTablesValid(m byte, p []byte) bool {
 	return true
 }
 
-// jpegSOSValid checks a scan header: Ns components, 6 + 2*Ns bytes.
-func jpegSOSValid(p []byte) bool {
-	if len(p) < 1 {
+// jpegFrame is what the SOF declares, for checking the scan headers.
+type jpegFrame struct {
+	marker        byte
+	width, height int
+	ids           []byte // component ids, in order
+}
+
+// jpegSOSValid checks a scan header against its frame: Ns components
+// (6 + 2*Ns bytes), each a distinct component of the SOF with table
+// selectors up to 3, and spectral/approximation values in range for the
+// frame type. A 0xFF byte is never valid in a scan header: a decoder that
+// stops reading a bad header early would take it as a marker.
+func jpegSOSValid(p []byte, f *jpegFrame) bool {
+	if len(p) < 1 || bytes.IndexByte(p, 0xff) >= 0 {
 		return false
 	}
 	ns := int(p[0])
-	return ns >= 1 && ns <= 4 && len(p) == 4+2*ns
+	if ns < 1 || ns > 4 || ns > len(f.ids) || len(p) != 4+2*ns {
+		return false
+	}
+	var seen [256]bool
+	for i := 0; i < ns; i++ {
+		id, sel := p[1+2*i], p[2+2*i]
+		if seen[id] || bytes.IndexByte(f.ids, id) < 0 || sel>>4 > 3 || sel&0x0f > 3 {
+			return false
+		}
+		seen[id] = true
+	}
+	ss, se, ah, al := p[1+2*ns], p[2+2*ns], p[3+2*ns]>>4, p[3+2*ns]&0x0f
+	if f.marker != 0xc2 { // baseline and extended sequential: one full scan per component set
+		return ss == 0 && se == 63 && ah == 0 && al == 0
+	}
+	switch { // progressive
+	case se > 63 || ss > se || ah > 13 || al > 13:
+		return false
+	case ss == 0: // DC scan
+		return se == 0
+	default: // AC scans carry one component
+		return ns == 1
+	}
 }
 
 // jpegOtherSegment validates a non-SOF, non-SOS segment allowed both
@@ -176,62 +216,106 @@ func jpegOtherSegment(m byte, p []byte) bool {
 	return false // DAC, DNL, DHP, EXP, JPGn, TEM, RSTn, ... before or between scans
 }
 
-// jpegDimensions walks the markers from SOI. Before the first scan it
+// jpegMaxImages bounds the JPEGs walked in one file (a multi-picture
+// file's primary image and the images appended after it).
+const jpegMaxImages = 8
+
+// jpegDimensions walks the primary JPEG and returns its size, and the
+// largest width and height over it and any JPEG appended after its EOI
+// (multi-picture, gain-map). A decoder that splits a stream at EOI/SOI
+// decodes those too, so the pixel cap applies to all of them. Bytes after
+// an EOI that do not start a JPEG (after any zero padding) are ignored.
+func jpegDimensions(r *bufio.Reader) (width, height, maxW, maxH int, ok bool) {
+	for i := 0; i < jpegMaxImages; i++ {
+		w, h, eoi, ok := jpegImage(r)
+		if !ok {
+			return 0, 0, 0, 0, false
+		}
+		if i == 0 {
+			width, height = w, h
+		}
+		maxW, maxH = max(maxW, w), max(maxH, h)
+		if !eoi || !jpegNextIsSOI(r) {
+			return width, height, maxW, maxH, true
+		}
+	}
+	return 0, 0, 0, 0, false
+}
+
+// jpegNextIsSOI skips zero padding and reports whether a JPEG starts next.
+func jpegNextIsSOI(r *bufio.Reader) bool {
+	for {
+		b, err := r.Peek(1)
+		if err != nil || b[0] != 0x00 {
+			break
+		}
+		_, _ = r.Discard(1)
+	}
+	b, err := r.Peek(2)
+	return err == nil && b[0] == 0xff && b[1] == 0xd8
+}
+
+// jpegImage walks one JPEG's markers from SOI. Before the first scan it
 // requires exactly one supported SOF; after it, entropy-coded data is
 // skipped (FF 00 stuffing and RSTn) and any further segment is validated
-// the same way until the first EOI. A SOF anywhere after the first one is
-// refused.
-func jpegDimensions(r *bufio.Reader) (width, height int, ok bool) {
+// the same way until the EOI. A SOF anywhere after the first one is
+// refused. eoi reports that the image ended at an EOI rather than at the
+// end of the file.
+func jpegImage(r *bufio.Reader) (width, height int, eoi, ok bool) {
 	var soi [2]byte
 	if _, err := io.ReadFull(r, soi[:]); err != nil || soi != [2]byte{0xff, 0xd8} {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	sof := false
+	var f *jpegFrame
 	for {
 		m, ok := jpegNextMarker(r)
 		if !ok {
-			return 0, 0, false // ended before the first scan
+			return 0, 0, false, false // ended before the first scan
 		}
 		p, ok := jpegSegment(r)
 		if !ok {
-			return 0, 0, false
+			return 0, 0, false, false
 		}
 		switch {
 		case isJPEGSOF(m):
-			if sof || !isSupportedSOF(m) || len(p) < 6 {
-				return 0, 0, false
+			if f != nil || !isSupportedSOF(m) || len(p) < 6 {
+				return 0, 0, false, false
 			}
 			nc := int(p[5])
 			if (nc != 1 && nc != 3 && nc != 4) || len(p) != 6+3*nc {
-				return 0, 0, false
+				return 0, 0, false, false
 			}
-			height, width = int(binary.BigEndian.Uint16(p[1:3])), int(binary.BigEndian.Uint16(p[3:5]))
-			if width == 0 || height == 0 {
-				return 0, 0, false
+			f = &jpegFrame{marker: m, height: int(binary.BigEndian.Uint16(p[1:3])), width: int(binary.BigEndian.Uint16(p[3:5]))}
+			for i := 0; i < nc; i++ {
+				id := p[6+3*i]
+				if bytes.IndexByte(f.ids, id) >= 0 {
+					return 0, 0, false, false
+				}
+				f.ids = append(f.ids, id)
 			}
-			sof = true
+			if f.width == 0 || f.height == 0 {
+				return 0, 0, false, false
+			}
 		case m == 0xda:
-			if !sof || !jpegSOSValid(p) {
-				return 0, 0, false
+			if f == nil || !jpegSOSValid(p, f) {
+				return 0, 0, false, false
 			}
-			if !jpegScansValid(r) {
-				return 0, 0, false
-			}
-			return width, height, true
+			eoi, ok := jpegScansValid(r, f)
+			return f.width, f.height, eoi, ok
 		case !jpegOtherSegment(m, p):
-			return 0, 0, false
+			return 0, 0, false, false
 		}
 	}
 }
 
-// jpegScansValid reads the scans that follow the first SOS up to the first
-// EOI. Data after that EOI is ignored. A cut file is accepted (decoders
-// decode what they get, at the size already checked).
-func jpegScansValid(r *bufio.Reader) bool {
+// jpegScansValid reads the scans that follow the first SOS up to the EOI.
+// A cut file is accepted (decoders decode what they get, at the size
+// already checked); eoi is false then.
+func jpegScansValid(r *bufio.Reader, f *jpegFrame) (eoi, ok bool) {
 	for {
 		b, err := r.ReadByte()
 		if err != nil {
-			return true
+			return false, true
 		}
 		if b != 0xff {
 			continue
@@ -241,28 +325,28 @@ func jpegScansValid(r *bufio.Reader) bool {
 			m, err = r.ReadByte()
 		}
 		if err != nil {
-			return true
+			return false, true
 		}
 		switch {
 		case m == 0x00, m >= 0xd0 && m <= 0xd7: // stuffing, restart markers
 			continue
 		case m == 0xd9: // EOI: the image ends here
-			return true
+			return true, true
 		case isJPEGSOF(m):
-			return false
+			return false, false
 		}
 		p, ok := jpegSegment(r)
 		if !ok {
-			return false
+			return false, false
 		}
 		if m == 0xda {
-			if !jpegSOSValid(p) {
-				return false
+			if !jpegSOSValid(p, f) {
+				return false, false
 			}
 			continue
 		}
 		if !jpegOtherSegment(m, p) {
-			return false
+			return false, false
 		}
 	}
 }
@@ -319,20 +403,29 @@ const (
 	webpChunkHeadMax  = 16
 )
 
+type webpChunkStatus int
+
+const (
+	webpChunkOK  webpChunkStatus = iota
+	webpChunkEnd                 // clean end of file at a chunk boundary
+	webpChunkCut                 // a chunk (or its pad byte) runs past the end
+)
+
 // webpFrameDimensions accepts a simple lossy (VP8) or lossless (VP8L) file
 // holding only its image chunk, and an extended (VP8X) file that is not
 // animated and holds exactly one image chunk of the canvas size. The RIFF
-// size must match the file (one missing final pad byte is tolerated).
+// size must match the file exactly, and every chunk must be complete,
+// including its pad byte.
 func webpFrameDimensions(r *bufio.Reader, total int64) (width, height int, err error) {
 	var riff [12]byte
 	if _, err := io.ReadFull(r, riff[:]); err != nil || string(riff[0:4]) != "RIFF" || string(riff[8:12]) != "WEBP" {
 		return 0, 0, errFrameInvalid
 	}
-	if size := int64(binary.LittleEndian.Uint32(riff[4:8])) + 8; size != total && size != total+1 {
+	if int64(binary.LittleEndian.Uint32(riff[4:8]))+8 != total {
 		return 0, 0, errFrameInvalid
 	}
-	typ, payload, ok := webpNextChunk(r)
-	if !ok {
+	typ, payload, st := webpNextChunk(r)
+	if st != webpChunkOK {
 		return 0, 0, errFrameInvalid
 	}
 	switch typ {
@@ -341,7 +434,7 @@ func webpFrameDimensions(r *bufio.Reader, total int64) (width, height int, err e
 		if !ok {
 			return 0, 0, errFrameInvalid
 		}
-		if _, _, more := webpNextChunk(r); more {
+		if _, _, st := webpNextChunk(r); st != webpChunkEnd {
 			return 0, 0, errFrameInvalid // simple format holds one chunk
 		}
 		return w, h, nil
@@ -359,8 +452,11 @@ func webpFrameDimensions(r *bufio.Reader, total int64) (width, height int, err e
 	cw, ch := le24(4)+1, le24(7)+1
 	images := 0
 	for {
-		typ, payload, ok := webpNextChunk(r)
-		if !ok {
+		typ, payload, st := webpNextChunk(r)
+		if st == webpChunkCut {
+			return 0, 0, errFrameInvalid
+		}
+		if st == webpChunkEnd {
 			break
 		}
 		switch typ {
@@ -377,7 +473,7 @@ func webpFrameDimensions(r *bufio.Reader, total int64) (width, height int, err e
 		}
 		// ICCP, ALPH, EXIF, XMP and unknown chunks are skipped.
 	}
-	if images != 1 || !webpReachedEnd(r) {
+	if images != 1 {
 		return 0, 0, errFrameInvalid
 	}
 	return cw, ch, nil
@@ -390,42 +486,33 @@ func webpImageDimensions(typ string, p []byte) (int, int, bool) {
 	return vp8lDimensions(p)
 }
 
-// webpReachedEnd reports that the reader is at the end of the file (the
-// chunk walk stopped at the end, not at a cut chunk).
-func webpReachedEnd(r *bufio.Reader) bool {
-	_, err := r.Peek(1)
-	return err == io.EOF
-}
-
-// webpNextChunk reads one complete RIFF chunk: its type and up to
-// webpChunkHeadMax bytes of its payload; the rest (and the pad byte) is
-// skipped. At the end of the file, or for a chunk cut short, it reports
-// false and leaves a cut chunk detectable by webpReachedEnd.
-func webpNextChunk(r *bufio.Reader) (typ string, head []byte, ok bool) {
+// webpNextChunk reads one RIFF chunk: its type and up to webpChunkHeadMax
+// bytes of its payload; the rest and the pad byte are skipped.
+func webpNextChunk(r *bufio.Reader) (typ string, head []byte, st webpChunkStatus) {
+	if _, err := r.Peek(1); err == io.EOF {
+		return "", nil, webpChunkEnd
+	}
 	var hdr [8]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return "", nil, false
+		return "", nil, webpChunkCut
 	}
 	n := int(binary.LittleEndian.Uint32(hdr[4:8]))
 	k := min(n, webpChunkHeadMax)
 	head = make([]byte, k)
 	if _, err := io.ReadFull(r, head); err != nil {
-		return "", nil, false
+		return "", nil, webpChunkCut
 	}
-	if _, err := r.Discard(n - k); err != nil {
-		return "", nil, false
+	if _, err := r.Discard(n - k + n%2); err != nil {
+		return "", nil, webpChunkCut
 	}
-	if n%2 == 1 {
-		// The pad byte may be missing at the very end of a file.
-		_, _ = r.Discard(1)
-	}
-	return string(hdr[0:4]), head, true
+	return string(hdr[0:4]), head, webpChunkOK
 }
 
-// vp8Dimensions reads a lossy keyframe header: frame tag (3 bytes, bit 0
-// clear for a keyframe), start code 9d 01 2a, then 14-bit width and height.
+// vp8Dimensions reads a lossy keyframe header: frame tag (3 bytes: bit 0
+// clear for a keyframe, version up to 3, show_frame set), start code
+// 9d 01 2a, then 14-bit width and height.
 func vp8Dimensions(p []byte) (width, height int, ok bool) {
-	if len(p) < 10 || p[0]&1 != 0 || p[3] != 0x9d || p[4] != 0x01 || p[5] != 0x2a {
+	if len(p) < 10 || p[0]&1 != 0 || (p[0]>>1)&7 > 3 || p[0]&0x10 == 0 || p[3] != 0x9d || p[4] != 0x01 || p[5] != 0x2a {
 		return 0, 0, false
 	}
 	width = int(binary.LittleEndian.Uint16(p[6:8])) & 0x3fff

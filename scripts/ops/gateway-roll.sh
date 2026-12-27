@@ -108,6 +108,13 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
   --standby-env PATH           Path to .env.standby (validated by check_env_file.py)
   --prod-env PATH              Path to .env.prod (validated by check_env_file.py)
   --former-primary-standby-env PATH  Standby .env for demoting former primary onto standby compose
+  --peer-env PATH              The other gateway CVM's env file (with both CVMs on
+                               docker-compose.prod.yaml, the other CVM's .env.prod).
+                               Compared with the deployed env for the same relay buyer
+                               reference; required by deploy-prod and deploy-standby
+                               when the deployed env sets MALIBU_RELAY_BUYER_REF_SECRET
+                               or MALIBU_RELAY_BASE_URLS. Every mode given two or more
+                               env files compares them.
   --from-ref REF               Current deployed git ref/commit for schema check
   --to-ref REF                 Target git ref/commit for schema check (must match HEAD
                                for roll/rollback)
@@ -263,6 +270,7 @@ prod_cvm_id=""
 standby_env=""
 prod_env=""
 former_primary_standby_env=""
+peer_env=""
 from_ref=""
 to_ref=""
 drain_timeout="45"
@@ -317,6 +325,7 @@ while [[ $# -gt 0 ]]; do
     --standby-env) require_value "$#" "$1"; standby_env="$2"; shift 2 ;;
     --prod-env) require_value "$#" "$1"; prod_env="$2"; shift 2 ;;
     --former-primary-standby-env) require_value "$#" "$1"; former_primary_standby_env="$2"; shift 2 ;;
+    --peer-env) require_value "$#" "$1"; peer_env="$2"; shift 2 ;;
     --from-ref) require_value "$#" "$1"; from_ref="$2"; shift 2 ;;
     --to-ref) require_value "$#" "$1"; to_ref="$2"; shift 2 ;;
     --skip-full-hash) skip_full_hash=true; shift ;;
@@ -815,15 +824,32 @@ validate_env_file() {
 # Every gateway must carry the same relay buyer reference secret and relay
 # bases (SPEC-006-R033 item 13): two values would give one account two
 # references. The TEE discards gateway logs, so this is where the operator
-# sees the secret's fingerprint; the secret itself is never printed.
+# sees the secret's fingerprint; the secret itself is never printed. It runs
+# in every mode given two or more env files (--standby-env, --prod-env,
+# --former-primary-standby-env, --peer-env).
 check_same_relay_ref() {
   local files=()
   [[ -n "$standby_env" ]] && files+=("$standby_env")
   [[ -n "$prod_env" ]] && files+=("$prod_env")
   [[ -n "$former_primary_standby_env" ]] && files+=("$former_primary_standby_env")
+  [[ -n "$peer_env" ]] && files+=("$peer_env")
   [[ "${#files[@]}" -ge 2 ]] || return 0
+  local f
+  for f in "${files[@]}"; do
+    [[ -e "$f" && ! -L "$f" && -f "$f" && -r "$f" ]] || die "env file must be a readable regular non-symlink file: $f"
+  done
   env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" --same-relay-ref "${files[@]}" || \
     die "the gateway env files must carry the same MALIBU_RELAY_BUYER_REF_SECRET and MALIBU_RELAY_BASE_URLS"
+}
+
+# deploy-prod and deploy-standby change one CVM's env: when it carries a
+# relay buyer reference, the other CVM's env must be given to compare with.
+require_peer_env_for_relay_ref() {
+  local env_file="$1"
+  [[ -z "$peer_env" ]] || return 0
+  if env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" --sets-relay-ref "$env_file"; then
+    die "--mode $mode: $env_file sets MALIBU_RELAY_BUYER_REF_SECRET or MALIBU_RELAY_BASE_URLS; give --peer-env (the other gateway CVM's env file) so both are checked to carry the same values"
+  fi
 }
 
 validate_cvm_id() {
@@ -2048,6 +2074,7 @@ switch_cleanup() {
 
 run_switch() {
   check_distinct_origins
+  check_same_relay_ref
   check_schema_gate
   if [[ "$dry_run" == "true" ]]; then
     if [[ "$target_sources" -gt 0 ]]; then
@@ -2123,6 +2150,8 @@ case "$mode" in
   deploy-standby)
     validate_cvm_id "--standby-cvm-id" "$standby_cvm_id"
     validate_env_file "$tee_dir/docker-compose.standby.yaml" "$standby_env"
+    require_peer_env_for_relay_ref "$standby_env"
+    check_same_relay_ref
     target_lbl="${roll_target:-$standby_cvm_id}"
     write_roll_marker "$target_lbl"
     stage_and_deploy standby "$standby_cvm_id" "$standby_env"
@@ -2163,6 +2192,13 @@ PY
     run_manifest_publish
     ;;
   deploy-prod)
+    # The env files are checked before anything else is touched.
+    validate_env_file "$tee_dir/docker-compose.prod.yaml" "$prod_env"
+    if [[ -n "$standby_env" ]]; then
+      validate_env_file "$tee_dir/docker-compose.standby.yaml" "$standby_env"
+    fi
+    require_peer_env_for_relay_ref "$prod_env"
+    check_same_relay_ref
     # Never onto the CVM that serves: the compose would go live unlisted.
     if [[ "$dry_run" == "true" ]]; then
       if [[ -z "$standby_url" && "$allow_unlisted_compose_hash" != "true" ]]; then

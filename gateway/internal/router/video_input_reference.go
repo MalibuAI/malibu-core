@@ -404,8 +404,9 @@ func sniffImageChunks(chunks [][]byte) (ct string, width, height int, ok bool) {
 }
 
 // sniffStartFrame sniffs a chunked start frame and walks its structure
-// (frameDimensions), so the size it reports is the one every decoder sees.
-// It returns errFrameAnimated for an animated image and errFrameInvalid for
+// (frameDimensions). The width and height it reports are the largest any
+// decoder could take from the file, which the pixel cap applies to. It
+// returns errFrameAnimated for an animated image and errFrameInvalid for
 // anything else it refuses.
 func sniffStartFrame(chunks [][]byte) (ct string, width, height int, err error) {
 	if len(chunks) == 0 {
@@ -415,7 +416,7 @@ func sniffStartFrame(chunks [][]byte) (ct string, width, height int, err error) 
 	ct = http.DetectContentType(head)
 	switch ct {
 	case "image/png", "image/jpeg":
-		w, h, err := frameDimensions(ct, chunks)
+		w, h, mw, mh, err := frameDimensions(ct, chunks)
 		if err != nil {
 			return "", 0, 0, err
 		}
@@ -423,16 +424,16 @@ func sniffStartFrame(chunks [][]byte) (ct string, width, height int, err error) 
 		if derr != nil || cfg.Width != w || cfg.Height != h {
 			return "", 0, 0, errFrameInvalid
 		}
-		return ct, w, h, nil
+		return ct, mw, mh, nil
 	case "image/webp":
 		if _, ok := sniffImage(head); !ok {
 			return "", 0, 0, errFrameInvalid
 		}
-		w, h, err := frameDimensions(ct, chunks)
+		_, _, mw, mh, err := frameDimensions(ct, chunks)
 		if err != nil {
 			return "", 0, 0, err
 		}
-		return ct, w, h, nil
+		return ct, mw, mh, nil
 	}
 	return "", 0, 0, errFrameInvalid
 }

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -184,5 +186,39 @@ func TestResolveVideoRelayEnv(t *testing.T) {
 	var empty RouterBackendConfig
 	if err := empty.resolveVideoRelayEnv(); err != nil || empty.VideoBuyerRefSecret != "" || len(empty.VideoRelayBaseURLs) != 0 {
 		t.Fatalf("empty env: %v %+v", err, empty)
+	}
+}
+
+// The relay base rules shared with the TEE preflight (deploy/tee/
+// check_env_file.py, tested against the same file): every base the TEE
+// checker accepts, the gateway accepts with the same normalized form.
+func TestVideoRelayBaseSharedVectors(t *testing.T) {
+	raw, err := os.ReadFile("testdata/relay_base_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Vectors []struct {
+			URL        string `json:"url"`
+			Gateway    bool   `json:"gateway"`
+			TEE        bool   `json:"tee"`
+			Normalized string `json:"normalized"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Vectors) == 0 {
+		t.Fatalf("vectors: %v", err)
+	}
+	for _, v := range doc.Vectors {
+		if v.TEE && !v.Gateway {
+			t.Errorf("%q: the TEE checker may not accept what the gateway refuses", v.URL)
+		}
+		rb := RouterBackendConfig{VideoRelayBaseURLs: SplitVideoRelayBaseURLs(v.URL)}
+		got := len(rb.VideoRelayBaseURLs) == 1 && validateRouterBackendURL(rb.VideoRelayBaseURLs[0], "f") == nil
+		if got != v.Gateway {
+			t.Errorf("%q: gateway accepts = %v, want %v", v.URL, got, v.Gateway)
+		}
+		if got && v.Normalized != "" && NormalizeVideoBaseURL(rb.VideoRelayBaseURLs[0]) != v.Normalized {
+			t.Errorf("%q: normalized %q, want %q", v.URL, NormalizeVideoBaseURL(rb.VideoRelayBaseURLs[0]), v.Normalized)
+		}
 	}
 }

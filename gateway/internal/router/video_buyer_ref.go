@@ -80,27 +80,42 @@ func (s *Server) setVideoBuyerRef(h http.Header, base, accountID string) {
 // material and no base URL is logged.
 func (s *Server) logVideoBuyerRefConfig() {
 	cfg := s.routerBackend.cfg
-	var blocked []string
+	_, secretOK := cfg.VideoBuyerRefKey()
+	var noSecret, unlisted, disabled []string
 	relay := 0
 	for _, m := range s.videoModels() {
-		if s.videoInputReferenceEnabled(m) && s.videoStartFrameBlocked(m) {
-			blocked = append(blocked, m.ID)
-		}
-		if s.videoRelayTarget(s.videoModelBase(m)) {
+		base := s.videoModelBase(m)
+		target := s.videoRelayTarget(base)
+		if target {
 			relay++
 		}
+		if !m.InputReference || !(target || config.LooksLikeVideoRelayBase(base)) {
+			continue
+		}
+		switch {
+		case !s.videoInputReferenceEnabled(m):
+			disabled = append(disabled, m.ID)
+		case target && !secretOK:
+			noSecret = append(noSecret, m.ID)
+		case !target:
+			unlisted = append(unlisted, m.ID)
+		}
 	}
-	_, secretOK := cfg.VideoBuyerRefKey()
 	if cfg.VideoBuyerRefSecret != "" && !secretOK {
 		slog.Warn("relay buyer reference secret is set but unusable (needs at least 32 bytes, no surrounding whitespace, not one repeated byte); it is treated as missing",
 			"secret_bytes", len(cfg.VideoBuyerRefSecret), "secret_env", config.EnvVideoBuyerRefSecret)
 	}
-	if len(blocked) > 0 {
-		slog.Error("relay video start frames are refused: the buyer reference is not configured for these models; text-to-video is unaffected",
-			"models", blocked,
-			"buyer_ref_secret_valid", secretOK,
-			"relay_base_urls_configured", len(cfg.VideoRelayBaseURLs),
-			"secret_env", config.EnvVideoBuyerRefSecret, "bases_env", config.EnvVideoRelayBaseURLs)
+	if len(noSecret) > 0 {
+		slog.Error("relay video start frames are refused: the buyer reference secret is missing or unusable; set router_backend.video_buyer_ref_secret or the env value; text-to-video is unaffected",
+			"models", noSecret, "secret_env", config.EnvVideoBuyerRefSecret)
+	}
+	if len(unlisted) > 0 {
+		slog.Error("relay video start frames are refused: the model's base is a relay route that is not listed in router_backend.video_relay_base_urls; list it there or in the env value; text-to-video is unaffected",
+			"models", unlisted, "relay_base_urls_configured", len(cfg.VideoRelayBaseURLs), "bases_env", config.EnvVideoRelayBaseURLs)
+	}
+	if len(disabled) > 0 {
+		slog.Info("relay video start frames are disabled: public.base_url is not https, so no start frame is offered for these models",
+			"models", disabled)
 	}
 	if fp, ok := cfg.VideoBuyerRefFingerprint(); ok && relay > 0 {
 		slog.Info("relay buyer reference active", "relay_models", relay, "secret_fingerprint", fp)

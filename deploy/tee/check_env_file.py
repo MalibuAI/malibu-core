@@ -16,7 +16,8 @@ Prints only variable NAMES, never values. Exit 0 = OK, 1 = problems.
 
     python3 deploy/tee/check_env_file.py --same-relay-ref <env-file> <env-file> [...]
 
-checks that every gateway env file carries the same relay buyer reference
+(and `--sets-relay-ref <env-file>`, exit 0 when either value is set) checks
+that every gateway env file carries the same relay buyer reference
 (MALIBU_RELAY_BUYER_REF_SECRET, compared by digest, and the same normalized
 MALIBU_RELAY_BASE_URLS), and prints only the secret's 8-hex fingerprint, the
 one the gateway computes. The gateway-roll preflight runs it.
@@ -168,6 +169,29 @@ def check_sealed_routes_in_policy(policy, env):
     return errors
 
 
+def relay_env_value(env, name):
+    """A relay value as the gateway receives it. parse_env applies the Compose
+    env-file rule (one pair of surrounding quotes removed, an unquoted " #"
+    starts a comment), and Compose passes the result to the gateway as is.
+    The per-file checks, the comparison and the fingerprint all use this."""
+    return env.get(name, "")
+
+
+def _relay_base_ok(raw):
+    """The TEE rule for one relay base: an absolute https URL with a host, a
+    numeric port if any, and no userinfo, query or fragment. It accepts a
+    subset of what the gateway accepts (the gateway also allows http on a
+    loopback host); gateway/internal/config/testdata/relay_base_vectors.json
+    holds the shared cases."""
+    u = urlsplit(raw)
+    try:
+        u.port
+    except ValueError:
+        return False
+    return (u.scheme == "https" and bool(u.hostname) and not (u.username or u.password or u.query or u.fragment)
+            and "?" not in raw and "#" not in raw)
+
+
 def _normalize_video_base(raw):
     """The gateway's NormalizeVideoBaseURL: scheme and host lowercased, the
     default port and trailing slashes dropped, the path kept."""
@@ -242,11 +266,10 @@ def check_relay_buyer_ref(compose_text: str, env: dict[str, str]) -> list[str]:
         if bases_name not in env:
             errors.append(f"{bases_name}: missing (keep the name in the env file; an empty value is allowed)")
         else:
-            for i, raw in enumerate(p.strip() for p in _unquoted(env[bases_name]).split(",")):
+            for i, raw in enumerate(p.strip() for p in relay_env_value(env, bases_name).split(",")):
                 if not raw:
                     continue
-                u = urlsplit(raw)
-                if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment or "?" in raw or "#" in raw:
+                if not _relay_base_ok(raw):
                     errors.append(f"{bases_name}: entry {i + 1} must be an absolute https URL without userinfo, query or fragment")
                     continue
                 norm = _normalize_video_base(raw)
@@ -260,11 +283,12 @@ def check_relay_buyer_ref(compose_text: str, env: dict[str, str]) -> list[str]:
         else:
             # The value exactly as the gateway reads it: no stripping, so
             # stray whitespace is refused here as it is there.
-            secret = env[secret_name]
+            secret = relay_env_value(env, secret_name)
             if secret:
                 if not RELAY_BUYER_REF_SECRET_RE.fullmatch(secret) or len(set(secret)) == 1:
-                    errors.append(f"{secret_name}: must be 64 hex characters or at least 43 base64url characters "
-                                  "(generate it with openssl rand -hex 32)")
+                    errors.append(f"{secret_name}: the TEE rule is 64 hex characters or at least 43 base64url "
+                                  "characters, stricter than the gateway's own check; generate one with "
+                                  "openssl rand -hex 32")
                 else:
                     secret_ok = True
                 for other in sorted(env):
@@ -297,9 +321,9 @@ def check_same_relay_ref(env_texts):
     errors, digests, bases = [], set(), set()
     for text in env_texts:
         env = parse_env(text)
-        secret = env.get(OPTIONAL_RELAY_BUYER_REF_SECRET, "")
+        secret = relay_env_value(env, OPTIONAL_RELAY_BUYER_REF_SECRET)
         digests.add(hashlib.sha256(secret.encode()).hexdigest() if secret else "")
-        raw = _unquoted(env.get(OPTIONAL_RELAY_BASE_URLS, ""))
+        raw = relay_env_value(env, OPTIONAL_RELAY_BASE_URLS)
         bases.add(frozenset(_normalize_video_base(p) for p in raw.split(",") if p.strip()))
     if len(digests) > 1:
         if "" in digests:
@@ -313,7 +337,7 @@ def check_same_relay_ref(env_texts):
     fingerprint = None
     if not errors and digests != {""}:
         env = parse_env(env_texts[0])
-        fingerprint = relay_ref_fingerprint(env[OPTIONAL_RELAY_BUYER_REF_SECRET])
+        fingerprint = relay_ref_fingerprint(relay_env_value(env, OPTIONAL_RELAY_BUYER_REF_SECRET))
     return fingerprint, errors
 
 
@@ -447,6 +471,11 @@ def check(compose_text, env_text):
 
 
 def main(argv):
+    if len(argv) == 3 and argv[1] == "--sets-relay-ref":
+        with open(argv[2], encoding="utf-8") as f:
+            env = parse_env(f.read())
+        names = (OPTIONAL_RELAY_BASE_URLS, OPTIONAL_RELAY_BUYER_REF_SECRET)
+        return 0 if any(relay_env_value(env, n).strip() for n in names) else 1
     if len(argv) >= 4 and argv[1] == "--same-relay-ref":
         texts = []
         for path in argv[2:]:

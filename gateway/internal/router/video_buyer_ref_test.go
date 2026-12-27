@@ -330,7 +330,7 @@ func TestVideoBuyerRefStartupLogs(t *testing.T) {
 	padded := testBuyerRefSecret + " "
 	relayRig(t, "", padded)
 	out = logs.String()
-	if !strings.Contains(out, "secret is set but unusable") || !strings.Contains(out, "secret_bytes=44") || !strings.Contains(out, "start frames are refused") {
+	if !strings.Contains(out, "secret is set but unusable") || !strings.Contains(out, "secret_bytes=44") || !strings.Contains(out, "start frames are refused: the buyer reference secret is missing or unusable") {
 		t.Fatalf("missing warn or error: %s", out)
 	}
 	if strings.Contains(out, testBuyerRefSecret) || strings.Contains(out, "reference active") {
@@ -341,8 +341,19 @@ func TestVideoBuyerRefStartupLogs(t *testing.T) {
 	// reported as refused.
 	logs.Reset()
 	relayRig(t, "", "", func(c *config.Config) { c.Public.BaseURL = "http://insecure.example.test" })
-	if out := logs.String(); strings.Contains(out, "start frames are refused") {
-		t.Fatalf("reported a model whose start frames are off: %s", out)
+	if out := logs.String(); strings.Contains(out, "start frames are refused") || !strings.Contains(out, "start frames are disabled: public.base_url is not https") {
+		t.Fatalf("reported a model whose start frames are off as refused: %s", out)
+	}
+
+	// A relay route that is not listed is reported as such, also with a
+	// valid secret.
+	logs.Reset()
+	inputRefRig(t, "", func(c *config.Config) {
+		c.RouterBackend.VideoModels[0].BaseURL += "/_relay/video"
+		c.RouterBackend.VideoBuyerRefSecret = testBuyerRefSecret
+	})
+	if out := logs.String(); !strings.Contains(out, "is a relay route that is not listed in router_backend.video_relay_base_urls") || strings.Contains(out, "secret is missing") {
+		t.Fatalf("unlisted route log: %s", out)
 	}
 }
 

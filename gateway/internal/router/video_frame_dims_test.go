@@ -255,7 +255,6 @@ func TestFrameStructureJPEGHonestUploads(t *testing.T) {
 	}
 	at := jpegMarkerAt(t, small, 0xc0)
 	for name, b := range map[string][]byte{
-		"second JPEG after EOI (multi-picture)": append(append([]byte(nil), small...), large...),
 		"random bytes after EOI (motion photo)": append(append([]byte(nil), small...), trailer...),
 		"zeros after EOI":                       append(append([]byte(nil), small...), make([]byte, 1000)...),
 		"stray bytes between segments":          insertAt(small, at, []byte{0x00, 0x00}),
@@ -266,6 +265,22 @@ func TestFrameStructureJPEGHonestUploads(t *testing.T) {
 		if !ok || ct != "image/jpeg" || w != 64 || h != 48 {
 			t.Errorf("%s: %q %dx%d ok=%v, want 64x48", name, ct, w, h, ok)
 		}
+	}
+	// A JPEG appended after EOI (multi-picture, gain map) is walked too, and
+	// the size reported for the cap is the largest image.
+	for name, b := range map[string][]byte{
+		"second JPEG after EOI":          append(append([]byte(nil), small...), large...),
+		"second JPEG after zero padding": append(append(append([]byte(nil), small...), make([]byte, 16)...), large...),
+		"smaller second JPEG (gain map)": append(append([]byte(nil), large...), small...),
+		"three images":                   append(append(append([]byte(nil), large...), small...), small...),
+	} {
+		if _, w, h, ok := sniffOne(b); !ok || w != 640 || h != 480 {
+			t.Errorf("%s: %dx%d ok=%v, want 640x480", name, w, h, ok)
+		}
+	}
+	broken := append(append([]byte(nil), small...), 0xff, 0xd8, 0xff, 0xc0, 0x00)
+	if _, _, _, ok := sniffOne(broken); ok {
+		t.Fatal("malformed appended JPEG accepted")
 	}
 	if _, _, _, ok := sniffOne(insertAt(small, at, make([]byte, jpegJunkMax+2))); ok {
 		t.Fatal("unbounded junk accepted")
@@ -296,10 +311,32 @@ func TestFrameStructureWebPStrictness(t *testing.T) {
 	if _, _, _, err := sniffStartFrame([][]byte{stillThenANMF}); err != errFrameAnimated {
 		t.Fatalf("still then ANMF: %v", err)
 	}
-	// A missing final pad byte is tolerated.
+	// An odd-sized chunk with its pad byte is fine; without it, it is not.
 	odd := riffWebP(webpChunk("VP8L", append(vp8lPayload(64, 64), 0)))
-	if _, w, _, ok := sniffOne(odd[:len(odd)-1]); !ok || w != 64 {
-		t.Fatalf("missing final pad byte refused")
+	if _, w, _, ok := sniffOne(odd); !ok || w != 64 {
+		t.Fatalf("odd chunk with pad byte refused")
+	}
+	noPad := append([]byte(nil), odd[:len(odd)-1]...)
+	binary.LittleEndian.PutUint32(noPad[4:8], uint32(len(noPad)-8))
+	plusOne := append([]byte(nil), riffWebP(webpChunk("VP8 ", vp8Payload(64, 64)))...)
+	binary.LittleEndian.PutUint32(plusOne[4:8], binary.LittleEndian.Uint32(plusOne[4:8])+1)
+	cutTrailer := append(riffWebP(webpChunk("VP8X", vp8xPayload(0, 64, 64)), webpChunk("VP8 ", vp8Payload(64, 64))), []byte("EXIF\xff\xff\x00\x00")...)
+	cutTrailer = append(cutTrailer, make([]byte, 16)...)
+	binary.LittleEndian.PutUint32(cutTrailer[4:8], uint32(len(cutTrailer)-8))
+	noShow := vp8Payload(64, 64)
+	noShow[0] &^= 0x10
+	version7 := vp8Payload(64, 64)
+	version7[0] |= 7 << 1
+	for name, b := range map[string][]byte{
+		"odd chunk without pad byte":  noPad,
+		"RIFF size one past the file": plusOne,
+		"chunk cut short at the end":  cutTrailer,
+		"VP8 frame not shown":         riffWebP(webpChunk("VP8 ", noShow)),
+		"VP8 version 7":               riffWebP(webpChunk("VP8 ", version7)),
+	} {
+		if ct, w, h, ok := sniffOne(b); ok {
+			t.Errorf("%s: accepted as %s %dx%d", name, ct, w, h)
+		}
 	}
 }
 
@@ -329,7 +366,7 @@ func TestFrameStructureJPEGBetweenScans(t *testing.T) {
 		com, app, jpegSegmentBytes(0xda, sos), scan)
 	for name, b := range map[string][]byte{
 		"multi-scan with COM and APP between scans": multi,
-		"multi-scan then MPO picture after EOI":     append(append([]byte(nil), multi...), jpegOfSize(t, 640, 480)...),
+		"multi-scan then MPO picture after EOI":     append(append([]byte(nil), multi...), jpegOfSize(t, 32, 24)...),
 	} {
 		if ct, w, h, ok := sniffOne(b); !ok || ct != "image/jpeg" || w != 64 || h != 48 {
 			t.Errorf("%s: %q %dx%d ok=%v", name, ct, w, h, ok)
@@ -342,6 +379,55 @@ func TestFrameStructureJPEGBetweenScans(t *testing.T) {
 	} {
 		if _, w, h, ok := sniffOne(b); ok {
 			t.Errorf("%s: accepted %dx%d", name, w, h)
+		}
+	}
+}
+
+// A scan header must match its frame: no 0xFF byte (a decoder that stops
+// reading a bad header early would take FF C0 there as a SOF), components
+// that are distinct and present in the SOF, and baseline scan parameters.
+func TestFrameStructureJPEGScanHeader(t *testing.T) {
+	base := jpegOfSize(t, 64, 48) // three components, ids 1, 2, 3
+	sos := jpegMarkerAt(t, base, 0xda)
+	eoi := len(base) - 2
+	scan := []byte{0x12, 0x34}
+	// Ns=1 naming component 9 (not in the SOF), then a hidden SOF in the
+	// header bytes a decoder that gives up on the header would scan.
+	hidden := []byte{1, 9, 0xff, 0xc0, 0x00, 0x11}
+	withHeader := func(p []byte) []byte {
+		n := 2 + int(binary.BigEndian.Uint16(base[sos+2:sos+4]))
+		return insertAt(append(append([]byte(nil), base[:sos]...), base[sos+n:]...), sos, jpegSegmentBytes(0xda, p))
+	}
+	ns4 := []byte{4, 1, 0x00, 2, 0x11, 3, 0x11, 4, 0x11, 0, 63, 0}
+	for name, b := range map[string][]byte{
+		"hidden SOF in the first scan header":  withHeader(hidden),
+		"hidden SOF in a header between scans": insertAt(base, eoi, jpegSegmentBytes(0xda, hidden), scan),
+		"0xFF table selector":                  withHeader([]byte{1, 1, 0xff, 0, 63, 0}),
+		"Ns=4 on a three-component image":      withHeader(ns4),
+		"component not in the SOF":             withHeader([]byte{1, 7, 0x00, 0, 63, 0}),
+		"repeated component":                   withHeader([]byte{2, 1, 0x00, 1, 0x00, 0, 63, 0}),
+		"table selector 4":                     withHeader([]byte{1, 1, 0x40, 0, 63, 0}),
+		"baseline spectral selection 0..5":     withHeader([]byte{1, 1, 0x00, 0, 5, 0}),
+		"baseline successive approximation":    withHeader([]byte{1, 1, 0x00, 0, 63, 0x10}),
+	} {
+		if _, w, h, ok := sniffOne(b); ok {
+			t.Errorf("%s: accepted %dx%d", name, w, h)
+		}
+	}
+	f := &jpegFrame{marker: 0xc2, ids: []byte{1, 2, 3}}
+	for _, c := range []struct {
+		p    []byte
+		want bool
+	}{
+		{[]byte{3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 0, 0x01}, true}, // DC first scan
+		{[]byte{1, 1, 0x00, 1, 5, 0x02}, true},                   // AC band
+		{[]byte{1, 1, 0x00, 0, 63, 0x00}, false},                 // DC scan with Se != 0
+		{[]byte{2, 1, 0x00, 2, 0x00, 1, 63, 0x00}, false},        // AC scan with two components
+		{[]byte{1, 1, 0x00, 6, 5, 0x00}, false},                  // Ss > Se
+		{[]byte{1, 1, 0x00, 1, 63, 0xe0}, false},                 // Ah 14
+	} {
+		if got := jpegSOSValid(c.p, f); got != c.want {
+			t.Errorf("progressive %x: %v, want %v", c.p, got, c.want)
 		}
 	}
 }

@@ -318,8 +318,8 @@ setting for wallet sign-in (`/v1/auth/wallet/challenge` + `/verify`) in
 ## Relay video buyer reference (prod and standby)
 
 The prod and standby gateways take two optional values (`${NAME:-}`,
-SPEC-006-R033 item 13). Both names must ALWAYS be in `.env.prod` and
-`.env.standby` (empty is allowed); `check_env_file.py` and
+SPEC-006-R033 item 13). Both names must ALWAYS be in every gateway env file
+(each CVM's `.env.prod`, and any `.env.standby`; empty is allowed); `check_env_file.py` and
 `verify_app_compose.py` require them. The TEE takes them from the env only:
 config-init refuses `video_relay_base_urls` and `video_buyer_ref_secret` in
 `ROUTER_BACKEND_MODELS_YAML_B64`.
@@ -327,21 +327,34 @@ config-init refuses `video_relay_base_urls` and `video_buyer_ref_secret` in
 - `MALIBU_RELAY_BASE_URLS`: comma-separated relay video bases, each the exact
   `base_url` of the video models served by a relay (for example
   `https://<relay-host>/_relay/video`), each listed once. Only an exact
-  scheme, host and path match makes a model a relay target.
-- `MALIBU_RELAY_BUYER_REF_SECRET`: the buyer reference key, 64 hex characters
-  (`openssl rand -hex 32`) or at least 43 base64url characters, with no
-  whitespace, distinct from every other value. It never leaves the gateway.
+  scheme, host and path match makes a model a relay target. The TEE rule is
+  https only; the gateway itself also accepts http on a loopback host, for
+  local runs.
+- `MALIBU_RELAY_BUYER_REF_SECRET`: the buyer reference key. The TEE rule is
+  64 hex characters (`openssl rand -hex 32`) or at least 43 base64url
+  characters, with no whitespace, distinct from every other value. This is
+  stricter on purpose than the gateway's own check (at least 32 bytes), so a
+  typed password is refused at preflight. It never leaves the gateway.
 
-**The same secret in both files.** Prod and standby MUST carry the same
+**The same secret on both CVMs.** Both gateway CVMs MUST carry the same
 `MALIBU_RELAY_BUYER_REF_SECRET`: with two values, one account gets two
 references and twice its per-buyer allowance at the relay. The same goes for
-`MALIBU_RELAY_BASE_URLS`. The TEE discards gateway logs, so the check is the
-`gateway-roll.sh` preflight: given `--standby-env` and `--prod-env` (and the
-former primary's standby env), it runs
-`check_env_file.py --same-relay-ref` and fails the roll if the secrets differ
-(compared by digest), if only one file sets it, or if the relay bases differ.
-It prints only the secret's fingerprint (8 hex digits, not secret); record it
-with the rollout. Rotate the secret in both files in one roll. Rotation gives every account a new
+`MALIBU_RELAY_BASE_URLS`. With both CVMs on `docker-compose.prod.yaml`, that
+means the two `.env.prod` files. The TEE discards gateway logs, so
+`gateway-roll.sh` checks it with `check_env_file.py --same-relay-ref`
+(secrets compared by digest, relay bases after normalization; it fails if
+they differ or if only some files set the secret):
+
+- `--mode deploy-prod` and `--mode deploy-standby` need `--peer-env <the
+  other CVM's env file>` whenever the env being deployed sets either value,
+  and compare the two (plus `--standby-env` in `deploy-prod`, if given)
+  before anything is deployed;
+- every mode given two or more env files (`--standby-env`, `--prod-env`,
+  `--former-primary-standby-env`, `--peer-env`) compares them: `preflight`,
+  `roll`, `rollback` and `switch` included.
+
+It prints only the secret's fingerprint (8 hex digits, not secret); record
+it with the rollout. Rotate the secret in both files in one roll. Rotation gives every account a new
 reference, which resets the relay's per-buyer history.
 
 While either value is empty, no reference is sent and start frames to relay

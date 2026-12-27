@@ -54,7 +54,8 @@ const (
 	routedMaxNonStreamLogprobsTokens = 512
 	routedMaxTopLogprobs             = 20
 	routedMaxLogprobsContentEntries  = 4096
-	routedMaxLogprobsBytesLen        = 4096
+	routedMaxLogprobsBytesLen        = 256
+	routedMaxLogprobsPositiveEpsilon = 1e-3
 	routedMaxContentParts            = 128
 	routedMaxImageURLLen             = 4096
 	routedMaxImagePartsPerRequest    = 100
@@ -1916,12 +1917,12 @@ func buildRoutedRequestPayloadDetailed(
 		return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs requires logprobs: true"}
 	}
 	if logprobsTrue {
-		if !modelCfg.EffectiveLogprobs(modelCfg.ID, modelCfg.UpstreamID) {
+		if !modelCfg.EffectiveLogprobs() {
 			return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: "logprobs is not supported on this model"}
 		}
 		if !chat.Stream {
 			capVal, hasCap := explicitMaxOutputTokens(rawMap)
-			if !hasCap || capVal > routedMaxNonStreamLogprobsTokens {
+			if !hasCap || capVal > routedMaxNonStreamLogprobsTokens || maxCompletionTokens <= 0 || maxCompletionTokens > routedMaxNonStreamLogprobsTokens {
 				return nil, nil, &routedClientRequestError{
 					code:    "invalid_request",
 					message: fmt.Sprintf("logprobs require stream: true or max_tokens <= %d", routedMaxNonStreamLogprobsTokens),
@@ -4169,7 +4170,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return true
 	}
-	allowLogprobs := modelCfg.EffectiveLogprobs(modelCfg.ID, modelCfg.UpstreamID) && routedPayloadRequestsLogprobs(upstreamBody)
+	allowLogprobs := modelCfg.EffectiveLogprobs() && routedPayloadRequestsLogprobs(upstreamBody)
 	promptBound := routedPromptBound(upstreamBody, modelCfg)
 	promptEst := routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
 	if !spillover {
@@ -5107,7 +5108,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 	// Seller offers go first (never hedged); failures fall through below.
 	// Auto-routed requests must stay on /_relay/auto and never detour to sellers.
-	if autoCtx == nil && sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
+	if autoCtx == nil && sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil, allowLogprobs) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
 			rawBody: rawBody, remoteImageCache: remoteImageCache, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
@@ -5596,7 +5597,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
-		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
+		if allowWSFailover && !allowLogprobs && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
 			return false
 		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
@@ -6431,12 +6432,14 @@ func relayRoutedSSEScannerWithCacheWriteAndLogprobs(
 		return nil
 	}
 	var dataLines []string
+	var pendingEventBytes int
 	flushEvent := func() (done bool, flushErr error) {
 		if len(dataLines) == 0 {
 			return false, nil
 		}
 		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
 		dataLines = dataLines[:0]
+		pendingEventBytes = 0
 		if payload == "" {
 			return false, nil
 		}
@@ -6547,6 +6550,10 @@ func relayRoutedSSEScannerWithCacheWriteAndLogprobs(
 		if strings.HasPrefix(line, "data:") {
 			val := strings.TrimPrefix(line, "data:")
 			val = strings.TrimPrefix(val, " ")
+			pendingEventBytes += len(val) + 1
+			if pendingEventBytes > routedMaxSSELineBytes {
+				return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
+			}
 			dataLines = append(dataLines, val)
 		}
 		if readErr == io.EOF {
@@ -6819,107 +6826,130 @@ func routedPayloadRequestsLogprobs(payload []byte) bool {
 	return json.Unmarshal(payload, &req) == nil && req.Logprobs
 }
 
+type rawLogprobEntry struct {
+	Token       *string         `json:"token"`
+	Logprob     *float64        `json:"logprob"`
+	Bytes       json.RawMessage `json:"bytes"`
+	TopLogprobs json.RawMessage `json:"top_logprobs"`
+}
+
 func scrubAllowlistedLogprobs(raw json.RawMessage) map[string]any {
-	var obj map[string]json.RawMessage
+	var obj struct {
+		Content json.RawMessage `json:"content"`
+	}
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return nil
 	}
-	contentRaw, ok := obj["content"]
-	if !ok {
-		return nil
-	}
-	trimmed := bytes.TrimSpace(contentRaw)
+	trimmed := bytes.TrimSpace(obj.Content)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
 	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(trimmed, &items); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
 		return nil
 	}
-	if len(items) > routedMaxLogprobsContentEntries {
-		items = items[:routedMaxLogprobsContentEntries]
-	}
-	content := make([]map[string]any, 0, len(items))
-	for _, itemRaw := range items {
-		entry := scrubAllowlistedLogprobEntry(itemRaw, true)
-		if entry != nil {
+	content := make([]map[string]any, 0)
+	sawAny := false
+	for count := 0; dec.More() && count < routedMaxLogprobsContentEntries; count++ {
+		sawAny = true
+		var rawItem json.RawMessage
+		if err := dec.Decode(&rawItem); err != nil {
+			break
+		}
+		if entry := scrubAllowlistedLogprobEntry(rawItem, true); entry != nil {
 			content = append(content, entry)
 		}
+	}
+	if sawAny && len(content) == 0 {
+		return nil
 	}
 	return map[string]any{"content": content}
 }
 
 func scrubAllowlistedLogprobEntry(raw json.RawMessage, allowTop bool) map[string]any {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
 		return nil
 	}
-	tokRaw, ok := obj["token"]
-	if !ok {
+	var entry rawLogprobEntry
+	if err := json.Unmarshal(trimmed, &entry); err != nil {
 		return nil
 	}
-	var tok string
-	if err := json.Unmarshal(tokRaw, &tok); err != nil {
+	if entry.Token == nil || entry.Logprob == nil {
 		return nil
 	}
-	lpRaw, ok := obj["logprob"]
-	if !ok {
-		return nil
-	}
-	var lp float64
-	if err := json.Unmarshal(lpRaw, &lp); err != nil || math.IsNaN(lp) || math.IsInf(lp, 0) {
+	lp := *entry.Logprob
+	if math.IsNaN(lp) || math.IsInf(lp, 0) || lp > routedMaxLogprobsPositiveEpsilon {
 		return nil
 	}
 	out := map[string]any{
-		"token":   tok,
+		"token":   *entry.Token,
 		"logprob": lp,
 	}
-	if bytesRaw, ok := obj["bytes"]; ok {
-		bTrim := bytes.TrimSpace(bytesRaw)
+	if len(entry.Bytes) > 0 {
+		bTrim := bytes.TrimSpace(entry.Bytes)
 		if bytes.Equal(bTrim, []byte("null")) {
 			out["bytes"] = nil
-		} else {
-			var rawElems []json.RawMessage
-			if err := json.Unmarshal(bTrim, &rawElems); err == nil && len(rawElems) <= routedMaxLogprobsBytesLen {
-				bs := make([]int, 0, len(rawElems))
-				valid := true
-				for _, elem := range rawElems {
-					et := bytes.TrimSpace(elem)
-					es := string(et)
-					var b int64
-					if strings.HasPrefix(es, "-") || strings.ContainsAny(es, ".eE") || json.Unmarshal(et, &b) != nil || b < 0 || b > 255 {
-						valid = false
-						break
-					}
-					bs = append(bs, int(b))
-				}
-				if valid {
-					out["bytes"] = bs
-				}
-			}
+		} else if bs, ok := decodeAllowlistedLogprobBytes(bTrim); ok {
+			out["bytes"] = bs
 		}
 	}
-	if allowTop {
-		if topRaw, ok := obj["top_logprobs"]; ok {
-			tTrim := bytes.TrimSpace(topRaw)
-			if len(tTrim) > 0 && !bytes.Equal(tTrim, []byte("null")) {
-				var rawTops []json.RawMessage
-				if err := json.Unmarshal(tTrim, &rawTops); err == nil {
-					if len(rawTops) > routedMaxTopLogprobs {
-						rawTops = rawTops[:routedMaxTopLogprobs]
+	if allowTop && len(entry.TopLogprobs) > 0 {
+		tTrim := bytes.TrimSpace(entry.TopLogprobs)
+		if len(tTrim) > 0 && !bytes.Equal(tTrim, []byte("null")) {
+			dec := json.NewDecoder(bytes.NewReader(tTrim))
+			tok, err := dec.Token()
+			if err == nil && tok == json.Delim('[') {
+				tops := make([]map[string]any, 0)
+				for count := 0; dec.More() && count < routedMaxTopLogprobs; count++ {
+					var rawTop json.RawMessage
+					if err := dec.Decode(&rawTop); err != nil {
+						break
 					}
-					tops := make([]map[string]any, 0, len(rawTops))
-					for _, tr := range rawTops {
-						if te := scrubAllowlistedLogprobEntry(tr, false); te != nil {
-							tops = append(tops, te)
-						}
+					if te := scrubAllowlistedLogprobEntry(rawTop, false); te != nil {
+						tops = append(tops, te)
 					}
-					out["top_logprobs"] = tops
 				}
+				out["top_logprobs"] = tops
 			}
 		}
 	}
 	return out
+}
+
+func decodeAllowlistedLogprobBytes(raw []byte) ([]int, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return nil, false
+	}
+	bs := make([]int, 0)
+	for dec.More() {
+		if len(bs) >= routedMaxLogprobsBytesLen {
+			return nil, false
+		}
+		elem, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		num, ok := elem.(json.Number)
+		if !ok {
+			return nil, false
+		}
+		s := num.String()
+		b, err := strconv.ParseUint(s, 10, 8)
+		if err != nil {
+			return nil, false
+		}
+		bs = append(bs, int(b))
+	}
+	end, err := dec.Token()
+	if err != nil || end != json.Delim(']') {
+		return nil, false
+	}
+	return bs, true
 }
 
 func scrubAllowlistedThinkingBlocks(raw json.RawMessage) []map[string]any {

@@ -361,12 +361,13 @@ func TestSellerRouteEligibleRequiresPoolPrivacyAndNonTEE(t *testing.T) {
 	ok, m := routedBillingAdmitResponse{Funding: "prepaid"}, config.RouterBackendModelConfig{ID: sellerTestModel}
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	tee := config.RouterBackendModelConfig{ID: "m", EHBPEnabled: true, EHBPUpstreamURL: "https://tee.example/v1"}
-	if sellerRouteEligible(r, tee, ok, "", false, false, false) || sellerRouteEligible(r, m, ok, "", true, false, false) ||
-		sellerRouteEligible(r, m, ok, "", false, true, false) || sellerRouteEligible(r, m, ok, "", false, false, true) {
-		t.Fatal("TEE, wholesale, video and Anthropic-native requests must be ineligible")
+	if sellerRouteEligible(r, tee, ok, "", false, false, false, false) || sellerRouteEligible(r, m, ok, "", true, false, false, false) ||
+		sellerRouteEligible(r, m, ok, "", false, true, false, false) || sellerRouteEligible(r, m, ok, "", false, false, true, false) ||
+		sellerRouteEligible(r, m, ok, "", false, false, false, true) {
+		t.Fatal("TEE, wholesale, video, Anthropic-native and logprobs requests must be ineligible")
 	}
 	r.Header.Set(privacyClassHeader, "strict")
-	if sellerRouteEligible(r, m, ok, "", false, false, false) {
+	if sellerRouteEligible(r, m, ok, "", false, false, false, false) {
 		t.Fatal("privacy class must be ineligible")
 	}
 }

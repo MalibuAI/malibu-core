@@ -381,6 +381,9 @@ func (f *routedCustomToolStreamFilter) ProcessChunk(rawChunk []byte) ([][]byte, 
 				keepAnyChoiceData = true
 			}
 		}
+		if cLP, hasLP := cMap["logprobs"]; hasLP && cLP != nil {
+			keepAnyChoiceData = true
+		}
 		if hasFinish {
 			keepAnyChoiceData = true
 			flushedChunk, err := f.buildChoiceFlushChunk(choiceIdx, choiceSt)
@@ -399,6 +402,20 @@ func (f *routedCustomToolStreamFilter) ProcessChunk(rawChunk []byte) ([][]byte, 
 					deltaPreChunk, err := f.marshalChoiceDeltaChunk(choiceIdx, deltaCopy)
 					if err != nil {
 						return nil, err
+					}
+					if cLP, hasLP := cMap["logprobs"]; hasLP && cLP != nil {
+						var preObj map[string]any
+						if uErr := json.Unmarshal(deltaPreChunk, &preObj); uErr == nil {
+							if preChoices, ok := preObj["choices"].([]any); ok && len(preChoices) == 1 {
+								if pc, ok := preChoices[0].(map[string]any); ok {
+									pc["logprobs"] = cLP
+									if reEnc, mErr := json.Marshal(preObj); mErr == nil {
+										deltaPreChunk = reEnc
+										delete(cMap, "logprobs")
+									}
+								}
+							}
+						}
 					}
 					preChunks = append(preChunks, deltaPreChunk)
 					cMap["delta"] = map[string]any{}

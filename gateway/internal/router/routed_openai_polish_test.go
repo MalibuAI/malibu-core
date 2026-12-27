@@ -171,11 +171,11 @@ func TestRoutedOpenAIPolish_LogprobsValidation(t *testing.T) {
 	}
 
 	allowCases := []struct {
-		name        string
-		cfg         config.RouterBackendModelConfig
-		body        string
-		wantTopSet  bool
-		wantTopVal  float64
+		name       string
+		cfg        config.RouterBackendModelConfig
+		body       string
+		wantTopSet bool
+		wantTopVal float64
 	}{
 		{
 			name: "1214 stream logprobs true with null top_logprobs",
@@ -360,6 +360,173 @@ func TestRoutedOpenAIPolish_LogprobsChoiceSanitization(t *testing.T) {
 	}
 	if _, exists := content[2]["bytes"]; exists {
 		t.Fatalf("expected out-of-range bytes dropped on content[2], got %#v", content[2])
+	}
+
+	// Verify null coercion is rejected, oversized bytes dropped, positive bogus logprobs dropped,
+	// all-invalid content omitted, and genuine empty content preserved.
+	edgeChoices := json.RawMessage(`[{
+		"index": 0,
+		"finish_reason": "stop",
+		"message": {"role": "assistant", "content": ""},
+		"logprobs": {
+			"content": [
+				{"token": null, "logprob": -0.1},
+				{"token": "ok", "logprob": null},
+				{"token": "pos", "logprob": 1e308},
+				{"token": "tiny_pos", "logprob": 1e-7, "bytes": [104, null, 105]},
+				{"token": "big_bytes", "logprob": -0.5, "bytes": [` + strings.TrimSuffix(strings.Repeat("65,", routedMaxLogprobsBytesLen+1), ",") + `]}
+			]
+		}
+	}]`)
+	edgeOut, edgeHasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(edgeChoices, false, false, true)
+	if err != nil {
+		t.Fatalf("rebuild edge choices: %v", err)
+	}
+	if edgeHasContent {
+		t.Fatalf("logprobs alone must not mark hasContent=true")
+	}
+	edgeLP, ok := edgeOut[0]["logprobs"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected sanitized edge logprobs, got %#v", edgeOut[0]["logprobs"])
+	}
+	edgeContent, ok := edgeLP["content"].([]map[string]any)
+	if !ok || len(edgeContent) != 2 {
+		t.Fatalf("expected 2 surviving entries (tiny_pos, big_bytes), got %#v", edgeLP["content"])
+	}
+	if _, exists := edgeContent[0]["bytes"]; exists {
+		t.Fatalf("expected bytes containing null to be dropped, got %#v", edgeContent[0])
+	}
+	if _, exists := edgeContent[1]["bytes"]; exists {
+		t.Fatalf("expected oversized bytes array to be dropped, got %#v", edgeContent[1])
+	}
+
+	allInvalid := json.RawMessage(`[{"index":0,"message":{"role":"assistant","content":"hi"},"logprobs":{"content":[{"token":null,"logprob":-0.1},{"token":"x","logprob":null}]}}]`)
+	allInvOut, _, _, _, err := rebuildAllowlistedChoicesWithMeta(allInvalid, false, false, true)
+	if err != nil {
+		t.Fatalf("rebuild all-invalid: %v", err)
+	}
+	if _, exists := allInvOut[0]["logprobs"]; exists {
+		t.Fatalf("expected logprobs omitted when all entries invalid, got %#v", allInvOut[0]["logprobs"])
+	}
+
+	emptyContent := json.RawMessage(`[{"index":0,"message":{"role":"assistant","content":"hi"},"logprobs":{"content":[]}}]`)
+	emptyOut, _, _, _, err := rebuildAllowlistedChoicesWithMeta(emptyContent, false, false, true)
+	if err != nil {
+		t.Fatalf("rebuild empty content: %v", err)
+	}
+	if emptyLP, ok := emptyOut[0]["logprobs"].(map[string]any); !ok || len(emptyLP["content"].([]map[string]any)) != 0 {
+		t.Fatalf("expected empty content preserved, got %#v", emptyOut[0]["logprobs"])
+	}
+
+	// Defense-in-depth: non-stream logprobs rejected if maxCompletionTokens arg exceeds 512.
+	modelCfg := config.RouterBackendModelConfig{
+		ID:         "deepseek/deepseek-v4.1-flash-1214-uncensored",
+		UpstreamID: "deepseek-v4.1-flash-1214-uncensored",
+	}
+	rawReq := []byte(`{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false,"logprobs":true,"max_tokens":256}`)
+	var chat chatRequest
+	if err := json.Unmarshal(rawReq, &chat); err != nil {
+		t.Fatalf("unmarshal req: %v", err)
+	}
+	if _, _, err := buildRoutedRequestPayloadDetailed(rawReq, chat, modelCfg, modelCfg.UpstreamID, 1024, "", nil, ""); err == nil {
+		t.Fatalf("expected rejection when effective maxCompletionTokens > 512")
+	}
+
+	// EffectiveLogprobs / IsLogprobsModel checks.
+	if !config.IsLogprobsModel("malibu/DeepSeek/DeepSeek-V4.1-Flash-1214-Uncensored") {
+		t.Fatalf("expected case/prefix-insensitive match for 1214-uncensored")
+	}
+	if config.IsLogprobsModel("deepseek/deepseek-v4.1-flash") || config.IsLogprobsModel("openai/gpt-5") {
+		t.Fatalf("unexpected default logprobs support on non-1214 model")
+	}
+}
+
+func TestRoutedOpenAIPolish_LogprobsStreamingAndCustomToolFilter(t *testing.T) {
+	// Non-stream wrapper preserves sanitized logprobs when allowLogprobs=true and omits when false.
+	rawComp := []byte(`{"id":"u1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi"},"logprobs":{"provider":"leak","content":[{"token":"hi","logprob":-0.1,"bytes":[104,105],"x":"drop"}]}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`)
+	withLP, _, _, _, _, _, _, _, err := normalizeRoutedCompletionJSONFullWithLogprobs(rawComp, "m", "gw1", false, true, nil)
+	if err != nil {
+		t.Fatalf("non-stream withLP: %v", err)
+	}
+	if !bytes.Contains(withLP, []byte(`"logprobs":{"content":[{"bytes":[104,105],"logprob":-0.1,"token":"hi"}]}`)) {
+		t.Fatalf("unexpected sanitized non-stream logprobs: %s", withLP)
+	}
+	withoutLP, _, _, _, _, _, _, _, err := normalizeRoutedCompletionJSONFullWithLogprobs(rawComp, "m", "gw1", false, false, nil)
+	if err != nil {
+		t.Fatalf("non-stream withoutLP: %v", err)
+	}
+	if bytes.Contains(withoutLP, []byte(`logprobs`)) {
+		t.Fatalf("expected logprobs omitted when allowLogprobs=false: %s", withoutLP)
+	}
+
+	// Streaming pre-token probe + relay preserves logprobs when allowLogprobs=true and omits when false.
+	sse := strings.Join([]string{
+		`data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"logprobs":{"bad":"k","content":[{"token":"hi","logprob":-0.2,"bytes":[104,105]}]}}]}`,
+		``,
+		`data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"!"},"logprobs":{"content":[{"token":"!","logprob":-0.3,"bytes":[33]}]}}]}`,
+		``,
+		`data: {"id":"s1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	pre, err := probeRoutedSSEPreTokenWithLogprobs(
+		context.Background(), io.NopCloser(strings.NewReader(sse)),
+		5*time.Second, time.Now(), "deepseek-v4.1-flash-1214-uncensored", "gws1",
+		256, 1<<20, 16, 65536, false, false, true,
+	)
+	if err != nil {
+		t.Fatalf("probe with logprobs: %v", err)
+	}
+	if !bytes.Contains(pre.firstChunk, []byte(`"logprobs":{"content":[{"bytes":[104,105],"logprob":-0.2,"token":"hi"}]}`)) {
+		t.Fatalf("expected sanitized logprobs in firstChunk: %s", pre.firstChunk)
+	}
+	rec := httptest.NewRecorder()
+	if _, _, _, _, _, _, _, err := relayRoutedSSEScannerWithCacheWriteAndLogprobs(
+		context.Background(), rec, rec, pre.scanner, pre.lr,
+		"deepseek-v4.1-flash-1214-uncensored", "gws1", 256,
+		pre.promptTok, pre.cachedPromptTok, pre.visualTok, pre.compTok,
+		pre.sawUsage, pre.hasContent, false, true,
+		pre.sawReasoningDelta, pre.sawVisibleDelta, pre.sawFinishReason, nil, nil,
+	); err != nil {
+		t.Fatalf("relay with logprobs: %v", err)
+	}
+	if !strings.Contains(rec.Body.String(), `"logprobs":{"content":[{"bytes":[33],"logprob":-0.3,"token":"!"}]}`) {
+		t.Fatalf("expected sanitized logprobs in relayed chunk: %s", rec.Body.String())
+	}
+
+	preNo, err := probeRoutedSSEPreTokenWithLogprobs(
+		context.Background(), io.NopCloser(strings.NewReader(sse)),
+		5*time.Second, time.Now(), "deepseek-v4.1-flash-1214-uncensored", "gws2",
+		256, 1<<20, 16, 65536, false, false, false,
+	)
+	if err != nil {
+		t.Fatalf("probe without logprobs: %v", err)
+	}
+	if bytes.Contains(preNo.firstChunk, []byte(`logprobs`)) {
+		t.Fatalf("expected logprobs omitted in firstChunk when allowLogprobs=false: %s", preNo.firstChunk)
+	}
+
+	// Emulated custom tool stream filter keeps logprobs on buffered chunks and attaches them to deltaPreChunk on finish split.
+	filter := newRoutedCustomToolStreamFilter(map[string]bool{"apply_patch": true}, routedMaxStreamBytes)
+	c1 := []byte(`{"id":"ct1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"x\"}"}}]},"logprobs":{"content":[{"token":"a","logprob":-0.1}]}}]}`)
+	out1, err := filter.ProcessChunk(c1)
+	if err != nil {
+		t.Fatalf("filter c1: %v", err)
+	}
+	if len(out1) != 1 || !bytes.Contains(out1[0], []byte(`"logprobs"`)) {
+		t.Fatalf("expected logprobs preserved on buffered emulated tool chunk, got %q", out1)
+	}
+	c2 := []byte(`{"id":"ct1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"tool_calls","logprobs":{"content":[{"token":"done","logprob":-0.2}]}}]}`)
+	out2, err := filter.ProcessChunk(c2)
+	if err != nil {
+		t.Fatalf("filter c2: %v", err)
+	}
+	if len(out2) != 3 {
+		t.Fatalf("expected 3 split chunks (delta, flushed tool call, finish), got %d: %q", len(out2), out2)
+	}
+	if !bytes.Contains(out2[0], []byte(`"logprobs"`)) || bytes.Contains(out2[2], []byte(`"logprobs"`)) {
+		t.Fatalf("expected logprobs attached to deltaPreChunk and removed from trailing finish chunk: %q", out2)
 	}
 }
 

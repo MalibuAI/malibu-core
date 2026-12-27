@@ -1597,7 +1597,7 @@ func (s *Server) tryHedgedStreamPair(
 			return out
 		}
 		out.upstreamStarted = true
-		allowLogprobs := modelCfg.EffectiveLogprobs(modelCfg.ID, modelCfg.UpstreamID) && routedPayloadRequestsLogprobs(bodyBytes)
+		allowLogprobs := modelCfg.EffectiveLogprobs() && routedPayloadRequestsLogprobs(bodyBytes)
 		probeRes, probeErr := probeRoutedSSEPreTokenWithLogprobs(
 			ctx,
 			resp.Body,

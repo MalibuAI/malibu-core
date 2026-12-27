@@ -93,10 +93,10 @@ func TestWaitForUnlimitedSlotHeader(t *testing.T) {
 func TestSellerRouteIneligibleForUnlimited(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	m := config.RouterBackendModelConfig{ID: unlimitedTestModel}
-	if !sellerRouteEligible(r, m, routedBillingAdmitResponse{Funding: "prepaid"}, "", false, false, false) {
+	if !sellerRouteEligible(r, m, routedBillingAdmitResponse{Funding: "prepaid"}, "", false, false, false, false) {
 		t.Fatal("baseline prepaid request must be eligible")
 	}
-	if sellerRouteEligible(r, m, routedBillingAdmitResponse{Funding: "prepaid", UnlimitedApplied: true}, "", false, false, false) {
+	if sellerRouteEligible(r, m, routedBillingAdmitResponse{Funding: "prepaid", UnlimitedApplied: true}, "", false, false, false, false) {
 		t.Fatal("an Unlimited Plan hold must never go to a seller")
 	}
 }

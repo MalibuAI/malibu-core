@@ -437,10 +437,10 @@ func TestFreeAccessListedOnlyWhenEnabled(t *testing.T) {
 func TestFreeAccessNeverSellerOrOfflineEligible(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	admit := routedBillingAdmitResponse{Funding: "prepaid", FreeAccessApplied: true}
-	if sellerRouteEligible(r, config.RouterBackendModelConfig{}, admit, "", false, false, false) {
+	if sellerRouteEligible(r, config.RouterBackendModelConfig{}, admit, "", false, false, false, false) {
 		t.Fatal("a free hold must never route to a seller offer")
 	}
-	if sellerRouteEligible(r, config.RouterBackendModelConfig{FreeAccess: true}, routedBillingAdmitResponse{Funding: "prepaid"}, "", false, false, false) {
+	if sellerRouteEligible(r, config.RouterBackendModelConfig{FreeAccess: true}, routedBillingAdmitResponse{Funding: "prepaid"}, "", false, false, false, false) {
 		t.Fatal("the free route must never route to a seller offer")
 	}
 	if !routedOfflineFreeSKU(freeTestModel, "") {

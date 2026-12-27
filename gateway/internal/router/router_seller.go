@@ -215,16 +215,16 @@ func (m *routerBackendManager) sellerMarketplace() *sellerRouting {
 	return m.seller.Load()
 }
 
-// sellerRouteEligible fails closed: pool privacy, no TEE/wholesale/Unlimited/video/native
+// sellerRouteEligible fails closed: pool privacy, no TEE/wholesale/Unlimited/video/native/logprobs
 // features, crypto-prepaid funding only (sellers are paid from crypto USDC).
-func sellerRouteEligible(r *http.Request, modelCfg config.RouterBackendModelConfig, admit routedBillingAdmitResponse, sortMode string, wholesale, hasVideo, nativeHints bool) bool {
+func sellerRouteEligible(r *http.Request, modelCfg config.RouterBackendModelConfig, admit routedBillingAdmitResponse, sortMode string, wholesale, hasVideo, nativeHints, hasLogprobs bool) bool {
 	if mode, ok := requestedPrivacyMode(r); !ok || mode != privacyModePool {
 		return false
 	}
 	if len(r.Header.Values(privacyClassHeader)) > 0 || sortMode == sortModePrivacy || trustTierFromContext(r.Context()) != trustTierStandard {
 		return false
 	}
-	if isTEERoutedModel(modelCfg) || modelCfg.FreeAccess || wholesale || admit.WholesaleApplied || admit.UnlimitedApplied || admit.FreeAccessApplied || hasVideo || nativeHints || admit.VideoPricingMode != "" {
+	if isTEERoutedModel(modelCfg) || modelCfg.FreeAccess || wholesale || admit.WholesaleApplied || admit.UnlimitedApplied || admit.FreeAccessApplied || hasVideo || nativeHints || hasLogprobs || admit.VideoPricingMode != "" {
 		return false
 	}
 	return admit.Funding == "prepaid" && admit.PromoBoundCredits == 0 && !admit.StripeFunded
@@ -734,7 +734,7 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 		}
 		return fail(status, reason, false)
 	}
-	allowLogprobs := p.modelCfg.EffectiveLogprobs(p.modelCfg.ID, p.modelCfg.UpstreamID) && routedPayloadRequestsLogprobs(body)
+	allowLogprobs := p.modelCfg.EffectiveLogprobs() && routedPayloadRequestsLogprobs(body)
 	sv := &sellerServed{lease: lease, resp: resp, start: start, cancel: cancel}
 	if p.chat.Stream {
 		probe, perr := probeRoutedSSEPreTokenWithLogprobs(attemptCtx, resp.Body, cutoff, start, p.chat.Model, p.gatewayRespID,

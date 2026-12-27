@@ -382,14 +382,17 @@ def verify_attestation_bundle(
                     all_valid = False
                     continue
                 tup: dict[str, bytes] = {}
+                entry_valid = True
                 for f in image_fields:
                     b = _hex_to_bytes(getattr(entry, f))
                     if b is None or len(b) != MEASUREMENT_BYTES:
                         reasons.append(f"expected_images[{idx}].{f} must be {MEASUREMENT_HEX_LENGTH} hex characters")
+                        entry_valid = False
                         all_valid = False
                         continue
                     tup[f] = b
-                decoded.append(tup)
+                if entry_valid:
+                    decoded.append(tup)
             if all_valid:
                 if not quote_signature_verified or measurements is None:
                     reasons.append("expected_images requires a DCAP-verified TDX quote bound to the served key")

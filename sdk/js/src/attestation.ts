@@ -395,6 +395,7 @@ export async function verifyAttestationBundle(
           continue;
         }
         const tuple = {} as Record<(typeof imageFields)[number], Uint8Array>;
+        let entryValid = true;
         for (const f of imageFields) {
           const raw = Object.prototype.hasOwnProperty.call(entry, f)
             ? (entry as unknown as Record<string, unknown>)[f]
@@ -402,12 +403,13 @@ export async function verifyAttestationBundle(
           const b = typeof raw === "string" ? hexToBytes(raw) : null;
           if (!b || b.length !== MEASUREMENT_BYTES) {
             reasons.push(`expectedImages[${i}].${f} must be ${MEASUREMENT_HEX_LENGTH} hex characters`);
+            entryValid = false;
             allValid = false;
             continue;
           }
           tuple[f] = b;
         }
-        decoded.push(tuple);
+        if (entryValid) decoded.push(tuple);
       }
       if (allValid) {
         if (!quoteSignatureVerified || !measurements) {

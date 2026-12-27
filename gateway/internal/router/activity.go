@@ -85,6 +85,9 @@ type activityUpstreamRequest struct {
 	// HTTPStatus is nil for routed and media requests, which record none.
 	HTTPStatus    *int    `json:"http_status"`
 	FailureReason *string `json:"failure_reason"`
+	// BillingMode is "payg_overflow" for a routed request an Unlimited
+	// subscriber's busy slots or slow lane overflowed onto PAYG credits.
+	BillingMode string `json:"billing_mode,omitempty"`
 }
 
 type activityUpstreamPage struct {
@@ -447,7 +450,18 @@ func activityRowJSONWithPolicy(row activityUpstreamRequest, prefixes map[string]
 		"status":                   status,
 		"http_status":              row.HTTPStatus,
 		"failure_reason":           failure,
+		"billing_mode":             activityRowBillingMode(row.BillingMode),
 	}
+}
+
+// activityRowBillingMode is the row's public billing mode: "payg_overflow"
+// for a PAYG overflow of an Unlimited subscriber, else nil (any other value
+// the coordinator may send stays internal).
+func activityRowBillingMode(mode string) any {
+	if mode == billingModePaygOverflow {
+		return billingModePaygOverflow
+	}
+	return nil
 }
 
 // activityRowModel is the row's public model, or nil when the coordinator

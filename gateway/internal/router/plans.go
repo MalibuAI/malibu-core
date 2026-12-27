@@ -61,12 +61,24 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
+	case "unlimited/busy-behavior":
+		// GET or PUT the account's Unlimited busy behavior.
+		method = http.MethodGet
+		rpmLimit = plansMeRateLimitRPM
+		if r.Method == http.MethodPut {
+			method = http.MethodPut
+			rpmLimit = plansMutateLimitRPM
+		}
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not Found")
 		return
 	}
 	if r.Method != method {
-		w.Header().Set("Allow", method)
+		allow := method
+		if route == "unlimited/busy-behavior" {
+			allow = "GET, PUT"
+		}
+		w.Header().Set("Allow", allow)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
@@ -75,7 +87,7 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.plansLimits != nil && rpmLimit > 0 {
-		decision := s.plansLimits.allowPerMinute(validation.AccountID+"|"+route, rpmLimit, s.now())
+		decision := s.plansLimits.allowPerMinute(validation.AccountID+"|"+route+"|"+method, rpmLimit, s.now())
 		if !decision.Admitted {
 			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
 			setNoStoreHeaders(w.Header())
@@ -83,8 +95,25 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if route == "unlimited/busy-behavior" && method == http.MethodPut {
+		// Turning on PAYG overflow lets every key of the account spend
+		// credits: a restricted key (a budget, a model allowlist or a spend
+		// alert: an agent's, SPEC-052-R006) must not change it. Fail closed
+		// when the restrictions cannot be read.
+		locked, err := s.keyRevokeLocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r))
+		if err != nil {
+			setNoStoreHeaders(w.Header())
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not check the key's restrictions; try again shortly")
+			return
+		}
+		if locked {
+			setNoStoreHeaders(w.Header())
+			writeKeyBudgetLocked(w)
+			return
+		}
+	}
 	var body []byte
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodPut {
 		raw, ok := readBoundedBody(w, r, plansProxyMaxBody)
 		if !ok {
 			return
@@ -230,7 +259,7 @@ func (s *Server) proxyInternalPlansRoute(w http.ResponseWriter, r *http.Request,
 	for k, v := range extraHeaders {
 		upReq.Header.Set(k, v)
 	}
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodPut {
 		upReq.Header.Set("Content-Type", "application/json")
 	}
 	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" {

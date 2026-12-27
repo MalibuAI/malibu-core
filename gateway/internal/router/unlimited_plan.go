@@ -728,9 +728,17 @@ func paceWaitDurationForReason(retryAfter time.Duration, paceReason string, busy
 // (idempotent) frees the general routed lease before the first wait.
 func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func(), earlySSE *earlySSEHold) (routedBillingAdmitResponse, *routedBillingHTTPError, unlimitedPaceTrace) {
 	var trace unlimitedPaceTrace
-	if !waitForUnlimitedSlot(r) {
+	busyBehavior := ""
+	if admitErr != nil {
+		busyBehavior = admitErr.BusyBehavior
+	}
+	if !waitForUnlimitedSlotWith(r, busyBehavior) {
 		return resp, admitErr, trace
 	}
+	// Re-admits during the hold never ask for a PAYG overflow: a request
+	// whose overflow was not taken at arrival stays on the plan, so an
+	// early-committed stream is never billed without its billing-mode label.
+	req.UnlimitedOverflow, req.UnlimitedSlotsFull = false, false
 	ticket, ok := s.unlimitedSlots.enterPaceWait(req.AccountID)
 	if !ok {
 		trace.waiterCapped = true
@@ -1117,7 +1125,7 @@ func (u *unlimitedSlots) acquireWithRemaining(ctx context.Context, accountID str
 	return nil, 0, false
 }
 
-// inFlight reports the account's occupied Unlimited slots (tests).
+// inFlight reports the account's occupied Unlimited slots.
 func (u *unlimitedSlots) inFlight(accountID string) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()

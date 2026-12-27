@@ -62,6 +62,10 @@ type ActivitySourceRow struct {
 	CacheSavingsCredits *int64
 	OK                  bool
 	FailureReason       string
+	// BillingMode is RoutedBillingModePaygOverflow for a routed request an
+	// Unlimited subscriber's busy slots or slow lane overflowed onto PAYG
+	// credits, else "" (media rows: always "").
+	BillingMode string
 }
 
 // ActivitySourcePage is one lane's page; More reports rows past it.
@@ -173,7 +177,8 @@ SELECT c.charge_id, h.created_at, c.charged_at, c.request_id, c.model, ` + keyCo
        c.funding, c.gross_credits, c.settle_reason,
        c.prompt_rate_per_mtok, c.prompt_cache_hit_rate_per_mtok, c.completion_rate_per_mtok,
        c.global_multiplier_ppm, c.video_credits, h.bound_credits,
-       c.cache_write_prompt_tokens, c.prompt_cache_write_rate_per_mtok
+       c.cache_write_prompt_tokens, c.prompt_cache_write_rate_per_mtok,
+       h.payg_overflow
   FROM routed_billing_charges c
   CROSS JOIN routed_holds h ON h.hold_id = c.hold_id AND h.account_id = c.account_id`)
 	if tables["prepaid_request_keys"] {
@@ -214,11 +219,15 @@ SELECT c.charge_id, h.created_at, c.charged_at, c.request_id, c.model, ` + keyCo
 	for rows.Next() {
 		var r ActivitySourceRow
 		var prompt, cached, completion, gross, promptRate, cacheRate, compRate, mul, videoCredits, bound, write, writeRate int64
+		var paygOverflow int
 		var funding, reason string
 		if err := rows.Scan(&r.ChargeID, &r.CreatedAt, &r.ChargedAt, &r.RequestID, &r.Model, &r.KeyID,
 			&prompt, &cached, &completion, &funding, &gross, &reason,
-			&promptRate, &cacheRate, &compRate, &mul, &videoCredits, &bound, &write, &writeRate); err != nil {
+			&promptRate, &cacheRate, &compRate, &mul, &videoCredits, &bound, &write, &writeRate, &paygOverflow); err != nil {
 			return ActivitySourcePage{}, err
+		}
+		if paygOverflow == 1 {
+			r.BillingMode = RoutedBillingModePaygOverflow
 		}
 		r.Source, r.Kind = ActivitySourceRouted, "text"
 		r.PromptTokens, r.CachedPromptTokens, r.CompletionTokens = int64Ref(prompt), int64Ref(cached), int64Ref(completion)

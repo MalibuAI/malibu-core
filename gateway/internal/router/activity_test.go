@@ -143,7 +143,7 @@ func TestActivityGatewayScopesReadToCallerAccount(t *testing.T) {
 	if out.Object != "list" || out.Window != "24h" || !out.HasMore || out.NextCursor == nil || *out.NextCursor != "YTF8Y3Vyc29y" || len(out.Data) != 3 {
 		t.Fatalf("envelope = %+v", out)
 	}
-	wantKeys := "cache_savings_usd_micros,cached_prompt_tokens,completion_tokens,cost_usd_micros,created_at,decode_tok_per_s,failure_reason,http_status,key_id,key_prefix,kind,model,prompt_tokens,request_id,status,total_latency_ms,ttft_ms"
+	wantKeys := "billing_mode,cache_savings_usd_micros,cached_prompt_tokens,completion_tokens,cost_usd_micros,created_at,decode_tok_per_s,failure_reason,http_status,key_id,key_prefix,kind,model,prompt_tokens,request_id,status,total_latency_ms,ttft_ms"
 	for _, row := range out.Data {
 		keys := make([]string, 0, len(row))
 		for k := range row {

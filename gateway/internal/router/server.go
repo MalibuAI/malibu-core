@@ -229,9 +229,12 @@ type Server struct {
 	unlimitedPacedLog   unlimitedPacedLogLimiter
 	unlimitedEntitledMu sync.Mutex
 	unlimitedEntitled   map[unlimitedEntitledKey]unlimitedEntitlementEntry
-	createdAt           int64
-	routedMu            sync.Mutex
-	routedInFlight      map[string]struct{}
+	// unlimitedBusy caches each account's Unlimited busy behavior as the
+	// coordinator last reported it (unlimited_busy_behavior.go).
+	unlimitedBusy  unlimitedBusyPrefs
+	createdAt      int64
+	routedMu       sync.Mutex
+	routedInFlight map[string]struct{}
 	// mediaMu guards mediaInFlight: media request ids of jobs running in
 	// this process, which journal recovery must not re-drive.
 	mediaMu       sync.Mutex
@@ -698,7 +701,7 @@ func (s *Server) Handler() http.Handler {
 	s.mountSellerRoutes(mux) // SPEC-056 seller marketplace API
 	// Malibu Plans surface.
 	mux.Handle("/v1/plans", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handlePlansProxy)))
-	mux.Handle("/v1/plans/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePlansProxy)))
+	mux.Handle("/v1/plans/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodPut}, http.HandlerFunc(s.handlePlansProxy)))
 	mux.Handle(promoValidatePath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handlePromoValidate)))
 	mux.Handle(promoClaimPath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handlePromoClaim)))
 	mux.Handle(promoClaimPrefixPath, s.withCORS(http.MethodDelete, http.HandlerFunc(s.handlePromoClaimDelete)))

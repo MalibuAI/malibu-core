@@ -262,6 +262,10 @@ type Request struct {
 	// record no response status.
 	HTTPStatus    *int    `json:"http_status"`
 	FailureReason *string `json:"failure_reason"`
+	// BillingMode is "payg_overflow" for a routed request an Unlimited
+	// subscriber's busy slots or slow lane overflowed onto PAYG credits;
+	// omitted otherwise.
+	BillingMode string `json:"billing_mode,omitempty"`
 }
 
 // Page is the internal response body.
@@ -662,6 +666,9 @@ func (h *Handler) sourceRequest(row billing.ActivitySourceRow) Request {
 		CostUSDMicros:         row.CostCredits,
 		CacheSavingsUSDMicros: row.CacheSavingsCredits,
 		Status:                "ok",
+	}
+	if row.BillingMode == billing.RoutedBillingModePaygOverflow {
+		out.BillingMode = row.BillingMode
 	}
 	if start, end := parseTime(row.CreatedAt), parseTime(row.ChargedAt); !start.IsZero() && !end.IsZero() {
 		out.TotalLatencyMs = nonNegativeMs(float64(end.Sub(start)) / float64(time.Millisecond))

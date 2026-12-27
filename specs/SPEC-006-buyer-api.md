@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.207 (2026-12-27, explicit `expires_at: null` in `/v1/models` `free_access`)
+**Version:** 0.9.208 (2026-12-27, Unlimited busy behavior and PAYG overflow)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.208 (2026-12-27):** Unlimited busy behavior (SPEC-005 v0.6.97 Appendix I.17). New `GET` (30/min) and `PUT` (10/min) `/v1/plans/unlimited/busy-behavior`, proxied to the coordinator route with the account taken from the authenticated key; `PUT` body `{"busy_behavior": "wait" | "fail_fast" | "payg_overflow", "slow_lane_overflow"?: bool}`, refused with `403` `key_budget_locked` for a restricted key (a credit budget, a model allowlist or a spend alert; SPEC-052-R006), except the only active key of a prepaid or instant-signup account, which also manages its own controls; other methods `405` with `Allow: GET, PUT`. A request without `X-Wait-For-Slot` follows the account's stored behavior (`wait` by default, unchanged); an explicit header always wins. With `payg_overflow`, a covered request that would get `429 plan_slots_busy` (or, with `slow_lane_overflow`, `plan_slow_lane_paced`) runs as an ordinary PAYG request on the same key and carries `X-Malibu-Billing-Mode: payg_overflow` (added to `Access-Control-Expose-Headers`); without the balance or key budget for it the buyer gets the same `429` body and headers as a busy or paced refusal, at once (an opted-in account does not wait for a slot or in the slow lane when the overflow cannot be funded). Deploy the coordinator before the gateway: an older coordinator answers the new route with `405`. `GET /v1/activity` rows gain `billing_mode` (`"payg_overflow"` or `null`).
 
 **Change log v0.9.207 (2026-12-27, Related: MalibuAI/malibu-core#648, #649):** §5.3 (superseding v0.9.205 regarding `expires_at` omission): `GET /v1/models` `free_access` always emits `expires_at` (`string` RFC 3339 UTC when a rotation end is scheduled, or explicit `null` when open-ended) so clients can distinguish open-ended entries from legacy API responses where `expires_at` is absent. `starts_at` remains optional and omitted when unset. `expires_at` stays advisory metadata (no hard routing cutoff), supporting a 24-hour overlap window when rotating `-free` IDs. No JSON schema in `schemas/` models the `GET /v1/models` `free_access` object.
 
@@ -3631,7 +3633,8 @@ Response shape:
       "cache_savings_usd_micros": 750,
       "status": "ok",
       "http_status": 200,
-      "failure_reason": null
+      "failure_reason": null,
+      "billing_mode": null
     }
   ],
   "has_more": true,
@@ -3663,6 +3666,9 @@ Rows:
   lists the same rows in the same order as one page holding them all.
 - `kind` is `text` for fleet and routed chat requests, `image` or `video`
   for media jobs.
+- `billing_mode` is `"payg_overflow"` for an Unlimited Plan request that
+  busy plan slots or slow-lane pacing moved to PAYG billing because the
+  account opted in (SPEC-005 Appendix I.17), else `null` (v0.9.208).
 - A failed fleet attempt that reached no provider and spilled over to the
   routed lane under the same `X-Request-ID` is listed once, as its routed
   row: the fleet attempt is hidden when the routed row is the account's, in

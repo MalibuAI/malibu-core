@@ -1422,9 +1422,9 @@ func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now tim
 	}
 	routedHold, usdcHeld := "none", 0
 	var status string
-	var unlimitedApplied, freeApplied, offline int
+	var unlimitedApplied, freeApplied, offline, paygOverflow int
 	var bound int64
-	err = store.db.QueryRowContext(ctx, `SELECT status, unlimited_applied, free_access_applied, offline, bound_credits FROM routed_holds WHERE account_id = ? ORDER BY rowid DESC LIMIT 1`, account).Scan(&status, &unlimitedApplied, &freeApplied, &offline, &bound)
+	err = store.db.QueryRowContext(ctx, `SELECT status, unlimited_applied, free_access_applied, offline, payg_overflow, bound_credits FROM routed_holds WHERE account_id = ? ORDER BY rowid DESC LIMIT 1`, account).Scan(&status, &unlimitedApplied, &freeApplied, &offline, &paygOverflow, &bound)
 	switch {
 	case err == sql.ErrNoRows:
 	case err != nil:
@@ -1437,6 +1437,8 @@ func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now tim
 		routedHold = "free_offline"
 	case status == "active" && freeApplied == 1:
 		routedHold = "free_active"
+	case status == "active" && paygOverflow == 1:
+		routedHold = "overflow_active"
 	case status == "active":
 		routedHold = "paid_active"
 	default:
@@ -1473,6 +1475,18 @@ SELECT COUNT(*) FROM seller_earnings se JOIN routed_billing_charges c ON c.charg
 		"restored_units":      int(restoredUnits),
 	}
 	out["stripe_fee_units"], out["stripe_live_fee_units"] = int(stripeFeeRows), int(stripeLiveRows)
+	busy, err := store.UnlimitedBusySettingsFor(ctx, account)
+	if err != nil {
+		t.Fatalf("UnlimitedBusySettingsFor: %v", err)
+	}
+	optIn := "off"
+	if busy.BusyBehavior == UnlimitedBusyPaygOverflow {
+		optIn = "slots"
+		if busy.SlowLaneOverflow {
+			optIn = "slots_and_slow_lane"
+		}
+	}
+	out["overflow_opt_in"] = optIn
 	return out
 }
 
@@ -1561,6 +1575,60 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 	step("CloseRoutedPaidHoldSellerServed", t3, nil)
 
 	step("ExpireUnlimitedPeriod", now.Add(PlanDuration+time.Hour), nil)
+	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
+}
+
+// TestGoldenDBTrace_UnlimitedPlanPaygOverflow records real SQLite writes of a
+// PAYG overflow (SPEC-005 Appendix I.17) against
+// golden/specs/unlimited-plan.spec.json: the account opts in, a covered
+// request arriving while the gateway's Unlimited slots are full is admitted
+// as an ordinary funded prepaid hold and closed once at its usage.
+func TestGoldenDBTrace_UnlimitedPlanPaygOverflow(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	account := "acct_golden_unl_ovf"
+	now := allowanceTestNow
+	var trace []goldenBillingTraceStep
+	cur := snapshotUnlimitedPlanDB(t, store, account, now)
+	step := func(act string, at time.Time, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", act, err)
+		}
+		after := snapshotUnlimitedPlanDB(t, store, account, at)
+		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
+		cur = after
+	}
+	seedAdditionalPrepaidDeposit(t, store, account, "unl-ovf-n1", UnlimitedPriceCredits, now)
+	step("CreditCryptoDeposit", now, nil)
+	seedAdditionalPrepaidDeposit(t, store, account, "unl-ovf-n2", UnlimitedPriceCredits, now)
+	step("CreditCryptoDeposit", now, nil)
+	_, err := store.SubscribeUnlimited(ctx, account, "golden-unl-ovf-1", now)
+	step("SubscribeUnlimited", now, err)
+	_, err = store.SetUnlimitedBusySettings(ctx, account, UnlimitedBusyPaygOverflow, false, now)
+	step("SetBusyBehaviorPaygOverflow", now, err)
+
+	t1 := now.Add(time.Minute)
+	h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: account, RequestID: "req_golden_unl_ovf_1", Model: UnlimitedModel, NormalizedModel: UnlimitedModel,
+		Funding: RoutedFundingAuto, MaxPromptTokens: 1_000, MaxOutputTokens: 1_000,
+		PromptRatePerMtok: 50_000, CompletionRateMtok: 250_000, GlobalMultiplierPPM: 1_000_000,
+		UnlimitedOverflow: true, UnlimitedSlotsFull: true, Now: t1,
+	})
+	if err == nil && (h.UnlimitedApplied || h.BoundCredits <= 0 || h.BillingMode != RoutedBillingModePaygOverflow) {
+		t.Fatalf("expected a funded PAYG overflow hold, got %+v", h)
+	}
+	step("AdmitRoutedPaygOverflowHold", t1, err)
+	c, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 100, CompletionTokens: 10, SettleReason: "completed", Now: t1})
+	if err == nil && c.GrossCredits <= 0 {
+		t.Fatalf("overflow close must charge: %+v", c)
+	}
+	step("CloseRoutedPaygOverflowHold", t1, err)
+	_, err = store.SetUnlimitedBusySettings(ctx, account, UnlimitedBusyWait, false, t1)
+	step("SetBusyBehaviorNoOverflow", t1, err)
 	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
 }
 

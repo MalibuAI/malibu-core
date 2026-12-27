@@ -119,6 +119,16 @@ type unlimitedHarness struct {
 	paceMs           int64
 	admits           int
 	revokedAfterPace bool
+	// busyBehavior is the busy_behavior the fake coordinator reports on
+	// Unlimited admits ("" = omit, as an older coordinator); admitHook, when
+	// set and returning a non-zero status, answers an admit instead;
+	// admitReqs records every admit request.
+	busyBehavior string
+	admitHook    func(req routedBillingAdmitRequest) (int, any)
+	admitReqs    []routedBillingAdmitRequest
+	// heldReqs are request ids that got a hold: like the coordinator, a
+	// later admit of the same request id is a 409 routed_hold_conflict.
+	heldReqs map[string]bool
 }
 
 func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness {
@@ -135,6 +145,32 @@ func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness
 			bound := int64(1000)
 			if unl {
 				bound = 0
+			}
+			e.mu.Lock()
+			e.admitReqs = append(e.admitReqs, req)
+			hook := e.admitHook
+			busyBehavior := e.busyBehavior
+			if e.heldReqs == nil {
+				e.heldReqs = map[string]bool{}
+			}
+			if e.heldReqs[req.RequestID] {
+				e.mu.Unlock()
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+					"type": "invalid_request_error", "code": "routed_hold_conflict", "message": "request_id already admitted",
+				}})
+				return
+			}
+			e.mu.Unlock()
+			if hook != nil {
+				if status, body := hook(req); status != 0 {
+					if status == http.StatusOK {
+						e.mu.Lock()
+						e.heldReqs[req.RequestID] = true
+						e.mu.Unlock()
+					}
+					writeJSON(w, status, body)
+					return
+				}
 			}
 			e.mu.Lock()
 			agents := e.agents
@@ -160,10 +196,14 @@ func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness
 				}})
 				return
 			}
+			e.mu.Lock()
+			e.heldReqs[req.RequestID] = true
+			e.mu.Unlock()
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
 				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: bound, UnlimitedApplied: unl,
 				UnlimitedAgents: agents, UnlimitedLane: unlimitedLaneFor(unl), UnlimitedDailyResetMs: unlimitedResetFor(unl),
+				BusyBehavior: busyBehaviorFor(unl, busyBehavior),
 			})
 		case routedBillingClosePath:
 			var req routedBillingCloseRequest
@@ -223,6 +263,13 @@ func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness
 	e.h = h
 	e.key = createAccountAndKey(t, store, cfg, "acct_unlimited")
 	return e
+}
+
+func busyBehaviorFor(unl bool, b string) string {
+	if !unl {
+		return ""
+	}
+	return b
 }
 
 func (e *unlimitedHarness) do(model, content string, headers map[string]string) *httptest.ResponseRecorder {

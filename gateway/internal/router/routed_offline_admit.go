@@ -789,9 +789,38 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 	if req.AccountID == "" || !cfg.Enabled {
 		return
 	}
+	if err == nil && isPaygOverflowAdmit(resp) {
+		// A PAYG overflow answer never feeds the offline snapshot (offline
+		// admission must never learn a covered model as a prepaid one), but
+		// it spends prepaid balance the snapshot does not know about: stop
+		// prepaid offline admission until a fresh eligible answer. The
+		// Unlimited and free classes are unchanged.
+		st.mu.Lock()
+		if snap := st.snapshots[req.AccountID]; snap != nil {
+			if mark != nil {
+				snap.applied = max(snap.applied, mark.seq)
+			}
+			snap.prepaidAt = time.Time{}
+		}
+		st.mu.Unlock()
+		return
+	}
 	if err != nil {
 		if err.RawStatus >= 400 && err.RawStatus < 500 {
 			st.clearOnRefusal(req.AccountID, err.RawCode, s.now(), mark)
+		}
+		if err.OverflowDeclined {
+			// The busy refusal stands for a balance or key-budget refusal of
+			// the PAYG overflow: stop prepaid offline admission as a balance
+			// refusal would.
+			st.mu.Lock()
+			if snap := st.snapshots[req.AccountID]; snap != nil {
+				if mark != nil {
+					snap.applied = max(snap.applied, mark.seq)
+				}
+				snap.prepaidAt = time.Time{}
+			}
+			st.mu.Unlock()
 		}
 		return
 	}
@@ -1013,6 +1042,8 @@ func (s *Server) routedOfflineJournalHasRoom() bool {
 // admit answer is used by the unchanged dispatch flow; its close goes to the
 // journal.
 func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *routedBillingHTTPError, callerRefusal string) (routedBillingAdmitResponse, bool) {
+	// PAYG overflow is an online coordinator decision only.
+	req.UnlimitedOverflow, req.UnlimitedSlotsFull = false, false
 	cfg := s.offlineAdmitConfig()
 	if !cfg.Enabled || !routedOfflineTrigger(admitErr) {
 		return routedBillingAdmitResponse{}, false

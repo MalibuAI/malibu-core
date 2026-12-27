@@ -210,7 +210,18 @@ type RoutedHoldAdmission struct {
 	// (fail-closed) so older gateways, bare wallets, and instant_email
 	// accounts never gain test_drive access.
 	AccountVerified bool
-	Now             time.Time
+	// UnlimitedOverflow says the request carries no X-Wait-For-Slot header,
+	// so the account's busy behavior (unlimited_busy_settings) decides a
+	// covered request refused for busy slots or slow-lane pacing: with
+	// payg_overflow it is admitted as an ordinary prepaid hold instead
+	// (SPEC-005 Appendix I.17). The account setting is authoritative: the flag
+	// alone never overflows a request.
+	UnlimitedOverflow bool
+	// UnlimitedSlotsFull says every Unlimited slot the gateway runs for the
+	// account is taken; with UnlimitedOverflow and payg_overflow it
+	// overflows a covered request the coordinator would admit under the plan.
+	UnlimitedSlotsFull bool
+	Now                time.Time
 }
 
 type RoutedHold struct {
@@ -253,6 +264,14 @@ type RoutedHold struct {
 	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers; not stored.
 	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// BillingMode is RoutedBillingModePaygOverflow on a prepaid hold that an
+	// Unlimited subscriber's busy slots or slow lane overflowed onto PAYG
+	// credits (routed_holds.payg_overflow), else "".
+	BillingMode string `json:"billing_mode,omitempty"`
+	// UnlimitedBusyBehavior is the account's busy behavior, reported on an
+	// Unlimited or overflow admit for the gateway's account default; not
+	// stored on the hold.
+	UnlimitedBusyBehavior string `json:"-"`
 	// FreeAccessApplied marks a free access hold (free_access.*): bound 0,
 	// settled at 0 credits with no seller attribution.
 	FreeAccessApplied bool `json:"free_access_applied,omitempty"`
@@ -424,6 +443,7 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		{"routed_billing_charges", "video_visual_tokens_deducted", `ALTER TABLE routed_billing_charges ADD COLUMN video_visual_tokens_deducted INTEGER NOT NULL DEFAULT 0 CHECK(video_visual_tokens_deducted >= 0)`},
 		{"routed_holds", "unlimited_applied", `ALTER TABLE routed_holds ADD COLUMN unlimited_applied INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_applied IN (0,1))`},
 		{"routed_holds", "unlimited_provisional_units", `ALTER TABLE routed_holds ADD COLUMN unlimited_provisional_units INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_provisional_units >= 0)`},
+		{"routed_holds", "payg_overflow", `ALTER TABLE routed_holds ADD COLUMN payg_overflow INTEGER NOT NULL DEFAULT 0 CHECK(payg_overflow IN (0,1) AND (payg_overflow = 0 OR unlimited_applied = 0))`},
 		{"routed_billing_charges", "unlimited_applied", `ALTER TABLE routed_billing_charges ADD COLUMN unlimited_applied INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_applied IN (0,1))`},
 		{"routed_holds", "offline", `ALTER TABLE routed_holds ADD COLUMN offline INTEGER NOT NULL DEFAULT 0 CHECK(offline IN (0,1))`},
 		{"routed_holds", "offline_admitted_at", `ALTER TABLE routed_holds ADD COLUMN offline_admitted_at TEXT NOT NULL DEFAULT ''`},
@@ -835,7 +855,12 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 
 	var out RoutedHold
 	var alertEnqueued bool
+	// overflowCause is the covered-request refusal (busy slots or slow-lane
+	// pacing) a PAYG overflow admission replaced; set only while one runs.
+	var overflowCause error
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		overflowCause = nil
+		in := in
 		var ka keyAdmission
 		_, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID)
 		if err != nil {
@@ -876,11 +901,41 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		// needs no balance and settles at 0 credits. An explicit allowance
 		// request keeps its own lane.
 		var unlimited UnlimitedAdmit
+		var busy UnlimitedBusySettings
+		paygOverflow := false
 		unlimitedCfg := s.unlimitedPlanConfig()
 		if in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
-			unlimited, err = admitUnlimitedCheckTx(ctx, conn, unlimitedCfg, in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
-			if err != nil {
-				return err
+			var uerr error
+			unlimited, uerr = admitUnlimitedCheckTx(ctx, conn, unlimitedCfg, in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
+			var paceErr *UnlimitedPaceError
+			slotsBusy := errors.Is(uerr, ErrUnlimitedSlotsBusy)
+			if uerr != nil && !slotsBusy && !errors.As(uerr, &paceErr) {
+				return uerr
+			}
+			if uerr != nil || unlimited.Applied {
+				if busy, err = unlimitedBusySettingsTx(ctx, conn, in.AccountID); err != nil {
+					return err
+				}
+			}
+			switch {
+			case uerr != nil:
+				// Busy slots or slow-lane pacing: the account's busy
+				// behavior decides whether a request without
+				// X-Wait-For-Slot overflows onto PAYG.
+				if !in.UnlimitedOverflow || !busy.overflowFor(slotsBusy) {
+					return &UnlimitedBusyError{Cause: uerr, BusyBehavior: busy.BusyBehavior}
+				}
+				overflowCause, paygOverflow = uerr, true
+			case unlimited.Applied && in.UnlimitedOverflow && in.UnlimitedSlotsFull && busy.overflowFor(true):
+				// The gateway's slots for the account are all taken.
+				overflowCause, paygOverflow = ErrUnlimitedSlotsBusy, true
+			}
+			if paygOverflow {
+				// An ordinary prepaid admission from here on: no Unlimited
+				// hold, so nothing below counts toward the plan, and only
+				// the credit balance (never stake allowance) funds it.
+				unlimited = UnlimitedAdmit{}
+				in.Funding = RoutedFundingPrepaid
 			}
 		}
 		unlimitedApplied, unlimitedAgents := unlimited.Applied, unlimited.Agents
@@ -1222,19 +1277,28 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			unlimitedAppliedInt = 1
 			unlimitedProvisional = max(unlimited.ProvisionalUnits, 0)
 		}
+		paygOverflowInt := 0
+		billingMode := ""
+		if paygOverflow {
+			if unlimitedApplied || chosenFunding != RoutedFundingPrepaid || effectiveBound <= 0 {
+				// Unreachable: an overflow is a funded prepaid hold.
+				return fmt.Errorf("%w: payg overflow must be a funded prepaid hold", ErrRoutedInvalid)
+			}
+			paygOverflowInt, billingMode = 1, RoutedBillingModePaygOverflow
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, member_discount_bps, unlimited_applied, unlimited_provisional_units,
+    wholesale_applied, member_discount_bps, unlimited_applied, unlimited_provisional_units, payg_overflow,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
     prompt_cache_write_ppm, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
 			in.MaxPromptTokens, effectiveMaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
-			wholesaleAppliedInt, memberDiscountBps, unlimitedAppliedInt, unlimitedProvisional,
+			wholesaleAppliedInt, memberDiscountBps, unlimitedAppliedInt, unlimitedProvisional, paygOverflowInt,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
 			in.PromptCacheWritePPM, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
@@ -1254,7 +1318,9 @@ INSERT INTO routed_holds (
 			offlineEligible = true
 			unlimitedOfflineUnits = unlimited.OfflineUnits
 			unlimitedInputWeightPPM = max(unlimitedCfg.FairUseInputWeightPPM, 0)
-		} else if prepaidLane && chosenFunding == RoutedFundingPrepaid {
+		} else if prepaidLane && chosenFunding == RoutedFundingPrepaid && !paygOverflow {
+			// An overflow hold is never offline-eligible: offline admission
+			// must not learn a covered model as a prepaid one.
 			prepaidAvailableAfter = max(prepaidBal.USDCAvailable()-max(effectiveBound-promoBound, 0), 0)
 			if s.routedLateAdmitEnabled.Load() && routedOfflineEligibleShape(prepaidBal, unlimitedApplied, in.Model) {
 				usdcFree, err := routedOfflineUSDCFreeTx(ctx, conn, in.AccountID, prepaidBal)
@@ -1290,6 +1356,7 @@ INSERT INTO routed_holds (
 			UnlimitedAgents:             unlimitedAgents,
 			UnlimitedLane:               unlimited.Lane,
 			UnlimitedDailyResetMs:       unlimited.DailyResetMs,
+			BillingMode:                 billingMode,
 			VideoPricingMode:            in.VideoPricingMode,
 			VideoMaxUnits:               in.VideoMaxUnits,
 			VideoUnitRate:               in.VideoUnitRate,
@@ -1304,12 +1371,20 @@ INSERT INTO routed_holds (
 			Status:                      "active",
 			CreatedAt:                   createdAt,
 		}
+		if unlimitedApplied || paygOverflow {
+			out.UnlimitedBusyBehavior = busy.BusyBehavior
+		}
 		return nil
 	})
 	if err == nil && alertEnqueued {
 		s.notifyKeySpendAlert()
 	}
 	s.alertOnKeyBudgetReached(ctx, err, in.AccountID, in.KeyID, in.Now)
+	if err != nil && overflowCause != nil && isUnlimitedOverflowFundingRefusal(err) {
+		// The overflow could not be funded: refuse as the covered request
+		// would have been refused (429), never with a billing error.
+		err = &UnlimitedBusyError{Cause: overflowCause, BusyBehavior: UnlimitedBusyPaygOverflow, OverflowDeclined: true}
+	}
 	return out, err
 }
 

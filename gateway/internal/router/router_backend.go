@@ -1189,6 +1189,13 @@ type routedBillingAdmitRequest struct {
 	// not know the field refuses the body, so such a request is never
 	// admitted at the plain input rate. Never sent offline.
 	CacheWrite bool `json:"cache_write,omitempty"`
+	// UnlimitedOverflow asks the coordinator to apply the account's
+	// payg_overflow busy behavior (sent only for a request without
+	// X-Wait-For-Slot whose account reported payg_overflow), and
+	// UnlimitedSlotsFull says this gateway's Unlimited slots for the
+	// account are all taken (unlimited_busy_behavior.go). Never sent offline.
+	UnlimitedOverflow  bool `json:"unlimited_overflow,omitempty"`
+	UnlimitedSlotsFull bool `json:"unlimited_slots_full,omitempty"`
 }
 
 type routedBillingAdmitResponse struct {
@@ -1219,6 +1226,12 @@ type routedBillingAdmitResponse struct {
 	// response headers (absent from an older coordinator).
 	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// BillingMode is "payg_overflow" on a prepaid hold an Unlimited
+	// subscriber's busy slots or slow lane overflowed onto PAYG credits;
+	// BusyBehavior is the account's Unlimited busy behavior on an Unlimited
+	// or overflow admit (both absent from an older coordinator).
+	BillingMode  string `json:"billing_mode,omitempty"`
+	BusyBehavior string `json:"busy_behavior,omitempty"`
 	// FreeAccessApplied is the coordinator's confirmation of a zero-bound
 	// free access hold.
 	FreeAccessApplied         bool   `json:"free_access_applied,omitempty"`
@@ -1386,6 +1399,12 @@ type routedBillingHTTPError struct {
 	// classification on plan_slow_lane_paced (logs/busy-retry only; never
 	// emitted in buyer-facing responses).
 	PaceReason string
+	// BusyBehavior is the account's Unlimited busy behavior reported on a
+	// plan_slots_busy or plan_slow_lane_paced refusal, and OverflowDeclined
+	// says a PAYG overflow was tried and the balance could not cover it (the
+	// request is refused at once, never held). Internal only.
+	BusyBehavior     string
+	OverflowDeclined bool
 	// Unclampable marks an internal 402 refusal where retrying with
 	// ClampOutputTokens=true cannot succeed (no prepaid row, zero available,
 	// Stripe-blocked, or legacy routed_model_billing_unsupported).
@@ -1780,6 +1799,10 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			RetryAfterMs int64  `json:"retry_after_ms"`
 			PaceReason   string `json:"pace_reason"`
 			Unclampable  bool   `json:"unclampable"`
+			// busy_behavior and overflow_declined ride on plan_slots_busy
+			// and plan_slow_lane_paced (internal wire only).
+			BusyBehavior     string `json:"busy_behavior"`
+			OverflowDeclined bool   `json:"overflow_declined"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(call.body, &env)
@@ -1792,7 +1815,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			ms = 3_600_000
 		}
 		wait := time.Duration(ms) * time.Millisecond
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait, PaceReason: normalizeInternalPaceReason(env.Error.PaceReason)}
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait, PaceReason: normalizeInternalPaceReason(env.Error.PaceReason),
+			BusyBehavior: normalizeUnlimitedBusyBehavior(env.Error.BusyBehavior), OverflowDeclined: env.Error.OverflowDeclined}
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
@@ -1809,7 +1833,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		st, typ, code, msg := buyerBalanceRefusal("insufficient_balance", "this request")
 		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg, RawStatus: call.status, RawCode: env.Error.Code, Unclampable: true}
 	case "plan_slots_busy":
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "All Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code}
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "All Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code,
+			BusyBehavior: normalizeUnlimitedBusyBehavior(env.Error.BusyBehavior), OverflowDeclined: env.Error.OverflowDeclined}
 	case "routed_hold_conflict":
 		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_not_found":
@@ -4304,7 +4329,32 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		AccountVerified:      accountVerified,
 		CacheWrite:           routedRequestMayWritePromptCache(modelCfg, targets, nativeHints, routedCacheSalt(cacheKey)),
 	}
+	// preUnlimitedRelease is a gateway Unlimited slot taken before the
+	// admit for an account that opted in to PAYG overflow; the Unlimited
+	// branch below uses it instead of acquiring (and possibly waiting for)
+	// one. Released on every other exit.
+	var preUnlimitedRelease func()
+	var preUnlimitedRemaining int
+	defer func() {
+		if preUnlimitedRelease != nil {
+			preUnlimitedRelease()
+		}
+	}()
+	// Video input is never admitted under the plan: take no slot for it.
+	if !spillover && !freeAccess && !hasVideoParts && videoMeter == nil {
+		admitReq.UnlimitedOverflow, admitReq.UnlimitedSlotsFull, preUnlimitedRelease, preUnlimitedRemaining = s.unlimitedOverflowAdmit(r, subject.AccountID, modelCfg.ID)
+	}
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	if admitErr != nil && admitReq.UnlimitedOverflow && admitErr.RawStatus == http.StatusBadRequest && admitErr.RawCode == "invalid_request_body" {
+		// A coordinator that predates PAYG overflow (a rollback while this
+		// gateway still caches payg_overflow) decodes admit strictly and
+		// refuses the fields: admit again without them. Stripped first, as
+		// the newest fields, so an older coordinator's other compat
+		// retries (cache_write) are not taken for nothing.
+		admitReq.UnlimitedOverflow, admitReq.UnlimitedSlotsFull = false, false
+		admitReq.HoldID = s.routedOfflineAdmitHoldID()
+		admitResp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	}
 	// dropPromptCacheBreakpoints rebuilds the primary body without any
 	// cache_control (and later attempts follow promptCacheWriteOff), for a
 	// request whose hold carries no cache-write rate.
@@ -4347,13 +4397,30 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		admitReq.HoldID = s.routedOfflineAdmitHoldID()
 		admitResp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
 	}
+	s.noteUnlimitedBusyFromAdmit(subject.AccountID, admitResp, admitErr)
+	if !spillover && !freeAccess && shouldReadmitForOverflow(r, admitReq, admitErr) {
+		// The account opted in to PAYG overflow but this request went
+		// without the flag (no cached setting yet): the busy or paced
+		// refusal wrote no hold, so admit the same request again asking
+		// for the overflow.
+		admitReq.UnlimitedOverflow, admitReq.UnlimitedSlotsFull = true, false
+		admitReq.HoldID = s.routedOfflineAdmitHoldID()
+		admitResp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+		s.noteUnlimitedBusyFromAdmit(subject.AccountID, admitResp, admitErr)
+	}
+	if preUnlimitedRelease != nil && (admitErr != nil || !admitResp.UnlimitedApplied) {
+		// Not a plan admit (refused, paced, or billed): give the slot
+		// taken before the admit back now.
+		preUnlimitedRelease()
+		preUnlimitedRelease = nil
+	}
 	// paceReleasedLease is set when the slow-lane wait gave the general
 	// routed lease back; a request that is then admitted as a normal billed
 	// request must win it again before dispatch (non-Unlimited branch below).
 	var paceReleasedLease bool
 	var paceTrace unlimitedPaceTrace
 	var earlySSE *earlySSEHold
-	if !spillover && fallbackAttemptLedgerFrom(r) == nil && admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
+	if !spillover && fallbackAttemptLedgerFrom(r) == nil && admitErr != nil && admitErr.Code == "plan_slow_lane_paced" && !admitErr.OverflowDeclined {
 		// Unlimited slow lane: the coordinator refused with no hold and
 		// said when the next request is admitted. Hold the request that
 		// long (bounded) instead of failing it, so agents slow down rather
@@ -4368,7 +4435,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// Never for a privacy-class or relay-blind request: the routed lane
 		// refuses those before admission, and a privacy stream may carry no
 		// SSE comment line (SPEC-049 §4.8) even if that ever changed.
-		if chat.Stream && waitForUnlimitedSlot(r) && !hasNonEmptyHeaderValue(r.Header, privacyClassHeader) && relayBlindExecutionFor(r) == nil {
+		if chat.Stream && waitForUnlimitedSlotWith(r, admitErr.BusyBehavior) && !hasNonEmptyHeaderValue(r.Header, privacyClassHeader) && relayBlindExecutionFor(r) == nil {
 			earlySSE = newEarlySSEHold(r.Context(), w)
 			defer earlySSE.stop()
 		}
@@ -4781,6 +4848,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	if earlySSE == nil || !earlySSE.isCommitted() {
 		setUnlimitedLaneHeaders(w.Header(), admitResp)
+		setBillingModeHeader(w.Header(), admitResp)
 	}
 	// Unlimited Plan: release the general routed concurrency lease BEFORE
 	// waiting for an Unlimited slot so waiting never pins globalSem/modelSem
@@ -4801,7 +4869,21 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		unlimitedLimit := unlimitedSlotLimit(admitResp.UnlimitedAgents)
-		releaseUnlimited, unlimitedRemaining, ok := s.unlimitedSlots.acquireWithRemaining(r.Context(), subject.AccountID, unlimitedLimit, waitForUnlimitedSlot(r), s.modelSlotWait)
+		var releaseUnlimited func()
+		var unlimitedRemaining int
+		var ok bool
+		if preUnlimitedRelease != nil && s.unlimitedSlots.inFlight(subject.AccountID) > unlimitedLimit {
+			// Taken under a cached seat count above the admit's (seats
+			// were removed): give it back and acquire under the admit's.
+			preUnlimitedRelease()
+			preUnlimitedRelease = nil
+		}
+		if preUnlimitedRelease != nil {
+			releaseUnlimited, unlimitedRemaining, ok = preUnlimitedRelease, min(preUnlimitedRemaining, max(0, unlimitedLimit-s.unlimitedSlots.inFlight(subject.AccountID))), true
+			preUnlimitedRelease = nil
+		} else {
+			releaseUnlimited, unlimitedRemaining, ok = s.unlimitedSlots.acquireWithRemaining(r.Context(), subject.AccountID, unlimitedLimit, waitForUnlimitedSlotWith(r, admitResp.BusyBehavior), s.modelSlotWait)
+		}
 		if !ok {
 			closeHold(0, 0, 0, false, "unlimited_slots_busy")
 			if r.Context().Err() != nil {
@@ -4851,10 +4933,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		defer releaseGlobalModel()
 		r = r.WithContext(withUnlimitedTrafficClass(r.Context()))
 	} else {
-		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+		// A PAYG overflow admit is an ordinary billed request, but the
+		// account stays entitled to the plan on the model: keep the
+		// positive mark so its next covered requests still probe admission.
+		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, isPaygOverflowAdmit(admitResp))
 		if probedPastAcctCap {
 			releaseSlot()
 			closeHold(0, 0, 0, false, "account_concurrency_exceeded")
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				// Nothing is billed: drop the overflow label.
+				w.Header().Del(billingModeHeader)
+			}
 			if r.Context().Err() != nil {
 				if earlySSE != nil && earlySSE.isCommitted() {
 					earlySSE.markDisconnected()

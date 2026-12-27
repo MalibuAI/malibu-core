@@ -315,7 +315,7 @@ state: an operator change through `/admin/kill-switch` is persisted in
 setting for wallet sign-in (`/v1/auth/wallet/challenge` + `/verify`) in
 `gateway/internal/config`.
 
-### Relay video buyer reference (prod and standby)
+## Relay video buyer reference (prod and standby)
 
 The prod and standby gateways take two optional values (`${NAME:-}`,
 SPEC-006-R033 item 13). Both names must ALWAYS be in `.env.prod` (empty is

@@ -437,6 +437,42 @@ export function createPoolWorker(deps = {}) {
     return { id: msg.id, ok: true, payer: pair.address };
   }
 
+  async function handlePrewarm(msg) {
+    if (!initialized) {
+      throw new PoolStopError("unavailable", "pool worker is not initialized", false);
+    }
+    await reapExpired();
+    const key = sessionKey(msg.model, msg.miner);
+    let entry = sessions.get(key);
+    const cutoff = now() - cfg.idleTtlMs;
+    if (
+      entry &&
+      entry.endpoint === msg.endpoint &&
+      entry.lastUsedAt > cutoff &&
+      entry.turns < cfg.maxTurnsPerSession
+    ) {
+      return {
+        id: msg.id,
+        ok: true,
+        reused: true,
+        session_turns: entry.turns,
+        pool_active_sessions: sessions.size,
+      };
+    }
+    if (entry) {
+      await closeEntry(key);
+    }
+    await evictLRUIfFull();
+    entry = await openPooledSession(msg);
+    return {
+      id: msg.id,
+      ok: true,
+      reused: false,
+      session_turns: entry.turns,
+      pool_active_sessions: sessions.size,
+    };
+  }
+
   async function handleTurn(msg) {
     if (!initialized) {
       throw new PoolStopError("unavailable", "pool worker is not initialized", false);
@@ -586,6 +622,8 @@ export function createPoolWorker(deps = {}) {
       switch (msg.op) {
         case "init":
           return await handleInit(msg);
+        case "prewarm":
+          return await handlePrewarm(msg);
         case "turn":
           return await handleTurn(msg);
         case "cancel":

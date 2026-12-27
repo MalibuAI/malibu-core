@@ -31,6 +31,14 @@ type PooledSessionRunner interface {
 	Close(ctx context.Context) error
 }
 
+// PrewarmablePoolRunner extends PooledSessionRunner with background session
+// pre-opening and cooperative idle reaping.
+type PrewarmablePoolRunner interface {
+	PooledSessionRunner
+	Prewarm(ctx context.Context, cand Candidate) error
+	ReapExpired(ctx context.Context) error
+}
+
 type poolWorkerInitConfig struct {
 	Network               string            `json:"network"`
 	RPCURL                string            `json:"rpcUrl"`
@@ -701,6 +709,113 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	}, nil
 }
 
+// Prewarm opens (or confirms an existing healthy) pooled LongSession for cand
+// without sending an inference turn.
+func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
+	if err := p.ensureWorker(ctx); err != nil {
+		if ctx.Err() != nil {
+			return &SessionError{
+				Code:          "timeout",
+				Message:       "FLOP pooled session prewarm timed out",
+				HTTPStatus:    http.StatusGatewayTimeout,
+				FailoverMiner: true,
+			}
+		}
+		var se *SessionError
+		if errors.As(err, &se) {
+			return se
+		}
+		return &SessionError{
+			Code:          "unavailable",
+			Message:       "FLOP pool worker failed to start",
+			HTTPStatus:    http.StatusBadGateway,
+			FailoverMiner: true,
+		}
+	}
+
+	key := poolKey(cand.Model, cand.Miner)
+	resp, err := p.exchange(ctx, poolWorkerRequest{
+		ID:          p.seq.Add(1),
+		Op:          "prewarm",
+		Miner:       cand.Miner,
+		Endpoint:    cand.Endpoint,
+		Model:       cand.Model,
+		EscrowFLOP:  cand.EffectiveEscrowFLOP,
+		MaxTokens:   cand.MaxTokens,
+		SignedOffer: cand.SignedOffer,
+	})
+	if err != nil {
+		p.deleteActive(key)
+		if ctx.Err() != nil {
+			return &SessionError{
+				Code:          "timeout",
+				Message:       "FLOP pooled session prewarm timed out",
+				HTTPStatus:    http.StatusGatewayTimeout,
+				FailoverMiner: true,
+			}
+		}
+		return &SessionError{
+			Code:          "unavailable",
+			Message:       "FLOP pool worker disconnected during prewarm",
+			HTTPStatus:    http.StatusBadGateway,
+			FailoverMiner: true,
+		}
+	}
+	if !resp.OK {
+		p.deleteActive(key)
+		return mapRunnerError(runnerOutputEnvelope{
+			Code:                 resp.Code,
+			Message:              resp.Message,
+			FailoverMiner:        resp.FailoverMiner,
+			ChannelID:            resp.ChannelID,
+			RefundableAfterBlock: resp.RefundableAfterBlock,
+		})
+	}
+
+	trackedCand := cand
+	trackedCand.SignedOffer = nil
+	p.activeMu.Lock()
+	existing, hasExisting := p.active[key]
+	lastUsed := p.nowFunc()
+	if resp.Reused && hasExisting && existing.candidate.Endpoint == trackedCand.Endpoint {
+		lastUsed = existing.lastUsed
+	}
+	p.active[key] = trackedPooledSession{
+		candidate: trackedCand,
+		turns:     resp.SessionTurns,
+		lastUsed:  lastUsed,
+	}
+	p.activeMu.Unlock()
+	return nil
+}
+
+// ReapExpired prunes locally expired entries and triggers cooperative idle
+// reaping inside pool_worker.mjs if the worker process is running.
+func (p *PoolRunner) ReapExpired(ctx context.Context) error {
+	_ = p.ActiveSessions()
+	p.lifeMu.Lock()
+	running := p.cmd != nil && p.stdin != nil
+	p.lifeMu.Unlock()
+	if !running {
+		return nil
+	}
+	resp, err := p.exchange(ctx, poolWorkerRequest{
+		ID: p.seq.Add(1),
+		Op: "status",
+	})
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		return mapRunnerError(runnerOutputEnvelope{
+			Code:          resp.Code,
+			Message:       resp.Message,
+			FailoverMiner: resp.FailoverMiner,
+		})
+	}
+	return nil
+}
+
 // Evict cooperatively closes and removes a failed/bad pooled session.
 func (p *PoolRunner) Evict(ctx context.Context, model, miner string) error {
 	key := poolKey(model, miner)
@@ -755,3 +870,4 @@ func (p *PoolRunner) Close(ctx context.Context) error {
 }
 
 var _ PooledSessionRunner = (*PoolRunner)(nil)
+var _ PrewarmablePoolRunner = (*PoolRunner)(nil)

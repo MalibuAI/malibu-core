@@ -81,6 +81,12 @@ session:
     idle_ttl_s: 900
     max_turns_per_session: 20
     max_sessions: 3
+    # Optional background warm-pool pre-opener and periodic idle reaper.
+    # Leave prewarm_models empty (default) to disable background prewarming.
+    # prewarm_models:
+    #   - Qwen/Qwen3-14B
+    # prewarm_interval_s: 60
+    # prewarm_max_opens_per_hour: 4
 
 models:
   - id: Qwen/Qwen3-14B

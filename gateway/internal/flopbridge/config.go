@@ -159,18 +159,21 @@ type SessionConfig struct {
 // In production with pool.enabled: true, set journal_dir to a persistent owner-only
 // directory (the default os.TempDir() fallback may be wiped across reboots).
 type PoolConfig struct {
-	Enabled               bool    `yaml:"enabled"`
-	ScriptPath            string  `yaml:"script_path"`
-	JournalDir            string  `yaml:"journal_dir"`
-	IndexerURL            string  `yaml:"indexer_url"`
-	WindowSeconds         int     `yaml:"window_seconds"`
-	MinOfferWindowSeconds int     `yaml:"min_offer_window_seconds"`
-	MaxLockSeconds        int     `yaml:"max_lock_seconds"`
-	MaxChannelFLOP        float64 `yaml:"max_channel_flop"`
-	BudgetFLOP            float64 `yaml:"budget_flop"`
-	IdleTTLSeconds        int     `yaml:"idle_ttl_s"`
-	MaxTurnsPerSession    int     `yaml:"max_turns_per_session"`
-	MaxSessions           int     `yaml:"max_sessions"`
+	Enabled                bool     `yaml:"enabled"`
+	ScriptPath             string   `yaml:"script_path"`
+	JournalDir             string   `yaml:"journal_dir"`
+	IndexerURL             string   `yaml:"indexer_url"`
+	WindowSeconds          int      `yaml:"window_seconds"`
+	MinOfferWindowSeconds  int      `yaml:"min_offer_window_seconds"`
+	MaxLockSeconds         int      `yaml:"max_lock_seconds"`
+	MaxChannelFLOP         float64  `yaml:"max_channel_flop"`
+	BudgetFLOP             float64  `yaml:"budget_flop"`
+	IdleTTLSeconds         int      `yaml:"idle_ttl_s"`
+	MaxTurnsPerSession     int      `yaml:"max_turns_per_session"`
+	MaxSessions            int      `yaml:"max_sessions"`
+	PrewarmModels          []string `yaml:"prewarm_models"`
+	PrewarmIntervalSeconds int      `yaml:"prewarm_interval_s"`
+	PrewarmMaxOpensPerHour int      `yaml:"prewarm_max_opens_per_hour"`
 }
 
 // ModelConfig exposes an OpenAI model ID mapped to a canonical FLOP model ID.
@@ -235,16 +238,18 @@ func DefaultConfig() Config {
 			MaxAttempts:           2,
 			MaxQueueDepth:         8,
 			Pool: PoolConfig{
-				Enabled:               false,
-				JournalDir:            filepath.Join(os.TempDir(), "flop-bridge-journal"),
-				WindowSeconds:         1800,
-				MinOfferWindowSeconds: 600,
-				MaxLockSeconds:        14400,
-				MaxChannelFLOP:        10.0,
-				BudgetFLOP:            500.0,
-				IdleTTLSeconds:        900,
-				MaxTurnsPerSession:    20,
-				MaxSessions:           3,
+				Enabled:                false,
+				JournalDir:             filepath.Join(os.TempDir(), "flop-bridge-journal"),
+				WindowSeconds:          1800,
+				MinOfferWindowSeconds:  600,
+				MaxLockSeconds:         14400,
+				MaxChannelFLOP:         10.0,
+				BudgetFLOP:             500.0,
+				IdleTTLSeconds:         900,
+				MaxTurnsPerSession:     20,
+				MaxSessions:            3,
+				PrewarmIntervalSeconds: 60,
+				PrewarmMaxOpensPerHour: 4,
 			},
 		},
 		Models: []ModelConfig{
@@ -462,6 +467,12 @@ func (c *Config) ApplyDefaults() {
 	if c.Session.Pool.MaxSessions == 0 {
 		c.Session.Pool.MaxSessions = def.Session.Pool.MaxSessions
 	}
+	if c.Session.Pool.PrewarmIntervalSeconds == 0 {
+		c.Session.Pool.PrewarmIntervalSeconds = def.Session.Pool.PrewarmIntervalSeconds
+	}
+	if c.Session.Pool.PrewarmMaxOpensPerHour == 0 {
+		c.Session.Pool.PrewarmMaxOpensPerHour = def.Session.Pool.PrewarmMaxOpensPerHour
+	}
 	if len(c.Models) == 0 {
 		c.Models = append([]ModelConfig(nil), def.Models...)
 	}
@@ -658,6 +669,9 @@ func (c Config) validateSession() error {
 	if c.Session.MaxQueueDepth < 1 || c.Session.MaxQueueDepth > 128 {
 		return errors.New("session.max_queue_depth must be between 1 and 128")
 	}
+	if !c.Session.Pool.Enabled && len(c.Session.Pool.PrewarmModels) > 0 {
+		return errors.New("session.pool.prewarm_models requires session.pool.enabled: true")
+	}
 	if c.Session.Pool.Enabled {
 		p := c.Session.Pool
 		if rawIndexerURL := strings.TrimSpace(p.IndexerURL); rawIndexerURL != "" {
@@ -691,6 +705,22 @@ func (c Config) validateSession() error {
 		}
 		if p.MaxSessions < 1 || p.MaxSessions > 32 {
 			return errors.New("session.pool.max_sessions must be between 1 and 32")
+		}
+		if len(p.PrewarmModels) > 0 {
+			for i, raw := range p.PrewarmModels {
+				if strings.TrimSpace(raw) == "" {
+					return fmt.Errorf("session.pool.prewarm_models[%d] must be non-empty", i)
+				}
+				if _, ok := c.ResolveModel(raw); !ok {
+					return fmt.Errorf("session.pool.prewarm_models[%d] references unknown model %q", i, raw)
+				}
+			}
+			if p.PrewarmIntervalSeconds < 15 || p.PrewarmIntervalSeconds > 3600 {
+				return errors.New("session.pool.prewarm_interval_s must be between 15 and 3600")
+			}
+			if p.PrewarmMaxOpensPerHour < 1 || p.PrewarmMaxOpensPerHour > 30 {
+				return errors.New("session.pool.prewarm_max_opens_per_hour must be between 1 and 30")
+			}
 		}
 	}
 	return nil

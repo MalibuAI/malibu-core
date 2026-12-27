@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -61,6 +62,13 @@ type Server struct {
 	queue        *WalletQueue
 	logger       *log.Logger
 	mux          *http.ServeMux
+
+	prewarmMu     sync.Mutex
+	prewarmCancel context.CancelFunc
+	prewarmWG     sync.WaitGroup
+	prewarmNow    func() time.Time
+	prewarmDelay  time.Duration
+	prewarmOpens  []time.Time
 }
 
 // NewServer constructs a validated FLOP bridge HTTP handler. If runner is nil
@@ -103,10 +111,20 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 		queue:        NewWalletQueue(cfg.Session.MaxQueueDepth),
 		logger:       logger,
 		mux:          http.NewServeMux(),
+		prewarmNow:   time.Now,
+		prewarmDelay: 2 * time.Second,
 	}
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/models", s.handleModels)
 	s.mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
+		if prewarmer, ok := runner.(PrewarmablePoolRunner); ok {
+			ctx, cancel := context.WithCancel(context.Background())
+			s.prewarmCancel = cancel
+			s.prewarmWG.Add(1)
+			go s.runPrewarmer(ctx, prewarmer)
+		}
+	}
 	return s, nil
 }
 
@@ -115,12 +133,208 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-// Close gracefully shuts down any persistent session pool worker.
+// Close gracefully stops background prewarming and shuts down any persistent
+// session pool worker. Safe to call more than once.
 func (s *Server) Close(ctx context.Context) error {
+	s.prewarmMu.Lock()
+	cancel := s.prewarmCancel
+	s.prewarmCancel = nil
+	s.prewarmMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.prewarmWG.Wait()
 	if pool, ok := s.runner.(PooledSessionRunner); ok {
 		return pool.Close(ctx)
 	}
 	return nil
+}
+
+func (s *Server) getPrewarmDelay() time.Duration {
+	s.prewarmMu.Lock()
+	defer s.prewarmMu.Unlock()
+	return s.prewarmDelay
+}
+
+func (s *Server) prewarmNowLocked() time.Time {
+	if s.prewarmNow != nil {
+		return s.prewarmNow()
+	}
+	return time.Now()
+}
+
+func (s *Server) prunePrewarmOpensLocked(now time.Time) {
+	cutoff := now.Add(-time.Hour)
+	kept := s.prewarmOpens[:0]
+	for _, ts := range s.prewarmOpens {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	s.prewarmOpens = kept
+}
+
+func (s *Server) hasPrewarmCapacity() bool {
+	maxOpens := s.cfg.Session.Pool.PrewarmMaxOpensPerHour
+	if maxOpens <= 0 {
+		return false
+	}
+	s.prewarmMu.Lock()
+	defer s.prewarmMu.Unlock()
+	s.prunePrewarmOpensLocked(s.prewarmNowLocked())
+	return len(s.prewarmOpens) < maxOpens
+}
+
+func (s *Server) reservePrewarmOpen() bool {
+	maxOpens := s.cfg.Session.Pool.PrewarmMaxOpensPerHour
+	if maxOpens <= 0 {
+		return false
+	}
+	s.prewarmMu.Lock()
+	defer s.prewarmMu.Unlock()
+	now := s.prewarmNowLocked()
+	s.prunePrewarmOpensLocked(now)
+	if len(s.prewarmOpens) >= maxOpens {
+		return false
+	}
+	s.prewarmOpens = append(s.prewarmOpens, now)
+	return true
+}
+
+func (s *Server) dedupPrewarmModels() []string {
+	seen := make(map[string]struct{}, len(s.cfg.Session.Pool.PrewarmModels))
+	out := make([]string, 0, len(s.cfg.Session.Pool.PrewarmModels))
+	for _, raw := range s.cfg.Session.Pool.PrewarmModels {
+		m, ok := s.cfg.ResolveModel(raw)
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(m.UpstreamID))
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, m.UpstreamID)
+	}
+	return out
+}
+
+func (s *Server) runPrewarmer(ctx context.Context, prewarmer PrewarmablePoolRunner) {
+	defer s.prewarmWG.Done()
+	if delay := s.getPrewarmDelay(); delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	s.prewarmTick(ctx, prewarmer)
+
+	interval := time.Duration(s.cfg.Session.Pool.PrewarmIntervalSeconds) * time.Second
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.prewarmTick(ctx, prewarmer)
+		}
+	}
+}
+
+func (s *Server) prewarmTick(ctx context.Context, prewarmer PrewarmablePoolRunner) {
+	if ctx.Err() != nil {
+		return
+	}
+	release, ok := s.queue.TryAcquire()
+	if !ok {
+		return
+	}
+	defer release()
+
+	reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
+	if err := prewarmer.ReapExpired(reapCtx); err != nil && ctx.Err() == nil {
+		s.logger.Printf("flop-bridge prewarm reap error err=%v", err)
+	}
+	reapCancel()
+
+	openTimeout := s.cfg.Session.TimeoutSeconds
+	if openTimeout > 180 {
+		openTimeout = 180
+	}
+	if openTimeout <= 0 {
+		openTimeout = 60
+	}
+
+	for _, upstreamID := range s.dedupPrewarmModels() {
+		if ctx.Err() != nil {
+			return
+		}
+		if pooled, ok := prewarmer.LookupPooled(upstreamID); ok && s.selector.IsMinerEligible(ctx, pooled.Pubkey, nil) {
+			continue
+		}
+		if !s.hasPrewarmCapacity() {
+			s.logger.Printf("flop-bridge prewarm cap_reached model=%s limit=%d", upstreamID, s.cfg.Session.Pool.PrewarmMaxOpensPerHour)
+			return
+		}
+
+		tickCtx, tickCancel := context.WithTimeout(ctx, time.Duration(openTimeout)*time.Second)
+		cands, err := s.selector.SelectCandidates(tickCtx, upstreamID, s.cfg.Session.MaxTokens, nil, 2)
+		tickCancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.logger.Printf("flop-bridge prewarm select error model=%s err=%v", upstreamID, err)
+			continue
+		}
+
+		for _, cand := range cands {
+			if ctx.Err() != nil {
+				return
+			}
+			if !s.reservePrewarmOpen() {
+				s.logger.Printf("flop-bridge prewarm cap_reached model=%s limit=%d", upstreamID, s.cfg.Session.Pool.PrewarmMaxOpensPerHour)
+				return
+			}
+			openStarted := time.Now()
+			openCtx, openCancel := context.WithTimeout(ctx, time.Duration(openTimeout)*time.Second)
+			prewarmErr := prewarmer.Prewarm(openCtx, cand)
+			openCancel()
+			if prewarmErr == nil {
+				s.logger.Printf("flop-bridge prewarm ok model=%s miner=%s dur_ms=%d", upstreamID, cand.Miner, time.Since(openStarted).Milliseconds())
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			code := "prewarm_failed"
+			failover := true
+			var se *SessionError
+			if errors.As(prewarmErr, &se) {
+				if strings.TrimSpace(se.Code) != "" {
+					code = se.Code
+				}
+				failover = se.FailoverMiner
+			} else if errors.Is(prewarmErr, context.DeadlineExceeded) {
+				code = "timeout"
+			}
+			s.logger.Printf("flop-bridge prewarm error model=%s miner=%s code=%s dur_ms=%d", upstreamID, cand.Miner, code, time.Since(openStarted).Milliseconds())
+			if !failover {
+				break
+			}
+			s.selector.MarkBad(cand.Pubkey, code)
+		}
+	}
 }
 
 func (s *Server) authorize(r *http.Request) bool {

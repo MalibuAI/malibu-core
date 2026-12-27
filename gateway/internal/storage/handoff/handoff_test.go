@@ -1056,6 +1056,12 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 		t.Fatalf("post-handover linked lookup = %+v, %v", dev, err)
 	}
 
+	// Verify all sentinel error-plus-result calls below run over the peer wire
+	// (not locally) after handover.
+	if !p.h.HandedOver() {
+		t.Fatal("expected handoff to be handed over before wire error-plus-result checks")
+	}
+
 	// Duplicate token returns ErrAppFreeDuplicate with usage populated.
 	dupUsage, err := p.store.ReserveAppFreeMessage(ctx, resReq)
 	if !errors.Is(err, storage.ErrAppFreeDuplicate) || dupUsage.DeviceUsed != 1 || dupUsage.GlobalUsed != 1 {
@@ -1108,13 +1114,14 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 		t.Fatalf("newDB after giveback = %+v, %v", u, err)
 	}
 
-	// Reserve and settle a reached request to verify cost row updates on newDB.
+	// Reserve and settle a reached request to verify cost row updates on newDB,
+	// and replay the exact same reached settle to prove idempotency on (day, token).
 	reachedReq := resReq
 	reachedReq.Token = "afr-tok-4"
 	if _, err := p.store.ReserveAppFreeMessage(ctx, reachedReq); err != nil {
 		t.Fatalf("reserve reached: %v", err)
 	}
-	if err := p.store.SettleAppFreeMessage(ctx, storage.AppFreeSettle{
+	reachedSettle := storage.AppFreeSettle{
 		Day:              day,
 		Token:            "afr-tok-4",
 		DeviceKeyID:      "dev-guest-1",
@@ -1122,8 +1129,12 @@ func TestAppAttestFreeLaneThroughHandover(t *testing.T) {
 		Reached:          true,
 		PromptTokens:     123,
 		CompletionTokens: 45,
-	}); err != nil {
+	}
+	if err := p.store.SettleAppFreeMessage(ctx, reachedSettle); err != nil {
 		t.Fatalf("settle reached: %v", err)
+	}
+	if err := p.store.SettleAppFreeMessage(ctx, reachedSettle); err != nil {
+		t.Fatalf("settle reached replay: %v", err)
 	}
 	days, err := p.newDB.AppFreeSummary(ctx, 1, now)
 	if err != nil || len(days) != 1 || days[0].Requests != 1 || days[0].PromptTokens != 123 || days[0].CompletionTokens != 45 || days[0].GiveBacks != 2 {

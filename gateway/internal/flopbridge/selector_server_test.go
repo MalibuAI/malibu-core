@@ -1912,6 +1912,33 @@ func TestSelectorMailboxOfferFallbackHappyAndNoFallbackOn200Or500(t *testing.T) 
 			},
 			"minerSignature": "0x1234",
 		},
+		// Non-matching model -> reject
+		{
+			"offer": map[string]any{
+				"miner": minerAddr42, "model": "qwen/qwen3-8b", "modelHash": modelHash, "enclaveKey": enclaveKey,
+				"minEscrow": "100000000000000000", "maxDuration": "3600", "expiry": "9999999", "nonce": "81",
+				"precision": 1, "maxTurns": 16, "reattestEvery": 1, "capacityHint": 4, "feeProfile": 0,
+			},
+			"minerSignature": validSig,
+		},
+		// Zero expiry -> reject
+		{
+			"offer": map[string]any{
+				"miner": minerAddr42, "modelHash": modelHash, "enclaveKey": enclaveKey,
+				"minEscrow": "100000000000000000", "maxDuration": "3600", "expiry": "0", "nonce": "82",
+				"precision": 1, "maxTurns": 16, "reattestEvery": 1, "capacityHint": 4, "feeProfile": 0,
+			},
+			"minerSignature": validSig,
+		},
+		// Zero maxDuration -> reject
+		{
+			"offer": map[string]any{
+				"miner": minerAddr42, "modelHash": modelHash, "enclaveKey": enclaveKey,
+				"minEscrow": "100000000000000000", "maxDuration": "0", "expiry": "9999999", "nonce": "83",
+				"precision": 1, "maxTurns": 16, "reattestEvery": 1, "capacityHint": 4, "feeProfile": 0,
+			},
+			"minerSignature": validSig,
+		},
 		// Valid single-turn, lowest escrow (2 FLOP) -> wins when Pool.Enabled=false
 		{
 			"offer": map[string]any{
@@ -1997,5 +2024,129 @@ func TestSelectorMailboxOfferFallbackHappyAndNoFallbackOn200Or500(t *testing.T) 
 	}
 	if strings.Contains(poolSignedStr, "onChainFacts") || strings.Contains(poolSignedStr, "venue") {
 		t.Fatalf("expected wrapper fields stripped from pool SignedOffer: %s", poolSignedStr)
+	}
+}
+
+func TestSelectorMailboxOfferFallbackEdgeCases(t *testing.T) {
+	minerAddr, minerPub := syntheticSS58(t, 42, 161)
+	modelHash := testHex32("aa")
+	enclaveKey := testHex32("cc")
+	validSig := testHex64("dd")
+	maxWei, err := FlopDecimalToWei(10.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	direct503Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer direct503Srv.Close()
+
+	cand := Candidate{
+		Miner:               minerAddr,
+		Pubkey:              minerPub,
+		Endpoint:            direct503Srv.URL,
+		Model:               "qwen/qwen3-14b",
+		ModelHash:           modelHash,
+		EffectiveEscrowFLOP: 5.0,
+		MaxTokens:           2048,
+	}
+
+	// Direct transport error (closed server) must NOT fall back to mailbox.
+	var mailboxHits atomic.Int32
+	countingMailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mailboxHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer countingMailbox.Close()
+
+	closedDirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedDirectURL := closedDirect.URL
+	closedDirect.Close()
+
+	cfgClosedDirect := testBridgeConfig(t, "", "", nil, nil)
+	cfgClosedDirect.Session.OfferIndexerURL = countingMailbox.URL
+	selClosedDirect, err := NewSelector(cfgClosedDirect, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	candClosedDirect := cand
+	candClosedDirect.Endpoint = closedDirectURL
+	if _, ok := selClosedDirect.probeCandidateOffer(context.Background(), candClosedDirect, maxWei); ok {
+		t.Fatalf("expected closed direct server probe to fail")
+	}
+	if mailboxHits.Load() != 0 {
+		t.Fatalf("expected 0 mailbox hits on direct transport error, got %d", mailboxHits.Load())
+	}
+
+	// Mailbox non-200 status -> false.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+	cfgErr := testBridgeConfig(t, "", "", nil, nil)
+	cfgErr.Session.OfferIndexerURL = errSrv.URL
+	selErr, _ := NewSelector(cfgErr, NewSafeHTTPClient(5*time.Second, true))
+	if _, ok := selErr.probeCandidateOffer(context.Background(), cand, maxWei); ok {
+		t.Fatalf("expected mailbox 502 to fail")
+	}
+
+	// Mailbox empty data array -> false.
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	}))
+	defer emptySrv.Close()
+	cfgEmpty := testBridgeConfig(t, "", "", nil, nil)
+	cfgEmpty.Session.OfferIndexerURL = emptySrv.URL
+	selEmpty, _ := NewSelector(cfgEmpty, NewSafeHTTPClient(5*time.Second, true))
+	if _, ok := selEmpty.probeCandidateOffer(context.Background(), cand, maxWei); ok {
+		t.Fatalf("expected empty mailbox data to fail")
+	}
+
+	// Mailbox oversized body (> maxOfferBodyBytes) -> false.
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[],"pad":"` + strings.Repeat("x", maxOfferBodyBytes+64) + `"}`))
+	}))
+	defer bigSrv.Close()
+	cfgBig := testBridgeConfig(t, "", "", nil, nil)
+	cfgBig.Session.OfferIndexerURL = bigSrv.URL
+	selBig, _ := NewSelector(cfgBig, NewSafeHTTPClient(5*time.Second, true))
+	if _, ok := selBig.probeCandidateOffer(context.Background(), cand, maxWei); ok {
+		t.Fatalf("expected oversized mailbox body to fail")
+	}
+
+	// Mailbox transport error (closed server) -> false.
+	closedMailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedMailboxURL := closedMailbox.URL
+	closedMailbox.Close()
+	cfgClosedMB := testBridgeConfig(t, "", "", nil, nil)
+	cfgClosedMB.Session.OfferIndexerURL = closedMailboxURL
+	selClosedMB, _ := NewSelector(cfgClosedMB, NewSafeHTTPClient(5*time.Second, true))
+	if _, ok := selClosedMB.probeCandidateOffer(context.Background(), cand, maxWei); ok {
+		t.Fatalf("expected mailbox transport error to fail")
+	}
+
+	// All rows exceed maxEscrowWei -> false.
+	overCapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{
+					"offer": map[string]any{
+						"miner": minerAddr, "modelHash": modelHash, "enclaveKey": enclaveKey,
+						"minEscrow": "15000000000000000000", "maxDuration": "3600", "expiry": "9999999", "nonce": "1",
+						"precision": 1, "maxTurns": 4, "reattestEvery": 1, "capacityHint": 2, "feeProfile": 0,
+					},
+					"minerSignature": validSig,
+				},
+			},
+		})
+	}))
+	defer overCapSrv.Close()
+	cfgOverCap := testBridgeConfig(t, "", "", nil, nil)
+	cfgOverCap.Session.OfferIndexerURL = overCapSrv.URL
+	selOverCap, _ := NewSelector(cfgOverCap, NewSafeHTTPClient(5*time.Second, true))
+	if _, ok := selOverCap.probeCandidateOffer(context.Background(), cand, maxWei); ok {
+		t.Fatalf("expected over-cap mailbox rows to fail")
 	}
 }

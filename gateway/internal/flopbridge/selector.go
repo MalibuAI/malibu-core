@@ -1584,6 +1584,14 @@ func (s *Selector) probeMailboxOffer(ctx context.Context, cand Candidate, maxEsc
 	return cand, true
 }
 
+// validateMailboxOfferRow performs stateless pre-flight validation on a single
+// mailbox indexer row. Because Selector holds no Substrate RPC client, offer
+// fields that depend on live chain state — block-height expiry (`offer.expiry > block`),
+// `feeProfile`, `usedOfferNonces`, exact `modelHash` when the discovery source
+// omitted it, and cryptographic sr25519 verification of `minerSignature` against
+// `sessionOfferMessage(genesisHash, offer)` — are enforced downstream by the
+// Node runner (@flop-labs/sdk / bounded_runtime.mjs) and on-chain before any
+// funds are escrowed.
 func validateMailboxOfferRow(row mailboxOfferRow, cand Candidate, maxEscrowWei *big.Int) (validatedMailboxOffer, bool) {
 	offerTrimmed := bytes.TrimSpace(row.Offer)
 	if len(offerTrimmed) == 0 || offerTrimmed[0] != '{' {
@@ -1622,11 +1630,12 @@ func validateMailboxOfferRow(row mailboxOfferRow, cand Candidate, maxEscrowWei *
 	if err != nil || minEscrowWei.Cmp(maxEscrowWei) > 0 {
 		return validatedMailboxOffer{}, false
 	}
-	if _, err := ParseWeiString(string(parsed.MaxDuration)); err != nil {
+	maxDuration, err := ParseWeiString(string(parsed.MaxDuration))
+	if err != nil || maxDuration.Sign() <= 0 {
 		return validatedMailboxOffer{}, false
 	}
 	expiry, err := ParseWeiString(string(parsed.Expiry))
-	if err != nil {
+	if err != nil || expiry.Sign() <= 0 {
 		return validatedMailboxOffer{}, false
 	}
 	if _, err := ParseWeiString(string(parsed.Nonce)); err != nil {

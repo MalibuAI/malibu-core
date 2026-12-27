@@ -600,6 +600,8 @@ billing:
   # (docs/runbooks/catalog-release-decision-tree.md, "Moving a routed model
   # to billing.routed_rate_card"; step 2 in catalog v323). A row that still
   # has a rewards.rate_card row must be identical to it; rewards rows win.
+  # Hand-maintained canonical source (not generated output); deploy scripts
+  # read this file directly via scripts/ops/sync_routed_rate_card.py.
   routed_rate_card:
     anthropic/claude-fable-5.1:
       prompt_credits_per_mtok: 11200000

@@ -431,3 +431,13 @@ func TestFrameStructureJPEGScanHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestFrameStructurePNGChunkLengthLimit(t *testing.T) {
+	b := pngOfSize(t, 8, 8)
+	at := bytes.Index(b, []byte("IDAT")) - 4
+	huge := append([]byte(nil), b...)
+	binary.BigEndian.PutUint32(huge[at:at+4], 1<<31)
+	if _, _, _, ok := sniffOne(huge); ok {
+		t.Fatal("chunk length past 2^31-1 accepted")
+	}
+}

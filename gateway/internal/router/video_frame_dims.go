@@ -367,6 +367,9 @@ func pngDimensions(r *bufio.Reader) (width, height int, err error) {
 			return 0, 0, errFrameInvalid // cut before IEND
 		}
 		n := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		if n > 1<<31-1 { // PNG's own limit on a chunk length
+			return 0, 0, errFrameInvalid
+		}
 		typ := string(hdr[4:8])
 		switch {
 		case first && (typ != "IHDR" || n != 13):

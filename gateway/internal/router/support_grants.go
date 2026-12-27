@@ -46,7 +46,7 @@ type supportUnlimitedGrantReq struct {
 func (s *Server) supportGrantAuthorized(w http.ResponseWriter, r *http.Request) bool {
 	tok := strings.TrimSpace(s.cfg.Support.GrantToken)
 	if tok == "" || !operatorBearerAuthorized(r.Header, tok) {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Invalid support grant token")
+		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_operator_token", "Invalid support grant token")
 		return false
 	}
 	return true
@@ -96,7 +96,7 @@ func (s *Server) handleAdminSupportGrant(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if s.supportGrantLimits == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "rate_limiter_unavailable", "Support grant limiter unavailable")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "service_unavailable", "Support grant limiter unavailable")
 		return
 	}
 	decision := s.supportGrantLimits.allowPerMinute("support-grant|global", supportGrantLimitRPM, s.now())
@@ -125,7 +125,7 @@ func (s *Server) handleAdminSupportGrant(w http.ResponseWriter, r *http.Request,
 		req.Note = strings.TrimSpace(req.Note)
 		req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
 		if !supportGrantAccountIDRE.MatchString(req.AccountID) {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid account")
 			return
 		}
 		if req.AmountUSD < 1 || req.AmountUSD > supportGrantMaxCreditUSD || !validSupportGrantNote(req.Note) ||
@@ -145,7 +145,7 @@ func (s *Server) handleAdminSupportGrant(w http.ResponseWriter, r *http.Request,
 		req.Note = strings.TrimSpace(req.Note)
 		req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
 		if !supportGrantAccountIDRE.MatchString(req.AccountID) {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid account")
 			return
 		}
 		if !validSupportGrantNote(req.Note) || req.IdempotencyKey == "" || len(req.IdempotencyKey) > supportGrantUnlimMaxKey {
@@ -156,7 +156,7 @@ func (s *Server) handleAdminSupportGrant(w http.ResponseWriter, r *http.Request,
 		fwdBody, err = json.Marshal(req)
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "api_error", "encode_failed", "Could not encode request")
+		writeError(w, http.StatusInternalServerError, "api_error", "service_unavailable", "Could not encode request")
 		return
 	}
 

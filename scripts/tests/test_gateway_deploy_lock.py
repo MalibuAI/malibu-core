@@ -519,6 +519,7 @@ sleep 15
             ("bad_json", "{not json"),
             ("non_object", "[]"),
             ("oversized", "x" * 70000),
+            ("huge_int", '{"n": ' + ("9" * 5000) + "}"),
             (
                 "extreme_offset",
                 json.dumps(

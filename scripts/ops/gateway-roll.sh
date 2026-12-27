@@ -817,11 +817,14 @@ require_lock_wrapper_alive() {
   [[ -n "$malibu_lock_wrapper_pid" && "$in_switch_cleanup" != "true" ]] || return 0
   local live_ppid=""
   live_ppid="$(ps -o ppid= -p "$$" 2>/dev/null | tr -d '[:space:]')" || true
+  if [[ -z "$live_ppid" && -r "/proc/$$/status" ]]; then
+    live_ppid="$(awk '/^PPid:/{print $2; exit}' "/proc/$$/status" 2>/dev/null | tr -d '[:space:]')" || true
+  fi
   if [[ -z "$live_ppid" ]]; then
-    live_ppid="$(python3 -I -B -c 'import os; print(os.getppid())' 2>/dev/null)" || true
+    die "could not determine live parent PID for gateway deploy lock wrapper check (expected pid $malibu_lock_wrapper_pid); aborting before next mutation"
   fi
   if [[ "$live_ppid" != "$malibu_lock_wrapper_pid" ]]; then
-    die "gateway deploy lock wrapper (pid $malibu_lock_wrapper_pid) exited unexpectedly (current ppid=${live_ppid:-unknown}); aborting before next mutation"
+    die "gateway deploy lock wrapper (pid $malibu_lock_wrapper_pid) exited unexpectedly (current ppid=$live_ppid); aborting before next mutation"
   fi
 }
 
@@ -1482,6 +1485,7 @@ do_standby_promote_http() {
   # 330s gives 30s headroom over the gateway's 300s write deadline
   # (pause 30s + sync_final 180s + commit 60s = 270s worst-case server budget).
   if [[ "$dry_flag" == "false" ]]; then
+    require_lock_wrapper_alive
     promoted_live=true
   fi
   code="$(curl_with_auth replication standby POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 330)" || die "could not send the request"
@@ -2124,6 +2128,7 @@ switch_demote() {
   local attempt demote_state
   switch_hold_counters
   for attempt in 1 2 3 4 5; do
+    require_lock_wrapper_alive
     if ( do_demote_primary "$primary_instance_url" "$1" ); then
       return 0
     fi
@@ -2426,6 +2431,7 @@ PY
       exit 0
     fi
     if [[ -n "$standby_exec_cmd" ]]; then
+      require_lock_wrapper_alive
       printf '[gateway-roll] running standby sync-final and promote hook\n'
       env "${scrub_env[@]}" bash -c "$standby_exec_cmd"
     else

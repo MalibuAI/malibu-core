@@ -281,8 +281,9 @@ def _ensure_parent_dir_fd(lock_path: str) -> int:
     cur = parent
     while True:
         try:
-            # Reject symlinks on parent itself; allow pre-existing OS root symlinks
+            # Reject symlinks on parent itself; allow pre-existing ancestor symlinks
             # (such as /tmp -> /private/tmp and /var -> /private/var on macOS).
+            # Every newly created component and final parent are still checked with O_NOFOLLOW.
             st = os.lstat(cur) if cur == parent else os.stat(cur)
         except FileNotFoundError:
             missing.append(cur)
@@ -301,8 +302,10 @@ def _ensure_parent_dir_fd(lock_path: str) -> int:
 
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for path in reversed(missing):
+        created = False
         try:
             os.mkdir(path, 0o700)
+            created = True
         except FileExistsError:
             pass
         except OSError as exc:
@@ -320,7 +323,12 @@ def _ensure_parent_dir_fd(lock_path: str) -> int:
             if st.st_uid != os.getuid():
                 raise LockError(f"lock directory not owned by current user: {path}")
             if (st.st_mode & 0o077) != 0:
-                os.fchmod(dfd, 0o700)
+                if created:
+                    os.fchmod(dfd, 0o700)
+                else:
+                    raise LockError(
+                        f"refusing lock directory with unsafe permissions {oct(stat.S_IMODE(st.st_mode))} (must be 0700): {path}"
+                    )
         except OSError as exc:
             os.close(dfd)
             raise LockError(f"cannot secure lock directory {path}: {exc.strerror or type(exc).__name__}")
@@ -426,7 +434,7 @@ def _read_safe_json_file(dir_fd: int, name: str, display_path: str, label: str) 
         return True, None, f"{label} is empty"
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, ValueError) as exc:
         return True, None, f"invalid JSON in {label}: {exc}"
     if not isinstance(parsed, dict):
         return True, None, f"{label} must contain a JSON object"
@@ -442,7 +450,7 @@ def _read_json_from_open_fd(fd: int, label: str) -> Tuple[Optional[Dict[str, Any
         return None, None
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError):
         return None, f"invalid JSON in {label}"
     if not isinstance(parsed, dict):
         return None, f"{label} must contain a JSON object"
@@ -913,6 +921,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
         os.close(dir_fd)
 
 
+def _safe_close(fd: int) -> None:
+    if fd < 0:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
@@ -959,7 +976,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         child_env[NONCE_ENV_VAR] = nonce
 
         for sig in _FORWARDED_SIGNALS:
-            prev_handlers[sig] = signal.getsignal(sig)
+            prev = signal.getsignal(sig)
+            if prev == signal.SIG_IGN:
+                # Preserve nohup / caller-ignored signals so exec'd child keeps them ignored.
+                continue
+            prev_handlers[sig] = prev
             signal.signal(sig, _forward_signal)
 
         try:
@@ -975,13 +996,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                 pass_fds=(r_fd,),
                 env=child_env,
             )
-        except OSError as exc:
-            raise LockError(f"failed to start command: {exc.strerror or type(exc).__name__}")
+        except (OSError, ValueError) as exc:
+            detail = getattr(exc, "strerror", None) or type(exc).__name__
+            raise LockError(f"failed to start command: {detail}")
         finally:
             child_env.clear()
             _scrub_wrapper_secret_env()
-            os.close(r_fd)
+            close_r = r_fd
             r_fd = -1
+            _safe_close(close_r)
 
         meta_payload = {
             "wrapper_pid": os.getpid(),
@@ -995,12 +1018,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         wrote_metadata = True
         _write_json_to_locked_fd(fd, meta_payload)
 
-        # If a termination signal arrived before we released the trampoline,
+        # If a forwarded signal arrived before we released the trampoline,
         # abort cleanly without ever exec'ing the mutating command.
         if pending_signals:
             sig = pending_signals[0]
-            os.close(w_fd)
+            close_w = w_fd
             w_fd = -1
+            _safe_close(close_w)
             while True:
                 try:
                     child.wait()
@@ -1012,8 +1036,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         try:
             os.write(w_fd, b"1")
         except BrokenPipeError:
-            os.close(w_fd)
+            close_w = w_fd
             w_fd = -1
+            _safe_close(close_w)
             while True:
                 try:
                     rc = child.wait()
@@ -1024,17 +1049,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         except OSError as exc:
             raise LockError(f"failed to release child process: {exc.strerror or type(exc).__name__}")
 
-        os.close(w_fd)
+        close_w = w_fd
         w_fd = -1
+        _safe_close(close_w)
         child_released = True
 
-        for sig in pending_signals:
+        while pending_signals:
+            sig = pending_signals.pop(0)
             if child.poll() is None:
                 try:
                     child.send_signal(sig)
                 except ProcessLookupError:
                     pass
-        pending_signals.clear()
 
         while True:
             try:
@@ -1046,10 +1072,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 128 + (-rc)
         return rc
     finally:
-        if r_fd >= 0:
-            os.close(r_fd)
-        if w_fd >= 0:
-            os.close(w_fd)
+        close_r = r_fd
+        r_fd = -1
+        _safe_close(close_r)
+        close_w = w_fd
+        w_fd = -1
+        _safe_close(close_w)
         if child is not None and child.poll() is None:
             try:
                 child.terminate()
@@ -1060,9 +1088,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     except InterruptedError:
                         continue
             except subprocess.TimeoutExpired:
-                sys.stderr.write(
-                    f"[gateway-lock] WARNING: child pid {child.pid} did not exit within 30s after SIGTERM; waiting\n"
-                )
+                try:
+                    sys.stderr.write(
+                        f"[gateway-lock] WARNING: child pid {child.pid} did not exit within 30s after SIGTERM; waiting\n"
+                    )
+                except OSError:
+                    pass
                 while True:
                     try:
                         child.wait()
@@ -1086,8 +1117,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            os.close(fd)
-        os.close(dir_fd)
+            _safe_close(fd)
+        _safe_close(dir_fd)
 
 
 def _build_parser() -> argparse.ArgumentParser:

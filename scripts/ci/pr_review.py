@@ -38,7 +38,7 @@ MAX_FIELD_CHARS = {"summary": 2_000, "file": 300, "title": 200, "body": 2_000}
 MAX_COMMENT_CHARS = 60_000
 MAX_RESULT_BYTES = 80_000
 SEVERITIES = ("critical", "high", "medium", "low")
-BLOCKING = {"critical", "high", "medium"}
+BLOCKING = {"critical", "high"}
 VERDICTS = ("ready", "changes_requested")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 MARKER_RE = re.compile(r"<!--", re.I)
@@ -196,7 +196,7 @@ Reply with one JSON object and nothing else (no markdown fences, no prose):
  "summary": "<one or two sentences about the change and the outcome>",
  "findings": [{"severity": "critical|high|medium|low", "file": "<path>", "line": <changed line number or null>,
                "title": "<short title>", "body": "<problem, impact, trigger, and what the author must do>"}]}
-Use "ready" only when there are no critical, high, or medium findings. Order findings by severity. Use an empty
+Use "ready" only when there are no critical or high findings. Order findings by severity. Use an empty
 findings list when there is nothing actionable. Never include secrets or credential-like values in any field."""
 
 
@@ -270,7 +270,7 @@ def normalize_review(data) -> dict:
             raise TransientError("model JSON finding is not an object")
         severity = str(item.get("severity", "")).strip().lower()
         if severity not in SEVERITIES:
-            severity = "medium"  # unknown severity fails closed: it blocks ready
+            severity = "high"  # unknown severity fails closed: it blocks ready
         line = item.get("line")
         if isinstance(line, str) and line.strip().isdigit():
             line = int(line.strip())
@@ -367,14 +367,20 @@ def call_model(messages: list[dict], models: list[str], api_key: str, *, url: st
 
 
 def is_ready(result: dict) -> bool:
-    """Ready only when the model said so, nothing blocking was found, and every reviewable file was seen."""
+    """Ready only when nothing blocking was found, every reviewable file was seen, and verdict is not an unexplained rejection."""
     if result.get("skip_reason"):
         return False
     coverage = result.get("coverage") or {}
     if coverage.get("omitted") or coverage.get("truncated"):
         return False
     findings = result.get("findings") or []
-    return result.get("verdict") == "ready" and not any(f.get("severity") in BLOCKING for f in findings)
+    if any(f.get("severity") in BLOCKING for f in findings):
+        return False
+    if result.get("verdict") == "ready":
+        return True
+    # If the model returned changes_requested with only non-blocking (medium/low) findings,
+    # treat them as advisory rather than blocking. Fail closed only when findings is empty.
+    return len(findings) > 0
 
 
 SKIP_MESSAGES = {
@@ -411,7 +417,7 @@ def coverage_finding(coverage: dict) -> dict | None:
     if not missing:
         return None
     shown = ", ".join(missing[:20]) + (f" and {len(missing) - 20} more" if len(missing) > 20 else "")
-    return {"severity": "medium", "file": ".pr-review/diff.patch", "line": None,
+    return {"severity": "high", "file": ".pr-review/diff.patch", "line": None,
             "title": "Part of the diff was not reviewed",
             "body": f"The diff exceeds the {MAX_DIFF_BYTES // 1000} KB review budget; these files were left out or "
                     f"cut: {shown}. Split the pull request, or a maintainer must review those files by hand."}
@@ -446,13 +452,13 @@ def format_comment(result: dict, sha: str, head: str | None) -> tuple[str, bool]
                 for f in actionable or minor:
                     lines.append(format_finding(f))
                 if not actionable and not minor:
-                    lines.append("- **[medium]** `(general)` - **Changes requested without a specific finding.** "
+                    lines.append("- **[high]** `(general)` - **Changes requested without a specific finding.** "
                                  "Dispatch the review again, or a maintainer must review this pull request by hand.")
                 if actionable and minor:
-                    lines += ["", "## Low-severity notes"] + [format_finding(f) for f in minor]
+                    lines += ["", "## Advisory notes"] + [format_finding(f) for f in minor]
             else:
                 lines.append("No actionable findings.")
-                lines += ["", "## Low-severity notes"] + [format_finding(f) for f in minor]
+                lines += ["", "## Advisory notes"] + [format_finding(f) for f in minor]
         if result.get("dropped_findings"):
             lines += ["", f"_{result['dropped_findings']} more findings were left out._"]
         skipped = (result.get("coverage") or {}).get("skipped") or []

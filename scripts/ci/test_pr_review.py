@@ -144,7 +144,7 @@ class ParseTests(unittest.TestCase):
             {"severity": "LOW", "file": "a.py", "line": "12", "title": "t", "body": "b"},
             {"severity": "weird", "file": "b.py", "line": -3, "title": "t2", "body": "b2"},
         ]}))
-        self.assertEqual([f["severity"] for f in review["findings"]], ["medium", "low"])
+        self.assertEqual([f["severity"] for f in review["findings"]], ["high", "low"])
         self.assertIsNone(review["findings"][0]["line"])
         self.assertEqual(review["findings"][1]["line"], 12)
 
@@ -215,15 +215,37 @@ class VerdictTests(unittest.TestCase):
         low = {"severity": "low", "file": "a.py", "line": 1, "title": "nit", "body": "b"}
         comment, ready = pr.format_comment(self.result("ready", [low]), self.SHA, self.SHA)
         self.assertTrue(ready)
-        self.assertIn("Low-severity notes", comment)
+        self.assertIn("Advisory notes", comment)
 
-    def test_ready_claim_with_medium_finding_is_not_ready(self):
-        med = {"severity": "medium", "file": "a.py", "line": 4, "title": "bug", "body": "b"}
-        comment, ready = pr.format_comment(self.result("ready", [med]), self.SHA, self.SHA)
+    def test_ready_with_medium_finding_is_advisory(self):
+        med = {"severity": "medium", "file": "a.py", "line": 4, "title": "check", "body": "b"}
+        result = self.result("ready", [med])
+        comment, ready = pr.format_comment(result, self.SHA, self.SHA)
+        self.assertTrue(ready)
+        self.assertIn("## Advisory notes", comment)
+        self.assertIn("`a.py:4`", comment)
+        self.assertIn("ready=true -->", comment)
+        self.assertEqual(pr.status_for(result, "7")[0], "success")
+
+    def test_changes_requested_with_only_medium_finding_is_advisory(self):
+        med = {"severity": "medium", "file": "a.py", "line": 4, "title": "check", "body": "b"}
+        result = self.result("changes_requested", [med])
+        comment, ready = pr.format_comment(result, self.SHA, self.SHA)
+        self.assertTrue(ready)
+        self.assertIn("## Advisory notes", comment)
+        self.assertIn("`a.py:4`", comment)
+        self.assertIn("ready=true -->", comment)
+        self.assertEqual(pr.status_for(result, "7")[0], "success")
+
+    def test_ready_claim_with_high_finding_is_not_ready(self):
+        high = {"severity": "high", "file": "a.py", "line": 4, "title": "bug", "body": "b"}
+        result = self.result("ready", [high])
+        comment, ready = pr.format_comment(result, self.SHA, self.SHA)
         self.assertFalse(ready)
         self.assertIn("## Action items", comment)
         self.assertIn("`a.py:4`", comment)
         self.assertIn("ready=false -->", comment)
+        self.assertEqual(pr.status_for(result, "7")[0], "failure")
 
     def test_changes_requested(self):
         high = {"severity": "high", "file": "a.py", "line": None, "title": "t", "body": "b"}

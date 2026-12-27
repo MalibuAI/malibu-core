@@ -282,6 +282,7 @@ class CheckEnvFileTest(unittest.TestCase):
         self.assertEqual(errs(nobase, "ROUTER_BACKEND_BASE_URL=https://router.example\n"), not_listed)
         # buyer_ref false or absent is not checked.
         self.assertEqual(errs(block.format(b="https://other.example/x").replace("true", "false")), [])
+        self.assertEqual(errs(block.format(b="https://other.example/_relay/video").replace("true", '"true"')), not_listed)
         flow = "  video_models:\n    - {id: org/vid, base_url: https://other.example/_relay/video, buyer_ref: true}\n"
         if mod.yaml is not None:
             self.assertEqual(errs(flow), not_listed)

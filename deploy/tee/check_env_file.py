@@ -180,6 +180,12 @@ def _normalize_video_base(raw):
     return f"{scheme}://{host}{u.path.rstrip('/')}"
 
 
+def _truthy(value):
+    """buyer_ref: true, also quoted ("true"). The gateway refuses a quoted
+    value at startup; the preflight treats it as set so it fails early too."""
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+
+
 def _fragment_buyer_ref_models(env):
     """The video models of the models fragment that set buyer_ref: true, as
     (id, base_url or None). Parsed with PyYAML when it is installed, which
@@ -199,7 +205,7 @@ def _fragment_buyer_ref_models(env):
         if isinstance(doc, dict):
             out = []
             for m in doc.get("video_models") or []:
-                if isinstance(m, dict) and m.get("buyer_ref") is True:
+                if isinstance(m, dict) and _truthy(m.get("buyer_ref")):
                     base = m.get("base_url")
                     out.append((str(m.get("id", "")), base if isinstance(base, str) and base.strip() else None))
             return out
@@ -210,7 +216,7 @@ def _fragment_buyer_ref_models(env):
         if item:
             current = {"id": "", "base_url": None, "buyer_ref": False}
             out.append(current)
-        if re.search(r"(?:^|[{,] *)buyer_ref *: *(?:true|True|TRUE)\b", body):
+        if re.search(r"(?:^|[{,] *)['\"]?buyer_ref['\"]? *: *['\"]?(?:true|True|TRUE)\b", body):
             if current is None:
                 current = {"id": "", "base_url": None, "buyer_ref": False}
                 out.append(current)

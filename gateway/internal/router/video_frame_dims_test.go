@@ -314,3 +314,34 @@ func TestVideoStartFrameAnimatedMessage(t *testing.T) {
 		}
 	}
 }
+
+// Between scans, segments are skipped by their length: SOF-looking bytes
+// inside a COM or APPn body are data, while a real SOF marker is refused.
+func TestFrameStructureJPEGBetweenScans(t *testing.T) {
+	base := jpegOfSize(t, 64, 48)
+	eoi := len(base) - 2
+	dht := append(append([]byte{0x00}, append([]byte{1}, make([]byte, 15)...)...), 0x00)
+	sos := []byte{1, 1, 0x00, 0, 63, 0}                      // one component, then Ss Se AhAl
+	scan := []byte{0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56} // data with stuffing and RST0
+	com := jpegSegmentBytes(0xfe, sof0(9000, 9000))
+	app := jpegSegmentBytes(0xe2, append([]byte("MPF\x00"), sof0(9000, 9000)...))
+	multi := insertAt(base, eoi, jpegSegmentBytes(0xc4, dht), jpegSegmentBytes(0xda, sos), scan,
+		com, app, jpegSegmentBytes(0xda, sos), scan)
+	for name, b := range map[string][]byte{
+		"multi-scan with COM and APP between scans": multi,
+		"multi-scan then MPO picture after EOI":     append(append([]byte(nil), multi...), jpegOfSize(t, 640, 480)...),
+	} {
+		if ct, w, h, ok := sniffOne(b); !ok || ct != "image/jpeg" || w != 64 || h != 48 {
+			t.Errorf("%s: %q %dx%d ok=%v", name, ct, w, h, ok)
+		}
+	}
+	for name, b := range map[string][]byte{
+		"real SOF between scans":          insertAt(base, eoi, jpegSegmentBytes(0xda, sos), scan, sof0(9000, 9000)),
+		"bad SOS header between scans":    insertAt(base, eoi, jpegSegmentBytes(0xda, sos[:5])),
+		"COM length past the end of file": append(append([]byte(nil), base[:eoi]...), 0xff, 0xfe, 0x40, 0x00, 1, 2),
+	} {
+		if _, w, h, ok := sniffOne(b); ok {
+			t.Errorf("%s: accepted %dx%d", name, w, h)
+		}
+	}
+}

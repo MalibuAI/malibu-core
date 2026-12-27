@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
@@ -342,5 +343,33 @@ func TestVideoBuyerRefStartupLogs(t *testing.T) {
 	relayRig(t, "", "", func(c *config.Config) { c.Public.BaseURL = "http://insecure.example.test" })
 	if out := logs.String(); strings.Contains(out, "start frames are refused") {
 		t.Fatalf("reported a model whose start frames are off: %s", out)
+	}
+}
+
+// A start frame to a relay target with an empty account id is refused while
+// parsing, before the admission/billing callback runs and before any frame
+// memory is reserved, in both upstream create modes.
+func TestVideoStartFrameEmptyAccountRefusedBeforeAdmission(t *testing.T) {
+	for _, mode := range []string{config.InputReferenceModeFormURL, config.InputReferenceModeMetadataContent} {
+		t.Run(mode, func(t *testing.T) {
+			vr := relayRig(t, mode, testBuyerRefSecret)
+			ct, body := multipartCreate(t, pngOfSize(t, 64, 64))
+			req := httptest.NewRequest(http.MethodPost, "/v1/videos", body)
+			req.Header.Set("Content-Type", ct)
+			admitted := 0
+			_, perr := vr.srv.parseVideoCreate(httptest.NewRecorder(), req, "", func(config.RouterBackendVideoModelConfig) *imageRequestError {
+				admitted++
+				return nil
+			})
+			if perr == nil || perr.status != http.StatusServiceUnavailable || perr.code != "video_start_frame_unavailable" {
+				t.Fatalf("got %+v", perr)
+			}
+			vr.srv.inputRefs.mu.Lock()
+			reserved, frames := vr.srv.inputRefs.reserved, len(vr.srv.inputRefs.perAcct)
+			vr.srv.inputRefs.mu.Unlock()
+			if admitted != 0 || reserved != 0 || frames != 0 || len(vr.up.creates) != 0 {
+				t.Fatalf("admitted=%d reserved=%d frames=%d creates=%d", admitted, reserved, frames, len(vr.up.creates))
+			}
+		})
 	}
 }

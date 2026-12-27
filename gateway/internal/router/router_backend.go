@@ -3860,6 +3860,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			effectiveMaxTokens = mct
 		}
 	}
+	// Keep logprobs requests off the WS failover path so every exit honors
+	// EffectiveLogprobs, non-stream caps, and strict response sanitization.
+	if allowWSFailover && routedPayloadRequestsLogprobs(rawBody) {
+		allowWSFailover = false
+	}
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
 	// Free access: only the free route's one relay target, outside the

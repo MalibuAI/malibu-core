@@ -11,6 +11,7 @@ import (
 	"io"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -138,18 +139,23 @@ var (
 var Contract = contractHash(answersType, sellerType)
 
 func contractHash(types ...reflect.Type) string {
-	h := sha256.New()
-	fmt.Fprintln(h, "malibu gateway answers v1")
+	sum := sha256.Sum256([]byte(contractSpec(types...)))
+	return hex.EncodeToString(sum[:])
+}
+
+func contractSpec(types ...reflect.Type) string {
+	var b strings.Builder
+	fmt.Fprintln(&b, "malibu gateway answers v1")
 	for _, t := range types {
 		for i := range t.NumMethod() {
 			m := t.Method(i)
-			fmt.Fprintln(h, m.Name)
+			fmt.Fprintln(&b, m.Name)
 			for j := range m.Type.NumIn() {
-				writeShape(h, m.Type.In(j), 0)
+				writeShape(&b, m.Type.In(j), 0)
 			}
-			fmt.Fprintln(h, "->")
+			fmt.Fprintln(&b, "->")
 			for j := range m.Type.NumOut() {
-				writeShape(h, m.Type.Out(j), 0)
+				writeShape(&b, m.Type.Out(j), 0)
 			}
 		}
 	}
@@ -158,8 +164,8 @@ func contractHash(types ...reflect.Type) string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	fmt.Fprintln(h, names)
-	return hex.EncodeToString(h.Sum(nil))
+	fmt.Fprintln(&b, names)
+	return b.String()
 }
 
 func writeShape(w io.Writer, t reflect.Type, depth int) {

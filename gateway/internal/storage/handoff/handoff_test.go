@@ -2,7 +2,9 @@ package handoff
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -238,7 +241,7 @@ func TestSentinelsAreComplete(t *testing.T) {
 				return true
 			}
 			if sentinels[text] == nil {
-				t.Errorf("%s is not in sentinels", spec.Names[0].Name)
+				t.Errorf("%s is not in sentinels; add auth/admin/non-answer errors to nonAnswerSentinels in handoff_test.go instead of wire.go:sentinels (only add to sentinels if reachable from Answers/SellerWrites, because changing sentinels changes handoff.Contract)", spec.Names[0].Name)
 			}
 			return true
 		})
@@ -1170,4 +1173,235 @@ func TestSettleAppFreeMessageWaitsLonger(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+const contractLockFile = "contract.lock"
+
+const contractLockHeader = `# handoff.Contract drift lock.
+# Changing handoff.Contract disables zero-downtime answer handoff (answers_go_on: false)
+# during gateway rolls and forces a hard drain or lockstep deploy.
+#
+# Common accidental breaks:
+# - Auth, admin, and other non-answer storage.Err* errors belong in
+#   handoff_test.go:nonAnswerSentinels, NOT wire.go:sentinels.
+# - Read-only pre-admission methods stay off handoff.Answers (call them on the
+#   embedded *sqlite.Store instead).
+#
+# Only update this lock when a post-handoff answer/settlement path intentionally
+# requires a wire contract change:
+#   UPDATE_HANDOFF_CONTRACT_LOCK=1 go test ./internal/storage/handoff -run TestContractMatchesLock
+`
+
+func formatContractLock(hash, spec string) string {
+	return fmt.Sprintf("%scontract=%s\n---\n%s", contractLockHeader, hash, spec)
+}
+
+func contractLockGuidance(lockHash, gotHash string) string {
+	return fmt.Sprintf(
+		"handoff.Contract drift detected:\n  lock: %s\n  got:  %s\n"+
+			"Changing handoff.Contract disables zero-downtime answer handoff (answers_go_on: false) and forces a hard drain or lockstep deploy.\n"+
+			"If unintended:\n"+
+			"  - Put auth/admin/non-answer storage.Err* errors in handoff_test.go:nonAnswerSentinels (NOT wire.go:sentinels).\n"+
+			"  - Keep read-only pre-admission methods off handoff.Answers (call them via embedded *sqlite.Store).\n"+
+			"If intentional and justified in the PR with rollout/drain impact:\n"+
+			"  UPDATE_HANDOFF_CONTRACT_LOCK=1 go test ./internal/storage/handoff -run TestContractMatchesLock",
+		lockHash, gotHash,
+	)
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func checkContractLock(lockText, gotHash, gotSpec string) error {
+	header, lockSpec, foundDelim := strings.Cut(lockText, "\n---\n")
+	if !foundDelim {
+		return fmt.Errorf("%s: missing '---' delimiter separating header from contract spec", contractLockFile)
+	}
+	var lockHash string
+	for lineNum, raw := range strings.Split(header, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		val, ok := strings.CutPrefix(line, "contract=")
+		if !ok {
+			return fmt.Errorf("%s: unexpected header line %d: %q", contractLockFile, lineNum+1, line)
+		}
+		if lockHash != "" {
+			return fmt.Errorf("%s: duplicate contract= line at line %d", contractLockFile, lineNum+1)
+		}
+		lockHash = val
+	}
+	if lockHash == "" {
+		return fmt.Errorf("%s: missing 'contract=<sha256>' line in header", contractLockFile)
+	}
+	if computedGot := sha256Hex(gotSpec); computedGot != gotHash {
+		return fmt.Errorf("internal error: provided gotHash %s does not match sha256(gotSpec) %s", gotHash, computedGot)
+	}
+	if specHash := sha256Hex(lockSpec); specHash != lockHash {
+		return fmt.Errorf("%s: corrupted lock file: contract=%s does not match sha256(spec)=%s\n%s",
+			contractLockFile, lockHash, specHash, contractLockGuidance(lockHash, gotHash))
+	}
+	if lockHash != gotHash || lockSpec != gotSpec {
+		const maxDiffLines = 12
+		wantLines := strings.Split(strings.TrimSuffix(lockSpec, "\n"), "\n")
+		gotLines := strings.Split(strings.TrimSuffix(gotSpec, "\n"), "\n")
+		limit := max(len(wantLines), len(gotLines))
+		var diffs []string
+		omitted := 0
+		for i := range limit {
+			var wantLine, gotLine string
+			hasWant, hasGot := i < len(wantLines), i < len(gotLines)
+			if hasWant {
+				wantLine = wantLines[i]
+			}
+			if hasGot {
+				gotLine = gotLines[i]
+			}
+			if hasWant == hasGot && wantLine == gotLine {
+				continue
+			}
+			if len(diffs) >= maxDiffLines {
+				omitted++
+				continue
+			}
+			switch {
+			case !hasWant:
+				diffs = append(diffs, fmt.Sprintf("  line %d: + %s", i+1, gotLine))
+			case !hasGot:
+				diffs = append(diffs, fmt.Sprintf("  line %d: - %s", i+1, wantLine))
+			default:
+				diffs = append(diffs, fmt.Sprintf("  line %d:\n    - %s\n    + %s", i+1, wantLine, gotLine))
+			}
+		}
+		var b strings.Builder
+		b.WriteString(contractLockGuidance(lockHash, gotHash))
+		if len(diffs) > 0 {
+			b.WriteString("\nFirst differing contract spec lines:\n")
+			b.WriteString(strings.Join(diffs, "\n"))
+			if omitted > 0 {
+				fmt.Fprintf(&b, "\n  ... (%d more differing lines omitted)", omitted)
+			}
+		}
+		return errors.New(b.String())
+	}
+	return nil
+}
+
+func TestContractMatchesLock(t *testing.T) {
+	gotSpec := contractSpec(answersType, sellerType)
+	gotHash := contractHash(answersType, sellerType)
+	if gotHash != Contract {
+		t.Fatalf("contractHash(answersType, sellerType) = %s, Contract = %s", gotHash, Contract)
+	}
+	if os.Getenv("UPDATE_HANDOFF_CONTRACT_LOCK") == "1" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("UPDATE_HANDOFF_CONTRACT_LOCK=1 is not allowed when CI is set")
+		}
+		if err := os.WriteFile(contractLockFile, []byte(formatContractLock(gotHash, gotSpec)), 0o644); err != nil {
+			t.Fatalf("write %s: %v", contractLockFile, err)
+		}
+	}
+	raw, err := os.ReadFile(contractLockFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", contractLockFile, err)
+	}
+	if err := checkContractLock(string(raw), gotHash, gotSpec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestContractLockDetectsDrift(t *testing.T) {
+	gotSpec := contractSpec(answersType, sellerType)
+	gotHash := contractHash(answersType, sellerType)
+	if gotHash != Contract {
+		t.Fatalf("contractHash(answersType, sellerType) = %s, Contract = %s", gotHash, Contract)
+	}
+
+	validLock := formatContractLock(gotHash, gotSpec)
+	if err := checkContractLock(validLock, gotHash, gotSpec); err != nil {
+		t.Fatalf("expected valid lock to pass, got: %v", err)
+	}
+
+	t.Run("mutated contract hash", func(t *testing.T) {
+		badHash := strings.Repeat("0", 64)
+		mutated := strings.Replace(validLock, "contract="+gotHash, "contract="+badHash, 1)
+		err := checkContractLock(mutated, gotHash, gotSpec)
+		if err == nil {
+			t.Fatal("expected error for mutated contract= hash")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, badHash) || !strings.Contains(msg, gotHash) {
+			t.Fatalf("expected both hashes in error, got:\n%s", msg)
+		}
+	})
+
+	t.Run("added method", func(t *testing.T) {
+		newSpec := gotSpec + "ExtraMethod\n->\n0 interface error\n"
+		newHash := sha256Hex(newSpec)
+		err := checkContractLock(validLock, newHash, newSpec)
+		if err == nil {
+			t.Fatal("expected error for added method")
+		}
+		msg := err.Error()
+		for _, want := range []string{"ExtraMethod", "nonAnswerSentinels", "UPDATE_HANDOFF_CONTRACT_LOCK=1", gotHash, newHash} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error missing %q:\n%s", want, msg)
+			}
+		}
+	})
+
+	t.Run("modified struct field", func(t *testing.T) {
+		if !strings.Contains(gotSpec, `.RequestID `) {
+			t.Fatal("expected .RequestID field in contract spec")
+		}
+		newSpec := strings.Replace(gotSpec, `.RequestID `, `.RequestIDMutated `, 1)
+		newHash := sha256Hex(newSpec)
+		err := checkContractLock(validLock, newHash, newSpec)
+		if err == nil {
+			t.Fatal("expected error for modified struct field")
+		}
+		if !strings.Contains(err.Error(), "RequestIDMutated") {
+			t.Fatalf("expected mutated field in diff, got:\n%s", err.Error())
+		}
+	})
+
+	t.Run("added sentinel", func(t *testing.T) {
+		lines := strings.Split(strings.TrimSuffix(gotSpec, "\n"), "\n")
+		lines[len(lines)-1] = strings.TrimSuffix(lines[len(lines)-1], "]") + " synthetic_sentinel]"
+		newSpec := strings.Join(lines, "\n") + "\n"
+		newHash := sha256Hex(newSpec)
+		err := checkContractLock(validLock, newHash, newSpec)
+		if err == nil {
+			t.Fatal("expected error for added sentinel")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "synthetic_sentinel") || !strings.Contains(msg, "nonAnswerSentinels") {
+			t.Fatalf("expected sentinel and nonAnswerSentinels guidance in error, got:\n%s", msg)
+		}
+	})
+
+	t.Run("corrupted hash vs spec mismatch", func(t *testing.T) {
+		corruptedSpec := gotSpec + "corrupted line\n"
+		corruptedLock := formatContractLock(gotHash, corruptedSpec)
+		err := checkContractLock(corruptedLock, gotHash, gotSpec)
+		if err == nil {
+			t.Fatal("expected error for contract= vs sha256(spec) mismatch")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "corrupted lock file") || !strings.Contains(msg, sha256Hex(corruptedSpec)) {
+			t.Fatalf("expected corruption diagnostic in error, got:\n%s", msg)
+		}
+	})
+
+	t.Run("malformed header", func(t *testing.T) {
+		if err := checkContractLock("contract="+gotHash+"\n"+gotSpec, gotHash, gotSpec); err == nil {
+			t.Fatal("expected error for missing delimiter")
+		}
+		if err := checkContractLock("# comment\n---\n"+gotSpec, gotHash, gotSpec); err == nil {
+			t.Fatal("expected error for missing contract= line")
+		}
+	})
 }

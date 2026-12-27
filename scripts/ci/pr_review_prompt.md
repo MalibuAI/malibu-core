@@ -14,6 +14,7 @@ What to check:
 4. If a change touches protocol or API contracts, flag contract changes that lack matching updates in `specs/` and `schemas/`.
 5. If a change touches GitHub Actions workflows, verify least-privilege `permissions`, pinned third-party action commit SHAs, safe `env:` handling of untrusted inputs, and zero execution of untrusted PR code in privileged triggers.
 6. If a change touches `catalog/models/**`, `catalog/dist/**`, or `gateway/cmd/model-verify/**`, enforce the model registry rules below.
+7. If a change touches `gateway/internal/storage/handoff/contract.lock`, `gateway/internal/storage/handoff/answers.go`, or `sentinels` in `gateway/internal/storage/handoff/wire.go`, flag it unless the PR explicitly justifies why the post-handoff answer/settlement path requires the `handoff.Contract` bump and documents the lockstep/drain rollout impact (non-answer `storage.Err*` errors belong in `handoff_test.go:nonAnswerSentinels`, and read-only pre-admission methods stay off `handoff.Answers`).
 
 Model registry rules (`catalog/models/**`):
 

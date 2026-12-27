@@ -717,10 +717,6 @@ billing:
       prompt_credits_per_mtok: 120000
       prompt_cache_hit_credits_per_mtok: 30000
       completion_credits_per_mtok: 720000
-    qwen3-14b: # FLOP Network routed 14B workhorse lane
-      prompt_credits_per_mtok: 40000         # $0.04/M
-      prompt_cache_hit_credits_per_mtok: 10000 # $0.01/M prefix-cache hit
-      completion_credits_per_mtok: 120000    # $0.12/M
     tencent/hy4.1-flash:
       prompt_credits_per_mtok: 75000
       prompt_cache_hit_credits_per_mtok: 7500

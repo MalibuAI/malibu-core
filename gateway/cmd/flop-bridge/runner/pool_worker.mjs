@@ -499,11 +499,18 @@ export function createPoolWorker(deps = {}) {
 
     entry.turns += 1;
     entry.lastUsedAt = now();
+    const explicitSettleTx = formatHashValue(turnResult?.settleTx).trim();
+    const runningRoot = formatHashValue(turnResult?.receipt?.runningRoot).trim();
+    const turnIdx = turnResult?.receipt?.turnIndex;
+    const pooledSettleRef =
+      !explicitSettleTx && runningRoot && Number.isInteger(turnIdx) && turnIdx >= 0
+        ? `turn:${turnIdx}:${runningRoot}`
+        : undefined;
     const out = normalizeSessionOutput({
       reply: streamed,
       channelId: turnResult?.channelId,
       receipts: turnResult?.receipt ? [turnResult.receipt] : [],
-      settleTx: turnResult?.settleTx,
+      settleTx: explicitSettleTx || pooledSettleRef,
     });
     if (entry.turns >= cfg.maxTurnsPerSession) {
       await closeEntry(key);

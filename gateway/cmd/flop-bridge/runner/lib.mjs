@@ -193,7 +193,10 @@ export function normalizeSessionOutput(result) {
   for (const receipt of receipts) {
     promptTokens += Number(receipt?.promptTokens || 0);
     completionTokens += Number(receipt?.completionTokens || 0);
-    const receiptGn = Number(receipt?.gn ?? receipt?.flopGn ?? receipt?.flop_gn ?? 0);
+    const receiptGn =
+      [receipt?.gN, receipt?.gn, receipt?.flopGn, receipt?.flop_gn]
+        .map((v) => Number(v ?? 0))
+        .find((v) => Number.isFinite(v) && v > 0) ?? 0;
     if (Number.isFinite(receiptGn) && receiptGn > 0) {
       flopGn += receiptGn;
     }

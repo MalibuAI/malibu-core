@@ -2155,6 +2155,14 @@ test("normalizeSessionOutput reads capital-N gN and preserves string/hex settleT
     receipts: [{ gN: -5, gn: Number.NaN, flopGn: Number.POSITIVE_INFINITY, flop_gn: 77 }],
   });
   assert.equal(fromInvalidFallback.flop_gn, 77);
+
+  const fromHugeBigInt = normalizeSessionOutput({
+    reply: "ok",
+    channelId: new Uint8Array(32).fill(0x22),
+    settleTx: hexTx,
+    receipts: [{ gN: BigInt(Number.MAX_SAFE_INTEGER) + 12345n }],
+  });
+  assert.equal(fromHugeBigInt.flop_gn, Number.MAX_SAFE_INTEGER);
 });
 
 test("normalizeHex32 enforces canonical non-zero 32-byte hex and pool_worker fails closed on invalid refs", async () => {

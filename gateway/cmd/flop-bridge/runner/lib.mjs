@@ -212,8 +212,17 @@ export function normalizeSessionOutput(result) {
   for (const receipt of receipts) {
     promptTokens += Number(receipt?.promptTokens || 0);
     completionTokens += Number(receipt?.completionTokens || 0);
+    // @flop-labs/sdk@0.19.0 exposes TurnReceipt.gN (capital N) as the same
+    // telemetry quantity as legacy gn/flopGn/flop_gn; active-tier points derive
+    // strictly from settled paid_usdc_credits in Coordinator. Clamp bigints
+    // above MAX_SAFE_INTEGER to avoid silent IEEE-754 rounding or Infinity.
     for (const candidate of [receipt?.gN, receipt?.gn, receipt?.flopGn, receipt?.flop_gn]) {
-      const n = Number(candidate ?? 0);
+      const n =
+        typeof candidate === "bigint"
+          ? candidate > BigInt(Number.MAX_SAFE_INTEGER)
+            ? Number.MAX_SAFE_INTEGER
+            : Number(candidate)
+          : Number(candidate ?? 0);
       if (Number.isFinite(n) && n > 0) {
         flopGn += n;
         break;

@@ -1922,6 +1922,8 @@ func buildRoutedRequestPayloadDetailed(
 		}
 		if !chat.Stream {
 			capVal, hasCap := explicitMaxOutputTokens(rawMap)
+			// dispatchRoutedChatWithPolicy clamps maxCompletionTokens to min(modelMax, max_tokens, max_completion_tokens),
+			// so checking both explicit capVal and maxCompletionTokens guarantees outbound max_completion_tokens <= 512.
 			if !hasCap || capVal > routedMaxNonStreamLogprobsTokens || maxCompletionTokens <= 0 || maxCompletionTokens > routedMaxNonStreamLogprobsTokens {
 				return nil, nil, &routedClientRequestError{
 					code:    "invalid_request",
@@ -3862,6 +3864,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	// Keep logprobs requests off the WS failover path so every exit honors
 	// EffectiveLogprobs, non-stream caps, and strict response sanitization.
+	// Checking rawBody pre-admit is intentionally fail-closed (also covers
+	// allCooled/allBroken exits before buildRoutedRequestPayloadDetailed runs).
 	if allowWSFailover && routedPayloadRequestsLogprobs(rawBody) {
 		allowWSFailover = false
 	}
@@ -6555,6 +6559,8 @@ func relayRoutedSSEScannerWithCacheWriteAndLogprobs(
 		if strings.HasPrefix(line, "data:") {
 			val := strings.TrimPrefix(line, "data:")
 			val = strings.TrimPrefix(val, " ")
+			// Match the 1 MiB single-line cap across multi-line data: events.
+			// (probeRoutedSSEPreTokenWithLogprobs already enforces maxBufferedBytes, default 128 KiB.)
 			pendingEventBytes += len(val) + 1
 			if pendingEventBytes > routedMaxSSELineBytes {
 				return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
@@ -6865,7 +6871,7 @@ func scrubAllowlistedLogprobs(raw json.RawMessage) map[string]any {
 		sawAny = true
 		var rawItem json.RawMessage
 		if err := dec.Decode(&rawItem); err != nil {
-			break
+			return nil
 		}
 		if entry := scrubAllowlistedLogprobEntry(rawItem, true); entry != nil {
 			content = append(content, entry)
@@ -6912,16 +6918,20 @@ func scrubAllowlistedLogprobEntry(raw json.RawMessage, allowTop bool) map[string
 			tok, err := dec.Token()
 			if err == nil && tok == json.Delim('[') {
 				tops := make([]map[string]any, 0)
+				validTops := true
 				for count := 0; dec.More() && count < routedMaxTopLogprobs; count++ {
 					var rawTop json.RawMessage
 					if err := dec.Decode(&rawTop); err != nil {
+						validTops = false
 						break
 					}
 					if te := scrubAllowlistedLogprobEntry(rawTop, false); te != nil {
 						tops = append(tops, te)
 					}
 				}
-				out["top_logprobs"] = tops
+				if validTops {
+					out["top_logprobs"] = tops
+				}
 			}
 		}
 	}

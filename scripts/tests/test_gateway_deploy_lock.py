@@ -650,6 +650,230 @@ sleep 15
         self.assertEqual(lock_dir.stat().st_mode & 0o777, 0o700)
         self.assertTrue((lock_dir / "gateway-deploy.lock").is_file())
 
+    def test_verify_child_env_scrubbed_and_wrapper_env_scrubbed(self) -> None:
+        # Intercept `python3 ... gateway_deploy_lock.py verify` via a PATH shim to
+        # assert none of the 6 secret env vars are passed to `verify` while
+        # `_MALIBU_LOCK_NONCE` IS present for verification only.
+        url = self._start_mock_gateway()
+        shim_dir = self.td / "py-shim"
+        shim_dir.mkdir(mode=0o700)
+        verify_env_file = self.td / "verify-env.txt"
+        shim = shim_dir / "python3"
+        shim.write_text(
+            f"""#!/usr/bin/env bash
+if [[ "$*" == *"gateway_deploy_lock.py verify"* ]]; then
+  env > "{verify_env_file}"
+fi
+exec "{sys.executable}" "$@"
+""",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        secret_vars = {
+            "GATEWAY_OPERATOR_KEY": "op-secret-" + "x" * 32,
+            "GATEWAY_REPLICATION_KEY": "repl-secret-" + "x" * 32,
+            "GATEWAY_ADMIN_READ_KEY": "read-secret-" + "x" * 32,
+            "GATEWAY_ADMIN_KEY": "admin-secret-" + "x" * 32,
+            "COORDINATOR_OPERATOR_KEY": "coord-secret-" + "x" * 32,
+            "PHALA_CLOUD_API_KEY": "phala-secret-" + "x" * 32,
+        }
+        proc = self._roll(
+            "--mode", "fence",
+            "--primary-instance-url", url,
+            env={**secret_vars, "PATH": f"{shim_dir}{os.pathsep}{os.environ['PATH']}"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        verify_env = verify_env_file.read_text(encoding="utf-8")
+        self.assertIn("_MALIBU_LOCK_NONCE=", verify_env)
+        for name in secret_vars:
+            self.assertNotIn(f"{name}=", verify_env)
+
+        # Verify cmd_run scrubs secret env vars from the wrapper's own os.environ
+        # immediately after Popen() while still forwarding them to child_env.
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("gdl_mod", LOCK_HELPER)
+        assert spec is not None and spec.loader is not None
+        gdl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gdl)
+
+        saved_env = {k: os.environ.get(k) for k in secret_vars}
+        captured_child_env: dict[str, str] = {}
+
+        class _FakeChild:
+            pid = 42424
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self) -> int:
+                return 0
+
+        def _fake_popen(*_a: object, **kw: object) -> _FakeChild:
+            captured_child_env.update(kw["env"])  # type: ignore[arg-type]
+            # Keep a duplicate of the startup pipe read end open so os.write(w_fd, b"1")
+            # does not hit BrokenPipeError when cmd_run closes its copy of r_fd.
+            dup_r = os.dup(kw["pass_fds"][0])  # type: ignore[index]
+            self.addCleanup(os.close, dup_r)
+            return _FakeChild()
+
+        try:
+            os.environ.update(secret_vars)
+            args = gdl._build_parser().parse_args(
+                ["run", "--lock-file", str(self.lock_file), "--owner", "scrub-test", "--mode", "test", "--", "true"]
+            )
+            with mock.patch.object(gdl.subprocess, "Popen", side_effect=_fake_popen):
+                rc = gdl.cmd_run(args)
+            self.assertEqual(rc, 0)
+            for name, val in secret_vars.items():
+                self.assertEqual(captured_child_env.get(name), val)
+                self.assertNotIn(name, os.environ)
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_wrapper_sigkill_aborts_child_before_next_mutation(self) -> None:
+        # Start a switch with a live manifest server; SIGKILL the wrapper PID
+        # when the child fetches /prpc/Worker.Info (after verify, before any POST).
+        fx = ManifestFixture()
+        self.addCleanup(fx.close)
+        info, compose = worker_info()
+        fx.publish([release(compose)])
+        killed = threading.Event()
+        posts: list[str] = []
+        lock_file = self.lock_file
+
+        class _SwitchKillHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/prpc/Worker.Info" and not killed.is_set():
+                    meta = json.loads(lock_file.read_text(encoding="utf-8"))
+                    os.kill(int(meta["wrapper_pid"]), signal.SIGKILL)
+                    killed.set()
+                    time.sleep(0.2)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(info)
+                    return
+                if self.path == "/prpc/Worker.Info":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(info)
+                    return
+                if self.path == "/healthz":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"ok"}')
+                    return
+                role = "primary" if self.server.role == "primary" else "standby"  # type: ignore[attr-defined]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if role == "primary":
+                    payload = {
+                        "ok": True,
+                        "role": "primary",
+                        "automatic_role": True,
+                        "fenced": False,
+                        "drained": False,
+                        "draining": False,
+                        "journal_pending": 0,
+                        "journal_quarantined": 0,
+                        "journal_malformed": 0,
+                        "journal_torn_tails": 0,
+                        "sources": {"gateway": "abcd1234/5"},
+                    }
+                else:
+                    payload = {
+                        "ok": True,
+                        "role": "standby",
+                        "automatic_role": True,
+                        "manifest_parity": True,
+                        "serving_parity": True,
+                        "certs_parity": True,
+                        "promoted": False,
+                        "follower_paused": False,
+                        "follower_halted": False,
+                        "databases": {"gateway": {"verified": True, "stopped": False, "verified_at": "pass-0"}},
+                    }
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+            def do_POST(self) -> None:
+                posts.append(self.path)
+                self.send_response(500)
+                self.end_headers()
+
+        servers = {}
+        for name in ("pub", "primary", "standby"):
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SwitchKillHandler)
+            srv.role = name  # type: ignore[attr-defined]
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.shutdown)
+            self.addCleanup(srv.server_close)
+            servers[name] = f"http://127.0.0.1:{srv.server_port}"
+
+        key = self._make_key("sw.key")
+        err_log = self.td / "child-err.log"
+        out_log = self.td / "child-out.log"
+        with open(out_log, "w", encoding="utf-8") as fout, open(err_log, "w", encoding="utf-8") as ferr:
+            proc = subprocess.Popen(
+                [
+                    "bash", str(ROLL_SCRIPT),
+                    "--mode", "switch",
+                    "--primary-url", servers["pub"],
+                    "--primary-instance-url", servers["primary"],
+                    "--standby-url", servers["standby"],
+                    "--replication-key-file", str(key),
+                    "--manifest-url", fx.manifest_url,
+                    "--target-attestation-url", f"{servers['standby']}/prpc/Worker.Info",
+                    "--standby-instance-id", INSTANCE,
+                ],
+                stdout=fout,
+                stderr=ferr,
+                env=self._env(fx.env()),
+            )
+            rc = proc.wait(timeout=20)
+            self.assertEqual(rc, -signal.SIGKILL)
+            self.assertTrue(killed.is_set(), "wrapper was never SIGKILLed")
+            # Wait for the orphaned child to detect dead wrapper and abort.
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                text = err_log.read_text(encoding="utf-8")
+                if "exited unexpectedly" in text or "aborting before next mutation" in text:
+                    break
+                time.sleep(0.1)
+
+        err_text = err_log.read_text(encoding="utf-8")
+        self.assertIn("exited unexpectedly", err_text)
+        self.assertIn("aborting before next mutation", err_text)
+        self.assertEqual(posts, [], f"expected zero mutating POSTs after wrapper SIGKILL, got {posts}")
+
+    def test_cmd_run_force_break_malformed_lease_warns_and_leaves_file(self) -> None:
+        self.lock_file.write_bytes(b"")
+        self.lock_file.chmod(0o600)
+        self.lease_file.write_text("{broken", encoding="utf-8")
+        self.lease_file.chmod(0o600)
+        refused = self._helper(
+            "run", "--lock-file", str(self.lock_file), "--owner", "r1", "--mode", "fence", "--", "true"
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("malformed", refused.stderr)
+        forced = self._helper(
+            "run", "--lock-file", str(self.lock_file), "--owner", "r1", "--mode", "fence", "--force-break-lock", "--", "true"
+        )
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertIn("left unchanged", forced.stderr)
+        self.assertEqual(self.lease_file.read_text(encoding="utf-8"), "{broken")
+
 
 if __name__ == "__main__":
     unittest.main()

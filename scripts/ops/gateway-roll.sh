@@ -834,6 +834,8 @@ if [[ "$is_mutating_mode" == "true" && "$dry_run" != "true" ]]; then
     if [[ "$lock_file_set" == "true" ]]; then
       verify_args+=("--lock-file=$lock_file")
     fi
+    # scrub_secret_env strips all 6 operator/cloud secret env vars while
+    # intentionally preserving _MALIBU_LOCK_NONCE for verify (unset right after).
     env "${scrub_secret_env[@]}" python3 -I -B "$script_dir/gateway_deploy_lock.py" verify ${verify_args[@]+"${verify_args[@]}"} || exit 1
     malibu_lock_wrapper_pid="$PPID"
     unset _MALIBU_LOCK_NONCE
@@ -848,6 +850,10 @@ if [[ "$is_mutating_mode" == "true" && "$dry_run" != "true" ]]; then
     if [[ "$force_break_lock" == "true" ]]; then
       run_lock_args+=("--force-break-lock")
     fi
+    # Unset unused secret env vars before exec; the 3 remaining vars
+    # (GATEWAY_REPLICATION_KEY, GATEWAY_ADMIN_READ_KEY, PHALA_CLOUD_API_KEY)
+    # are forwarded to the re-exec'd child only and scrubbed from the wrapper
+    # process environment immediately after Popen() inside gateway_deploy_lock.py.
     unset GATEWAY_OPERATOR_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY
     exec python3 -I -B "$script_dir/gateway_deploy_lock.py" run "${run_lock_args[@]}" -- "${BASH:-bash}" -- "$script_dir/gateway-roll.sh" "${orig_args[@]}"
   fi
@@ -1988,6 +1994,7 @@ PY
 # The fenced final pass is left with the last changes. Nothing depends on it
 # but the length of the interruption.
 switch_prepare() {
+  require_lock_wrapper_alive
   local resp_file="$tmp_root/switch-prepare.json"
   local code before now deadline
   # Also refuses when the primary reaches no standby.

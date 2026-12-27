@@ -669,11 +669,22 @@ def _check_lease_for_owner(
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """Check existing lease ownership under the held lock.
 
+    When no lease file exists, returns (False, None) so single mutating runs
+    without an advisory session lease still proceed under the exclusive flock.
+    Malformed/invalid lease files always fail closed unless force_break=True;
+    during cmd_run, force_break warns and leaves the lease file untouched so
+    repair/removal remains explicit via lock-acquire or lock-release.
+
     Returns (existed, evaluated_info). Raises LockError if blocked.
     """
     exists, data, parse_err = _read_safe_json_file(dir_fd, lease_name, lease_path, "lease file")
     if not exists:
         return False, None
+    leave_note = (
+        " (lease file left unchanged; clear or replace it with lock-release/lock-acquire --force-break-lock)"
+        if action.startswith("run ")
+        else ""
+    )
     if parse_err or data is None:
         safe_err = _sanitize_text(parse_err or "invalid lease file", 256)
         if not force_break:
@@ -682,7 +693,7 @@ def _check_lease_for_owner(
                 "inspect it before overriding or pass --force-break-lock"
             )
         sys.stderr.write(
-            f"[gateway-lock] WARNING: --force-break-lock overriding malformed lease file ({safe_err}) during {action}\n"
+            f"[gateway-lock] WARNING: --force-break-lock overriding malformed lease file ({safe_err}) during {action}{leave_note}\n"
         )
         return True, None
 
@@ -695,7 +706,7 @@ def _check_lease_for_owner(
                 "inspect it before overriding or pass --force-break-lock"
             )
         sys.stderr.write(
-            f"[gateway-lock] WARNING: --force-break-lock overriding invalid lease file ({safe_err}) during {action}\n"
+            f"[gateway-lock] WARNING: --force-break-lock overriding invalid lease file ({safe_err}) during {action}{leave_note}\n"
         )
         return True, info
 
@@ -972,6 +983,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         _check_lease_for_owner(dir_fd, lease_name, lease_path, owner, args.force_break_lock, f"run ({mode})")
 
         nonce = secrets.token_hex(32)
+        # Copy env for the re-exec'd child (which reads GATEWAY_REPLICATION_KEY,
+        # GATEWAY_ADMIN_READ_KEY, and PHALA_CLOUD_API_KEY itself), then scrub
+        # all secret env vars from this wrapper's os.environ right after Popen().
         child_env = os.environ.copy()
         child_env[NONCE_ENV_VAR] = nonce
 

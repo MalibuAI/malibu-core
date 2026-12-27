@@ -197,7 +197,11 @@ GATEWAY_OPERATOR_KEY environment variable is not read.
   --lock-ttl SECONDS           lock-acquire: lease TTL, 60..7200 (default: 1800)
   --lock-reason TEXT           lock-acquire: optional human-readable reason (<= 256 chars)
   --force-break-lock           EMERGENCY ONLY: override another owner's unexpired
-                               session lease (prints loud warning to stderr)
+                               session lease (prints loud warning to stderr).
+                               Mutating modes proceed under flock when no lease
+                               exists; on mutating modes --force-break-lock warns
+                               and leaves the lease file untouched (use
+                               lock-acquire/lock-release to replace or remove it).
   -h, --help                   Show help
 EOF
 }

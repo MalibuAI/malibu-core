@@ -62,8 +62,9 @@ and it must never accept consumer subscription OAuth tokens.
   stays valid.
 - **Local usage ledger:** `~/.config/malibu/hybrid-usage.jsonl` (mode `0600`,
   directory `0700`, honoring `XDG_CONFIG_HOME`) records only aggregate token
-  counts, model names, routing reason codes, and estimated USD savings. It
-  never records prompts, responses, or API keys.
+  counts, model names, routing reason codes, and approximate public list-price
+  USD estimates (not billing truth; actual Malibu charges come from the signed
+  rate card). It never records prompts, responses, or API keys.
 
 ## Opt-In Default and ADR-004 Invariant
 
@@ -76,7 +77,11 @@ unchanged and unweakened per [ADR-004](ADR-004-unbypassable-guards.md):
 - `malibu connect --hybrid` supports `claude-code` and `codex` only and refuses
   `--tee`.
 - Missing BYOK credentials fail closed with HTTP `401` (`byok_credential_missing`)
-  unless `--fallback-to-malibu` is explicitly passed.
+  unless `--fallback-to-malibu` is explicitly passed. Requests carrying
+  `provider_bound_artifacts` always refuse fallback and return `401`.
+- `malibu proxy --hybrid` reads `~/.config/malibu/hybrid.json` (written by
+  `malibu connect --hybrid`) as defaults for `policy`, `malibuModel`, and `port`;
+  explicit CLI flags always override.
 - The local proxy binds to `127.0.0.1` or `::1` only, rejects browser `Origin`
   and `Sec-Fetch-Site` headers, checks the `Host` header against DNS rebinding,
   and disables upstream redirect following (`redirect: "manual"`).

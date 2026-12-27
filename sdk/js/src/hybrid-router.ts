@@ -34,16 +34,7 @@ export const DEFAULT_STICKINESS_MAX_ENTRIES = 512;
 export const HYBRID_POLICIES: readonly HybridPolicy[] = ["balanced", "conservative", "aggressive"];
 export const HYBRID_PROVIDERS: readonly HybridProvider[] = ["anthropic", "openai"];
 
-const OPEN_WEIGHT_PREFIXES = [
-  "deepseek",
-  "glm-",
-  "qwen",
-  "kimi",
-  "minimax",
-  "llama",
-  "mistral",
-] as const;
-
+const OPEN_WEIGHT_PREFIXES = ["deepseek", "glm-", "qwen", "kimi", "minimax", "llama", "mistral"] as const;
 const FAST_SLOT_RE = /(haiku|mini|nano|flash|small)/i;
 const FLAGSHIP_MODEL_RE = /(opus|(?:^|[-_/.:])pro(?:$|[-_/.:]))/i;
 const MID_TIER_MODEL_RE = /(sonnet|gpt-5|gpt-4\.1|gpt-4o|(?:^|[-_/.:])o[134](?:$|[-_/.:]))/i;
@@ -54,70 +45,53 @@ const POLICY_THRESHOLDS: Record<HybridPolicy, { coldByok: number; escalateByok: 
   aggressive: { coldByok: 8, escalateByok: 10 },
 };
 
-/** Public reference list pricing in USD per 1,000,000 tokens. */
+/** Approximate public list pricing (USD / 1M tokens) for offline estimation only, not billing truth. */
 export interface ModelReferencePrice {
   readonly inputPerM: number;
   readonly cachedInputPerM: number;
   readonly outputPerM: number;
 }
 
-const REFERENCE_PRICES: readonly { match: RegExp; price: ModelReferencePrice }[] = [
-  // Anthropic closed reference pricing
-  { match: /opus/i, price: { inputPerM: 15, cachedInputPerM: 1.5, outputPerM: 75 } },
-  { match: /sonnet/i, price: { inputPerM: 3, cachedInputPerM: 0.3, outputPerM: 15 } },
-  { match: /haiku/i, price: { inputPerM: 0.8, cachedInputPerM: 0.08, outputPerM: 4 } },
-  // OpenAI closed reference pricing
-  { match: /o[13]-pro/i, price: { inputPerM: 20, cachedInputPerM: 10, outputPerM: 80 } },
-  { match: /gpt-5.*pro/i, price: { inputPerM: 15, cachedInputPerM: 1.5, outputPerM: 60 } },
-  { match: /gpt-5-nano/i, price: { inputPerM: 0.05, cachedInputPerM: 0.005, outputPerM: 0.4 } },
-  { match: /gpt-5-mini/i, price: { inputPerM: 0.25, cachedInputPerM: 0.025, outputPerM: 2 } },
-  { match: /gpt-5/i, price: { inputPerM: 1.25, cachedInputPerM: 0.125, outputPerM: 10 } },
-  { match: /gpt-4\.1-nano/i, price: { inputPerM: 0.1, cachedInputPerM: 0.025, outputPerM: 0.4 } },
-  { match: /gpt-4\.1-mini/i, price: { inputPerM: 0.4, cachedInputPerM: 0.1, outputPerM: 1.6 } },
-  { match: /gpt-4\.1/i, price: { inputPerM: 2, cachedInputPerM: 0.5, outputPerM: 8 } },
-  { match: /gpt-4o-mini/i, price: { inputPerM: 0.15, cachedInputPerM: 0.075, outputPerM: 0.6 } },
-  { match: /gpt-4o/i, price: { inputPerM: 2.5, cachedInputPerM: 1.25, outputPerM: 10 } },
-  { match: /o3-mini|o4-mini/i, price: { inputPerM: 1.1, cachedInputPerM: 0.55, outputPerM: 4.4 } },
-  { match: /\bo[13]\b/i, price: { inputPerM: 2, cachedInputPerM: 0.5, outputPerM: 8 } },
-  // Open-weight reference pricing (Malibu lane)
-  { match: /deepseek/i, price: { inputPerM: 0.2, cachedInputPerM: 0.05, outputPerM: 0.6 } },
-  { match: /glm-/i, price: { inputPerM: 0.25, cachedInputPerM: 0.06, outputPerM: 0.8 } },
-  { match: /qwen/i, price: { inputPerM: 0.2, cachedInputPerM: 0.05, outputPerM: 0.6 } },
-  { match: /kimi/i, price: { inputPerM: 0.35, cachedInputPerM: 0.08, outputPerM: 1.2 } },
-  { match: /minimax/i, price: { inputPerM: 0.25, cachedInputPerM: 0.05, outputPerM: 0.9 } },
-  { match: /llama|mistral/i, price: { inputPerM: 0.2, cachedInputPerM: 0.05, outputPerM: 0.6 } },
+const REFERENCE_PRICES: readonly [RegExp, number, number, number][] = [
+  [/opus/i, 15, 1.5, 75],
+  [/sonnet/i, 3, 0.3, 15],
+  [/haiku/i, 0.8, 0.08, 4],
+  [/o[13]-pro/i, 20, 10, 80],
+  [/gpt-5.*pro/i, 15, 1.5, 60],
+  [/gpt-5-nano/i, 0.05, 0.005, 0.4],
+  [/gpt-5-mini/i, 0.25, 0.025, 2],
+  [/gpt-5/i, 1.25, 0.125, 10],
+  [/gpt-4\.1-nano/i, 0.1, 0.025, 0.4],
+  [/gpt-4\.1-mini/i, 0.4, 0.1, 1.6],
+  [/gpt-4\.1/i, 2, 0.5, 8],
+  [/gpt-4o-mini/i, 0.15, 0.075, 0.6],
+  [/gpt-4o/i, 2.5, 1.25, 10],
+  [/o3-mini|o4-mini/i, 1.1, 0.55, 4.4],
+  [/\bo[13]\b/i, 2, 0.5, 8],
+  [/deepseek|qwen|llama|mistral/i, 0.2, 0.05, 0.6],
+  [/glm-/i, 0.25, 0.06, 0.8],
+  [/kimi/i, 0.35, 0.08, 1.2],
+  [/minimax/i, 0.25, 0.05, 0.9],
 ];
 
 const FALLBACK_CLOSED_PRICE: ModelReferencePrice = { inputPerM: 3, cachedInputPerM: 0.3, outputPerM: 15 };
 const FALLBACK_MALIBU_PRICE: ModelReferencePrice = { inputPerM: 0.25, cachedInputPerM: 0.05, outputPerM: 0.8 };
 
 export function lookupReferencePrice(model: string, lane: HybridLane): ModelReferencePrice {
-  for (const entry of REFERENCE_PRICES) {
-    if (entry.match.test(model)) return entry.price;
+  for (const [match, inputPerM, cachedInputPerM, outputPerM] of REFERENCE_PRICES) {
+    if (match.test(model)) return { inputPerM, cachedInputPerM, outputPerM };
   }
   return lane === "malibu" ? FALLBACK_MALIBU_PRICE : FALLBACK_CLOSED_PRICE;
 }
 
-function roundUsd(value: number): number {
-  return Math.round(value * 1_000_000) / 1_000_000;
-}
+const roundUsd = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
 
-export function estimateCostUsd(
-  model: string,
-  lane: HybridLane,
-  inputTokens: number,
-  cachedInputTokens: number,
-  outputTokens: number,
-): number {
+export function estimateCostUsd(model: string, lane: HybridLane, inputTokens: number, cachedInputTokens: number, outputTokens: number): number {
   const price = lookupReferencePrice(model, lane);
-  const safeInput = Math.max(0, Number.isFinite(inputTokens) ? inputTokens : 0);
-  const safeCached = Math.max(0, Math.min(safeInput, Number.isFinite(cachedInputTokens) ? cachedInputTokens : 0));
-  const safeOutput = Math.max(0, Number.isFinite(outputTokens) ? outputTokens : 0);
-  const uncachedInput = safeInput - safeCached;
-  const cost =
-    (uncachedInput * price.inputPerM + safeCached * price.cachedInputPerM + safeOutput * price.outputPerM) /
-    1_000_000;
-  return roundUsd(cost);
+  const safeIn = Math.max(0, Number.isFinite(inputTokens) ? inputTokens : 0);
+  const safeCached = Math.max(0, Math.min(safeIn, Number.isFinite(cachedInputTokens) ? cachedInputTokens : 0));
+  const safeOut = Math.max(0, Number.isFinite(outputTokens) ? outputTokens : 0);
+  return roundUsd(((safeIn - safeCached) * price.inputPerM + safeCached * price.cachedInputPerM + safeOut * price.outputPerM) / 1_000_000);
 }
 
 export function computeHybridUsageCosts(params: {
@@ -128,28 +102,47 @@ export function computeHybridUsageCosts(params: {
   cachedInputTokens: number;
   outputTokens: number;
 }): { estimatedActualUsd: number; estimatedClosedUsd: number; estimatedSavingsUsd: number } {
-  const estimatedActualUsd = estimateCostUsd(
-    params.model,
-    params.lane,
-    params.inputTokens,
-    params.cachedInputTokens,
-    params.outputTokens,
-  );
+  const estimatedActualUsd = estimateCostUsd(params.model, params.lane, params.inputTokens, params.cachedInputTokens, params.outputTokens);
   const estimatedClosedUsd =
     params.lane === "byok" && params.model === params.baselineModel
       ? estimatedActualUsd
-      : estimateCostUsd(
-          params.baselineModel,
-          "byok",
-          params.inputTokens,
-          params.cachedInputTokens,
-          params.outputTokens,
-        );
-  return {
-    estimatedActualUsd,
-    estimatedClosedUsd,
-    estimatedSavingsUsd: roundUsd(estimatedClosedUsd - estimatedActualUsd),
-  };
+      : estimateCostUsd(params.baselineModel, "byok", params.inputTokens, params.cachedInputTokens, params.outputTokens);
+  return { estimatedActualUsd, estimatedClosedUsd, estimatedSavingsUsd: roundUsd(estimatedClosedUsd - estimatedActualUsd) };
+}
+
+export interface HybridConfig {
+  version: 1;
+  harness?: string;
+  policy?: HybridPolicy;
+  malibuModel?: string;
+  port?: number;
+  updatedAt?: string;
+}
+
+export function hybridConfigPath(env: Record<string, string | undefined> = process.env): string {
+  return join(malibuConfigDir(env), "hybrid.json");
+}
+
+export function readHybridConfig(env: Record<string, string | undefined> = process.env): HybridConfig | undefined {
+  const path = hybridConfigPath(env);
+  if (!existsSync(path)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    if (!parsed || parsed.version !== 1) return undefined;
+    const out: HybridConfig = { version: 1 };
+    if (typeof parsed.harness === "string") out.harness = parsed.harness;
+    if (typeof parsed.policy === "string" && (HYBRID_POLICIES as readonly string[]).includes(parsed.policy)) {
+      out.policy = parsed.policy as HybridPolicy;
+    }
+    if (typeof parsed.malibuModel === "string" && parsed.malibuModel.trim() !== "") out.malibuModel = parsed.malibuModel.trim();
+    if (typeof parsed.port === "number" && Number.isInteger(parsed.port) && parsed.port >= 1 && parsed.port <= 65535) {
+      out.port = parsed.port;
+    }
+    if (typeof parsed.updatedAt === "string") out.updatedAt = parsed.updatedAt;
+    return out;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface StickinessEntry {
@@ -160,24 +153,17 @@ export interface StickinessEntry {
   expiresAtMs: number;
 }
 
-/**
- * Bounded in-memory LRU mapping opaque SHA-256 conversation keys to their
- * active routing lane for cache-aware stickiness. Never stores raw prompts.
- */
+/** Bounded LRU mapping opaque SHA-256 conversation keys to active lanes. Never stores prompts. */
 export class HybridStickinessStore {
   private readonly maxEntries: number;
   private readonly entries = new Map<string, StickinessEntry>();
 
   constructor(maxEntries = DEFAULT_STICKINESS_MAX_ENTRIES) {
-    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
-      throw new Error("maxEntries must be a positive integer");
-    }
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) throw new Error("maxEntries must be a positive integer");
     this.maxEntries = maxEntries;
   }
 
-  get size(): number {
-    return this.entries.size;
-  }
+  get size(): number { return this.entries.size; }
 
   get(key: string, nowMs = Date.now()): StickinessEntry | undefined {
     const entry = this.entries.get(key);
@@ -186,7 +172,6 @@ export class HybridStickinessStore {
       this.entries.delete(key);
       return undefined;
     }
-    // Refresh LRU recency.
     this.entries.delete(key);
     this.entries.set(key, entry);
     return entry;
@@ -202,13 +187,8 @@ export class HybridStickinessStore {
     }
   }
 
-  delete(key: string): void {
-    this.entries.delete(key);
-  }
-
-  clear(): void {
-    this.entries.clear();
-  }
+  delete(key: string): void { this.entries.delete(key); }
+  clear(): void { this.entries.clear(); }
 }
 
 export interface ClassifyHybridTurnInput {
@@ -232,14 +212,9 @@ export interface HybridClassification {
   conversationKey: string;
 }
 
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
+const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
-function getHeader(
-  headers: Record<string, string | string[] | undefined> | undefined,
-  name: string,
-): string | undefined {
+function getHeader(headers: Record<string, string | string[] | undefined> | undefined, name: string): string | undefined {
   if (!headers) return undefined;
   const target = name.toLowerCase();
   for (const [k, v] of Object.entries(headers)) {
@@ -252,8 +227,7 @@ function getHeader(
 
 function isOpenWeightOrAuto(model: string): boolean {
   const lower = model.toLowerCase();
-  if (lower === "auto" || lower.startsWith("malibu/") || lower.startsWith("aa:")) return true;
-  return OPEN_WEIGHT_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  return lower === "auto" || lower.startsWith("malibu/") || lower.startsWith("aa:") || OPEN_WEIGHT_PREFIXES.some((p) => lower.startsWith(p));
 }
 
 function baselineFor(rawModel: string, provider: HybridProvider): string {
@@ -271,9 +245,8 @@ function extractTextSnippet(value: unknown, maxLen = 2048): string {
   let out = "";
   for (const item of value) {
     if (out.length >= maxLen) break;
-    if (typeof item === "string") {
-      out += item;
-    } else if (item && typeof item === "object") {
+    if (typeof item === "string") out += item;
+    else if (item && typeof item === "object") {
       const rec = item as Record<string, unknown>;
       if (typeof rec.text === "string") out += rec.text;
       else if (typeof rec.content === "string") out += rec.content;
@@ -282,10 +255,7 @@ function extractTextSnippet(value: unknown, maxLen = 2048): string {
   return out.slice(0, maxLen);
 }
 
-/**
- * Computes an opaque SHA-256 conversation key from headers, response IDs, or
- * the system prompt plus first user turn. Callers never store raw prompt text.
- */
+/** Opaque SHA-256 conversation key from headers, response IDs, or system + first user turn. */
 export function deriveConversationKey(input: {
   wire: HybridWireFormat;
   body: Record<string, unknown>;
@@ -293,14 +263,9 @@ export function deriveConversationKey(input: {
 }): string {
   const headerId = getHeader(input.headers, "x-conversation-id");
   if (headerId) return sha256Hex(`hdr:${headerId}`);
-
   const prevResp = input.body.previous_response_id;
-  if (typeof prevResp === "string" && prevResp.trim() !== "") {
-    return sha256Hex(`resp:${prevResp.trim()}`);
-  }
-
+  if (typeof prevResp === "string" && prevResp.trim() !== "") return sha256Hex(`resp:${prevResp.trim()}`);
   const systemText = extractTextSnippet(input.body.system ?? input.body.instructions);
-  let firstUser = "";
   const list = Array.isArray(input.body.messages)
     ? input.body.messages
     : Array.isArray(input.body.input)
@@ -308,70 +273,47 @@ export function deriveConversationKey(input: {
       : typeof input.body.input === "string"
         ? [{ role: "user", content: input.body.input }]
         : [];
+  let firstUser = "";
   for (const item of list) {
-    if (item && typeof item === "object") {
-      const rec = item as Record<string, unknown>;
-      if (rec.role === "user") {
-        firstUser = extractTextSnippet(rec.content);
-        break;
-      }
+    if (item && typeof item === "object" && (item as Record<string, unknown>).role === "user") {
+      firstUser = extractTextSnippet((item as Record<string, unknown>).content);
+      break;
     }
   }
-  if (systemText !== "" || firstUser !== "") {
-    return sha256Hex(`turn:${input.wire}:${systemText}\0${firstUser}`);
-  }
-  const model = typeof input.body.model === "string" ? input.body.model.trim() : "";
-  return sha256Hex(`anon:${input.wire}:${model}`);
+  if (systemText !== "" || firstUser !== "") return sha256Hex(`turn:${input.wire}:${systemText}\0${firstUser}`);
+  return sha256Hex(`anon:${input.wire}:${typeof input.body.model === "string" ? input.body.model.trim() : ""}`);
 }
 
 /** Detects provider-bound signed/encrypted artifacts that must stay on BYOK. */
 export function hasProviderBoundArtifacts(body: Record<string, unknown>): boolean {
-  if (typeof body.previous_response_id === "string" && body.previous_response_id.trim() !== "") {
-    return true;
-  }
-  const topReasoning = body.reasoning;
-  if (topReasoning && typeof topReasoning === "object") {
-    const enc = (topReasoning as Record<string, unknown>).encrypted_content;
+  if (typeof body.previous_response_id === "string" && body.previous_response_id.trim() !== "") return true;
+  if (body.reasoning && typeof body.reasoning === "object") {
+    const enc = (body.reasoning as Record<string, unknown>).encrypted_content;
     if (typeof enc === "string" && enc.trim() !== "") return true;
   }
-
-  const roots: unknown[] = [];
-  if (Array.isArray(body.messages)) roots.push(body.messages);
-  if (Array.isArray(body.input)) roots.push(body.input);
-
-  const stack: Array<{ value: unknown; depth: number }> = roots.map((value) => ({ value, depth: 0 }));
+  const stack: Array<{ value: unknown; depth: number }> = [];
+  if (Array.isArray(body.messages)) stack.push({ value: body.messages, depth: 0 });
+  if (Array.isArray(body.input)) stack.push({ value: body.input, depth: 0 });
   let visited = 0;
-  const maxNodes = 4096;
-  const maxDepth = 8;
-
-  while (stack.length > 0 && visited < maxNodes) {
-    const current = stack.pop()!;
+  while (stack.length > 0 && visited < 4096) {
+    const { value, depth } = stack.pop()!;
     visited++;
-    const val = current.value;
-    if (Array.isArray(val)) {
-      if (current.depth < maxDepth) {
-        for (const item of val) {
-          if (item && typeof item === "object") stack.push({ value: item, depth: current.depth + 1 });
-        }
-      }
+    if (Array.isArray(value)) {
+      if (depth < 8) for (const item of value) if (item && typeof item === "object") stack.push({ value: item, depth: depth + 1 });
       continue;
     }
-    if (!val || typeof val !== "object") continue;
-    const rec = val as Record<string, unknown>;
+    if (!value || typeof value !== "object") continue;
+    const rec = value as Record<string, unknown>;
     if (rec.type === "redacted_thinking") return true;
-    if (rec.type === "thinking" && typeof rec.signature === "string" && rec.signature.trim() !== "") {
-      return true;
-    }
-    if (rec.type === "reasoning" && typeof rec.encrypted_content === "string" && rec.encrypted_content.trim() !== "") {
-      return true;
-    }
+    if (rec.type === "thinking" && typeof rec.signature === "string" && rec.signature.trim() !== "") return true;
+    if (rec.type === "reasoning" && typeof rec.encrypted_content === "string" && rec.encrypted_content.trim() !== "") return true;
     if (rec.reasoning && typeof rec.reasoning === "object") {
       const enc = (rec.reasoning as Record<string, unknown>).encrypted_content;
       if (typeof enc === "string" && enc.trim() !== "") return true;
     }
-    if (current.depth < maxDepth) {
-      if (Array.isArray(rec.content)) stack.push({ value: rec.content, depth: current.depth + 1 });
-      if (Array.isArray(rec.output)) stack.push({ value: rec.output, depth: current.depth + 1 });
+    if (depth < 8) {
+      if (Array.isArray(rec.content)) stack.push({ value: rec.content, depth: depth + 1 });
+      if (Array.isArray(rec.output)) stack.push({ value: rec.output, depth: depth + 1 });
     }
   }
   return false;
@@ -381,14 +323,8 @@ function estimatePromptTokens(body: Record<string, unknown>): number {
   let chars = 0;
   const measure = (value: unknown, depth: number): void => {
     if (depth > 8 || chars > 2_000_000) return;
-    if (typeof value === "string") {
-      chars += value.length;
-      return;
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) measure(item, depth + 1);
-      return;
-    }
+    if (typeof value === "string") { chars += value.length; return; }
+    if (Array.isArray(value)) { for (const item of value) measure(item, depth + 1); return; }
     if (value && typeof value === "object") {
       const rec = value as Record<string, unknown>;
       for (const k of ["text", "content", "input", "instructions", "system", "arguments", "description"]) {
@@ -396,11 +332,7 @@ function estimatePromptTokens(body: Record<string, unknown>): number {
       }
     }
   };
-  measure(body.system, 0);
-  measure(body.instructions, 0);
-  measure(body.messages, 0);
-  measure(body.input, 0);
-  measure(body.tools, 0);
+  for (const field of [body.system, body.instructions, body.messages, body.input, body.tools]) measure(field, 0);
   return Math.ceil(chars / 4);
 }
 
@@ -414,16 +346,8 @@ function extractReasoningEffort(body: Record<string, unknown>): string | undefin
 }
 
 function hasExplicitThinkingEnabled(body: Record<string, unknown>): boolean {
-  const thinking = body.thinking;
-  if (!thinking || typeof thinking !== "object") return false;
-  const type = (thinking as Record<string, unknown>).type;
-  return type === "enabled" || type === "adaptive";
-}
-
-function turnDepth(body: Record<string, unknown>): number {
-  if (Array.isArray(body.messages)) return body.messages.length;
-  if (Array.isArray(body.input)) return body.input.length;
-  return 1;
+  const t = body.thinking;
+  return Boolean(t && typeof t === "object" && ((t as Record<string, unknown>).type === "enabled" || (t as Record<string, unknown>).type === "adaptive"));
 }
 
 function scoreComplexity(body: Record<string, unknown>, rawModel: string): {
@@ -432,41 +356,25 @@ function scoreComplexity(body: Record<string, unknown>, rawModel: string): {
   highReasoning: boolean;
   flagshipModel: boolean;
 } {
-  const lowerModel = rawModel.toLowerCase();
+  const lower = rawModel.toLowerCase();
   const thinkingEnabled = hasExplicitThinkingEnabled(body);
   const effort = extractReasoningEffort(body);
   const highReasoning = effort === "high" || effort === "xhigh";
-  const flagshipModel = FLAGSHIP_MODEL_RE.test(lowerModel);
-
-  let score = 0;
-  if (flagshipModel) score += 4;
-  else if (MID_TIER_MODEL_RE.test(lowerModel)) score += 2;
-  else if (!FAST_SLOT_RE.test(lowerModel) && rawModel !== "") score += 1;
-
+  const flagshipModel = FLAGSHIP_MODEL_RE.test(lower);
+  let score = flagshipModel ? 4 : MID_TIER_MODEL_RE.test(lower) ? 2 : !FAST_SLOT_RE.test(lower) && rawModel !== "" ? 1 : 0;
   if (thinkingEnabled) score += 3;
   if (highReasoning) score += 3;
   else if (effort === "medium") score += 1;
-
   const estTokens = estimatePromptTokens(body);
-  if (estTokens >= 64_000) score += 3;
-  else if (estTokens >= 16_000) score += 2;
-  else if (estTokens >= 4_000) score += 1;
-
+  score += estTokens >= 64_000 ? 3 : estTokens >= 16_000 ? 2 : estTokens >= 4_000 ? 1 : 0;
   const toolCount = Array.isArray(body.tools) ? body.tools.length : 0;
-  if (toolCount >= 12) score += 2;
-  else if (toolCount >= 4) score += 1;
-
-  const depth = turnDepth(body);
-  if (depth >= 16) score += 2;
-  else if (depth >= 6) score += 1;
-
+  score += toolCount >= 12 ? 2 : toolCount >= 4 ? 1 : 0;
+  const depth = Array.isArray(body.messages) ? body.messages.length : Array.isArray(body.input) ? body.input.length : 1;
+  score += depth >= 16 ? 2 : depth >= 6 ? 1 : 0;
   return { score, thinkingEnabled, highReasoning, flagshipModel };
 }
 
-/**
- * Deterministically classifies a single request into either the `malibu` lane
- * or the `byok` lane without issuing an extra LLM call.
- */
+/** Deterministically classifies a turn into `malibu` or `byok` without an extra LLM call. */
 export function classifyHybridTurn(input: ClassifyHybridTurnInput): HybridClassification {
   const policy: HybridPolicy = input.policy ?? "balanced";
   const configuredMalibu = (input.malibuModel ?? DEFAULT_HYBRID_MALIBU_MODEL).trim() || DEFAULT_HYBRID_MALIBU_MODEL;
@@ -475,195 +383,66 @@ export function classifyHybridTurn(input: ClassifyHybridTurnInput): HybridClassi
   const rawModel = typeof input.body.model === "string" ? input.body.model.trim() : "";
   const lowerModel = rawModel.toLowerCase();
   const baselineClosedModel = baselineFor(rawModel, input.provider);
-  const conversationKey = deriveConversationKey({
-    wire: input.wire,
-    body: input.body,
-    headers: input.headers,
-  });
+  const conversationKey = deriveConversationKey({ wire: input.wire, body: input.body, headers: input.headers });
 
-  const remember = (lane: HybridLane, model: string, reason: HybridReason): void => {
-    input.stickiness?.set(conversationKey, {
-      lane,
-      model,
-      reason,
-      updatedAtMs: nowMs,
-      expiresAtMs: nowMs + cacheTtlMs,
-    });
+  const done = (lane: HybridLane, model: string, reason: HybridReason, sticky: boolean, save = true): HybridClassification => {
+    if (save) input.stickiness?.set(conversationKey, { lane, model, reason, updatedAtMs: nowMs, expiresAtMs: nowMs + cacheTtlMs });
+    return { lane, model, baselineClosedModel, reason, sticky, conversationKey };
   };
 
   // 1. Explicit malibu/*, auto, aa:*, or open-weight prefixes.
+  // Gateway auto-routing accepts "malibu/auto" verbatim (see gateway/internal/router/auto_routing_test.go).
   if (isOpenWeightOrAuto(rawModel)) {
-    let target: string;
-    if (lowerModel === "malibu/auto") {
-      target = "malibu/auto";
-    } else if (lowerModel === "auto") {
-      target = configuredMalibu;
-    } else if (lowerModel.startsWith("malibu/")) {
-      const stripped = rawModel.slice("malibu/".length).trim();
-      target = stripped === "" ? configuredMalibu : stripped;
-    } else {
-      target = rawModel;
-    }
-    remember("malibu", target, "explicit_malibu");
-    return {
-      lane: "malibu",
-      model: target,
-      baselineClosedModel,
-      reason: "explicit_malibu",
-      sticky: false,
-      conversationKey,
-    };
+    const target =
+      lowerModel === "malibu/auto"
+        ? "malibu/auto"
+        : lowerModel === "auto"
+          ? configuredMalibu
+          : lowerModel.startsWith("malibu/")
+            ? rawModel.slice("malibu/".length).trim() || configuredMalibu
+            : rawModel;
+    return done("malibu", target, "explicit_malibu", false);
   }
 
   // 2. Explicit byok/*.
   if (lowerModel.startsWith("byok/")) {
-    const stripped = rawModel.slice("byok/".length).trim();
-    const target = stripped === "" ? baselineClosedModel : stripped;
-    remember("byok", target, "explicit_byok");
-    return {
-      lane: "byok",
-      model: target,
-      baselineClosedModel,
-      reason: "explicit_byok",
-      sticky: false,
-      conversationKey,
-    };
+    return done("byok", rawModel.slice("byok/".length).trim() || baselineClosedModel, "explicit_byok", false);
   }
 
-  // 3. Provider-bound artifacts must stay on BYOK.
+  // 3. Provider-bound artifacts stay on BYOK.
+  const byokModel = rawModel || baselineClosedModel;
   if (hasProviderBoundArtifacts(input.body)) {
-    const target = rawModel || baselineClosedModel;
-    remember("byok", target, "provider_bound_artifacts");
-    return {
-      lane: "byok",
-      model: target,
-      baselineClosedModel,
-      reason: "provider_bound_artifacts",
-      sticky: true,
-      conversationKey,
-    };
+    return done("byok", byokModel, "provider_bound_artifacts", true);
   }
 
-  // 4. Fast/lightweight model slots offload to Malibu.
-  if (rawModel !== "" && FAST_SLOT_RE.test(lowerModel)) {
-    // Do not clobber an active BYOK pin on the same conversation key.
-    if (!input.stickiness?.get(conversationKey, nowMs)) {
-      remember("malibu", configuredMalibu, "fast_slot_offload");
-    }
-    return {
-      lane: "malibu",
-      model: configuredMalibu,
-      baselineClosedModel,
-      reason: "fast_slot_offload",
-      sticky: false,
-      conversationKey,
-    };
-  }
-
-  // 5 & 6. Cache-aware conversation stickiness + complexity scoring.
+  // 4. Score complexity before fast-slot offload so explicit thinking or high/xhigh effort escalates.
   const thresholds = POLICY_THRESHOLDS[policy];
   const complexity = scoreComplexity(input.body, rawModel);
-  const byokModel = rawModel || baselineClosedModel;
   const activePin = input.stickiness?.get(conversationKey, nowMs);
 
+  if (rawModel !== "" && FAST_SLOT_RE.test(lowerModel) && !complexity.thinkingEnabled && !complexity.highReasoning) {
+    return done("malibu", configuredMalibu, "fast_slot_offload", false, !activePin);
+  }
+
+  // 5. Cache-aware conversation stickiness.
   if (activePin) {
-    if (activePin.lane === "byok") {
-      const target = rawModel || activePin.model || baselineClosedModel;
-      remember("byok", target, "sticky_byok_cache");
-      return {
-        lane: "byok",
-        model: target,
-        baselineClosedModel,
-        reason: "sticky_byok_cache",
-        sticky: true,
-        conversationKey,
-      };
-    }
-
-    // Active malibu pin stays warm unless a strong escalation signal fires.
-    if (complexity.thinkingEnabled) {
-      remember("byok", byokModel, "escalation_thinking");
-      return {
-        lane: "byok",
-        model: byokModel,
-        baselineClosedModel,
-        reason: "escalation_thinking",
-        sticky: false,
-        conversationKey,
-      };
-    }
-    if (complexity.highReasoning) {
-      remember("byok", byokModel, "escalation_reasoning_high");
-      return {
-        lane: "byok",
-        model: byokModel,
-        baselineClosedModel,
-        reason: "escalation_reasoning_high",
-        sticky: false,
-        conversationKey,
-      };
-    }
-    if (complexity.flagshipModel) {
-      remember("byok", byokModel, "escalation_flagship_model");
-      return {
-        lane: "byok",
-        model: byokModel,
-        baselineClosedModel,
-        reason: "escalation_flagship_model",
-        sticky: false,
-        conversationKey,
-      };
-    }
-    if (complexity.score >= thresholds.escalateByok) {
-      remember("byok", byokModel, "escalation_complexity");
-      return {
-        lane: "byok",
-        model: byokModel,
-        baselineClosedModel,
-        reason: "escalation_complexity",
-        sticky: false,
-        conversationKey,
-      };
-    }
-
-    const stickyModel = activePin.model || configuredMalibu;
-    remember("malibu", stickyModel, "sticky_malibu_cache");
-    return {
-      lane: "malibu",
-      model: stickyModel,
-      baselineClosedModel,
-      reason: "sticky_malibu_cache",
-      sticky: true,
-      conversationKey,
-    };
+    if (activePin.lane === "byok") return done("byok", rawModel || activePin.model || baselineClosedModel, "sticky_byok_cache", true);
+    if (complexity.thinkingEnabled) return done("byok", byokModel, "escalation_thinking", false);
+    if (complexity.highReasoning) return done("byok", byokModel, "escalation_reasoning_high", false);
+    if (complexity.flagshipModel) return done("byok", byokModel, "escalation_flagship_model", false);
+    if (complexity.score >= thresholds.escalateByok) return done("byok", byokModel, "escalation_complexity", false);
+    return done("malibu", activePin.model || configuredMalibu, "sticky_malibu_cache", true);
   }
 
-  // Cold-start classification.
-  if (complexity.score >= thresholds.coldByok) {
-    remember("byok", byokModel, "cold_start_byok");
-    return {
-      lane: "byok",
-      model: byokModel,
-      baselineClosedModel,
-      reason: "cold_start_byok",
-      sticky: false,
-      conversationKey,
-    };
-  }
-
-  remember("malibu", configuredMalibu, "cold_start_malibu");
-  return {
-    lane: "malibu",
-    model: configuredMalibu,
-    baselineClosedModel,
-    reason: "cold_start_malibu",
-    sticky: false,
-    conversationKey,
-  };
+  // 6. Cold-start decision.
+  if (complexity.thinkingEnabled) return done("byok", byokModel, "escalation_thinking", false);
+  if (complexity.highReasoning) return done("byok", byokModel, "escalation_reasoning_high", false);
+  if (complexity.score >= thresholds.coldByok) return done("byok", byokModel, "cold_start_byok", false);
+  return done("malibu", configuredMalibu, "cold_start_malibu", false);
 }
 
 // ---------------------------------------------------------------------------
-// Local aggregate usage & savings ledger
+// Local aggregate usage ledger
 
 export interface HybridUsageRecord {
   ts: string;
@@ -733,10 +512,7 @@ function isValidUsageRecord(value: unknown): value is HybridUsageRecord {
   );
 }
 
-/**
- * Append-only JSONL store for aggregate hybrid routing metrics.
- * Strictly writes an allowlisted set of numeric/metadata fields (0600 file in 0700 dir).
- */
+/** Append-only JSONL ledger (0600 file in 0700 dir) writing allowlisted numeric/metadata fields only. */
 export class HybridUsageStore {
   readonly path: string;
 
@@ -746,19 +522,9 @@ export class HybridUsageStore {
 
   append(input: HybridUsageInput): HybridUsageRecord {
     const inputTokens = Math.max(0, Math.round(Number.isFinite(input.inputTokens) ? input.inputTokens : 0));
-    const cachedInputTokens = Math.max(
-      0,
-      Math.min(inputTokens, Math.round(Number.isFinite(input.cachedInputTokens ?? 0) ? (input.cachedInputTokens ?? 0) : 0)),
-    );
+    const cachedInputTokens = Math.max(0, Math.min(inputTokens, Math.round(Number.isFinite(input.cachedInputTokens ?? 0) ? (input.cachedInputTokens ?? 0) : 0)));
     const outputTokens = Math.max(0, Math.round(Number.isFinite(input.outputTokens) ? input.outputTokens : 0));
-    const costs = computeHybridUsageCosts({
-      lane: input.lane,
-      model: input.model,
-      baselineModel: input.baselineModel,
-      inputTokens,
-      cachedInputTokens,
-      outputTokens,
-    });
+    const costs = computeHybridUsageCosts({ lane: input.lane, model: input.model, baselineModel: input.baselineModel, inputTokens, cachedInputTokens, outputTokens });
     const record: HybridUsageRecord = {
       ts: input.ts ?? new Date().toISOString(),
       lane: input.lane,
@@ -770,19 +536,11 @@ export class HybridUsageStore {
       inputTokens,
       cachedInputTokens,
       outputTokens,
-      estimatedActualUsd: costs.estimatedActualUsd,
-      estimatedClosedUsd: costs.estimatedClosedUsd,
-      estimatedSavingsUsd: costs.estimatedSavingsUsd,
+      ...costs,
     };
-
-    const dir = join(this.path, "..");
-    ensurePrivateDir(dir);
+    ensurePrivateDir(join(this.path, ".."));
     const fd = openSync(this.path, "a", 0o600);
-    try {
-      writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8");
-    } finally {
-      closeSync(fd);
-    }
+    try { writeSync(fd, JSON.stringify(record) + "\n", undefined, "utf8"); } finally { closeSync(fd); }
     if (process.platform !== "win32") chmodSync(this.path, 0o600);
     return record;
   }
@@ -790,11 +548,7 @@ export class HybridUsageStore {
   readAll(): HybridUsageRecord[] {
     if (!existsSync(this.path)) return [];
     let raw: string;
-    try {
-      raw = readFileSync(this.path, "utf8");
-    } catch {
-      return [];
-    }
+    try { raw = readFileSync(this.path, "utf8"); } catch { return []; }
     const out: HybridUsageRecord[] = [];
     for (const line of raw.split("\n")) {
       const trimmed = line.trim();
@@ -803,33 +557,21 @@ export class HybridUsageStore {
         const parsed = JSON.parse(trimmed) as unknown;
         if (isValidUsageRecord(parsed)) out.push(parsed);
       } catch {
-        // Skip malformed lines cleanly.
+        // Skip malformed lines.
       }
     }
     return out;
   }
 
-  reset(): void {
-    rmSync(this.path, { force: true });
-  }
+  reset(): void { rmSync(this.path, { force: true }); }
 }
 
-export function summarizeHybridUsage(
-  records: readonly HybridUsageRecord[],
-  options: { sinceMs?: number } = {},
-): HybridUsageSummary {
+export function summarizeHybridUsage(records: readonly HybridUsageRecord[], options: { sinceMs?: number } = {}): HybridUsageSummary {
   const sinceMs = options.sinceMs;
-  let requests = 0;
-  let malibuRequests = 0;
-  let byokRequests = 0;
-  let inputTokens = 0;
-  let cachedInputTokens = 0;
-  let outputTokens = 0;
-  let estimatedActualUsd = 0;
-  let estimatedClosedUsd = 0;
-  let estimatedSavingsUsd = 0;
+  let requests = 0, malibuRequests = 0, byokRequests = 0, inputTokens = 0, cachedInputTokens = 0, outputTokens = 0;
+  let estimatedActualUsd = 0, estimatedClosedUsd = 0, estimatedSavingsUsd = 0;
   const byReason: Record<string, number> = {};
-  const byModel: Record<string, { requests: number; lane: HybridLane; estimatedActualUsd: number; estimatedSavingsUsd: number }> = {};
+  const byModel: HybridUsageSummary["byModel"] = {};
 
   for (const r of records) {
     if (sinceMs !== undefined) {
@@ -837,8 +579,7 @@ export function summarizeHybridUsage(
       if (!Number.isFinite(tsMs) || tsMs < sinceMs) continue;
     }
     requests++;
-    if (r.lane === "malibu") malibuRequests++;
-    else byokRequests++;
+    if (r.lane === "malibu") malibuRequests++; else byokRequests++;
     inputTokens += r.inputTokens;
     cachedInputTokens += r.cachedInputTokens;
     outputTokens += r.outputTokens;
@@ -853,12 +594,7 @@ export function summarizeHybridUsage(
       existing.estimatedActualUsd = roundUsd(existing.estimatedActualUsd + r.estimatedActualUsd);
       existing.estimatedSavingsUsd = roundUsd(existing.estimatedSavingsUsd + r.estimatedSavingsUsd);
     } else {
-      byModel[key] = {
-        requests: 1,
-        lane: r.lane,
-        estimatedActualUsd: roundUsd(r.estimatedActualUsd),
-        estimatedSavingsUsd: roundUsd(r.estimatedSavingsUsd),
-      };
+      byModel[key] = { requests: 1, lane: r.lane, estimatedActualUsd: roundUsd(r.estimatedActualUsd), estimatedSavingsUsd: roundUsd(r.estimatedSavingsUsd) };
     }
   }
 
@@ -878,42 +614,24 @@ export function summarizeHybridUsage(
   };
 }
 
-function fmtUsd(value: number): string {
-  return `$${value.toFixed(4)}`;
-}
+const fmtUsd = (v: number): string => `$${v.toFixed(4)}`;
 
-export function renderHybridUsageTable(summary: HybridUsageSummary): string {
-  const lines: string[] = [
-    "Malibu Hybrid Routing Usage",
-    `  Requests:      ${summary.requests} (malibu: ${summary.malibuRequests}, byok: ${summary.byokRequests}, malibu share: ${(summary.malibuShare * 100).toFixed(1)}%)`,
-    `  Tokens:        ${summary.inputTokens} in (${summary.cachedInputTokens} cached), ${summary.outputTokens} out`,
-    `  Est. actual:   ${fmtUsd(summary.estimatedActualUsd)}`,
-    `  Est. closed:   ${fmtUsd(summary.estimatedClosedUsd)}`,
-    `  Est. savings:  ${fmtUsd(summary.estimatedSavingsUsd)}`,
+export function renderHybridUsageTable(s: HybridUsageSummary): string {
+  const lines = [
+    "Malibu Hybrid Routing Usage (approximate list-price estimates, not billing truth)",
+    `  Requests:      ${s.requests} (malibu: ${s.malibuRequests}, byok: ${s.byokRequests}, share: ${(s.malibuShare * 100).toFixed(1)}%)`,
+    `  Tokens:        ${s.inputTokens} in (${s.cachedInputTokens} cached), ${s.outputTokens} out`,
+    `  Est. actual:   ${fmtUsd(s.estimatedActualUsd)}  closed: ${fmtUsd(s.estimatedClosedUsd)}  savings: ${fmtUsd(s.estimatedSavingsUsd)}`,
   ];
-
-  const modelKeys = Object.keys(summary.byModel).sort();
-  if (modelKeys.length > 0) {
+  const models = Object.keys(s.byModel).sort();
+  if (models.length > 0) {
     lines.push("", "  Model                        Lane    Reqs   Actual     Savings");
-    lines.push("  ---------------------------  ------  -----  ---------  ---------");
-    for (const k of modelKeys) {
-      const entry = summary.byModel[k]!;
-      const label = k.slice(k.indexOf(":") + 1).slice(0, 27).padEnd(27);
-      const lane = entry.lane.padEnd(6);
-      const reqs = String(entry.requests).padStart(5);
-      const act = fmtUsd(entry.estimatedActualUsd).padStart(9);
-      const sav = fmtUsd(entry.estimatedSavingsUsd).padStart(9);
-      lines.push(`  ${label}  ${lane}  ${reqs}  ${act}  ${sav}`);
+    for (const k of models) {
+      const e = s.byModel[k]!;
+      lines.push(`  ${k.slice(k.indexOf(":") + 1).slice(0, 27).padEnd(27)}  ${e.lane.padEnd(6)}  ${String(e.requests).padStart(5)}  ${fmtUsd(e.estimatedActualUsd).padStart(9)}  ${fmtUsd(e.estimatedSavingsUsd).padStart(9)}`);
     }
   }
-
-  const reasonKeys = Object.keys(summary.byReason).sort();
-  if (reasonKeys.length > 0) {
-    lines.push("", "  Reasons:");
-    for (const r of reasonKeys) {
-      lines.push(`    ${r.padEnd(26)} ${summary.byReason[r]}`);
-    }
-  }
-
+  const reasons = Object.keys(s.byReason).sort();
+  if (reasons.length > 0) lines.push("", "  Reasons:", ...reasons.map((r) => `    ${r.padEnd(26)} ${s.byReason[r]}`));
   return lines.join("\n");
 }

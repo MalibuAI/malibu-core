@@ -96,4 +96,41 @@ describe("malibu proxy CLI", () => {
     assert.match(combined, /Malibu hybrid split-routing proxy listening/);
     assert.ok(!combined.includes("secret"));
   });
+
+  it("loads hybrid.json defaults and lets explicit CLI flags override them", async () => {
+    const xdg = mkdtempSync(join(tmpdir(), "malibu-hybrid-cfg-"));
+    mkdirSync(join(xdg, "malibu"));
+    writeFileSync(
+      join(xdg, "malibu", "hybrid.json"),
+      JSON.stringify({ version: 1, policy: "conservative", malibuModel: "glm-5.3-flash", port: 18493 }),
+    );
+    const code1 = await runMalibuProxyCli(["--hybrid", "--quiet"], {
+      stdout: () => undefined,
+      stderr: () => undefined,
+      env: { XDG_CONFIG_HOME: xdg },
+      untilShutdown: async (proxy) => {
+        assert.equal(proxy.port, 18493);
+        const health = (await (await fetch(`${proxy.url}/healthz`)).json()) as { policy: string; malibuModel: string };
+        assert.equal(health.policy, "conservative");
+        assert.equal(health.malibuModel, "glm-5.3-flash");
+      },
+    });
+    assert.equal(code1, 0);
+
+    const code2 = await runMalibuProxyCli(
+      ["--hybrid", "--port", "18494", "--hybrid-policy", "aggressive", "--malibu-model", "auto", "--quiet"],
+      {
+        stdout: () => undefined,
+        stderr: () => undefined,
+        env: { XDG_CONFIG_HOME: xdg },
+        untilShutdown: async (proxy) => {
+          assert.equal(proxy.port, 18494);
+          const health = (await (await fetch(`${proxy.url}/healthz`)).json()) as { policy: string; malibuModel: string };
+          assert.equal(health.policy, "aggressive");
+          assert.equal(health.malibuModel, "auto");
+        },
+      },
+    );
+    assert.equal(code2, 0);
+  });
 });

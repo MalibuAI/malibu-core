@@ -151,7 +151,7 @@ malibu connect claude-code --hybrid --hybrid-policy balanced
 malibu connect codex --hybrid --hybrid-policy balanced
 ```
 
-Inspect local aggregate metrics and estimated savings (stored in `~/.config/malibu/hybrid-usage.jsonl` with mode `0600`; no prompts, responses, or API keys are recorded):
+Inspect local aggregate metrics and approximate list-price estimates (stored in `~/.config/malibu/hybrid-usage.jsonl` with mode `0600`; no prompts, responses, or API keys are recorded; estimates are not billing truth and may drift from the signed rate card):
 
 ```bash
 malibu usage --days 7
@@ -163,7 +163,8 @@ Security and credential hygiene:
 
 - Commercial API keys stay on your machine and talk directly to `https://api.anthropic.com` or `https://api.openai.com`. Malibu never sees BYOK keys, BYOK prompts, or BYOK responses.
 - Consumer OAuth tokens (Claude Pro/Max, ChatGPT Plus/Pro) are never collected, stored, or proxied through Malibu servers.
-- Missing BYOK keys fail closed with HTTP `401` (`byok_credential_missing`) unless `--fallback-to-malibu` is passed explicitly.
+- Missing BYOK keys fail closed with HTTP `401` (`byok_credential_missing`) unless `--fallback-to-malibu` is passed explicitly. Requests carrying provider-bound artifacts never fall back to Malibu.
+- `malibu proxy --hybrid` reads `~/.config/malibu/hybrid.json` as defaults for `policy`, `malibuModel`, and `port`, with explicit CLI flags overriding.
 - Requests carrying provider-bound artifacts (`thinking` blocks with `signature`, `redacted_thinking`, `previous_response_id`, or `reasoning.encrypted_content`) stay pinned to `byok`.
 - The proxy binds to `127.0.0.1` or `::1` only, rejects browser `Origin` and `Sec-Fetch-Site` headers, checks the `Host` header, and disables upstream redirects.
 

@@ -7,6 +7,7 @@ import {
   DEFAULT_HYBRID_MALIBU_MODEL,
   DEFAULT_HYBRID_PROXY_PORT,
   HYBRID_POLICIES,
+  hybridConfigPath,
   type HybridPolicy,
 } from "./hybrid-router.js";
 import { DEFAULT_MALIBU_ORIGIN } from "./key-manager.js";
@@ -34,10 +35,7 @@ export const HYBRID_PROXY_ORIGIN = `http://127.0.0.1:${DEFAULT_HYBRID_PROXY_PORT
 export const TEE_PLACEHOLDER_TOKEN = "malibu-local-proxy";
 /** Placeholder token for claude-code --hybrid; the local hybrid proxy injects real credentials. */
 export const HYBRID_PLACEHOLDER_TOKEN = "malibu-hybrid-local-proxy";
-
-export function hybridConfigPath(env: Record<string, string | undefined> = process.env): string {
-  return join(malibuConfigDir(env), "hybrid.json");
-}
+export { hybridConfigPath };
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const BLOCK_START = "# >>> malibu connect";

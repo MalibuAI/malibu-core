@@ -42,62 +42,33 @@ const ROUTES: ReadonlyMap<string, HybridWireFormat> = new Map([
 ]);
 
 const SAFE_REQUEST_HEADERS = new Set(["accept", "idempotency-key", "x-request-id"]);
-const SAFE_RESPONSE_HEADERS = new Set([
-  "content-type",
-  "retry-after",
-  "x-request-id",
-  "openai-processing-ms",
-  "openai-version",
-  "x-malibu-tee",
-]);
+const SAFE_RESPONSE_HEADERS = new Set(["content-type", "retry-after", "x-request-id", "openai-processing-ms", "openai-version", "x-malibu-tee"]);
 const SAFE_RESPONSE_PREFIXES = ["x-ratelimit-", "anthropic-ratelimit-"];
 
 export type HybridByokProviderMode = HybridProvider | "auto";
 
 export interface HybridProxyOptions {
-  /** Loopback address to bind: 127.0.0.1 (default) or ::1. Other addresses are refused. */
   host?: string;
-  /** Port to bind (default 8474; 0 picks a free port). */
   port?: number;
-  /** Malibu gateway origin (default https://api.malibu.tech). HTTPS or loopback HTTP only. */
   malibuBaseURL?: string;
-  /** Malibu API key for `malibu` lane requests. */
   malibuApiKey?: string;
-  /** Default BYOK provider override or "auto" (inferred from route wire format). */
   byokProvider?: HybridByokProviderMode;
-  /** Anthropic API origin (default https://api.anthropic.com). HTTPS or loopback HTTP only. */
   anthropicBaseURL?: string;
-  /** Commercial Anthropic API key for `byok` lane Anthropic requests. */
   anthropicApiKey?: string;
-  /** OpenAI API origin (default https://api.openai.com). HTTPS or loopback HTTP only. */
   openaiBaseURL?: string;
-  /** Commercial OpenAI API key for `byok` lane OpenAI requests. */
   openaiApiKey?: string;
-  /** Target Malibu model for auto-offloaded turns (default "auto"). */
   malibuModel?: string;
-  /** Routing policy (default "balanced"). */
   policy?: HybridPolicy;
-  /** Cache-aware stickiness TTL in ms (default 5 minutes). */
   cacheTtlMs?: number;
-  /** When true, missing BYOK credentials fall back to the Malibu lane (default false). */
   fallbackToMalibu?: boolean;
-  /** Largest request body accepted from local clients (default 32 MiB). */
   maxBodyBytes?: number;
-  /** Maximum concurrent connections (default 64). */
   maxConnections?: number;
-  /** HTTP headers timeout in ms (default 30000). */
   headersTimeoutMs?: number;
-  /** HTTP request timeout in ms (default 120000). */
   requestTimeoutMs?: number;
-  /** Usage ledger store. Pass null to disable disk persistence. */
   usageStore?: HybridUsageStore | null;
-  /** Optional custom stickiness store. */
   stickiness?: HybridStickinessStore;
-  /** Per-request summary logger (never bodies, prompts, or keys). */
   log?: (line: string) => void;
-  /** @internal Fetch override for tests. */
   fetch?: typeof globalThis.fetch;
-  /** @internal Clock override for tests. */
   now?: () => number;
 }
 
@@ -109,11 +80,7 @@ export interface HybridProxy {
 }
 
 class HybridRefusal extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-  ) {
+  constructor(readonly status: number, readonly code: string, message: string) {
     super(message);
   }
 }
@@ -128,21 +95,13 @@ function normalizeBindHost(host: string): string {
   const h = host.trim().toLowerCase();
   if (h === "localhost" || h === "127.0.0.1") return "127.0.0.1";
   if (h === "::1" || h === "[::1]") return "::1";
-  throw new HybridRefusal(
-    0,
-    "non_loopback_bind",
-    `refusing to listen on ${host}: hybrid proxy only binds to 127.0.0.1 or ::1`,
-  );
+  throw new HybridRefusal(0, "non_loopback_bind", `refusing to listen on ${host}: hybrid proxy only binds to 127.0.0.1 or ::1`);
 }
 
 function hostAllowed(hostHeader: string | undefined, port: number): boolean {
   if (!hostHeader) return false;
   let url: URL;
-  try {
-    url = new URL(`http://${hostHeader}`);
-  } catch {
-    return false;
-  }
+  try { url = new URL(`http://${hostHeader}`); } catch { return false; }
   if (url.username !== "" || url.password !== "" || url.pathname !== "/") return false;
   const p = url.port === "" ? 80 : Number(url.port);
   return p === port && isLoopbackHostname(url.hostname);
@@ -150,56 +109,31 @@ function hostAllowed(hostHeader: string | undefined, port: number): boolean {
 
 function errorBody(wire: HybridWireFormat, status: number, code: string, message: string): string {
   if (wire === "anthropic") {
-    const type =
-      status === 401
-        ? "authentication_error"
-        : status === 403
-          ? "permission_error"
-          : status === 404
-            ? "not_found_error"
-            : status === 413
-              ? "request_too_large"
-              : status >= 500
-                ? "api_error"
-                : "invalid_request_error";
+    const type = status === 401 ? "authentication_error" : status === 403 ? "permission_error" : status === 404 ? "not_found_error" : status === 413 ? "request_too_large" : status >= 500 ? "api_error" : "invalid_request_error";
     return JSON.stringify({ type: "error", error: { type, message: `${message} (${code})` } });
   }
-  return JSON.stringify({
-    error: { message, type: status >= 500 ? "api_error" : "invalid_request_error", code },
-  });
+  return JSON.stringify({ error: { message, type: status >= 500 ? "api_error" : "invalid_request_error", code } });
 }
 
 function sendJSON(res: ServerResponse, status: number, body: string, extra: Record<string, string> = {}): void {
-  res.writeHead(status, {
-    "content-type": "application/json",
-    "content-length": String(Buffer.byteLength(body)),
-    "cache-control": "no-store",
-    ...extra,
-  });
+  res.writeHead(status, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)), "cache-control": "no-store", ...extra });
   res.end(body);
 }
 
 function sendError(res: ServerResponse, wire: HybridWireFormat, status: number, code: string, message: string): void {
-  if (res.headersSent) {
-    res.destroy();
-    return;
-  }
+  if (res.headersSent) { res.destroy(); return; }
   sendJSON(res, status, errorBody(wire, status, code, message), status === 413 ? { connection: "close" } : {});
 }
 
 async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const declared = req.headers["content-length"];
-  if (declared !== undefined && Number(declared) > maxBytes) {
-    throw new HybridRefusal(413, "request_too_large", `request body exceeds ${maxBytes} bytes`);
-  }
+  if (declared !== undefined && Number(declared) > maxBytes) throw new HybridRefusal(413, "request_too_large", `request body exceeds ${maxBytes} bytes`);
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = chunk as Buffer;
     total += buf.length;
-    if (total > maxBytes) {
-      throw new HybridRefusal(413, "request_too_large", `request body exceeds ${maxBytes} bytes`);
-    }
+    if (total > maxBytes) throw new HybridRefusal(413, "request_too_large", `request body exceeds ${maxBytes} bytes`);
     chunks.push(buf);
   }
   return Buffer.concat(chunks, total);
@@ -229,82 +163,51 @@ async function readCapped(upstream: Response, max: number): Promise<Buffer> {
 
 function parseJSONObject(body: Buffer): Record<string, unknown> {
   let parsed: unknown;
-  try {
-    parsed = JSON.parse(body.toString("utf8"));
-  } catch {
-    throw new HybridRefusal(400, "invalid_json", "request body must be a JSON object");
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new HybridRefusal(400, "invalid_json", "request body must be a JSON object");
-  }
+  try { parsed = JSON.parse(body.toString("utf8")); } catch { throw new HybridRefusal(400, "invalid_json", "request body must be a JSON object"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new HybridRefusal(400, "invalid_json", "request body must be a JSON object");
   return parsed as Record<string, unknown>;
 }
 
 function relayedHeaders(upstream: Response): Record<string, string> {
   const out: Record<string, string> = {};
+  const blocked = new Set([HYBRID_LANE_HEADER.toLowerCase(), HYBRID_MODEL_HEADER.toLowerCase(), HYBRID_REASON_HEADER.toLowerCase()]);
   upstream.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (
-      lower === HYBRID_LANE_HEADER.toLowerCase() ||
-      lower === HYBRID_MODEL_HEADER.toLowerCase() ||
-      lower === HYBRID_REASON_HEADER.toLowerCase()
-    ) {
-      return;
-    }
-    if (SAFE_RESPONSE_HEADERS.has(lower) || SAFE_RESPONSE_PREFIXES.some((pre) => lower.startsWith(pre))) {
+    if (!blocked.has(lower) && (SAFE_RESPONSE_HEADERS.has(lower) || SAFE_RESPONSE_PREFIXES.some((pre) => lower.startsWith(pre)))) {
       out[lower] = value;
     }
   });
   return out;
 }
 
-function num(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
-}
+const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
 
 function applyUsageObject(target: ExtractedUsage, usage: Record<string, unknown>, wire: HybridWireFormat): void {
   if (wire === "anthropic") {
-    const input = num(usage.input_tokens);
-    const cacheRead = num(usage.cache_read_input_tokens);
-    const cacheCreate = num(usage.cache_creation_input_tokens);
-    if (input > 0 || cacheRead > 0 || cacheCreate > 0) {
-      target.inputTokens = input + cacheRead + cacheCreate;
-      target.cachedInputTokens = cacheRead;
-    }
-    const output = num(usage.output_tokens);
-    if (output > 0) target.outputTokens = Math.max(target.outputTokens, output);
+    const totalIn = num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(usage.cache_creation_input_tokens);
+    if (totalIn > 0) { target.inputTokens = totalIn; target.cachedInputTokens = num(usage.cache_read_input_tokens); }
+    const out = num(usage.output_tokens);
+    if (out > 0) target.outputTokens = Math.max(target.outputTokens, out);
     return;
   }
-  if (wire === "openai-responses") {
-    const input = num(usage.input_tokens);
-    if (input > 0) target.inputTokens = input;
-    const details = usage.input_tokens_details;
-    if (details && typeof details === "object") {
-      const cached = num((details as Record<string, unknown>).cached_tokens);
-      if (cached > 0) target.cachedInputTokens = cached;
-    }
-    const output = num(usage.output_tokens);
-    if (output > 0) target.outputTokens = Math.max(target.outputTokens, output);
-    return;
-  }
-  // openai-chat
-  const prompt = num(usage.prompt_tokens);
-  if (prompt > 0) target.inputTokens = prompt;
-  const details = usage.prompt_tokens_details;
+  const inputKey = wire === "openai-responses" ? "input_tokens" : "prompt_tokens";
+  const detailsKey = wire === "openai-responses" ? "input_tokens_details" : "prompt_tokens_details";
+  const outputKey = wire === "openai-responses" ? "output_tokens" : "completion_tokens";
+  const inp = num(usage[inputKey]);
+  if (inp > 0) target.inputTokens = inp;
+  const details = usage[detailsKey];
   if (details && typeof details === "object") {
     const cached = num((details as Record<string, unknown>).cached_tokens);
     if (cached > 0) target.cachedInputTokens = cached;
   }
-  const completion = num(usage.completion_tokens);
-  if (completion > 0) target.outputTokens = Math.max(target.outputTokens, completion);
+  const out = num(usage[outputKey]);
+  if (out > 0) target.outputTokens = Math.max(target.outputTokens, out);
 }
 
 function extractUsageFromJSON(parsed: unknown, wire: HybridWireFormat): ExtractedUsage {
   const out: ExtractedUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-  if (!parsed || typeof parsed !== "object") return out;
-  const rec = parsed as Record<string, unknown>;
-  if (rec.usage && typeof rec.usage === "object") {
-    applyUsageObject(out, rec.usage as Record<string, unknown>, wire);
+  if (parsed && typeof parsed === "object" && (parsed as Record<string, unknown>).usage && typeof (parsed as Record<string, unknown>).usage === "object") {
+    applyUsageObject(out, (parsed as Record<string, unknown>).usage as Record<string, unknown>, wire);
   }
   return out;
 }
@@ -313,7 +216,6 @@ class SSEUsageExtractor {
   readonly usage: ExtractedUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
   private lineBuffer = "";
   private droppingLine = false;
-
   constructor(private readonly wire: HybridWireFormat) {}
 
   push(chunk: string): void {
@@ -321,11 +223,7 @@ class SSEUsageExtractor {
     for (let i = 0; i < chunk.length; i++) {
       if (chunk.charCodeAt(i) === 10) {
         const piece = chunk.slice(start, i);
-        if (!this.droppingLine) {
-          if (this.lineBuffer.length + piece.length <= MAX_SSE_LINE_BYTES) {
-            this.processLine(this.lineBuffer + piece);
-          }
-        }
+        if (!this.droppingLine && this.lineBuffer.length + piece.length <= MAX_SSE_LINE_BYTES) this.processLine(this.lineBuffer + piece);
         this.lineBuffer = "";
         this.droppingLine = false;
         start = i + 1;
@@ -333,19 +231,13 @@ class SSEUsageExtractor {
     }
     if (start < chunk.length && !this.droppingLine) {
       const rest = chunk.slice(start);
-      if (this.lineBuffer.length + rest.length > MAX_SSE_LINE_BYTES) {
-        this.lineBuffer = "";
-        this.droppingLine = true;
-      } else {
-        this.lineBuffer += rest;
-      }
+      if (this.lineBuffer.length + rest.length > MAX_SSE_LINE_BYTES) { this.lineBuffer = ""; this.droppingLine = true; }
+      else this.lineBuffer += rest;
     }
   }
 
   finish(): void {
-    if (!this.droppingLine && this.lineBuffer !== "") {
-      this.processLine(this.lineBuffer);
-    }
+    if (!this.droppingLine && this.lineBuffer !== "") this.processLine(this.lineBuffer);
     this.lineBuffer = "";
     this.droppingLine = false;
   }
@@ -354,82 +246,46 @@ class SSEUsageExtractor {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (!line.startsWith("data:")) return;
     const payload = line.slice(5).trim();
-    if (payload === "" || payload === "[DONE]") return;
-    // Skip lines that do not mention usage to avoid parsing every text delta.
-    if (!payload.includes("usage")) return;
+    if (payload === "" || payload === "[DONE]" || !payload.includes("usage")) return;
     let parsed: unknown;
-    try {
-      parsed = JSON.parse(payload);
-    } catch {
-      return;
-    }
+    try { parsed = JSON.parse(payload); } catch { return; }
     if (!parsed || typeof parsed !== "object") return;
     const rec = parsed as Record<string, unknown>;
-    if (rec.usage && typeof rec.usage === "object") {
-      applyUsageObject(this.usage, rec.usage as Record<string, unknown>, this.wire);
-    }
-    if (rec.message && typeof rec.message === "object") {
-      const msgUsage = (rec.message as Record<string, unknown>).usage;
-      if (msgUsage && typeof msgUsage === "object") {
-        applyUsageObject(this.usage, msgUsage as Record<string, unknown>, this.wire);
-      }
-    }
-    if (rec.response && typeof rec.response === "object") {
-      const respUsage = (rec.response as Record<string, unknown>).usage;
-      if (respUsage && typeof respUsage === "object") {
-        applyUsageObject(this.usage, respUsage as Record<string, unknown>, this.wire);
-      }
+    for (const candidate of [rec.usage, (rec.message as Record<string, unknown> | undefined)?.usage, (rec.response as Record<string, unknown> | undefined)?.usage]) {
+      if (candidate && typeof candidate === "object") applyUsageObject(this.usage, candidate as Record<string, unknown>, this.wire);
     }
   }
 }
 
-async function writeWithBackpressure(res: ServerResponse, chunk: Uint8Array | string): Promise<boolean> {
-  if (res.destroyed) return false;
+async function writeWithBackpressure(res: ServerResponse, chunk: Uint8Array | string, signal: AbortSignal): Promise<boolean> {
+  if (res.destroyed || signal.aborted) return false;
   if (res.write(chunk)) return true;
-  if (res.destroyed) return false;
+  if (res.destroyed || signal.aborted) return false;
   await new Promise<void>((resolve) => {
     const done = () => {
       res.off("drain", done);
       res.off("close", done);
+      signal.removeEventListener("abort", done);
       resolve();
     };
     res.once("drain", done);
     res.once("close", done);
+    signal.addEventListener("abort", done, { once: true });
   });
-  return !res.destroyed;
+  return !res.destroyed && !signal.aborted;
 }
 
-function buildSafeHeaders(req: IncomingMessage): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const name of SAFE_REQUEST_HEADERS) {
-    const v = req.headers[name];
-    if (typeof v === "string" && v !== "") out[name] = v;
-  }
-  return out;
-}
+const nonEmpty = (v: string | undefined): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
 
-function nonEmpty(value: string | undefined): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed === "" ? undefined : trimmed;
-}
-
-/**
- * Starts the local loopback hybrid split-routing proxy.
- * Routes each request to either Malibu or the user's commercial BYOK provider
- * with strict header-level credential isolation.
- */
+/** Starts the loopback hybrid split-routing proxy with strict per-lane credential isolation. */
 export async function startHybridProxy(options: HybridProxyOptions = {}): Promise<HybridProxy> {
   const host = normalizeBindHost(options.host ?? "127.0.0.1");
   const requestedPort = options.port ?? DEFAULT_HYBRID_PROXY_PORT;
-  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
-    throw new Error(`invalid port: ${String(options.port)}`);
-  }
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) throw new Error(`invalid port: ${String(options.port)}`);
 
   const malibuOrigin = parseAndValidateOrigin(options.malibuBaseURL ?? DEFAULT_MALIBU_ORIGIN).origin;
   const anthropicOrigin = parseAndValidateOrigin(options.anthropicBaseURL ?? DEFAULT_ANTHROPIC_ORIGIN).origin;
   const openaiOrigin = parseAndValidateOrigin(options.openaiBaseURL ?? DEFAULT_OPENAI_ORIGIN).origin;
-
   const malibuApiKey = nonEmpty(options.malibuApiKey);
   const anthropicApiKey = nonEmpty(options.anthropicApiKey);
   const openaiApiKey = nonEmpty(options.openaiApiKey);
@@ -439,9 +295,6 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_HYBRID_CACHE_TTL_MS;
   const fallbackToMalibu = options.fallbackToMalibu === true;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_HYBRID_MAX_BODY_BYTES;
-  const maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
-  const headersTimeoutMs = options.headersTimeoutMs ?? HEADERS_TIMEOUT_MS;
-  const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   const stickiness = options.stickiness ?? new HybridStickinessStore();
   const usageStore = options.usageStore === undefined ? new HybridUsageStore() : options.usageStore;
   const memoryRecords: HybridUsageRecord[] = [];
@@ -449,55 +302,16 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
   const now = options.now ?? (() => Date.now());
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
 
-  const recordUsageSafe = (entry: {
-    lane: HybridLane;
-    provider: HybridProvider;
-    wire: HybridWireFormat;
-    model: string;
-    baselineModel: string;
-    reason: HybridReason;
-    usage: ExtractedUsage;
-  }): void => {
+  const recordUsage = (entry: { lane: HybridLane; provider: HybridProvider; wire: HybridWireFormat; model: string; baselineModel: string; reason: HybridReason; usage: ExtractedUsage }): void => {
     const ts = new Date(now()).toISOString();
     let rec: HybridUsageRecord;
     if (usageStore) {
-      rec = usageStore.append({
-        ts,
-        lane: entry.lane,
-        provider: entry.provider,
-        wire: entry.wire,
-        model: entry.model,
-        baselineModel: entry.baselineModel,
-        reason: entry.reason,
-        inputTokens: entry.usage.inputTokens,
-        cachedInputTokens: entry.usage.cachedInputTokens,
-        outputTokens: entry.usage.outputTokens,
-      });
+      rec = usageStore.append({ ts, lane: entry.lane, provider: entry.provider, wire: entry.wire, model: entry.model, baselineModel: entry.baselineModel, reason: entry.reason, ...entry.usage });
     } else {
       const inputTokens = Math.max(0, Math.round(entry.usage.inputTokens));
       const cachedInputTokens = Math.max(0, Math.min(inputTokens, Math.round(entry.usage.cachedInputTokens)));
       const outputTokens = Math.max(0, Math.round(entry.usage.outputTokens));
-      const costs = computeHybridUsageCosts({
-        lane: entry.lane,
-        model: entry.model,
-        baselineModel: entry.baselineModel,
-        inputTokens,
-        cachedInputTokens,
-        outputTokens,
-      });
-      rec = {
-        ts,
-        lane: entry.lane,
-        provider: entry.provider,
-        wire: entry.wire,
-        model: entry.model,
-        baselineModel: entry.baselineModel,
-        reason: entry.reason,
-        inputTokens,
-        cachedInputTokens,
-        outputTokens,
-        ...costs,
-      };
+      rec = { ts, lane: entry.lane, provider: entry.provider, wire: entry.wire, model: entry.model, baselineModel: entry.baselineModel, reason: entry.reason, inputTokens, cachedInputTokens, outputTokens, ...computeHybridUsageCosts({ lane: entry.lane, model: entry.model, baselineModel: entry.baselineModel, inputTokens, cachedInputTokens, outputTokens }) };
     }
     if (memoryRecords.length >= MAX_MEMORY_RECORDS) memoryRecords.shift();
     memoryRecords.push(rec);
@@ -509,14 +323,9 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
     const started = now();
     const method = (req.method ?? "GET").toUpperCase();
     const path = (req.url ?? "/").split("?")[0] ?? "/";
-    const known =
-      ROUTES.has(path) || path === "/healthz" || path === "/v1/models" || path === "/_malibu/hybrid/stats";
-    const logPath = known ? path : "(other)";
+    const logPath = ROUTES.has(path) || path === "/healthz" || path === "/v1/models" || path === "/_malibu/hybrid/stats" ? path : "(other)";
     const wire: HybridWireFormat = ROUTES.get(path) ?? (path.startsWith("/v1/messages") ? "anthropic" : "openai-chat");
-    let logLane = "-";
-    let logModel = "-";
-    let logReason = "-";
-    let logged = false;
+    let logLane = "-", logModel = "-", logReason = "-", logged = false;
     const finish = (status: number) => {
       if (logged) return;
       logged = true;
@@ -544,51 +353,26 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
 
     try {
       if (method === "GET" && path === "/healthz") {
-        sendJSON(
-          res,
-          200,
-          JSON.stringify({
-            ok: true,
-            mode: "hybrid",
-            policy,
-            malibuModel,
-            byokProvider: byokProviderMode,
-            malibuConfigured: Boolean(malibuApiKey),
-            anthropicConfigured: Boolean(anthropicApiKey),
-            openaiConfigured: Boolean(openaiApiKey),
-          }),
-        );
+        sendJSON(res, 200, JSON.stringify({ ok: true, mode: "hybrid", policy, malibuModel, byokProvider: byokProviderMode, malibuConfigured: Boolean(malibuApiKey), anthropicConfigured: Boolean(anthropicApiKey), openaiConfigured: Boolean(openaiApiKey) }));
         finish(200);
         return;
       }
-
       if (method === "GET" && path === "/_malibu/hybrid/stats") {
-        const records = usageStore ? usageStore.readAll() : memoryRecords;
-        const summary = summarizeHybridUsage(records);
+        const summary = summarizeHybridUsage(usageStore ? usageStore.readAll() : memoryRecords);
         sendJSON(res, 200, JSON.stringify({ ...summary, stickinessEntries: stickiness.size }));
         finish(200);
         return;
       }
-
       if (method === "GET" && path === "/v1/models") {
         const headers: Record<string, string> = { accept: "application/json" };
         if (malibuApiKey) headers.authorization = `Bearer ${malibuApiKey}`;
-        const upstream = await fetchImpl(`${malibuOrigin}/v1/models`, {
-          method: "GET",
-          headers,
-          redirect: "manual",
-          signal: controller.signal,
-        });
+        const upstream = await fetchImpl(`${malibuOrigin}/v1/models`, { method: "GET", headers, redirect: "manual", signal: controller.signal });
         if (upstream.status >= 300 && upstream.status < 400) {
           await upstream.body?.cancel().catch(() => undefined);
-          throw new HybridRefusal(502, "unexpected_redirect", "upstream returned a redirect for /v1/models; not followed");
+          throw new HybridRefusal(502, "unexpected_redirect", "upstream returned a redirect; not followed");
         }
         const body = await readCapped(upstream, MAX_MODELS_BODY_BYTES);
-        res.writeHead(upstream.status, {
-          ...relayedHeaders(upstream),
-          "content-length": String(body.length),
-          "cache-control": "no-store",
-        });
+        res.writeHead(upstream.status, { ...relayedHeaders(upstream), "content-length": String(body.length), "cache-control": "no-store" });
         res.end(body);
         finish(upstream.status);
         return;
@@ -596,98 +380,61 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
 
       const routeWire = ROUTES.get(path);
       if (method !== "POST" || routeWire === undefined) {
-        throw new HybridRefusal(
-          404,
-          "not_supported_by_proxy",
-          "not forwarded: hybrid proxy serves POST /v1/messages, /v1/messages/count_tokens, /v1/responses, and /v1/chat/completions",
-        );
+        throw new HybridRefusal(404, "not_supported_by_proxy", "not forwarded: hybrid proxy serves POST /v1/messages, /v1/messages/count_tokens, /v1/responses, and /v1/chat/completions");
       }
 
-      const raw = await readBody(req, maxBodyBytes);
-      const body = parseJSONObject(raw);
-      const provider: HybridProvider =
-        byokProviderMode === "auto" ? (routeWire === "anthropic" ? "anthropic" : "openai") : byokProviderMode;
-
-      const decision = classifyHybridTurn({
-        wire: routeWire,
-        provider,
-        body,
-        headers: req.headers,
-        policy,
-        malibuModel,
-        stickiness,
-        cacheTtlMs,
-        nowMs: now(),
-      });
+      const body = parseJSONObject(await readBody(req, maxBodyBytes));
+      const provider: HybridProvider = byokProviderMode === "auto" ? (routeWire === "anthropic" ? "anthropic" : "openai") : byokProviderMode;
+      const decision = classifyHybridTurn({ wire: routeWire, provider, body, headers: req.headers, policy, malibuModel, stickiness, cacheTtlMs, nowMs: now() });
 
       let lane: HybridLane = decision.lane;
       let targetModel = decision.model;
       let reason: HybridReason = decision.reason;
 
-      // Airtight credential isolation: build upstream URL and headers from scratch.
+      const upstreamHeaders: Record<string, string> = { "content-type": "application/json" };
+      for (const name of SAFE_REQUEST_HEADERS) {
+        const v = req.headers[name];
+        if (typeof v === "string" && v !== "") upstreamHeaders[name] = v;
+      }
       let upstreamURL: string;
-      const upstreamHeaders: Record<string, string> = {
-        ...buildSafeHeaders(req),
-        "content-type": "application/json",
-      };
 
       const pickMalibu = (): void => {
-        if (!malibuApiKey) {
-          throw new HybridRefusal(
-            401,
-            "missing_malibu_key",
-            "no Malibu API key configured for the hybrid proxy; set MALIBU_API_KEY or run malibu login",
-          );
-        }
+        if (!malibuApiKey) throw new HybridRefusal(401, "missing_malibu_key", "no Malibu API key configured for the hybrid proxy; set MALIBU_API_KEY or run malibu login");
         upstreamURL = `${malibuOrigin}${path}`;
         upstreamHeaders.authorization = `Bearer ${malibuApiKey}`;
-        // Explicitly ensure no x-api-key ever reaches Malibu.
         delete upstreamHeaders["x-api-key"];
+      };
+
+      const handleMissingByok = (envVar: string): void => {
+        if (reason === "provider_bound_artifacts") {
+          throw new HybridRefusal(401, "byok_credential_missing", `${envVar} is required for requests carrying provider-bound artifacts (fallback to Malibu refused)`);
+        }
+        if (fallbackToMalibu && malibuApiKey) {
+          lane = "malibu";
+          targetModel = malibuModel;
+          reason = "byok_fallback_to_malibu";
+          pickMalibu();
+          return;
+        }
+        throw new HybridRefusal(401, "byok_credential_missing", `${envVar} is not configured for BYOK routing`);
       };
 
       if (lane === "malibu") {
         pickMalibu();
       } else if (provider === "anthropic") {
-        if (!anthropicApiKey) {
-          if (fallbackToMalibu && malibuApiKey) {
-            lane = "malibu";
-            targetModel = malibuModel;
-            reason = "byok_fallback_to_malibu";
-            pickMalibu();
-          } else {
-            throw new HybridRefusal(
-              401,
-              "byok_credential_missing",
-              "ANTHROPIC_API_KEY is not configured for BYOK routing",
-            );
-          }
-        } else {
+        if (!anthropicApiKey) handleMissingByok("ANTHROPIC_API_KEY");
+        else {
           upstreamURL = `${anthropicOrigin}${path}`;
           upstreamHeaders["x-api-key"] = anthropicApiKey;
           const ver = req.headers["anthropic-version"];
-          upstreamHeaders["anthropic-version"] =
-            typeof ver === "string" && ver.trim() !== "" ? ver.trim() : "2023-06-01";
+          upstreamHeaders["anthropic-version"] = typeof ver === "string" && ver.trim() !== "" ? ver.trim() : "2023-06-01";
           const beta = req.headers["anthropic-beta"];
-          if (typeof beta === "string" && beta.trim() !== "") {
-            upstreamHeaders["anthropic-beta"] = beta.trim();
-          }
+          if (typeof beta === "string" && beta.trim() !== "") upstreamHeaders["anthropic-beta"] = beta.trim();
           delete upstreamHeaders.authorization;
         }
       } else {
-        if (!openaiApiKey) {
-          if (fallbackToMalibu && malibuApiKey) {
-            lane = "malibu";
-            targetModel = malibuModel;
-            reason = "byok_fallback_to_malibu";
-            pickMalibu();
-          } else {
-            throw new HybridRefusal(
-              401,
-              "byok_credential_missing",
-              "OPENAI_API_KEY is not configured for BYOK routing",
-            );
-          }
-        } else {
+        if (!openaiApiKey) handleMissingByok("OPENAI_API_KEY");
+        else {
           upstreamURL = `${openaiOrigin}${path}`;
           upstreamHeaders.authorization = `Bearer ${openaiApiKey}`;
           delete upstreamHeaders["x-api-key"];
@@ -698,15 +445,13 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
       logModel = targetModel;
       logReason = reason;
 
-      const forwardBody = JSON.stringify({ ...body, model: targetModel });
       const upstream = await fetchImpl(upstreamURL!, {
         method: "POST",
         headers: upstreamHeaders,
-        body: forwardBody,
+        body: JSON.stringify({ ...body, model: targetModel }),
         redirect: "manual",
         signal: controller.signal,
       });
-
       if (upstream.status >= 300 && upstream.status < 400) {
         await upstream.body?.cancel().catch(() => undefined);
         throw new HybridRefusal(502, "unexpected_redirect", "upstream answered with a redirect; not followed");
@@ -719,125 +464,91 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
         [HYBRID_MODEL_HEADER.toLowerCase()]: targetModel,
         [HYBRID_REASON_HEADER.toLowerCase()]: reason,
       };
-
       const isCountTokens = path === "/v1/messages/count_tokens";
       const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
-      const isSSE = contentType.includes("text/event-stream");
 
-      if (isSSE && upstream.body) {
+      if (contentType.includes("text/event-stream") && upstream.body) {
         res.writeHead(upstream.status, routeHeaders);
         res.flushHeaders();
         const reader = upstream.body.getReader();
         const decoder = new TextDecoder();
         const extractor = new SSEUsageExtractor(routeWire);
-        const onClose = () => void reader.cancel().catch(() => undefined);
-        res.once("close", onClose);
+        let cancelled = false;
+        const cancelOnce = () => {
+          if (cancelled) return;
+          cancelled = true;
+          void reader.cancel().catch(() => undefined);
+        };
+        controller.signal.addEventListener("abort", cancelOnce, { once: true });
         try {
-          while (true) {
+          while (!controller.signal.aborted) {
             const { value, done } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
               extractor.push(decoder.decode(value, { stream: true }));
-              if (!(await writeWithBackpressure(res, value))) {
-                await reader.cancel().catch(() => undefined);
-                finish(upstream.status);
-                return;
+              if (!(await writeWithBackpressure(res, value, controller.signal))) {
+                cancelOnce();
+                break;
               }
             }
           }
-          extractor.push(decoder.decode());
-          extractor.finish();
-          res.end();
+          if (!controller.signal.aborted) {
+            extractor.push(decoder.decode());
+            extractor.finish();
+            res.end();
+            if (upstream.ok && !isCountTokens) {
+              recordUsage({ lane, provider, wire: routeWire, model: targetModel, baselineModel: decision.baselineClosedModel, reason, usage: extractor.usage });
+            }
+            finish(upstream.status);
+          }
         } catch (err) {
-          res.destroy(err instanceof Error ? err : undefined);
+          cancelOnce();
+          if (!controller.signal.aborted) res.destroy(err instanceof Error ? err : undefined);
           throw err;
         } finally {
-          res.off("close", onClose);
+          controller.signal.removeEventListener("abort", cancelOnce);
           reader.releaseLock();
         }
-        if (upstream.ok && !isCountTokens) {
-          recordUsageSafe({
-            lane,
-            provider,
-            wire: routeWire,
-            model: targetModel,
-            baselineModel: decision.baselineClosedModel,
-            reason,
-            usage: extractor.usage,
-          });
-        }
-        finish(upstream.status);
         return;
       }
 
       const respBody = await readCapped(upstream, MAX_JSON_RESPONSE_BYTES);
-      res.writeHead(upstream.status, {
-        ...routeHeaders,
-        "content-length": String(respBody.length),
-      });
+      res.writeHead(upstream.status, { ...routeHeaders, "content-length": String(respBody.length) });
       res.end(respBody);
-
       if (upstream.ok && !isCountTokens && contentType.includes("json")) {
         try {
-          const parsed = JSON.parse(respBody.toString("utf8")) as unknown;
-          recordUsageSafe({
-            lane,
-            provider,
-            wire: routeWire,
-            model: targetModel,
-            baselineModel: decision.baselineClosedModel,
-            reason,
-            usage: extractUsageFromJSON(parsed, routeWire),
-          });
+          recordUsage({ lane, provider, wire: routeWire, model: targetModel, baselineModel: decision.baselineClosedModel, reason, usage: extractUsageFromJSON(JSON.parse(respBody.toString("utf8")), routeWire) });
         } catch {
           // Ignore malformed JSON usage payload.
         }
       }
       finish(upstream.status);
     } catch (err) {
-      if (controller.signal.aborted) {
-        res.destroy();
-        finish(499);
-        return;
-      }
-      if (err instanceof HybridRefusal) {
-        sendError(res, wire, err.status, err.code, err.message);
-        finish(err.status);
-        return;
-      }
+      if (controller.signal.aborted) { res.destroy(); finish(499); return; }
+      if (err instanceof HybridRefusal) { sendError(res, wire, err.status, err.code, err.message); finish(err.status); return; }
       sendError(res, wire, 502, "upstream_unavailable", "could not reach upstream provider");
       finish(502);
     }
   };
 
-  const server: Server = createServer((req, res) => {
-    handle(req, res).catch(() => {
-      res.destroy();
-    });
-  });
-  server.headersTimeout = headersTimeoutMs;
-  server.requestTimeout = requestTimeoutMs;
-  server.maxConnections = maxConnections;
+  const server: Server = createServer((req, res) => { handle(req, res).catch(() => { res.destroy(); }); });
+  server.headersTimeout = options.headersTimeoutMs ?? HEADERS_TIMEOUT_MS;
+  server.requestTimeout = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+  server.maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(requestedPort, host, () => {
-      server.off("error", reject);
-      resolve();
-    });
+    server.listen(requestedPort, host, () => { server.off("error", reject); resolve(); });
   });
   boundPort = (server.address() as AddressInfo).port;
-  const urlHost = host === "::1" ? "[::1]" : host;
-
   return {
-    url: `http://${urlHost}:${boundPort}`,
+    url: `http://${host === "::1" ? "[::1]" : host}:${boundPort}`,
     port: boundPort,
     host,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections();
-        setImmediate(() => server.closeAllConnections());
-      }),
+    close: () => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+      setImmediate(() => server.closeAllConnections());
+    }),
   };
 }

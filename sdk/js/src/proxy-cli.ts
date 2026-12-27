@@ -11,6 +11,7 @@ import {
   DEFAULT_HYBRID_PROXY_PORT,
   HYBRID_POLICIES,
   type HybridPolicy,
+  readHybridConfig,
 } from "./hybrid-router.js";
 import { DEFAULT_MALIBU_ORIGIN, parseAndValidateOrigin } from "./key-manager.js";
 import {
@@ -237,7 +238,8 @@ export async function runMalibuProxyCli(args: readonly string[], io: ProxyCliIO)
   const upstream = parsed.url ?? envBase ?? DEFAULT_MALIBU_ORIGIN;
 
   if (parsed.hybrid) {
-    const port = parsed.port ?? DEFAULT_HYBRID_PROXY_PORT;
+    const saved = readHybridConfig(env);
+    const port = parsed.port ?? saved?.port ?? DEFAULT_HYBRID_PROXY_PORT;
     const anthropicUrl = parsed.anthropicUrl ?? DEFAULT_ANTHROPIC_ORIGIN;
     const openaiUrl = parsed.openaiUrl ?? DEFAULT_OPENAI_ORIGIN;
     try {
@@ -253,8 +255,8 @@ export async function runMalibuProxyCli(args: readonly string[], io: ProxyCliIO)
       env.ANTHROPIC_API_KEY && env.ANTHROPIC_API_KEY.trim() !== "" ? env.ANTHROPIC_API_KEY.trim() : undefined;
     const openaiApiKey =
       env.OPENAI_API_KEY && env.OPENAI_API_KEY.trim() !== "" ? env.OPENAI_API_KEY.trim() : undefined;
-    const malibuModel = parsed.malibuModel ?? DEFAULT_HYBRID_MALIBU_MODEL;
-    const policy: HybridPolicy = parsed.hybridPolicy ?? "balanced";
+    const malibuModel = parsed.malibuModel ?? saved?.malibuModel ?? DEFAULT_HYBRID_MALIBU_MODEL;
+    const policy: HybridPolicy = parsed.hybridPolicy ?? saved?.policy ?? "balanced";
     const byokProvider: HybridByokProviderMode = parsed.byokProvider ?? "auto";
 
     let proxy: HybridProxy;

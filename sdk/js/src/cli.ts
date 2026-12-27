@@ -6,6 +6,7 @@ import {
   type VerifyMalibuProofOptions,
 } from "./proof.js";
 import { connectBackupDir, connectedHarnesses, keptCopies, runMalibuConnectCli, runMalibuDisconnectCli } from "./connect.js";
+import { HybridUsageStore, renderHybridUsageTable, summarizeHybridUsage } from "./hybrid-router.js";
 import { runMalibuLoginCli, runMalibuLogoutCli } from "./login.js";
 import { runMalibuProxyCli } from "./proxy-cli.js";
 import { runMalibuSellCli } from "./sell.js";
@@ -22,12 +23,13 @@ export interface CliRunIO {
 
 const USAGE = `Usage:
   malibu login [--key-stdin] [--no-browser] [--force]
-  malibu connect <claude-code|codex|cursor|opencode|hermes> [--model auto|<id>] [--tee] [--dry-run]
+  malibu connect <claude-code|codex|cursor|opencode|hermes> [--model auto|<id>] [--tee] [--hybrid] [--dry-run]
   malibu disconnect <harness>
   malibu logout
   malibu verify [options]
   malibu sell --provider <id> --key-env <ENV_VAR> [options]
   malibu proxy [options]
+  malibu usage [--days <n>] [--json] [--reset]
 
 Commands:
   login       Sign in through your browser and save an API key (0600) for the other commands
@@ -36,7 +38,8 @@ Commands:
   logout      Delete the saved API key file
   verify      Verify live Intel TDX DCAP attestation, RTMR0-3 replay, and EHBP key binding
   sell        Check a provider key locally (--check-only) or list offers on Malibu Earn
-  proxy       Local 127.0.0.1 proxy that seals OpenAI/Anthropic requests with EHBP to a verified TEE
+  proxy       Local 127.0.0.1 proxy for EHBP TEE routing (or --hybrid BYOK split-routing)
+  usage       Show or reset local hybrid split-routing usage and estimated savings
 
 Run "malibu <command> --help" for command options.
 
@@ -150,6 +153,66 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
   };
 }
 
+const USAGE_CMD_HELP = `Usage:
+  malibu usage [--days <n>] [--json] [--reset]
+
+Reads aggregate metrics from ~/.config/malibu/hybrid-usage.jsonl (honoring
+XDG_CONFIG_HOME). No prompts, responses, or API keys are stored there.
+
+Options:
+  --days <n>   Include only records from the last <n> days
+  --json       Emit structured JSON summary
+  --reset      Delete the local usage ledger
+  -h, --help   Show this help
+`;
+
+function runMalibuUsageCli(args: readonly string[], io: CliRunIO): number {
+  let days: number | undefined;
+  let json = false;
+  let reset = false;
+  let help = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-h" || a === "--help") help = true;
+    else if (a === "--json") json = true;
+    else if (a === "--reset") reset = true;
+    else if (a === "--days") {
+      const v = args[i + 1];
+      if (v === undefined || v.startsWith("-")) {
+        io.stderr(`Error: missing value for --days\n\n${USAGE_CMD_HELP}`);
+        return 2;
+      }
+      const parsed = Number(v);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        io.stderr(`Error: --days must be a positive number\n\n${USAGE_CMD_HELP}`);
+        return 2;
+      }
+      days = parsed;
+      i++;
+    } else {
+      io.stderr(`Error: unknown option: ${a}\n\n${USAGE_CMD_HELP}`);
+      return 2;
+    }
+  }
+  if (help) {
+    io.stdout(USAGE_CMD_HELP);
+    return 0;
+  }
+  const store = new HybridUsageStore(io.env ?? {});
+  if (reset) {
+    store.reset();
+    if (json) io.stdout(JSON.stringify({ reset: true, path: store.path }) + "\n");
+    else io.stdout(`Reset hybrid usage ledger (${store.path}).\n`);
+    return 0;
+  }
+  const nowMs = io.nowMs ?? Date.now();
+  const sinceMs = days !== undefined ? nowMs - days * 86_400_000 : undefined;
+  const summary = summarizeHybridUsage(store.readAll(), { sinceMs });
+  if (json) io.stdout(JSON.stringify(summary, null, 2) + "\n");
+  else io.stdout(renderHybridUsageTable(summary) + "\n");
+  return 0;
+}
+
 export async function runMalibuCli(
   argv: readonly string[],
   io: CliRunIO = {
@@ -189,6 +252,10 @@ export async function runMalibuCli(
 
   if (cmd === "proxy") {
     return runMalibuProxyCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env, fetch: io.fetch });
+  }
+
+  if (cmd === "usage") {
+    return runMalibuUsageCli(argv.slice(1), io);
   }
 
   if (cmd !== "verify") {

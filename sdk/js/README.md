@@ -134,6 +134,41 @@ What it does not prove: the TDX quote covers the TEE router that decrypts the re
 
 Cursor reportedly sends custom-base-URL requests from its own servers rather than from your machine, so it would not reach a proxy on `127.0.0.1`.
 
+## Hybrid local split-routing (`malibu proxy --hybrid`)
+
+If you already hold a commercial `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, the opt-in hybrid proxy keeps flagship turns, extended thinking, and stateful turns on your own account while routing fast slots and routine turns to Malibu open models. It runs on `http://127.0.0.1:8474`, separate from the EHBP TEE-only proxy on port `8473`.
+
+```bash
+export MALIBU_API_KEY=...
+export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
+malibu proxy --hybrid --hybrid-policy balanced
+```
+
+Connect Claude Code or Codex to the hybrid proxy (`--hybrid` is incompatible with `--tee`):
+
+```bash
+malibu connect claude-code --hybrid --hybrid-policy balanced
+malibu connect codex --hybrid --hybrid-policy balanced
+```
+
+Inspect local aggregate metrics and estimated savings (stored in `~/.config/malibu/hybrid-usage.jsonl` with mode `0600`; no prompts, responses, or API keys are recorded):
+
+```bash
+malibu usage --days 7
+malibu usage --json
+malibu usage --reset
+```
+
+Security and credential hygiene:
+
+- Commercial API keys stay on your machine and talk directly to `https://api.anthropic.com` or `https://api.openai.com`. Malibu never sees BYOK keys, BYOK prompts, or BYOK responses.
+- Consumer OAuth tokens (Claude Pro/Max, ChatGPT Plus/Pro) are never collected, stored, or proxied through Malibu servers.
+- Missing BYOK keys fail closed with HTTP `401` (`byok_credential_missing`) unless `--fallback-to-malibu` is passed explicitly.
+- Requests carrying provider-bound artifacts (`thinking` blocks with `signature`, `redacted_thinking`, `previous_response_id`, or `reasoning.encrypted_content`) stay pinned to `byok`.
+- The proxy binds to `127.0.0.1` or `::1` only, rejects browser `Origin` and `Sec-Fetch-Site` headers, checks the `Host` header, and disables upstream redirects.
+
+See [ADR-005](../../docs/adrs/ADR-005-hybrid-local-split-routing.md) for the full design rationale.
+
 ## Terminal Proof Card (`malibu verify`)
 
 Run a live cryptographic verification card directly from your terminal (works standalone via `npx` or installed globally/locally):

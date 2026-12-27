@@ -3,6 +3,12 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
+import {
+  DEFAULT_HYBRID_MALIBU_MODEL,
+  DEFAULT_HYBRID_PROXY_PORT,
+  HYBRID_POLICIES,
+  type HybridPolicy,
+} from "./hybrid-router.js";
 import { DEFAULT_MALIBU_ORIGIN } from "./key-manager.js";
 import {
   CONSOLE_KEYS_URL,
@@ -23,8 +29,15 @@ export const DEFAULT_MODEL = "auto";
 /** Used with --tee when no --model is given (catalog/models/deepseek/deepseek-v4.1-flash-1214-uncensored-tee.toml, trust_tier "tee"). */
 export const DEFAULT_TEE_MODEL = "deepseek-v4.1-flash-1214-uncensored-tee";
 export const PROXY_ORIGIN = `http://127.0.0.1:${DEFAULT_PROXY_PORT}`;
+export const HYBRID_PROXY_ORIGIN = `http://127.0.0.1:${DEFAULT_HYBRID_PROXY_PORT}`;
 /** Claude Code needs some auth token; with --tee the local proxy replaces it with the saved key. */
 export const TEE_PLACEHOLDER_TOKEN = "malibu-local-proxy";
+/** Placeholder token for claude-code --hybrid; the local hybrid proxy injects real credentials. */
+export const HYBRID_PLACEHOLDER_TOKEN = "malibu-hybrid-local-proxy";
+
+export function hybridConfigPath(env: Record<string, string | undefined> = process.env): string {
+  return join(malibuConfigDir(env), "hybrid.json");
+}
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const BLOCK_START = "# >>> malibu connect";
@@ -56,7 +69,7 @@ export interface ConnectIO {
 }
 
 export const CONNECT_USAGE = `Usage:
-  malibu connect <harness> [--model auto|<id>] [--tee] [--dry-run] [--url <origin>]
+  malibu connect <harness> [--model auto|<id>] [--tee] [--hybrid [--hybrid-policy <balanced|conservative|aggressive>]] [--dry-run] [--url <origin>]
   malibu disconnect <harness>
 
 Harnesses: ${HARNESSES.join(", ")}
@@ -72,6 +85,11 @@ Options:
   --tee          Route through the local EHBP proxy (${PROXY_ORIGIN}) for
                  -tee models (default model: ${DEFAULT_TEE_MODEL}).
                  Run "malibu proxy" and keep it running.
+  --hybrid       Route through the local hybrid BYOK + Malibu proxy
+                 (${HYBRID_PROXY_ORIGIN}) for claude-code or codex.
+                 Run "malibu proxy --hybrid" and keep it running.
+  --hybrid-policy <balanced|conservative|aggressive>
+                 Policy written to ~/.config/malibu/hybrid.json (default: balanced).
   --dry-run      Show what would change without writing anything
   --url <origin> Malibu gateway (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN});
                  https, or http on localhost, 127.0.0.1 or [::1]
@@ -96,12 +114,14 @@ interface ParsedConnectArgs {
   harness?: Harness;
   model?: string;
   tee: boolean;
+  hybrid: boolean;
+  hybridPolicy?: HybridPolicy;
   dryRun: boolean;
   url?: string;
 }
 
 function parseConnectArgs(args: readonly string[], allowOptions: boolean): ParsedConnectArgs {
-  const out: ParsedConnectArgs = { help: false, tee: false, dryRun: false };
+  const out: ParsedConnectArgs = { help: false, tee: false, hybrid: false, dryRun: false };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
@@ -114,7 +134,14 @@ function parseConnectArgs(args: readonly string[], allowOptions: boolean): Parse
     if (a === "-h" || a === "--help") out.help = true;
     else if (allowOptions && a === "--model") out.model = value();
     else if (allowOptions && a === "--tee") out.tee = true;
-    else if (allowOptions && a === "--dry-run") out.dryRun = true;
+    else if (allowOptions && a === "--hybrid") out.hybrid = true;
+    else if (allowOptions && a === "--hybrid-policy") {
+      const p = value().toLowerCase();
+      if (!(HYBRID_POLICIES as readonly string[]).includes(p)) {
+        throw new Error(`--hybrid-policy must be one of ${HYBRID_POLICIES.join(", ")}`);
+      }
+      out.hybridPolicy = p as HybridPolicy;
+    } else if (allowOptions && a === "--dry-run") out.dryRun = true;
     else if (allowOptions && (a === "--url" || a === "--base-url")) out.url = value();
     else if (a.startsWith("-")) throw new Error(`unknown option: ${a}`);
     else positional.push(a);
@@ -291,6 +318,7 @@ interface PlanContext {
   /** Explicit --model, or the --tee default. */
   model?: string;
   tee: boolean;
+  hybrid: boolean;
   key: string;
   keyPath: string;
   keyFileExists: boolean;
@@ -348,6 +376,18 @@ function planClaudeCode(ctx: PlanContext): Plan {
   const env = childObject(obj, "env", path);
   for (const k of CLAUDE_CODE_CONFLICTING_ENV) delete env[k];
   const summary: string[] = [];
+  if (ctx.hybrid) {
+    env.ANTHROPIC_BASE_URL = HYBRID_PROXY_ORIGIN;
+    env.ANTHROPIC_AUTH_TOKEN = HYBRID_PLACEHOLDER_TOKEN;
+    summary.push(
+      `env.ANTHROPIC_BASE_URL = ${HYBRID_PROXY_ORIGIN} (local hybrid split-routing proxy)`,
+      `env.ANTHROPIC_AUTH_TOKEN = ${HYBRID_PLACEHOLDER_TOKEN} (the proxy injects credentials per lane)`,
+      "model slots: unchanged (hybrid proxy classifies each turn)",
+    );
+    const notes: string[] = [];
+    notes.push("Restart Claude Code (run: claude) to pick up the new settings.");
+    return { edits: [{ path, next: JSON.stringify(obj, null, 2) + "\n", secret: false }], summary, notes };
+  }
   if (ctx.tee) {
     env.ANTHROPIC_BASE_URL = PROXY_ORIGIN;
     // malibu proxy replaces any client credential with the saved key (see
@@ -400,11 +440,12 @@ function planCodex(ctx: PlanContext): Plan {
     `model = ${JSON.stringify(model)}`,
     BLOCK_END,
   ];
+  const providerBase = ctx.hybrid ? `${HYBRID_PROXY_ORIGIN}/v1` : `${ctx.origin}/v1`;
   const provider = [
     `${BLOCK_START} provider`,
     "[model_providers.malibu]",
     `name = "Malibu"`,
-    `base_url = ${JSON.stringify(`${ctx.origin}/v1`)}`,
+    `base_url = ${JSON.stringify(providerBase)}`,
     `env_key = "MALIBU_API_KEY"`,
     `env_key_instructions = ${JSON.stringify(`export MALIBU_API_KEY="$(cat ${shellQuote(ctx.keyPath)})"`)}`,
     `wire_api = "responses"`,
@@ -420,7 +461,7 @@ function planCodex(ctx: PlanContext): Plan {
   notes.push("Run: codex");
   return {
     edits: [{ path, next: body.join("\n") + "\n", secret: false }],
-    summary: [`model_provider = "malibu" (${ctx.origin}/v1, Responses API)`, `model = ${model}`],
+    summary: [`model_provider = "malibu" (${providerBase}, Responses API${ctx.hybrid ? ", local hybrid proxy" : ""})`, `model = ${model}`],
     notes,
   };
 }
@@ -603,6 +644,19 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
     return 2;
   }
 
+  if (parsed.hybridPolicy !== undefined && !parsed.hybrid) {
+    io.stderr("Error: --hybrid-policy requires --hybrid.\n");
+    return 2;
+  }
+  if (parsed.hybrid && parsed.tee) {
+    io.stderr("Error: --hybrid cannot be combined with --tee.\n");
+    return 2;
+  }
+  if (parsed.hybrid && harness !== "claude-code" && harness !== "codex") {
+    io.stderr(`Error: --hybrid is supported only for claude-code and codex (not ${harness}).\n`);
+    return 2;
+  }
+
   if (parsed.tee) {
     if (harness === "codex") {
       io.stderr(
@@ -672,6 +726,7 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
       origin,
       model,
       tee: parsed.tee,
+      hybrid: parsed.hybrid,
       key,
       keyPath,
       // Reference the key file only when it holds the key being used, so every
@@ -686,13 +741,22 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
 
   const teeNote = parsed.tee
     ? [`Start the local EHBP proxy and keep it running while you work:\n  malibu proxy        (or: npx @malibu-ai/sdk proxy)`]
-    : [];
+    : parsed.hybrid
+      ? [`Start the local hybrid proxy and keep it running while you work:\n  malibu proxy --hybrid --hybrid-policy ${parsed.hybridPolicy ?? "balanced"}`]
+      : [];
+
+  const hybridCfgPath = hybridConfigPath(env);
+  const hybridPolicy: HybridPolicy = parsed.hybridPolicy ?? "balanced";
+  const hybridMalibuModel = parsed.model ?? DEFAULT_HYBRID_MALIBU_MODEL;
 
   if (parsed.dryRun) {
     const lines = [`Dry run: malibu connect ${harness} would change:`];
     for (const e of plan.edits) {
       const current = readText(e.path);
       lines.push(`  ${e.path} (${current === undefined ? "new file" : current === e.next ? "already up to date" : "update"})`);
+    }
+    if (parsed.hybrid) {
+      lines.push(`  ${hybridCfgPath} (hybrid config, mode 0600, no keys)`);
     }
     lines.push("Settings:", ...plan.summary.map((s) => `  ${s}`), "Nothing was written.", "");
     io.stdout(lines.join("\n"));
@@ -746,6 +810,18 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
       entry.writtenSha256 = sha256(e.next);
       record();
     }
+    if (parsed.hybrid) {
+      ensurePrivateDir(malibuConfigDir(env));
+      const cfg = {
+        version: 1,
+        harness,
+        policy: hybridPolicy,
+        malibuModel: hybridMalibuModel,
+        port: DEFAULT_HYBRID_PROXY_PORT,
+        updatedAt: new Date(now).toISOString(),
+      };
+      writeFileAtomic(hybridCfgPath, JSON.stringify(cfg, null, 2) + "\n", 0o600);
+    }
   } catch (err) {
     io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
@@ -763,8 +839,9 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
       `Warning: ${e.path} is a symlink, so your Malibu key was written to ${realpathSync(e.path)}. If that file is in a dotfiles repository, keep it out of version control or run "malibu disconnect ${harness}".`,
   );
   const out = [
-    `Connected ${harness} to Malibu${parsed.tee ? " through the local EHBP proxy" : ""}.`,
+    `Connected ${harness} to Malibu${parsed.tee ? " through the local EHBP proxy" : parsed.hybrid ? " through the local hybrid proxy" : ""}.`,
     ...plan.edits.map((e) => `  updated ${e.path}`),
+    ...(parsed.hybrid ? [`  updated ${hybridCfgPath} (mode 0600, no keys)`] : []),
     ...plan.summary.map((s) => `  ${s}`),
     `Backups: ${backupDir}. Undo with: malibu disconnect ${harness}`,
     "",

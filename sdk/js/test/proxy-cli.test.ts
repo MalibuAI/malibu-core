@@ -51,4 +51,49 @@ describe("malibu proxy CLI", () => {
     assert.equal(await runMalibuProxyCli(["--port", "nope"], { stdout: () => undefined, stderr: (t) => err.push(t) }), 2);
     assert.match(err.join(""), /Usage:/);
   });
+
+  it("refuses --hybrid combined with --hardware-only and hybrid flags without --hybrid", async () => {
+    const err1: string[] = [];
+    assert.equal(
+      await runMalibuProxyCli(["--hybrid", "--hardware-only"], { stdout: () => undefined, stderr: (t) => err1.push(t) }),
+      2,
+    );
+    assert.match(err1.join(""), /cannot be combined/);
+
+    const err2: string[] = [];
+    assert.equal(
+      await runMalibuProxyCli(["--hybrid-policy", "aggressive"], { stdout: () => undefined, stderr: (t) => err2.push(t) }),
+      2,
+    );
+    assert.match(err2.join(""), /require --hybrid/);
+  });
+
+  it("starts in --hybrid mode and never prints API keys", async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runMalibuProxyCli(
+      ["--hybrid", "--port", "18492", "--hybrid-policy", "aggressive", "--malibu-model", "deepseek-v4.1-flash", "--quiet"],
+      {
+        stdout: (t) => out.push(t),
+        stderr: (t) => err.push(t),
+        env: {
+          MALIBU_API_KEY: "mp_hybrid_cli_secret_1",
+          ANTHROPIC_API_KEY: "sk-ant-hybrid_cli_secret_2",
+          OPENAI_API_KEY: "sk-openai-hybrid_cli_secret_3",
+        },
+        untilShutdown: async (proxy) => {
+          const resp = await fetch(`${proxy.url}/healthz`);
+          assert.equal(resp.status, 200);
+          const health = (await resp.json()) as { mode: string; policy: string; malibuModel: string };
+          assert.equal(health.mode, "hybrid");
+          assert.equal(health.policy, "aggressive");
+          assert.equal(health.malibuModel, "deepseek-v4.1-flash");
+        },
+      },
+    );
+    assert.equal(code, 0);
+    const combined = out.join("") + err.join("");
+    assert.match(combined, /Malibu hybrid split-routing proxy listening/);
+    assert.ok(!combined.includes("secret"));
+  });
 });

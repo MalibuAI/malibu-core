@@ -7,6 +7,9 @@ import { describe, it } from "node:test";
 import {
   CLAUDE_CODE_MODEL_SLOTS,
   DEFAULT_TEE_MODEL,
+  HYBRID_PLACEHOLDER_TOKEN,
+  HYBRID_PROXY_ORIGIN,
+  hybridConfigPath,
   runMalibuConnectCli,
   runMalibuDisconnectCli,
   setHermesModel,
@@ -421,5 +424,74 @@ describe("setHermesModel", () => {
       setHermesModel("model:\n    base_url: ''\n\nother: 1\n", "m"),
       "model:\n    provider: malibu\n    default: \"m\"\n    base_url: ''\n\nother: 1\n",
     );
+  });
+});
+
+describe("connect --hybrid", () => {
+  it("configures claude-code --hybrid, writes 0600 hybrid.json without keys, and restores byte-for-byte", async () => {
+    const { home, env } = setup();
+    const settingsPath = join(home, ".claude", "settings.json");
+    const original = '{\n  "theme": "light",\n  "env": { "ANTHROPIC_MODEL": "claude-opus-4-5" }\n}\n';
+    put(settingsPath, original);
+
+    const dry = await connect(env, ["claude-code", "--hybrid", "--hybrid-policy", "aggressive", "--dry-run"]);
+    assert.equal(dry.code, 0);
+    assert.equal(read(settingsPath), original);
+    assert.equal(existsSync(hybridConfigPath(env)), false);
+
+    const r = await connect(env, ["claude-code", "--hybrid", "--hybrid-policy", "aggressive"]);
+    assert.equal(r.code, 0);
+    const updated = JSON.parse(read(settingsPath));
+    assert.equal(updated.env.ANTHROPIC_BASE_URL, HYBRID_PROXY_ORIGIN);
+    assert.equal(updated.env.ANTHROPIC_AUTH_TOKEN, HYBRID_PLACEHOLDER_TOKEN);
+    assert.equal(updated.env.ANTHROPIC_MODEL, "claude-opus-4-5", "model slots remain untouched");
+    assert.ok(!read(settingsPath).includes(KEY));
+
+    const cfgPath = hybridConfigPath(env);
+    assert.equal(existsSync(cfgPath), true);
+    if (isPosix) assert.equal(mode(cfgPath), 0o600);
+    const cfg = JSON.parse(read(cfgPath));
+    assert.equal(cfg.policy, "aggressive");
+    assert.equal(cfg.port, 8474);
+    assert.ok(!read(cfgPath).includes(KEY));
+
+    const d = await disconnect(env, "claude-code");
+    assert.equal(d.code, 0);
+    assert.equal(read(settingsPath), original);
+  });
+
+  it("configures codex --hybrid with local Responses API URL and restores byte-for-byte", async () => {
+    const { home, env } = setup();
+    const codexPath = join(home, ".codex", "config.toml");
+    const original = '# existing\nmodel = "gpt-5"\n';
+    put(codexPath, original);
+
+    const r = await connect(env, ["codex", "--hybrid", "--hybrid-policy", "conservative"]);
+    assert.equal(r.code, 0);
+    const t = read(codexPath);
+    assert.match(t, new RegExp(`base_url = "${HYBRID_PROXY_ORIGIN}/v1"`));
+    assert.match(t, /wire_api = "responses"/);
+    assert.match(t, /env_key = "MALIBU_API_KEY"/);
+
+    const cfg = JSON.parse(read(hybridConfigPath(env)));
+    assert.equal(cfg.policy, "conservative");
+    assert.equal(cfg.harness, "codex");
+
+    const d = await disconnect(env, "codex");
+    assert.equal(d.code, 0);
+    assert.equal(read(codexPath), original);
+  });
+
+  it("refuses --hybrid with --tee and refuses unsupported harnesses", async () => {
+    const { env } = setup();
+    const combo = await connect(env, ["claude-code", "--hybrid", "--tee"]);
+    assert.equal(combo.code, 2);
+    assert.match(combo.io.text(), /cannot be combined/);
+
+    for (const h of ["cursor", "opencode", "hermes"]) {
+      const bad = await connect(env, [h, "--hybrid"]);
+      assert.equal(bad.code, 2, h);
+      assert.match(bad.io.text(), /only for claude-code and codex/);
+    }
   });
 });

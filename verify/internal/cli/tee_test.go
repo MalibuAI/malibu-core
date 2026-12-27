@@ -268,3 +268,37 @@ func TestRunTEEAppIdentityFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeAppIdentityCallerPinsWholeTuple(t *testing.T) {
+	imgA := tee.ImagePin{MRTD: strings.Repeat("11", 48), RTMR0: strings.Repeat("22", 48), RTMR1: tee.MalibuImageRTMR1, RTMR2: tee.MalibuImageRTMR2}
+	imgB := tee.ImagePin{MRTD: strings.Repeat("33", 48), RTMR0: strings.Repeat("44", 48), RTMR1: tee.MalibuImageRTMR1, RTMR2: tee.MalibuImageRTMR2}
+	preset := tee.VerifyOptions{
+		ExpectedImages:        []tee.ImagePin{imgA, imgB},
+		ExpectedAppID:         tee.MalibuAppID,
+		ExpectedKeyProviderID: tee.MalibuKeyProviderID,
+	}
+	cases := []struct {
+		name  string
+		mrtd  string
+		rtmr0 string
+		want  []string
+	}{
+		{"matches_single_tuple_a", imgA.MRTD, imgA.RTMR0, nil},
+		{"matches_single_tuple_b", imgB.MRTD, imgB.RTMR0, nil},
+		{"hybrid_across_tuples_flags_all_supplied", imgA.MRTD, imgB.RTMR0, []string{"--expected-mrtd", "--expected-rtmr0"}},
+		{"unknown_field_flags_only_unknown", strings.Repeat("99", 48), imgA.RTMR0, []string{"--expected-mrtd"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := computeAppIdentityCallerPins(preset, tc.mrtd, [4]string{tc.rtmr0}, "", "")
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}

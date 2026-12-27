@@ -125,6 +125,7 @@ describe("multi-image tuple pinning", () => {
       ["hybrids", [hybridA, hybridB]],
       ["empty", []],
       ["malformed", [img0, { ...alt, rtmr2: "abcd" }]],
+      ["non-array", { ...img0 } as unknown as ImagePin[]],
     ] as Array<[string, ImagePin[]]>) {
       const res = await verifyAttestationBundle(keys, corpus.bundle, {
         ...MALIBU_TEE_APP_IDENTITY,

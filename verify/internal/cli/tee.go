@@ -127,78 +127,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	if requireAppIdentity {
 		preset := tee.MalibuAppIdentityOptions()
 		expectedImages = preset.ExpectedImages
-		// Record caller-supplied flags that differ from Malibu's reference.
-		// Image flags are matched against whole reference tuples (so a
-		// cross-tuple combination is flagged even if each field appears in a
-		// different tuple), while still enforced strictly via AND.
-		imgFlags := []struct{ flagName, val string }{
-			{"--expected-mrtd", strings.ToLower(tee.TrimASCII(expectedMRTD))},
-			{"--expected-rtmr0", strings.ToLower(tee.TrimASCII(expectedRTMR[0]))},
-			{"--expected-rtmr1", strings.ToLower(tee.TrimASCII(expectedRTMR[1]))},
-			{"--expected-rtmr2", strings.ToLower(tee.TrimASCII(expectedRTMR[2]))},
-		}
-		refField := func(img tee.ImagePin, field string) string {
-			switch field {
-			case "--expected-mrtd":
-				return img.MRTD
-			case "--expected-rtmr0":
-				return img.RTMR0
-			case "--expected-rtmr1":
-				return img.RTMR1
-			case "--expected-rtmr2":
-				return img.RTMR2
-			}
-			return ""
-		}
-		var suppliedImgFlags []struct{ flagName, val string }
-		for _, p := range imgFlags {
-			if p.val != "" {
-				suppliedImgFlags = append(suppliedImgFlags, p)
-			}
-		}
-		if len(suppliedImgFlags) > 0 {
-			tupleMatchesAll := false
-			for _, img := range preset.ExpectedImages {
-				ok := true
-				for _, p := range suppliedImgFlags {
-					if p.val != refField(img, p.flagName) {
-						ok = false
-						break
-					}
-				}
-				if ok {
-					tupleMatchesAll = true
-					break
-				}
-			}
-			if !tupleMatchesAll {
-				for _, p := range suppliedImgFlags {
-					inAny := false
-					for _, img := range preset.ExpectedImages {
-						if p.val == refField(img, p.flagName) {
-							inAny = true
-							break
-						}
-					}
-					if !inAny {
-						callerPins = append(callerPins, p.flagName)
-					}
-				}
-				if len(callerPins) == 0 {
-					for _, p := range suppliedImgFlags {
-						callerPins = append(callerPins, p.flagName)
-					}
-				}
-			}
-		}
-		for _, p := range []struct{ flagName, val, ref string }{
-			{"--expected-app-id", expectedAppID, preset.ExpectedAppID},
-			{"--expected-key-provider-id", expectedKeyProviderID, preset.ExpectedKeyProviderID},
-		} {
-			if v := strings.ToLower(tee.TrimASCII(p.val)); v != "" && v != p.ref {
-				callerPins = append(callerPins, p.flagName)
-			}
-		}
+		callerPins = computeAppIdentityCallerPins(preset, expectedMRTD, expectedRTMR, expectedAppID, expectedKeyProviderID)
 		fill := func(dst *string, v string) {
 			if tee.TrimASCII(*dst) == "" {
 				*dst = v
@@ -326,6 +255,83 @@ const tdPolicyText = "TD policy (non-debug, non-migratable, no reserved TD-under
 // teeNow is the verification time (zero means time.Now()); tests override it
 // to check committed real quotes after their certificates expire.
 var teeNow = func() time.Time { return time.Time{} }
+
+// computeAppIdentityCallerPins records caller-supplied flags that differ from
+// Malibu's reference. Image flags are matched against whole reference tuples
+// (so a cross-tuple combination is flagged even if each value appears in a
+// different tuple), while strict-AND verification itself always runs in tee.
+func computeAppIdentityCallerPins(preset tee.VerifyOptions, expectedMRTD string, expectedRTMR [4]string, expectedAppID, expectedKeyProviderID string) []string {
+	var callerPins []string
+	imgFlags := []struct{ flagName, val string }{
+		{"--expected-mrtd", strings.ToLower(tee.TrimASCII(expectedMRTD))},
+		{"--expected-rtmr0", strings.ToLower(tee.TrimASCII(expectedRTMR[0]))},
+		{"--expected-rtmr1", strings.ToLower(tee.TrimASCII(expectedRTMR[1]))},
+		{"--expected-rtmr2", strings.ToLower(tee.TrimASCII(expectedRTMR[2]))},
+	}
+	refField := func(img tee.ImagePin, field string) string {
+		switch field {
+		case "--expected-mrtd":
+			return img.MRTD
+		case "--expected-rtmr0":
+			return img.RTMR0
+		case "--expected-rtmr1":
+			return img.RTMR1
+		case "--expected-rtmr2":
+			return img.RTMR2
+		}
+		return ""
+	}
+	var suppliedImgFlags []struct{ flagName, val string }
+	for _, p := range imgFlags {
+		if p.val != "" {
+			suppliedImgFlags = append(suppliedImgFlags, p)
+		}
+	}
+	if len(suppliedImgFlags) > 0 {
+		tupleMatchesAll := false
+		for _, img := range preset.ExpectedImages {
+			ok := true
+			for _, p := range suppliedImgFlags {
+				if p.val != refField(img, p.flagName) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				tupleMatchesAll = true
+				break
+			}
+		}
+		if !tupleMatchesAll {
+			for _, p := range suppliedImgFlags {
+				inAny := false
+				for _, img := range preset.ExpectedImages {
+					if p.val == refField(img, p.flagName) {
+						inAny = true
+						break
+					}
+				}
+				if !inAny {
+					callerPins = append(callerPins, p.flagName)
+				}
+			}
+			if len(callerPins) == 0 {
+				for _, p := range suppliedImgFlags {
+					callerPins = append(callerPins, p.flagName)
+				}
+			}
+		}
+	}
+	for _, p := range []struct{ flagName, val, ref string }{
+		{"--expected-app-id", expectedAppID, preset.ExpectedAppID},
+		{"--expected-key-provider-id", expectedKeyProviderID, preset.ExpectedKeyProviderID},
+	} {
+		if v := strings.ToLower(tee.TrimASCII(p.val)); v != "" && v != p.ref {
+			callerPins = append(callerPins, p.flagName)
+		}
+	}
+	return callerPins
+}
 
 // isLowerHexLen: lowercase hex of exactly n characters, or (n < 0) non-empty
 // lowercase hex of even length.

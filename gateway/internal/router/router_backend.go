@@ -6838,6 +6838,11 @@ type rawLogprobEntry struct {
 	TopLogprobs json.RawMessage `json:"top_logprobs"`
 }
 
+// scrubAllowlistedLogprobs rebuilds choice.logprobs strictly from the OpenAI
+// chat content allowlist using a streaming decoder so oversized upstream arrays
+// never trigger unbounded pre-cap allocations. Malformed entries are dropped
+// and content/top_logprobs arrays are bounded at routedMaxLogprobsContentEntries
+// / routedMaxTopLogprobs.
 func scrubAllowlistedLogprobs(raw json.RawMessage) map[string]any {
 	var obj struct {
 		Content json.RawMessage `json:"content"`

@@ -244,6 +244,12 @@ func TestRoutedOpenAIPolish_LogprobsValidation(t *testing.T) {
 			if tc.wantTopSet && gotTop != tc.wantTopVal {
 				t.Fatalf("outbound top_logprobs=%v, want %v", gotTop, tc.wantTopVal)
 			}
+			if strings.Contains(tc.body, `"stream":false`) {
+				mct, _ := decoded["max_completion_tokens"].(float64)
+				if mct <= 0 || mct > routedMaxNonStreamLogprobsTokens {
+					t.Fatalf("expected outbound max_completion_tokens in 1..%d for non-stream logprobs, got %v", routedMaxNonStreamLogprobsTokens, decoded["max_completion_tokens"])
+				}
+			}
 		})
 	}
 

@@ -192,15 +192,21 @@ func (f *routedCustomToolStreamFilter) hasEmulatedPrefix(candidate string) bool 
 }
 
 func (f *routedCustomToolStreamFilter) marshalChoiceDeltaChunk(choiceIdx int, delta map[string]any) ([]byte, error) {
+	return f.marshalChoiceDeltaChunkWithLogprobs(choiceIdx, delta, nil)
+}
+
+func (f *routedCustomToolStreamFilter) marshalChoiceDeltaChunkWithLogprobs(choiceIdx int, delta map[string]any, logprobs any) ([]byte, error) {
+	choice := map[string]any{
+		"index":         choiceIdx,
+		"delta":         delta,
+		"finish_reason": nil,
+	}
+	if logprobs != nil {
+		choice["logprobs"] = logprobs
+	}
 	chunk := map[string]any{
-		"object": "chat.completion.chunk",
-		"choices": []any{
-			map[string]any{
-				"index":         choiceIdx,
-				"delta":         delta,
-				"finish_reason": nil,
-			},
-		},
+		"object":  "chat.completion.chunk",
+		"choices": []any{choice},
 	}
 	if f.lastID != nil {
 		chunk["id"] = f.lastID
@@ -399,23 +405,13 @@ func (f *routedCustomToolStreamFilter) ProcessChunk(rawChunk []byte) ([][]byte, 
 					for k, v := range delta {
 						deltaCopy[k] = v
 					}
-					deltaPreChunk, err := f.marshalChoiceDeltaChunk(choiceIdx, deltaCopy)
+					cLP := cMap["logprobs"]
+					deltaPreChunk, err := f.marshalChoiceDeltaChunkWithLogprobs(choiceIdx, deltaCopy, cLP)
 					if err != nil {
 						return nil, err
 					}
-					if cLP, hasLP := cMap["logprobs"]; hasLP && cLP != nil {
-						var preObj map[string]any
-						if uErr := json.Unmarshal(deltaPreChunk, &preObj); uErr == nil {
-							if preChoices, ok := preObj["choices"].([]any); ok && len(preChoices) == 1 {
-								if pc, ok := preChoices[0].(map[string]any); ok {
-									pc["logprobs"] = cLP
-									if reEnc, mErr := json.Marshal(preObj); mErr == nil {
-										deltaPreChunk = reEnc
-										delete(cMap, "logprobs")
-									}
-								}
-							}
-						}
+					if cLP != nil {
+						delete(cMap, "logprobs")
 					}
 					preChunks = append(preChunks, deltaPreChunk)
 					cMap["delta"] = map[string]any{}

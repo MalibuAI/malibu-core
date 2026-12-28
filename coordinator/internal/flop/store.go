@@ -529,7 +529,8 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			rec.FlopChannelID != "" &&
 			rec.FlopSettleTx != "" &&
 			existing.FlopChannelID == rec.FlopChannelID &&
-			existing.FlopSettleTx == rec.FlopSettleTx {
+			existing.FlopSettleTx == rec.FlopSettleTx &&
+			(existing.NormalizedModel == "" || rec.NormalizedModel == "" || existing.NormalizedModel == rec.NormalizedModel) {
 			upgradedReqID = rec.RequestID
 		} else {
 			return RoutedExecutionCommitResult{Duplicate: true}, nil
@@ -546,7 +547,8 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 				rec.Funding != FundingBridgeTelemetry &&
 				existing.PubkeyHex == rec.PubkeyHex &&
 				existing.FlopChannelID == rec.FlopChannelID &&
-				existing.FlopSettleTx == rec.FlopSettleTx {
+				existing.FlopSettleTx == rec.FlopSettleTx &&
+				(existing.NormalizedModel == "" || rec.NormalizedModel == "" || existing.NormalizedModel == rec.NormalizedModel) {
 				upgradedReqID = existingReq
 			} else {
 				return RoutedExecutionCommitResult{}, ErrProofReplayed
@@ -1410,13 +1412,13 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 
 	var upgradeRowID int64
 	var existingID int64
-	var existingFunding, existingPub, existingChannel, existingTx string
+	var existingFunding, existingPub, existingChannel, existingTx, existingNormModel string
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx
+		SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx, normalized_model
 		  FROM flop_routed_executions
 		 WHERE request_id = $1
 		   FOR UPDATE`, rec.RequestID,
-	).Scan(&existingID, &existingFunding, &existingPub, &existingChannel, &existingTx)
+	).Scan(&existingID, &existingFunding, &existingPub, &existingChannel, &existingTx, &existingNormModel)
 	if err == nil {
 		if existingFunding == FundingBridgeTelemetry &&
 			rec.Funding != FundingBridgeTelemetry &&
@@ -1424,7 +1426,8 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			rec.FlopChannelID != "" &&
 			rec.FlopSettleTx != "" &&
 			existingChannel == rec.FlopChannelID &&
-			existingTx == rec.FlopSettleTx {
+			existingTx == rec.FlopSettleTx &&
+			(existingNormModel == "" || rec.NormalizedModel == "" || existingNormModel == rec.NormalizedModel) {
 			upgradeRowID = existingID
 		} else {
 			return RoutedExecutionCommitResult{Duplicate: true}, nil
@@ -1435,21 +1438,22 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 
 	if upgradeRowID == 0 && rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
 		var replayID int64
-		var replayFunding, replayPub, replayChannel, replayTx string
+		var replayFunding, replayPub, replayChannel, replayTx, replayNormModel string
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx
+			SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx, normalized_model
 			  FROM flop_routed_executions
 			 WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3
 			 ORDER BY id ASC
 			 LIMIT 1
 			   FOR UPDATE`, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
-		).Scan(&replayID, &replayFunding, &replayPub, &replayChannel, &replayTx)
+		).Scan(&replayID, &replayFunding, &replayPub, &replayChannel, &replayTx, &replayNormModel)
 		if err == nil {
 			if replayFunding == FundingBridgeTelemetry &&
 				rec.Funding != FundingBridgeTelemetry &&
 				replayPub == rec.PubkeyHex &&
 				replayChannel == rec.FlopChannelID &&
-				replayTx == rec.FlopSettleTx {
+				replayTx == rec.FlopSettleTx &&
+				(replayNormModel == "" || rec.NormalizedModel == "" || replayNormModel == rec.NormalizedModel) {
 				upgradeRowID = replayID
 			} else {
 				return RoutedExecutionCommitResult{}, ErrProofReplayed
@@ -1542,7 +1546,8 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			   AND funding = $13
 			   AND pubkey_hex = $14
 			   AND flop_channel_id = $15
-			   AND flop_settle_tx = $16`,
+			   AND flop_settle_tx = $16
+			   AND (normalized_model = '' OR $5 = '' OR normalized_model = $5)`,
 			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel,
 			rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN,
 			rec.BridgeProofVerified, executedAt.UTC(), upgradeRowID, FundingBridgeTelemetry,

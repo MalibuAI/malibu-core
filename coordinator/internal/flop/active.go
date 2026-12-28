@@ -126,7 +126,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	if modelDisplay == "" {
 		modelDisplay = charge.Model
 	}
-	normModel := charge.NormalizedModel
+	normModel := billing.NormalizeModelKey(charge.NormalizedModel)
 	if normModel == "" {
 		normModel = billing.NormalizeModelKey(modelDisplay)
 	}

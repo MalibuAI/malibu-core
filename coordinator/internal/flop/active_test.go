@@ -576,7 +576,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	dayStr := "2026-12-28"
 	billingDB := setupActiveTestBillingDB(t)
 
-	mCleanAddr, mCleanPub, _ := testMinerKey(t, "telemetry-clean-1")
+	mCleanAddr, mCleanPub, mCleanSk := testMinerKey(t, "telemetry-clean-1")
 	mClean2Addr, mClean2Pub, _ := testMinerKey(t, "telemetry-clean-2")
 	mOptAddr, mOptPub, mOptSk := testMinerKey(t, "telemetry-optout")
 	mWashAddr, mWashPub, _ := testMinerKey(t, "telemetry-wash")
@@ -863,8 +863,16 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("expected 403 loopback_required when reverse-proxy X-Forwarded-For header is present, got %d", proxiedRec.Code)
 	}
 
-	// Dedicated TelemetryServiceToken allows authenticated non-loopback bridge-telemetry without master GatewayServiceToken.
+	// Dedicated TelemetryServiceToken: when configured, bearer auth is MANDATORY even over 127.0.0.1,
+	// while valid bearer allows authenticated requests without master GatewayServiceToken.
 	tokHandler := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithTelemetryServiceToken("dedicated-telemetry-token")
+	noTokLoopback := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", bytes.NewReader(remoteBody))
+	noTokLoopback.RemoteAddr = "127.0.0.1:54321"
+	noTokLoopbackRec := httptest.NewRecorder()
+	tokHandler.ServeHTTP(noTokLoopbackRec, noTokLoopback)
+	if noTokLoopbackRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when TelemetryServiceToken is configured and loopback caller omits bearer, got %d", noTokLoopbackRec.Code)
+	}
 	tokReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", bytes.NewReader(remoteBody))
 	tokReq.RemoteAddr = "203.0.113.10:54321"
 	tokReq.Header.Set("Authorization", "Bearer dedicated-telemetry-token")
@@ -995,6 +1003,81 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	})
 	if degResp, err := degradedSvc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: degProof}); err != nil || !degResp.ActiveBridge {
 		t.Fatalf("expected RecordBridgeTelemetry to succeed in StoreUnavailable fallback mode, got %+v err=%v", degResp, err)
+	}
+
+	// 12. Model-mismatched paid hold cannot hijack a telemetry turn recorded for a different model.
+	modelBoundProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_model_bind", SettleTx: "0xtx_model_bind", FlopGN: 110, TS: now.Unix(),
+	})
+	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{
+		Proof: modelBoundProof,
+		Model: "Qwen/Qwen3-32B-FP8",
+	}); err != nil {
+		t.Fatalf("RecordBridgeTelemetry model_bind: %v", err)
+	}
+	insertTestRoutedCharge(t, billingDB, "hold_wrong_model", "req_wrong_model", "acct_buyer_upg", "Qwen/Qwen3-8B", "qwen/qwen3-8b", "prepaid", dayStr, 500_000, 0, "completed")
+	if _, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{
+		RequestID: "req_wrong_model",
+		HoldID:    "hold_wrong_model",
+		Proof:     modelBoundProof,
+		Model:     "Qwen/Qwen3-8B",
+	}); !errors.Is(err, ErrProofReplayed) {
+		t.Fatalf("expected ErrProofReplayed when paid hold model mismatches telemetry row model, got %v", err)
+	}
+
+	// 13. Claiming mClean and attempting a self-dealing buyer upgrade of a telemetry turn awards 0 points;
+	// then opting out mClean immediately decrements ActiveBridgeMiners / ActiveBridgeCount in snapshot and across Refresh.
+	claimCh, err := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: mCleanAddr, Action: ActionClaim}, "acct_self_owner", 811)
+	if err != nil {
+		t.Fatalf("IssueChallenge claim mClean: %v", err)
+	}
+	if _, err := svc.ClaimMiner(context.Background(), ClaimRequest{
+		SS58Address: mCleanAddr,
+		Nonce:       claimCh.Nonce,
+		Signature:   signTestMessage(t, mCleanSk, mCleanPub, []byte(claimCh.Message), false),
+	}, "acct_self_owner", 811); err != nil {
+		t.Fatalf("ClaimMiner mClean: %v", err)
+	}
+	selfDealProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_self_upg", SettleTx: "0xtx_self_upg", FlopGN: 45, TS: now.Unix(),
+	})
+	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: selfDealProof, Model: "qwen/qwen3-14b"}); err != nil {
+		t.Fatalf("RecordBridgeTelemetry self_upg: %v", err)
+	}
+	insertTestRoutedCharge(t, billingDB, "hold_self_upg", "req_self_upg", "acct_self_owner", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 500_000, 0, "completed")
+	sdUpgResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{
+		RequestID: "req_self_upg",
+		HoldID:    "hold_self_upg",
+		Proof:     selfDealProof,
+		Model:     "Qwen/Qwen3-14B",
+	})
+	if err != nil || sdUpgResp.AwardedPointsMicro != 0 || sdUpgResp.ZeroReason != "self_dealing" {
+		t.Fatalf("expected 0 points self_dealing on self-dealt telemetry upgrade, got %+v err=%v", sdUpgResp, err)
+	}
+
+	// Opt out mClean after telemetry: ActiveBridgeMiners and ActiveBridgeCount drop from 2 (mClean + mClean2) to 1 immediately and stay 1 after Refresh.
+	optCleanCh, err := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: mCleanAddr, Action: ActionOptOut}, "", 0)
+	if err != nil {
+		t.Fatalf("IssueChallenge opt-out mClean: %v", err)
+	}
+	if _, err := svc.OptOutOrReenroll(context.Background(), OptOutRequest{
+		SS58Address: mCleanAddr,
+		Nonce:       optCleanCh.Nonce,
+		Signature:   signTestMessage(t, mCleanSk, mCleanPub, []byte(optCleanCh.Message), false),
+		Action:      ActionOptOut,
+	}); err != nil {
+		t.Fatalf("OptOut mClean: %v", err)
+	}
+	snapAfterOpt, _ := svc.Snapshot()
+	if snapAfterOpt.Summary.ActiveBridgeMiners != 1 || snapAfterOpt.ActiveBridgeCount != 1 {
+		t.Fatalf("expected ActiveBridgeMiners=1 immediately after opting out active-telemetry miner, got summary=%+v count=%d", snapAfterOpt.Summary, snapAfterOpt.ActiveBridgeCount)
+	}
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh after mClean opt-out: %v", err)
+	}
+	snapAfterOptRefresh, _ := svc.Snapshot()
+	if snapAfterOptRefresh.Summary.ActiveBridgeMiners != 1 || snapAfterOptRefresh.ActiveBridgeCount != 1 {
+		t.Fatalf("expected ActiveBridgeMiners=1 after Refresh post opt-out, got summary=%+v count=%d", snapAfterOptRefresh.Summary, snapAfterOptRefresh.ActiveBridgeCount)
 	}
 
 	// Same request_id with a different (channel_id, settle_tx) must be treated as a duplicate
@@ -1177,12 +1260,12 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 		for id, r := range c.st.rows {
 			if r.RequestID == reqID {
 				return &fakePGRows{
-					cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx"},
-					vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx}},
+					cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx", "normalized_model"},
+					vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx, r.NormalizedModel}},
 				}, nil
 			}
 		}
-		return &fakePGRows{cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx"}}, nil
+		return &fakePGRows{cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx", "normalized_model"}}, nil
 	case strings.Contains(q, "WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3"):
 		ch, _ := args[0].Value.(string)
 		txHash, _ := args[1].Value.(string)
@@ -1190,12 +1273,12 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 		for id, r := range c.st.rows {
 			if r.FlopChannelID == ch && r.FlopSettleTx == txHash && r.RequestID != reqID {
 				return &fakePGRows{
-					cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx"},
-					vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx}},
+					cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx", "normalized_model"},
+					vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx, r.NormalizedModel}},
 				}, nil
 			}
 		}
-		return &fakePGRows{cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx"}}, nil
+		return &fakePGRows{cols: []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx", "normalized_model"}}, nil
 	case strings.Contains(q, "SELECT COUNT(DISTINCT e.buyer_account_id_hash)"):
 		return &fakePGRows{cols: []string{"count"}, vals: [][]driver.Value{{int64(3)}}}, nil
 	case strings.Contains(q, "SELECT EXISTS("):
@@ -1219,13 +1302,15 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 		}
 		c.st.nextID++
 		rec := RoutedExecutionRecord{
-			RequestID:     args[0].Value.(string),
-			HoldID:        args[1].Value.(string),
-			PubkeyHex:     args[2].Value.(string),
-			MinerSS58:     args[3].Value.(string),
-			Funding:       args[6].Value.(string),
-			FlopChannelID: args[10].Value.(string),
-			FlopSettleTx:  args[11].Value.(string),
+			RequestID:       args[0].Value.(string),
+			HoldID:          args[1].Value.(string),
+			PubkeyHex:       args[2].Value.(string),
+			MinerSS58:       args[3].Value.(string),
+			Model:           args[4].Value.(string),
+			NormalizedModel: args[5].Value.(string),
+			Funding:         args[6].Value.(string),
+			FlopChannelID:   args[10].Value.(string),
+			FlopSettleTx:    args[11].Value.(string),
 		}
 		c.st.rows[c.st.nextID] = rec
 		return driver.RowsAffected(1), nil
@@ -1238,12 +1323,14 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 		expectPub := args[13].Value.(string)
 		expectCh := args[14].Value.(string)
 		expectTx := args[15].Value.(string)
+		normModel := args[4].Value.(string)
 		cur, ok := c.st.rows[id]
-		if !ok || cur.Funding != expectFunding || cur.PubkeyHex != expectPub || cur.FlopChannelID != expectCh || cur.FlopSettleTx != expectTx {
+		if !ok || cur.Funding != expectFunding || cur.PubkeyHex != expectPub || cur.FlopChannelID != expectCh || cur.FlopSettleTx != expectTx || (cur.NormalizedModel != "" && normModel != "" && cur.NormalizedModel != normModel) {
 			return driver.RowsAffected(0), nil
 		}
 		cur.RequestID = args[0].Value.(string)
 		cur.HoldID = args[1].Value.(string)
+		cur.NormalizedModel = normModel
 		cur.Funding = args[5].Value.(string)
 		c.st.rows[id] = cur
 		return driver.RowsAffected(1), nil
@@ -1285,7 +1372,7 @@ func TestPGStoreRecordRoutedExecutionUpgradeAndCAS(t *testing.T) {
 		PubkeyHex:           pubHex,
 		MinerSS58:           "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
 		Model:               "qwen/qwen3-14b",
-		NormalizedModel:     "qwen/qwen3-14b",
+		NormalizedModel:     billing.NormalizeModelKey("qwen/qwen3-14b"),
 		Funding:             FundingBridgeTelemetry,
 		FlopGN:              50,
 		FlopChannelID:       "0xch_pg_1",
@@ -1333,6 +1420,8 @@ func TestPGStoreRecordRoutedExecutionUpgradeAndCAS(t *testing.T) {
 		Funding:             "prepaid",
 		BuyerAccountIDHash:  "buyer_hash_1",
 		PaidUSDCCredits:     100_000,
+		Model:               "Qwen/Qwen3-14B",
+		NormalizedModel:     billing.NormalizeModelKey("Qwen/Qwen3-14B"),
 		FlopChannelID:       "0xch_pg_1",
 		FlopSettleTx:        "0xtx_pg_1",
 		BridgeProofVerified: true,

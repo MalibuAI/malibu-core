@@ -216,21 +216,32 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 		}
 		if s.cached != nil {
 			filtered := make([]LeaderboardMiner, 0, len(s.cached.Miners))
-			removed := false
+			var removedRow *LeaderboardMiner
 			for _, m := range s.cached.Miners {
 				if _, mPub, err := decodeSS58Cached(m.SS58Address); err == nil && mPub == pubHex {
-					removed = true
+					mCopy := m
+					removedRow = &mCopy
 					continue
 				}
 				filtered = append(filtered, m)
 			}
-			if removed {
+			if removedRow != nil {
 				cp := *s.cached
 				cp.Miners = filtered
 				cp.Summary.OptedOutMiners++
 				if cp.Summary.EligibleMiners > 0 {
 					cp.Summary.EligibleMiners--
 				}
+				if removedRow.ActiveTier == ActiveTierNative {
+					if cp.Summary.ActiveNativeMiners > 0 {
+						cp.Summary.ActiveNativeMiners--
+					}
+				} else if removedRow.ActiveTier == ActiveTierBridge || removedRow.ActiveBridge {
+					if cp.Summary.ActiveBridgeMiners > 0 {
+						cp.Summary.ActiveBridgeMiners--
+					}
+				}
+				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
 				s.cached = &cp
 			}
 		}

@@ -26,6 +26,7 @@ const (
 	bridgeTelemetryQueueCapacity = 256
 	bridgeTelemetryWorkerCount   = 2
 	bridgeTelemetrySubmitTimeout = 5 * time.Second
+	bridgeTelemetryDrainTimeout  = 5 * time.Second
 )
 
 type bridgeTelemetryEvent struct {
@@ -191,6 +192,9 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	s.telemetryMu.Unlock()
 	if hasTelemetry {
+		// Cap total drain wait to bridgeTelemetryDrainTimeout (5s) even when the caller
+		// passes an unbounded context.Background() and the telemetry endpoint hangs.
+		drainCtx, drainCancel := context.WithTimeout(ctx, bridgeTelemetryDrainTimeout)
 		done := make(chan struct{})
 		go func() {
 			s.telemetryWG.Wait()
@@ -198,12 +202,13 @@ func (s *Server) Close(ctx context.Context) error {
 		}()
 		select {
 		case <-done:
-		case <-ctx.Done():
+		case <-drainCtx.Done():
 			if tCancel != nil {
 				tCancel()
 			}
 			<-done
 		}
+		drainCancel()
 		if tCancel != nil {
 			tCancel()
 		}
@@ -260,6 +265,9 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", FlopBridgeUserAgent)
+		if tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			cancel()

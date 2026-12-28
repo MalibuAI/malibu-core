@@ -157,8 +157,12 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 	}
 }
 
-// WithTelemetryServiceToken configures an optional dedicated bearer credential
-// specifically scoped to POST /internal/flop/bridge-telemetry.
+// WithTelemetryServiceToken configures a dedicated bearer credential scoped
+// exclusively to POST /internal/flop/bridge-telemetry (wired from
+// MALIBU_FLOP_TELEMETRY_TOKEN in setupFlopService / withFlopCampaign). When
+// configured (non-empty), POST /internal/flop/bridge-telemetry MANDATES this
+// bearer token (or GatewayServiceToken) on every request — even from 127.0.0.1 —
+// defending against co-located local proxies that forward to loopback.
 func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
 	h.telemetryServiceToken = strings.TrimSpace(token)
 	return h
@@ -175,9 +179,17 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
-		// Enforce transport/bearer trust boundary BEFORE method or nil-service checks
-		// so unauthenticated non-loopback or reverse-proxied callers cannot probe 405/503.
+		// Enforce bearer/transport trust boundary BEFORE method or nil-service checks
+		// so unauthenticated callers cannot probe 405/503:
+		//   1. When dedicated TelemetryServiceToken is configured, bearer auth is MANDATORY
+		//      (rejecting bearer-less requests with 401 even over 127.0.0.1 behind a local proxy).
+		//   2. When TelemetryServiceToken is unset, require either GatewayServiceToken OR
+		//      a direct loopback TCP peer with zero reverse-proxy headers.
 		hasAuthorizedBearer := h.hasTelemetryBearer(r.Header)
+		if h.telemetryServiceToken != "" && !hasAuthorizedBearer {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+			return
+		}
 		if !hasAuthorizedBearer && !isDirectLoopbackRequest(r) {
 			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without service token requires direct loopback peer")
 			return

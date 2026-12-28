@@ -142,11 +142,15 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 }
 
 // withFlopCampaign mounts /internal/flop/* (SPEC-055) on the buyer internal server surface.
+// Note: flopGenesisAdapter.UnifiedNodes() intentionally omits ActiveBridge because Season 1 Sprint
+// tracks Genesis/claimed/paid-active participants, whereas GET /v1/stats/flop-leaderboard powers
+// the FLOP Network Directory.
 func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, logger zerolog.Logger) http.Handler {
 	if svc == nil || cfg == nil {
 		return base
 	}
-	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, logger.With().Str("subsystem", "flop").Logger())
+	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, logger.With().Str("subsystem", "flop").Logger()).
+		WithTelemetryServiceToken(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
 	mux := http.NewServeMux()
 	mux.Handle(flop.InternalPrefix, handler)
 	mux.Handle("/", base)

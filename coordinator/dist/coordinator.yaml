@@ -612,11 +612,11 @@ billing:
       prompt_cache_hit_credits_per_mtok: 160000
       completion_credits_per_mtok: 31750000
     anthropic/claude-opus-5.5:
-      prompt_credits_per_mtok: 2640000
+      prompt_credits_per_mtok: 2950000
       prompt_cache_hit_credits_per_mtok: 140000
       completion_credits_per_mtok: 13200000
     anthropic/claude-sonnet-5:
-      prompt_credits_per_mtok: 1590000
+      prompt_credits_per_mtok: 1780000
       prompt_cache_hit_credits_per_mtok: 160000
       completion_credits_per_mtok: 7950000
     anthropic/claude-sonnet-5.5:
@@ -680,17 +680,17 @@ billing:
       prompt_cache_hit_credits_per_mtok: 370000
       completion_credits_per_mtok: 18250000
     gpt-6-astra:
-      prompt_credits_per_mtok: 4190000
-      prompt_cache_hit_credits_per_mtok: 420000
-      completion_credits_per_mtok: 20950000
+      prompt_credits_per_mtok: 5600000
+      prompt_cache_hit_credits_per_mtok: 560000
+      completion_credits_per_mtok: 28000000
     gpt-6-luna:
       prompt_credits_per_mtok: 120000
       prompt_cache_hit_credits_per_mtok: 12000
       completion_credits_per_mtok: 600000
     gpt-6.1-sol:
-      prompt_credits_per_mtok: 1090000
-      prompt_cache_hit_credits_per_mtok: 100000
-      completion_credits_per_mtok: 3790000
+      prompt_credits_per_mtok: 1150000
+      prompt_cache_hit_credits_per_mtok: 60000
+      completion_credits_per_mtok: 5600000
     gpt-6.2-astra:
       prompt_credits_per_mtok: 3890000
       prompt_cache_hit_credits_per_mtok: 290000

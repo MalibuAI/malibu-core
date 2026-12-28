@@ -866,6 +866,30 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if cs, _ := coldSvc.Snapshot(); cs.ActiveBridgeCount != 1 || !cs.Miners[0].ActiveBridge || cs.Miners[0].RoutedCount != 1 || cs.Miners[0].ActivePoints != 500 {
 		t.Fatalf("cold: %+v", cs.Miners[0])
 	}
+	reCh, _ := svc.IssueChallenge(ctx, ChallengeRequest{SS58Address: m1Addr, Action: ActionReenroll}, "", 0)
+	if _, err := svc.OptOutOrReenroll(ctx, OptOutRequest{SS58Address: m1Addr, Nonce: reCh.Nonce, Signature: signTestMessage(t, m1Sk, m1Pub, []byte(reCh.Message), false), Action: ActionReenroll}); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	for k, ex := range store.executions {
+		if ex.PubkeyHex == m1Hex {
+			delete(store.executions, k)
+		}
+	}
+	store.mu.Unlock()
+	_ = svc.Refresh(ctx)
+	if r := findMiner(m1Addr); r.RoutedCount != 0 || r.RoutedGN != 0 {
+		t.Fatalf("reenroll zero: %+v", r)
+	}
+	if _, err := svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "re_1", 19)}); err != nil || findMiner(m1Addr).RoutedCount != 1 || findMiner(m1Addr).RoutedGN != 19 {
+		t.Fatalf("post-reenroll: %+v err=%v", findMiner(m1Addr), err)
+	}
+	store.mu.Lock()
+	store.executions["paid_upg_cap"] = RoutedExecutionRecord{RequestID: "paid_upg_cap", PubkeyHex: m1Hex, MinerSS58: m1Addr, Funding: "prepaid", FlopGN: MaxDailyBridgeTelemetryGNPerMiner - 10, BridgeProofVerified: true, ExecutedAt: now}
+	store.mu.Unlock()
+	if capAfterUpg, err := svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "re_cap", 20)}); err != nil || capAfterUpg.Ignored != "daily_telemetry_cap" {
+		t.Fatalf("cap across upgrade: %+v err=%v", capAfterUpg, err)
+	}
 }
 
 func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
@@ -928,54 +952,48 @@ func (s *slowExecStore) RecordRoutedExecution(ctx context.Context, rec RoutedExe
 
 func TestBridgeTelemetryConcurrentOptOutAndSnapshot(t *testing.T) {
 	ctx, now := context.Background(), time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
-	m1Addr, m1Pub, m1Sk := testMinerKey(t, "opt-race-1")
-	m2Addr, m2Pub, _ := testMinerKey(t, "opt-race-2")
+	m1Addr, m1Pub, m1Sk := testMinerKey(t, "o1")
+	m2Addr, m2Pub, _ := testMinerKey(t, "o2")
 	m1Hex, m2Hex := ss58.CanonicalPubkeyHex(m1Pub), ss58.CanonicalPubkeyHex(m2Pub)
 	slowSt := &slowExecStore{Store: NewMemoryStore(), entered: make(chan struct{}), release: make(chan struct{})}
 	svc := newTelemetryTestSvc(newTelemetryTestCatSrv(t, now, validSnapshotMiner(m1Addr, "https://198-51-100-51.sslip.io"), validSnapshotMiner(m2Addr, "https://198-51-100-52.sslip.io")), slowSt, nil, now)
 	_ = svc.Refresh(ctx)
-	optCh, _ := svc.IssueChallenge(ctx, ChallengeRequest{SS58Address: m1Addr, Action: ActionOptOut}, "", 0)
-	optSig := signTestMessage(t, m1Sk, m1Pub, []byte(optCh.Message), false)
-
-	stalledDone := make(chan error, 1)
+	mkP := func(h, a, c string) string {
+		return signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: h, MinerSS58: a, ChannelID: "0x" + c, SettleTx: "0xt" + c, FlopGN: 10, TS: now.Unix()})
+	}
+	stalled := make(chan error, 1)
 	go func() {
-		_, err := svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m2Hex, MinerSS58: m2Addr, ChannelID: "0xst", SettleTx: "0xtst", FlopGN: 10, TS: now.Unix()})})
-		stalledDone <- err
+		_, err := svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkP(m2Hex, m2Addr, "st")})
+		stalled <- err
 	}()
 	<-slowSt.entered
-	if _, err := svc.OptOutOrReenroll(ctx, OptOutRequest{SS58Address: m1Addr, Nonce: optCh.Nonce, Signature: optSig, Action: ActionOptOut}); err != nil {
-		t.Fatal(err)
-	}
+	mustOptOutMiner(t, svc, m1Addr, func(m []byte) string { return signTestMessage(t, m1Sk, m1Pub, m, false) })
 	if err := svc.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
 	close(slowSt.release)
-	if err := <-stalledDone; err != nil {
+	if err := <-stalled; err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	gate := make(chan struct{})
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		<-gate
 		for i := 0; i < 8; i++ {
-			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m1Hex, MinerSS58: m1Addr, ChannelID: fmt.Sprintf("0xo1_%d", i), SettleTx: fmt.Sprintf("0xto1_%d", i), FlopGN: 10, TS: now.Unix()})})
-			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m2Hex, MinerSS58: m2Addr, ChannelID: fmt.Sprintf("0xo2_%d", i), SettleTx: fmt.Sprintf("0xto2_%d", i), FlopGN: 10, TS: now.Unix()})})
+			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkP(m1Hex, m1Addr, fmt.Sprintf("a%d", i))})
+			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkP(m2Hex, m2Addr, fmt.Sprintf("b%d", i))})
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		<-gate
 		for i := 0; i < 8; i++ {
 			_, _ = svc.Snapshot()
 			_ = svc.RoutingWeights()
 		}
 	}()
-	close(gate)
 	wg.Wait()
 	_ = svc.Refresh(ctx)
 	if snap, err := svc.Snapshot(); err != nil || len(snap.Miners) != 1 || snap.Miners[0].SS58Address != m2Addr || snap.ActiveBridgeCount != 1 {
-		t.Fatalf("post-race opt-out: %+v err=%v", snap, err)
+		t.Fatalf("opt-out=%+v/%v", snap, err)
 	}
 }

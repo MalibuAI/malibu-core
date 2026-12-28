@@ -145,6 +145,8 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	capGate := make(chan struct{})
 	var capWG sync.WaitGroup
 	var capOK, capHit atomic.Int32
+	var winCh, winTx string
+	var chMu sync.Mutex
 	for i := 0; i < 4; i++ {
 		i := i
 		capWG.Add(1)
@@ -159,6 +161,9 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 				capHit.Add(1)
 			} else {
 				capOK.Add(1)
+				chMu.Lock()
+				winCh, winTx = ch, tx
+				chMu.Unlock()
 			}
 		}()
 	}
@@ -166,6 +171,13 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	capWG.Wait()
 	if capOK.Load() != 1 || capHit.Load() != 3 {
 		t.Fatalf("cap=%d/%d", capOK.Load(), capHit.Load())
+	}
+	// Upgrading the 1.5M GN telemetry row to paid must NOT release the daily 2.5M GN telemetry cap in PGStore.
+	if up, err := pg.RecordRoutedExecution(ctx, mkRec("req_m2_upg", "h_m2", m2Hex, m2Addr, "prepaid", "b_m2", 100_000, 1_500_000, winCh, winTx, now), nil, 0, 0, now); err != nil || !up.UpgradedFromTelemetry {
+		t.Fatalf("m2 upgrade: %+v/%v", up, err)
+	}
+	if postCap, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc_after", "0xt_after"), "", m2Hex, m2Addr, FundingBridgeTelemetry, "", 0, 1_500_000, "0xc_after", "0xt_after", now), nil, 0, 0, now); err != nil || !postCap.DailyTelemetryCapped {
+		t.Fatalf("expected DailyTelemetryCapped preserved after paid upgrade, got %+v/%v", postCap, err)
 	}
 
 	// Exercise INSERT unique-conflict branch directly under an uncommitted row lock (no advisory lock).

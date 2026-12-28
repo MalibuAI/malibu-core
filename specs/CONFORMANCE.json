@@ -1704,7 +1704,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/614",
-        "rationale": "SPEC-055 v0.1.2 covers Stage 1 and Step 2A directory telemetry of the isolated FLOP Pioneer Leaderboard (outside golden/registry.json USDC settlement paths: points_micro are non-monetary campaign units under flop_campaign_writer; bridge-telemetry touches zero billing.sqlite tables; routed-execution uses read-only BillingReadDB). Production rollout pending."
+        "rationale": "SPEC-055 v0.1.0 covers Stage 1 of the isolated FLOP Pioneer Leaderboard, canonical ss58/sr25519 module, anti-wash clustering and hard gates, claim/opt-out protocol, and zero-DB-read public projection. Stage 2 routed-execution attribution and live production rollout remain pending."
       }
     },
     {
@@ -17618,8 +17618,6 @@
         "coordinator/internal/flop/flop_test.go:TestPassiveAllocationCapsAndPrivacy",
         "coordinator/internal/flop/active_test.go:TestActiveRoutedExecutionProofBillingAndRates",
         "coordinator/internal/flop/active_test.go:TestBridgeTelemetryEndpointScoringAndRefresh",
-        "coordinator/internal/flop/active_test.go:TestBridgeTelemetryConcurrentUpgradeAndReplayRace",
-        "coordinator/internal/flop/active_test.go:TestBridgeTelemetryConcurrentOptOutAndSnapshot",
         "coordinator/internal/flop/store_pg_live_test.go:TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback"
       ],
       "journeys": [],

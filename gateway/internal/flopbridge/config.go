@@ -45,28 +45,29 @@ var tenPow18 = new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 
 // Config configures the OpenAI-compatible FLOP Network upstream bridge.
 type Config struct {
-	Listen                  string              `yaml:"listen"`
-	APIKey                  string              `yaml:"api_key"`
-	Network                 string              `yaml:"network"`
-	RPCURL                  string              `yaml:"rpc_url"`
-	BridgeProofSecret       string              `yaml:"bridge_proof_secret"`
-	BridgeProofSecretEnv    string              `yaml:"bridge_proof_secret_env"`
-	BridgeTelemetryURL      string              `yaml:"bridge_telemetry_url"`
-	BridgeTelemetryToken    string              `yaml:"bridge_telemetry_token"`
-	BridgeTelemetryTokenEnv string              `yaml:"bridge_telemetry_token_env"`
-	RoutingWeightsURL       string              `yaml:"routing_weights_url"`
-	RoutingWeightsToken     string              `yaml:"routing_weights_token"`
-	RoutingWeightsTokenEnv  string              `yaml:"routing_weights_token_env"`
-	Wallet                  WalletConfig        `yaml:"wallet"`
-	Picker                  PickerConfig        `yaml:"picker"`
-	Catalog                 CatalogConfig       `yaml:"catalog"`
-	FlopMesh                FlopMeshConfig      `yaml:"flopmesh"`
-	StaticMiners            []StaticMinerConfig `yaml:"static_miners"`
-	ExcludedMiners          []string            `yaml:"excluded_miners"`
-	ExcludedMinersFile      string              `yaml:"excluded_miners_file"`
-	Session                 SessionConfig       `yaml:"session"`
-	Models                  []ModelConfig       `yaml:"models"`
-	Runner                  RunnerConfig        `yaml:"runner"`
+	Listen                 string              `yaml:"listen"`
+	APIKey                 string              `yaml:"api_key"`
+	Network                string              `yaml:"network"`
+	RPCURL                 string              `yaml:"rpc_url"`
+	BridgeProofSecret      string              `yaml:"bridge_proof_secret"`
+	BridgeProofSecretEnv   string              `yaml:"bridge_proof_secret_env"`
+	RoutingWeightsURL      string              `yaml:"routing_weights_url"`
+	RoutingWeightsToken    string              `yaml:"routing_weights_token"`
+	RoutingWeightsTokenEnv string              `yaml:"routing_weights_token_env"`
+	Wallet                 WalletConfig        `yaml:"wallet"`
+	Picker                 PickerConfig        `yaml:"picker"`
+	Catalog                CatalogConfig       `yaml:"catalog"`
+	FlopMesh               FlopMeshConfig      `yaml:"flopmesh"`
+	StaticMiners           []StaticMinerConfig `yaml:"static_miners"`
+	ExcludedMiners         []string            `yaml:"excluded_miners"`
+	ExcludedMinersFile     string              `yaml:"excluded_miners_file"`
+	Session                SessionConfig       `yaml:"session"`
+	Models                 []ModelConfig       `yaml:"models"`
+	Runner                 RunnerConfig        `yaml:"runner"`
+
+	BridgeTelemetryURL      string `yaml:"bridge_telemetry_url"`
+	BridgeTelemetryToken    string `yaml:"bridge_telemetry_token"`
+	BridgeTelemetryTokenEnv string `yaml:"bridge_telemetry_token_env"`
 }
 
 // WalletConfig identifies the buyer Substrate keypair used to fund FLOP

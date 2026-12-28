@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-ss58"
@@ -110,6 +111,7 @@ type RoutedExecutionCommitResult struct {
 	CappedByBuyerLimit    bool
 	MinerRoutedCount      int64
 	MinerRoutedGN         float64
+	CommitSeq             uint64
 }
 
 // Store abstracts durable persistence for the isolated FLOP campaign ledger.
@@ -142,6 +144,7 @@ type MemoryStore struct {
 	executions      map[string]RoutedExecutionRecord
 	execByChannel   map[string]string
 	execLedgerAward map[string]int64
+	commitSeq       uint64
 	projection      *LeaderboardPayload
 }
 
@@ -564,15 +567,16 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 	if rec.Funding == FundingBridgeTelemetry && upgradedReqID == "" {
 		dayStart := rec.ExecutedAt.UTC().Truncate(24 * time.Hour)
 		dayEnd := dayStart.Add(24 * time.Hour)
-		var todayTel int
+		var todayVerified int
 		var todayGN float64
 		for _, ex := range s.executions {
-			if ex.PubkeyHex == rec.PubkeyHex && ex.Funding == FundingBridgeTelemetry && !ex.ExecutedAt.Before(dayStart) && ex.ExecutedAt.Before(dayEnd) {
-				todayTel++
+			// Count all verified bridge turns (including turns upgraded to paid) so paid upgrades never release daily telemetry cap slots.
+			if ex.PubkeyHex == rec.PubkeyHex && ex.BridgeProofVerified && !ex.ExecutedAt.Before(dayStart) && ex.ExecutedAt.Before(dayEnd) {
+				todayVerified++
 				todayGN += ex.FlopGN
 			}
 		}
-		if todayTel >= MaxDailyBridgeTelemetryPerMiner || todayGN+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
+		if todayVerified >= MaxDailyBridgeTelemetryPerMiner || todayGN+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
 			return RoutedExecutionCommitResult{DailyTelemetryCapped: true}, nil
 		}
 	}
@@ -656,12 +660,14 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			minerGN += ex.FlopGN
 		}
 	}
+	s.commitSeq++
 	return RoutedExecutionCommitResult{
 		UpgradedFromTelemetry: upgradedReqID != "",
 		AwardedPointsMicro:    awarded,
 		CappedByBuyerLimit:    capped,
 		MinerRoutedCount:      minerCount,
 		MinerRoutedGN:         minerGN,
+		CommitSeq:             s.commitSeq,
 	}, nil
 }
 
@@ -690,7 +696,8 @@ func (s *MemoryStore) AppendLedgerEntryForTest(e LedgerEntry) {
 // PGStore persists FLOP campaign state in Postgres under the isolated
 // `flop_campaign_writer` role (migration 036).
 type PGStore struct {
-	db *sql.DB
+	db        *sql.DB
+	commitSeq atomic.Uint64
 }
 
 // NewPGStore wraps a Postgres *sql.DB pool (authenticated as flop_campaign_writer).
@@ -1487,14 +1494,15 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			dayStart = now
 		}
 		dayStart = dayStart.UTC().Truncate(24 * time.Hour)
-		var todayTel int
+		var todayVerified int
 		var todayGN float64
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(flop_gn), 0) FROM flop_routed_executions WHERE pubkey_hex = $1 AND funding = $2 AND executed_at >= $3 AND executed_at < $4`,
-			rec.PubkeyHex, FundingBridgeTelemetry, dayStart, dayStart.Add(24*time.Hour),
-		).Scan(&todayTel, &todayGN); err != nil {
+		// Count all verified bridge turns (including turns upgraded to paid) so paid upgrades never release daily telemetry cap slots.
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(flop_gn), 0) FROM flop_routed_executions WHERE pubkey_hex = $1 AND bridge_proof_verified = TRUE AND executed_at >= $2 AND executed_at < $3`,
+			rec.PubkeyHex, dayStart, dayStart.Add(24*time.Hour),
+		).Scan(&todayVerified, &todayGN); err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}
-		if todayTel >= MaxDailyBridgeTelemetryPerMiner || todayGN+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
+		if todayVerified >= MaxDailyBridgeTelemetryPerMiner || todayGN+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
 			return RoutedExecutionCommitResult{DailyTelemetryCapped: true}, nil
 		}
 	}
@@ -1646,6 +1654,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		CappedByBuyerLimit:    capped,
 		MinerRoutedCount:      minerCount,
 		MinerRoutedGN:         minerGN,
+		CommitSeq:             s.commitSeq.Add(1),
 	}, nil
 }
 

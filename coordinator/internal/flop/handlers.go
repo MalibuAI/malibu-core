@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	InternalPrefix                      = "/internal/flop/"
-	maxBodyBytes                        = 16 << 10
+	// InternalPrefix mounts gateway-only FLOP campaign endpoints on coordinator.
+	InternalPrefix = "/internal/flop/"
+	maxBodyBytes   = 16 << 10
+
 	maxTelemetryBodyBytes               = 4 << 10
 	defaultTelemetryMinerRatePerSec     = 5.0
 	defaultTelemetryMinerBurst          = 25.0
@@ -38,32 +40,21 @@ type tokenBucketState struct {
 }
 
 type keyedTelemetryLimiter struct {
-	mu             sync.Mutex
-	minerRate      float64
-	minerBurst     float64
-	globalRate     float64
-	globalBurst    float64
-	preverifyRate  float64
-	preverifyBurst float64
-	global         tokenBucketState
-	globalInit     bool
-	preverify      tokenBucketState
-	preverifyInit  bool
-	byMiner        map[string]tokenBucketState
-	ring           [maxTelemetryMinerBuckets]string
-	ringCursor     int
-	ringFilled     bool
+	mu                                             sync.Mutex
+	minerRate, minerBurst, globalRate, globalBurst float64
+	preverifyRate, preverifyBurst                  float64
+	global, preverify                              tokenBucketState
+	globalInit, preverifyInit, ringFilled          bool
+	byMiner                                        map[string]tokenBucketState
+	ring                                           [maxTelemetryMinerBuckets]string
+	ringCursor                                     int
 }
 
-func newKeyedTelemetryLimiter(minerRate, minerBurst, globalRate, globalBurst float64) *keyedTelemetryLimiter {
+func newKeyedTelemetryLimiter(mRate, mBurst, gRate, gBurst float64) *keyedTelemetryLimiter {
 	return &keyedTelemetryLimiter{
-		minerRate:      minerRate,
-		minerBurst:     minerBurst,
-		globalRate:     globalRate,
-		globalBurst:    globalBurst,
-		preverifyRate:  defaultTelemetryPreverifyRatePerSec,
-		preverifyBurst: defaultTelemetryPreverifyBurst,
-		byMiner:        make(map[string]tokenBucketState),
+		minerRate: mRate, minerBurst: mBurst, globalRate: gRate, globalBurst: gBurst,
+		preverifyRate: defaultTelemetryPreverifyRatePerSec, preverifyBurst: defaultTelemetryPreverifyBurst,
+		byMiner: make(map[string]tokenBucketState),
 	}
 }
 
@@ -73,8 +64,8 @@ func (l *keyedTelemetryLimiter) allowPreverify(now time.Time) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	next, ok := advanceBucket(l.preverify, l.preverifyInit, l.preverifyRate, l.preverifyBurst, now)
-	l.preverify = next
+	var ok bool
+	l.preverify, ok = advanceBucket(l.preverify, l.preverifyInit, l.preverifyRate, l.preverifyBurst, now)
 	l.preverifyInit = true
 	return ok
 }
@@ -86,8 +77,7 @@ func advanceBucket(st tokenBucketState, init bool, rate, burst float64, now time
 	if !init {
 		st = tokenBucketState{tokens: burst, last: now}
 	} else if elapsed := now.Sub(st.last).Seconds(); elapsed > 0 {
-		st.tokens += elapsed * rate
-		if st.tokens > burst {
+		if st.tokens += elapsed * rate; st.tokens > burst {
 			st.tokens = burst
 		}
 		st.last = now
@@ -105,36 +95,30 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
-	curMiner, minerExists := l.byMiner[minerKey]
-	nextMiner, minerOK := advanceBucket(curMiner, minerExists, l.minerRate, l.minerBurst, now)
-	if !minerOK {
-		if minerExists {
-			l.byMiner[minerKey] = nextMiner
+	cur, exists := l.byMiner[minerKey]
+	next, ok := advanceBucket(cur, exists, l.minerRate, l.minerBurst, now)
+	if !ok {
+		if exists {
+			l.byMiner[minerKey] = next
 		}
 		return false
 	}
-
-	nextGlobal, globalOK := advanceBucket(l.global, l.globalInit, l.globalRate, l.globalBurst, now)
-	l.global = nextGlobal
+	var gOK bool
+	l.global, gOK = advanceBucket(l.global, l.globalInit, l.globalRate, l.globalBurst, now)
 	l.globalInit = true
-	if !globalOK {
+	if !gOK {
 		return false
 	}
-
-	if !minerExists {
-		// O(1) FIFO ring eviction at capacity (zero map scans under mutex).
+	if !exists {
 		if l.ringFilled {
 			delete(l.byMiner, l.ring[l.ringCursor])
 		}
 		l.ring[l.ringCursor] = minerKey
-		l.ringCursor++
-		if l.ringCursor >= maxTelemetryMinerBuckets {
-			l.ringCursor = 0
-			l.ringFilled = true
+		if l.ringCursor++; l.ringCursor >= maxTelemetryMinerBuckets {
+			l.ringCursor, l.ringFilled = 0, true
 		}
 	}
-	l.byMiner[minerKey] = nextMiner
+	l.byMiner[minerKey] = next
 	return true
 }
 
@@ -353,33 +337,32 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuthorizedBearer bool) {
 	now := h.service.now().UTC()
 	if h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Bridge telemetry pre-verification rate limit exceeded")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
 		return
 	}
 	var req BridgeTelemetryRequest
 	if !decodeStrictJSONBody(w, r, maxTelemetryBodyBytes, &req) {
 		return
 	}
-	proof, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, now)
-	if err != nil {
+	writeProofErr := func(err error) {
 		if !hasAuthorizedBearer && errors.Is(err, ErrInvalidProof) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
 			return
 		}
 		h.writeDomainError(w, err)
+	}
+	proof, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, now)
+	if err != nil {
+		writeProofErr(err)
 		return
 	}
 	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(proof.PubkeyHex, now) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Bridge telemetry rate limit exceeded")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
 		return
 	}
 	resp, err := h.service.RecordBridgeTelemetry(r.Context(), req)
 	if err != nil {
-		if !hasAuthorizedBearer && errors.Is(err, ErrInvalidProof) {
-			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
-			return
-		}
-		h.writeDomainError(w, err)
+		writeProofErr(err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

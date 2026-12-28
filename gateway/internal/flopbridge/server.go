@@ -165,7 +165,11 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
 		hasTok := strings.TrimSpace(cfg.BridgeTelemetryToken) != ""
-		s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=%t", isLoopbackEndpointURL(cfg.BridgeTelemetryURL), hasTok)
+		if !hasTok {
+			s.logger.Printf("WARNING: flop-bridge bridge_telemetry_url configured without bridge_telemetry_token; production Coordinator requires MALIBU_FLOP_TELEMETRY_TOKEN")
+		} else {
+			s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=true", isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
+		}
 	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
 		if prewarmer, ok := runner.(PrewarmablePoolRunner); ok {

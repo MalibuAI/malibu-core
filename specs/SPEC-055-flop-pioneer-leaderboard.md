@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/614",
-    "rationale": "SPEC-055 v0.1.2 (MalibuAI/malibu-core#49) covers Stage 1 and Step 2A directory telemetry of the isolated FLOP Pioneer Leaderboard (outside golden/registry.json USDC settlement paths: points_micro are non-monetary campaign units under flop_campaign_writer; bridge-telemetry touches zero billing.sqlite tables; routed-execution uses read-only BillingReadDB). Production rollout pending."
+    "rationale": "SPEC-055 v0.1.0 (MalibuAI/malibu-core#49) specifies Stage 1 of the isolated FLOP Pioneer Leaderboard and partner campaign ledger, canonical ss58/sr25519 verification module, anti-wash clustering/hard gates, claim/opt-out protocol, and public read projection. Stage 2 routed-execution attribution and live production rollout remain pending."
   }
 }
 ```

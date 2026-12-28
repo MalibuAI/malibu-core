@@ -63,6 +63,7 @@ type Service struct {
 	cachedAt                 time.Time
 	snapWriteSeq             uint64
 	lastMinerWriteSeq        map[string]uint64
+	lastMinerCommitSeq       map[string]uint64
 	weights                  []RoutingWeightEntry
 	lastGoodFirstset         *CatalogSnapshot
 	lastGoodFirstsetAt       time.Time
@@ -119,11 +120,12 @@ func NewService(cfg Config) *Service {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
-		cfg:               cfg,
-		store:             cfg.Store,
-		storeUnavailable:  cfg.StoreUnavailable,
-		now:               cfg.Now,
-		lastMinerWriteSeq: make(map[string]uint64),
+		cfg:                cfg,
+		store:              cfg.Store,
+		storeUnavailable:   cfg.StoreUnavailable,
+		now:                cfg.Now,
+		lastMinerWriteSeq:  make(map[string]uint64),
+		lastMinerCommitSeq: make(map[string]uint64),
 	}
 }
 
@@ -705,17 +707,15 @@ func (s *Service) Refresh(parent context.Context) error {
 				continue
 			}
 			if pm, ok := prevBySS58[row.SS58Address]; ok {
-				row.ActiveBridge = row.ActiveBridge || pm.ActiveBridge
-				if pm.RoutedCount > row.RoutedCount {
-					row.RoutedCount = pm.RoutedCount
-				}
-				if pm.RoutedGN > row.RoutedGN {
-					row.RoutedGN = pm.RoutedGN
-				}
+				row.ActiveBridge = pm.ActiveBridge || row.ActiveMicro > 0
+				row.RoutedCount = pm.RoutedCount
+				row.RoutedGN = pm.RoutedGN
 			}
 		}
 		payload.Summary.ActiveNativeMiners, payload.Summary.ActiveBridgeMiners = recountActiveMiners(payload.Miners)
 		payload.ActiveBridgeCount = payload.Summary.ActiveBridgeMiners
+	} else {
+		clear(s.lastMinerCommitSeq)
 	}
 	s.cached = payload
 	s.cachedAt = now

@@ -237,6 +237,7 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				cp.Summary.ActiveNativeMiners, cp.Summary.ActiveBridgeMiners = recountActiveMiners(cp.Miners)
 				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
 				delete(s.lastMinerWriteSeq, removedRow.SS58Address)
+				delete(s.lastMinerCommitSeq, removedRow.SS58Address)
 				s.cached = &cp
 				projCopy = &cp
 			}
@@ -252,6 +253,10 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 	if err := s.store.ReenrollMiner(ctx, hashNonce(req.Nonce), pubHex, ss58Addr, strings.TrimSpace(req.Signature), now); err != nil {
 		return "", err
 	}
+	s.mu.Lock()
+	delete(s.lastMinerWriteSeq, ss58Addr)
+	delete(s.lastMinerCommitSeq, ss58Addr)
+	s.mu.Unlock()
 	return "reenrolled", nil
 }
 

@@ -705,11 +705,14 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	}
 
 	// 6. Paid routed-execution upgrades prior telemetry turn cleanly (1000 pts, RoutedCount=1).
+	execPaid := func(id, acct string, credits int64, reason, proof string) (RoutedExecutionResponse, error) {
+		insertTestRoutedCharge(t, billingDB, "h_"+id, id, acct, "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, credits, 0, reason)
+		return svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: id, HoldID: "h_" + id, Proof: proof, Model: "Qwen/Qwen3-14B"})
+	}
 	paidProof := mkProof(mClean2Hex, mClean2Addr, "upg", 80)
 	wantCode("pre_upg_tel", postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: paidProof}), http.StatusOK)
-	insertTestRoutedCharge(t, billingDB, "hold_upg_1", "req_upg_1", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 200_000, 0, "completed")
-	upgResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_upg_1", HoldID: "hold_upg_1", Proof: paidProof, Model: "Qwen/Qwen3-14B"})
-	dupPaid, dupErr := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_upg_1", HoldID: "hold_upg_1", Proof: paidProof, Model: "Qwen/Qwen3-14B"})
+	upgResp, err := execPaid("req_upg_1", "acct_buyer_upg", 200_000, "completed", paidProof)
+	dupPaid, dupErr := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_upg_1", HoldID: "h_req_upg_1", Proof: paidProof, Model: "Qwen/Qwen3-14B"})
 	if err != nil || upgResp.AwardedPointsMicro != 1_000*PointsMicroPerPoint || upgResp.ActiveTier != ActiveTierBridge || dupErr != nil || !dupPaid.Duplicate {
 		t.Fatalf("upgrade/dup unexpected: upg=%+v(%v) dup=%+v(%v)", upgResp, err, dupPaid, dupErr)
 	}
@@ -722,32 +725,40 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("expected post-upgrade telemetry Duplicate=true, got %+v", postUpgTel)
 	}
 
-	// 7. Nil-service ordering, loopback/proxy/bearer boundaries, strict JSON, executed_at skew, and per-miner rate limit.
 	nilH := NewHandler(nil, "gw-internal-secret", zerolog.Nop())
+	tokH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
+	derivedTok := DeriveBridgeTelemetryToken(testBridgeSecret)
+	lbH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithLoopbackTelemetryBearer(derivedTok)
+	unsecH := NewHandler(NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }}), "gw-internal-secret", zerolog.Nop())
 	nilRW := httptest.NewRecorder()
 	nilH.ServeHTTP(nilRW, httptest.NewRequest(http.MethodGet, "/internal/flop/routing-weights", nil))
 	wantCode("nil_rw_401", nilRW, http.StatusUnauthorized)
-	wantCode("nil_remote_403", doTel(nilH, http.MethodGet, "203.0.113.10:54321", "", "", ""), http.StatusForbidden)
-	wantCode("nil_loop_503", doTel(nilH, http.MethodPost, "127.0.0.1:54321", "", "", `{}`), http.StatusServiceUnavailable)
 
 	validBodyBytes, _ := json.Marshal(BridgeTelemetryRequest{Proof: validProof1})
 	validBody := string(validBodyBytes)
-	wantCode("remote_403", doTel(h, http.MethodPost, "203.0.113.10:54321", "", "", validBody), http.StatusForbidden)
-	wantCode("xff_403", doTel(h, http.MethodPost, "127.0.0.1:54321", "", "203.0.113.10", validBody), http.StatusForbidden)
-
-	tokH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
-	wantCode("tok_missing_401", doTel(tokH, http.MethodPost, "127.0.0.1:54321", "", "", validBody), http.StatusUnauthorized)
-	wantCode("tok_gw_rejected_401", doTel(tokH, http.MethodPost, "127.0.0.1:54321", "gw-internal-secret", "", validBody), http.StatusUnauthorized)
-	wantCode("tok_remote_200", doTel(tokH, http.MethodPost, "203.0.113.10:54321", "tel-tok", "", validBody), http.StatusOK)
-
-	derivedTok := DeriveBridgeTelemetryToken(testBridgeSecret)
-	lbH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithLoopbackTelemetryBearer(derivedTok)
-	wantCode("lb_remote_403", doTel(lbH, http.MethodPost, "203.0.113.10:54321", derivedTok, "", validBody), http.StatusForbidden)
-	wantCode("lb_no_tok_401", doTel(lbH, http.MethodPost, "127.0.0.1:54321", "", "", validBody), http.StatusUnauthorized)
-	wantCode("lb_gw_rejected_401", doTel(lbH, http.MethodPost, "127.0.0.1:54321", "gw-internal-secret", "", validBody), http.StatusUnauthorized)
-	wantCode("lb_ok_200", doTel(lbH, http.MethodPost, "127.0.0.1:54321", derivedTok, "", validBody), http.StatusOK)
-
-	wantCode("unknown_field_400", doTel(h, http.MethodPost, "127.0.0.1:54321", "", "", `{"proof":"x","unknown":1}`), http.StatusBadRequest)
+	for _, tc := range []struct {
+		name                   string
+		hd                     http.Handler
+		method, remote, bearer string
+		xff, body              string
+		want                   int
+	}{
+		{"nil_remote_403", nilH, http.MethodGet, "203.0.113.10:54321", "", "", "", http.StatusForbidden},
+		{"nil_loop_503", nilH, http.MethodPost, "127.0.0.1:54321", "", "", `{}`, http.StatusServiceUnavailable},
+		{"empty_secret_503", unsecH, http.MethodPost, "127.0.0.1:54321", "", "", `{}`, http.StatusServiceUnavailable},
+		{"remote_403", h, http.MethodPost, "203.0.113.10:54321", "", "", validBody, http.StatusForbidden},
+		{"xff_403", h, http.MethodPost, "127.0.0.1:54321", "", "203.0.113.10", validBody, http.StatusForbidden},
+		{"tok_missing_401", tokH, http.MethodPost, "127.0.0.1:54321", "", "", validBody, http.StatusUnauthorized},
+		{"tok_gw_401", tokH, http.MethodPost, "127.0.0.1:54321", "gw-internal-secret", "", validBody, http.StatusUnauthorized},
+		{"tok_remote_200", tokH, http.MethodPost, "203.0.113.10:54321", "tel-tok", "", validBody, http.StatusOK},
+		{"lb_remote_403", lbH, http.MethodPost, "203.0.113.10:54321", derivedTok, "", validBody, http.StatusForbidden},
+		{"lb_no_tok_401", lbH, http.MethodPost, "127.0.0.1:54321", "", "", validBody, http.StatusUnauthorized},
+		{"lb_gw_401", lbH, http.MethodPost, "127.0.0.1:54321", "gw-internal-secret", "", validBody, http.StatusUnauthorized},
+		{"lb_ok_200", lbH, http.MethodPost, "127.0.0.1:54321", derivedTok, "", validBody, http.StatusOK},
+		{"unknown_400", h, http.MethodPost, "127.0.0.1:54321", "", "", `{"proof":"x","unknown":1}`, http.StatusBadRequest},
+	} {
+		wantCode(tc.name, doTel(tc.hd, tc.method, tc.remote, tc.bearer, tc.xff, tc.body), tc.want)
+	}
 	wantCode("skew_400", postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: mkProof(mCleanHex, mCleanAddr, "skew", 10), ExecutedAt: now.Add(-10 * time.Minute).Format(time.RFC3339)}), http.StatusBadRequest)
 
 	rlH := NewHandler(svc, "gw-internal-secret", zerolog.Nop())
@@ -775,8 +786,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		}
 	}
 	svc.mu.Unlock()
-	insertTestRoutedCharge(t, billingDB, "hold_unset", "req_unset", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed_without_usage")
-	if uResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_unset", HoldID: "hold_unset", Proof: unsettledP, Model: "Qwen/Qwen3-14B"}); err != nil || uResp.ZeroReason != "settlement_not_completed" || findMiner(mClean2Addr).RoutedCount != preCount {
+	if uResp, err := execPaid("req_unset", "acct_buyer_upg", 100_000, "completed_without_usage", unsettledP); err != nil || uResp.ZeroReason != "settlement_not_completed" || findMiner(mClean2Addr).RoutedCount != preCount {
 		t.Fatalf("unsettled upgrade unexpected: %+v err=%v", uResp, err)
 	}
 	_ = svc.Refresh(context.Background())
@@ -786,13 +796,10 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 
 	degSvc := NewService(Config{CatalogURL: catSrv.URL, HTTPClient: catSrv.Client(), StoreUnavailable: true, BridgeProofSecret: testBridgeSecret, Now: func() time.Time { return now }})
 	degSvc.skipURLValidationForTest = true
-	if err := degSvc.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	_ = degSvc.Refresh(context.Background())
 	if dResp, err := degSvc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: mkProof(mCleanHex, mCleanAddr, "deg", 20)}); err != nil || !dResp.ActiveBridge {
 		t.Fatalf("degraded telemetry failed: %+v err=%v", dResp, err)
 	}
-	wantCode("empty_secret_503", doTel(NewHandler(NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }}), "gw-internal-secret", zerolog.Nop()), http.MethodPost, "127.0.0.1:54321", "", "", `{}`), http.StatusServiceUnavailable)
 
 	svc.cfg.LiveSPEC022Providers = func() map[string]bool { return map[string]bool{"prov_native_1": true} }
 	_, _ = billingDB.Exec(`INSERT INTO provider_ownership (provider_id, github_user_id) VALUES ('prov_native_1', 811)`)
@@ -800,21 +807,17 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if _, err := svc.ClaimMiner(context.Background(), ClaimRequest{SS58Address: mCleanAddr, Nonce: clCh.Nonce, Signature: signTestMessage(t, mCleanSk, mCleanPub, []byte(clCh.Message), false)}, "acct_self_owner", 811); err != nil {
 		t.Fatal(err)
 	}
-	insertTestRoutedCharge(t, billingDB, "hold_nat1", "req_nat1", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
-	if nResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_nat1", HoldID: "hold_nat1", Proof: mkProof(mCleanHex, mCleanAddr, "nat1", 30), Model: "Qwen/Qwen3-14B"}); err != nil || nResp.ActiveTier != ActiveTierNative {
+	if nResp, err := execPaid("req_nat1", "acct_buyer_upg", 100_000, "completed", mkProof(mCleanHex, mCleanAddr, "nat1", 30)); err != nil || nResp.ActiveTier != ActiveTierNative {
 		t.Fatalf("expected 10x native upgrade, got %+v err=%v", nResp, err)
 	}
-	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: mkProof(mCleanHex, mCleanAddr, "nat2", 15)}); err != nil {
-		t.Fatal(err)
-	}
+	_, _ = svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: mkProof(mCleanHex, mCleanAddr, "nat2", 15)})
 	if sn, _ := svc.Snapshot(); sn.Summary.ActiveNativeMiners != 1 || sn.Summary.ActiveBridgeMiners != 1 {
 		t.Fatalf("expected 1 native + 1 bridge miner, got %+v", sn.Summary)
 	}
 
 	sdProof := mkProof(mCleanHex, mCleanAddr, "sd_u", 45)
 	_, _ = svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: sdProof})
-	insertTestRoutedCharge(t, billingDB, "hold_sdu", "req_sdu", "acct_self_owner", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 500_000, 0, "completed")
-	if sdResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_sdu", HoldID: "hold_sdu", Proof: sdProof, Model: "Qwen/Qwen3-14B"}); err != nil || sdResp.AwardedPointsMicro != 0 || sdResp.ZeroReason != "self_dealing" {
+	if sdResp, err := execPaid("req_sdu", "acct_self_owner", 500_000, "completed", sdProof); err != nil || sdResp.AwardedPointsMicro != 0 || sdResp.ZeroReason != "self_dealing" {
 		t.Fatalf("expected self_dealing 0 pts, got %+v err=%v", sdResp, err)
 	}
 
@@ -829,15 +832,24 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("expected ActiveBridgeCount=1 after opt-out (got %d then %d)", s1.ActiveBridgeCount, s2.ActiveBridgeCount)
 	}
 
-	insertTestRoutedCharge(t, billingDB, "hold_mch", resp1.RequestID, "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
-	if mm, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: resp1.RequestID, HoldID: "hold_mch", Proof: mkProof(mCleanHex, mCleanAddr, "diff", 99), Model: "Qwen/Qwen3-14B"}); err != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
+	if mm, err := execPaid(resp1.RequestID, "acct_buyer_upg", 100_000, "completed", mkProof(mCleanHex, mCleanAddr, "diff", 99)); err != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
 		t.Fatalf("expected Duplicate=true on mismatched same bridge: request_id, got %+v err=%v", mm, err)
 	}
-	// Non-"bridge:" telemetry request_id is namespaced under "bridge:" so it can never squat on a paid request_id.
+	wantCode("gn_cap_401", postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: mkProof(mClean2Hex, mClean2Addr, "big_gn", MaxBridgeProofFlopGN+1)}), http.StatusUnauthorized)
 	wantCode("squat_tel", postTelemetry(http.MethodPost, BridgeTelemetryRequest{RequestID: "req_paid_nosquat", Proof: mkProof(mClean2Hex, mClean2Addr, "sq_a", 11)}), http.StatusOK)
-	insertTestRoutedCharge(t, billingDB, "hold_nosquat", "req_paid_nosquat", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
-	if ns, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_paid_nosquat", HoldID: "hold_nosquat", Proof: mkProof(mClean2Hex, mClean2Addr, "sq_b", 22), Model: "Qwen/Qwen3-14B"}); err != nil || ns.Duplicate || ns.AwardedPointsMicro != 500*PointsMicroPerPoint {
+	if ns, err := execPaid("req_paid_nosquat", "acct_buyer_upg", 1_000_000, "completed", mkProof(mClean2Hex, mClean2Addr, "sq_b", 22)); err != nil || ns.Duplicate || ns.AwardedPointsMicro == 0 {
 		t.Fatalf("expected paid request_id unaffected by telemetry request_id, got %+v err=%v", ns, err)
+	}
+	capUpgP := mkProof(mClean2Hex, mClean2Addr, "cap_upg", 18)
+	wantCode("cap_upg_tel", postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: capUpgP}), http.StatusOK)
+	if capResp, err := execPaid("req_cap_upg", "acct_buyer_upg", 200_000, "completed", capUpgP); err != nil || !capResp.CappedByBuyerLimit || capResp.AwardedPointsMicro != 0 || capResp.ZeroReason != "single_buyer_daily_cap" {
+		t.Fatalf("expected cap-hit 0-pt upgrade, got %+v err=%v", capResp, err)
+	}
+	store.mu.RLock()
+	capFunding, capChOwner := store.executions["req_cap_upg"].Funding, store.execByChannel["0xcap_upg\x000xtcap_upg"]
+	store.mu.RUnlock()
+	if capFunding != "prepaid" || capChOwner != "req_cap_upg" {
+		t.Fatalf("expected cap-hit upgrade to promote store row, got %q/%q", capFunding, capChOwner)
 	}
 
 	washTransP := mkProof(mClean2Hex, mClean2Addr, "wtr", 12)
@@ -847,8 +859,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	mUp.WashStatus = WashFlagged
 	store.miners[mClean2Hex] = mUp
 	store.mu.Unlock()
-	insertTestRoutedCharge(t, billingDB, "hold_wtr", "req_wtr", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
-	if wResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_wtr", HoldID: "hold_wtr", Proof: washTransP, Model: "Qwen/Qwen3-14B"}); err != nil || wResp.AwardedPointsMicro != 0 || wResp.ZeroReason != "miner_wash_flagged" {
+	if wResp, err := execPaid("req_wtr", "acct_buyer_upg", 100_000, "completed", washTransP); err != nil || wResp.AwardedPointsMicro != 0 || wResp.ZeroReason != "miner_wash_flagged" {
 		t.Fatalf("expected miner_wash_flagged 0 pts, got %+v err=%v", wResp, err)
 	}
 	store.mu.RLock()

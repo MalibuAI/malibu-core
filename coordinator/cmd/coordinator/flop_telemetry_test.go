@@ -46,7 +46,7 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 	}
 	rec3 := httptest.NewRecorder()
 	internalSurface.ServeHTTP(rec3, mkReq())
-	if rec3.Code != http.StatusBadRequest {
-		t.Fatalf("expected dedicated internal listener to reach handler (400), got %d", rec3.Code)
+	if rec3.Code != http.StatusUnauthorized {
+		t.Fatalf("expected dedicated internal listener to reach proof validation (401 invalid_proof), got %d", rec3.Code)
 	}
 }

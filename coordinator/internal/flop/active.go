@@ -22,6 +22,7 @@ import (
 const (
 	maxProofAge                = 15 * time.Minute
 	maxProofFutureSkew         = 60 * time.Second
+	MaxBridgeProofFlopGN       = 1_000_000.0
 	telemetryBearerDomainLabel = "malibu-flop-bridge-telemetry-bearer-v1"
 )
 
@@ -85,8 +86,8 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 	if payload.ChannelID == "" || payload.SettleTx == "" {
 		return BridgeProofPayload{}, fmt.Errorf("%w: channel_id and settle_tx are required", ErrInvalidProof)
 	}
-	if payload.PromptTokens < 0 || payload.CompletionTokens < 0 || math.IsNaN(payload.FlopGN) || math.IsInf(payload.FlopGN, 0) || payload.FlopGN < 0 {
-		return BridgeProofPayload{}, fmt.Errorf("%w: negative or invalid usage metrics", ErrInvalidProof)
+	if payload.PromptTokens < 0 || payload.CompletionTokens < 0 || math.IsNaN(payload.FlopGN) || math.IsInf(payload.FlopGN, 0) || payload.FlopGN < 0 || payload.FlopGN > MaxBridgeProofFlopGN {
+		return BridgeProofPayload{}, fmt.Errorf("%w: negative or out-of-bounds usage metrics", ErrInvalidProof)
 	}
 
 	nowUnix := now.UTC().Unix()
@@ -335,72 +336,39 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	if err != nil {
 		return BridgeTelemetryResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
 	}
+	baseResp := BridgeTelemetryResponse{RequestID: reqID, PubkeyHex: proof.PubkeyHex, MinerSS58: proof.MinerSS58, FlopGN: proof.FlopGN}
 	if clusterCtx.OptOut {
-		return BridgeTelemetryResponse{
-			RequestID:    reqID,
-			PubkeyHex:    proof.PubkeyHex,
-			MinerSS58:    proof.MinerSS58,
-			ActiveBridge: false,
-			FlopGN:       proof.FlopGN,
-			Ignored:      "miner_opted_out",
-		}, nil
+		baseResp.Ignored = "miner_opted_out"
+		return baseResp, nil
 	}
 	if clusterCtx.WashFlagged {
-		return BridgeTelemetryResponse{
-			RequestID:    reqID,
-			PubkeyHex:    proof.PubkeyHex,
-			MinerSS58:    proof.MinerSS58,
-			ActiveBridge: false,
-			FlopGN:       proof.FlopGN,
-			Ignored:      "miner_wash_flagged",
-		}, nil
+		baseResp.Ignored = "miner_wash_flagged"
+		return baseResp, nil
 	}
 
 	execRec := RoutedExecutionRecord{
-		RequestID:           storeReqID,
-		HoldID:              "",
-		PubkeyHex:           proof.PubkeyHex,
-		MinerSS58:           proof.MinerSS58,
-		Model:               modelDisplay,
-		NormalizedModel:     normModel,
-		Funding:             FundingBridgeTelemetry,
-		BuyerAccountIDHash:  "",
-		PaidUSDCCredits:     0,
-		FlopGN:              proof.FlopGN,
-		FlopChannelID:       proof.ChannelID,
-		FlopSettleTx:        proof.SettleTx,
-		BridgeProofVerified: true,
-		ExecutedAt:          executedAt,
+		RequestID: storeReqID, PubkeyHex: proof.PubkeyHex, MinerSS58: proof.MinerSS58,
+		Model: modelDisplay, NormalizedModel: normModel, Funding: FundingBridgeTelemetry,
+		FlopGN: proof.FlopGN, FlopChannelID: proof.ChannelID, FlopSettleTx: proof.SettleTx,
+		BridgeProofVerified: true, ExecutedAt: executedAt,
 	}
-
 	commitRes, err := store.RecordRoutedExecution(ctx, execRec, nil, 0, 0, now)
 	if err != nil {
 		return BridgeTelemetryResponse{}, err
 	}
 	if commitRes.Duplicate {
-		return BridgeTelemetryResponse{
-			RequestID:    reqID,
-			PubkeyHex:    proof.PubkeyHex,
-			MinerSS58:    proof.MinerSS58,
-			ActiveBridge: true,
-			FlopGN:       proof.FlopGN,
-			Duplicate:    true,
-		}, nil
+		baseResp.ActiveBridge, baseResp.Duplicate = true, true
+		return baseResp, nil
+	}
+	if commitRes.DailyTelemetryCapped {
+		baseResp.ActiveBridge, baseResp.Ignored = true, "daily_telemetry_cap"
+		return baseResp, nil
 	}
 
-	routedCount, activeInSnap := s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, now)
-	return BridgeTelemetryResponse{
-		RequestID:    reqID,
-		PubkeyHex:    proof.PubkeyHex,
-		MinerSS58:    proof.MinerSS58,
-		ActiveBridge: activeInSnap,
-		RoutedCount:  routedCount,
-		FlopGN:       proof.FlopGN,
-	}, nil
+	baseResp.RoutedCount, baseResp.ActiveBridge = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, now)
+	return baseResp, nil
 }
 
-// DeterministicBridgeTelemetryID derives the canonical idempotency key for an
-// unbilled flop-bridge settlement turn from its on-chain (channel_id, settle_tx).
 func DeterministicBridgeTelemetryID(channelID, settleTx string) string {
 	return "bridge:" + sha256Hex(strings.TrimSpace(channelID) + "\x00" + strings.TrimSpace(settleTx))[:32]
 }

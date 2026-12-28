@@ -20,15 +20,9 @@ import (
 )
 
 const (
-	// InternalPrefix mounts internal FLOP campaign endpoints on Coordinator's
-	// private internal listener (blocked with 404 on public listeners by
-	// withoutGatewayInternalRoutes in coordinator/cmd/coordinator/internal_listener.go).
-	InternalPrefix = "/internal/flop/"
-	maxBodyBytes   = 16 << 10
-	// maxTelemetryBodyBytes bounds bridge-telemetry JSON payloads tightly (4 KiB).
-	maxTelemetryBodyBytes = 4 << 10
-	// defaultTelemetryRatePerSec and defaultTelemetryBurst bound write amplification
-	// per miner pubkey (plus a global ceiling) on POST /internal/flop/bridge-telemetry.
+	InternalPrefix                   = "/internal/flop/"
+	maxBodyBytes                     = 16 << 10
+	maxTelemetryBodyBytes            = 4 << 10
 	defaultTelemetryMinerRatePerSec  = 5.0
 	defaultTelemetryMinerBurst       = 25.0
 	defaultTelemetryGlobalRatePerSec = 25.0
@@ -125,10 +119,6 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 }
 
 // Handler serves /internal/flop/* on Coordinator's internal listener.
-// Gateway routes require GatewayServiceToken. POST /internal/flop/bridge-telemetry
-// rejects GatewayServiceToken: remote peers require independent TelemetryServiceToken,
-// while single-host mode enforces isDirectLoopbackRequest + optional derived loopback
-// SSRF bearer (non-independent; never bypasses loopback) + HMAC VerifyBridgeProof.
 type Handler struct {
 	service                 *Service
 	gatewayServiceToken     string
@@ -138,32 +128,22 @@ type Handler struct {
 	logger                  zerolog.Logger
 }
 
-// NewHandler constructs an HTTP handler for /internal/flop/* internal routes.
 func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Logger) *Handler {
 	return &Handler{
 		service:             service,
 		gatewayServiceToken: gatewayServiceToken,
-		telemetryLimiter: newKeyedTelemetryLimiter(
-			defaultTelemetryMinerRatePerSec,
-			defaultTelemetryMinerBurst,
-			defaultTelemetryGlobalRatePerSec,
-			defaultTelemetryGlobalBurst,
-		),
-		logger: logger,
+		telemetryLimiter:    newKeyedTelemetryLimiter(defaultTelemetryMinerRatePerSec, defaultTelemetryMinerBurst, defaultTelemetryGlobalRatePerSec, defaultTelemetryGlobalBurst),
+		logger:              logger,
 	}
 }
 
-// WithTelemetryServiceToken configures an independently provisioned bearer secret
-// (MALIBU_FLOP_TELEMETRY_TOKEN, distinct from BridgeProofSecret) scoped exclusively
-// to POST /internal/flop/bridge-telemetry.
+// WithTelemetryServiceToken sets an independent bearer secret (MALIBU_FLOP_TELEMETRY_TOKEN).
 func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
 	h.telemetryServiceToken = strings.TrimSpace(token)
 	return h
 }
 
-// WithLoopbackTelemetryBearer configures a domain-separated loopback bearer header
-// (DeriveBridgeTelemetryToken(BridgeProofSecret)). Because it is derived from the
-// proof secret rather than an independent factor, it NEVER disables isDirectLoopbackRequest.
+// WithLoopbackTelemetryBearer sets a proof-derived CSRF/SSRF loopback header (never disables loopback check).
 func (h *Handler) WithLoopbackTelemetryBearer(token string) *Handler {
 	h.loopbackTelemetryBearer = strings.TrimSpace(token)
 	return h
@@ -193,11 +173,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if h.loopbackTelemetryBearer != "" {
+				// Derived from BridgeProofSecret for local browser/CSRF/SSRF header hardening only
+				// (not an independent auth factor; single-host isolation relies on listen.internal_port
+				// confinement, while MALIBU_FLOP_TELEMETRY_TOKEN provides independent 2-factor auth).
 				if !auth.BearerTokenMatchesHeader(r.Header, h.loopbackTelemetryBearer) {
 					writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 					return
 				}
-				hasAuthorizedBearer = true
 			}
 		}
 		if r.Method != http.MethodPost {
@@ -338,10 +320,6 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// isDirectLoopbackRequest verifies both that the TCP peer is loopback (127.0.0.1 / ::1)
-// and that no reverse-proxy forwarding headers are present (preventing local reverse
-// proxies or port-forwards that stamp X-Forwarded-For / X-Real-IP / Forwarded from
-// satisfying the loopback boundary).
 func isDirectLoopbackRequest(r *http.Request) bool {
 	if r == nil || !isLoopbackRemoteAddr(r.RemoteAddr) {
 		return false
@@ -373,9 +351,6 @@ func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	now := h.service.now().UTC()
-	// Verify the HMAC-SHA256 bridge proof BEFORE consuming rate-limit tokens so
-	// unauthenticated or invalid-proof floods fail in O(1) memory without starving
-	// valid flop-bridge telemetry submissions.
 	proof, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, now)
 	if err != nil {
 		if !hasAuthorizedBearer && errors.Is(err, ErrInvalidProof) {

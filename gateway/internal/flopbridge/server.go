@@ -31,8 +31,7 @@ const (
 	telemetryBearerDomainLabel   = "malibu-flop-bridge-telemetry-bearer-v1"
 )
 
-// DeriveBridgeTelemetryToken derives the domain-separated bearer credential from
-// BridgeProofSecret matching Coordinator's flop.DeriveBridgeTelemetryToken.
+// DeriveBridgeTelemetryToken derives the domain-separated CSRF/SSRF loopback header from BridgeProofSecret.
 func DeriveBridgeTelemetryToken(secret string) string {
 	trimmed := strings.TrimSpace(secret)
 	if trimmed == "" {

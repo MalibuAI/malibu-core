@@ -2700,7 +2700,9 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 	defer telemetrySrv.Close()
 
 	cfg := testBridgeConfig(t, "", catalogSrv.URL, nil, nil)
-	cfg.Picker.Enabled, cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = boolPtr(false), "telemetry-test-secret", telemetrySrv.URL+"/internal/flop/bridge-telemetry"
+	cfg.Picker.Enabled, cfg.BridgeProofSecret = boolPtr(false), "telemetry-test-secret"
+	cfg.BridgeTelemetryToken = "indep-telemetry-bearer"
+	cfg.BridgeTelemetryURL = telemetrySrv.URL + "/internal/flop/bridge-telemetry"
 	var turnSeq atomic.Int32
 	runner := &fakeRunner{handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) {
 		n := turnSeq.Add(1)
@@ -2732,7 +2734,7 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 	mu.Lock()
 	got, ua, authHdr := append([]bridgeTelemetryEvent(nil), received...), sawUA, sawAuth
 	mu.Unlock()
-	if len(got) != 3 || ua != FlopBridgeUserAgent || authHdr != "Bearer "+DeriveBridgeTelemetryToken(cfg.BridgeProofSecret) {
+	if len(got) != 3 || ua != FlopBridgeUserAgent || authHdr != "Bearer "+cfg.BridgeTelemetryToken {
 		t.Fatalf("unexpected drained=%d ua=%q auth=%q", len(got), ua, authHdr)
 	}
 	for i, ev := range got {

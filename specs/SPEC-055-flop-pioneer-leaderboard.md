@@ -165,14 +165,16 @@ false`, `reason: "external_sybil_uncorroborated"`) to unauthenticated
 third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 (`excluded: true`) to opted-out or internally wash-flagged miners.
 `POST /internal/flop/bridge-telemetry` enforces a 4 KiB strict-JSON body limit,
-per-miner O(1)-ring token-bucket rate limit, `"bridge:"`-namespaced `request_id`s
-(preventing collision with paid `request_id`s), and HMAC-SHA256 `VerifyBridgeProof`
-(`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m` replay window, `60s` `executed_at`
-binding, and `(channel_id, settle_tx)` replay/upgrade serialization backed by
-migration 039's partial B-tree index `idx_flop_routed_executions_channel_settle_tx`;
-`GatewayServiceToken` is rejected). Remote peers require independent `MALIBU_FLOP_TELEMETRY_TOKEN`;
-single-host mode confines the route strictly to `listen.internal_port`
-(`onGatewayInternalListener`, `404` on buyer/provider ports) with direct
-loopback + derived SSRF bearer. `schemas/` defines no FLOP leaderboard schema
+per-miner O(1)-ring token-bucket rate limit, `"bridge:"`-namespaced `request_id`s,
+per-proof `FlopGN <= 50,000` + per-miner daily caps (`5,000` rows / `2,500,000` GN),
+and HMAC-SHA256 `VerifyBridgeProof` (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m`
+replay window, `60s` `executed_at` binding, and `(channel_id, settle_tx)`
+replay/upgrade serialization backed by migration 039's partial B-tree index
+`idx_flop_routed_executions_channel_settle_tx`; `GatewayServiceToken` is
+rejected). In production (`withFlopCampaign`), the route fails closed (`404`) by
+default unless an independently provisioned `MALIBU_FLOP_TELEMETRY_TOKEN`
+(distinct from `MALIBU_FLOP_BRIDGE_PROOF_SECRET`) is configured, or
+`MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK=true` explicitly opts into loopback-only
+mode on `listen.internal_port`. `schemas/` defines no FLOP leaderboard schema
 (`SPEC-055` is authoritative). `flop-bridge` (`bridge_telemetry_url`) submits
 proofs asynchronously (`cap=256`, drained on `Close`, zero raw URL logging).

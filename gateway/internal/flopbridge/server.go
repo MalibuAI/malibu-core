@@ -28,19 +28,7 @@ const (
 	bridgeTelemetryWorkerCount   = 2
 	bridgeTelemetrySubmitTimeout = 5 * time.Second
 	bridgeTelemetryDrainTimeout  = 5 * time.Second
-	telemetryBearerDomainLabel   = "malibu-flop-bridge-telemetry-bearer-v1"
 )
-
-// DeriveBridgeTelemetryToken derives the domain-separated CSRF/SSRF loopback header from BridgeProofSecret.
-func DeriveBridgeTelemetryToken(secret string) string {
-	trimmed := strings.TrimSpace(secret)
-	if trimmed == "" {
-		return ""
-	}
-	mac := hmac.New(sha256.New, []byte(trimmed))
-	_, _ = mac.Write([]byte(telemetryBearerDomainLabel))
-	return "fbt1_" + hex.EncodeToString(mac.Sum(nil))
-}
 
 type bridgeTelemetryEvent struct {
 	RequestID  string `json:"request_id"`
@@ -168,7 +156,7 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			s.telemetryWG.Add(1)
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
-		hasTok := strings.TrimSpace(cfg.BridgeTelemetryToken) != "" || strings.TrimSpace(cfg.BridgeProofSecret) != ""
+		hasTok := strings.TrimSpace(cfg.BridgeTelemetryToken) != ""
 		s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=%t", isLoopbackEndpointURL(cfg.BridgeTelemetryURL), hasTok)
 	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
@@ -280,11 +268,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", FlopBridgeUserAgent)
-		tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken)
-		if tok == "" {
-			tok = DeriveBridgeTelemetryToken(s.cfg.BridgeProofSecret)
-		}
-		if tok != "" {
+		if tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken); tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 		resp, err := client.Do(req)

@@ -120,12 +120,11 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 
 // Handler serves /internal/flop/* on Coordinator's internal listener.
 type Handler struct {
-	service                 *Service
-	gatewayServiceToken     string
-	telemetryServiceToken   string
-	loopbackTelemetryBearer string
-	telemetryLimiter        *keyedTelemetryLimiter
-	logger                  zerolog.Logger
+	service               *Service
+	gatewayServiceToken   string
+	telemetryServiceToken string
+	telemetryLimiter      *keyedTelemetryLimiter
+	logger                zerolog.Logger
 }
 
 func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Logger) *Handler {
@@ -140,12 +139,6 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 // WithTelemetryServiceToken sets an independent bearer secret (MALIBU_FLOP_TELEMETRY_TOKEN).
 func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
 	h.telemetryServiceToken = strings.TrimSpace(token)
-	return h
-}
-
-// WithLoopbackTelemetryBearer sets a proof-derived CSRF/SSRF loopback header (never disables loopback check).
-func (h *Handler) WithLoopbackTelemetryBearer(token string) *Handler {
-	h.loopbackTelemetryBearer = strings.TrimSpace(token)
 	return h
 }
 
@@ -167,20 +160,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			hasAuthorizedBearer = true
-		} else {
-			if !isDirectLoopbackRequest(r) {
-				writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without independent telemetry service token requires direct loopback peer")
-				return
-			}
-			if h.loopbackTelemetryBearer != "" {
-				// Derived from BridgeProofSecret for local browser/CSRF/SSRF header hardening only
-				// (not an independent auth factor; single-host isolation relies on listen.internal_port
-				// confinement, while MALIBU_FLOP_TELEMETRY_TOKEN provides independent 2-factor auth).
-				if !auth.BearerTokenMatchesHeader(r.Header, h.loopbackTelemetryBearer) {
-					writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
-					return
-				}
-			}
+		} else if !isDirectLoopbackRequest(r) {
+			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without independent telemetry service token requires direct loopback peer")
+			return
 		}
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")

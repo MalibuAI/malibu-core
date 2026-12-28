@@ -96,7 +96,10 @@ type MinerClusterContext struct {
 	WashFlagged   bool
 }
 
-const MaxDailyBridgeTelemetryPerMiner = 5_000
+const (
+	MaxDailyBridgeTelemetryPerMiner   = 5_000
+	MaxDailyBridgeTelemetryGNPerMiner = 2_500_000.0
+)
 
 // RoutedExecutionCommitResult reports the atomic outcome of persisting a
 // routed execution and any capped active points ledger credit.
@@ -568,12 +571,14 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 		dayStart := rec.ExecutedAt.UTC().Truncate(24 * time.Hour)
 		dayEnd := dayStart.Add(24 * time.Hour)
 		var todayTel int
+		var todayGN float64
 		for _, ex := range s.executions {
 			if ex.PubkeyHex == rec.PubkeyHex && ex.Funding == FundingBridgeTelemetry && !ex.ExecutedAt.Before(dayStart) && ex.ExecutedAt.Before(dayEnd) {
 				todayTel++
+				todayGN += ex.FlopGN
 			}
 		}
-		if todayTel >= MaxDailyBridgeTelemetryPerMiner {
+		if todayTel >= MaxDailyBridgeTelemetryPerMiner || todayGN+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
 			return RoutedExecutionCommitResult{DailyTelemetryCapped: true}, nil
 		}
 	}
@@ -1443,8 +1448,6 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	defer func() { _ = tx.Rollback() }()
 
 	// Fixed 64-bit xact advisory lock hierarchy: flop_ch -> flop_req -> flop_pub.
-	// Acquiring flop_ch first serializes all transactions for the same (channel_id, settle_tx)
-	// before any request_id lock or SELECT ... FOR UPDATE runs, and hashtextextended avoids 32-bit collisions.
 	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('flop_ch:' || $1 || ':' || $2, 0))`, rec.FlopChannelID, rec.FlopSettleTx); err != nil {
 			return RoutedExecutionCommitResult{}, err
@@ -1524,12 +1527,13 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		}
 		dayStart = dayStart.UTC().Truncate(24 * time.Hour)
 		var todayTel int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_routed_executions WHERE pubkey_hex = $1 AND funding = $2 AND executed_at >= $3 AND executed_at < $4`,
+		var todayGN float64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(flop_gn), 0) FROM flop_routed_executions WHERE pubkey_hex = $1 AND funding = $2 AND executed_at >= $3 AND executed_at < $4`,
 			rec.PubkeyHex, FundingBridgeTelemetry, dayStart, dayStart.Add(24*time.Hour),
-		).Scan(&todayTel); err != nil {
+		).Scan(&todayTel, &todayGN); err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}
-		if todayTel >= MaxDailyBridgeTelemetryPerMiner {
+		if todayTel >= MaxDailyBridgeTelemetryPerMiner || todayGN+rec.FlopGN > MaxDailyBridgeTelemetryGNPerMiner {
 			return RoutedExecutionCommitResult{DailyTelemetryCapped: true}, nil
 		}
 	}

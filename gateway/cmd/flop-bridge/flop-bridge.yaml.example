@@ -11,8 +11,9 @@ rpc_url: wss://testnet.flop.network
 # Directory telemetry is best-effort and fire-and-forget (non-blocking on chat turns;
 # transient Coordinator restarts or 5xx responses increment /healthz telemetry_dropped
 # without retrying, while paid Pioneer points are attributed separately by Gateway).
-# Single-host mode targets Coordinator's dedicated loopback listen.internal_port (8445);
-# cross-host mode requires MALIBU_FLOP_TELEMETRY_TOKEN + bridge_telemetry_token_env.
+# Pair MALIBU_FLOP_TELEMETRY_TOKEN (distinct from MALIBU_FLOP_BRIDGE_PROOF_SECRET) on
+# Coordinator with bridge_telemetry_token_env below (or set
+# MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK=true on Coordinator's loopback internal_port 8445).
 # bridge_proof_secret_env: MALIBU_FLOP_BRIDGE_PROOF_SECRET
 # bridge_telemetry_url: http://127.0.0.1:8445/internal/flop/bridge-telemetry
 # bridge_telemetry_token_env: MALIBU_FLOP_TELEMETRY_TOKEN

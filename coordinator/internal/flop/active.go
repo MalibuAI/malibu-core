@@ -20,24 +20,10 @@ import (
 )
 
 const (
-	maxProofAge                = 15 * time.Minute
-	maxProofFutureSkew         = 60 * time.Second
-	MaxBridgeProofFlopGN       = 1_000_000.0
-	telemetryBearerDomainLabel = "malibu-flop-bridge-telemetry-bearer-v1"
+	maxProofAge          = 15 * time.Minute
+	maxProofFutureSkew   = 60 * time.Second
+	MaxBridgeProofFlopGN = 50_000.0
 )
-
-// DeriveBridgeTelemetryToken derives a domain-separated bearer credential from
-// BridgeProofSecret for authenticating POST /internal/flop/bridge-telemetry
-// when an explicit MALIBU_FLOP_TELEMETRY_TOKEN is not configured.
-func DeriveBridgeTelemetryToken(secret string) string {
-	trimmed := strings.TrimSpace(secret)
-	if trimmed == "" {
-		return ""
-	}
-	mac := hmac.New(sha256.New, []byte(trimmed))
-	_, _ = mac.Write([]byte(telemetryBearerDomainLabel))
-	return "fbt1_" + hex.EncodeToString(mac.Sum(nil))
-}
 
 // VerifyBridgeProof verifies an X-Malibu-Flop-Proof token (`<base64url(payload)>.<hmac_sha256_hex>`),
 // validates its timestamp replay window, and checks SS58 <-> pubkey_hex consistency.

@@ -727,8 +727,6 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 
 	nilH := NewHandler(nil, "gw-internal-secret", zerolog.Nop())
 	tokH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
-	derivedTok := DeriveBridgeTelemetryToken(testBridgeSecret)
-	lbH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithLoopbackTelemetryBearer(derivedTok)
 	unsecH := NewHandler(NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }}), "gw-internal-secret", zerolog.Nop())
 	nilRW := httptest.NewRecorder()
 	nilH.ServeHTTP(nilRW, httptest.NewRequest(http.MethodGet, "/internal/flop/routing-weights", nil))
@@ -751,10 +749,6 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		{"tok_missing_401", tokH, http.MethodPost, "127.0.0.1:54321", "", "", validBody, http.StatusUnauthorized},
 		{"tok_gw_401", tokH, http.MethodPost, "127.0.0.1:54321", "gw-internal-secret", "", validBody, http.StatusUnauthorized},
 		{"tok_remote_200", tokH, http.MethodPost, "203.0.113.10:54321", "tel-tok", "", validBody, http.StatusOK},
-		{"lb_remote_403", lbH, http.MethodPost, "203.0.113.10:54321", derivedTok, "", validBody, http.StatusForbidden},
-		{"lb_no_tok_401", lbH, http.MethodPost, "127.0.0.1:54321", "", "", validBody, http.StatusUnauthorized},
-		{"lb_gw_401", lbH, http.MethodPost, "127.0.0.1:54321", "gw-internal-secret", "", validBody, http.StatusUnauthorized},
-		{"lb_ok_200", lbH, http.MethodPost, "127.0.0.1:54321", derivedTok, "", validBody, http.StatusOK},
 		{"unknown_400", h, http.MethodPost, "127.0.0.1:54321", "", "", `{"proof":"x","unknown":1}`, http.StatusBadRequest},
 	} {
 		wantCode(tc.name, doTel(tc.hd, tc.method, tc.remote, tc.bearer, tc.xff, tc.body), tc.want)
@@ -867,6 +861,19 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	store.mu.RUnlock()
 	if !wtrVerified {
 		t.Fatal("expected upgraded telemetry row to preserve BridgeProofVerified=true")
+	}
+	coldSvc := NewService(Config{CatalogURL: catSrv.URL, HTTPClient: catSrv.Client(), Store: NewMemoryStore(), BridgeProofSecret: testBridgeSecret, BillingReadDB: billingDB, Now: func() time.Time { return now }})
+	coldSvc.skipURLValidationForTest = true
+	coldP := mkProof(mCleanHex, mCleanAddr, "cold_upg", 28)
+	_, _ = coldSvc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: coldP})
+	insertTestRoutedCharge(t, billingDB, "h_cold", "req_cold", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
+	if _, err := coldSvc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_cold", HoldID: "h_cold", Proof: coldP, Model: "Qwen/Qwen3-14B"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = coldSvc.Refresh(context.Background())
+	coldSnap, _ := coldSvc.Snapshot()
+	if coldSnap.ActiveBridgeCount != 1 || !coldSnap.Miners[0].ActiveBridge || coldSnap.Miners[0].RoutedCount != 1 || coldSnap.Miners[0].ActivePoints != 500 {
+		t.Fatalf("cold-cache telemetry+upgrade failed to project on Refresh: %+v", coldSnap.Miners[0])
 	}
 }
 

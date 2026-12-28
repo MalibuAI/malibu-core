@@ -168,6 +168,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.service != nil && h.service.now != nil {
 			now = h.service.now().UTC()
 		}
+		// Failure-path only: valid bearer requests never touch allowPreverify and cannot be starved by bad-token probes.
 		if h.telemetryServiceToken == "" || !auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken) {
 			if h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
 				writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")

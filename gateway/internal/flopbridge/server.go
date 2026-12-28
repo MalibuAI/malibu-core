@@ -293,7 +293,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 			}
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				if d := s.telemetryDropped.Add(1); d <= 3 || d%100 == 0 {
-					s.logger.Printf("flop-bridge telemetry status=%d model=%s dropped_total=%d", resp.StatusCode, ev.Model, d)
+					s.logger.Printf("WARNING: flop-bridge telemetry rejected status=%d model=%s dropped_total=%d", resp.StatusCode, ev.Model, d)
 				}
 			}
 			break

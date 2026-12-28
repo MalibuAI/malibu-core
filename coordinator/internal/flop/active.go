@@ -310,16 +310,16 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		model = DefaultFlopModel
 	}
 
+	// Bucket strictly by HMAC-signed proof.TS so caller executed_at cannot shift UTC day caps near midnight.
 	executedAt := time.Unix(proof.TS, 0).UTC()
 	if raw := strings.TrimSpace(req.ExecutedAt); raw != "" {
 		parsed, pErr := time.Parse(time.RFC3339Nano, raw)
 		if pErr != nil {
 			parsed, pErr = time.Parse(time.RFC3339, raw)
 		}
-		if pErr != nil || parsed.Sub(executedAt).Abs() > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-maxProofAge)) {
+		if pErr != nil || parsed.Sub(executedAt).Abs() > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-30*24*time.Hour)) {
 			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
 		}
-		executedAt = parsed.UTC()
 	}
 
 	store := s.resolveStore(ctx)

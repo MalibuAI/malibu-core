@@ -870,17 +870,18 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if rc, _ := svc.applyBridgeTelemetryToSnapshot(ctx, m1Hex, m1Addr, 1, 19, svc.lastMinerCommitSeq[m1Addr]-1, now); rc != 2 || findMiner(m1Addr).RoutedGN != 40 {
 		t.Fatalf("st=%d", rc)
 	}
-	tEve := time.Date(2026, 12, 28, 23, 58, 0, 0, time.UTC)
+	tEve := time.Date(2026, 12, 28, 23, 59, 30, 0, time.UTC)
 	svc.now = func() time.Time { return tEve }
 	eveP := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m1Hex, MinerSS58: m1Addr, ChannelID: "0xm", SettleTx: "0xtm", FlopGN: 14, TS: tEve.Unix()})
-	_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: eveP})
-	svc.now = func() time.Time { return tEve.Add(4 * time.Minute) }
-	if mnR, mnE := execPaidD("rmn", "acct_b_upg", "2026-12-29", 100_000, "completed", eveP); mnE != nil || mnR.AwardedPointsMicro == 0 || !store.executions["rmn"].ExecutedAt.Equal(tEve) {
+	// Caller supplies next-day ExecutedAt within 60s skew; stored timestamp still buckets by proof.TS (tEve).
+	_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: eveP, ExecutedAt: "2026-12-29T00:00:10Z"})
+	svc.now = func() time.Time { return tEve.Add(3 * time.Minute) }
+	if mnR, mnE := execPaidD("rmn", "ab", "2026-12-29", 100_000, "completed", eveP); mnE != nil || mnR.AwardedPointsMicro == 0 || !store.executions["rmn"].ExecutedAt.Equal(tEve) {
 		t.Fatalf("mn=%+v/%v", mnR, mnE)
 	}
 	svc.now = func() time.Time { return now }
 	store.mu.Lock()
-	store.executions["pc"] = RoutedExecutionRecord{RequestID: "pc", PubkeyHex: m1Hex, MinerSS58: m1Addr, Funding: "prepaid", FlopGN: MaxDailyBridgeTelemetryGNPerMiner - 10, BridgeProofVerified: true, ExecutedAt: now}
+	store.executions["pc"] = RoutedExecutionRecord{RequestID: "pc", PubkeyHex: m1Hex, MinerSS58: m1Addr, Funding: "prepaid", FlopGN: MaxDailyBridgeTelemetryGNPerMiner - 10, BridgeProofVerified: false, ExecutedAt: now}
 	store.mu.Unlock()
 	if cU, e := svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "rc", 20)}); e != nil || cU.Ignored != "daily_telemetry_cap" {
 		t.Fatalf("rc=%+v/%v", cU, e)

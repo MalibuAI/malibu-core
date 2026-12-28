@@ -608,7 +608,7 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 		var n int
 		var gn float64
 		for _, ex := range s.executions {
-			if ex.PubkeyHex == rec.PubkeyHex && ex.BridgeProofVerified && !ex.ExecutedAt.Before(d0) && ex.ExecutedAt.Before(d0.Add(24*time.Hour)) {
+			if ex.PubkeyHex == rec.PubkeyHex && !ex.ExecutedAt.Before(d0) && ex.ExecutedAt.Before(d0.Add(24*time.Hour)) {
 				n++
 				gn += ex.FlopGN
 			}
@@ -1489,7 +1489,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Sole advisory-lock caller: L1 flop_ch -> L2 sorted(flop_req) -> L3 flop_pub (OptOut/Reenroll take 0 locks here).
+	// Lock order: L1 flop_ch -> L2 sorted(flop_req) -> L3 flop_pub -> L4 legacy hashtext(pubkey) for rolling-deploy compatibility.
 	var locks []string
 	reqKeys := []string{rec.RequestID}
 	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
@@ -1506,6 +1506,9 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lk); err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, rec.PubkeyHex); err != nil {
+		return RoutedExecutionCommitResult{}, err
 	}
 
 	var upgradeRowID, exID int64
@@ -1547,7 +1550,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		d0 = d0.UTC().Truncate(24 * time.Hour)
 		var n int
 		var gn float64
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(flop_gn), 0) FROM flop_routed_executions WHERE pubkey_hex = $1 AND bridge_proof_verified = TRUE AND executed_at >= $2 AND executed_at < $3`,
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(flop_gn), 0) FROM flop_routed_executions WHERE pubkey_hex = $1 AND executed_at >= $2 AND executed_at < $3`,
 			rec.PubkeyHex, d0, d0.Add(24*time.Hour)).Scan(&n, &gn); err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}

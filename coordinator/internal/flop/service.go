@@ -57,14 +57,10 @@ type Service struct {
 	storeUnavailable bool
 
 	mu sync.RWMutex
-	// Lock hierarchy (strictly outer -> inner; never invert):
-	//   1. refreshMu: serializes background/manual Refresh() fetches.
-	//   2. stateMu:   serializes post-fetch Refresh() state commit with
-	//                 RecordRoutedExecution, RecordBridgeTelemetry, and OptOutOrReenroll.
-	//   3. mu:        leaf RWMutex guarding in-memory s.cached / s.weights / lastGood*
-	//                 (Snapshot, RoutingWeights, and previousRankMap acquire mu only).
+	// Lock hierarchy (never hold s.mu across DB/network I/O):
+	//   - refreshMu: serializes Refresh() cycles only.
+	//   - mu:        leaf RWMutex guarding in-memory s.cached / s.weights / lastGood*.
 	refreshMu                sync.Mutex
-	stateMu                  sync.Mutex
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
 	weights                  []RoutingWeightEntry
@@ -472,9 +468,6 @@ func (s *Service) Refresh(parent context.Context) error {
 		return err
 	}
 
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
@@ -694,6 +687,29 @@ func (s *Service) Refresh(parent context.Context) error {
 	}
 
 	s.mu.Lock()
+	if s.cached != nil {
+		// Monotonically carry forward any telemetry/execution counts committed concurrently
+		// in s.cached between LoadCampaignState and publish so Refresh never regresses counts.
+		prevBySS58 := make(map[string]LeaderboardMiner, len(s.cached.Miners))
+		for _, pm := range s.cached.Miners {
+			prevBySS58[pm.SS58Address] = pm
+		}
+		for i := range payload.Miners {
+			row := &payload.Miners[i]
+			if pm, ok := prevBySS58[row.SS58Address]; ok && pm.RoutedCount > row.RoutedCount {
+				wasCounted := row.ActiveBridge || row.ActiveTier == ActiveTierBridge || row.ActiveTier == ActiveTierNative
+				row.ActiveBridge = row.ActiveBridge || pm.ActiveBridge
+				row.RoutedCount = pm.RoutedCount
+				if pm.RoutedGN > row.RoutedGN {
+					row.RoutedGN = pm.RoutedGN
+				}
+				if row.ActiveBridge && !wasCounted {
+					payload.Summary.ActiveBridgeMiners++
+					payload.ActiveBridgeCount = payload.Summary.ActiveBridgeMiners
+				}
+			}
+		}
+	}
 	s.cached = payload
 	s.cachedAt = now
 	s.weights = weights

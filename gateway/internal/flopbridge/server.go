@@ -169,7 +169,6 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			s.telemetryWG.Add(1)
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
-		// Never log raw BridgeTelemetryURL so private coordinator hostnames/IPs cannot leak into logs.
 		hasTok := strings.TrimSpace(cfg.BridgeTelemetryToken) != "" || strings.TrimSpace(cfg.BridgeProofSecret) != ""
 		s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=%t", isLoopbackEndpointURL(cfg.BridgeTelemetryURL), hasTok)
 	}
@@ -210,8 +209,6 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	s.telemetryMu.Unlock()
 	if hasTelemetry {
-		// Cap total drain wait to bridgeTelemetryDrainTimeout (5s) even when the caller
-		// passes an unbounded context.Background() and the telemetry endpoint hangs.
 		drainCtx, drainCancel := context.WithTimeout(ctx, bridgeTelemetryDrainTimeout)
 		done := make(chan struct{})
 		go func() {
@@ -295,7 +292,6 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		if err != nil {
 			cancel()
 			dropped := s.telemetryDropped.Add(1)
-			// Omit raw *url.Error string so target internal URLs/IPs never appear in logs.
 			s.logger.Printf("flop-bridge telemetry submit transport_error model=%s dropped_total=%d", ev.Model, dropped)
 			continue
 		}

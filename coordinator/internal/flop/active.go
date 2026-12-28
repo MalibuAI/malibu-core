@@ -216,10 +216,6 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		}
 	}
 
-	// VerifyBridgeProof succeeded above, so BridgeProofVerified is true for all clean,
-	// non-opted-out miners (including zero-award/unsettled upgrades), and false if the
-	// miner is opted-out or wash-flagged so LoadCampaignState and the snapshot never diverge.
-	verifiedForDirectory := !clusterCtx.OptOut && !clusterCtx.WashFlagged
 	execRec := RoutedExecutionRecord{
 		RequestID:           req.RequestID,
 		HoldID:              charge.HoldID,
@@ -233,12 +229,9 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		FlopGN:              proof.FlopGN,
 		FlopChannelID:       proof.ChannelID,
 		FlopSettleTx:        proof.SettleTx,
-		BridgeProofVerified: verifiedForDirectory,
+		BridgeProofVerified: true,
 		ExecutedAt:          now,
 	}
-
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
 
 	commitRes, err := store.RecordRoutedExecution(
 		ctx,
@@ -378,9 +371,6 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		ExecutedAt:          executedAt,
 	}
 
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-
 	commitRes, err := store.RecordRoutedExecution(ctx, execRec, nil, 0, 0, now)
 	if err != nil {
 		return BridgeTelemetryResponse{}, err
@@ -446,8 +436,12 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	row := &miners[idx]
 	wasCounted := row.ActiveBridge || row.ActiveTier == ActiveTierBridge || row.ActiveTier == ActiveTierNative
 	row.ActiveBridge = true
-	row.RoutedCount = totalRoutedCount
-	row.RoutedGN = math.Round(totalRoutedGN)
+	if totalRoutedCount > row.RoutedCount {
+		row.RoutedCount = totalRoutedCount
+	}
+	if gn := math.Round(totalRoutedGN); gn > row.RoutedGN {
+		row.RoutedGN = gn
+	}
 	routedCount := row.RoutedCount
 
 	summary := prev.Summary
@@ -513,8 +507,12 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	wasNative := row.ActiveTier == ActiveTierNative
 	wasBridgeCounted := !wasNative && (row.ActiveTier == ActiveTierBridge || row.ActiveBridge)
 	row.ActiveBridge = true
-	row.RoutedCount = totalRoutedCount
-	row.RoutedGN = math.Round(totalRoutedGN)
+	if totalRoutedCount > row.RoutedCount {
+		row.RoutedCount = totalRoutedCount
+	}
+	if gn := math.Round(totalRoutedGN); gn > row.RoutedGN {
+		row.RoutedGN = gn
+	}
 	row.ActiveMicro += awardedMicro
 	row.TotalMicro = row.PassiveMicro + row.ActiveMicro
 	row.ActivePoints = microToPoints(row.ActiveMicro)

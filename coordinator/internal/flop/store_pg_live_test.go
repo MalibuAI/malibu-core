@@ -2,9 +2,12 @@ package flop
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -14,11 +17,31 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	statsmigrations "github.com/augstar/macprovider-coordinator/internal/stats/migrations"
 	"github.com/augstar/macprovider-ss58"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	tc "github.com/testcontainers/testcontainers-go"
 	tcpg "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
+
+func ephemeralDBToken(t *testing.T) string {
+	t.Helper()
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+func buildTestPGURL(user, tok, host, port string) string {
+	u := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(user, tok),
+		Host:     host + ":" + port,
+		Path:     "flop_t",
+		RawQuery: "sslmode=disable",
+	}
+	return u.String()
+}
 
 func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if os.Getenv("CI") != "true" && os.Getenv("GITHUB_ACTIONS") != "true" && os.Getenv("MALIBU_RUN_LIVE_PG_TEST") != "1" {
@@ -27,8 +50,10 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
+	adminTok := ephemeralDBToken(t)
+	writerTok := ephemeralDBToken(t)
 	const img = "postgres:16.4-alpine3.20@sha256:5660c2cbfea50c7a9127d17dc4e48543eedd3d7a41a595a2dfa572471e37e64c"
-	c, err := tcpg.Run(ctx, img, tcpg.WithDatabase("flop_t"), tcpg.WithUsername("postgres"), tcpg.WithPassword("adm_pw"),
+	c, err := tcpg.Run(ctx, img, tcpg.WithDatabase("flop_t"), tcpg.WithUsername("postgres"), tcpg.WithPassword(adminTok),
 		tc.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").WithOccurrence(2)))
 	if err != nil {
 		t.Fatalf("start pg: %v", err)
@@ -42,7 +67,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adminDB, err := sql.Open("postgres", fmt.Sprintf("postgres://postgres:adm_pw@%s:%s/flop_t?sslmode=disable", host, port.Port()))
+	adminDB, err := sql.Open("postgres", buildTestPGURL("postgres", adminTok, host, port.Port()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,10 +75,10 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if err := statsmigrations.Apply(ctx, adminDB); err != nil {
 		t.Fatalf("migrations 001..039: %v", err)
 	}
-	if _, err := adminDB.ExecContext(ctx, `ALTER ROLE flop_campaign_writer WITH LOGIN PASSWORD 'wr_pw'`); err != nil {
+	if _, err := adminDB.ExecContext(ctx, "ALTER ROLE flop_campaign_writer WITH LOGIN PASSWORD "+pq.QuoteLiteral(writerTok)); err != nil {
 		t.Fatal(err)
 	}
-	writerDB, err := sql.Open("postgres", fmt.Sprintf("postgres://flop_campaign_writer:wr_pw@%s:%s/flop_t?sslmode=disable", host, port.Port()))
+	writerDB, err := sql.Open("postgres", buildTestPGURL("flop_campaign_writer", writerTok, host, port.Port()))
 	if err != nil {
 		t.Fatal(err)
 	}

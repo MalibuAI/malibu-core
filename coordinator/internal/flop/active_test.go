@@ -845,6 +845,12 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if wResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_wtr", HoldID: "hold_wtr", Proof: washTransP, Model: "Qwen/Qwen3-14B"}); err != nil || wResp.AwardedPointsMicro != 0 || wResp.ZeroReason != "miner_wash_flagged" {
 		t.Fatalf("expected miner_wash_flagged 0 pts, got %+v err=%v", wResp, err)
 	}
+	store.mu.RLock()
+	wtrVerified := store.executions["req_wtr"].BridgeProofVerified
+	store.mu.RUnlock()
+	if !wtrVerified {
+		t.Fatal("expected upgraded telemetry row to preserve BridgeProofVerified=true")
+	}
 }
 
 func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
@@ -902,6 +908,21 @@ func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
 	}
 }
 
+type slowExecStore struct {
+	Store
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *slowExecStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecutionRecord, ledger *LedgerEntry, capMicro int64, minBuyers int, now time.Time) (RoutedExecutionCommitResult, error) {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.Store.RecordRoutedExecution(ctx, rec, ledger, capMicro, minBuyers, now)
+}
+
 func TestBridgeTelemetryConcurrentOptOutAndSnapshot(t *testing.T) {
 	now := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
 	m1Addr, m1Pub, m1Sk := testMinerKey(t, "optout-race-1")
@@ -911,28 +932,40 @@ func TestBridgeTelemetryConcurrentOptOutAndSnapshot(t *testing.T) {
 	catSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(snapBody) }))
 	defer catSrv.Close()
 
-	svc := NewService(Config{CatalogURL: catSrv.URL, HTTPClient: catSrv.Client(), Store: NewMemoryStore(), BridgeProofSecret: testBridgeSecret, Now: func() time.Time { return now }})
+	slowSt := &slowExecStore{Store: NewMemoryStore(), entered: make(chan struct{}), release: make(chan struct{})}
+	svc := NewService(Config{CatalogURL: catSrv.URL, HTTPClient: catSrv.Client(), Store: slowSt, BridgeProofSecret: testBridgeSecret, Now: func() time.Time { return now }})
 	svc.skipURLValidationForTest = true
 	_ = svc.Refresh(context.Background())
 	optCh, _ := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: m1Addr, Action: ActionOptOut}, "", 0)
 	optSig := signTestMessage(t, m1Sk, m1Pub, []byte(optCh.Message), false)
 
+	// Prove a stalled DB write in RecordBridgeTelemetry never blocks OptOutOrReenroll, Refresh, or Snapshot.
+	stalledDone := make(chan error, 1)
+	go func() {
+		_, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m2Hex, MinerSS58: m2Addr, ChannelID: "0xstall", SettleTx: "0xtstall", FlopGN: 10, TS: now.Unix()})})
+		stalledDone <- err
+	}()
+	<-slowSt.entered
+	if _, err := svc.OptOutOrReenroll(context.Background(), OptOutRequest{SS58Address: m1Addr, Nonce: optCh.Nonce, Signature: optSig, Action: ActionOptOut}); err != nil {
+		t.Fatalf("opt-out blocked/failed while telemetry DB write stalled: %v", err)
+	}
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh blocked/failed while telemetry DB write stalled: %v", err)
+	}
+	close(slowSt.release)
+	if err := <-stalledDone; err != nil {
+		t.Fatalf("stalled telemetry write failed: %v", err)
+	}
+
 	var wg sync.WaitGroup
 	gate := make(chan struct{})
-	wg.Add(3)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		<-gate
 		for i := 0; i < 12; i++ {
 			_, _ = svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m1Hex, MinerSS58: m1Addr, ChannelID: fmt.Sprintf("0xo1_%d", i), SettleTx: fmt.Sprintf("0xto1_%d", i), FlopGN: 10, TS: now.Unix()})})
 			_, _ = svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m2Hex, MinerSS58: m2Addr, ChannelID: fmt.Sprintf("0xo2_%d", i), SettleTx: fmt.Sprintf("0xto2_%d", i), FlopGN: 10, TS: now.Unix()})})
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		<-gate
-		if _, err := svc.OptOutOrReenroll(context.Background(), OptOutRequest{SS58Address: m1Addr, Nonce: optCh.Nonce, Signature: optSig, Action: ActionOptOut}); err != nil {
-			t.Errorf("opt-out: %v", err)
 		}
 	}()
 	go func() {

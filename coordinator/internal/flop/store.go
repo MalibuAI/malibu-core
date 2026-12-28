@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-ss58"
+	"github.com/lib/pq"
 )
 
 var (
@@ -418,9 +418,6 @@ func (s *MemoryStore) LoadCampaignState(_ context.Context, day time.Time) (map[s
 		DailyByPubkey:        make(map[string]map[string]int64),
 		ClusterPassiveTotal:  make(map[string]int64),
 	}
-	// flop_points_ledger and flop_routed_executions are dedicated Season 1 FLOP Pioneer Campaign
-	// tables (migration 036); exclude opted-out miners at load time as well as in scoring.go so
-	// full Refresh() and incremental in-memory snapshot updates stay strictly consistent.
 	for _, ex := range s.executions {
 		if ex.BridgeProofVerified && !optOuts[ex.PubkeyHex] {
 			totals.RoutedCountByPub[ex.PubkeyHex]++
@@ -548,8 +545,6 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 				existing.Funding != FundingBridgeTelemetry &&
 				existing.PubkeyHex == rec.PubkeyHex &&
 				rec.RequestID == DeterministicBridgeTelemetryID(rec.FlopChannelID, rec.FlopSettleTx) {
-				// Clean idempotency when a delayed flop-bridge telemetry retry arrives after
-				// the authoritative paid routed-execution already settled/upgraded this turn.
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
 			if ok &&
@@ -613,6 +608,7 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			if prev.FlopGN > 0 {
 				rec.FlopGN = prev.FlopGN
 			}
+			rec.BridgeProofVerified = prev.BridgeProofVerified || rec.BridgeProofVerified
 		}
 		if upgradedReqID != rec.RequestID {
 			delete(s.executions, upgradedReqID)
@@ -1482,8 +1478,6 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 				replayChannel == rec.FlopChannelID &&
 				replayTx == rec.FlopSettleTx &&
 				rec.RequestID == DeterministicBridgeTelemetryID(rec.FlopChannelID, rec.FlopSettleTx) {
-				// Clean idempotency when a delayed flop-bridge telemetry retry arrives after
-				// the paid routed-execution already settled/upgraded this channel turn.
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
 			if replayFunding == FundingBridgeTelemetry &&
@@ -1579,7 +1573,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			       buyer_account_id_hash = $7,
 			       paid_usdc_credits = $8,
 			       flop_gn = CASE WHEN flop_routed_executions.flop_gn > 0 THEN flop_routed_executions.flop_gn ELSE $9 END,
-			       bridge_proof_verified = $10,
+			       bridge_proof_verified = flop_routed_executions.bridge_proof_verified OR $10,
 			       executed_at = LEAST(flop_routed_executions.executed_at, $11)
 			 WHERE id = $12
 			   AND funding = $13
@@ -1664,58 +1658,22 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}, nil
 }
 
+const (
+	pgUniqueConstraintRequestID     = "flop_routed_executions_request_id_key"
+	pgUniqueConstraintChannelSettle = "idx_flop_routed_executions_channel_settle_tx"
+)
+
 func isPGRequestIDUniqueViolation(err error) bool {
-	return isPGUniqueConstraintViolation(err, "flop_routed_executions_request_id")
+	return isPGUniqueConstraintViolation(err, pgUniqueConstraintRequestID)
 }
 
 func isPGChannelSettleUniqueViolation(err error) bool {
-	return isPGUniqueConstraintViolation(err, "idx_flop_routed_executions_channel_settle_tx")
+	return isPGUniqueConstraintViolation(err, pgUniqueConstraintChannelSettle)
 }
 
-func isPGUniqueConstraintViolation(err error, constraintSubstr string) bool {
-	if err == nil {
-		return false
-	}
-	var sqlState interface{ SQLState() string }
-	has23505 := errors.As(err, &sqlState) && sqlState.SQLState() == "23505"
-	if !has23505 {
-		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
-			if pgStructStringField(cur, "Code") == "23505" {
-				has23505 = true
-				break
-			}
-		}
-	}
-	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
-		for _, field := range []string{"ConstraintName", "Constraint"} {
-			if c := pgStructStringField(cur, field); c != "" {
-				return has23505 && strings.Contains(strings.ToLower(c), constraintSubstr)
-			}
-		}
-	}
-	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, constraintSubstr) {
-		return false
-	}
-	return has23505 || strings.Contains(msg, "sqlstate 23505") || strings.Contains(msg, "duplicate key value violates unique constraint")
-}
-
-func pgStructStringField(err error, field string) string {
-	v := reflect.ValueOf(err)
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return ""
-		}
-		v = v.Elem()
-	}
-	if v.Kind() != reflect.Struct {
-		return ""
-	}
-	f := v.FieldByName(field)
-	if !f.IsValid() || f.Kind() != reflect.String {
-		return ""
-	}
-	return f.String()
+func isPGUniqueConstraintViolation(err error, exactConstraint string) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && string(pqErr.Code) == "23505" && pqErr.Constraint == exactConstraint
 }
 
 func (s *PGStore) UpdateLeaderboardProjection(ctx context.Context, projection *LeaderboardPayload, now time.Time) error {

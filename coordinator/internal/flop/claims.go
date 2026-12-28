@@ -201,13 +201,11 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 	}
 	now := s.now().UTC()
 	if action == ActionOptOut {
-		s.stateMu.Lock()
-		defer s.stateMu.Unlock()
 		if err := s.store.OptOutMiner(ctx, hashNonce(req.Nonce), pubHex, ss58Addr, strings.TrimSpace(req.Signature), now); err != nil {
 			return "", err
 		}
 		// Immediately mark opted-out in live routing weights and evict from cached snapshot.
-		// Lock order: stateMu (held above) -> s.mu (single unlock below before store I/O).
+		// Leaf s.mu is held only for in-memory slice updates and released once before store I/O.
 		var projCopy *LeaderboardPayload
 		s.mu.Lock()
 		for i := range s.weights {

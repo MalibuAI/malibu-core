@@ -151,14 +151,18 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	}
 	subLog := logger.With().Str("subsystem", "flop").Logger()
 	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog)
-	if telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN")); telemetryToken != "" {
+	telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
+	proofSecret := strings.TrimSpace(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET"))
+	switch {
+	case telemetryToken != "":
 		handler.WithTelemetryServiceToken(telemetryToken)
-	} else {
+	case proofSecret != "":
 		// Single-host co-located mode: DeriveBridgeTelemetryToken shares key material
-		// with MALIBU_FLOP_BRIDGE_PROOF_SECRET (held only by User=flopbridge and
-		// Coordinator), so WithLoopbackTelemetryBearer enforces the derived bearer for
-		// local SSRF hardening WITHOUT disabling isDirectLoopbackRequest.
-		handler.WithLoopbackTelemetryBearer(flop.DeriveBridgeTelemetryToken(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET")))
+		// with MALIBU_FLOP_BRIDGE_PROOF_SECRET, so WithLoopbackTelemetryBearer enforces
+		// the derived bearer for local SSRF hardening WITHOUT disabling isDirectLoopbackRequest.
+		handler.WithLoopbackTelemetryBearer(flop.DeriveBridgeTelemetryToken(proofSecret))
+	default:
+		subLog.Warn().Msg("flop bridge telemetry disabled: neither MALIBU_FLOP_TELEMETRY_TOKEN nor MALIBU_FLOP_BRIDGE_PROOF_SECRET is configured; /internal/flop/bridge-telemetry fails closed with 503")
 	}
 	mux := http.NewServeMux()
 	mux.Handle(flop.InternalPrefix, handler)

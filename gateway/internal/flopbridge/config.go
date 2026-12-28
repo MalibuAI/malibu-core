@@ -517,9 +517,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("routing_weights_url: %w", err)
 		}
 	}
-	if rawTelemetryURL := strings.TrimSpace(c.BridgeTelemetryURL); rawTelemetryURL != "" {
-		allowLoopback := c.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(rawTelemetryURL)
-		if _, err := ValidateEndpointURL(rawTelemetryURL, allowLoopback); err != nil {
+	if u := strings.TrimSpace(c.BridgeTelemetryURL); u != "" {
+		if _, err := ValidateEndpointURL(u, c.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(u)); err != nil {
 			return fmt.Errorf("bridge_telemetry_url: %w", err)
 		}
 		if strings.TrimSpace(c.BridgeProofSecret) == "" {

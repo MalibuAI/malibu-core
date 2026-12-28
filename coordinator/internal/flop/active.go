@@ -88,11 +88,11 @@ func (s *Service) HasBridgeProofSecret() bool {
 	return s != nil && strings.TrimSpace(s.cfg.BridgeProofSecret) != ""
 }
 
-func (s *Service) MatchesBridgeProofSecret(candidate string) bool {
+func (s *Service) MatchesBridgeProofSecret(cand string) bool {
 	if s == nil {
 		return false
 	}
-	sec, cand := strings.TrimSpace(s.cfg.BridgeProofSecret), strings.TrimSpace(candidate)
+	sec, cand := strings.TrimSpace(s.cfg.BridgeProofSecret), strings.TrimSpace(cand)
 	if sec == "" || cand == "" {
 		return false
 	}
@@ -101,11 +101,10 @@ func (s *Service) MatchesBridgeProofSecret(candidate string) bool {
 }
 
 func (s *Service) resolveStore(ctx context.Context) Store {
-	store, err := s.currentStore(ctx, false)
-	if err != nil || store == nil {
-		return s.store
+	if st, err := s.currentStore(ctx, false); err == nil && st != nil {
+		return st
 	}
-	return store
+	return s.store
 }
 
 // RecordRoutedExecution verifies a bridge settlement proof, cross-checks billingReadDB
@@ -262,7 +261,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	if commitRes.CappedByBuyerLimit && commitRes.AwardedPointsMicro == 0 && zeroReason == "" {
 		zeroReason = "single_buyer_daily_cap"
 	}
-	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 && commitRes.MinerRoutedCount > 0 {
+	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 {
 		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, epochDay, now)
 	} else {
 		tier = ActiveTierNone
@@ -299,29 +298,25 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	if reqID == "" {
 		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
 	}
-	// Store enforces (channel_id, settle_tx) replay check before daily cap/insert.
 	storeReqID := reqID
 	if !strings.HasPrefix(storeReqID, "bridge:") {
 		storeReqID = "bridge:" + storeReqID
 	}
-	modelDisplay := strings.TrimSpace(req.Model)
-	if len(modelDisplay) > 128 {
+	model := strings.TrimSpace(req.Model)
+	if len(model) > 128 {
 		return BridgeTelemetryResponse{}, fmt.Errorf("%w: model exceeds 128 characters", ErrInvalidInput)
 	}
-	if modelDisplay == "" {
-		modelDisplay = "qwen/qwen3-14b"
+	if model == "" {
+		model = "qwen/qwen3-14b"
 	}
 
 	executedAt := time.Unix(proof.TS, 0).UTC()
-	if rawExecAt := strings.TrimSpace(req.ExecutedAt); rawExecAt != "" {
-		parsed, pErr := time.Parse(time.RFC3339Nano, rawExecAt)
+	if raw := strings.TrimSpace(req.ExecutedAt); raw != "" {
+		parsed, pErr := time.Parse(time.RFC3339Nano, raw)
 		if pErr != nil {
-			parsed, pErr = time.Parse(time.RFC3339, rawExecAt)
+			parsed, pErr = time.Parse(time.RFC3339, raw)
 		}
-		if pErr != nil {
-			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
-		}
-		if skew := parsed.Sub(executedAt); skew < -maxProofFutureSkew || skew > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-maxProofAge)) {
+		if pErr != nil || parsed.Sub(executedAt).Abs() > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-maxProofAge)) {
 			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
 		}
 		executedAt = parsed.UTC()
@@ -341,10 +336,9 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		resp.Ignored = "miner_wash_flagged"
 		return resp, nil
 	}
-
 	commitRes, err := store.RecordRoutedExecution(ctx, RoutedExecutionRecord{
 		RequestID: storeReqID, PubkeyHex: proof.PubkeyHex, MinerSS58: proof.MinerSS58,
-		Model: modelDisplay, NormalizedModel: billing.NormalizeModelKey(modelDisplay), Funding: FundingBridgeTelemetry,
+		Model: model, NormalizedModel: billing.NormalizeModelKey(model), Funding: FundingBridgeTelemetry,
 		FlopGN: proof.FlopGN, FlopChannelID: proof.ChannelID, FlopSettleTx: proof.SettleTx,
 		BridgeProofVerified: true, ExecutedAt: executedAt,
 	}, nil, 0, 0, now)
@@ -363,45 +357,41 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	return resp, nil
 }
 
-func DeterministicBridgeTelemetryID(channelID, settleTx string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(channelID) + "\x00" + strings.TrimSpace(settleTx)))
+func DeterministicBridgeTelemetryID(ch, tx string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(ch) + "\x00" + strings.TrimSpace(tx)))
 	return "bridge:" + hex.EncodeToString(sum[:])[:32]
 }
 
-func recountActiveMiners(miners []LeaderboardMiner) (nativeCount, bridgeCount int) {
+func recountActiveMiners(miners []LeaderboardMiner) (nat, br int) {
 	for i := range miners {
 		if miners[i].ActiveTier == ActiveTierNative {
-			nativeCount++
+			nat++
 		} else if miners[i].ActiveTier == ActiveTierBridge || miners[i].ActiveBridge || miners[i].RoutedCount > 0 {
-			bridgeCount++
+			br++
 		}
 	}
-	return nativeCount, bridgeCount
+	return nat, br
 }
 
-func findSnapshotMinerIdx(miners []LeaderboardMiner, pubkeyHex, ss58Addr string) int {
+func findSnapshotMinerIdx(miners []LeaderboardMiner, pubHex, addr string) int {
 	for i := range miners {
-		if _, mPub, err := decodeSS58Cached(miners[i].SS58Address); err == nil && mPub == pubkeyHex {
-			return i
-		}
-		if miners[i].SS58Address == ss58Addr {
+		if _, p, err := decodeSS58Cached(miners[i].SS58Address); (err == nil && p == pubHex) || miners[i].SS58Address == addr {
 			return i
 		}
 	}
 	return -1
 }
 
-func (s *Service) persistCurrentProjection(ctx context.Context, now time.Time, warnMsg string) {
+func (s *Service) persistCurrentProjection(ctx context.Context, now time.Time, msg string) {
 	s.projMu.Lock()
 	defer s.projMu.Unlock()
 	s.mu.RLock()
 	snap := s.cached
 	s.mu.RUnlock()
-	if snap == nil {
-		return
-	}
-	if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, snap, now); err != nil && s.cfg.OnWarning != nil {
-		s.cfg.OnWarning(warnMsg, err)
+	if snap != nil {
+		if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, snap, now); err != nil && s.cfg.OnWarning != nil {
+			s.cfg.OnWarning(msg, err)
+		}
 	}
 }
 
@@ -417,8 +407,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 		s.mu.Unlock()
 		return 0, false
 	}
-	miners := make([]LeaderboardMiner, len(prev.Miners))
-	copy(miners, prev.Miners)
+	miners := append([]LeaderboardMiner(nil), prev.Miners...)
 	row := &miners[idx]
 	if commitSeq > s.lastMinerCommitSeq[row.SS58Address] {
 		s.lastMinerCommitSeq[row.SS58Address] = commitSeq
@@ -426,21 +415,20 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 		row.ActiveBridge = totalCount > 0 || row.ActiveMicro > 0
 		s.writeGen++
 	}
-	routedCount := row.RoutedCount
-	updated := *prev
-	updated.GeneratedAt = now.UTC().Format(time.RFC3339)
-	updated.Miners = miners
-	updated.Summary.ActiveNativeMiners, updated.Summary.ActiveBridgeMiners = recountActiveMiners(miners)
-	updated.ActiveBridgeCount = updated.Summary.ActiveBridgeMiners
-	s.cached, s.cachedAt = &updated, now.UTC()
+	rc := row.RoutedCount
+	up := *prev
+	up.GeneratedAt, up.Miners = now.UTC().Format(time.RFC3339), miners
+	up.Summary.ActiveNativeMiners, up.Summary.ActiveBridgeMiners = recountActiveMiners(miners)
+	up.ActiveBridgeCount = up.Summary.ActiveBridgeMiners
+	s.cached, s.cachedAt = &up, now.UTC()
 	s.mu.Unlock()
 
 	s.persistCurrentProjection(ctx, now, "flop bridge telemetry leaderboard projection update failed")
-	return routedCount, true
+	return rc, true
 }
 
 func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss58Addr, track string, awardedMicro int64, totalRoutedCount int64, totalRoutedGN float64, commitSeq uint64, epochDay, now time.Time) {
-	if awardedMicro <= 0 || totalRoutedCount <= 0 {
+	if awardedMicro <= 0 {
 		return
 	}
 	dayStr := epochDay.UTC().Format("2006-01-02")
@@ -471,9 +459,12 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 		s.lastMinerCommitSeq[targetSS58] = commitSeq
 		row.RoutedCount = totalRoutedCount
 		row.RoutedGN = math.Round(totalRoutedGN)
-		row.ActiveBridge = totalRoutedCount > 0
-		s.writeGen++
+	} else if totalRoutedCount > row.RoutedCount {
+		row.RoutedCount = totalRoutedCount
+		row.RoutedGN = math.Round(totalRoutedGN)
 	}
+	row.ActiveBridge = true
+	s.writeGen++
 	row.ActiveMicro += awardedMicro
 	row.TotalMicro = row.PassiveMicro + row.ActiveMicro
 	row.ActivePoints = microToPoints(row.ActiveMicro)
@@ -531,15 +522,23 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	}
 	race := SprintRace{Days: raceDays, Lines: raceLines}
 
-	updated := *prev
-	updated.GeneratedAt = now.UTC().Format(time.RFC3339)
-	updated.Summary = summary
-	updated.Miners = miners
-	updated.Highlights = buildHighlights(miners)
-	updated.Race = race
-	updated.ActiveBridgeCount = summary.ActiveBridgeMiners
+	updated := &LeaderboardPayload{
+		Campaign:    prev.Campaign,
+		GeneratedAt: now.UTC().Format(time.RFC3339),
+		StaleAfter:  prev.StaleAfter,
+		Summary:     summary,
+		Miners:      miners,
+		Highlights:  buildHighlights(miners),
+		Race:        race,
+		Methodology: prev.Methodology,
 
-	s.cached = &updated
+		Sources:           prev.Sources,
+		TotalIndexed:      prev.TotalIndexed,
+		SybilFiltered:     prev.SybilFiltered,
+		EligibleCount:     prev.EligibleCount,
+		ActiveBridgeCount: summary.ActiveBridgeMiners,
+	}
+	s.cached = updated
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
 

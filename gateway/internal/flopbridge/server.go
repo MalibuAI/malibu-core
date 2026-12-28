@@ -154,16 +154,13 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			tClient = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
 		}
 		tCtx, tCancel := context.WithCancel(context.Background())
-		s.telemetryCancel, s.telemetryClient = tCancel, tClient
-		s.telemetryCh = make(chan bridgeTelemetryEvent, bridgeTelemetryQueueCapacity)
+		s.telemetryCancel, s.telemetryClient, s.telemetryCh = tCancel, tClient, make(chan bridgeTelemetryEvent, bridgeTelemetryQueueCapacity)
 		for i := 0; i < bridgeTelemetryWorkerCount; i++ {
 			s.telemetryWG.Add(1)
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
 		if strings.TrimSpace(cfg.BridgeTelemetryToken) == "" {
-			s.logger.Printf("WARNING: flop-bridge bridge_telemetry_url set without bridge_telemetry_token (Coordinator requires MALIBU_FLOP_TELEMETRY_TOKEN)")
-		} else {
-			s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=true", isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
+			s.logger.Printf("WARNING: flop-bridge bridge_telemetry_url set without bridge_telemetry_token")
 		}
 	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
@@ -195,20 +192,16 @@ func (s *Server) Close(ctx context.Context) error {
 	s.prewarmWG.Wait()
 
 	s.telemetryMu.Lock()
-	hasTelemetry := s.telemetryCh != nil
-	tCancel := s.telemetryCancel
-	if !s.telemetryClosed && s.telemetryCh != nil {
+	hasTel, tCancel := s.telemetryCh != nil, s.telemetryCancel
+	if !s.telemetryClosed && hasTel {
 		s.telemetryClosed = true
 		close(s.telemetryCh)
 	}
 	s.telemetryMu.Unlock()
-	if hasTelemetry {
+	if hasTel {
 		drainCtx, drainCancel := context.WithTimeout(ctx, bridgeTelemetryDrainTimeout)
 		done := make(chan struct{})
-		go func() {
-			s.telemetryWG.Wait()
-			close(done)
-		}()
+		go func() { s.telemetryWG.Wait(); close(done) }()
 		select {
 		case <-done:
 		case <-drainCtx.Done():
@@ -244,7 +237,7 @@ func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 	select {
 	case s.telemetryCh <- ev:
 	default:
-		s.logger.Printf("flop-bridge telemetry queue full; dropping model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
+		s.logger.Printf("flop-bridge telemetry queue full model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
 	}
 }
 
@@ -260,7 +253,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 	}
 	for ev := range s.telemetryCh {
 		if workerCtx.Err() != nil {
-			s.logger.Printf("flop-bridge telemetry dropped on shutdown cancel model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
+			s.logger.Printf("flop-bridge telemetry dropped on shutdown model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
 			continue
 		}
 		payloadBytes, err := json.Marshal(ev)
@@ -268,8 +261,8 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 			continue
 		}
 		for attempt := 1; attempt <= bridgeTelemetryMaxAttempts; attempt++ {
-			ctx, cancel := context.WithTimeout(workerCtx, bridgeTelemetrySubmitTimeout)
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
+			rCtx, cancel := context.WithTimeout(workerCtx, bridgeTelemetrySubmitTimeout)
+			req, reqErr := http.NewRequestWithContext(rCtx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
 			if reqErr != nil {
 				cancel()
 				break
@@ -285,21 +278,21 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 				if attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
 					continue
 				}
-				s.logger.Printf("flop-bridge telemetry submit transport_error model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
+				s.logger.Printf("flop-bridge telemetry transport_error model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
 				break
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			cancel()
-			if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
+			if (resp.StatusCode == 429 || resp.StatusCode >= 500) && attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
 				continue
 			}
-			if resp.StatusCode == http.StatusConflict && strings.Contains(string(body), "proof_replayed") {
+			if resp.StatusCode == 409 && strings.Contains(string(body), "proof_replayed") {
 				break
 			}
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				if dropped := s.telemetryDropped.Add(1); dropped <= 3 || dropped%100 == 0 {
-					s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d dropped_total=%d", ev.Model, resp.StatusCode, dropped)
+				if d := s.telemetryDropped.Add(1); d <= 3 || d%100 == 0 {
+					s.logger.Printf("flop-bridge telemetry status=%d model=%s dropped_total=%d", resp.StatusCode, ev.Model, d)
 				}
 			}
 			break

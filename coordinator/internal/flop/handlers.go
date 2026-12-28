@@ -24,14 +24,14 @@ const (
 	InternalPrefix = "/internal/flop/"
 	maxBodyBytes   = 16 << 10
 
-	maxTelemetryBodyBytes               = 4 << 10
-	defaultTelemetryMinerRatePerSec     = 5.0
-	defaultTelemetryMinerBurst          = 25.0
-	defaultTelemetryGlobalRatePerSec    = 25.0
-	defaultTelemetryGlobalBurst         = 75.0
-	defaultTelemetryPreverifyRatePerSec = 50.0
-	defaultTelemetryPreverifyBurst      = 100.0
-	maxTelemetryMinerBuckets            = 2048
+	maxTelemetryBodyBytes    = 4 << 10
+	defaultTelMinerRate      = 5.0
+	defaultTelMinerBurst     = 25.0
+	defaultTelGlobalRate     = 25.0
+	defaultTelGlobalBurst    = 75.0
+	defaultTelPreverifyRate  = 50.0
+	defaultTelPreverifyBurst = 100.0
+	maxTelemetryMinerBuckets = 2048
 )
 
 type tokenBucketState struct {
@@ -53,7 +53,7 @@ type keyedTelemetryLimiter struct {
 func newKeyedTelemetryLimiter(mRate, mBurst, gRate, gBurst float64) *keyedTelemetryLimiter {
 	return &keyedTelemetryLimiter{
 		minerRate: mRate, minerBurst: mBurst, globalRate: gRate, globalBurst: gBurst,
-		preverifyRate: defaultTelemetryPreverifyRatePerSec, preverifyBurst: defaultTelemetryPreverifyBurst,
+		preverifyRate: defaultTelPreverifyRate, preverifyBurst: defaultTelPreverifyBurst,
 		byMiner: make(map[string]tokenBucketState),
 	}
 }
@@ -76,11 +76,8 @@ func advanceBucket(st tokenBucketState, init bool, rate, burst float64, now time
 	}
 	if !init {
 		st = tokenBucketState{tokens: burst, last: now}
-	} else if elapsed := now.Sub(st.last).Seconds(); elapsed > 0 {
-		if st.tokens += elapsed * rate; st.tokens > burst {
-			st.tokens = burst
-		}
-		st.last = now
+	} else if d := now.Sub(st.last).Seconds(); d > 0 {
+		st.tokens, st.last = min(burst, st.tokens+d*rate), now
 	}
 	if st.tokens < 1.0 {
 		return st, false
@@ -89,17 +86,17 @@ func advanceBucket(st tokenBucketState, init bool, rate, burst float64, now time
 	return st, true
 }
 
-func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
+func (l *keyedTelemetryLimiter) allow(key string, now time.Time) bool {
 	if l == nil {
 		return true
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cur, exists := l.byMiner[minerKey]
+	cur, exists := l.byMiner[key]
 	next, ok := advanceBucket(cur, exists, l.minerRate, l.minerBurst, now)
 	if !ok {
 		if exists {
-			l.byMiner[minerKey] = next
+			l.byMiner[key] = next
 		}
 		return false
 	}
@@ -113,12 +110,12 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 		if l.ringFilled {
 			delete(l.byMiner, l.ring[l.ringCursor])
 		}
-		l.ring[l.ringCursor] = minerKey
+		l.ring[l.ringCursor] = key
 		if l.ringCursor++; l.ringCursor >= maxTelemetryMinerBuckets {
 			l.ringCursor, l.ringFilled = 0, true
 		}
 	}
-	l.byMiner[minerKey] = next
+	l.byMiner[key] = next
 	return true
 }
 
@@ -140,7 +137,7 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 		gatewayServiceToken: gatewayServiceToken,
 		logger:              logger,
 
-		telemetryLimiter: newKeyedTelemetryLimiter(defaultTelemetryMinerRatePerSec, defaultTelemetryMinerBurst, defaultTelemetryGlobalRatePerSec, defaultTelemetryGlobalBurst),
+		telemetryLimiter: newKeyedTelemetryLimiter(defaultTelMinerRate, defaultTelMinerBurst, defaultTelGlobalRate, defaultTelGlobalBurst),
 	}
 }
 
@@ -164,16 +161,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Loopback peer required")
 			return
 		}
-		hasAuthorizedBearer := false
-		switch {
-		case h.telemetryServiceToken != "":
-			if !auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken) {
-				writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
-				return
-			}
-			hasAuthorizedBearer = true
-		case h.allowLoopbackWithoutToken:
-		default:
+		hasAuth := h.telemetryServiceToken != "" && auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken)
+		if !hasAuth && (h.telemetryServiceToken != "" || !h.allowLoopbackWithoutToken) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 			return
 		}
@@ -185,7 +174,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge_proof_unconfigured", "FLOP bridge telemetry verification is not configured")
 			return
 		}
-		h.handleBridgeTelemetry(w, r, hasAuthorizedBearer)
+		h.handleBridgeTelemetry(w, r, hasAuth)
 		return
 	}
 
@@ -324,20 +313,16 @@ func IsDirectLoopbackRequest(r *http.Request) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if ip, err := netip.ParseAddr(host); err != nil || !ip.Unmap().IsLoopback() {
-		return false
-	}
-	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
-		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
-			return false
-		}
-	}
-	return true
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback() &&
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) == "" &&
+		strings.TrimSpace(r.Header.Get("X-Real-IP")) == "" &&
+		strings.TrimSpace(r.Header.Get("Forwarded")) == ""
 }
 
-func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuthorizedBearer bool) {
+func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuth bool) {
 	now := h.service.now().UTC()
-	if !hasAuthorizedBearer && h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
+	if !hasAuth && h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
 		return
 	}
@@ -345,8 +330,8 @@ func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, 
 	if !decodeStrictJSONBody(w, r, maxTelemetryBodyBytes, &req) {
 		return
 	}
-	writeProofErr := func(err error) {
-		if !hasAuthorizedBearer && errors.Is(err, ErrInvalidProof) {
+	fail := func(err error) {
+		if !hasAuth && errors.Is(err, ErrInvalidProof) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
 			return
 		}
@@ -354,7 +339,7 @@ func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, 
 	}
 	proof, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, now)
 	if err != nil {
-		writeProofErr(err)
+		fail(err)
 		return
 	}
 	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(proof.PubkeyHex, now) {
@@ -363,7 +348,7 @@ func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, 
 	}
 	resp, err := h.service.RecordBridgeTelemetry(r.Context(), req)
 	if err != nil {
-		writeProofErr(err)
+		fail(err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -408,15 +393,15 @@ func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, limit int64, d
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_body", "Invalid or oversized JSON body")
 		return false
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body is required")
 		return false
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	var trailing any
-	if dec.Decode(dst) != nil || !errors.Is(dec.Decode(&trailing), io.EOF) {
+	var tail any
+	if dec.Decode(dst) != nil || !errors.Is(dec.Decode(&tail), io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON payload")
 		return false
 	}

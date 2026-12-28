@@ -145,11 +145,11 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 }
 
 func isStrictLoopbackBindAddr(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if strings.EqualFold(trimmed, "localhost") {
+	s := strings.TrimSpace(raw)
+	if strings.EqualFold(s, "localhost") {
 		return true
 	}
-	ip, err := netip.ParseAddr(trimmed)
+	ip, err := netip.ParseAddr(s)
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
@@ -168,23 +168,18 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	}
 	subLog := logger.With().Str("subsystem", "flop").Logger()
 	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog)
-	telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
-	loopbackInternalReady := cfg.Listen.InternalPort > 0 && isStrictLoopbackBindAddr(cfg.Listen.InternalBindAddress)
-
-	telemetryEnabled := telemetryToken != "" && svc.HasBridgeProofSecret() && loopbackInternalReady &&
-		!svc.MatchesBridgeProofSecret(telemetryToken) && !sameSecretConstantTime(telemetryToken, cfg.Auth.GatewayServiceToken)
-	if telemetryEnabled {
-		handler.WithTelemetryServiceToken(telemetryToken)
+	tok := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
+	loopOK := cfg.Listen.InternalPort > 0 && isStrictLoopbackBindAddr(cfg.Listen.InternalBindAddress)
+	enabled := tok != "" && svc.HasBridgeProofSecret() && loopOK && !svc.MatchesBridgeProofSecret(tok) && !sameSecretConstantTime(tok, cfg.Auth.GatewayServiceToken)
+	if enabled {
+		handler.WithTelemetryServiceToken(tok)
 	} else {
-		subLog.Warn().Bool("token_set", telemetryToken != "").Bool("internal_loopback", loopbackInternalReady).Msg("flop bridge telemetry disabled (fail-closed): set independent MALIBU_FLOP_TELEMETRY_TOKEN on loopback internal_port")
+		subLog.Warn().Bool("token_set", tok != "").Bool("internal_loopback", loopOK).Msg("flop bridge telemetry disabled: set independent MALIBU_FLOP_TELEMETRY_TOKEN on loopback internal_port")
 	}
-
 	mounted := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimPrefix(r.URL.Path, flop.InternalPrefix) == "bridge-telemetry" {
-			if !telemetryEnabled || !onGatewayInternalListener(r) || !flop.IsDirectLoopbackRequest(r) {
-				writeInternalNotFound(w)
-				return
-			}
+		if strings.TrimPrefix(r.URL.Path, flop.InternalPrefix) == "bridge-telemetry" && (!enabled || !onGatewayInternalListener(r) || !flop.IsDirectLoopbackRequest(r)) {
+			writeInternalNotFound(w)
+			return
 		}
 		handler.ServeHTTP(w, r)
 	})

@@ -56,8 +56,8 @@ type Service struct {
 	storeMu          sync.RWMutex
 	storeUnavailable bool
 
-	mu sync.RWMutex
-	// Lock hierarchy: refreshMu (Refresh only) -> projMu (projection I/O) -> mu (leaf RWMutex, never held across I/O).
+	// Lock order: refreshMu -> projMu -> mu.
+	mu                       sync.RWMutex
 	refreshMu                sync.Mutex
 	projMu                   sync.Mutex
 	cached                   *LeaderboardPayload
@@ -708,21 +708,35 @@ func (s *Service) Refresh(parent context.Context) error {
 			prevBySS58[pm.SS58Address] = pm
 		}
 	}
-	carried := false
+	carried, ptsCarried := false, false
 	for i := range payload.Miners {
 		row := &payload.Miners[i]
 		_, mPub, decErr := decodeSS58Cached(row.SS58Address)
 		if decErr == nil && optOuts[mPub] {
 			continue
 		}
-		loadedSeq := totals.CommitSeqByPub[mPub]
-		if pm, ok := prevBySS58[row.SS58Address]; ok && s.lastMinerCommitSeq[row.SS58Address] > loadedSeq {
+		seq := totals.CommitSeqByPub[mPub]
+		pm, ok := prevBySS58[row.SS58Address]
+		if ok && s.lastMinerCommitSeq[row.SS58Address] > seq {
 			row.ActiveBridge = pm.ActiveBridge || row.ActiveMicro > 0
-			row.RoutedCount, row.RoutedGN = pm.RoutedCount, pm.RoutedGN
-			carried = true
+			row.RoutedCount, row.RoutedGN, carried = pm.RoutedCount, pm.RoutedGN, true
 		} else {
-			s.lastMinerCommitSeq[row.SS58Address] = loadedSeq
+			s.lastMinerCommitSeq[row.SS58Address] = seq
 		}
+		if ok && pm.ActiveMicro > row.ActiveMicro {
+			row.ActiveMicro, row.ActivePoints = pm.ActiveMicro, pm.ActivePoints
+			row.TotalMicro = row.PassiveMicro + row.ActiveMicro
+			row.TotalPoints = microToPoints(row.TotalMicro)
+			row.ActiveTier, row.ActiveMultiplier, row.ActiveBridge = pm.ActiveTier, pm.ActiveMultiplier, true
+			carried, ptsCarried = true, true
+		}
+	}
+	if ptsCarried {
+		var sA, sT float64
+		for _, m := range payload.Miners {
+			sA, sT = sA+m.ActivePoints, sT+m.TotalPoints
+		}
+		payload.Summary.TotalActivePoints, payload.Summary.TotalPoints = round6(sA), round6(sT)
 	}
 	if carried {
 		payload.Summary.ActiveNativeMiners, payload.Summary.ActiveBridgeMiners = recountActiveMiners(payload.Miners)

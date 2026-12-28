@@ -819,6 +819,16 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 			}
 		}
 	}
+	// Delayed flop-bridge telemetry retry for the deterministic bridge:<hash> request_id AFTER paid upgrade returns 200 Duplicate=true.
+	postUpgradeRetry := postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: paidTurnProof, Model: "qwen/qwen3-14b"})
+	if postUpgradeRetry.Code != http.StatusOK {
+		t.Fatalf("expected 200 Duplicate=true on post-upgrade telemetry retry, got %d body=%s", postUpgradeRetry.Code, postUpgradeRetry.Body.String())
+	}
+	var postUpgradeResp BridgeTelemetryResponse
+	_ = json.Unmarshal(postUpgradeRetry.Body.Bytes(), &postUpgradeResp)
+	if !postUpgradeResp.Duplicate {
+		t.Fatalf("expected Duplicate=true on post-upgrade telemetry retry, got %+v", postUpgradeResp)
+	}
 
 	// 9. Transport/auth check ordering, proxy-header rejection, strict JSON/body cap, executed_at binding, and per-miner clock-injected rate limit:
 	// Non-telemetry routes still return 401 before 503 when unauthenticated even if service is nil.
@@ -1005,10 +1015,17 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("expected RecordBridgeTelemetry to succeed in StoreUnavailable fallback mode, got %+v err=%v", degResp, err)
 	}
 
-	// 12. Model-mismatched paid hold cannot hijack a telemetry turn recorded for a different model.
+	// 12. HMAC-signed proof.Model binds the model cryptographically: mismatched req.Model on telemetry
+	// or mismatched paid billing hold on RecordRoutedExecution are both rejected.
 	modelBoundProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
-		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_model_bind", SettleTx: "0xtx_model_bind", FlopGN: 110, TS: now.Unix(),
+		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_model_bind", SettleTx: "0xtx_model_bind", Model: "qwen/qwen3-32b-fp8", FlopGN: 110, TS: now.Unix(),
 	})
+	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{
+		Proof: modelBoundProof,
+		Model: "Qwen/Qwen3-8B",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when telemetry req.Model mismatches HMAC-signed proof.Model, got %v", err)
+	}
 	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{
 		Proof: modelBoundProof,
 		Model: "Qwen/Qwen3-32B-FP8",
@@ -1021,8 +1038,8 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		HoldID:    "hold_wrong_model",
 		Proof:     modelBoundProof,
 		Model:     "Qwen/Qwen3-8B",
-	}); !errors.Is(err, ErrProofReplayed) {
-		t.Fatalf("expected ErrProofReplayed when paid hold model mismatches telemetry row model, got %v", err)
+	}); !errors.Is(err, ErrBillingMismatch) {
+		t.Fatalf("expected ErrBillingMismatch when paid hold model mismatches HMAC-signed proof.Model, got %v", err)
 	}
 
 	// 13. Claiming mClean and attempting a self-dealing buyer upgrade of a telemetry turn awards 0 points;
@@ -1431,7 +1448,21 @@ func TestPGStoreRecordRoutedExecutionUpgradeAndCAS(t *testing.T) {
 		t.Fatalf("expected PGStore upgrade with 500 pts, got %+v err=%v", paidRes, err)
 	}
 
-	// 4. Second paid replay on the upgraded (channel_id, settle_tx) fails with ErrProofReplayed.
+	// 4. Delayed deterministic telemetry retry after PGStore paid upgrade returns Duplicate=true, while arbitrary paid replay fails with ErrProofReplayed.
+	detID := DeterministicBridgeTelemetryID("0xch_pg_1", "0xtx_pg_1")
+	retryRes, err := pg.RecordRoutedExecution(context.Background(), RoutedExecutionRecord{
+		RequestID:           detID,
+		PubkeyHex:           pubHex,
+		MinerSS58:           "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+		Funding:             FundingBridgeTelemetry,
+		FlopChannelID:       "0xch_pg_1",
+		FlopSettleTx:        "0xtx_pg_1",
+		BridgeProofVerified: true,
+		ExecutedAt:          now,
+	}, nil, 0, 0, now)
+	if err != nil || !retryRes.Duplicate {
+		t.Fatalf("expected Duplicate=true on post-upgrade deterministic telemetry retry in PGStore, got %+v err=%v", retryRes, err)
+	}
 	if _, err := pg.RecordRoutedExecution(context.Background(), RoutedExecutionRecord{
 		RequestID:           "req_pg_paid_2",
 		HoldID:              "hold_pg_2",

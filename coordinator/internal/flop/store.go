@@ -542,6 +542,15 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 		if existingReq, exists := s.execByChannel[chKey]; exists && existingReq != rec.RequestID {
 			existing, ok := s.executions[existingReq]
 			if ok &&
+				rec.Funding == FundingBridgeTelemetry &&
+				existing.Funding != FundingBridgeTelemetry &&
+				existing.PubkeyHex == rec.PubkeyHex &&
+				rec.RequestID == DeterministicBridgeTelemetryID(rec.FlopChannelID, rec.FlopSettleTx) {
+				// Clean idempotency when a delayed flop-bridge telemetry retry arrives after
+				// the authoritative paid routed-execution already settled/upgraded this turn.
+				return RoutedExecutionCommitResult{Duplicate: true}, nil
+			}
+			if ok &&
 				upgradedReqID == "" &&
 				existing.Funding == FundingBridgeTelemetry &&
 				rec.Funding != FundingBridgeTelemetry &&
@@ -595,8 +604,21 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 		}
 	}
 
-	if upgradedReqID != "" && upgradedReqID != rec.RequestID {
-		delete(s.executions, upgradedReqID)
+	if upgradedReqID != "" {
+		if prev, ok := s.executions[upgradedReqID]; ok {
+			if !prev.ExecutedAt.IsZero() {
+				rec.ExecutedAt = prev.ExecutedAt
+			}
+			if prev.FlopGN > 0 {
+				rec.FlopGN = prev.FlopGN
+			}
+			if prev.BridgeProofVerified {
+				rec.BridgeProofVerified = true
+			}
+		}
+		if upgradedReqID != rec.RequestID {
+			delete(s.executions, upgradedReqID)
+		}
 	}
 	s.executions[rec.RequestID] = rec
 	if chKey != "" {
@@ -1448,6 +1470,16 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			   FOR UPDATE`, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
 		).Scan(&replayID, &replayFunding, &replayPub, &replayChannel, &replayTx, &replayNormModel)
 		if err == nil {
+			if rec.Funding == FundingBridgeTelemetry &&
+				replayFunding != FundingBridgeTelemetry &&
+				replayPub == rec.PubkeyHex &&
+				replayChannel == rec.FlopChannelID &&
+				replayTx == rec.FlopSettleTx &&
+				rec.RequestID == DeterministicBridgeTelemetryID(rec.FlopChannelID, rec.FlopSettleTx) {
+				// Clean idempotency when a delayed flop-bridge telemetry retry arrives after
+				// the paid routed-execution already settled/upgraded this channel turn.
+				return RoutedExecutionCommitResult{Duplicate: true}, nil
+			}
 			if replayFunding == FundingBridgeTelemetry &&
 				rec.Funding != FundingBridgeTelemetry &&
 				replayPub == rec.PubkeyHex &&
@@ -1529,6 +1561,8 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		executedAt = now.UTC()
 	}
 	if upgradeRowID > 0 {
+		// Preserve the original proof-verified flop_gn and executed_at recorded on the
+		// telemetry row while promoting request_id, hold_id, funding, and buyer credits.
 		res, err := tx.ExecContext(ctx, `
 			UPDATE flop_routed_executions
 			   SET request_id = $1,
@@ -1539,9 +1573,9 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			       funding = $6,
 			       buyer_account_id_hash = $7,
 			       paid_usdc_credits = $8,
-			       flop_gn = $9,
+			       flop_gn = CASE WHEN flop_routed_executions.flop_gn > 0 THEN flop_routed_executions.flop_gn ELSE $9 END,
 			       bridge_proof_verified = flop_routed_executions.bridge_proof_verified OR $10,
-			       executed_at = $11
+			       executed_at = LEAST(flop_routed_executions.executed_at, $11)
 			 WHERE id = $12
 			   AND funding = $13
 			   AND pubkey_hex = $14

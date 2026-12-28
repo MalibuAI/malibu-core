@@ -43,6 +43,7 @@ type BridgeProofPayload struct {
 	MinerSS58        string  `json:"miner_ss58"`
 	ChannelID        string  `json:"channel_id"`
 	SettleTx         string  `json:"settle_tx"`
+	Model            string  `json:"model,omitempty"`
 	FlopGN           float64 `json:"flop_gn"`
 	PromptTokens     int     `json:"prompt_tokens"`
 	CompletionTokens int     `json:"completion_tokens"`
@@ -592,6 +593,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			MinerSS58:        cand.Miner,
 			ChannelID:        channelID,
 			SettleTx:         settleTx,
+			Model:            parsed.ModelCfg.UpstreamID,
 			FlopGN:           res.FlopGN,
 			PromptTokens:     usage.PromptTokens,
 			CompletionTokens: usage.CompletionTokens,

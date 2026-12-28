@@ -61,6 +61,10 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 	payload.PubkeyHex = strings.ToLower(strings.TrimSpace(payload.PubkeyHex))
 	payload.ChannelID = strings.TrimSpace(payload.ChannelID)
 	payload.SettleTx = strings.TrimSpace(payload.SettleTx)
+	payload.Model = strings.TrimSpace(payload.Model)
+	if len(payload.Model) > 128 {
+		return BridgeProofPayload{}, fmt.Errorf("%w: invalid proof model", ErrInvalidProof)
+	}
 	_, pub, err := ss58.DecodeSS58(payload.MinerSS58)
 	if err != nil {
 		return BridgeProofPayload{}, fmt.Errorf("%w: invalid miner_ss58", ErrInvalidProof)
@@ -129,6 +133,12 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	normModel := billing.NormalizeModelKey(charge.NormalizedModel)
 	if normModel == "" {
 		normModel = billing.NormalizeModelKey(modelDisplay)
+	}
+	if proof.Model != "" {
+		proofNorm := billing.NormalizeModelKey(proof.Model)
+		if proofNorm != "" && normModel != "" && proofNorm != normModel {
+			return RoutedExecutionResponse{}, fmt.Errorf("%w: proof model does not match billing charge", ErrBillingMismatch)
+		}
 	}
 
 	epochDay := now.Truncate(24 * time.Hour)
@@ -287,15 +297,21 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		return BridgeTelemetryResponse{}, fmt.Errorf("%w: request_id exceeds 256 characters", ErrInvalidInput)
 	}
 	if reqID == "" {
-		reqID = "bridge:" + sha256Hex(proof.ChannelID + "\x00" + proof.SettleTx)[:32]
+		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
 	}
 
-	modelDisplay := strings.TrimSpace(req.Model)
-	if len(modelDisplay) > 128 {
+	reqModel := strings.TrimSpace(req.Model)
+	if len(reqModel) > 128 {
 		return BridgeTelemetryResponse{}, fmt.Errorf("%w: model exceeds 128 characters", ErrInvalidInput)
 	}
+	// Prefer the HMAC-authenticated proof.Model when signed by flop-bridge; reject any
+	// conflicting caller-supplied req.Model, and avoid fabricating an unsigned default model.
+	modelDisplay := proof.Model
+	if modelDisplay != "" && reqModel != "" && billing.NormalizeModelKey(modelDisplay) != billing.NormalizeModelKey(reqModel) {
+		return BridgeTelemetryResponse{}, fmt.Errorf("%w: model does not match signed proof", ErrInvalidInput)
+	}
 	if modelDisplay == "" {
-		modelDisplay = "qwen/qwen3-14b"
+		modelDisplay = reqModel
 	}
 	normModel := billing.NormalizeModelKey(modelDisplay)
 
@@ -387,6 +403,12 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		RoutedCount:  routedCount,
 		FlopGN:       proof.FlopGN,
 	}, nil
+}
+
+// DeterministicBridgeTelemetryID derives the canonical idempotency key for an
+// unbilled flop-bridge settlement turn from its on-chain (channel_id, settle_tx).
+func DeterministicBridgeTelemetryID(channelID, settleTx string) string {
+	return "bridge:" + sha256Hex(strings.TrimSpace(channelID) + "\x00" + strings.TrimSpace(settleTx))[:32]
 }
 
 func sha256Hex(raw string) string {

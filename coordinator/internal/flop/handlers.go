@@ -50,6 +50,9 @@ type keyedTelemetryLimiter struct {
 	global      tokenBucketState
 	globalInit  bool
 	byMiner     map[string]tokenBucketState
+	ring        [maxTelemetryMinerBuckets]string
+	ringCursor  int
+	ringFilled  bool
 }
 
 func newKeyedTelemetryLimiter(minerRate, minerBurst, globalRate, globalBurst float64) *keyedTelemetryLimiter {
@@ -92,7 +95,9 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 	curMiner, minerExists := l.byMiner[minerKey]
 	nextMiner, minerOK := advanceBucket(curMiner, minerExists, l.minerRate, l.minerBurst, now)
 	if !minerOK {
-		l.byMiner[minerKey] = nextMiner
+		if minerExists {
+			l.byMiner[minerKey] = nextMiner
+		}
 		return false
 	}
 
@@ -103,18 +108,16 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 		return false
 	}
 
-	if !minerExists && len(l.byMiner) >= maxTelemetryMinerBuckets {
-		// Evict the oldest bucket so memory stays strictly O(maxTelemetryMinerBuckets).
-		var oldestKey string
-		var oldestTime time.Time
-		for k, v := range l.byMiner {
-			if oldestKey == "" || v.last.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.last
-			}
+	if !minerExists {
+		// O(1) FIFO ring eviction at capacity (zero map scans under mutex).
+		if l.ringFilled {
+			delete(l.byMiner, l.ring[l.ringCursor])
 		}
-		if oldestKey != "" {
-			delete(l.byMiner, oldestKey)
+		l.ring[l.ringCursor] = minerKey
+		l.ringCursor++
+		if l.ringCursor >= maxTelemetryMinerBuckets {
+			l.ringCursor = 0
+			l.ringFilled = true
 		}
 	}
 	l.byMiner[minerKey] = nextMiner

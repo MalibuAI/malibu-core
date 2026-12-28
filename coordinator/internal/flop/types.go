@@ -718,6 +718,7 @@ type BridgeProofPayload struct {
 	MinerSS58        string  `json:"miner_ss58"`
 	ChannelID        string  `json:"channel_id"`
 	SettleTx         string  `json:"settle_tx"`
+	Model            string  `json:"model,omitempty"`
 	FlopGN           float64 `json:"flop_gn"`
 	PromptTokens     int     `json:"prompt_tokens"`
 	CompletionTokens int     `json:"completion_tokens"`

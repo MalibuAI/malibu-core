@@ -25,6 +25,10 @@
 #       -> /_relay/*, /v1/stats/router.json, /v1/verify/models.json, /ws/provider
 #          -> UPSTREAM_ORIGIN_URL (mTLS client cert, non-gateway origin routes)
 #       -> any other path, every other /admin/* path included: 404
+#   Regional L4 SNI passthrough (sg.api.malibu.tech) -> Phala gateway -> caddy :443
+#       -> the @regional_gateway allowlist (inference, EHBP/attestation,
+#          API-key reads, /healthz, /privacy) -> gateway
+#       -> any other path: 404 (on both sites, Host must equal the SNI)
 #   Phala gateway (TLS terminated, PROXY v2)
 #     -> caddy-ops :8080 (the instance URL)
 #       -> /healthz and /admin/* -> gateway 172.30.250.3:9443
@@ -421,6 +425,9 @@ x-malibu-templates:
         grace_period 3720s
         servers :8443 {
             protocols h1 h2
+            # Host must equal the TLS SNI: a request for one site may not
+            # ride a TLS session opened for the other (421 otherwise).
+            strict_sni_host on
             listener_wrappers {
                 proxy_protocol {
                     timeout 5s
@@ -580,6 +587,53 @@ x-malibu-templates:
         import malibu_routes
     }
 
+    # Regional API site: a regional L4 SNI passthrough forwards it to the
+    # same listener, so TLS still ends here. Every buyer behind it shares one
+    # client IP at the gateway, so it forwards only an allowlist of
+    # inference, EHBP/attestation and API-key read paths; /auth, /account,
+    # sign-in, signup, demo, promos, checkout, seller, support, /admin and
+    # every path not listed are 404 here and stay on the main site.
+    (malibu_regional_routes) {
+        log {
+            output discard
+        }
+
+        header {
+            Strict-Transport-Security "max-age=31536000; includeSubDomains"
+            X-Content-Type-Options "nosniff"
+            Referrer-Policy "no-referrer"
+            Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"
+        }
+
+        @models_list {
+            method GET
+            path /v1/models
+        }
+        encode @models_list gzip
+
+        @regional_gateway {
+            path /v1/chat/completions /v1/messages /v1/messages/count_tokens /v1/responses /v1/audio/speech /v1/audio/transcriptions /v1/images/generations /v1/images/edits /v1/videos /v1/videos/* /v1/realtime /v1/swarm/completions /v1/swarm/batch/completions /v1/models /v1/balance /v1/usage /v1/activity /v1/receipts/* /v1/media/charges /v1/ehbp/keys /v1/ehbp/attestation /v1/ehbp/upstream-evidence/* /v1/.well-known/hpke-keys /.well-known/hpke-keys /healthz /privacy
+        }
+        handle @regional_gateway {
+            import gateway_upstream
+        }
+
+        handle {
+            header Content-Type application/json
+            respond `{"error":{"message":"Not Found","type":"invalid_request_error","code":"not_found"}}` 404
+        }
+    }
+
+    sg.api.malibu.tech:8443 {
+        tls {
+            issuer acme {
+                disable_http_challenge
+                alt_tlsalpn_port 8443
+            }
+        }
+        import malibu_regional_routes
+    }
+
   # Instance site of caddy-ops, up in both roles.
   ops_caddyfile: &ops_caddyfile_template |
     {
@@ -675,6 +729,7 @@ services:
         check ROUTER_BACKEND_BASE_URL "$${ROUTER_BACKEND_BASE_URL:-}" "$$url_re"
         check UPSTREAM_ORIGIN_URL "$${UPSTREAM_ORIGIN_URL:-}" "$$url_re"
         check TLS_DOMAIN "$${TLS_DOMAIN:-}" "$$domain_re"
+        case "$$(printf '%s' "$$TLS_DOMAIN" | tr 'A-Z' 'a-z')" in sg.api.malibu.tech) fail "TLS_DOMAIN must not be the regional API hostname" ;; esac
         check GATEWAY_WHOLESALE_ACCOUNT_IDS "$${GATEWAY_WHOLESALE_ACCOUNT_IDS:-}" "$$idlist_re"
         check GATEWAY_CONCURRENCY_EXEMPT_IDS "$${GATEWAY_CONCURRENCY_EXEMPT_IDS:-}" "$$idlist_re"
         check CAPACITY_MONTHLY_BUDGET_USD "$${CAPACITY_MONTHLY_BUDGET_USD:-}" "$$uint_re"

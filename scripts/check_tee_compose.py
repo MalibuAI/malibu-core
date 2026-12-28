@@ -306,6 +306,22 @@ while :; do
 done
 """]
 PROD_CADDY_OPS_COMMAND = ["caddy", "run", "--config", "/etc/caddy/Caddyfile.ops", "--adapter", "caddyfile"]
+# The whole environment of both prod Caddy services: Go's proxy settings
+# (HTTP_PROXY and the like) would send every proxied request, buyer
+# credentials included, through another host without touching a Caddyfile.
+PROD_CADDY_VOLUMES = ["prod-config:/etc/caddy:ro", "caddy-mtls:/etc/caddy-mtls:ro", "caddy-data:/var/lib/malibu-caddy-data"]
+PROD_CADDY_ENV = {"GOMEMLIMIT": "256MiB", "XDG_DATA_HOME": "/var/lib/malibu-caddy-data",
+                  "XDG_CONFIG_HOME": "/tmp/caddy-config"}
+PROD_CADDY_OPS_ENV = {"GOMEMLIMIT": "64MiB", "XDG_DATA_HOME": "/tmp/caddy-data", "XDG_CONFIG_HOME": "/tmp/caddy-config"}
+# Env names no prod service may set: they change where Go programs send
+# traffic or which CAs and runtime behaviour they trust.
+PROD_FORBIDDEN_ENV_RE = re.compile(r"(?i)^(?:.*_PROXY|PROXY|GODEBUG|SSL_CERT_(?:FILE|DIR)|GOFLAGS)$")
+# config-init writes the Caddyfiles Caddy runs, so its whole command is
+# pinned like the caddy commands: the route checks read the templates, and
+# an extra line here could append to the rendered file after they pass.
+# sha256 over the command list joined with NUL; after a reviewed change:
+#   python3 scripts/check_tee_compose.py --print-expected prod-config-init-hash
+PROD_CONFIG_INIT_COMMAND_SHA256 = "cd26f05d0a86ccbdca28ecce8f17c5b4921e75d3aae76874917656401fb72ffe"
 PROD_CADDY_OPS_IP = "172.30.250.5"
 STANDBY_CADDY_READY_WAIT = (
     f"trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://{STANDBY_NETNS_IP}:{GATEWAY_PORT}/healthz; "
@@ -480,7 +496,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "30982b719af117805f49698eb0ea0defbb338f69962e2c6a97013e187d9560bc"
+PROD_CANONICAL_SHA256 = "ac922d1e4f9b05981285fd0377a32342c80978c68f6102d1776168a3072cacbc"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -2027,6 +2043,17 @@ def check_prod_attested(services: dict[str, Any], prod_compose_text: str, sealed
     return errors
 
 
+def prod_config_init_sha256(services: Any) -> str:
+    """sha256 of the prod config-init command (list items joined with NUL)."""
+    try:
+        cmd = services["config-init"]["command"]
+    except (KeyError, TypeError):
+        return ""
+    if not isinstance(cmd, list):
+        return ""
+    return hashlib.sha256("\x00".join(str(x) for x in cmd).encode()).hexdigest()
+
+
 def prod_canonical_doc(doc: dict[str, Any], attested: bool) -> dict[str, Any]:
     """The prod document with the repin and cutover fields masked.
 
@@ -2150,7 +2177,71 @@ PROD_PUBLIC_ADMIN_MATCHERS: dict[str, list[list[str]]] = {
     ],
 }
 PROD_INSTANCE_MATCHER = [["path", "/healthz", "/admin/*"]]
+# The regional API site. A regional L4 SNI passthrough sends it to the same
+# :443, so TLS still ends in this CVM, but every buyer behind it reaches the
+# gateway with the proxy's one client IP. It forwards only this allowlist:
+# inference, EHBP/attestation and API-key reads. A gateway route added later
+# stays 404 here until it is listed, after checking that it keys no limit on
+# the client IP.
+PROD_REGIONAL_SITE = f"sg.api.malibu.tech:{PROD_HTTPS_INTERNAL_PORT}"
+PROD_REGIONAL_GATEWAY_PATHS = [
+    "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses", "/v1/audio/speech",
+    "/v1/audio/transcriptions", "/v1/images/generations", "/v1/images/edits", "/v1/videos", "/v1/videos/*",
+    "/v1/realtime", "/v1/swarm/completions", "/v1/swarm/batch/completions", "/v1/models", "/v1/balance",
+    "/v1/usage", "/v1/activity", "/v1/receipts/*", "/v1/media/charges", "/v1/ehbp/keys", "/v1/ehbp/attestation",
+    "/v1/ehbp/upstream-evidence/*", "/v1/.well-known/hpke-keys", "/.well-known/hpke-keys", "/healthz", "/privacy",
+]
+# Paths the regional site must answer 404 (checked by routing each one
+# through the committed matchers, first match wins, as Caddy orders
+# `handle` blocks with named matchers).
+PROD_REGIONAL_MUST_404 = (
+    "/auth/github/start", "/auth/demo-session", "/auth/api-keys", "/account", "/docs", "/admin/tickets",
+    "/admin/replication/status", "/admin/support/grants/credit", "/admin/kill-switch",
+    "/v1/auth/appattest/challenge", "/v1/auth/appattest/guest", "/v1/auth/appattest/link",
+    "/V1/Auth/AppAttest/Challenge", "/v1/auth/email/start", "/v1/auth/wallet/challenge", "/v1/auth/device/start",
+    "/v1/auth/apple/exchange", "/v1/signup/instant", "/v1/app/free-quota", "/v1/account/notifications",
+    "/v1/balance/account", "/v1/balance/stripe/checkout", "/v1/promos/claim", "/v1/promos/validate",
+    "/v1/plans/unlimited/checkout", "/v1/seller/auth/challenge", "/v1/seller/auth/keys",
+    "/v1/seller/reports/stolen-key", "/v1/affiliate/click", "/v1/feedback", "/v1/support/chat", "/v1/tickets",
+    "/v1/tickets/1", "/v1/webhooks/stripe", "/v1/notifications/unsubscribe", "/v1/pool/check", "/poolz",
+    "/v1/stats/router.json", "/v1/verify/models.json", "/_relay/x", "/ws/provider", "/metrics", "/readyz", "/",
+    "/v1/seller/discover", "/v1/seller/offers", "/v1/seller/payouts/withdraw", "/v1/flop/opt-out", "/v1/plans",
+    "/v1/keys", "/v1/payout/x", "/v1/stake", "/v1/creator/x", "/v1/affiliate/x", "/v1/status", "/v1/rate-card",
+    "/v1/chat/completions/", "/v1/balance/account", "/v1/balance/", "/internal/front-door",
+)
+PROD_REGIONAL_MUST_FORWARD = (
+    "/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/models", "/v1/balance",
+    "/v1/usage", "/v1/ehbp/attestation", "/v1/.well-known/hpke-keys", "/.well-known/hpke-keys",
+    "/healthz", "/privacy", "/v1/videos/abc", "/v1/receipts/abc",
+)
 PROD_GATEWAY_HANDLE = [(["import", "gateway_upstream"], None)]
+# The whole global options block of each prod Caddyfile, as parsed by
+# _parse_caddy_blocks. Caddy keeps the last of a repeated option, so a
+# required line alone is not enough: an added `fallback_policy ignore`
+# would drop the PROXY protocol client address for every request.
+_PROXY_PROTOCOL = (["proxy_protocol"], [(["timeout", "5s"], None), (["fallback_policy", "require"], None)])
+PROD_CADDY_GLOBAL = [
+    (["admin", "off"], None), (["persist_config", "off"], None), (["auto_https", "disable_redirects"], None),
+    (["https_port", str(PROD_HTTPS_INTERNAL_PORT)], None), (["grace_period", PROD_CADDY_GRACE_PERIOD], None),
+    (["servers", f":{PROD_HTTPS_INTERNAL_PORT}"], [
+        (["protocols", "h1", "h2"], None), (["strict_sni_host", "on"], None),
+        (["listener_wrappers"], [_PROXY_PROTOCOL, (["tls"], None)])]),
+]
+PROD_OPS_CADDY_GLOBAL = [
+    (["admin", "off"], None), (["persist_config", "off"], None), (["auto_https", "off"], None),
+    (["grace_period", "5s"], None),
+    (["servers", f":{PUBLISHED_PORT}"], [(["listener_wrappers"], [_PROXY_PROTOCOL])]),
+]
+# The only header_up lines of (gateway_upstream), in order.
+PROD_GATEWAY_HEADER_UP = [
+    ["header_up", "-X-MacProvider-Internal-Conv"],
+    ["header_up", "-X-MacProvider-Internal-Conv-Cache"],
+    ["header_up", "-X-MacProvider-Internal-Source"],
+    ["header_up", "-X-MacProvider-Internal-Wholesale"],
+    ["header_up", "X-Forwarded-For", "{remote_host}"],
+    ["header_up", "X-Real-IP", "{remote_host}"],
+    ["header_up", "X-Forwarded-Proto", "https"],
+]
 PROD_ROUTE_DIRECTIVES = {"log", "header", "encode", "handle"}
 PROD_HANDLE_DIRECTIVES = {"header", "respond", "reverse_proxy", "import"}
 # Never forwarded by name on any site matcher: they are reached through the
@@ -2163,33 +2254,114 @@ PROD_FORBIDDEN_ROUTE_STRINGS = (
 )
 
 
-def _parse_caddy_blocks(text: str) -> list[tuple[list[str], Any]]:
-    """Block structure of a Caddyfile as [(tokens, children|None)].
+def _go_space(ch: str) -> bool:
+    """Go's unicode.IsSpace, which Caddy's lexer uses: Python's isspace also
+    counts the ASCII separators 0x1C-0x1F, Go does not."""
+    return ch.isspace() and ch not in "\x1c\x1d\x1e\x1f"
 
-    Like parse_caddyfile, but keeps lines with quotes or backticks (the prod
-    template's header values and JSON bodies) as plain tokens: only the
-    nesting and the first tokens of each line are checked by the callers."""
+
+def _caddy_tokens(text: str) -> list[tuple[int, list[tuple[str, bool]]]]:
+    """Tokens of a Caddyfile per line as [(line, [(text, quoted)])], read the
+    way Caddy 2.11's lexer (caddyconfig/caddyfile/lexer.go) reads them: a
+    quote or backquote opens a string only at the start of a token, `\\`
+    escapes the next character outside backquotes, `#` starts a comment only
+    at the start of a token.
+
+    The route checks work on lines, so every construct that lets Caddy read
+    across lines differently is refused (ValueError): a quoted token that
+    spans lines, a `\\` line continuation, a heredoc, and a comment after
+    other tokens on its line."""
+    lines: dict[int, list[tuple[str, bool]]] = {}
+    i, n, line = 0, len(text), 1
+    while i < n:
+        val: list[str] = []
+        quoted = bt = escaped = comment = False
+        start = line
+        closed = False
+        while i < n:
+            ch = text[i]
+            i += 1
+            if not escaped and not bt and ch == "\\":
+                escaped = True
+                continue
+            if quoted or bt:
+                if quoted and escaped:
+                    if ch != '"':
+                        val.append("\\")
+                    escaped = False
+                elif (quoted and ch == '"') or (bt and ch == "`"):
+                    closed = True
+                    break
+                if ch == "\n":
+                    raise ValueError(f"line {start}: a quoted value must close on the same line")
+                val.append(ch)
+                continue
+            if _go_space(ch):
+                if ch == "\r":
+                    continue
+                if ch == "\n":
+                    if escaped:
+                        raise ValueError(f"line {line}: a line ending in a backslash continues it; not allowed")
+                    line += 1
+                    comment = False
+                if val:
+                    break
+                continue
+            if ch == "#" and not val:
+                if lines.get(line) and not comment:
+                    raise ValueError(f"line {line}: a comment must be on its own line")
+                comment = True
+            if comment:
+                continue
+            if not val:
+                start = line
+                if ch == '"':
+                    quoted = True
+                    continue
+                if ch == "`":
+                    bt = True
+                    continue
+            if escaped:
+                if ch != "<":
+                    val.append("\\")
+                escaped = False
+            val.append(ch)
+        if quoted or bt:
+            if not closed:
+                raise ValueError(f"line {start}: a quoted value must close on the same line")
+            lines.setdefault(start, []).append(("".join(val), True))
+            continue
+        if val:
+            tok = "".join(val)
+            if tok.startswith("<<") or tok.startswith("\\<<"):
+                raise ValueError(f"line {start}: heredocs are not allowed")
+            lines.setdefault(start, []).append((tok, False))
+    return sorted(lines.items())
+
+
+def _parse_caddy_blocks(text: str) -> list[tuple[list[str], Any]]:
+    """Block structure of a Caddyfile as [(tokens, children|None)], from
+    _caddy_tokens. A block opens with an unquoted `{` that ends its line and
+    closes with a line holding only an unquoted `}`; an unquoted `{` or `}`
+    anywhere else is refused. Quoted tokens keep their text without quotes."""
     root: list[tuple[list[str], Any]] = []
     stack = [root]
-    for raw in text.split("\n"):
-        line = raw.strip(" ")
-        if not line or line.startswith("#"):
-            continue
-        if line == "}":
+    for line, toks in _caddy_tokens(text):
+        if toks == [("}", False)]:
             if len(stack) == 1:
                 raise ValueError("unbalanced '}' in Caddyfile")
             stack.pop()
             continue
-        tokens = line.split()
-        if tokens[-1] == "{":
+        tokens = [t for t, _ in toks]
+        if any(not q and t in ("{", "}") for t, q in toks[:-1]) or toks[-1] == ("}", False):
+            raise ValueError(f"line {line}: unsupported Caddyfile line")
+        if toks[-1] == ("{", False):
             if len(tokens) == 1 and len(stack) > 1:
                 raise ValueError("a block needs a directive or matcher name before '{'")
             children: list[tuple[list[str], Any]] = []
             stack[-1].append((tokens[:-1], children))
             stack.append(children)
         else:
-            if "{" in tokens[:-1] or "}" in tokens:
-                raise ValueError(f"unsupported Caddyfile line: {line!r}")
             stack[-1].append((tokens, None))
     if len(stack) != 1:
         raise ValueError("unbalanced '{' in Caddyfile")
@@ -2241,6 +2413,8 @@ def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
             if head in matchers:
                 errors.append(f"{label}: matcher {head} is defined more than once")
             matchers[head] = lines
+            if not any(line[:1] == ["path"] for line in lines):
+                errors.append(f"{label}: matcher {head} needs a `path` line")
             for line in lines:
                 if line[0] not in ("path", "method") or len(line) < 2:
                     errors.append(f"{label}: matcher {head} may only use `path` and `method`, found {' '.join(line)!r}")
@@ -2273,6 +2447,9 @@ def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
             if inner[0] == "reverse_proxy" and (len(inner) != 2 or inner[1] == PROD_GATEWAY_UPSTREAM
                                                 or inner_children is None):
                 errors.append(f"{label}: a handle reaches the gateway only through `import gateway_upstream`")
+            elif inner[0] == "reverse_proxy" and inner[1] != "@@UPSTREAM_ORIGIN_URL@@":
+                errors.append(f"{label}: a handle may proxy only to @@UPSTREAM_ORIGIN_URL@@ (the gateway only "
+                              f"through `import gateway_upstream`), found {inner[1]!r}")
         to_gateway = any(inner[0] == "import" for inner, _ in children)
         if len(tokens) == 1:
             default_handles += 1
@@ -2315,6 +2492,14 @@ def _check_prod_caddyfile(label: str, caddyfile: str, want_top: list[str]) -> tu
     for tokens, _ in _walk(tree):
         if not tokens:
             continue
+        # Caddy fills {file.*}, {env.*} and {$VAR} from the container: no
+        # value may read files or the environment.
+        if any(m in tok for tok in tokens for m in ("{file.", "{env.", "{$")):
+            errors.append(f"{label}: {' '.join(tokens)!r}: file and environment placeholders are not allowed")
+        if tokens[0] in ("log_credentials", "client_ip_headers", "trusted_proxies_strict", "log_skip"):
+            errors.append(f"{label}: directive {tokens[0]!r} is not allowed")
+        if tokens[0] == "output" and tokens != ["output", "discard"]:
+            errors.append(f"{label}: logs may only `output discard`")
         if tokens[0] in ("path_regexp", "rewrite", "uri", "route", "handle_path", "try_files", "redir",
                          "not", "expression", "vars", "map", "invoke", "forward_auth", "trusted_proxies"):
             errors.append(f"{label}: directive {tokens[0]!r} is not allowed")
@@ -2334,30 +2519,127 @@ def _check_prod_caddyfile(label: str, caddyfile: str, want_top: list[str]) -> tu
         for header in ("X-Forwarded-For", "X-Real-IP"):
             if [t for t, _ in rp_body if t[:2] == ["header_up", header]] != [["header_up", header, "{remote_host}"]]:
                 errors.append(f"{label}: (gateway_upstream) must contain exactly `header_up {header} {{remote_host}}`")
+        # Header names are case-insensitive and header_up takes +/- prefixes
+        # and replace forms, so pin the whole header_up set, not single names.
+        if [t for t, _ in rp_body if t[:1] == ["header_up"]] != PROD_GATEWAY_HEADER_UP:
+            errors.append(f"{label}: (gateway_upstream) header_up lines must be exactly {PROD_GATEWAY_HEADER_UP}")
     gateway_proxies = [t for t, _ in _walk(tree) if t[:1] == ["reverse_proxy"] and PROD_GATEWAY_UPSTREAM in t]
     if len(gateway_proxies) != 1:
         errors.append(f"{label}: the gateway upstream must appear once, in (gateway_upstream); found {len(gateway_proxies)}")
     return top, errors
 
 
+def _caddy_path_match(pattern: str, path: str) -> bool:
+    """Caddy's `path` matcher for the forms the prod templates use: exact,
+    `prefix*`, `*suffix` and `*substring*`, compared case-insensitively."""
+    p, q = pattern.lower(), path.lower()
+    if p == "*":
+        return True
+    if p.startswith("*") and p.endswith("*") and len(p) > 1:
+        return p[1:-1] in q
+    if p.startswith("*"):
+        return q.endswith(p[1:])
+    if p.endswith("*"):
+        return q.startswith(p[:-1])
+    return p == q
+
+
+def _route_path(body: list[tuple[list[str], Any]], path: str, method: str = "GET") -> str | None:
+    """Which `handle` of a route block takes a request: the matcher name, ""
+    for the catch-all, None when nothing matches. Named-matcher handles run in
+    file order, the catch-all last."""
+    matchers = {t[0]: _matcher_lines(t, c) or [] for t, c in body if t and t[0].startswith("@")}
+    for tokens, _ in body:
+        if tokens[:1] != ["handle"]:
+            continue
+        if len(tokens) == 1:
+            return ""
+        lines = matchers.get(tokens[1], [])
+        if lines and all(
+            any(_caddy_path_match(a, path) for a in line[1:]) if line[0] == "path"
+            else method.upper() in (a.upper() for a in line[1:])
+            for line in lines
+        ):
+            return tokens[1]
+    return None
+
+
+def check_prod_regional_routes(label: str, routes: list[tuple[list[str], Any]]) -> list[str]:
+    """The regional site's routes: only the @regional_gateway allowlist
+    reaches the gateway, everything else is the 404 catch-all."""
+    errors = _check_prod_route_block(label, routes, {})
+    named = {t[0]: _matcher_lines(t, c) for t, c in routes if t and t[0].startswith("@")}
+    if named.get("@regional_gateway") != [["path", *PROD_REGIONAL_GATEWAY_PATHS]]:
+        errors.append(f"{label}: @regional_gateway must be exactly `path {' '.join(PROD_REGIONAL_GATEWAY_PATHS)}`")
+    if set(named) - {"@regional_gateway", "@models_list"}:
+        errors.append(f"{label}: only @models_list and @regional_gateway may be defined, found {sorted(named)}")
+    to_gateway = [t[1:] for t, c in routes if t[:1] == ["handle"] and c == PROD_GATEWAY_HANDLE]
+    if to_gateway != [["@regional_gateway"]]:
+        errors.append(f"{label}: only @regional_gateway may reach the gateway, found {to_gateway}")
+    if any(t[:1] == ["reverse_proxy"] for t, _ in _walk(routes)):
+        errors.append(f"{label}: the regional site may not proxy anywhere but through gateway_upstream")
+    if any(t[:1] == ["import"] and t != ["import", "gateway_upstream"] for t, _ in _walk(routes)):
+        errors.append(f"{label}: the regional site may import only gateway_upstream")
+    handles = [t[1] if len(t) > 1 else "" for t, _ in routes if t[:1] == ["handle"]]
+    if handles != ["@regional_gateway", ""]:
+        errors.append(f"{label}: handles must be exactly @regional_gateway, then the 404 catch-all")
+    for path in PROD_REGIONAL_MUST_404:
+        for method in ("GET", "POST"):
+            if _route_path(routes, path, method) == "@regional_gateway":
+                errors.append(f"{label}: {method} {path} reaches the gateway; it must answer 404")
+    for path in PROD_REGIONAL_MUST_FORWARD:
+        if _route_path(routes, path) != "@regional_gateway":
+            errors.append(f"{label}: GET {path} must reach the gateway")
+    return errors
+
+
+def _strict_sni_host_on(caddyfile: str) -> bool:
+    """The global `servers :PROD_HTTPS_INTERNAL_PORT` block sets strict_sni_host on."""
+    try:
+        tree = _parse_caddy_blocks(caddyfile)
+    except ValueError:
+        return False
+    glob = [c for t, c in tree if t == [] and c is not None]
+    if len(glob) != 1:
+        return False
+    servers = [c for t, c in glob[0] if t == ["servers", f":{PROD_HTTPS_INTERNAL_PORT}"] and c is not None]
+    return len(servers) == 1 and [t for t, _ in servers[0] if t[:1] == ["strict_sni_host"]] == [["strict_sni_host", "on"]]
+
+
 def check_prod_caddy_routes(caddyfile: str, ops_caddyfile: str) -> list[str]:
     """Literal route rules for the two prod Caddyfile templates.
 
     The public TLS site forwards PROD_PUBLIC_GATEWAY_PATHS and the three
-    PROD_PUBLIC_ADMIN_MATCHERS to the gateway; the caddy-ops site (:8080)
-    forwards /healthz and /admin/* only; everything else is 404 on both."""
+    PROD_PUBLIC_ADMIN_MATCHERS to the gateway; the regional site forwards
+    the PROD_REGIONAL_GATEWAY_PATHS allowlist; the caddy-ops site (:8080)
+    forwards /healthz and /admin/* only; everything else is 404 on all
+    three. The TLS listener requires Host to equal the SNI."""
     label = "docker-compose.prod.yaml: Caddyfile"
     ops_label = "docker-compose.prod.yaml: ops Caddyfile"
     tls_site = f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT}"
     instance_site = f"http://:{PUBLISHED_PORT}"
-    top, errors = _check_prod_caddyfile(label, caddyfile, ["(gateway_upstream)", "(malibu_routes)", tls_site])
+    top, errors = _check_prod_caddyfile(label, caddyfile, ["(gateway_upstream)", "(malibu_routes)", tls_site,
+                                                           "(malibu_regional_routes)", PROD_REGIONAL_SITE])
     ops_top, ops_errors = _check_prod_caddyfile(ops_label, ops_caddyfile, ["(gateway_upstream)", instance_site])
     errors += ops_errors
+    if not _strict_sni_host_on(caddyfile):
+        errors.append(f"{label}: the global `servers :{PROD_HTTPS_INTERNAL_PORT}` block must set `strict_sni_host on`")
+    for lbl, text, want in ((label, caddyfile, PROD_CADDY_GLOBAL), (ops_label, ops_caddyfile, PROD_OPS_CADDY_GLOBAL)):
+        try:
+            glob = [c for t, c in _parse_caddy_blocks(text) if t == []]
+        except ValueError:
+            glob = []
+        if glob != [want]:
+            errors.append(f"{lbl}: the global options block must be exactly {want}")
     if top is None or ops_top is None:
         return errors
     imports = [t for body in top.values() for t, _ in _walk(body) if t[:1] == ["import"]]
     if sorted(t[1:] for t in imports).count(["malibu_routes"]) != 1 or any(len(t) != 2 for t in imports):
         errors.append(f"{label}: malibu_routes must be imported exactly once, by the TLS site")
+    if sorted(t[1:] for t in imports).count(["malibu_regional_routes"]) != 1:
+        errors.append(f"{label}: malibu_regional_routes must be imported exactly once, by the regional site")
+    if any(t[:1] == ["import"] and t[1:] != ["gateway_upstream"] for t, _ in _walk(top["(malibu_routes)"])):
+        errors.append(f"{label}: (malibu_routes) may import only gateway_upstream")
 
     routes = top["(malibu_routes)"]
     errors += _check_prod_route_block(f"{label}: (malibu_routes)", routes, PROD_PUBLIC_ADMIN_MATCHERS)
@@ -2374,6 +2656,14 @@ def check_prod_caddy_routes(caddyfile: str, ops_caddyfile: str) -> list[str]:
     tls_body = top[tls_site]
     if [t for t, _ in tls_body] != [["tls"], ["import", "malibu_routes"]]:
         errors.append(f"{label}: the TLS site must hold exactly `tls {{...}}` and `import malibu_routes`")
+    if tls_body and tls_body[0][0] == ["tls"]:
+        want_tls = tls_body[0][1]
+        regional_body = top[PROD_REGIONAL_SITE]
+        if [t for t, _ in regional_body] != [["tls"], ["import", "malibu_regional_routes"]] \
+                or regional_body[0][1] != want_tls:
+            errors.append(f"{label}: the regional site must hold exactly the TLS site's `tls {{...}}` and "
+                          "`import malibu_regional_routes`")
+    errors += check_prod_regional_routes(f"{label}: (malibu_regional_routes)", top["(malibu_regional_routes)"])
 
     label = ops_label
     instance = ops_top[instance_site]
@@ -2462,6 +2752,18 @@ def check_prod(
     if services["caddy"].get("depends_on") != PROD_CADDY_DEPENDS_ON:
         errors.append(f"docker-compose.prod.yaml: caddy: depends_on must be exactly {PROD_CADDY_DEPENDS_ON} "
                       "(compose stops caddy before the gateway)")
+    if _env(services["caddy"]) != PROD_CADDY_ENV:
+        errors.append(f"docker-compose.prod.yaml: caddy: environment must be exactly {PROD_CADDY_ENV}")
+    if _env(services["caddy-ops"]) != PROD_CADDY_OPS_ENV:
+        errors.append(f"docker-compose.prod.yaml: caddy-ops: environment must be exactly {PROD_CADDY_OPS_ENV}")
+    for svc_name, svc in services.items():
+        bad_env = sorted(k for k in _env(svc) if PROD_FORBIDDEN_ENV_RE.match(k)) if isinstance(svc, dict) else []
+        if bad_env:
+            errors.append(f"docker-compose.prod.yaml: {svc_name}: environment may not set {bad_env}")
+    if prod_config_init_sha256(services) != PROD_CONFIG_INIT_COMMAND_SHA256:
+        errors.append("docker-compose.prod.yaml: config-init: command differs from the reviewed one "
+                      f"(PROD_CONFIG_INIT_COMMAND_SHA256 {PROD_CONFIG_INIT_COMMAND_SHA256}); update it with "
+                      "--print-expected prod-config-init-hash after review")
     if services["caddy-ops"].get("command") != PROD_CADDY_OPS_COMMAND:
         errors.append(f"docker-compose.prod.yaml: caddy-ops: command must be exactly {PROD_CADDY_OPS_COMMAND}")
     if services["caddy-ops"].get("depends_on") != PROD_CADDY_OPS_DEPENDS_ON:
@@ -2551,6 +2853,23 @@ def check_prod(
         errors.append(f"docker-compose.prod.yaml: caddy-ops: networks must be {EDGE} at {PROD_CADDY_OPS_IP}")
     if (services["caddy-ops"].get("volumes") or []) != ["prod-config:/etc/caddy:ro"]:
         errors.append("docker-compose.prod.yaml: caddy-ops must mount only prod-config:/etc/caddy:ro (no certificates or keys)")
+    # The gateway trusts X-Real-IP only from these two addresses
+    # (proxy.trusted_cidrs): caddy elsewhere would make every buyer appear
+    # as Caddy's own address.
+    if services["caddy"].get("networks") != {EDGE: {"ipv4_address": CADDY_IP}}:
+        errors.append(f"docker-compose.prod.yaml: caddy: networks must be {EDGE} at {CADDY_IP}")
+    want_cidrs = f"\n  trusted_cidrs:\n    - {CADDY_IP}/32\n    - {PROD_CADDY_OPS_IP}/32\n\n"
+    gw_text = (prod_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
+    if gw_text.count("trusted_cidrs:") != 1 or want_cidrs not in gw_text:
+        errors.append(f"docker-compose.prod.yaml: gateway_yaml proxy.trusted_cidrs must be exactly "
+                      f"[{CADDY_IP}/32, {PROD_CADDY_OPS_IP}/32]")
+    if (services["caddy"].get("volumes") or []) != PROD_CADDY_VOLUMES:
+        errors.append(f"docker-compose.prod.yaml: caddy: volumes must be exactly {PROD_CADDY_VOLUMES}")
+    for name, tmpfs in (("caddy", "/tmp:rw,noexec,nosuid,nodev,size=16m"), ("caddy-ops", "/tmp:rw,noexec,nosuid,nodev,size=4m")):
+        if services[name].get("security_opt") != ["no-new-privileges:true"]:
+            errors.append(f"docker-compose.prod.yaml: {name}: security_opt must be exactly ['no-new-privileges:true']")
+        if services[name].get("tmpfs") != [tmpfs]:
+            errors.append(f"docker-compose.prod.yaml: {name}: tmpfs must be exactly [{tmpfs!r}]")
     if _env(services["caddy"]).get("XDG_DATA_HOME") != "/var/lib/malibu-caddy-data":
         errors.append("docker-compose.prod.yaml: caddy: XDG_DATA_HOME must be '/var/lib/malibu-caddy-data'")
     if services["netns"].get("ports") != [f"{PEER_PORT}:{PEER_PORT}"]:
@@ -2645,6 +2964,10 @@ def check_prod(
     ci_cmd = " ".join(str(x) for x in (ci_svc.get("command") or [])) if isinstance(ci_svc.get("command"), list) else str(ci_svc.get("command") or "")
     if "$$GATEWAY_YAML_TEMPLATE" not in ci_cmd or "/gateway.yaml" not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must render GATEWAY_YAML_TEMPLATE to gateway.yaml")
+    regional_guard = ('case "$$(printf \'%s\' "$$TLS_DOMAIN" | tr \'A-Z\' \'a-z\')" in '
+                      f'{PROD_REGIONAL_SITE.split(":")[0]}) fail "TLS_DOMAIN must not be the regional API hostname" ;; esac')
+    if regional_guard not in ci_cmd:
+        errors.append("docker-compose.prod.yaml: config-init must refuse a TLS_DOMAIN equal to the regional hostname")
     mtls_chmods = re.findall(r'chmod\s+([0-7]{3,4})\s+"?\$\$mtls/', ci_cmd)
     if mtls_chmods != ["0444"] or 'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"' not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must write caddy-mtls creds with mode 0444 for nonroot caddy")
@@ -2671,6 +2994,7 @@ def check_prod(
         f"https_port {PROD_HTTPS_INTERNAL_PORT}",
         f"servers :{PROD_HTTPS_INTERNAL_PORT} {{",
         f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT} {{",
+        f"{PROD_REGIONAL_SITE} {{",
         f"alt_tlsalpn_port {PROD_HTTPS_INTERNAL_PORT}",
         "disable_http_challenge",
         "fallback_policy require",
@@ -3326,7 +3650,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--print-expected",
-        choices=("pre-launch", "pre-launch-registry-login", "hash", "canonical-compose", "prod-hash", "standby-hash"),
+        choices=("pre-launch", "pre-launch-registry-login", "hash", "canonical-compose", "prod-hash", "standby-hash",
+                 "prod-config-init-hash"),
         help="print the regenerated pre-launch.sh (redirect it into deploy/tee/pre-launch.sh), its "
         "registry-login variant (attested-upstream prod only), the profile hash lines to paste after a "
         "seccomp profile change, or PROD_CANONICAL_SHA256 for the current prod file, then exit",
@@ -3339,6 +3664,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_expected == "prod-hash":
         prod_doc = yaml.load(read_regular(args.prod_compose).decode(), Loader=_NoDupSafeLoader)
         print(prod_canonical_sha256(prod_doc, prod_is_attested(prod_doc.get("services"))))
+        return 0
+    if args.print_expected == "prod-config-init-hash":
+        prod_doc = yaml.load(read_regular(args.prod_compose).decode(), Loader=_NoDupSafeLoader)
+        print(prod_config_init_sha256(prod_doc.get("services")))
         return 0
     if args.print_expected == "standby-hash":
         standby_doc = yaml.load(read_regular(args.standby_compose).decode(), Loader=_NoDupSafeLoader)

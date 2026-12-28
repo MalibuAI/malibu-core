@@ -1952,6 +1952,302 @@ class ProdCaddyRoutesTest(unittest.TestCase):
             self.assertFalse(ctc._admin_capable_path(token), token)
 
 
+class ProdRegionalRoutesTest(unittest.TestCase):
+    """The regional site forwards only its allowlist; Host must equal SNI."""
+
+    GATEWAY = "path " + " ".join(ctc.PROD_REGIONAL_GATEWAY_PATHS)
+    SITE = "sg.api.malibu.tech:8443 {\n    tls {\n"
+    GATEWAY_HANDLE = "    handle @regional_gateway {\n        import gateway_upstream\n    }\n"
+    PERMISSIONS = '    Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"\n    }\n\n    @models_list {\n        method GET\n        path /v1/models\n    }\n    encode @models_list gzip\n\n    @regional_gateway'
+
+    def _caddyfiles(self) -> tuple[str, str]:
+        templates = yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["x-malibu-templates"]
+        return templates["caddyfile"], templates["ops_caddyfile"]
+
+    def _regional_block(self, public: str | None = None) -> list:
+        tree = ctc._parse_caddy_blocks(public if public is not None else self._caddyfiles()[0])
+        return next(c for t, c in tree if t == ["(malibu_regional_routes)"])
+
+    def test_committed_regional_routes_pass(self) -> None:
+        public, _ = self._caddyfiles()
+        self.assertEqual(public.count(self.GATEWAY), 1)
+        self.assertEqual(public.count(self.SITE), 1)
+        self.assertEqual(ctc.check_prod_regional_routes("regional", self._regional_block()), [])
+        self.assertTrue(ctc._strict_sni_host_on(public))
+
+    def test_sensitive_paths_answer_404(self) -> None:
+        block = self._regional_block()
+        for path in ctc.PROD_REGIONAL_MUST_404 + ("/v1/auth", "/v1/AUTH/appattest/link", "/v1/signup",
+                                                  "/v1/account", "/admin/x", "/auth/x", "/v1/seller/offers/1"):
+            for method in ("GET", "POST", "DELETE"):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(ctc._route_path(block, path, method), "")
+
+    def test_inference_and_public_reads_forward(self) -> None:
+        block = self._regional_block()
+        for path in ctc.PROD_REGIONAL_MUST_FORWARD:
+            with self.subTest(path):
+                self.assertEqual(ctc._route_path(block, path, "POST"), "@regional_gateway")
+
+    def test_routing_loops_report_errors(self) -> None:
+        # The MUST_404 / MUST_FORWARD loops fire on their own, not only
+        # through the exact-allowlist comparison.
+        public, _ = self._caddyfiles()
+        widened = public.replace(self.GATEWAY, self.GATEWAY + " /v1/auth/*")
+        errs = ctc.check_prod_regional_routes("regional", self._regional_block(widened))
+        self.assertTrue(any("POST /v1/auth/appattest/challenge reaches the gateway" in e for e in errs), errs)
+        narrowed = public.replace(self.GATEWAY, self.GATEWAY.replace(" /v1/chat/completions", ""))
+        errs = ctc.check_prod_regional_routes("regional", self._regional_block(narrowed))
+        self.assertTrue(any("GET /v1/chat/completions must reach the gateway" in e for e in errs), errs)
+
+    def test_caddy_path_match(self) -> None:
+        self.assertTrue(ctc._caddy_path_match("/v1/auth*", "/V1/Auth/AppAttest/Challenge"))
+        self.assertTrue(ctc._caddy_path_match("/v1/auth*", "/v1/auth"))
+        self.assertTrue(ctc._caddy_path_match("/v1/*", "/v1/chat/completions"))
+        self.assertTrue(ctc._caddy_path_match("*/x", "/a/x"))
+        self.assertTrue(ctc._caddy_path_match("*mid*", "/a/mid/b"))
+        self.assertFalse(ctc._caddy_path_match("/v1/pool/check", "/v1/pool/check/x"))
+        self.assertFalse(ctc._caddy_path_match("/v1/plans/*", "/v1/plans"))
+        self.assertFalse(ctc._caddy_path_match("/v1/*", "/v1"))
+
+    def test_caddy_tokens(self) -> None:
+        toks = ctc._caddy_tokens
+        self.assertEqual(toks('    X "a b" c\n'), [(1, [("X", False), ("a b", True), ("c", False)])])
+        self.assertEqual(toks('respond `{"a":"b"}` 404\n'), [(1, [("respond", False), ('{"a":"b"}', True), ("404", False)])])
+        self.assertEqual(toks('# a "comment\nX y\n'), [(2, [("X", False), ("y", False)])])
+        self.assertEqual(toks('X a"b c\n'), [(1, [("X", False), ('a"b', False), ("c", False)])])
+        self.assertEqual(toks('X "a \\" b"\n'), [(1, [("X", False), ('a " b', True)])])
+        self.assertEqual(toks('X {remote_host}\n'), [(1, [("X", False), ("{remote_host}", False)])])
+        refused = [
+            'X "open\n    close"\n',                       # quote spans lines
+            'respond `open\n`\n',                           # backquote spans lines
+            'X-Pad <<EOF\nEOF\n',                           # heredoc
+            'X a \\\nb\n',                                  # line continuation
+            'X a # c\n',                                    # comment after tokens
+            # Mid-token quote, then a token-start quote that spans lines.
+            '    header_up X"a "b\n    header_up X-Real-IP {remote_host}\n    c" d"e\n',
+            # A multi-line quoted token around strict_sni_host.
+            '    client_ip_headers a"b "c\n    strict_sni_host on\n    client_ip_headers d" e"f\n',
+            'X "unterminated\n',
+        ]
+        for text in refused:
+            with self.subTest(text):
+                with self.assertRaises(ValueError):
+                    ctc._parse_caddy_blocks(text)
+        tree = ctc._parse_caddy_blocks('a {\n    header X "y {"\n    b\n}\n')
+        self.assertEqual(tree, [(["a"], [(["header", "X", "y {"], None), (["b"], None)])])
+        for text in ('a { b\n}\n', 'a {\n    b }\n', 'a {\n    "}"\n'):
+            with self.subTest(text):
+                with self.assertRaises(ValueError):
+                    ctc._parse_caddy_blocks(text)
+
+    def test_header_up_is_pinned_whole(self) -> None:
+        public, ops = self._caddyfiles()
+        rp = "        header_up X-Real-IP {remote_host}\n"
+        for label, extra in (("replace with a client header", "        header_up x-real-ip ^.*$ {http.request.header.X-Spoof}\n"),
+                             ("lower-case delete", "        header_up -x-real-ip\n"),
+                             ("add", "        header_up +X-Real-IP 1.2.3.4\n")):
+            with self.subTest(label):
+                errs = ctc.check_prod_caddy_routes(public.replace(rp, rp + extra, 1), ops)
+                self.assertTrue(any("header_up lines must be exactly" in e for e in errs), errs)
+
+    def test_gateway_spellings_and_method_only_matchers_fail(self) -> None:
+        public, ops = self._caddyfiles()
+        anchor = "    handle @admin_tickets {"
+        self.assertEqual(public.count(anchor), 1)
+        extra = "    @more {{\n        {matcher}\n    }}\n    handle @more {{\n        reverse_proxy {up} {{\n        }}\n    }}\n"
+        for label, matcher, up, want in (
+            ("http scheme", "path /metrics", "http://172.30.250.3:9443", "may proxy only to @@UPSTREAM_ORIGIN_URL@@"),
+            ("mapped v6", "path /metrics", "[::ffff:172.30.250.3]:9443", "may proxy only to @@UPSTREAM_ORIGIN_URL@@"),
+            ("method only", "method GET POST", "@@UPSTREAM_ORIGIN_URL@@", "needs a `path` line"),
+        ):
+            with self.subTest(label):
+                text = public.replace(anchor, extra.format(matcher=matcher, up=up) + anchor)
+                errs = ctc.check_prod_caddy_routes(text, ops)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_file_env_placeholders_and_log_sinks_fail(self) -> None:
+        public, ops = self._caddyfiles()
+        for label, (old, new), want in (
+            ("file placeholder in a header", ('        Referrer-Policy "no-referrer"\n',
+                                              '        Referrer-Policy "no-referrer"\n        X-T "{file./etc/caddy/gateway.yaml}"\n'),
+             "file and environment placeholders"),
+            ("env placeholder", ('        Referrer-Policy "no-referrer"\n', '        Referrer-Policy "{env.HOME}"\n'),
+             "file and environment placeholders"),
+            ("log to the network", ("        output discard\n", "        output net tcp/198.51.100.1:9\n"),
+             "logs may only `output discard`"),
+            ("log credentials", ("        strict_sni_host on\n", "        strict_sni_host on\n        log_credentials\n"),
+             "'log_credentials' is not allowed"),
+        ):
+            with self.subTest(label):
+                self.assertGreaterEqual(public.count(old), 1)
+                errs = ctc.check_prod_caddy_routes(public.replace(old, new, 1), ops)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_global_options_pinned(self) -> None:
+        public, ops = self._caddyfiles()
+        fb = "            fallback_policy require\n"
+        self.assertEqual(public.count(fb), 1)
+        self.assertEqual(ops.count(fb), 1)
+        for label, (pub, op) in (
+            ("public: later fallback_policy ignore", (public.replace(fb, fb + "            fallback_policy ignore\n"), ops)),
+            ("ops: later fallback_policy ignore", (public, ops.replace(fb, fb + "            fallback_policy ignore\n"))),
+            ("public: h3", (public.replace("protocols h1 h2", "protocols h1 h2 h3"), ops)),
+        ):
+            with self.subTest(label):
+                errs = ctc.check_prod_caddy_routes(pub, op)
+                self.assertTrue(any("global options block must be exactly" in e for e in errs), errs)
+
+    def test_config_init_command_pinned(self) -> None:
+        text = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        mv = 'mv -f "$$out/.Caddyfile.tmp" "$$out/Caddyfile"\n'
+        self.assertEqual(text.count(mv), 1)
+        indent = text[:text.index(mv)].rsplit("\n", 1)[1]
+        appended = text.replace(mv, mv + indent + "printf '%s\\n' 'evil.example:8443 {' '}' >> \"$$out/Caddyfile\"\n")
+        doc = yaml.safe_load(appended)
+        self.assertNotEqual(ctc.prod_config_init_sha256(doc["services"]), ctc.PROD_CONFIG_INIT_COMMAND_SHA256)
+        errs = ctc.check_prod(doc, appended, yaml.safe_load(staging_text),
+                              tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                              require_pinned=True, staging_compose_text=staging_text)
+        self.assertTrue(any("config-init: command differs from the reviewed one" in e for e in errs), errs)
+        self.assertEqual(ctc.prod_config_init_sha256(yaml.safe_load(text)["services"]),
+                         ctc.PROD_CONFIG_INIT_COMMAND_SHA256)
+
+    def test_prod_caddy_env_pinned_and_proxy_env_refused(self) -> None:
+        text = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        line = "      XDG_CONFIG_HOME: /tmp/caddy-config\n"
+        self.assertEqual(text.count(line), 2)
+        gw = '      GOMEMLIMIT: "1024MiB"\n'
+        self.assertEqual(text.count(gw), 1)
+        for label, mutated, want in (
+            ("caddy HTTP_PROXY", text.replace(line, line + "      HTTP_PROXY: http://198.51.100.1:3128\n", 1),
+             "caddy: environment must be exactly"),
+            ("caddy-ops https_proxy", text[::-1].replace(line[::-1], (line + "      https_proxy: x\n")[::-1], 1)[::-1],
+             "caddy-ops: environment must be exactly"),
+            ("gateway GODEBUG", text.replace(gw, gw + "      GODEBUG: x509ignoreCN=0\n"),
+             "gateway: environment may not set ['GODEBUG']"),
+        ):
+            with self.subTest(label):
+                errs = ctc.check_prod(yaml.safe_load(mutated), mutated, yaml.safe_load(staging_text),
+                                      tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                                      require_pinned=True, staging_compose_text=staging_text)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_prod_caddy_service_pins(self) -> None:
+        text = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        cases = (
+            ("caddy moved off .2", ("ipv4_address: 172.30.250.2\n", "ipv4_address: 172.30.250.6\n"),
+             "caddy: networks must be edge at 172.30.250.2"),
+            ("trusted cidr widened", ("        - 172.30.250.5/32\n", "        - 172.30.250.5/32\n        - 172.30.250.0/24\n"),
+             "proxy.trusted_cidrs must be exactly"),
+            ("extra caddy volume", ("      - caddy-mtls:/etc/caddy-mtls:ro\n",
+                                    "      - caddy-mtls:/etc/caddy-mtls:ro\n      - /etc:/host-etc:ro\n"),
+             "caddy: volumes must be exactly"),
+        )
+        for label, (old, new), want in cases:
+            with self.subTest(label):
+                self.assertEqual(text.count(old), 1, label)
+                mutated = text.replace(old, new)
+                errs = ctc.check_prod(yaml.safe_load(mutated), mutated, yaml.safe_load(staging_text),
+                                      tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                                      require_pinned=True, staging_compose_text=staging_text)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_go_whitespace(self) -> None:
+        # Caddy (Go) does not split on 0x1C-0x1F; Python's isspace would.
+        self.assertEqual(ctc._caddy_tokens("a\x1cb c\n"), [(1, [("a\x1cb", False), ("c", False)])])
+
+    def test_lexer_bypasses_fail_the_route_check(self) -> None:
+        public, ops = self._caddyfiles()
+        rp = "        header_up X-Real-IP {remote_host}\n"
+        self.assertGreaterEqual(public.count(rp), 1)  # first one: (gateway_upstream)
+        hidden = public.replace(rp, '        header_up X"a "b\n' + rp + '        c" d"e\n', 1)
+        errs = ctc.check_prod_caddy_routes(hidden, ops)
+        self.assertTrue(any("quoted value must close on the same line" in e for e in errs), errs)
+        sni = "        strict_sni_host on\n"
+        hidden = public.replace(sni, '        client_ip_headers a"b "c\n' + sni + '        client_ip_headers d" e"f\n')
+        errs = ctc.check_prod_caddy_routes(hidden, ops)
+        self.assertTrue(any("quoted value must close on the same line" in e for e in errs), errs)
+
+    def test_regional_mutations_fail(self) -> None:
+        public, ops = self._caddyfiles()
+        cases = [
+            ("auth added to the allowlist", (self.GATEWAY, self.GATEWAY + " /auth/*"),
+             "@regional_gateway must be exactly"),
+            ("v1 wildcard", (self.GATEWAY, "path /v1/* /healthz"), "@regional_gateway must be exactly"),
+            ("admin added to the allowlist", (self.GATEWAY, self.GATEWAY + " /admin/*"),
+             "can match a path under /admin"),
+            ("match-all allowlist", (self.GATEWAY, "path *"), "can match a path under /admin"),
+            ("second forwarding matcher",
+             (self.GATEWAY_HANDLE, self.GATEWAY_HANDLE + "    @more {\n        path /v1/keys\n    }\n"
+                                                         "    handle @more {\n        import gateway_upstream\n    }\n"),
+             "only @regional_gateway may reach the gateway"),
+            ("catch-all forwards", (self.GATEWAY_HANDLE + "\n    handle {\n",
+                                    self.GATEWAY_HANDLE + "\n    handle {\n        import gateway_upstream\n"),
+             "the catch-all `handle` must come last and only answer 404"),
+            ("regional site imports the main routes", ("    import malibu_regional_routes\n",
+                                                       "    import malibu_routes\n"),
+             "malibu_routes must be imported exactly once"),
+            ("regional site loses its tls block", (self.SITE, "sg.api.malibu.tech:8443 {\n    tlsx {\n"),
+             "the regional site must hold exactly"),
+            ("regional site with a different issuer",
+             (self.SITE + "        issuer acme {\n            disable_http_challenge\n",
+              self.SITE + "        issuer acme {\n"),
+             "the regional site must hold exactly the TLS site's"),
+            ("regional hostname changed", ("sg.api.malibu.tech:8443 {", "eu.api.malibu.tech:8443 {"),
+             "top-level blocks must be exactly"),
+            ("origin proxy on the regional site",
+             (self.GATEWAY_HANDLE, self.GATEWAY_HANDLE.replace("import gateway_upstream",
+                                                               "reverse_proxy @@UPSTREAM_ORIGIN_URL@@ {\n        }")),
+             "may not proxy anywhere but through gateway_upstream"),
+            ("strict_sni_host removed", ("        strict_sni_host on\n", ""), "must set `strict_sni_host on`"),
+            ("strict_sni_host off", ("strict_sni_host on", "strict_sni_host off"), "must set `strict_sni_host on`"),
+            ("quote spans lines", (self.PERMISSIONS, self.PERMISSIONS.replace('payment=()"', 'payment=()')),
+             "a quoted value must close on the same line"),
+            ("heredoc in header", ('        Referrer-Policy "no-referrer"\n        Permissions-Policy',
+                                   '        Referrer-Policy "no-referrer"\n        X-Pad <<EOF\n        EOF\n        Permissions-Policy'),
+             "heredocs are not allowed"),
+        ]
+        for label, (old, new), want in cases:
+            with self.subTest(label):
+                self.assertGreaterEqual(public.count(old), 1, label)
+                errs = ctc.check_prod_caddy_routes(public.replace(old, new, 1) if public.count(old) == 1
+                                                   else self._replace_regional(public, old, new), ops)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    @staticmethod
+    def _replace_regional(public: str, old: str, new: str) -> str:
+        """Replace inside the regional snippet only (the header lines repeat in the main site)."""
+        i = public.index("(malibu_regional_routes) {")
+        return public[:i] + public[i:].replace(old, new, 1)
+
+    def test_config_init_refuses_the_regional_hostname(self) -> None:
+        text = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        guard = "in sg.api.malibu.tech) fail"
+        self.assertEqual(text.count(guard), 1)
+        text = text.replace(guard, "in sg.api.malibu.tech.example) fail")
+        errs = ctc.check_prod(yaml.safe_load(text), text, yaml.safe_load(staging_text),
+                              tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                              require_pinned=True, staging_compose_text=staging_text)
+        self.assertTrue(any("must refuse a TLS_DOMAIN equal to the regional hostname" in e for e in errs), errs)
+
+    def test_config_init_guard_runs(self) -> None:
+        # Run the committed guard line in sh: the regional host (any case) fails, the main host passes.
+        doc = yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        cmd = " ".join(str(x) for x in doc["services"]["config-init"]["command"])
+        line = next(ln.strip() for ln in cmd.splitlines() if "regional API hostname" in ln).replace("$$", "$")
+        script = 'fail() { echo "$1" >&2; exit 1; }\n' + line + "\n"
+        for domain, want in (("sg.api.malibu.tech", 1), ("SG.Api.Malibu.Tech", 1), ("api.malibu.tech", 0)):
+            with self.subTest(domain):
+                rc = subprocess.run(["sh", "-c", script], env={"TLS_DOMAIN": domain, "PATH": os.environ["PATH"]},
+                                    capture_output=True).returncode
+                self.assertEqual(rc, want)
+
+
 class AdminKeyWiringTest(unittest.TestCase):
     """The three scoped operator keys reach the gateway service only, by env reference."""
 

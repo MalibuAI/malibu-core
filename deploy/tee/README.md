@@ -1007,6 +1007,52 @@ After the cutover:
   redeploy with the new `TEE_ROUTER_UPSTREAM_POLICY_B64`. Until then
   instances on the new build fail verification.
 
+## Regional API hostname
+
+The prod Caddyfile has a second TLS site, `sg.api.malibu.tech`, for buyers
+who reach the CVM through a regional L4 SNI passthrough. It is live on every
+CVM that runs the prod compose file; buyers opt in by using the hostname. TLS
+still ends in this CVM: the regional proxy forwards the raw TCP stream to the
+same `:443`, and Caddy gets the certificate with TLS-ALPN-01 like the main
+site.
+
+Every buyer behind that proxy reaches the gateway with the proxy's one
+client IP, so the regional site forwards only an allowlist
+(`PROD_REGIONAL_GATEWAY_PATHS` in `scripts/check_tee_compose.py`):
+inference, EHBP/attestation, API-key reads, `/healthz` and `/privacy`. Every
+other path answers 404 there, including `/auth/*`, `/account`, `/docs`,
+`/admin/*`, sign-in, signup, demo, promos, checkout, seller and support
+routes. A gateway route added later stays 404 on the regional site until it
+is added to the allowlist, after checking that it keys no limit on the client
+IP. The listener sets `strict_sni_host on`, so a request whose Host differs
+from its TLS SNI gets 421 and cannot reach the main site's routes through a
+regional session. config-init refuses a `TLS_DOMAIN` equal to the regional
+hostname.
+
+Limits that count per client IP and remain on allowed paths are shared by
+every buyer on the regional site: the public-read limit on
+`/v1/ehbp/attestation`, `/v1/ehbp/upstream-evidence/*` and `/v1/models`
+without a key, and the per-client bounds while the primary switches. One
+client can use up the attestation limit for all of them, so a regional
+client that gets 429 from `/v1/ehbp/attestation` should fall back to the main
+hostname, and the regional hostname is not offered as the default for sealed
+clients until the gateway can tell regional buyers apart.
+
+Before the gateway deploy that first serves the hostname:
+
+- DNS for the hostname, including its `_dstack-app-address` TXT record, and
+  the regional proxy are in place.
+- The regional proxy forwards only SNI `sg.api.malibu.tech` and refuses any
+  other SNI.
+- Whoever controls the address the hostname resolves to can pass
+  TLS-ALPN-01 for it. A CAA record limits issuance to the CA this CVM uses,
+  and the hostname is watched in certificate transparency logs. (Pinning the
+  ACME account in CAA would break renewal after a standby promotion: only
+  `caddy/certificates` is replicated, not the ACME account.)
+
+Until DNS points at the CVM, Caddy keeps retrying the regional certificate in
+the background; the main site is not affected.
+
 ## Replicated primary, standby promotion and upgrades
 
 Production (`docker-compose.prod.yaml`) and standby (`docker-compose.standby.yaml`)

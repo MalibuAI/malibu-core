@@ -9,9 +9,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -810,5 +815,173 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 				t.Fatalf("expected mClean2 RoutedCount=1 (not double-counted) and 1000 active pts, got %+v", m)
 			}
 		}
+	}
+
+	// 9. Nil-service check ordering, strict JSON/body cap, executed_at proof.TS skew binding, and rate limit:
+	// Non-telemetry routes still return 401 before 503 when unauthenticated even if service is nil.
+	nilHandler := NewHandler(nil, "gw-internal-secret", zerolog.Nop())
+	unauthNilReq := httptest.NewRequest(http.MethodGet, "/internal/flop/routing-weights", nil)
+	unauthNilRec := httptest.NewRecorder()
+	nilHandler.ServeHTTP(unauthNilRec, unauthNilReq)
+	if unauthNilRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 before 503 on unauthenticated non-telemetry route with nil service, got %d", unauthNilRec.Code)
+	}
+	telNilReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{}`))
+	telNilRec := httptest.NewRecorder()
+	nilHandler.ServeHTTP(telNilRec, telNilReq)
+	if telNilRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on bridge-telemetry with nil service, got %d", telNilRec.Code)
+	}
+
+	// Unknown JSON field on bridge-telemetry -> 400.
+	unknownFieldReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{"proof":"x","unknown":1}`))
+	unknownFieldRec := httptest.NewRecorder()
+	h.ServeHTTP(unknownFieldRec, unknownFieldReq)
+	if unknownFieldRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unknown JSON field, got %d", unknownFieldRec.Code)
+	}
+
+	// executed_at skewed >60s from signed proof.TS -> 400 invalid executed_at.
+	skewProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_skew", SettleTx: "0xtx_skew", FlopGN: 10, TS: now.Unix(),
+	})
+	skewRec := postTelemetry(http.MethodPost, BridgeTelemetryRequest{
+		Proof:      skewProof,
+		ExecutedAt: now.Add(-10 * time.Minute).Format(time.RFC3339),
+	})
+	if skewRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on executed_at skewed from proof.TS, got %d body=%s", skewRec.Code, skewRec.Body.String())
+	}
+
+	// Token-bucket rate limiter returns 429 when burst is exhausted.
+	rlHandler := NewHandler(svc, "gw-internal-secret", zerolog.Nop())
+	rlHandler.telemetryLimiter = newTokenBucketLimiter(0.001, 1)
+	firstRL := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{"proof":""}`))
+	firstRLRec := httptest.NewRecorder()
+	rlHandler.ServeHTTP(firstRLRec, firstRL)
+	secondRL := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{"proof":""}`))
+	secondRLRec := httptest.NewRecorder()
+	rlHandler.ServeHTTP(secondRLRec, secondRL)
+	if secondRLRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when telemetry rate limit burst is exhausted, got %d body=%s", secondRLRec.Code, secondRLRec.Body.String())
+	}
+}
+
+func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
+	now := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	dayStr := "2026-12-28"
+	billingDB := setupActiveTestBillingDB(t)
+
+	mAddr, mPub, _ := testMinerKey(t, "telemetry-race-miner")
+	mHex := ss58.CanonicalPubkeyHex(mPub)
+
+	snapBody, _ := json.Marshal(CatalogSnapshot{
+		GeneratedAt: now.Format(time.RFC3339),
+		Miners:      []SnapshotMiner{validSnapshotMiner(mAddr, "https://198-51-100-99.sslip.io")},
+	})
+	catSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(snapBody)
+	}))
+	defer catSrv.Close()
+
+	store := NewMemoryStore()
+	svc := NewService(Config{
+		CatalogURL:        catSrv.URL,
+		HTTPClient:        catSrv.Client(),
+		Store:             store,
+		BridgeProofSecret: testBridgeSecret,
+		BillingReadDB:     billingDB,
+		Now:               func() time.Time { return now },
+	})
+	svc.skipURLValidationForTest = true
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	const paidCompetitors = 8
+	for i := 0; i < paidCompetitors; i++ {
+		reqID := fmt.Sprintf("req_race_%d", i)
+		holdID := fmt.Sprintf("hold_race_%d", i)
+		acctID := fmt.Sprintf("acct_race_buyer_%d", i)
+		insertTestRoutedCharge(t, billingDB, holdID, reqID, acctID, "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 200_000, 0, "completed")
+	}
+
+	sharedProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+		PubkeyHex: mHex, MinerSS58: mAddr, ChannelID: "0xch_race_1", SettleTx: "0xtx_race_1", FlopGN: 64, PromptTokens: 16, CompletionTokens: 8, TS: now.Unix(),
+	})
+
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	var paidSuccesses atomic.Int32
+	var paidReplays atomic.Int32
+	var totalAwardedMicro atomic.Int64
+
+	// 8 concurrent telemetry callers + 8 concurrent paid routed-execution callers racing on the same (channel_id, settle_tx).
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{
+				Proof: sharedProof,
+				Model: "qwen/qwen3-14b",
+			})
+			if err != nil && !errors.Is(err, ErrProofReplayed) {
+				t.Errorf("unexpected RecordBridgeTelemetry error: %v", err)
+			}
+		}()
+	}
+	for i := 0; i < paidCompetitors; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			resp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{
+				RequestID: fmt.Sprintf("req_race_%d", i),
+				HoldID:    fmt.Sprintf("hold_race_%d", i),
+				Proof:     sharedProof,
+				Model:     "Qwen/Qwen3-14B",
+			})
+			if errors.Is(err, ErrProofReplayed) {
+				paidReplays.Add(1)
+				return
+			}
+			if err != nil {
+				t.Errorf("unexpected RecordRoutedExecution error: %v", err)
+				return
+			}
+			paidSuccesses.Add(1)
+			totalAwardedMicro.Add(resp.AwardedPointsMicro)
+		}()
+	}
+
+	close(startGate)
+	wg.Wait()
+
+	if paidSuccesses.Load() != 1 || paidReplays.Load() != paidCompetitors-1 {
+		t.Fatalf("expected exactly 1 paid winner and %d replays, got successes=%d replays=%d", paidCompetitors-1, paidSuccesses.Load(), paidReplays.Load())
+	}
+	if totalAwardedMicro.Load() != 1_000*PointsMicroPerPoint {
+		t.Fatalf("expected single-turn award of 1,000 pts, got %d micro", totalAwardedMicro.Load())
+	}
+
+	snap, err := svc.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.Summary.ActiveBridgeMiners != 1 || snap.ActiveBridgeCount != 1 || len(snap.Miners) != 1 {
+		t.Fatalf("unexpected snapshot counts after race: summary=%+v count=%d", snap.Summary, snap.ActiveBridgeCount)
+	}
+	if !snap.Miners[0].ActiveBridge || snap.Miners[0].RoutedCount != 1 || snap.Miners[0].RoutedGN != 64 || snap.Miners[0].ActivePoints != 1000 {
+		t.Fatalf("unexpected miner state after race: %+v", snap.Miners[0])
+	}
+
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh after race: %v", err)
+	}
+	snapRefreshed, _ := svc.Snapshot()
+	if snapRefreshed.Miners[0].RoutedCount != 1 || snapRefreshed.Miners[0].RoutedGN != 64 || snapRefreshed.Miners[0].ActivePoints != 1000 {
+		t.Fatalf("unexpected miner state after Refresh: %+v", snapRefreshed.Miners[0])
 	}
 }

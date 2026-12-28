@@ -1,12 +1,15 @@
 package flop
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/affiliateapi"
 	"github.com/augstar/macprovider-coordinator/internal/auth"
@@ -15,15 +18,69 @@ import (
 )
 
 const (
-	// InternalPrefix mounts gateway-only FLOP campaign endpoints on coordinator.
+	// InternalPrefix mounts internal FLOP campaign endpoints on Coordinator's
+	// private internal listener (blocked with 404 on public listeners by
+	// withoutGatewayInternalRoutes in coordinator/cmd/coordinator/internal_listener.go).
 	InternalPrefix = "/internal/flop/"
 	maxBodyBytes   = 16 << 10
+	// maxTelemetryBodyBytes bounds bridge-telemetry JSON payloads tightly (4 KiB).
+	maxTelemetryBodyBytes = 4 << 10
+	// defaultTelemetryRatePerSec and defaultTelemetryBurst bound write amplification
+	// on POST /internal/flop/bridge-telemetry.
+	defaultTelemetryRatePerSec = 25.0
+	defaultTelemetryBurst      = 75.0
 )
 
-// Handler serves /internal/flop/* protected by GatewayInternalBearerMatches.
+type tokenBucketLimiter struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newTokenBucketLimiter(rate, burst float64) *tokenBucketLimiter {
+	return &tokenBucketLimiter{
+		rate:   rate,
+		burst:  burst,
+		tokens: burst,
+		last:   time.Now(),
+	}
+}
+
+func (l *tokenBucketLimiter) allow(now time.Time) bool {
+	if l == nil || l.rate <= 0 || l.burst <= 0 {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
+		l.tokens += elapsed * l.rate
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.last = now
+	}
+	if l.tokens < 1.0 {
+		return false
+	}
+	l.tokens -= 1.0
+	return true
+}
+
+// Handler serves /internal/flop/* on Coordinator's internal listener.
+// All Gateway routes require GatewayInternalBearerMatches(GatewayServiceToken).
+// POST /internal/flop/bridge-telemetry is called directly over loopback by the
+// least-privilege flop-bridge daemon (which holds MALIBU_FLOP_BRIDGE_PROOF_SECRET
+// rather than Coordinator's master GatewayServiceToken, while Gateway's
+// stripFlopHeaders strips all X-Malibu-Flop-* headers from buyer responses), so
+// bridge-telemetry authenticates each request via constant-time HMAC-SHA256
+// VerifyBridgeProof + 15m replay window + (channel_id, settle_tx) uniqueness +
+// 4 KiB strict-schema body cap + token-bucket rate limiting.
 type Handler struct {
 	service             *Service
 	gatewayServiceToken string
+	telemetryLimiter    *tokenBucketLimiter
 	logger              zerolog.Logger
 }
 
@@ -32,6 +89,7 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 	return &Handler{
 		service:             service,
 		gatewayServiceToken: gatewayServiceToken,
+		telemetryLimiter:    newTokenBucketLimiter(defaultTelemetryRatePerSec, defaultTelemetryBurst),
 		logger:              logger,
 	}
 }
@@ -45,13 +103,12 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.service == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "flop_unavailable", "FLOP campaign service unavailable")
-		return
-	}
-
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
+		if h.service == nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "flop_unavailable", "FLOP campaign service unavailable")
+			return
+		}
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 			return
@@ -60,8 +117,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Preserve strict GatewayServiceToken check before nil-service check on all Gateway routes.
 	if h.gatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) == auth.BearerKindNone {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+		return
+	}
+	if h.service == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "flop_unavailable", "FLOP campaign service unavailable")
 		return
 	}
 
@@ -182,8 +244,12 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request) {
+	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(time.Now()) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Bridge telemetry rate limit exceeded")
+		return
+	}
 	var req BridgeTelemetryRequest
-	if !decodeJSONBody(w, r, &req) {
+	if !decodeStrictJSONBody(w, r, maxTelemetryBodyBytes, &req) {
 		return
 	}
 	resp, err := h.service.RecordBridgeTelemetry(r.Context(), req)
@@ -226,6 +292,31 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON payload")
+		return false
+	}
+	return true
+}
+
+func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_body", "Invalid or oversized JSON body")
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body is required")
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON payload")
+		return false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid trailing JSON data")
 		return false
 	}
 	return true

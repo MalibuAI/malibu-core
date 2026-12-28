@@ -202,6 +202,11 @@ func (s *Server) Close(ctx context.Context) error {
 	return nil
 }
 
+// enqueueBridgeTelemetry queues a signed settlement proof for best-effort,
+// non-blocking delivery to Coordinator POST /internal/flop/bridge-telemetry.
+// By design, telemetry is fire-and-forget (never blocking /v1/chat/completions or
+// retrying indefinitely during Coordinator restarts); paid Pioneer points are
+// attributed separately via Gateway's durable settlement flow and POST /internal/flop/routed-execution.
 func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 	if strings.TrimSpace(s.cfg.BridgeTelemetryURL) == "" {
 		return

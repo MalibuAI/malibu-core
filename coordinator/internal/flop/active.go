@@ -108,7 +108,10 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		return RoutedExecutionResponse{}, err
 	}
 
-	store, _ := s.currentStore(ctx, false)
+	store, err := s.currentStore(ctx, false)
+	if err != nil || store == nil {
+		return RoutedExecutionResponse{}, fmt.Errorf("resolve flop campaign store: %w", err)
+	}
 	clusterCtx, err := store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
 	if err != nil {
 		return RoutedExecutionResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
@@ -292,13 +295,22 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		if pErr != nil {
 			parsed, pErr = time.Parse(time.RFC3339, rawExecAt)
 		}
-		if pErr != nil || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-30*24*time.Hour)) {
+		// Bind executed_at tightly to the HMAC-authenticated proof.TS (within maxProofFutureSkew = 60s)
+		// and within the VerifyBridgeProof replay window so callers cannot skew timestamps.
+		skewFromProof := parsed.Sub(time.Unix(proof.TS, 0).UTC())
+		if skewFromProof < 0 {
+			skewFromProof = -skewFromProof
+		}
+		if pErr != nil || skewFromProof > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-maxProofAge)) {
 			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
 		}
 		executedAt = parsed.UTC()
 	}
 
-	store, _ := s.currentStore(ctx, false)
+	store, err := s.currentStore(ctx, false)
+	if err != nil || store == nil {
+		return BridgeTelemetryResponse{}, fmt.Errorf("resolve flop campaign store: %w", err)
+	}
 	clusterCtx, err := store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
 	if err != nil {
 		return BridgeTelemetryResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
@@ -419,7 +431,13 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
 
-	store, _ := s.currentStore(ctx, false)
+	store, storeErr := s.currentStore(ctx, false)
+	if storeErr != nil || store == nil {
+		if storeErr != nil && s.cfg.OnWarning != nil {
+			s.cfg.OnWarning("flop bridge telemetry store unavailable for projection update", storeErr)
+		}
+		return routedCount, true
+	}
 	if err := store.UpdateLeaderboardProjection(ctx, &updated, now); err != nil && s.cfg.OnWarning != nil {
 		s.cfg.OnWarning("flop bridge telemetry leaderboard projection update failed", err)
 	}
@@ -548,7 +566,13 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
 
-	store, _ := s.currentStore(ctx, false)
+	store, storeErr := s.currentStore(ctx, false)
+	if storeErr != nil || store == nil {
+		if storeErr != nil && s.cfg.OnWarning != nil {
+			s.cfg.OnWarning("flop active leaderboard store unavailable for projection update", storeErr)
+		}
+		return
+	}
 	if err := store.UpdateLeaderboardProjection(ctx, &updated, now); err != nil && s.cfg.OnWarning != nil {
 		s.cfg.OnWarning("flop active leaderboard projection update failed", err)
 	}

@@ -8,6 +8,8 @@ network: testnet
 rpc_url: wss://testnet.flop.network
 
 # Optional HMAC-SHA256 settlement proof signing and Coordinator directory telemetry.
+# Directory telemetry is best-effort and fire-and-forget (non-blocking on chat turns;
+# paid Pioneer points are attributed separately by Gateway via /internal/flop/routed-execution).
 # bridge_proof_secret_env: MALIBU_FLOP_BRIDGE_PROOF_SECRET
 # bridge_telemetry_url: http://127.0.0.1:8083/internal/flop/bridge-telemetry
 

@@ -166,6 +166,8 @@ Security and credential hygiene:
 - Missing BYOK keys fail closed with HTTP `401` (`byok_credential_missing`) unless `--fallback-to-malibu` is passed explicitly. Requests carrying provider-bound artifacts never fall back to Malibu.
 - `malibu proxy --hybrid` reads `~/.config/malibu/hybrid.json` as defaults for `policy`, `malibuModel`, and `port`, with explicit CLI flags overriding.
 - Requests carrying provider-bound artifacts (`thinking` blocks with `signature`, `redacted_thinking`, `previous_response_id`, or `reasoning.encrypted_content`) stay pinned to `byok`.
+- Open-weight prefixes (`deepseek*`, `glm-*`, `qwen*`, `kimi*`, `minimax*`, `llama*`, `mistral*`), `auto`, `aa:*`, and `malibu/*` route to Malibu. Prefix custom/fine-tuned BYOK models with `byok/` to keep them on your own provider.
+- Like `malibu proxy`, any local process/user able to reach `127.0.0.1:8474` can spend configured keys; do not run it on untrusted multi-user hosts.
 - The proxy binds to `127.0.0.1` or `::1` only, rejects browser `Origin` and `Sec-Fetch-Site` headers, checks the `Host` header, and disables upstream redirects.
 
 See [ADR-005](../../docs/adrs/ADR-005-hybrid-local-split-routing.md) for the full design rationale.

@@ -9,6 +9,7 @@ import {
   HYBRID_POLICIES,
   hybridConfigPath,
   type HybridPolicy,
+  readHybridConfig,
 } from "./hybrid-router.js";
 import { DEFAULT_MALIBU_ORIGIN } from "./key-manager.js";
 import {
@@ -929,6 +930,11 @@ export async function runMalibuDisconnectCli(args: readonly string[], io: Connec
       if (f.backup) rmSync(f.backup, { force: true });
     }
     rmSync(statePath(env, harness), { force: true });
+    if (readHybridConfig(env)?.harness === harness) {
+      const hcp = hybridConfigPath(env);
+      rmSync(hcp, { force: true });
+      lines.push(`  removed ${hcp} (hybrid config for ${harness})`);
+    }
   } catch (err) {
     io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n${lines.join("\n")}\n`);
     return 1;

@@ -337,11 +337,19 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
 
       const body = parseJSONObject(await readBody(req, maxBodyBytes));
       const provider: HybridProvider = byokProviderMode === "auto" ? (routeWire === "anthropic" ? "anthropic" : "openai") : byokProviderMode;
+      // Malibu's gateway natively serves /v1/messages, /v1/messages/count_tokens, /v1/responses, and /v1/chat/completions.
+      // For count_tokens on Anthropic routes, prefer BYOK when configured so closed-model token counts stay exact.
+      const isCountTokens = path === "/v1/messages/count_tokens";
       const decision = classifyHybridTurn({ wire: routeWire, provider, body, headers: req.headers, policy, malibuModel, stickiness, cacheTtlMs, nowMs: now() });
 
       let lane: HybridLane = decision.lane;
       let targetModel = decision.model;
       let reason: HybridReason = decision.reason;
+      if (isCountTokens && provider === "anthropic" && anthropicApiKey && decision.reason !== "explicit_malibu") {
+        lane = "byok";
+        targetModel = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim().replace(/^byok\//i, "") : decision.baselineClosedModel;
+        reason = "explicit_byok";
+      }
 
       const upstreamHeaders: Record<string, string> = { "content-type": "application/json" };
       for (const name of SAFE_REQUEST_HEADERS) {
@@ -355,6 +363,7 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
         upstreamURL = `${malibuOrigin}${path}`;
         upstreamHeaders.authorization = `Bearer ${malibuApiKey}`;
         delete upstreamHeaders["x-api-key"];
+        delete upstreamHeaders["anthropic-beta"];
       };
 
       const handleMissingByok = (envVar: string): void => {
@@ -420,7 +429,6 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
         [HYBRID_MODEL_HEADER.toLowerCase()]: targetModel,
         [HYBRID_REASON_HEADER.toLowerCase()]: reason,
       };
-      const isCountTokens = path === "/v1/messages/count_tokens";
       const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
 
       if (contentType.includes("text/event-stream") && upstream.body) {

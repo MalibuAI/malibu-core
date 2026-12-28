@@ -458,6 +458,7 @@ describe("connect --hybrid", () => {
     const d = await disconnect(env, "claude-code");
     assert.equal(d.code, 0);
     assert.equal(read(settingsPath), original);
+    assert.equal(existsSync(cfgPath), false, "disconnect removes hybrid.json for this harness");
   });
 
   it("configures codex --hybrid with local Responses API URL and restores byte-for-byte", async () => {

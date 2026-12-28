@@ -813,13 +813,25 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("expected 200 for distinct miner, got %d", rec.Code)
 	}
 
-	// 8. Unsettled upgrade preserves BridgeProofVerified=true across Refresh; StoreUnavailable fallback works; model mismatch, self-dealing upgrade, and post-telemetry opt-out sync counts.
+	// 8. Unsettled upgrade AFTER an intervening Refresh (and cross-replica / cold-cache upgrade) keeps snapshot and LoadCampaignState counts 100% matched; StoreUnavailable fallback works; model mismatch, self-dealing upgrade, and post-telemetry opt-out sync counts.
 	unsettledP := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: mClean2Hex, MinerSS58: mClean2Addr, ChannelID: "0xunset", SettleTx: "0xtunset", FlopGN: 35, TS: now.Unix()})
 	_ = postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: unsettledP})
+	_ = svc.Refresh(context.Background())
 	preCount := findMiner(mClean2Addr).RoutedCount
+	// Simulate cross-replica stale cache (where telemetry hadn't updated this replica's s.cached) before zero-award upgrade:
+	svc.mu.Lock()
+	for i := range svc.cached.Miners {
+		if svc.cached.Miners[i].SS58Address == mClean2Addr {
+			svc.cached.Miners[i].RoutedCount = 0
+		}
+	}
+	svc.mu.Unlock()
 	insertTestRoutedCharge(t, billingDB, "hold_unset", "req_unset", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed_without_usage")
 	if uResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_unset", HoldID: "hold_unset", Proof: unsettledP, Model: "Qwen/Qwen3-14B"}); err != nil || uResp.ZeroReason != "settlement_not_completed" {
 		t.Fatalf("unexpected unsettled upgrade: %+v err=%v", uResp, err)
+	}
+	if snapCount := findMiner(mClean2Addr).RoutedCount; snapCount != preCount {
+		t.Fatalf("expected in-memory snapshot RoutedCount=%d projected from store on zero-award upgrade, got %d", preCount, snapCount)
 	}
 	_ = svc.Refresh(context.Background())
 	if got := findMiner(mClean2Addr).RoutedCount; got != preCount {
@@ -1010,6 +1022,16 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 		return &fakePGRows{cols: []string{"count"}, vals: [][]driver.Value{{int64(3)}}}, nil
 	case strings.Contains(q, "SELECT EXISTS("):
 		return &fakePGRows{cols: []string{"exists"}, vals: [][]driver.Value{{true}}}, nil
+	case strings.Contains(q, "SELECT COUNT(*), COALESCE(SUM(flop_gn), 0) FROM flop_routed_executions"):
+		var cnt int64
+		var gn float64
+		for _, r := range c.st.rows {
+			if r.PubkeyHex == args[0].Value.(string) && r.BridgeProofVerified {
+				cnt++
+				gn += r.FlopGN
+			}
+		}
+		return &fakePGRows{cols: []string{"count", "sum"}, vals: [][]driver.Value{{cnt, gn}}}, nil
 	default:
 		return nil, fmt.Errorf("unexpected query: %s", q)
 	}
@@ -1030,7 +1052,8 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 		c.st.rows[c.st.nextID] = RoutedExecutionRecord{
 			RequestID: args[0].Value.(string), HoldID: args[1].Value.(string), PubkeyHex: args[2].Value.(string),
 			MinerSS58: args[3].Value.(string), Model: args[4].Value.(string), NormalizedModel: args[5].Value.(string),
-			Funding: args[6].Value.(string), FlopChannelID: args[10].Value.(string), FlopSettleTx: args[11].Value.(string),
+			Funding: args[6].Value.(string), FlopGN: args[9].Value.(float64), FlopChannelID: args[10].Value.(string),
+			FlopSettleTx: args[11].Value.(string), BridgeProofVerified: args[12].Value.(bool),
 		}
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "UPDATE flop_routed_executions"):

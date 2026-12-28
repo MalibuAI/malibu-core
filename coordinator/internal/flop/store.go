@@ -102,6 +102,8 @@ type RoutedExecutionCommitResult struct {
 	UpgradedFromTelemetry bool
 	AwardedPointsMicro    int64
 	CappedByBuyerLimit    bool
+	MinerRoutedCount      int64
+	MinerRoutedGN         float64
 }
 
 // Store abstracts durable persistence for the isolated FLOP campaign ledger.
@@ -633,10 +635,20 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			s.execLedgerAward[rec.RequestID] = awarded
 		}
 	}
+	var minerCount int64
+	var minerGN float64
+	for _, ex := range s.executions {
+		if ex.PubkeyHex == rec.PubkeyHex && ex.BridgeProofVerified {
+			minerCount++
+			minerGN += ex.FlopGN
+		}
+	}
 	return RoutedExecutionCommitResult{
 		UpgradedFromTelemetry: upgradedReqID != "",
 		AwardedPointsMicro:    awarded,
 		CappedByBuyerLimit:    capped,
+		MinerRoutedCount:      minerCount,
+		MinerRoutedGN:         minerGN,
 	}, nil
 }
 
@@ -1631,6 +1643,17 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		}
 	}
 
+	var minerCount int64
+	var minerGN float64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(flop_gn), 0)
+		  FROM flop_routed_executions
+		 WHERE pubkey_hex = $1 AND bridge_proof_verified = TRUE`,
+		rec.PubkeyHex,
+	).Scan(&minerCount, &minerGN); err != nil {
+		return RoutedExecutionCommitResult{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
@@ -1638,6 +1661,8 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		UpgradedFromTelemetry: upgradeRowID > 0,
 		AwardedPointsMicro:    awarded,
 		CappedByBuyerLimit:    capped,
+		MinerRoutedCount:      minerCount,
+		MinerRoutedGN:         minerGN,
 	}, nil
 }
 

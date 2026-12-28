@@ -259,12 +259,15 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		zeroReason = "single_buyer_daily_cap"
 	}
 	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 {
-		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, proof.FlopGN, !commitRes.UpgradedFromTelemetry, epochDay, now)
+		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, epochDay, now)
 	} else {
 		tier = ActiveTierNone
 		track = ""
-		if !commitRes.Duplicate && !commitRes.UpgradedFromTelemetry && !clusterCtx.OptOut && !clusterCtx.WashFlagged {
-			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, proof.FlopGN, now)
+		// Project the authoritative persisted (MinerRoutedCount, MinerRoutedGN) onto the
+		// in-memory snapshot for clean eligible miners — even on zero-award upgrades — so
+		// cross-replica upgrades or upgrades after a Refresh/cold boot stay 100% synced.
+		if !commitRes.Duplicate && !clusterCtx.OptOut && !clusterCtx.WashFlagged {
+			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, now)
 		}
 	}
 
@@ -394,7 +397,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		}, nil
 	}
 
-	routedCount, activeInSnap := s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, proof.FlopGN, now)
+	routedCount, activeInSnap := s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, now)
 	return BridgeTelemetryResponse{
 		RequestID:    reqID,
 		PubkeyHex:    proof.PubkeyHex,
@@ -416,7 +419,7 @@ func sha256Hex(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, flopGN float64, now time.Time) (int64, bool) {
+func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, totalRoutedCount int64, totalRoutedGN float64, now time.Time) (int64, bool) {
 	s.mu.Lock()
 	if s.cached == nil {
 		s.mu.Unlock()
@@ -444,8 +447,8 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	row := &miners[idx]
 	wasCounted := row.ActiveBridge || row.ActiveTier == ActiveTierBridge || row.ActiveTier == ActiveTierNative
 	row.ActiveBridge = true
-	row.RoutedCount++
-	row.RoutedGN = math.Round(row.RoutedGN + flopGN)
+	row.RoutedCount = totalRoutedCount
+	row.RoutedGN = math.Round(totalRoutedGN)
 	routedCount := row.RoutedCount
 
 	summary := prev.Summary
@@ -470,7 +473,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	return routedCount, true
 }
 
-func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss58Addr, track string, awardedMicro int64, flopGN float64, countExecution bool, epochDay, now time.Time) {
+func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss58Addr, track string, awardedMicro int64, totalRoutedCount int64, totalRoutedGN float64, epochDay, now time.Time) {
 	if awardedMicro <= 0 {
 		return
 	}
@@ -511,10 +514,8 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	wasNative := row.ActiveTier == ActiveTierNative
 	wasBridgeCounted := !wasNative && (row.ActiveTier == ActiveTierBridge || row.ActiveBridge)
 	row.ActiveBridge = true
-	if countExecution {
-		row.RoutedCount++
-		row.RoutedGN = math.Round(row.RoutedGN + flopGN)
-	}
+	row.RoutedCount = totalRoutedCount
+	row.RoutedGN = math.Round(totalRoutedGN)
 	row.ActiveMicro += awardedMicro
 	row.TotalMicro = row.PassiveMicro + row.ActiveMicro
 	row.ActivePoints = microToPoints(row.ActiveMicro)

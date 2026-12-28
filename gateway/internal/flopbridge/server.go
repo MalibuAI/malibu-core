@@ -157,6 +157,7 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			s.telemetryWG.Add(1)
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
+		s.logger.Printf("flop-bridge telemetry enabled url=%s token_configured=%t", strings.TrimSpace(cfg.BridgeTelemetryURL), strings.TrimSpace(cfg.BridgeTelemetryToken) != "")
 	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
 		if prewarmer, ok := runner.(PrewarmablePoolRunner); ok {
@@ -283,6 +284,11 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		_ = resp.Body.Close()
 		cancel()
 		if resp.StatusCode == http.StatusConflict && strings.Contains(string(body), "proof_replayed") {
+			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			dropped := s.telemetryDropped.Add(1)
+			s.logger.Printf("flop-bridge telemetry auth rejected model=%s status=%d dropped_total=%d (verify bridge_telemetry_token / MALIBU_FLOP_TELEMETRY_TOKEN parity)", ev.Model, resp.StatusCode, dropped)
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {

@@ -232,7 +232,7 @@ func TestActiveRoutedExecutionProofBillingAndRates(t *testing.T) {
 		t.Fatalf("Refresh: %v", err)
 	}
 
-	h := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithLoopbackTelemetryWithoutToken()
+	h := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
 
 	postExec := func(bearer string, req RoutedExecutionRequest) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(req)
@@ -583,6 +583,11 @@ func newTelemetryTestSvc(catSrv *httptest.Server, store Store, billingDB *sql.DB
 	return s
 }
 
+func (h *Handler) withLoopbackTelemetryWithoutToken() *Handler {
+	h.allowLoopbackWithoutToken = true
+	return h
+}
+
 func mustOptOutMiner(t *testing.T, svc *Service, addr string, sign func([]byte) string) {
 	t.Helper()
 	ch, err := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: addr, Action: ActionOptOut}, "", 0)
@@ -614,7 +619,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithLoopbackTelemetryWithoutToken()
+	h := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
 	mkProof := func(hx, ad, ch string, gn float64) string {
 		return signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: hx, MinerSS58: ad, ChannelID: "0x" + ch, SettleTx: "0xt" + ch, FlopGN: gn, TS: now.Unix()})
 	}
@@ -704,9 +709,9 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	}
 
 	defH := NewHandler(svc, "gw", zerolog.Nop())
-	nilH := NewHandler(nil, "gw", zerolog.Nop()).WithLoopbackTelemetryWithoutToken()
+	nilH := NewHandler(nil, "gw", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
 	tokH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
-	unsecH := NewHandler(NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }}), "gw", zerolog.Nop()).WithLoopbackTelemetryWithoutToken()
+	unsecH := NewHandler(NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }}), "gw", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
 	nilRW := httptest.NewRecorder()
 	nilH.ServeHTTP(nilRW, httptest.NewRequest(http.MethodGet, "/internal/flop/routing-weights", nil))
 	wantCode("rw", nilRW, 401)
@@ -735,7 +740,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if got := DeterministicBridgeTelemetryID("0xch_golden_v1", "0xtx_golden_v1"); got != "bridge:73fbacfdbe668473a0d981f3e4f1cbcd" {
 		t.Fatalf("golden: %q", got)
 	}
-	rlH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithLoopbackTelemetryWithoutToken()
+	rlH := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
 	rlH.telemetryLimiter = newKeyedTelemetryLimiter(0.001, 1, 100, 100)
 	rlH.telemetryLimiter.preverifyRate, rlH.telemetryLimiter.preverifyBurst = 0.001, 2
 	for i, w := range []int{401, 401, 429} {

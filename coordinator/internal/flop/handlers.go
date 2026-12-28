@@ -147,11 +147,6 @@ func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
 	return h
 }
 
-func (h *Handler) WithLoopbackTelemetryWithoutToken() *Handler {
-	h.allowLoopbackWithoutToken = true
-	return h
-}
-
 func decodeSS58Cached(addr string) (uint16, string, error) {
 	p, pub, err := ss58.DecodeSS58(addr)
 	if err != nil {

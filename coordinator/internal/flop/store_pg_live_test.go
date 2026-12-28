@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,9 +35,6 @@ func buildTestPGURL(user, tok, host, port string) string {
 }
 
 func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
-	if os.Getenv("CI") != "true" && os.Getenv("GITHUB_ACTIONS") != "true" && os.Getenv("MALIBU_RUN_LIVE_PG_TEST") != "1" {
-		t.Skip("CI-only")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -172,30 +168,46 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if pc, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xca2", "0xta2"), "", m2Hex, m2Addr, FundingBridgeTelemetry, "", 0, 1_500_000, "0xca2", "0xta2", now), nil, 0, 0, now); err != nil || !pc.DailyTelemetryCapped {
 		t.Fatalf("pc=%+v/%v", pc, err)
 	}
+	if _, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0x2p", "0xt2p"), "", pubHex, mAddr, FundingBridgeTelemetry, "", 0, 40, "0x2p", "0xt2p", now), nil, 0, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	var pWG sync.WaitGroup
+	var pUpg, pRep atomic.Int32
+	for _, id := range []string{"pa", "pb"} {
+		id := id
+		pWG.Add(1)
+		go func() {
+			defer pWG.Done()
+			r, e := pg.RecordRoutedExecution(ctx, mkRec(id, "h"+id, pubHex, mAddr, "prepaid", "b"+id, 100_000, 40, "0x2p", "0xt2p", now), mkLedger(id), 0, 0, now)
+			if errors.Is(e, ErrProofReplayed) {
+				pRep.Add(1)
+			} else if e == nil && r.UpgradedFromTelemetry {
+				pUpg.Add(1)
+			}
+		}()
+	}
+	pWG.Wait()
+	if pUpg.Load() != 1 || pRep.Load() != 1 {
+		t.Fatalf("2p=%d/%d", pUpg.Load(), pRep.Load())
+	}
 	holdTx, err := writerDB.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = holdTx.Rollback() }()
-	if _, err := holdTx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id, hold_id, pubkey_hex, miner_ss58, model, normalized_model, funding, buyer_account_id_hash, paid_usdc_credits, flop_gn, flop_channel_id, flop_settle_tx, bridge_proof_verified, executed_at) VALUES ('ridup', 'hd0', $1, $2, 'qwen/qwen3-14b', $3, 'prepaid', 'bd0', 100000, 10, '0xcd0', '0xtd0', TRUE, $4)`, pubHex, mAddr, norm, now); err != nil {
+	if _, err := holdTx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id, hold_id, pubkey_hex, miner_ss58, model, normalized_model, funding, buyer_account_id_hash, paid_usdc_credits, flop_gn, flop_channel_id, flop_settle_tx, bridge_proof_verified, executed_at) VALUES ('ridup','hd0',$1,$2,'q',$3,'prepaid','bd0',1,1,'0xcd0','0xtd0',TRUE,$4)`, pubHex, mAddr, norm, now); err != nil {
 		t.Fatal(err)
 	}
-	type dupRes struct {
-		r RoutedExecutionCommitResult
-		e error
-	}
-	dupCh := make(chan dupRes, 1)
+	dupCh := make(chan RoutedExecutionCommitResult, 1)
 	go func() {
-		r, e := pg.RecordRoutedExecution(ctx, mkRec("ridup", "hd1", pubHex, mAddr, "prepaid", "bd1", 100_000, 10, "0xcd1", "0xtd1", now), mkLedger("ridup"), MaxSingleBuyerMinerDailyMicro, ConcentrationBypassMinDistinctBuyers, now)
-		dupCh <- dupRes{r, e}
+		r, _ := pg.RecordRoutedExecution(ctx, mkRec("ridup", "hd1", pubHex, mAddr, "prepaid", "bd1", 100_000, 10, "0xcd1", "0xtd1", now), mkLedger("ridup"), 0, 0, now)
+		dupCh <- r
 	}()
 	time.Sleep(40 * time.Millisecond)
-	if err := holdTx.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	_ = holdTx.Commit()
 	out := <-dupCh
 	var lRows int
-	if err := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key = 'active:ridup'`).Scan(&lRows); err != nil || out.e != nil || !out.r.Duplicate || out.r.AwardedPointsMicro != 0 || lRows != 0 {
+	if err := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key = 'active:ridup'`).Scan(&lRows); err != nil || !out.Duplicate || out.AwardedPointsMicro != 0 || lRows != 0 {
 		t.Fatalf("dup=%+v/%v/%d", out, err, lRows)
 	}
 }

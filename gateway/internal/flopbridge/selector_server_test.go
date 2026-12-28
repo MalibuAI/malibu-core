@@ -2740,22 +2740,17 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		}
 	}
 
-	// Verify Close returns promptly under an already-short caller deadline when upstream blocks.
 	blockCh := make(chan struct{})
 	stallSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { <-blockCh }))
 	defer func() { close(blockCh); stallSrv.Close() }()
 	scfg := cfg
-	scfg.BridgeTelemetryURL = stallSrv.URL + "/internal/flop/bridge-telemetry"
-	ssrv, err := NewServer(scfg, &fakeRunner{handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) { return SessionResult{}, nil }}, NewSafeHTTPClient(5*time.Second, true), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ssrv.enqueueBridgeTelemetry(bridgeTelemetryEvent{RequestID: "s1", Proof: "p", Model: "qwen/qwen3-14b"})
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
-	defer shortCancel()
+	scfg.BridgeTelemetryURL = stallSrv.URL + "/x"
+	ssrv, _ := NewServer(scfg, &fakeRunner{handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) { return SessionResult{}, nil }}, NewSafeHTTPClient(5*time.Second, true), nil)
+	ssrv.enqueueBridgeTelemetry(bridgeTelemetryEvent{RequestID: "s1", Proof: "p", Model: "q"})
+	sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer sCancel()
 	t0 := time.Now()
-	_ = ssrv.Close(shortCtx)
-	if time.Since(t0) > time.Second {
-		t.Fatalf("Close exceeded short deadline: %s", time.Since(t0))
+	if _ = ssrv.Close(sCtx); time.Since(t0) > time.Second {
+		t.Fatalf("slow Close: %s", time.Since(t0))
 	}
 }

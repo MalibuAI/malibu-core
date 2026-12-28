@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-ss58"
@@ -711,8 +710,7 @@ func (s *MemoryStore) AppendLedgerEntryForTest(e LedgerEntry) {
 // PGStore persists FLOP campaign state in Postgres under the isolated
 // `flop_campaign_writer` role (migration 036).
 type PGStore struct {
-	db        *sql.DB
-	commitSeq atomic.Uint64
+	db *sql.DB
 }
 
 // NewPGStore wraps a Postgres *sql.DB pool (authenticated as flop_campaign_writer).
@@ -1459,14 +1457,21 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Fixed 64-bit xact advisory lock hierarchy: flop_ch -> flop_req -> flop_pub.
+	// Fixed 64-bit xact advisory lock hierarchy: flop_ch -> sorted(flop_req) -> flop_pub.
+	reqKeys := []string{rec.RequestID}
 	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('flop_ch:' || $1 || ':' || $2, 0))`, rec.FlopChannelID, rec.FlopSettleTx); err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}
+		if det := DeterministicBridgeTelemetryID(rec.FlopChannelID, rec.FlopSettleTx); det != rec.RequestID {
+			reqKeys = append(reqKeys, det)
+			sort.Strings(reqKeys)
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('flop_req:' || $1, 0))`, rec.RequestID); err != nil {
-		return RoutedExecutionCommitResult{}, err
+	for _, rk := range reqKeys {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('flop_req:' || $1, 0))`, rk); err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('flop_pub:' || $1, 0))`, rec.PubkeyHex); err != nil {
 		return RoutedExecutionCommitResult{}, err
@@ -1631,14 +1636,11 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		}
 	}
 
-	var minerCount int64
+	var minerCount, dbXactSeq int64
 	var minerGN float64
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(e.flop_gn), 0) FROM flop_routed_executions e LEFT JOIN flop_miners_current m ON m.pubkey_hex = e.pubkey_hex WHERE e.pubkey_hex = $1 AND e.bridge_proof_verified = TRUE AND COALESCE(m.opt_out, FALSE) = FALSE AND COALESCE(m.wash_status, '') NOT IN ('flagged', 'excluded') AND NOT EXISTS (SELECT 1 FROM flop_miner_opt_outs o WHERE o.pubkey_hex = e.pubkey_hex)`, rec.PubkeyHex).Scan(&minerCount, &minerGN); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(e.flop_gn), 0), txid_current() FROM flop_routed_executions e LEFT JOIN flop_miners_current m ON m.pubkey_hex = e.pubkey_hex WHERE e.pubkey_hex = $1 AND e.bridge_proof_verified = TRUE AND COALESCE(m.opt_out, FALSE) = FALSE AND COALESCE(m.wash_status, '') NOT IN ('flagged', 'excluded') AND NOT EXISTS (SELECT 1 FROM flop_miner_opt_outs o WHERE o.pubkey_hex = e.pubkey_hex)`, rec.PubkeyHex).Scan(&minerCount, &minerGN, &dbXactSeq); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
-
-	// Assign CommitSeq while flop_pub xact advisory lock is still held so sequence strictly matches DB state order.
-	seq := s.commitSeq.Add(1)
 	if err := tx.Commit(); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
@@ -1648,7 +1650,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		CappedByBuyerLimit:    capped,
 		MinerRoutedCount:      minerCount,
 		MinerRoutedGN:         minerGN,
-		CommitSeq:             seq,
+		CommitSeq:             uint64(dbXactSeq),
 	}, nil
 }
 

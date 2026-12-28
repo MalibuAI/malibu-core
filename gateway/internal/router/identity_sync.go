@@ -16,10 +16,11 @@ const (
 	identitySyncRoute = "identity"
 	// identitySyncInterval spaces repeat syncs for the same account from the
 	// frequently polled /v1/plans/me and /v1/balance reads. A refused sync
-	// (4xx, e.g. a coordinator without the route yet) also waits this long.
+	// (4xx other than 408/429, e.g. a coordinator without the route yet)
+	// also waits this long.
 	identitySyncInterval = 6 * time.Hour
 	// identitySyncRetryAfter spaces retries after a transient failure
-	// (lookup error, transport error, 5xx).
+	// (lookup error, transport error, 408, 429, 5xx).
 	identitySyncRetryAfter = 5 * time.Minute
 	// identitySyncTimeout bounds one background sync, local lookups included.
 	identitySyncTimeout = 15 * time.Second
@@ -59,7 +60,9 @@ func (s *Server) syncAccountIdentityAsync(accountID string, force bool) {
 				delete(s.identitySyncNext, id)
 			}
 		}
-		if len(s.identitySyncNext) >= identitySyncMaxTracked {
+		// Wipe unless the scan freed at least 10%, so a full map is not
+		// rescanned under the mutex for every new account.
+		if len(s.identitySyncNext) >= identitySyncMaxTracked*9/10 {
 			s.identitySyncNext = map[string]time.Time{}
 		}
 	}
@@ -78,8 +81,8 @@ func (s *Server) syncAccountIdentityAsync(accountID string, force bool) {
 			}
 			s.identitySyncMu.Unlock()
 		}
-		if s.identitySyncDone != nil {
-			s.identitySyncDone(accountID)
+		if s.identitySyncDoneForTest != nil {
+			s.identitySyncDoneForTest(accountID)
 		}
 	}()
 }
@@ -111,6 +114,9 @@ func (s *Server) syncAccountIdentity(ctx context.Context, accountID string) iden
 	switch {
 	case resp.StatusCode/100 == 2:
 		return identitySyncOK
+	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests:
+		slog.Warn("account identity sync failed", "account_id", accountID, "status", resp.StatusCode)
+		return identitySyncTransient
 	case resp.StatusCode/100 == 4:
 		slog.Warn("account identity sync refused", "account_id", accountID, "status", resp.StatusCode)
 		return identitySyncRefused

@@ -149,13 +149,15 @@ type Server struct {
 	programFallbackLimits    *requestRateLimiter
 	identitySyncMu           sync.Mutex
 	identitySyncNext         map[string]time.Time
-	identitySyncDone         func(accountID string) // test hook
-	publicStatsLimits        *publicStatsRateLimiter
-	modelStats               *modelStatsAggregator
-	plansCatalogMu           sync.RWMutex
-	plansCatalogPayload      []byte
-	plansCatalogExpiresAt    time.Time
-	publicSpeed              publicSpeedCache
+	// identitySyncDoneForTest, when set (only by tests), is called after each
+	// background identity sync finishes.
+	identitySyncDoneForTest func(accountID string)
+	publicStatsLimits       *publicStatsRateLimiter
+	modelStats              *modelStatsAggregator
+	plansCatalogMu          sync.RWMutex
+	plansCatalogPayload     []byte
+	plansCatalogExpiresAt   time.Time
+	publicSpeed             publicSpeedCache
 	// coordinatorBillingTransport is the pooled transport for routed and
 	// media billing calls, carrying the coordinator client certificate when
 	// one is configured (coordinator_tls.go).

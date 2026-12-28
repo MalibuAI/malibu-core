@@ -95,7 +95,12 @@ func newIdentitySyncHarness(t *testing.T, rec *identitySyncRecorder, now func() 
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Coordinator.BuyerURL = "http://coordinator.test"
 	}, WithHTTPClient(rec.client()), WithNow(now), func(s *Server) {
-		s.identitySyncDone = func(accountID string) { rec.done <- accountID }
+		s.identitySyncDoneForTest = func(accountID string) {
+			select {
+			case rec.done <- accountID:
+			default:
+			}
+		}
 	})
 	return h, store, cfg
 }
@@ -204,7 +209,8 @@ func TestIdentitySyncSkipsAccountsWithoutIdentity(t *testing.T) {
 }
 
 // A transient failure is retried after identitySyncRetryAfter, not on every
-// poll; a 4xx (e.g. a coordinator without the route) waits the full interval.
+// poll (429 included); another 4xx (e.g. a coordinator without the route)
+// waits the full interval.
 func TestIdentitySyncBacksOffAfterFailure(t *testing.T) {
 	rec := &identitySyncRecorder{status: http.StatusServiceUnavailable}
 	var mu sync.Mutex
@@ -221,11 +227,15 @@ func TestIdentitySyncBacksOffAfterFailure(t *testing.T) {
 	rec.assertNoSyncStarted(t)
 
 	advance(identitySyncRetryAfter)
+	rec.setStatus(http.StatusTooManyRequests)
+	getWithKey(t, h, "/v1/balance", key)
+	rec.waitSynced(t, "acct_retry_gh")
+	advance(identitySyncRetryAfter)
 	rec.setStatus(http.StatusNotFound)
 	getWithKey(t, h, "/v1/balance", key)
 	rec.waitSynced(t, "acct_retry_gh")
-	if rec.count() != 2 {
-		t.Fatalf("calls after retry window = %d, want 2", rec.count())
+	if rec.count() != 3 {
+		t.Fatalf("calls after retry windows = %d, want 3", rec.count())
 	}
 
 	advance(identitySyncRetryAfter)
@@ -236,7 +246,7 @@ func TestIdentitySyncBacksOffAfterFailure(t *testing.T) {
 	rec.setStatus(http.StatusOK)
 	getWithKey(t, h, "/v1/balance", key)
 	rec.waitSynced(t, "acct_retry_gh")
-	if rec.count() != 3 {
-		t.Fatalf("calls after refusal interval = %d, want 3", rec.count())
+	if rec.count() != 4 {
+		t.Fatalf("calls after refusal interval = %d, want 4", rec.count())
 	}
 }

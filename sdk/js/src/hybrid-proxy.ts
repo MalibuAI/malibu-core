@@ -359,48 +359,27 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
       let upstreamURL: string;
 
       const pickMalibu = (): void => {
-        if (!malibuApiKey) throw new HybridRefusal(401, "missing_malibu_key", "no Malibu API key configured for the hybrid proxy; set MALIBU_API_KEY or run malibu login");
+        if (!malibuApiKey) throw new HybridRefusal(401, "missing_malibu_key", "no Malibu API key configured");
         upstreamURL = `${malibuOrigin}${path}`;
         upstreamHeaders.authorization = `Bearer ${malibuApiKey}`;
-        delete upstreamHeaders["x-api-key"];
-        delete upstreamHeaders["anthropic-beta"];
+        delete upstreamHeaders["x-api-key"]; delete upstreamHeaders["anthropic-beta"];
       };
-
       const handleMissingByok = (envVar: string): void => {
-        if (reason === "provider_bound_artifacts") {
-          throw new HybridRefusal(401, "byok_credential_missing", `${envVar} is required for requests carrying provider-bound artifacts (fallback to Malibu refused)`);
-        }
-        if (fallbackToMalibu && malibuApiKey) {
-          lane = "malibu";
-          targetModel = malibuModel;
-          reason = "byok_fallback_to_malibu";
-          pickMalibu();
-          return;
-        }
+        if (reason === "provider_bound_artifacts") throw new HybridRefusal(401, "byok_credential_missing", `${envVar} required for provider-bound artifacts`);
+        if (fallbackToMalibu && malibuApiKey) { lane = "malibu"; targetModel = malibuModel; reason = "byok_fallback_to_malibu"; pickMalibu(); return; }
         throw new HybridRefusal(401, "byok_credential_missing", `${envVar} is not configured for BYOK routing`);
       };
-
-      if (lane === "malibu") {
-        pickMalibu();
-      } else if (provider === "anthropic") {
+      if (lane === "malibu") pickMalibu();
+      else if (provider === "anthropic") {
         if (!anthropicApiKey) handleMissingByok("ANTHROPIC_API_KEY");
         else {
-          upstreamURL = `${anthropicOrigin}${path}`;
-          upstreamHeaders["x-api-key"] = anthropicApiKey;
-          const ver = req.headers["anthropic-version"];
-          upstreamHeaders["anthropic-version"] = typeof ver === "string" && ver.trim() !== "" ? ver.trim() : "2023-06-01";
-          const beta = req.headers["anthropic-beta"];
-          if (typeof beta === "string" && beta.trim() !== "") upstreamHeaders["anthropic-beta"] = beta.trim();
+          upstreamURL = `${anthropicOrigin}${path}`; upstreamHeaders["x-api-key"] = anthropicApiKey;
+          const ver = req.headers["anthropic-version"]; upstreamHeaders["anthropic-version"] = typeof ver === "string" && ver.trim() !== "" ? ver.trim() : "2023-06-01";
+          const beta = req.headers["anthropic-beta"]; if (typeof beta === "string" && beta.trim() !== "") upstreamHeaders["anthropic-beta"] = beta.trim();
           delete upstreamHeaders.authorization;
         }
-      } else {
-        if (!openaiApiKey) handleMissingByok("OPENAI_API_KEY");
-        else {
-          upstreamURL = `${openaiOrigin}${path}`;
-          upstreamHeaders.authorization = `Bearer ${openaiApiKey}`;
-          delete upstreamHeaders["x-api-key"];
-        }
-      }
+      } else if (!openaiApiKey) handleMissingByok("OPENAI_API_KEY");
+      else { upstreamURL = `${openaiOrigin}${path}`; upstreamHeaders.authorization = `Bearer ${openaiApiKey}`; delete upstreamHeaders["x-api-key"]; }
 
       logLane = lane;
       logModel = targetModel;

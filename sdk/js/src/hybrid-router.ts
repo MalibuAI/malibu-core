@@ -246,27 +246,13 @@ export function hasProviderBoundArtifacts(body: Record<string, unknown>): boolea
   const stack: Array<{ value: unknown; depth: number }> = [];
   if (Array.isArray(body.messages)) stack.push({ value: body.messages, depth: 0 });
   if (Array.isArray(body.input)) stack.push({ value: body.input, depth: 0 });
-  let visited = 0;
-  while (stack.length > 0 && visited < 4096) {
+  for (let visited = 0; stack.length > 0 && visited < 4096; visited++) {
     const { value, depth } = stack.pop()!;
-    visited++;
-    if (Array.isArray(value)) {
-      if (depth < 8) for (const item of value) if (item && typeof item === "object") stack.push({ value: item, depth: depth + 1 });
-      continue;
-    }
+    if (Array.isArray(value)) { if (depth < 8) for (const item of value) if (item && typeof item === "object") stack.push({ value: item, depth: depth + 1 }); continue; }
     if (!value || typeof value !== "object") continue;
     const rec = value as Record<string, unknown>;
-    if (rec.type === "redacted_thinking") return true;
-    if (rec.type === "thinking" && typeof rec.signature === "string" && rec.signature.trim() !== "") return true;
-    if (rec.type === "reasoning" && typeof rec.encrypted_content === "string" && rec.encrypted_content.trim() !== "") return true;
-    if (rec.reasoning && typeof rec.reasoning === "object") {
-      const enc = (rec.reasoning as Record<string, unknown>).encrypted_content;
-      if (typeof enc === "string" && enc.trim() !== "") return true;
-    }
-    if (depth < 8) {
-      if (Array.isArray(rec.content)) stack.push({ value: rec.content, depth: depth + 1 });
-      if (Array.isArray(rec.output)) stack.push({ value: rec.output, depth: depth + 1 });
-    }
+    if (rec.type === "redacted_thinking" || (rec.type === "thinking" && typeof rec.signature === "string" && rec.signature.trim() !== "") || (rec.type === "reasoning" && typeof rec.encrypted_content === "string" && rec.encrypted_content.trim() !== "") || (rec.reasoning && typeof rec.reasoning === "object" && typeof (rec.reasoning as Record<string, unknown>).encrypted_content === "string" && ((rec.reasoning as Record<string, unknown>).encrypted_content as string).trim() !== "")) return true;
+    if (depth < 8) { if (Array.isArray(rec.content)) stack.push({ value: rec.content, depth: depth + 1 }); if (Array.isArray(rec.output)) stack.push({ value: rec.output, depth: depth + 1 }); }
   }
   return false;
 }
@@ -341,45 +327,19 @@ export function classifyHybridTurn(input: ClassifyHybridTurnInput): HybridClassi
     if (save && input.persistStickiness !== false) input.stickiness?.set(conversationKey, { lane, model, reason, updatedAtMs: nowMs, expiresAtMs: nowMs + cacheTtlMs });
     return { lane, model, baselineClosedModel, reason, sticky, conversationKey };
   };
-
-  // 1. Explicit malibu/*, auto, aa:*, or open-weight prefixes.
-  // Gateway auto-routing accepts "malibu/auto" verbatim (see gateway/internal/router/auto_routing_test.go).
+  // Gateway accepts "malibu/auto" verbatim (gateway/internal/router/auto_routing_test.go).
   if (isOpenWeightOrAuto(rawModel)) {
-    const target =
-      lowerModel === "malibu/auto"
-        ? "malibu/auto"
-        : lowerModel === "auto"
-          ? configuredMalibu
-          : lowerModel.startsWith("malibu/")
-            ? rawModel.slice("malibu/".length).trim() || configuredMalibu
-            : rawModel;
+    const target = lowerModel === "malibu/auto" ? "malibu/auto" : lowerModel === "auto" ? configuredMalibu : lowerModel.startsWith("malibu/") ? rawModel.slice(7).trim() || configuredMalibu : rawModel;
     return done("malibu", target, "explicit_malibu", false);
   }
-
-  // 2. Explicit byok/*.
-  if (lowerModel.startsWith("byok/")) {
-    return done("byok", rawModel.slice("byok/".length).trim() || baselineClosedModel, "explicit_byok", false);
-  }
-
-  // 3. Provider-bound artifacts stay on BYOK.
+  if (lowerModel.startsWith("byok/")) return done("byok", rawModel.slice(5).trim() || baselineClosedModel, "explicit_byok", false);
   const byokModel = rawModel || baselineClosedModel;
-  if (hasProviderBoundArtifacts(input.body)) {
-    return done("byok", byokModel, "provider_bound_artifacts", true);
-  }
-
-  // 4. Stickiness check before fast-slot offload so active BYOK pins stay warm on BYOK.
+  if (hasProviderBoundArtifacts(input.body)) return done("byok", byokModel, "provider_bound_artifacts", true);
   const thresholds = POLICY_THRESHOLDS[policy];
   const complexity = scoreComplexity(input.body, rawModel);
   const activePin = input.stickiness?.get(conversationKey, nowMs);
-
-  if (activePin?.lane === "byok") {
-    return done("byok", rawModel || activePin.model || baselineClosedModel, "sticky_byok_cache", true);
-  }
-  if (rawModel !== "" && FAST_SLOT_RE.test(lowerModel) && !complexity.thinkingEnabled && !complexity.highReasoning) {
-    return done("malibu", configuredMalibu, "fast_slot_offload", false, !activePin);
-  }
-
-  // 5. Active Malibu pin stays warm unless a strong escalation signal fires.
+  if (activePin?.lane === "byok") return done("byok", rawModel || activePin.model || baselineClosedModel, "sticky_byok_cache", true);
+  if (rawModel !== "" && FAST_SLOT_RE.test(lowerModel) && !complexity.thinkingEnabled && !complexity.highReasoning) return done("malibu", configuredMalibu, "fast_slot_offload", false, !activePin);
   if (activePin) {
     if (complexity.thinkingEnabled) return done("byok", byokModel, "escalation_thinking", false);
     if (complexity.highReasoning) return done("byok", byokModel, "escalation_reasoning_high", false);
@@ -387,12 +347,9 @@ export function classifyHybridTurn(input: ClassifyHybridTurnInput): HybridClassi
     if (complexity.score >= thresholds.escalateByok) return done("byok", byokModel, "escalation_complexity", false);
     return done("malibu", activePin.model || configuredMalibu, "sticky_malibu_cache", true);
   }
-
-  // 6. Cold-start decision.
   if (complexity.thinkingEnabled) return done("byok", byokModel, "escalation_thinking", false);
   if (complexity.highReasoning) return done("byok", byokModel, "escalation_reasoning_high", false);
-  if (complexity.score >= thresholds.coldByok) return done("byok", byokModel, "cold_start_byok", false);
-  return done("malibu", configuredMalibu, "cold_start_malibu", false);
+  return complexity.score >= thresholds.coldByok ? done("byok", byokModel, "cold_start_byok", false) : done("malibu", configuredMalibu, "cold_start_malibu", false);
 }
 
 // ---------------------------------------------------------------------------

@@ -136,6 +136,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	var capWG sync.WaitGroup
 	var capOK, capHit atomic.Int32
 	var winCh, winTx string
+	var winSeq uint64
 	var chMu sync.Mutex
 	for i := 0; i < 4; i++ {
 		i := i
@@ -152,7 +153,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 			} else {
 				capOK.Add(1)
 				chMu.Lock()
-				winCh, winTx = ch, tx
+				winCh, winTx, winSeq = ch, tx, cr.MinerCommitSeq
 				chMu.Unlock()
 			}
 		}()
@@ -162,7 +163,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if capOK.Load() != 1 || capHit.Load() != 3 {
 		t.Fatalf("cap=%d/%d", capOK.Load(), capHit.Load())
 	}
-	if up, err := pg.RecordRoutedExecution(ctx, mkRec("rm2u", "hm2", m2Hex, m2Addr, "prepaid", "bm2", 100_000, 1_500_000, winCh, winTx, now), nil, 0, 0, now); err != nil || !up.UpgradedFromTelemetry {
+	if up, err := pg.RecordRoutedExecution(ctx, mkRec("rm2u", "hm2", m2Hex, m2Addr, "prepaid", "bm2", 100_000, 1_500_000, winCh, winTx, now), nil, 0, 0, now); err != nil || !up.UpgradedFromTelemetry || up.MinerCommitSeq <= winSeq {
 		t.Fatalf("m2u=%+v/%v", up, err)
 	}
 	if pc, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xca2", "0xta2"), "", m2Hex, m2Addr, FundingBridgeTelemetry, "", 0, 1_500_000, "0xca2", "0xta2", now), nil, 0, 0, now); err != nil || !pc.DailyTelemetryCapped {

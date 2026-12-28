@@ -235,7 +235,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		FlopGN:              proof.FlopGN,
 		FlopChannelID:       proof.ChannelID,
 		FlopSettleTx:        proof.SettleTx,
-		BridgeProofVerified: true,
+		BridgeProofVerified: !clusterCtx.OptOut && !clusterCtx.WashFlagged,
 		ExecutedAt:          now,
 	}
 
@@ -265,12 +265,12 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		zeroReason = "single_buyer_daily_cap"
 	}
 	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 && commitRes.MinerRoutedCount > 0 {
-		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.CommitSeq, epochDay, now)
+		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, epochDay, now)
 	} else {
 		tier = ActiveTierNone
 		track = ""
 		if !commitRes.Duplicate && commitRes.MinerRoutedCount > 0 {
-			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.CommitSeq, now)
+			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, now)
 		}
 	}
 
@@ -302,6 +302,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	if reqID == "" {
 		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
 	}
+	// Store enforces (channel_id, settle_tx) uniqueness before insert/cap so caller-supplied IDs cannot replay proofs.
 	storeReqID := reqID
 	if !strings.HasPrefix(storeReqID, "bridge:") {
 		storeReqID = "bridge:" + storeReqID
@@ -361,7 +362,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		resp.ActiveBridge, resp.Ignored = true, "daily_telemetry_cap"
 		return resp, nil
 	}
-	resp.RoutedCount, resp.ActiveBridge = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.CommitSeq, now)
+	resp.RoutedCount, resp.ActiveBridge = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, now)
 	return resp, nil
 }
 

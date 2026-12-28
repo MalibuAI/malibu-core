@@ -842,7 +842,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	wtrVer := store.executions["req_wtr"].BridgeProofVerified
 	store.mu.RUnlock()
 	_, _, _, _, wtrTot, _ := store.LoadCampaignState(ctx, now)
-	if !wtrVer || wtrTot.RoutedCountByPub[m2Hex] != 0 {
+	if wtrVer || wtrTot.RoutedCountByPub[m2Hex] != 0 {
 		t.Fatalf("wtr=%t/%d", wtrVer, wtrTot.RoutedCountByPub[m2Hex])
 	}
 	if _, err := store.RecordRoutedExecution(ctx, RoutedExecutionRecord{RequestID: "bad_l", Funding: FundingBridgeTelemetry}, &LedgerEntry{PointsMicro: 1}, 0, 0, now); !errors.Is(err, ErrInvalidInput) {

@@ -96,7 +96,6 @@ type Server struct {
 	telemetryMu      sync.Mutex
 	telemetryClosed  bool
 	telemetryCh      chan bridgeTelemetryEvent
-	telemetryCtx     context.Context
 	telemetryCancel  context.CancelFunc
 	telemetryWG      sync.WaitGroup
 	telemetryClient  *http.Client
@@ -150,23 +149,19 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 	s.mux.HandleFunc("/v1/models", s.handleModels)
 	s.mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
 	if strings.TrimSpace(cfg.BridgeTelemetryURL) != "" {
-		telemetryClient := httpClient
-		if telemetryClient == nil {
-			allowLoopback := cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL)
-			telemetryClient = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, allowLoopback)
+		tClient := httpClient
+		if tClient == nil {
+			tClient = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
 		}
 		tCtx, tCancel := context.WithCancel(context.Background())
-		s.telemetryCtx = tCtx
-		s.telemetryCancel = tCancel
-		s.telemetryClient = telemetryClient
+		s.telemetryCancel, s.telemetryClient = tCancel, tClient
 		s.telemetryCh = make(chan bridgeTelemetryEvent, bridgeTelemetryQueueCapacity)
 		for i := 0; i < bridgeTelemetryWorkerCount; i++ {
 			s.telemetryWG.Add(1)
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
-		hasTok := strings.TrimSpace(cfg.BridgeTelemetryToken) != ""
-		if !hasTok {
-			s.logger.Printf("WARNING: flop-bridge bridge_telemetry_url configured without bridge_telemetry_token; production Coordinator requires MALIBU_FLOP_TELEMETRY_TOKEN")
+		if strings.TrimSpace(cfg.BridgeTelemetryToken) == "" {
+			s.logger.Printf("WARNING: flop-bridge bridge_telemetry_url set without bridge_telemetry_token (Coordinator requires MALIBU_FLOP_TELEMETRY_TOKEN)")
 		} else {
 			s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=true", isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
 		}
@@ -618,31 +613,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if s.cfg.BridgeProofSecret != "" && strings.TrimSpace(res.ChannelID) != "" && strings.TrimSpace(res.SettleTx) != "" {
 		usage := buildUsage(parsed.Chat, res)
-		channelID := strings.TrimSpace(res.ChannelID)
-		settleTx := strings.TrimSpace(res.SettleTx)
-		nowUTC := time.Now().UTC()
 		proof, signErr := SignBridgeProof(s.cfg.BridgeProofSecret, BridgeProofPayload{
 			PubkeyHex:        hex.EncodeToString(cand.Pubkey[:]),
 			MinerSS58:        cand.Miner,
-			ChannelID:        channelID,
-			SettleTx:         settleTx,
+			ChannelID:        strings.TrimSpace(res.ChannelID),
+			SettleTx:         strings.TrimSpace(res.SettleTx),
 			FlopGN:           res.FlopGN,
 			PromptTokens:     usage.PromptTokens,
 			CompletionTokens: usage.CompletionTokens,
-			TS:               nowUTC.Unix(),
+			TS:               time.Now().UTC().Unix(),
 		})
 		if signErr != nil {
 			s.logger.Printf("flop-bridge proof signing error model=%s err=%v", parsed.ModelCfg.UpstreamID, signErr)
 		} else {
 			w.Header().Set(BridgeProofHeader, proof)
-			if strings.TrimSpace(s.cfg.BridgeTelemetryURL) != "" {
-				s.enqueueBridgeTelemetry(bridgeTelemetryEvent{
-					RequestID:  DeterministicBridgeTelemetryID(channelID, settleTx),
-					Proof:      proof,
-					Model:      parsed.ModelCfg.UpstreamID,
-					ExecutedAt: nowUTC.Format(time.RFC3339),
-				})
-			}
+			s.enqueueBridgeTelemetry(bridgeTelemetryEvent{RequestID: DeterministicBridgeTelemetryID(res.ChannelID, res.SettleTx), Proof: proof, Model: parsed.ModelCfg.UpstreamID})
 		}
 	}
 

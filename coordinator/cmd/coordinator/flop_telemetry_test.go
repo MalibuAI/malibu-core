@@ -43,7 +43,7 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 		{"", &cfg, true, "127.0.0.1:1", "", "", http.StatusNotFound},
 		{proofKey, &cfg, true, "127.0.0.1:1", "", proofKey, http.StatusNotFound},
 		{gwKey, &cfg, true, "127.0.0.1:1", "", gwKey, http.StatusNotFound},
-		{indepTok, &cfg, false, "127.0.0.1:1", "", indepTok, http.StatusNotFound},
+		{indepTok, &cfg, false, "127.0.0.1:1", "", indepTok, http.StatusNotFound}, // public port + loopback peer -> 404
 		{indepTok, &cfg, true, "203.0.113.10:1", "", indepTok, http.StatusNotFound},
 		{indepTok, &cfg, true, "127.0.0.1:1", "203.0.113.10", indepTok, http.StatusNotFound},
 		{indepTok, &cfg, true, "127.0.0.1:1", "", "", http.StatusUnauthorized},

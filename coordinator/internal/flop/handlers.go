@@ -313,9 +313,16 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// IsDirectLoopbackRequest reports whether r arrives directly from a loopback TCP peer with no proxy headers.
+// IsDirectLoopbackRequest reports whether r arrives directly from a loopback peer without proxy headers.
 func IsDirectLoopbackRequest(r *http.Request) bool {
-	if r == nil || !isLoopbackRemoteAddr(r.RemoteAddr) {
+	if r == nil {
+		return false
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if ip, err := netip.ParseAddr(host); err != nil || !ip.Unmap().IsLoopback() {
 		return false
 	}
 	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
@@ -324,19 +331,6 @@ func IsDirectLoopbackRequest(r *http.Request) bool {
 		}
 	}
 	return true
-}
-
-func isLoopbackRemoteAddr(remoteAddr string) bool {
-	trimmed := strings.TrimSpace(remoteAddr)
-	if trimmed == "" {
-		return false
-	}
-	host := trimmed
-	if h, _, err := net.SplitHostPort(trimmed); err == nil {
-		host = h
-	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.Unmap().IsLoopback()
 }
 
 func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuthorizedBearer bool) {

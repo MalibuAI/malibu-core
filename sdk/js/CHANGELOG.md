@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+- **`malibu proxy --hybrid`** (#662): opt-in local split-routing proxy on
+  `http://127.0.0.1:8474` (separate from the EHBP TEE-only proxy on `8473`).
+  Keeps commercial `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` traffic directly
+  between the user's machine and Anthropic/OpenAI while routing fast slots and
+  routine turns to Malibu open models (`--hybrid-policy
+  balanced|conservative|aggressive`, `--byok-provider`, `--malibu-model`,
+  `--fallback-to-malibu`). Fails closed (`401 byok_credential_missing`) when
+  BYOK keys are missing unless `--fallback-to-malibu` is passed, pins
+  provider-bound artifacts to `byok`, and uses 5-minute SHA-256 LRU
+  warm-cache stickiness. Consumer OAuth tokens are never collected or proxied.
+- **`malibu connect <claude-code|codex> --hybrid`** (`--hybrid-policy`): writes
+  `~/.config/malibu/hybrid.json` and points Claude Code or Codex at
+  `127.0.0.1:8474` (`--hybrid` is incompatible with `--tee`). Reversible via
+  `malibu disconnect`, which restores backed-up files and cleans up
+  `hybrid.json`.
+- **`malibu usage [--days <n>] [--json] [--reset]`**: prints aggregate turn
+  splits and approximate list-price savings from
+  `~/.config/malibu/hybrid-usage.jsonl` (mode `0600`; no prompts, responses,
+  or API keys stored).
+- **Programmatic API exports**: `startHybridProxy`, `classifyHybridTurn`,
+  `HybridStickinessStore`, `HybridUsageStore`, `summarizeHybridUsage`,
+  `renderHybridUsageTable`, `readHybridConfig`, and related types/constants
+  from `@malibu-ai/sdk`.
+
 ## 0.5.0
 
 - **`malibu login` / `malibu logout`**: browser sign-in through the gateway's

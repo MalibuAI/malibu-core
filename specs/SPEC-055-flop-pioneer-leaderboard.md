@@ -168,9 +168,9 @@ third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 per-miner O(1)-ring token-bucket rate limit, `"bridge:"`-namespaced `request_id`s
 (preventing collision with paid `request_id`s), and HMAC-SHA256 `VerifyBridgeProof`
 (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m` replay window, `60s` `executed_at`
-binding, and `(channel_id, settle_tx)` uniqueness via migration 039's
-`idx_flop_routed_executions_channel_settle_tx`; `GatewayServiceToken` is
-rejected). Remote peers require independent `MALIBU_FLOP_TELEMETRY_TOKEN`;
+binding, and `(channel_id, settle_tx)` replay/upgrade serialization backed by
+migration 039's partial B-tree index `idx_flop_routed_executions_channel_settle_tx`;
+`GatewayServiceToken` is rejected). Remote peers require independent `MALIBU_FLOP_TELEMETRY_TOKEN`;
 single-host mode confines the route strictly to `listen.internal_port`
 (`onGatewayInternalListener`, `404` on buyer/provider ports) with direct
 loopback + derived SSRF bearer. `schemas/` defines no FLOP leaderboard schema

@@ -234,15 +234,7 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				if cp.Summary.EligibleMiners > 0 {
 					cp.Summary.EligibleMiners--
 				}
-				if removedRow.ActiveTier == ActiveTierNative {
-					if cp.Summary.ActiveNativeMiners > 0 {
-						cp.Summary.ActiveNativeMiners--
-					}
-				} else if removedRow.ActiveTier == ActiveTierBridge || removedRow.ActiveBridge {
-					if cp.Summary.ActiveBridgeMiners > 0 {
-						cp.Summary.ActiveBridgeMiners--
-					}
-				}
+				cp.Summary.ActiveNativeMiners, cp.Summary.ActiveBridgeMiners = recountActiveMiners(cp.Miners)
 				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
 				s.cached = &cp
 				projCopy = &cp

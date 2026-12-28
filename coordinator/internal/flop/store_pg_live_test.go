@@ -33,14 +33,7 @@ func ephemeralDBToken(t *testing.T) string {
 }
 
 func buildTestPGURL(user, tok, host, port string) string {
-	u := &url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(user, tok),
-		Host:     host + ":" + port,
-		Path:     "flop_t",
-		RawQuery: "sslmode=disable",
-	}
-	return u.String()
+	return (&url.URL{Scheme: "postgres", User: url.UserPassword(user, tok), Host: host + ":" + port, Path: "flop_t", RawQuery: "sslmode=disable"}).String()
 }
 
 func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
@@ -73,7 +66,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = adminDB.Close() })
 	if err := statsmigrations.Apply(ctx, adminDB); err != nil {
-		t.Fatalf("migrations 001..039: %v", err)
+		t.Fatal(err)
 	}
 	if _, err := adminDB.ExecContext(ctx, "ALTER ROLE flop_campaign_writer WITH LOGIN PASSWORD "+pq.QuoteLiteral(writerTok)); err != nil {
 		t.Fatal(err)
@@ -162,9 +155,15 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	}, nil, 0, 0, now); err != nil || !pr.Duplicate {
 		t.Fatalf("post-upgrade retry: %+v err=%v", pr, err)
 	}
-	_, dupErr := writerDB.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id, pubkey_hex, miner_ss58, model, normalized_model, funding, flop_channel_id, flop_settle_tx) VALUES ('dup_idx', $1, $2, 'm', $3, 'bridge_telemetry', '0xch_l', '0xtx_l')`, pubHex, mAddr, norm)
-	if !isPGChannelSettleUniqueViolation(dupErr) {
-		t.Fatalf("expected unique index violation, got %v", dupErr)
+	if _, err := pg.RecordRoutedExecution(ctx, RoutedExecutionRecord{
+		RequestID: "req_replay_after_upg", PubkeyHex: pubHex, MinerSS58: mAddr, Model: "m", NormalizedModel: norm,
+		Funding: "prepaid", FlopChannelID: "0xch_l", FlopSettleTx: "0xtx_l", BridgeProofVerified: true, ExecutedAt: now,
+	}, nil, 0, 0, now); !errors.Is(err, ErrProofReplayed) {
+		t.Fatalf("expected ErrProofReplayed on duplicate (channel_id, settle_tx), got %v", err)
+	}
+	var hasIdx bool
+	if err := adminDB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_flop_routed_executions_channel_settle_tx')`).Scan(&hasIdx); err != nil || !hasIdx {
+		t.Fatalf("expected migration 039 index present (hasIdx=%t err=%v)", hasIdx, err)
 	}
 	cCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()

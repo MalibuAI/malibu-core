@@ -992,12 +992,8 @@ func TestBridgeTelemetryConcurrentOptOutAndSnapshot(t *testing.T) {
 
 func TestPGUniqueViolationConstraintClassification(t *testing.T) {
 	reqErr := &pq.Error{Code: "23505", Constraint: "flop_routed_executions_request_id_key"}
-	chErr := &pq.Error{Code: "23505", Constraint: "idx_flop_routed_executions_channel_settle_tx"}
 	otherErr := &pq.Error{Code: "23505", Constraint: "flop_miner_claims_pubkey_hex_key"}
-	if !isPGRequestIDUniqueViolation(reqErr) || isPGRequestIDUniqueViolation(chErr) || isPGRequestIDUniqueViolation(otherErr) {
+	if !isPGRequestIDUniqueViolation(reqErr) || isPGRequestIDUniqueViolation(otherErr) {
 		t.Fatalf("unexpected request_id 23505 classification")
-	}
-	if !isPGChannelSettleUniqueViolation(chErr) || isPGChannelSettleUniqueViolation(reqErr) || isPGChannelSettleUniqueViolation(otherErr) {
-		t.Fatalf("unexpected channel_settle_tx 23505 classification")
 	}
 }

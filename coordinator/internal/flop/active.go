@@ -297,8 +297,6 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	if reqID == "" {
 		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
 	}
-	// Namespace all persisted telemetry request_ids under "bridge:" so a caller-supplied
-	// req.RequestID can never squat on or collide with a paid routed_billing_charges request_id.
 	storeReqID := reqID
 	if !strings.HasPrefix(storeReqID, "bridge:") {
 		storeReqID = "bridge:" + storeReqID
@@ -322,8 +320,6 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		if pErr != nil {
 			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
 		}
-		// Bind executed_at tightly to the HMAC-authenticated proof.TS (within maxProofFutureSkew = 60s)
-		// and within the VerifyBridgeProof replay window so callers cannot skew timestamps.
 		skewFromProof := parsed.Sub(time.Unix(proof.TS, 0).UTC())
 		if skewFromProof < 0 {
 			skewFromProof = -skewFromProof
@@ -414,6 +410,19 @@ func sha256Hex(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// recountActiveMiners derives ActiveNativeMiners and ActiveBridgeMiners directly
+// from the final leaderboard rows so summary counters never drift or double-count.
+func recountActiveMiners(miners []LeaderboardMiner) (nativeCount, bridgeCount int) {
+	for i := range miners {
+		if miners[i].ActiveTier == ActiveTierNative {
+			nativeCount++
+		} else if miners[i].ActiveTier == ActiveTierBridge || miners[i].ActiveBridge || miners[i].RoutedCount > 0 {
+			bridgeCount++
+		}
+	}
+	return nativeCount, bridgeCount
+}
+
 func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, totalRoutedCount int64, totalRoutedGN float64, now time.Time) (int64, bool) {
 	s.mu.Lock()
 	if s.cached == nil {
@@ -440,7 +449,6 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	miners := make([]LeaderboardMiner, len(prev.Miners))
 	copy(miners, prev.Miners)
 	row := &miners[idx]
-	wasCounted := row.ActiveBridge || row.ActiveTier == ActiveTierBridge || row.ActiveTier == ActiveTierNative
 	row.ActiveBridge = true
 	if totalRoutedCount > row.RoutedCount {
 		row.RoutedCount = totalRoutedCount
@@ -451,9 +459,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	routedCount := row.RoutedCount
 
 	summary := prev.Summary
-	if !wasCounted {
-		summary.ActiveBridgeMiners++
-	}
+	summary.ActiveNativeMiners, summary.ActiveBridgeMiners = recountActiveMiners(miners)
 
 	updated := *prev
 	updated.GeneratedAt = now.UTC().Format(time.RFC3339)
@@ -511,7 +517,6 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	row := &miners[idx]
 	targetSS58 := row.SS58Address
 	wasNative := row.ActiveTier == ActiveTierNative
-	wasBridgeCounted := !wasNative && (row.ActiveTier == ActiveTierBridge || row.ActiveBridge)
 	row.ActiveBridge = true
 	if totalRoutedCount > row.RoutedCount {
 		row.RoutedCount = totalRoutedCount
@@ -529,19 +534,11 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	if track == TrackActiveVerified022 {
 		row.ActiveTier = ActiveTierNative
 		row.ActiveMultiplier = 10
-		if !wasNative {
-			summary.ActiveNativeMiners++
-			if wasBridgeCounted && summary.ActiveBridgeMiners > 0 {
-				summary.ActiveBridgeMiners--
-			}
-		}
 	} else if !wasNative {
 		row.ActiveTier = ActiveTierBridge
 		row.ActiveMultiplier = 5
-		if !wasBridgeCounted {
-			summary.ActiveBridgeMiners++
-		}
 	}
+	summary.ActiveNativeMiners, summary.ActiveBridgeMiners = recountActiveMiners(miners)
 
 	sort.Slice(miners, func(i, j int) bool {
 		if miners[i].TotalMicro != miners[j].TotalMicro {

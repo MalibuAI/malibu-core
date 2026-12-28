@@ -1459,7 +1459,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		return RoutedExecutionCommitResult{}, err
 	}
 
-	// Backed by partial unique index idx_flop_routed_executions_channel_settle_tx (migration 039).
+	// Backed by partial B-tree index idx_flop_routed_executions_channel_settle_tx (migration 039).
 	if upgradeRowID == 0 && rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
 		var replayID int64
 		var replayFunding, replayPub, replayChannel, replayTx string
@@ -1589,9 +1589,6 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			if isPGRequestIDUniqueViolation(err) {
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
-			if isPGChannelSettleUniqueViolation(err) {
-				return RoutedExecutionCommitResult{}, ErrProofReplayed
-			}
 			return RoutedExecutionCommitResult{}, err
 		}
 		rows, err := res.RowsAffected()
@@ -1614,9 +1611,6 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		); err != nil {
 			if isPGRequestIDUniqueViolation(err) {
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
-			}
-			if isPGChannelSettleUniqueViolation(err) {
-				return RoutedExecutionCommitResult{}, ErrProofReplayed
 			}
 			return RoutedExecutionCommitResult{}, err
 		}
@@ -1658,22 +1652,11 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}, nil
 }
 
-const (
-	pgUniqueConstraintRequestID     = "flop_routed_executions_request_id_key"
-	pgUniqueConstraintChannelSettle = "idx_flop_routed_executions_channel_settle_tx"
-)
+const pgUniqueConstraintRequestID = "flop_routed_executions_request_id_key"
 
 func isPGRequestIDUniqueViolation(err error) bool {
-	return isPGUniqueConstraintViolation(err, pgUniqueConstraintRequestID)
-}
-
-func isPGChannelSettleUniqueViolation(err error) bool {
-	return isPGUniqueConstraintViolation(err, pgUniqueConstraintChannelSettle)
-}
-
-func isPGUniqueConstraintViolation(err error, exactConstraint string) bool {
 	var pqErr *pq.Error
-	return errors.As(err, &pqErr) && string(pqErr.Code) == "23505" && pqErr.Constraint == exactConstraint
+	return errors.As(err, &pqErr) && string(pqErr.Code) == "23505" && pqErr.Constraint == pgUniqueConstraintRequestID
 }
 
 func (s *PGStore) UpdateLeaderboardProjection(ctx context.Context, projection *LeaderboardPayload, now time.Time) error {

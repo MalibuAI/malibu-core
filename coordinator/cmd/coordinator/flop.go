@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -141,10 +142,12 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 	return svc, cleanup
 }
 
-// withFlopCampaign mounts /internal/flop/* (SPEC-055) on the buyer internal server surface.
-// Note: flopGenesisAdapter.UnifiedNodes() intentionally omits ActiveBridge because Season 1 Sprint
-// tracks Genesis/claimed/paid-active participants, whereas GET /v1/stats/flop-leaderboard powers
-// the FLOP Network Directory.
+func isStrictLoopbackBindAddr(raw string) bool {
+	ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+// withFlopCampaign mounts /internal/flop/* (SPEC-055) on the internal server surface.
 func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, logger zerolog.Logger) http.Handler {
 	if svc == nil || cfg == nil {
 		return base
@@ -154,24 +157,23 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
 	proofSecret := strings.TrimSpace(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET"))
 	requireDedicatedInternalListener := false
+	loopbackInternalReady := cfg.Listen.InternalPort > 0 && isStrictLoopbackBindAddr(cfg.Listen.InternalBindAddress)
 	switch {
 	case telemetryToken != "":
 		handler.WithTelemetryServiceToken(telemetryToken)
-	case proofSecret != "" && cfg.Listen.InternalPort > 0:
-		// Single-host co-located mode: confined strictly to the dedicated loopback-only
-		// listen.internal_port (onGatewayInternalListener, never proxied by nginx), with
-		// isDirectLoopbackRequest + derived SSRF bearer + HMAC VerifyBridgeProof.
+	case proofSecret != "" && loopbackInternalReady:
+		// Confined strictly to loopback listen.internal_port via unforgeable onGatewayInternalListener.
 		handler.WithLoopbackTelemetryBearer(flop.DeriveBridgeTelemetryToken(proofSecret))
 		requireDedicatedInternalListener = true
 	default:
 		requireDedicatedInternalListener = true
-		subLog.Warn().Int("internal_port", cfg.Listen.InternalPort).Msg("flop bridge telemetry disabled: configure MALIBU_FLOP_TELEMETRY_TOKEN or (MALIBU_FLOP_BRIDGE_PROOF_SECRET + listen.internal_port)")
+		subLog.Warn().Int("internal_port", cfg.Listen.InternalPort).Bool("loopback_bind", isStrictLoopbackBindAddr(cfg.Listen.InternalBindAddress)).Msg("flop bridge telemetry disabled: configure MALIBU_FLOP_TELEMETRY_TOKEN or (MALIBU_FLOP_BRIDGE_PROOF_SECRET + loopback listen.internal_port)")
 	}
 	var mounted http.Handler = handler
 	if requireDedicatedInternalListener {
 		mounted = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimPrefix(r.URL.Path, flop.InternalPrefix) == "bridge-telemetry" {
-				if cfg.Listen.InternalPort <= 0 || !onGatewayInternalListener(r) {
+				if !loopbackInternalReady || !onGatewayInternalListener(r) {
 					writeInternalNotFound(w)
 					return
 				}

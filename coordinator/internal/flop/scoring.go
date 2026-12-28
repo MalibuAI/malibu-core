@@ -627,13 +627,9 @@ func BuildLeaderboardPayloadWithPolicy(
 		if nativeMicro > 0 {
 			tier = ActiveTierNative
 			mult = 10
-			summary.ActiveNativeMiners++
 		} else if bridgeMicro > 0 {
 			tier = ActiveTierBridge
 			mult = 5
-			summary.ActiveBridgeMiners++
-		} else if routedCount > 0 {
-			summary.ActiveBridgeMiners++
 		}
 
 		claimStatus := StatusUnclaimed
@@ -722,6 +718,7 @@ func BuildLeaderboardPayloadWithPolicy(
 			rows[i].RankDelta24h = prev - rows[i].Rank
 		}
 	}
+	summary.ActiveNativeMiners, summary.ActiveBridgeMiners = recountActiveMiners(rows)
 
 	highlights := buildHighlights(rows)
 	race := buildSprintRace(rows, pubBySS58, totals.DailyByPubkey, now)

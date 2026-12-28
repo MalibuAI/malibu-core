@@ -699,8 +699,7 @@ func (s *Service) Refresh(parent context.Context) error {
 			if _, mPub, err := decodeSS58Cached(row.SS58Address); err == nil && optOuts[mPub] {
 				continue
 			}
-			if pm, ok := prevBySS58[row.SS58Address]; ok && (pm.RoutedCount > row.RoutedCount || pm.RoutedGN > row.RoutedGN) {
-				wasCounted := row.ActiveBridge || row.ActiveTier == ActiveTierBridge || row.ActiveTier == ActiveTierNative
+			if pm, ok := prevBySS58[row.SS58Address]; ok && (pm.ActiveBridge || pm.RoutedCount > row.RoutedCount || pm.RoutedGN > row.RoutedGN) {
 				row.ActiveBridge = row.ActiveBridge || pm.ActiveBridge
 				if pm.RoutedCount > row.RoutedCount {
 					row.RoutedCount = pm.RoutedCount
@@ -708,12 +707,10 @@ func (s *Service) Refresh(parent context.Context) error {
 				if pm.RoutedGN > row.RoutedGN {
 					row.RoutedGN = pm.RoutedGN
 				}
-				if row.ActiveBridge && !wasCounted {
-					payload.Summary.ActiveBridgeMiners++
-					payload.ActiveBridgeCount = payload.Summary.ActiveBridgeMiners
-				}
 			}
 		}
+		payload.Summary.ActiveNativeMiners, payload.Summary.ActiveBridgeMiners = recountActiveMiners(payload.Miners)
+		payload.ActiveBridgeCount = payload.Summary.ActiveBridgeMiners
 	}
 	s.cached = payload
 	s.cachedAt = now

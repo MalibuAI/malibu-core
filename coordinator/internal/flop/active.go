@@ -307,7 +307,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		return BridgeTelemetryResponse{}, fmt.Errorf("%w: model exceeds 128 characters", ErrInvalidInput)
 	}
 	if model == "" {
-		model = "qwen/qwen3-14b"
+		model = DefaultFlopModel
 	}
 
 	executedAt := time.Unix(proof.TS, 0).UTC()

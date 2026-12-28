@@ -257,6 +257,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 			continue
 		}
 		payloadBytes, err := json.Marshal(ev)
+		ev.Proof = ""
 		if err != nil {
 			continue
 		}

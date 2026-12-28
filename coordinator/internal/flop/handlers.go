@@ -31,7 +31,7 @@ const (
 	defaultTelGlobalBurst    = 75.0
 	defaultTelPreverifyRate  = 50.0
 	defaultTelPreverifyBurst = 100.0
-	maxTelemetryMinerBuckets = 2048
+	maxTelemetryMinerBuckets = 8192
 )
 
 type tokenBucketState struct {
@@ -93,7 +93,11 @@ func (l *keyedTelemetryLimiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cur, exists := l.byMiner[key]
-	next, ok := advanceBucket(cur, exists, l.minerRate, l.minerBurst, now)
+	initBurst := l.minerBurst
+	if !exists && l.ringFilled {
+		initBurst = 1.0
+	}
+	next, ok := advanceBucket(cur, exists, l.minerRate, initBurst, now)
 	if !ok {
 		if exists {
 			l.byMiner[key] = next
@@ -125,9 +129,8 @@ type Handler struct {
 	gatewayServiceToken string
 	logger              zerolog.Logger
 
-	telemetryServiceToken     string
-	allowLoopbackWithoutToken bool
-	telemetryLimiter          *keyedTelemetryLimiter
+	telemetryServiceToken string
+	telemetryLimiter      *keyedTelemetryLimiter
 }
 
 // NewHandler constructs an HTTP handler for /internal/flop/* (bridge-telemetry fails closed unless configured).
@@ -156,13 +159,20 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
-	if route == "bridge-telemetry" {
+	if strings.Trim(route, "/") == "bridge-telemetry" {
 		if !IsDirectLoopbackRequest(r) {
 			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Loopback peer required")
 			return
 		}
-		hasAuth := h.telemetryServiceToken != "" && auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken)
-		if !hasAuth && (h.telemetryServiceToken != "" || !h.allowLoopbackWithoutToken) {
+		now := time.Now().UTC()
+		if h.service != nil && h.service.now != nil {
+			now = h.service.now().UTC()
+		}
+		if h.telemetryServiceToken == "" || !auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken) {
+			if h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
+				writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 			return
 		}
@@ -174,7 +184,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge_proof_unconfigured", "FLOP bridge telemetry verification is not configured")
 			return
 		}
-		h.handleBridgeTelemetry(w, r, hasAuth)
+		h.handleBridgeTelemetry(w, r, now)
 		return
 	}
 
@@ -320,18 +330,13 @@ func IsDirectLoopbackRequest(r *http.Request) bool {
 		strings.TrimSpace(r.Header.Get("Forwarded")) == ""
 }
 
-func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuth bool) {
-	now := h.service.now().UTC()
-	if !hasAuth && h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
-		return
-	}
+func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, now time.Time) {
 	var req BridgeTelemetryRequest
 	if !decodeStrictJSONBody(w, r, maxTelemetryBodyBytes, &req) {
 		return
 	}
 	fail := func(err error) {
-		if !hasAuth && errors.Is(err, ErrInvalidProof) {
+		if errors.Is(err, ErrInvalidProof) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
 			return
 		}

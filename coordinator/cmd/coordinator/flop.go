@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -176,17 +177,18 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	} else {
 		subLog.Warn().Bool("token_set", tok != "").Bool("internal_loopback", loopOK).Msg("flop bridge telemetry disabled: set independent MALIBU_FLOP_TELEMETRY_TOKEN on loopback internal_port")
 	}
-	mounted := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimPrefix(r.URL.Path, flop.InternalPrefix) == "bridge-telemetry" && (!enabled || !onGatewayInternalListener(r) || !flop.IsDirectLoopbackRequest(r)) {
+	// internal_port is direct loopback (no reverse proxy).
+	mux := http.NewServeMux()
+	mux.Handle(flop.InternalPrefix, handler)
+	mux.Handle("/", base)
+	const telPath = flop.InternalPrefix + "bridge-telemetry"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if path.Clean(r.URL.Path) == telPath && (r.URL.Path != telPath || !enabled || !onGatewayInternalListener(r) || !flop.IsDirectLoopbackRequest(r)) {
 			writeInternalNotFound(w)
 			return
 		}
-		handler.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r)
 	})
-	mux := http.NewServeMux()
-	mux.Handle(flop.InternalPrefix, mounted)
-	mux.Handle("/", base)
-	return mux
 }
 
 type flopGenesisAdapter struct {

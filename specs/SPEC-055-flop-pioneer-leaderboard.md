@@ -124,12 +124,10 @@ All ledger math MUST execute in integer `points_micro` (`1 pt = 1,000,000`):
 - Bridge directory telemetry (`POST /internal/flop/bridge-telemetry`,
   `funding = "bridge_telemetry"`) records `active_bridge = true`, `routed_count`,
   and `routed_gn` with **0** `flop_points_ledger` rows (`0` points), upgrading
-  atomically into `routed-execution` on paid settlement. `bridge_proof_verified`
-  is `FALSE` when opted-out/wash-flagged at write time so un-flagging never
-  resurrects ineligible volume while keeping `(flop_channel_id, flop_settle_tx)`
-  consumed (`flop_routed_executions` is `flop_campaign_writer`-only per migration
-  `036`, so zero external dashboards query `bridge_proof_verified` and migration
-  `039` requires zero backfill).
+  into `routed-execution` on paid settlement (keeping telemetry `executed_at`
+  while ledger `epoch_day` uses `charge.Day`, and ANDing `bridge_proof_verified`;
+  `flop_routed_executions` is `flop_campaign_writer`-only with zero external
+  readers and zero migration `039` backfill).
 
 ### SPEC-055-R004 - `sr25519` Claim, Profile, and Opt-Out Protocol
 

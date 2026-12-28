@@ -2669,6 +2669,7 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		received       []bridgeTelemetryEvent
 		sawUA, sawAuth string
 		retryOnce      atomic.Bool
+		replayOnce     atomic.Bool
 	)
 	gate := make(chan struct{})
 	telSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2685,17 +2686,22 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		mu.Lock()
 		received, sawUA, sawAuth = append(received, ev), r.Header.Get("User-Agent"), r.Header.Get("Authorization")
 		mu.Unlock()
+		if replayOnce.CompareAndSwap(false, true) {
+			w.WriteHeader(409)
+			_, _ = w.Write([]byte(`{"error":{"code":"proof_replayed"}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"active_bridge":true}`))
 	}))
 	defer telSrv.Close()
 
 	cfg := testBridgeConfig(t, "", "", nil, nil)
 	cfg.StaticMiners = []StaticMinerConfig{{Miner: mAddr, Endpoint: offerSrv.URL, Models: []string{"qwen/qwen3-14b"}}}
-	cfg.BridgeProofSecret, cfg.BridgeTelemetryToken, cfg.BridgeTelemetryURL = "tel-sec", "indep-tok", telSrv.URL+"/internal/flop/bridge-telemetry"
+	cfg.BridgeProofSecret, cfg.BridgeTelemetryToken, cfg.BridgeTelemetryURL = "s", "tok", telSrv.URL+"/x"
 	var seq atomic.Int32
 	srv, err := NewServer(cfg, &fakeRunner{handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) {
 		n := seq.Add(1)
-		return SessionResult{Reply: "ok", FinishReason: "stop", PromptTokens: 24, CompletionTokens: 12, ChannelID: fmt.Sprintf("0x%064x", n), SettleTx: fmt.Sprintf("0x%064x", 100+n), FlopGN: 77.5}, nil
+		return SessionResult{Reply: "ok", FinishReason: "stop", PromptTokens: 8, CompletionTokens: 4, ChannelID: fmt.Sprintf("0x%064x", n), SettleTx: fmt.Sprintf("0x%064x", 99+n), FlopGN: 77.5}, nil
 	}}, NewSafeHTTPClient(5*time.Second, true), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2707,7 +2713,7 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, r)
 		if rec.Code != 200 || rec.Header().Get(BridgeProofHeader) == "" {
-			t.Fatalf("turn %d=%d", i, rec.Code)
+			t.Fatalf("t%d=%d", i, rec.Code)
 		}
 	}
 	close(gate)
@@ -2722,15 +2728,15 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 	mu.Lock()
 	got, ua, authHdr := append([]bridgeTelemetryEvent(nil), received...), sawUA, sawAuth
 	mu.Unlock()
-	if len(got) != 3 || ua != FlopBridgeUserAgent || authHdr != "Bearer "+cfg.BridgeTelemetryToken {
-		t.Fatalf("drained=%d/%q/%q", len(got), ua, authHdr)
+	if len(got) != 3 || ua != FlopBridgeUserAgent || authHdr != "Bearer tok" || srv.telemetryDropped.Load() != 0 {
+		t.Fatalf("d=%d/%q/%q/%d", len(got), ua, authHdr, srv.telemetryDropped.Load())
 	}
 	for i, ev := range got {
 		parts := strings.Split(ev.Proof, ".")
 		if ev.Model != "qwen/qwen3-14b" || ev.RequestID == "" || len(parts) != 2 {
 			t.Fatalf("ev[%d]=%+v", i, ev)
 		}
-		mac := hmac.New(sha256.New, []byte(cfg.BridgeProofSecret))
+		mac := hmac.New(sha256.New, []byte("s"))
 		_, _ = mac.Write([]byte(parts[0]))
 		raw, err := base64.RawURLEncoding.DecodeString(parts[0])
 		var p BridgeProofPayload

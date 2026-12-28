@@ -555,7 +555,7 @@ func (s *MemoryStore) minerStatsLocked(pub string, optedOut bool) (cnt int64, gn
 		}
 	}
 	if maxID > 0 {
-		// 35-bit append-only row id << 28 | clamped 28-bit paid count (no runtime DELETE path; zero bit spill).
+		// 35-bit append-only row id << 28 | clamped 28-bit paid count.
 		seq = (maxID << 28) + min(paid, (1<<28)-1)
 	}
 	return cnt, gn, seq
@@ -673,7 +673,7 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			if p.FlopGN > 0 {
 				rec.FlopGN = p.FlopGN
 			}
-			rec.BridgeProofVerified = !ineligible && (p.BridgeProofVerified || rec.BridgeProofVerified)
+			rec.BridgeProofVerified = !ineligible && p.BridgeProofVerified && rec.BridgeProofVerified
 			if p.FlopChannelID != "" && p.FlopSettleTx != "" {
 				delete(s.execByChannel, p.FlopChannelID+"\x00"+p.FlopSettleTx)
 			}
@@ -1489,7 +1489,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Sole advisory-lock caller in flop: L1 flop_ch -> L2 sorted(flop_req) -> L3 flop_pub ({det} subset of sorted {rid,det}; OptOut/Reenroll take 0 advisory or execution-row locks).
+	// Sole advisory-lock caller: L1 flop_ch -> L2 sorted(flop_req) -> L3 flop_pub (OptOut/Reenroll take 0 locks here).
 	var locks []string
 	reqKeys := []string{rec.RequestID}
 	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
@@ -1626,9 +1626,10 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		return RoutedExecutionCommitResult{}, err
 	}
 	ver := rec.BridgeProofVerified && !inelig
+	// Upgrade keeps telemetry executed_at (daily cap day) and ANDs bridge_proof_verified; ledger uses charge.Day.
 	if upgradeRowID > 0 {
-		res, err := tx.ExecContext(ctx, `UPDATE flop_routed_executions SET request_id=$1,hold_id=$2,miner_ss58=$3,model=$4,normalized_model=$5,funding=$6,buyer_account_id_hash=$7,paid_usdc_credits=$8,flop_gn=CASE WHEN flop_routed_executions.flop_gn>0 THEN flop_routed_executions.flop_gn ELSE $9 END,bridge_proof_verified=CASE WHEN $17 THEN FALSE ELSE (flop_routed_executions.bridge_proof_verified OR $10) END,executed_at=LEAST(flop_routed_executions.executed_at,$11) WHERE id=$12 AND funding=$13 AND pubkey_hex=$14 AND flop_channel_id=$15 AND flop_settle_tx=$16`,
-			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel, rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN, ver, executedAt.UTC(), upgradeRowID, FundingBridgeTelemetry, rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx, inelig)
+		res, err := tx.ExecContext(ctx, `UPDATE flop_routed_executions SET request_id=$1,hold_id=$2,miner_ss58=$3,model=$4,normalized_model=$5,funding=$6,buyer_account_id_hash=$7,paid_usdc_credits=$8,flop_gn=CASE WHEN flop_routed_executions.flop_gn>0 THEN flop_routed_executions.flop_gn ELSE $9 END,bridge_proof_verified=CASE WHEN $16 THEN FALSE ELSE (flop_routed_executions.bridge_proof_verified AND $10) END WHERE id=$11 AND funding=$12 AND pubkey_hex=$13 AND flop_channel_id=$14 AND flop_settle_tx=$15`,
+			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel, rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN, ver, upgradeRowID, FundingBridgeTelemetry, rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx, inelig)
 		if err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}

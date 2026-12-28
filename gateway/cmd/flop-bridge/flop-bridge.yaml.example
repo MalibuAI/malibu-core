@@ -7,8 +7,7 @@ api_key: env:FLOP_BRIDGE_API_KEY
 network: testnet
 rpc_url: wss://testnet.flop.network
 
-# Optional settlement proof signing + async Coordinator directory telemetry (2-attempt retry;
-# pair independent MALIBU_FLOP_TELEMETRY_TOKEN on Coordinator loopback internal_port):
+# Optional proof signing + async directory telemetry (Coordinator loopback internal_port):
 # bridge_proof_secret_env: MALIBU_FLOP_BRIDGE_PROOF_SECRET
 # bridge_telemetry_url: http://127.0.0.1:8445/internal/flop/bridge-telemetry
 # bridge_telemetry_token_env: MALIBU_FLOP_TELEMETRY_TOKEN

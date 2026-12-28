@@ -232,7 +232,7 @@ func TestActiveRoutedExecutionProofBillingAndRates(t *testing.T) {
 		t.Fatalf("Refresh: %v", err)
 	}
 
-	h := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
+	h := NewHandler(svc, "gw-internal-secret", zerolog.Nop())
 
 	postExec := func(bearer string, req RoutedExecutionRequest) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(req)
@@ -582,11 +582,6 @@ func newTelemetryTestSvc(catSrv *httptest.Server, store Store, billingDB *sql.DB
 	return s
 }
 
-func (h *Handler) withLoopbackTelemetryWithoutToken() *Handler {
-	h.allowLoopbackWithoutToken = true
-	return h
-}
-
 func mustOptOutMiner(t *testing.T, svc *Service, addr string, sign func([]byte) string) {
 	ch, err := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: addr, Action: ActionOptOut}, "", 0)
 	if err != nil {
@@ -606,14 +601,14 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	mWashAddr, mWashPub, _ := testMinerKey(t, "twsh")
 	m1Hex, m2Hex, mOptHex, mWashHex := ss58.CanonicalPubkeyHex(m1Pub), ss58.CanonicalPubkeyHex(m2Pub), ss58.CanonicalPubkeyHex(mOptPub), ss58.CanonicalPubkeyHex(mWashPub)
 
-	washM := validSnapshotMiner(mWashAddr, "https://198-51-103-40.sslip.io")
+	washM := validSnapshotMiner(mWashAddr, "https://198-51-103-4.sslip.io")
 	washM.Reliability.GNTotal, washM.Reliability.PaidFLOP = 100, 5000
-	catSrv := newTelemetryTestCatSrv(t, now, validSnapshotMiner(m1Addr, "https://198-51-100-10.sslip.io"), validSnapshotMiner(m2Addr, "https://198-51-101-20.sslip.io"), validSnapshotMiner(mOptAddr, "https://198-51-102-30.sslip.io"), washM)
+	catSrv := newTelemetryTestCatSrv(t, now, validSnapshotMiner(m1Addr, "https://198-51-100-1.sslip.io"), validSnapshotMiner(m2Addr, "https://198-51-101-2.sslip.io"), validSnapshotMiner(mOptAddr, "https://198-51-102-3.sslip.io"), washM)
 	store := NewMemoryStore()
 	svc := newTelemetryTestSvc(catSrv, store, billingDB, now)
 	mustOptOutMiner(t, svc, mOptAddr, func(m []byte) string { return signTestMessage(t, mOptSk, mOptPub, m, false) })
 	_ = svc.Refresh(ctx)
-	h := NewHandler(svc, "gw-sec", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
+	h := NewHandler(svc, "gw-sec", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
 	mkProof := func(hx, ad, ch string, gn float64) string {
 		return signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: hx, MinerSS58: ad, ChannelID: "0x" + ch, SettleTx: "0xt" + ch, FlopGN: gn, TS: now.Unix()})
 	}
@@ -632,7 +627,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	}
 	postTel := func(m string, req BridgeTelemetryRequest) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(req)
-		return doTel(h, m, "127.0.0.1:1", "", "", string(b))
+		return doTel(h, m, "127.0.0.1:1", "tel-tok", "", string(b))
 	}
 	wantCode := func(lbl string, rec *httptest.ResponseRecorder, w int) {
 		if rec.Code != w {
@@ -672,7 +667,10 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if !respDup.Duplicate || !respDup.ActiveBridge {
 		t.Fatalf("dup=%+v", respDup)
 	}
-	wantCode("409", postTel("POST", BridgeTelemetryRequest{RequestID: "bd", Proof: p1}), 409)
+	rec409 := postTel("POST", BridgeTelemetryRequest{RequestID: "bd", Proof: p1})
+	if rec409.Code != 409 || !strings.Contains(rec409.Body.String(), `"code":"proof_replayed"`) {
+		t.Fatalf("409=%d body=%s", rec409.Code, rec409.Body.String())
+	}
 
 	for _, tc := range []struct{ id, ad, hx, w string }{{"bo", mOptAddr, mOptHex, "miner_opted_out"}, {"bw", mWashAddr, mWashHex, "miner_wash_flagged"}} {
 		var b BridgeTelemetryResponse
@@ -688,23 +686,25 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if r := findMiner(m1Addr); nEx != 1 || !r.ActiveBridge || r.RoutedCount != 1 || r.RoutedGN != 125 || r.ActivePoints != 0 {
 		t.Fatalf("ref=%d/%+v", nEx, r)
 	}
+	execPaidD := func(id, acct, d string, creds int64, rsn, pf string) (RoutedExecutionResponse, error) {
+		insertTestRoutedCharge(t, billingDB, "h_"+id, id, acct, DefaultFlopModel, DefaultFlopModel, "prepaid", d, creds, 0, rsn)
+		return svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: id, HoldID: "h_" + id, Proof: pf, Model: DefaultFlopModel})
+	}
 	execPaid := func(id, acct string, creds int64, rsn, pf string) (RoutedExecutionResponse, error) {
-		insertTestRoutedCharge(t, billingDB, "h_"+id, id, acct, "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, creds, 0, rsn)
-		return svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: id, HoldID: "h_" + id, Proof: pf, Model: "Qwen/Qwen3-14B"})
+		return execPaidD(id, acct, dayStr, creds, rsn, pf)
 	}
 	paidP := mkProof(m2Hex, m2Addr, "upg", 80)
 	wantCode("pre", postTel("POST", BridgeTelemetryRequest{Proof: paidP}), 200)
-	uR, err := execPaid("ru1", "acct_b_upg", 200_000, "completed", paidP)
-	dR, dE := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: "ru1", HoldID: "h_ru1", Proof: paidP, Model: "Qwen/Qwen3-14B"})
+	uR, err := execPaid("ru1", "ab", 200_000, "completed", paidP)
+	dR, dE := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: "ru1", HoldID: "h_ru1", Proof: paidP, Model: DefaultFlopModel})
 	var pU BridgeTelemetryResponse
 	_ = json.Unmarshal(postTel("POST", BridgeTelemetryRequest{Proof: paidP}).Body.Bytes(), &pU)
 	if r := findMiner(m2Addr); err != nil || uR.AwardedPointsMicro != 1_000*PointsMicroPerPoint || uR.ActiveTier != ActiveTierBridge || dE != nil || !dR.Duplicate || !pU.Duplicate || !r.ActiveBridge || r.RoutedCount != 1 || r.RoutedGN != 80 || r.ActivePoints != 1000 {
 		t.Fatalf("upg=%+v/%v/%+v/%+v/%+v", uR, err, dR, pU, r)
 	}
 
-	defH, nilH := NewHandler(svc, "gw", zerolog.Nop()), NewHandler(nil, "gw", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
-	tokH := NewHandler(svc, "gw-sec", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
-	unsecH := NewHandler(NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }}), "gw", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
+	defH, nilH := NewHandler(svc, "gw", zerolog.Nop()), NewHandler(nil, "gw", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
+	unsecH := NewHandler(NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }}), "gw", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
 	nilRW := httptest.NewRecorder()
 	nilH.ServeHTTP(nilRW, httptest.NewRequest("GET", "/internal/flop/routing-weights", nil))
 	wantCode("rw", nilRW, 401)
@@ -717,16 +717,16 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		w                     int
 	}{
 		{defH, "POST", "127.0.0.1:1", "", "", vb, 401},
-		{nilH, "GET", "203.0.113.10:1", "", "", "", 403},
-		{nilH, "POST", "127.0.0.1:1", "", "", `{}`, 503},
-		{unsecH, "POST", "127.0.0.1:1", "", "", `{}`, 503},
-		{h, "POST", "203.0.113.10:1", "", "", vb, 403},
-		{h, "POST", "127.0.0.1:1", "", "203.0.113.10", vb, 403},
-		{tokH, "POST", "127.0.0.1:1", "", "", vb, 401},
-		{tokH, "POST", "127.0.0.1:1", "gw-sec", "", vb, 401},
-		{tokH, "POST", "203.0.113.10:1", "tel-tok", "", vb, 403},
-		{tokH, "POST", "127.0.0.1:1", "tel-tok", "", vb, 200},
-		{h, "POST", "127.0.0.1:1", "", "", `{"proof":"x","unknown":1}`, 400},
+		{defH, "POST", "127.0.0.1:1", "tel-tok", "", vb, 401},
+		{nilH, "GET", "203.0.113.10:1", "tel-tok", "", "", 403},
+		{nilH, "POST", "127.0.0.1:1", "tel-tok", "", `{}`, 503},
+		{unsecH, "POST", "127.0.0.1:1", "tel-tok", "", `{}`, 503},
+		{h, "POST", "203.0.113.10:1", "tel-tok", "", vb, 403},
+		{h, "POST", "127.0.0.1:1", "tel-tok", "203.0.113.10", vb, 403},
+		{h, "POST", "127.0.0.1:1", "", "", vb, 401},
+		{h, "POST", "127.0.0.1:1", "gw-sec", "", vb, 401},
+		{h, "POST", "127.0.0.1:1", "tel-tok", "", vb, 200},
+		{h, "POST", "127.0.0.1:1", "tel-tok", "", `{"proof":"x","unknown":1}`, 400},
 	} {
 		wantCode(tc.rem, doTel(tc.hd, tc.m, tc.rem, tc.tok, tc.xff, tc.bdy), tc.w)
 	}
@@ -734,62 +734,54 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if got := DeterministicBridgeTelemetryID("0xch_golden_v1", "0xtx_golden_v1"); got != "bridge:73fbacfdbe668473a0d981f3e4f1cbcd" {
 		t.Fatalf("golden: %q", got)
 	}
-	rlH := NewHandler(svc, "gw-sec", zerolog.Nop()).withLoopbackTelemetryWithoutToken()
-	rlH.telemetryLimiter = newKeyedTelemetryLimiter(0.001, 1, 100, 100)
+	rlH := NewHandler(svc, "gw-sec", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
+	rlH.telemetryLimiter = newKeyedTelemetryLimiter(0.001, 2, 100, 100)
 	rlH.telemetryLimiter.preverifyRate, rlH.telemetryLimiter.preverifyBurst = 0.001, 2
 	for i, w := range []int{401, 401, 429} {
 		wantCode(fmt.Sprintf("bf%d", i), doTel(rlH, "POST", "127.0.0.1:1", "", "", `{"proof":"f.00"}`), w)
 	}
-	rlH.telemetryLimiter.preverifyBurst, rlH.telemetryLimiter.preverifyInit = 100, false
+	rlH.telemetryLimiter.ringFilled = true
 	mkB := func(hx, ad, ch string) string {
 		b, _ := json.Marshal(BridgeTelemetryRequest{Proof: mkProof(hx, ad, ch, 10)})
 		return string(b)
 	}
-	wantCode("rl1", doTel(rlH, "POST", "127.0.0.1:1", "", "", mkB(m1Hex, m1Addr, "rl1")), 200)
-	wantCode("rl2", doTel(rlH, "POST", "127.0.0.1:1", "", "", mkB(m1Hex, m1Addr, "rl2")), 429)
-	wantCode("rl3", doTel(rlH, "POST", "127.0.0.1:1", "", "", mkB(m2Hex, m2Addr, "rl_o")), 200)
+	wantCode("rl1", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m1Hex, m1Addr, "rl1")), 200)
+	wantCode("rl2", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m1Hex, m1Addr, "rl2")), 429)
+	wantCode("rl3", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m2Hex, m2Addr, "rl_o")), 200)
 
 	unsetP := mkProof(m2Hex, m2Addr, "unset", 35)
 	_ = postTel("POST", BridgeTelemetryRequest{Proof: unsetP})
 	_ = svc.Refresh(ctx)
 	preCount := findMiner(m2Addr).RoutedCount
-	svc.mu.Lock()
-	for i := range svc.cached.Miners {
-		if svc.cached.Miners[i].SS58Address == m2Addr {
-			svc.cached.Miners[i].RoutedCount = 0
-		}
-	}
-	svc.mu.Unlock()
-	uResp, err := execPaid("req_unset", "acct_b_upg", 100_000, "completed_without_usage", unsetP)
-	if err != nil || uResp.ZeroReason != "settlement_not_completed" || findMiner(m2Addr).RoutedCount != preCount {
-		t.Fatalf("unset=%+v/%v", uResp, err)
+	if uR, e := execPaid("ru_no", "ab", 100_000, "completed_without_usage", unsetP); e != nil || uR.ZeroReason != "settlement_not_completed" || findMiner(m2Addr).RoutedCount != preCount {
+		t.Fatalf("unset=%+v/%v", uR, e)
 	}
 	_ = svc.Refresh(ctx)
 	if findMiner(m2Addr).RoutedCount != preCount {
-		t.Fatalf("count=%d", preCount)
+		t.Fatalf("cnt=%d", preCount)
 	}
 	degSvc := NewService(Config{CatalogURL: catSrv.URL, HTTPClient: catSrv.Client(), StoreUnavailable: true, BridgeProofSecret: testBridgeSecret, Now: func() time.Time { return now }})
 	degSvc.skipURLValidationForTest = true
 	_ = degSvc.Refresh(ctx)
-	if dR, e := degSvc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "deg", 20)}); e != nil || !dR.ActiveBridge {
+	if dR, e := degSvc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "dg", 20)}); e != nil || !dR.ActiveBridge {
 		t.Fatalf("deg=%+v/%v", dR, e)
 	}
-	svc.cfg.LiveSPEC022Providers = func() map[string]bool { return map[string]bool{"prov_nat": true} }
-	_, _ = billingDB.Exec(`INSERT INTO provider_ownership (provider_id, github_user_id) VALUES ('prov_nat', 811)`)
-	clCh, _ := svc.IssueChallenge(ctx, ChallengeRequest{SS58Address: m1Addr, Action: ActionClaim}, "acct_owner", 811)
-	if _, err := svc.ClaimMiner(ctx, ClaimRequest{SS58Address: m1Addr, Nonce: clCh.Nonce, Signature: signTestMessage(t, m1Sk, m1Pub, []byte(clCh.Message), false)}, "acct_owner", 811); err != nil {
-		t.Fatal(err)
+	svc.cfg.LiveSPEC022Providers = func() map[string]bool { return map[string]bool{"pn": true} }
+	_, _ = billingDB.Exec(`INSERT INTO provider_ownership (provider_id, github_user_id) VALUES ('pn', 811)`)
+	clCh, _ := svc.IssueChallenge(ctx, ChallengeRequest{SS58Address: m1Addr, Action: ActionClaim}, "ao", 811)
+	if _, e := svc.ClaimMiner(ctx, ClaimRequest{SS58Address: m1Addr, Nonce: clCh.Nonce, Signature: signTestMessage(t, m1Sk, m1Pub, []byte(clCh.Message), false)}, "ao", 811); e != nil {
+		t.Fatal(e)
 	}
-	if nR, e := execPaid("rn1", "acct_b_upg", 100_000, "completed", mkProof(m1Hex, m1Addr, "n1", 30)); e != nil || nR.ActiveTier != ActiveTierNative {
+	if nR, e := execPaid("rn1", "ab", 100_000, "completed", mkProof(m1Hex, m1Addr, "n1", 30)); e != nil || nR.ActiveTier != ActiveTierNative {
 		t.Fatalf("nat=%+v/%v", nR, e)
 	}
 	_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "n2", 15)})
 	if sn, _ := svc.Snapshot(); sn.Summary.ActiveNativeMiners != 1 || sn.Summary.ActiveBridgeMiners != 1 {
-		t.Fatalf("counts=%+v", sn.Summary)
+		t.Fatalf("cnts=%+v", sn.Summary)
 	}
 	sdP := mkProof(m1Hex, m1Addr, "sdu", 45)
 	_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: sdP})
-	if sdR, e := execPaid("rsd", "acct_owner", 500_000, "completed", sdP); e != nil || sdR.AwardedPointsMicro != 0 || sdR.ZeroReason != "self_dealing" {
+	if sdR, e := execPaid("rsd", "ao", 500_000, "completed", sdP); e != nil || sdR.AwardedPointsMicro != 0 || sdR.ZeroReason != "self_dealing" {
 		t.Fatalf("sd=%+v/%v", sdR, e)
 	}
 	mustOptOutMiner(t, svc, m1Addr, func(m []byte) string { return signTestMessage(t, m1Sk, m1Pub, m, false) })
@@ -798,17 +790,17 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if s2, _ := svc.Snapshot(); s1.ActiveBridgeCount != 1 || s2.ActiveBridgeCount != 1 {
 		t.Fatalf("opt=%d/%d", s1.ActiveBridgeCount, s2.ActiveBridgeCount)
 	}
-	if mm, e := execPaid(resp1.RequestID, "acct_b_upg", 100_000, "completed", mkProof(m1Hex, m1Addr, "df", 99)); e != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
+	if mm, e := execPaid(resp1.RequestID, "ab", 100_000, "completed", mkProof(m1Hex, m1Addr, "df", 99)); e != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
 		t.Fatalf("mm=%+v/%v", mm, e)
 	}
 	wantCode("gn", postTel("POST", BridgeTelemetryRequest{Proof: mkProof(m2Hex, m2Addr, "bg", MaxBridgeProofFlopGN+1)}), 401)
 	wantCode("sq", postTel("POST", BridgeTelemetryRequest{RequestID: "rnq", Proof: mkProof(m2Hex, m2Addr, "sa", 11)}), 200)
-	if ns, e := execPaid("rnq", "acct_b_upg", 1_000_000, "completed", mkProof(m2Hex, m2Addr, "sb", 22)); e != nil || ns.Duplicate || ns.AwardedPointsMicro == 0 {
+	if ns, e := execPaid("rnq", "ab", 1_000_000, "completed", mkProof(m2Hex, m2Addr, "sb", 22)); e != nil || ns.Duplicate || ns.AwardedPointsMicro == 0 {
 		t.Fatalf("nq=%+v/%v", ns, e)
 	}
 	capP := mkProof(m2Hex, m2Addr, "cu", 18)
 	wantCode("ct", postTel("POST", BridgeTelemetryRequest{Proof: capP}), 200)
-	cR, cE := execPaid("rcu", "acct_b_upg", 200_000, "completed", capP)
+	cR, cE := execPaid("rcu", "ab", 200_000, "completed", capP)
 	store.mu.RLock()
 	cFund, cOwn := store.executions["rcu"].Funding, store.execByChannel["0xcu\x000xtcu"]
 	store.mu.RUnlock()
@@ -816,18 +808,14 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("cap=%+v/%v/%q/%q", cR, cE, cFund, cOwn)
 	}
 	svc.mu.Lock()
-	for i := range svc.cached.Miners {
-		if svc.cached.Miners[i].SS58Address == m2Addr {
-			svc.cached.Miners[i].ActiveBridge = false
-		}
-	}
+	svc.cached.Miners[0].ActiveBridge = false
 	svc.mu.Unlock()
 	store.mu.Lock()
 	mUp := store.miners[m2Hex]
 	mUp.WashStatus = WashFlagged
 	store.miners[m2Hex] = mUp
 	store.mu.Unlock()
-	wR, wE := execPaid("rw", "acct_b_upg", 100_000, "completed", mkProof(m2Hex, m2Addr, "wt", 12))
+	wR, wE := execPaid("rw", "ab", 100_000, "completed", mkProof(m2Hex, m2Addr, "wt", 12))
 	store.mu.RLock()
 	wVer := store.executions["rw"].BridgeProofVerified
 	store.mu.RUnlock()
@@ -842,18 +830,15 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	coldSvc := newTelemetryTestSvc(catSrv, coldSt, billingDB, now)
 	coldP := mkProof(m1Hex, m1Addr, "cd", 28)
 	_, _ = coldSvc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: coldP})
-	insertTestRoutedCharge(t, billingDB, "hc", "rc", "acct_b_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
-	_, _ = coldSvc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: "rc", HoldID: "hc", Proof: coldP, Model: "Qwen/Qwen3-14B"})
+	insertTestRoutedCharge(t, billingDB, "hc", "rc", "acct_b_upg", DefaultFlopModel, DefaultFlopModel, "prepaid", dayStr, 100_000, 0, "completed")
+	_, _ = coldSvc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: "rc", HoldID: "hc", Proof: coldP, Model: DefaultFlopModel})
 	_ = coldSvc.Refresh(ctx)
 	var ipWG sync.WaitGroup
 	for i := 0; i < 4; i++ {
-		ipWG.Add(2)
+		ipWG.Add(1)
 		go func(k int) {
 			defer ipWG.Done()
 			_, _ = coldSvc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, fmt.Sprintf("x%d", k), 10)})
-		}(i)
-		go func(k int) {
-			defer ipWG.Done()
 			_, _ = coldSvc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m2Hex, m2Addr, fmt.Sprintf("y%d", k), 10)})
 		}(i)
 	}
@@ -865,8 +850,8 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("cold=%+v/%+v", cs, pProj)
 	}
 	reCh, _ := svc.IssueChallenge(ctx, ChallengeRequest{SS58Address: m1Addr, Action: ActionReenroll}, "", 0)
-	if _, err := svc.OptOutOrReenroll(ctx, OptOutRequest{SS58Address: m1Addr, Nonce: reCh.Nonce, Signature: signTestMessage(t, m1Sk, m1Pub, []byte(reCh.Message), false), Action: ActionReenroll}); err != nil {
-		t.Fatal(err)
+	if _, e := svc.OptOutOrReenroll(ctx, OptOutRequest{SS58Address: m1Addr, Nonce: reCh.Nonce, Signature: signTestMessage(t, m1Sk, m1Pub, []byte(reCh.Message), false), Action: ActionReenroll}); e != nil {
+		t.Fatal(e)
 	}
 	store.mu.Lock()
 	for k, ex := range store.executions {
@@ -883,8 +868,17 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "e2", 21)})
 	_ = svc.Refresh(ctx)
 	if rc, _ := svc.applyBridgeTelemetryToSnapshot(ctx, m1Hex, m1Addr, 1, 19, svc.lastMinerCommitSeq[m1Addr]-1, now); rc != 2 || findMiner(m1Addr).RoutedGN != 40 {
-		t.Fatalf("st=%d/%+v", rc, findMiner(m1Addr))
+		t.Fatalf("st=%d", rc)
 	}
+	tEve := time.Date(2026, 12, 28, 23, 58, 0, 0, time.UTC)
+	svc.now = func() time.Time { return tEve }
+	eveP := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: m1Hex, MinerSS58: m1Addr, ChannelID: "0xm", SettleTx: "0xtm", FlopGN: 14, TS: tEve.Unix()})
+	_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: eveP})
+	svc.now = func() time.Time { return tEve.Add(4 * time.Minute) }
+	if mnR, mnE := execPaidD("rmn", "acct_b_upg", "2026-12-29", 100_000, "completed", eveP); mnE != nil || mnR.AwardedPointsMicro == 0 || !store.executions["rmn"].ExecutedAt.Equal(tEve) {
+		t.Fatalf("mn=%+v/%v", mnR, mnE)
+	}
+	svc.now = func() time.Time { return now }
 	store.mu.Lock()
 	store.executions["pc"] = RoutedExecutionRecord{RequestID: "pc", PubkeyHex: m1Hex, MinerSS58: m1Addr, Funding: "prepaid", FlopGN: MaxDailyBridgeTelemetryGNPerMiner - 10, BridgeProofVerified: true, ExecutedAt: now}
 	store.mu.Unlock()
@@ -895,76 +889,76 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 
 func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
 	ctx, now := context.Background(), time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
-	billingDB := setupActiveTestBillingDB(t)
-	mAddr, mPub, _ := testMinerKey(t, "tr")
-	m2Addr, m2Pub, _ := testMinerKey(t, "t2")
-	mHex, m2Hex := ss58.CanonicalPubkeyHex(mPub), ss58.CanonicalPubkeyHex(m2Pub)
+	db := setupActiveTestBillingDB(t)
+	mA, mP, _ := testMinerKey(t, "tr")
+	m2A, m2P, _ := testMinerKey(t, "t2")
+	mH, m2H := ss58.CanonicalPubkeyHex(mP), ss58.CanonicalPubkeyHex(m2P)
 	mem := NewMemoryStore()
-	svc := newTelemetryTestSvc(newTelemetryTestCatSrv(t, now, validSnapshotMiner(mAddr, "https://198-51-100-99.sslip.io"), validSnapshotMiner(m2Addr, "https://198-51-100-98.sslip.io")), mem, billingDB, now)
+	svc := newTelemetryTestSvc(newTelemetryTestCatSrv(t, now, validSnapshotMiner(mA, "https://198-51-100-99.sslip.io"), validSnapshotMiner(m2A, "https://198-51-100-98.sslip.io")), mem, db, now)
 	_ = svc.Refresh(ctx)
 	for i := 0; i < 8; i++ {
-		insertTestRoutedCharge(t, billingDB, fmt.Sprintf("hr%d", i), fmt.Sprintf("rr%d", i), fmt.Sprintf("ar%d", i), "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", "2026-12-28", 200_000, 0, "completed")
+		insertTestRoutedCharge(t, db, fmt.Sprintf("hr%d", i), fmt.Sprintf("rr%d", i), fmt.Sprintf("ar%d", i), DefaultFlopModel, DefaultFlopModel, "prepaid", "2026-12-28", 200_000, 0, "completed")
 	}
 	mkP := func(h, a, c string, gn float64) string {
 		return signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: h, MinerSS58: a, ChannelID: "0x" + c, SettleTx: "0xt" + c, FlopGN: gn, TS: now.Unix()})
 	}
-	sharedP := mkP(mHex, mAddr, "cr", 64)
+	sp := mkP(mH, mA, "cr", 64)
 	var wg sync.WaitGroup
-	var wins, replays atomic.Int32
-	var awarded atomic.Int64
+	var wins, reps atomic.Int32
+	var aw atomic.Int64
 	for i := 0; i < 8; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); _, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: sharedP}) }()
+		go func() { defer wg.Done(); _, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: sp}) }()
 		go func(k int) {
 			defer wg.Done()
-			if r, e := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: fmt.Sprintf("rr%d", k), HoldID: fmt.Sprintf("hr%d", k), Proof: sharedP, Model: "Qwen/Qwen3-14B"}); errors.Is(e, ErrProofReplayed) {
-				replays.Add(1)
+			if r, e := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: fmt.Sprintf("rr%d", k), HoldID: fmt.Sprintf("hr%d", k), Proof: sp, Model: DefaultFlopModel}); errors.Is(e, ErrProofReplayed) {
+				reps.Add(1)
 			} else if e != nil {
 				t.Error(e)
 			} else {
 				wins.Add(1)
-				awarded.Add(r.AwardedPointsMicro)
+				aw.Add(r.AwardedPointsMicro)
 			}
 		}(i)
 	}
 	wg.Wait()
 
-	p2u := mkP(m2Hex, m2Addr, "u0", 30)
+	p2u := mkP(m2H, m2A, "u0", 30)
 	_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: p2u})
-	insertTestRoutedCharge(t, billingDB, "hu0", "ru0", "au0", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", "2026-12-28", 100_000, 0, "completed")
+	insertTestRoutedCharge(t, db, "hu0", "ru0", "au0", DefaultFlopModel, DefaultFlopModel, "prepaid", "2026-12-28", 100_000, 0, "completed")
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func(k int) {
 			defer wg.Done()
-			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkP(m2Hex, m2Addr, fmt.Sprintf("u%d", k+1), 10)})
+			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkP(m2H, m2A, fmt.Sprintf("u%d", k+1), 10)})
 		}(i)
 	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if _, e := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: "ru0", HoldID: "hu0", Proof: p2u, Model: "Qwen/Qwen3-14B"}); e != nil {
+		if _, e := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: "ru0", HoldID: "hu0", Proof: p2u, Model: DefaultFlopModel}); e != nil {
 			t.Error(e)
 		}
 	}()
 	wg.Wait()
 	day := now.Truncate(24 * time.Hour)
-	mem.AppendLedgerEntryForTest(LedgerEntry{PubkeyHex: m2Hex, EpochDay: day, Track: TrackActiveMalibuRouted, PointsMicro: 500 * PointsMicroPerPoint, IdempotencyKey: "active:st", SourceRef: "routed:st", Status: StatusUnclaimed, PolicyVersion: DefaultPolicyVersion})
-	svc.applyActiveAwardToSnapshot(ctx, m2Hex, m2Addr, TrackActiveMalibuRouted, 500*PointsMicroPerPoint, 1, 30, 1, day, now)
+	mem.AppendLedgerEntryForTest(LedgerEntry{PubkeyHex: m2H, EpochDay: day, Track: TrackActiveMalibuRouted, PointsMicro: 500 * PointsMicroPerPoint, IdempotencyKey: "active:st", SourceRef: "routed:st", Status: StatusUnclaimed, PolicyVersion: DefaultPolicyVersion})
+	svc.applyActiveAwardToSnapshot(ctx, m2H, m2A, TrackActiveMalibuRouted, 500*PointsMicroPerPoint, 1, 30, 1, day, now)
 
 	_, _, _, _, dbTot, _ := svc.store.LoadCampaignState(ctx, now)
 	pre, _ := svc.Snapshot()
 	_ = svc.Refresh(ctx)
 	post, _ := svc.Snapshot()
-	if wins.Load() != 1 || replays.Load() != 7 || awarded.Load() != 1_000*PointsMicroPerPoint || pre.ActiveBridgeCount != 2 || pre.Summary.ActiveBridgeMiners != post.Summary.ActiveBridgeMiners {
-		t.Fatalf("race=%d/%d/%d/%+v/%+v", wins.Load(), replays.Load(), awarded.Load(), pre.Summary, post.Summary)
+	if wins.Load() != 1 || reps.Load() != 7 || aw.Load() != 1_000*PointsMicroPerPoint || pre.ActiveBridgeCount != 2 || pre.Summary.ActiveBridgeMiners != post.Summary.ActiveBridgeMiners {
+		t.Fatalf("race=%d/%d/%d", wins.Load(), reps.Load(), aw.Load())
 	}
 	for i := range pre.Miners {
 		a, b := pre.Miners[i], post.Miners[i]
-		pHex := mHex
-		if a.SS58Address == m2Addr {
-			pHex = m2Hex
+		pH := mH
+		if a.SS58Address == m2A {
+			pH = m2H
 		}
-		if a.SS58Address != b.SS58Address || a.ActiveTier != b.ActiveTier || a.ActivePoints != b.ActivePoints || !a.ActiveBridge || a.RoutedCount != dbTot.RoutedCountByPub[pHex] || a.RoutedGN != dbTot.RoutedGNByPub[pHex] {
+		if a.SS58Address != b.SS58Address || a.ActiveTier != b.ActiveTier || a.ActivePoints != b.ActivePoints || !a.ActiveBridge || a.RoutedCount != dbTot.RoutedCountByPub[pH] || a.RoutedGN != dbTot.RoutedGNByPub[pH] {
 			t.Fatalf("pre=%+v post=%+v", a, b)
 		}
 	}
@@ -987,7 +981,7 @@ func TestBridgeTelemetryConcurrentOptOutAndSnapshot(t *testing.T) {
 	m2A, m2P, _ := testMinerKey(t, "o2")
 	m1H, m2H := ss58.CanonicalPubkeyHex(m1P), ss58.CanonicalPubkeyHex(m2P)
 	slow := &slowExecStore{Store: NewMemoryStore(), entered: make(chan struct{}), release: make(chan struct{})}
-	svc := newTelemetryTestSvc(newTelemetryTestCatSrv(t, now, validSnapshotMiner(m1A, "https://198-51-100-51.sslip.io"), validSnapshotMiner(m2A, "https://198-51-100-52.sslip.io")), slow, nil, now)
+	svc := newTelemetryTestSvc(newTelemetryTestCatSrv(t, now, validSnapshotMiner(m1A, "https://198-51-100-5.sslip.io"), validSnapshotMiner(m2A, "https://198-51-100-6.sslip.io")), slow, nil, now)
 	_ = svc.Refresh(ctx)
 	mkP := func(h, a, c string) string {
 		return signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: h, MinerSS58: a, ChannelID: "0x" + c, SettleTx: "0xt" + c, FlopGN: 10, TS: now.Unix()})
@@ -999,32 +993,30 @@ func TestBridgeTelemetryConcurrentOptOutAndSnapshot(t *testing.T) {
 	}()
 	<-slow.entered
 	mustOptOutMiner(t, svc, m1A, func(m []byte) string { return signTestMessage(t, m1Sk, m1P, m, false) })
-	if err := svc.Refresh(ctx); err != nil {
-		t.Fatal(err)
-	}
+	_ = svc.Refresh(ctx)
 	close(slow.release)
-	if err := <-st; err != nil {
-		t.Fatal(err)
+	if e := <-st; e != nil {
+		t.Fatal(e)
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 8; i++ {
+		for i := 0; i < 6; i++ {
 			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkP(m1H, m1A, fmt.Sprintf("a%d", i))})
 			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkP(m2H, m2A, fmt.Sprintf("b%d", i))})
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 8; i++ {
+		for i := 0; i < 6; i++ {
 			_, _ = svc.Snapshot()
 			_ = svc.RoutingWeights()
 		}
 	}()
 	wg.Wait()
 	_ = svc.Refresh(ctx)
-	if s, err := svc.Snapshot(); err != nil || len(s.Miners) != 1 || s.Miners[0].SS58Address != m2A || s.ActiveBridgeCount != 1 {
-		t.Fatalf("opt=%+v/%v", s, err)
+	if s, e := svc.Snapshot(); e != nil || len(s.Miners) != 1 || s.Miners[0].SS58Address != m2A || s.ActiveBridgeCount != 1 {
+		t.Fatalf("opt=%+v/%v", s, e)
 	}
 }

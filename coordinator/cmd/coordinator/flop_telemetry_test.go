@@ -32,29 +32,35 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 	lhCfg.Listen.InternalBindAddress, badCfg.Listen.InternalBindAddress = "localhost", "0.0.0.0"
 
 	for _, tc := range []struct {
-		tok                 string
+		tok, path           string
 		c                   *config.Config
 		internal            bool
 		remote, xff, bearer string
 		want                int
 	}{
-		{"", &cfg, true, "127.0.0.1:1", "", "", 404},
-		{pKey, &cfg, true, "127.0.0.1:1", "", pKey, 404},
-		{gKey, &cfg, true, "127.0.0.1:1", "", gKey, 404},
-		{iTok, &cfg, false, "127.0.0.1:1", "", iTok, 404},
-		{iTok, &cfg, true, "203.0.113.10:1", "", iTok, 404},
-		{iTok, &cfg, true, "127.0.0.1:1", "203.0.113.10", iTok, 404},
-		{iTok, &cfg, true, "127.0.0.1:1", "", "", 401},
-		{iTok, &cfg, true, "127.0.0.1:1", "", iTok, 400},
-		{iTok, &lhCfg, true, "127.0.0.1:1", "", iTok, 400},
-		{iTok, &badCfg, true, "127.0.0.1:1", "", iTok, 404},
+		{"", "", &cfg, true, "127.0.0.1:1", "", "", 404},
+		{"", "/internal/flop//bridge-telemetry", &cfg, true, "127.0.0.1:1", "", "", 404},
+		{pKey, "", &cfg, true, "127.0.0.1:1", "", pKey, 404},
+		{gKey, "", &cfg, true, "127.0.0.1:1", "", gKey, 404},
+		{iTok, "", &cfg, false, "127.0.0.1:1", "", iTok, 404},
+		{iTok, "", &cfg, true, "203.0.113.10:1", "", iTok, 404},
+		{iTok, "", &cfg, true, "127.0.0.1:1", "203.0.113.10", iTok, 404},
+		{iTok, "/internal/flop//bridge-telemetry", &cfg, true, "127.0.0.1:1", "", iTok, 404},
+		{iTok, "", &cfg, true, "127.0.0.1:1", "", "", 401},
+		{iTok, "", &cfg, true, "127.0.0.1:1", "", iTok, 400},
+		{iTok, "", &lhCfg, true, "127.0.0.1:1", "", iTok, 400},
+		{iTok, "", &badCfg, true, "127.0.0.1:1", "", iTok, 404},
 	} {
 		t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", tc.tok)
 		h := withFlopCampaign(http.NotFoundHandler(), tc.c, svc, zerolog.Nop())
 		if tc.internal {
 			h = newGatewayInternalHandler(h, nil)
 		}
-		r := httptest.NewRequest("POST", "/internal/flop/bridge-telemetry", strings.NewReader(`{}`))
+		p := tc.path
+		if p == "" {
+			p = "/internal/flop/bridge-telemetry"
+		}
+		r := httptest.NewRequest("POST", p, strings.NewReader(`{"unknown":1}`))
 		r.RemoteAddr, r.Host = tc.remote, "127.0.0.1:8445"
 		if tc.xff != "" {
 			r.Header.Set("X-Forwarded-For", tc.xff)

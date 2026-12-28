@@ -83,6 +83,7 @@ const (
 	ActiveTierNative = "10x_native"
 
 	FundingBridgeTelemetry = "bridge_telemetry"
+	DefaultFlopModel       = "qwen/qwen3-14b"
 
 	// ActiveBridgeMicroPerCredit awards 5,000 pts per $1.00 USDC (1e6 micro-USDC credits)
 	// = 5,000 * 1e6 points_micro / 1e6 credits = 5,000 points_micro per paid credit.

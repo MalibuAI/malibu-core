@@ -45,16 +45,26 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.gatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) == auth.BearerKindNone {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
-		return
-	}
 	if h.service == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "flop_unavailable", "FLOP campaign service unavailable")
 		return
 	}
 
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
+	if route == "bridge-telemetry" {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		h.handleBridgeTelemetry(w, r)
+		return
+	}
+
+	if h.gatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) == auth.BearerKindNone {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+		return
+	}
+
 	switch {
 	case route == "claim/challenge" && r.Method == http.MethodPost:
 		h.handleChallenge(w, r)
@@ -165,6 +175,23 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 	}
 	resp, err := h.service.RecordRoutedExecution(r.Context(), req)
 	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request) {
+	var req BridgeTelemetryRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := h.service.RecordBridgeTelemetry(r.Context(), req)
+	if err != nil {
+		if auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) == auth.BearerKindNone && errors.Is(err, ErrInvalidProof) {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
+			return
+		}
 		h.writeDomainError(w, err)
 		return
 	}

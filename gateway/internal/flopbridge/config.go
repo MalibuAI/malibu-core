@@ -51,6 +51,7 @@ type Config struct {
 	RPCURL                 string              `yaml:"rpc_url"`
 	BridgeProofSecret      string              `yaml:"bridge_proof_secret"`
 	BridgeProofSecretEnv   string              `yaml:"bridge_proof_secret_env"`
+	BridgeTelemetryURL     string              `yaml:"bridge_telemetry_url"`
 	RoutingWeightsURL      string              `yaml:"routing_weights_url"`
 	RoutingWeightsToken    string              `yaml:"routing_weights_token"`
 	RoutingWeightsTokenEnv string              `yaml:"routing_weights_token_env"`
@@ -311,6 +312,9 @@ func (c *Config) ResolveEnv() error {
 	if c.BridgeProofSecret, err = resolveSecretWithOptionalEnv("bridge_proof_secret", "bridge_proof_secret_env", c.BridgeProofSecret, c.BridgeProofSecretEnv); err != nil {
 		return err
 	}
+	if c.BridgeTelemetryURL, err = resolveEnvValue("bridge_telemetry_url", c.BridgeTelemetryURL); err != nil {
+		return err
+	}
 	if c.RoutingWeightsToken, err = resolveSecretWithOptionalEnv("routing_weights_token", "routing_weights_token_env", c.RoutingWeightsToken, c.RoutingWeightsTokenEnv); err != nil {
 		return err
 	}
@@ -505,6 +509,15 @@ func (c Config) Validate() error {
 		allowLoopback := c.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(rawWeightsURL)
 		if _, err := ValidateEndpointURL(rawWeightsURL, allowLoopback); err != nil {
 			return fmt.Errorf("routing_weights_url: %w", err)
+		}
+	}
+	if rawTelemetryURL := strings.TrimSpace(c.BridgeTelemetryURL); rawTelemetryURL != "" {
+		allowLoopback := c.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(rawTelemetryURL)
+		if _, err := ValidateEndpointURL(rawTelemetryURL, allowLoopback); err != nil {
+			return fmt.Errorf("bridge_telemetry_url: %w", err)
+		}
+		if strings.TrimSpace(c.BridgeProofSecret) == "" {
+			return errors.New("bridge_proof_secret is required when bridge_telemetry_url is configured")
 		}
 	}
 	if err := c.validateWallet(); err != nil {

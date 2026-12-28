@@ -1,6 +1,7 @@
 package flopbridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -20,7 +22,18 @@ const (
 	// BridgeProofHeader carries the HMAC-SHA256 signed FLOP channel settlement proof
 	// from flop-bridge to the gateway router (never forwarded to buyers).
 	BridgeProofHeader = "X-Malibu-Flop-Proof"
+
+	bridgeTelemetryQueueCapacity = 256
+	bridgeTelemetryWorkerCount   = 2
+	bridgeTelemetrySubmitTimeout = 5 * time.Second
 )
+
+type bridgeTelemetryEvent struct {
+	RequestID  string `json:"request_id"`
+	Proof      string `json:"proof"`
+	Model      string `json:"model"`
+	ExecutedAt string `json:"executed_at,omitempty"`
+}
 
 // BridgeProofPayload is the signed settlement attribution payload emitted on
 // completed FLOP channel turns when BridgeProofSecret is configured.
@@ -69,6 +82,12 @@ type Server struct {
 	prewarmNow    func() time.Time
 	prewarmDelay  time.Duration
 	prewarmOpens  []time.Time
+
+	telemetryMu     sync.Mutex
+	telemetryClosed bool
+	telemetryCh     chan bridgeTelemetryEvent
+	telemetryWG     sync.WaitGroup
+	telemetryClient *http.Client
 }
 
 // NewServer constructs a validated FLOP bridge HTTP handler. If runner is nil
@@ -117,6 +136,19 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/v1/models", s.handleModels)
 	s.mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	if strings.TrimSpace(cfg.BridgeTelemetryURL) != "" {
+		telemetryClient := httpClient
+		if telemetryClient == nil {
+			allowLoopback := cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL)
+			telemetryClient = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, allowLoopback)
+		}
+		s.telemetryClient = telemetryClient
+		s.telemetryCh = make(chan bridgeTelemetryEvent, bridgeTelemetryQueueCapacity)
+		for i := 0; i < bridgeTelemetryWorkerCount; i++ {
+			s.telemetryWG.Add(1)
+			go s.runBridgeTelemetryWorker()
+		}
+	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
 		if prewarmer, ok := runner.(PrewarmablePoolRunner); ok {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -144,10 +176,85 @@ func (s *Server) Close(ctx context.Context) error {
 		cancel()
 	}
 	s.prewarmWG.Wait()
+
+	s.telemetryMu.Lock()
+	hasTelemetry := s.telemetryCh != nil
+	if !s.telemetryClosed && s.telemetryCh != nil {
+		s.telemetryClosed = true
+		close(s.telemetryCh)
+	}
+	s.telemetryMu.Unlock()
+	if hasTelemetry {
+		done := make(chan struct{})
+		go func() {
+			s.telemetryWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+
 	if pool, ok := s.runner.(PooledSessionRunner); ok {
 		return pool.Close(ctx)
 	}
 	return nil
+}
+
+func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
+	if strings.TrimSpace(s.cfg.BridgeTelemetryURL) == "" {
+		return
+	}
+	s.telemetryMu.Lock()
+	defer s.telemetryMu.Unlock()
+	if s.telemetryClosed || s.telemetryCh == nil {
+		return
+	}
+	select {
+	case s.telemetryCh <- ev:
+	default:
+		s.logger.Printf("flop-bridge telemetry queue full; dropping event model=%s", ev.Model)
+	}
+}
+
+func (s *Server) runBridgeTelemetryWorker() {
+	defer s.telemetryWG.Done()
+	targetURL := strings.TrimSpace(s.cfg.BridgeTelemetryURL)
+	client := s.telemetryClient
+	if client == nil {
+		allowLoopback := s.cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(targetURL)
+		client = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, allowLoopback)
+	}
+	for ev := range s.telemetryCh {
+		payloadBytes, err := json.Marshal(ev)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), bridgeTelemetrySubmitTimeout)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", FlopBridgeUserAgent)
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			s.logger.Printf("flop-bridge telemetry submit error model=%s err=%v", ev.Model, err)
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+		if resp.StatusCode == http.StatusConflict && strings.Contains(string(body), "proof_replayed") {
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d", ev.Model, resp.StatusCode)
+		}
+	}
 }
 
 func (s *Server) getPrewarmDelay() time.Duration {
@@ -448,20 +555,33 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if s.cfg.BridgeProofSecret != "" && strings.TrimSpace(res.ChannelID) != "" && strings.TrimSpace(res.SettleTx) != "" {
 		usage := buildUsage(parsed.Chat, res)
+		channelID := strings.TrimSpace(res.ChannelID)
+		settleTx := strings.TrimSpace(res.SettleTx)
+		nowUTC := time.Now().UTC()
 		proof, signErr := SignBridgeProof(s.cfg.BridgeProofSecret, BridgeProofPayload{
 			PubkeyHex:        hex.EncodeToString(cand.Pubkey[:]),
 			MinerSS58:        cand.Miner,
-			ChannelID:        strings.TrimSpace(res.ChannelID),
-			SettleTx:         strings.TrimSpace(res.SettleTx),
+			ChannelID:        channelID,
+			SettleTx:         settleTx,
 			FlopGN:           res.FlopGN,
 			PromptTokens:     usage.PromptTokens,
 			CompletionTokens: usage.CompletionTokens,
-			TS:               time.Now().UTC().Unix(),
+			TS:               nowUTC.Unix(),
 		})
 		if signErr != nil {
 			s.logger.Printf("flop-bridge proof signing error model=%s err=%v", parsed.ModelCfg.UpstreamID, signErr)
 		} else {
 			w.Header().Set(BridgeProofHeader, proof)
+			if strings.TrimSpace(s.cfg.BridgeTelemetryURL) != "" {
+				sum := sha256.Sum256([]byte(channelID + "\x00" + settleTx))
+				reqID := "bridge:" + hex.EncodeToString(sum[:])[:32]
+				s.enqueueBridgeTelemetry(bridgeTelemetryEvent{
+					RequestID:  reqID,
+					Proof:      proof,
+					Model:      parsed.ModelCfg.UpstreamID,
+					ExecutedAt: nowUTC.Format(time.RFC3339),
+				})
+			}
 		}
 	}
 

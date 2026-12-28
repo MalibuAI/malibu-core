@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-ss58"
-	"github.com/lib/pq"
 )
 
 var (
@@ -1573,16 +1572,14 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			       flop_gn = CASE WHEN flop_routed_executions.flop_gn > 0 THEN flop_routed_executions.flop_gn ELSE $9 END,
 			       bridge_proof_verified = flop_routed_executions.bridge_proof_verified OR $10,
 			       executed_at = LEAST(flop_routed_executions.executed_at, $11)
-			 WHERE id = $12 AND funding = $13 AND pubkey_hex = $14 AND flop_channel_id = $15 AND flop_settle_tx = $16`,
+			 WHERE id = $12 AND funding = $13 AND pubkey_hex = $14 AND flop_channel_id = $15 AND flop_settle_tx = $16
+			   AND NOT EXISTS (SELECT 1 FROM flop_routed_executions WHERE request_id = $1 AND id != $12)`,
 			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel,
 			rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN,
 			rec.BridgeProofVerified, executedAt.UTC(), upgradeRowID, FundingBridgeTelemetry,
 			rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx,
 		)
 		if err != nil {
-			if isPGRequestIDUniqueViolation(err) {
-				return RoutedExecutionCommitResult{Duplicate: true}, nil
-			}
 			return RoutedExecutionCommitResult{}, err
 		}
 		rows, err := res.RowsAffected()
@@ -1590,28 +1587,34 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			return RoutedExecutionCommitResult{}, err
 		}
 		if rows != 1 {
-			var curReq string
-			if qErr := tx.QueryRowContext(ctx, `SELECT request_id FROM flop_routed_executions WHERE id = $1`, upgradeRowID).Scan(&curReq); qErr == nil && curReq == rec.RequestID {
+			var reqExists bool
+			if qErr := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM flop_routed_executions WHERE request_id = $1)`, rec.RequestID).Scan(&reqExists); qErr == nil && reqExists {
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
 			// Another distinct paid request_id already claimed this (channel_id, settle_tx) proof.
 			return RoutedExecutionCommitResult{}, ErrProofReplayed
 		}
 	} else {
-		if _, err := tx.ExecContext(ctx, `
+		insRes, err := tx.ExecContext(ctx, `
 			INSERT INTO flop_routed_executions (
 				request_id, hold_id, pubkey_hex, miner_ss58, model, normalized_model,
 				funding, buyer_account_id_hash, paid_usdc_credits, flop_gn,
 				flop_channel_id, flop_settle_tx, bridge_proof_verified, executed_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			ON CONFLICT (request_id) DO NOTHING`,
 			rec.RequestID, rec.HoldID, rec.PubkeyHex, rec.MinerSS58, rec.Model, rec.NormalizedModel,
 			rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN,
 			rec.FlopChannelID, rec.FlopSettleTx, rec.BridgeProofVerified, executedAt.UTC(),
-		); err != nil {
-			if isPGRequestIDUniqueViolation(err) {
-				return RoutedExecutionCommitResult{Duplicate: true}, nil
-			}
+		)
+		if err != nil {
 			return RoutedExecutionCommitResult{}, err
+		}
+		insRows, err := insRes.RowsAffected()
+		if err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
+		if insRows == 0 {
+			return RoutedExecutionCommitResult{Duplicate: true}, nil
 		}
 	}
 
@@ -1644,13 +1647,6 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		MinerRoutedCount:      minerCount,
 		MinerRoutedGN:         minerGN,
 	}, nil
-}
-
-const pgUniqueConstraintRequestID = "flop_routed_executions_request_id_key"
-
-func isPGRequestIDUniqueViolation(err error) bool {
-	var pqErr *pq.Error
-	return errors.As(err, &pqErr) && string(pqErr.Code) == "23505" && pqErr.Constraint == pgUniqueConstraintRequestID
 }
 
 func (s *PGStore) UpdateLeaderboardProjection(ctx context.Context, projection *LeaderboardPayload, now time.Time) error {

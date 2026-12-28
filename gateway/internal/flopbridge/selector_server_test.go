@@ -2638,50 +2638,50 @@ func TestConfigBridgeTelemetryURLValidation(t *testing.T) {
 	if err := missing.Validate(); err == nil || !strings.Contains(err.Error(), "bridge_proof_secret") {
 		t.Fatalf("expected bridge_proof_secret error, got %v", err)
 	}
-	for _, bad := range []string{"http://10.0.0.5:8445/internal/flop/bridge-telemetry", "http://coord.example.invalid/x", "https://u:p@coord.example.invalid/x", "https://coord.example.invalid/x#f"} {
+	for _, bad := range []string{"http://10.0.0.5:8445/x", "http://coord.example.invalid/x", "https://u:p@coord.example.invalid/x", "https://coord.example.invalid/x#f"} {
 		cfg := base
 		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "proof-secret", bad
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "bridge_telemetry_url") {
-			t.Fatalf("expected error for %q, got %v", bad, err)
+			t.Fatalf("bad=%q: %v", bad, err)
 		}
 	}
 	for _, good := range []string{"http://127.0.0.1:8445/x", "http://localhost:8445/x", "http://[::1]:8445/x", "https://coord.example.invalid/x"} {
 		cfg := base
 		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "proof-secret", good
 		if err := cfg.Validate(); err != nil {
-			t.Fatalf("expected %q valid, got %v", good, err)
+			t.Fatalf("good=%q: %v", good, err)
 		}
 	}
 }
 
 func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 	if got := DeterministicBridgeTelemetryID("0xch_golden_v1", "0xtx_golden_v1"); got != "bridge:73fbacfdbe668473a0d981f3e4f1cbcd" {
-		t.Fatalf("DeterministicBridgeTelemetryID golden mismatch: %q", got)
+		t.Fatalf("golden: %q", got)
 	}
 	minerAddr, minerPub := syntheticSS58(t, 42, 91)
 	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"offer": map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"}, "minerSignature": "0x01"})
 	}))
 	defer offerSrv.Close()
-	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	catSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"miners": []map[string]any{{
 			"account": minerAddr, "status": "ok", "active": true, "keyBinding": map[string]any{"status": "bound"},
 			"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000", "uptime": map[string]any{"ready24h": 1.0},
 			"reliability": map[string]any{"settled": 100, "slashes": 0}, "endpoints": []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
 		}}})
 	}))
-	defer catalogSrv.Close()
+	defer catSrv.Close()
 
 	var (
 		mu             sync.Mutex
 		received       []bridgeTelemetryEvent
 		sawUA, sawAuth string
-		transientOnce  atomic.Bool
+		retryOnce      atomic.Bool
 	)
-	telemetryGate := make(chan struct{})
-	telemetrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-telemetryGate
-		if transientOnce.CompareAndSwap(false, true) {
+	gate := make(chan struct{})
+	telSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-gate
+		if retryOnce.CompareAndSwap(false, true) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -2695,57 +2695,55 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		mu.Unlock()
 		_, _ = w.Write([]byte(`{"active_bridge":true}`))
 	}))
-	defer telemetrySrv.Close()
+	defer telSrv.Close()
 
-	cfg := testBridgeConfig(t, "", catalogSrv.URL, nil, nil)
-	cfg.Picker.Enabled, cfg.BridgeProofSecret = boolPtr(false), "telemetry-test-secret"
-	cfg.BridgeTelemetryToken = "indep-telemetry-bearer"
-	cfg.BridgeTelemetryURL = telemetrySrv.URL + "/internal/flop/bridge-telemetry"
-	var turnSeq atomic.Int32
-	runner := &fakeRunner{handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) {
-		n := turnSeq.Add(1)
+	cfg := testBridgeConfig(t, "", catSrv.URL, nil, nil)
+	cfg.Picker.Enabled, cfg.BridgeProofSecret, cfg.BridgeTelemetryToken = boolPtr(false), "tel-sec", "indep-tok"
+	cfg.BridgeTelemetryURL = telSrv.URL + "/internal/flop/bridge-telemetry"
+	var seq atomic.Int32
+	srv, err := NewServer(cfg, &fakeRunner{handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) {
+		n := seq.Add(1)
 		return SessionResult{Reply: "ok", FinishReason: "stop", PromptTokens: 24, CompletionTokens: 12, ChannelID: fmt.Sprintf("0x%064x", n), SettleTx: fmt.Sprintf("0x%064x", 100+n), FlopGN: 77.5}, nil
-	}}
-	srv, err := NewServer(cfg, runner, NewSafeHTTPClient(5*time.Second, true), nil)
+	}}, NewSafeHTTPClient(5*time.Second, true), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"ping"}]}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer bridge-test-secret")
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer bridge-test-secret")
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
+		srv.ServeHTTP(rec, r)
 		if rec.Code != http.StatusOK || rec.Header().Get(BridgeProofHeader) == "" {
-			t.Fatalf("turn %d status=%d", i, rec.Code)
+			t.Fatalf("turn %d=%d", i, rec.Code)
 		}
 	}
-	close(telemetryGate)
-	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	close(gate)
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := srv.Close(closeCtx); err != nil {
+	if err := srv.Close(cctx); err != nil {
 		t.Fatal(err)
 	}
-	_ = srv.Close(closeCtx)
-	srv.enqueueBridgeTelemetry(bridgeTelemetryEvent{RequestID: "after_close", Proof: "ignored", Model: "qwen/qwen3-14b"})
+	_ = srv.Close(cctx)
+	srv.enqueueBridgeTelemetry(bridgeTelemetryEvent{RequestID: "late", Proof: "x", Model: "qwen/qwen3-14b"})
 
 	mu.Lock()
 	got, ua, authHdr := append([]bridgeTelemetryEvent(nil), received...), sawUA, sawAuth
 	mu.Unlock()
 	if len(got) != 3 || ua != FlopBridgeUserAgent || authHdr != "Bearer "+cfg.BridgeTelemetryToken {
-		t.Fatalf("unexpected drained=%d ua=%q auth=%q", len(got), ua, authHdr)
+		t.Fatalf("drained=%d ua=%q auth=%q", len(got), ua, authHdr)
 	}
 	for i, ev := range got {
 		parts := strings.Split(ev.Proof, ".")
 		if ev.Model != "qwen/qwen3-14b" || ev.RequestID == "" || len(parts) != 2 {
-			t.Fatalf("event[%d] invalid: %+v", i, ev)
+			t.Fatalf("ev[%d]=%+v", i, ev)
 		}
 		mac := hmac.New(sha256.New, []byte(cfg.BridgeProofSecret))
 		_, _ = mac.Write([]byte(parts[0]))
-		rawJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
-		var payload BridgeProofPayload
-		if parts[1] != hex.EncodeToString(mac.Sum(nil)) || err != nil || json.Unmarshal(rawJSON, &payload) != nil || payload.MinerSS58 != minerAddr || payload.PubkeyHex != hex.EncodeToString(minerPub[:]) || payload.FlopGN != 77.5 {
-			t.Fatalf("event[%d] bad proof payload: %+v", i, payload)
+		raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+		var p BridgeProofPayload
+		if parts[1] != hex.EncodeToString(mac.Sum(nil)) || err != nil || json.Unmarshal(raw, &p) != nil || p.MinerSS58 != minerAddr || p.PubkeyHex != hex.EncodeToString(minerPub[:]) || p.FlopGN != 77.5 {
+			t.Fatalf("ev[%d] bad=%+v", i, p)
 		}
 	}
 }

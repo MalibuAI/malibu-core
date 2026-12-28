@@ -14,8 +14,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-func randTelemetryTestHex(t *testing.T) string {
-	t.Helper()
+func randHex16(t *testing.T) string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		t.Fatal(err)
@@ -24,51 +23,49 @@ func randTelemetryTestHex(t *testing.T) string {
 }
 
 func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
-	proofKey, indepTok, gwKey := randTelemetryTestHex(t), randTelemetryTestHex(t), randTelemetryTestHex(t)
+	proofKey, indepTok, gwKey := randHex16(t), randHex16(t), randHex16(t)
 	svc := flop.NewService(flop.Config{Store: flop.NewMemoryStore(), BridgeProofSecret: proofKey, Now: func() time.Time { return time.Unix(1800000000, 0).UTC() }})
 	cfg := config.Default()
 	cfg.Auth.GatewayServiceToken = gwKey
 	cfg.Listen.InternalPort, cfg.Listen.InternalBindAddress, cfg.Listen.InternalRoutesOnPublicPorts = 8445, "127.0.0.1", true
-
-	call := func(c *config.Config, internal bool, bearer string) int {
-		h := withFlopCampaign(http.NotFoundHandler(), c, svc, zerolog.Nop())
-		if internal {
-			h = newGatewayInternalHandler(h, nil)
-		}
-		r := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{}`))
-		r.RemoteAddr, r.Host = "127.0.0.1:54321", "127.0.0.1:8445"
-		if bearer != "" {
-			r.Header.Set("Authorization", "Bearer "+bearer)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, r)
-		return rec.Code
-	}
+	badCfg := cfg
+	badCfg.Listen.InternalBindAddress = "0.0.0.0"
 
 	t.Setenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET", proofKey)
 	for _, tc := range []struct {
-		tok, optIn string
-		c          *config.Config
-		internal   bool
-		bearer     string
-		want       int
+		tok                 string
+		c                   *config.Config
+		internal            bool
+		remote, xff, bearer string
+		want                int
 	}{
-		{"", "", &cfg, true, "", http.StatusNotFound},
-		{proofKey, "", &cfg, true, proofKey, http.StatusNotFound},
-		{indepTok, "", &cfg, false, indepTok, http.StatusNotFound},
-		{indepTok, "", &cfg, true, indepTok, http.StatusBadRequest},
-		{"", "true", &cfg, false, "", http.StatusNotFound},
-		{"", "true", &cfg, true, "", http.StatusUnauthorized},
+		{"", &cfg, true, "127.0.0.1:1", "", "", http.StatusNotFound},
+		{proofKey, &cfg, true, "127.0.0.1:1", "", proofKey, http.StatusNotFound},
+		{gwKey, &cfg, true, "127.0.0.1:1", "", gwKey, http.StatusNotFound},
+		{indepTok, &cfg, false, "127.0.0.1:1", "", indepTok, http.StatusNotFound},
+		{indepTok, &cfg, true, "203.0.113.10:1", "", indepTok, http.StatusNotFound},
+		{indepTok, &cfg, true, "127.0.0.1:1", "203.0.113.10", indepTok, http.StatusNotFound},
+		{indepTok, &cfg, true, "127.0.0.1:1", "", "", http.StatusUnauthorized},
+		{indepTok, &cfg, true, "127.0.0.1:1", "", indepTok, http.StatusBadRequest},
+		{indepTok, &badCfg, true, "127.0.0.1:1", "", indepTok, http.StatusNotFound},
 	} {
 		t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", tc.tok)
-		t.Setenv("MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK", tc.optIn)
-		if got := call(tc.c, tc.internal, tc.bearer); got != tc.want {
-			t.Fatalf("tok=%q optIn=%q internal=%t: got %d, want %d", tc.tok, tc.optIn, tc.internal, got, tc.want)
+		h := withFlopCampaign(http.NotFoundHandler(), tc.c, svc, zerolog.Nop())
+		if tc.internal {
+			h = newGatewayInternalHandler(h, nil)
 		}
-	}
-	badCfg := cfg
-	badCfg.Listen.InternalBindAddress = "0.0.0.0"
-	if got := call(&badCfg, true, ""); got != http.StatusNotFound {
-		t.Fatalf("non-loopback bind must return 404, got %d", got)
+		r := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{}`))
+		r.RemoteAddr, r.Host = tc.remote, "127.0.0.1:8445"
+		if tc.xff != "" {
+			r.Header.Set("X-Forwarded-For", tc.xff)
+		}
+		if tc.bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+tc.bearer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != tc.want {
+			t.Fatalf("tok=%q internal=%t remote=%q xff=%q: got %d, want %d", tc.tok, tc.internal, tc.remote, tc.xff, rec.Code, tc.want)
+		}
 	}
 }

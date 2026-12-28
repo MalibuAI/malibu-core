@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/614",
-    "rationale": "SPEC-055 v0.1.0 (MalibuAI/malibu-core#49) specifies Stage 1 of the isolated FLOP Pioneer Leaderboard and partner campaign ledger, canonical ss58/sr25519 verification module, anti-wash clustering/hard gates, claim/opt-out protocol, and public read projection. Stage 2 routed-execution attribution and live production rollout remain pending."
+    "rationale": "SPEC-055 v0.1.2 (MalibuAI/malibu-core#49) covers Stage 1 and Step 2A directory telemetry of the isolated FLOP Pioneer Leaderboard (outside golden/registry.json USDC settlement paths: points_micro are non-monetary campaign units under flop_campaign_writer; bridge-telemetry touches zero billing.sqlite tables; routed-execution uses read-only BillingReadDB). Production rollout pending."
   }
 }
 ```
@@ -46,9 +46,15 @@ leaderboard under `SPEC-017 §11b`.
 
 ### 1.1 Isolation & Conversion Boundaries
 
-- **Campaign-only accounting units:** `points_micro` are strictly isolated
-  partner-campaign accounting units. They MUST NOT mint, alter, or convert into
-  `SPEC-021` `MALIBU` emission ledger entries or `SPEC-022` settlement credits.
+- **Campaign-only accounting units & golden-path boundary (`ADR-001..004`):**
+  `points_micro` are strictly isolated partner-campaign accounting units. They
+  MUST NOT mint, alter, or convert into `SPEC-021` `MALIBU` emission ledger
+  entries or `SPEC-022` settlement credits. `coordinator/internal/flop/**` and
+  `gateway/internal/flopbridge/**` sit outside `golden/registry.json` USDC
+  settlement paths (`billing-settlement`, `seller-ledger`): `bridge-telemetry`
+  never accesses `billing.sqlite` (`paid_usdc_credits = 0`, `0` ledger rows),
+  and `routed-execution` only reads finalized `routed_billing_charges` via
+  read-only `BillingReadDB`.
 - **Database role isolation:** Postgres migration `036_flop_partner_campaign.up.sql`
   creates dedicated role `flop_campaign_writer` (`NOLOGIN`), revokes all
   privileges on FLOP tables from `PUBLIC`, `rewards_writer`, `stats_rollup`,
@@ -159,20 +165,16 @@ weight to claimed clean unclustered miners, `1.0` default, `1.0` (`excluded:
 false`, `reason: "external_sybil_uncorroborated"`) to unauthenticated
 third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 (`excluded: true`) to opted-out or internally wash-flagged miners.
-`POST /internal/flop/bridge-telemetry` enforces a 4 KiB strict-JSON body limit,
-per-miner O(1)-ring token-bucket rate limit, `"bridge:"`-namespaced `request_id`s,
-per-proof `FlopGN <= 50,000` + per-miner daily caps (`5,000` rows / `2,500,000` GN),
-and HMAC-SHA256 `VerifyBridgeProof` (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m`
-replay window, `60s` `executed_at` binding, and `(channel_id, settle_tx)`
-replay/upgrade serialization backed by migration 039's partial B-tree index
-`idx_flop_routed_executions_channel_settle_tx`; `GatewayServiceToken` is
-rejected). In production (`withFlopCampaign`), the route fails closed (`404`) by
-default unless an independently provisioned `MALIBU_FLOP_TELEMETRY_TOKEN`
-(distinct from `MALIBU_FLOP_BRIDGE_PROOF_SECRET`) is configured, or
-`MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK=true` explicitly opts into loopback-only
-mode on `listen.internal_port` (`onGatewayInternalListener` required in all modes).
-`schemas/` defines no FLOP leaderboard schema (`SPEC-055` is authoritative).
-`flop-bridge` (`bridge_telemetry_url`) submits proofs asynchronously (`cap=256`,
-bounded 2-attempt retry on 429/5xx/transport error; sustained Coordinator outages
-increment `/healthz` `telemetry_dropped` and intentionally undercount unbilled
-directory volume rather than blocking chat completions).
+`POST /internal/flop/bridge-telemetry` enforces a 4 KiB strict-JSON limit,
+pre-verification + per-miner O(1)-ring rate limits, `"bridge:"` `request_id`s,
+`FlopGN <= 50,000`/proof + `5,000` rows & `2,500,000` GN/miner/day, and
+HMAC-SHA256 `VerifyBridgeProof` (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m`
+window, `60s` `executed_at` skew, `(channel_id, settle_tx)` replay/upgrade
+backed by migration 039 `idx_flop_routed_executions_channel_settle_tx`;
+`GatewayServiceToken` rejected). Production `withFlopCampaign` fails closed
+(`404`) unless an independent `MALIBU_FLOP_TELEMETRY_TOKEN` (distinct from
+`MALIBU_FLOP_BRIDGE_PROOF_SECRET` and `GatewayServiceToken`) is set on loopback
+`listen.internal_port` (`onGatewayInternalListener` + direct loopback peer).
+`schemas/` has no FLOP schema (`SPEC-055` is authoritative). `flop-bridge`
+(`bridge_telemetry_url`) sends proofs asynchronously (`cap=256`, 2-attempt retry
+on 429/5xx/transport error; sustained outages increment `/healthz` `telemetry_dropped`).

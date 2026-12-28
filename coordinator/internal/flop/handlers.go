@@ -170,6 +170,8 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 	return p, ss58.CanonicalPubkeyHex(pub), nil
 }
 
+// Production cmd/coordinator (withFlopCampaign) fails closed (404) unless an independent
+// MALIBU_FLOP_TELEMETRY_TOKEN is set via WithTelemetryServiceToken on loopback internal_port.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
@@ -180,7 +182,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			hasAuthorizedBearer = true
-		} else if !isDirectLoopbackRequest(r) {
+		} else if !IsDirectLoopbackRequest(r) {
 			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without independent telemetry service token requires direct loopback peer")
 			return
 		}
@@ -322,7 +324,8 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func isDirectLoopbackRequest(r *http.Request) bool {
+// IsDirectLoopbackRequest reports whether r arrives directly from a loopback TCP peer with no proxy headers.
+func IsDirectLoopbackRequest(r *http.Request) bool {
 	if r == nil || !isLoopbackRemoteAddr(r.RemoteAddr) {
 		return false
 	}

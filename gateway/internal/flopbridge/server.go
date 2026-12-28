@@ -248,11 +248,10 @@ func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 
 func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 	defer s.telemetryWG.Done()
-	targetURL := strings.TrimSpace(s.cfg.BridgeTelemetryURL)
+	targetURL, tok := strings.TrimSpace(s.cfg.BridgeTelemetryURL), strings.TrimSpace(s.cfg.BridgeTelemetryToken)
 	client := s.telemetryClient
 	if client == nil {
-		allowLoopback := s.cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(targetURL)
-		client = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, allowLoopback)
+		client = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, s.cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(targetURL))
 	}
 	if workerCtx == nil {
 		workerCtx = context.Background()
@@ -262,7 +261,6 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		if err != nil {
 			continue
 		}
-		tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken)
 		for attempt := 1; attempt <= bridgeTelemetryMaxAttempts; attempt++ {
 			ctx, cancel := context.WithTimeout(workerCtx, bridgeTelemetrySubmitTimeout)
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
@@ -281,8 +279,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 				if attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
 					continue
 				}
-				dropped := s.telemetryDropped.Add(1)
-				s.logger.Printf("flop-bridge telemetry submit transport_error model=%s dropped_total=%d", ev.Model, dropped)
+				s.logger.Printf("flop-bridge telemetry submit transport_error model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
 				break
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -294,9 +291,8 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 			if resp.StatusCode == http.StatusConflict && strings.Contains(string(body), "proof_replayed") {
 				break
 			}
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				dropped := s.telemetryDropped.Add(1)
-				s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d dropped_total=%d", ev.Model, resp.StatusCode, dropped)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d dropped_total=%d", ev.Model, resp.StatusCode, s.telemetryDropped.Add(1))
 			}
 			break
 		}

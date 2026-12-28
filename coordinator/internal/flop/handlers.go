@@ -28,62 +28,118 @@ const (
 	// maxTelemetryBodyBytes bounds bridge-telemetry JSON payloads tightly (4 KiB).
 	maxTelemetryBodyBytes = 4 << 10
 	// defaultTelemetryRatePerSec and defaultTelemetryBurst bound write amplification
-	// on POST /internal/flop/bridge-telemetry.
-	defaultTelemetryRatePerSec = 25.0
-	defaultTelemetryBurst      = 75.0
+	// per miner pubkey (plus a global ceiling) on POST /internal/flop/bridge-telemetry.
+	defaultTelemetryMinerRatePerSec  = 5.0
+	defaultTelemetryMinerBurst       = 25.0
+	defaultTelemetryGlobalRatePerSec = 25.0
+	defaultTelemetryGlobalBurst      = 75.0
+	maxTelemetryMinerBuckets         = 2048
 )
 
-type tokenBucketLimiter struct {
-	mu     sync.Mutex
-	rate   float64
-	burst  float64
+type tokenBucketState struct {
 	tokens float64
 	last   time.Time
 }
 
-func newTokenBucketLimiter(rate, burst float64) *tokenBucketLimiter {
-	return &tokenBucketLimiter{
-		rate:   rate,
-		burst:  burst,
-		tokens: burst,
-		last:   time.Now(),
+type keyedTelemetryLimiter struct {
+	mu          sync.Mutex
+	minerRate   float64
+	minerBurst  float64
+	globalRate  float64
+	globalBurst float64
+	global      tokenBucketState
+	globalInit  bool
+	byMiner     map[string]tokenBucketState
+}
+
+func newKeyedTelemetryLimiter(minerRate, minerBurst, globalRate, globalBurst float64) *keyedTelemetryLimiter {
+	return &keyedTelemetryLimiter{
+		minerRate:   minerRate,
+		minerBurst:  minerBurst,
+		globalRate:  globalRate,
+		globalBurst: globalBurst,
+		byMiner:     make(map[string]tokenBucketState),
 	}
 }
 
-func (l *tokenBucketLimiter) allow(now time.Time) bool {
-	if l == nil || l.rate <= 0 || l.burst <= 0 {
+func advanceBucket(st tokenBucketState, init bool, rate, burst float64, now time.Time) (tokenBucketState, bool) {
+	if rate <= 0 || burst <= 0 {
+		return st, true
+	}
+	if !init {
+		st = tokenBucketState{tokens: burst, last: now}
+	} else if elapsed := now.Sub(st.last).Seconds(); elapsed > 0 {
+		st.tokens += elapsed * rate
+		if st.tokens > burst {
+			st.tokens = burst
+		}
+		st.last = now
+	}
+	if st.tokens < 1.0 {
+		return st, false
+	}
+	st.tokens -= 1.0
+	return st, true
+}
+
+func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
+	if l == nil {
 		return true
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
-		l.tokens += elapsed * l.rate
-		if l.tokens > l.burst {
-			l.tokens = l.burst
-		}
-		l.last = now
-	}
-	if l.tokens < 1.0 {
+
+	curMiner, minerExists := l.byMiner[minerKey]
+	nextMiner, minerOK := advanceBucket(curMiner, minerExists, l.minerRate, l.minerBurst, now)
+	if !minerOK {
+		l.byMiner[minerKey] = nextMiner
 		return false
 	}
-	l.tokens -= 1.0
+
+	nextGlobal, globalOK := advanceBucket(l.global, l.globalInit, l.globalRate, l.globalBurst, now)
+	l.global = nextGlobal
+	l.globalInit = true
+	if !globalOK {
+		return false
+	}
+
+	if !minerExists && len(l.byMiner) >= maxTelemetryMinerBuckets {
+		// Evict the oldest bucket so memory stays strictly O(maxTelemetryMinerBuckets).
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range l.byMiner {
+			if oldestKey == "" || v.last.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.last
+			}
+		}
+		if oldestKey != "" {
+			delete(l.byMiner, oldestKey)
+		}
+	}
+	l.byMiner[minerKey] = nextMiner
 	return true
 }
 
 // Handler serves /internal/flop/* on Coordinator's internal listener.
-// All Gateway routes require GatewayInternalBearerMatches(GatewayServiceToken).
-// POST /internal/flop/bridge-telemetry is called directly over loopback by the
-// least-privilege flop-bridge daemon (which holds MALIBU_FLOP_BRIDGE_PROOF_SECRET
-// rather than Coordinator's master GatewayServiceToken, while Gateway's
-// stripFlopHeaders strips all X-Malibu-Flop-* headers from buyer responses), so
-// bridge-telemetry authenticates each request via constant-time HMAC-SHA256
-// VerifyBridgeProof + 15m replay window + (channel_id, settle_tx) uniqueness +
-// 4 KiB strict-schema body cap + token-bucket rate limiting.
+//
+// Trust boundary:
+//   - All Gateway routes require GatewayInternalBearerMatches(GatewayServiceToken).
+//   - POST /internal/flop/bridge-telemetry is called only by Malibu's own co-located
+//     flop-bridge host daemon (User=flopbridge on 127.0.0.1; MALIBU_FLOP_BRIDGE_PROOF_SECRET
+//     is a Malibu-internal host secret, NEVER distributed to external FLOP miners, and
+//     Gateway strips all X-Malibu-Flop-* headers before buyer responses).
+//   - Requests without GatewayServiceToken (or optional dedicated TelemetryServiceToken)
+//     must arrive from a direct loopback TCP peer with zero reverse-proxy forwarding
+//     headers (X-Forwarded-For / X-Real-IP / Forwarded), checked BEFORE method or
+//     nil-service checks so external/proxied callers never probe 405/503, and must
+//     carry a valid constant-time HMAC-SHA256 settlement proof.
 type Handler struct {
-	service             *Service
-	gatewayServiceToken string
-	telemetryLimiter    *tokenBucketLimiter
-	logger              zerolog.Logger
+	service               *Service
+	gatewayServiceToken   string
+	telemetryServiceToken string
+	telemetryLimiter      *keyedTelemetryLimiter
+	logger                zerolog.Logger
 }
 
 // NewHandler constructs an HTTP handler for /internal/flop/* internal routes.
@@ -91,9 +147,21 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 	return &Handler{
 		service:             service,
 		gatewayServiceToken: gatewayServiceToken,
-		telemetryLimiter:    newTokenBucketLimiter(defaultTelemetryRatePerSec, defaultTelemetryBurst),
-		logger:              logger,
+		telemetryLimiter: newKeyedTelemetryLimiter(
+			defaultTelemetryMinerRatePerSec,
+			defaultTelemetryMinerBurst,
+			defaultTelemetryGlobalRatePerSec,
+			defaultTelemetryGlobalBurst,
+		),
+		logger: logger,
 	}
+}
+
+// WithTelemetryServiceToken configures an optional dedicated bearer credential
+// specifically scoped to POST /internal/flop/bridge-telemetry.
+func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
+	h.telemetryServiceToken = strings.TrimSpace(token)
+	return h
 }
 
 func decodeSS58Cached(addr string) (uint16, string, error) {
@@ -107,15 +175,22 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
-		if h.service == nil {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "flop_unavailable", "FLOP campaign service unavailable")
+		// Enforce transport/bearer trust boundary BEFORE method or nil-service checks
+		// so unauthenticated non-loopback or reverse-proxied callers cannot probe 405/503.
+		hasAuthorizedBearer := h.hasTelemetryBearer(r.Header)
+		if !hasAuthorizedBearer && !isDirectLoopbackRequest(r) {
+			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without service token requires direct loopback peer")
 			return
 		}
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 			return
 		}
-		h.handleBridgeTelemetry(w, r)
+		if h.service == nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "flop_unavailable", "FLOP campaign service unavailable")
+			return
+		}
+		h.handleBridgeTelemetry(w, r, hasAuthorizedBearer)
 		return
 	}
 
@@ -245,6 +320,32 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (h *Handler) hasTelemetryBearer(headers http.Header) bool {
+	if h.gatewayServiceToken != "" && auth.GatewayInternalBearerMatches(headers, h.gatewayServiceToken) != auth.BearerKindNone {
+		return true
+	}
+	if h.telemetryServiceToken != "" && auth.BearerTokenMatchesHeader(headers, h.telemetryServiceToken) {
+		return true
+	}
+	return false
+}
+
+// isDirectLoopbackRequest verifies both that the TCP peer is loopback (127.0.0.1 / ::1)
+// and that no reverse-proxy forwarding headers are present (preventing local reverse
+// proxies or port-forwards that stamp X-Forwarded-For / X-Real-IP / Forwarded from
+// satisfying the loopback boundary).
+func isDirectLoopbackRequest(r *http.Request) bool {
+	if r == nil || !isLoopbackRemoteAddr(r.RemoteAddr) {
+		return false
+	}
+	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
+		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func isLoopbackRemoteAddr(remoteAddr string) bool {
 	trimmed := strings.TrimSpace(remoteAddr)
 	if trimmed == "" {
@@ -258,35 +359,31 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
-func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request) {
-	hasGatewayBearer := h.gatewayServiceToken != "" &&
-		auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) != auth.BearerKindNone
-	if !hasGatewayBearer && !isLoopbackRemoteAddr(r.RemoteAddr) {
-		writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without gateway service token requires loopback peer")
-		return
-	}
+func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuthorizedBearer bool) {
 	var req BridgeTelemetryRequest
 	if !decodeStrictJSONBody(w, r, maxTelemetryBodyBytes, &req) {
 		return
 	}
+	now := h.service.now().UTC()
 	// Verify the HMAC-SHA256 bridge proof BEFORE consuming rate-limit tokens so
 	// unauthenticated or invalid-proof floods fail in O(1) memory without starving
 	// valid flop-bridge telemetry submissions.
-	if _, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, h.service.now().UTC()); err != nil {
-		if !hasGatewayBearer && errors.Is(err, ErrInvalidProof) {
+	proof, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, now)
+	if err != nil {
+		if !hasAuthorizedBearer && errors.Is(err, ErrInvalidProof) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
 			return
 		}
 		h.writeDomainError(w, err)
 		return
 	}
-	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(time.Now()) {
+	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(proof.PubkeyHex, now) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Bridge telemetry rate limit exceeded")
 		return
 	}
 	resp, err := h.service.RecordBridgeTelemetry(r.Context(), req)
 	if err != nil {
-		if !hasGatewayBearer && errors.Is(err, ErrInvalidProof) {
+		if !hasAuthorizedBearer && errors.Is(err, ErrInvalidProof) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
 			return
 		}

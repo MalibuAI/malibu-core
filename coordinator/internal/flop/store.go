@@ -1536,7 +1536,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			       buyer_account_id_hash = $7,
 			       paid_usdc_credits = $8,
 			       flop_gn = $9,
-			       bridge_proof_verified = $10,
+			       bridge_proof_verified = flop_routed_executions.bridge_proof_verified OR $10,
 			       executed_at = $11
 			 WHERE id = $12
 			   AND funding = $13

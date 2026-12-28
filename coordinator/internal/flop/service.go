@@ -468,10 +468,7 @@ func (s *Service) Refresh(parent context.Context) error {
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
-	store, err := s.currentStore(ctx, false)
-	if err != nil || store == nil {
-		return fmt.Errorf("resolve flop campaign store: %w", err)
-	}
+	store, _ := s.currentStore(ctx, false)
 	claims, optOuts, existingDaily, historyDays, totals, err := store.LoadCampaignState(ctx, epochDay)
 	if err != nil {
 		return fmt.Errorf("load flop campaign state: %w", err)

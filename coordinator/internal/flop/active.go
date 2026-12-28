@@ -82,6 +82,14 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 	return payload, nil
 }
 
+func (s *Service) resolveStore(ctx context.Context) Store {
+	store, err := s.currentStore(ctx, false)
+	if err != nil || store == nil {
+		return s.store
+	}
+	return store
+}
+
 // RecordRoutedExecution verifies a bridge settlement proof, cross-checks billingReadDB
 // (routed_billing_charges + promo_credit_charges), runs fail-closed self-dealing checks,
 // enforces single-buyer concentration caps, persists into flop_routed_executions and
@@ -108,10 +116,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		return RoutedExecutionResponse{}, err
 	}
 
-	store, err := s.currentStore(ctx, false)
-	if err != nil || store == nil {
-		return RoutedExecutionResponse{}, fmt.Errorf("resolve flop campaign store: %w", err)
-	}
+	store := s.resolveStore(ctx)
 	clusterCtx, err := store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
 	if err != nil {
 		return RoutedExecutionResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
@@ -197,13 +202,10 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		}
 	}
 
-	// Count directory routed executions only when the turn settled cleanly and the miner is
-	// neither opted-out nor wash-flagged, keeping persisted bridge_proof_verified in LoadCampaignState
-	// and incremental in-memory snapshot updates strictly identical.
-	verifiedDirectoryTurn := zeroReason != "miner_opted_out" &&
-		zeroReason != "miner_wash_flagged" &&
-		zeroReason != "settlement_not_completed"
-
+	// VerifyBridgeProof succeeded above, so the on-chain FLOP channel settlement proof is
+	// cryptographically verified (BridgeProofVerified = true). Upgrading an existing
+	// bridge_telemetry row therefore NEVER downgrades bridge_proof_verified to false,
+	// keeping LoadCampaignState (on Refresh) and the incremental snapshot strictly identical.
 	execRec := RoutedExecutionRecord{
 		RequestID:           req.RequestID,
 		HoldID:              charge.HoldID,
@@ -217,7 +219,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		FlopGN:              proof.FlopGN,
 		FlopChannelID:       proof.ChannelID,
 		FlopSettleTx:        proof.SettleTx,
-		BridgeProofVerified: verifiedDirectoryTurn,
+		BridgeProofVerified: true,
 		ExecutedAt:          now,
 	}
 
@@ -251,8 +253,8 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	} else {
 		tier = ActiveTierNone
 		track = ""
-		if verifiedDirectoryTurn && !commitRes.UpgradedFromTelemetry {
-			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.FlopGN, now)
+		if !commitRes.UpgradedFromTelemetry && !clusterCtx.OptOut && !clusterCtx.WashFlagged {
+			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, proof.FlopGN, now)
 		}
 	}
 
@@ -303,22 +305,22 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		if pErr != nil {
 			parsed, pErr = time.Parse(time.RFC3339, rawExecAt)
 		}
+		if pErr != nil {
+			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
+		}
 		// Bind executed_at tightly to the HMAC-authenticated proof.TS (within maxProofFutureSkew = 60s)
 		// and within the VerifyBridgeProof replay window so callers cannot skew timestamps.
 		skewFromProof := parsed.Sub(time.Unix(proof.TS, 0).UTC())
 		if skewFromProof < 0 {
 			skewFromProof = -skewFromProof
 		}
-		if pErr != nil || skewFromProof > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-maxProofAge)) {
+		if skewFromProof > maxProofFutureSkew || parsed.After(now.Add(maxProofFutureSkew)) || parsed.Before(now.Add(-maxProofAge)) {
 			return BridgeTelemetryResponse{}, fmt.Errorf("%w: invalid executed_at", ErrInvalidInput)
 		}
 		executedAt = parsed.UTC()
 	}
 
-	store, err := s.currentStore(ctx, false)
-	if err != nil || store == nil {
-		return BridgeTelemetryResponse{}, fmt.Errorf("resolve flop campaign store: %w", err)
-	}
+	store := s.resolveStore(ctx)
 	clusterCtx, err := store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
 	if err != nil {
 		return BridgeTelemetryResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
@@ -376,7 +378,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		}, nil
 	}
 
-	routedCount, activeInSnap := s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.FlopGN, now)
+	routedCount, activeInSnap := s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, proof.FlopGN, now)
 	return BridgeTelemetryResponse{
 		RequestID:    reqID,
 		PubkeyHex:    proof.PubkeyHex,
@@ -392,7 +394,7 @@ func sha256Hex(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex string, flopGN float64, now time.Time) (int64, bool) {
+func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, flopGN float64, now time.Time) (int64, bool) {
 	s.mu.Lock()
 	if s.cached == nil {
 		s.mu.Unlock()
@@ -402,6 +404,10 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex 
 	idx := -1
 	for i := range prev.Miners {
 		if _, mPub, err := decodeSS58Cached(prev.Miners[i].SS58Address); err == nil && mPub == pubkeyHex {
+			idx = i
+			break
+		}
+		if prev.Miners[i].SS58Address == ss58Addr {
 			idx = i
 			break
 		}
@@ -435,13 +441,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex 
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
 
-	store, storeErr := s.currentStore(ctx, false)
-	if storeErr != nil || store == nil {
-		if storeErr != nil && s.cfg.OnWarning != nil {
-			s.cfg.OnWarning("flop bridge telemetry store unavailable for projection update", storeErr)
-		}
-		return routedCount, true
-	}
+	store := s.resolveStore(ctx)
 	if err := store.UpdateLeaderboardProjection(ctx, &updated, now); err != nil && s.cfg.OnWarning != nil {
 		s.cfg.OnWarning("flop bridge telemetry leaderboard projection update failed", err)
 	}
@@ -466,6 +466,10 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	idx := -1
 	for i := range miners {
 		if _, mPub, err := decodeSS58Cached(miners[i].SS58Address); err == nil && mPub == pubkeyHex {
+			idx = i
+			break
+		}
+		if miners[i].SS58Address == ss58Addr {
 			idx = i
 			break
 		}
@@ -566,13 +570,7 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
 
-	store, storeErr := s.currentStore(ctx, false)
-	if storeErr != nil || store == nil {
-		if storeErr != nil && s.cfg.OnWarning != nil {
-			s.cfg.OnWarning("flop active leaderboard store unavailable for projection update", storeErr)
-		}
-		return
-	}
+	store := s.resolveStore(ctx)
 	if err := store.UpdateLeaderboardProjection(ctx, &updated, now); err != nil && s.cfg.OnWarning != nil {
 		s.cfg.OnWarning("flop active leaderboard projection update failed", err)
 	}

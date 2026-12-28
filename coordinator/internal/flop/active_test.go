@@ -820,7 +820,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		}
 	}
 
-	// 9. Nil-service check ordering, strict JSON/body cap, executed_at proof.TS skew binding, and rate limit:
+	// 9. Transport/auth check ordering, proxy-header rejection, strict JSON/body cap, executed_at binding, and per-miner clock-injected rate limit:
 	// Non-telemetry routes still return 401 before 503 when unauthenticated even if service is nil.
 	nilHandler := NewHandler(nil, "gw-internal-secret", zerolog.Nop())
 	unauthNilReq := httptest.NewRequest(http.MethodGet, "/internal/flop/routing-weights", nil)
@@ -829,21 +829,49 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if unauthNilRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 before 503 on unauthenticated non-telemetry route with nil service, got %d", unauthNilRec.Code)
 	}
+	// Non-loopback caller on bridge-telemetry with nil service gets 403 BEFORE 405/503 probing!
+	remoteNilReq := httptest.NewRequest(http.MethodGet, "/internal/flop/bridge-telemetry", nil)
+	remoteNilReq.RemoteAddr = "203.0.113.10:54321"
+	remoteNilRec := httptest.NewRecorder()
+	nilHandler.ServeHTTP(remoteNilRec, remoteNilReq)
+	if remoteNilRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 before 405/503 on non-loopback bridge-telemetry probe, got %d", remoteNilRec.Code)
+	}
 	telNilReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{}`))
+	telNilReq.RemoteAddr = "127.0.0.1:54321"
 	telNilRec := httptest.NewRecorder()
 	nilHandler.ServeHTTP(telNilRec, telNilReq)
 	if telNilRec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 on bridge-telemetry with nil service, got %d", telNilRec.Code)
+		t.Fatalf("expected 503 on direct-loopback bridge-telemetry with nil service, got %d", telNilRec.Code)
 	}
 
-	// Non-loopback peer without GatewayServiceToken is rejected with 403 loopback_required even with a valid proof.
+	// Non-loopback peer OR loopback peer carrying reverse-proxy forwarding headers without bearer is rejected with 403.
 	remoteBody, _ := json.Marshal(BridgeTelemetryRequest{Proof: validProof1})
 	remoteReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", bytes.NewReader(remoteBody))
 	remoteReq.RemoteAddr = "203.0.113.10:54321"
 	remoteRec := httptest.NewRecorder()
 	h.ServeHTTP(remoteRec, remoteReq)
 	if remoteRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 loopback_required for non-loopback peer without GatewayServiceToken, got %d body=%s", remoteRec.Code, remoteRec.Body.String())
+		t.Fatalf("expected 403 loopback_required for non-loopback peer without service token, got %d body=%s", remoteRec.Code, remoteRec.Body.String())
+	}
+	proxiedReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", bytes.NewReader(remoteBody))
+	proxiedReq.RemoteAddr = "127.0.0.1:54321"
+	proxiedReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	proxiedRec := httptest.NewRecorder()
+	h.ServeHTTP(proxiedRec, proxiedReq)
+	if proxiedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 loopback_required when reverse-proxy X-Forwarded-For header is present, got %d", proxiedRec.Code)
+	}
+
+	// Dedicated TelemetryServiceToken allows authenticated non-loopback bridge-telemetry without master GatewayServiceToken.
+	tokHandler := NewHandler(svc, "gw-internal-secret", zerolog.Nop()).WithTelemetryServiceToken("dedicated-telemetry-token")
+	tokReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", bytes.NewReader(remoteBody))
+	tokReq.RemoteAddr = "203.0.113.10:54321"
+	tokReq.Header.Set("Authorization", "Bearer dedicated-telemetry-token")
+	tokRec := httptest.NewRecorder()
+	tokHandler.ServeHTTP(tokRec, tokReq)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with dedicated TelemetryServiceToken, got %d body=%s", tokRec.Code, tokRec.Body.String())
 	}
 
 	// Unknown JSON field on bridge-telemetry -> 400.
@@ -867,10 +895,10 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("expected 400 on executed_at skewed from proof.TS, got %d body=%s", skewRec.Code, skewRec.Body.String())
 	}
 
-	// Token-bucket rate limiter is evaluated AFTER HMAC verification so invalid-proof floods
-	// never exhaust the limiter budget, while bursts of valid proofs beyond capacity get 429.
+	// Keyed per-miner rate limiter uses injected service clock, runs AFTER HMAC verification,
+	// and isolates noisy miners so other miners are unaffected.
 	rlHandler := NewHandler(svc, "gw-internal-secret", zerolog.Nop())
-	rlHandler.telemetryLimiter = newTokenBucketLimiter(0.001, 1)
+	rlHandler.telemetryLimiter = newKeyedTelemetryLimiter(0.001, 1, 100, 100)
 	for i := 0; i < 5; i++ {
 		badRL := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", strings.NewReader(`{"proof":"forged.00"}`))
 		badRL.RemoteAddr = "127.0.0.1:54321"
@@ -900,7 +928,73 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	secondRLRec := httptest.NewRecorder()
 	rlHandler.ServeHTTP(secondRLRec, secondRL)
 	if secondRLRec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 when valid-proof rate limit burst is exhausted, got %d body=%s", secondRLRec.Code, secondRLRec.Body.String())
+		t.Fatalf("expected 429 when miner-scoped rate limit burst is exhausted, got %d body=%s", secondRLRec.Code, secondRLRec.Body.String())
+	}
+	// Distinct miner mClean2 is NOT rate-limited by mClean's exhausted bucket.
+	rlOtherMiner := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+		PubkeyHex: mClean2Hex, MinerSS58: mClean2Addr, ChannelID: "0xch_rl_other", SettleTx: "0xtx_rl_other", FlopGN: 15, TS: now.Unix(),
+	})
+	rlOtherBody, _ := json.Marshal(BridgeTelemetryRequest{Proof: rlOtherMiner})
+	otherMinerReq := httptest.NewRequest(http.MethodPost, "/internal/flop/bridge-telemetry", bytes.NewReader(rlOtherBody))
+	otherMinerReq.RemoteAddr = "127.0.0.1:54321"
+	otherMinerRec := httptest.NewRecorder()
+	rlHandler.ServeHTTP(otherMinerRec, otherMinerReq)
+	if otherMinerRec.Code != http.StatusOK {
+		t.Fatalf("expected distinct miner not to be rate-limited by mClean, got %d body=%s", otherMinerRec.Code, otherMinerRec.Body.String())
+	}
+
+	// 10. Upgrading an existing telemetry row with a zero-award / unsettled charge (completed_without_usage)
+	// preserves BridgeProofVerified=true so RoutedCount/RoutedGN never disappear after Refresh().
+	unsettledProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+		PubkeyHex: mClean2Hex, MinerSS58: mClean2Addr, ChannelID: "0xch_unsettled_upg", SettleTx: "0xtx_unsettled_upg", FlopGN: 35, TS: now.Unix(),
+	})
+	if rec := postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: unsettledProof, Model: "qwen/qwen3-14b"}); rec.Code != http.StatusOK {
+		t.Fatalf("pre-unsettled telemetry failed: %d %s", rec.Code, rec.Body.String())
+	}
+	snapPreUnsettled, _ := svc.Snapshot()
+	var preCount int64
+	for _, m := range snapPreUnsettled.Miners {
+		if m.SS58Address == mClean2Addr {
+			preCount = m.RoutedCount
+		}
+	}
+	insertTestRoutedCharge(t, billingDB, "hold_unsettled_upg", "req_unsettled_upg", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed_without_usage")
+	unsettledResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{
+		RequestID: "req_unsettled_upg",
+		HoldID:    "hold_unsettled_upg",
+		Proof:     unsettledProof,
+		Model:     "Qwen/Qwen3-14B",
+	})
+	if err != nil || unsettledResp.AwardedPointsMicro != 0 || unsettledResp.ZeroReason != "settlement_not_completed" {
+		t.Fatalf("expected 0 pts settlement_not_completed, got %+v err=%v", unsettledResp, err)
+	}
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh after unsettled upgrade: %v", err)
+	}
+	snapPostUnsettled, _ := svc.Snapshot()
+	for _, m := range snapPostUnsettled.Miners {
+		if m.SS58Address == mClean2Addr && m.RoutedCount != preCount {
+			t.Fatalf("expected RoutedCount=%d preserved across unsettled upgrade + Refresh, got %d", preCount, m.RoutedCount)
+		}
+	}
+
+	// 11. Degraded StoreUnavailable=true fallback mode keeps Refresh() and RecordBridgeTelemetry() working cleanly.
+	degradedSvc := NewService(Config{
+		CatalogURL:        catSrv.URL,
+		HTTPClient:        catSrv.Client(),
+		StoreUnavailable:  true,
+		BridgeProofSecret: testBridgeSecret,
+		Now:               func() time.Time { return now },
+	})
+	degradedSvc.skipURLValidationForTest = true
+	if err := degradedSvc.Refresh(context.Background()); err != nil {
+		t.Fatalf("expected Refresh to succeed in StoreUnavailable fallback mode, got %v", err)
+	}
+	degProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_deg_1", SettleTx: "0xtx_deg_1", FlopGN: 20, TS: now.Unix(),
+	})
+	if degResp, err := degradedSvc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: degProof}); err != nil || !degResp.ActiveBridge {
+		t.Fatalf("expected RecordBridgeTelemetry to succeed in StoreUnavailable fallback mode, got %+v err=%v", degResp, err)
 	}
 
 	// Same request_id with a different (channel_id, settle_tx) must be treated as a duplicate

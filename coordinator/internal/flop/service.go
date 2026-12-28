@@ -56,7 +56,13 @@ type Service struct {
 	storeMu          sync.RWMutex
 	storeUnavailable bool
 
-	mu                       sync.RWMutex
+	mu sync.RWMutex
+	// Lock hierarchy (strictly outer -> inner; never invert):
+	//   1. refreshMu: serializes background/manual Refresh() fetches.
+	//   2. stateMu:   serializes post-fetch Refresh() state commit with
+	//                 RecordRoutedExecution, RecordBridgeTelemetry, and OptOutOrReenroll.
+	//   3. mu:        leaf RWMutex guarding in-memory s.cached / s.weights / lastGood*
+	//                 (Snapshot, RoutingWeights, and previousRankMap acquire mu only).
 	refreshMu                sync.Mutex
 	stateMu                  sync.Mutex
 	cached                   *LeaderboardPayload

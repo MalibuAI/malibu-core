@@ -270,9 +270,6 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	} else {
 		tier = ActiveTierNone
 		track = ""
-		// Project the authoritative persisted (MinerRoutedCount, MinerRoutedGN) onto the
-		// in-memory snapshot for clean eligible miners — even on zero-award upgrades — so
-		// cross-replica upgrades or upgrades after a Refresh/cold boot stay 100% synced.
 		if !commitRes.Duplicate && !clusterCtx.OptOut && !clusterCtx.WashFlagged {
 			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, now)
 		}
@@ -291,10 +288,8 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	}, nil
 }
 
-// RecordBridgeTelemetry verifies an HMAC-signed FLOP bridge settlement proof
-// (VerifyBridgeProof cryptographically verifies HMAC-SHA256, 15m replay window, and
-// ss58.DecodeSS58(MinerSS58) == PubkeyHex) and records directory liveness and routed
-// volume (`ActiveBridge`, `RoutedCount`, `RoutedGN`) with zero Pioneer/Sprint points awarded.
+// RecordBridgeTelemetry verifies an HMAC-signed FLOP bridge settlement proof and
+// records directory liveness/volume (ActiveBridge, RoutedCount, RoutedGN) with 0 points.
 func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetryRequest) (BridgeTelemetryResponse, error) {
 	now := s.now().UTC()
 	proof, err := VerifyBridgeProof(s.cfg.BridgeProofSecret, req.Proof, now)

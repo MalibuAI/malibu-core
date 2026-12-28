@@ -1425,11 +1425,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Acquire transaction-scoped advisory locks in a fixed 3-level hierarchy:
-	// (1) request_id lock so concurrent inserts/upgrades targeting rec.RequestID serialize without 23505 races,
-	// (2) channel+settle_tx lock (when non-empty) so concurrent telemetry/paid submissions
-	//     for the same settled FLOP channel turn serialize deterministically across any request_id,
-	// (3) pubkey lock so per-miner buyer-concentration caps serialize cleanly.
+	// Fixed 3-level xact advisory lock order: flop_req -> flop_ch -> flop_pub.
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('flop_req:' || $1))`, rec.RequestID); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
@@ -1467,18 +1463,17 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		return RoutedExecutionCommitResult{}, err
 	}
 
-	// Filter by pubkey_hex first so Postgres uses idx_flop_routed_executions_pubkey (migration 036)
-	// rather than scanning the full table on every telemetry write.
+	// Backed by partial unique index idx_flop_routed_executions_channel_settle_tx (migration 039).
 	if upgradeRowID == 0 && rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
 		var replayID int64
 		var replayFunding, replayPub, replayChannel, replayTx string
 		err = tx.QueryRowContext(ctx, `
 			SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx
 			  FROM flop_routed_executions
-			 WHERE pubkey_hex = $1 AND flop_channel_id = $2 AND flop_settle_tx = $3 AND request_id != $4
+			 WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3
 			 ORDER BY id ASC
 			 LIMIT 1
-			   FOR UPDATE`, rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
+			   FOR UPDATE`, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
 		).Scan(&replayID, &replayFunding, &replayPub, &replayChannel, &replayTx)
 		if err == nil {
 			if rec.Funding == FundingBridgeTelemetry &&
@@ -1600,6 +1595,9 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			if isPGRequestIDUniqueViolation(err) {
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
+			if isPGChannelSettleUniqueViolation(err) {
+				return RoutedExecutionCommitResult{}, ErrProofReplayed
+			}
 			return RoutedExecutionCommitResult{}, err
 		}
 		rows, err := res.RowsAffected()
@@ -1622,6 +1620,9 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		); err != nil {
 			if isPGRequestIDUniqueViolation(err) {
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
+			}
+			if isPGChannelSettleUniqueViolation(err) {
+				return RoutedExecutionCommitResult{}, ErrProofReplayed
 			}
 			return RoutedExecutionCommitResult{}, err
 		}
@@ -1663,11 +1664,15 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}, nil
 }
 
-// isPGRequestIDUniqueViolation matches Postgres SQLSTATE 23505 strictly on the
-// flop_routed_executions request_id unique constraint (flop_routed_executions_request_id_key),
-// inspecting typed driver error fields (lib/pq Constraint, pgconn ConstraintName) before
-// falling back to message matching so unrelated schema/check violations are never masked.
 func isPGRequestIDUniqueViolation(err error) bool {
+	return isPGUniqueConstraintViolation(err, "flop_routed_executions_request_id")
+}
+
+func isPGChannelSettleUniqueViolation(err error) bool {
+	return isPGUniqueConstraintViolation(err, "idx_flop_routed_executions_channel_settle_tx")
+}
+
+func isPGUniqueConstraintViolation(err error, constraintSubstr string) bool {
 	if err == nil {
 		return false
 	}
@@ -1675,7 +1680,7 @@ func isPGRequestIDUniqueViolation(err error) bool {
 	has23505 := errors.As(err, &sqlState) && sqlState.SQLState() == "23505"
 	if !has23505 {
 		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
-			if code := pgStructStringField(cur, "Code"); code == "23505" {
+			if pgStructStringField(cur, "Code") == "23505" {
 				has23505 = true
 				break
 			}
@@ -1684,12 +1689,12 @@ func isPGRequestIDUniqueViolation(err error) bool {
 	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 		for _, field := range []string{"ConstraintName", "Constraint"} {
 			if c := pgStructStringField(cur, field); c != "" {
-				return has23505 && strings.Contains(strings.ToLower(c), "flop_routed_executions_request_id")
+				return has23505 && strings.Contains(strings.ToLower(c), constraintSubstr)
 			}
 		}
 	}
 	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, "flop_routed_executions_request_id") {
+	if !strings.Contains(msg, constraintSubstr) {
 		return false
 	}
 	return has23505 || strings.Contains(msg, "sqlstate 23505") || strings.Contains(msg, "duplicate key value violates unique constraint")

@@ -150,16 +150,16 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 		return base
 	}
 	subLog := logger.With().Str("subsystem", "flop").Logger()
-	telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
-	if telemetryToken == "" {
-		// Fail-closed bearer auth in production: derive a domain-separated telemetry
-		// bearer token from MALIBU_FLOP_BRIDGE_PROOF_SECRET whenever an explicit
-		// MALIBU_FLOP_TELEMETRY_TOKEN is unset, so /internal/flop/bridge-telemetry
-		// never falls back to unauthenticated loopback access in production.
-		telemetryToken = flop.DeriveBridgeTelemetryToken(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET"))
+	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog)
+	if telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN")); telemetryToken != "" {
+		handler.WithTelemetryServiceToken(telemetryToken)
+	} else {
+		// Single-host co-located mode: DeriveBridgeTelemetryToken shares key material
+		// with MALIBU_FLOP_BRIDGE_PROOF_SECRET (held only by User=flopbridge and
+		// Coordinator), so WithLoopbackTelemetryBearer enforces the derived bearer for
+		// local SSRF hardening WITHOUT disabling isDirectLoopbackRequest.
+		handler.WithLoopbackTelemetryBearer(flop.DeriveBridgeTelemetryToken(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET")))
 	}
-	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog).
-		WithTelemetryServiceToken(telemetryToken)
 	mux := http.NewServeMux()
 	mux.Handle(flop.InternalPrefix, handler)
 	mux.Handle("/", base)

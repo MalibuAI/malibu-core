@@ -125,15 +125,17 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 }
 
 // Handler serves /internal/flop/* on Coordinator's internal listener.
-// All Gateway routes require GatewayServiceToken; POST /internal/flop/bridge-telemetry
-// enforces mandatory TelemetryServiceToken (derived from BridgeProofSecret in production)
-// or unproxied direct loopback + HMAC-SHA256 VerifyBridgeProof before method/nil checks.
+// Gateway routes require GatewayServiceToken. POST /internal/flop/bridge-telemetry
+// rejects GatewayServiceToken: remote peers require independent TelemetryServiceToken,
+// while single-host mode enforces isDirectLoopbackRequest + optional derived loopback
+// SSRF bearer (non-independent; never bypasses loopback) + HMAC VerifyBridgeProof.
 type Handler struct {
-	service               *Service
-	gatewayServiceToken   string
-	telemetryServiceToken string
-	telemetryLimiter      *keyedTelemetryLimiter
-	logger                zerolog.Logger
+	service                 *Service
+	gatewayServiceToken     string
+	telemetryServiceToken   string
+	loopbackTelemetryBearer string
+	telemetryLimiter        *keyedTelemetryLimiter
+	logger                  zerolog.Logger
 }
 
 // NewHandler constructs an HTTP handler for /internal/flop/* internal routes.
@@ -151,10 +153,19 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 	}
 }
 
-// WithTelemetryServiceToken configures a dedicated bearer credential scoped to
-// POST /internal/flop/bridge-telemetry (mandatory on every request when non-empty).
+// WithTelemetryServiceToken configures an independently provisioned bearer secret
+// (MALIBU_FLOP_TELEMETRY_TOKEN, distinct from BridgeProofSecret) scoped exclusively
+// to POST /internal/flop/bridge-telemetry.
 func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
 	h.telemetryServiceToken = strings.TrimSpace(token)
+	return h
+}
+
+// WithLoopbackTelemetryBearer configures a domain-separated loopback bearer header
+// (DeriveBridgeTelemetryToken(BridgeProofSecret)). Because it is derived from the
+// proof secret rather than an independent factor, it NEVER disables isDirectLoopbackRequest.
+func (h *Handler) WithLoopbackTelemetryBearer(token string) *Handler {
+	h.loopbackTelemetryBearer = strings.TrimSpace(token)
 	return h
 }
 
@@ -169,15 +180,25 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
-		// Check bearer/loopback boundary before method or nil-service checks.
-		hasAuthorizedBearer := h.hasTelemetryBearer(r.Header)
-		if h.telemetryServiceToken != "" && !hasAuthorizedBearer {
-			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
-			return
-		}
-		if !hasAuthorizedBearer && !isDirectLoopbackRequest(r) {
-			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without service token requires direct loopback peer")
-			return
+		hasAuthorizedBearer := false
+		if h.telemetryServiceToken != "" {
+			if !auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken) {
+				writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+				return
+			}
+			hasAuthorizedBearer = true
+		} else {
+			if !isDirectLoopbackRequest(r) {
+				writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without independent telemetry service token requires direct loopback peer")
+				return
+			}
+			if h.loopbackTelemetryBearer != "" {
+				if !auth.BearerTokenMatchesHeader(r.Header, h.loopbackTelemetryBearer) {
+					writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+					return
+				}
+				hasAuthorizedBearer = true
+			}
 		}
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -315,16 +336,6 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (h *Handler) hasTelemetryBearer(headers http.Header) bool {
-	if h.gatewayServiceToken != "" && auth.GatewayInternalBearerMatches(headers, h.gatewayServiceToken) != auth.BearerKindNone {
-		return true
-	}
-	if h.telemetryServiceToken != "" && auth.BearerTokenMatchesHeader(headers, h.telemetryServiceToken) {
-		return true
-	}
-	return false
 }
 
 // isDirectLoopbackRequest verifies both that the TCP peer is loopback (127.0.0.1 / ::1)

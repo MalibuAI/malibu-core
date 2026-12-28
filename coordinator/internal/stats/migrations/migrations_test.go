@@ -59,6 +59,7 @@ func TestEmbeddedMigrationsLoad(t *testing.T) {
 		{36, "flop_partner_campaign"},
 		{37, "stats_rollup_hourly_buckets"},
 		{38, "flop_audit_drop_handles"},
+		{39, "flop_routed_executions_channel_tx_idx"},
 	}
 	if len(all) != len(want) {
 		t.Fatalf("got %d migrations, want %d", len(all), len(want))

@@ -207,6 +207,8 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 			return "", err
 		}
 		// Immediately mark opted-out in live routing weights and evict from cached snapshot.
+		// Lock order: stateMu (held above) -> s.mu (single unlock below before store I/O).
+		var projCopy *LeaderboardPayload
 		s.mu.Lock()
 		for i := range s.weights {
 			if s.weights[i].PubkeyHex == pubHex {
@@ -245,15 +247,15 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				}
 				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
 				s.cached = &cp
-				projCopy := cp
-				s.mu.Unlock()
-				if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, &projCopy, now); err != nil && s.cfg.OnWarning != nil {
-					s.cfg.OnWarning("flop opt-out leaderboard projection update failed", err)
-				}
-				return StatusOptedOut, nil
+				projCopy = &cp
 			}
 		}
 		s.mu.Unlock()
+		if projCopy != nil {
+			if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, projCopy, now); err != nil && s.cfg.OnWarning != nil {
+				s.cfg.OnWarning("flop opt-out leaderboard projection update failed", err)
+			}
+		}
 		return StatusOptedOut, nil
 	}
 	if err := s.store.ReenrollMiner(ctx, hashNonce(req.Nonce), pubHex, ss58Addr, strings.TrimSpace(req.Signature), now); err != nil {

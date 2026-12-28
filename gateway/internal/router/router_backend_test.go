@@ -4514,3 +4514,133 @@ func TestMergeRouterBackendModelsHidesOfflineAndOmitsHybridLocalCaps(t *testing.
 		t.Fatalf("disabled router_backend must keep local capacity fields: %+v", disabledByID["org/hybrid-healthy"])
 	}
 }
+
+func TestMergeRouterBackendModelsEdgeCasesRound2(t *testing.T) {
+	now := time.Date(2026, 12, 28, 7, 0, 0, 0, time.UTC)
+	cfg := config.Config{
+		RouterBackend: config.RouterBackendConfig{
+			Enabled:                 true,
+			BaseURL:                 "https://router.example",
+			APIKey:                  "test-key",
+			BreakerFailureThreshold: 1,
+			BreakerCooldownSeconds:  60,
+			Models: []config.RouterBackendModelConfig{
+				{ID: "org/dup", UpstreamID: "org/dup", MaxOutputTokens: 4096, ContextWindow: 65536},
+				{ID: "malibu/norm-model", UpstreamID: "malibu/norm-model", MaxOutputTokens: 4096, ContextWindow: 65536},
+				{ID: "org/offline-broken", UpstreamID: "org/offline-broken", BaseURL: "https://broken.example", MaxOutputTokens: 4096, ContextWindow: 65536},
+				{ID: "org/alias-thief", UpstreamID: "org/alias-thief", Aliases: []string{"org/offline-broken"}, MaxOutputTokens: 4096, ContextWindow: 65536},
+				{ID: "org/no-avail-field", UpstreamID: "org/no-avail-field", MaxOutputTokens: 4096, ContextWindow: 65536},
+			},
+		},
+	}
+	mgr := newRouterBackendManager(cfg.RouterBackend, "secret", 5*time.Second)
+	mgr.recordFailure("https://broken.example", now)
+	srv := &Server{
+		cfg:           cfg,
+		routerBackend: mgr,
+		createdAt:     now.Unix(),
+		now:           func() time.Time { return now },
+	}
+
+	classEntry := map[string]any{
+		"id":             "fast-class",
+		"object":         "model",
+		"objective":      "fast",
+		"available":      false,
+		"provider_count": float64(0),
+		"total_slots":    float64(0),
+		"members":        []any{"Org/Dup", "org/offline-broken"},
+	}
+	origData := []any{
+		classEntry,
+		map[string]any{"id": "org/offline-missing-count", "object": "model", "available": false},
+		map[string]any{"id": "org/offline-str-count", "object": "model", "available": false, "provider_count": "0"},
+		map[string]any{"id": "org/offline-frac-count", "object": "model", "available": false, "provider_count": 0.5},
+		map[string]any{"id": "org/offline-uint64-count", "object": "model", "available": false, "provider_count": uint64(2)},
+		map[string]any{"id": "org/offline-broken", "object": "model", "available": false, "provider_count": float64(0)},
+		map[string]any{"id": "Org/Dup", "object": "model", "available": true, "provider_count": float64(2), "total_slots": float64(4)},
+		map[string]any{"id": "org/dup", "object": "model", "available": false, "provider_count": float64(0)},
+		map[string]any{"id": "mlx-community/norm-model-4bit", "object": "model", "available": false, "provider_count": float64(0)},
+		map[string]any{"id": "openai/norm-model-8bit", "object": "model", "available": true, "provider_count": float64(3), "total_slots": float64(9)},
+		map[string]any{"id": "org/no-avail-field", "object": "model", "provider_count": float64(1), "total_slots": float64(5)},
+	}
+	origFirstID := origData[0].(map[string]any)["id"]
+	origDataCap := append([]any(nil), origData...)
+	body := map[string]any{"object": "list", "data": origData}
+	srv.mergeRouterBackendModels(body, "", false)
+
+	// Input slice backing array must not be modified.
+	for i := range origDataCap {
+		if origData[i].(map[string]any)["id"] != origDataCap[i].(map[string]any)["id"] {
+			t.Fatalf("caller input slice mutated at index %d", i)
+		}
+	}
+	if origData[0].(map[string]any)["id"] != origFirstID {
+		t.Fatal("caller input class entry id mutated")
+	}
+
+	data := body["data"].([]any)
+	byID := map[string]map[string]any{}
+	counts := map[string]int{}
+	for _, raw := range data {
+		m := raw.(map[string]any)
+		id := m["id"].(string)
+		byID[id] = m
+		counts[strings.ToLower(id)]++
+	}
+
+	// 1. Routing-class entry preserved and dangling offline member pruned without mutating caller map.
+	gotClass := byID["fast-class"]
+	if gotClass == nil {
+		t.Fatalf("expected routing-class entry to be preserved: %+v", byID)
+	}
+	if gotMembers := extractStringSlice(gotClass["members"]); !slices.Equal(gotMembers, []string{"Org/Dup"}) {
+		t.Fatalf("expected fast-class members pruned to [Org/Dup], got %+v", gotClass["members"])
+	}
+	if origMembers := extractStringSlice(classEntry["members"]); len(origMembers) != 2 {
+		t.Fatalf("caller-owned class entry members mutated: %+v", origMembers)
+	}
+
+	// 2. Missing/malformed/non-integer/uint64 provider_count entries are preserved.
+	for _, keepID := range []string{
+		"org/offline-missing-count",
+		"org/offline-str-count",
+		"org/offline-frac-count",
+		"org/offline-uint64-count",
+	} {
+		if _, exists := byID[keepID]; !exists {
+			t.Fatalf("expected %s to be preserved when provider_count is not explicit integer 0", keepID)
+		}
+	}
+
+	// 3. Offline zero-provider entry with all breakers open is omitted, and its primary ID stays reserved.
+	if _, exists := byID["org/offline-broken"]; exists {
+		t.Fatalf("expected offline entry with all breakers open to be omitted: %+v", byID["org/offline-broken"])
+	}
+	if thief := byID["org/alias-thief"]; thief == nil {
+		t.Fatal("expected org/alias-thief to be present")
+	} else if slices.ContainsFunc(extractStringSlice(thief["aliases"]), func(a string) bool { return strings.EqualFold(a, "org/offline-broken") }) {
+		t.Fatalf("alias-thief claimed broken primary id org/offline-broken: %+v", thief["aliases"])
+	}
+
+	// 4. Duplicate active+offline sharing lowercase ID emits ONE active row with caps stripped.
+	if counts["org/dup"] != 1 {
+		t.Fatalf("expected 1 org/dup entry, got %d (%+v)", counts["org/dup"], byID)
+	}
+	if dup := byID["Org/Dup"]; dup == nil || dup["provider_count"] != nil || dup["total_slots"] != nil {
+		t.Fatalf("expected Org/Dup to have local caps stripped: %+v", dup)
+	}
+
+	// 5. Duplicate offline+active sharing normalized ID omits offline row and strips active row caps.
+	if _, exists := byID["mlx-community/norm-model-4bit"]; exists {
+		t.Fatalf("expected duplicate offline mlx-community/norm-model-4bit to be omitted")
+	}
+	if normB := byID["openai/norm-model-8bit"]; normB == nil || normB["provider_count"] != nil || normB["total_slots"] != nil {
+		t.Fatalf("expected openai/norm-model-8bit to have local caps stripped: %+v", normB)
+	}
+
+	// 6. Active hybrid entry with omitted available field strips local caps.
+	if noAvail := byID["org/no-avail-field"]; noAvail == nil || noAvail["provider_count"] != nil || noAvail["total_slots"] != nil {
+		t.Fatalf("expected org/no-avail-field to have local caps stripped: %+v", noAvail)
+	}
+}

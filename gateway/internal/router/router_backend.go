@@ -850,9 +850,9 @@ func hasNonEmptyHeaderValue(h http.Header, key string) bool {
 
 // mergeRouterBackendModels appends configured router-only models absent from
 // coordinator discovery, upgrades idle zero-provider entries that have a healthy
-// routed fallback, omits remaining offline zero-provider entries, and strips
-// local-only node/slot capacity fields from active hybrid entries backed by a
-// healthy routed model.
+// routed fallback, omits remaining offline zero-provider entries (preserving
+// routing-class entries with objective != ""), and strips local-only node/slot
+// capacity fields from active hybrid entries backed by a healthy routed model.
 func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, isDemo bool) {
 	if s.routerBackend == nil || !s.cfg.RouterBackend.Enabled || poolID != "" || body == nil {
 		return
@@ -861,7 +861,6 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	if !ok {
 		data = []any{}
 	}
-	origLen := len(data)
 	now := s.now().UTC()
 	created := s.createdAt
 	if created <= 0 {
@@ -869,43 +868,72 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	}
 	pol := s.policy()
 	ordered := s.routerBackend.orderedModels()
-	byExistingID := make(map[string]int, len(data)*2)
+	byExistingID := make(map[string][]int, len(data)*2)
 	for i, existing := range data {
+		if isCoordinatorModelClassEntry(existing) {
+			continue
+		}
 		existingMap, ok := existing.(map[string]any)
 		if !ok {
 			continue
 		}
 		if id, _ := existingMap["id"].(string); strings.TrimSpace(id) != "" {
-			byExistingID[strings.ToLower(strings.TrimSpace(id))] = i
-			if norm := pol.NormalizeModelKey(id); norm != "" {
-				if _, exists := byExistingID[norm]; !exists {
-					byExistingID[norm] = i
-				}
+			lower := strings.ToLower(strings.TrimSpace(id))
+			byExistingID[lower] = append(byExistingID[lower], i)
+			if norm := pol.NormalizeModelKey(id); norm != "" && norm != lower {
+				byExistingID[norm] = append(byExistingID[norm], i)
 			}
 		}
 	}
 	// Plan idle coordinator placeholder replacements and active hybrid matches
 	// before populating seenExactLower so replaced or omitted offline entries
-	// do not suppress live routed entries' aliases.
-	orderMatchesExisting := make(map[int]int, len(ordered))
+	// do not suppress live routed entries' aliases. When duplicate coordinator
+	// rows share a lowercase/normalized key, active rows win and offline rows
+	// are left to be omitted.
+	orderMatchedExisting := make(map[int]bool, len(ordered))
 	upgradeSlotToOrder := make(map[int]int)
 	hybridMatchedSlot := make(map[int]bool)
 	for orderIdx, m := range ordered {
 		normID := pol.NormalizeModelKey(m.ID)
 		lowerID := strings.ToLower(strings.TrimSpace(m.ID))
-		idx, exists := byExistingID[lowerID]
-		if !exists && normID != "" {
-			idx, exists = byExistingID[normID]
-		}
-		if exists {
-			orderMatchesExisting[orderIdx] = idx
-			if s.routerBackend.allBreakersOpen(m, now) {
-				continue
+		var matches []int
+		seenSlot := map[int]bool{}
+		addMatches := func(key string) {
+			if key == "" {
+				return
 			}
+			for _, idx := range byExistingID[key] {
+				if !seenSlot[idx] {
+					seenSlot[idx] = true
+					matches = append(matches, idx)
+				}
+			}
+		}
+		addMatches(lowerID)
+		if normID != lowerID {
+			addMatches(normID)
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		orderMatchedExisting[orderIdx] = true
+		if s.routerBackend.allBreakersOpen(m, now) {
+			continue
+		}
+		hasActive := false
+		for _, idx := range matches {
+			if isActiveCoordinatorCatalogEntry(data[idx]) {
+				hasActive = true
+				hybridMatchedSlot[idx] = true
+			}
+		}
+		if hasActive {
+			continue
+		}
+		for _, idx := range matches {
 			if _, claimed := upgradeSlotToOrder[idx]; !claimed && shouldUpgradeIdleCatalogEntry(data[idx]) {
 				upgradeSlotToOrder[idx] = orderIdx
-			} else if _, upgraded := upgradeSlotToOrder[idx]; !upgraded && isActiveCoordinatorCatalogEntry(data[idx]) {
-				hybridMatchedSlot[idx] = true
+				break
 			}
 		}
 	}
@@ -926,26 +954,31 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			seenNorm[pol.NormalizeModelKey(id)] = struct{}{}
 			seenExactLower[strings.ToLower(id)] = true
 		}
-		if aliases, ok := entry["aliases"].([]any); ok {
-			for _, rawAlias := range aliases {
-				if alias, ok := rawAlias.(string); ok && alias != "" {
-					seenExactLower[strings.ToLower(alias)] = true
-				}
+		for _, alias := range extractStringSlice(entry["aliases"]) {
+			if alias != "" {
+				seenExactLower[strings.ToLower(alias)] = true
 			}
 		}
 	}
-	// Reserve all advertised model IDs before emitting aliases so an alias on one
-	// route never claims another model's primary id.
+	// Reserve all configured model primary IDs before emitting aliases so an
+	// alias on one route never claims another model's primary id (even when
+	// that model's breakers are currently open).
 	for _, m := range ordered {
-		if !s.routerBackend.allBreakersOpen(m, now) {
-			seenExactLower[strings.ToLower(strings.TrimSpace(m.ID))] = true
+		if lower := strings.ToLower(strings.TrimSpace(m.ID)); lower != "" {
+			seenExactLower[lower] = true
 		}
 	}
+	upgradedEntries := make(map[int]map[string]any, len(upgradeSlotToOrder))
+	upgradeOrderToSlot := make(map[int]int, len(upgradeSlotToOrder))
+	for slot, orderIdx := range upgradeSlotToOrder {
+		upgradeOrderToSlot[orderIdx] = slot
+	}
+	appendedRouted := make([]any, 0, len(ordered))
 	for orderIdx, m := range ordered {
 		normID := pol.NormalizeModelKey(m.ID)
-		if idx, exists := orderMatchesExisting[orderIdx]; exists {
-			if upgradeOrderIdx, ok := upgradeSlotToOrder[idx]; ok && upgradeOrderIdx == orderIdx {
-				data[idx] = s.buildRoutedModelEntry(m, created, isDemo, seenExactLower)
+		if orderMatchedExisting[orderIdx] {
+			if slot, ok := upgradeOrderToSlot[orderIdx]; ok {
+				upgradedEntries[slot] = s.buildRoutedModelEntry(m, created, isDemo, seenExactLower)
 				if normID != "" {
 					seenNorm[normID] = struct{}{}
 				}
@@ -959,36 +992,85 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			continue
 		}
 		seenNorm[normID] = struct{}{}
-		data = append(data, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
+		appendedRouted = append(appendedRouted, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
 	}
-	merged := make([]any, 0, len(data))
+	merged := make([]any, 0, len(data)+len(appendedRouted))
+	omittedAny := false
 	for i, item := range data {
-		if i < origLen {
-			if _, upgraded := upgradeSlotToOrder[i]; !upgraded {
-				if shouldUpgradeIdleCatalogEntry(item) {
-					continue
-				}
-				if hybridMatchedSlot[i] {
-					if entry, ok := item.(map[string]any); ok {
-						item = cloneMapWithoutKeys(entry, "provider_count", "ready_provider_count", "total_slots", "slots_free")
-					}
-				}
+		if upgraded, ok := upgradedEntries[i]; ok {
+			merged = append(merged, upgraded)
+			continue
+		}
+		if shouldUpgradeIdleCatalogEntry(item) {
+			omittedAny = true
+			continue
+		}
+		if hybridMatchedSlot[i] {
+			if entry, ok := item.(map[string]any); ok {
+				item = cloneMapWithoutKeys(entry, "provider_count", "ready_provider_count", "total_slots", "slots_free")
 			}
 		}
 		merged = append(merged, item)
 	}
+	merged = append(merged, appendedRouted...)
 	for _, entry := range s.freeAccessModelEntries(created, isDemo, seenExactLower) {
 		merged = append(merged, entry)
 	}
 	for _, entry := range s.autoRoutingModelEntries(created, isDemo, seenExactLower) {
 		merged = append(merged, entry)
 	}
+	if omittedAny {
+		survivingIDs := make(map[string]struct{}, len(merged))
+		for _, item := range merged {
+			if entry, ok := item.(map[string]any); ok {
+				if id, ok := entry["id"].(string); ok && id != "" {
+					survivingIDs[id] = struct{}{}
+				}
+			}
+		}
+		for i, item := range merged {
+			if !isCoordinatorModelClassEntry(item) {
+				continue
+			}
+			entry := item.(map[string]any)
+			members := extractStringSlice(entry["members"])
+			if len(members) == 0 {
+				continue
+			}
+			filtered := make([]any, 0, len(members))
+			changed := false
+			for _, member := range members {
+				if _, ok := survivingIDs[member]; ok {
+					filtered = append(filtered, member)
+				} else {
+					changed = true
+				}
+			}
+			if changed {
+				dst := make(map[string]any, len(entry))
+				for k, v := range entry {
+					dst[k] = v
+				}
+				dst["members"] = filtered
+				merged[i] = dst
+			}
+		}
+	}
 	body["data"] = merged
+}
+
+func isCoordinatorModelClassEntry(raw any) bool {
+	existingMap, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	obj, ok := existingMap["objective"].(string)
+	return ok && strings.TrimSpace(obj) != ""
 }
 
 func isActiveCoordinatorCatalogEntry(raw any) bool {
 	existingMap, ok := raw.(map[string]any)
-	if !ok {
+	if !ok || isCoordinatorModelClassEntry(raw) {
 		return false
 	}
 	avail, hasAvail := existingMap["available"].(bool)
@@ -1018,34 +1100,67 @@ func cloneMapWithoutKeys(src map[string]any, drop ...string) map[string]any {
 
 func shouldUpgradeIdleCatalogEntry(raw any) bool {
 	existingMap, ok := raw.(map[string]any)
-	if !ok {
+	if !ok || isCoordinatorModelClassEntry(raw) {
 		return false
 	}
 	if avail, hasAvail := existingMap["available"].(bool); !hasAvail || avail {
 		return false
 	}
-	return jsonNumberAsInt64(existingMap["provider_count"]) == 0
+	rawCount, hasCount := existingMap["provider_count"]
+	if !hasCount {
+		return false
+	}
+	count, ok := exactJSONNumberInt64(rawCount)
+	return ok && count == 0
 }
 
-func jsonNumberAsInt64(v any) int64 {
+func exactJSONNumberInt64(v any) (int64, bool) {
 	switch n := v.(type) {
 	case json.Number:
 		parsed, err := n.Int64()
 		if err == nil {
-			return parsed
+			return parsed, true
 		}
 		f, err := n.Float64()
-		if err == nil {
-			return int64(f)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f ||
+			f < float64(math.MinInt64) || f >= math.Ldexp(1, 63) {
+			return 0, false
 		}
+		return int64(f), true
 	case float64:
-		return int64(n)
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n ||
+			n < float64(math.MinInt64) || n >= math.Ldexp(1, 63) {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f ||
+			f < float64(math.MinInt64) || f >= math.Ldexp(1, 63) {
+			return 0, false
+		}
+		return int64(f), true
 	case int64:
-		return n
+		return n, true
 	case int:
-		return int64(n)
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case uint64:
+		if n > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case uint:
+		if uint64(n) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	default:
+		return 0, false
 	}
-	return 0
 }
 
 func (s *Server) buildRoutedModelEntry(m config.RouterBackendModelConfig, created int64, isDemo bool, seenExactLower map[string]bool) map[string]any {

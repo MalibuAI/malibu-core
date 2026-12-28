@@ -24,17 +24,16 @@ const (
 	// from flop-bridge to the gateway router (never forwarded to buyers).
 	BridgeProofHeader = "X-Malibu-Flop-Proof"
 
-	bridgeTelemetryQueueCapacity = 256
-	bridgeTelemetryWorkerCount   = 2
-	bridgeTelemetryMaxAttempts   = 2
-	bridgeTelemetryRetryBackoff  = 100 * time.Millisecond
-	bridgeTelemetrySubmitTimeout = 5 * time.Second
-	bridgeTelemetryDrainTimeout  = 5 * time.Second
+	telQueueCap      = 256
+	telWorkers       = 2
+	telMaxAttempts   = 2
+	telRetryBackoff  = 100 * time.Millisecond
+	telSubmitTimeout = 5 * time.Second
+	telDrainTimeout  = 5 * time.Second
 )
 
-// DeterministicBridgeTelemetryID computes `"bridge:" + sha256(channelID + "\x00" + settleTx)[:32]`.
-func DeterministicBridgeTelemetryID(channelID, settleTx string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(channelID) + "\x00" + strings.TrimSpace(settleTx)))
+func DeterministicBridgeTelemetryID(ch, tx string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(ch) + "\x00" + strings.TrimSpace(tx)))
 	return "bridge:" + hex.EncodeToString(sum[:])[:32]
 }
 
@@ -149,13 +148,13 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 	s.mux.HandleFunc("/v1/models", s.handleModels)
 	s.mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
 	if strings.TrimSpace(cfg.BridgeTelemetryURL) != "" {
-		tClient := httpClient
-		if tClient == nil {
-			tClient = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
+		tc := httpClient
+		if tc == nil {
+			tc = NewSafeHTTPClient(telSubmitTimeout, cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL))
 		}
 		tCtx, tCancel := context.WithCancel(context.Background())
-		s.telemetryCancel, s.telemetryClient, s.telemetryCh = tCancel, tClient, make(chan bridgeTelemetryEvent, bridgeTelemetryQueueCapacity)
-		for i := 0; i < bridgeTelemetryWorkerCount; i++ {
+		s.telemetryCancel, s.telemetryClient, s.telemetryCh = tCancel, tc, make(chan bridgeTelemetryEvent, telQueueCap)
+		for i := 0; i < telWorkers; i++ {
 			s.telemetryWG.Add(1)
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
@@ -199,12 +198,12 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	s.telemetryMu.Unlock()
 	if hasTel {
-		drainCtx, drainCancel := context.WithTimeout(ctx, bridgeTelemetryDrainTimeout)
+		dCtx, dCancel := context.WithTimeout(ctx, telDrainTimeout)
 		done := make(chan struct{})
 		go func() { s.telemetryWG.Wait(); close(done) }()
 		select {
 		case <-done:
-		case <-drainCtx.Done():
+		case <-dCtx.Done():
 			if tCancel != nil {
 				tCancel()
 			}
@@ -213,7 +212,7 @@ func (s *Server) Close(ctx context.Context) error {
 			case <-ctx.Done():
 			}
 		}
-		drainCancel()
+		dCancel()
 		if tCancel != nil {
 			tCancel()
 		}
@@ -241,30 +240,29 @@ func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 	}
 }
 
-func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
+func (s *Server) runBridgeTelemetryWorker(wCtx context.Context) {
 	defer s.telemetryWG.Done()
-	targetURL, tok := strings.TrimSpace(s.cfg.BridgeTelemetryURL), strings.TrimSpace(s.cfg.BridgeTelemetryToken)
+	u, tok := strings.TrimSpace(s.cfg.BridgeTelemetryURL), strings.TrimSpace(s.cfg.BridgeTelemetryToken)
 	client := s.telemetryClient
 	if client == nil {
-		client = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, s.cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(targetURL))
+		client = NewSafeHTTPClient(telSubmitTimeout, s.cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(u))
 	}
-	if workerCtx == nil {
-		workerCtx = context.Background()
+	if wCtx == nil {
+		wCtx = context.Background()
 	}
 	for ev := range s.telemetryCh {
-		if workerCtx.Err() != nil {
+		if wCtx.Err() != nil {
 			s.logger.Printf("flop-bridge telemetry dropped on shutdown model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
 			continue
 		}
-		payloadBytes, err := json.Marshal(ev)
-		ev.Proof = ""
+		b, err := json.Marshal(ev)
 		if err != nil {
 			continue
 		}
-		for attempt := 1; attempt <= bridgeTelemetryMaxAttempts; attempt++ {
-			rCtx, cancel := context.WithTimeout(workerCtx, bridgeTelemetrySubmitTimeout)
-			req, reqErr := http.NewRequestWithContext(rCtx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
-			if reqErr != nil {
+		for att := 1; att <= telMaxAttempts; att++ {
+			rCtx, cancel := context.WithTimeout(wCtx, telSubmitTimeout)
+			req, rErr := http.NewRequestWithContext(rCtx, http.MethodPost, u, bytes.NewReader(b))
+			if rErr != nil {
 				cancel()
 				break
 			}
@@ -276,7 +274,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 			resp, doErr := client.Do(req)
 			if doErr != nil {
 				cancel()
-				if attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
+				if att < telMaxAttempts && waitRetryBackoff(wCtx, telRetryBackoff) {
 					continue
 				}
 				s.logger.Printf("flop-bridge telemetry transport_error model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
@@ -285,7 +283,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			cancel()
-			if (resp.StatusCode == 429 || resp.StatusCode >= 500) && attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
+			if (resp.StatusCode == 429 || resp.StatusCode >= 500) && att < telMaxAttempts && waitRetryBackoff(wCtx, telRetryBackoff) {
 				continue
 			}
 			if resp.StatusCode == 409 && strings.Contains(string(body), "proof_replayed") {

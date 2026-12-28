@@ -42,7 +42,8 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 		{"", "/internal/flop//bridge-telemetry", &cfg, true, "127.0.0.1:1", "", "", 404},
 		{pKey, "", &cfg, true, "127.0.0.1:1", "", pKey, 404},
 		{gKey, "", &cfg, true, "127.0.0.1:1", "", gKey, 404},
-		{iTok, "", &cfg, false, "127.0.0.1:1", "", iTok, 404},
+		{iTok, "", &cfg, false, "127.0.0.1:1", "", iTok, 404}, // public port + local proxy without XFF -> 404
+		{iTok, "/internal/flop%2Fbridge-telemetry", &cfg, true, "127.0.0.1:1", "", iTok, 404},
 		{iTok, "", &cfg, true, "203.0.113.10:1", "", iTok, 404},
 		{iTok, "", &cfg, true, "127.0.0.1:1", "203.0.113.10", iTok, 404},
 		{iTok, "/internal/flop//bridge-telemetry", &cfg, true, "127.0.0.1:1", "", iTok, 404},
@@ -62,6 +63,7 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 		}
 		r := httptest.NewRequest("POST", p, strings.NewReader(`{"unknown":1}`))
 		r.RemoteAddr, r.Host = tc.remote, "127.0.0.1:8445"
+		r.Header.Set("X-Gateway-Internal-Listener", "1")
 		if tc.xff != "" {
 			r.Header.Set("X-Forwarded-For", tc.xff)
 		}

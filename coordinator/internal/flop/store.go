@@ -1631,14 +1631,21 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	ver := rec.BridgeProofVerified && !inelig
 	// Upgrade keeps telemetry executed_at (daily cap day) and ANDs bridge_proof_verified; ledger uses charge.Day.
 	if upgradeRowID > 0 {
-		res, err := tx.ExecContext(ctx, `UPDATE flop_routed_executions SET request_id=$1,hold_id=$2,miner_ss58=$3,model=$4,normalized_model=$5,funding=$6,buyer_account_id_hash=$7,paid_usdc_credits=$8,flop_gn=CASE WHEN flop_routed_executions.flop_gn>0 THEN flop_routed_executions.flop_gn ELSE $9 END,bridge_proof_verified=CASE WHEN $16 THEN FALSE ELSE (flop_routed_executions.bridge_proof_verified AND $10) END WHERE id=$11 AND funding=$12 AND pubkey_hex=$13 AND flop_channel_id=$14 AND flop_settle_tx=$15`,
+		res, err := tx.ExecContext(ctx, `UPDATE flop_routed_executions SET request_id=$1,hold_id=$2,miner_ss58=$3,model=$4,normalized_model=$5,funding=$6,buyer_account_id_hash=$7,paid_usdc_credits=$8,flop_gn=CASE WHEN flop_routed_executions.flop_gn>0 THEN flop_routed_executions.flop_gn ELSE $9 END,bridge_proof_verified=CASE WHEN $16 THEN FALSE ELSE (flop_routed_executions.bridge_proof_verified AND $10) END WHERE id=$11 AND funding=$12 AND pubkey_hex=$13 AND flop_channel_id=$14 AND flop_settle_tx=$15 AND NOT EXISTS (SELECT 1 FROM flop_routed_executions x WHERE x.request_id=$1 AND x.id!=$11)`,
 			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel, rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN, ver, upgradeRowID, FundingBridgeTelemetry, rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx, inelig)
 		if err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			var dup bool
+			if err == nil {
+				err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM flop_routed_executions WHERE request_id=$1)`, rec.RequestID).Scan(&dup)
+			}
 			if err != nil {
 				return RoutedExecutionCommitResult{}, err
+			}
+			if dup {
+				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
 			return RoutedExecutionCommitResult{}, ErrProofReplayed
 		}

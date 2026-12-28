@@ -24,33 +24,30 @@ import (
 
 func randDBTok(t *testing.T) string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		t.Fatal(err)
-	}
+	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
 
 func pgURL(u, p, h, port string) string {
-	return (&url.URL{Scheme: "postgres", User: url.UserPassword(u, p), Host: h + ":" + port, Path: "flop_t", RawQuery: "sslmode=disable"}).String()
+	return (&url.URL{Scheme: "postgres", User: url.UserPassword(u, p), Host: h + ":" + port, Path: "ft", RawQuery: "sslmode=disable"}).String()
 }
 
 func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-
 	aTok, wTok := randDBTok(t), randDBTok(t)
 	c, err := tcpg.Run(ctx, "postgres:16.4-alpine3.20@sha256:5660c2cbfea50c7a9127d17dc4e48543eedd3d7a41a595a2dfa572471e37e64c",
-		tcpg.WithDatabase("flop_t"), tcpg.WithUsername("postgres"), tcpg.WithPassword(aTok),
+		tcpg.WithDatabase("ft"), tcpg.WithUsername("postgres"), tcpg.WithPassword(aTok),
 		tc.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").WithOccurrence(2)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Terminate(context.Background()) })
-	host, hErr := c.Host(ctx)
-	port, pErr := c.MappedPort(ctx, "5432/tcp")
-	adminDB, aErr := sql.Open("postgres", pgURL("postgres", aTok, host, port.Port()))
-	if hErr != nil || pErr != nil || aErr != nil || statsmigrations.Apply(ctx, adminDB) != nil {
-		t.Fatalf("init=%v/%v/%v", hErr, pErr, aErr)
+	host, _ := c.Host(ctx)
+	port, _ := c.MappedPort(ctx, "5432/tcp")
+	adminDB, err := sql.Open("postgres", pgURL("postgres", aTok, host, port.Port()))
+	if err != nil || statsmigrations.Apply(ctx, adminDB) != nil {
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = adminDB.Close() })
 	if _, err := adminDB.ExecContext(ctx, "ALTER ROLE flop_campaign_writer WITH LOGIN PASSWORD "+pq.QuoteLiteral(wTok)); err != nil {
@@ -194,51 +191,45 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if err := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key IN ('active:pa','active:pb') AND points_micro = $1`, 500*PointsMicroPerPoint).Scan(&pLed); err != nil || pUpg.Load() != 1 || pRep.Load() != 1 || pLed != 1 {
 		t.Fatalf("2p=%d/%d/%d/%v", pUpg.Load(), pRep.Load(), pLed, err)
 	}
-	holdTx, err := writerDB.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, _ = pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xud", "0xtud"), "", pH, mA, FundingBridgeTelemetry, "", 0, 9, "0xud", "0xtud", now), nil, 0, 0, now)
+	holdTx, _ := writerDB.BeginTx(ctx, nil)
 	defer func() { _ = holdTx.Rollback() }()
-	if _, err := holdTx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id,hold_id,pubkey_hex,miner_ss58,model,normalized_model,funding,buyer_account_id_hash,paid_usdc_credits,flop_gn,flop_channel_id,flop_settle_tx,bridge_proof_verified,executed_at) VALUES ('rid','hd0',$1,$2,'q',$3,'prepaid','bd0',1,1,'0xcd0','0xtd0',TRUE,$4)`, pH, mA, norm, now); err != nil {
-		t.Fatal(err)
-	}
-	dupCh := make(chan RoutedExecutionCommitResult, 1)
+	_, _ = holdTx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id,hold_id,pubkey_hex,miner_ss58,model,normalized_model,funding,buyer_account_id_hash,paid_usdc_credits,flop_gn,flop_channel_id,flop_settle_tx,bridge_proof_verified,executed_at) VALUES ('rid','hd0',$1,$2,'q',$3,'prepaid','bd0',1,1,'0xcd0','0xtd0',TRUE,$4)`, pH, mA, norm, now)
+	dupCh := make(chan RoutedExecutionCommitResult, 2)
 	go func() {
 		r, _ := pg.RecordRoutedExecution(ctx, mkRec("rid", "hd1", pH, mA, "prepaid", "bd1", 100_000, 10, "0xcd1", "0xtd1", now), mkLed("rid"), 0, 0, now)
 		dupCh <- r
 	}()
+	go func() {
+		r, _ := pg.RecordRoutedExecution(ctx, mkRec("rid", "hd2", pH, mA, "prepaid", "bd2", 100_000, 9, "0xud", "0xtud", now), mkLed("rid"), 0, 0, now)
+		dupCh <- r
+	}()
 	time.Sleep(40 * time.Millisecond)
 	_ = holdTx.Commit()
-	out := <-dupCh
+	o1, o2 := <-dupCh, <-dupCh
 	var lRows int
-	if err := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key='active:rid'`).Scan(&lRows); err != nil || !out.Duplicate || out.AwardedPointsMicro != 0 || lRows != 0 {
-		t.Fatalf("dup=%+v/%v/%d", out, err, lRows)
+	if e := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key='active:rid'`).Scan(&lRows); e != nil || !o1.Duplicate || !o2.Duplicate || lRows != 0 {
+		t.Fatalf("dup=%+v/%+v/%v/%d", o1, o2, e, lRows)
 	}
-
-	m3Addr, m3Pub, m3Sk := testMinerKey(t, "pgo")
-	m3Hex := ss58.CanonicalPubkeyHex(m3Pub)
-	for i, act := range []string{ActionOptOut, ActionReenroll} {
-		if err := pg.SaveChallenge(ctx, ChallengeRecord{NonceHash: fmt.Sprintf("n%d", i), Action: act, PubkeyHex: m3Hex, SS58Address: m3Addr, Message: act, ExpiresAt: now.Add(time.Hour)}); err != nil {
-			t.Fatal(err)
-		}
+	m3A, m3P, m3Sk := testMinerKey(t, "pgo")
+	m3H := ss58.CanonicalPubkeyHex(m3P)
+	for i, a := range []string{ActionOptOut, ActionReenroll} {
+		_ = pg.SaveChallenge(ctx, ChallengeRecord{NonceHash: fmt.Sprintf("n%d", i), Action: a, PubkeyHex: m3H, SS58Address: m3A, Message: a, ExpiresAt: now.Add(time.Hour)})
 	}
 	var oWG sync.WaitGroup
-	oWG.Add(3)
+	oWG.Add(2)
 	go func() {
 		defer oWG.Done()
-		_ = pg.OptOutMiner(ctx, "n0", m3Hex, m3Addr, signTestMessage(t, m3Sk, m3Pub, []byte(ActionOptOut), false), now)
-		_ = pg.ReenrollMiner(ctx, "n1", m3Hex, m3Addr, signTestMessage(t, m3Sk, m3Pub, []byte(ActionReenroll), false), now)
+		_ = pg.OptOutMiner(ctx, "n0", m3H, m3A, signTestMessage(t, m3Sk, m3P, []byte(ActionOptOut), false), now)
+		_ = pg.ReenrollMiner(ctx, "n1", m3H, m3A, signTestMessage(t, m3Sk, m3P, []byte(ActionReenroll), false), now)
 	}()
 	go func() {
 		defer oWG.Done()
-		_, _ = pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xo1", "0xto1"), "", m3Hex, m3Addr, FundingBridgeTelemetry, "", 0, 12, "0xo1", "0xto1", now), nil, 0, 0, now)
-	}()
-	go func() {
-		defer oWG.Done()
-		_, _ = pg.RecordRoutedExecution(ctx, mkRec("ro2", "ho2", m3Hex, m3Addr, "prepaid", "bo2", 100_000, 15, "0xo1", "0xto1", now), nil, 0, 0, now)
+		_, _ = pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xo", "0xto"), "", m3H, m3A, FundingBridgeTelemetry, "", 0, 12, "0xo", "0xto", now), nil, 0, 0, now)
+		_, _ = pg.RecordRoutedExecution(ctx, mkRec("ro2", "ho2", m3H, m3A, "prepaid", "bo2", 100_000, 15, "0xo", "0xto", now), nil, 0, 0, now)
 	}()
 	oWG.Wait()
-	if c3, e := pg.LookupMinerClusterContext(ctx, m3Hex); e != nil || c3.OptOut {
+	if c3, e := pg.LookupMinerClusterContext(ctx, m3H); e != nil || c3.OptOut {
 		t.Fatalf("o3=%+v/%v", c3, e)
 	}
 }

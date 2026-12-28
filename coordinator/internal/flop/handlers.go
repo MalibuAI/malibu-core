@@ -94,16 +94,27 @@ func (l *keyedTelemetryLimiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cur, exists := l.byMiner[key]
-	initBurst := l.minerBurst
-	if !exists && l.ringFilled {
-		initBurst = 1.0
-	}
-	next, ok := advanceBucket(cur, exists, l.minerRate, initBurst, now)
+	next, ok := advanceBucket(cur, exists, l.minerRate, l.minerBurst, now)
 	if !ok {
 		if exists {
 			l.byMiner[key] = next
 		}
 		return false
+	}
+	slot := l.ringCursor
+	if !exists && l.ringFilled {
+		idle := -1
+		for step := 0; step < 16; step++ {
+			idx := (l.ringCursor + step) % maxTelemetryMinerBuckets
+			if eb, has := l.byMiner[l.ring[idx]]; !has || eb.tokens+max(0, now.Sub(eb.last).Seconds())*l.minerRate >= l.minerBurst {
+				idle = idx
+				break
+			}
+		}
+		if idle < 0 {
+			return false // fail closed (429): never evict an active miner's rate-limit debt
+		}
+		slot = idle
 	}
 	var gOK bool
 	l.global, gOK = advanceBucket(l.global, l.globalInit, l.globalRate, l.globalBurst, now)
@@ -113,11 +124,13 @@ func (l *keyedTelemetryLimiter) allow(key string, now time.Time) bool {
 	}
 	if !exists {
 		if l.ringFilled {
-			delete(l.byMiner, l.ring[l.ringCursor])
-		}
-		l.ring[l.ringCursor] = key
-		if l.ringCursor++; l.ringCursor >= maxTelemetryMinerBuckets {
-			l.ringCursor, l.ringFilled = 0, true
+			delete(l.byMiner, l.ring[slot])
+			l.ring[slot], l.ringCursor = key, (slot+1)%maxTelemetryMinerBuckets
+		} else {
+			l.ring[l.ringCursor] = key
+			if l.ringCursor++; l.ringCursor >= maxTelemetryMinerBuckets {
+				l.ringCursor, l.ringFilled = 0, true
+			}
 		}
 	}
 	l.byMiner[key] = next
@@ -134,7 +147,7 @@ type Handler struct {
 	telemetryLimiter      *keyedTelemetryLimiter
 }
 
-// NewHandler constructs an HTTP handler for /internal/flop/* (bridge-telemetry fails closed unless configured).
+// NewHandler constructs an HTTP handler for /internal/flop/*.
 func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Logger) *Handler {
 	return &Handler{
 		service:             service,
@@ -173,7 +186,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.service != nil && h.service.now != nil {
 			now = h.service.now().UTC()
 		}
-		// Failure-path only: valid bearer requests never touch allowPreverify and cannot be starved by bad-token probes.
+		// Valid bearer requests bypass allowPreverify completely.
 		if h.telemetryServiceToken == "" || !auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken) {
 			if h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
 				writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
@@ -187,14 +200,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if h.service == nil || strings.TrimSpace(h.service.cfg.BridgeProofSecret) == "" {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge_proof_unconfigured", "FLOP bridge telemetry verification is not configured")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge_proof_unconfigured", "Bridge proof unconfigured")
 			return
 		}
 		h.handleBridgeTelemetry(w, r, now)
 		return
 	}
 
-	// Preserve strict GatewayServiceToken check before nil-service check on all Gateway routes.
 	if h.gatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) == auth.BearerKindNone {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 		return
@@ -345,9 +357,9 @@ func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, 
 	fail := func(err error) {
 		if errors.Is(err, ErrInvalidProof) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
-			return
+		} else {
+			h.writeDomainError(w, err)
 		}
-		h.writeDomainError(w, err)
 	}
 	proof, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, now)
 	if err != nil {
@@ -358,12 +370,11 @@ func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
 		return
 	}
-	resp, err := h.service.RecordBridgeTelemetry(r.Context(), req)
-	if err != nil {
+	if resp, err := h.service.RecordBridgeTelemetry(r.Context(), req); err != nil {
 		fail(err)
-		return
+	} else {
+		writeJSON(w, http.StatusOK, resp)
 	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 func readIdentityHeaders(r *http.Request) (string, int64) {

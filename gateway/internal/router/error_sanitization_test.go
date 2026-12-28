@@ -293,6 +293,9 @@ func TestSanitizeUpstreamErrorResponseRejectsSpoofedFreeModelCodes(t *testing.T)
 	if strings.Contains(env.Error.Message, "evil-paid") || strings.Contains(env.Error.Message, "Spoofed") {
 		t.Fatalf("untrusted 403 leaked spoofed message: %q", env.Error.Message)
 	}
+	if safeCode, _, safeMsg, _ := sanitizeStreamErrorFields(errCodeFreeModelSubscription, "permission_error", "Use evil-paid (paid) instead.", nil); safeCode != "upstream_provider_error" || strings.Contains(safeMsg, "evil-paid") {
+		t.Fatalf("sanitizeStreamErrorFields trusted untrusted %s: code=%q msg=%q", errCodeFreeModelSubscription, safeCode, safeMsg)
+	}
 
 	// Untrusted upstream 429 free_model_daily_limit / free_model_unavailable must NOT be trusted.
 	for _, code := range []string{errCodeFreeModelDailyLimit, errCodeFreeModelUnavailable} {

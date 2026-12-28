@@ -1055,7 +1055,7 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 		wantResponsesType  string
 		wantAnthropicType  string
 		wantRetryable      bool
-		wantMsgContains    string
+		wantMsg            string
 		wantRetryAfterMode string // "none", "exact:120", "day", "positive"
 	}
 
@@ -1069,7 +1069,7 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 			wantResponsesType:  "permission_error",
 			wantAnthropicType:  "permission_error",
 			wantRetryable:      false,
-			wantMsgContains:    "The free model needs an active paid subscription. Use " + freeTestPaidModel + " (paid) instead.",
+			wantMsg:            "The free model needs an active paid subscription. Use " + freeTestPaidModel + " (paid) instead.",
 			wantRetryAfterMode: "none",
 		},
 		{
@@ -1081,7 +1081,7 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 			wantResponsesType:  "rate_limit_exceeded",
 			wantAnthropicType:  "rate_limit_error",
 			wantRetryable:      true,
-			wantMsgContains:    "Daily free request limit reached. Use " + freeTestPaidModel + " (paid) instead.",
+			wantMsg:            "Daily free request limit reached. Use " + freeTestPaidModel + " (paid) instead.",
 			wantRetryAfterMode: "day",
 		},
 		{
@@ -1093,7 +1093,7 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 			wantResponsesType:  "rate_limit_exceeded",
 			wantAnthropicType:  "rate_limit_error",
 			wantRetryable:      true,
-			wantMsgContains:    "Free capacity is unavailable right now. Use " + freeTestPaidModel + " (paid) instead.",
+			wantMsg:            "Free capacity is unavailable right now. Use " + freeTestPaidModel + " (paid) instead.",
 			wantRetryAfterMode: "positive",
 		},
 		{
@@ -1106,40 +1106,35 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 			wantResponsesType:  "rate_limit_exceeded",
 			wantAnthropicType:  "rate_limit_error",
 			wantRetryable:      true,
-			wantMsgContains:    "Free capacity is unavailable right now. Use " + freeTestPaidModel + " (paid) instead.",
+			wantMsg:            "Free capacity is unavailable right now. Use " + freeTestPaidModel + " (paid) instead.",
 			wantRetryAfterMode: "exact:120",
 		},
 	}
 
 	endpoints := []struct {
-		name   string
-		path   string
-		stream bool
-		body   string
+		name string
+		path string
+		body string
 	}{
 		{
-			name:   "responses_non_stream",
-			path:   "/v1/responses",
-			stream: false,
-			body:   `{"model":"` + freeTestModel + `","input":"hi","max_output_tokens":64,"stream":false}`,
+			name: "responses_non_stream",
+			path: "/v1/responses",
+			body: `{"model":"` + freeTestModel + `","input":"hi","max_output_tokens":64,"stream":false}`,
 		},
 		{
-			name:   "responses_stream",
-			path:   "/v1/responses",
-			stream: true,
-			body:   `{"model":"` + freeTestModel + `","input":"hi","max_output_tokens":64,"stream":true}`,
+			name: "responses_stream",
+			path: "/v1/responses",
+			body: `{"model":"` + freeTestModel + `","input":"hi","max_output_tokens":64,"stream":true}`,
 		},
 		{
-			name:   "messages_non_stream",
-			path:   "/v1/messages",
-			stream: false,
-			body:   `{"model":"` + freeTestModel + `","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hi"}]}`,
+			name: "messages_non_stream",
+			path: "/v1/messages",
+			body: `{"model":"` + freeTestModel + `","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hi"}]}`,
 		},
 		{
-			name:   "messages_stream",
-			path:   "/v1/messages",
-			stream: true,
-			body:   `{"model":"` + freeTestModel + `","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			name: "messages_stream",
+			path: "/v1/messages",
+			body: `{"model":"` + freeTestModel + `","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
 		},
 	}
 
@@ -1171,6 +1166,9 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 				wantType := tc.wantResponsesType
 				if strings.HasPrefix(ep.path, "/v1/messages") {
 					wantType = tc.wantAnthropicType
+					if env.Type != "error" {
+						t.Fatalf("top-level type = %q, want %q; body=%s", env.Type, "error", rec.Body.String())
+					}
 				}
 				if env.Error.Code != tc.wantCode {
 					t.Fatalf("code = %q, want %q; body=%s", env.Error.Code, tc.wantCode, rec.Body.String())
@@ -1181,8 +1179,8 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 				if env.Error.Retryable == nil || *env.Error.Retryable != tc.wantRetryable {
 					t.Fatalf("retryable = %v, want %v; body=%s", env.Error.Retryable, tc.wantRetryable, rec.Body.String())
 				}
-				if !strings.Contains(env.Error.Message, tc.wantMsgContains) {
-					t.Fatalf("message = %q, want substring %q", env.Error.Message, tc.wantMsgContains)
+				if env.Error.Message != tc.wantMsg {
+					t.Fatalf("message = %q, want %q", env.Error.Message, tc.wantMsg)
 				}
 				if gotAlt := rec.Header().Get(freeAccessPaidAlternativeHeader); gotAlt != freeTestPaidModel {
 					t.Fatalf("%s = %q, want %q", freeAccessPaidAlternativeHeader, gotAlt, freeTestPaidModel)

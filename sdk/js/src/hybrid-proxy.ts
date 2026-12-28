@@ -337,15 +337,15 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
 
       const body = parseJSONObject(await readBody(req, maxBodyBytes));
       const provider: HybridProvider = byokProviderMode === "auto" ? (routeWire === "anthropic" ? "anthropic" : "openai") : byokProviderMode;
-      // Malibu's gateway natively serves /v1/messages, /v1/messages/count_tokens, /v1/responses, and /v1/chat/completions.
-      // For count_tokens on Anthropic routes, prefer BYOK when configured so closed-model token counts stay exact.
       const isCountTokens = path === "/v1/messages/count_tokens";
-      const decision = classifyHybridTurn({ wire: routeWire, provider, body, headers: req.headers, policy, malibuModel, stickiness, cacheTtlMs, nowMs: now() });
+      const nowMs = now();
+      const decision = classifyHybridTurn({ wire: routeWire, provider, body, headers: req.headers, policy, malibuModel, stickiness, persistStickiness: false, cacheTtlMs, nowMs });
 
       let lane: HybridLane = decision.lane;
       let targetModel = decision.model;
       let reason: HybridReason = decision.reason;
-      if (isCountTokens && provider === "anthropic" && anthropicApiKey && decision.reason !== "explicit_malibu") {
+      const existingPin = stickiness.get(decision.conversationKey, nowMs);
+      if (isCountTokens && provider === "anthropic" && anthropicApiKey && decision.reason !== "explicit_malibu" && existingPin?.lane !== "malibu") {
         lane = "byok";
         targetModel = typeof body.model === "string" && body.model.trim() !== "" ? body.model.trim().replace(/^byok\//i, "") : decision.baselineClosedModel;
         reason = "explicit_byok";
@@ -431,6 +431,13 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
       };
       const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
 
+      const savePin = () => {
+        if (upstream.ok && !isCountTokens && reason !== "byok_fallback_to_malibu") {
+          const ts = now();
+          stickiness.set(decision.conversationKey, { lane, model: targetModel, reason, updatedAtMs: ts, expiresAtMs: ts + cacheTtlMs });
+        }
+      };
+
       if (contentType.includes("text/event-stream") && upstream.body) {
         res.writeHead(upstream.status, routeHeaders);
         res.flushHeaders();
@@ -438,11 +445,7 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
         const decoder = new TextDecoder();
         const extractor = new SSEUsageExtractor(routeWire);
         let cancelled = false;
-        const cancelOnce = () => {
-          if (cancelled) return;
-          cancelled = true;
-          void reader.cancel().catch(() => undefined);
-        };
+        const cancelOnce = () => { if (!cancelled) { cancelled = true; void reader.cancel().catch(() => undefined); } };
         controller.signal.addEventListener("abort", cancelOnce, { once: true });
         try {
           while (!controller.signal.aborted) {
@@ -450,25 +453,22 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
             if (done) break;
             if (value && value.byteLength > 0) {
               extractor.push(decoder.decode(value, { stream: true }));
-              if (!(await writeWithBackpressure(res, value, controller.signal))) {
-                cancelOnce();
-                break;
-              }
+              if (!(await writeWithBackpressure(res, value, controller.signal))) { cancelOnce(); break; }
             }
           }
           if (!controller.signal.aborted) {
             extractor.push(decoder.decode());
             extractor.finish();
             res.end();
-            if (upstream.ok && !isCountTokens) {
-              recordUsage({ lane, provider, wire: routeWire, model: targetModel, baselineModel: decision.baselineClosedModel, reason, usage: extractor.usage });
-            }
+            savePin();
+            if (upstream.ok && !isCountTokens) recordUsage({ lane, provider, wire: routeWire, model: targetModel, baselineModel: decision.baselineClosedModel, reason, usage: extractor.usage });
             finish(upstream.status);
           }
         } catch (err) {
           cancelOnce();
+          finish(upstream.status);
           if (!controller.signal.aborted) res.destroy(err instanceof Error ? err : undefined);
-          throw err;
+          return;
         } finally {
           controller.signal.removeEventListener("abort", cancelOnce);
           reader.releaseLock();
@@ -479,12 +479,9 @@ export async function startHybridProxy(options: HybridProxyOptions = {}): Promis
       const respBody = await readCapped(upstream, MAX_JSON_RESPONSE_BYTES);
       res.writeHead(upstream.status, { ...routeHeaders, "content-length": String(respBody.length) });
       res.end(respBody);
+      savePin();
       if (upstream.ok && !isCountTokens && contentType.includes("json")) {
-        try {
-          recordUsage({ lane, provider, wire: routeWire, model: targetModel, baselineModel: decision.baselineClosedModel, reason, usage: extractUsageFromJSON(JSON.parse(respBody.toString("utf8")), routeWire) });
-        } catch {
-          // Ignore malformed JSON usage payload.
-        }
+        try { recordUsage({ lane, provider, wire: routeWire, model: targetModel, baselineModel: decision.baselineClosedModel, reason, usage: extractUsageFromJSON(JSON.parse(respBody.toString("utf8")), routeWire) }); } catch {}
       }
       finish(upstream.status);
     } catch (err) {

@@ -161,7 +161,7 @@ export class HybridStickinessStore {
   clear(): void { this.entries.clear(); }
 }
 
-export interface ClassifyHybridTurnInput { wire: HybridWireFormat; provider: HybridProvider; body: Record<string, unknown>; headers?: Record<string, string | string[] | undefined>; policy?: HybridPolicy; malibuModel?: string; stickiness?: HybridStickinessStore; cacheTtlMs?: number; nowMs?: number; }
+export interface ClassifyHybridTurnInput { wire: HybridWireFormat; provider: HybridProvider; body: Record<string, unknown>; headers?: Record<string, string | string[] | undefined>; policy?: HybridPolicy; malibuModel?: string; stickiness?: HybridStickinessStore; persistStickiness?: boolean; cacheTtlMs?: number; nowMs?: number; }
 export interface HybridClassification { lane: HybridLane; model: string; baselineClosedModel: string; reason: HybridReason; sticky: boolean; conversationKey: string; }
 
 const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
@@ -169,9 +169,9 @@ const sha256Hex = (value: string): string => createHash("sha256").update(value, 
 function getHeader(headers: Record<string, string | string[] | undefined> | undefined, name: string): string | undefined {
   if (!headers) return undefined;
   const target = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() !== target) continue;
-    const raw = Array.isArray(v) ? v[0] : v;
+  for (const [hk, hv] of Object.entries(headers)) {
+    if (hk.toLowerCase() !== target) continue;
+    const raw = Array.isArray(hv) ? hv[0] : hv;
     if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
   }
   return undefined;
@@ -338,7 +338,7 @@ export function classifyHybridTurn(input: ClassifyHybridTurnInput): HybridClassi
   const conversationKey = deriveConversationKey({ wire: input.wire, body: input.body, headers: input.headers });
 
   const done = (lane: HybridLane, model: string, reason: HybridReason, sticky: boolean, save = true): HybridClassification => {
-    if (save) input.stickiness?.set(conversationKey, { lane, model, reason, updatedAtMs: nowMs, expiresAtMs: nowMs + cacheTtlMs });
+    if (save && input.persistStickiness !== false) input.stickiness?.set(conversationKey, { lane, model, reason, updatedAtMs: nowMs, expiresAtMs: nowMs + cacheTtlMs });
     return { lane, model, baselineClosedModel, reason, sticky, conversationKey };
   };
 

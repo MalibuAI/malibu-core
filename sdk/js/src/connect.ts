@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import {
   DEFAULT_HYBRID_MALIBU_MODEL,
   DEFAULT_HYBRID_PROXY_PORT,
+  DEFAULT_OPENAI_BASELINE_MODEL,
   HYBRID_POLICIES,
   hybridConfigPath,
   type HybridPolicy,
@@ -420,7 +421,7 @@ function planClaudeCode(ctx: PlanContext): Plan {
 
 function planCodex(ctx: PlanContext): Plan {
   const path = harnessPaths(ctx.env).codexConfig;
-  const model = ctx.model ?? DEFAULT_MODEL;
+  const model = ctx.model ?? (ctx.hybrid ? DEFAULT_OPENAI_BASELINE_MODEL : DEFAULT_MODEL);
   const stripped = stripBlocks(ctx.base(path) ?? "");
   const lines = stripped === "" ? [] : stripped.split("\n");
   if (lines.some((l) => /^\s*\[\s*model_providers\s*\.\s*"?malibu"?\s*\]/.test(l))) {

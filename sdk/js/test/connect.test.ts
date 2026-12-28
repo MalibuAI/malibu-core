@@ -467,6 +467,9 @@ describe("connect --hybrid", () => {
     const original = '# existing\nmodel = "gpt-5"\n';
     put(codexPath, original);
 
+    const codexDefault = await connect(env, ["codex", "--hybrid"]);
+    assert.equal(codexDefault.code, 0);
+    assert.match(read(codexPath), /model = "gpt-4\.1"/, "codex --hybrid defaults to closed model so router classifies turns");
     const r = await connect(env, ["codex", "--hybrid", "--hybrid-policy", "conservative", "--model", "gpt-5"]);
     assert.equal(r.code, 0);
     const t = read(codexPath);

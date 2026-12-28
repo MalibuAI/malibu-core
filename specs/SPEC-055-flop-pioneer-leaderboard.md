@@ -172,6 +172,6 @@ per-miner O(1)-ring rate limits, `"bridge:"` `request_id`s, `FlopGN <= 50,000`
 (`15m` window, `60s` `executed_at` skew, migration 039 indexes; `GatewayServiceToken`
 rejected). `withFlopCampaign` fails closed (`404`) unless independent
 `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback `listen.internal_port`
-(`127.0.0.1`/`::1`/`localhost`). `SPEC-055` is authoritative (`CONFORMANCE.json`
-R001..R005 `pending`, `not-deployed`). `flop-bridge` (`bridge_telemetry_url`)
-posts proofs asynchronously (`cap=256`, 2-attempt retry; `/healthz` `telemetry_dropped`).
+(`127.0.0.1`/`::1`/`localhost`). `SPEC-055` is authoritative (`CONFORMANCE.json` R001..R005 `pending`, `not-deployed`).
+`flop-bridge` (`bridge_telemetry_url`) posts proofs asynchronously (best-effort/lossy
+on full `cap=256` queue, 2-attempt retry; `/healthz` `telemetry_dropped`).

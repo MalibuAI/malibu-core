@@ -689,12 +689,11 @@ func (s *Service) Refresh(parent context.Context) error {
 		}
 	}
 
-	s.projMu.Lock()
 	if err := store.PersistRefresh(ctx, upserts, dailyUpdates, newLedger, payload, now); err != nil {
-		s.projMu.Unlock()
 		return fmt.Errorf("persist flop refresh: %w", err)
 	}
 
+	s.projMu.Lock()
 	s.mu.Lock()
 	for addr := range s.lastMinerCommitSeq {
 		if _, mPub, err := decodeSS58Cached(addr); err == nil && optOuts[mPub] {
@@ -747,7 +746,9 @@ func (s *Service) Refresh(parent context.Context) error {
 	s.weights = weights
 	s.mu.Unlock()
 	if carried {
-		_ = store.UpdateLeaderboardProjection(ctx, payload, now)
+		if err := store.UpdateLeaderboardProjection(ctx, payload, now); err != nil && s.cfg.OnWarning != nil {
+			s.cfg.OnWarning("flop refresh leaderboard projection update failed", err)
+		}
 	}
 	s.projMu.Unlock()
 	return nil

@@ -555,7 +555,8 @@ func (s *MemoryStore) minerStatsLocked(pub string, optedOut bool) (cnt int64, gn
 		}
 	}
 	if maxID > 0 {
-		seq = (maxID << 20) + paid
+		// 35-bit append-only row id << 28 | clamped 28-bit paid count (no runtime DELETE path; zero bit spill).
+		seq = (maxID << 28) + min(paid, (1<<28)-1)
 	}
 	return cnt, gn, seq
 }
@@ -1248,7 +1249,7 @@ func (s *PGStore) LoadCampaignState(ctx context.Context, day time.Time) (map[str
 		return nil, nil, nil, nil, SeasonTotals{}, err
 	}
 
-	eRows, err := s.db.QueryContext(ctx, `SELECT e.pubkey_hex,(COALESCE(MAX(e.id),0)::bigint<<20)+COUNT(*) FILTER (WHERE e.funding!='bridge_telemetry'),COUNT(*) FILTER (WHERE e.bridge_proof_verified),COALESCE(SUM(e.flop_gn) FILTER (WHERE e.bridge_proof_verified),0) FROM flop_routed_executions e LEFT JOIN flop_miners_current m ON m.pubkey_hex=e.pubkey_hex WHERE COALESCE(m.opt_out,FALSE)=FALSE AND COALESCE(m.wash_status,'') NOT IN ('flagged','excluded') GROUP BY e.pubkey_hex`)
+	eRows, err := s.db.QueryContext(ctx, `SELECT e.pubkey_hex,(COALESCE(MAX(e.id),0)::bigint<<28)+LEAST(COUNT(*) FILTER (WHERE e.funding!='bridge_telemetry'),268435455),COUNT(*) FILTER (WHERE e.bridge_proof_verified),COALESCE(SUM(e.flop_gn) FILTER (WHERE e.bridge_proof_verified),0) FROM flop_routed_executions e LEFT JOIN flop_miners_current m ON m.pubkey_hex=e.pubkey_hex WHERE COALESCE(m.opt_out,FALSE)=FALSE AND COALESCE(m.wash_status,'') NOT IN ('flagged','excluded') GROUP BY e.pubkey_hex`)
 	if err != nil {
 		return nil, nil, nil, nil, SeasonTotals{}, err
 	}
@@ -1666,7 +1667,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 
 	var cnt, seq int64
 	var gn float64
-	if err := tx.QueryRowContext(ctx, `SELECT (COALESCE(MAX(id),0)::bigint<<20)+COUNT(*) FILTER (WHERE funding!='bridge_telemetry'),COUNT(*) FILTER (WHERE bridge_proof_verified),COALESCE(SUM(flop_gn) FILTER (WHERE bridge_proof_verified),0) FROM flop_routed_executions WHERE pubkey_hex=$1`, rec.PubkeyHex).Scan(&seq, &cnt, &gn); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT (COALESCE(MAX(id),0)::bigint<<28)+LEAST(COUNT(*) FILTER (WHERE funding!='bridge_telemetry'),268435455),COUNT(*) FILTER (WHERE bridge_proof_verified),COALESCE(SUM(flop_gn) FILTER (WHERE bridge_proof_verified),0) FROM flop_routed_executions WHERE pubkey_hex=$1`, rec.PubkeyHex).Scan(&seq, &cnt, &gn); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
 	if inelig {

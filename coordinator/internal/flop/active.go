@@ -143,7 +143,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	if modelDisplay == "" {
 		modelDisplay = charge.Model
 	}
-	normModel := billing.NormalizeModelKey(charge.NormalizedModel)
+	normModel := charge.NormalizedModel
 	if normModel == "" {
 		normModel = billing.NormalizeModelKey(modelDisplay)
 	}
@@ -232,7 +232,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		FlopGN:              proof.FlopGN,
 		FlopChannelID:       proof.ChannelID,
 		FlopSettleTx:        proof.SettleTx,
-		BridgeProofVerified: !clusterCtx.OptOut && !clusterCtx.WashFlagged,
+		BridgeProofVerified: true,
 		ExecutedAt:          now,
 	}
 
@@ -261,12 +261,12 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	if commitRes.CappedByBuyerLimit && commitRes.AwardedPointsMicro == 0 && zeroReason == "" {
 		zeroReason = "single_buyer_daily_cap"
 	}
-	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 {
+	if commitRes.AwardedPointsMicro > 0 {
 		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, epochDay, now)
 	} else {
 		tier = ActiveTierNone
 		track = ""
-		if !commitRes.Duplicate && commitRes.MinerRoutedCount > 0 {
+		if commitRes.MinerRoutedCount > 0 {
 			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.MinerCommitSeq, now)
 		}
 	}

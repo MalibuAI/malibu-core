@@ -149,8 +149,13 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	if svc == nil || cfg == nil {
 		return base
 	}
-	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, logger.With().Str("subsystem", "flop").Logger()).
-		WithTelemetryServiceToken(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
+	subLog := logger.With().Str("subsystem", "flop").Logger()
+	telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
+	if telemetryToken == "" && strings.TrimSpace(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET")) != "" {
+		subLog.Warn().Msg("MALIBU_FLOP_TELEMETRY_TOKEN is unset; /internal/flop/bridge-telemetry relies on direct-loopback peer guard + HMAC proof")
+	}
+	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog).
+		WithTelemetryServiceToken(telemetryToken)
 	mux := http.NewServeMux()
 	mux.Handle(flop.InternalPrefix, handler)
 	mux.Handle("/", base)

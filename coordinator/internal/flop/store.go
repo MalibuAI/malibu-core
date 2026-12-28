@@ -1588,7 +1588,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx,
 		)
 		if err != nil {
-			if isPGUniqueViolation(err) {
+			if isPGRequestIDUniqueViolation(err) {
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
 			return RoutedExecutionCommitResult{}, err
@@ -1611,7 +1611,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN,
 			rec.FlopChannelID, rec.FlopSettleTx, rec.BridgeProofVerified, executedAt.UTC(),
 		); err != nil {
-			if isPGUniqueViolation(err) {
+			if isPGRequestIDUniqueViolation(err) {
 				return RoutedExecutionCommitResult{Duplicate: true}, nil
 			}
 			return RoutedExecutionCommitResult{}, err
@@ -1641,15 +1641,21 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	}, nil
 }
 
-func isPGUniqueViolation(err error) bool {
+// isPGRequestIDUniqueViolation matches Postgres SQLSTATE 23505 strictly on the
+// flop_routed_executions request_id unique constraint (flop_routed_executions_request_id_key)
+// so unrelated schema/check violations are never masked as idempotent duplicates.
+func isPGRequestIDUniqueViolation(err error) bool {
 	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "flop_routed_executions_request_id") {
 		return false
 	}
 	var sqlState interface{ SQLState() string }
 	if errors.As(err, &sqlState) && sqlState.SQLState() == "23505" {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "sqlstate 23505") || strings.Contains(msg, "duplicate key value violates unique constraint")
 }
 

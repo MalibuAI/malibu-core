@@ -258,12 +258,12 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	if commitRes.CappedByBuyerLimit && commitRes.AwardedPointsMicro == 0 && zeroReason == "" {
 		zeroReason = "single_buyer_daily_cap"
 	}
-	if commitRes.AwardedPointsMicro > 0 {
+	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 {
 		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, proof.FlopGN, !commitRes.UpgradedFromTelemetry, epochDay, now)
 	} else {
 		tier = ActiveTierNone
 		track = ""
-		if !commitRes.UpgradedFromTelemetry && !clusterCtx.OptOut && !clusterCtx.WashFlagged {
+		if !commitRes.Duplicate && !commitRes.UpgradedFromTelemetry && !clusterCtx.OptOut && !clusterCtx.WashFlagged {
 			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, proof.FlopGN, now)
 		}
 	}

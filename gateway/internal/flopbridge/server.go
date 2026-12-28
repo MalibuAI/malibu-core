@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -85,13 +86,14 @@ type Server struct {
 	prewarmDelay  time.Duration
 	prewarmOpens  []time.Time
 
-	telemetryMu     sync.Mutex
-	telemetryClosed bool
-	telemetryCh     chan bridgeTelemetryEvent
-	telemetryCtx    context.Context
-	telemetryCancel context.CancelFunc
-	telemetryWG     sync.WaitGroup
-	telemetryClient *http.Client
+	telemetryMu      sync.Mutex
+	telemetryClosed  bool
+	telemetryCh      chan bridgeTelemetryEvent
+	telemetryCtx     context.Context
+	telemetryCancel  context.CancelFunc
+	telemetryWG      sync.WaitGroup
+	telemetryClient  *http.Client
+	telemetryDropped atomic.Uint64
 }
 
 // NewServer constructs a validated FLOP bridge HTTP handler. If runner is nil
@@ -238,7 +240,8 @@ func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 	select {
 	case s.telemetryCh <- ev:
 	default:
-		s.logger.Printf("flop-bridge telemetry queue full; dropping event model=%s", ev.Model)
+		dropped := s.telemetryDropped.Add(1)
+		s.logger.Printf("flop-bridge telemetry queue full; dropping event model=%s dropped_total=%d", ev.Model, dropped)
 	}
 }
 
@@ -272,7 +275,8 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		resp, err := client.Do(req)
 		if err != nil {
 			cancel()
-			s.logger.Printf("flop-bridge telemetry submit error model=%s err=%v", ev.Model, err)
+			dropped := s.telemetryDropped.Add(1)
+			s.logger.Printf("flop-bridge telemetry submit error model=%s dropped_total=%d err=%v", ev.Model, dropped, err)
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -282,7 +286,8 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d", ev.Model, resp.StatusCode)
+			dropped := s.telemetryDropped.Add(1)
+			s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d dropped_total=%d", ev.Model, resp.StatusCode, dropped)
 		}
 	}
 }
@@ -508,6 +513,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"queue_depth":          s.queue.Depth(),
 		"pool_enabled":         s.cfg.Session.Pool.Enabled,
 		"pool_active_sessions": poolActive,
+		"telemetry_dropped":    s.telemetryDropped.Load(),
 		"models":               models,
 	})
 }

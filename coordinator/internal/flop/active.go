@@ -264,7 +264,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	if commitRes.CappedByBuyerLimit && commitRes.AwardedPointsMicro == 0 && zeroReason == "" {
 		zeroReason = "single_buyer_daily_cap"
 	}
-	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 {
+	if !commitRes.Duplicate && commitRes.AwardedPointsMicro > 0 && commitRes.MinerRoutedCount > 0 {
 		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.CommitSeq, epochDay, now)
 	} else {
 		tier = ActiveTierNone
@@ -430,7 +430,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 }
 
 func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss58Addr, track string, awardedMicro int64, totalRoutedCount int64, totalRoutedGN float64, commitSeq uint64, epochDay, now time.Time) {
-	if awardedMicro <= 0 {
+	if awardedMicro <= 0 || totalRoutedCount <= 0 {
 		return
 	}
 	dayStr := epochDay.UTC().Format("2006-01-02")
@@ -457,11 +457,11 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	row := &miners[idx]
 	targetSS58 := row.SS58Address
 	wasNative := row.ActiveTier == ActiveTierNative
-	row.ActiveBridge = true
 	if commitSeq >= s.lastMinerCommitSeq[targetSS58] {
 		s.lastMinerCommitSeq[targetSS58] = commitSeq
 		row.RoutedCount = totalRoutedCount
 		row.RoutedGN = math.Round(totalRoutedGN)
+		row.ActiveBridge = totalRoutedCount > 0
 	}
 	row.ActiveMicro += awardedMicro
 	row.TotalMicro = row.PassiveMicro + row.ActiveMicro

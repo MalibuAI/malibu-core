@@ -157,9 +157,7 @@ func sameSecretConstantTime(a, b string) bool {
 	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
 }
 
-// withFlopCampaign mounts /internal/flop/* (SPEC-055); bridge-telemetry fails closed (404)
-// unless an independent MALIBU_FLOP_TELEMETRY_TOKEN (distinct from MALIBU_FLOP_BRIDGE_PROOF_SECRET
-// and GatewayServiceToken) is configured on a direct loopback listen.internal_port peer.
+// withFlopCampaign mounts /internal/flop/* (bridge-telemetry fails closed unless independent MALIBU_FLOP_TELEMETRY_TOKEN is set on loopback internal_port).
 func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, logger zerolog.Logger) http.Handler {
 	if svc == nil || cfg == nil {
 		return base
@@ -174,7 +172,7 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	if telemetryEnabled {
 		handler.WithTelemetryServiceToken(telemetryToken)
 	} else {
-		subLog.Warn().Bool("independent_token_set", telemetryToken != "").Bool("internal_loopback", loopbackInternalReady).Msg("flop bridge telemetry route disabled (fail-closed): set independent MALIBU_FLOP_TELEMETRY_TOKEN on loopback listen.internal_port")
+		subLog.Warn().Bool("token_set", telemetryToken != "").Bool("internal_loopback", loopbackInternalReady).Msg("flop bridge telemetry disabled (fail-closed): set independent MALIBU_FLOP_TELEMETRY_TOKEN on loopback internal_port")
 	}
 
 	mounted := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -124,17 +124,15 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 
 // Handler serves /internal/flop/* on Coordinator's internal listener.
 type Handler struct {
-	service               *Service
-	gatewayServiceToken   string
-	telemetryServiceToken string
-	telemetryLimiter      *keyedTelemetryLimiter
-	logger                zerolog.Logger
+	service                   *Service
+	gatewayServiceToken       string
+	telemetryServiceToken     string
+	allowLoopbackWithoutToken bool
+	telemetryLimiter          *keyedTelemetryLimiter
+	logger                    zerolog.Logger
 }
 
-// NewHandler constructs an HTTP handler for /internal/flop/* routes.
-// Note: when WithTelemetryServiceToken is unset (unit-test standalone mode), bridge-telemetry
-// accepts direct loopback peers authenticated via HMAC BridgeProofSecret; production
-// cmd/coordinator (withFlopCampaign) always configures WithTelemetryServiceToken and fails closed otherwise.
+// NewHandler constructs an HTTP handler for /internal/flop/* (bridge-telemetry fails closed unless configured).
 func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Logger) *Handler {
 	return &Handler{
 		service:             service,
@@ -144,9 +142,13 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 	}
 }
 
-// WithTelemetryServiceToken sets an independent bearer secret (MALIBU_FLOP_TELEMETRY_TOKEN).
 func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
 	h.telemetryServiceToken = strings.TrimSpace(token)
+	return h
+}
+
+func (h *Handler) WithLoopbackTelemetryWithoutToken() *Handler {
+	h.allowLoopbackWithoutToken = true
 	return h
 }
 
@@ -158,20 +160,24 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 	return p, ss58.CanonicalPubkeyHex(pub), nil
 }
 
-// Production cmd/coordinator (withFlopCampaign) fails closed (404) unless an independent
-// MALIBU_FLOP_TELEMETRY_TOKEN is set via WithTelemetryServiceToken on loopback internal_port.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
 		hasAuthorizedBearer := false
-		if h.telemetryServiceToken != "" {
+		switch {
+		case h.telemetryServiceToken != "":
 			if !auth.BearerTokenMatchesHeader(r.Header, h.telemetryServiceToken) {
 				writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 				return
 			}
 			hasAuthorizedBearer = true
-		} else if !IsDirectLoopbackRequest(r) {
-			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without independent telemetry service token requires direct loopback peer")
+		case h.allowLoopbackWithoutToken:
+			if !IsDirectLoopbackRequest(r) {
+				writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Loopback peer required")
+				return
+			}
+		default:
+			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 			return
 		}
 		if r.Method != http.MethodPost {

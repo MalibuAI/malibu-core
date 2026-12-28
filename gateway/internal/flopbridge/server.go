@@ -265,7 +265,7 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 	}
 	for ev := range s.telemetryCh {
 		if workerCtx.Err() != nil {
-			s.telemetryDropped.Add(1)
+			s.logger.Printf("flop-bridge telemetry dropped on shutdown cancel model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
 			continue
 		}
 		payloadBytes, err := json.Marshal(ev)

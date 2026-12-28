@@ -1637,6 +1637,8 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		return RoutedExecutionCommitResult{}, err
 	}
 
+	// Assign CommitSeq while flop_pub xact advisory lock is still held so sequence strictly matches DB state order.
+	seq := s.commitSeq.Add(1)
 	if err := tx.Commit(); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
@@ -1646,7 +1648,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		CappedByBuyerLimit:    capped,
 		MinerRoutedCount:      minerCount,
 		MinerRoutedGN:         minerGN,
-		CommitSeq:             s.commitSeq.Add(1),
+		CommitSeq:             seq,
 	}, nil
 }
 

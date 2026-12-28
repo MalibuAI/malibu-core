@@ -46,15 +46,13 @@ leaderboard under `SPEC-017 §11b`.
 
 ### 1.1 Isolation & Conversion Boundaries
 
-- **Campaign-only accounting units & golden-path boundary (`ADR-001..004`):**
-  `points_micro` are strictly isolated partner-campaign accounting units. They
-  MUST NOT mint, alter, or convert into `SPEC-021` `MALIBU` emission ledger
-  entries or `SPEC-022` settlement credits. `coordinator/internal/flop/**` and
-  `gateway/internal/flopbridge/**` sit outside `golden/registry.json` USDC
-  settlement paths (`billing-settlement`, `seller-ledger`): `bridge-telemetry`
-  never accesses `billing.sqlite` (`paid_usdc_credits = 0`, `0` ledger rows),
-  and `routed-execution` only reads finalized `routed_billing_charges` via
-  read-only `BillingReadDB`.
+- **Campaign-only accounting units:** `points_micro` are strictly isolated
+  partner-campaign accounting units. They MUST NOT mint, alter, or convert into
+  `SPEC-021` `MALIBU` emission ledger entries or `SPEC-022` settlement credits.
+- **Golden-path boundary (`ADR-001..004`):** `coordinator/internal/flop/**` and
+  `gateway/internal/flopbridge/**` sit outside `golden/registry.json` USDC paths:
+  `bridge-telemetry` never accesses `billing.sqlite` (`0` credits, `0` ledger rows),
+  and `routed-execution` only reads finalized `routed_billing_charges` via `BillingReadDB`.
 - **Database role isolation:** Postgres migration `036_flop_partner_campaign.up.sql`
   creates dedicated role `flop_campaign_writer` (`NOLOGIN`), revokes all
   privileges on FLOP tables from `PUBLIC`, `rewards_writer`, `stats_rollup`,
@@ -125,10 +123,8 @@ All ledger math MUST execute in integer `points_micro` (`1 pt = 1,000,000`):
   `malibu-node` verified executions (`10x_native`, `active_verified_spec022`).
 - Bridge directory telemetry (`POST /internal/flop/bridge-telemetry`,
   `funding = "bridge_telemetry"`) records `active_bridge = true`, `routed_count`,
-  and `routed_gn` with **zero** `flop_points_ledger` entries (`0` points). When
-  Gateway submits `POST /internal/flop/routed-execution` for the same
-  `(channel_id, settle_tx, pubkey_hex)`, the store atomically upgrades the row
-  under `funding = 'bridge_telemetry'` CAS without double-counting volume or miners.
+  and `routed_gn` with **zero** `flop_points_ledger` entries (`0` points), and
+  upgrades atomically into `POST /internal/flop/routed-execution` on paid settlement.
 
 ### SPEC-055-R004 - `sr25519` Claim, Profile, and Opt-Out Protocol
 
@@ -166,15 +162,11 @@ false`, `reason: "external_sybil_uncorroborated"`) to unauthenticated
 third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 (`excluded: true`) to opted-out or internally wash-flagged miners.
 `POST /internal/flop/bridge-telemetry` enforces a 4 KiB strict-JSON limit,
-pre-verification + per-miner O(1)-ring rate limits, `"bridge:"` `request_id`s,
+pre-verify + per-miner O(1)-ring rate limits, `"bridge:"` `request_id`s,
 `FlopGN <= 50,000`/proof + `5,000` rows & `2,500,000` GN/miner/day, and
-HMAC-SHA256 `VerifyBridgeProof` (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m`
-window, `60s` `executed_at` skew, `(channel_id, settle_tx)` replay/upgrade
-backed by migration 039 `idx_flop_routed_executions_channel_settle_tx`;
-`GatewayServiceToken` rejected). Production `withFlopCampaign` fails closed
-(`404`) unless an independent `MALIBU_FLOP_TELEMETRY_TOKEN` (distinct from
-`MALIBU_FLOP_BRIDGE_PROOF_SECRET` and `GatewayServiceToken`) is set on loopback
-`listen.internal_port` (`onGatewayInternalListener` + direct loopback peer).
-`schemas/` has no FLOP schema (`SPEC-055` is authoritative). `flop-bridge`
-(`bridge_telemetry_url`) sends proofs asynchronously (`cap=256`, 2-attempt retry
-on 429/5xx/transport error; sustained outages increment `/healthz` `telemetry_dropped`).
+HMAC-SHA256 `VerifyBridgeProof` (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m` window,
+`60s` `executed_at` skew, migration 039 `idx_flop_routed_executions_channel_settle_tx`;
+`GatewayServiceToken` rejected). Production `withFlopCampaign` fails closed (`404`)
+unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback
+`listen.internal_port`. `flop-bridge` (`bridge_telemetry_url`) sends proofs
+asynchronously (`cap=256`, 2-attempt retry; `/healthz` `telemetry_dropped`).

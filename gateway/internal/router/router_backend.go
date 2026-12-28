@@ -849,7 +849,10 @@ func hasNonEmptyHeaderValue(h http.Header, key string) bool {
 }
 
 // mergeRouterBackendModels appends configured router-only models absent from
-// coordinator discovery. Coordinator-served entries always take precedence.
+// coordinator discovery, upgrades idle zero-provider entries that have a healthy
+// routed fallback, omits remaining offline zero-provider entries, and strips
+// local-only node/slot capacity fields from active hybrid entries backed by a
+// healthy routed model.
 func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, isDemo bool) {
 	if s.routerBackend == nil || !s.cfg.RouterBackend.Enabled || poolID != "" || body == nil {
 		return
@@ -858,6 +861,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	if !ok {
 		data = []any{}
 	}
+	origLen := len(data)
 	now := s.now().UTC()
 	created := s.createdAt
 	if created <= 0 {
@@ -880,10 +884,12 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			}
 		}
 	}
-	// Plan idle coordinator placeholder replacements before populating seenExactLower
-	// so replaced placeholders do not suppress the upgraded routed entry's aliases.
+	// Plan idle coordinator placeholder replacements and active hybrid matches
+	// before populating seenExactLower so replaced or omitted offline entries
+	// do not suppress live routed entries' aliases.
 	orderMatchesExisting := make(map[int]int, len(ordered))
 	upgradeSlotToOrder := make(map[int]int)
+	hybridMatchedSlot := make(map[int]bool)
 	for orderIdx, m := range ordered {
 		normID := pol.NormalizeModelKey(m.ID)
 		lowerID := strings.ToLower(strings.TrimSpace(m.ID))
@@ -893,8 +899,13 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		}
 		if exists {
 			orderMatchesExisting[orderIdx] = idx
-			if _, claimed := upgradeSlotToOrder[idx]; !claimed && shouldUpgradeIdleCatalogEntry(data[idx]) && !s.routerBackend.allBreakersOpen(m, now) {
+			if s.routerBackend.allBreakersOpen(m, now) {
+				continue
+			}
+			if _, claimed := upgradeSlotToOrder[idx]; !claimed && shouldUpgradeIdleCatalogEntry(data[idx]) {
 				upgradeSlotToOrder[idx] = orderIdx
+			} else if _, upgraded := upgradeSlotToOrder[idx]; !upgraded && isActiveCoordinatorCatalogEntry(data[idx]) {
+				hybridMatchedSlot[idx] = true
 			}
 		}
 	}
@@ -902,6 +913,9 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	seenExactLower := make(map[string]bool, len(data)*2+len(ordered))
 	for i, item := range data {
 		if _, upgraded := upgradeSlotToOrder[i]; upgraded {
+			continue
+		}
+		if shouldUpgradeIdleCatalogEntry(item) {
 			continue
 		}
 		entry, ok := item.(map[string]any)
@@ -947,13 +961,59 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		seenNorm[normID] = struct{}{}
 		data = append(data, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
 	}
+	merged := make([]any, 0, len(data))
+	for i, item := range data {
+		if i < origLen {
+			if _, upgraded := upgradeSlotToOrder[i]; !upgraded {
+				if shouldUpgradeIdleCatalogEntry(item) {
+					continue
+				}
+				if hybridMatchedSlot[i] {
+					if entry, ok := item.(map[string]any); ok {
+						item = cloneMapWithoutKeys(entry, "provider_count", "ready_provider_count", "total_slots", "slots_free")
+					}
+				}
+			}
+		}
+		merged = append(merged, item)
+	}
 	for _, entry := range s.freeAccessModelEntries(created, isDemo, seenExactLower) {
-		data = append(data, entry)
+		merged = append(merged, entry)
 	}
 	for _, entry := range s.autoRoutingModelEntries(created, isDemo, seenExactLower) {
-		data = append(data, entry)
+		merged = append(merged, entry)
 	}
-	body["data"] = data
+	body["data"] = merged
+}
+
+func isActiveCoordinatorCatalogEntry(raw any) bool {
+	existingMap, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	avail, hasAvail := existingMap["available"].(bool)
+	return !hasAvail || avail
+}
+
+func cloneMapWithoutKeys(src map[string]any, drop ...string) map[string]any {
+	hasAny := false
+	for _, k := range drop {
+		if _, exists := src[k]; exists {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return src
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	for _, k := range drop {
+		delete(dst, k)
+	}
+	return dst
 }
 
 func shouldUpgradeIdleCatalogEntry(raw any) bool {

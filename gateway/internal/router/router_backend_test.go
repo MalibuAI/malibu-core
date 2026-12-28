@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4319,5 +4320,197 @@ func TestRoutedBillingBalanceClampRetryAndEnforcement(t *testing.T) {
 	}
 	if !found400Journal {
 		t.Fatalf("terminal 400 cancel must journal EffectRoutedClose, got unsealed=%+v", scanAfter400.Unsealed)
+	}
+}
+
+func TestMergeRouterBackendModelsHidesOfflineAndOmitsHybridLocalCaps(t *testing.T) {
+	now := time.Date(2026, 12, 28, 7, 0, 0, 0, time.UTC)
+	mkServer := func(enabled bool) *Server {
+		cfg := config.Config{
+			RouterBackend: config.RouterBackendConfig{
+				Enabled:                 enabled,
+				BaseURL:                 "https://router.example",
+				APIKey:                  "test-key",
+				BreakerFailureThreshold: 1,
+				BreakerCooldownSeconds:  60,
+				Models: []config.RouterBackendModelConfig{
+					{
+						ID:              "org/upgraded-model",
+						UpstreamID:      "org/upgraded-model",
+						MaxOutputTokens: 4096,
+						ContextWindow:   65536,
+					},
+					{
+						ID:              "org/hybrid-healthy",
+						UpstreamID:      "org/hybrid-healthy",
+						MaxOutputTokens: 4096,
+						ContextWindow:   65536,
+					},
+					{
+						ID:              "org/hybrid-broken",
+						UpstreamID:      "org/hybrid-broken",
+						BaseURL:         "https://broken-hybrid.example",
+						MaxOutputTokens: 4096,
+						ContextWindow:   65536,
+					},
+					{
+						ID:              "org/live-alias-target",
+						UpstreamID:      "org/live-alias-target",
+						Aliases:         []string{"shared-offline-alias"},
+						MaxOutputTokens: 4096,
+						ContextWindow:   65536,
+					},
+				},
+			},
+		}
+		mgr := newRouterBackendManager(cfg.RouterBackend, "secret", 5*time.Second)
+		if mgr != nil {
+			mgr.recordFailure("https://broken-hybrid.example", now)
+		}
+		return &Server{
+			cfg:           cfg,
+			routerBackend: mgr,
+			createdAt:     now.Unix(),
+			now:           func() time.Time { return now },
+		}
+	}
+
+	makeBody := func() (map[string]any, map[string]any) {
+		hybridHealthy := map[string]any{
+			"id":                   "org/hybrid-healthy",
+			"object":               "model",
+			"available":            true,
+			"provider_count":       float64(1),
+			"ready_provider_count": float64(1),
+			"total_slots":          float64(8),
+			"slots_free":           float64(4),
+			"context_length":       float64(131072),
+		}
+		return map[string]any{
+			"object": "list",
+			"data": []any{
+				map[string]any{
+					"id":             "org/offline-no-fallback",
+					"object":         "model",
+					"available":      false,
+					"provider_count": float64(0),
+					"total_slots":    float64(0),
+					"aliases":        []any{"shared-offline-alias"},
+				},
+				map[string]any{
+					"id":             "org/offline-with-provider",
+					"object":         "model",
+					"available":      false,
+					"provider_count": float64(1),
+					"total_slots":    float64(2),
+				},
+				map[string]any{
+					"id":             "org/upgraded-model",
+					"object":         "model",
+					"available":      false,
+					"provider_count": float64(0),
+					"total_slots":    float64(0),
+				},
+				hybridHealthy,
+				map[string]any{
+					"id":                   "org/hybrid-broken",
+					"object":               "model",
+					"available":            true,
+					"provider_count":       float64(2),
+					"ready_provider_count": float64(2),
+					"total_slots":          float64(6),
+					"slots_free":           float64(3),
+				},
+			},
+		}, hybridHealthy
+	}
+
+	indexByID := func(body map[string]any) map[string]map[string]any {
+		out := map[string]map[string]any{}
+		for _, raw := range body["data"].([]any) {
+			m := raw.(map[string]any)
+			out[m["id"].(string)] = m
+		}
+		return out
+	}
+
+	// Default buyer/public /v1/models (poolID == "", router_backend enabled).
+	srv := mkServer(true)
+	body, origHybridHealthy := makeBody()
+	srv.mergeRouterBackendModels(body, "", false)
+	byID := indexByID(body)
+
+	// 1. Offline zero-provider entry with no routed fallback is omitted, and its alias does not block live routed entries.
+	if _, exists := byID["org/offline-no-fallback"]; exists {
+		t.Fatalf("expected offline zero-provider entry to be omitted: %+v", byID["org/offline-no-fallback"])
+	}
+	liveAliasTarget := byID["org/live-alias-target"]
+	if liveAliasTarget == nil {
+		t.Fatalf("expected org/live-alias-target to be present: %+v", byID)
+	}
+	var gotAliases []string
+	if rawAliases, ok := liveAliasTarget["aliases"].([]string); ok {
+		gotAliases = rawAliases
+	} else if rawAliases, ok := liveAliasTarget["aliases"].([]any); ok {
+		for _, a := range rawAliases {
+			if s, ok := a.(string); ok {
+				gotAliases = append(gotAliases, s)
+			}
+		}
+	}
+	if !slices.Contains(gotAliases, "shared-offline-alias") {
+		t.Fatalf("omitted offline entry alias blocked live routed entry: %+v", liveAliasTarget["aliases"])
+	}
+	// Non-zero provider count with available:false is preserved.
+	if offWithProv, exists := byID["org/offline-with-provider"]; !exists || offWithProv["provider_count"] != float64(1) {
+		t.Fatalf("expected offline entry with provider_count>0 to remain intact: %+v", offWithProv)
+	}
+
+	// 2. Offline zero-provider entry with healthy routed fallback is upgraded to available/routed.
+	upgraded := byID["org/upgraded-model"]
+	if upgraded == nil || upgraded["available"] != true || upgraded["routed"] != true {
+		t.Fatalf("expected offline entry with healthy fallback to be upgraded: %+v", upgraded)
+	}
+
+	// 3. Active hybrid entry matched to healthy routed model omits local-only capacity fields without mutating caller map.
+	hybrid := byID["org/hybrid-healthy"]
+	if hybrid == nil || hybrid["available"] != true || hybrid["context_length"] != float64(131072) {
+		t.Fatalf("expected active hybrid entry to keep available and non-cap fields: %+v", hybrid)
+	}
+	for _, field := range []string{"provider_count", "ready_provider_count", "total_slots", "slots_free"} {
+		if _, exists := hybrid[field]; exists {
+			t.Fatalf("expected hybrid entry with healthy fallback to omit %s: %+v", field, hybrid)
+		}
+		if _, exists := origHybridHealthy[field]; !exists {
+			t.Fatalf("mergeRouterBackendModels mutated caller-owned map field %s", field)
+		}
+	}
+
+	// 4. Active hybrid entry whose routed breakers are all open retains local capacity fields.
+	broken := byID["org/hybrid-broken"]
+	if broken == nil || broken["provider_count"] != float64(2) || broken["ready_provider_count"] != float64(2) || broken["total_slots"] != float64(6) || broken["slots_free"] != float64(3) {
+		t.Fatalf("expected hybrid entry with all breakers open to retain local capacity fields: %+v", broken)
+	}
+
+	// 5. Explicit poolID != "" and router_backend.enabled == false remain unchanged.
+	poolBody, _ := makeBody()
+	srv.mergeRouterBackendModels(poolBody, "pool-123", false)
+	poolByID := indexByID(poolBody)
+	if _, exists := poolByID["org/offline-no-fallback"]; !exists {
+		t.Fatalf("pool-selected /v1/models must keep offline coordinator entries")
+	}
+	if poolByID["org/hybrid-healthy"]["provider_count"] != float64(1) || poolByID["org/hybrid-healthy"]["total_slots"] != float64(8) {
+		t.Fatalf("pool-selected /v1/models must keep local capacity fields: %+v", poolByID["org/hybrid-healthy"])
+	}
+
+	disabledSrv := mkServer(false)
+	disabledBody, _ := makeBody()
+	disabledSrv.mergeRouterBackendModels(disabledBody, "", false)
+	disabledByID := indexByID(disabledBody)
+	if _, exists := disabledByID["org/offline-no-fallback"]; !exists {
+		t.Fatalf("disabled router_backend must keep offline coordinator entries")
+	}
+	if disabledByID["org/hybrid-healthy"]["provider_count"] != float64(1) || disabledByID["org/hybrid-healthy"]["total_slots"] != float64(8) {
+		t.Fatalf("disabled router_backend must keep local capacity fields: %+v", disabledByID["org/hybrid-healthy"])
 	}
 }

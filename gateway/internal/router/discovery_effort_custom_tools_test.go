@@ -276,11 +276,10 @@ func TestModelsUpgradesIdleCoordinatorEntryToFullRoutedMetadataAndDisclosure(t *
 		t.Fatalf("upgraded routed entry lost legacy alias after public ID switch: %+v", glm["aliases"])
 	}
 
-	// Remaining idle model (available:false) must NOT trigger "partial" disclosure
-	// when no active pool providers are online.
-	qwenIdle := byID["qwen3.6-35b"]
-	if qwenIdle["available"] != false {
-		t.Fatalf("non-routed idle entry should remain available:false: %+v", qwenIdle)
+	// Remaining idle model (available:false, provider_count:0) must be omitted
+	// from /v1/models and must NOT trigger "partial" disclosure.
+	if qwenIdle, exists := byID["qwen3.6-35b"]; exists {
+		t.Fatalf("non-routed offline zero-provider entry should be omitted from /v1/models: %+v", qwenIdle)
 	}
 	disc := parsed["tier1_disclosure"].(map[string]any)
 	if disc["untrusted_provider_safety"] != "none" {

@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.210 (2026-12-27, App Attest free-lane handoff contract)
+**Version:** 0.9.211 (2026-12-28, Hide offline zero-provider entries and hybrid local caps in /v1/models)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.211 (2026-12-28, Related: MalibuAI/malibu-core#668):** In `mergeRouterBackendModels` (default buyer/public `GET /v1/models` with `router_backend.enabled` and no explicit pool selector), remaining un-upgraded offline zero-provider coordinator entries (`available: false`, `provider_count: 0`) are omitted from `data` and excluded from alias collision tracking so they do not shadow live routed entries. Active coordinator entries matched to a configured routed model whose breakers are not all open omit local-only capacity fields (`provider_count`, `ready_provider_count`, `total_slots`, `slots_free`) so hybrid models do not advertise a local-only ceiling; those fields are retained if all routed breakers are open. Pool-selected `GET /v1/models`, `router_backend.enabled: false`, demo mode, and `GET /v1/status` are unchanged.
 
 **Change log v0.9.210 (2026-12-27):** `SPEC-006-R046` item 9: adds the five answer-path App Attest / free-lane store calls (`AppAttestOverride`, `AppGuestDeviceForAccount`, `AppLinkedDeviceForKey`, `ReserveAppFreeMessage`, `SettleAppFreeMessage`) to `handoff.Answers` and the six App Attest / free-lane error sentinels (`ErrAppAttestReplay`, `ErrAppAttestBlocked`, `ErrAppAttestLimit`, `ErrAppFreeDeviceLimit`, `ErrAppFreeGlobalLimit`, `ErrAppFreeDuplicate`) to `handoff` wire sentinels, updating `handoff.Contract`. Auth, quota, admin, and pruner calls remain local. `features.app_attest_guest.enabled` stays `false` until the updated contract is deployed on both gateways and enabled separately.
 

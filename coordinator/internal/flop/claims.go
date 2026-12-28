@@ -201,6 +201,8 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 	}
 	now := s.now().UTC()
 	if action == ActionOptOut {
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
 		if err := s.store.OptOutMiner(ctx, hashNonce(req.Nonce), pubHex, ss58Addr, strings.TrimSpace(req.Signature), now); err != nil {
 			return "", err
 		}
@@ -243,6 +245,12 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				}
 				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
 				s.cached = &cp
+				projCopy := cp
+				s.mu.Unlock()
+				if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, &projCopy, now); err != nil && s.cfg.OnWarning != nil {
+					s.cfg.OnWarning("flop opt-out leaderboard projection update failed", err)
+				}
+				return StatusOptedOut, nil
 			}
 		}
 		s.mu.Unlock()

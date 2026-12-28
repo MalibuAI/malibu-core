@@ -20,9 +20,23 @@ import (
 )
 
 const (
-	maxProofAge        = 15 * time.Minute
-	maxProofFutureSkew = 60 * time.Second
+	maxProofAge                = 15 * time.Minute
+	maxProofFutureSkew         = 60 * time.Second
+	telemetryBearerDomainLabel = "malibu-flop-bridge-telemetry-bearer-v1"
 )
+
+// DeriveBridgeTelemetryToken derives a domain-separated bearer credential from
+// BridgeProofSecret for authenticating POST /internal/flop/bridge-telemetry
+// when an explicit MALIBU_FLOP_TELEMETRY_TOKEN is not configured.
+func DeriveBridgeTelemetryToken(secret string) string {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(trimmed))
+	_, _ = mac.Write([]byte(telemetryBearerDomainLabel))
+	return "fbt1_" + hex.EncodeToString(mac.Sum(nil))
+}
 
 // VerifyBridgeProof verifies an X-Malibu-Flop-Proof token (`<base64url(payload)>.<hmac_sha256_hex>`),
 // validates its timestamp replay window, and checks SS58 <-> pubkey_hex consistency.
@@ -61,10 +75,6 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 	payload.PubkeyHex = strings.ToLower(strings.TrimSpace(payload.PubkeyHex))
 	payload.ChannelID = strings.TrimSpace(payload.ChannelID)
 	payload.SettleTx = strings.TrimSpace(payload.SettleTx)
-	payload.Model = strings.TrimSpace(payload.Model)
-	if len(payload.Model) > 128 {
-		return BridgeProofPayload{}, fmt.Errorf("%w: invalid proof model", ErrInvalidProof)
-	}
 	_, pub, err := ss58.DecodeSS58(payload.MinerSS58)
 	if err != nil {
 		return BridgeProofPayload{}, fmt.Errorf("%w: invalid miner_ss58", ErrInvalidProof)
@@ -133,12 +143,6 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	normModel := billing.NormalizeModelKey(charge.NormalizedModel)
 	if normModel == "" {
 		normModel = billing.NormalizeModelKey(modelDisplay)
-	}
-	if proof.Model != "" {
-		proofNorm := billing.NormalizeModelKey(proof.Model)
-		if proofNorm != "" && normModel != "" && proofNorm != normModel {
-			return RoutedExecutionResponse{}, fmt.Errorf("%w: proof model does not match billing charge", ErrBillingMismatch)
-		}
 	}
 
 	epochDay := now.Truncate(24 * time.Hour)
@@ -233,6 +237,9 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		ExecutedAt:          now,
 	}
 
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
 	commitRes, err := store.RecordRoutedExecution(
 		ctx,
 		execRec,
@@ -303,18 +310,12 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
 	}
 
-	reqModel := strings.TrimSpace(req.Model)
-	if len(reqModel) > 128 {
+	modelDisplay := strings.TrimSpace(req.Model)
+	if len(modelDisplay) > 128 {
 		return BridgeTelemetryResponse{}, fmt.Errorf("%w: model exceeds 128 characters", ErrInvalidInput)
 	}
-	// Prefer the HMAC-authenticated proof.Model when signed by flop-bridge; reject any
-	// conflicting caller-supplied req.Model, and avoid fabricating an unsigned default model.
-	modelDisplay := proof.Model
-	if modelDisplay != "" && reqModel != "" && billing.NormalizeModelKey(modelDisplay) != billing.NormalizeModelKey(reqModel) {
-		return BridgeTelemetryResponse{}, fmt.Errorf("%w: model does not match signed proof", ErrInvalidInput)
-	}
 	if modelDisplay == "" {
-		modelDisplay = reqModel
+		modelDisplay = "qwen/qwen3-14b"
 	}
 	normModel := billing.NormalizeModelKey(modelDisplay)
 
@@ -381,6 +382,9 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		BridgeProofVerified: true,
 		ExecutedAt:          executedAt,
 	}
+
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 
 	commitRes, err := store.RecordRoutedExecution(ctx, execRec, nil, 0, 0, now)
 	if err != nil {

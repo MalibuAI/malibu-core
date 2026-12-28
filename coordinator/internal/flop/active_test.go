@@ -670,7 +670,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 
 	// 2. Valid proof awards 0 points, sets ActiveBridge=true, RoutedCount=1, RoutedGN=125, ActiveBridgeCount=1.
 	validProof1 := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
-		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_bt_1", SettleTx: "0xtx_bt_1", Model: "qwen/qwen3-14b", FlopGN: 125.4, PromptTokens: 32, CompletionTokens: 16, TS: now.Unix(),
+		PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xch_bt_1", SettleTx: "0xtx_bt_1", FlopGN: 125.4, PromptTokens: 32, CompletionTokens: 16, TS: now.Unix(),
 	})
 	rec1 := postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: validProof1, Model: "Qwen/Qwen3-14B", ExecutedAt: now.Format(time.RFC3339)})
 	if rec1.Code != http.StatusOK {
@@ -732,7 +732,7 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 
 	// 6. Paid routed-execution upgrades prior telemetry turn cleanly (1000 pts, RoutedCount=1), duplicate paid retry keeps RoutedCount=1, and post-upgrade telemetry retry returns Duplicate=true.
 	paidProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
-		PubkeyHex: mClean2Hex, MinerSS58: mClean2Addr, ChannelID: "0xch_upg", SettleTx: "0xtx_upg", Model: "qwen/qwen3-14b", FlopGN: 80, TS: now.Unix(),
+		PubkeyHex: mClean2Hex, MinerSS58: mClean2Addr, ChannelID: "0xch_upg", SettleTx: "0xtx_upg", FlopGN: 80, TS: now.Unix(),
 	})
 	if rec := postTelemetry(http.MethodPost, BridgeTelemetryRequest{Proof: paidProof}); rec.Code != http.StatusOK {
 		t.Fatalf("pre-billing telemetry failed: %d", rec.Code)
@@ -848,21 +848,31 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 		t.Fatalf("degraded telemetry failed: %+v err=%v", dResp, err)
 	}
 
-	mbProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xmb", SettleTx: "0xtmb", Model: "qwen/qwen3-32b-fp8", FlopGN: 90, TS: now.Unix()})
-	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: mbProof, Model: "Qwen/Qwen3-8B"}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput on mismatched req.Model, got %v", err)
+	unsecSvc := NewService(Config{Store: NewMemoryStore(), Now: func() time.Time { return now }})
+	if rec := doTel(NewHandler(unsecSvc, "gw-internal-secret", zerolog.Nop()), http.MethodPost, "127.0.0.1:54321", "", "", `{}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when BridgeProofSecret is empty, got %d", rec.Code)
 	}
-	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: mbProof, Model: "Qwen/Qwen3-32B-FP8"}); err != nil {
-		t.Fatal(err)
+	if tok := DeriveBridgeTelemetryToken(testBridgeSecret); !strings.HasPrefix(tok, "fbt1_") || len(tok) != 69 {
+		t.Fatalf("unexpected derived telemetry token %q", tok)
 	}
-	insertTestRoutedCharge(t, billingDB, "hold_wm", "req_wm", "acct_buyer_upg", "Qwen/Qwen3-8B", "qwen/qwen3-8b", "prepaid", dayStr, 500_000, 0, "completed")
-	if _, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_wm", HoldID: "hold_wm", Proof: mbProof, Model: "Qwen/Qwen3-8B"}); !errors.Is(err, ErrBillingMismatch) {
-		t.Fatalf("expected ErrBillingMismatch on wrong-model hold, got %v", err)
-	}
-
+	// Verify telemetry->native (10x) and native->telemetry transitions never double-count ActiveBridgeMiners vs ActiveNativeMiners.
+	svc.cfg.LiveSPEC022Providers = func() map[string]bool { return map[string]bool{"prov_native_1": true} }
+	_, _ = billingDB.Exec(`INSERT INTO provider_ownership (provider_id, github_user_id) VALUES ('prov_native_1', 811)`)
 	clCh, _ := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: mCleanAddr, Action: ActionClaim}, "acct_self_owner", 811)
 	if _, err := svc.ClaimMiner(context.Background(), ClaimRequest{SS58Address: mCleanAddr, Nonce: clCh.Nonce, Signature: signTestMessage(t, mCleanSk, mCleanPub, []byte(clCh.Message), false)}, "acct_self_owner", 811); err != nil {
 		t.Fatal(err)
+	}
+	natP1 := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xnat1", SettleTx: "0xtnat1", FlopGN: 30, TS: now.Unix()})
+	insertTestRoutedCharge(t, billingDB, "hold_nat1", "req_nat1", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
+	if nResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_nat1", HoldID: "hold_nat1", Proof: natP1, Model: "Qwen/Qwen3-14B"}); err != nil || nResp.ActiveTier != ActiveTierNative {
+		t.Fatalf("expected 10x native upgrade, got %+v err=%v", nResp, err)
+	}
+	natP2 := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xnat2", SettleTx: "0xtnat2", FlopGN: 15, TS: now.Unix()})
+	if _, err := svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: natP2}); err != nil {
+		t.Fatal(err)
+	}
+	if sn, _ := svc.Snapshot(); sn.Summary.ActiveNativeMiners != 1 || sn.Summary.ActiveBridgeMiners != 1 {
+		t.Fatalf("expected 1 native + 1 bridge miner without double-count, got %+v", sn.Summary)
 	}
 	sdProof := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: mCleanHex, MinerSS58: mCleanAddr, ChannelID: "0xsd_u", SettleTx: "0xtsd_u", FlopGN: 45, TS: now.Unix()})
 	_, _ = svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: sdProof})
@@ -1015,19 +1025,19 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 	c.st.mu.Lock()
 	defer c.st.mu.Unlock()
 	q := strings.Join(strings.Fields(query), " ")
-	cols := []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx", "normalized_model"}
+	cols := []string{"id", "funding", "pubkey_hex", "flop_channel_id", "flop_settle_tx"}
 	switch {
 	case strings.Contains(q, "WHERE request_id = $1 FOR UPDATE"):
 		for id, r := range c.st.rows {
 			if r.RequestID == args[0].Value.(string) {
-				return &fakePGRows{cols: cols, vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx, r.NormalizedModel}}}, nil
+				return &fakePGRows{cols: cols, vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx}}}, nil
 			}
 		}
 		return &fakePGRows{cols: cols}, nil
-	case strings.Contains(q, "WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3"):
+	case strings.Contains(q, "WHERE pubkey_hex = $1 AND flop_channel_id = $2 AND flop_settle_tx = $3 AND request_id != $4"):
 		for id, r := range c.st.rows {
-			if r.FlopChannelID == args[0].Value.(string) && r.FlopSettleTx == args[1].Value.(string) && r.RequestID != args[2].Value.(string) {
-				return &fakePGRows{cols: cols, vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx, r.NormalizedModel}}}, nil
+			if r.PubkeyHex == args[0].Value.(string) && r.FlopChannelID == args[1].Value.(string) && r.FlopSettleTx == args[2].Value.(string) && r.RequestID != args[3].Value.(string) {
+				return &fakePGRows{cols: cols, vals: [][]driver.Value{{id, r.Funding, r.PubkeyHex, r.FlopChannelID, r.FlopSettleTx}}}, nil
 			}
 		}
 		return &fakePGRows{cols: cols}, nil
@@ -1075,7 +1085,7 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 		}
 		id, normModel := args[11].Value.(int64), args[4].Value.(string)
 		cur, ok := c.st.rows[id]
-		if !ok || cur.Funding != args[12].Value.(string) || cur.PubkeyHex != args[13].Value.(string) || cur.FlopChannelID != args[14].Value.(string) || cur.FlopSettleTx != args[15].Value.(string) || (cur.NormalizedModel != "" && normModel != "" && cur.NormalizedModel != normModel) {
+		if !ok || cur.Funding != args[12].Value.(string) || cur.PubkeyHex != args[13].Value.(string) || cur.FlopChannelID != args[14].Value.(string) || cur.FlopSettleTx != args[15].Value.(string) {
 			return driver.RowsAffected(0), nil
 		}
 		cur.RequestID, cur.HoldID, cur.NormalizedModel, cur.Funding = args[0].Value.(string), args[1].Value.(string), normModel, args[5].Value.(string)

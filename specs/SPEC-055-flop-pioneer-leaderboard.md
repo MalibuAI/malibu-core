@@ -169,12 +169,11 @@ listener (`withoutGatewayInternalRoutes` blocks `/internal/*` on public ports),
 enforces a 4 KiB strict-JSON body limit and per-miner O(1)-ring token-bucket rate
 limit, and authenticates each turn via constant-time HMAC-SHA256 `VerifyBridgeProof`
 (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m` replay window, `60s` `executed_at`
-binding to signed `proof.TS`, signed `model`, and `(channel_id, settle_tx)` replay
-protection; Gateway strips `X-Malibu-Flop-*` headers from buyer responses so buyers
-never observe proofs). When `MALIBU_FLOP_TELEMETRY_TOKEN` is configured, bearer
-authentication is mandatory even over loopback; when unset (accepted single-host
-deployment mode where `User=flopbridge` connects directly to an unproxied loopback
-internal port with startup warning logged), direct loopback with zero proxy headers
-plus HMAC proof verification is enforced. `flop-bridge` (`bridge_telemetry_url`) submits proofs via a
+binding to signed `proof.TS`, and `(channel_id, settle_tx)` replay protection;
+Gateway strips `X-Malibu-Flop-*` headers from buyer responses so buyers never
+observe proofs). In production (`withFlopCampaign`), bearer authentication is
+mandatory on every request (`MALIBU_FLOP_TELEMETRY_TOKEN`, defaulting to a
+domain-separated HMAC token `DeriveBridgeTelemetryToken(MALIBU_FLOP_BRIDGE_PROOF_SECRET)`
+sent automatically by `flop-bridge`). `flop-bridge` (`bridge_telemetry_url`) submits proofs via a
 bounded non-blocking background queue (best-effort fire-and-forget on transient
 Coordinator outages, cleanly drained on `Server.Close`, never logging target URLs).

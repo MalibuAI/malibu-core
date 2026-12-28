@@ -125,18 +125,9 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 }
 
 // Handler serves /internal/flop/* on Coordinator's internal listener.
-//
-// Trust boundary:
-//   - All Gateway routes require GatewayInternalBearerMatches(GatewayServiceToken).
-//   - POST /internal/flop/bridge-telemetry is called only by Malibu's own co-located
-//     flop-bridge host daemon (User=flopbridge on 127.0.0.1; MALIBU_FLOP_BRIDGE_PROOF_SECRET
-//     is a Malibu-internal host secret, NEVER distributed to external FLOP miners, and
-//     Gateway strips all X-Malibu-Flop-* headers before buyer responses).
-//   - Requests without GatewayServiceToken (or optional dedicated TelemetryServiceToken)
-//     must arrive from a direct loopback TCP peer with zero reverse-proxy forwarding
-//     headers (X-Forwarded-For / X-Real-IP / Forwarded), checked BEFORE method or
-//     nil-service checks so external/proxied callers never probe 405/503, and must
-//     carry a valid constant-time HMAC-SHA256 settlement proof.
+// All Gateway routes require GatewayServiceToken; POST /internal/flop/bridge-telemetry
+// enforces mandatory TelemetryServiceToken (derived from BridgeProofSecret in production)
+// or unproxied direct loopback + HMAC-SHA256 VerifyBridgeProof before method/nil checks.
 type Handler struct {
 	service               *Service
 	gatewayServiceToken   string
@@ -160,12 +151,8 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 	}
 }
 
-// WithTelemetryServiceToken configures a dedicated bearer credential scoped
-// exclusively to POST /internal/flop/bridge-telemetry (wired from
-// MALIBU_FLOP_TELEMETRY_TOKEN in setupFlopService / withFlopCampaign). When
-// configured (non-empty), POST /internal/flop/bridge-telemetry MANDATES this
-// bearer token (or GatewayServiceToken) on every request — even from 127.0.0.1 —
-// defending against co-located local proxies that forward to loopback.
+// WithTelemetryServiceToken configures a dedicated bearer credential scoped to
+// POST /internal/flop/bridge-telemetry (mandatory on every request when non-empty).
 func (h *Handler) WithTelemetryServiceToken(token string) *Handler {
 	h.telemetryServiceToken = strings.TrimSpace(token)
 	return h
@@ -182,12 +169,7 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
-		// Enforce bearer/transport trust boundary BEFORE method or nil-service checks
-		// so unauthenticated callers cannot probe 405/503:
-		//   1. When dedicated TelemetryServiceToken is configured, bearer auth is MANDATORY
-		//      (rejecting bearer-less requests with 401 even over 127.0.0.1 behind a local proxy).
-		//   2. When TelemetryServiceToken is unset, require either GatewayServiceToken OR
-		//      a direct loopback TCP peer with zero reverse-proxy headers.
+		// Check bearer/loopback boundary before method or nil-service checks.
 		hasAuthorizedBearer := h.hasTelemetryBearer(r.Header)
 		if h.telemetryServiceToken != "" && !hasAuthorizedBearer {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
@@ -201,8 +183,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 			return
 		}
-		if h.service == nil {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "flop_unavailable", "FLOP campaign service unavailable")
+		if h.service == nil || strings.TrimSpace(h.service.cfg.BridgeProofSecret) == "" {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge_proof_unconfigured", "FLOP bridge telemetry verification is not configured")
 			return
 		}
 		h.handleBridgeTelemetry(w, r, hasAuthorizedBearer)

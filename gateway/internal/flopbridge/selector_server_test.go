@@ -2708,6 +2708,7 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		mu       sync.Mutex
 		received []bridgeTelemetryEvent
 		sawUA    string
+		sawAuth  string
 	)
 	telemetryGate := make(chan struct{})
 	telemetrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2724,6 +2725,7 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		mu.Lock()
 		received = append(received, ev)
 		sawUA = r.Header.Get("User-Agent")
+		sawAuth = r.Header.Get("Authorization")
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"active_bridge":true}`))
@@ -2789,14 +2791,14 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 
 	mu.Lock()
 	got := append([]bridgeTelemetryEvent(nil), received...)
-	ua := sawUA
+	ua, authHdr := sawUA, sawAuth
 	mu.Unlock()
 
 	if len(got) != 3 {
 		t.Fatalf("expected 3 drained telemetry events on Close, got %d", len(got))
 	}
-	if ua != FlopBridgeUserAgent {
-		t.Fatalf("expected User-Agent %q, got %q", FlopBridgeUserAgent, ua)
+	if ua != FlopBridgeUserAgent || authHdr != "Bearer "+DeriveBridgeTelemetryToken(cfg.BridgeProofSecret) {
+		t.Fatalf("unexpected headers ua=%q auth=%q", ua, authHdr)
 	}
 	for i, ev := range got {
 		if ev.Model != "qwen/qwen3-14b" || ev.RequestID == "" || ev.Proof == "" {

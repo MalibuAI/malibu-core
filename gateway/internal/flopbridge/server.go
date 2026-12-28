@@ -28,7 +28,20 @@ const (
 	bridgeTelemetryWorkerCount   = 2
 	bridgeTelemetrySubmitTimeout = 5 * time.Second
 	bridgeTelemetryDrainTimeout  = 5 * time.Second
+	telemetryBearerDomainLabel   = "malibu-flop-bridge-telemetry-bearer-v1"
 )
+
+// DeriveBridgeTelemetryToken derives the domain-separated bearer credential from
+// BridgeProofSecret matching Coordinator's flop.DeriveBridgeTelemetryToken.
+func DeriveBridgeTelemetryToken(secret string) string {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(trimmed))
+	_, _ = mac.Write([]byte(telemetryBearerDomainLabel))
+	return "fbt1_" + hex.EncodeToString(mac.Sum(nil))
+}
 
 type bridgeTelemetryEvent struct {
 	RequestID  string `json:"request_id"`
@@ -44,7 +57,6 @@ type BridgeProofPayload struct {
 	MinerSS58        string  `json:"miner_ss58"`
 	ChannelID        string  `json:"channel_id"`
 	SettleTx         string  `json:"settle_tx"`
-	Model            string  `json:"model,omitempty"`
 	FlopGN           float64 `json:"flop_gn"`
 	PromptTokens     int     `json:"prompt_tokens"`
 	CompletionTokens int     `json:"completion_tokens"`
@@ -158,7 +170,8 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
 		// Never log raw BridgeTelemetryURL so private coordinator hostnames/IPs cannot leak into logs.
-		s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=%t", isLoopbackEndpointURL(cfg.BridgeTelemetryURL), strings.TrimSpace(cfg.BridgeTelemetryToken) != "")
+		hasTok := strings.TrimSpace(cfg.BridgeTelemetryToken) != "" || strings.TrimSpace(cfg.BridgeProofSecret) != ""
+		s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=%t", isLoopbackEndpointURL(cfg.BridgeTelemetryURL), hasTok)
 	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
 		if prewarmer, ok := runner.(PrewarmablePoolRunner); ok {
@@ -271,7 +284,11 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", FlopBridgeUserAgent)
-		if tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken); tok != "" {
+		tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken)
+		if tok == "" {
+			tok = DeriveBridgeTelemetryToken(s.cfg.BridgeProofSecret)
+		}
+		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 		resp, err := client.Do(req)
@@ -607,7 +624,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			MinerSS58:        cand.Miner,
 			ChannelID:        channelID,
 			SettleTx:         settleTx,
-			Model:            parsed.ModelCfg.UpstreamID,
 			FlopGN:           res.FlopGN,
 			PromptTokens:     usage.PromptTokens,
 			CompletionTokens: usage.CompletionTokens,

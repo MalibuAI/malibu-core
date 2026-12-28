@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -531,8 +532,7 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			rec.FlopChannelID != "" &&
 			rec.FlopSettleTx != "" &&
 			existing.FlopChannelID == rec.FlopChannelID &&
-			existing.FlopSettleTx == rec.FlopSettleTx &&
-			(existing.NormalizedModel == "" || rec.NormalizedModel == "" || existing.NormalizedModel == rec.NormalizedModel) {
+			existing.FlopSettleTx == rec.FlopSettleTx {
 			upgradedReqID = rec.RequestID
 		} else {
 			return RoutedExecutionCommitResult{Duplicate: true}, nil
@@ -558,8 +558,7 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 				rec.Funding != FundingBridgeTelemetry &&
 				existing.PubkeyHex == rec.PubkeyHex &&
 				existing.FlopChannelID == rec.FlopChannelID &&
-				existing.FlopSettleTx == rec.FlopSettleTx &&
-				(existing.NormalizedModel == "" || rec.NormalizedModel == "" || existing.NormalizedModel == rec.NormalizedModel) {
+				existing.FlopSettleTx == rec.FlopSettleTx {
 				upgradedReqID = existingReq
 			} else {
 				return RoutedExecutionCommitResult{}, ErrProofReplayed
@@ -617,6 +616,7 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 		}
 		if upgradedReqID != rec.RequestID {
 			delete(s.executions, upgradedReqID)
+			delete(s.execLedgerAward, upgradedReqID)
 		}
 	}
 	s.executions[rec.RequestID] = rec
@@ -1444,13 +1444,13 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 
 	var upgradeRowID int64
 	var existingID int64
-	var existingFunding, existingPub, existingChannel, existingTx, existingNormModel string
+	var existingFunding, existingPub, existingChannel, existingTx string
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx, normalized_model
+		SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx
 		  FROM flop_routed_executions
 		 WHERE request_id = $1
 		   FOR UPDATE`, rec.RequestID,
-	).Scan(&existingID, &existingFunding, &existingPub, &existingChannel, &existingTx, &existingNormModel)
+	).Scan(&existingID, &existingFunding, &existingPub, &existingChannel, &existingTx)
 	if err == nil {
 		if existingFunding == FundingBridgeTelemetry &&
 			rec.Funding != FundingBridgeTelemetry &&
@@ -1458,8 +1458,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			rec.FlopChannelID != "" &&
 			rec.FlopSettleTx != "" &&
 			existingChannel == rec.FlopChannelID &&
-			existingTx == rec.FlopSettleTx &&
-			(existingNormModel == "" || rec.NormalizedModel == "" || existingNormModel == rec.NormalizedModel) {
+			existingTx == rec.FlopSettleTx {
 			upgradeRowID = existingID
 		} else {
 			return RoutedExecutionCommitResult{Duplicate: true}, nil
@@ -1468,17 +1467,19 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		return RoutedExecutionCommitResult{}, err
 	}
 
+	// Filter by pubkey_hex first so Postgres uses idx_flop_routed_executions_pubkey (migration 036)
+	// rather than scanning the full table on every telemetry write.
 	if upgradeRowID == 0 && rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
 		var replayID int64
-		var replayFunding, replayPub, replayChannel, replayTx, replayNormModel string
+		var replayFunding, replayPub, replayChannel, replayTx string
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx, normalized_model
+			SELECT id, funding, pubkey_hex, flop_channel_id, flop_settle_tx
 			  FROM flop_routed_executions
-			 WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3
+			 WHERE pubkey_hex = $1 AND flop_channel_id = $2 AND flop_settle_tx = $3 AND request_id != $4
 			 ORDER BY id ASC
 			 LIMIT 1
-			   FOR UPDATE`, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
-		).Scan(&replayID, &replayFunding, &replayPub, &replayChannel, &replayTx, &replayNormModel)
+			   FOR UPDATE`, rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
+		).Scan(&replayID, &replayFunding, &replayPub, &replayChannel, &replayTx)
 		if err == nil {
 			if rec.Funding == FundingBridgeTelemetry &&
 				replayFunding != FundingBridgeTelemetry &&
@@ -1494,8 +1495,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 				rec.Funding != FundingBridgeTelemetry &&
 				replayPub == rec.PubkeyHex &&
 				replayChannel == rec.FlopChannelID &&
-				replayTx == rec.FlopSettleTx &&
-				(replayNormModel == "" || rec.NormalizedModel == "" || replayNormModel == rec.NormalizedModel) {
+				replayTx == rec.FlopSettleTx {
 				upgradeRowID = replayID
 			} else {
 				return RoutedExecutionCommitResult{}, ErrProofReplayed
@@ -1590,8 +1590,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			   AND funding = $13
 			   AND pubkey_hex = $14
 			   AND flop_channel_id = $15
-			   AND flop_settle_tx = $16
-			   AND (normalized_model = '' OR $5 = '' OR normalized_model = $5)`,
+			   AND flop_settle_tx = $16`,
 			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel,
 			rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN,
 			rec.BridgeProofVerified, executedAt.UTC(), upgradeRowID, FundingBridgeTelemetry,
@@ -1665,21 +1664,53 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 }
 
 // isPGRequestIDUniqueViolation matches Postgres SQLSTATE 23505 strictly on the
-// flop_routed_executions request_id unique constraint (flop_routed_executions_request_id_key)
-// so unrelated schema/check violations are never masked as idempotent duplicates.
+// flop_routed_executions request_id unique constraint (flop_routed_executions_request_id_key),
+// inspecting typed driver error fields (lib/pq Constraint, pgconn ConstraintName) before
+// falling back to message matching so unrelated schema/check violations are never masked.
 func isPGRequestIDUniqueViolation(err error) bool {
 	if err == nil {
 		return false
+	}
+	var sqlState interface{ SQLState() string }
+	has23505 := errors.As(err, &sqlState) && sqlState.SQLState() == "23505"
+	if !has23505 {
+		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+			if code := pgStructStringField(cur, "Code"); code == "23505" {
+				has23505 = true
+				break
+			}
+		}
+	}
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		for _, field := range []string{"ConstraintName", "Constraint"} {
+			if c := pgStructStringField(cur, field); c != "" {
+				return has23505 && strings.Contains(strings.ToLower(c), "flop_routed_executions_request_id")
+			}
+		}
 	}
 	msg := strings.ToLower(err.Error())
 	if !strings.Contains(msg, "flop_routed_executions_request_id") {
 		return false
 	}
-	var sqlState interface{ SQLState() string }
-	if errors.As(err, &sqlState) && sqlState.SQLState() == "23505" {
-		return true
+	return has23505 || strings.Contains(msg, "sqlstate 23505") || strings.Contains(msg, "duplicate key value violates unique constraint")
+}
+
+func pgStructStringField(err error, field string) string {
+	v := reflect.ValueOf(err)
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
 	}
-	return strings.Contains(msg, "sqlstate 23505") || strings.Contains(msg, "duplicate key value violates unique constraint")
+	if v.Kind() != reflect.Struct {
+		return ""
+	}
+	f := v.FieldByName(field)
+	if !f.IsValid() || f.Kind() != reflect.String {
+		return ""
+	}
+	return f.String()
 }
 
 func (s *PGStore) UpdateLeaderboardProjection(ctx context.Context, projection *LeaderboardPayload, now time.Time) error {

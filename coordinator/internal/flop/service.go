@@ -58,6 +58,7 @@ type Service struct {
 
 	mu                       sync.RWMutex
 	refreshMu                sync.Mutex
+	stateMu                  sync.Mutex
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
 	weights                  []RoutingWeightEntry
@@ -464,6 +465,9 @@ func (s *Service) Refresh(parent context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")

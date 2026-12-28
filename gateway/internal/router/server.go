@@ -147,6 +147,8 @@ type Server struct {
 	programInflight          map[string]int
 	programFallbackLimitOnce sync.Once
 	programFallbackLimits    *requestRateLimiter
+	identitySyncMu           sync.Mutex
+	identitySyncAt           map[string]time.Time
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex

@@ -149,6 +149,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch {
+		case route == "identity" && r.Method == http.MethodPost:
+			h.handleIdentitySync(w, r, accountID, ghID)
 		case route == "attribute" && r.Method == http.MethodPost:
 			h.handleAttribute(w, r, accountID, ghID)
 		case route == "me" && r.Method == http.MethodGet:
@@ -261,6 +263,22 @@ func (h *Handler) syncGoogleIdentityHeader(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 	return true
+}
+
+// handleIdentitySync records the gateway-verified sign-in links (wallet and
+// Google were synced from the headers already; GitHub is synced here) and
+// nothing else, so a brand-new GitHub or Google account is eligible for
+// operator grants (accountHasSignInTx) without first opening Billing.
+func (h *Handler) handleIdentitySync(w http.ResponseWriter, r *http.Request, accountID string, ghID int64) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4<<10))
+	if ghID > 0 {
+		if err := h.deps.Store.SyncAccountGitHub(r.Context(), accountID, ghID, h.deps.Now()); err != nil {
+			h.deps.Logger.Warn().Err(err).Msg("affiliate identity sync: github link failed")
+			writeError(w, http.StatusInternalServerError, "server_error", "github_sync_failed", "Could not sync GitHub identity")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"synced": true})
 }
 
 func (h *Handler) handleClick(w http.ResponseWriter, r *http.Request) {

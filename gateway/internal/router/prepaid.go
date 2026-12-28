@@ -92,6 +92,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if route == "balance" && strings.TrimSpace(r.Header.Get("X-Demo-Token")) == "" {
+		s.syncAccountIdentityAsync(validation.AccountID, false)
+	}
 	unreachable := func() {
 		writeError(w, http.StatusBadGateway, "api_error", "balance_upstream_error", "Could not reach the balance service")
 	}

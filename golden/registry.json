@@ -365,6 +365,7 @@
         "GET /internal/affiliate/me",
         "POST /internal/affiliate/click",
         "POST /internal/affiliate/attribute",
+        "POST /internal/affiliate/identity",
         "POST /internal/affiliate/claim-code",
         "POST /internal/affiliate/convert-to-credit",
         "GET /internal/affiliate/program/application",

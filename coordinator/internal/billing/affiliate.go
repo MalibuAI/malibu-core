@@ -448,6 +448,14 @@ func (s *Store) SyncAccountGitHub(ctx context.Context, accountID string, githubU
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	// Fast-path repeat requests once the link already holds this GitHub user
+	// ID so steady-state syncs avoid acquiring a SQLite write lock.
+	var existing int
+	if qErr := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM account_github_links WHERE account_id = ? AND github_user_id = ?)`,
+		accountID, githubUserID).Scan(&existing); qErr == nil && existing == 1 {
+		return nil
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		return syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now)
 	})

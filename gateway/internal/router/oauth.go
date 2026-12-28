@@ -451,6 +451,9 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	if handoff.Action == "mint" {
 		s.recordOAuthKeyMint(r, handoff.AccountID, key)
 	}
+	// Record the verified GitHub/Google link on the coordinator now, so an
+	// operator grant works for a brand-new account before it opens Billing.
+	s.syncAccountIdentityAsync(handoff.AccountID, true)
 	if strings.TrimSpace(req.Ref) != "" {
 		s.attributeReferralBestEffort(r.Context(), handoff.AccountID, req.Ref, req.FirstClickAt, "oauth_handoff")
 	}

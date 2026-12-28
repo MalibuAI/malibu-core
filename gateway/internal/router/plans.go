@@ -86,6 +86,9 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if route == "me" {
+		s.syncAccountIdentityAsync(validation.AccountID, false)
+	}
 	if s.plansLimits != nil && rpmLimit > 0 {
 		decision := s.plansLimits.allowPerMinute(validation.AccountID+"|"+route+"|"+method, rpmLimit, s.now())
 		if !decision.Admitted {

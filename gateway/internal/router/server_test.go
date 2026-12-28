@@ -7996,6 +7996,7 @@ var gatewayEmittedErrorCodes = []string{
 	"wallet_session_signature_stale", "wallet_session_storage_conflict", "wallet_session_store_failed",
 	"wallet_sessions_disabled",
 	"routed_billing_unavailable", "routed_backend_unavailable", "routed_backend_busy",
+	"free_model_requires_subscription", "free_model_daily_limit", "free_model_unavailable",
 	"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden", "routed_model_billing_unsupported",
 	"routed_model_endpoint_unsupported", "routed_model_unpriced", "insufficient_balance",
 	"allowance_exhausted", "routed_backend_error", "unsupported_media",

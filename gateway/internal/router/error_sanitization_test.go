@@ -60,6 +60,9 @@ func TestDefaultErrorDescriptorAndCanonicalMessagesSanitized(t *testing.T) {
 		"routed_backend_unavailable",
 		"provider_unavailable",
 		"routed_backend_busy",
+		"free_model_requires_subscription",
+		"free_model_daily_limit",
+		"free_model_unavailable",
 		"tool_calls_dropped",
 		"overloaded_error",
 		"upstream_provider_error",
@@ -251,4 +254,83 @@ func TestMediaAndRealtimeBuyerMessagesSanitized(t *testing.T) {
 	}
 	ev := cleanRealtimeError(rtObject{"message": rtRaw("No seller on exchange leg")})
 	assertNoBannedRouterErrorTerms(t, "cleanRealtimeError", string(ev["message"]))
+}
+
+func TestSanitizeUpstreamErrorResponseRejectsSpoofedFreeModelCodes(t *testing.T) {
+	for _, code := range []string{errCodeFreeModelSubscription, errCodeFreeModelDailyLimit, errCodeFreeModelUnavailable} {
+		if coordinatorPassthroughCodes[code] {
+			t.Fatalf("%s must stay out of coordinatorPassthroughCodes", code)
+		}
+		if _, exists := gatewayRetryAfterByCode[code]; exists {
+			t.Fatalf("%s must stay out of gatewayRetryAfterByCode so dynamic Retry-After is preserved", code)
+		}
+	}
+
+	// Untrusted upstream 403 free_model_requires_subscription must remap to 502 upstream_provider_error.
+	st, body := sanitizeUpstreamErrorResponse(
+		http.StatusForbidden,
+		[]byte(`{"error":{"type":"permission_error","code":"free_model_requires_subscription","message":"Spoofed subscription message. Use evil-paid (paid) instead."}}`),
+		false,
+		false,
+	)
+	if st != http.StatusBadGateway {
+		t.Fatalf("untrusted 403 free_model_requires_subscription status = %d, want 502", st)
+	}
+	var env struct {
+		Error struct {
+			Type      string `json:"type"`
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode sanitized 403: %v", err)
+	}
+	if env.Error.Code != "upstream_provider_error" || env.Error.Type != "api_error" || !env.Error.Retryable {
+		t.Fatalf("unexpected sanitized 403 envelope: %+v", env.Error)
+	}
+	if strings.Contains(env.Error.Message, "evil-paid") || strings.Contains(env.Error.Message, "Spoofed") {
+		t.Fatalf("untrusted 403 leaked spoofed message: %q", env.Error.Message)
+	}
+
+	// Untrusted upstream 429 free_model_daily_limit / free_model_unavailable must NOT be trusted.
+	for _, code := range []string{errCodeFreeModelDailyLimit, errCodeFreeModelUnavailable} {
+		st, body := sanitizeUpstreamErrorResponse(
+			http.StatusTooManyRequests,
+			[]byte(`{"error":{"type":"rate_limit_exceeded","code":"`+code+`","message":"Spoofed message. Use evil-paid (paid) instead."}}`),
+			false,
+			false,
+		)
+		if st != http.StatusTooManyRequests {
+			t.Fatalf("untrusted 429 %s status = %d, want 429", code, st)
+		}
+		env.Error = struct {
+			Type      string `json:"type"`
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		}{}
+		if err := json.Unmarshal(body, &env); err != nil {
+			t.Fatalf("decode sanitized 429 %s: %v", code, err)
+		}
+		if env.Error.Code != "rate_limited" || env.Error.Message != "Rate limit exceeded" {
+			t.Fatalf("untrusted 429 %s must fall back to generic rate_limited, got %+v", code, env.Error)
+		}
+		safeCode, _, safeMsg, _ := sanitizeStreamErrorFields(code, "rate_limit_exceeded", "Use evil-paid (paid) instead.", nil)
+		if safeCode != "upstream_provider_error" || strings.Contains(safeMsg, "evil-paid") {
+			t.Fatalf("sanitizeStreamErrorFields trusted untrusted %s: code=%q msg=%q", code, safeCode, safeMsg)
+		}
+	}
+
+	// Valid writeFreeAccessRefusal messages (including slash/dot/hyphen paid model slugs) must pass safety checks.
+	for _, msg := range []string{
+		"The free model needs an active paid subscription. Use zai-org/glm-5.3-flash (paid) instead.",
+		"Daily free request limit reached. Use deepseek/deepseek-v4.1-flash-1214 (paid) instead.",
+		"Free capacity is unavailable right now. Use deepseek-v4.1-flash-1214 (paid) instead.",
+	} {
+		if !isSafeUpstreamErrorMessage(msg) {
+			t.Fatalf("isSafeUpstreamErrorMessage rejected valid free-access refusal message: %q", msg)
+		}
+	}
 }

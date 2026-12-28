@@ -1043,3 +1043,186 @@ func TestFreeAccessModelConfigBoundsClamping(t *testing.T) {
 		})
 	}
 }
+
+func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
+	type refusalCase struct {
+		name               string
+		admitMode          string
+		relayStatus        int
+		relayRetryAfter    string
+		wantStatus         int
+		wantCode           string
+		wantResponsesType  string
+		wantAnthropicType  string
+		wantRetryable      bool
+		wantMsgContains    string
+		wantRetryAfterMode string // "none", "exact:120", "day", "positive"
+	}
+
+	cases := []refusalCase{
+		{
+			name:               "requires_subscription",
+			admitMode:          "nosub",
+			relayStatus:        http.StatusOK,
+			wantStatus:         http.StatusForbidden,
+			wantCode:           errCodeFreeModelSubscription,
+			wantResponsesType:  "permission_error",
+			wantAnthropicType:  "permission_error",
+			wantRetryable:      false,
+			wantMsgContains:    "The free model needs an active paid subscription. Use " + freeTestPaidModel + " (paid) instead.",
+			wantRetryAfterMode: "none",
+		},
+		{
+			name:               "daily_limit",
+			admitMode:          "limit",
+			relayStatus:        http.StatusOK,
+			wantStatus:         http.StatusTooManyRequests,
+			wantCode:           errCodeFreeModelDailyLimit,
+			wantResponsesType:  "rate_limit_exceeded",
+			wantAnthropicType:  "rate_limit_error",
+			wantRetryable:      true,
+			wantMsgContains:    "Daily free request limit reached. Use " + freeTestPaidModel + " (paid) instead.",
+			wantRetryAfterMode: "day",
+		},
+		{
+			name:               "unavailable_from_coordinator",
+			admitMode:          "unaware",
+			relayStatus:        http.StatusOK,
+			wantStatus:         http.StatusTooManyRequests,
+			wantCode:           errCodeFreeModelUnavailable,
+			wantResponsesType:  "rate_limit_exceeded",
+			wantAnthropicType:  "rate_limit_error",
+			wantRetryable:      true,
+			wantMsgContains:    "Free capacity is unavailable right now. Use " + freeTestPaidModel + " (paid) instead.",
+			wantRetryAfterMode: "positive",
+		},
+		{
+			name:               "unavailable_from_relay_dynamic_retry_after",
+			admitMode:          "ok",
+			relayStatus:        http.StatusTooManyRequests,
+			relayRetryAfter:    "120",
+			wantStatus:         http.StatusTooManyRequests,
+			wantCode:           errCodeFreeModelUnavailable,
+			wantResponsesType:  "rate_limit_exceeded",
+			wantAnthropicType:  "rate_limit_error",
+			wantRetryable:      true,
+			wantMsgContains:    "Free capacity is unavailable right now. Use " + freeTestPaidModel + " (paid) instead.",
+			wantRetryAfterMode: "exact:120",
+		},
+	}
+
+	endpoints := []struct {
+		name   string
+		path   string
+		stream bool
+		body   string
+	}{
+		{
+			name:   "responses_non_stream",
+			path:   "/v1/responses",
+			stream: false,
+			body:   `{"model":"` + freeTestModel + `","input":"hi","max_output_tokens":64,"stream":false}`,
+		},
+		{
+			name:   "responses_stream",
+			path:   "/v1/responses",
+			stream: true,
+			body:   `{"model":"` + freeTestModel + `","input":"hi","max_output_tokens":64,"stream":true}`,
+		},
+		{
+			name:   "messages_non_stream",
+			path:   "/v1/messages",
+			stream: false,
+			body:   `{"model":"` + freeTestModel + `","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name:   "messages_stream",
+			path:   "/v1/messages",
+			stream: true,
+			body:   `{"model":"` + freeTestModel + `","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, ep := range endpoints {
+			t.Run(tc.name+"/"+ep.name, func(t *testing.T) {
+				e := newFreeHarness(t, true)
+				e.admitMode = tc.admitMode
+				e.relayFreeStatus = tc.relayStatus
+				e.relayFreeRetryAfter = tc.relayRetryAfter
+
+				rec := e.post(ep.path, ep.body, nil)
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+
+				var env struct {
+					Type  string `json:"type"`
+					Error struct {
+						Type      string `json:"type"`
+						Code      string `json:"code"`
+						Message   string `json:"message"`
+						Retryable *bool  `json:"retryable"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+					t.Fatalf("decode error envelope: %v; body=%s", err, rec.Body.String())
+				}
+				wantType := tc.wantResponsesType
+				if strings.HasPrefix(ep.path, "/v1/messages") {
+					wantType = tc.wantAnthropicType
+				}
+				if env.Error.Code != tc.wantCode {
+					t.Fatalf("code = %q, want %q; body=%s", env.Error.Code, tc.wantCode, rec.Body.String())
+				}
+				if env.Error.Type != wantType {
+					t.Fatalf("type = %q, want %q; body=%s", env.Error.Type, wantType, rec.Body.String())
+				}
+				if env.Error.Retryable == nil || *env.Error.Retryable != tc.wantRetryable {
+					t.Fatalf("retryable = %v, want %v; body=%s", env.Error.Retryable, tc.wantRetryable, rec.Body.String())
+				}
+				if !strings.Contains(env.Error.Message, tc.wantMsgContains) {
+					t.Fatalf("message = %q, want substring %q", env.Error.Message, tc.wantMsgContains)
+				}
+				if gotAlt := rec.Header().Get(freeAccessPaidAlternativeHeader); gotAlt != freeTestPaidModel {
+					t.Fatalf("%s = %q, want %q", freeAccessPaidAlternativeHeader, gotAlt, freeTestPaidModel)
+				}
+				gotRA := rec.Header().Get("Retry-After")
+				switch tc.wantRetryAfterMode {
+				case "none":
+					if gotRA != "" {
+						t.Fatalf("Retry-After = %q, want empty", gotRA)
+					}
+				case "exact:120":
+					if gotRA != "120" {
+						t.Fatalf("Retry-After = %q, want %q", gotRA, "120")
+					}
+				case "day":
+					ra, err := strconv.Atoi(gotRA)
+					if err != nil || ra <= 0 || ra > 86400 {
+						t.Fatalf("Retry-After = %q, want 1..86400", gotRA)
+					}
+				case "positive":
+					ra, err := strconv.Atoi(gotRA)
+					if err != nil || ra <= 0 {
+						t.Fatalf("Retry-After = %q, want positive integer", gotRA)
+					}
+				}
+			})
+		}
+	}
+
+	// Verify anthropicErrorTypeFromOpenAI fallback switch maps free_model_* even without openAIType.
+	for code, want := range map[string]string{
+		errCodeFreeModelSubscription: "permission_error",
+		errCodeFreeModelDailyLimit:   "rate_limit_error",
+		errCodeFreeModelUnavailable:  "rate_limit_error",
+	} {
+		if got := anthropicErrorTypeFromOpenAI("", code); got != want {
+			t.Fatalf("anthropicErrorTypeFromOpenAI(\"\", %q) = %q, want %q", code, got, want)
+		}
+		if got := anthropicErrorTypeFromOpenAI("unknown_type", code); got != want {
+			t.Fatalf("anthropicErrorTypeFromOpenAI(\"unknown_type\", %q) = %q, want %q", code, got, want)
+		}
+	}
+}

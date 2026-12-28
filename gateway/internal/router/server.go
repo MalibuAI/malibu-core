@@ -3531,6 +3531,10 @@ var gatewayRetryableByCode = map[string]bool{
 	"routed_billing_unavailable":     true,
 	"routed_backend_unavailable":     true,
 	"unlimited_capacity_unavailable": true,
+	// Free-access model refusals that carry a dynamic Retry-After (kept out of
+	// gatewayRetryAfterByCode so writeFreeAccessRefusal's value is preserved).
+	"free_model_daily_limit": true,
+	"free_model_unavailable": true,
 	// SPEC-006 §5.12 image generation: billing or the image provider was
 	// briefly unavailable; the job was refunded and may be retried.
 	"media_billing_unavailable": true,
@@ -3827,6 +3831,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"routed_model_billing_unsupported":      true,
 	"routed_model_endpoint_unsupported":     true,
 	"routed_model_unpriced":                 true,
+	// Free-access refusal when the caller's tier does not qualify.
+	"free_model_requires_subscription": true,
 	"insufficient_balance":                  true,
 	"key_budget_exceeded":                   true,
 	"model_not_allowed_for_key":             true,

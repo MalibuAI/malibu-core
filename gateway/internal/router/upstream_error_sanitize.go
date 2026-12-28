@@ -478,6 +478,12 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 		return "Service temporarily unavailable. Please try again shortly."
 	case "routed_backend_busy":
 		return "Service is temporarily busy. Please try again shortly."
+	case "free_model_requires_subscription":
+		return "The free model needs an active paid subscription. Use the paid model instead."
+	case "free_model_daily_limit":
+		return "Daily free request limit reached. Use the paid model instead."
+	case "free_model_unavailable":
+		return "Free capacity is unavailable right now. Use the paid model instead."
 	case "tool_calls_dropped":
 		return "The model's tool calls were all dropped"
 	case "overloaded_error":

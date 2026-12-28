@@ -344,6 +344,7 @@ type SeasonTotals struct {
 	ActiveNativeByPub    map[string]int64
 	RoutedCountByPub     map[string]int64
 	RoutedGNByPub        map[string]float64
+	CommitSeqByPub       map[string]uint64
 	DailyByPubkey        map[string]map[string]int64 // pubkey -> YYYY-MM-DD -> total points_micro
 	ClusterPassiveTotal  map[string]int64
 }

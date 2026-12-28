@@ -84,12 +84,10 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 	return payload, nil
 }
 
-// HasBridgeProofSecret reports whether the Service holds a non-empty BridgeProofSecret.
 func (s *Service) HasBridgeProofSecret() bool {
 	return s != nil && strings.TrimSpace(s.cfg.BridgeProofSecret) != ""
 }
 
-// MatchesBridgeProofSecret compares candidate against s.cfg.BridgeProofSecret in constant time.
 func (s *Service) MatchesBridgeProofSecret(candidate string) bool {
 	if s == nil {
 		return false
@@ -287,8 +285,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	}, nil
 }
 
-// RecordBridgeTelemetry verifies an HMAC-signed FLOP bridge settlement proof and
-// records directory liveness/volume (0 points; never accesses BillingReadDB/billing.sqlite).
+// RecordBridgeTelemetry verifies an HMAC settlement proof and records directory liveness/volume (0 points).
 func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetryRequest) (BridgeTelemetryResponse, error) {
 	now := s.now().UTC()
 	proof, err := VerifyBridgeProof(s.cfg.BridgeProofSecret, req.Proof, now)
@@ -302,7 +299,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	if reqID == "" {
 		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
 	}
-	// Store enforces (channel_id, settle_tx) uniqueness before insert/cap so caller-supplied IDs cannot replay proofs.
+	// Store enforces (channel_id, settle_tx) replay check before daily cap/insert.
 	storeReqID := reqID
 	if !strings.HasPrefix(storeReqID, "bridge:") {
 		storeReqID = "bridge:" + storeReqID
@@ -409,7 +406,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	miners := make([]LeaderboardMiner, len(prev.Miners))
 	copy(miners, prev.Miners)
 	row := &miners[idx]
-	if commitSeq >= s.lastMinerCommitSeq[row.SS58Address] {
+	if commitSeq > s.lastMinerCommitSeq[row.SS58Address] {
 		s.lastMinerCommitSeq[row.SS58Address] = commitSeq
 		row.RoutedCount, row.RoutedGN = totalCount, math.Round(totalGN)
 		row.ActiveBridge = totalCount > 0 || row.ActiveMicro > 0
@@ -420,8 +417,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	updated.Miners = miners
 	updated.Summary.ActiveNativeMiners, updated.Summary.ActiveBridgeMiners = recountActiveMiners(miners)
 	updated.ActiveBridgeCount = updated.Summary.ActiveBridgeMiners
-	s.snapWriteSeq++
-	s.lastMinerWriteSeq[row.SS58Address], s.cached, s.cachedAt = s.snapWriteSeq, &updated, now.UTC()
+	s.cached, s.cachedAt = &updated, now.UTC()
 	s.mu.Unlock()
 
 	if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, &updated, now); err != nil && s.cfg.OnWarning != nil {
@@ -458,7 +454,7 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	row := &miners[idx]
 	targetSS58 := row.SS58Address
 	wasNative := row.ActiveTier == ActiveTierNative
-	if commitSeq >= s.lastMinerCommitSeq[targetSS58] {
+	if commitSeq > s.lastMinerCommitSeq[targetSS58] {
 		s.lastMinerCommitSeq[targetSS58] = commitSeq
 		row.RoutedCount = totalRoutedCount
 		row.RoutedGN = math.Round(totalRoutedGN)
@@ -529,8 +525,6 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	updated.Race = race
 	updated.ActiveBridgeCount = summary.ActiveBridgeMiners
 
-	s.snapWriteSeq++
-	s.lastMinerWriteSeq[targetSS58] = s.snapWriteSeq
 	s.cached = &updated
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()

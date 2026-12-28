@@ -120,9 +120,9 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if _, err := pg.RecordRoutedExecution(ctx, mkRec("rrep", "", pubHex, mAddr, "prepaid", "", 0, 0, "0xcl", "0xtl", now), nil, 0, 0, now); !errors.Is(err, ErrProofReplayed) {
 		t.Fatalf("rep=%v", err)
 	}
-	var hasIdx bool
-	if err := adminDB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_flop_routed_executions_channel_settle_tx')`).Scan(&hasIdx); err != nil || !hasIdx {
-		t.Fatalf("idx=%t/%v", hasIdx, err)
+	var idxCnt int
+	if err := adminDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE indexname IN ('idx_flop_routed_executions_channel_settle_tx','idx_flop_routed_executions_verified_pubkey')`).Scan(&idxCnt); err != nil || idxCnt != 2 {
+		t.Fatalf("idx=%d/%v", idxCnt, err)
 	}
 	cCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()

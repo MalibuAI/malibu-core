@@ -335,7 +335,7 @@ func IsDirectLoopbackRequest(r *http.Request) bool {
 
 func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuthorizedBearer bool) {
 	now := h.service.now().UTC()
-	if h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
+	if !hasAuthorizedBearer && h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
 		return
 	}

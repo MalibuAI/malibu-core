@@ -61,8 +61,6 @@ type Service struct {
 	refreshMu                sync.Mutex
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
-	snapWriteSeq             uint64
-	lastMinerWriteSeq        map[string]uint64
 	lastMinerCommitSeq       map[string]uint64
 	weights                  []RoutingWeightEntry
 	lastGoodFirstset         *CatalogSnapshot
@@ -124,7 +122,6 @@ func NewService(cfg Config) *Service {
 		store:              cfg.Store,
 		storeUnavailable:   cfg.StoreUnavailable,
 		now:                cfg.Now,
-		lastMinerWriteSeq:  make(map[string]uint64),
 		lastMinerCommitSeq: make(map[string]uint64),
 	}
 }
@@ -474,10 +471,6 @@ func (s *Service) Refresh(parent context.Context) error {
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
-	s.mu.RLock()
-	loadSeq := s.snapWriteSeq
-	s.mu.RUnlock()
-
 	store, _ := s.currentStore(ctx, false)
 	claims, optOuts, existingDaily, historyDays, totals, err := store.LoadCampaignState(ctx, epochDay)
 	if err != nil {
@@ -694,28 +687,32 @@ func (s *Service) Refresh(parent context.Context) error {
 	}
 
 	s.mu.Lock()
-	if s.cached != nil && s.snapWriteSeq > loadSeq {
-		prevBySS58 := make(map[string]LeaderboardMiner, len(s.cached.Miners))
+	var prevBySS58 map[string]LeaderboardMiner
+	if s.cached != nil {
+		prevBySS58 = make(map[string]LeaderboardMiner, len(s.cached.Miners))
 		for _, pm := range s.cached.Miners {
-			if s.lastMinerWriteSeq[pm.SS58Address] > loadSeq {
-				prevBySS58[pm.SS58Address] = pm
-			}
+			prevBySS58[pm.SS58Address] = pm
 		}
-		for i := range payload.Miners {
-			row := &payload.Miners[i]
-			if _, mPub, err := decodeSS58Cached(row.SS58Address); err == nil && optOuts[mPub] {
-				continue
-			}
-			if pm, ok := prevBySS58[row.SS58Address]; ok {
-				row.ActiveBridge = pm.ActiveBridge || row.ActiveMicro > 0
-				row.RoutedCount = pm.RoutedCount
-				row.RoutedGN = pm.RoutedGN
-			}
+	}
+	carried := false
+	for i := range payload.Miners {
+		row := &payload.Miners[i]
+		_, mPub, decErr := decodeSS58Cached(row.SS58Address)
+		if decErr == nil && optOuts[mPub] {
+			continue
 		}
+		loadedSeq := totals.CommitSeqByPub[mPub]
+		if pm, ok := prevBySS58[row.SS58Address]; ok && s.lastMinerCommitSeq[row.SS58Address] > loadedSeq {
+			row.ActiveBridge = pm.ActiveBridge || row.ActiveMicro > 0
+			row.RoutedCount, row.RoutedGN = pm.RoutedCount, pm.RoutedGN
+			carried = true
+		} else {
+			s.lastMinerCommitSeq[row.SS58Address] = loadedSeq
+		}
+	}
+	if carried {
 		payload.Summary.ActiveNativeMiners, payload.Summary.ActiveBridgeMiners = recountActiveMiners(payload.Miners)
 		payload.ActiveBridgeCount = payload.Summary.ActiveBridgeMiners
-	} else {
-		clear(s.lastMinerCommitSeq)
 	}
 	s.cached = payload
 	s.cachedAt = now

@@ -221,7 +221,6 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 			for _, m := range s.cached.Miners {
 				if _, mPub, err := decodeSS58Cached(m.SS58Address); err == nil && mPub == pubHex {
 					removed = true
-					delete(s.lastMinerWriteSeq, m.SS58Address)
 					delete(s.lastMinerCommitSeq, m.SS58Address)
 					continue
 				}
@@ -252,7 +251,6 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 		return "", err
 	}
 	s.mu.Lock()
-	delete(s.lastMinerWriteSeq, ss58Addr)
 	delete(s.lastMinerCommitSeq, ss58Addr)
 	s.mu.Unlock()
 	return "reenrolled", nil

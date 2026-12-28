@@ -888,6 +888,19 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if mm, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: resp1.RequestID, HoldID: "hold_mch", Proof: diffChP, Model: "Qwen/Qwen3-14B"}); err != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
 		t.Fatalf("expected Duplicate=true on channel-mismatched same request_id, got %+v err=%v", mm, err)
 	}
+
+	// Wash-flagged transition between telemetry and paid upgrade clears BridgeProofVerified and awards 0 points.
+	washTransP := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: mClean2Hex, MinerSS58: mClean2Addr, ChannelID: "0xwtr", SettleTx: "0xtwtr", FlopGN: 12, TS: now.Unix()})
+	_, _ = svc.RecordBridgeTelemetry(context.Background(), BridgeTelemetryRequest{Proof: washTransP})
+	store.mu.Lock()
+	mUp := store.miners[mClean2Hex]
+	mUp.WashStatus = WashFlagged
+	store.miners[mClean2Hex] = mUp
+	store.mu.Unlock()
+	insertTestRoutedCharge(t, billingDB, "hold_wtr", "req_wtr", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
+	if wResp, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_wtr", HoldID: "hold_wtr", Proof: washTransP, Model: "Qwen/Qwen3-14B"}); err != nil || wResp.AwardedPointsMicro != 0 || wResp.ZeroReason != "miner_wash_flagged" {
+		t.Fatalf("expected 0 pts miner_wash_flagged on wash-transitioned upgrade, got %+v err=%v", wResp, err)
+	}
 }
 
 func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {

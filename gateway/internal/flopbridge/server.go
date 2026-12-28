@@ -157,7 +157,8 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			s.telemetryWG.Add(1)
 			go s.runBridgeTelemetryWorker(tCtx)
 		}
-		s.logger.Printf("flop-bridge telemetry enabled url=%s token_configured=%t", strings.TrimSpace(cfg.BridgeTelemetryURL), strings.TrimSpace(cfg.BridgeTelemetryToken) != "")
+		// Never log raw BridgeTelemetryURL so private coordinator hostnames/IPs cannot leak into logs.
+		s.logger.Printf("flop-bridge telemetry enabled loopback=%t token_configured=%t", isLoopbackEndpointURL(cfg.BridgeTelemetryURL), strings.TrimSpace(cfg.BridgeTelemetryToken) != "")
 	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
 		if prewarmer, ok := runner.(PrewarmablePoolRunner); ok {
@@ -277,7 +278,8 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		if err != nil {
 			cancel()
 			dropped := s.telemetryDropped.Add(1)
-			s.logger.Printf("flop-bridge telemetry submit error model=%s dropped_total=%d err=%v", ev.Model, dropped, err)
+			// Omit raw *url.Error string so target internal URLs/IPs never appear in logs.
+			s.logger.Printf("flop-bridge telemetry submit transport_error model=%s dropped_total=%d", ev.Model, dropped)
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

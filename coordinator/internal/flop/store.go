@@ -614,9 +614,6 @@ func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecuti
 			if prev.FlopGN > 0 {
 				rec.FlopGN = prev.FlopGN
 			}
-			if prev.BridgeProofVerified {
-				rec.BridgeProofVerified = true
-			}
 		}
 		if upgradedReqID != rec.RequestID {
 			delete(s.executions, upgradedReqID)
@@ -1186,15 +1183,13 @@ func (s *PGStore) LoadCampaignState(ctx context.Context, day time.Time) (map[str
 	}
 
 	// flop_routed_executions is scoped to the isolated Season 1 FLOP Pioneer Campaign schema
-	// (matching flop_points_ledger above); exclude opted-out miners for parity with scoring.go.
+	// (indexed by idx_flop_routed_executions_pubkey); filter already-loaded optOuts in Go to
+	// avoid a SQL anti-join on every Refresh.
 	eRows, err := s.db.QueryContext(ctx, `
-		SELECT e.pubkey_hex, COUNT(*), COALESCE(SUM(e.flop_gn), 0)
-		  FROM flop_routed_executions e
-		 WHERE e.bridge_proof_verified = TRUE
-		   AND NOT EXISTS (
-		       SELECT 1 FROM flop_miner_opt_outs o WHERE o.pubkey_hex = e.pubkey_hex
-		   )
-		 GROUP BY e.pubkey_hex`)
+		SELECT pubkey_hex, COUNT(*), COALESCE(SUM(flop_gn), 0)
+		  FROM flop_routed_executions
+		 WHERE bridge_proof_verified = TRUE
+		 GROUP BY pubkey_hex`)
 	if err != nil {
 		return nil, nil, nil, nil, SeasonTotals{}, err
 	}
@@ -1205,6 +1200,9 @@ func (s *PGStore) LoadCampaignState(ctx context.Context, day time.Time) (map[str
 		var gn float64
 		if err := eRows.Scan(&pub, &cnt, &gn); err != nil {
 			return nil, nil, nil, nil, SeasonTotals{}, err
+		}
+		if optOuts[pub] {
+			continue
 		}
 		totals.RoutedCountByPub[pub] = cnt
 		totals.RoutedGNByPub[pub] = gn
@@ -1586,7 +1584,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 			       buyer_account_id_hash = $7,
 			       paid_usdc_credits = $8,
 			       flop_gn = CASE WHEN flop_routed_executions.flop_gn > 0 THEN flop_routed_executions.flop_gn ELSE $9 END,
-			       bridge_proof_verified = flop_routed_executions.bridge_proof_verified OR $10,
+			       bridge_proof_verified = $10,
 			       executed_at = LEAST(flop_routed_executions.executed_at, $11)
 			 WHERE id = $12
 			   AND funding = $13

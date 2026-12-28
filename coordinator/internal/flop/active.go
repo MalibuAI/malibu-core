@@ -212,10 +212,10 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		}
 	}
 
-	// VerifyBridgeProof succeeded above, so the on-chain FLOP channel settlement proof is
-	// cryptographically verified (BridgeProofVerified = true). Upgrading an existing
-	// bridge_telemetry row therefore NEVER downgrades bridge_proof_verified to false,
-	// keeping LoadCampaignState (on Refresh) and the incremental snapshot strictly identical.
+	// VerifyBridgeProof succeeded above, so BridgeProofVerified is true for all clean,
+	// non-opted-out miners (including zero-award/unsettled upgrades), and false if the
+	// miner is opted-out or wash-flagged so LoadCampaignState and the snapshot never diverge.
+	verifiedForDirectory := !clusterCtx.OptOut && !clusterCtx.WashFlagged
 	execRec := RoutedExecutionRecord{
 		RequestID:           req.RequestID,
 		HoldID:              charge.HoldID,
@@ -229,7 +229,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		FlopGN:              proof.FlopGN,
 		FlopChannelID:       proof.ChannelID,
 		FlopSettleTx:        proof.SettleTx,
-		BridgeProofVerified: true,
+		BridgeProofVerified: verifiedForDirectory,
 		ExecutedAt:          now,
 	}
 

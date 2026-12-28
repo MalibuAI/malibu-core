@@ -1579,7 +1579,7 @@ func (s *Server) supportReplyMessage(to string, t storage.SupportTicket, msg sto
 	link := ""
 	subject := "Re: " + t.Subject
 	if t.AccountID != "" && s.cfg.Support.ConsoleBaseURL != "" {
-		link = strings.TrimRight(s.cfg.Support.ConsoleBaseURL, "/") + "/?ticket=" + t.TicketID
+		link = strings.TrimRight(s.cfg.Support.ConsoleBaseURL, "/") + "/#ticket=" + t.TicketID
 	} else {
 		// Fixed subject for anonymous unverified web_chat threads prevents phishing subjects.
 		subject = "Re: Your Malibu support chat"

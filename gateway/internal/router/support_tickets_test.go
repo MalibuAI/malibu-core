@@ -423,3 +423,31 @@ func TestSupportTransactionalResendRequest(t *testing.T) {
 		t.Fatalf("transactional email should omit List-Unsubscribe and null headers: %s", string(body))
 	}
 }
+
+func TestSupportReplyMessageHashLink(t *testing.T) {
+	srv := &Server{}
+	srv.cfg.Support.ConsoleBaseURL = "https://malibu.tech/console/tickets/"
+	msg := srv.supportReplyMessage(
+		"user@example.com",
+		storage.SupportTicket{
+			TicketID:  "tkt_abc123",
+			AccountID: "acct_1",
+			Subject:   "Need help",
+		},
+		storage.SupportTicketMessage{
+			MessageID:   "tmsg_1",
+			SenderLabel: "Malibu Support",
+			Body:        "We took a look.",
+		},
+	)
+	const wantLink = "https://malibu.tech/console/tickets/#ticket=tkt_abc123"
+	if !strings.Contains(msg.Text, wantLink) {
+		t.Fatalf("text body missing hash link %q: %s", wantLink, msg.Text)
+	}
+	if !strings.Contains(msg.HTML, `href="`+wantLink+`"`) {
+		t.Fatalf("html body missing hash link %q: %s", wantLink, msg.HTML)
+	}
+	if strings.Contains(msg.Text, "/?ticket=") || strings.Contains(msg.HTML, "/?ticket=") {
+		t.Fatalf("reply message must not emit /?ticket= query link: text=%s html=%s", msg.Text, msg.HTML)
+	}
+}

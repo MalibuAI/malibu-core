@@ -164,21 +164,15 @@ weight to claimed clean unclustered miners, `1.0` default, `1.0` (`excluded:
 false`, `reason: "external_sybil_uncorroborated"`) to unauthenticated
 third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 (`excluded: true`) to opted-out or internally wash-flagged miners.
-`POST /internal/flop/bridge-telemetry` is served only on Coordinator's internal
-listener (`withoutGatewayInternalRoutes` blocks `/internal/*` on public ports),
-enforces a 4 KiB strict-JSON body limit and per-miner O(1)-ring token-bucket rate
-limit, and authenticates each turn via constant-time HMAC-SHA256 `VerifyBridgeProof`
+`POST /internal/flop/bridge-telemetry` enforces a 4 KiB strict-JSON body limit,
+per-miner O(1)-ring token-bucket rate limit, `"bridge:"`-namespaced `request_id`s
+(preventing collision with paid `request_id`s), and HMAC-SHA256 `VerifyBridgeProof`
 (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m` replay window, `60s` `executed_at`
-binding to signed `proof.TS`, and `(channel_id, settle_tx)` replay protection
-backed by partial unique index `idx_flop_routed_executions_channel_settle_tx`
-in migration 039; Gateway strips `X-Malibu-Flop-*` headers from buyer responses
-so buyers never observe proofs, and `GatewayServiceToken` is rejected on
-`bridge-telemetry` to preserve role separation). Non-loopback peers require an
-independently provisioned `MALIBU_FLOP_TELEMETRY_TOKEN`; when unset (single-host
-co-located mode), `withFlopCampaign` enforces BOTH direct unproxied loopback
-(`isDirectLoopbackRequest`) AND `DeriveBridgeTelemetryToken(MALIBU_FLOP_BRIDGE_PROOF_SECRET)`
-(documented as SSRF header hardening rather than an independent factor, never
-disabling the loopback requirement). `schemas/` holds governance/protocol schemas
-and defines no FLOP leaderboard JSON schema (`SPEC-055` is authoritative). `flop-bridge` (`bridge_telemetry_url`) submits proofs via a
-bounded non-blocking background queue (best-effort fire-and-forget on transient
-Coordinator outages, cleanly drained on `Server.Close`, never logging target URLs).
+binding, and `(channel_id, settle_tx)` uniqueness via migration 039's
+`idx_flop_routed_executions_channel_settle_tx`; `GatewayServiceToken` is
+rejected). Remote peers require independent `MALIBU_FLOP_TELEMETRY_TOKEN`;
+single-host mode confines the route strictly to `listen.internal_port`
+(`onGatewayInternalListener`, `404` on buyer/provider ports) with direct
+loopback + derived SSRF bearer. `schemas/` defines no FLOP leaderboard schema
+(`SPEC-055` is authoritative). `flop-bridge` (`bridge_telemetry_url`) submits
+proofs asynchronously (`cap=256`, drained on `Close`, zero raw URL logging).

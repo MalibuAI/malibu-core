@@ -153,19 +153,34 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog)
 	telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
 	proofSecret := strings.TrimSpace(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET"))
+	requireDedicatedInternalListener := false
 	switch {
 	case telemetryToken != "":
 		handler.WithTelemetryServiceToken(telemetryToken)
-	case proofSecret != "":
-		// Single-host co-located mode: DeriveBridgeTelemetryToken shares key material
-		// with MALIBU_FLOP_BRIDGE_PROOF_SECRET, so WithLoopbackTelemetryBearer enforces
-		// the derived bearer for local SSRF hardening WITHOUT disabling isDirectLoopbackRequest.
+	case proofSecret != "" && cfg.Listen.InternalPort > 0:
+		// Single-host co-located mode: confined strictly to the dedicated loopback-only
+		// listen.internal_port (onGatewayInternalListener, never proxied by nginx), with
+		// isDirectLoopbackRequest + derived SSRF bearer + HMAC VerifyBridgeProof.
 		handler.WithLoopbackTelemetryBearer(flop.DeriveBridgeTelemetryToken(proofSecret))
+		requireDedicatedInternalListener = true
 	default:
-		subLog.Warn().Msg("flop bridge telemetry disabled: neither MALIBU_FLOP_TELEMETRY_TOKEN nor MALIBU_FLOP_BRIDGE_PROOF_SECRET is configured; /internal/flop/bridge-telemetry fails closed with 503")
+		requireDedicatedInternalListener = true
+		subLog.Warn().Int("internal_port", cfg.Listen.InternalPort).Msg("flop bridge telemetry disabled: configure MALIBU_FLOP_TELEMETRY_TOKEN or (MALIBU_FLOP_BRIDGE_PROOF_SECRET + listen.internal_port)")
+	}
+	var mounted http.Handler = handler
+	if requireDedicatedInternalListener {
+		mounted = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimPrefix(r.URL.Path, flop.InternalPrefix) == "bridge-telemetry" {
+				if cfg.Listen.InternalPort <= 0 || !onGatewayInternalListener(r) {
+					writeInternalNotFound(w)
+					return
+				}
+			}
+			handler.ServeHTTP(w, r)
+		})
 	}
 	mux := http.NewServeMux()
-	mux.Handle(flop.InternalPrefix, handler)
+	mux.Handle(flop.InternalPrefix, mounted)
 	mux.Handle("/", base)
 	return mux
 }

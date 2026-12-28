@@ -297,6 +297,12 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	if reqID == "" {
 		reqID = DeterministicBridgeTelemetryID(proof.ChannelID, proof.SettleTx)
 	}
+	// Namespace all persisted telemetry request_ids under "bridge:" so a caller-supplied
+	// req.RequestID can never squat on or collide with a paid routed_billing_charges request_id.
+	storeReqID := reqID
+	if !strings.HasPrefix(storeReqID, "bridge:") {
+		storeReqID = "bridge:" + storeReqID
+	}
 
 	modelDisplay := strings.TrimSpace(req.Model)
 	if len(modelDisplay) > 128 {
@@ -355,7 +361,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 	}
 
 	execRec := RoutedExecutionRecord{
-		RequestID:           reqID,
+		RequestID:           storeReqID,
 		HoldID:              "",
 		PubkeyHex:           proof.PubkeyHex,
 		MinerSS58:           proof.MinerSS58,

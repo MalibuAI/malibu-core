@@ -696,10 +696,15 @@ func (s *Service) Refresh(parent context.Context) error {
 		}
 		for i := range payload.Miners {
 			row := &payload.Miners[i]
-			if pm, ok := prevBySS58[row.SS58Address]; ok && pm.RoutedCount > row.RoutedCount {
+			if _, mPub, err := decodeSS58Cached(row.SS58Address); err == nil && optOuts[mPub] {
+				continue
+			}
+			if pm, ok := prevBySS58[row.SS58Address]; ok && (pm.RoutedCount > row.RoutedCount || pm.RoutedGN > row.RoutedGN) {
 				wasCounted := row.ActiveBridge || row.ActiveTier == ActiveTierBridge || row.ActiveTier == ActiveTierNative
 				row.ActiveBridge = row.ActiveBridge || pm.ActiveBridge
-				row.RoutedCount = pm.RoutedCount
+				if pm.RoutedCount > row.RoutedCount {
+					row.RoutedCount = pm.RoutedCount
+				}
 				if pm.RoutedGN > row.RoutedGN {
 					row.RoutedGN = pm.RoutedGN
 				}

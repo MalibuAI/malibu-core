@@ -831,7 +831,13 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 
 	insertTestRoutedCharge(t, billingDB, "hold_mch", resp1.RequestID, "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
 	if mm, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: resp1.RequestID, HoldID: "hold_mch", Proof: mkProof(mCleanHex, mCleanAddr, "diff", 99), Model: "Qwen/Qwen3-14B"}); err != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
-		t.Fatalf("expected Duplicate=true on mismatched same request_id, got %+v err=%v", mm, err)
+		t.Fatalf("expected Duplicate=true on mismatched same bridge: request_id, got %+v err=%v", mm, err)
+	}
+	// Non-"bridge:" telemetry request_id is namespaced under "bridge:" so it can never squat on a paid request_id.
+	wantCode("squat_tel", postTelemetry(http.MethodPost, BridgeTelemetryRequest{RequestID: "req_paid_nosquat", Proof: mkProof(mClean2Hex, mClean2Addr, "sq_a", 11)}), http.StatusOK)
+	insertTestRoutedCharge(t, billingDB, "hold_nosquat", "req_paid_nosquat", "acct_buyer_upg", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 100_000, 0, "completed")
+	if ns, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{RequestID: "req_paid_nosquat", HoldID: "hold_nosquat", Proof: mkProof(mClean2Hex, mClean2Addr, "sq_b", 22), Model: "Qwen/Qwen3-14B"}); err != nil || ns.Duplicate || ns.AwardedPointsMicro != 500*PointsMicroPerPoint {
+		t.Fatalf("expected paid request_id unaffected by telemetry request_id, got %+v err=%v", ns, err)
 	}
 
 	washTransP := mkProof(mClean2Hex, mClean2Addr, "wtr", 12)

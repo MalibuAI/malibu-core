@@ -10,7 +10,7 @@ rpc_url: wss://testnet.flop.network
 # Optional HMAC-SHA256 settlement proof signing and Coordinator directory telemetry
 # (non-blocking; up to 2 attempts [1 retry] on transport/429/5xx before /healthz
 # telemetry_dropped increments). Pair independent MALIBU_FLOP_TELEMETRY_TOKEN on
-# Coordinator's loopback internal_port (8445) with bridge_telemetry_token_env.
+# Coordinator's loopback internal_port (listen.internal_bind_address 127.0.0.1/::1/localhost).
 # bridge_proof_secret_env: MALIBU_FLOP_BRIDGE_PROOF_SECRET
 # bridge_telemetry_url: http://127.0.0.1:8445/internal/flop/bridge-telemetry
 # bridge_telemetry_token_env: MALIBU_FLOP_TELEMETRY_TOKEN

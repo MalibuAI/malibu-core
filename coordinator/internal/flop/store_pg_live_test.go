@@ -181,14 +181,15 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 			r, e := pg.RecordRoutedExecution(ctx, mkRec(id, "h"+id, pubHex, mAddr, "prepaid", "b"+id, 100_000, 40, "0x2p", "0xt2p", now), mkLedger(id), 0, 0, now)
 			if errors.Is(e, ErrProofReplayed) {
 				pRep.Add(1)
-			} else if e == nil && r.UpgradedFromTelemetry {
+			} else if e == nil && !r.Duplicate && r.UpgradedFromTelemetry && r.AwardedPointsMicro == 500*PointsMicroPerPoint {
 				pUpg.Add(1)
 			}
 		}()
 	}
 	pWG.Wait()
-	if pUpg.Load() != 1 || pRep.Load() != 1 {
-		t.Fatalf("2p=%d/%d", pUpg.Load(), pRep.Load())
+	var pLed int
+	if err := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key IN ('active:pa','active:pb') AND points_micro = $1`, 500*PointsMicroPerPoint).Scan(&pLed); err != nil || pUpg.Load() != 1 || pRep.Load() != 1 || pLed != 1 {
+		t.Fatalf("2p=%d/%d/%d/%v", pUpg.Load(), pRep.Load(), pLed, err)
 	}
 	holdTx, err := writerDB.BeginTx(ctx, nil)
 	if err != nil {

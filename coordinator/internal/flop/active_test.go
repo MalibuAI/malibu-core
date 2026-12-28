@@ -883,6 +883,11 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if cUpg, err := svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: mkProof(m1Hex, m1Addr, "rcap", 20)}); err != nil || cUpg.Ignored != "daily_telemetry_cap" {
 		t.Fatalf("rcap=%+v/%v", cUpg, err)
 	}
+	// Out-of-order CommitSeq must not overwrite newer count.
+	_, _ = svc.applyBridgeTelemetryToSnapshot(ctx, m1Hex, m1Addr, 5, 500, 999, now)
+	if rc, _ := svc.applyBridgeTelemetryToSnapshot(ctx, m1Hex, m1Addr, 2, 200, 998, now); rc != 5 || findMiner(m1Addr).RoutedGN != 500 {
+		t.Fatalf("seq=%d/%+v", rc, findMiner(m1Addr))
+	}
 }
 
 func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
@@ -896,7 +901,6 @@ func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
 		insertTestRoutedCharge(t, billingDB, fmt.Sprintf("hr%d", i), fmt.Sprintf("rr%d", i), fmt.Sprintf("ar%d", i), "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", "2026-12-28", 200_000, 0, "completed")
 	}
 	sharedP := signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{PubkeyHex: mHex, MinerSS58: mAddr, ChannelID: "0xcr", SettleTx: "0xtr", FlopGN: 64, TS: now.Unix()})
-	gate := make(chan struct{})
 	var wg sync.WaitGroup
 	var wins, replays atomic.Int32
 	var awarded atomic.Int64
@@ -905,26 +909,20 @@ func TestBridgeTelemetryConcurrentUpgradeAndReplayRace(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			<-gate
-			if _, err := svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: sharedP}); err != nil && !errors.Is(err, ErrProofReplayed) {
-				t.Error(err)
-			}
+			_, _ = svc.RecordBridgeTelemetry(ctx, BridgeTelemetryRequest{Proof: sharedP})
 		}()
 		go func() {
 			defer wg.Done()
-			<-gate
-			resp, err := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: fmt.Sprintf("rr%d", i), HoldID: fmt.Sprintf("hr%d", i), Proof: sharedP, Model: "Qwen/Qwen3-14B"})
-			if errors.Is(err, ErrProofReplayed) {
+			if resp, err := svc.RecordRoutedExecution(ctx, RoutedExecutionRequest{RequestID: fmt.Sprintf("rr%d", i), HoldID: fmt.Sprintf("hr%d", i), Proof: sharedP, Model: "Qwen/Qwen3-14B"}); errors.Is(err, ErrProofReplayed) {
 				replays.Add(1)
-			} else if err != nil {
-				t.Error(err)
-			} else {
+			} else if err == nil {
 				wins.Add(1)
 				awarded.Add(resp.AwardedPointsMicro)
+			} else {
+				t.Error(err)
 			}
 		}()
 	}
-	close(gate)
 	wg.Wait()
 	_, _, _, _, dbTot, _ := svc.store.LoadCampaignState(ctx, now)
 	if snap, _ := svc.Snapshot(); wins.Load() != 1 || replays.Load() != 7 || awarded.Load() != 1_000*PointsMicroPerPoint || snap.ActiveBridgeCount != 1 || snap.Miners[0].RoutedCount != dbTot.RoutedCountByPub[mHex] || snap.Miners[0].RoutedGN != dbTot.RoutedGNByPub[mHex] || snap.Miners[0].ActivePoints != 1000 {

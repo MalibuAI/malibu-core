@@ -145,7 +145,11 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 }
 
 func isStrictLoopbackBindAddr(raw string) bool {
-	ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(trimmed)
 	return err == nil && ip.Unmap().IsLoopback()
 }
 

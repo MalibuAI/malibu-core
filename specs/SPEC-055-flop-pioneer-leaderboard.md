@@ -168,6 +168,8 @@ HMAC-SHA256 `VerifyBridgeProof` (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m` window
 `60s` `executed_at` skew, migration 039 `idx_flop_routed_executions_channel_settle_tx`;
 `GatewayServiceToken` rejected). Production `withFlopCampaign` fails closed (`404`)
 unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback
-`listen.internal_port`. No schema exists under `schemas/` (`SPEC-055` is authoritative).
+`listen.internal_port` (`127.0.0.1`, `::1`, or `localhost`). Neither `schemas/` nor
+`test/` defines a `flop-leaderboard` schema/fixture (`SPEC-055` is authoritative, and
+`CONFORMANCE.json` keeps R001..R005 `pending` while `production_status` is `not-deployed`).
 `flop-bridge` (`bridge_telemetry_url`) sends proofs asynchronously (`cap=256`,
 2-attempt retry; `/healthz` `telemetry_dropped`).

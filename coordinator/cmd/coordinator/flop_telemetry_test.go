@@ -28,6 +28,8 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 	cfg := config.Default()
 	cfg.Auth.GatewayServiceToken = gwKey
 	cfg.Listen.InternalPort, cfg.Listen.InternalBindAddress, cfg.Listen.InternalRoutesOnPublicPorts = 8445, "127.0.0.1", true
+	lhCfg := cfg
+	lhCfg.Listen.InternalBindAddress = "localhost"
 	badCfg := cfg
 	badCfg.Listen.InternalBindAddress = "0.0.0.0"
 
@@ -46,6 +48,7 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 		{indepTok, &cfg, true, "127.0.0.1:1", "203.0.113.10", indepTok, http.StatusNotFound},
 		{indepTok, &cfg, true, "127.0.0.1:1", "", "", http.StatusUnauthorized},
 		{indepTok, &cfg, true, "127.0.0.1:1", "", indepTok, http.StatusBadRequest},
+		{indepTok, &lhCfg, true, "127.0.0.1:1", "", indepTok, http.StatusBadRequest},
 		{indepTok, &badCfg, true, "127.0.0.1:1", "", indepTok, http.StatusNotFound},
 	} {
 		t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", tc.tok)

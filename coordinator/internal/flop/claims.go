@@ -205,7 +205,6 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 			return "", err
 		}
 		// Immediately mark opted-out in live routing weights and evict from cached snapshot.
-		// Leaf s.mu is held only for in-memory slice updates and released once before store I/O.
 		var projCopy *LeaderboardPayload
 		s.mu.Lock()
 		for i := range s.weights {
@@ -218,16 +217,17 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 		}
 		if s.cached != nil {
 			filtered := make([]LeaderboardMiner, 0, len(s.cached.Miners))
-			var removedRow *LeaderboardMiner
+			removed := false
 			for _, m := range s.cached.Miners {
 				if _, mPub, err := decodeSS58Cached(m.SS58Address); err == nil && mPub == pubHex {
-					mCopy := m
-					removedRow = &mCopy
+					removed = true
+					delete(s.lastMinerWriteSeq, m.SS58Address)
+					delete(s.lastMinerCommitSeq, m.SS58Address)
 					continue
 				}
 				filtered = append(filtered, m)
 			}
-			if removedRow != nil {
+			if removed {
 				cp := *s.cached
 				cp.Miners = filtered
 				cp.Summary.OptedOutMiners++
@@ -236,8 +236,6 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				}
 				cp.Summary.ActiveNativeMiners, cp.Summary.ActiveBridgeMiners = recountActiveMiners(cp.Miners)
 				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
-				delete(s.lastMinerWriteSeq, removedRow.SS58Address)
-				delete(s.lastMinerCommitSeq, removedRow.SS58Address)
 				s.cached = &cp
 				projCopy = &cp
 			}

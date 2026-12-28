@@ -64,7 +64,7 @@ def _make_fake_env(compose_path: Path, out_path: Path) -> None:
         elif n == "MALIBU_SUPPORT_WEBHOOK_URL":
             lines.append(f"{n}=https://support.example.com/hook")
         elif n.startswith("MALIBU_SUPPORT_"):
-            lines.append(f"{n}=" + ("a" * 36))
+            lines.append(f"{n}={n.lower()}-" + ("a" * 32))
         elif n in ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY"):
             lines.append(f"{n}={n.lower()}-" + ("k" * 32))
         elif n == "APPATTEST_GUEST_APP_IDS":

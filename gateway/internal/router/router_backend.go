@@ -2312,6 +2312,13 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 	if modelCfg.AllowSpillover && r != nil && hasNonEmptyHeaderValue(r.Header, poolSelectHeader) {
 		return config.RouterBackendModelConfig{}, false, nil
 	}
+	// A hybrid model whose caller opted out of spillover (X-Malibu-Spillover:
+	// false) stays on the local pool even when no provider is online: the
+	// caller sees no_provider_available instead of a routed-lane refusal or an
+	// upstream dispatch.
+	if modelCfg.AllowSpillover && r != nil && !spilloverHeaderAllows(r) {
+		return config.RouterBackendModelConfig{}, false, nil
+	}
 	candidates := make([]string, 0, 2+len(modelCfg.Aliases))
 	seen := make(map[string]struct{}, 2+len(modelCfg.Aliases))
 	addCandidate := func(raw string) {

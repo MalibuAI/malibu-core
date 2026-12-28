@@ -10,21 +10,35 @@ import (
 )
 
 const (
-	// identitySyncRoute records the account's verified GitHub/Google sign-in
-	// links on the coordinator (POST /internal/affiliate/identity) so the
-	// account is eligible for operator grants right after OAuth signup.
+	// identitySyncRoute records the account's verified GitHub, Google and
+	// wallet sign-in links on the coordinator (POST /internal/affiliate/identity)
+	// so the account is eligible for operator grants right after OAuth signup.
 	identitySyncRoute = "identity"
 	// identitySyncInterval spaces repeat syncs for the same account from the
-	// frequently polled /v1/plans/me and /v1/balance reads.
+	// frequently polled /v1/plans/me and /v1/balance reads. A refused sync
+	// (4xx, e.g. a coordinator without the route yet) also waits this long.
 	identitySyncInterval = 6 * time.Hour
+	// identitySyncRetryAfter spaces retries after a transient failure
+	// (lookup error, transport error, 5xx).
+	identitySyncRetryAfter = 5 * time.Minute
+	// identitySyncTimeout bounds one background sync, local lookups included.
+	identitySyncTimeout = 15 * time.Second
 	// identitySyncMaxTracked bounds the per-process dedupe map.
 	identitySyncMaxTracked = 100_000
 )
 
+type identitySyncOutcome int
+
+const (
+	identitySyncOK identitySyncOutcome = iota // recorded, or nothing to record
+	identitySyncTransient
+	identitySyncRefused
+)
+
 // syncAccountIdentityAsync sends the account's verified sign-in links to the
 // coordinator in the background. Without force, an account is synced at most
-// once per identitySyncInterval per process; a failed sync is retried on the
-// next call. It never blocks or fails the caller's request.
+// once per identitySyncInterval per process, and a failed sync is retried no
+// sooner than its backoff. It never blocks or fails the caller's request.
 func (s *Server) syncAccountIdentityAsync(accountID string, force bool) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
@@ -32,61 +46,76 @@ func (s *Server) syncAccountIdentityAsync(accountID string, force bool) {
 	}
 	now := s.now()
 	s.identitySyncMu.Lock()
-	if last, ok := s.identitySyncAt[accountID]; ok && !force && now.Sub(last) < identitySyncInterval {
+	if next, ok := s.identitySyncNext[accountID]; ok && !force && now.Before(next) {
 		s.identitySyncMu.Unlock()
 		return
 	}
-	if s.identitySyncAt == nil || len(s.identitySyncAt) >= identitySyncMaxTracked {
-		s.identitySyncAt = map[string]time.Time{}
+	if s.identitySyncNext == nil {
+		s.identitySyncNext = map[string]time.Time{}
 	}
-	s.identitySyncAt[accountID] = now
+	if len(s.identitySyncNext) >= identitySyncMaxTracked {
+		for id, next := range s.identitySyncNext {
+			if !now.Before(next) {
+				delete(s.identitySyncNext, id)
+			}
+		}
+		if len(s.identitySyncNext) >= identitySyncMaxTracked {
+			s.identitySyncNext = map[string]time.Time{}
+		}
+	}
+	// Marking before the goroutine starts keeps one sync in flight per account.
+	marker := now.Add(identitySyncInterval)
+	s.identitySyncNext[accountID] = marker
 	s.identitySyncMu.Unlock()
 	go func() {
-		if s.syncAccountIdentity(context.Background(), accountID) {
-			return
+		ctx, cancel := context.WithTimeout(context.Background(), identitySyncTimeout)
+		outcome := s.syncAccountIdentity(ctx, accountID)
+		cancel()
+		if outcome == identitySyncTransient {
+			s.identitySyncMu.Lock()
+			if next, ok := s.identitySyncNext[accountID]; ok && next.Equal(marker) {
+				s.identitySyncNext[accountID] = now.Add(identitySyncRetryAfter)
+			}
+			s.identitySyncMu.Unlock()
 		}
-		s.identitySyncMu.Lock()
-		if last, ok := s.identitySyncAt[accountID]; ok && last.Equal(now) {
-			delete(s.identitySyncAt, accountID)
+		if s.identitySyncDone != nil {
+			s.identitySyncDone(accountID)
 		}
-		s.identitySyncMu.Unlock()
 	}()
 }
 
-// syncAccountIdentity reports whether the coordinator recorded the account's
-// links, or whether there was nothing to record (no GitHub or Google sign-in).
-func (s *Server) syncAccountIdentity(ctx context.Context, accountID string) bool {
-	ghID, err := s.lookupGitHubUserIDHeader(ctx, accountID)
+func (s *Server) syncAccountIdentity(ctx context.Context, accountID string) identitySyncOutcome {
+	ids, err := s.lookupCoordinatorIdentity(ctx, accountID, "", "")
 	if err != nil {
 		slog.Warn("account identity sync skipped", "account_id", accountID, "error", err)
-		return false
+		return identitySyncTransient
 	}
-	googleID, err := s.lookupGoogleUserIDHeader(ctx, accountID)
-	if err != nil {
-		slog.Warn("account identity sync skipped", "account_id", accountID, "error", err)
-		return false
-	}
-	if ghID == "" && googleID == "" {
-		return true
+	if ids.empty() {
+		return identitySyncOK
 	}
 	cctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
-	upReq, err := s.buildCoordinatorAccountRequest(cctx, http.MethodPost, affiliateUpstreamPrefix, identitySyncRoute, []byte("{}"), accountID, "", "")
+	upReq, err := s.newCoordinatorAccountRequest(cctx, http.MethodPost, affiliateUpstreamPrefix, identitySyncRoute, "", []byte("{}"), accountID, ids)
 	if err != nil {
 		slog.Warn("account identity sync skipped", "account_id", accountID, "error", err)
-		return false
+		return identitySyncTransient
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	resp, err := s.client.Do(upReq)
 	if err != nil {
 		slog.Warn("account identity sync failed", "account_id", accountID, "error", err)
-		return false
+		return identitySyncTransient
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-	if resp.StatusCode/100 != 2 {
+	switch {
+	case resp.StatusCode/100 == 2:
+		return identitySyncOK
+	case resp.StatusCode/100 == 4:
 		slog.Warn("account identity sync refused", "account_id", accountID, "status", resp.StatusCode)
-		return false
+		return identitySyncRefused
+	default:
+		slog.Warn("account identity sync failed", "account_id", accountID, "status", resp.StatusCode)
+		return identitySyncTransient
 	}
-	return true
 }

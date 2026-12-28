@@ -351,21 +351,42 @@ func (s *Server) buildCoordinatorAccountRequest(ctx context.Context, method, ups
 }
 
 func (s *Server) buildCoordinatorAccountRequestWithQuery(ctx context.Context, method, upstreamPrefix, route, rawQuery string, body []byte, accountID, overrideChain, overrideAddr string) (*http.Request, error) {
-	ghID, err := s.lookupGitHubUserIDHeader(ctx, accountID)
+	ids, err := s.lookupCoordinatorIdentity(ctx, accountID, overrideChain, overrideAddr)
 	if err != nil {
-		return nil, fmt.Errorf("%w: github: %v", errAccountIdentityLookup, err)
+		return nil, err
 	}
-	googleID, err := s.lookupGoogleUserIDHeader(ctx, accountID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: google: %v", errAccountIdentityLookup, err)
+	return s.newCoordinatorAccountRequest(ctx, method, upstreamPrefix, route, rawQuery, body, accountID, ids)
+}
+
+// coordinatorIdentity is the account's verified sign-in identity, as the
+// gateway forwards it to the coordinator's internal account routes.
+type coordinatorIdentity struct {
+	GitHubUserID, GoogleUserID, WalletChain, WalletAddress string
+}
+
+func (ids coordinatorIdentity) empty() bool {
+	return ids.GitHubUserID == "" && ids.GoogleUserID == "" && (ids.WalletChain == "" || ids.WalletAddress == "")
+}
+
+func (s *Server) lookupCoordinatorIdentity(ctx context.Context, accountID, overrideChain, overrideAddr string) (coordinatorIdentity, error) {
+	var ids coordinatorIdentity
+	var err error
+	if ids.GitHubUserID, err = s.lookupGitHubUserIDHeader(ctx, accountID); err != nil {
+		return ids, fmt.Errorf("%w: github: %v", errAccountIdentityLookup, err)
 	}
-	walletChain, walletAddress := overrideChain, overrideAddr
-	if walletChain == "" && walletAddress == "" {
-		walletChain, walletAddress, err = s.lookupWalletIdentityHeaders(ctx, accountID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: wallet: %v", errAccountIdentityLookup, err)
+	if ids.GoogleUserID, err = s.lookupGoogleUserIDHeader(ctx, accountID); err != nil {
+		return ids, fmt.Errorf("%w: google: %v", errAccountIdentityLookup, err)
+	}
+	ids.WalletChain, ids.WalletAddress = overrideChain, overrideAddr
+	if ids.WalletChain == "" && ids.WalletAddress == "" {
+		if ids.WalletChain, ids.WalletAddress, err = s.lookupWalletIdentityHeaders(ctx, accountID); err != nil {
+			return ids, fmt.Errorf("%w: wallet: %v", errAccountIdentityLookup, err)
 		}
 	}
+	return ids, nil
+}
+
+func (s *Server) newCoordinatorAccountRequest(ctx context.Context, method, upstreamPrefix, route, rawQuery string, body []byte, accountID string, ids coordinatorIdentity) (*http.Request, error) {
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + upstreamPrefix + route
 	if rawQuery != "" {
 		target += "?" + rawQuery
@@ -381,15 +402,15 @@ func (s *Server) buildCoordinatorAccountRequestWithQuery(ctx context.Context, me
 	}
 	upReq.Header.Set("Authorization", "Bearer "+bearer)
 	upReq.Header.Set(affiliateAccountHeader, accountID)
-	if ghID != "" {
-		upReq.Header.Set(affiliateGitHubHeader, ghID)
+	if ids.GitHubUserID != "" {
+		upReq.Header.Set(affiliateGitHubHeader, ids.GitHubUserID)
 	}
-	if googleID != "" {
-		upReq.Header.Set(affiliateGoogleHeader, googleID)
+	if ids.GoogleUserID != "" {
+		upReq.Header.Set(affiliateGoogleHeader, ids.GoogleUserID)
 	}
-	if walletChain != "" && walletAddress != "" {
-		upReq.Header.Set(internalWalletChainHeader, walletChain)
-		upReq.Header.Set(internalWalletAddressHeader, walletAddress)
+	if ids.WalletChain != "" && ids.WalletAddress != "" {
+		upReq.Header.Set(internalWalletChainHeader, ids.WalletChain)
+		upReq.Header.Set(internalWalletAddressHeader, ids.WalletAddress)
 	}
 	return upReq, nil
 }

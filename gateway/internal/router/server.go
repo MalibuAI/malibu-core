@@ -148,7 +148,8 @@ type Server struct {
 	programFallbackLimitOnce sync.Once
 	programFallbackLimits    *requestRateLimiter
 	identitySyncMu           sync.Mutex
-	identitySyncAt           map[string]time.Time
+	identitySyncNext         map[string]time.Time
+	identitySyncDone         func(accountID string) // test hook
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex

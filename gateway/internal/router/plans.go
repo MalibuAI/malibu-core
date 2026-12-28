@@ -86,9 +86,6 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if route == "me" {
-		s.syncAccountIdentityAsync(validation.AccountID, false)
-	}
 	if s.plansLimits != nil && rpmLimit > 0 {
 		decision := s.plansLimits.allowPerMinute(validation.AccountID+"|"+route+"|"+method, rpmLimit, s.now())
 		if !decision.Admitted {
@@ -97,6 +94,9 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many plan requests")
 			return
 		}
+	}
+	if route == "me" {
+		s.syncAccountIdentityAsync(validation.AccountID, false)
 	}
 	if route == "unlimited/busy-behavior" && method == http.MethodPut {
 		// Turning on PAYG overflow lets every key of the account spend

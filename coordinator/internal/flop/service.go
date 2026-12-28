@@ -56,10 +56,11 @@ type Service struct {
 	storeMu          sync.RWMutex
 	storeUnavailable bool
 
-	// Lock order: refreshMu -> projMu -> mu.
+	// Lock order: refreshMu -> projMu -> mu (mu is never held when acquiring projMu).
 	mu                       sync.RWMutex
 	refreshMu                sync.Mutex
 	projMu                   sync.Mutex
+	lastPersistedGen         uint64
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
 	writeGen                 uint64
@@ -693,7 +694,6 @@ func (s *Service) Refresh(parent context.Context) error {
 		return fmt.Errorf("persist flop refresh: %w", err)
 	}
 
-	s.projMu.Lock()
 	s.mu.Lock()
 	for addr := range s.lastMinerCommitSeq {
 		if _, mPub, err := decodeSS58Cached(addr); err == nil && optOuts[mPub] {
@@ -740,17 +740,15 @@ func (s *Service) Refresh(parent context.Context) error {
 	if carried {
 		payload.Summary.ActiveNativeMiners, payload.Summary.ActiveBridgeMiners = recountActiveMiners(payload.Miners)
 		payload.ActiveBridgeCount = payload.Summary.ActiveBridgeMiners
+		s.writeGen++
 	}
 	s.cached = payload
 	s.cachedAt = now
 	s.weights = weights
 	s.mu.Unlock()
 	if carried {
-		if err := store.UpdateLeaderboardProjection(ctx, payload, now); err != nil && s.cfg.OnWarning != nil {
-			s.cfg.OnWarning("flop refresh leaderboard projection update failed", err)
-		}
+		s.persistCurrentProjection(ctx, now, "flop refresh leaderboard projection update failed")
 	}
-	s.projMu.Unlock()
 	return nil
 }
 

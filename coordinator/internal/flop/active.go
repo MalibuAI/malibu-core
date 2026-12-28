@@ -386,12 +386,17 @@ func (s *Service) persistCurrentProjection(ctx context.Context, now time.Time, m
 	s.projMu.Lock()
 	defer s.projMu.Unlock()
 	s.mu.RLock()
-	snap := s.cached
+	snap, gen := s.cached, s.writeGen
 	s.mu.RUnlock()
-	if snap != nil {
-		if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, snap, now); err != nil && s.cfg.OnWarning != nil {
-			s.cfg.OnWarning(msg, err)
-		}
+	if snap == nil || (gen > 0 && gen == s.lastPersistedGen) {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := s.resolveStore(pCtx).UpdateLeaderboardProjection(pCtx, snap, now); err == nil {
+		s.lastPersistedGen = gen
+	} else if s.cfg.OnWarning != nil {
+		s.cfg.OnWarning(msg, err)
 	}
 }
 

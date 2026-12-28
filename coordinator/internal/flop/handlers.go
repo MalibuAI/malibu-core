@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,8 +159,12 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
-	if strings.Trim(route, "/") == "bridge-telemetry" {
+	const telPath = InternalPrefix + "bridge-telemetry"
+	if path.Clean(r.URL.Path) == telPath {
+		if r.URL.Path != telPath {
+			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Unknown internal FLOP endpoint")
+			return
+		}
 		if !IsDirectLoopbackRequest(r) {
 			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Loopback peer required")
 			return
@@ -199,6 +204,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	switch {
 	case route == "claim/challenge" && r.Method == http.MethodPost:
 		h.handleChallenge(w, r)

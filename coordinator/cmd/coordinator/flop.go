@@ -161,7 +161,7 @@ func sameSecretConstantTime(a, b string) bool {
 	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
 }
 
-// withFlopCampaign mounts /internal/flop/* (bridge-telemetry fails closed unless independent MALIBU_FLOP_TELEMETRY_TOKEN is set on loopback internal_port).
+// withFlopCampaign mounts /internal/flop/* on Coordinator's internal listener.
 func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, logger zerolog.Logger) http.Handler {
 	if svc == nil || cfg == nil {
 		return base

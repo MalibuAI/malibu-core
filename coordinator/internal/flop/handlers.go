@@ -124,12 +124,13 @@ func (l *keyedTelemetryLimiter) allow(minerKey string, now time.Time) bool {
 
 // Handler serves /internal/flop/* on Coordinator's internal listener.
 type Handler struct {
-	service                   *Service
-	gatewayServiceToken       string
+	service             *Service
+	gatewayServiceToken string
+	logger              zerolog.Logger
+
 	telemetryServiceToken     string
 	allowLoopbackWithoutToken bool
 	telemetryLimiter          *keyedTelemetryLimiter
-	logger                    zerolog.Logger
 }
 
 // NewHandler constructs an HTTP handler for /internal/flop/* (bridge-telemetry fails closed unless configured).
@@ -137,8 +138,9 @@ func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Log
 	return &Handler{
 		service:             service,
 		gatewayServiceToken: gatewayServiceToken,
-		telemetryLimiter:    newKeyedTelemetryLimiter(defaultTelemetryMinerRatePerSec, defaultTelemetryMinerBurst, defaultTelemetryGlobalRatePerSec, defaultTelemetryGlobalBurst),
 		logger:              logger,
+
+		telemetryLimiter: newKeyedTelemetryLimiter(defaultTelemetryMinerRatePerSec, defaultTelemetryMinerBurst, defaultTelemetryGlobalRatePerSec, defaultTelemetryGlobalBurst),
 	}
 }
 
@@ -158,6 +160,10 @@ func decodeSS58Cached(addr string) (uint16, string, error) {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, InternalPrefix)
 	if route == "bridge-telemetry" {
+		if !IsDirectLoopbackRequest(r) {
+			writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Loopback peer required")
+			return
+		}
 		hasAuthorizedBearer := false
 		switch {
 		case h.telemetryServiceToken != "":
@@ -167,10 +173,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			hasAuthorizedBearer = true
 		case h.allowLoopbackWithoutToken:
-			if !IsDirectLoopbackRequest(r) {
-				writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Loopback peer required")
-				return
-			}
 		default:
 			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 			return

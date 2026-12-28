@@ -205,7 +205,7 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 			return "", err
 		}
 		// Immediately mark opted-out in live routing weights and evict from cached snapshot.
-		var projCopy *LeaderboardPayload
+		persisted := false
 		s.mu.Lock()
 		for i := range s.weights {
 			if s.weights[i].PubkeyHex == pubHex {
@@ -235,15 +235,12 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				}
 				cp.Summary.ActiveNativeMiners, cp.Summary.ActiveBridgeMiners = recountActiveMiners(cp.Miners)
 				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
-				s.cached = &cp
-				projCopy = &cp
+				s.cached, persisted = &cp, true
 			}
 		}
 		s.mu.Unlock()
-		if projCopy != nil {
-			if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, projCopy, now); err != nil && s.cfg.OnWarning != nil {
-				s.cfg.OnWarning("flop opt-out leaderboard projection update failed", err)
-			}
+		if persisted {
+			s.persistCurrentProjection(ctx, now, "flop opt-out leaderboard projection update failed")
 		}
 		return StatusOptedOut, nil
 	}

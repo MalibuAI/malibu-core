@@ -31,7 +31,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 }
 ```
 
-**Change log v0.1.2 (2026-12-28):** R003, R005: add proof-verified FLOP bridge directory telemetry (`POST /internal/flop/bridge-telemetry` + `flop-bridge` async reporter `bridge_telemetry_url`) and additive `miners[].{active_bridge, routed_count, routed_gn}` on `GET /v1/stats/flop-leaderboard` (`0` points for non-prepaid traffic, single-upgrade into `POST /internal/flop/routed-execution` on paid settlement).
+**Change log v0.1.2 (2026-12-28):** R003, R005: add proof-verified FLOP bridge directory telemetry (`POST /internal/flop/bridge-telemetry` + `bridge_telemetry_url`) and `miners[].{active_bridge, routed_count, routed_gn}` on `GET /v1/stats/flop-leaderboard` (`0` points; upgrades into `routed-execution` on paid settlement).
 
 **Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1i) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events; run it after the coordinator deploy, because an older coordinator still writes them. Traffic of a closed buyer account earns no active-track points.
 
@@ -164,12 +164,11 @@ third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 `POST /internal/flop/bridge-telemetry` enforces a 4 KiB strict-JSON limit,
 pre-verify + per-miner O(1)-ring rate limits, `"bridge:"` `request_id`s,
 `FlopGN <= 50,000`/proof + `5,000` rows & `2,500,000` GN/miner/day, and
-HMAC-SHA256 `VerifyBridgeProof` (`MALIBU_FLOP_BRIDGE_PROOF_SECRET`, `15m` window,
-`60s` `executed_at` skew, migration 039 `idx_flop_routed_executions_channel_settle_tx`;
-`GatewayServiceToken` rejected). Production `withFlopCampaign` fails closed (`404`)
-unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback
-`listen.internal_port` (`127.0.0.1`, `::1`, or `localhost`). Neither `schemas/` nor
-`test/` defines a `flop-leaderboard` schema/fixture (`SPEC-055` is authoritative, and
-`CONFORMANCE.json` keeps R001..R005 `pending` while `production_status` is `not-deployed`).
-`flop-bridge` (`bridge_telemetry_url`) sends proofs asynchronously (`cap=256`,
-2-attempt retry; `/healthz` `telemetry_dropped`).
+HMAC-SHA256 `VerifyBridgeProof` (`15m` window, `60s` `executed_at` skew,
+migration 039 `idx_flop_routed_executions_channel_settle_tx`; `GatewayServiceToken`
+rejected). Production `withFlopCampaign` fails closed (`404`) unless independent
+`MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback `listen.internal_port`
+(`127.0.0.1`/`::1`/`localhost`). Neither `schemas/` nor `test/` defines a
+`flop-leaderboard` schema/fixture (`SPEC-055` is authoritative; `CONFORMANCE.json`
+keeps R001..R005 `pending` while `not-deployed`). `flop-bridge` (`bridge_telemetry_url`)
+sends proofs asynchronously (`cap=256`, 2-attempt retry; `/healthz` `telemetry_dropped`).

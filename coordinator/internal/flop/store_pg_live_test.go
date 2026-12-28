@@ -85,7 +85,6 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	var wins, replays atomic.Int32
 	var awarded atomic.Int64
 	for i := 0; i < 6; i++ {
-		i := i
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -94,11 +93,11 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 				t.Error(e)
 			}
 		}()
-		go func() {
+		go func(k int) {
 			defer wg.Done()
 			<-gate
-			id := fmt.Sprintf("rl%d", i)
-			r, e := pg.RecordRoutedExecution(ctx, mkRec(id, fmt.Sprintf("hl%d", i), pubHex, mAddr, "prepaid", fmt.Sprintf("b%d", i), 100_000, 75.5, "0xcl", "0xtl", now), mkLedger(id), MaxSingleBuyerMinerDailyMicro, ConcentrationBypassMinDistinctBuyers, now)
+			id := fmt.Sprintf("rl%d", k)
+			r, e := pg.RecordRoutedExecution(ctx, mkRec(id, fmt.Sprintf("hl%d", k), pubHex, mAddr, "prepaid", fmt.Sprintf("b%d", k), 100_000, 75.5, "0xcl", "0xtl", now), mkLedger(id), MaxSingleBuyerMinerDailyMicro, ConcentrationBypassMinDistinctBuyers, now)
 			if errors.Is(e, ErrProofReplayed) {
 				replays.Add(1)
 			} else if e != nil {
@@ -107,7 +106,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 				wins.Add(1)
 				awarded.Add(r.AwardedPointsMicro)
 			}
-		}()
+		}(i)
 	}
 	close(gate)
 	wg.Wait()
@@ -139,12 +138,11 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	var winSeq uint64
 	var chMu sync.Mutex
 	for i := 0; i < 4; i++ {
-		i := i
 		capWG.Add(1)
-		go func() {
+		go func(k int) {
 			defer capWG.Done()
 			<-capGate
-			ch, tx := fmt.Sprintf("0xc%d", i), fmt.Sprintf("0xt%d", i)
+			ch, tx := fmt.Sprintf("0xc%d", k), fmt.Sprintf("0xt%d", k)
 			cr, ce := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID(ch, tx), "", m2Hex, m2Addr, FundingBridgeTelemetry, "", 0, 1_500_000, ch, tx, now), nil, 0, 0, now)
 			if ce != nil {
 				t.Error(ce)
@@ -156,7 +154,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 				winCh, winTx, winSeq = ch, tx, cr.MinerCommitSeq
 				chMu.Unlock()
 			}
-		}()
+		}(i)
 	}
 	close(capGate)
 	capWG.Wait()
@@ -175,9 +173,8 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	var pWG sync.WaitGroup
 	var pUpg, pRep atomic.Int32
 	for _, id := range []string{"pa", "pb"} {
-		id := id
 		pWG.Add(1)
-		go func() {
+		go func(id string) {
 			defer pWG.Done()
 			r, e := pg.RecordRoutedExecution(ctx, mkRec(id, "h"+id, pubHex, mAddr, "prepaid", "b"+id, 100_000, 40, "0x2p", "0xt2p", now), mkLedger(id), 0, 0, now)
 			if errors.Is(e, ErrProofReplayed) {
@@ -185,7 +182,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 			} else if e == nil && !r.Duplicate && r.UpgradedFromTelemetry && r.AwardedPointsMicro == 500*PointsMicroPerPoint {
 				pUpg.Add(1)
 			}
-		}()
+		}(id)
 	}
 	pWG.Wait()
 	var pLed int

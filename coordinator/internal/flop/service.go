@@ -57,10 +57,12 @@ type Service struct {
 	storeUnavailable bool
 
 	mu sync.RWMutex
-	// Lock hierarchy: refreshMu (Refresh only) -> mu (leaf RWMutex, never held across I/O).
+	// Lock hierarchy: refreshMu (Refresh only) -> projMu (projection I/O) -> mu (leaf RWMutex, never held across I/O).
 	refreshMu                sync.Mutex
+	projMu                   sync.Mutex
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
+	writeGen                 uint64
 	lastMinerCommitSeq       map[string]uint64
 	weights                  []RoutingWeightEntry
 	lastGoodFirstset         *CatalogSnapshot
@@ -118,10 +120,11 @@ func NewService(cfg Config) *Service {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
-		cfg:                cfg,
-		store:              cfg.Store,
-		storeUnavailable:   cfg.StoreUnavailable,
-		now:                cfg.Now,
+		cfg:              cfg,
+		store:            cfg.Store,
+		storeUnavailable: cfg.StoreUnavailable,
+		now:              cfg.Now,
+
 		lastMinerCommitSeq: make(map[string]uint64),
 	}
 }
@@ -471,6 +474,10 @@ func (s *Service) Refresh(parent context.Context) error {
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
+	s.mu.RLock()
+	genBefore := s.writeGen
+	s.mu.RUnlock()
+
 	store, _ := s.currentStore(ctx, false)
 	claims, optOuts, existingDaily, historyDays, totals, err := store.LoadCampaignState(ctx, epochDay)
 	if err != nil {
@@ -682,13 +689,20 @@ func (s *Service) Refresh(parent context.Context) error {
 		}
 	}
 
+	s.projMu.Lock()
 	if err := store.PersistRefresh(ctx, upserts, dailyUpdates, newLedger, payload, now); err != nil {
+		s.projMu.Unlock()
 		return fmt.Errorf("persist flop refresh: %w", err)
 	}
 
 	s.mu.Lock()
+	for addr := range s.lastMinerCommitSeq {
+		if _, mPub, err := decodeSS58Cached(addr); err == nil && optOuts[mPub] {
+			delete(s.lastMinerCommitSeq, addr)
+		}
+	}
 	var prevBySS58 map[string]LeaderboardMiner
-	if s.cached != nil {
+	if s.cached != nil && s.writeGen > genBefore {
 		prevBySS58 = make(map[string]LeaderboardMiner, len(s.cached.Miners))
 		for _, pm := range s.cached.Miners {
 			prevBySS58[pm.SS58Address] = pm
@@ -718,6 +732,10 @@ func (s *Service) Refresh(parent context.Context) error {
 	s.cachedAt = now
 	s.weights = weights
 	s.mu.Unlock()
+	if carried {
+		_ = store.UpdateLeaderboardProjection(ctx, payload, now)
+	}
+	s.projMu.Unlock()
 	return nil
 }
 

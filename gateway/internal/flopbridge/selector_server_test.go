@@ -2636,20 +2636,20 @@ func TestConfigBridgeTelemetryURLValidation(t *testing.T) {
 	missing := base
 	missing.BridgeTelemetryURL = "http://127.0.0.1:8445/internal/flop/bridge-telemetry"
 	if err := missing.Validate(); err == nil || !strings.Contains(err.Error(), "bridge_proof_secret") {
-		t.Fatalf("expected bridge_proof_secret error, got %v", err)
+		t.Fatalf("want secret err: %v", err)
 	}
-	for _, bad := range []string{"http://10.0.0.5:8445/x", "http://coord.example.invalid/x", "https://u:p@coord.example.invalid/x", "https://coord.example.invalid/x#f"} {
+	for _, u := range []string{"http://10.0.0.5:8445/x", "http://c.example.invalid/x", "https://u:p@c.example.invalid/x", "https://c.example.invalid/x#f"} {
 		cfg := base
-		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "proof-secret", bad
+		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "s", u
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "bridge_telemetry_url") {
-			t.Fatalf("bad=%q: %v", bad, err)
+			t.Fatalf("bad=%q: %v", u, err)
 		}
 	}
-	for _, good := range []string{"http://127.0.0.1:8445/x", "http://localhost:8445/x", "http://[::1]:8445/x", "https://coord.example.invalid/x"} {
+	for _, u := range []string{"http://127.0.0.1:8445/x", "http://localhost:8445/x", "http://[::1]:8445/x", "https://c.example.invalid/x"} {
 		cfg := base
-		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "proof-secret", good
+		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "s", u
 		if err := cfg.Validate(); err != nil {
-			t.Fatalf("good=%q: %v", good, err)
+			t.Fatalf("good=%q: %v", u, err)
 		}
 	}
 }
@@ -2674,12 +2674,12 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 	telSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-gate
 		if retryOnce.CompareAndSwap(false, true) {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.WriteHeader(503)
 			return
 		}
 		var ev bridgeTelemetryEvent
-		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&ev) != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&ev) != nil {
+			w.WriteHeader(400)
 			return
 		}
 		mu.Lock()

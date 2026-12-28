@@ -391,6 +391,20 @@ func findSnapshotMinerIdx(miners []LeaderboardMiner, pubkeyHex, ss58Addr string)
 	return -1
 }
 
+func (s *Service) persistCurrentProjection(ctx context.Context, now time.Time, warnMsg string) {
+	s.projMu.Lock()
+	defer s.projMu.Unlock()
+	s.mu.RLock()
+	snap := s.cached
+	s.mu.RUnlock()
+	if snap == nil {
+		return
+	}
+	if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, snap, now); err != nil && s.cfg.OnWarning != nil {
+		s.cfg.OnWarning(warnMsg, err)
+	}
+}
+
 func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, totalCount int64, totalGN float64, commitSeq uint64, now time.Time) (int64, bool) {
 	s.mu.Lock()
 	if s.cached == nil {
@@ -410,6 +424,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 		s.lastMinerCommitSeq[row.SS58Address] = commitSeq
 		row.RoutedCount, row.RoutedGN = totalCount, math.Round(totalGN)
 		row.ActiveBridge = totalCount > 0 || row.ActiveMicro > 0
+		s.writeGen++
 	}
 	routedCount := row.RoutedCount
 	updated := *prev
@@ -420,9 +435,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	s.cached, s.cachedAt = &updated, now.UTC()
 	s.mu.Unlock()
 
-	if err := s.resolveStore(ctx).UpdateLeaderboardProjection(ctx, &updated, now); err != nil && s.cfg.OnWarning != nil {
-		s.cfg.OnWarning("flop bridge telemetry leaderboard projection update failed", err)
-	}
+	s.persistCurrentProjection(ctx, now, "flop bridge telemetry leaderboard projection update failed")
 	return routedCount, true
 }
 
@@ -459,6 +472,7 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 		row.RoutedCount = totalRoutedCount
 		row.RoutedGN = math.Round(totalRoutedGN)
 		row.ActiveBridge = totalRoutedCount > 0
+		s.writeGen++
 	}
 	row.ActiveMicro += awardedMicro
 	row.TotalMicro = row.PassiveMicro + row.ActiveMicro
@@ -529,10 +543,7 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
 
-	store := s.resolveStore(ctx)
-	if err := store.UpdateLeaderboardProjection(ctx, &updated, now); err != nil && s.cfg.OnWarning != nil {
-		s.cfg.OnWarning("flop active leaderboard projection update failed", err)
-	}
+	s.persistCurrentProjection(ctx, now, "flop active leaderboard projection update failed")
 }
 
 type routedBillingFact struct {

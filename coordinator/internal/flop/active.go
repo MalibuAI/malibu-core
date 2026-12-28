@@ -364,8 +364,6 @@ func sha256Hex(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// recountActiveMiners derives ActiveNativeMiners and ActiveBridgeMiners directly
-// from the final leaderboard rows so summary counters never drift or double-count.
 func recountActiveMiners(miners []LeaderboardMiner) (nativeCount, bridgeCount int) {
 	for i := range miners {
 		if miners[i].ActiveTier == ActiveTierNative {
@@ -377,6 +375,18 @@ func recountActiveMiners(miners []LeaderboardMiner) (nativeCount, bridgeCount in
 	return nativeCount, bridgeCount
 }
 
+func findSnapshotMinerIdx(miners []LeaderboardMiner, pubkeyHex, ss58Addr string) int {
+	for i := range miners {
+		if _, mPub, err := decodeSS58Cached(miners[i].SS58Address); err == nil && mPub == pubkeyHex {
+			return i
+		}
+		if miners[i].SS58Address == ss58Addr {
+			return i
+		}
+	}
+	return -1
+}
+
 func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, totalRoutedCount int64, totalRoutedGN float64, now time.Time) (int64, bool) {
 	s.mu.Lock()
 	if s.cached == nil {
@@ -384,17 +394,7 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 		return 0, false
 	}
 	prev := s.cached
-	idx := -1
-	for i := range prev.Miners {
-		if _, mPub, err := decodeSS58Cached(prev.Miners[i].SS58Address); err == nil && mPub == pubkeyHex {
-			idx = i
-			break
-		}
-		if prev.Miners[i].SS58Address == ss58Addr {
-			idx = i
-			break
-		}
-	}
+	idx := findSnapshotMinerIdx(prev.Miners, pubkeyHex, ss58Addr)
 	if idx < 0 {
 		s.mu.Unlock()
 		return 0, false
@@ -421,6 +421,8 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	updated.Summary = summary
 	updated.ActiveBridgeCount = summary.ActiveBridgeMiners
 
+	s.snapWriteSeq++
+	s.lastMinerWriteSeq[row.SS58Address] = s.snapWriteSeq
 	s.cached = &updated
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()
@@ -446,18 +448,7 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	prev := s.cached
 	miners := make([]LeaderboardMiner, len(prev.Miners))
 	copy(miners, prev.Miners)
-
-	idx := -1
-	for i := range miners {
-		if _, mPub, err := decodeSS58Cached(miners[i].SS58Address); err == nil && mPub == pubkeyHex {
-			idx = i
-			break
-		}
-		if miners[i].SS58Address == ss58Addr {
-			idx = i
-			break
-		}
-	}
+	idx := findSnapshotMinerIdx(miners, pubkeyHex, ss58Addr)
 	if idx < 0 {
 		s.mu.Unlock()
 		return
@@ -543,6 +534,8 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	updated.Race = race
 	updated.ActiveBridgeCount = summary.ActiveBridgeMiners
 
+	s.snapWriteSeq++
+	s.lastMinerWriteSeq[targetSS58] = s.snapWriteSeq
 	s.cached = &updated
 	s.cachedAt = now.UTC()
 	s.mu.Unlock()

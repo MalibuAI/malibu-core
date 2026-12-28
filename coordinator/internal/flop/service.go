@@ -57,12 +57,12 @@ type Service struct {
 	storeUnavailable bool
 
 	mu sync.RWMutex
-	// Lock hierarchy (never hold s.mu across DB/network I/O):
-	//   - refreshMu: serializes Refresh() cycles only.
-	//   - mu:        leaf RWMutex guarding in-memory s.cached / s.weights / lastGood*.
+	// Lock hierarchy: refreshMu (Refresh only) -> mu (leaf RWMutex, never held across I/O).
 	refreshMu                sync.Mutex
 	cached                   *LeaderboardPayload
 	cachedAt                 time.Time
+	snapWriteSeq             uint64
+	lastMinerWriteSeq        map[string]uint64
 	weights                  []RoutingWeightEntry
 	lastGoodFirstset         *CatalogSnapshot
 	lastGoodFirstsetAt       time.Time
@@ -119,10 +119,11 @@ func NewService(cfg Config) *Service {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
-		cfg:              cfg,
-		store:            cfg.Store,
-		storeUnavailable: cfg.StoreUnavailable,
-		now:              cfg.Now,
+		cfg:               cfg,
+		store:             cfg.Store,
+		storeUnavailable:  cfg.StoreUnavailable,
+		now:               cfg.Now,
+		lastMinerWriteSeq: make(map[string]uint64),
 	}
 }
 
@@ -471,6 +472,10 @@ func (s *Service) Refresh(parent context.Context) error {
 	epochDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	epochDayStr := epochDay.Format("2006-01-02")
 
+	s.mu.RLock()
+	loadSeq := s.snapWriteSeq
+	s.mu.RUnlock()
+
 	store, _ := s.currentStore(ctx, false)
 	claims, optOuts, existingDaily, historyDays, totals, err := store.LoadCampaignState(ctx, epochDay)
 	if err != nil {
@@ -687,19 +692,19 @@ func (s *Service) Refresh(parent context.Context) error {
 	}
 
 	s.mu.Lock()
-	if s.cached != nil {
-		// Monotonically carry forward any telemetry/execution counts committed concurrently
-		// in s.cached between LoadCampaignState and publish so Refresh never regresses counts.
+	if s.cached != nil && s.snapWriteSeq > loadSeq {
 		prevBySS58 := make(map[string]LeaderboardMiner, len(s.cached.Miners))
 		for _, pm := range s.cached.Miners {
-			prevBySS58[pm.SS58Address] = pm
+			if s.lastMinerWriteSeq[pm.SS58Address] > loadSeq {
+				prevBySS58[pm.SS58Address] = pm
+			}
 		}
 		for i := range payload.Miners {
 			row := &payload.Miners[i]
 			if _, mPub, err := decodeSS58Cached(row.SS58Address); err == nil && optOuts[mPub] {
 				continue
 			}
-			if pm, ok := prevBySS58[row.SS58Address]; ok && (pm.ActiveBridge || pm.RoutedCount > row.RoutedCount || pm.RoutedGN > row.RoutedGN) {
+			if pm, ok := prevBySS58[row.SS58Address]; ok {
 				row.ActiveBridge = row.ActiveBridge || pm.ActiveBridge
 				if pm.RoutedCount > row.RoutedCount {
 					row.RoutedCount = pm.RoutedCount

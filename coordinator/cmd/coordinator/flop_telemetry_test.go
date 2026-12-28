@@ -46,30 +46,29 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 	}
 
 	t.Setenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET", proofKey)
-	t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", "")
-	t.Setenv("MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK", "")
-	if got := call(&cfg, true, ""); got != http.StatusNotFound {
-		t.Fatalf("expected default fail-closed 404, got %d", got)
-	}
-	t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", proofKey)
-	if got := call(&cfg, true, proofKey); got != http.StatusNotFound {
-		t.Fatalf("expected 404 when telemetry token reuses proof secret, got %d", got)
-	}
-	t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", indepTok)
-	if got := call(&cfg, true, indepTok); got != http.StatusBadRequest {
-		t.Fatalf("expected independent token to reach proof validation (400), got %d", got)
-	}
-	t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", "")
-	t.Setenv("MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK", "true")
-	if got := call(&cfg, false, ""); got != http.StatusNotFound {
-		t.Fatalf("public surface must return 404 despite Host/RemoteAddr spoofing, got %d", got)
+	for _, tc := range []struct {
+		tok, optIn string
+		c          *config.Config
+		internal   bool
+		bearer     string
+		want       int
+	}{
+		{"", "", &cfg, true, "", http.StatusNotFound},
+		{proofKey, "", &cfg, true, proofKey, http.StatusNotFound},
+		{indepTok, "", &cfg, false, indepTok, http.StatusNotFound},
+		{indepTok, "", &cfg, true, indepTok, http.StatusBadRequest},
+		{"", "true", &cfg, false, "", http.StatusNotFound},
+		{"", "true", &cfg, true, "", http.StatusUnauthorized},
+	} {
+		t.Setenv("MALIBU_FLOP_TELEMETRY_TOKEN", tc.tok)
+		t.Setenv("MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK", tc.optIn)
+		if got := call(tc.c, tc.internal, tc.bearer); got != tc.want {
+			t.Fatalf("tok=%q optIn=%q internal=%t: got %d, want %d", tc.tok, tc.optIn, tc.internal, got, tc.want)
+		}
 	}
 	badCfg := cfg
 	badCfg.Listen.InternalBindAddress = "0.0.0.0"
 	if got := call(&badCfg, true, ""); got != http.StatusNotFound {
-		t.Fatalf("non-loopback InternalBindAddress must return 404, got %d", got)
-	}
-	if got := call(&cfg, true, ""); got != http.StatusUnauthorized {
-		t.Fatalf("expected dedicated internal listener opt-in to reach proof check (401), got %d", got)
+		t.Fatalf("non-loopback bind must return 404, got %d", got)
 	}
 }

@@ -172,21 +172,19 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	loopbackInternalReady := cfg.Listen.InternalPort > 0 && isStrictLoopbackBindAddr(cfg.Listen.InternalBindAddress)
 
 	telemetryEnabled := false
-	requireDedicatedInternalListener := false
 	switch {
-	case telemetryToken != "" && proofSecret != "" && !sameSecretConstantTime(telemetryToken, proofSecret) && !sameSecretConstantTime(telemetryToken, cfg.Auth.GatewayServiceToken):
+	case telemetryToken != "" && proofSecret != "" && loopbackInternalReady && !sameSecretConstantTime(telemetryToken, proofSecret) && !sameSecretConstantTime(telemetryToken, cfg.Auth.GatewayServiceToken):
 		handler.WithTelemetryServiceToken(telemetryToken)
 		telemetryEnabled = true
 	case telemetryToken == "" && allowLoopbackOptIn && proofSecret != "" && loopbackInternalReady:
 		telemetryEnabled = true
-		requireDedicatedInternalListener = true
 	default:
-		subLog.Warn().Bool("independent_token_set", telemetryToken != "").Bool("loopback_opt_in", allowLoopbackOptIn).Msg("flop bridge telemetry route disabled (fail-closed): set independent MALIBU_FLOP_TELEMETRY_TOKEN or explicit MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK=true on loopback listen.internal_port")
+		subLog.Warn().Bool("independent_token_set", telemetryToken != "").Bool("loopback_opt_in", allowLoopbackOptIn).Bool("internal_loopback", loopbackInternalReady).Msg("flop bridge telemetry route disabled (fail-closed): set independent MALIBU_FLOP_TELEMETRY_TOKEN or explicit MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK=true on loopback listen.internal_port")
 	}
 
 	mounted := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimPrefix(r.URL.Path, flop.InternalPrefix) == "bridge-telemetry" {
-			if !telemetryEnabled || (requireDedicatedInternalListener && !onGatewayInternalListener(r)) {
+			if !telemetryEnabled || !onGatewayInternalListener(r) {
 				writeInternalNotFound(w)
 				return
 			}

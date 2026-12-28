@@ -236,6 +236,7 @@ func (s *Service) OptOutOrReenroll(ctx context.Context, req OptOutRequest) (stri
 				}
 				cp.Summary.ActiveNativeMiners, cp.Summary.ActiveBridgeMiners = recountActiveMiners(cp.Miners)
 				cp.ActiveBridgeCount = cp.Summary.ActiveBridgeMiners
+				delete(s.lastMinerWriteSeq, removedRow.SS58Address)
 				s.cached = &cp
 				projCopy = &cp
 			}

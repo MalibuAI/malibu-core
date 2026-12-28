@@ -2630,34 +2630,24 @@ func TestServerPrewarmerLifecycleCapsAndFailover(t *testing.T) {
 
 func TestConfigBridgeTelemetryURLValidation(t *testing.T) {
 	base := DefaultConfig()
-	base.APIKey, base.Wallet = "bridge-key", WalletConfig{URI: "//Alice"}
+	base.APIKey, base.Wallet, base.Runner.AllowLoopbackMiners = "bridge-key", WalletConfig{URI: "//Alice"}, false
 	base.ApplyDefaults()
 
 	missing := base
-	missing.BridgeTelemetryURL, missing.BridgeProofSecret = "http://127.0.0.1:8083/internal/flop/bridge-telemetry", ""
+	missing.BridgeTelemetryURL = "http://127.0.0.1:8445/internal/flop/bridge-telemetry"
 	if err := missing.Validate(); err == nil || !strings.Contains(err.Error(), "bridge_proof_secret") {
 		t.Fatalf("expected bridge_proof_secret error, got %v", err)
 	}
-	for _, bad := range []string{
-		"http://10.0.0.5:8083/internal/flop/bridge-telemetry",
-		"http://coordinator.example.invalid/internal/flop/bridge-telemetry",
-		"https://user:pass@coordinator.example.invalid/internal/flop/bridge-telemetry",
-		"https://coordinator.example.invalid/internal/flop/bridge-telemetry#frag",
-	} {
+	for _, bad := range []string{"http://10.0.0.5:8445/internal/flop/bridge-telemetry", "http://coord.example.invalid/x", "https://u:p@coord.example.invalid/x", "https://coord.example.invalid/x#f"} {
 		cfg := base
 		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "proof-secret", bad
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "bridge_telemetry_url") {
 			t.Fatalf("expected error for %q, got %v", bad, err)
 		}
 	}
-	for _, good := range []string{
-		"http://127.0.0.1:8083/internal/flop/bridge-telemetry",
-		"http://localhost:8083/internal/flop/bridge-telemetry",
-		"http://[::1]:8083/internal/flop/bridge-telemetry",
-		"https://coordinator.example.invalid/internal/flop/bridge-telemetry",
-	} {
+	for _, good := range []string{"http://127.0.0.1:8445/x", "http://localhost:8445/x", "http://[::1]:8445/x", "https://coord.example.invalid/x"} {
 		cfg := base
-		cfg.Runner.AllowLoopbackMiners, cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = false, "proof-secret", good
+		cfg.BridgeProofSecret, cfg.BridgeTelemetryURL = "proof-secret", good
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("expected %q valid, got %v", good, err)
 		}
@@ -2665,6 +2655,9 @@ func TestConfigBridgeTelemetryURLValidation(t *testing.T) {
 }
 
 func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
+	if got := DeterministicBridgeTelemetryID("0xch_golden_v1", "0xtx_golden_v1"); got != "bridge:73fbacfdbe668473a0d981f3e4f1cbcd" {
+		t.Fatalf("DeterministicBridgeTelemetryID golden mismatch: %q", got)
+	}
 	minerAddr, minerPub := syntheticSS58(t, 42, 91)
 	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"offer": map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"}, "minerSignature": "0x01"})
@@ -2683,10 +2676,15 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		mu             sync.Mutex
 		received       []bridgeTelemetryEvent
 		sawUA, sawAuth string
+		transientOnce  atomic.Bool
 	)
 	telemetryGate := make(chan struct{})
 	telemetrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-telemetryGate
+		if transientOnce.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		var ev bridgeTelemetryEvent
 		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&ev) != nil {
 			w.WriteHeader(http.StatusBadRequest)

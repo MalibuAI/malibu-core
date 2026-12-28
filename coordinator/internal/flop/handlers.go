@@ -20,14 +20,16 @@ import (
 )
 
 const (
-	InternalPrefix                   = "/internal/flop/"
-	maxBodyBytes                     = 16 << 10
-	maxTelemetryBodyBytes            = 4 << 10
-	defaultTelemetryMinerRatePerSec  = 5.0
-	defaultTelemetryMinerBurst       = 25.0
-	defaultTelemetryGlobalRatePerSec = 25.0
-	defaultTelemetryGlobalBurst      = 75.0
-	maxTelemetryMinerBuckets         = 2048
+	InternalPrefix                      = "/internal/flop/"
+	maxBodyBytes                        = 16 << 10
+	maxTelemetryBodyBytes               = 4 << 10
+	defaultTelemetryMinerRatePerSec     = 5.0
+	defaultTelemetryMinerBurst          = 25.0
+	defaultTelemetryGlobalRatePerSec    = 25.0
+	defaultTelemetryGlobalBurst         = 75.0
+	defaultTelemetryPreverifyRatePerSec = 50.0
+	defaultTelemetryPreverifyBurst      = 100.0
+	maxTelemetryMinerBuckets            = 2048
 )
 
 type tokenBucketState struct {
@@ -36,27 +38,45 @@ type tokenBucketState struct {
 }
 
 type keyedTelemetryLimiter struct {
-	mu          sync.Mutex
-	minerRate   float64
-	minerBurst  float64
-	globalRate  float64
-	globalBurst float64
-	global      tokenBucketState
-	globalInit  bool
-	byMiner     map[string]tokenBucketState
-	ring        [maxTelemetryMinerBuckets]string
-	ringCursor  int
-	ringFilled  bool
+	mu             sync.Mutex
+	minerRate      float64
+	minerBurst     float64
+	globalRate     float64
+	globalBurst    float64
+	preverifyRate  float64
+	preverifyBurst float64
+	global         tokenBucketState
+	globalInit     bool
+	preverify      tokenBucketState
+	preverifyInit  bool
+	byMiner        map[string]tokenBucketState
+	ring           [maxTelemetryMinerBuckets]string
+	ringCursor     int
+	ringFilled     bool
 }
 
 func newKeyedTelemetryLimiter(minerRate, minerBurst, globalRate, globalBurst float64) *keyedTelemetryLimiter {
 	return &keyedTelemetryLimiter{
-		minerRate:   minerRate,
-		minerBurst:  minerBurst,
-		globalRate:  globalRate,
-		globalBurst: globalBurst,
-		byMiner:     make(map[string]tokenBucketState),
+		minerRate:      minerRate,
+		minerBurst:     minerBurst,
+		globalRate:     globalRate,
+		globalBurst:    globalBurst,
+		preverifyRate:  defaultTelemetryPreverifyRatePerSec,
+		preverifyBurst: defaultTelemetryPreverifyBurst,
+		byMiner:        make(map[string]tokenBucketState),
 	}
+}
+
+func (l *keyedTelemetryLimiter) allowPreverify(now time.Time) bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	next, ok := advanceBucket(l.preverify, l.preverifyInit, l.preverifyRate, l.preverifyBurst, now)
+	l.preverify = next
+	l.preverifyInit = true
+	return ok
 }
 
 func advanceBucket(st tokenBucketState, init bool, rate, burst float64, now time.Time) (tokenBucketState, bool) {
@@ -328,11 +348,15 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 }
 
 func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, hasAuthorizedBearer bool) {
+	now := h.service.now().UTC()
+	if h.telemetryLimiter != nil && !h.telemetryLimiter.allowPreverify(now) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Bridge telemetry pre-verification rate limit exceeded")
+		return
+	}
 	var req BridgeTelemetryRequest
 	if !decodeStrictJSONBody(w, r, maxTelemetryBodyBytes, &req) {
 		return
 	}
-	now := h.service.now().UTC()
 	proof, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, now)
 	if err != nil {
 		if !hasAuthorizedBearer && errors.Is(err, ErrInvalidProof) {
@@ -404,13 +428,9 @@ func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, limit int64, d
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON payload")
-		return false
-	}
 	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid trailing JSON data")
+	if dec.Decode(dst) != nil || !errors.Is(dec.Decode(&trailing), io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON payload")
 		return false
 	}
 	return true

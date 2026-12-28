@@ -26,9 +26,17 @@ const (
 
 	bridgeTelemetryQueueCapacity = 256
 	bridgeTelemetryWorkerCount   = 2
+	bridgeTelemetryMaxAttempts   = 2
+	bridgeTelemetryRetryBackoff  = 100 * time.Millisecond
 	bridgeTelemetrySubmitTimeout = 5 * time.Second
 	bridgeTelemetryDrainTimeout  = 5 * time.Second
 )
+
+// DeterministicBridgeTelemetryID computes `"bridge:" + sha256(channelID + "\x00" + settleTx)[:32]`.
+func DeterministicBridgeTelemetryID(channelID, settleTx string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(channelID) + "\x00" + strings.TrimSpace(settleTx)))
+	return "bridge:" + hex.EncodeToString(sum[:])[:32]
+}
 
 type bridgeTelemetryEvent struct {
 	RequestID  string `json:"request_id"`
@@ -222,11 +230,6 @@ func (s *Server) Close(ctx context.Context) error {
 	return nil
 }
 
-// enqueueBridgeTelemetry queues a signed settlement proof for best-effort,
-// non-blocking delivery to Coordinator POST /internal/flop/bridge-telemetry.
-// By design, telemetry is fire-and-forget (never blocking /v1/chat/completions or
-// retrying indefinitely during Coordinator restarts); paid Pioneer points are
-// attributed separately via Gateway's durable settlement flow and POST /internal/flop/routed-execution.
 func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 	if strings.TrimSpace(s.cfg.BridgeTelemetryURL) == "" {
 		return
@@ -239,8 +242,7 @@ func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 	select {
 	case s.telemetryCh <- ev:
 	default:
-		dropped := s.telemetryDropped.Add(1)
-		s.logger.Printf("flop-bridge telemetry queue full; dropping event model=%s dropped_total=%d", ev.Model, dropped)
+		s.logger.Printf("flop-bridge telemetry queue full; dropping model=%s dropped_total=%d", ev.Model, s.telemetryDropped.Add(1))
 	}
 }
 
@@ -260,39 +262,53 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		if err != nil {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(workerCtx, bridgeTelemetrySubmitTimeout)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
-		if err != nil {
+		tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken)
+		for attempt := 1; attempt <= bridgeTelemetryMaxAttempts; attempt++ {
+			ctx, cancel := context.WithTimeout(workerCtx, bridgeTelemetrySubmitTimeout)
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
+			if reqErr != nil {
+				cancel()
+				break
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("User-Agent", FlopBridgeUserAgent)
+			if tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				cancel()
+				if attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
+					continue
+				}
+				dropped := s.telemetryDropped.Add(1)
+				s.logger.Printf("flop-bridge telemetry submit transport_error model=%s dropped_total=%d", ev.Model, dropped)
+				break
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
 			cancel()
-			continue
+			if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < bridgeTelemetryMaxAttempts && waitRetryBackoff(workerCtx, bridgeTelemetryRetryBackoff) {
+				continue
+			}
+			if resp.StatusCode == http.StatusConflict && strings.Contains(string(body), "proof_replayed") {
+				break
+			}
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				dropped := s.telemetryDropped.Add(1)
+				s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d dropped_total=%d", ev.Model, resp.StatusCode, dropped)
+			}
+			break
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", FlopBridgeUserAgent)
-		if tok := strings.TrimSpace(s.cfg.BridgeTelemetryToken); tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			dropped := s.telemetryDropped.Add(1)
-			s.logger.Printf("flop-bridge telemetry submit transport_error model=%s dropped_total=%d", ev.Model, dropped)
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		cancel()
-		if resp.StatusCode == http.StatusConflict && strings.Contains(string(body), "proof_replayed") {
-			continue
-		}
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			dropped := s.telemetryDropped.Add(1)
-			s.logger.Printf("flop-bridge telemetry auth rejected model=%s status=%d dropped_total=%d (verify bridge_telemetry_token / MALIBU_FLOP_TELEMETRY_TOKEN parity)", ev.Model, resp.StatusCode, dropped)
-			continue
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			dropped := s.telemetryDropped.Add(1)
-			s.logger.Printf("flop-bridge telemetry rejected model=%s status=%d dropped_total=%d", ev.Model, resp.StatusCode, dropped)
-		}
+	}
+}
+
+func waitRetryBackoff(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
 	}
 }
 
@@ -613,10 +629,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		} else {
 			w.Header().Set(BridgeProofHeader, proof)
 			if strings.TrimSpace(s.cfg.BridgeTelemetryURL) != "" {
-				sum := sha256.Sum256([]byte(channelID + "\x00" + settleTx))
-				reqID := "bridge:" + hex.EncodeToString(sum[:])[:32]
 				s.enqueueBridgeTelemetry(bridgeTelemetryEvent{
-					RequestID:  reqID,
+					RequestID:  DeterministicBridgeTelemetryID(channelID, settleTx),
 					Proof:      proof,
 					Model:      parsed.ModelCfg.UpstreamID,
 					ExecutedAt: nowUTC.Format(time.RFC3339),

@@ -31,7 +31,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 }
 ```
 
-**Change log v0.1.2 (2026-12-28):** R003, R005: add proof-verified FLOP bridge directory telemetry (`POST /internal/flop/bridge-telemetry` + `flop-bridge` best-effort async reporter `bridge_telemetry_url`) and additive `miners[].{active_bridge, routed_count, routed_gn}` directory fields on `GET /v1/stats/flop-leaderboard` (`0` points for non-prepaid traffic, race-safe single-upgrade into `POST /internal/flop/routed-execution` when a paid prepaid charge settles on the same `(channel_id, settle_tx)`).
+**Change log v0.1.2 (2026-12-28):** R003, R005: add proof-verified FLOP bridge directory telemetry (`POST /internal/flop/bridge-telemetry` + `flop-bridge` async reporter `bridge_telemetry_url`) and additive `miners[].{active_bridge, routed_count, routed_gn}` on `GET /v1/stats/flop-leaderboard` (`0` points for non-prepaid traffic, single-upgrade into `POST /internal/flop/routed-execution` on paid settlement).
 
 **Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1i) deletes its claims, with their handles, and its challenges. Audit events no longer hold handles; migration `038_flop_audit_drop_handles.up.sql` removes them from older events; run it after the coordinator deploy, because an older coordinator still writes them. Traffic of a closed buyer account earns no active-track points.
 
@@ -117,16 +117,12 @@ All ledger math MUST execute in integer `points_micro` (`1 pt = 1,000,000`):
 - Active tracks: `0x` passive only (`none`), `5x` Play 1 FLOP bridge routed
   executions (`5x_bridge`, `active_malibu_routed`), and `10x` native
   `malibu-node` verified executions (`10x_native`, `active_verified_spec022`).
-- Proof-verified bridge directory telemetry (`POST /internal/flop/bridge-telemetry`,
-  `funding = "bridge_telemetry"`) records verified Malibu bridge activity
-  (`active_bridge = true`, `routed_count`, `routed_gn`) with **zero**
-  `flop_points_ledger` entries (`0` points, `active_tier = "none"`). When
-  Gateway subsequently submits `POST /internal/flop/routed-execution` for a paid
-  prepaid turn matching the same settled `(channel_id, settle_tx)` and
-  `pubkey_hex`, the store atomically upgrades that `bridge_telemetry` row
-  in-place under row/advisory locks (`funding = 'bridge_telemetry'` CAS guard)
-  so active Pioneer points are awarded once without double-counting
-  `routed_count`, `routed_gn`, or `active_bridge_miners`.
+- Bridge directory telemetry (`POST /internal/flop/bridge-telemetry`,
+  `funding = "bridge_telemetry"`) records `active_bridge = true`, `routed_count`,
+  and `routed_gn` with **zero** `flop_points_ledger` entries (`0` points). When
+  Gateway submits `POST /internal/flop/routed-execution` for the same
+  `(channel_id, settle_tx, pubkey_hex)`, the store atomically upgrades the row
+  under `funding = 'bridge_telemetry'` CAS without double-counting volume or miners.
 
 ### SPEC-055-R004 - `sr25519` Claim, Profile, and Opt-Out Protocol
 
@@ -150,8 +146,7 @@ points, because its links are erased.
 with zero DB reads (`SPEC-017 §11b`), exposing `summary` (including
 `sybil_excluded_count` and `active_bridge_miners`), `miners[]` (capped at `MaxFlopLeaderboardLimit = 2500`,
 with `external_unverified: true` on FLOPMesh-only zero-passive rows and additive
-`active_bridge`, `routed_count`, and `routed_gn` telemetry for eligible non-opted-out,
-non-wash-flagged miners with verified Malibu bridge settlements), Top-3
+`active_bridge`, `routed_count`, and `routed_gn` directory fields), Top-3
 `highlights`, 7-day `race`, `methodology`, optional `sources[]`, and explicit
 coverage counts (`total_indexed`, `sybil_filtered`, `eligible_count`,
 `active_bridge_count`) with zero raw IPs, endpoints, or GitHub IDs. Note that `summary` totals (`total_passive_points`, `total_active_points`,
@@ -175,6 +170,9 @@ rejected). In production (`withFlopCampaign`), the route fails closed (`404`) by
 default unless an independently provisioned `MALIBU_FLOP_TELEMETRY_TOKEN`
 (distinct from `MALIBU_FLOP_BRIDGE_PROOF_SECRET`) is configured, or
 `MALIBU_FLOP_TELEMETRY_ALLOW_LOOPBACK=true` explicitly opts into loopback-only
-mode on `listen.internal_port`. `schemas/` defines no FLOP leaderboard schema
-(`SPEC-055` is authoritative). `flop-bridge` (`bridge_telemetry_url`) submits
-proofs asynchronously (`cap=256`, drained on `Close`, zero raw URL logging).
+mode on `listen.internal_port` (`onGatewayInternalListener` required in all modes).
+`schemas/` defines no FLOP leaderboard schema (`SPEC-055` is authoritative).
+`flop-bridge` (`bridge_telemetry_url`) submits proofs asynchronously (`cap=256`,
+bounded 2-attempt retry on 429/5xx/transport error; sustained Coordinator outages
+increment `/healthz` `telemetry_dropped` and intentionally undercount unbilled
+directory volume rather than blocking chat completions).

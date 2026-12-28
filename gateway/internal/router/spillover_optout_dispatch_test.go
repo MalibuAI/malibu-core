@@ -208,6 +208,9 @@ func TestWillDispatchRoutedSpilloverOptOut(t *testing.T) {
 		{"hybrid/m", []string{"false"}, trustTierZDR, true},
 		// A TEE-routed model dispatches only to its TEE route.
 		{"tee/m", []string{"false"}, "", true},
+		// A free-access spelling is served only by the free path; free-access
+		// configs never carry allow_spillover, so the opt-out cannot move it.
+		{"hybrid/m-free", []string{"false"}, "", true},
 		{"hybrid/m", []string{"false"}, "", false}, // opt-out: local pool
 		{"hybrid/m", []string{"0"}, "", false},
 		{"hybrid/m", []string{"true", "true"}, "", false}, // repeated header is a refusal

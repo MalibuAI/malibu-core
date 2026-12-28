@@ -194,7 +194,7 @@ func TestUnlimitedLaneAndDailyReset(t *testing.T) {
 	s.SetUnlimitedPlanConfig(c)
 	uMint(t, s, uInv("il1", "sl1", "al", "pl1", now), now)
 	st := uSt(t, s, "al", now)
-	if st.Lane != UnlimitedLaneFast || st.DailyResetUTC != "" {
+	if st.Lane != UnlimitedLaneFast || st.DailyResetUTC != "" || st.DailyResetRolloffUnits != 0 {
 		t.Fatalf("fresh: %+v", st)
 	}
 	b1 := unlimitedHourBucketMs(now.Add(-3 * time.Hour).UnixMilli())
@@ -202,8 +202,8 @@ func TestUnlimitedLaneAndDailyReset(t *testing.T) {
 	ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_usage_hourly (account_id,hour_bucket_ms,fair_use_units) VALUES ('al',?,600),('al',?,300)`, b1, b2)))
 	st = uSt(t, s, "al", now)
 	want := time.UnixMilli(b1 + unlimitedRollingDayMs + unlimitedHourMs).UTC().Format(time.RFC3339)
-	if st.Lane != UnlimitedLaneFast || st.DailyResetUTC != want {
-		t.Fatalf("fast lane reset %+v want %s", st, want)
+	if st.Lane != UnlimitedLaneFast || st.DailyResetUTC != want || st.DailyResetRolloffUnits != 600 {
+		t.Fatalf("fast lane reset %+v want %s rolloff 600", st, want)
 	}
 	adm, err := admitUnlimitedTest(t, s, "al", "rl1", s.unlimitedPlanConfig().Model, now)
 	ok(t, err)
@@ -216,8 +216,17 @@ func TestUnlimitedLaneAndDailyReset(t *testing.T) {
 	// oldest usage leaves the window (dropping b1's 600 gets under 1000).
 	ok(t, e2(s.db.ExecContext(ctx, `UPDATE unlimited_usage_hourly SET fair_use_units=fair_use_units+500 WHERE account_id='al' AND hour_bucket_ms=?`, b2)))
 	st = uSt(t, s, "al", now)
-	if st.Lane != UnlimitedLaneSlow || st.DailyResetUTC != want {
-		t.Fatalf("slow lane %+v want %s", st, want)
+	if st.Lane != UnlimitedLaneSlow || st.DailyResetUTC != want || st.DailyResetRolloffUnits != 600 {
+		t.Fatalf("slow lane %+v want %s rolloff 600", st, want)
+	}
+	// Multi-bucket slow-lane drop: adding a third bucket between b1 and b2
+	// pushes total over limit by more than b1 alone, so both b1 and b3 must roll off.
+	b3 := unlimitedHourBucketMs(now.Add(-2 * time.Hour).UnixMilli())
+	ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_usage_hourly (account_id,hour_bucket_ms,fair_use_units) VALUES ('al',?,400)`, b3)))
+	st = uSt(t, s, "al", now)
+	wantB3 := time.UnixMilli(b3 + unlimitedRollingDayMs + unlimitedHourMs).UTC().Format(time.RFC3339)
+	if st.Lane != UnlimitedLaneSlow || st.DailyResetUTC != wantB3 || st.DailyResetRolloffUnits != 1000 {
+		t.Fatalf("slow lane multi-bucket %+v want %s rolloff 1000", st, wantB3)
 	}
 	ok(t, e2(s.db.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id='al'`)))
 	adm, err = admitUnlimitedTest(t, s, "al", "rl2", s.unlimitedPlanConfig().Model, now)
@@ -229,8 +238,43 @@ func TestUnlimitedLaneAndDailyReset(t *testing.T) {
 	// With the slow lane off, the exhausted day is billed: metered.
 	c.SlowLaneStartUnitsPerHour = 0
 	s.SetUnlimitedPlanConfig(c)
-	if st = uSt(t, s, "al", now); st.Lane != UnlimitedLaneMetered {
+	if st = uSt(t, s, "al", now); st.Lane != UnlimitedLaneMetered || st.DailyResetRolloffUnits != 1000 {
 		t.Fatalf("metered %+v", st)
+	}
+}
+
+func TestUnlimitedDailyResetRolloffTrialCarryover(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	c := s.unlimitedPlanConfig()
+	c.TrialEnabled = true
+	c.FairUseUnitsPerDay = 1000
+	s.SetUnlimitedPlanConfig(c)
+
+	// Grant a $1 trial, then immediately grant the first paid period starting
+	// one day later (pending trial carryover reset).
+	tr := uInv("it1", "st1", "atc", "pt1", now)
+	tr.AmountCents, tr.SubStatus, tr.CheckoutMode, tr.CardFingerprint = UnlimitedTrialFeeCents, "trialing", "trial", "fp_tc"
+	tr.PeriodEndMs = now.Add(24 * time.Hour).UnixMilli()
+	uMint(t, s, tr, now)
+	paidStart := now.Add(24 * time.Hour)
+	uMint(t, s, uInv("ip1", "st1", "atc", "pp1", paidStart), now.Add(23*time.Hour+30*time.Minute))
+
+	trialBucket := unlimitedHourBucketMs(paidStart.UnixMilli())
+	postBucket := unlimitedHourBucketMs(paidStart.Add(time.Hour).UnixMilli())
+	ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_usage_hourly (account_id,hour_bucket_ms,fair_use_units) VALUES ('atc',?,700)`, trialBucket)))
+
+	// Only pre-paid trial bucket present -> excluded from both DailyResetUTC and DailyResetRolloffUnits.
+	stClean := uSt(t, s, "atc", paidStart)
+	if stClean.FairUseUnits24h != 0 || stClean.DailyResetUTC != "" || stClean.DailyResetRolloffUnits != 0 {
+		t.Fatalf("trial carryover clean reset %+v want units=0 reset='' rolloff=0", stClean)
+	}
+
+	// Add a post-paid bucket strictly after paidStart's hour -> only it counts.
+	ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_usage_hourly (account_id,hour_bucket_ms,fair_use_units) VALUES ('atc',?,250)`, postBucket)))
+	st := uSt(t, s, "atc", paidStart)
+	want := time.UnixMilli(postBucket + unlimitedRollingDayMs + unlimitedHourMs).UTC().Format(time.RFC3339)
+	if st.FairUseUnits24h != 250 || st.DailyResetUTC != want || st.DailyResetRolloffUnits != 250 {
+		t.Fatalf("trial carryover reset %+v want units=250 reset=%s rolloff=250", st, want)
 	}
 }
 

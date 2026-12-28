@@ -451,6 +451,12 @@ type UnlimitedStatus struct {
 	// when the oldest counted usage leaves the rolling 24-hour window.
 	Lane          string `json:"lane,omitempty"`
 	DailyResetUTC string `json:"daily_reset_utc,omitempty"`
+	// DailyResetRolloffUnits is how many weighted units leave the rolling
+	// 24-hour window by DailyResetUTC (assuming no new usage): in the fast
+	// lane, the oldest counted hour bucket; in the slow or metered-by-day
+	// lane, the cumulative oldest buckets that roll off to bring usage back
+	// under the daily allowance. Zero when DailyResetUTC is empty.
+	DailyResetRolloffUnits int64 `json:"daily_reset_rolloff_units,omitempty"`
 }
 
 // SetUnlimitedPlanConfig installs unlimited_plan config at boot and on each
@@ -852,10 +858,11 @@ func unlimitedDailyUsageTx(ctx context.Context, q allowanceDB, accountID string,
 // nothing more is used; otherwise when the oldest counted bucket leaves the
 // window (0 with no usage). An hour bucket b is counted while now < b + 25h.
 func unlimitedDailyWindowTx(ctx context.Context, q allowanceDB, accountID string, nowMs, limit int64) (total, resetMs int64, err error) {
-	return unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, limit, -1)
+	total, resetMs, _, err = unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, limit, -1)
+	return total, resetMs, err
 }
 
-func unlimitedDailyWindowAfterTx(ctx context.Context, q allowanceDB, accountID string, nowMs, limit, afterBucketMs int64) (total, resetMs int64, err error) {
+func unlimitedDailyWindowAfterTx(ctx context.Context, q allowanceDB, accountID string, nowMs, limit, afterBucketMs int64) (total, resetMs, rolloffUnits int64, err error) {
 	cutoffBucketMs := unlimitedHourBucketMs(nowMs - unlimitedRollingDayMs)
 	var rows *sql.Rows
 	if afterBucketMs >= 0 && afterBucketMs >= cutoffBucketMs {
@@ -872,7 +879,7 @@ SELECT hour_bucket_ms, fair_use_units
  ORDER BY hour_bucket_ms`, accountID, cutoffBucketMs)
 	}
 	if err != nil {
-		return 0, 0, fmt.Errorf("unlimited plan: daily usage lookup: %w", err)
+		return 0, 0, 0, fmt.Errorf("unlimited plan: daily usage lookup: %w", err)
 	}
 	defer rows.Close()
 
@@ -881,7 +888,7 @@ SELECT hour_bucket_ms, fair_use_units
 	for rows.Next() {
 		var b bucket
 		if err := rows.Scan(&b.hour, &b.units); err != nil {
-			return 0, 0, fmt.Errorf("unlimited plan: daily usage scan: %w", err)
+			return 0, 0, 0, fmt.Errorf("unlimited plan: daily usage scan: %w", err)
 		}
 		if b.units <= 0 {
 			continue
@@ -894,23 +901,29 @@ SELECT hour_bucket_ms, fair_use_units
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, 0, fmt.Errorf("unlimited plan: daily usage iter: %w", err)
+		return 0, 0, 0, fmt.Errorf("unlimited plan: daily usage iter: %w", err)
 	}
 	if len(buckets) == 0 {
-		return total, 0, nil
+		return total, 0, 0, nil
 	}
 	const expireAfter = unlimitedRollingDayMs + unlimitedHourMs
 	if limit <= 0 || total < limit {
-		return total, buckets[0].hour + expireAfter, nil
+		return total, buckets[0].hour + expireAfter, buckets[0].units, nil
 	}
 	left := total
+	var rolloff int64
 	for _, b := range buckets {
+		if rolloff > math.MaxInt64-b.units {
+			rolloff = math.MaxInt64
+		} else {
+			rolloff += b.units
+		}
 		left -= b.units
 		if left < limit {
-			return total, b.hour + expireAfter, nil
+			return total, b.hour + expireAfter, rolloff, nil
 		}
 	}
-	return total, buckets[len(buckets)-1].hour + expireAfter, nil
+	return total, buckets[len(buckets)-1].hour + expireAfter, rolloff, nil
 }
 
 // unlimitedTrialInvoiceMatchSQL matches a plan_fee_charges alias p against
@@ -2066,13 +2079,16 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 	if pendingReset {
 		afterBucket = unlimitedHourBucketMs(cur.startMs)
 	}
-	var resetMs int64
-	st.FairUseUnits24h, resetMs, err = unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, lim.dailyUnits, afterBucket)
+	var resetMs, rolloffUnits int64
+	st.FairUseUnits24h, resetMs, rolloffUnits, err = unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, lim.dailyUnits, afterBucket)
 	if err != nil {
 		return UnlimitedStatus{}, err
 	}
 	if resetMs > 0 {
 		st.DailyResetUTC = time.UnixMilli(resetMs).UTC().Format(time.RFC3339)
+		if rolloffUnits > 0 {
+			st.DailyResetRolloffUnits = rolloffUnits
+		}
 	}
 	st.FairUseDailyExceeded = lim.dailyUnits > 0 && st.FairUseUnits24h >= lim.dailyUnits
 	periodExceeded := lim.periodUnits > 0 && st.FairUseUnits >= lim.periodUnits

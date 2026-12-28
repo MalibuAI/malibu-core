@@ -131,6 +131,10 @@ type Handler struct {
 	logger                zerolog.Logger
 }
 
+// NewHandler constructs an HTTP handler for /internal/flop/* routes.
+// Note: when WithTelemetryServiceToken is unset (unit-test standalone mode), bridge-telemetry
+// accepts direct loopback peers authenticated via HMAC BridgeProofSecret; production
+// cmd/coordinator (withFlopCampaign) always configures WithTelemetryServiceToken and fails closed otherwise.
 func NewHandler(service *Service, gatewayServiceToken string, logger zerolog.Logger) *Handler {
 	return &Handler{
 		service:             service,

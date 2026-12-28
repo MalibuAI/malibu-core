@@ -82,8 +82,6 @@ const (
 	ActiveTierBridge = "5x_bridge"
 	ActiveTierNative = "10x_native"
 
-	// FundingBridgeTelemetry marks proof-verified directory telemetry recorded
-	// directly from flop-bridge without a paid prepaid billing hold (0 points).
 	FundingBridgeTelemetry = "bridge_telemetry"
 
 	// ActiveBridgeMicroPerCredit awards 5,000 pts per $1.00 USDC (1e6 micro-USDC credits)
@@ -747,8 +745,6 @@ type RoutedExecutionResponse struct {
 	Duplicate          bool   `json:"duplicate,omitempty"`
 }
 
-// BridgeTelemetryRequest is submitted by flop-bridge POST /internal/flop/bridge-telemetry
-// after a FLOP channel turn settles on-chain with a valid HMAC settlement proof.
 type BridgeTelemetryRequest struct {
 	RequestID  string `json:"request_id"`
 	Proof      string `json:"proof"`
@@ -756,7 +752,6 @@ type BridgeTelemetryRequest struct {
 	ExecutedAt string `json:"executed_at,omitempty"`
 }
 
-// BridgeTelemetryResponse summarizes proof-verified FLOP directory telemetry recording.
 type BridgeTelemetryResponse struct {
 	RequestID    string  `json:"request_id"`
 	PubkeyHex    string  `json:"pubkey_hex"`

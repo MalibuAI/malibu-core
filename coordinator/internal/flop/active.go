@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -81,6 +82,24 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 		return BridgeProofPayload{}, ErrProofExpired
 	}
 	return payload, nil
+}
+
+// HasBridgeProofSecret reports whether the Service holds a non-empty BridgeProofSecret.
+func (s *Service) HasBridgeProofSecret() bool {
+	return s != nil && strings.TrimSpace(s.cfg.BridgeProofSecret) != ""
+}
+
+// MatchesBridgeProofSecret compares candidate against s.cfg.BridgeProofSecret in constant time.
+func (s *Service) MatchesBridgeProofSecret(candidate string) bool {
+	if s == nil {
+		return false
+	}
+	sec, cand := strings.TrimSpace(s.cfg.BridgeProofSecret), strings.TrimSpace(candidate)
+	if sec == "" || cand == "" {
+		return false
+	}
+	ds, dc := sha256.Sum256([]byte(sec)), sha256.Sum256([]byte(cand))
+	return subtle.ConstantTimeCompare(ds[:], dc[:]) == 1
 }
 
 func (s *Service) resolveStore(ctx context.Context) Store {
@@ -250,7 +269,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	} else {
 		tier = ActiveTierNone
 		track = ""
-		if !commitRes.Duplicate && !clusterCtx.OptOut && !clusterCtx.WashFlagged {
+		if !commitRes.Duplicate && commitRes.MinerRoutedCount > 0 {
 			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, commitRes.MinerRoutedCount, commitRes.MinerRoutedGN, commitRes.CommitSeq, now)
 		}
 	}

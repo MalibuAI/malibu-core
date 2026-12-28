@@ -220,7 +220,10 @@ func (s *Server) Close(ctx context.Context) error {
 			if tCancel != nil {
 				tCancel()
 			}
-			<-done
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
 		}
 		drainCancel()
 		if tCancel != nil {
@@ -261,6 +264,10 @@ func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 		workerCtx = context.Background()
 	}
 	for ev := range s.telemetryCh {
+		if workerCtx.Err() != nil {
+			s.telemetryDropped.Add(1)
+			continue
+		}
 		payloadBytes, err := json.Marshal(ev)
 		if err != nil {
 			continue

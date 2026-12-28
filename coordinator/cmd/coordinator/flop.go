@@ -167,11 +167,10 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	subLog := logger.With().Str("subsystem", "flop").Logger()
 	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, subLog)
 	telemetryToken := strings.TrimSpace(os.Getenv("MALIBU_FLOP_TELEMETRY_TOKEN"))
-	proofSecret := strings.TrimSpace(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET"))
 	loopbackInternalReady := cfg.Listen.InternalPort > 0 && isStrictLoopbackBindAddr(cfg.Listen.InternalBindAddress)
 
-	telemetryEnabled := telemetryToken != "" && proofSecret != "" && loopbackInternalReady &&
-		!sameSecretConstantTime(telemetryToken, proofSecret) && !sameSecretConstantTime(telemetryToken, cfg.Auth.GatewayServiceToken)
+	telemetryEnabled := telemetryToken != "" && svc.HasBridgeProofSecret() && loopbackInternalReady &&
+		!svc.MatchesBridgeProofSecret(telemetryToken) && !sameSecretConstantTime(telemetryToken, cfg.Auth.GatewayServiceToken)
 	if telemetryEnabled {
 		handler.WithTelemetryServiceToken(telemetryToken)
 	} else {

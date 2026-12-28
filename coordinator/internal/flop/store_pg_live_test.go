@@ -24,12 +24,11 @@ import (
 )
 
 func ephemeralDBToken(t *testing.T) string {
-	t.Helper()
-	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
 		t.Fatal(err)
 	}
-	return hex.EncodeToString(buf[:])
+	return hex.EncodeToString(b[:])
 }
 
 func buildTestPGURL(user, tok, host, port string) string {
@@ -38,14 +37,14 @@ func buildTestPGURL(user, tok, host, port string) string {
 
 func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if os.Getenv("CI") != "true" && os.Getenv("GITHUB_ACTIONS") != "true" && os.Getenv("MALIBU_RUN_LIVE_PG_TEST") != "1" {
-		t.Skip("CI-only live Postgres test")
+		t.Skip("CI-only")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	adminTok, writerTok := ephemeralDBToken(t), ephemeralDBToken(t)
+	aTok, wTok := ephemeralDBToken(t), ephemeralDBToken(t)
 	c, err := tcpg.Run(ctx, "postgres:16.4-alpine3.20@sha256:5660c2cbfea50c7a9127d17dc4e48543eedd3d7a41a595a2dfa572471e37e64c",
-		tcpg.WithDatabase("flop_t"), tcpg.WithUsername("postgres"), tcpg.WithPassword(adminTok),
+		tcpg.WithDatabase("flop_t"), tcpg.WithUsername("postgres"), tcpg.WithPassword(aTok),
 		tc.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").WithOccurrence(2)))
 	if err != nil {
 		t.Fatal(err)
@@ -53,18 +52,15 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	t.Cleanup(func() { _ = c.Terminate(context.Background()) })
 	host, hErr := c.Host(ctx)
 	port, pErr := c.MappedPort(ctx, "5432/tcp")
-	adminDB, aErr := sql.Open("postgres", buildTestPGURL("postgres", adminTok, host, port.Port()))
-	if hErr != nil || pErr != nil || aErr != nil {
-		t.Fatalf("conn=%v/%v/%v", hErr, pErr, aErr)
+	adminDB, aErr := sql.Open("postgres", buildTestPGURL("postgres", aTok, host, port.Port()))
+	if hErr != nil || pErr != nil || aErr != nil || statsmigrations.Apply(ctx, adminDB) != nil {
+		t.Fatalf("init=%v/%v/%v", hErr, pErr, aErr)
 	}
 	t.Cleanup(func() { _ = adminDB.Close() })
-	if statsmigrations.Apply(ctx, adminDB) != nil {
-		t.Fatal("apply migrations")
-	}
-	if _, err := adminDB.ExecContext(ctx, "ALTER ROLE flop_campaign_writer WITH LOGIN PASSWORD "+pq.QuoteLiteral(writerTok)); err != nil {
+	if _, err := adminDB.ExecContext(ctx, "ALTER ROLE flop_campaign_writer WITH LOGIN PASSWORD "+pq.QuoteLiteral(wTok)); err != nil {
 		t.Fatal(err)
 	}
-	writerDB, err := sql.Open("postgres", buildTestPGURL("flop_campaign_writer", writerTok, host, port.Port()))
+	writerDB, err := sql.Open("postgres", buildTestPGURL("flop_campaign_writer", wTok, host, port.Port()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,22 +69,21 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 
 	pg, now := NewPGStore(writerDB), time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
 	day := now.Truncate(24 * time.Hour)
-	mAddr, mPub, _ := testMinerKey(t, "pg-1")
+	mAddr, mPub, _ := testMinerKey(t, "pg1")
 	pubHex, norm := ss58.CanonicalPubkeyHex(mPub), billing.NormalizeModelKey("qwen/qwen3-14b")
-	detID := DeterministicBridgeTelemetryID("0xch_l", "0xtx_l")
-	mkRec := func(reqID, holdID, pub, addr, fund, buyer string, creds int64, gn float64, ch, tx string, at time.Time) RoutedExecutionRecord {
-		return RoutedExecutionRecord{RequestID: reqID, HoldID: holdID, PubkeyHex: pub, MinerSS58: addr, Model: "qwen/qwen3-14b", NormalizedModel: norm, Funding: fund, BuyerAccountIDHash: buyer, PaidUSDCCredits: creds, FlopGN: gn, FlopChannelID: ch, FlopSettleTx: tx, BridgeProofVerified: true, ExecutedAt: at}
+	detID := DeterministicBridgeTelemetryID("0xcl", "0xtl")
+	mkRec := func(id, hid, pub, addr, fund, buyer string, creds int64, gn float64, ch, tx string, at time.Time) RoutedExecutionRecord {
+		return RoutedExecutionRecord{RequestID: id, HoldID: hid, PubkeyHex: pub, MinerSS58: addr, Model: "qwen/qwen3-14b", NormalizedModel: norm, Funding: fund, BuyerAccountIDHash: buyer, PaidUSDCCredits: creds, FlopGN: gn, FlopChannelID: ch, FlopSettleTx: tx, BridgeProofVerified: true, ExecutedAt: at}
 	}
-	mkLedger := func(reqID string) *LedgerEntry {
-		return &LedgerEntry{PubkeyHex: pubHex, EpochDay: day, Track: TrackActiveMalibuRouted, PointsMicro: 500 * PointsMicroPerPoint, IdempotencyKey: "active:" + reqID, SourceRef: "routed:" + reqID, Status: StatusUnclaimed, PolicyVersion: DefaultPolicyVersion}
+	mkLedger := func(id string) *LedgerEntry {
+		return &LedgerEntry{PubkeyHex: pubHex, EpochDay: day, Track: TrackActiveMalibuRouted, PointsMicro: 500 * PointsMicroPerPoint, IdempotencyKey: "active:" + id, SourceRef: "routed:" + id, Status: StatusUnclaimed, PolicyVersion: DefaultPolicyVersion}
 	}
-	if r1, err := pg.RecordRoutedExecution(ctx, mkRec(detID, "", pubHex, mAddr, FundingBridgeTelemetry, "", 0, 75.5, "0xch_l", "0xtx_l", now.Add(-10*time.Second)), nil, 0, 0, now); err != nil || r1.Duplicate || r1.UpgradedFromTelemetry || r1.MinerRoutedCount != 1 {
-		t.Fatalf("tel: %+v/%v", r1, err)
+	if r1, err := pg.RecordRoutedExecution(ctx, mkRec(detID, "", pubHex, mAddr, FundingBridgeTelemetry, "", 0, 75.5, "0xcl", "0xtl", now.Add(-10*time.Second)), nil, 0, 0, now); err != nil || r1.Duplicate || r1.UpgradedFromTelemetry || r1.MinerRoutedCount != 1 {
+		t.Fatalf("r1=%+v/%v", r1, err)
 	}
-	if mm, err := pg.RecordRoutedExecution(ctx, mkRec(detID, "h_m", pubHex, mAddr, "prepaid", "", 0, 0, "0xbad", "0xtbad", now), nil, 0, 0, now); err != nil || !mm.Duplicate || mm.UpgradedFromTelemetry {
-		t.Fatalf("mismatch: %+v/%v", mm, err)
+	if mm, err := pg.RecordRoutedExecution(ctx, mkRec(detID, "hm", pubHex, mAddr, "prepaid", "", 0, 0, "0xb", "0xtb", now), nil, 0, 0, now); err != nil || !mm.Duplicate || mm.UpgradedFromTelemetry {
+		t.Fatalf("mm=%+v/%v", mm, err)
 	}
-
 	gate := make(chan struct{})
 	var wg sync.WaitGroup
 	var wins, replays atomic.Int32
@@ -99,19 +94,19 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-gate
-			if _, e := pg.RecordRoutedExecution(ctx, mkRec(detID, "", pubHex, mAddr, FundingBridgeTelemetry, "", 0, 75.5, "0xch_l", "0xtx_l", now), nil, 0, 0, now); e != nil && !errors.Is(e, ErrProofReplayed) {
-				t.Errorf("tel: %v", e)
+			if _, e := pg.RecordRoutedExecution(ctx, mkRec(detID, "", pubHex, mAddr, FundingBridgeTelemetry, "", 0, 75.5, "0xcl", "0xtl", now), nil, 0, 0, now); e != nil && !errors.Is(e, ErrProofReplayed) {
+				t.Error(e)
 			}
 		}()
 		go func() {
 			defer wg.Done()
 			<-gate
-			id := fmt.Sprintf("req_l_%d", i)
-			r, e := pg.RecordRoutedExecution(ctx, mkRec(id, fmt.Sprintf("h_l_%d", i), pubHex, mAddr, "prepaid", fmt.Sprintf("b_%d", i), 100_000, 75.5, "0xch_l", "0xtx_l", now), mkLedger(id), MaxSingleBuyerMinerDailyMicro, ConcentrationBypassMinDistinctBuyers, now)
+			id := fmt.Sprintf("rl%d", i)
+			r, e := pg.RecordRoutedExecution(ctx, mkRec(id, fmt.Sprintf("hl%d", i), pubHex, mAddr, "prepaid", fmt.Sprintf("b%d", i), 100_000, 75.5, "0xcl", "0xtl", now), mkLedger(id), MaxSingleBuyerMinerDailyMicro, ConcentrationBypassMinDistinctBuyers, now)
 			if errors.Is(e, ErrProofReplayed) {
 				replays.Add(1)
 			} else if e != nil {
-				t.Errorf("paid: %v", e)
+				t.Error(e)
 			} else {
 				wins.Add(1)
 				awarded.Add(r.AwardedPointsMicro)
@@ -123,11 +118,11 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if wins.Load() != 1 || replays.Load() != 5 || awarded.Load() != 500*PointsMicroPerPoint {
 		t.Fatalf("race=%d/%d/%d", wins.Load(), replays.Load(), awarded.Load())
 	}
-	if pr, err := pg.RecordRoutedExecution(ctx, mkRec(detID, "", pubHex, mAddr, FundingBridgeTelemetry, "", 0, 75.5, "0xch_l", "0xtx_l", now), nil, 0, 0, now); err != nil || !pr.Duplicate {
-		t.Fatalf("retry: %+v/%v", pr, err)
+	if pr, err := pg.RecordRoutedExecution(ctx, mkRec(detID, "", pubHex, mAddr, FundingBridgeTelemetry, "", 0, 75.5, "0xcl", "0xtl", now), nil, 0, 0, now); err != nil || !pr.Duplicate {
+		t.Fatalf("pr=%+v/%v", pr, err)
 	}
-	if _, err := pg.RecordRoutedExecution(ctx, mkRec("req_rep", "", pubHex, mAddr, "prepaid", "", 0, 0, "0xch_l", "0xtx_l", now), nil, 0, 0, now); !errors.Is(err, ErrProofReplayed) {
-		t.Fatalf("replay=%v", err)
+	if _, err := pg.RecordRoutedExecution(ctx, mkRec("rrep", "", pubHex, mAddr, "prepaid", "", 0, 0, "0xcl", "0xtl", now), nil, 0, 0, now); !errors.Is(err, ErrProofReplayed) {
+		t.Fatalf("rep=%v", err)
 	}
 	var hasIdx bool
 	if err := adminDB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_flop_routed_executions_channel_settle_tx')`).Scan(&hasIdx); err != nil || !hasIdx {
@@ -135,12 +130,11 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	}
 	cCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()
-	_, _ = pg.RecordRoutedExecution(cCtx, mkRec("req_abrt", "", pubHex, mAddr, "prepaid", "", 0, 0, "0xc_ab", "0xt_ab", now), mkLedger("req_abrt"), 0, 0, now)
+	_, _ = pg.RecordRoutedExecution(cCtx, mkRec("rab", "", pubHex, mAddr, "prepaid", "", 0, 0, "0xca", "0xta", now), mkLedger("rab"), 0, 0, now)
 	if _, _, _, _, tot, err := pg.LoadCampaignState(ctx, day); err != nil || tot.RoutedCountByPub[pubHex] != 1 || tot.RoutedGNByPub[pubHex] != 75.5 || tot.ActiveBridgeByPub[pubHex] != 500*PointsMicroPerPoint {
-		t.Fatalf("state: %+v/%v", tot, err)
+		t.Fatalf("tot=%+v/%v", tot, err)
 	}
-
-	m2Addr, m2Pub, _ := testMinerKey(t, "pg-cap")
+	m2Addr, m2Pub, _ := testMinerKey(t, "pgc")
 	m2Hex := ss58.CanonicalPubkeyHex(m2Pub)
 	capGate := make(chan struct{})
 	var capWG sync.WaitGroup
@@ -153,10 +147,10 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 		go func() {
 			defer capWG.Done()
 			<-capGate
-			ch, tx := fmt.Sprintf("0xc_%d", i), fmt.Sprintf("0xt_%d", i)
+			ch, tx := fmt.Sprintf("0xc%d", i), fmt.Sprintf("0xt%d", i)
 			cr, ce := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID(ch, tx), "", m2Hex, m2Addr, FundingBridgeTelemetry, "", 0, 1_500_000, ch, tx, now), nil, 0, 0, now)
 			if ce != nil {
-				t.Errorf("cap: %v", ce)
+				t.Error(ce)
 			} else if cr.DailyTelemetryCapped {
 				capHit.Add(1)
 			} else {
@@ -172,21 +166,18 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if capOK.Load() != 1 || capHit.Load() != 3 {
 		t.Fatalf("cap=%d/%d", capOK.Load(), capHit.Load())
 	}
-	// Upgrading the 1.5M GN telemetry row to paid must NOT release the daily 2.5M GN telemetry cap in PGStore.
-	if up, err := pg.RecordRoutedExecution(ctx, mkRec("req_m2_upg", "h_m2", m2Hex, m2Addr, "prepaid", "b_m2", 100_000, 1_500_000, winCh, winTx, now), nil, 0, 0, now); err != nil || !up.UpgradedFromTelemetry {
-		t.Fatalf("m2 upgrade: %+v/%v", up, err)
+	if up, err := pg.RecordRoutedExecution(ctx, mkRec("rm2u", "hm2", m2Hex, m2Addr, "prepaid", "bm2", 100_000, 1_500_000, winCh, winTx, now), nil, 0, 0, now); err != nil || !up.UpgradedFromTelemetry {
+		t.Fatalf("m2u=%+v/%v", up, err)
 	}
-	if postCap, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc_after", "0xt_after"), "", m2Hex, m2Addr, FundingBridgeTelemetry, "", 0, 1_500_000, "0xc_after", "0xt_after", now), nil, 0, 0, now); err != nil || !postCap.DailyTelemetryCapped {
-		t.Fatalf("expected DailyTelemetryCapped preserved after paid upgrade, got %+v/%v", postCap, err)
+	if pc, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xca2", "0xta2"), "", m2Hex, m2Addr, FundingBridgeTelemetry, "", 0, 1_500_000, "0xca2", "0xta2", now), nil, 0, 0, now); err != nil || !pc.DailyTelemetryCapped {
+		t.Fatalf("pc=%+v/%v", pc, err)
 	}
-
-	// Exercise INSERT unique-conflict branch directly under an uncommitted row lock (no advisory lock).
 	holdTx, err := writerDB.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = holdTx.Rollback() }()
-	if _, err := holdTx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id, hold_id, pubkey_hex, miner_ss58, model, normalized_model, funding, buyer_account_id_hash, paid_usdc_credits, flop_gn, flop_channel_id, flop_settle_tx, bridge_proof_verified, executed_at) VALUES ('req_idup', 'h_d0', $1, $2, 'qwen/qwen3-14b', $3, 'prepaid', 'b_d0', 100000, 10, '0xc_d0', '0xt_d0', TRUE, $4)`, pubHex, mAddr, norm, now); err != nil {
+	if _, err := holdTx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id, hold_id, pubkey_hex, miner_ss58, model, normalized_model, funding, buyer_account_id_hash, paid_usdc_credits, flop_gn, flop_channel_id, flop_settle_tx, bridge_proof_verified, executed_at) VALUES ('ridup', 'hd0', $1, $2, 'qwen/qwen3-14b', $3, 'prepaid', 'bd0', 100000, 10, '0xcd0', '0xtd0', TRUE, $4)`, pubHex, mAddr, norm, now); err != nil {
 		t.Fatal(err)
 	}
 	type dupRes struct {
@@ -195,7 +186,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	}
 	dupCh := make(chan dupRes, 1)
 	go func() {
-		r, e := pg.RecordRoutedExecution(ctx, mkRec("req_idup", "h_d1", pubHex, mAddr, "prepaid", "b_d1", 100_000, 10, "0xc_d1", "0xt_d1", now), mkLedger("req_idup"), MaxSingleBuyerMinerDailyMicro, ConcentrationBypassMinDistinctBuyers, now)
+		r, e := pg.RecordRoutedExecution(ctx, mkRec("ridup", "hd1", pubHex, mAddr, "prepaid", "bd1", 100_000, 10, "0xcd1", "0xtd1", now), mkLedger("ridup"), MaxSingleBuyerMinerDailyMicro, ConcentrationBypassMinDistinctBuyers, now)
 		dupCh <- dupRes{r, e}
 	}()
 	time.Sleep(40 * time.Millisecond)
@@ -204,7 +195,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	}
 	out := <-dupCh
 	var lRows int
-	if err := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key = 'active:req_idup'`).Scan(&lRows); err != nil || out.e != nil || !out.r.Duplicate || out.r.AwardedPointsMicro != 0 || lRows != 0 {
-		t.Fatalf("insert conflict: out=%+v qErr=%v lRows=%d", out, err, lRows)
+	if err := writerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_points_ledger WHERE idempotency_key = 'active:ridup'`).Scan(&lRows); err != nil || out.e != nil || !out.r.Duplicate || out.r.AwardedPointsMicro != 0 || lRows != 0 {
+		t.Fatalf("dup=%+v/%v/%d", out, err, lRows)
 	}
 }

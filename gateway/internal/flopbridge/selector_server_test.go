@@ -2663,14 +2663,6 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"offer": map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"}, "minerSignature": "0x01"})
 	}))
 	defer offerSrv.Close()
-	catSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"miners": []map[string]any{{
-			"account": minerAddr, "status": "ok", "active": true, "keyBinding": map[string]any{"status": "bound"},
-			"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000", "uptime": map[string]any{"ready24h": 1.0},
-			"reliability": map[string]any{"settled": 100, "slashes": 0}, "endpoints": []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
-		}}})
-	}))
-	defer catSrv.Close()
 
 	var (
 		mu             sync.Mutex
@@ -2697,8 +2689,9 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 	}))
 	defer telSrv.Close()
 
-	cfg := testBridgeConfig(t, "", catSrv.URL, nil, nil)
-	cfg.Picker.Enabled, cfg.BridgeProofSecret, cfg.BridgeTelemetryToken = boolPtr(false), "tel-sec", "indep-tok"
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.StaticMiners = []StaticMinerConfig{{Miner: minerAddr, Endpoint: offerSrv.URL, Models: []string{"qwen/qwen3-14b"}}}
+	cfg.BridgeProofSecret, cfg.BridgeTelemetryToken = "tel-sec", "indep-tok"
 	cfg.BridgeTelemetryURL = telSrv.URL + "/internal/flop/bridge-telemetry"
 	var seq atomic.Int32
 	srv, err := NewServer(cfg, &fakeRunner{handler: func(_ context.Context, _ SessionRequest) (SessionResult, error) {

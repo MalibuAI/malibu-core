@@ -31,7 +31,6 @@ func TestWithFlopCampaignBridgeTelemetryListenerConfinement(t *testing.T) {
 	badCfg := cfg
 	badCfg.Listen.InternalBindAddress = "0.0.0.0"
 
-	t.Setenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET", proofKey)
 	for _, tc := range []struct {
 		tok                 string
 		c                   *config.Config

@@ -52,6 +52,7 @@ class CheckEnvFileTest(unittest.TestCase):
             "MALIBU_SUPPORT_WEBHOOK_SECRET",
             "MALIBU_SUPPORT_AGENT_TOKEN",
             "MALIBU_SUPPORT_APPROVER_TOKEN",
+            "MALIBU_SUPPORT_GRANT_TOKEN",
         ):
             self.assertIn(n, req)
 
@@ -61,6 +62,49 @@ class CheckEnvFileTest(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         _, errs = mod.check(compose, f"MALIBU_SUPPORT_APPROVER_TOKEN={TOK}\n")
         self.assertEqual(errs, [])
+
+    def test_grant_token_min_bytes_missing_and_distinct(self):
+        for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml"):
+            req, _ = mod.check((ROOT / path).read_text(), "")
+            self.assertIn("MALIBU_SUPPORT_GRANT_TOKEN", req, path)
+        scoped = ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY")
+        distinct = (
+            "MALIBU_SUPPORT_AGENT_TOKEN",
+            "MALIBU_SUPPORT_APPROVER_TOKEN",
+            "MALIBU_SUPPORT_WEBHOOK_SECRET",
+            "MACPROVIDER_KEY_HASH_SECRET",
+            "COORDINATOR_OPERATOR_KEY",
+            "COORDINATOR_SERVICE_TOKEN",
+            "COORDINATOR_PAYOUT_TOKEN",
+        )
+        req_names = ("MALIBU_SUPPORT_GRANT_TOKEN", *scoped, *(n for n in distinct if n != "COORDINATOR_PAYOUT_TOKEN"))
+        compose = ("".join(f"{n}: ${{{n}:?required}}\n" for n in req_names)
+                   + "COORDINATOR_PAYOUT_TOKEN: ${COORDINATOR_PAYOUT_TOKEN:-}\n")
+        vals = {n: hashlib.sha256(n.encode()).hexdigest() for n in ("MALIBU_SUPPORT_GRANT_TOKEN", *scoped, *distinct)}
+
+        def errs_for(drop=(), **over):
+            merged = {k: v for k, v in {**vals, **over}.items() if k not in drop}
+            return mod.check(compose, "".join(f"{k}={v}\n" for k, v in merged.items()))[1]
+
+        self.assertEqual(errs_for(), [])
+        self.assertEqual(errs_for(drop=("MALIBU_SUPPORT_GRANT_TOKEN",)),
+                         ["MALIBU_SUPPORT_GRANT_TOKEN: missing or empty"])
+        self.assertEqual(errs_for(MALIBU_SUPPORT_GRANT_TOKEN="short"),
+                         ["MALIBU_SUPPORT_GRANT_TOKEN: shorter than 32 bytes"])
+        self.assertEqual(errs_for(MALIBU_SUPPORT_GRANT_TOKEN='"' + "g" * 30 + '"'),
+                         ["MALIBU_SUPPORT_GRANT_TOKEN: shorter than 32 bytes"])
+        for other in distinct:
+            errs = errs_for(MALIBU_SUPPORT_GRANT_TOKEN=vals[other])
+            self.assertIn(f"MALIBU_SUPPORT_GRANT_TOKEN: must differ from {other}", errs, other)
+            self.assertFalse(any(vals[other] in e for e in errs), other)
+        # Whitespace-equivalent collision matches Go's TrimSpace check.
+        self.assertIn(
+            "MALIBU_SUPPORT_GRANT_TOKEN: must differ from MALIBU_SUPPORT_APPROVER_TOKEN",
+            errs_for(MALIBU_SUPPORT_GRANT_TOKEN='" ' + vals["MALIBU_SUPPORT_APPROVER_TOKEN"] + ' "'),
+        )
+        for key in scoped:
+            self.assertEqual(errs_for(MALIBU_SUPPORT_GRANT_TOKEN=vals[key]),
+                             [f"{key}: must differ from MALIBU_SUPPORT_GRANT_TOKEN"], key)
 
     def test_operator_keys_min_bytes_and_distinct(self):
         names = ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY")
@@ -90,7 +134,7 @@ class CheckEnvFileTest(unittest.TestCase):
     def test_operator_keys_differ_from_service_and_support_tokens(self):
         scoped = ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY")
         others = ("COORDINATOR_OPERATOR_KEY", "COORDINATOR_SERVICE_TOKEN", "MALIBU_SUPPORT_AGENT_TOKEN",
-                  "MALIBU_SUPPORT_APPROVER_TOKEN")
+                  "MALIBU_SUPPORT_APPROVER_TOKEN", "MALIBU_SUPPORT_GRANT_TOKEN")
         compose = "".join(f"{n}: ${{{n}:?required}}\n" for n in (*others, *scoped))
         vals = {n: f"{i:02d}" * 16 for i, n in enumerate((*others, *scoped))}
 
@@ -106,7 +150,7 @@ class CheckEnvFileTest(unittest.TestCase):
         self.assertEqual(errs_for(MALIBU_SUPPORT_AGENT_TOKEN=vals["COORDINATOR_OPERATOR_KEY"]), [])
 
     def test_min_bytes_counts_the_unquoted_value(self):
-        for name in ("GATEWAY_ADMIN_KEY", "MALIBU_SUPPORT_APPROVER_TOKEN"):
+        for name in ("GATEWAY_ADMIN_KEY", "MALIBU_SUPPORT_APPROVER_TOKEN", "MALIBU_SUPPORT_GRANT_TOKEN"):
             compose = f"a: ${{{name}:?required}}\n"
             for quote in ('"', "'"):
                 _, errs = mod.check(compose, f"{name}={quote}{'k' * 30}{quote}\n")

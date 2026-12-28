@@ -480,7 +480,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "8c6b07db4145a6bd82ac9268022b184429bbb9e8325b20cdd0fa619a330a4158"
+PROD_CANONICAL_SHA256 = "30982b719af117805f49698eb0ea0defbb338f69962e2c6a97013e187d9560bc"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1945,7 +1945,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "40dd09cc47392c0935dc59e738e0dab310a7d2ecf4e66ec4882a29b83aa1d10e"
+STANDBY_CANONICAL_SHA256 = "776d0e95c7463d889bd83349429373d13df1715d601471d942c801b7fc479734"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2144,6 +2144,10 @@ PROD_PUBLIC_ADMIN_MATCHERS: dict[str, list[list[str]]] = {
         ["path", "/admin/replication/status", "/admin/signup-metrics", "/admin/signups/summary",
          "/admin/seller/analytics"],
     ],
+    "@admin_support_grants": [
+        ["method", "POST"],
+        ["path", "/admin/support/grants/credit", "/admin/support/grants/unlimited"],
+    ],
 }
 PROD_INSTANCE_MATCHER = [["path", "/healthz", "/admin/*"]]
 PROD_GATEWAY_HANDLE = [(["import", "gateway_upstream"], None)]
@@ -2339,7 +2343,7 @@ def _check_prod_caddyfile(label: str, caddyfile: str, want_top: list[str]) -> tu
 def check_prod_caddy_routes(caddyfile: str, ops_caddyfile: str) -> list[str]:
     """Literal route rules for the two prod Caddyfile templates.
 
-    The public TLS site forwards PROD_PUBLIC_GATEWAY_PATHS and the two
+    The public TLS site forwards PROD_PUBLIC_GATEWAY_PATHS and the three
     PROD_PUBLIC_ADMIN_MATCHERS to the gateway; the caddy-ops site (:8080)
     forwards /healthz and /admin/* only; everything else is 404 on both."""
     label = "docker-compose.prod.yaml: Caddyfile"
@@ -2749,6 +2753,8 @@ def check_prod(
                 errors.append(f"docker-compose.prod.yaml: nested seller_marketplace not allowed under {top_k!r}")
 
         errors += _check_admin_keys_block("docker-compose.prod.yaml", gw_cfg)
+        if _dig(gw_cfg, ("support", "grant_token")) != "env:MALIBU_SUPPORT_GRANT_TOKEN":
+            errors.append("docker-compose.prod.yaml: gateway_yaml support.grant_token must be 'env:MALIBU_SUPPORT_GRANT_TOKEN'")
 
         aa_cfg = _dig(gw_cfg, ("features", "app_attest_guest"))
         if aa_cfg is not None:
@@ -2850,6 +2856,7 @@ def check_prod(
         "MALIBU_SUPPORT_WEBHOOK_SECRET",
         "MALIBU_SUPPORT_AGENT_TOKEN",
         "MALIBU_SUPPORT_APPROVER_TOKEN",
+        "MALIBU_SUPPORT_GRANT_TOKEN",
         "APPATTEST_GUEST_APP_IDS",
         *ADMIN_KEY_ENV.values(),
     )
@@ -3221,6 +3228,7 @@ def check_standby(
         "MALIBU_SUPPORT_WEBHOOK_SECRET",
         "MALIBU_SUPPORT_AGENT_TOKEN",
         "MALIBU_SUPPORT_APPROVER_TOKEN",
+        "MALIBU_SUPPORT_GRANT_TOKEN",
         *ADMIN_KEY_ENV.values(),
     )
     for env_name in gateway_only_env_names:
@@ -3261,6 +3269,8 @@ def check_standby(
                 errors.append("docker-compose.standby.yaml: gateway_yaml.admin must match docker-compose.prod.yaml")
         if st_cfg:
             errors += _check_admin_keys_block("docker-compose.standby.yaml", st_cfg)
+            if _dig(st_cfg, ("support", "grant_token")) != "env:MALIBU_SUPPORT_GRANT_TOKEN":
+                errors.append("docker-compose.standby.yaml: gateway_yaml support.grant_token must be 'env:MALIBU_SUPPORT_GRANT_TOKEN'")
         if st_cfg:
             cors_cfg = st_cfg.get("cors") if isinstance(st_cfg.get("cors"), dict) else {}
             allowed_origins = set(cors_cfg.get("allowed_origins") or []) if isinstance(cors_cfg.get("allowed_origins"), list) else set()

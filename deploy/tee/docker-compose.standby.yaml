@@ -145,6 +145,7 @@ x-malibu-templates:
       webhook_secret: env:MALIBU_SUPPORT_WEBHOOK_SECRET
       agent_token: env:MALIBU_SUPPORT_AGENT_TOKEN
       approver_token: env:MALIBU_SUPPORT_APPROVER_TOKEN
+      grant_token: env:MALIBU_SUPPORT_GRANT_TOKEN
       default_handler_mode: agent_copilot
       console_base_url: https://malibu.tech/console/tickets
 
@@ -490,6 +491,7 @@ services:
       MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
       MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}
       MALIBU_SUPPORT_APPROVER_TOKEN: ${MALIBU_SUPPORT_APPROVER_TOKEN:?required}
+      MALIBU_SUPPORT_GRANT_TOKEN: ${MALIBU_SUPPORT_GRANT_TOKEN:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
     volumes:
       - standby-config:/etc/malibu:ro

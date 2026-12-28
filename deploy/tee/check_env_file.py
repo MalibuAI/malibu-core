@@ -40,6 +40,7 @@ MIN_BYTES = {
     "MALIBU_SUPPORT_WEBHOOK_SECRET": 32,
     "MALIBU_SUPPORT_AGENT_TOKEN": 32,
     "MALIBU_SUPPORT_APPROVER_TOKEN": 32,
+    "MALIBU_SUPPORT_GRANT_TOKEN": 32,
     "GATEWAY_ADMIN_KEY": 32,
     "GATEWAY_REPLICATION_KEY": 32,
     "GATEWAY_ADMIN_READ_KEY": 32,
@@ -58,6 +59,20 @@ OTHER_CREDENTIALS = (
     "COORDINATOR_SERVICE_TOKEN",
     "MALIBU_SUPPORT_AGENT_TOKEN",
     "MALIBU_SUPPORT_APPROVER_TOKEN",
+    "MALIBU_SUPPORT_GRANT_TOKEN",
+)
+# The gateway also refuses to start when support.grant_token equals any of
+# these credentials (gateway/internal/config/{support,config}.go). Pairs with
+# SCOPED_KEYS are checked by the loop over OTHER_CREDENTIALS + SCOPED_KEYS.
+GRANT_TOKEN_ENV = "MALIBU_SUPPORT_GRANT_TOKEN"
+GRANT_TOKEN_DISTINCT_FROM = (
+    "MALIBU_SUPPORT_AGENT_TOKEN",
+    "MALIBU_SUPPORT_APPROVER_TOKEN",
+    "MALIBU_SUPPORT_WEBHOOK_SECRET",
+    "MACPROVIDER_KEY_HASH_SECRET",
+    "COORDINATOR_OPERATOR_KEY",
+    "COORDINATOR_SERVICE_TOKEN",
+    "COORDINATOR_PAYOUT_TOKEN",
 )
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL", "MACPROVIDER_GATEWAY_PEER_URL")
 APPATTEST_APP_ID_ENV = "APPATTEST_GUEST_APP_IDS"
@@ -564,12 +579,18 @@ def check(compose_text, env_text):
         errors += check_models_fragment(env, check_sealed_routes=SEALED_ROUTE_GUARD in compose_text)
     seen = {}
     for name in OTHER_CREDENTIALS + SCOPED_KEYS:
-        val = _unquoted(env.get(name, ""))
+        val = _unquoted(env.get(name, "")).strip()
         if name not in required or not val:
             continue
         if name in SCOPED_KEYS and val in seen:
             errors.append(f"{name}: must differ from {seen[val]}")
         seen.setdefault(val, name)
+    grant_val = _unquoted(env.get(GRANT_TOKEN_ENV, "")).strip()
+    if GRANT_TOKEN_ENV in required and grant_val:
+        for other in GRANT_TOKEN_DISTINCT_FROM:
+            other_val = _unquoted(env.get(other, "")).strip()
+            if other_val and grant_val == other_val:
+                errors.append(f"{GRANT_TOKEN_ENV}: must differ from {other}")
     return required, errors
 
 

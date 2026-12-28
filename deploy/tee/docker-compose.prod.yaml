@@ -14,9 +14,10 @@
 #   Phala gateway (L4 SNI passthrough via _dstack-app-address TXT, PROXY v2)
 #     -> caddy :443 (proxy_protocol + Let's Encrypt TLS-ALPN-01)
 #       -> /v1/*, /auth/*, /account, /docs, /privacy, /healthz, /.well-known/*,
-#          /admin/tickets, /admin/tickets/*, and GET on
+#          /admin/tickets, /admin/tickets/*, GET on
 #          /admin/replication/status, /admin/signup-metrics,
-#          /admin/signups/summary and /admin/seller/analytics
+#          /admin/signups/summary and /admin/seller/analytics, and POST on
+#          /admin/support/grants/credit and /admin/support/grants/unlimited
 #          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2 and .5)
 #             -> tee-router 127.0.0.1:18443 (shared netns, RAM-only ZDR)
 #                -> an inference backend that tee-router attests itself, under
@@ -293,25 +294,29 @@ x-malibu-templates:
       dry_run: false
 
     # Support chat and tickets (malibu-core#407/#408). The agent token,
-    # approver token, webhook URL and HMAC secret come from the encrypted env
-    # (required on the gateway service below). The agent token is the narrow
-    # support-bot credential: it cannot act as operator, close or reopen
-    # tickets, clear human_only, or send reply emails. The approver token is
-    # scoped to /admin/tickets* only: it may approve/discard drafts, reply
-    # directly, close tickets, and clear human_only, with agent read scope and
-    # redaction, while reopen and all other /admin/* routes stay operator-only.
-    # New tickets start in agent_copilot: the gateway stores agent replies as
-    # drafts until an operator or approver approves them. An older gateway
-    # image ignores the unknown support.approver_token YAML key (yaml.Unmarshal
-    # does not enforce KnownFields on support), though once schema v20 has run
-    # rolling back to an older image requires restoring the pre-deploy DB
-    # snapshot; rolling back to an image without the draft gate must also drop
+    # approver token, grant token, webhook URL and HMAC secret come from the
+    # encrypted env (required on the gateway service below). The agent token is
+    # the narrow support-bot credential: it cannot act as operator, close or
+    # reopen tickets, clear human_only, or send reply emails. The approver
+    # token is scoped to /admin/tickets* only: it may approve/discard drafts,
+    # reply directly, close tickets, and clear human_only, with agent read scope
+    # and redaction, while reopen and all other /admin/* routes stay
+    # operator-only. The grant token is scoped strictly to POST
+    # /admin/support/grants/credit and POST /admin/support/grants/unlimited
+    # (>= 32 bytes, distinct from all other keys and tokens). New tickets start
+    # in agent_copilot: the gateway stores agent replies as drafts until an
+    # operator or approver approves them. An older gateway image ignores the
+    # unknown support.approver_token YAML key (yaml.Unmarshal does not enforce
+    # KnownFields on support), though once schema v20 has run rolling back to
+    # an older image requires restoring the pre-deploy DB snapshot; rolling back
+    # to an image without the draft gate must also drop
     # MALIBU_SUPPORT_AGENT_TOKEN.
     support:
       webhook_url: env:MALIBU_SUPPORT_WEBHOOK_URL
       webhook_secret: env:MALIBU_SUPPORT_WEBHOOK_SECRET
       agent_token: env:MALIBU_SUPPORT_AGENT_TOKEN
       approver_token: env:MALIBU_SUPPORT_APPROVER_TOKEN
+      grant_token: env:MALIBU_SUPPORT_GRANT_TOKEN
       default_handler_mode: agent_copilot
       console_base_url: https://malibu.tech/console/tickets
 
@@ -548,6 +553,14 @@ x-malibu-templates:
             path /admin/replication/status /admin/signup-metrics /admin/signups/summary /admin/seller/analytics
         }
         handle @admin_read {
+            import gateway_upstream
+        }
+
+        @admin_support_grants {
+            method POST
+            path /admin/support/grants/credit /admin/support/grants/unlimited
+        }
+        handle @admin_support_grants {
             import gateway_upstream
         }
 
@@ -987,6 +1000,7 @@ services:
       MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
       MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}
       MALIBU_SUPPORT_APPROVER_TOKEN: ${MALIBU_SUPPORT_APPROVER_TOKEN:?required}
+      MALIBU_SUPPORT_GRANT_TOKEN: ${MALIBU_SUPPORT_GRANT_TOKEN:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
       APPATTEST_GUEST_APP_IDS: ${APPATTEST_GUEST_APP_IDS:?required}
     volumes:

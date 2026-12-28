@@ -97,7 +97,7 @@ type MinerClusterContext struct {
 
 const (
 	MaxDailyBridgeTelemetryPerMiner   = 5_000
-	MaxDailyBridgeTelemetryGNPerMiner = 2_500_000.0
+	MaxDailyBridgeTelemetryGNPerMiner = 250_000_000.0
 )
 
 // RoutedExecutionCommitResult reports the atomic outcome of persisting a

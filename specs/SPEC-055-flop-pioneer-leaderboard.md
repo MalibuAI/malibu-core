@@ -164,7 +164,7 @@ third-party Sybil feed hits (never the `2.0` claimed boost), and `0.0`
 (`excluded: true`) to opted-out or internally wash-flagged miners.
 `POST /internal/flop/bridge-telemetry` enforces 4 KiB strict JSON, pre-verify +
 per-miner expiry-evicted 8,192-slot rate limits, `"bridge:"` `request_id`s,
-`FlopGN <= 50,000` (`5,000` rows & `2,500,000` GN/miner/day by `proof.TS`), and
+telemetry `FlopGN <= 50,000,000` (`5,000` rows & `250,000,000` GN/miner/day by `proof.TS`), and
 HMAC-SHA256 `VerifyBridgeProof` (`15m` window, `60s` `executed_at` skew, migration
 039 indexes; `GatewayServiceToken` rejected). `withFlopCampaign` fails closed (`404`)
 unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback

@@ -366,6 +366,10 @@ func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request, 
 		fail(err)
 		return
 	}
+	if proof.FlopGN > MaxBridgeTelemetryTurnFlopGN {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "flop_gn exceeds telemetry cap")
+		return
+	}
 	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(proof.PubkeyHex, now) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
 		return

@@ -801,9 +801,9 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if mm, e := execPaid(resp1.RequestID, "ab", 100_000, "completed", mkProof(m1H, m1A, "df", 99)); e != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
 		t.Fatalf("mm=%+v/%v", mm, e)
 	}
-	wantCode("gn", postTel("POST", BridgeTelemetryRequest{Proof: mkProof(m2H, m2A, "bg", MaxBridgeProofFlopGN+1)}), 401)
+	wantCode("gn", postTel("POST", BridgeTelemetryRequest{Proof: mkProof(m2H, m2A, "bg", MaxBridgeTelemetryTurnFlopGN+1)}), 400)
 	wantCode("sq", postTel("POST", BridgeTelemetryRequest{RequestID: "rnq", Proof: mkProof(m2H, m2A, "sa", 11)}), 200)
-	if ns, e := execPaid("rnq", "ab", 1_000_000, "completed", mkProof(m2H, m2A, "sb", 22)); e != nil || ns.Duplicate || ns.AwardedPointsMicro == 0 {
+	if ns, e := execPaid("rnq", "ab", 1_000_000, "completed", mkProof(m2H, m2A, "sb", 500_000)); e != nil || ns.Duplicate || ns.AwardedPointsMicro == 0 || findMiner(m2A).RoutedGN < 500_000 {
 		t.Fatalf("nq=%+v/%v", ns, e)
 	}
 	capP := mkProof(m2H, m2A, "cu", 18)

@@ -21,9 +21,8 @@ import (
 )
 
 const (
-	maxProofAge          = 15 * time.Minute
-	maxProofFutureSkew   = 60 * time.Second
-	MaxBridgeProofFlopGN = 50_000.0
+	maxProofAge        = 15 * time.Minute
+	maxProofFutureSkew = 60 * time.Second
 )
 
 // VerifyBridgeProof verifies an X-Malibu-Flop-Proof token (`<base64url(payload)>.<hmac_sha256_hex>`),
@@ -73,8 +72,8 @@ func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload,
 	if payload.ChannelID == "" || payload.SettleTx == "" {
 		return BridgeProofPayload{}, fmt.Errorf("%w: channel_id and settle_tx are required", ErrInvalidProof)
 	}
-	if payload.PromptTokens < 0 || payload.CompletionTokens < 0 || math.IsNaN(payload.FlopGN) || math.IsInf(payload.FlopGN, 0) || payload.FlopGN < 0 || payload.FlopGN > MaxBridgeProofFlopGN {
-		return BridgeProofPayload{}, fmt.Errorf("%w: negative or out-of-bounds usage metrics", ErrInvalidProof)
+	if payload.PromptTokens < 0 || payload.CompletionTokens < 0 || math.IsNaN(payload.FlopGN) || math.IsInf(payload.FlopGN, 0) || payload.FlopGN < 0 {
+		return BridgeProofPayload{}, fmt.Errorf("%w: negative or invalid usage metrics", ErrInvalidProof)
 	}
 
 	nowUnix := now.UTC().Unix()
@@ -284,12 +283,17 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	}, nil
 }
 
+const MaxBridgeTelemetryTurnFlopGN = 50_000_000.0
+
 // RecordBridgeTelemetry verifies an HMAC settlement proof and records directory liveness/volume (0 points).
 func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetryRequest) (BridgeTelemetryResponse, error) {
 	now := s.now().UTC()
 	proof, err := VerifyBridgeProof(s.cfg.BridgeProofSecret, req.Proof, now)
 	if err != nil {
 		return BridgeTelemetryResponse{}, err
+	}
+	if proof.FlopGN > MaxBridgeTelemetryTurnFlopGN {
+		return BridgeTelemetryResponse{}, fmt.Errorf("%w: flop_gn exceeds telemetry cap", ErrInvalidInput)
 	}
 	reqID := strings.TrimSpace(req.RequestID)
 	if len(reqID) > 256 {

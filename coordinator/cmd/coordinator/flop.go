@@ -177,7 +177,7 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	} else {
 		subLog.Warn().Bool("token_set", tok != "").Bool("loopback", loopOK).Msg("flop bridge telemetry disabled")
 	}
-	// onGatewayInternalListener checks unforgeable gatewayInternalListenerKey{} on internalHTTP (internal_listener.go).
+	// onGatewayInternalListener checks unexported gatewayInternalListenerKey{} set only by newGatewayInternalHandler on internalHTTP (never any header); requestPaths checks raw, escaped, and path.Clean forms.
 	mux := http.NewServeMux()
 	mux.Handle(flop.InternalPrefix, handler)
 	mux.Handle("/", base)

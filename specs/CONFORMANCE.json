@@ -17618,7 +17618,8 @@
         "coordinator/internal/flop/flop_test.go:TestPassiveAllocationCapsAndPrivacy",
         "coordinator/internal/flop/active_test.go:TestActiveRoutedExecutionProofBillingAndRates",
         "coordinator/internal/flop/active_test.go:TestBridgeTelemetryEndpointScoringAndRefresh",
-        "coordinator/internal/flop/active_test.go:TestBridgeTelemetryConcurrentUpgradeAndReplayRace"
+        "coordinator/internal/flop/active_test.go:TestBridgeTelemetryConcurrentUpgradeAndReplayRace",
+        "coordinator/internal/flop/active_test.go:TestPGStoreRecordRoutedExecutionUpgradeAndCAS"
       ],
       "journeys": [],
       "evidence": [],

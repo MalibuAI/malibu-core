@@ -197,6 +197,13 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		}
 	}
 
+	// Count directory routed executions only when the turn settled cleanly and the miner is
+	// neither opted-out nor wash-flagged, keeping persisted bridge_proof_verified in LoadCampaignState
+	// and incremental in-memory snapshot updates strictly identical.
+	verifiedDirectoryTurn := zeroReason != "miner_opted_out" &&
+		zeroReason != "miner_wash_flagged" &&
+		zeroReason != "settlement_not_completed"
+
 	execRec := RoutedExecutionRecord{
 		RequestID:           req.RequestID,
 		HoldID:              charge.HoldID,
@@ -210,7 +217,7 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 		FlopGN:              proof.FlopGN,
 		FlopChannelID:       proof.ChannelID,
 		FlopSettleTx:        proof.SettleTx,
-		BridgeProofVerified: true,
+		BridgeProofVerified: verifiedDirectoryTurn,
 		ExecutedAt:          now,
 	}
 
@@ -244,8 +251,8 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	} else {
 		tier = ActiveTierNone
 		track = ""
-		if !commitRes.UpgradedFromTelemetry && zeroReason != "miner_opted_out" && zeroReason != "miner_wash_flagged" {
-			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, proof.FlopGN, now)
+		if verifiedDirectoryTurn && !commitRes.UpgradedFromTelemetry {
+			_, _ = s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.FlopGN, now)
 		}
 	}
 
@@ -262,9 +269,10 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	}, nil
 }
 
-// RecordBridgeTelemetry verifies an HMAC-signed FLOP bridge settlement proof and
-// records directory liveness and routed volume (`ActiveBridge`, `RoutedCount`, `RoutedGN`)
-// with zero Pioneer/Sprint points awarded.
+// RecordBridgeTelemetry verifies an HMAC-signed FLOP bridge settlement proof
+// (VerifyBridgeProof cryptographically verifies HMAC-SHA256, 15m replay window, and
+// ss58.DecodeSS58(MinerSS58) == PubkeyHex) and records directory liveness and routed
+// volume (`ActiveBridge`, `RoutedCount`, `RoutedGN`) with zero Pioneer/Sprint points awarded.
 func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetryRequest) (BridgeTelemetryResponse, error) {
 	now := s.now().UTC()
 	proof, err := VerifyBridgeProof(s.cfg.BridgeProofSecret, req.Proof, now)
@@ -368,7 +376,7 @@ func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetry
 		}, nil
 	}
 
-	routedCount, activeInSnap := s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, proof.FlopGN, now)
+	routedCount, activeInSnap := s.applyBridgeTelemetryToSnapshot(ctx, proof.PubkeyHex, proof.FlopGN, now)
 	return BridgeTelemetryResponse{
 		RequestID:    reqID,
 		PubkeyHex:    proof.PubkeyHex,
@@ -384,7 +392,7 @@ func sha256Hex(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex, ss58Addr string, flopGN float64, now time.Time) (int64, bool) {
+func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex string, flopGN float64, now time.Time) (int64, bool) {
 	s.mu.Lock()
 	if s.cached == nil {
 		s.mu.Unlock()
@@ -394,10 +402,6 @@ func (s *Service) applyBridgeTelemetryToSnapshot(ctx context.Context, pubkeyHex,
 	idx := -1
 	for i := range prev.Miners {
 		if _, mPub, err := decodeSS58Cached(prev.Miners[i].SS58Address); err == nil && mPub == pubkeyHex {
-			idx = i
-			break
-		}
-		if prev.Miners[i].SS58Address == ss58Addr {
 			idx = i
 			break
 		}
@@ -462,10 +466,6 @@ func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss5
 	idx := -1
 	for i := range miners {
 		if _, mPub, err := decodeSS58Cached(miners[i].SS58Address); err == nil && mPub == pubkeyHex {
-			idx = i
-			break
-		}
-		if miners[i].SS58Address == ss58Addr {
 			idx = i
 			break
 		}

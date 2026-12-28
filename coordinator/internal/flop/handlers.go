@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -243,18 +245,48 @@ func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return false
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 func (h *Handler) handleBridgeTelemetry(w http.ResponseWriter, r *http.Request) {
-	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(time.Now()) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Bridge telemetry rate limit exceeded")
+	hasGatewayBearer := h.gatewayServiceToken != "" &&
+		auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) != auth.BearerKindNone
+	if !hasGatewayBearer && !isLoopbackRemoteAddr(r.RemoteAddr) {
+		writeError(w, http.StatusForbidden, "permission_error", "loopback_required", "Bridge telemetry without gateway service token requires loopback peer")
 		return
 	}
 	var req BridgeTelemetryRequest
 	if !decodeStrictJSONBody(w, r, maxTelemetryBodyBytes, &req) {
 		return
 	}
+	// Verify the HMAC-SHA256 bridge proof BEFORE consuming rate-limit tokens so
+	// unauthenticated or invalid-proof floods fail in O(1) memory without starving
+	// valid flop-bridge telemetry submissions.
+	if _, err := VerifyBridgeProof(h.service.cfg.BridgeProofSecret, req.Proof, h.service.now().UTC()); err != nil {
+		if !hasGatewayBearer && errors.Is(err, ErrInvalidProof) {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
+			return
+		}
+		h.writeDomainError(w, err)
+		return
+	}
+	if h.telemetryLimiter != nil && !h.telemetryLimiter.allow(time.Now()) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Bridge telemetry rate limit exceeded")
+		return
+	}
 	resp, err := h.service.RecordBridgeTelemetry(r.Context(), req)
 	if err != nil {
-		if auth.GatewayInternalBearerMatches(r.Header, h.gatewayServiceToken) == auth.BearerKindNone && errors.Is(err, ErrInvalidProof) {
+		if !hasGatewayBearer && errors.Is(err, ErrInvalidProof) {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_proof", err.Error())
 			return
 		}

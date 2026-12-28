@@ -86,6 +86,8 @@ type Server struct {
 	telemetryMu     sync.Mutex
 	telemetryClosed bool
 	telemetryCh     chan bridgeTelemetryEvent
+	telemetryCtx    context.Context
+	telemetryCancel context.CancelFunc
 	telemetryWG     sync.WaitGroup
 	telemetryClient *http.Client
 }
@@ -142,11 +144,14 @@ func NewServer(cfg Config, runner SessionRunner, httpClient *http.Client, logger
 			allowLoopback := cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.BridgeTelemetryURL)
 			telemetryClient = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, allowLoopback)
 		}
+		tCtx, tCancel := context.WithCancel(context.Background())
+		s.telemetryCtx = tCtx
+		s.telemetryCancel = tCancel
 		s.telemetryClient = telemetryClient
 		s.telemetryCh = make(chan bridgeTelemetryEvent, bridgeTelemetryQueueCapacity)
 		for i := 0; i < bridgeTelemetryWorkerCount; i++ {
 			s.telemetryWG.Add(1)
-			go s.runBridgeTelemetryWorker()
+			go s.runBridgeTelemetryWorker(tCtx)
 		}
 	}
 	if cfg.Session.Pool.Enabled && len(cfg.Session.Pool.PrewarmModels) > 0 {
@@ -179,6 +184,7 @@ func (s *Server) Close(ctx context.Context) error {
 
 	s.telemetryMu.Lock()
 	hasTelemetry := s.telemetryCh != nil
+	tCancel := s.telemetryCancel
 	if !s.telemetryClosed && s.telemetryCh != nil {
 		s.telemetryClosed = true
 		close(s.telemetryCh)
@@ -193,6 +199,13 @@ func (s *Server) Close(ctx context.Context) error {
 		select {
 		case <-done:
 		case <-ctx.Done():
+			if tCancel != nil {
+				tCancel()
+			}
+			<-done
+		}
+		if tCancel != nil {
+			tCancel()
 		}
 	}
 
@@ -223,7 +236,7 @@ func (s *Server) enqueueBridgeTelemetry(ev bridgeTelemetryEvent) {
 	}
 }
 
-func (s *Server) runBridgeTelemetryWorker() {
+func (s *Server) runBridgeTelemetryWorker(workerCtx context.Context) {
 	defer s.telemetryWG.Done()
 	targetURL := strings.TrimSpace(s.cfg.BridgeTelemetryURL)
 	client := s.telemetryClient
@@ -231,12 +244,15 @@ func (s *Server) runBridgeTelemetryWorker() {
 		allowLoopback := s.cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(targetURL)
 		client = NewSafeHTTPClient(bridgeTelemetrySubmitTimeout, allowLoopback)
 	}
+	if workerCtx == nil {
+		workerCtx = context.Background()
+	}
 	for ev := range s.telemetryCh {
 		payloadBytes, err := json.Marshal(ev)
 		if err != nil {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), bridgeTelemetrySubmitTimeout)
+		ctx, cancel := context.WithTimeout(workerCtx, bridgeTelemetrySubmitTimeout)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
 		if err != nil {
 			cancel()

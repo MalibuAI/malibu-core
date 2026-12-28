@@ -692,7 +692,8 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	// request (SPEC-006-R046); nil on the paid path.
 	var free *appFreeLane
 	var wroteRequest atomic.Bool
-	defer func() { free.settle(wroteRequest.Load(), 0, 0) }()
+	// A free message that no later step settled got no answer: give it back.
+	defer func() { free.settle(wroteRequest.Load(), false, 0, 0) }()
 	// useFree reserves a free message and caps the output at the free
 	// lane's limit. quiet leaves a refusal unwritten (the caller keeps its
 	// paid answer); otherwise the refusal is written.
@@ -906,9 +907,15 @@ func (s *Server) serveEHBPTEE(
 	// closeCachedTok is the tee-router reported cached share of the prompt
 	// for a completed request (0 otherwise), clamped to the billed prompt.
 	var closeCachedTok int64
+	// freeCounted is set just before closeHold for the outcomes that use up a
+	// written free message (issue #675): an answer that delivered content,
+	// tee-router's refusal of the request itself, and every outcome the
+	// caller can bring about (a disconnect, the free lane's own time limit).
+	// A Malibu-side outage with no answer gives the message back.
+	var freeCounted bool
 	closeHold := func(promptTok, compTok int64, useBound bool, reason string) {
 		if free != nil {
-			free.settle(wroteRequest.Load(), promptTok, compTok)
+			free.settle(wroteRequest.Load(), freeCounted, promptTok, compTok)
 			return
 		}
 		// Send the cached share only when the admit priced a cache hit, as the
@@ -1040,6 +1047,7 @@ func (s *Server) serveEHBPTEE(
 	resp, err := s.forwardEHBPToTEEWithClient(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
 	if err != nil {
 		if r.Context().Err() != nil {
+			freeCounted = wroteRequest.Load()
 			closeHold(0, 0, wroteRequest.Load(), "client_disconnect")
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return
@@ -1048,7 +1056,9 @@ func (s *Server) serveEHBPTEE(
 			// The free lane's own time limit is not a tee-router failure:
 			// it never counts against the shared breaker, so free traffic
 			// cannot shut out paid sealed chat. The message stays counted
-			// once the request was written.
+			// once the request was written: a non-streamed request can run
+			// the model for the whole limit before any answer (issue #675).
+			freeCounted = wroteRequest.Load()
 			closeHold(0, 0, wroteRequest.Load(), "app_free_deadline")
 			writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP request failed")
 			return
@@ -1109,6 +1119,10 @@ func (s *Server) serveEHBPTEE(
 	}
 	if resp.StatusCode != http.StatusOK {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		// tee-router refused the request itself (a gated safety refusal) or
+		// the model's answer was over the size limit: that uses the free
+		// message. Other refusals can be Malibu-side and give it back.
+		freeCounted = appFreeCountsRefusal(resp.StatusCode, teeRouterErrorCode(rawErr))
 		closeHold(0, 0, false, "upstream_rejected")
 		if resp.StatusCode == http.StatusBadRequest {
 			// A gated request's safety refusals pass through unchanged. The
@@ -1151,9 +1165,16 @@ func (s *Server) serveEHBPTEE(
 		w.Header().Set(malibuTrustHeader, tier)
 	}
 	w.WriteHeader(http.StatusOK)
-	bytesRelayed, streamErr := streamEHBPBinaryBody(w, resp.Body)
+	var frames ehbpFrameTally
+	bytesRelayed, streamErr := streamEHBPBinaryBodyTally(w, resp.Body, &frames)
+	clientGone := frames.writeFailed || r.Context().Err() != nil
 
 	pTok, cTok, cachedTok, hasUsage := extractEHBPUsage(resp)
+	// tee-router opens an attested stream with one evidence frame. Only
+	// its response Content-Type decides, never the caller's stream hint.
+	attestedStream := upstreamAttested && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	// A caller that leaves mid-answer keeps the message used.
+	freeCounted = clientGone || appFreeAnswered(frames, hasUsage, attestedStream)
 	if hasUsage {
 		if pTok < 0 {
 			pTok = 0
@@ -1648,6 +1669,12 @@ func ehbpEstimateCompletionTokensFromCiphertext(bytesRelayed, maxTokens int64) i
 }
 
 func streamEHBPBinaryBody(w http.ResponseWriter, body io.Reader) (int64, error) {
+	return streamEHBPBinaryBodyTally(w, body, nil)
+}
+
+// streamEHBPBinaryBodyTally relays like streamEHBPBinaryBody and, when tally
+// is set, follows the frames that reached the client.
+func streamEHBPBinaryBodyTally(w http.ResponseWriter, body io.Reader, tally *ehbpFrameTally) (int64, error) {
 	flusher, _ := w.(http.Flusher)
 	if flusher != nil {
 		flusher.Flush()
@@ -1659,9 +1686,15 @@ func streamEHBPBinaryBody(w http.ResponseWriter, body io.Reader) (int64, error) 
 		n, readErr := body.Read(buf)
 		if n > 0 {
 			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				if tally != nil {
+					tally.writeFailed = true
+				}
 				return total, wErr
 			}
 			total += int64(n)
+			if tally != nil {
+				tally.observe(buf[:n])
+			}
 			if flusher != nil {
 				flusher.Flush()
 			}

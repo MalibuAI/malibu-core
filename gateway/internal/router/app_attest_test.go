@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-ehbp"
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-relayblind/appattest/appattesttest"
@@ -386,17 +387,129 @@ func TestAppAttestLinkedUnfundedAccountServedFree(t *testing.T) {
 	}
 }
 
-func TestAppAttestFreeLaneGiveBackOnlyBeforeWrite(t *testing.T) {
-	g := newGuestHarness(t, func(c *config.AppAttestGuestConfig) { c.PerDeviceDailyMessages = 2 })
-	key := g.mint(&guestDevice{})
-	// A tee-router refusal after the write stays counted.
-	g.mode.Store("safety503")
-	if c, _ := g.sealedChat(key, gatedTestModel); c != http.StatusServiceUnavailable {
-		t.Fatalf("safety refusal = %d", c)
+// resetBreakers closes every tee-router breaker (threshold 1 here).
+func (g *guestHarness) resetBreakers() {
+	m := g.srv.routerBackend
+	m.breakerMu.Lock()
+	clear(m.breakers)
+	m.breakerMu.Unlock()
+}
+
+func (g *guestHarness) freeUsed(key string) float64 {
+	g.t.Helper()
+	code, q := g.get("/v1/app/free-quota", key)
+	if code != http.StatusOK {
+		g.t.Fatalf("free-quota = %d %v", code, q["_raw"])
 	}
+	return q["used"].(float64)
+}
+
+// Issue #675: a free message counts only once tee-router answered. A
+// Malibu-side outage (5xx, a dropped connection, the safety check
+// unavailable, a refusal that is not about the request), an open breaker or
+// a 200 cut off before any content gives it back.
+func TestAppAttestFreeLaneGiveBackWhenNoAnswer(t *testing.T) {
+	g := newGuestHarness(t, func(c *config.AppAttestGuestConfig) {
+		c.PerDeviceDailyMessages = 1
+		c.MaxGiveBacksPerDevice = 10
+	})
+	key := g.mint(&guestDevice{})
+	for _, tc := range []struct {
+		mode     string
+		wantCode int
+		wantErr  string
+	}{
+		{"plain500", http.StatusBadGateway, "routed_backend_unavailable"},
+		{"other503", http.StatusBadGateway, "routed_backend_unavailable"},
+		{"safety503", http.StatusServiceUnavailable, "safety_check_unavailable"},
+		{"drop", http.StatusBadGateway, "routed_backend_unavailable"},
+		{"cutbefore", http.StatusOK, ""},
+		{"code400:model_not_allowed", http.StatusBadRequest, ""},
+	} {
+		g.mode.Store(tc.mode)
+		code, body := g.sealedChat(key, gatedTestModel)
+		if code != tc.wantCode || (tc.wantErr != "" && !bytes.Contains(body, []byte(tc.wantErr))) {
+			t.Fatalf("%s = %d %s; want %d %s", tc.mode, code, body, tc.wantCode, tc.wantErr)
+		}
+		if used := g.freeUsed(key); used != 0 {
+			t.Fatalf("%s used a free message (used %v)", tc.mode, used)
+		}
+		if tc.mode == "other503" {
+			// The open breaker answers before any message is reserved.
+			g.mode.Store("ok")
+			if code, body := g.sealedChat(key, gatedTestModel); code != http.StatusServiceUnavailable || !bytes.Contains(body, []byte("routed_backend_unavailable")) {
+				t.Fatalf("open breaker = %d %s", code, body)
+			}
+			if used := g.freeUsed(key); used != 0 {
+				t.Fatalf("open breaker used a free message (used %v)", used)
+			}
+		}
+		g.resetBreakers()
+	}
+	// The one message of the day is still there, and an answer uses it.
 	g.mode.Store("ok")
-	if _, q := g.get("/v1/app/free-quota", key); q["used"].(float64) != 1 {
-		t.Fatalf("refusal after the write was given back: %v", q["_raw"])
+	if code, body := g.sealedChat(key, gatedTestModel); code != http.StatusOK || !bytes.Contains(body, []byte("GATED-OK")) {
+		t.Fatalf("success = %d %s", code, body)
+	}
+	if used := g.freeUsed(key); used != 1 {
+		t.Fatalf("an answered message was not counted (used %v)", used)
+	}
+	if code, body := g.sealedChat(key, gatedTestModel); code != http.StatusTooManyRequests || !bytes.Contains(body, []byte("app_free_device_limit")) {
+		t.Fatalf("after the day's message = %d %s", code, body)
+	}
+	// Every written request is in the cost row, answered or not.
+	days, err := g.store.AppFreeSummary(context.Background(), 1, fixedNow())
+	if err != nil || len(days) != 1 || days[0].Messages != 1 || days[0].GiveBacks != 6 {
+		t.Fatalf("summary = %+v %v", days, err)
+	}
+}
+
+// An answer that delivered content counts even if the stream then failed,
+// and so does tee-router's refusal of the request itself.
+func TestAppAttestFreeLaneCountsAnswers(t *testing.T) {
+	g := newGuestHarness(t, func(c *config.AppAttestGuestConfig) { c.PerDeviceDailyMessages = 3 })
+	key := g.mint(&guestDevice{})
+	for i, tc := range []struct {
+		mode string
+		code int
+	}{{"cutafter", http.StatusOK}, {"block", http.StatusBadRequest}, {"ok", http.StatusOK}} {
+		mode := tc.mode
+		g.mode.Store(mode)
+		if code, body := g.sealedChat(key, gatedTestModel); code != tc.code {
+			t.Fatalf("%s = %d %s", mode, code, body)
+		}
+		g.resetBreakers()
+		if used := g.freeUsed(key); used != float64(i+1) {
+			t.Fatalf("%s: used %v, want %d", mode, used, i+1)
+		}
+	}
+}
+
+// The same rule holds for an unfunded linked account on the free lane.
+func TestAppAttestLinkedUnfundedGiveBackOnOutage(t *testing.T) {
+	g := newGuestHarness(t, nil)
+	account := createAccountAndKeyID(t, g.store, g.cfg, "acct-gated")
+	acctKey, _ := issueGatedKey(t, g.store, g.cfg, account)
+	dev := &guestDevice{}
+	g.mint(dev)
+	if c, b := g.post("/v1/auth/appattest/link", acctKey, g.proof(dev, appAttestPurposeLink, g.challenge())); c != http.StatusOK {
+		t.Fatalf("link = %d %v", c, b["_raw"])
+	}
+	g.admitStatus.Store(http.StatusPaymentRequired)
+	g.mode.Store("plain500")
+	if code, body := g.sealedChat(acctKey, gatedTestModel); code != http.StatusBadGateway {
+		t.Fatalf("linked outage = %d %s", code, body)
+	}
+	if used := g.freeUsed(acctKey); used != 0 {
+		t.Fatalf("outage used a linked account's free message (used %v)", used)
+	}
+	g.resetBreakers()
+	g.mode.Store("ok")
+	if code, _ := g.sealedChat(acctKey, gatedTestModel); code != http.StatusOK {
+		t.Fatalf("linked success = %d", code)
+	}
+	if used := g.freeUsed(acctKey); used != 1 {
+		t.Fatalf("linked answer not counted (used %v)", used)
 	}
 }
 
@@ -477,7 +590,7 @@ func TestAppAttestAppIDRemovalAndQuotaExpiry(t *testing.T) {
 
 // The free lane's own time limit is not a tee-router failure: it never
 // opens the shared breaker (threshold 1 in this harness) and the written
-// message stays counted.
+// message stays counted: a caller can make a request run that long.
 func TestAppFreeDeadlineSkipsBreaker(t *testing.T) {
 	g := newGuestHarness(t, func(c *config.AppAttestGuestConfig) {
 		c.PerDeviceDailyMessages = 3
@@ -499,4 +612,62 @@ func TestAppFreeDeadlineSkipsBreaker(t *testing.T) {
 	if _, q := g.get("/v1/app/free-quota", key); q["used"].(float64) != 2 {
 		t.Fatalf("written message after the deadline was given back: %v", q["_raw"])
 	}
+}
+
+// A caller that leaves after the request was written keeps the message
+// used (issue #675): only Malibu-side failures give it back.
+func TestAppFreeClientDisconnectAfterWriteCounts(t *testing.T) {
+	g := newGuestHarness(t, func(c *config.AppAttestGuestConfig) { c.PerDeviceDailyMessages = 3 })
+	key := g.mint(&guestDevice{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(g.block) }) }
+	t.Cleanup(release)
+	g.mode.Store("slow")
+	tr, err := ehbp.NewTransport(g.gw.URL, ehbp.WithKeysQuery("model="+gatedTestModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, g.gw.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"`+gatedTestModel+`","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(ehbpModelHeader, gatedTestModel)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := (&http.Client{Transport: tr}).Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for g.inFlight.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("request never reached tee-router")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	// A reserved message already shows as used, so wait for the settle (it
+	// releases the in-flight slot) before reading the count.
+	settled := func() bool {
+		g.srv.appAttest.mu.Lock()
+		defer g.srv.appAttest.mu.Unlock()
+		return g.srv.appAttest.inFlight == 0
+	}
+	for !settled() {
+		if time.Now().After(deadline) {
+			t.Fatal("the free message was never settled")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if used := g.freeUsed(key); used != 1 {
+		t.Fatalf("disconnect after the write: used %v, want 1", used)
+	}
+	days, err := g.store.AppFreeSummary(context.Background(), 1, fixedNow())
+	if err != nil || len(days) != 1 || days[0].GiveBacks != 0 || days[0].Requests != 1 {
+		t.Fatalf("summary = %+v %v", days, err)
+	}
+	release()
 }

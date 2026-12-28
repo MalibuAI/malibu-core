@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
 )
@@ -53,10 +55,15 @@ type appFreeLane struct {
 	once     sync.Once
 }
 
-// settle ends the reservation: a request never written to tee-router gets
-// its message back (R053, capped per device per day); a written one counts,
-// with its tokens in the daily cost row.
-func (l *appFreeLane) settle(wrote bool, promptTok, compTok int64) {
+// settle ends the reservation (issue #675). wrote marks a request written
+// to tee-router, which goes into the daily cost row with its tokens.
+// counted marks a message that is used: an answer (appFreeAnswered), a
+// refusal of the request itself (appFreeCountsRefusal), or an outcome the
+// caller can bring about once the request was written (a disconnect, the
+// free time limit). Every other outcome, a Malibu-side outage with no
+// answer, gives the message back (SPEC-006 R046, SPEC-IOS-001 R053; capped
+// per device per day).
+func (l *appFreeLane) settle(wrote, counted bool, promptTok, compTok int64) {
 	if l == nil {
 		return
 	}
@@ -67,9 +74,9 @@ func (l *appFreeLane) settle(wrote bool, promptTok, compTok int64) {
 			Token:            l.token,
 			DeviceKeyID:      l.device,
 			NewToday:         l.newToday,
-			GiveBack:         !wrote,
+			GiveBack:         !counted,
 			MaxGiveBacks:     l.cfg.MaxGiveBacksPerDevice,
-			Reached:          wrote,
+			Reached:          wrote || counted,
 			PromptTokens:     max(promptTok, 0),
 			CompletionTokens: max(compTok, 0),
 		}
@@ -229,4 +236,87 @@ func (s *Server) appFreeReserve(cfg config.AppAttestGuestConfig, st storage.AppA
 		}
 	}
 	return lane, nil
+}
+
+// ehbpGCMTagBytes is the AES-GCM tag on every sealed response frame: a frame
+// of exactly this length carries empty plaintext, the authenticated
+// end-of-stream frame (ehbp DerivedResponseWriter.Finish).
+const ehbpGCMTagBytes = 16
+
+// ehbpFrameTally follows the plaintext length prefixes of a sealed EHBP
+// response as it is relayed, without decrypting anything: the gateway sees
+// only frame sizes, which are already visible on the wire.
+type ehbpFrameTally struct {
+	hdr       [4]byte
+	hdrN      int
+	frameLen  uint32
+	remaining uint32
+	// dataFrames counts complete frames with plaintext; final is set when
+	// the end-of-stream frame arrived whole.
+	dataFrames int
+	final      bool
+	// writeFailed: a write to the client failed (the client left).
+	writeFailed bool
+}
+
+func (t *ehbpFrameTally) observe(b []byte) {
+	for len(b) > 0 {
+		if t.remaining > 0 {
+			n := min(uint32(len(b)), t.remaining)
+			t.remaining -= n
+			b = b[n:]
+			if t.remaining == 0 {
+				switch {
+				case t.frameLen == ehbpGCMTagBytes:
+					t.final = true
+				case t.frameLen > ehbpGCMTagBytes:
+					t.dataFrames++
+				}
+			}
+			continue
+		}
+		n := copy(t.hdr[t.hdrN:], b)
+		t.hdrN += n
+		b = b[n:]
+		if t.hdrN < len(t.hdr) {
+			return
+		}
+		t.hdrN = 0
+		// A zero length has no body (the ehbp reader skips such frames).
+		t.frameLen = binary.BigEndian.Uint32(t.hdr[:])
+		t.remaining = t.frameLen
+	}
+}
+
+// appFreeAnswered reports whether a sealed 200 answer delivered content to
+// the guest, which is when a free message counts (issue #675): the
+// authenticated end-of-stream frame reached the client, tee-router reported
+// usage, or at least one complete frame of content did. An attested
+// streamed answer opens with one evidence preamble frame, which is not
+// content. A stream cut off before its first content frame gives the
+// message back.
+func appFreeAnswered(t ehbpFrameTally, hasUsage, attestedStream bool) bool {
+	if t.final || hasUsage {
+		return true
+	}
+	preamble := 0
+	if attestedStream {
+		preamble = 1
+	}
+	return t.dataFrames > preamble
+}
+
+// appFreeCountsRefusal reports whether a non-200 answer from tee-router uses
+// the free message: a gated pass-through refusal of the request (content
+// policy, context too long, language, parameter) or an answer over the size
+// limit, for which the model already ran. Any other refusal can come from
+// Malibu's side (a route or key problem) and gives the message back.
+func appFreeCountsRefusal(status int, code string) bool {
+	switch status {
+	case http.StatusBadRequest:
+		return gatedkey.PassThrough400(code)
+	case http.StatusRequestEntityTooLarge:
+		return code == teeUpstreamResponseTooLarge
+	}
+	return false
 }

@@ -424,6 +424,26 @@ func newGatedTEEHarnessFull(t *testing.T, mutate func(*config.RouterBackendConfi
 		case "other503":
 			writeJSONErrorBody(w, http.StatusServiceUnavailable, "upstream_unavailable")
 			return
+		case "plain500":
+			writeJSONErrorBody(w, http.StatusInternalServerError, "server_error")
+			return
+		case "drop":
+			// The connection closes with no answer: a transport error.
+			panic(http.ErrAbortHandler)
+		case "cutbefore", "cutafter":
+			// A 200 that dies before (or after) its first content frame,
+			// without the end-of-stream frame.
+			ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
+			if err != nil {
+				t.Errorf("encrypt: %v", err)
+				return
+			}
+			ew.WriteHeader(http.StatusOK)
+			if mode == "cutafter" {
+				_, _ = ew.Write([]byte(`{"id":"c","choices":[{"message":{"content":"GATED-PART"}}]}`))
+			}
+			ew.Flush()
+			panic(http.ErrAbortHandler)
 		case "slow":
 			g.inFlight.Add(1)
 			<-g.block

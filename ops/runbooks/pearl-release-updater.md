@@ -1040,3 +1040,34 @@ immutable-checked offline DB copies preserving original mode/owner on
 embedded version, and records the rollout in
 `/var/lib/malibu-station-updater/coordinator-only-release.json` without
 mutating `current-release.json`.
+
+Re-running the script for a release that is already live is a no-op. It
+prints `already at <tag> (<commit>); skipping restart (pass --force-redeploy to
+override)` on stderr and one `{"result":"already_live",...}` line on stdout, and
+exits 0 without stopping the coordinator, taking an offline DB copy or touching
+any file. `scripts/ops/coordinator_live_state.py` decides this, once while
+inspecting the host and again after the remote rollout holds both deploy
+locks. "Already live" means all of:
+
+- `/healthz` on `:8444` and `:8443` reports the target embedded version;
+- the installed `coordinator`, `coordinator-cli` and present `stats-*` sidecars
+  are root-owned regular files hashing to the signed release's SHA-256s;
+- `macprovider-coordinator.service` is active, its running executable is that
+  `coordinator` binary (not a replaced `(deleted)` one), and it owns both ports;
+- `coordinator-only-release.json` names this tag, commit and binary hashes;
+- the release adds no `billing.routed_rate_card` rows to the live config.
+
+If anything differs, the script deploys as before and says why. A host whose
+last install came from the full station updater has no matching
+coordinator-only record, so its first coordinator-only run still redeploys once
+(restart and, with `--db-backup offline-copy`, a DB copy); run `--dry-run` first
+and check `would_skip` and `live_state.reasons`. A concurrent
+second run still fails with `could not lock` (exit 1); the no-op covers a run
+that arrives after an earlier run of the same release finished. If changed
+`stats-*` timers are still held for `stats-migrate`, the no-op lists them.
+
+A config- or overlay-only change (`coordinator.yaml`,
+`coordinator.pearl-overlays.yaml`, `coordinator.env`) is not a release change
+and does not trigger a restart. Restart the unit, or pass `--force-redeploy` to
+reinstall, back up and restart anyway. `--dry-run` reports `already_live`,
+`would_skip` and the `live_state` reasons.

@@ -13,6 +13,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCHEMA_CHECK = REPO_ROOT / "scripts" / "ops" / "coordinator_schema_check.py"
 DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "ops" / "deploy-pearl-coordinator.sh"
+LIVE_STATE_HELPER = REPO_ROOT / "scripts" / "ops" / "coordinator_live_state.py"
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -339,7 +340,13 @@ class DeployPearlCoordinatorScriptTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, msg=f"unexpected pass for {argv!r}")
             self.assertIn(expected_err, proc.stderr, msg=f"argv={argv!r} stderr={proc.stderr!r}")
 
-    def _build_signed_repo_and_release(self, tmp_path: pathlib.Path, *, non_additive_next: bool = False):
+    def _build_signed_repo_and_release(
+        self,
+        tmp_path: pathlib.Path,
+        *,
+        non_additive_next: bool = False,
+        release_yaml: str | None = None,
+    ):
         repo = tmp_path / "repo"
         repo.mkdir()
         _git(repo, "init")
@@ -350,6 +357,7 @@ class DeployPearlCoordinatorScriptTest(unittest.TestCase):
             "scripts/ops/deploy-pearl-coordinator.sh",
             "scripts/ops/coordinator_schema_check.py",
             "scripts/ops/sync_routed_rate_card.py",
+            "scripts/ops/coordinator_live_state.py",
             "scripts/station-schema-compat.py",
             "scripts/station-database-schema-fingerprint.py",
             "scripts/verify-station-runtime-release.sh",
@@ -391,6 +399,10 @@ class DeployPearlCoordinatorScriptTest(unittest.TestCase):
                 CoordinatorSchemaCheckTest.BASE_GO + '\nfunc Next() { _ = "ALTER TABLE accounts ADD COLUMN label TEXT" }\n',
                 encoding="utf-8",
             )
+        if release_yaml is not None:
+            dist_yaml = repo / "coordinator" / "dist" / "coordinator.yaml"
+            dist_yaml.parent.mkdir(parents=True, exist_ok=True)
+            dist_yaml.write_text(release_yaml, encoding="utf-8")
         _git(repo, "add", ".")
         _git(repo, "commit", "-m", "v1.0.1")
         _git(repo, "tag", "-a", "v1.0.1", "-m", "v1.0.1")
@@ -593,6 +605,191 @@ printf '{"status":"ok","version":"v1.0.0"}\\n'
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("refusing to skip DB backup", proc.stderr)
+
+    def _run_against_stub_host(
+        self,
+        tmp_path: pathlib.Path,
+        *,
+        extra_args: tuple[str, ...] = (),
+        version: str = "v1.0.1",
+        live_state: dict | None = None,
+        held_timers: list[str] | None = None,
+        release_yaml: str | None = None,
+        live_yaml: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path, pathlib.Path]:
+        """Run the whole script against a stub ssh/scp whose host runs the
+        target release. Returns the result, the rollout log and the scp marker."""
+        repo, bundle_dir, commit_sha, _asset_names = self._build_signed_repo_and_release(
+            tmp_path, non_additive_next=False, release_yaml=release_yaml
+        )
+        held_timers = held_timers or []
+        preflight = {"status": "ok", "version": version}
+        preflight_file = tmp_path / "preflight.json"
+        preflight_file.write_text(json.dumps(preflight), encoding="utf-8")
+        live_state_file = tmp_path / "live-state.json"
+        live_state_file.write_text(json.dumps(live_state if live_state is not None else {
+            "live": True, "reasons": [], "held_timers": held_timers,
+        }), encoding="utf-8")
+        live_yaml_file = tmp_path / "live-coordinator.yaml"
+        if live_yaml is not None:
+            live_yaml_file.write_text(live_yaml, encoding="utf-8")
+        live_args_log = tmp_path / "live-args.json"
+        rollout_log = tmp_path / "rollout.json"
+        scp_marker = tmp_path / "scp.called"
+        stub_bin = tmp_path / "bin"
+        stub_bin.mkdir()
+        _make_exec(
+            stub_bin / "ssh",
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+sys.stdin.read()
+cmd, args = sys.argv[2], sys.argv[3:]
+if "mktemp" in cmd:
+    print("/tmp/malibu-coord-stage.Abc123")
+elif cmd == "sudo bash -s --":
+    pathlib.Path({str(rollout_log)!r}).write_text(json.dumps(args), encoding="utf-8")
+elif cmd == "sudo python3 -I -":
+    pathlib.Path({str(live_args_log)!r}).write_text(json.dumps(args), encoding="utf-8")
+    print(pathlib.Path({str(live_state_file)!r}).read_text(encoding="utf-8"))
+elif cmd.startswith("sudo python3 -c "):
+    live_yaml = pathlib.Path({str(live_yaml_file)!r})
+    if not live_yaml.exists():
+        sys.exit(1)
+    sys.stdout.write(live_yaml.read_text(encoding="utf-8"))
+elif cmd == "bash -s --" and args and args[0].startswith("v"):
+    print(pathlib.Path({str(preflight_file)!r}).read_text(encoding="utf-8"))
+""",
+        )
+        _make_exec(stub_bin / "scp", f"#!/bin/sh\ntouch {scp_marker}\n")
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+        proc = subprocess.run(
+            [
+                "bash",
+                str(repo / "scripts" / "ops" / "deploy-pearl-coordinator.sh"),
+                "--tag",
+                "v1.0.1",
+                "--expected-commit",
+                commit_sha,
+                "--host",
+                "mock-pearl",
+                "--release-dir",
+                str(bundle_dir),
+                "--db-backup",
+                "offline-copy",
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.live_args_log = live_args_log
+        return proc, rollout_log, scp_marker
+
+    def test_already_live_release_exits_zero_before_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, rollout_log, scp_marker = self._run_against_stub_host(pathlib.Path(tmp))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertRegex(
+                proc.stderr,
+                r"already at v1\.0\.1 \([0-9a-f]{40}\); skipping restart \(pass --force-redeploy to override\)",
+            )
+            self.assertFalse(scp_marker.exists())
+            self.assertFalse(rollout_log.exists())
+
+    def test_force_redeploy_stages_and_runs_the_rollout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, rollout_log, scp_marker = self._run_against_stub_host(
+                pathlib.Path(tmp), extra_args=("--force-redeploy",)
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("--force-redeploy given", proc.stderr)
+            self.assertFalse(self.live_args_log.exists())
+            self.assertTrue(scp_marker.exists())
+            args = json.loads(rollout_log.read_text(encoding="utf-8"))
+            self.assertEqual(args[5], "offline-copy")
+            self.assertEqual(args[-1], "1")
+
+    def test_not_live_host_runs_the_rollout_without_force(self) -> None:
+        cases = {
+            "helper-not-live": {"live_state": {"live": False, "reasons": ["deploy lock busy"], "held_timers": []}},
+            "helper-output-without-live": {"live_state": {"status": "ok"}},
+            "old-version": {"version": "v1.0.0"},
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                proc, rollout_log, scp_marker = self._run_against_stub_host(pathlib.Path(tmp), **kwargs)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertNotIn("already at", proc.stderr)
+                self.assertTrue(scp_marker.exists())
+                self.assertEqual(json.loads(rollout_log.read_text(encoding="utf-8"))[-1], "0")
+
+    def test_live_state_check_gets_release_hashes_sidecars_and_lock_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, _rollout_log, _scp_marker = self._run_against_stub_host(pathlib.Path(tmp))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            args = json.loads(self.live_args_log.read_text(encoding="utf-8"))
+            self.assertEqual(args[0], "check")
+            sidecars = [args[i + 1].split(":")[0] for i, a in enumerate(args) if a == "--sidecar"]
+            self.assertEqual(sidecars, ["stats-billing-mirror", "stats-hardware-verifier", "stats-inventory-sync"])
+            locks = [args[i + 1] for i, a in enumerate(args) if a == "--probe-lock"]
+            self.assertEqual(
+                locks, ["/run/lock/malibu-station-updater.lock", "/opt/macprovider/.coordinator-deploy.lock"]
+            )
+            self.assertEqual(args[args.index("--owner-uid") + 1], "0")
+
+    def test_release_rate_card_rows_missing_live_runs_the_rollout(self) -> None:
+        release_yaml = RoutedRateCardSyncTest.RELEASE_WITH_ADD
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, rollout_log, _ = self._run_against_stub_host(
+                pathlib.Path(tmp), release_yaml=release_yaml, live_yaml=RoutedRateCardSyncTest.BASE_YAML
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("already at", proc.stderr)
+            self.assertTrue(rollout_log.exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, rollout_log, _ = self._run_against_stub_host(
+                pathlib.Path(tmp), release_yaml=release_yaml, live_yaml=release_yaml
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("skipping restart", proc.stderr)
+            self.assertFalse(rollout_log.exists())
+        # An unreadable live coordinator.yaml is "not live", never fatal.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, rollout_log, _ = self._run_against_stub_host(pathlib.Path(tmp), release_yaml=release_yaml)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("skipping restart", proc.stderr)
+            self.assertTrue(rollout_log.exists())
+
+    def test_force_redeploy_skips_the_live_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # The live coordinator.yaml read would fail; a forced run never makes it.
+            proc, rollout_log, _ = self._run_against_stub_host(
+                pathlib.Path(tmp), extra_args=("--force-redeploy",), release_yaml=RoutedRateCardSyncTest.RELEASE_WITH_ADD
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertFalse(self.live_args_log.exists())
+            self.assertEqual(json.loads(rollout_log.read_text(encoding="utf-8"))[-1], "1")
+
+    def test_skip_reports_held_sidecar_timers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, _, _ = self._run_against_stub_host(pathlib.Path(tmp), held_timers=["stats-billing-mirror.timer"])
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("disabled (possibly held until stats-migrate completes): stats-billing-mirror.timer", proc.stderr)
+            self.assertEqual(json.loads(proc.stdout.strip().splitlines()[-1])["result"], "already_live")
+
+    def test_dry_run_reports_already_live(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, rollout_log, scp_marker = self._run_against_stub_host(pathlib.Path(tmp), extra_args=("--dry-run",))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertIs(out["already_live"], True)
+            self.assertIs(out["force_redeploy"], False)
+            self.assertIs(out["would_skip"], True)
+            self.assertIs(out["live_state"]["live"], True)
+            self.assertFalse(scp_marker.exists())
+            self.assertFalse(rollout_log.exists())
 
     def test_preflight_rejects_bad_healthz_shape_and_symlink_release_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -830,6 +1027,11 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "if cmd == 'show' and sys.argv[3] in sandbox:\n"
             "    print(sandbox[sys.argv[3]])\n"
             "    sys.exit(0)\n"
+            "if cmd == 'show' and sys.argv[3] in ('ActiveState', 'SubState', 'MainPID'):\n"
+            "    up = state.get(unit, {}).get('active') == 'active'\n"
+            "    print({'ActiveState': 'active' if up else 'inactive', 'SubState': 'running' if up else 'dead',\n"
+            "           'MainPID': os.environ.get('FAKE_MAINPID', '4242') if up else '0'}[sys.argv[3]])\n"
+            "    sys.exit(0)\n"
             "if cmd == 'show':\n"
             "    n = state.setdefault('_nrestarts', 0)\n"
             "    if os.environ.get('FAKE_CRASHLOOP') == '1' and state.get(unit, {}).get('active') == 'active':\n"
@@ -933,6 +1135,21 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "print(json.dumps({'status': 'ok', 'version': ver}))\n",
             encoding="utf-8",
         )
+        (fake_bin / "ss").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "pid = os.environ.get('FAKE_LISTENER_PID', os.environ.get('FAKE_MAINPID', '4242'))\n"
+            "for port in (8443, 8444):\n"
+            "    print(f'LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:* users:((\"coordinator\",pid={pid},fd=7))')\n"
+            "if os.environ.get('FAKE_SS_SPLIT_LINE') == '1':\n"
+            "    print('LISTEN 0 4096 127.0.0.2:8443 0.0.0.0:* users:((\"pid=4242')\n"
+            "    print('\",pid=999,fd=3))')\n",
+            encoding="utf-8",
+        )
+        fake_proc = root / "proc"
+        (fake_proc / "4242").mkdir(parents=True)
+        (fake_proc / "4242" / "exe").symlink_to(opt_mp / "coordinator")
+        shutil.copy2(LIVE_STATE_HELPER, stage / "coordinator_live_state.py")
         if shutil.which("flock") is None:
             (fake_bin / "flock").write_text(
                 "#!/usr/bin/env python3\n"
@@ -961,6 +1178,8 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             .replace("/etc/macprovider", str(etc_mp))
             .replace("/run/lock", str(run_lock))
             .replace("meta.st_uid != 0", f"meta.st_uid != {uid}")
+            .replace("--owner-uid 0", f"--owner-uid {uid}")
+            .replace("--proc-root /proc", f"--proc-root {fake_proc}")
             .replace("meta.st_gid != 0", f"meta.st_gid != {gid}")
         )
         remote_script = tmp_path / "remote_rollout.sh"
@@ -982,6 +1201,7 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "var_updater": var_updater,
             "run_lock": run_lock,
             "stage": stage,
+            "proc": fake_proc,
             "db_path": db_path,
             "state_file": state_file,
             "log_file": log_file,
@@ -1000,6 +1220,7 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
         health_timeout: str = "1",
         extra_env: dict[str, str] | None = None,
         allow_config_only: bool = False,
+        force_redeploy: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = dict(h["env"])  # type: ignore[arg-type]
         if extra_env:
@@ -1019,6 +1240,7 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
                 "non_additive",
                 str(h["sidecar_spec"]),
                 "1" if allow_config_only else "0",
+                "1" if force_redeploy else "0",
             ],
             env=env,
             capture_output=True,
@@ -1401,6 +1623,203 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             conn.close()
 
+    def _install_staged_release_as_live(self, h: dict[str, object]) -> None:
+        stage, opt_mp, opt_stats = h["stage"], h["opt_mp"], h["opt_stats"]
+        assert isinstance(stage, pathlib.Path) and isinstance(opt_mp, pathlib.Path) and isinstance(opt_stats, pathlib.Path)
+        shutil.copy2(stage / "coordinator-linux-amd64", opt_mp / "coordinator")
+        shutil.copy2(stage / "coordinator-cli-linux-amd64", opt_mp / "coordinator-cli")
+        shutil.copy2(stage / "stats-billing-mirror-linux-amd64", opt_stats / "stats-billing-mirror")
+        var_updater = h["var_updater"]
+        assert isinstance(var_updater, pathlib.Path)
+        (var_updater / "coordinator-only-release.json").write_text(
+            json.dumps(
+                {
+                    "tag": "v1.0.1",
+                    "commit": "a" * 40,
+                    "coordinator_sha256": h["coord_sha"],
+                    "coordinator_cli_sha256": h["cli_sha"],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _systemctl_calls(self, h: dict[str, object]) -> str:
+        log = pathlib.Path(str(h["log_file"]))
+        return log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def test_already_live_release_is_a_noop_under_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL")
+            self._install_staged_release_as_live(h)
+            proc = self._run_remote(h, db_action="offline-copy")
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn(
+                "already at v1.0.1 (" + "a" * 40 + "); skipping restart (pass --force-redeploy to override)",
+                proc.stderr,
+            )
+            self.assertNotIn("Failure detected", proc.stderr)
+            calls = self._systemctl_calls(h)
+            self.assertNotIn("stop ", calls)
+            self.assertNotIn("restart ", calls)
+            opt_mp, opt_stats, var_db, var_updater, stage = (
+                h["opt_mp"], h["opt_stats"], h["var_db"], h["var_updater"], h["stage"]
+            )
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(opt_stats, pathlib.Path)
+            assert isinstance(var_db, pathlib.Path) and isinstance(var_updater, pathlib.Path)
+            assert isinstance(stage, pathlib.Path)
+            # No duplicate offline copy, no binary backups, nothing left staged.
+            self.assertEqual(list(var_db.glob("*.bak-pre-*")), [])
+            self.assertEqual(list(opt_mp.glob("*.bak-pre-*")), [])
+            self.assertEqual(list(opt_stats.glob("*.bak-pre-*")), [])
+            self.assertEqual(list(opt_mp.glob("*.new")), [])
+            self.assertEqual(list(opt_stats.glob("*.new")), [])
+            self.assertFalse(stage.exists())
+            rec = json.loads((var_updater / "coordinator-only-release.json").read_text(encoding="utf-8"))
+            self.assertNotIn("installed_at", rec)
+            self.assertEqual(
+                json.loads(proc.stdout.strip().splitlines()[-1]),
+                {"result": "already_live", "tag": "v1.0.1", "commit": "a" * 40, "embedded_version": "v1.0.1"},
+            )
+            # The --validate-boot check was never run either.
+            self.assertFalse(pathlib.Path(f"{h['log_file']}.run").exists())
+
+    def test_force_redeploy_reinstalls_and_restarts_an_already_live_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL")
+            self._install_staged_release_as_live(h)
+            proc = self._run_remote(h, db_action="offline-copy", force_redeploy=True)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("skipping restart", proc.stderr)
+            calls = self._systemctl_calls(h)
+            self.assertIn("stop macprovider-coordinator.service", calls)
+            self.assertIn("restart macprovider-coordinator.service", calls)
+            var_db, var_updater = h["var_db"], h["var_updater"]
+            assert isinstance(var_db, pathlib.Path) and isinstance(var_updater, pathlib.Path)
+            self.assertEqual(len(list(var_db.glob("coordinator.db.bak-pre-v1.0.1-*"))), 1)
+            rec = json.loads((var_updater / "coordinator-only-release.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["tag"], "v1.0.1")
+
+    def test_partially_live_release_is_not_skipped(self) -> None:
+        # Each case leaves exactly one thing different from the target release.
+        def sidecar_differs(h: dict[str, object]) -> dict[str, str]:
+            opt_stats = h["opt_stats"]
+            assert isinstance(opt_stats, pathlib.Path)
+            (opt_stats / "stats-billing-mirror").write_text("#!/bin/sh\necho 'sidecar-old'\n", encoding="utf-8")
+            return {}
+
+        def cli_differs(h: dict[str, object]) -> dict[str, str]:
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            (opt_mp / "coordinator-cli").write_text("#!/bin/sh\necho 'v1.0.0'\n", encoding="utf-8")
+            return {}
+
+        def old_version_running(h: dict[str, object]) -> dict[str, str]:
+            return {"FAKE_HEALTHZ_VERSION": "v1.0.0"}
+
+        def healthz_down(h: dict[str, object]) -> dict[str, str]:
+            return {"FAKE_HEALTHZ_FAIL": "1"}
+
+        def coordinator_differs(h: dict[str, object]) -> dict[str, str]:
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            (opt_mp / "coordinator").write_text("#!/bin/sh\necho 'v1.0.0'\n", encoding="utf-8")
+            return {}
+
+        def running_exe_deleted(h: dict[str, object]) -> dict[str, str]:
+            proc_dir, opt_mp = h["proc"], h["opt_mp"]
+            assert isinstance(proc_dir, pathlib.Path) and isinstance(opt_mp, pathlib.Path)
+            exe = proc_dir / "4242" / "exe"
+            exe.unlink()
+            exe.symlink_to(f"{opt_mp / 'coordinator'} (deleted)")
+            return {}
+
+        def running_exe_other_binary(h: dict[str, object]) -> dict[str, str]:
+            proc_dir, opt_mp = h["proc"], h["opt_mp"]
+            assert isinstance(proc_dir, pathlib.Path) and isinstance(opt_mp, pathlib.Path)
+            exe = proc_dir / "4242" / "exe"
+            exe.unlink()
+            exe.symlink_to(opt_mp / "coordinator-cli")
+            return {}
+
+        def listener_is_another_process(h: dict[str, object]) -> dict[str, str]:
+            return {"FAKE_LISTENER_PID": "999"}
+
+        def listener_name_hides_pid(h: dict[str, object]) -> dict[str, str]:
+            return {"FAKE_SS_SPLIT_LINE": "1"}
+
+        def unit_not_running(h: dict[str, object]) -> dict[str, str]:
+            state_file = pathlib.Path(str(h["state_file"]))
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            state["macprovider-coordinator.service"]["active"] = "inactive"
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            return {}
+
+        def stale_release_record(h: dict[str, object]) -> dict[str, str]:
+            var_updater = h["var_updater"]
+            assert isinstance(var_updater, pathlib.Path)
+            (var_updater / "coordinator-only-release.json").write_text('{"tag": "v1.0.0"}', encoding="utf-8")
+            return {}
+
+        def missing_release_record(h: dict[str, object]) -> dict[str, str]:
+            var_updater = h["var_updater"]
+            assert isinstance(var_updater, pathlib.Path)
+            (var_updater / "coordinator-only-release.json").unlink()
+            return {}
+
+        def symlinked_binary(h: dict[str, object]) -> dict[str, str]:
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            real = opt_mp / "coordinator-cli.real"
+            (opt_mp / "coordinator-cli").rename(real)
+            (opt_mp / "coordinator-cli").symlink_to(real)
+            return {}
+
+        def group_writable_binary(h: dict[str, object]) -> dict[str, str]:
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            (opt_mp / "coordinator-cli").chmod(0o770)
+            return {}
+
+        for label, mutate in (
+            ("sidecar", sidecar_differs),
+            ("cli", cli_differs),
+            ("coordinator", coordinator_differs),
+            ("version", old_version_running),
+            ("healthz", healthz_down),
+            ("exe-deleted", running_exe_deleted),
+            ("exe-other", running_exe_other_binary),
+            ("listener", listener_is_another_process),
+            ("listener-split-line", listener_name_hides_pid),
+            ("unit", unit_not_running),
+            ("record-stale", stale_release_record),
+            ("record-missing", missing_release_record),
+            ("symlink", symlinked_binary),
+            ("group-writable", group_writable_binary),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL")
+                self._install_staged_release_as_live(h)
+                extra_env = mutate(h)
+                proc = self._run_remote(h, db_action="offline-copy", extra_env=extra_env)
+                self.assertNotIn("skipping restart", proc.stderr)
+                self.assertIn("stop macprovider-coordinator.service", self._systemctl_calls(h))
+
+    def test_release_that_adds_routed_rate_card_rows_is_not_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL")
+            self._install_staged_release_as_live(h)
+            opt_mp, stage = h["opt_mp"], h["stage"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(stage, pathlib.Path)
+            live_yaml = opt_mp / "coordinator.yaml"
+            live_yaml.write_text(RoutedRateCardSyncTest.BASE_YAML, encoding="utf-8")
+            (stage / "release-coordinator.yaml").write_text(RoutedRateCardSyncTest.RELEASE_WITH_ADD, encoding="utf-8")
+            shutil.copy2(REPO_ROOT / "scripts" / "ops" / "sync_routed_rate_card.py", stage / "sync_routed_rate_card.py")
+            proc = self._run_remote(h, db_action="skip")
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("skipping restart", proc.stderr)
+            self.assertIn("beta/model-b:", live_yaml.read_text(encoding="utf-8"))
+            self.assertIn("restart macprovider-coordinator.service", self._systemctl_calls(h))
+
     def test_crash_loop_is_detected_without_waiting_for_the_full_health_timeout(self) -> None:
         import time
 
@@ -1772,6 +2191,83 @@ class RoutedRateCardSyncTest(unittest.TestCase):
             self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
             state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
             self.assertEqual(state["macprovider-coordinator.service"]["active"], "active")
+
+
+class CoordinatorLiveStateHelperTest(unittest.TestCase):
+    def _sha(self, path: pathlib.Path) -> str:
+        proc = subprocess.run(
+            ["python3", str(LIVE_STATE_HELPER), "sha256", "--owner-uid", str(os.getuid()), str(path)],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        return proc.stdout.strip()
+
+    def test_sha256_only_for_safely_installed_regular_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            good = d / "good"
+            good.write_bytes(b"bin")
+            good.chmod(0o750)
+            self.assertEqual(self._sha(good), hashlib.sha256(b"bin").hexdigest())
+            link = d / "link"
+            link.symlink_to(good)
+            self.assertEqual(self._sha(link), "")
+            writable = d / "writable"
+            writable.write_bytes(b"bin")
+            writable.chmod(0o770)
+            self.assertEqual(self._sha(writable), "")
+            linked = d / "hardlinked"
+            linked.write_bytes(b"bin")
+            linked.chmod(0o750)
+            os.link(linked, d / "second-name")
+            self.assertEqual(self._sha(linked), "")
+            fifo = d / "fifo"
+            os.mkfifo(fifo)
+            self.assertEqual(self._sha(fifo), "")  # returns instead of blocking
+            self.assertEqual(self._sha(d / "missing"), "")
+            proc = subprocess.run(
+                ["python3", str(LIVE_STATE_HELPER), "sha256", "--owner-uid", str(os.getuid() + 1), str(good)],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            self.assertEqual(proc.stdout.strip(), "")
+
+    def test_held_deploy_lock_is_never_live(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            lock = d / "deploy.lock"
+            lock.write_text("", encoding="utf-8")
+            argv = [
+                "python3", str(LIVE_STATE_HELPER), "check",
+                "--install-dir", str(d / "absent"), "--stats-dir", str(d / "absent-stats"),
+                "--state-dir", str(d / "absent-state"), "--proc-root", str(d / "proc"),
+                "--owner-uid", str(os.getuid()), "--tag", "v1.0.1", "--commit", "a" * 40,
+                "--coordinator-sha256", "0" * 64, "--cli-sha256", "0" * 64,
+                "--probe-lock", str(lock), "--probe-lock", str(d / "never-created.lock"),
+            ]
+            fd = os.open(lock, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = json.loads(subprocess.run(argv, capture_output=True, text=True, check=True, timeout=30).stdout)
+            finally:
+                os.close(fd)
+            self.assertIs(held["live"], False)
+            self.assertIn(f"deploy lock {lock} is held by another run", held["reasons"])
+            free = json.loads(subprocess.run(argv, capture_output=True, text=True, check=True, timeout=30).stdout)
+            self.assertFalse(any("deploy lock" in r for r in free["reasons"]))
+
+    def test_rejects_malformed_hashes_and_sidecar_names(self) -> None:
+        base = [
+            "python3", str(LIVE_STATE_HELPER), "check", "--install-dir", "/x", "--stats-dir", "/x",
+            "--state-dir", "/x", "--proc-root", "/x", "--owner-uid", "0", "--tag", "v1.0.1",
+            "--commit", "a" * 40, "--cli-sha256", "0" * 64,
+        ]
+        for extra in (
+            ["--coordinator-sha256", "ABC"],
+            ["--coordinator-sha256", "0" * 64, "--sidecar", "../etc/passwd:" + "0" * 64],
+        ):
+            proc = subprocess.run(base + extra, capture_output=True, text=True, check=False, timeout=10)
+            self.assertEqual(proc.returncode, 2, msg=proc.stderr)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,20 @@ to `--validate-config` with a warning), and the service user must be able to
 read the configured trusted-pool manifest witness and write to its directory
 (skipped when the binary reports trusted pools as off). These checks run under
 the live unit's filesystem restrictions.
+
+A run whose release is already live is a no-op that exits 0 without stopping,
+backing up or replacing anything. "Already live" (scripts/ops/coordinator_live_state.py)
+means: /healthz on both ports reports the target version; the installed
+coordinator, coordinator-cli and stats sidecars are root-owned regular files
+hashing to the release's SHA-256s; the coordinator unit is active and its
+running executable is that coordinator binary and serves both ports; the
+coordinator-only release record names this release; and the release adds no
+billing.routed_rate_card rows. It is checked while inspecting the host (only
+when neither deploy lock is held) and again after the remote rollout holds
+both locks, so a run that reaches the lock after an earlier run of the same
+release finished exits 0 (a concurrent run still fails at the lock). A
+config- or overlay-only change is not a release change: pass --force-redeploy
+to reinstall and restart anyway.
 The offline copy is taken under a SQLite write lock and hashed; a rollback
 restores only the databases that changed since their backup, verifying each
 against that hash, and stops waiting as soon as systemd restarts a
@@ -35,6 +49,8 @@ Options:
   --allow-config-only-check       Deploy a binary that predates --validate-boot (for example an
                                   older tag as a rollback) with only --validate-config; the live
                                   autotune feeds are then NOT checked before the stop
+  --force-redeploy                Reinstall and restart even when the target release is already
+                                  installed and running (by default such a run is a no-op)
   -h, --help                      Show help
 EOF
 }
@@ -60,6 +76,7 @@ release_dir=""
 health_timeout="90"
 dry_run=false
 allow_config_only_check=0
+force_redeploy=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -104,6 +121,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-config-only-check)
       allow_config_only_check=1
+      shift
+      ;;
+    --force-redeploy)
+      force_redeploy=1
       shift
       ;;
     -h|--help)
@@ -153,6 +174,8 @@ command -v scp >/dev/null 2>&1 || die "scp is required locally"
 
 sync_rate_card_helper="$script_dir/sync_routed_rate_card.py"
 [[ -f "$sync_rate_card_helper" && ! -L "$sync_rate_card_helper" ]] || die "missing helper: $sync_rate_card_helper"
+live_state_helper="$script_dir/coordinator_live_state.py"
+[[ -f "$live_state_helper" && ! -L "$live_state_helper" ]] || die "missing helper: $live_state_helper"
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/pearl-coord-deploy.XXXXXX")"
 chmod 700 "$workdir"
@@ -557,28 +580,109 @@ if [ "$(git -C "$repo_root" cat-file -t "${expected_commit}:coordinator/dist/coo
   has_release_yaml=true
 fi
 
-if [[ "$dry_run" == true ]]; then
-  routed_sync_json="$workdir/routed-sync.json"
+routed_sync_json="$workdir/routed-sync.json"
+routed_sync_fetched=false
+# fetch_routed_rate_card_diff writes the billing.routed_rate_card diff between
+# the release commit and the live host to $routed_sync_json (once per run);
+# returns 1 if the live file cannot be read or diffed.
+fetch_routed_rate_card_diff() {
+  [[ "$routed_sync_fetched" == true ]] && return 0
   if [[ "$has_release_yaml" == true ]]; then
     live_yaml_local="$workdir/live-coordinator.yaml"
     if ssh "$host" 'sudo python3 -c "import os,stat,sys; fd=os.open(\"/opt/macprovider/coordinator.yaml\", os.O_RDONLY|getattr(os,\"O_NOFOLLOW\",0)); st=os.fstat(fd); assert stat.S_ISREG(st.st_mode); w=sys.stdout.buffer.write; (lambda: [w(c) for c in iter(lambda: os.read(fd, 1<<20), b\"\")])(); os.close(fd)"' >"$live_yaml_local"; then
       chmod 600 "$live_yaml_local"
-      python3 "$sync_rate_card_helper" diff --release "$release_yaml_local" --live "$live_yaml_local" >"$routed_sync_json" ||
-        die "failed to diff billing.routed_rate_card against live host"
+      if ! python3 "$sync_rate_card_helper" diff --release "$release_yaml_local" --live "$live_yaml_local" >"$routed_sync_json"; then
+        printf '[deploy-pearl-coordinator] failed to diff billing.routed_rate_card against live host\n' >&2
+        return 1
+      fi
     else
-      die "failed to read live /opt/macprovider/coordinator.yaml for dry-run diff"
+      printf '[deploy-pearl-coordinator] failed to read live /opt/macprovider/coordinator.yaml for the billing.routed_rate_card diff\n' >&2
+      return 1
     fi
   else
     printf '{"skipped":"no coordinator/dist/coordinator.yaml blob at expected commit"}\n' >"$routed_sync_json"
   fi
-  python3 - "$tag" "$expected_commit" "$expected_embedded_version" "$live_version" "$schema_cls" "$db_action" "$verified_meta" "$host" "$routed_sync_json" <<'PY'
+  routed_sync_fetched=true
+}
+
+# Idempotency, first pass (advisory). scripts/ops/coordinator_live_state.py
+# owns the decision; it runs here as root over ssh, reporting "not live" while
+# either deploy lock is held, and again in the rollout under both locks, which
+# is authoritative. A forced deploy skips this unless it is a dry run.
+live_state_json="$workdir/live-state.json"
+printf '{"live":false,"reasons":["not checked"],"held_timers":[]}\n' >"$live_state_json"
+already_live=false
+if [[ "$force_redeploy" != "1" || "$dry_run" == true ]]; then
+  live_args=(check
+    --install-dir /opt/macprovider
+    --stats-dir /opt/macprovider-stats
+    --state-dir /var/lib/malibu-station-updater
+    --proc-root /proc
+    --owner-uid 0
+    --tag "$tag"
+    --commit "$expected_commit"
+    --coordinator-sha256 "$coord_sha"
+    --cli-sha256 "$cli_sha"
+    --probe-lock /run/lock/malibu-station-updater.lock
+    --probe-lock /opt/macprovider/.coordinator-deploy.lock)
+  while IFS= read -r sidecar_arg; do
+    [[ -n "$sidecar_arg" ]] && live_args+=(--sidecar "$sidecar_arg")
+  done < <(python3 - "$verified_meta" <<'PY'
 import json
 import sys
 
-tag, commit, embedded, live_ver, schema_cls, db_action, meta_path, host, sync_path = sys.argv[1:]
+for row in json.load(open(sys.argv[1], encoding="utf-8")).get("sidecars", []):
+    print(f"{row['install_name']}:{row['sha256']}")
+PY
+)
+  if ! ssh "$host" 'sudo python3 -I -' "${live_args[@]}" <"$live_state_helper" >"$live_state_json"; then
+    printf '[deploy-pearl-coordinator] note: could not check whether %s is already live; the rollout checks again under the lock\n' "$tag" >&2
+    printf '{"live":false,"reasons":["live-state check failed"],"held_timers":[]}\n' >"$live_state_json"
+  fi
+  state_live="$(python3 - "$live_state_json" "$workdir/preflight.json" "$expected_embedded_version" <<'PY'
+import json
+import sys
+
+try:
+    state = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, json.JSONDecodeError):
+    state = {}
+pre = json.load(open(sys.argv[2], encoding="utf-8"))
+print("true" if state.get("live") is True and pre.get("version") == sys.argv[3] else "false")
+PY
+)" || die "failed to evaluate the live-state check"
+  if [[ "$state_live" == true ]]; then
+    if fetch_routed_rate_card_diff; then
+      already_live="$(python3 - "$routed_sync_json" <<'PY'
+import json
+import sys
+
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print("true" if d.get("skipped") or d.get("additive_count") == 0 else "false")
+PY
+)" || die "failed to parse the billing.routed_rate_card diff"
+    fi
+  fi
+fi
+
+if [[ "$dry_run" == true ]]; then
+  fetch_routed_rate_card_diff || die "billing.routed_rate_card dry-run diff failed"
+  python3 - "$tag" "$expected_commit" "$expected_embedded_version" "$live_version" "$schema_cls" "$db_action" "$verified_meta" "$host" "$routed_sync_json" "$already_live" "$force_redeploy" "$live_state_json" <<'PY'
+import json
+import sys
+
+tag, commit, embedded, live_ver, schema_cls, db_action, meta_path, host, sync_path, already_live, force, state_path = sys.argv[1:]
 meta = json.load(open(meta_path, encoding="utf-8"))
 sync_info = json.load(open(sync_path, encoding="utf-8"))
+try:
+    live_state = json.load(open(state_path, encoding="utf-8"))
+except (OSError, json.JSONDecodeError):
+    live_state = {"live": False, "reasons": ["unreadable live-state output"]}
 print(json.dumps({
+    "already_live": already_live == "true",
+    "force_redeploy": force == "1",
+    "would_skip": already_live == "true" and force != "1",
+    "live_state": live_state,
     "dry_run": True,
     "host": host,
     "tag": tag,
@@ -596,6 +700,25 @@ PY
   exit 0
 fi
 
+if [[ "$already_live" == true ]]; then
+  python3 - "$live_state_json" <<'PY' >&2
+import json
+import sys
+
+held = json.load(open(sys.argv[1], encoding="utf-8")).get("held_timers") or []
+if held:
+    print("[deploy-pearl-coordinator] NOTE: stats sidecar timer(s) disabled (possibly held until stats-migrate completes): " + ", ".join(held))
+PY
+  printf '[deploy-pearl-coordinator] already at %s (%s); skipping restart (pass --force-redeploy to override)\n' \
+    "$tag" "$expected_commit" >&2
+  printf '{"result":"already_live","tag":"%s","commit":"%s","embedded_version":"%s"}\n' \
+    "$tag" "$expected_commit" "$expected_embedded_version"
+  exit 0
+fi
+if [[ "$force_redeploy" == "1" ]]; then
+  printf '[deploy-pearl-coordinator] --force-redeploy given; reinstalling and restarting %s even if it is already live\n' "$tag" >&2
+fi
+
 printf '[deploy-pearl-coordinator] Staging binaries on %s (db_action=%s, schema=%s)...\n' \
   "$host" "$db_action" "$schema_cls" >&2
 
@@ -603,7 +726,7 @@ remote_stage="$(ssh "$host" 'd=$(mktemp -d /tmp/malibu-coord-stage.XXXXXX) && ch
 [[ "$remote_stage" =~ ^/tmp/malibu-coord-stage\.[A-Za-z0-9]+$ ]] ||
   die "unexpected remote stage path: $remote_stage"
 
-scp_files=("$rel_dir/coordinator-linux-amd64" "$rel_dir/coordinator-cli-linux-amd64")
+scp_files=("$rel_dir/coordinator-linux-amd64" "$rel_dir/coordinator-cli-linux-amd64" "$live_state_helper")
 if [[ "$has_release_yaml" == true ]]; then
   scp_files+=("$release_yaml_local" "$sync_rate_card_helper")
 fi
@@ -630,7 +753,7 @@ PY
 scp -q "${scp_files[@]}" "$host:$remote_stage/"
 
 ssh "$host" 'sudo bash -s --' \
-  "$remote_stage" "$tag" "$expected_commit" "$coord_sha" "$cli_sha" "$db_action" "$health_timeout" "$expected_embedded_version" "$schema_cls" "$sidecar_specs" "$allow_config_only_check" <<'EOF'
+  "$remote_stage" "$tag" "$expected_commit" "$coord_sha" "$cli_sha" "$db_action" "$health_timeout" "$expected_embedded_version" "$schema_cls" "$sidecar_specs" "$allow_config_only_check" "$force_redeploy" <<'EOF'
 set -euo pipefail
 stage_dir="$1"
 tag="$2"
@@ -643,6 +766,7 @@ expected_version="$8"
 schema_cls="$9"
 sidecar_specs="${10:-}"
 allow_config_only_check="${11:-0}"
+force_redeploy="${12:-0}"
 
 deploy_ok=0
 locks_acquired=0
@@ -657,6 +781,7 @@ yaml_merged_sha=""
 yaml_staged="/opt/macprovider/coordinator.yaml.sync.tmp"
 validate_config_path="/opt/macprovider/coordinator.yaml"
 sync_helper="$stage_dir/sync_routed_rate_card.py"
+live_state_helper="$stage_dir/coordinator_live_state.py"
 release_yaml="$stage_dir/release-coordinator.yaml"
 incomplete_db_bak=""
 declare -a db_pairs=()
@@ -991,10 +1116,8 @@ if [ -n "$sidecar_specs" ]; then
     printf '%s  %s/%s\n' "$s_sha" "$stage_dir" "$s_asset" | sha256sum -c -
     if [ -d /opt/macprovider-stats ]; then
       s_live="/opt/macprovider-stats/${s_name}"
-      cur_sha=""
-      if [ -f "$s_live" ]; then
-        cur_sha="$(sha256sum "$s_live" | awk '{print $1}')"
-      fi
+      # Empty (so reinstalled) unless it is a safely installed regular file.
+      cur_sha="$(python3 -I "$live_state_helper" sha256 --owner-uid 0 "$s_live")" || cur_sha=""
       if [ "$cur_sha" != "$s_sha" ]; then
         install -o root -g macprovider-stats -m 0750 "$stage_dir/$s_asset" "${s_live}.new"
         changed_sidecars+=("$s_name")
@@ -1057,6 +1180,49 @@ elif [ -e "$release_yaml" ] || [ -e "$sync_helper" ]; then
   exit 1
 else
   echo "[deploy-pearl-coordinator] note: billing.routed_rate_card sync skipped (no release coordinator.yaml/helper staged)" >&2
+fi
+
+# Idempotency, second pass (authoritative), under both deploy locks: a run
+# that reaches the lock after an earlier run of this release finished must not
+# stop the coordinator or take another offline copy. Skip only when no stats
+# sidecar differs (changed_sidecars is empty), no routed_rate_card row would
+# be added (yaml_orig_sha is empty), /healthz on both ports reports the target
+# version, and coordinator_live_state.py finds the installed binaries, the
+# running process, its listeners and the release record all match. Markers
+# and pricing journals were refused above; on_exit removes the staged files.
+if [ "$force_redeploy" != "1" ] && [ "${#changed_sidecars[@]}" -eq 0 ] && [ -z "$yaml_orig_sha" ]; then
+  live_args=(check
+    --install-dir /opt/macprovider
+    --stats-dir /opt/macprovider-stats
+    --state-dir /var/lib/malibu-station-updater
+    --proc-root /proc
+    --owner-uid 0
+    --tag "$tag"
+    --commit "$expected_commit"
+    --coordinator-sha256 "$coord_sha"
+    --cli-sha256 "$cli_sha")
+  if [ -n "$sidecar_specs" ]; then
+    IFS=',' read -ra _live_specs <<<"$sidecar_specs"
+    for spec in "${_live_specs[@]}"; do
+      rest="${spec#*:}"
+      live_args+=(--sidecar "${rest%%:*}:${rest#*:}")
+    done
+  fi
+  live_json="$(python3 -I "$live_state_helper" "${live_args[@]}")" || live_json='{"live":false,"reasons":["live-state check failed"]}'
+  if ! probe_healthz "$expected_version"; then
+    live_json="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["live"]=False; d.setdefault("reasons",[]).append("/healthz does not report the target version on both ports"); print(json.dumps(d))' "$live_json" 2>/dev/null)" ||
+      live_json='{"live":false,"reasons":["/healthz does not report the target version on both ports"]}'
+  fi
+  if python3 -c 'import json,sys; raise SystemExit(0 if json.loads(sys.argv[1]).get("live") is True else 1)' "$live_json" 2>/dev/null; then
+    python3 -c 'import json,sys; held=json.loads(sys.argv[1]).get("held_timers") or []
+if held: print("[deploy-pearl-coordinator] NOTE: stats sidecar timer(s) disabled (possibly held until stats-migrate completes): " + ", ".join(held))' "$live_json" >&2 || true
+    echo "[deploy-pearl-coordinator] already at $tag ($expected_commit); skipping restart (pass --force-redeploy to override)" >&2
+    printf '{"result":"already_live","tag":"%s","commit":"%s","embedded_version":"%s"}\n' "$tag" "$expected_commit" "$expected_version"
+    deploy_ok=1
+    exit 0
+  fi
+  python3 -c 'import json,sys; r=json.loads(sys.argv[1]).get("reasons") or []
+if r: print("[deploy-pearl-coordinator] deploying: " + "; ".join(r))' "$live_json" >&2 || true
 fi
 
 # Run the new binary's boot checks against the live config AND the live

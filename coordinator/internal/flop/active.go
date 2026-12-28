@@ -283,7 +283,8 @@ func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecution
 	}, nil
 }
 
-const MaxBridgeTelemetryTurnFlopGN = 50_000_000.0
+// MaxBridgeTelemetryTurnFlopGN bounds 1 telemetry report (2% of 25M/day cap); RecordRoutedExecution is uncapped.
+const MaxBridgeTelemetryTurnFlopGN = 500_000.0
 
 // RecordBridgeTelemetry verifies an HMAC settlement proof and records directory liveness/volume (0 points).
 func (s *Service) RecordBridgeTelemetry(ctx context.Context, req BridgeTelemetryRequest) (BridgeTelemetryResponse, error) {

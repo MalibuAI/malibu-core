@@ -710,23 +710,24 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	wantCode("rw", nilRW, 401)
 
 	vbB, _ := json.Marshal(BridgeTelemetryRequest{Proof: p1})
+	const lb, ext, tt = "127.0.0.1:1", "203.0.113.10:1", "tel-tok"
 	vb := string(vbB)
 	for _, tc := range []struct {
 		hd                    http.Handler
 		m, rem, tok, xff, bdy string
 		w                     int
 	}{
-		{defH, "POST", "127.0.0.1:1", "", "", vb, 401},
-		{defH, "POST", "127.0.0.1:1", "tel-tok", "", vb, 401},
-		{nilH, "GET", "203.0.113.10:1", "tel-tok", "", "", 403},
-		{nilH, "POST", "127.0.0.1:1", "tel-tok", "", `{}`, 503},
-		{unsecH, "POST", "127.0.0.1:1", "tel-tok", "", `{}`, 503},
-		{h, "POST", "203.0.113.10:1", "tel-tok", "", vb, 403},
-		{h, "POST", "127.0.0.1:1", "tel-tok", "203.0.113.10", vb, 403},
-		{h, "POST", "127.0.0.1:1", "", "", vb, 401},
-		{h, "POST", "127.0.0.1:1", "gw-sec", "", vb, 401},
-		{h, "POST", "127.0.0.1:1", "tel-tok", "", vb, 200},
-		{h, "POST", "127.0.0.1:1", "tel-tok", "", `{"proof":"x","unknown":1}`, 400},
+		{defH, "POST", lb, "", "", vb, 401},
+		{defH, "POST", lb, tt, "", vb, 401},
+		{nilH, "GET", ext, tt, "", "", 403},
+		{nilH, "POST", lb, tt, "", `{}`, 503},
+		{unsecH, "POST", lb, tt, "", `{}`, 503},
+		{h, "POST", ext, tt, "", vb, 403},
+		{h, "POST", lb, tt, "203.0.113.10", vb, 403},
+		{h, "POST", lb, "", "", vb, 401},
+		{h, "POST", lb, "gw-sec", "", vb, 401},
+		{h, "POST", lb, tt, "", vb, 200},
+		{h, "POST", lb, tt, "", `{"proof":"x","unknown":1}`, 400},
 	} {
 		wantCode(tc.rem, doTel(tc.hd, tc.m, tc.rem, tc.tok, tc.xff, tc.bdy), tc.w)
 	}
@@ -734,28 +735,28 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if got := DeterministicBridgeTelemetryID("0xch_golden_v1", "0xtx_golden_v1"); got != "bridge:73fbacfdbe668473a0d981f3e4f1cbcd" {
 		t.Fatalf("golden: %q", got)
 	}
-	rlH := NewHandler(svc, "gw-sec", zerolog.Nop()).WithTelemetryServiceToken("tel-tok")
+	rlH := NewHandler(svc, "gw-sec", zerolog.Nop()).WithTelemetryServiceToken(tt)
 	rlH.telemetryLimiter = newKeyedTelemetryLimiter(0.001, 1, 100, 100)
 	rlH.telemetryLimiter.preverifyRate, rlH.telemetryLimiter.preverifyBurst = 0.001, 2
 	for i, w := range []int{401, 401, 429} {
-		wantCode(fmt.Sprintf("bf%d", i), doTel(rlH, "POST", "127.0.0.1:1", "", "", `{"proof":"f.00"}`), w)
+		wantCode(fmt.Sprintf("bf%d", i), doTel(rlH, "POST", lb, "", "", `{"proof":"f.00"}`), w)
 	}
-	mkB := func(hx, ad, ch string) string {
+	rlP := func(hx, ad, ch string) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(BridgeTelemetryRequest{Proof: mkProof(hx, ad, ch, 10)})
-		return string(b)
+		return doTel(rlH, "POST", lb, tt, "", string(b))
 	}
-	wantCode("rl1", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m1H, m1A, "rl1")), 200)
-	wantCode("rl2", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m1H, m1A, "rl2")), 429)
+	wantCode("rl1", rlP(m1H, m1A, "rl1"), 200)
+	wantCode("rl2", rlP(m1H, m1A, "rl2"), 429)
 	for i := 0; i < maxTelemetryMinerBuckets; i++ {
 		k := fmt.Sprintf("k%d", i)
 		rlH.telemetryLimiter.ring[i], rlH.telemetryLimiter.byMiner[k] = k, tokenBucketState{tokens: 0, last: now}
 	}
 	rlH.telemetryLimiter.ring[0], rlH.telemetryLimiter.ringFilled, rlH.telemetryLimiter.ringCursor = m1H, true, 0
-	wantCode("rf", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m2H, m2A, "rf")), 429)
-	wantCode("rs", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m1H, m1A, "rs")), 429)
+	wantCode("rf", rlP(m2H, m2A, "rf"), 429)
+	wantCode("rs", rlP(m1H, m1A, "rs"), 429)
 	rlH.telemetryLimiter.byMiner["k1"] = tokenBucketState{tokens: 1, last: now}
-	wantCode("rl3", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m2H, m2A, "ro")), 200)
-	wantCode("rs2", doTel(rlH, "POST", "127.0.0.1:1", "tel-tok", "", mkB(m1H, m1A, "rs2")), 429)
+	wantCode("rl3", rlP(m2H, m2A, "ro"), 200)
+	wantCode("rs2", rlP(m1H, m1A, "rs2"), 429)
 
 	unsetP := mkProof(m2H, m2A, "unset", 35)
 	_ = postTel("POST", BridgeTelemetryRequest{Proof: unsetP})
@@ -801,9 +802,10 @@ func TestBridgeTelemetryEndpointScoringAndRefresh(t *testing.T) {
 	if mm, e := execPaid(resp1.RequestID, "ab", 100_000, "completed", mkProof(m1H, m1A, "df", 99)); e != nil || !mm.Duplicate || mm.AwardedPointsMicro != 0 {
 		t.Fatalf("mm=%+v/%v", mm, e)
 	}
-	wantCode("gn", postTel("POST", BridgeTelemetryRequest{Proof: mkProof(m2H, m2A, "bg", MaxBridgeTelemetryTurnFlopGN+1)}), 400)
+	wantCode("gn0", postTel("POST", BridgeTelemetryRequest{Proof: mkProof(m2H, m2A, "bg0", 500_000)}), 200)
+	wantCode("gn", postTel("POST", BridgeTelemetryRequest{Proof: mkProof(m2H, m2A, "bg", 500_001)}), 400)
 	wantCode("sq", postTel("POST", BridgeTelemetryRequest{RequestID: "rnq", Proof: mkProof(m2H, m2A, "sa", 11)}), 200)
-	if ns, e := execPaid("rnq", "ab", 1_000_000, "completed", mkProof(m2H, m2A, "sb", 500_000)); e != nil || ns.Duplicate || ns.AwardedPointsMicro == 0 || findMiner(m2A).RoutedGN < 500_000 {
+	if ns, e := execPaid("rnq", "ab", 1_000_000, "completed", mkProof(m2H, m2A, "sb", 5_000_000)); e != nil || ns.Duplicate || ns.AwardedPointsMicro == 0 || findMiner(m2A).RoutedGN < 5_000_000 {
 		t.Fatalf("nq=%+v/%v", ns, e)
 	}
 	capP := mkProof(m2H, m2A, "cu", 18)

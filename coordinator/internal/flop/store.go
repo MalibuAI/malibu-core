@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-ss58"
+	"github.com/lib/pq"
 )
 
 var (
@@ -97,8 +98,18 @@ type MinerClusterContext struct {
 
 const (
 	MaxDailyBridgeTelemetryPerMiner   = 5_000
-	MaxDailyBridgeTelemetryGNPerMiner = 250_000_000.0
+	MaxDailyBridgeTelemetryGNPerMiner = 25_000_000.0
 )
+
+// packMinerCommitSeq packs append-only BIGSERIAL id (036, 0 DELETEs) + one-way paid count into uint64.
+func packMinerCommitSeq(maxID, paid uint64) uint64 {
+	return (min(maxID, (1<<36)-1) << 28) | min(paid, (1<<28)-1)
+}
+
+func isPGReqIDConflict(err error) bool {
+	var e *pq.Error
+	return errors.As(err, &e) && e.Code == "23505" && e.Constraint == "flop_routed_executions_request_id_key"
+}
 
 // RoutedExecutionCommitResult reports the atomic outcome of persisting a
 // routed execution and any capped active points ledger credit.
@@ -554,10 +565,7 @@ func (s *MemoryStore) minerStatsLocked(pub string, optedOut bool) (cnt int64, gn
 			gn += ex.FlopGN
 		}
 	}
-	if maxID > 0 {
-		// 35-bit append-only row id << 28 | clamped 28-bit paid count.
-		seq = (maxID << 28) + min(paid, (1<<28)-1)
-	}
+	seq = packMinerCommitSeq(maxID, paid)
 	return cnt, gn, seq
 }
 
@@ -1249,20 +1257,20 @@ func (s *PGStore) LoadCampaignState(ctx context.Context, day time.Time) (map[str
 		return nil, nil, nil, nil, SeasonTotals{}, err
 	}
 
-	eRows, err := s.db.QueryContext(ctx, `SELECT e.pubkey_hex,(COALESCE(MAX(e.id),0)::bigint<<28)+LEAST(COUNT(*) FILTER (WHERE e.funding!='bridge_telemetry'),268435455),COUNT(*) FILTER (WHERE e.bridge_proof_verified),COALESCE(SUM(e.flop_gn) FILTER (WHERE e.bridge_proof_verified),0) FROM flop_routed_executions e LEFT JOIN flop_miners_current m ON m.pubkey_hex=e.pubkey_hex WHERE COALESCE(m.opt_out,FALSE)=FALSE AND COALESCE(m.wash_status,'') NOT IN ('flagged','excluded') GROUP BY e.pubkey_hex`)
+	eRows, err := s.db.QueryContext(ctx, `SELECT e.pubkey_hex,COALESCE(MAX(e.id),0),COUNT(*) FILTER (WHERE e.funding!='bridge_telemetry'),COUNT(*) FILTER (WHERE e.bridge_proof_verified),COALESCE(SUM(e.flop_gn) FILTER (WHERE e.bridge_proof_verified),0) FROM flop_routed_executions e LEFT JOIN flop_miners_current m ON m.pubkey_hex=e.pubkey_hex WHERE COALESCE(m.opt_out,FALSE)=FALSE AND COALESCE(m.wash_status,'') NOT IN ('flagged','excluded') GROUP BY e.pubkey_hex`)
 	if err != nil {
 		return nil, nil, nil, nil, SeasonTotals{}, err
 	}
 	defer func() { _ = eRows.Close() }()
 	for eRows.Next() {
 		var pub string
-		var seq, cnt int64
+		var maxID, paid, cnt int64
 		var gn float64
-		if err := eRows.Scan(&pub, &seq, &cnt, &gn); err != nil {
+		if err := eRows.Scan(&pub, &maxID, &paid, &cnt, &gn); err != nil {
 			return nil, nil, nil, nil, SeasonTotals{}, err
 		}
-		if seq > 0 {
-			totals.CommitSeqByPub[pub] = uint64(seq)
+		if seq := packMinerCommitSeq(uint64(max(0, maxID)), uint64(max(0, paid))); seq > 0 {
+			totals.CommitSeqByPub[pub] = seq
 		}
 		if !optOuts[pub] && cnt > 0 {
 			totals.RoutedCountByPub[pub], totals.RoutedGNByPub[pub] = cnt, gn
@@ -1633,6 +1641,9 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 	if upgradeRowID > 0 {
 		res, err := tx.ExecContext(ctx, `UPDATE flop_routed_executions SET request_id=$1,hold_id=$2,miner_ss58=$3,model=$4,normalized_model=$5,funding=$6,buyer_account_id_hash=$7,paid_usdc_credits=$8,flop_gn=CASE WHEN flop_routed_executions.flop_gn>0 THEN flop_routed_executions.flop_gn ELSE $9 END,bridge_proof_verified=CASE WHEN $16 THEN FALSE ELSE (flop_routed_executions.bridge_proof_verified AND $10) END WHERE id=$11 AND funding=$12 AND pubkey_hex=$13 AND flop_channel_id=$14 AND flop_settle_tx=$15 AND NOT EXISTS (SELECT 1 FROM flop_routed_executions x WHERE x.request_id=$1 AND x.id!=$11)`,
 			rec.RequestID, rec.HoldID, rec.MinerSS58, rec.Model, rec.NormalizedModel, rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN, ver, upgradeRowID, FundingBridgeTelemetry, rec.PubkeyHex, rec.FlopChannelID, rec.FlopSettleTx, inelig)
+		if isPGReqIDConflict(err) {
+			return RoutedExecutionCommitResult{Duplicate: true}, nil
+		}
 		if err != nil {
 			return RoutedExecutionCommitResult{}, err
 		}
@@ -1676,9 +1687,9 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		}
 	}
 
-	var cnt, seq int64
+	var maxID, paid, cnt int64
 	var gn float64
-	if err := tx.QueryRowContext(ctx, `SELECT (COALESCE(MAX(id),0)::bigint<<28)+LEAST(COUNT(*) FILTER (WHERE funding!='bridge_telemetry'),268435455),COUNT(*) FILTER (WHERE bridge_proof_verified),COALESCE(SUM(flop_gn) FILTER (WHERE bridge_proof_verified),0) FROM flop_routed_executions WHERE pubkey_hex=$1`, rec.PubkeyHex).Scan(&seq, &cnt, &gn); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0),COUNT(*) FILTER (WHERE funding!='bridge_telemetry'),COUNT(*) FILTER (WHERE bridge_proof_verified),COALESCE(SUM(flop_gn) FILTER (WHERE bridge_proof_verified),0) FROM flop_routed_executions WHERE pubkey_hex=$1`, rec.PubkeyHex).Scan(&maxID, &paid, &cnt, &gn); err != nil {
 		return RoutedExecutionCommitResult{}, err
 	}
 	if inelig {
@@ -1694,7 +1705,7 @@ func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecution
 		UpgradedFromTelemetry: upgradeRowID > 0,
 		MinerRoutedCount:      cnt,
 		MinerRoutedGN:         gn,
-		MinerCommitSeq:        uint64(seq),
+		MinerCommitSeq:        packMinerCommitSeq(uint64(max(0, maxID)), uint64(max(0, paid))),
 	}, nil
 }
 

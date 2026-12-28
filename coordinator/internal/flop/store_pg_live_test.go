@@ -22,7 +22,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-func randDBTok(t *testing.T) string {
+func randDBTok() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
@@ -35,7 +35,7 @@ func pgURL(u, p, h, port string) string {
 func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	aTok, wTok := randDBTok(t), randDBTok(t)
+	aTok, wTok := randDBTok(), randDBTok()
 	c, err := tcpg.Run(ctx, "postgres:16.4-alpine3.20@sha256:5660c2cbfea50c7a9127d17dc4e48543eedd3d7a41a595a2dfa572471e37e64c",
 		tcpg.WithDatabase("ft"), tcpg.WithUsername("postgres"), tcpg.WithPassword(aTok),
 		tc.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").WithOccurrence(2)))
@@ -141,7 +141,7 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 			defer capWG.Done()
 			<-cGate
 			ch, tx := fmt.Sprintf("0xc%d", k), fmt.Sprintf("0xt%d", k)
-			cr, ce := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID(ch, tx), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 150_000_000, ch, tx, now), nil, 0, 0, now)
+			cr, ce := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID(ch, tx), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 15_000_000, ch, tx, now), nil, 0, 0, now)
 			if ce != nil {
 				t.Error(ce)
 			} else if cr.DailyTelemetryCapped {
@@ -160,13 +160,13 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 		t.Fatalf("cap=%d/%d", capOK.Load(), capHit.Load())
 	}
 	t2 := time.Date(2026, 12, 29, 0, 2, 0, 0, time.UTC)
-	if up, e := pg.RecordRoutedExecution(ctx, mkRec("rm2", "hm2", m2H, m2A, "prepaid", "bm2", 100_000, 150_000_000, wCh, wTx, t2), mkLedAt(m2H, "rm2", t2.Truncate(24*time.Hour)), 0, 0, t2); e != nil || !up.UpgradedFromTelemetry || up.MinerCommitSeq <= wSeq {
+	if up, e := pg.RecordRoutedExecution(ctx, mkRec("rm2", "hm2", m2H, m2A, "prepaid", "bm2", 100_000, 15_000_000, wCh, wTx, t2), mkLedAt(m2H, "rm2", t2.Truncate(24*time.Hour)), 0, 0, t2); e != nil || !up.UpgradedFromTelemetry || up.MinerCommitSeq <= wSeq {
 		t.Fatalf("m2u=%+v/%v", up, e)
 	}
-	if pc, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc2", "0xt2"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 150_000_000, "0xc2", "0xt2", now), nil, 0, 0, now); e != nil || !pc.DailyTelemetryCapped {
+	if pc, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc2", "0xt2"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 15_000_000, "0xc2", "0xt2", now), nil, 0, 0, now); e != nil || !pc.DailyTelemetryCapped {
 		t.Fatalf("pc=%+v/%v", pc, e)
 	}
-	if d2, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc3", "0xt3"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 150_000_000, "0xc3", "0xt3", t2), nil, 0, 0, t2); e != nil || d2.DailyTelemetryCapped {
+	if d2, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc3", "0xt3"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 15_000_000, "0xc3", "0xt3", t2), nil, 0, 0, t2); e != nil || d2.DailyTelemetryCapped {
 		t.Fatalf("d2=%+v/%v", d2, e)
 	}
 	if _, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0x2p", "0xt2p"), "", pH, mA, FundingBridgeTelemetry, "", 0, 40, "0x2p", "0xt2p", now), nil, 0, 0, now); err != nil {
@@ -196,14 +196,15 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	defer func() { _ = holdTx.Rollback() }()
 	_, _ = holdTx.ExecContext(ctx, `INSERT INTO flop_routed_executions (request_id,hold_id,pubkey_hex,miner_ss58,model,normalized_model,funding,buyer_account_id_hash,paid_usdc_credits,flop_gn,flop_channel_id,flop_settle_tx,bridge_proof_verified,executed_at) VALUES ('rid','hd0',$1,$2,'q',$3,'prepaid','bd0',1,1,'0xcd0','0xtd0',TRUE,$4)`, pH, mA, norm, now)
 	dupCh := make(chan RoutedExecutionCommitResult, 2)
-	go func() {
-		r, _ := pg.RecordRoutedExecution(ctx, mkRec("rid", "hd1", pH, mA, "prepaid", "bd1", 100_000, 10, "0xcd1", "0xtd1", now), mkLed("rid"), 0, 0, now)
-		dupCh <- r
-	}()
-	go func() {
-		r, _ := pg.RecordRoutedExecution(ctx, mkRec("rid", "hd2", pH, mA, "prepaid", "bd2", 100_000, 9, "0xud", "0xtud", now), mkLed("rid"), 0, 0, now)
-		dupCh <- r
-	}()
+	for _, c := range [][3]string{{"hd1", "0xcd1", "0xtd1"}, {"hd2", "0xud", "0xtud"}} {
+		go func(c [3]string) {
+			r, e := pg.RecordRoutedExecution(ctx, mkRec("rid", c[0], pH, mA, "prepaid", c[0], 100_000, 9, c[1], c[2], now), mkLed("rid"), 0, 0, now)
+			if e != nil {
+				t.Error(e)
+			}
+			dupCh <- r
+		}(c)
+	}
 	time.Sleep(40 * time.Millisecond)
 	_ = holdTx.Commit()
 	o1, o2 := <-dupCh, <-dupCh

@@ -175,9 +175,9 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	if enabled {
 		handler.WithTelemetryServiceToken(tok)
 	} else {
-		subLog.Warn().Bool("token_set", tok != "").Bool("loopback", loopOK).Msg("flop bridge telemetry disabled")
+		subLog.Warn().Bool("token_set", tok != "").Bool("loopback", loopOK).Msg("flop bridge telemetry disabled (404; check flop-bridge /healthz telemetry_dropped)")
 	}
-	// onGatewayInternalListener checks unexported gatewayInternalListenerKey{} set only by newGatewayInternalHandler on internalHTTP (never any header); requestPaths checks raw, escaped, and path.Clean forms.
+	// onGatewayInternalListener checks gatewayInternalListenerKey{} set only by newGatewayInternalHandler on internalHTTP (never any header); requestPaths checks raw/escaped/cleaned forms.
 	mux := http.NewServeMux()
 	mux.Handle(flop.InternalPrefix, handler)
 	mux.Handle("/", base)

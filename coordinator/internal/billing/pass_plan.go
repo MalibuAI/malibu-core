@@ -1314,6 +1314,9 @@ func (s *Store) SetPassSubscriptionStatus(ctx context.Context, subID, status str
 	}
 	switch status {
 	case "incomplete", "active", "past_due", "canceled", "unpaid", "paused", "revoked":
+	case "incomplete_expired":
+		// Abandoned 3DS/initial payment is terminal and never grants entitlement.
+		status = "canceled"
 	default:
 		status = "canceled"
 	}

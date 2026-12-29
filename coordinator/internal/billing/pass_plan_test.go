@@ -462,3 +462,25 @@ func TestPassCancelReleasesAllCardsAfterRenewalCardChange(t *testing.T) {
 		t.Fatalf("missing released fingerprint in %v", fps)
 	}
 }
+
+func TestPassSubscriptionStatusIncompleteExpired(t *testing.T) {
+	store, cfg := openPassTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	end := now.Add(30 * 24 * time.Hour)
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_ie_1", SubscriptionID: "sub_ie_1", AccountID: "acct_ie", CustomerID: "cus_ie",
+		Tier: PassTierStandard, PaymentIntentID: "pi_ie_1", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_ie_1"},
+	}, now); err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	fps, err := store.SetPassSubscriptionStatus(ctx, "sub_ie_1", "incomplete_expired", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now.Add(time.Minute))
+	if err != nil || len(fps) != 1 || fps[0] != "fp_ie_1" {
+		t.Fatalf("incomplete_expired must map cleanly to canceled and release fp: fps=%v err=%v", fps, err)
+	}
+	if row, ok, err := store.GetPassSubscriptionByID(ctx, "sub_ie_1"); err != nil || !ok || row.Status != "canceled" {
+		t.Fatalf("expected status=canceled, got row=%+v ok=%v err=%v", row, ok, err)
+	}
+}

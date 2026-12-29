@@ -780,8 +780,9 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		w.Header().Set("Retry-After", strconv.FormatInt(int64((reset.Sub(now)+time.Second-1)/time.Second), 10))
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
 	case errors.Is(err, billing.ErrPassPeriodCapReached):
+		w.Header().Set("Retry-After", "3600")
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "pass_period_cap_reached",
-			"Monthly Pass usage limit reached. Upgrade to Pass Plus or enable PAYG fallback in Malibu Console.")
+			"Monthly Pass usage limit reached. Enable PAYG fallback or upgrade in Malibu Console.")
 	case errors.Is(err, billing.ErrPassRollingCapReached):
 		retryAfter := int64(60)
 		window := "rolling"

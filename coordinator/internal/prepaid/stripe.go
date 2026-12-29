@@ -1272,7 +1272,12 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 				res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
 			}
 		case "invoice.payment_failed":
-			res = s.handleUnlimitedInvoiceFailed(r.Context(), event.ID, obj.ID, eventCreatedMs)
+			if webhookObjectHasProduct(event.Data.Object, stripePassProduct) {
+				// Pass past_due/unpaid transitions are driven by customer.subscription.updated.
+				res = unlimitedEventResult{handled: true, product: stripePassProduct}
+			} else {
+				res = s.handleUnlimitedInvoiceFailed(r.Context(), event.ID, obj.ID, eventCreatedMs)
+			}
 		default:
 			if webhookObjectHasProduct(event.Data.Object, stripePassProduct) {
 				res = s.handlePassSubscriptionEvent(r.Context(), event.ID, obj.ID)

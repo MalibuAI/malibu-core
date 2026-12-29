@@ -451,3 +451,324 @@ func TestSupportReplyMessageHashLink(t *testing.T) {
 		t.Fatalf("reply message must not emit /?ticket= query link: text=%s html=%s", msg.Text, msg.HTML)
 	}
 }
+
+func jsonTestResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestSupportDiagnosticsHasPaidHistory(t *testing.T) {
+	const agentTok = "agent-token-paid-history-0123456789abcdef"
+
+	cases := []struct {
+		name      string
+		balStatus int
+		balBody   string
+		plStatus  int
+		plBody    string
+		wantSet   bool
+		wantPaid  bool
+	}{
+		{
+			name:      "paid_via_prepaid_balance",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"10.00","available":"0.00","credit_balance":"0.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":0}`,
+			wantSet:   true,
+			wantPaid:  true,
+		},
+		{
+			name:      "paid_via_stripe_dispute_frozen",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00","stripe_dispute_frozen":true}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":0}`,
+			wantSet:   true,
+			wantPaid:  true,
+		},
+		{
+			name:      "paid_via_plans_unlimited_active",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":0,"unlimited":{"active":true}}`,
+			wantSet:   true,
+			wantPaid:  true,
+		},
+		{
+			name:      "paid_via_plans_historical_subscription_status",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":0,"unlimited":{"active":false,"subscription_status":"canceled"}}`,
+			wantSet:   true,
+			wantPaid:  true,
+		},
+		{
+			name:      "paid_via_plans_paid_credits",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":5000000}`,
+			wantSet:   true,
+			wantPaid:  true,
+		},
+		{
+			name:      "paid_via_member_tier",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":0,"member":{"tier":"starter","deposits_30d_credits":9000000}}`,
+			wantSet:   true,
+			wantPaid:  true,
+		},
+		{
+			name:      "unpaid_with_promo_and_trial_eligible",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00","available":"5.00","credit_balance":"5.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"active":false,"paid_credits":0,"available_credits":5000000,"unlimited":{"active":false,"trial_eligible":true},"member":{"deposits_30d_credits":0}}`,
+			wantSet:   true,
+			wantPaid:  false,
+		},
+		{
+			name:      "fail_open_on_balance_error",
+			balStatus: http.StatusServiceUnavailable,
+			balBody:   `{"error":"down"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":0}`,
+			wantSet:   false,
+		},
+		{
+			name:      "fail_open_on_plans_error",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00"}`,
+			plStatus:  http.StatusServiceUnavailable,
+			plBody:    `{"error":"down"}`,
+			wantSet:   false,
+		},
+		{
+			name:      "fail_open_on_missing_paid_field",
+			balStatus: http.StatusOK,
+			balBody:   `{"available":"0.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"paid_credits":0}`,
+			wantSet:   false,
+		},
+		{
+			name:      "fail_open_on_missing_paid_credits_field",
+			balStatus: http.StatusOK,
+			balBody:   `{"paid":"0.00"}`,
+			plStatus:  http.StatusOK,
+			plBody:    `{"active":false}`,
+			wantSet:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/internal/prepaid/balance":
+					return jsonTestResponse(tc.balStatus, tc.balBody), nil
+				case "/internal/plans/me":
+					return jsonTestResponse(tc.plStatus, tc.plBody), nil
+				default:
+					return jsonTestResponse(http.StatusOK, `{}`), nil
+				}
+			})}
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+				c.Support.AgentToken = agentTok
+			}, WithHTTPClient(client))
+
+			key := seedSupportAccountAndKey(t, store, cfg, "acct_diag_1")
+			create := doSupportJSON(t, h, http.MethodPost, "/v1/tickets", key, "", map[string]any{
+				"category": "general",
+				"subject":  "Diag check",
+				"message":  "Checking paid history flag.",
+			})
+			if create.Code != http.StatusCreated {
+				t.Fatalf("create ticket status=%d body=%s", create.Code, create.Body.String())
+			}
+			var created supportThreadResponse
+			if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
+				t.Fatalf("unmarshal created: %v", err)
+			}
+			admResp := doSupportJSON(t, h, http.MethodGet, "/admin/tickets/"+created.Ticket.TicketID, agentTok, "", nil)
+			if admResp.Code != http.StatusOK {
+				t.Fatalf("admin get status=%d body=%s", admResp.Code, admResp.Body.String())
+			}
+			var adm supportAdminThread
+			if err := json.Unmarshal(admResp.Body.Bytes(), &adm); err != nil {
+				t.Fatalf("unmarshal admin: %v", err)
+			}
+			if adm.Diagnostics == nil || !adm.Diagnostics.Available {
+				t.Fatalf("expected diagnostics available, got %+v", adm.Diagnostics)
+			}
+			if !tc.wantSet {
+				if adm.Diagnostics.HasPaidHistory != nil {
+					t.Fatalf("got has_paid_history=%v, want nil", *adm.Diagnostics.HasPaidHistory)
+				}
+				if strings.Contains(admResp.Body.String(), `"has_paid_history"`) {
+					t.Fatalf("expected has_paid_history omitted when nil, got %s", admResp.Body.String())
+				}
+				return
+			}
+			if adm.Diagnostics.HasPaidHistory == nil || *adm.Diagnostics.HasPaidHistory != tc.wantPaid {
+				t.Fatalf("got has_paid_history=%v, want %v", adm.Diagnostics.HasPaidHistory, tc.wantPaid)
+			}
+		})
+	}
+}
+
+func doSupportJSONFromIP(t *testing.T, h http.Handler, method, path, bearer, remoteAddr string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(method, path, rdr)
+	req.RemoteAddr = remoteAddr
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestSupportUnpaidRateLimitsAndPaidUnaffected(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	paidAccounts := map[string]bool{
+		"acct_paid_1": true,
+	}
+	coordDown := false
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		down := coordDown
+		acct := r.Header.Get(prepaidAccountHeader)
+		if acct == "" {
+			acct = r.Header.Get(affiliateAccountHeader)
+		}
+		isPaid := paidAccounts[acct]
+		mu.Unlock()
+
+		if down {
+			return jsonTestResponse(http.StatusServiceUnavailable, `{"error":"down"}`), nil
+		}
+		switch r.URL.Path {
+		case "/internal/prepaid/balance":
+			if isPaid {
+				return jsonTestResponse(http.StatusOK, `{"paid":"25.00"}`), nil
+			}
+			return jsonTestResponse(http.StatusOK, `{"paid":"0.00"}`), nil
+		case "/internal/plans/me":
+			return jsonTestResponse(http.StatusOK, `{"active":false,"paid_credits":0}`), nil
+		default:
+			return jsonTestResponse(http.StatusOK, `{}`), nil
+		}
+	})}
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {},
+		WithNow(func() time.Time { return now }), WithHTTPClient(client))
+
+	unpaidKey := seedSupportAccountAndKey(t, store, cfg, "acct_unpaid_1")
+	paidKey := seedSupportAccountAndKey(t, store, cfg, "acct_paid_1")
+	failOpenKey := seedSupportAccountAndKey(t, store, cfg, "acct_failopen_1")
+
+	// Unpaid account: 1st ticket succeeds.
+	r1 := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", unpaidKey, "198.51.100.20:1001", map[string]any{
+		"category": "general", "subject": "First", "message": "First unpaid ticket",
+	})
+	if r1.Code != http.StatusCreated {
+		t.Fatalf("unpaid 1st ticket status=%d body=%s", r1.Code, r1.Body.String())
+	}
+	var first supportThreadResponse
+	if err := json.Unmarshal(r1.Body.Bytes(), &first); err != nil {
+		t.Fatalf("unmarshal 1st: %v", err)
+	}
+
+	// Unpaid account: 2nd ticket while 1st is open hits maxOpen=1 (too_many_open_tickets).
+	r2 := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", unpaidKey, "198.51.100.20:1002", map[string]any{
+		"category": "general", "subject": "Second", "message": "Should hit open limit",
+	})
+	if r2.Code != http.StatusTooManyRequests || !strings.Contains(r2.Body.String(), `"too_many_open_tickets"`) {
+		t.Fatalf("unpaid 2nd open ticket status=%d body=%s, want 429 too_many_open_tickets", r2.Code, r2.Body.String())
+	}
+
+	// Close 1st ticket; 2nd ticket within 24h hits 1/24h rate limit (support_rate_limited).
+	if cl := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets/"+first.Ticket.TicketID+"/close", unpaidKey, "198.51.100.20:1003", nil); cl.Code != http.StatusOK {
+		t.Fatalf("close 1st ticket status=%d body=%s", cl.Code, cl.Body.String())
+	}
+	r3 := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", unpaidKey, "198.51.100.20:1004", map[string]any{
+		"category": "general", "subject": "After close", "message": "Should hit 24h cap",
+	})
+	if r3.Code != http.StatusTooManyRequests || !strings.Contains(r3.Body.String(), `"support_rate_limited"`) {
+		t.Fatalf("unpaid same-day after close status=%d body=%s, want 429 support_rate_limited", r3.Code, r3.Body.String())
+	}
+
+	// After 24h+, unpaid account can open a new ticket again.
+	now = now.Add(24*time.Hour + time.Minute)
+	r4 := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", unpaidKey, "198.51.100.20:1005", map[string]any{
+		"category": "general", "subject": "Next day", "message": "Allowed after 24h",
+	})
+	if r4.Code != http.StatusCreated {
+		t.Fatalf("unpaid next-day ticket status=%d body=%s", r4.Code, r4.Body.String())
+	}
+
+	// Per-IP wallet-rotation limit: 5 fresh unpaid wallets from same IP succeed, 6th returns 429.
+	const sharedIP = "203.0.113.50:2000"
+	for i := 0; i < supportUnpaidCreatePerIPPerHour; i++ {
+		acctID := "acct_rot_" + string(rune('a'+i))
+		k := seedSupportAccountAndKey(t, store, cfg, acctID)
+		rr := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", k, sharedIP, map[string]any{
+			"category": "general", "subject": "Rot", "message": "Rotated wallet ticket",
+		})
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("rotated unpaid %d status=%d body=%s", i, rr.Code, rr.Body.String())
+		}
+	}
+	rot6Key := seedSupportAccountAndKey(t, store, cfg, "acct_rot_f")
+	rot6 := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", rot6Key, sharedIP, map[string]any{
+		"category": "general", "subject": "Rot6", "message": "Should be IP limited",
+	})
+	if rot6.Code != http.StatusTooManyRequests || !strings.Contains(rot6.Body.String(), `"support_rate_limited"`) {
+		t.Fatalf("6th rotated unpaid wallet status=%d body=%s, want 429 support_rate_limited", rot6.Code, rot6.Body.String())
+	}
+
+	// Paying account sharing the exact same IP is completely unaffected (can open all 5 tickets).
+	for i := 0; i < supportMaxOpenPerAccount; i++ {
+		rr := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", paidKey, sharedIP, map[string]any{
+			"category": "billing", "subject": "Paid", "message": "Paying customer ticket",
+		})
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("paid ticket %d on shared IP status=%d body=%s", i, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Coordinator outage fails open: account can open >1 ticket on the shared IP.
+	mu.Lock()
+	coordDown = true
+	mu.Unlock()
+	for i := 0; i < 2; i++ {
+		rr := doSupportJSONFromIP(t, h, http.MethodPost, "/v1/tickets", failOpenKey, sharedIP, map[string]any{
+			"category": "general", "subject": "Outage", "message": "Fail-open ticket",
+		})
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("fail-open ticket %d status=%d body=%s", i, rr.Code, rr.Body.String())
+		}
+	}
+}

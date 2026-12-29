@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"net/mail"
@@ -53,9 +55,16 @@ const (
 	// supportVisitorActiveWindow: only active visitor tickets created this
 	// recently hold a slot under the global open-visitor cap.
 	supportVisitorActiveWindow  = 24 * time.Hour
-	supportBuyerCreatePerHour   = 10
-	supportBuyerMessagePerHour  = 60
-	supportBuyerActionPerHour   = 30
+	supportBuyerCreatePerHour         = 10
+	supportBuyerMessagePerHour        = 60
+	supportBuyerActionPerHour         = 30
+	supportUnpaidMaxOpenPerAccount    = 1
+	supportUnpaidBuyerCreatePerDay    = 1
+	supportUnpaidCreatePerIPPerHour   = 5
+	supportUnpaidCreatePerSubPerHour  = 15
+	supportUnpaidCreatePerSubPerDay   = 20
+	supportPaidHistoryTimeout         = 2 * time.Second
+	supportPaidHistoryMaxBody         = 64 << 10
 	supportVisitorTokenHeader   = "X-Support-Visitor-Token"
 	supportVisitorTokenBytes    = 32
 	supportSourcePageMaxBytes   = 200
@@ -314,16 +323,24 @@ func decodeSupportBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 // supportMemoryAllow rejects spam bursts in memory before touching SQLite's
 // single writer connection.
 func (s *Server) supportMemoryAllow(key string, limit int) bool {
+	return s.supportMemoryAllowPeriod(key, limit, time.Hour)
+}
+
+func (s *Server) supportMemoryAllowPeriod(key string, limit int, period time.Duration) bool {
 	if s.supportLimits == nil {
 		return true
 	}
-	return s.supportLimits.allowWithRefillPeriod(key, limit, s.now(), time.Hour).Admitted
+	return s.supportLimits.allowWithRefillPeriod(key, limit, s.now(), period).Admitted
 }
 
 func (s *Server) supportDurableRateLimit(w http.ResponseWriter, r *http.Request, surface, key string, limit int) bool {
+	return s.supportDurableRateLimitWindow(w, r, surface, key, limit, time.Hour)
+}
+
+func (s *Server) supportDurableRateLimitWindow(w http.ResponseWriter, r *http.Request, surface, key string, limit int, window time.Duration) bool {
 	now := s.now()
 	err := s.store.ReservePublicIssuance(r.Context(), storage.PublicIssuanceReservation{
-		Surface: surface, ClientIP: key, WindowStart: now.Add(-time.Hour), Limit: limit, CreatedAt: now,
+		Surface: surface, ClientIP: key, WindowStart: now.Add(-window), Limit: limit, CreatedAt: now,
 	})
 	if errors.Is(err, storage.ErrRateLimit) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_rate_limited", "Too many support messages. Please wait a little and try again.")
@@ -334,6 +351,29 @@ func (s *Server) supportDurableRateLimit(w http.ResponseWriter, r *http.Request,
 		return false
 	}
 	return true
+}
+
+func (s *Server) supportUnpaidCreateAllow(w http.ResponseWriter, r *http.Request, accountID, ip string) bool {
+	ipKey := signupIPKey(ip)
+	subKey := signupSubnetKey(ip)
+	if !s.supportMemoryAllowPeriod("support_unpaid_ticket_create_day:"+accountID, supportUnpaidBuyerCreatePerDay, 24*time.Hour) ||
+		!s.supportMemoryAllow("support_unpaid_ticket_create_ip:"+ipKey, supportUnpaidCreatePerIPPerHour) ||
+		!s.supportMemoryAllow("support_unpaid_ticket_create_sub:"+subKey, supportUnpaidCreatePerSubPerHour) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_rate_limited", "Too many support messages. Please wait a little and try again.")
+		return false
+	}
+	// Charge per-account before IP, and IP before subnet, so one abusive account
+	// or IP cannot exhaust shared quotas.
+	if !s.supportDurableRateLimitWindow(w, r, "support_unpaid_ticket_create_day", accountID, supportUnpaidBuyerCreatePerDay, 24*time.Hour) {
+		return false
+	}
+	if !s.supportDurableRateLimitWindow(w, r, "support_unpaid_ticket_create_ip", ipKey, supportUnpaidCreatePerIPPerHour, time.Hour) {
+		return false
+	}
+	if !s.supportDurableRateLimitWindow(w, r, "support_unpaid_ticket_create_sub", subKey, supportUnpaidCreatePerSubPerHour, time.Hour) {
+		return false
+	}
+	return s.supportDurableRateLimitWindow(w, r, "support_unpaid_ticket_create_sub_day", subKey, supportUnpaidCreatePerSubPerDay, 24*time.Hour)
 }
 
 func (s *Server) supportVisitorLimits() storage.SupportVisitorLimits {
@@ -643,8 +683,27 @@ func (s *Server) handleTicketsCreate(w http.ResponseWriter, r *http.Request) {
 		writeSupportStoreError(w, storage.ErrSupportOpenLimitReached)
 		return
 	}
-	if !s.supportRateLimit(w, r, "support_ticket_create", v.AccountID, supportBuyerCreatePerHour) {
+	if !s.supportMemoryAllow("support_ticket_create:"+v.AccountID, supportBuyerCreatePerHour) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_rate_limited", "Too many support messages. Please wait a little and try again.")
 		return
+	}
+	maxOpen := supportMaxOpenPerAccount
+	unpaid := false
+	if hasPaid := s.checkAccountHasPaidHistory(r.Context(), v.AccountID); hasPaid != nil && !*hasPaid {
+		unpaid = true
+		maxOpen = supportUnpaidMaxOpenPerAccount
+		if active, err := s.readStore().ListSupportTicketsByAccount(r.Context(), v.AccountID, "active", maxOpen); err == nil && len(active) >= maxOpen {
+			writeSupportStoreError(w, storage.ErrSupportOpenLimitReached)
+			return
+		}
+		if !s.supportUnpaidCreateAllow(w, r, v.AccountID, s.clientIP(r)) {
+			return
+		}
+	}
+	if !unpaid {
+		if !s.supportDurableRateLimit(w, r, "support_ticket_create", v.AccountID, supportBuyerCreatePerHour) {
+			return
+		}
 	}
 	now := s.now()
 	ticket := storage.SupportTicket{
@@ -659,7 +718,7 @@ func (s *Server) handleTicketsCreate(w http.ResponseWriter, r *http.Request) {
 	msg := storage.SupportTicketMessage{
 		MessageID: mustID("tmsg"), TicketID: ticket.TicketID, SenderRole: "user", SenderLabel: "You", Body: body, CreatedAt: now,
 	}
-	if err := s.store.CreateSupportTicket(r.Context(), ticket, msg, supportMaxOpenPerAccount, storage.SupportVisitorLimits{}); err != nil {
+	if err := s.store.CreateSupportTicket(r.Context(), ticket, msg, maxOpen, storage.SupportVisitorLimits{}); err != nil {
 		writeSupportStoreError(w, err)
 		return
 	}
@@ -1133,6 +1192,7 @@ func parseSupportAdminCursor(raw string) (time.Time, string, bool) {
 type supportDiagnostics struct {
 	Available       bool                        `json:"available"`
 	Error           string                      `json:"error,omitempty"`
+	HasPaidHistory  *bool                       `json:"has_paid_history,omitempty"`
 	AccountStatus   string                      `json:"account_status,omitempty"`
 	QuotaClass      string                      `json:"quota_class,omitempty"`
 	AccountCreated  *time.Time                  `json:"account_created_at,omitempty"`
@@ -1169,6 +1229,144 @@ type supportDiagRequest struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+func rawJSONPresent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parsePrepaidPaidHistory(payload []byte) (bool, error) {
+	var r struct {
+		Paid               json.RawMessage `json:"paid"`
+		StripeFrozen       json.RawMessage `json:"stripe_dispute_frozen"`
+		StripeClawbackOwed json.RawMessage `json:"stripe_clawback_owed_usd"`
+	}
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return false, err
+	}
+	decPaid, okPaid := rawDecimal(r.Paid)
+	if !okPaid || decPaid == "" {
+		return false, errors.New("prepaid paid field missing or invalid")
+	}
+	paidVal, err := strconv.ParseFloat(strings.TrimSpace(decPaid), 64)
+	if err != nil || math.IsNaN(paidVal) || math.IsInf(paidVal, 0) || paidVal < 0 {
+		return false, errors.New("prepaid paid field invalid")
+	}
+	frozen, okFrozen := rawBool(r.StripeFrozen)
+	if !okFrozen {
+		return false, errors.New("prepaid stripe_dispute_frozen invalid")
+	}
+	decClawback, okClawback := rawDecimal(r.StripeClawbackOwed)
+	if !okClawback {
+		return false, errors.New("prepaid stripe_clawback_owed_usd invalid")
+	}
+	return paidVal > 0 || frozen || positiveDecimal(decClawback), nil
+}
+
+func parsePlansPaidHistory(payload []byte) (bool, error) {
+	var r struct {
+		Active       bool            `json:"active"`
+		Subscription json.RawMessage `json:"subscription"`
+		ActivePlan   json.RawMessage `json:"active_plan"`
+		PaidCredits  *int64          `json:"paid_credits"`
+		Unlimited    *struct {
+			Active             bool   `json:"active"`
+			SubscriptionStatus string `json:"subscription_status"`
+			PeriodStartUTC     string `json:"period_start_utc"`
+			PeriodEndUTC       string `json:"period_end_utc"`
+			PaidThroughUTC     string `json:"paid_through_utc"`
+			SubscriptionMode   string `json:"subscription_mode"`
+			TrialActive        bool   `json:"trial_active"`
+		} `json:"unlimited"`
+		Member *struct {
+			Tier               string `json:"tier"`
+			ActiveUntilUTC     string `json:"active_until_utc"`
+			Deposits30dCredits int64  `json:"deposits_30d_credits"`
+		} `json:"member"`
+	}
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return false, err
+	}
+	if r.PaidCredits == nil || *r.PaidCredits < 0 {
+		return false, errors.New("plans paid_credits missing or invalid")
+	}
+	if *r.PaidCredits > 0 || r.Active || rawJSONPresent(r.Subscription) || rawJSONPresent(r.ActivePlan) {
+		return true, nil
+	}
+	if r.Unlimited != nil && (r.Unlimited.Active ||
+		strings.TrimSpace(r.Unlimited.SubscriptionStatus) != "" ||
+		strings.TrimSpace(r.Unlimited.PeriodStartUTC) != "" ||
+		strings.TrimSpace(r.Unlimited.PeriodEndUTC) != "" ||
+		strings.TrimSpace(r.Unlimited.PaidThroughUTC) != "" ||
+		strings.TrimSpace(r.Unlimited.SubscriptionMode) != "" ||
+		r.Unlimited.TrialActive) {
+		return true, nil
+	}
+	if r.Member != nil && (strings.TrimSpace(r.Member.Tier) != "" ||
+		strings.TrimSpace(r.Member.ActiveUntilUTC) != "" ||
+		r.Member.Deposits30dCredits > 0) {
+		return true, nil
+	}
+	return false, nil
+}
+
+// checkAccountHasPaidHistory queries Coordinator's read-only prepaid balance
+// and plans summary endpoints to determine whether accountID has any lifetime
+// paid deposits or paid plan/subscription history.
+//
+// Returns true if either endpoint confirms paid history, false only when both
+// succeed and confirm zero paid history, and nil (fail open) on any error,
+// timeout, malformed/incomplete response, or missing Coordinator config.
+func (s *Server) checkAccountHasPaidHistory(ctx context.Context, accountID string) *bool {
+	if s == nil || s.client == nil || accountID == "" {
+		return nil
+	}
+	baseURL := strings.TrimRight(s.coordinatorBuyerURL(), "/")
+	bearer := strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	if baseURL == "" || bearer == "" {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, supportPaidHistoryTimeout)
+	defer cancel()
+
+	balPayload, err := s.fetchInternalPrepaidBalance(cctx, accountID)
+	if err != nil {
+		return nil
+	}
+	balPaid, err := parsePrepaidPaidHistory(balPayload)
+	if err != nil {
+		return nil
+	}
+	if balPaid {
+		v := true
+		return &v
+	}
+
+	upReq, err := newInternalUpstreamRequest(cctx, http.MethodGet, baseURL+plansUpstreamPrefix+"me", plansUpstreamPrefix, nil)
+	if err != nil {
+		return nil
+	}
+	upReq.Header.Set("Authorization", "Bearer "+bearer)
+	upReq.Header.Set(affiliateAccountHeader, accountID)
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil
+	}
+	plansPayload, err := io.ReadAll(io.LimitReader(resp.Body, supportPaidHistoryMaxBody+1))
+	if err != nil || len(plansPayload) > supportPaidHistoryMaxBody {
+		return nil
+	}
+	plansPaid, err := parsePlansPaidHistory(plansPayload)
+	if err != nil {
+		return nil
+	}
+	return &plansPaid
+}
+
 func (s *Server) buildSupportDiagnostics(ctx context.Context, t storage.SupportTicket, isOperator bool) *supportDiagnostics {
 	if t.AccountID == "" {
 		return nil
@@ -1183,6 +1381,7 @@ func (s *Server) buildSupportDiagnostics(ctx context.Context, t storage.SupportT
 		return d
 	}
 	d.Available = true
+	d.HasPaidHistory = s.checkAccountHasPaidHistory(ctx, t.AccountID)
 	d.AccountStatus = detail.Account.Status
 	d.QuotaClass = detail.Account.QuotaClass
 	if !detail.Account.CreatedAt.IsZero() {

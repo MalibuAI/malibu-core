@@ -505,4 +505,3 @@ func TestUnlimitedFixedDailyOfflineDay1CloseOnDay2DoesNotLaunderDebt(t *testing.
 		t.Fatalf("offline Day-1 close on Day 2 must not write pace debt into Day 2, got %+v", row)
 	}
 }
-

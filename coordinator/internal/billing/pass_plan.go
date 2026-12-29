@@ -1296,13 +1296,13 @@ INSERT OR IGNORE INTO pass_subscription_invoices (
 }
 
 // SetPassSubscriptionStatus updates a Pass subscription row from Stripe state.
-// When the subscription cleanly cancels in good standing, its active card
-// fingerprint is released and returned so the caller can remove it from the
-// Radar active list (banned cards are never released).
-func (s *Store) SetPassSubscriptionStatus(ctx context.Context, subID, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, canceledAtMs int64, now time.Time) (releasedFP string, err error) {
+// When the subscription cleanly cancels in good standing, all active card
+// fingerprints linked to it are released and returned so the caller can remove
+// them from the Radar active list (banned cards are never released).
+func (s *Store) SetPassSubscriptionStatus(ctx context.Context, subID, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, canceledAtMs int64, now time.Time) (releasedFPs []string, err error) {
 	subID = unlimTrim(subID)
 	if !validUnlimitedStripeID(subID) {
-		return "", ErrPlanInvalidInput
+		return nil, ErrPlanInvalidInput
 	}
 	switch status {
 	case "incomplete", "active", "past_due", "canceled", "unpaid", "paused", "revoked":
@@ -1368,12 +1368,12 @@ UPDATE pass_card_fingerprints
  WHERE stripe_subscription_id = ? AND state = 'active'`, stamp, subID); err != nil {
 					return fmt.Errorf("pass: release card fingerprints: %w", err)
 				}
-				releasedFP = activeFPs[0]
+				releasedFPs = activeFPs
 			}
 		}
 		return nil
 	})
-	return releasedFP, err
+	return releasedFPs, err
 }
 
 // RevokePassSubscription revokes a Pass subscription in the ledger, records an

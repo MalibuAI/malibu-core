@@ -1089,9 +1089,10 @@ func (s *Service) CancelUnlimitedSubscriptionsAtStripe(ctx context.Context, acco
 	return canceled, nil
 }
 
-// unlimitedEventResult is what an Unlimited webhook handler did.
+// unlimitedEventResult is what an Unlimited or Pass webhook handler did.
 type unlimitedEventResult struct {
 	handled bool
+	product string
 	status  int
 	code    string
 	message string
@@ -1855,7 +1856,11 @@ func (s *Service) handleUnlimitedRefundOrDispute(ctx context.Context, eventID, e
 func writeUnlimitedEventResult(w http.ResponseWriter, res unlimitedEventResult) {
 	switch res.status {
 	case 0:
-		resp := map[string]any{"received": true, "unlimited": true}
+		productKey := "unlimited"
+		if res.product == stripePassProduct {
+			productKey = "pass"
+		}
+		resp := map[string]any{"received": true, productKey: true}
 		if res.accountID != "" && (res.revokeFreeTier || res.recheckFreeTier) {
 			resp["account_id"] = res.accountID
 			if res.revokeFreeTier {

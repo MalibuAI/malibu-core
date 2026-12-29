@@ -40,6 +40,12 @@ func TestPassExplainQueryPlans(t *testing.T) {
 			forb:  "SCAN pass_usage_hourly",
 		},
 		{
+			name:  "routed_holds active pass concurrency",
+			query: `EXPLAIN QUERY PLAN SELECT COUNT(*) FROM routed_holds WHERE account_id = 'acct_1' AND status = 'active' AND pass_applied = 1`,
+			want:  "idx_routed_holds_pass_active",
+			forb:  "SCAN routed_holds",
+		},
+		{
 			name:  "pass_subscriptions tier count",
 			query: `EXPLAIN QUERY PLAN SELECT COUNT(*) FROM pass_subscriptions WHERE tier = 'pass' AND status IN ('active','past_due','unpaid') AND current_period_end_ms > 0`,
 			want:  "idx_pass_subscriptions_tier_status",
@@ -73,6 +79,9 @@ func TestPassExplainQueryPlans(t *testing.T) {
 					t.Fatalf("scan explain: %v", err)
 				}
 				details = append(details, detail)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("iter explain: %v", err)
 			}
 			joined := strings.Join(details, " | ")
 			if tc.forb != "" && strings.Contains(joined, tc.forb) {
@@ -134,13 +143,75 @@ func TestPassLifecycleCapsAndAdmittedAtBucketing(t *testing.T) {
 	if err != nil || !entitled || tier != config.FreeAccessTierEntryPaid {
 		t.Fatalf("free access tier = %q entitled=%v err=%v, want %q", tier, entitled, err, config.FreeAccessTierEntryPaid)
 	}
-	// Routed hold admit/close integration tests (admittedAt bucketing, slot
-	// ceiling, hard monthly stop, PAYG fallback) land with routed_billing.go in PR 2a-3.
+
+	// Admit two concurrent holds (Pass max_concurrent_slots = 2).
+	admit := func(reqID string, at time.Time) (RoutedHold, error) {
+		return store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           "acct_p1",
+			RequestID:           reqID,
+			Model:               cfg.Model,
+			NormalizedModel:     cfg.Model,
+			Funding:             RoutedFundingAuto,
+			Day:                 at.Format("2006-01-02"),
+			MaxPromptTokens:     1000,
+			MaxOutputTokens:     1000,
+			PromptRatePerMtok:   1000,
+			CompletionRateMtok:  2000,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 at,
+		})
+	}
+	h1, err := admit("req_p1_1", now)
+	if err != nil || !h1.PassApplied || h1.BoundCredits != 0 {
+		t.Fatalf("admit h1 failed: %+v err=%v", h1, err)
+	}
+	h2, err := admit("req_p1_2", now)
+	if err != nil || !h2.PassApplied {
+		t.Fatalf("admit h2 failed: %+v err=%v", h2, err)
+	}
+	if _, err := admit("req_p1_3", now); !errors.Is(err, ErrPassSlotsBusy) {
+		t.Fatalf("expected ErrPassSlotsBusy on 3rd concurrent hold, got %v", err)
+	}
+
+	// Close h1 TWO HOURS LATER; usage MUST be bucketed at admittedAt (now), NOT closedAt!
+	closedAt := now.Add(2 * time.Hour)
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           h1.HoldID,
+		PromptTokens:     100,
+		CompletionTokens: 500,
+		SettleReason:     "completed",
+		Now:              closedAt,
+	}); err != nil {
+		t.Fatalf("close h1: %v", err)
+	}
+	var bucketMs int64
+	if err := store.db.QueryRowContext(ctx, `SELECT hour_bucket_ms FROM pass_usage_hourly WHERE account_id = 'acct_p1' LIMIT 1`).Scan(&bucketMs); err != nil {
+		t.Fatalf("query pass_usage_hourly: %v", err)
+	}
+	wantBucket := unlimitedHourBucketMs(now.UnixMilli())
+	if bucketMs != wantBucket {
+		t.Fatalf("usage bucketed at %d, want admittedAt bucket %d (not closedAt %d)", bucketMs, wantBucket, unlimitedHourBucketMs(closedAt.UnixMilli()))
+	}
+
+	// Close h2 and verify hard monthly stop + opt-in PAYG fallback.
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:       h2.HoldID,
+		SettleReason: "completed",
+		Now:          now,
+	}); err != nil {
+		t.Fatalf("close h2: %v", err)
+	}
+	tight := cfg
+	tight.Tiers.Pass.UnitsPerPeriod = 100
+	store.SetPassPlanConfig(tight)
+	if _, err := admit("req_p1_cap", now); !errors.Is(err, ErrPassPeriodCapReached) {
+		t.Fatalf("expected ErrPassPeriodCapReached, got %v", err)
+	}
 	if _, err := store.SetPassPaygFallback(ctx, "acct_p1", true, now); err != nil {
 		t.Fatalf("enable payg fallback: %v", err)
 	}
-	if st, err := store.GetPassStatus(ctx, "acct_p1", now); err != nil || !st.PaygFallback {
-		t.Fatalf("expected payg_fallback=true, got %+v err=%v", st, err)
+	if _, aErr := admit("req_p1_fb", now); errors.Is(aErr, ErrPassPeriodCapReached) {
+		t.Fatalf("payg_fallback=true should bypass ErrPassPeriodCapReached, got %v", aErr)
 	}
 }
 
@@ -200,9 +271,9 @@ func TestPassSubscriberCapAndRenewalExemption(t *testing.T) {
 		t.Fatalf("single-use invite should be spent: valid=%v err=%v", valid, err)
 	}
 	// Clean cancel releases active card, while banned card stays banned.
-	fp, err := store.SetPassSubscriptionStatus(ctx, "sub_inv_1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now)
-	if err != nil || fp != "fp_inv_1" {
-		t.Fatalf("expected released fingerprint fp_inv_1, got %q err=%v", fp, err)
+	fps, err := store.SetPassSubscriptionStatus(ctx, "sub_inv_1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now)
+	if err != nil || len(fps) != 1 || fps[0] != "fp_inv_1" {
+		t.Fatalf("expected released fingerprint [fp_inv_1], got %v err=%v", fps, err)
 	}
 	rev, err := store.RevokePassSubscription(ctx, PassRevokeInput{
 		AccountID: "acct_cap_1", SubscriptionID: "sub_cap_1", Reason: "fraud", BanCard: true,
@@ -210,9 +281,9 @@ func TestPassSubscriberCapAndRenewalExemption(t *testing.T) {
 	if err != nil || !rev.BannedCard {
 		t.Fatalf("revoke with ban failed: %+v err=%v", rev, err)
 	}
-	fp2, err := store.SetPassSubscriptionStatus(ctx, "sub_cap_1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now)
-	if err != nil || fp2 != "" {
-		t.Fatalf("banned card must NEVER be released: got %q err=%v", fp2, err)
+	fps2, err := store.SetPassSubscriptionStatus(ctx, "sub_cap_1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now)
+	if err != nil || len(fps2) != 0 {
+		t.Fatalf("banned card must NEVER be released: got %v err=%v", fps2, err)
 	}
 	// Verify banned status persists in DB.
 	var st string
@@ -246,8 +317,8 @@ func TestPassConcurrentCheckoutResurrectionAndReusedCardBan(t *testing.T) {
 		t.Fatalf("expected ErrPassAlreadyActive on second live sub, got %v", err)
 	}
 	// Cleanly cancel a1 (releases fp_shared), verify delayed webhook cannot resurrect it.
-	if fp, err := store.SetPassSubscriptionStatus(ctx, "sub_a1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now); err != nil || fp != "fp_shared" {
-		t.Fatalf("cancel a1: fp=%q err=%v", fp, err)
+	if fps, err := store.SetPassSubscriptionStatus(ctx, "sub_a1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now); err != nil || len(fps) != 1 || fps[0] != "fp_shared" {
+		t.Fatalf("cancel a1: fps=%v err=%v", fps, err)
 	}
 	if _, err := store.SetPassSubscriptionStatus(ctx, "sub_a1", "active", false, now.UnixMilli(), end.UnixMilli(), 0, now.Add(time.Minute)); err != nil {
 		t.Fatalf("replay status: %v", err)
@@ -335,14 +406,7 @@ func TestAdmitPassCheckTxBoundsOpenHoldScan(t *testing.T) {
 		t.Fatalf("mint: %v", err)
 	}
 
-	// Simulate routed_holds.pass_applied column (added by routed_billing.go in PR 2a-3)
-	// in this isolated test DB so admitPassCheckTx LIMIT enforcement is verified directly.
-	if _, err := store.db.ExecContext(ctx, `ALTER TABLE routed_holds ADD COLUMN pass_applied INTEGER NOT NULL DEFAULT 0`); err != nil {
-		t.Fatalf("add pass_applied column: %v", err)
-	}
-	if _, err := store.db.ExecContext(ctx, `CREATE INDEX idx_routed_holds_pass_active ON routed_holds(account_id) WHERE status = 'active' AND pass_applied = 1`); err != nil {
-		t.Fatalf("add index: %v", err)
-	}
+	// routed_holds.pass_applied and idx_routed_holds_pass_active are now created by routed_billing.go.
 	for i := 0; i < 4; i++ {
 		if _, err := store.db.ExecContext(ctx, `
 INSERT INTO routed_holds (hold_id, account_id, request_id, model, normalized_model, funding, day, max_prompt_tokens, max_output_tokens, bound_credits, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm, status, created_at, pass_applied)
@@ -357,5 +421,44 @@ VALUES (?, 'acct_lim', ?, ?, ?, 'prepaid', ?, 1000, 1000, 0, 1000, 2000, 1000000
 	})
 	if !errors.Is(err, ErrPassSlotsBusy) {
 		t.Fatalf("expected ErrPassSlotsBusy, got %v", err)
+	}
+}
+
+func TestPassCancelReleasesAllCardsAfterRenewalCardChange(t *testing.T) {
+	store, cfg := openPassTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	end := now.Add(30 * 24 * time.Hour)
+
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_rc_1", SubscriptionID: "sub_rc_1", AccountID: "acct_rc", CustomerID: "cus_rc",
+		Tier: PassTierStandard, PaymentIntentID: "pi_rc_1", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_rc_old"},
+	}, now); err != nil {
+		t.Fatalf("initial mint: %v", err)
+	}
+	// Renewal paid with a different card leaves both fingerprints active for sub_rc_1.
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_rc_2", SubscriptionID: "sub_rc_1", AccountID: "acct_rc", CustomerID: "cus_rc",
+		Tier: PassTierStandard, PaymentIntentID: "pi_rc_2", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: end.UnixMilli(), PeriodEndMs: end.Add(30 * 24 * time.Hour).UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_rc_new"},
+	}, now.Add(time.Hour)); err != nil {
+		t.Fatalf("renewal mint: %v", err)
+	}
+	fps, err := store.SetPassSubscriptionStatus(ctx, "sub_rc_1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if len(fps) != 2 {
+		t.Fatalf("expected both fingerprints released, got %v", fps)
+	}
+	seen := map[string]bool{}
+	for _, fp := range fps {
+		seen[fp] = true
+	}
+	if !seen["fp_rc_old"] || !seen["fp_rc_new"] {
+		t.Fatalf("missing released fingerprint in %v", fps)
 	}
 }

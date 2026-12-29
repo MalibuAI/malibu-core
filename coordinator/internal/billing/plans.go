@@ -518,9 +518,10 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 		return PlanAccountSummary{}, err
 	}
 	summary.Unlimited = &unlimited
-	if passStatus, pErr := passStatusTx(ctx, tx, s.PassPlanConfig(), accountID, now); pErr != nil {
+	passCfg := s.PassPlanConfig()
+	if passStatus, pErr := passStatusTx(ctx, tx, passCfg, accountID, now); pErr != nil {
 		return PlanAccountSummary{}, pErr
-	} else {
+	} else if passStatus.Active || passCfg.SalesEnabled {
 		summary.Pass = &passStatus
 	}
 	if policy := s.memberTiers(); policy != nil {

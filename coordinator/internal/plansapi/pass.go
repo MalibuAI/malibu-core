@@ -61,7 +61,21 @@ func allowPassInviteCheck(accountID string, now time.Time) bool {
 			}
 		}
 		if len(passInviteCheckLimiter.buckets) >= passInviteCheckMaxKeys {
-			return false
+			var oldestKey string
+			var oldestTime time.Time
+			for k, ts := range passInviteCheckLimiter.buckets {
+				var latest time.Time
+				if len(ts) > 0 {
+					latest = ts[len(ts)-1]
+				}
+				if oldestKey == "" || latest.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = latest
+				}
+			}
+			if oldestKey != "" {
+				delete(passInviteCheckLimiter.buckets, oldestKey)
+			}
 		}
 	}
 	ts := passInviteCheckLimiter.buckets[accountID]

@@ -1232,6 +1232,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if obj.Mode == "subscription" {
+			if res := s.handlePassCheckoutExpired(r.Context(), event.Data.Object); res.handled {
+				writeUnlimitedEventResult(w, res)
+				return
+			}
 			if res := s.handleUnlimitedCheckoutExpired(r.Context(), event.ID, obj.ID); res.handled {
 				writeUnlimitedEventResult(w, res)
 				return
@@ -1262,6 +1266,8 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		case "invoice.paid":
 			if webhookObjectHasProduct(event.Data.Object, stripePassProduct) {
 				res = s.handlePassInvoicePaid(r.Context(), event.ID, obj.ID)
+			} else if webhookObjectHasProduct(event.Data.Object, stripeUnlimitedProduct) {
+				res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
 			} else if res = s.handlePassInvoicePaid(r.Context(), event.ID, obj.ID); !res.handled {
 				res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
 			}

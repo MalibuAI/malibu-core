@@ -52,6 +52,10 @@ type PassCardStore interface {
 	LookupPassInvoicePaymentIntent(ctx context.Context, subID string) (string, error)
 	LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, found bool, err error)
 	FreezeAccountOnPassDispute(ctx context.Context, accountID, customerID string) error
+	ReservePassInviteCode(ctx context.Context, codeHash, accountID string, ttl time.Duration, now time.Time) error
+	ReleasePassInviteCode(ctx context.Context, codeHash, accountID string) error
+	IsPassCheckoutPaused(ctx context.Context, accountID string, now time.Time) (bool, error)
+	RecordPassRejectionStrike(ctx context.Context, accountID string, now time.Time) error
 	UnlistedPassCards(ctx context.Context, state string, limit int) ([]string, error)
 	MarkPassCardRadarListed(ctx context.Context, state, fingerprint string) error
 }
@@ -200,6 +204,11 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 	if ip := strings.TrimSpace(req.ClientIP); ip != "" && !s.passCheckoutLimiter.allow("ip:"+ip, now) {
 		return UnlimitedCheckoutResult{}, ErrPassCheckoutRateLimited
 	}
+	if paused, pErr := ps.IsPassCheckoutPaused(ctx, req.AccountID, now); pErr != nil {
+		return UnlimitedCheckoutResult{}, pErr
+	} else if paused {
+		return UnlimitedCheckoutResult{}, ErrPassCheckoutRateLimited
+	}
 	check, err := ps.PassCheckoutPrecheck(ctx, req.AccountID, req.Tier, req.InviteCodeHash, now)
 	if err != nil {
 		return UnlimitedCheckoutResult{}, err
@@ -210,14 +219,26 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 	if err := ss.CardPaymentsNotPaused(ctx, req.AccountID, now); err != nil {
 		return UnlimitedCheckoutResult{}, err
 	}
+	if req.InviteCodeHash != "" {
+		if err := ps.ReservePassInviteCode(ctx, req.InviteCodeHash, req.AccountID, unlimitedCheckoutSessionTTL, now); err != nil {
+			return UnlimitedCheckoutResult{}, err
+		}
+	}
+	releaseInvite := func() {
+		if req.InviteCodeHash != "" {
+			_ = ps.ReleasePassInviteCode(context.Background(), req.InviteCodeHash, req.AccountID)
+		}
+	}
 	customerID := check.StripeCustomerID
 	if customerID == "" {
 		created, err := s.stripeClient.CreateCustomer(ctx, req.AccountID)
 		if err != nil {
+			releaseInvite()
 			return UnlimitedCheckoutResult{}, fmt.Errorf("%w: create customer: %v", ErrStripeUpstream, err)
 		}
 		bound, err := ss.BindStripeCustomer(ctx, req.AccountID, created, now)
 		if err != nil {
+			releaseInvite()
 			return UnlimitedCheckoutResult{}, err
 		}
 		customerID = bound.StripeCustomerID
@@ -228,6 +249,7 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 	idemKey := scopedUnlimitedCheckoutIdemKey(req.AccountID, "pass:"+req.IdempotencyKey)
 	sess, err := s.stripeClient.createPassCheckoutSession(ctx, customerID, req.AccountID, check.Tier, check.StripePriceID, req.InviteCodeHash, req.SuccessURL, req.CancelURL, idemKey, passCfg.Radar.Require3DS, expiresAt)
 	if err != nil {
+		releaseInvite()
 		return UnlimitedCheckoutResult{}, fmt.Errorf("%w: pass checkout session: %v", ErrStripeUpstream, err)
 	}
 	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil
@@ -451,11 +473,35 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	return unlimitedEventResult{handled: true, product: stripePassProduct}
 }
 
+func (s *Service) handlePassCheckoutExpired(ctx context.Context, raw json.RawMessage) unlimitedEventResult {
+	ps, _, ok := s.passCard()
+	if !ok || !webhookObjectHasProduct(raw, stripePassProduct) {
+		return unlimitedEventResult{}
+	}
+	var env struct {
+		Metadata map[string]string `json:"metadata"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return unlimitedEventResult{}
+	}
+	acct := strings.TrimSpace(env.Metadata["account_id"])
+	invHash := strings.TrimSpace(env.Metadata["invite_code_hash"])
+	if acct != "" && invHash != "" {
+		_ = ps.ReleasePassInviteCode(ctx, invHash, acct)
+	}
+	return unlimitedEventResult{handled: true, product: stripePassProduct}
+}
+
 func (s *Service) rejectPassInvoice(ctx context.Context, ps PassCardStore, eventID, reason string, in billing.PassInvoiceInput, st stripeSubscription, refund bool) unlimitedEventResult {
 	s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Str("subscription_id", st.ID).Str("account_id", in.AccountID).Str("reason", reason).Msg("pass webhook: invoice rejected; refunding and canceling")
 	if err := ps.RecordPassInvoiceRejected(ctx, in, s.now().UTC()); err != nil {
 		return unlimitedFail(err)
 	}
+	if in.InviteCodeHash != "" {
+		_ = ps.ReleasePassInviteCode(ctx, in.InviteCodeHash, in.AccountID)
+	}
+	// Record post-charge rejection strike to pause repeated fee-farming attempts.
+	_ = ps.RecordPassRejectionStrike(ctx, in.AccountID, s.now().UTC())
 	if refund && in.PaymentIntentID != "" && in.AmountCents > 0 {
 		if err := s.stripeClient.RefundPaymentIntent(ctx, in.PaymentIntentID, stripePassProduct, "pass_rejected", "pass-refund:"+in.InvoiceID); err != nil {
 			var apiErr *stripeAPIError
@@ -543,7 +589,11 @@ func (s *Service) handlePassRefundOrDispute(ctx context.Context, eventID, eventT
 		return unlimitedFail(revErr)
 	}
 	if disputeID != "" {
-		if fErr := ps.FreezeAccountOnPassDispute(ctx, acctID, ""); fErr != nil {
+		custID := ""
+		if sub, sFound, _ := ps.GetPassSubscriptionByID(ctx, subID); sFound {
+			custID = sub.StripeCustomerID
+		}
+		if fErr := ps.FreezeAccountOnPassDispute(ctx, acctID, custID); fErr != nil {
 			return unlimitedFail(fErr)
 		}
 	}

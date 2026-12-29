@@ -2467,6 +2467,20 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 					}
 				}
 				out.RevokedCount, out.RestoredCredits = n, restored
+				// Re-populate any subscription IDs revoked under this account so
+				// an idempotent retry after a 502 Stripe-cancel failure always
+				// retries cancelling them at Stripe.
+				if rows, rErr := conn.QueryContext(ctx, `
+SELECT DISTINCT stripe_subscription_id FROM unlimited_subscription_events
+ WHERE account_id = ? AND event_type = 'ledger.operator_revoked' AND stripe_subscription_id <> ''`, in.AccountID); rErr == nil {
+					for rows.Next() {
+						var sid string
+						if rows.Scan(&sid) == nil && sid != "" {
+							out.RevokedSubscriptionIDs = append(out.RevokedSubscriptionIDs, sid)
+						}
+					}
+					_ = rows.Close()
+				}
 				st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)
 				out.Unlimited = st
 				return err

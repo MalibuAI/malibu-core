@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -83,7 +84,16 @@ CREATE TABLE IF NOT EXISTS pass_invite_codes (
     max_uses INTEGER NOT NULL DEFAULT 1 CHECK(max_uses >= 1),
     used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count >= 0 AND used_count <= max_uses),
     expires_at_utc TEXT NOT NULL DEFAULT '',
-    redeemed_by_account_id TEXT NOT NULL DEFAULT ''
+    redeemed_by_account_id TEXT NOT NULL DEFAULT '',
+    reserved_by_account_id TEXT NOT NULL DEFAULT '',
+    reserved_until_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS pass_rejection_strikes (
+    account_id TEXT PRIMARY KEY,
+    strike_count INTEGER NOT NULL DEFAULT 0 CHECK(strike_count >= 0),
+    last_rejected_at_ms INTEGER NOT NULL DEFAULT 0,
+    paused_until_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS pass_waitlist (
@@ -332,7 +342,32 @@ func (s *Store) ensurePassPlanTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, passPlanSchema); err != nil {
 		return fmt.Errorf("pass plan schema: %w", err)
 	}
+	for _, col := range []struct{ name, ddl string }{
+		{"reserved_by_account_id", `ALTER TABLE pass_invite_codes ADD COLUMN reserved_by_account_id TEXT NOT NULL DEFAULT ''`},
+		{"reserved_until_ms", `ALTER TABLE pass_invite_codes ADD COLUMN reserved_until_ms INTEGER NOT NULL DEFAULT 0`},
+	} {
+		exists, err := s.columnExists(ctx, "pass_invite_codes", col.name)
+		if err != nil {
+			return fmt.Errorf("pass plan: check pass_invite_codes.%s: %w", col.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("pass plan: migrate pass_invite_codes.%s: %w", col.name, err)
+		}
+	}
 	return nil
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
 }
 
 // IsValidPassTier reports whether tier is "pass" or "pass_plus".
@@ -477,7 +512,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			return PassAdmit{}, fmt.Errorf("pass: scan active hold: %w", err)
 		}
 		openCount++
-		openProvisionalUnits += passFairUseUnits(tierCfg, maxP, 0, maxO)
+		openProvisionalUnits = saturatingAddInt64(openProvisionalUnits, passFairUseUnits(tierCfg, maxP, 0, maxO))
 	}
 	if err := holdRows.Err(); err != nil {
 		_ = holdRows.Close()
@@ -495,7 +530,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		if err != nil {
 			return PassAdmit{}, err
 		}
-		if periodUnits+openProvisionalUnits >= tierCfg.UnitsPerPeriod {
+		if saturatingAddInt64(periodUnits, openProvisionalUnits) >= tierCfg.UnitsPerPeriod {
 			if sub.PaygFallback {
 				return PassAdmit{}, nil
 			}
@@ -510,7 +545,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		if err != nil {
 			return PassAdmit{}, err
 		}
-		if day1Units+openProvisionalUnits >= tierCfg.Day1UnitsCap {
+		if saturatingAddInt64(day1Units, openProvisionalUnits) >= tierCfg.Day1UnitsCap {
 			retry := time.Duration((sub.FirstPeriodStartMs+passDayMs)-nowMs) * time.Millisecond
 			if retry < time.Second {
 				retry = time.Second
@@ -537,7 +572,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		if err != nil {
 			return PassAdmit{}, err
 		}
-		if units+openProvisionalUnits >= w.capUnits {
+		if saturatingAddInt64(units, openProvisionalUnits) >= w.capUnits {
 			return PassAdmit{}, &PassCapError{Window: w.name, RetryAfter: w.retry}
 		}
 	}
@@ -851,9 +886,15 @@ func (s *Store) PassInviteCodeValid(ctx context.Context, codeHash string, now ti
 }
 
 func passInviteCodeValidTx(ctx context.Context, q allowanceDB, codeHash string, now time.Time) (bool, error) {
+	return passInviteCodeAvailableForTx(ctx, q, codeHash, "", now)
+}
+
+func passInviteCodeAvailableForTx(ctx context.Context, q allowanceDB, codeHash, accountID string, now time.Time) (bool, error) {
 	var maxUses, usedCount int
-	var expires string
-	err := q.QueryRowContext(ctx, `SELECT max_uses, used_count, expires_at_utc FROM pass_invite_codes WHERE code_hash = ?`, codeHash).Scan(&maxUses, &usedCount, &expires)
+	var expires, reservedBy string
+	var reservedUntilMs int64
+	err := q.QueryRowContext(ctx, `SELECT max_uses, used_count, expires_at_utc, reserved_by_account_id, reserved_until_ms FROM pass_invite_codes WHERE code_hash = ?`, codeHash).
+		Scan(&maxUses, &usedCount, &expires, &reservedBy, &reservedUntilMs)
 	if unlimNoRows(err) {
 		return false, nil
 	}
@@ -869,7 +910,64 @@ func passInviteCodeValidTx(ctx context.Context, q allowanceDB, codeHash string, 
 			return false, nil
 		}
 	}
+	if maxUses == 1 && reservedBy != "" && reservedUntilMs > now.UnixMilli() && reservedBy != accountID {
+		return false, nil
+	}
 	return true, nil
+}
+
+// ReservePassInviteCode atomically places a short TTL reservation on a single-use
+// invite code before creating Stripe Checkout so concurrent buyers cannot both
+// pay and burn duplicate-refund fees.
+func (s *Store) ReservePassInviteCode(ctx context.Context, codeHash, accountID string, ttl time.Duration, now time.Time) error {
+	codeHash = strings.ToLower(strings.TrimSpace(codeHash))
+	accountID = unlimTrim(accountID)
+	if codeHash == "" || accountID == "" {
+		return ErrPassInviteInvalid
+	}
+	now = utcNow(now)
+	untilMs := now.Add(ttl).UnixMilli()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		ok, err := passInviteCodeAvailableForTx(ctx, conn, codeHash, accountID, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrPassInviteInvalid
+		}
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
+			return fmt.Errorf("pass: compat floor: %w", err)
+		}
+		res, err := conn.ExecContext(ctx, `
+UPDATE pass_invite_codes
+   SET reserved_by_account_id = ?, reserved_until_ms = ?
+ WHERE code_hash = ? AND used_count < max_uses
+   AND (max_uses > 1 OR reserved_by_account_id = '' OR reserved_until_ms <= ? OR reserved_by_account_id = ?)`,
+			accountID, untilMs, codeHash, now.UnixMilli(), accountID)
+		if err != nil {
+			return fmt.Errorf("pass: reserve invite: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrPassInviteInvalid
+		}
+		return nil
+	})
+}
+
+// ReleasePassInviteCode clears an active reservation held by accountID.
+func (s *Store) ReleasePassInviteCode(ctx context.Context, codeHash, accountID string) error {
+	codeHash = strings.ToLower(strings.TrimSpace(codeHash))
+	accountID = unlimTrim(accountID)
+	if codeHash == "" || accountID == "" {
+		return nil
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `
+UPDATE pass_invite_codes
+   SET reserved_by_account_id = '', reserved_until_ms = 0
+ WHERE code_hash = ? AND reserved_by_account_id = ?`, codeHash, accountID)
+		return err
+	})
 }
 
 // CreatePassInviteCode inserts a hashed invite code (single-use by default).
@@ -898,7 +996,7 @@ func redeemPassInviteCodeTx(ctx context.Context, conn *sql.Conn, codeHash, accou
 	if codeHash == "" {
 		return ErrPassInviteInvalid
 	}
-	ok, err := passInviteCodeValidTx(ctx, conn, codeHash, now)
+	ok, err := passInviteCodeAvailableForTx(ctx, conn, codeHash, accountID, now)
 	if err != nil {
 		return err
 	}
@@ -908,7 +1006,9 @@ func redeemPassInviteCodeTx(ctx context.Context, conn *sql.Conn, codeHash, accou
 	res, err := conn.ExecContext(ctx, `
 UPDATE pass_invite_codes
    SET used_count = used_count + 1,
-       redeemed_by_account_id = ?
+       redeemed_by_account_id = ?,
+       reserved_by_account_id = '',
+       reserved_until_ms = 0
  WHERE code_hash = ? AND used_count < max_uses`, accountID, codeHash)
 	if err != nil {
 		return fmt.Errorf("pass: redeem invite: %w", err)
@@ -1518,22 +1618,106 @@ func lookupPassCardFingerprintTx(ctx context.Context, q allowanceDB, subID strin
 	return fp, nil
 }
 
-// FreezeAccountOnPassDispute marks the account dispute-frozen in
-// prepaid_stripe_customers so bal.StripeBlocked() blocks PAYG and new checkouts.
+// FreezeAccountOnPassDispute marks the account dispute-frozen so
+// bal.StripeBlocked() blocks PAYG and new checkouts without colliding on
+// prepaid_stripe_customers.stripe_customer_id UNIQUE.
 func (s *Store) FreezeAccountOnPassDispute(ctx context.Context, accountID, customerID string) error {
 	accountID = unlimTrim(accountID)
+	customerID = unlimTrim(customerID)
 	if accountID == "" {
 		return ErrPlanInvalidInput
 	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `
+		if customerID == "" {
+			_ = conn.QueryRowContext(ctx, `SELECT stripe_customer_id FROM pass_subscriptions WHERE account_id = ? AND stripe_customer_id <> '' ORDER BY id DESC LIMIT 1`, accountID).Scan(&customerID)
+		}
+		if customerID != "" {
+			_, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, dispute_frozen, clawback_owed_credits, created_at_utc, updated_at_utc)
 VALUES (?, ?, 1, 0, datetime('now'), datetime('now'))
 ON CONFLICT(account_id) DO UPDATE SET dispute_frozen = 1, updated_at_utc = datetime('now')`,
-			accountID, unlimTrim(customerID))
+				accountID, customerID)
+			if err != nil {
+				return fmt.Errorf("pass: freeze account on dispute: %w", err)
+			}
+			return nil
+		}
+		// No Stripe customer ID available: update existing row if present, else
+		// record an account_freezes entry so StripeBlocked() still turns true
+		// without inserting an empty string into the UNIQUE customer column.
+		res, err := conn.ExecContext(ctx, `UPDATE prepaid_stripe_customers SET dispute_frozen = 1, updated_at_utc = datetime('now') WHERE account_id = ?`, accountID)
 		if err != nil {
-			return fmt.Errorf("pass: freeze account on dispute: %w", err)
+			return fmt.Errorf("pass: freeze existing customer on dispute: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return nil
+		}
+		_, err = conn.ExecContext(ctx, `
+INSERT INTO account_freezes (account_id, source, warning_id, payment_intent_id, note, frozen_at_utc)
+VALUES (?, 'early_fraud_warning', ?, '', 'pass_dispute', datetime('now'))
+ON CONFLICT DO NOTHING`, accountID, "pass_dispute:"+accountID)
+		if err != nil {
+			return fmt.Errorf("pass: freeze account_freezes on dispute: %w", err)
 		}
 		return nil
+	})
+}
+
+const (
+	passRejectionPauseThreshold = 2
+	passRejectionWindow         = 24 * time.Hour
+)
+
+// IsPassCheckoutPaused reports whether accountID is temporarily paused after
+// repeated post-charge Pass rejections (preventing duplicate-refund fee farming).
+func (s *Store) IsPassCheckoutPaused(ctx context.Context, accountID string, now time.Time) (bool, error) {
+	var pausedUntilMs int64
+	err := s.db.QueryRowContext(ctx, `SELECT paused_until_ms FROM pass_rejection_strikes WHERE account_id = ?`, unlimTrim(accountID)).Scan(&pausedUntilMs)
+	if unlimNoRows(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("pass: rejection pause lookup: %w", err)
+	}
+	return pausedUntilMs > utcNow(now).UnixMilli(), nil
+}
+
+// RecordPassRejectionStrike increments the account's post-charge rejection
+// counter and pauses Pass checkout for 24h after reaching the threshold.
+func (s *Store) RecordPassRejectionStrike(ctx context.Context, accountID string, now time.Time) error {
+	accountID = unlimTrim(accountID)
+	if accountID == "" {
+		return nil
+	}
+	now = utcNow(now)
+	nowMs := now.UnixMilli()
+	windowCutoffMs := now.Add(-passRejectionWindow).UnixMilli()
+	pauseMs := now.Add(passRejectionWindow).UnixMilli()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
+			return fmt.Errorf("pass: compat floor: %w", err)
+		}
+		var count int
+		var lastMs int64
+		err := conn.QueryRowContext(ctx, `SELECT strike_count, last_rejected_at_ms FROM pass_rejection_strikes WHERE account_id = ?`, accountID).Scan(&count, &lastMs)
+		if unlimNoRows(err) || lastMs < windowCutoffMs {
+			count = 0
+		} else if err != nil {
+			return fmt.Errorf("pass: strike lookup: %w", err)
+		}
+		count++
+		pausedUntil := int64(0)
+		if count >= passRejectionPauseThreshold {
+			pausedUntil = pauseMs
+		}
+		_, err = conn.ExecContext(ctx, `
+INSERT INTO pass_rejection_strikes (account_id, strike_count, last_rejected_at_ms, paused_until_ms)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(account_id) DO UPDATE SET
+    strike_count = excluded.strike_count,
+    last_rejected_at_ms = excluded.last_rejected_at_ms,
+    paused_until_ms = CASE WHEN excluded.paused_until_ms > 0 THEN excluded.paused_until_ms ELSE pass_rejection_strikes.paused_until_ms END`,
+			accountID, count, nowMs, pausedUntil)
+		return err
 	})
 }

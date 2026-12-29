@@ -115,6 +115,12 @@ CREATE TABLE IF NOT EXISTS unlimited_usage_hourly (
     fair_use_units INTEGER NOT NULL DEFAULT 0 CHECK(fair_use_units >= 0),
     PRIMARY KEY(account_id, hour_bucket_ms)
 );
+CREATE TABLE IF NOT EXISTS unlimited_usage_daily (
+    account_id TEXT NOT NULL,
+    cycle_start_ms INTEGER NOT NULL,
+    fair_use_units INTEGER NOT NULL DEFAULT 0 CHECK(fair_use_units >= 0),
+    PRIMARY KEY(account_id, cycle_start_ms)
+);
 
 -- Card subscriptions. Creating these empty tables does not raise the compat
 -- floor; the first inserted row records contract 13.
@@ -266,6 +272,20 @@ const (
 	UnlimitedLaneSlow    = "slow"
 	UnlimitedLaneMetered = "metered"
 )
+
+// Daily allowance reset modes (UnlimitedStatus.DailyResetMode and
+// config.UnlimitedPlanConfig.DailyResetMode).
+const (
+	UnlimitedDailyResetFixed   = "fixed"
+	UnlimitedDailyResetRolling = "rolling"
+)
+
+func unlimitedDailyResetMode(cfg config.UnlimitedPlanConfig) string {
+	if cfg.DailyResetMode == UnlimitedDailyResetRolling {
+		return UnlimitedDailyResetRolling
+	}
+	return UnlimitedDailyResetFixed
+}
 
 // UnlimitedAdmit is what admission decided for a covered request.
 type UnlimitedAdmit struct {
@@ -447,16 +467,22 @@ type UnlimitedStatus struct {
 	SubscriptionSeats int    `json:"subscription_seats,omitempty"`
 	// Lane is the daily lane of covered requests while Active: "fast" (within
 	// the daily allowance), "slow" (paced slow lane) or "metered" (billed at
-	// normal rates). DailyResetUTC is, in the slow or metered-by-day lane,
-	// when full speed returns if nothing more is used, and in the fast lane
-	// when the oldest counted usage leaves the rolling 24-hour window.
-	Lane          string `json:"lane,omitempty"`
-	DailyResetUTC string `json:"daily_reset_utc,omitempty"`
-	// DailyResetRolloffUnits is how many weighted units leave the rolling
-	// 24-hour window by DailyResetUTC (assuming no new usage): in the fast
-	// lane, the oldest counted hour bucket; in the slow or metered-by-day
-	// lane, the cumulative oldest buckets that roll off to bring usage back
-	// under the daily allowance. Zero when DailyResetUTC is empty.
+	// normal rates). DailyResetUTC is, in "fixed" mode, the next fixed 24-hour
+	// reset timestamp anchored to period_start_ms (always populated while
+	// Active and daily allowance > 0, even at zero usage); in "rolling" mode,
+	// in the slow or metered-by-day lane, when full speed returns if nothing
+	// more is used, and in the fast lane when the oldest counted usage leaves
+	// the rolling 24-hour window.
+	Lane           string `json:"lane,omitempty"`
+	DailyResetMode string `json:"daily_reset_mode,omitempty"`
+	DailyResetUTC  string `json:"daily_reset_utc,omitempty"`
+	// DailyResetRolloffUnits is how many weighted units reset or leave the
+	// daily window by DailyResetUTC (assuming no new usage): in "fixed" mode,
+	// the current day's total usage; in "rolling" mode, the oldest counted
+	// hour bucket in the fast lane, or the cumulative oldest buckets that roll
+	// off to bring usage back under the daily allowance in the slow or
+	// metered-by-day lane. Zero when DailyResetUTC is empty or there is no
+	// usage.
 	DailyResetRolloffUnits int64 `json:"daily_reset_rolloff_units,omitempty"`
 }
 
@@ -849,6 +875,39 @@ func unlimitedHourBucketMs(tsMs int64) int64 {
 	return ((tsMs - unlimitedHourMs + 1) / unlimitedHourMs) * unlimitedHourMs
 }
 
+// unlimitedFixedDailyCycle returns the [cycleStartMs, cycleEndMs) 24-hour
+// window anchored to periodStartMs that contains nowMs.
+func unlimitedFixedDailyCycle(periodStartMs, nowMs int64) (cycleStartMs, cycleEndMs int64) {
+	if periodStartMs <= 0 {
+		return 0, 0
+	}
+	var dayIndex int64
+	if nowMs > periodStartMs {
+		dayIndex = (nowMs - periodStartMs) / unlimitedRollingDayMs
+	}
+	cycleStartMs = satAdd(periodStartMs, satMul(dayIndex, unlimitedRollingDayMs))
+	cycleEndMs = satAdd(cycleStartMs, unlimitedRollingDayMs)
+	return cycleStartMs, cycleEndMs
+}
+
+func unlimitedFixedDailyUsageTx(ctx context.Context, q allowanceDB, accountID string, cycleStartMs int64) (int64, error) {
+	if cycleStartMs <= 0 {
+		return 0, nil
+	}
+	var units int64
+	err := q.QueryRowContext(ctx, `
+SELECT fair_use_units
+  FROM unlimited_usage_daily
+ WHERE account_id = ? AND cycle_start_ms = ?`, accountID, cycleStartMs).Scan(&units)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("unlimited plan: daily cycle usage lookup: %w", err)
+	}
+	return max(units, 0), nil
+}
+
 func unlimitedDailyUsageTx(ctx context.Context, q allowanceDB, accountID string, nowMs int64) (int64, error) {
 	total, _, err := unlimitedDailyWindowTx(ctx, q, accountID, nowMs, 0)
 	return total, err
@@ -1018,6 +1077,11 @@ func clearUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, account
 DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms <= ?`,
 		accountID, cutBucket); err != nil {
 		return fmt.Errorf("unlimited plan: clear trial hourly usage: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
+		accountID, periodStartMs); err != nil {
+		return fmt.Errorf("unlimited plan: clear trial daily usage: %w", err)
 	}
 	if lazy {
 		if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id = ? AND updated_ms < ?`, accountID, periodStartMs); err != nil {
@@ -1233,11 +1297,6 @@ func (l unlimitedLimits) slowLaneRate(over int64) int64 {
 	return max(rate, l.slowFloor)
 }
 
-func unlimitedNextAdmitTx(ctx context.Context, q allowanceDB, accountID string) (int64, error) {
-	row, err := unlimitedPaceTx(ctx, q, accountID)
-	return row.nextAdmitMs, err
-}
-
 // unlimitedPaceRow is one unlimited_pace row (zero when absent).
 type unlimitedPaceRow struct {
 	found       bool
@@ -1250,6 +1309,30 @@ type unlimitedPaceRow struct {
 	mirrorMs int64
 	// deferred is the deferred debt (deferred_units).
 	deferred int64
+}
+
+// resetForFixedCycle clears slow-lane debt from a previous fixed daily cycle
+// while preserving ewma (the moving average request size).
+//
+// On the token bucket (updated_ms > 0), updated_ms tracks the last pace write;
+// any row updated before cycleStartMs resets completely to a full burst with
+// zero deferred debt and zero next_admit_ms. On legacy-clock rows
+// (updated_ms == 0), next_admit_ms is the only timestamp; clear it only once
+// its deadline precedes cycleStartMs so in-cycle legacy debt is never wiped.
+func (r unlimitedPaceRow) resetForFixedCycle(cycleStartMs, burst int64) unlimitedPaceRow {
+	if !r.found || cycleStartMs <= 0 {
+		return r
+	}
+	if r.updatedMs > 0 {
+		if r.updatedMs < cycleStartMs {
+			return unlimitedPaceRow{found: true, balance: burst, ewma: r.ewma}
+		}
+		return r
+	}
+	if r.nextAdmitMs < cycleStartMs {
+		return unlimitedPaceRow{found: true, balance: burst, ewma: r.ewma}
+	}
+	return r
 }
 
 func unlimitedPaceTx(ctx context.Context, q allowanceDB, accountID string) (unlimitedPaceRow, error) {
@@ -1517,9 +1600,17 @@ func admitUnlimitedCheckTx(ctx context.Context, conn *sql.Conn, cfg config.Unlim
 			return UnlimitedAdmit{}, nil
 		}
 	}
-	var dailyUnits, resetMs int64
+	resetMode := unlimitedDailyResetMode(cfg)
+	var dailyUnits, resetMs, fixedCycleStartMs int64
 	if lim.dailyUnits > 0 {
-		dailyUnits, resetMs, err = unlimitedDailyWindowTx(ctx, conn, accountID, nowMs, lim.dailyUnits)
+		if resetMode == UnlimitedDailyResetFixed {
+			var cycleEndMs int64
+			fixedCycleStartMs, cycleEndMs = unlimitedFixedDailyCycle(cur.startMs, nowMs)
+			dailyUnits, err = unlimitedFixedDailyUsageTx(ctx, conn, accountID, fixedCycleStartMs)
+			resetMs = cycleEndMs
+		} else {
+			dailyUnits, resetMs, err = unlimitedDailyWindowTx(ctx, conn, accountID, nowMs, lim.dailyUnits)
+		}
 		if err != nil {
 			return UnlimitedAdmit{}, err
 		}
@@ -1601,6 +1692,7 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 				if err != nil {
 					return UnlimitedAdmit{}, err
 				}
+				row = row.resetForFixedCycle(fixedCycleStartMs, lim.burst)
 				slow = lim.dailyBoundaryWait(openCount, satAdd(provisionalOpen, lim.admitProvisionalUnits(row.ewma, incomingUnits)), dailyUnits)
 			} else if !slow {
 				slow = lim.dailyBoundaryWait(openCount, needed, dailyUnits)
@@ -1619,7 +1711,7 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		return fast, nil
 	}
 	if lim.slowLaneBucketOn() {
-		return admitUnlimitedBucketTx(ctx, conn, lim, accountID, nowMs, dailyUnits, openCount, provisionalOpen, incomingUnits, fast)
+		return admitUnlimitedBucketTx(ctx, conn, lim, accountID, nowMs, dailyUnits, fixedCycleStartMs, openCount, provisionalOpen, incomingUnits, fast)
 	}
 	if dailyUnits < lim.dailyUnits {
 		// Wait for existing holds to settle if combined reserved + incoming
@@ -1642,14 +1734,15 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 			Reason:     UnlimitedPaceReasonSlowLaneInflight,
 		}
 	}
-	next, err := unlimitedNextAdmitTx(ctx, conn, accountID)
+	paceRow, err := unlimitedPaceTx(ctx, conn, accountID)
 	if err != nil {
 		return UnlimitedAdmit{}, err
 	}
-	if nowMs >= next {
+	paceRow = paceRow.resetForFixedCycle(fixedCycleStartMs, lim.burst)
+	if nowMs >= paceRow.nextAdmitMs {
 		return UnlimitedAdmit{Applied: true, Agents: cur.agents, Lane: UnlimitedLaneSlow, DailyResetMs: resetMs}, nil
 	}
-	waitMs := min(next-nowMs, lim.maxWaitMs)
+	waitMs := min(paceRow.nextAdmitMs-nowMs, lim.maxWaitMs)
 	wait := time.Duration(waitMs) * time.Millisecond
 	return UnlimitedAdmit{}, &UnlimitedPaceError{
 		RetryAfter: wait,
@@ -1675,11 +1768,12 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 //     *UnlimitedPaceError with the wait until both hold (the 2 s busy wait
 //     when only open holds block), capped at the reported-wait limit. The debt
 //     itself is never capped.
-func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits int64, openCount int, provisionalOpen, incomingUnits int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
+func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits, fixedCycleStartMs int64, openCount int, provisionalOpen, incomingUnits int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
 	row, err := unlimitedPaceTx(ctx, q, accountID)
 	if err != nil {
 		return UnlimitedAdmit{}, err
 	}
+	row = row.resetForFixedCycle(fixedCycleStartMs, lim.burst)
 	provisional := lim.admitProvisionalUnits(row.ewma, incomingUnits)
 	if dailyUnits < lim.dailyUnits {
 		if lim.dailyBoundaryWait(openCount, satAdd(provisionalOpen, provisional), dailyUnits) {
@@ -1852,7 +1946,8 @@ ON CONFLICT(account_id, period_start_ms) DO UPDATE SET
 	if superseded {
 		return nil
 	}
-	hourBucketMs := unlimitedHourBucketMs(effectiveAt.UnixMilli())
+	effectiveMs := effectiveAt.UnixMilli()
+	hourBucketMs := unlimitedHourBucketMs(effectiveMs)
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO unlimited_usage_hourly (account_id, hour_bucket_ms, fair_use_units)
 VALUES (?, ?, ?)
@@ -1861,23 +1956,46 @@ ON CONFLICT(account_id, hour_bucket_ms) DO UPDATE SET
 		accountID, hourBucketMs, units); err != nil {
 		return fmt.Errorf("unlimited plan: record daily usage: %w", err)
 	}
-	pruneBeforeMs := unlimitedHourBucketMs(effectiveAt.UnixMilli() - 2*unlimitedRollingDayMs)
+	pruneBeforeMs := unlimitedHourBucketMs(effectiveMs - 2*unlimitedRollingDayMs)
 	if _, err := conn.ExecContext(ctx, `
 DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms < ?`,
 		accountID, pruneBeforeMs); err != nil {
 		return fmt.Errorf("unlimited plan: prune daily usage: %w", err)
 	}
+	cycleStartMs, _ := unlimitedFixedDailyCycle(cur.startMs, effectiveMs)
+	if cycleStartMs > 0 {
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO unlimited_usage_daily (account_id, cycle_start_ms, fair_use_units)
+VALUES (?, ?, ?)
+ON CONFLICT(account_id, cycle_start_ms) DO UPDATE SET
+    fair_use_units = CASE WHEN fair_use_units > 9223372036854775807 - excluded.fair_use_units THEN 9223372036854775807 ELSE fair_use_units + excluded.fair_use_units END`,
+			accountID, cycleStartMs, units); err != nil {
+			return fmt.Errorf("unlimited plan: record fixed daily usage: %w", err)
+		}
+		pruneDailyBeforeMs := satAdd(cycleStartMs, -2*unlimitedRollingDayMs)
+		if _, err := conn.ExecContext(ctx, `
+DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
+			accountID, pruneDailyBeforeMs); err != nil {
+			return fmt.Errorf("unlimited plan: prune fixed daily usage: %w", err)
+		}
+	}
 	lim := unlimitedLimitsFor(cfg, cur.agents)
 	if !lim.slowLaneOn() || units <= 0 {
 		return nil
 	}
-	effectiveMs := effectiveAt.UnixMilli()
-	daily, err := unlimitedDailyUsageTx(ctx, conn, accountID, effectiveMs)
+	resetMode := unlimitedDailyResetMode(cfg)
+	var daily, fixedCycleStartMs int64
+	if resetMode == UnlimitedDailyResetFixed {
+		fixedCycleStartMs = cycleStartMs
+		daily, err = unlimitedFixedDailyUsageTx(ctx, conn, accountID, cycleStartMs)
+	} else {
+		daily, err = unlimitedDailyUsageTx(ctx, conn, accountID, effectiveMs)
+	}
 	if err != nil {
 		return err
 	}
 	if lim.slowLaneBucketOn() {
-		return settleUnlimitedBucketTx(ctx, conn, lim, accountID, effectiveMs, daily, units, updateEWMA)
+		return settleUnlimitedBucketTx(ctx, conn, lim, accountID, effectiveMs, daily, units, fixedCycleStartMs, updateEWMA)
 	}
 	if daily <= lim.dailyUnits {
 		return nil
@@ -1933,11 +2051,12 @@ ON CONFLICT(account_id) DO UPDATE SET
 // pacing from the same state; clock debt another writer added past the
 // previous mirror is folded into the balance here (balanceAt), so
 // overwriting next_admit_ms loses none of it.
-func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedLimits, accountID string, effectiveMs, daily, units int64, updateEWMA bool) error {
+func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedLimits, accountID string, effectiveMs, daily, units, fixedCycleStartMs int64, updateEWMA bool) error {
 	row, err := unlimitedPaceTx(ctx, conn, accountID)
 	if err != nil {
 		return err
 	}
+	row = row.resetForFixedCycle(fixedCycleStartMs, lim.burst)
 	over := max(daily-lim.dailyUnits, 0)
 	rate := lim.slowLaneRate(over)
 	nowMs := max(effectiveMs, row.updatedMs)
@@ -2073,20 +2192,35 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 	if err != nil {
 		return UnlimitedStatus{}, err
 	}
-	pendingReset, err := pendingTrialCarryoverResetTx(ctx, q, accountID, cur, nowMs, st.Requests)
-	if err != nil {
-		return UnlimitedStatus{}, err
+	resetMode := unlimitedDailyResetMode(cfg)
+	var resetMs, rolloffUnits, fixedCycleStartMs int64
+	if lim.dailyUnits > 0 {
+		st.DailyResetMode = resetMode
 	}
-	afterBucket := int64(-1)
-	if pendingReset {
-		afterBucket = unlimitedHourBucketMs(cur.startMs)
+	if resetMode == UnlimitedDailyResetFixed && lim.dailyUnits > 0 {
+		var cycleEndMs int64
+		fixedCycleStartMs, cycleEndMs = unlimitedFixedDailyCycle(cur.startMs, nowMs)
+		st.FairUseUnits24h, err = unlimitedFixedDailyUsageTx(ctx, q, accountID, fixedCycleStartMs)
+		if err != nil {
+			return UnlimitedStatus{}, err
+		}
+		resetMs = cycleEndMs
+		rolloffUnits = st.FairUseUnits24h
+	} else {
+		pendingReset, err := pendingTrialCarryoverResetTx(ctx, q, accountID, cur, nowMs, st.Requests)
+		if err != nil {
+			return UnlimitedStatus{}, err
+		}
+		afterBucket := int64(-1)
+		if pendingReset {
+			afterBucket = unlimitedHourBucketMs(cur.startMs)
+		}
+		st.FairUseUnits24h, resetMs, rolloffUnits, err = unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, lim.dailyUnits, afterBucket)
+		if err != nil {
+			return UnlimitedStatus{}, err
+		}
 	}
-	var resetMs, rolloffUnits int64
-	st.FairUseUnits24h, resetMs, rolloffUnits, err = unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, lim.dailyUnits, afterBucket)
-	if err != nil {
-		return UnlimitedStatus{}, err
-	}
-	if resetMs > 0 {
+	if resetMs > 0 && (lim.dailyUnits > 0 || resetMode == UnlimitedDailyResetRolling) {
 		st.DailyResetUTC = time.UnixMilli(resetMs).UTC().Format(time.RFC3339)
 		if rolloffUnits > 0 {
 			st.DailyResetRolloffUnits = rolloffUnits
@@ -2101,6 +2235,7 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 		if err != nil {
 			return UnlimitedStatus{}, err
 		}
+		row = row.resetForFixedCycle(fixedCycleStartMs, lim.burst)
 		next := row.nextAdmitMs
 		if lim.slowLaneBucketOn() {
 			next = lim.nextAdmitMs(nowMs, row.bucketAt(nowMs, lim, st.SlowLaneUnitsPerHour), st.SlowLaneUnitsPerHour)

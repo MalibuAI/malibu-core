@@ -190,6 +190,7 @@ func TestUnlimitedAnnualSeatInvoiceCoversEverySlice(t *testing.T) {
 func TestUnlimitedLaneAndDailyReset(t *testing.T) {
 	s, ctx, now := uSetup(t)
 	c := s.unlimitedPlanConfig()
+	c.DailyResetMode = UnlimitedDailyResetRolling
 	c.FairUseUnitsPerDay, c.SlowLaneStartUnitsPerHour, c.SlowLaneFloorUnitsPerHour, c.SlowLaneDecayStepUnits = 1000, 100, 10, 500
 	s.SetUnlimitedPlanConfig(c)
 	uMint(t, s, uInv("il1", "sl1", "al", "pl1", now), now)
@@ -246,6 +247,7 @@ func TestUnlimitedLaneAndDailyReset(t *testing.T) {
 func TestUnlimitedDailyResetRolloffTrialCarryover(t *testing.T) {
 	s, ctx, now := uSetup(t)
 	c := s.unlimitedPlanConfig()
+	c.DailyResetMode = UnlimitedDailyResetRolling
 	c.TrialEnabled = true
 	c.FairUseUnitsPerDay = 1000
 	s.SetUnlimitedPlanConfig(c)

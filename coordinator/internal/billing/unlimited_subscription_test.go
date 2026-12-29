@@ -734,6 +734,7 @@ func TestUnlimitedTrialCarryoverReset(t *testing.T) {
 		s, ctx, now := uSetup(t)
 		c := s.unlimitedPlanConfig()
 		c.RevocationEnabled, c.TrialEnabled, c.AnnualEnabled = true, true, true
+		c.DailyResetMode = UnlimitedDailyResetRolling
 		c.FairUseUnitsPerPeriod = 0
 		c.FairUseUnitsPerDay = 8_000_000
 		c.SlowLaneStartUnitsPerHour = 400_000

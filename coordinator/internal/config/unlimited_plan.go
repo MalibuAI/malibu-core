@@ -20,10 +20,17 @@ type UnlimitedPlanConfig struct {
 	// equivalents, per agent. Past it, covered requests are billed at normal
 	// rates until the next period; 0 disables the per-period ceiling.
 	FairUseUnitsPerPeriod int64 `yaml:"fair_use_units_per_period"`
-	// FairUseUnitsPerDay is the full-speed allowance per agent over a rolling
-	// 24 hours, in output-token equivalents. Past it the account enters the
-	// paced slow lane (when enabled). 0 disables the daily allowance.
+	// FairUseUnitsPerDay is the full-speed allowance per agent per daily
+	// cycle (fixed 24h cycle anchored to period_start_ms by default, or rolling
+	// 24 hours when daily_reset_mode is "rolling"), in output-token
+	// equivalents. Past it the account enters the paced slow lane (when
+	// enabled). 0 disables the daily allowance.
 	FairUseUnitsPerDay int64 `yaml:"fair_use_units_per_day"`
+	// DailyResetMode selects how the daily full-speed allowance resets:
+	// "" or "fixed" (default) resets on a fixed 24-hour cycle anchored to each
+	// account's active period_start_ms; "rolling" keeps the legacy rolling
+	// 24-hour hourly-bucket window.
+	DailyResetMode string `yaml:"daily_reset_mode"`
 	// SlowLaneStartUnitsPerHour is the slow-lane pace per agent right after
 	// the daily allowance is used up. Each SlowLaneDecayStepUnits of rolling
 	// 24h usage past the allowance halves the pace, down to
@@ -161,6 +168,11 @@ func (c Config) validateUnlimitedPlan() error {
 	}
 	if u.FairUseUnitsPerDay < 0 || u.FairUseUnitsPerDay > 1_000_000_000_000 {
 		return fmt.Errorf("unlimited_plan.fair_use_units_per_day must be in [0, 1000000000000]")
+	}
+	switch u.DailyResetMode {
+	case "", "fixed", "rolling":
+	default:
+		return fmt.Errorf(`unlimited_plan.daily_reset_mode must be "", "fixed", or "rolling"`)
 	}
 	for name, v := range map[string]int64{
 		"slow_lane_start_units_per_hour": u.SlowLaneStartUnitsPerHour,

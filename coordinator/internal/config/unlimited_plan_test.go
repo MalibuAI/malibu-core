@@ -53,6 +53,38 @@ func TestValidateUnlimitedPlanDailyCap(t *testing.T) {
 	}
 }
 
+func TestValidateUnlimitedPlanDailyResetMode(t *testing.T) {
+	for _, mode := range []string{"", "fixed", "rolling"} {
+		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+		c.UnlimitedPlan.DailyResetMode = mode
+		if err := c.validateUnlimitedPlan(); err != nil {
+			t.Fatalf("mode=%q unexpected err: %v", mode, err)
+		}
+	}
+	for _, mode := range []string{"FIXED", "Rolling", " fixed", "daily", "utc_midnight"} {
+		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+		c.UnlimitedPlan.DailyResetMode = mode
+		if err := c.validateUnlimitedPlan(); err == nil {
+			t.Fatalf("mode=%q expected validation error", mode)
+		}
+	}
+	base := writeYAML(t, "base-reset.yaml", `
+auth:
+  operator_key: 0123456789abcdefABCDEFghijklmnop
+  gateway_service_token: fedcba9876543210PONMLKJIHGFEDCBA
+unlimited_plan:
+  sales_enabled: true
+  daily_reset_mode: rolling
+`)
+	cfg, _, err := LoadWithOverlayDigests(base, "")
+	if err != nil {
+		t.Fatalf("LoadWithOverlayDigests: %v", err)
+	}
+	if cfg.UnlimitedPlan.DailyResetMode != "rolling" {
+		t.Fatalf("DailyResetMode=%q, want rolling", cfg.UnlimitedPlan.DailyResetMode)
+	}
+}
+
 func TestUnlimitedPlanYAMLPartialAndZeroOverrides(t *testing.T) {
 	base := writeYAML(t, "base.yaml", `
 auth:

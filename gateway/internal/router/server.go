@@ -156,6 +156,7 @@ type Server struct {
 	regionalStatsLimits     *publicStatsRateLimiter
 	regionalKeylessLimits   *publicStatsRateLimiter
 	regionalNegCache        *regionalNegativeKeyCache
+	regionalPosCache        *regionalPositiveKeyCache
 	regionalKeyLookupSem    chan struct{}
 	modelStats              *modelStatsAggregator
 	plansCatalogMu          sync.RWMutex
@@ -550,6 +551,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		regionalStatsLimits:      newPublicStatsRateLimiter(),
 		regionalKeylessLimits:    newPublicStatsRateLimiter(),
 		regionalNegCache:         newRegionalNegativeKeyCache(),
+		regionalPosCache:         newRegionalPositiveKeyCache(),
 		regionalKeyLookupSem:     make(chan struct{}, regionalKeyLookupMaxInFlight),
 		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),

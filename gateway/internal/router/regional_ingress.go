@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ const (
 	regionalKeyLookupMaxInFlight = 2
 	regionalNegCacheTTL          = 15 * time.Second
 	regionalNegCacheMaxEntries   = 4096
+	regionalPosCacheTTL          = 10 * time.Second
+	regionalPosCacheMaxEntries   = 4096
 
 	// Switch-hold keys and caps for regional ingress. NUL separators prevent
 	// collisions with IP or CIDR strings returned by signupIPKey.
@@ -48,6 +51,10 @@ const (
 	switchRegionalMaxForwards = 768
 	switchRegionalMaxBodies   = 96 << 20
 )
+
+type localAPIKeyValidator interface {
+	ValidateAPIKeyHashLocal(ctx context.Context, keyHash []byte) (storage.KeyValidation, bool, error)
+}
 
 type regionalNegativeKeyCache struct {
 	mu      sync.Mutex
@@ -78,7 +85,7 @@ func (c *regionalNegativeKeyCache) add(digest [32]byte, now time.Time) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) >= regionalNegCacheMaxEntries {
+	if _, exists := c.entries[digest]; !exists && len(c.entries) >= regionalNegCacheMaxEntries {
 		for k, exp := range c.entries {
 			if !now.Before(exp) {
 				delete(c.entries, k)
@@ -97,6 +104,69 @@ func (c *regionalNegativeKeyCache) add(digest [32]byte, now time.Time) {
 		}
 	}
 	c.entries[digest] = now.Add(regionalNegCacheTTL)
+}
+
+type regionalPosEntry struct {
+	keyID     string
+	accountID string
+	expiresAt time.Time
+}
+
+type regionalPositiveKeyCache struct {
+	mu      sync.Mutex
+	entries map[[32]byte]regionalPosEntry
+}
+
+func newRegionalPositiveKeyCache() *regionalPositiveKeyCache {
+	return &regionalPositiveKeyCache{entries: make(map[[32]byte]regionalPosEntry)}
+}
+
+func (c *regionalPositiveKeyCache) get(digest [32]byte, now time.Time) (storage.KeyValidation, bool) {
+	if c == nil {
+		return storage.KeyValidation{}, false
+	}
+	c.mu.Lock()
+	e, ok := c.entries[digest]
+	if ok && !now.Before(e.expiresAt) {
+		delete(c.entries, digest)
+		ok = false
+	}
+	c.mu.Unlock()
+	if !ok {
+		return storage.KeyValidation{}, false
+	}
+	return storage.KeyValidation{KeyID: e.keyID, AccountID: e.accountID, Active: true}, true
+}
+
+func (c *regionalPositiveKeyCache) add(digest [32]byte, v storage.KeyValidation, now time.Time) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[digest]; !exists && len(c.entries) >= regionalPosCacheMaxEntries {
+		for k, e := range c.entries {
+			if !now.Before(e.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) >= regionalPosCacheMaxEntries {
+			var oldestKey [32]byte
+			var oldestExp time.Time
+			first := true
+			for k, e := range c.entries {
+				if first || e.expiresAt.Before(oldestExp) {
+					oldestKey, oldestExp, first = k, e.expiresAt, false
+				}
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[digest] = regionalPosEntry{
+		keyID:     v.KeyID,
+		accountID: v.AccountID,
+		expiresAt: now.Add(regionalPosCacheTTL),
+	}
 }
 
 func isRegionalSwitchKey(key string) bool {
@@ -131,9 +201,9 @@ func extractRegionalCandidateToken(r *http.Request) (string, bool) {
 
 // resolveVerifiedRegionalKey authenticates a single buyer API key for regional
 // rate-limit and switch-hold bucketing. Unverified, seller, wallet-session,
-// revoked, blocked, inactive, ambiguous, or contended lookups return false so
-// callers fall back to the shared bounded keyless regional bucket instead of
-// trusting client strings or stalling the SQLite read pool / peer handoff.
+// revoked, blocked, inactive, ambiguous, non-local handoff, or contended
+// lookups return false so callers fall back to the shared bounded keyless
+// regional bucket instead of trusting client strings or stalling SQLite/RPCs.
 func (s *Server) resolveVerifiedRegionalKey(r *http.Request) (storage.KeyValidation, bool) {
 	if s == nil || r == nil {
 		return storage.KeyValidation{}, false
@@ -149,13 +219,20 @@ func (s *Server) resolveVerifiedRegionalKey(r *http.Request) (storage.KeyValidat
 	if sellermarket.IsSellerAPIKey(token) || strings.HasPrefix(token, walletSessionBearerPrefix) {
 		return storage.KeyValidation{}, false
 	}
+	if prefix := s.keyMgr.Prefix(); prefix != "" && !strings.HasPrefix(token, prefix) {
+		return storage.KeyValidation{}, false
+	}
 	store := s.readStore()
 	if store == nil {
 		return storage.KeyValidation{}, false
 	}
 	now := s.now()
-	digest := sha256.Sum256(s.keyMgr.Hash(token))
-	if s.regionalNegCache != nil && s.regionalNegCache.has(digest, now) {
+	keyHash := s.keyMgr.Hash(token)
+	digest := sha256.Sum256(keyHash)
+	if v, ok := s.regionalPosCache.get(digest, now); ok {
+		return v, true
+	}
+	if s.regionalNegCache.has(digest, now) {
 		return storage.KeyValidation{}, false
 	}
 	if s.regionalKeyLookupSem != nil {
@@ -168,14 +245,35 @@ func (s *Server) resolveVerifiedRegionalKey(r *http.Request) (storage.KeyValidat
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), regionalKeyLookupTimeout)
 	defer cancel()
-	v, err := s.keyMgr.Validate(ctx, store, token)
-	if err != nil || !v.Active || v.KeyStatus == "revoked" || v.AccountStatus == "blocked" ||
-		(v.KeyID == "" && v.AccountID == "") {
-		if s.regionalNegCache != nil && ctx.Err() == nil {
-			s.regionalNegCache.add(digest, now)
+	var (
+		v   storage.KeyValidation
+		err error
+	)
+	if lv, ok := store.(localAPIKeyValidator); ok {
+		var isLocal bool
+		v, isLocal, err = lv.ValidateAPIKeyHashLocal(ctx, keyHash)
+		if !isLocal {
+			return storage.KeyValidation{}, false
+		}
+	} else {
+		v, err = store.ValidateAPIKeyHash(ctx, keyHash)
+	}
+	if err != nil {
+		// Cache only permanent missing-key lookups; transient DB/context errors
+		// must never downgrade valid buyers into the keyless bucket.
+		if errors.Is(err, storage.ErrNotFound) {
+			s.regionalNegCache.add(digest, s.now())
 		}
 		return storage.KeyValidation{}, false
 	}
+	if !v.Active || v.KeyStatus == "revoked" || v.AccountStatus == "blocked" ||
+		(v.KeyID == "" && v.AccountID == "") {
+		if v.KeyStatus == "revoked" {
+			s.regionalNegCache.add(digest, s.now())
+		}
+		return storage.KeyValidation{}, false
+	}
+	s.regionalPosCache.add(digest, v, s.now())
 	return v, true
 }
 

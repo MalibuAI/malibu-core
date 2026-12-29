@@ -268,9 +268,10 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) (switchAnsw
 		h.mu.Unlock()
 		return switchServe, ""
 	}
+	isTrustedReg := s.isTrustedRegionalIngress(r)
 	if h.closing || (!h.open && !h.forwarding) ||
-		(h.forwarding && h.forwards >= switchForwardMax) ||
-		(!h.forwarding && h.held >= switchHoldMaxRequests) {
+		(h.forwarding && (h.forwards >= switchForwardMax || (isTrustedReg && h.regionalForwards >= switchRegionalMaxForwards))) ||
+		(!h.forwarding && (h.held >= switchHoldMaxRequests || (isTrustedReg && h.regionalHeld >= switchRegionalMaxHeld))) {
 		h.refused++
 		h.mu.Unlock()
 		return switchRefuse, ""

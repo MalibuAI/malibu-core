@@ -516,6 +516,55 @@ func TestRegionalSwitchHoldIsolationAndKeylessCap(t *testing.T) {
 	}
 	s.replicationFence.hooks.Answers = nil
 
+	// Positive cache keeps verified buyers working even when regionalKeyLookupSem is full.
+	if v, ok := s.resolveVerifiedRegionalKey(reqA); !ok || v.AccountID != "acct_sw_a" {
+		t.Fatalf("expected reqA to resolve and populate positive cache, got v=%+v ok=%v", v, ok)
+	}
+	s.regionalKeyLookupSem <- struct{}{}
+	s.regionalKeyLookupSem <- struct{}{}
+	if v, ok := s.resolveVerifiedRegionalKey(reqA); !ok || v.AccountID != "acct_sw_a" {
+		t.Fatalf("expected positive-cached reqA to succeed while sem full, got v=%+v ok=%v", v, ok)
+	}
+	<-s.regionalKeyLookupSem
+	<-s.regionalKeyLookupSem
+
+	// Non-prefix tokens are rejected before touching negative cache.
+	s.regionalNegCache.mu.Lock()
+	negPre := len(s.regionalNegCache.entries)
+	s.regionalNegCache.mu.Unlock()
+	nonPrefReq := makeRegionalReq(http.MethodGet, ehbpAttestationPath, "172.30.250.2:443", "203.0.113.9", "regional", "not_a_malibu_key")
+	if _, ok := s.resolveVerifiedRegionalKey(nonPrefReq); ok {
+		t.Fatal("expected non-prefix bearer to return false")
+	}
+	s.regionalNegCache.mu.Lock()
+	negPost := len(s.regionalNegCache.entries)
+	s.regionalNegCache.mu.Unlock()
+	if negPost != negPre {
+		t.Fatalf("expected non-prefix token not to touch negative cache (%d -> %d)", negPre, negPost)
+	}
+
+	// Non-local handoff validator returns local=false without negative caching or blocking.
+	origRead := s.readOnlyStore
+	s.readOnlyStore = stubLocalOnlyStore{local: false}
+	s.regionalPosCache.mu.Lock()
+	delete(s.regionalPosCache.entries, func() [32]byte {
+		return sha256.Sum256(s.keyMgr.Hash(keyA))
+	}())
+	s.regionalPosCache.mu.Unlock()
+	if _, ok := s.resolveVerifiedRegionalKey(reqA); ok {
+		t.Fatal("expected non-local store to return false")
+	}
+	s.readOnlyStore = origRead
+	// Transient DB error must not be negative-cached.
+	s.readOnlyStore = stubLocalOnlyStore{local: true, err: context.DeadlineExceeded}
+	if _, ok := s.resolveVerifiedRegionalKey(reqA); ok {
+		t.Fatal("expected transient error to return false")
+	}
+	s.readOnlyStore = origRead
+	if v, ok := s.resolveVerifiedRegionalKey(reqA); !ok || v.AccountID != "acct_sw_a" {
+		t.Fatalf("expected transient error NOT to poison negative cache, got v=%+v ok=%v", v, ok)
+	}
+
 	// Verify PeerForwardHandler strips X-Malibu-Ingress before calling buyers.
 	var sawIngress string
 	pf := s.PeerForwardHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -539,3 +588,13 @@ type stubHandedOverAnswers struct {
 }
 
 func (a stubHandedOverAnswers) HandedOver() bool { return a.handedOver }
+
+type stubLocalOnlyStore struct {
+	ReadStore
+	local bool
+	err   error
+}
+
+func (s stubLocalOnlyStore) ValidateAPIKeyHashLocal(_ context.Context, _ []byte) (storage.KeyValidation, bool, error) {
+	return storage.KeyValidation{}, s.local, s.err
+}

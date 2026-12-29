@@ -24,6 +24,9 @@ func NewKeyManager(prefix, mode, secret string) KeyManager {
 	return KeyManager{prefix: prefix, mode: mode, secret: []byte(secret)}
 }
 
+// Prefix returns the configured buyer API-key prefix (e.g. "mp_").
+func (m KeyManager) Prefix() string { return m.prefix }
+
 // GatedKeyPrefix starts every gated key: the fixed key prefix followed by
 // GatedKeyMarker. A key that starts with it is always gated; nothing at
 // run time (no database row, policy, env value or switch) can lift that.

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
@@ -263,6 +264,22 @@ type Store struct {
 // Store returns db, the store itself or a read-only handle of the same
 // database, behind the handoff.
 func (h *Handoff) Store(db *sqlite.Store) *Store { return &Store{Store: db, h: h} }
+
+// ValidateAPIKeyHashLocal runs ValidateAPIKeyHash only while h is in
+// stateLocal. When frozen or handed over it returns local=false immediately
+// without blocking on freeze or sending a remote RPC.
+func (s *Store) ValidateAPIKeyHashLocal(ctx context.Context, keyHash []byte) (storage.KeyValidation, bool, error) {
+	s.h.mu.Lock()
+	if s.h.state != stateLocal {
+		s.h.mu.Unlock()
+		return storage.KeyValidation{}, false, nil
+	}
+	s.h.running++
+	s.h.mu.Unlock()
+	defer s.h.leave()
+	v, err := s.Store.ValidateAPIKeyHash(ctx, keyHash)
+	return v, true, err
+}
 
 var _ Answers = (*Store)(nil)
 

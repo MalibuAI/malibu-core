@@ -1836,7 +1836,7 @@ func TestSelectorMailboxOfferFallbackHappyAndNoFallbackOn200Or500(t *testing.T) 
 	}))
 	defer direct503Srv.Close()
 
-	var gotPath, gotMiner, gotLimit, gotModelHash string
+	var gotPath, gotMiner, gotLimit, gotLease, gotModelHash string
 	offerRows := []map[string]any{
 		// Forward object -> reject
 		{
@@ -1971,6 +1971,7 @@ func TestSelectorMailboxOfferFallbackHappyAndNoFallbackOn200Or500(t *testing.T) 
 		gotPath = r.URL.Path
 		gotMiner = r.URL.Query().Get("miner")
 		gotLimit = r.URL.Query().Get("limit")
+		gotLease = r.URL.Query().Get("lease")
 		gotModelHash = r.URL.Query().Get("modelHash")
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": offerRows})
 	}))
@@ -1991,8 +1992,8 @@ func TestSelectorMailboxOfferFallbackHappyAndNoFallbackOn200Or500(t *testing.T) 
 	if !ok {
 		t.Fatalf("expected mailbox fallback with Pool.Enabled=false to succeed")
 	}
-	if gotPath != "/api/session-offers" || gotMiner != minerAddr42 || gotLimit != "10" || gotModelHash != "" {
-		t.Fatalf("unexpected mailbox query: path=%q miner=%q limit=%q modelHash=%q", gotPath, gotMiner, gotLimit, gotModelHash)
+	if gotPath != "/api/session-offers" || gotMiner != minerAddr42 || gotLimit != "10" || gotLease != "1" || gotModelHash != "" {
+		t.Fatalf("unexpected mailbox query: path=%q miner=%q limit=%q lease=%q modelHash=%q", gotPath, gotMiner, gotLimit, gotLease, gotModelHash)
 	}
 	if gotNoPool.MinEscrowWei.String() != "2000000000000000000" || gotNoPool.EffectiveEscrowFLOP != 5.0 || gotNoPool.MaxTokens != 512 {
 		t.Fatalf("unexpected no-pool candidate: minEscrow=%v effFLOP=%v maxTokens=%d", gotNoPool.MinEscrowWei, gotNoPool.EffectiveEscrowFLOP, gotNoPool.MaxTokens)
@@ -2026,6 +2027,38 @@ func TestSelectorMailboxOfferFallbackHappyAndNoFallbackOn200Or500(t *testing.T) 
 	}
 	if strings.Contains(poolSignedStr, "onChainFacts") || strings.Contains(poolSignedStr, "venue") {
 		t.Fatalf("expected wrapper fields stripped from pool SignedOffer: %s", poolSignedStr)
+	}
+
+	// X-Flop-Offer-Lease: leased preserves first valid server-leased row over lower-escrow later row.
+	var sendLeased atomic.Bool
+	leasedRows := []map[string]any{
+		{"offer": map[string]any{"miner": minerAddr42, "modelHash": wrongModelHash, "enclaveKey": enclaveKey, "minEscrow": "1000000000000000000", "maxDuration": "3600", "expiry": "9999999", "nonce": "20", "precision": 1, "maxTurns": 4, "reattestEvery": 1, "capacityHint": 4, "feeProfile": 0}, "minerSignature": validSig},
+		{"offer": map[string]any{"miner": minerAddr0, "modelHash": modelHash, "enclaveKey": enclaveKey, "minEscrow": "3000000000000000000", "maxDuration": "3600", "expiry": "9999999", "nonce": "21", "precision": 1, "maxTurns": 4, "reattestEvery": 1, "capacityHint": 4, "feeProfile": 0}, "minerSignature": validSig},
+		{"offer": map[string]any{"miner": minerAddr0, "modelHash": modelHash, "enclaveKey": enclaveKey, "minEscrow": "2000000000000000000", "maxDuration": "3600", "expiry": "9999999", "nonce": "22", "precision": 1, "maxTurns": 4, "reattestEvery": 1, "capacityHint": 4, "feeProfile": 0}, "minerSignature": validSig},
+	}
+	leasedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("lease") != "1" {
+			t.Errorf("expected lease=1, got %q", r.URL.RawQuery)
+		}
+		if sendLeased.Load() {
+			w.Header().Set("X-Flop-Offer-Lease", " Leased ")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": leasedRows})
+	}))
+	defer leasedSrv.Close()
+	cfgLeased := testBridgeConfig(t, "", "", nil, nil)
+	cfgLeased.Session.OfferIndexerURL = leasedSrv.URL
+	selLeased, err := NewSelector(cfgLeased, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	sendLeased.Store(true)
+	if gotL, ok := selLeased.probeCandidateOffer(context.Background(), cand503, maxWei); !ok || !strings.Contains(string(gotL.SignedOffer), `"nonce":"21"`) {
+		t.Fatalf("expected server-leased row nonce 21, ok=%v offer=%s", ok, string(gotL.SignedOffer))
+	}
+	sendLeased.Store(false)
+	if gotU, ok := selLeased.probeCandidateOffer(context.Background(), cand503, maxWei); !ok || !strings.Contains(string(gotU.SignedOffer), `"nonce":"22"`) {
+		t.Fatalf("expected unleased fallback to pick lower-escrow nonce 22, ok=%v offer=%s", ok, string(gotU.SignedOffer))
 	}
 }
 

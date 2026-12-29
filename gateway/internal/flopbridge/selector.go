@@ -1521,6 +1521,7 @@ func (s *Selector) probeMailboxOffer(ctx context.Context, cand Candidate, maxEsc
 	q := url.Values{}
 	q.Set("miner", cand.Miner)
 	q.Set("limit", "10")
+	q.Set("lease", "1")
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -1546,11 +1547,17 @@ func (s *Selector) probeMailboxOffer(ctx context.Context, cand Candidate, maxEsc
 		return Candidate{}, false
 	}
 
+	serverLeased := strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Flop-Offer-Lease")), "leased")
 	var best *validatedMailboxOffer
 	for _, row := range env.Data {
 		candOffer, ok := validateMailboxOfferRow(row, cand, maxEscrowWei)
 		if !ok {
 			continue
+		}
+		if serverLeased {
+			copied := candOffer
+			best = &copied
+			break
 		}
 		if best == nil || isBetterMailboxOffer(candOffer, *best, s.cfg.Session.Pool.Enabled) {
 			copied := candOffer

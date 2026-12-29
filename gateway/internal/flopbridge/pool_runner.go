@@ -125,9 +125,10 @@ type poolReply struct {
 }
 
 type trackedPooledSession struct {
-	candidate Candidate
-	turns     int
-	lastUsed  time.Time
+	candidate  Candidate
+	turns      int
+	lastUsed   time.Time
+	updatedSeq uint64
 }
 
 type inFlightCall struct {
@@ -169,6 +170,7 @@ type PoolRunner struct {
 	pending map[int64]chan poolReply
 
 	activeMu sync.Mutex
+	mutSeq   uint64
 	active   map[string]trackedPooledSession
 	inFlight map[string][]inFlightCall
 }
@@ -245,6 +247,7 @@ func poolKey(model, miner string) string {
 
 func (p *PoolRunner) clearActive() {
 	p.activeMu.Lock()
+	p.mutSeq++
 	clear(p.active)
 	clear(p.inFlight)
 	p.activeMu.Unlock()
@@ -252,12 +255,15 @@ func (p *PoolRunner) clearActive() {
 
 func (p *PoolRunner) deleteActive(key string) {
 	p.activeMu.Lock()
+	p.mutSeq++
 	delete(p.active, key)
 	p.activeMu.Unlock()
 }
 
 func (p *PoolRunner) setActive(key string, entry trackedPooledSession) {
 	p.activeMu.Lock()
+	p.mutSeq++
+	entry.updatedSeq = p.mutSeq
 	p.active[key] = entry
 	p.activeMu.Unlock()
 }
@@ -950,15 +956,17 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	trackedCand := cand
 	trackedCand.SignedOffer = nil
 	p.activeMu.Lock()
+	p.mutSeq++
 	existing, hasExisting := p.active[key]
 	lastUsed := p.nowFunc()
 	if resp.Reused && hasExisting && existing.candidate.Endpoint == trackedCand.Endpoint {
 		lastUsed = existing.lastUsed
 	}
 	p.active[key] = trackedPooledSession{
-		candidate: trackedCand,
-		turns:     resp.SessionTurns,
-		lastUsed:  lastUsed,
+		candidate:  trackedCand,
+		turns:      resp.SessionTurns,
+		lastUsed:   lastUsed,
+		updatedSeq: p.mutSeq,
 	}
 	p.activeMu.Unlock()
 	return nil
@@ -974,6 +982,9 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 	if !running {
 		return nil
 	}
+	p.activeMu.Lock()
+	snapSeq := p.mutSeq
+	p.activeMu.Unlock()
 	resp, err := p.exchange(ctx, poolWorkerRequest{
 		ID: p.seq.Add(1),
 		Op: "status",
@@ -995,16 +1006,22 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 		}
 		p.activeMu.Lock()
 		for key, entry := range p.active {
-			if len(p.inFlight[key]) > 0 {
+			// Skip slots with in-flight turns or entries opened/updated since
+			// the status request was dispatched so a delayed snapshot never
+			// deletes a newer session or rolls back its turn count.
+			if len(p.inFlight[key]) > 0 || entry.updatedSeq > snapSeq {
 				continue
 			}
 			turns, alive := liveKeys[key]
 			if !alive {
+				p.mutSeq++
 				delete(p.active, key)
 				continue
 			}
-			if turns > 0 {
+			if turns > 0 && turns != entry.turns {
+				p.mutSeq++
 				entry.turns = turns
+				entry.updatedSeq = p.mutSeq
 				p.active[key] = entry
 			}
 		}

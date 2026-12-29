@@ -34,8 +34,24 @@ compute channels with FLOP miners.
      `PendingAck` and zero-turn post-open failure waits so interactive requests
      fail over immediately (`miner_rejected`) instead of blocking on-chain
      refund deadlines (logging `channel` + `refundable_after_block` for cleanup).
-   - Serializes chain turns per buyer wallet in a bounded queue
-     (`session.max_queue_depth`) so Substrate nonces never race.
+   - When `session.pool.enabled: false` (default single-turn mode), serializes
+     direct-session turns per buyer wallet (`max_concurrency: 1`, bounded by
+     `session.max_queue_depth`).
+   - When `session.pool.enabled: true` (`pool_worker.mjs`), executes off-chain
+     `/session/turn` and cooperative `/session/close` calls concurrently across
+     up to `session.pool.max_concurrency` (defaulting to `max_sessions`)
+     distinct `(model, miner)` pooled `LongSession` channels on a single buyer
+     wallet while serializing only on-chain wallet spend extrinsics
+     (`openChannel*` and `topUpEscrow`) so Substrate nonces never race.
+   - Spreads concurrent same-model requests across distinct healthy miners via
+     idle-only `LookupPooled` and `BusyMiners`, falling back to queuing on an
+     in-flight miner slot (bounded by `session.timeout_s`) when only one healthy
+     miner serves that model.
+   - Exposes `max_concurrency`, `queue_depth`, `pool_enabled`, and
+     `pool_active_sessions` on `GET /healthz`, and returns HTTP `429`
+     (`type: "rate_limit_error"`, `code: "server_busy"`) without marking miners
+     bad when either `session.max_queue_depth` or all `session.pool.max_sessions`
+     pooled slots are actively busy.
    - Enforces `session.balance_floor_flop` and `session.max_fee_multiplier`
      fail-closed before opening channels.
    - Validates miner endpoints (`https://` public IPs/hosts only) against SSRF.

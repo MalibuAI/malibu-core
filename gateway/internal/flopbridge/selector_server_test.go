@@ -3231,3 +3231,124 @@ rl.on("line", (line) => {
 		t.Fatalf("single-miner fallback Request 2 expected 200 on minerA, got code=%d body=%s", s2.code, s2.body)
 	}
 }
+
+func TestPoolRunnerDelayedStatusReconciliationPreservesNewerSessions(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "delayed_status_worker.mjs")
+	// Worker captures an older snapshot when op:"status" arrives, blocks until
+	// concurrent turns finish in Go, and then emits the stale status snapshot.
+	src := `import readline from "node:readline";
+let releaseStatus = null;
+let statusPending = false;
+let completedTurnsWhileStatusHeld = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.op === "init") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
+    return;
+  }
+  if (m.op === "shutdown") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n");
+    process.exit(0);
+    return;
+  }
+  if (m.op === "status") {
+    statusPending = true;
+    // Older pre-turn snapshot: miner-bumped had turns=1, miner-new & miner-stale absent.
+    const staleSessions = [{ model: "qwen/qwen3-14b", miner: "miner-bumped", turns: 1, last_used_at: 1000 }];
+    (async () => {
+      await new Promise((res) => { releaseStatus = res; });
+      // Wait briefly so Go finishes recording both turn completions before receiving delayed status.
+      await new Promise((r) => setTimeout(r, 25));
+      process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 1, sessions: staleSessions }) + "\n");
+    })();
+    return;
+  }
+  if (m.op === "turn") {
+    const turns = m.miner === "miner-bumped" ? 4 : 1;
+    process.stdout.write(JSON.stringify({
+      id: m.id, ok: true, reply: "ok", finish_reason: "stop", prompt_tokens: 4, completion_tokens: 2,
+      session_turns: turns, pool_active_sessions: 2,
+    }) + "\n");
+    if (statusPending) {
+      completedTurnsWhileStatusHeld += 1;
+      if (completedTurnsWhileStatusHeld >= 2 && releaseStatus) {
+        const r = releaseStatus;
+        releaseStatus = null;
+        r();
+      }
+    }
+  }
+});`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Session.Pool.Enabled = true
+	cfg.Session.Pool.ScriptPath = script
+	cfg.Session.Pool.JournalDir = filepath.Join(dir, "journal")
+	cfg.ApplyDefaults()
+
+	pr, err := NewPoolRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewPoolRunner: %v", err)
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = pr.Close(cctx)
+	}()
+
+	now := time.Now()
+	staleCand := Candidate{Miner: "miner-stale", Endpoint: "https://stale.example.invalid", Model: "qwen/qwen3-8b", EffectiveEscrowFLOP: 5, MaxTokens: 64}
+	bumpedCand := Candidate{Miner: "miner-bumped", Endpoint: "https://bumped.example.invalid", Model: "qwen/qwen3-14b", EffectiveEscrowFLOP: 5, MaxTokens: 64}
+	newCand := Candidate{Miner: "miner-new", Endpoint: "https://new.example.invalid", Model: "qwen/qwen3-32b-fp8", EffectiveEscrowFLOP: 5, MaxTokens: 64}
+
+	// Start worker with an initial turn on miner-bumped, plus seed a stale pre-snapshot entry.
+	chat := ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "hi"}}}
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: bumpedCand, Chat: chat}); err != nil {
+		t.Fatalf("initial turn: %v", err)
+	}
+	pr.setActive(poolKey(staleCand.Model, staleCand.Miner), trackedPooledSession{
+		candidate: staleCand,
+		turns:     1,
+		lastUsed:  now,
+	})
+
+	reapErrCh := make(chan error, 1)
+	go func() {
+		reapErrCh <- pr.ReapExpired(context.Background())
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// While ReapExpired's op:"status" is in flight, complete a turn bumping miner-bumped to 4
+	// and a turn opening brand-new miner-new.
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: bumpedCand, Chat: chat}); err != nil {
+		t.Fatalf("bumped turn: %v", err)
+	}
+	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: newCand, Chat: chat}); err != nil {
+		t.Fatalf("new turn: %v", err)
+	}
+
+	if err := <-reapErrCh; err != nil {
+		t.Fatalf("ReapExpired: %v", err)
+	}
+
+	// Stale pre-snapshot entry (not modified since snapSeq and absent from status) must be pruned.
+	if _, ok := pr.LookupPooled(staleCand.Model); ok {
+		t.Fatalf("expected pre-snapshot stale session to be pruned by ReapExpired")
+	}
+	// Newly opened session must NOT be deleted by the older status snapshot.
+	if got, ok := pr.LookupPooled(newCand.Model); !ok || got.Miner != newCand.Miner {
+		t.Fatalf("expected newer session %s preserved across delayed status reconciliation, ok=%v got=%+v", newCand.Miner, ok, got)
+	}
+	// Bumped turn count (4) must NOT be rolled back to stale snapshot's turns=1.
+	pr.activeMu.Lock()
+	bumpedEntry, hasBumped := pr.active[poolKey(bumpedCand.Model, bumpedCand.Miner)]
+	pr.activeMu.Unlock()
+	if !hasBumped || bumpedEntry.turns != 4 {
+		t.Fatalf("expected bumped turns=4 preserved across delayed status reconciliation, got %+v (ok=%v)", bumpedEntry, hasBumped)
+	}
+}

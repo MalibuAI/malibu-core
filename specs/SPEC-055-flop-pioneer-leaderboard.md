@@ -1,6 +1,6 @@
 # SPEC-055 - FLOP Pioneer Leaderboard and Isolated Partner Campaign
 
-**Version:** 0.1.2
+**Version:** 0.1.3
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/49
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 {
   "spec_id": "SPEC-055",
   "title": "FLOP Pioneer Leaderboard and Isolated Partner Campaign",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "path": "specs/SPEC-055-flop-pioneer-leaderboard.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -30,6 +30,8 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
   }
 }
 ```
+
+**Change log v0.1.3 (2026-12-29):** R005: document `flop-bridge` pooled concurrent off-chain turns (`session.pool.max_concurrency`, `/healthz` `max_concurrency`), serialized single-wallet on-chain spends, and HTTP `429` (`code: "server_busy"`) pool/queue saturation semantics.
 
 **Change log v0.1.2 (2026-12-28):** R003, R005: add proof-verified FLOP bridge telemetry (`POST /internal/flop/bridge-telemetry` + `bridge_telemetry_url`) and `miners[].{active_bridge, routed_count, routed_gn}` on `GET /v1/stats/flop-leaderboard` (`0` points; upgrades into `routed-execution`).
 
@@ -170,4 +172,10 @@ HMAC-SHA256 `VerifyBridgeProof` (`15m` window, `60s` `executed_at` skew, migrati
 unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback
 `listen.internal_port`. `SPEC-055` is authoritative (`CONFORMANCE.json` `pending`,
 `not-deployed`). `flop-bridge` (`bridge_telemetry_url`) posts proofs asynchronously
-(lossy on full `cap=256` queue, 2-attempt retry; `/healthz` `telemetry_dropped`).
+(lossy on full `cap=256` queue, 2-attempt retry; `/healthz` `telemetry_dropped`);
+when `session.pool.enabled` is active, `flop-bridge` runs up to
+`session.pool.max_concurrency` (`<= max_sessions`) off-chain pooled turns in
+parallel while serializing single-wallet on-chain spends, exposes
+`max_concurrency` on `GET /healthz`, and returns HTTP `429` (`rate_limit_error`,
+`code: "server_busy"`) when the execution queue or all pooled session slots are
+saturated.

@@ -61,7 +61,7 @@ function createMutex() {
 //     deterministically marks the prepared spend aborted (preventing any late
 //     send()), invokes optional cancel()/discard() cleanup hooks, and releases
 //     walletSpendMutex immediately.
-function createSerializedSubmitter(baseSubmitter, walletSpendMutex, onBeforeSpend) {
+function createSerializedSubmitter(baseSubmitter, walletSpendMutex, onBeforeSpend, assertNotCanceled) {
   const target = baseSubmitter && typeof baseSubmitter === "object" ? baseSubmitter : {};
   let pendingAbort = null;
 
@@ -81,8 +81,14 @@ function createSerializedSubmitter(baseSubmitter, walletSpendMutex, onBeforeSpen
     const releaseSpend = await walletSpendMutex.acquire();
     let prepared;
     try {
+      if (typeof assertNotCanceled === "function") {
+        assertNotCanceled();
+      }
       if (typeof onBeforeSpend === "function") {
         await onBeforeSpend();
+      }
+      if (typeof assertNotCanceled === "function") {
+        assertNotCanceled();
       }
       if (typeof target.prepare !== "function") {
         throw new Error("submitter does not implement prepare()");
@@ -127,6 +133,14 @@ function createSerializedSubmitter(baseSubmitter, walletSpendMutex, onBeforeSpen
         if (sendCalled) {
           throw new Error("prepared spend already sent");
         }
+        if (typeof assertNotCanceled === "function") {
+          try {
+            assertNotCanceled();
+          } catch (err) {
+            abortThis();
+            throw err;
+          }
+        }
         sendCalled = true;
         if (pendingAbort === abortThis) {
           pendingAbort = null;
@@ -147,8 +161,14 @@ function createSerializedSubmitter(baseSubmitter, walletSpendMutex, onBeforeSpen
     }
     const releaseSpend = await walletSpendMutex.acquire();
     try {
+      if (typeof assertNotCanceled === "function") {
+        assertNotCanceled();
+      }
       if (typeof onBeforeSpend === "function") {
         await onBeforeSpend();
+      }
+      if (typeof assertNotCanceled === "function") {
+        assertNotCanceled();
       }
       return await target.submit(pallet, method, args);
     } finally {
@@ -659,6 +679,23 @@ export function createPoolWorker(deps = {}) {
       : new cc.FileSpendJournal(slotDir, genesisHex, pair.address, { payersRoot });
 
     const escrowFlop = Number(req.escrowFlop ?? cfg.maxChannelFlop);
+    const signalHolder = { current: undefined };
+    const opState = { currentMsgId: req.id ?? null };
+    const assertNotCanceled = () => {
+      if (!initialized || shuttingDownWorker) {
+        throw new PoolStopError("unavailable", "pool worker is shutting down", false);
+      }
+      const activeId = opState.currentMsgId;
+      if (
+        (activeId !== undefined && activeId !== null && canceledIds.delete(activeId)) ||
+        signalHolder.current?.aborted
+      ) {
+        if (activeId !== undefined && activeId !== null) {
+          queuedIds.delete(activeId);
+        }
+        throw new PoolStopError("timeout", "spend canceled before broadcast", true);
+      }
+    };
 
     // Non-delegate FlopChainSubmitter (waitForFinality=true). Never enable local delegate mode here.
     // Serialize ONLY on-chain spend preparation + submission across all slots on this buyer wallet.
@@ -669,6 +706,7 @@ export function createPoolWorker(deps = {}) {
       baseSubmitter,
       walletSpendMutex,
       () => checkBeforeSpend(escrowFlop),
+      assertNotCanceled,
     );
     const journal = wrapJournalWithSpendAbort(baseJournal, abortPendingPrepared);
 
@@ -703,7 +741,6 @@ export function createPoolWorker(deps = {}) {
       ? deps.worstCaseTurnGn
       : (env) => defaultWorstCaseTurnGn(env, cc.encodeChatTurnEnvelope);
 
-    const signalHolder = { current: undefined };
     const openCfg = {
       api,
       submitter,
@@ -759,6 +796,7 @@ export function createPoolWorker(deps = {}) {
       session = await cc.LongSession.open(openCfg);
     } finally {
       abortPendingPrepared();
+      opState.currentMsgId = null;
     }
     if (!initialized || shuttingDownWorker) {
       openingSlots.delete(key);
@@ -777,6 +815,7 @@ export function createPoolWorker(deps = {}) {
       endpoint: req.endpoint,
       session,
       signalHolder,
+      opState,
       abortPendingPrepared,
       turns: 0,
       maxTurns,
@@ -930,15 +969,23 @@ export function createPoolWorker(deps = {}) {
         }
         // Match handleTurn: @flop-labs/sdk reads abort state via openCfg.turnSignal -> signalHolder.current.
         entry.signalHolder.current = controller.signal;
+        if (entry.opState) {
+          entry.opState.currentMsgId = msg.id ?? null;
+        }
         entry.inUse = (entry.inUse || 0) + 1;
         let turnResult;
         try {
           turnResult = await entry.session.turn(warmupChat, { requestId });
         } catch (err) {
+          // Release any pending prepared top-up spend BEFORE awaiting slow cooperative close.
+          entry.abortPendingPrepared?.();
           await closeEntry(key);
           throw err;
         } finally {
           entry.abortPendingPrepared?.();
+          if (entry.opState) {
+            entry.opState.currentMsgId = null;
+          }
           entry.inUse = Math.max(0, (entry.inUse || 1) - 1);
           entry.signalHolder.current = undefined;
           if (msg.id !== undefined && msg.id !== null) {
@@ -1041,6 +1088,9 @@ export function createPoolWorker(deps = {}) {
           activeTurns.set(msg.id, controller);
         }
         entry.signalHolder.current = controller.signal;
+        if (entry.opState) {
+          entry.opState.currentMsgId = msg.id ?? null;
+        }
         entry.inUse = (entry.inUse || 0) + 1;
         try {
           turnResult = await entry.session.turn(chat, {
@@ -1050,10 +1100,15 @@ export function createPoolWorker(deps = {}) {
             },
           });
         } catch (err) {
+          // Release any pending prepared top-up spend BEFORE awaiting slow cooperative close.
+          entry.abortPendingPrepared?.();
           await closeEntry(key);
           throw err;
         } finally {
           entry.abortPendingPrepared?.();
+          if (entry.opState) {
+            entry.opState.currentMsgId = null;
+          }
           entry.inUse = Math.max(0, (entry.inUse || 1) - 1);
           entry.signalHolder.current = undefined;
           if (msg.id !== undefined && msg.id !== null) {
@@ -1140,8 +1195,24 @@ export function createPoolWorker(deps = {}) {
     abortAllInFlight();
     await drainInFlightBounded();
     openingSlots.clear();
-    const keys = Array.from(sessions.keys());
-    await Promise.all(keys.map((key) => closeEntry(key)));
+    const idleClosePromises = [];
+    for (const [key, entry] of Array.from(sessions.entries())) {
+      if ((entry.inUse ?? 0) > 0 || isSlotBusy(key)) {
+        // Undrained slot ignored abort past shutdownDrainTimeoutMs: do not run
+        // cooperative close concurrently with its active turn; release any
+        // pending prepared spend and detach so process teardown / on-chain
+        // timeout handles the orphaned channel cleanly.
+        entry.abortPendingPrepared?.();
+        sessions.delete(key);
+        continue;
+      }
+      idleClosePromises.push(
+        withSlotLock(key, async () => {
+          await closeEntry(key);
+        }),
+      );
+    }
+    await Promise.all(idleClosePromises);
     if (client && typeof client.disconnect === "function") {
       try {
         await client.disconnect();

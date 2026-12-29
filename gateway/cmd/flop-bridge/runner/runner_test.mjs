@@ -3410,8 +3410,14 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
     const releaseLateOpen = deferred();
     const slowCloseEntered = deferred();
     const releaseSlowClose = deferred();
+    const topUpCloseEntered = deferred();
+    const releaseTopUpClose = deferred();
+    const holdSpendAEntered = deferred();
+    const releaseHoldSpendA = deferred();
     let sawShutdownAbort = false;
     let closedCount = 0;
+    let hungMinerClosed = false;
+    let canceledWhileWaitingPrepared = false;
     let disconnected = false;
     let abandonCanceled = false;
     let failReserveOnce = true;
@@ -3488,6 +3494,13 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
                 return await cleanupHungTurn.promise;
               },
               close: async () => {
+                if (openCfg.miner === "5HungMiner") {
+                  hungMinerClosed = true;
+                }
+                if (openCfg.miner === "5TopUpSlot") {
+                  topUpCloseEntered.resolve();
+                  await releaseTopUpClose.promise;
+                }
                 if (openCfg.miner === "5ReopenSlot") {
                   slotEvents.push("close-start:5ReopenSlot");
                   slowCloseEntered.resolve();
@@ -3527,8 +3540,16 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
         payer: "5Buyer",
         // Mirror real @flop-labs/sdk FlopChainSubmitter: prepare() reads accountNextIndex via RPC,
         // and send() broadcasts & increments the account's on-chain nonce.
-        async prepare() {
+        async prepare(_pallet, _method, args) {
+          const tag = args?.[0];
+          if (tag === "5CancelWaitOpen") {
+            canceledWhileWaitingPrepared = true;
+          }
           const readNonce = onChainAccountNonce;
+          if (tag === "5HoldSpendLockA") {
+            holdSpendAEntered.resolve();
+            await releaseHoldSpendA.promise;
+          }
           return {
             nonce: readNonce,
             cancel() {
@@ -3605,7 +3626,8 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
     assert.equal(doublePrep.ok, false);
     assert.equal(onChainAccountNonce, 0, "double-prepare failure must release walletSpendMutex without consuming nonce");
 
-    // 1c) Mid-turn topUpEscrow failure after prepare() before send() aborts pending spend via turn finally and releases walletSpendMutex.
+    // 1c) Mid-turn topUpEscrow failure releases walletSpendMutex BEFORE awaiting slow cooperative close,
+    //     so another slot can spend and complete while the failed slot's close() is still blocked.
     assert.equal(
       (
         await worker.handle({
@@ -3622,7 +3644,7 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
       true,
     );
     const nonceAfterTopUpOpen = onChainAccountNonce;
-    const topUpFailed = await worker.handle({
+    const topUpFailPromise = worker.handle({
       id: 291,
       op: "turn",
       miner: "5TopUpSlot",
@@ -3632,8 +3654,56 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
       maxTokens: 32,
       chat: { messages: [{ role: "user", content: "topup-fail" }] },
     });
+    await topUpCloseEntered.promise;
+    // While 5TopUpSlot is blocked inside close(), 5ParallelDuringClose must acquire walletSpendMutex and succeed!
+    const parallelDuringClose = await worker.handle({
+      id: 292,
+      op: "turn",
+      miner: "5ParallelDuringClose",
+      endpoint: "https://parallel-close.example.invalid",
+      model: "qwen/qwen3-8b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "ok" }] },
+    });
+    assert.equal(parallelDuringClose.ok, true);
+    assert.equal(onChainAccountNonce, nonceAfterTopUpOpen + 1);
+    releaseTopUpClose.resolve();
+    const topUpFailed = await topUpFailPromise;
     assert.equal(topUpFailed.ok, false);
-    assert.equal(onChainAccountNonce, nonceAfterTopUpOpen, "aborted mid-turn topUpEscrow must not consume nonce");
+    await worker.handle({ id: 293, op: "evict", miner: "5ParallelDuringClose", model: "qwen/qwen3-8b" });
+
+    // 1d) Canceling a pending open while another slot holds walletSpendMutex prevents baseSubmitter.prepare/send.
+    const holdLockPromise = worker.handle({
+      id: 294,
+      op: "turn",
+      miner: "5HoldSpendLockA",
+      endpoint: "https://hold-lock.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "ok" }] },
+    });
+    await holdSpendAEntered.promise;
+    const cancelWaitPromise = worker.handle({
+      id: 295,
+      op: "turn",
+      miner: "5CancelWaitOpen",
+      endpoint: "https://cancel-wait.example.invalid",
+      model: "qwen/qwen3-8b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "ok" }] },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(worker.cancelTurn(295), true);
+    releaseHoldSpendA.resolve();
+    const [holdLockRes, cancelWaitRes] = await Promise.all([holdLockPromise, cancelWaitPromise]);
+    assert.equal(holdLockRes.ok, true);
+    assert.equal(cancelWaitRes.ok, false);
+    assert.equal(cancelWaitRes.code, "timeout");
+    assert.equal(canceledWhileWaitingPrepared, false, "canceled waiter must not prepare or broadcast a spend");
+    await worker.handle({ id: 296, op: "evict", miner: "5HoldSpendLockA", model: "qwen/qwen3-14b" });
     onChainAccountNonce = 0;
     committedNonces.length = 0;
 
@@ -3738,7 +3808,8 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
     assert.equal(sd.ok, true);
     assert.equal(sd.pool_active_sessions, 0);
     assert.equal(sawShutdownAbort, true);
-    assert.ok(closedCount >= 4);
+    assert.equal(hungMinerClosed, false, "undrained active turn must not have close() invoked concurrently on shutdown");
+    assert.ok(closedCount >= 3);
     assert.equal(disconnected, true);
     assert.ok(elapsed < 1000, `expected bounded shutdown drain, took ${elapsed}ms`);
 

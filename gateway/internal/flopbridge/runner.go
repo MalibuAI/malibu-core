@@ -56,6 +56,7 @@ type ChatTurnPayload struct {
 type SessionRequest struct {
 	Candidate Candidate
 	Chat      ChatTurnPayload
+	claimID   int64
 }
 
 // SessionResult holds the verified output and token accounting of a FLOP turn.
@@ -78,6 +79,7 @@ type SessionError struct {
 	Message              string
 	HTTPStatus           int
 	FailoverMiner        bool
+	SessionClosed        bool
 	ChannelID            string
 	RefundableAfterBlock uint64
 }

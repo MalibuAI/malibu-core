@@ -39,18 +39,20 @@ type PrewarmablePoolRunner interface {
 	ReapExpired(ctx context.Context) error
 }
 
-// BusyMinerProvider optionally reports miner pubkeys with currently in-flight
-// pooled session operations for model so concurrent requests spread across
-// distinct miners before falling back to busy slots.
+// BusyMinerProvider reports miner pubkeys with active in-flight pooled operations.
 type BusyMinerProvider interface {
 	BusyMiners(model string) [][32]byte
 }
 
-// BusyPooledSessionLookup optionally locates an active in-flight pooled session
-// with remaining turn capacity when no idle miners or fresh session offers are
-// available for a single-miner model.
+// BusyPooledSessionLookup locates an in-flight pooled session with spare turn capacity.
 type BusyPooledSessionLookup interface {
 	LookupBusyPooled(model string) (Candidate, bool)
+}
+
+// PooledSlotClaimer atomically reserves idle pooled or fresh miner slots before dispatch.
+type PooledSlotClaimer interface {
+	TryClaimPooled(model string, exclude map[[32]byte]struct{}) (Candidate, int64, func(), bool)
+	TryClaimCandidate(model string, cand Candidate) (int64, func(), bool)
 }
 
 type poolWorkerInitConfig struct {
@@ -87,7 +89,7 @@ type poolWorkerRequest struct {
 	Chat        *ChatTurnPayload      `json:"chat,omitempty"`
 }
 
-type poolWorkerSessionInfo struct {
+type poolSlot struct {
 	Model      string `json:"model"`
 	Miner      string `json:"miner"`
 	Turns      int    `json:"turns"`
@@ -95,28 +97,29 @@ type poolWorkerSessionInfo struct {
 }
 
 type poolWorkerResponse struct {
-	ID                   int64                   `json:"id"`
-	OK                   bool                    `json:"ok"`
-	Payer                string                  `json:"payer,omitempty"`
-	Reply                string                  `json:"reply,omitempty"`
-	ReasoningContent     string                  `json:"reasoning_content,omitempty"`
-	ToolCalls            []ToolCall              `json:"tool_calls,omitempty"`
-	FinishReason         string                  `json:"finish_reason,omitempty"`
-	PromptTokens         int                     `json:"prompt_tokens,omitempty"`
-	CompletionTokens     int                     `json:"completion_tokens,omitempty"`
-	ChannelID            string                  `json:"channel_id,omitempty"`
-	SettleTx             string                  `json:"settle_tx,omitempty"`
-	FlopGN               float64                 `json:"flop_gn,omitempty"`
-	Reused               bool                    `json:"reused,omitempty"`
-	SessionTurns         int                     `json:"session_turns,omitempty"`
-	SessionClosed        bool                    `json:"session_closed,omitempty"`
-	PoolActiveSessions   int                     `json:"pool_active_sessions,omitempty"`
-	Sessions             []poolWorkerSessionInfo `json:"sessions,omitempty"`
-	Evicted              bool                    `json:"evicted,omitempty"`
-	Code                 string                  `json:"code,omitempty"`
-	Message              string                  `json:"message,omitempty"`
-	FailoverMiner        bool                    `json:"failoverMiner,omitempty"`
-	RefundableAfterBlock uint64                  `json:"refundable_after_block,omitempty"`
+	ID                   int64      `json:"id"`
+	OK                   bool       `json:"ok"`
+	Payer                string     `json:"payer,omitempty"`
+	Reply                string     `json:"reply,omitempty"`
+	ReasoningContent     string     `json:"reasoning_content,omitempty"`
+	ToolCalls            []ToolCall `json:"tool_calls,omitempty"`
+	FinishReason         string     `json:"finish_reason,omitempty"`
+	PromptTokens         int        `json:"prompt_tokens,omitempty"`
+	CompletionTokens     int        `json:"completion_tokens,omitempty"`
+	ChannelID            string     `json:"channel_id,omitempty"`
+	SettleTx             string     `json:"settle_tx,omitempty"`
+	FlopGN               float64    `json:"flop_gn,omitempty"`
+	Reused               bool       `json:"reused,omitempty"`
+	SessionTurns         int        `json:"session_turns,omitempty"`
+	SessionClosed        bool       `json:"session_closed,omitempty"`
+	PreservedSession     bool       `json:"preserved_session,omitempty"`
+	PoolActiveSessions   int        `json:"pool_active_sessions,omitempty"`
+	Sessions             []poolSlot `json:"sessions,omitempty"`
+	Evicted              bool       `json:"evicted,omitempty"`
+	Code                 string     `json:"code,omitempty"`
+	Message              string     `json:"message,omitempty"`
+	FailoverMiner        bool       `json:"failoverMiner,omitempty"`
+	RefundableAfterBlock uint64     `json:"refundable_after_block,omitempty"`
 }
 
 type poolReply struct {
@@ -126,10 +129,10 @@ type poolReply struct {
 }
 
 type trackedPooledSession struct {
-	candidate  Candidate
-	turns      int
-	lastUsed   time.Time
-	updatedSeq uint64
+	candidate Candidate
+	turns     int
+	lastUsed  time.Time
+	mutSeq    uint64
 }
 
 type inFlightCall struct {
@@ -171,11 +174,11 @@ type PoolRunner struct {
 	pendMu  sync.Mutex
 	pending map[int64]chan poolReply
 
-	activeMu    sync.Mutex
-	mutSeq      uint64
-	active      map[string]trackedPooledSession
-	keyReplySeq map[string]uint64
-	inFlight    map[string][]inFlightCall
+	activeMu sync.Mutex
+	mutSeq   uint64
+	active   map[string]trackedPooledSession
+	replyAt  map[string]uint64
+	inFlight map[string][]inFlightCall
 }
 
 // NewPoolRunner resolves pool_worker.mjs and prepares the owner-only journal directory.
@@ -195,14 +198,14 @@ func NewPoolRunner(cfg Config) (*PoolRunner, error) {
 		return nil, fmt.Errorf("chmod pool journal_dir: %w", err)
 	}
 	return &PoolRunner{
-		cfg:         cfg,
-		scriptPath:  resolved,
-		journalDir:  journalDir,
-		pending:     make(map[int64]chan poolReply),
-		active:      make(map[string]trackedPooledSession),
-		keyReplySeq: make(map[string]uint64),
-		inFlight:    make(map[string][]inFlightCall),
-		nowFunc:     time.Now,
+		cfg:        cfg,
+		scriptPath: resolved,
+		journalDir: journalDir,
+		pending:    make(map[int64]chan poolReply),
+		active:     make(map[string]trackedPooledSession),
+		replyAt:    make(map[string]uint64),
+		inFlight:   make(map[string][]inFlightCall),
+		nowFunc:    time.Now,
 	}, nil
 }
 
@@ -253,7 +256,7 @@ func (p *PoolRunner) clearActive() {
 	p.activeMu.Lock()
 	p.mutSeq++
 	clear(p.active)
-	clear(p.keyReplySeq)
+	clear(p.replyAt)
 	clear(p.inFlight)
 	p.activeMu.Unlock()
 }
@@ -276,9 +279,9 @@ func (p *PoolRunner) deleteActiveIfSoleInFlight(key string) {
 
 func (p *PoolRunner) applyWorkerDelete(key string, rseq uint64) {
 	p.activeMu.Lock()
-	if rseq == 0 || rseq >= p.keyReplySeq[key] {
+	if rseq == 0 || rseq >= p.replyAt[key] {
 		if rseq > 0 {
-			p.keyReplySeq[key] = rseq
+			p.replyAt[key] = rseq
 		}
 		p.mutSeq++
 		delete(p.active, key)
@@ -288,9 +291,9 @@ func (p *PoolRunner) applyWorkerDelete(key string, rseq uint64) {
 
 func (p *PoolRunner) applyWorkerActive(key string, rseq uint64, entry trackedPooledSession, preserveReusedLastUsed bool) {
 	p.activeMu.Lock()
-	if rseq == 0 || rseq >= p.keyReplySeq[key] {
+	if rseq == 0 || rseq >= p.replyAt[key] {
 		if rseq > 0 {
-			p.keyReplySeq[key] = rseq
+			p.replyAt[key] = rseq
 		}
 		if preserveReusedLastUsed {
 			if existing, ok := p.active[key]; ok && existing.candidate.Endpoint == entry.candidate.Endpoint {
@@ -298,7 +301,7 @@ func (p *PoolRunner) applyWorkerActive(key string, rseq uint64, entry trackedPoo
 			}
 		}
 		p.mutSeq++
-		entry.updatedSeq = p.mutSeq
+		entry.mutSeq = p.mutSeq
 		p.active[key] = entry
 	}
 	p.activeMu.Unlock()
@@ -308,7 +311,60 @@ func (p *PoolRunner) setActive(key string, entry trackedPooledSession) {
 	p.applyWorkerActive(key, 0, entry, false)
 }
 
-func (p *PoolRunner) beginInFlight(key string, callID int64, cand Candidate) {
+// LookupPooled returns the most recently used healthy pooled miner candidate for model.
+// Never blocks behind in-flight worker I/O.
+func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	_, best, found := p.findIdlePooledLocked(model, nil)
+	if !found {
+		return Candidate{}, false
+	}
+	return best.candidate, true
+}
+
+func (p *PoolRunner) findIdlePooledLocked(model string, exclude map[[32]byte]struct{}) (string, trackedPooledSession, bool) {
+	if len(p.active) == 0 {
+		return "", trackedPooledSession{}, false
+	}
+	now := p.nowFunc()
+	idleTTL := time.Duration(p.cfg.Session.Pool.IdleTTLSeconds) * time.Second
+	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
+	wantModel := strings.ToLower(strings.TrimSpace(model))
+
+	var bestKey string
+	var best trackedPooledSession
+	var found bool
+	for key, entry := range p.active {
+		if len(p.inFlight[key]) > 0 {
+			continue
+		}
+		if idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
+			delete(p.active, key)
+			continue
+		}
+		if maxTurns > 0 && entry.turns >= maxTurns {
+			delete(p.active, key)
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(entry.candidate.Model)) != wantModel {
+			continue
+		}
+		if exclude != nil {
+			if _, skip := exclude[entry.candidate.Pubkey]; skip {
+				continue
+			}
+		}
+		if !found || entry.lastUsed.After(best.lastUsed) {
+			bestKey = key
+			best = entry
+			found = true
+		}
+	}
+	return bestKey, best, found
+}
+
+func normalizeInFlightCandidate(cand Candidate) Candidate {
 	var zero [32]byte
 	if cand.Pubkey == zero && strings.TrimSpace(cand.Miner) != "" {
 		if _, decoded, err := DecodeSS58(cand.Miner); err == nil {
@@ -316,9 +372,43 @@ func (p *PoolRunner) beginInFlight(key string, callID int64, cand Candidate) {
 		}
 	}
 	cand.SignedOffer = nil
+	return cand
+}
+
+func (p *PoolRunner) beginInFlight(key string, callID int64, cand Candidate) {
+	cand = normalizeInFlightCandidate(cand)
 	p.activeMu.Lock()
 	p.inFlight[key] = append(p.inFlight[key], inFlightCall{id: callID, cand: cand})
 	p.activeMu.Unlock()
+}
+
+func (p *PoolRunner) TryClaimPooled(model string, exclude map[[32]byte]struct{}) (Candidate, int64, func(), bool) {
+	p.activeMu.Lock()
+	bestKey, best, found := p.findIdlePooledLocked(model, exclude)
+	if !found {
+		p.activeMu.Unlock()
+		return Candidate{}, 0, nil, false
+	}
+	callID := p.seq.Add(1)
+	p.inFlight[bestKey] = append(p.inFlight[bestKey], inFlightCall{id: callID, cand: normalizeInFlightCandidate(best.candidate)})
+	p.activeMu.Unlock()
+	return best.candidate, callID, sync.OnceFunc(func() { p.endInFlight(bestKey, callID) }), true
+}
+
+func (p *PoolRunner) TryClaimCandidate(model string, cand Candidate) (int64, func(), bool) {
+	candCopy := cand
+	candCopy.Model = model
+	candCopy = normalizeInFlightCandidate(candCopy)
+	key := poolKey(model, cand.Miner)
+	p.activeMu.Lock()
+	if len(p.inFlight[key]) > 0 {
+		p.activeMu.Unlock()
+		return 0, nil, false
+	}
+	callID := p.seq.Add(1)
+	p.inFlight[key] = append(p.inFlight[key], inFlightCall{id: callID, cand: candCopy})
+	p.activeMu.Unlock()
+	return callID, sync.OnceFunc(func() { p.endInFlight(key, callID) }), true
 }
 
 func (p *PoolRunner) endInFlight(key string, callID int64) {
@@ -338,8 +428,6 @@ func (p *PoolRunner) endInFlight(key string, callID int64) {
 	p.activeMu.Unlock()
 }
 
-// BusyMiners returns the distinct miner pubkeys currently executing an
-// in-flight turn or channel open for model.
 func (p *PoolRunner) BusyMiners(model string) [][32]byte {
 	p.activeMu.Lock()
 	defer p.activeMu.Unlock()
@@ -355,117 +443,46 @@ func (p *PoolRunner) BusyMiners(model string) [][32]byte {
 			continue
 		}
 		cand := calls[len(calls)-1].cand
-		if tracked, hasTracked := p.active[key]; hasTracked {
+		if tracked, ok := p.active[key]; ok {
 			cand = tracked.candidate
 		}
 		if strings.ToLower(strings.TrimSpace(cand.Model)) != wantModel {
 			continue
 		}
-		pub := cand.Pubkey
-		if pub == zero && strings.TrimSpace(cand.Miner) != "" {
-			if _, decoded, err := DecodeSS58(cand.Miner); err == nil {
-				pub = decoded
-			}
+		pub := normalizeInFlightCandidate(cand).Pubkey
+		if _, dup := seen[pub]; pub != zero && !dup {
+			seen[pub] = struct{}{}
+			out = append(out, pub)
 		}
-		if pub == zero {
-			continue
-		}
-		if _, dup := seen[pub]; dup {
-			continue
-		}
-		seen[pub] = struct{}{}
-		out = append(out, pub)
 	}
 	return out
 }
 
-// LookupPooled returns the most recently used idle healthy pooled miner candidate for model.
-// Never blocks behind in-flight worker I/O.
-func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
-	p.activeMu.Lock()
-	defer p.activeMu.Unlock()
-	if len(p.active) == 0 {
-		return Candidate{}, false
-	}
-	now := p.nowFunc()
-	idleTTL := time.Duration(p.cfg.Session.Pool.IdleTTLSeconds) * time.Second
-	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
-	wantModel := strings.ToLower(strings.TrimSpace(model))
-
-	var best trackedPooledSession
-	var found bool
-	for key, entry := range p.active {
-		if len(p.inFlight[key]) > 0 {
-			continue
-		}
-		if idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
-			delete(p.active, key)
-			continue
-		}
-		if maxTurns > 0 && entry.turns >= maxTurns {
-			delete(p.active, key)
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(entry.candidate.Model)) != wantModel {
-			continue
-		}
-		if !found || entry.lastUsed.After(best.lastUsed) {
-			best = entry
-			found = true
-		}
-	}
-	if !found {
-		return Candidate{}, false
-	}
-	return best.candidate, true
-}
-
-// LookupBusyPooled returns the most recently used in-flight pooled miner
-// candidate for model that still has remaining turn capacity after current
-// in-flight operations complete (including slots whose initial Turn-1 channel
-// open is currently in flight when maxTurns allows queuing a follow-up turn).
 func (p *PoolRunner) LookupBusyPooled(model string) (Candidate, bool) {
 	p.activeMu.Lock()
 	defer p.activeMu.Unlock()
-	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
-	wantModel := strings.ToLower(strings.TrimSpace(model))
-
+	maxTurns, wantModel := p.cfg.Session.Pool.MaxTurnsPerSession, strings.ToLower(strings.TrimSpace(model))
 	var best trackedPooledSession
 	var found bool
 	for key, entry := range p.active {
 		inflight := len(p.inFlight[key])
-		if inflight == 0 {
-			continue
-		}
-		if maxTurns > 0 && entry.turns+inflight >= maxTurns {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(entry.candidate.Model)) != wantModel {
+		if inflight == 0 || (maxTurns > 0 && entry.turns+inflight >= maxTurns) || strings.ToLower(strings.TrimSpace(entry.candidate.Model)) != wantModel {
 			continue
 		}
 		if !found || entry.lastUsed.After(best.lastUsed) {
-			best = entry
-			found = true
+			best, found = entry, true
 		}
 	}
 	if found {
 		return best.candidate, true
 	}
 	for key, calls := range p.inFlight {
-		if len(calls) == 0 {
+		if len(calls) == 0 || (maxTurns > 0 && len(calls) >= maxTurns) {
 			continue
 		}
-		if _, alreadyActive := p.active[key]; alreadyActive {
-			continue
+		if _, active := p.active[key]; !active && strings.ToLower(strings.TrimSpace(calls[0].cand.Model)) == wantModel {
+			return calls[0].cand, true
 		}
-		if maxTurns > 0 && len(calls) >= maxTurns {
-			continue
-		}
-		cand := calls[0].cand
-		if strings.ToLower(strings.TrimSpace(cand.Model)) != wantModel {
-			continue
-		}
-		return cand, true
 	}
 	return Candidate{}, false
 }
@@ -833,9 +850,12 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	}
 
 	chat := req.Chat
-	turnID := p.seq.Add(1)
 	key := poolKey(req.Candidate.Model, req.Candidate.Miner)
-	p.beginInFlight(key, turnID, req.Candidate)
+	turnID := req.claimID
+	if turnID == 0 {
+		turnID = p.seq.Add(1)
+		p.beginInFlight(key, turnID, req.Candidate)
+	}
 	defer p.endInFlight(key, turnID)
 	resp, rseq, err := p.exchangeSeq(ctx, poolWorkerRequest{
 		ID:          turnID,
@@ -876,7 +896,8 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 			ChannelID:            resp.ChannelID,
 			RefundableAfterBlock: resp.RefundableAfterBlock,
 		})
-		if strings.TrimSpace(resp.Code) != "server_busy" {
+		mapped.SessionClosed = true
+		if strings.TrimSpace(resp.Code) != "server_busy" && !resp.PreservedSession {
 			p.applyWorkerDelete(key, rseq)
 		}
 		return SessionResult{}, mapped
@@ -1038,7 +1059,7 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 		}
 		p.activeMu.Lock()
 		for key, entry := range p.active {
-			if len(p.inFlight[key]) > 0 || entry.updatedSeq > snapSeq || (statusSeq > 0 && p.keyReplySeq[key] > statusSeq) {
+			if len(p.inFlight[key]) > 0 || entry.mutSeq > snapSeq || (statusSeq > 0 && p.replyAt[key] > statusSeq) {
 				continue
 			}
 			turns, alive := liveKeys[key]
@@ -1050,7 +1071,7 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 			if turns > 0 && turns != entry.turns {
 				p.mutSeq++
 				entry.turns = turns
-				entry.updatedSeq = p.mutSeq
+				entry.mutSeq = p.mutSeq
 				p.active[key] = entry
 			}
 		}

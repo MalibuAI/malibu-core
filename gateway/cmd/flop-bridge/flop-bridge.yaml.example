@@ -69,8 +69,7 @@ session:
   offer_indexer_url: https://mailbox.testnet.flop.network
   bad_miner_ttl_s: 3600
   max_attempts: 2
-  # Must be >= 1 (and >= session.pool.max_concurrency when pool.enabled: true).
-  # When omitted and pool.enabled: true, defaults to max(8, max_concurrency).
+  # Must be >= 1 (>= session.pool.max_concurrency when pool.enabled; defaults to max(8, max_concurrency)).
   max_queue_depth: 8
   pool:
     enabled: false
@@ -88,8 +87,7 @@ session:
     idle_ttl_s: 900
     max_turns_per_session: 20
     max_sessions: 3
-    # Parallel off-chain inference turns across distinct pooled channels on one
-    # buyer wallet (on-chain channel opens and top-ups remain serialized).
+    # Parallel off-chain turns across pooled channels on 1 wallet (on-chain opens/top-ups remain serialized).
     max_concurrency: 3
     # Optional background warm-pool pre-opener and periodic idle reaper.
     # Leave prewarm_models empty (default) to disable background prewarming.

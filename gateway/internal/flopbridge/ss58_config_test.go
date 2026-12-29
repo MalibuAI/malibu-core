@@ -190,86 +190,49 @@ session:
 		t.Fatalf("unexpected default PoolConfig prewarm settings: %+v", cfg.Session.Pool)
 	}
 
-	// Pool MaxConcurrency defaults to MaxSessions and bumps default MaxQueueDepth when unset.
-	poolScaleYAML := cfgYAML + "  pool:\n    enabled: true\n    max_sessions: 12\n"
-	poolScalePath := filepath.Join(dir, "pool-scale.yaml")
-	if err := os.WriteFile(poolScalePath, []byte(poolScaleYAML), 0600); err != nil {
-		t.Fatal(err)
+	loadYAML := func(name, content string) Config {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := LoadConfig(p)
+		if err != nil {
+			t.Fatalf("LoadConfig %s: %v", name, err)
+		}
+		return c
 	}
-	poolScaleCfg, err := LoadConfig(poolScalePath)
-	if err != nil {
-		t.Fatalf("LoadConfig pool-scale failed: %v", err)
-	}
+	poolScaleCfg := loadYAML("pool-scale.yaml", cfgYAML+"  pool:\n    enabled: true\n    max_sessions: 12\n")
 	if poolScaleCfg.Session.Pool.MaxConcurrency != 12 || poolScaleCfg.Session.MaxQueueDepth != 12 {
-		t.Fatalf("expected MaxConcurrency=12 and MaxQueueDepth=12, got concurrency=%d depth=%d", poolScaleCfg.Session.Pool.MaxConcurrency, poolScaleCfg.Session.MaxQueueDepth)
+		t.Fatalf("expected 12/12, got %d/%d", poolScaleCfg.Session.Pool.MaxConcurrency, poolScaleCfg.Session.MaxQueueDepth)
 	}
 	for _, badConc := range []int{0, 4} {
 		bad := cfg
-		bad.Session.Pool.Enabled = true
-		bad.Session.Pool.MaxSessions = 3
-		bad.Session.Pool.MaxConcurrency = badConc
+		bad.Session.Pool.Enabled, bad.Session.Pool.MaxSessions, bad.Session.Pool.MaxConcurrency = true, 3, badConc
 		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "session.pool.max_concurrency") {
-			t.Fatalf("expected max_concurrency validation error for %d, got %v", badConc, err)
+			t.Fatalf("expected max_concurrency error for %d, got %v", badConc, err)
 		}
 	}
-	badQueueDepth := cfg
-	badQueueDepth.Session.Pool.Enabled = true
-	badQueueDepth.Session.Pool.MaxSessions = 4
-	badQueueDepth.Session.Pool.MaxConcurrency = 4
-	badQueueDepth.Session.MaxQueueDepth = 3
-	if err := badQueueDepth.Validate(); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth must be >= session.pool.max_concurrency") {
-		t.Fatalf("expected max_queue_depth < max_concurrency validation error, got %v", err)
+	badQD := cfg
+	badQD.Session.Pool.Enabled, badQD.Session.Pool.MaxSessions, badQD.Session.Pool.MaxConcurrency, badQD.Session.MaxQueueDepth = true, 4, 4, 3
+	if err := badQD.Validate(); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth must be >= session.pool.max_concurrency") {
+		t.Fatalf("expected max_queue_depth < max_concurrency error, got %v", err)
 	}
-
-	// Explicit max_queue_depth: 0 or null in YAML preserves legacy fallback to default queue depth,
-	// and DefaultConfig + Validate succeeds directly without calling ApplyDefaults.
 	for _, suffix := range []string{"  max_queue_depth: 0\n", "  max_queue_depth: null\n"} {
-		zeroOrNullPath := filepath.Join(dir, "zero-or-null-queue.yaml")
-		if err := os.WriteFile(zeroOrNullPath, []byte(cfgYAML+suffix), 0600); err != nil {
-			t.Fatal(err)
-		}
-		loaded, err := LoadConfig(zeroOrNullPath)
-		if err != nil || loaded.Session.MaxQueueDepth != 8 {
-			t.Fatalf("expected %q to fall back to MaxQueueDepth=8, got depth=%d err=%v", strings.TrimSpace(suffix), loaded.Session.MaxQueueDepth, err)
+		if c := loadYAML("zero-or-null.yaml", cfgYAML+suffix); c.Session.MaxQueueDepth != 8 {
+			t.Fatalf("expected MaxQueueDepth=8 for %q, got %d", strings.TrimSpace(suffix), c.Session.MaxQueueDepth)
 		}
 	}
 	directDef := DefaultConfig()
-	directDef.APIKey = "direct-key"
-	directDef.Wallet = WalletConfig{URI: "//Alice"}
-	directDef.Session.Pool.Enabled = true
+	directDef.APIKey, directDef.Wallet, directDef.Session.Pool.Enabled = "direct-key", WalletConfig{URI: "//Alice"}, true
 	if err := directDef.Validate(); err != nil {
-		t.Fatalf("expected DefaultConfig with Pool.Enabled=true to pass Validate without ApplyDefaults, got %v", err)
+		t.Fatalf("DefaultConfig Pool.Enabled Validate: %v", err)
 	}
-
-	// Previously valid small max_queue_depth with pool.enabled and omitted max_concurrency clamps default MaxConcurrency.
-	smallQueuePoolPath := filepath.Join(dir, "small-queue-pool.yaml")
-	if err := os.WriteFile(smallQueuePoolPath, []byte(cfgYAML+"  max_queue_depth: 2\n  pool:\n    enabled: true\n    max_sessions: 3\n"), 0600); err != nil {
-		t.Fatal(err)
+	if c := loadYAML("small-q.yaml", cfgYAML+"  max_queue_depth: 2\n  pool:\n    enabled: true\n    max_sessions: 3\n"); c.Session.Pool.MaxConcurrency != 2 {
+		t.Fatalf("expected clamped MaxConcurrency=2, got %d", c.Session.Pool.MaxConcurrency)
 	}
-	smallQueuePoolCfg, err := LoadConfig(smallQueuePoolPath)
-	if err != nil {
-		t.Fatalf("expected small max_queue_depth with omitted max_concurrency to stay valid, got %v", err)
-	}
-	if smallQueuePoolCfg.Session.Pool.MaxConcurrency != 2 {
-		t.Fatalf("expected default MaxConcurrency clamped to explicit MaxQueueDepth=2, got %d", smallQueuePoolCfg.Session.Pool.MaxConcurrency)
-	}
-
-	// Completely omitted session block still populates defaults cleanly.
-	noSessionYAML := `
-listen: 127.0.0.1:8791
-api_key: env:TEST_FLOP_BRIDGE_KEY
-network: testnet
-rpc_url: wss://testnet.flop.network
-wallet:
-  uri: env:TEST_FLOP_WALLET_URI
-`
-	noSessionPath := filepath.Join(dir, "no-session.yaml")
-	if err := os.WriteFile(noSessionPath, []byte(noSessionYAML), 0600); err != nil {
-		t.Fatal(err)
-	}
-	noSessionCfg, err := LoadConfig(noSessionPath)
-	if err != nil || noSessionCfg.Session.MaxQueueDepth != 8 || noSessionCfg.Session.Pool.MaxConcurrency != 3 {
-		t.Fatalf("expected omitted session block defaults (depth=8, concurrency=3), got cfg=%+v err=%v", noSessionCfg.Session, err)
+	noSess := loadYAML("no-session.yaml", "listen: 127.0.0.1:8791\napi_key: env:TEST_FLOP_BRIDGE_KEY\nnetwork: testnet\nrpc_url: wss://testnet.flop.network\nwallet:\n  uri: env:TEST_FLOP_WALLET_URI\n")
+	if noSess.Session.MaxQueueDepth != 8 || noSess.Session.Pool.MaxConcurrency != 3 {
+		t.Fatalf("unexpected omitted session defaults: %+v", noSess.Session)
 	}
 
 	// PrewarmModels validation.

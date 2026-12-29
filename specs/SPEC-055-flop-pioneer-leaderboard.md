@@ -177,6 +177,8 @@ when `session.pool.enabled` is active, `flop-bridge` runs up to
 `session.pool.max_concurrency` (`<= max_sessions`) off-chain pooled turns in
 parallel while serializing single-wallet on-chain spends, exposes
 `max_concurrency` on `GET /healthz`, and returns HTTP `429` (`rate_limit_error`,
-`code: "server_busy"`) when the execution queue or all pooled session slots are
-saturated (internal loopback operational endpoints `/healthz` and
-`flop-bridge.yaml` have no `schemas/` JSON Schema artifact).
+`code: "server_busy"`, using the standard OpenAI `{"error":{"message","type","code"}}`
+envelope already emitted on `POST /v1/chat/completions` queue saturation) when
+the execution queue or all pooled session slots are saturated (`schemas/`
+defines no repository JSON Schema artifact for `flop-bridge`
+`POST /v1/chat/completions`, `GET /healthz`, or `flop-bridge.yaml`).

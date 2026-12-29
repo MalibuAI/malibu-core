@@ -642,11 +642,34 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 	attempted := make(map[[32]byte]struct{}, s.cfg.Session.MaxAttempts+1)
 	var lastErr error
 	pool, hasPool := s.runner.(PooledSessionRunner)
+	claimer, hasClaimer := s.runner.(PooledSlotClaimer)
 
 	// Prefer any healthy active pooled miner for this model when eligible
 	// (not bad, not Sybil-flagged, not excluded, not zero-weighted).
 	if hasPool {
-		if pooled, ok := pool.LookupPooled(parsed.ModelCfg.UpstreamID); ok && s.selector.IsMinerEligible(ctx, pooled.Pubkey, attempted) {
+		var pooled Candidate
+		var claimID int64
+		var releaseClaim func()
+		var ok bool
+		if hasClaimer {
+			skip := make(map[[32]byte]struct{})
+			for {
+				var found bool
+				pooled, claimID, releaseClaim, found = claimer.TryClaimPooled(parsed.ModelCfg.UpstreamID, skip)
+				if !found {
+					break
+				}
+				if s.selector.IsMinerEligible(ctx, pooled.Pubkey, attempted) {
+					ok = true
+					break
+				}
+				releaseClaim()
+				skip[pooled.Pubkey] = struct{}{}
+			}
+		} else if p, found := pool.LookupPooled(parsed.ModelCfg.UpstreamID); found && s.selector.IsMinerEligible(ctx, p.Pubkey, attempted) {
+			pooled, ok = p, true
+		}
+		if ok {
 			attempted[pooled.Pubkey] = struct{}{}
 			pooled.MaxTokens = clampPositiveTokens(parsed.RequestedTokens, pooled.MaxTokens, s.cfg.Session.MaxTokens)
 			chatCopy := parsed.Chat
@@ -656,7 +679,11 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 			res, runErr := pool.RunDirectSession(ctx, SessionRequest{
 				Candidate: pooled,
 				Chat:      chatCopy,
+				claimID:   claimID,
 			})
+			if releaseClaim != nil {
+				releaseClaim()
+			}
 			if runErr == nil {
 				return pooled, res, nil
 			}
@@ -673,9 +700,11 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 				if !se.FailoverMiner {
 					return Candidate{}, SessionResult{}, se
 				}
-				evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, pooled.Miner)
-				evictCancel()
+				if !se.SessionClosed {
+					evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, pooled.Miner)
+					evictCancel()
+				}
 				s.selector.MarkBad(pooled.Pubkey, se.Code)
 			} else {
 				evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -689,121 +718,150 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 		}
 	}
 
-	selectExclude := attempted
-	if bp, ok := s.runner.(BusyMinerProvider); ok {
-		busy := bp.BusyMiners(parsed.ModelCfg.UpstreamID)
-		if len(busy) > 0 {
-			selectExclude = make(map[[32]byte]struct{}, len(attempted)+len(busy))
-			for k := range attempted {
-				selectExclude[k] = struct{}{}
-			}
-			for _, pub := range busy {
-				selectExclude[pub] = struct{}{}
-			}
-		}
-	}
+	contended := make(map[[32]byte]struct{})
+	requireIdle := true
+	usedBusyExclude := false
+	fallbackTried := false
+	var firstSelectErr error
+	var candidates []Candidate
+	idx, attempts, spins := 0, 0, 0
 
-	usedBusyExclude := len(selectExclude) > len(attempted)
-	candidates, err := s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, selectExclude, s.cfg.Session.MaxAttempts)
-	if (err != nil || len(candidates) == 0) && usedBusyExclude {
-		// Graceful single-miner fallback: all healthy miners for this model are
-		// currently busy in flight (not failed). Retry without busy-miner
-		// exclusion so the request queues cleanly on that miner's slot lock in
-		// pool_worker.mjs (bounded by reqCtx's session.timeout_s deadline, which
-		// sends op:"cancel" immediately on expiry) instead of failing with 503.
-		usedBusyExclude = false
-		candidates, err = s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, attempted, s.cfg.Session.MaxAttempts)
-		if err != nil || len(candidates) == 0 {
-			if bl, ok := s.runner.(BusyPooledSessionLookup); ok {
-				if busyCand, hasBusy := bl.LookupBusyPooled(parsed.ModelCfg.UpstreamID); hasBusy && s.selector.IsMinerEligible(ctx, busyCand.Pubkey, attempted) {
-					busyCand.MaxTokens = clampPositiveTokens(parsed.RequestedTokens, busyCand.MaxTokens, s.cfg.Session.MaxTokens)
-					candidates = []Candidate{busyCand}
-					err = nil
+	for attempts < s.cfg.Session.MaxAttempts {
+		if idx >= len(candidates) {
+			candidates = nil
+			idx = 0
+			if requireIdle && spins < 8 {
+				spins++
+				selectExclude := attempted
+				var busy [][32]byte
+				if bp, ok := s.runner.(BusyMinerProvider); ok {
+					busy = bp.BusyMiners(parsed.ModelCfg.UpstreamID)
+				}
+				if len(busy) > 0 || len(contended) > 0 {
+					selectExclude = make(map[[32]byte]struct{}, len(attempted)+len(busy)+len(contended))
+					for k := range attempted {
+						selectExclude[k] = struct{}{}
+					}
+					for _, pub := range busy {
+						selectExclude[pub] = struct{}{}
+					}
+					for k := range contended {
+						selectExclude[k] = struct{}{}
+					}
+				}
+				if len(selectExclude) > len(attempted) {
+					usedBusyExclude = true
+				}
+				cands, err := s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, selectExclude, s.cfg.Session.MaxAttempts-attempts)
+				if err == nil && len(cands) > 0 {
+					candidates = cands
+					if !hasClaimer {
+						spins = 8
+					}
+					continue
+				}
+				if firstSelectErr == nil && err != nil && !usedBusyExclude {
+					firstSelectErr = err
+				}
+				requireIdle = false
+			}
+			if !usedBusyExclude || fallbackTried {
+				break
+			}
+			fallbackTried = true
+			requireIdle = false
+			fbCands, fbErr := s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, attempted, s.cfg.Session.MaxAttempts-attempts)
+			if fbErr != nil || len(fbCands) == 0 {
+				if bl, ok := s.runner.(BusyPooledSessionLookup); ok {
+					if busyCand, hasBusy := bl.LookupBusyPooled(parsed.ModelCfg.UpstreamID); hasBusy && s.selector.IsMinerEligible(ctx, busyCand.Pubkey, attempted) {
+						busyCand.MaxTokens = clampPositiveTokens(parsed.RequestedTokens, busyCand.MaxTokens, s.cfg.Session.MaxTokens)
+						fbCands, fbErr = []Candidate{busyCand}, nil
+					}
 				}
 			}
-		}
-	}
-	if err != nil {
-		if lastErr != nil {
-			return Candidate{}, SessionResult{}, lastErr
-		}
-		return Candidate{}, SessionResult{}, err
-	}
-
-	attempts := 0
-	runCandidates := func(cands []Candidate) (Candidate, SessionResult, bool, error) {
-		for idx := 0; attempts < s.cfg.Session.MaxAttempts && idx < len(cands); idx++ {
-			if ctx.Err() != nil {
-				return Candidate{}, SessionResult{}, true, ctx.Err()
+			if fbErr != nil || len(fbCands) == 0 {
+				if fbErr != nil && lastErr == nil && firstSelectErr == nil {
+					firstSelectErr = fbErr
+				}
+				break
 			}
-			cand := cands[idx]
-			if _, seen := attempted[cand.Pubkey]; seen {
+			candidates = fbCands
+		}
+		if ctx.Err() != nil {
+			return Candidate{}, SessionResult{}, ctx.Err()
+		}
+		cand := candidates[idx]
+		idx++
+		if _, seen := attempted[cand.Pubkey]; seen {
+			continue
+		}
+		var claimID int64
+		var releaseClaim func()
+		if requireIdle && hasClaimer {
+			var claimed bool
+			claimID, releaseClaim, claimed = claimer.TryClaimCandidate(parsed.ModelCfg.UpstreamID, cand)
+			if !claimed {
+				contended[cand.Pubkey] = struct{}{}
 				continue
 			}
-			attempted[cand.Pubkey] = struct{}{}
-			attempts++
+		}
+		attempted[cand.Pubkey] = struct{}{}
+		attempts++
 
-			chatCopy := parsed.Chat
-			if chatCopy.MaxTokens == 0 || chatCopy.MaxTokens > cand.MaxTokens {
-				chatCopy.MaxTokens = cand.MaxTokens
-			}
+		chatCopy := parsed.Chat
+		if chatCopy.MaxTokens == 0 || chatCopy.MaxTokens > cand.MaxTokens {
+			chatCopy.MaxTokens = cand.MaxTokens
+		}
 
-			res, runErr := s.runner.RunDirectSession(ctx, SessionRequest{
-				Candidate: cand,
-				Chat:      chatCopy,
-			})
-			if runErr == nil {
-				return cand, res, true, nil
-			}
-			if ctx.Err() != nil {
-				return Candidate{}, SessionResult{}, true, ctx.Err()
-			}
-			lastErr = runErr
+		res, runErr := s.runner.RunDirectSession(ctx, SessionRequest{
+			Candidate: cand,
+			Chat:      chatCopy,
+			claimID:   claimID,
+		})
+		if releaseClaim != nil {
+			releaseClaim()
+		}
+		if runErr == nil {
+			return cand, res, nil
+		}
+		if ctx.Err() != nil {
+			return Candidate{}, SessionResult{}, ctx.Err()
+		}
+		lastErr = runErr
 
-			var se *SessionError
-			if errors.As(runErr, &se) {
-				if se.ChannelID != "" {
-					s.logger.Printf("flop-bridge deferred refund model=%s channel=%s refundable_after_block=%d code=%s", parsed.ModelCfg.UpstreamID, se.ChannelID, se.RefundableAfterBlock, se.Code)
-				}
-				if !se.FailoverMiner {
-					return Candidate{}, SessionResult{}, true, se
-				}
-				if hasPool {
-					evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
-					_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, cand.Miner)
-					evictCancel()
-				}
-				s.selector.MarkBad(cand.Pubkey, se.Code)
-				continue
+		var se *SessionError
+		if errors.As(runErr, &se) {
+			if se.ChannelID != "" {
+				s.logger.Printf("flop-bridge deferred refund model=%s channel=%s refundable_after_block=%d code=%s", parsed.ModelCfg.UpstreamID, se.ChannelID, se.RefundableAfterBlock, se.Code)
 			}
-			if hasPool {
+			if !se.FailoverMiner {
+				return Candidate{}, SessionResult{}, se
+			}
+			if hasPool && !se.SessionClosed {
 				evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, cand.Miner)
 				evictCancel()
 			}
-			if ctx.Err() != nil {
-				return Candidate{}, SessionResult{}, true, ctx.Err()
-			}
-			s.selector.MarkBad(cand.Pubkey, "session_failed")
+			s.selector.MarkBad(cand.Pubkey, se.Code)
+			continue
 		}
-		return Candidate{}, SessionResult{}, false, nil
-	}
-
-	if cand, res, done, runErr := runCandidates(candidates); done {
-		return cand, res, runErr
-	}
-	if usedBusyExclude && attempts < s.cfg.Session.MaxAttempts {
-		fallbackCands, fbErr := s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, attempted, s.cfg.Session.MaxAttempts-attempts)
-		if fbErr == nil && len(fallbackCands) > 0 {
-			if cand, res, done, runErr := runCandidates(fallbackCands); done {
-				return cand, res, runErr
-			}
+		if hasPool {
+			evictCtx, evictCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = pool.Evict(evictCtx, parsed.ModelCfg.UpstreamID, cand.Miner)
+			evictCancel()
 		}
+		if ctx.Err() != nil {
+			return Candidate{}, SessionResult{}, ctx.Err()
+		}
+		s.selector.MarkBad(cand.Pubkey, "session_failed")
 	}
-	if lastErr == nil {
-		return Candidate{}, SessionResult{}, ErrNoHealthyMiner
+	if lastErr != nil {
+		return Candidate{}, SessionResult{}, lastErr
 	}
-	return Candidate{}, SessionResult{}, lastErr
+	if firstSelectErr != nil {
+		return Candidate{}, SessionResult{}, firstSelectErr
+	}
+	return Candidate{}, SessionResult{}, ErrNoHealthyMiner
 }
 
 func classifyExecutionError(err error) (int, string, string, string) {

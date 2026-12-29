@@ -2790,3 +2790,70 @@ func TestServerAsyncBridgeTelemetryAndDrainOnClose(t *testing.T) {
 		t.Fatalf("slow: %s", time.Since(t0))
 	}
 }
+
+func TestPoolRunnerEvictsActiveOnSessionClosedBelowMaxTurns(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "offer_bounded_worker.mjs")
+	src := `import readline from "node:readline";
+let turns = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.op === "init") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
+  } else if (m.op === "turn") {
+    turns += 1;
+    const closed = turns >= 3;
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, reply: "ok", reused: turns > 1, session_turns: turns, session_closed: closed, pool_active_sessions: closed ? 0 : 1 }) + "\n");
+    if (closed) turns = 0;
+  } else if (m.op === "prewarm") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, reused: false, session_turns: 1, session_closed: true, pool_active_sessions: 0 }) + "\n");
+  } else if (m.op === "shutdown") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n");
+    process.exit(0);
+  }
+});`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testBridgeConfig(t, "", "", nil, nil)
+	cfg.Session.Pool.Enabled = true
+	cfg.Session.Pool.ScriptPath = script
+	cfg.Session.Pool.JournalDir = filepath.Join(dir, "journal")
+	cfg.Session.Pool.MaxTurnsPerSession = 20
+	cfg.ApplyDefaults()
+
+	pr, err := NewPoolRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewPoolRunner: %v", err)
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = pr.Close(cctx)
+	}()
+
+	cand := Candidate{Miner: "miner-ds", Endpoint: "https://miner.example.invalid", Model: "deepseek-ai/deepseek-v4.1-flash-1017", EffectiveEscrowFLOP: 5, MaxTokens: 128}
+	req := SessionRequest{Candidate: cand, Chat: ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "hi"}}}}
+
+	for i := 1; i <= 2; i++ {
+		if _, err := pr.RunDirectSession(context.Background(), req); err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+		if _, ok := pr.LookupPooled(cand.Model); !ok || pr.ActiveSessions() != 1 {
+			t.Fatalf("turn %d expected active pooled session", i)
+		}
+	}
+	if _, err := pr.RunDirectSession(context.Background(), req); err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if _, ok := pr.LookupPooled(cand.Model); ok || pr.ActiveSessions() != 0 {
+		t.Fatalf("expected session_closed=true at turn 3 (<20) to evict active session")
+	}
+	if err := pr.Prewarm(context.Background(), cand); err != nil {
+		t.Fatalf("prewarm: %v", err)
+	}
+	if _, ok := pr.LookupPooled(cand.Model); ok || pr.ActiveSessions() != 0 {
+		t.Fatalf("expected prewarm session_closed=true to drop active session")
+	}
+}

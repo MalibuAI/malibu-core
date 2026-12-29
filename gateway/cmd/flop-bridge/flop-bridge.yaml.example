@@ -103,6 +103,9 @@ models:
   - id: Qwen/Qwen3-32B-FP8
     upstream_id: qwen/qwen3-32b-fp8
     max_tokens: 4096
+  - id: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    upstream_id: deepseek-ai/deepseek-v4.1-flash-1017
+    max_tokens: 4096
 
 runner:
   node_binary: node

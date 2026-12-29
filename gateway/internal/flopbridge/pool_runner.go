@@ -88,6 +88,7 @@ type poolWorkerResponse struct {
 	FlopGN               float64    `json:"flop_gn,omitempty"`
 	Reused               bool       `json:"reused,omitempty"`
 	SessionTurns         int        `json:"session_turns,omitempty"`
+	SessionClosed        bool       `json:"session_closed,omitempty"`
 	PoolActiveSessions   int        `json:"pool_active_sessions,omitempty"`
 	Evicted              bool       `json:"evicted,omitempty"`
 	Code                 string     `json:"code,omitempty"`
@@ -676,7 +677,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	}
 
 	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
-	if maxTurns > 0 && resp.SessionTurns >= maxTurns {
+	if resp.SessionClosed || (maxTurns > 0 && resp.SessionTurns >= maxTurns) {
 		p.deleteActive(key)
 	} else {
 		trackedCand := req.Candidate
@@ -772,10 +773,14 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 		})
 	}
 
-	if maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession; maxTurns > 0 && resp.SessionTurns >= maxTurns {
-		// Defensive cleanup: if the worker ever returns an exhausted session,
-		// drop Go-side tracking and evict it from the worker so it does not linger.
-		_ = p.Evict(ctx, cand.Model, cand.Miner)
+	if maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession; resp.SessionClosed || (maxTurns > 0 && resp.SessionTurns >= maxTurns) {
+		// Defensive cleanup: if the worker ever returns an exhausted/closed session,
+		// drop Go-side tracking (and evict from the worker if not already closed).
+		if resp.SessionClosed {
+			p.deleteActive(key)
+		} else {
+			_ = p.Evict(ctx, cand.Model, cand.Miner)
+		}
 		return nil
 	}
 

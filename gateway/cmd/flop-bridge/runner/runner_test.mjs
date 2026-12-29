@@ -2746,3 +2746,153 @@ test("pool_worker op:prewarm eagerly runs warmup turn, deduplicates repeats, han
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("resolveModelIdentity disambiguates multi-policy models via fetchProvenSessionInfo and fails closed on 0 or 2 matches", async () => {
+  const modelHash = new Uint8Array(32).fill(0x55);
+  const measuredRoot = new Uint8Array(32).fill(0x66);
+  const rawPolicy = new Uint8Array(32).fill(0xaa);
+  const chatPolicy = new Uint8Array(32).fill(0xbb);
+  const enclaveKey = new Uint8Array(32).fill(0x77);
+  const genesisHash = new Uint8Array(32).fill(0x88);
+  const accountBytes = new Uint8Array(32).fill(0x99);
+  const miner = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+  const name = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+  const cc = { modelPrecisionCode: (label) => (label === "BF16" ? 2 : 5) };
+  const makeApi = (policies) => ({
+    genesisHash: { toU8a: () => genesisHash },
+    rpc: { chain: { getFinalizedHead: async () => "0xhead" } },
+    at: async () => ({
+      query: {
+        modelRegistry: {
+          models: {
+            entries: async () => [[{ args: [modelHash] }, {
+              isSome: true,
+              unwrap: () => ({ modelName: name, version: "1", status: { toString: () => "Verified" }, supportedPrecisions: [{ toString: () => "BF16" }] }),
+            }]],
+          },
+          allowedDecodePolicies: async () => ({ isSome: true, unwrap: () => policies }),
+          measuredRoots: async (_h, prec) => (prec === "BF16" ? { isSome: true, unwrap: () => measuredRoot } : { isSome: false }),
+        },
+      },
+    }),
+  });
+
+  // Single-policy fast path makes zero HTTP or fetchProvenSessionInfo calls.
+  let probed = 0;
+  const single = await resolveModelIdentity(makeApi([chatPolicy]), name, cc, {
+    endpoint: "https://miner.example.invalid", miner, enclaveKey, genesisHash,
+    decodeAddress: () => { probed++; return accountBytes; },
+    fetchProvenSessionInfo: async () => { probed++; },
+  });
+  assert.equal(probed, 0);
+  assert.deepEqual(single.decodePolicyHash, chatPolicy);
+
+  // Multi-policy: 1 throws, 1 succeeds -> returns matching decodePolicyHash; probes /session/offer when enclaveKey omitted.
+  let offerCalls = 0;
+  const offerRow = {
+    offer: {
+      miner, modelHash: "0x" + "55".repeat(32), precision: 2, enclaveKey: "0x" + "77".repeat(32),
+      minEscrow: "1000000000000000000", maxTurns: 3, maxDuration: "1200", reattestEvery: 1, capacityHint: 1,
+      expiry: "99999999", nonce: "7", feeProfile: 1, forward: false,
+    },
+    minerSignature: "0x" + "33".repeat(64),
+  };
+  const resolved = await resolveModelIdentity(makeApi([rawPolicy, chatPolicy]), name, cc, {
+    endpoint: "https://miner.example.invalid/", miner, genesisHash,
+    decodeAddress: () => accountBytes,
+    fetchFn: async (url) => {
+      offerCalls++;
+      assert.equal(url, "https://miner.example.invalid/session/offer");
+      return { ok: true, text: async () => JSON.stringify(offerRow) };
+    },
+    fetchProvenSessionInfo: async (_ep, target) => {
+      assert.deepEqual(target.enclaveKey, enclaveKey);
+      if (target.modelIdentity.decodePolicyHash[0] !== 0xbb) throw new Error("no valid ready info proof");
+      return { isReady: true };
+    },
+  });
+  assert.equal(offerCalls, 1);
+  assert.deepEqual(resolved.decodePolicyHash, chatPolicy);
+
+  // 0 or 2 matching policies fail closed.
+  const baseOpts = { endpoint: "https://miner.example.invalid", miner, enclaveKey, genesisHash, decodeAddress: () => accountBytes };
+  await assert.rejects(
+    () => resolveModelIdentity(makeApi([rawPolicy, chatPolicy]), name, cc, { ...baseOpts, fetchProvenSessionInfo: async () => { throw new Error("mismatch"); } }),
+    /one verified registry identity/,
+  );
+  await assert.rejects(
+    () => resolveModelIdentity(makeApi([rawPolicy, chatPolicy]), name, cc, { ...baseOpts, fetchProvenSessionInfo: async () => ({ isReady: true }) }),
+    /one verified registry identity/,
+  );
+});
+
+test("pool_worker clamps session maxTurns to signedOffer.maxTurns and emits session_closed after 3 turns", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-maxturns-"));
+  try {
+    let opened = 0, closed = 0;
+    const seenOpts = [];
+    const miner = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+    const makeOffer = (maxTurns, nonce) => ({
+      offer: {
+        miner, modelHash: "0x" + "55".repeat(32), precision: 2, enclaveKey: "0x" + "77".repeat(32),
+        minEscrow: "1000000000000000000", maxTurns, maxDuration: "1800", reattestEvery: 1, capacityHint: 1,
+        expiry: "99999999", nonce: String(nonce), feeProfile: 1, forward: false,
+      },
+      minerSignature: "0x" + "33".repeat(64),
+    });
+    const fakeSdk = {
+      FlopClient: { createWithKeypair: async () => ({
+        api: {
+          genesisHash: { toU8a: () => new Uint8Array(32).fill(0x88) },
+          query: {
+            transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+            system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+          },
+        },
+        disconnect: async () => {},
+      }) },
+      computeChannel: {
+        createLongSessionRuntime: async () => ({ offers: async () => [] }),
+        LongSession: { open: async () => {
+          const idx = ++opened;
+          return {
+            turn: async (_env, opts) => {
+              opts.onText?.(`r-${idx}`);
+              return { channelId: new Uint8Array(32).fill(idx), receipt: { turnIndex: 0, runningRoot: new Uint8Array(32).fill(0xab), gN: 10n, promptTokens: 4, completionTokens: 2, finishReason: "stop" } };
+            },
+            close: async () => { closed++; },
+          };
+        } },
+        FileSpendJournal: class {},
+        FlopChainSubmitter: class {},
+      },
+    };
+    const worker = createPoolWorker({
+      sdk: fakeSdk, signer: { address: "5Buyer" }, journalFactory: () => ({}), submitterFactory: () => ({}),
+      resolveModelIdentity: async (_api, model, _cc, peerOpts) => {
+        seenOpts.push(peerOpts);
+        return { requestedSlug: model.toLowerCase(), registryModel: model, backendModelName: model, registryVersion: "1", modelHash: new Uint8Array(32).fill(0x55), measuredRoot: new Uint8Array(32), decodePolicyHash: new Uint8Array(32), precision: 2 };
+      },
+    });
+    assert.equal((await worker.handle({ id: 1, op: "init", config: { network: "local", rpcUrl: "ws://127.0.0.1:9944", journalDir: tmpDir, maxFeeMultiplier: 1.5, balanceFloorFlop: 10, timeoutSeconds: 15, windowSeconds: 1800, minOfferWindowSeconds: 600, maxChannelFlop: 10, budgetFlop: 100, idleTtlSeconds: 60, maxTurnsPerSession: 20, maxSessions: 3 } })).ok, true);
+
+    const badPrewarm = await worker.handle({ id: 2, op: "prewarm", miner, endpoint: "https://miner.example.invalid", model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", escrowFlop: 5, signedOffer: makeOffer(1, 1) });
+    assert.equal(badPrewarm.ok, false);
+    assert.equal(opened, 0);
+
+    const turn = (id, signedOffer) => worker.handle({ id, op: "turn", requestId: `r-${id}`, miner, endpoint: "https://miner.example.invalid", model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", escrowFlop: 5, maxTokens: 128, ...(signedOffer ? { signedOffer } : {}), chat: { messages: [{ role: "user", content: "hi" }] } });
+    const t1 = await turn(3, makeOffer(3, 2));
+    assert.deepEqual([t1.ok, t1.reused, t1.session_turns, t1.session_closed, t1.pool_active_sessions], [true, false, 1, false, 1]);
+    assert.deepEqual(seenOpts[0].enclaveKey, new Uint8Array(32).fill(0x77));
+
+    const t2 = await turn(4);
+    assert.deepEqual([t2.ok, t2.reused, t2.session_turns, t2.session_closed, t2.pool_active_sessions], [true, true, 2, false, 1]);
+
+    const t3 = await turn(5);
+    assert.deepEqual([t3.ok, t3.reused, t3.session_turns, t3.session_closed, t3.pool_active_sessions, closed], [true, true, 3, true, 0, 1]);
+
+    await worker.handle({ id: 6, op: "shutdown" });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

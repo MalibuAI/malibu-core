@@ -119,7 +119,12 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // not when the CHECK constraints are widened to CHECK(agents BETWEEN 1 AND 5).
 // billingCompatContract is only checked as the read ceiling in
 // requireBillingCompatFloor and is never written at startup.
-const billingCompatContract = billingCompatContractUnlimitedMultiSeat
+// 20 = Malibu Pass (pass and pass_plus) tables and routed_holds.pass_applied.
+// Recorded lazily on first Pass write so empty tables stay rollback-safe.
+const billingCompatContract = billingCompatContractPassPlan
+
+// billingCompatContractPassPlan is contract 20 (Malibu Pass tiers & guards).
+const billingCompatContractPassPlan = 20
 
 // billingCompatContractUnlimitedMultiSeat is contract 19 (SPEC-005 I.9, 1-5 seats).
 const billingCompatContractUnlimitedMultiSeat = 19

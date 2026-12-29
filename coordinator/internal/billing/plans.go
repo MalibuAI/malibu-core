@@ -142,6 +142,8 @@ type PlanAccountSummary struct {
 	// Unlimited is the account's Unlimited Plan state, held apart
 	// from the deposit plan above.
 	Unlimited *UnlimitedStatus `json:"unlimited,omitempty"`
+	// Pass is the account's Malibu Pass state (pass or pass_plus).
+	Pass *PassStatus `json:"pass,omitempty"`
 	// Member is the account's member tier (SPEC-005 §5.6.3), present only
 	// while member_tiers is enabled.
 	Member *MemberSummary `json:"member,omitempty"`
@@ -516,6 +518,11 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 		return PlanAccountSummary{}, err
 	}
 	summary.Unlimited = &unlimited
+	if passStatus, pErr := passStatusTx(ctx, tx, s.PassPlanConfig(), accountID, now); pErr != nil {
+		return PlanAccountSummary{}, pErr
+	} else {
+		summary.Pass = &passStatus
+	}
 	if policy := s.memberTiers(); policy != nil {
 		deposits, err := memberDepositsTx(ctx, tx, accountID, now)
 		if err != nil {

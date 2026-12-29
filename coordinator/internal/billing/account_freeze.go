@@ -180,6 +180,8 @@ func (s *Store) FreezeOnFraudWarning(ctx context.Context, warningID, paymentInte
 SELECT account_id FROM prepaid_stripe_payments WHERE payment_intent_id = ?1
 UNION ALL
 SELECT account_id FROM unlimited_subscription_invoices WHERE payment_intent_id = ?1
+UNION ALL
+SELECT account_id FROM pass_subscription_invoices WHERE payment_intent_id = ?1
 LIMIT 1`, paymentIntentID).Scan(&accountID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrStripePaymentNotFound

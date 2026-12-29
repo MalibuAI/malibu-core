@@ -398,6 +398,34 @@ func TestEstimateRoutedGrossCreditsMirrorsCoordinator(t *testing.T) {
 	if got := estimateRoutedGrossCredits(a, 0, 0, 0, true, true, 1000, 1000); got != 1000 {
 		t.Fatalf("observed use_bound with (0,0) must fail closed to bound 1000, got %d", got)
 	}
+	// Half-zero prompt on positive-prompt hold, mixed-sign negatives, and post-clamp (0,0) fail closed.
+	for _, tc := range []struct{ p, c, maxP, maxC int64 }{
+		{0, 5, 1000, 1000},
+		{-5, 5, 1000, 1000},
+		{100, -1, 1000, 1000},
+		{100, 0, 0, 1000},
+	} {
+		if got := estimateRoutedGrossCredits(a, tc.p, 0, tc.c, true, true, tc.maxP, tc.maxC); got != 1000 {
+			t.Fatalf("observed use_bound (%d,%d) bounds (%d,%d) must fail closed to 1000, got %d", tc.p, tc.c, tc.maxP, tc.maxC, got)
+		}
+	}
+	// Cache-write surcharge preserved on observed use_bound.
+	cw := a
+	cw.PromptCacheWritePPM = 1_250_000
+	if got := estimateRoutedGrossCredits(cw, 100, 90, 50, true, true, 1000, 1000); got != 225 {
+		t.Fatalf("observed use_bound cache_write = %d, want 225 (100*1.25 + 50*2)", got)
+	}
+	// Zero-bound Unlimited/free returns 0; non-positive rates on observed use_bound fail closed to bound.
+	zeroBound := a
+	zeroBound.BoundCredits = 0
+	if got := estimateRoutedGrossCredits(zeroBound, 100, 0, 50, true, true, 1000, 1000); got != 0 {
+		t.Fatalf("observed use_bound with BoundCredits=0 = %d, want 0", got)
+	}
+	noRate := a
+	noRate.PromptRatePerMtok = 0
+	if got := estimateRoutedGrossCredits(noRate, 100, 0, 50, true, true, 1000, 1000); got != 1000 {
+		t.Fatalf("observed use_bound with zero rate = %d, want fail-closed 1000", got)
+	}
 	if got := estimateRoutedGrossCredits(a, 1_000_000, 0, 0, true, true, big, big); got != 1000 {
 		t.Fatalf("observed use_bound must cap at bound 1000, got %d", got)
 	}

@@ -325,4 +325,48 @@ func TestPrepaidDisconnectObservedClose(t *testing.T) {
 			t.Fatalf("observed (0,0) seller quote = %d, want fail-closed bound quote %d", reqZero.SellerEarnedCredits, wantZero)
 		}
 	})
+
+	t.Run("non_streaming_disconnect_fails_closed_unobserved", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		release := make(chan struct{})
+		h, key, getClosed := newPrepaidDisconnectTestHarness(t, nil, func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+		})
+		body := `{"model":"` + unlimitedTestModel + `","stream":false,"max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		<-started
+		cancel()
+		<-done
+		close(release)
+
+		closed := getClosed()
+		if len(closed) != 1 || !closed[0].UseBound || closed[0].UseBoundObserved {
+			t.Fatalf("non-streaming disconnect must fail closed unobserved, got %+v", closed)
+		}
+	})
+
+	t.Run("upper_weights_prevent_rare_utf8_and_punct_undercount", func(t *testing.T) {
+		punct := strings.Repeat("!", 1000)
+		body := []byte(`{"messages":[{"role":"user","content":"` + punct + `"}]}`)
+		estPrepaid := routedPromptEstimateForPrepaidDisconnect(body, 10000, config.RouterBackendModelConfig{})
+		estUnl := routedPromptEstimateForClose(body, 10000, config.RouterBackendModelConfig{})
+		if estPrepaid < 1000 || estPrepaid <= estUnl {
+			t.Fatalf("prepaid estimate (%d) must be >= 1000 and exceed unlimited close estimate (%d)", estPrepaid, estUnl)
+		}
+		probe := routedPreTokenProbeResult{
+			bufferedChunks: [][]byte{[]byte(`data: {"choices":[{"delta":{"reasoning_content":"` + punct + `"}}]}`)},
+		}
+		if got := probeObservedCompTokens(probe, 10000); got < 1000 {
+			t.Fatalf("probeObservedCompTokens got %d, want >= 1000", got)
+		}
+	})
 }

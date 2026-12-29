@@ -1968,16 +1968,20 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		}
 		if in.UseBound {
 			obsPrompt, obsComp := promptTok, compTok
+			clampedPrompt := min(max(obsPrompt, 0), max(hold.MaxPromptTokens, 0))
+			clampedComp := min(max(obsComp, 0), max(hold.MaxOutputTokens, 0))
+			validObserved := obsPrompt >= 0 && obsComp >= 0 &&
+				(clampedPrompt > 0 || (hold.MaxPromptTokens <= 0 && clampedComp > 0))
 			if hold.UnlimitedApplied {
 				promptTok, cachedTok, compTok = unlimitedUseBoundTokensForClose(in.SettleReason, obsPrompt, obsComp, hold.MaxPromptTokens, hold.MaxOutputTokens, in.UseBoundObserved)
 				writeTok = 0
 				videoUnits = hold.VideoMaxUnits
 				videoCredits = hold.VideoBoundCredits
 				grossCredits = hold.BoundCredits
-			} else if hold.Funding == RoutedFundingPrepaid && !hold.FreeAccessApplied && in.UseBoundObserved && isPrepaidObservedDisconnectReason(in.SettleReason) && (obsPrompt > 0 || obsComp > 0) {
-				promptTok = min(max(obsPrompt, 0), max(hold.MaxPromptTokens, 0))
+			} else if hold.Funding == RoutedFundingPrepaid && !hold.FreeAccessApplied && in.UseBoundObserved && isPrepaidObservedDisconnectReason(in.SettleReason) && validObserved {
+				promptTok = clampedPrompt
 				cachedTok = 0
-				compTok = min(max(obsComp, 0), max(hold.MaxOutputTokens, 0))
+				compTok = clampedComp
 				writeTok = 0
 				videoUnits = hold.VideoMaxUnits
 				videoCredits = hold.VideoBoundCredits
@@ -1994,7 +1998,12 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 						closeCacheRate = closeRate.EffectivePromptCacheHitCreditsPerMtok()
 					}
 				}
-				computedText, err := ComputeRoutedCreditsWithCacheWrite(promptTok, 0, 0, compTok, closeRate, 0, hold.GlobalMultiplierPPM)
+				closeWriteRate = 0
+				if hold.PromptCacheWritePPM > globalMultiplierDenom && promptTok > 0 {
+					closeWriteRate = RoutedCacheWriteRate(closePromptRate, hold.PromptCacheWritePPM)
+					writeTok = promptTok
+				}
+				computedText, err := ComputeRoutedCreditsWithCacheWrite(promptTok, 0, writeTok, compTok, closeRate, closeWriteRate, hold.GlobalMultiplierPPM)
 				if err != nil {
 					return err
 				}

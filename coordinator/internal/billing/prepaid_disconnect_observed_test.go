@@ -86,6 +86,57 @@ func TestPrepaidObservedDisconnectSettlement(t *testing.T) {
 		}
 	})
 
+	t.Run("cache_write_surcharge_preserved_on_observed_disconnect", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		seedPrepaidAccount(t, store, "acct-pdisc-cw", 10_000_000)
+		// Prompt = 1 credit/tok, cache write = 1.25x (1.25 credits/tok), completion = 2 credits/tok.
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct-pdisc-cw", RequestID: "r-disc-cw", Model: "m-cw", NormalizedModel: "m-cw",
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 10_000, MaxOutputTokens: 5_000,
+			PromptRatePerMtok: 1_000_000, PromptCacheHitRatePerMtok: 100_000, CompletionRateMtok: 2_000_000,
+			GlobalMultiplierPPM: 1_000_000, PromptCacheWritePPM: 1_250_000, Now: now,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold cache_write: %v", err)
+		}
+		ch, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: h.HoldID, PromptTokens: 1_000, CachedPromptTokens: 800, CompletionTokens: 10,
+			UseBound: true, UseBoundObserved: true, SettleReason: "client_disconnect_after_dispatch", Now: now.Add(time.Second),
+		})
+		if err != nil {
+			t.Fatalf("CloseRoutedHold cache_write: %v", err)
+		}
+		// All 1000 prompt tokens billed at 1.25x = 1250 + 10*2 = 1270.
+		if ch.CacheWritePromptTokens != 1_000 || ch.PromptCacheWriteRatePerMtok != 1_250_000 || ch.CachedPromptTokens != 0 || ch.GrossCredits != 1_270 {
+			t.Fatalf("cache_write disconnect got %+v, want writeTok=1000 writeRate=1250000 cached=0 gross=1270", ch)
+		}
+	})
+
+	t.Run("one_sided_hold_post_clamp_fail_closed", func(t *testing.T) {
+		store := openTestBillingStore(t)
+		seedPrepaidAccount(t, store, "acct-pdisc-os", 10_000_000)
+		// Output-only hold: MaxPromptTokens=0, MaxOutputTokens=5000.
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct-pdisc-os", RequestID: "r-disc-os", Model: "m-disc", NormalizedModel: "m-disc",
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 0, MaxOutputTokens: 5_000,
+			PromptRatePerMtok: 1_000_000, CompletionRateMtok: 2_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold output-only: %v", err)
+		}
+		ch, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: h.HoldID, PromptTokens: 100, CompletionTokens: 0,
+			UseBound: true, UseBoundObserved: true, SettleReason: "client_disconnect_without_usage", Now: now.Add(time.Second),
+		})
+		if err != nil {
+			t.Fatalf("CloseRoutedHold output-only: %v", err)
+		}
+		// Clamped prompt=0, comp=0 -> must fail closed to full bound.
+		if ch.CompletionTokens != 5_000 || ch.GrossCredits != h.BoundCredits {
+			t.Fatalf("output-only disconnect got %+v, want full bound gross=%d", ch, h.BoundCredits)
+		}
+	})
+
 	t.Run("fail_closed_guards_and_non_disconnect_reasons", func(t *testing.T) {
 		store := openTestBillingStore(t)
 		seedPrepaidAccount(t, store, "acct-pdisc-fc", 10_000_000)
@@ -97,6 +148,9 @@ func TestPrepaidObservedDisconnectSettlement(t *testing.T) {
 			p, c     int64
 		}{
 			{"zero_zero_observed", "client_disconnect_without_usage", true, 0, 0},
+			{"zero_prompt_pos_comp", "client_disconnect_without_usage", true, 0, 5},
+			{"neg_prompt_pos_comp", "client_disconnect_without_usage", true, -5, 5},
+			{"pos_prompt_neg_comp", "client_disconnect_without_usage", true, 100, -1},
 			{"negative_observed", "client_disconnect_after_dispatch", true, -5, -1},
 			{"older_gateway_unobserved", "client_disconnect_without_usage", false, 100, 10},
 			{"older_gateway_after_dispatch", "client_disconnect_after_dispatch", false, 100, 0},

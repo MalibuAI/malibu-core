@@ -540,6 +540,10 @@ func promptTokenClassJSONMilli(raw []byte, w promptTokenClassWeights) (int64, bo
 // normalized chat JSON (message or delta), including structured tool calls,
 // thinking_blocks, and reasoning_details.
 func routedTextMetrics(raw []byte) (textBytes int64, tokenMilli int64) {
+	return routedTextMetricsWithWeights(raw, promptTokenUseBoundCloseWeights)
+}
+
+func routedTextMetricsWithWeights(raw []byte, w promptTokenClassWeights) (textBytes int64, tokenMilli int64) {
 	var v struct {
 		Choices []struct{ Message, Delta map[string]any }
 	}
@@ -549,17 +553,17 @@ func routedTextMetrics(raw []byte) (textBytes int64, tokenMilli int64) {
 			for k, x := range m {
 				if s, ok := x.(string); ok && k != "role" {
 					textBytes += int64(len(s))
-					tokenMilli += promptTokenClassTextMilli(s, promptTokenUseBoundCloseWeights)
+					tokenMilli += promptTokenClassTextMilli(s, w)
 				} else if k == "tool_calls" || k == "thinking_blocks" || k == "reasoning_details" {
 					b, err := json.Marshal(x)
 					if err != nil || len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte("[]")) {
 						continue
 					}
 					textBytes += int64(len(b))
-					if m, ok := promptTokenClassJSONMilli(b, promptTokenUseBoundCloseWeights); ok {
+					if m, ok := promptTokenClassJSONMilli(b, w); ok {
 						tokenMilli += m
 					} else {
-						tokenMilli += promptTokenClassTextMilli(string(b), promptTokenUseBoundCloseWeights)
+						tokenMilli += promptTokenClassTextMilli(string(b), w)
 					}
 				}
 			}
@@ -827,30 +831,56 @@ func sellerSettlement(promptTok, cachedTok, compTok, visualTok int64, useBound b
 // (hold clamps, ceiling rounding, cache rate at most the prompt rate). It
 // bases the provisional quote and, without a close response, the spend.
 func estimateRoutedGrossCredits(admit routedBillingAdmitResponse, promptTok, cachedTok, compTok int64, useBound, useBoundObserved bool, maxPrompt, maxOutput int64) int64 {
+	maxP, maxC := max(maxPrompt, 0), max(maxOutput, 0)
+	if admit.UnlimitedApplied || admit.FreeAccessApplied {
+		return 0
+	}
 	if useBound {
-		if !useBoundObserved || (promptTok <= 0 && compTok <= 0) {
+		if !useBoundObserved || (admit.Funding != "" && admit.Funding != "prepaid") {
 			return admit.BoundCredits
 		}
-		cachedTok = 0
+		clampedP := min(max(promptTok, 0), maxP)
+		clampedC := min(max(compTok, 0), maxC)
+		validObs := promptTok >= 0 && compTok >= 0 && (clampedP > 0 || (maxP <= 0 && clampedC > 0))
+		if !validObs {
+			return admit.BoundCredits
+		}
+		promptTok, compTok, cachedTok = clampedP, clampedC, 0
 	}
 	if admit.PromptRatePerMtok <= 0 || admit.CompletionRateMtok <= 0 || admit.GlobalMultiplierPPM <= 0 {
+		if useBound {
+			return admit.BoundCredits
+		}
 		return 0
 	}
 	// Per-count clamps to the hold bounds, as the Coordinator applies them.
-	promptTok, compTok = min(max(promptTok, 0), maxPrompt), min(max(compTok, 0), maxOutput)
+	promptTok, compTok = min(max(promptTok, 0), maxP), min(max(compTok, 0), maxC)
 	cachedTok = min(max(cachedTok, 0), promptTok)
 	cacheRate := admit.PromptCacheHitRatePerMtok
 	if cacheRate <= 0 || cacheRate > admit.PromptRatePerMtok {
 		cacheRate = admit.PromptRatePerMtok
 	}
-	n := new(big.Int).Mul(big.NewInt(promptTok-cachedTok), big.NewInt(admit.PromptRatePerMtok))
+	promptUnitRate := admit.PromptRatePerMtok
+	if useBound && useBoundObserved && admit.PromptCacheWritePPM > 1_000_000 && promptTok > 0 {
+		// Mirror Coordinator RoutedCacheWriteRate (ceil(promptRate * writePPM / 1_000_000)).
+		wr := new(big.Int).Mul(big.NewInt(admit.PromptRatePerMtok), big.NewInt(admit.PromptCacheWritePPM))
+		denom := big.NewInt(1_000_000)
+		wr.Add(wr, new(big.Int).Sub(denom, big.NewInt(1)))
+		wr.Quo(wr, denom)
+		if !wr.IsInt64() {
+			return admit.BoundCredits
+		}
+		promptUnitRate = wr.Int64()
+		cachedTok = 0
+	}
+	n := new(big.Int).Mul(big.NewInt(promptTok-cachedTok), big.NewInt(promptUnitRate))
 	n.Add(n, new(big.Int).Mul(big.NewInt(cachedTok), big.NewInt(cacheRate)))
 	n.Add(n, new(big.Int).Mul(big.NewInt(compTok), big.NewInt(admit.CompletionRateMtok)))
 	n.Mul(n, big.NewInt(admit.GlobalMultiplierPPM))
 	d := big.NewInt(1_000_000_000_000)
 	n.Add(n, new(big.Int).Sub(d, big.NewInt(1)))
 	n.Quo(n, d)
-	if !n.IsInt64() || (admit.BoundCredits > 0 && n.Int64() > admit.BoundCredits) {
+	if !n.IsInt64() || ((useBound || admit.BoundCredits > 0) && n.Int64() > admit.BoundCredits) {
 		return admit.BoundCredits
 	}
 	return n.Int64()

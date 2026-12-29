@@ -75,6 +75,7 @@ func (c *stripeAPIClient) RemoveRadarListItem(ctx context.Context, listID, value
 		return nil
 	}
 	const maxPages = 50
+	var toDelete []string
 	startingAfter := ""
 	for page := 0; page < maxPages; page++ {
 		q := url.Values{}
@@ -99,18 +100,20 @@ func (c *stripeAPIClient) RemoveRadarListItem(ctx context.Context, listID, value
 			return err
 		}
 		for _, it := range list.Data {
-			if it.Value != value || strings.TrimSpace(it.ID) == "" {
-				continue
-			}
-			apiErr, err := c.doUnlimited(ctx, http.MethodDelete, "/v1/radar/value_list_items/"+url.PathEscape(it.ID), nil, "", nil)
-			if apiErr != nil && apiErr.HTTPStatus == http.StatusNotFound {
-				continue
-			}
-			if err != nil {
-				return err
+			if id := strings.TrimSpace(it.ID); it.Value == value && id != "" {
+				toDelete = append(toDelete, id)
 			}
 		}
 		if !list.HasMore || len(list.Data) == 0 {
+			for _, id := range toDelete {
+				apiErr, err := c.doUnlimited(ctx, http.MethodDelete, "/v1/radar/value_list_items/"+url.PathEscape(id), nil, "", nil)
+				if apiErr != nil && apiErr.HTTPStatus == http.StatusNotFound {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		next := strings.TrimSpace(list.Data[len(list.Data)-1].ID)

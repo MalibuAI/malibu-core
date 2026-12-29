@@ -14,17 +14,22 @@ func TestRemoveRadarListItemPaginatesAndDeletes(t *testing.T) {
 	var mu sync.Mutex
 	var gotStartingAfter []string
 	var deleted []string
+	var page2AfterDelete bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			sa := r.URL.Query().Get("starting_after")
 			mu.Lock()
 			gotStartingAfter = append(gotStartingAfter, sa)
+			if sa != "" && len(deleted) > 0 {
+				page2AfterDelete = true
+			}
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			if sa == "" {
+				// Last item on page 1 matches value so deleting mid-loop would break starting_after.
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"data":     []map[string]string{{"id": "rsli_1", "value": "other"}},
+					"data":     []map[string]string{{"id": "rsli_0", "value": "other"}, {"id": "rsli_1", "value": "fp_target"}},
 					"has_more": true,
 				})
 				return
@@ -57,10 +62,13 @@ func TestRemoveRadarListItemPaginatesAndDeletes(t *testing.T) {
 	if err := c.RemoveRadarListItem(context.Background(), "rsl_123", "fp_target"); err != nil {
 		t.Fatalf("RemoveRadarListItem: %v", err)
 	}
+	if page2AfterDelete {
+		t.Fatal("must not delete items before pagination finishes")
+	}
 	if len(gotStartingAfter) != 2 || gotStartingAfter[0] != "" || gotStartingAfter[1] != "rsli_1" {
 		t.Fatalf("unexpected pagination cursors: %v", gotStartingAfter)
 	}
-	if len(deleted) != 2 || deleted[0] != "rsli_2" || deleted[1] != "rsli_3" {
+	if len(deleted) != 3 || deleted[0] != "rsli_1" || deleted[1] != "rsli_2" || deleted[2] != "rsli_3" {
 		t.Fatalf("unexpected deleted IDs: %v", deleted)
 	}
 }

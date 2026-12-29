@@ -367,6 +367,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureOAuthStateActionColumn(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureAccountIdentityProviderCreatedAtColumn(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureOAuthStateReturnToColumn(ctx); err != nil {
 		return err
 	}
@@ -1623,14 +1626,49 @@ func (s *Store) SetAccountPrivacyRequired(ctx context.Context, accountID string,
 	return nil
 }
 
+func (s *Store) ensureAccountIdentityProviderCreatedAtColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(account_identities)`)
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "provider_created_at_utc" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if hasCol {
+		return nil
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE account_identities ADD COLUMN provider_created_at_utc TEXT NULL`)
+	return err
+}
+
 func (s *Store) AddAccountIdentity(ctx context.Context, identity storage.AccountIdentity) error {
 	if identity.CreatedAt.IsZero() {
 		identity.CreatedAt = time.Now().UTC()
 	}
+	var providerCreated any
+	if identity.ProviderCreatedAt != nil && !identity.ProviderCreatedAt.IsZero() {
+		providerCreated = encodeTime(identity.ProviderCreatedAt.UTC())
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
-		VALUES(?, ?, ?, ?, ?)`,
-		identity.AccountID, identity.Provider, identity.ProviderUserID, identity.Email, encodeTime(identity.CreatedAt))
+		INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		identity.AccountID, identity.Provider, identity.ProviderUserID, identity.Email, providerCreated, encodeTime(identity.CreatedAt))
 	return err
 }
 
@@ -1638,20 +1676,27 @@ func (s *Store) AddAccountIdentity(ctx context.Context, identity storage.Account
 // one OAuth provider, or storage.ErrNotFound when none is linked.
 func (s *Store) LookupAccountIdentityByProvider(ctx context.Context, accountID, provider string) (storage.AccountIdentity, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT account_id, provider, provider_user_id, email, created_at
+		SELECT account_id, provider, provider_user_id, email, provider_created_at_utc, created_at
 		FROM account_identities
 		WHERE account_id = ? AND provider = ?
 		ORDER BY created_at, provider_user_id
 		LIMIT 1`, accountID, provider)
 	var identity storage.AccountIdentity
 	var created string
-	if err := row.Scan(&identity.AccountID, &identity.Provider, &identity.ProviderUserID, &identity.Email, &created); err != nil {
+	var providerCreated sql.NullString
+	if err := row.Scan(&identity.AccountID, &identity.Provider, &identity.ProviderUserID, &identity.Email, &providerCreated, &created); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.AccountIdentity{}, storage.ErrNotFound
 		}
 		return storage.AccountIdentity{}, err
 	}
 	identity.CreatedAt = decodeTime(created)
+	if providerCreated.Valid && strings.TrimSpace(providerCreated.String) != "" {
+		t := decodeTime(providerCreated.String)
+		if !t.IsZero() {
+			identity.ProviderCreatedAt = &t
+		}
+	}
 	return identity, nil
 }
 
@@ -1972,10 +2017,14 @@ func insertSignupAccountTx(ctx context.Context, tx signupExecer, account storage
 		account.AccountID, account.Status, account.QuotaClass, account.ConcurrencyClass, privacyRequired, created); err != nil {
 		return err
 	}
+	var providerCreated any
+	if identity.ProviderCreatedAt != nil && !identity.ProviderCreatedAt.IsZero() {
+		providerCreated = encodeTime(identity.ProviderCreatedAt.UTC())
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO account_identities(provider, provider_user_id, account_id, email, created_at)
-		VALUES(?, ?, ?, ?, ?)`,
-		identity.Provider, identity.ProviderUserID, identity.AccountID, identity.Email, encodeTime(identity.CreatedAt)); err != nil {
+		INSERT INTO account_identities(provider, provider_user_id, account_id, email, provider_created_at_utc, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		identity.Provider, identity.ProviderUserID, identity.AccountID, identity.Email, providerCreated, encodeTime(identity.CreatedAt)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `

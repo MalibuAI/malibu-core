@@ -38,6 +38,8 @@ type Store struct {
 	memberTiersPolicy atomic.Pointer[memberTiersPolicy]
 	// unlimitedCfg is unlimited_plan config; nil means the defaults.
 	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
+	// passCfg is pass_plan config; nil means the defaults (sales off).
+	passCfg atomic.Pointer[config.PassPlanConfig]
 	// freeAccessCfg is free_access config; nil means the defaults (off).
 	freeAccessCfg atomic.Pointer[config.FreeAccessConfig]
 	// freeAccessCapLoggedDay is the UTC day whose global free cap exhaustion

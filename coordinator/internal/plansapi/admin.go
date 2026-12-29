@@ -19,8 +19,11 @@ const AdminUnlimitedRevokePath = "/admin/plans/unlimited/revoke"
 type AdminDeps struct {
 	OperatorKey string
 	Store       *billing.Store
-	Logger      zerolog.Logger
-	Now         func() time.Time
+	// PassCard cancels live Stripe subscriptions on operator revocation for
+	// both Unlimited Plan and Malibu Pass (and handles Pass refunds/bans).
+	PassCard PassCard
+	Logger   zerolog.Logger
+	Now      func() time.Time
 }
 
 // AdminHandler serves AdminUnlimitedRevokePath.
@@ -109,8 +112,25 @@ func (h *AdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	stripeCanceled := false
+	if h.deps.PassCard != nil {
+		var sErr error
+		stripeCanceled, sErr = h.deps.PassCard.CancelUnlimitedAtStripe(r.Context(), req.AccountID)
+		if sErr != nil {
+			h.deps.Logger.Error().Err(sErr).Str("account_id", req.AccountID).Msg("unlimited plan revoked in ledger but stripe cancel failed")
+			writeError(w, http.StatusBadGateway, "api_error", "stripe_cancel_failed", "Revoked in ledger, but cancelling the Stripe subscription failed; retry or cancel in Stripe immediately to prevent rebilling")
+			return
+		}
+	}
 	h.deps.Logger.Info().Str("account_id", res.AccountID).Str("reason", req.Reason).
 		Int64("revoked_count", res.RevokedCount).Int64("restored_credits", res.RestoredCredits).
+		Bool("stripe_canceled", stripeCanceled).
 		Msg("unlimited plan revoked by operator")
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account_id":       res.AccountID,
+		"revoked_count":    res.RevokedCount,
+		"restored_credits": res.RestoredCredits,
+		"unlimited":        res.Unlimited,
+		"stripe_canceled":  stripeCanceled,
+	})
 }

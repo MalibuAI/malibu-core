@@ -33,6 +33,25 @@ func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, provid
 	return n > 0, err
 }
 
+// UpdateIdentityProviderCreatedAtIfEmpty stores the OAuth provider account
+// creation timestamp (UTC RFC3339) when not yet recorded. Existing rows stay
+// unchanged so a timestamp is never overwritten.
+func (s *Store) UpdateIdentityProviderCreatedAtIfEmpty(ctx context.Context, provider, providerUserID string, createdAt time.Time) (bool, error) {
+	if createdAt.IsZero() {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE account_identities SET provider_created_at_utc = ?
+		WHERE provider = ? AND provider_user_id = ?
+		  AND (provider_created_at_utc IS NULL OR provider_created_at_utc = '')`,
+		encodeTime(createdAt.UTC()), provider, providerUserID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // QuotaRefillCandidates returns the accounts eligible for the quota-refill
 // email on q.DayUTC. An account qualifies only if all of these hold:
 //

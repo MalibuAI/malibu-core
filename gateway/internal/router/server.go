@@ -138,6 +138,7 @@ type Server struct {
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
+	passRPMLimits            *requestRateLimiter
 	supportGrantLimits       *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
 	appAttest                *appAttestState
@@ -545,6 +546,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
+		passRPMLimits:            newRequestRateLimiter(),
 		supportGrantLimits:       newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
 		appAttest:                newAppAttestState(),

@@ -307,25 +307,44 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 		return
 	}
 	if errors.Is(err, storage.ErrNotFound) {
-		if flow.provider == "google" && auth.DeliverableEmail(identity.Email) {
+		if (flow.provider == "google" || flow.provider == "github") && auth.DeliverableEmail(identity.Email) {
 			if vs, ok := s.store.(verifiedAuthStore); ok {
 				ip, now := s.clientIP(r), s.now().UTC()
 				q := s.policy().Quotas
-				res, verr := vs.ResolveOrCreateVerifiedAccount(r.Context(), sqlite.VerifiedAccountRequest{
-					Provider:       "google",
-					ProviderUserID: identity.ProviderUserID,
-					Email:          identity.Email,
-					LinkByEmail:    true,
-					AccountID:      mustID("acct"),
-					SignupEventID:  mustID("signup"),
-					ClientIP:       ip,
-					WindowStart:    now.Add(-24 * time.Hour),
-					Caps: []storage.IssuanceCap{
+				var caps []storage.IssuanceCap
+				var rail string
+				if flow.provider == "github" {
+					rail = signupRailGitHub
+					caps = []storage.IssuanceCap{
+						{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
+						{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
+						{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
+					}
+				} else {
+					rail = signupRailGoogle
+					caps = []storage.IssuanceCap{
 						{Surface: storage.SignupSurfaceGoogleGlobal, Key: "all", Limit: q.GoogleSignupGlobalPerDay},
 						{Surface: storage.SignupSurfaceGoogle, Key: signupIPKey(ip), Limit: q.GoogleSignupAccountsPerIPPerDay},
 						{Surface: storage.SignupSurfaceGoogleSubnet, Key: signupSubnetKey(ip), Limit: q.GoogleSignupAccountsPerSubnetPerDay},
-					},
-					Now: now,
+					}
+				}
+				var providerCreatedAt *time.Time
+				if !identity.ProviderCreatedAt.IsZero() {
+					t := identity.ProviderCreatedAt.UTC()
+					providerCreatedAt = &t
+				}
+				res, verr := vs.ResolveOrCreateVerifiedAccount(r.Context(), sqlite.VerifiedAccountRequest{
+					Provider:          flow.provider,
+					ProviderUserID:    identity.ProviderUserID,
+					Email:             identity.Email,
+					ProviderCreatedAt: providerCreatedAt,
+					LinkByEmail:       true,
+					AccountID:         mustID("acct"),
+					SignupEventID:     mustID("signup"),
+					ClientIP:          ip,
+					WindowStart:       now.Add(-24 * time.Hour),
+					Caps:              caps,
+					Now:               now,
 				})
 				switch {
 				case verr == nil:
@@ -337,15 +356,15 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 					}
 					if res.LinkedExisting {
 						_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
-							EventID: mustID("audit"), RequestID: requestID(r), AccountID: res.Account.AccountID, Actor: "google_oauth",
-							Type: "account_linked_via_verified_email", Payload: `{"provider":"google"}`, CreatedAt: now,
+							EventID: mustID("audit"), RequestID: requestID(r), AccountID: res.Account.AccountID, Actor: flow.auditActor,
+							Type: "account_linked_via_verified_email", Payload: fmt.Sprintf(`{"provider":%q}`, flow.provider), CreatedAt: now,
 						})
 					}
 				case errors.Is(verr, storage.ErrQuotaExceeded):
 					s.redirectOAuthReturn(w, r, returnTo, "capacity_signup_closed")
 					return
 				case errors.Is(verr, storage.ErrRateLimit):
-					s.signupDenials.record(signupRailGoogle, now)
+					s.signupDenials.record(rail, now)
 					s.redirectOAuthReturn(w, r, returnTo, "signup_rate_limited")
 					return
 				case errors.Is(verr, storage.ErrAccountInactive):
@@ -618,8 +637,13 @@ func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, provi
 	}
 	accountID := mustID("acct")
 	account := storage.Account{AccountID: accountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}
+	var providerCreatedAt *time.Time
+	if !identity.ProviderCreatedAt.IsZero() {
+		t := identity.ProviderCreatedAt.UTC()
+		providerCreatedAt = &t
+	}
 	acctIdentity := storage.AccountIdentity{
-		AccountID: accountID, Provider: provider, ProviderUserID: identity.ProviderUserID, Email: identity.Email, CreatedAt: now,
+		AccountID: accountID, Provider: provider, ProviderUserID: identity.ProviderUserID, Email: identity.Email, CreatedAt: now, ProviderCreatedAt: providerCreatedAt,
 	}
 	signupEvent := storage.SignupEvent{
 		EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: provider, CreatedAt: now,

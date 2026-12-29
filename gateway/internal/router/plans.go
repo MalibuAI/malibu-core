@@ -57,10 +57,20 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	case "me":
 		method = http.MethodGet
 		rpmLimit = plansMeRateLimitRPM
+	case "pass/status":
+		method = http.MethodGet
+		rpmLimit = plansMeRateLimitRPM
 	case "subscribe", "cancel",
-		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate":
+		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate",
+		"pass/checkout", "pass/cancel", "pass/waitlist":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
+	case "pass/payg-fallback":
+		method = http.MethodPost
+		rpmLimit = plansMutateLimitRPM
+		if r.Method == http.MethodPut {
+			method = http.MethodPut
+		}
 	case "unlimited/busy-behavior":
 		// GET or PUT the account's Unlimited busy behavior.
 		method = http.MethodGet
@@ -77,6 +87,8 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		allow := method
 		if route == "unlimited/busy-behavior" {
 			allow = "GET, PUT"
+		} else if route == "pass/payg-fallback" {
+			allow = "POST, PUT"
 		}
 		w.Header().Set("Allow", allow)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -130,7 +142,25 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if route == "pass/checkout" {
+		if !s.passReputationGate(r.Context(), w, r, validation.AccountID, body) {
+			return
+		}
+	}
 	var extraHeaders map[string]string
+	if route == "pass/checkout" || route == "pass/waitlist" {
+		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
+			extraHeaders = map[string]string{plansBuyerEmailHeader: email}
+		}
+		if route == "pass/checkout" {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(s.clientIP(r))); err == nil && addr.Zone() == "" {
+				if extraHeaders == nil {
+					extraHeaders = map[string]string{}
+				}
+				extraHeaders[plansBuyerClientIPHeader] = addr.Unmap().String()
+			}
+		}
+	}
 	if route == "unlimited/checkout" {
 		if bodyHasPromoCode(body) && !s.promoGate(r.Context(), w, validation.AccountID) {
 			return

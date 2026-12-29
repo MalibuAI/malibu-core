@@ -224,7 +224,7 @@ func sellerRouteEligible(r *http.Request, modelCfg config.RouterBackendModelConf
 	if len(r.Header.Values(privacyClassHeader)) > 0 || sortMode == sortModePrivacy || trustTierFromContext(r.Context()) != trustTierStandard {
 		return false
 	}
-	if isTEERoutedModel(modelCfg) || modelCfg.FreeAccess || wholesale || admit.WholesaleApplied || admit.UnlimitedApplied || admit.FreeAccessApplied || hasVideo || nativeHints || hasLogprobs || admit.VideoPricingMode != "" {
+	if isTEERoutedModel(modelCfg) || modelCfg.FreeAccess || wholesale || admit.WholesaleApplied || admit.UnlimitedApplied || admit.PassApplied || admit.FreeAccessApplied || hasVideo || nativeHints || hasLogprobs || admit.VideoPricingMode != "" {
 		return false
 	}
 	return admit.Funding == "prepaid" && admit.PromoBoundCredits == 0 && !admit.StripeFunded
@@ -832,7 +832,7 @@ func sellerSettlement(promptTok, cachedTok, compTok, visualTok int64, useBound b
 // bases the provisional quote and, without a close response, the spend.
 func estimateRoutedGrossCredits(admit routedBillingAdmitResponse, promptTok, cachedTok, compTok int64, useBound, useBoundObserved bool, maxPrompt, maxOutput int64) int64 {
 	maxP, maxC := max(maxPrompt, 0), max(maxOutput, 0)
-	if admit.UnlimitedApplied || admit.FreeAccessApplied {
+	if admit.UnlimitedApplied || admit.PassApplied || admit.FreeAccessApplied {
 		return 0
 	}
 	if useBound {

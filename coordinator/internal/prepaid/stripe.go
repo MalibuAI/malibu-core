@@ -1087,6 +1087,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return
 		}
+		if res := s.handlePassRefundOrDispute(r.Context(), event.ID, event.Type, obj.PaymentIntent, ""); res.handled {
+			writeUnlimitedEventResult(w, res)
+			return
+		}
 		// A subscription payment goes to the Unlimited ledger; any other
 		// payment stays on the PAYG path below.
 		if res := s.handleUnlimitedRefundOrDispute(r.Context(), event.ID, event.Type, obj.PaymentIntent, "", 0); res.handled {
@@ -1127,6 +1131,11 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.ToLower(obj.Currency) != "usd" || strings.TrimSpace(obj.ID) == "" || strings.TrimSpace(obj.PaymentIntent) == "" || obj.Amount <= 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		if res := s.handlePassRefundOrDispute(r.Context(), event.ID, event.Type, obj.PaymentIntent, obj.ID); res.handled {
+			s.reportCardHolds(r.Context())
+			writeUnlimitedEventResult(w, res)
 			return
 		}
 		if res := s.handleUnlimitedRefundOrDispute(r.Context(), event.ID, event.Type, obj.PaymentIntent, obj.ID, obj.Amount*10_000); res.handled {
@@ -1251,13 +1260,17 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		case "invoice.created":
 			res = s.handleUnlimitedInvoiceCreated(r.Context(), event.ID, obj.ID)
 		case "invoice.paid":
-			res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
+			if res = s.handlePassInvoicePaid(r.Context(), event.ID, obj.ID); !res.handled {
+				res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
+			}
 		case "invoice.payment_failed":
 			res = s.handleUnlimitedInvoiceFailed(r.Context(), event.ID, obj.ID, eventCreatedMs)
 		default:
-			isCancelTransition := eventSignalsCancelTransition(event.Type, event.Data.Object, event.Data.PreviousAttributes)
-			snap := parseUnlimitedSubEventSnapshot(event.Data.Object)
-			res = s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.ID, "", eventCreatedMs, isCancelTransition, snap)
+			if res = s.handlePassSubscriptionEvent(r.Context(), event.ID, obj.ID); !res.handled {
+				isCancelTransition := eventSignalsCancelTransition(event.Type, event.Data.Object, event.Data.PreviousAttributes)
+				snap := parseUnlimitedSubEventSnapshot(event.Data.Object)
+				res = s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.ID, "", eventCreatedMs, isCancelTransition, snap)
+			}
 		}
 		if res.handled {
 			writeUnlimitedEventResult(w, res)

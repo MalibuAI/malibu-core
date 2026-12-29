@@ -154,11 +154,12 @@ func freeAccessEntitledTx(ctx context.Context, q allowanceDB, accountID string, 
 	} else if active {
 		return true, nil
 	}
-	_, active, _, err := currentUnlimitedPeriodTx(ctx, q, accountID, now.UTC().UnixMilli())
-	if err != nil {
+	if _, active, _, err := currentUnlimitedPeriodTx(ctx, q, accountID, now.UTC().UnixMilli()); err != nil {
 		return false, err
+	} else if active {
+		return true, nil
 	}
-	return active, nil
+	return HasActivePassPeriodTx(ctx, q, accountID, now.UTC().UnixMilli())
 }
 
 // resolveFreeAccessTierTx returns the account's highest entitled tier in
@@ -186,6 +187,11 @@ func resolveFreeAccessTierTx(ctx context.Context, q allowanceDB, tiers config.Fr
 		return config.FreeAccessTierProPlus, true, nil
 	}
 	if hasEntryPaid {
+		return config.FreeAccessTierEntryPaid, true, nil
+	}
+	if activePass, err := HasActivePassPeriodTx(ctx, q, accountID, now.UTC().UnixMilli()); err != nil {
+		return "", false, err
+	} else if activePass {
 		return config.FreeAccessTierEntryPaid, true, nil
 	}
 	if paidCredits >= tiers.EntryPaidMinDepositCredits {

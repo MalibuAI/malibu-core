@@ -19,9 +19,10 @@ import (
 var ErrForbiddenScope = errors.New("oauth scope forbidden")
 
 type OAuthIdentity struct {
-	ProviderUserID string
-	Email          string
-	Scopes         []string
+	ProviderUserID    string
+	Email             string
+	Scopes            []string
+	ProviderCreatedAt time.Time
 }
 
 type OAuthProvider interface {
@@ -95,8 +96,9 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		return OAuthIdentity{}, fmt.Errorf("github user status %d", userResp.StatusCode)
 	}
 	var user struct {
-		ID    int64  `json:"id"`
-		Email string `json:"email"`
+		ID        int64     `json:"id"`
+		Email     string    `json:"email"`
+		CreatedAt time.Time `json:"created_at"`
 	}
 	if err := json.NewDecoder(userResp.Body).Decode(&user); err != nil {
 		return OAuthIdentity{}, err
@@ -111,7 +113,12 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		// sign-in goes on.
 		email = p.verifiedEmail(ctx, tokenResp.AccessToken)
 	}
-	return OAuthIdentity{ProviderUserID: fmt.Sprintf("%d", user.ID), Email: email, Scopes: scopes}, nil
+	return OAuthIdentity{
+		ProviderUserID:    fmt.Sprintf("%d", user.ID),
+		Email:             email,
+		Scopes:            scopes,
+		ProviderCreatedAt: user.CreatedAt.UTC(),
+	}, nil
 }
 
 // githubNoreplySuffix ends GitHub's private commit-email aliases, which never

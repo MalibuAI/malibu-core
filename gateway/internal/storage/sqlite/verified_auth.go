@@ -13,12 +13,13 @@ import (
 
 // VerifiedAccountRequest describes an atomic lookup, verified-email link, or
 // new-account creation for providers in the shared verified-email group
-// (google, apple, email). GitHub is intentionally excluded and stays isolated.
+// (google, apple, email, and github with verified deliverable email).
 type VerifiedAccountRequest struct {
-	Provider       string
-	ProviderUserID string
-	Email          string
-	LinkByEmail    bool
+	Provider          string
+	ProviderUserID    string
+	Email             string
+	ProviderCreatedAt *time.Time
+	LinkByEmail       bool
 	AccountID      string
 	SignupEventID  string
 	ClientIP       string
@@ -232,8 +233,8 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 		return VerifiedAccountResult{}, err
 	}
 
-	// 2. Symmetric verified-email link across ('google', 'apple', 'email').
-	// Scan ALL matching accounts in those three providers (including accounts
+	// 2. Symmetric verified-email link across ('google', 'apple', 'email', 'github').
+	// Scan ALL matching accounts in those providers (including accounts
 	// that already hold req.Provider) so a suspended/blocked account can never
 	// be bypassed by signing in with another identity sharing the same email.
 	if req.LinkByEmail && email != "" && !emailPrivate {
@@ -250,7 +251,7 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 					SELECT a.account_id, a.status, a.quota_class, a.concurrency_class, a.privacy_required, a.created_at, i.provider, i.email
 					FROM account_identities i
 					JOIN accounts a ON a.account_id = i.account_id
-					WHERE i.provider IN ('google', 'apple', 'email')
+					WHERE i.provider IN ('google', 'apple', 'email', 'github')
 					  AND i.email <> ''
 					  AND lower(i.email) LIKE ?`, "%@"+domain)
 				if err != nil {
@@ -302,10 +303,14 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 			}
 			if len(candidates) == 1 {
 				target := candidates[0]
+				var providerCreated any
+				if req.ProviderCreatedAt != nil && !req.ProviderCreatedAt.IsZero() {
+					providerCreated = encodeTime(req.ProviderCreatedAt.UTC())
+				}
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
-					VALUES(?, ?, ?, ?, ?)`,
-					target.AccountID, req.Provider, req.ProviderUserID, email, encodeTime(now)); err != nil {
+					INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, created_at)
+					VALUES(?, ?, ?, ?, ?, ?)`,
+					target.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, encodeTime(now)); err != nil {
 					return VerifiedAccountResult{}, err
 				}
 				return VerifiedAccountResult{Account: target, LinkedExisting: true, Email: email}, nil
@@ -339,10 +344,14 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 		acct.AccountID, acct.Status, acct.QuotaClass, acct.ConcurrencyClass, 0, encodeTime(now)); err != nil {
 		return VerifiedAccountResult{}, err
 	}
+	var providerCreated any
+	if req.ProviderCreatedAt != nil && !req.ProviderCreatedAt.IsZero() {
+		providerCreated = encodeTime(req.ProviderCreatedAt.UTC())
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
-		VALUES(?, ?, ?, ?, ?)`,
-		acct.AccountID, req.Provider, req.ProviderUserID, email, encodeTime(now)); err != nil {
+		INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		acct.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, encodeTime(now)); err != nil {
 		return VerifiedAccountResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `

@@ -273,22 +273,59 @@ func (inv stripeInvoice) chargeDisputed() bool {
 	return ch.Disputed
 }
 
-// cardFingerprint reads the expanded charge's card fingerprint.
-func (inv stripeInvoice) cardFingerprint() string {
+// stripeCardDetails holds card telemetry decoded from an expanded Stripe charge.
+type stripeCardDetails struct {
+	Fingerprint string
+	Funding     string
+	WalletType  string
+	IIN         string
+	Issuer      string
+	Country     string
+	Brand       string
+}
+
+// cardDetails reads expanded payment_method_details.card telemetry.
+func (inv stripeInvoice) cardDetails() stripeCardDetails {
 	var ch struct {
 		PaymentMethodDetails struct {
 			Card struct {
 				Fingerprint string `json:"fingerprint"`
+				Funding     string `json:"funding"`
+				IIN         string `json:"iin"`
+				Issuer      string `json:"issuer"`
+				Country     string `json:"country"`
+				Brand       string `json:"brand"`
+				Wallet      *struct {
+					Type string `json:"type"`
+				} `json:"wallet"`
 			} `json:"card"`
 		} `json:"payment_method_details"`
 	}
 	if len(inv.Charge) == 0 || inv.Charge[0] != '{' {
-		return ""
+		return stripeCardDetails{}
 	}
 	if err := json.Unmarshal(inv.Charge, &ch); err != nil {
-		return ""
+		return stripeCardDetails{}
 	}
-	return strings.TrimSpace(ch.PaymentMethodDetails.Card.Fingerprint)
+	c := ch.PaymentMethodDetails.Card
+	walletType := ""
+	if c.Wallet != nil {
+		walletType = strings.TrimSpace(c.Wallet.Type)
+	}
+	return stripeCardDetails{
+		Fingerprint: strings.TrimSpace(c.Fingerprint),
+		Funding:     strings.TrimSpace(c.Funding),
+		WalletType:  walletType,
+		IIN:         strings.TrimSpace(c.IIN),
+		Issuer:      strings.TrimSpace(c.Issuer),
+		Country:     strings.TrimSpace(c.Country),
+		Brand:       strings.TrimSpace(c.Brand),
+	}
+}
+
+// cardFingerprint reads the expanded charge's card fingerprint.
+func (inv stripeInvoice) cardFingerprint() string {
+	return inv.cardDetails().Fingerprint
 }
 
 // recurringLine returns the invoice's non-proration line for the recurring
@@ -488,16 +525,25 @@ func (c *stripeAPIClient) UpdateSubscriptionSeats(ctx context.Context, id, itemI
 // refundReasonNoEntitlement: the invoice granted no plan period.
 const refundReasonNoEntitlement = "no_entitlement"
 
-// RefundPaymentIntent refunds a payment in full; product and reason label the
-// refund at Stripe, and idempotencyKey makes a redelivered webhook issue the
-// same refund.
-func (c *stripeAPIClient) RefundPaymentIntent(ctx context.Context, pi, product, reason, idempotencyKey string) error {
+// RefundPaymentIntentAmount refunds amountCents (or full when amountCents <= 0)
+// on a payment intent.
+func (c *stripeAPIClient) RefundPaymentIntentAmount(ctx context.Context, pi string, amountCents int64, product, reason, idempotencyKey string) error {
 	form := url.Values{}
 	form.Set("payment_intent", pi)
+	if amountCents > 0 {
+		form.Set("amount", strconv.FormatInt(amountCents, 10))
+	}
 	form.Set("metadata[malibu_product]", product)
 	form.Set("metadata[reason]", reason)
 	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/refunds", form, idempotencyKey, nil)
 	return err
+}
+
+// RefundPaymentIntent refunds a payment in full; product and reason label the
+// refund at Stripe, and idempotencyKey makes a redelivered webhook issue the
+// same refund.
+func (c *stripeAPIClient) RefundPaymentIntent(ctx context.Context, pi, product, reason, idempotencyKey string) error {
+	return c.RefundPaymentIntentAmount(ctx, pi, 0, product, reason, idempotencyKey)
 }
 
 func (c *stripeAPIClient) CreateBillingPortalSession(ctx context.Context, customerID, configurationID, returnURL string) (string, error) {

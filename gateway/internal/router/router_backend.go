@@ -1392,6 +1392,11 @@ type routedBillingAdmitResponse struct {
 	// UnlimitedApplied marks a zero-bound Unlimited Plan hold (SPEC-005
 	// Appendix I); unlimited_plan.go applies its gateway rules.
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// PassApplied marks a zero-bound Malibu Pass hold; pass_plan.go applies
+	// its traffic class and replica-safe RPM limit.
+	PassApplied bool   `json:"pass_applied,omitempty"`
+	PassTier    string `json:"pass_tier,omitempty"`
+	PassRPM     int    `json:"pass_rpm_limit,omitempty"`
 	// UnlimitedAgents is the subscription's agent count on an Unlimited
 	// admit (0 from an older coordinator defaults to 1 legacy seat =
 	// unlimitedSlotsPerSeat, i.e. 5 concurrent slots).
@@ -4031,6 +4036,8 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	req.Header.Set("Content-Type", "application/json")
 	if isUnlimitedTrafficClass(ctx) {
 		req.Header.Set(trafficClassHeader, trafficClassUnlimited)
+	} else if isPassTrafficClass(ctx) {
+		req.Header.Set(trafficClassHeader, trafficClassPass)
 	}
 	if ref := freeAccessAccountRefFrom(ctx); ref != "" && isRelayBaseURL(target.baseURL) {
 		req.Header.Set(freeAccessAccountRefHeader, ref)
@@ -5178,6 +5185,19 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		defer releaseGlobalModel()
 		r = r.WithContext(withUnlimitedTrafficClass(r.Context()))
 	} else {
+		if admitResp.PassApplied {
+			if perReplica := passPerReplicaRPMLimit(admitResp.PassRPM, s.cfg.RouterBackend.PassReplicaCount); perReplica > 0 && s.passRPMLimits != nil {
+				decision := s.passRPMLimits.allowPerMinute(subject.AccountID, perReplica, s.now())
+				if !decision.Admitted {
+					releaseSlot()
+					closeHold(0, 0, 0, false, "pass_rpm_exceeded")
+					w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+					writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", "pass_rpm_exceeded", "Pass requests per minute limit exceeded. Please retry shortly.")
+					return true
+				}
+			}
+			r = r.WithContext(withPassTrafficClass(r.Context()))
+		}
 		// A PAYG overflow admit is an ordinary billed request, but the
 		// account stays entitled to the plan on the model: keep the
 		// positive mark so its next covered requests still probe admission.

@@ -254,6 +254,7 @@ type Config struct {
 	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
+	PassPlan                     PassPlanConfig               `yaml:"pass_plan"`
 	MemberTiers                  MemberTiersConfig            `yaml:"member_tiers"`
 	Partners                     PartnersConfig               `yaml:"partners"`
 	FreeAccess                   FreeAccessConfig             `yaml:"free_access"`
@@ -2778,6 +2779,7 @@ func Default() Config {
 		StakeAllowance: DefaultStakeAllowanceConfig(),
 		Affiliate:      DefaultAffiliateConfig(),
 		UnlimitedPlan:  DefaultUnlimitedPlanConfig(),
+		PassPlan:       DefaultPassPlanConfig(),
 		FreeAccess:     DefaultFreeAccessConfig(),
 		SellerLedger:   DefaultSellerLedgerConfig(),
 		RoutedBilling:  DefaultRoutedBillingConfig(),
@@ -4351,6 +4353,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateUnlimitedPlan(); err != nil {
+		return err
+	}
+	if err := c.validatePassPlan(); err != nil {
 		return err
 	}
 	if err := c.validateFreeAccess(); err != nil {

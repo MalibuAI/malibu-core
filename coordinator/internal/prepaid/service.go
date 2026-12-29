@@ -195,6 +195,8 @@ type Service struct {
 	// trialCardsRetryAt, before which no pass runs after a failure.
 	trialCards          sync.Mutex
 	trialCardsRetryAt   time.Time
+	passRadarSync       sync.Mutex
+	passCheckoutLimiter passCheckoutRateLimiter
 	background          sync.WaitGroup
 	cardHoldReport      sync.Mutex
 	cardHoldsReportedAt time.Time
@@ -384,6 +386,7 @@ func (s *Service) tick(ctx context.Context) {
 	if ss, ok := s.store.(StripeStore); ok && s.stripeOpen() {
 		s.startCardLookups(ctx, ss)
 		s.startTrialCardListing(ctx)
+		s.startPassCardRadarSync(ctx)
 		s.reconcileAutoRecharges(ctx, ss)
 	}
 	if cs, ok := s.store.(AccountClosureStore); ok {

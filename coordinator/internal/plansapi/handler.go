@@ -43,9 +43,11 @@ type Deps struct {
 	Store               *billing.Store
 	// Card manages Unlimited card subscriptions in Stripe; nil turns the
 	// unlimited/checkout, cancel, resume, seats and portal routes off (503).
-	Card   UnlimitedCard
-	Logger zerolog.Logger
-	Now    func() time.Time
+	Card UnlimitedCard
+	// PassCard manages Malibu Pass card subscriptions in Stripe.
+	PassCard PassCard
+	Logger   zerolog.Logger
+	Now      func() time.Time
 }
 
 // Handler serves /internal/plans/*.
@@ -122,6 +124,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.serveUnlimited(w, r, sub)
 			return
 		}
+		if sub, ok := strings.CutPrefix(route, "pass/"); ok {
+			h.servePass(w, r, sub)
+			return
+		}
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
 }
@@ -152,6 +158,12 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	if member := h.deps.Store.MemberTiersCatalog(); member != nil {
 		body["member_tiers"] = member
 	}
+	passEntry, passErr := h.deps.Store.PassPlanCatalogEntry(r.Context(), h.deps.Now())
+	if passErr != nil {
+		h.deps.Logger.Warn().Err(passErr).Msg("pass plan catalog lookup failed; reporting sold out")
+		passEntry = h.deps.Store.PassPlanCatalogStaticEntry()
+	}
+	body["pass"] = passEntry
 	writeJSON(w, http.StatusOK, body)
 }
 

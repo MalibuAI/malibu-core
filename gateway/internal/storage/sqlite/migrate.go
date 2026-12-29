@@ -523,6 +523,7 @@ CREATE TABLE IF NOT EXISTS account_identities (
 	provider TEXT NOT NULL,
 	provider_user_id TEXT NOT NULL,
 	email TEXT NOT NULL DEFAULT '',
+	provider_created_at_utc TEXT NULL,
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (provider, provider_user_id)
 );

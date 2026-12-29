@@ -496,7 +496,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "ac922d1e4f9b05981285fd0377a32342c80978c68f6102d1776168a3072cacbc"
+PROD_CANONICAL_SHA256 = "b3a5d2b486ada66b584d570f36e13e776dcd04f0a82149a630d36d697b784fa1"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1961,7 +1961,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "776d0e95c7463d889bd83349429373d13df1715d601471d942c801b7fc479734"
+STANDBY_CANONICAL_SHA256 = "9d73a8c45f12cd414f22c1c73f5c19b4f8a3183a97e297638a0360ea71120ae0"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -3027,7 +3027,7 @@ def check_prod(
             errors.append(f"docker-compose.prod.yaml: gateway_yaml template missing {required_gw!r}")
 
     # SPEC-056: parse gateway_yaml strictly (rejecting duplicate keys and nested
-    # decoys) and enforce enabled seller_marketplace + isolated egress proxy.
+    # decoys) and enforce disabled seller_marketplace.
     sanitized_gw = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", gw_tmpl, flags=re.MULTILINE)
     sanitized_gw = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized_gw)
     try:
@@ -3036,45 +3036,7 @@ def check_prod(
         errors.append(f"docker-compose.prod.yaml: gateway_yaml template invalid YAML: {exc}")
         gw_cfg = None
     if isinstance(gw_cfg, dict):
-        sm_cfg = gw_cfg.get("seller_marketplace")
-        if not isinstance(sm_cfg, dict):
-            errors.append("docker-compose.prod.yaml: gateway_yaml template missing 'seller_marketplace:'")
-        else:
-            if sm_cfg.get("enabled") is not True:
-                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'enabled: true'")
-            if sm_cfg.get("db_path") != "/var/lib/malibu-gateway/seller-market.db":
-                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'db_path: /var/lib/malibu-gateway/seller-market.db'")
-            if sm_cfg.get("proxy_url") != "env:MALIBU_SELLER_EGRESS_PROXY_URL":
-                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL'")
-            if "allow_shared_egress" in sm_cfg and sm_cfg.get("allow_shared_egress") is not False:
-                errors.append("docker-compose.prod.yaml: seller_marketplace must not set allow_shared_egress: true")
-            # SPEC-056-R006 item 7: prod TEE compose must set self_serve explicitly
-            # (false during partner-only mode, or true under the open-beta override).
-            if not isinstance(sm_cfg.get("self_serve"), bool):
-                errors.append("docker-compose.prod.yaml: seller_marketplace must set 'self_serve' to an explicit boolean (SPEC-056-R006 item 7)")
-            # SPEC-056-R006 item 7 / R007: self_serve true needs explicit
-            # positive open-track ceilings for new and established.
-            if sm_cfg.get("self_serve") is True:
-                ceil = sm_cfg.get("open_daily_ceiling_usd")
-                for lvl in ("new", "established"):
-                    v = ceil.get(lvl) if isinstance(ceil, dict) else None
-                    if isinstance(v, bool) or not isinstance(v, (int, float)) or not v >= 1:
-                        errors.append(f"docker-compose.prod.yaml: seller_marketplace.self_serve true requires open_daily_ceiling_usd.{lvl} >= 1 (SPEC-056-R006 item 7)")
-            if sm_cfg.get("partner_accounts") != "env:MALIBU_SELLER_PARTNER_ACCOUNTS":
-                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS'")
-
-        def _has_nested_seller_marketplace(node: Any) -> bool:
-            if isinstance(node, dict):
-                for k, v in node.items():
-                    if k == "seller_marketplace" or _has_nested_seller_marketplace(v):
-                        return True
-            elif isinstance(node, list):
-                return any(_has_nested_seller_marketplace(item) for item in node)
-            return False
-
-        for top_k, top_v in gw_cfg.items():
-            if top_k != "seller_marketplace" and _has_nested_seller_marketplace(top_v):
-                errors.append(f"docker-compose.prod.yaml: nested seller_marketplace not allowed under {top_k!r}")
+        errors += _check_disabled_seller_marketplace("docker-compose.prod.yaml", gw_cfg)
 
         errors += _check_admin_keys_block("docker-compose.prod.yaml", gw_cfg)
         if _dig(gw_cfg, ("support", "grant_token")) != "env:MALIBU_SUPPORT_GRANT_TOKEN":
@@ -3170,10 +3132,6 @@ def check_prod(
                       "anywhere but http://127.0.0.1:18443")
 
     gateway_only_env_names = (
-        "MALIBU_SELLER_VAULT_KEK",
-        "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
-        "MALIBU_SELLER_EGRESS_PROXY_URL",
-        "MALIBU_SELLER_PARTNER_ACCOUNTS",
         "GOOGLE_OAUTH_CLIENT_ID",
         "GOOGLE_OAUTH_CLIENT_SECRET",
         "MALIBU_SUPPORT_WEBHOOK_URL",
@@ -3195,6 +3153,116 @@ def check_prod(
         for env_name in gateway_only_env_names:
             if env_name in other_env:
                 errors.append(f"docker-compose.prod.yaml: {other_name}: must not receive {env_name}")
+    errors += _check_seller_env_absent("docker-compose.prod.yaml", services, gw_cfg)
+    errors += _check_retire_databases_env("docker-compose.prod.yaml", services)
+    return errors
+
+
+# Retired seller marketplace env vars: while seller_marketplace.enabled is
+# false, no service or gateway_yaml template entry may reference them.
+DISABLED_SELLER_ENV_NAMES = (
+    "MALIBU_SELLER_VAULT_KEK",
+    "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
+    "MALIBU_SELLER_EGRESS_PROXY_URL",
+    "MALIBU_SELLER_PARTNER_ACCOUNTS",
+)
+RETIRE_DATABASES_ENV_NAME = "MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES"
+REPLICA_DB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+TEMPLATE_ENV_KEYS = {"GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE", "OPS_CADDYFILE_TEMPLATE"}
+
+
+def _has_nested_seller_marketplace(node: Any) -> bool:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "seller_marketplace" or _has_nested_seller_marketplace(v):
+                return True
+    elif isinstance(node, list):
+        return any(_has_nested_seller_marketplace(item) for item in node)
+    return False
+
+
+def _check_disabled_seller_marketplace(label: str, gw_cfg: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    sm_cfg = gw_cfg.get("seller_marketplace")
+    if not isinstance(sm_cfg, dict):
+        errors.append(f"{label}: gateway_yaml template missing 'seller_marketplace:'")
+    else:
+        if sm_cfg.get("enabled") is not False:
+            errors.append(f"{label}: seller_marketplace must include 'enabled: false'")
+        if "allow_shared_egress" in sm_cfg and sm_cfg.get("allow_shared_egress") is not False:
+            errors.append(f"{label}: seller_marketplace must not set allow_shared_egress: true")
+        if sm_cfg.get("self_serve") is True:
+            errors.append(f"{label}: seller_marketplace must not set self_serve: true while disabled")
+        for forbidden_key in ("proxy_url", "partner_accounts"):
+            if forbidden_key in sm_cfg:
+                errors.append(f"{label}: seller_marketplace must not set {forbidden_key} while disabled")
+    for top_k, top_v in gw_cfg.items():
+        if top_k != "seller_marketplace" and _has_nested_seller_marketplace(top_v):
+            errors.append(f"{label}: nested seller_marketplace not allowed under {top_k!r}")
+    return errors
+
+
+def _check_seller_env_absent(label: str, services: dict[str, Any], gw_cfg: dict[str, Any] | None) -> list[str]:
+    errors: list[str] = []
+    for svc_name, svc in services.items():
+        svc_env = _env(svc)
+        for env_name in DISABLED_SELLER_ENV_NAMES:
+            if env_name in svc_env:
+                errors.append(f"{label}: {svc_name}: must not receive {env_name} while seller_marketplace.enabled is false")
+        for key, value in svc_env.items():
+            if key in TEMPLATE_ENV_KEYS or key in DISABLED_SELLER_ENV_NAMES:
+                continue
+            for env_name in DISABLED_SELLER_ENV_NAMES:
+                if re.search(rf"\b{re.escape(env_name)}\b", value):
+                    errors.append(
+                        f"{label}: {svc_name}: environment {key} must not reference {env_name} while seller_marketplace.enabled is false"
+                    )
+    if isinstance(gw_cfg, dict):
+        for s in _parsed_strings(gw_cfg):
+            for env_name in DISABLED_SELLER_ENV_NAMES:
+                if re.search(rf"\b{re.escape(env_name)}\b", s):
+                    errors.append(
+                        f"{label}: gateway_yaml must not reference {env_name} while seller_marketplace.enabled is false"
+                    )
+    return errors
+
+
+def _check_retire_databases_env(label: str, services: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    for other_name, other_svc in services.items():
+        if other_name == "gateway":
+            continue
+        if RETIRE_DATABASES_ENV_NAME in _env(other_svc):
+            errors.append(f"{label}: {other_name}: must not receive {RETIRE_DATABASES_ENV_NAME}")
+    gw_svc = services.get("gateway")
+    if not isinstance(gw_svc, dict):
+        return errors
+    gw_raw_env = gw_svc.get("environment")
+    if isinstance(gw_raw_env, dict) and RETIRE_DATABASES_ENV_NAME in gw_raw_env:
+        raw_val = gw_raw_env[RETIRE_DATABASES_ENV_NAME]
+        if not isinstance(raw_val, str):
+            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must be a string")
+            return errors
+    gw_env = _env(gw_svc)
+    if RETIRE_DATABASES_ENV_NAME not in gw_env:
+        return errors
+    raw = gw_env[RETIRE_DATABASES_ENV_NAME]
+    if not raw.strip():
+        errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must not be empty")
+        return errors
+    seen: set[str] = set()
+    for part in raw.split(","):
+        name = part.strip()
+        if not name:
+            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} contains an empty database name")
+        elif not REPLICA_DB_NAME_RE.fullmatch(name):
+            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} invalid database name {name!r}")
+        elif name == "gateway":
+            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must not contain 'gateway'")
+        elif name in seen:
+            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} contains duplicate database name {name!r}")
+        else:
+            seen.add(name)
     return errors
 
 
@@ -3542,10 +3610,6 @@ def check_standby(
     if re.search(r"(?:^|\{)\s*path\s+[^}\n]*\*", st_cf_nc, re.M):
         errors.append("docker-compose.standby.yaml: caddyfile must not use wildcard path globs")
     gateway_only_env_names = (
-        "MALIBU_SELLER_VAULT_KEK",
-        "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
-        "MALIBU_SELLER_EGRESS_PROXY_URL",
-        "MALIBU_SELLER_PARTNER_ACCOUNTS",
         "GOOGLE_OAUTH_CLIENT_ID",
         "GOOGLE_OAUTH_CLIENT_SECRET",
         "MALIBU_SUPPORT_WEBHOOK_URL",
@@ -3566,6 +3630,13 @@ def check_standby(
         for env_name in gateway_only_env_names:
             if env_name in other_env:
                 errors.append(f"docker-compose.standby.yaml: {other_name}: must not receive {env_name}")
+    st_tmpl = (standby_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
+    st_cfg, s_errs = _extract_gw_template_cfg(st_tmpl, "docker-compose.standby.yaml")
+    errors += s_errs
+    if isinstance(st_cfg, dict):
+        errors += _check_disabled_seller_marketplace("docker-compose.standby.yaml", st_cfg)
+    errors += _check_seller_env_absent("docker-compose.standby.yaml", services, st_cfg)
+    errors += _check_retire_databases_env("docker-compose.standby.yaml", services)
     # Seller-config, storage, and shared volume parity with prod.
     if isinstance(prod_compose, dict):
         prod_vols = prod_compose.get("volumes") or {}
@@ -3574,10 +3645,8 @@ def check_standby(
                 if st_vols.get(shared_vol) != prod_vols.get(shared_vol):
                     errors.append(f"docker-compose.standby.yaml: volumes.{shared_vol} must match docker-compose.prod.yaml")
         prod_tmpl = (prod_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
-        st_tmpl = (standby_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
         prod_cfg, p_errs = _extract_gw_template_cfg(prod_tmpl, "docker-compose.prod.yaml")
-        st_cfg, s_errs = _extract_gw_template_cfg(st_tmpl, "docker-compose.standby.yaml")
-        errors += p_errs + s_errs
+        errors += p_errs
         if prod_cfg and st_cfg:
             if st_cfg.get("listen") != {"bind_address": STANDBY_NETNS_IP, "port": GATEWAY_PORT}:
                 errors.append(f"docker-compose.standby.yaml: gateway_yaml.listen must be {{bind_address: {STANDBY_NETNS_IP}, port: {GATEWAY_PORT}}}")

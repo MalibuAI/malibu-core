@@ -24,8 +24,9 @@
 #     recreates through peer-key-init -> gateway; after a full CVM reboot or
 #     simultaneous netns+gateway stop, re-run `docker compose up` to repopulate
 #     the tmpfs seed).
-#   - Replicates gateway.db, seller-market.db, and C1 Caddy TLS storage from
-#     the primary over peer mTLS.
+#   - Replicates gateway.db and C1 Caddy TLS storage from the primary over
+#     peer mTLS (seller-market.db is retired via
+#     MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES).
 
 name: malibu-tee-standby
 
@@ -112,16 +113,7 @@ x-malibu-templates:
         - https://www.malibu.tech
 
     seller_marketplace:
-      enabled: true
-      db_path: /var/lib/malibu-gateway/seller-market.db
-      proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
-      self_serve: false
-      partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS
-      max_discount_percent: 95
-      open_daily_ceiling_usd:
-        new: 25
-        established: 150
-        trusted: 0
+      enabled: false
 
     notifications:
       enabled: true
@@ -459,6 +451,7 @@ services:
       MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.251.3:9443"
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS: "30"
+      MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES: "seller"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?required}
       GATEWAY_REPLICATION_KEY: ${GATEWAY_REPLICATION_KEY:?required}
@@ -483,10 +476,6 @@ services:
       MALIBU_EMAIL_UNSUBSCRIBE_SECRET: ${MALIBU_EMAIL_UNSUBSCRIBE_SECRET:?required}
       MALIBU_MEDIA_IMAGE_API_KEY: ${MALIBU_MEDIA_IMAGE_API_KEY:?required}
       MALIBU_MEDIA_VIDEO_API_KEY: ${MALIBU_MEDIA_VIDEO_API_KEY:?required}
-      MALIBU_SELLER_VAULT_KEK: ${MALIBU_SELLER_VAULT_KEK:?required}
-      MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
-      MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}
-      MALIBU_SELLER_PARTNER_ACCOUNTS: ${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}
       MALIBU_SUPPORT_WEBHOOK_URL: ${MALIBU_SUPPORT_WEBHOOK_URL:?required}
       MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
       MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}

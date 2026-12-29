@@ -247,31 +247,11 @@ x-malibu-templates:
       reconcile_batch_limit: 100
       reconcile_request_timeout_s: 10
 
-    # SPEC-056 seller marketplace: enabled. Both vault KEKs and the
-    # isolated egress proxy URL come from the encrypted env (Compose
-    # refuses to start without them; proxy_url is also required at gateway
-    # startup, while malformed vault KEKs leave the seller marketplace
-    # off). Never rotate MALIBU_SELLER_VAULT_FINGERPRINT_KEK after first
-    # boot. The seller DB sits next to gateway.db on gateway-data.
-    # Self-serve Earn listing is closed (self_serve: false) while existing
-    # sellers can still view, pause/delete offers, and withdraw balances.
-    # MALIBU_SELLER_PARTNER_ACCOUNTS (encrypted env, comma-separated seller
-    # account IDs or `none`) stays required.
+    # SPEC-056 seller marketplace: disabled and retired from replication.
+    # The vault KEKs, isolated egress proxy URL, and partner allowlist are
+    # removed from compose while seller_marketplace.enabled is false.
     seller_marketplace:
-      enabled: true
-      db_path: /var/lib/malibu-gateway/seller-market.db
-      proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
-      self_serve: false
-      partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS
-      max_discount_percent: 95
-      # SPEC-056-R007 open-track daily ceilings per credential group (USD;
-      # 0 = none). Gateway images before R007 ignore this key; newer ones
-      # force self_serve off unless the R006 item 7 gate passes (ledger
-      # holds readable and > 0, and these new and established ceilings >= 1).
-      open_daily_ceiling_usd:
-        new: 25
-        established: 150
-        trusted: 0
+      enabled: false
 
     # Daily quota-refill email (malibu-core#208). The Resend key and the
     # unsubscribe HMAC secret come from the encrypted env (required on the
@@ -1021,6 +1001,7 @@ services:
       MACPROVIDER_GATEWAY_PEER_URL: ${MACPROVIDER_GATEWAY_PEER_URL:?required}
       MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.250.3:9443"
       MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS: "30"
+      MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES: "seller"
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB: "true"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
@@ -1047,10 +1028,6 @@ services:
       MALIBU_EMAIL_UNSUBSCRIBE_SECRET: ${MALIBU_EMAIL_UNSUBSCRIBE_SECRET:?required}
       MALIBU_MEDIA_IMAGE_API_KEY: ${MALIBU_MEDIA_IMAGE_API_KEY:?required}
       MALIBU_MEDIA_VIDEO_API_KEY: ${MALIBU_MEDIA_VIDEO_API_KEY:?required}
-      MALIBU_SELLER_VAULT_KEK: ${MALIBU_SELLER_VAULT_KEK:?required}
-      MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
-      MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}
-      MALIBU_SELLER_PARTNER_ACCOUNTS: ${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}
       MALIBU_SUPPORT_WEBHOOK_URL: ${MALIBU_SUPPORT_WEBHOOK_URL:?required}
       MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
       MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}

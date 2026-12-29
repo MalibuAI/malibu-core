@@ -129,15 +129,15 @@ func TestAppleAndEmailAuthLinkToGoogleAccountAndIsolateGitHub(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. GitHub with same email stays strictly isolated.
+	// 2. GitHub with verified deliverable email links via CanonicalEmail (matching Google).
 	ghState, ghCookie := startOAuth(t, h, "https://api.malibu.tech/auth/github/callback")
 	ghReq := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=ok&state="+url.QueryEscape(ghState), nil)
 	ghReq.AddCookie(ghCookie)
 	ghResp := httptest.NewRecorder()
 	h.ServeHTTP(ghResp, ghReq)
 	ghAcct, err := store.LookupAccountByIdentity(context.Background(), "github", "gh-alice")
-	if err != nil || ghAcct.AccountID == ggAcct.AccountID {
-		t.Fatalf("github must remain isolated: gh=%+v gg=%+v err=%v", ghAcct, ggAcct, err)
+	if err != nil || ghAcct.AccountID != ggAcct.AccountID {
+		t.Fatalf("verified github email must link to google account: gh=%+v gg=%+v err=%v", ghAcct, ggAcct, err)
 	}
 
 	// 3. Apple Sign-In with matching verified Gmail links to Google account.

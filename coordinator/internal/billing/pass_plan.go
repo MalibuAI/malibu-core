@@ -1700,10 +1700,11 @@ func (s *Store) RecordPassRejectionStrike(ctx context.Context, accountID string,
 		var count int
 		var lastMs int64
 		err := conn.QueryRowContext(ctx, `SELECT strike_count, last_rejected_at_ms FROM pass_rejection_strikes WHERE account_id = ?`, accountID).Scan(&count, &lastMs)
+		if err != nil && !unlimNoRows(err) {
+			return fmt.Errorf("pass: strike lookup: %w", err)
+		}
 		if unlimNoRows(err) || lastMs < windowCutoffMs {
 			count = 0
-		} else if err != nil {
-			return fmt.Errorf("pass: strike lookup: %w", err)
 		}
 		count++
 		pausedUntil := int64(0)

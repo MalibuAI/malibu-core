@@ -2340,7 +2340,11 @@ func (s *Store) ReservePublicIssuanceBatch(ctx context.Context, reservations []s
 		windowStart := encodeTime(r.WindowStart.UTC())
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM public_issuance_events
-			WHERE surface = ? AND created_at < ?`, r.Surface, windowStart); err != nil {
+			WHERE rowid IN (
+				SELECT rowid FROM public_issuance_events
+				WHERE surface = ? AND created_at < ?
+				LIMIT 100
+			)`, r.Surface, windowStart); err != nil {
 			return err
 		}
 		var count int

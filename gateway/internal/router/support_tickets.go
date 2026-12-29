@@ -1471,10 +1471,11 @@ func parsePlansPaidHistory(payload []byte) (hasPaid bool, authoritative bool, er
 		hasPeriod := strings.TrimSpace(r.Unlimited.PeriodStartUTC) != "" ||
 			strings.TrimSpace(r.Unlimited.PeriodEndUTC) != "" ||
 			strings.TrimSpace(r.Unlimited.PaidThroughUTC) != ""
-		// Exclude unpaid "incomplete" rows (and "canceled" rows with no paid
-		// period timestamps, which may represent expired incomplete checkouts).
-		subStatusPaid := subStatus != "" && subStatus != "incomplete" && (subStatus != "canceled" || hasPeriod)
-		if r.Unlimited.Active || r.Unlimited.TrialActive || hasPeriod || subStatusPaid {
+		// Legacy rolling-deploy fallback (when Coordinator omits has_paid_history):
+		// exclude unpaid/incomplete/trial states so only realized-paid statuses
+		// qualify (canceled requires paid period timestamps).
+		subStatusPaid := subStatus != "" && subStatus != "incomplete" && subStatus != "trialing" && (subStatus != "canceled" || hasPeriod)
+		if subStatusPaid {
 			return true, false, nil
 		}
 	}

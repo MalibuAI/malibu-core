@@ -93,6 +93,8 @@ session:
     # prewarm_interval_s: 60
     # prewarm_max_opens_per_hour: 4
 
+# FLOP Network on-chain modelRegistry slugs exposed by this standalone bridge
+# (independent of Malibu coordinator catalog/models TOML registry):
 models:
   - id: Qwen/Qwen3-14B
     upstream_id: qwen/qwen3-14b

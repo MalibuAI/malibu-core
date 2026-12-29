@@ -2814,7 +2814,7 @@ test("resolveModelIdentity disambiguates multi-policy models via fetchProvenSess
   assert.equal(offerCalls, 1);
   assert.deepEqual(resolved.decodePolicyHash, chatPolicy);
 
-  // 0 or 2 matching policies fail closed.
+  // 0 or 2 matching policies fail closed, and shared probeTimeoutMs aborts remaining candidates on slow miner.
   const baseOpts = { endpoint: "https://miner.example.invalid", miner, enclaveKey, genesisHash, decodeAddress: () => accountBytes };
   await assert.rejects(
     () => resolveModelIdentity(makeApi([rawPolicy, chatPolicy]), name, cc, { ...baseOpts, fetchProvenSessionInfo: async () => { throw new Error("mismatch"); } }),
@@ -2824,6 +2824,24 @@ test("resolveModelIdentity disambiguates multi-policy models via fetchProvenSess
     () => resolveModelIdentity(makeApi([rawPolicy, chatPolicy]), name, cc, { ...baseOpts, fetchProvenSessionInfo: async () => ({ isReady: true }) }),
     /one verified registry identity/,
   );
+  let stalledCalls = 0;
+  const keepAlive = setTimeout(() => {}, 250);
+  try {
+    await assert.rejects(
+      () => resolveModelIdentity(makeApi([rawPolicy, chatPolicy]), name, cc, {
+        ...baseOpts,
+        probeTimeoutMs: 20,
+        fetchProvenSessionInfo: (_ep, _target, _f, sig) => {
+          stalledCalls++;
+          return new Promise((_res, rej) => sig.addEventListener("abort", () => rej(sig.reason), { once: true }));
+        },
+      }),
+      /one verified registry identity/,
+    );
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.equal(stalledCalls, 1);
 });
 
 test("pool_worker clamps session maxTurns to signedOffer.maxTurns and emits session_closed after 3 turns", async () => {
@@ -2843,7 +2861,8 @@ test("pool_worker clamps session maxTurns to signedOffer.maxTurns and emits sess
     const fakeSdk = {
       FlopClient: { createWithKeypair: async () => ({
         api: {
-          genesisHash: { toU8a: () => new Uint8Array(32).fill(0x88) },
+          // Plain hex genesisHash (no toU8a method) exercises resolveGenesisBytes fallback.
+          genesisHash: "0x" + "88".repeat(32),
           query: {
             transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
             system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
@@ -2878,12 +2897,14 @@ test("pool_worker clamps session maxTurns to signedOffer.maxTurns and emits sess
 
     const badPrewarm = await worker.handle({ id: 2, op: "prewarm", miner, endpoint: "https://miner.example.invalid", model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", escrowFlop: 5, signedOffer: makeOffer(1, 1) });
     assert.equal(badPrewarm.ok, false);
-    assert.equal(opened, 0);
+    const malformedPrewarm = await worker.handle({ id: 99, op: "prewarm", miner, endpoint: "https://miner.example.invalid", model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", escrowFlop: 5, signedOffer: { offer: { miner: "bad" } } });
+    assert.deepEqual([malformedPrewarm.ok, malformedPrewarm.code, malformedPrewarm.failoverMiner, opened], [false, "miner_rejected", true, 0]);
 
     const turn = (id, signedOffer) => worker.handle({ id, op: "turn", requestId: `r-${id}`, miner, endpoint: "https://miner.example.invalid", model: "deepseek-ai/DeepSeek-V4.1-Flash-1017", escrowFlop: 5, maxTokens: 128, ...(signedOffer ? { signedOffer } : {}), chat: { messages: [{ role: "user", content: "hi" }] } });
     const t1 = await turn(3, makeOffer(3, 2));
     assert.deepEqual([t1.ok, t1.reused, t1.session_turns, t1.session_closed, t1.pool_active_sessions], [true, false, 1, false, 1]);
     assert.deepEqual(seenOpts[0].enclaveKey, new Uint8Array(32).fill(0x77));
+    assert.deepEqual(seenOpts[0].genesisHash, new Uint8Array(32).fill(0x88));
 
     const t2 = await turn(4);
     assert.deepEqual([t2.ok, t2.reused, t2.session_turns, t2.session_closed, t2.pool_active_sessions], [true, true, 2, false, 1]);

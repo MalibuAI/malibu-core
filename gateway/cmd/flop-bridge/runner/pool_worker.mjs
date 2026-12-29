@@ -22,6 +22,8 @@ import {
 const PRECISIONS = ["FP32", "FP16", "BF16", "INT8", "INT4", "Mixed"];
 const CLOSE_TIMEOUT_MS = 30_000;
 const MAX_OFFER_PROBE_BYTES = 256 * 1024;
+const MAX_MULTI_POLICY_CANDIDATES = 8;
+const DEFAULT_MULTI_POLICY_PROBE_TIMEOUT_MS = 10_000;
 
 function isAllowedOfferEndpoint(raw) {
   try {
@@ -30,6 +32,14 @@ function isAllowedOfferEndpoint(raw) {
   } catch {
     return false;
   }
+}
+
+function resolveGenesisBytes(raw) {
+  if (raw instanceof Uint8Array && raw.length === 32) return raw;
+  const u8a = raw?.toU8a?.();
+  if (u8a instanceof Uint8Array && u8a.length === 32) return u8a;
+  const hex = typeof raw === "string" ? raw : raw?.toHex?.();
+  return typeof hex === "string" && /^0x[0-9a-f]{64}$/i.test(hex) ? toBytes(hex) : undefined;
 }
 
 async function readBoundedOfferJson(resp) {
@@ -168,8 +178,14 @@ export async function resolveModelIdentity(api, model, computeChannel, peerOpts 
       }
     }
   }
-  if (candidates.length === 0 && multiPolicyCandidates.length > 0) {
+  if (
+    candidates.length === 0 &&
+    multiPolicyCandidates.length > 0 &&
+    multiPolicyCandidates.length <= MAX_MULTI_POLICY_CANDIDATES
+  ) {
     const opts = peerOpts && typeof peerOpts === "object" ? peerOpts : {};
+    const probeBudgetMs = Math.max(1, Number(opts.probeTimeoutMs ?? DEFAULT_MULTI_POLICY_PROBE_TIMEOUT_MS));
+    const probeSignal = AbortSignal.timeout(probeBudgetMs);
     const fetchProven = opts.fetchProvenSessionInfo ?? computeChannel?.fetchProvenSessionInfo;
     const fetchImpl = opts.fetchFn ?? globalThis.fetch;
     const endpoint = typeof opts.endpoint === "string" ? opts.endpoint.trim().replace(/\/$/, "") : "";
@@ -186,7 +202,7 @@ export async function resolveModelIdentity(api, model, computeChannel, peerOpts 
           headers: { "content-type": "application/json", accept: "application/json" },
           body: "{}",
           redirect: "error",
-          signal: AbortSignal.timeout(5_000),
+          signal: AbortSignal.any([probeSignal, AbortSignal.timeout(5_000)]),
         });
         if (resp?.ok) {
           const parsed = await readBoundedOfferJson(resp);
@@ -206,13 +222,7 @@ export async function resolveModelIdentity(api, model, computeChannel, peerOpts 
         // Optional probe failure falls through cleanly; final strict check fails closed.
       }
     }
-    const rawGenesis = opts.genesisHash ?? api?.genesisHash?.toU8a?.() ?? api?.genesisHash;
-    const genesisHash =
-      rawGenesis instanceof Uint8Array && rawGenesis.length === 32
-        ? rawGenesis
-        : typeof rawGenesis === "string" && /^0x[0-9a-f]{64}$/i.test(rawGenesis)
-          ? toBytes(rawGenesis)
-          : undefined;
+    const genesisHash = resolveGenesisBytes(opts.genesisHash ?? api?.genesisHash);
     if (
       typeof fetchProven === "function" &&
       endpoint &&
@@ -226,12 +236,13 @@ export async function resolveModelIdentity(api, model, computeChannel, peerOpts 
       const decodeAddr = opts.decodeAddress ?? (await import("@polkadot/util-crypto")).decodeAddress;
       const account = decodeAddr(minerAddress);
       for (const cand of multiPolicyCandidates) {
+        if (probeSignal.aborted) break;
         try {
           await fetchProven(
             endpoint,
             { genesisHash, account, minerAddress, enclaveKey, modelIdentity: cand },
             fetchImpl,
-            AbortSignal.timeout(10_000),
+            probeSignal,
             1,
           );
           candidates.push(cand);
@@ -416,17 +427,11 @@ export function createPoolWorker(deps = {}) {
       }
     }
 
-    const rawGenesis = api?.genesisHash?.toU8a?.();
     const peerOpts = {
       endpoint: req.endpoint,
       miner: req.miner,
       enclaveKey: preprobedOffer?.offer?.enclaveKey,
-      genesisHash:
-        rawGenesis instanceof Uint8Array && rawGenesis.length === 32
-          ? rawGenesis
-          : /^0x[0-9a-f]{64}$/i.test(genesisHex)
-            ? toBytes(genesisHex)
-            : undefined,
+      genesisHash: resolveGenesisBytes(api?.genesisHash),
       decodeAddress: deps.decodeAddress,
       fetchFn: deps.fetch,
       fetchProvenSessionInfo: deps.fetchProvenSessionInfo ?? cc?.fetchProvenSessionInfo,
@@ -610,13 +615,14 @@ export function createPoolWorker(deps = {}) {
       await closeEntry(key);
     }
     if (msg.signedOffer) {
+      let prewarmOffer;
       try {
-        const prewarmOffer = parseSignedOfferRow(msg.signedOffer);
-        if (Number.isInteger(prewarmOffer?.offer?.maxTurns) && prewarmOffer.offer.maxTurns < 2) {
-          throw new PoolStopError("miner_rejected", "prewarm requires offer maxTurns >= 2", true);
-        }
-      } catch (err) {
-        if (err instanceof PoolStopError) throw err;
+        prewarmOffer = parseSignedOfferRow(msg.signedOffer);
+      } catch {
+        throw new PoolStopError("miner_rejected", "prewarm received malformed signedOffer", true);
+      }
+      if (!Number.isInteger(prewarmOffer?.offer?.maxTurns) || prewarmOffer.offer.maxTurns < 2) {
+        throw new PoolStopError("miner_rejected", "prewarm requires offer maxTurns >= 2", true);
       }
     }
     await evictLRUIfFull();

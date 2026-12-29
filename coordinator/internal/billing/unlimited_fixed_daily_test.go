@@ -466,3 +466,43 @@ func TestUnlimitedFixedDailyBackfillOnUpgrade(t *testing.T) {
 	}
 }
 
+func TestUnlimitedFixedDailyOfflineDay1CloseOnDay2DoesNotLaunderDebt(t *testing.T) {
+	s, ctx, _ := uSetup(t)
+	start := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	c := s.unlimitedPlanConfig()
+	c.FairUseUnitsPerPeriod = 0
+	c.FairUseUnitsPerDay = 10_000
+	c.SlowLaneStartUnitsPerHour = 100_000
+	c.SlowLaneFloorUnitsPerHour = 50_000
+	c.SlowLaneDecayStepUnits = 200_000
+	c.SlowLaneBurstUnits = 50_000
+	c.SlowLaneInflightPerSeat = 2
+	s.SetUnlimitedPlanConfig(c)
+
+	uMint(t, s, uInv("ioff1", "soff1", "aoff", "poff1", start), start)
+	// Offline hold served on Day 1 (23h00m), late-closed on Day 2 (25h00m) with no prior Day-2 pace row.
+	servedAt := start.Add(23 * time.Hour)
+	closedAt := start.Add(25 * time.Hour)
+
+	conn, err := s.db.Conn(ctx)
+	ok(t, err)
+	err = recordUnlimitedUsageFullTx(ctx, conn, c, "aoff", servedAt, closedAt, 0, 0, 40_000, false, true)
+	_ = conn.Close()
+	ok(t, err)
+
+	// Usage attributed to Day 1, NOT Day 2.
+	day1Units, err := unlimitedFixedDailyUsageTx(ctx, s.db, "aoff", start.UnixMilli())
+	ok(t, err)
+	day2Units, err := unlimitedFixedDailyUsageTx(ctx, s.db, "aoff", start.Add(24*time.Hour).UnixMilli())
+	ok(t, err)
+	if day1Units != 40_000 || day2Units != 0 {
+		t.Fatalf("offline usage attribution wrong: day1=%d day2=%d, want 40000/0", day1Units, day2Units)
+	}
+	// Pace row must NOT have been stamped into Day 2.
+	row, err := unlimitedPaceTx(ctx, s.db, "aoff")
+	ok(t, err)
+	if row.found {
+		t.Fatalf("offline Day-1 close on Day 2 must not write pace debt into Day 2, got %+v", row)
+	}
+}
+

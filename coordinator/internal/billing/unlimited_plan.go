@@ -1001,11 +1001,11 @@ func unlimitedFixedCycleAnchorTx(ctx context.Context, q allowanceDB, accountID s
 		err := q.QueryRowContext(ctx, `
 SELECT idempotency_key
   FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited'
+ WHERE account_id = ? AND tier = 'unlimited' AND funding = ?
    AND period_start_ms = ? AND period_end_ms = ?
    AND instr(idempotency_key, ':seat:') = 0
    AND `+unrevokedFeeSQL+`
- ORDER BY id ASC LIMIT 1`, accountID, cur.startMs, cur.endMs).Scan(&baseKey)
+ ORDER BY id ASC LIMIT 1`, accountID, UnlimitedFundingStripe, cur.startMs, cur.endMs).Scan(&baseKey)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, fmt.Errorf("unlimited plan: seat base anchor lookup: %w", err)
 		}
@@ -1029,9 +1029,9 @@ SELECT idempotency_key
 				err := q.QueryRowContext(ctx, `
 SELECT period_start_ms
   FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND idempotency_key = ?
+ WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND idempotency_key = ?
    AND `+unrevokedFeeSQL+`
- ORDER BY id ASC LIMIT 1`, accountID, slice0Key).Scan(&firstStart)
+ ORDER BY id ASC LIMIT 1`, accountID, UnlimitedFundingStripe, slice0Key).Scan(&firstStart)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return 0, fmt.Errorf("unlimited plan: annual anchor lookup: %w", err)
 				}
@@ -2189,6 +2189,12 @@ DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
 	var daily, fixedCycleStartMs int64
 	if resetMode == UnlimitedDailyResetFixed {
 		fixedCycleStartMs = cycleStartMs
+		if offline && cycleEndMs > 0 && effectiveMs >= cycleEndMs {
+			// Late-admitted offline close for an already-ended fixed cycle:
+			// usage was attributed to its served cycle above, so do not stamp
+			// its slow-lane debt with effectiveMs into a newer cycle.
+			return nil
+		}
 		if effectiveMs >= cur.endMs {
 			if nextCur, nextActive, _, nErr := currentUnlimitedPeriodTx(ctx, conn, accountID, effectiveMs); nErr != nil {
 				return nErr
@@ -2244,6 +2250,7 @@ DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
 	resetRow := paceRow.resetForFixedCycle(fixedCycleStartMs, 0)
 	baseNext := max(resetRow.nextAdmitMs, effectiveMs)
 	nextAdmitMs := max(resetRow.nextAdmitMs, min(capMs, satAdd(baseNext, debtMs)))
+	legacyUpdatedMs := max(resetRow.legacyUpdatedMs, effectiveMs)
 	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
 		return fmt.Errorf("unlimited plan: record compat floor on pace: %w", err)
 	}
@@ -2261,7 +2268,7 @@ ON CONFLICT(account_id) DO UPDATE SET
     mirror_next_ms = 0,
     deferred_units = 0,
     legacy_updated_ms = ?`,
-		accountID, nextAdmitMs, effectiveMs, nextAdmitMs, effectiveMs); err != nil {
+		accountID, nextAdmitMs, legacyUpdatedMs, nextAdmitMs, legacyUpdatedMs); err != nil {
 		return fmt.Errorf("unlimited plan: advance pace: %w", err)
 	}
 	return nil

@@ -757,11 +757,19 @@ class ProdComposeTest(unittest.TestCase):
             ('seller_marketplace:\n  enabled: "false"\n', "enabled: false"),
             ("seller_marketplace:\n  enabled: 0\n", "enabled: false"),
             ("seller_marketplace:\n  enabled:\n", "enabled: false"),
+            ("seller_marketplace:\n  enabled: no\n", "literal boolean 'false'"),
+            ("seller_marketplace:\n  enabled: off\n", "literal boolean 'false'"),
             ("seller_marketplace:\n  enabled: false\n  allow_shared_egress: true\n", "allow_shared_egress"),
             ('seller_marketplace:\n  enabled: false\n  allow_shared_egress: "true"\n', "allow_shared_egress"),
-            ("seller_marketplace:\n  enabled: false\n  self_serve: true\n", "self_serve: true"),
+            ("seller_marketplace:\n  enabled: false\n  allow_shared_egress: false\n", "allow_shared_egress"),
+            ("seller_marketplace:\n  enabled: false\n  self_serve: true\n", "self_serve"),
+            ('seller_marketplace:\n  enabled: false\n  self_serve: "true"\n', "self_serve"),
             ("seller_marketplace:\n  enabled: false\n  proxy_url: env:OTHER_PROXY\n", "proxy_url"),
             ("seller_marketplace:\n  enabled: false\n  partner_accounts: env:OTHER_PARTNERS\n", "partner_accounts"),
+            ("seller_marketplace:\n  enabled: false\n  db_path: /var/lib/malibu-gateway/seller-market.db\n", "db_path"),
+            ("seller_marketplace:\n  enabled: false\n  local_egress_ip: 1.2.3.4\n", "local_egress_ip"),
+            ("seller_marketplace:\n  enabled: false\n  open_daily_ceiling_usd:\n    new: 999\n", "open_daily_ceiling_usd"),
+            ("seller_marketplace:\n  enabled: false\n  seller_marketplace:\n    enabled: false\n", "nested seller_marketplace"),
         )
         for target_name in ("prod", "standby"):
             for replacement, want in variants:
@@ -802,11 +810,29 @@ class ProdComposeTest(unittest.TestCase):
                     self.assertTrue(
                         any(f"{svc_name}: must not receive {env_name}" in e for e in errs), errs
                     )
-        # Value-only reference leak on gateway and template env reference leak.
+        # Value-only reference leak on gateway (including *_PREVIOUS / prefixed),
+        # template-key smuggling on non-config-init service, placeholder token,
+        # caddyfile template leak, and invalid-YAML fallback scan.
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         prod_doc["services"]["gateway"]["environment"]["RESEND_API_KEY"] = "${MALIBU_SELLER_VAULT_KEK:?required}"
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("must not reference MALIBU_SELLER_VAULT_KEK" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["environment"]["RESEND_API_KEY"] = "env:FOO_MALIBU_SELLER_VAULT_KEK"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("must not reference MALIBU_SELLER_VAULT_KEK" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["environment"]["GATEWAY_YAML_TEMPLATE"] = "env:MALIBU_SELLER_VAULT_KEK"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("GATEWAY_YAML_TEMPLATE must not reference MALIBU_SELLER_VAULT_KEK" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["x-malibu-templates"]["ops_caddyfile"] += "\n# MALIBU_SELLER_VAULT_KEK\n"
+        prod_doc["services"]["config-init"]["environment"]["OPS_CADDYFILE_TEMPLATE"] = prod_doc["x-malibu-templates"]["ops_caddyfile"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("template 'ops_caddyfile' must not reference MALIBU_SELLER_VAULT_KEK" in e for e in errs), errs)
 
         st_doc, st_text, prod_doc, staging_doc, st_phala = self._load_standby()
         st_doc["x-malibu-templates"]["gateway_yaml"] = st_doc["x-malibu-templates"]["gateway_yaml"].replace(
@@ -817,6 +843,21 @@ class ProdComposeTest(unittest.TestCase):
         st_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = st_doc["x-malibu-templates"]["gateway_yaml"]
         errs = ctc.check_standby(st_doc, st_text, prod_doc, staging_doc, st_phala, require_pinned=True)
         self.assertTrue(any("gateway_yaml must not reference MALIBU_SELLER_EGRESS_PROXY_URL" in e for e in errs), errs)
+
+        st_doc, st_text, prod_doc, staging_doc, st_phala = self._load_standby()
+        st_doc["x-malibu-templates"]["gateway_yaml"] += "\n# @@MALIBU_SELLER_EGRESS_PROXY_URL@@\n"
+        st_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = st_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_standby(st_doc, st_text, prod_doc, staging_doc, st_phala, require_pinned=True)
+        self.assertTrue(any("placeholder must not reference MALIBU_SELLER_EGRESS_PROXY_URL" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        fallback_errs = ctc._check_seller_env_absent(
+            "prod",
+            prod_doc["services"],
+            None,
+            gw_tmpl="seller_marketplace:\n  proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL\n",
+        )
+        self.assertTrue(any("MALIBU_SELLER_EGRESS_PROXY_URL" in e for e in fallback_errs), fallback_errs)
 
     def test_prod_and_standby_validate_retire_databases_env(self) -> None:
         env_key = ctc.RETIRE_DATABASES_ENV_NAME
@@ -830,21 +871,32 @@ class ProdComposeTest(unittest.TestCase):
 
                 st_doc, st_text, prod_doc2, staging_doc, st_phala = self._load_standby()
                 st_doc["services"]["gateway"]["environment"][env_key] = val
+                prod_doc2["services"]["gateway"]["environment"][env_key] = val
                 errs = ctc.check_standby(st_doc, st_text, prod_doc2, staging_doc, st_phala, require_pinned=True)
                 self.assertFalse(any(env_key in e for e in errs), errs)
 
         invalid_values = (
             ("", "must not be empty"),
             ("   ", "must not be empty"),
+            ("other", "must include 'seller'"),
+            ("seller\n", "whitespace"),
+            ("seller ", "whitespace"),
+            ("\tseller", "whitespace"),
+            ("seller\r\n", "whitespace"),
+            ("seller\u00a0", "whitespace"),
             ("gateway", "must not contain 'gateway'"),
             ("seller,gateway", "must not contain 'gateway'"),
             ("seller,", "empty database name"),
             (",seller", "empty database name"),
             ("seller,,analytics", "empty database name"),
             ("Seller", "invalid database name"),
+            ("-seller", "invalid database name"),
+            ("_seller", "invalid database name"),
             ("seller;drop", "invalid database name"),
             ("seller,seller", "duplicate database name"),
             (123, "must be a string"),
+            (True, "must be a string"),
+            (False, "must be a string"),
             (None, "must be a string"),
         )
         for val, want in invalid_values:
@@ -859,11 +911,30 @@ class ProdComposeTest(unittest.TestCase):
                 errs = ctc.check_standby(st_doc, st_text, prod_doc2, staging_doc, st_phala, require_pinned=True)
                 self.assertTrue(any(env_key in e and want in e for e in errs), errs)
 
-        # Absent on gateway is allowed by the validator itself (hash still pins the file).
+        # Absent on gateway must fail while seller_marketplace.enabled is false.
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         prod_doc["services"]["gateway"]["environment"].pop(env_key)
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
-        self.assertFalse(any(env_key in e for e in errs), errs)
+        self.assertTrue(any(env_key in e and "must include 'seller'" in e for e in errs), errs)
+
+        st_doc, st_text, prod_doc2, staging_doc, st_phala = self._load_standby()
+        st_doc["services"]["gateway"]["environment"].pop(env_key)
+        errs = ctc.check_standby(st_doc, st_text, prod_doc2, staging_doc, st_phala, require_pinned=True)
+        self.assertTrue(any(env_key in e and "must include 'seller'" in e for e in errs), errs)
+
+        # Prod vs standby parity mismatch must fail.
+        st_doc, st_text, prod_doc2, staging_doc, st_phala = self._load_standby()
+        st_doc["services"]["gateway"]["environment"][env_key] = "seller,analytics"
+        errs = ctc.check_standby(st_doc, st_text, prod_doc2, staging_doc, st_phala, require_pinned=True)
+        self.assertTrue(any(env_key in e and "must match docker-compose.prod.yaml" in e for e in errs), errs)
+
+        # List-form duplicate entries must fail instead of last-entry-wins.
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        list_env = [f"{k}={v}" for k, v in prod_doc["services"]["gateway"]["environment"].items() if k != env_key]
+        list_env += [f"{env_key}=gateway", f"{env_key}=seller"]
+        prod_doc["services"]["gateway"]["environment"] = list_env
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any(f"duplicate {env_key}" in e for e in errs), errs)
 
         # Non-gateway service must not receive the env var.
         for svc_name in ("config-init", "db-import"):

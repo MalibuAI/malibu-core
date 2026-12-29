@@ -3028,15 +3028,10 @@ def check_prod(
 
     # SPEC-056: parse gateway_yaml strictly (rejecting duplicate keys and nested
     # decoys) and enforce disabled seller_marketplace.
-    sanitized_gw = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", gw_tmpl, flags=re.MULTILINE)
-    sanitized_gw = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized_gw)
-    try:
-        gw_cfg = yaml.load(sanitized_gw, Loader=_NoDupSafeLoader)
-    except yaml.YAMLError as exc:
-        errors.append(f"docker-compose.prod.yaml: gateway_yaml template invalid YAML: {exc}")
-        gw_cfg = None
+    gw_cfg, gw_cfg_errs = _extract_gw_template_cfg(gw_tmpl, "docker-compose.prod.yaml")
+    errors += gw_cfg_errs
     if isinstance(gw_cfg, dict):
-        errors += _check_disabled_seller_marketplace("docker-compose.prod.yaml", gw_cfg)
+        errors += _check_disabled_seller_marketplace("docker-compose.prod.yaml", gw_cfg, gw_tmpl)
 
         errors += _check_admin_keys_block("docker-compose.prod.yaml", gw_cfg)
         if _dig(gw_cfg, ("support", "grant_token")) != "env:MALIBU_SUPPORT_GRANT_TOKEN":
@@ -3153,19 +3148,27 @@ def check_prod(
         for env_name in gateway_only_env_names:
             if env_name in other_env:
                 errors.append(f"docker-compose.prod.yaml: {other_name}: must not receive {env_name}")
-    errors += _check_seller_env_absent("docker-compose.prod.yaml", services, gw_cfg)
-    errors += _check_retire_databases_env("docker-compose.prod.yaml", services)
+    errors += _check_seller_env_absent(
+        "docker-compose.prod.yaml",
+        services,
+        gw_cfg,
+        gw_tmpl=gw_tmpl,
+        extra_templates={k: v for k, v in templates.items() if k != "gateway_yaml" and isinstance(v, str)},
+    )
+    errors += _check_retire_databases_env("docker-compose.prod.yaml", services, require_seller=True)
     return errors
 
 
 # Retired seller marketplace env vars: while seller_marketplace.enabled is
-# false, no service or gateway_yaml template entry may reference them.
+# false, no service or measured template may reference any MALIBU_SELLER_* var.
 DISABLED_SELLER_ENV_NAMES = (
     "MALIBU_SELLER_VAULT_KEK",
+    "MALIBU_SELLER_VAULT_KEK_PREVIOUS",
     "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
     "MALIBU_SELLER_EGRESS_PROXY_URL",
     "MALIBU_SELLER_PARTNER_ACCOUNTS",
 )
+DISABLED_SELLER_ENV_RE = re.compile(r"MALIBU_SELLER_[A-Z0-9_]+")
 RETIRE_DATABASES_ENV_NAME = "MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES"
 REPLICA_DB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 TEMPLATE_ENV_KEYS = {"GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE", "OPS_CADDYFILE_TEMPLATE"}
@@ -3181,7 +3184,7 @@ def _has_nested_seller_marketplace(node: Any) -> bool:
     return False
 
 
-def _check_disabled_seller_marketplace(label: str, gw_cfg: dict[str, Any]) -> list[str]:
+def _check_disabled_seller_marketplace(label: str, gw_cfg: dict[str, Any], gw_tmpl: str = "") -> list[str]:
     errors: list[str] = []
     sm_cfg = gw_cfg.get("seller_marketplace")
     if not isinstance(sm_cfg, dict):
@@ -3189,80 +3192,180 @@ def _check_disabled_seller_marketplace(label: str, gw_cfg: dict[str, Any]) -> li
     else:
         if sm_cfg.get("enabled") is not False:
             errors.append(f"{label}: seller_marketplace must include 'enabled: false'")
-        if "allow_shared_egress" in sm_cfg and sm_cfg.get("allow_shared_egress") is not False:
-            errors.append(f"{label}: seller_marketplace must not set allow_shared_egress: true")
-        if sm_cfg.get("self_serve") is True:
-            errors.append(f"{label}: seller_marketplace must not set self_serve: true while disabled")
-        for forbidden_key in ("proxy_url", "partner_accounts"):
-            if forbidden_key in sm_cfg:
-                errors.append(f"{label}: seller_marketplace must not set {forbidden_key} while disabled")
+        elif gw_tmpl:
+            sm_match = re.search(r"^seller_marketplace:[ \t]*\n((?:[ \t]+.*\n?|\s*\n)*)", gw_tmpl, re.M)
+            if sm_match and not re.search(r"^[ \t]+enabled:[ \t]+false[ \t]*(?:#.*)?$", sm_match.group(1), re.M):
+                errors.append(f"{label}: seller_marketplace.enabled must be the literal boolean 'false'")
+        extra_keys = sorted(k for k in sm_cfg if k != "enabled")
+        for extra_key in extra_keys:
+            if extra_key == "allow_shared_egress":
+                errors.append(f"{label}: seller_marketplace must not set allow_shared_egress while disabled")
+            elif extra_key == "self_serve":
+                errors.append(f"{label}: seller_marketplace must not set self_serve while disabled")
+            else:
+                errors.append(f"{label}: seller_marketplace must not set {extra_key!r} while disabled")
+        if _has_nested_seller_marketplace(sm_cfg):
+            errors.append(f"{label}: nested seller_marketplace not allowed under 'seller_marketplace'")
     for top_k, top_v in gw_cfg.items():
         if top_k != "seller_marketplace" and _has_nested_seller_marketplace(top_v):
             errors.append(f"{label}: nested seller_marketplace not allowed under {top_k!r}")
     return errors
 
 
-def _check_seller_env_absent(label: str, services: dict[str, Any], gw_cfg: dict[str, Any] | None) -> list[str]:
+def _check_seller_env_absent(
+    label: str,
+    services: dict[str, Any],
+    gw_cfg: dict[str, Any] | None,
+    gw_tmpl: str = "",
+    extra_templates: dict[str, str] | None = None,
+) -> list[str]:
     errors: list[str] = []
     for svc_name, svc in services.items():
-        svc_env = _env(svc)
-        for env_name in DISABLED_SELLER_ENV_NAMES:
-            if env_name in svc_env:
-                errors.append(f"{label}: {svc_name}: must not receive {env_name} while seller_marketplace.enabled is false")
-        for key, value in svc_env.items():
-            if key in TEMPLATE_ENV_KEYS or key in DISABLED_SELLER_ENV_NAMES:
+        if not isinstance(svc, dict):
+            continue
+        raw_env = svc.get("environment")
+        entries: list[tuple[str, str]] = []
+        if isinstance(raw_env, list):
+            for item in raw_env:
+                k, _, v = str(item).partition("=")
+                entries.append((k, v))
+        else:
+            entries = list(_env(svc).items())
+        for key, value in entries:
+            m_key = DISABLED_SELLER_ENV_RE.search(key)
+            if m_key:
+                errors.append(
+                    f"{label}: {svc_name}: must not receive {m_key.group(0)} while seller_marketplace.enabled is false"
+                )
                 continue
-            for env_name in DISABLED_SELLER_ENV_NAMES:
-                if re.search(rf"\b{re.escape(env_name)}\b", value):
-                    errors.append(
-                        f"{label}: {svc_name}: environment {key} must not reference {env_name} while seller_marketplace.enabled is false"
-                    )
+            if svc_name == "config-init" and key in TEMPLATE_ENV_KEYS:
+                continue
+            m_val = DISABLED_SELLER_ENV_RE.search(value)
+            if m_val:
+                errors.append(
+                    f"{label}: {svc_name}: environment {key} must not reference {m_val.group(0)} while seller_marketplace.enabled is false"
+                )
     if isinstance(gw_cfg, dict):
         for s in _parsed_strings(gw_cfg):
-            for env_name in DISABLED_SELLER_ENV_NAMES:
-                if re.search(rf"\b{re.escape(env_name)}\b", s):
+            m = DISABLED_SELLER_ENV_RE.search(s)
+            if m:
+                errors.append(
+                    f"{label}: gateway_yaml must not reference {m.group(0)} while seller_marketplace.enabled is false"
+                )
+        if gw_tmpl:
+            for token in re.findall(r"@@([^@\n]+)@@", gw_tmpl):
+                m = DISABLED_SELLER_ENV_RE.search(token)
+                if m:
                     errors.append(
-                        f"{label}: gateway_yaml must not reference {env_name} while seller_marketplace.enabled is false"
+                        f"{label}: gateway_yaml placeholder must not reference {m.group(0)} while seller_marketplace.enabled is false"
                     )
+    elif gw_tmpl:
+        for line in gw_tmpl.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            m = DISABLED_SELLER_ENV_RE.search(line)
+            if m:
+                errors.append(
+                    f"{label}: gateway_yaml must not reference {m.group(0)} while seller_marketplace.enabled is false"
+                )
+    if extra_templates:
+        for tmpl_name, tmpl_text in extra_templates.items():
+            m = DISABLED_SELLER_ENV_RE.search(tmpl_text)
+            if m:
+                errors.append(
+                    f"{label}: template {tmpl_name!r} must not reference {m.group(0)} while seller_marketplace.enabled is false"
+                )
     return errors
 
 
-def _check_retire_databases_env(label: str, services: dict[str, Any]) -> list[str]:
+def _parse_retire_env_value(raw: str) -> tuple[list[str], list[str]]:
+    """Parse a comma-separated retire DB list strictly (stricter than Go:
+    rejects empty/whitespace-only values, leading/trailing/control whitespace,
+    and duplicate names)."""
+    errors: list[str] = []
+    if not raw.strip():
+        return [], ["must not be empty"]
+    if raw != raw.strip() or any(ch in raw for ch in ("\n", "\r", "\t", "\u00a0")):
+        return [], ["must not contain leading/trailing/control whitespace"]
+    seen: set[str] = set()
+    names: list[str] = []
+    for part in raw.split(","):
+        name = part.strip()
+        if not name:
+            errors.append("contains an empty database name")
+        elif any(ch.isspace() for ch in name):
+            errors.append(f"invalid database name {name!r}")
+        elif not REPLICA_DB_NAME_RE.fullmatch(name):
+            errors.append(f"invalid database name {name!r}")
+        elif name == "gateway":
+            errors.append("must not contain 'gateway'")
+        elif name in seen:
+            errors.append(f"contains duplicate database name {name!r}")
+        else:
+            seen.add(name)
+            names.append(name)
+    return names, errors
+
+
+def _check_retire_databases_env(label: str, services: dict[str, Any], require_seller: bool = False) -> list[str]:
     errors: list[str] = []
     for other_name, other_svc in services.items():
-        if other_name == "gateway":
+        if other_name == "gateway" or not isinstance(other_svc, dict):
             continue
-        if RETIRE_DATABASES_ENV_NAME in _env(other_svc):
+        other_raw = other_svc.get("environment")
+        if isinstance(other_raw, list):
+            if any(str(item).partition("=")[0] == RETIRE_DATABASES_ENV_NAME for item in other_raw):
+                errors.append(f"{label}: {other_name}: must not receive {RETIRE_DATABASES_ENV_NAME}")
+        elif RETIRE_DATABASES_ENV_NAME in _env(other_svc):
             errors.append(f"{label}: {other_name}: must not receive {RETIRE_DATABASES_ENV_NAME}")
     gw_svc = services.get("gateway")
     if not isinstance(gw_svc, dict):
         return errors
     gw_raw_env = gw_svc.get("environment")
-    if isinstance(gw_raw_env, dict) and RETIRE_DATABASES_ENV_NAME in gw_raw_env:
-        raw_val = gw_raw_env[RETIRE_DATABASES_ENV_NAME]
-        if not isinstance(raw_val, str):
-            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must be a string")
+    raw: str | None = None
+    if isinstance(gw_raw_env, list):
+        matches: list[Any] = []
+        for item in gw_raw_env:
+            if not isinstance(item, str):
+                k = str(item).partition("=")[0]
+                if k == RETIRE_DATABASES_ENV_NAME:
+                    errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must be a string")
+                    return errors
+                continue
+            k, sep, v = item.partition("=")
+            if k == RETIRE_DATABASES_ENV_NAME:
+                if not sep:
+                    errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must be a KEY=VALUE string")
+                    return errors
+                matches.append(v)
+        if len(matches) > 1:
+            errors.append(f"{label}: gateway: duplicate {RETIRE_DATABASES_ENV_NAME} entries in environment list")
             return errors
-    gw_env = _env(gw_svc)
-    if RETIRE_DATABASES_ENV_NAME not in gw_env:
+        if matches:
+            raw = matches[0]
+    elif isinstance(gw_raw_env, dict):
+        if RETIRE_DATABASES_ENV_NAME in gw_raw_env:
+            raw_val = gw_raw_env[RETIRE_DATABASES_ENV_NAME]
+            if not isinstance(raw_val, str):
+                errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must be a string")
+                return errors
+            raw = raw_val
+    elif gw_raw_env is not None:
+        errors.append(f"{label}: gateway: environment must be a mapping or list")
         return errors
-    raw = gw_env[RETIRE_DATABASES_ENV_NAME]
-    if not raw.strip():
-        errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must not be empty")
+    if raw is None:
+        if require_seller:
+            errors.append(
+                f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must include 'seller' while seller_marketplace.enabled is false"
+            )
         return errors
-    seen: set[str] = set()
-    for part in raw.split(","):
-        name = part.strip()
-        if not name:
-            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} contains an empty database name")
-        elif not REPLICA_DB_NAME_RE.fullmatch(name):
-            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} invalid database name {name!r}")
-        elif name == "gateway":
-            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must not contain 'gateway'")
-        elif name in seen:
-            errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} contains duplicate database name {name!r}")
-        else:
-            seen.add(name)
+    names, parse_errs = _parse_retire_env_value(raw)
+    for err in parse_errs:
+        errors.append(f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} {err}")
+    if require_seller and "seller" not in names and not parse_errs:
+        errors.append(
+            f"{label}: gateway: {RETIRE_DATABASES_ENV_NAME} must include 'seller' while seller_marketplace.enabled is false"
+        )
     return errors
 
 
@@ -3634,11 +3737,33 @@ def check_standby(
     st_cfg, s_errs = _extract_gw_template_cfg(st_tmpl, "docker-compose.standby.yaml")
     errors += s_errs
     if isinstance(st_cfg, dict):
-        errors += _check_disabled_seller_marketplace("docker-compose.standby.yaml", st_cfg)
-    errors += _check_seller_env_absent("docker-compose.standby.yaml", services, st_cfg)
-    errors += _check_retire_databases_env("docker-compose.standby.yaml", services)
+        errors += _check_disabled_seller_marketplace("docker-compose.standby.yaml", st_cfg, st_tmpl)
+    errors += _check_seller_env_absent(
+        "docker-compose.standby.yaml",
+        services,
+        st_cfg,
+        gw_tmpl=st_tmpl,
+        extra_templates={k: v for k, v in templates.items() if k != "gateway_yaml" and isinstance(v, str)},
+    )
+    errors += _check_retire_databases_env("docker-compose.standby.yaml", services, require_seller=True)
     # Seller-config, storage, and shared volume parity with prod.
     if isinstance(prod_compose, dict):
+        prod_svcs = prod_compose.get("services") if isinstance(prod_compose.get("services"), dict) else {}
+        prod_gw_env = _env(prod_svcs.get("gateway") or {}) if isinstance(prod_svcs.get("gateway"), dict) else {}
+        prod_retire_raw = prod_gw_env.get(RETIRE_DATABASES_ENV_NAME)
+        st_retire_raw = gw_env.get(RETIRE_DATABASES_ENV_NAME)
+        if prod_retire_raw is not None and st_retire_raw is not None:
+            p_names, p_r_errs = _parse_retire_env_value(prod_retire_raw)
+            s_names, s_r_errs = _parse_retire_env_value(st_retire_raw)
+            if not p_r_errs and not s_r_errs and set(p_names) != set(s_names):
+                errors.append(
+                    f"docker-compose.standby.yaml: gateway: {RETIRE_DATABASES_ENV_NAME} {sorted(s_names)} "
+                    f"must match docker-compose.prod.yaml {sorted(p_names)}"
+                )
+        elif prod_retire_raw != st_retire_raw:
+            errors.append(
+                f"docker-compose.standby.yaml: gateway: {RETIRE_DATABASES_ENV_NAME} must match docker-compose.prod.yaml"
+            )
         prod_vols = prod_compose.get("volumes") or {}
         if isinstance(st_vols, dict) and isinstance(prod_vols, dict):
             for shared_vol in ("gateway-data", "caddy-data"):

@@ -258,3 +258,140 @@ func TestPassCheckoutRateLimiter(t *testing.T) {
 		t.Fatalf("request after window should be allowed")
 	}
 }
+
+func TestPassWebhookReplayAndEmptyCheckoutIdemKey(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1767000000, 0).UTC()
+	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reqStore.Close() }()
+	db := reqStore.DB()
+	store, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultPassPlanConfig()
+	cfg.SalesEnabled = true
+	cfg.RevocationEnabled = true
+	cfg.Tiers.Pass.StripePriceID = "price_pass_replay"
+	cfg.Radar.ActiveCardListID = "rsl_active_replay"
+	cfg.Radar.BannedCardListID = "rsl_banned_replay"
+	cfg.Radar.BlockedBINs = []string{"000000"}
+	store.SetPassPlanConfig(cfg)
+
+	var mu sync.Mutex
+	var refunds, cancels int
+	var checkoutIdemKeys []string
+	curFunding, curIIN := "credit", "424242"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/customers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cus_r1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
+			mu.Lock()
+			checkoutIdemKeys = append(checkoutIdemKeys, r.Header.Get("Idempotency-Key"))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_r1", "url": "https://checkout.stripe.test/r1"})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/invoices/"):
+			invID := strings.TrimPrefix(r.URL.Path, "/v1/invoices/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": invID, "status": "paid", "paid": true, "customer": "cus_r1", "currency": "usd", "amount_paid": cfg.Tiers.Pass.PriceCents,
+				"payment_intent": "pi_" + invID, "subscription": "sub_r1",
+				"lines": map[string]any{"has_more": false, "data": []any{map[string]any{
+					"amount":   cfg.Tiers.Pass.PriceCents,
+					"quantity": 1,
+					"period":   map[string]any{"start": now.Unix(), "end": now.Add(30 * 24 * time.Hour).Unix()},
+					"price":    map[string]any{"id": "price_pass_replay", "recurring": map[string]any{"interval": "month"}},
+				}}},
+				"charge": map[string]any{
+					"id": "ch_" + invID, "paid": true, "refunded": false, "amount_refunded": 0,
+					"payment_method_details": map[string]any{"card": map[string]any{
+						"fingerprint": "fp_" + invID, "funding": curFunding, "iin": curIIN, "brand": "visa",
+					}},
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/subscriptions/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "sub_r1", "status": "active", "customer": "cus_r1",
+				"current_period_start": now.Unix(), "current_period_end": now.Add(30 * 24 * time.Hour).Unix(),
+				"metadata": map[string]string{"account_id": "acct_r1", "malibu_product": "pass", "pass_tier": "pass"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
+			mu.Lock()
+			refunds++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "re_1"})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/subscriptions/"):
+			mu.Lock()
+			cancels++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "sub_r1", "status": "canceled"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/invoices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}, "has_more": false})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/radar/value_list_items":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "rsli_1"})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	svc := New(Config{
+		Stripe: StripeConfig{
+			SecretKey:     "sk_test_1234567890",
+			WebhookSecret: "whsec_test",
+			APIBaseURL:    srv.URL,
+		},
+	}, store)
+	svc.now = func() time.Time { return now }
+
+	// 1. Two checkouts with empty IdempotencyKey must not collapse onto one key.
+	for i := 0; i < 2; i++ {
+		if _, err := svc.CreatePassCheckout(ctx, PassCheckoutRequest{
+			AccountID: "acct_r1", Tier: billing.PassTierStandard,
+			SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+		}); err != nil {
+			t.Fatalf("checkout %d: %v", i, err)
+		}
+	}
+	mu.Lock()
+	if len(checkoutIdemKeys) != 2 || checkoutIdemKeys[0] != "" || checkoutIdemKeys[1] != "" {
+		t.Fatalf("empty checkout idempotency keys must stay empty, got %v", checkoutIdemKeys)
+	}
+	mu.Unlock()
+
+	// 2. Replaying a validly granted invoice.paid must NOT refund, cancel, or record a strike.
+	for i := 0; i < 2; i++ {
+		if res := svc.handlePassInvoicePaid(ctx, "evt_valid_"+string(rune('0'+i)), "in_valid"); res.status != 0 {
+			t.Fatalf("valid invoice.paid delivery %d failed: %+v", i, res)
+		}
+	}
+	svc.background.Wait()
+	mu.Lock()
+	if refunds != 0 || cancels != 0 {
+		t.Fatalf("replayed valid invoice must not refund/cancel: refunds=%d cancels=%d", refunds, cancels)
+	}
+	mu.Unlock()
+	if paused, err := store.IsPassCheckoutPaused(ctx, "acct_r1", now); err != nil || paused {
+		t.Fatalf("valid replay must not pause account: paused=%v err=%v", paused, err)
+	}
+
+	// 3. Replaying one rejected invoice.paid must record only 1 strike (not pause at threshold 2).
+	curFunding = "prepaid"
+	for i := 0; i < 2; i++ {
+		if res := svc.handlePassInvoicePaid(ctx, "evt_bad_"+string(rune('0'+i)), "in_bad"); res.status != 0 {
+			t.Fatalf("rejected invoice.paid delivery %d failed: %+v", i, res)
+		}
+	}
+	if paused, err := store.IsPassCheckoutPaused(ctx, "acct_r1", now); err != nil || paused {
+		t.Fatalf("replaying ONE rejected invoice must not trip 2-strike pause: paused=%v err=%v", paused, err)
+	}
+	var strikes int
+	if err := db.QueryRowContext(ctx, `SELECT strike_count FROM pass_rejection_strikes WHERE account_id = 'acct_r1'`).Scan(&strikes); err != nil || strikes != 1 {
+		t.Fatalf("expected exactly 1 strike after replaying one rejected invoice, got %d err=%v", strikes, err)
+	}
+}

@@ -1267,8 +1267,9 @@ INSERT INTO pass_subscription_invoices (
 	return granted, replay, err
 }
 
-// RecordPassInvoiceRejected records a rejected invoice with granted=0 idempotently.
-func (s *Store) RecordPassInvoiceRejected(ctx context.Context, in PassInvoiceInput, now time.Time) error {
+// RecordPassInvoiceRejected records a rejected invoice with granted=0 idempotently
+// and reports whether a new rejection row was inserted (false on replay).
+func (s *Store) RecordPassInvoiceRejected(ctx context.Context, in PassInvoiceInput, now time.Time) (bool, error) {
 	in.InvoiceID = unlimTrim(in.InvoiceID)
 	in.SubscriptionID = unlimTrim(in.SubscriptionID)
 	in.AccountID = unlimTrim(in.AccountID)
@@ -1277,22 +1278,29 @@ func (s *Store) RecordPassInvoiceRejected(ctx context.Context, in PassInvoiceInp
 		normTier = PassTierStandard
 	}
 	if !validUnlimitedStripeID(in.InvoiceID) || !validUnlimitedStripeID(in.SubscriptionID) || !unlimitedAccountIDPattern.MatchString(in.AccountID) {
-		return ErrPlanInvalidInput
+		return false, ErrPlanInvalidInput
 	}
 	stamp := utcNow(now).Format(unlimTSFmt)
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	var inserted bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
 			return fmt.Errorf("pass: compat floor: %w", err)
 		}
-		_, err := conn.ExecContext(ctx, `
+		res, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO pass_subscription_invoices (
     stripe_invoice_id, stripe_subscription_id, account_id, tier,
     payment_intent_id, card_fingerprint, amount_cents, granted, created_at_utc
 ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
 			in.InvoiceID, in.SubscriptionID, in.AccountID, normTier,
 			unlimTrim(in.PaymentIntentID), unlimTrim(in.Card.Fingerprint), max(in.AmountCents, 0), stamp)
-		return err
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		inserted = n > 0
+		return nil
 	})
+	return inserted, err
 }
 
 // SetPassSubscriptionStatus updates a Pass subscription row from Stripe state.

@@ -46,7 +46,7 @@ type PassCardStore interface {
 	GetPassSubscriptionByAccount(ctx context.Context, accountID string, now time.Time) (billing.PassSubscriptionRow, bool, error)
 	GetPassSubscriptionByID(ctx context.Context, subID string) (billing.PassSubscriptionRow, bool, error)
 	CheckAndMintPassInvoice(ctx context.Context, in billing.PassInvoiceInput, now time.Time) (granted bool, replay bool, err error)
-	RecordPassInvoiceRejected(ctx context.Context, in billing.PassInvoiceInput, now time.Time) error
+	RecordPassInvoiceRejected(ctx context.Context, in billing.PassInvoiceInput, now time.Time) (inserted bool, err error)
 	SetPassSubscriptionStatus(ctx context.Context, subID, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, canceledAtMs int64, now time.Time) (releasedFPs []string, err error)
 	RevokePassSubscription(ctx context.Context, in billing.PassRevokeInput, now time.Time) (billing.PassRevokeResult, error)
 	LookupPassInvoicePaymentIntent(ctx context.Context, subID string) (string, error)
@@ -246,7 +246,10 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 	_ = s.fillStripeCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	passCfg := ps.PassPlanConfig()
 	expiresAt := now.Add(unlimitedCheckoutSessionTTL).Unix()
-	idemKey := scopedUnlimitedCheckoutIdemKey(req.AccountID, "pass:"+req.IdempotencyKey)
+	var idemKey string
+	if raw := strings.TrimSpace(req.IdempotencyKey); raw != "" {
+		idemKey = scopedUnlimitedCheckoutIdemKey(req.AccountID, "pass:"+raw)
+	}
 	sess, err := s.stripeClient.createPassCheckoutSession(ctx, customerID, req.AccountID, check.Tier, check.StripePriceID, req.InviteCodeHash, req.SuccessURL, req.CancelURL, idemKey, passCfg.Radar.Require3DS, expiresAt)
 	if err != nil {
 		releaseInvite()
@@ -497,14 +500,18 @@ func (s *Service) handlePassCheckoutExpired(ctx context.Context, raw json.RawMes
 
 func (s *Service) rejectPassInvoice(ctx context.Context, ps PassCardStore, eventID, reason string, in billing.PassInvoiceInput, st stripeSubscription, refund bool) unlimitedEventResult {
 	s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Str("subscription_id", st.ID).Str("account_id", in.AccountID).Str("reason", reason).Msg("pass webhook: invoice rejected; refunding and canceling")
-	if err := ps.RecordPassInvoiceRejected(ctx, in, s.now().UTC()); err != nil {
+	inserted, err := ps.RecordPassInvoiceRejected(ctx, in, s.now().UTC())
+	if err != nil {
 		return unlimitedFail(err)
 	}
 	if in.InviteCodeHash != "" {
 		_ = ps.ReleasePassInviteCode(ctx, in.InviteCodeHash, in.AccountID)
 	}
-	// Record post-charge rejection strike to pause repeated fee-farming attempts.
-	_ = ps.RecordPassRejectionStrike(ctx, in.AccountID, s.now().UTC())
+	// Record post-charge rejection strike at most once per rejected invoice so
+	// Stripe webhook redeliveries never falsely trip the checkout pause.
+	if inserted {
+		_ = ps.RecordPassRejectionStrike(ctx, in.AccountID, s.now().UTC())
+	}
 	if refund && in.PaymentIntentID != "" && in.AmountCents > 0 {
 		if err := s.stripeClient.RefundPaymentIntent(ctx, in.PaymentIntentID, stripePassProduct, "pass_rejected", "pass-refund:"+in.InvoiceID); err != nil {
 			var apiErr *stripeAPIError
@@ -688,20 +695,23 @@ func (s *Service) startPassCardRadarSync(ctx context.Context) {
 			}
 			cards, err := ps.UnlistedPassCards(ctx, item.state, passRadarBatchSize)
 			if err != nil {
+				s.cfg.Logger.Warn().Err(err).Str("state", item.state).Msg("pass radar: unlisted card lookup failed")
 				continue
 			}
-			callCtx, cancel := context.WithTimeout(ctx, trialCardPassCap)
 			for _, fp := range cards {
-				if err := s.stripeClient.AddRadarListItem(callCtx, item.listID, fp); err != nil {
-					if radarItemRefused(err) {
-						s.cfg.Logger.Warn().Err(err).Str("state", item.state).Msg("pass radar: stripe refused card fingerprint; skipping")
+				callCtx, cancel := context.WithTimeout(ctx, passRadarCallCap)
+				addErr := s.stripeClient.AddRadarListItem(callCtx, item.listID, fp)
+				if addErr != nil {
+					cancel()
+					if radarItemRefused(addErr) {
+						s.cfg.Logger.Warn().Err(addErr).Str("state", item.state).Msg("pass radar: stripe refused card fingerprint; skipping")
 						continue
 					}
 					break
 				}
 				_ = ps.MarkPassCardRadarListed(callCtx, item.state, fp)
+				cancel()
 			}
-			cancel()
 		}
 	}()
 }

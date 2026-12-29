@@ -482,7 +482,10 @@ type UnlimitedStatus struct {
 	// hour bucket in the fast lane, or the cumulative oldest buckets that roll
 	// off to bring usage back under the daily allowance in the slow or
 	// metered-by-day lane. Zero when DailyResetUTC is empty or there is no
-	// usage.
+	// usage. In "fixed" mode, DailyResetMode, DailyResetUTC, and
+	// DailyResetRolloffUnits are omitted when FairUseUnitsPerDay is 0, and
+	// DailyResetUTC / DailyResetRolloffUnits are omitted when the period
+	// ceiling is exceeded.
 	DailyResetRolloffUnits int64 `json:"daily_reset_rolloff_units,omitempty"`
 }
 
@@ -559,6 +562,9 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureUnlimitedPaceColumns(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUnlimitedDailyBackfill(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUnlimitedSubscriptionTelemetryColumns(ctx); err != nil {
@@ -768,6 +774,7 @@ func (s *Store) ensureUnlimitedPaceColumns(ctx context.Context) error {
 		{"ewma_units", `ALTER TABLE unlimited_pace ADD COLUMN ewma_units INTEGER NOT NULL DEFAULT 0 CHECK(ewma_units >= 0)`},
 		{"mirror_next_ms", `ALTER TABLE unlimited_pace ADD COLUMN mirror_next_ms INTEGER NOT NULL DEFAULT 0`},
 		{"deferred_units", `ALTER TABLE unlimited_pace ADD COLUMN deferred_units INTEGER NOT NULL DEFAULT 0 CHECK(deferred_units >= 0)`},
+		{"legacy_updated_ms", `ALTER TABLE unlimited_pace ADD COLUMN legacy_updated_ms INTEGER NOT NULL DEFAULT 0`},
 	} {
 		exists, err := s.columnExists(ctx, "unlimited_pace", item.column)
 		if err != nil {
@@ -873,6 +880,168 @@ func unlimitedHourBucketMs(tsMs int64) int64 {
 		return (tsMs / unlimitedHourMs) * unlimitedHourMs
 	}
 	return ((tsMs - unlimitedHourMs + 1) / unlimitedHourMs) * unlimitedHourMs
+}
+
+// ensureUnlimitedDailyBackfill performs a one-time idempotent backfill of
+// the current fixed daily cycle from unlimited_usage_hourly when upgrading an
+// existing database whose unlimited_usage_daily table is empty. It only reads
+// hourly buckets at or after cycleStartMs so pre-period trial usage is never
+// pulled into a paid cycle.
+func (s *Store) ensureUnlimitedDailyBackfill(ctx context.Context) error {
+	var hasDaily, hasHourly int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_usage_daily LIMIT 1)`).Scan(&hasDaily); err != nil {
+		return fmt.Errorf("unlimited plan: check daily backfill: %w", err)
+	}
+	if hasDaily == 1 {
+		return nil
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_usage_hourly LIMIT 1)`).Scan(&hasHourly); err != nil {
+		return fmt.Errorf("unlimited plan: check hourly for daily backfill: %w", err)
+	}
+	if hasHourly == 0 {
+		return nil
+	}
+	nowMs := time.Now().UTC().UnixMilli()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var inTxDaily int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_usage_daily LIMIT 1)`).Scan(&inTxDaily); err != nil {
+			return fmt.Errorf("unlimited plan: recheck daily backfill: %w", err)
+		}
+		if inTxDaily == 1 {
+			return nil
+		}
+		type activeRow struct {
+			accountID string
+			period    unlimitedPeriod
+		}
+		rows, err := conn.QueryContext(ctx, `
+SELECT account_id, id, idempotency_key, model, period_start_ms, period_end_ms, agents
+  FROM plan_fee_charges
+ WHERE tier = 'unlimited' AND period_start_ms <= ? AND period_end_ms > ?
+   AND `+unrevokedFeeSQL+`
+ ORDER BY period_start_ms DESC, id DESC`, nowMs, nowMs)
+		if err != nil {
+			return fmt.Errorf("unlimited plan: daily backfill periods: %w", err)
+		}
+		seen := make(map[string]bool)
+		var active []activeRow
+		for rows.Next() {
+			var r activeRow
+			if err := rows.Scan(&r.accountID, &r.period.chargeID, &r.period.idempotencyKey, &r.period.model, &r.period.startMs, &r.period.endMs, &r.period.agents); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("unlimited plan: daily backfill scan: %w", err)
+			}
+			if seen[r.accountID] {
+				continue
+			}
+			seen[r.accountID] = true
+			active = append(active, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("unlimited plan: daily backfill iter: %w", err)
+		}
+		_ = rows.Close()
+		for _, r := range active {
+			anchor, err := unlimitedFixedCycleAnchorTx(ctx, conn, r.accountID, r.period)
+			if err != nil {
+				return err
+			}
+			cycleStartMs, _ := unlimitedFixedDailyCycle(anchor, nowMs)
+			if cycleStartMs <= 0 {
+				continue
+			}
+			var total int64
+			hRows, err := conn.QueryContext(ctx, `
+SELECT fair_use_units FROM unlimited_usage_hourly
+ WHERE account_id = ? AND hour_bucket_ms >= ?`, r.accountID, cycleStartMs)
+			if err != nil {
+				return fmt.Errorf("unlimited plan: daily backfill hourly lookup: %w", err)
+			}
+			for hRows.Next() {
+				var u int64
+				if err := hRows.Scan(&u); err != nil {
+					_ = hRows.Close()
+					return fmt.Errorf("unlimited plan: daily backfill hourly scan: %w", err)
+				}
+				if u > 0 {
+					total = satAdd(total, u)
+				}
+			}
+			if err := hRows.Err(); err != nil {
+				_ = hRows.Close()
+				return fmt.Errorf("unlimited plan: daily backfill hourly iter: %w", err)
+			}
+			_ = hRows.Close()
+			if total <= 0 {
+				continue
+			}
+			if _, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO unlimited_usage_daily (account_id, cycle_start_ms, fair_use_units)
+VALUES (?, ?, ?)`, r.accountID, cycleStartMs, total); err != nil {
+				return fmt.Errorf("unlimited plan: daily backfill insert: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// unlimitedFixedCycleAnchorTx returns the period start time anchoring fixed
+// 24-hour daily cycles for cur. Annual card subscriptions are split into 12
+// slices of ~30d10h ("stripe:<invoice_id>:<slice>"); anchoring all slices of
+// the same invoice to slice 0 keeps reset time-of-day fixed across the year
+// with no 10-hour double-reset or orphaned cross-slice rows.
+func unlimitedFixedCycleAnchorTx(ctx context.Context, q allowanceDB, accountID string, cur unlimitedPeriod) (int64, error) {
+	if cur.startMs <= 0 {
+		return 0, nil
+	}
+	key := cur.idempotencyKey
+	if strings.Contains(key, ":seat:") {
+		var baseKey string
+		err := q.QueryRowContext(ctx, `
+SELECT idempotency_key
+  FROM plan_fee_charges
+ WHERE account_id = ? AND tier = 'unlimited'
+   AND period_start_ms = ? AND period_end_ms = ?
+   AND instr(idempotency_key, ':seat:') = 0
+   AND `+unrevokedFeeSQL+`
+ ORDER BY id ASC LIMIT 1`, accountID, cur.startMs, cur.endMs).Scan(&baseKey)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("unlimited plan: seat base anchor lookup: %w", err)
+		}
+		if err == nil {
+			key = baseKey
+		}
+	}
+	if strings.HasPrefix(key, "stripe:") && !strings.Contains(key, ":seat:") {
+		if idx := strings.LastIndexByte(key, ':'); idx > len("stripe:")-1 {
+			suffix := key[idx+1:]
+			allDigits := len(suffix) > 0
+			for i := 0; i < len(suffix); i++ {
+				if suffix[i] < '0' || suffix[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits && suffix != "0" {
+				slice0Key := key[:idx] + ":0"
+				var firstStart int64
+				err := q.QueryRowContext(ctx, `
+SELECT period_start_ms
+  FROM plan_fee_charges
+ WHERE account_id = ? AND tier = 'unlimited' AND idempotency_key = ?
+   AND `+unrevokedFeeSQL+`
+ ORDER BY id ASC LIMIT 1`, accountID, slice0Key).Scan(&firstStart)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return 0, fmt.Errorf("unlimited plan: annual anchor lookup: %w", err)
+				}
+				if err == nil && firstStart > 0 {
+					return firstStart, nil
+				}
+			}
+		}
+	}
+	return cur.startMs, nil
 }
 
 // unlimitedFixedDailyCycle returns the [cycleStartMs, cycleEndMs) 24-hour
@@ -1079,12 +1248,12 @@ DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms <= ?`
 		return fmt.Errorf("unlimited plan: clear trial hourly usage: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `
-DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
+DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms <= ?`,
 		accountID, periodStartMs); err != nil {
 		return fmt.Errorf("unlimited plan: clear trial daily usage: %w", err)
 	}
 	if lazy {
-		if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id = ? AND updated_ms < ?`, accountID, periodStartMs); err != nil {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id = ? AND updated_ms < ? AND legacy_updated_ms < ?`, accountID, periodStartMs, periodStartMs); err != nil {
 			return fmt.Errorf("unlimited plan: clear trial pace: %w", err)
 		}
 		return nil
@@ -1309,22 +1478,34 @@ type unlimitedPaceRow struct {
 	mirrorMs int64
 	// deferred is the deferred debt (deferred_units).
 	deferred int64
+	// legacyUpdatedMs records the last legacy-clock write timestamp when
+	// updatedMs is 0 (burst == 0).
+	legacyUpdatedMs int64
+}
+
+// paceLastMs returns the last write timestamp for either the token bucket
+// (updatedMs > 0) or the legacy clock (legacyUpdatedMs > 0).
+func (r unlimitedPaceRow) paceLastMs() int64 {
+	if r.updatedMs > 0 {
+		return r.updatedMs
+	}
+	return r.legacyUpdatedMs
 }
 
 // resetForFixedCycle clears slow-lane debt from a previous fixed daily cycle
 // while preserving ewma (the moving average request size).
 //
-// On the token bucket (updated_ms > 0), updated_ms tracks the last pace write;
-// any row updated before cycleStartMs resets completely to a full burst with
-// zero deferred debt and zero next_admit_ms. On legacy-clock rows
-// (updated_ms == 0), next_admit_ms is the only timestamp; clear it only once
-// its deadline precedes cycleStartMs so in-cycle legacy debt is never wiped.
+// On the token bucket (updated_ms > 0) and legacy clock (legacy_updated_ms > 0),
+// any row last written before cycleStartMs resets completely to a full burst
+// with zero deferred debt and zero next_admit_ms. On pre-migration legacy rows
+// (both timestamps 0), clear once next_admit_ms precedes cycleStartMs so
+// in-cycle legacy debt is never wiped.
 func (r unlimitedPaceRow) resetForFixedCycle(cycleStartMs, burst int64) unlimitedPaceRow {
 	if !r.found || cycleStartMs <= 0 {
 		return r
 	}
-	if r.updatedMs > 0 {
-		if r.updatedMs < cycleStartMs {
+	if lastMs := r.paceLastMs(); lastMs > 0 {
+		if lastMs < cycleStartMs {
 			return unlimitedPaceRow{found: true, balance: burst, ewma: r.ewma}
 		}
 		return r
@@ -1337,8 +1518,8 @@ func (r unlimitedPaceRow) resetForFixedCycle(cycleStartMs, burst int64) unlimite
 
 func unlimitedPaceTx(ctx context.Context, q allowanceDB, accountID string) (unlimitedPaceRow, error) {
 	var r unlimitedPaceRow
-	err := q.QueryRowContext(ctx, `SELECT next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units FROM unlimited_pace WHERE account_id = ?`, accountID).
-		Scan(&r.nextAdmitMs, &r.balance, &r.updatedMs, &r.ewma, &r.mirrorMs, &r.deferred)
+	err := q.QueryRowContext(ctx, `SELECT next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units, legacy_updated_ms FROM unlimited_pace WHERE account_id = ?`, accountID).
+		Scan(&r.nextAdmitMs, &r.balance, &r.updatedMs, &r.ewma, &r.mirrorMs, &r.deferred, &r.legacyUpdatedMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return unlimitedPaceRow{}, nil
 	}
@@ -1604,15 +1785,22 @@ func admitUnlimitedCheckTx(ctx context.Context, conn *sql.Conn, cfg config.Unlim
 	var dailyUnits, resetMs, fixedCycleStartMs int64
 	if lim.dailyUnits > 0 {
 		if resetMode == UnlimitedDailyResetFixed {
+			anchorMs, err := unlimitedFixedCycleAnchorTx(ctx, conn, accountID, cur)
+			if err != nil {
+				return UnlimitedAdmit{}, err
+			}
 			var cycleEndMs int64
-			fixedCycleStartMs, cycleEndMs = unlimitedFixedDailyCycle(cur.startMs, nowMs)
+			fixedCycleStartMs, cycleEndMs = unlimitedFixedDailyCycle(anchorMs, nowMs)
 			dailyUnits, err = unlimitedFixedDailyUsageTx(ctx, conn, accountID, fixedCycleStartMs)
+			if err != nil {
+				return UnlimitedAdmit{}, err
+			}
 			resetMs = cycleEndMs
 		} else {
 			dailyUnits, resetMs, err = unlimitedDailyWindowTx(ctx, conn, accountID, nowMs, lim.dailyUnits)
-		}
-		if err != nil {
-			return UnlimitedAdmit{}, err
+			if err != nil {
+				return UnlimitedAdmit{}, err
+			}
 		}
 		if !lim.slowLaneOn() && (dailyUnits >= lim.dailyUnits || incomingUnits > lim.dailyUnits-dailyUnits) {
 			return UnlimitedAdmit{}, nil
@@ -1912,6 +2100,10 @@ func recordUnlimitedUsageTx(ctx context.Context, conn *sql.Conn, cfg config.Unli
 }
 
 func recordUnlimitedUsageWithOptionsTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, admittedAt, closedAt time.Time, prompt, cached, completion int64, updateEWMA bool) error {
+	return recordUnlimitedUsageFullTx(ctx, conn, cfg, accountID, admittedAt, closedAt, prompt, cached, completion, updateEWMA, false)
+}
+
+func recordUnlimitedUsageFullTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, admittedAt, closedAt time.Time, prompt, cached, completion int64, updateEWMA, offline bool) error {
 	prompt = max(prompt, 0)
 	completion = max(completion, 0)
 	if prompt == 0 && completion == 0 {
@@ -1962,7 +2154,17 @@ DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms < ?`,
 		accountID, pruneBeforeMs); err != nil {
 		return fmt.Errorf("unlimited plan: prune daily usage: %w", err)
 	}
-	cycleStartMs, _ := unlimitedFixedDailyCycle(cur.startMs, effectiveMs)
+	anchorMs, err := unlimitedFixedCycleAnchorTx(ctx, conn, accountID, cur)
+	if err != nil {
+		return err
+	}
+	dailyAtMs := effectiveMs
+	if offline && !admittedAt.IsZero() {
+		// Late-admitted offline holds charge the fixed daily cycle in which
+		// they were served, preventing a Day-1 outage from consuming Day-2 quota.
+		dailyAtMs = admittedAt.UnixMilli()
+	}
+	cycleStartMs, cycleEndMs := unlimitedFixedDailyCycle(anchorMs, dailyAtMs)
 	if cycleStartMs > 0 {
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO unlimited_usage_daily (account_id, cycle_start_ms, fair_use_units)
@@ -1987,6 +2189,21 @@ DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
 	var daily, fixedCycleStartMs int64
 	if resetMode == UnlimitedDailyResetFixed {
 		fixedCycleStartMs = cycleStartMs
+		if effectiveMs >= cur.endMs {
+			if nextCur, nextActive, _, nErr := currentUnlimitedPeriodTx(ctx, conn, accountID, effectiveMs); nErr != nil {
+				return nErr
+			} else if nextActive {
+				nextAnchor, aErr := unlimitedFixedCycleAnchorTx(ctx, conn, accountID, nextCur)
+				if aErr != nil {
+					return aErr
+				}
+				if nextAnchor != anchorMs {
+					// A newer non-slice period has started; do not carry debt
+					// from the expired period onto the new period's pace row.
+					return nil
+				}
+			}
+		}
 		daily, err = unlimitedFixedDailyUsageTx(ctx, conn, accountID, cycleStartMs)
 	} else {
 		daily, err = unlimitedDailyUsageTx(ctx, conn, accountID, effectiveMs)
@@ -1995,7 +2212,7 @@ DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
 		return err
 	}
 	if lim.slowLaneBucketOn() {
-		return settleUnlimitedBucketTx(ctx, conn, lim, accountID, effectiveMs, daily, units, fixedCycleStartMs, updateEWMA)
+		return settleUnlimitedBucketTx(ctx, conn, lim, accountID, effectiveMs, daily, units, fixedCycleStartMs, cycleEndMs, updateEWMA)
 	}
 	if daily <= lim.dailyUnits {
 		return nil
@@ -2004,9 +2221,9 @@ DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
 	paced := min(units, over)
 	rate := lim.slowLaneRate(over)
 	// paced units take paced/rate hours of the slow-lane clock. Compute the
-	// next_admit_ms advance atomically inside the SQL UPSERT (and inside the
-	// caller's BEGIN IMMEDIATE transaction) so concurrent closes never lose
-	// pace debt, capped at effectiveMs + UnlimitedMaxPaceDebt.
+	// next_admit_ms advance atomically inside the caller's BEGIN IMMEDIATE
+	// transaction so concurrent closes never lose pace debt, capped at
+	// effectiveMs + UnlimitedMaxPaceDebt.
 	debtBig := new(big.Int).Mul(big.NewInt(paced), big.NewInt(unlimitedHourMs))
 	debtBig.Quo(debtBig, big.NewInt(rate))
 	maxDebtMs := UnlimitedMaxPaceDebt.Milliseconds()
@@ -2014,22 +2231,37 @@ DELETE FROM unlimited_usage_daily WHERE account_id = ? AND cycle_start_ms < ?`,
 	if debtBig.IsInt64() && debtBig.Int64() < maxDebtMs {
 		debtMs = debtBig.Int64()
 	}
-	capMs := effectiveMs + maxDebtMs
-	initialNext := effectiveMs + debtMs
-	if initialNext > capMs {
-		initialNext = capMs
+	capMs := satAdd(effectiveMs, maxDebtMs)
+	paceRow, err := unlimitedPaceTx(ctx, conn, accountID)
+	if err != nil {
+		return err
 	}
+	if fixedCycleStartMs > 0 && paceRow.paceLastMs() >= cycleEndMs {
+		// Out-of-order close from an earlier cycle: do not stack its debt onto
+		// a pace row that has already advanced into a later cycle.
+		return nil
+	}
+	resetRow := paceRow.resetForFixedCycle(fixedCycleStartMs, 0)
+	baseNext := max(resetRow.nextAdmitMs, effectiveMs)
+	nextAdmitMs := max(resetRow.nextAdmitMs, min(capMs, satAdd(baseNext, debtMs)))
 	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
 		return fmt.Errorf("unlimited plan: record compat floor on pace: %w", err)
 	}
+	// Reset bucket columns on legacy-clock writes so switching from token
+	// bucket (updated_ms > 0) back to legacy clock never leaves stale
+	// updated_ms that resetForFixedCycle would mistake for a prior-cycle
+	// bucket row, while preserving ewma_units.
 	if _, err := conn.ExecContext(ctx, `
-INSERT INTO unlimited_pace (account_id, next_admit_ms) VALUES (?, ?)
+INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units, legacy_updated_ms)
+VALUES (?, ?, 0, 0, 0, 0, 0, ?)
 ON CONFLICT(account_id) DO UPDATE SET
-    next_admit_ms = MAX(
-        next_admit_ms,
-        MIN(?, MAX(next_admit_ms, ?) + ?)
-    )`,
-		accountID, initialNext, capMs, effectiveMs, debtMs); err != nil {
+    next_admit_ms = ?,
+    balance_units = 0,
+    updated_ms = 0,
+    mirror_next_ms = 0,
+    deferred_units = 0,
+    legacy_updated_ms = ?`,
+		accountID, nextAdmitMs, effectiveMs, nextAdmitMs, effectiveMs); err != nil {
 		return fmt.Errorf("unlimited plan: advance pace: %w", err)
 	}
 	return nil
@@ -2051,10 +2283,16 @@ ON CONFLICT(account_id) DO UPDATE SET
 // pacing from the same state; clock debt another writer added past the
 // previous mirror is folded into the balance here (balanceAt), so
 // overwriting next_admit_ms loses none of it.
-func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedLimits, accountID string, effectiveMs, daily, units, fixedCycleStartMs int64, updateEWMA bool) error {
+func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedLimits, accountID string, effectiveMs, daily, units, fixedCycleStartMs, fixedCycleEndMs int64, updateEWMA bool) error {
 	row, err := unlimitedPaceTx(ctx, conn, accountID)
 	if err != nil {
 		return err
+	}
+	if fixedCycleStartMs > 0 && fixedCycleEndMs > 0 && row.paceLastMs() >= fixedCycleEndMs {
+		// Out-of-order close from an earlier fixed cycle: the pace row has
+		// already moved to a newer cycle, so do not debit prior-cycle debt
+		// against it or rewind/overwrite its state.
+		return nil
 	}
 	row = row.resetForFixedCycle(fixedCycleStartMs, lim.burst)
 	over := max(daily-lim.dailyUnits, 0)
@@ -2090,14 +2328,15 @@ func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedL
 		return fmt.Errorf("unlimited plan: record compat floor on pace: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `
-INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units) VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units, legacy_updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
 ON CONFLICT(account_id) DO UPDATE SET
     next_admit_ms = excluded.next_admit_ms,
     balance_units = excluded.balance_units,
     updated_ms = excluded.updated_ms,
     ewma_units = excluded.ewma_units,
     mirror_next_ms = excluded.mirror_next_ms,
-    deferred_units = excluded.deferred_units`,
+    deferred_units = excluded.deferred_units,
+    legacy_updated_ms = 0`,
 		accountID, next, b.bal, nowMs, ewma, next, b.deferred); err != nil {
 		return fmt.Errorf("unlimited plan: settle pace bucket: %w", err)
 	}
@@ -2198,8 +2437,12 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 		st.DailyResetMode = resetMode
 	}
 	if resetMode == UnlimitedDailyResetFixed && lim.dailyUnits > 0 {
+		anchorMs, err := unlimitedFixedCycleAnchorTx(ctx, q, accountID, cur)
+		if err != nil {
+			return UnlimitedStatus{}, err
+		}
 		var cycleEndMs int64
-		fixedCycleStartMs, cycleEndMs = unlimitedFixedDailyCycle(cur.startMs, nowMs)
+		fixedCycleStartMs, cycleEndMs = unlimitedFixedDailyCycle(anchorMs, nowMs)
 		st.FairUseUnits24h, err = unlimitedFixedDailyUsageTx(ctx, q, accountID, fixedCycleStartMs)
 		if err != nil {
 			return UnlimitedStatus{}, err
@@ -2220,14 +2463,14 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 			return UnlimitedStatus{}, err
 		}
 	}
-	if resetMs > 0 && (lim.dailyUnits > 0 || resetMode == UnlimitedDailyResetRolling) {
+	st.FairUseDailyExceeded = lim.dailyUnits > 0 && st.FairUseUnits24h >= lim.dailyUnits
+	periodExceeded := lim.periodUnits > 0 && st.FairUseUnits >= lim.periodUnits
+	if resetMs > 0 && ((lim.dailyUnits > 0 && !(resetMode == UnlimitedDailyResetFixed && periodExceeded)) || resetMode == UnlimitedDailyResetRolling) {
 		st.DailyResetUTC = time.UnixMilli(resetMs).UTC().Format(time.RFC3339)
 		if rolloffUnits > 0 {
 			st.DailyResetRolloffUnits = rolloffUnits
 		}
 	}
-	st.FairUseDailyExceeded = lim.dailyUnits > 0 && st.FairUseUnits24h >= lim.dailyUnits
-	periodExceeded := lim.periodUnits > 0 && st.FairUseUnits >= lim.periodUnits
 	if st.FairUseDailyExceeded && lim.slowLaneOn() && !periodExceeded {
 		st.SlowLane = true
 		st.SlowLaneUnitsPerHour = lim.slowLaneRate(st.FairUseUnits24h - lim.dailyUnits)

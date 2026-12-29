@@ -83,6 +83,21 @@ unlimited_plan:
 	if cfg.UnlimitedPlan.DailyResetMode != "rolling" {
 		t.Fatalf("DailyResetMode=%q, want rolling", cfg.UnlimitedPlan.DailyResetMode)
 	}
+	baseFixed := writeYAML(t, "base-reset-fixed.yaml", `
+auth:
+  operator_key: 0123456789abcdefABCDEFghijklmnop
+  gateway_service_token: fedcba9876543210PONMLKJIHGFEDCBA
+unlimited_plan:
+  sales_enabled: true
+  daily_reset_mode: fixed
+`)
+	cfgFixed, _, err := LoadWithOverlayDigests(baseFixed, "")
+	if err != nil {
+		t.Fatalf("LoadWithOverlayDigests(fixed): %v", err)
+	}
+	if cfgFixed.UnlimitedPlan.DailyResetMode != "fixed" {
+		t.Fatalf("DailyResetMode=%q, want fixed", cfgFixed.UnlimitedPlan.DailyResetMode)
+	}
 }
 
 func TestUnlimitedPlanYAMLPartialAndZeroOverrides(t *testing.T) {

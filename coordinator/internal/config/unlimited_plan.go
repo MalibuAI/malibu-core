@@ -32,15 +32,15 @@ type UnlimitedPlanConfig struct {
 	// 24-hour hourly-bucket window.
 	DailyResetMode string `yaml:"daily_reset_mode"`
 	// SlowLaneStartUnitsPerHour is the slow-lane pace per agent right after
-	// the daily allowance is used up. Each SlowLaneDecayStepUnits of rolling
-	// 24h usage past the allowance halves the pace, down to
+	// the daily allowance is used up. Each SlowLaneDecayStepUnits of daily
+	// cycle usage past the allowance halves the pace, down to
 	// SlowLaneFloorUnitsPerHour. 0 disables the slow lane: past the daily
 	// allowance, covered requests are billed at normal rates (pre-rebuild
 	// behaviour).
 	SlowLaneStartUnitsPerHour int64 `yaml:"slow_lane_start_units_per_hour"`
 	// SlowLaneFloorUnitsPerHour is the lowest slow-lane pace per agent.
 	SlowLaneFloorUnitsPerHour int64 `yaml:"slow_lane_floor_units_per_hour"`
-	// SlowLaneDecayStepUnits is the rolling 24h usage past the allowance, per
+	// SlowLaneDecayStepUnits is the daily-cycle usage past the allowance, per
 	// agent, after which the slow-lane pace halves again.
 	SlowLaneDecayStepUnits int64 `yaml:"slow_lane_decay_step_units"`
 	// SlowLaneBurstUnits is the slow-lane token bucket size per agent. The

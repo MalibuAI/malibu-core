@@ -1091,6 +1091,8 @@ class ProdComposeTest(unittest.TestCase):
                     "paid_model_id": "deepseek-v4.1-flash-1214",
                     "upstream_id": "deepseek-v4.1-flash-1214-free",
                     "min_tier": "entry_paid",
+                    "max_output_tokens": 65536,
+                    "context_window": 131072,
                 },
                 {
                     "model_id": "deepseek-v4.1-flash-1214-uncensored-free",

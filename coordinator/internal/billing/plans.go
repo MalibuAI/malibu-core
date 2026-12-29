@@ -544,7 +544,7 @@ func hasPaidHistoryTx(ctx context.Context, q allowanceDB, accountID string) (boo
 	var found int
 	if err := q.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
-    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND funding <> 'operator_grant')
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND funding IN ('balance', 'stripe_subscription'))
     OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
     OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')
     OR EXISTS(SELECT 1 FROM plan_subscriptions WHERE account_id = ?1)`, accountID).Scan(&found); err != nil {

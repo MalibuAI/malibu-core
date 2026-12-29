@@ -373,9 +373,15 @@ func (s *Server) supportMemoryPeekPeriod(key string, limit int, period time.Dura
 
 type publicIssuanceBatchStore interface {
 	ReservePublicIssuanceBatch(ctx context.Context, reservations []storage.PublicIssuanceReservation) error
+	DeletePublicIssuanceBatch(ctx context.Context, reservations []storage.PublicIssuanceReservation) error
 }
 
-func (s *Server) supportUnpaidCreateAllow(w http.ResponseWriter, r *http.Request, accountID, ip string) bool {
+// supportUnpaidCreateAllow peeks in-memory unpaid caps, reserves all durable
+// quotas atomically in a single transaction when supported, and returns commit
+// and release callbacks: call commitMem after the ticket opens/claims, or
+// release to roll back the durable reservation if it fails or is a no-op.
+func (s *Server) supportUnpaidCreateAllow(w http.ResponseWriter, r *http.Request, accountID, ip string) (commitMem, release func(), ok bool) {
+	noop := func() {}
 	now := s.now()
 	ipKey := signupIPKey(ip)
 	subKey := signupSubnetKey(ip)
@@ -391,39 +397,48 @@ func (s *Server) supportUnpaidCreateAllow(w http.ResponseWriter, r *http.Request
 		!s.supportMemoryPeekPeriod(subMemKey, supportUnpaidCreatePerSubPerHour, time.Hour) ||
 		!s.supportMemoryPeekPeriod(subDayMemKey, supportUnpaidCreatePerSubPerDay, 24*time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_rate_limited", "Too many support messages. Please wait a little and try again.")
-		return false
+		return noop, noop, false
 	}
 
+	// Keep the per-account 24h reservation last so non-batch fallback stores
+	// also avoid burning the caller's daily slot on a shared IP/subnet denial.
 	reservations := []storage.PublicIssuanceReservation{
-		{Surface: "support_unpaid_ticket_create_day", ClientIP: accountID, WindowStart: now.Add(-24 * time.Hour), Limit: supportUnpaidBuyerCreatePerDay, CreatedAt: now},
 		{Surface: "support_unpaid_ticket_create_ip", ClientIP: ipKey, WindowStart: now.Add(-time.Hour), Limit: supportUnpaidCreatePerIPPerHour, CreatedAt: now},
 		{Surface: "support_unpaid_ticket_create_sub", ClientIP: subKey, WindowStart: now.Add(-time.Hour), Limit: supportUnpaidCreatePerSubPerHour, CreatedAt: now},
 		{Surface: "support_unpaid_ticket_create_sub_day", ClientIP: subKey, WindowStart: now.Add(-24 * time.Hour), Limit: supportUnpaidCreatePerSubPerDay, CreatedAt: now},
+		{Surface: "support_unpaid_ticket_create_day", ClientIP: accountID, WindowStart: now.Add(-24 * time.Hour), Limit: supportUnpaidBuyerCreatePerDay, CreatedAt: now},
 	}
+	release = noop
 	if bs, ok := s.store.(publicIssuanceBatchStore); ok {
 		err := bs.ReservePublicIssuanceBatch(r.Context(), reservations)
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_rate_limited", "Too many support messages. Please wait a little and try again.")
-			return false
+			return noop, noop, false
 		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "server_error", "support_limit_check_failed", "Could not check support rate limit")
-			return false
+			return noop, noop, false
+		}
+		release = func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = bs.DeletePublicIssuanceBatch(rctx, reservations)
 		}
 	} else {
 		for _, res := range reservations {
 			if !s.supportDurableRateLimitWindow(w, r, res.Surface, res.ClientIP, res.Limit, res.CreatedAt.Sub(res.WindowStart)) {
-				return false
+				return noop, noop, false
 			}
 		}
 	}
 
-	// Update in-memory burst shields only after the durable batch committed.
-	s.supportMemoryAllowPeriod(dayKey, supportUnpaidBuyerCreatePerDay, 24*time.Hour)
-	s.supportMemoryAllowPeriod(ipMemKey, supportUnpaidCreatePerIPPerHour, time.Hour)
-	s.supportMemoryAllowPeriod(subMemKey, supportUnpaidCreatePerSubPerHour, time.Hour)
-	s.supportMemoryAllowPeriod(subDayMemKey, supportUnpaidCreatePerSubPerDay, 24*time.Hour)
-	return true
+	commitMem = func() {
+		s.supportMemoryAllowPeriod(dayKey, supportUnpaidBuyerCreatePerDay, 24*time.Hour)
+		s.supportMemoryAllowPeriod(ipMemKey, supportUnpaidCreatePerIPPerHour, time.Hour)
+		s.supportMemoryAllowPeriod(subMemKey, supportUnpaidCreatePerSubPerHour, time.Hour)
+		s.supportMemoryAllowPeriod(subDayMemKey, supportUnpaidCreatePerSubPerDay, 24*time.Hour)
+	}
+	return commitMem, release, true
 }
 
 func (s *Server) supportVisitorLimits() storage.SupportVisitorLimits {
@@ -740,13 +755,16 @@ func (s *Server) handleTicketsCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxOpen := supportMaxOpenPerAccount
+	commitUnpaidMem, releaseUnpaid := func() {}, func() {}
 	if hasPaid := s.checkAccountHasPaidHistory(r.Context(), v.AccountID); hasPaid != nil && !*hasPaid {
 		maxOpen = supportUnpaidMaxOpenPerAccount
 		if activeErr == nil && len(active) >= maxOpen {
 			writeSupportStoreError(w, storage.ErrSupportOpenLimitReached)
 			return
 		}
-		if !s.supportUnpaidCreateAllow(w, r, v.AccountID, s.clientIP(r)) {
+		var allowed bool
+		commitUnpaidMem, releaseUnpaid, allowed = s.supportUnpaidCreateAllow(w, r, v.AccountID, s.clientIP(r))
+		if !allowed {
 			return
 		}
 	}
@@ -764,9 +782,11 @@ func (s *Server) handleTicketsCreate(w http.ResponseWriter, r *http.Request) {
 		MessageID: mustID("tmsg"), TicketID: ticket.TicketID, SenderRole: "user", SenderLabel: "You", Body: body, CreatedAt: now,
 	}
 	if err := s.store.CreateSupportTicket(r.Context(), ticket, msg, maxOpen, storage.SupportVisitorLimits{}); err != nil {
+		releaseUnpaid()
 		writeSupportStoreError(w, err)
 		return
 	}
+	commitUnpaidMem()
 	s.supportWebhook().enqueue(supportEventFor("ticket.created", ticket, msg.MessageID, now))
 	writeSupportJSON(w, http.StatusCreated, supportThreadResponse{
 		Object: "support.ticket", Ticket: publicSupportTicket(ticket), Messages: []storage.SupportTicketMessage{msg}, Redacted: bodyRedacted || subRedacted,
@@ -914,23 +934,32 @@ func (s *Server) handleTicketsClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxOpen := supportMaxOpenPerAccount
-	if hasPaid := s.checkAccountHasPaidHistory(r.Context(), v.AccountID); hasPaid != nil && !*hasPaid {
-		maxOpen = supportUnpaidMaxOpenPerAccount
-		if active, aErr := s.readStore().ListSupportTicketsByAccount(r.Context(), v.AccountID, "active", maxOpen); aErr == nil && len(active) >= maxOpen {
-			writeSupportStoreError(w, storage.ErrSupportOpenLimitReached)
-			return
-		}
-		if !s.supportUnpaidCreateAllow(w, r, v.AccountID, s.clientIP(r)) {
-			return
+	commitUnpaidMem, releaseUnpaid := func() {}, func() {}
+	if existing.AccountID != v.AccountID {
+		if hasPaid := s.checkAccountHasPaidHistory(r.Context(), v.AccountID); hasPaid != nil && !*hasPaid {
+			maxOpen = supportUnpaidMaxOpenPerAccount
+			if active, aErr := s.readStore().ListSupportTicketsByAccount(r.Context(), v.AccountID, "active", maxOpen); aErr == nil && len(active) >= maxOpen {
+				writeSupportStoreError(w, storage.ErrSupportOpenLimitReached)
+				return
+			}
+			var allowed bool
+			commitUnpaidMem, releaseUnpaid, allowed = s.supportUnpaidCreateAllow(w, r, v.AccountID, s.clientIP(r))
+			if !allowed {
+				return
+			}
 		}
 	}
 	now := s.now()
 	t, changed, err := s.store.ClaimVisitorSupportTicket(r.Context(), req.TicketID, hash, v.AccountID, maxOpen, now)
 	if err != nil {
+		releaseUnpaid()
 		writeSupportStoreError(w, err)
 		return
 	}
-	if changed {
+	if !changed {
+		releaseUnpaid()
+	} else {
+		commitUnpaidMem()
 		s.supportWebhook().enqueue(supportEventFor("ticket.claimed", t, "", now))
 	}
 	writeSupportJSON(w, http.StatusOK, map[string]any{"object": "support.ticket", "ticket": publicSupportTicket(t)})

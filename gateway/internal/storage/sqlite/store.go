@@ -2372,6 +2372,36 @@ func (s *Store) ReservePublicIssuanceBatch(ctx context.Context, reservations []s
 	return tx.Commit()
 }
 
+// DeletePublicIssuanceBatch removes at most one matching reservation row per
+// entry (by surface, client_ip, created_at) to roll back committed quotas when
+// the subsequent ticket create or claim fails.
+func (s *Store) DeletePublicIssuanceBatch(ctx context.Context, reservations []storage.PublicIssuanceReservation) error {
+	if len(reservations) == 0 {
+		return nil
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, r := range reservations {
+		if r.CreatedAt.IsZero() {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM public_issuance_events
+			WHERE rowid = (
+				SELECT rowid FROM public_issuance_events
+				WHERE surface = ? AND client_ip = ? AND created_at = ?
+				LIMIT 1
+			)`, r.Surface, r.ClientIP, encodeTime(r.CreatedAt.UTC())); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) legacyPublicIssuanceCountTx(ctx context.Context, tx *immediateTx, surface, clientIP, windowStart string) (int, error) {
 	var firstReservation sql.NullString
 	if err := tx.QueryRowContext(ctx, `

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -24,31 +25,84 @@ const (
 	internalSupportCreditGrantPath    = "/internal/plans/support-grants/credit"
 	internalSupportUnlimitedGrantPath = "/internal/plans/support-grants/unlimited"
 
-	supportGrantMaxBody            = 8 << 10
-	supportGrantLimitRPM           = 5
-	supportGrantLookupLimitRPM     = 20
-	supportGrantLookupMaxResults   = 10
-	supportGrantMaxEmailBytes      = 254
-	supportGrantMaxCreditUSD       = int64(25)
-	supportGrantMaxNoteChars       = 500
-	supportGrantMaxKeyBytes        = 128
-	supportGrantUnlimMaxKey        = 119
+	supportGrantMaxBody          = 8 << 10
+	supportGrantLookupMaxBody    = 1 << 10
+	supportGrantLookupTimeout    = 2 * time.Second
+	supportGrantLimitRPM         = 5
+	supportGrantLookupLimitRPM   = 20
+	supportGrantLookupMaxResults = 10
+	supportGrantMaxEmailBytes    = 254
+	supportGrantMaxCreditUSD     = int64(25)
+	supportGrantMaxNoteChars     = 500
+	supportGrantMaxKeyBytes      = 128
+	supportGrantUnlimMaxKey      = 119
 )
 
 type supportEmailLookupStore interface {
 	LookupAccountsByEmail(ctx context.Context, email string, limit int) ([]storage.SupportEmailMatch, error)
 }
 
-type supportLookupReq struct {
-	Email string `json:"email"`
+func decodeSupportLookupJSON(raw []byte) (string, error) {
+	if !utf8.Valid(raw) {
+		return "", errors.New("invalid utf-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return "", errors.New("expected JSON object")
+	}
+	var (
+		email string
+		seen  bool
+	)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		key, ok := keyTok.(string)
+		if !ok || key != "email" {
+			return "", errors.New("unexpected JSON field")
+		}
+		if seen {
+			return "", errors.New("duplicate email field")
+		}
+		seen = true
+		valTok, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		val, ok := valTok.(string)
+		if !ok {
+			return "", errors.New("email must be a string")
+		}
+		email = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return "", errors.New("expected end of JSON object")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", errors.New("trailing JSON data")
+	}
+	if !seen {
+		return "", errors.New("email is required")
+	}
+	return email, nil
 }
 
 func validSupportLookupEmail(email string) bool {
-	if len(email) < 3 || len(email) > supportGrantMaxEmailBytes {
+	if len(email) < 3 || len(email) > supportGrantMaxEmailBytes || !utf8.ValidString(email) {
 		return false
 	}
 	for _, r := range email {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}
@@ -57,11 +111,20 @@ func validSupportLookupEmail(email string) bool {
 		return false
 	}
 	domain := email[at+1:]
-	return strings.Contains(domain, ".") && !strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".")
+	if !strings.Contains(domain, ".") || strings.Contains(domain, "..") {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleAdminSupportAccountLookup(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if !s.supportGrantAuthorized(w, r) {
 		return
 	}
@@ -80,26 +143,27 @@ func (s *Server) handleAdminSupportAccountLookup(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many support lookup requests")
 		return
 	}
-	raw, ok := readBoundedBody(w, r, supportGrantMaxBody)
+	raw, ok := readBoundedBody(w, r, supportGrantLookupMaxBody)
 	if !ok {
 		return
 	}
-	var req supportLookupReq
-	if err := decodeStrictJSON(raw, &req); err != nil {
+	email, err := decodeSupportLookupJSON(raw)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
 		return
 	}
-	if !validSupportLookupEmail(req.Email) {
+	if !validSupportLookupEmail(email) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Valid email address is required")
 		return
 	}
-	email := strings.TrimSpace(req.Email)
-	lookupStore, ok := any(s.readStore()).(supportEmailLookupStore)
-	if !ok || lookupStore == nil {
+	lookupStore, ok := s.readStore().(supportEmailLookupStore)
+	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "service_unavailable", "Account lookup unavailable")
 		return
 	}
-	matches, err := lookupStore.LookupAccountsByEmail(r.Context(), email, supportGrantLookupMaxResults+1)
+	ctx, cancel := context.WithTimeout(r.Context(), supportGrantLookupTimeout)
+	defer cancel()
+	matches, err := lookupStore.LookupAccountsByEmail(ctx, email, supportGrantLookupMaxResults+1)
 	if err != nil {
 		slog.Error("support email lookup failed", "request_id", requestID(r), "error", err)
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "service_unavailable", "Account lookup unavailable")
@@ -112,6 +176,7 @@ func (s *Server) handleAdminSupportAccountLookup(w http.ResponseWriter, r *http.
 	if matches == nil {
 		matches = []storage.SupportEmailMatch{}
 	}
+	slog.Info("support email lookup", "request_id", requestID(r), "match_count", len(matches), "has_more", hasMore)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"matches":  matches,
 		"has_more": hasMore,

@@ -177,6 +177,12 @@ func TestSupportGrantsEmailLookup(t *testing.T) {
 		storage.SignupEvent{EventID: "signup_new", AccountID: "acct_new", ClientIP: "203.0.113.11", Provider: "github", CreatedAt: now.Add(time.Minute)}); err != nil {
 		t.Fatalf("create new account: %v", err)
 	}
+	if err := store.CreateSignupAccount(t.Context(),
+		storage.Account{AccountID: "acct_unverified", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now.Add(2 * time.Minute)},
+		storage.AccountIdentity{AccountID: "acct_unverified", Provider: "instant_email", ProviderUserID: "ie-1", Email: "user@example.com", CreatedAt: now.Add(2 * time.Minute)},
+		storage.SignupEvent{EventID: "signup_unv", AccountID: "acct_unverified", ClientIP: "203.0.113.12", Provider: "instant_email", CreatedAt: now.Add(2 * time.Minute)}); err != nil {
+		t.Fatalf("create unverified account: %v", err)
+	}
 
 	do := func(method, path, tok, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
@@ -199,37 +205,50 @@ func TestSupportGrantsEmailLookup(t *testing.T) {
 	if rec := do(http.MethodGet, adminSupportLookupPath, testGrantTok, ""); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET = %d %s", rec.Code, rec.Body.String())
 	}
-	// Bad JSON, unknown field, invalid emails rejected 400.
-	for _, bad := range []string{`{`, `{"email":"a@b.com","extra":true}`, `{"email":""}`, `{"email":"not-an-email"}`, `{"email":"a@localhost"}`, `{"email":"a@b.com\n"}`} {
+	// Bad JSON, duplicate/case-variant keys, trailing data, invalid/bidi/dot emails rejected 400.
+	for _, bad := range []string{
+		`{`,
+		`{"email":"a@b.com","extra":true}`,
+		`{"email":"a@b.com","email":"c@d.com"}`,
+		`{"EMAIL":"a@b.com"}`,
+		`{"email":"a@b.com"}{}`,
+		`{"email":""}`,
+		`{"email":"not-an-email"}`,
+		`{"email":"a@localhost"}`,
+		`{"email":"a@b..com"}`,
+		`{"email":"a\u200b@b.com"}`,
+		`{"email":"a@b.com\n"}`,
+	} {
 		if rec := do(http.MethodPost, adminSupportLookupPath, testGrantTok, bad); rec.Code != http.StatusBadRequest {
 			t.Fatalf("bad body %q = %d %s", bad, rec.Code, rec.Body.String())
 		}
 	}
 
-	// Exact case-insensitive lookup returns matched accounts with providers.
+	// Exact case-insensitive lookup sorts verified active accounts ahead of unverified instant_email.
 	rec := do(http.MethodPost, adminSupportLookupPath, testGrantTok, validBody)
-	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("lookup = %d cc=%q %s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("lookup = %d cc=%q nosniff=%q %s", rec.Code, rec.Header().Get("Cache-Control"), rec.Header().Get("X-Content-Type-Options"), rec.Body.String())
 	}
 	var out struct {
 		Matches []struct {
-			AccountID string   `json:"account_id"`
-			Status    string   `json:"status"`
-			Providers []string `json:"providers"`
+			AccountID  string   `json:"account_id"`
+			Status     string   `json:"status"`
+			Providers  []string `json:"providers"`
+			Unverified bool     `json:"unverified"`
 		} `json:"matches"`
 		HasMore bool `json:"has_more"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode: %v %s", err, rec.Body.String())
 	}
-	if len(out.Matches) != 2 || out.HasMore {
+	if len(out.Matches) != 3 || out.HasMore {
 		t.Fatalf("unexpected matches = %+v has_more=%v", out.Matches, out.HasMore)
 	}
-	if out.Matches[0].AccountID != "acct_new" || out.Matches[1].AccountID != "acct_old" {
-		t.Fatalf("expected newest-first [acct_new acct_old], got %+v", out.Matches)
+	if out.Matches[0].AccountID != "acct_new" || out.Matches[1].AccountID != "acct_old" || out.Matches[2].AccountID != "acct_unverified" {
+		t.Fatalf("expected [acct_new acct_old acct_unverified], got %+v", out.Matches)
 	}
-	if out.Matches[0].Status != "active" || len(out.Matches[0].Providers) != 1 || out.Matches[0].Providers[0] != "github" {
-		t.Fatalf("unexpected first match = %+v", out.Matches[0])
+	if out.Matches[0].Unverified || out.Matches[1].Unverified || !out.Matches[2].Unverified {
+		t.Fatalf("unexpected unverified flags = %+v", out.Matches)
 	}
 
 	// No match returns empty array, not null.

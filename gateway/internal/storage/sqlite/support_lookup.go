@@ -9,7 +9,8 @@ import (
 )
 
 // LookupAccountsByEmail returns accounts with an exact case-insensitive match
-// on any linked account_identities.email, ordered newest first.
+// on any linked account_identities.email in a single snapshot query backed by
+// idx_account_identities_lower_email. Active and verified accounts sort first.
 func (s *Store) LookupAccountsByEmail(ctx context.Context, email string, limit int) ([]storage.SupportEmailMatch, error) {
 	needle := strings.TrimSpace(email)
 	if needle == "" {
@@ -22,59 +23,63 @@ func (s *Store) LookupAccountsByEmail(ctx context.Context, email string, limit i
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT a.account_id, a.status, a.created_at
-		  FROM accounts a
-		 WHERE EXISTS (
-		       SELECT 1 FROM account_identities i
-		        WHERE i.account_id = a.account_id
-		          AND i.email <> ''
-		          AND lower(i.email) = lower(?1)
-		 )
-		 ORDER BY a.created_at DESC, a.account_id ASC
-		 LIMIT ?2`, needle, limit)
+		WITH matched AS (
+			SELECT a.account_id, a.status, a.created_at,
+			       MIN(CASE WHEN i.provider = 'instant_email' THEN 1 ELSE 0 END) AS is_unverified
+			  FROM account_identities i
+			  JOIN accounts a ON a.account_id = i.account_id
+			 WHERE i.email <> '' AND lower(i.email) = lower(?1)
+			 GROUP BY a.account_id, a.status, a.created_at
+			 ORDER BY CASE WHEN a.status = 'active' THEN 0 ELSE 1 END,
+			          is_unverified ASC,
+			          a.created_at DESC,
+			          a.account_id ASC
+			 LIMIT ?2
+		)
+		SELECT m.account_id, m.status, m.created_at, m.is_unverified, i.provider
+		  FROM matched m
+		  JOIN account_identities i
+		    ON i.account_id = m.account_id
+		   AND i.email <> ''
+		   AND lower(i.email) = lower(?1)
+		 ORDER BY CASE WHEN m.status = 'active' THEN 0 ELSE 1 END,
+		          m.is_unverified ASC,
+		          m.created_at DESC,
+		          m.account_id ASC,
+		          i.provider ASC`, needle, limit)
 	if err != nil {
 		return nil, fmt.Errorf("lookup accounts by email: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
 	matches := make([]storage.SupportEmailMatch, 0)
+	var lastIdx = -1
+	var lastProvider string
 	for rows.Next() {
-		var m storage.SupportEmailMatch
-		if err := rows.Scan(&m.AccountID, &m.Status, &m.CreatedAt); err != nil {
+		var accountID, status, createdAt, provider string
+		var isUnverified int
+		if err := rows.Scan(&accountID, &status, &createdAt, &isUnverified, &provider); err != nil {
 			return nil, fmt.Errorf("lookup accounts by email scan: %w", err)
 		}
-		m.Providers = []string{}
-		matches = append(matches, m)
+		if lastIdx < 0 || matches[lastIdx].AccountID != accountID {
+			matches = append(matches, storage.SupportEmailMatch{
+				AccountID:  accountID,
+				Status:     status,
+				CreatedAt:  createdAt,
+				Providers:  []string{provider},
+				Unverified: isUnverified == 1,
+			})
+			lastIdx = len(matches) - 1
+			lastProvider = provider
+			continue
+		}
+		if provider != lastProvider {
+			matches[lastIdx].Providers = append(matches[lastIdx].Providers, provider)
+			lastProvider = provider
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("lookup accounts by email rows: %w", err)
 	}
-
-	for i := range matches {
-		pRows, err := s.db.QueryContext(ctx, `
-			SELECT DISTINCT provider
-			  FROM account_identities
-			 WHERE account_id = ?1
-			   AND email <> ''
-			   AND lower(email) = lower(?2)
-			 ORDER BY provider ASC`, matches[i].AccountID, needle)
-		if err != nil {
-			return nil, fmt.Errorf("lookup accounts by email providers: %w", err)
-		}
-		for pRows.Next() {
-			var p string
-			if err := pRows.Scan(&p); err != nil {
-				_ = pRows.Close()
-				return nil, fmt.Errorf("lookup accounts by email provider scan: %w", err)
-			}
-			matches[i].Providers = append(matches[i].Providers, p)
-		}
-		if err := pRows.Err(); err != nil {
-			_ = pRows.Close()
-			return nil, fmt.Errorf("lookup accounts by email provider rows: %w", err)
-		}
-		_ = pRows.Close()
-	}
-
 	return matches, nil
 }

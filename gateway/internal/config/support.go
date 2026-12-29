@@ -25,8 +25,8 @@ type SupportConfig struct {
 	// /admin/* route. Normally env:MALIBU_SUPPORT_APPROVER_TOKEN.
 	ApproverToken string `yaml:"approver_token"`
 	// GrantToken is a narrowly scoped bearer that authorizes only
-	// /admin/support/grants/{credit,unlimited} (capped server-side by the
-	// Coordinator). Normally env:MALIBU_SUPPORT_GRANT_TOKEN.
+	// /admin/support/grants/{credit,unlimited,lookup} (credit/unlimited capped
+	// server-side by the Coordinator). Normally env:MALIBU_SUPPORT_GRANT_TOKEN.
 	GrantToken string `yaml:"grant_token"`
 	// DefaultHandlerMode controls initial routing for new tickets:
 	// "agent_copilot" (default), "agent_auto", or "human_only".

@@ -529,6 +529,7 @@ CREATE TABLE IF NOT EXISTS account_identities (
 
 CREATE INDEX IF NOT EXISTS idx_account_identities_account ON account_identities(account_id);
 CREATE INDEX IF NOT EXISTS idx_account_identities_provider_email ON account_identities(provider, lower(email)) WHERE email <> '';
+CREATE INDEX IF NOT EXISTS idx_account_identities_lower_email ON account_identities(lower(email)) WHERE email <> '';
 
 CREATE TABLE IF NOT EXISTS oauth_states (
 	state_hash BLOB PRIMARY KEY,

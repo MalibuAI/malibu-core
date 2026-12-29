@@ -60,11 +60,6 @@ func (e *deletionEnv) expireHolds(at time.Time) {
 
 func TestSelfDeletionHoldsFreeOffers(t *testing.T) {
 	e := newDeletionEnv(t)
-	// Another person's older account that shares the address keeps its quota.
-	e.addAccount(t, "acct_older", "google", "goog-1", "owner@example.com")
-	if _, err := e.db.Exec(`UPDATE accounts SET created_at = '2020-01-01T00:00:00Z' WHERE account_id = 'acct_older'`); err != nil {
-		t.Fatal(err)
-	}
 	rec := doWalletJSON(t, e.h, http.MethodGet, accountDeletionPath, e.key, "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"unspent_balance":"4.50"`) || !strings.Contains(rec.Body.String(), `"sign_in_methods":["github"]`) {
 		t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
@@ -108,6 +103,11 @@ func TestSelfDeletionHoldsFreeOffers(t *testing.T) {
 	e.addAccount(t, "acct_byemail", "email", "owner@example.com", "owner@example.com")
 	if held, err := srv.applySignInHold(ctx, "acct_byemail", "email", "owner@example.com", "Owner@example.com"); err != nil || !held {
 		t.Fatalf("same address, other sign-in: held=%v err=%v", held, err)
+	}
+	// Another person's older account that shares the address keeps its quota.
+	e.addAccount(t, "acct_older", "google", "goog-1", "owner@example.com")
+	if _, err := e.db.Exec(`UPDATE accounts SET created_at = '2020-01-01T00:00:00Z' WHERE account_id = 'acct_older'`); err != nil {
+		t.Fatal(err)
 	}
 	if held, err := srv.applySignInHold(ctx, "acct_older", "google", "goog-1", "owner@example.com"); err != nil || held {
 		t.Fatalf("an account older than the deletion: held=%v err=%v", held, err)

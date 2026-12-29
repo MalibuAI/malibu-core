@@ -1736,21 +1736,27 @@ func unlimitedOfflineUnits(lim unlimitedLimits, remPeriod, dailyUnits, needed in
 	return max(left, 0)
 }
 
-// unlimitedFairUseUnits weights one request's tokens into output-token
-// equivalents, saturating instead of overflowing.
-func unlimitedFairUseUnits(cfg config.UnlimitedPlanConfig, prompt, cached, completion int64) int64 {
+// weightedFairUseUnits weights prompt, cached-prompt, and completion tokens
+// into output-token equivalents, saturating instead of overflowing.
+func weightedFairUseUnits(inputPPM, cachedPPM, prompt, cached, completion int64) int64 {
 	prompt = max(prompt, 0)
 	cached = min(max(cached, 0), prompt)
 	completion = max(completion, 0)
 	total := new(big.Int).SetInt64(completion)
 	total.Mul(total, big.NewInt(1_000_000))
-	total.Add(total, new(big.Int).Mul(big.NewInt(prompt-cached), big.NewInt(cfg.FairUseInputWeightPPM)))
-	total.Add(total, new(big.Int).Mul(big.NewInt(cached), big.NewInt(cfg.FairUseCachedWeightPPM)))
+	total.Add(total, new(big.Int).Mul(big.NewInt(prompt-cached), big.NewInt(inputPPM)))
+	total.Add(total, new(big.Int).Mul(big.NewInt(cached), big.NewInt(cachedPPM)))
 	total.Quo(total, big.NewInt(1_000_000))
 	if !total.IsInt64() {
 		return math.MaxInt64
 	}
 	return total.Int64()
+}
+
+// unlimitedFairUseUnits weights one request's tokens into output-token
+// equivalents, saturating instead of overflowing.
+func unlimitedFairUseUnits(cfg config.UnlimitedPlanConfig, prompt, cached, completion int64) int64 {
+	return weightedFairUseUnits(cfg.FairUseInputWeightPPM, cfg.FairUseCachedWeightPPM, prompt, cached, completion)
 }
 
 // isUpstreamFaultSettleReason reports whether a UseBound close was caused by
@@ -2393,10 +2399,11 @@ type RevokeUnlimitedInput struct {
 
 // RevokeUnlimitedResult reports what a revocation did.
 type RevokeUnlimitedResult struct {
-	AccountID       string          `json:"account_id"`
-	RevokedCount    int64           `json:"revoked_count"`
-	RestoredCredits int64           `json:"restored_credits"`
-	Unlimited       UnlimitedStatus `json:"unlimited"`
+	AccountID              string          `json:"account_id"`
+	RevokedCount           int64           `json:"revoked_count"`
+	RestoredCredits        int64           `json:"restored_credits"`
+	Unlimited              UnlimitedStatus `json:"unlimited"`
+	RevokedSubscriptionIDs []string        `json:"revoked_subscription_ids,omitempty"`
 }
 
 // RevokeUnlimited ends an account's Unlimited Plan now. It appends one
@@ -2460,6 +2467,31 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 					}
 				}
 				out.RevokedCount, out.RestoredCredits = n, restored
+				// Re-populate any subscription IDs revoked under this account so
+				// an idempotent retry after a 502 Stripe-cancel failure always
+				// retries cancelling them at Stripe. Fail closed if the lookup
+				// fails so a retry never reports success without cancelling.
+				subRows, rErr := conn.QueryContext(ctx, `
+SELECT DISTINCT stripe_subscription_id FROM unlimited_subscription_events
+ WHERE account_id = ? AND event_type = 'ledger.operator_revoked' AND stripe_subscription_id <> ''`, in.AccountID)
+				if rErr != nil {
+					return fmt.Errorf("unlimited plan: revoke idempotency sub lookup: %w", rErr)
+				}
+				for subRows.Next() {
+					var sid string
+					if sErr := subRows.Scan(&sid); sErr != nil {
+						_ = subRows.Close()
+						return fmt.Errorf("unlimited plan: revoke idempotency sub scan: %w", sErr)
+					}
+					if sid != "" {
+						out.RevokedSubscriptionIDs = append(out.RevokedSubscriptionIDs, sid)
+					}
+				}
+				iterErr := subRows.Err()
+				_ = subRows.Close()
+				if iterErr != nil {
+					return fmt.Errorf("unlimited plan: revoke idempotency sub iter: %w", iterErr)
+				}
 				st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)
 				out.Unlimited = st
 				return err
@@ -2521,6 +2553,7 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 					evCanceledMs = nowMs
 				}
 				evID := ledgerSubEventID("ledger:revoke:", evKey+":"+rs.id)
+				out.RevokedSubscriptionIDs = append(out.RevokedSubscriptionIDs, rs.id)
 				pendingEvents = append(pendingEvents, UnlimitedSubscriptionEvent{
 					EventID:              evID,
 					StripeSubscriptionID: rs.id,

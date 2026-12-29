@@ -88,7 +88,12 @@ func TestGitHubExchangeEmailSelection(t *testing.T) {
 		want        string
 		wantEmailsQ bool
 	}{
-		{name: "public profile email kept, no emails call", fake: &githubFake{userEmail: "pub@example.com"}, want: "pub@example.com"},
+		{name: "public profile email confirmed via /user/emails", fake: &githubFake{userEmail: "pub@example.com", emails: []ghEmail{
+			{"pub@example.com", true, true},
+		}}, want: "pub@example.com", wantEmailsQ: true},
+		{name: "unverified public profile email dropped", fake: &githubFake{userEmail: "pub@example.com", emails: []ghEmail{
+			{"pub@example.com", true, false},
+		}}, want: "", wantEmailsQ: true},
 		{name: "primary verified preferred", fake: &githubFake{emails: []ghEmail{
 			{"other@example.com", false, true}, {"prim@example.com", true, true},
 		}}, want: "prim@example.com", wantEmailsQ: true},

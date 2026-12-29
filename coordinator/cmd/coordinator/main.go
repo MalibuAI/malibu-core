@@ -1610,7 +1610,6 @@ func runCoordinator() (exitCode int) {
 		Str("event", "spec005_v0_4_route_layer_flag_init").
 		Msg("quarantine force-void route-layer flag initialized")
 	providerMux.Handle("/admin/ledger/", billingHandler)
-	mountPlansAdmin(providerMux, &cfg, billingStore, logger)
 	mountPartnersAdmin(shutdownCtx, providerMux, &cfg, billingStore, logger)
 	if rewardsDB != nil {
 		providerMux.Handle("/admin/trust-promotion/", rewards.TrustPromotionMux(rewards.TrustAdminDeps{
@@ -1915,6 +1914,7 @@ func runCoordinator() (exitCode int) {
 	closureSteps = append(closureSteps, prepaid.ClosureStep{Name: "leaderboard", Run: flopService.DeleteAccountClaims})
 	var prepaidService *prepaid.Service
 	buyerHandler, prepaidService = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, closureSteps, logger)
+	mountPlansAdmin(providerMux, &cfg, billingStore, prepaidService, logger)
 	mountPromosAdmin(providerMux, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)

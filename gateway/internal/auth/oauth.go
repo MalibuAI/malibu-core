@@ -19,9 +19,10 @@ import (
 var ErrForbiddenScope = errors.New("oauth scope forbidden")
 
 type OAuthIdentity struct {
-	ProviderUserID string
-	Email          string
-	Scopes         []string
+	ProviderUserID    string
+	Email             string
+	Scopes            []string
+	ProviderCreatedAt time.Time
 }
 
 type OAuthProvider interface {
@@ -95,8 +96,9 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		return OAuthIdentity{}, fmt.Errorf("github user status %d", userResp.StatusCode)
 	}
 	var user struct {
-		ID    int64  `json:"id"`
-		Email string `json:"email"`
+		ID        int64     `json:"id"`
+		Email     string    `json:"email"`
+		CreatedAt time.Time `json:"created_at"`
 	}
 	if err := json.NewDecoder(userResp.Body).Decode(&user); err != nil {
 		return OAuthIdentity{}, err
@@ -105,13 +107,19 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		return OAuthIdentity{}, errors.New("github user id missing")
 	}
 	email := user.Email
-	if !DeliverableEmail(email) {
-		// The public profile email is empty or a noreply alias: ask
-		// /user/emails. Any failure there leaves the email empty and the
-		// sign-in goes on.
+	if strings.TrimSpace(p.cfg.EmailsURL) != "" {
+		// Always confirm email ownership via /user/emails (verified: true)
+		// before using it for cross-provider linking or reputation gating.
 		email = p.verifiedEmail(ctx, tokenResp.AccessToken)
+	} else if !DeliverableEmail(email) {
+		email = ""
 	}
-	return OAuthIdentity{ProviderUserID: fmt.Sprintf("%d", user.ID), Email: email, Scopes: scopes}, nil
+	return OAuthIdentity{
+		ProviderUserID:    fmt.Sprintf("%d", user.ID),
+		Email:             email,
+		Scopes:            scopes,
+		ProviderCreatedAt: user.CreatedAt.UTC(),
+	}, nil
 }
 
 // githubNoreplySuffix ends GitHub's private commit-email aliases, which never

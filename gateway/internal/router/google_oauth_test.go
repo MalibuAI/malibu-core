@@ -209,8 +209,8 @@ func TestGoogleOAuthIdentityIsolationFromGitHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupAccountByIdentity google: %v", err)
 	}
-	if ghAcct.AccountID == ggAcct.AccountID {
-		t.Fatalf("GitHub and Google accounts with identical verified email must remain separate accounts (both %s)", ghAcct.AccountID)
+	if ghAcct.AccountID != ggAcct.AccountID {
+		t.Fatalf("GitHub and Google accounts with identical verified email must link (gh=%s gg=%s)", ghAcct.AccountID, ggAcct.AccountID)
 	}
 }
 

@@ -1,0 +1,79 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestPassPlanDefaultsAndValidation(t *testing.T) {
+	cfg := DefaultPassPlanConfig()
+	if cfg.SalesEnabled || cfg.WaitlistEnabled || cfg.RevocationEnabled {
+		t.Fatalf("expected Pass sales/waitlist/revocation disabled by default, got %+v", cfg)
+	}
+	if len(cfg.Radar.BlockedBINs) != 0 {
+		t.Fatalf("expected empty default blocked_bins, got %v", cfg.Radar.BlockedBINs)
+	}
+	if !cfg.Radar.Require3DS || !cfg.Radar.DisableWallets || !cfg.Radar.BlockPrepaidFunding {
+		t.Fatalf("expected Radar defenses enabled by default, got %+v", cfg.Radar)
+	}
+	if cfg.Tiers.Pass.MaxActiveSubscribers != 20 || cfg.Tiers.PassPlus.MaxActiveSubscribers != 20 {
+		t.Fatalf("unexpected default subscriber caps: %d / %d", cfg.Tiers.Pass.MaxActiveSubscribers, cfg.Tiers.PassPlus.MaxActiveSubscribers)
+	}
+	if cfg.Tiers.Pass.PriceCents != 499 || cfg.Tiers.PassPlus.PriceCents != 999 {
+		t.Fatalf("unexpected default prices: %d / %d", cfg.Tiers.Pass.PriceCents, cfg.Tiers.PassPlus.PriceCents)
+	}
+	if cfg.Tiers.Pass.MaxConcurrentSlots != 2 || cfg.Tiers.PassPlus.MaxConcurrentSlots != 3 {
+		t.Fatalf("unexpected default slots: %d / %d", cfg.Tiers.Pass.MaxConcurrentSlots, cfg.Tiers.PassPlus.MaxConcurrentSlots)
+	}
+	if cfg.Tiers.Pass.RPMLimit != 30 || cfg.Tiers.PassPlus.RPMLimit != 60 {
+		t.Fatalf("unexpected default RPM limits: %d / %d", cfg.Tiers.Pass.RPMLimit, cfg.Tiers.PassPlus.RPMLimit)
+	}
+	if cfg.ReputationGate.MinGitHubAgeDays != 180 || cfg.ReputationGate.MinSettledPAYGCredits != 5_000_000 || cfg.ReputationGate.MinAccountAgeDays != 14 {
+		t.Fatalf("unexpected default reputation gate: %+v", cfg.ReputationGate)
+	}
+
+	full := Config{PassPlan: cfg}
+	if err := full.validatePassPlan(); err != nil {
+		t.Fatalf("default Pass config should validate: %v", err)
+	}
+
+	badCases := []struct {
+		name string
+		mut  func(*PassPlanConfig)
+	}{
+		{"bad model char", func(p *PassPlanConfig) { p.Model = "bad model!" }},
+		{"bad price id", func(p *PassPlanConfig) { p.Tiers.Pass.StripePriceID = "not_a_price" }},
+		{"zero price", func(p *PassPlanConfig) { p.Tiers.PassPlus.PriceCents = 0 }},
+		{"zero slots", func(p *PassPlanConfig) { p.Tiers.Pass.MaxConcurrentSlots = 0 }},
+		{"same radar lists", func(p *PassPlanConfig) {
+			p.Radar.ActiveCardListID = "rsl_same123"
+			p.Radar.BannedCardListID = "rsl_same123"
+		}},
+		{"bad radar list", func(p *PassPlanConfig) { p.Radar.ActiveCardListID = "invalid_list" }},
+		{"short bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"1234"} }},
+		{"alpha bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"41111a"} }},
+		{"bad weight", func(p *PassPlanConfig) { p.Tiers.Pass.FairUseInputWeightPPM = 1_000_001 }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Config{PassPlan: DefaultPassPlanConfig()}
+			tc.mut(&c.PassPlan)
+			if err := c.validatePassPlan(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestPassPlanCloneIsDeep(t *testing.T) {
+	orig := DefaultPassPlanConfig()
+	orig.Radar.BlockedBINs = []string{"000000"}
+	cloned := orig.Clone()
+	cloned.Radar.BlockedBINs[0] = "999999"
+	if orig.Radar.BlockedBINs[0] != "000000" {
+		t.Fatalf("clone mutated original slice: %v", orig.Radar.BlockedBINs)
+	}
+	if !strings.EqualFold(orig.Model, cloned.Model) {
+		t.Fatalf("model mismatch after clone")
+	}
+}

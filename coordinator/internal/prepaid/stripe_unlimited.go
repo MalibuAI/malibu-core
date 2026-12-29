@@ -1049,6 +1049,46 @@ func (s *Service) enforceUnlimitedCancel(ctx context.Context, us UnlimitedCardSt
 	return nil
 }
 
+// CancelUnlimitedSubscriptionsAtStripe cancels exact Stripe subscription IDs
+// transitioned to canceled by operator RevokeUnlimited so accounts are never
+// rebilled next cycle.
+func (s *Service) CancelUnlimitedSubscriptionsAtStripe(ctx context.Context, accountID string, subIDs []string) (int, error) {
+	if len(subIDs) == 0 {
+		return 0, nil
+	}
+	if !s.stripeOpen() {
+		return 0, ErrUnlimitedCardUnavailable
+	}
+	canceled := 0
+	for _, subID := range subIDs {
+		subID = strings.TrimSpace(subID)
+		if subID == "" {
+			continue
+		}
+		st, err := s.stripeClient.RetrieveSubscription(ctx, subID)
+		if err != nil {
+			var apiErr *stripeAPIError
+			if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusNotFound {
+				continue
+			}
+			return canceled, fmt.Errorf("%w: retrieve unlimited subscription: %v", ErrStripeUpstream, err)
+		}
+		if !stripeSubscriptionLive(st.Status) {
+			continue
+		}
+		ended, err := s.endUnlimitedSubscriptionNow(ctx, st)
+		if err != nil {
+			return canceled, err
+		}
+		_ = s.voidOpenUnlimitedInvoices(ctx, ended.ID)
+		if us, _, ok := s.unlimitedCard(); ok {
+			_ = s.syncUnlimitedSubscriptionRow(ctx, us, ended, accountID, s.now().UTC().UnixMilli())
+		}
+		canceled++
+	}
+	return canceled, nil
+}
+
 // unlimitedEventResult is what an Unlimited webhook handler did.
 type unlimitedEventResult struct {
 	handled bool

@@ -55,7 +55,7 @@ func TestVerifiedEmailLinkingRules(t *testing.T) {
 		t.Fatalf("expected private relay account separate: res=%+v err=%v", relayRes, err)
 	}
 
-	// 5. GitHub account with same email is NOT linked into (google, apple, email).
+	// 5. GitHub account with verified deliverable email links into (google, apple, email, github).
 	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_gh", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
@@ -67,8 +67,8 @@ func TestVerifiedEmailLinkingRules(t *testing.T) {
 		LinkByEmail: true, AccountID: "acct_bob_email", SignupEventID: "se_bob", ClientIP: "1.2.3.4",
 		WindowStart: now.Add(-24 * time.Hour), Now: now,
 	})
-	if err != nil || !bobRes.IsNewAccount || bobRes.Account.AccountID == "acct_gh" {
-		t.Fatalf("expected GitHub isolation for bob: res=%+v err=%v", bobRes, err)
+	if err != nil || bobRes.IsNewAccount || !bobRes.LinkedExisting || bobRes.Account.AccountID != "acct_gh" {
+		t.Fatalf("expected verified email to link with GitHub account for bob: res=%+v err=%v", bobRes, err)
 	}
 }
 

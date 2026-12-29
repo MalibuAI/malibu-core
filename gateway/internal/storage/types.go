@@ -12,11 +12,12 @@ type Account struct {
 }
 
 type AccountIdentity struct {
-	AccountID      string
-	Provider       string
-	ProviderUserID string
-	Email          string
-	CreatedAt      time.Time
+	AccountID         string
+	Provider          string
+	ProviderUserID    string
+	Email             string
+	CreatedAt         time.Time
+	ProviderCreatedAt *time.Time
 }
 
 type APIKey struct {

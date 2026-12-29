@@ -1,6 +1,7 @@
 package plansapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -19,8 +20,16 @@ const AdminUnlimitedRevokePath = "/admin/plans/unlimited/revoke"
 type AdminDeps struct {
 	OperatorKey string
 	Store       *billing.Store
-	Logger      zerolog.Logger
-	Now         func() time.Time
+	// UnlimitedCanceler cancels live Stripe subscriptions on operator Unlimited revocation.
+	UnlimitedCanceler UnlimitedSubscriptionCanceler
+	Logger            zerolog.Logger
+	Now               func() time.Time
+}
+
+// UnlimitedSubscriptionCanceler cancels exact Unlimited Stripe subscription IDs
+// after operator ledger revocation so accounts are never rebilled next cycle.
+type UnlimitedSubscriptionCanceler interface {
+	CancelUnlimitedSubscriptionsAtStripe(ctx context.Context, accountID string, subIDs []string) (int, error)
 }
 
 // AdminHandler serves AdminUnlimitedRevokePath.
@@ -109,8 +118,30 @@ func (h *AdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	stripeCanceled := false
+	if len(res.RevokedSubscriptionIDs) > 0 {
+		if h.deps.UnlimitedCanceler == nil {
+			h.deps.Logger.Error().Str("account_id", req.AccountID).Strs("subscription_ids", res.RevokedSubscriptionIDs).Msg("unlimited plan revoked in ledger but stripe canceler is unavailable")
+			writeError(w, http.StatusBadGateway, "api_error", "stripe_cancel_failed", "Revoked in ledger, but Stripe cancel is unavailable; cancel subscription in Stripe immediately to prevent rebilling")
+			return
+		}
+		canceledCount, sErr := h.deps.UnlimitedCanceler.CancelUnlimitedSubscriptionsAtStripe(r.Context(), req.AccountID, res.RevokedSubscriptionIDs)
+		if sErr != nil {
+			h.deps.Logger.Error().Err(sErr).Str("account_id", req.AccountID).Strs("subscription_ids", res.RevokedSubscriptionIDs).Msg("unlimited plan revoked in ledger but stripe cancel failed")
+			writeError(w, http.StatusBadGateway, "api_error", "stripe_cancel_failed", "Revoked in ledger, but cancelling the Stripe subscription failed; retry or cancel in Stripe immediately to prevent rebilling")
+			return
+		}
+		stripeCanceled = canceledCount > 0
+	}
 	h.deps.Logger.Info().Str("account_id", res.AccountID).Str("reason", req.Reason).
 		Int64("revoked_count", res.RevokedCount).Int64("restored_credits", res.RestoredCredits).
+		Bool("stripe_canceled", stripeCanceled).
 		Msg("unlimited plan revoked by operator")
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, struct {
+		billing.RevokeUnlimitedResult
+		StripeCanceled bool `json:"stripe_canceled"`
+	}{
+		RevokeUnlimitedResult: res,
+		StripeCanceled:        stripeCanceled,
+	})
 }

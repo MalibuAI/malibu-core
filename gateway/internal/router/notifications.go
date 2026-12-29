@@ -38,18 +38,28 @@ type identityByProviderStore interface {
 	LookupAccountIdentityByProvider(ctx context.Context, accountID, provider string) (storage.AccountIdentity, error)
 }
 
+// identityEmailStore backfills missing OAuth email and creation timestamp.
+type identityProviderCreatedAtStore interface {
+	UpdateIdentityProviderCreatedAtIfEmpty(ctx context.Context, provider, providerUserID string, createdAt time.Time) (bool, error)
+}
+
 // backfillIdentityEmail stores a returning OAuth user's verified email when
-// none is on file. Best effort: a failure never affects the sign-in.
+// none is on file, and backfills provider_created_at_utc when absent. Best
+// effort: a failure never affects the sign-in.
 func (s *Server) backfillIdentityEmail(ctx context.Context, provider string, identity auth.OAuthIdentity) {
-	if !auth.DeliverableEmail(identity.Email) {
-		return
+	if auth.DeliverableEmail(identity.Email) {
+		if store, ok := s.store.(identityEmailStore); ok {
+			if _, err := store.UpdateIdentityEmailIfEmpty(ctx, provider, identity.ProviderUserID, identity.Email); err != nil {
+				slog.Warn("oauth identity email backfill failed", "provider", provider, "error", err)
+			}
+		}
 	}
-	store, ok := s.store.(identityEmailStore)
-	if !ok {
-		return
-	}
-	if _, err := store.UpdateIdentityEmailIfEmpty(ctx, provider, identity.ProviderUserID, identity.Email); err != nil {
-		slog.Warn("oauth identity email backfill failed", "provider", provider, "error", err)
+	if !identity.ProviderCreatedAt.IsZero() {
+		if store, ok := s.store.(identityProviderCreatedAtStore); ok {
+			if _, err := store.UpdateIdentityProviderCreatedAtIfEmpty(ctx, provider, identity.ProviderUserID, identity.ProviderCreatedAt); err != nil {
+				slog.Warn("oauth identity created_at backfill failed", "provider", provider, "error", err)
+			}
+		}
 	}
 }
 

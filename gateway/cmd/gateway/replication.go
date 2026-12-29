@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -50,6 +51,7 @@ const (
 	envStandbyListen           = "MACPROVIDER_GATEWAY_STANDBY_LISTEN"
 	envCaddyDataDir            = "MACPROVIDER_GATEWAY_CADDY_DATA_DIR"
 	envRequireExistingDB       = "MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB"
+	envRetireDatabases         = "MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES"
 
 	roleOff     = ""
 	rolePrimary = "primary"
@@ -83,14 +85,170 @@ type replicationOptions struct {
 	Role string
 	// Auto: Role was configured as auto. main replaces Role with what the
 	// databases on disk say.
-	Auto          bool
-	PeerListen    string
-	PeerURL       string
-	StandbyListen string
-	CaddyDataDir  string
-	Seed          []byte
-	PrevSeed      []byte
-	Interval      time.Duration
+	Auto            bool
+	PeerListen      string
+	PeerURL         string
+	StandbyListen   string
+	CaddyDataDir    string
+	Seed            []byte
+	PrevSeed        []byte
+	Interval        time.Duration
+	RetireDatabases []string
+}
+
+var replicaDBNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+func isValidReplicaDBName(name string) bool {
+	return replicaDBNameRe.MatchString(name)
+}
+
+func parseRetireDatabases(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, fmt.Errorf("%s %q: contains an empty database name", envRetireDatabases, raw)
+		}
+		if !isValidReplicaDBName(name) {
+			return nil, fmt.Errorf("%s %q: invalid database name %q (must match ^[a-z0-9][a-z0-9_-]*$)", envRetireDatabases, raw, name)
+		}
+		if name == mainDatabase {
+			return nil, fmt.Errorf("%s: cannot retire main database %q", envRetireDatabases, mainDatabase)
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func validateRetireList(retired, active []string) error {
+	for _, name := range retired {
+		if !isValidReplicaDBName(name) {
+			return fmt.Errorf("invalid database name %q", name)
+		}
+		if name == mainDatabase {
+			return fmt.Errorf("cannot retire main database %q", mainDatabase)
+		}
+		if slices.Contains(active, name) {
+			return fmt.Errorf("database %q is both active and retired", name)
+		}
+	}
+	return nil
+}
+
+func validateRetireDatabases(o replicationOptions, dbs map[string]string) error {
+	if err := validateRetireList(o.RetireDatabases, sortedMapKeys(dbs)); err != nil {
+		return fmt.Errorf("%s: %w", envRetireDatabases, err)
+	}
+	return nil
+}
+
+type manifestParityResult struct {
+	configMatch  bool
+	servingMatch bool
+	certsMatch   bool
+	errCode      string
+	retired      map[string]bool
+	missing      []string
+}
+
+func evaluateManifestParity(manifest replica.DatabasesManifest, wantDBs, standbyRetire []string, wantCerts bool) manifestParityResult {
+	if err := validateRetireList(manifest.Retired, manifest.Configured); err != nil {
+		return manifestParityResult{errCode: "invalid_retired_manifest"}
+	}
+	for _, name := range manifest.Retired {
+		if slices.Contains(manifest.Databases, name) {
+			return manifestParityResult{errCode: "invalid_retired_manifest"}
+		}
+	}
+	if err := validateRetireList(standbyRetire, wantDBs); err != nil {
+		return manifestParityResult{errCode: "invalid_retire_config"}
+	}
+	if !slices.Contains(manifest.Configured, mainDatabase) || !slices.Contains(wantDBs, mainDatabase) {
+		return manifestParityResult{errCode: "config_mismatch"}
+	}
+
+	retiredSet := make(map[string]bool, len(manifest.Retired))
+	for _, name := range manifest.Retired {
+		retiredSet[name] = true
+	}
+
+	var configMatch bool
+	if len(standbyRetire) == 0 && len(manifest.Retired) == 0 {
+		configMatch = slices.Equal(manifest.Configured, wantDBs)
+	} else {
+		configMatch = true
+		for _, name := range manifest.Configured {
+			if !slices.Contains(wantDBs, name) && !slices.Contains(standbyRetire, name) {
+				configMatch = false
+				break
+			}
+		}
+		if configMatch {
+			for _, name := range wantDBs {
+				if !slices.Contains(manifest.Configured, name) && !retiredSet[name] {
+					configMatch = false
+					break
+				}
+			}
+		}
+	}
+
+	var servingMissing []string
+	for _, name := range wantDBs {
+		if retiredSet[name] {
+			continue
+		}
+		if !slices.Contains(manifest.Databases, name) {
+			servingMissing = append(servingMissing, name)
+		}
+	}
+	servingMatch := len(servingMissing) == 0
+	certsMatch := manifest.CertsEnabled == wantCerts
+
+	switch {
+	case !configMatch:
+		return manifestParityResult{
+			configMatch:  false,
+			servingMatch: false,
+			certsMatch:   false,
+			errCode:      "config_mismatch",
+		}
+	case !certsMatch:
+		return manifestParityResult{
+			configMatch:  true,
+			servingMatch: servingMatch,
+			certsMatch:   false,
+			errCode:      "certs_parity_mismatch",
+			retired:      retiredSet,
+			missing:      servingMissing,
+		}
+	case !servingMatch:
+		return manifestParityResult{
+			configMatch:  true,
+			servingMatch: false,
+			certsMatch:   true,
+			errCode:      "source_database_unavailable",
+			retired:      retiredSet,
+			missing:      servingMissing,
+		}
+	default:
+		return manifestParityResult{
+			configMatch:  true,
+			servingMatch: true,
+			certsMatch:   true,
+			retired:      retiredSet,
+		}
+	}
 }
 
 // checkSeedFileOwner verifies fi is owned by wantUID.
@@ -152,7 +310,7 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		for _, k := range []string{
 			envPeerListen, envPeerURL, envPeerKeySeed, envPeerKeySeedPrevious,
 			envPeerKeySeedFile, envPeerKeySeedPreviousFile, envReplicationInterval,
-			envStandbyListen, envCaddyDataDir,
+			envStandbyListen, envCaddyDataDir, envRetireDatabases,
 		} {
 			if get(k) != "" {
 				return replicationOptions{}, fmt.Errorf("%s is set but %s is not", k, envReplicationRole)
@@ -215,6 +373,11 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		}
 		o.Interval = time.Duration(secs) * time.Second
 	}
+	retired, err := parseRetireDatabases(getenv(envRetireDatabases))
+	if err != nil {
+		return replicationOptions{}, err
+	}
+	o.RetireDatabases = retired
 	if o.Role == rolePrimary {
 		if get(envPeerURL) != "" {
 			return replicationOptions{}, fmt.Errorf("%s is for a standby only", envPeerURL)
@@ -454,6 +617,7 @@ func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica
 	srv := &http.Server{
 		Handler: replica.Handler(sources, replica.HandlerOptions{
 			Configured:   configured,
+			Retired:      o.RetireDatabases,
 			CaddyDataDir: o.CaddyDataDir,
 			StatusFunc:   statusFunc,
 			Forward:      forward,
@@ -478,7 +642,7 @@ func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica
 		// databases: the deployment must keep it off public networks.
 		slog.Warn("replication primary: peer listener binds every interface; publish its port to the standby only", "address", o.PeerListen)
 	}
-	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(sources), "configured", configured, "certs_enabled", o.CaddyDataDir != "")
+	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(sources), "configured", configured, "retired", o.RetireDatabases, "certs_enabled", o.CaddyDataDir != "")
 	return &peerServer{srv: srv, sources: sources}, nil
 }
 
@@ -581,6 +745,7 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 	slog.Info("replication standby: following", "peer", o.PeerURL, "peer_key", id.Fingerprint(), "interval", o.Interval.String(), "databases", wantDBs, "certs_enabled", o.CaddyDataDir != "")
 	lastVerified := make(map[string]time.Time, len(followers))
 	stopped := make(map[string]bool, len(followers))
+	loggedRetired := make(map[string]bool, len(followers))
 	// waitHalted ends a halted standby: at once when it was promoted and may
 	// take over as the primary, otherwise at shutdown (a partial promotion
 	// waits for the operator's retry).
@@ -645,26 +810,26 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 			finishPass()
 			continue
 		}
+		var parity manifestParityResult
 		if mErr == nil {
-			configMatch := slices.Equal(manifest.Configured, wantDBs)
-			certsMatch := manifest.CertsEnabled == (o.CaddyDataDir != "")
-			var servingMissing []string
-			for _, name := range wantDBs {
-				if !slices.Contains(manifest.Databases, name) {
-					servingMissing = append(servingMissing, name)
-				}
-			}
-			servingMatch := len(servingMissing) == 0
+			parity = evaluateManifestParity(manifest, wantDBs, o.RetireDatabases, o.CaddyDataDir != "")
 			switch {
-			case !configMatch:
-				status.recordManifest(false, false, false, "config_mismatch")
-				slog.Error("replication standby: database config mismatch", "primary", manifest.Configured, "standby", wantDBs)
-			case !certsMatch:
-				status.recordManifest(false, servingMatch, false, "certs_parity_mismatch")
+			case !parity.configMatch:
+				status.recordManifest(false, false, false, parity.errCode)
+				switch parity.errCode {
+				case "invalid_retired_manifest":
+					slog.Error("replication standby: primary manifest has invalid retired database list", "configured", manifest.Configured, "databases", manifest.Databases, "retired", manifest.Retired)
+				case "invalid_retire_config":
+					slog.Error("replication standby: invalid local retire database configuration", "standby", wantDBs, "retired", o.RetireDatabases)
+				default:
+					slog.Error("replication standby: database config mismatch", "primary", manifest.Configured, "primary_retired", manifest.Retired, "standby", wantDBs, "standby_retired", o.RetireDatabases)
+				}
+			case !parity.certsMatch:
+				status.recordManifest(false, parity.servingMatch, false, parity.errCode)
 				slog.Error("replication standby: cert replication config mismatch", "primary_certs_enabled", manifest.CertsEnabled, "standby_certs_enabled", o.CaddyDataDir != "")
-			case !servingMatch:
-				status.recordManifest(true, false, true, "source_database_unavailable")
-				slog.Warn("replication standby: primary is missing configured database(s)", "missing", servingMissing)
+			case !parity.servingMatch:
+				status.recordManifest(true, false, true, parity.errCode)
+				slog.Warn("replication standby: primary is missing configured database(s)", "missing", parity.missing)
 			default:
 				status.recordManifest(true, true, true, "")
 			}
@@ -681,6 +846,15 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 				pausedMidPass = true
 				break
 			}
+			if mErr == nil && parity.configMatch && parity.retired[f.Name] {
+				status.recordDBPass(f.Name, false, 0, false, "retired")
+				if !loggedRetired[f.Name] {
+					slog.Info("replication standby: database retired on primary; skipping sync", "db", f.Name)
+					loggedRetired[f.Name] = true
+				}
+				continue
+			}
+			delete(loggedRetired, f.Name)
 			passStart := time.Now()
 			if o.Auto && (mErr != nil || !slices.Contains(manifest.Databases, f.Name)) && !copyStarted(f.Path) {
 				// Nothing to copy from. An empty volume stays empty, so that

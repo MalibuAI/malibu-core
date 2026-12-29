@@ -748,7 +748,7 @@ func startStatusOnlyPeerServer(o replicationOptions, dbs map[string]string, stat
 	if err != nil {
 		return nil, fmt.Errorf("peer listener %s: %w", o.PeerListen, err)
 	}
-	srv := newControlServer(replica.Handler(nil, replica.HandlerOptions{Configured: sortedMapKeys(dbs), StatusFunc: status, Forward: http.HandlerFunc(router.RefuseForward)}))
+	srv := newControlServer(replica.Handler(nil, replica.HandlerOptions{Configured: sortedMapKeys(dbs), Retired: o.RetireDatabases, StatusFunc: status, Forward: http.HandlerFunc(router.RefuseForward)}))
 	srv.MaxHeaderBytes = forwardHeaderBytes // a refusal must not become a 431
 	srv.ErrorLog = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)
 	go func() {

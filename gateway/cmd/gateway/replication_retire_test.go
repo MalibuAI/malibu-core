@@ -1,0 +1,597 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/replica"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
+)
+
+func TestRetireDatabasesParsingAndValidation(t *testing.T) {
+	okCases := map[string][]string{
+		"":                        nil,
+		"   ":                     nil,
+		"seller":                  {"seller"},
+		" seller , analytics ":    {"analytics", "seller"},
+		"seller,seller,analytics": {"analytics", "seller"},
+		"db_1,db-2,a0":            {"a0", "db-2", "db_1"},
+	}
+	for raw, want := range okCases {
+		got, err := parseRetireDatabases(raw)
+		if err != nil {
+			t.Errorf("parseRetireDatabases(%q) unexpected error: %v", raw, err)
+			continue
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("parseRetireDatabases(%q) = %v, want %v", raw, got, want)
+		}
+	}
+
+	badCases := []string{
+		"gateway",
+		"seller,gateway",
+		"seller,",
+		",seller",
+		"seller,,analytics",
+		",",
+		"Seller",
+		"seller.db",
+		"seller db",
+		"-seller",
+		"_seller",
+		"seller/1",
+	}
+	for _, raw := range badCases {
+		if got, err := parseRetireDatabases(raw); err == nil {
+			t.Errorf("parseRetireDatabases(%q) accepted -> %v", raw, got)
+		}
+	}
+
+	// Rejected when replication role is off.
+	if _, err := resolveReplicationOptions(envOf(map[string]string{
+		envRetireDatabases: "seller",
+	})); err == nil {
+		t.Fatal("expected error when retire env set with role off")
+	}
+
+	// Populated via resolveReplicationOptions when role is set.
+	opts, err := resolveReplicationOptions(envOf(map[string]string{
+		envReplicationRole: roleStandby,
+		envPeerKeySeed:     testSeed,
+		envPeerURL:         "https://peer.example:9444",
+		envRetireDatabases: "seller, analytics, seller",
+	}))
+	if err != nil {
+		t.Fatalf("resolveReplicationOptions failed: %v", err)
+	}
+	if !slices.Equal(opts.RetireDatabases, []string{"analytics", "seller"}) {
+		t.Fatalf("RetireDatabases = %v", opts.RetireDatabases)
+	}
+
+	// validateRetireDatabases rejects mainDatabase, invalid names, and overlap.
+	dbs := map[string]string{"gateway": "/d/gateway.db", "seller": "/d/seller.db"}
+	for _, bad := range [][]string{
+		{"gateway"},
+		{"seller"},
+		{""},
+		{"BAD"},
+		{"analytics", "seller"},
+	} {
+		if err := validateRetireDatabases(replicationOptions{RetireDatabases: bad}, dbs); err == nil {
+			t.Errorf("validateRetireDatabases(%v) accepted", bad)
+		}
+	}
+	if err := validateRetireDatabases(replicationOptions{RetireDatabases: []string{"seller"}}, map[string]string{"gateway": "/d/gateway.db"}); err != nil {
+		t.Fatalf("validateRetireDatabases valid case rejected: %v", err)
+	}
+}
+
+func TestEvaluateManifestParity(t *testing.T) {
+	tests := []struct {
+		name          string
+		manifest      replica.DatabasesManifest
+		wantDBs       []string
+		standbyRetire []string
+		wantCerts     bool
+		wantConfig    bool
+		wantServing   bool
+		wantCertMatch bool
+		wantErr       string
+		wantRetiredDB string
+	}{
+		{
+			name: "standby retiring seller against primary serving gateway+seller",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway", "seller"},
+				Databases:  []string{"gateway", "seller"},
+			},
+			wantDBs:       []string{"gateway"},
+			standbyRetire: []string{"seller"},
+			wantConfig:    true,
+			wantServing:   true,
+			wantCertMatch: true,
+		},
+		{
+			name: "old standby against new primary with retired seller",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway"},
+				Databases:  []string{"gateway"},
+				Retired:    []string{"seller"},
+			},
+			wantDBs:       []string{"gateway", "seller"},
+			wantConfig:    true,
+			wantServing:   true,
+			wantCertMatch: true,
+			wantRetiredDB: "seller",
+		},
+		{
+			name: "unrelated mismatch without retirement",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway", "seller"},
+				Databases:  []string{"gateway", "seller"},
+			},
+			wantDBs:       []string{"gateway"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "config_mismatch",
+		},
+		{
+			name: "invalid primary retired contains gateway",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway"},
+				Databases:  []string{"gateway"},
+				Retired:    []string{"gateway"},
+			},
+			wantDBs:       []string{"gateway"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "invalid_retired_manifest",
+		},
+		{
+			name: "invalid primary retired overlaps configured",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway", "seller"},
+				Databases:  []string{"gateway", "seller"},
+				Retired:    []string{"seller"},
+			},
+			wantDBs:       []string{"gateway"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "invalid_retired_manifest",
+		},
+		{
+			name: "invalid primary retired overlaps serving databases",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway"},
+				Databases:  []string{"gateway", "seller"},
+				Retired:    []string{"seller"},
+			},
+			wantDBs:       []string{"gateway", "seller"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "invalid_retired_manifest",
+		},
+		{
+			name: "invalid primary retired blank name",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway"},
+				Databases:  []string{"gateway"},
+				Retired:    []string{""},
+			},
+			wantDBs:       []string{"gateway"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "invalid_retired_manifest",
+		},
+		{
+			name: "invalid standby retire contains gateway",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway"},
+				Databases:  []string{"gateway"},
+			},
+			wantDBs:       []string{"gateway"},
+			standbyRetire: []string{"gateway"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "invalid_retire_config",
+		},
+		{
+			name: "invalid standby retire overlaps wantDBs",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway", "seller"},
+				Databases:  []string{"gateway", "seller"},
+			},
+			wantDBs:       []string{"gateway", "seller"},
+			standbyRetire: []string{"seller"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "invalid_retire_config",
+		},
+		{
+			name: "missing mainDatabase from primary configured",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"seller"},
+				Databases:  []string{"seller"},
+			},
+			wantDBs:       []string{"gateway"},
+			standbyRetire: []string{"seller"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "config_mismatch",
+		},
+		{
+			name: "non-retired db missing from primary serving",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway", "seller"},
+				Databases:  []string{"gateway"},
+			},
+			wantDBs:       []string{"gateway", "seller"},
+			wantConfig:    true,
+			wantServing:   false,
+			wantCertMatch: true,
+			wantErr:       "source_database_unavailable",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evaluateManifestParity(tc.manifest, tc.wantDBs, tc.standbyRetire, tc.wantCerts)
+			if got.configMatch != tc.wantConfig || got.servingMatch != tc.wantServing || got.certsMatch != tc.wantCertMatch || got.errCode != tc.wantErr {
+				t.Fatalf("got %+v, want config=%t serving=%t certs=%t err=%q",
+					got, tc.wantConfig, tc.wantServing, tc.wantCertMatch, tc.wantErr)
+			}
+			if tc.wantRetiredDB != "" && !got.retired[tc.wantRetiredDB] {
+				t.Fatalf("expected %q in retired set, got %v", tc.wantRetiredDB, got.retired)
+			}
+		})
+	}
+}
+
+func TestStandbyRetireIntegration(t *testing.T) {
+	t.Run("standby retiring seller follows gateway cleanly", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		primaryGW := filepath.Join(dir, "p", "gateway.db")
+		primarySeller := filepath.Join(dir, "p", "seller.db")
+		standbyGW := filepath.Join(dir, "s", "gateway.db")
+		for _, p := range []string{primaryGW, standbyGW} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store, err := sqlite.Open(ctx, primaryGW)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		sDB, err := sql.Open("sqlite", "file:"+primarySeller+"?_pragma=journal_mode(WAL)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sDB.Exec(`CREATE TABLE s(id INTEGER PRIMARY KEY)`); err != nil {
+			_ = sDB.Close()
+			t.Fatal(err)
+		}
+		_ = sDB.Close()
+
+		gwSrc, err := startSource("gateway", primaryGW)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sellerSrc, err := startSource("seller", primarySeller)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		peerAddr := freePort(t)
+		statusAddr := freePort(t)
+		primary, err := resolveReplicationOptions(envOf(map[string]string{
+			envReplicationRole: rolePrimary,
+			envPeerKeySeed:     testSeed,
+			envPeerListen:      peerAddr,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := startPeerServer(primary, map[string]*replica.Source{"gateway": gwSrc, "seller": sellerSrc}, "gateway", "seller")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = srv.Close() }()
+
+		standby, err := resolveReplicationOptions(envOf(map[string]string{
+			envReplicationRole:     roleStandby,
+			envPeerKeySeed:         testSeed,
+			envPeerURL:             "https://" + peerAddr,
+			envStandbyListen:       statusAddr,
+			envReplicationInterval: "5",
+			envRetireDatabases:     "seller",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan int, 1)
+		go func() { done <- runStandby(runCtx, standby, map[string]string{"gateway": standbyGW}) }()
+
+		var readyz standbyReadyzResponse
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			resp, err := http.Get("http://" + statusAddr + "/readyz")
+			if err == nil {
+				_ = json.NewDecoder(resp.Body).Decode(&readyz)
+				_ = resp.Body.Close()
+				if readyz.ManifestParity != nil && readyz.Databases["gateway"].Verified {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for standby readyz, last=%+v", readyz)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if !*readyz.ManifestParity || !*readyz.ServingParity || readyz.ManifestError != "" {
+			t.Fatalf("unexpected parity: %+v", readyz)
+		}
+		cancel()
+		if code := <-done; code != 0 {
+			t.Fatalf("standby exit %d", code)
+		}
+	})
+
+	t.Run("old standby skips seller retired on primary", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		primaryGW := filepath.Join(dir, "p", "gateway.db")
+		standbyGW := filepath.Join(dir, "s", "gateway.db")
+		standbySeller := filepath.Join(dir, "s", "seller.db")
+		for _, p := range []string{primaryGW, standbyGW} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store, err := sqlite.Open(ctx, primaryGW)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		peerAddr := freePort(t)
+		statusAddr := freePort(t)
+		primary, err := resolveReplicationOptions(envOf(map[string]string{
+			envReplicationRole: rolePrimary,
+			envPeerKeySeed:     testSeed,
+			envPeerListen:      peerAddr,
+			envRetireDatabases: "seller",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := startPeerServer(primary, testSources(t, primaryGW), "gateway")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = srv.Close() }()
+
+		standby, err := resolveReplicationOptions(envOf(map[string]string{
+			envReplicationRole:     roleStandby,
+			envPeerKeySeed:         testSeed,
+			envPeerURL:             "https://" + peerAddr,
+			envStandbyListen:       statusAddr,
+			envReplicationInterval: "5",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan int, 1)
+		go func() {
+			done <- runStandby(runCtx, standby, map[string]string{"gateway": standbyGW, "seller": standbySeller})
+		}()
+
+		var readyz standbyReadyzResponse
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			resp, err := http.Get("http://" + statusAddr + "/readyz")
+			if err == nil {
+				_ = json.NewDecoder(resp.Body).Decode(&readyz)
+				_ = resp.Body.Close()
+				if readyz.ManifestParity != nil && readyz.Databases["gateway"].Verified && readyz.Databases["seller"].LastError != "" {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for standby readyz, last=%+v", readyz)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if !*readyz.ManifestParity || !*readyz.ServingParity || readyz.ManifestError != "" {
+			t.Fatalf("unexpected parity: %+v", readyz)
+		}
+		if got := readyz.Databases["seller"].LastError; got != "retired" {
+			t.Fatalf("seller last_error = %q, want %q", got, "retired")
+		}
+		if _, err := os.Stat(standbySeller); !os.IsNotExist(err) {
+			t.Fatalf("expected retired seller copy not created, got err=%v", err)
+		}
+		cancel()
+		if code := <-done; code != 0 {
+			t.Fatalf("standby exit %d", code)
+		}
+	})
+}
+
+func TestFetchAndVerifyFencedManifestRetire(t *testing.T) {
+	seed := bytes.Repeat([]byte{0x13}, replica.SeedBytes)
+	peerID, err := replica.NewPeerIdentity(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeServer := func(m replica.DatabasesManifest) *httptest.Server {
+		m.Version = replica.ProtocolVersion
+		m.Fenced = true
+		m.InFlight = 0
+		m.JournalPending = 0
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(m)
+		}))
+		srv.TLS = peerID.ServerTLS()
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	cases := []struct {
+		name          string
+		manifest      replica.DatabasesManifest
+		names         []string
+		standbyRetire []string
+		wantOK        bool
+	}{
+		{
+			name: "standby retiring seller allowed over fenced primary serving gateway+seller",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway", "seller"},
+				Databases:   []string{"gateway", "seller"},
+				Generations: map[string]string{"gateway": "aaaa/1", "seller": "bbbb/1"},
+			},
+			names:         []string{"gateway"},
+			standbyRetire: []string{"seller"},
+			wantOK:        true,
+		},
+		{
+			name: "standby with gateway+seller refused over primary with retired seller",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway"},
+				Databases:   []string{"gateway"},
+				Retired:     []string{"seller"},
+				Generations: map[string]string{"gateway": "aaaa/1"},
+			},
+			names:  []string{"gateway", "seller"},
+			wantOK: false,
+		},
+		{
+			name: "standby with empty standbyRetire refused over primary serving gateway+seller",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway", "seller"},
+				Databases:   []string{"gateway", "seller"},
+				Generations: map[string]string{"gateway": "aaaa/1", "seller": "bbbb/1"},
+			},
+			names:  []string{"gateway"},
+			wantOK: false,
+		},
+		{
+			name: "standby with gateway in standbyRetire refused",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway"},
+				Databases:   []string{"gateway"},
+				Generations: map[string]string{"gateway": "aaaa/1"},
+			},
+			names:         []string{"gateway"},
+			standbyRetire: []string{"gateway"},
+			wantOK:        false,
+		},
+		{
+			name: "standby retiring active db refused",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway", "seller"},
+				Databases:   []string{"gateway", "seller"},
+				Generations: map[string]string{"gateway": "aaaa/1", "seller": "bbbb/1"},
+			},
+			names:         []string{"gateway", "seller"},
+			standbyRetire: []string{"seller"},
+			wantOK:        false,
+		},
+		{
+			name: "primary manifest with gateway in retired refused",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway"},
+				Databases:   []string{"gateway"},
+				Retired:     []string{"gateway"},
+				Generations: map[string]string{"gateway": "aaaa/1"},
+			},
+			names:  []string{"gateway"},
+			wantOK: false,
+		},
+		{
+			name: "primary manifest with retired db still served refused",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway"},
+				Databases:   []string{"gateway", "seller"},
+				Retired:     []string{"seller"},
+				Generations: map[string]string{"gateway": "aaaa/1"},
+			},
+			names:  []string{"gateway"},
+			wantOK: false,
+		},
+	}
+
+	client := peerID.Client(0)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := makeServer(tc.manifest)
+			var errBuf bytes.Buffer
+			_, ok := fetchAndVerifyFencedManifest(context.Background(), client, srv.URL, tc.names, tc.standbyRetire, false, nil, "pre-sync", &errBuf)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %t, want %t (stderr=%q)", ok, tc.wantOK, errBuf.String())
+			}
+		})
+	}
+}
+
+func TestRunPromoteAndSyncFinalValidateRetireDatabases(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "gateway.yaml")
+	cfgYAML := "storage:\n  driver: sqlite\n  db_path: " + filepath.Join(dir, "gateway.db") + "\nseller_marketplace:\n  enabled: true\n  db_path: " + filepath.Join(dir, "seller.db") + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, val := range []string{"gateway", "seller", "seller,"} {
+		var out, errBuf bytes.Buffer
+		code := runPromote(context.Background(), cfgPath, envOf(map[string]string{
+			envReplicationRole: roleStandby,
+			envRetireDatabases: val,
+		}), true, 0, &out, &errBuf)
+		if code == 0 {
+			t.Errorf("runPromote accepted retire=%q", val)
+		}
+	}
+
+	var errBuf bytes.Buffer
+	_, err := runSyncFinalCore(context.Background(), replicationOptions{
+		Role:            roleStandby,
+		PeerURL:         "https://127.0.0.1:1",
+		Seed:            bytes.Repeat([]byte{0x15}, replica.SeedBytes),
+		RetireDatabases: []string{"seller"},
+	}, map[string]string{
+		"gateway": filepath.Join(dir, "gateway.db"),
+		"seller":  filepath.Join(dir, "seller.db"),
+	}, nil, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "both active and retired") {
+		t.Fatalf("expected overlap error from runSyncFinalCore, got %v (stderr=%q)", err, errBuf.String())
+	}
+}

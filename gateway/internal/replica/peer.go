@@ -293,6 +293,7 @@ type DatabasesManifest struct {
 	Role           string            `json:"role,omitempty"`
 	Databases      []string          `json:"databases"`
 	Configured     []string          `json:"configured"`
+	Retired        []string          `json:"retired,omitempty"`
 	CertsEnabled   bool              `json:"certs_enabled"`
 	Fenced         bool              `json:"fenced"`
 	InFlight       int               `json:"in_flight"`
@@ -312,6 +313,9 @@ type HandlerOptions struct {
 	// Configured is the list of database names the primary is configured to
 	// replicate (e.g. ["gateway", "seller"]). Defaults to the keys of sources.
 	Configured []string
+	// Retired lists database names explicitly retired on this gateway so peers
+	// still configuring them can skip syncing without reporting parity errors.
+	Retired []string
 	// CaddyDataDir, when non-empty, enables GET /peer/v1/certs for C1
 	// in-TEE ACME certificate replication.
 	CaddyDataDir string
@@ -354,6 +358,7 @@ func FetchDatabasesManifest(ctx context.Context, client *http.Client, baseURL st
 	}
 	sort.Strings(m.Databases)
 	sort.Strings(m.Configured)
+	sort.Strings(m.Retired)
 	return m, nil
 }
 
@@ -374,6 +379,22 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		configured = append([]string(nil), serving...)
 	}
 	sort.Strings(configured)
+	var retired []string
+	if len(opt.Retired) > 0 {
+		seen := make(map[string]struct{}, len(opt.Retired))
+		for _, name := range opt.Retired {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			retired = append(retired, name)
+		}
+		sort.Strings(retired)
+	}
 	certsDir := strings.TrimSpace(opt.CaddyDataDir)
 	var certsMu sync.Mutex
 
@@ -389,6 +410,7 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			Version:      ProtocolVersion,
 			Databases:    serving,
 			Configured:   configured,
+			Retired:      retired,
 			CertsEnabled: certsDir != "",
 		}
 		if opt.StatusFunc != nil {

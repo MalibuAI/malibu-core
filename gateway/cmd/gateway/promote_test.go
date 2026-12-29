@@ -222,13 +222,13 @@ func TestRunSyncFinalRequiresFencedAndDrained(t *testing.T) {
 	}
 	// 6. Generation change between pre-sync and post-sync must be caught if primary restarted.
 	genOverride.Store("deadbeef/99")
-	_, ok := fetchAndVerifyFencedManifest(context.Background(), peerID.Client(0), srv.URL, []string{"gateway"}, true, map[string]string{"gateway": sid.String()}, "post-gateway", &errBuf)
+	_, ok := fetchAndVerifyFencedManifest(context.Background(), peerID.Client(0), srv.URL, []string{"gateway"}, nil, true, map[string]string{"gateway": sid.String()}, "post-gateway", &errBuf)
 	if ok {
 		t.Fatal("expected refusal when primary generation changed mid-sync")
 	}
 	// 7. Empty generation identity must be refused even on pre-sync.
 	genOverride.Store("")
-	if _, ok := fetchAndVerifyFencedManifest(context.Background(), peerID.Client(0), srv.URL, []string{"gateway"}, true, nil, "pre-sync", &errBuf); ok {
+	if _, ok := fetchAndVerifyFencedManifest(context.Background(), peerID.Client(0), srv.URL, []string{"gateway"}, nil, true, nil, "pre-sync", &errBuf); ok {
 		t.Fatal("expected refusal when primary omits generation identity")
 	}
 }

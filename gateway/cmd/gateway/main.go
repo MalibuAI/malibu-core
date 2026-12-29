@@ -150,6 +150,10 @@ func main() {
 			slog.Error("invalid replication options", "error", err)
 			os.Exit(1)
 		}
+		if err := validateRetireDatabases(repl, replDBs); err != nil {
+			slog.Error("invalid replication options", "error", err)
+			os.Exit(1)
+		}
 	}
 	if repl.Role != roleOff {
 		if _, err := repl.peerIdentity(); err != nil {

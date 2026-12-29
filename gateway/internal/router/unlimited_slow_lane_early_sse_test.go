@@ -343,7 +343,7 @@ func TestUnlimitedEarlySSEPost200ErrorFramingAndTelemetry(t *testing.T) {
 			if !strings.Contains(body, `"retry_after_ms":1000`) || !strings.Contains(body, `"next_admit_at":"`) {
 				t.Fatalf("%s: inline plan_slow_lane_paced SSE error missing retry_after_ms/next_admit_at:\n%s", ep.name, body)
 			}
-			if !strings.Contains(body, "retry after retry_after_ms (see next_admit_at for the full wait)") || strings.Contains(body, "pace_reason") {
+			if !strings.Contains(body, "retry after retry_after_ms (see next_admit_at for the full wait)") || !strings.Contains(body, "https://malibu.tech/console/unlimited") || strings.Contains(body, "pace_reason") {
 				t.Fatalf("%s: inline plan_slow_lane_paced SSE error copy invalid or leaked pace_reason:\n%s", ep.name, body)
 			}
 			if ep.name == "messages" && strings.Contains(body, "event: ping") {
@@ -509,7 +509,7 @@ func TestUnlimitedEarlySSEErrorTimingAllSurfacesAndOmissionOnNonPaced(t *testing
 		t.Run(surface+"_paced", func(t *testing.T) {
 			rec, hold := makeSurface(surface)
 			hold.commit()
-			hold.writePacedError(http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slow_lane_paced", unlimitedPacedSSEMessage, wait, now)
+			hold.writePacedError(http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slow_lane_paced", unlimitedPacedSSEMessageFor(false), wait, now)
 			body := rec.Body.String()
 			if !strings.Contains(body, `"retry_after_ms":90500`) {
 				t.Fatalf("%s: missing retry_after_ms:90500 in %s", surface, body)
@@ -517,11 +517,30 @@ func TestUnlimitedEarlySSEErrorTimingAllSurfacesAndOmissionOnNonPaced(t *testing
 			if !strings.Contains(body, `"next_admit_at":"2026-12-25T15:01:31Z"`) {
 				t.Fatalf("%s: missing next_admit_at in %s", surface, body)
 			}
+			if !strings.Contains(body, "https://malibu.tech/console/unlimited") {
+				t.Fatalf("%s: missing PAYG overflow URL in %s", surface, body)
+			}
 			if strings.Contains(body, "pace_reason") {
 				t.Fatalf("%s: leaked pace_reason in %s", surface, body)
 			}
 			if strings.Contains(body, "Retry-After") || strings.Contains(body, "X-Malibu-Next-Admit-At") {
 				t.Fatalf("%s: inline SSE copy must reference retry_after_ms/next_admit_at, not HTTP headers: %s", surface, body)
+			}
+		})
+
+		t.Run(surface+"_paced_overflow_declined", func(t *testing.T) {
+			rec, hold := makeSurface(surface)
+			hold.commit()
+			hold.writePacedError(http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slow_lane_paced", unlimitedPacedSSEMessageFor(true), wait, now)
+			body := rec.Body.String()
+			if !strings.Contains(body, `"retry_after_ms":90500`) || !strings.Contains(body, `"next_admit_at":"2026-12-25T15:01:31Z"`) {
+				t.Fatalf("%s: missing timing fields in %s", surface, body)
+			}
+			if !strings.Contains(body, "https://malibu.tech/console/balance") || !strings.Contains(body, "PAYG credit balance could not cover overflow") {
+				t.Fatalf("%s: missing overflow-declined guidance in %s", surface, body)
+			}
+			if strings.Contains(body, "Retry-After") || strings.Contains(body, "X-Malibu-Next-Admit-At") || strings.Contains(body, "pace_reason") {
+				t.Fatalf("%s: inline SSE overflow-declined copy invalid: %s", surface, body)
 			}
 		})
 

@@ -1990,7 +1990,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			ms = 3_600_000
 		}
 		wait := time.Duration(ms) * time.Millisecond
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait, PaceReason: normalizeInternalPaceReason(env.Error.PaceReason),
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: unlimitedPacedHTTPMessage(env.Error.OverflowDeclined), RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait, PaceReason: normalizeInternalPaceReason(env.Error.PaceReason),
 			BusyBehavior: normalizeUnlimitedBusyBehavior(env.Error.BusyBehavior), OverflowDeclined: env.Error.OverflowDeclined}
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
@@ -4766,7 +4766,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			if earlySSE != nil && earlySSE.isCommitted() {
 				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "sse_error", admitErr.RetryAfter, 0, paceTrace, admitErr.PaceReason)
 				demand.markGatewayFailure(admitErr.Status, admitErr.Code)
-				earlySSE.writePacedError(admitErr.Status, admitErr.Type, admitErr.Code, unlimitedPacedSSEMessage, admitErr.RetryAfter, s.now())
+				earlySSE.writePacedError(admitErr.Status, admitErr.Type, admitErr.Code, unlimitedPacedSSEMessageFor(admitErr.OverflowDeclined), admitErr.RetryAfter, s.now())
 				return true
 			}
 			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())

@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -644,8 +645,8 @@ func TestUnlimitedPaceBusyBackoffAndErrorCopy(t *testing.T) {
 		t.Fatalf("expected 429 with X-Wait-For-Slot: false, got %d %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "Retry-After") || !strings.Contains(body, "X-Malibu-Next-Admit-At") {
-		t.Fatalf("plan_slow_lane_paced message must reference Retry-After and X-Malibu-Next-Admit-At: %s", body)
+	if !strings.Contains(body, "Retry-After") || !strings.Contains(body, "X-Malibu-Next-Admit-At") || !strings.Contains(body, "https://malibu.tech/console/unlimited") {
+		t.Fatalf("plan_slow_lane_paced message must reference Retry-After, X-Malibu-Next-Admit-At, and overflow URL: %s", body)
 	}
 }
 
@@ -832,24 +833,35 @@ func TestCallRoutedBillingJSONPaceReasonPropagation(t *testing.T) {
 		body     string
 		want     string
 		wantWait time.Duration
+		wantMsg  string
 	}{
 		{
 			name:     "known_reason",
 			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":2000,"pace_reason":"daily_boundary_open_hold"}}`,
 			want:     "daily_boundary_open_hold",
 			wantWait: 2 * time.Second,
+			wantMsg:  unlimitedPacedHTTPMessage(false),
 		},
 		{
 			name:     "unknown_reason_normalized_empty",
 			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":2000,"pace_reason":"future_reason"}}`,
 			want:     "",
 			wantWait: 2 * time.Second,
+			wantMsg:  unlimitedPacedHTTPMessage(false),
 		},
 		{
 			name:     "absent_reason_older_coordinator",
 			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":3500}}`,
 			want:     "",
 			wantWait: 3500 * time.Millisecond,
+			wantMsg:  unlimitedPacedHTTPMessage(false),
+		},
+		{
+			name:     "overflow_declined_guidance",
+			body:     `{"error":{"type":"rate_limit_exceeded","code":"plan_slow_lane_paced","message":"paced","retry_after_ms":4000,"overflow_declined":true}}`,
+			want:     "",
+			wantWait: 4 * time.Second,
+			wantMsg:  unlimitedPacedHTTPMessage(true),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -870,6 +882,119 @@ func TestCallRoutedBillingJSONPaceReasonPropagation(t *testing.T) {
 			if err.Code != "plan_slow_lane_paced" || err.PaceReason != tc.want || err.RetryAfter != tc.wantWait {
 				t.Fatalf("got code=%q pace_reason=%q retry_after=%s; want pace_reason=%q retry_after=%s",
 					err.Code, err.PaceReason, err.RetryAfter, tc.want, tc.wantWait)
+			}
+			if err.Message != tc.wantMsg {
+				t.Fatalf("got message=%q, want %q", err.Message, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestUnlimitedPacedMessagesPreservedAcrossAdaptersAndSanitizer(t *testing.T) {
+	now := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name             string
+		overflowDeclined bool
+		wantHTTP         string
+		wantSSE          string
+	}{
+		{
+			name:             "default_enable_overflow",
+			overflowDeclined: false,
+			wantHTTP:         "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait), or enable PAYG overflow at https://malibu.tech/console/unlimited to run immediately on credit balance.",
+			wantSSE:          "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after retry_after_ms (see next_admit_at for the full wait), or enable PAYG overflow at https://malibu.tech/console/unlimited to run immediately on credit balance.",
+		},
+		{
+			name:             "overflow_declined_top_up",
+			overflowDeclined: true,
+			wantHTTP:         "Unlimited Plan slow lane is pacing requests and your PAYG credit balance could not cover overflow; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait) or top up credits at https://malibu.tech/console/balance.",
+			wantSSE:          "Unlimited Plan slow lane is pacing requests and your PAYG credit balance could not cover overflow; retry after retry_after_ms (see next_admit_at for the full wait) or top up credits at https://malibu.tech/console/balance.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unlimitedPacedHTTPMessage(tc.overflowDeclined); got != tc.wantHTTP {
+				t.Fatalf("HTTP message mismatch:\ngot:  %q\nwant: %q", got, tc.wantHTTP)
+			}
+			if got := unlimitedPacedSSEMessageFor(tc.overflowDeclined); got != tc.wantSSE {
+				t.Fatalf("SSE message mismatch:\ngot:  %q\nwant: %q", got, tc.wantSSE)
+			}
+
+			for _, msg := range []string{tc.wantHTTP, tc.wantSSE} {
+				raw, err := json.Marshal(map[string]any{
+					"error": map[string]any{
+						"type":      "rate_limit_exceeded",
+						"code":      "plan_slow_lane_paced",
+						"message":   msg,
+						"retryable": true,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				outStatus, sanitized := sanitizeErrorEnvelopeWithOptions(http.StatusTooManyRequests, raw, sanitizeErrorOptions{
+					AllowCoordExtras:      true,
+					AllowUsage:            true,
+					TrustGatewayCodes:     true,
+					RemapAuthToBadGateway: false,
+					PreserveAdapterFields: true,
+				})
+				if outStatus != http.StatusTooManyRequests {
+					t.Fatalf("sanitize status = %d, want 429", outStatus)
+				}
+				var parsed struct {
+					Error struct {
+						Code      string `json:"code"`
+						Message   string `json:"message"`
+						Retryable bool   `json:"retryable"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(sanitized, &parsed); err != nil {
+					t.Fatalf("unmarshal sanitized: %v (%s)", err, sanitized)
+				}
+				if parsed.Error.Code != "plan_slow_lane_paced" || !parsed.Error.Retryable || parsed.Error.Message != msg {
+					t.Fatalf("sanitize mutated paced error: got=%+v wantMsg=%q", parsed.Error, msg)
+				}
+			}
+
+			// Verify /v1/chat/completions, /v1/messages, and /v1/responses HTTP 429 paths.
+			rawHTTP := func(w http.ResponseWriter) {
+				setUnlimitedPacedHeaders(w.Header(), 90*time.Second, now)
+				w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slow_lane_paced", tc.wantHTTP)
+			}
+
+			chatRec := httptest.NewRecorder()
+			rawHTTP(chatRec)
+			if chatRec.Code != http.StatusTooManyRequests ||
+				chatRec.Header().Get("Retry-After") != "60" ||
+				chatRec.Header().Get(shouldRetryHeader) != "true" ||
+				chatRec.Header().Get(unlimitedNextAdmitHeader) != "2026-12-25T15:01:30Z" ||
+				!strings.Contains(chatRec.Body.String(), tc.wantHTTP) {
+				t.Fatalf("chat 429 mismatch: code=%d hdr=%v body=%s", chatRec.Code, chatRec.Header(), chatRec.Body.String())
+			}
+
+			msgRec := httptest.NewRecorder()
+			msgAdapter := newAnthropicMessagesAdapter(msgRec, "req-msg", func() time.Time { return now })
+			rawHTTP(msgAdapter)
+			msgAdapter.finish()
+			if msgRec.Code != http.StatusTooManyRequests ||
+				msgRec.Header().Get("Retry-After") != "60" ||
+				msgRec.Header().Get(shouldRetryHeader) != "true" ||
+				msgRec.Header().Get(unlimitedNextAdmitHeader) != "2026-12-25T15:01:30Z" ||
+				!strings.Contains(msgRec.Body.String(), tc.wantHTTP) {
+				t.Fatalf("messages 429 mismatch: code=%d hdr=%v body=%s", msgRec.Code, msgRec.Header(), msgRec.Body.String())
+			}
+
+			respRec := httptest.NewRecorder()
+			respAdapter := newResponsesAdapter(respRec, "req-resp", func() time.Time { return now })
+			rawHTTP(respAdapter)
+			respAdapter.finish()
+			if respRec.Code != http.StatusTooManyRequests ||
+				respRec.Header().Get("Retry-After") != "60" ||
+				respRec.Header().Get(shouldRetryHeader) != "true" ||
+				respRec.Header().Get(unlimitedNextAdmitHeader) != "2026-12-25T15:01:30Z" ||
+				!strings.Contains(respRec.Body.String(), tc.wantHTTP) {
+				t.Fatalf("responses 429 mismatch: code=%d hdr=%v body=%s", respRec.Code, respRec.Header(), respRec.Body.String())
 			}
 		})
 	}

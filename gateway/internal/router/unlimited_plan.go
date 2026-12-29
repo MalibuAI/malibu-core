@@ -123,11 +123,28 @@ const (
 	// immediately with 503, routed_offline_admit.go sets offline=1 (excluded
 	// from the 25m reaper), and media routes use media_holds.
 	unlimitedMaxRequestBudget = 20 * time.Minute
+	unlimitedPacedHTTPMessageDefault  = "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait), or enable PAYG overflow at https://malibu.tech/console/unlimited to run immediately on credit balance."
+	unlimitedPacedHTTPMessageDeclined = "Unlimited Plan slow lane is pacing requests and your PAYG credit balance could not cover overflow; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait) or top up credits at https://malibu.tech/console/balance."
 	// unlimitedPacedSSEMessage is emitted on post-200 inline SSE
 	// plan_slow_lane_paced errors where HTTP headers can no longer carry
 	// Retry-After / X-Malibu-Next-Admit-At.
-	unlimitedPacedSSEMessage = "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after retry_after_ms (see next_admit_at for the full wait)"
+	unlimitedPacedSSEMessage         = "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after retry_after_ms (see next_admit_at for the full wait), or enable PAYG overflow at https://malibu.tech/console/unlimited to run immediately on credit balance."
+	unlimitedPacedSSEMessageDeclined = "Unlimited Plan slow lane is pacing requests and your PAYG credit balance could not cover overflow; retry after retry_after_ms (see next_admit_at for the full wait) or top up credits at https://malibu.tech/console/balance."
 )
+
+func unlimitedPacedHTTPMessage(overflowDeclined bool) string {
+	if overflowDeclined {
+		return unlimitedPacedHTTPMessageDeclined
+	}
+	return unlimitedPacedHTTPMessageDefault
+}
+
+func unlimitedPacedSSEMessageFor(overflowDeclined bool) string {
+	if overflowDeclined {
+		return unlimitedPacedSSEMessageDeclined
+	}
+	return unlimitedPacedSSEMessage
+}
 
 func clampUnlimitedRequestBudget(budget time.Duration, unlimitedApplied bool, elapsedSinceAdmit time.Duration) time.Duration {
 	if !unlimitedApplied {

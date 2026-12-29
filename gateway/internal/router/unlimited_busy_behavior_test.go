@@ -339,8 +339,13 @@ func TestUnlimitedPaygOverflowDeclinedIs429(t *testing.T) {
 			if code == "plan_slots_busy" && rec.Header().Get("X-RateLimit-Limit-Requests") == "" {
 				t.Fatalf("busy 429 shape changed: %v", rec.Header())
 			}
-			if code == "plan_slow_lane_paced" && rec.Header().Get("Retry-After") == "" {
-				t.Fatalf("paced 429 shape changed: %v", rec.Header())
+			if code == "plan_slow_lane_paced" {
+				if rec.Header().Get("Retry-After") == "" || rec.Header().Get(unlimitedNextAdmitHeader) == "" || rec.Header().Get(shouldRetryHeader) != "true" {
+					t.Fatalf("paced 429 shape changed: %v", rec.Header())
+				}
+				if !strings.Contains(rec.Body.String(), "https://malibu.tech/console/balance") || !strings.Contains(rec.Body.String(), "PAYG credit balance could not cover overflow") {
+					t.Fatalf("paced overflow-declined 429 missing top-up guidance: %s", rec.Body.String())
+				}
 			}
 		})
 	}

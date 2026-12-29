@@ -55,12 +55,30 @@ func TestVerifiedEmailLinkingRules(t *testing.T) {
 		t.Fatalf("expected private relay account separate: res=%+v err=%v", relayRes, err)
 	}
 
-	// 5. GitHub account with verified deliverable email links into (google, apple, email, github).
-	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_gh", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}); err != nil {
+	// 5. Legacy GitHub account without verified email marker stays isolated.
+	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_gh_legacy", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_gh", Provider: "github", ProviderUserID: "gh-99", Email: "bob@example.com", CreatedAt: now}); err != nil {
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_gh_legacy", Provider: "github", ProviderUserID: "gh-legacy", Email: "legacy@example.com", CreatedAt: now}); err != nil {
 		t.Fatal(err)
+	}
+	legacyRes, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
+		Provider: "email", ProviderUserID: "legacy@example.com", Email: "legacy@example.com",
+		LinkByEmail: true, AccountID: "acct_legacy_email", SignupEventID: "se_legacy", ClientIP: "1.2.3.4",
+		WindowStart: now.Add(-24 * time.Hour), Now: now,
+	})
+	if err != nil || !legacyRes.IsNewAccount || legacyRes.Account.AccountID == "acct_gh_legacy" {
+		t.Fatalf("legacy unverified GitHub row must not link: res=%+v err=%v", legacyRes, err)
+	}
+
+	// 6. GitHub account with verified deliverable email links into (google, apple, email, github).
+	ghRes, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
+		Provider: "github", ProviderUserID: "gh-99", Email: "bob@example.com",
+		LinkByEmail: true, AccountID: "acct_gh", SignupEventID: "se_gh", ClientIP: "1.2.3.4",
+		WindowStart: now.Add(-24 * time.Hour), Now: now,
+	})
+	if err != nil || !ghRes.IsNewAccount {
+		t.Fatalf("seed verified github: res=%+v err=%v", ghRes, err)
 	}
 	bobRes, err := store.ResolveOrCreateVerifiedAccount(ctx, VerifiedAccountRequest{
 		Provider: "email", ProviderUserID: "bob@example.com", Email: "bob@example.com",
@@ -68,7 +86,7 @@ func TestVerifiedEmailLinkingRules(t *testing.T) {
 		WindowStart: now.Add(-24 * time.Hour), Now: now,
 	})
 	if err != nil || bobRes.IsNewAccount || !bobRes.LinkedExisting || bobRes.Account.AccountID != "acct_gh" {
-		t.Fatalf("expected verified email to link with GitHub account for bob: res=%+v err=%v", bobRes, err)
+		t.Fatalf("expected verified email to link with verified GitHub account for bob: res=%+v err=%v", bobRes, err)
 	}
 }
 

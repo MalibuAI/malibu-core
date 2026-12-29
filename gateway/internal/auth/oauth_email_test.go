@@ -184,3 +184,19 @@ func TestGitHubExchangeCreatedAtBestEffort(t *testing.T) {
 		t.Fatalf("expected zero created_at for missing value, got %v", missing.ProviderCreatedAt)
 	}
 }
+
+func TestGitHubExchangeWithoutEmailsURLDropsProfileEmail(t *testing.T) {
+	srv := (&githubFake{userEmail: "unverified@example.com"}).server(t)
+	p := NewGitHubProvider(config.GitHubOAuthConfig{
+		ClientID: "cid", ClientSecret: "secret",
+		TokenURL: srv.URL + "/token", UserURL: srv.URL + "/user",
+		EmailsURL: "",
+	}, srv.Client())
+	id, err := p.Exchange(context.Background(), "code", "https://api.malibu.tech/auth/github/callback")
+	if err != nil {
+		t.Fatalf("Exchange must not fail: %v", err)
+	}
+	if id.Email != "" {
+		t.Fatalf("unverified profile email must be dropped when EmailsURL is empty, got %q", id.Email)
+	}
+}

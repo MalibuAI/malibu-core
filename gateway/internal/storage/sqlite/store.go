@@ -1631,7 +1631,8 @@ func (s *Store) ensureAccountIdentityProviderCreatedAtColumn(ctx context.Context
 	if err != nil {
 		return err
 	}
-	hasCol := false
+	hasCreatedAt := false
+	hasEmailVerified := false
 	for rows.Next() {
 		var cid int
 		var name, typ string
@@ -1642,7 +1643,10 @@ func (s *Store) ensureAccountIdentityProviderCreatedAtColumn(ctx context.Context
 			return err
 		}
 		if name == "provider_created_at_utc" {
-			hasCol = true
+			hasCreatedAt = true
+		}
+		if name == "provider_email_verified" {
+			hasEmailVerified = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1650,11 +1654,17 @@ func (s *Store) ensureAccountIdentityProviderCreatedAtColumn(ctx context.Context
 		return err
 	}
 	_ = rows.Close()
-	if hasCol {
-		return nil
+	if !hasCreatedAt {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE account_identities ADD COLUMN provider_created_at_utc TEXT NULL`); err != nil {
+			return err
+		}
 	}
-	_, err = s.db.ExecContext(ctx, `ALTER TABLE account_identities ADD COLUMN provider_created_at_utc TEXT NULL`)
-	return err
+	if !hasEmailVerified {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE account_identities ADD COLUMN provider_email_verified INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) AddAccountIdentity(ctx context.Context, identity storage.AccountIdentity) error {

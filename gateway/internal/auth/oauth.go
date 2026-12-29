@@ -114,13 +114,11 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 			providerCreatedAt = parsed.UTC()
 		}
 	}
-	email := user.Email
+	email := ""
 	if strings.TrimSpace(p.cfg.EmailsURL) != "" {
 		// Always confirm email ownership via /user/emails (verified: true)
 		// before using it for cross-provider linking or reputation gating.
 		email = p.verifiedEmail(ctx, tokenResp.AccessToken)
-	} else if !DeliverableEmail(email) {
-		email = ""
 	}
 	return OAuthIdentity{
 		ProviderUserID:    fmt.Sprintf("%d", user.ID),

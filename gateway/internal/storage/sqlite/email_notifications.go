@@ -23,7 +23,9 @@ func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, provid
 		return false, nil
 	}
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE account_identities SET email = ?
+		UPDATE account_identities
+		SET email = ?,
+		    provider_email_verified = CASE WHEN provider = 'github' THEN 1 ELSE provider_email_verified END
 		WHERE provider = ? AND provider_user_id = ?
 		  AND (email = '' OR lower(email) LIKE '%@users.noreply.github.com')`, email, provider, providerUserID)
 	if err != nil {

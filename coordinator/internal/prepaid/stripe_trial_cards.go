@@ -110,6 +110,9 @@ func (c *stripeAPIClient) RemoveRadarListItem(ctx context.Context, listID, value
 				if apiErr != nil && apiErr.HTTPStatus == http.StatusNotFound {
 					continue
 				}
+				if apiErr != nil {
+					return apiErr
+				}
 				if err != nil {
 					return err
 				}

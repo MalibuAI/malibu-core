@@ -524,6 +524,7 @@ CREATE TABLE IF NOT EXISTS account_identities (
 	provider_user_id TEXT NOT NULL,
 	email TEXT NOT NULL DEFAULT '',
 	provider_created_at_utc TEXT NULL,
+	provider_email_verified INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (provider, provider_user_id)
 );

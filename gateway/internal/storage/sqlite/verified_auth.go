@@ -210,10 +210,22 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 			return VerifiedAccountResult{}, storage.ErrAccountInactive
 		}
 		if strings.TrimSpace(storedEmail) == "" && email != "" && !emailPrivate {
+			emailVerified := 0
+			if req.Provider == "github" {
+				emailVerified = 1
+			}
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE account_identities SET email = ?
+				UPDATE account_identities SET email = ?, provider_email_verified = CASE WHEN ? = 1 THEN 1 ELSE provider_email_verified END
 				WHERE provider = ? AND provider_user_id = ? AND email = ''`,
-				email, req.Provider, req.ProviderUserID); err != nil {
+				email, emailVerified, req.Provider, req.ProviderUserID); err != nil {
+				return VerifiedAccountResult{}, err
+			}
+		} else if req.Provider == "github" && email != "" && !emailPrivate &&
+			storage.CanonicalEmail(storedEmail) == storage.CanonicalEmail(email) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE account_identities SET provider_email_verified = 1
+				WHERE provider = 'github' AND provider_user_id = ? AND provider_email_verified = 0`,
+				req.ProviderUserID); err != nil {
 				return VerifiedAccountResult{}, err
 			}
 		}
@@ -251,7 +263,7 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 					SELECT a.account_id, a.status, a.quota_class, a.concurrency_class, a.privacy_required, a.created_at, i.provider, i.email
 					FROM account_identities i
 					JOIN accounts a ON a.account_id = i.account_id
-					WHERE i.provider IN ('google', 'apple', 'email', 'github')
+					WHERE (i.provider IN ('google', 'apple', 'email') OR (i.provider = 'github' AND i.provider_email_verified = 1))
 					  AND i.email <> ''
 					  AND lower(i.email) LIKE ?`, "%@"+domain)
 				if err != nil {
@@ -307,10 +319,14 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 				if req.ProviderCreatedAt != nil && !req.ProviderCreatedAt.IsZero() {
 					providerCreated = encodeTime(req.ProviderCreatedAt.UTC())
 				}
+				emailVerified := 0
+				if req.Provider == "github" && email != "" && !emailPrivate {
+					emailVerified = 1
+				}
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, created_at)
-					VALUES(?, ?, ?, ?, ?, ?)`,
-					target.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, encodeTime(now)); err != nil {
+					INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, provider_email_verified, created_at)
+					VALUES(?, ?, ?, ?, ?, ?, ?)`,
+					target.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, emailVerified, encodeTime(now)); err != nil {
 					return VerifiedAccountResult{}, err
 				}
 				return VerifiedAccountResult{Account: target, LinkedExisting: true, Email: email}, nil
@@ -348,10 +364,14 @@ func (s *Store) resolveOrCreateVerifiedAccountTx(ctx context.Context, tx *immedi
 	if req.ProviderCreatedAt != nil && !req.ProviderCreatedAt.IsZero() {
 		providerCreated = encodeTime(req.ProviderCreatedAt.UTC())
 	}
+	emailVerified := 0
+	if req.Provider == "github" && email != "" && !emailPrivate {
+		emailVerified = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, created_at)
-		VALUES(?, ?, ?, ?, ?, ?)`,
-		acct.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, encodeTime(now)); err != nil {
+		INSERT INTO account_identities(account_id, provider, provider_user_id, email, provider_created_at_utc, provider_email_verified, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		acct.AccountID, req.Provider, req.ProviderUserID, email, providerCreated, emailVerified, encodeTime(now)); err != nil {
 		return VerifiedAccountResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `

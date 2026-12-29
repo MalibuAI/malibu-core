@@ -10,31 +10,49 @@ import (
 // ErrQueueFull indicates the serialized wallet queue has reached max_queue_depth.
 var ErrQueueFull = errors.New("wallet execution queue is full")
 
-// WalletQueue serializes access to the buyer's single Substrate signing
-// account so concurrent HTTP requests never race nonces, while bounding queue
-// depth and honoring request cancellation immediately.
+// WalletQueue bounds concurrent and queued inference execution against the
+// buyer's Substrate wallet while honoring request cancellation immediately.
 type WalletQueue struct {
-	slot     chan struct{}
-	maxDepth int64
-	depth    atomic.Int64
+	slot           chan struct{}
+	maxConcurrency int
+	maxDepth       int64
+	depth          atomic.Int64
 }
 
 // NewWalletQueue creates a serialized queue permitting up to maxDepth total
 // active and queued callers before rejecting new callers with ErrQueueFull.
 func NewWalletQueue(maxDepth int) *WalletQueue {
-	if maxDepth < 1 {
-		maxDepth = 1
+	return NewWalletQueueWithConcurrency(1, maxDepth)
+}
+
+// NewWalletQueueWithConcurrency creates a bounded execution queue permitting
+// up to maxConcurrency active callers and up to maxDepth total active plus
+// waiting callers before rejecting new callers with ErrQueueFull.
+func NewWalletQueueWithConcurrency(maxConcurrency, maxDepth int) *WalletQueue {
+	if maxConcurrency < 1 {
+		maxConcurrency = 1
 	}
-	slot := make(chan struct{}, 1)
-	slot <- struct{}{}
+	if maxDepth < maxConcurrency {
+		maxDepth = maxConcurrency
+	}
+	slot := make(chan struct{}, maxConcurrency)
+	for i := 0; i < maxConcurrency; i++ {
+		slot <- struct{}{}
+	}
 	return &WalletQueue{
-		slot:     slot,
-		maxDepth: int64(maxDepth),
+		slot:           slot,
+		maxConcurrency: maxConcurrency,
+		maxDepth:       int64(maxDepth),
 	}
 }
 
-// Acquire blocks until the caller owns the single wallet execution slot or
-// returns immediately if the queue is saturated or ctx is canceled.
+// MaxConcurrency reports the maximum number of concurrent active callers.
+func (q *WalletQueue) MaxConcurrency() int {
+	return q.maxConcurrency
+}
+
+// Acquire blocks until the caller owns an execution slot or returns immediately
+// if the queue is saturated or ctx is canceled.
 func (q *WalletQueue) Acquire(ctx context.Context) (func(), error) {
 	if q.depth.Add(1) > q.maxDepth {
 		q.depth.Add(-1)
@@ -45,8 +63,8 @@ func (q *WalletQueue) Acquire(ctx context.Context) (func(), error) {
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				q.depth.Add(-1)
 				q.slot <- struct{}{}
+				q.depth.Add(-1)
 			})
 		}, nil
 	case <-ctx.Done():
@@ -55,8 +73,8 @@ func (q *WalletQueue) Acquire(ctx context.Context) (func(), error) {
 	}
 }
 
-// TryAcquire acquires the single wallet execution slot only when no request
-// is active or waiting. It never blocks or queues behind live traffic.
+// TryAcquire acquires a wallet execution slot only when no request is active
+// or waiting. It never blocks or queues behind live traffic.
 func (q *WalletQueue) TryAcquire() (func(), bool) {
 	if !q.depth.CompareAndSwap(0, 1) {
 		return nil, false
@@ -66,8 +84,8 @@ func (q *WalletQueue) TryAcquire() (func(), bool) {
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				q.depth.Add(-1)
 				q.slot <- struct{}{}
+				q.depth.Add(-1)
 			})
 		}, true
 	default:

@@ -2917,3 +2917,488 @@ test("pool_worker clamps session maxTurns to signedOffer.maxTurns and emits sess
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("pool_worker runs turns across distinct slots in parallel while serializing submitter prepare..send via walletSpendMutex", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-concurrent-"));
+  try {
+    let activeSpends = 0;
+    let maxActiveSpends = 0;
+    const spendEvents = [];
+    const spendAEntered = deferred();
+    const spendARelease = deferred();
+    let failNextReserve = true;
+
+    let activeTurnsCount = 0;
+    let maxActiveTurnsCount = 0;
+    const turnAEntered = deferred();
+    const turnBEntered = deferred();
+
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: {
+                account: async () => {
+                  spendEvents.push("checkBalance");
+                  return { data: { free: 1000n * 10n ** 18n, frozen: 0n } };
+                },
+              },
+            },
+          },
+          disconnect: async () => {},
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async (openCfg) => {
+            assert.equal(openCfg.submitter.waitsForFinality, true);
+            assert.equal(openCfg.submitter.payer, "5Buyer");
+            assert.equal(openCfg.beforeSpend, undefined);
+
+            const prepared = await openCfg.submitter.prepare("computeChannel", "openChannel", [openCfg.miner]);
+            if (openCfg.miner === "5AbandonMiner" && failNextReserve) {
+              failNextReserve = false;
+              throw new Error("journal reserve failed before send");
+            }
+            const sent = await prepared.send();
+            const chanHex = sent.channelId;
+
+            return {
+              turn: async (_env, opts) => {
+                activeTurnsCount += 1;
+                if (activeTurnsCount > maxActiveTurnsCount) {
+                  maxActiveTurnsCount = activeTurnsCount;
+                }
+                try {
+                  if (openCfg.miner === "5M1") {
+                    turnAEntered.resolve();
+                    await turnBEntered.promise;
+                  } else if (openCfg.miner === "5M2") {
+                    turnBEntered.resolve();
+                    await turnAEntered.promise;
+                  }
+                  opts.onText?.(`reply-${openCfg.miner}`);
+                  return {
+                    channelId: chanHex,
+                    receipt: {
+                      turnIndex: 0,
+                      runningRoot: new Uint8Array(32).fill(openCfg.miner === "5M1" ? 0xa1 : 0xb2),
+                      gN: 100n,
+                      promptTokens: 8,
+                      completionTokens: 4,
+                      finishReason: "stop",
+                    },
+                  };
+                } finally {
+                  activeTurnsCount -= 1;
+                }
+              },
+              close: async () => {},
+            };
+          },
+        },
+        FileSpendJournal: class {},
+        FlopChainSubmitter: class {},
+      },
+    };
+
+    let nonceCounter = 0;
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      spendAbandonTimeoutMs: 25,
+      journalFactory: () => ({ owner: "5Buyer" }),
+      submitterFactory: () => ({
+        get waitsForFinality() {
+          return true;
+        },
+        get payer() {
+          return "5Buyer";
+        },
+        async prepare(_pallet, _method, [miner]) {
+          activeSpends += 1;
+          if (activeSpends > maxActiveSpends) {
+            maxActiveSpends = activeSpends;
+          }
+          const assignedNonce = ++nonceCounter;
+          spendEvents.push(`prepare:${miner}:nonce=${assignedNonce}`);
+          if (miner === "5M1") {
+            spendAEntered.resolve();
+            await spendARelease.promise;
+          }
+          return {
+            nonce: assignedNonce,
+            async send() {
+              spendEvents.push(`send:${miner}:nonce=${assignedNonce}`);
+              activeSpends -= 1;
+              return {
+                channelId: new Uint8Array(32).fill(assignedNonce),
+              };
+            },
+          };
+        },
+      }),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32).fill(0x11),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 2,
+      }),
+    });
+
+    assert.equal(
+      (
+        await worker.handle({
+          id: 1,
+          op: "init",
+          config: {
+            network: "local",
+            rpcUrl: "ws://127.0.0.1:9944",
+            journalDir: tmpDir,
+            maxFeeMultiplier: 1.5,
+            balanceFloorFlop: 10,
+            timeoutSeconds: 15,
+            windowSeconds: 1800,
+            minOfferWindowSeconds: 600,
+            maxChannelFlop: 10,
+            budgetFlop: 100,
+            idleTtlSeconds: 60,
+            maxTurnsPerSession: 10,
+            maxSessions: 4,
+          },
+        })
+      ).ok,
+      true,
+    );
+
+    const makeTurn = (id, miner, model = "qwen/qwen3-32b-fp8") => ({
+      id,
+      op: "turn",
+      requestId: `conc-${id}`,
+      miner,
+      endpoint: `https://${miner.toLowerCase()}.example.invalid`,
+      model,
+      escrowFlop: 5,
+      maxTokens: 128,
+      chat: { messages: [{ role: "user", content: "hello" }] },
+    });
+
+    // Verify fail-safe abandon timer releases walletSpendMutex if reserve throws before send().
+    const abandonedOpen = await worker.handle(makeTurn(90, "5AbandonMiner"));
+    assert.equal(abandonedOpen.ok, false);
+    activeSpends = 0; // mock prepare incremented before reserve threw prior to send()
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Launch Turn A (5M1) and Turn B (5M2) concurrently:
+    // - Turn A enters submitter.prepare first and pauses until spendARelease resolves.
+    // - Turn B must wait on walletSpendMutex until Turn A completes prepared.send(),
+    //   then BOTH execute session.turn() concurrently across the two barriers!
+    const pA = worker.handle(makeTurn(2, "5M1"));
+    await spendAEntered.promise;
+    const pB = worker.handle(makeTurn(3, "5M2"));
+    await new Promise((r) => setTimeout(r, 15));
+    // While 5M1 holds walletSpendMutex between prepare and send, 5M2 must NOT have prepared yet.
+    assert.equal(
+      spendEvents.some((e) => e.includes("5M2")),
+      false,
+    );
+    spendARelease.resolve();
+
+    const [resA, resB] = await Promise.all([pA, pB]);
+    assert.equal(resA.ok, true);
+    assert.equal(resB.ok, true);
+    assert.equal(resA.reply, "reply-5M1");
+    assert.equal(resB.reply, "reply-5M2");
+    assert.equal(maxActiveSpends, 1, "on-chain prepare..send windows must never overlap");
+    assert.equal(maxActiveTurnsCount, 2, "off-chain session.turn() across distinct slots must run in parallel");
+
+    const idxSendM1 = spendEvents.findIndex((e) => e.startsWith("send:5M1:"));
+    const idxPrepM2 = spendEvents.findIndex((e) => e.startsWith("prepare:5M2:"));
+    assert.ok(idxSendM1 !== -1 && idxPrepM2 > idxSendM1, `expected send:5M1 before prepare:5M2, got ${spendEvents}`);
+
+    await worker.handle({ id: 99, op: "shutdown" });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("pool_worker cancelTurn aborts only targetId slot while concurrent slot completes cleanly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-cancel-isolation-"));
+  try {
+    const slotAStarted = deferred();
+    const slotBStarted = deferred();
+    const releaseSlotB = deferred();
+    let slotAAborted = false;
+    let slotBAborted = false;
+
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+            },
+          },
+          disconnect: async () => {},
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async (openCfg) => ({
+            turn: async (_env, opts) => {
+              const sig = openCfg.turnSignal;
+              assert.ok(sig instanceof AbortSignal);
+              if (openCfg.miner === "5SlotA") {
+                slotAStarted.resolve();
+                return await new Promise((_res, rej) => {
+                  sig.addEventListener(
+                    "abort",
+                    () => {
+                      slotAAborted = true;
+                      rej(new Error("turn aborted"));
+                    },
+                    { once: true },
+                  );
+                });
+              }
+              slotBStarted.resolve();
+              sig.addEventListener(
+                "abort",
+                () => {
+                  slotBAborted = true;
+                },
+                { once: true },
+              );
+              await releaseSlotB.promise;
+              opts.onText?.("slotB-ok");
+              return {
+                channelId: new Uint8Array(32).fill(0xbb),
+                receipt: {
+                  turnIndex: 0,
+                  runningRoot: new Uint8Array(32).fill(0xcc),
+                  gN: 50n,
+                  promptTokens: 5,
+                  completionTokens: 3,
+                  finishReason: "stop",
+                },
+              };
+            },
+            close: async () => {},
+          }),
+        },
+        FileSpendJournal: class {},
+        FlopChainSubmitter: class {},
+      },
+    };
+
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      journalFactory: () => ({ owner: "5Buyer" }),
+      submitterFactory: () => ({ waitsForFinality: true, payer: "5Buyer", prepare: async () => ({ send: async () => ({}) }) }),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32).fill(0x11),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 2,
+      }),
+    });
+
+    await worker.handle({
+      id: 1,
+      op: "init",
+      config: {
+        network: "local",
+        rpcUrl: "ws://127.0.0.1:9944",
+        journalDir: tmpDir,
+        maxSessions: 3,
+        maxTurnsPerSession: 10,
+      },
+    });
+
+    const pSlotA = worker.handle({
+      id: 101,
+      op: "turn",
+      miner: "5SlotA",
+      endpoint: "https://slot-a.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 64,
+      chat: { messages: [{ role: "user", content: "a" }] },
+    });
+    const pSlotB = worker.handle({
+      id: 102,
+      op: "turn",
+      miner: "5SlotB",
+      endpoint: "https://slot-b.example.invalid",
+      model: "qwen/qwen3-8b",
+      escrowFlop: 5,
+      maxTokens: 64,
+      chat: { messages: [{ role: "user", content: "b" }] },
+    });
+
+    await Promise.all([slotAStarted.promise, slotBStarted.promise]);
+    assert.equal(worker.cancelTurn(101), true);
+    const resA = await pSlotA;
+    assert.equal(resA.ok, false);
+    assert.equal(resA.code, "timeout");
+    assert.equal(slotAAborted, true);
+    assert.equal(slotBAborted, false);
+
+    releaseSlotB.resolve();
+    const resB = await pSlotB;
+    assert.equal(resB.ok, true);
+    assert.equal(resB.reply, "slotB-ok");
+    assert.equal(resB.pool_active_sessions, 1);
+
+    await worker.handle({ id: 103, op: "shutdown" });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("pool_worker LRU eviction skips busy slots and returns server_busy when all maxSessions slots are active", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-busy-evict-"));
+  try {
+    let clock = 10_000;
+    const closedMiners = [];
+    const slotAInTurn = deferred();
+    const releaseSlotA = deferred();
+    const slotCInTurn = deferred();
+    const releaseSlotC = deferred();
+
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+            },
+          },
+          disconnect: async () => {},
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async (openCfg) => ({
+            turn: async (env, opts) => {
+              const prompt = env.messages?.[0]?.content;
+              if (openCfg.miner === "5BusyA" && prompt === "hold") {
+                slotAInTurn.resolve();
+                await releaseSlotA.promise;
+              } else if (openCfg.miner === "5BusyC" && prompt === "hold") {
+                slotCInTurn.resolve();
+                await releaseSlotC.promise;
+              }
+              opts.onText?.(`ok-${openCfg.miner}`);
+              return {
+                channelId: new Uint8Array(32).fill(0x33),
+                receipt: { turnIndex: 0, runningRoot: new Uint8Array(32).fill(0x44), gN: 10n, promptTokens: 2, completionTokens: 1, finishReason: "stop" },
+              };
+            },
+            close: async () => {
+              closedMiners.push(openCfg.miner);
+            },
+          }),
+        },
+        FileSpendJournal: class {},
+        FlopChainSubmitter: class {},
+      },
+    };
+
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      now: () => clock,
+      journalFactory: () => ({ owner: "5Buyer" }),
+      submitterFactory: () => ({ waitsForFinality: true, payer: "5Buyer", prepare: async () => ({ send: async () => ({}) }) }),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32).fill(0x11),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 2,
+      }),
+    });
+
+    await worker.handle({
+      id: 1,
+      op: "init",
+      config: {
+        network: "local",
+        rpcUrl: "ws://127.0.0.1:9944",
+        journalDir: tmpDir,
+        maxSessions: 2,
+        maxTurnsPerSession: 10,
+        idleTtlSeconds: 60,
+      },
+    });
+
+    const turnReq = (id, miner, content) => ({
+      id,
+      op: "turn",
+      miner,
+      endpoint: `https://${miner.toLowerCase()}.example.invalid`,
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 64,
+      chat: { messages: [{ role: "user", content }] },
+    });
+
+    // Warm 5BusyA at t=10_000 (oldest lastUsedAt), then warm 5IdleB at t=20_000 (newer lastUsedAt).
+    assert.equal((await worker.handle(turnReq(2, "5BusyA", "warm"))).ok, true);
+    clock = 20_000;
+    assert.equal((await worker.handle(turnReq(3, "5IdleB", "warm"))).ok, true);
+
+    // Start a long-running turn on 5BusyA (still has older lastUsedAt=10_000 until turn completes).
+    const holdA = worker.handle(turnReq(4, "5BusyA", "hold"));
+    await slotAInTurn.promise;
+
+    // Advance clock past idleTtlSeconds too: reapExpired & LRU eviction MUST NOT touch 5BusyA!
+    clock = 30_000;
+    const holdC = worker.handle(turnReq(5, "5BusyC", "hold"));
+    await slotCInTurn.promise;
+    assert.deepEqual(closedMiners, ["5IdleB"], "must evict newer idle 5IdleB and protect older in-use 5BusyA");
+
+    // Now both maxSessions=2 slots (5BusyA and 5BusyC) are actively serving turns -> 3rd distinct slot gets server_busy!
+    const busyRes = await worker.handle(turnReq(6, "5ExtraD", "try"));
+    assert.equal(busyRes.ok, false);
+    assert.equal(busyRes.code, "server_busy");
+    assert.equal(busyRes.failoverMiner, false);
+    assert.equal(busyRes.pool_active_sessions, 2);
+
+    releaseSlotA.resolve();
+    releaseSlotC.resolve();
+    const [doneA, doneC] = await Promise.all([holdA, holdC]);
+    assert.equal(doneA.ok, true);
+    assert.equal(doneC.ok, true);
+
+    await worker.handle({ id: 7, op: "shutdown" });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

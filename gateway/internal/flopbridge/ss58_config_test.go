@@ -183,11 +183,42 @@ session:
 	if !cfg.FlopMesh.IsEnabled() || cfg.FlopMesh.MinersURL != DefaultFlopMeshMinersURL || cfg.FlopMesh.NetworkMapURL != DefaultFlopMeshNetworkMapURL {
 		t.Fatalf("unexpected default FlopMesh config: %+v", cfg.FlopMesh)
 	}
-	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.WindowSeconds != 1800 || cfg.Session.Pool.MaxLockSeconds != 14400 {
+	if cfg.Session.Pool.Enabled || cfg.Session.Pool.MaxTurnsPerSession != 20 || cfg.Session.Pool.MaxSessions != 3 || cfg.Session.Pool.MaxConcurrency != 3 || cfg.Session.Pool.WindowSeconds != 1800 || cfg.Session.Pool.MaxLockSeconds != 14400 {
 		t.Fatalf("unexpected default PoolConfig: %+v", cfg.Session.Pool)
 	}
 	if len(cfg.Session.Pool.PrewarmModels) != 0 || cfg.Session.Pool.PrewarmIntervalSeconds != 60 || cfg.Session.Pool.PrewarmMaxOpensPerHour != 4 {
 		t.Fatalf("unexpected default PoolConfig prewarm settings: %+v", cfg.Session.Pool)
+	}
+
+	// Pool MaxConcurrency defaults to MaxSessions and bumps default MaxQueueDepth when unset.
+	poolScaleYAML := cfgYAML + "  pool:\n    enabled: true\n    max_sessions: 12\n"
+	poolScalePath := filepath.Join(dir, "pool-scale.yaml")
+	if err := os.WriteFile(poolScalePath, []byte(poolScaleYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	poolScaleCfg, err := LoadConfig(poolScalePath)
+	if err != nil {
+		t.Fatalf("LoadConfig pool-scale failed: %v", err)
+	}
+	if poolScaleCfg.Session.Pool.MaxConcurrency != 12 || poolScaleCfg.Session.MaxQueueDepth != 12 {
+		t.Fatalf("expected MaxConcurrency=12 and MaxQueueDepth=12, got concurrency=%d depth=%d", poolScaleCfg.Session.Pool.MaxConcurrency, poolScaleCfg.Session.MaxQueueDepth)
+	}
+	for _, badConc := range []int{0, 4} {
+		bad := cfg
+		bad.Session.Pool.Enabled = true
+		bad.Session.Pool.MaxSessions = 3
+		bad.Session.Pool.MaxConcurrency = badConc
+		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "session.pool.max_concurrency") {
+			t.Fatalf("expected max_concurrency validation error for %d, got %v", badConc, err)
+		}
+	}
+	badQueueDepth := cfg
+	badQueueDepth.Session.Pool.Enabled = true
+	badQueueDepth.Session.Pool.MaxSessions = 4
+	badQueueDepth.Session.Pool.MaxConcurrency = 4
+	badQueueDepth.Session.MaxQueueDepth = 3
+	if err := badQueueDepth.Validate(); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth must be >= session.pool.max_concurrency") {
+		t.Fatalf("expected max_queue_depth < max_concurrency validation error, got %v", err)
 	}
 
 	// PrewarmModels validation.

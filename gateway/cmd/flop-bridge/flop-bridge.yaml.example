@@ -86,6 +86,9 @@ session:
     idle_ttl_s: 900
     max_turns_per_session: 20
     max_sessions: 3
+    # Parallel off-chain inference turns across distinct pooled channels on one
+    # buyer wallet (on-chain channel opens and top-ups remain serialized).
+    max_concurrency: 3
     # Optional background warm-pool pre-opener and periodic idle reaper.
     # Leave prewarm_models empty (default) to disable background prewarming.
     # prewarm_models:

@@ -2857,3 +2857,347 @@ rl.on("line", (line) => {
 		t.Fatalf("expected prewarm session_closed=true to drop active session")
 	}
 }
+
+func TestWalletQueueWithConcurrencyAndTryAcquire(t *testing.T) {
+	q := NewWalletQueueWithConcurrency(3, 6)
+	if q.MaxConcurrency() != 3 {
+		t.Fatalf("expected MaxConcurrency=3, got %d", q.MaxConcurrency())
+	}
+
+	// TryAcquire succeeds only when Depth == 0.
+	tryRel, ok := q.TryAcquire()
+	if !ok || tryRel == nil {
+		t.Fatalf("expected TryAcquire to succeed when idle")
+	}
+	if _, ok := q.TryAcquire(); ok {
+		t.Fatalf("expected second TryAcquire to fail while depth=%d", q.Depth())
+	}
+	tryRel()
+	if q.Depth() != 0 {
+		t.Fatalf("expected depth 0 after TryAcquire release, got %d", q.Depth())
+	}
+
+	// 3 concurrent Acquire calls succeed immediately without blocking.
+	rels := make([]func(), 3)
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		rel, err := q.Acquire(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("Acquire %d: %v", i+1, err)
+		}
+		rels[i] = rel
+	}
+	if q.Depth() != 3 {
+		t.Fatalf("expected depth 3 with 3 active slots, got %d", q.Depth())
+	}
+	if _, ok := q.TryAcquire(); ok {
+		t.Fatalf("expected TryAcquire to fail while live requests are active")
+	}
+
+	// Callers 4..6 queue cleanly up to maxDepth=6.
+	queuedRels := make(chan func(), 3)
+	for i := 0; i < 3; i++ {
+		go func() {
+			rel, err := q.Acquire(context.Background())
+			if err == nil {
+				queuedRels <- rel
+			}
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for q.Depth() < 6 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if q.Depth() != 6 {
+		t.Fatalf("expected depth 6 (3 active + 3 queued), got %d", q.Depth())
+	}
+
+	// 7th caller is rejected immediately with ErrQueueFull.
+	if _, err := q.Acquire(context.Background()); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("expected 7th Acquire to fail with ErrQueueFull, got %v", err)
+	}
+
+	// Release active callers so queued callers acquire and release cleanly.
+	for _, rel := range rels {
+		rel()
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case qRel := <-queuedRels:
+			qRel()
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for queued caller %d", i+1)
+		}
+	}
+	if q.Depth() != 0 {
+		t.Fatalf("expected depth 0 after draining all 6 callers, got %d", q.Depth())
+	}
+}
+
+func TestServerPoolRunnerConcurrentSameModelSpreadsMinersAndFallsBackSingleMiner(t *testing.T) {
+	minerA, pubA := syntheticSS58(t, 42, 201)
+	minerB, pubB := syntheticSS58(t, 42, 202)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer": map[string]any{
+				"model":     "qwen/qwen3-32b-fp8",
+				"minEscrow": "5000000000000000000",
+				"maxTokens": 4096,
+			},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	var singleMinerMode atomic.Bool
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		miners := []map[string]any{
+			{
+				"account":     minerA,
+				"status":      "ok",
+				"active":      true,
+				"keyBinding":  map[string]any{"status": "bound"},
+				"model":       "qwen/qwen3-32b-fp8",
+				"minEscrow":   "5000000000000000000",
+				"uptime":      map[string]any{"ready24h": 1.0},
+				"reliability": map[string]any{"settled": 200, "slashes": 0},
+				"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+			},
+		}
+		if !singleMinerMode.Load() {
+			miners = append(miners, map[string]any{
+				"account":     minerB,
+				"status":      "ok",
+				"active":      true,
+				"keyBinding":  map[string]any{"status": "bound"},
+				"model":       "qwen/qwen3-32b-fp8",
+				"minEscrow":   "5000000000000000000",
+				"uptime":      map[string]any{"ready24h": 0.99},
+				"reliability": map[string]any{"settled": 150, "slashes": 0},
+				"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"miners": miners})
+	}))
+	defer catalogSrv.Close()
+
+	dir := t.TempDir()
+	script := filepath.Join(dir, "concurrent_mock_pool_worker.mjs")
+	// Concurrent NDJSON worker:
+	// - "spread-hold" on minerA blocks until a concurrent turn on minerB arrives (proving true parallelism!).
+	// - per-slot lock serializes concurrent turns routed to the SAME miner (single-miner fallback).
+	// - "trigger-busy" emits code:"server_busy" (HTTP 429, FailoverMiner:false).
+	src := `import readline from "node:readline";
+const minerA = ` + fmt.Sprintf("%q", minerA) + `;
+const minerB = ` + fmt.Sprintf("%q", minerB) + `;
+let releaseSpreadA = null;
+let sawSpreadB = false;
+const slotLocks = new Map();
+
+async function withSlot(key, fn) {
+  const prev = slotLocks.get(key) ?? Promise.resolve();
+  let rel;
+  const next = new Promise((r) => { rel = r; });
+  const tail = prev.then(() => next);
+  slotLocks.set(key, tail);
+  await prev;
+  try { return await fn(); }
+  finally {
+    rel();
+    if (slotLocks.get(key) === tail) slotLocks.delete(key);
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.op === "init") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
+    return;
+  }
+  if (m.op === "shutdown") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n");
+    process.exit(0);
+    return;
+  }
+  if (m.op === "evict") {
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, evicted: true, pool_active_sessions: 1 }) + "\n");
+    return;
+  }
+  if (m.op === "turn") {
+    const prompt = m.chat?.messages?.[0]?.content ?? "";
+    if (prompt === "trigger-busy") {
+      process.stdout.write(JSON.stringify({
+        id: m.id, ok: false, code: "server_busy", message: "all pooled FLOP session slots are busy", failoverMiner: false,
+      }) + "\n");
+      return;
+    }
+    const key = m.model + "\n" + m.miner;
+    withSlot(key, async () => {
+      if (prompt === "spread-hold" && m.miner === minerA) {
+        if (!sawSpreadB) {
+          await new Promise((res) => { releaseSpreadA = res; });
+        }
+      } else if (prompt === "spread-peer" && m.miner === minerB) {
+        sawSpreadB = true;
+        if (releaseSpreadA) {
+          const r = releaseSpreadA;
+          releaseSpreadA = null;
+          r();
+        }
+      } else if (prompt === "single-hold") {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      process.stdout.write(JSON.stringify({
+        id: m.id,
+        ok: true,
+        reply: "miner:" + m.miner,
+        finish_reason: "stop",
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        session_turns: 1,
+        pool_active_sessions: 1,
+      }) + "\n");
+    });
+  }
+});`
+	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testBridgeConfig(t, "", catalogSrv.URL, nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.PickURL = ""
+	cfg.Catalog.CacheTTLSeconds = 1
+	cfg.Session.MaxQueueDepth = 6
+	cfg.Session.Pool.Enabled = true
+	cfg.Session.Pool.MaxSessions = 3
+	cfg.Session.Pool.MaxConcurrency = 3
+	cfg.Session.Pool.ScriptPath = script
+	cfg.Session.Pool.JournalDir = filepath.Join(dir, "journal")
+	cfg.ApplyDefaults()
+
+	srv, err := NewServer(cfg, nil, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Close(cctx)
+	}()
+
+	// Verify /healthz exposes max_concurrency=3.
+	hRec := httptest.NewRecorder()
+	srv.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var hz map[string]any
+	if err := json.Unmarshal(hRec.Body.Bytes(), &hz); err != nil {
+		t.Fatalf("unmarshal healthz: %v", err)
+	}
+	if hz["max_concurrency"] != float64(3) {
+		t.Fatalf("expected /healthz max_concurrency=3, got %v", hz["max_concurrency"])
+	}
+
+	doChat := func(prompt string) (int, string) {
+		body := fmt.Sprintf(`{"model":"Qwen/Qwen3-32B-FP8","messages":[{"role":"user","content":%q}]}`, prompt)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	// Warm minerA first so minerA is tracked in PoolRunner.active.
+	codeWarm, bodyWarm := doChat("warm")
+	if codeWarm != http.StatusOK || !strings.Contains(bodyWarm, "miner:"+minerA) {
+		t.Fatalf("expected initial warm turn on minerA, code=%d body=%s", codeWarm, bodyWarm)
+	}
+
+	// 1) Multi-miner concurrency: Request 1 reuses warm minerA and blocks until Request 2
+	//    skips busy minerA (via LookupPooled + BusyMiners) and runs concurrently on minerB!
+	type chatOut struct {
+		code int
+		body string
+	}
+	res1Ch := make(chan chatOut, 1)
+	res2Ch := make(chan chatOut, 1)
+	go func() {
+		c, b := doChat("spread-hold")
+		res1Ch <- chatOut{c, b}
+	}()
+	// Wait until minerA is marked busy in PoolRunner.
+	pr := srv.runner.(*PoolRunner)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	go func() {
+		c, b := doChat("spread-peer")
+		res2Ch <- chatOut{c, b}
+	}()
+
+	var out1, out2 chatOut
+	select {
+	case out1 = <-res1Ch:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for concurrent Request 1 on minerA (Request 2 did not run concurrently on minerB)")
+	}
+	select {
+	case out2 = <-res2Ch:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for concurrent Request 2 on minerB")
+	}
+	if out1.code != http.StatusOK || !strings.Contains(out1.body, "miner:"+minerA) {
+		t.Fatalf("Request 1 unexpected status=%d body=%s", out1.code, out1.body)
+	}
+	if out2.code != http.StatusOK || !strings.Contains(out2.body, "miner:"+minerB) {
+		t.Fatalf("Request 2 expected routing to minerB, got status=%d body=%s", out2.code, out2.body)
+	}
+
+	// 2) server_busy returns HTTP 429 without marking miner bad or evicting active sessions.
+	busyCode, busyBody := doChat("trigger-busy")
+	if busyCode != http.StatusTooManyRequests || !strings.Contains(busyBody, `"code":"server_busy"`) {
+		t.Fatalf("expected 429 server_busy, got code=%d body=%s", busyCode, busyBody)
+	}
+	if srv.selector.isBad(pubA) || srv.selector.isBad(pubB) {
+		t.Fatalf("server_busy must not mark miners bad")
+	}
+	if pr.ActiveSessions() != 2 {
+		t.Fatalf("server_busy must not evict active sessions, got %d", pr.ActiveSessions())
+	}
+
+	// 3) Single-miner fallback: evict minerB and switch catalog to ONLY minerA.
+	//    While Request 1 holds minerA, Request 2 falls back to minerA instead of 503 no_healthy_miners.
+	_ = pr.Evict(context.Background(), "qwen/qwen3-32b-fp8", minerB)
+	singleMinerMode.Store(true)
+	futureNow := time.Now().Add(5 * time.Minute)
+	srv.selector.mu.Lock()
+	srv.selector.now = func() time.Time { return futureNow }
+	srv.selector.mu.Unlock()
+
+	s1Ch := make(chan chatOut, 1)
+	s2Ch := make(chan chatOut, 1)
+	go func() {
+		c, b := doChat("single-hold")
+		s1Ch <- chatOut{c, b}
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	go func() {
+		c, b := doChat("single-follow")
+		s2Ch <- chatOut{c, b}
+	}()
+	s1 := <-s1Ch
+	s2 := <-s2Ch
+	if s1.code != http.StatusOK || !strings.Contains(s1.body, "miner:"+minerA) {
+		t.Fatalf("single-miner Request 1 failed: code=%d body=%s", s1.code, s1.body)
+	}
+	if s2.code != http.StatusOK || !strings.Contains(s2.body, "miner:"+minerA) {
+		t.Fatalf("single-miner fallback Request 2 expected 200 on minerA, got code=%d body=%s", s2.code, s2.body)
+	}
+}

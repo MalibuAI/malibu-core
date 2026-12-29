@@ -39,6 +39,20 @@ type PrewarmablePoolRunner interface {
 	ReapExpired(ctx context.Context) error
 }
 
+// BusyMinerProvider optionally reports miner pubkeys with currently in-flight
+// pooled session operations for model so concurrent requests spread across
+// distinct miners before falling back to busy slots.
+type BusyMinerProvider interface {
+	BusyMiners(model string) [][32]byte
+}
+
+// BusyPooledSessionLookup optionally locates an active in-flight pooled session
+// with remaining turn capacity when no idle miners or fresh session offers are
+// available for a single-miner model.
+type BusyPooledSessionLookup interface {
+	LookupBusyPooled(model string) (Candidate, bool)
+}
+
 type poolWorkerInitConfig struct {
 	Network               string            `json:"network"`
 	RPCURL                string            `json:"rpcUrl"`
@@ -141,8 +155,10 @@ type PoolRunner struct {
 	pendMu  sync.Mutex
 	pending map[int64]chan poolReply
 
-	activeMu sync.Mutex
-	active   map[string]trackedPooledSession
+	activeMu     sync.Mutex
+	active       map[string]trackedPooledSession
+	inFlight     map[string]int
+	inFlightPubs map[string]Candidate
 }
 
 // NewPoolRunner resolves pool_worker.mjs and prepares the owner-only journal directory.
@@ -162,12 +178,14 @@ func NewPoolRunner(cfg Config) (*PoolRunner, error) {
 		return nil, fmt.Errorf("chmod pool journal_dir: %w", err)
 	}
 	return &PoolRunner{
-		cfg:        cfg,
-		scriptPath: resolved,
-		journalDir: journalDir,
-		pending:    make(map[int64]chan poolReply),
-		active:     make(map[string]trackedPooledSession),
-		nowFunc:    time.Now,
+		cfg:          cfg,
+		scriptPath:   resolved,
+		journalDir:   journalDir,
+		pending:      make(map[int64]chan poolReply),
+		active:       make(map[string]trackedPooledSession),
+		inFlight:     make(map[string]int),
+		inFlightPubs: make(map[string]Candidate),
+		nowFunc:      time.Now,
 	}, nil
 }
 
@@ -217,6 +235,8 @@ func poolKey(model, miner string) string {
 func (p *PoolRunner) clearActive() {
 	p.activeMu.Lock()
 	clear(p.active)
+	clear(p.inFlight)
+	clear(p.inFlightPubs)
 	p.activeMu.Unlock()
 }
 
@@ -226,13 +246,90 @@ func (p *PoolRunner) deleteActive(key string) {
 	p.activeMu.Unlock()
 }
 
+func (p *PoolRunner) deleteActiveIfIdle(key string) {
+	p.activeMu.Lock()
+	if p.inFlight[key] <= 1 {
+		delete(p.active, key)
+	}
+	p.activeMu.Unlock()
+}
+
 func (p *PoolRunner) setActive(key string, entry trackedPooledSession) {
 	p.activeMu.Lock()
 	p.active[key] = entry
 	p.activeMu.Unlock()
 }
 
-// LookupPooled returns the most recently used healthy pooled miner candidate for model.
+func (p *PoolRunner) beginInFlight(key string, cand Candidate) {
+	var zero [32]byte
+	if cand.Pubkey == zero && strings.TrimSpace(cand.Miner) != "" {
+		if _, decoded, err := DecodeSS58(cand.Miner); err == nil {
+			cand.Pubkey = decoded
+		}
+	}
+	cand.SignedOffer = nil
+	p.activeMu.Lock()
+	p.inFlight[key]++
+	p.inFlightPubs[key] = cand
+	p.activeMu.Unlock()
+}
+
+func (p *PoolRunner) endInFlight(key string) {
+	p.activeMu.Lock()
+	if n := p.inFlight[key] - 1; n > 0 {
+		p.inFlight[key] = n
+	} else {
+		delete(p.inFlight, key)
+		delete(p.inFlightPubs, key)
+	}
+	p.activeMu.Unlock()
+}
+
+// BusyMiners returns the distinct miner pubkeys currently executing an
+// in-flight turn or channel open for model.
+func (p *PoolRunner) BusyMiners(model string) [][32]byte {
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	if len(p.inFlight) == 0 {
+		return nil
+	}
+	wantModel := strings.ToLower(strings.TrimSpace(model))
+	var zero [32]byte
+	seen := make(map[[32]byte]struct{}, len(p.inFlight))
+	out := make([][32]byte, 0, len(p.inFlight))
+	for key, count := range p.inFlight {
+		if count <= 0 {
+			continue
+		}
+		cand, ok := p.inFlightPubs[key]
+		if !ok {
+			if tracked, hasTracked := p.active[key]; hasTracked {
+				cand = tracked.candidate
+				ok = true
+			}
+		}
+		if !ok || strings.ToLower(strings.TrimSpace(cand.Model)) != wantModel {
+			continue
+		}
+		pub := cand.Pubkey
+		if pub == zero && strings.TrimSpace(cand.Miner) != "" {
+			if _, decoded, err := DecodeSS58(cand.Miner); err == nil {
+				pub = decoded
+			}
+		}
+		if pub == zero {
+			continue
+		}
+		if _, dup := seen[pub]; dup {
+			continue
+		}
+		seen[pub] = struct{}{}
+		out = append(out, pub)
+	}
+	return out
+}
+
+// LookupPooled returns the most recently used idle healthy pooled miner candidate for model.
 // Never blocks behind in-flight worker I/O.
 func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
 	p.activeMu.Lock()
@@ -248,12 +345,51 @@ func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
 	var best trackedPooledSession
 	var found bool
 	for key, entry := range p.active {
+		if p.inFlight[key] > 0 {
+			continue
+		}
 		if idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
 			delete(p.active, key)
 			continue
 		}
 		if maxTurns > 0 && entry.turns >= maxTurns {
 			delete(p.active, key)
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(entry.candidate.Model)) != wantModel {
+			continue
+		}
+		if !found || entry.lastUsed.After(best.lastUsed) {
+			best = entry
+			found = true
+		}
+	}
+	if !found {
+		return Candidate{}, false
+	}
+	return best.candidate, true
+}
+
+// LookupBusyPooled returns the most recently used in-flight pooled miner
+// candidate for model that still has remaining turn capacity after current
+// in-flight operations complete.
+func (p *PoolRunner) LookupBusyPooled(model string) (Candidate, bool) {
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	if len(p.active) == 0 {
+		return Candidate{}, false
+	}
+	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
+	wantModel := strings.ToLower(strings.TrimSpace(model))
+
+	var best trackedPooledSession
+	var found bool
+	for key, entry := range p.active {
+		inflight := p.inFlight[key]
+		if inflight <= 0 {
+			continue
+		}
+		if maxTurns > 0 && entry.turns+inflight >= maxTurns {
 			continue
 		}
 		if strings.ToLower(strings.TrimSpace(entry.candidate.Model)) != wantModel {
@@ -279,7 +415,7 @@ func (p *PoolRunner) ActiveSessions() int {
 	idleTTL := time.Duration(p.cfg.Session.Pool.IdleTTLSeconds) * time.Second
 	count := 0
 	for key, entry := range p.active {
-		if idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
+		if p.inFlight[key] == 0 && idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
 			delete(p.active, key)
 			continue
 		}
@@ -631,6 +767,8 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	chat := req.Chat
 	turnID := p.seq.Add(1)
 	key := poolKey(req.Candidate.Model, req.Candidate.Miner)
+	p.beginInFlight(key, req.Candidate)
+	defer p.endInFlight(key)
 	resp, err := p.exchange(ctx, poolWorkerRequest{
 		ID:          turnID,
 		Op:          "turn",
@@ -645,7 +783,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			p.deleteActive(key)
+			p.deleteActiveIfIdle(key)
 			return SessionResult{}, &SessionError{
 				Code:          "timeout",
 				Message:       "FLOP pooled session timed out",
@@ -670,9 +808,11 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 			ChannelID:            resp.ChannelID,
 			RefundableAfterBlock: resp.RefundableAfterBlock,
 		})
-		// pool_worker.mjs closes the session entry on any turn error, so keep
-		// active strictly in sync regardless of FailoverMiner.
-		p.deleteActive(key)
+		// server_busy leaves all in-flight pooled slots untouched; other turn
+		// errors close the slot inside pool_worker.mjs.
+		if strings.TrimSpace(resp.Code) != "server_busy" {
+			p.deleteActiveIfIdle(key)
+		}
 		return SessionResult{}, mapped
 	}
 
@@ -735,6 +875,8 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	}
 
 	key := poolKey(cand.Model, cand.Miner)
+	p.beginInFlight(key, cand)
+	defer p.endInFlight(key)
 	resp, err := p.exchange(ctx, poolWorkerRequest{
 		ID:          p.seq.Add(1),
 		Op:          "prewarm",
@@ -746,8 +888,8 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 		SignedOffer: cand.SignedOffer,
 	})
 	if err != nil {
-		p.deleteActive(key)
 		if ctx.Err() != nil {
+			p.deleteActiveIfIdle(key)
 			return &SessionError{
 				Code:          "timeout",
 				Message:       "FLOP pooled session prewarm timed out",
@@ -755,6 +897,7 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 				FailoverMiner: true,
 			}
 		}
+		p.deleteActive(key)
 		return &SessionError{
 			Code:          "unavailable",
 			Message:       "FLOP pool worker disconnected during prewarm",
@@ -763,7 +906,9 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 		}
 	}
 	if !resp.OK {
-		p.deleteActive(key)
+		if strings.TrimSpace(resp.Code) != "server_busy" {
+			p.deleteActiveIfIdle(key)
+		}
 		return mapRunnerError(runnerOutputEnvelope{
 			Code:                 resp.Code,
 			Message:              resp.Message,
@@ -883,3 +1028,5 @@ func (p *PoolRunner) Close(ctx context.Context) error {
 
 var _ PooledSessionRunner = (*PoolRunner)(nil)
 var _ PrewarmablePoolRunner = (*PoolRunner)(nil)
+var _ BusyMinerProvider = (*PoolRunner)(nil)
+var _ BusyPooledSessionLookup = (*PoolRunner)(nil)

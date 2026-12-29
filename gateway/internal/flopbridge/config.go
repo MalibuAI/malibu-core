@@ -175,6 +175,7 @@ type PoolConfig struct {
 	IdleTTLSeconds         int      `yaml:"idle_ttl_s"`
 	MaxTurnsPerSession     int      `yaml:"max_turns_per_session"`
 	MaxSessions            int      `yaml:"max_sessions"`
+	MaxConcurrency         int      `yaml:"max_concurrency"`
 	PrewarmModels          []string `yaml:"prewarm_models"`
 	PrewarmIntervalSeconds int      `yaml:"prewarm_interval_s"`
 	PrewarmMaxOpensPerHour int      `yaml:"prewarm_max_opens_per_hour"`
@@ -275,15 +276,22 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, fmt.Errorf("read flop-bridge config: %w", err)
 	}
 	cfg := DefaultConfig()
-	// Reset slice defaults when file declares models explicitly.
+	// Reset slice defaults when file declares models explicitly, and detect
+	// whether session.max_queue_depth was explicitly configured.
 	var probe struct {
-		Models []ModelConfig `yaml:"models"`
+		Models  []ModelConfig `yaml:"models"`
+		Session struct {
+			MaxQueueDepth *int `yaml:"max_queue_depth"`
+		} `yaml:"session"`
 	}
 	if err := yaml.Unmarshal(data, &probe); err != nil {
 		return Config{}, fmt.Errorf("parse flop-bridge config: %w", err)
 	}
 	if len(probe.Models) > 0 {
 		cfg.Models = nil
+	}
+	if probe.Session.MaxQueueDepth == nil {
+		cfg.Session.MaxQueueDepth = 0
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -447,7 +455,8 @@ func (c *Config) ApplyDefaults() {
 	if c.Session.MaxAttempts == 0 {
 		c.Session.MaxAttempts = def.Session.MaxAttempts
 	}
-	if c.Session.MaxQueueDepth == 0 {
+	maxQueueUnset := c.Session.MaxQueueDepth == 0
+	if maxQueueUnset {
 		c.Session.MaxQueueDepth = def.Session.MaxQueueDepth
 	}
 	if strings.TrimSpace(c.Session.Pool.JournalDir) == "" {
@@ -476,6 +485,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Session.Pool.MaxSessions == 0 {
 		c.Session.Pool.MaxSessions = def.Session.Pool.MaxSessions
+	}
+	if c.Session.Pool.MaxConcurrency == 0 {
+		c.Session.Pool.MaxConcurrency = c.Session.Pool.MaxSessions
+	}
+	if maxQueueUnset && c.Session.Pool.Enabled && c.Session.MaxQueueDepth < c.Session.Pool.MaxConcurrency {
+		c.Session.MaxQueueDepth = c.Session.Pool.MaxConcurrency
 	}
 	if c.Session.Pool.PrewarmIntervalSeconds == 0 {
 		c.Session.Pool.PrewarmIntervalSeconds = def.Session.Pool.PrewarmIntervalSeconds
@@ -723,6 +738,12 @@ func (c Config) validateSession() error {
 		}
 		if p.MaxSessions < 1 || p.MaxSessions > 32 {
 			return errors.New("session.pool.max_sessions must be between 1 and 32")
+		}
+		if p.MaxConcurrency < 1 || p.MaxConcurrency > p.MaxSessions {
+			return errors.New("session.pool.max_concurrency must be between 1 and session.pool.max_sessions")
+		}
+		if c.Session.MaxQueueDepth < p.MaxConcurrency {
+			return errors.New("session.max_queue_depth must be >= session.pool.max_concurrency")
 		}
 		if len(p.PrewarmModels) > 0 {
 			for i, raw := range p.PrewarmModels {

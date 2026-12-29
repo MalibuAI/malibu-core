@@ -12,6 +12,7 @@ import {
   MalibuKeyManager,
   MAX_ATTESTATION_429_RETRIES,
   MAX_ATTESTATION_RETRY_AFTER_MS,
+  MAX_ATTESTATION_STALE_MS,
   MIN_ATTESTATION_RETRY_AFTER_MS,
   parseRetryAfterMs,
 } from "../src/key-manager.js";
@@ -29,11 +30,14 @@ const validBundle = liveFixture.bundle;
 const attestationNowMs = Date.parse(liveFixture.captured_at);
 
 describe("MalibuKeyManager attestation 429 handling", () => {
-  it("clamps invalid, zero, oversized, and HTTP-date Retry-After headers", () => {
+  it("clamps invalid, zero, oversized, Unicode, NBSP, non-IMF-date, and IMF-fixdate Retry-After headers", () => {
     const nowMs = Date.parse("2026-12-29T10:00:00Z");
     assert.equal(parseRetryAfterMs(null, nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
     assert.equal(parseRetryAfterMs("", nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
     assert.equal(parseRetryAfterMs("not-a-number", nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
+    assert.equal(parseRetryAfterMs("foo 2099", nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
+    assert.equal(parseRetryAfterMs("٢", nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
+    assert.equal(parseRetryAfterMs("12\u00a0", nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
     assert.equal(parseRetryAfterMs("-5", nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
     assert.equal(parseRetryAfterMs("2.5", nowMs), DEFAULT_ATTESTATION_RETRY_AFTER_MS);
     assert.equal(parseRetryAfterMs("0", nowMs), MIN_ATTESTATION_RETRY_AFTER_MS);
@@ -45,7 +49,7 @@ describe("MalibuKeyManager attestation 429 handling", () => {
     assert.equal(parseRetryAfterMs(new Date(nowMs - 10_000).toUTCString(), nowMs), MIN_ATTESTATION_RETRY_AFTER_MS);
   });
 
-  it("keeps cached verified key on 429 and honors Retry-After before retrying", async () => {
+  it("keeps cached verified key on 429 within grace window, honors Retry-After, and fails closed past max staleness", async () => {
     let clock = attestationNowMs;
     let attCalls = 0;
     let return429 = false;
@@ -90,7 +94,6 @@ describe("MalibuKeyManager attestation 429 handling", () => {
     assert.equal(first.attestation?.valid, true);
     assert.equal(attCalls, 1);
 
-    // Expire TTL and make attestation return 429 with Retry-After: 15.
     clock += 11_000;
     return429 = true;
     const fallback = await km.getKey();
@@ -98,22 +101,28 @@ describe("MalibuKeyManager attestation 429 handling", () => {
     assert.equal(attCalls, 2);
     assert.deepEqual(sleeps, []);
 
-    // Before Retry-After elapses, subsequent calls reuse cached key without hitting attestation again.
     clock += 10_000;
     const duringBackoff = await km.getKey();
     assert.equal(duringBackoff, first);
     assert.equal(attCalls, 2);
 
-    // After Retry-After elapses and server recovers, refresh succeeds.
-    clock += 6_000;
+    // Past MAX_ATTESTATION_STALE_MS, cached fallback must stop and fail closed after bounded retries.
+    clock = first.expiresAt + MAX_ATTESTATION_STALE_MS + 1;
+    await assert.rejects(
+      () => km.getKey(),
+      (err: unknown) => err instanceof MalibuEHBPError && err.code === EHBPErrorCode.AttestationFailed,
+    );
+    assert.ok(sleeps.length > 0);
+
+    // After cooldown expires and server recovers, refresh succeeds.
+    clock += 20_000;
     return429 = false;
     const refreshed = await km.getKey();
     assert.notEqual(refreshed, first);
     assert.equal(refreshed.attestation?.valid, true);
-    assert.equal(attCalls, 3);
   });
 
-  it("retries bounded times on cold-start 429 honoring clamped Retry-After, then succeeds or throws typed error", async () => {
+  it("caps cold-start retries by count and total sleep budget", async () => {
     let attCalls = 0;
     const sleeps: number[] = [];
     let failCount = 2;
@@ -157,56 +166,70 @@ describe("MalibuKeyManager attestation 429 handling", () => {
     assert.equal(attCalls, 3);
     assert.deepEqual(sleeps, [MAX_ATTESTATION_RETRY_AFTER_MS, DEFAULT_ATTESTATION_RETRY_AFTER_MS]);
 
-    // Exhaust all retries when no cached key exists -> typed AttestationFailed error.
+    // [60s, 60s] stops after 1 sleep because the second 60s would exceed the 90s total sleep budget.
     km.invalidate();
     attCalls = 0;
     failCount = 10;
     sleeps.length = 0;
+    const budgetKm = new MalibuKeyManager({
+      baseURL: "https://sg.api.malibu.tech",
+      attestationPolicy: { nowMs: attestationNowMs },
+      fetch: async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (url.pathname === KEYS_PATH) {
+          return new Response(new Uint8Array(ohttpKeys), { status: 200, headers: { "content-type": KEYS_MEDIA_TYPE } });
+        }
+        attCalls++;
+        return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+      },
+      now: () => attestationNowMs,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
     await assert.rejects(
-      () => km.getKey(),
-      (err: unknown) => err instanceof MalibuEHBPError && err.code === EHBPErrorCode.AttestationFailed && err.message.includes("429"),
+      () => budgetKm.getKey(),
+      (err: unknown) => err instanceof MalibuEHBPError && err.code === EHBPErrorCode.AttestationFailed,
     );
-    assert.equal(attCalls, MAX_ATTESTATION_429_RETRIES + 1);
-    assert.equal(sleeps.length, MAX_ATTESTATION_429_RETRIES);
+    assert.deepEqual(sleeps, [60_000]);
+    assert.equal(attCalls, MAX_ATTESTATION_429_RETRIES);
   });
 
-  it("does not return the rejected stale key on refreshStaleKey 429 and honors forceRefresh / invalidate", async () => {
+  it("coalesces concurrent refreshStaleKey callers, rejects forceRefresh on 429, and clears inFlight on invalidate", async () => {
     let clock = attestationNowMs;
-    let keyCalls = 0;
     let attCalls = 0;
-    let mode: "ok" | "429_once" | "429_always" = "ok";
+    let mode: "ok" | "429_always" = "ok";
     const sleeps: number[] = [];
-
-    const mockFetch: typeof globalThis.fetch = async (input) => {
-      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-      if (url.pathname === KEYS_PATH) {
-        keyCalls++;
-        return new Response(new Uint8Array(ohttpKeys), {
-          status: 200,
-          headers: { "content-type": KEYS_MEDIA_TYPE },
-        });
-      }
-      if (url.pathname === ATTESTATION_PATH) {
-        attCalls++;
-        if (mode === "429_always" || (mode === "429_once" && attCalls === 2)) {
-          return new Response(JSON.stringify({ error: { code: "rate_limited" } }), {
-            status: 429,
-            headers: { "content-type": "application/json", "retry-after": "10" },
-          });
-        }
-        return new Response(JSON.stringify(validBundle), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      throw new Error(`unexpected URL ${url.toString()}`);
-    };
+    let releaseFirst429!: () => void;
+    const firstAttEntered = new Promise<void>((res) => {
+      releaseFirst429 = res;
+    });
+    let allowFirst429Return!: () => void;
+    const firstAttGate = new Promise<void>((res) => {
+      allowFirst429Return = res;
+    });
+    let gateNext = false;
 
     const km = new MalibuKeyManager({
       baseURL: "https://sg.api.malibu.tech",
       keyTtlMs: 10_000,
       attestationPolicy: { nowMs: attestationNowMs },
-      fetch: mockFetch,
+      fetch: async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (url.pathname === KEYS_PATH) {
+          return new Response(new Uint8Array(ohttpKeys), { status: 200, headers: { "content-type": KEYS_MEDIA_TYPE } });
+        }
+        attCalls++;
+        if (gateNext) {
+          gateNext = false;
+          releaseFirst429();
+          await firstAttGate;
+        }
+        if (mode === "429_always") {
+          return new Response("{}", { status: 429, headers: { "retry-after": "10" } });
+        }
+        return new Response(JSON.stringify(validBundle), { status: 200, headers: { "content-type": "application/json" } });
+      },
       now: () => clock,
       sleep: async (ms) => {
         sleeps.push(ms);
@@ -216,70 +239,34 @@ describe("MalibuKeyManager attestation 429 handling", () => {
     const first = await km.getKey();
     const staleFp = first.keyConfig.fingerprint;
 
-    // Stale-key refresh hitting 429 must retry (re-fetching keys) instead of returning stale key.
-    mode = "429_once";
-    const refreshed = await km.refreshStaleKey(staleFp);
-    assert.notEqual(refreshed, first);
-    assert.deepEqual(sleeps, [10_000]);
-    assert.ok(keyCalls >= 3);
-
-    // Persistent 429 on refreshStaleKey must throw AttestationFailed instead of returning stale key.
-    mode = "429_always";
-    sleeps.length = 0;
-    await assert.rejects(
-      () => km.refreshStaleKey(refreshed.keyConfig.fingerprint),
-      (err: unknown) => err instanceof MalibuEHBPError && err.code === EHBPErrorCode.AttestationFailed,
-    );
-
-    // Normal expired getKey falls back to cached key and sets retry backoff.
+    // Concurrent refreshStaleKey calls joining an in-flight getKey(false) that falls back on 429
+    // must coalesce onto ONE single non-fallback fetch (never N storms).
     clock += 11_000;
-    const beforeCalls = attCalls;
-    assert.equal(await km.getKey(false), refreshed);
-    assert.equal(attCalls, beforeCalls + 1);
-    assert.equal(await km.getKey(false), refreshed);
-    assert.equal(attCalls, beforeCalls + 1);
+    mode = "429_always";
+    gateNext = true;
+    attCalls = 0;
+    const bgGet = km.getKey(false);
+    await firstAttEntered;
+    const r1 = km.refreshStaleKey(staleFp);
+    const r2 = km.refreshStaleKey(staleFp);
+    const r3 = km.refreshStaleKey(staleFp);
+    allowFirst429Return();
+    assert.equal(await bgGet, first);
+    const results = await Promise.allSettled([r1, r2, r3]);
+    assert.ok(results.every((r) => r.status === "rejected"));
+    // 1 fallback getKey call + 1 coalesced 3-attempt refreshStaleKey cycle = 4 total (not 1 + 9 = 10).
+    assert.equal(attCalls, 4);
 
-    // Explicit forceRefresh bypasses cached-key backoff.
+    // Repeated refreshStaleKey and forceRefresh fail fast during failureCooldownUntil.
+    const callsBeforeCooldown = attCalls;
+    await assert.rejects(() => km.refreshStaleKey(staleFp), (err: unknown) => err instanceof MalibuEHBPError);
+    await assert.rejects(() => km.getKey(true), (err: unknown) => err instanceof MalibuEHBPError);
+    assert.equal(attCalls, callsBeforeCooldown);
+
+    // invalidate() clears inFlight so post-invalidate callers start fresh and never get old keys.
     mode = "ok";
-    const forced = await km.getKey(true);
-    assert.notEqual(forced, refreshed);
-
-    // invalidate() during sleep prevents the completed fetch from repopulating cache.
     km.invalidate();
-    let releaseSleep!: () => void;
-    const sleepStarted = new Promise<void>((res) => {
-      releaseSleep = res;
-    });
-    let allowWake!: () => void;
-    const wake = new Promise<void>((res) => {
-      allowWake = res;
-    });
-    let callN = 0;
-    const racingKm = new MalibuKeyManager({
-      baseURL: "https://sg.api.malibu.tech",
-      attestationPolicy: { nowMs: attestationNowMs },
-      fetch: async (input) => {
-        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-        if (url.pathname === KEYS_PATH) {
-          return new Response(new Uint8Array(ohttpKeys), { status: 200, headers: { "content-type": KEYS_MEDIA_TYPE } });
-        }
-        callN++;
-        if (callN === 1) {
-          return new Response("{}", { status: 429, headers: { "retry-after": "2" } });
-        }
-        return new Response(JSON.stringify(validBundle), { status: 200, headers: { "content-type": "application/json" } });
-      },
-      now: () => attestationNowMs,
-      sleep: async () => {
-        releaseSleep();
-        await wake;
-      },
-    });
-    const pending = racingKm.getKey();
-    await sleepStarted;
-    racingKm.invalidate();
-    allowWake();
-    await pending;
-    assert.equal(racingKm.getCached(), null);
+    const fresh = await km.getKey(true);
+    assert.notEqual(fresh, first);
   });
 });

@@ -43,14 +43,26 @@ MIN_ATTESTATION_RETRY_AFTER_S = 1.0
 MAX_ATTESTATION_RETRY_AFTER_S = 60.0
 MAX_ATTESTATION_TOTAL_RETRY_WAIT_S = 90.0
 MAX_ATTESTATION_429_RETRIES = 2
+# Maximum grace period past expires_at during which a cached verified key may be reused on 429.
+MAX_ATTESTATION_STALE_S = 30.0 * 60.0
 _RETRY_AFTER_DIGITS_RE = re.compile(r"^[0-9]+$")
+# Strict RFC 9110 IMF-fixdate (e.g. "Tue, 29 Dec 2026 10:00:15 GMT").
+_IMF_FIXDATE_RE = re.compile(
+    r"^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} "
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$"
+)
+
+
+def _trim_ows(value: str) -> str:
+    return value.strip(" \t")
 
 
 def parse_retry_after_s(header_value: str | None, *, wall_now: float | None = None) -> float:
-    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date), clamped to safe bounds."""
+    """Parse an HTTP Retry-After header (delta-seconds or IMF-fixdate), clamped to safe bounds."""
     if not header_value:
         return DEFAULT_ATTESTATION_RETRY_AFTER_S
-    trimmed = header_value.strip()
+    trimmed = _trim_ows(header_value)
     if not trimmed:
         return DEFAULT_ATTESTATION_RETRY_AFTER_S
     if _RETRY_AFTER_DIGITS_RE.fullmatch(trimmed):
@@ -61,7 +73,7 @@ def parse_retry_after_s(header_value: str | None, *, wall_now: float | None = No
         if not math.isfinite(seconds):
             return MAX_ATTESTATION_RETRY_AFTER_S
         return max(MIN_ATTESTATION_RETRY_AFTER_S, min(MAX_ATTESTATION_RETRY_AFTER_S, seconds))
-    if not any("a" <= ch.lower() <= "z" for ch in trimmed):
+    if not _IMF_FIXDATE_RE.fullmatch(trimmed):
         return DEFAULT_ATTESTATION_RETRY_AFTER_S
     try:
         parsed_dt = email.utils.parsedate_to_datetime(trimmed)
@@ -206,11 +218,14 @@ class MalibuKeyManager:
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._cached: CachedKeyState | None = None
-        self._attestation_retry_not_before = 0.0
+        self._attestation_retry_not_before = -math.inf
+        self._failure_cooldown_until = -math.inf
         self._generation = 0
 
-    def _is_valid_cached_key(self, cached: CachedKeyState | None) -> bool:
+    def _can_use_cached_fallback(self, cached: CachedKeyState | None, now: float) -> bool:
         if cached is None:
+            return False
+        if now >= cached.expires_at + MAX_ATTESTATION_STALE_S:
             return False
         if not self._verify_attestation:
             return True
@@ -224,7 +239,8 @@ class MalibuKeyManager:
         with self._lock:
             self._generation += 1
             self._cached = None
-            self._attestation_retry_not_before = 0.0
+            self._attestation_retry_not_before = -math.inf
+            self._failure_cooldown_until = -math.inf
 
     def close(self) -> None:
         if self._owns_transport:
@@ -236,31 +252,43 @@ class MalibuKeyManager:
             cached = self._cached
             if not force_refresh and cached is not None and now < cached.expires_at:
                 return cached
-            if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+            if not force_refresh and self._can_use_cached_fallback(cached, now) and now < self._attestation_retry_not_before:
                 if cached is not None:
                     return cached
+            if force_refresh and now < self._failure_cooldown_until:
+                raise MalibuEHBPError(
+                    EHBPErrorCode.ATTESTATION_FAILED,
+                    "attestation endpoint returned HTTP 429 (rate limited)",
+                )
         with self._refresh_lock:
             with self._lock:
                 now = self._clock()
                 cached = self._cached
                 if not force_refresh and cached is not None and now < cached.expires_at:
                     return cached
-                if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+                if not force_refresh and self._can_use_cached_fallback(cached, now) and now < self._attestation_retry_not_before:
                     if cached is not None:
                         return cached
+                if now < self._failure_cooldown_until and (force_refresh or not self._can_use_cached_fallback(cached, now)):
+                    raise MalibuEHBPError(
+                        EHBPErrorCode.ATTESTATION_FAILED,
+                        "attestation endpoint returned HTTP 429 (rate limited)",
+                    )
                 start_gen = self._generation
-            return self._fetch_and_verify(allow_cached_on_429=True, start_gen=start_gen)
+            return self._fetch_and_verify(allow_cached_on_429=not force_refresh, start_gen=start_gen)
 
     def refresh_stale_key(self, stale_fingerprint: str) -> CachedKeyState:
         with self._refresh_lock:
             with self._lock:
+                now = self._clock()
                 cached = self._cached
-                if (
-                    cached is not None
-                    and cached.key_config.fingerprint != stale_fingerprint
-                    and self._clock() < cached.expires_at
-                ):
+                if cached is not None and cached.key_config.fingerprint != stale_fingerprint and now < cached.expires_at:
                     return cached
+                if now < self._failure_cooldown_until:
+                    raise MalibuEHBPError(
+                        EHBPErrorCode.ATTESTATION_FAILED,
+                        "attestation endpoint returned HTTP 429 (rate limited)",
+                    )
                 start_gen = self._generation
             return self._fetch_and_verify(allow_cached_on_429=False, start_gen=start_gen)
 
@@ -314,12 +342,13 @@ class MalibuKeyManager:
                 att_resp = self._discovery_get(ATTESTATION_PATH, self._keys_query)
                 try:
                     if att_resp.status_code == 429:
+                        now = self._clock()
                         retry_after_s = parse_retry_after_s(att_resp.headers.get("retry-after"))
                         if allow_cached_on_429:
                             with self._lock:
                                 cached = self._cached
-                                if self._generation == start_gen and self._is_valid_cached_key(cached):
-                                    self._attestation_retry_not_before = self._clock() + retry_after_s
+                                if self._generation == start_gen and self._can_use_cached_fallback(cached, now):
+                                    self._attestation_retry_not_before = now + retry_after_s
                                     if cached is not None:
                                         return cached
                         if (
@@ -331,6 +360,9 @@ class MalibuKeyManager:
                             self._sleep(retry_after_s)
                             attempt += 1
                             continue
+                        with self._lock:
+                            if self._generation == start_gen:
+                                self._failure_cooldown_until = now + retry_after_s
                         raise MalibuEHBPError(
                             EHBPErrorCode.ATTESTATION_FAILED,
                             "attestation endpoint returned HTTP 429 (rate limited)",
@@ -358,7 +390,8 @@ class MalibuKeyManager:
         with self._lock:
             if self._generation == start_gen:
                 self._cached = state
-                self._attestation_retry_not_before = 0.0
+                self._attestation_retry_not_before = -math.inf
+                self._failure_cooldown_until = -math.inf
         return state
 
 
@@ -391,11 +424,14 @@ class AsyncMalibuKeyManager:
 
         self._lock = asyncio.Lock()
         self._cached: CachedKeyState | None = None
-        self._attestation_retry_not_before = 0.0
+        self._attestation_retry_not_before = -math.inf
+        self._failure_cooldown_until = -math.inf
         self._generation = 0
 
-    def _is_valid_cached_key(self, cached: CachedKeyState | None) -> bool:
+    def _can_use_cached_fallback(self, cached: CachedKeyState | None, now: float) -> bool:
         if cached is None:
+            return False
+        if now >= cached.expires_at + MAX_ATTESTATION_STALE_S:
             return False
         if not self._verify_attestation:
             return True
@@ -407,7 +443,8 @@ class AsyncMalibuKeyManager:
     def invalidate(self) -> None:
         self._generation += 1
         self._cached = None
-        self._attestation_retry_not_before = 0.0
+        self._attestation_retry_not_before = -math.inf
+        self._failure_cooldown_until = -math.inf
 
     async def aclose(self) -> None:
         if self._owns_transport:
@@ -418,29 +455,41 @@ class AsyncMalibuKeyManager:
         cached = self._cached
         if not force_refresh and cached is not None and now < cached.expires_at:
             return cached
-        if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+        if not force_refresh and self._can_use_cached_fallback(cached, now) and now < self._attestation_retry_not_before:
             if cached is not None:
                 return cached
+        if force_refresh and now < self._failure_cooldown_until:
+            raise MalibuEHBPError(
+                EHBPErrorCode.ATTESTATION_FAILED,
+                "attestation endpoint returned HTTP 429 (rate limited)",
+            )
         async with self._lock:
             now = self._clock()
             cached = self._cached
             if not force_refresh and cached is not None and now < cached.expires_at:
                 return cached
-            if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+            if not force_refresh and self._can_use_cached_fallback(cached, now) and now < self._attestation_retry_not_before:
                 if cached is not None:
                     return cached
+            if now < self._failure_cooldown_until and (force_refresh or not self._can_use_cached_fallback(cached, now)):
+                raise MalibuEHBPError(
+                    EHBPErrorCode.ATTESTATION_FAILED,
+                    "attestation endpoint returned HTTP 429 (rate limited)",
+                )
             start_gen = self._generation
-            return await self._fetch_and_verify(allow_cached_on_429=True, start_gen=start_gen)
+            return await self._fetch_and_verify(allow_cached_on_429=not force_refresh, start_gen=start_gen)
 
     async def refresh_stale_key(self, stale_fingerprint: str) -> CachedKeyState:
         async with self._lock:
+            now = self._clock()
             cached = self._cached
-            if (
-                cached is not None
-                and cached.key_config.fingerprint != stale_fingerprint
-                and self._clock() < cached.expires_at
-            ):
+            if cached is not None and cached.key_config.fingerprint != stale_fingerprint and now < cached.expires_at:
                 return cached
+            if now < self._failure_cooldown_until:
+                raise MalibuEHBPError(
+                    EHBPErrorCode.ATTESTATION_FAILED,
+                    "attestation endpoint returned HTTP 429 (rate limited)",
+                )
             start_gen = self._generation
             return await self._fetch_and_verify(allow_cached_on_429=False, start_gen=start_gen)
 
@@ -494,11 +543,12 @@ class AsyncMalibuKeyManager:
                 att_resp = await self._discovery_get(ATTESTATION_PATH, self._keys_query)
                 try:
                     if att_resp.status_code == 429:
+                        now = self._clock()
                         retry_after_s = parse_retry_after_s(att_resp.headers.get("retry-after"))
                         if allow_cached_on_429:
                             cached = self._cached
-                            if self._generation == start_gen and self._is_valid_cached_key(cached):
-                                self._attestation_retry_not_before = self._clock() + retry_after_s
+                            if self._generation == start_gen and self._can_use_cached_fallback(cached, now):
+                                self._attestation_retry_not_before = now + retry_after_s
                                 if cached is not None:
                                     return cached
                         if (
@@ -510,6 +560,8 @@ class AsyncMalibuKeyManager:
                             await self._sleep(retry_after_s)
                             attempt += 1
                             continue
+                        if self._generation == start_gen:
+                            self._failure_cooldown_until = now + retry_after_s
                         raise MalibuEHBPError(
                             EHBPErrorCode.ATTESTATION_FAILED,
                             "attestation endpoint returned HTTP 429 (rate limited)",
@@ -536,5 +588,6 @@ class AsyncMalibuKeyManager:
         )
         if self._generation == start_gen:
             self._cached = state
-            self._attestation_retry_not_before = 0.0
+            self._attestation_retry_not_before = -math.inf
+            self._failure_cooldown_until = -math.inf
         return state

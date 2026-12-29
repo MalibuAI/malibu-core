@@ -176,6 +176,7 @@ export function createMalibuFetch(options: MalibuFetchOptions = {}): typeof glob
       keysQuery: options.keysQuery,
       fetch: fetchImpl,
       now: options.now,
+      sleep: options.sleep,
     });
   const apiKey = options.apiKey;
 

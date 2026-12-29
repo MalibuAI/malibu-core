@@ -22,6 +22,10 @@ func slowLaneTestConfig(store *Store) config.UnlimitedPlanConfig {
 	cfg.SlowLaneFloorUnitsPerHour = 900
 	cfg.SlowLaneDecayStepUnits = 10_000
 	cfg.FairUseCachedWeightPPM = 5_000
+	// The I.13a debt taper (on by default wherever deferral is on) is
+	// tested in unlimited_plan_slow_lane_taper_test.go; the I.12 and I.13
+	// tests pin their own rules without it.
+	cfg.SlowLaneTaperMidPct = 0
 	store.SetUnlimitedPlanConfig(cfg)
 	return cfg
 }

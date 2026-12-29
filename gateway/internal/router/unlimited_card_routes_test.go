@@ -78,6 +78,38 @@ func TestSetUnlimitedLaneHeaders(t *testing.T) {
 	}
 }
 
+// The slow-lane debt early warning (SPEC-005 I.13a) is sent only on a
+// slow-lane plan admit in the warning band, and cleared on every other
+// admit so a models-fallback candidate never inherits it.
+func TestSetUnlimitedLaneHeadersDebtWarning(t *testing.T) {
+	h := http.Header{}
+	setUnlimitedLaneHeaders(h, routedBillingAdmitResponse{UnlimitedApplied: true, UnlimitedLane: "slow", UnlimitedDebtPct: 72, UnlimitedDebtWarning: true})
+	if got := h.Get("X-Malibu-Slow-Lane-Debt"); got != "72" {
+		t.Fatalf("warning band: X-Malibu-Slow-Lane-Debt = %q, want 72 (%v)", got, h)
+	}
+	for _, tc := range []struct {
+		name string
+		resp routedBillingAdmitResponse
+	}{
+		{"below the warning band", routedBillingAdmitResponse{UnlimitedApplied: true, UnlimitedLane: "slow", UnlimitedDebtPct: 40}},
+		{"older coordinator", routedBillingAdmitResponse{UnlimitedApplied: true, UnlimitedLane: "slow"}},
+		{"fast lane", routedBillingAdmitResponse{UnlimitedApplied: true, UnlimitedLane: "fast", UnlimitedDebtPct: 90, UnlimitedDebtWarning: true}},
+		{"no lane", routedBillingAdmitResponse{UnlimitedApplied: true, UnlimitedDebtPct: 90, UnlimitedDebtWarning: true}},
+		{"not plan traffic", routedBillingAdmitResponse{UnlimitedLane: "slow", UnlimitedDebtPct: 90, UnlimitedDebtWarning: true}},
+	} {
+		h.Set("X-Malibu-Slow-Lane-Debt", "72")
+		setUnlimitedLaneHeaders(h, tc.resp)
+		if got := h.Get("X-Malibu-Slow-Lane-Debt"); got != "" {
+			t.Fatalf("%s: X-Malibu-Slow-Lane-Debt = %q, want none", tc.name, got)
+		}
+	}
+	// Above the ceiling the percent is reported as is, capped at 1000.
+	setUnlimitedLaneHeaders(h, routedBillingAdmitResponse{UnlimitedApplied: true, UnlimitedLane: "slow", UnlimitedDebtPct: 5000, UnlimitedDebtWarning: true})
+	if got := h.Get("X-Malibu-Slow-Lane-Debt"); got != "1000" {
+		t.Fatalf("capped percent = %q, want 1000", got)
+	}
+}
+
 var unlimitedTestResetAt = time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 
 func unlimitedLaneFor(unl bool) string {

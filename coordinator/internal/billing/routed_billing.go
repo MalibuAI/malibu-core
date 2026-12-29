@@ -264,6 +264,13 @@ type RoutedHold struct {
 	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers; not stored.
 	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// UnlimitedDebtPct and UnlimitedDebtWarning report, on a slow-lane
+	// Unlimited admit with deferred-debt spreading on, the deferred debt in
+	// percent of its ceiling and whether it reached the early-warning band
+	// (SPEC-005 I.13a), for the gateway's X-Malibu-Slow-Lane-Debt header;
+	// not stored.
+	UnlimitedDebtPct     int  `json:"unlimited_debt_pct,omitempty"`
+	UnlimitedDebtWarning bool `json:"unlimited_debt_warning,omitempty"`
 	// BillingMode is RoutedBillingModePaygOverflow on a prepaid hold that an
 	// Unlimited subscriber's busy slots or slow lane overflowed onto PAYG
 	// credits (routed_holds.payg_overflow), else "".
@@ -1363,6 +1370,8 @@ INSERT INTO routed_holds (
 			UnlimitedAgents:             unlimitedAgents,
 			UnlimitedLane:               unlimited.Lane,
 			UnlimitedDailyResetMs:       unlimited.DailyResetMs,
+			UnlimitedDebtPct:            unlimited.DebtPct,
+			UnlimitedDebtWarning:        unlimited.DebtWarning,
 			BillingMode:                 billingMode,
 			VideoPricingMode:            in.VideoPricingMode,
 			VideoMaxUnits:               in.VideoMaxUnits,

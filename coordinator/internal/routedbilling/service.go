@@ -401,6 +401,10 @@ type admitResponse struct {
 	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers.
 	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// UnlimitedDebtPct and UnlimitedDebtWarning feed the gateway's
+	// X-Malibu-Slow-Lane-Debt early-warning header (SPEC-005 I.13a).
+	UnlimitedDebtPct     int  `json:"unlimited_debt_pct,omitempty"`
+	UnlimitedDebtWarning bool `json:"unlimited_debt_warning,omitempty"`
 	// BillingMode is "payg_overflow" on a prepaid hold an Unlimited
 	// subscriber's busy slots or slow lane overflowed onto PAYG credits
 	// (never with unlimited_applied); the gateway labels the response.
@@ -833,6 +837,8 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		UnlimitedAgents:             hold.UnlimitedAgents,
 		UnlimitedLane:               hold.UnlimitedLane,
 		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
+		UnlimitedDebtPct:            hold.UnlimitedDebtPct,
+		UnlimitedDebtWarning:        hold.UnlimitedDebtWarning,
 		BillingMode:                 hold.BillingMode,
 		BusyBehavior:                hold.UnlimitedBusyBehavior,
 		FreeAccessApplied:           hold.FreeAccessApplied,

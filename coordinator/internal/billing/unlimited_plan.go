@@ -1180,7 +1180,7 @@ func unlimitedLimitsFor(cfg config.UnlimitedPlanConfig, agents int) unlimitedLim
 		}
 		lim.taperMidInflight = min(midSeat*max(agents, 1), lim.inflight)
 		if c := satMul(max(cfg.SlowLaneCloseDebitCapMaxS, 0), 1000); c > lim.closeCapMs {
-			lim.closeCapMaxMs = c
+			lim.closeCapMaxMs = min(c, satAdd(lim.closeCapMs, unlimitedMaxRampMs(lim.slowStart, lim.deferredMax, lim.taperMidBp)))
 		}
 	}
 	if w := int64(cfg.SlowLaneDebtWarningPct); w > 0 {
@@ -1209,6 +1209,26 @@ func (l unlimitedLimits) deferOn() bool {
 // gateway hold of that length.
 func (l unlimitedLimits) closeCapUnits(rate, d int64) int64 {
 	return max(unlimitedRefillUnits(l.closeCapMsAt(d), rate/2)-1, 0)
+}
+
+// unlimitedMaxRampMs is the largest close-cap rise the I.13a ramp may add
+// for a ceiling of deferredMax at the start pace: while debt is repaid the
+// cap (in balance units at half the pace) may shrink by at most half of
+// what the balance refills, so a read never moves balance back into debt.
+// The rise r_ms over the span (100% - mid) x deferredMax satisfies
+// r_ms x start / 7_200_000 < span / 2, i.e. r_ms < span x 3_600_000 / start.
+// Agents scale start and deferredMax alike, so the bound is per seat.
+func unlimitedMaxRampMs(start, deferredMax, midBp int64) int64 {
+	if start <= 0 || deferredMax <= 0 {
+		return 0
+	}
+	v := new(big.Int).Mul(big.NewInt(deferredMax), big.NewInt(10_000-midBp))
+	v.Mul(v, big.NewInt(360))
+	v.Quo(v, big.NewInt(start))
+	if !v.IsInt64() {
+		return math.MaxInt64
+	}
+	return max(v.Int64()-1, 0)
 }
 
 // taperOn reports whether the I.13a debt taper applies: deferral on and

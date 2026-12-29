@@ -566,3 +566,32 @@ func countAtLeast(ws []time.Duration, d time.Duration) int {
 	}
 	return n
 }
+
+// A ramp too steep for the ceiling is capped, not refused: while debt is
+// repaid the cap may shrink by less than half of what the balance refills,
+// so a read never moves balance back into debt. The usual shape is not
+// capped.
+func TestUnlimitedTaperRampCappedWhenSteep(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := taperTestConfig(store)
+	if lim := unlimitedLimitsFor(cfg, 1); lim.closeCapMaxMs != taperTestCapMaxS*1000 {
+		t.Fatalf("usual shape capped: %d ms", lim.closeCapMaxMs)
+	}
+	steep := cfg
+	steep.SlowLaneStartUnitsPerHour, steep.SlowLaneFloorUnitsPerHour = 10_000_000, 10_000_000
+	steep.SlowLaneDeferredMaxUnits = 1_000
+	for _, agents := range []int{1, 3} {
+		lim := unlimitedLimitsFor(steep, agents)
+		if lim.closeCapMaxMs >= taperTestCapMaxS*1000 || lim.closeCapMaxMs < lim.closeCapMs {
+			t.Fatalf("seats %d: steep ramp max %d ms (cap %d)", agents, lim.closeCapMaxMs, lim.closeCapMs)
+		}
+		rate := lim.slowStart
+		// Repaying the whole span shrinks the cap by less than half of the
+		// balance's refill over the same time.
+		span := lim.deferredMax - lim.deferredMax*lim.taperMidBp/10_000
+		shrink := lim.closeCapUnits(rate, lim.deferredMax) - lim.closeCapUnits(rate, lim.deferredMax-span)
+		if 2*shrink >= span {
+			t.Fatalf("seats %d: cap shrinks %d units over a %d-unit repayment", agents, shrink, span)
+		}
+	}
+}

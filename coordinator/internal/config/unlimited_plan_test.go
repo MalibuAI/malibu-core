@@ -214,10 +214,12 @@ func TestValidateUnlimitedPlanSlowLaneTaper(t *testing.T) {
 		{"ramp at the largest hold", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapMaxS = 240 }, true},
 		{"ramp above the largest hold", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapMaxS = 241 }, false},
 		{"negative ramp", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapMaxS = -1 }, false},
-		{"ramp too steep for a tiny ceiling", func(u *UnlimitedPlanConfig) {
+		// A steep ramp never refuses a config (it would turn an upgrade
+		// into a startup failure); billing caps the ramp instead.
+		{"steep ramp for a tiny ceiling still loads", func(u *UnlimitedPlanConfig) {
 			u.SlowLaneStartUnitsPerHour, u.SlowLaneFloorUnitsPerHour = 10_000_000, 200_000
 			u.SlowLaneBurstUnits, u.SlowLaneCloseDebitCapS, u.SlowLaneDeferredMaxUnits = 100_000, 45, 1_000
-		}, false},
+		}, true},
 		{"ramp at a 400k start pace", func(u *UnlimitedPlanConfig) {
 			u.SlowLaneStartUnitsPerHour, u.SlowLaneFloorUnitsPerHour = 400_000, 200_000
 			u.SlowLaneBurstUnits, u.SlowLaneCloseDebitCapS, u.SlowLaneDeferredMaxUnits = 100_000, 45, 1_500_000

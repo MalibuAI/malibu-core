@@ -264,23 +264,6 @@ func (c Config) validateUnlimitedPlan() error {
 	if u.SlowLaneCloseDebitCapMaxS < 0 || u.SlowLaneCloseDebitCapMaxS > 240 {
 		return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_max_s must be in [0, 240]")
 	}
-	// The ramp must stay shallow: while debt is repaid the cap may shrink
-	// by at most half of what the balance refills in the same time, or
-	// every read would move balance back into debt (nothing is forgiven,
-	// but waits would stop matching what was reported). Slope per seat at
-	// the start pace: (cap_max - cap) s x start/2 per hour, over
-	// (100 - mid)% of the ceiling.
-	if u.SlowLaneCloseDebitCapS > 0 && u.SlowLaneTaperMidPct > 0 && u.SlowLaneCloseDebitCapMaxS > u.SlowLaneCloseDebitCapS && u.SlowLaneStartUnitsPerHour > 0 {
-		dmax := u.SlowLaneDeferredMaxUnits
-		if dmax <= 0 {
-			dmax = DefaultSlowLaneDeferredMaxUnits
-		}
-		rampUnits := float64(u.SlowLaneCloseDebitCapMaxS-u.SlowLaneCloseDebitCapS) * float64(u.SlowLaneStartUnitsPerHour) / 2 / 3600
-		span := float64(dmax) * float64(100-u.SlowLaneTaperMidPct) / 100
-		if rampUnits >= span/2 {
-			return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_max_s ramp too steep for slow_lane_deferred_max_units: lower the ramp or raise the ceiling")
-		}
-	}
 	if u.SlowLaneDebtWarningPct < 0 || u.SlowLaneDebtWarningPct > 100 {
 		return fmt.Errorf("unlimited_plan.slow_lane_debt_warning_pct must be in [0, 100]")
 	}

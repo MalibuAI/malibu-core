@@ -93,3 +93,15 @@ scripts/ops/station-runtime.sh status        # Malibu Station runtime train
 - **Post-Merge Live User-Facing Sync Gate:** Every buyer- and node-operator-facing change must pass live post-deploy verification across `https://api.malibu.tech`, public web (`malibu.tech`), Console (`malibu.tech/console`), and docs (`malibu.tech/docs`) before declaring done or publishing any announcement. Never rely solely on unit tests or PR summaries.
 - **PR merge gate (`ci-required` + `pr-reviewer`)**: `main` branch protection requires BOTH `ci-required` AND `pr-reviewer` (`SUCCESS` / `reviewer: ready` label). Before merging any PR, agents MUST inspect `gh pr view <num> --comments`, resolve all action items flagged by `pr-reviewer`, and wait for both checks to report `SUCCESS`.
 - **No expiry dates on live features** and **proven changes ship enabled by default**.
+
+## SQLite Hygiene
+
+Applies to every SQLite store (e.g. the Coordinator's `coordinator/internal/audit/store.go`):
+
+- **No scans under a write lock.** Inside a write transaction (`BEGIN IMMEDIATE` or any write lock), bound every statement by an indexed key and a `LIMIT`; batch large deletes.
+- **TEMP-table joins.** TEMP tables are unanalyzed, so the planner can pick the wrong index: drive the loop from the TEMP table (`CROSS JOIN`, TEMP as outer), use unary `+col` to block a misleading index, and short-circuit empty batches.
+- **Plan tests for hot queries.** Request-path and periodic queries (prune, exporters, dashboards) need an `EXPLAIN QUERY PLAN` test in CI asserting the intended index (no `SCAN` of a large table).
+- **Bounded raw tables.** Raw event tables keep 24h-72h retention (env-configurable, clamped); dashboards and stats read rollup/totals tables, never multi-pass raw scans.
+- **Paced maintenance.** Prune, incremental vacuum and WAL checkpoints run in small chunks that yield between steps, never overlap another checkpoint, and do not count toward worker liveness kills.
+- **Slow-query warnings.** Warn at roughly 500ms-1s per query or worker tick (timings and counts only, no ids/PII), well before any watchdog timeout.
+- **Clean worker restarts.** Wait (bounded) for the old handle to close and retry `SQLITE_BUSY` with capped backoff instead of crash-looping.

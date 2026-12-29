@@ -179,6 +179,10 @@ func TestUnlimitedBucketAbuseBoundedOver24h(t *testing.T) {
 				t.Run(fmt.Sprintf("rate_%d_seats_%d_inflight_%d", rate, agents, perSeat), func(t *testing.T) {
 					store := openTestBillingStore(t)
 					cfg := bucketTestConfig(store, rate)
+					// Keep rolling mode for this continuous 24h slow-lane bound
+					// test (start = t0+1s .. end = t0+24h+1s crosses the fixed
+					// daily reset boundary at t0+24h).
+					cfg.DailyResetMode = UnlimitedDailyResetRolling
 					cfg.SlowLaneInflightPerSeat = perSeat
 					store.SetUnlimitedPlanConfig(cfg)
 					t0 := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)

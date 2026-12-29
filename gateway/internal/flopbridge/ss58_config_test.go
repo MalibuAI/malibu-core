@@ -190,49 +190,47 @@ session:
 		t.Fatalf("unexpected default PoolConfig prewarm settings: %+v", cfg.Session.Pool)
 	}
 
-	loadYAML := func(name, content string) Config {
+	loadYAML := func(name, s string) Config {
 		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
 			t.Fatal(err)
 		}
 		c, err := LoadConfig(p)
 		if err != nil {
-			t.Fatalf("LoadConfig %s: %v", name, err)
+			t.Fatal(err)
 		}
 		return c
 	}
-	poolScaleCfg := loadYAML("pool-scale.yaml", cfgYAML+"  pool:\n    enabled: true\n    max_sessions: 12\n")
-	if poolScaleCfg.Session.Pool.MaxConcurrency != 12 || poolScaleCfg.Session.MaxQueueDepth != 12 {
-		t.Fatalf("expected 12/12, got %d/%d", poolScaleCfg.Session.Pool.MaxConcurrency, poolScaleCfg.Session.MaxQueueDepth)
+	if sc := loadYAML("s.yaml", cfgYAML+"  pool:\n    enabled: true\n    max_sessions: 12\n"); sc.Session.Pool.MaxConcurrency != 12 || sc.Session.MaxQueueDepth != 12 {
+		t.Fatalf("got %d/%d", sc.Session.Pool.MaxConcurrency, sc.Session.MaxQueueDepth)
 	}
-	for _, badConc := range []int{0, 4} {
-		bad := cfg
-		bad.Session.Pool.Enabled, bad.Session.Pool.MaxSessions, bad.Session.Pool.MaxConcurrency = true, 3, badConc
-		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "session.pool.max_concurrency") {
-			t.Fatalf("expected max_concurrency error for %d, got %v", badConc, err)
+	for _, bc := range []int{0, 4} {
+		b := cfg
+		b.Session.Pool.Enabled, b.Session.Pool.MaxSessions, b.Session.Pool.MaxConcurrency = true, 3, bc
+		if err := b.Validate(); err == nil || !strings.Contains(err.Error(), "session.pool.max_concurrency") {
+			t.Fatalf("conc %d: %v", bc, err)
 		}
 	}
-	badQD := cfg
-	badQD.Session.Pool.Enabled, badQD.Session.Pool.MaxSessions, badQD.Session.Pool.MaxConcurrency, badQD.Session.MaxQueueDepth = true, 4, 4, 3
-	if err := badQD.Validate(); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth must be >= session.pool.max_concurrency") {
-		t.Fatalf("expected max_queue_depth < max_concurrency error, got %v", err)
+	bqd := cfg
+	bqd.Session.Pool.Enabled, bqd.Session.Pool.MaxSessions, bqd.Session.Pool.MaxConcurrency, bqd.Session.MaxQueueDepth = true, 4, 4, 3
+	if err := bqd.Validate(); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth must be >= session.pool.max_concurrency") {
+		t.Fatalf("qd: %v", err)
 	}
-	for _, suffix := range []string{"  max_queue_depth: 0\n", "  max_queue_depth: null\n"} {
-		if c := loadYAML("zero-or-null.yaml", cfgYAML+suffix); c.Session.MaxQueueDepth != 8 {
-			t.Fatalf("expected MaxQueueDepth=8 for %q, got %d", strings.TrimSpace(suffix), c.Session.MaxQueueDepth)
+	for _, sfx := range []string{"  max_queue_depth: 0\n", "  max_queue_depth: null\n"} {
+		if c := loadYAML("z.yaml", cfgYAML+sfx); c.Session.MaxQueueDepth != 8 {
+			t.Fatalf("sfx %q: %d", sfx, c.Session.MaxQueueDepth)
 		}
 	}
-	directDef := DefaultConfig()
-	directDef.APIKey, directDef.Wallet, directDef.Session.Pool.Enabled = "direct-key", WalletConfig{URI: "//Alice"}, true
-	if err := directDef.Validate(); err != nil {
-		t.Fatalf("DefaultConfig Pool.Enabled Validate: %v", err)
+	dd := DefaultConfig()
+	dd.APIKey, dd.Wallet, dd.Session.Pool.Enabled = "k", WalletConfig{URI: "//Alice"}, true
+	if err := dd.Validate(); err != nil {
+		t.Fatal(err)
 	}
-	if c := loadYAML("small-q.yaml", cfgYAML+"  max_queue_depth: 2\n  pool:\n    enabled: true\n    max_sessions: 3\n"); c.Session.Pool.MaxConcurrency != 2 {
-		t.Fatalf("expected clamped MaxConcurrency=2, got %d", c.Session.Pool.MaxConcurrency)
+	if c := loadYAML("sq.yaml", cfgYAML+"  max_queue_depth: 2\n  pool:\n    enabled: true\n    max_sessions: 3\n"); c.Session.Pool.MaxConcurrency != 2 {
+		t.Fatalf("clamped=%d", c.Session.Pool.MaxConcurrency)
 	}
-	noSess := loadYAML("no-session.yaml", "listen: 127.0.0.1:8791\napi_key: env:TEST_FLOP_BRIDGE_KEY\nnetwork: testnet\nrpc_url: wss://testnet.flop.network\nwallet:\n  uri: env:TEST_FLOP_WALLET_URI\n")
-	if noSess.Session.MaxQueueDepth != 8 || noSess.Session.Pool.MaxConcurrency != 3 {
-		t.Fatalf("unexpected omitted session defaults: %+v", noSess.Session)
+	if ns := loadYAML("ns.yaml", "listen: 127.0.0.1:8791\napi_key: env:TEST_FLOP_BRIDGE_KEY\nnetwork: testnet\nrpc_url: wss://testnet.flop.network\nwallet:\n  uri: env:TEST_FLOP_WALLET_URI\n"); ns.Session.MaxQueueDepth != 8 || ns.Session.Pool.MaxConcurrency != 3 {
+		t.Fatalf("ns=%+v", ns.Session)
 	}
 
 	// PrewarmModels validation.

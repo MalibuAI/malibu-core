@@ -31,7 +31,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 }
 ```
 
-**Change log v0.1.3 (2026-12-29):** R005: document `flop-bridge` pooled concurrent off-chain turns (`session.pool.max_concurrency`, `/healthz` `max_concurrency`), serialized single-wallet on-chain spends, and HTTP `429` (`code: "server_busy"`) pool/queue saturation semantics.
+**Change log v0.1.3 (2026-12-29):** R005: document `flop-bridge` pooled `max_concurrency`, serialized single-wallet spends, `/healthz` `max_concurrency`, and `429` `server_busy` OpenAI saturation envelope.
 
 **Change log v0.1.2 (2026-12-28):** R003, R005: add proof-verified FLOP bridge telemetry (`POST /internal/flop/bridge-telemetry` + `bridge_telemetry_url`) and `miners[].{active_bridge, routed_count, routed_gn}` on `GET /v1/stats/flop-leaderboard` (`0` points; upgrades into `routed-execution`).
 
@@ -174,11 +174,9 @@ unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback
 `not-deployed`). `flop-bridge` (`bridge_telemetry_url`) posts proofs asynchronously
 (lossy on full `cap=256` queue, 2-attempt retry; `/healthz` `telemetry_dropped`);
 when `session.pool.enabled` is active, `flop-bridge` runs up to
-`session.pool.max_concurrency` (`<= max_sessions`) off-chain pooled turns in
-parallel while serializing single-wallet on-chain spends, exposes
-`max_concurrency` on `GET /healthz`, and returns HTTP `429` (`rate_limit_error`,
-`code: "server_busy"`, using the standard OpenAI `{"error":{"message","type","code"}}`
-envelope already emitted on `POST /v1/chat/completions` queue saturation) when
-the execution queue or all pooled session slots are saturated (`schemas/`
-defines no repository JSON Schema artifact for `flop-bridge`
-`POST /v1/chat/completions`, `GET /healthz`, or `flop-bridge.yaml`).
+`session.pool.max_concurrency` (`<= max_sessions`) concurrent off-chain turns
+with serialized single-wallet spends, exposes `max_concurrency` on `GET /healthz`,
+and returns HTTP `429` (`{"error":{"message","type":"rate_limit_error","code":"server_busy"}}`
+on `POST /v1/chat/completions`) when queue or pool slots saturate (`schemas/`
+defines no JSON Schema for `flop-bridge` `/v1/chat/completions`, `/healthz`, or
+`flop-bridge.yaml`).

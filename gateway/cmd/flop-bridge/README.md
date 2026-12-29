@@ -34,21 +34,16 @@ compute channels with FLOP miners.
      `PendingAck` and zero-turn post-open failure waits so interactive requests
      fail over immediately (`miner_rejected`) instead of blocking on-chain
      refund deadlines (logging `channel` + `refundable_after_block` for cleanup).
-   - When `session.pool.enabled: false` (default), serializes direct-session
-     turns per buyer wallet (`max_concurrency: 1`, bounded by `session.max_queue_depth`).
-   - When `session.pool.enabled: true` (`pool_worker.mjs`), runs off-chain
-     `/session/turn` and `/session/close` calls concurrently across up to
-     `session.pool.max_concurrency` (default `max_sessions`) distinct
-     `(model, miner)` pooled `LongSession` slots on one wallet while serializing
-     only on-chain spend extrinsics (`openChannel*` and `topUpEscrow`).
-   - Atomically claims idle pooled or fresh miners (`TryClaimPooled`,
-     `TryClaimCandidate`, `BusyMiners`) so simultaneous same-model arrivals
-     spread across healthy miners and fall back to queuing on a busy slot only
-     when no idle miner serves that model.
-   - Exposes `max_concurrency`, `queue_depth`, `pool_enabled`, and
-     `pool_active_sessions` on `GET /healthz`, returning HTTP `429`
-     (`rate_limit_error`, `code: "server_busy"`) without penalizing miners when
-     `session.max_queue_depth` or all `session.pool.max_sessions` slots are busy.
+   - Serializes single-turn direct sessions (`session.pool.enabled: false`,
+     `max_concurrency: 1`) within `session.max_queue_depth`.
+   - With `session.pool.enabled: true` (`pool_worker.mjs`), runs up to
+     `session.pool.max_concurrency` (default `max_sessions`) concurrent
+     off-chain `/session/turn` and `/session/close` calls across distinct
+     `(model, miner)` channels on one wallet while serializing on-chain spends
+     (`openChannel*`, `topUpEscrow`), atomically claiming idle miners
+     (`TryClaimPooled`, `TryClaimCandidate`, `BusyMiners`), exposing
+     `max_concurrency` on `GET /healthz`, and returning HTTP `429`
+     (`rate_limit_error`, `code: "server_busy"`) when saturated.
    - Enforces `session.balance_floor_flop` and `session.max_fee_multiplier`
      fail-closed before opening channels.
    - Validates miner endpoints (`https://` public IPs/hosts only) against SSRF.

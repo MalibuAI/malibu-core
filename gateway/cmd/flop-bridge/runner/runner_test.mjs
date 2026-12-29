@@ -2920,14 +2920,18 @@ test("pool_worker clamps session maxTurns to signedOffer.maxTurns and emits sess
 
 function deferred() {
   let resolve, reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
+  return { promise: new Promise((r, j) => { resolve = r; reject = j; }), resolve, reject };
+}
+
+async function withTmp(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fp-"));
+  try { await fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 function makePoolHarness({ openSession, now, onAccountQuery, onDisconnect, journalFactory, submitterFactory, shutdownDrainTimeoutMs }) {
-  const fakeSdk = {
-    FlopClient: {
-      createWithKeypair: async () => ({
+  return createPoolWorker({
+    sdk: {
+      FlopClient: { createWithKeypair: async () => ({
         api: {
           genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
           query: {
@@ -2936,380 +2940,294 @@ function makePoolHarness({ openSession, now, onAccountQuery, onDisconnect, journ
           },
         },
         disconnect: async () => { onDisconnect?.(); },
-      }),
+      }) },
+      computeChannel: { LongSession: { open: openSession }, FileSpendJournal: class {}, FlopChainSubmitter: class {} },
     },
-    computeChannel: { LongSession: { open: openSession }, FileSpendJournal: class {}, FlopChainSubmitter: class {} },
-  };
-  return createPoolWorker({
-    sdk: fakeSdk,
-    signer: { address: "5Buyer" },
-    now,
-    shutdownDrainTimeoutMs,
+    signer: { address: "5Buyer" }, now, shutdownDrainTimeoutMs,
     journalFactory: journalFactory ?? (() => ({ owner: "5Buyer" })),
     submitterFactory: submitterFactory ?? (() => ({ waitsForFinality: true, payer: "5Buyer", prepare: async () => ({ send: async () => ({}) }) })),
-    resolveModelIdentity: async (_api, model) => ({
-      requestedSlug: model, registryModel: model, registryVersion: "1",
+    resolveModelIdentity: async (_a, m) => ({
+      requestedSlug: m, registryModel: m, registryVersion: "1",
       modelHash: new Uint8Array(32).fill(0x11), measuredRoot: new Uint8Array(32), decodePolicyHash: new Uint8Array(32), precision: 2,
     }),
   });
 }
 
 const mkTurn = (id, miner, model = "qwen/qwen3-14b", content = "hi") => ({
-  id, op: "turn", requestId: `req-${id}`, miner, endpoint: `https://${miner.toLowerCase()}.example.invalid`,
+  id, op: "turn", requestId: `r-${id}`, miner, endpoint: `https://${miner.toLowerCase()}.example.invalid`,
   model, escrowFlop: 5, maxTokens: 64, chat: { messages: [{ role: "user", content }] },
 });
-const mkOkTurn = (chFill = 0x33, rootFill = 0x44, gN = 10n) => ({
-  channelId: new Uint8Array(32).fill(chFill),
-  receipt: { turnIndex: 0, runningRoot: new Uint8Array(32).fill(rootFill), gN, promptTokens: 4, completionTokens: 2, finishReason: "stop" },
+const mkOkTurn = (ch = 0x33, root = 0x44, gN = 10n) => ({
+  channelId: new Uint8Array(32).fill(ch),
+  receipt: { turnIndex: 0, runningRoot: new Uint8Array(32).fill(root), gN, promptTokens: 4, completionTokens: 2, finishReason: "stop" },
 });
-
 const mkInit = (journalDir, extra = {}) => ({
   id: 1, op: "init", config: { network: "local", rpcUrl: "ws://127.0.0.1:9944", journalDir, maxSessions: 3, ...extra },
 });
+const tick = (ms = 12) => new Promise((r) => setTimeout(r, ms));
 
-test("pool_worker runs turns across distinct slots in parallel while serializing submitter prepare..send via walletSpendMutex", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-concurrent-"));
-  try {
-    let activeSpends = 0, maxActiveSpends = 0, nonceCounter = 0;
-    let activeTurnsCount = 0, maxActiveTurnsCount = 0, failNextReserve = true;
-    const spendEvents = [], spendAEntered = deferred(), spendARelease = deferred();
-    const turnAEntered = deferred(), turnBEntered = deferred();
-
-    const worker = makePoolHarness({
-      onAccountQuery: () => spendEvents.push("checkBalance"),
-      openSession: async (openCfg) => {
-        assert.deepEqual([openCfg.submitter.waitsForFinality, openCfg.submitter.payer, openCfg.beforeSpend], [true, "5Buyer", undefined]);
-        const prepared = await openCfg.submitter.prepare("computeChannel", "openChannel", [openCfg.miner]);
-        if (openCfg.miner === "5AbandonMiner" && failNextReserve) {
-          failNextReserve = false;
-          throw new Error("journal reserve failed before send");
-        }
-        const sent = await prepared.send();
-        return {
-          turn: async (_env, opts) => {
-            maxActiveTurnsCount = Math.max(maxActiveTurnsCount, ++activeTurnsCount);
-            try {
-              if (openCfg.miner === "5M1") { turnAEntered.resolve(); await turnBEntered.promise; }
-              else if (openCfg.miner === "5M2") { turnBEntered.resolve(); await turnAEntered.promise; }
-              opts.onText?.(`reply-${openCfg.miner}`);
-              return { ...mkOkTurn(0x11, 0xa1, 100n), channelId: sent.channelId };
-            } finally {
-              activeTurnsCount -= 1;
-            }
-          },
-          close: async () => {},
-        };
-      },
-      submitterFactory: () => ({
-        get waitsForFinality() { return true; },
-        get payer() { return "5Buyer"; },
-        async prepare(_p, _m, [miner]) {
-          maxActiveSpends = Math.max(maxActiveSpends, ++activeSpends);
-          const n = ++nonceCounter;
-          spendEvents.push(`prepare:${miner}:nonce=${n}`);
-          if (miner === "5M1") { spendAEntered.resolve(); await spendARelease.promise; }
-          return {
-            nonce: n,
-            async send() {
-              spendEvents.push(`send:${miner}:nonce=${n}`);
-              activeSpends -= 1;
-              return { channelId: new Uint8Array(32).fill(n) };
-            },
-          };
-        },
-      }),
-    });
-
-    assert.equal((await worker.handle(mkInit(tmpDir, { maxSessions: 4 }))).ok, true);
-    assert.equal((await worker.handle(mkTurn(90, "5AbandonMiner", "qwen/qwen3-32b-fp8"))).ok, false);
-    activeSpends = 0;
-
-    const pA = worker.handle(mkTurn(2, "5M1", "qwen/qwen3-32b-fp8"));
-    await spendAEntered.promise;
-    const pB = worker.handle(mkTurn(3, "5M2", "qwen/qwen3-32b-fp8"));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(spendEvents.some((e) => e.includes("5M2")), false);
-    spendARelease.resolve();
-
-    const [resA, resB] = await Promise.all([pA, pB]);
-    assert.deepEqual([resA.ok, resB.ok, resA.reply, resB.reply, maxActiveSpends, maxActiveTurnsCount], [true, true, "reply-5M1", "reply-5M2", 1, 2]);
-    assert.ok(spendEvents.findIndex((e) => e.startsWith("prepare:5M2:")) > spendEvents.findIndex((e) => e.startsWith("send:5M1:")));
-    await worker.handle({ id: 99, op: "shutdown" });
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("pool_worker cancelTurn aborts targetId only and unlinks >256 queued slot waiters without spending", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-cancel-isolation-"));
-  try {
-    const slotAStarted = deferred(), slotBStarted = deferred(), releaseSlotB = deferred();
-    let slotAAborted = false, slotBAborted = false, queuedTurnsExecuted = 0, queuedSpends = 0;
-    const worker = makePoolHarness({
-      submitterFactory: () => ({
-        waitsForFinality: true, payer: "5Buyer",
-        async prepare(_p, _m, [miner]) {
-          if (String(miner).startsWith("5Queued")) queuedSpends += 1;
-          return { send: async () => ({}) };
-        },
-      }),
-      openSession: async (openCfg) => ({
-        turn: async (env, opts) => {
-          const sig = openCfg.turnSignal;
-          assert.ok(sig instanceof AbortSignal);
-          if (String(env.messages?.[0]?.content).startsWith("q-")) queuedTurnsExecuted += 1;
-          if (openCfg.miner === "5SlotA") {
-            slotAStarted.resolve();
-            return await new Promise((_res, rej) => sig.addEventListener("abort", () => { slotAAborted = true; rej(new Error("turn aborted")); }, { once: true }));
-          }
-          slotBStarted.resolve();
-          sig.addEventListener("abort", () => { slotBAborted = true; }, { once: true });
-          await releaseSlotB.promise;
-          opts.onText?.("slotB-ok");
-          return mkOkTurn(0xbb, 0xcc, 50n);
+test("pool_worker parallel distinct-slot turns + serialized walletSpendMutex", () => withTmp(async (tmpDir) => {
+  let activeSpends = 0, maxSpends = 0, nonce = 0, activeTurns = 0, maxTurns = 0, failOnce = true;
+  const events = [], sAIn = deferred(), sARel = deferred(), tAIn = deferred(), tBIn = deferred();
+  const w = makePoolHarness({
+    onAccountQuery: () => events.push("bal"),
+    openSession: async (c) => {
+      assert.deepEqual([c.submitter.waitsForFinality, c.submitter.payer, c.beforeSpend], [true, "5Buyer", undefined]);
+      const prep = await c.submitter.prepare("computeChannel", "openChannel", [c.miner]);
+      if (c.miner === "5Abandon" && failOnce) { failOnce = false; throw new Error("reserve fail"); }
+      const sent = await prep.send();
+      return {
+        turn: async (_e, opts) => {
+          maxTurns = Math.max(maxTurns, ++activeTurns);
+          try {
+            if (c.miner === "5M1") { tAIn.resolve(); await tBIn.promise; }
+            else if (c.miner === "5M2") { tBIn.resolve(); await tAIn.promise; }
+            opts.onText?.(`reply-${c.miner}`);
+            return { ...mkOkTurn(0x11, 0xa1, 100n), channelId: sent.channelId };
+          } finally { activeTurns -= 1; }
         },
         close: async () => {},
-      }),
-    });
-
-    await worker.handle(mkInit(tmpDir));
-    const pSlotA = worker.handle(mkTurn(101, "5SlotA", "qwen/qwen3-14b", "a"));
-    const pSlotB = worker.handle(mkTurn(102, "5SlotB", "qwen/qwen3-8b", "b"));
-    await Promise.all([slotAStarted.promise, slotBStarted.promise]);
-
-    const waiterPromises = Array.from({ length: 300 }, (_, i) => {
-      worker.markQueued(1000 + i);
-      return worker.handle(mkTurn(1000 + i, "5SlotB", "qwen/qwen3-8b", `q-${i}`));
-    });
-    await new Promise((r) => setTimeout(r, 10));
-    for (let i = 0; i < 300; i++) assert.equal(worker.cancelTurn(1000 + i), true);
-    const waiterResults = await Promise.all(waiterPromises);
-    assert.equal(waiterResults.every((r) => !r.ok && r.code === "timeout" && r.preserved_session === true), true);
-
-    assert.equal(worker.cancelTurn(101), true);
-    const resA = await pSlotA;
-    assert.deepEqual([resA.ok, resA.code, resA.session_closed, slotAAborted, slotBAborted], [false, "timeout", true, true, false]);
-    releaseSlotB.resolve();
-    const resB = await pSlotB;
-    await new Promise((r) => setTimeout(r, 10));
-    assert.deepEqual([resB.ok, resB.reply, resB.pool_active_sessions, queuedTurnsExecuted, queuedSpends], [true, "slotB-ok", 1, 0, 0]);
-    await worker.handle({ id: 103, op: "shutdown" });
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("pool_worker skips busy LRU slots, allows cold open with spare capacity during slow close, and enforces maxSessions", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-busy-evict-"));
-  try {
-    let clock = 10_000, liveChannels = 0, maxLiveChannels = 0, blockReapClose = false;
-    const closedMiners = [], slotAInTurn = deferred(), releaseSlotA = deferred();
-    const slotCInTurn = deferred(), releaseSlotC = deferred(), reapCloseEntered = deferred(), releaseReapClose = deferred();
-
-    const worker = makePoolHarness({
-      now: () => clock,
-      openSession: async (openCfg) => {
-        maxLiveChannels = Math.max(maxLiveChannels, ++liveChannels);
-        return {
-          turn: async (env, opts) => {
-            const prompt = env.messages?.[0]?.content;
-            if (openCfg.miner === "5BusyA" && prompt === "hold") { slotAInTurn.resolve(); await releaseSlotA.promise; }
-            else if (openCfg.miner === "5BusyC" && prompt === "hold") { slotCInTurn.resolve(); await releaseSlotC.promise; }
-            opts.onText?.(`ok-${openCfg.miner}`);
-            return mkOkTurn();
-          },
-          close: async () => {
-            if (blockReapClose && openCfg.miner === "5BusyA") { reapCloseEntered.resolve(); await releaseReapClose.promise; }
-            liveChannels -= 1;
-            closedMiners.push(openCfg.miner);
-          },
-        };
+      };
+    },
+    submitterFactory: () => ({
+      get waitsForFinality() { return true; },
+      get payer() { return "5Buyer"; },
+      async prepare(_p, _m, [miner]) {
+        maxSpends = Math.max(maxSpends, ++activeSpends);
+        const n = ++nonce;
+        events.push(`prep:${miner}:${n}`);
+        if (miner === "5M1") { sAIn.resolve(); await sARel.promise; }
+        return { nonce: n, async send() { events.push(`send:${miner}:${n}`); activeSpends -= 1; return { channelId: new Uint8Array(32).fill(n) }; } };
       },
-    });
+    }),
+  });
+  assert.equal((await w.handle(mkInit(tmpDir, { maxSessions: 4 }))).ok, true);
+  assert.equal((await w.handle(mkTurn(90, "5Abandon", "qwen/qwen3-32b-fp8"))).ok, false);
+  activeSpends = 0;
+  const pA = w.handle(mkTurn(2, "5M1", "qwen/qwen3-32b-fp8"));
+  await sAIn.promise;
+  const pB = w.handle(mkTurn(3, "5M2", "qwen/qwen3-32b-fp8"));
+  await tick();
+  assert.equal(events.some((e) => e.includes("5M2")), false);
+  sARel.resolve();
+  const [rA, rB] = await Promise.all([pA, pB]);
+  assert.deepEqual([rA.ok, rB.ok, rA.reply, rB.reply, maxSpends, maxTurns], [true, true, "reply-5M1", "reply-5M2", 1, 2]);
+  assert.ok(events.findIndex((e) => e.startsWith("prep:5M2:")) > events.findIndex((e) => e.startsWith("send:5M1:")));
+  await w.handle({ id: 99, op: "shutdown" });
+}));
 
-    await worker.handle(mkInit(tmpDir, { maxSessions: 2, idleTtlSeconds: 60 }));
-    assert.equal((await worker.handle(mkTurn(2, "5BusyA", "qwen/qwen3-14b", "warm"))).ok, true);
-    clock = 20_000;
-    assert.equal((await worker.handle(mkTurn(3, "5IdleB", "qwen/qwen3-14b", "warm"))).ok, true);
-
-    const holdA = worker.handle(mkTurn(4, "5BusyA", "qwen/qwen3-14b", "hold"));
-    await slotAInTurn.promise;
-    clock = 30_000;
-    const holdC = worker.handle(mkTurn(5, "5BusyC", "qwen/qwen3-14b", "hold"));
-    await slotCInTurn.promise;
-    assert.deepEqual(closedMiners, ["5IdleB"]);
-
-    const busyRes = await worker.handle(mkTurn(6, "5ExtraD", "qwen/qwen3-14b", "try"));
-    assert.deepEqual([busyRes.ok, busyRes.code, busyRes.failoverMiner, busyRes.pool_active_sessions], [false, "server_busy", false, 2]);
-    releaseSlotA.resolve();
-    releaseSlotC.resolve();
-    await Promise.all([holdA, holdC]);
-
-    await worker.handle({ id: 61, op: "evict", miner: "5BusyC", model: "qwen/qwen3-14b" });
-    blockReapClose = true;
-    clock += 100_000;
-    const resE = await worker.handle(mkTurn(8, "5FreshE", "qwen/qwen3-14b", "ok"));
-    await reapCloseEntered.promise;
-    assert.equal(resE.ok, true);
-    let openFDone = false;
-    const openF = worker.handle(mkTurn(9, "5FreshF", "qwen/qwen3-14b", "ok")).then((r) => { openFDone = true; return r; });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.deepEqual([openFDone, maxLiveChannels], [false, 2]);
-    releaseReapClose.resolve();
-    assert.deepEqual([(await openF).ok, maxLiveChannels], [true, 2]);
-    await worker.handle({ id: 10, op: "shutdown" });
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("pool_worker hardens spend cancel/unwind, slow journal nonce safety, victim close serialization, and bounded shutdown", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-stuck-shutdown-"));
-  try {
-    const hungTurnStarted = deferred(), cleanupHungTurn = deferred();
-    const lateOpenEntered = deferred(), releaseLateOpen = deferred();
-    const slowCloseEntered = deferred(), releaseSlowClose = deferred();
-    const topUpCloseEntered = deferred(), releaseTopUpClose = deferred();
-    const holdSpendAEntered = deferred(), releaseHoldSpendA = deferred();
-    let sawShutdownAbort = false, closedCount = 0, hungMinerClosed = false;
-    let canceledWhileWaitingPrepared = false, disconnected = false, abandonCanceled = false;
-    let failReserveOnce = true, leakedPrepared = null, onChainAccountNonce = 0, clock = 1_000;
-    const committedNonces = [], slotEvents = [];
-
-    const worker = makePoolHarness({
-      now: () => clock,
-      shutdownDrainTimeoutMs: 40,
-      onDisconnect: () => { disconnected = true; },
-      openSession: async (openCfg) => {
-        if (openCfg.miner === "5DoublePrep") {
-          await openCfg.submitter.prepare("computeChannel", "openChannel", ["first"]);
-          await openCfg.submitter.prepare("computeChannel", "openChannel", ["second"]);
-        }
-        if (openCfg.miner === "5LateOpen") {
-          lateOpenEntered.resolve();
-          await releaseLateOpen.promise;
-          return { turn: async () => mkOkTurn(0x99), close: async () => { closedCount += 1; } };
-        }
-        if (openCfg.miner === "5ReopenSlot") slotEvents.push("open:5ReopenSlot");
-        const prepared = await openCfg.submitter.prepare("computeChannel", "openChannel", [openCfg.miner]);
-        if (openCfg.miner === "5AbandonHook" && failReserveOnce) leakedPrepared = prepared;
-        await openCfg.journal.reserve({ miner: openCfg.miner }, 100n);
-        await prepared.send();
-        return {
-          turn: async (env, opts) => {
-            const c = env.messages?.[0]?.content;
-            if (c === "topup-fail") {
-              await openCfg.submitter.prepare("computeChannel", "topUpEscrow", [openCfg.miner]);
-              throw new Error("mid-turn topUpEscrow reserve failed before send");
-            }
-            if (c !== "hang") { opts.onText?.("ok"); return mkOkTurn(0x55, 0x66, 1n); }
-            openCfg.turnSignal?.addEventListener("abort", () => { sawShutdownAbort = true; }, { once: true });
-            hungTurnStarted.resolve();
-            return await cleanupHungTurn.promise;
-          },
-          close: async () => {
-            if (openCfg.miner === "5HungMiner") hungMinerClosed = true;
-            if (openCfg.miner === "5TopUpSlot") { topUpCloseEntered.resolve(); await releaseTopUpClose.promise; }
-            if (openCfg.miner === "5ReopenSlot") {
-              slotEvents.push("close-start:5ReopenSlot");
-              slowCloseEntered.resolve();
-              await releaseSlowClose.promise;
-              slotEvents.push("close-end:5ReopenSlot");
-            }
-            closedCount += 1;
-          },
-        };
+test("pool_worker cancelTurn isolation + >256 queued waiter unlinking", () => withTmp(async (tmpDir) => {
+  const aIn = deferred(), bIn = deferred(), bRel = deferred();
+  let aAborted = false, bAborted = false, qTurns = 0, qSpends = 0;
+  const w = makePoolHarness({
+    submitterFactory: () => ({
+      waitsForFinality: true, payer: "5Buyer",
+      async prepare(_p, _m, [miner]) { if (String(miner).startsWith("5Q")) qSpends += 1; return { send: async () => ({}) }; },
+    }),
+    openSession: async (c) => ({
+      turn: async (env, opts) => {
+        const sig = c.turnSignal;
+        assert.ok(sig instanceof AbortSignal);
+        if (String(env.messages?.[0]?.content).startsWith("q-")) qTurns += 1;
+        if (c.miner === "5A") { aIn.resolve(); return await new Promise((_r, j) => sig.addEventListener("abort", () => { aAborted = true; j(new Error("aborted")); }, { once: true })); }
+        bIn.resolve();
+        sig.addEventListener("abort", () => { bAborted = true; }, { once: true });
+        await bRel.promise;
+        opts.onText?.("b-ok");
+        return mkOkTurn(0xbb, 0xcc, 50n);
       },
-      journalFactory: () => ({
-        owner: "5Buyer",
-        async reserve(entry) {
-          if (entry.miner === "5AbandonHook" && failReserveOnce) { failReserveOnce = false; throw new Error("journal reserve disk failure"); }
-          if (entry.miner === "5SlowJournalA") await new Promise((r) => setTimeout(r, 35));
+      close: async () => {},
+    }),
+  });
+  await w.handle(mkInit(tmpDir));
+  const pA = w.handle(mkTurn(101, "5A", "qwen/qwen3-14b", "a")), pB = w.handle(mkTurn(102, "5B", "qwen/qwen3-8b", "b"));
+  await Promise.all([aIn.promise, bIn.promise]);
+  const waiters = Array.from({ length: 300 }, (_, i) => { w.markQueued(1000 + i); return w.handle(mkTurn(1000 + i, "5B", "qwen/qwen3-8b", `q-${i}`)); });
+  await tick();
+  for (let i = 0; i < 300; i++) assert.equal(w.cancelTurn(1000 + i), true);
+  assert.equal((await Promise.all(waiters)).every((r) => !r.ok && r.code === "timeout" && r.preserved_session === true), true);
+  assert.equal(w.cancelTurn(101), true);
+  const rA = await pA;
+  assert.deepEqual([rA.ok, rA.code, rA.session_closed, aAborted, bAborted], [false, "timeout", true, true, false]);
+  bRel.resolve();
+  const rB = await pB;
+  await tick();
+  assert.deepEqual([rB.ok, rB.reply, rB.pool_active_sessions, qTurns, qSpends], [true, "b-ok", 1, 0, 0]);
+  await w.handle({ id: 103, op: "shutdown" });
+}));
+
+test("pool_worker busy LRU, maxSessions/maxConcurrency, and abortable reserveSlotForOpen", () => withTmp(async (tmpDir) => {
+  let clock = 10_000, live = 0, maxLive = 0, blockReap = false;
+  const closed = [], aIn = deferred(), aRel = deferred(), cIn = deferred(), cRel = deferred(), reapIn = deferred(), reapRel = deferred();
+  const w = makePoolHarness({
+    now: () => clock,
+    openSession: async (c) => {
+      maxLive = Math.max(maxLive, ++live);
+      return {
+        turn: async (env, opts) => {
+          const p = env.messages?.[0]?.content;
+          if (c.miner === "5A" && p === "hold") { aIn.resolve(); await aRel.promise; }
+          else if (c.miner === "5C" && p === "hold") { cIn.resolve(); await cRel.promise; }
+          opts.onText?.(`ok-${c.miner}`);
+          return mkOkTurn();
         },
-      }),
-      submitterFactory: () => ({
-        waitsForFinality: true, payer: "5Buyer",
-        async prepare(_p, _m, args) {
-          const tag = args?.[0], readNonce = onChainAccountNonce;
-          if (tag === "5CancelWaitOpen") canceledWhileWaitingPrepared = true;
-          if (tag === "5HoldSpendLockA") { holdSpendAEntered.resolve(); await releaseHoldSpendA.promise; }
-          return {
-            nonce: readNonce,
-            cancel() { abandonCanceled = true; },
-            async send() {
-              assert.equal(readNonce, onChainAccountNonce);
-              committedNonces.push(readNonce);
-              onChainAccountNonce += 1;
-              return {};
-            },
-          };
+        close: async () => {
+          if (blockReap && c.miner === "5A") { reapIn.resolve(); await reapRel.promise; }
+          live -= 1;
+          closed.push(c.miner);
         },
-      }),
-    });
+      };
+    },
+  });
+  await w.handle(mkInit(tmpDir, { maxSessions: 2, idleTtlSeconds: 60 }));
+  assert.equal((await w.handle(mkTurn(2, "5A"))).ok, true);
+  clock = 20_000;
+  assert.equal((await w.handle(mkTurn(3, "5B"))).ok, true);
+  const hA = w.handle(mkTurn(4, "5A", undefined, "hold"));
+  await aIn.promise;
+  clock = 30_000;
+  const hC = w.handle(mkTurn(5, "5C", undefined, "hold"));
+  await cIn.promise;
+  assert.deepEqual(closed, ["5B"]);
+  const busy = await w.handle(mkTurn(6, "5D"));
+  assert.deepEqual([busy.ok, busy.code, busy.failoverMiner, busy.pool_active_sessions], [false, "server_busy", false, 2]);
+  aRel.resolve(); cRel.resolve();
+  await Promise.all([hA, hC]);
 
-    assert.equal((await worker.handle(mkInit(tmpDir, { maxSessions: 4, idleTtlSeconds: 10 }))).ok, true);
-    assert.equal((await worker.handle(mkTurn(2, "5AbandonHook"))).ok, false);
-    assert.equal(abandonCanceled, true);
-    await assert.rejects(() => leakedPrepared.send(), /aborted before send/);
-    assert.equal((await worker.handle(mkTurn(29, "5DoublePrep"))).ok, false);
-    assert.equal(onChainAccountNonce, 0);
+  await w.handle({ id: 61, op: "evict", miner: "5C", model: "qwen/qwen3-14b" });
+  blockReap = true; clock += 100_000;
+  assert.equal((await w.handle(mkTurn(8, "5E"))).ok, true);
+  await reapIn.promise;
+  const cCold = w.handle(mkTurn(81, "5CancelT"));
+  const cPre = w.handle({ id: 82, op: "prewarm", miner: "5CancelP", endpoint: "https://p.example.invalid", model: "qwen/qwen3-14b", escrowFlop: 5 });
+  await tick();
+  assert.deepEqual([w.cancelTurn(81), w.cancelTurn(82)], [true, true]);
+  assert.deepEqual([(await cCold).code, (await cPre).code, closed.includes("5E")], ["timeout", "timeout", false]);
+  let fDone = false;
+  const openF = w.handle(mkTurn(9, "5F")).then((r) => { fDone = true; return r; });
+  await tick();
+  assert.deepEqual([fDone, maxLive], [false, 2]);
+  reapRel.resolve();
+  assert.deepEqual([(await openF).ok, maxLive, closed.includes("5E")], [true, 2, false]);
+  await w.handle({ id: 10, op: "shutdown" });
 
-    assert.equal((await worker.handle(mkTurn(290, "5TopUpSlot", "qwen/qwen3-14b", "warm-topup"))).ok, true);
-    const nonceBase = onChainAccountNonce;
-    const topUpFail = worker.handle(mkTurn(291, "5TopUpSlot", "qwen/qwen3-14b", "topup-fail"));
-    await topUpCloseEntered.promise;
-    assert.equal((await worker.handle(mkTurn(292, "5ParallelDuringClose", "qwen/qwen3-8b", "ok"))).ok, true);
-    assert.equal(onChainAccountNonce, nonceBase + 1);
-    releaseTopUpClose.resolve();
-    assert.equal((await topUpFail).ok, false);
-    await worker.handle({ id: 293, op: "evict", miner: "5ParallelDuringClose", model: "qwen/qwen3-8b" });
+  const uIn = deferred(), uRel = deferred();
+  let off = 0, maxOff = 0;
+  const cw = makePoolHarness({
+    openSession: async (c) => ({
+      turn: async (_e, opts) => {
+        maxOff = Math.max(maxOff, ++off);
+        try { if (c.miner === "5Slow") { uIn.resolve(); await uRel.promise; } opts.onText?.("ok"); return mkOkTurn(); }
+        finally { off -= 1; }
+      },
+      close: async () => {},
+    }),
+  });
+  await cw.handle(mkInit(tmpDir, { maxSessions: 2, maxConcurrency: 1 }));
+  assert.equal((await cw.handle(mkTurn(20, "5Spare"))).ok, true);
+  const slowP = cw.handle(mkTurn(21, "5Slow"));
+  await uIn.promise;
+  assert.equal(cw.cancelTurn(21), true);
+  const nextP = cw.handle(mkTurn(22, "5Spare"));
+  await tick();
+  assert.equal(maxOff, 1);
+  uRel.resolve(); await slowP;
+  assert.deepEqual([(await nextP).ok, maxOff], [true, 1]);
+  await cw.handle({ id: 23, op: "shutdown" });
+}));
 
-    const holdLock = worker.handle(mkTurn(294, "5HoldSpendLockA"));
-    await holdSpendAEntered.promise;
-    const cancelWait = worker.handle(mkTurn(295, "5CancelWaitOpen", "qwen/qwen3-8b"));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(worker.cancelTurn(295), true);
-    releaseHoldSpendA.resolve();
-    const [holdRes, cancelRes] = await Promise.all([holdLock, cancelWait]);
-    assert.deepEqual([holdRes.ok, cancelRes.ok, cancelRes.code, canceledWhileWaitingPrepared], [true, false, "timeout", false]);
-    await worker.handle({ id: 296, op: "evict", miner: "5HoldSpendLockA", model: "qwen/qwen3-14b" });
-    onChainAccountNonce = 0;
-    committedNonces.length = 0;
+test("pool_worker spend cancel/unwind, slow journal nonces, victim close lock, and bounded shutdown", () => withTmp(async (tmpDir) => {
+  const hIn = deferred(), hEnd = deferred(), lIn = deferred(), lRel = deferred(), scIn = deferred(), scRel = deferred();
+  const tuIn = deferred(), tuRel = deferred(), hsIn = deferred(), hsRel = deferred();
+  let sawAbort = false, closes = 0, hungClosed = false, waitPrepped = false, disc = false, abHook = false;
+  let failOnce = true, leaked = null, nonce = 0, clock = 1_000;
+  const nonces = [], evs = [];
+  const w = makePoolHarness({
+    now: () => clock, shutdownDrainTimeoutMs: 40, onDisconnect: () => { disc = true; },
+    openSession: async (c) => {
+      if (c.miner === "5Dbl") { await c.submitter.prepare("a", "b", ["1"]); await c.submitter.prepare("a", "b", ["2"]); }
+      if (c.miner === "5Late") { lIn.resolve(); await lRel.promise; return { turn: async () => mkOkTurn(0x99), close: async () => { closes += 1; } }; }
+      if (c.miner === "5Reop") evs.push("open");
+      const prep = await c.submitter.prepare("a", "b", [c.miner]);
+      if (c.miner === "5AbHook" && failOnce) leaked = prep;
+      await c.journal.reserve({ miner: c.miner }, 100n);
+      await prep.send();
+      return {
+        turn: async (env, opts) => {
+          const m = env.messages?.[0]?.content;
+          if (m === "tu-fail") { await c.submitter.prepare("a", "topUpEscrow", [c.miner]); throw new Error("topup fail"); }
+          if (m !== "hang") { opts.onText?.("ok"); return mkOkTurn(0x55, 0x66, 1n); }
+          c.turnSignal?.addEventListener("abort", () => { sawAbort = true; }, { once: true });
+          hIn.resolve(); return await hEnd.promise;
+        },
+        close: async () => {
+          if (c.miner === "5Hung") hungClosed = true;
+          if (c.miner === "5TU") { tuIn.resolve(); await tuRel.promise; }
+          if (c.miner === "5Reop") { evs.push("c0"); scIn.resolve(); await scRel.promise; evs.push("c1"); }
+          closes += 1;
+        },
+      };
+    },
+    journalFactory: () => ({ owner: "5Buyer", async reserve(e) {
+      if (e.miner === "5AbHook" && failOnce) { failOnce = false; throw new Error("disk fail"); }
+      if (e.miner === "5SlowJ") await tick(30);
+    } }),
+    submitterFactory: () => ({ waitsForFinality: true, payer: "5Buyer", async prepare(_p, _m, [tag]) {
+      const n = nonce;
+      if (tag === "5CW") waitPrepped = true;
+      if (tag === "5HS") { hsIn.resolve(); await hsRel.promise; }
+      return { nonce: n, cancel() { abHook = true; }, async send() { assert.equal(n, nonce); nonces.push(n); nonce += 1; return {}; } };
+    } }),
+  });
 
-    const [slowA, fastB] = await Promise.all([
-      worker.handle(mkTurn(20, "5SlowJournalA", "qwen/qwen3-14b", "a")),
-      worker.handle(mkTurn(21, "5FastJournalB", "qwen/qwen3-8b", "b")),
-    ]);
-    assert.deepEqual([slowA.ok, fastB.ok, committedNonces], [true, true, [0, 1]]);
+  assert.equal((await w.handle(mkInit(tmpDir, { maxSessions: 4, idleTtlSeconds: 10 }))).ok, true);
+  assert.equal((await w.handle(mkTurn(2, "5AbHook"))).ok, false);
+  assert.equal(abHook, true);
+  await assert.rejects(() => leaked.send(), /aborted before send/);
+  assert.deepEqual([(await w.handle(mkTurn(29, "5Dbl"))).ok, nonce], [false, 0]);
 
-    assert.equal((await worker.handle(mkTurn(30, "5ReopenSlot", "qwen/qwen3-32b-fp8", "first"))).ok, true);
-    clock += 20_000;
-    const statusReap = worker.handle({ id: 31, op: "status" });
-    await slowCloseEntered.promise;
-    const reopenPromise = worker.handle(mkTurn(32, "5ReopenSlot", "qwen/qwen3-32b-fp8", "second"));
-    await new Promise((r) => setTimeout(r, 15));
-    assert.deepEqual(slotEvents, ["open:5ReopenSlot", "close-start:5ReopenSlot"]);
-    releaseSlowClose.resolve();
-    const [, reopenRes] = await Promise.all([statusReap, reopenPromise]);
-    assert.equal(reopenRes.ok, true);
-    assert.deepEqual(slotEvents, ["open:5ReopenSlot", "close-start:5ReopenSlot", "close-end:5ReopenSlot", "open:5ReopenSlot"]);
+  assert.equal((await w.handle(mkTurn(290, "5TU"))).ok, true);
+  const nb = nonce, tuFail = w.handle(mkTurn(291, "5TU", "qwen/qwen3-14b", "tu-fail"));
+  await tuIn.promise;
+  assert.deepEqual([(await w.handle(mkTurn(292, "5Par", "qwen/qwen3-8b"))).ok, nonce], [true, nb + 1]);
+  tuRel.resolve();
+  assert.equal((await tuFail).ok, false);
+  await w.handle({ id: 293, op: "evict", miner: "5Par", model: "qwen/qwen3-8b" });
 
-    void worker.handle(mkTurn(3, "5HungMiner", "qwen/qwen3-14b", "hang"));
-    const lateOpenPromise = worker.handle(mkTurn(33, "5LateOpen", "qwen/qwen3-8b", "late"));
-    await Promise.all([hungTurnStarted.promise, lateOpenEntered.promise]);
-    assert.equal((await worker.handle({ id: 4, op: "init", config: {} })).ok, true);
+  const hLock = w.handle(mkTurn(294, "5HS"));
+  await hsIn.promise;
+  const cWait = w.handle(mkTurn(295, "5CW", "qwen/qwen3-8b"));
+  await tick();
+  assert.equal(w.cancelTurn(295), true);
+  hsRel.resolve();
+  const [hRes, cRes] = await Promise.all([hLock, cWait]);
+  assert.deepEqual([hRes.ok, cRes.ok, cRes.code, waitPrepped], [true, false, "timeout", false]);
+  await w.handle({ id: 296, op: "evict", miner: "5HS", model: "qwen/qwen3-14b" });
+  nonce = 0; nonces.length = 0;
 
-    const t0 = Date.now(), sd = await worker.handle({ id: 5, op: "shutdown" });
-    assert.ok(Date.now() - t0 < 1000);
-    assert.deepEqual([sd.ok, sd.pool_active_sessions, sawShutdownAbort, hungMinerClosed, disconnected], [true, 0, true, false, true]);
-    assert.ok(closedCount >= 3);
+  const [sA, fB] = await Promise.all([w.handle(mkTurn(20, "5SlowJ")), w.handle(mkTurn(21, "5FastJ", "qwen/qwen3-8b"))]);
+  assert.deepEqual([sA.ok, fB.ok, nonces], [true, true, [0, 1]]);
 
-    const closedBefore = closedCount;
-    releaseLateOpen.resolve();
-    assert.equal((await lateOpenPromise).ok, false);
-    assert.deepEqual([worker.getActiveSessions(), closedCount], [0, closedBefore + 1]);
-    cleanupHungTurn.reject(new Error("cleanup after shutdown test"));
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
+  assert.equal((await w.handle(mkTurn(30, "5Reop", "qwen/qwen3-32b-fp8"))).ok, true);
+  clock += 20_000;
+  const stReap = w.handle({ id: 31, op: "status" });
+  await scIn.promise;
+  const reop = w.handle(mkTurn(32, "5Reop", "qwen/qwen3-32b-fp8"));
+  await tick();
+  assert.deepEqual(evs, ["open", "c0"]);
+  scRel.resolve();
+  const [, reopRes] = await Promise.all([stReap, reop]);
+  assert.deepEqual([reopRes.ok, evs], [true, ["open", "c0", "c1", "open"]]);
+
+  void w.handle(mkTurn(3, "5Hung", "qwen/qwen3-14b", "hang"));
+  const lateP = w.handle(mkTurn(33, "5Late", "qwen/qwen3-8b", "late"));
+  await Promise.all([hIn.promise, lIn.promise]);
+  assert.equal((await w.handle({ id: 4, op: "init", config: {} })).ok, true);
+  const t0 = Date.now(), sd = await w.handle({ id: 5, op: "shutdown" });
+  assert.ok(Date.now() - t0 < 1000 && closes >= 3);
+  assert.deepEqual([sd.ok, sd.pool_active_sessions, sawAbort, hungClosed, disc], [true, 0, true, false, true]);
+  const cb = closes;
+  lRel.resolve();
+  assert.deepEqual([(await lateP).ok, w.getActiveSessions(), closes], [false, 0, cb + 1]);
+  hEnd.reject(new Error("cleanup"));
+}));

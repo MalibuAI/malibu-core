@@ -416,13 +416,14 @@ function defaultWorstCaseTurnGn(envelope, encodeEnvelope) {
  */
 export function createPoolWorker(deps = {}) {
   const now = deps.now ?? (() => Date.now());
-  const sessions = new Map(); // key -> { key, model, miner, endpoint, session, turns, maxTurns, inUse, createdAt, lastUsedAt, signalHolder }
+  const sessions = new Map(); // key -> { key, model, miner, endpoint, session, turns, createdAt, lastUsedAt, signalHolder }
   const walletSpendMutex = createMutex();
-  const slotQueues = new Map(); // key -> { locked: boolean, waiters: Set<waiter> }
-  const openingSlots = new Set(); // keys currently reserved for channel open
-  const closingSlots = new Map(); // key -> settled Promise of in-flight channel close
-  const activeTurns = new Map(); // msg.id -> AbortController
-  const inFlightOps = new Set(); // active turn/prewarm/evict/status Promises
+  const slotQueues = new Map(); // key -> { active: number, waiters: Set<waiter> }
+  const openingSlots = new Set();
+  const closingSlots = new Map();
+  const activeTurns = new Map();
+  const inFlightOps = new Set();
+  let concSem = { active: 0, waiters: new Set() };
   let initialized = false;
   let shuttingDownWorker = false;
   let client = null;
@@ -435,7 +436,7 @@ export function createPoolWorker(deps = {}) {
 
   function isSlotBusy(key) {
     const q = slotQueues.get(key);
-    return Boolean((q && (q.locked || q.waiters.size > 0)) || (sessions.get(key)?.inUse ?? 0) > 0);
+    return Boolean((q && (q.active > 0 || q.waiters.size > 0)) || (sessions.get(key)?.inUse ?? 0) > 0);
   }
 
   function abortError(message, preservedSession = false) {
@@ -446,6 +447,60 @@ export function createPoolWorker(deps = {}) {
 
   function throwIfAborted(signal, message, preservedSession = false) {
     if (signal?.aborted) throw abortError(message, preservedSession);
+  }
+
+  function raceAbort(promise, signal, message) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(abortError(message));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(abortError(message));
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+        (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+      );
+    });
+  }
+
+  function acquireSem(sem, limit, signal, onEmpty) {
+    if (signal?.aborted) return Promise.reject(abortError("turn canceled while queued", true));
+    const mkRel = () => {
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        const next = sem.waiters.values().next().value;
+        if (next) {
+          sem.waiters.delete(next);
+          next.grant();
+        } else {
+          sem.active = Math.max(0, sem.active - 1);
+          if (sem.active === 0 && sem.waiters.size === 0) onEmpty?.();
+        }
+      };
+    };
+    if (sem.active < limit) {
+      sem.active += 1;
+      return Promise.resolve(mkRel());
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        grant() {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+          resolve(mkRel());
+        },
+      };
+      const onAbort = signal
+        ? () => {
+            if (sem.waiters.delete(waiter)) {
+              if (sem.active === 0 && sem.waiters.size === 0) onEmpty?.();
+              reject(abortError("turn canceled while queued", true));
+            }
+          }
+        : null;
+      sem.waiters.add(waiter);
+      if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   function acquireOpController(id) {
@@ -467,50 +522,21 @@ export function createPoolWorker(deps = {}) {
     }
   }
 
-  function withSlotLock(key, fn, signal) {
-    if (signal?.aborted) return Promise.reject(abortError("turn canceled while queued on slot", true));
+  async function withSlotLock(key, fn, signal) {
     let state = slotQueues.get(key);
     if (!state) {
-      state = { locked: false, waiters: new Set() };
+      state = { active: 0, waiters: new Set() };
       slotQueues.set(key, state);
     }
-    const runLocked = async () => {
-      try {
-        throwIfAborted(signal, "turn canceled before slot execution", true);
-        return await fn();
-      } finally {
-        const next = state.waiters.values().next().value;
-        if (next) {
-          state.waiters.delete(next);
-          next.grant();
-        } else {
-          state.locked = false;
-          slotQueues.delete(key);
-        }
-      }
-    };
-    if (!state.locked) {
-      state.locked = true;
-      return runLocked();
-    }
-    return new Promise((resolve, reject) => {
-      const waiter = {
-        grant() {
-          if (onAbort) signal.removeEventListener("abort", onAbort);
-          runLocked().then(resolve, reject);
-        },
-      };
-      const onAbort = signal
-        ? () => {
-            if (state.waiters.delete(waiter)) {
-              if (!state.locked && state.waiters.size === 0) slotQueues.delete(key);
-              reject(abortError("turn canceled while queued on slot", true));
-            }
-          }
-        : null;
-      state.waiters.add(waiter);
-      if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
+    const rel = await acquireSem(state, 1, signal, () => {
+      if (slotQueues.get(key) === state) slotQueues.delete(key);
     });
+    try {
+      throwIfAborted(signal, "turn canceled before slot execution", true);
+      return await fn();
+    } finally {
+      rel();
+    }
   }
 
   function activeSessionList() {
@@ -570,11 +596,13 @@ export function createPoolWorker(deps = {}) {
     }
   }
 
-  async function reserveSlotForOpen(openingKey) {
+  async function reserveSlotForOpen(openingKey, signal) {
+    throwIfAborted(signal, "canceled before reserving session slot");
     if (sessions.has(openingKey) || openingSlots.has(openingKey)) return;
     while (closingSlots.size > 0 && sessions.size + openingSlots.size + closingSlots.size >= cfg.maxSessions) {
-      await Promise.race([...closingSlots.values()]);
+      await raceAbort(Promise.race([...closingSlots.values()]), signal, "canceled while waiting for closing slot");
     }
+    throwIfAborted(signal, "canceled before evicting idle session");
     const needed = sessions.size + openingSlots.size + closingSlots.size - cfg.maxSessions + 1;
     if (needed > 0) {
       const idleEntries = [...sessions.entries()].filter(([k]) => !isSlotBusy(k));
@@ -582,13 +610,14 @@ export function createPoolWorker(deps = {}) {
         throw new PoolStopError("server_busy", "all pooled FLOP session slots are busy", false);
       }
       idleEntries.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+      throwIfAborted(signal, "canceled before evicting idle session");
       const closePromises = idleEntries.slice(0, needed).map(([vk, ve]) => {
         sessions.delete(vk);
         return closeDetachedWithSlotLock(vk, ve);
       });
       openingSlots.add(openingKey);
       try {
-        await Promise.all(closePromises);
+        await raceAbort(Promise.all(closePromises), signal, "canceled while closing evicted session");
       } catch (err) {
         openingSlots.delete(openingKey);
         throw err;
@@ -651,31 +680,19 @@ export function createPoolWorker(deps = {}) {
       : new cc.FileSpendJournal(slotDir, genesisHex, pair.address, { payersRoot });
 
     const escrowFlop = Number(req.escrowFlop ?? cfg.maxChannelFlop);
-    const signalHolder = { current: signal };
-    const opState = { currentMsgId: req.id ?? null };
+    const signalHolder = { current: signal }, opState = { currentMsgId: req.id ?? null };
     const assertNotCanceled = () => {
-      if (!initialized || shuttingDownWorker) {
-        throw new PoolStopError("unavailable", "pool worker is shutting down", false);
-      }
+      if (!initialized || shuttingDownWorker) throw new PoolStopError("unavailable", "pool worker is shutting down", false);
       const activeId = opState.currentMsgId;
-      if (
-        (activeId !== undefined && activeId !== null && canceledIds.delete(activeId)) ||
-        signalHolder.current?.aborted
-      ) {
+      if ((activeId !== undefined && activeId !== null && canceledIds.delete(activeId)) || signalHolder.current?.aborted) {
         throw new PoolStopError("timeout", "spend canceled before broadcast", true);
       }
     };
 
     // Non-delegate FlopChainSubmitter (waitForFinality=true). Never enable local delegate mode here.
-    // Serialize ONLY on-chain spend preparation + submission across all slots on this buyer wallet.
-    const baseSubmitter = deps.submitterFactory
-      ? deps.submitterFactory(api, pair)
-      : new cc.FlopChainSubmitter(api, pair, true);
+    const baseSubmitter = deps.submitterFactory ? deps.submitterFactory(api, pair) : new cc.FlopChainSubmitter(api, pair, true);
     const { submitter, abortPendingPrepared } = createSerializedSubmitter(
-      baseSubmitter,
-      walletSpendMutex,
-      () => checkBeforeSpend(escrowFlop),
-      assertNotCanceled,
+      baseSubmitter, walletSpendMutex, () => checkBeforeSpend(escrowFlop), assertNotCanceled,
     );
     const journal = wrapJournalWithSpendAbort(baseJournal, abortPendingPrepared);
 
@@ -850,9 +867,31 @@ export function createPoolWorker(deps = {}) {
       maxTurnsPerSession: Math.max(1, Number(c.maxTurnsPerSession ?? 20)),
       maxSessions: Math.max(1, Number(c.maxSessions ?? 3)),
     };
+    const rawConc = Number(c.maxConcurrency);
+    cfg.maxConcurrency =
+      Number.isFinite(rawConc) && rawConc >= 1 ? Math.min(cfg.maxSessions, Math.floor(rawConc)) : cfg.maxSessions;
+    concSem = { active: 0, waiters: new Set() };
     initialized = true;
     shuttingDownWorker = false;
     return { id: msg.id, ok: true, payer: pair.address };
+  }
+
+  async function execEntryTurn(key, entry, msgId, signal, fn) {
+    entry.signalHolder.current = signal;
+    if (entry.opState) entry.opState.currentMsgId = msgId ?? null;
+    entry.inUse = (entry.inUse || 0) + 1;
+    try {
+      return await fn();
+    } catch (err) {
+      entry.abortPendingPrepared?.();
+      await closeEntry(key);
+      throw err;
+    } finally {
+      entry.abortPendingPrepared?.();
+      if (entry.opState) entry.opState.currentMsgId = null;
+      entry.inUse = Math.max(0, (entry.inUse || 1) - 1);
+      entry.signalHolder.current = undefined;
+    }
   }
 
   async function handlePrewarmLocked(msg, key, controller) {
@@ -893,35 +932,21 @@ export function createPoolWorker(deps = {}) {
       }
     }
     try {
-      await reserveSlotForOpen(key);
+      await reserveSlotForOpen(key, signal);
       throwIfAborted(signal, "prewarm canceled before opening session");
       entry = await openPooledSession(msg, signal);
     } finally {
       openingSlots.delete(key);
     }
-    // Match handleTurn: @flop-labs/sdk reads abort state via openCfg.turnSignal -> signalHolder.current.
-    entry.signalHolder.current = signal;
-    if (entry.opState) entry.opState.currentMsgId = msg.id ?? null;
-    entry.inUse = (entry.inUse || 0) + 1;
-    let turnResult;
-    try {
+    const turnResult = await execEntryTurn(key, entry, msg.id, signal, async () => {
       throwIfAborted(signal, "prewarm canceled before warmup turn");
       const warmupChat = sanitizeChatPayload(
         { model: msg.model, messages: [{ role: "user", content: "ok" }], max_tokens: 1, temperature: 0 },
         msg.model,
         1,
       );
-      turnResult = await entry.session.turn(warmupChat, { requestId: `prewarm-${now()}-${msg.id}` });
-    } catch (err) {
-      entry.abortPendingPrepared?.();
-      await closeEntry(key);
-      throw err;
-    } finally {
-      entry.abortPendingPrepared?.();
-      if (entry.opState) entry.opState.currentMsgId = null;
-      entry.inUse = Math.max(0, (entry.inUse || 1) - 1);
-      entry.signalHolder.current = undefined;
-    }
+      return await entry.session.turn(warmupChat, { requestId: `prewarm-${now()}-${msg.id}` });
+    });
     entry.turns += 1;
     entry.lastUsedAt = now();
     let sessionClosed = false;
@@ -942,13 +967,19 @@ export function createPoolWorker(deps = {}) {
 
   async function runSlotOp(msg, checkCfg, fn) {
     const controller = acquireOpController(msg.id);
+    let releaseConc = null;
     try {
       if (!initialized) throw new PoolStopError("unavailable", "pool worker is not initialized", false);
       throwIfAborted(controller.signal, `${msg.op} canceled before execution`, true);
       checkCfg?.();
       const key = sessionKey(msg.model, msg.miner);
+      if (!sessions.has(key) && sessions.size >= cfg.maxSessions && [...sessions.keys()].every((k) => isSlotBusy(k))) {
+        throw new PoolStopError("server_busy", "all pooled FLOP session slots are busy", false);
+      }
+      releaseConc = await acquireSem(concSem, cfg.maxConcurrency ?? 1, controller.signal);
       return await withSlotLock(key, () => fn(msg, key, controller), controller.signal);
     } finally {
+      releaseConc?.();
       releaseOpController(msg.id, controller);
     }
   }
@@ -985,7 +1016,7 @@ export function createPoolWorker(deps = {}) {
     } else {
       startReapExpired();
       try {
-        await reserveSlotForOpen(key);
+        await reserveSlotForOpen(key, signal);
         throwIfAborted(signal, "turn canceled before opening session");
         entry = await openPooledSession(msg, signal);
       } finally {
@@ -994,37 +1025,18 @@ export function createPoolWorker(deps = {}) {
     }
     if (reused) throwIfAborted(signal, "turn canceled before execution", true);
 
-    let chat;
-    try {
-      throwIfAborted(signal, "turn canceled before execution");
-      chat = sanitizeChatPayload(msg.chat, msg.model, msg.maxTokens);
-    } catch (err) {
-      await closeEntry(key);
-      throw err;
-    }
-    const requestId = String(msg.requestId || `req-${now()}-${entry.turns + 1}`);
     let streamed = "";
-    let turnResult;
-    entry.signalHolder.current = signal;
-    if (entry.opState) entry.opState.currentMsgId = msg.id ?? null;
-    entry.inUse = (entry.inUse || 0) + 1;
-    try {
-      turnResult = await entry.session.turn(chat, {
+    const turnResult = await execEntryTurn(key, entry, msg.id, signal, async () => {
+      throwIfAborted(signal, "turn canceled before execution");
+      const chat = sanitizeChatPayload(msg.chat, msg.model, msg.maxTokens);
+      const requestId = String(msg.requestId || `req-${now()}-${entry.turns + 1}`);
+      return await entry.session.turn(chat, {
         requestId,
         onText: (chunk) => {
           streamed += chunk;
         },
       });
-    } catch (err) {
-      entry.abortPendingPrepared?.();
-      await closeEntry(key);
-      throw err;
-    } finally {
-      entry.abortPendingPrepared?.();
-      if (entry.opState) entry.opState.currentMsgId = null;
-      entry.inUse = Math.max(0, (entry.inUse || 1) - 1);
-      entry.signalHolder.current = undefined;
-    }
+    });
 
     const explicitSettleTx = normalizeHex32(turnResult?.settleTx);
     const runningRoot = normalizeHex32(turnResult?.receipt?.runningRoot);
@@ -1104,6 +1116,7 @@ export function createPoolWorker(deps = {}) {
     }
     client = null;
     api = null;
+    concSem = { active: 0, waiters: new Set() };
     initialized = false;
     shuttingDownWorker = false;
     return { id: msg.id, ok: true, pool_active_sessions: 0 };
@@ -1112,9 +1125,7 @@ export function createPoolWorker(deps = {}) {
   function markQueued(targetId) {
     if (targetId !== undefined && targetId !== null) {
       queuedIds.add(targetId);
-      if (!activeTurns.has(targetId)) {
-        activeTurns.set(targetId, new AbortController());
-      }
+      if (!activeTurns.has(targetId)) activeTurns.set(targetId, new AbortController());
     }
   }
 
@@ -1127,30 +1138,17 @@ export function createPoolWorker(deps = {}) {
   }
 
   function cancelTurn(targetId) {
-    if (targetId === undefined || targetId === null) {
-      return false;
-    }
+    if (targetId === undefined || targetId === null) return false;
     const controller = activeTurns.get(targetId);
-    if (controller) {
-      controller.abort(new Error("turn canceled by caller"));
-      return true;
-    }
-    if (queuedIds.has(targetId)) {
-      canceledIds.add(targetId);
-      return true;
-    }
+    if (controller) { controller.abort(new Error("turn canceled by caller")); return true; }
+    if (queuedIds.has(targetId)) { canceledIds.add(targetId); return true; }
     return false;
   }
 
   function trackInFlight(promise) {
-    const settled = promise.then(
-      () => {},
-      () => {},
-    );
+    const settled = promise.then(() => {}, () => {});
     inFlightOps.add(settled);
-    settled.finally(() => {
-      inFlightOps.delete(settled);
-    });
+    settled.finally(() => inFlightOps.delete(settled));
     return promise;
   }
 
@@ -1158,31 +1156,28 @@ export function createPoolWorker(deps = {}) {
     if (!msg || typeof msg !== "object") {
       return { id: null, ok: false, code: "turn_failed", message: "invalid message", failoverMiner: true };
     }
-    try {
+    const trackOp = msg.op === "prewarm" || msg.op === "turn" || msg.op === "evict" || msg.op === "status";
+    const exec = async () => {
       switch (msg.op) {
         case "init":
           if (!initialized) await waitSetBounded(inFlightOps, deps.shutdownDrainTimeoutMs ?? DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS, false);
           return await handleInit(msg);
         case "prewarm":
-          return await trackInFlight(handlePrewarm(msg));
+          return await handlePrewarm(msg);
         case "turn":
-          return await trackInFlight(handleTurn(msg));
+          return await handleTurn(msg);
         case "cancel":
           return { id: msg.id, ok: true, canceled: cancelTurn(msg.targetId), pool_active_sessions: sessions.size };
         case "evict":
-          return await trackInFlight(handleEvict(msg));
+          return await handleEvict(msg);
         case "status":
-          return await trackInFlight(
-            (async () => {
-              await reapExpired();
-              return {
-                id: msg.id,
-                ok: true,
-                pool_active_sessions: sessions.size,
-                sessions: activeSessionList(),
-              };
-            })(),
-          );
+          await reapExpired();
+          return {
+            id: msg.id,
+            ok: true,
+            pool_active_sessions: sessions.size,
+            sessions: activeSessionList(),
+          };
         case "shutdown":
           return await handleShutdown(msg);
         default:
@@ -1194,6 +1189,9 @@ export function createPoolWorker(deps = {}) {
             failoverMiner: false,
           };
       }
+    };
+    try {
+      return trackOp ? await trackInFlight(exec()) : await exec();
     } catch (err) {
       const classified = classifyRunnerError(err);
       return {
@@ -1216,7 +1214,6 @@ export function createPoolWorker(deps = {}) {
 }
 
 async function waitSetBounded(promises, timeoutMs = DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS, unref = false) {
-  if (promises.size === 0) return;
   const deadline = Date.now() + Math.max(1, timeoutMs);
   while (promises.size > 0) {
     const rem = deadline - Date.now();
@@ -1224,10 +1221,7 @@ async function waitSetBounded(promises, timeoutMs = DEFAULT_SHUTDOWN_DRAIN_TIMEO
     let timer;
     await Promise.race([
       Promise.allSettled([...promises]),
-      new Promise((r) => {
-        timer = setTimeout(r, rem);
-        if (unref) timer.unref?.();
-      }),
+      new Promise((r) => { timer = setTimeout(r, rem); if (unref) timer.unref?.(); }),
     ]);
     clearTimeout(timer);
   }
@@ -1239,9 +1233,8 @@ async function main() {
   const inFlight = new Set();
   let initBarrier = Promise.resolve();
   let shuttingDown = false;
-  const writeReply = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
-  const writeShuttingDownReply = (id) =>
-    writeReply({ id: id ?? null, ok: false, code: "unavailable", message: "pool worker is shutting down", failoverMiner: false });
+  const writeShuttingDown = (id) =>
+    process.stdout.write(`${JSON.stringify({ id: id ?? null, ok: false, code: "unavailable", message: "pool worker is shutting down", failoverMiner: false })}\n`);
 
   const enqueue = (line) => {
     if (!line.trim()) return;
@@ -1249,13 +1242,16 @@ async function main() {
     try {
       msg = JSON.parse(line);
     } catch {
-      writeReply({ id: null, ok: false, code: "turn_failed", message: "malformed NDJSON input", failoverMiner: false });
+      process.stdout.write(
+        `${JSON.stringify({ id: null, ok: false, code: "turn_failed", message: "malformed NDJSON input", failoverMiner: false })}\n`,
+      );
       return;
     }
-    if (shuttingDown) return writeShuttingDownReply(msg?.id);
-    // Handle per-turn cancel immediately without waiting behind running turns.
+    if (shuttingDown) return writeShuttingDown(msg?.id);
+    // Handle per-turn cancel immediately without waiting behind the running turn.
     if (msg?.op === "cancel") {
-      writeReply({ id: msg.id, ok: true, canceled: worker.cancelTurn(msg.targetId) });
+      const canceled = worker.cancelTurn(msg.targetId);
+      process.stdout.write(`${JSON.stringify({ id: msg.id, ok: true, canceled })}\n`);
       return;
     }
     if (msg?.op === "shutdown") {
@@ -1263,32 +1259,35 @@ async function main() {
       worker.abortAllInFlight();
       (async () => {
         await waitSetBounded(inFlight, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS, true);
-        writeReply(await worker.handle(msg));
+        const res = await worker.handle(msg);
+        process.stdout.write(`${JSON.stringify(res)}\n`);
         rl.close();
         process.exit(0);
       })();
       return;
     }
     if (msg?.op === "init") {
-      const prevInit = initBarrier;
-      initBarrier = (async () => {
-        await prevInit;
-        if (shuttingDown) return writeShuttingDownReply(msg.id);
-        writeReply(await worker.handle(msg));
-      })();
+      const prev = initBarrier;
+      initBarrier = prev.then(async () => {
+        if (shuttingDown) return writeShuttingDown(msg.id);
+        process.stdout.write(`${JSON.stringify(await worker.handle(msg))}\n`);
+      });
       return;
     }
-
-    const trackQueue = (msg?.op === "turn" || msg?.op === "prewarm") && msg.id !== undefined && msg.id !== null;
-    if (trackQueue) worker.markQueued(msg.id);
+    if ((msg?.op === "turn" || msg?.op === "prewarm") && msg.id !== undefined && msg.id !== null) {
+      worker.markQueued(msg.id);
+    }
     const waitInit = initBarrier;
     const task = (async () => {
       try {
         await waitInit;
-        if (shuttingDown) return writeShuttingDownReply(msg?.id);
-        writeReply(await worker.handle(msg));
+        if (shuttingDown) return writeShuttingDown(msg?.id);
+        const res = await worker.handle(msg);
+        process.stdout.write(`${JSON.stringify(res)}\n`);
       } finally {
-        if (trackQueue) worker.clearQueued(msg.id);
+        if ((msg?.op === "turn" || msg?.op === "prewarm") && msg.id !== undefined && msg.id !== null) {
+          worker.clearQueued(msg.id);
+        }
       }
     })();
     inFlight.add(task);

@@ -421,7 +421,8 @@ func (s *Server) prewarmTick(ctx context.Context, prewarmer PrewarmablePoolRunne
 	if !ok {
 		return
 	}
-	defer release()
+	ctx, callerRelease := withQueuePermit(ctx, release)
+	defer callerRelease()
 
 	reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
 	if err := prewarmer.ReapExpired(reapCtx); err != nil && ctx.Err() == nil {
@@ -600,7 +601,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusGatewayTimeout, "timeout_error", "request_timeout", "request canceled or timed out waiting for wallet queue")
 		return
 	}
-	defer release()
+	reqCtx, callerRelease := withQueuePermit(reqCtx, release)
+	defer callerRelease()
 
 	cand, res, err := s.executeWithFailover(reqCtx, parsed)
 	if err != nil {

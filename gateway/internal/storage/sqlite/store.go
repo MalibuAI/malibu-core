@@ -2317,6 +2317,61 @@ func (s *Store) ReservePublicIssuance(ctx context.Context, reservation storage.P
 	return tx.Commit()
 }
 
+// ReservePublicIssuanceBatch checks every reservation against its limit inside
+// a single immediate transaction and inserts rows only when all checks pass, so
+// a rejection on a shared bucket never consumes a caller's per-account slot.
+func (s *Store) ReservePublicIssuanceBatch(ctx context.Context, reservations []storage.PublicIssuanceReservation) error {
+	if len(reservations) == 0 {
+		return nil
+	}
+	for _, r := range reservations {
+		if r.Limit <= 0 {
+			return storage.ErrRateLimit
+		}
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	nowUTC := time.Now().UTC()
+	for _, r := range reservations {
+		windowStart := encodeTime(r.WindowStart.UTC())
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM public_issuance_events
+			WHERE surface = ? AND created_at < ?`, r.Surface, windowStart); err != nil {
+			return err
+		}
+		var count int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM public_issuance_events
+			WHERE surface = ? AND client_ip = ? AND created_at >= ?`,
+			r.Surface, r.ClientIP, windowStart).Scan(&count); err != nil {
+			return err
+		}
+		legacyCount, err := s.legacyPublicIssuanceCountTx(ctx, tx, r.Surface, r.ClientIP, windowStart)
+		if err != nil {
+			return err
+		}
+		if count+legacyCount >= r.Limit {
+			return storage.ErrRateLimit
+		}
+	}
+	for _, r := range reservations {
+		created := r.CreatedAt
+		if created.IsZero() {
+			created = nowUTC
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO public_issuance_events(surface, client_ip, created_at)
+			VALUES(?, ?, ?)`, r.Surface, r.ClientIP, encodeTime(created.UTC())); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) legacyPublicIssuanceCountTx(ctx context.Context, tx *immediateTx, surface, clientIP, windowStart string) (int, error) {
 	var firstReservation sql.NullString
 	if err := tx.QueryRowContext(ctx, `

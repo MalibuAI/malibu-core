@@ -1291,3 +1291,52 @@ SELECT r.gross_credits, r.provider_credits, o.operator_credits, r.provider_share
 		t.Fatalf("tee_enclave provider_share_bps = %d, want 8000", teeShareBps)
 	}
 }
+
+func TestPlanAccountSummaryHasPaidHistory(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	check := func(acct string, want bool) {
+		t.Helper()
+		s, err := store.GetPlanAccountSummary(ctx, acct, now)
+		if err != nil {
+			t.Fatalf("GetPlanAccountSummary(%s): %v", acct, err)
+		}
+		if s.HasPaidHistory == nil || *s.HasPaidHistory != want {
+			t.Fatalf("account %s HasPaidHistory=%v, want %v", acct, s.HasPaidHistory, want)
+		}
+	}
+
+	// Fresh account: false.
+	check("acct_fresh", false)
+
+	// Incomplete Unlimited subscription (no payment settled): false.
+	mustExecTest(t, store, `INSERT INTO unlimited_subscriptions (account_id, stripe_customer_id, stripe_subscription_id, mode, status, agents, cancel_at_period_end, trial_end_ms, current_period_start_ms, current_period_end_ms, created_at_utc, updated_at_utc)
+		VALUES ('acct_incomplete', 'cus_inc', 'sub_inc', 'trial', 'incomplete', 1, 0, 0, 0, 0, ?, ?)`, now.Format(time.RFC3339), now.Format(time.RFC3339))
+	check("acct_incomplete", false)
+
+	// Expired incomplete -> canceled with zero period timestamps: false.
+	mustExecTest(t, store, `INSERT INTO unlimited_subscriptions (account_id, stripe_customer_id, stripe_subscription_id, mode, status, agents, cancel_at_period_end, trial_end_ms, current_period_start_ms, current_period_end_ms, created_at_utc, updated_at_utc)
+		VALUES ('acct_inc_exp', 'cus_exp', 'sub_exp', 'monthly', 'canceled', 1, 0, 0, 0, 0, ?, ?)`, now.Format(time.RFC3339), now.Format(time.RFC3339))
+	check("acct_inc_exp", false)
+
+	// Settled Stripe deposit even after paid_credits refunded back to 0: true.
+	mustExecTest(t, store, `INSERT INTO prepaid_stripe_payments (payment_intent_id, account_id, checkout_session_id, source, credited_credits, refunded_credits, created_at_utc, updated_at_utc)
+		VALUES ('pi_ref', 'acct_refunded', 'cs_ref', 'checkout', 10000000, 10000000, ?, ?)`, now.Format(time.RFC3339), now.Format(time.RFC3339))
+	check("acct_refunded", true)
+
+	// Operator grant Unlimited fee only: false.
+	mustExecTest(t, store, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+		VALUES ('acct_grant', 'unlimited', 'subscribe', 'glm-5', 0, 1, 'operator_grant', 1000, 2000, 'grant:1', ?)`, now.Format(time.RFC3339))
+	check("acct_grant", false)
+
+	// Paid Unlimited fee charge: true.
+	mustExecTest(t, store, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+		VALUES ('acct_fee', 'unlimited', 'subscribe', 'glm-5', 1000000, 1, 'stripe_subscription', 1000, 2000, 'stripe:1', ?)`, now.Format(time.RFC3339))
+	check("acct_fee", true)
+
+	// Real paid balance: true.
+	seedAdditionalPrepaidDeposit(t, store, "acct_paid", "dep_p", 5_000_000, now)
+	check("acct_paid", true)
+}

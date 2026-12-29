@@ -29,6 +29,7 @@ type requestRateBucket struct {
 	tokens   float64
 	last     time.Time
 	lastSeen time.Time
+	ttl      time.Duration
 }
 
 func newRequestRateLimiter() *requestRateLimiter {
@@ -43,6 +44,25 @@ func (l *requestRateLimiter) allowPerMinute(key string, limit int, now time.Time
 	return l.allowWithRefillPeriod(key, limit, now, time.Minute)
 }
 
+func (l *requestRateLimiter) peekWithRefillPeriod(key string, limit int, now time.Time, period time.Duration) bool {
+	if limit <= 0 || key == "" {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	bucket := l.buckets[key]
+	if bucket == nil {
+		return true
+	}
+	capacity := float64(limit)
+	tokens := bucket.tokens
+	elapsed := math.Max(0, now.Sub(bucket.last).Seconds())
+	if elapsed > 0 {
+		tokens = math.Min(capacity, tokens+elapsed*capacity/period.Seconds())
+	}
+	return tokens >= 1
+}
+
 func (l *requestRateLimiter) allowWithRefillPeriod(key string, limit int, now time.Time, period time.Duration) requestRateDecision {
 	if limit <= 0 || key == "" {
 		return requestRateDecision{Admitted: true, Limit: limit}
@@ -51,11 +71,14 @@ func (l *requestRateLimiter) allowWithRefillPeriod(key string, limit int, now ti
 	defer l.mu.Unlock()
 
 	capacity := float64(limit)
+	ttl := max(period, requestRateBucketTTL)
 	bucket := l.buckets[key]
 	if bucket == nil {
 		l.pruneForInsertLocked(now)
-		bucket = &requestRateBucket{tokens: capacity, last: now}
+		bucket = &requestRateBucket{tokens: capacity, last: now, ttl: ttl}
 		l.buckets[key] = bucket
+	} else if ttl > bucket.ttl {
+		bucket.ttl = ttl
 	}
 	tokens := bucket.tokens
 	elapsed := math.Max(0, now.Sub(bucket.last).Seconds())
@@ -108,9 +131,12 @@ func (l *requestRateLimiter) pruneExpiredLocked(now time.Time) {
 		return
 	}
 	l.lastPruned = now
-	cutoff := now.Add(-requestRateBucketTTL)
 	for key, bucket := range l.buckets {
-		if bucket.lastSeen.Before(cutoff) {
+		ttl := bucket.ttl
+		if ttl <= 0 {
+			ttl = requestRateBucketTTL
+		}
+		if bucket.lastSeen.Before(now.Add(-ttl)) {
 			delete(l.buckets, key)
 		}
 	}

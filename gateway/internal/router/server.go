@@ -325,6 +325,9 @@ type Server struct {
 	supportHookOnce               sync.Once
 	supportHook                   *supportWebhookDispatcher
 	supportLimits                 *requestRateLimiter
+	supportPublicLimits           *requestRateLimiter
+	supportPaidCacheMu            sync.Mutex
+	supportPaidCache              map[string]supportPaidCacheEntry
 	supportEmailSem               chan struct{}
 	supportEmailWG                sync.WaitGroup
 	supportDrafts                 supportDraftCounters
@@ -565,6 +568,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		syncFundingProbeSem:      make(chan struct{}, 8),
 		gzipDecodeByAccount:      make(map[string]int),
 		supportLimits:            newRequestRateLimiter(),
+		supportPublicLimits:      newRequestRateLimiter(),
+		supportPaidCache:         make(map[string]supportPaidCacheEntry),
 		supportEmailSem:          make(chan struct{}, supportEmailMaxInFlight),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),

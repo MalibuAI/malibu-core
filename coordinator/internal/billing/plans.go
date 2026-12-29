@@ -145,6 +145,11 @@ type PlanAccountSummary struct {
 	// Member is the account's member tier (SPEC-005 §5.6.3), present only
 	// while member_tiers is enabled.
 	Member *MemberSummary `json:"member,omitempty"`
+	// HasPaidHistory reports whether the account has any realized paid deposit
+	// or non-grant paid plan/subscription record (permanent even after
+	// spend-down or full refund; excludes promo credits, operator grants, and
+	// unpaid/incomplete checkouts).
+	HasPaidHistory *bool `json:"has_paid_history,omitempty"`
 }
 
 // MemberSummary is the member tier an account holds and what it earns.
@@ -523,7 +528,29 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 			Models:       append([]string(nil), policy.modelsList...),
 		}
 	}
+	hasPaid, err := hasPaidHistoryTx(ctx, tx, accountID)
+	if err != nil {
+		return PlanAccountSummary{}, err
+	}
+	summary.HasPaidHistory = &hasPaid
 	return summary, nil
+}
+
+// hasPaidHistoryTx reports whether accountID has any realized paid deposit or
+// non-grant paid plan/subscription charge on record. Matches affiliate prior-
+// funding rules plus legacy plan_subscriptions; excludes promo credits,
+// operator grants, and unpaid/incomplete Unlimited checkout rows.
+func hasPaidHistoryTx(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	var found int
+	if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND funding <> 'operator_grant')
+    OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')
+    OR EXISTS(SELECT 1 FROM plan_subscriptions WHERE account_id = ?1)`, accountID).Scan(&found); err != nil {
+		return false, fmt.Errorf("plans: check paid history: %w", err)
+	}
+	return found == 1, nil
 }
 
 // MemberTierCatalogEntry is one member tier as the public catalog shows it.

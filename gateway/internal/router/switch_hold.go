@@ -96,9 +96,12 @@ type switchHoldState struct {
 	closing    bool // no new forwards: the databases are about to go
 	stopWatch  context.CancelFunc
 
-	held     int
-	bytes    int64
-	forwards int
+	held             int
+	bytes            int64
+	forwards         int
+	regionalHeld     int
+	regionalBytes    int64
+	regionalForwards int
 
 	total, refused, forwarded int
 }
@@ -252,13 +255,39 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) (switchAnsw
 		return switchRefuse, ""
 	}
 	h := &s.switchHold
+	// Reject oversized or closed/saturated switch-hold requests before any
+	// speculative regional key lookup touches HMAC/SQLite.
+	if headerBytes(r) > switchHoldMaxHeader {
+		h.mu.Lock()
+		h.refused++
+		h.mu.Unlock()
+		return switchRefuse, ""
+	}
+	h.mu.Lock()
+	if s.replicationFence.open() {
+		h.mu.Unlock()
+		return switchServe, ""
+	}
+	if h.closing || (!h.open && !h.forwarding) ||
+		(h.forwarding && h.forwards >= switchForwardMax) ||
+		(!h.forwarding && h.held >= switchHoldMaxRequests) {
+		h.refused++
+		h.mu.Unlock()
+		return switchRefuse, ""
+	}
+	h.mu.Unlock()
+
 	key := s.switchClientKey(r)
+	isRegional := isRegionalSwitchKey(key)
 	maxHeld, maxForwards, _ := switchClientLimits(key)
 	h.mu.Lock()
 	placed, until := false, time.Time{}
 	leave := func(a switchAnswer) (switchAnswer, string) { // called with h.mu
 		if placed {
 			h.held--
+			if isRegional {
+				h.regionalHeld--
+			}
 			h.clientLocked(key).held--
 		}
 		if a == switchRefuse {
@@ -274,11 +303,16 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) (switchAnsw
 		}
 		if h.forwarding {
 			c := h.clientLocked(key)
-			if h.closing || h.forwards >= switchForwardMax || c.forwards >= maxForwards {
+			if h.closing || h.forwards >= switchForwardMax ||
+				(isRegional && h.regionalForwards >= switchRegionalMaxForwards) ||
+				c.forwards >= maxForwards {
 				return leave(switchRefuse)
 			}
 			c.forwards++
 			h.forwards++
+			if isRegional {
+				h.regionalForwards++
+			}
 			h.forwarded++
 			return leave(switchForward)
 		}
@@ -291,12 +325,17 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) (switchAnsw
 		}
 		if !placed {
 			c := h.clientLocked(key)
-			if h.held >= switchHoldMaxRequests || c.held >= maxHeld || headerBytes(r) > switchHoldMaxHeader {
+			if h.held >= switchHoldMaxRequests ||
+				(isRegional && h.regionalHeld >= switchRegionalMaxHeld) ||
+				c.held >= maxHeld || headerBytes(r) > switchHoldMaxHeader {
 				return leave(switchRefuse)
 			}
 			placed = true
 			start := time.Now()
 			h.held++
+			if isRegional {
+				h.regionalHeld++
+			}
 			c.held++
 			h.total++
 			h.mu.Unlock()
@@ -372,6 +411,9 @@ func (s *Server) leaveForward(key string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.forwards--
+	if isRegionalSwitchKey(key) {
+		h.regionalForwards--
+	}
 	h.clientLocked(key).forwards--
 	h.dropLocked(key)
 }
@@ -500,12 +542,18 @@ func (b *heldBody) fill(r *http.Request, goesOn func() bool) error {
 func (b *heldBody) reserve(n int64) bool {
 	b.hold.mu.Lock()
 	defer b.hold.mu.Unlock()
+	isRegional := isRegionalSwitchKey(b.key)
 	_, _, maxBodies := switchClientLimits(b.key)
 	c := b.hold.clientLocked(b.key)
-	if b.hold.bytes+n > switchHoldMaxBodies || c.bytes+n > maxBodies {
+	if b.hold.bytes+n > switchHoldMaxBodies ||
+		(isRegional && b.hold.regionalBytes+n > switchRegionalMaxBodies) ||
+		c.bytes+n > maxBodies {
 		return false
 	}
 	b.hold.bytes += n
+	if isRegional {
+		b.hold.regionalBytes += n
+	}
 	c.bytes += n
 	b.mu.Lock()
 	b.reserved += n
@@ -521,6 +569,9 @@ func (b *heldBody) release() {
 	if n > 0 {
 		b.hold.mu.Lock()
 		b.hold.bytes -= n
+		if isRegionalSwitchKey(b.key) {
+			b.hold.regionalBytes -= n
+		}
 		b.hold.clientLocked(b.key).bytes -= n
 		b.hold.dropLocked(b.key)
 		b.hold.mu.Unlock()
@@ -617,6 +668,7 @@ func (s *Server) forwardToPeer(w http.ResponseWriter, r *http.Request, clientKey
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = pr.In.Host
 			pr.Out.Header.Del("X-Real-IP")
+			pr.Out.Header.Del(malibuIngressHeader)
 			pr.Out.Header.Del("Expect")
 			pr.Out.Header.Set(PeerClientIPHeader, clientIP)
 		},

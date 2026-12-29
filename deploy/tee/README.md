@@ -1040,21 +1040,30 @@ one IP bucket:
 
 - Authenticated regional requests to `/v1/ehbp/attestation` and
   `/v1/ehbp/upstream-evidence/*` bucket rate limits by verified API key ID
-  (unverified, invalid or revoked bearer tokens fall back to the shared keyless
-  regional bucket). Authenticated `/v1/models` requests already bypass the
-  public-read limiter.
+  in a dedicated limiter separate from main-site IP buckets. On
+  `/v1/ehbp/attestation`, unverified, invalid, revoked or ambiguous bearer
+  tokens fall back to the shared keyless regional bucket; on
+  `/v1/ehbp/upstream-evidence/*`, missing, invalid or revoked tokens are
+  rejected with `401`/`403` before rate limiting. Speculative regional key
+  lookups use a bounded negative cache and concurrency limit so bogus tokens
+  cannot saturate the database read pool. Authenticated `/v1/models` requests
+  bypass the public-read limiter.
 - Keyless regional `/v1/ehbp/attestation` and `/v1/models` requests use a
   dedicated higher bounded keyless regional budget (600 RPM, backed by the
-  in-memory caches) and still return `429` with an integer `Retry-After`.
+  in-memory caches and isolated from main-site IP eviction) and still return
+  `429` with an integer `Retry-After`.
 - During a primary switch (`switch_hold.go`), authenticated regional requests
+  (using `Authorization: Bearer`, or `X-Api-Key` on Anthropic message paths)
   bucket per-client held/forwarded/body caps by verified account ID (falling
-  back to key ID), while keyless and unauthenticated regional requests share a
-  smaller bounded keyless regional cap so they cannot starve authenticated
-  buyers or exhaust the global caps.
-- SDKs keep using their already-cached verified attestation key when
-  `/v1/ehbp/attestation` returns `429` and honor `Retry-After` (clamped to a
-  safe bounded delay); on cold start without a cached key they perform bounded
-  retries honoring `Retry-After`.
+  back to key ID), while keyless, seller, wallet-session and unauthenticated
+  regional requests share a smaller bounded keyless regional cap (`64` held,
+  `128` forwards, `32 MiB` bodies). Aggregate regional caps (`384` held, `768`
+  forwards, `96 MiB` bodies) keep regional traffic below the global switch-hold
+  buffers. `PeerForwardHandler` strips `X-Malibu-Ingress`, so forwarded
+  discovery reads during a brief handoff fall back to the shared proxy IP cap.
+- SDKs handle `429` on `/v1/ehbp/attestation` in a separate SDK release (keep
+  the cached verified key and honor bounded `Retry-After`, with bounded retries
+  on cold start).
 
 The regional hostname stays non-default for sealed clients until the gateway
 release carrying this change is deployed and verified live.

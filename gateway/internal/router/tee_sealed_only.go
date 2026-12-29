@@ -181,7 +181,7 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_evidence_digest", "Evidence digest must be sha256:<64 lowercase hex>")
 		return
 	}
-	if s.publicStatsLimits != nil {
+	if s.publicStatsLimits != nil || s.regionalStatsLimits != nil || s.regionalKeylessLimits != nil {
 		decision := s.publicReadRateDecision(r, upstreamEvidencePathPrefix, validation.KeyID, s.now())
 		if !decision.Admitted {
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, decision.RetryAfterSeconds)))

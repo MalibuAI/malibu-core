@@ -73,7 +73,7 @@ func (s *Server) handleEHBPAttestation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
 		return
 	}
-	if s.publicStatsLimits != nil {
+	if s.publicStatsLimits != nil || s.regionalStatsLimits != nil || s.regionalKeylessLimits != nil {
 		verifiedKeyID := ""
 		if s.isTrustedRegionalIngress(r) {
 			if v, ok := s.resolveVerifiedRegionalKey(r); ok {

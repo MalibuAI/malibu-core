@@ -169,11 +169,18 @@ func TestRegionalAttestationPerKeyIsolationAndKeylessBudget(t *testing.T) {
 		t.Fatalf("keyB should not be blocked by keyA, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Fake/unverified bearer tokens share the single keyless bucket and never
-	// bloat publicStatsLimits.buckets with per-token entries.
+	// Fake/unverified bearer tokens share the single keyless bucket in the
+	// dedicated regionalKeylessLimits limiter and never bloat either
+	// publicStatsLimits or regionalStatsLimits.
 	s.publicStatsLimits.mu.Lock()
-	bucketsBefore := len(s.publicStatsLimits.buckets)
+	mainBefore := len(s.publicStatsLimits.buckets)
 	s.publicStatsLimits.mu.Unlock()
+	s.regionalStatsLimits.mu.Lock()
+	regAuthBefore := len(s.regionalStatsLimits.buckets)
+	s.regionalStatsLimits.mu.Unlock()
+	s.regionalKeylessLimits.mu.Lock()
+	keylessBefore := len(s.regionalKeylessLimits.buckets)
+	s.regionalKeylessLimits.mu.Unlock()
 
 	for i := 0; i < regionalAttestationKeylessRPM; i++ {
 		bearer := ""
@@ -187,10 +194,24 @@ func TestRegionalAttestationPerKeyIsolationAndKeylessBudget(t *testing.T) {
 		}
 	}
 	s.publicStatsLimits.mu.Lock()
-	bucketsAfter := len(s.publicStatsLimits.buckets)
+	mainAfter := len(s.publicStatsLimits.buckets)
 	s.publicStatsLimits.mu.Unlock()
-	if bucketsAfter != bucketsBefore+1 {
-		t.Fatalf("expected fake bearers to share 1 keyless bucket (delta=1), before=%d after=%d", bucketsBefore, bucketsAfter)
+	s.regionalStatsLimits.mu.Lock()
+	regAuthAfter := len(s.regionalStatsLimits.buckets)
+	s.regionalStatsLimits.mu.Unlock()
+	s.regionalKeylessLimits.mu.Lock()
+	keylessAfter := len(s.regionalKeylessLimits.buckets)
+	s.regionalKeylessLimits.mu.Unlock()
+	if mainAfter != mainBefore || regAuthAfter != regAuthBefore || keylessAfter != keylessBefore+1 {
+		t.Fatalf("unexpected bucket deltas: main=%d->%d regAuth=%d->%d keyless=%d->%d",
+			mainBefore, mainAfter, regAuthBefore, regAuthAfter, keylessBefore, keylessAfter)
+	}
+
+	// Cross-ingress eviction isolation: filling main-site publicStatsLimits to
+	// capacity must not evict or reset regional keyless or per-key buckets.
+	now := s.now()
+	for i := 0; i < publicStatsRateMaxBuckets+64; i++ {
+		s.publicStatsLimits.allow("198.51.100."+strconv.Itoa(i%250)+":"+strconv.Itoa(i)+"|"+ehbpAttestationPath, now)
 	}
 
 	// Next keyless request trips 429 with integer Retry-After.
@@ -411,6 +432,90 @@ func TestRegionalSwitchHoldIsolationAndKeylessCap(t *testing.T) {
 		t.Fatalf("expected forward slot to be cleanly released after revoke, forwards=%d exists=%v", remForwards, exists)
 	}
 
+	// Verify X-Api-Key works for Anthropic message paths (and ambiguous dual
+	// headers or non-Anthropic paths fall back to the keyless bucket).
+	anthKeyReq := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	anthKeyReq.RemoteAddr = "172.30.250.2:443"
+	anthKeyReq.Header.Set("X-Real-IP", "203.0.113.99")
+	anthKeyReq.Header.Set(malibuIngressHeader, "regional")
+	anthKeyReq.Header.Set("X-Api-Key", keyA)
+	if got := s.switchClientKey(anthKeyReq); got != clientA {
+		t.Fatalf("expected Anthropic X-Api-Key to use account key %q, got %q", clientA, got)
+	}
+	anthKeyReq.Header.Set("Authorization", "Bearer "+keyA)
+	if got := s.switchClientKey(anthKeyReq); got != switchRegionalKeylessClientKey {
+		t.Fatalf("expected ambiguous Authorization+X-Api-Key to fall back to keyless, got %q", got)
+	}
+
+	// Verify aggregate regional caps are enforced strictly below global caps
+	// and heldBody.release resets regionalBytes cleanly.
+	s.switchHold.mu.Lock()
+	s.switchHold.forwarding = false
+	s.switchHold.regionalHeld = switchRegionalMaxHeld
+	s.switchHold.mu.Unlock()
+	if ans, _ := s.awaitSwitch(httptest.NewRecorder(), reqA); ans != switchRefuse {
+		t.Fatalf("expected aggregate regional held cap to refuse, got %v", ans)
+	}
+	s.switchHold.mu.Lock()
+	s.switchHold.regionalHeld = 0
+	s.switchHold.forwarding = true
+	s.switchHold.regionalForwards = switchRegionalMaxForwards
+	s.switchHold.clientLocked(clientA).forwards = 0
+	s.switchHold.mu.Unlock()
+	if ans, _ := s.awaitSwitch(httptest.NewRecorder(), reqA); ans != switchRefuse {
+		t.Fatalf("expected aggregate regional forward cap to refuse, got %v", ans)
+	}
+	s.switchHold.mu.Lock()
+	s.switchHold.regionalForwards = 0
+	s.switchHold.mu.Unlock()
+	hb := &heldBody{hold: &s.switchHold, key: clientKeyless}
+	if hb.reserve(switchRegionalKeylessMaxBodies + 1) {
+		t.Fatal("expected keyless regional body reserve over 32 MiB cap to fail")
+	}
+	if !hb.reserve(1024) {
+		t.Fatal("expected small keyless regional body reserve to succeed")
+	}
+	hb.release()
+	s.switchHold.mu.Lock()
+	regBytes := s.switchHold.regionalBytes
+	s.switchHold.mu.Unlock()
+	if regBytes != 0 {
+		t.Fatalf("expected regionalBytes to return to 0, got %d", regBytes)
+	}
+
+	// Verify negative cache, seller/wallet/oversized/duplicate rejections, and
+	// HandedOver short-circuit.
+	s.regionalNegCache.mu.Lock()
+	negBefore := len(s.regionalNegCache.entries)
+	s.regionalNegCache.mu.Unlock()
+	badTok := "mp_definitely_invalid_negcache"
+	reqBad := makeRegionalReq(http.MethodGet, ehbpAttestationPath, "172.30.250.2:443", "203.0.113.9", "regional", badTok)
+	if _, ok := s.resolveVerifiedRegionalKey(reqBad); ok {
+		t.Fatal("expected invalid bearer to return false")
+	}
+	s.regionalNegCache.mu.Lock()
+	negAfter := len(s.regionalNegCache.entries)
+	s.regionalNegCache.mu.Unlock()
+	if negAfter != negBefore+1 {
+		t.Fatalf("expected negative cache entry added (%d -> %d)", negBefore, negAfter)
+	}
+	for _, tok := range []string{"ml_seller_abc", walletSessionBearerPrefix + "abc", strings.Repeat("a", maxRegionalBearerLookupBytes+1)} {
+		r := makeRegionalReq(http.MethodGet, ehbpAttestationPath, "172.30.250.2:443", "203.0.113.9", "regional", tok)
+		if _, ok := s.resolveVerifiedRegionalKey(r); ok {
+			t.Fatalf("expected token %q to be rejected", tok[:min(len(tok), 16)])
+		}
+	}
+	dupAuth := makeRegionalReq(http.MethodGet, ehbpAttestationPath, "172.30.250.2:443", "203.0.113.9", "regional", keyA)
+	dupAuth.Header.Add("Authorization", "Bearer "+keyA)
+	if _, ok := s.resolveVerifiedRegionalKey(dupAuth); ok {
+		t.Fatal("expected duplicate Authorization headers to fall back to keyless")
+	}
+	s.replicationFence.hooks.Answers = stubHandedOverAnswers{handedOver: true}
+	if _, ok := s.resolveVerifiedRegionalKey(reqA); ok {
+		t.Fatal("expected HandedOver answers to skip lookup and fall back to keyless")
+	}
+	s.replicationFence.hooks.Answers = nil
+
 	// Verify PeerForwardHandler strips X-Malibu-Ingress before calling buyers.
 	var sawIngress string
 	pf := s.PeerForwardHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -427,3 +532,10 @@ func TestRegionalSwitchHoldIsolationAndKeylessCap(t *testing.T) {
 		t.Fatalf("expected PeerForwardHandler to strip X-Malibu-Ingress, code=%d saw=%q", fwdRec.Code, sawIngress)
 	}
 }
+
+type stubHandedOverAnswers struct {
+	AnswerHandoff
+	handedOver bool
+}
+
+func (a stubHandedOverAnswers) HandedOver() bool { return a.handedOver }

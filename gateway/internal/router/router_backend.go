@@ -1401,6 +1401,11 @@ type routedBillingAdmitResponse struct {
 	// response headers (absent from an older coordinator).
 	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
 	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// UnlimitedDebtPct and UnlimitedDebtWarning come with a slow-lane
+	// Unlimited admit for the X-Malibu-Slow-Lane-Debt early-warning header
+	// (SPEC-005 I.13a; absent from an older coordinator).
+	UnlimitedDebtPct     int  `json:"unlimited_debt_pct,omitempty"`
+	UnlimitedDebtWarning bool `json:"unlimited_debt_warning,omitempty"`
 	// BillingMode is "payg_overflow" on a prepaid hold an Unlimited
 	// subscriber's busy slots or slow lane overflowed onto PAYG credits;
 	// BusyBehavior is the account's Unlimited busy behavior on an Unlimited

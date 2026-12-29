@@ -72,6 +72,32 @@ type UnlimitedPlanConfig struct {
 	// default, 400000). It bounds how far a sustained stream of very large
 	// requests can run ahead of the pace.
 	SlowLaneDeferredMaxUnits int64 `yaml:"slow_lane_deferred_max_units"`
+	// Debt taper (SPEC-005 I.13a). It applies only with deferred-debt
+	// spreading on (slow_lane_close_debit_cap_s > 0) and is on by default
+	// there (33% / 66% bands, 2 streams per agent in the mid band, the cap
+	// ramping to 165 s); slow_lane_taper_mid_pct = 0 turns it off. As
+	// deferred debt rises toward slow_lane_deferred_max_units the slow lane
+	// slows down in steps instead of running at full concurrency into the
+	// ceiling:
+	//   - at slow_lane_taper_mid_pct of the ceiling at most
+	//     slow_lane_taper_mid_inflight_per_seat (0 = 2) requests per agent
+	//     are open (never more than slow_lane_inflight_per_seat);
+	//   - at slow_lane_taper_high_pct at most one per agent;
+	//   - an admit needs room under the ceiling for its own provisional
+	//     charge too, so no single admit can push the debt far past it.
+	// SlowLaneCloseDebitCapMaxS raises the close debit cap linearly from
+	// slow_lane_close_debit_cap_s at the mid band to this value at the
+	// ceiling, so waits grow with the debt (no ramp when it is not above
+	// slow_lane_close_debit_cap_s, 0 included). Keep it under the gateway's
+	// slow-lane hold (default 210 s).
+	SlowLaneTaperMidPct             int   `yaml:"slow_lane_taper_mid_pct"`
+	SlowLaneTaperHighPct            int   `yaml:"slow_lane_taper_high_pct"`
+	SlowLaneTaperMidInflightPerSeat int   `yaml:"slow_lane_taper_mid_inflight_per_seat"`
+	SlowLaneCloseDebitCapMaxS       int64 `yaml:"slow_lane_close_debit_cap_max_s"`
+	// SlowLaneDebtWarningPct is the deferred debt, in percent of the
+	// ceiling, from which the status API and the gateway report an early
+	// warning (0 = off; default 65). Read-only signal: it changes no admit.
+	SlowLaneDebtWarningPct int `yaml:"slow_lane_debt_warning_pct"`
 	// FairUseInputWeightPPM weights uncached prompt tokens.
 	FairUseInputWeightPPM int64 `yaml:"fair_use_input_weight_ppm"`
 	// FairUseCachedWeightPPM weights cached prompt tokens.
@@ -113,6 +139,14 @@ const DefaultSlowLaneDeferredMaxUnits int64 = 400_000
 // billing).
 const MaxSlowLaneInflightPerSeat = 5
 
+// Debt taper and early-warning defaults (SPEC-005 I.13a).
+const (
+	DefaultSlowLaneTaperMidPct             = 33
+	DefaultSlowLaneTaperHighPct            = 66
+	DefaultSlowLaneCloseDebitCapMaxS int64 = 165
+	DefaultSlowLaneDebtWarningPct          = 65
+)
+
 func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 	return UnlimitedPlanConfig{
 		SalesEnabled:              false,
@@ -133,8 +167,15 @@ func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 		// Deferred-debt spreading off by default.
 		SlowLaneCloseDebitCapS:   0,
 		SlowLaneDeferredMaxUnits: DefaultSlowLaneDeferredMaxUnits,
-		FairUseInputWeightPPM:    250_000,
-		FairUseCachedWeightPPM:   25_000,
+		// Debt taper on wherever deferral is on; the warning is a read-only
+		// signal.
+		SlowLaneTaperMidPct:             DefaultSlowLaneTaperMidPct,
+		SlowLaneTaperHighPct:            DefaultSlowLaneTaperHighPct,
+		SlowLaneTaperMidInflightPerSeat: 2,
+		SlowLaneCloseDebitCapMaxS:       DefaultSlowLaneCloseDebitCapMaxS,
+		SlowLaneDebtWarningPct:          DefaultSlowLaneDebtWarningPct,
+		FairUseInputWeightPPM:           250_000,
+		FairUseCachedWeightPPM:          25_000,
 	}
 }
 
@@ -205,6 +246,26 @@ func (c Config) validateUnlimitedPlan() error {
 	}
 	if u.SlowLaneDeferredMaxUnits < 0 || u.SlowLaneDeferredMaxUnits > 1_000_000_000_000 {
 		return fmt.Errorf("unlimited_plan.slow_lane_deferred_max_units must be in [0, 1000000000000]")
+	}
+	if u.SlowLaneTaperMidPct < 0 || u.SlowLaneTaperMidPct > 99 {
+		return fmt.Errorf("unlimited_plan.slow_lane_taper_mid_pct must be in [0, 99]")
+	}
+	if u.SlowLaneTaperMidPct > 0 && (u.SlowLaneTaperHighPct <= u.SlowLaneTaperMidPct || u.SlowLaneTaperHighPct > 100) {
+		return fmt.Errorf("unlimited_plan.slow_lane_taper_high_pct must be in [slow_lane_taper_mid_pct + 1, 100]")
+	}
+	if u.SlowLaneTaperHighPct < 0 || u.SlowLaneTaperHighPct > 100 {
+		return fmt.Errorf("unlimited_plan.slow_lane_taper_high_pct must be in [0, 100]")
+	}
+	if u.SlowLaneTaperMidInflightPerSeat < 0 || u.SlowLaneTaperMidInflightPerSeat > MaxSlowLaneInflightPerSeat {
+		return fmt.Errorf("unlimited_plan.slow_lane_taper_mid_inflight_per_seat must be in [0, %d] (0 = 2)", MaxSlowLaneInflightPerSeat)
+	}
+	// Same 240 s bound as slow_lane_close_debit_cap_s: above the gateway's
+	// largest hold the wait would always reach the client.
+	if u.SlowLaneCloseDebitCapMaxS < 0 || u.SlowLaneCloseDebitCapMaxS > 240 {
+		return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_max_s must be in [0, 240]")
+	}
+	if u.SlowLaneDebtWarningPct < 0 || u.SlowLaneDebtWarningPct > 100 {
+		return fmt.Errorf("unlimited_plan.slow_lane_debt_warning_pct must be in [0, 100]")
 	}
 	for name, w := range map[string]int64{
 		"fair_use_input_weight_ppm":  u.FairUseInputWeightPPM,

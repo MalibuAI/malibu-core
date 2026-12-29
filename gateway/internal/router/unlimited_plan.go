@@ -196,6 +196,10 @@ func isBusyPaceReason(retryAfter time.Duration, paceReason string) bool {
 const (
 	unlimitedPriorityHeader   = "X-Malibu-Priority"
 	unlimitedDailyResetHeader = "X-Malibu-Daily-Reset-At"
+	// unlimitedSlowLaneDebtHeader is the slow-lane early warning (SPEC-005
+	// I.13a): the account's deferred debt in percent of its ceiling, sent
+	// on a slow-lane admit only once it reaches the warning band.
+	unlimitedSlowLaneDebtHeader = "X-Malibu-Slow-Lane-Debt"
 	// unlimitedNextAdmitHeader is when a paced (429 plan_slow_lane_paced)
 	// request would next be admitted, RFC 3339 UTC: now + Retry-After.
 	unlimitedNextAdmitHeader = "X-Malibu-Next-Admit-At"
@@ -204,8 +208,9 @@ const (
 )
 
 // setUnlimitedLaneHeaders reports the daily lane of an Unlimited admit on
-// the response (X-Malibu-Priority: fast|slow, and X-Malibu-Daily-Reset-At
-// when the coordinator gave a reset time) and clears both for any other
+// the response (X-Malibu-Priority: fast|slow, X-Malibu-Daily-Reset-At when
+// the coordinator gave a reset time, and X-Malibu-Slow-Lane-Debt on a
+// slow-lane admit in the debt warning band) and clears them for any other
 // admit, so a models-fallback candidate never inherits them.
 func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
 	lane := resp.UnlimitedLane
@@ -214,9 +219,15 @@ func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
 		// that sent no lane: say nothing rather than guess.
 		h.Del(unlimitedPriorityHeader)
 		h.Del(unlimitedDailyResetHeader)
+		h.Del(unlimitedSlowLaneDebtHeader)
 		return
 	}
 	h.Set(unlimitedPriorityHeader, lane)
+	if lane == unlimitedLaneSlow && resp.UnlimitedDebtWarning && resp.UnlimitedDebtPct > 0 {
+		h.Set(unlimitedSlowLaneDebtHeader, strconv.Itoa(min(resp.UnlimitedDebtPct, 1000)))
+	} else {
+		h.Del(unlimitedSlowLaneDebtHeader)
+	}
 	if resp.UnlimitedDailyResetMs > 0 {
 		h.Set(unlimitedDailyResetHeader, time.UnixMilli(resp.UnlimitedDailyResetMs).UTC().Format(time.RFC3339))
 	} else {

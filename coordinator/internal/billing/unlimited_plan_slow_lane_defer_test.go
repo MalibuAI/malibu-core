@@ -70,7 +70,7 @@ func TestUnlimitedDeferColdRequestWaitWithinCap(t *testing.T) {
 				h := mustAdmitBucket(t, store, acct, "cold", t1)
 				closeUnlimitedTest(t, store, h.HoldID, tc.prompt, 0, 0, t1)
 				lim := unlimitedLimitsFor(deferTestConfig(store, rate), 1)
-				c := lim.closeCapUnits(rate)
+				c := lim.closeCapUnits(rate, 0)
 				r := readPaceRow(t, store, acct)
 				d := readDeferred(t, store, acct)
 				if r.balance != -c || d != tc.units-1-c {
@@ -386,7 +386,7 @@ func TestUnlimitedDeferRateDropBetweenClosesKeepsWaitWithinCap(t *testing.T) {
 	closeUnlimitedTest(t, store, b.HoldID, 0, 0, 50_000, t1) // 318k over: 200k/h
 	lim := unlimitedLimitsFor(cfg, 1)
 	r, d := readPaceRow(t, store, "acct_drop"), readDeferred(t, store, "acct_drop")
-	if c := lim.closeCapUnits(200_000); r.balance != -c {
+	if c := lim.closeCapUnits(200_000, 0); r.balance != -c {
 		t.Fatalf("balance %d, want -C %d at the lower pace", r.balance, -c)
 	}
 	if r.balance-d != before-50_000 {
@@ -501,7 +501,7 @@ ON CONFLICT(account_id) DO UPDATE SET
 			if gotSum := rAfter.balance - dAfter; gotSum != beforeSum-100_000 {
 				t.Fatalf("conservation after concurrent closes: bal(%d)-deferred(%d)=%d, want %d", rAfter.balance, dAfter, gotSum, beforeSum-100_000)
 			}
-			if c := lim.closeCapUnits(400_000); rAfter.balance < -c {
+			if c := lim.closeCapUnits(400_000, 0); rAfter.balance < -c {
 				t.Fatalf("balance %d below -closeCapUnits %d", rAfter.balance, -c)
 			}
 
@@ -676,7 +676,7 @@ UPDATE unlimited_pace
 		if got := r.balance - d; got != before-5*50_000 {
 			t.Fatalf("conservation after 5 closes: bal(%d)-deferred(%d)=%d, want %d", r.balance, d, got, before-5*50_000)
 		}
-		if c := lim.closeCapUnits(rate); r.balance < -c {
+		if c := lim.closeCapUnits(rate, 0); r.balance < -c {
 			t.Fatalf("balance %d below -closeCapUnits %d", r.balance, -c)
 		}
 	})

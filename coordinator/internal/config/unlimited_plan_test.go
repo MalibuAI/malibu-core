@@ -179,3 +179,59 @@ func TestValidateUnlimitedPlanSlowLaneBucket(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateUnlimitedPlanSlowLaneTaper(t *testing.T) {
+	def := DefaultUnlimitedPlanConfig()
+	if def.SlowLaneTaperMidPct != 33 || def.SlowLaneTaperHighPct != 66 || def.SlowLaneTaperMidInflightPerSeat != 2 ||
+		def.SlowLaneCloseDebitCapMaxS != 165 || def.SlowLaneDebtWarningPct != 65 {
+		t.Fatalf("taper defaults: %+v", def)
+	}
+	// The ramp's top stays under the gateway's default 210 s slow-lane hold.
+	if def.SlowLaneCloseDebitCapMaxS >= 210 {
+		t.Fatalf("default ramp top %d s reaches the gateway hold", def.SlowLaneCloseDebitCapMaxS)
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*UnlimitedPlanConfig)
+		ok   bool
+	}{
+		{"defaults (taper inert without deferral)", func(*UnlimitedPlanConfig) {}, true},
+		{"heavy slow-lane shape", func(u *UnlimitedPlanConfig) {
+			u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat, u.SlowLaneCloseDebitCapS, u.SlowLaneDeferredMaxUnits = 100_000, 5, 45, 1_500_000
+		}, true},
+		{"taper off", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperMidPct, u.SlowLaneTaperHighPct = 0, 0 }, true},
+		{"taper off keeps a stale high", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperMidPct = 0 }, true},
+		{"mid negative", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperMidPct = -1 }, false},
+		{"mid 100", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperMidPct, u.SlowLaneTaperHighPct = 100, 100 }, false},
+		{"high equal to mid", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperHighPct = 33 }, false},
+		{"high below mid", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperHighPct = 20 }, false},
+		{"high 100", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperHighPct = 100 }, true},
+		{"high above 100", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperHighPct = 101 }, false},
+		{"mid inflight 0 means 2", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperMidInflightPerSeat = 0 }, true},
+		{"mid inflight 5", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperMidInflightPerSeat = 5 }, true},
+		{"mid inflight 6", func(u *UnlimitedPlanConfig) { u.SlowLaneTaperMidInflightPerSeat = 6 }, false},
+		{"ramp 0 (none)", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapMaxS = 0 }, true},
+		{"ramp at the largest hold", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapMaxS = 240 }, true},
+		{"ramp above the largest hold", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapMaxS = 241 }, false},
+		{"negative ramp", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapMaxS = -1 }, false},
+		// A steep ramp never refuses a config (it would turn an upgrade
+		// into a startup failure); billing caps the ramp instead.
+		{"steep ramp for a tiny ceiling still loads", func(u *UnlimitedPlanConfig) {
+			u.SlowLaneStartUnitsPerHour, u.SlowLaneFloorUnitsPerHour = 10_000_000, 200_000
+			u.SlowLaneBurstUnits, u.SlowLaneCloseDebitCapS, u.SlowLaneDeferredMaxUnits = 100_000, 45, 1_000
+		}, true},
+		{"ramp at a 400k start pace", func(u *UnlimitedPlanConfig) {
+			u.SlowLaneStartUnitsPerHour, u.SlowLaneFloorUnitsPerHour = 400_000, 200_000
+			u.SlowLaneBurstUnits, u.SlowLaneCloseDebitCapS, u.SlowLaneDeferredMaxUnits = 100_000, 45, 1_500_000
+		}, true},
+		{"warning off", func(u *UnlimitedPlanConfig) { u.SlowLaneDebtWarningPct = 0 }, true},
+		{"warning 100", func(u *UnlimitedPlanConfig) { u.SlowLaneDebtWarningPct = 100 }, true},
+		{"warning above 100", func(u *UnlimitedPlanConfig) { u.SlowLaneDebtWarningPct = 101 }, false},
+	} {
+		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+		tc.mut(&c.UnlimitedPlan)
+		if err := c.validateUnlimitedPlan(); (err == nil) != tc.ok {
+			t.Fatalf("%s: err = %v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+}

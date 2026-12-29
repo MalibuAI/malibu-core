@@ -286,6 +286,12 @@ type UnlimitedAdmit struct {
 	// the slow lane. A gateway may admit Unlimited requests offline within
 	// it (SPEC-005 §2.1d item 6).
 	OfflineUnits int64
+	// DebtPct and DebtWarning report, on a slow-lane admit with deferred-debt
+	// spreading on (I.13), the deferred debt in percent of its ceiling and
+	// whether it has reached the early-warning band (I.13a); 0 and false
+	// otherwise.
+	DebtPct     int
+	DebtWarning bool
 }
 
 // Closed-vocabulary internal pace reasons attached to UnlimitedPaceError for
@@ -425,6 +431,19 @@ type UnlimitedStatus struct {
 	SlowLane             bool   `json:"slow_lane"`
 	SlowLaneUnitsPerHour int64  `json:"slow_lane_units_per_hour,omitempty"`
 	NextAdmitUTC         string `json:"next_admit_utc,omitempty"`
+	// Slow-lane deferred debt (I.13 / I.13a early warning), set only in
+	// the slow lane with deferred-debt spreading on, so a client can tell
+	// "not reported" (SlowLaneDeferredMaxUnits absent) from "no debt":
+	// SlowLaneDeferredUnits is the deferred debt now, SlowLaneDebtPct its
+	// percent of SlowLaneDeferredMaxUnits (past 100 above the ceiling),
+	// SlowLaneDebtWarning whether it reached the warning band, and
+	// SlowLaneInflightLimit how many covered requests may run at once at
+	// this debt.
+	SlowLaneDeferredUnits    int64 `json:"slow_lane_deferred_units,omitempty"`
+	SlowLaneDeferredMaxUnits int64 `json:"slow_lane_deferred_max_units,omitempty"`
+	SlowLaneDebtPct          int   `json:"slow_lane_debt_pct,omitempty"`
+	SlowLaneDebtWarning      bool  `json:"slow_lane_debt_warning,omitempty"`
+	SlowLaneInflightLimit    int   `json:"slow_lane_inflight_limit,omitempty"`
 	// FairUseExceeded means covered requests are billed at normal rates:
 	// the optional period ceiling is used up, or the daily allowance is and
 	// the slow lane is off.
@@ -1121,11 +1140,22 @@ type unlimitedLimits struct {
 	// the deferred debt past which nothing is admitted.
 	closeCapMs  int64
 	deferredMax int64
+	// Debt taper (I.13a; see taperOn): taperMidBp and taperHighBp are the
+	// debt bands in basis points of deferredMax (0 = off), taperMidInflight
+	// the open-hold limit in the mid band (x agents), closeCapMaxMs the
+	// close cap the ramp reaches at the ceiling (closeCapMs = no ramp).
+	taperMidBp       int64
+	taperHighBp      int64
+	taperMidInflight int
+	closeCapMaxMs    int64
+	// warnBp is the debt, in basis points of deferredMax, from which the
+	// early warning is reported (0 = off).
+	warnBp int64
 }
 
 func unlimitedLimitsFor(cfg config.UnlimitedPlanConfig, agents int) unlimitedLimits {
 	n := int64(agents)
-	return unlimitedLimits{
+	lim := unlimitedLimits{
 		agents:        agents,
 		periodUnits:   satMul(cfg.FairUseUnitsPerPeriod, n),
 		dailyUnits:    satMul(cfg.FairUseUnitsPerDay, n),
@@ -1140,6 +1170,23 @@ func unlimitedLimitsFor(cfg config.UnlimitedPlanConfig, agents int) unlimitedLim
 		closeCapMs:    satMul(max(cfg.SlowLaneCloseDebitCapS, 0), 1000),
 		deferredMax:   satMul(unlimitedDeferredMaxPerSeat(cfg), n),
 	}
+	lim.closeCapMaxMs = lim.closeCapMs
+	if mid := int64(cfg.SlowLaneTaperMidPct); mid > 0 && mid < 100 && int64(cfg.SlowLaneTaperHighPct) > mid {
+		lim.taperMidBp = mid * 100
+		lim.taperHighBp = min(int64(cfg.SlowLaneTaperHighPct), 100) * 100
+		midSeat := cfg.SlowLaneTaperMidInflightPerSeat
+		if midSeat <= 0 {
+			midSeat = 2
+		}
+		lim.taperMidInflight = min(midSeat*max(agents, 1), lim.inflight)
+		if c := satMul(max(cfg.SlowLaneCloseDebitCapMaxS, 0), 1000); c > lim.closeCapMs {
+			lim.closeCapMaxMs = min(c, satAdd(lim.closeCapMs, unlimitedMaxRampMs(lim.slowStart, lim.deferredMax, lim.taperMidBp)))
+		}
+	}
+	if w := int64(cfg.SlowLaneDebtWarningPct); w > 0 {
+		lim.warnBp = min(w, 100) * 100
+	}
+	return lim
 }
 
 func unlimitedDeferredMaxPerSeat(cfg config.UnlimitedPlanConfig) int64 {
@@ -1156,11 +1203,116 @@ func (l unlimitedLimits) deferOn() bool {
 }
 
 // closeCapUnits is how far below zero one close may take the balance at
-// rate: one unit less than closeCapMs of refill at half the rate (the
-// balance's share while deferred debt is owed), so the balance is positive
-// again within closeCapMs and the wait fits a gateway hold of that length.
-func (l unlimitedLimits) closeCapUnits(rate int64) int64 {
-	return max(unlimitedRefillUnits(l.closeCapMs, rate/2)-1, 0)
+// rate with deferred debt d: one unit less than closeCapMsAt(d) of refill
+// at half the rate (the balance's share while deferred debt is owed), so
+// the balance is positive again within that time and the wait fits a
+// gateway hold of that length.
+func (l unlimitedLimits) closeCapUnits(rate, d int64) int64 {
+	return max(unlimitedRefillUnits(l.closeCapMsAt(d), rate/2)-1, 0)
+}
+
+// unlimitedMaxRampMs is the largest close-cap rise the I.13a ramp may add
+// for a ceiling of deferredMax at the start pace: while debt is repaid the
+// cap (in balance units at half the pace) may shrink by at most half of
+// what the balance refills, so a read never moves balance back into debt.
+// The rise r_ms over the span (100% - mid) x deferredMax satisfies
+// r_ms x start / 7_200_000 < span / 2, i.e. r_ms < span x 3_600_000 / start.
+// Agents scale start and deferredMax alike, so the bound is per seat.
+func unlimitedMaxRampMs(start, deferredMax, midBp int64) int64 {
+	if start <= 0 || deferredMax <= 0 {
+		return 0
+	}
+	v := new(big.Int).Mul(big.NewInt(deferredMax), big.NewInt(10_000-midBp))
+	v.Mul(v, big.NewInt(360))
+	v.Quo(v, big.NewInt(start))
+	if !v.IsInt64() {
+		return math.MaxInt64
+	}
+	return max(v.Int64()-1, 0)
+}
+
+// taperOn reports whether the I.13a debt taper applies: deferral on and
+// taper bands configured.
+func (l unlimitedLimits) taperOn() bool {
+	return l.deferOn() && l.taperMidBp > 0 && l.deferredMax > 0
+}
+
+// debtBp is deferred debt d in basis points of deferredMax, at most 10000
+// (0 when there is no ceiling).
+func (l unlimitedLimits) debtBp(d int64) int64 {
+	if l.deferredMax <= 0 || d <= 0 {
+		return 0
+	}
+	if d >= l.deferredMax {
+		return 10_000
+	}
+	v := new(big.Int).Mul(big.NewInt(d), big.NewInt(10_000))
+	return v.Quo(v, big.NewInt(l.deferredMax)).Int64()
+}
+
+// debtPct is deferred debt d in whole percent of deferredMax, rounded
+// down, past 100 when the debt is above the ceiling (at most 1000).
+func (l unlimitedLimits) debtPct(d int64) int {
+	if l.deferredMax <= 0 || d <= 0 {
+		return 0
+	}
+	if d/l.deferredMax >= 10 {
+		return 1000
+	}
+	v := new(big.Int).Mul(big.NewInt(d), big.NewInt(100))
+	return int(v.Quo(v, big.NewInt(l.deferredMax)).Int64())
+}
+
+// debtWarning reports whether deferred debt d has reached the early-warning
+// band (deferral on and warnBp set).
+func (l unlimitedLimits) debtWarning(d int64) bool {
+	return l.deferOn() && l.warnBp > 0 && l.deferredMax > 0 && l.debtBp(d) >= l.warnBp
+}
+
+// inflightAt is the slow-lane open-hold limit at deferred debt d: inflight
+// below the mid band, at most taperMidInflight in it, one per agent from
+// the high band (I.13a). Without the taper it is always inflight.
+func (l unlimitedLimits) inflightAt(d int64) int {
+	if !l.taperOn() {
+		return l.inflight
+	}
+	switch bp := l.debtBp(d); {
+	case bp >= l.taperHighBp:
+		return min(max(l.agents, 1), l.inflight)
+	case bp >= l.taperMidBp:
+		return l.taperMidInflight
+	default:
+		return l.inflight
+	}
+}
+
+// closeCapMsAt is the close debit cap at deferred debt d: closeCapMs below
+// the mid band, then rising linearly to closeCapMaxMs at the ceiling
+// (I.13a). Without the taper, or without a higher max, it is closeCapMs.
+func (l unlimitedLimits) closeCapMsAt(d int64) int64 {
+	if !l.taperOn() || l.closeCapMaxMs <= l.closeCapMs {
+		return l.closeCapMs
+	}
+	bp := l.debtBp(d)
+	if bp <= l.taperMidBp {
+		return l.closeCapMs
+	}
+	// closeCapMaxMs <= 240_000 and the span <= 10000, so no overflow.
+	return l.closeCapMs + (l.closeCapMaxMs-l.closeCapMs)*(bp-l.taperMidBp)/(10_000-l.taperMidBp)
+}
+
+// admitHeadroomOK reports whether, under the taper, bucket b leaves room
+// under the ceiling for what the open requests and this one would defer
+// (I.13a): their provisional charges less what the balance can still take
+// before the close cap (balance + closeCapUnits at no debt, the smallest
+// cap, so the test only gets easier as time passes), added to the
+// deferred debt, stay within deferredMax. This admit's own charge counts
+// at most deferredMax, so an admit with no debt and nothing open always
+// fits.
+func (l unlimitedLimits) admitHeadroomOK(b unlimitedBucket, rate, provisionalOpen, provisional int64) bool {
+	charge := satAdd(max(provisionalOpen, 0), min(max(provisional, 0), l.deferredMax))
+	room := max(satAdd(b.bal, l.closeCapUnits(rate, 0)), 0)
+	return satAdd(b.deferred, max(satAdd(charge, -room), 0)) <= l.deferredMax
 }
 
 func unlimitedMaxReportedWaitMs(cfg config.UnlimitedPlanConfig) int64 {
@@ -1386,7 +1538,7 @@ func (l unlimitedLimits) clampToCap(b unlimitedBucket, rate int64) unlimitedBuck
 	if !l.deferOn() {
 		return b
 	}
-	if c := l.closeCapUnits(rate); b.bal < -c {
+	if c := l.closeCapUnits(rate, b.deferred); b.bal < -c {
 		b.deferred = satAdd(b.deferred, satAdd(-c, -b.bal))
 		b.bal = -c
 	}
@@ -1691,21 +1843,43 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 		fast.ProvisionalUnits = provisional
 		return fast, nil
 	}
-	if openCount >= lim.inflight {
+	rate := lim.slowLaneRate(dailyUnits - lim.dailyUnits)
+	b := row.bucketAt(nowMs, lim, rate)
+	// The in-flight limit tapers with the deferred debt (I.13a); without the
+	// taper it is the configured limit.
+	if openCount >= lim.inflightAt(b.deferred) {
 		return UnlimitedAdmit{}, &UnlimitedPaceError{
 			RetryAfter: unlimitedSlowLaneBusyRetry,
 			Reason:     UnlimitedPaceReasonSlowLaneInflight,
 		}
 	}
-	rate := lim.slowLaneRate(dailyUnits - lim.dailyUnits)
-	b := row.bucketAt(nowMs, lim, rate)
+	slowAdmit := UnlimitedAdmit{Applied: true, Agents: fast.Agents, Lane: UnlimitedLaneSlow, DailyResetMs: fast.DailyResetMs, ProvisionalUnits: provisional}
+	if lim.deferOn() {
+		slowAdmit.DebtPct = lim.debtPct(b.deferred)
+		slowAdmit.DebtWarning = lim.debtWarning(b.deferred)
+	}
 	if lim.admitReady(b) {
-		if lim.deferOn() {
+		if lim.taperOn() {
+			if lim.admitHeadroomOK(b, rate, provisionalOpen, provisional) {
+				return slowAdmit, nil
+			}
+			if provisionalOpen == 0 {
+				// Nothing open to settle: wait until the refill makes room
+				// under the ceiling for this request's own charge.
+				waitMs := min(max(satAdd(unlimitedBucketWhenMs(nowMs, b, rate, lim.burst, lim.deferredMax, func(x unlimitedBucket) bool {
+					return lim.admitReady(x) && lim.admitHeadroomOK(x, rate, 0, provisional)
+				}), -nowMs), 1), lim.maxWaitMs)
+				return UnlimitedAdmit{}, &UnlimitedPaceError{
+					RetryAfter: time.Duration(waitMs) * time.Millisecond,
+					Reason:     UnlimitedPaceReasonSlowLaneBucket,
+				}
+			}
+		} else if lim.deferOn() {
 			if satAdd(b.deferred, provisionalOpen) <= lim.deferredMax {
-				return UnlimitedAdmit{Applied: true, Agents: fast.Agents, Lane: UnlimitedLaneSlow, DailyResetMs: fast.DailyResetMs, ProvisionalUnits: provisional}, nil
+				return slowAdmit, nil
 			}
 		} else if satAdd(b.bal, -provisionalOpen) > 0 {
-			return UnlimitedAdmit{Applied: true, Agents: fast.Agents, Lane: UnlimitedLaneSlow, DailyResetMs: fast.DailyResetMs, ProvisionalUnits: provisional}, nil
+			return slowAdmit, nil
 		}
 		// Only the open requests' provisional charges block: their closes
 		// settle the real units, so look again shortly.
@@ -1714,7 +1888,16 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 			Reason:     UnlimitedPaceReasonSlowLaneProvisional,
 		}
 	}
-	waitMs := min(max(satAdd(lim.nextAdmitMs(nowMs, b, rate), -nowMs), 1), lim.maxWaitMs)
+	next := lim.nextAdmitMs(nowMs, b, rate)
+	if lim.taperOn() && provisionalOpen == 0 {
+		// Report the whole wait: until the bucket is ready and this request
+		// also has room under the ceiling, so the client is not refused
+		// again for headroom right after the reported wait.
+		next = unlimitedBucketWhenMs(nowMs, b, rate, lim.burst, lim.deferredMax, func(x unlimitedBucket) bool {
+			return lim.admitReady(x) && lim.admitHeadroomOK(x, rate, 0, provisional)
+		})
+	}
+	waitMs := min(max(satAdd(next, -nowMs), 1), lim.maxWaitMs)
 	return UnlimitedAdmit{}, &UnlimitedPaceError{
 		RetryAfter: time.Duration(waitMs) * time.Millisecond,
 		Reason:     UnlimitedPaceReasonSlowLaneBucket,
@@ -1957,7 +2140,7 @@ func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedL
 		paced := min(units, over)
 		debit := paced
 		if lim.deferOn() {
-			debit = min(paced, max(satAdd(b.bal, lim.closeCapUnits(rate)), 0))
+			debit = min(paced, max(satAdd(b.bal, lim.closeCapUnits(rate, b.deferred)), 0))
 		}
 		b.bal = satAdd(b.bal, -debit)
 		b.deferred = satAdd(b.deferred, paced-debit)
@@ -2114,7 +2297,15 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 		}
 		next := row.nextAdmitMs
 		if lim.slowLaneBucketOn() {
-			next = lim.nextAdmitMs(nowMs, row.bucketAt(nowMs, lim, st.SlowLaneUnitsPerHour), st.SlowLaneUnitsPerHour)
+			b := row.bucketAt(nowMs, lim, st.SlowLaneUnitsPerHour)
+			next = lim.nextAdmitMs(nowMs, b, st.SlowLaneUnitsPerHour)
+			if lim.deferOn() {
+				st.SlowLaneDeferredUnits = b.deferred
+				st.SlowLaneDeferredMaxUnits = lim.deferredMax
+				st.SlowLaneDebtPct = lim.debtPct(b.deferred)
+				st.SlowLaneDebtWarning = lim.debtWarning(b.deferred)
+				st.SlowLaneInflightLimit = lim.inflightAt(b.deferred)
+			}
 		}
 		st.NextAdmitUTC = time.UnixMilli(max(next, nowMs)).UTC().Format(time.RFC3339)
 	}

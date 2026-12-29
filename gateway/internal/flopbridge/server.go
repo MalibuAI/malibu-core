@@ -660,6 +660,9 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 			if runErr == nil {
 				return pooled, res, nil
 			}
+			if ctx.Err() != nil {
+				return Candidate{}, SessionResult{}, ctx.Err()
+			}
 			lastErr = runErr
 
 			var se *SessionError
@@ -751,6 +754,9 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 			})
 			if runErr == nil {
 				return cand, res, true, nil
+			}
+			if ctx.Err() != nil {
+				return Candidate{}, SessionResult{}, true, ctx.Err()
 			}
 			lastErr = runErr
 

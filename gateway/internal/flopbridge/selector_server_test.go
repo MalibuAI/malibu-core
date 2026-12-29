@@ -2861,23 +2861,20 @@ rl.on("line", (line) => {
 func TestWalletQueueWithConcurrencyAndTryAcquire(t *testing.T) {
 	q := NewWalletQueueWithConcurrency(3, 6)
 	if q.MaxConcurrency() != 3 {
-		t.Fatalf("expected MaxConcurrency=3, got %d", q.MaxConcurrency())
+		t.Fatalf("MaxConcurrency=%d want 3", q.MaxConcurrency())
 	}
-
-	// TryAcquire succeeds only when Depth == 0.
 	tryRel, ok := q.TryAcquire()
 	if !ok || tryRel == nil {
-		t.Fatalf("expected TryAcquire to succeed when idle")
+		t.Fatalf("expected TryAcquire on idle queue")
 	}
 	if _, ok := q.TryAcquire(); ok {
 		t.Fatalf("expected second TryAcquire to fail while depth=%d", q.Depth())
 	}
 	tryRel()
 	if q.Depth() != 0 {
-		t.Fatalf("expected depth 0 after TryAcquire release, got %d", q.Depth())
+		t.Fatalf("depth=%d want 0", q.Depth())
 	}
 
-	// 3 concurrent Acquire calls succeed immediately without blocking.
 	rels := make([]func(), 3)
 	for i := 0; i < 3; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -2889,36 +2886,29 @@ func TestWalletQueueWithConcurrencyAndTryAcquire(t *testing.T) {
 		rels[i] = rel
 	}
 	if q.Depth() != 3 {
-		t.Fatalf("expected depth 3 with 3 active slots, got %d", q.Depth())
+		t.Fatalf("depth=%d want 3", q.Depth())
 	}
 	if _, ok := q.TryAcquire(); ok {
-		t.Fatalf("expected TryAcquire to fail while live requests are active")
+		t.Fatalf("expected TryAcquire to fail while active")
 	}
 
-	// Callers 4..6 queue cleanly up to maxDepth=6.
 	queuedRels := make(chan func(), 3)
 	for i := 0; i < 3; i++ {
 		go func() {
-			rel, err := q.Acquire(context.Background())
-			if err == nil {
+			if rel, err := q.Acquire(context.Background()); err == nil {
 				queuedRels <- rel
 			}
 		}()
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for q.Depth() < 6 && time.Now().Before(deadline) {
+	for dl := time.Now().Add(2 * time.Second); q.Depth() < 6 && time.Now().Before(dl); {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if q.Depth() != 6 {
-		t.Fatalf("expected depth 6 (3 active + 3 queued), got %d", q.Depth())
+		t.Fatalf("depth=%d want 6", q.Depth())
 	}
-
-	// 7th caller is rejected immediately with ErrQueueFull.
 	if _, err := q.Acquire(context.Background()); !errors.Is(err, ErrQueueFull) {
-		t.Fatalf("expected 7th Acquire to fail with ErrQueueFull, got %v", err)
+		t.Fatalf("7th Acquire err=%v want ErrQueueFull", err)
 	}
-
-	// Release active callers so queued callers acquire and release cleanly.
 	for _, rel := range rels {
 		rel()
 	}
@@ -2931,10 +2921,9 @@ func TestWalletQueueWithConcurrencyAndTryAcquire(t *testing.T) {
 		}
 	}
 	if q.Depth() != 0 {
-		t.Fatalf("expected depth 0 after draining all 6 callers, got %d", q.Depth())
+		t.Fatalf("depth=%d want 0", q.Depth())
 	}
 
-	// Race TryAcquire against concurrent Acquire/release bursts and verify depth never leaks or goes negative.
 	var wg sync.WaitGroup
 	for g := 0; g < 6; g++ {
 		wg.Add(1)
@@ -2944,70 +2933,48 @@ func TestWalletQueueWithConcurrencyAndTryAcquire(t *testing.T) {
 				if id%2 == 0 {
 					if rel, ok := q.TryAcquire(); ok {
 						if d := q.Depth(); d < 1 {
-							t.Errorf("TryAcquire observed invalid depth %d", d)
+							t.Errorf("invalid TryAcquire depth %d", d)
 						}
 						rel()
 					}
-				} else {
-					if rel, err := q.Acquire(context.Background()); err == nil {
-						if d := q.Depth(); d < 1 {
-							t.Errorf("Acquire observed invalid depth %d", d)
-						}
-						rel()
+				} else if rel, err := q.Acquire(context.Background()); err == nil {
+					if d := q.Depth(); d < 1 {
+						t.Errorf("invalid Acquire depth %d", d)
 					}
+					rel()
 				}
 			}
 		}(g)
 	}
 	wg.Wait()
 	if q.Depth() != 0 {
-		t.Fatalf("expected depth 0 after concurrent Acquire/TryAcquire stress, got %d", q.Depth())
+		t.Fatalf("post-stress depth=%d want 0", q.Depth())
 	}
 }
 
 func TestServerPoolRunnerConcurrentSameModelSpreadsMinersAndFallsBackSingleMiner(t *testing.T) {
 	minerA, pubA := syntheticSS58(t, 42, 201)
 	minerB, pubB := syntheticSS58(t, 42, 202)
-
 	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"offer": map[string]any{
-				"model":     "qwen/qwen3-32b-fp8",
-				"minEscrow": "5000000000000000000",
-				"maxTokens": 4096,
-			},
+			"offer":          map[string]any{"model": "qwen/qwen3-32b-fp8", "minEscrow": "5000000000000000000", "maxTokens": 4096},
 			"minerSignature": "0x01",
 		})
 	}))
 	defer offerSrv.Close()
 
 	var singleMinerMode atomic.Bool
-	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		miners := []map[string]any{
-			{
-				"account":     minerA,
-				"status":      "ok",
-				"active":      true,
-				"keyBinding":  map[string]any{"status": "bound"},
-				"model":       "qwen/qwen3-32b-fp8",
-				"minEscrow":   "5000000000000000000",
-				"uptime":      map[string]any{"ready24h": 1.0},
-				"reliability": map[string]any{"settled": 200, "slashes": 0},
-				"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
-			},
+	mkEntry := func(acct string, settled int) map[string]any {
+		return map[string]any{
+			"account": acct, "status": "ok", "active": true, "keyBinding": map[string]any{"status": "bound"},
+			"model": "qwen/qwen3-32b-fp8", "minEscrow": "5000000000000000000", "uptime": map[string]any{"ready24h": 1.0},
+			"reliability": map[string]any{"settled": settled, "slashes": 0}, "endpoints": []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
 		}
+	}
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		miners := []map[string]any{mkEntry(minerA, 200)}
 		if !singleMinerMode.Load() {
-			miners = append(miners, map[string]any{
-				"account":     minerB,
-				"status":      "ok",
-				"active":      true,
-				"keyBinding":  map[string]any{"status": "bound"},
-				"model":       "qwen/qwen3-32b-fp8",
-				"minEscrow":   "5000000000000000000",
-				"uptime":      map[string]any{"ready24h": 0.99},
-				"reliability": map[string]any{"settled": 150, "slashes": 0},
-				"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
-			})
+			miners = append(miners, mkEntry(minerB, 150))
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"miners": miners})
 	}))
@@ -3015,81 +2982,37 @@ func TestServerPoolRunnerConcurrentSameModelSpreadsMinersAndFallsBackSingleMiner
 
 	dir := t.TempDir()
 	script := filepath.Join(dir, "concurrent_mock_pool_worker.mjs")
-	// Concurrent NDJSON worker:
-	// - "spread-hold" on minerA blocks until a concurrent turn on minerB arrives (proving true parallelism!).
-	// - per-slot lock serializes concurrent turns routed to the SAME miner (single-miner fallback).
-	// - "trigger-busy" emits code:"server_busy" (HTTP 429, FailoverMiner:false).
 	src := `import readline from "node:readline";
-const minerA = ` + fmt.Sprintf("%q", minerA) + `;
-const minerB = ` + fmt.Sprintf("%q", minerB) + `;
-let releaseSpreadA = null;
-let sawSpreadB = false;
-const slotLocks = new Map();
-
+const minerA = ` + fmt.Sprintf("%q", minerA) + `, minerB = ` + fmt.Sprintf("%q", minerB) + `;
+let releaseSpreadA = null, sawSpreadB = false, evictions = 0;
+const canceledIds = new Set(), slotLocks = new Map();
 async function withSlot(key, fn) {
   const prev = slotLocks.get(key) ?? Promise.resolve();
-  let rel;
-  const next = new Promise((r) => { rel = r; });
-  const tail = prev.then(() => next);
-  slotLocks.set(key, tail);
+  let rel; const next = new Promise((r) => { rel = r; });
+  const tail = prev.then(() => next); slotLocks.set(key, tail);
   await prev;
-  try { return await fn(); }
-  finally {
-    rel();
-    if (slotLocks.get(key) === tail) slotLocks.delete(key);
-  }
+  try { return await fn(); } finally { rel(); if (slotLocks.get(key) === tail) slotLocks.delete(key); }
 }
-
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const m = JSON.parse(line);
-  if (m.op === "init") {
-    process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
-    return;
-  }
-  if (m.op === "shutdown") {
-    process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n");
-    process.exit(0);
-    return;
-  }
-  if (m.op === "evict") {
-    process.stdout.write(JSON.stringify({ id: m.id, ok: true, evicted: true, pool_active_sessions: 1 }) + "\n");
-    return;
-  }
+  if (m.op === "init") return void process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
+  if (m.op === "shutdown") { process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n"); process.exit(0); }
+  if (m.op === "evict") { evictions += 1; return void process.stdout.write(JSON.stringify({ id: m.id, ok: true, evicted: true, pool_active_sessions: 1 }) + "\n"); }
+  if (m.op === "cancel") { canceledIds.add(m.targetId); return void process.stdout.write(JSON.stringify({ id: m.id, ok: true, canceled: true }) + "\n"); }
   if (m.op === "turn") {
     const prompt = m.chat?.messages?.[0]?.content ?? "";
     if (prompt === "trigger-busy") {
-      process.stdout.write(JSON.stringify({
-        id: m.id, ok: false, code: "server_busy", message: "all pooled FLOP session slots are busy", failoverMiner: false,
-      }) + "\n");
-      return;
+      return void process.stdout.write(JSON.stringify({ id: m.id, ok: false, code: "server_busy", message: "all pooled FLOP session slots are busy", failoverMiner: false }) + "\n");
     }
-    const key = m.model + "\n" + m.miner;
-    withSlot(key, async () => {
-      if (prompt === "spread-hold" && m.miner === minerA) {
-        if (!sawSpreadB) {
-          await new Promise((res) => { releaseSpreadA = res; });
-        }
-      } else if (prompt === "spread-peer" && m.miner === minerB) {
-        sawSpreadB = true;
-        if (releaseSpreadA) {
-          const r = releaseSpreadA;
-          releaseSpreadA = null;
-          r();
-        }
-      } else if (prompt === "single-hold") {
-        await new Promise((r) => setTimeout(r, 60));
+    withSlot(m.model + "\n" + m.miner, async () => {
+      if (canceledIds.delete(m.id)) {
+        return void process.stdout.write(JSON.stringify({ id: m.id, ok: false, code: "timeout", message: "canceled", failoverMiner: true }) + "\n");
       }
-      process.stdout.write(JSON.stringify({
-        id: m.id,
-        ok: true,
-        reply: "miner:" + m.miner,
-        finish_reason: "stop",
-        prompt_tokens: 10,
-        completion_tokens: 5,
-        session_turns: 1,
-        pool_active_sessions: 1,
-      }) + "\n");
+      if (prompt === "spread-hold" && m.miner === minerA && !sawSpreadB) await new Promise((res) => { releaseSpreadA = res; });
+      else if (prompt === "spread-peer" && m.miner === minerB) { sawSpreadB = true; const r = releaseSpreadA; releaseSpreadA = null; r?.(); }
+      else if (prompt === "single-hold") await new Promise((r) => setTimeout(r, 60));
+      process.stdout.write(JSON.stringify({ id: m.id, ok: true, reply: "miner:" + m.miner + ":evicts=" + evictions, finish_reason: "stop", prompt_tokens: 10, completion_tokens: 5, session_turns: 1, pool_active_sessions: 1 }) + "\n");
     });
   }
 });`
@@ -3119,15 +3042,11 @@ rl.on("line", (line) => {
 		_ = srv.Close(cctx)
 	}()
 
-	// Verify /healthz exposes max_concurrency=3.
 	hRec := httptest.NewRecorder()
 	srv.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	var hz map[string]any
-	if err := json.Unmarshal(hRec.Body.Bytes(), &hz); err != nil {
-		t.Fatalf("unmarshal healthz: %v", err)
-	}
-	if hz["max_concurrency"] != float64(3) {
-		t.Fatalf("expected /healthz max_concurrency=3, got %v", hz["max_concurrency"])
+	if err := json.Unmarshal(hRec.Body.Bytes(), &hz); err != nil || hz["max_concurrency"] != float64(3) {
+		t.Fatalf("healthz max_concurrency=%v err=%v", hz["max_concurrency"], err)
 	}
 
 	doChat := func(prompt string) (int, string) {
@@ -3140,67 +3059,44 @@ rl.on("line", (line) => {
 		return rec.Code, rec.Body.String()
 	}
 
-	// Warm minerA first so minerA is tracked in PoolRunner.active.
-	codeWarm, bodyWarm := doChat("warm")
-	if codeWarm != http.StatusOK || !strings.Contains(bodyWarm, "miner:"+minerA) {
-		t.Fatalf("expected initial warm turn on minerA, code=%d body=%s", codeWarm, bodyWarm)
+	if c, b := doChat("warm"); c != http.StatusOK || !strings.Contains(b, "miner:"+minerA) {
+		t.Fatalf("warm turn code=%d body=%s", c, b)
 	}
 
-	// 1) Multi-miner concurrency: Request 1 reuses warm minerA and blocks until Request 2
-	//    skips busy minerA (via LookupPooled + BusyMiners) and runs concurrently on minerB!
 	type chatOut struct {
 		code int
 		body string
 	}
-	res1Ch := make(chan chatOut, 1)
-	res2Ch := make(chan chatOut, 1)
-	go func() {
-		c, b := doChat("spread-hold")
-		res1Ch <- chatOut{c, b}
-	}()
-	// Wait until minerA is marked busy in PoolRunner.
+	res1Ch, res2Ch := make(chan chatOut, 1), make(chan chatOut, 1)
+	go func() { c, b := doChat("spread-hold"); res1Ch <- chatOut{c, b} }()
 	pr := srv.runner.(*PoolRunner)
-	deadline := time.Now().Add(2 * time.Second)
-	for len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(deadline) {
+	for dl := time.Now().Add(2 * time.Second); len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(dl); {
 		time.Sleep(5 * time.Millisecond)
 	}
-	go func() {
-		c, b := doChat("spread-peer")
-		res2Ch <- chatOut{c, b}
-	}()
+	go func() { c, b := doChat("spread-peer"); res2Ch <- chatOut{c, b} }()
 
 	var out1, out2 chatOut
 	select {
 	case out1 = <-res1Ch:
 	case <-time.After(4 * time.Second):
-		t.Fatalf("timed out waiting for concurrent Request 1 on minerA (Request 2 did not run concurrently on minerB)")
+		t.Fatalf("timed out waiting for Request 1 on minerA")
 	}
 	select {
 	case out2 = <-res2Ch:
 	case <-time.After(4 * time.Second):
-		t.Fatalf("timed out waiting for concurrent Request 2 on minerB")
+		t.Fatalf("timed out waiting for Request 2 on minerB")
 	}
-	if out1.code != http.StatusOK || !strings.Contains(out1.body, "miner:"+minerA) {
-		t.Fatalf("Request 1 unexpected status=%d body=%s", out1.code, out1.body)
-	}
-	if out2.code != http.StatusOK || !strings.Contains(out2.body, "miner:"+minerB) {
-		t.Fatalf("Request 2 expected routing to minerB, got status=%d body=%s", out2.code, out2.body)
+	if out1.code != http.StatusOK || !strings.Contains(out1.body, "miner:"+minerA) || out2.code != http.StatusOK || !strings.Contains(out2.body, "miner:"+minerB) {
+		t.Fatalf("spread failed: out1=%+v out2=%+v", out1, out2)
 	}
 
-	// 2) server_busy returns HTTP 429 without marking miner bad or evicting active sessions.
-	busyCode, busyBody := doChat("trigger-busy")
-	if busyCode != http.StatusTooManyRequests || !strings.Contains(busyBody, `"code":"server_busy"`) {
-		t.Fatalf("expected 429 server_busy, got code=%d body=%s", busyCode, busyBody)
+	if busyCode, busyBody := doChat("trigger-busy"); busyCode != http.StatusTooManyRequests || !strings.Contains(busyBody, `"code":"server_busy"`) {
+		t.Fatalf("expected 429 server_busy, got %d %s", busyCode, busyBody)
 	}
-	if srv.selector.isBad(pubA) || srv.selector.isBad(pubB) {
-		t.Fatalf("server_busy must not mark miners bad")
-	}
-	if pr.ActiveSessions() != 2 {
-		t.Fatalf("server_busy must not evict active sessions, got %d", pr.ActiveSessions())
+	if srv.selector.isBad(pubA) || srv.selector.isBad(pubB) || pr.ActiveSessions() != 2 {
+		t.Fatalf("server_busy mutated badMiners or activeSessions=%d", pr.ActiveSessions())
 	}
 
-	// 3) Single-miner fallback: evict minerB and switch catalog to ONLY minerA.
-	//    While Request 1 holds minerA, Request 2 falls back to minerA instead of 503 no_healthy_miners.
 	_ = pr.Evict(context.Background(), "qwen/qwen3-32b-fp8", minerB)
 	singleMinerMode.Store(true)
 	futureNow := time.Now().Add(5 * time.Minute)
@@ -3208,83 +3104,72 @@ rl.on("line", (line) => {
 	srv.selector.now = func() time.Time { return futureNow }
 	srv.selector.mu.Unlock()
 
-	s1Ch := make(chan chatOut, 1)
-	s2Ch := make(chan chatOut, 1)
-	go func() {
-		c, b := doChat("single-hold")
-		s1Ch <- chatOut{c, b}
-	}()
-	deadline = time.Now().Add(2 * time.Second)
-	for len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(deadline) {
+	s1Ch, s2Ch := make(chan chatOut, 1), make(chan chatOut, 1)
+	go func() { c, b := doChat("single-hold"); s1Ch <- chatOut{c, b} }()
+	for dl := time.Now().Add(2 * time.Second); len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(dl); {
 		time.Sleep(5 * time.Millisecond)
 	}
-	go func() {
-		c, b := doChat("single-follow")
-		s2Ch <- chatOut{c, b}
-	}()
-	s1 := <-s1Ch
-	s2 := <-s2Ch
-	if s1.code != http.StatusOK || !strings.Contains(s1.body, "miner:"+minerA) {
-		t.Fatalf("single-miner Request 1 failed: code=%d body=%s", s1.code, s1.body)
+	go func() { c, b := doChat("single-follow"); s2Ch <- chatOut{c, b} }()
+	s1, s2 := <-s1Ch, <-s2Ch
+	if s1.code != http.StatusOK || !strings.Contains(s1.body, "miner:"+minerA) || s2.code != http.StatusOK || !strings.Contains(s2.body, "miner:"+minerA) {
+		t.Fatalf("single-miner fallback failed: s1=%+v s2=%+v", s1, s2)
 	}
-	if s2.code != http.StatusOK || !strings.Contains(s2.body, "miner:"+minerA) {
-		t.Fatalf("single-miner fallback Request 2 expected 200 on minerA, got code=%d body=%s", s2.code, s2.body)
+
+	// Canceling a queued single-miner fallback request must NOT evict or mark bad the healthy slot.
+	holdCh := make(chan chatOut, 1)
+	go func() { c, b := doChat("single-hold"); holdCh <- chatOut{c, b} }()
+	for dl := time.Now().Add(2 * time.Second); len(pr.BusyMiners("qwen/qwen3-32b-fp8")) == 0 && time.Now().Before(dl); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	cReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-32B-FP8","messages":[{"role":"user","content":"queued-cancel"}]}`)).WithContext(cCtx)
+	cReq.Header.Set("Content-Type", "application/json")
+	cReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	srv.ServeHTTP(httptest.NewRecorder(), cReq)
+	cCancel()
+	if h := <-holdCh; h.code != http.StatusOK {
+		t.Fatalf("in-flight turn failed when queued peer canceled: %d %s", h.code, h.body)
+	}
+	if srv.selector.isBad(pubA) {
+		t.Fatalf("queued caller cancellation must not mark healthy minerA bad")
+	}
+	if _, ok := pr.LookupPooled("qwen/qwen3-32b-fp8"); !ok {
+		t.Fatalf("queued caller cancellation must leave minerA warm in pool")
+	}
+	if reuseCode, reuseBody := doChat("after-cancel"); reuseCode != http.StatusOK || !strings.Contains(reuseBody, ":evicts=1") {
+		t.Fatalf("expected 0 extra evictions after queued cancel, code=%d body=%s", reuseCode, reuseBody)
 	}
 }
 
 func TestPoolRunnerDelayedStatusReconciliationPreservesNewerSessions(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "delayed_status_worker.mjs")
-	// Worker captures an older snapshot when op:"status" arrives, blocks until
-	// concurrent turns finish in Go, and then emits the stale status snapshot.
 	src := `import readline from "node:readline";
-let releaseStatus = null;
-let statusPending = false;
-let completedTurnsWhileStatusHeld = 0;
+let releaseStatus = null, statusPending = false, doneWhileHeld = 0;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const m = JSON.parse(line);
-  if (m.op === "init") {
-    process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
-    return;
-  }
-  if (m.op === "shutdown") {
-    process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n");
-    process.exit(0);
-    return;
-  }
+  if (m.op === "init") return void process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + "\n");
+  if (m.op === "shutdown") { process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 0 }) + "\n"); process.exit(0); }
   if (m.op === "status") {
     statusPending = true;
-    // Older pre-turn snapshot: miner-bumped had turns=1, miner-new & miner-stale absent.
-    const staleSessions = [{ model: "qwen/qwen3-14b", miner: "miner-bumped", turns: 1, last_used_at: 1000 }];
+    const stale = [{ model: "qwen/qwen3-14b", miner: "miner-bumped", turns: 1, last_used_at: 1000 }];
     (async () => {
       await new Promise((res) => { releaseStatus = res; });
-      // Wait briefly so Go finishes recording both turn completions before receiving delayed status.
       await new Promise((r) => setTimeout(r, 25));
-      process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 1, sessions: staleSessions }) + "\n");
+      process.stdout.write(JSON.stringify({ id: m.id, ok: true, pool_active_sessions: 1, sessions: stale }) + "\n");
     })();
     return;
   }
   if (m.op === "turn") {
     const turns = m.miner === "miner-bumped" ? 4 : 1;
-    process.stdout.write(JSON.stringify({
-      id: m.id, ok: true, reply: "ok", finish_reason: "stop", prompt_tokens: 4, completion_tokens: 2,
-      session_turns: turns, pool_active_sessions: 2,
-    }) + "\n");
-    if (statusPending) {
-      completedTurnsWhileStatusHeld += 1;
-      if (completedTurnsWhileStatusHeld >= 2 && releaseStatus) {
-        const r = releaseStatus;
-        releaseStatus = null;
-        r();
-      }
-    }
+    process.stdout.write(JSON.stringify({ id: m.id, ok: true, reply: "ok", finish_reason: "stop", prompt_tokens: 4, completion_tokens: 2, session_turns: turns, pool_active_sessions: 2 }) + "\n");
+    if (statusPending && ++doneWhileHeld >= 2) { const r = releaseStatus; releaseStatus = null; r?.(); }
   }
 });`
 	if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
 	cfg := testBridgeConfig(t, "", "", nil, nil)
 	cfg.Session.Pool.Enabled = true
 	cfg.Session.Pool.ScriptPath = script
@@ -3302,53 +3187,56 @@ rl.on("line", (line) => {
 	}()
 
 	now := time.Now()
-	staleCand := Candidate{Miner: "miner-stale", Endpoint: "https://stale.example.invalid", Model: "qwen/qwen3-8b", EffectiveEscrowFLOP: 5, MaxTokens: 64}
-	bumpedCand := Candidate{Miner: "miner-bumped", Endpoint: "https://bumped.example.invalid", Model: "qwen/qwen3-14b", EffectiveEscrowFLOP: 5, MaxTokens: 64}
-	newCand := Candidate{Miner: "miner-new", Endpoint: "https://new.example.invalid", Model: "qwen/qwen3-32b-fp8", EffectiveEscrowFLOP: 5, MaxTokens: 64}
-
-	// Start worker with an initial turn on miner-bumped, plus seed a stale pre-snapshot entry.
+	mkCand := func(miner, model string) Candidate {
+		return Candidate{Miner: miner, Endpoint: "https://" + miner + ".example.invalid", Model: model, EffectiveEscrowFLOP: 5, MaxTokens: 64}
+	}
+	staleCand := mkCand("miner-stale", "qwen/qwen3-8b")
+	bumpedCand := mkCand("miner-bumped", "qwen/qwen3-14b")
+	newCand := mkCand("miner-new", "qwen/qwen3-32b-fp8")
 	chat := ChatTurnPayload{Messages: []map[string]any{{"role": "user", "content": "hi"}}}
+
 	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: bumpedCand, Chat: chat}); err != nil {
 		t.Fatalf("initial turn: %v", err)
 	}
-	pr.setActive(poolKey(staleCand.Model, staleCand.Miner), trackedPooledSession{
-		candidate: staleCand,
-		turns:     1,
-		lastUsed:  now,
-	})
+	pr.setActive(poolKey(staleCand.Model, staleCand.Miner), trackedPooledSession{candidate: staleCand, turns: 1, lastUsed: now})
 
 	reapErrCh := make(chan error, 1)
-	go func() {
-		reapErrCh <- pr.ReapExpired(context.Background())
-	}()
+	go func() { reapErrCh <- pr.ReapExpired(context.Background()) }()
 	time.Sleep(20 * time.Millisecond)
 
-	// While ReapExpired's op:"status" is in flight, complete a turn bumping miner-bumped to 4
-	// and a turn opening brand-new miner-new.
-	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: bumpedCand, Chat: chat}); err != nil {
-		t.Fatalf("bumped turn: %v", err)
+	for _, c := range []Candidate{bumpedCand, newCand} {
+		if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: c, Chat: chat}); err != nil {
+			t.Fatalf("turn %s: %v", c.Miner, err)
+		}
 	}
-	if _, err := pr.RunDirectSession(context.Background(), SessionRequest{Candidate: newCand, Chat: chat}); err != nil {
-		t.Fatalf("new turn: %v", err)
-	}
-
 	if err := <-reapErrCh; err != nil {
 		t.Fatalf("ReapExpired: %v", err)
 	}
-
-	// Stale pre-snapshot entry (not modified since snapSeq and absent from status) must be pruned.
 	if _, ok := pr.LookupPooled(staleCand.Model); ok {
-		t.Fatalf("expected pre-snapshot stale session to be pruned by ReapExpired")
+		t.Fatalf("expected stale session pruned")
 	}
-	// Newly opened session must NOT be deleted by the older status snapshot.
 	if got, ok := pr.LookupPooled(newCand.Model); !ok || got.Miner != newCand.Miner {
-		t.Fatalf("expected newer session %s preserved across delayed status reconciliation, ok=%v got=%+v", newCand.Miner, ok, got)
+		t.Fatalf("expected newer session preserved, ok=%v got=%+v", ok, got)
 	}
-	// Bumped turn count (4) must NOT be rolled back to stale snapshot's turns=1.
+	k := poolKey(bumpedCand.Model, bumpedCand.Miner)
 	pr.activeMu.Lock()
-	bumpedEntry, hasBumped := pr.active[poolKey(bumpedCand.Model, bumpedCand.Miner)]
+	bumpedTurns := pr.active[k].turns
 	pr.activeMu.Unlock()
-	if !hasBumped || bumpedEntry.turns != 4 {
-		t.Fatalf("expected bumped turns=4 preserved across delayed status reconciliation, got %+v (ok=%v)", bumpedEntry, hasBumped)
+	if bumpedTurns != 4 {
+		t.Fatalf("expected turns=4 preserved, got %d", bumpedTurns)
+	}
+
+	// Out-of-order same-slot worker replies must apply strictly in worker completion order.
+	pr.applyWorkerActive(k, 20, trackedPooledSession{candidate: bumpedCand, turns: 6, lastUsed: now}, false)
+	pr.applyWorkerActive(k, 19, trackedPooledSession{candidate: bumpedCand, turns: 5, lastUsed: now}, false)
+	pr.activeMu.Lock()
+	if pr.active[k].turns != 6 {
+		t.Fatalf("expected rseq=19 ignored in favor of rseq=20, got %d", pr.active[k].turns)
+	}
+	pr.activeMu.Unlock()
+	pr.applyWorkerDelete(k, 22)
+	pr.applyWorkerActive(k, 21, trackedPooledSession{candidate: bumpedCand, turns: 7, lastUsed: now}, false)
+	if _, ok := pr.LookupPooled(bumpedCand.Model); ok {
+		t.Fatalf("expected rseq=21 active ignored after rseq=22 close/delete")
 	}
 }

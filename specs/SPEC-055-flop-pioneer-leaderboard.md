@@ -178,4 +178,5 @@ when `session.pool.enabled` is active, `flop-bridge` runs up to
 parallel while serializing single-wallet on-chain spends, exposes
 `max_concurrency` on `GET /healthz`, and returns HTTP `429` (`rate_limit_error`,
 `code: "server_busy"`) when the execution queue or all pooled session slots are
-saturated.
+saturated (internal loopback operational endpoints `/healthz` and
+`flop-bridge.yaml` have no `schemas/` JSON Schema artifact).

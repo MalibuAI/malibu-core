@@ -121,6 +121,7 @@ type poolWorkerResponse struct {
 
 type poolReply struct {
 	resp poolWorkerResponse
+	seq  uint64
 	err  error
 }
 
@@ -153,6 +154,7 @@ type PoolRunner struct {
 	scriptPath string
 	journalDir string
 	seq        atomic.Int64
+	replySeq   atomic.Uint64
 	nowFunc    func() time.Time
 
 	lifeMu   sync.Mutex
@@ -169,10 +171,11 @@ type PoolRunner struct {
 	pendMu  sync.Mutex
 	pending map[int64]chan poolReply
 
-	activeMu sync.Mutex
-	mutSeq   uint64
-	active   map[string]trackedPooledSession
-	inFlight map[string][]inFlightCall
+	activeMu    sync.Mutex
+	mutSeq      uint64
+	active      map[string]trackedPooledSession
+	keyReplySeq map[string]uint64
+	inFlight    map[string][]inFlightCall
 }
 
 // NewPoolRunner resolves pool_worker.mjs and prepares the owner-only journal directory.
@@ -192,13 +195,14 @@ func NewPoolRunner(cfg Config) (*PoolRunner, error) {
 		return nil, fmt.Errorf("chmod pool journal_dir: %w", err)
 	}
 	return &PoolRunner{
-		cfg:        cfg,
-		scriptPath: resolved,
-		journalDir: journalDir,
-		pending:    make(map[int64]chan poolReply),
-		active:     make(map[string]trackedPooledSession),
-		inFlight:   make(map[string][]inFlightCall),
-		nowFunc:    time.Now,
+		cfg:         cfg,
+		scriptPath:  resolved,
+		journalDir:  journalDir,
+		pending:     make(map[int64]chan poolReply),
+		active:      make(map[string]trackedPooledSession),
+		keyReplySeq: make(map[string]uint64),
+		inFlight:    make(map[string][]inFlightCall),
+		nowFunc:     time.Now,
 	}, nil
 }
 
@@ -249,6 +253,7 @@ func (p *PoolRunner) clearActive() {
 	p.activeMu.Lock()
 	p.mutSeq++
 	clear(p.active)
+	clear(p.keyReplySeq)
 	clear(p.inFlight)
 	p.activeMu.Unlock()
 }
@@ -260,12 +265,47 @@ func (p *PoolRunner) deleteActive(key string) {
 	p.activeMu.Unlock()
 }
 
-func (p *PoolRunner) setActive(key string, entry trackedPooledSession) {
+func (p *PoolRunner) deleteActiveIfSoleInFlight(key string) {
 	p.activeMu.Lock()
-	p.mutSeq++
-	entry.updatedSeq = p.mutSeq
-	p.active[key] = entry
+	if len(p.inFlight[key]) <= 1 {
+		p.mutSeq++
+		delete(p.active, key)
+	}
 	p.activeMu.Unlock()
+}
+
+func (p *PoolRunner) applyWorkerDelete(key string, rseq uint64) {
+	p.activeMu.Lock()
+	if rseq == 0 || rseq >= p.keyReplySeq[key] {
+		if rseq > 0 {
+			p.keyReplySeq[key] = rseq
+		}
+		p.mutSeq++
+		delete(p.active, key)
+	}
+	p.activeMu.Unlock()
+}
+
+func (p *PoolRunner) applyWorkerActive(key string, rseq uint64, entry trackedPooledSession, preserveReusedLastUsed bool) {
+	p.activeMu.Lock()
+	if rseq == 0 || rseq >= p.keyReplySeq[key] {
+		if rseq > 0 {
+			p.keyReplySeq[key] = rseq
+		}
+		if preserveReusedLastUsed {
+			if existing, ok := p.active[key]; ok && existing.candidate.Endpoint == entry.candidate.Endpoint {
+				entry.lastUsed = existing.lastUsed
+			}
+		}
+		p.mutSeq++
+		entry.updatedSeq = p.mutSeq
+		p.active[key] = entry
+	}
+	p.activeMu.Unlock()
+}
+
+func (p *PoolRunner) setActive(key string, entry trackedPooledSession) {
+	p.applyWorkerActive(key, 0, entry, false)
 }
 
 func (p *PoolRunner) beginInFlight(key string, callID int64, cand Candidate) {
@@ -491,6 +531,7 @@ func (p *PoolRunner) readLoop(gen uint64, stdout io.ReadCloser) {
 			loopErr = fmt.Errorf("decode pool worker response: %w", err)
 			break
 		}
+		rseq := p.replySeq.Add(1)
 		p.pendMu.Lock()
 		ch, ok := p.pending[out.ID]
 		if ok {
@@ -499,7 +540,7 @@ func (p *PoolRunner) readLoop(gen uint64, stdout io.ReadCloser) {
 		p.pendMu.Unlock()
 		if ok {
 			select {
-			case ch <- poolReply{resp: out}:
+			case ch <- poolReply{resp: out, seq: rseq}:
 			default:
 			}
 		}
@@ -712,6 +753,11 @@ func (p *PoolRunner) writeRequest(req poolWorkerRequest) error {
 }
 
 func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolWorkerResponse, error) {
+	resp, _, err := p.exchangeSeq(ctx, req)
+	return resp, err
+}
+
+func (p *PoolRunner) exchangeSeq(ctx context.Context, req poolWorkerRequest) (poolWorkerResponse, uint64, error) {
 	ch := make(chan poolReply, 1)
 	p.pendMu.Lock()
 	p.pending[req.ID] = ch
@@ -721,7 +767,7 @@ func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolW
 		p.pendMu.Lock()
 		delete(p.pending, req.ID)
 		p.pendMu.Unlock()
-		return poolWorkerResponse{}, err
+		return poolWorkerResponse{}, 0, err
 	}
 
 	select {
@@ -729,8 +775,6 @@ func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolW
 		p.pendMu.Lock()
 		delete(p.pending, req.ID)
 		p.pendMu.Unlock()
-		// Request cooperative per-turn/prewarm abort without killing the worker or
-		// orphaning other healthy pooled sessions.
 		if req.Op == "turn" || req.Op == "prewarm" {
 			_ = p.writeRequest(poolWorkerRequest{
 				ID:       p.seq.Add(1),
@@ -738,12 +782,12 @@ func (p *PoolRunner) exchange(ctx context.Context, req poolWorkerRequest) (poolW
 				TargetID: req.ID,
 			})
 		}
-		return poolWorkerResponse{}, ctx.Err()
+		return poolWorkerResponse{}, 0, ctx.Err()
 	case reply := <-ch:
 		if reply.err != nil {
-			return poolWorkerResponse{}, reply.err
+			return poolWorkerResponse{}, 0, reply.err
 		}
-		return reply.resp, nil
+		return reply.resp, reply.seq, nil
 	}
 }
 
@@ -793,7 +837,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	key := poolKey(req.Candidate.Model, req.Candidate.Miner)
 	p.beginInFlight(key, turnID, req.Candidate)
 	defer p.endInFlight(key, turnID)
-	resp, err := p.exchange(ctx, poolWorkerRequest{
+	resp, rseq, err := p.exchangeSeq(ctx, poolWorkerRequest{
 		ID:          turnID,
 		Op:          "turn",
 		RequestID:   fmt.Sprintf("fb-%d-%d", p.nowFunc().UnixNano(), turnID),
@@ -807,7 +851,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			p.deleteActive(key)
+			p.deleteActiveIfSoleInFlight(key)
 			return SessionResult{}, &SessionError{
 				Code:          "timeout",
 				Message:       "FLOP pooled session timed out",
@@ -832,25 +876,23 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 			ChannelID:            resp.ChannelID,
 			RefundableAfterBlock: resp.RefundableAfterBlock,
 		})
-		// server_busy leaves all in-flight pooled slots untouched; other turn
-		// errors close the slot inside pool_worker.mjs.
 		if strings.TrimSpace(resp.Code) != "server_busy" {
-			p.deleteActive(key)
+			p.applyWorkerDelete(key, rseq)
 		}
 		return SessionResult{}, mapped
 	}
 
 	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
 	if resp.SessionClosed || (maxTurns > 0 && resp.SessionTurns >= maxTurns) {
-		p.deleteActive(key)
+		p.applyWorkerDelete(key, rseq)
 	} else {
 		trackedCand := req.Candidate
 		trackedCand.SignedOffer = nil
-		p.setActive(key, trackedPooledSession{
+		p.applyWorkerActive(key, rseq, trackedPooledSession{
 			candidate: trackedCand,
 			turns:     resp.SessionTurns,
 			lastUsed:  p.nowFunc(),
-		})
+		}, false)
 	}
 
 	finish := strings.TrimSpace(resp.FinishReason)
@@ -902,7 +944,7 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	key := poolKey(cand.Model, cand.Miner)
 	p.beginInFlight(key, prewarmID, cand)
 	defer p.endInFlight(key, prewarmID)
-	resp, err := p.exchange(ctx, poolWorkerRequest{
+	resp, rseq, err := p.exchangeSeq(ctx, poolWorkerRequest{
 		ID:          prewarmID,
 		Op:          "prewarm",
 		Miner:       cand.Miner,
@@ -913,8 +955,8 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 		SignedOffer: cand.SignedOffer,
 	})
 	if err != nil {
-		p.deleteActive(key)
 		if ctx.Err() != nil {
+			p.deleteActiveIfSoleInFlight(key)
 			return &SessionError{
 				Code:          "timeout",
 				Message:       "FLOP pooled session prewarm timed out",
@@ -922,6 +964,7 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 				FailoverMiner: true,
 			}
 		}
+		p.deleteActive(key)
 		return &SessionError{
 			Code:          "unavailable",
 			Message:       "FLOP pool worker disconnected during prewarm",
@@ -931,7 +974,7 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	}
 	if !resp.OK {
 		if strings.TrimSpace(resp.Code) != "server_busy" {
-			p.deleteActive(key)
+			p.applyWorkerDelete(key, rseq)
 		}
 		return mapRunnerError(runnerOutputEnvelope{
 			Code:                 resp.Code,
@@ -943,10 +986,8 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	}
 
 	if maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession; resp.SessionClosed || (maxTurns > 0 && resp.SessionTurns >= maxTurns) {
-		// Defensive cleanup: if the worker ever returns an exhausted/closed session,
-		// drop Go-side tracking (and evict from the worker if not already closed).
 		if resp.SessionClosed {
-			p.deleteActive(key)
+			p.applyWorkerDelete(key, rseq)
 		} else {
 			_ = p.Evict(ctx, cand.Model, cand.Miner)
 		}
@@ -955,20 +996,11 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 
 	trackedCand := cand
 	trackedCand.SignedOffer = nil
-	p.activeMu.Lock()
-	p.mutSeq++
-	existing, hasExisting := p.active[key]
-	lastUsed := p.nowFunc()
-	if resp.Reused && hasExisting && existing.candidate.Endpoint == trackedCand.Endpoint {
-		lastUsed = existing.lastUsed
-	}
-	p.active[key] = trackedPooledSession{
-		candidate:  trackedCand,
-		turns:      resp.SessionTurns,
-		lastUsed:   lastUsed,
-		updatedSeq: p.mutSeq,
-	}
-	p.activeMu.Unlock()
+	p.applyWorkerActive(key, rseq, trackedPooledSession{
+		candidate: trackedCand,
+		turns:     resp.SessionTurns,
+		lastUsed:  p.nowFunc(),
+	}, resp.Reused)
 	return nil
 }
 
@@ -985,7 +1017,7 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 	p.activeMu.Lock()
 	snapSeq := p.mutSeq
 	p.activeMu.Unlock()
-	resp, err := p.exchange(ctx, poolWorkerRequest{
+	resp, statusSeq, err := p.exchangeSeq(ctx, poolWorkerRequest{
 		ID: p.seq.Add(1),
 		Op: "status",
 	})
@@ -1006,10 +1038,7 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 		}
 		p.activeMu.Lock()
 		for key, entry := range p.active {
-			// Skip slots with in-flight turns or entries opened/updated since
-			// the status request was dispatched so a delayed snapshot never
-			// deletes a newer session or rolls back its turn count.
-			if len(p.inFlight[key]) > 0 || entry.updatedSeq > snapSeq {
+			if len(p.inFlight[key]) > 0 || entry.updatedSeq > snapSeq || (statusSeq > 0 && p.keyReplySeq[key] > statusSeq) {
 				continue
 			}
 			turns, alive := liveKeys[key]

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
@@ -26,7 +28,56 @@ type PassCard interface {
 const (
 	passDefaultSuccessURL = unlimitedRedirectOrigin + "/console/balance/?plan=pass&checkout=success"
 	passDefaultCancelURL  = unlimitedRedirectOrigin + "/console/balance/?plan=pass&checkout=cancel"
+
+	passInviteCheckWindow    = 10 * time.Minute
+	passInviteCheckMaxPerKey = 5
+	passInviteCheckMaxKeys   = 2048
 )
+
+var passInviteCheckLimiter struct {
+	mu      sync.Mutex
+	buckets map[string][]time.Time
+}
+
+func allowPassInviteCheck(accountID string, now time.Time) bool {
+	passInviteCheckLimiter.mu.Lock()
+	defer passInviteCheckLimiter.mu.Unlock()
+	if passInviteCheckLimiter.buckets == nil {
+		passInviteCheckLimiter.buckets = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-passInviteCheckWindow)
+	if _, exists := passInviteCheckLimiter.buckets[accountID]; !exists && len(passInviteCheckLimiter.buckets) >= passInviteCheckMaxKeys {
+		for k, ts := range passInviteCheckLimiter.buckets {
+			kept := ts[:0]
+			for _, t := range ts {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(passInviteCheckLimiter.buckets, k)
+			} else {
+				passInviteCheckLimiter.buckets[k] = kept
+			}
+		}
+		if len(passInviteCheckLimiter.buckets) >= passInviteCheckMaxKeys {
+			return false
+		}
+	}
+	ts := passInviteCheckLimiter.buckets[accountID]
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= passInviteCheckMaxPerKey {
+		passInviteCheckLimiter.buckets[accountID] = kept
+		return false
+	}
+	passInviteCheckLimiter.buckets[accountID] = append(kept, now)
+	return true
+}
 
 func (h *Handler) servePass(w http.ResponseWriter, r *http.Request, route string) {
 	accountID, ok := parseAccountIDHeader(w, r)
@@ -63,6 +114,11 @@ func (h *Handler) servePass(w http.ResponseWriter, r *http.Request, route string
 		inviteCode := strings.TrimSpace(r.URL.Query().Get("invite_code"))
 		inviteValid := false
 		if inviteCode != "" && cfg.InviteCodesEnabled {
+			if !allowPassInviteCheck(accountID, h.deps.Now()) {
+				w.Header().Set("Retry-After", "60")
+				writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many invite code checks; try again later")
+				return
+			}
 			var invErr error
 			inviteValid, invErr = h.deps.Store.PassInviteCodeValid(r.Context(), billing.HashPassInviteCode(inviteCode), h.deps.Now())
 			if invErr != nil {

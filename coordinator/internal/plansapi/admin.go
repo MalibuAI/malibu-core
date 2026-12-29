@@ -139,11 +139,11 @@ func (h *AdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Int64("revoked_count", res.RevokedCount).Int64("restored_credits", res.RestoredCredits).
 		Bool("stripe_canceled", stripeCanceled).
 		Msg("unlimited plan revoked by operator")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"account_id":       res.AccountID,
-		"revoked_count":    res.RevokedCount,
-		"restored_credits": res.RestoredCredits,
-		"unlimited":        res.Unlimited,
-		"stripe_canceled":  stripeCanceled,
+	writeJSON(w, http.StatusOK, struct {
+		billing.RevokeUnlimitedResult
+		StripeCanceled bool `json:"stripe_canceled"`
+	}{
+		RevokeUnlimitedResult: res,
+		StripeCanceled:        stripeCanceled,
 	})
 }

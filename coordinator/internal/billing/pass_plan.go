@@ -1095,6 +1095,7 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 			if _, err := conn.ExecContext(ctx, `
 UPDATE pass_subscriptions
    SET tier = ?, stripe_customer_id = ?, status = 'active',
+       cancel_at_period_end = 0, canceled_at_ms = 0,
        current_period_start_ms = ?, current_period_end_ms = ?,
        first_period_start_ms = ?, updated_at_utc = ?
  WHERE id = ?`, normTier, in.CustomerID, in.PeriodStartMs, in.PeriodEndMs, firstStart, stamp, existingID); err != nil {
@@ -1131,7 +1132,7 @@ ON CONFLICT(card_fingerprint) DO UPDATE SET
     issuer = excluded.issuer,
     country = excluded.country,
     brand = excluded.brand,
-    radar_active_listed = 0,
+    radar_active_listed = CASE WHEN pass_card_fingerprints.state = 'active' AND pass_card_fingerprints.stripe_subscription_id = excluded.stripe_subscription_id THEN pass_card_fingerprints.radar_active_listed ELSE 0 END,
     updated_at_utc = excluded.updated_at_utc`,
 			in.Card.Fingerprint, in.AccountID, in.CustomerID, in.SubscriptionID,
 			strings.ToLower(strings.TrimSpace(in.Card.Funding)),

@@ -113,6 +113,15 @@ describe("MalibuKeyManager attestation 429 handling", () => {
       (err: unknown) => err instanceof MalibuEHBPError && err.code === EHBPErrorCode.AttestationFailed,
     );
     assert.ok(sleeps.length > 0);
+    // Subsequent getKey(false) during cooldown must fail fast without extra requests or sleeps.
+    const attAfterFail = attCalls;
+    const sleepsAfterFail = sleeps.length;
+    await assert.rejects(
+      () => km.getKey(),
+      (err: unknown) => err instanceof MalibuEHBPError && err.code === EHBPErrorCode.AttestationFailed,
+    );
+    assert.equal(attCalls, attAfterFail);
+    assert.equal(sleeps.length, sleepsAfterFail);
 
     // After cooldown expires and server recovers, refresh succeeds.
     clock += 20_000;

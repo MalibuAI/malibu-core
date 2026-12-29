@@ -249,7 +249,7 @@ export class MalibuKeyManager {
         }
         continue;
       }
-      if (forceRefresh && now < this.failureCooldownUntil) {
+      if (now < this.failureCooldownUntil && (forceRefresh || !this.canUseCachedFallback(this.cached, now))) {
         throw new MalibuEHBPError(
           EHBPErrorCode.AttestationFailed,
           "attestation endpoint returned HTTP 429 (rate limited)",

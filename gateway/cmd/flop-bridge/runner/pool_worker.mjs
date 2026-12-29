@@ -74,6 +74,10 @@ function createSerializedSubmitter(baseSubmitter, walletSpendMutex, onBeforeSpen
   }
 
   async function prepare(pallet, method, args) {
+    if (pendingAbort !== null) {
+      abortPendingPrepared();
+      throw new Error("cannot prepare a second spend before sending or aborting the pending spend");
+    }
     const releaseSpend = await walletSpendMutex.acquire();
     let prepared;
     try {
@@ -486,6 +490,7 @@ export function createPoolWorker(deps = {}) {
   const activeTurns = new Map(); // msg.id -> AbortController
   const inFlightOps = new Set(); // active turn/prewarm/evict/status Promises
   let initialized = false;
+  let shuttingDownWorker = false;
   let client = null;
   let api = null;
   let pair = null;
@@ -755,6 +760,11 @@ export function createPoolWorker(deps = {}) {
     } finally {
       abortPendingPrepared();
     }
+    if (!initialized || shuttingDownWorker) {
+      openingSlots.delete(key);
+      await closeWithTimeout(session, deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS);
+      throw new PoolStopError("unavailable", "pool worker shut down during channel open", false);
+    }
     const rawOfferMax = preprobedOffer?.offer?.maxTurns;
     const offerMaxTurns = Number.isInteger(rawOfferMax) && rawOfferMax >= 1 ? rawOfferMax : undefined;
     const maxTurns = offerMaxTurns ? Math.min(cfg.maxTurnsPerSession, offerMaxTurns) : cfg.maxTurnsPerSession;
@@ -832,6 +842,7 @@ export function createPoolWorker(deps = {}) {
       maxSessions: Math.max(1, Number(c.maxSessions ?? 3)),
     };
     initialized = true;
+    shuttingDownWorker = false;
     return { id: msg.id, ok: true, payer: pair.address };
   }
 
@@ -1125,6 +1136,7 @@ export function createPoolWorker(deps = {}) {
   }
 
   async function handleShutdown(msg) {
+    shuttingDownWorker = true;
     abortAllInFlight();
     await drainInFlightBounded();
     openingSlots.clear();
@@ -1140,6 +1152,7 @@ export function createPoolWorker(deps = {}) {
     client = null;
     api = null;
     initialized = false;
+    shuttingDownWorker = false;
     return { id: msg.id, ok: true, pool_active_sessions: 0 };
   }
 

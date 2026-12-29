@@ -156,7 +156,6 @@ type SessionConfig struct {
 	BadMinerTTLSeconds    int        `yaml:"bad_miner_ttl_s"`
 	MaxAttempts           int        `yaml:"max_attempts"`
 	MaxQueueDepth         int        `yaml:"max_queue_depth"`
-	explicitMaxQueueDepth bool       `yaml:"-"`
 	Pool                  PoolConfig `yaml:"pool"`
 }
 
@@ -254,6 +253,7 @@ func DefaultConfig() Config {
 				IdleTTLSeconds:         900,
 				MaxTurnsPerSession:     20,
 				MaxSessions:            3,
+				MaxConcurrency:         3,
 				PrewarmIntervalSeconds: 60,
 				PrewarmMaxOpensPerHour: 4,
 			},
@@ -278,11 +278,15 @@ func LoadConfig(path string) (Config, error) {
 	}
 	cfg := DefaultConfig()
 	// Reset slice defaults when file declares models explicitly, and detect
-	// whether session.max_queue_depth was explicitly configured.
+	// omitted/null/zero session.max_queue_depth or session.pool.max_concurrency
+	// so ApplyDefaults derives pool-aware defaults without breaking legacy YAML.
 	var probe struct {
 		Models  []ModelConfig `yaml:"models"`
 		Session struct {
 			MaxQueueDepth *int `yaml:"max_queue_depth"`
+			Pool          struct {
+				MaxConcurrency *int `yaml:"max_concurrency"`
+			} `yaml:"pool"`
 		} `yaml:"session"`
 	}
 	if err := yaml.Unmarshal(data, &probe); err != nil {
@@ -293,8 +297,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if probe.Session.MaxQueueDepth == nil {
 		cfg.Session.MaxQueueDepth = 0
-	} else {
-		cfg.Session.explicitMaxQueueDepth = true
+	}
+	if probe.Session.Pool.MaxConcurrency == nil {
+		cfg.Session.Pool.MaxConcurrency = 0
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -458,7 +463,7 @@ func (c *Config) ApplyDefaults() {
 	if c.Session.MaxAttempts == 0 {
 		c.Session.MaxAttempts = def.Session.MaxAttempts
 	}
-	maxQueueUnset := c.Session.MaxQueueDepth == 0 && !c.Session.explicitMaxQueueDepth
+	maxQueueUnset := c.Session.MaxQueueDepth == 0
 	if maxQueueUnset {
 		c.Session.MaxQueueDepth = def.Session.MaxQueueDepth
 	}

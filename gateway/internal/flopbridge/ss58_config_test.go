@@ -221,13 +221,24 @@ session:
 		t.Fatalf("expected max_queue_depth < max_concurrency validation error, got %v", err)
 	}
 
-	// Explicit max_queue_depth: 0 in YAML must fail validation instead of being overwritten by defaults.
-	zeroQueuePath := filepath.Join(dir, "zero-queue.yaml")
-	if err := os.WriteFile(zeroQueuePath, []byte(cfgYAML+"  max_queue_depth: 0\n"), 0600); err != nil {
-		t.Fatal(err)
+	// Explicit max_queue_depth: 0 or null in YAML preserves legacy fallback to default queue depth,
+	// and DefaultConfig + Validate succeeds directly without calling ApplyDefaults.
+	for _, suffix := range []string{"  max_queue_depth: 0\n", "  max_queue_depth: null\n"} {
+		zeroOrNullPath := filepath.Join(dir, "zero-or-null-queue.yaml")
+		if err := os.WriteFile(zeroOrNullPath, []byte(cfgYAML+suffix), 0600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := LoadConfig(zeroOrNullPath)
+		if err != nil || loaded.Session.MaxQueueDepth != 8 {
+			t.Fatalf("expected %q to fall back to MaxQueueDepth=8, got depth=%d err=%v", strings.TrimSpace(suffix), loaded.Session.MaxQueueDepth, err)
+		}
 	}
-	if _, err := LoadConfig(zeroQueuePath); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth") {
-		t.Fatalf("expected explicit max_queue_depth: 0 to fail validation, got %v", err)
+	directDef := DefaultConfig()
+	directDef.APIKey = "direct-key"
+	directDef.Wallet = WalletConfig{URI: "//Alice"}
+	directDef.Session.Pool.Enabled = true
+	if err := directDef.Validate(); err != nil {
+		t.Fatalf("expected DefaultConfig with Pool.Enabled=true to pass Validate without ApplyDefaults, got %v", err)
 	}
 
 	// Previously valid small max_queue_depth with pool.enabled and omitted max_concurrency clamps default MaxConcurrency.

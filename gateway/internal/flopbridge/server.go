@@ -706,7 +706,8 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 		// Graceful single-miner fallback: all healthy miners for this model are
 		// currently busy in flight (not failed). Retry without busy-miner
 		// exclusion so the request queues cleanly on that miner's slot lock in
-		// pool_worker.mjs instead of failing with 503 no_healthy_miners.
+		// pool_worker.mjs (bounded by reqCtx's session.timeout_s deadline, which
+		// sends op:"cancel" immediately on expiry) instead of failing with 503.
 		usedBusyExclude = false
 		candidates, err = s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, attempted, s.cfg.Session.MaxAttempts)
 		if err != nil || len(candidates) == 0 {

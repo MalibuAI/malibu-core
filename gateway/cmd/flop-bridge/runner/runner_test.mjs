@@ -3406,6 +3406,8 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
   try {
     const hungTurnStarted = deferred();
     const cleanupHungTurn = deferred();
+    const lateOpenEntered = deferred();
+    const releaseLateOpen = deferred();
     const slowCloseEntered = deferred();
     const releaseSlowClose = deferred();
     let sawShutdownAbort = false;
@@ -3437,6 +3439,20 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
       computeChannel: {
         LongSession: {
           open: async (openCfg) => {
+            if (openCfg.miner === "5DoublePrep") {
+              await openCfg.submitter.prepare("computeChannel", "openChannel", ["first"]);
+              await openCfg.submitter.prepare("computeChannel", "openChannel", ["second"]);
+            }
+            if (openCfg.miner === "5LateOpen") {
+              lateOpenEntered.resolve();
+              await releaseLateOpen.promise;
+              return {
+                turn: async () => ({ channelId: new Uint8Array(32).fill(0x99), receipt: {} }),
+                close: async () => {
+                  closedCount += 1;
+                },
+              };
+            }
             if (openCfg.miner === "5ReopenSlot") {
               slotEvents.push("open:5ReopenSlot");
             }
@@ -3571,6 +3587,20 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
     await assert.rejects(() => leakedPrepared.send(), /aborted before send/);
     assert.equal(onChainAccountNonce, 0, "aborted prepare must not consume on-chain nonce");
 
+    // 1b) Double prepare() on the same slot before send() aborts and throws immediately instead of self-deadlocking.
+    const doublePrep = await worker.handle({
+      id: 29,
+      op: "turn",
+      miner: "5DoublePrep",
+      endpoint: "https://double-prep.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(doublePrep.ok, false);
+    assert.equal(onChainAccountNonce, 0, "double-prepare failure must release walletSpendMutex without consuming nonce");
+
     // 2) Slow journal.reserve() keeps walletSpendMutex held so concurrent opens get strictly sequential nonces [0, 1].
     const [slowA, fastB] = await Promise.all([
       worker.handle({
@@ -3639,7 +3669,8 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
       "open:5ReopenSlot",
     ]);
 
-    // 4) Start a turn that hangs indefinitely even after abort; verify duplicate init and bounded shutdown.
+    // 4) Start a turn that hangs indefinitely and an in-flight channel open that finishes after shutdown begins;
+    //    verify duplicate init, bounded shutdown, and that the late open closes immediately without leaking into sessions.
     void worker.handle({
       id: 3,
       op: "turn",
@@ -3650,7 +3681,17 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
       maxTokens: 32,
       chat: { messages: [{ role: "user", content: "hang" }] },
     });
-    await hungTurnStarted.promise;
+    const lateOpenPromise = worker.handle({
+      id: 33,
+      op: "turn",
+      miner: "5LateOpen",
+      endpoint: "https://late-open.example.invalid",
+      model: "qwen/qwen3-8b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "late" }] },
+    });
+    await Promise.all([hungTurnStarted.promise, lateOpenEntered.promise]);
 
     const dupInit = await worker.handle({ id: 4, op: "init", config: {} });
     assert.equal(dupInit.ok, true);
@@ -3664,6 +3705,13 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
     assert.ok(closedCount >= 4);
     assert.equal(disconnected, true);
     assert.ok(elapsed < 1000, `expected bounded shutdown drain, took ${elapsed}ms`);
+
+    const closedBeforeLateOpen = closedCount;
+    releaseLateOpen.resolve();
+    const lateRes = await lateOpenPromise;
+    assert.equal(lateRes.ok, false);
+    assert.equal(worker.getActiveSessions(), 0, "late open after shutdown must not leak into sessions map");
+    assert.equal(closedCount, closedBeforeLateOpen + 1, "late open after shutdown must close its newly opened session");
     cleanupHungTurn.reject(new Error("cleanup after shutdown test"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

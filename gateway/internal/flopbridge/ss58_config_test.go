@@ -221,6 +221,46 @@ session:
 		t.Fatalf("expected max_queue_depth < max_concurrency validation error, got %v", err)
 	}
 
+	// Explicit max_queue_depth: 0 in YAML must fail validation instead of being overwritten by defaults.
+	zeroQueuePath := filepath.Join(dir, "zero-queue.yaml")
+	if err := os.WriteFile(zeroQueuePath, []byte(cfgYAML+"  max_queue_depth: 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(zeroQueuePath); err == nil || !strings.Contains(err.Error(), "session.max_queue_depth") {
+		t.Fatalf("expected explicit max_queue_depth: 0 to fail validation, got %v", err)
+	}
+
+	// Previously valid small max_queue_depth with pool.enabled and omitted max_concurrency clamps default MaxConcurrency.
+	smallQueuePoolPath := filepath.Join(dir, "small-queue-pool.yaml")
+	if err := os.WriteFile(smallQueuePoolPath, []byte(cfgYAML+"  max_queue_depth: 2\n  pool:\n    enabled: true\n    max_sessions: 3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	smallQueuePoolCfg, err := LoadConfig(smallQueuePoolPath)
+	if err != nil {
+		t.Fatalf("expected small max_queue_depth with omitted max_concurrency to stay valid, got %v", err)
+	}
+	if smallQueuePoolCfg.Session.Pool.MaxConcurrency != 2 {
+		t.Fatalf("expected default MaxConcurrency clamped to explicit MaxQueueDepth=2, got %d", smallQueuePoolCfg.Session.Pool.MaxConcurrency)
+	}
+
+	// Completely omitted session block still populates defaults cleanly.
+	noSessionYAML := `
+listen: 127.0.0.1:8791
+api_key: env:TEST_FLOP_BRIDGE_KEY
+network: testnet
+rpc_url: wss://testnet.flop.network
+wallet:
+  uri: env:TEST_FLOP_WALLET_URI
+`
+	noSessionPath := filepath.Join(dir, "no-session.yaml")
+	if err := os.WriteFile(noSessionPath, []byte(noSessionYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	noSessionCfg, err := LoadConfig(noSessionPath)
+	if err != nil || noSessionCfg.Session.MaxQueueDepth != 8 || noSessionCfg.Session.Pool.MaxConcurrency != 3 {
+		t.Fatalf("expected omitted session block defaults (depth=8, concurrency=3), got cfg=%+v err=%v", noSessionCfg.Session, err)
+	}
+
 	// PrewarmModels validation.
 	prewarmDisabled := cfg
 	prewarmDisabled.Session.Pool.Enabled = false

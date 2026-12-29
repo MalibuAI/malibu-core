@@ -3402,3 +3402,152 @@ test("pool_worker LRU eviction skips busy slots and returns server_busy when all
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and invokes prepared.cancel on abandon", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-stuck-shutdown-"));
+  try {
+    const hungTurnStarted = deferred();
+    const cleanupHungTurn = deferred();
+    let sawShutdownAbort = false;
+    let closedCount = 0;
+    let disconnected = false;
+    let abandonCanceled = false;
+    let failReserveOnce = true;
+
+    const fakeSdk = {
+      FlopClient: {
+        createWithKeypair: async () => ({
+          api: {
+            genesisHash: { toU8a: () => new Uint8Array(32).fill(1) },
+            query: {
+              transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+              system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+            },
+          },
+          disconnect: async () => {
+            disconnected = true;
+          },
+        }),
+      },
+      computeChannel: {
+        LongSession: {
+          open: async (openCfg) => {
+            const prepared = await openCfg.submitter.prepare("computeChannel", "openChannel", [openCfg.miner]);
+            if (openCfg.miner === "5AbandonHook" && failReserveOnce) {
+              failReserveOnce = false;
+              throw new Error("reserve failed");
+            }
+            await prepared.send();
+            return {
+              turn: async () => {
+                const sig = openCfg.turnSignal;
+                sig?.addEventListener(
+                  "abort",
+                  () => {
+                    sawShutdownAbort = true;
+                  },
+                  { once: true },
+                );
+                hungTurnStarted.resolve();
+                // Intentionally ignore abort until after shutdown completes to verify bounded shutdown drain.
+                return await cleanupHungTurn.promise;
+              },
+              close: async () => {
+                closedCount += 1;
+              },
+            };
+          },
+        },
+        FileSpendJournal: class {},
+        FlopChainSubmitter: class {},
+      },
+    };
+
+    const worker = createPoolWorker({
+      sdk: fakeSdk,
+      signer: { address: "5Buyer" },
+      spendAbandonTimeoutMs: 20,
+      shutdownDrainTimeoutMs: 40,
+      journalFactory: () => ({ owner: "5Buyer" }),
+      submitterFactory: () => ({
+        waitsForFinality: true,
+        payer: "5Buyer",
+        async prepare() {
+          return {
+            cancel() {
+              abandonCanceled = true;
+            },
+            async send() {
+              return {};
+            },
+          };
+        },
+      }),
+      resolveModelIdentity: async (_api, model) => ({
+        requestedSlug: model,
+        registryModel: model,
+        registryVersion: "1",
+        modelHash: new Uint8Array(32).fill(0x11),
+        measuredRoot: new Uint8Array(32),
+        decodePolicyHash: new Uint8Array(32),
+        precision: 2,
+      }),
+    });
+
+    assert.equal(
+      (
+        await worker.handle({
+          id: 1,
+          op: "init",
+          config: { network: "local", rpcUrl: "ws://127.0.0.1:9944", journalDir: tmpDir, maxSessions: 2 },
+        })
+      ).ok,
+      true,
+    );
+
+    const abandoned = await worker.handle({
+      id: 2,
+      op: "turn",
+      miner: "5AbandonHook",
+      endpoint: "https://abandon.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(abandoned.ok, false);
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(abandonCanceled, true, "expected abandon timer to invoke prepared.cancel()");
+
+    // Start a turn that hangs indefinitely even after abort.
+    void worker.handle({
+      id: 3,
+      op: "turn",
+      miner: "5HungMiner",
+      endpoint: "https://hung.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "hang" }] },
+    });
+    await hungTurnStarted.promise;
+
+    // Duplicate init while initialized must not block on the hung in-flight turn.
+    const dupInit = await worker.handle({ id: 4, op: "init", config: {} });
+    assert.equal(dupInit.ok, true);
+
+    // Shutdown must abort active turns and finish within bounded drain timeout.
+    const t0 = Date.now();
+    const sd = await worker.handle({ id: 5, op: "shutdown" });
+    const elapsed = Date.now() - t0;
+    assert.equal(sd.ok, true);
+    assert.equal(sd.pool_active_sessions, 0);
+    assert.equal(sawShutdownAbort, true);
+    assert.equal(closedCount, 1);
+    assert.equal(disconnected, true);
+    assert.ok(elapsed < 1000, `expected bounded shutdown drain, took ${elapsed}ms`);
+    cleanupHungTurn.reject(new Error("cleanup after shutdown test"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -156,6 +156,7 @@ type SessionConfig struct {
 	BadMinerTTLSeconds    int        `yaml:"bad_miner_ttl_s"`
 	MaxAttempts           int        `yaml:"max_attempts"`
 	MaxQueueDepth         int        `yaml:"max_queue_depth"`
+	explicitMaxQueueDepth bool       `yaml:"-"`
 	Pool                  PoolConfig `yaml:"pool"`
 }
 
@@ -292,6 +293,8 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if probe.Session.MaxQueueDepth == nil {
 		cfg.Session.MaxQueueDepth = 0
+	} else {
+		cfg.Session.explicitMaxQueueDepth = true
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -455,7 +458,7 @@ func (c *Config) ApplyDefaults() {
 	if c.Session.MaxAttempts == 0 {
 		c.Session.MaxAttempts = def.Session.MaxAttempts
 	}
-	maxQueueUnset := c.Session.MaxQueueDepth == 0
+	maxQueueUnset := c.Session.MaxQueueDepth == 0 && !c.Session.explicitMaxQueueDepth
 	if maxQueueUnset {
 		c.Session.MaxQueueDepth = def.Session.MaxQueueDepth
 	}
@@ -488,6 +491,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Session.Pool.MaxConcurrency == 0 {
 		c.Session.Pool.MaxConcurrency = c.Session.Pool.MaxSessions
+		if !maxQueueUnset && c.Session.MaxQueueDepth > 0 && c.Session.Pool.MaxConcurrency > c.Session.MaxQueueDepth {
+			c.Session.Pool.MaxConcurrency = c.Session.MaxQueueDepth
+		}
 	}
 	if maxQueueUnset && c.Session.Pool.Enabled && c.Session.MaxQueueDepth < c.Session.Pool.MaxConcurrency {
 		c.Session.MaxQueueDepth = c.Session.Pool.MaxConcurrency

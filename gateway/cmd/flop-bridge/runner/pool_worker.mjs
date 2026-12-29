@@ -21,7 +21,8 @@ import {
 
 const PRECISIONS = ["FP32", "FP16", "BF16", "INT8", "INT4", "Mixed"];
 const CLOSE_TIMEOUT_MS = 30_000;
-const DEFAULT_SPEND_ABANDON_TIMEOUT_MS = 10_000;
+const DEFAULT_SPEND_ABANDON_TIMEOUT_MS = 30_000;
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
 const MAX_OFFER_PROBE_BYTES = 256 * 1024;
 const MAX_MULTI_POLICY_CANDIDATES = 8;
 const DEFAULT_MULTI_POLICY_PROBE_TIMEOUT_MS = 10_000;
@@ -49,6 +50,11 @@ function createMutex() {
   };
 }
 
+// FlopChainSubmitter.prepare() only reads accountNextIndex via RPC and signs
+// locally in memory; no on-chain nonce or durable SDK state is mutated until
+// prepared.send() broadcasts the extrinsic. If an injectable submitter exposes
+// an optional cancel()/discard() hook on prepared, the abandon timer invokes it
+// before releasing walletSpendMutex.
 function createSerializedSubmitter(
   baseSubmitter,
   walletSpendMutex,
@@ -87,6 +93,12 @@ function createSerializedSubmitter(
     };
     abandonTimer = setTimeout(() => {
       abandoned = true;
+      try {
+        prepared?.cancel?.();
+        prepared?.discard?.();
+      } catch {
+        // Ignore optional cleanup hook errors on abandoned prepared spend.
+      }
       onceRelease();
     }, spendAbandonTimeoutMs);
     abandonTimer.unref?.();
@@ -508,6 +520,9 @@ export function createPoolWorker(deps = {}) {
   }
 
   async function reserveSlotForOpen(openingKey) {
+    if (sessions.has(openingKey) || openingSlots.has(openingKey)) {
+      return;
+    }
     const needed = sessions.size + openingSlots.size - cfg.maxSessions + 1;
     if (needed > 0) {
       const idleEntries = [];
@@ -525,9 +540,14 @@ export function createPoolWorker(deps = {}) {
         sessions.delete(victimKey);
       }
       openingSlots.add(openingKey);
-      await Promise.all(
-        victims.map(([, entry]) => closeWithTimeout(entry.session, deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)),
-      );
+      try {
+        await Promise.all(
+          victims.map(([, entry]) => closeWithTimeout(entry.session, deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)),
+        );
+      } catch (err) {
+        openingSlots.delete(openingKey);
+        throw err;
+      }
       return;
     }
     openingSlots.add(openingKey);
@@ -817,8 +837,8 @@ export function createPoolWorker(deps = {}) {
             throw new PoolStopError("miner_rejected", "prewarm requires offer maxTurns >= 2", true);
           }
         }
-        await reserveSlotForOpen(key);
         try {
+          await reserveSlotForOpen(key);
           if (canceledIds.delete(msg.id)) {
             queuedIds.delete(msg.id);
             throw new PoolStopError("timeout", "prewarm canceled before opening session", true);
@@ -926,8 +946,8 @@ export function createPoolWorker(deps = {}) {
           reused = true;
         } else {
           await reapExpired();
-          await reserveSlotForOpen(key);
           try {
+            await reserveSlotForOpen(key);
             if (canceledIds.delete(msg.id)) {
               queuedIds.delete(msg.id);
               throw new PoolStopError("timeout", "turn canceled before opening session", true);
@@ -1022,10 +1042,36 @@ export function createPoolWorker(deps = {}) {
     });
   }
 
-  async function handleShutdown(msg) {
-    while (inFlightOps.size > 0) {
-      await Promise.allSettled([...inFlightOps]);
+  function abortAllInFlight() {
+    for (const qid of queuedIds) {
+      canceledIds.add(qid);
     }
+    for (const controller of activeTurns.values()) {
+      controller.abort(new Error("pool worker shutting down"));
+    }
+  }
+
+  async function drainInFlightBounded(timeoutMs = deps.shutdownDrainTimeoutMs ?? DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS) {
+    if (inFlightOps.size === 0) return;
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    while (inFlightOps.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let timer;
+      await Promise.race([
+        Promise.allSettled([...inFlightOps]),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, remaining);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+  }
+
+  async function handleShutdown(msg) {
+    abortAllInFlight();
+    await drainInFlightBounded();
+    openingSlots.clear();
     const keys = Array.from(sessions.keys());
     await Promise.all(keys.map((key) => closeEntry(key)));
     if (client && typeof client.disconnect === "function") {
@@ -1093,8 +1139,8 @@ export function createPoolWorker(deps = {}) {
     try {
       switch (msg.op) {
         case "init":
-          while (inFlightOps.size > 0) {
-            await Promise.allSettled([...inFlightOps]);
+          if (!initialized) {
+            await drainInFlightBounded();
           }
           return await handleInit(msg);
         case "prewarm":
@@ -1141,18 +1187,49 @@ export function createPoolWorker(deps = {}) {
   return {
     handle,
     cancelTurn,
+    abortAllInFlight,
     markQueued,
     clearQueued,
     getActiveSessions: () => sessions.size,
   };
 }
 
+async function waitSetBounded(promises, timeoutMs = DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS) {
+  if (promises.size === 0) return;
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  while (promises.size > 0) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    let timer;
+    await Promise.race([
+      Promise.allSettled([...promises]),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, remaining);
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+}
+
 async function main() {
   const worker = createPoolWorker();
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const inFlight = new Set();
-  let lifecycleBarrier = Promise.resolve();
+  let initBarrier = Promise.resolve();
   let shuttingDown = false;
+
+  const writeShuttingDownReply = (id) => {
+    process.stdout.write(
+      `${JSON.stringify({
+        id: id ?? null,
+        ok: false,
+        code: "unavailable",
+        message: "pool worker is shutting down",
+        failoverMiner: false,
+      })}\n`,
+    );
+  };
 
   const enqueue = (line) => {
     if (!line.trim()) return;
@@ -1165,42 +1242,53 @@ async function main() {
       );
       return;
     }
+    if (shuttingDown) {
+      writeShuttingDownReply(msg?.id);
+      return;
+    }
     // Handle per-turn cancel immediately without waiting behind running turns.
     if (msg?.op === "cancel") {
       const canceled = worker.cancelTurn(msg.targetId);
       process.stdout.write(`${JSON.stringify({ id: msg.id, ok: true, canceled })}\n`);
       return;
     }
-    if (msg?.op === "init" || msg?.op === "shutdown") {
-      const prevBarrier = lifecycleBarrier;
-      const runLifecycle = (async () => {
-        await prevBarrier;
-        while (inFlight.size > 0) {
-          await Promise.allSettled([...inFlight]);
-        }
-        if (shuttingDown) return;
-        if (msg.op === "shutdown") {
-          shuttingDown = true;
+    if (msg?.op === "shutdown") {
+      shuttingDown = true;
+      worker.abortAllInFlight();
+      (async () => {
+        await waitSetBounded(inFlight);
+        const res = await worker.handle(msg);
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        rl.close();
+        process.exit(0);
+      })();
+      return;
+    }
+    if (msg?.op === "init") {
+      const prevInit = initBarrier;
+      initBarrier = (async () => {
+        await prevInit;
+        if (shuttingDown) {
+          writeShuttingDownReply(msg.id);
+          return;
         }
         const res = await worker.handle(msg);
         process.stdout.write(`${JSON.stringify(res)}\n`);
-        if (msg.op === "shutdown") {
-          rl.close();
-          process.exit(0);
-        }
       })();
-      lifecycleBarrier = runLifecycle;
       return;
     }
 
     if ((msg?.op === "turn" || msg?.op === "prewarm") && msg.id !== undefined && msg.id !== null) {
       worker.markQueued(msg.id);
     }
-    const waitBarrier = lifecycleBarrier;
+    const waitInit = initBarrier;
     const task = (async () => {
       try {
-        await waitBarrier;
-        if (shuttingDown) return;
+        await waitInit;
+        if (shuttingDown) {
+          writeShuttingDownReply(msg?.id);
+          return;
+        }
         const res = await worker.handle(msg);
         process.stdout.write(`${JSON.stringify(res)}\n`);
       } finally {
@@ -1217,12 +1305,10 @@ async function main() {
 
   rl.on("line", enqueue);
   rl.on("close", async () => {
-    await lifecycleBarrier;
-    while (inFlight.size > 0) {
-      await Promise.allSettled([...inFlight]);
-    }
     if (!shuttingDown) {
       shuttingDown = true;
+      worker.abortAllInFlight();
+      await waitSetBounded(inFlight);
       await worker.handle({ id: "eof", op: "shutdown" });
       process.exit(0);
     }

@@ -87,28 +87,36 @@ type poolWorkerRequest struct {
 	Chat        *ChatTurnPayload      `json:"chat,omitempty"`
 }
 
+type poolWorkerSessionInfo struct {
+	Model      string `json:"model"`
+	Miner      string `json:"miner"`
+	Turns      int    `json:"turns"`
+	LastUsedAt int64  `json:"last_used_at"`
+}
+
 type poolWorkerResponse struct {
-	ID                   int64      `json:"id"`
-	OK                   bool       `json:"ok"`
-	Payer                string     `json:"payer,omitempty"`
-	Reply                string     `json:"reply,omitempty"`
-	ReasoningContent     string     `json:"reasoning_content,omitempty"`
-	ToolCalls            []ToolCall `json:"tool_calls,omitempty"`
-	FinishReason         string     `json:"finish_reason,omitempty"`
-	PromptTokens         int        `json:"prompt_tokens,omitempty"`
-	CompletionTokens     int        `json:"completion_tokens,omitempty"`
-	ChannelID            string     `json:"channel_id,omitempty"`
-	SettleTx             string     `json:"settle_tx,omitempty"`
-	FlopGN               float64    `json:"flop_gn,omitempty"`
-	Reused               bool       `json:"reused,omitempty"`
-	SessionTurns         int        `json:"session_turns,omitempty"`
-	SessionClosed        bool       `json:"session_closed,omitempty"`
-	PoolActiveSessions   int        `json:"pool_active_sessions,omitempty"`
-	Evicted              bool       `json:"evicted,omitempty"`
-	Code                 string     `json:"code,omitempty"`
-	Message              string     `json:"message,omitempty"`
-	FailoverMiner        bool       `json:"failoverMiner,omitempty"`
-	RefundableAfterBlock uint64     `json:"refundable_after_block,omitempty"`
+	ID                   int64                   `json:"id"`
+	OK                   bool                    `json:"ok"`
+	Payer                string                  `json:"payer,omitempty"`
+	Reply                string                  `json:"reply,omitempty"`
+	ReasoningContent     string                  `json:"reasoning_content,omitempty"`
+	ToolCalls            []ToolCall              `json:"tool_calls,omitempty"`
+	FinishReason         string                  `json:"finish_reason,omitempty"`
+	PromptTokens         int                     `json:"prompt_tokens,omitempty"`
+	CompletionTokens     int                     `json:"completion_tokens,omitempty"`
+	ChannelID            string                  `json:"channel_id,omitempty"`
+	SettleTx             string                  `json:"settle_tx,omitempty"`
+	FlopGN               float64                 `json:"flop_gn,omitempty"`
+	Reused               bool                    `json:"reused,omitempty"`
+	SessionTurns         int                     `json:"session_turns,omitempty"`
+	SessionClosed        bool                    `json:"session_closed,omitempty"`
+	PoolActiveSessions   int                     `json:"pool_active_sessions,omitempty"`
+	Sessions             []poolWorkerSessionInfo `json:"sessions,omitempty"`
+	Evicted              bool                    `json:"evicted,omitempty"`
+	Code                 string                  `json:"code,omitempty"`
+	Message              string                  `json:"message,omitempty"`
+	FailoverMiner        bool                    `json:"failoverMiner,omitempty"`
+	RefundableAfterBlock uint64                  `json:"refundable_after_block,omitempty"`
 }
 
 type poolReply struct {
@@ -243,14 +251,6 @@ func (p *PoolRunner) clearActive() {
 func (p *PoolRunner) deleteActive(key string) {
 	p.activeMu.Lock()
 	delete(p.active, key)
-	p.activeMu.Unlock()
-}
-
-func (p *PoolRunner) deleteActiveIfIdle(key string) {
-	p.activeMu.Lock()
-	if p.inFlight[key] <= 1 {
-		delete(p.active, key)
-	}
 	p.activeMu.Unlock()
 }
 
@@ -783,7 +783,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			p.deleteActiveIfIdle(key)
+			p.deleteActive(key)
 			return SessionResult{}, &SessionError{
 				Code:          "timeout",
 				Message:       "FLOP pooled session timed out",
@@ -811,7 +811,7 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 		// server_busy leaves all in-flight pooled slots untouched; other turn
 		// errors close the slot inside pool_worker.mjs.
 		if strings.TrimSpace(resp.Code) != "server_busy" {
-			p.deleteActiveIfIdle(key)
+			p.deleteActive(key)
 		}
 		return SessionResult{}, mapped
 	}
@@ -888,8 +888,8 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 		SignedOffer: cand.SignedOffer,
 	})
 	if err != nil {
+		p.deleteActive(key)
 		if ctx.Err() != nil {
-			p.deleteActiveIfIdle(key)
 			return &SessionError{
 				Code:          "timeout",
 				Message:       "FLOP pooled session prewarm timed out",
@@ -897,7 +897,6 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 				FailoverMiner: true,
 			}
 		}
-		p.deleteActive(key)
 		return &SessionError{
 			Code:          "unavailable",
 			Message:       "FLOP pool worker disconnected during prewarm",
@@ -907,7 +906,7 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 	}
 	if !resp.OK {
 		if strings.TrimSpace(resp.Code) != "server_busy" {
-			p.deleteActiveIfIdle(key)
+			p.deleteActive(key)
 		}
 		return mapRunnerError(runnerOutputEnvelope{
 			Code:                 resp.Code,
@@ -969,6 +968,28 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 			Message:       resp.Message,
 			FailoverMiner: resp.FailoverMiner,
 		})
+	}
+	if resp.Sessions != nil {
+		liveKeys := make(map[string]int, len(resp.Sessions))
+		for _, s := range resp.Sessions {
+			liveKeys[poolKey(s.Model, s.Miner)] = s.Turns
+		}
+		p.activeMu.Lock()
+		for key, entry := range p.active {
+			if p.inFlight[key] > 0 {
+				continue
+			}
+			turns, alive := liveKeys[key]
+			if !alive {
+				delete(p.active, key)
+				continue
+			}
+			if turns > 0 {
+				entry.turns = turns
+				p.active[key] = entry
+			}
+		}
+		p.activeMu.Unlock()
 	}
 	return nil
 }

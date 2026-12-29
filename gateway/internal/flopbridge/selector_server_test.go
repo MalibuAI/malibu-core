@@ -2933,6 +2933,36 @@ func TestWalletQueueWithConcurrencyAndTryAcquire(t *testing.T) {
 	if q.Depth() != 0 {
 		t.Fatalf("expected depth 0 after draining all 6 callers, got %d", q.Depth())
 	}
+
+	// Race TryAcquire against concurrent Acquire/release bursts and verify depth never leaks or goes negative.
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 100; iter++ {
+				if id%2 == 0 {
+					if rel, ok := q.TryAcquire(); ok {
+						if d := q.Depth(); d < 1 {
+							t.Errorf("TryAcquire observed invalid depth %d", d)
+						}
+						rel()
+					}
+				} else {
+					if rel, err := q.Acquire(context.Background()); err == nil {
+						if d := q.Depth(); d < 1 {
+							t.Errorf("Acquire observed invalid depth %d", d)
+						}
+						rel()
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if q.Depth() != 0 {
+		t.Fatalf("expected depth 0 after concurrent Acquire/TryAcquire stress, got %d", q.Depth())
+	}
 }
 
 func TestServerPoolRunnerConcurrentSameModelSpreadsMinersAndFallsBackSingleMiner(t *testing.T) {

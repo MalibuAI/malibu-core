@@ -3464,6 +3464,10 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
             await prepared.send();
             return {
               turn: async (env, opts) => {
+                if (env.messages?.[0]?.content === "topup-fail") {
+                  await openCfg.submitter.prepare("computeChannel", "topUpEscrow", [openCfg.miner]);
+                  throw new Error("mid-turn topUpEscrow reserve failed before send");
+                }
                 if (env.messages?.[0]?.content !== "hang") {
                   opts.onText?.("ok");
                   return {
@@ -3600,6 +3604,38 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, pre
     });
     assert.equal(doublePrep.ok, false);
     assert.equal(onChainAccountNonce, 0, "double-prepare failure must release walletSpendMutex without consuming nonce");
+
+    // 1c) Mid-turn topUpEscrow failure after prepare() before send() aborts pending spend via turn finally and releases walletSpendMutex.
+    assert.equal(
+      (
+        await worker.handle({
+          id: 290,
+          op: "turn",
+          miner: "5TopUpSlot",
+          endpoint: "https://topup.example.invalid",
+          model: "qwen/qwen3-14b",
+          escrowFlop: 5,
+          maxTokens: 32,
+          chat: { messages: [{ role: "user", content: "warm-topup" }] },
+        })
+      ).ok,
+      true,
+    );
+    const nonceAfterTopUpOpen = onChainAccountNonce;
+    const topUpFailed = await worker.handle({
+      id: 291,
+      op: "turn",
+      miner: "5TopUpSlot",
+      endpoint: "https://topup.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "topup-fail" }] },
+    });
+    assert.equal(topUpFailed.ok, false);
+    assert.equal(onChainAccountNonce, nonceAfterTopUpOpen, "aborted mid-turn topUpEscrow must not consume nonce");
+    onChainAccountNonce = 0;
+    committedNonces.length = 0;
 
     // 2) Slow journal.reserve() keeps walletSpendMutex held so concurrent opens get strictly sequential nonces [0, 1].
     const [slowA, fastB] = await Promise.all([

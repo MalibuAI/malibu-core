@@ -63,8 +63,8 @@ func (q *WalletQueue) Acquire(ctx context.Context) (func(), error) {
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				q.slot <- struct{}{}
 				q.depth.Add(-1)
+				q.slot <- struct{}{}
 			})
 		}, nil
 	case <-ctx.Done():
@@ -84,8 +84,8 @@ func (q *WalletQueue) TryAcquire() (func(), bool) {
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				q.slot <- struct{}{}
 				q.depth.Add(-1)
+				q.slot <- struct{}{}
 			})
 		}, true
 	default:

@@ -1260,13 +1260,21 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		case "invoice.created":
 			res = s.handleUnlimitedInvoiceCreated(r.Context(), event.ID, obj.ID)
 		case "invoice.paid":
-			if res = s.handlePassInvoicePaid(r.Context(), event.ID, obj.ID); !res.handled {
+			if webhookObjectHasProduct(event.Data.Object, stripePassProduct) {
+				res = s.handlePassInvoicePaid(r.Context(), event.ID, obj.ID)
+			} else if res = s.handlePassInvoicePaid(r.Context(), event.ID, obj.ID); !res.handled {
 				res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
 			}
 		case "invoice.payment_failed":
 			res = s.handleUnlimitedInvoiceFailed(r.Context(), event.ID, obj.ID, eventCreatedMs)
 		default:
-			if res = s.handlePassSubscriptionEvent(r.Context(), event.ID, obj.ID); !res.handled {
+			if webhookObjectHasProduct(event.Data.Object, stripePassProduct) {
+				res = s.handlePassSubscriptionEvent(r.Context(), event.ID, obj.ID)
+			} else if webhookObjectHasProduct(event.Data.Object, stripeUnlimitedProduct) {
+				isCancelTransition := eventSignalsCancelTransition(event.Type, event.Data.Object, event.Data.PreviousAttributes)
+				snap := parseUnlimitedSubEventSnapshot(event.Data.Object)
+				res = s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.ID, "", eventCreatedMs, isCancelTransition, snap)
+			} else if res = s.handlePassSubscriptionEvent(r.Context(), event.ID, obj.ID); !res.handled {
 				isCancelTransition := eventSignalsCancelTransition(event.Type, event.Data.Object, event.Data.PreviousAttributes)
 				snap := parseUnlimitedSubEventSnapshot(event.Data.Object)
 				res = s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.ID, "", eventCreatedMs, isCancelTransition, snap)

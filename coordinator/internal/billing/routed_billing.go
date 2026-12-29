@@ -1789,6 +1789,18 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 				outcome = RoutedLateAdmitOutcomeNotEligible
 				return ErrRoutedLateAdmitNotEligible
 			}
+			passAdmit, perr := admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.Now)
+			var passCapErr *PassCapError
+			switch {
+			case errors.Is(perr, ErrPassSlotsBusy), errors.Is(perr, ErrPassPeriodCapReached), errors.As(perr, &passCapErr):
+				outcome = RoutedLateAdmitOutcomeNotEligible
+				return ErrRoutedLateAdmitNotEligible
+			case perr != nil:
+				return perr
+			case passAdmit.Applied:
+				outcome = RoutedLateAdmitOutcomeNotEligible
+				return ErrRoutedLateAdmitNotEligible
+			}
 		}
 		promptRate, cacheRate := in.PromptRatePerMtok, effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
 		completionRate, multiplierPPM := in.CompletionRateMtok, in.GlobalMultiplierPPM
@@ -2437,7 +2449,7 @@ INSERT INTO routed_charge_suppliers (
 const (
 	countStaleRoutedHoldsSQL         = `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`
 	listStaleRoutedHoldsSQL          = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`
-	listStaleUnlimitedRoutedHoldsSQL = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND unlimited_applied = 1 AND offline = 0 AND created_at < ? ORDER BY created_at ASC LIMIT ?`
+	listStaleUnlimitedRoutedHoldsSQL = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND (unlimited_applied = 1 OR pass_applied = 1) AND offline = 0 AND created_at < ? ORDER BY created_at ASC LIMIT ?`
 )
 
 // CountStaleRoutedHolds returns the number of active routed holds older than olderThan.

@@ -110,8 +110,8 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	if route == "me" {
 		s.syncAccountIdentityAsync(validation.AccountID, false)
 	}
-	if route == "unlimited/busy-behavior" && method == http.MethodPut {
-		// Turning on PAYG overflow lets every key of the account spend
+	if (route == "unlimited/busy-behavior" && method == http.MethodPut) || route == "pass/payg-fallback" {
+		// Turning on PAYG overflow/fallback lets every key of the account spend
 		// credits: a restricted key (a budget, a model allowlist or a spend
 		// alert: an agent's, SPEC-052-R006) must not change it. Fail closed
 		// when the restrictions cannot be read.
@@ -143,6 +143,19 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if route == "pass/checkout" {
+		if s.plansLimits != nil {
+			ip := strings.TrimSpace(s.clientIP(r))
+			if ip == "" {
+				ip = "unknown"
+			}
+			decision := s.plansLimits.allowPerMinute("pass_checkout_ip|"+ip, plansMutateLimitRPM, s.now())
+			if !decision.Admitted {
+				w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+				setNoStoreHeaders(w.Header())
+				writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many Pass checkout requests")
+				return
+			}
+		}
 		if !s.passReputationGate(r.Context(), w, r, validation.AccountID, body) {
 			return
 		}

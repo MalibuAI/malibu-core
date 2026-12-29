@@ -20,7 +20,6 @@ const AdminPassRevokePath = "/admin/plans/pass/revoke"
 type PassCard interface {
 	CreatePassCheckout(ctx context.Context, req prepaid.PassCheckoutRequest) (prepaid.UnlimitedCheckoutResult, error)
 	CancelPass(ctx context.Context, accountID string) error
-	CancelUnlimitedAtStripe(ctx context.Context, accountID string) (bool, error)
 	RevokePassAtStripe(ctx context.Context, in billing.PassRevokeInput) (billing.PassRevokeResult, bool, bool, error)
 }
 
@@ -64,7 +63,13 @@ func (h *Handler) servePass(w http.ResponseWriter, r *http.Request, route string
 		inviteCode := strings.TrimSpace(r.URL.Query().Get("invite_code"))
 		inviteValid := false
 		if inviteCode != "" && cfg.InviteCodesEnabled {
-			inviteValid, _ = h.deps.Store.PassInviteCodeValid(r.Context(), billing.HashPassInviteCode(inviteCode), h.deps.Now())
+			var invErr error
+			inviteValid, invErr = h.deps.Store.PassInviteCodeValid(r.Context(), billing.HashPassInviteCode(inviteCode), h.deps.Now())
+			if invErr != nil {
+				h.deps.Logger.Warn().Err(invErr).Str("account_id", accountID).Msg("pass invite lookup failed")
+				writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not validate invite code")
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"settled_payg_credits":     stats.SettledPAYGCredits,

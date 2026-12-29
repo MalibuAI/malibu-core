@@ -20,12 +20,12 @@ type VerifiedAccountRequest struct {
 	Email             string
 	ProviderCreatedAt *time.Time
 	LinkByEmail       bool
-	AccountID      string
-	SignupEventID  string
-	ClientIP       string
-	WindowStart    time.Time
-	Caps           []storage.IssuanceCap
-	Now            time.Time
+	AccountID         string
+	SignupEventID     string
+	ClientIP          string
+	WindowStart       time.Time
+	Caps              []storage.IssuanceCap
+	Now               time.Time
 	// Optional single-use Apple identity token hash to consume in the same
 	// transaction as account resolution and key minting.
 	TokenHash      []byte
@@ -85,7 +85,7 @@ func isApplePrivateRelayEmail(email string) bool {
 
 func isVerifiedLinkProvider(provider string) bool {
 	switch provider {
-	case "google", "apple", "email":
+	case "google", "apple", "email", "github":
 		return true
 	default:
 		return false

@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
-	"math/big"
 	"strings"
 	"time"
 
@@ -262,7 +260,7 @@ type PassStatus struct {
 	PeriodEndUTC       string `json:"period_end_utc,omitempty"`
 	CancelAtPeriodEnd  bool   `json:"cancel_at_period_end"`
 	PaygFallback       bool   `json:"payg_fallback"`
-	AbusePaceTier      string `json:"abuse_pace_tier,omitempty"`
+	AbusePaceTier      string `json:"-"`
 	MaxConcurrentSlots int    `json:"max_concurrent_slots,omitempty"`
 	RPMLimit           int    `json:"rpm_limit,omitempty"`
 	Requests           int64  `json:"requests"`
@@ -377,18 +375,7 @@ func isPassCoveredModelFor(cfg config.PassPlanConfig, model, normalizedModel str
 }
 
 func passFairUseUnits(tierCfg config.PassTierConfig, prompt, cached, completion int64) int64 {
-	prompt = max(prompt, 0)
-	cached = min(max(cached, 0), prompt)
-	completion = max(completion, 0)
-	total := new(big.Int).SetInt64(completion)
-	total.Mul(total, big.NewInt(1_000_000))
-	total.Add(total, new(big.Int).Mul(big.NewInt(prompt-cached), big.NewInt(tierCfg.FairUseInputWeightPPM)))
-	total.Add(total, new(big.Int).Mul(big.NewInt(cached), big.NewInt(tierCfg.FairUseCachedWeightPPM)))
-	total.Quo(total, big.NewInt(1_000_000))
-	if !total.IsInt64() {
-		return math.MaxInt64
-	}
-	return total.Int64()
+	return weightedFairUseUnits(tierCfg.FairUseInputWeightPPM, tierCfg.FairUseCachedWeightPPM, prompt, cached, completion)
 }
 
 func passStatusIsLive(status string) bool {
@@ -473,6 +460,34 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 	}
 	curBucket := unlimitedHourBucketMs(nowMs)
 
+	// 0. Exact replica-safe concurrency ceiling + provisional units from open Pass holds.
+	// Uses partial index idx_routed_holds_pass_active; bounded to at most max_concurrent_slots rows.
+	holdRows, err := conn.QueryContext(ctx, `
+SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
+ WHERE account_id = ? AND status = 'active' AND pass_applied = 1`, accountID)
+	if err != nil {
+		return PassAdmit{}, fmt.Errorf("pass: active hold lookup: %w", err)
+	}
+	var openCount int
+	var openProvisionalUnits int64
+	for holdRows.Next() {
+		var maxP, maxO int64
+		if err := holdRows.Scan(&maxP, &maxO); err != nil {
+			_ = holdRows.Close()
+			return PassAdmit{}, fmt.Errorf("pass: scan active hold: %w", err)
+		}
+		openCount++
+		openProvisionalUnits += passFairUseUnits(tierCfg, maxP, 0, maxO)
+	}
+	if err := holdRows.Err(); err != nil {
+		_ = holdRows.Close()
+		return PassAdmit{}, fmt.Errorf("pass: iter active holds: %w", err)
+	}
+	_ = holdRows.Close()
+	if openCount >= tierCfg.MaxConcurrentSlots {
+		return PassAdmit{}, ErrPassSlotsBusy
+	}
+
 	// 1. Hard monthly stop (opt-in PAYG fallback bypasses the hard stop).
 	if tierCfg.UnitsPerPeriod > 0 && sub.CurrentPeriodStartMs > 0 {
 		periodStartBucket := unlimitedHourBucketMs(sub.CurrentPeriodStartMs)
@@ -480,7 +495,7 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 		if err != nil {
 			return PassAdmit{}, err
 		}
-		if periodUnits >= tierCfg.UnitsPerPeriod {
+		if periodUnits+openProvisionalUnits >= tierCfg.UnitsPerPeriod {
 			if sub.PaygFallback {
 				return PassAdmit{}, nil
 			}
@@ -495,7 +510,7 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 		if err != nil {
 			return PassAdmit{}, err
 		}
-		if day1Units >= tierCfg.Day1UnitsCap {
+		if day1Units+openProvisionalUnits >= tierCfg.Day1UnitsCap {
 			retry := time.Duration((sub.FirstPeriodStartMs+passDayMs)-nowMs) * time.Millisecond
 			if retry < time.Second {
 				retry = time.Second
@@ -504,14 +519,14 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 		}
 	}
 
-	// 3. Smooth nested rolling caps (1h, 24h, 7d).
+	// 3. Smooth nested rolling caps (1h uses 1-hour lookback to prevent 2x boundary bursts).
 	for _, w := range []struct {
 		name     string
 		lookback int64
 		capUnits int64
 		retry    time.Duration
 	}{
-		{"1h", 0, tierCfg.Rolling1hUnitsCap, time.Minute},
+		{"1h", passHourMs, tierCfg.Rolling1hUnitsCap, time.Minute},
 		{"24h", 23 * passHourMs, tierCfg.Rolling24hUnitsCap, 5 * time.Minute},
 		{"7d", 167 * passHourMs, tierCfg.Rolling7dUnitsCap, 15 * time.Minute},
 	} {
@@ -522,20 +537,9 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 		if err != nil {
 			return PassAdmit{}, err
 		}
-		if units >= w.capUnits {
+		if units+openProvisionalUnits >= w.capUnits {
 			return PassAdmit{}, &PassCapError{Window: w.name, RetryAfter: w.retry}
 		}
-	}
-
-	// 4. Exact replica-safe concurrency ceiling (openCount < max_concurrent_slots).
-	var openCount int
-	if err := conn.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM routed_holds
- WHERE account_id = ? AND status = 'active' AND pass_applied = 1`, accountID).Scan(&openCount); err != nil {
-		return PassAdmit{}, fmt.Errorf("pass: active hold count: %w", err)
-	}
-	if openCount >= tierCfg.MaxConcurrentSlots {
-		return PassAdmit{}, ErrPassSlotsBusy
 	}
 
 	return PassAdmit{
@@ -549,16 +553,19 @@ SELECT COUNT(*) FROM routed_holds
 
 // recordPassUsageTx records closed request usage into pass_usage_hourly
 // bucketed strictly at admittedAt (NOT closedAt) to prevent hour-boundary
-// shifting on long-lived streams.
+// shifting on long-lived streams. Non-served zero-token closes are skipped.
 func recordPassUsageTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanConfig, accountID, tier string, admittedAt time.Time, prompt, cached, completion int64) error {
+	prompt = max(prompt, 0)
+	cached = min(max(cached, 0), prompt)
+	completion = max(completion, 0)
+	if prompt == 0 && completion == 0 {
+		return nil
+	}
 	tierCfg, ok := cfg.TierConfig(tier)
 	if !ok {
 		tierCfg = cfg.Tiers.Pass
 	}
 	bucketMs := unlimitedHourBucketMs(utcNow(admittedAt).UnixMilli())
-	prompt = max(prompt, 0)
-	cached = min(max(cached, 0), prompt)
-	completion = max(completion, 0)
 	units := passFairUseUnits(tierCfg, prompt, cached, completion)
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO pass_usage_hourly (account_id, hour_bucket_ms, requests, prompt_tokens, cached_prompt_tokens, completion_tokens, fair_use_units)
@@ -572,6 +579,15 @@ ON CONFLICT(account_id, hour_bucket_ms) DO UPDATE SET
 		accountID, bucketMs, prompt, cached, completion, units); err != nil {
 		return fmt.Errorf("pass: record hourly usage: %w", err)
 	}
+	// Bounded per-account retention prune (60 days) keeping table growth bounded.
+	pruneCutoff := bucketMs - 60*passDayMs
+	_, _ = conn.ExecContext(ctx, `
+DELETE FROM pass_usage_hourly
+ WHERE rowid IN (
+     SELECT rowid FROM pass_usage_hourly
+      WHERE account_id = ? AND hour_bucket_ms < ?
+      LIMIT 64
+ )`, accountID, pruneCutoff)
 	return nil
 }
 
@@ -625,14 +641,17 @@ func (s *Store) PassPlanCatalogStaticEntry() PassPlanCatalogEntry {
 
 // GetPassStatus returns an account's active Pass status and rolling usage windows.
 func (s *Store) GetPassStatus(ctx context.Context, accountID string, now time.Time) (PassStatus, error) {
+	return passStatusTx(ctx, s.db, s.PassPlanConfig(), accountID, now)
+}
+
+func passStatusTx(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig, accountID string, now time.Time) (PassStatus, error) {
 	accountID = unlimTrim(accountID)
 	if !unlimitedAccountIDPattern.MatchString(accountID) {
 		return PassStatus{}, ErrPlanInvalidInput
 	}
-	cfg := s.PassPlanConfig()
 	now = utcNow(now)
 	nowMs := now.UnixMilli()
-	sub, active, err := currentPassSubscriptionTx(ctx, s.db, accountID, nowMs)
+	sub, active, err := currentPassSubscriptionTx(ctx, q, accountID, nowMs)
 	if err != nil {
 		return PassStatus{}, err
 	}
@@ -644,26 +663,26 @@ func (s *Store) GetPassStatus(ctx context.Context, accountID string, now time.Ti
 		return PassStatus{Active: false}, nil
 	}
 	curBucket := unlimitedHourBucketMs(nowMs)
-	periodUnits, periodReqs, err := sumPassUsageTx(ctx, s.db, accountID, unlimitedHourBucketMs(sub.CurrentPeriodStartMs), curBucket)
+	periodUnits, periodReqs, err := sumPassUsageTx(ctx, q, accountID, unlimitedHourBucketMs(sub.CurrentPeriodStartMs), curBucket)
 	if err != nil {
 		return PassStatus{}, err
 	}
-	r1h, _, err := sumPassUsageTx(ctx, s.db, accountID, curBucket, curBucket)
+	r1h, _, err := sumPassUsageTx(ctx, q, accountID, curBucket-passHourMs, curBucket)
 	if err != nil {
 		return PassStatus{}, err
 	}
-	r24h, _, err := sumPassUsageTx(ctx, s.db, accountID, curBucket-23*passHourMs, curBucket)
+	r24h, _, err := sumPassUsageTx(ctx, q, accountID, curBucket-23*passHourMs, curBucket)
 	if err != nil {
 		return PassStatus{}, err
 	}
-	r7d, _, err := sumPassUsageTx(ctx, s.db, accountID, curBucket-167*passHourMs, curBucket)
+	r7d, _, err := sumPassUsageTx(ctx, q, accountID, curBucket-167*passHourMs, curBucket)
 	if err != nil {
 		return PassStatus{}, err
 	}
 	day1Active := sub.FirstPeriodStartMs > 0 && nowMs < sub.FirstPeriodStartMs+passDayMs
 	var day1Units int64
 	if day1Active {
-		day1Units, _, err = sumPassUsageTx(ctx, s.db, accountID, unlimitedHourBucketMs(sub.FirstPeriodStartMs), curBucket)
+		day1Units, _, err = sumPassUsageTx(ctx, q, accountID, unlimitedHourBucketMs(sub.FirstPeriodStartMs), curBucket)
 		if err != nil {
 			return PassStatus{}, err
 		}
@@ -802,7 +821,12 @@ func (s *Store) GetPassReputationStats(ctx context.Context, accountID string) (P
 		return PassReputationStats{}, err
 	}
 	var earliest string
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at_utc), '') FROM prepaid_payments WHERE account_id = ?`, accountID).Scan(&earliest); err != nil {
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COALESCE(MIN(ts), '') FROM (
+    SELECT created_at_utc AS ts FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited'
+    UNION ALL
+    SELECT created_at_utc AS ts FROM prepaid_stripe_payments WHERE account_id = ?1
+)`, accountID).Scan(&earliest); err != nil {
 		return PassReputationStats{}, fmt.Errorf("pass: reputation first payment: %w", err)
 	}
 	var earliestMs int64
@@ -980,9 +1004,6 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 	}
 	cfg := s.PassPlanConfig()
 	tierCfg, _ := cfg.TierConfig(normTier)
-	if in.AmountCents != tierCfg.PriceCents {
-		return false, false, ErrPassInvoiceAmount
-	}
 	if in.Card.Fingerprint == "" {
 		return false, false, ErrPassCardMissing
 	}
@@ -1014,7 +1035,22 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 		if isExisting && existingAcct != in.AccountID {
 			return ErrStripeCustomerMismatch
 		}
+		// Never resurrect a revoked or canceled subscription on delayed invoice.paid.
+		if isExisting && (existingStatus == "revoked" || existingStatus == "canceled") {
+			return ErrPassSubscriptionExpired
+		}
+		// Enforce exact configured tier price on initial subscription creation only
+		// so future price updates never break/refund paying renewals.
+		if !isExisting && in.AmountCents != tierCfg.PriceCents {
+			return ErrPassInvoiceAmount
+		}
 		if !isExisting {
+			// Enforce one live Pass subscription per account atomically inside the mint tx.
+			if _, active, err := currentPassSubscriptionTx(ctx, conn, in.AccountID, nowMs); err != nil {
+				return err
+			} else if active {
+				return ErrPassAlreadyActive
+			}
 			if n, err := countPassSubscribersTx(ctx, conn, normTier, nowMs); err != nil {
 				return err
 			} else if n >= tierCfg.MaxActiveSubscribers {
@@ -1043,6 +1079,9 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 
 		// Consume invite code atomically on initial purchase when provided.
 		if !isExisting && in.InviteCodeHash != "" {
+			if !cfg.ReputationGate.InviteCodesEnabled {
+				return ErrPassInviteInvalid
+			}
 			if err := redeemPassInviteCodeTx(ctx, conn, in.InviteCodeHash, in.AccountID, now); err != nil {
 				return err
 			}
@@ -1176,9 +1215,11 @@ func (s *Store) SetPassSubscriptionStatus(ctx context.Context, subID, status str
 		if qErr != nil {
 			return fmt.Errorf("pass: status lookup: %w", qErr)
 		}
-		// Never resurrect a revoked subscription via delayed webhook replay.
+		// Never resurrect a revoked or canceled subscription via delayed webhook replay.
 		if curStatus == "revoked" {
 			status = "revoked"
+		} else if curStatus == "canceled" && status != "revoked" {
+			status = "canceled"
 		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE pass_subscriptions
@@ -1192,18 +1233,34 @@ UPDATE pass_subscriptions
 			return fmt.Errorf("pass: update status: %w", err)
 		}
 		if status == "canceled" {
-			var fp string
-			fpErr := conn.QueryRowContext(ctx, `
+			rows, fpErr := conn.QueryContext(ctx, `
 SELECT card_fingerprint FROM pass_card_fingerprints
- WHERE stripe_subscription_id = ? AND state = 'active' LIMIT 1`, subID).Scan(&fp)
-			if fpErr == nil && fp != "" {
+ WHERE stripe_subscription_id = ? AND state = 'active' ORDER BY updated_at_utc DESC`, subID)
+			if fpErr != nil {
+				return fmt.Errorf("pass: lookup active card fingerprints: %w", fpErr)
+			}
+			var activeFPs []string
+			for rows.Next() {
+				var fp string
+				if err := rows.Scan(&fp); err != nil {
+					_ = rows.Close()
+					return fmt.Errorf("pass: scan active card fingerprint: %w", err)
+				}
+				activeFPs = append(activeFPs, fp)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("pass: iter active card fingerprints: %w", err)
+			}
+			_ = rows.Close()
+			if len(activeFPs) > 0 {
 				if _, err := conn.ExecContext(ctx, `
 UPDATE pass_card_fingerprints
    SET state = 'released', radar_active_listed = 0, updated_at_utc = ?
- WHERE card_fingerprint = ? AND state = 'active'`, stamp, fp); err != nil {
-					return fmt.Errorf("pass: release card fingerprint: %w", err)
+ WHERE stripe_subscription_id = ? AND state = 'active'`, stamp, subID); err != nil {
+					return fmt.Errorf("pass: release card fingerprints: %w", err)
 				}
-				releasedFP = fp
+				releasedFP = activeFPs[0]
 			}
 		}
 		return nil
@@ -1242,13 +1299,18 @@ SELECT stripe_subscription_id, account_id, refund_cents, banned_card
  WHERE account_id = ? AND idempotency_key = ?`, in.AccountID, in.IdempotencyKey).
 				Scan(&prevSub, &prevAcct, &prevRefund, &prevBan)
 			if err == nil {
+				var prevTier, prevFP string
+				_ = conn.QueryRowContext(ctx, `SELECT tier FROM pass_subscriptions WHERE stripe_subscription_id = ?`, prevSub).Scan(&prevTier)
+				prevFP, _ = lookupPassCardFingerprintTx(ctx, conn, prevSub)
 				out = PassRevokeResult{
-					AccountID:      prevAcct,
-					SubscriptionID: prevSub,
-					Status:         "revoked",
-					BannedCard:     prevBan == 1,
-					RefundCents:    prevRefund,
-					AlreadyRevoked: true,
+					AccountID:       prevAcct,
+					SubscriptionID:  prevSub,
+					Tier:            prevTier,
+					Status:          "revoked",
+					CardFingerprint: prevFP,
+					BannedCard:      prevBan == 1,
+					RefundCents:     prevRefund,
+					AlreadyRevoked:  true,
 				}
 				return nil
 			}
@@ -1273,6 +1335,20 @@ SELECT stripe_subscription_id, account_id, refund_cents, banned_card
 			return fmt.Errorf("pass: revoke sub lookup: %w", qErr)
 		}
 
+		// Bound refund_cents by total granted paid amount minus prior refunds.
+		if in.RefundCents > 0 {
+			var paidTotal, prevRefunded int64
+			if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount_cents), 0) FROM pass_subscription_invoices WHERE stripe_subscription_id = ? AND granted = 1`, subID).Scan(&paidTotal); err != nil {
+				return fmt.Errorf("pass: revoke paid sum: %w", err)
+			}
+			if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(refund_cents), 0) FROM pass_revocations WHERE stripe_subscription_id = ?`, subID).Scan(&prevRefunded); err != nil {
+				return fmt.Errorf("pass: revoke prior refund sum: %w", err)
+			}
+			if in.RefundCents > max(paidTotal-prevRefunded, 0) {
+				return ErrPlanInvalidInput
+			}
+		}
+
 		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
 			return fmt.Errorf("pass: compat floor: %w", err)
 		}
@@ -1283,32 +1359,46 @@ UPDATE pass_subscriptions
 			return fmt.Errorf("pass: revoke update: %w", err)
 		}
 
-		var fp string
-		_ = conn.QueryRowContext(ctx, `SELECT card_fingerprint FROM pass_card_fingerprints WHERE stripe_subscription_id = ? LIMIT 1`, subID).Scan(&fp)
+		fp, fpErr := lookupPassCardFingerprintTx(ctx, conn, subID)
+		if fpErr != nil {
+			return fpErr
+		}
 		banInt := 0
 		if in.BanCard && fp != "" {
 			banInt = 1
-			if _, err := conn.ExecContext(ctx, `
+			res, err := conn.ExecContext(ctx, `
 UPDATE pass_card_fingerprints
    SET state = 'banned', radar_banned_listed = 0, updated_at_utc = ?
- WHERE card_fingerprint = ?`, stamp, fp); err != nil {
+ WHERE card_fingerprint = ?`, stamp, fp)
+			if err != nil {
 				return fmt.Errorf("pass: ban card fingerprint: %w", err)
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				if _, err := conn.ExecContext(ctx, `
+INSERT INTO pass_card_fingerprints (card_fingerprint, account_id, stripe_subscription_id, state, radar_banned_listed, updated_at_utc)
+VALUES (?, ?, ?, 'banned', 0, ?)`, fp, in.AccountID, subID, stamp); err != nil {
+					return fmt.Errorf("pass: insert banned card fingerprint: %w", err)
+				}
 			}
 		} else if fp != "" {
 			if _, err := conn.ExecContext(ctx, `
 UPDATE pass_card_fingerprints
    SET state = 'released', radar_active_listed = 0, updated_at_utc = ?
- WHERE card_fingerprint = ? AND state = 'active'`, stamp, fp); err != nil {
+ WHERE stripe_subscription_id = ? AND state = 'active'`, stamp, subID); err != nil {
 				return fmt.Errorf("pass: release card fingerprint on revoke: %w", err)
 			}
 		}
 
-		if _, err := conn.ExecContext(ctx, `
+		// Avoid duplicate pass_revocations rows when Stripe fires charge.refunded
+		// for a refund already initiated by an operator revoke.
+		if !(status == "revoked" && in.Actor == UnlimitedRevokeActorStripeWebhook && !in.BanCard) {
+			if _, err := conn.ExecContext(ctx, `
 INSERT INTO pass_revocations (
     stripe_subscription_id, account_id, reason, actor, refund_cents, banned_card, idempotency_key, created_at_utc
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			subID, in.AccountID, in.Reason, in.Actor, in.RefundCents, banInt, in.IdempotencyKey, stamp); err != nil {
-			return fmt.Errorf("pass: insert revocation: %w", err)
+				subID, in.AccountID, in.Reason, in.Actor, in.RefundCents, banInt, in.IdempotencyKey, stamp); err != nil {
+				return fmt.Errorf("pass: insert revocation: %w", err)
+			}
 		}
 		out = PassRevokeResult{
 			AccountID:       in.AccountID,
@@ -1405,12 +1495,44 @@ func (s *Store) MarkPassCardRadarListed(ctx context.Context, state, fingerprint 
 	})
 }
 
-// LookupLiveUnlimitedSubscriptionID returns the account's live Unlimited Stripe
-// subscription id, if any (used by operator revocation to cancel at Stripe).
-func (s *Store) LookupLiveUnlimitedSubscriptionID(ctx context.Context, accountID string) (string, bool, error) {
-	sub, ok, err := s.GetUnlimitedCardSubscription(ctx, accountID)
-	if err != nil || !ok {
-		return "", false, err
+// lookupPassCardFingerprintTx resolves the card fingerprint for subID,
+// falling back to pass_subscription_invoices if the card was previously
+// released and reused by another subscription.
+func lookupPassCardFingerprintTx(ctx context.Context, q allowanceDB, subID string) (string, error) {
+	var fp string
+	err := q.QueryRowContext(ctx, `SELECT card_fingerprint FROM pass_card_fingerprints WHERE stripe_subscription_id = ? ORDER BY updated_at_utc DESC LIMIT 1`, subID).Scan(&fp)
+	if err == nil && fp != "" {
+		return fp, nil
 	}
-	return sub.StripeSubscriptionID, true, nil
+	if err != nil && !unlimNoRows(err) {
+		return "", fmt.Errorf("pass: lookup card fingerprint: %w", err)
+	}
+	err = q.QueryRowContext(ctx, `SELECT card_fingerprint FROM pass_subscription_invoices WHERE stripe_subscription_id = ? AND card_fingerprint <> '' ORDER BY rowid DESC LIMIT 1`, subID).Scan(&fp)
+	if unlimNoRows(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("pass: lookup invoice card fingerprint: %w", err)
+	}
+	return fp, nil
+}
+
+// FreezeAccountOnPassDispute marks the account dispute-frozen in
+// prepaid_stripe_customers so bal.StripeBlocked() blocks PAYG and new checkouts.
+func (s *Store) FreezeAccountOnPassDispute(ctx context.Context, accountID, customerID string) error {
+	accountID = unlimTrim(accountID)
+	if accountID == "" {
+		return ErrPlanInvalidInput
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `
+INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, dispute_frozen, clawback_owed_credits, created_at_utc, updated_at_utc)
+VALUES (?, ?, 1, 0, datetime('now'), datetime('now'))
+ON CONFLICT(account_id) DO UPDATE SET dispute_frozen = 1, updated_at_utc = datetime('now')`,
+			accountID, unlimTrim(customerID))
+		if err != nil {
+			return fmt.Errorf("pass: freeze account on dispute: %w", err)
+		}
+		return nil
+	})
 }

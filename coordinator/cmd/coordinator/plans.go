@@ -100,14 +100,17 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 		return
 	}
 	var passCard plansapi.PassCard
+	var unlimCanceler plansapi.UnlimitedSubscriptionCanceler
 	if card != nil {
 		passCard = card
+		unlimCanceler = card
 	}
 	deps := plansapi.AdminDeps{
-		OperatorKey: cfg.Auth.OperatorKey,
-		Store:       billingStore,
-		PassCard:    passCard,
-		Logger:      logger.With().Str("subsystem", "plans_admin").Logger(),
+		OperatorKey:       cfg.Auth.OperatorKey,
+		Store:             billingStore,
+		UnlimitedCanceler: unlimCanceler,
+		PassCard:          passCard,
+		Logger:            logger.With().Str("subsystem", "plans_admin").Logger(),
 	}
 	mux.Handle(plansapi.AdminUnlimitedRevokePath, plansapi.NewAdminHandler(deps))
 	mux.Handle(plansapi.AdminPassRevokePath, plansapi.NewPassAdminHandler(deps))

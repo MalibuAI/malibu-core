@@ -1049,9 +1049,50 @@ func (s *Service) enforceUnlimitedCancel(ctx context.Context, us UnlimitedCardSt
 	return nil
 }
 
-// unlimitedEventResult is what an Unlimited webhook handler did.
+// CancelUnlimitedSubscriptionsAtStripe cancels exact Stripe subscription IDs
+// transitioned to canceled by operator RevokeUnlimited so accounts are never
+// rebilled next cycle.
+func (s *Service) CancelUnlimitedSubscriptionsAtStripe(ctx context.Context, accountID string, subIDs []string) (int, error) {
+	if len(subIDs) == 0 {
+		return 0, nil
+	}
+	if !s.stripeOpen() {
+		return 0, ErrUnlimitedCardUnavailable
+	}
+	canceled := 0
+	for _, subID := range subIDs {
+		subID = strings.TrimSpace(subID)
+		if subID == "" {
+			continue
+		}
+		st, err := s.stripeClient.RetrieveSubscription(ctx, subID)
+		if err != nil {
+			var apiErr *stripeAPIError
+			if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusNotFound {
+				continue
+			}
+			return canceled, fmt.Errorf("%w: retrieve unlimited subscription: %v", ErrStripeUpstream, err)
+		}
+		if !stripeSubscriptionLive(st.Status) {
+			continue
+		}
+		ended, err := s.endUnlimitedSubscriptionNow(ctx, st)
+		if err != nil {
+			return canceled, err
+		}
+		_ = s.voidOpenUnlimitedInvoices(ctx, ended.ID)
+		if us, _, ok := s.unlimitedCard(); ok {
+			_ = s.syncUnlimitedSubscriptionRow(ctx, us, ended, accountID, s.now().UTC().UnixMilli())
+		}
+		canceled++
+	}
+	return canceled, nil
+}
+
+// unlimitedEventResult is what an Unlimited or Pass webhook handler did.
 type unlimitedEventResult struct {
 	handled bool
+	product string
 	status  int
 	code    string
 	message string
@@ -1815,7 +1856,11 @@ func (s *Service) handleUnlimitedRefundOrDispute(ctx context.Context, eventID, e
 func writeUnlimitedEventResult(w http.ResponseWriter, res unlimitedEventResult) {
 	switch res.status {
 	case 0:
-		resp := map[string]any{"received": true, "unlimited": true}
+		productKey := "unlimited"
+		if res.product == stripePassProduct {
+			productKey = "pass"
+		}
+		resp := map[string]any{"received": true, productKey: true}
 		if res.accountID != "" && (res.revokeFreeTier || res.recheckFreeTier) {
 			resp["account_id"] = res.accountID
 			if res.revokeFreeTier {

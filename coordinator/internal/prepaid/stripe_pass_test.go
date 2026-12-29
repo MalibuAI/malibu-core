@@ -162,12 +162,15 @@ func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
 		t.Fatalf("unexpected checkout form: %s", checkoutBody)
 	}
 
-	// 2. Prepaid funding, digital wallet, and blocked BIN are rejected & refunded.
+	// 2. Prepaid funding, empty/unknown funding, digital wallet, empty IIN, and blocked BIN are rejected & refunded.
 	for _, tc := range []struct {
 		name, funding, wallet, iin string
 	}{
 		{"prepaid", "prepaid", "", "424242"},
+		{"empty_funding", "", "", "424242"},
+		{"unknown_funding", "unknown", "", "424242"},
 		{"wallet", "credit", "apple_pay", "424242"},
+		{"empty_iin", "credit", "", ""},
 		{"blocked_bin", "credit", "", "000000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

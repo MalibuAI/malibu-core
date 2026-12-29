@@ -253,6 +253,7 @@ func TestPassSubscriberCapAndRenewalExemption(t *testing.T) {
 		t.Fatalf("create invite: %v", err)
 	}
 	cfg.Tiers.Pass.MaxActiveSubscribers = 2
+	cfg.ReputationGate.InviteCodesEnabled = true
 	store.SetPassPlanConfig(cfg)
 	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
 		InvoiceID: "in_inv_1", SubscriptionID: "sub_inv_1", AccountID: "acct_inv_1", CustomerID: "cus_i1",
@@ -286,4 +287,73 @@ func TestPassSubscriberCapAndRenewalExemption(t *testing.T) {
 		t.Fatalf("expected state=banned, got %q err=%v", st, err)
 	}
 	_ = fmt.Sprintf("%s", st)
+}
+
+func TestPassConcurrentCheckoutResurrectionAndReusedCardBan(t *testing.T) {
+	store, cfg := openPassTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	end := now.Add(30 * 24 * time.Hour)
+
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_a1", SubscriptionID: "sub_a1", AccountID: "acct_a", CustomerID: "cus_a",
+		Tier: PassTierStandard, PaymentIntentID: "pi_a1", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_shared"},
+	}, now); err != nil {
+		t.Fatalf("mint a1: %v", err)
+	}
+	// Second concurrent checkout on the same account must be rejected.
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_a2", SubscriptionID: "sub_a2", AccountID: "acct_a", CustomerID: "cus_a",
+		Tier: PassTierStandard, PaymentIntentID: "pi_a2", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_other"},
+	}, now); !errors.Is(err, ErrPassAlreadyActive) {
+		t.Fatalf("expected ErrPassAlreadyActive on second live sub, got %v", err)
+	}
+	// Cleanly cancel a1 (releases fp_shared), verify delayed webhook cannot resurrect it.
+	if fp, err := store.SetPassSubscriptionStatus(ctx, "sub_a1", "canceled", false, now.UnixMilli(), end.UnixMilli(), now.UnixMilli(), now); err != nil || fp != "fp_shared" {
+		t.Fatalf("cancel a1: fp=%q err=%v", fp, err)
+	}
+	if _, err := store.SetPassSubscriptionStatus(ctx, "sub_a1", "active", false, now.UnixMilli(), end.UnixMilli(), 0, now.Add(time.Minute)); err != nil {
+		t.Fatalf("replay status: %v", err)
+	}
+	if row, ok, err := store.GetPassSubscriptionByID(ctx, "sub_a1"); err != nil || !ok || row.Status != "canceled" {
+		t.Fatalf("canceled sub must not resurrect: row=%+v ok=%v err=%v", row, ok, err)
+	}
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_a1_late", SubscriptionID: "sub_a1", AccountID: "acct_a", CustomerID: "cus_a",
+		Tier: PassTierStandard, PaymentIntentID: "pi_a1_late", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: end.UnixMilli(), PeriodEndMs: end.Add(30 * 24 * time.Hour).UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_shared"},
+	}, now); !errors.Is(err, ErrPassSubscriptionExpired) {
+		t.Fatalf("delayed invoice must not resurrect canceled sub: got %v", err)
+	}
+	// Account B reuses released fp_shared; later dispute on A's sub_a1 must still ban fp_shared.
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_b1", SubscriptionID: "sub_b1", AccountID: "acct_b", CustomerID: "cus_b",
+		Tier: PassTierStandard, PaymentIntentID: "pi_b1", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_shared"},
+	}, now); err != nil {
+		t.Fatalf("mint b1: %v", err)
+	}
+	rev, err := store.RevokePassSubscription(ctx, PassRevokeInput{
+		AccountID: "acct_a", SubscriptionID: "sub_a1", Reason: "stripe_dispute", Actor: UnlimitedRevokeActorStripeWebhook, BanCard: true, IdempotencyKey: "disp_a1",
+	}, now)
+	if err != nil || !rev.BannedCard || rev.CardFingerprint != "fp_shared" {
+		t.Fatalf("expected fallback ban of fp_shared: rev=%+v err=%v", rev, err)
+	}
+	if err := store.FreezeAccountOnPassDispute(ctx, "acct_a", "cus_a"); err != nil {
+		t.Fatalf("freeze on pass dispute: %v", err)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_a")
+	if err != nil || !bal.StripeBlocked() {
+		t.Fatalf("expected StripeBlocked() after Pass dispute freeze, got %+v err=%v", bal, err)
+	}
+	// GetPlanAccountSummary must not deadlock under single connection.
+	if _, err := store.GetPlanAccountSummary(ctx, "acct_b", now); err != nil {
+		t.Fatalf("GetPlanAccountSummary failed: %v", err)
+	}
 }

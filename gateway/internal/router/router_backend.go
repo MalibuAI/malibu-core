@@ -4849,7 +4849,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// prompt tokens, set where its usage is read (non-streaming or SSE).
 	var observedCacheWriteTok int64
 	isObservedUseBound := func(reason string) bool {
-		return admitResp.UnlimitedApplied || (chat.Stream && admitResp.Funding == "prepaid" && !admitResp.FreeAccessApplied && isPrepaidObservedDisconnectReason(reason))
+		return admitResp.UnlimitedApplied || admitResp.PassApplied || (chat.Stream && admitResp.Funding == "prepaid" && !admitResp.FreeAccessApplied && isPrepaidObservedDisconnectReason(reason))
 	}
 	closeHoldWithVisualObserved := func(promptTok, cachedTok, compTok, visualTok int64, useBound, useBoundObserved bool, reason string) {
 		sellerAttributed := false
@@ -5518,8 +5518,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 
 	// Optional equivalence-gated pre-token hedged racing when explicitly configured
-	// (skipped for Unlimited traffic so it never races/fails over across targets).
-	if resp == nil && !admitResp.UnlimitedApplied && chat.Stream && s.routerBackend.cfg.HedgedRacingDelayMs > 0 && len(targets) > 1 && areTargetsModelEquivalent(modelCfg, targets[0], targets[1]) {
+	// (skipped for Unlimited and Pass traffic so it never races/fails over across targets).
+	if resp == nil && !admitResp.UnlimitedApplied && !admitResp.PassApplied && chat.Stream && s.routerBackend.cfg.HedgedRacingDelayMs > 0 && len(targets) > 1 && areTargetsModelEquivalent(modelCfg, targets[0], targets[1]) {
 		ttft0 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[0], true, promptBound)
 		ttft1 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[1], hasRemainingEquiv(1, targets[1]), promptBound)
 		var ranHedge bool
@@ -5975,7 +5975,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
-		if allowWSFailover && !allowLogprobs && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
+		if allowWSFailover && !allowLogprobs && confirmedZeroClose && !admitResp.UnlimitedApplied && !admitResp.PassApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
 			return false
 		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)

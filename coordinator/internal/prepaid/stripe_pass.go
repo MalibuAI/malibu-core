@@ -2,10 +2,12 @@ package prepaid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,9 +51,9 @@ type PassCardStore interface {
 	RevokePassSubscription(ctx context.Context, in billing.PassRevokeInput, now time.Time) (billing.PassRevokeResult, error)
 	LookupPassInvoicePaymentIntent(ctx context.Context, subID string) (string, error)
 	LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, found bool, err error)
+	FreezeAccountOnPassDispute(ctx context.Context, accountID, customerID string) error
 	UnlistedPassCards(ctx context.Context, state string, limit int) ([]string, error)
 	MarkPassCardRadarListed(ctx context.Context, state, fingerprint string) error
-	LookupLiveUnlimitedSubscriptionID(ctx context.Context, accountID string) (string, bool, error)
 }
 
 // PassCheckoutRequest is a validated Pass checkout request.
@@ -82,21 +84,38 @@ func (l *passCheckoutRateLimiter) allow(key string, now time.Time) bool {
 	}
 	cutoff := now.Add(-passCheckoutRateWindow)
 	if len(l.buckets) >= passCheckoutRateMaxEntries {
-		for k, ts := range l.buckets {
-			kept := ts[:0]
-			for _, t := range ts {
-				if t.After(cutoff) {
-					kept = append(kept, t)
+		if _, exists := l.buckets[key]; !exists {
+			for k, ts := range l.buckets {
+				kept := ts[:0]
+				for _, t := range ts {
+					if t.After(cutoff) {
+						kept = append(kept, t)
+					}
+				}
+				if len(kept) == 0 {
+					delete(l.buckets, k)
+				} else {
+					l.buckets[k] = kept
 				}
 			}
-			if len(kept) == 0 {
-				delete(l.buckets, k)
-			} else {
-				l.buckets[k] = kept
+			// Evict oldest key if still at capacity so distributed probes cannot DoS checkouts.
+			if len(l.buckets) >= passCheckoutRateMaxEntries {
+				var oldestKey string
+				var oldestTime time.Time
+				for k, ts := range l.buckets {
+					var latest time.Time
+					if len(ts) > 0 {
+						latest = ts[len(ts)-1]
+					}
+					if oldestKey == "" || latest.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = latest
+					}
+				}
+				if oldestKey != "" {
+					delete(l.buckets, oldestKey)
+				}
 			}
-		}
-		if len(l.buckets) >= passCheckoutRateMaxEntries {
-			return false
 		}
 	}
 	ts := l.buckets[key]
@@ -142,7 +161,7 @@ func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, custome
 		form.Set("payment_method_options[card][request_three_d_secure]", "any")
 	}
 	if expiresAtUnix > 0 {
-		form.Set("expires_at", strconvFormatInt(expiresAtUnix))
+		form.Set("expires_at", strconv.FormatInt(expiresAtUnix, 10))
 	}
 	for k, v := range map[string]string{
 		"account_id":       accountID,
@@ -164,10 +183,6 @@ func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, custome
 		return stripeCheckoutResp{}, errors.New("stripe pass checkout session missing id or url")
 	}
 	return resp, nil
-}
-
-func strconvFormatInt(v int64) string {
-	return fmt.Sprintf("%d", v)
 }
 
 // CreatePassCheckout opens a card-only Stripe Checkout session for Malibu Pass.
@@ -246,38 +261,6 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 	return nil
 }
 
-// CancelUnlimitedAtStripe cancels any live Stripe subscription backing an
-// operator-revoked Unlimited Plan account so it is never rebilled next cycle.
-func (s *Service) CancelUnlimitedAtStripe(ctx context.Context, accountID string) (bool, error) {
-	ps, _, ok := s.passCard()
-	if !ok {
-		return false, nil
-	}
-	subID, found, err := ps.LookupLiveUnlimitedSubscriptionID(ctx, accountID)
-	if err != nil {
-		return false, err
-	}
-	if !found || strings.TrimSpace(subID) == "" {
-		return false, nil
-	}
-	st, err := s.stripeClient.RetrieveSubscription(ctx, subID)
-	if err != nil {
-		return false, fmt.Errorf("%w: retrieve unlimited subscription: %v", ErrStripeUpstream, err)
-	}
-	if !stripeSubscriptionLive(st.Status) {
-		return false, nil
-	}
-	ended, err := s.endUnlimitedSubscriptionNow(ctx, st)
-	if err != nil {
-		return false, err
-	}
-	_ = s.voidOpenUnlimitedInvoices(ctx, ended.ID)
-	if us, _, ok := s.unlimitedCard(); ok {
-		_ = s.syncUnlimitedSubscriptionRow(ctx, us, ended, accountID, s.now().UTC().UnixMilli())
-	}
-	return true, nil
-}
-
 // RevokePassAtStripe revokes a Pass subscription in the ledger, ALWAYS cancels
 // the Stripe subscription immediately, optionally refunds refundCents, and
 // optionally adds the card fingerprint to banned_card_list_id.
@@ -308,9 +291,9 @@ func (s *Service) RevokePassAtStripe(ctx context.Context, in billing.PassRevokeI
 			return res, stripeCanceled, false, piErr
 		}
 		if pi != "" {
-			idem := "pass-revoke-refund:" + res.SubscriptionID + ":" + strconvFormatInt(in.RefundCents)
+			idem := "pass-revoke-refund:" + res.SubscriptionID
 			if in.IdempotencyKey != "" {
-				idem = "pass-revoke-refund:" + in.IdempotencyKey
+				idem = "pass-revoke-refund:" + res.SubscriptionID + ":" + in.IdempotencyKey
 			}
 			if rErr := s.stripeClient.RefundPaymentIntentAmount(ctx, pi, in.RefundCents, stripePassProduct, in.Reason, idem); rErr != nil {
 				var apiErr *stripeAPIError
@@ -342,6 +325,22 @@ func iinMatchesBlockedBIN(iin string, blocked []string) bool {
 		}
 	}
 	return false
+}
+
+func webhookObjectHasProduct(raw json.RawMessage, product string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var env struct {
+		Metadata map[string]string `json:"metadata"`
+		Sub      struct {
+			Metadata map[string]string `json:"metadata"`
+		} `json:"subscription_details"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return false
+	}
+	return env.Metadata["malibu_product"] == product || env.Sub.Metadata["malibu_product"] == product
 }
 
 func passSubscriptionAccount(st stripeSubscription) (accountID, tier string, ok bool) {
@@ -418,10 +417,12 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 		rejectReason = "invoice_not_usable"
 	case inv.chargeReversed():
 		rejectReason = "charge_reversed"
-	case radarCfg.BlockPrepaidFunding && strings.EqualFold(card.Funding, "prepaid"):
+	case radarCfg.BlockPrepaidFunding && (strings.TrimSpace(card.Funding) == "" || strings.EqualFold(card.Funding, "unknown") || strings.EqualFold(card.Funding, "prepaid")):
 		rejectReason = "prepaid_card_blocked"
 	case radarCfg.DisableWallets && strings.TrimSpace(card.WalletType) != "":
 		rejectReason = "digital_wallet_blocked"
+	case len(radarCfg.BlockedBINs) > 0 && strings.TrimSpace(card.IIN) == "":
+		rejectReason = "missing_iin"
 	case iinMatchesBlockedBIN(card.IIN, radarCfg.BlockedBINs):
 		rejectReason = "blocked_bin"
 	}
@@ -433,16 +434,21 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	if err != nil {
 		if errors.Is(err, billing.ErrPassCardMissing) || errors.Is(err, billing.ErrPassCardInUse) ||
 			errors.Is(err, billing.ErrPassSoldOut) || errors.Is(err, billing.ErrPassInvoiceAmount) ||
-			errors.Is(err, billing.ErrPassInviteInvalid) || errors.Is(err, billing.ErrPlanInvalidInput) {
+			errors.Is(err, billing.ErrPassInviteInvalid) || errors.Is(err, billing.ErrPassAlreadyActive) ||
+			errors.Is(err, billing.ErrPassSubscriptionExpired) || errors.Is(err, billing.ErrPlanInvalidInput) {
 			return s.rejectPassInvoice(ctx, ps, eventID, err.Error(), in, st, true)
 		}
 		return unlimitedFail(err)
+	}
+	if replay && !granted {
+		// Retry idempotent refund/cancel in case an earlier delivery failed transiently.
+		return s.rejectPassInvoice(ctx, ps, eventID, "replay_rejected", in, st, !inv.chargeReversed())
 	}
 	if granted && !replay && card.Fingerprint != "" {
 		// Immediately sync the active card fingerprint to Radar; periodic tick acts as fallback.
 		s.addPassCardToRadarAsync(ps, billing.PassCardStateActive, radarCfg.ActiveCardListID, card.Fingerprint)
 	}
-	return unlimitedEventResult{handled: true}
+	return unlimitedEventResult{handled: true, product: stripePassProduct}
 }
 
 func (s *Service) rejectPassInvoice(ctx context.Context, ps PassCardStore, eventID, reason string, in billing.PassInvoiceInput, st stripeSubscription, refund bool) unlimitedEventResult {
@@ -460,10 +466,14 @@ func (s *Service) rejectPassInvoice(ctx context.Context, ps PassCardStore, event
 	}
 	if stripeSubscriptionLive(st.Status) {
 		if _, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); err != nil {
-			return unlimitedFail(err)
+			var apiErr *stripeAPIError
+			if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusNotFound {
+				return unlimitedFail(err)
+			}
 		}
+		_ = s.voidOpenUnlimitedInvoices(ctx, st.ID)
 	}
-	return unlimitedEventResult{handled: true}
+	return unlimitedEventResult{handled: true, product: stripePassProduct}
 }
 
 func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subID string) unlimitedEventResult {
@@ -479,6 +489,19 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 	if !isPass {
 		return unlimitedEventResult{}
 	}
+	// If the subscription is revoked in the ledger but still live at Stripe, force cancel.
+	if row, found, lErr := ps.GetPassSubscriptionByID(ctx, st.ID); lErr != nil {
+		return unlimitedFail(lErr)
+	} else if found && row.Status == "revoked" && stripeSubscriptionLive(st.Status) {
+		if _, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); cErr != nil {
+			var apiErr *stripeAPIError
+			if !errors.As(cErr, &apiErr) || apiErr.HTTPStatus != http.StatusNotFound {
+				return unlimitedFail(cErr)
+			}
+		}
+		_ = s.voidOpenUnlimitedInvoices(ctx, st.ID)
+		st.Status = "canceled"
+	}
 	releasedFP, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), stripeSecToMs(st.CanceledAt), s.now().UTC())
 	if err != nil {
 		return unlimitedFail(err)
@@ -487,7 +510,7 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 	if releasedFP != "" {
 		s.removePassCardFromActiveRadarAsync(ps.PassPlanConfig().Radar.ActiveCardListID, releasedFP)
 	}
-	return unlimitedEventResult{handled: true}
+	return unlimitedEventResult{handled: true, product: stripePassProduct}
 }
 
 func (s *Service) handlePassRefundOrDispute(ctx context.Context, eventID, eventType, pi, disputeID string) unlimitedEventResult {
@@ -516,11 +539,22 @@ func (s *Service) handlePassRefundOrDispute(ctx context.Context, eventID, eventT
 		BanCard:        banCard,
 		IdempotencyKey: "stripe:" + eventID,
 	}, s.now().UTC())
-	if revErr != nil && !errors.Is(revErr, billing.ErrPassNotFound) && !errors.Is(revErr, billing.ErrPassRevocationDisabled) {
+	if revErr != nil && !errors.Is(revErr, billing.ErrPassNotFound) {
 		return unlimitedFail(revErr)
 	}
+	if disputeID != "" {
+		if fErr := ps.FreezeAccountOnPassDispute(ctx, acctID, ""); fErr != nil {
+			return unlimitedFail(fErr)
+		}
+	}
 	if subID != "" {
-		_, _ = s.stripeClient.CancelSubscriptionNow(ctx, subID)
+		if _, cErr := s.stripeClient.CancelSubscriptionNow(ctx, subID); cErr != nil {
+			var apiErr *stripeAPIError
+			if !errors.As(cErr, &apiErr) || apiErr.HTTPStatus != http.StatusNotFound {
+				return unlimitedFail(cErr)
+			}
+		}
+		_ = s.voidOpenUnlimitedInvoices(ctx, subID)
 	}
 	radarCfg := ps.PassPlanConfig().Radar
 	if banCard && res.CardFingerprint != "" {
@@ -528,7 +562,7 @@ func (s *Service) handlePassRefundOrDispute(ctx context.Context, eventID, eventT
 	} else if res.CardFingerprint != "" {
 		s.removePassCardFromActiveRadarAsync(radarCfg.ActiveCardListID, res.CardFingerprint)
 	}
-	return unlimitedEventResult{handled: true, accountID: acctID, revokeFreeTier: disputeID != "", recheckFreeTier: disputeID == ""}
+	return unlimitedEventResult{handled: true, product: stripePassProduct, accountID: acctID, revokeFreeTier: disputeID != "", recheckFreeTier: disputeID == ""}
 }
 
 func (s *Service) addPassCardToRadarAsync(ps PassCardStore, state, listID, fp string) {
@@ -602,6 +636,10 @@ func (s *Service) startPassCardRadarSync(ctx context.Context) {
 			callCtx, cancel := context.WithTimeout(ctx, trialCardPassCap)
 			for _, fp := range cards {
 				if err := s.stripeClient.AddRadarListItem(callCtx, item.listID, fp); err != nil {
+					if radarItemRefused(err) {
+						s.cfg.Logger.Warn().Err(err).Str("state", item.state).Msg("pass radar: stripe refused card fingerprint; skipping")
+						continue
+					}
 					break
 				}
 				_ = ps.MarkPassCardRadarListed(callCtx, item.state, fp)

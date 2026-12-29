@@ -518,7 +518,7 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 		return PlanAccountSummary{}, err
 	}
 	summary.Unlimited = &unlimited
-	if passStatus, pErr := s.GetPassStatus(ctx, accountID, now); pErr != nil {
+	if passStatus, pErr := passStatusTx(ctx, tx, s.PassPlanConfig(), accountID, now); pErr != nil {
 		return PlanAccountSummary{}, pErr
 	} else {
 		summary.Pass = &passStatus

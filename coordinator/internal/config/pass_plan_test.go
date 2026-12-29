@@ -42,7 +42,6 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 		mut  func(*PassPlanConfig)
 	}{
 		{"bad model char", func(p *PassPlanConfig) { p.Model = "bad model!" }},
-		{"bad replica count", func(p *PassPlanConfig) { p.ReplicaCount = 1001 }},
 		{"bad price id", func(p *PassPlanConfig) { p.Tiers.Pass.StripePriceID = "not_a_price" }},
 		{"zero price", func(p *PassPlanConfig) { p.Tiers.PassPlus.PriceCents = 0 }},
 		{"zero slots", func(p *PassPlanConfig) { p.Tiers.Pass.MaxConcurrentSlots = 0 }},

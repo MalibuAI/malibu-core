@@ -988,10 +988,18 @@ func (s *Server) serveEHBPTEE(
 		_ = cErr
 	}
 
-	if free == nil && admitResp.UnlimitedApplied {
-		closeHold(0, 0, false, "unlimited_unsupported_on_ehbp")
-		demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan is not available on this route")
+	if free == nil && (admitResp.UnlimitedApplied || admitResp.PassApplied) {
+		reason := "unlimited_unsupported_on_ehbp"
+		code := "unlimited_capacity_unavailable"
+		msg := "Unlimited plan is not available on this route"
+		if admitResp.PassApplied {
+			reason = "pass_unsupported_on_ehbp"
+			code = "pass_capacity_unavailable"
+			msg = "Malibu Pass is not available on this route"
+		}
+		closeHold(0, 0, false, reason)
+		demand.markGatewayFailure(http.StatusServiceUnavailable, code)
+		writeError(w, http.StatusServiceUnavailable, "server_error", code, msg)
 		return
 	}
 

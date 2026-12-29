@@ -20,7 +20,6 @@ type PassPlanConfig struct {
 	WaitlistEnabled   bool                  `yaml:"waitlist_enabled"`
 	Model             string                `yaml:"model"`
 	RevocationEnabled bool                  `yaml:"revocation_enabled"`
-	ReplicaCount      int                   `yaml:"replica_count"`
 	Tiers             PassTiersConfig       `yaml:"tiers"`
 	ReputationGate    PassReputationGateCfg `yaml:"reputation_gate"`
 	Radar             PassRadarConfig       `yaml:"radar"`
@@ -88,7 +87,6 @@ func DefaultPassPlanConfig() PassPlanConfig {
 		WaitlistEnabled:   false,
 		Model:             "deepseek/deepseek-v4.1-flash",
 		RevocationEnabled: false,
-		ReplicaCount:      1,
 		Tiers: PassTiersConfig{
 			Pass: PassTierConfig{
 				MaxActiveSubscribers:   20,
@@ -154,9 +152,6 @@ func (c Config) validatePassPlan() error {
 				return fmt.Errorf("pass_plan.model contains invalid character %q", ch)
 			}
 		}
-	}
-	if p.ReplicaCount < 0 || p.ReplicaCount > 1000 {
-		return fmt.Errorf("pass_plan.replica_count must be in [0, 1000]")
 	}
 	for _, entry := range []struct {
 		name string

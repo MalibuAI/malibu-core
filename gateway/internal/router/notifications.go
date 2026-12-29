@@ -38,7 +38,7 @@ type identityByProviderStore interface {
 	LookupAccountIdentityByProvider(ctx context.Context, accountID, provider string) (storage.AccountIdentity, error)
 }
 
-// identityEmailStore backfills missing OAuth email and creation timestamp.
+// identityProviderCreatedAtStore backfills missing OAuth account creation timestamps.
 type identityProviderCreatedAtStore interface {
 	UpdateIdentityProviderCreatedAtIfEmpty(ctx context.Context, provider, providerUserID string, createdAt time.Time) (bool, error)
 }

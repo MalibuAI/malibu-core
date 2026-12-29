@@ -66,43 +66,60 @@ func (c *stripeAPIClient) AddRadarListItem(ctx context.Context, listID, value st
 }
 
 // RemoveRadarListItem removes value from a Radar value list if present. A
-// missing item counts as removed so callers are safely idempotent.
+// missing item counts as removed so callers are safely idempotent. Paginates
+// through all matching pages up to a safe bound.
 func (c *stripeAPIClient) RemoveRadarListItem(ctx context.Context, listID, value string) error {
 	listID = strings.TrimSpace(listID)
 	value = strings.TrimSpace(value)
 	if listID == "" || value == "" {
 		return nil
 	}
-	q := url.Values{}
-	q.Set("value_list", listID)
-	q.Set("value", value)
-	q.Set("limit", "100")
-	var list struct {
-		Data []struct {
-			ID    string `json:"id"`
-			Value string `json:"value"`
-		} `json:"data"`
-	}
-	if _, err := c.doUnlimited(ctx, http.MethodGet, "/v1/radar/value_list_items?"+q.Encode(), nil, "", &list); err != nil {
-		var uErr *url.Error
-		if errors.As(err, &uErr) {
-			err = uErr.Err
+	const maxPages = 50
+	startingAfter := ""
+	for page := 0; page < maxPages; page++ {
+		q := url.Values{}
+		q.Set("value_list", listID)
+		q.Set("value", value)
+		q.Set("limit", "100")
+		if startingAfter != "" {
+			q.Set("starting_after", startingAfter)
 		}
-		return err
-	}
-	for _, it := range list.Data {
-		if it.Value != value || strings.TrimSpace(it.ID) == "" {
-			continue
+		var list struct {
+			Data []struct {
+				ID    string `json:"id"`
+				Value string `json:"value"`
+			} `json:"data"`
+			HasMore bool `json:"has_more"`
 		}
-		apiErr, err := c.doUnlimited(ctx, http.MethodDelete, "/v1/radar/value_list_items/"+url.PathEscape(it.ID), nil, "", nil)
-		if apiErr != nil && apiErr.HTTPStatus == http.StatusNotFound {
-			continue
-		}
-		if err != nil {
+		if _, err := c.doUnlimited(ctx, http.MethodGet, "/v1/radar/value_list_items?"+q.Encode(), nil, "", &list); err != nil {
+			var uErr *url.Error
+			if errors.As(err, &uErr) {
+				err = uErr.Err
+			}
 			return err
 		}
+		for _, it := range list.Data {
+			if it.Value != value || strings.TrimSpace(it.ID) == "" {
+				continue
+			}
+			apiErr, err := c.doUnlimited(ctx, http.MethodDelete, "/v1/radar/value_list_items/"+url.PathEscape(it.ID), nil, "", nil)
+			if apiErr != nil && apiErr.HTTPStatus == http.StatusNotFound {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if !list.HasMore || len(list.Data) == 0 {
+			return nil
+		}
+		next := strings.TrimSpace(list.Data[len(list.Data)-1].ID)
+		if next == "" || next == startingAfter {
+			return errors.New("radar list pagination did not advance")
+		}
+		startingAfter = next
 	}
-	return nil
+	return errors.New("radar list pagination exceeded max pages")
 }
 
 // radarItemRefused reports whether Stripe refused this one item, rather than

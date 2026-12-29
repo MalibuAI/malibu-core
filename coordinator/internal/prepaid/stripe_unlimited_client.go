@@ -525,9 +525,12 @@ func (c *stripeAPIClient) UpdateSubscriptionSeats(ctx context.Context, id, itemI
 // refundReasonNoEntitlement: the invoice granted no plan period.
 const refundReasonNoEntitlement = "no_entitlement"
 
-// RefundPaymentIntentAmount refunds amountCents (or full when amountCents <= 0)
-// on a payment intent.
+// RefundPaymentIntentAmount refunds amountCents (or full when amountCents == 0)
+// on a payment intent. Negative amounts are rejected.
 func (c *stripeAPIClient) RefundPaymentIntentAmount(ctx context.Context, pi string, amountCents int64, product, reason, idempotencyKey string) error {
+	if amountCents < 0 {
+		return fmt.Errorf("refund amount must be non-negative, got %d", amountCents)
+	}
 	form := url.Values{}
 	form.Set("payment_intent", pi)
 	if amountCents > 0 {

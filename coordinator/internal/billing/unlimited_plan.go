@@ -2470,10 +2470,12 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 				// Re-populate any subscription IDs revoked under this account so
 				// an idempotent retry after a 502 Stripe-cancel failure always
 				// retries cancelling them at Stripe. Fail closed if the lookup
-				// fails so a retry never reports success without cancelling.
+				// fails or overflows the bound so a retry never skips cancelling.
+				const maxReplayRevokedSubs = 100
 				subRows, rErr := conn.QueryContext(ctx, `
 SELECT DISTINCT stripe_subscription_id FROM unlimited_subscription_events
- WHERE account_id = ? AND event_type = 'ledger.operator_revoked' AND stripe_subscription_id <> ''`, in.AccountID)
+ WHERE account_id = ? AND event_type = 'ledger.operator_revoked' AND stripe_subscription_id <> ''
+ LIMIT ?`, in.AccountID, maxReplayRevokedSubs+1)
 				if rErr != nil {
 					return fmt.Errorf("unlimited plan: revoke idempotency sub lookup: %w", rErr)
 				}
@@ -2491,6 +2493,9 @@ SELECT DISTINCT stripe_subscription_id FROM unlimited_subscription_events
 				_ = subRows.Close()
 				if iterErr != nil {
 					return fmt.Errorf("unlimited plan: revoke idempotency sub iter: %w", iterErr)
+				}
+				if len(out.RevokedSubscriptionIDs) > maxReplayRevokedSubs {
+					return fmt.Errorf("unlimited plan: revoke idempotency sub lookup exceeded %d rows", maxReplayRevokedSubs)
 				}
 				st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)
 				out.Unlimited = st

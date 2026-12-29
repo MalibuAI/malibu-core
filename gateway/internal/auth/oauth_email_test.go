@@ -27,11 +27,12 @@ func TestGitHubAuthURLRequestsUserEmailScope(t *testing.T) {
 }
 
 type githubFake struct {
-	userEmail    string
-	emailsStatus int
-	emails       any
-	emailsCalls  atomic.Int32
-	sawBearer    atomic.Bool
+	userEmail     string
+	userCreatedAt string
+	emailsStatus  int
+	emails        any
+	emailsCalls   atomic.Int32
+	sawBearer     atomic.Bool
 }
 
 func (f *githubFake) server(t *testing.T) *httptest.Server {
@@ -41,7 +42,11 @@ func (f *githubFake) server(t *testing.T) *httptest.Server {
 		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "gho_test", "scope": "read:user,user:email"})
 	})
 	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 4242, "email": f.userEmail})
+		body := map[string]any{"id": 4242, "email": f.userEmail}
+		if f.userCreatedAt != "" {
+			body["created_at"] = f.userCreatedAt
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	})
 	mux.HandleFunc("/user/emails", func(w http.ResponseWriter, r *http.Request) {
 		f.emailsCalls.Add(1)
@@ -162,5 +167,20 @@ func TestDeliverableEmail(t *testing.T) {
 		if got := DeliverableEmail(email); got != want {
 			t.Errorf("DeliverableEmail(%q) = %v, want %v", email, got, want)
 		}
+	}
+}
+
+func TestGitHubExchangeCreatedAtBestEffort(t *testing.T) {
+	id := exchangeWith(t, &githubFake{userEmail: "ok@example.com", userCreatedAt: "2024-06-01T12:34:56Z", emails: []ghEmail{{"ok@example.com", true, true}}})
+	if id.ProviderCreatedAt.IsZero() || id.ProviderCreatedAt.Year() != 2024 {
+		t.Fatalf("expected parsed 2024 created_at, got %v", id.ProviderCreatedAt)
+	}
+	malformed := exchangeWith(t, &githubFake{userEmail: "ok@example.com", userCreatedAt: "not-a-timestamp", emails: []ghEmail{{"ok@example.com", true, true}}})
+	if !malformed.ProviderCreatedAt.IsZero() {
+		t.Fatalf("expected zero created_at for malformed value, got %v", malformed.ProviderCreatedAt)
+	}
+	missing := exchangeWith(t, &githubFake{userEmail: "ok@example.com", emails: []ghEmail{{"ok@example.com", true, true}}})
+	if !missing.ProviderCreatedAt.IsZero() {
+		t.Fatalf("expected zero created_at for missing value, got %v", missing.ProviderCreatedAt)
 	}
 }

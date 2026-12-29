@@ -96,15 +96,23 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		return OAuthIdentity{}, fmt.Errorf("github user status %d", userResp.StatusCode)
 	}
 	var user struct {
-		ID        int64     `json:"id"`
-		Email     string    `json:"email"`
-		CreatedAt time.Time `json:"created_at"`
+		ID        int64  `json:"id"`
+		Email     string `json:"email"`
+		CreatedAt string `json:"created_at"`
 	}
 	if err := json.NewDecoder(userResp.Body).Decode(&user); err != nil {
 		return OAuthIdentity{}, err
 	}
 	if user.ID == 0 {
 		return OAuthIdentity{}, errors.New("github user id missing")
+	}
+	// Parse created_at best-effort so an unexpected timestamp format from
+	// GitHub never breaks OAuth sign-in.
+	var providerCreatedAt time.Time
+	if raw := strings.TrimSpace(user.CreatedAt); raw != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			providerCreatedAt = parsed.UTC()
+		}
 	}
 	email := user.Email
 	if strings.TrimSpace(p.cfg.EmailsURL) != "" {
@@ -118,7 +126,7 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		ProviderUserID:    fmt.Sprintf("%d", user.ID),
 		Email:             email,
 		Scopes:            scopes,
-		ProviderCreatedAt: user.CreatedAt.UTC(),
+		ProviderCreatedAt: providerCreatedAt,
 	}, nil
 }
 

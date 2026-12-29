@@ -6,27 +6,117 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
 	adminSupportCreditGrantPath       = "/admin/support/grants/credit"
 	adminSupportUnlimitedGrantPath    = "/admin/support/grants/unlimited"
+	adminSupportLookupPath            = "/admin/support/grants/lookup"
 	internalSupportCreditGrantPath    = "/internal/plans/support-grants/credit"
 	internalSupportUnlimitedGrantPath = "/internal/plans/support-grants/unlimited"
 
-	supportGrantMaxBody      = 8 << 10
-	supportGrantLimitRPM     = 5
-	supportGrantMaxCreditUSD = int64(25)
-	supportGrantMaxNoteChars = 500
-	supportGrantMaxKeyBytes  = 128
-	supportGrantUnlimMaxKey  = 119
+	supportGrantMaxBody            = 8 << 10
+	supportGrantLimitRPM           = 5
+	supportGrantLookupLimitRPM     = 20
+	supportGrantLookupMaxResults   = 10
+	supportGrantMaxEmailBytes      = 254
+	supportGrantMaxCreditUSD       = int64(25)
+	supportGrantMaxNoteChars       = 500
+	supportGrantMaxKeyBytes        = 128
+	supportGrantUnlimMaxKey        = 119
 )
+
+type supportEmailLookupStore interface {
+	LookupAccountsByEmail(ctx context.Context, email string, limit int) ([]storage.SupportEmailMatch, error)
+}
+
+type supportLookupReq struct {
+	Email string `json:"email"`
+}
+
+func validSupportLookupEmail(email string) bool {
+	if len(email) < 3 || len(email) > supportGrantMaxEmailBytes {
+		return false
+	}
+	for _, r := range email {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	at := strings.IndexByte(email, '@')
+	if at <= 0 || at != strings.LastIndexByte(email, '@') || at == len(email)-1 {
+		return false
+	}
+	domain := email[at+1:]
+	return strings.Contains(domain, ".") && !strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".")
+}
+
+func (s *Server) handleAdminSupportAccountLookup(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w.Header())
+	if !s.supportGrantAuthorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if s.supportGrantLimits == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "service_unavailable", "Support grant limiter unavailable")
+		return
+	}
+	decision := s.supportGrantLimits.allowPerMinute("support-grant-lookup|global", supportGrantLookupLimitRPM, s.now())
+	if !decision.Admitted {
+		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many support lookup requests")
+		return
+	}
+	raw, ok := readBoundedBody(w, r, supportGrantMaxBody)
+	if !ok {
+		return
+	}
+	var req supportLookupReq
+	if err := decodeStrictJSON(raw, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	if !validSupportLookupEmail(req.Email) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Valid email address is required")
+		return
+	}
+	email := strings.TrimSpace(req.Email)
+	lookupStore, ok := any(s.readStore()).(supportEmailLookupStore)
+	if !ok || lookupStore == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "service_unavailable", "Account lookup unavailable")
+		return
+	}
+	matches, err := lookupStore.LookupAccountsByEmail(r.Context(), email, supportGrantLookupMaxResults+1)
+	if err != nil {
+		slog.Error("support email lookup failed", "request_id", requestID(r), "error", err)
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "service_unavailable", "Account lookup unavailable")
+		return
+	}
+	hasMore := len(matches) > supportGrantLookupMaxResults
+	if hasMore {
+		matches = matches[:supportGrantLookupMaxResults]
+	}
+	if matches == nil {
+		matches = []storage.SupportEmailMatch{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"matches":  matches,
+		"has_more": hasMore,
+	})
+}
 
 var supportGrantAccountIDRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 

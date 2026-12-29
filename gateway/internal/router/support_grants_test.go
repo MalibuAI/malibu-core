@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
@@ -151,5 +152,101 @@ func TestSupportGrantsAuthValidationAndProxy(t *testing.T) {
 	recRL := do(http.MethodPost, adminSupportCreditGrantPath, testGrantTok, validCredit)
 	if recRL.Code != http.StatusTooManyRequests || recRL.Header().Get("Retry-After") == "" {
 		t.Fatalf("rate limit = %d retry=%q %s", recRL.Code, recRL.Header().Get("Retry-After"), recRL.Body.String())
+	}
+}
+
+func TestSupportGrantsEmailLookup(t *testing.T) {
+	var nowNanos = fixedNow().UnixNano()
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Support.AgentToken = hardeningAgentTok
+		c.Support.ApproverToken = testApproverTok
+		c.Admin.OperatorKey = testAdminOpTok
+		c.Support.GrantToken = testGrantTok
+	}, WithNow(func() time.Time { return time.Unix(0, nowNanos).UTC() }))
+
+	now := fixedNow().UTC()
+	if err := store.CreateSignupAccount(t.Context(),
+		storage.Account{AccountID: "acct_old", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		storage.AccountIdentity{AccountID: "acct_old", Provider: "google", ProviderUserID: "g-1", Email: "User@Example.com", CreatedAt: now},
+		storage.SignupEvent{EventID: "signup_old", AccountID: "acct_old", ClientIP: "203.0.113.10", Provider: "google", CreatedAt: now}); err != nil {
+		t.Fatalf("create old account: %v", err)
+	}
+	if err := store.CreateSignupAccount(t.Context(),
+		storage.Account{AccountID: "acct_new", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now.Add(time.Minute)},
+		storage.AccountIdentity{AccountID: "acct_new", Provider: "github", ProviderUserID: "gh-1", Email: "user@example.com", CreatedAt: now.Add(time.Minute)},
+		storage.SignupEvent{EventID: "signup_new", AccountID: "acct_new", ClientIP: "203.0.113.11", Provider: "github", CreatedAt: now.Add(time.Minute)}); err != nil {
+		t.Fatalf("create new account: %v", err)
+	}
+
+	do := func(method, path, tok, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	validBody := `{"email":"USER@example.com"}`
+	// Wrong / other credentials strictly rejected.
+	for _, badTok := range []string{"", hardeningAgentTok, testApproverTok, testAdminOpTok, cfg.Coordinator.OperatorKey} {
+		if rec := do(http.MethodPost, adminSupportLookupPath, badTok, validBody); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for wrong token, got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	// GET rejected 405.
+	if rec := do(http.MethodGet, adminSupportLookupPath, testGrantTok, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET = %d %s", rec.Code, rec.Body.String())
+	}
+	// Bad JSON, unknown field, invalid emails rejected 400.
+	for _, bad := range []string{`{`, `{"email":"a@b.com","extra":true}`, `{"email":""}`, `{"email":"not-an-email"}`, `{"email":"a@localhost"}`, `{"email":"a@b.com\n"}`} {
+		if rec := do(http.MethodPost, adminSupportLookupPath, testGrantTok, bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad body %q = %d %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Exact case-insensitive lookup returns matched accounts with providers.
+	rec := do(http.MethodPost, adminSupportLookupPath, testGrantTok, validBody)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("lookup = %d cc=%q %s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+	var out struct {
+		Matches []struct {
+			AccountID string   `json:"account_id"`
+			Status    string   `json:"status"`
+			Providers []string `json:"providers"`
+		} `json:"matches"`
+		HasMore bool `json:"has_more"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v %s", err, rec.Body.String())
+	}
+	if len(out.Matches) != 2 || out.HasMore {
+		t.Fatalf("unexpected matches = %+v has_more=%v", out.Matches, out.HasMore)
+	}
+	if out.Matches[0].AccountID != "acct_new" || out.Matches[1].AccountID != "acct_old" {
+		t.Fatalf("expected newest-first [acct_new acct_old], got %+v", out.Matches)
+	}
+	if out.Matches[0].Status != "active" || len(out.Matches[0].Providers) != 1 || out.Matches[0].Providers[0] != "github" {
+		t.Fatalf("unexpected first match = %+v", out.Matches[0])
+	}
+
+	// No match returns empty array, not null.
+	recEmpty := do(http.MethodPost, adminSupportLookupPath, testGrantTok, `{"email":"missing@example.com"}`)
+	if recEmpty.Code != http.StatusOK || !strings.Contains(recEmpty.Body.String(), `"matches":[]`) {
+		t.Fatalf("empty lookup = %d %s", recEmpty.Code, recEmpty.Body.String())
+	}
+
+	// Rate limit 20/min triggers 429 with Retry-After.
+	nowNanos += int64(2 * time.Minute)
+	for i := 0; i < supportGrantLookupLimitRPM; i++ {
+		if r := do(http.MethodPost, adminSupportLookupPath, testGrantTok, validBody); r.Code != http.StatusOK {
+			t.Fatalf("req %d before lookup limit = %d %s", i, r.Code, r.Body.String())
+		}
+	}
+	recRL := do(http.MethodPost, adminSupportLookupPath, testGrantTok, validBody)
+	if recRL.Code != http.StatusTooManyRequests || recRL.Header().Get("Retry-After") == "" {
+		t.Fatalf("lookup rate limit = %d retry=%q %s", recRL.Code, recRL.Header().Get("Retry-After"), recRL.Body.String())
 	}
 }

@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.215 (2026-12-28, free-lane message given back on a Malibu-side failure)
+**Version:** 0.9.216 (2026-12-29, scoped support email lookup route)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.216 (2026-12-29):** Adds `POST /admin/support/grants/lookup` behind the same dedicated `support.grant_token` bearer and `supportGrantLimits` limiter (`20/min`, `Cache-Control: no-store`, strict JSON `{"email"}`). Performs a read-only exact case-insensitive match against `account_identities.email` via `readStore()` (`LookupAccountsByEmail`, up to 10 matches newest-first) and returns `{"matches":[{"account_id","status","created_at","providers"}],"has_more":bool}`. No schema migration and no Coordinator changes required.
 
 **Change log v0.9.215 (2026-12-28, Related: MalibuAI/malibu-core#675):** `SPEC-006-R046` item 4: a written free-lane message (guest keys and unfunded linked accounts) is now given back for a Malibu-side failure with no answer: tee-router transport error, `5xx` (including `safety_check_unavailable`), `429`, `401`/`402`/`403`, missing gated acknowledgement, `422` key mismatch, any other `4xx`, or a `200` cut off before its first content frame (frame lengths only; an attested stream's evidence frame is not content). Answers that delivered content, gated `400` pass-through refusals, `413` `upstream_response_too_large`, client disconnects after the write and the `free_max_seconds` limit stay counted. Give-backs stay capped by `max_give_backs_per_device`; written requests stay in the daily cost row. No response, store call or `handoff.Contract` change. Matches SPEC-IOS-001 0.26.1 R053.
 

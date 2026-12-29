@@ -2006,7 +2006,8 @@ class ProdCaddyRoutesTest(unittest.TestCase):
              ("    @admin_support_grants {\n        method POST\n", "    @admin_support_grants {\n        method POST GET\n"),
              "matcher @admin_support_grants must be exactly"),
             ("grant matcher widened",
-             ("path /admin/support/grants/credit /admin/support/grants/unlimited", "path /admin/support/grants/*"),
+             ("path /admin/support/grants/credit /admin/support/grants/unlimited /admin/support/grants/lookup",
+              "path /admin/support/grants/*"),
              "matcher @admin_support_grants must be exactly"),
             ("inline handle matcher",
              ("    handle @admin_tickets {", "    handle /admin/* {\n        import gateway_upstream\n    }\n"

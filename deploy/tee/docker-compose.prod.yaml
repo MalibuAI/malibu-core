@@ -17,7 +17,8 @@
 #          /admin/tickets, /admin/tickets/*, GET on
 #          /admin/replication/status, /admin/signup-metrics,
 #          /admin/signups/summary and /admin/seller/analytics, and POST on
-#          /admin/support/grants/credit and /admin/support/grants/unlimited
+#          /admin/support/grants/credit, /admin/support/grants/unlimited and
+#          /admin/support/grants/lookup
 #          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2 and .5)
 #             -> tee-router 127.0.0.1:18443 (shared netns, RAM-only ZDR)
 #                -> an inference backend that tee-router attests itself, under
@@ -286,7 +287,8 @@ x-malibu-templates:
     # reply directly, close tickets, and clear human_only, with agent read scope
     # and redaction, while reopen and all other /admin/* routes stay
     # operator-only. The grant token is scoped strictly to POST
-    # /admin/support/grants/credit and POST /admin/support/grants/unlimited
+    # /admin/support/grants/credit, POST /admin/support/grants/unlimited, and
+    # POST /admin/support/grants/lookup
     # (>= 32 bytes, distinct from all other keys and tokens). New tickets start
     # in agent_copilot: the gateway stores agent replies as drafts until an
     # operator or approver approves them. An older gateway image ignores the
@@ -545,7 +547,7 @@ x-malibu-templates:
 
         @admin_support_grants {
             method POST
-            path /admin/support/grants/credit /admin/support/grants/unlimited
+            path /admin/support/grants/credit /admin/support/grants/unlimited /admin/support/grants/lookup
         }
         handle @admin_support_grants {
             import gateway_upstream
@@ -972,9 +974,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 76d6361eb88ad8ce742f9b18ccc9863793b70d35
-    # image-inputs-id: 3057a96dff82d35a087cec31dc1b87b2c6c7e687d63a9b740a874545677e016f
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:08e4d529c0e50ef144467ba5fe1fc06b138898e97c13d96b8de65f3a90ce5877
+    # image-source-commit: d5f8acba6d4b111ddd96cb123dbe30fff10c5bf3
+    # image-inputs-id: 6cd4fd1aabb1f264397e6e10b505d0a02976748922f9be2c825a5b22ac4e8ef4
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:572937667262aa85d2ebddc89a9059d6c7bedd335b63f179938bc17f91c3380a
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -1132,9 +1134,9 @@ services:
       driver: none
 
   tee-router:
-    # attested-core-commit: 76d6361eb88ad8ce742f9b18ccc9863793b70d35
+    # attested-core-commit: d5f8acba6d4b111ddd96cb123dbe30fff10c5bf3
     # attested-overlay-commit: 3390127472d79b3deda42c69266d2a1e7347dd3b
-    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:46175731fd7d664afde2eed727e9034519c785654b8ef9374b7266c22c09bd6e
+    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:952674428a65f25383c2da0a170781a5f85cc5f3f7ffa54f454bc5ee31545286
     mem_limit: 1000m
     depends_on:
       netns:

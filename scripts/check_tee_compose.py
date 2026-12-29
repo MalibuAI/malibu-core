@@ -496,7 +496,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "b3a5d2b486ada66b584d570f36e13e776dcd04f0a82149a630d36d697b784fa1"
+PROD_CANONICAL_SHA256 = "89fa052450eac23f2cb9808de4d8a512a126d2c1761fb8d080c673c46368cddd"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -2173,7 +2173,7 @@ PROD_PUBLIC_ADMIN_MATCHERS: dict[str, list[list[str]]] = {
     ],
     "@admin_support_grants": [
         ["method", "POST"],
-        ["path", "/admin/support/grants/credit", "/admin/support/grants/unlimited"],
+        ["path", "/admin/support/grants/credit", "/admin/support/grants/unlimited", "/admin/support/grants/lookup"],
     ],
 }
 PROD_INSTANCE_MATCHER = [["path", "/healthz", "/admin/*"]]
@@ -2196,7 +2196,7 @@ PROD_REGIONAL_GATEWAY_PATHS = [
 # `handle` blocks with named matchers).
 PROD_REGIONAL_MUST_404 = (
     "/auth/github/start", "/auth/demo-session", "/auth/api-keys", "/account", "/docs", "/admin/tickets",
-    "/admin/replication/status", "/admin/support/grants/credit", "/admin/kill-switch",
+    "/admin/replication/status", "/admin/support/grants/credit", "/admin/support/grants/lookup", "/admin/kill-switch",
     "/v1/auth/appattest/challenge", "/v1/auth/appattest/guest", "/v1/auth/appattest/link",
     "/V1/Auth/AppAttest/Challenge", "/v1/auth/email/start", "/v1/auth/wallet/challenge", "/v1/auth/device/start",
     "/v1/auth/apple/exchange", "/v1/signup/instant", "/v1/app/free-quota", "/v1/account/notifications",

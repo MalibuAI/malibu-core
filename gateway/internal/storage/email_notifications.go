@@ -6,6 +6,7 @@ import "time"
 const (
 	EmailTemplateQuotaRefill                  = "quota_refill"
 	EmailTemplateUnlimitedTrialNudge          = "unlimited_trial_setup_nudge"
+	EmailTemplateUnlimitedRenewalReminder     = "unlimited_renewal_reminder"
 	EmailTemplatePaymentTopUpConfirmed        = "payment_topup_confirmed"
 	EmailTemplatePaymentAutoRechargeConfirmed = "payment_autorecharge_confirmed"
 	EmailTemplatePaymentPlanConfirmed         = "payment_plan_confirmed"

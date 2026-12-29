@@ -190,6 +190,12 @@ func TestStripeCheckoutRelaysRefusals(t *testing.T) {
 		{http.StatusForbidden, "topup_limit_reached", "Card top-ups are limited to $500.000000 per 24 hours; $20.000000 can be added now"},
 		{http.StatusForbidden, "card_payments_paused", "Too many card payments failed. You can pay by card again after 2026-12-25 14:05 UTC. Crypto top-ups still work"},
 		{http.StatusConflict, "idempotency_key_reused", "Idempotency-Key was already used for another top-up; send a new one"},
+		{http.StatusConflict, "plan_already_active", "The Unlimited plan is already active; it can be renewed within 7 days of the end of the period"},
+		{http.StatusConflict, "plan_sold_out", "The Unlimited plan is at capacity; try again later"},
+		{http.StatusConflict, "mode_unavailable", "Paying for the Unlimited plan by Alipay or WeChat Pay is not available"},
+		{http.StatusConflict, "balance_owed", "This account has an unpaid amount that a payment settles first. Top up at least $9.67 by card, then buy the plan"},
+		{http.StatusServiceUnavailable, "plan_sales_closed", "Unlimited plan sales are paused"},
+		{http.StatusBadRequest, "invalid_seats", "seats must be between 1 and 19"},
 	} {
 		t.Run(tc.code, func(t *testing.T) { checkStripeCheckoutRefusal(t, tc.status, tc.code, tc.message) })
 	}
@@ -221,5 +227,32 @@ func checkStripeCheckoutRefusal(t *testing.T, status int, code, message string) 
 	body = `{"error":{"code":"` + code + `"}}`
 	if rec = post(); rec.Code != status || !strings.Contains(rec.Body.String(), `"message":"`) {
 		t.Fatalf("without a message: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStripeCheckoutForUnlimitedPeriodNeedsSignIn(t *testing.T) {
+	var sent string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path == "/internal/prepaid/key-budgets" {
+			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
+		}
+		raw, _ := io.ReadAll(r.Body)
+		sent = string(raw)
+		return responseWithBody(http.StatusCreated, jsonHeader, `{"session_id":"cs_w","checkout_url":"https://checkout.stripe.com/pay/cs_w","plan":"unlimited","seats":1}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	post := func(account string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/balance/stripe/checkout", strings.NewReader(`{"plan":"unlimited","wallet":"alipay"}`))
+		req.Header.Set("Authorization", "Bearer "+createAccountAndKey(t, store, cfg, account))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post("acct_inst_w"); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "unlimited_sign_in_required") || sent != "" {
+		t.Fatalf("keyless: status=%d sent=%q body=%s", rec.Code, sent, rec.Body.String())
+	}
+	if rec := post("acct_w"); rec.Code != http.StatusCreated || sent != `{"plan":"unlimited","wallet":"alipay"}` || !strings.Contains(rec.Body.String(), `"plan":"unlimited"`) {
+		t.Fatalf("signed in: status=%d sent=%q body=%s", rec.Code, sent, rec.Body.String())
 	}
 }

@@ -433,7 +433,26 @@ func eligiblePlanBalanceTx(ctx context.Context, q allowanceDB, accountID string)
 	if err != nil {
 		return PrepaidBalance{}, 0, 0, fmt.Errorf("plans: account balance lookup: %w", err)
 	}
-	var committedCredits, feeSpent int64
+	committedCredits, consumed, err := committedPlanCreditsTx(ctx, q, accountID)
+	if err != nil {
+		return PrepaidBalance{}, 0, 0, err
+	}
+	// FIFO lifetime-deposit commitment + consumed fee rule:
+	// - (paid_credits - committed_credits - fee_spent) ensures each deposited
+	//   dollar can back at most one deposit-plan commitment or one consumed
+	//   Unlimited fee (no double-counting one deposit across Builder + Unlimited).
+	//   A fee restored to PAYG by a revocation is no longer consumed.
+	// - min(..., USDCAvailable()) ensures the account also holds unspent, unheld
+	//   funds (closing spend-first-subscribe-free) and passes Stripe blocks.
+	uncommitted := max(bal.PaidCredits-consumed, 0)
+	eligible := min(uncommitted, bal.USDCAvailable())
+	return bal, committedCredits, eligible, nil
+}
+
+// committedPlanCreditsTx returns the deposits committed to deposit plans, and
+// that sum plus the Unlimited fees paid from the balance and not restored.
+func committedPlanCreditsTx(ctx context.Context, q allowanceDB, accountID string) (committed, consumed int64, err error) {
+	var feeSpent int64
 	if err := q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0),
        MAX(
@@ -443,19 +462,10 @@ SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE acc
                      WHERE r.account_id = ?1 AND c.funding = 'balance'), 0),
            0
        )`,
-		accountID).Scan(&committedCredits, &feeSpent); err != nil {
-		return PrepaidBalance{}, 0, 0, fmt.Errorf("plans: committed balance lookup: %w", err)
+		accountID).Scan(&committed, &feeSpent); err != nil {
+		return 0, 0, fmt.Errorf("plans: committed balance lookup: %w", err)
 	}
-	// FIFO lifetime-deposit commitment + consumed fee rule:
-	// - (paid_credits - committed_credits - fee_spent) ensures each deposited
-	//   dollar can back at most one deposit-plan commitment or one consumed
-	//   Unlimited fee (no double-counting one deposit across Builder + Unlimited).
-	//   A fee restored to PAYG by a revocation is no longer consumed.
-	// - min(..., USDCAvailable()) ensures the account also holds unspent, unheld
-	//   funds (closing spend-first-subscribe-free) and passes Stripe blocks.
-	uncommitted := max(bal.PaidCredits-committedCredits-feeSpent, 0)
-	eligible := min(uncommitted, bal.USDCAvailable())
-	return bal, committedCredits, eligible, nil
+	return committed, committed + feeSpent, nil
 }
 
 // GetPlanAccountSummary returns the account's active pass status, wholesale rate

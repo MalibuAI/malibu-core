@@ -43,6 +43,10 @@ type NotificationsConfig struct {
 	UnlimitedTrialNudgeMinAgeMinutes int  `yaml:"unlimited_trial_nudge_min_age_minutes"`
 	UnlimitedTrialNudgeMaxAgeMinutes int  `yaml:"unlimited_trial_nudge_max_age_minutes"`
 	UnlimitedTrialNudgePollMinutes   int  `yaml:"unlimited_trial_nudge_poll_minutes"`
+	// UnlimitedRenewalReminderDisabled turns off the reminder before the end of
+	// an Unlimited period that does not renew by itself. Ships enabled whenever
+	// notifications.enabled is true.
+	UnlimitedRenewalReminderDisabled bool `yaml:"unlimited_renewal_reminder_disabled"`
 	// PaymentEmailsDisabled turns off transactional payment confirmation emails.
 	// Ships enabled whenever notifications.enabled is true.
 	PaymentEmailsDisabled      bool `yaml:"payment_emails_disabled"`

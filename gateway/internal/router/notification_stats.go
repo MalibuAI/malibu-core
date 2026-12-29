@@ -26,6 +26,7 @@ var (
 	notificationStatsTemplates = []string{
 		storage.EmailTemplateQuotaRefill,
 		storage.EmailTemplateUnlimitedTrialNudge,
+		storage.EmailTemplateUnlimitedRenewalReminder,
 		storage.EmailTemplatePaymentTopUpConfirmed,
 		storage.EmailTemplatePaymentAutoRechargeConfirmed,
 		storage.EmailTemplatePaymentPlanConfirmed,

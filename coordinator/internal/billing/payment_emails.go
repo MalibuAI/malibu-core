@@ -36,6 +36,7 @@ const (
 	PaymentRailX402          = "x402"
 	PaymentRailPlanBalance   = "plan_balance"
 	PaymentRailUnlimitedCard = "unlimited_card"
+	PaymentRailWallet        = "wallet"
 )
 
 // RecentPaymentEvent is one non-PII payment record for confirmation emails (1 USD = 1_000_000 credits).
@@ -198,7 +199,7 @@ func doneBatch(rawCount, batchLimit, wantLimit int, lastTS string, out []RecentP
 
 func prepaidEventsSQL() string {
 	b := func(c, w string) string {
-		return `SELECT p.payer,p.nonce,p.account_id,p.amount_credits,p.tx_hash,p.` + c + ` AS occurred_at_utc,COALESCE(sp.source,'') FROM prepaid_payments p LEFT JOIN prepaid_stripe_payments sp ON p.payer='stripe' AND p.nonce LIKE 'tx:stripe:%' AND sp.payment_intent_id=substr(p.nonce,11) WHERE p.status='credited' AND ` + w + ` AND p.` + c + `>=?1 AND p.` + c + `<=?2 AND p.amount_credits>0 AND (?4=0 OR p.` + c + `>?5 OR (p.` + c + `=?5 AND (p.payer>?6 OR (p.payer=?6 AND p.nonce>?7)))) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND sp.credited_credits>0 AND sp.refunded_credits>=sp.credited_credits) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id=p.account_id AND d.payment_intent_id=sp.payment_intent_id AND d.status IN ('open','lost')))`
+		return `SELECT p.payer,p.nonce,p.account_id,p.amount_credits,p.tx_hash,p.` + c + ` AS occurred_at_utc,COALESCE(sp.source,''),(p.payer='stripe' AND EXISTS (SELECT 1 FROM plan_fee_charges f WHERE f.account_id=p.account_id AND f.tier='unlimited' AND f.idempotency_key='` + unlimitedPaymentKeyPrefix + `'||sp.payment_intent_id)) FROM prepaid_payments p LEFT JOIN prepaid_stripe_payments sp ON p.payer='stripe' AND p.nonce LIKE 'tx:stripe:%' AND sp.payment_intent_id=substr(p.nonce,11) WHERE p.status='credited' AND ` + w + ` AND p.` + c + `>=?1 AND p.` + c + `<=?2 AND p.amount_credits>0 AND (?4=0 OR p.` + c + `>?5 OR (p.` + c + `=?5 AND (p.payer>?6 OR (p.payer=?6 AND p.nonce>?7)))) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND sp.credited_credits>0 AND sp.refunded_credits>=sp.credited_credits) AND NOT (p.payer='stripe' AND sp.payment_intent_id IS NOT NULL AND EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id=p.account_id AND d.payment_intent_id=sp.payment_intent_id AND d.status IN ('open','lost')))`
 	}
 	return b("closed_at_utc", "p.closed_at_utc IS NOT NULL AND p.closed_at_utc<>''") + ` UNION ALL ` + b("created_at_utc", "(p.closed_at_utc IS NULL OR p.closed_at_utc='')") + ` ORDER BY occurred_at_utc ASC,payer ASC,nonce ASC LIMIT ?3`
 }
@@ -226,7 +227,8 @@ func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper 
 		for rows.Next() {
 			var payer, nonce, acct, txHash, tsRaw, src string
 			var amt int64
-			if err := rows.Scan(&payer, &nonce, &acct, &amt, &txHash, &tsRaw, &src); err != nil {
+			var boughtPeriod bool
+			if err := rows.Scan(&payer, &nonce, &acct, &amt, &txHash, &tsRaw, &src, &boughtPeriod); err != nil {
 				_ = rows.Close()
 				return nil, false, time.Time{}, fmt.Errorf("payment emails: scan prepaid: %w", err)
 			}
@@ -235,7 +237,12 @@ func scanKeysetPrepaid(ctx context.Context, db allowanceDB, sqlCutoff, sqlUpper 
 			evID := "prepaid:" + payer + ":" + nonce
 			if ts, ok := accept(tsRaw, acct, evID, amt); ok {
 				kind, rail, ref := classifyPrepaidPayment(payer, nonce, txHash, src)
-				out = append(out, RecentPaymentEvent{EventID: evID, Kind: kind, AccountID: acct, Rail: rail, AmountCredits: amt, Reference: ref, OccurredAtUTC: ts.Format(time.RFC3339Nano), occurredAt: ts})
+				ev := RecentPaymentEvent{EventID: evID, Kind: kind, AccountID: acct, Rail: rail, AmountCredits: amt, Reference: ref, OccurredAtUTC: ts.Format(time.RFC3339Nano), occurredAt: ts}
+				if boughtPeriod {
+					// One 30-day Unlimited period paid once by Alipay or WeChat Pay.
+					ev.Kind, ev.Rail, ev.Tier, ev.EventType = PaymentEventKindUnlimitedInvoice, PaymentRailWallet, UnlimitedTier, "period"
+				}
+				out = append(out, ev)
 			}
 		}
 		err = rows.Err()

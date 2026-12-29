@@ -8024,6 +8024,7 @@ var gatewayEmittedErrorCodes = []string{
 	"email_send_failed", "email_code_invalid", "email_code_expired", "email_code_locked",
 	"account_link_ambiguous",
 	"promo_signin_required",
+	"invalid_seats", "plan_already_active", "plan_sold_out", "plan_sales_closed", "mode_unavailable", "balance_owed",
 	"deletion_not_confirmed", "account_deletion_blocked", "account_deletion_unavailable", "invalid_account_deletion", "deletion_account_not_found", "seller_account_deleted",
 	// SPEC-006 v0.9.166 replication fence.
 	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted", "replication_fence_prepare_failed",

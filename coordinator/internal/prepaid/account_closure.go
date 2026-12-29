@@ -302,7 +302,7 @@ func (s *Service) expireClosedCheckouts(ctx context.Context, cs AccountClosureSt
 	}
 	var errs []error
 	for _, id := range customers {
-		if err := s.closeOpenCheckouts(ctx, ss, accountID, id); err != nil && !stripeObjectMissing(err) {
+		if err := s.closeOpenCheckouts(ctx, ss, accountID, id, false); err != nil && !stripeObjectMissing(err) {
 			errs = append(errs, err)
 		}
 	}

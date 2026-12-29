@@ -35,6 +35,8 @@ func paymentMethodLabel(rail string) string {
 		return "x402"
 	case "plan_balance":
 		return "Malibu balance"
+	case "wallet":
+		return "Alipay or WeChat Pay"
 	default:
 		return "Card"
 	}
@@ -130,12 +132,15 @@ func RenderPaymentEmail(ev PaymentEvent) (template, subject, htmlBody, textBody 
 		case "seat":
 			sp.subject, sp.headline, sp.item = "Malibu Unlimited seat added", "Your Malibu Unlimited seat is ready.", "Malibu Unlimited (seat)"
 			sp.subhead = "Your additional seat is ready on your Malibu Unlimited plan."
+		case "period":
+			sp.subject, sp.headline, sp.item = "Your 30 days of Malibu Unlimited are paid", "Your 30 days of Malibu Unlimited are paid.", "Malibu Unlimited (30 days, no automatic renewal)"
+			sp.subhead = "This was one payment. The plan does not renew by itself, and you can add another 30 days in Console during its last 7 days."
 		default:
 			sp.subject, sp.headline, sp.item = "Malibu Unlimited payment confirmed", "Your Malibu Unlimited payment is confirmed.", "Malibu Unlimited"
 			sp.subhead = "Pick your coding agent and copy the setup prompt to connect with your API key."
 		}
 		sp.preview = fmt.Sprintf("Payment of $%s confirmed for %s.", amount, sp.item)
-		sp.method, sp.ctaLabel, sp.ctaURL = "Card", "Copy your agent setup prompt", "https://malibu.tech/unlimited/#setup"
+		sp.ctaLabel, sp.ctaURL = "Copy your agent setup prompt", "https://malibu.tech/unlimited/#setup"
 		sp.stripHTML = `<p style="margin:0;font-size:13px;color:#143A45"><strong>Need an API key first?</strong> Open <a href="https://malibu.tech/console/keys" style="color:#F76B57;font-weight:700;text-decoration:none">Console &rarr; API Keys</a>.</p>`
 		sp.stripText = "Need an API key first? Open Console -> API Keys: https://malibu.tech/console/keys"
 	default:

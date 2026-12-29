@@ -478,7 +478,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 			return UnlimitedCheckoutResult{}, err
 		}
 	}
-	if err := s.recheckNewCheckout(context.WithoutCancel(ctx), ss, req.AccountID, sess.ID); err != nil {
+	if err := s.recheckNewCheckout(context.WithoutCancel(ctx), ss, req.AccountID, sess.ID, true); err != nil {
 		return UnlimitedCheckoutResult{}, err
 	}
 	s.saveUnlimitedCheckoutAttribution(ctx, req, sess.ID)

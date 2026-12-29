@@ -688,6 +688,8 @@ func main() {
 	// 2-hour zero-usage Unlimited Plan trial setup email; returns at once
 	// unless notifications.enabled is true and not disabled.
 	go gatewayRouter.RunUnlimitedTrialNudgeNotifier(bgCtx)
+	// Reminder before a non-renewing Unlimited period ends; same conditions.
+	go gatewayRouter.RunUnlimitedRenewalReminder(bgCtx)
 	// Transactional payment confirmation emails; returns at once unless
 	// notifications.enabled is true and payment_emails_disabled is false.
 	go gatewayRouter.RunPaymentEmailNotifier(bgCtx)

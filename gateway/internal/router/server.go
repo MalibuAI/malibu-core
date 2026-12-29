@@ -3865,9 +3865,16 @@ var gatewayPermanentCodes = map[string]bool{
 	"card_payments_paused":             true,
 	// Keyless or instant-signup key tried Unlimited checkout.
 	"unlimited_sign_in_required": true,
-	"allowance_exhausted":        true,
-	"routed_backend_error":       true,
-	"unsupported_media":          true,
+	// Refusals of a one-time payment for an Unlimited period.
+	"invalid_seats":        true,
+	"plan_already_active":  true,
+	"plan_sold_out":        true,
+	"mode_unavailable":     true,
+	"balance_owed":         true,
+	"plan_sales_closed":    true,
+	"allowance_exhausted":  true,
+	"routed_backend_error": true,
+	"unsupported_media":    true,
 	// Affiliate, payout account & direct deposit proxy codes (#2709, #2710).
 	"demo_forbidden":           true,
 	"wallet_session_forbidden": true,

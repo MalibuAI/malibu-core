@@ -437,7 +437,7 @@ func newUnlimitedTestServiceOn(t *testing.T, store *billing.Store) (*Service, *f
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	cfg := config.DefaultUnlimitedPlanConfig()
-	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true, true
+	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled, cfg.WalletEnabled = true, true, true, true, true
 	store.SetUnlimitedPlanConfig(cfg)
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	svc := New(Config{
@@ -941,7 +941,7 @@ func TestUnlimitedWebhookAndCancelPersistSubscriptionTimestamps(t *testing.T) {
 		t.Fatalf("billing.NewStore: %v", err)
 	}
 	cfg := config.DefaultUnlimitedPlanConfig()
-	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true, true
+	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled, cfg.WalletEnabled = true, true, true, true, true
 	store.SetUnlimitedPlanConfig(cfg)
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	nowp := &now

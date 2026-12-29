@@ -59,14 +59,33 @@ type UnlimitedNudgeResult struct {
 	CapReached                                                                        bool
 }
 
-// UnlimitedNudgeRunner polls for zero-usage Unlimited Plan trials and sends
-// the setup nudge email at most once per trial.
+// unlimitedMail is one kind of Unlimited Plan email: whom it goes to and what
+// it says. The runner handles claiming, eligibility, pacing and sending.
+type unlimitedMail struct {
+	name     string // log prefix and provider idempotency prefix
+	template string
+	poll     time.Duration
+	// resend tries again at a later poll after a provider outage or a shutdown.
+	resend bool
+	fetch  func(ctx context.Context, afterID int64) ([]unlimitedMailTarget, error)
+}
+
+// unlimitedMailTarget is one email to send. DayUTC keys the once-only claim
+// and Ref the provider idempotency key; an empty one skips the row.
+type unlimitedMailTarget struct {
+	ID                     int64
+	AccountID, DayUTC, Ref string
+	render                 func(unsubscribeURL string) (subject, htmlBody, textBody string)
+}
+
+// UnlimitedNudgeRunner polls for the recipients of one Unlimited Plan email
+// and sends it at most once per account and claim day.
 type UnlimitedNudgeRunner struct {
+	mail          unlimitedMail
 	cfg           config.NotificationsConfig
 	store         UnlimitedNudgeStore
 	sender        Sender
 	signer        *TokenSigner
-	fetcher       ZeroUsageTrialFetcher
 	lookup        TrialRecipientLookup
 	primaryLookup TrialRecipientLookup
 	paused        PausedFunc
@@ -87,25 +106,57 @@ func NewUnlimitedNudgeRunner(
 	lookup TrialRecipientLookup,
 	paused PausedFunc,
 ) (*UnlimitedNudgeRunner, error) {
-	if store == nil || sender == nil || signer == nil || fetcher == nil || lookup == nil {
+	if fetcher == nil {
+		return nil, errors.New("unlimited nudge runner: missing dependency")
+	}
+	if cfg.UnlimitedTrialNudgePollMinutes < 0 {
+		return nil, errors.New("unlimited nudge runner: poll_minutes must be non-negative")
+	}
+	return newUnlimitedMailRunner(unlimitedMail{
+		name:     "unlimited-trial-nudge",
+		template: storage.EmailTemplateUnlimitedTrialNudge,
+		poll:     time.Duration(cfg.UnlimitedTrialNudgePollOrDefault()) * time.Minute,
+		fetch: func(ctx context.Context, afterID int64) ([]unlimitedMailTarget, error) {
+			trials, err := fetcher(ctx, cfg.UnlimitedTrialNudgeMinAgeOrDefault(), cfg.UnlimitedTrialNudgeMaxAgeOrDefault(), afterID, unlimitedNudgeFetchLimit)
+			out := make([]unlimitedMailTarget, len(trials))
+			for i, t := range trials {
+				out[i] = unlimitedMailTarget{ID: t.ID, AccountID: t.AccountID, Ref: t.StripeSubscriptionID, render: RenderUnlimitedTrialNudge}
+				// The day the trial started, so that a UTC midnight rollover
+				// keeps the claim and never sends twice.
+				if at, pErr := time.Parse(time.RFC3339Nano, t.CreatedAtUTC); pErr == nil {
+					out[i].DayUTC = at.UTC().Format("2006-01-02")
+				}
+			}
+			return out, err
+		},
+	}, cfg, store, sender, signer, lookup, paused)
+}
+
+func newUnlimitedMailRunner(
+	mail unlimitedMail,
+	cfg config.NotificationsConfig,
+	store UnlimitedNudgeStore,
+	sender Sender,
+	signer *TokenSigner,
+	lookup TrialRecipientLookup,
+	paused PausedFunc,
+) (*UnlimitedNudgeRunner, error) {
+	if store == nil || sender == nil || signer == nil || lookup == nil {
 		return nil, errors.New("unlimited nudge runner: missing dependency")
 	}
 	if cfg.RateLimitPerSec <= 0 {
 		return nil, errors.New("unlimited nudge runner: rate_limit_per_sec must be positive")
 	}
-	if cfg.UnlimitedTrialNudgePollMinutes < 0 {
-		return nil, errors.New("unlimited nudge runner: poll_minutes must be non-negative")
-	}
 	return &UnlimitedNudgeRunner{
-		cfg:     cfg,
-		store:   store,
-		sender:  sender,
-		signer:  signer,
-		fetcher: fetcher,
-		lookup:  lookup,
-		paused:  paused,
-		now:     func() time.Time { return time.Now().UTC() },
-		sleep:   sleepCtx,
+		mail:   mail,
+		cfg:    cfg,
+		store:  store,
+		sender: sender,
+		signer: signer,
+		lookup: lookup,
+		paused: paused,
+		now:    func() time.Time { return time.Now().UTC() },
+		sleep:  sleepCtx,
 	}, nil
 }
 
@@ -115,6 +166,9 @@ func NewUnlimitedNudgeRunner(
 func (r *UnlimitedNudgeRunner) SetPrimaryLookup(fn TrialRecipientLookup) {
 	r.primaryLookup = fn
 }
+
+// PollInterval is the time between two polls.
+func (r *UnlimitedNudgeRunner) PollInterval() time.Duration { return r.mail.poll }
 
 // SetWriteGuard installs an optional write guard checked around every
 // DB-mutating notification operation so replication fencing can drain cleanly.
@@ -146,10 +200,9 @@ func (r *UnlimitedNudgeRunner) Run(ctx context.Context) {
 	if err := r.sleep(ctx, unlimitedNudgeInitialDelay); err != nil {
 		return
 	}
-	poll := time.Duration(r.cfg.UnlimitedTrialNudgePollOrDefault()) * time.Minute
 	for {
 		r.tick(ctx)
-		if err := r.sleep(ctx, poll); err != nil {
+		if err := r.sleep(ctx, r.mail.poll); err != nil {
 			return
 		}
 	}
@@ -165,34 +218,31 @@ func (r *UnlimitedNudgeRunner) tick(ctx context.Context) {
 		stopNow := r.now().UTC()
 		nextDay := time.Date(stopNow.Year(), stopNow.Month(), stopNow.Day()+1, 0, 0, 0, 0, time.UTC)
 		r.stoppedUntil = nextDay
-		slog.Error("unlimited trial nudge stopped by provider until next UTC day",
+		slog.Error(r.mail.name+" stopped by provider until next UTC day",
 			"error", err, "stopped_until", nextDay.Format(time.RFC3339),
 			"sent", res.Sent, "failed", res.Failed)
 		return
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		slog.Warn("unlimited trial nudge pass incomplete", "error", err)
+		slog.Warn(r.mail.name+" pass incomplete", "error", err)
 	}
 }
 
-// RunOnce executes one paginated polling pass. Each trial is keyed by the UTC
-// date of its CreatedAtUTC timestamp so UTC midnight rollovers keep the same
-// idempotency key and never send twice.
+// RunOnce executes one paginated polling pass. Each email is claimed by
+// account, template and the target's fixed day, so repeated passes send once.
 func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResult, error) {
 	var res UnlimitedNudgeResult
 	if r.paused != nil && r.paused() {
 		return res, nil
 	}
-	minAge := r.cfg.UnlimitedTrialNudgeMinAgeOrDefault()
-	maxAge := r.cfg.UnlimitedTrialNudgeMaxAgeOrDefault()
 	interval := time.Second / time.Duration(r.cfg.RateLimitPerSec)
 	attempted := false
 	var afterID int64
 
 	for pageNum := 0; pageNum < unlimitedNudgeMaxPages; pageNum++ {
-		trials, err := r.fetcher(ctx, minAge, maxAge, afterID, unlimitedNudgeFetchLimit)
+		trials, err := r.mail.fetch(ctx, afterID)
 		if err != nil {
-			slog.Warn("unlimited trial nudge fetch failed", "error", err)
+			slog.Warn(r.mail.name+" fetch failed", "error", err)
 			return res, err
 		}
 		if len(trials) == 0 {
@@ -207,13 +257,12 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 			if r.paused != nil && r.paused() {
 				return res, errors.New("service paused mid-run")
 			}
-			createdAt, err := time.Parse(time.RFC3339Nano, trial.CreatedAtUTC)
-			if err != nil || trial.AccountID == "" || trial.StripeSubscriptionID == "" {
-				slog.Warn("unlimited trial nudge skipped invalid trial", "account_id", trial.AccountID, "error", err)
+			if trial.AccountID == "" || trial.DayUTC == "" || trial.Ref == "" {
+				slog.Warn(r.mail.name+" skipped invalid row", "account_id", trial.AccountID, "id", trial.ID)
 				res.SkippedIneligible++
 				continue
 			}
-			dayUTC := createdAt.UTC().Format("2006-01-02")
+			dayUTC := trial.DayUTC
 
 			now := r.now().UTC()
 			capped, err := r.capReached(ctx, now.Format("2006-01-02"), res)
@@ -227,7 +276,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 
 			rec, err := r.lookup(ctx, trial.AccountID)
 			if err != nil {
-				slog.Warn("unlimited trial nudge recipient lookup failed", "account_id", trial.AccountID, "error", err)
+				slog.Warn(r.mail.name+" recipient lookup failed", "account_id", trial.AccountID, "error", err)
 				continue
 			}
 			if !rec.Eligible || !auth.DeliverableEmail(rec.Email) {
@@ -237,7 +286,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 
 			if r.cfg.DryRun {
 				res.DryRun++
-				slog.Info("unlimited trial nudge dry run", "account_id", trial.AccountID, "day_utc", dayUTC)
+				slog.Info(r.mail.name+" dry run", "account_id", trial.AccountID, "day_utc", dayUTC)
 				continue
 			}
 
@@ -255,7 +304,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 				}
 				defer leave()
 
-				claimed, err := r.store.ClaimEmailNotification(ctx, trial.AccountID, storage.EmailTemplateUnlimitedTrialNudge, dayUTC, now)
+				claimed, err := r.store.ClaimEmailNotification(ctx, trial.AccountID, r.mail.template, dayUTC, now)
 				if err != nil {
 					return err
 				}
@@ -271,7 +320,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 				if r.primaryLookup != nil {
 					fresh, err := r.primaryLookup(ctx, trial.AccountID)
 					if err != nil {
-						slog.Warn("unlimited trial nudge primary eligibility re-check failed", "account_id", trial.AccountID, "error", err)
+						slog.Warn(r.mail.name+" primary eligibility re-check failed", "account_id", trial.AccountID, "error", err)
 						r.releaseClaim(ctx, trial.AccountID, dayUTC)
 						return err
 					}
@@ -287,12 +336,12 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 				tok, err := r.signer.Sign(trial.AccountID, sendNow)
 				if err != nil {
 					res.Failed++
-					slog.Warn("unlimited trial nudge sign unsubscribe token failed", "account_id", trial.AccountID, "error", err)
+					slog.Warn(r.mail.name+" sign unsubscribe token failed", "account_id", trial.AccountID, "error", err)
 					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
 					return nil
 				}
 				unsubURL := strings.TrimRight(r.cfg.PublicAPIBaseURL, "/") + UnsubscribePath + "?token=" + url.QueryEscape(tok)
-				subject, htmlBody, textBody := RenderUnlimitedTrialNudge(unsubURL)
+				subject, htmlBody, textBody := trial.render(unsubURL)
 
 				msgID, err := r.sender.Send(ctx, Message{
 					To:             toEmail,
@@ -300,12 +349,16 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 					HTML:           htmlBody,
 					Text:           textBody,
 					UnsubscribeURL: unsubURL,
-					IdempotencyKey: fmt.Sprintf("unlimited-trial-nudge:%s:%s", trial.AccountID, trial.StripeSubscriptionID),
+					IdempotencyKey: fmt.Sprintf("%s:%s:%s", r.mail.name, trial.AccountID, trial.Ref),
 				})
 				if err != nil {
 					res.Failed++
-					slog.Warn("unlimited trial nudge send failed", "account_id", trial.AccountID, "error", err)
-					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
+					slog.Warn(r.mail.name+" send failed", "account_id", trial.AccountID, "error", err)
+					if r.mail.resend && (errors.Is(err, ErrTransientSend) || errors.Is(err, ErrProviderStop) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+						r.releaseClaim(ctx, trial.AccountID, dayUTC)
+					} else {
+						r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
+					}
 					if errors.Is(err, ErrProviderStop) {
 						return err
 					}
@@ -342,7 +395,7 @@ func (r *UnlimitedNudgeRunner) capReached(ctx context.Context, todayUTC string, 
 	if res.Sent+res.Failed >= r.cfg.MaxSendsPerRun {
 		return true, nil
 	}
-	n, err := r.store.CountEmailNotificationAttemptsCreatedOnDay(ctx, storage.EmailTemplateUnlimitedTrialNudge, todayUTC)
+	n, err := r.store.CountEmailNotificationAttemptsCreatedOnDay(ctx, r.mail.template, todayUTC)
 	if err != nil {
 		return false, err
 	}
@@ -352,15 +405,15 @@ func (r *UnlimitedNudgeRunner) capReached(ctx context.Context, todayUTC string, 
 func (r *UnlimitedNudgeRunner) finish(ctx context.Context, accountID, dayUTC, status, msgID string) {
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlimitedNudgeFinishTimeout)
 	defer cancel()
-	if err := r.store.FinishEmailNotification(finishCtx, accountID, storage.EmailTemplateUnlimitedTrialNudge, dayUTC, status, msgID, r.now().UTC()); err != nil {
-		slog.Warn("unlimited trial nudge finish log failed", "account_id", accountID, "status", status, "error", err)
+	if err := r.store.FinishEmailNotification(finishCtx, accountID, r.mail.template, dayUTC, status, msgID, r.now().UTC()); err != nil {
+		slog.Warn(r.mail.name+" finish log failed", "account_id", accountID, "status", status, "error", err)
 	}
 }
 
 func (r *UnlimitedNudgeRunner) releaseClaim(ctx context.Context, accountID, dayUTC string) {
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlimitedNudgeFinishTimeout)
 	defer cancel()
-	if err := r.store.ReleaseEmailNotificationClaim(releaseCtx, accountID, storage.EmailTemplateUnlimitedTrialNudge, dayUTC); err != nil {
-		slog.Warn("unlimited trial nudge release claim failed", "account_id", accountID, "error", err)
+	if err := r.store.ReleaseEmailNotificationClaim(releaseCtx, accountID, r.mail.template, dayUTC); err != nil {
+		slog.Warn(r.mail.name+" release claim failed", "account_id", accountID, "error", err)
 	}
 }

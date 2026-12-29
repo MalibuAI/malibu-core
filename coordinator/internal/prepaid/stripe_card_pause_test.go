@@ -15,7 +15,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
-type fakeCheckoutPage struct{ customer, account, mode, status string }
+type fakeCheckoutPage struct{ customer, account, mode, status, plan string }
 
 // fakePauseStripe adds Checkout pages and charges to fakeUnlimitedStripe.
 type fakePauseStripe struct {
@@ -71,7 +71,7 @@ func (f *fakePauseStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "checkout/sessions" && r.Method == http.MethodPost:
 		_ = r.ParseForm()
 		id := fmt.Sprintf("cs_%d", len(f.pages)+1)
-		f.pages[id] = &fakeCheckoutPage{r.Form.Get("customer"), r.Form.Get("metadata[account_id]"), r.Form.Get("mode"), "open"}
+		f.pages[id] = &fakeCheckoutPage{r.Form.Get("customer"), r.Form.Get("metadata[account_id]"), r.Form.Get("mode"), "open", r.Form.Get("metadata[activate_plan]")}
 		if f.onCreate != nil {
 			f.onCreate()
 		}
@@ -84,7 +84,7 @@ func (f *fakePauseStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data := []any{}
 		for id, p := range f.pages {
 			if p.customer == r.URL.Query().Get("customer") && p.status == r.URL.Query().Get("status") {
-				data = append(data, map[string]any{"id": id, "status": p.status, "metadata": map[string]any{"account_id": p.account}})
+				data = append(data, map[string]any{"id": id, "status": p.status, "metadata": map[string]any{"account_id": p.account, "activate_plan": p.plan}})
 			}
 		}
 		reply(map[string]any{"object": "list", "data": data})
@@ -115,7 +115,7 @@ func (f *fakePauseStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakePauseStripe) page(id, customer, account, mode, status string) {
-	f.pages[id] = &fakeCheckoutPage{customer, account, mode, status}
+	f.pages[id] = &fakeCheckoutPage{customer, account, mode, status, ""}
 }
 
 func newPauseService(t *testing.T) (*Service, *billing.Store, *fakePauseStripe, *time.Time) {

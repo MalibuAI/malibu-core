@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.14.0
+**Version:** 0.15.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -356,6 +356,15 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     `$500.00`, aligned with the `$9` Starter Plan; `preset_amounts_usd`
     advertises Malibu Plans presets `$9/$19/$49/$149` filtered to configured
     bounds; 100% credit-net: `$1.00` = `1,000,000` credits).
+  - Also accepts `{"plan":"unlimited","wallet":"alipay"|"wechat_pay","seats"?}`:
+    one payment for one 30-day Unlimited period (SPEC-005 I.18). The coordinator
+    sets the USD price; `amount_usd`, `save_payment_method` and `promo_code` with
+    it are `400`. `alipay` opens a USD page with Alipay. `wechat_pay` allows
+    WeChat Pay and Alipay and leaves the currency to Stripe, which offers WeChat
+    Pay when it shows the price in CNY to a buyer in China; the charge stays USD.
+    The answer adds `plan` and `seats`, and the redirect URLs are the balance page
+    with `?plan=unlimited&checkout=success|cancel&payment=wallet`. Limits,
+    reservations, disputes and freezes below apply as to a top-up.
   - Lazily binds one Stripe Customer per account in `prepaid_stripe_customers`
     and creates a Checkout Session (`mode=payment`, `currency=usd`, optional
     `setup_future_usage=off_session` when `save_payment_method=true`). When
@@ -385,8 +394,8 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     timeout, a cancelled request, a 5xx, an idempotency conflict), the
     reservation stays until that time. Sessions are created with `expires_at`
     35 minutes ahead.
-    A checkout `Idempotency-Key` names one account, amount, card option and promo
-    code: the key with another of them, or of a paid top-up, is `409 idempotency_key_reused`.
+    A checkout `Idempotency-Key` names one account, amount, card option, promo
+    code, and for an Unlimited period its wallet and seats: the key with another of them, or of a paid top-up, is `409 idempotency_key_reused`.
     Repeating the request while its session has two minutes or more left uses the
     same reservation and the same Stripe key, and returns the session when Stripe
     reports it `open`. When that session has ended, or the first request left none,
@@ -424,7 +433,8 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
   - **Failed payments.** After 4 failed card payments within a rolling 24 hours
     the account's new top-up and Unlimited card checkouts (SPEC-005 I.11) answer
     `403 card_payments_paused` (`permission_error`) until 24 hours after the
-    fourth. The message names that time as `after YYYY-MM-DD HH:MM UTC` (rounded up
+    fourth. A wallet payment for an Unlimited period takes no card: the pause
+    neither refuses it nor closes its page. The message names that time as `after YYYY-MM-DD HH:MM UTC` (rounded up
     to the minute; the Console reads it) and says that crypto top-ups still work. The pause ends by itself; a failure during it neither extends it nor
     counts toward the next.
     - *Counted:* a signed `charge.failed` for a card or Link payment that the
@@ -547,6 +557,9 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.15.0 - SPEC-052-R008: `POST /v1/balance/stripe/checkout` also takes one
+  Alipay or WeChat Pay payment for a 30-day Unlimited period (SPEC-005 I.18). The
+  card payment pause does not apply to it.
 - 0.14.0 - SPEC-052-R005 (breaking): `POST /v1/balance/account` now refuses a
   body that is over 4 KiB (`413 request_too_large`), times out (`408 request_body_timeout`),
   or is cut short (`400 invalid_request_body`), and creates no account for it.

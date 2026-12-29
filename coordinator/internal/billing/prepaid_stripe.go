@@ -252,10 +252,20 @@ type StripeDepositInput struct {
 	// ReservationID is the top-up reservation the payment converts, "" when
 	// the payment names none.
 	ReservationID string
+	// UnlimitedSeats > 0 buys one Unlimited period with the payment, in the
+	// transaction that credits it, so nothing can spend the money in between.
+	UnlimitedSeats int
 }
+
+// unlimitedPaymentKeyPrefix and a payment intent form the idempotency key of
+// the period that payment bought.
+const unlimitedPaymentKeyPrefix = "stripe-period:"
 
 // StripeDepositResult reports the outcome of CreditStripeDeposit.
 type StripeDepositResult struct {
+	// UnlimitedRefusal is why the payment did not buy the Unlimited period it
+	// was made for; the money stays on the balance.
+	UnlimitedRefusal error
 	AlreadyProcessed bool
 	AlreadyCredited  bool
 	NetPaidCredits   int64
@@ -644,6 +654,17 @@ UPDATE prepaid_stripe_auto_recharge
 		}
 		if in.Source == "checkout" && strings.TrimSpace(in.PromoCode) != "" {
 			if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, priorPurchase, baselinePaidSpend, now); err != nil {
+				return err
+			}
+		}
+
+		// 9. Buy the Unlimited period the payment was made for. Only the event
+		// that credits a payment does this: a later one must not spend other money.
+		if in.UnlimitedSeats > 0 {
+			err := buyUnlimitedPeriodTx(ctx, conn, s.unlimitedPlanConfig(), in.AccountID, in.UnlimitedSeats, unlimitedPaymentKeyPrefix+in.PaymentIntentID, now.UTC())
+			if isUnlimitedRefusal(err) {
+				res.UnlimitedRefusal = err
+			} else if err != nil {
 				return err
 			}
 		}

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
 const stripeAPIMaxResponseBytes = 256 << 10
@@ -220,6 +222,10 @@ type stripeCheckoutReq struct {
 	CancelURL         string
 	ReservationID     string
 	ExpiresAtUnix     int64
+	// UnlimitedSeats > 0 makes it a payment for one 30-day Unlimited period.
+	UnlimitedSeats int
+	// Wallet is a key of unlimitedPeriodWallets, set with UnlimitedSeats.
+	Wallet string
 }
 
 type stripeCheckoutResp struct {
@@ -257,6 +263,24 @@ func (c *stripeAPIClient) CreateCheckoutSession(ctx context.Context, r stripeChe
 		// PAYG promos grant Spend-to-Unlock bonus credits (never Stripe Checkout coupons).
 		form.Set("metadata[promo_code]", promo)
 		form.Set("payment_intent_data[metadata][promo_code]", promo)
+	}
+	if r.UnlimitedSeats > 0 {
+		seats := strconv.Itoa(r.UnlimitedSeats)
+		form.Set("line_items[0][price_data][product_data][name]", "Malibu Unlimited Plan, 30 days, seats: "+seats)
+		form.Set("custom_text[submit][message]", "One payment for 30 days. It does not renew automatically.")
+		for i, m := range unlimitedPeriodWallets[r.Wallet] {
+			form.Set("allowed_payment_method_types["+strconv.Itoa(i)+"]", m)
+		}
+		if r.Wallet == "wechat_pay" {
+			form.Set("payment_method_options[wechat_pay][client]", "web")
+		} else {
+			// Local pricing would open in CNY, where Alipay is missing.
+			form.Set("adaptive_pricing[enabled]", "false")
+		}
+		for _, prefix := range []string{"metadata", "payment_intent_data[metadata]"} {
+			form.Set(prefix+"["+stripePlanMetadataKey+"]", billing.UnlimitedTier)
+			form.Set(prefix+"["+stripePlanSeatsMetadataKey+"]", seats)
+		}
 	}
 	if r.SavePaymentMethod {
 		form.Set("payment_intent_data[setup_future_usage]", "off_session")

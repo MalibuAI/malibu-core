@@ -44,6 +44,7 @@ func TestRenderPaymentEmailTemplatesAndBrandRules(t *testing.T) {
 		{ev("p:a", "auto_recharge", "auto_recharge", "", "", "pi_ar", 25e6), storage.EmailTemplatePaymentAutoRechargeConfirmed, "Auto-recharge complete: $25 added to Malibu", false, []string{"Auto-recharge", "View Balance", "console/balance"}},
 		{ev("plan:42", "malibu_plan", "plan_balance", "pro", "subscribe", "PLAN-42", 49e6), storage.EmailTemplatePaymentPlanConfirmed, "Your Malibu Pro Plan is active", true, []string{"Your Pro Plan is active.", "Malibu Pro Plan", "credited as non-expiring balance"}},
 		{ev("u:1", "unlimited_invoice", "unlimited_card", "unlimited", "monthly", "in_1", 29e6), storage.EmailTemplatePaymentUnlimitedConfirmed, "Your Malibu Unlimited subscription is active", false, []string{"Malibu Unlimited (monthly)", "unlimited/#setup", "console/keys"}},
+		{ev("p:w", "unlimited_invoice", "wallet", "unlimited", "period", "pi_w", 58e6), storage.EmailTemplatePaymentUnlimitedConfirmed, "Your 30 days of Malibu Unlimited are paid", false, []string{"Malibu Unlimited (30 days, no automatic renewal)", "$58", "Alipay or WeChat Pay", "does not renew by itself"}},
 		{ev("u:s", "unlimited_invoice", "unlimited_card", "unlimited", "seat", "in_s", 14_500_000), storage.EmailTemplatePaymentUnlimitedConfirmed, "Malibu Unlimited seat added", false, []string{"Malibu Unlimited (seat)", "$14.50", "additional seat is ready"}},
 	}
 	for _, tc := range cases {

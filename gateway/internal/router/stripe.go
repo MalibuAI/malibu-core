@@ -25,6 +25,7 @@ const (
 var stripeCheckoutFields = []string{
 	"session_id", "checkout_url", "amount_usd", "credits", "save_payment_method",
 	"promo_code", "pending_bonus_credits", "pending_bonus_usd",
+	"plan", "seats",
 }
 
 var stripeAutoRechargeFields = []string{
@@ -112,8 +113,14 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	var peek struct {
 		PromoCode string `json:"promo_code"`
+		Plan      string `json:"plan"`
 	}
 	_ = json.Unmarshal(raw, &peek)
+	// A payment for an Unlimited period needs a recoverable sign-in, like
+	// every other way to buy the plan.
+	if peek.Plan != "" && !s.unlimitedSignInGate(r.Context(), w, validation.AccountID) {
+		return
+	}
 	if strings.TrimSpace(peek.PromoCode) != "" {
 		setNoStoreHeaders(w.Header())
 		now := s.now()
@@ -171,7 +178,7 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest && code == "invalid_amount":
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount", "amount_usd must be a whole-cent USD amount within configured top-up bounds")
 	case status == http.StatusBadRequest && code == "invalid_request_body":
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"amount_usd": number, "save_payment_method": bool, "promo_code"?: string}`)
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"amount_usd": number, "save_payment_method": bool, "promo_code"?: string} or {"plan": "unlimited", "wallet": "alipay" or "wechat_pay", "seats"?: number}`)
 	case (status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict) && strings.HasPrefix(code, "promo_"):
 		var env struct {
 			Error struct {
@@ -193,6 +200,11 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
+	case status == http.StatusBadRequest && code == "invalid_seats",
+		status == http.StatusConflict && (code == "plan_already_active" || code == "plan_sold_out" || code == "mode_unavailable" || code == "balance_owed"):
+		writeError(w, status, "invalid_request_error", code, coordinatorErrorMessage(payload, "The Unlimited plan cannot be bought now"))
+	case status == http.StatusServiceUnavailable && code == "plan_sales_closed":
+		writeError(w, status, "server_error", code, "Unlimited plan sales are paused")
 	case status == http.StatusForbidden && code == "topup_limit_reached":
 		writeError(w, http.StatusForbidden, "invalid_request_error", "topup_limit_reached", coordinatorErrorMessage(payload, "Card top-up limit reached. Try a smaller amount or a later time"))
 	case status == http.StatusForbidden && code == "card_payments_paused":

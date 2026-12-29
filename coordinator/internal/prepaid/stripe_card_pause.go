@@ -120,7 +120,7 @@ func (s *Service) noteCardPaymentFailed(ctx context.Context, ss StripeStore, eve
 	}
 	s.cfg.Logger.Warn().Str("event", "card_payments_paused").Str("account_id", accountID).Str("until_utc", paused.Until.Format(time.RFC3339)).Msg("card checkouts paused after failed card payments")
 	for try := 1; ; try++ {
-		if err = s.closeOpenCheckouts(ctx, ss, accountID, ch.Customer); err == nil || try == cardPauseTries {
+		if err = s.closeOpenCheckouts(ctx, ss, accountID, ch.Customer, true); err == nil || try == cardPauseTries {
 			break
 		}
 	}
@@ -135,7 +135,7 @@ func (s *Service) noteCardPaymentFailed(ctx context.Context, ss StripeStore, eve
 
 // closeOpenCheckouts ends every open Checkout page of the account, top-up and
 // Unlimited alike. A page that was just paid stays paid.
-func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accountID, customerID string) error {
+func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accountID, customerID string, cardsOnly bool) error {
 	if customerID == "" {
 		cust, ok, err := ss.GetStripeCustomer(ctx, accountID)
 		if err != nil || !ok {
@@ -148,6 +148,9 @@ func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accoun
 		return err
 	}
 	for _, sess := range open {
+		if cardsOnly && sess.Metadata[stripePlanMetadataKey] != "" {
+			continue // a wallet payment takes no card
+		}
 		if sess.Metadata["account_id"] == accountID {
 			err = errors.Join(err, s.closeCheckout(ctx, ss, sess.ID))
 		}
@@ -181,10 +184,10 @@ func (s *Service) closeCheckout(ctx context.Context, ss StripeStore, sessionID s
 // recheckNewCheckout refuses a session made while the pause began, or while the
 // account was frozen or closed. Both the pause and a closure are recorded before
 // the open pages are listed, so a session either is on that list or is refused
-// here.
-func (s *Service) recheckNewCheckout(ctx context.Context, ss StripeStore, accountID, sessionID string) error {
+// here. The pause does not cover a session that takes no card.
+func (s *Service) recheckNewCheckout(ctx context.Context, ss StripeStore, accountID, sessionID string, takesCards bool) error {
 	err := ss.CardPaymentsAllowed(ctx, accountID)
-	if err == nil {
+	if err == nil && takesCards {
 		err = ss.CardPaymentsNotPaused(ctx, accountID, s.now().UTC())
 	}
 	if err == nil {

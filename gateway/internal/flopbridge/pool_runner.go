@@ -130,6 +130,11 @@ type trackedPooledSession struct {
 	lastUsed  time.Time
 }
 
+type inFlightCall struct {
+	id   int64
+	cand Candidate
+}
+
 // PoolRunner manages a persistent Node pool_worker.mjs subprocess over NDJSON
 // stdin/stdout to reuse open LongSession compute channels across turns.
 //
@@ -163,10 +168,9 @@ type PoolRunner struct {
 	pendMu  sync.Mutex
 	pending map[int64]chan poolReply
 
-	activeMu     sync.Mutex
-	active       map[string]trackedPooledSession
-	inFlight     map[string]int
-	inFlightPubs map[string]Candidate
+	activeMu sync.Mutex
+	active   map[string]trackedPooledSession
+	inFlight map[string][]inFlightCall
 }
 
 // NewPoolRunner resolves pool_worker.mjs and prepares the owner-only journal directory.
@@ -186,14 +190,13 @@ func NewPoolRunner(cfg Config) (*PoolRunner, error) {
 		return nil, fmt.Errorf("chmod pool journal_dir: %w", err)
 	}
 	return &PoolRunner{
-		cfg:          cfg,
-		scriptPath:   resolved,
-		journalDir:   journalDir,
-		pending:      make(map[int64]chan poolReply),
-		active:       make(map[string]trackedPooledSession),
-		inFlight:     make(map[string]int),
-		inFlightPubs: make(map[string]Candidate),
-		nowFunc:      time.Now,
+		cfg:        cfg,
+		scriptPath: resolved,
+		journalDir: journalDir,
+		pending:    make(map[int64]chan poolReply),
+		active:     make(map[string]trackedPooledSession),
+		inFlight:   make(map[string][]inFlightCall),
+		nowFunc:    time.Now,
 	}, nil
 }
 
@@ -244,7 +247,6 @@ func (p *PoolRunner) clearActive() {
 	p.activeMu.Lock()
 	clear(p.active)
 	clear(p.inFlight)
-	clear(p.inFlightPubs)
 	p.activeMu.Unlock()
 }
 
@@ -260,7 +262,7 @@ func (p *PoolRunner) setActive(key string, entry trackedPooledSession) {
 	p.activeMu.Unlock()
 }
 
-func (p *PoolRunner) beginInFlight(key string, cand Candidate) {
+func (p *PoolRunner) beginInFlight(key string, callID int64, cand Candidate) {
 	var zero [32]byte
 	if cand.Pubkey == zero && strings.TrimSpace(cand.Miner) != "" {
 		if _, decoded, err := DecodeSS58(cand.Miner); err == nil {
@@ -269,18 +271,23 @@ func (p *PoolRunner) beginInFlight(key string, cand Candidate) {
 	}
 	cand.SignedOffer = nil
 	p.activeMu.Lock()
-	p.inFlight[key]++
-	p.inFlightPubs[key] = cand
+	p.inFlight[key] = append(p.inFlight[key], inFlightCall{id: callID, cand: cand})
 	p.activeMu.Unlock()
 }
 
-func (p *PoolRunner) endInFlight(key string) {
+func (p *PoolRunner) endInFlight(key string, callID int64) {
 	p.activeMu.Lock()
-	if n := p.inFlight[key] - 1; n > 0 {
-		p.inFlight[key] = n
-	} else {
+	calls := p.inFlight[key]
+	for i := range calls {
+		if calls[i].id == callID {
+			calls = append(calls[:i], calls[i+1:]...)
+			break
+		}
+	}
+	if len(calls) == 0 {
 		delete(p.inFlight, key)
-		delete(p.inFlightPubs, key)
+	} else {
+		p.inFlight[key] = calls
 	}
 	p.activeMu.Unlock()
 }
@@ -297,18 +304,15 @@ func (p *PoolRunner) BusyMiners(model string) [][32]byte {
 	var zero [32]byte
 	seen := make(map[[32]byte]struct{}, len(p.inFlight))
 	out := make([][32]byte, 0, len(p.inFlight))
-	for key, count := range p.inFlight {
-		if count <= 0 {
+	for key, calls := range p.inFlight {
+		if len(calls) == 0 {
 			continue
 		}
-		cand, ok := p.inFlightPubs[key]
-		if !ok {
-			if tracked, hasTracked := p.active[key]; hasTracked {
-				cand = tracked.candidate
-				ok = true
-			}
+		cand := calls[len(calls)-1].cand
+		if tracked, hasTracked := p.active[key]; hasTracked {
+			cand = tracked.candidate
 		}
-		if !ok || strings.ToLower(strings.TrimSpace(cand.Model)) != wantModel {
+		if strings.ToLower(strings.TrimSpace(cand.Model)) != wantModel {
 			continue
 		}
 		pub := cand.Pubkey
@@ -345,7 +349,7 @@ func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
 	var best trackedPooledSession
 	var found bool
 	for key, entry := range p.active {
-		if p.inFlight[key] > 0 {
+		if len(p.inFlight[key]) > 0 {
 			continue
 		}
 		if idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
@@ -372,21 +376,19 @@ func (p *PoolRunner) LookupPooled(model string) (Candidate, bool) {
 
 // LookupBusyPooled returns the most recently used in-flight pooled miner
 // candidate for model that still has remaining turn capacity after current
-// in-flight operations complete.
+// in-flight operations complete (including slots whose initial Turn-1 channel
+// open is currently in flight when maxTurns allows queuing a follow-up turn).
 func (p *PoolRunner) LookupBusyPooled(model string) (Candidate, bool) {
 	p.activeMu.Lock()
 	defer p.activeMu.Unlock()
-	if len(p.active) == 0 {
-		return Candidate{}, false
-	}
 	maxTurns := p.cfg.Session.Pool.MaxTurnsPerSession
 	wantModel := strings.ToLower(strings.TrimSpace(model))
 
 	var best trackedPooledSession
 	var found bool
 	for key, entry := range p.active {
-		inflight := p.inFlight[key]
-		if inflight <= 0 {
+		inflight := len(p.inFlight[key])
+		if inflight == 0 {
 			continue
 		}
 		if maxTurns > 0 && entry.turns+inflight >= maxTurns {
@@ -400,10 +402,26 @@ func (p *PoolRunner) LookupBusyPooled(model string) (Candidate, bool) {
 			found = true
 		}
 	}
-	if !found {
-		return Candidate{}, false
+	if found {
+		return best.candidate, true
 	}
-	return best.candidate, true
+	for key, calls := range p.inFlight {
+		if len(calls) == 0 {
+			continue
+		}
+		if _, alreadyActive := p.active[key]; alreadyActive {
+			continue
+		}
+		if maxTurns > 0 && len(calls) >= maxTurns {
+			continue
+		}
+		cand := calls[0].cand
+		if strings.ToLower(strings.TrimSpace(cand.Model)) != wantModel {
+			continue
+		}
+		return cand, true
+	}
+	return Candidate{}, false
 }
 
 // ActiveSessions returns the number of currently tracked non-expired pooled sessions.
@@ -415,7 +433,7 @@ func (p *PoolRunner) ActiveSessions() int {
 	idleTTL := time.Duration(p.cfg.Session.Pool.IdleTTLSeconds) * time.Second
 	count := 0
 	for key, entry := range p.active {
-		if p.inFlight[key] == 0 && idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
+		if len(p.inFlight[key]) == 0 && idleTTL > 0 && now.Sub(entry.lastUsed) >= idleTTL {
 			delete(p.active, key)
 			continue
 		}
@@ -767,8 +785,8 @@ func (p *PoolRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 	chat := req.Chat
 	turnID := p.seq.Add(1)
 	key := poolKey(req.Candidate.Model, req.Candidate.Miner)
-	p.beginInFlight(key, req.Candidate)
-	defer p.endInFlight(key)
+	p.beginInFlight(key, turnID, req.Candidate)
+	defer p.endInFlight(key, turnID)
 	resp, err := p.exchange(ctx, poolWorkerRequest{
 		ID:          turnID,
 		Op:          "turn",
@@ -874,11 +892,12 @@ func (p *PoolRunner) Prewarm(ctx context.Context, cand Candidate) error {
 		}
 	}
 
+	prewarmID := p.seq.Add(1)
 	key := poolKey(cand.Model, cand.Miner)
-	p.beginInFlight(key, cand)
-	defer p.endInFlight(key)
+	p.beginInFlight(key, prewarmID, cand)
+	defer p.endInFlight(key, prewarmID)
 	resp, err := p.exchange(ctx, poolWorkerRequest{
-		ID:          p.seq.Add(1),
+		ID:          prewarmID,
 		Op:          "prewarm",
 		Miner:       cand.Miner,
 		Endpoint:    cand.Endpoint,
@@ -976,7 +995,7 @@ func (p *PoolRunner) ReapExpired(ctx context.Context) error {
 		}
 		p.activeMu.Lock()
 		for key, entry := range p.active {
-			if p.inFlight[key] > 0 {
+			if len(p.inFlight[key]) > 0 {
 				continue
 			}
 			turns, alive := liveKeys[key]

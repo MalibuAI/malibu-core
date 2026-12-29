@@ -3018,7 +3018,6 @@ test("pool_worker runs turns across distinct slots in parallel while serializing
     const worker = createPoolWorker({
       sdk: fakeSdk,
       signer: { address: "5Buyer" },
-      spendAbandonTimeoutMs: 25,
       journalFactory: () => ({ owner: "5Buyer" }),
       submitterFactory: () => ({
         get waitsForFinality() {
@@ -3098,11 +3097,10 @@ test("pool_worker runs turns across distinct slots in parallel while serializing
       chat: { messages: [{ role: "user", content: "hello" }] },
     });
 
-    // Verify fail-safe abandon timer releases walletSpendMutex if reserve throws before send().
+    // Verify deterministic unwind abort releases walletSpendMutex immediately if reserve throws before send().
     const abandonedOpen = await worker.handle(makeTurn(90, "5AbandonMiner"));
     assert.equal(abandonedOpen.ok, false);
     activeSpends = 0; // mock prepare incremented before reserve threw prior to send()
-    await new Promise((r) => setTimeout(r, 40));
 
     // Launch Turn A (5M1) and Turn B (5M2) concurrently:
     // - Turn A enters submitter.prepare first and pauses until spendARelease resolves.
@@ -3403,16 +3401,23 @@ test("pool_worker LRU eviction skips busy slots and returns server_busy when all
   }
 });
 
-test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and invokes prepared.cancel on abandon", async () => {
+test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, prevents nonce collision across slow journal.reserve, and serializes victim close before reopen", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-pool-stuck-shutdown-"));
   try {
     const hungTurnStarted = deferred();
     const cleanupHungTurn = deferred();
+    const slowCloseEntered = deferred();
+    const releaseSlowClose = deferred();
     let sawShutdownAbort = false;
     let closedCount = 0;
     let disconnected = false;
     let abandonCanceled = false;
     let failReserveOnce = true;
+    let leakedPrepared = null;
+    let onChainAccountNonce = 0;
+    const committedNonces = [];
+    const slotEvents = [];
+    let clock = 1_000;
 
     const fakeSdk = {
       FlopClient: {
@@ -3432,14 +3437,24 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and
       computeChannel: {
         LongSession: {
           open: async (openCfg) => {
+            if (openCfg.miner === "5ReopenSlot") {
+              slotEvents.push("open:5ReopenSlot");
+            }
             const prepared = await openCfg.submitter.prepare("computeChannel", "openChannel", [openCfg.miner]);
             if (openCfg.miner === "5AbandonHook" && failReserveOnce) {
-              failReserveOnce = false;
-              throw new Error("reserve failed");
+              leakedPrepared = prepared;
             }
+            await openCfg.journal.reserve({ miner: openCfg.miner }, 100n);
             await prepared.send();
             return {
-              turn: async () => {
+              turn: async (env, opts) => {
+                if (env.messages?.[0]?.content !== "hang") {
+                  opts.onText?.("ok");
+                  return {
+                    channelId: new Uint8Array(32).fill(0x55),
+                    receipt: { turnIndex: 0, runningRoot: new Uint8Array(32).fill(0x66), gN: 1n, promptTokens: 1, completionTokens: 1, finishReason: "stop" },
+                  };
+                }
                 const sig = openCfg.turnSignal;
                 sig?.addEventListener(
                   "abort",
@@ -3453,6 +3468,12 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and
                 return await cleanupHungTurn.promise;
               },
               close: async () => {
+                if (openCfg.miner === "5ReopenSlot") {
+                  slotEvents.push("close-start:5ReopenSlot");
+                  slowCloseEntered.resolve();
+                  await releaseSlowClose.promise;
+                  slotEvents.push("close-end:5ReopenSlot");
+                }
                 closedCount += 1;
               },
             };
@@ -3466,18 +3487,41 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and
     const worker = createPoolWorker({
       sdk: fakeSdk,
       signer: { address: "5Buyer" },
-      spendAbandonTimeoutMs: 20,
+      now: () => clock,
       shutdownDrainTimeoutMs: 40,
-      journalFactory: () => ({ owner: "5Buyer" }),
+      journalFactory: () => ({
+        owner: "5Buyer",
+        async reserve(entry) {
+          if (entry.miner === "5AbandonHook" && failReserveOnce) {
+            failReserveOnce = false;
+            throw new Error("journal reserve disk failure");
+          }
+          if (entry.miner === "5SlowJournalA") {
+            // Slow journal.reserve() must hold walletSpendMutex so 5FastJournalB cannot read stale accountNextIndex.
+            await new Promise((r) => setTimeout(r, 35));
+          }
+        },
+      }),
       submitterFactory: () => ({
         waitsForFinality: true,
         payer: "5Buyer",
+        // Mirror real @flop-labs/sdk FlopChainSubmitter: prepare() reads accountNextIndex via RPC,
+        // and send() broadcasts & increments the account's on-chain nonce.
         async prepare() {
+          const readNonce = onChainAccountNonce;
           return {
+            nonce: readNonce,
             cancel() {
               abandonCanceled = true;
             },
             async send() {
+              assert.equal(
+                readNonce,
+                onChainAccountNonce,
+                `nonce collision: prepared nonce ${readNonce} != current accountNextIndex ${onChainAccountNonce}`,
+              );
+              onChainAccountNonce += 1;
+              committedNonces.push(readNonce);
               return {};
             },
           };
@@ -3499,12 +3543,19 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and
         await worker.handle({
           id: 1,
           op: "init",
-          config: { network: "local", rpcUrl: "ws://127.0.0.1:9944", journalDir: tmpDir, maxSessions: 2 },
+          config: {
+            network: "local",
+            rpcUrl: "ws://127.0.0.1:9944",
+            journalDir: tmpDir,
+            maxSessions: 4,
+            idleTtlSeconds: 10,
+          },
         })
       ).ok,
       true,
     );
 
+    // 1) journal.reserve() throw deterministically aborts prepared spend, invokes cancel(), and blocks late send().
     const abandoned = await worker.handle({
       id: 2,
       op: "turn",
@@ -3516,10 +3567,79 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and
       chat: { messages: [{ role: "user", content: "hi" }] },
     });
     assert.equal(abandoned.ok, false);
-    await new Promise((r) => setTimeout(r, 35));
-    assert.equal(abandonCanceled, true, "expected abandon timer to invoke prepared.cancel()");
+    assert.equal(abandonCanceled, true, "expected reserve error to invoke prepared.cancel() immediately");
+    await assert.rejects(() => leakedPrepared.send(), /aborted before send/);
+    assert.equal(onChainAccountNonce, 0, "aborted prepare must not consume on-chain nonce");
 
-    // Start a turn that hangs indefinitely even after abort.
+    // 2) Slow journal.reserve() keeps walletSpendMutex held so concurrent opens get strictly sequential nonces [0, 1].
+    const [slowA, fastB] = await Promise.all([
+      worker.handle({
+        id: 20,
+        op: "turn",
+        miner: "5SlowJournalA",
+        endpoint: "https://slow-a.example.invalid",
+        model: "qwen/qwen3-14b",
+        escrowFlop: 5,
+        maxTokens: 32,
+        chat: { messages: [{ role: "user", content: "a" }] },
+      }),
+      worker.handle({
+        id: 21,
+        op: "turn",
+        miner: "5FastJournalB",
+        endpoint: "https://fast-b.example.invalid",
+        model: "qwen/qwen3-8b",
+        escrowFlop: 5,
+        maxTokens: 32,
+        chat: { messages: [{ role: "user", content: "b" }] },
+      }),
+    ]);
+    assert.equal(slowA.ok, true);
+    assert.equal(fastB.ok, true);
+    assert.deepEqual(committedNonces, [0, 1]);
+
+    // 3) Reap/evict victim close holds withSlotLock(key) so reopening the same (model, miner) waits for close-end.
+    assert.equal(
+      (
+        await worker.handle({
+          id: 30,
+          op: "turn",
+          miner: "5ReopenSlot",
+          endpoint: "https://reopen.example.invalid",
+          model: "qwen/qwen3-32b-fp8",
+          escrowFlop: 5,
+          maxTokens: 32,
+          chat: { messages: [{ role: "user", content: "first" }] },
+        })
+      ).ok,
+      true,
+    );
+    clock += 20_000; // expire idle session
+    const statusReap = worker.handle({ id: 31, op: "status" });
+    await slowCloseEntered.promise;
+    const reopenPromise = worker.handle({
+      id: 32,
+      op: "turn",
+      miner: "5ReopenSlot",
+      endpoint: "https://reopen.example.invalid",
+      model: "qwen/qwen3-32b-fp8",
+      escrowFlop: 5,
+      maxTokens: 32,
+      chat: { messages: [{ role: "user", content: "second" }] },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(slotEvents, ["open:5ReopenSlot", "close-start:5ReopenSlot"]);
+    releaseSlowClose.resolve();
+    const [, reopenRes] = await Promise.all([statusReap, reopenPromise]);
+    assert.equal(reopenRes.ok, true);
+    assert.deepEqual(slotEvents, [
+      "open:5ReopenSlot",
+      "close-start:5ReopenSlot",
+      "close-end:5ReopenSlot",
+      "open:5ReopenSlot",
+    ]);
+
+    // 4) Start a turn that hangs indefinitely even after abort; verify duplicate init and bounded shutdown.
     void worker.handle({
       id: 3,
       op: "turn",
@@ -3532,18 +3652,16 @@ test("pool_worker shutdown aborts active turns, bounds drain on a hung turn, and
     });
     await hungTurnStarted.promise;
 
-    // Duplicate init while initialized must not block on the hung in-flight turn.
     const dupInit = await worker.handle({ id: 4, op: "init", config: {} });
     assert.equal(dupInit.ok, true);
 
-    // Shutdown must abort active turns and finish within bounded drain timeout.
     const t0 = Date.now();
     const sd = await worker.handle({ id: 5, op: "shutdown" });
     const elapsed = Date.now() - t0;
     assert.equal(sd.ok, true);
     assert.equal(sd.pool_active_sessions, 0);
     assert.equal(sawShutdownAbort, true);
-    assert.equal(closedCount, 1);
+    assert.ok(closedCount >= 4);
     assert.equal(disconnected, true);
     assert.ok(elapsed < 1000, `expected bounded shutdown drain, took ${elapsed}ms`);
     cleanupHungTurn.reject(new Error("cleanup after shutdown test"));

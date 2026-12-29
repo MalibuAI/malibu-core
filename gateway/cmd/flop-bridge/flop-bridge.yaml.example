@@ -69,6 +69,8 @@ session:
   offer_indexer_url: https://mailbox.testnet.flop.network
   bad_miner_ttl_s: 3600
   max_attempts: 2
+  # Must be >= 1 (and >= session.pool.max_concurrency when pool.enabled: true).
+  # When omitted and pool.enabled: true, defaults to max(8, max_concurrency).
   max_queue_depth: 8
   pool:
     enabled: false

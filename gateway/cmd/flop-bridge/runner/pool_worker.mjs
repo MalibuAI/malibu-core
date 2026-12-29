@@ -21,7 +21,6 @@ import {
 
 const PRECISIONS = ["FP32", "FP16", "BF16", "INT8", "INT4", "Mixed"];
 const CLOSE_TIMEOUT_MS = 30_000;
-const DEFAULT_SPEND_ABANDON_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
 const MAX_OFFER_PROBE_BYTES = 256 * 1024;
 const MAX_MULTI_POLICY_CANDIDATES = 8;
@@ -50,18 +49,29 @@ function createMutex() {
   };
 }
 
-// FlopChainSubmitter.prepare() only reads accountNextIndex via RPC and signs
-// locally in memory; no on-chain nonce or durable SDK state is mutated until
-// prepared.send() broadcasts the extrinsic. If an injectable submitter exposes
-// an optional cancel()/discard() hook on prepared, the abandon timer invokes it
-// before releasing walletSpendMutex.
-function createSerializedSubmitter(
-  baseSubmitter,
-  walletSpendMutex,
-  onBeforeSpend,
-  spendAbandonTimeoutMs = DEFAULT_SPEND_ABANDON_TIMEOUT_MS,
-) {
+// Serializes on-chain spend preparation + broadcast across all slots sharing a
+// single buyer wallet without any wall-clock timer race:
+//   - prepare() acquires walletSpendMutex, runs checkBeforeSpend(), and delegates
+//     to baseSubmitter.prepare() (which reads accountNextIndex and signs locally).
+//   - walletSpendMutex remains held across journal.reserve() and prepared.send()
+//     so no concurrent slot can ever read the same accountNextIndex while a
+//     prepared extrinsic is still live.
+//   - If journal.reserve() or the enclosing LongSession.open()/turn() unwinds
+//     with an error before prepared.send() is called, abortPendingPrepared()
+//     deterministically marks the prepared spend aborted (preventing any late
+//     send()), invokes optional cancel()/discard() cleanup hooks, and releases
+//     walletSpendMutex immediately.
+function createSerializedSubmitter(baseSubmitter, walletSpendMutex, onBeforeSpend) {
   const target = baseSubmitter && typeof baseSubmitter === "object" ? baseSubmitter : {};
+  let pendingAbort = null;
+
+  function abortPendingPrepared() {
+    if (pendingAbort) {
+      const fn = pendingAbort;
+      pendingAbort = null;
+      fn();
+    }
+  }
 
   async function prepare(pallet, method, args) {
     const releaseSpend = await walletSpendMutex.acquire();
@@ -79,42 +89,43 @@ function createSerializedSubmitter(
       throw err;
     }
 
-    let abandoned = false;
+    let aborted = false;
     let released = false;
-    let abandonTimer;
+    let sendCalled = false;
     const onceRelease = () => {
       if (released) return;
       released = true;
-      if (abandonTimer !== undefined) {
-        clearTimeout(abandonTimer);
-        abandonTimer = undefined;
+      if (pendingAbort === abortThis) {
+        pendingAbort = null;
       }
       releaseSpend();
     };
-    abandonTimer = setTimeout(() => {
-      abandoned = true;
+    const abortThis = () => {
+      if (sendCalled || released) return;
+      aborted = true;
       try {
         prepared?.cancel?.();
         prepared?.discard?.();
       } catch {
-        // Ignore optional cleanup hook errors on abandoned prepared spend.
+        // Ignore optional cleanup hook errors on aborted prepared spend.
       }
       onceRelease();
-    }, spendAbandonTimeoutMs);
-    abandonTimer.unref?.();
+    };
+    pendingAbort = abortThis;
 
-    let sendCalled = false;
     const proto =
       prepared && typeof prepared === "object" ? Object.getPrototypeOf(prepared) : Object.prototype;
     return Object.assign(Object.create(proto), prepared, {
       async send() {
-        clearTimeout(abandonTimer);
+        if (aborted) {
+          throw new Error("prepared spend aborted before send");
+        }
         if (sendCalled) {
           throw new Error("prepared spend already sent");
         }
         sendCalled = true;
-        if (abandoned) {
-          throw new Error("prepared spend expired before send");
+        if (pendingAbort === abortThis) {
+          pendingAbort = null;
         }
         try {
           return await prepared.send();
@@ -141,18 +152,48 @@ function createSerializedSubmitter(
     }
   }
 
-  return new Proxy(
+  const proxy = new Proxy(
     {},
     {
       get(_stub, prop) {
         if (prop === "prepare") return prepare;
         if (prop === "submit") return submit;
+        if (prop === "abortPendingPrepared") return abortPendingPrepared;
         const val = target[prop];
         return typeof val === "function" ? val.bind(target) : val;
       },
       has(_stub, prop) {
-        if (prop === "prepare" || prop === "submit") return true;
+        if (prop === "prepare" || prop === "submit" || prop === "abortPendingPrepared") return true;
         return prop in target;
+      },
+    },
+  );
+  return { submitter: proxy, abortPendingPrepared };
+}
+
+function wrapJournalWithSpendAbort(baseJournal, abortPendingPrepared) {
+  if (!baseJournal || typeof baseJournal !== "object" || typeof baseJournal.reserve !== "function") {
+    return baseJournal;
+  }
+  return new Proxy(
+    {},
+    {
+      get(_stub, prop) {
+        if (prop === "reserve") {
+          return async (...args) => {
+            try {
+              return await baseJournal.reserve(...args);
+            } catch (err) {
+              abortPendingPrepared();
+              throw err;
+            }
+          };
+        }
+        const val = baseJournal[prop];
+        return typeof val === "function" ? val.bind(baseJournal) : val;
+      },
+      has(_stub, prop) {
+        return prop in baseJournal;
       },
     },
   );
@@ -501,21 +542,28 @@ export function createPoolWorker(deps = {}) {
     return true;
   }
 
+  async function closeDetachedWithSlotLock(victimKey, victimEntry) {
+    return await withSlotLock(victimKey, async () => {
+      await closeWithTimeout(victimEntry.session, deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS);
+    });
+  }
+
   async function reapExpired() {
     if (!cfg) return;
     const cutoff = now() - cfg.idleTtlMs;
-    const victims = [];
+    const closePromises = [];
     for (const [key, entry] of sessions.entries()) {
       if (isSlotBusy(key)) continue;
       if (entry.lastUsedAt <= cutoff || entry.turns >= (entry.maxTurns ?? cfg.maxTurnsPerSession)) {
         sessions.delete(key);
-        victims.push(entry);
+        // Register withSlotLock(key) synchronously on detach so any subsequent
+        // reopen for the same (model, miner) waits until close finishes before
+        // touching that slot's FileSpendJournal directory.
+        closePromises.push(closeDetachedWithSlotLock(key, entry));
       }
     }
-    if (victims.length > 0) {
-      await Promise.all(
-        victims.map((entry) => closeWithTimeout(entry.session, deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)),
-      );
+    if (closePromises.length > 0) {
+      await Promise.all(closePromises);
     }
   }
 
@@ -536,14 +584,14 @@ export function createPoolWorker(deps = {}) {
       }
       idleEntries.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
       const victims = idleEntries.slice(0, needed);
-      for (const [victimKey] of victims) {
+      const closePromises = [];
+      for (const [victimKey, victimEntry] of victims) {
         sessions.delete(victimKey);
+        closePromises.push(closeDetachedWithSlotLock(victimKey, victimEntry));
       }
       openingSlots.add(openingKey);
       try {
-        await Promise.all(
-          victims.map(([, entry]) => closeWithTimeout(entry.session, deps.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)),
-        );
+        await Promise.all(closePromises);
       } catch (err) {
         openingSlots.delete(openingKey);
         throw err;
@@ -601,7 +649,7 @@ export function createPoolWorker(deps = {}) {
     await fs.mkdir(payersRoot, { recursive: true, mode: 0o700 });
 
     const genesisHex = formatHashValue(api?.genesisHash?.toU8a?.() ?? api?.genesisHash);
-    const journal = deps.journalFactory
+    const baseJournal = deps.journalFactory
       ? deps.journalFactory(slotDir, genesisHex, pair.address, payersRoot)
       : new cc.FileSpendJournal(slotDir, genesisHex, pair.address, { payersRoot });
 
@@ -612,12 +660,12 @@ export function createPoolWorker(deps = {}) {
     const baseSubmitter = deps.submitterFactory
       ? deps.submitterFactory(api, pair)
       : new cc.FlopChainSubmitter(api, pair, true);
-    const submitter = createSerializedSubmitter(
+    const { submitter, abortPendingPrepared } = createSerializedSubmitter(
       baseSubmitter,
       walletSpendMutex,
       () => checkBeforeSpend(escrowFlop),
-      deps.spendAbandonTimeoutMs ?? DEFAULT_SPEND_ABANDON_TIMEOUT_MS,
     );
+    const journal = wrapJournalWithSpendAbort(baseJournal, abortPendingPrepared);
 
     let preprobedOffer;
     if (req.signedOffer) {
@@ -701,7 +749,12 @@ export function createPoolWorker(deps = {}) {
       };
     }
 
-    const session = await cc.LongSession.open(openCfg);
+    let session;
+    try {
+      session = await cc.LongSession.open(openCfg);
+    } finally {
+      abortPendingPrepared();
+    }
     const rawOfferMax = preprobedOffer?.offer?.maxTurns;
     const offerMaxTurns = Number.isInteger(rawOfferMax) && rawOfferMax >= 1 ? rawOfferMax : undefined;
     const maxTurns = offerMaxTurns ? Math.min(cfg.maxTurnsPerSession, offerMaxTurns) : cfg.maxTurnsPerSession;
@@ -714,6 +767,7 @@ export function createPoolWorker(deps = {}) {
       endpoint: req.endpoint,
       session,
       signalHolder,
+      abortPendingPrepared,
       turns: 0,
       maxTurns,
       inUse: 0,
@@ -873,6 +927,7 @@ export function createPoolWorker(deps = {}) {
           await closeEntry(key);
           throw err;
         } finally {
+          entry.abortPendingPrepared?.();
           entry.inUse = Math.max(0, (entry.inUse || 1) - 1);
           entry.signalHolder.current = undefined;
           if (msg.id !== undefined && msg.id !== null) {
@@ -987,6 +1042,7 @@ export function createPoolWorker(deps = {}) {
           await closeEntry(key);
           throw err;
         } finally {
+          entry.abortPendingPrepared?.();
           entry.inUse = Math.max(0, (entry.inUse || 1) - 1);
           entry.signalHolder.current = undefined;
           if (msg.id !== undefined && msg.id !== null) {

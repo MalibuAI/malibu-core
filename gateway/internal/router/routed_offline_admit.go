@@ -1155,7 +1155,7 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 			CompletionRateMtok:        rates.completion,
 			GlobalMultiplierPPM:       rates.multiplierPPM,
 		}
-		hold.bound = estimateRoutedGrossCredits(priced, req.MaxPromptTokensBound, 0, req.MaxOutputTokensBound, false, req.MaxPromptTokensBound, req.MaxOutputTokensBound)
+		hold.bound = estimateRoutedGrossCredits(priced, req.MaxPromptTokensBound, 0, req.MaxOutputTokensBound, false, false, req.MaxPromptTokensBound, req.MaxOutputTokensBound)
 		if hold.bound <= 0 {
 			return refuseLocked("bound_invalid")
 		}

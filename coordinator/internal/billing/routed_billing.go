@@ -1888,6 +1888,17 @@ INSERT INTO routed_holds (
 	return out, outcome, nil
 }
 
+// isPrepaidObservedDisconnectReason reports whether a UseBound close reason is
+// eligible for observed-estimate settlement on prepaid holds.
+func isPrepaidObservedDisconnectReason(settleReason string) bool {
+	switch strings.ToLower(strings.TrimSpace(settleReason)) {
+	case "client_disconnect_without_usage", "client_disconnect_after_dispatch":
+		return true
+	default:
+		return false
+	}
+}
+
 // CloseRoutedHold closes an active routed hold and records an append-only
 // routed_billing_charges row in one BEGIN IMMEDIATE transaction. Repeated close
 // calls for the same hold_id return the persisted charge idempotently.
@@ -1959,15 +1970,49 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			obsPrompt, obsComp := promptTok, compTok
 			if hold.UnlimitedApplied {
 				promptTok, cachedTok, compTok = unlimitedUseBoundTokensForClose(in.SettleReason, obsPrompt, obsComp, hold.MaxPromptTokens, hold.MaxOutputTokens, in.UseBoundObserved)
+				writeTok = 0
+				videoUnits = hold.VideoMaxUnits
+				videoCredits = hold.VideoBoundCredits
+				grossCredits = hold.BoundCredits
+			} else if hold.Funding == RoutedFundingPrepaid && !hold.FreeAccessApplied && in.UseBoundObserved && isPrepaidObservedDisconnectReason(in.SettleReason) && (obsPrompt > 0 || obsComp > 0) {
+				promptTok = min(max(obsPrompt, 0), max(hold.MaxPromptTokens, 0))
+				cachedTok = 0
+				compTok = min(max(obsComp, 0), max(hold.MaxOutputTokens, 0))
+				writeTok = 0
+				videoUnits = hold.VideoMaxUnits
+				videoCredits = hold.VideoBoundCredits
+				visualDeducted = 0
+				closeRate := RateCardEntry{
+					PromptCreditsPerMtok:     closePromptRate,
+					CompletionCreditsPerMtok: hold.CompletionRateMtok,
+				}
+				closeRate.SetPromptCacheHitCreditsPerMtok(closeCacheRate)
+				if promptTok > 0 {
+					if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 {
+						closeRate = ApplyLongContextPrefillTier(closeRate, promptTok, prefillTiers)
+						closePromptRate = closeRate.PromptCreditsPerMtok
+						closeCacheRate = closeRate.EffectivePromptCacheHitCreditsPerMtok()
+					}
+				}
+				computedText, err := ComputeRoutedCreditsWithCacheWrite(promptTok, 0, 0, compTok, closeRate, 0, hold.GlobalMultiplierPPM)
+				if err != nil {
+					return err
+				}
+				total, ok := checkedAdd(computedText, videoCredits)
+				if !ok || total > hold.BoundCredits {
+					grossCredits = hold.BoundCredits
+				} else {
+					grossCredits = total
+				}
 			} else {
 				promptTok = hold.MaxPromptTokens
 				cachedTok = 0
 				compTok = hold.MaxOutputTokens
+				writeTok = 0
+				videoUnits = hold.VideoMaxUnits
+				videoCredits = hold.VideoBoundCredits
+				grossCredits = hold.BoundCredits
 			}
-			writeTok = 0
-			videoUnits = hold.VideoMaxUnits
-			videoCredits = hold.VideoBoundCredits
-			grossCredits = hold.BoundCredits
 		} else {
 			if promptTok < 0 {
 				promptTok = 0

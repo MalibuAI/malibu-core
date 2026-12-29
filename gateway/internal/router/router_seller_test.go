@@ -376,18 +376,30 @@ func TestEstimateRoutedGrossCreditsMirrorsCoordinator(t *testing.T) {
 	a := routedBillingAdmitResponse{BoundCredits: 1000, PromptRatePerMtok: 3, PromptCacheHitRatePerMtok: 1, CompletionRateMtok: 7, GlobalMultiplierPPM: 1_500_000}
 	// ((10-4)*3 + 4*1 + 5*7) * 1.5e6 / 1e12, ceiling => 1
 	const big = int64(1) << 40
-	if got := estimateRoutedGrossCredits(a, 10, 4, 5, false, big, big); got != 1 {
+	if got := estimateRoutedGrossCredits(a, 10, 4, 5, false, false, big, big); got != 1 {
 		t.Fatalf("tiny gross = %d", got)
 	}
 	a.PromptRatePerMtok, a.CompletionRateMtok, a.GlobalMultiplierPPM = 1_000_000, 2_000_000, 1_000_000
-	if got := estimateRoutedGrossCredits(a, 100, 0, 50, false, big, big); got != 200 {
+	if got := estimateRoutedGrossCredits(a, 100, 0, 50, false, false, big, big); got != 200 {
 		t.Fatalf("gross = %d", got)
 	}
-	if got := estimateRoutedGrossCredits(a, 150, 0, 80, false, 100, 50); got != 200 {
+	if got := estimateRoutedGrossCredits(a, 150, 0, 80, false, false, 100, 50); got != 200 {
 		t.Fatalf("per-count hold clamps not applied: %d", got)
 	}
-	if estimateRoutedGrossCredits(a, 1_000_000, 0, 0, false, big, big) != 1000 || estimateRoutedGrossCredits(a, 0, 0, 0, true, big, big) != 1000 {
+	if estimateRoutedGrossCredits(a, 1_000_000, 0, 0, false, false, big, big) != 1000 || estimateRoutedGrossCredits(a, 0, 0, 0, true, false, big, big) != 1000 {
 		t.Fatal("gross must cap at, and use_bound must charge, the bound")
+	}
+	// Observed UseBound quotes off uncached (prompt, 0, comp) capped at bound,
+	// and fails closed to BoundCredits when both counts are <= 0.
+	a.PromptCacheHitRatePerMtok = 100_000
+	if got := estimateRoutedGrossCredits(a, 100, 90, 50, true, true, 1000, 1000); got != 200 {
+		t.Fatalf("observed use_bound must ignore cache and quote 200, got %d", got)
+	}
+	if got := estimateRoutedGrossCredits(a, 0, 0, 0, true, true, 1000, 1000); got != 1000 {
+		t.Fatalf("observed use_bound with (0,0) must fail closed to bound 1000, got %d", got)
+	}
+	if got := estimateRoutedGrossCredits(a, 1_000_000, 0, 0, true, true, big, big); got != 1000 {
+		t.Fatalf("observed use_bound must cap at bound 1000, got %d", got)
 	}
 }
 

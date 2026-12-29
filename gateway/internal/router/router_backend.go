@@ -3490,6 +3490,17 @@ func routedUpstreamFaultOutcome(outcome string) string {
 // [0, promptBound]. Using close-specific weights avoids undercounting mixed
 // alphanumeric, digit, hex, JSON, and control-character payloads while avoiding
 // the 2-4x worst-case headroom of promptBound.
+// isPrepaidObservedDisconnectReason reports whether a UseBound close reason is
+// eligible for observed-estimate settlement on prepaid holds.
+func isPrepaidObservedDisconnectReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "client_disconnect_without_usage", "client_disconnect_after_dispatch":
+		return true
+	default:
+		return false
+	}
+}
+
 func routedPromptEstimateForClose(upstreamBody []byte, promptBound int64, modelCfg config.RouterBackendModelConfig) int64 {
 	accounting, images := visionAccountingBody(upstreamBody)
 	var est int64
@@ -4804,7 +4815,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				sellerOutcome = sellerOutcomeState{set: true, sticky: true, status: http.StatusBadGateway}
 			}
 		}
-		useBoundObserved = useBound && useBoundObserved && admitResp.UnlimitedApplied
+		useBoundObserved = useBound && useBoundObserved && (admitResp.UnlimitedApplied || (admitResp.Funding == "prepaid" && !admitResp.FreeAccessApplied && isPrepaidObservedDisconnectReason(reason)))
 		// `models` fallback: only a confirmed close at zero tokens without
 		// use_bound leaves this attempt uncharged; anything else (a charge,
 		// a bound close, an unconfirmed or failed close) stops fallback.
@@ -4905,7 +4916,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			RoutedSellerEarnedCredits:       reqBody.SellerEarnedCredits,
 		}
 		if sellerAttributed && servedSeller.attributable {
-			s.recordSellerSpend(sellerRoute, servedSeller, estimateRoutedGrossCredits(admitResp, promptTok, cachedTok, compTok, useBound, promptBound, effectiveMaxTokens))
+			s.recordSellerSpend(sellerRoute, servedSeller, estimateRoutedGrossCredits(admitResp, promptTok, cachedTok, compTok, useBound, useBoundObserved, promptBound, effectiveMaxTokens))
 		}
 		if videoClose != nil {
 			closeRec.RoutedVideoDurationSeconds = videoClose.DurationSeconds
@@ -4937,8 +4948,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, 0, useBound, false, reason)
 	}
 	closeHoldObservedWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, reason string) {
-		observed := admitResp.UnlimitedApplied
-		if !observed {
+		observed := admitResp.UnlimitedApplied || (admitResp.Funding == "prepaid" && !admitResp.FreeAccessApplied && isPrepaidObservedDisconnectReason(reason))
+		if observed {
+			cachedTok = 0
+		} else {
 			if reason == "completed_without_usage" || reason == "stream_output_exceeded" {
 				promptTok, cachedTok, compTok = promptBound, 0, effectiveMaxTokens
 			} else {
@@ -4960,6 +4973,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		upstreamBody = rebuiltBody
 		emulatedCustomTools = rebuiltCustomTools
+		promptEst = routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
 		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
 			adapter.setEffectiveMaxOutputTokens(effectiveMaxTokens)
 		}

@@ -826,9 +826,12 @@ func sellerSettlement(promptTok, cachedTok, compTok, visualTok int64, useBound b
 // estimateRoutedGrossCredits mirrors the Coordinator's routed text pricing
 // (hold clamps, ceiling rounding, cache rate at most the prompt rate). It
 // bases the provisional quote and, without a close response, the spend.
-func estimateRoutedGrossCredits(admit routedBillingAdmitResponse, promptTok, cachedTok, compTok int64, useBound bool, maxPrompt, maxOutput int64) int64 {
+func estimateRoutedGrossCredits(admit routedBillingAdmitResponse, promptTok, cachedTok, compTok int64, useBound, useBoundObserved bool, maxPrompt, maxOutput int64) int64 {
 	if useBound {
-		return admit.BoundCredits
+		if !useBoundObserved || (promptTok <= 0 && compTok <= 0) {
+			return admit.BoundCredits
+		}
+		cachedTok = 0
 	}
 	if admit.PromptRatePerMtok <= 0 || admit.CompletionRateMtok <= 0 || admit.GlobalMultiplierPPM <= 0 {
 		return 0
@@ -859,7 +862,7 @@ func sellerCloseAttribution(req *routedBillingCloseRequest, sv *sellerServed, ad
 	if !sv.resolveHoldSeller() {
 		return
 	}
-	gross := estimateRoutedGrossCredits(admit, req.PromptTokens, req.CachedPromptTokens, req.CompletionTokens, req.UseBound, maxPrompt, maxOutput)
+	gross := estimateRoutedGrossCredits(admit, req.PromptTokens, req.CachedPromptTokens, req.CompletionTokens, req.UseBound, req.UseBoundObserved, maxPrompt, maxOutput)
 	req.SupplierOfferID = sv.recordedOfferID
 	req.SellerAccountID = sv.recordedSellerAccountID
 	req.SellerPayoutAddress = sv.recordedPayoutAddress

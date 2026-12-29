@@ -2015,7 +2015,7 @@ class ProdCaddyRoutesTest(unittest.TestCase):
              "`handle` takes one named matcher"),
             ("gateway upstream outside the snippet",
              ("    handle @admin_tickets {", extra_handle.format("/internal/*", "reverse_proxy 172.30.250.3:9443")),
-             "the gateway upstream must appear once"),
+             "the gateway upstream must appear 2 time(s)"),
             ("catch-all forwards to the gateway",
              ("http://:8080 {\n    log {\n        output discard\n    }\n\n    @operator {\n"
               "        path /healthz /admin/*\n    }\n    handle @operator {",
@@ -2067,7 +2067,7 @@ class ProdRegionalRoutesTest(unittest.TestCase):
 
     GATEWAY = "path " + " ".join(ctc.PROD_REGIONAL_GATEWAY_PATHS)
     SITE = "sg.api.malibu.tech:8443 {\n    tls {\n"
-    GATEWAY_HANDLE = "    handle @regional_gateway {\n        import gateway_upstream\n    }\n"
+    GATEWAY_HANDLE = "    handle @regional_gateway {\n        import gateway_upstream_regional\n    }\n"
     PERMISSIONS = '    Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"\n    }\n\n    @models_list {\n        method GET\n        path /v1/models\n    }\n    encode @models_list gzip\n\n    @regional_gateway'
 
     def _caddyfiles(self) -> tuple[str, str]:
@@ -2160,6 +2160,25 @@ class ProdRegionalRoutesTest(unittest.TestCase):
             with self.subTest(label):
                 errs = ctc.check_prod_caddy_routes(public.replace(rp, rp + extra, 1), ops)
                 self.assertTrue(any("header_up lines must be exactly" in e for e in errs), errs)
+        # Main site and ops must strip X-Malibu-Ingress; regional must set exact "regional".
+        errs = ctc.check_prod_caddy_routes(public.replace("        header_up -X-Malibu-Ingress\n", "", 1), ops)
+        self.assertTrue(any("header_up lines must be exactly" in e for e in errs), errs)
+        errs = ctc.check_prod_caddy_routes(
+            public.replace("        header_up -X-Malibu-Ingress\n", "        header_up X-Malibu-Ingress regional\n", 1), ops
+        )
+        self.assertTrue(any("header_up lines must be exactly" in e for e in errs), errs)
+        errs = ctc.check_prod_caddy_routes(
+            public, ops.replace("        header_up -X-Malibu-Ingress\n", "        header_up X-Malibu-Ingress regional\n", 1)
+        )
+        self.assertTrue(any("header_up lines must be exactly" in e for e in errs), errs)
+        errs = ctc.check_prod_caddy_routes(
+            public.replace("        header_up X-Malibu-Ingress regional\n", "        header_up X-Malibu-Ingress other\n", 1), ops
+        )
+        self.assertTrue(any("header_up lines must be exactly" in e for e in errs), errs)
+        errs = ctc.check_prod_caddy_routes(
+            public.replace("        header_up X-Malibu-Ingress regional\n", "        header_up -X-Malibu-Ingress\n", 1), ops
+        )
+        self.assertTrue(any("header_up lines must be exactly" in e for e in errs), errs)
 
     def test_gateway_spellings_and_method_only_matchers_fail(self) -> None:
         public, ops = self._caddyfiles()
@@ -2293,11 +2312,14 @@ class ProdRegionalRoutesTest(unittest.TestCase):
             ("match-all allowlist", (self.GATEWAY, "path *"), "can match a path under /admin"),
             ("second forwarding matcher",
              (self.GATEWAY_HANDLE, self.GATEWAY_HANDLE + "    @more {\n        path /v1/keys\n    }\n"
-                                                         "    handle @more {\n        import gateway_upstream\n    }\n"),
+                                                         "    handle @more {\n        import gateway_upstream_regional\n    }\n"),
              "only @regional_gateway may reach the gateway"),
             ("catch-all forwards", (self.GATEWAY_HANDLE + "\n    handle {\n",
-                                    self.GATEWAY_HANDLE + "\n    handle {\n        import gateway_upstream\n"),
+                                    self.GATEWAY_HANDLE + "\n    handle {\n        import gateway_upstream_regional\n"),
              "the catch-all `handle` must come last and only answer 404"),
+            ("regional site imports main gateway upstream",
+             (self.GATEWAY_HANDLE, self.GATEWAY_HANDLE.replace("gateway_upstream_regional", "gateway_upstream")),
+             "may import only gateway_upstream_regional"),
             ("regional site imports the main routes", ("    import malibu_regional_routes\n",
                                                        "    import malibu_routes\n"),
              "malibu_routes must be imported exactly once"),
@@ -2310,9 +2332,9 @@ class ProdRegionalRoutesTest(unittest.TestCase):
             ("regional hostname changed", ("sg.api.malibu.tech:8443 {", "eu.api.malibu.tech:8443 {"),
              "top-level blocks must be exactly"),
             ("origin proxy on the regional site",
-             (self.GATEWAY_HANDLE, self.GATEWAY_HANDLE.replace("import gateway_upstream",
+             (self.GATEWAY_HANDLE, self.GATEWAY_HANDLE.replace("import gateway_upstream_regional",
                                                                "reverse_proxy @@UPSTREAM_ORIGIN_URL@@ {\n        }")),
-             "may not proxy anywhere but through gateway_upstream"),
+             "may not proxy anywhere but through gateway_upstream_regional"),
             ("strict_sni_host removed", ("        strict_sni_host on\n", ""), "must set `strict_sni_host on`"),
             ("strict_sni_host off", ("strict_sni_host on", "strict_sni_host off"), "must set `strict_sni_host on`"),
             ("quote spans lines", (self.PERMISSIONS, self.PERMISSIONS.replace('payment=()"', 'payment=()')),

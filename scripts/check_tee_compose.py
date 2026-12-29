@@ -496,7 +496,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "89fa052450eac23f2cb9808de4d8a512a126d2c1761fb8d080c673c46368cddd"
+PROD_CANONICAL_SHA256 = "813464320a9ef5bd265a9e91c85d7b247075097e3bbf1a8f930b45aca9ce16e0"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -2215,6 +2215,7 @@ PROD_REGIONAL_MUST_FORWARD = (
     "/healthz", "/privacy", "/v1/videos/abc", "/v1/receipts/abc",
 )
 PROD_GATEWAY_HANDLE = [(["import", "gateway_upstream"], None)]
+PROD_REGIONAL_GATEWAY_HANDLE = [(["import", "gateway_upstream_regional"], None)]
 # The whole global options block of each prod Caddyfile, as parsed by
 # _parse_caddy_blocks. Caddy keeps the last of a repeated option, so a
 # required line alone is not enough: an added `fallback_policy ignore`
@@ -2232,12 +2233,23 @@ PROD_OPS_CADDY_GLOBAL = [
     (["grace_period", "5s"], None),
     (["servers", f":{PUBLISHED_PORT}"], [(["listener_wrappers"], [_PROXY_PROTOCOL])]),
 ]
-# The only header_up lines of (gateway_upstream), in order.
+# The only header_up lines of (gateway_upstream) and (gateway_upstream_regional), in order.
 PROD_GATEWAY_HEADER_UP = [
     ["header_up", "-X-MacProvider-Internal-Conv"],
     ["header_up", "-X-MacProvider-Internal-Conv-Cache"],
     ["header_up", "-X-MacProvider-Internal-Source"],
     ["header_up", "-X-MacProvider-Internal-Wholesale"],
+    ["header_up", "-X-Malibu-Ingress"],
+    ["header_up", "X-Forwarded-For", "{remote_host}"],
+    ["header_up", "X-Real-IP", "{remote_host}"],
+    ["header_up", "X-Forwarded-Proto", "https"],
+]
+PROD_REGIONAL_GATEWAY_HEADER_UP = [
+    ["header_up", "-X-MacProvider-Internal-Conv"],
+    ["header_up", "-X-MacProvider-Internal-Conv-Cache"],
+    ["header_up", "-X-MacProvider-Internal-Source"],
+    ["header_up", "-X-MacProvider-Internal-Wholesale"],
+    ["header_up", "X-Malibu-Ingress", "regional"],
     ["header_up", "X-Forwarded-For", "{remote_host}"],
     ["header_up", "X-Real-IP", "{remote_host}"],
     ["header_up", "X-Forwarded-Proto", "https"],
@@ -2392,10 +2404,12 @@ def _matcher_lines(tokens: list[str], children: Any) -> list[list[str]] | None:
 
 
 def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
-                            admin_matchers: dict[str, list[list[str]]]) -> list[str]:
+                            admin_matchers: dict[str, list[list[str]]],
+                            upstream_import: str = "gateway_upstream") -> list[str]:
     """One prod site's routes: named matchers, one `handle` per matcher, and a
     final catch-all `handle` that answers 404. `admin_matchers` are the only
     matchers that may name or cover a path under /admin."""
+    want_handle = [(["import", upstream_import], None)]
     errors: list[str] = []
     matchers: dict[str, list[list[str]]] = {}
     used: list[str] = []
@@ -2442,14 +2456,14 @@ def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
         for inner, inner_children in children:
             if inner[0] not in PROD_HANDLE_DIRECTIVES:
                 errors.append(f"{label}: `{inner[0]}` is not allowed inside a handle")
-            if inner[0] == "import" and inner != ["import", "gateway_upstream"]:
-                errors.append(f"{label}: a handle may only import gateway_upstream")
+            if inner[0] == "import" and inner != ["import", upstream_import]:
+                errors.append(f"{label}: a handle may only import {upstream_import}")
             if inner[0] == "reverse_proxy" and (len(inner) != 2 or inner[1] == PROD_GATEWAY_UPSTREAM
                                                 or inner_children is None):
-                errors.append(f"{label}: a handle reaches the gateway only through `import gateway_upstream`")
+                errors.append(f"{label}: a handle reaches the gateway only through `import {upstream_import}`")
             elif inner[0] == "reverse_proxy" and inner[1] != "@@UPSTREAM_ORIGIN_URL@@":
                 errors.append(f"{label}: a handle may proxy only to @@UPSTREAM_ORIGIN_URL@@ (the gateway only "
-                              f"through `import gateway_upstream`), found {inner[1]!r}")
+                              f"through `import {upstream_import}`), found {inner[1]!r}")
         to_gateway = any(inner[0] == "import" for inner, _ in children)
         if len(tokens) == 1:
             default_handles += 1
@@ -2464,8 +2478,8 @@ def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
         used.append(tokens[1])
         if tokens[1] not in matchers:
             errors.append(f"{label}: handle {tokens[1]} uses a matcher that is not defined above it")
-        if to_gateway and children != PROD_GATEWAY_HANDLE:
-            errors.append(f"{label}: handle {tokens[1]} must be exactly `import gateway_upstream`")
+        if to_gateway and children != want_handle:
+            errors.append(f"{label}: handle {tokens[1]} must be exactly `import {upstream_import}`")
     if default_handles != 1:
         errors.append(f"{label}: exactly one catch-all `handle` is required, found {default_handles}")
     for name in sorted(set(used)):
@@ -2480,9 +2494,10 @@ def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
     return errors
 
 
-def _check_prod_caddyfile(label: str, caddyfile: str, want_top: list[str]) -> tuple[dict[str, Any] | None, list[str]]:
+def _check_prod_caddyfile(label: str, caddyfile: str, want_top: list[str],
+                          allow_regional_upstream: bool = False) -> tuple[dict[str, Any] | None, list[str]]:
     """The rules both prod Caddyfiles share: allowed directives, the exact
-    top-level blocks and the one gateway upstream. Returns the top-level
+    top-level blocks and the gateway upstream(s). Returns the top-level
     blocks by name, or None when the structure is wrong."""
     try:
         tree = _parse_caddy_blocks(caddyfile)
@@ -2511,21 +2526,34 @@ def _check_prod_caddyfile(label: str, caddyfile: str, want_top: list[str]) -> tu
     if [" ".join(t) for t, _ in tree if t] != want_top or any(c is None for c in top.values()):
         errors.append(f"{label}: top-level blocks must be exactly the global options and {want_top}")
         return None, errors
-    upstream = top["(gateway_upstream)"]
-    if len(upstream) != 1 or upstream[0][0] != ["reverse_proxy", PROD_GATEWAY_UPSTREAM] or upstream[0][1] is None:
-        errors.append(f"{label}: (gateway_upstream) must hold exactly one `reverse_proxy {PROD_GATEWAY_UPSTREAM} {{...}}`")
-    else:
+    def _check_upstream_snippet(name: str, want_headers: list[list[str]]) -> list[tuple[list[str], Any]] | None:
+        upstream = top[name]
+        if len(upstream) != 1 or upstream[0][0] != ["reverse_proxy", PROD_GATEWAY_UPSTREAM] or upstream[0][1] is None:
+            errors.append(f"{label}: {name} must hold exactly one `reverse_proxy {PROD_GATEWAY_UPSTREAM} {{...}}`")
+            return None
         rp_body = upstream[0][1]
         for header in ("X-Forwarded-For", "X-Real-IP"):
             if [t for t, _ in rp_body if t[:2] == ["header_up", header]] != [["header_up", header, "{remote_host}"]]:
-                errors.append(f"{label}: (gateway_upstream) must contain exactly `header_up {header} {{remote_host}}`")
+                errors.append(f"{label}: {name} must contain exactly `header_up {header} {{remote_host}}`")
         # Header names are case-insensitive and header_up takes +/- prefixes
         # and replace forms, so pin the whole header_up set, not single names.
-        if [t for t, _ in rp_body if t[:1] == ["header_up"]] != PROD_GATEWAY_HEADER_UP:
-            errors.append(f"{label}: (gateway_upstream) header_up lines must be exactly {PROD_GATEWAY_HEADER_UP}")
+        if [t for t, _ in rp_body if t[:1] == ["header_up"]] != want_headers:
+            errors.append(f"{label}: {name} header_up lines must be exactly {want_headers}")
+        return rp_body
+
+    main_rp = _check_upstream_snippet("(gateway_upstream)", PROD_GATEWAY_HEADER_UP)
+    want_proxy_count = 2 if allow_regional_upstream else 1
+    if allow_regional_upstream:
+        reg_rp = _check_upstream_snippet("(gateway_upstream_regional)", PROD_REGIONAL_GATEWAY_HEADER_UP)
+        if main_rp is not None and reg_rp is not None:
+            main_non_hdr = [item for item in main_rp if item[0][:1] != ["header_up"]]
+            reg_non_hdr = [item for item in reg_rp if item[0][:1] != ["header_up"]]
+            if main_non_hdr != reg_non_hdr:
+                errors.append(f"{label}: (gateway_upstream_regional) must match (gateway_upstream) outside header_up")
     gateway_proxies = [t for t, _ in _walk(tree) if t[:1] == ["reverse_proxy"] and PROD_GATEWAY_UPSTREAM in t]
-    if len(gateway_proxies) != 1:
-        errors.append(f"{label}: the gateway upstream must appear once, in (gateway_upstream); found {len(gateway_proxies)}")
+    if len(gateway_proxies) != want_proxy_count:
+        which = "in (gateway_upstream) and (gateway_upstream_regional)" if allow_regional_upstream else "in (gateway_upstream)"
+        errors.append(f"{label}: the gateway upstream must appear {want_proxy_count} time(s), {which}; found {len(gateway_proxies)}")
     return top, errors
 
 
@@ -2566,20 +2594,21 @@ def _route_path(body: list[tuple[list[str], Any]], path: str, method: str = "GET
 
 def check_prod_regional_routes(label: str, routes: list[tuple[list[str], Any]]) -> list[str]:
     """The regional site's routes: only the @regional_gateway allowlist
-    reaches the gateway, everything else is the 404 catch-all."""
-    errors = _check_prod_route_block(label, routes, {})
+    reaches the gateway (via gateway_upstream_regional), everything else is
+    the 404 catch-all."""
+    errors = _check_prod_route_block(label, routes, {}, upstream_import="gateway_upstream_regional")
     named = {t[0]: _matcher_lines(t, c) for t, c in routes if t and t[0].startswith("@")}
     if named.get("@regional_gateway") != [["path", *PROD_REGIONAL_GATEWAY_PATHS]]:
         errors.append(f"{label}: @regional_gateway must be exactly `path {' '.join(PROD_REGIONAL_GATEWAY_PATHS)}`")
     if set(named) - {"@regional_gateway", "@models_list"}:
         errors.append(f"{label}: only @models_list and @regional_gateway may be defined, found {sorted(named)}")
-    to_gateway = [t[1:] for t, c in routes if t[:1] == ["handle"] and c == PROD_GATEWAY_HANDLE]
+    to_gateway = [t[1:] for t, c in routes if t[:1] == ["handle"] and c == PROD_REGIONAL_GATEWAY_HANDLE]
     if to_gateway != [["@regional_gateway"]]:
         errors.append(f"{label}: only @regional_gateway may reach the gateway, found {to_gateway}")
     if any(t[:1] == ["reverse_proxy"] for t, _ in _walk(routes)):
-        errors.append(f"{label}: the regional site may not proxy anywhere but through gateway_upstream")
-    if any(t[:1] == ["import"] and t != ["import", "gateway_upstream"] for t, _ in _walk(routes)):
-        errors.append(f"{label}: the regional site may import only gateway_upstream")
+        errors.append(f"{label}: the regional site may not proxy anywhere but through gateway_upstream_regional")
+    if any(t[:1] == ["import"] and t != ["import", "gateway_upstream_regional"] for t, _ in _walk(routes)):
+        errors.append(f"{label}: the regional site may import only gateway_upstream_regional")
     handles = [t[1] if len(t) > 1 else "" for t, _ in routes if t[:1] == ["handle"]]
     if handles != ["@regional_gateway", ""]:
         errors.append(f"{label}: handles must be exactly @regional_gateway, then the 404 catch-all")
@@ -2618,8 +2647,12 @@ def check_prod_caddy_routes(caddyfile: str, ops_caddyfile: str) -> list[str]:
     ops_label = "docker-compose.prod.yaml: ops Caddyfile"
     tls_site = f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT}"
     instance_site = f"http://:{PUBLISHED_PORT}"
-    top, errors = _check_prod_caddyfile(label, caddyfile, ["(gateway_upstream)", "(malibu_routes)", tls_site,
-                                                           "(malibu_regional_routes)", PROD_REGIONAL_SITE])
+    top, errors = _check_prod_caddyfile(
+        label, caddyfile,
+        ["(gateway_upstream)", "(gateway_upstream_regional)", "(malibu_routes)", tls_site,
+         "(malibu_regional_routes)", PROD_REGIONAL_SITE],
+        allow_regional_upstream=True,
+    )
     ops_top, ops_errors = _check_prod_caddyfile(ops_label, ops_caddyfile, ["(gateway_upstream)", instance_site])
     errors += ops_errors
     if not _strict_sni_host_on(caddyfile):

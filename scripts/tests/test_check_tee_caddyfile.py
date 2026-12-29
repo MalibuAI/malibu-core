@@ -66,6 +66,9 @@ class CheckTeeCaddyfileTest(unittest.TestCase):
         self.assertIn("sg.api.malibu.tech:8443 {", prod)
         self.assertIn("import malibu_regional_routes", prod)
         self.assertIn("import gateway_upstream", prod)
+        self.assertIn("import gateway_upstream_regional", prod)
+        self.assertIn("header_up -X-Malibu-Ingress", prod)
+        self.assertIn("header_up X-Malibu-Ingress regional", prod)
 
     def test_unknown_placeholder_is_refused(self) -> None:
         with self.assertRaises(ctf.CheckError):
@@ -160,8 +163,16 @@ class CheckTeeCaddyfileTest(unittest.TestCase):
             ("bare gateway proxy in error routes", lambda d: server(d).update(errors={"routes": [{"handle": [
                 {"handler": "reverse_proxy", "upstreams": [{"dial": ctf.PROD_GATEWAY_UPSTREAM}]}]}]}),
              "X-Real-IP and X-Forwarded-For"),
+            ("main site sets X-Malibu-Ingress", lambda d: gateway_proxies(d)[0]["headers"]["request"]["set"].update(
+                {"X-Malibu-Ingress": ["regional"]}), "X-Malibu-Ingress stripped"),
+            ("main site stops stripping X-Malibu-Ingress", lambda d: gateway_proxies(d)[0]["headers"]["request"]["delete"].remove(
+                "X-Malibu-Ingress"), "X-Malibu-Ingress stripped"),
+            ("regional site drops X-Malibu-Ingress", lambda d: gateway_proxies(d)[-1]["headers"]["request"]["set"].pop(
+                "X-Malibu-Ingress"), "X-Malibu-Ingress=regional"),
+            ("regional site sets wrong X-Malibu-Ingress", lambda d: gateway_proxies(d)[-1]["headers"]["request"]["set"].update(
+                {"X-Malibu-Ingress": ["other"]}), "X-Malibu-Ingress=regional"),
             ("client X-Forwarded-For passed", lambda d: gateway_proxies(d)[-1]["headers"]["request"]["set"]
-             .update({"X-Forwarded-For": ["{http.request.header.X-Forwarded-For}"]}), "X-Real-IP and X-Forwarded-For"),
+             .update({"X-Forwarded-For": ["{http.request.header.X-Forwarded-For}"]}), "X-Malibu-Ingress=regional"),
             ("internal header kept", lambda d: gateway_proxies(d)[0]["headers"]["request"]["delete"].pop(),
              "X-Real-IP and X-Forwarded-For"),
             ("regional allowlist widened", widen, "not exactly the PROD_REGIONAL_GATEWAY_PATHS"),
@@ -186,14 +197,20 @@ class CheckTeeCaddyfileTest(unittest.TestCase):
         self.assertTrue(ctf.check_adapted_prod("not json"))
 
     def test_adapted_content_rules(self) -> None:
-        for path in (ADAPTED_PROD, ADAPTED_OPS):
-            self.assertEqual(ctf.check_adapted_content(path.read_text(encoding="utf-8"), path.name), [])
+        self.assertEqual(ctf.check_adapted_content(ADAPTED_PROD.read_text(encoding="utf-8"), ADAPTED_PROD.name, allow_regional_proxy=True), [])
+        self.assertEqual(ctf.check_adapted_content(ADAPTED_OPS.read_text(encoding="utf-8"), ADAPTED_OPS.name, allow_regional_proxy=False), [])
+        # ops Caddyfile must reject the regional proxy header even if structurally valid.
+        ops_with_reg = json.loads(ADAPTED_OPS.read_text(encoding="utf-8"))
+        for h in ctf._handlers(ops_with_reg):
+            if h.get("handler") == "reverse_proxy":
+                h["headers"]["request"] = ctf.REGIONAL_GATEWAY_REQUEST_HEADERS
+        self.assertTrue(ctf.check_adapted_content(json.dumps(ops_with_reg), ADAPTED_OPS.name, allow_regional_proxy=False))
         base = json.loads(ADAPTED_PROD.read_text(encoding="utf-8"))
 
         def mutate(fn):
             doc = json.loads(json.dumps(base))
             fn(doc)
-            return ctf.check_adapted_content(json.dumps(doc), "prod")
+            return ctf.check_adapted_content(json.dumps(doc), "prod", allow_regional_proxy=True)
 
         def srv(doc):
             return doc["apps"]["http"]["servers"]["srv0"]

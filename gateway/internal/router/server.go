@@ -964,14 +964,14 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			defer func() { releaseHeldBody(held) }()
 		}
 		for fenced {
-			answer := s.awaitSwitch(w, r)
+			answer, switchKey := s.awaitSwitch(w, r)
 			held = heldBodyOf(r)
 			switch answer {
 			case switchServe:
 				scrubbed.bodyRead = held != nil && held.rest == nil
 				leaveFence, fenced = s.enterReplicationFence(r)
 			case switchForward:
-				s.forwardToPeer(direct, r)
+				s.forwardToPeer(direct, r, switchKey)
 				return
 			case switchGone:
 				return
@@ -1331,13 +1331,9 @@ func (s *Server) writeStalePublicModels(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start time.Time) {
 	if s.publicStatsLimits != nil {
-		ip := s.clientIP(r)
-		if ip == "" {
-			ip = "unknown"
-		}
-		decision := s.publicStatsLimits.allow(ip+"|/v1/models", start)
+		decision := s.publicReadRateDecision(r, "/v1/models", "", start)
 		if !decision.Admitted {
-			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, decision.RetryAfterSeconds)))
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limited", "Too many models discovery requests")
 			return
 		}

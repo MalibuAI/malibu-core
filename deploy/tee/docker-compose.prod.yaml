@@ -427,6 +427,27 @@ x-malibu-templates:
             header_up -X-MacProvider-Internal-Conv-Cache
             header_up -X-MacProvider-Internal-Source
             header_up -X-MacProvider-Internal-Wholesale
+            header_up -X-Malibu-Ingress
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+            transport http {
+                read_timeout 1000s
+                write_timeout 1000s
+                keepalive 90s
+                keepalive_idle_conns_per_host 512
+            }
+        }
+    }
+
+    (gateway_upstream_regional) {
+        reverse_proxy 172.30.250.3:9443 {
+            flush_interval -1
+            header_up -X-MacProvider-Internal-Conv
+            header_up -X-MacProvider-Internal-Conv-Cache
+            header_up -X-MacProvider-Internal-Source
+            header_up -X-MacProvider-Internal-Wholesale
+            header_up X-Malibu-Ingress regional
             header_up X-Forwarded-For {remote_host}
             header_up X-Real-IP {remote_host}
             header_up X-Forwarded-Proto https
@@ -597,7 +618,7 @@ x-malibu-templates:
             path /v1/chat/completions /v1/messages /v1/messages/count_tokens /v1/responses /v1/audio/speech /v1/audio/transcriptions /v1/images/generations /v1/images/edits /v1/videos /v1/videos/* /v1/realtime /v1/swarm/completions /v1/swarm/batch/completions /v1/models /v1/balance /v1/usage /v1/activity /v1/receipts/* /v1/media/charges /v1/ehbp/keys /v1/ehbp/attestation /v1/ehbp/upstream-evidence/* /v1/.well-known/hpke-keys /.well-known/hpke-keys /healthz /privacy
         }
         handle @regional_gateway {
-            import gateway_upstream
+            import gateway_upstream_regional
         }
 
         handle {
@@ -640,6 +661,7 @@ x-malibu-templates:
             header_up -X-MacProvider-Internal-Conv-Cache
             header_up -X-MacProvider-Internal-Source
             header_up -X-MacProvider-Internal-Wholesale
+            header_up -X-Malibu-Ingress
             header_up X-Forwarded-For {remote_host}
             header_up X-Real-IP {remote_host}
             header_up X-Forwarded-Proto https

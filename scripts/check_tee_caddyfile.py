@@ -87,15 +87,33 @@ ORIGIN_REQUEST_HEADERS = {"set": {"Host": ["{http.reverse_proxy.upstream.hostpor
                                   "X-Forwarded-Proto": ["https"], "X-Real-Ip": REMOTE_HOST}}
 # The exact request-header ops of every proxy to the gateway: no add,
 # replace or other op may touch them, so the client IP always comes from
-# the connection.
+# the connection, main and ops strip X-Malibu-Ingress, and the regional site
+# always overwrites X-Malibu-Ingress with "regional".
+_INTERNAL_DELETE_HEADERS = [
+    "X-MacProvider-Internal-Conv", "X-MacProvider-Internal-Conv-Cache",
+    "X-MacProvider-Internal-Source", "X-MacProvider-Internal-Wholesale",
+]
 GATEWAY_REQUEST_HEADERS = {
-    "delete": ["X-MacProvider-Internal-Conv", "X-MacProvider-Internal-Conv-Cache",
-               "X-MacProvider-Internal-Source", "X-MacProvider-Internal-Wholesale"],
+    "delete": [*_INTERNAL_DELETE_HEADERS, "X-Malibu-Ingress"],
     "set": {"X-Forwarded-For": REMOTE_HOST, "X-Forwarded-Proto": ["https"], "X-Real-Ip": REMOTE_HOST},
 }
-# The whole adapted (gateway_upstream) handler, the same in both prod files.
+REGIONAL_GATEWAY_REQUEST_HEADERS = {
+    "delete": list(_INTERNAL_DELETE_HEADERS),
+    "set": {
+        "X-Forwarded-For": REMOTE_HOST, "X-Forwarded-Proto": ["https"],
+        "X-Malibu-Ingress": ["regional"], "X-Real-Ip": REMOTE_HOST,
+    },
+}
+# The whole adapted (gateway_upstream) handler (main and ops) and
+# (gateway_upstream_regional) handler (regional site only).
 GATEWAY_PROXY = {
     "flush_interval": -1, "handler": "reverse_proxy", "headers": {"request": GATEWAY_REQUEST_HEADERS},
+    "transport": {"keep_alive": {"idle_timeout": 90_000_000_000, "max_idle_conns_per_host": 512}, "protocol": "http",
+                  "read_timeout": 1_000_000_000_000, "write_timeout": 1_000_000_000_000},
+    "upstreams": [{"dial": PROD_GATEWAY_UPSTREAM}],
+}
+REGIONAL_GATEWAY_PROXY = {
+    "flush_interval": -1, "handler": "reverse_proxy", "headers": {"request": REGIONAL_GATEWAY_REQUEST_HEADERS},
     "transport": {"keep_alive": {"idle_timeout": 90_000_000_000, "max_idle_conns_per_host": 512}, "protocol": "http",
                   "read_timeout": 1_000_000_000_000, "write_timeout": 1_000_000_000_000},
     "upstreams": [{"dial": PROD_GATEWAY_UPSTREAM}],
@@ -211,7 +229,7 @@ def _handlers(node):
             yield from _handlers(v)
 
 
-def check_adapted_content(adapted: str, label: str) -> list[str]:
+def check_adapted_content(adapted: str, label: str, allow_regional_proxy: bool = False) -> list[str]:
     """What any adapted prod Caddyfile (public or ops) may contain beyond its
     routes: no placeholder but ALLOWED_PLACEHOLDERS, admin off, only the http
     and tls apps, logs only to discard and never with credentials, only the
@@ -254,7 +272,8 @@ def check_adapted_content(adapted: str, label: str) -> list[str]:
         elif kind == "reverse_proxy":
             dials = [u.get("dial") for u in h.get("upstreams") or []]
             if dials == [PROD_GATEWAY_UPSTREAM]:
-                if h != GATEWAY_PROXY:
+                allowed_proxies = (GATEWAY_PROXY, REGIONAL_GATEWAY_PROXY) if allow_regional_proxy else (GATEWAY_PROXY,)
+                if h not in allowed_proxies:
                     errors.append(f"{label}: an adapted gateway proxy must be exactly the committed gateway_upstream")
             elif dials == [origin_dial]:
                 t = h.get("transport") or {}
@@ -306,13 +325,19 @@ def check_adapted_prod(adapted: str, label: str = PROD_COMPOSE_NAME) -> list[str
         if dials not in ([PROD_GATEWAY_UPSTREAM], [origin_dial]) or handler.get("dynamic_upstreams"):
             errors.append(f"{label}: an adapted proxy dials {dials!r}; only {PROD_GATEWAY_UPSTREAM} or the origin "
                           "are allowed")
-    for handler, _ in _proxies(doc):
+    for handler, chain in _proxies(doc):
         upstreams = [u.get("dial") for u in handler.get("upstreams") or []]
         if upstreams != [PROD_GATEWAY_UPSTREAM]:
             continue
-        if (handler.get("headers") or {}) != {"request": GATEWAY_REQUEST_HEADERS}:
-            errors.append(f"{label}: an adapted gateway proxy's request headers must be exactly "
-                          f"{GATEWAY_REQUEST_HEADERS} (X-Real-IP and X-Forwarded-For from the connection)")
+        is_regional = any(m == [{"host": [regional_host]}] for m in chain)
+        if is_regional:
+            if (handler.get("headers") or {}) != {"request": REGIONAL_GATEWAY_REQUEST_HEADERS}:
+                errors.append(f"{label}: an adapted regional gateway proxy's request headers must be exactly "
+                              f"{REGIONAL_GATEWAY_REQUEST_HEADERS} (X-Malibu-Ingress=regional and client IP from connection)")
+        else:
+            if (handler.get("headers") or {}) != {"request": GATEWAY_REQUEST_HEADERS}:
+                errors.append(f"{label}: an adapted gateway proxy's request headers must be exactly "
+                              f"{GATEWAY_REQUEST_HEADERS} (X-Real-IP and X-Forwarded-For from the connection, X-Malibu-Ingress stripped)")
     want_tls = {"automation": {"policies": [{
         "subjects": [PLACEHOLDERS["@@TLS_DOMAIN@@"], regional_host],
         "issuers": [{"challenges": {"http": {"disabled": True}, "tls-alpn": {"alternate_port": PROD_HTTPS_INTERNAL_PORT}},
@@ -393,8 +418,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         print(f"check_tee_caddyfile: {name}: parsed by {image.split('@', 1)[0]}")
         prod_file = name.startswith(PROD_COMPOSE_NAME) or PROD_REGIONAL_SITE in text
-        errs = check_adapted_content(adapted, name) if prod_file else []
-        if name == PROD_COMPOSE_NAME or PROD_REGIONAL_SITE in text:
+        is_public_prod = name == PROD_COMPOSE_NAME or PROD_REGIONAL_SITE in text
+        errs = check_adapted_content(adapted, name, allow_regional_proxy=is_public_prod) if prod_file else []
+        if is_public_prod:
             errs += check_adapted_prod(adapted, name)
         if errs:
             for err in errs:

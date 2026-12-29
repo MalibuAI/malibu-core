@@ -1029,14 +1029,35 @@ from its TLS SNI gets 421 and cannot reach the main site's routes through a
 regional session. config-init refuses a `TLS_DOMAIN` equal to the regional
 hostname.
 
-Limits that count per client IP and remain on allowed paths are shared by
-every buyer on the regional site: the public-read limit on
-`/v1/ehbp/attestation`, `/v1/ehbp/upstream-evidence/*` and `/v1/models`
-without a key, and the per-client bounds while the primary switches. One
-client can use up the attestation limit for all of them, so a regional
-client that gets 429 from `/v1/ehbp/attestation` should fall back to the main
-hostname, and the regional hostname is not offered as the default for sealed
-clients until the gateway can tell regional buyers apart.
+Caddy strips `X-Malibu-Ingress` on the main and ops sites
+(`header_up -X-Malibu-Ingress`) and sets `X-Malibu-Ingress: regional` on the
+regional site (`header_up X-Malibu-Ingress regional`). The gateway trusts that
+header only from a configured trusted proxy peer (`proxy.trusted_cidrs`) and
+only for the exact single value `regional`.
+
+For trusted regional requests, the gateway separates buyers instead of sharing
+one IP bucket:
+
+- Authenticated regional requests to `/v1/ehbp/attestation` and
+  `/v1/ehbp/upstream-evidence/*` bucket rate limits by verified API key ID
+  (unverified, invalid or revoked bearer tokens fall back to the shared keyless
+  regional bucket). Authenticated `/v1/models` requests already bypass the
+  public-read limiter.
+- Keyless regional `/v1/ehbp/attestation` and `/v1/models` requests use a
+  dedicated higher bounded keyless regional budget (600 RPM, backed by the
+  in-memory caches) and still return `429` with an integer `Retry-After`.
+- During a primary switch (`switch_hold.go`), authenticated regional requests
+  bucket per-client held/forwarded/body caps by verified account ID (falling
+  back to key ID), while keyless and unauthenticated regional requests share a
+  smaller bounded keyless regional cap so they cannot starve authenticated
+  buyers or exhaust the global caps.
+- SDKs keep using their already-cached verified attestation key when
+  `/v1/ehbp/attestation` returns `429` and honor `Retry-After` (clamped to a
+  safe bounded delay); on cold start without a cached key they perform bounded
+  retries honoring `Retry-After`.
+
+The regional hostname stays non-default for sealed clients until the gateway
+release carrying this change is deployed and verified live.
 
 Before the gateway deploy that first serves the hostname:
 

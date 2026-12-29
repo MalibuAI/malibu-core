@@ -171,7 +171,8 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 	}
 	// The bundle identifies the backend platform; only API-key holders (the
 	// buyers who received a digest) may fetch it.
-	if _, ok := s.requireBearer(w, r); !ok {
+	validation, ok := s.requireBearer(w, r)
+	if !ok {
 		return
 	}
 	digestStr := strings.TrimPrefix(r.URL.Path, upstreamEvidencePathPrefix)
@@ -181,13 +182,9 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if s.publicStatsLimits != nil {
-		ip := s.clientIP(r)
-		if ip == "" {
-			ip = "unknown"
-		}
-		decision := s.publicStatsLimits.allow(ip+"|"+upstreamEvidencePathPrefix, s.now())
+		decision := s.publicReadRateDecision(r, upstreamEvidencePathPrefix, validation.KeyID, s.now())
 		if !decision.Admitted {
-			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, decision.RetryAfterSeconds)))
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many evidence requests")
 			return
 		}

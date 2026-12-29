@@ -245,16 +245,18 @@ func holdable(r *http.Request) bool {
 }
 
 // awaitSwitch decides about a request that met the fence. With switchForward
-// the caller owns one forward and must call leaveForward.
-func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswer {
+// the caller owns one forward on the returned client key and must pass it to
+// forwardToPeer (which calls leaveForward with that exact key).
+func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) (switchAnswer, string) {
 	if s.replicationFence.hooks.Peer == nil || !holdable(r) {
-		return switchRefuse
+		return switchRefuse, ""
 	}
 	h := &s.switchHold
 	key := s.switchClientKey(r)
+	maxHeld, maxForwards, _ := switchClientLimits(key)
 	h.mu.Lock()
 	placed, until := false, time.Time{}
-	leave := func(a switchAnswer) switchAnswer { // called with h.mu
+	leave := func(a switchAnswer) (switchAnswer, string) { // called with h.mu
 		if placed {
 			h.held--
 			h.clientLocked(key).held--
@@ -264,7 +266,7 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		}
 		h.dropLocked(key)
 		h.mu.Unlock()
-		return a
+		return a, key
 	}
 	for {
 		if s.replicationFence.open() && !(placed && h.confirming) {
@@ -272,7 +274,7 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		}
 		if h.forwarding {
 			c := h.clientLocked(key)
-			if h.closing || h.forwards >= switchForwardMax || c.forwards >= switchClientMaxForwards {
+			if h.closing || h.forwards >= switchForwardMax || c.forwards >= maxForwards {
 				return leave(switchRefuse)
 			}
 			c.forwards++
@@ -289,7 +291,7 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		}
 		if !placed {
 			c := h.clientLocked(key)
-			if h.held >= switchHoldMaxRequests || c.held >= switchClientMaxHeld || headerBytes(r) > switchHoldMaxHeader {
+			if h.held >= switchHoldMaxRequests || c.held >= maxHeld || headerBytes(r) > switchHoldMaxHeader {
 				return leave(switchRefuse)
 			}
 			placed = true
@@ -309,9 +311,9 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 				until = limit
 			}
 			if err != nil {
-				a := leave(switchGone)
+				a, k := leave(switchGone)
 				s.writeHeldBodyError(w, r, err)
-				return a
+				return a, k
 			}
 			continue
 		}
@@ -329,15 +331,31 @@ func (s *Server) awaitSwitch(w http.ResponseWriter, r *http.Request) switchAnswe
 		h.mu.Lock()
 		if gone {
 			// It may still read, after it closed only its own side.
-			a := leave(switchGone)
+			a, k := leave(switchGone)
 			s.writeReplicationFenced(w, r)
-			return a
+			return a, k
 		}
 	}
 }
 
 // switchClientKey is the client that the bounds for one client count.
-func (s *Server) switchClientKey(r *http.Request) string { return signupIPKey(s.clientIP(r)) }
+// On trusted regional ingress, authenticated buyer API keys are bucketed by
+// verified account ID (falling back to key ID), while keyless/unauthenticated
+// regional requests share one smaller bounded regional bucket.
+func (s *Server) switchClientKey(r *http.Request) string {
+	if s.isTrustedRegionalIngress(r) {
+		if v, ok := s.resolveVerifiedRegionalKey(r); ok {
+			if v.AccountID != "" {
+				return "regional\x00acct\x00" + v.AccountID
+			}
+			if v.KeyID != "" {
+				return "regional\x00key\x00" + v.KeyID
+			}
+		}
+		return switchRegionalKeylessClientKey
+	}
+	return signupIPKey(s.clientIP(r))
+}
 
 func headerBytes(r *http.Request) int {
 	n := len(r.RequestURI) + len(r.Host)
@@ -482,8 +500,9 @@ func (b *heldBody) fill(r *http.Request, goesOn func() bool) error {
 func (b *heldBody) reserve(n int64) bool {
 	b.hold.mu.Lock()
 	defer b.hold.mu.Unlock()
+	_, _, maxBodies := switchClientLimits(b.key)
 	c := b.hold.clientLocked(b.key)
-	if b.hold.bytes+n > switchHoldMaxBodies || c.bytes+n > switchClientMaxBodies {
+	if b.hold.bytes+n > switchHoldMaxBodies || c.bytes+n > maxBodies {
 		return false
 	}
 	b.hold.bytes += n
@@ -581,8 +600,8 @@ func (s *Server) anthropicRoute(r *http.Request) bool {
 // forwardToPeer sends a request that this gateway never began to process to
 // the new primary, and streams the answer back. w is the plain writer: the
 // peer has already applied this gateway's response rules.
-func (s *Server) forwardToPeer(w http.ResponseWriter, r *http.Request) {
-	defer s.leaveForward(s.switchClientKey(r))
+func (s *Server) forwardToPeer(w http.ResponseWriter, r *http.Request, clientKey string) {
+	defer s.leaveForward(clientKey)
 	peer := s.replicationFence.hooks.Peer
 	clientIP := s.clientIP(r)
 	body := &clientBody{ReadCloser: r.Body}
@@ -803,6 +822,7 @@ func (s *Server) PeerForwardHandler(buyers http.Handler, open func() bool) http.
 			return
 		}
 		r.Header.Del(PeerClientIPHeader)
+		r.Header.Del(malibuIngressHeader)
 		r.Header.Set("X-Real-IP", clientIP)
 		r.Header.Set("X-Forwarded-For", clientIP)
 		r.Header.Set("X-Forwarded-Proto", "https")

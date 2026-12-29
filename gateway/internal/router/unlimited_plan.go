@@ -123,6 +123,12 @@ const (
 	// immediately with 503, routed_offline_admit.go sets offline=1 (excluded
 	// from the 25m reaper), and media routes use media_holds.
 	unlimitedMaxRequestBudget = 20 * time.Minute
+)
+
+const (
+	// unlimitedPacedHTTPMessageBase is used where PAYG overflow is never
+	// requested (such as EHBP).
+	unlimitedPacedHTTPMessageBase     = "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)"
 	unlimitedPacedHTTPMessageDefault  = "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait), or enable PAYG overflow at https://malibu.tech/console/unlimited to run immediately on credit balance."
 	unlimitedPacedHTTPMessageDeclined = "Unlimited Plan slow lane is pacing requests and your PAYG credit balance could not cover overflow; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait) or top up credits at https://malibu.tech/console/balance."
 	// unlimitedPacedSSEMessage is emitted on post-200 inline SSE

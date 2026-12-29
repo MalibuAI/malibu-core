@@ -977,26 +977,52 @@ func TestUnlimitedPacedMessagesPreservedAcrossAdaptersAndSanitizer(t *testing.T)
 			msgAdapter := newAnthropicMessagesAdapter(msgRec, "req-msg", func() time.Time { return now })
 			rawHTTP(msgAdapter)
 			msgAdapter.finish()
+			var msgEnv struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(msgRec.Body.Bytes(), &msgEnv); err != nil {
+				t.Fatalf("messages 429 unmarshal failed: %v body=%s", err, msgRec.Body.String())
+			}
 			if msgRec.Code != http.StatusTooManyRequests ||
 				msgRec.Header().Get("Retry-After") != "60" ||
 				msgRec.Header().Get(shouldRetryHeader) != "true" ||
 				msgRec.Header().Get(unlimitedNextAdmitHeader) != "2026-12-25T15:01:30Z" ||
-				!strings.Contains(msgRec.Body.String(), tc.wantHTTP) {
-				t.Fatalf("messages 429 mismatch: code=%d hdr=%v body=%s", msgRec.Code, msgRec.Header(), msgRec.Body.String())
+				msgEnv.Error.Message != tc.wantHTTP {
+				t.Fatalf("messages 429 mismatch: code=%d hdr=%v msg=%q want=%q body=%s", msgRec.Code, msgRec.Header(), msgEnv.Error.Message, tc.wantHTTP, msgRec.Body.String())
 			}
 
 			respRec := httptest.NewRecorder()
 			respAdapter := newResponsesAdapter(respRec, "req-resp", func() time.Time { return now })
 			rawHTTP(respAdapter)
 			respAdapter.finish()
+			var respEnv struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(respRec.Body.Bytes(), &respEnv); err != nil {
+				t.Fatalf("responses 429 unmarshal failed: %v body=%s", err, respRec.Body.String())
+			}
 			if respRec.Code != http.StatusTooManyRequests ||
 				respRec.Header().Get("Retry-After") != "60" ||
 				respRec.Header().Get(shouldRetryHeader) != "true" ||
 				respRec.Header().Get(unlimitedNextAdmitHeader) != "2026-12-25T15:01:30Z" ||
-				!strings.Contains(respRec.Body.String(), tc.wantHTTP) {
-				t.Fatalf("responses 429 mismatch: code=%d hdr=%v body=%s", respRec.Code, respRec.Header(), respRec.Body.String())
+				respEnv.Error.Message != tc.wantHTTP {
+				t.Fatalf("responses 429 mismatch: code=%d hdr=%v msg=%q want=%q body=%s", respRec.Code, respRec.Header(), respEnv.Error.Message, tc.wantHTTP, respRec.Body.String())
 			}
 		})
+	}
+
+	if strings.Contains(unlimitedPacedHTTPMessageBase, "PAYG") || strings.Contains(unlimitedPacedHTTPMessageBase, "https://") {
+		t.Fatalf("base (EHBP) paced message must not promise PAYG overflow: %q", unlimitedPacedHTTPMessageBase)
+	}
+	if !strings.Contains(unlimitedPacedHTTPMessageBase, "Retry-After") || !strings.Contains(unlimitedPacedHTTPMessageBase, "X-Malibu-Next-Admit-At") {
+		t.Fatalf("base (EHBP) paced message must reference Retry-After and X-Malibu-Next-Admit-At: %q", unlimitedPacedHTTPMessageBase)
+	}
+	if !isSafeUpstreamErrorMessage(unlimitedPacedHTTPMessageBase) {
+		t.Fatalf("base (EHBP) paced message failed sanitizer safety check: %q", unlimitedPacedHTTPMessageBase)
 	}
 }
 

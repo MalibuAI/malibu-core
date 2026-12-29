@@ -17,6 +17,7 @@ type dbReplicaStatus struct {
 	VerifiedAt       time.Time
 	LastPassDuration time.Duration
 	Stopped          bool
+	Retired          bool
 	LastError        string
 }
 
@@ -63,11 +64,28 @@ func (s *standbyStatus) recordDBPass(name string, verified bool, dur time.Durati
 	}
 	st.LastPassDuration = dur
 	st.Stopped = stopped
+	st.Retired = false
 	st.LastError = errCode
 	if errCode == "" && verified {
 		st.Verified = true
 		st.VerifiedAt = time.Now().UTC()
 	}
+}
+
+func (s *standbyStatus) recordDBRetired(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.dbs[name]
+	if !ok {
+		st = &dbReplicaStatus{}
+		s.dbs[name] = st
+	}
+	st.Verified = false
+	st.VerifiedAt = time.Time{}
+	st.LastPassDuration = 0
+	st.Stopped = false
+	st.Retired = true
+	st.LastError = "retired"
 }
 
 func (s *standbyStatus) recordCertPass(files int, verified bool, dur time.Duration, errCode string) {
@@ -107,6 +125,7 @@ type readyzDBPayload struct {
 	LagSeconds           *float64 `json:"lag_seconds"`
 	LastPassDurationSecs float64  `json:"last_pass_duration_seconds"`
 	Stopped              bool     `json:"stopped"`
+	Retired              bool     `json:"retired,omitempty"`
 	LastError            string   `json:"last_error,omitempty"`
 }
 
@@ -153,6 +172,7 @@ func (s *standbyStatus) readyzPayload(now time.Time) standbyReadyzResponse {
 			Verified:             st.Verified,
 			LastPassDurationSecs: st.LastPassDuration.Seconds(),
 			Stopped:              st.Stopped,
+			Retired:              st.Retired,
 			LastError:            st.LastError,
 		}
 		if !st.VerifiedAt.IsZero() {
@@ -218,6 +238,8 @@ func (s *standbyStatus) prometheus(now time.Time) string {
 	b.WriteString("# TYPE gateway_replication_last_pass_duration_seconds gauge\n")
 	b.WriteString("# HELP gateway_replication_stopped Whether following this database stopped awaiting operator action (1 = stopped).\n")
 	b.WriteString("# TYPE gateway_replication_stopped gauge\n")
+	b.WriteString("# HELP gateway_replication_retired Whether this database is explicitly retired on the primary (1 = retired).\n")
+	b.WriteString("# TYPE gateway_replication_retired gauge\n")
 	for _, name := range s.sortedDBNamesLocked() {
 		st := s.dbs[name]
 		fmt.Fprintf(&b, "gateway_replication_verified{db=%q} %d\n", name, boolGauge(st.Verified))
@@ -230,6 +252,7 @@ func (s *standbyStatus) prometheus(now time.Time) string {
 		}
 		fmt.Fprintf(&b, "gateway_replication_last_pass_duration_seconds{db=%q} %.3f\n", name, st.LastPassDuration.Seconds())
 		fmt.Fprintf(&b, "gateway_replication_stopped{db=%q} %d\n", name, boolGauge(st.Stopped))
+		fmt.Fprintf(&b, "gateway_replication_retired{db=%q} %d\n", name, boolGauge(st.Retired))
 	}
 	if s.certs.Enabled {
 		b.WriteString("# HELP gateway_replication_certs_verified Whether replicated TLS certificates verified against the primary bundle (1 = yes, 0 = no).\n")

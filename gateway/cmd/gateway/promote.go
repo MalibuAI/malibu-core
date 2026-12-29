@@ -232,35 +232,25 @@ func fetchAndVerifyFencedManifest(
 		fmt.Fprintf(stderr, "sync-final refused (%s): primary still has %d pending/unhealthy settlement journal effects\n", phase, manifest.JournalPending)
 		return manifest, false
 	}
-	if err := validateRetireList(standbyRetire, names); err != nil {
-		fmt.Fprintf(stderr, "sync-final refused (%s): invalid standby retire list: %v\n", phase, err)
+	if _, errCode := validateRetireManifest(manifest, names, standbyRetire); errCode != "" {
+		fmt.Fprintf(stderr, "sync-final refused (%s): invalid manifest or retire configuration (%s)\n", phase, errCode)
 		return manifest, false
-	}
-	if err := validateRetireList(manifest.Retired, manifest.Configured); err != nil {
-		fmt.Fprintf(stderr, "sync-final refused (%s): primary manifest has invalid retired list: %v\n", phase, err)
-		return manifest, false
-	}
-	for _, name := range manifest.Retired {
-		if slices.Contains(manifest.Databases, name) {
-			fmt.Fprintf(stderr, "sync-final refused (%s): primary manifest lists active database %q as retired\n", phase, name)
-			return manifest, false
-		}
 	}
 	if len(standbyRetire) == 0 {
 		if !slices.Equal(manifest.Configured, names) {
-			fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%v standby=%v)\n", phase, manifest.Configured, names)
+			fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%q standby=%q)\n", phase, manifest.Configured, names)
 			return manifest, false
 		}
 	} else {
 		for _, name := range names {
 			if !slices.Contains(manifest.Configured, name) {
-				fmt.Fprintf(stderr, "sync-final refused (%s): primary does not configure standby database %q (primary=%v standby=%v)\n", phase, name, manifest.Configured, names)
+				fmt.Fprintf(stderr, "sync-final refused (%s): primary does not configure standby database %q (primary=%q standby=%q)\n", phase, name, manifest.Configured, names)
 				return manifest, false
 			}
 		}
 		for _, name := range manifest.Configured {
 			if !slices.Contains(names, name) && !slices.Contains(standbyRetire, name) {
-				fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%v standby=%v retired=%v)\n", phase, manifest.Configured, names, standbyRetire)
+				fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%q standby=%q retired=%q)\n", phase, manifest.Configured, names, standbyRetire)
 				return manifest, false
 			}
 		}
@@ -368,8 +358,14 @@ func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[stri
 				name, copyID.String(), known, err, initialGens[name])
 			return syncFinalSummary{}, fmt.Errorf("local copy identity for %s does not match pre-sync primary generation", name)
 		}
-		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, repl.RetireDatabases, wantCerts, initialGens, "post-"+name, stderr); !ok {
+		postManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, repl.RetireDatabases, wantCerts, initialGens, "post-"+name, stderr)
+		if !ok {
 			return syncFinalSummary{}, fmt.Errorf("primary manifest post-%s verification failed", name)
+		}
+		if !slices.Equal(postManifest.Configured, initialManifest.Configured) || !slices.Equal(postManifest.Retired, initialManifest.Retired) {
+			fmt.Fprintf(stderr, "sync-final refused (post-%s): primary manifest changed mid-sync (configured=%q->%q retired=%q->%q)\n",
+				name, initialManifest.Configured, postManifest.Configured, initialManifest.Retired, postManifest.Retired)
+			return syncFinalSummary{}, fmt.Errorf("primary manifest changed during post-%s verification", name)
 		}
 		summary.Databases[name] = st
 	}
@@ -381,8 +377,14 @@ func runSyncFinalCore(ctx context.Context, repl replicationOptions, dbs map[stri
 			fmt.Fprintf(stderr, "sync-final: cert sync failed: %v\n", err)
 			return syncFinalSummary{}, fmt.Errorf("cert sync failed: %w", err)
 		}
-		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, repl.RetireDatabases, wantCerts, initialGens, "post-certs", stderr); !ok {
+		postManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, repl.RetireDatabases, wantCerts, initialGens, "post-certs", stderr)
+		if !ok {
 			return syncFinalSummary{}, errors.New("primary manifest post-certs verification failed")
+		}
+		if !slices.Equal(postManifest.Configured, initialManifest.Configured) || !slices.Equal(postManifest.Retired, initialManifest.Retired) {
+			fmt.Fprintf(stderr, "sync-final refused (post-certs): primary manifest changed mid-sync (configured=%q->%q retired=%q->%q)\n",
+				initialManifest.Configured, postManifest.Configured, initialManifest.Retired, postManifest.Retired)
+			return syncFinalSummary{}, errors.New("primary manifest changed during post-certs verification")
 		}
 		summary.Certs = &cst
 	}

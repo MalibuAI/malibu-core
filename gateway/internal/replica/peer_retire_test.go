@@ -20,41 +20,43 @@ func TestDatabasesManifestRetiredRoundTrip(t *testing.T) {
 
 	t.Run("omitted when empty or blank", func(t *testing.T) {
 		for _, retired := range [][]string{nil, {}, {"", "   "}} {
-			srv := httptest.NewUnstartedServer(Handler(map[string]*Source{}, HandlerOptions{
-				Configured: []string{"gateway"},
-				Retired:    retired,
-			}))
-			srv.TLS = peerID.ServerTLS()
-			srv.StartTLS()
-			defer srv.Close()
+			func() {
+				srv := httptest.NewUnstartedServer(Handler(map[string]*Source{}, HandlerOptions{
+					Configured: []string{"gateway"},
+					Retired:    retired,
+				}))
+				srv.TLS = peerID.ServerTLS()
+				srv.StartTLS()
+				defer srv.Close()
 
-			client := peerID.Client(0)
-			resp, err := client.Get(srv.URL + "/peer/v1/databases")
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("status = %d body = %s", resp.StatusCode, body)
-			}
-			var raw map[string]any
-			if err := json.Unmarshal(body, &raw); err != nil {
-				t.Fatal(err)
-			}
-			if _, exists := raw["retired"]; exists {
-				t.Fatalf("expected retired key omitted, got %s", body)
-			}
-			m, err := FetchDatabasesManifest(context.Background(), client, srv.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(m.Retired) != 0 {
-				t.Fatalf("expected empty retired slice, got %v", m.Retired)
-			}
+				client := peerID.Client(0)
+				resp, err := client.Get(srv.URL + "/peer/v1/databases")
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d body = %s", resp.StatusCode, body)
+				}
+				var raw map[string]any
+				if err := json.Unmarshal(body, &raw); err != nil {
+					t.Fatal(err)
+				}
+				if _, exists := raw["retired"]; exists {
+					t.Fatalf("expected retired key omitted, got %s", body)
+				}
+				m, err := FetchDatabasesManifest(context.Background(), client, srv.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(m.Retired) != 0 {
+					t.Fatalf("expected empty retired slice, got %v", m.Retired)
+				}
+			}()
 		}
 	})
 

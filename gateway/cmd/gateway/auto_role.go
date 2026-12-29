@@ -86,7 +86,7 @@ func detectDiskRole(dbs map[string]string) (string, error) {
 			if ok, err := fileExists(dbPath + suffix); err != nil {
 				return "", err
 			} else if ok {
-				return "", fmt.Errorf("the main database is missing but %s%s of %q exists", dbPath, suffix, name)
+				return "", fmt.Errorf("the main database is missing but %s%s of %q exists (if %q was previously retired, remove its leftover files before starting)", dbPath, suffix, name, name)
 			}
 		}
 	}
@@ -740,6 +740,9 @@ func startStandbyPeerServer(o replicationOptions, dbs map[string]string, promoti
 // startStatusOnlyPeerServer answers GET /peer/v1/databases on the peer
 // listener and serves no database and no certificate.
 func startStatusOnlyPeerServer(o replicationOptions, dbs map[string]string, status func() replica.PeerStatus) (func(), error) {
+	if err := validateRetireDatabases(o, dbs); err != nil {
+		return nil, err
+	}
 	id, err := o.peerIdentity()
 	if err != nil {
 		return nil, err

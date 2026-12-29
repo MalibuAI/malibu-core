@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
@@ -65,21 +66,39 @@ func TestRetireDatabasesParsingAndValidation(t *testing.T) {
 		t.Fatal("expected error when retire env set with role off")
 	}
 
-	// Populated via resolveReplicationOptions when role is set.
-	opts, err := resolveReplicationOptions(envOf(map[string]string{
-		envReplicationRole: roleStandby,
-		envPeerKeySeed:     testSeed,
-		envPeerURL:         "https://peer.example:9444",
-		envRetireDatabases: "seller, analytics, seller",
-	}))
-	if err != nil {
-		t.Fatalf("resolveReplicationOptions failed: %v", err)
-	}
-	if !slices.Equal(opts.RetireDatabases, []string{"analytics", "seller"}) {
-		t.Fatalf("RetireDatabases = %v", opts.RetireDatabases)
+	// Populated via resolveReplicationOptions for standby, primary, and auto.
+	for _, env := range []map[string]string{
+		{
+			envReplicationRole: roleStandby,
+			envPeerKeySeed:     testSeed,
+			envPeerURL:         "https://peer.example:9444",
+			envRetireDatabases: "seller, analytics, seller",
+		},
+		{
+			envReplicationRole: rolePrimary,
+			envPeerKeySeed:     testSeed,
+			envPeerListen:      "127.0.0.1:9444",
+			envRetireDatabases: "seller, analytics, seller",
+		},
+		{
+			envReplicationRole: roleAuto,
+			envPeerKeySeed:     testSeed,
+			envPeerListen:      "127.0.0.1:9444",
+			envPeerURL:         "https://peer.example:9444",
+			envStandbyListen:   "127.0.0.1:9443",
+			envRetireDatabases: "seller, analytics, seller",
+		},
+	} {
+		opts, err := resolveReplicationOptions(envOf(env))
+		if err != nil {
+			t.Fatalf("resolveReplicationOptions(%s) failed: %v", env[envReplicationRole], err)
+		}
+		if !slices.Equal(opts.RetireDatabases, []string{"analytics", "seller"}) {
+			t.Fatalf("role=%s RetireDatabases = %v", env[envReplicationRole], opts.RetireDatabases)
+		}
 	}
 
-	// validateRetireDatabases rejects mainDatabase, invalid names, and overlap.
+	// validateRetireDatabases rejects mainDatabase, invalid names, duplicates, and overlap.
 	dbs := map[string]string{"gateway": "/d/gateway.db", "seller": "/d/seller.db"}
 	for _, bad := range [][]string{
 		{"gateway"},
@@ -87,6 +106,7 @@ func TestRetireDatabasesParsingAndValidation(t *testing.T) {
 		{""},
 		{"BAD"},
 		{"analytics", "seller"},
+		{"analytics", "analytics"},
 	} {
 		if err := validateRetireDatabases(replicationOptions{RetireDatabases: bad}, dbs); err == nil {
 			t.Errorf("validateRetireDatabases(%v) accepted", bad)
@@ -249,6 +269,74 @@ func TestEvaluateManifestParity(t *testing.T) {
 			wantServing:   false,
 			wantCertMatch: true,
 			wantErr:       "source_database_unavailable",
+		},
+		{
+			name: "both primary and standby retire seller",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway"},
+				Databases:  []string{"gateway"},
+				Retired:    []string{"seller"},
+			},
+			wantDBs:       []string{"gateway"},
+			standbyRetire: []string{"seller"},
+			wantConfig:    true,
+			wantServing:   true,
+			wantCertMatch: true,
+			wantRetiredDB: "seller",
+		},
+		{
+			name: "certs parity mismatch preserves retired set",
+			manifest: replica.DatabasesManifest{
+				Configured:   []string{"gateway"},
+				Databases:    []string{"gateway"},
+				Retired:      []string{"seller"},
+				CertsEnabled: true,
+			},
+			wantDBs:       []string{"gateway", "seller"},
+			wantCerts:     false,
+			wantConfig:    true,
+			wantServing:   true,
+			wantCertMatch: false,
+			wantErr:       "certs_parity_mismatch",
+			wantRetiredDB: "seller",
+		},
+		{
+			name: "duplicate configured entry rejected with active retire list",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway", "gateway"},
+				Databases:  []string{"gateway"},
+				Retired:    []string{"seller"},
+			},
+			wantDBs:       []string{"gateway", "seller"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "config_mismatch",
+		},
+		{
+			name: "duplicate retired entry rejected",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway"},
+				Databases:  []string{"gateway"},
+				Retired:    []string{"seller", "seller"},
+			},
+			wantDBs:       []string{"gateway", "seller"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "invalid_retired_manifest",
+		},
+		{
+			name: "missing mainDatabase from wantDBs",
+			manifest: replica.DatabasesManifest{
+				Configured: []string{"gateway", "seller"},
+				Databases:  []string{"gateway", "seller"},
+			},
+			wantDBs:       []string{"seller"},
+			wantConfig:    false,
+			wantServing:   false,
+			wantCertMatch: false,
+			wantErr:       "config_mismatch",
 		},
 	}
 
@@ -432,6 +520,23 @@ func TestStandbyRetireIntegration(t *testing.T) {
 		if got := readyz.Databases["seller"].LastError; got != "retired" {
 			t.Fatalf("seller last_error = %q, want %q", got, "retired")
 		}
+		if !readyz.Databases["seller"].Retired || readyz.Databases["seller"].Verified || readyz.Databases["seller"].LagSeconds != nil {
+			t.Fatalf("unexpected retired seller status: %+v", readyz.Databases["seller"])
+		}
+		mResp, err := http.Get("http://" + statusAddr + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mbuf bytes.Buffer
+		_, _ = mbuf.ReadFrom(mResp.Body)
+		_ = mResp.Body.Close()
+		metrics := mbuf.String()
+		if !strings.Contains(metrics, `gateway_replication_retired{db="seller"} 1`) {
+			t.Fatalf("missing retired metric for seller:\n%s", metrics)
+		}
+		if strings.Contains(metrics, `gateway_replication_lag_seconds{db="seller"}`) {
+			t.Fatalf("retired seller must not emit lag_seconds:\n%s", metrics)
+		}
 		if _, err := os.Stat(standbySeller); !os.IsNotExist(err) {
 			t.Fatalf("expected retired seller copy not created, got err=%v", err)
 		}
@@ -547,6 +652,40 @@ func TestFetchAndVerifyFencedManifestRetire(t *testing.T) {
 			names:  []string{"gateway"},
 			wantOK: false,
 		},
+		{
+			name: "standby retiring seller allowed when fenced primary already retired seller",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway"},
+				Databases:   []string{"gateway"},
+				Retired:     []string{"seller"},
+				Generations: map[string]string{"gateway": "aaaa/1"},
+			},
+			names:         []string{"gateway"},
+			standbyRetire: []string{"seller"},
+			wantOK:        true,
+		},
+		{
+			name: "empty names rejected even with standbyRetire",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{},
+				Databases:   []string{},
+				Generations: map[string]string{},
+			},
+			names:         nil,
+			standbyRetire: []string{"seller"},
+			wantOK:        false,
+		},
+		{
+			name: "duplicate configured entry rejected with standbyRetire",
+			manifest: replica.DatabasesManifest{
+				Configured:  []string{"gateway", "gateway", "seller"},
+				Databases:   []string{"gateway", "seller"},
+				Generations: map[string]string{"gateway": "aaaa/1", "seller": "bbbb/1"},
+			},
+			names:         []string{"gateway"},
+			standbyRetire: []string{"seller"},
+			wantOK:        false,
+		},
 	}
 
 	client := peerID.Client(0)
@@ -562,22 +701,97 @@ func TestFetchAndVerifyFencedManifestRetire(t *testing.T) {
 	}
 }
 
+func TestStandbyStatusRetiredTransitions(t *testing.T) {
+	st := newStandbyStatus([]string{"gateway", "seller"}, false, "test")
+	st.recordDBPass("seller", true, time.Second, false, "")
+	p := st.readyzPayload(time.Now().UTC())
+	if !p.Databases["seller"].Verified || p.Databases["seller"].LagSeconds == nil {
+		t.Fatalf("expected verified seller before retirement: %+v", p.Databases["seller"])
+	}
+	st.recordDBRetired("seller")
+	p = st.readyzPayload(time.Now().UTC())
+	s := p.Databases["seller"]
+	if !s.Retired || s.Verified || s.Stopped || s.LagSeconds != nil || s.LastError != "retired" {
+		t.Fatalf("expected clean retired state: %+v", s)
+	}
+	// Transition from stopped -> retired clears stopped.
+	st.recordDBPass("seller", false, time.Second, true, "operator_action_required")
+	st.recordDBRetired("seller")
+	p = st.readyzPayload(time.Now().UTC())
+	s = p.Databases["seller"]
+	if !s.Retired || s.Stopped || s.Verified || s.LastError != "retired" {
+		t.Fatalf("expected stopped->retired transition: %+v", s)
+	}
+	// Rollback from retired -> active clears retired.
+	st.recordDBPass("seller", true, time.Second, false, "")
+	p = st.readyzPayload(time.Now().UTC())
+	s = p.Databases["seller"]
+	if s.Retired || !s.Verified || s.LastError != "" {
+		t.Fatalf("expected retired->active rollback transition: %+v", s)
+	}
+}
+
+func TestPeerServerHelpersValidateRetireDatabases(t *testing.T) {
+	o := replicationOptions{
+		Seed:            bytes.Repeat([]byte{0x17}, replica.SeedBytes),
+		PeerListen:      freePort(t),
+		RetireDatabases: []string{"seller"},
+	}
+	if _, err := startPeerServerWithStatus(o, nil, nil, nil, nil, "gateway", "seller"); err == nil || !strings.Contains(err.Error(), envRetireDatabases) {
+		t.Fatalf("startPeerServerWithStatus accepted overlapping retire list: %v", err)
+	}
+	if _, err := startStatusOnlyPeerServer(o, map[string]string{"gateway": "/d/gw.db", "seller": "/d/sl.db"}, func() replica.PeerStatus { return replica.PeerStatus{} }); err == nil || !strings.Contains(err.Error(), envRetireDatabases) {
+		t.Fatalf("startStatusOnlyPeerServer accepted overlapping retire list: %v", err)
+	}
+}
+
 func TestRunPromoteAndSyncFinalValidateRetireDatabases(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "gateway.yaml")
-	cfgYAML := "storage:\n  driver: sqlite\n  db_path: " + filepath.Join(dir, "gateway.db") + "\nseller_marketplace:\n  enabled: true\n  db_path: " + filepath.Join(dir, "seller.db") + "\n"
+	cfgYAML := strings.Join([]string{
+		"storage:",
+		"  driver: sqlite",
+		"  db_path: " + filepath.Join(dir, "gateway.db"),
+		"coordinator:",
+		"  operator_key: test-operator-key-1234",
+		"  service_token: test-service-token-5678",
+		"auth:",
+		"  key_hash_secret: test-key-hash-secret-9999",
+		"  github_oauth_enabled: false",
+		"  google_oauth_enabled: false",
+		"  demo:",
+		"    signing_secret: test-demo-signing-secret-0000",
+		"seller_marketplace:",
+		"  enabled: true",
+		"  allow_shared_egress: true",
+		"  db_path: " + filepath.Join(dir, "seller.db"),
+		"",
+	}, "\n")
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := config.Load(cfgPath); err != nil {
+		t.Fatalf("test fixture config.Load failed: %v", err)
+	}
 
-	for _, val := range []string{"gateway", "seller", "seller,"} {
+	for _, tc := range []struct {
+		val  string
+		want string
+	}{
+		{"gateway", "cannot retire main database"},
+		{"seller", "both active and retired"},
+		{"seller,", "empty database name"},
+	} {
 		var out, errBuf bytes.Buffer
 		code := runPromote(context.Background(), cfgPath, envOf(map[string]string{
 			envReplicationRole: roleStandby,
-			envRetireDatabases: val,
+			envRetireDatabases: tc.val,
 		}), true, 0, &out, &errBuf)
 		if code == 0 {
-			t.Errorf("runPromote accepted retire=%q", val)
+			t.Errorf("runPromote accepted retire=%q", tc.val)
+		}
+		if !strings.Contains(errBuf.String(), envRetireDatabases) || !strings.Contains(errBuf.String(), tc.want) {
+			t.Errorf("runPromote(retire=%q) stderr = %q, want %q and %q", tc.val, errBuf.String(), envRetireDatabases, tc.want)
 		}
 	}
 

@@ -51,7 +51,11 @@ const (
 	envStandbyListen           = "MACPROVIDER_GATEWAY_STANDBY_LISTEN"
 	envCaddyDataDir            = "MACPROVIDER_GATEWAY_CADDY_DATA_DIR"
 	envRequireExistingDB       = "MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB"
-	envRetireDatabases         = "MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES"
+	// envRetireDatabases lists non-main databases explicitly retired during a
+	// rolling config change. Retired database files/sidecars are preserved on
+	// disk; in auto mode operators must remove stale files for a retired
+	// database before re-enabling it.
+	envRetireDatabases = "MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES"
 
 	roleOff     = ""
 	rolePrimary = "primary"
@@ -130,7 +134,21 @@ func parseRetireDatabases(raw string) ([]string, error) {
 	return out, nil
 }
 
+func hasDuplicateStrings(list []string) bool {
+	seen := make(map[string]struct{}, len(list))
+	for _, s := range list {
+		if _, dup := seen[s]; dup {
+			return true
+		}
+		seen[s] = struct{}{}
+	}
+	return false
+}
+
 func validateRetireList(retired, active []string) error {
+	if hasDuplicateStrings(retired) {
+		return fmt.Errorf("contains duplicate database names")
+	}
 	for _, name := range retired {
 		if !isValidReplicaDBName(name) {
 			return fmt.Errorf("invalid database name %q", name)
@@ -152,6 +170,33 @@ func validateRetireDatabases(o replicationOptions, dbs map[string]string) error 
 	return nil
 }
 
+// validateRetireManifest enforces the shared fail-closed retirement invariants
+// for both standby parity checks and fenced promotion checks.
+func validateRetireManifest(manifest replica.DatabasesManifest, wantDBs, standbyRetire []string) (map[string]bool, string) {
+	if err := validateRetireList(manifest.Retired, manifest.Configured); err != nil {
+		return nil, "invalid_retired_manifest"
+	}
+	for _, name := range manifest.Retired {
+		if slices.Contains(manifest.Databases, name) {
+			return nil, "invalid_retired_manifest"
+		}
+	}
+	if err := validateRetireList(standbyRetire, wantDBs); err != nil {
+		return nil, "invalid_retire_config"
+	}
+	if !slices.Contains(manifest.Configured, mainDatabase) || !slices.Contains(wantDBs, mainDatabase) {
+		return nil, "config_mismatch"
+	}
+	if hasDuplicateStrings(manifest.Configured) || hasDuplicateStrings(manifest.Databases) {
+		return nil, "config_mismatch"
+	}
+	retiredSet := make(map[string]bool, len(manifest.Retired))
+	for _, name := range manifest.Retired {
+		retiredSet[name] = true
+	}
+	return retiredSet, ""
+}
+
 type manifestParityResult struct {
 	configMatch  bool
 	servingMatch bool
@@ -162,24 +207,9 @@ type manifestParityResult struct {
 }
 
 func evaluateManifestParity(manifest replica.DatabasesManifest, wantDBs, standbyRetire []string, wantCerts bool) manifestParityResult {
-	if err := validateRetireList(manifest.Retired, manifest.Configured); err != nil {
-		return manifestParityResult{errCode: "invalid_retired_manifest"}
-	}
-	for _, name := range manifest.Retired {
-		if slices.Contains(manifest.Databases, name) {
-			return manifestParityResult{errCode: "invalid_retired_manifest"}
-		}
-	}
-	if err := validateRetireList(standbyRetire, wantDBs); err != nil {
-		return manifestParityResult{errCode: "invalid_retire_config"}
-	}
-	if !slices.Contains(manifest.Configured, mainDatabase) || !slices.Contains(wantDBs, mainDatabase) {
-		return manifestParityResult{errCode: "config_mismatch"}
-	}
-
-	retiredSet := make(map[string]bool, len(manifest.Retired))
-	for _, name := range manifest.Retired {
-		retiredSet[name] = true
+	retiredSet, errCode := validateRetireManifest(manifest, wantDBs, standbyRetire)
+	if errCode != "" {
+		return manifestParityResult{errCode: errCode}
 	}
 
 	var configMatch bool
@@ -608,6 +638,9 @@ func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica
 		}
 	}
 	sort.Strings(configured)
+	if err := validateRetireList(o.RetireDatabases, configured); err != nil {
+		return nil, fmt.Errorf("%s: %w", envRetireDatabases, err)
+	}
 	// Authenticated work is bounded by the sources (one pass per database
 	// at a time); unauthenticated connections get the handshake timeout.
 	ln, err := net.Listen("tcp", o.PeerListen)
@@ -839,22 +872,25 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 		}
 
 		for _, f := range followers {
-			if stopped[f.Name] {
-				continue
-			}
 			if passRootCtx.Err() != nil {
 				pausedMidPass = true
 				break
 			}
 			if mErr == nil && parity.configMatch && parity.retired[f.Name] {
-				status.recordDBPass(f.Name, false, 0, false, "retired")
+				delete(stopped, f.Name)
+				status.recordDBRetired(f.Name)
 				if !loggedRetired[f.Name] {
 					slog.Info("replication standby: database retired on primary; skipping sync", "db", f.Name)
 					loggedRetired[f.Name] = true
 				}
 				continue
 			}
-			delete(loggedRetired, f.Name)
+			if stopped[f.Name] {
+				continue
+			}
+			if mErr == nil {
+				delete(loggedRetired, f.Name)
+			}
 			passStart := time.Now()
 			if o.Auto && (mErr != nil || !slices.Contains(manifest.Databases, f.Name)) && !copyStarted(f.Path) {
 				// Nothing to copy from. An empty volume stays empty, so that

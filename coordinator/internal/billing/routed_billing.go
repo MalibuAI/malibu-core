@@ -1978,6 +1978,18 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 				videoUnits = hold.VideoMaxUnits
 				videoCredits = hold.VideoBoundCredits
 				grossCredits = hold.BoundCredits
+			} else if hold.Funding == RoutedFundingPrepaid && !hold.FreeAccessApplied && isUpstreamFaultSettleReason(in.SettleReason) {
+				// Canonical upstream-fault UseBound closes return an error to
+				// the buyer and settle at zero tokens/video/credits, matching
+				// Unlimited Plan handling (SPEC-005 §2.1d item 3 / Appendix I.15).
+				promptTok = 0
+				cachedTok = 0
+				compTok = 0
+				writeTok = 0
+				videoUnits = 0
+				videoCredits = 0
+				visualDeducted = 0
+				grossCredits = 0
 			} else if hold.Funding == RoutedFundingPrepaid && !hold.FreeAccessApplied && in.UseBoundObserved && isPrepaidObservedDisconnectReason(in.SettleReason) && validObserved {
 				promptTok = clampedPrompt
 				cachedTok = 0

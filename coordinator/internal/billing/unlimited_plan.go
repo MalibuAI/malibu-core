@@ -1753,11 +1753,11 @@ func unlimitedFairUseUnits(cfg config.UnlimitedPlanConfig, prompt, cached, compl
 	return total.Int64()
 }
 
-// isUnlimitedUpstreamFaultSettleReason reports whether a UseBound close was
-// caused by an upstream response/stream failure rather than buyer completion
-// or disconnect. Those closes return an error to the buyer and must not burn
-// Unlimited fair-use allowance or slow-lane pace debt.
-func isUnlimitedUpstreamFaultSettleReason(reason string) bool {
+// isUpstreamFaultSettleReason reports whether a UseBound close was caused by
+// an upstream response/stream failure rather than buyer completion or
+// disconnect. Those closes return an error to the buyer and must not charge
+// prepaid credits or burn Unlimited fair-use allowance or slow-lane pace debt.
+func isUpstreamFaultSettleReason(reason string) bool {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "invalid_provider_response",
 		"stream_incomplete",
@@ -1769,6 +1769,11 @@ func isUnlimitedUpstreamFaultSettleReason(reason string) bool {
 	default:
 		return false
 	}
+}
+
+// isUnlimitedUpstreamFaultSettleReason delegates to isUpstreamFaultSettleReason.
+func isUnlimitedUpstreamFaultSettleReason(reason string) bool {
+	return isUpstreamFaultSettleReason(reason)
 }
 
 // unlimitedUseBoundTokensForClose returns the (prompt, cached, completion) token

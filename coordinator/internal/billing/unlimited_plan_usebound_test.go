@@ -365,12 +365,13 @@ func TestUnlimitedUseBoundTokensForCloseEdgeCases(t *testing.T) {
 	}
 }
 
-// Non-Unlimited prepaid holds closed with UseBound: true are unaffected and
-// ignore caller token estimates, billing full BoundCredits and bounds.
+// Non-Unlimited prepaid holds closed with UseBound: true on non-upstream-fault,
+// non-observed-disconnect reasons ignore caller token estimates and bill full
+// BoundCredits and bounds.
 func TestUnlimitedUseBoundPrepaidUnaffected(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
-	for _, reason := range []string{"stream_incomplete", "completed_without_usage"} {
+	for _, reason := range []string{"completed_without_usage", "crash_recovery", "stale_hold_reaped"} {
 		t.Run(reason, func(t *testing.T) {
 			store := openTestBillingStore(t)
 			acct := "acct_prepaid_" + reason

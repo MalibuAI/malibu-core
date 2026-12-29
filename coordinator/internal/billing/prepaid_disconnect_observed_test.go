@@ -157,8 +157,9 @@ func TestPrepaidObservedDisconnectSettlement(t *testing.T) {
 			{"completed_without_usage", "completed_without_usage", true, 100, 10},
 			{"crash_recovery", "crash_recovery", true, 100, 10},
 			{"stale_hold_reaped", "stale_hold_reaped", true, 100, 10},
-			{"stream_incomplete", "stream_incomplete", true, 100, 10},
-			{"stream_truncated", "stream_truncated", true, 100, 10},
+			{"stream_byte_cap_exceeded", "stream_byte_cap_exceeded", true, 100, 10},
+			{"response_byte_cap_exceeded", "response_byte_cap_exceeded", true, 100, 10},
+			{"stream_output_exceeded", "stream_output_exceeded", true, 100, 10},
 		}
 		for _, tc := range cases {
 			h := admitPrepaid(t, store, "acct-pdisc-fc", "r-"+tc.name, 10_000, 5_000, 1_000_000, 100_000, 2_000_000)

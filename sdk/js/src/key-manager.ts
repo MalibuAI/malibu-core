@@ -21,6 +21,44 @@ export const DEFAULT_KEY_TTL_MS = 5 * 60 * 1000;
 export const MIN_KEY_TTL_MS = 5 * 1000;
 export const MAX_KEY_TTL_MS = 60 * 60 * 1000;
 export const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000;
+export const DEFAULT_ATTESTATION_RETRY_AFTER_MS = 5 * 1000;
+export const MIN_ATTESTATION_RETRY_AFTER_MS = 1 * 1000;
+export const MAX_ATTESTATION_RETRY_AFTER_MS = 60 * 1000;
+export const MAX_ATTESTATION_TOTAL_RETRY_WAIT_MS = 90 * 1000;
+export const MAX_ATTESTATION_429_RETRIES = 2;
+
+export function parseRetryAfterMs(headerValue: string | null, nowMs: number): number {
+  if (!headerValue) {
+    return DEFAULT_ATTESTATION_RETRY_AFTER_MS;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return DEFAULT_ATTESTATION_RETRY_AFTER_MS;
+  }
+  if (/^[0-9]+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds)) {
+      return MAX_ATTESTATION_RETRY_AFTER_MS;
+    }
+    return Math.max(MIN_ATTESTATION_RETRY_AFTER_MS, Math.min(MAX_ATTESTATION_RETRY_AFTER_MS, seconds * 1000));
+  }
+  if (!/[A-Za-z]/.test(trimmed)) {
+    return DEFAULT_ATTESTATION_RETRY_AFTER_MS;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isNaN(parsedDate)) {
+    return DEFAULT_ATTESTATION_RETRY_AFTER_MS;
+  }
+  const delta = parsedDate - nowMs;
+  if (!Number.isFinite(delta)) {
+    return DEFAULT_ATTESTATION_RETRY_AFTER_MS;
+  }
+  return Math.max(MIN_ATTESTATION_RETRY_AFTER_MS, Math.min(MAX_ATTESTATION_RETRY_AFTER_MS, delta));
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase();
@@ -103,6 +141,8 @@ export interface KeyManagerOptions {
   fetch?: typeof globalThis.fetch;
   /** Optional clock override for deterministic tests. */
   now?: () => number;
+  /** Optional sleep override for deterministic Retry-After tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CachedKeyState {
@@ -121,8 +161,11 @@ export class MalibuKeyManager {
   private readonly keysQuery: string;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
 
   private cached: CachedKeyState | null = null;
+  private attestationRetryNotBefore = 0;
+  private generation = 0;
   private inFlight: Promise<CachedKeyState> | null = null;
 
   constructor(options: KeyManagerOptions = {}) {
@@ -135,6 +178,7 @@ export class MalibuKeyManager {
     this.keysQuery = (options.keysQuery ?? "").replace(/^\?/, "");
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.now = options.now ?? (() => Date.now());
+    this.sleep = options.sleep ?? defaultSleep;
   }
 
   getCached(): CachedKeyState | null {
@@ -142,17 +186,20 @@ export class MalibuKeyManager {
   }
 
   invalidate(): void {
+    this.generation++;
     this.cached = null;
+    this.attestationRetryNotBefore = 0;
   }
 
-  async getKey(forceRefresh = false): Promise<CachedKeyState> {
-    if (!forceRefresh && this.cached && this.now() < this.cached.expiresAt) {
-      return this.cached;
-    }
-    if (this.inFlight) {
-      return this.inFlight;
-    }
-    const promise = this.fetchAndVerify().finally(() => {
+  private hasValidCachedKey(): boolean {
+    if (!this.cached) return false;
+    if (!this.verifyAttestation) return true;
+    return this.cached.attestation?.valid === true;
+  }
+
+  private startFetch(allowCachedOn429: boolean): Promise<CachedKeyState> {
+    const gen = this.generation;
+    const promise = this.fetchAndVerify(allowCachedOn429, gen).finally(() => {
       if (this.inFlight === promise) {
         this.inFlight = null;
       }
@@ -161,15 +208,39 @@ export class MalibuKeyManager {
     return promise;
   }
 
+  async getKey(forceRefresh = false): Promise<CachedKeyState> {
+    const now = this.now();
+    if (!forceRefresh && this.cached && now < this.cached.expiresAt) {
+      return this.cached;
+    }
+    if (!forceRefresh && this.hasValidCachedKey() && now < this.attestationRetryNotBefore) {
+      return this.cached!;
+    }
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+    return this.startFetch(true);
+  }
+
   /**
    * Refreshes the key if the cached key still matches the stale fingerprint
    * (prevents duplicate refreshes when concurrent requests hit key rotation).
+   * Never silently returns the rejected stale key on attestation 429.
    */
   async refreshStaleKey(staleFingerprint: string): Promise<CachedKeyState> {
     if (this.cached && this.cached.keyConfig.fingerprint !== staleFingerprint && this.now() < this.cached.expiresAt) {
       return this.cached;
     }
-    return this.getKey(true);
+    if (this.inFlight) {
+      const joined = await this.inFlight;
+      if (joined.keyConfig.fingerprint !== staleFingerprint) {
+        return joined;
+      }
+    }
+    if (this.cached && this.cached.keyConfig.fingerprint !== staleFingerprint && this.now() < this.cached.expiresAt) {
+      return this.cached;
+    }
+    return this.startFetch(false);
   }
 
   private async fetchDiscovery(path: string, query: string): Promise<Response> {
@@ -202,7 +273,7 @@ export class MalibuKeyManager {
     }
   }
 
-  private async fetchAndVerify(): Promise<CachedKeyState> {
+  private async fetchKeyConfig(): Promise<ParsedOhttpKeyConfig> {
     const keysResp = await this.fetchDiscovery(KEYS_PATH, this.keysQuery);
     if (keysResp.status !== 200) {
       try {
@@ -242,24 +313,60 @@ export class MalibuKeyManager {
       throw err;
     }
 
-    const keyConfig = await parseOhttpKeys(rawKeys);
+    return parseOhttpKeys(rawKeys);
+  }
+
+  private async fetchAndVerify(allowCachedOn429: boolean, startGeneration: number): Promise<CachedKeyState> {
+    let keyConfig = await this.fetchKeyConfig();
     let attestation: AttestationVerificationResult | null = null;
 
     if (this.verifyAttestation) {
       // Same query as key discovery: the gateway picks both the keys and the
       // attestation bundle by ?model=, so a model's key is checked against
       // that model's own TEE route, never the default route's quote.
-      const attResp = await this.fetchDiscovery(ATTESTATION_PATH, this.keysQuery);
-      if (attResp.status !== 200) {
-        try {
-          await attResp.body?.cancel();
-        } catch {
-          // ignore
+      let totalWaitMs = 0;
+      let attResp: Response | null = null;
+      for (let attempt = 0; ; attempt++) {
+        if (attempt > 0) {
+          // Re-fetch keys after backoff sleep so a key rotation during the
+          // wait cannot mismatch the refreshed attestation bundle.
+          keyConfig = await this.fetchKeyConfig();
         }
-        throw new MalibuEHBPError(
-          EHBPErrorCode.AttestationFailed,
-          `attestation endpoint returned HTTP ${attResp.status}`,
-        );
+        const resp = await this.fetchDiscovery(ATTESTATION_PATH, this.keysQuery);
+        if (resp.status === 429) {
+          const retryAfterMs = parseRetryAfterMs(resp.headers.get("retry-after"), this.now());
+          try {
+            await resp.body?.cancel();
+          } catch {
+            // ignore
+          }
+          if (allowCachedOn429 && this.hasValidCachedKey() && this.generation === startGeneration) {
+            this.attestationRetryNotBefore = this.now() + retryAfterMs;
+            return this.cached!;
+          }
+          if (attempt < MAX_ATTESTATION_429_RETRIES && totalWaitMs + retryAfterMs <= MAX_ATTESTATION_TOTAL_RETRY_WAIT_MS) {
+            totalWaitMs += retryAfterMs;
+            await this.sleep(retryAfterMs);
+            continue;
+          }
+          throw new MalibuEHBPError(
+            EHBPErrorCode.AttestationFailed,
+            "attestation endpoint returned HTTP 429 (rate limited)",
+          );
+        }
+        if (resp.status !== 200) {
+          try {
+            await resp.body?.cancel();
+          } catch {
+            // ignore
+          }
+          throw new MalibuEHBPError(
+            EHBPErrorCode.AttestationFailed,
+            `attestation endpoint returned HTTP ${resp.status}`,
+          );
+        }
+        attResp = resp;
+        break;
       }
       let rawAttBytes: Uint8Array;
       try {
@@ -300,7 +407,11 @@ export class MalibuKeyManager {
       fetchedAt,
       expiresAt: fetchedAt + this.keyTtlMs,
     };
-    this.cached = state;
+    // Do not repopulate cache if invalidate() ran while this fetch was in flight.
+    if (this.generation === startGeneration) {
+      this.cached = state;
+      this.attestationRetryNotBefore = 0;
+    }
     return state;
   }
 }

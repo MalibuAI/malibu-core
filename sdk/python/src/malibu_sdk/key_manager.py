@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+import datetime
+import email.utils
 import json
+import math
+import re
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import httpx
@@ -34,6 +38,42 @@ DEFAULT_KEY_TTL_S = 300.0
 MIN_KEY_TTL_S = 5.0
 MAX_KEY_TTL_S = 3600.0
 DEFAULT_DISCOVERY_TIMEOUT_S = 10.0
+DEFAULT_ATTESTATION_RETRY_AFTER_S = 5.0
+MIN_ATTESTATION_RETRY_AFTER_S = 1.0
+MAX_ATTESTATION_RETRY_AFTER_S = 60.0
+MAX_ATTESTATION_TOTAL_RETRY_WAIT_S = 90.0
+MAX_ATTESTATION_429_RETRIES = 2
+_RETRY_AFTER_DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+def parse_retry_after_s(header_value: str | None, *, wall_now: float | None = None) -> float:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date), clamped to safe bounds."""
+    if not header_value:
+        return DEFAULT_ATTESTATION_RETRY_AFTER_S
+    trimmed = header_value.strip()
+    if not trimmed:
+        return DEFAULT_ATTESTATION_RETRY_AFTER_S
+    if _RETRY_AFTER_DIGITS_RE.fullmatch(trimmed):
+        try:
+            seconds = float(int(trimmed))
+        except (ValueError, OverflowError):
+            return MAX_ATTESTATION_RETRY_AFTER_S
+        if not math.isfinite(seconds):
+            return MAX_ATTESTATION_RETRY_AFTER_S
+        return max(MIN_ATTESTATION_RETRY_AFTER_S, min(MAX_ATTESTATION_RETRY_AFTER_S, seconds))
+    if not any("a" <= ch.lower() <= "z" for ch in trimmed):
+        return DEFAULT_ATTESTATION_RETRY_AFTER_S
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(trimmed)
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=datetime.timezone.utc)
+        now_ts = time.time() if wall_now is None else wall_now
+        delta = parsed_dt.timestamp() - now_ts
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
+        return DEFAULT_ATTESTATION_RETRY_AFTER_S
+    if not math.isfinite(delta):
+        return DEFAULT_ATTESTATION_RETRY_AFTER_S
+    return max(MIN_ATTESTATION_RETRY_AFTER_S, min(MAX_ATTESTATION_RETRY_AFTER_S, delta))
 
 
 def is_loopback_host(hostname: str) -> bool:
@@ -147,6 +187,7 @@ class MalibuKeyManager:
         keys_query: str = "",
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.origin = parse_and_validate_origin(base_url)
         self._verify_attestation = verify_attestation
@@ -157,9 +198,23 @@ class MalibuKeyManager:
         self._transport = transport or httpx.HTTPTransport()
         self._owns_transport = transport is None
         self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
 
+        # _lock protects only fast in-memory state reads/writes; _refresh_lock
+        # serializes network I/O and retry sleeps so get_cached()/invalidate()
+        # never block during cold-start Retry-After waits.
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._cached: CachedKeyState | None = None
+        self._attestation_retry_not_before = 0.0
+        self._generation = 0
+
+    def _is_valid_cached_key(self, cached: CachedKeyState | None) -> bool:
+        if cached is None:
+            return False
+        if not self._verify_attestation:
+            return True
+        return cached.attestation is not None and cached.attestation.valid
 
     def get_cached(self) -> CachedKeyState | None:
         with self._lock:
@@ -167,7 +222,9 @@ class MalibuKeyManager:
 
     def invalidate(self) -> None:
         with self._lock:
+            self._generation += 1
             self._cached = None
+            self._attestation_retry_not_before = 0.0
 
     def close(self) -> None:
         if self._owns_transport:
@@ -175,27 +232,45 @@ class MalibuKeyManager:
 
     def get_key(self, *, force_refresh: bool = False) -> CachedKeyState:
         with self._lock:
-            if not force_refresh and self._cached is not None and self._clock() < self._cached.expires_at:
-                return self._cached
-            state = self._fetch_and_verify()
-            self._cached = state
-            return state
+            now = self._clock()
+            cached = self._cached
+            if not force_refresh and cached is not None and now < cached.expires_at:
+                return cached
+            if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+                if cached is not None:
+                    return cached
+        with self._refresh_lock:
+            with self._lock:
+                now = self._clock()
+                cached = self._cached
+                if not force_refresh and cached is not None and now < cached.expires_at:
+                    return cached
+                if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+                    if cached is not None:
+                        return cached
+                start_gen = self._generation
+            return self._fetch_and_verify(allow_cached_on_429=True, start_gen=start_gen)
 
     def refresh_stale_key(self, stale_fingerprint: str) -> CachedKeyState:
-        with self._lock:
-            if (
-                self._cached is not None
-                and self._cached.key_config.fingerprint != stale_fingerprint
-                and self._clock() < self._cached.expires_at
-            ):
-                return self._cached
-            state = self._fetch_and_verify()
-            self._cached = state
-            return state
+        with self._refresh_lock:
+            with self._lock:
+                cached = self._cached
+                if (
+                    cached is not None
+                    and cached.key_config.fingerprint != stale_fingerprint
+                    and self._clock() < cached.expires_at
+                ):
+                    return cached
+                start_gen = self._generation
+            return self._fetch_and_verify(allow_cached_on_429=False, start_gen=start_gen)
 
     def _discovery_get(self, path: str, query: str) -> httpx.Response:
         url = self.origin.copy_with(path=path, query=query.encode("ascii") if query else None)
-        req = httpx.Request("GET", url, extensions={"timeout": {"connect": self._timeout_s, "read": self._timeout_s, "write": self._timeout_s, "pool": self._timeout_s}})
+        req = httpx.Request(
+            "GET",
+            url,
+            extensions={"timeout": {"connect": self._timeout_s, "read": self._timeout_s, "write": self._timeout_s, "pool": self._timeout_s}},
+        )
         resp = self._transport.handle_request(req)
         if 300 <= resp.status_code < 400:
             resp.close()
@@ -205,7 +280,7 @@ class MalibuKeyManager:
             )
         return resp
 
-    def _fetch_and_verify(self) -> CachedKeyState:
+    def _fetch_key_config(self) -> ParsedOhttpKeyConfig:
         keys_resp = self._discovery_get(KEYS_PATH, self._keys_query)
         try:
             if keys_resp.status_code != 200:
@@ -224,32 +299,67 @@ class MalibuKeyManager:
             )
         finally:
             keys_resp.close()
+        return parse_ohttp_keys(raw_keys)
 
-        key_config = parse_ohttp_keys(raw_keys)
+    def _fetch_and_verify(self, *, allow_cached_on_429: bool, start_gen: int) -> CachedKeyState:
+        key_config = self._fetch_key_config()
         attestation: AttestationVerificationResult | None = None
 
         if self._verify_attestation:
-            att_resp = self._discovery_get(ATTESTATION_PATH, self._keys_query)
-            try:
-                if att_resp.status_code != 200:
-                    raise MalibuEHBPError(
-                        EHBPErrorCode.ATTESTATION_FAILED,
-                        f"attestation endpoint returned HTTP {att_resp.status_code}",
+            total_wait_s = 0.0
+            attempt = 0
+            while True:
+                if attempt > 0:
+                    key_config = self._fetch_key_config()
+                att_resp = self._discovery_get(ATTESTATION_PATH, self._keys_query)
+                try:
+                    if att_resp.status_code == 429:
+                        retry_after_s = parse_retry_after_s(att_resp.headers.get("retry-after"))
+                        if allow_cached_on_429:
+                            with self._lock:
+                                cached = self._cached
+                                if self._generation == start_gen and self._is_valid_cached_key(cached):
+                                    self._attestation_retry_not_before = self._clock() + retry_after_s
+                                    if cached is not None:
+                                        return cached
+                        if (
+                            attempt < MAX_ATTESTATION_429_RETRIES
+                            and total_wait_s + retry_after_s <= MAX_ATTESTATION_TOTAL_RETRY_WAIT_S
+                        ):
+                            att_resp.close()
+                            total_wait_s += retry_after_s
+                            self._sleep(retry_after_s)
+                            attempt += 1
+                            continue
+                        raise MalibuEHBPError(
+                            EHBPErrorCode.ATTESTATION_FAILED,
+                            "attestation endpoint returned HTTP 429 (rate limited)",
+                        )
+                    if att_resp.status_code != 200:
+                        raise MalibuEHBPError(
+                            EHBPErrorCode.ATTESTATION_FAILED,
+                            f"attestation endpoint returned HTTP {att_resp.status_code}",
+                        )
+                    raw_att = _read_bounded_sync(
+                        att_resp, MAX_ATTESTATION_BYTES, EHBPErrorCode.ATTESTATION_FAILED
                     )
-                raw_att = _read_bounded_sync(
-                    att_resp, MAX_ATTESTATION_BYTES, EHBPErrorCode.ATTESTATION_FAILED
-                )
-            finally:
-                att_resp.close()
+                    break
+                finally:
+                    att_resp.close()
             attestation = _verify_raw_attestation(key_config, raw_att, self._policy)
 
         now = self._clock()
-        return CachedKeyState(
+        state = CachedKeyState(
             key_config=key_config,
             attestation=attestation,
             fetched_at=now,
             expires_at=now + self._ttl_s,
         )
+        with self._lock:
+            if self._generation == start_gen:
+                self._cached = state
+                self._attestation_retry_not_before = 0.0
+        return state
 
 
 class AsyncMalibuKeyManager:
@@ -266,6 +376,7 @@ class AsyncMalibuKeyManager:
         keys_query: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.origin = parse_and_validate_origin(base_url)
         self._verify_attestation = verify_attestation
@@ -276,45 +387,70 @@ class AsyncMalibuKeyManager:
         self._transport = transport or httpx.AsyncHTTPTransport()
         self._owns_transport = transport is None
         self._clock = clock or time.monotonic
+        self._sleep = sleep or asyncio.sleep
 
         self._lock = asyncio.Lock()
         self._cached: CachedKeyState | None = None
+        self._attestation_retry_not_before = 0.0
+        self._generation = 0
+
+    def _is_valid_cached_key(self, cached: CachedKeyState | None) -> bool:
+        if cached is None:
+            return False
+        if not self._verify_attestation:
+            return True
+        return cached.attestation is not None and cached.attestation.valid
 
     def get_cached(self) -> CachedKeyState | None:
         return self._cached
 
     def invalidate(self) -> None:
+        self._generation += 1
         self._cached = None
+        self._attestation_retry_not_before = 0.0
 
     async def aclose(self) -> None:
         if self._owns_transport:
             await self._transport.aclose()
 
     async def get_key(self, *, force_refresh: bool = False) -> CachedKeyState:
-        if not force_refresh and self._cached is not None and self._clock() < self._cached.expires_at:
-            return self._cached
+        now = self._clock()
+        cached = self._cached
+        if not force_refresh and cached is not None and now < cached.expires_at:
+            return cached
+        if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+            if cached is not None:
+                return cached
         async with self._lock:
-            if not force_refresh and self._cached is not None and self._clock() < self._cached.expires_at:
-                return self._cached
-            state = await self._fetch_and_verify()
-            self._cached = state
-            return state
+            now = self._clock()
+            cached = self._cached
+            if not force_refresh and cached is not None and now < cached.expires_at:
+                return cached
+            if not force_refresh and self._is_valid_cached_key(cached) and now < self._attestation_retry_not_before:
+                if cached is not None:
+                    return cached
+            start_gen = self._generation
+            return await self._fetch_and_verify(allow_cached_on_429=True, start_gen=start_gen)
 
     async def refresh_stale_key(self, stale_fingerprint: str) -> CachedKeyState:
         async with self._lock:
+            cached = self._cached
             if (
-                self._cached is not None
-                and self._cached.key_config.fingerprint != stale_fingerprint
-                and self._clock() < self._cached.expires_at
+                cached is not None
+                and cached.key_config.fingerprint != stale_fingerprint
+                and self._clock() < cached.expires_at
             ):
-                return self._cached
-            state = await self._fetch_and_verify()
-            self._cached = state
-            return state
+                return cached
+            start_gen = self._generation
+            return await self._fetch_and_verify(allow_cached_on_429=False, start_gen=start_gen)
 
     async def _discovery_get(self, path: str, query: str) -> httpx.Response:
         url = self.origin.copy_with(path=path, query=query.encode("ascii") if query else None)
-        req = httpx.Request("GET", url, extensions={"timeout": {"connect": self._timeout_s, "read": self._timeout_s, "write": self._timeout_s, "pool": self._timeout_s}})
+        req = httpx.Request(
+            "GET",
+            url,
+            extensions={"timeout": {"connect": self._timeout_s, "read": self._timeout_s, "write": self._timeout_s, "pool": self._timeout_s}},
+        )
         resp = await self._transport.handle_async_request(req)
         if 300 <= resp.status_code < 400:
             await resp.aclose()
@@ -324,7 +460,7 @@ class AsyncMalibuKeyManager:
             )
         return resp
 
-    async def _fetch_and_verify(self) -> CachedKeyState:
+    async def _fetch_key_config(self) -> ParsedOhttpKeyConfig:
         keys_resp = await self._discovery_get(KEYS_PATH, self._keys_query)
         try:
             if keys_resp.status_code != 200:
@@ -343,29 +479,62 @@ class AsyncMalibuKeyManager:
             )
         finally:
             await keys_resp.aclose()
+        return parse_ohttp_keys(raw_keys)
 
-        key_config = parse_ohttp_keys(raw_keys)
+    async def _fetch_and_verify(self, *, allow_cached_on_429: bool, start_gen: int) -> CachedKeyState:
+        key_config = await self._fetch_key_config()
         attestation: AttestationVerificationResult | None = None
 
         if self._verify_attestation:
-            att_resp = await self._discovery_get(ATTESTATION_PATH, self._keys_query)
-            try:
-                if att_resp.status_code != 200:
-                    raise MalibuEHBPError(
-                        EHBPErrorCode.ATTESTATION_FAILED,
-                        f"attestation endpoint returned HTTP {att_resp.status_code}",
+            total_wait_s = 0.0
+            attempt = 0
+            while True:
+                if attempt > 0:
+                    key_config = await self._fetch_key_config()
+                att_resp = await self._discovery_get(ATTESTATION_PATH, self._keys_query)
+                try:
+                    if att_resp.status_code == 429:
+                        retry_after_s = parse_retry_after_s(att_resp.headers.get("retry-after"))
+                        if allow_cached_on_429:
+                            cached = self._cached
+                            if self._generation == start_gen and self._is_valid_cached_key(cached):
+                                self._attestation_retry_not_before = self._clock() + retry_after_s
+                                if cached is not None:
+                                    return cached
+                        if (
+                            attempt < MAX_ATTESTATION_429_RETRIES
+                            and total_wait_s + retry_after_s <= MAX_ATTESTATION_TOTAL_RETRY_WAIT_S
+                        ):
+                            await att_resp.aclose()
+                            total_wait_s += retry_after_s
+                            await self._sleep(retry_after_s)
+                            attempt += 1
+                            continue
+                        raise MalibuEHBPError(
+                            EHBPErrorCode.ATTESTATION_FAILED,
+                            "attestation endpoint returned HTTP 429 (rate limited)",
+                        )
+                    if att_resp.status_code != 200:
+                        raise MalibuEHBPError(
+                            EHBPErrorCode.ATTESTATION_FAILED,
+                            f"attestation endpoint returned HTTP {att_resp.status_code}",
+                        )
+                    raw_att = await _read_bounded_async(
+                        att_resp, MAX_ATTESTATION_BYTES, EHBPErrorCode.ATTESTATION_FAILED
                     )
-                raw_att = await _read_bounded_async(
-                    att_resp, MAX_ATTESTATION_BYTES, EHBPErrorCode.ATTESTATION_FAILED
-                )
-            finally:
-                await att_resp.aclose()
+                    break
+                finally:
+                    await att_resp.aclose()
             attestation = _verify_raw_attestation(key_config, raw_att, self._policy)
 
         now = self._clock()
-        return CachedKeyState(
+        state = CachedKeyState(
             key_config=key_config,
             attestation=attestation,
             fetched_at=now,
             expires_at=now + self._ttl_s,
         )
+        if self._generation == start_gen:
+            self._cached = state
+            self._attestation_retry_not_before = 0.0
+        return state

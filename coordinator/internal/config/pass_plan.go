@@ -71,16 +71,23 @@ type PassReputationGateCfg struct {
 	InviteCodesEnabled    bool  `yaml:"invite_codes_enabled"`
 }
 
-// PassRadarConfig configures Stripe Radar list syncing and card-funding guards.
-// BlockedBINs is intentionally empty by default and populated via deployment
-// config only.
+// PassRadarConfig configures Stripe Radar list syncing, checkout payment
+// method configuration, and card-funding guards. When
+// PaymentMethodConfigurationID is set (pmc_...), Pass Checkout passes it as
+// payment_method_configuration and omits payment_method_types[0] so Stripe
+// Link can be offered if enabled in that configuration. When DisableWallets is
+// true, non-Link digital wallets (such as Apple Pay and Google Pay) are
+// rejected at webhook mint time while Stripe Link is allowed because it
+// preserves the underlying card fingerprint. BlockedBINs is intentionally
+// empty by default and populated via deployment config only.
 type PassRadarConfig struct {
-	ActiveCardListID    string   `yaml:"active_card_list_id"`
-	BannedCardListID    string   `yaml:"banned_card_list_id"`
-	Require3DS          bool     `yaml:"require_3ds"`
-	DisableWallets      bool     `yaml:"disable_wallets"`
-	BlockPrepaidFunding bool     `yaml:"block_prepaid_funding"`
-	BlockedBINs         []string `yaml:"blocked_bins"`
+	ActiveCardListID             string   `yaml:"active_card_list_id"`
+	BannedCardListID             string   `yaml:"banned_card_list_id"`
+	PaymentMethodConfigurationID string   `yaml:"payment_method_configuration_id"`
+	Require3DS                   bool     `yaml:"require_3ds"`
+	DisableWallets               bool     `yaml:"disable_wallets"`
+	BlockPrepaidFunding          bool     `yaml:"block_prepaid_funding"`
+	BlockedBINs                  []string `yaml:"blocked_bins"`
 }
 
 // TierConfig returns the configuration for tier ("pass" or "pass_plus").
@@ -210,6 +217,9 @@ func (c Config) validatePassPlan() error {
 	}
 	if strings.TrimSpace(rad.ActiveCardListID) != "" && strings.TrimSpace(rad.ActiveCardListID) == strings.TrimSpace(rad.BannedCardListID) {
 		return fmt.Errorf("pass_plan.radar.active_card_list_id and banned_card_list_id must differ")
+	}
+	if v := strings.TrimSpace(rad.PaymentMethodConfigurationID); v != "" && !stripePaymentMethodConfigIDPattern.MatchString(v) {
+		return fmt.Errorf("pass_plan.radar.payment_method_configuration_id must be a Stripe payment method configuration id (pmc_...)")
 	}
 	if len(rad.BlockedBINs) > 4096 {
 		return fmt.Errorf("pass_plan.radar.blocked_bins must have at most 4096 entries")

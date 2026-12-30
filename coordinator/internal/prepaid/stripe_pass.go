@@ -149,15 +149,20 @@ func (s *Service) passCard() (PassCardStore, StripeStore, bool) {
 	return ps, ss, true
 }
 
-func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, customerID, accountID, tier, priceID, inviteCodeHash, successURL, cancelURL, idempotencyKey string, require3DS bool, expiresAtUnix int64) (stripeCheckoutResp, error) {
+func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, customerID, accountID, tier, priceID, inviteCodeHash, successURL, cancelURL, idempotencyKey, paymentMethodConfigID string, require3DS bool, expiresAtUnix int64) (stripeCheckoutResp, error) {
 	form := url.Values{}
 	form.Set("mode", "subscription")
 	form.Set("customer", customerID)
 	form.Set("client_reference_id", accountID)
 	form.Set("success_url", successURL)
 	form.Set("cancel_url", cancelURL)
-	// Card-only, 1 seat, no trial, no crypto/wallet purchase paths.
-	form.Set("payment_method_types[0]", "card")
+	// 1 seat, no trial; omit payment_method_types[0] when a PMC is configured
+	// because Stripe rejects requests that specify both.
+	if pmcID := strings.TrimSpace(paymentMethodConfigID); pmcID != "" {
+		form.Set("payment_method_configuration", pmcID)
+	} else {
+		form.Set("payment_method_types[0]", "card")
+	}
 	form.Set("payment_method_collection", "always")
 	form.Set("line_items[0][price]", priceID)
 	form.Set("line_items[0][quantity]", "1")
@@ -189,9 +194,13 @@ func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, custome
 	return resp, nil
 }
 
-// CreatePassCheckout opens a card-only Stripe Checkout session for Malibu Pass.
-// Digital wallets are rejected at webhook mint time when disable_wallets is true
-// (Stripe API 2024-06-20 has no wallet_options[link] Checkout parameter).
+// CreatePassCheckout opens a Stripe Checkout session for Malibu Pass.
+// When pass_plan.radar.payment_method_configuration_id is set, Checkout passes
+// payment_method_configuration and omits payment_method_types[0] (Stripe rejects
+// requests specifying both); otherwise it forces payment_method_types[0]=card.
+// When disable_wallets is true, non-Link digital wallets are rejected at
+// webhook mint time while Stripe Link is allowed because it preserves the
+// underlying card fingerprint.
 func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutRequest) (UnlimitedCheckoutResult, error) {
 	ps, ss, ok := s.passCard()
 	if !ok || ss == nil {
@@ -245,12 +254,13 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 	}
 	_ = s.fillStripeCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	passCfg := ps.PassPlanConfig()
+	paymentMethodConfigID := strings.TrimSpace(passCfg.Radar.PaymentMethodConfigurationID)
 	expiresAt := now.Add(unlimitedCheckoutSessionTTL).Unix()
 	var idemKey string
 	if raw := strings.TrimSpace(req.IdempotencyKey); raw != "" {
 		idemKey = scopedUnlimitedCheckoutIdemKey(req.AccountID, "pass:"+raw)
 	}
-	sess, err := s.stripeClient.createPassCheckoutSession(ctx, customerID, req.AccountID, check.Tier, check.StripePriceID, req.InviteCodeHash, req.SuccessURL, req.CancelURL, idemKey, passCfg.Radar.Require3DS, expiresAt)
+	sess, err := s.stripeClient.createPassCheckoutSession(ctx, customerID, req.AccountID, check.Tier, check.StripePriceID, req.InviteCodeHash, req.SuccessURL, req.CancelURL, idemKey, paymentMethodConfigID, passCfg.Radar.Require3DS, expiresAt)
 	if err != nil {
 		releaseInvite()
 		return UnlimitedCheckoutResult{}, fmt.Errorf("%w: pass checkout session: %v", ErrStripeUpstream, err)
@@ -370,6 +380,15 @@ func (s *Service) RevokePassAtStripe(ctx context.Context, in billing.PassRevokeI
 	return res, stripeCanceled, refunded, nil
 }
 
+// isDisallowedPassWallet reports whether a card wallet type is blocked when
+// disable_wallets is enabled. Stripe Link preserves the real underlying card
+// fingerprint, whereas Apple Pay, Google Pay, and other DPAN wallets remain
+// blocked.
+func isDisallowedPassWallet(walletType string) bool {
+	wt := strings.ToLower(strings.TrimSpace(walletType))
+	return wt != "" && wt != "link"
+}
+
 func iinMatchesBlockedBIN(iin string, blocked []string) bool {
 	iin = strings.TrimSpace(iin)
 	if iin == "" || len(blocked) == 0 {
@@ -476,7 +495,7 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 		rejectReason = "charge_reversed"
 	case radarCfg.BlockPrepaidFunding && (strings.TrimSpace(card.Funding) == "" || strings.EqualFold(card.Funding, "unknown") || strings.EqualFold(card.Funding, "prepaid")):
 		rejectReason = "prepaid_card_blocked"
-	case radarCfg.DisableWallets && strings.TrimSpace(card.WalletType) != "":
+	case radarCfg.DisableWallets && isDisallowedPassWallet(card.WalletType):
 		rejectReason = "digital_wallet_blocked"
 	case len(radarCfg.BlockedBINs) > 0 && strings.TrimSpace(card.IIN) == "":
 		rejectReason = "missing_iin"

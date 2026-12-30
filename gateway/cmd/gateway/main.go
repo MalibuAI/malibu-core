@@ -706,6 +706,9 @@ func main() {
 	// Transactional payment confirmation emails; returns at once unless
 	// notifications.enabled is true and payment_emails_disabled is false.
 	go gatewayRouter.RunPaymentEmailNotifier(bgCtx)
+	// Notice that Malibu does not renew a plan; returns at once unless
+	// notifications.enabled is true and plan_non_renewal_disabled is false.
+	go gatewayRouter.RunPlanNonRenewalNotifier(bgCtx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.

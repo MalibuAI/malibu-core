@@ -25,7 +25,9 @@ const (
 
 const subscriptionBanMaxRows = 200
 
-// Rows are never deleted or replaced: a lifted ban is the audit trail.
+// Rows are never deleted or replaced: a lifted ban is the audit trail. An insert
+// for an account with an active ban is ignored without an error: a writer must
+// check the row count.
 const subscriptionBanSchema = `
 CREATE TABLE IF NOT EXISTS subscription_bans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

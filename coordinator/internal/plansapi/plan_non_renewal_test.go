@@ -66,3 +66,27 @@ func TestGrantRoutesRefuseStoppedAccount(t *testing.T) {
 		}
 	}
 }
+
+func getNotices(store *billing.Store, clock func() time.Time, method, key, query string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, PlanNonRenewalNoticesPath+query, nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	NewPlanNonRenewalNoticesHandler(UnlimitedNudgeDeps{GatewayServiceToken: "gw-tok", Store: store, Logger: zerolog.Nop(), Now: clock}).ServeHTTP(rec, req)
+	return rec
+}
+
+func TestPlanNonRenewalNoticesRoute(t *testing.T) {
+	store := openTestBillingStore(t)
+	clock := func() time.Time { return time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC) }
+	for _, tc := range []struct {
+		method, key, query string
+		want               int
+	}{
+		{http.MethodGet, "wrong", "", 401}, {http.MethodPost, "gw-tok", "", 405}, {http.MethodGet, "gw-tok", "?limit=0", 400},
+		{http.MethodGet, "gw-tok", "?limit=501", 400}, {http.MethodGet, "gw-tok", "?after_id=-1", 400}, {http.MethodGet, "gw-tok", "", 200},
+	} {
+		if rec := getNotices(store, clock, tc.method, tc.key, tc.query); rec.Code != tc.want || (tc.want == 200 && !strings.Contains(rec.Body.String(), `"notices":[]`)) {
+			t.Fatalf("%+v: %d %s", tc, rec.Code, rec.Body)
+		}
+	}
+}

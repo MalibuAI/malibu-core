@@ -47,6 +47,11 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 		Store:               billingStore,
 		Logger:              logger.With().Str("subsystem", "plans_long_wait").Logger(),
 	}))
+	mux.Handle(plansapi.PlanNonRenewalNoticesPath, plansapi.NewPlanNonRenewalNoticesHandler(plansapi.UnlimitedNudgeDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "plans_non_renewal").Logger(),
+	}))
 	mux.Handle(plansapi.RecentPaymentEventsPath, plansapi.NewRecentPaymentEventsHandler(plansapi.RecentPaymentEventsDeps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		Store:               billingStore,

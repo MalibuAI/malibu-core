@@ -133,7 +133,7 @@ func TestPassSummaryShowsAutomaticLock(t *testing.T) {
 }
 
 // A period paid from balance never renews by itself; the lock stops the next
-// purchase and the renewal reminder.
+// purchase, the renewal reminder, and is announced by email.
 func TestRenewalLockOnBalancePeriod(t *testing.T) {
 	store := newTestStripeBillingStore(t)
 	ctx := context.Background()
@@ -169,6 +169,84 @@ func TestRenewalLockOnBalancePeriod(t *testing.T) {
 	}
 	if bal, err := store.PrepaidBalanceFor(ctx, "acct_b"); err != nil || bal.Available() != 100_000_000-UnlimitedPriceFor(1) {
 		t.Fatalf("balance %+v %v", bal, err)
+	}
+	got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, now)
+	if err != nil || len(got) != 1 || got[0].Banned || got[0].PeriodEndUTC != end.Format(time.RFC3339) {
+		t.Fatalf("notices %+v %v", got, err)
+	}
+	if got, err := store.ListPlanNonRenewalNotices(ctx, got[0].ID, 100, now); err != nil || len(got) != 0 {
+		t.Fatalf("page after the last id: %+v %v", got, err)
+	}
+	if got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, end); err != nil || len(got) != 0 {
+		t.Fatalf("listed after the period: %+v %v", got, err)
+	}
+}
+
+// A plan ended at once can end after the lock, when Stripe failed at first. The
+// notice carries the time it ended.
+func TestPlanNonRenewalNoticeEndTime(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 23, 50, 0, 0, time.UTC)
+	ended := now.Add(20 * time.Minute)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.RevocationEnabled = true, true
+	store.SetUnlimitedPlanConfig(cfg)
+	seedPrepaidAccount(t, store, "acct_b", 100_000_000)
+	if _, err := store.SubscribeUnlimitedAgents(ctx, "acct_b", 1, "k1", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	mustExecTest(t, store, `INSERT INTO pass_subscriptions (account_id, tier, stripe_subscription_id, status, current_period_end_ms, canceled_at_ms, created_at_utc, updated_at_utc)
+VALUES ('acct_b', 'pass', 'sub_p', 'canceled', ?, ?, '', '')`, now.Add(PlanDuration).UnixMilli(), ended.UnixMilli())
+	for plan, sub := range map[string]string{"unlimited": "", "pass": "sub_p"} {
+		if _, err := store.LockPlanRenewal(ctx, "acct_b", plan, RenewalLockSourceOperator, RenewalLockModeNow, sub, "terms", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_b", Reason: UnlimitedRevokeReasonOperatorAbuse}, ended); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, ended)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("notices %+v %v", got, err)
+	}
+	for _, n := range got {
+		if n.EndedAtUTC != ended.Format(time.RFC3339) || n.LockedAtUTC != now.Format(time.RFC3339) || n.PeriodEndUTC != "" {
+			t.Fatalf("notice %+v", n)
+		}
+	}
+	// Turning renewal off earlier is not the end of the plan.
+	mustExecTest(t, store, `UPDATE pass_subscriptions SET canceled_at_ms = ?`, now.Add(-time.Hour).UnixMilli())
+	got, err = store.ListPlanNonRenewalNotices(ctx, 0, 100, ended)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("notices %+v %v", got, err)
+	}
+	for _, n := range got {
+		if n.Tier == "pass" && n.EndedAtUTC != n.LockedAtUTC {
+			t.Fatalf("notice %+v", n)
+		}
+	}
+}
+
+func TestPlanNonRenewalNoticesQueryPlan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	rows, err := store.db.Query(`EXPLAIN QUERY PLAN `+planNonRenewalNoticesSQL, 0, 1, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	got := plan.String()
+	if strings.Contains(got, "SCAN ") || !strings.Contains(got, "idx_plan_renewal_locks_active") {
+		t.Fatalf("query plan:\n%s", got)
 	}
 }
 

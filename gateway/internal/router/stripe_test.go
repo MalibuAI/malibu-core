@@ -191,6 +191,8 @@ func TestStripeCheckoutRelaysRefusals(t *testing.T) {
 		{http.StatusForbidden, "card_payments_paused", "Too many card payments failed. You can pay by card again after 2026-12-25 14:05 UTC. Crypto top-ups still work"},
 		{http.StatusConflict, "idempotency_key_reused", "Idempotency-Key was already used for another top-up; send a new one"},
 		{http.StatusConflict, "plan_already_active", "The Unlimited plan is already active; it can be renewed within 7 days of the end of the period"},
+		{http.StatusForbidden, "plan_not_renewed", "Malibu does not renew this plan for your account, so it cannot be turned back on or bought again. Pay as you go still works"},
+		{http.StatusForbidden, "subscriptions_unavailable", "Subscriptions are not available for this account. Questions: team@malibu.tech"},
 		{http.StatusConflict, "plan_sold_out", "The Unlimited plan is at capacity; try again later"},
 		{http.StatusConflict, "mode_unavailable", "Paying for the Unlimited plan by Alipay or WeChat Pay is not available"},
 		{http.StatusConflict, "balance_owed", "This account has an unpaid amount that a payment settles first. Top up at least $9.67 by card, then buy the plan"},

@@ -11,7 +11,7 @@ import (
 
 // Renewal locks (SPEC-005 §2.1j). A lock records that Malibu does not renew a
 // plan. The plan runs to the end of its period, renewal cannot be turned back
-// on, and the customer is told by email.
+// on, and the gateway emails the customer (ListPlanNonRenewalNotices).
 
 // ErrPlanNotRenewed refuses a renewal, purchase or seat increase of a plan
 // that Malibu decided not to renew.
@@ -39,13 +39,16 @@ const (
 	// RenewalLockModeNow ends the plan at once, without a refund.
 	RenewalLockModeNow = "now"
 
-	renewalLockMaxRows = 200
+	renewalLockMaxRows         = 200
+	maxPlanNonRenewalNoticeRow = 500
 )
 
 // Rows are never deleted: a released lock is the audit trail. ban_id is the ban
 // that was active when an operator lock was recorded; lifting that ban releases
 // the lock. 0 is a lock of its own. The insert trigger runs before the unique
-// indexes, so INSERT OR REPLACE cannot take the place of a row either.
+// indexes, so INSERT OR REPLACE cannot take the place of a row either. An
+// insert that repeats an active lock is ignored without an error: a writer must
+// check the row count.
 const renewalLockSchema = `
 CREATE TABLE IF NOT EXISTS plan_renewal_locks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -119,6 +122,21 @@ type RenewalLockStatus struct {
 	Plans               []RenewalLockPlanState `json:"plans"`
 	Locks               []RenewalLock          `json:"locks"`
 	Bans                []SubscriptionBan      `json:"bans"`
+}
+
+// PlanNonRenewalNotice is one customer to email about a plan that is not
+// renewed, or that was ended at once (Mode "now", with EndedAtUTC). It carries no
+// address and no operator note.
+type PlanNonRenewalNotice struct {
+	ID           int64  `json:"id"`
+	AccountID    string `json:"account_id"`
+	Tier         string `json:"tier"` // unlimited, pass or pass_plus
+	Mode         string `json:"mode"`
+	PeriodEndUTC string `json:"period_end_utc,omitempty"`
+	EndedAtUTC   string `json:"ended_at_utc,omitempty"`
+	LockedAtUTC  string `json:"locked_at_utc"`
+	// Banned reports that the account itself is banned from subscriptions.
+	Banned bool `json:"subscriptions_banned"`
 }
 
 // ValidRenewalLockPlan reports whether plan can be locked.
@@ -328,6 +346,75 @@ SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_
 			return nil, fmt.Errorf("renewal lock: scan: %w", err)
 		}
 		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// planNonRenewalNoticesSQL lists active locks whose plan still runs and does
+// not renew, and those of the last days that ended a plan at once. A live
+// subscription that still renews is left out: Stripe has not confirmed the
+// change, so the email would be wrong. When both sources locked one
+// subscription only the first lock is listed. A plan ended at once can end later
+// than its lock when Stripe failed at first, so its end is read from the ledger.
+const planNonRenewalNoticesSQL = `
+SELECT id, account_id, tier, mode, end_ms, locked_at_utc, MAX(locked_at_utc, ended_at_utc),
+       EXISTS (SELECT 1 FROM subscription_bans b WHERE b.account_id = notices.account_id AND b.released_at_utc = '')
+  FROM (
+    SELECT l.id, l.account_id, l.mode, l.locked_at_utc,
+           CASE l.plan WHEN 'pass' THEN COALESCE(p.tier, '') ELSE 'unlimited' END AS tier,
+           CASE WHEN l.plan = 'pass' THEN CASE WHEN p.status IN (` + passLiveStatusSQL + `) AND (p.status <> 'active' OR p.cancel_at_period_end = 0) THEN -1
+                                               WHEN p.status IN (` + passLiveStatusSQL + `) THEN p.current_period_end_ms ELSE 0 END
+                WHEN u.id IS NOT NULL THEN CASE WHEN u.status IN ('trialing','active') AND u.cancel_at_period_end = 1 THEN u.current_period_end_ms ELSE -1 END
+                ELSE COALESCE((SELECT MAX(period_end_ms) FROM plan_fee_charges
+                       WHERE plan_fee_charges.account_id = l.account_id AND tier = 'unlimited' AND ` + unrevokedFeeSQL + `), 0)
+           END AS end_ms,
+           COALESCE(CASE WHEN l.mode <> 'now' THEN ''
+                WHEN l.plan = 'pass' THEN strftime('%Y-%m-%dT%H:%M:%SZ', p.canceled_at_ms / 1000, 'unixepoch')
+                ELSE (SELECT MIN(r.created_at_utc) FROM plan_fee_revocations r
+                       WHERE r.account_id = l.account_id AND r.created_at_utc >= l.locked_at_utc)
+           END, '') AS ended_at_utc
+      FROM plan_renewal_locks l
+      LEFT JOIN unlimited_subscriptions u ON l.plan = 'unlimited' AND u.account_id = l.account_id
+            AND u.status IN (` + unlimitedLiveStatusSQL + `)
+      LEFT JOIN pass_subscriptions p ON l.plan = 'pass' AND p.account_id = l.account_id
+            AND p.stripe_subscription_id = l.stripe_subscription_id
+     WHERE l.released_at_utc = '' AND l.id > ?1
+       AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks e
+            WHERE e.account_id = l.account_id AND e.plan = l.plan AND e.mode = l.mode AND e.id < l.id
+              AND e.released_at_utc = '' AND e.stripe_subscription_id = l.stripe_subscription_id)) notices
+ WHERE CASE mode WHEN 'now' THEN end_ms >= 0 AND end_ms <= ?2 AND locked_at_utc > ?4 ELSE end_ms > ?2 END
+ ORDER BY id LIMIT ?3`
+
+// planEndedNoticeMaxAge bounds the email about a plan ended at once: after a
+// longer outage an operator tells the customer.
+const planEndedNoticeMaxAge = 7 * 24 * time.Hour
+
+// ListPlanNonRenewalNotices returns, by ascending id above afterID, the
+// customers to email that their plan is not renewed. A lock stays listed until
+// its period ends or it is released; the gateway emails each one once.
+func (s *Store) ListPlanNonRenewalNotices(ctx context.Context, afterID int64, limit int, now time.Time) ([]PlanNonRenewalNotice, error) {
+	if afterID < 0 || limit < 1 || limit > maxPlanNonRenewalNoticeRow {
+		return nil, ErrPlanInvalidInput
+	}
+	rows, err := s.reader().QueryContext(ctx, planNonRenewalNoticesSQL, afterID, now.UTC().UnixMilli(), limit, now.UTC().Add(-planEndedNoticeMaxAge).Format(time.RFC3339))
+	if err != nil {
+		return nil, fmt.Errorf("renewal lock: notices: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []PlanNonRenewalNotice{}
+	for rows.Next() {
+		var n PlanNonRenewalNotice
+		var endMs int64
+		var endedAt string
+		if err := rows.Scan(&n.ID, &n.AccountID, &n.Tier, &n.Mode, &endMs, &n.LockedAtUTC, &endedAt, &n.Banned); err != nil {
+			return nil, fmt.Errorf("renewal lock: scan notice: %w", err)
+		}
+		if n.Mode == RenewalLockModePeriodEnd {
+			n.PeriodEndUTC = lockTimeUTC(endMs)
+		} else {
+			n.EndedAtUTC = endedAt
+		}
+		out = append(out, n)
 	}
 	return out, rows.Err()
 }

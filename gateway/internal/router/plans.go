@@ -34,6 +34,9 @@ const (
 	// unlimited/checkout only, for consent-gated Meta CAPI matching (never
 	// derived from Stripe webhook calls).
 	plansBuyerClientIPHeader = "X-MacProvider-Buyer-IP"
+	// plansAccountVerifiedHeader carries whether the account holds a verified
+	// OAuth identity on /internal/plans/me, never forwarded from client input.
+	plansAccountVerifiedHeader = "X-MacProvider-Account-Verified"
 )
 
 // recoverableLoginProviders are the sign-in methods that can get a key back
@@ -161,6 +164,18 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var extraHeaders map[string]string
+	if route == "me" {
+		accountVerified := false
+		if validation.AccountID != "" && !strings.HasPrefix(validation.AccountID, "demo:") &&
+			strings.TrimSpace(r.Header.Get("X-Demo-Token")) == "" {
+			if bearer, ok := extractBearerToken(r.Header.Get("Authorization")); !ok || !strings.HasPrefix(bearer, walletSessionBearerPrefix) {
+				accountVerified = s.accountHasVerifiedIdentity(r.Context(), validation.AccountID)
+			}
+		}
+		extraHeaders = map[string]string{
+			plansAccountVerifiedHeader: strconv.FormatBool(accountVerified),
+		}
+	}
 	if route == "pass/checkout" || route == "pass/waitlist" {
 		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
 			extraHeaders = map[string]string{plansBuyerEmailHeader: email}

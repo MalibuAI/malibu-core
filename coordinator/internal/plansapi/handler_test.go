@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
 )
@@ -350,5 +351,60 @@ func TestPlansHandlerStripeDepositActivatesStarterPlan(t *testing.T) {
 	}
 	if !sum.Active || sum.Subscription == nil || sum.Subscription.Tier != "starter" || sum.CommittedCredits != 9_000_000 {
 		t.Fatalf("unexpected summary after Stripe plan activation: %+v", sum)
+	}
+}
+
+func TestPlansHandlerMeIncludesFreeAccessSummary(t *testing.T) {
+	store := openTestBillingStore(t)
+	store.SetFreeAccessConfig(config.FreeAccessConfig{
+		Enabled:             true,
+		GlobalDailyRequests: 1000,
+		Models: []config.FreeAccessModelConfig{
+			{Model: "gpt-6-luna-free", PaidModel: "gpt-6-luna", MinTier: config.FreeAccessTierTestDrive, GlobalDailyRequests: 500},
+		},
+	})
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	h := NewHandler(Deps{
+		GatewayServiceToken: "gw-secret-token",
+		Store:               store,
+		Logger:              zerolog.Nop(),
+		Now:                 func() time.Time { return now },
+	})
+
+	callMe := func(accountID string, verifiedVals ...string) billing.PlanAccountSummary {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, PlansPrefix+"me", nil)
+		req.Header.Set("Authorization", "Bearer gw-secret-token")
+		req.Header.Set(AccountIDHeader, accountID)
+		for _, v := range verifiedVals {
+			req.Header.Add(AccountVerifiedHeader, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET me status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var sum billing.PlanAccountSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatalf("unmarshal me: %v", err)
+		}
+		if sum.FreeAccess == nil {
+			t.Fatalf("expected free_access in /me response")
+		}
+		return sum
+	}
+
+	if fa := callMe("acct_fa_1").FreeAccess; !fa.Enabled || fa.Tier != "none" || fa.Entitled {
+		t.Fatalf("expected none without verified header, got %+v", fa)
+	}
+	if fa := callMe("acct_fa_1", "true", "false").FreeAccess; fa.Tier != "none" || fa.Entitled {
+		t.Fatalf("expected ambiguous duplicate headers rejected to none, got %+v", fa)
+	}
+	if fa := callMe("acct_fa_1", "true").FreeAccess; fa.Tier != config.FreeAccessTierTestDrive || !fa.Entitled || fa.DailyLimit != 25 || fa.RemainingToday != 25 {
+		t.Fatalf("expected test_drive for verified header, got %+v", fa)
+	}
+	seedDeposit(t, store, "acct_fa_ep", "nonce_ep", 5_000_000, now)
+	if fa := callMe("acct_fa_ep", "false").FreeAccess; fa.Tier != config.FreeAccessTierEntryPaid || !fa.Entitled || fa.DailyLimit != 100 {
+		t.Fatalf("expected entry_paid for $5 deposit, got %+v", fa)
 	}
 }

@@ -32,6 +32,10 @@ const (
 	// unlimited/checkout only, for consent-gated Meta CAPI matching.
 	BuyerClientIPHeader = "X-MacProvider-Buyer-IP"
 
+	// AccountVerifiedHeader carries whether the account holds a verified OAuth
+	// identity, set exclusively by the gateway on /internal/plans/me.
+	AccountVerifiedHeader = "X-MacProvider-Account-Verified"
+
 	maxRequestBodyBytes = 16 << 10
 )
 
@@ -168,12 +172,22 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request, accountID string) {
-	summary, err := h.deps.Store.GetPlanAccountSummary(r.Context(), accountID, h.deps.Now())
+	now := h.deps.Now()
+	summary, err := h.deps.Store.GetPlanAccountSummary(r.Context(), accountID, now)
 	if err != nil {
 		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plans summary lookup failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not load plan summary")
 		return
 	}
+	verifiedVals := r.Header.Values(AccountVerifiedHeader)
+	accountVerified := len(verifiedVals) == 1 && strings.EqualFold(strings.TrimSpace(verifiedVals[0]), "true")
+	fa, err := h.deps.Store.GetFreeAccessAccountSummary(r.Context(), accountID, accountVerified, now)
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("free access summary lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not load plan summary")
+		return
+	}
+	summary.FreeAccess = &fa
 	writeJSON(w, http.StatusOK, summary)
 }
 

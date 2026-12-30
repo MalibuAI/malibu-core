@@ -152,6 +152,8 @@ type PlanAccountSummary struct {
 	// spend-down or full refund; excludes promo credits, operator grants, and
 	// unpaid/incomplete checkouts).
 	HasPaidHistory *bool `json:"has_paid_history,omitempty"`
+	// FreeAccess reports the account's current daily free-model tier and usage.
+	FreeAccess *FreeAccessAccountSummary `json:"free_access,omitempty"`
 }
 
 // MemberSummary is the member tier an account holds and what it earns.

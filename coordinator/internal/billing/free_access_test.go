@@ -748,3 +748,111 @@ func TestValidateFreeAccessRateCard(t *testing.T) {
 		t.Fatalf("overlay-backed model rejected: %v", err)
 	}
 }
+
+func TestGetFreeAccessAccountSummary(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 15, 30, 0, 0, time.UTC)
+	day := freeAccessDay(now)
+	wantReset := "2026-12-31T00:00:00Z"
+
+	store := openTestBillingStore(t)
+
+	// Invalid aggregate prefix refused.
+	if _, err := store.GetFreeAccessAccountSummary(ctx, "*m:gpt-6-luna-free", true, now); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("expected ErrRoutedInvalid for '*' prefix, got %v", err)
+	}
+
+	// Disabled config.
+	got, err := store.GetFreeAccessAccountSummary(ctx, "acct_off", true, now)
+	if err != nil {
+		t.Fatalf("disabled summary: %v", err)
+	}
+	if got.Enabled || got.Tier != "none" || got.Entitled || got.DailyLimit != 0 || got.UsedToday != 0 || got.RemainingToday != 0 || got.ResetsAtUTC != wantReset {
+		t.Fatalf("unexpected disabled summary: %+v", got)
+	}
+
+	// Legacy single-model mode.
+	enableFreeAccessForTest(store, 2, 100)
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_legacy_none", true, now)
+	if err != nil {
+		t.Fatalf("legacy unentitled: %v", err)
+	}
+	if !got.Enabled || got.Tier != "none" || got.Entitled || got.DailyLimit != 0 || got.RemainingToday != 0 || got.ResetsAtUTC != wantReset {
+		t.Fatalf("unexpected legacy unentitled summary: %+v", got)
+	}
+
+	seedFreePlanAccount(t, store, "acct_legacy_paid", "starter", 9_000_000, now)
+	if _, err := admitFree(t, store, "acct_legacy_paid", "req-leg-1", now); err != nil {
+		t.Fatalf("admitFree 1: %v", err)
+	}
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_legacy_paid", false, now)
+	if err != nil {
+		t.Fatalf("legacy paid: %v", err)
+	}
+	if !got.Enabled || got.Tier != config.FreeAccessTierEntryPaid || !got.Entitled || got.DailyLimit != 2 || got.UsedToday != 1 || got.RemainingToday != 1 || got.ResetsAtUTC != wantReset {
+		t.Fatalf("unexpected legacy paid summary: %+v", got)
+	}
+
+	// Exhausted cap clamps remaining_today to 0 (even if usage row exceeds limit).
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO free_access_usage (day, account_id, requests) VALUES (?, ?, 5) ON CONFLICT(day, account_id) DO UPDATE SET requests = 5`, day, "acct_legacy_paid"); err != nil {
+		t.Fatalf("seed usage overflow: %v", err)
+	}
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_legacy_paid", false, now)
+	if err != nil {
+		t.Fatalf("legacy exhausted: %v", err)
+	}
+	if got.RemainingToday != 0 || got.UsedToday != 5 || got.DailyLimit != 2 {
+		t.Fatalf("unexpected legacy exhausted summary: %+v", got)
+	}
+
+	// Multi-model tiered mode.
+	multiCfg := config.FreeAccessConfig{
+		Enabled:             true,
+		GlobalDailyRequests: 1000,
+		Models: []config.FreeAccessModelConfig{
+			{Model: "gpt-6-luna-free", PaidModel: "gpt-6-luna", MinTier: config.FreeAccessTierTestDrive, GlobalDailyRequests: 500},
+			{Model: "deepseek-v4.1-flash-1214-free", PaidModel: "deepseek-v4.1-flash-1214", MinTier: config.FreeAccessTierEntryPaid, GlobalDailyRequests: 500},
+		},
+	}
+	store.SetFreeAccessConfig(multiCfg)
+
+	// Unverified account with no deposit -> none.
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_unverified", false, now)
+	if err != nil || !got.Enabled || got.Tier != "none" || got.Entitled || got.DailyLimit != 0 {
+		t.Fatalf("unexpected unverified summary: %+v err=%v", got, err)
+	}
+
+	// Verified account -> test_drive (25/day).
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_td", true, now)
+	if err != nil || !got.Enabled || got.Tier != config.FreeAccessTierTestDrive || !got.Entitled || got.DailyLimit != 25 || got.UsedToday != 0 || got.RemainingToday != 25 {
+		t.Fatalf("unexpected test_drive summary: %+v err=%v", got, err)
+	}
+
+	// $5 paid deposit -> entry_paid (100/day).
+	seedAdditionalPrepaidDeposit(t, store, "acct_ep", "n-ep", 5_000_000, now)
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_ep", false, now)
+	if err != nil || !got.Enabled || got.Tier != config.FreeAccessTierEntryPaid || !got.Entitled || got.DailyLimit != 100 || got.RemainingToday != 100 {
+		t.Fatalf("unexpected entry_paid summary: %+v err=%v", got, err)
+	}
+
+	// Pro plan -> pro_plus (250/day).
+	seedFreePlanAccount(t, store, "acct_pp", "pro", 49_000_000, now)
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_pp", false, now)
+	if err != nil || !got.Enabled || got.Tier != config.FreeAccessTierProPlus || !got.Entitled || got.DailyLimit != 250 || got.RemainingToday != 250 {
+		t.Fatalf("unexpected pro_plus summary: %+v err=%v", got, err)
+	}
+
+	// Open dispute/clawback blocks entitlement while preserving used_today.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO free_access_usage (day, account_id, requests) VALUES (?, ?, 3)`, day, "acct_pp"); err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, dispute_frozen, clawback_owed_credits, created_at_utc, updated_at_utc)
+VALUES ('acct_pp', 'cus_pp_frozen', 1, 0, datetime('now'), datetime('now'))`); err != nil {
+		t.Fatalf("seed dispute freeze: %v", err)
+	}
+	got, err = store.GetFreeAccessAccountSummary(ctx, "acct_pp", true, now)
+	if err != nil || !got.Enabled || got.Tier != "none" || got.Entitled || got.DailyLimit != 0 || got.UsedToday != 3 || got.RemainingToday != 0 {
+		t.Fatalf("unexpected dispute-blocked summary: %+v err=%v", got, err)
+	}
+}

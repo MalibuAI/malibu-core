@@ -1079,14 +1079,6 @@ class ProdComposeTest(unittest.TestCase):
             "enabled": True,
             "models": [
                 {
-                    "model_id": "glm-5.3-flash-free",
-                    "paid_model_id": "glm-5.3-flash",
-                    "upstream_id": "glm-5.3-flash-free",
-                    "min_tier": "test_drive",
-                    "max_output_tokens": 16384,
-                    "context_window": 131072,
-                },
-                {
                     "model_id": "deepseek-v4.1-flash-1214-free",
                     "paid_model_id": "deepseek-v4.1-flash-1214",
                     "upstream_id": "deepseek-v4.1-flash-1214-free",
@@ -1106,7 +1098,7 @@ class ProdComposeTest(unittest.TestCase):
                     "model_id": "gpt-6-luna-free",
                     "paid_model_id": "gpt-6-luna",
                     "upstream_id": "gpt-6-luna-free",
-                    "min_tier": "pro_plus",
+                    "min_tier": "test_drive",
                     "max_output_tokens": 32768,
                     "context_window": 131072,
                 },

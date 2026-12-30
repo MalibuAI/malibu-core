@@ -259,6 +259,110 @@ func freeAccessReleaseTx(ctx context.Context, conn *sql.Conn, hold RoutedHold) e
 	return nil
 }
 
+// FreeAccessAccountSummary reports an account's current free-access tier and
+// daily UTC request usage. It mirrors admitFreeAccessHold's entitlement,
+// dispute/clawback block, and legacy vs multi-model rules.
+type FreeAccessAccountSummary struct {
+	Enabled        bool   `json:"enabled"`
+	Tier           string `json:"tier"`
+	Entitled       bool   `json:"entitled"`
+	DailyLimit     int64  `json:"daily_limit"`
+	UsedToday      int64  `json:"used_today"`
+	RemainingToday int64  `json:"remaining_today"`
+	ResetsAtUTC    string `json:"resets_at_utc"`
+}
+
+// GetFreeAccessAccountSummary returns the account's free-access entitlement
+// and UTC-day usage without mutating state.
+func (s *Store) GetFreeAccessAccountSummary(ctx context.Context, accountID string, accountVerified bool, now time.Time) (FreeAccessAccountSummary, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return FreeAccessAccountSummary{}, ErrPlanInvalidInput
+	}
+	if strings.HasPrefix(accountID, "*") {
+		return FreeAccessAccountSummary{}, fmt.Errorf("%w: invalid account_id", ErrRoutedInvalid)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	utcNow := now.UTC()
+	nextUTCMidnight := time.Date(utcNow.Year(), utcNow.Month(), utcNow.Day()+1, 0, 0, 0, 0, time.UTC).Format("2006-01-02T00:00:00Z")
+
+	cfg := s.freeAccessConfig()
+	if !cfg.Enabled {
+		return FreeAccessAccountSummary{
+			Enabled:     false,
+			Tier:        "none",
+			Entitled:    false,
+			ResetsAtUTC: nextUTCMidnight,
+		}, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return FreeAccessAccountSummary{}, fmt.Errorf("free access: begin summary tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	day := freeAccessDay(utcNow)
+	used, err := freeAccessCountTx(ctx, tx, day, accountID)
+	if err != nil {
+		return FreeAccessAccountSummary{}, err
+	}
+	bal, err := prepaidBalance(ctx, tx, accountID)
+	if err != nil {
+		return FreeAccessAccountSummary{}, err
+	}
+	summary := FreeAccessAccountSummary{
+		Enabled:     true,
+		Tier:        "none",
+		Entitled:    false,
+		UsedToday:   used,
+		ResetsAtUTC: nextUTCMidnight,
+	}
+
+	var (
+		tier       string
+		dailyLimit int64
+	)
+	if len(cfg.Models) == 0 {
+		entitled, err := freeAccessEntitledTx(ctx, tx, accountID, utcNow)
+		if err != nil {
+			return FreeAccessAccountSummary{}, err
+		}
+		if !entitled || bal.StripeBlocked() {
+			return summary, nil
+		}
+		tier = config.FreeAccessTierEntryPaid
+		dailyLimit = cfg.PerAccountDailyRequests
+	} else {
+		tiers := cfg.EffectiveTiers()
+		resolvedTier, entitled, err := resolveFreeAccessTierTx(ctx, tx, tiers, accountID, bal.PaidCredits, accountVerified, utcNow)
+		if err != nil {
+			return FreeAccessAccountSummary{}, err
+		}
+		if !entitled || bal.StripeBlocked() {
+			return summary, nil
+		}
+		tierCfg, ok := tiers.TierConfig(resolvedTier)
+		if !ok {
+			return summary, nil
+		}
+		tier = resolvedTier
+		dailyLimit = tierCfg.PerAccountDailyRequests
+	}
+
+	remaining := dailyLimit - used
+	if remaining < 0 {
+		remaining = 0
+	}
+	summary.Tier = tier
+	summary.Entitled = true
+	summary.DailyLimit = dailyLimit
+	summary.RemainingToday = remaining
+	return summary, nil
+}
+
 // FreeAccessUsage reports the free requests counted for day (UTC,
 // YYYY-MM-DD) for accountID and in total.
 func (s *Store) FreeAccessUsage(ctx context.Context, day, accountID string) (account, global int64, err error) {

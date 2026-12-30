@@ -218,6 +218,9 @@ func (h *Handler) passCardUnavailable(w http.ResponseWriter) bool {
 }
 
 func (h *Handler) writePassError(w http.ResponseWriter, accountID, op string, err error) {
+	if writePlanRefusal(w, err) {
+		return
+	}
 	var paused *billing.CardPaymentsPausedError
 	switch {
 	case errors.As(err, &paused):

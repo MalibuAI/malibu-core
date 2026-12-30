@@ -46,6 +46,10 @@ SELECT id, account_id, period_end_ms, agents
           AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = l.id))
    AND NOT EXISTS (SELECT 1 FROM unlimited_subscriptions u
         WHERE u.account_id = plan_fee_charges.account_id AND u.status IN (`+unlimitedLiveStatusSQL+`))
+   AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks k
+        WHERE k.account_id = plan_fee_charges.account_id AND k.plan = 'unlimited' AND k.released_at_utc = '')
+   AND NOT EXISTS (SELECT 1 FROM subscription_bans b
+        WHERE b.account_id = plan_fee_charges.account_id AND b.released_at_utc = '')
  ORDER BY id LIMIT ?5`, afterID, UnlimitedFundingBalance, nowMs, nowMs+within.Milliseconds(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("unlimited plan: ending periods: %w", err)

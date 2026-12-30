@@ -63,6 +63,7 @@ var (
 var _ UnlimitedCardStore = (*billing.Store)(nil)
 
 type UnlimitedCardStore interface {
+	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
 	UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode string, seats int, now time.Time) (billing.UnlimitedCheckoutCheck, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
 	GetUnlimitedSubscriptionByID(ctx context.Context, sub string) (billing.UnlimitedCardSubscription, bool, error)
@@ -785,6 +786,9 @@ func (s *Service) ResumeUnlimited(ctx context.Context, accountID string) error {
 		return err
 	}
 	defer unlock()
+	if err := us.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanUnlimited, sub.StripeSubscriptionID); err != nil {
+		return err
+	}
 	// Resuming agrees to a later card charge, so an account that may not pay
 	// by card, or could not use the plan because of an open dispute or an owed
 	// clawback, cannot do it.
@@ -904,6 +908,9 @@ func (s *Service) ChangeUnlimitedSeats(ctx context.Context, accountID string, se
 			return "", ErrUnlimitedCardUnavailable
 		}
 		if err := ss.CardPaymentsAllowed(ctx, accountID); err != nil {
+			return "", err
+		}
+		if err := us.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanUnlimited, st.ID); err != nil {
 			return "", err
 		}
 	}

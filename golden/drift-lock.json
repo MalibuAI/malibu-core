@@ -131,7 +131,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "fd013ad6b181616bea09b8193a20633d39302a90eb82a8cc167c2811fd93c23c",
+      "spec_sha256": "9719d1e06309e1a309c1970481cbd8a62b46495de2b61a0bab9a9a3cf8e36248",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -152,6 +152,9 @@
         "coordinator/internal/plansapi/card_review.go",
         "coordinator/internal/billing/account_freeze.go",
         "coordinator/internal/billing/account_card_block.go",
+        "coordinator/internal/billing/renewal_locks.go",
+        "coordinator/internal/billing/subscription_bans.go",
+        "coordinator/internal/plansapi/plan_non_renewal.go",
         "coordinator/internal/billing/card_payment_pause.go",
         "coordinator/internal/prepaid/stripe_card_pause.go",
         "coordinator/internal/prepaid/stripe_unlimited_period.go",
@@ -321,11 +324,14 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "b76fa99c2f03710b480b622d6c4a848855a8d318b9df223ef0d6824a42e4d43b",
+      "spec_sha256": "395b0568e79e9fce4b74019633d68b97ba957593834e9a3e99d6ce5e0f070e52",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [
         "coordinator/internal/billing/plans.go",
+        "coordinator/internal/billing/renewal_locks.go",
+        "coordinator/internal/billing/subscription_bans.go",
+        "coordinator/internal/plansapi/plan_non_renewal.go",
         "coordinator/internal/billing/prepaid.go",
         "coordinator/internal/billing/prepaid_stripe.go",
         "coordinator/internal/billing/card_payment_pause.go",

@@ -724,7 +724,7 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	}
 	granted, replay, err := ps.CheckAndMintPassInvoice(ctx, in, now)
 	if err != nil {
-		if errors.Is(err, billing.ErrPassCardMissing) || errors.Is(err, billing.ErrPassCardInUse) ||
+		if _, _, refused := billing.PlanRefusal(err); refused || errors.Is(err, billing.ErrPassCardMissing) || errors.Is(err, billing.ErrPassCardInUse) ||
 			errors.Is(err, billing.ErrPassSoldOut) || errors.Is(err, billing.ErrPassInvoiceAmount) ||
 			errors.Is(err, billing.ErrPassInviteInvalid) || errors.Is(err, billing.ErrPassAlreadyActive) ||
 			errors.Is(err, billing.ErrPassSubscriptionExpired) || errors.Is(err, billing.ErrPlanInvalidInput) {

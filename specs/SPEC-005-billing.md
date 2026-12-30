@@ -1138,6 +1138,32 @@ The billing side of a permanent account deletion (SPEC-006 §5.16). The routes a
 7. **Restores.** A backup may hold accounts closed after it was taken. After a restore the operator MUST close them again before serving traffic. First, the operator MUST send again the Stripe payment, refund and dispute events since the backup: a payment that is only recorded after the closure counts as late and is refunded, also when it was spent before the restore.
 8. **Rollout and rollback.** Deploy every gateway, then the coordinator, and start no deletion before all of them run v0.6.96. No `billing_compat_contract` floor is recorded. Avoid running an older coordinator concurrently during blue/green overlap: its startup re-creates `allowance_grants_append_only_update`, which blocks clearing `allowance_grants.github_user_id` until a newer coordinator restarts. After a rollback an older coordinator ignores the closures: it neither refuses payments and spending for that reason nor finishes a started one, and an older gateway does not finish a started deletion. It also ignores `account_closure_self_dealing` and the note that a closed account owned a provider, so an operator MUST pause seller and partner payouts and Genesis credits before such a rollback. Revoked keys and a blocked account stay so. Start no deletion then, and repeat those that were unfinished once both run this version again.
 
+### 2.1j Plan non-renewal (v0.6.109)
+
+Malibu may decide not to renew a plan. The plan then runs to the end of its period, does not renew, and the customer is told by email.
+
+1. **State.** `plan_renewal_locks(id, account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, released_at_utc, release_note)`; `plan` is `unlimited` or `pass`; `mode` is `period_end`, or `now` for a plan that §2.1k ended at once. A lock is active while `released_at_utc` is empty. Rows are never deleted and change only by one release. `source = 'operator'` covers the account's plan until it is released, at most one active per account, plan and mode. `source = 'automatic'` covers one Pass subscription, at most one active per subscription.
+2. **Effect of an active operator lock.** `403 plan_not_renewed` for turning Unlimited renewal back on, adding seats, an Unlimited card checkout, buying or renewing Unlimited from the balance or by wallet, and a Pass checkout, each for the locked plan only. Cancelling, giving up seats, the billing portal, the running period, top-ups and pay as you go are unaffected. The ending-period reminder (I.18) skips the account. If the lock cannot be read, the plan is not sold or resumed.
+3. **Setting it.** Not in this version yet.
+4. **Enforcement.** Not in this version yet.
+5. **Automatic Pass non-renewal.** Not in this version yet.
+6. **Operator routes.** Not in this version yet: nothing writes a lock or a ban.
+7. **Email.** Not in this version yet.
+8. **Buyer surface.** The `unlimited` and `pass` plan summaries set `renewal_locked: true` while a lock applies; without a running plan it means the plan cannot be bought. The field is absent otherwise.
+9. **Rollout and rollback.** Not in this version yet.
+
+### 2.1k Subscription bans (v0.6.109)
+
+An operator can switch subscriptions off for an account. The customer cannot switch them back on.
+
+1. **State.** `subscription_bans(id, account_id, note, banned_at_utc, released_at_utc, release_note)`, at most one active per account. Rows are never deleted, also when the account is closed, and change only by one release. A ban lasts until an operator lifts it.
+2. **Effect.** `403 subscriptions_unavailable` for every way to start, resume or extend a plan: an Unlimited card checkout or trial, a period from the balance or by wallet, turning renewal on, adding seats, a Pass checkout, and the earlier deposit plans. One check serves all of them (`subscriptionsAllowedQ`); if it cannot run, the plan is not sold. Top-ups, the balance and pay as you go are unaffected; §2.1f and §2.1g stop those. Member tiers follow from deposits and are not subscriptions.
+3. **Modes.** Not in this version yet.
+4. **Order and repeats.** Not in this version yet.
+5. **Checkout pages opened earlier.** Not in this version yet.
+6. **Operator routes.** Not in this version yet.
+7. **Buyer surface.** The `unlimited` and `pass` plan summaries set `subscriptions_unavailable: true`, and `renewal_locked: true` with it.
+
 ### 2.1b request_log retention and the D1a usage fold (v0.6.24)
 
 `request_log` keeps `storage.request_log_retention_days` (default 14). The

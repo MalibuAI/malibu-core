@@ -255,6 +255,9 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if err := s.ensureAccountCardBlockTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureRenewalLockTables(ctx); err != nil {
+		return err
+	}
 	if err := s.ensurePrepaidStripeTables(ctx); err != nil {
 		return err
 	}

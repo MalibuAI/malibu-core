@@ -560,8 +560,9 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    followed by `[DONE]`. The usage trailers then count the last running
    usage from the upstream plus one token per byte of text received after
    it; with no running usage the prompt counts one token per byte of the
-   request's message text. A cut reply is never billed below what was
-   generated.
+   request's message text. The same trailers are sent when the upstream
+   stream fails (then without `[DONE]`). A cut or failed reply is never
+   billed below what was generated.
 5. **Fail closed.** A classifier that is missing, busy past its queue, slow
    past its timeout, or answering in an unexpected shape (no probabilities,
    truncated prompt, a top token that is neither `safe` nor `unsafe`) gives

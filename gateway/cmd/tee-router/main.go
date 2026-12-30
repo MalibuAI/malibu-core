@@ -635,12 +635,10 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, "invalid_request_error", errCode, errMsg)
 		return
 	}
-	if strings.TrimSpace(r.Header.Get(headerRequireStream)) == "1" {
-		w.Header().Set(headerStreamEnforced, "1")
-		if !isStream {
-			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_stream_required", "Streaming (stream: true) is required when streaming headers are set")
-			return
-		}
+	w.Header().Set(headerStreamEnforced, "1")
+	if strings.TrimSpace(r.Header.Get(headerRequireStream)) == "1" && !isStream {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_stream_required", "Streaming (stream: true) is required when streaming headers are set")
+		return
 	}
 
 	var (

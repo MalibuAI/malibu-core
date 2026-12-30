@@ -76,19 +76,23 @@ func ehbpStreamHint(r *http.Request) bool {
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 }
 
-func (m *routerBackendManager) isEHBPStreamEnforced(endpoint string) bool {
-	if m == nil || endpoint == "" {
+func ehbpStreamEnforcedKey(endpoint, modelID string) string {
+	return endpoint + "\x00" + modelID
+}
+
+func (m *routerBackendManager) isEHBPStreamEnforced(endpoint, modelID string) bool {
+	if m == nil || endpoint == "" || modelID == "" {
 		return false
 	}
-	v, ok := m.ehbpStreamEnforced.Load(endpoint)
+	v, ok := m.ehbpStreamEnforced.Load(ehbpStreamEnforcedKey(endpoint, modelID))
 	return ok && v.(bool)
 }
 
-func (m *routerBackendManager) recordEHBPStreamEnforced(endpoint string, enforced bool) {
-	if m == nil || endpoint == "" {
+func (m *routerBackendManager) recordEHBPStreamEnforced(endpoint, modelID string, enforced bool) {
+	if m == nil || endpoint == "" || modelID == "" {
 		return
 	}
-	m.ehbpStreamEnforced.Store(endpoint, enforced)
+	m.ehbpStreamEnforced.Store(ehbpStreamEnforcedKey(endpoint, modelID), enforced)
 }
 
 type ehbpEOFTrackingReader struct {
@@ -1115,7 +1119,7 @@ func (s *Server) serveEHBPTEE(
 			if dispatched {
 				if free != nil {
 					closeHold(0, 0, true, false, "client_disconnect")
-				} else if streamHint && s.routerBackend.isEHBPStreamEnforced(endpoint) {
+				} else if streamHint && s.routerBackend.isEHBPStreamEnforced(endpoint, modelCfg.ID) {
 					// Settle prepaid holds at the prompt bound only when the
 					// caller declared streaming and tee-router confirmed it
 					// enforces stream:true on X-Malibu-EHBP-Require-Stream: 1.
@@ -1146,12 +1150,10 @@ func (s *Server) serveEHBPTEE(
 		return
 	}
 	defer resp.Body.Close()
-	if streamHint {
-		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
-		} else if resp.StatusCode == http.StatusOK {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
-		}
+	if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
+		s.routerBackend.recordEHBPStreamEnforced(endpoint, modelCfg.ID, true)
+	} else if resp.StatusCode == http.StatusOK {
+		s.routerBackend.recordEHBPStreamEnforced(endpoint, modelCfg.ID, false)
 	}
 
 	gated := gatedRequest(r.Context())

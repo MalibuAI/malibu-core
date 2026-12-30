@@ -127,7 +127,7 @@ type routerBackendManager struct {
 	lastReloadErr          string
 	client                 *http.Client
 	nonStreamClient        *http.Client
-	ehbpStreamEnforced     sync.Map // endpoint URL -> bool (set from tee-router X-Malibu-EHBP-Stream-Enforced)
+	ehbpStreamEnforced     sync.Map // endpoint+"\x00"+modelID -> bool (from tee-router X-Malibu-EHBP-Stream-Enforced)
 	nonStreamHeaderTimeout time.Duration
 	dynamicNonStreamHeader time.Duration
 	dynamicNonStreamClient *http.Client

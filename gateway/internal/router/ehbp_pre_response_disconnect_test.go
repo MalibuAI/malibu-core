@@ -139,7 +139,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusNotFound)
 		}, teeSrv.URL)
-		srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
+		srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, testModel, true)
 
 		var wrote atomic.Bool
 		demand := newDemand()
@@ -217,7 +217,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 				}, teeSrv.URL)
 				if tc.enforced {
-					srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
+					srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, testModel, true)
 				}
 
 				var wrote atomic.Bool
@@ -248,7 +248,8 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 		}
 	})
 
-	t.Run("enforced_flag_tracks_response_header_and_resets_on_200_without_header", func(t *testing.T) {
+	t.Run("enforced_flag_is_per_model_and_resets_on_any_200_without_header", func(t *testing.T) {
+		const otherModel = "other-model-tee"
 		var sendEnforced atomic.Bool
 		var sendStatus atomic.Int32
 		sendStatus.Store(http.StatusOK)
@@ -264,35 +265,41 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{"settled": true})
 		}, teeSrv.URL)
 
-		callOnce := func() {
+		callModel := func(modelID string, streamHint bool) {
+			cfg := modelCfgFor(teeSrv.URL)
+			cfg.ID = modelID
 			var wrote atomic.Bool
 			admit := routedBillingAdmitResponse{
-				HoldID: "rh_probe", AccountID: "acct_ehbp", RequestID: "req-ehbp-disc",
-				Model: testModel, Funding: "prepaid", Day: "2026-12-30",
+				HoldID: "rh_probe_" + modelID, AccountID: "acct_ehbp", RequestID: "req-ehbp-disc",
+				Model: modelID, Funding: "prepaid", Day: "2026-12-30",
 			}
-			srv.serveEHBPTEE(httptest.NewRecorder(), newReq(context.Background(), true), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
+			srv.serveEHBPTEE(httptest.NewRecorder(), newReq(context.Background(), streamHint), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, cfg, "chat_completions", streamHint, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
 		}
 
-		if srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
+		if srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL, testModel) {
 			t.Fatal("expected enforced=false initially")
 		}
 		sendEnforced.Store(true)
-		callOnce()
-		if !srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
-			t.Fatal("expected enforced=true after response with header")
+		callModel(testModel, true)
+		if !srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL, testModel) {
+			t.Fatal("expected enforced=true for testModel after response with header")
+		}
+		// Another model sharing the same endpoint URL must stay unenforced.
+		if srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL, otherModel) {
+			t.Fatal("expected enforced=false for otherModel sharing the same endpoint URL")
 		}
 		// Non-200 without header (e.g. proxy 503 or auth 401) must not clear the flag.
 		sendEnforced.Store(false)
 		sendStatus.Store(http.StatusServiceUnavailable)
-		callOnce()
-		if !srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
+		callModel(testModel, true)
+		if !srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL, testModel) {
 			t.Fatal("expected enforced=true to persist across non-200 without header")
 		}
-		// HTTP 200 without header (rolled-back tee-router) must clear the flag.
+		// Any HTTP 200 without header (even streamHint=false) must clear the flag.
 		sendStatus.Store(http.StatusOK)
-		callOnce()
-		if srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
-			t.Fatal("expected enforced=false after 200 without header")
+		callModel(testModel, false)
+		if srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL, testModel) {
+			t.Fatal("expected enforced=false after non-streaming 200 without header")
 		}
 	})
 
@@ -379,7 +386,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusNotFound)
 				}, teeSrv.URL)
-				srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
+				srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, testModel, true)
 
 				var wrote atomic.Bool
 				admit := routedBillingAdmitResponse{
@@ -436,7 +443,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusNotFound)
 				}, teeSrv.URL)
-				srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
+				srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, testModel, true)
 
 				var wrote atomic.Bool
 				admit := routedBillingAdmitResponse{
@@ -502,7 +509,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 			srv, _ := newEHBPDisconnectTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusNotFound)
 			}, teeSrv.URL)
-			srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
+			srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, testModel, true)
 			st := &fakeSettleStore{fn: func(int32) error { return nil }}
 			srv.appAttest.inFlight = 1
 			srv.appAttest.perDevice["dev1"] = 1

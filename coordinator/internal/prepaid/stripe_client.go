@@ -89,7 +89,6 @@ type stripeAPIError struct {
 	Type        string `json:"type"`
 	Code        string `json:"code"`
 	DeclineCode string `json:"decline_code"`
-	Param       string `json:"param"`
 	Message     string `json:"message"`
 }
 

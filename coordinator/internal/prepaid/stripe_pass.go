@@ -188,7 +188,7 @@ func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, custome
 	}
 	var resp stripeCheckoutResp
 	apiErr, err := c.doUnlimited(ctx, http.MethodPost, "/v1/checkout/sessions", form, idempotencyKey, &resp)
-	if hideLink && apiErr != nil && apiErr.HTTPStatus == http.StatusBadRequest && strings.HasPrefix(apiErr.Param, "wallet_options") {
+	if hideLink && apiErr != nil && apiErr.HTTPStatus == http.StatusBadRequest && strings.Contains(apiErr.Message, "wallet_options") {
 		// Stripe added the option after the pinned API version. If it refuses it,
 		// sell with Link shown: handlePassInvoicePaid accepts a Link card.
 		form.Del("wallet_options[link][display]")

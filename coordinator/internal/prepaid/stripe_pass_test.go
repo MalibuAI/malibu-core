@@ -256,7 +256,7 @@ func TestPassCheckoutLinkOption(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		hideLink   bool
-		refuse     string // param of the 400 answer to a hidden-Link request
+		refuse     string // parameter named in the 400 answer to a hidden-Link request
 		wantKeys   []string
 		wantHidden []bool
 		wantErr    bool
@@ -275,7 +275,7 @@ func TestPassCheckoutLinkOption(t *testing.T) {
 				keys, hidden = append(keys, r.Header.Get("Idempotency-Key")), append(hidden, hide)
 				if hide && tc.refuse != "" {
 					w.WriteHeader(http.StatusBadRequest)
-					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "parameter_unknown", "param": tc.refuse}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "parameter_unknown", "message": "Received unknown parameter: " + tc.refuse}})
 					return
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_link", "url": "https://checkout.stripe.test/link"})

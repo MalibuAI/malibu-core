@@ -2054,13 +2054,16 @@ SELECT EXISTS(
 	return exists == 1, nil
 }
 
+// hasMutableLedgerRowForRequestAttemptQueryer: the unary + keeps the planner
+// on the (request_id, attempt_n) key instead of idx_lrc_quarantine's
+// quarantined = 0 prefix, as in quarantineExistingLedgerForRequestAttemptTx.
 func hasMutableLedgerRowForRequestAttemptQueryer(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, assignedID string) (bool, error) {
 	var exists int
 	err := q.QueryRowContext(ctx, `
 SELECT EXISTS(
     SELECT 1
       FROM ledger_request_credits
-     WHERE quarantined = 0
+     WHERE +quarantined = 0
        AND settled = 0
        AND settlement_id IS NULL
        AND `+requestAttemptMatchPredicateSQL+`
@@ -2071,13 +2074,17 @@ SELECT EXISTS(
 	return exists == 1, nil
 }
 
+// quarantineExistingLedgerForRequestAttemptTx runs inside the recovery write
+// transaction. The unary + keeps the planner off idx_lrc_quarantine, whose
+// quarantined = 0 prefix matches nearly every credit when there are no
+// statistics; the (request_id, attempt_n) key bounds the update.
 func quarantineExistingLedgerForRequestAttemptTx(ctx context.Context, tx *sql.Tx, requestID string, attemptN int, assignedID, reason, now string) (int64, error) {
 	res, err := tx.ExecContext(ctx, `
 UPDATE ledger_request_credits
    SET quarantined = 1,
        quarantine_reason = COALESCE(quarantine_reason, ?),
        updated_at_utc = ?
- WHERE quarantined = 0
+ WHERE +quarantined = 0
    AND settled = 0
    AND settlement_id IS NULL
    AND `+requestAttemptMatchPredicateSQL, reason, now, requestID, attemptN, assignedID, requestID, attemptN, assignedID)

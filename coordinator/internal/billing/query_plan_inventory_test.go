@@ -119,6 +119,8 @@ WHERE account_scope = ?
       OR (attempt_n > ? AND output_prefix_start_byte < ?)
   )`, want: []string{"(account_scope=? AND request_id=?"}},
 
+		{name: "recovery mutable ledger row probe", class: "periodic", src: "recovery.go",
+			srcText: "`\nSELECT EXISTS(\n    SELECT 1\n      FROM ledger_request_credits\n     WHERE +quarantined = 0\n       AND settled = 0\n       AND settlement_id IS NULL\n       AND `+requestAttemptMatchPredicateSQL+`\n)`"},
 		// --- periodic: settlement run (settlement.go) ---
 		// TODO(#355 follow-up: unsettled-credit partial index): the two
 		// RunSettlement quarantine UPDATEs search idx_lrc_quarantine by
@@ -329,14 +331,23 @@ func TestQueryPlanInventoryCoordinator(t *testing.T) {
 
 // planCoordinatorDeleteAllow lists DELETE targets of this package with no
 // inventory entry, each with why its plan cannot grow with traffic.
+// planLowCardinalityColumns are flag columns: an index search constrained
+// by these alone walks most of the table (planWeakSearch).
+var planLowCardinalityColumns = map[string]bool{
+	"quarantined": true,
+	"settled":     true,
+	"counted":     true,
+}
+
 // planSrcValues gives the SQL of the Go values joined into srcText
 // statements (planResolve).
 var planSrcValues = map[string]string{
-	"accountFrozenSQL":           accountFrozenSQL,
-	"prepaidRequestRowsSQL":      prepaidRequestRowsSQL,
-	`sqliteTimeBefore("ts_utc")`: sqliteTimeBefore("ts_utc"),
-	"prkRetentionEligibleSQL":    prkRetentionEligibleSQL,
-	"ph":                         "?, ?",
+	"accountFrozenSQL":                accountFrozenSQL,
+	"prepaidRequestRowsSQL":           prepaidRequestRowsSQL,
+	`sqliteTimeBefore("ts_utc")`:      sqliteTimeBefore("ts_utc"),
+	"prkRetentionEligibleSQL":         prkRetentionEligibleSQL,
+	"ph":                              "?, ?",
+	"requestAttemptMatchPredicateSQL": requestAttemptMatchPredicateSQL,
 }
 
 var planCoordinatorDeleteAllow = map[string]string{
@@ -359,49 +370,87 @@ func TestQueryPlanInventoryCoordinatorDeleteTargets(t *testing.T) {
 	assertDeleteTargetsCovered(t, planResolve(t, planInventoryCoordinator()), planCoordinatorDeleteAllow)
 }
 
-// TestQueryPlanInventoryCoordinatorWriteLiterals plans every complete
-// UPDATE/DELETE literal of the billing and request_log packages (both write
-// coordinator.db) and of the route-snapshot journal.
-func TestQueryPlanInventoryCoordinatorWriteLiterals(t *testing.T) {
+// TestQueryPlanInventoryCoordinatorWrites plans every UPDATE/DELETE
+// statement of the billing and request_log packages (both write
+// coordinator.db) and of the route-snapshot journal, without statistics and
+// after ANALYZE.
+func TestQueryPlanInventoryCoordinatorWrites(t *testing.T) {
 	dbs := openPlanInventoryDBs(t)
-	assertWriteLiteralsPlanned(t, []string{".", "../requestlog"}, []*sql.DB{dbs[""], dbs["journal"]}, planCoordinatorWriteAllow)
+	stats := openPlanInventoryDBs(t)
+	planFillAndAnalyze(t, stats[""], 1000, planFinishedRows)
+	planFillAndAnalyze(t, stats["journal"], 1000, planFinishedRows)
+	assertWritesPlanned(t, []string{".", "../requestlog"},
+		[]*sql.DB{dbs[""], dbs["journal"]}, []*sql.DB{stats[""], stats["journal"]},
+		planResolve(t, planInventoryCoordinator()), planCoordinatorWriteAllow, planCoordinatorDynamicWriteAllow)
 }
 
-// planCoordinatorWriteAllow lists write literals that may scan, keyed by
-// file and the first 100 characters of the normalised statement.
+// planCoordinatorDynamicWriteAllow lists UPDATE/DELETE statements that are
+// assembled at run time (or reference TEMP tables or another store), each
+// with the reason its write is bounded.
+var planCoordinatorDynamicWriteAllow = map[string]string{
+	"account_closure.go: UPDATE account_closures SET owned_provider = 1 WHERE account #949f8fe4":               "account closure (admin)",
+	"account_closure.go: `DELETE FROM `+t[0]+` WHERE `+t[1]+` = ?` #3476e128":                                  "account closure (admin): each table by its account column",
+	"account_closure.go: `UPDATE prepaid_stripe_payments SET card_lookup_method_id =  #36009fb6":               "account closure (admin), by account_id",
+	"ad_conversions.go: ` UPDATE ad_conversion_outbox SET status = ?, last_error = ' #2a20ab70":                "outbox sweep over idx_ad_conv_outbox_due (status, next_attempt_at_utc) for fixed providers",
+	"allowance_day_totals.go: `UPDATE allowance_day_totals SET ` + strings.Join(sets, \", \" #d9ab18f0":        "columns from a fixed list; keyed by (account_id, day), the primary key",
+	"card_funding_review.go: ` UPDATE card_funded_request_credits SET resolution = ?2, de #b6f8a0c6":           "operator card-funding decision over a bounded credit id range",
+	"card_payment_holds.go: ` UPDATE card_hold_reasons SET ended_at_utc = ` + sqliteNowT #1d026e5c":            "open card holds of one account (own() scopes it)",
+	"card_payment_holds.go: `UPDATE card_hold_reasons SET lost_paged_at_utc = ? WHERE id #62c7af71":            "by id list, the primary key",
+	"card_payment_holds.go: `UPDATE card_hold_reasons SET paged_at_utc = ?, paged_provid #ab297a4b":            "by id list, the primary key",
+	"card_topup_limits.go: ` UPDATE card_topup_reservations SET status = ?, updated_at_ #4a5456f3":             "by checkout session or reservation id, both indexed",
+	"evidence_retention.go: `DELETE FROM `+table+` WHERE id = ?` #5dce793b":                                    "by id, the primary key, on fixed evidence tables",
+	"recovery.go: ` UPDATE ledger_request_credits SET quarantined = 1, quarant #c1e30351":                      "keyed by candidate credit ids (recoveryIDClause), the primary key",
+	"relay_blind_outcome_migration.go: UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE type #41284a7b": "one-time schema rewrite under writable_schema",
+	"routed_charge_rollup.go: `DELETE FROM `+tbl #f5b3bba8":                                                    "rollup rebuild clears its own fixed tables",
+	"seller_freeze.go: `UPDATE seller_accounts SET trust_level=CASE WHEN track='ope #9be71d43":                 "keyed by the seller account primary key",
+	"seller_ledger.go: `UPDATE seller_worker_controls SET ` + set + `,actor=?,reaso #ebc6ebd8":                 "keyed by treasury, the primary key; set clause from fixed columns",
+	"settlement.go: UPDATE ledger_request_credits SET settled = 1, settlement_id #3f3b80a6":                    "joins the TEMP eligible set of the running settlement, keyed by provider and id",
+	"settlement_output.go: ` UPDATE ledger_request_credits SET quarantined = 1, quarant #d3196521":             "settlement output quarantine keyed by request ids",
+	"store.go: DELETE FROM request_idempotency_keys WHERE rowid IN ( #44b8ca5e":                                "request_log retention: rowid batches built by the caller",
+	"store.go: DELETE FROM request_log WHERE rowid IN ( #58f9049a":                                             "request_log retention: rowid batches built by the caller",
+	"unlimited_subscription.go: `UPDATE promo_redemptions SET status = ?, updated_at_utc = ? #ad41ff43":        "Stripe webhook; keyed by the invoice set of one payment intent",
+	"usage_source_migration.go: UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE type #a129cd1f":        "one-time schema rewrite under writable_schema",
+}
+
+// planCoordinatorWriteAllow lists UPDATE/DELETE statements that may scan,
+// keyed by planWriteKey (file, opening text and a hash of the statement).
 var planCoordinatorWriteAllow = map[string]string{
-	// One-time or version-gated startup migrations.
-	"store.go: UPDATE ledger_request_credits SET charged_prompt_tokens = prompt_tokens WHERE charged_prompt_tokens ":                  "one-time backfill (runBillingMaintenanceOnce)",
-	"store.go: UPDATE ledger_request_credits SET provider_reported_prompt_tokens = prompt_tokens WHERE provider_rep":                  "one-time backfill (runBillingMaintenanceOnce)",
-	"unlimited_subscription.go: UPDATE unlimited_subscription_invoices SET invoice_kind = CASE WHEN EXISTS(SELECT 1 FROM plan_fee_ch": "backfill in the same transaction that adds the column",
-	"earnings_rollup.go: UPDATE provider_earnings_rollup_buckets SET ageing_credits = 0, held_credits = 0, ageing_earliest_ut":        "runs only when the rollup definition changes",
-	"prepaid_stripe.go: UPDATE prepaid_stripe_auto_recharge SET tracked_failures = consecutive_failures WHERE tracked_failur":         "startup adoption; one row per account with auto-recharge",
-	// Single-row or bounded tables.
-	"evidence_retention.go: UPDATE settlement_evidence_retention_state SET lap_overdue_requests = 0 WHERE lap_eligible_requests ": "single state row",
-	"key_budget.go: DELETE FROM prepaid_key_spend_alerts WHERE status IN ('delivered', 'failed') AND updated_at_utc < ?":          "rows per key and threshold crossed, pruned; see the inventory entry",
-	"card_topup_limits.go: UPDATE card_topup_reservations SET status = 'released', updated_at_utc = ? WHERE checkout_session_id":  "walks idx_card_topup_reservations_open, which holds open reservations only",
-	"affiliate.go: UPDATE affiliate_ledger SET status = 'void', settlement_ref = 'blocked_attribution' WHERE status = '":          "walks idx_al_pending_mature, which holds pending entries only",
+	// One-time or version-gated migrations and operator commands.
+	"earnings_rollup.go: UPDATE provider_earnings_rollup_buckets SET ageing_credits = #9260144a":        "runs only when the rollup definition changes",
+	"prepaid_stripe.go: UPDATE prepaid_stripe_auto_recharge SET tracked_failures = c #55497541":         "startup adoption; one row per account with auto-recharge",
+	"store.go: UPDATE ledger_reconciliation_runs SET recovery_phase='orphan #1a0c07b8":                  "startup column migration; one row per recovery run",
+	"store.go: UPDATE ledger_request_credits SET charged_prompt_tokens = pr #107b03dc":                  "one-time backfill (runBillingMaintenanceOnce)",
+	"store.go: UPDATE ledger_request_credits SET provider_reported_prompt_t #56caf241":                  "one-time backfill (runBillingMaintenanceOnce)",
+	"store.go: WITH ranked AS ( SELECT id, (ROW_NUMBER() OVER ( PARTITION B #4f42f094":                  "operator backfill-attempt-n command, run once",
+	"unlimited_subscription.go: UPDATE unlimited_subscription_invoices SET invoice_kind = CA #1284f478": "backfill in the same transaction that adds the column",
+	// Single-row tables, and partial indexes over in-flight rows.
+	"affiliate.go: UPDATE affiliate_ledger SET status = 'void', settlement_ref  #5b754290":          "walks idx_al_pending_mature, which holds pending entries only",
+	"card_topup_limits.go: UPDATE card_topup_reservations SET status = 'released', upda #c8a8bd03":  "walks idx_card_topup_reservations_open, which holds open reservations only",
+	"evidence_retention.go: UPDATE settlement_evidence_retention_state SET lap_overdue_r #afb376d2": "single state row",
+	"key_budget.go: DELETE FROM prepaid_key_spend_alerts WHERE status IN ('deliv #6ef5f6a1":         "rows per key and threshold crossed, pruned; see the inventory entry",
+	"prepaid.go: UPDATE prepaid_payments SET checked_at_utc = ? WHERE status  #aee3a9a6":            "walks idx_prepaid_payments_pending, which holds pending payments only",
 	// Admin or rare operator paths.
-	"account_closure.go: DELETE FROM partner_application_terms WHERE application_id IN (SELECT id FROM partner_applications W": "account closure (admin); partner applications are few",
+	"account_closure.go: DELETE FROM partner_application_terms WHERE application_id I #337ac9c0": "account closure (admin); partner applications are few",
 	// TODO(#355 follow-up: payout void index): voiding a payout reverts its
 	// credits by settlement_id, which has no index on ledger_request_credits.
 	// Operator-only and rare; the index needs a paced build.
-	"payout.go: UPDATE ledger_request_credits SET settled = 0, settlement_id = NULL, updated_at_utc = ? WHERE settle": "operator payout void; follow-up index",
+	"payout.go: UPDATE ledger_request_credits SET settled = 0, settlement_id #157ea440": "operator payout void; follow-up index",
 	// TODO(#355 follow-up: Stripe webhook lookups): these run once per Stripe
 	// event. Their columns only have partial indexes (WHERE col <> ''), which
 	// SQLite cannot use for "col = ?"; adding "AND col <> ''" to each query
 	// (or a plain index) bounds them. Tables grow with paid conversions, not
 	// with request traffic.
-	"promo_codes.go: UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE checkout_session_id = ? A":           "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET card_fingerprint = ?, updated_at_utc = ? WHERE source_ref = ? AND rail ":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET checkout_session_id = ?, updated_at_utc = ? WHERE source_ref = ? AND ra":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'clawed_back', updated_at_utc = ? WHERE source_ref = ? AND rai":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'redeemed', bonus_credits = ?, updated_at_utc = ? WHERE source":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'redeemed', updated_at_utc = ? WHERE source_ref = ? AND rail =":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'reserved', updated_at_utc = ? WHERE source_ref = ? AND rail =":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'superseded_by_referral', updated_at_utc = ? WHERE source_ref ":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'voided', updated_at_utc = ? WHERE source_ref = ? AND rail = '":     "Stripe webhook; follow-up",
-	"pass_plan.go: UPDATE pass_card_fingerprints SET state = 'released', radar_active_listed = 0, updated_at_utc = ? WH":             "Stripe webhook; follow-up",
-	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_list_id=?, radar_refused_list_id='', radar_refused_ms=": "Stripe Radar sync; follow-up",
-	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_refused_list_id=?, radar_refused_ms=? WHERE card_finge": "Stripe Radar sync; follow-up",
+	"ad_conversions.go: UPDATE ad_conversion_outbox SET status = ?, last_error = ?,  #c684fa2a":        "Stripe webhook; follow-up",
+	"pass_plan.go: UPDATE pass_card_fingerprints SET state = 'released', radar_ #b91878b8":             "Stripe webhook; follow-up",
+	"promo_codes.go: UPDATE promo_redemptions SET status = 'released', updated_at #e236c467":           "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET card_fingerprint = ?, updated_a #2c780999":     "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET checkout_session_id = ?, update #fe91ce92":     "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'clawed_back', updated #d2f40fd2":     "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'redeemed', bonus_cred #0c8f14ac":     "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'redeemed', updated_at #7f61d081":     "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'reserved', updated_at #cdcee52b":     "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'superseded_by_referra #873701e2":     "Stripe webhook; follow-up",
+	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'voided', updated_at_u #f623e9f5":     "Stripe webhook; follow-up",
+	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_list_id=?, rad #b30057c9": "Stripe Radar sync; follow-up",
+	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_refused_list_i #4d0d9843": "Stripe Radar sync; follow-up",
 }

@@ -551,6 +551,43 @@ func TestPassLinkWalletAndCheckoutPMC(t *testing.T) {
 		t.Fatalf("expected payment_method_types[0] omitted when PMC is set")
 	}
 
+	// 1b. A second Service with a different Stripe key against the same base URL
+	// and PMC ID must not reuse the first Service's cached PMC check.
+	svcOtherKey := New(Config{
+		Stripe: StripeConfig{
+			SecretKey:     "sk_test_otherkey0987",
+			WebhookSecret: "whsec_test",
+			APIBaseURL:    srv.URL,
+		},
+		Logger: zerolog.New(&logBuf),
+	}, store)
+	svcOtherKey.now = func() time.Time { return now }
+	if _, err := svcOtherKey.CreatePassCheckout(ctx, PassCheckoutRequest{
+		AccountID: "acct_pmc_1", Tier: billing.PassTierStandard,
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err != nil {
+		t.Fatalf("CreatePassCheckout with different key: %v", err)
+	}
+	mu.Lock()
+	gotPMCCallsAfterOtherKey := pmcCalls
+	mu.Unlock()
+	if gotPMCCallsAfterOtherKey != 2 {
+		t.Fatalf("expected second PMC lookup for different Stripe key, got %d", gotPMCCallsAfterOtherKey)
+	}
+	// Repeat on the original Service must hit the cache (no third lookup).
+	if _, err := svc.CreatePassCheckout(ctx, PassCheckoutRequest{
+		AccountID: "acct_pmc_1", Tier: billing.PassTierStandard,
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err != nil {
+		t.Fatalf("CreatePassCheckout cached repeat: %v", err)
+	}
+	mu.Lock()
+	gotPMCCallsAfterRepeat := pmcCalls
+	mu.Unlock()
+	if gotPMCCallsAfterRepeat != 2 {
+		t.Fatalf("expected cached PMC hit on repeat call, got %d lookups", gotPMCCallsAfterRepeat)
+	}
+
 	// 2. Misconfigured PMCs are refused before creating a Checkout session.
 	for _, tc := range []struct {
 		name string

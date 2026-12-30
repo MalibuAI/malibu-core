@@ -2,6 +2,7 @@ package prepaid
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,8 @@ const (
 )
 
 type passPMCCacheKey struct {
-	client         *stripeAPIClient
+	baseURL        string
+	secretKeyHash  [sha256.Size]byte
 	id             string
 	require3DS     bool
 	disableWallets bool
@@ -129,7 +131,8 @@ func (s *Service) checkPassPMC(ctx context.Context, pmcID string, require3DS, di
 	}
 	now := s.now()
 	key := passPMCCacheKey{
-		client:         s.stripeClient,
+		baseURL:        s.stripeClient.baseURL,
+		secretKeyHash:  sha256.Sum256([]byte(s.stripeClient.secretKey)),
 		id:             pmcID,
 		require3DS:     require3DS,
 		disableWallets: disableWallets,

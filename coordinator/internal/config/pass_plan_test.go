@@ -16,6 +16,9 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 	if !cfg.Radar.Require3DS || !cfg.Radar.DisableWallets || !cfg.Radar.BlockPrepaidFunding {
 		t.Fatalf("expected Radar defenses enabled by default, got %+v", cfg.Radar)
 	}
+	if cfg.Radar.PaymentMethodConfigurationID != "" {
+		t.Fatalf("expected empty default payment_method_configuration_id, got %q", cfg.Radar.PaymentMethodConfigurationID)
+	}
 	if cfg.Tiers.Pass.MaxActiveSubscribers != 20 || cfg.Tiers.PassPlus.MaxActiveSubscribers != 20 {
 		t.Fatalf("unexpected default subscriber caps: %d / %d", cfg.Tiers.Pass.MaxActiveSubscribers, cfg.Tiers.PassPlus.MaxActiveSubscribers)
 	}
@@ -40,6 +43,13 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 	if err := full.validatePassPlan(); err != nil {
 		t.Fatalf("default Pass config should validate: %v", err)
 	}
+	for _, validPMC := range []string{"", "pmc_1AbCdEf123", "  pmc_1AbCdEf123  "} {
+		c := Config{PassPlan: DefaultPassPlanConfig()}
+		c.PassPlan.Radar.PaymentMethodConfigurationID = validPMC
+		if err := c.validatePassPlan(); err != nil {
+			t.Fatalf("expected valid payment_method_configuration_id %q: %v", validPMC, err)
+		}
+	}
 
 	badCases := []struct {
 		name string
@@ -54,6 +64,13 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 			p.Radar.BannedCardListID = "rsl_same123"
 		}},
 		{"bad radar list", func(p *PassPlanConfig) { p.Radar.ActiveCardListID = "invalid_list" }},
+		{"pmc card", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "card" }},
+		{"pmc empty suffix", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_" }},
+		{"pmc wrong prefix", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pm_123" }},
+		{"pmc internal whitespace", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_123 456" }},
+		{"pmc embedded newline", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_123\n456" }},
+		{"pmc over max length", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_" + strings.Repeat("a", 97) }},
+		{"pmc bad char", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_123-abc!" }},
 		{"short bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"1234"} }},
 		{"alpha bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"41111a"} }},
 		{"bad weight", func(p *PassPlanConfig) { p.Tiers.Pass.FairUseInputWeightPPM = 1_000_001 }},

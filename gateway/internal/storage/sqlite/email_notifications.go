@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -28,6 +29,32 @@ func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, provid
 		    provider_email_verified = CASE WHEN provider = 'github' THEN 1 ELSE provider_email_verified END
 		WHERE provider = ? AND provider_user_id = ?
 		  AND (email = '' OR lower(email) LIKE '%@users.noreply.github.com')`, email, provider, providerUserID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// MarkGitHubIdentityEmailVerified sets provider_email_verified on a GitHub
+// identity when its stored email is one of verifiedEmails, the addresses GitHub
+// reports as verified for that user. The stored email never changes, and an
+// address GitHub does not confirm stays unverified. It reports whether a row
+// changed.
+func (s *Store) MarkGitHubIdentityEmailVerified(ctx context.Context, providerUserID string, verifiedEmails []string) (bool, error) {
+	args := []any{providerUserID}
+	for _, email := range verifiedEmails {
+		if email = strings.TrimSpace(email); email != "" {
+			args = append(args, email)
+		}
+	}
+	if len(args) == 1 {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE account_identities SET provider_email_verified = 1
+		WHERE provider = 'github' AND provider_user_id = ? AND provider_email_verified = 0
+		  AND email COLLATE NOCASE IN (`+strings.TrimSuffix(strings.Repeat("?,", len(args)-1), ",")+`)`, args...)
 	if err != nil {
 		return false, err
 	}

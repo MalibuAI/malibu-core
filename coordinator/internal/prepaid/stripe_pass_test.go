@@ -1,10 +1,12 @@
 package prepaid
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"github.com/rs/zerolog"
 )
 
 func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
@@ -393,5 +396,329 @@ func TestPassWebhookReplayAndEmptyCheckoutIdemKey(t *testing.T) {
 	var strikes int
 	if err := db.QueryRowContext(ctx, `SELECT strike_count FROM pass_rejection_strikes WHERE account_id = 'acct_r1'`).Scan(&strikes); err != nil || strikes != 1 {
 		t.Fatalf("expected exactly 1 strike after replaying one rejected invoice, got %d err=%v", strikes, err)
+	}
+}
+
+func TestPassLinkWalletAndCheckoutPMC(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1767000000, 0).UTC()
+	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reqStore.Close() }()
+	db := reqStore.DB()
+	store, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultPassPlanConfig()
+	cfg.SalesEnabled = true
+	cfg.RevocationEnabled = true
+	cfg.Tiers.Pass.StripePriceID = "price_pass_pmc"
+	cfg.Radar.DisableWallets = true
+	cfg.Radar.PaymentMethodConfigurationID = "  pmc_test123  "
+	store.SetPassPlanConfig(cfg)
+
+	var (
+		mu            sync.Mutex
+		lastForm      url.Values
+		checkoutCalls int
+		pmcCalls      int
+		refunds       int
+		cancels       int
+		curAccount    string
+		curPMType     = "card"
+		curWallet     string
+		curLinkFSG    string
+		curFunding    = "credit"
+		curSub        string
+		curFP         string
+		pmcResponse   map[string]any
+		logBuf        bytes.Buffer // Accessed synchronously; no Radar background goroutines are enabled in this test.
+	)
+	pmcOn := func(v string, avail bool) map[string]any {
+		return map[string]any{
+			"available":          avail,
+			"display_preference": map[string]any{"preference": v, "value": v},
+		}
+	}
+	pmcResponse = map[string]any{
+		"id":              "pmc_test123",
+		"object":          "payment_method_configuration",
+		"active":          true,
+		"card":            pmcOn("on", true),
+		"link":            pmcOn("on", true),
+		"apple_pay":       pmcOn("off", false),
+		"google_pay":      pmcOn("off", false),
+		"us_bank_account": pmcOn("off", false),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/payment_method_configurations/"):
+			pmcCalls++
+			_ = json.NewEncoder(w).Encode(pmcResponse)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/customers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cus_pmc_1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
+			checkoutCalls++
+			_ = r.ParseForm()
+			lastForm = url.Values{}
+			for k, v := range r.PostForm {
+				lastForm[k] = append([]string(nil), v...)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_pmc_1", "url": "https://checkout.stripe.test/pmc"})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/invoices/"):
+			invID := strings.TrimPrefix(r.URL.Path, "/v1/invoices/")
+			pmd := map[string]any{"type": curPMType}
+			if curPMType == "card" {
+				walletObj := map[string]any{"type": curWallet}
+				if curLinkFSG != "" {
+					walletObj["link"] = map[string]any{"funding_source_group": curLinkFSG}
+				}
+				pmd["card"] = map[string]any{
+					"fingerprint": curFP, "funding": curFunding, "iin": "424242", "brand": "visa",
+					"wallet": walletObj,
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": invID, "status": "paid", "paid": true, "customer": "cus_pmc_1",
+				"subscription": curSub, "payment_intent": "pi_" + invID,
+				"currency": "usd", "amount_paid": cfg.Tiers.Pass.PriceCents,
+				"lines": map[string]any{"has_more": false, "data": []any{map[string]any{
+					"amount":   cfg.Tiers.Pass.PriceCents,
+					"quantity": 1,
+					"period":   map[string]any{"start": now.Unix(), "end": now.Add(30 * 24 * time.Hour).Unix()},
+					"price":    map[string]any{"id": "price_pass_pmc", "recurring": map[string]any{"interval": "month"}},
+				}}},
+				"charge": map[string]any{
+					"id": "ch_" + invID, "paid": true, "refunded": false, "amount_refunded": 0,
+					"payment_method_details": pmd,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/subscriptions/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": curSub, "status": "active", "customer": "cus_pmc_1",
+				"current_period_start": now.Unix(), "current_period_end": now.Add(30 * 24 * time.Hour).Unix(),
+				"metadata": map[string]string{"account_id": curAccount, "malibu_product": "pass", "pass_tier": "pass"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
+			refunds++
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "re_pmc"})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/subscriptions/"):
+			cancels++
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": curSub, "status": "canceled"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/invoices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}, "has_more": false})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	svc := New(Config{
+		Stripe: StripeConfig{
+			SecretKey:     "sk_test_1234567890",
+			WebhookSecret: "whsec_test",
+			APIBaseURL:    srv.URL,
+		},
+		Logger: zerolog.New(&logBuf),
+	}, store)
+	svc.now = func() time.Time { return now }
+
+	// 1. Checkout with payment_method_configuration_id verifies the PMC, sends trimmed PMC, and omits payment_method_types[0].
+	if _, err := svc.CreatePassCheckout(ctx, PassCheckoutRequest{
+		AccountID: "acct_pmc_1", Tier: billing.PassTierStandard,
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err != nil {
+		t.Fatalf("CreatePassCheckout with PMC: %v", err)
+	}
+	mu.Lock()
+	gotPMC := lastForm.Get("payment_method_configuration")
+	hasPMT := lastForm.Has("payment_method_types[0]")
+	gotPMCCalls := pmcCalls
+	mu.Unlock()
+	if gotPMCCalls != 1 {
+		t.Fatalf("expected 1 PMC lookup, got %d", gotPMCCalls)
+	}
+	if gotPMC != "pmc_test123" {
+		t.Fatalf("expected payment_method_configuration=pmc_test123, got %q", gotPMC)
+	}
+	if hasPMT {
+		t.Fatalf("expected payment_method_types[0] omitted when PMC is set")
+	}
+
+	// 1b. A second Service with a different Stripe key against the same base URL
+	// and PMC ID must not reuse the first Service's cached PMC check.
+	svcOtherKey := New(Config{
+		Stripe: StripeConfig{
+			SecretKey:     "sk_test_otherkey0987",
+			WebhookSecret: "whsec_test",
+			APIBaseURL:    srv.URL,
+		},
+		Logger: zerolog.New(&logBuf),
+	}, store)
+	svcOtherKey.now = func() time.Time { return now }
+	if _, err := svcOtherKey.CreatePassCheckout(ctx, PassCheckoutRequest{
+		AccountID: "acct_pmc_1", Tier: billing.PassTierStandard,
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err != nil {
+		t.Fatalf("CreatePassCheckout with different key: %v", err)
+	}
+	mu.Lock()
+	gotPMCCallsAfterOtherKey := pmcCalls
+	mu.Unlock()
+	if gotPMCCallsAfterOtherKey != 2 {
+		t.Fatalf("expected second PMC lookup for different Stripe key, got %d", gotPMCCallsAfterOtherKey)
+	}
+	// Repeat on the original Service must hit the cache (no third lookup).
+	if _, err := svc.CreatePassCheckout(ctx, PassCheckoutRequest{
+		AccountID: "acct_pmc_1", Tier: billing.PassTierStandard,
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err != nil {
+		t.Fatalf("CreatePassCheckout cached repeat: %v", err)
+	}
+	mu.Lock()
+	gotPMCCallsAfterRepeat := pmcCalls
+	mu.Unlock()
+	if gotPMCCallsAfterRepeat != 2 {
+		t.Fatalf("expected cached PMC hit on repeat call, got %d lookups", gotPMCCallsAfterRepeat)
+	}
+
+	// 2. Misconfigured PMCs are refused before creating a Checkout session.
+	for _, tc := range []struct {
+		name string
+		pmc  map[string]any
+	}{
+		{"inactive", map[string]any{"active": false, "card": pmcOn("on", true)}},
+		{"card_off", map[string]any{"active": true, "card": pmcOn("off", false), "link": pmcOn("on", true)}},
+		{"apple_pay_on", map[string]any{"active": true, "card": pmcOn("on", true), "apple_pay": pmcOn("on", true)}},
+		{"us_bank_account_on", map[string]any{"active": true, "card": pmcOn("on", true), "us_bank_account": pmcOn("on", true)}},
+	} {
+		t.Run("pmc_reject_"+tc.name, func(t *testing.T) {
+			pmcID := "pmc_bad_" + tc.name
+			cfg.Radar.PaymentMethodConfigurationID = pmcID
+			store.SetPassPlanConfig(cfg)
+			mu.Lock()
+			pmcResponse = tc.pmc
+			beforeSessions := checkoutCalls
+			mu.Unlock()
+			_, err := svc.CreatePassCheckout(ctx, PassCheckoutRequest{
+				AccountID: "acct_pmc_" + tc.name, Tier: billing.PassTierStandard,
+				SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+			})
+			mu.Lock()
+			afterSessions := checkoutCalls
+			mu.Unlock()
+			if err == nil {
+				t.Fatalf("expected PMC %s to be rejected", tc.name)
+			}
+			if afterSessions != beforeSessions {
+				t.Fatalf("expected no checkout session created for bad PMC %s", tc.name)
+			}
+		})
+	}
+
+	// 3. Checkout with empty payment_method_configuration_id falls back to card and omits PMC.
+	cfg.Radar.PaymentMethodConfigurationID = ""
+	store.SetPassPlanConfig(cfg)
+	if _, err := svc.CreatePassCheckout(ctx, PassCheckoutRequest{
+		AccountID: "acct_pmc_1", Tier: billing.PassTierStandard,
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err != nil {
+		t.Fatalf("CreatePassCheckout without PMC: %v", err)
+	}
+	mu.Lock()
+	gotPMT := lastForm.Get("payment_method_types[0]")
+	hasPMC := lastForm.Has("payment_method_configuration")
+	mu.Unlock()
+	if gotPMT != "card" {
+		t.Fatalf("expected payment_method_types[0]=card, got %q", gotPMT)
+	}
+	if hasPMC {
+		t.Fatalf("expected payment_method_configuration omitted when empty")
+	}
+
+	// 4. Stripe Link card wallet (including normalized casing/whitespace and lfsg_000) succeeds with no refund, cancel, or strike.
+	for _, tc := range []struct {
+		acct, wallet, fsg, sub, fp, inv string
+	}{
+		{"acct_link_ok", "link", "lfsg_000", "sub_link_ok", "fp_link_ok", "in_link_ok"},
+		{"acct_link_case", " LINK ", "", "sub_link_case", "fp_link_case", "in_link_case"},
+	} {
+		mu.Lock()
+		curAccount, curPMType, curWallet, curLinkFSG, curFunding = tc.acct, "card", tc.wallet, tc.fsg, "credit"
+		curSub, curFP = tc.sub, tc.fp
+		beforeRef, beforeCan := refunds, cancels
+		mu.Unlock()
+		if res := svc.handlePassInvoicePaid(ctx, "evt_"+tc.acct, tc.inv); !res.handled || res.status != 0 {
+			t.Fatalf("expected Stripe Link invoice.paid (%s) to succeed, got %+v", tc.wallet, res)
+		}
+		svc.background.Wait()
+		mu.Lock()
+		gotRef, gotCan := refunds-beforeRef, cancels-beforeCan
+		mu.Unlock()
+		if gotRef != 0 || gotCan != 0 {
+			t.Fatalf("Stripe Link (%s) must not refund or cancel: refunds=%d cancels=%d", tc.wallet, gotRef, gotCan)
+		}
+		if sub, found, err := store.GetPassSubscriptionByAccount(ctx, tc.acct, now); err != nil || !found || sub.StripeSubscriptionID != tc.sub {
+			t.Fatalf("expected minted Pass subscription for Link wallet (%s), found=%v sub=%+v err=%v", tc.wallet, found, sub, err)
+		}
+		var linkStrikeRows int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pass_rejection_strikes WHERE account_id = ?`, tc.acct).Scan(&linkStrikeRows); err != nil || linkStrikeRows != 0 {
+			t.Fatalf("expected 0 strike rows for Link wallet (%s), got %d err=%v", tc.wallet, linkStrikeRows, err)
+		}
+	}
+
+	// 5. Disallowed wallets, non-card Link funding, prepaid Link, and standalone non-card methods reject cleanly.
+	for _, tc := range []struct {
+		name, acct, pmType, wallet, fsg, funding, sub, fp, inv, wantReason string
+		disablePrepaid                                                     bool
+	}{
+		{"apple_pay", "acct_apple", "card", "apple_pay", "", "credit", "sub_apple", "fp_apple", "in_apple", "digital_wallet_blocked", false},
+		{"google_pay", "acct_google", "card", "google_pay", "", "credit", "sub_google", "fp_google", "in_google", "digital_wallet_blocked", false},
+		{"samsung_pay", "acct_samsung", "card", "samsung_pay", "", "credit", "sub_samsung", "fp_samsung", "in_samsung", "digital_wallet_blocked", false},
+		{"unicode_kelvin_link", "acct_kelvin", "card", "lin\u212A", "", "credit", "sub_kelvin", "fp_kelvin", "in_kelvin", "digital_wallet_blocked", false},
+		{"link_prepaid", "acct_link_prepaid", "card", "link", "lfsg_000", "prepaid", "sub_link_prepaid", "fp_link_prepaid", "in_link_prepaid", "prepaid_card_blocked", false},
+		{"link_bank_fsg", "acct_link_bank", "card", "link", "lfsg_003", "credit", "sub_link_bank", "fp_link_bank", "in_link_bank", "non_card_link_funding_blocked", false},
+		{"standalone_link", "acct_link_standalone", "link", "", "", "", "sub_link_sa", "", "in_link_sa", "non_card_payment_method_blocked", true},
+		{"us_bank_account", "acct_ach", "us_bank_account", "", "", "", "sub_ach", "", "in_ach", "non_card_payment_method_blocked", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.disablePrepaid {
+				c := cfg
+				c.Radar.BlockPrepaidFunding = false
+				store.SetPassPlanConfig(c)
+				defer store.SetPassPlanConfig(cfg)
+			}
+			mu.Lock()
+			curAccount, curPMType, curWallet, curLinkFSG, curFunding = tc.acct, tc.pmType, tc.wallet, tc.fsg, tc.funding
+			curSub, curFP = tc.sub, tc.fp
+			beforeRef, beforeCan := refunds, cancels
+			mu.Unlock()
+			logBuf.Reset()
+			ev := svc.handlePassInvoicePaid(ctx, "evt_"+tc.name, tc.inv)
+			if !ev.handled || ev.status != 0 {
+				t.Fatalf("expected handled rejection for %s, got %+v", tc.name, ev)
+			}
+			logLine := logBuf.String()
+			mu.Lock()
+			gotRef, gotCan := refunds-beforeRef, cancels-beforeCan
+			mu.Unlock()
+			if gotRef != 1 || gotCan != 1 {
+				t.Fatalf("%s expected refund+cancel, got refunds=%d cancels=%d", tc.name, gotRef, gotCan)
+			}
+			want := `"reason":"` + tc.wantReason + `"`
+			if !strings.Contains(logLine, want) {
+				t.Fatalf("%s expected %s in log, got %s", tc.name, want, logLine)
+			}
+			var strikes int
+			if err := db.QueryRowContext(ctx, `SELECT strike_count FROM pass_rejection_strikes WHERE account_id = ?`, tc.acct).Scan(&strikes); err != nil || strikes != 1 {
+				t.Fatalf("%s expected 1 strike, got %d err=%v", tc.name, strikes, err)
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -198,5 +199,18 @@ func TestGitHubExchangeWithoutEmailsURLDropsProfileEmail(t *testing.T) {
 	}
 	if id.Email != "" {
 		t.Fatalf("unverified profile email must be dropped when EmailsURL is empty, got %q", id.Email)
+	}
+}
+
+func TestGitHubExchangeListsOnlyVerifiedDeliverableEmails(t *testing.T) {
+	identity := exchangeWith(t, &githubFake{emails: []ghEmail{
+		{"second@example.com", false, true},
+		{"unverified@example.com", false, false},
+		{"1+me@users.noreply.github.com", false, true},
+		{"prim@example.com", true, true},
+	}})
+	want := []string{"second@example.com", "prim@example.com"}
+	if identity.Email != "prim@example.com" || !slices.Equal(identity.VerifiedEmails, want) {
+		t.Fatalf("email=%q verified=%q, want prim@example.com and %q", identity.Email, identity.VerifiedEmails, want)
 	}
 }

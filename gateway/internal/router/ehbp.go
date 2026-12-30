@@ -856,6 +856,8 @@ func (s *Server) admitEHBPPaidOrFree(
 	if admitErr != nil && ((admitErr.Status == http.StatusPaymentRequired && admitErr.Code == "insufficient_balance") || freeOutage) {
 		if dev, cfg, st, ok := s.appLinkedCandidate(r, authn.Bearer, modelCfg.ID); ok {
 			if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+				s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+				s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 				s.maybeProbeAccountFundingAsync(subject.AccountID)
 			}
 			*effectiveMaxTokensP = effectiveMaxTokens
@@ -866,6 +868,8 @@ func (s *Server) admitEHBPPaidOrFree(
 	}
 	if admitErr != nil {
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+			s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
 		if admitErr.Code == "plan_slots_busy" {
@@ -877,6 +881,9 @@ func (s *Server) admitEHBPPaidOrFree(
 			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{}, admitErr.PaceReason)
 			// EHBP never requests PAYG overflow, so omit overflow guidance.
 			msg = unlimitedPacedHTTPMessageBase
+		} else if admitErr.Code == "pass_slots_busy" {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set(shouldRetryHeader, "true")
 		} else if admitErr.Code == "pass_slow_lane_paced" {
 			retryS := min(max(int64((admitErr.RetryAfter+time.Second-1)/time.Second), 1), 3600)
 			w.Header().Set("Retry-After", strconv.FormatInt(retryS, 10))
@@ -892,6 +899,7 @@ func (s *Server) admitEHBPPaidOrFree(
 			case admitResp.UnlimitedApplied:
 				// Unlimited is not offered on EHBP: close the hold at zero and
 				// serve free instead of the 503.
+				s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 				s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "unlimited_unsupported_on_ehbp", admitResp.Funding, admitResp.Day, true)
 				*effectiveMaxTokensP = effectiveMaxTokens
 				ok := useFree(cfg, st, dev, false)
@@ -904,12 +912,22 @@ func (s *Server) admitEHBPPaidOrFree(
 				// the shorter paid answer is served as before.
 				*effectiveMaxTokensP = effectiveMaxTokens
 				if useFree(cfg, st, dev, true) {
+					s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 					effectiveMaxTokens = *effectiveMaxTokensP
 					s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "app_free_fallback", admitResp.Funding, admitResp.Day, true)
 					return true
 				}
 			}
 		}
+	}
+	if admitResp.PassApplied {
+		// serveEHBPTEE immediately closes PassApplied holds with 503
+		// pass_capacity_unavailable; do not warm positive passEntitled on EHBP.
+		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+	} else if !admitResp.UnlimitedApplied && !isPaygOverflowAdmit(admitResp) && admitResp.Funding == "prepaid" && admitResp.BoundCredits > 0 && !admitResp.FreeAccessApplied && !admitResp.Offline {
+		s.notePassNegativeIfUnentitled(subject.AccountID, modelCfg.ID)
+	} else {
+		s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 	}
 	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
 		effectiveMaxTokens = admitResp.MaxOutputTokens

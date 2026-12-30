@@ -625,9 +625,10 @@ func (c Config) validatePrepaidStripe() error {
 }
 
 var (
-	stripePriceIDPattern        = regexp.MustCompile(`^price_[A-Za-z0-9]{1,200}$`)
-	stripePortalConfigIDPattern = regexp.MustCompile(`^bpc_[A-Za-z0-9]{1,200}$`)
-	stripeValueListIDPattern    = regexp.MustCompile(`^rsl_[A-Za-z0-9]{1,200}$`)
+	stripePriceIDPattern               = regexp.MustCompile(`^price_[A-Za-z0-9]{1,200}$`)
+	stripePortalConfigIDPattern        = regexp.MustCompile(`^bpc_[A-Za-z0-9]{1,200}$`)
+	stripeValueListIDPattern           = regexp.MustCompile(`^rsl_[A-Za-z0-9]{1,200}$`)
+	stripePaymentMethodConfigIDPattern = regexp.MustCompile(`^pmc_[A-Za-z0-9]{1,96}$`)
 )
 
 func (c Config) validatePrepaidTron() error {

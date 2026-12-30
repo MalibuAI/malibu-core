@@ -27,6 +27,11 @@ type identityEmailStore interface {
 	UpdateIdentityEmailIfEmpty(ctx context.Context, provider, providerUserID, email string) (bool, error)
 }
 
+// identityEmailVerifiedStore marks a stored email the provider confirms.
+type identityEmailVerifiedStore interface {
+	MarkGitHubIdentityEmailVerified(ctx context.Context, providerUserID string, verifiedEmails []string) (bool, error)
+}
+
 // notificationPrefsStore reads and changes an account's mail settings.
 type notificationPrefsStore interface {
 	GetEmailNotificationPrefs(ctx context.Context, accountID string) (storage.EmailNotificationPrefs, error)
@@ -44,13 +49,22 @@ type identityProviderCreatedAtStore interface {
 }
 
 // backfillIdentityEmail stores a returning OAuth user's verified email when
-// none is on file, and backfills provider_created_at_utc when absent. Best
-// effort: a failure never affects the sign-in.
+// none is on file, marks a stored GitHub email as verified when GitHub confirms
+// it, and backfills provider_created_at_utc when absent. Identities created
+// before these columns existed get both values here, which the Pass reputation
+// gate needs. Best effort: a failure never affects the sign-in.
 func (s *Server) backfillIdentityEmail(ctx context.Context, provider string, identity auth.OAuthIdentity) {
 	if auth.DeliverableEmail(identity.Email) {
 		if store, ok := s.store.(identityEmailStore); ok {
 			if _, err := store.UpdateIdentityEmailIfEmpty(ctx, provider, identity.ProviderUserID, identity.Email); err != nil {
 				slog.Warn("oauth identity email backfill failed", "provider", provider, "error", err)
+			}
+		}
+	}
+	if provider == "github" && len(identity.VerifiedEmails) > 0 {
+		if store, ok := s.store.(identityEmailVerifiedStore); ok {
+			if _, err := store.MarkGitHubIdentityEmailVerified(ctx, identity.ProviderUserID, identity.VerifiedEmails); err != nil {
+				slog.Warn("oauth identity email verified backfill failed", "provider", provider, "error", err)
 			}
 		}
 	}

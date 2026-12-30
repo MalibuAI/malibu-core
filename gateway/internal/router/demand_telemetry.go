@@ -787,10 +787,14 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 		return
 	}
 	defer leave()
+	if budget <= 0 {
+		budget = demandTelemetryPruneBudget
+	}
+	deadline := time.Now().Add(budget)
 	retention := s.demandRetentionWindow()
 	now := s.now()
 	cutoff := now.Add(-retention)
-	pruneCtx, cancel := context.WithTimeout(ctx, budget)
+	pruneCtx, cancel := context.WithDeadline(ctx, deadline)
 	deleted, err := s.store.PruneDemandEvents(pruneCtx, cutoff)
 	truncated := pruneCtx.Err() != nil
 	cancel()
@@ -807,7 +811,15 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 	swarmCutoff := now.Add(-swarmUsageRetention)
 	var swarmDeletedTotal int64
 	for batch := 0; batch < 4; batch++ {
-		swarmCtx, swarmCancel := context.WithTimeout(ctx, 2*time.Second)
+		if !s.replicationFence.open() || ctx.Err() != nil {
+			break
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		swarmBudget := min(rem, 2*time.Second)
+		swarmCtx, swarmCancel := context.WithTimeout(ctx, swarmBudget)
 		n, swarmErr := s.store.PruneSwarmUsageEvents(swarmCtx, swarmCutoff)
 		swarmCancel()
 		if swarmErr != nil {
@@ -826,7 +838,12 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 			"rows_deleted", swarmDeletedTotal,
 			"retention_hours", int(swarmUsageRetention.Hours()))
 	}
-	s.prunePassClientTelemetryRetention(ctx, budget)
+	if !s.replicationFence.open() || ctx.Err() != nil {
+		return
+	}
+	if rem := time.Until(deadline); rem > 0 {
+		s.prunePassClientTelemetryRetention(ctx, rem)
+	}
 }
 
 func (s *Server) startDemandTelemetryRetentionPruner() {

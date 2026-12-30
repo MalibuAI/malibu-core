@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -203,6 +204,57 @@ func TestGitHubCallbackBackfillNeverOverwritesOrStoresNoreply(t *testing.T) {
 		if got.Email != tc.want {
 			t.Fatalf("stored=%q incoming=%q => %q, want %q", tc.stored, tc.incoming, got.Email, tc.want)
 		}
+	}
+}
+
+// A GitHub identity stored before provider_email_verified existed must pass the
+// Pass reputation gate after its owner signs in with GitHub again.
+func TestGitHubCallbackMarksReturningUserEmailVerified(t *testing.T) {
+	ctx := context.Background()
+	created := fixedNow().Add(-3 * 365 * 24 * time.Hour)
+	for _, tc := range []struct {
+		name, stored string
+		verified     []string
+		want         bool
+	}{
+		{"stored is the primary", "dev@example.com", []string{"dev@example.com"}, true},
+		{"stored is a secondary, other case", "Public@Example.com", []string{"dev@example.com", "public@example.com"}, true},
+		{"stored not confirmed by GitHub", "someone@example.com", []string{"dev@example.com"}, false},
+		{"stored plus-tag variant not confirmed", "dev+x@example.com", []string{"dev@example.com"}, false},
+		{"GitHub returned no emails", "dev@example.com", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			identity := auth.OAuthIdentity{ProviderUserID: "old-gh", VerifiedEmails: tc.verified, Scopes: []string{"read:user", "user:email"}, ProviderCreatedAt: created}
+			if len(tc.verified) > 0 {
+				identity.Email = tc.verified[0]
+			}
+			h, store, _, _ := newTestHarness(t, fakeOAuth{identity: identity})
+			if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_old", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_old", Provider: "github", ProviderUserID: "old-gh", Email: tc.stored, CreatedAt: fixedNow()}); err != nil {
+				t.Fatal(err)
+			}
+			completeOAuth(t, h, "mint", "https://api.malibu.tech/auth/github/callback")
+			got, err := store.LookupAccountIdentityByProvider(ctx, "acct_old", "github")
+			if err != nil || got.Email != tc.stored || got.ProviderEmailVerified != tc.want {
+				t.Fatalf("identity=%+v err=%v, want email %q verified=%v", got, err, tc.stored, tc.want)
+			}
+
+			coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(passReputationResponse{MinGitHubAgeDays: 180, MinSettledPAYGCredits: 5_000_000, MinAccountAgeDays: 14})
+			}))
+			defer coord.Close()
+			cfg := config.Default()
+			cfg.Coordinator.BuyerURL = coord.URL
+			cfg.Coordinator.ServiceToken = "tok"
+			s := &Server{cfg: cfg, client: coord.Client(), store: store, now: fixedNow}
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/plans/pass/checkout", nil)
+			if allowed := s.passReputationGate(ctx, rec, req, "acct_old", []byte(`{"tier":"pass"}`)); allowed != tc.want {
+				t.Fatalf("gate allowed=%v want %v (code=%d body=%s)", allowed, tc.want, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

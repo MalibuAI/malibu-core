@@ -1,12 +1,18 @@
 package sqlite
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -36,6 +42,12 @@ type planCase struct {
 	// srcValues gives the SQL of Go values joined into srcText for this
 	// entry only (e.g. a loop variable); planSrcValues holds shared ones.
 	srcValues map[string]string
+	// srcAlso are further source snippets (whitespace-normalised) that must
+	// stay in src, e.g. the column list a srcText value loops over.
+	srcAlso []string
+	// appendSQL is a suffix the code adds at run time (query += ...); it is
+	// planned with sql, and srcAlso must tie its text.
+	appendSQL string
 	// want are substrings the plan must contain (e.g. the intended index).
 	want []string
 	// allowScan lists tables this query may SCAN, with the reason in a
@@ -87,6 +99,10 @@ func planViolations(c planCase, plan []string) []string {
 			bad = append(bad, step)
 			continue
 		}
+		if weak := planWeakSearch(step); weak != "" && !allowed[weak] {
+			bad = append(bad, "weak index prefix: "+step)
+			continue
+		}
 		m := planScanRE.FindStringSubmatch(step)
 		if m == nil || strings.HasPrefix(step, "SCAN CONSTANT ROW") || strings.HasPrefix(m[1], "(subquery-") {
 			continue // a constant row, or the rows a bounded subquery produced
@@ -110,6 +126,30 @@ func planViolations(c planCase, plan []string) []string {
 	return bad
 }
 
+var planSearchRE = regexp.MustCompile(`^SEARCH (\S+)(?: AS \S+)? USING (?:COVERING )?INDEX (\S+) \(([^)]*)\)`)
+
+// planWeakSearch returns the table of a SEARCH whose index constraint uses
+// only low-cardinality columns (planLowCardinalityColumns, e.g. a 0/1
+// flag): such a search walks most of the table. A partial index over
+// in-flight rows (planBoundedIndexes) is exempt; allowScan naming the
+// table exempts one entry.
+func planWeakSearch(step string) string {
+	m := planSearchRE.FindStringSubmatch(step)
+	if m == nil || planBoundedIndexes[m[2]] != "" {
+		return ""
+	}
+	for _, term := range strings.Split(m[3], " AND ") {
+		col := strings.TrimLeft(strings.TrimSpace(term), "+")
+		if i := strings.IndexAny(col, "=<>"); i >= 0 {
+			col = col[:i]
+		}
+		if !planLowCardinalityColumns[col] {
+			return ""
+		}
+	}
+	return m[1]
+}
+
 func firstLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
@@ -119,6 +159,9 @@ func firstLine(s string) string {
 }
 
 func normaliseSQL(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// planRawLiteralRE finds raw string literals.
+var planRawLiteralRE = regexp.MustCompile("(?s)`([^`]*)`")
 
 // assertPlanSources ties every entry to the production SQL, so the gate
 // cannot keep planning an old copy after the real statement changes:
@@ -154,14 +197,19 @@ func assertPlanSources(t *testing.T, cases []planCase) {
 		}
 		bodies[name] = normaliseSQL(string(raw))
 		literals[name] = map[string]bool{}
-		for _, m := range planWriteLiteralRE.FindAllStringSubmatch(string(raw), -1) {
+		for _, m := range planRawLiteralRE.FindAllStringSubmatch(string(raw), -1) {
 			n := normaliseSQL(m[1])
 			literals[name][n] = true
 			all[n] = true
 		}
 	}
 	for _, c := range cases {
-		want := normaliseSQL(c.sql)
+		for _, also := range c.srcAlso {
+			if !strings.Contains(bodies[c.src], normaliseSQL(also)) {
+				t.Errorf("%s: %q no longer appears in %s; update the entry", c.name, also, c.src)
+			}
+		}
+		want := normaliseSQL(strings.TrimSuffix(c.sql, c.appendSQL))
 		switch {
 		case c.src == "code":
 		case c.src == "":
@@ -184,8 +232,8 @@ func assertPlanSources(t *testing.T, cases []planCase) {
 func assertPlanSourceExpr(t *testing.T, c planCase, body, want string) {
 	t.Helper()
 	expr := normaliseSQL(c.srcText)
-	if !strings.HasPrefix(expr, "`") {
-		t.Errorf("%s: srcText must be the whole Go expression, from its first backtick", c.name)
+	if !strings.HasPrefix(expr, "`") || strings.Count(expr, "`")%2 != 0 {
+		t.Errorf("%s: srcText must be the whole Go expression, from its first backtick, with every literal closed", c.name)
 		return
 	}
 	i := strings.Index(body, expr)
@@ -221,7 +269,10 @@ func planResolve(t *testing.T, cases []planCase) []planCase {
 	t.Helper()
 	for i := range cases {
 		c := &cases[i]
-		if c.srcText == "" || c.sql != "" {
+		if c.appendSQL != "" {
+			c.sql += c.appendSQL
+		}
+		if c.srcText == "" || c.sql != c.appendSQL {
 			continue
 		}
 		var b strings.Builder
@@ -243,7 +294,7 @@ func planResolve(t *testing.T, cases []planCase) []planCase {
 			}
 			b.WriteString(v)
 		}
-		c.sql = b.String()
+		c.sql = b.String() + c.appendSQL
 	}
 	return cases
 }
@@ -575,85 +626,263 @@ func assertDeleteTargetsCovered(t *testing.T, cases []planCase, allow map[string
 	}
 }
 
-// planWriteLiteralRE finds raw string literals; planWriteStartRE keeps those
-// that are a complete UPDATE ... SET or DELETE FROM statement.
-var (
-	planWriteLiteralRE = regexp.MustCompile("(?s)`([^`]*)`")
-	planWriteStartRE   = regexp.MustCompile(`(?is)^\s*(?:UPDATE\s+(?:OR\s+\w+\s+)?\w+\s+(?:AS\s+\w+\s+)?SET\b|DELETE\s+FROM\b)`)
-)
+// planWriteStartRE matches text that starts an UPDATE ... SET or DELETE
+// FROM statement, optionally after a WITH clause.
+var planWriteStartRE = regexp.MustCompile(`(?is)^\s*(?:WITH\b.*?\)\s*)?(?:UPDATE\s+(?:OR\s+\w+\s+)?\w+\s+(?:AS\s+\w+\s+)?SET\b|DELETE\s+FROM\b)`)
 
-// planWriteKey names one write literal in the allowlist: its file and the
-// first 100 characters of its whitespace-normalised text.
-func planWriteKey(file, query string) string {
-	n := normaliseSQL(query)
-	if len(n) > 100 {
-		n = n[:100]
-	}
-	return file + ": " + n
+// planWrite is one UPDATE/DELETE statement expression of a package: a
+// string literal, or literals and string consts joined with +, as written
+// at one site.
+type planWrite struct {
+	file string
+	key  string // allowlist key (planWriteKey)
+	sql  string // folded statement; "" when dynamic
+	src  string // the Go expression, whitespace-normalised
 }
 
-// assertWriteLiteralsPlanned plans every complete UPDATE/DELETE raw string
-// literal in the non-test .go files of dirs against dbs (first database
-// that accepts it), without statistics, and fails on a table scan or
-// whole-index walk unless the literal is on allow (key -> reason). This
-// covers writes the curated inventory does not list. Literals that do not
-// parse alone (fragments joined at run time, trigger bodies) are skipped:
-// the curated inventory and the DELETE-target guard cover those.
-func assertWriteLiteralsPlanned(t *testing.T, dirs []string, dbs []*sql.DB, allow map[string]string) {
+// planWriteKey names a statement in the allowlists: its file, the first 60
+// characters of its normalised text, and a hash of all of it, so an entry
+// stops matching as soon as any part of the statement changes.
+func planWriteKey(file, text string) string {
+	n := normaliseSQL(text)
+	sum := sha256.Sum256([]byte(n))
+	if len(n) > 60 {
+		n = n[:60]
+	}
+	return fmt.Sprintf("%s: %s #%x", file, n, sum[:4])
+}
+
+// planPackageWrites returns every UPDATE/DELETE statement expression in the
+// non-test files of dir. String consts are folded into the expressions that
+// use them. An expression that cannot be folded (a function call, a
+// variable, or a variable later extended with +=) is dynamic: its sql is
+// empty.
+func planPackageWrites(t *testing.T, dir string) []planWrite {
 	t.Helper()
-	used := map[string]bool{}
-	planned := 0
-	for _, dir := range dirs {
-		files, err := os.ReadDir(dir)
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, dir, func(fi fs.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consts := map[string]ast.Expr{}
+	var files []*ast.File
+	for _, pkg := range pkgs {
+		for _, f := range pkg.Files {
+			files = append(files, f)
+			for _, decl := range f.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.CONST {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs := spec.(*ast.ValueSpec)
+					for i, name := range vs.Names {
+						if i < len(vs.Values) {
+							consts[name.Name] = vs.Values[i]
+						}
+					}
+				}
+			}
+		}
+	}
+	var fold func(e ast.Expr, depth int) (string, bool)
+	fold = func(e ast.Expr, depth int) (string, bool) {
+		if depth > 50 {
+			return "", false
+		}
+		switch e := e.(type) {
+		case *ast.BasicLit:
+			if e.Kind != token.STRING {
+				return "", false
+			}
+			s, err := strconv.Unquote(e.Value)
+			return s, err == nil
+		case *ast.ParenExpr:
+			return fold(e.X, depth+1)
+		case *ast.Ident:
+			if v, ok := consts[e.Name]; ok {
+				return fold(v, depth+1)
+			}
+		case *ast.BinaryExpr:
+			if e.Op == token.ADD {
+				l, lok := fold(e.X, depth+1)
+				r, rok := fold(e.Y, depth+1)
+				return l + r, lok && rok
+			}
+		}
+		return "", false
+	}
+	// prefix folds the leftmost literal run, for recognising a statement
+	// that is only partly known.
+	var prefix func(e ast.Expr) string
+	prefix = func(e ast.Expr) string {
+		switch e := e.(type) {
+		case *ast.BinaryExpr:
+			if e.Op == token.ADD {
+				return prefix(e.X)
+			}
+		case *ast.ParenExpr:
+			return prefix(e.X)
+		}
+		s, _ := fold(e, 0)
+		return s
+	}
+	var out []planWrite
+	for _, f := range files {
+		name := filepath.Base(fset.Position(f.Pos()).Filename)
+		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range files {
-			name := f.Name()
-			if f.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+		// Variables extended with += anywhere in the file are dynamic.
+		extended := map[string]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.ADD_ASSIGN {
+				for _, l := range as.Lhs {
+					if id, ok := l.(*ast.Ident); ok {
+						extended[id.Name] = true
+					}
+				}
+			}
+			return true
+		})
+		var stack []ast.Node
+		ast.Inspect(f, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			parent := ast.Node(nil)
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			stack = append(stack, n)
+			e, ok := n.(ast.Expr)
+			if !ok {
+				return true
+			}
+			switch x := e.(type) {
+			case *ast.BasicLit:
+				if x.Kind != token.STRING {
+					return true
+				}
+			case *ast.BinaryExpr:
+				if x.Op != token.ADD {
+					return true
+				}
+			default:
+				return true
+			}
+			if pb, ok := parent.(*ast.BinaryExpr); ok && pb.Op == token.ADD {
+				return true // part of a larger expression
+			}
+			if _, ok := parent.(*ast.ParenExpr); ok {
+				return true
+			}
+			text := prefix(e)
+			if !planWriteStartRE.MatchString(text) {
+				return false
+			}
+			src := normaliseSQL(string(raw[fset.Position(e.Pos()).Offset:fset.Position(e.End()).Offset]))
+			w := planWrite{file: name, src: src}
+			full, ok := fold(e, 0)
+			if as, isAssign := parent.(*ast.AssignStmt); isAssign {
+				for _, l := range as.Lhs {
+					if id, isIdent := l.(*ast.Ident); isIdent && extended[id.Name] {
+						ok = false
+					}
+				}
+			}
+			if ok {
+				w.sql = full
+				w.key = planWriteKey(name, full)
+			} else {
+				w.key = planWriteKey(name, src)
+			}
+			out = append(out, w)
+			return false
+		})
+	}
+	return out
+}
+
+// assertWritesPlanned checks every UPDATE/DELETE statement of the
+// non-test files of dirs (planPackageWrites), in addition to the curated
+// inventory:
+//   - a statement known at compile time is planned against dbs (the first
+//     database that accepts it), without statistics and, when analyzed is
+//     set, with them; a scan or whole-index walk fails unless scanAllow
+//     (key -> reason) lists it;
+//   - a dynamic statement must be a curated inventory entry's srcText (so
+//     its assembled form is planned there) or be listed in dynamicAllow
+//     (key -> reason);
+//   - a statement the databases reject (TEMP tables, schema rewrites,
+//     tables of another store) must be listed in dynamicAllow too.
+//
+// Allowlist entries that match nothing, or a statement that no longer
+// scans, fail, so the lists cannot go stale.
+func assertWritesPlanned(t *testing.T, dirs []string, dbs []*sql.DB, analyzed []*sql.DB, cases []planCase, scanAllow, dynamicAllow map[string]string) {
+	t.Helper()
+	tied := map[string]bool{}
+	for _, c := range cases {
+		if c.srcText != "" {
+			tied[c.src+"\x00"+normaliseSQL(c.srcText)] = true
+		}
+	}
+	usedScan, usedDynamic := map[string]bool{}, map[string]bool{}
+	planned := 0
+	for _, dir := range dirs {
+		for _, w := range planPackageWrites(t, dir) {
+			if w.sql == "" {
+				if dir == "." && tied[w.file+"\x00"+w.src] {
+					continue
+				}
+				if dynamicAllow[w.key] != "" {
+					usedDynamic[w.key] = true
+					continue
+				}
+				t.Errorf("dynamic write %q: add a curated inventory entry with srcText, or a dynamic allowlist reason\n  expr: %s", w.key, w.src)
 				continue
 			}
-			raw, err := os.ReadFile(filepath.Join(dir, name))
-			if err != nil {
-				t.Fatal(err)
+			plan, ok := planTry(dbs, w.sql)
+			if !ok {
+				if dynamicAllow[w.key] != "" {
+					usedDynamic[w.key] = true
+					continue
+				}
+				t.Errorf("write %q does not plan on the fixture; list it in the dynamic allowlist with a reason", w.key)
+				continue
 			}
-			text := string(raw)
-			for _, m := range planWriteLiteralRE.FindAllStringSubmatchIndex(text, -1) {
-				query := text[m[2]:m[3]]
-				if !planWriteStartRE.MatchString(query) {
-					continue
+			planned++
+			v := planViolations(planCase{sql: w.sql}, plan)
+			if len(v) == 0 && analyzed != nil {
+				if aplan, ok := planTry(analyzed, w.sql); ok {
+					v = planViolations(planCase{sql: w.sql}, aplan)
+					plan = aplan
 				}
-				// A literal joined to another expression is a fragment: its
-				// statement is only known at run time.
-				if strings.HasPrefix(strings.TrimLeft(text[m[1]:], " \t\n"), "+") ||
-					strings.HasSuffix(strings.TrimRight(text[:m[0]], " \t\n"), "+") {
-					continue
-				}
-				plan, ok := planTry(dbs, query)
-				if !ok {
-					continue
-				}
-				planned++
-				key := planWriteKey(name, query)
-				if v := planViolations(planCase{sql: query}, plan); len(v) > 0 {
-					if allow[key] != "" {
-						used[key] = true
-						continue
-					}
-					t.Errorf("write literal %q: %v\n  plan: %s", key, v, strings.Join(plan, " | "))
-				} else if allow[key] != "" {
-					used[key] = true
-					t.Errorf("write literal %q is allowlisted but plans without a scan; remove the entry", key)
-				}
+			}
+			switch {
+			case len(v) > 0 && scanAllow[w.key] != "":
+				usedScan[w.key] = true
+			case len(v) > 0:
+				t.Errorf("write %q: %v\n  plan: %s", w.key, v, strings.Join(plan, " | "))
+			case scanAllow[w.key] != "":
+				usedScan[w.key] = true
+				t.Errorf("write %q is allowlisted but plans without a scan; remove the entry", w.key)
 			}
 		}
 	}
 	if planned == 0 {
-		t.Fatal("no write literal planned: the sweep is not reading the package")
+		t.Fatal("no write statement planned: the sweep is not reading the package")
 	}
-	for key := range allow {
-		if !used[key] {
-			t.Errorf("write allowlist entry %q matches no literal; remove or update it", key)
+	for key := range scanAllow {
+		if !usedScan[key] {
+			t.Errorf("scan allowlist entry %q matches no statement; remove or update it", key)
+		}
+	}
+	for key := range dynamicAllow {
+		if !usedDynamic[key] {
+			t.Errorf("dynamic allowlist entry %q matches no statement; remove or update it", key)
 		}
 	}
 }

@@ -68,7 +68,15 @@ func planInventoryGateway() []planCase {
 		// --- request path: wallet sessions and relay-blind replay ---
 		{name: "metadata replay rate (session)", class: "hot", src: "store.go",
 			srcText:   "`\n\t\t\tSELECT COUNT(*) FROM wallet_session_replays\n\t\t\tWHERE state = 'metadata_only' AND `+check.column+` = ? AND created_at >= ?`",
-			srcValues: map[string]string{"check.column": "session_id"}},
+			srcValues: map[string]string{"check.column": "session_id"}, want: []string{"idx_wallet_replays_session_created"},
+			// The three entries cover every column the rate check loops over.
+			srcAlso: []string{`value string
+	}{
+		{column: "session_id", value: sessionID},
+		{column: "account_id", value: accountID},
+		{column: "metadata_client_ip", value: metadataClientIP},
+	}
+	for _, check := range checks {`}},
 		{name: "metadata replay rate (account)", class: "hot", src: "store.go",
 			srcText:   "`\n\t\t\tSELECT COUNT(*) FROM wallet_session_replays\n\t\t\tWHERE state = 'metadata_only' AND `+check.column+` = ? AND created_at >= ?`",
 			srcValues: map[string]string{"check.column": "account_id"}, want: []string{"idx_wallet_replays_account_created"}},
@@ -122,9 +130,13 @@ func planInventoryGateway() []planCase {
 		{name: "due settlement holds", class: "periodic", src: "store.go",
 			srcText: "`\n\t\tSELECT qr.account_id, qr.request_id, COALESCE(wrm.session_id, ''), qr.window_date,\n\t\t\tqr.reserved_tokens, qr.expires_at, qr.created_at,\n\t\t\tqr.requested_privacy_mode, qr.effective_privacy_outcome, qr.relay_blind_envelope_digest,\n\t\t\tqr.relay_blind_key_record_digest, qr.relay_blind_kid, qr.relay_blind_provider_binding_digest,\n\t\t\tqr.input_token_upper_bound, qr.max_output_tokens,\n\t\t\tqr.relay_blind_settlement_mode, qr.relay_blind_internal_request_id\n\t\tFROM quota_reservations qr\n\t\tLEFT JOIN wallet_session_request_map wrm\n\t\t\tON wrm.account_id = qr.account_id AND wrm.request_id = qr.request_id\n\t\tLEFT JOIN settlement_reconcile_attempts sra\n\t\t\tON sra.account_id = qr.account_id AND sra.request_id = qr.request_id AND sra.reservation_created_at = qr.created_at\n\t\tWHERE qr.status = 'active' AND qr.settlement_hold = 1\n\t\t\tAND COALESCE(sra.operator_review, 0) = 0\n\t\t\tAND `+settlementHoldDuePredicate+`\n\t\tORDER BY COALESCE(sra.attempt_sequence, 0) ASC, qr.expires_at ASC, qr.created_at ASC\n\t\tLIMIT ?`"},
 		{name: "settlement hold review backlog", class: "periodic", src: "store.go",
-			sql: `SELECT COUNT(*), COALESCE(MIN(qr.created_at), '') FROM quota_reservations qr JOIN settlement_reconcile_attempts sra ON sra.account_id = qr.account_id AND sra.request_id = qr.request_id AND sra.reservation_created_at = qr.created_at WHERE qr.status = 'active' AND qr.settlement_hold = 1 AND sra.operator_review = 1`},
+			sql: `SELECT COUNT(*), COALESCE(MIN(qr.created_at), '') FROM quota_reservations qr JOIN settlement_reconcile_attempts sra ON sra.account_id = qr.account_id AND sra.request_id = qr.request_id AND sra.reservation_created_at = qr.created_at WHERE qr.status = 'active' AND qr.settlement_hold = 1 AND sra.operator_review = 1`,
+			// Searches operator_review = 1 only: the operator review set.
+			allowScan: []string{"sra"}},
 		{name: "stale settlement hold candidates", class: "periodic", src: "settlement_stale_hold.go",
-			srcText: "`\n\t\tSELECT qr.account_id, qr.request_id, '', qr.window_date,\n\t\t\tqr.reserved_tokens, qr.expires_at, qr.created_at,\n\t\t\tqr.requested_privacy_mode, qr.effective_privacy_outcome, qr.relay_blind_envelope_digest,\n\t\t\tqr.relay_blind_key_record_digest, qr.relay_blind_kid, qr.relay_blind_provider_binding_digest,\n\t\t\tqr.input_token_upper_bound, qr.max_output_tokens,\n\t\t\tqr.relay_blind_settlement_mode, qr.relay_blind_internal_request_id\n\t\tFROM quota_reservations qr\n\t\tJOIN settlement_reconcile_attempts sra\n\t\t\tON sra.account_id = qr.account_id AND sra.request_id = qr.request_id\n\t\t\t\tAND sra.reservation_created_at = qr.created_at\n\t\tWHERE `+staleSettlementHoldEligibleSQL+`\n\t\t\tAND (? = 1 OR julianday(qr.expires_at) > julianday(?)\n\t\t\t\tOR (julianday(qr.expires_at) = julianday(?) AND (qr.account_id, qr.request_id) > (?, ?)))\n\t\tORDER BY julianday(qr.expires_at) ASC, qr.account_id ASC, qr.request_id ASC\n\t\tLIMIT ?`"},
+			srcText: "`\n\t\tSELECT qr.account_id, qr.request_id, '', qr.window_date,\n\t\t\tqr.reserved_tokens, qr.expires_at, qr.created_at,\n\t\t\tqr.requested_privacy_mode, qr.effective_privacy_outcome, qr.relay_blind_envelope_digest,\n\t\t\tqr.relay_blind_key_record_digest, qr.relay_blind_kid, qr.relay_blind_provider_binding_digest,\n\t\t\tqr.input_token_upper_bound, qr.max_output_tokens,\n\t\t\tqr.relay_blind_settlement_mode, qr.relay_blind_internal_request_id\n\t\tFROM quota_reservations qr\n\t\tJOIN settlement_reconcile_attempts sra\n\t\t\tON sra.account_id = qr.account_id AND sra.request_id = qr.request_id\n\t\t\t\tAND sra.reservation_created_at = qr.created_at\n\t\tWHERE `+staleSettlementHoldEligibleSQL+`\n\t\t\tAND (? = 1 OR julianday(qr.expires_at) > julianday(?)\n\t\t\t\tOR (julianday(qr.expires_at) = julianday(?) AND (qr.account_id, qr.request_id) > (?, ?)))\n\t\tORDER BY julianday(qr.expires_at) ASC, qr.account_id ASC, qr.request_id ASC\n\t\tLIMIT ?`",
+			// Searches operator_review = 1 only: the operator review set.
+			allowScan: []string{"sra"}},
 		// --- periodic: table retention (decision log Entry 77A) ---
 		{name: "usage retention batch", class: "periodic", sql: selectUsageRetentionBatchSQL, want: []string{"idx_usage_created_at"}},
 		{name: "usage retention dry-run count", class: "periodic", sql: countUsageRetentionBatchSQL, want: []string{"idx_usage_created_at"}},
@@ -205,6 +217,13 @@ func planInventoryGateway() []planCase {
 			sql: `SELECT COUNT(*) FROM signup_events WHERE provider NOT IN ('github', 'google', 'apple', 'email', 'evm', 'solana', 'instant_email') AND client_ip = ? AND created_at >= ?`, want: []string{"idx_signup_ip_created (client_ip=? AND created_at>?)"}},
 		{name: "legacy demo session count", class: "hot", src: "store.go",
 			sql: `SELECT COUNT(*) FROM demo_session_events WHERE client_ip = ? AND created_at >= ?`, want: []string{"idx_demo_session_ip_created (client_ip=? AND created_at>?)"}},
+		// The legacy-window variant appends an upper bound to each count.
+		{name: "legacy signup count (bounded)", class: "hot", src: "store.go",
+			sql: `SELECT COUNT(*) FROM signup_events WHERE provider = 'github' AND client_ip = ? AND created_at >= ?`, appendSQL: ` AND created_at < ?`,
+			srcAlso: []string{"query += ` AND created_at < ?`"}, want: []string{"idx_signup_ip_created (client_ip=? AND created_at>? AND created_at<?)"}},
+		{name: "demo session count (bounded)", class: "hot", src: "store.go",
+			sql: `SELECT COUNT(*) FROM demo_session_events WHERE client_ip = ? AND created_at >= ?`, appendSQL: ` AND created_at < ?`,
+			srcAlso: []string{"query += ` AND created_at < ?`"}, want: []string{"idx_demo_session_ip_created (client_ip=? AND created_at>? AND created_at<?)"}},
 		{name: "issuance window count", class: "hot", src: "instant_signup.go",
 			sql:  `SELECT COUNT(*) FROM public_issuance_events WHERE surface = ? AND client_ip = ? AND created_at >= ?`,
 			want: []string{"idx_public_issuance_surface_ip_created"}},
@@ -263,15 +282,24 @@ func TestQueryPlanInventoryGatewayDeleteTargets(t *testing.T) {
 	assertDeleteTargetsCovered(t, planResolve(t, planInventoryGateway()), planGatewayDeleteAllow)
 }
 
-// TestQueryPlanInventoryGatewayWriteLiterals plans every complete
-// UPDATE/DELETE literal of this package.
-func TestQueryPlanInventoryGatewayWriteLiterals(t *testing.T) {
+// TestQueryPlanInventoryGatewayWrites plans every UPDATE/DELETE statement
+// of this package, without statistics and after ANALYZE.
+func TestQueryPlanInventoryGatewayWrites(t *testing.T) {
 	store := newTestStore(t)
-	assertWriteLiteralsPlanned(t, []string{"."}, []*sql.DB{store.db}, planGatewayWriteAllow)
+	stats := newTestStore(t)
+	planFillAndAnalyze(t, stats.db, 1000, planFinishedRows)
+	assertWritesPlanned(t, []string{"."}, []*sql.DB{store.db}, []*sql.DB{stats.db},
+		planResolve(t, planInventoryGateway()), planGatewayWriteAllow, planGatewayDynamicWriteAllow)
 }
 
-// planGatewayWriteAllow lists write literals that may scan, keyed by file
-// and the first 100 characters of the normalised statement.
+// planLowCardinalityColumns are flag columns: an index search constrained
+// by these alone walks most of the table (planWeakSearch).
+var planLowCardinalityColumns = map[string]bool{
+	"settlement_hold": true,
+	"operator_review": true,
+	"blocked":         true,
+}
+
 // planSrcValues gives the SQL of the Go values joined into srcText
 // statements (planResolve).
 var planSrcValues = map[string]string{
@@ -280,20 +308,29 @@ var planSrcValues = map[string]string{
 	"placeholders(len(rowids))":      "?, ?, ?",
 }
 
+// planGatewayWriteAllow lists UPDATE/DELETE statements that may scan, keyed
+// by planWriteKey (file, opening text and a hash of the statement).
 var planGatewayWriteAllow = map[string]string{
-	"instant_signup.go: UPDATE accounts SET quota_class = 'prepaid' WHERE LOWER(quota_class) = 'default' AND ( substr(accoun": "one-time migration (runtime_config marker)",
-	"wallet_login.go: UPDATE accounts SET quota_class = 'prepaid' WHERE quota_class = 'default' AND account_id NOT LIKE 'p":   "one-time migration (runtime_config marker)",
+	"instant_signup.go: UPDATE accounts SET quota_class = 'prepaid' WHERE LOWER(quot #ac4a078e": "one-time migration (runtime_config marker)",
+	"wallet_login.go: UPDATE accounts SET quota_class = 'prepaid' WHERE quota_clas #88cce168":   "one-time migration (runtime_config marker)",
 	// Account deletion (operator or owner, rare); the tables below are
 	// short-lived and pruned, or small.
-	"account_deletion.go: DELETE FROM device_authorizations WHERE account_id = ?":                                               "account deletion; expiring rows, pruned",
-	"account_deletion.go: DELETE FROM oauth_handoffs WHERE account_id = ?":                                                      "account deletion; expiring rows, pruned",
-	"account_deletion.go: DELETE FROM wallet_auth_challenges WHERE EXISTS (SELECT 1 FROM account_identities i WHERE i.account_": "account deletion; expiring rows, pruned",
-	"account_deletion.go: UPDATE app_attest_devices SET linked_account_id = '', linked_key_id = '', linked_at = '' WHERE linke": "account deletion",
-	"account_deletion.go: UPDATE payment_email_log SET provider_message_id = '' WHERE account_id = ? AND provider_message_id !": "account deletion",
-	"account_deletion_self.go: DELETE FROM account_deletion_tickets WHERE expires_at <= ? OR account_id = ?":                    "few short-lived tickets",
+	"account_deletion.go: DELETE FROM device_authorizations WHERE account_id = ? #c890cdd7":            "account deletion; expiring rows, pruned",
+	"account_deletion.go: DELETE FROM oauth_handoffs WHERE account_id = ? #fa57779c":                   "account deletion; expiring rows, pruned",
+	"account_deletion.go: DELETE FROM wallet_auth_challenges WHERE EXISTS (SELECT 1 FR #a70694c0":      "account deletion; expiring rows, pruned",
+	"account_deletion.go: UPDATE app_attest_devices SET linked_account_id = '', linked #3bff6e0a":      "account deletion",
+	"account_deletion.go: UPDATE payment_email_log SET provider_message_id = '' WHERE  #b3291eaa":      "account deletion",
+	"account_deletion_self.go: DELETE FROM account_deletion_tickets WHERE expires_at <= ? O #875a628c": "few short-lived tickets",
 	// TODO(#355 follow-up: app attest link index): linking a device clears
 	// the key's other devices by linked_key_id, whose index is partial
 	// (linked_key_id != ''), so "= ?" cannot use it. App attest is off by
 	// default; add "AND linked_key_id != ''" when it is turned on.
-	"app_attest.go: UPDATE app_attest_devices SET linked_account_id = '', linked_key_id = '', linked_at = '' WHERE linke": "app attest device link; follow-up",
+	"app_attest.go: UPDATE app_attest_devices SET linked_account_id = '', linked #c13c8675": "app attest device link; follow-up",
+}
+
+// planGatewayDynamicWriteAllow lists UPDATE/DELETE statements assembled at
+// run time, each with the reason its write is bounded.
+var planGatewayDynamicWriteAllow = map[string]string{
+	"email_notifications.go: ` UPDATE account_identities SET provider_email_verified = 1  #4381c419": "one GitHub identity, by (provider, provider_user_id)",
+	"support_tickets.go: `DELETE FROM support_ticket_drafts WHERE ticket_id IN (` + i #c2720a12":     "by ticket id list",
 }

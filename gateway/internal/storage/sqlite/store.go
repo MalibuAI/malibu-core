@@ -4814,8 +4814,8 @@ func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64,
 		// ids) when it holds the writer too long.
 		batchBegan := time.Now()
 		res, err := s.db.ExecContext(ctx, pruneDemandEventsBatchSQL, cutoff, demandPruneBatchLimit)
-		ObserveSlowStep("prune_demand_events", time.Since(batchBegan), -1)
 		if err != nil {
+			ObserveSlowStep("prune_demand_events", time.Since(batchBegan), -1)
 			if total > 0 && ctx.Err() != nil {
 				break
 			}
@@ -4825,6 +4825,7 @@ func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64,
 		if err != nil {
 			return total, err
 		}
+		ObserveSlowStep("prune_demand_events", time.Since(batchBegan), deleted)
 		total += deleted
 		if deleted < demandPruneBatchLimit {
 			break

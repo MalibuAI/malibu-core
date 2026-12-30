@@ -156,6 +156,60 @@ func TestRefundedWalletPeriodDuringDispute(t *testing.T) {
 	wantBalance(t, s, "acct_d", 0, 0)
 }
 
+// With revocation off the plan stays and the refund is an ordinary one: taken
+// from the balance, and owed where that is short.
+func TestRefundedWalletPeriodWithRevocationOff(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	walletSales(s)
+	ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_top", "acct_f", 4_000_000, 0), now)))
+	ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_w", "acct_f", UnlimitedPriceCredits, 1), now)))
+	uCfg(s, false, false, false)
+	refundOK(t, s, "ev1", "pi_w", 10_000_000, uMn(now, 1))
+	wantBalance(t, s, "acct_f", 0, 6_000_000)
+	if st, err := s.GetUnlimitedStatus(ctx, "acct_f", uMn(now, 2)); err != nil || !st.Active {
+		t.Fatalf("plan must stay: %+v %v", st, err)
+	}
+}
+
+// A card fee never came from the balance, so an operator refund ends the period
+// and restores nothing, whatever was used.
+func TestOperatorRefundOfCardPeriodRestoresNothing(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	ok(t, e2(s.db.Exec(`INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+VALUES ('acct_c', 'unlimited', 'subscribe', ?, ?, 1, ?, ?, ?, 'stripe:in_c', ?)`, s.unlimitedPlanConfig().Model, UnlimitedPriceCredits, UnlimitedFundingStripe,
+		now.UnixMilli(), uDy(now, 30).UnixMilli(), now.UTC().Format(time.RFC3339Nano))))
+	in := RevokeUnlimitedInput{AccountID: "acct_c", Reason: UnlimitedRevokeReasonOperatorRefund, RestoreCredits: true, IdempotencyKey: "k"}
+	for range 2 {
+		res, err := s.RevokeUnlimited(ctx, in, uMn(now, 5))
+		if err != nil || res.RevokedCount != 1 || res.RestoredCredits != 0 || res.Unlimited.Active {
+			t.Fatalf("got %+v %v", res, err)
+		}
+	}
+	wantBalance(t, s, "acct_c", 0, 0)
+	in.RestoreCredits = false
+	if _, err := s.RevokeUnlimited(ctx, in, uMn(now, 6)); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("key reuse without restore: %v", err)
+	}
+}
+
+// Usage is priced at the rates in force at the refund, not at purchase.
+func TestOperatorRefundUsesRatesAtRefund(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	seedAdditionalPrepaidDeposit(t, s, "acct_r", "n1", UnlimitedPriceCredits, now)
+	ok(t, e2(s.SubscribeUnlimited(ctx, "acct_r", "", now)))
+	model := s.unlimitedPlanConfig().Model
+	usagePricesForTest(t, s, model, now)
+	ok(t, e2(s.InsertConfigSnapshot(ctx, RewardsConfig{GlobalMultiplier: 1, ProviderShare: 0.9, RateCard: map[string]RateCardEntry{
+		"default": {PromptCreditsPerMtok: 9_000_000, CompletionCreditsPerMtok: 9_000_000},
+		model:     {PromptCreditsPerMtok: 200_000, PromptCacheHitCreditsPerMtok: 2_000, CompletionCreditsPerMtok: 400_000},
+	}}, uMn(now, 3))))
+	ok(t, e2(s.db.Exec(`INSERT INTO unlimited_usage (account_id, period_start_ms, requests, prompt_tokens) VALUES ('acct_r',?,1,10000000)`, now.UnixMilli())))
+	res, err := s.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_r", Reason: UnlimitedRevokeReasonOperatorRefund, RestoreCredits: true}, uMn(now, 5))
+	if err != nil || res.RestoredCredits != UnlimitedPriceCredits-2_000_000 {
+		t.Fatalf("got %+v %v", res, err)
+	}
+}
+
 func usagePricesForTest(t *testing.T, s *Store, model string, at time.Time) {
 	t.Helper()
 	ok(t, e2(s.InsertConfigSnapshot(context.Background(), RewardsConfig{

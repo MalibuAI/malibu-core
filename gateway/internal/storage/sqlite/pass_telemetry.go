@@ -80,7 +80,9 @@ func (s *Store) PrunePassClientTelemetryRetention(ctx context.Context, hours int
 	cut := now.UTC().Add(-time.Duration(config.ClampPassTelemetryRetentionHours(hours)) * time.Hour).UnixMilli()
 	var total int64
 	for i := 0; i < passTelemetryPruneBatches && ctx.Err() == nil; i++ {
+		began := time.Now()
 		n, err := s.PrunePassClientTelemetry(ctx, cut, passTelemetryPruneBatch)
+		ObserveSlowStep("prune_pass_client_telemetry", time.Since(began), n)
 		total += n
 		if err != nil || n < passTelemetryPruneBatch {
 			return total, err

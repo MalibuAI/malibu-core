@@ -806,7 +806,19 @@ type StorageConfig struct {
 	// a connection of its own (default true). false leaves it to the commits
 	// of the write connection. Without a replication role it does nothing.
 	BackgroundWALCheckpoint bool `yaml:"background_wal_checkpoint"`
+	// SlowStepWarnMS is the slow-step warning threshold for gateway.db
+	// maintenance and prune steps: a step this slow logs one rate-limited
+	// sqlite_slow_step warning (operation name, duration, row count; never
+	// ids). Default 500, in [0, 600000]; 0 turns the warnings off.
+	SlowStepWarnMS int `yaml:"slow_step_warn_ms"`
 }
+
+// DefaultSlowStepWarnMS is the default of storage.slow_step_warn_ms, and
+// MaxSlowStepWarnMS its upper bound (10 minutes).
+const (
+	DefaultSlowStepWarnMS = 500
+	MaxSlowStepWarnMS     = 600000
+)
 
 // StorageRetentionConfig sets each table's retention mode and the pruner's
 // pacing. Modes: "off" (default), "dry_run" (count rows past the floor,
@@ -1557,7 +1569,7 @@ func Default() Config {
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
-		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 24, BackgroundWALCheckpoint: true, Retention: StorageRetentionConfig{
+		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 24, BackgroundWALCheckpoint: true, SlowStepWarnMS: DefaultSlowStepWarnMS, Retention: StorageRetentionConfig{
 			ConcurrencyReservations: "off",
 			UsageEvents:             "off",
 			IntervalMinutes:         60,
@@ -2079,6 +2091,9 @@ func (c Config) Validate() error {
 	}
 	if c.Storage.DemandRetentionHours < 1 || c.Storage.DemandRetentionHours > 336 {
 		return fmt.Errorf("storage.demand_retention_hours must be between 1 and 336")
+	}
+	if c.Storage.SlowStepWarnMS < 0 || c.Storage.SlowStepWarnMS > MaxSlowStepWarnMS {
+		return fmt.Errorf("storage.slow_step_warn_ms must be between 0 and %d", MaxSlowStepWarnMS)
 	}
 	if err := c.Storage.Retention.validate(); err != nil {
 		return err

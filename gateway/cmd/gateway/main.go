@@ -287,6 +287,8 @@ func main() {
 		activeSellerStop   func()
 		activeRouter       *router.Server
 	)
+	// Slow-step warnings for gateway.db maintenance and prune steps (Epic #355).
+	sqlite.SetSlowStepThreshold(time.Duration(cfg.Storage.SlowStepWarnMS) * time.Millisecond)
 	store, err := sqlite.Open(ctx, cfg.Storage.DBPath)
 	if err != nil {
 		slog.Error("open storage failed", "driver", cfg.Storage.Driver, "path", cfg.Storage.DBPath, "error", err)
@@ -1394,6 +1396,19 @@ type oauthStatePruner interface {
 // traffic and grow unbounded without this loop; handoffs additionally hold
 // the recently-minted API key until consumed, so timely cleanup limits how
 // long an unclaimed key sits in the DB after its 5-minute validity window.
+// timedPrune runs one single-statement prune and reports it as a
+// rate-limited sqlite_slow_step (operation name, duration, rows deleted).
+func timedPrune(op string, prune func() (int64, error)) (int64, error) {
+	began := time.Now()
+	n, err := prune()
+	rows := n
+	if err != nil {
+		rows = -1
+	}
+	sqlite.ObserveSlowStep(op, time.Since(began), rows)
+	return n, err
+}
+
 func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval time.Duration, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = time.Minute
@@ -1411,12 +1426,12 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 			defer leave()
 		}
 		now := time.Now().UTC()
-		if deleted, err := store.PruneExpiredOAuthState(ctx, now); err != nil {
+		if deleted, err := timedPrune("prune_oauth_state", func() (int64, error) { return store.PruneExpiredOAuthState(ctx, now) }); err != nil {
 			slog.Warn("oauth state prune failed", "error", err)
 		} else if deleted > 0 {
 			slog.Info("expired oauth states pruned", "count", deleted)
 		}
-		if deleted, err := store.PruneExpiredOAuthHandoffs(ctx, now); err != nil {
+		if deleted, err := timedPrune("prune_oauth_handoffs", func() (int64, error) { return store.PruneExpiredOAuthHandoffs(ctx, now) }); err != nil {
 			slog.Warn("oauth handoff prune failed", "error", err)
 		} else if deleted > 0 {
 			slog.Info("expired oauth handoffs pruned", "count", deleted)
@@ -1424,7 +1439,7 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 		if devicePruner, ok := store.(interface {
 			PruneExpiredDeviceAuthorizations(context.Context, time.Time) (int64, error)
 		}); ok {
-			if deleted, err := devicePruner.PruneExpiredDeviceAuthorizations(ctx, now); err != nil {
+			if deleted, err := timedPrune("prune_device_authorizations", func() (int64, error) { return devicePruner.PruneExpiredDeviceAuthorizations(ctx, now) }); err != nil {
 				slog.Warn("device authorization prune failed", "error", err)
 			} else if deleted > 0 {
 				slog.Info("expired device authorizations pruned", "count", deleted)
@@ -1442,7 +1457,7 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 		if walletPruner, ok := store.(interface {
 			PruneExpiredWalletAuthChallenges(context.Context, time.Time) (int64, error)
 		}); ok {
-			if deleted, err := walletPruner.PruneExpiredWalletAuthChallenges(ctx, now); err != nil {
+			if deleted, err := timedPrune("prune_wallet_auth_challenges", func() (int64, error) { return walletPruner.PruneExpiredWalletAuthChallenges(ctx, now) }); err != nil {
 				slog.Warn("wallet auth challenge prune failed", "error", err)
 			} else if deleted > 0 {
 				slog.Info("expired wallet auth challenges pruned", "count", deleted)
@@ -1451,7 +1466,7 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 		if emailPruner, ok := store.(interface {
 			PruneExpiredEmailAuthCodes(context.Context, time.Time) (int64, error)
 		}); ok {
-			if deleted, err := emailPruner.PruneExpiredEmailAuthCodes(ctx, now); err != nil {
+			if deleted, err := timedPrune("prune_email_auth_codes", func() (int64, error) { return emailPruner.PruneExpiredEmailAuthCodes(ctx, now) }); err != nil {
 				slog.Warn("email auth code prune failed", "error", err)
 			} else if deleted > 0 {
 				slog.Info("expired email auth codes pruned", "count", deleted)
@@ -1460,7 +1475,7 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 		if applePruner, ok := store.(interface {
 			PruneExpiredAppleAuthNonces(context.Context, time.Time) (int64, error)
 		}); ok {
-			if deleted, err := applePruner.PruneExpiredAppleAuthNonces(ctx, now); err != nil {
+			if deleted, err := timedPrune("prune_apple_auth_nonces", func() (int64, error) { return applePruner.PruneExpiredAppleAuthNonces(ctx, now) }); err != nil {
 				slog.Warn("apple auth nonce prune failed", "error", err)
 			} else if deleted > 0 {
 				slog.Info("expired apple auth nonces pruned", "count", deleted)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 const (
@@ -820,8 +821,17 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 		}
 		swarmBudget := min(rem, 2*time.Second)
 		swarmCtx, swarmCancel := context.WithTimeout(ctx, swarmBudget)
+		swarmBegan := time.Now()
 		n, swarmErr := s.store.PruneSwarmUsageEvents(swarmCtx, swarmCutoff)
 		swarmCancel()
+		// One batch is one DELETE statement: a rate-limited slow-step warning
+		// (no ids) when it holds the writer too long, including a batch that
+		// ran out of its budget (rows unknown).
+		swarmRows := n
+		if swarmErr != nil {
+			swarmRows = -1
+		}
+		sqlite.ObserveSlowStep("prune_swarm_usage_events", time.Since(swarmBegan), swarmRows)
 		if swarmErr != nil {
 			slog.Warn("gateway swarm usage retention prune failed",
 				"retention_hours", int(swarmUsageRetention.Hours()),

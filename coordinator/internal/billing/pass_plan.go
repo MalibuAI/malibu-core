@@ -284,7 +284,8 @@ type PassStatus struct {
 	PeriodEndUTC      string `json:"period_end_utc,omitempty"`
 	CancelAtPeriodEnd bool   `json:"cancel_at_period_end"`
 	// RenewalLocked means Malibu does not renew this Pass. Without an active
-	// Pass it means the account cannot buy one.
+	// Pass it means the account cannot buy one; the automatic lock of an ended
+	// Pass subscription does not stop a new purchase and is not shown.
 	RenewalLocked bool `json:"renewal_locked,omitempty"`
 	// SubscriptionsUnavailable means the account can have no plan at all.
 	SubscriptionsUnavailable bool `json:"subscriptions_unavailable,omitempty"`
@@ -752,6 +753,8 @@ func passStatusTx(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 	if err != nil {
 		return PassStatus{}, err
 	}
+	// sub is the current subscription, or empty without one. Another
+	// subscription's automatic lock never matches (TestPassSummaryShowsAutomaticLock).
 	renewalLocked, unavailable, err := planLockFlagsQ(ctx, q, accountID, RenewalLockPlanPass, sub.StripeSubscriptionID)
 	if err != nil {
 		return PassStatus{}, err

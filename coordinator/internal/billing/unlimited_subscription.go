@@ -1091,7 +1091,7 @@ func attachUnlimitedBillingStatus(ctx context.Context, q allowanceDB, cfg config
 	if err != nil {
 		return err
 	}
-	st.TrialEligible, st.TrialCardRefusedUTC = cfg.TrialEnabled && !used, ""
+	st.TrialEligible, st.TrialCardRefusedUTC = cfg.TrialEnabled && !used && !st.RenewalLocked, ""
 	if st.TrialEligible {
 		if st.TrialCardRefusedUTC, err = unlimitedTrialCardRefusedUTC(ctx, q, a, now, 0); err != nil {
 			return err

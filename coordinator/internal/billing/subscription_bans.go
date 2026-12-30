@@ -25,7 +25,7 @@ const (
 
 const subscriptionBanMaxRows = 200
 
-// Rows are never deleted: a lifted ban is the audit trail.
+// Rows are never deleted or replaced: a lifted ban is the audit trail.
 const subscriptionBanSchema = `
 CREATE TABLE IF NOT EXISTS subscription_bans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -39,6 +39,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subscription_bans_active ON subscription_b
 CREATE INDEX IF NOT EXISTS idx_subscription_bans_account ON subscription_bans(account_id, id);
 CREATE TRIGGER IF NOT EXISTS subscription_bans_no_delete
 BEFORE DELETE ON subscription_bans BEGIN SELECT RAISE(ABORT, 'subscription_bans is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS subscription_bans_no_replace
+BEFORE INSERT ON subscription_bans BEGIN
+  SELECT RAISE(ABORT, 'subscription_bans is append-only') WHERE EXISTS (SELECT 1 FROM subscription_bans WHERE id = NEW.id);
+  SELECT RAISE(IGNORE) WHERE NEW.released_at_utc = '' AND EXISTS (SELECT 1 FROM subscription_bans WHERE released_at_utc = '' AND account_id = NEW.account_id);
+END;
 CREATE TRIGGER IF NOT EXISTS subscription_bans_release_once
 BEFORE UPDATE ON subscription_bans
 WHEN OLD.released_at_utc <> '' OR NEW.released_at_utc = '' OR NEW.id <> OLD.id OR NEW.account_id <> OLD.account_id
@@ -68,11 +73,21 @@ func PlanRefusal(err error) (code, message string, ok bool) {
 	return "", "", false
 }
 
+const (
+	subscriptionBanSQL = `SELECT EXISTS(SELECT 1 FROM subscription_bans WHERE account_id = ? AND released_at_utc = '')`
+	// activeBanIDSQL is the active ban of account ?1.
+	activeBanIDSQL = `SELECT id FROM subscription_bans WHERE account_id = ?1 AND released_at_utc = ''`
+
+	releaseBanLocksSQL = `UPDATE plan_renewal_locks SET released_at_utc = ?2, release_note = ?3
+ WHERE account_id = ?1 AND released_at_utc = '' AND ban_id = (` + activeBanIDSQL + `)`
+	releaseBanSQL = `UPDATE subscription_bans SET released_at_utc = ?2, release_note = ?3 WHERE account_id = ?1 AND released_at_utc = ''`
+)
+
 // subscriptionsAllowedQ is the one check of every path that starts, resumes or
 // extends a plan: nil, ErrSubscriptionsUnavailable, or a lookup error on which
 // callers must not sell. A new kind of match goes here.
 func subscriptionsAllowedQ(ctx context.Context, q allowanceDB, accountID string) error {
-	banned, err := hasRow(ctx, q, "subscription ban", `SELECT EXISTS(SELECT 1 FROM subscription_bans WHERE account_id = ? AND released_at_utc = '')`, accountID)
+	banned, err := hasRow(ctx, q, "subscription ban", subscriptionBanSQL, accountID)
 	if err != nil {
 		return err
 	}
@@ -82,15 +97,8 @@ func subscriptionsAllowedQ(ctx context.Context, q allowanceDB, accountID string)
 	return nil
 }
 
-// SubscriptionsAllowed is subscriptionsAllowedQ for callers outside a
-// transaction.
-func (s *Store) SubscriptionsAllowed(ctx context.Context, accountID string) error {
-	return subscriptionsAllowedQ(ctx, s.db, strings.TrimSpace(accountID))
-}
-
 // BanSubscriptions refuses every plan to the account from now on. It is a no-op
-// (changed=false) when it is already banned. It ends no running plan:
-// prepaid.Service.BanSubscriptions does both.
+// (changed=false) when it is already banned. It ends no running plan.
 func (s *Store) BanSubscriptions(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {
@@ -101,8 +109,9 @@ INSERT INTO subscription_bans (account_id, note, banned_at_utc) VALUES (?, ?, ?)
 ON CONFLICT DO NOTHING`, accountID, note, now.UTC().Format(time.RFC3339Nano))
 }
 
-// UnbanSubscriptions lifts the ban and the operator locks of the account's
-// plans, so it can subscribe again. It turns no renewal back on.
+// UnbanSubscriptions lifts the active ban and the plan locks that came with it.
+// A lock from before the ban stays until UnlockPlanRenewal releases it, and so
+// does every lock when the account is not banned. It turns no renewal back on.
 func (s *Store) UnbanSubscriptions(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {
@@ -110,21 +119,16 @@ func (s *Store) UnbanSubscriptions(ctx context.Context, accountID, note string, 
 	}
 	at := now.UTC().Format(time.RFC3339Nano)
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		for _, q := range []string{
-			`UPDATE subscription_bans SET released_at_utc = ?, release_note = ? WHERE account_id = ? AND released_at_utc = ''`,
-			`UPDATE plan_renewal_locks SET released_at_utc = ?, release_note = ? WHERE account_id = ? AND released_at_utc = '' AND source = 'operator'`,
-		} {
-			res, err := conn.ExecContext(ctx, q, at, note, accountID)
-			if err != nil {
-				return fmt.Errorf("subscription ban: release: %w", err)
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			changed = changed || n > 0
+		if _, err := conn.ExecContext(ctx, releaseBanLocksSQL, accountID, at, note); err != nil {
+			return fmt.Errorf("subscription ban: release locks: %w", err)
 		}
-		return nil
+		res, err := conn.ExecContext(ctx, releaseBanSQL, accountID, at, note)
+		if err != nil {
+			return fmt.Errorf("subscription ban: release: %w", err)
+		}
+		n, err := res.RowsAffected()
+		changed = n > 0
+		return err
 	})
 	return changed, err
 }

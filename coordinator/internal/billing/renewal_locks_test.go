@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,12 @@ func TestRenewalLockRowsAreAppendOnly(t *testing.T) {
 			t.Fatalf("lock %v %v", changed, err)
 		}
 	}
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.TrialEnabled = true, true
+	store.SetUnlimitedPlanConfig(cfg)
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_a", now); err != nil || !st.TrialEligible {
+		t.Fatalf("trial before the lock: %+v %v", st, err)
+	}
 	lock(true)
 	lock(false)
 	if err := planPurchaseAllowedQ(ctx, store.db, "acct_a", "pass"); err != nil {
@@ -40,10 +47,28 @@ func TestRenewalLockRowsAreAppendOnly(t *testing.T) {
 		`DELETE FROM plan_renewal_locks`,
 		`UPDATE plan_renewal_locks SET note = 'edited'`,
 		`UPDATE plan_renewal_locks SET account_id = 'acct_b', released_at_utc = 'x'`,
+		`INSERT OR REPLACE INTO plan_renewal_locks (id, account_id, plan, source, mode, note, locked_at_utc) SELECT id, 'acct_b', plan, source, mode, note, 'x' FROM plan_renewal_locks`,
 	} {
 		if _, err := store.db.ExecContext(ctx, q); err == nil {
 			t.Fatalf("%s was accepted", q)
 		}
+	}
+	// The same key without the id must not take the row's place either.
+	if _, err := store.LockPlanRenewal(ctx, "acct_p", "pass", "automatic", "period_end", "sub_p", "terms", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT OR REPLACE INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc)
+SELECT account_id, plan, source, mode, stripe_subscription_id, 'edited', 'x' FROM plan_renewal_locks`); err != nil {
+		t.Fatal(err)
+	}
+	if active, err := store.ActiveRenewalLocks(ctx); err != nil || len(active) != 2 || active[0].Note != "terms" || active[1].Note != "terms" {
+		t.Fatalf("a lock was replaced: %+v %v", active, err)
+	}
+	if _, err := store.UnlockPlanRenewal(ctx, "acct_p", "pass", "done", now); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_a", now); err != nil || st.TrialEligible {
+		t.Fatalf("trial under a lock: %+v %v", st, err)
 	}
 	if changed, err := store.UnlockPlanRenewal(ctx, "acct_a", "unlimited", "done", now); err != nil || !changed {
 		t.Fatalf("unlock %v %v", changed, err)
@@ -62,6 +87,49 @@ func TestRenewalLockRowsAreAppendOnly(t *testing.T) {
 	if active, err := store.ActiveRenewalLocks(ctx); err != nil || len(active) != 1 {
 		t.Fatalf("active %+v %v", active, err)
 	}
+}
+
+// The automatic lock of a Pass subscription shows in the Pass summary while that
+// subscription is current. After it a new Pass can be bought, so nothing shows.
+func TestPassSummaryShowsAutomaticLock(t *testing.T) {
+	store, cfg := openPassTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	end := now.Add(30 * 24 * time.Hour)
+	buy := func(n string, at time.Time) {
+		t.Helper()
+		if granted, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+			InvoiceID: "in_" + n, SubscriptionID: "sub_" + n, AccountID: "acct_a", CustomerID: "cus_1", Tier: PassTierStandard,
+			PaymentIntentID: "pi_" + n, AmountCents: cfg.Tiers.Pass.PriceCents, PeriodStartMs: at.UnixMilli(), PeriodEndMs: at.Add(30 * 24 * time.Hour).UnixMilli(),
+			Card: PassCardTelemetry{Fingerprint: "fp_1", Funding: "credit"},
+		}, at); err != nil || !granted {
+			t.Fatalf("mint %s: %v %v", n, granted, err)
+		}
+	}
+	buy("1", now)
+	check := func(when string, at time.Time, active, locked, unavailable bool) {
+		t.Helper()
+		st, err := store.GetPassStatus(ctx, "acct_a", at)
+		if err != nil || st.Active != active || st.RenewalLocked != locked || st.SubscriptionsUnavailable != unavailable {
+			t.Fatalf("%s: %+v %v", when, st, err)
+		}
+	}
+	check("no lock", now, true, false, false)
+	if _, err := store.LockPlanRenewal(ctx, "acct_a", "pass", "automatic", "period_end", "sub_1", "terms", now); err != nil {
+		t.Fatal(err)
+	}
+	check("current", now, true, true, false)
+	check("ended", end, false, false, false)
+	if _, err := store.SetPassSubscriptionStatus(ctx, "sub_1", "canceled", true, now.UnixMilli(), end.UnixMilli(), end.UnixMilli(), end); err != nil {
+		t.Fatal(err)
+	}
+	buy("2", end)
+	check("a new Pass, with the old lock still active", end, true, false, false)
+	if _, err := store.BanSubscriptions(ctx, "acct_a", "terms", now); err != nil {
+		t.Fatal(err)
+	}
+	check("banned", end, true, true, true)
+	check("banned, ended", end.Add(30*24*time.Hour), false, true, true)
 }
 
 // A period paid from balance never renews by itself; the lock stops the next
@@ -101,5 +169,50 @@ func TestRenewalLockOnBalancePeriod(t *testing.T) {
 	}
 	if bal, err := store.PrepaidBalanceFor(ctx, "acct_b"); err != nil || bal.Available() != 100_000_000-UnlimitedPriceFor(1) {
 		t.Fatalf("balance %+v %v", bal, err)
+	}
+}
+
+// The checks run on every plan purchase and plan summary, and the reminder every
+// few hours: none may read a whole table.
+func TestPlanRefusalQueryPlans(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	for name, tc := range map[string]struct {
+		query string
+		args  []any
+		want  []string
+	}{
+		"ban":        {subscriptionBanSQL, []any{"a"}, []string{"USING COVERING INDEX idx_subscription_bans_active (account_id=?)"}},
+		"purchase":   {planPurchaseLockSQL, []any{"a", "pass"}, []string{"USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=?)"}},
+		"renewal":    {planRenewalLockSQL, []any{"a", "pass", "s"}, []string{"USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)"}},
+		"lift locks": {releaseBanLocksSQL, []any{"a", "x", "n"}, []string{"plan_renewal_locks USING INDEX idx_plan_renewal_locks_account (account_id=?)", "idx_subscription_bans_active (account_id=?)"}},
+		"lift ban":   {releaseBanSQL, []any{"a", "x", "n"}, []string{"idx_subscription_bans_active (account_id=?)"}},
+		"reminder":   {unlimitedEndingPeriodsSQL, []any{0, UnlimitedFundingBalance, 1, 2, 100}, []string{"k USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)", "b USING COVERING INDEX idx_subscription_bans_active (account_id=?)"}},
+	} {
+		rows, err := store.db.QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan.WriteString(detail + "\n")
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(plan.String(), "\n") {
+			if strings.HasPrefix(line, "SCAN ") && line != "SCAN CONSTANT ROW" {
+				t.Fatalf("%s scans a table:\n%s", name, plan.String())
+			}
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(plan.String(), want) {
+				t.Fatalf("%s does not use %q:\n%s", name, want, plan.String())
+			}
+		}
 	}
 }

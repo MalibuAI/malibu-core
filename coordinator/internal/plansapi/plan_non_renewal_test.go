@@ -1,12 +1,16 @@
 package plansapi
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/rs/zerolog"
 )
 
@@ -23,6 +27,42 @@ func TestPlanNotRenewedCode(t *testing.T) {
 		write(rec, "acct_x", "resume", billing.ErrSubscriptionsUnavailable)
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"subscriptions_unavailable"`) {
 			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+}
+
+// Both grant routes refuse a stopped account with a status that the gateway
+// passes on to support staff.
+func TestGrantRoutesRefuseStoppedAccount(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	store.SetUnlimitedPlanConfig(config.UnlimitedPlanConfig{MaxActiveSubscribers: 20, RevocationEnabled: true})
+	for i, acct := range []string{"acct_ban", "acct_lock"} {
+		if err := store.SyncAccountGoogle(ctx, acct, fmt.Sprintf("800%d", i), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.BanSubscriptions(ctx, "acct_ban", "terms", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LockPlanRenewal(ctx, "acct_lock", "unlimited", billing.RenewalLockSourceOperator, billing.RenewalLockModePeriodEnd, "", "terms", now); err != nil {
+		t.Fatal(err)
+	}
+	const token = "gw-service-token-1234567890abcdef"
+	clock := func() time.Time { return now }
+	for path, h := range map[string]http.Handler{
+		AdminUnlimitedGrantPath:           NewUnlimitedGrantHandler(AdminDeps{OperatorKey: token, Store: store, Logger: zerolog.Nop(), Now: clock}),
+		InternalSupportUnlimitedGrantPath: NewSupportGrantsHandler(SupportGrantsDeps{GatewayServiceToken: token, Store: store, Logger: zerolog.Nop(), Now: clock}),
+	} {
+		for acct, code := range map[string]string{"acct_ban": "subscriptions_unavailable", "acct_lock": "plan_not_renewed"} {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"account_id":"`+acct+`","note":"n","idempotency_key":"k"}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"`+code+`"`) {
+				t.Fatalf("%s %s: %d %s", path, acct, rec.Code, rec.Body)
+			}
 		}
 	}
 }

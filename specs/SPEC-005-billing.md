@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.108 (2026-12-30, Slow-lane debt taper and early warning)
+**Version:** 0.6.109 (2026-12-30, Plan non-renewal)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.109 (2026-12-30):** §2.1j (new): plan non-renewal, and §2.1k (new): subscription bans. This version adds the records and the checks on them; no route writes a record yet. A plan that Malibu does not renew for an account cannot be resumed, extended, bought or given for free (`403 plan_not_renewed`), and a banned account can have no plan (`403 subscriptions_unavailable`); pay as you go keeps working. Plan summaries add `renewal_locked` and `subscriptions_unavailable`, and `trial_eligible` is `false` while either applies. No balance or price changes.
 
 **Change log v0.6.108 (2026-12-30):** Appendix I.13a (new, `unlimited-plan`): slow-lane debt taper and early warning. With I.13 on, an account at full slow-lane concurrency could run into `slow_lane_deferred_max_units` and then be refused for up to an hour. Now, as deferred debt `d` rises: from `slow_lane_taper_mid_pct` (default `33`) of the ceiling at most `slow_lane_taper_mid_inflight_per_seat` (default `2`) requests per agent are open, from `slow_lane_taper_high_pct` (default `66`) one per agent; the close cap `S` rises linearly from the mid band to `slow_lane_close_debit_cap_max_s` (default `165`, at most `240`) at the ceiling; and an admit needs room under the ceiling for what it would defer. `/internal/plans/me` adds `slow_lane_deferred_units`, `slow_lane_deferred_max_units`, `slow_lane_debt_pct`, `slow_lane_debt_warning` and `slow_lane_inflight_limit` (slow lane with I.13 on only), and a slow-lane admit at or above `slow_lane_debt_warning_pct` (default `65`) carries `X-Malibu-Slow-Lane-Debt: <pct>`. On by default wherever I.13 is on; `slow_lane_taper_mid_pct = 0` turns the taper off. Admission can differ from I.13 in both directions; sustained throughput, the I.13 bound (with `C` at `S_max`) and the never-forgiven rule hold. Deploy with `slow_lane_deferred_max_units` unchanged and lower it only as described in I.13a. No schema change, no compat floor.
 
@@ -1142,27 +1144,27 @@ The billing side of a permanent account deletion (SPEC-006 §5.16). The routes a
 
 Malibu may decide not to renew a plan. The plan then runs to the end of its period, does not renew, and the customer is told by email.
 
-1. **State.** `plan_renewal_locks(id, account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, released_at_utc, release_note)`; `plan` is `unlimited` or `pass`; `mode` is `period_end`, or `now` for a plan that §2.1k ended at once. A lock is active while `released_at_utc` is empty. Rows are never deleted and change only by one release. `source = 'operator'` covers the account's plan until it is released, at most one active per account, plan and mode. `source = 'automatic'` covers one Pass subscription, at most one active per subscription.
-2. **Effect of an active operator lock.** `403 plan_not_renewed` for turning Unlimited renewal back on, adding seats, an Unlimited card checkout, buying or renewing Unlimited from the balance or by wallet, and a Pass checkout, each for the locked plan only. Cancelling, giving up seats, the billing portal, the running period, top-ups and pay as you go are unaffected. The ending-period reminder (I.18) skips the account. If the lock cannot be read, the plan is not sold or resumed.
+1. **State.** `plan_renewal_locks(id, account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, released_at_utc, release_note, ban_id)`; `plan` is `unlimited` or `pass`; `mode` is `period_end`, or `now` for a plan that §2.1k ended at once. A lock is active while `released_at_utc` is empty. Rows are never deleted or replaced and change only by one release. `ban_id` is the active ban (§2.1k) under which an operator lock was recorded, `0` when there was none. `source = 'operator'` covers the account's plan until it is released, at most one active per account, plan and mode. `source = 'automatic'` covers one Pass subscription, at most one active per subscription.
+2. **Effect of an active operator lock.** `403 plan_not_renewed` for turning Unlimited renewal back on, adding seats, an Unlimited card checkout, buying or renewing Unlimited from the balance or by wallet, a free Unlimited period (I.16, support grants), and a Pass checkout, each for the locked plan only. A first Pass payment from a checkout page opened earlier is refunded and does not count towards the pause after rejected payments. Cancelling, giving up seats, the billing portal, the running period, top-ups and pay as you go are unaffected. The ending-period reminder (I.18) skips the account. If the lock cannot be read, the plan is not sold or resumed.
 3. **Setting it.** Not in this version yet.
 4. **Enforcement.** Not in this version yet.
 5. **Automatic Pass non-renewal.** Not in this version yet.
 6. **Operator routes.** Not in this version yet: nothing writes a lock or a ban.
 7. **Email.** Not in this version yet.
-8. **Buyer surface.** The `unlimited` and `pass` plan summaries set `renewal_locked: true` while a lock applies; without a running plan it means the plan cannot be bought. The field is absent otherwise.
+8. **Buyer surface.** The `unlimited` and `pass` plan summaries set `renewal_locked: true` while a lock applies; without a running plan it means the plan cannot be bought. An automatic lock covers one Pass subscription (item 1), so it shows while that subscription is current and not after, when a new Pass can be bought. The field is absent otherwise.
 9. **Rollout and rollback.** Not in this version yet.
 
 ### 2.1k Subscription bans (v0.6.109)
 
 An operator can switch subscriptions off for an account. The customer cannot switch them back on.
 
-1. **State.** `subscription_bans(id, account_id, note, banned_at_utc, released_at_utc, release_note)`, at most one active per account. Rows are never deleted, also when the account is closed, and change only by one release. A ban lasts until an operator lifts it.
-2. **Effect.** `403 subscriptions_unavailable` for every way to start, resume or extend a plan: an Unlimited card checkout or trial, a period from the balance or by wallet, turning renewal on, adding seats, a Pass checkout, and the earlier deposit plans. One check serves all of them (`subscriptionsAllowedQ`); if it cannot run, the plan is not sold. Top-ups, the balance and pay as you go are unaffected; §2.1f and §2.1g stop those. Member tiers follow from deposits and are not subscriptions.
+1. **State.** `subscription_bans(id, account_id, note, banned_at_utc, released_at_utc, release_note)`, at most one active per account. Rows are never deleted or replaced, also when the account is closed, and change only by one release. A ban lasts until an operator lifts it. Lifting it releases the operator locks recorded under it (`ban_id`) in the same transaction; a lock that was there before the ban stays until it is released itself. Without an active ban nothing is released.
+2. **Effect.** `403 subscriptions_unavailable` for every way to start, resume or extend a plan: an Unlimited card checkout or trial, a period from the balance or by wallet, turning renewal on, adding seats, a Pass checkout, the earlier deposit plans, and the free Unlimited periods an operator or support gives (`POST /admin/plans/unlimited/grant`, `POST /internal/plans/support-grants/unlimited`; both answer the same codes with `409`, like their other refusals). A repeated grant call whose key already gave its period still returns that period. One check serves all of them (`subscriptionsAllowedQ`, repeated in the query of the ending-period reminder); if it cannot run, the plan is not sold. Top-ups, the balance and pay as you go are unaffected; §2.1f and §2.1g stop those. Member tiers follow from deposits and are not subscriptions.
 3. **Modes.** Not in this version yet.
 4. **Order and repeats.** Not in this version yet.
-5. **Checkout pages opened earlier.** Not in this version yet.
+5. **Checkout pages opened earlier.** Pass: a first payment that still arrives grants nothing; it is refunded in full and its subscription is ended. Unlimited: not in this version yet.
 6. **Operator routes.** Not in this version yet.
-7. **Buyer surface.** The `unlimited` and `pass` plan summaries set `subscriptions_unavailable: true`, and `renewal_locked: true` with it.
+7. **Buyer surface.** The `unlimited` and `pass` plan summaries set `subscriptions_unavailable: true`, and `renewal_locked: true` with it. `trial_eligible` is `false` while the Unlimited Plan is locked or the account is banned.
 
 ### 2.1b request_log retention and the D1a usage fold (v0.6.24)
 

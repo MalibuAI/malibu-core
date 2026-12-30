@@ -142,6 +142,10 @@ SELECT c.id, c.period_start_ms, c.period_end_ms, COALESCE(g.note, '')
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("unlimited grant: idempotency lookup: %w", err)
 		}
+		// A free period is a plan too, also when support gives it.
+		if err := planPurchaseAllowedQ(ctx, conn, in.AccountID, RenewalLockPlanUnlimited); err != nil {
+			return err
+		}
 		// period_end_ms > cutoffMs leverages idx_plan_fee_charges_end (lossless under
 		// CHECK(period_end_ms > period_start_ms)); operator_grant rows always set startMs = nowMs.
 		if dailyLimit > 0 {

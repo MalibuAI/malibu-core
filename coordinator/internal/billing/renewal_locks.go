@@ -42,7 +42,10 @@ const (
 	renewalLockMaxRows = 200
 )
 
-// Rows are never deleted: a released lock is the audit trail.
+// Rows are never deleted: a released lock is the audit trail. ban_id is the ban
+// that was active when an operator lock was recorded; lifting that ban releases
+// the lock. 0 is a lock of its own. The insert trigger runs before the unique
+// indexes, so INSERT OR REPLACE cannot take the place of a row either.
 const renewalLockSchema = `
 CREATE TABLE IF NOT EXISTS plan_renewal_locks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,7 +57,8 @@ CREATE TABLE IF NOT EXISTS plan_renewal_locks (
     note TEXT NOT NULL CHECK(note <> ''),
     locked_at_utc TEXT NOT NULL,
     released_at_utc TEXT NOT NULL DEFAULT '',
-    release_note TEXT NOT NULL DEFAULT ''
+    release_note TEXT NOT NULL DEFAULT '',
+    ban_id INTEGER NOT NULL DEFAULT 0 CHECK(ban_id >= 0 AND (ban_id = 0 OR source = 'operator'))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_plan_renewal_locks_operator ON plan_renewal_locks(account_id, plan, mode) WHERE released_at_utc = '' AND source = 'operator';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_plan_renewal_locks_automatic ON plan_renewal_locks(stripe_subscription_id) WHERE released_at_utc = '' AND source = 'automatic';
@@ -62,11 +66,19 @@ CREATE INDEX IF NOT EXISTS idx_plan_renewal_locks_account ON plan_renewal_locks(
 CREATE INDEX IF NOT EXISTS idx_plan_renewal_locks_active ON plan_renewal_locks(id) WHERE released_at_utc = '';
 CREATE TRIGGER IF NOT EXISTS plan_renewal_locks_no_delete
 BEFORE DELETE ON plan_renewal_locks BEGIN SELECT RAISE(ABORT, 'plan_renewal_locks is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS plan_renewal_locks_no_replace
+BEFORE INSERT ON plan_renewal_locks BEGIN
+  SELECT RAISE(ABORT, 'plan_renewal_locks is append-only') WHERE EXISTS (SELECT 1 FROM plan_renewal_locks WHERE id = NEW.id);
+  SELECT RAISE(IGNORE) WHERE NEW.released_at_utc = '' AND EXISTS (SELECT 1 FROM plan_renewal_locks
+   WHERE released_at_utc = '' AND source = 'operator' AND NEW.source = 'operator' AND account_id = NEW.account_id AND plan = NEW.plan AND mode = NEW.mode);
+  SELECT RAISE(IGNORE) WHERE NEW.released_at_utc = '' AND EXISTS (SELECT 1 FROM plan_renewal_locks
+   WHERE released_at_utc = '' AND source = 'automatic' AND NEW.source = 'automatic' AND stripe_subscription_id = NEW.stripe_subscription_id);
+END;
 CREATE TRIGGER IF NOT EXISTS plan_renewal_locks_release_once
 BEFORE UPDATE ON plan_renewal_locks
 WHEN OLD.released_at_utc <> '' OR NEW.released_at_utc = '' OR NEW.id <> OLD.id OR NEW.account_id <> OLD.account_id
   OR NEW.plan <> OLD.plan OR NEW.source <> OLD.source OR NEW.mode <> OLD.mode OR NEW.stripe_subscription_id <> OLD.stripe_subscription_id
-  OR NEW.note <> OLD.note OR NEW.locked_at_utc <> OLD.locked_at_utc
+  OR NEW.note <> OLD.note OR NEW.locked_at_utc <> OLD.locked_at_utc OR NEW.ban_id <> OLD.ban_id
 BEGIN SELECT RAISE(ABORT, 'plan_renewal_locks rows only change by one release'); END;
 `
 
@@ -82,6 +94,8 @@ type RenewalLock struct {
 	LockedAtUTC          string `json:"locked_at_utc"`
 	ReleasedAtUTC        string `json:"released_at_utc,omitempty"`
 	ReleaseNote          string `json:"release_note,omitempty"`
+	// BanID is the subscription ban the lock came with, if any.
+	BanID int64 `json:"ban_id,omitempty"`
 }
 
 // RenewalLockPlanState is one plan of an account, for the operator.
@@ -119,13 +133,21 @@ func (s *Store) ensureRenewalLockTables(ctx context.Context) error {
 	return nil
 }
 
+const (
+	planPurchaseLockSQL = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND source = 'operator' AND released_at_utc = '')`
+	planRenewalLockSQL  = `
+SELECT EXISTS(SELECT 1 FROM plan_renewal_locks
+ WHERE account_id = ? AND plan = ? AND released_at_utc = ''
+   AND (source = 'operator' OR (source = 'automatic' AND stripe_subscription_id = ?)))`
+)
+
 // planPurchaseAllowedQ is nil, a PlanRefusal, or a lookup error on which
 // callers must not sell the plan.
 func planPurchaseAllowedQ(ctx context.Context, q allowanceDB, accountID, plan string) error {
 	if err := subscriptionsAllowedQ(ctx, q, accountID); err != nil {
 		return err
 	}
-	locked, err := hasRow(ctx, q, "renewal lock", `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND source = 'operator' AND released_at_utc = '')`, accountID, plan)
+	locked, err := hasRow(ctx, q, "renewal lock", planPurchaseLockSQL, accountID, plan)
 	if err != nil {
 		return err
 	}
@@ -137,14 +159,12 @@ func planPurchaseAllowedQ(ctx context.Context, q allowanceDB, accountID, plan st
 
 // planRenewalAllowedQ is nil when the subscription may renew, a PlanRefusal, or
 // a lookup error on which callers must not turn renewal on.
+// unlimitedEndingPeriodsSQL repeats the rule for the renewal reminder.
 func planRenewalAllowedQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) error {
 	if err := subscriptionsAllowedQ(ctx, q, accountID); err != nil {
 		return err
 	}
-	locked, err := hasRow(ctx, q, "renewal lock", `
-SELECT EXISTS(SELECT 1 FROM plan_renewal_locks
- WHERE account_id = ? AND plan = ? AND released_at_utc = ''
-   AND (source = 'operator' OR stripe_subscription_id = ?))`, accountID, plan, subID)
+	locked, err := hasRow(ctx, q, "renewal lock", planRenewalLockSQL, accountID, plan, subID)
 	if err == nil && locked {
 		err = ErrPlanNotRenewed
 	}
@@ -159,7 +179,12 @@ func (s *Store) PlanRenewalAllowed(ctx context.Context, accountID, plan, subID s
 // planLockFlagsQ returns the two flags of a customer's plan summary: the plan
 // does not renew or cannot be bought, and the account can have no plan at all.
 func planLockFlagsQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) (locked, unavailable bool, err error) {
-	err = planRenewalAllowedQ(ctx, q, accountID, plan, subID)
+	if subID == "" {
+		// Nothing runs by card: only a new purchase could be refused.
+		err = planPurchaseAllowedQ(ctx, q, accountID, plan)
+	} else {
+		err = planRenewalAllowedQ(ctx, q, accountID, plan, subID)
+	}
 	if _, _, refused := PlanRefusal(err); !refused {
 		return false, false, err
 	}
@@ -167,8 +192,9 @@ func planLockFlagsQ(ctx context.Context, q allowanceDB, accountID, plan, subID s
 }
 
 // LockPlanRenewal records that the plan is not renewed. It is a no-op
-// (changed=false) when the same source already locked it in this mode. It
-// changes nothing in Stripe: prepaid.Service.LockPlanRenewal does both.
+// (changed=false) when the same source already locked it in this mode. An
+// operator lock recorded while the account is banned belongs to that ban. It
+// changes nothing in Stripe.
 func (s *Store) LockPlanRenewal(ctx context.Context, accountID, plan, source, mode, subID, note string, now time.Time) (changed bool, err error) {
 	accountID, subID, note = strings.TrimSpace(accountID), strings.TrimSpace(subID), strings.TrimSpace(note)
 	if accountID == "" || !ValidRenewalLockPlan(plan) || !validAccountFreezeNote(note) || (mode != RenewalLockModePeriodEnd && mode != RenewalLockModeNow) ||
@@ -176,8 +202,9 @@ func (s *Store) LockPlanRenewal(ctx context.Context, accountID, plan, source, mo
 		return false, ErrPlanInvalidInput
 	}
 	return s.changeRenewalLock(ctx, `
-INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc)
-VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, accountID, plan, source, mode, subID, note, now.UTC().Format(time.RFC3339Nano))
+INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, ban_id)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE ?3 WHEN 'operator' THEN COALESCE((`+activeBanIDSQL+`), 0) ELSE 0 END)
+ON CONFLICT DO NOTHING`, accountID, plan, source, mode, subID, note, now.UTC().Format(time.RFC3339Nano))
 }
 
 // UnlockPlanRenewal releases every active lock of the plan. Renewal stays off
@@ -288,7 +315,7 @@ func (s *Store) ActiveRenewalLocks(ctx context.Context) ([]RenewalLock, error) {
 
 func (s *Store) listRenewalLocks(ctx context.Context, where string, args ...any) ([]RenewalLock, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, released_at_utc, release_note
+SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, released_at_utc, release_note, ban_id
   FROM plan_renewal_locks `+where+` ORDER BY id DESC LIMIT ?`, append(args, renewalLockMaxRows)...)
 	if err != nil {
 		return nil, fmt.Errorf("renewal lock: list: %w", err)
@@ -297,7 +324,7 @@ SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_
 	out := []RenewalLock{}
 	for rows.Next() {
 		var l RenewalLock
-		if err := rows.Scan(&l.ID, &l.AccountID, &l.Plan, &l.Source, &l.Mode, &l.StripeSubscriptionID, &l.Note, &l.LockedAtUTC, &l.ReleasedAtUTC, &l.ReleaseNote); err != nil {
+		if err := rows.Scan(&l.ID, &l.AccountID, &l.Plan, &l.Source, &l.Mode, &l.StripeSubscriptionID, &l.Note, &l.LockedAtUTC, &l.ReleasedAtUTC, &l.ReleaseNote, &l.BanID); err != nil {
 			return nil, fmt.Errorf("renewal lock: scan: %w", err)
 		}
 		out = append(out, l)

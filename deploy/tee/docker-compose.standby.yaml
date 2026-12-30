@@ -310,6 +310,7 @@ services:
         if grep -q 'snapshot_' /tmp/models.yaml; then fail "models fragment must not load a route snapshot"; fi
         if grep -q 'coordinator_flop_submit_url' /tmp/models.yaml; then fail "models fragment must not override coordinator_flop_submit_url"; fi
         if grep -Eq 'video_relay_base_urls|video_buyer_ref_secret' /tmp/models.yaml; then fail "models fragment must not set the relay buyer reference (env only)"; fi
+        if grep -Eq 'pass_replica_count|pass_abuse_scoring' /tmp/models.yaml; then fail "refusing pass_replica_count/pass_abuse_scoring in the models fragment (the measured template sets them)"; fi
         if LC_ALL=C grep -q '[^ -~]' /tmp/models.yaml; then fail "models fragment must be printable ASCII (no CR or other line breaks)"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
           -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \

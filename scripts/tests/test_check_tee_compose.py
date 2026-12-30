@@ -891,15 +891,19 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(any("needs 'seller' in" in e for e in standby), standby)
         prod, _ = check(put("seller", service="db-import"), lambda s: None)
         self.assertTrue(any("db-import: must not receive" in e for e in prod), prod)
+
         def drop(services) -> None:
             services["gateway"]["environment"].pop(key, None)
 
+        self.assertEqual(check(drop, drop), ([], []))
         _, standby = check(put("seller"), drop)
+        self.assertTrue(any("must match docker-compose.prod.yaml" in e for e in standby), standby)
+        _, standby = check(drop, put("seller"))
         self.assertTrue(any("must match docker-compose.prod.yaml" in e for e in standby), standby)
 
         def as_list(services) -> None:
             env = services["gateway"]["environment"]
-            services["gateway"]["environment"] = [f"{k}={v}" for k, v in env.items()] + [f"{key}=seller", f"{key}=x"]
+            services["gateway"]["environment"] = [f"{k}={v}" for k, v in env.items() if k != key] + [f"{key}=seller", f"{key}=x"]
 
         prod, _ = check(as_list, lambda s: None)
         self.assertTrue(any("must be the string 'seller'" in e for e in prod), prod)
@@ -1356,6 +1360,101 @@ class ProdComposeTest(unittest.TestCase):
                         models_path.read_text(),
                         "  models:\n    - id: sample\n      upstream_id: sample\n",
                     )
+
+    def test_prod_and_standby_config_init_refuses_pass_keys(self) -> None:
+        fail_shim = 'fail() { echo "config-init: $1" >&2; exit 1; }\n'
+        bad_fragments = (
+            ("replica_count", "  pass_replica_count: 2\n  models:\n    - id: sample\n"),
+            ("replica_count_quoted", '  "pass_replica_count": 2\n  models:\n    - id: sample\n'),
+            ("abuse_scoring_nested", "  pass_abuse_scoring:\n    enabled: true\n  models:\n    - id: sample\n"),
+            ("abuse_scoring_flow", "  pass_abuse_scoring: {enabled: true}\n  models:\n    - id: sample\n"),
+            ("abuse_scoring_single_quoted", "  'pass_abuse_scoring': {enabled: true}\n  models:\n    - id: sample\n"),
+            ("flow_root", "  {pass_replica_count: 2}\n"),
+        )
+        ok_fragment = "  models:\n    - id: sample\n      upstream_id: sample\n"
+        for path in (ctc.DEFAULT_PROD_COMPOSE, ctc.DEFAULT_STANDBY_COMPOSE):
+            with self.subTest(compose=path.name):
+                doc = yaml.safe_load(path.read_text())
+                script = doc["services"]["config-init"]["command"][0]
+                guard_lines = [
+                    line.strip()
+                    for line in script.splitlines()
+                    if "pass_replica_count" in line or "pass_abuse_scoring" in line
+                ]
+                self.assertEqual(len(guard_lines), 1)
+                self.assertIn(ctc.PASS_FRAGMENT_REFUSAL_GUARD, script)
+                with TemporaryDirectory() as tmp:
+                    models_path = Path(tmp) / "models.yaml"
+                    cmd = fail_shim + guard_lines[0].replace("/tmp/models.yaml", '"$1"')
+                    for label, frag in bad_fragments:
+                        with self.subTest(case=label):
+                            models_path.write_text(frag)
+                            proc = subprocess.run(
+                                ["/bin/sh", "-c", cmd, "sh", str(models_path)],
+                                capture_output=True, text=True, check=False,
+                            )
+                            self.assertNotEqual(proc.returncode, 0, f"{path.name} accepted {label}")
+                            self.assertIn("refusing pass_replica_count/pass_abuse_scoring", proc.stderr)
+                    models_path.write_text(ok_fragment)
+                    proc_ok = subprocess.run(
+                        ["/bin/sh", "-c", cmd, "sh", str(models_path)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+
+    def test_prod_and_standby_pass_config_guard_and_parity(self) -> None:
+        # Removing the refusal guard from either config-init fails check_prod / check_standby.
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["config-init"]["command"] = [
+            prod_doc["services"]["config-init"]["command"][0].replace(ctc.PASS_FRAGMENT_REFUSAL_GUARD, "true; :")
+        ]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(
+            any("config-init must refuse pass_replica_count/pass_abuse_scoring" in e for e in errs),
+            errs,
+        )
+
+        st_doc, st_text, prod_doc2, staging_doc2, st_phala = self._load_standby()
+        st_doc["services"]["config-init"]["command"] = [
+            st_doc["services"]["config-init"]["command"][0].replace(ctc.PASS_FRAGMENT_REFUSAL_GUARD, "true; :")
+        ]
+        errs = ctc.check_standby(st_doc, st_text, prod_doc2, staging_doc2, st_phala, require_pinned=True)
+        self.assertTrue(
+            any("config-init must refuse pass_replica_count/pass_abuse_scoring" in e for e in errs),
+            errs,
+        )
+
+        # Parity checks reject drift, missing keys, and bool/int type mismatch.
+        cases = (
+            ("replica_count_drift", "  pass_replica_count: 1\n", "  pass_replica_count: 2\n", "pass_replica_count must match"),
+            ("replica_count_bool", "  pass_replica_count: 1\n", "  pass_replica_count: true\n", "pass_replica_count must match"),
+            ("replica_count_missing", "  pass_replica_count: 1\n", "", "pass_replica_count must be set in both"),
+            ("abuse_scoring_drift", "  pass_abuse_scoring:\n    enabled: false\n", "  pass_abuse_scoring:\n    enabled: true\n", "pass_abuse_scoring must match"),
+            ("abuse_scoring_threshold_float", "    soft_score_threshold: 50\n", "    soft_score_threshold: 50.0\n", "pass_abuse_scoring must match"),
+            (
+                "abuse_scoring_missing",
+                "  pass_abuse_scoring:\n"
+                "    enabled: false\n"
+                "    trust_asn_header: false\n"
+                "    soft_score_threshold: 50\n"
+                "    deep_score_threshold: 75\n"
+                "    shared_subnet_max_points: 25\n"
+                "    telemetry_retention_hours: 48\n"
+                "    scorer_interval_seconds: 900\n",
+                "",
+                "pass_abuse_scoring must be set in both",
+            ),
+        )
+        for label, old, new, want in cases:
+            with self.subTest(case=label):
+                st_doc, st_text, prod_doc2, staging_doc2, st_phala = self._load_standby()
+                tmpl = st_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIn(old, tmpl)
+                updated = tmpl.replace(old, new, 1)
+                st_doc["x-malibu-templates"]["gateway_yaml"] = updated
+                st_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = updated
+                errs = ctc.check_standby(st_doc, st_text, prod_doc2, staging_doc2, st_phala, require_pinned=True)
+                self.assertTrue(any(want in e for e in errs), errs)
 
     def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
         old = "  image_max_concurrency: 16\n"

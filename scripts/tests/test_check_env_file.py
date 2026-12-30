@@ -502,6 +502,34 @@ class CheckEnvFileTest(unittest.TestCase):
             errs = mod.check_models_fragment({"ROUTER_BACKEND_MODELS_YAML_B64": frag})
             self.assertEqual(errs, [f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the TEE env is its only source); config-init refuses it"])
 
+    def test_models_fragment_refuses_pass_keys(self):
+        for key in mod.PASS_FRAGMENT_KEYS:
+            for line in (
+                f"  {key}: 2\n",
+                f'  "{key}": 2\n',
+                f"  '{key}': true\n",
+                f"  {{{key}: 2}}\n",
+            ):
+                with self.subTest(key=key, line=line.strip()):
+                    frag = base64.b64encode(line.encode()).decode()
+                    errs = mod.check_models_fragment({"ROUTER_BACKEND_MODELS_YAML_B64": frag})
+                    self.assertEqual(
+                        errs,
+                        [f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the measured template sets it); config-init refuses it"],
+                    )
+        # Both prod and standby compose files invoke the check on ROUTER_BACKEND_MODELS_YAML_B64.
+        for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml"):
+            compose_text = (ROOT / path).read_text()
+            for frag in (
+                "  pass_replica_count: 2\n",
+                "  pass_abuse_scoring:\n    enabled: true\n",
+                '  "pass_abuse_scoring": {enabled: true}\n',
+            ):
+                with self.subTest(compose=path, frag=frag.strip()):
+                    b64 = base64.b64encode(frag.encode()).decode()
+                    _, errs = mod.check(compose_text, f"ROUTER_BACKEND_MODELS_YAML_B64={b64}\n")
+                    self.assertTrue(any("measured template sets it" in e for e in errs), errs)
+
     def test_models_fragment_drops_auto_routing_enabled_before_char_rules(self):
         frag = "  auto_routing_enabled: false # !\n  models:\n    - id: sample\n"
         env = {"ROUTER_BACKEND_MODELS_YAML_B64": base64.b64encode(frag.encode()).decode()}

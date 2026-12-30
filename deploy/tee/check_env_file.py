@@ -97,6 +97,9 @@ RELAY_BUYER_REF_SECRET_RE = re.compile(r"[0-9A-Fa-f]{64}|[A-Za-z0-9_-]{43,}")
 # The TEE takes the relay bases and the secret from the env only; the
 # models fragment must not set them (config-init refuses it).
 RELAY_FRAGMENT_KEYS = ("video_relay_base_urls", "video_buyer_ref_secret")
+# Pass dark-config keys are pinned in the measured template; the models
+# fragment must not set or override them (config-init refuses it).
+PASS_FRAGMENT_KEYS = ("pass_replica_count", "pass_abuse_scoring")
 # In TEE deployments, the peer replication seed is derived in-enclave by
 # peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
 # tmpfs file. Env-supplied seeds are refused because os.Unsetenv does not hide
@@ -388,6 +391,9 @@ def check_models_fragment(env, *, check_sealed_routes=True):
     for key in RELAY_FRAGMENT_KEYS:
         if any(key in line for line in lines):
             errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the TEE env is its only source); config-init refuses it")
+    for key in PASS_FRAGMENT_KEYS:
+        if any(key in line for line in lines):
+            errors.append(f"ROUTER_BACKEND_MODELS_YAML_B64: must not set {key} (the measured template sets it); config-init refuses it")
     if check_sealed_routes and any("ehbp_upstream_url" in line and not SEALED_ROUTE_LINE.match(line) for line in lines):
         errors.append("ROUTER_BACKEND_MODELS_YAML_B64: every ehbp_upstream_url must be http://127.0.0.1:18443; config-init refuses it")
     return errors

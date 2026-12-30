@@ -321,7 +321,7 @@ PROD_FORBIDDEN_ENV_RE = re.compile(r"(?i)^(?:.*_PROXY|PROXY|GODEBUG|SSL_CERT_(?:
 # an extra line here could append to the rendered file after they pass.
 # sha256 over the command list joined with NUL; after a reviewed change:
 #   python3 scripts/check_tee_compose.py --print-expected prod-config-init-hash
-PROD_CONFIG_INIT_COMMAND_SHA256 = "cd26f05d0a86ccbdca28ecce8f17c5b4921e75d3aae76874917656401fb72ffe"
+PROD_CONFIG_INIT_COMMAND_SHA256 = "30461f791f20c53f6d78e04ad6c6d55284af2f5aee880adab69b0abf93783e90"
 PROD_CADDY_OPS_IP = "172.30.250.5"
 STANDBY_CADDY_READY_WAIT = (
     f"trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://{STANDBY_NETNS_IP}:{GATEWAY_PORT}/healthz; "
@@ -448,6 +448,12 @@ PROD_FRAGMENT_SEALED_ROUTE_GUARDS = (
     "if grep 'ehbp_upstream_url' /tmp/models.yaml | grep -Evq "
     "'^ +ehbp_upstream_url: http://127\\.0\\.0\\.1:18443$$'; then fail",
 )
+PASS_FRAGMENT_KEYS = ("pass_replica_count", "pass_abuse_scoring")
+PASS_FRAGMENT_REFUSAL_GUARD = (
+    "if grep -Eq 'pass_replica_count|pass_abuse_scoring' /tmp/models.yaml; then "
+    'fail "refusing pass_replica_count/pass_abuse_scoring in the models fragment '
+    '(the measured template sets them)"; fi'
+)
 # The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM,
 # then runs the concurrent demand+support drain (3s), then waits up to 25s for
 # seller reports (gateway/cmd/gateway/main.go). The stop grace period must
@@ -496,7 +502,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "c093bb0a20b0e88669fb32a3d05683ec5d3f6c3747c0467ce9c20866a5968850"
+PROD_CANONICAL_SHA256 = "91fbb98dc9cdc5feec198bb779544043f1d9c1b0342875b2c893ab6f51e11bb4"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1961,7 +1967,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "6919627b0bd972f5190ffdca50584723ea7ba113d06623ce08eeccbbe1a9a3d0"
+STANDBY_CANONICAL_SHA256 = "dd4a7a45109622f742477b6f9909f5753420151a3cc2ecbb0a4599b191a997e4"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -3155,6 +3161,11 @@ def check_prod(
                       "attested-upstream tee-router (it is turned on together with it)")
     if PROD_FRAGMENT_IMAGE_CAP_GUARD not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must drop image_max_concurrency from the models fragment")
+    if PASS_FRAGMENT_REFUSAL_GUARD not in ci_cmd:
+        errors.append(
+            "docker-compose.prod.yaml: config-init must refuse pass_replica_count/pass_abuse_scoring "
+            "in the models fragment"
+        )
     if not all(guard in ci_cmd for guard in PROD_FRAGMENT_SEALED_ROUTE_GUARDS):
         errors.append("docker-compose.prod.yaml: config-init must refuse a models fragment that sends sealed requests "
                       "anywhere but http://127.0.0.1:18443")
@@ -3497,6 +3508,16 @@ def _check_peer_key_volume(label: str, compose_doc: dict[str, Any]) -> list[str]
     return []
 
 
+def _same_yaml_value(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_yaml_value(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_yaml_value(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def _extract_gw_template_cfg(tmpl: str, label: str) -> tuple[dict[str, Any] | None, list[str]]:
     sanitized = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
     sanitized = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized)
@@ -3668,6 +3689,13 @@ def check_standby(
     ci_env = _env(services["config-init"])
     if ci_env.get("GATEWAY_YAML_TEMPLATE") != templates.get("gateway_yaml") or ci_env.get("CADDYFILE_TEMPLATE") != templates.get("caddyfile"):
         errors.append("docker-compose.standby.yaml: config-init templates must equal x-malibu-templates anchors")
+    st_ci_cmd_raw = services["config-init"].get("command")
+    st_ci_cmd = " ".join(str(x) for x in st_ci_cmd_raw) if isinstance(st_ci_cmd_raw, list) else str(st_ci_cmd_raw or "")
+    if PASS_FRAGMENT_REFUSAL_GUARD not in st_ci_cmd:
+        errors.append(
+            "docker-compose.standby.yaml: config-init must refuse pass_replica_count/pass_abuse_scoring "
+            "in the models fragment"
+        )
     errors += _check_peer_key_init("docker-compose.standby.yaml", services)
     if (services["netns"].get("volumes") or []) != ["peer-key:/run/malibu-peer:ro"]:
         errors.append("docker-compose.standby.yaml: netns must mount peer-key:/run/malibu-peer:ro to keep tmpfs alive after peer-key-init exits")
@@ -3849,6 +3877,19 @@ def check_standby(
                 errors.append("docker-compose.standby.yaml: gateway_yaml.seller_marketplace must match docker-compose.prod.yaml")
             if prod_cfg.get("admin") != st_cfg.get("admin"):
                 errors.append("docker-compose.standby.yaml: gateway_yaml.admin must match docker-compose.prod.yaml")
+            prod_rb = prod_cfg.get("router_backend") if isinstance(prod_cfg.get("router_backend"), dict) else {}
+            st_rb = st_cfg.get("router_backend") if isinstance(st_cfg.get("router_backend"), dict) else {}
+            for pass_key in PASS_FRAGMENT_KEYS:
+                if pass_key not in prod_rb or pass_key not in st_rb:
+                    errors.append(
+                        f"docker-compose.standby.yaml: gateway_yaml.router_backend.{pass_key} must be set in both "
+                        "docker-compose.prod.yaml and docker-compose.standby.yaml"
+                    )
+                elif not _same_yaml_value(prod_rb[pass_key], st_rb[pass_key]):
+                    errors.append(
+                        f"docker-compose.standby.yaml: gateway_yaml.router_backend.{pass_key} must match "
+                        "docker-compose.prod.yaml"
+                    )
         if st_cfg:
             errors += _check_admin_keys_block("docker-compose.standby.yaml", st_cfg)
             if _dig(st_cfg, ("support", "grant_token")) != "env:MALIBU_SUPPORT_GRANT_TOKEN":

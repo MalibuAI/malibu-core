@@ -147,6 +147,7 @@ type Server struct {
 	passTelemetrySem         chan struct{}
 	passTelemetryThrottleMu  sync.Mutex
 	passTelemetryThrottle    map[string]passTelemetrySampleState
+	passTelemetryLastSweep   time.Time
 	supportGrantLimits       *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
 	appAttest                *appAttestState

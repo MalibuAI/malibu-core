@@ -4898,7 +4898,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			cachedTok = promptTok
 		}
 		if admitResp.PassApplied && !useBound && promptTok > 0 && s.cfg.RouterBackend.PassAbuseScoring.Enabled {
-			s.recordPassClientTelemetryAsync(s.buildPassClientTelemetryRow(r, chat, subject.AccountID, promptTok, cachedTok))
+			s.recordPassClientTelemetryFromRequest(r, chat, subject.AccountID, promptTok, cachedTok)
 		}
 		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
 		var writeTok int64

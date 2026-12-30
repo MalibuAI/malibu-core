@@ -143,6 +143,7 @@ func TestQueryPassTelemetryWindowOrdersByRecency(t *testing.T) {
 	for _, r := range []storage.PassClientTelemetryRow{
 		{AccountID: "a_old", TimestampMs: now.Add(-40 * time.Minute).UnixMilli(), SubnetHash: "s1"},
 		{AccountID: "b_mid", TimestampMs: now.Add(-15 * time.Minute).UnixMilli(), SubnetHash: "s2"},
+		{AccountID: "c_new", TimestampMs: now.Add(-50 * time.Minute).UnixMilli(), SubnetHash: "s3"},
 		{AccountID: "c_new", TimestampMs: now.Add(-2 * time.Minute).UnixMilli(), SubnetHash: "s3"},
 	} {
 		if err := store.RecordPassClientTelemetry(ctx, r); err != nil {

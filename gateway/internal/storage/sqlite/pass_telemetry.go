@@ -32,6 +32,7 @@ CREATE INDEX IF NOT EXISTS idx_pass_client_telemetry_ts ON pass_client_telemetry
 const (
 	passTelemetryPruneBatch   = 1000
 	passTelemetryPruneBatches = 100
+	passTelemetryPrunePause   = 10 * time.Millisecond
 	passTelemetryMaxAccounts  = 500
 	passTelemetryMaxRowsAcct  = 200
 	passTelemetryMaxPeers     = 10
@@ -86,7 +87,19 @@ func (s *Store) PrunePassClientTelemetryRetention(ctx context.Context, hours int
 		}
 		if i == passTelemetryPruneBatches-1 {
 			slog.Warn("pass telemetry retention prune hit batch cap", "batches", passTelemetryPruneBatches, "batch_size", passTelemetryPruneBatch, "deleted", total)
+			return total, nil
 		}
+		t := time.NewTimer(passTelemetryPrunePause)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			slog.Warn("pass telemetry retention prune stopped before completion", "error", ctx.Err(), "deleted", total)
+			return total, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if ctx.Err() != nil {
+		slog.Warn("pass telemetry retention prune stopped before completion", "error", ctx.Err(), "deleted", total)
 	}
 	return total, ctx.Err()
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,6 +86,12 @@ func TestRequestHasToolLoop(t *testing.T) {
 	}
 	if !requestHasToolLoop(paired(`[{"type":"text","text":"done"}]`), 750) {
 		t.Fatal("paired tool loop with array text content must count")
+	}
+	if !requestHasToolLoop(paired(`["plain"]`), 750) {
+		t.Fatal("paired tool loop with string array content must count")
+	}
+	if !requestHasToolLoop(paired(`[{"text":123,"content":"nested"}]`), 750) {
+		t.Fatal("paired tool loop with non-string text and valid nested content must count")
 	}
 }
 
@@ -182,6 +189,9 @@ func TestPassAbuseTelemetryThrottleAndSemSize(t *testing.T) {
 	if srv.allowPassTelemetryRecord("a1", "sh1", "", "claude-code", base.Add(14*time.Second)) {
 		t.Fatal("identical sample within 15s must be throttled")
 	}
+	if srv.allowPassTelemetryRecord("a1", "sh1", "", "claude-code", base.Add(-2*time.Second)) {
+		t.Fatal("minor out-of-order identical sample within 15s must be throttled")
+	}
 	if !srv.allowPassTelemetryRecord("a1", "sh2", "", "claude-code", base.Add(14*time.Second)) {
 		t.Fatal("subnet change must bypass 15s throttle")
 	}
@@ -191,11 +201,27 @@ func TestPassAbuseTelemetryThrottleAndSemSize(t *testing.T) {
 	if !srv.allowPassTelemetryRecord("a1", "sh2", "13335", "curl", base.Add(14*time.Second)) {
 		t.Fatal("UA family change must bypass 15s throttle")
 	}
-	if !srv.allowPassTelemetryRecord("a1", "sh2", "13335", "curl", base.Add(29*time.Second)) {
-		t.Fatal("same sample after 15s must be allowed")
+	// Hard per-minute burst cap (4/min) blocks alternating UA/subnet bypass spam.
+	if srv.allowPassTelemetryRecord("a1", "sh3", "15169", "node", base.Add(14*time.Second)) {
+		t.Fatal("5th sample within 1m must be blocked by burst cap")
+	}
+	// Alternating UA right after a fresh minute must also stop once the tuple was seen within 15s.
+	if !srv.allowPassTelemetryRecord("a2", "", "", "claude-code", base) {
+		t.Fatal("a2 first sample must be allowed")
+	}
+	if !srv.allowPassTelemetryRecord("a2", "", "", "curl", base.Add(1*time.Second)) {
+		t.Fatal("a2 unseen UA switch must be allowed")
+	}
+	if srv.allowPassTelemetryRecord("a2", "", "", "claude-code", base.Add(2*time.Second)) {
+		t.Fatal("a2 alternating back to recently seen UA within 15s must be throttled")
+	}
+	// After 1m window rolls over, same tuple >15s later is allowed again.
+	if !srv.allowPassTelemetryRecord("a1", "sh2", "13335", "curl", base.Add(61*time.Second)) {
+		t.Fatal("sample after burst window and 15s interval must be allowed")
 	}
 	// Fill map to max with stale entries (>1h) and verify eviction keeps map bounded.
 	srv.passTelemetryThrottle = make(map[string]passTelemetrySampleState, passTelemetryThrottleMax)
+	srv.passTelemetryLastSweep = time.Time{}
 	stale := base.Add(-2 * time.Hour)
 	for i := 0; i < passTelemetryThrottleMax; i++ {
 		srv.passTelemetryThrottle[fmt.Sprintf("stale-%d", i)] = passTelemetrySampleState{lastRecorded: stale}
@@ -205,6 +231,17 @@ func TestPassAbuseTelemetryThrottleAndSemSize(t *testing.T) {
 	}
 	if len(srv.passTelemetryThrottle) > passTelemetryThrottleMax {
 		t.Fatalf("throttle map exceeded max: %d", len(srv.passTelemetryThrottle))
+	}
+	// Fill map with fresh entries (<1h) and verify oldest-entry eviction keeps map bounded.
+	srv.passTelemetryThrottle = make(map[string]passTelemetrySampleState, passTelemetryThrottleMax)
+	for i := 0; i < passTelemetryThrottleMax; i++ {
+		srv.passTelemetryThrottle[fmt.Sprintf("fresh-%d", i)] = passTelemetrySampleState{lastRecorded: base.Add(-time.Duration(i) * time.Millisecond)}
+	}
+	if !srv.allowPassTelemetryRecord("overflow", "sh", "", "missing", base) {
+		t.Fatal("overflow entry must be accepted after oldest eviction")
+	}
+	if len(srv.passTelemetryThrottle) != passTelemetryThrottleMax {
+		t.Fatalf("throttle map size = %d, want %d", len(srv.passTelemetryThrottle), passTelemetryThrottleMax)
 	}
 }
 
@@ -238,11 +275,24 @@ func TestPassAbuseScorerFenceAndStopWait(t *testing.T) {
 		t.Fatalf("failed post must return n=0 hits=1, got n=%d hits=%d", n, hits.Load())
 	}
 
-	// Verify stopPassAbuseScorer waits cleanly for an in-flight tick.
+	// Verify stopPassAbuseScorer waits cleanly for an in-flight tick and fence is released before outbound POSTs.
+	var fenceDuringPost atomic.Int64
+	coordFence := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fenceDuringPost.Store(srv.replicationFence.bgInFlight.Load())
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer coordFence.Close()
+	srv.cfg.Coordinator.BuyerURL = coordFence.URL
+	srv.client = coordFence.Client()
+	if n := srv.runPassAbuseScoreTick(context.Background()); n != 1 || fenceDuringPost.Load() != 0 {
+		t.Fatalf("expected n=1 with bgInFlight=0 during POST, got n=%d bgInFlight=%d", n, fenceDuringPost.Load())
+	}
+
 	entered := make(chan struct{})
+	var enteredOnce sync.Once
 	var finished atomic.Bool
 	srv.store = fakePassTelemetryReader{queryFn: func(ctx context.Context, _, _ int64, _ int) ([]storage.PassAccountTelemetrySignals, error) {
-		close(entered)
+		enteredOnce.Do(func() { close(entered) })
 		<-ctx.Done()
 		time.Sleep(25 * time.Millisecond)
 		finished.Store(true)

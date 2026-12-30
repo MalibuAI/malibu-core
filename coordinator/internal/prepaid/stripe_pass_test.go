@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -158,6 +159,7 @@ func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
 	}
 	if !strings.Contains(checkoutBody, "payment_method_types%5B0%5D=card") ||
 		!strings.Contains(checkoutBody, "payment_method_options%5Bcard%5D%5Brequest_three_d_secure%5D=any") ||
+		!strings.Contains(checkoutBody, "wallet_options%5Blink%5D%5Bdisplay%5D=never") ||
 		!strings.Contains(checkoutBody, "line_items%5B0%5D%5Bquantity%5D=1") {
 		t.Fatalf("unexpected checkout form: %s", checkoutBody)
 	}
@@ -169,7 +171,9 @@ func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
 		{"prepaid", "prepaid", "", "424242"},
 		{"empty_funding", "", "", "424242"},
 		{"unknown_funding", "unknown", "", "424242"},
-		{"wallet", "credit", "apple_pay", "424242"},
+		{"apple_pay", "credit", "apple_pay", "424242"},
+		{"google_pay", "credit", "google_pay", "424242"},
+		{"link_prepaid", "prepaid", "link", "424242"},
 		{"empty_iin", "credit", "", ""},
 		{"blocked_bin", "credit", "", "000000"},
 	} {
@@ -190,9 +194,11 @@ func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
 		})
 	}
 
-	// 3. Valid card mints synchronously and triggers immediate Radar active add.
+	// 3. A valid card, here one saved in Link, mints synchronously without a refund
+	// and triggers immediate Radar active add.
 	mu.Lock()
-	cardFunding, cardWalletType, cardIIN = "credit", "", "424242"
+	cardFunding, cardWalletType, cardIIN = "credit", "link", "424242"
+	beforeRefunds, beforeCancels := refunds, cancels
 	mu.Unlock()
 	if _, err := db.ExecContext(ctx, `DELETE FROM pass_subscription_invoices WHERE stripe_invoice_id = 'in_pass_test'`); err != nil {
 		t.Fatal(err)
@@ -203,6 +209,9 @@ func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
 	}
 	svc.background.Wait()
 	mu.Lock()
+	if refunds != beforeRefunds || cancels != beforeCancels {
+		t.Fatalf("a Link card must not be refunded: refunds=%d cancels=%d", refunds-beforeRefunds, cancels-beforeCancels)
+	}
 	if len(radarAdds) == 0 || radarAdds[0] != "rsl_active_test:fp_pass_live" {
 		t.Fatalf("expected immediate active Radar add, got %v", radarAdds)
 	}
@@ -241,6 +250,47 @@ func TestPassStripeCardDetailsCheckoutRadarAndRevoke(t *testing.T) {
 		t.Fatalf("expected active Radar removal call")
 	}
 	mu.Unlock()
+}
+
+func TestPassCheckoutLinkOption(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		hideLink   bool
+		refuse     string // param of the 400 answer to a hidden-Link request
+		wantKeys   []string
+		wantHidden []bool
+		wantErr    bool
+	}{
+		{"hidden", true, "", []string{"k"}, []bool{true}, false},
+		{"wallets allowed", false, "", []string{"k"}, []bool{false}, false},
+		{"option refused", true, "wallet_options", []string{"k", "k:link"}, []bool{true, false}, false},
+		{"other parameter refused", true, "customer", []string{"k"}, []bool{true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var keys []string
+			var hidden []bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				hide := r.PostForm.Get("wallet_options[link][display]") == "never"
+				keys, hidden = append(keys, r.Header.Get("Idempotency-Key")), append(hidden, hide)
+				if hide && tc.refuse != "" {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "parameter_unknown", "param": tc.refuse}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_link", "url": "https://checkout.stripe.test/link"})
+			}))
+			defer srv.Close()
+			c := New(Config{Stripe: StripeConfig{SecretKey: "sk_test_1234567890", WebhookSecret: "whsec_test", APIBaseURL: srv.URL}}, nil).stripeClient
+			_, err := c.createPassCheckoutSession(context.Background(), "cus_l", "acct_l", "pass", "price_l", "", "https://malibu.tech/ok", "https://malibu.tech/no", "k", true, tc.hideLink, 0)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
+			}
+			if !slices.Equal(keys, tc.wantKeys) || !slices.Equal(hidden, tc.wantHidden) {
+				t.Fatalf("keys=%v hidden=%v, want %v %v", keys, hidden, tc.wantKeys, tc.wantHidden)
+			}
+		})
+	}
 }
 
 func TestPassCheckoutRateLimiter(t *testing.T) {

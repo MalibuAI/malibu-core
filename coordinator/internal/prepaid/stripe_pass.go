@@ -20,6 +20,9 @@ const (
 	// stripePassProduct tags Pass checkout sessions and subscriptions metadata.
 	stripePassProduct = "pass"
 
+	// stripeWalletLink is Stripe's card.wallet.type for a card saved in Link.
+	stripeWalletLink = "link"
+
 	passCheckoutRateMaxEntries = 4096
 	passCheckoutRateWindow     = 10 * time.Minute
 	passCheckoutRateMaxPerKey  = 5
@@ -149,7 +152,7 @@ func (s *Service) passCard() (PassCardStore, StripeStore, bool) {
 	return ps, ss, true
 }
 
-func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, customerID, accountID, tier, priceID, inviteCodeHash, successURL, cancelURL, idempotencyKey string, require3DS bool, expiresAtUnix int64) (stripeCheckoutResp, error) {
+func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, customerID, accountID, tier, priceID, inviteCodeHash, successURL, cancelURL, idempotencyKey string, require3DS, hideLink bool, expiresAtUnix int64) (stripeCheckoutResp, error) {
 	form := url.Values{}
 	form.Set("mode", "subscription")
 	form.Set("customer", customerID)
@@ -163,6 +166,10 @@ func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, custome
 	form.Set("line_items[0][quantity]", "1")
 	if require3DS {
 		form.Set("payment_method_options[card][request_three_d_secure]", "any")
+	}
+	if hideLink {
+		// payment_method_types=card alone still offers Link.
+		form.Set("wallet_options[link][display]", "never")
 	}
 	if expiresAtUnix > 0 {
 		form.Set("expires_at", strconv.FormatInt(expiresAtUnix, 10))
@@ -180,7 +187,17 @@ func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, custome
 		form.Set("subscription_data[metadata]["+k+"]", v)
 	}
 	var resp stripeCheckoutResp
-	if _, err := c.doUnlimited(ctx, http.MethodPost, "/v1/checkout/sessions", form, idempotencyKey, &resp); err != nil {
+	apiErr, err := c.doUnlimited(ctx, http.MethodPost, "/v1/checkout/sessions", form, idempotencyKey, &resp)
+	if hideLink && apiErr != nil && apiErr.HTTPStatus == http.StatusBadRequest && strings.HasPrefix(apiErr.Param, "wallet_options") {
+		// Stripe added the option after the pinned API version. If it refuses it,
+		// sell with Link shown: handlePassInvoicePaid accepts a Link card.
+		form.Del("wallet_options[link][display]")
+		if idempotencyKey != "" {
+			idempotencyKey += ":link"
+		}
+		_, err = c.doUnlimited(ctx, http.MethodPost, "/v1/checkout/sessions", form, idempotencyKey, &resp)
+	}
+	if err != nil {
 		return stripeCheckoutResp{}, err
 	}
 	if resp.ID == "" || resp.URL == "" {
@@ -190,8 +207,9 @@ func (c *stripeAPIClient) createPassCheckoutSession(ctx context.Context, custome
 }
 
 // CreatePassCheckout opens a card-only Stripe Checkout session for Malibu Pass.
-// Digital wallets are rejected at webhook mint time when disable_wallets is true
-// (Stripe API 2024-06-20 has no wallet_options[link] Checkout parameter).
+// With disable_wallets, Link is hidden on the page. Checkout documents no
+// per-session switch for Apple Pay and Google Pay: refuse them before the charge
+// with a Stripe Radar rule. handlePassInvoicePaid stays as the fallback.
 func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutRequest) (UnlimitedCheckoutResult, error) {
 	ps, ss, ok := s.passCard()
 	if !ok || ss == nil {
@@ -250,7 +268,7 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 	if raw := strings.TrimSpace(req.IdempotencyKey); raw != "" {
 		idemKey = scopedUnlimitedCheckoutIdemKey(req.AccountID, "pass:"+raw)
 	}
-	sess, err := s.stripeClient.createPassCheckoutSession(ctx, customerID, req.AccountID, check.Tier, check.StripePriceID, req.InviteCodeHash, req.SuccessURL, req.CancelURL, idemKey, passCfg.Radar.Require3DS, expiresAt)
+	sess, err := s.stripeClient.createPassCheckoutSession(ctx, customerID, req.AccountID, check.Tier, check.StripePriceID, req.InviteCodeHash, req.SuccessURL, req.CancelURL, idemKey, passCfg.Radar.Require3DS, passCfg.Radar.DisableWallets, expiresAt)
 	if err != nil {
 		releaseInvite()
 		return UnlimitedCheckoutResult{}, fmt.Errorf("%w: pass checkout session: %v", ErrStripeUpstream, err)
@@ -384,6 +402,14 @@ func iinMatchesBlockedBIN(iin string, blocked []string) bool {
 	return false
 }
 
+// passWalletBlocked reports whether a paid Pass must be refused for its wallet.
+// Link charges the card saved in it, so the funding, BIN and fingerprint checks
+// apply to it as to a typed card and no refund is needed.
+func passWalletBlocked(walletType string) bool {
+	w := strings.TrimSpace(walletType)
+	return w != "" && !strings.EqualFold(w, stripeWalletLink)
+}
+
 func webhookObjectHasProduct(raw json.RawMessage, product string) bool {
 	if len(raw) == 0 {
 		return false
@@ -476,7 +502,7 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 		rejectReason = "charge_reversed"
 	case radarCfg.BlockPrepaidFunding && (strings.TrimSpace(card.Funding) == "" || strings.EqualFold(card.Funding, "unknown") || strings.EqualFold(card.Funding, "prepaid")):
 		rejectReason = "prepaid_card_blocked"
-	case radarCfg.DisableWallets && strings.TrimSpace(card.WalletType) != "":
+	case radarCfg.DisableWallets && passWalletBlocked(card.WalletType):
 		rejectReason = "digital_wallet_blocked"
 	case len(radarCfg.BlockedBINs) > 0 && strings.TrimSpace(card.IIN) == "":
 		rejectReason = "missing_iin"

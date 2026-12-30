@@ -75,7 +75,7 @@ type UnlimitedPlanConfig struct {
 	// Debt taper (SPEC-005 I.13a). It applies only with deferred-debt
 	// spreading on (slow_lane_close_debit_cap_s > 0) and is on by default
 	// there (33% / 66% bands, 2 streams per agent in the mid band, the cap
-	// ramping to 165 s); slow_lane_taper_mid_pct = 0 turns it off. As
+	// ramping to 75 s); slow_lane_taper_mid_pct = 0 turns it off. As
 	// deferred debt rises toward slow_lane_deferred_max_units the slow lane
 	// slows down in steps instead of running at full concurrency into the
 	// ceiling:
@@ -143,7 +143,7 @@ const MaxSlowLaneInflightPerSeat = 5
 const (
 	DefaultSlowLaneTaperMidPct             = 33
 	DefaultSlowLaneTaperHighPct            = 66
-	DefaultSlowLaneCloseDebitCapMaxS int64 = 165
+	DefaultSlowLaneCloseDebitCapMaxS int64 = 75
 	DefaultSlowLaneDebtWarningPct          = 65
 )
 

@@ -384,6 +384,15 @@ x-malibu-templates:
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
       video_input_reference_max_total_bytes: 67108864
+      pass_replica_count: 1
+      pass_abuse_scoring:
+        enabled: false
+        trust_asn_header: false
+        soft_score_threshold: 50
+        deep_score_threshold: 75
+        shared_subnet_max_points: 25
+        telemetry_retention_hours: 48
+        scorer_interval_seconds: 900
       # Layer 2 cross-model auto-routing (SPEC-006-R044). Gated dynamically by
       # relay auto_routing_mode (off | shadow | live) so rollout and rollback
       # require no CVM compose_hash rotation.
@@ -993,9 +1002,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: d5f8acba6d4b111ddd96cb123dbe30fff10c5bf3
-    # image-inputs-id: 6cd4fd1aabb1f264397e6e10b505d0a02976748922f9be2c825a5b22ac4e8ef4
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:572937667262aa85d2ebddc89a9059d6c7bedd335b63f179938bc17f91c3380a
+    # image-source-commit: ea46a85b1ca6c5fa91c4d3fbcb3f4755e7932223
+    # image-inputs-id: 9420a3a8b65dda98611919edbe28049010acb0578b5bdab4c02e15af8a1e0dda
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:8a896b31ee6ac7943cc34f0f6b64d3b34c334da9078a804062fe34a499c1d174
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -1023,6 +1032,7 @@ services:
       MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.250.3:9443"
       MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS: "30"
       MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES: "seller"
+      MACPROVIDER_GATEWAY_REPLICATION_REMOVE_RETIRED_DATABASES: "seller"
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB: "true"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
@@ -1153,9 +1163,9 @@ services:
       driver: none
 
   tee-router:
-    # attested-core-commit: d5f8acba6d4b111ddd96cb123dbe30fff10c5bf3
+    # attested-core-commit: ea46a85b1ca6c5fa91c4d3fbcb3f4755e7932223
     # attested-overlay-commit: 3390127472d79b3deda42c69266d2a1e7347dd3b
-    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:952674428a65f25383c2da0a170781a5f85cc5f3f7ffa54f454bc5ee31545286
+    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:ba55c6aa62994597898b6f891bb95d091c91491c9ab20d7de206c35f7deda015
     mem_limit: 1000m
     depends_on:
       netns:

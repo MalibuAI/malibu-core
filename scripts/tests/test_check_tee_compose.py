@@ -891,7 +891,10 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(any("needs 'seller' in" in e for e in standby), standby)
         prod, _ = check(put("seller", service="db-import"), lambda s: None)
         self.assertTrue(any("db-import: must not receive" in e for e in prod), prod)
-        _, standby = check(put("seller"), lambda s: None)
+        def drop(services) -> None:
+            services["gateway"]["environment"].pop(key, None)
+
+        _, standby = check(put("seller"), drop)
         self.assertTrue(any("must match docker-compose.prod.yaml" in e for e in standby), standby)
 
         def as_list(services) -> None:

@@ -25,6 +25,18 @@ func (c cancelOnRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
 	return nil, context.Canceled
 }
 
+func waitForWrote(t *testing.T, wrote *atomic.Bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if wrote.Load() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed out waiting for wroteRequest to become true")
+}
+
 func newEHBPDisconnectTestServer(t *testing.T, coordHandler http.HandlerFunc, teeURL string) (*Server, *journal.Journal) {
 	t.Helper()
 	coordSrv := httptest.NewServer(coordHandler)
@@ -85,11 +97,14 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 		}
 	}
 
-	newReq := func(ctx context.Context) *http.Request {
+	newReq := func(ctx context.Context, withStreamHeader bool) *http.Request {
 		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
 		r.Header.Set(ehbp.EncapsulatedKeyHeader, strings.Repeat("aa", 32))
 		r.Header.Set(ehbpKeyIDHeader, "0123456789abcdef")
 		r.Header.Set("X-Request-ID", "req-ehbp-disc")
+		if withStreamHeader {
+			r.Header.Set(ehbpStreamHeader, "true")
+		}
 		return r
 	}
 
@@ -97,15 +112,18 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 		return newDemandTelemetryState(time.Now().UTC(), "req-ehbp-disc")
 	}
 
-	t.Run("after_write_prepaid_settles_prompt_only_even_without_stream_hint", func(t *testing.T) {
+	t.Run("after_write_prepaid_enforced_stream_settles_prompt_only", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		started := make(chan struct{})
 		release := make(chan struct{})
+		var sawRequireStream atomic.Value
 		teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawRequireStream.Store(r.Header.Get(ehbpRequireStreamHdr))
 			close(started)
 			<-release
 		}))
 		defer teeSrv.Close()
+		defer close(release)
 
 		var mu sync.Mutex
 		var closed []routedBillingCloseRequest
@@ -121,6 +139,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusNotFound)
 		}, teeSrv.URL)
+		srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
 
 		var wrote atomic.Bool
 		demand := newDemand()
@@ -139,16 +158,15 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			// streamHint=false verifies we do not rely on the client-supplied header.
-			srv.serveEHBPTEE(rec, newReq(ctx), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", false, []byte("sealed-body"), demand, writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
+			srv.serveEHBPTEE(rec, newReq(ctx, true), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), demand, writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
 		}()
 		<-started
+		waitForWrote(t, &wrote)
 		cancel()
 		<-done
-		close(release)
 
-		if !wrote.Load() {
-			t.Fatal("expected wroteRequest to be true")
+		if got, _ := sawRequireStream.Load().(string); got != "1" {
+			t.Fatalf("expected %s=1 forwarded to tee-router, got %q", ehbpRequireStreamHdr, got)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -161,6 +179,120 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 		}
 		if cl.PromptTokens != promptBound || cl.CompletionTokens != 0 || cl.CachedPromptTokens != 0 {
 			t.Fatalf("got prompt=%d cached=%d comp=%d, want %d/0/0", cl.PromptTokens, cl.CachedPromptTokens, cl.CompletionTokens, promptBound)
+		}
+	})
+
+	t.Run("after_write_prepaid_without_stream_hint_or_enforcement_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			streamHint bool
+			enforced   bool
+		}{
+			{name: "no_stream_hint_even_if_enforced", streamHint: false, enforced: true},
+			{name: "stream_hint_without_tee_router_enforcement", streamHint: true, enforced: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				started := make(chan struct{})
+				release := make(chan struct{})
+				teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(started)
+					<-release
+				}))
+				defer teeSrv.Close()
+				defer close(release)
+
+				var mu sync.Mutex
+				var closed []routedBillingCloseRequest
+				srv, _ := newEHBPDisconnectTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == routedBillingClosePath {
+						var req routedBillingCloseRequest
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						mu.Lock()
+						closed = append(closed, req)
+						mu.Unlock()
+						writeJSON(w, http.StatusOK, map[string]any{"settled": true})
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}, teeSrv.URL)
+				if tc.enforced {
+					srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
+				}
+
+				var wrote atomic.Bool
+				admit := routedBillingAdmitResponse{
+					HoldID:    "rh_fail_closed_" + tc.name,
+					AccountID: "acct_ehbp",
+					RequestID: "req-ehbp-disc",
+					Model:     testModel,
+					Funding:   "prepaid",
+					Day:       "2026-12-30",
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx, tc.streamHint), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", tc.streamHint, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
+				}()
+				<-started
+				waitForWrote(t, &wrote)
+				cancel()
+				<-done
+
+				mu.Lock()
+				defer mu.Unlock()
+				if len(closed) != 1 || !closed[0].UseBound || closed[0].UseBoundObserved || closed[0].SettleReason != "client_disconnect" {
+					t.Fatalf("got %+v, want fail-closed UseBound=true UseBoundObserved=false reason=client_disconnect", closed)
+				}
+			})
+		}
+	})
+
+	t.Run("enforced_flag_tracks_response_header_and_resets_on_200_without_header", func(t *testing.T) {
+		var sendEnforced atomic.Bool
+		var sendStatus atomic.Int32
+		sendStatus.Store(http.StatusOK)
+		teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sendEnforced.Load() {
+				w.Header().Set(ehbpStreamEnforcedHdr, "1")
+			}
+			w.WriteHeader(int(sendStatus.Load()))
+		}))
+		defer teeSrv.Close()
+
+		srv, _ := newEHBPDisconnectTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true})
+		}, teeSrv.URL)
+
+		callOnce := func() {
+			var wrote atomic.Bool
+			admit := routedBillingAdmitResponse{
+				HoldID: "rh_probe", AccountID: "acct_ehbp", RequestID: "req-ehbp-disc",
+				Model: testModel, Funding: "prepaid", Day: "2026-12-30",
+			}
+			srv.serveEHBPTEE(httptest.NewRecorder(), newReq(context.Background(), true), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
+		}
+
+		if srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
+			t.Fatal("expected enforced=false initially")
+		}
+		sendEnforced.Store(true)
+		callOnce()
+		if !srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
+			t.Fatal("expected enforced=true after response with header")
+		}
+		// Non-200 without header (e.g. proxy 503 or auth 401) must not clear the flag.
+		sendEnforced.Store(false)
+		sendStatus.Store(http.StatusServiceUnavailable)
+		callOnce()
+		if !srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
+			t.Fatal("expected enforced=true to persist across non-200 without header")
+		}
+		// HTTP 200 without header (rolled-back tee-router) must clear the flag.
+		sendStatus.Store(http.StatusOK)
+		callOnce()
+		if srv.routerBackend.isEHBPStreamEnforced(teeSrv.URL) {
+			t.Fatal("expected enforced=false after 200 without header")
 		}
 	})
 
@@ -193,7 +325,8 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 			Funding:   "prepaid",
 			Day:       "2026-12-30",
 		}
-		srv.serveEHBPTEE(rec, newReq(ctx), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor("http://127.0.0.1:1"), "chat_completions", true, []byte("sealed-body"), demand, writeError, "req-ehbp-disc", time.Now().UTC(), "http://127.0.0.1:1", promptBound, effectiveMaxTokens, admit, nil, &wrote)
+		// streamHint=true selects srv.routerBackend.client (injected cancelOnRoundTrip).
+		srv.serveEHBPTEE(rec, newReq(ctx, true), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor("http://127.0.0.1:1"), "chat_completions", true, []byte("sealed-body"), demand, writeError, "req-ehbp-disc", time.Now().UTC(), "http://127.0.0.1:1", promptBound, effectiveMaxTokens, admit, nil, &wrote)
 
 		if wrote.Load() {
 			t.Fatal("expected wroteRequest to be false")
@@ -230,6 +363,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 					<-release
 				}))
 				defer teeSrv.Close()
+				defer close(release)
 
 				var mu sync.Mutex
 				var closed []routedBillingCloseRequest
@@ -245,6 +379,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusNotFound)
 				}, teeSrv.URL)
+				srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
 
 				var wrote atomic.Bool
 				admit := routedBillingAdmitResponse{
@@ -259,12 +394,12 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
+					srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx, true), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
 				}()
 				<-started
+				waitForWrote(t, &wrote)
 				cancel()
 				<-done
-				close(release)
 
 				mu.Lock()
 				defer mu.Unlock()
@@ -292,6 +427,7 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 					<-release
 				}))
 				defer teeSrv.Close()
+				defer close(release)
 
 				srv, jnl := newEHBPDisconnectTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == routedBillingClosePath {
@@ -300,26 +436,28 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusNotFound)
 				}, teeSrv.URL)
+				srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
 
 				var wrote atomic.Bool
 				admit := routedBillingAdmitResponse{
-					HoldID:    "rh_jnl_" + tc.name,
-					AccountID: "acct_ehbp",
-					RequestID: "req-ehbp-disc",
-					Model:     testModel,
-					Funding:   "prepaid",
-					Day:       "2026-12-30",
-					Offline:   tc.offline,
+					HoldID:                    "rh_jnl_" + tc.name,
+					AccountID:                 "acct_ehbp",
+					RequestID:                 "req-ehbp-disc",
+					Model:                     testModel,
+					Funding:                   "prepaid",
+					Day:                       "2026-12-30",
+					Offline:                   tc.offline,
+					PromptCacheHitRatePerMtok: 100_000,
 				}
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
+					srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx, true), srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
 				}()
 				<-started
+				waitForWrote(t, &wrote)
 				cancel()
 				<-done
-				close(release)
 
 				scan, err := jnl.Scan()
 				if err != nil {
@@ -338,11 +476,11 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 				if !closeRec.RoutedUseBound || !closeRec.RoutedUseBoundObserved || closeRec.RoutedSettleReason != "client_disconnect_after_dispatch" {
 					t.Fatalf("journal record mismatch: %+v", *closeRec)
 				}
-				if closeRec.PromptTokens != promptBound || closeRec.CompletionTokens != 0 {
-					t.Fatalf("journal tokens got %d/%d, want %d/0", closeRec.PromptTokens, closeRec.CompletionTokens, promptBound)
+				if closeRec.PromptTokens != promptBound || closeRec.CompletionTokens != 0 || closeRec.RoutedCachedPromptTokens != 0 {
+					t.Fatalf("journal tokens got prompt=%d cached=%d comp=%d, want %d/0/0", closeRec.PromptTokens, closeRec.RoutedCachedPromptTokens, closeRec.CompletionTokens, promptBound)
 				}
 				replayed := routedCloseRequestFromRecord(*closeRec)
-				if !replayed.UseBound || !replayed.UseBoundObserved || replayed.SettleReason != "client_disconnect_after_dispatch" {
+				if !replayed.UseBound || !replayed.UseBoundObserved || replayed.CachedPromptTokens != 0 || replayed.SettleReason != "client_disconnect_after_dispatch" {
 					t.Fatalf("replayed close request mismatch: %+v", replayed)
 				}
 			})
@@ -359,10 +497,12 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 				<-release
 			}))
 			defer teeSrv.Close()
+			defer close(release)
 
 			srv, _ := newEHBPDisconnectTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusNotFound)
 			}, teeSrv.URL)
+			srv.routerBackend.recordEHBPStreamEnforced(teeSrv.URL, true)
 			st := &fakeSettleStore{fn: func(int32) error { return nil }}
 			srv.appAttest.inFlight = 1
 			srv.appAttest.perDevice["dev1"] = 1
@@ -372,18 +512,18 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx), srv.policy(), usageSubject{AccountID: "acct_guest"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, routedBillingAdmitResponse{}, lane, &wrote)
+				srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx, true), srv.policy(), usageSubject{AccountID: "acct_guest"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, routedBillingAdmitResponse{}, lane, &wrote)
 			}()
 			<-started
+			waitForWrote(t, &wrote)
 			cancel()
 			<-done
-			close(release)
 
 			if st.calls.Load() != 1 {
 				t.Fatalf("expected 1 settle call, got %d", st.calls.Load())
 			}
-			if st.last.GiveBack || !st.last.Reached {
-				t.Fatalf("after-write free cancel must stay counted: %+v", st.last)
+			if st.last.GiveBack || !st.last.Reached || st.last.PromptTokens != 0 || st.last.CompletionTokens != 0 {
+				t.Fatalf("after-write free cancel must stay counted with zero tokens: %+v", st.last)
 			}
 		})
 
@@ -399,12 +539,13 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 			lane := &appFreeLane{s: srv, st: st, cfg: config.AppAttestGuestConfig{FreeMaxSeconds: 10, MaxGiveBacksPerDevice: 5}, day: "2026-12-30", token: "tok-before", device: "dev1"}
 
 			var wrote atomic.Bool
-			srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx), srv.policy(), usageSubject{AccountID: "acct_guest"}, modelCfgFor("http://127.0.0.1:1"), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), "http://127.0.0.1:1", promptBound, effectiveMaxTokens, routedBillingAdmitResponse{}, lane, &wrote)
+			// streamHint=true selects srv.routerBackend.client (injected cancelOnRoundTrip).
+			srv.serveEHBPTEE(httptest.NewRecorder(), newReq(ctx, true), srv.policy(), usageSubject{AccountID: "acct_guest"}, modelCfgFor("http://127.0.0.1:1"), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), "http://127.0.0.1:1", promptBound, effectiveMaxTokens, routedBillingAdmitResponse{}, lane, &wrote)
 
 			if st.calls.Load() != 1 {
 				t.Fatalf("expected 1 settle call, got %d", st.calls.Load())
 			}
-			if !st.last.GiveBack || st.last.Reached {
+			if !st.last.GiveBack || st.last.Reached || st.last.PromptTokens != 0 || st.last.CompletionTokens != 0 {
 				t.Fatalf("before-write free cancel must give back: %+v", st.last)
 			}
 		})

@@ -755,3 +755,75 @@ func TestTEEStreamLineReader(t *testing.T) {
 type zeroReader struct{}
 
 func (zeroReader) Read([]byte) (int, error) { return 0, nil }
+
+func TestTEERouterRequireStreamHeader(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	id, err := ehbp.NewIdentity()
+	if err != nil {
+		t.Fatalf("NewIdentity: %v", err)
+	}
+	tr, err := newTEERouter(id, config{
+		UpstreamBaseURL:             upstream.URL,
+		AllowUnauthenticatedInbound: true,
+		RequireEHBP:                 true,
+	}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("newTEERouter: %v", err)
+	}
+	srv := httptest.NewServer(tr.handler())
+	defer srv.Close()
+
+	transport, err := ehbp.NewTransport(srv.URL)
+	if err != nil {
+		t.Fatalf("ehbp.NewTransport: %v", err)
+	}
+	client := &http.Client{Transport: transport}
+
+	// Non-streaming body with X-Malibu-EHBP-Require-Stream: 1 must fail before upstream.
+	reqNonStream, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	reqNonStream.Header.Set("Content-Type", "application/json")
+	reqNonStream.Header.Set(headerRequireStream, "1")
+	respNonStream, err := client.Do(reqNonStream)
+	if err != nil {
+		t.Fatalf("non-stream request: %v", err)
+	}
+	bodyNonStream, _ := io.ReadAll(respNonStream.Body)
+	_ = respNonStream.Body.Close()
+	if respNonStream.StatusCode != http.StatusBadRequest || !strings.Contains(string(bodyNonStream), "ehbp_stream_required") {
+		t.Fatalf("want 400 ehbp_stream_required, got status=%d body=%s", respNonStream.StatusCode, bodyNonStream)
+	}
+	if respNonStream.Header.Get(headerStreamEnforced) != "1" {
+		t.Fatalf("expected %s=1 on rejected non-stream response, got %q", headerStreamEnforced, respNonStream.Header.Get(headerStreamEnforced))
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("non-stream request reached upstream %d times", upstreamHits.Load())
+	}
+
+	// Streaming body with X-Malibu-EHBP-Require-Stream: 1 must succeed and echo the header.
+	reqStream, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqStream.Header.Set("Content-Type", "application/json")
+	reqStream.Header.Set(headerRequireStream, "1")
+	respStream, err := client.Do(reqStream)
+	if err != nil {
+		t.Fatalf("stream request: %v", err)
+	}
+	_, _ = io.ReadAll(respStream.Body)
+	_ = respStream.Body.Close()
+	if respStream.StatusCode != http.StatusOK {
+		t.Fatalf("want 200 on stream request, got %d", respStream.StatusCode)
+	}
+	if respStream.Header.Get(headerStreamEnforced) != "1" {
+		t.Fatalf("expected %s=1 on streaming response, got %q", headerStreamEnforced, respStream.Header.Get(headerStreamEnforced))
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("want 1 upstream hit, got %d", upstreamHits.Load())
+	}
+}

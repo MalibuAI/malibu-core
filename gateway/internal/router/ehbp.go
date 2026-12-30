@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,8 @@ const (
 	ehbpBoundaryHeader       = "X-Malibu-EHBP-Boundary"
 	ehbpExpectedModelHdr     = "X-Malibu-Expected-Model"
 	ehbpUpstreamModelHdr     = "X-Malibu-Upstream-Model"
+	ehbpRequireStreamHdr     = "X-Malibu-EHBP-Require-Stream"
+	ehbpStreamEnforcedHdr    = "X-Malibu-EHBP-Stream-Enforced"
 	ehbpUsagePromptHdr       = "X-Malibu-Usage-Prompt-Tokens"
 	ehbpUsageCachedPromptHdr = "X-Malibu-Usage-Cached-Prompt-Tokens"
 	ehbpCacheScopeHeader     = "X-Malibu-Cache-Scope"
@@ -63,7 +66,45 @@ const (
 	// teeUpstreamResponseTooLarge is tee-router's 413 for an attested
 	// response over its size limit (SPEC-054-R010).
 	teeUpstreamResponseTooLarge = "upstream_response_too_large"
+	// ehbpStreamRequired is tee-router's 400 when X-Malibu-EHBP-Require-Stream: 1
+	// is sent for a sealed body without stream: true.
+	ehbpStreamRequired = "ehbp_stream_required"
 )
+
+func ehbpStreamHint(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true") ||
+		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+func (m *routerBackendManager) isEHBPStreamEnforced(endpoint string) bool {
+	if m == nil || endpoint == "" {
+		return false
+	}
+	v, ok := m.ehbpStreamEnforced.Load(endpoint)
+	return ok && v.(bool)
+}
+
+func (m *routerBackendManager) recordEHBPStreamEnforced(endpoint string, enforced bool) {
+	if m == nil || endpoint == "" {
+		return
+	}
+	m.ehbpStreamEnforced.Store(endpoint, enforced)
+}
+
+type ehbpEOFTrackingReader struct {
+	r   *bytes.Reader
+	eof *atomic.Bool
+}
+
+func (e *ehbpEOFTrackingReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err == io.EOF && e.eof != nil {
+		e.eof.Store(true)
+	}
+	return n, err
+}
+
+func (e *ehbpEOFTrackingReader) Close() error { return nil }
 
 // teeRouterErrorCode returns error.code from a tee-router JSON error body.
 func teeRouterErrorCode(raw []byte) string {
@@ -344,6 +385,13 @@ func (s *Server) fetchEHBPUpstreamKeys(ctx context.Context, baseURL string) ([]b
 		return nil, "", "", err
 	}
 	defer resp.Body.Close()
+	if streamHint {
+		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
+		} else if resp.StatusCode == http.StatusOK {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", "", errors.New("tee key endpoint returned non-200")
 	}
@@ -391,6 +439,13 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	defer resp.Body.Close()
+	if streamHint {
+		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
+		} else if resp.StatusCode == http.StatusOK {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
+		}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, ehbp.MaxDiscoveryBytes+1))
 	if err != nil || int64(len(body)) > ehbp.MaxDiscoveryBytes {
 		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery invalid"
@@ -526,8 +581,7 @@ func (s *Server) handleEHBPChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_pool_unsupported", "Trusted pool routing is not supported with EHBP")
 		return
 	}
-	streamHint := strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true") ||
-		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	streamHint := ehbpStreamHint(r)
 	*streamOut = streamHint
 	*modelOut = requestedModel
 	demand.setFunnelRequestedModel(requestedModel)
@@ -927,6 +981,7 @@ func (s *Server) serveEHBPTEE(
 		}
 		useBoundObserved = useBound && useBoundObserved &&
 			admitResp.Funding == "prepaid" && !admitResp.FreeAccessApplied &&
+			!admitResp.UnlimitedApplied && !admitResp.PassApplied &&
 			isPrepaidObservedDisconnectReason(reason)
 		// Send the cached share only when the admit priced a cache hit, as the
 		// plaintext close does: an older coordinator rejects the field.
@@ -1054,18 +1109,34 @@ func (s *Server) serveEHBPTEE(
 		}
 		writeError(w, status, errType, errCode, msg)
 	}
-	resp, err := s.forwardEHBPToTEEWithClient(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
+	var bodyReadEOF atomic.Bool
+	wroteDone := make(chan struct{})
+	resp, err := s.forwardEHBPToTEEWithTrace(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, &bodyReadEOF, wroteDone, ehbpCacheScopeFor(s, modelCfg, subject))
 	if err != nil {
 		if r.Context().Err() != nil {
-			freeCounted = wroteRequest.Load()
-			if wroteRequest.Load() {
-				// On EHBP the gateway cannot read the sealed body to verify
-				// stream:true, and X-Malibu-Stream / Accept are client-supplied,
-				// so gating on streamHint would not stop spoofing and would
-				// miss streaming clients that omit those headers. Settle
-				// prepaid holds at the prompt bound only (zero completion)
-				// while tee-router propagates r.Context() cancellation upstream.
-				closeHold(promptBound, 0, true, true, "client_disconnect_after_dispatch")
+			// Go's net/http roundTrip can observe ctx.Done() after writeLoop
+			// finishes flushing the request body and before WroteRequest runs.
+			// Wait briefly when EOF was read so a delivered request is not
+			// misclassified as pre-dispatch.
+			if !wroteRequest.Load() && bodyReadEOF.Load() {
+				select {
+				case <-wroteDone:
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			dispatched := wroteRequest.Load()
+			freeCounted = dispatched
+			if dispatched {
+				if free != nil {
+					closeHold(0, 0, true, false, "client_disconnect")
+				} else if streamHint && s.routerBackend.isEHBPStreamEnforced(endpoint) {
+					// Settle prepaid holds at the prompt bound only when the
+					// caller declared streaming and tee-router confirmed it
+					// enforces stream:true on X-Malibu-EHBP-Require-Stream: 1.
+					closeHold(promptBound, 0, true, true, "client_disconnect_after_dispatch")
+				} else {
+					closeHold(0, 0, true, false, "client_disconnect")
+				}
 			} else {
 				closeHold(0, 0, false, false, "client_disconnect_pre_dispatch")
 			}
@@ -1089,6 +1160,13 @@ func (s *Server) serveEHBPTEE(
 		return
 	}
 	defer resp.Body.Close()
+	if streamHint {
+		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
+		} else if resp.StatusCode == http.StatusOK {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
+		}
+	}
 
 	gated := gatedRequest(r.Context())
 	if gated && resp.Header.Get(gatedkey.AppliedHeader) != gatedkey.AppliedValue {
@@ -1159,6 +1237,9 @@ func (s *Server) serveEHBPTEE(
 				return
 			case enclaveCacheRouteUnsupported:
 				writeTEEError(http.StatusBadRequest, "invalid_request_error", enclaveCacheRouteUnsupported, "This endpoint is not available on this TEE route; use /v1/chat/completions")
+				return
+			case ehbpStreamRequired:
+				writeTEEError(http.StatusBadRequest, "invalid_request_error", "invalid_request", "Streaming (stream: true) is required when X-Malibu-Stream: true or Accept: text/event-stream is sent")
 				return
 			}
 		}
@@ -1256,20 +1337,51 @@ func (s *Server) forwardEHBPToTEEWithClient(
 	wroteRequest *atomic.Bool,
 	cacheScope string,
 ) (*http.Response, error) {
+	return s.forwardEHBPToTEEWithTrace(ctx, httpClient, inbound, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, nil, nil, cacheScope)
+}
+
+func (s *Server) forwardEHBPToTEEWithTrace(
+	ctx context.Context,
+	httpClient *http.Client,
+	inbound *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	family string,
+	effectiveMaxTokens int64,
+	encBody []byte,
+	wroteRequest *atomic.Bool,
+	bodyReadEOF *atomic.Bool,
+	wroteDone chan struct{},
+	cacheScope string,
+) (*http.Response, error) {
 	if httpClient == nil {
 		httpClient = s.ehbpNoRedirectClient()
 	}
+	var wroteOnce sync.Once
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				wroteRequest.Store(true)
 			}
+			if wroteDone != nil {
+				wroteOnce.Do(func() { close(wroteDone) })
+			}
 		},
 	})
 	upURL := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/") + ehbpFamilyPath(family)
-	upReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, upURL, bytes.NewReader(encBody))
+	var body io.Reader = bytes.NewReader(encBody)
+	if bodyReadEOF != nil {
+		body = &ehbpEOFTrackingReader{r: bytes.NewReader(encBody), eof: bodyReadEOF}
+	}
+	upReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, upURL, body)
 	if err != nil {
 		return nil, err
+	}
+	if bodyReadEOF != nil {
+		upReq.ContentLength = int64(len(encBody))
+		upReq.GetBody = func() (io.ReadCloser, error) {
+			bodyReadEOF.Store(false)
+			return &ehbpEOFTrackingReader{r: bytes.NewReader(encBody), eof: bodyReadEOF}, nil
+		}
 	}
 	// Never forward the router backend's upstream provider API key to tee-router;
 	// authenticate hop-to-hop only with the dedicated EHBP inbound token.
@@ -1287,6 +1399,9 @@ func (s *Server) forwardEHBPToTEEWithClient(
 	upReq.Header.Set(ehbpMaxTokensHeader, maxTokensStr)
 	if keyID := strings.TrimSpace(inbound.Header.Get(ehbpKeyIDHeader)); keyID != "" {
 		upReq.Header.Set(ehbpKeyIDHeader, keyID)
+	}
+	if ehbpStreamHint(inbound) {
+		upReq.Header.Set(ehbpRequireStreamHdr, "1")
 	}
 	upReq.Header.Set("X-Request-ID", requestID(inbound))
 	if gatedRequest(inbound.Context()) {
@@ -1526,6 +1641,13 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		return
 	}
 	defer resp.Body.Close()
+	if streamHint {
+		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
+		} else if resp.StatusCode == http.StatusOK {
+			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
+		}
+	}
 	s.noteAllowanceResponse(r, &subject, resp)
 
 	if resp.StatusCode == http.StatusUnprocessableEntity {

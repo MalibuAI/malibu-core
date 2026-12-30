@@ -13,18 +13,32 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
-	passTelemetryWindow          = time.Hour
-	passTelemetryMaxAccountsTick = 500
-	passTelemetryWriteTimeout    = 2 * time.Second
-	passTelemetrySemSize         = 16
-	passPaceUpstreamPath         = plansUpstreamPrefix + "pass/pace"
+	passTelemetryWindow           = time.Hour
+	passTelemetryMaxAccountsTick  = 500
+	passTelemetryWriteTimeout     = 2 * time.Second
+	passTelemetryTickTimeout      = 30 * time.Second
+	passTelemetrySemSize          = 4
+	passTelemetryThrottleInterval = 15 * time.Second
+	passTelemetryThrottleMax      = 4096
+	passTelemetryThrottleTTL      = time.Hour
+	passTelemetryMinToolPromptTok = 500
+	passSessionMinNonSpaceChars   = 8
+	passPaceUpstreamPath          = plansUpstreamPrefix + "pass/pace"
 )
+
+type passTelemetrySampleState struct {
+	lastRecorded time.Time
+	subnetHash   string
+	asn          string
+	uaFamily     string
+}
 
 type passTelemetryWriter interface {
 	RecordPassClientTelemetry(context.Context, storage.PassClientTelemetryRow) error
@@ -61,7 +75,7 @@ func hashClientSubnet(secret, rawIP string) string {
 func normalizeUAFamily(ua string) string {
 	s := strings.ToLower(strings.TrimSpace(ua))
 	if s == "" {
-		return ""
+		return "missing"
 	}
 	for _, p := range uaFamilyTokens {
 		if strings.Contains(s, p[0]) {
@@ -103,15 +117,83 @@ func (s *Server) passTelemetrySecret() string {
 	return strings.TrimSpace(s.cfg.Auth.KeyHashSecret)
 }
 
-func requestHasToolLoop(chat chatRequest) bool {
-	if len(chat.Messages) < 3 {
+func (s *Server) buildPassClientTelemetryRow(r *http.Request, chat chatRequest, accountID string, promptTok, cachedTok int64) storage.PassClientTelemetryRow {
+	subnetHash := ""
+	if !s.isTrustedRegionalIngress(r) {
+		subnetHash = hashClientSubnet(s.passTelemetrySecret(), s.clientIP(r))
+	}
+	bps := 0
+	if promptTok > 0 {
+		bps = int((cachedTok * 10000) / promptTok)
+	}
+	ua := ""
+	if r != nil {
+		ua = r.UserAgent()
+	}
+	return storage.PassClientTelemetryRow{
+		AccountID:      accountID,
+		TimestampMs:    s.now().UTC().UnixMilli(),
+		SubnetHash:     subnetHash,
+		ASN:            s.extractPassASN(r),
+		UAFamily:       normalizeUAFamily(ua),
+		HasToolLoop:    requestHasToolLoop(chat, promptTok),
+		CacheRatioBps:  bps,
+		PromptTokens:   promptTok,
+		SessionMissing: requestSessionMissing(r, chat),
+	}
+}
+
+func toolContentNonEmpty(raw json.RawMessage, depth int) bool {
+	if depth > 2 {
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	var parts []json.RawMessage
+	if json.Unmarshal(trimmed, &parts) == nil {
+		for _, part := range parts {
+			pt := bytes.TrimSpace(part)
+			if len(pt) == 0 || bytes.Equal(pt, []byte("null")) {
+				continue
+			}
+			var ps string
+			if json.Unmarshal(pt, &ps) == nil {
+				if strings.TrimSpace(ps) != "" {
+					return true
+				}
+				continue
+			}
+			var obj struct {
+				Text    string          `json:"text"`
+				Content json.RawMessage `json:"content"`
+			}
+			if json.Unmarshal(pt, &obj) == nil {
+				if strings.TrimSpace(obj.Text) != "" || toolContentNonEmpty(obj.Content, depth+1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func requestHasToolLoop(chat chatRequest, promptTok int64) bool {
+	if promptTok < passTelemetryMinToolPromptTok || len(chat.Messages) < 3 {
 		return false
 	}
 	seen := map[string]struct{}{}
 	for _, raw := range chat.Messages {
 		var m struct {
-			Role       string `json:"role"`
-			ToolCallID string `json:"tool_call_id"`
+			Role       string          `json:"role"`
+			ToolCallID string          `json:"tool_call_id"`
+			Content    json.RawMessage `json:"content"`
 			ToolCalls  []struct {
 				ID string `json:"id"`
 			} `json:"tool_calls"`
@@ -127,7 +209,7 @@ func requestHasToolLoop(chat chatRequest) bool {
 				}
 			}
 		case "tool":
-			if _, ok := seen[strings.TrimSpace(m.ToolCallID)]; ok {
+			if _, ok := seen[strings.TrimSpace(m.ToolCallID)]; ok && toolContentNonEmpty(m.Content, 0) {
 				return true
 			}
 		}
@@ -135,16 +217,42 @@ func requestHasToolLoop(chat chatRequest) bool {
 	return false
 }
 
-func requestSessionMissing(r *http.Request, chat chatRequest) bool {
-	if pck := bytes.TrimSpace(chat.PromptCacheKey); len(pck) > 2 && string(pck) != "null" {
+func hasValidSessionID(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "null") {
 		return false
 	}
-	if u := bytes.TrimSpace(chat.User); len(u) > 2 && string(u) != "null" {
+	nonSpace := 0
+	for _, r := range s {
+		if !unicode.IsSpace(r) {
+			nonSpace++
+			if nonSpace >= passSessionMinNonSpaceChars {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func jsonSessionIDValid(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) != nil {
+		return false
+	}
+	return hasValidSessionID(s)
+}
+
+func requestSessionMissing(r *http.Request, chat chatRequest) bool {
+	if jsonSessionIDValid(chat.PromptCacheKey) || jsonSessionIDValid(chat.User) {
 		return false
 	}
 	if r != nil {
 		for _, h := range []string{"X-Session-ID", "X-Conversation-ID", "X-Malibu-Session-ID"} {
-			if strings.TrimSpace(r.Header.Get(h)) != "" {
+			if hasValidSessionID(r.Header.Get(h)) {
 				return false
 			}
 		}
@@ -152,7 +260,12 @@ func requestSessionMissing(r *http.Request, chat chatRequest) bool {
 	return true
 }
 
-// ScorePassAccount scores [0,100] -> ""|"soft"|"deep"; shared-subnet is capped <=25 and never triggers alone.
+// ScorePassAccount computes a passive abuse heuristic in [0,100] -> ""|"soft"|"deep".
+// Client-supplied headers (User-Agent, session IDs) and message tool-call structure are
+// unauthenticated passive observations, not proof of identity. Shared-subnet points are
+// capped at <=25 and never trigger alone; the -20 coding-agent discount is restricted to
+// high-cache, monotonic, multi-tool traffic with low subnet and UA churn. The scorer only
+// escalates pacing tiers and never revokes accounts.
 func ScorePassAccount(sig storage.PassAccountTelemetrySignals, cfg config.PassAbuseScoringConfig) (int, string) {
 	if sig.RequestCount <= 0 {
 		return 0, ""
@@ -184,7 +297,7 @@ func ScorePassAccount(sig storage.PassAccountTelemetrySignals, cfg config.PassAb
 		return subnetPts, ""
 	}
 	score := subnetPts + nonSubnet
-	if sig.ToolLoopCount >= 2 && sig.MonotonicGrowthRatio >= 0.5 && sig.AvgCacheRatioBps >= 3000 {
+	if sig.AvgCacheRatioBps >= 5000 && sig.ToolLoopCount >= 3 && sig.MonotonicGrowthRatio >= 0.5 && sig.DistinctSubnets <= 2 && sig.DistinctUAFamilies <= 2 {
 		score -= 20
 	}
 	score = min(max(score, 0), 100)
@@ -197,8 +310,57 @@ func ScorePassAccount(sig storage.PassAccountTelemetrySignals, cfg config.PassAb
 	return score, ""
 }
 
+func (s *Server) allowPassTelemetryRecord(accountID, subnetHash, asn, uaFamily string, now time.Time) bool {
+	s.passTelemetryThrottleMu.Lock()
+	defer s.passTelemetryThrottleMu.Unlock()
+	if s.passTelemetryThrottle == nil {
+		s.passTelemetryThrottle = make(map[string]passTelemetrySampleState)
+	}
+	prev, ok := s.passTelemetryThrottle[accountID]
+	if ok && prev.subnetHash == subnetHash && prev.asn == asn && prev.uaFamily == uaFamily {
+		elapsed := now.Sub(prev.lastRecorded)
+		if elapsed >= 0 && elapsed < passTelemetryThrottleInterval {
+			return false
+		}
+	}
+	if !ok && len(s.passTelemetryThrottle) >= passTelemetryThrottleMax {
+		for k, st := range s.passTelemetryThrottle {
+			if now.Sub(st.lastRecorded) > passTelemetryThrottleTTL {
+				delete(s.passTelemetryThrottle, k)
+			}
+		}
+		if len(s.passTelemetryThrottle) >= passTelemetryThrottleMax {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, st := range s.passTelemetryThrottle {
+				if first || st.lastRecorded.Before(oldestTime) {
+					oldestKey, oldestTime, first = k, st.lastRecorded, false
+				}
+			}
+			if !first {
+				delete(s.passTelemetryThrottle, oldestKey)
+			}
+		}
+	}
+	s.passTelemetryThrottle[accountID] = passTelemetrySampleState{
+		lastRecorded: now,
+		subnetHash:   subnetHash,
+		asn:          asn,
+		uaFamily:     uaFamily,
+	}
+	return true
+}
+
 func (s *Server) recordPassClientTelemetryAsync(row storage.PassClientTelemetryRow) {
-	if s == nil || !s.cfg.RouterBackend.PassAbuseScoring.Enabled || row.SubnetHash == "" || s.passTelemetrySem == nil {
+	if s == nil || !s.cfg.RouterBackend.PassAbuseScoring.Enabled || s.passTelemetrySem == nil {
+		return
+	}
+	row.AccountID = strings.TrimSpace(row.AccountID)
+	row.SubnetHash = strings.TrimSpace(row.SubnetHash)
+	row.ASN = strings.TrimSpace(row.ASN)
+	row.UAFamily = strings.TrimSpace(row.UAFamily)
+	if row.AccountID == "" || row.TimestampMs <= 0 {
 		return
 	}
 	tw, ok := s.store.(passTelemetryWriter)
@@ -208,6 +370,10 @@ func (s *Server) recordPassClientTelemetryAsync(row storage.PassClientTelemetryR
 	select {
 	case s.passTelemetrySem <- struct{}{}:
 	default:
+		return
+	}
+	if !s.allowPassTelemetryRecord(row.AccountID, row.SubnetHash, row.ASN, row.UAFamily, time.UnixMilli(row.TimestampMs).UTC()) {
+		<-s.passTelemetrySem
 		return
 	}
 	go func() {
@@ -247,27 +413,38 @@ func (s *Server) startPassAbuseScorer() {
 	if s == nil || !s.cfg.RouterBackend.PassAbuseScoring.Enabled {
 		return
 	}
-	s.passAbuseMu.Lock()
-	if s.passAbuseStop != nil {
+	for {
+		s.passAbuseMu.Lock()
+		if s.passAbuseStop != nil {
+			s.passAbuseMu.Unlock()
+			return
+		}
+		if s.passAbuseStopping != nil {
+			stopping := s.passAbuseStopping
+			s.passAbuseMu.Unlock()
+			<-stopping
+			continue
+		}
+		stop := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		s.passAbuseStop, s.passAbuseCancel = stop, cancel
+		s.passAbuseWG.Add(1)
 		s.passAbuseMu.Unlock()
+		go func(stop <-chan struct{}, ctx context.Context, d time.Duration) {
+			defer s.passAbuseWG.Done()
+			t := time.NewTicker(d)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					s.runPassAbuseScoreTick(ctx)
+				case <-stop:
+					return
+				}
+			}
+		}(stop, ctx, s.cfg.RouterBackend.PassAbuseScoring.EffectiveInterval())
 		return
 	}
-	stop := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
-	s.passAbuseStop, s.passAbuseCancel = stop, cancel
-	s.passAbuseMu.Unlock()
-	go func(stop <-chan struct{}, ctx context.Context, d time.Duration) {
-		t := time.NewTicker(d)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				s.runPassAbuseScoreTick(ctx)
-			case <-stop:
-				return
-			}
-		}
-	}(stop, ctx, s.cfg.RouterBackend.PassAbuseScoring.EffectiveInterval())
 }
 
 func (s *Server) stopPassAbuseScorer() {
@@ -275,15 +452,30 @@ func (s *Server) stopPassAbuseScorer() {
 		return
 	}
 	s.passAbuseMu.Lock()
-	defer s.passAbuseMu.Unlock()
-	if s.passAbuseCancel != nil {
-		s.passAbuseCancel()
-		s.passAbuseCancel = nil
+	cancel := s.passAbuseCancel
+	stop := s.passAbuseStop
+	if stop == nil {
+		stopping := s.passAbuseStopping
+		s.passAbuseMu.Unlock()
+		if stopping != nil {
+			<-stopping
+		}
+		return
 	}
-	if s.passAbuseStop != nil {
-		close(s.passAbuseStop)
-		s.passAbuseStop = nil
+	stopping := make(chan struct{})
+	s.passAbuseStopping = stopping
+	s.passAbuseCancel = nil
+	s.passAbuseStop = nil
+	s.passAbuseMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
+	close(stop)
+	s.passAbuseWG.Wait()
+	s.passAbuseMu.Lock()
+	s.passAbuseStopping = nil
+	close(stopping)
+	s.passAbuseMu.Unlock()
 }
 
 // runPassAbuseScoreTick escalates to /internal/plans/pass/pace (NEVER revokes).
@@ -291,6 +483,13 @@ func (s *Server) runPassAbuseScoreTick(ctx context.Context) int {
 	if s == nil || !s.cfg.RouterBackend.PassAbuseScoring.Enabled {
 		return 0
 	}
+	leave, ok := s.EnterBackgroundWriter()
+	if !ok {
+		return 0
+	}
+	defer leave()
+	tickCtx, cancel := context.WithTimeout(ctx, passTelemetryTickTimeout)
+	defer cancel()
 	r, ok := s.readStore().(passTelemetryReader)
 	if !ok {
 		if r, ok = s.store.(passTelemetryReader); !ok {
@@ -298,17 +497,21 @@ func (s *Server) runPassAbuseScoreTick(ctx context.Context) int {
 		}
 	}
 	now := s.now().UTC()
-	sigs, err := r.QueryPassTelemetryWindow(ctx, now.Add(-passTelemetryWindow).UnixMilli(), now.UnixMilli(), passTelemetryMaxAccountsTick)
+	sigs, err := r.QueryPassTelemetryWindow(tickCtx, now.Add(-passTelemetryWindow).UnixMilli(), now.UnixMilli(), passTelemetryMaxAccountsTick)
 	if err != nil {
 		slog.Warn("pass abuse scorer query failed", "error", err)
 		return 0
 	}
 	n := 0
 	for _, sig := range sigs {
-		if ctx.Err() != nil {
+		if tickCtx.Err() != nil {
 			return n
 		}
-		if _, tier := ScorePassAccount(sig, s.cfg.RouterBackend.PassAbuseScoring); tier != "" && s.postPassPaceTier(ctx, sig.AccountID, tier) == nil {
+		if _, tier := ScorePassAccount(sig, s.cfg.RouterBackend.PassAbuseScoring); tier != "" {
+			if err := s.postPassPaceTier(tickCtx, sig.AccountID, tier); err != nil {
+				slog.Warn("pass abuse pace post failed", "account_id", sig.AccountID, "tier", tier, "error", err)
+				continue
+			}
 			n++
 		}
 	}

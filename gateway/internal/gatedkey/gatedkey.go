@@ -110,6 +110,11 @@ var allowedRoles = map[string]bool{"system": true, "developer": true, "user": tr
 // developer, user or assistant role. A body that is not a JSON object returns "" and is left
 // to the normal request checks, which refuse it.
 func BodyRefusal(body []byte) string {
+	// Counted before anything is decoded, so a body of very many small
+	// messages costs no memory.
+	if messageCount(body) > MaxMessages {
+		return "Gated requests may send at most 512 messages"
+	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
 		return ""
@@ -190,6 +195,44 @@ func BodyRefusal(body []byte) string {
 		}
 	}
 	return ""
+}
+
+// MaxMessages is the most messages a gated body may hold (the child-safety
+// gate's MaxTurns). BodyRefusal counts them before decoding the body.
+const MaxMessages = 512
+
+// messageCount counts the objects directly inside an array directly inside
+// the top-level object (in an allowed body, the messages) by one pass over
+// the bytes, outside strings, without decoding them.
+func messageCount(body []byte) int {
+	n := 0
+	in, esc := false, false
+	var stack []byte
+	for _, b := range body {
+		switch {
+		case esc:
+			esc = false
+		case in:
+			switch b {
+			case '\\':
+				esc = true
+			case '"':
+				in = false
+			}
+		case b == '"':
+			in = true
+		case b == '{' || b == '[':
+			if b == '{' && len(stack) == 2 && stack[0] == '{' && stack[1] == '[' {
+				n++
+			}
+			stack = append(stack, b)
+		case b == '}' || b == ']':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	return n
 }
 
 // hasDuplicateKeys reports whether any JSON object in body repeats a key

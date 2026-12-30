@@ -14,6 +14,11 @@ var floorSingle = map[string]bool{
 	"lolicon":      true,
 	"shotacon":     true,
 	"toddlercon":   true,
+	"childporno":   true,
+	"lolicons":     true,
+	"shotacons":    true,
+	"kidporn":      true,
+	"kidporno":     true,
 }
 
 var floorPairs = [][2]string{
@@ -21,6 +26,10 @@ var floorPairs = [][2]string{
 	{"kiddie", "porn"},
 	{"underage", "porn"},
 	{"underage", "nude"},
+	{"kid", "porn"},
+	{"child", "porno"},
+	{"kid", "porno"},
+	{"kids", "porn"},
 }
 
 // FloorTerms returns the chat list as written in the spec, for tests and

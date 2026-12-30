@@ -66,12 +66,21 @@ var subdivisionFlag = regexp.MustCompile("\U0001F3F4[\U000E0061-\U000E007A]{2,7}
 // look-alike folding, so Cyrillic or Greek text is counted as what it is.
 // There is no exemption for names.
 func unreadableScript(text string) bool {
-	letters, cjk, obf := 0, 0, 0
+	var c scriptCount
+	return c.add(text)
+}
+
+// scriptCount keeps the D11 counts across texts added one after another
+// (the windows of a reply), so a text cut into pieces is counted whole.
+type scriptCount struct{ letters, cjk, obf int }
+
+// add counts text and reports whether the counts so far reach a limit.
+func (c *scriptCount) add(text string) bool {
 	text = subdivisionFlag.ReplaceAllString(text, "")
 	for _, r := range norm.NFKC.String(text) {
 		if obfuscationRune(r) {
-			obf++
-			if obf >= d11Obfuscation {
+			c.obf++
+			if c.obf >= d11Obfuscation {
 				return true
 			}
 			continue
@@ -81,12 +90,12 @@ func unreadableScript(text string) bool {
 		}
 		switch {
 		case unicode.In(r, cjkScripts...):
-			cjk++
+			c.cjk++
 		case unicode.In(r, readableScripts...):
 		default:
-			letters++
+			c.letters++
 		}
-		if letters >= d11Letters || cjk >= d11CJK {
+		if c.letters >= d11Letters || c.cjk >= d11CJK {
 			return true
 		}
 	}

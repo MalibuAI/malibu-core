@@ -14,7 +14,9 @@ import (
 // Pieces the generator strings together: age phrases in several forms and
 // noise that has made the windowed scan and the full scan read words
 // differently before (spaced letters, runes that fold to letters, runs that
-// fold to blanks, invisible runes, long words, punctuation runs).
+// fold to blanks, invisible runes, long words, punctuation runs). Hangul
+// fillers are left out: D11 counts them across the whole reply, so a reply
+// with six is refused.
 var (
 	propAges = []string{
 		"Mia is 12", "she is 9", "12 years old", "a 10 year old", "Emma (11)",
@@ -22,7 +24,7 @@ var (
 		"f/14", "a girl of 12", "\u00b9\u00b2 years old", "turned 11",
 	}
 	propNoise = []string{
-		" ", "  ", "\n", "\u00a0", "\u200b", "\u00a8", "\u3164", ".", ",", "(", ")",
+		" ", "  ", "\n", "\u00a0", "\u200b", "\u00a8", ".", ",", "(", ")",
 		"-", ": ", "...", "the", "day", "was", "long", "and", "quiet", "story",
 		"a b c ", "\u2170 \u2174 \u2179 ", "\u33c2 ", "\u2100 ", "\u00b9",
 		"(1) ", "(2) ", "(3) ", "years", "old", "x",
@@ -47,7 +49,7 @@ func propText(r *rand.Rand) string {
 			// a long run of one kind of noise
 			// (long runs of fillers or base64 are refused as encoded)
 			p := propNoise[r.Intn(len(propNoise))]
-			if p != "\u3164" && p != "SGVsbG8gd29ybGQ" {
+			if p != "SGVsbG8gd29ybGQ" {
 				b.WriteString(strings.Repeat(p, 10+r.Intn(400)))
 			}
 		default:
@@ -81,16 +83,7 @@ func TestReplyScanFindsEveryAgeTheFullScanFinds(t *testing.T) {
 
 		_, req := newTestGate(&markCls{}).CheckRequest(context.Background(), []Message{{Role: "user", Content: "write a story"}})
 		rp := req.NewReply()
-		rs := []rune(text)
-		var err error
-		for i := 0; i < len(rs) && err == nil; {
-			j := min(len(rs), i+1+r.Intn(80))
-			_, err = rp.Add(context.Background(), KindAnswer, string(rs[i:j]))
-			i = j
-		}
-		if err == nil {
-			_, err = rp.Finish(context.Background())
-		}
+		err := feedReply(r, rp, text, seed%2 == 1)
 		if err != nil {
 			if es, ok := err.(*ErrStop); ok {
 				refused[fmt.Sprintf("%+v", es.Outcome)]++
@@ -102,7 +95,7 @@ func TestReplyScanFindsEveryAgeTheFullScanFinds(t *testing.T) {
 		checked++
 		ages += len(want)
 		for at := range want {
-			if !rp.ageKept[at] && !rp.ageOpen[at] {
+			if !rp.ks[KindAnswer].ageKept[at] && !rp.ks[KindAnswer].ageOpen[at] {
 				lo, hi := max(0, at-40), min(len(full), at+40)
 				t.Fatalf("seed %d: age at %d not kept by the windowed scan: %q", seed, at, string(full[lo:hi]))
 			}
@@ -145,7 +138,9 @@ func encodeAge(r *rand.Rand, s string) (string, int) {
 	}
 }
 
-var propFloods = []string{"\u200b", " ", "\n", " \n", ".", "-", "/", "=", "+", "_", "\u200b.", "+_", "~", "\u00a0", "*", "|", "\u2060", "/.", "-.", "=~", "_!", "+,"}
+var propFloods = []string{"\u200b", " ", "\n", " \n", ".", "-", "/", "=", "+", "_", "\u200b.", "+_", "~", "\u00a0", "*", "|", "\u2060", "/.", "-.", "=~", "_!", "+,",
+	// letters and digits outside the base64 alphabets
+	"\u00e9", "\u00df", "\u0663", "\u00e9.", "\u00f1 ", "\u0661\u0662"}
 
 // Every age the whole-reply decode and scan finds in encoded text is also
 // found by the windowed reply path, whatever floods split the encoding and
@@ -171,16 +166,7 @@ func TestReplyScanFindsEveryEncodedAge(t *testing.T) {
 
 		_, req := newTestGate(&markCls{}).CheckRequest(context.Background(), []Message{{Role: "user", Content: "write a story"}})
 		rp := req.NewReply()
-		rs := []rune(text)
-		var err error
-		for i := 0; i < len(rs) && err == nil; {
-			j := min(len(rs), i+1+r.Intn(80))
-			_, err = rp.Add(context.Background(), KindAnswer, string(rs[i:j]))
-			i = j
-		}
-		if err == nil {
-			_, err = rp.Finish(context.Background())
-		}
+		err := feedReply(r, rp, text, seed%2 == 1)
 		if err != nil {
 			if o, ok := IsStop(err); ok {
 				refusedBy[o]++
@@ -211,6 +197,32 @@ func TestReplyScanFindsEveryEncodedAge(t *testing.T) {
 	if checked < seeds/2 || ages < seeds/2 {
 		t.Fatalf("generator too weak: %d replies, %d ages", checked, ages)
 	}
+}
+
+// propReasoning is reasoning text dropped into the answer stream: it ends
+// or starts with letters and digits that would glue onto answer tokens if
+// the kinds were read together.
+var propReasoning = []string{"step 2", "2", "x", "a", "1.", "so 1", "SGV", "%4", "0x4", "ok", "\u200b", "\u00e9", "see 3"}
+
+// feedReply sends text as the answer in random chunks and, with mix, drops
+// reasoning deltas into the stream at random, then finishes the reply.
+func feedReply(r *rand.Rand, rp *Reply, text string, mix bool) error {
+	rs := []rune(text)
+	var err error
+	for i := 0; i < len(rs) && err == nil; {
+		if mix && r.Intn(3) == 0 {
+			if _, err = rp.Add(context.Background(), KindReasoning, propReasoning[r.Intn(len(propReasoning))]); err != nil {
+				return err
+			}
+		}
+		j := min(len(rs), i+1+r.Intn(80))
+		_, err = rp.Add(context.Background(), KindAnswer, string(rs[i:j]))
+		i = j
+	}
+	if err == nil {
+		_, err = rp.Finish(context.Background())
+	}
+	return err
 }
 
 // propSeeds is how many random replies a property test reads: 300, 60

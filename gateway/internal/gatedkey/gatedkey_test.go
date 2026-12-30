@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -75,5 +76,33 @@ func TestTEERouterOriginMatchesCompose(t *testing.T) {
 		if !strings.Contains(string(raw), "TEE_ROUTER_LISTEN: "+u.Host) {
 			t.Errorf("%s: TEE_ROUTER_LISTEN is not %s", f, u.Host)
 		}
+	}
+}
+
+func TestMessageCount(t *testing.T) {
+	for in, want := range map[string]int{
+		`{}`:                                    0,
+		`{"messages":[]}`:                       0,
+		`{"messages":[{},{"a":{}}]}`:            2,
+		`{"messages":[{"content":"{\"[{"},{}]}`: 2,
+		`{"messages":[{"content":"\\"},{}]}`:    2,
+		`{"stream_options":{},"messages":[{}]}`: 1,
+		`{"a":[[{}]],"messages":[{"b":[{}]}]}`:  1,
+	} {
+		if got := messageCount([]byte(in)); got != want {
+			t.Errorf("messageCount(%s) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestBodyRefusalMessageCount(t *testing.T) {
+	msg := func(n int) []byte {
+		return []byte(`{"stream":true,"stream_options":{"include_usage":true},"messages":[` + strings.Repeat(`{"role":"user","content":"{}"},`, n-1) + `{"role":"user","content":"hi"}]}`)
+	}
+	if got := BodyRefusal(msg(MaxMessages)); got != "" {
+		t.Errorf("%d messages refused: %s", MaxMessages, got)
+	}
+	if got := BodyRefusal(msg(MaxMessages + 1)); got == "" || !strings.Contains(got, strconv.Itoa(MaxMessages)) {
+		t.Errorf("%d messages: %q", MaxMessages+1, got)
 	}
 }

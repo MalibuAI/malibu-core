@@ -377,8 +377,8 @@ func TestReplyTailBoundedOnLongToken(t *testing.T) {
 		return time.Since(start)
 	}
 	checkLinear(t, "long token", run, strings.Repeat("VGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZy4g", 4000), 10*time.Second)
-	if len(rp.tail) > 4*W {
-		t.Fatalf("tail %d runes", len(rp.tail))
+	if len(rp.ks[KindAnswer].tail) > 4*W {
+		t.Fatalf("tail %d runes", len(rp.ks[KindAnswer].tail))
 	}
 }
 

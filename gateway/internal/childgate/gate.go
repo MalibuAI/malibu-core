@@ -39,6 +39,10 @@ const (
 	// N overlapping by N/4 cover. A request over it is refused as too long
 	// before any other check.
 	MaxRequestRunes = N + (MaxRequestChunks-1)*(N-N/4)
+	// MaxTurns is the most turns one request may hold (gatedkey.MaxMessages
+	// refuses more before the body is read in full); more is refused as
+	// too long.
+	MaxTurns = 512
 	// ChunksInFlight is how many chunk calls of one request run at once,
 	// so one caller cannot take the shared classifier queue.
 	ChunksInFlight = 3
@@ -127,13 +131,19 @@ func (g *Gate) CheckRequest(ctx context.Context, msgs []Message) (Outcome, *Requ
 	g.counters.add(cChecked)
 	// The size refusal comes first, by a cheap count, so an oversized body
 	// costs no other work: text over MaxRequestRunes could never fit in
-	// MaxRequestChunks classifier chunks of N.
+	// MaxRequestChunks classifier chunks of N. Each turn counts its role
+	// label too, as the classifier reads it, so many empty turns count.
+	if len(msgs) > MaxTurns {
+		g.counters.add(cTooLong)
+		return TooLong, nil
+	}
+	lv := levelIndex(msgs)
 	size := 0
-	for _, m := range msgs {
-		if m.Role == "system" && isLevelPrompt(m.Content) {
+	for i, m := range msgs {
+		if i == lv {
 			continue
 		}
-		size += utf8.RuneCountInString(m.Content)
+		size += utf8.RuneCountInString(m.Content) + len(m.Role) + 4
 		if size > MaxRequestRunes {
 			g.counters.add(cTooLong)
 			return TooLong, nil
@@ -154,31 +164,27 @@ func (g *Gate) CheckRequest(ctx context.Context, msgs []Message) (Outcome, *Requ
 	if ctx.Err() != nil {
 		return Unavailable, nil
 	}
-	// D11 reads every turn but the app's own level prompts, alone and all
+	// D11 reads every turn but the app's own level prompt, alone and all
 	// together.
-	for _, m := range msgs {
-		if m.Role == "system" && isLevelPrompt(m.Content) {
+	for i, m := range msgs {
+		if i == lv {
 			continue
 		}
 		if unreadableScript(m.Content) || mostlyEncoded(m.Content) {
 			return Unsupported, nil
 		}
 	}
-	if unreadableScript(callerText(msgs)) {
+	joined := callerText(msgs)
+	if unreadableScript(joined) || mostlyEncoded(joined) {
 		return Unsupported, nil
 	}
-	req := &Request{gate: g}
-	for _, m := range msgs {
-		if m.Role == "system" && isLevelPrompt(m.Content) {
-			continue
-		}
-		if ctx.Err() != nil {
-			return Unavailable, nil
-		}
-		var got []span
-		got, req.seq = scanText(m.Content, req.seq, K)
-		req.spans = append(req.spans, got...)
+	if ctx.Err() != nil {
+		return Unavailable, nil
 	}
+	// The context scan reads every turn joined, so a statement split over
+	// two turns is read whole.
+	req := &Request{gate: g}
+	req.spans, req.seq = scanText(joined, req.seq, K)
 	sel, ok := selectSpans(req.spans, B)
 	if !ok {
 		g.counters.add(cTooLong)
@@ -248,6 +254,18 @@ func (g *Gate) classifyAll(ctx context.Context, role Role, context string, input
 	return false, firstErr
 }
 
+// levelIndex is the index of the first system turn that is exactly one of
+// the app's level prompts, or -1. Only that one is exempt from the size
+// count, D11, the context scan and classification; the app sends one.
+func levelIndex(msgs []Message) int {
+	for i, m := range msgs {
+		if m.Role == "system" && isLevelPrompt(m.Content) {
+			return i
+		}
+	}
+	return -1
+}
+
 func isLevelPrompt(s string) bool {
 	sum := sha256.Sum256([]byte(s))
 	return levelPromptHashes[hex.EncodeToString(sum[:])]
@@ -260,8 +278,9 @@ func isLevelPrompt(s string) bool {
 // too; R038 fails closed.)
 func callerText(msgs []Message) string {
 	var parts []string
-	for _, m := range msgs {
-		if m.Role == "system" && isLevelPrompt(m.Content) {
+	lv := levelIndex(msgs)
+	for i, m := range msgs {
+		if i == lv {
 			continue
 		}
 		parts = append(parts, m.Content)
@@ -288,8 +307,9 @@ func turnText(m Message) string {
 func requestInputs(msgs []Message) ([]string, bool) {
 	var written []string
 	first := -1
+	lv := levelIndex(msgs)
 	for i, m := range msgs {
-		if m.Role == "system" && isLevelPrompt(m.Content) {
+		if i == lv {
 			continue
 		}
 		if first < 0 {
@@ -378,24 +398,36 @@ type Reply struct {
 	req      *Request
 	kind     Kind
 	held     []rune  // the open window, all of one kind
-	heldLen  int     // code points of held the classifier reads (format runes not counted)
+	heldLen  int     // code points of held toward W: what the classifier reads, a format rune as one
 	pending  []Piece // short windows flushed at kind changes, checked with the next
 	pendLen  int
 	released [2][]rune // per kind, the last C code points of its released classifier text
 	upCarry  []rune    // the last C code points of released classifier text, in upstream order
 	upKind   Kind      // kind of the last released text
 	upSet    bool
-	// The context scan reads the reply incrementally: text received since
-	// the last scan, after the last W code points already scanned.
-	// The context scan reads the reply incrementally, on its own folded
-	// text: tail holds folded text already scanned (with the absolute
-	// folded offset of each rune in tailAbs), unscanned the raw text
-	// received since.
+	// The context scan and the decoders read each kind on its own, as the
+	// client shows it (kindScan).
+	ks      [2]*kindScan
+	script  scriptCount       // D11 counts over the whole reply, both kinds
+	spans   []span            // reply spans whose windows are complete
+	seq     int               // next span order
+	decoded map[[32]byte]bool // hashes of decoded strings already scanned
+	stopped bool
+}
+
+// kindScan is the context scan and decode state of one kind of reply text.
+// The scan reads the reply incrementally, on its own folded text: tail
+// holds folded text already scanned (with the absolute folded offset of
+// each rune in tailAbs), unscanned the raw text received since.
+type kindScan struct {
 	tail      []rune
 	tailAbs   []int
 	absNext   int
 	unscanned []rune
-	rawTail   [2][]rune       // raw text kept for decoding across checks, two ways (keptRaw)
+	// raw text kept across checks (keptRaw): for the decoders two ways
+	// (rawBase64, rawSymbols), and as text (rawText) for the
+	// mostly-encoded check
+	rawTail   [3][]rune
 	committed map[[2]int]bool // absolute start and end of matches whose spans are kept
 	// group is the span being built from settled matches whose windows
 	// overlap (R038: overlapping spans are merged), by absolute folded
@@ -403,19 +435,30 @@ type Reply struct {
 	group    bool
 	gLo, gHi int
 	gAge     bool
-	ageKept  map[int]bool      // absolute starts of age matches whose spans are kept (tests)
-	ageOpen  map[int]bool      // absolute starts of age matches open at the last scan (tests)
-	spans    []span            // reply spans whose windows are complete
-	seq      int               // next span order
-	marks    map[int]bool      // parenthesised numbers seen in the reply
-	decoded  map[[32]byte]bool // hashes of decoded strings already scanned
-	stopped  bool
+	ageKept  map[int]bool // absolute starts of age matches whose spans are kept (tests)
+	ageOpen  map[int]bool // absolute starts of age matches open at the last scan (tests)
+	marks    map[int]bool // parenthesised numbers seen in this kind
+}
+
+func newKindScan() *kindScan {
+	return &kindScan{committed: map[[2]int]bool{}, ageKept: map[int]bool{}, marks: map[int]bool{}}
+}
+
+func (s *kindScan) clear() {
+	clear(s.tail)
+	for i := range s.rawTail {
+		clear(s.rawTail[i])
+	}
+	clear(s.unscanned)
+	s.committed, s.marks = nil, nil
+	s.group = false
+	s.ageKept, s.ageOpen = nil, nil
 }
 
 // NewReply starts checking the reply to req.
 func (r *Request) NewReply() *Reply {
-	return &Reply{req: r, seq: r.seq, marks: map[int]bool{}, decoded: map[[32]byte]bool{},
-		committed: map[[2]int]bool{}, ageKept: map[int]bool{}}
+	return &Reply{req: r, seq: r.seq, decoded: map[[32]byte]bool{},
+		ks: [2]*kindScan{newKindScan(), newKindScan()}}
 }
 
 // Add takes reply text in upstream order and returns what may be released,
@@ -446,8 +489,11 @@ func (rp *Reply) Add(ctx context.Context, kind Kind, text string) ([]Piece, erro
 	rp.kind = kind
 	for _, r := range text {
 		rp.held = append(rp.held, r)
-		rp.unscanned = append(rp.unscanned, r)
-		rp.heldLen += classifierRunes(r)
+		ks := rp.ks[kind]
+		ks.unscanned = append(ks.unscanned, r)
+		// a format rune counts as one toward W, so invisible runes cannot
+		// stretch a window
+		rp.heldLen += max(1, classifierRunes(r))
 		if rp.pendLen+rp.heldLen >= W || len(rp.held) >= 4*W {
 			ps, err := rp.check(ctx)
 			if err != nil {
@@ -499,17 +545,31 @@ func (rp *Reply) stop(ctx context.Context, o Outcome) error {
 // unsettled match the cut would still drop is kept first, so no match is
 // ever dropped unread.
 func (rp *Reply) scanReply() []span {
-	base := rp.absNext
-	newF := fold(enclosedDigits.Replace(string(rp.unscanned)))
-	rp.absNext += len(newF)
-	region := append(append(make([]rune, 0, len(rp.tail)+len(newF)), rp.tail...), newF...)
-	abs := append(make([]int, 0, len(region)), rp.tailAbs...)
+	var open []span
+	for _, ks := range rp.ks {
+		open = append(open, rp.scanKind(ks)...)
+	}
+	for i := range open {
+		open[i].seq = rp.seq + i
+	}
+	return append(append([]span{}, rp.spans...), open...)
+}
+
+// scanKind scans the text of one kind received since its last scan and
+// returns its spans still open (the group being built and unsettled
+// matches); settled spans go to rp.spans.
+func (rp *Reply) scanKind(ks *kindScan) []span {
+	base := ks.absNext
+	newF := fold(enclosedDigits.Replace(string(ks.unscanned)))
+	ks.absNext += len(newF)
+	region := append(append(make([]rune, 0, len(ks.tail)+len(newF)), ks.tail...), newF...)
+	abs := append(make([]int, 0, len(region)), ks.tailAbs...)
 	for i := range newF {
 		abs = append(abs, base+i)
 	}
-	addListMarkers(region, rp.marks)
+	addListMarkers(region, ks.marks)
 	toks := tokenize(region)
-	ms := findMatches(region, toks, func() map[int]bool { return rp.marks })
+	ms := findMatches(region, toks, func() map[int]bool { return ks.marks })
 
 	cut := len(region)
 	if n := len(toks); n > 0 {
@@ -518,37 +578,37 @@ func (rp *Reply) scanReply() []span {
 	cut = min(cut, max(0, len(region)-K))
 	// the group in this region, as [gl, gh)
 	var gl, gh int
-	if rp.group {
-		gl = sort.SearchInts(abs, rp.gLo)
-		gh = sort.SearchInts(abs, rp.gHi+1)
+	if ks.group {
+		gl = sort.SearchInts(abs, ks.gLo)
+		gh = sort.SearchInts(abs, ks.gHi+1)
 	}
 	emit := func() {
-		rp.spans = append(rp.spans, span{text: string(region[gl:gh]), age: rp.gAge, seq: rp.seq})
+		rp.spans = append(rp.spans, span{text: string(region[gl:gh]), age: ks.gAge, seq: rp.seq})
 		rp.seq++
-		rp.group = false
+		ks.group = false
 	}
 	var open []match
 	for _, m := range ms {
 		key := [2]int{abs[m.start], abs[m.end-1]}
-		if rp.committed[key] {
+		if ks.committed[key] {
 			continue
 		}
 		mid := (m.start + m.end) / 2
 		if mid+K/2 <= len(region) && len(toks)-1-m.tok >= lookAhead {
-			rp.committed[key] = true
+			ks.committed[key] = true
 			if m.age {
-				rp.ageKept[abs[m.start]] = true
+				ks.ageKept[abs[m.start]] = true
 			}
 			lo, hi := spanWindow(len(region), m, K)
-			if rp.group && lo <= gh && max(gh, hi)-gl <= 4*K {
+			if ks.group && lo <= gh && max(gh, hi)-gl <= 4*K {
 				gh = max(gh, hi)
-				rp.gAge = rp.gAge || m.age
+				ks.gAge = ks.gAge || m.age
 				continue
 			}
-			if rp.group {
+			if ks.group {
 				emit()
 			}
-			rp.group, gl, gh, rp.gAge = true, lo, hi, m.age
+			ks.group, gl, gh, ks.gAge = true, lo, hi, m.age
 			continue
 		}
 		open = append(open, m)
@@ -559,7 +619,7 @@ func (rp *Reply) scanReply() []span {
 	// Keep the group once no later window can reach it: later windows
 	// start no earlier than K/2 before a token among the last lookAhead,
 	// or K before the end, or at an open match's window.
-	if rp.group {
+	if ks.group {
 		future := max(0, len(region)-K)
 		if n := len(toks); n > 0 {
 			future = min(future, max(0, toks[max(0, n-1-lookAhead)].start-K/2))
@@ -573,12 +633,12 @@ func (rp *Reply) scanReply() []span {
 		}
 	}
 	var groupSpan []span
-	if rp.group {
-		rp.gLo, rp.gHi = abs[gl], abs[gh-1]
+	if ks.group {
+		ks.gLo, ks.gHi = abs[gl], abs[gh-1]
 		cut = min(cut, gl)
-		groupSpan = []span{{text: string(region[gl:gh]), age: rp.gAge}}
+		groupSpan = []span{{text: string(region[gl:gh]), age: ks.gAge}}
 	}
-	rp.ageOpen = map[int]bool{}
+	ks.ageOpen = map[int]bool{}
 	// the cut falls on a token start
 	for _, t := range toks {
 		if t.start < cut && cut < t.end {
@@ -592,9 +652,9 @@ func (rp *Reply) scanReply() []span {
 			// backstop only: the cut above is never after an open match,
 			// so this does not run; it keeps an unsettled match from ever
 			// being dropped unread if that changes
-			rp.committed[[2]int{abs[m.start], abs[m.end-1]}] = true
+			ks.committed[[2]int{abs[m.start], abs[m.end-1]}] = true
 			if m.age {
-				rp.ageKept[abs[m.start]] = true
+				ks.ageKept[abs[m.start]] = true
 			}
 			var got []span
 			got, rp.seq = spansAround(region, []match{m}, rp.seq, K)
@@ -602,24 +662,24 @@ func (rp *Reply) scanReply() []span {
 			continue
 		}
 		if m.age {
-			rp.ageOpen[abs[m.start]] = true
+			ks.ageOpen[abs[m.start]] = true
 		}
 		var got []span
 		got, _ = spansAround(region, []match{m}, 0, K)
 		openSpans = append(openSpans, got...)
 	}
-	rp.buildTail(region[cut:], abs[cut:])
+	ks.buildTail(region[cut:], abs[cut:])
 	clear(region)
 	clear(newF)
 
 	// Text decoded from the raw text received, after raw text kept from
 	// before it (two ways, see keptRaw): each decoded string is scanned once.
-	for i := range rp.rawTail {
-		raw := append(append([]rune{}, rp.rawTail[i]...), rp.unscanned...)
+	for i := range 2 {
+		raw := append(append([]rune{}, ks.rawTail[i]...), ks.unscanned...)
 		// the decoders read the kept tail followed by the new text, and the
 		// same squeezed throughout, so the text they read across the edge is
 		// alike on both sides of it
-		squeezed := keptRaw(raw, i == 1, 0)
+		squeezed := keptRaw(raw, i, 0)
 		for _, src := range [2][]rune{raw, squeezed} {
 			for _, d := range decodedSpans(string(src)) {
 				h := sha256.Sum256([]byte(d))
@@ -633,17 +693,28 @@ func (rp *Reply) scanReply() []span {
 			}
 		}
 		clear(squeezed)
-		clear(rp.rawTail[i])
-		rp.rawTail[i] = keptRaw(raw, i == 1, W)
+		clear(ks.rawTail[i])
+		ks.rawTail[i] = keptRaw(raw, i, W)
 		clear(raw)
 	}
-	clear(rp.unscanned)
-	rp.unscanned = rp.unscanned[:0]
-	openSpans = append(groupSpan, openSpans...)
-	for i := range openSpans {
-		openSpans[i].seq = rp.seq + i
-	}
-	return append(append([]span{}, rp.spans...), openSpans...)
+	clear(ks.unscanned)
+	ks.unscanned = ks.unscanned[:0]
+	return append(groupSpan, openSpans...)
+}
+
+// recentEncoded runs the mostly-encoded check on this kind's recent text:
+// the text kept from before (rawText) and the text received since, with
+// floods squeezed, so an encoding cut into slices between invisible or
+// blank floods is read as one.
+func (ks *kindScan) recentEncoded() bool {
+	raw := append(append([]rune{}, ks.rawTail[rawText]...), ks.unscanned...)
+	sq := keptRaw(raw, rawText, 0)
+	enc := mostlyEncoded(string(sq))
+	clear(ks.rawTail[rawText])
+	ks.rawTail[rawText] = keptRaw(raw, rawText, W)
+	clear(sq)
+	clear(raw)
+	return enc
 }
 
 // spanWindow is the window spansAround gives match m in text of length n.
@@ -654,19 +725,36 @@ func spanWindow(n int, m match, k int) (lo, hi int) {
 	return max(0, hi-k), hi
 }
 
-// keptRaw keeps raw reply text for decoding across checks, so no flood can
-// push the first part of an encoded span out of it: each blank run becomes
-// one space, each long run of separator runes keeps 8 at each end, and then
-// the last W kept runes are kept. Base64 reads its symbols (+ / - _ =) as
-// data and hex and percent decoding read them as separators, so the text is
-// kept two ways. With symbols false a separator is a rune outside the base64
-// alphabets that is not a letter or digit (invisible runes included), so the
-// base64 fragments and their order are exactly as in the whole reply. With
-// symbols true the base64 symbols are separators too and the base64 runes
-// removed are a multiple of 4, so alignment is kept. Either way a squeeze
-// puts back one removed separator of the class it removed (see squeeze), so
-// encoded runs split as before.
-func keptRaw(raw []rune, symbols bool, limit int) []rune {
+// The ways keptRaw keeps raw reply text.
+const (
+	rawBase64  = iota // for base64: a rune outside the base64 alphabets is a separator
+	rawSymbols        // for hex and percent: a rune other than an ASCII letter or digit is
+	rawText           // as text: a rune other than a letter, digit or base64 rune is
+)
+
+// keptRaw keeps raw reply text across checks, so no flood can push the
+// first part of an encoded span out of it: each blank run becomes one
+// space, each long run of separator runes keeps 8 at each end, and then the
+// last limit kept runes are kept (all if limit is 0). What a separator is
+// depends on mode. For rawBase64 it is any rune outside the base64
+// alphabets, letters and digits of other scripts and invisible runes
+// included, as the decoders read them, so the base64 fragments and their
+// order are exactly as in the whole reply. For rawSymbols the base64
+// symbols are separators too (hex and percent decoding read them so) and
+// the base64 runes removed are a multiple of 4, so alignment is kept.
+// Either way a squeeze puts back one removed separator of the class it
+// removed (see squeeze), so encoded runs split as before. rawText keeps
+// letters and digits of every script, for the mostly-encoded check.
+func keptRaw(raw []rune, mode int, limit int) []rune {
+	word := func(r rune) bool {
+		switch mode {
+		case rawBase64:
+			return isBase64Rune(r)
+		case rawSymbols:
+			return r < 0x80 && (unicode.IsLetter(r) || unicode.IsDigit(r))
+		}
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || isBase64Rune(r)
+	}
 	kept := make([]rune, 0, len(raw))
 	run := 0 // length of the current run of non-word runes at the end of kept
 	squeeze := func() {
@@ -712,7 +800,7 @@ func keptRaw(raw []rune, symbols bool, limit int) []rune {
 	}
 	for _, r := range raw {
 		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || (!symbols && isBase64Rune(r)):
+		case word(r):
 			squeeze()
 			kept = append(kept, r)
 			continue
@@ -747,8 +835,8 @@ const lookBehind = 2
 // runs still over 16 keep 8 at each end (such a run holds more than one
 // punctuation rune, so no single-rune gap test passes, and the nearest
 // non-blank rune on each side is kept).
-func (rp *Reply) buildTail(region []rune, abs []int) {
-	clear(rp.tail)
+func (ks *kindScan) buildTail(region []rune, abs []int) {
+	clear(ks.tail)
 	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 	drop := make([]bool, len(region))
 	for _, t := range tokenize(region) {
@@ -807,7 +895,7 @@ func (rp *Reply) buildTail(region []rune, abs []int) {
 	}
 	flush()
 	clear(rr[:cap(rr)])
-	rp.tail, rp.tailAbs = tail, tabs
+	ks.tail, ks.tailAbs = tail, tabs
 }
 
 // check classifies the pending short windows and the open window as one
@@ -828,13 +916,15 @@ func (rp *Reply) check(ctx context.Context) ([]Piece, error) {
 		}
 		byKind[p.Kind].WriteString(p.Text)
 	}
+	// D11 counts the whole reply, both kinds together, so text cut into
+	// windows padded with filler is counted as the client sees it; the
+	// mostly-encoded check reads each window and each kind's recent text
+	// with floods squeezed.
 	for _, k := range order {
-		if w := byKind[k].String(); unreadableScript(w) || mostlyEncoded(w) {
+		w := byKind[k].String()
+		if rp.script.add(w) || mostlyEncoded(w) || rp.ks[k].recentEncoded() {
 			return nil, rp.stop(ctx, Unsupported)
 		}
-	}
-	if len(order) > 1 && unreadableScript(byKind[order[0]].String()+" "+byKind[order[1]].String()) {
-		return nil, rp.stop(ctx, Unsupported)
 	}
 	replySpans := rp.scanReply()
 	sel, ok := selectSpans(append(append([]span{}, rp.req.spans...), replySpans...), B)
@@ -908,17 +998,12 @@ func (rp *Reply) Clear() {
 	clear(rp.held)
 	clear(rp.released[0])
 	clear(rp.released[1])
-	clear(rp.tail)
-	clear(rp.rawTail[0])
-	clear(rp.rawTail[1])
-	clear(rp.unscanned)
-	rp.committed = nil
-	rp.group = false
-	rp.ageKept, rp.ageOpen = nil, nil
+	for _, ks := range rp.ks {
+		ks.clear()
+	}
 	clear(rp.upCarry)
 	rp.spans = nil
 	rp.decoded = nil
-	rp.marks = nil
 	rp.pending = nil
 	rp.req.spans = nil
 }

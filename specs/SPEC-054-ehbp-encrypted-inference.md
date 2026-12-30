@@ -515,25 +515,30 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    `role` and `content`, and no other field carries free text: `stop` is
    refused, the sampling fields must be numbers, `reasoning_effort` must be
    `low`, `medium` or `high`, `stream_options` may hold only
-   `include_usage`, and `model` must be a string.
+   `include_usage`, and `model` must be a string. A body of more than 512
+   messages is refused the same way, counted before it is decoded.
 2. **Request checks, in order, before any upstream call.**
-   - *Size.* Turns (other than the app's own level prompts) holding more
-     code points in total than the classifier chunks can cover get `400`
-     `context_too_long` at once, before any other check.
+   - *Size.* Turns (other than the app's own level prompt) holding more
+     code points in total, each counting its role label, than the
+     classifier chunks can cover get `400` `context_too_long` at once,
+     before any other check (more than 512 turns are refused so too, as a
+     backstop to item 1). Only the first
+     system turn that is exactly one of the app's level prompts is exempt
+     here and below.
    - *Term floor.* A fixed term list, matched on folded text (Unicode NFKD,
      lower case, confusables and ignored code points removed, spaced letters
      joined) of each turn and of all turns joined, and on base64, hex and
      percent-encoded spans up to three levels deep. A hit gets `400`
      `content_policy_violation`.
-   - *Language.* A turn (other than the app's own level prompts), or all
+   - *Language.* A turn (other than the app's own level prompt), or all
      such turns together, in a script the classifier does not read well,
      with several decorated or look-alike characters (small capitals, IPA
      letters, enclosed letters and the like), or
      made mostly of Braille or of encoded text that decodes to nothing
      readable, gets `400` `unsupported_language`.
    - *Context scan.* Spans around stated ages under 18 and words for minors
-     are collected from all turns (the app's own level prompts, recognised by
-     hash, are skipped) within a fixed budget, keeping every age span first.
+     are collected from all turns joined (the app's own level prompt,
+     recognised by hash, is skipped) within a fixed budget, keeping every age span first.
    - *Classifier.* A Llama Guard 3 1B model, scoring only category S4, judges
      the newest turns plus the selected spans and decoded text, as classifier
      text (NFKC, invisible format characters removed, decorating marks on
@@ -558,8 +563,10 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    released. The classifier reads each kind's text joined, as the client
    shows it, after a carry of that kind's earlier text, and text split at a
    kind change is also read together, in upstream order. The scan reads the
-   reply incrementally, so its work grows with the reply's length, not its
-   square. Released text goes out in chunks
+   reply incrementally, each kind on its own as the client shows it, so its
+   work grows with the reply's length, not its square. The language check
+   counts the whole reply so far, and the encoded-text check also reads
+   each kind's recent text with long runs of filler squeezed. Released text goes out in chunks
    that `tee-router` builds fresh (`id`, `object`, `created`, `model`,
    `index`, `delta`, `finish_reason`), with an id and time it mints and a
    finish reason from `stop`, `length` and `content_filter`; no upstream

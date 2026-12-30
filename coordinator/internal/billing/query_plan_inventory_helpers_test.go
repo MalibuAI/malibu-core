@@ -42,6 +42,12 @@ type planCase struct {
 	// srcValues gives the SQL of Go values joined into srcText for this
 	// entry only (e.g. a loop variable); planSrcValues holds shared ones.
 	srcValues map[string]string
+	// srcAlso are further source snippets (whitespace-normalised) that must
+	// stay in src, e.g. the column list a srcText value loops over.
+	srcAlso []string
+	// appendSQL is a suffix the code adds at run time (query += ...); it is
+	// planned with sql, and srcAlso must tie its text.
+	appendSQL string
 	// want are substrings the plan must contain (e.g. the intended index).
 	want []string
 	// allowScan lists tables this query may SCAN, with the reason in a
@@ -198,7 +204,12 @@ func assertPlanSources(t *testing.T, cases []planCase) {
 		}
 	}
 	for _, c := range cases {
-		want := normaliseSQL(c.sql)
+		for _, also := range c.srcAlso {
+			if !strings.Contains(bodies[c.src], normaliseSQL(also)) {
+				t.Errorf("%s: %q no longer appears in %s; update the entry", c.name, also, c.src)
+			}
+		}
+		want := normaliseSQL(strings.TrimSuffix(c.sql, c.appendSQL))
 		switch {
 		case c.src == "code":
 		case c.src == "":
@@ -258,7 +269,10 @@ func planResolve(t *testing.T, cases []planCase) []planCase {
 	t.Helper()
 	for i := range cases {
 		c := &cases[i]
-		if c.srcText == "" || c.sql != "" {
+		if c.appendSQL != "" {
+			c.sql += c.appendSQL
+		}
+		if c.srcText == "" || c.sql != c.appendSQL {
 			continue
 		}
 		var b strings.Builder
@@ -280,7 +294,7 @@ func planResolve(t *testing.T, cases []planCase) []planCase {
 			}
 			b.WriteString(v)
 		}
-		c.sql = b.String()
+		c.sql = b.String() + c.appendSQL
 	}
 	return cases
 }

@@ -2029,6 +2029,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	case "plan_slots_busy":
 		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "All Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code,
 			BusyBehavior: normalizeUnlimitedBusyBehavior(env.Error.BusyBehavior), OverflowDeclined: env.Error.OverflowDeclined}
+	case "pass_slots_busy":
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "pass_slots_busy", Message: "Pass concurrent request limit reached; retry shortly.", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_conflict":
 		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_not_found":
@@ -3760,7 +3762,7 @@ func (s *Server) isUpstreamToWSFailoverEligibleWithPolicy(
 	if !spilloverHeaderAllows(r) {
 		return false
 	}
-	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) || s.unlimitedEntitledFor(subject.AccountID, modelCfg.ID) {
+	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) || s.unlimitedEntitledFor(subject.AccountID, modelCfg.ID) || s.passEntitledFor(subject.AccountID, modelCfg.ID) {
 		return false
 	}
 	if requestedPrivacy != privacyModePool || hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
@@ -4255,7 +4257,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	releaseSlot, acctRemaining, slotCode, acquired, slotWaited := s.routerBackend.acquireSlotsWithRemaining(r.Context(), slotModelID, subject.AccountID, accountConc, slotWait)
 	if !acquired && !spillover && !freeAccess && slotCode == "account_concurrency_exceeded" &&
 		subject.AccountID != "" && !strings.HasPrefix(subject.AccountID, "demo:") &&
-		!s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
+		!(s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) && s.passNegativeCached(subject.AccountID, modelCfg.ID)) {
 		if releaseProbe, probeOK := s.unlimitedSlots.tryAcquirePreAdmitProbe(subject.AccountID); probeOK {
 			// The probe path never waits: it would hold the account's probe
 			// for the whole wait.
@@ -4778,10 +4780,15 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
 			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+			s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
 		if admitErr.Code == "plan_slots_busy" && (earlySSE == nil || !earlySSE.isCommitted()) {
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
+		}
+		if admitErr.Code == "pass_slots_busy" && (earlySSE == nil || !earlySSE.isCommitted()) {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set(shouldRetryHeader, "true")
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
 			if earlySSE != nil && earlySSE.isCommitted() {
@@ -5199,6 +5206,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		defer releaseUnlimitedInflight()
 		rlLimit, rlRemaining = unlimitedLimit, unlimitedRemaining
 		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
+		s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 		resumeWait := slotWait
 		resumeWait.resume = true
 		releaseGlobalModel, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, resumeWait)
@@ -5222,23 +5230,33 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		r = r.WithContext(withUnlimitedTrafficClass(r.Context()))
 	} else {
 		if admitResp.PassApplied {
+			s.notePassAdmit(subject.AccountID, modelCfg.ID, true)
+			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+			// Omit X-RateLimit-*-Requests until coordinator reports authoritative
+			// Pass slot limit/remaining rather than emitting a clamped accountConc (e.g. 2).
+			rlLimit, rlRemaining = 0, 0
 			if perReplica := passPerReplicaRPMLimit(admitResp.PassRPM, s.cfg.RouterBackend.PassReplicaCount); perReplica > 0 && s.passRPMLimits != nil {
 				decision := s.passRPMLimits.allowPerMinute(subject.AccountID, perReplica, s.now())
 				if !decision.Admitted {
 					releaseSlot()
 					closeHold(0, 0, 0, false, "pass_rpm_exceeded")
-					w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+					if earlySSE == nil || !earlySSE.isCommitted() {
+						w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+					}
+					demand.markGatewayFailure(http.StatusTooManyRequests, "pass_rpm_exceeded")
 					writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", "pass_rpm_exceeded", "Pass requests per minute limit exceeded. Please retry shortly.")
 					return true
 				}
 			}
 			r = r.WithContext(withPassTrafficClass(r.Context()))
+		} else {
+			s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
+			// A PAYG overflow admit is an ordinary billed request, but the
+			// account stays entitled to the plan on the model: keep the
+			// positive mark so its next covered requests still probe admission.
+			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, isPaygOverflowAdmit(admitResp))
 		}
-		// A PAYG overflow admit is an ordinary billed request, but the
-		// account stays entitled to the plan on the model: keep the
-		// positive mark so its next covered requests still probe admission.
-		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, isPaygOverflowAdmit(admitResp))
-		if probedPastAcctCap {
+		if probedPastAcctCap && !admitResp.PassApplied {
 			releaseSlot()
 			closeHold(0, 0, 0, false, "account_concurrency_exceeded")
 			if earlySSE == nil || !earlySSE.isCommitted() {
@@ -5265,7 +5283,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			// again or refuse; never dispatch a billed request without one.
 			paceWait := slotWait
 			paceWait.resume = true
-			rel, reacqRemaining, code, ok, _ := s.routerBackend.acquireSlotsWithRemaining(r.Context(), modelCfg.ID, subject.AccountID, accountConc, paceWait)
+			var (
+				rel            func()
+				reacqRemaining int
+				code           string
+				ok             bool
+			)
+			if admitResp.PassApplied {
+				rel, code, ok = s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, paceWait)
+			} else {
+				rel, reacqRemaining, code, ok, _ = s.routerBackend.acquireSlotsWithRemaining(r.Context(), modelCfg.ID, subject.AccountID, accountConc, paceWait)
+			}
 			if !ok {
 				closeHold(0, 0, 0, false, code)
 				if r.Context().Err() != nil {
@@ -5290,7 +5318,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				return true
 			}
 			defer rel()
-			if accountConc > 0 {
+			if !admitResp.PassApplied && accountConc > 0 {
 				rlLimit, rlRemaining = accountConc, reacqRemaining
 			}
 		}

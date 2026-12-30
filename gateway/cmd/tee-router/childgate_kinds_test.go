@@ -79,3 +79,24 @@ func TestGatedManyMessagesRefusedEarly(t *testing.T) {
 		t.Errorf("%d messages refused: %s", gatedkey.MaxMessages, msg)
 	}
 }
+
+// Any upstream status but 200 is answered with the fixed error, never
+// read as a reply: a status below 400 becomes 502.
+func TestGatedNon200AnsweredFixed(t *testing.T) {
+	sse := "data: " + chunk("content", "BLOCKME text", "") + "\n\ndata: [DONE]\n\n"
+	for _, c := range []struct {
+		status      int
+		ctype, body string
+	}{
+		{203, "text/html", "<html>BLOCKME</html>"},
+		{226, "application/json", `{"error":{"message":"BLOCKME"}}`},
+		{299, "text/event-stream", sse},
+		{206, "application/json", `{"choices":[{"message":{"content":"BLOCKME"}}]}`},
+		{206, "text/plain", "data: BLOCKME\n\n"},
+	} {
+		got, body := gatedRaw(t, c.status, c.ctype, c.body, reqBody)
+		if got != http.StatusBadGateway || strings.Contains(body, "BLOCKME") || !strings.Contains(body, "upstream_error") {
+			t.Errorf("upstream %d: client %d body %.200q", c.status, got, body)
+		}
+	}
+}

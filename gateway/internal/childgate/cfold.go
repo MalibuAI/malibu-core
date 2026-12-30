@@ -24,13 +24,14 @@ func formatRune(r rune) bool {
 // (fullwidth and styled letters become plain ones), combining marks on
 // Latin, Greek and Cyrillic letters removed (accents and decorations such
 // as strike-through or dots read as noise to the classifier; Devanagari
-// and Thai keep theirs), tag characters read as the ASCII they hide, other
+// and Thai keep theirs), the three subdivision flags in use read as a
+// space and other tag characters as the ASCII they hide, other
 // format runes dropped, regional indicator symbols
 // read as the letters they show, and the look-alike letters of the Layer 1
 // fold mapped to Latin, keeping letter case. N, W and C count code points
 // of this text.
 func classifierText(s string) string {
-	src := norm.NFD.String(norm.NFKC.String(s))
+	src := norm.NFD.String(norm.NFKC.String(subdivisionFlag.ReplaceAllString(s, " ")))
 	out := make([]rune, 0, len(src))
 	var base rune
 	for _, r := range src {

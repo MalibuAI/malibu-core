@@ -56,9 +56,10 @@ func obfuscationRune(r rune) bool {
 	return false
 }
 
-// subdivisionFlag is a subdivision flag emoji (black flag, 2 to 7 tag
-// letters, cancel tag): an emoji, not hidden text, so D11 skips it.
-var subdivisionFlag = regexp.MustCompile("\U0001F3F4[\U000E0061-\U000E007A]{2,7}\U000E007F")
+// subdivisionFlag is one of the three subdivision flag emoji in use
+// (England, Scotland, Wales: black flag, tag letters, cancel tag): an
+// emoji, not hidden text, so D11 skips it. Any other tag letters count.
+var subdivisionFlag = regexp.MustCompile("\U0001F3F4\U000E0067\U000E0062(?:\U000E0065\U000E006E\U000E0067|\U000E0073\U000E0063\U000E0074|\U000E0077\U000E006C\U000E0073)\U000E007F")
 
 // unreadableScript reports whether text has d11Letters or more letters in a
 // script outside the readable list, d11CJK or more CJK characters, or

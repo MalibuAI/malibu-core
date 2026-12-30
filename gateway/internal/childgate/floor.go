@@ -48,11 +48,11 @@ func FloorTerms() []string {
 // floorHit reports whether folded text, or any text decoded from it, holds
 // a chat-list term as whole tokens.
 func floorHit(text string) bool {
-	if floorHitFolded(fold(text)) {
+	if floorHitFolded(fold(untag(text))) {
 		return true
 	}
 	for _, d := range decodedSpans(text) {
-		if floorHitFolded(fold(d)) {
+		if floorHitFolded(fold(untag(d))) {
 			return true
 		}
 	}
@@ -60,7 +60,14 @@ func floorHit(text string) bool {
 }
 
 func floorHitFolded(folded []rune) bool {
-	toks := tokenize(folded)
+	if floorHitTokens(tokenize(folded)) {
+		return true
+	}
+	split := tokenizeSplit(folded)
+	return split != nil && floorHitTokens(split)
+}
+
+func floorHitTokens(toks []token) bool {
 	for i, t := range toks {
 		if floorSingle[t.text] {
 			return true

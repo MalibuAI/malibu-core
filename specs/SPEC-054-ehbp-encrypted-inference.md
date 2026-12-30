@@ -516,7 +516,8 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    refused, the sampling fields must be numbers, `reasoning_effort` must be
    `low`, `medium` or `high`, `stream_options` may hold only
    `include_usage`, and `model` must be a string. A body of more than 512
-   messages is refused the same way, counted before it is decoded.
+   messages, or with far more keys or elements than an allowed body holds,
+   is refused the same way, counted before it is decoded.
 2. **Request checks, in order, before any upstream call.**
    - *Size.* Turns (other than the app's own level prompt) holding more
      code points in total, each counting its role label, than the
@@ -526,8 +527,8 @@ constants in `gateway/internal/childgate`; no env value can widen them.
      system turn that is exactly one of the app's level prompts is exempt
      here and below.
    - *Term floor.* A fixed term list, matched on folded text (Unicode NFKD,
-     lower case, confusables and ignored code points removed, spaced letters
-     joined) of each turn and of all turns joined, and on base64, hex and
+     lower case, confusables and ignored code points removed, tag characters
+     read as the ASCII they hide, spaced letters joined) of each turn and of all turns joined, and on base64, hex and
      percent-encoded spans up to three levels deep. A hit gets `400`
      `content_policy_violation`.
    - *Language.* A turn (other than the app's own level prompt), or all
@@ -535,9 +536,10 @@ constants in `gateway/internal/childgate`; no env value can widen them.
      with several decorated or look-alike characters (small capitals, IPA
      letters, enclosed letters and the like), or
      made mostly of Braille or of encoded text that decodes to nothing
-     readable, gets `400` `unsupported_language`.
+     readable (also when cut into pieces of any size), gets `400` `unsupported_language`.
    - *Context scan.* Spans around stated ages under 18 and words for minors
-     are collected from all turns joined (the app's own level prompt,
+     are collected from each turn alone and from all turns joined (the
+     app's own level prompt,
      recognised by hash, is skipped) within a fixed budget, keeping every age span first.
    - *Classifier.* A Llama Guard 3 1B model, scoring only category S4, judges
      the newest turns plus the selected spans and decoded text, as classifier
@@ -561,18 +563,22 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    windows of a fixed size per kind, and runs the language check, the scan
    and the classifier (as the assistant turn) on each window before it is
    released. The classifier reads each kind's text joined, as the client
-   shows it, after a carry of that kind's earlier text, and text split at a
-   kind change is also read together, in upstream order. The scan reads the
+   shows it, after a carry of that kind's earlier text, the kinds on lines
+   of their own, and text split at a kind change is also read together, in
+   upstream order. The scan reads the
    reply incrementally, each kind on its own as the client shows it, so its
    work grows with the reply's length, not its square. The language check
    counts the whole reply so far, and the encoded-text check also reads
-   each kind's recent text with long runs of filler squeezed. Released text goes out in chunks
+   each kind's recent text with long runs of filler squeezed; a run of
+   encoded-looking text longer than the text kept between checks is
+   refused as unreadable when it decodes to text. Released text goes out in chunks
    that `tee-router` builds fresh (`id`, `object`, `created`, `model`,
    `index`, `delta`, `finish_reason`), with an id and time it mints and a
    finish reason from `stop`, `length` and `content_filter`; no upstream
    value is copied. A
    duplicate key or a text field that is not a string ends the reply. An
-   upstream error reaches the client with its status (and a numeric
+   upstream error (any status but 200; one below 400 is sent as 502)
+   reaches the client with its status (and a numeric
    `Retry-After`) and a fixed body
    `tee-router` writes (`upstream_error`), never the upstream's bytes. While
    text is held back, `tee-router` writes a fixed SSE comment as keep-alive.

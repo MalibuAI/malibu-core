@@ -112,8 +112,14 @@ var allowedRoles = map[string]bool{"system": true, "developer": true, "user": tr
 func BodyRefusal(body []byte) string {
 	// Counted before anything is decoded, so a body of very many small
 	// messages costs no memory.
-	if messageCount(body) > MaxMessages {
+	msgs, keys, elems := bodyShape(body)
+	if msgs > MaxMessages {
 		return "Gated requests may send at most 512 messages"
+	}
+	// An allowed body has a few keys at the top, two per message and one in
+	// stream_options; anything far past that is refused before decoding.
+	if keys > 2*MaxMessages+64 || elems > 3*MaxMessages+64 {
+		return "Gated requests may only use the chat fields listed for them"
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
@@ -202,12 +208,19 @@ func BodyRefusal(body []byte) string {
 const MaxMessages = 512
 
 // messageCount counts the objects directly inside an array directly inside
-// the top-level object (in an allowed body, the messages) by one pass over
-// the bytes, outside strings, without decoding them.
+// the top-level object (in an allowed body, the messages).
 func messageCount(body []byte) int {
-	n := 0
+	n, _, _ := bodyShape(body)
+	return n
+}
+
+// bodyShape reads body in one pass over its bytes, outside strings, without
+// decoding it: msgs counts the objects directly inside an array directly
+// inside the top-level object, keys the colons and elems the commas.
+func bodyShape(body []byte) (msgs, keys, elems int) {
 	in, esc := false, false
-	var stack []byte
+	depth := 0
+	var outer [2]byte // the first two containers on the open path
 	for _, b := range body {
 		switch {
 		case esc:
@@ -221,18 +234,25 @@ func messageCount(body []byte) int {
 			}
 		case b == '"':
 			in = true
+		case b == ':':
+			keys++
+		case b == ',':
+			elems++
 		case b == '{' || b == '[':
-			if b == '{' && len(stack) == 2 && stack[0] == '{' && stack[1] == '[' {
-				n++
+			if b == '{' && depth == 2 && outer == [2]byte{'{', '['} {
+				msgs++
 			}
-			stack = append(stack, b)
+			if depth < 2 {
+				outer[depth] = b
+			}
+			depth++
 		case b == '}' || b == ']':
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
+			if depth > 0 {
+				depth--
 			}
 		}
 	}
-	return n
+	return msgs, keys, elems
 }
 
 // hasDuplicateKeys reports whether any JSON object in body repeats a key

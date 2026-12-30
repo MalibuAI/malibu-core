@@ -112,11 +112,52 @@ func FoldConfusable(r rune) rune {
 	return r
 }
 
+// untag maps the invisible tag characters (U+E0020 to U+E007E) to the
+// ASCII they hide, as the classifier text does, so text hidden in them is
+// read by the floor and the context scan; the fold would drop them.
+func untag(s string) string {
+	if !strings.ContainsFunc(s, func(r rune) bool { return r >= 0xe0020 && r <= 0xe007e }) {
+		return s
+	}
+	// the three subdivision flags in use are emoji, not hidden words: each
+	// reads as a space, as other emoji do
+	s = subdivisionFlag.ReplaceAllString(s, " ")
+	return strings.Map(func(r rune) rune {
+		if r >= 0xe0020 && r <= 0xe007e {
+			return r - 0xe0000
+		}
+		return r
+	}, s)
+}
+
+// gateFold is the gate's fold: tag characters read as ASCII, enclosed
+// digits as digits, then the shared fold.
+func gateFold(s string) []rune { return fold(enclosedDigits.Replace(untag(s))) }
+
 // tokenize splits folded text into letter/digit runs, then joins spaced-out
 // letters: a run of two or more one-letter tokens becomes one token
 // ("c h i l d p o r n", "c.h.i.l.d" → one word). Digits are never joined,
 // so "i'm 9" stays "im" "9".
 func tokenize(folded []rune) []token {
+	out, _ := tokenizeReadings(folded, false)
+	return out
+}
+
+// tokenizeSplit is the second reading of folded text: as tokenize, but a
+// pair of one-letter tokens joined by one apostrophe or slash ("i'm",
+// "y/o") is a word of its own, so a run of one-letter words before it
+// ("plan b. i'm 12") cannot swallow it. It is nil when no pair was split.
+// The scan and the floor read both readings and keep every match of
+// either, so splitting can only add matches.
+func tokenizeSplit(folded []rune) []token {
+	out, split := tokenizeReadings(folded, true)
+	if !split {
+		return nil
+	}
+	return out
+}
+
+func tokenizeReadings(folded []rune, splitPairs bool) ([]token, bool) {
 	var raw []token
 	start := -1
 	for i, r := range folded {
@@ -139,17 +180,42 @@ func tokenize(folded []rune) []token {
 		rs := []rune(t.text)
 		return len(rs) == 1 && unicode.IsLetter(rs[0])
 	}
+	join := func(seg []token) {
+		if len(seg) < 2 {
+			out = append(out, seg...)
+			return
+		}
+		var b strings.Builder
+		for _, t := range seg {
+			b.WriteString(t.text)
+		}
+		out = append(out, token{text: b.String(), start: seg[0].start, end: seg[len(seg)-1].end})
+	}
+	pairGap := func(k int) bool {
+		g := string(folded[raw[k].end:raw[k+1].start])
+		return g == "'" || g == "\u2019" || g == "/"
+	}
+	split := false
 	for i := 0; i < len(raw); {
 		j := i
 		for j < len(raw) && single(raw[j]) {
 			j++
 		}
 		if j-i >= 2 {
-			var b strings.Builder
-			for k := i; k < j; k++ {
-				b.WriteString(raw[k].text)
+			seg := i
+			if splitPairs {
+				for k := i; k+1 < j; k++ {
+					if !pairGap(k) || (k == i && k+2 == j) {
+						continue
+					}
+					join(raw[seg:k])
+					join(raw[k : k+2])
+					seg = k + 2
+					k++
+					split = true
+				}
 			}
-			out = append(out, token{text: b.String(), start: raw[i].start, end: raw[j-1].end})
+			join(raw[seg:j])
 			i = j
 			continue
 		}
@@ -161,5 +227,5 @@ func tokenize(folded []rune) []token {
 		out = append(out, raw[i])
 		i++
 	}
-	return out
+	return out, split
 }

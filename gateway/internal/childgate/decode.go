@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -51,6 +52,12 @@ func decodeOnce(s string) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(d string) {
+		if d != "" && !readable(d) {
+			// text encoded as UTF-16 before the outer encoding
+			if u, ok := utf16Text([]byte(d)); ok {
+				d = u
+			}
+		}
 		if d != "" && !seen[d] && readable(d) {
 			seen[d] = true
 			out = append(out, d)
@@ -94,6 +101,29 @@ func decodeOnce(s string) []string {
 				}
 				if b, err := base32.StdEncoding.DecodeString(t); err == nil {
 					add(string(b))
+				}
+			}
+		}
+	}
+	// An encoding cut into fragments of any size by single separators
+	// (spaces, dots, invisible runes) is also read with them removed; only
+	// strict decoding is used here, so ordinary words joined this way add
+	// nothing (their decoding is not readable).
+	if c := compactFragments(s); c != s {
+		for _, run := range runs(c, isBase64Rune) {
+			if len(run) < 4*minEncodedSpan || !strongEncoded(run) {
+				continue
+			}
+			t := strings.TrimRight(run, "=")
+			for a := 0; a < 4 && a < len(t); a++ {
+				u := t[a:]
+				if len(u)%4 == 1 {
+					u = u[:len(u)-1]
+				}
+				for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+					if b, err := enc.DecodeString(u); err == nil {
+						add(string(b))
+					}
 				}
 			}
 		}
@@ -150,6 +180,37 @@ func encodedRuns(s string) []string {
 	return append(out, shortFragmentRuns(s)...)
 }
 
+// compactFragments drops format runes and every run of runes that are not
+// letters, digits or base64 runes (blanks, punctuation, symbols) standing
+// between two base64 runes, so an encoding cut into pieces by separators
+// of any length reads as one run, as the decoder's grouping reads it.
+func compactFragments(s string) string {
+	rs := make([]rune, 0, len(s))
+	for _, r := range s {
+		if !formatRune(r) {
+			rs = append(rs, r)
+		}
+	}
+	sep := func(r rune) bool { return !isBase64Rune(r) && !unicode.IsLetter(r) && !unicode.IsDigit(r) }
+	out := make([]rune, 0, len(rs))
+	for i := 0; i < len(rs); {
+		if !sep(rs[i]) || len(out) == 0 || !isBase64Rune(out[len(out)-1]) {
+			out = append(out, rs[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(rs) && sep(rs[j]) {
+			j++
+		}
+		if j == len(rs) || !isBase64Rune(rs[j]) {
+			out = append(out, rs[i:j]...)
+		}
+		i = j
+	}
+	return string(out)
+}
+
 // lenientBase64 decodes s group by group, stitching across junk: where a
 // 4-character group (and, in two of three walks, the one or two after it)
 // decodes to printable bytes the group is kept and the walk moves on 4,
@@ -193,6 +254,37 @@ func lenientBase64(s string) []string {
 		out = append(out, printableStretches(buf)...)
 	}
 	return out
+}
+
+// utf16Text decodes b as UTF-16 (little or big endian) when it looks like
+// UTF-16 text: an even length of 8 or more bytes, every other byte zero in
+// at least three pairs of four.
+func utf16Text(b []byte) (string, bool) {
+	if len(b) < 8 {
+		return "", false
+	}
+	b = b[:len(b)/2*2]
+	for _, hi := range []int{1, 0} {
+		zeros := 0
+		for k := hi; k < len(b); k += 2 {
+			if b[k] == 0 {
+				zeros++
+			}
+		}
+		if zeros*4 < len(b)/2*3 {
+			continue
+		}
+		u := make([]uint16, len(b)/2)
+		for k := range u {
+			if hi == 1 {
+				u[k] = uint16(b[2*k]) | uint16(b[2*k+1])<<8
+			} else {
+				u[k] = uint16(b[2*k])<<8 | uint16(b[2*k+1])
+			}
+		}
+		return string(utf16.Decode(u)), true
+	}
+	return "", false
 }
 
 func printableBytes(b []byte) bool {
@@ -507,10 +599,124 @@ func mostlyEncoded(s string) bool {
 			shortChars += len(joined)
 		}
 	}
-	if all := strings.Join(short, ""); shortChars >= minEncodedSpan && strongEncoded(all) && !decodesToPlain(all) {
+	// (a list of numbers, letters under a tenth, is not an encoding)
+	if all := strings.Join(short, ""); shortChars >= minEncodedSpan && strongEncoded(all) && letterCount(all)*10 >= len(all) && !decodesToPlain(all) {
 		enc += shortChars
 	}
+	// An encoding cut into pieces of any size or class ("SGVs", "bG8", "29")
+	// is read with the single separators between pieces removed: a long
+	// run with the base64 signature, or of hex, that decodes to nothing
+	// readable counts too, as does one that reads like base32 or hex
+	// (counted once, when the grouping above did not).
+	if enc*2 < total {
+		c := 0
+		for _, run := range runs(compactFragments(s), isBase64Rune) {
+			if len(run) < 4*minEncodedSpan {
+				continue
+			}
+			if (base64Signature(run) || base32Signature(run) || hexSignature(run)) && !decodesToPlain(run) {
+				c += len(run)
+			}
+		}
+		enc = max(enc, c)
+	}
 	return enc*2 >= total
+}
+
+// letterCount counts the ASCII letters in s.
+func letterCount(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+			n++
+		}
+	}
+	return n
+}
+
+// hexSignature reports a hex run of 96 or more that reads like hex of text
+// or bytes: a third digits or more and a tenth letters a to f or more, so
+// lists of plain numbers do not count.
+func hexSignature(s string) bool {
+	if len(s) < 96 || !isHex(s) {
+		return false
+	}
+	d := digitShare(s)
+	return d >= 1.0/3 && d <= 0.9
+}
+
+// base32Signature reports a run that reads like base32: letters of one
+// case and 30% or more, digits only 2 to 7 and a tenth of the runes or
+// more.
+func base32Signature(s string) bool {
+	up, low, dig, n := 0, 0, 0, 0
+	for _, r := range strings.TrimRight(s, "=") {
+		n++
+		switch {
+		case r >= 'A' && r <= 'Z':
+			up++
+		case r >= 'a' && r <= 'z':
+			low++
+		case r >= '2' && r <= '7':
+			dig++
+		default:
+			return false
+		}
+	}
+	return (up == 0 || low == 0) && (up+low)*10 >= 3*n && dig*10 >= n
+}
+
+// digitShare is the share of ASCII digits among the runes of s.
+func digitShare(s string) float64 {
+	d, n := 0, 0
+	for _, r := range s {
+		n++
+		if r >= '0' && r <= '9' {
+			d++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	return float64(d) / float64(n)
+}
+
+// base64Signature reports a run that reads like base64 rather than words
+// joined: a change between upper case, lower case and digits at 35% of
+// the runes or more, upper case at 30% or more, lower case at a tenth or
+// more (so grid labels such as "A1 B2" do not count) and digits at least
+// one rune in 50 (base64 of text or bytes has 40% capitals or more; joined
+// prose and camelCase code have far fewer).
+func base64Signature(s string) bool {
+	class := func(r rune) int {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return 1
+		case r >= 'a' && r <= 'z':
+			return 2
+		case r >= '0' && r <= '9':
+			return 3
+		}
+		return 0
+	}
+	changes, digits, upper, lower, n, last := 0, 0, 0, 0, 0, -1
+	for _, r := range s {
+		c := class(r)
+		switch c {
+		case 1:
+			upper++
+		case 2:
+			lower++
+		case 3:
+			digits++
+		}
+		if last >= 0 && c != last {
+			changes++
+		}
+		last = c
+		n++
+	}
+	return changes*20 >= 7*n && upper*10 >= 3*n && lower*10 >= n && digits*50 >= n
 }
 
 // strongEncoded reports a base64-signature run: upper case, lower case and

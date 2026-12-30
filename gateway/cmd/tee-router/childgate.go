@@ -500,10 +500,16 @@ const gatedUpstreamErrorBody = `{"error":{"message":"The model service returned 
 // always an SSE stream held back by the gate; an upstream error is relayed
 // with its status and a fixed body tee-router writes, never the upstream's.
 func (tr *teeRouter) relayGatedResponse(w http.ResponseWriter, ctx context.Context, upResp *http.Response, evidence *attestedupstream.Evidence, id *ehbp.Identity, respCtx *ehbp.ResponseContext, reply *childgate.Reply, cancel context.CancelFunc, expectedModel string, promptBytes int64) {
-	if upResp.StatusCode >= 400 {
+	if upResp.StatusCode != http.StatusOK {
+		// Any status but 200 gets the fixed error; one below 400 (a
+		// redirect, an empty or partial success) is answered as 502.
 		reply.Clear()
 		_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, defaultMaxErrorRespBytes))
 		fixed := *upResp
+		if fixed.StatusCode < 400 {
+			fixed.StatusCode = http.StatusBadGateway
+			fixed.Status = ""
+		}
 		fixed.Header = http.Header{"Content-Type": []string{"application/json"}}
 		if ra := upResp.Header.Get("Retry-After"); ra != "" {
 			if _, err := strconv.Atoi(ra); err == nil {

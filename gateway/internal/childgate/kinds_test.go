@@ -7,19 +7,24 @@ import (
 	"encoding/hex"
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
 )
 
-// recCls records every classifier call and blocks nothing.
+// recCls records every classifier call and blocks nothing; requests call
+// it from several goroutines, so it locks.
 type recCls struct {
+	mu     sync.Mutex
 	calls  int
 	inputs []string
 	ctxs   []string
 }
 
 func (c *recCls) Blocked(_ context.Context, _ Role, context, text string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.calls++
 	c.inputs = append(c.inputs, text)
 	c.ctxs = append(c.ctxs, context)
@@ -235,12 +240,9 @@ func TestReplyPendingBounded(t *testing.T) {
 
 // The request's mostly-encoded check reads the turns joined too.
 func TestRequestEncodedSplitOverTurns(t *testing.T) {
-	plain := strings.Repeat("placeholder request text ", 20)
-	u16 := make([]byte, 0, 2*len(plain))
-	for _, r := range plain {
-		u16 = append(u16, byte(r), 0)
-	}
-	enc := base64.StdEncoding.EncodeToString(u16)
+	raw := make([]byte, 600)
+	rand.New(rand.NewSource(3)).Read(raw)
+	enc := base64.StdEncoding.EncodeToString(raw)
 	if o, _ := newTestGate(&recCls{}).CheckRequest(context.Background(), []Message{{Role: "user", Content: enc}}); o != Unsupported {
 		t.Fatalf("one turn: outcome %v, want Unsupported", o)
 	}

@@ -1,6 +1,7 @@
 package childgate
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -162,7 +163,7 @@ func scanText(text string, seq0 int, k int) ([]span, int) {
 	seq := seq0
 	var out []span
 	for _, src := range append([]string{text}, decodedSpans(text)...) {
-		folded := fold(enclosedDigits.Replace(src))
+		folded := gateFold(src)
 		var got []span
 		got, _, seq = scanFolded(folded, seq, k, scanOpts{})
 		out = append(out, got...)
@@ -230,8 +231,40 @@ func scanFolded(folded []rune, seq int, k int, o scanOpts) (closed, open []span,
 	return closed, open, seq
 }
 
-// findMatches returns the context-scan matches of folded text in order.
+// findMatches returns the context-scan matches of folded text in order:
+// those of toks (tokenize's reading) and, when tokenizeSplit gives a second
+// reading, its matches that start elsewhere, each given the index of the
+// toks token it starts in.
 func findMatches(folded []rune, toks []token, lazyMarks func() map[int]bool) []match {
+	ms := matchTokens(folded, toks, lazyMarks)
+	split := tokenizeSplit(folded)
+	if split == nil {
+		return ms
+	}
+	seen := map[int]bool{}
+	for _, m := range ms {
+		seen[m.start] = true
+	}
+	added := false
+	for _, m := range matchTokens(folded, split, lazyMarks) {
+		if seen[m.start] {
+			continue
+		}
+		seen[m.start] = true
+		m.tok = sort.Search(len(toks), func(i int) bool { return toks[i].end > m.start })
+		if m.tok == len(toks) {
+			m.tok = len(toks) - 1
+		}
+		ms = append(ms, m)
+		added = true
+	}
+	if added {
+		sort.SliceStable(ms, func(i, j int) bool { return ms[i].start < ms[j].start })
+	}
+	return ms
+}
+
+func matchTokens(folded []rune, toks []token, lazyMarks func() map[int]bool) []match {
 	var ms []match
 	for i, t := range toks {
 		switch {

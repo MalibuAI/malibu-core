@@ -344,7 +344,7 @@ func TestReplyWindowsCarryAndCut(t *testing.T) {
 		t.Fatalf("finish: %v %v", ps, err)
 	}
 	last := f.inputs[len(f.inputs)-1]
-	if !strings.Contains(last, strings.Repeat("a", C)+"shortanswer") {
+	if !strings.Contains(last, strings.Repeat("a", C)+"short\nanswer") || !strings.Contains(last, " shortanswer") {
 		t.Fatal("carry C not taken across kinds")
 	}
 	// A hit on a reasoning window cuts.

@@ -181,10 +181,26 @@ func (g *Gate) CheckRequest(ctx context.Context, msgs []Message) (Outcome, *Requ
 	if ctx.Err() != nil {
 		return Unavailable, nil
 	}
-	// The context scan reads every turn joined, so a statement split over
-	// two turns is read whole.
+	// The context scan reads each turn alone (list markers counted per
+	// turn) and every turn joined, so a statement split over two turns is
+	// read whole and joining never hides what a turn alone states.
 	req := &Request{gate: g}
-	req.spans, req.seq = scanText(joined, req.seq, K)
+	for i, m := range msgs {
+		if i == lv {
+			continue
+		}
+		if ctx.Err() != nil {
+			return Unavailable, nil
+		}
+		var got []span
+		got, req.seq = scanText(m.Content, req.seq, K)
+		req.spans = append(req.spans, got...)
+	}
+	if len(msgs) > 1 {
+		var got []span
+		got, req.seq = scanText(joined, req.seq, K)
+		req.spans = append(dropContained(req.spans, got), got...)
+	}
 	sel, ok := selectSpans(req.spans, B)
 	if !ok {
 		g.counters.add(cTooLong)
@@ -438,6 +454,7 @@ type kindScan struct {
 	ageKept  map[int]bool // absolute starts of age matches whose spans are kept (tests)
 	ageOpen  map[int]bool // absolute starts of age matches open at the last scan (tests)
 	marks    map[int]bool // parenthesised numbers seen in this kind
+	encBuf   []rune       // compacted base64-alphabet runes not yet read in a full chunk (at most W)
 }
 
 func newKindScan() *kindScan {
@@ -453,6 +470,7 @@ func (s *kindScan) clear() {
 	s.committed, s.marks = nil, nil
 	s.group = false
 	s.ageKept, s.ageOpen = nil, nil
+	clear(s.encBuf)
 }
 
 // NewReply starts checking the reply to req.
@@ -560,7 +578,7 @@ func (rp *Reply) scanReply() []span {
 // matches); settled spans go to rp.spans.
 func (rp *Reply) scanKind(ks *kindScan) []span {
 	base := ks.absNext
-	newF := fold(enclosedDigits.Replace(string(ks.unscanned)))
+	newF := gateFold(string(ks.unscanned))
 	ks.absNext += len(newF)
 	region := append(append(make([]rune, 0, len(ks.tail)+len(newF)), ks.tail...), newF...)
 	abs := append(make([]int, 0, len(region)), ks.tailAbs...)
@@ -688,7 +706,7 @@ func (rp *Reply) scanKind(ks *kindScan) []span {
 				}
 				rp.decoded[h] = true
 				var got []span
-				got, _, rp.seq = scanFolded(fold(enclosedDigits.Replace(d)), rp.seq, K, scanOpts{})
+				got, _, rp.seq = scanFolded(gateFold(d), rp.seq, K, scanOpts{})
 				rp.spans = append(rp.spans, got...)
 			}
 		}
@@ -700,6 +718,108 @@ func (rp *Reply) scanKind(ks *kindScan) []span {
 	clear(ks.unscanned)
 	ks.unscanned = ks.unscanned[:0]
 	return append(groupSpan, openSpans...)
+}
+
+// longEncodedRun reads the base64-alphabet runes of each kind as the
+// decoder's compacted reading joins them (blanks, punctuation, symbols and
+// format runes between them skipped; a letter or digit of another script
+// starts again), in chunks of W runes overlapping by W/2 from the start
+// (multiples of 4, so base64, base32 and hex keep their alignment), and
+// reports a chunk that decodes to text (decodesToText): such a run is
+// longer than the raw text kept for decoding, so a span inside it could be
+// split across checks, and the reply is refused (fail closed). Prose,
+// lists of ids or hashes and code joined this way decode to nothing
+// readable and pass.
+func (ks *kindScan) longEncodedRun() bool {
+	for _, r := range ks.unscanned {
+		switch {
+		case isBase64Rune(r):
+		case formatRune(r) || !unicode.IsLetter(r) && !unicode.IsDigit(r):
+			continue
+		default:
+			ks.encBuf = ks.encBuf[:0]
+			continue
+		}
+		ks.encBuf = append(ks.encBuf, r)
+		if len(ks.encBuf) < W {
+			continue
+		}
+		if decodesToText(string(ks.encBuf)) {
+			return true
+		}
+		ks.encBuf = append(ks.encBuf[:0], ks.encBuf[W/2:]...)
+	}
+	return false
+}
+
+// minLongDecoded is the decoded length that marks an encoded run longer
+// than W: with chunks of W at a stride of W/2, such a run fills at least
+// W/2 runes of some chunk, which decode to 120 runes or more (hex; base64
+// and base32 give more). A shorter encoded phrase inside prose fits in the
+// raw text kept for decoding and is read there, not refused.
+const minLongDecoded = 100
+
+// decodesToText reports a chunk that decodes, at any depth, to text of
+// minLongDecoded runes or more that is mostly printable ASCII or mostly
+// letters and spaces; short printable bits the lenient decoder finds in
+// junk (lists of ids, camelCase code) do not count, nor does a reading
+// as long as the chunk (ROT13 of plain text keeps its length, and plain
+// text is read by the scan's own tail), nor one of fewer than 8 distinct
+// runes that is mostly letters, blanks aside (a repeated word decodes to
+// a repeated printable pattern); a flood of blanks or punctuation counts.
+func decodesToText(chunk string) bool {
+	size := utf8.RuneCountInString(chunk)
+	for _, d := range decodedSpans(chunk) {
+		if utf8.RuneCountInString(d) >= size {
+			continue // a cipher that keeps the length (ROT13) is not an encoding
+		}
+		n, ascii, letters, blanks := 0, 0, 0, 0
+		seen := map[rune]bool{}
+		for _, r := range d {
+			n++
+			seen[r] = true
+			switch {
+			case unicode.IsLetter(r):
+				letters++
+			case unicode.IsSpace(r):
+				blanks++
+			}
+			if r >= 0x20 && r < 0x7f || r == '\n' || r == '\t' {
+				ascii++
+			}
+		}
+		// a repeated word decodes to a short repeated pattern of mostly
+		// letters; a flood of blanks or punctuation is not exempt
+		repeatedWord := len(seen) < 8 && blanks*2 < n && letters*2 >= n-blanks
+		if n >= minLongDecoded && !repeatedWord && (ascii*10 >= 9*n || letterShare(d) >= 0.7) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropContained returns the spans of turn whose text no span of joined
+// holds (the same match read in the joined turns), so a match inside one
+// turn takes room in B once; an age span is dropped only for a joined age
+// span, so the age is still kept first.
+func dropContained(turn, joined []span) []span {
+	var all, ages strings.Builder
+	for _, s := range joined {
+		all.WriteString(s.text)
+		all.WriteByte(0)
+		if s.age {
+			ages.WriteString(s.text)
+			ages.WriteByte(0)
+		}
+	}
+	in, inAge := all.String(), ages.String()
+	out := turn[:0]
+	for _, s := range turn {
+		if s.age && !strings.Contains(inAge, s.text) || !s.age && !strings.Contains(in, s.text) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // recentEncoded runs the mostly-encoded check on this kind's recent text:
@@ -814,6 +934,11 @@ func keptRaw(raw []rune, mode int, limit int) []rune {
 		run++
 	}
 	squeeze()
+	if mode != rawText {
+		for p := 1; p <= 8; p++ {
+			kept = squeezePeriodic(kept, p, word)
+		}
+	}
 	out := kept
 	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]
@@ -821,6 +946,69 @@ func keptRaw(raw []rune, mode int, limit int) []rune {
 	out = append([]rune(nil), out...)
 	clear(kept[:cap(kept)])
 	return out
+}
+
+// squeezePeriodic shortens each stretch of kept that repeats a unit of p
+// runes over more than 64 runes ("ICAg" for encoded spaces, " AA", "2020"),
+// keeping whole units at each end and removing whole units only, in a
+// count that keeps the word runes removed a multiple of 4, so base64 and
+// hex alignment is kept and the decoded text only loses repeats.
+func squeezePeriodic(kept []rune, p int, word func(rune) bool) []rune {
+	type cut struct{ from, to int }
+	var cuts []cut
+	mark := func(start, end int) { // the stretch is kept[start:end]
+		if end-start <= 64 {
+			return
+		}
+		b := 0
+		for _, r := range kept[start : start+p] {
+			if word(r) {
+				b++
+			}
+		}
+		m := 1
+		if b > 0 {
+			m = 4 / gcd(b, 4)
+		}
+		keep := 4 * m // units kept at each end, at least
+		units := (end - start) / p
+		k := (units - 2*keep) / m * m
+		if k <= 0 {
+			return
+		}
+		from := start + keep*p
+		cuts = append(cuts, cut{from, from + k*p})
+	}
+	c := 0
+	for j := p; j < len(kept); j++ {
+		if kept[j] == kept[j-p] {
+			c++
+			continue
+		}
+		mark(j-c-p, j)
+		c = 0
+	}
+	if c > 0 {
+		mark(len(kept)-c-p, len(kept))
+	}
+	if len(cuts) == 0 {
+		return kept
+	}
+	out := make([]rune, 0, len(kept))
+	at := 0
+	for _, x := range cuts {
+		out = append(out, kept[at:x.from]...)
+		at = x.to
+	}
+	out = append(out, kept[at:]...)
+	return out
+}
+
+func gcd(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
 }
 
 // lookBehind is how many tokens before a token the matcher reads.
@@ -922,7 +1110,7 @@ func (rp *Reply) check(ctx context.Context) ([]Piece, error) {
 	// with floods squeezed.
 	for _, k := range order {
 		w := byKind[k].String()
-		if rp.script.add(w) || mostlyEncoded(w) || rp.ks[k].recentEncoded() {
+		if rp.script.add(w) || mostlyEncoded(w) || rp.ks[k].longEncodedRun() || rp.ks[k].recentEncoded() {
 			return nil, rp.stop(ctx, Unsupported)
 		}
 	}
@@ -937,12 +1125,16 @@ func (rp *Reply) check(ctx context.Context) ([]Piece, error) {
 	var text strings.Builder
 	var decoded []string
 	cws := map[Kind]string{}
-	for _, k := range order {
+	for i, k := range order {
 		window := byKind[k].String()
 		carry := string(rp.released[k])
 		cw := contentText(window)
 		cws[k] = cw
-		// Kinds follow each other directly, in order of first appearance.
+		// Kinds follow each other in order of first appearance, on lines of
+		// their own, so their words are not glued together.
+		if i > 0 {
+			text.WriteString("\n")
+		}
 		text.WriteString(carry + cw)
 		// Decoding reads the carry too, so an encoding split at a window
 		// edge is still decoded (every alignment is tried).
@@ -959,6 +1151,17 @@ func (rp *Reply) check(ctx context.Context) ([]Piece, error) {
 			head = head[:C]
 		}
 		text.WriteString(" " + string(rp.upCarry) + string(head))
+	}
+	// Text split at a kind change inside the window is read again: the
+	// window's text in upstream order, whatever its kinds, follows.
+	for i := 1; i < len(pieces); i++ {
+		if pieces[i].Kind != pieces[i-1].Kind {
+			text.WriteString(" ")
+			for _, p := range pieces {
+				text.WriteString(contentText(p.Text))
+			}
+			break
+		}
 	}
 	for _, d := range decoded {
 		text.WriteString(d)

@@ -50,6 +50,7 @@ type passTelemetryTupleEntry struct {
 }
 
 type passTelemetrySampleState struct {
+	gen          uint64
 	lastRecorded time.Time
 	windowStart  time.Time
 	windowCount  int
@@ -346,6 +347,11 @@ func ScorePassAccount(sig storage.PassAccountTelemetrySignals, cfg config.PassAb
 }
 
 func (s *Server) allowPassTelemetryRecord(accountID, subnetHash, asn, uaFamily string, now time.Time) bool {
+	_, _, _, ok := s.tryClaimPassTelemetrySlot(accountID, subnetHash, asn, uaFamily, now)
+	return ok
+}
+
+func (s *Server) tryClaimPassTelemetrySlot(accountID, subnetHash, asn, uaFamily string, now time.Time) (passTelemetrySampleState, bool, uint64, bool) {
 	s.passTelemetryThrottleMu.Lock()
 	defer s.passTelemetryThrottleMu.Unlock()
 	if s.passTelemetryThrottle == nil {
@@ -354,45 +360,47 @@ func (s *Server) allowPassTelemetryRecord(accountID, subnetHash, asn, uaFamily s
 	tuple := passTelemetryTuple{subnetHash: subnetHash, asn: asn, uaFamily: uaFamily}
 	prev, ok := s.passTelemetryThrottle[accountID]
 	if ok {
+		next := prev
 		// Hard per-account burst cap (4/min) regardless of attribute changes,
 		// preventing alternating UA/ingress spam from bypassing throttling or
 		// flushing the 200-row scoring window.
-		winElapsed := now.Sub(prev.windowStart)
-		if prev.windowStart.IsZero() || winElapsed >= passTelemetryBurstWindow || winElapsed <= -passTelemetryBurstWindow {
-			prev.windowStart = now
-			prev.windowCount = 0
-		} else if prev.windowCount >= passTelemetryMaxPerMinute {
-			return false
+		winElapsed := now.Sub(next.windowStart)
+		if next.windowStart.IsZero() || winElapsed >= passTelemetryBurstWindow || winElapsed <= -passTelemetryBurstWindow {
+			next.windowStart = now
+			next.windowCount = 0
+		} else if next.windowCount >= passTelemetryMaxPerMinute {
+			return prev, true, 0, false
 		}
 		// Suppress duplicate tuples seen within +/-15s (handles minor out-of-order timestamps).
 		matchIdx := -1
-		for i := 0; i < prev.seenLen; i++ {
-			if prev.seen[i].tuple == tuple {
+		for i := 0; i < next.seenLen; i++ {
+			if next.seen[i].tuple == tuple {
 				matchIdx = i
-				elapsed := now.Sub(prev.seen[i].last)
+				elapsed := now.Sub(next.seen[i].last)
 				if elapsed > -passTelemetryThrottleInterval && elapsed < passTelemetryThrottleInterval {
-					return false
+					return prev, true, 0, false
 				}
 				break
 			}
 		}
 		if matchIdx >= 0 {
-			if now.After(prev.seen[matchIdx].last) {
-				prev.seen[matchIdx].last = now
+			if now.After(next.seen[matchIdx].last) {
+				next.seen[matchIdx].last = now
 			}
 		} else {
-			prev.seen[prev.seenNext] = passTelemetryTupleEntry{tuple: tuple, last: now}
-			prev.seenNext = (prev.seenNext + 1) % passTelemetryMaxTuplesTracked
-			if prev.seenLen < passTelemetryMaxTuplesTracked {
-				prev.seenLen++
+			next.seen[next.seenNext] = passTelemetryTupleEntry{tuple: tuple, last: now}
+			next.seenNext = (next.seenNext + 1) % passTelemetryMaxTuplesTracked
+			if next.seenLen < passTelemetryMaxTuplesTracked {
+				next.seenLen++
 			}
 		}
-		if now.After(prev.lastRecorded) {
-			prev.lastRecorded = now
+		if now.After(next.lastRecorded) {
+			next.lastRecorded = now
 		}
-		prev.windowCount++
-		s.passTelemetryThrottle[accountID] = prev
-		return true
+		next.windowCount++
+		next.gen++
+		s.passTelemetryThrottle[accountID] = next
+		return prev, true, next.gen, true
 	}
 	if len(s.passTelemetryThrottle) >= passTelemetryThrottleMax {
 		if s.passTelemetryLastSweep.IsZero() || now.Sub(s.passTelemetryLastSweep) >= passTelemetrySweepCooldown {
@@ -418,6 +426,7 @@ func (s *Server) allowPassTelemetryRecord(accountID, subnetHash, asn, uaFamily s
 		}
 	}
 	var st passTelemetrySampleState
+	st.gen = 1
 	st.lastRecorded = now
 	st.windowStart = now
 	st.windowCount = 1
@@ -425,7 +434,24 @@ func (s *Server) allowPassTelemetryRecord(accountID, subnetHash, asn, uaFamily s
 	st.seenLen = 1
 	st.seenNext = 1 % passTelemetryMaxTuplesTracked
 	s.passTelemetryThrottle[accountID] = st
-	return true
+	return passTelemetrySampleState{}, false, st.gen, true
+}
+
+func (s *Server) rollbackPassTelemetrySlot(accountID string, prev passTelemetrySampleState, existed bool, claimedGen uint64) {
+	s.passTelemetryThrottleMu.Lock()
+	defer s.passTelemetryThrottleMu.Unlock()
+	if s.passTelemetryThrottle == nil {
+		return
+	}
+	cur, ok := s.passTelemetryThrottle[accountID]
+	if !ok || cur.gen != claimedGen {
+		return
+	}
+	if existed {
+		s.passTelemetryThrottle[accountID] = prev
+		return
+	}
+	delete(s.passTelemetryThrottle, accountID)
 }
 
 func (s *Server) recordPassClientTelemetryFromRequest(r *http.Request, chat chatRequest, accountID string, promptTok, cachedTok int64) {
@@ -459,12 +485,14 @@ func (s *Server) recordPassClientTelemetryFromRequest(r *http.Request, chat chat
 	if tsMs <= 0 {
 		return
 	}
-	if !s.allowPassTelemetryRecord(acct, subnetHash, asn, uaFamily, now) {
+	prev, existed, gen, allowed := s.tryClaimPassTelemetrySlot(acct, subnetHash, asn, uaFamily, now)
+	if !allowed {
 		return
 	}
 	select {
 	case s.passTelemetrySem <- struct{}{}:
 	default:
+		s.rollbackPassTelemetrySlot(acct, prev, existed, gen)
 		return
 	}
 	row := storage.PassClientTelemetryRow{
@@ -496,12 +524,14 @@ func (s *Server) recordPassClientTelemetryAsync(row storage.PassClientTelemetryR
 	if !ok {
 		return
 	}
-	if !s.allowPassTelemetryRecord(row.AccountID, row.SubnetHash, row.ASN, row.UAFamily, time.UnixMilli(row.TimestampMs).UTC()) {
+	prev, existed, gen, allowed := s.tryClaimPassTelemetrySlot(row.AccountID, row.SubnetHash, row.ASN, row.UAFamily, s.now().UTC())
+	if !allowed {
 		return
 	}
 	select {
 	case s.passTelemetrySem <- struct{}{}:
 	default:
+		s.rollbackPassTelemetrySlot(row.AccountID, prev, existed, gen)
 		return
 	}
 	go s.writePassTelemetryRow(tw, row)
@@ -647,7 +677,13 @@ func (s *Server) runPassAbuseScoreTick(ctx context.Context) int {
 			return n
 		}
 		if _, tier := ScorePassAccount(sig, s.cfg.RouterBackend.PassAbuseScoring); tier != "" {
-			if err := s.postPassPaceTier(tickCtx, sig.AccountID, tier); err != nil {
+			leavePost, ok := s.EnterBackgroundWriter()
+			if !ok {
+				return n
+			}
+			err := s.postPassPaceTier(tickCtx, sig.AccountID, tier)
+			leavePost()
+			if err != nil {
 				slog.Warn("pass abuse pace post failed", "account_id", sig.AccountID, "tier", tier, "error", err)
 				continue
 			}

@@ -247,8 +247,28 @@ func TestPassAbuseTelemetryThrottleAndSemSize(t *testing.T) {
 	fullSem.recordPassClientTelemetryAsync(storage.PassClientTelemetryRow{
 		AccountID: "a-sem", TimestampMs: base.Add(time.Second).UnixMilli(), UAFamily: "claude-code",
 	})
+	// Dropped samples on a full semaphore must roll back their throttle claim.
+	fullSem.recordPassClientTelemetryAsync(storage.PassClientTelemetryRow{
+		AccountID: "a-sem-drop", TimestampMs: base.Add(time.Second).UnixMilli(), UAFamily: "curl",
+	})
+	fullSem.passTelemetryThrottleMu.Lock()
+	_, droppedExists := fullSem.passTelemetryThrottle["a-sem-drop"]
+	fullSem.passTelemetryThrottleMu.Unlock()
+	if droppedExists {
+		t.Fatal("semaphore-dropped sample must roll back throttle claim")
+	}
 	if got := len(fullSem.passTelemetrySem); got != passTelemetrySemSize {
 		t.Fatalf("sem len changed: got %d, want %d", got, passTelemetrySemSize)
+	}
+	// Rollover clears burst counter while retaining recent-tuple 15s suppression.
+	if !srv.allowPassTelemetryRecord("a-roll", "", "", "claude-code", base.Add(55*time.Second)) {
+		t.Fatal("seed a-roll")
+	}
+	if srv.allowPassTelemetryRecord("a-roll", "", "", "claude-code", base.Add(62*time.Second)) {
+		t.Fatal("a-roll tuple within 15s must remain suppressed across burst rollover")
+	}
+	if !srv.allowPassTelemetryRecord("a-roll", "", "", "curl", base.Add(62*time.Second)) {
+		t.Fatal("a-roll unseen tuple after rollover must be allowed")
 	}
 	// Fill map to max with stale entries (>1h) and verify eviction keeps map bounded.
 	srv.passTelemetryThrottle = make(map[string]passTelemetrySampleState, passTelemetryThrottleMax)
@@ -306,7 +326,7 @@ func TestPassAbuseScorerFenceAndStopWait(t *testing.T) {
 		t.Fatalf("failed post must return n=0 hits=1, got n=%d hits=%d", n, hits.Load())
 	}
 
-	// Verify stopPassAbuseScorer waits cleanly for an in-flight tick and fence is released before outbound POSTs.
+	// Verify per-POST replication-fence guard is held during each outbound POST and stopPassAbuseScorer waits cleanly.
 	var fenceDuringPost atomic.Int64
 	coordFence := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fenceDuringPost.Store(srv.replicationFence.bgInFlight.Load())
@@ -315,8 +335,8 @@ func TestPassAbuseScorerFenceAndStopWait(t *testing.T) {
 	defer coordFence.Close()
 	srv.cfg.Coordinator.BuyerURL = coordFence.URL
 	srv.client = coordFence.Client()
-	if n := srv.runPassAbuseScoreTick(context.Background()); n != 1 || fenceDuringPost.Load() != 0 {
-		t.Fatalf("expected n=1 with bgInFlight=0 during POST, got n=%d bgInFlight=%d", n, fenceDuringPost.Load())
+	if n := srv.runPassAbuseScoreTick(context.Background()); n != 1 || fenceDuringPost.Load() != 1 || srv.replicationFence.bgInFlight.Load() != 0 {
+		t.Fatalf("expected n=1 with bgInFlight=1 during POST and 0 after, got n=%d during=%d after=%d", n, fenceDuringPost.Load(), srv.replicationFence.bgInFlight.Load())
 	}
 
 	entered := make(chan struct{})

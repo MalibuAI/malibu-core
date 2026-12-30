@@ -282,7 +282,7 @@ func listMarkers(folded []rune, age int) bool {
 			j++
 		}
 		if j > k+1 && j < len(folded) && folded[j] == ')' {
-			if v, ok := ageNumber(string(folded[k+1 : j])); ok || v > 0 {
+			if v, err := strconv.Atoi(string(folded[k+1 : j])); err == nil {
 				seen[v] = true
 			}
 		}

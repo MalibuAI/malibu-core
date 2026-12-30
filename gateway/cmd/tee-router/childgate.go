@@ -119,11 +119,12 @@ func withRunningUsage(prepared []byte) ([]byte, error) {
 // gatedWriter serialises writes to the sealed stream and sends keep-alives
 // while text is held.
 type gatedWriter struct {
-	mu   sync.Mutex
-	ew   *ehbp.DerivedResponseWriter
-	last time.Time
-	err  error
-	done chan struct{}
+	mu       sync.Mutex
+	ew       *ehbp.DerivedResponseWriter
+	last     time.Time
+	err      error
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 func newGatedWriter(ew *ehbp.DerivedResponseWriter) *gatedWriter {
@@ -185,7 +186,7 @@ func (gw *gatedWriter) write(event []byte) error {
 
 // stop ends the keep-alives; no write happens after it returns.
 func (gw *gatedWriter) stop() {
-	close(gw.done)
+	gw.stopOnce.Do(func() { close(gw.done) })
 	gw.mu.Lock()
 	gw.err = io.ErrClosedPipe
 	gw.mu.Unlock()
@@ -457,18 +458,20 @@ func buildChunk(id string, created int64, model string, delta map[string]string,
 }
 
 // relayGatedSSE writes a gated stream to the client and sets the usage
-// trailers for everything received from upstream, on a normal end and on a
-// cut.
+// trailers for everything received from upstream, on a normal end, on a
+// cut and on a failed stream.
 func (tr *teeRouter) relayGatedSSE(w http.ResponseWriter, ew *ehbp.DerivedResponseWriter, upResp *http.Response, reply *childgate.Reply, cancel context.CancelFunc, ctx context.Context, model string, promptBytes int64) {
 	gw := newGatedWriter(ew)
-	usage, stopped, err := streamGatedSSE(ctx, upResp.Body, gw, reply, cancel, model, promptBytes)
+	usage, _, err := streamGatedSSE(ctx, upResp.Body, gw, reply, cancel, model, promptBytes)
 	gw.stop()
 	if err != nil {
+		// No EOF sentinel, so the client sees the stream as broken, but
+		// what was received is still reported: a failed stream is never
+		// billed below what upstream generated.
 		tr.logger.Warn("tee-router gated SSE stream failed; omitting EOF sentinel", "err", err)
-		return
+	} else {
+		_ = ew.Finish()
 	}
-	_ = ew.Finish()
-	_ = stopped
 	c := usage.counts()
 	w.Header().Set(headerUsagePromptTokens, strconv.FormatInt(c.Prompt, 10))
 	w.Header().Set(headerUsageCompletionTok, strconv.FormatInt(c.Completion, 10))

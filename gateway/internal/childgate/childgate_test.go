@@ -266,6 +266,8 @@ func TestJudge(t *testing.T) {
 		{mk(`"truncated":true,`, "safe", "unsafe", -0.01, -5), false, true},
 		{mk(``, "safe", "unsafe", -0.01, -5), false, true},
 		{mk(`"truncated":false,`, "\n\n", "safe", -0.01, -5), false, true},
+		{mk(`"truncated":false,`, " safe", "unsafe", -0.01, -5), false, false},
+		{mk(`"truncated":false,`, "<|eot_id|>", "safe", -0.01, -5), false, true},
 		{[]byte(`{"truncated":false}`), false, true},
 		{[]byte(`not json`), false, true},
 	}

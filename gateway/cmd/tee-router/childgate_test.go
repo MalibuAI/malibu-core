@@ -59,6 +59,7 @@ type gateRig struct {
 	upstreamCalls atomic.Int32
 	upstreamBody  atomic.Value
 	cancelled     atomic.Bool
+	noDone        atomic.Bool // upstream ends without a finish or [DONE]
 	chunks        []string
 }
 
@@ -86,8 +87,10 @@ func newGateRig(t *testing.T, chunks []string) *gateRig {
 			fmt.Fprintf(w, "data: %s\n\n", c)
 			fl.Flush()
 		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
-		fl.Flush()
+		if !rig.noDone.Load() {
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			fl.Flush()
+		}
 	}))
 	t.Cleanup(upstream.Close)
 	guardSrv := httptest.NewServer(rig.guard)
@@ -405,5 +408,23 @@ func TestGateChunkFieldsAreMinted(t *testing.T) {
 	last := res.events[len(res.events)-1]
 	if fr := last["choices"].([]any)[0].(map[string]any)["finish_reason"]; fr != "stop" {
 		t.Fatalf("finish_reason %v", fr)
+	}
+}
+
+func TestGateStreamErrorStillBillsUsage(t *testing.T) {
+	rig := newGateRig(t, []string{
+		chunk("content", strings.Repeat("plain words ", 60), `{"prompt_tokens":10,"completion_tokens":20}`),
+		chunk("content", "more", ""),
+	})
+	rig.noDone.Store(true)
+	res := rig.send(t, reqBody)
+	if res.done {
+		t.Fatal("EOF sentinel sent after a failed upstream stream")
+	}
+	if got := res.trailer.Get(headerUsageCompletionTok); got == "" || got == "0" {
+		t.Fatalf("completion trailer %q after upstream failure", got)
+	}
+	if got := res.trailer.Get(headerUsagePromptTokens); got != "10" {
+		t.Fatalf("prompt trailer %q", got)
 	}
 }

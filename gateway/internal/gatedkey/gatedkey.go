@@ -30,7 +30,8 @@ const (
 	// AppliedValue is AppliedHeader's value. A tee-router release that
 	// changes which limits it applies changes this value, so a gateway
 	// never accepts a tee-router that applies fewer limits than it expects.
-	AppliedValue = "1"
+	// "2": the child-safety gate (SPEC-054 R038) runs on every gated request.
+	AppliedValue = "2"
 
 	// TEERouterOrigin is the only origin a gated request is forwarded to:
 	// tee-router's listener in the measured TEE deployment.
@@ -101,8 +102,8 @@ var allowedRoles = map[string]bool{"system": true, "developer": true, "user": tr
 // BodyRefusal returns a non-empty message when a decrypted gated chat body
 // must be refused with CodeParameterUnsupported: it carries a field outside
 // the allowlist, asks for n other than 1 or for log probabilities, or has a
-// message that is not plain text from a system, developer, user or
-// assistant role. A body that is not a JSON object returns "" and is left
+// message that is not plain text (role and content only) from a system,
+// developer, user or assistant role. A body that is not a JSON object returns "" and is left
 // to the normal request checks, which refuse it.
 func BodyRefusal(body []byte) string {
 	var obj map[string]json.RawMessage
@@ -135,18 +136,16 @@ func BodyRefusal(body []byte) string {
 		}
 		for _, m := range msgs {
 			for k := range m {
-				if k != "role" && k != "content" && k != "name" {
+				// No name field: the gate checks role and content only (R038).
+				if k != "role" && k != "content" {
 					return "Gated requests may only send text messages"
 				}
 			}
-			var role, content, name string
+			var role, content string
 			if json.Unmarshal(m["role"], &role) != nil || !allowedRoles[role] {
 				return "Gated requests may only send text messages"
 			}
 			if raw := bytes.TrimSpace(m["content"]); len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &content) != nil {
-				return "Gated requests may only send text messages"
-			}
-			if raw, ok := m["name"]; ok && json.Unmarshal(raw, &name) != nil {
 				return "Gated requests may only send text messages"
 			}
 		}
@@ -229,3 +228,7 @@ func present(obj map[string]json.RawMessage, field string) (json.RawMessage, boo
 	}
 	return raw, true
 }
+
+// HasDuplicateKeys reports whether any JSON object in body repeats a key.
+// It fails closed: a body it cannot walk to the end also reports true.
+func HasDuplicateKeys(body []byte) bool { return hasDuplicateKeys(body) }

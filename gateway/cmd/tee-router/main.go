@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
@@ -29,6 +30,7 @@ import (
 	"github.com/augstar/macprovider-ehbp"
 
 	"github.com/augstar/macprovider-gateway/internal/attestedupstream"
+	"github.com/augstar/macprovider-gateway/internal/childgate"
 	"github.com/augstar/macprovider-gateway/internal/gatedkey"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
@@ -82,6 +84,10 @@ type config struct {
 	UpstreamPolicySHA256 string
 	// RequireAttestedUpstream refuses plain mode (env only).
 	RequireAttestedUpstream bool
+	// ClassifierURL and GateProvisional configure the child-safety gate
+	// (childgate.go); compose literals, env only.
+	ClassifierURL   string
+	GateProvisional bool
 }
 
 type usageCounts struct {
@@ -123,6 +129,7 @@ type teeRouter struct {
 	evidence             *attestedupstream.Store
 	client               *http.Client
 	logger               *slog.Logger
+	gate                 *childgate.Gate
 }
 
 func isLoopbackHost(host string) bool {
@@ -242,8 +249,13 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	if err != nil {
 		return nil, fmt.Errorf("enclave cache secret: %w", err)
 	}
+	gate, err := newChildGate(cfg.ClassifierURL, cfg.GateProvisional)
+	if err != nil {
+		return nil, err
+	}
 
 	tr := &teeRouter{
+		gate:                 gate,
 		enclaveCache:         enclaveCache,
 		enclaveCacheSecret:   cacheSecret,
 		identity:             id,
@@ -309,6 +321,7 @@ func (tr *teeRouter) handler() http.Handler {
 	mux.HandleFunc("GET /v1/ehbp/attestation", tr.handleAttestation)
 	mux.HandleFunc("GET "+evidencePathPrefix+"{digest}", tr.handleUpstreamEvidence)
 	mux.HandleFunc("GET /healthz", tr.handleHealthz)
+	mux.HandleFunc("GET "+gateCountersPath, tr.handleGateCounters)
 	mux.HandleFunc("POST /v1/chat/completions", tr.handleInference)
 	mux.HandleFunc("POST /v1/responses", tr.handleInference)
 	mux.HandleFunc("POST /v1/messages", tr.handleInference)
@@ -503,8 +516,9 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		plainBody []byte
-		respCtx   *ehbp.ResponseContext
+		plainBody  []byte
+		respCtx    *ehbp.ResponseContext
+		gateCancel context.CancelFunc
 	)
 	if isEncrypted {
 		var err error
@@ -538,12 +552,41 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	// A gated request (gateway hop header, set for every gated key) is
 	// sealed chat only, with reply text only.
-	if gatedHopRequest(r) {
+	var gateReply *childgate.Reply
+	var gatePromptBytes int64
+	gated := gatedHopRequest(r)
+	if gated {
 		if status, code, msg := gatedRequestRefusal(r.URL.Path, isEncrypted, plainBody); status != 0 {
 			clear(plainBody)
 			writeJSONError(w, status, "invalid_request_error", code, msg)
 			return
 		}
+		// The child-safety gate (R038): nothing is sent upstream unless the
+		// request passes; the reply is then held back and checked.
+		msgs, ok := gateMessages(plainBody)
+		outcome := childgate.Unavailable
+		var gateReq *childgate.Request
+		if ok && tr.gate != nil {
+			outcome, gateReq = tr.gate.CheckRequest(r.Context(), msgs)
+		}
+		for i := range msgs {
+			gatePromptBytes += int64(len(msgs[i].Role) + len(msgs[i].Content))
+			msgs[i] = childgate.Message{}
+		}
+		if status, code, msg := gateRefusal(outcome); status != 0 {
+			clear(plainBody)
+			errType := "invalid_request_error"
+			if status >= 500 {
+				errType = "api_error"
+			}
+			writeJSONError(w, status, errType, code, msg)
+			return
+		}
+		gateReply = gateReq.NewReply()
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		r = r.WithContext(ctx)
+		gateCancel = cancel
 	}
 
 	expectedModel := strings.TrimSpace(r.Header.Get(headerExpectedModel))
@@ -634,6 +677,16 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, "invalid_request_error", errCode, errMsg)
 		return
 	}
+	if gated {
+		withUsage, err := withRunningUsage(preparedBody)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a JSON object")
+			return
+		}
+		clear(preparedBody)
+		preparedBody = withUsage
+		defer clear(withUsage)
+	}
 	if strings.TrimSpace(r.Header.Get(headerRequireStream)) == "1" && !isStream {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_stream_required", "Streaming (stream: true) is required when streaming headers are set")
 		return
@@ -657,6 +710,10 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer upResp.Body.Close()
+	if gated {
+		tr.relayGatedResponse(w, r.Context(), upResp, evidence, id, respCtx, gateReply, gateCancel, cmp.Or(expectedModel, bodyModel), gatePromptBytes)
+		return
+	}
 	tr.relayInferenceResponse(w, upResp, evidence, id, respCtx, isEncrypted, isStream, expectedModel)
 }
 
@@ -1583,6 +1640,8 @@ func main() {
 	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 seconds (env "+envShutdownDrain+"; default 15)")
 	flag.StringVar(&cfg.RouteSnapshotPublicKeysJSON, "route-snapshot-public-keys", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT_PUBLIC_KEYS")), "JSON object mapping key_id -> base64 Ed25519 public key for route snapshot verification")
 	flag.Parse()
+	cfg.ClassifierURL = strings.TrimSpace(os.Getenv(envClassifierURL))
+	cfg.GateProvisional = os.Getenv(envGateProvisional) == "1"
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 

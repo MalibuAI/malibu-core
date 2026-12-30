@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -27,6 +29,15 @@ func gatedRequestRefusal(path string, isEncrypted bool, body []byte) (int, strin
 	}
 	if msg := gatedkey.BodyRefusal(body); msg != "" {
 		return http.StatusBadRequest, gatedkey.CodeParameterUnsupported, msg
+	}
+	// The gate checks replies in held-back windows, so gated requests must
+	// stream (R038).
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) != nil || obj == nil {
+		return 0, "", "" // not a JSON object: left to the normal checks, which refuse it
+	}
+	if !bytes.Equal(bytes.TrimSpace(obj["stream"]), []byte("true")) {
+		return http.StatusBadRequest, gatedkey.CodeParameterUnsupported, "Gated requests must stream"
 	}
 	return 0, "", ""
 }

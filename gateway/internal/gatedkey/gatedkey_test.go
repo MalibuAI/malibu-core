@@ -45,13 +45,14 @@ func TestBodyRefusal(t *testing.T) {
 		`{"model":"m","model":"n"}`,
 		`{"model":"m","messages":[{"role":"user","content":null}]}`,
 		`{"model":"m","messages":[{"role":"user","content":"a","name":1}]}`,
+		`{"model":"m","messages":[{"role":"user","content":"a","name":"x"}]}`,
 	}
 	for _, b := range refused {
 		if BodyRefusal([]byte(b)) == "" {
 			t.Errorf("%s: allowed", b)
 		}
 	}
-	if msg := BodyRefusal([]byte(`{"model":"m","messages":[{"role":"user","content":"a","name":"x"}]}`)); msg != "" {
+	if msg := BodyRefusal([]byte(`{"model":"m","messages":[{"role":"user","content":"a"}]}`)); msg != "" {
 		t.Errorf("plain message refused: %s", msg)
 	}
 	if !ModelListed(" DeepSeek-V4.1-Flash-1214-Uncensored-TEE ") || ModelListed("other-tee") {

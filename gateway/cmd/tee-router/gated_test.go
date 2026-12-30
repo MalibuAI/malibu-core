@@ -43,6 +43,13 @@ func TestGatedRequestRefusal(t *testing.T) {
 		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`,
 		`{"model":"m","messages":[{"role":"user"}]}`,
 		`{"model":"m","messages":{"role":"user","content":"x"}}`,
+		// Gated requests must stream (R038).
+		`{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":null}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":"true"}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":1}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi","name":"n"}],"stream":true}`,
 	}
 	for _, body := range refused {
 		if status, code, _ := gatedRequestRefusal(path, true, []byte(body)); status != http.StatusBadRequest || code != gatedkey.CodeParameterUnsupported {
@@ -50,9 +57,9 @@ func TestGatedRequestRefusal(t *testing.T) {
 		}
 	}
 	allowed := []string{
-		`{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"m","n":1,"logprobs":false}`,
-		`{"model":"m","n":null,"logprobs":null}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		`{"model":"m","n":1,"logprobs":false,"stream":true}`,
+		`{"model":"m","n":null,"logprobs":null,"stream":true}`,
 		`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"u"},{"role":"assistant","content":""}],"stream":true,"max_tokens":16384,"reasoning_effort":"low"}`,
 		`{"model":"m","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":5,"temperature":0.2,"top_p":1,"stop":["x"],"seed":1,"frequency_penalty":0,"presence_penalty":0}`,
 		`not json`, // left to the normal checks, which refuse it
@@ -121,11 +128,15 @@ func TestGatedHopHeaderRefusesEndToEnd(t *testing.T) {
 	if upstreamCalls.Load() != 0 {
 		t.Fatal("refused gated request reached upstream")
 	}
-	if code := send(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`, true); code != http.StatusOK {
-		t.Fatalf("gated plain chat = %d", code)
+	// No classifier in this compose: the gate fails closed before upstream.
+	if code := send(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`, true); code != http.StatusServiceUnavailable {
+		t.Fatalf("gated chat without a classifier = %d; want 503", code)
 	}
 	if lastApplied != gatedkey.AppliedValue {
 		t.Fatal("gated response lacked the applied header")
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatal("gated request without a classifier reached upstream")
 	}
 	if code := send(`{"model":"m","messages":[{"role":"user","content":"hi"}],"logprobs":true}`, false); code != http.StatusOK {
 		t.Fatalf("ungated logprobs = %d", code)
@@ -133,7 +144,7 @@ func TestGatedHopHeaderRefusesEndToEnd(t *testing.T) {
 	if lastApplied != "" {
 		t.Fatal("ungated response carried the applied header")
 	}
-	if upstreamCalls.Load() != 2 {
-		t.Fatalf("upstream calls = %d; want 2", upstreamCalls.Load())
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("upstream calls = %d; want 1", upstreamCalls.Load())
 	}
 }

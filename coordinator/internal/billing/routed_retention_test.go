@@ -349,3 +349,75 @@ func TestRoutedRetentionStaleWatermarkIsRechecked(t *testing.T) {
 		t.Fatalf("report %+v, want the two older rows collected below the stale watermark", report)
 	}
 }
+
+// A batch that handles no row (write budget already spent) leaves both
+// cursors untouched and ends the pass as budget spent: it never marks the
+// re-check lap finished or resets a cursor.
+func TestRoutedRetentionZeroProgressBatchKeepsCursors(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	old := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	seedPrepaidAccount(t, store, "acct-rr", 10_000_000)
+	if _, err := store.SetKeyBudget(ctx, "acct-rr", "key_rr", nil, false, old); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct-rr", RequestID: fmt.Sprintf("z%d", i), Model: "m", NormalizedModel: "m",
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 10, MaxOutputTokens: 10,
+			PromptRatePerMtok: 1000, CompletionRateMtok: 2000, GlobalMultiplierPPM: 1_000_000,
+			KeyID: "key_rr", Now: old.Add(time.Duration(i) * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 5, Now: old.Add(time.Duration(i)*time.Minute + time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.now = func() time.Time { return old.Add(90 * 24 * time.Hour) }
+	if err := store.ensureRoutedRetentionSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The main walk has passed rowid 2; the re-check lap is at rowid 1.
+	for name, v := range map[string]int64{routedRetentionPRKWatermark: 2, routedRetentionPRKRecheck: 1} {
+		if _, err := store.db.Exec(`INSERT INTO routed_retention_meta (name, value) VALUES (?, ?)`, name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursors := func() (int64, int64) {
+		w, err := routedRetentionWatermark(ctx, store.db, routedRetentionPRKWatermark)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := routedRetentionWatermark(ctx, store.db, routedRetentionPRKRecheck)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w, r
+	}
+	routedRetentionForceSpent = func() bool { return true }
+	report, err := NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
+	routedRetentionForceSpent = nil
+	if err != nil || !report.PassBudgetSpent || report.DeletedRows != 0 || report.RecheckLapDone || report.CaughtUp {
+		t.Fatalf("zero-progress pass %+v err %v", report, err)
+	}
+	if w, r := cursors(); w != 2 || r != 1 {
+		t.Fatalf("cursors moved on a zero-progress pass: watermark=%d recheck=%d, want 2 and 1", w, r)
+	}
+	if prkCount(t, store, `1`) != 4 {
+		t.Fatal("rows deleted on a zero-progress pass")
+	}
+	// Without the forced budget the pass resumes from the same cursors: the
+	// walk takes rowid 3 (4 is the newest, kept), the lap resumes after
+	// rowid 1 and takes 2 (DeletedRows includes the lap's deletes).
+	report, err = NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
+	if err != nil || report.DeletedRows != 2 || report.RecheckDeletedRows != 1 || !report.RecheckLapDone {
+		t.Fatalf("resumed pass %+v err %v", report, err)
+	}
+	// The finished lap reset its cursor, so the next pass's lap takes rowid 1.
+	report, err = NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
+	if err != nil || report.RecheckDeletedRows != 1 || prkCount(t, store, `1`) != 1 {
+		t.Fatalf("next lap %+v err %v", report, err)
+	}
+}

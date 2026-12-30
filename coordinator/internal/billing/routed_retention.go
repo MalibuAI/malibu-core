@@ -303,6 +303,10 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 	return report, nil
 }
 
+// routedRetentionForceSpent, set only by tests, makes every batch report its
+// write budget spent before the next row.
+var routedRetentionForceSpent func() bool
+
 var (
 	errRoutedRetentionBudget   = errors.New("routed retention pass budget spent")
 	errRoutedRetentionDisabled = errors.New("routed retention disabled during the pass")
@@ -465,7 +469,7 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 			done = true
 			break
 		}
-		if hold.spent(handled) {
+		if hold.spent(handled) || (routedRetentionForceSpent != nil && routedRetentionForceSpent()) {
 			done = false
 			break
 		}
@@ -483,10 +487,10 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 		next = r.rowid
 	}
 	if handled == 0 && !done {
-		// Unreachable (hold.spent(0) is false and limit >= 1, so a non-empty
-		// batch always handles its first row), but a batch that made no
-		// progress must never be repeated by the caller.
-		done = true
+		// A batch that handled no row (not reachable today: hold.spent(0) is
+		// false and limit >= 1) leaves every cursor where it was and ends the
+		// pass as budget spent; it never marks a lap finished.
+		return false, errRoutedRetentionBudget
 	}
 	store := next
 	if upper > 0 && done {

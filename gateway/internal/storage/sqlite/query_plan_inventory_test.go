@@ -220,10 +220,10 @@ func planInventoryGateway() []planCase {
 		// The legacy-window variant appends an upper bound to each count.
 		{name: "legacy signup count (bounded)", class: "hot", src: "store.go",
 			sql: `SELECT COUNT(*) FROM signup_events WHERE provider = 'github' AND client_ip = ? AND created_at >= ?`, appendSQL: ` AND created_at < ?`,
-			srcAlso: []string{"query += ` AND created_at < ?`"}, want: []string{"idx_signup_ip_created (client_ip=? AND created_at>? AND created_at<?)"}},
+			srcAlso: []string{"default:\n\t\treturn 0, nil\n\t}\n\targs := []any{clientIP, windowStart}\n\tif legacyUpperBound != \"\" {\n\t\tquery += ` AND created_at < ?`\n\t\targs = append(args, legacyUpperBound)\n\t}\n\tvar count int"}, want: []string{"idx_signup_ip_created (client_ip=? AND created_at>? AND created_at<?)"}},
 		{name: "demo session count (bounded)", class: "hot", src: "store.go",
 			sql: `SELECT COUNT(*) FROM demo_session_events WHERE client_ip = ? AND created_at >= ?`, appendSQL: ` AND created_at < ?`,
-			srcAlso: []string{"query += ` AND created_at < ?`"}, want: []string{"idx_demo_session_ip_created (client_ip=? AND created_at>? AND created_at<?)"}},
+			srcAlso: []string{"default:\n\t\treturn 0, nil\n\t}\n\targs := []any{clientIP, windowStart}\n\tif legacyUpperBound != \"\" {\n\t\tquery += ` AND created_at < ?`\n\t\targs = append(args, legacyUpperBound)\n\t}\n\tvar count int"}, want: []string{"idx_demo_session_ip_created (client_ip=? AND created_at>? AND created_at<?)"}},
 		{name: "issuance window count", class: "hot", src: "instant_signup.go",
 			sql:  `SELECT COUNT(*) FROM public_issuance_events WHERE surface = ? AND client_ip = ? AND created_at >= ?`,
 			want: []string{"idx_public_issuance_surface_ip_created"}},
@@ -333,4 +333,35 @@ var planGatewayWriteAllow = map[string]string{
 var planGatewayDynamicWriteAllow = map[string]string{
 	"email_notifications.go: ` UPDATE account_identities SET provider_email_verified = 1  #4381c419": "one GitHub identity, by (provider, provider_user_id)",
 	"support_tickets.go: `DELETE FROM support_ticket_drafts WHERE ticket_id IN (` + i #c2720a12":     "by ticket id list",
+	"support_tickets.go: `DELETE FROM support_ticket_messages WHERE ticket_id IN (` + #c1b45916":     "by ticket id list",
+	"support_tickets.go: `DELETE FROM support_tickets WHERE account_id = '' AND ticke #6d45e050":     "by ticket id list (visitor tickets)",
+}
+
+// TestPlanPackageWritesFixture pins the write sweep's parser: statements
+// after a concatenation are still found, consts fold into table names, and
+// a statement extended with += (variable or field) is dynamic.
+func TestPlanPackageWritesFixture(t *testing.T) {
+	got := map[string]bool{} // folded sql (or Go source for dynamic) -> dynamic
+	for _, w := range planPackageWrites(t, "testdata/planwrites") {
+		if w.sql == "" {
+			got[w.src] = true
+		} else {
+			got[w.sql] = false
+		}
+	}
+	want := map[string]bool{
+		"DELETE FROM t WHERE a = ?":        false,
+		"UPDATE t SET b = 1 WHERE a = ?":   false,
+		"UPDATE t SET b = 2 WHERE a = ?":   false,
+		`"DELETE FROM t WHERE a = ?"`:      true,
+		`"UPDATE t SET b = 3 WHERE a = ?"`: true,
+	}
+	for k, dyn := range want {
+		if d, ok := got[k]; !ok || d != dyn {
+			t.Errorf("statement %q: found=%v dynamic=%v, want dynamic=%v (all: %v)", k, ok, d, dyn, got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("found %d statements, want %d: %v", len(got), len(want), got)
+	}
 }

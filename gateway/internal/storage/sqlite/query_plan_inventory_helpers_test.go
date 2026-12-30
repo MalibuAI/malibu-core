@@ -739,8 +739,8 @@ func planPackageWrites(t *testing.T, dir string) []planWrite {
 		ast.Inspect(f, func(n ast.Node) bool {
 			if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.ADD_ASSIGN {
 				for _, l := range as.Lhs {
-					if id, ok := l.(*ast.Ident); ok {
-						extended[id.Name] = true
+					if name := planTargetName(l); name != "" {
+						extended[name] = true
 					}
 				}
 			}
@@ -779,18 +779,35 @@ func planPackageWrites(t *testing.T, dir string) []planWrite {
 			if _, ok := parent.(*ast.ParenExpr); ok {
 				return true
 			}
-			text := prefix(e)
+			// Returning false skips the children and also the nil call
+			// that pops this node, so pop it here.
+			stack = stack[:len(stack)-1]
+			full, ok := fold(e, 0)
+			text := full
+			if !ok {
+				text = prefix(e)
+			}
 			if !planWriteStartRE.MatchString(text) {
 				return false
 			}
 			src := normaliseSQL(string(raw[fset.Position(e.Pos()).Offset:fset.Position(e.End()).Offset]))
 			w := planWrite{file: name, src: src}
-			full, ok := fold(e, 0)
-			if as, isAssign := parent.(*ast.AssignStmt); isAssign {
-				for _, l := range as.Lhs {
-					if id, isIdent := l.(*ast.Ident); isIdent && extended[id.Name] {
+			switch p := parent.(type) {
+			case *ast.AssignStmt:
+				for _, l := range p.Lhs {
+					if extended[planTargetName(l)] {
 						ok = false
 					}
+				}
+			case *ast.ValueSpec:
+				for _, n := range p.Names {
+					if extended[n.Name] {
+						ok = false
+					}
+				}
+			case *ast.KeyValueExpr:
+				if extended[planTargetName(p.Key)] {
+					ok = false
 				}
 			}
 			if ok {
@@ -804,6 +821,18 @@ func planPackageWrites(t *testing.T, dir string) []planWrite {
 		})
 	}
 	return out
+}
+
+// planTargetName names an assignment target: a variable, or the field of
+// a selector (s.q, cfg.query); "" otherwise.
+func planTargetName(e ast.Expr) string {
+	switch e := e.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		return e.Sel.Name
+	}
+	return ""
 }
 
 // assertWritesPlanned checks every UPDATE/DELETE statement of the

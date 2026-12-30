@@ -197,7 +197,7 @@ x-malibu-templates:
       video_input_reference_max_total_bytes: 67108864
       pass_replica_count: 1
       pass_abuse_scoring:
-        enabled: true
+        enabled: false
         trust_asn_header: false
         soft_score_threshold: 50
         deep_score_threshold: 75

@@ -396,7 +396,8 @@ func TestRoutedRetentionZeroProgressBatchKeepsCursors(t *testing.T) {
 		}
 		return w, r
 	}
-	routedRetentionForceSpent = func() bool { return true }
+	t.Cleanup(func() { routedRetentionForceSpent = nil })
+	routedRetentionForceSpent = func(string) bool { return true }
 	report, err := NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
 	routedRetentionForceSpent = nil
 	if err != nil || !report.PassBudgetSpent || report.DeletedRows != 0 || report.RecheckLapDone || report.CaughtUp {
@@ -408,11 +409,23 @@ func TestRoutedRetentionZeroProgressBatchKeepsCursors(t *testing.T) {
 	if prkCount(t, store, `1`) != 4 {
 		t.Fatal("rows deleted on a zero-progress pass")
 	}
-	// Without the forced budget the pass resumes from the same cursors: the
-	// walk takes rowid 3 (4 is the newest, kept), the lap resumes after
-	// rowid 1 and takes 2 (DeletedRows includes the lap's deletes).
+	// Zero progress on the re-check lap itself: the main walk runs (and
+	// catches up), then the lap's first batch handles no row. The lap cursor
+	// must not reset.
+	routedRetentionForceSpent = func(cursor string) bool { return cursor == routedRetentionPRKRecheck }
 	report, err = NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
-	if err != nil || report.DeletedRows != 2 || report.RecheckDeletedRows != 1 || !report.RecheckLapDone {
+	routedRetentionForceSpent = nil
+	// The walk took rowid 3 (4 is the newest, kept); the lap took nothing.
+	if err != nil || !report.CaughtUp || report.RecheckLapDone || !report.PassBudgetSpent || report.RecheckedRows != 0 || report.DeletedRows != 1 {
+		t.Fatalf("zero-progress lap %+v err %v", report, err)
+	}
+	if _, r := cursors(); r != 1 {
+		t.Fatalf("re-check cursor moved on a zero-progress lap batch: %d, want 1", r)
+	}
+	// Without the forced budget the lap resumes after rowid 1 and takes 2
+	// (DeletedRows includes the lap's deletes).
+	report, err = NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
+	if err != nil || report.DeletedRows != 1 || report.RecheckDeletedRows != 1 || !report.RecheckLapDone {
 		t.Fatalf("resumed pass %+v err %v", report, err)
 	}
 	// The finished lap reset its cursor, so the next pass's lap takes rowid 1.

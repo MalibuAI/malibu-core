@@ -303,9 +303,9 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 	return report, nil
 }
 
-// routedRetentionForceSpent, set only by tests, makes every batch report its
-// write budget spent before the next row.
-var routedRetentionForceSpent func() bool
+// routedRetentionForceSpent, set only by tests, makes a batch on the named
+// cursor report its write budget spent before the next row.
+var routedRetentionForceSpent func(cursorName string) bool
 
 var (
 	errRoutedRetentionBudget   = errors.New("routed retention pass budget spent")
@@ -469,7 +469,7 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 			done = true
 			break
 		}
-		if hold.spent(handled) || (routedRetentionForceSpent != nil && routedRetentionForceSpent()) {
+		if hold.spent(handled) || (routedRetentionForceSpent != nil && routedRetentionForceSpent(cursorName)) {
 			done = false
 			break
 		}

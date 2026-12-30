@@ -1124,6 +1124,11 @@ func TestEvidenceRetentionIncrementalVacuumIsBounded(t *testing.T) {
 	if r.AutoVacuumMode != "incremental" || r.Steps != 3 || r.FreelistBefore-r.FreelistAfter != 30 {
 		t.Fatalf("bounded vacuum=%+v", r)
 	}
+	// IncrementalVacuumPages 0 runs no step and, as before the shared loop,
+	// reports no skip reason in INCREMENTAL mode.
+	if p0 := incrementalVacuum(ctx, db, "test", EvidenceRetentionOptions{IncrementalVacuumPages: 0, IncrementalVacuumMaxSteps: 3}); p0.Steps != 0 || p0.FreelistAfter != p0.FreelistBefore || p0.Skipped != "" || p0.AutoVacuumMode != "incremental" {
+		t.Fatalf("zero-page vacuum=%+v", p0)
+	}
 	// MaxSteps 0 runs no step.
 	if r0 := incrementalVacuum(ctx, db, "test", EvidenceRetentionOptions{IncrementalVacuumPages: 10, IncrementalVacuumMaxSteps: 0}); r0.Steps != 0 || r0.FreelistAfter != r0.FreelistBefore {
 		t.Fatalf("zero-step vacuum=%+v", r0)

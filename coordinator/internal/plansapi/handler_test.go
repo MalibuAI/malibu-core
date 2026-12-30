@@ -400,11 +400,57 @@ func TestPlansHandlerMeIncludesFreeAccessSummary(t *testing.T) {
 	if fa := callMe("acct_fa_1", "true", "false").FreeAccess; fa.Tier != "none" || fa.Entitled {
 		t.Fatalf("expected ambiguous duplicate headers rejected to none, got %+v", fa)
 	}
-	if fa := callMe("acct_fa_1", "true").FreeAccess; fa.Tier != config.FreeAccessTierTestDrive || !fa.Entitled || fa.DailyLimit != 25 || fa.RemainingToday != 25 {
-		t.Fatalf("expected test_drive for verified header, got %+v", fa)
+	if fa := callMe("acct_fa_1", "true", "true").FreeAccess; fa.Tier != "none" || fa.Entitled {
+		t.Fatalf("expected duplicate true headers rejected to none, got %+v", fa)
+	}
+	if fa := callMe("acct_fa_1", " TRUE ").FreeAccess; fa.Tier != config.FreeAccessTierTestDrive || !fa.Entitled || fa.DailyLimit != 25 || fa.RemainingToday != 25 {
+		t.Fatalf("expected test_drive for trimmed uppercase true header, got %+v", fa)
 	}
 	seedDeposit(t, store, "acct_fa_ep", "nonce_ep", 5_000_000, now)
 	if fa := callMe("acct_fa_ep", "false").FreeAccess; fa.Tier != config.FreeAccessTierEntryPaid || !fa.Entitled || fa.DailyLimit != 100 {
 		t.Fatalf("expected entry_paid for $5 deposit, got %+v", fa)
+	}
+
+	// Graceful degradation: a free_access query failure omits free_access
+	// rather than failing the core /internal/plans/me response with 503.
+	degradeRL, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "degrade.db"))
+	if err != nil {
+		t.Fatalf("open degrade requestlog store: %v", err)
+	}
+	t.Cleanup(func() { _ = degradeRL.Close() })
+	degradeStore, err := billing.NewStore(degradeRL.DB())
+	if err != nil {
+		t.Fatalf("open degrade billing store: %v", err)
+	}
+	degradeStore.SetFreeAccessConfig(config.FreeAccessConfig{
+		Enabled:             true,
+		GlobalDailyRequests: 1000,
+		Models: []config.FreeAccessModelConfig{
+			{Model: "gpt-6-luna-free", PaidModel: "gpt-6-luna", MinTier: config.FreeAccessTierTestDrive, GlobalDailyRequests: 500},
+		},
+	})
+	if _, err := degradeRL.DB().ExecContext(context.Background(), `DROP TABLE free_access_usage`); err != nil {
+		t.Fatalf("drop free_access_usage: %v", err)
+	}
+	degradeHandler := NewHandler(Deps{
+		GatewayServiceToken: "gw-secret-token",
+		Store:               degradeStore,
+		Logger:              zerolog.Nop(),
+		Now:                 func() time.Time { return now },
+	})
+	degReq := httptest.NewRequest(http.MethodGet, PlansPrefix+"me", nil)
+	degReq.Header.Set("Authorization", "Bearer gw-secret-token")
+	degReq.Header.Set(AccountIDHeader, "acct_deg")
+	degRec := httptest.NewRecorder()
+	degradeHandler.ServeHTTP(degRec, degReq)
+	if degRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 degraded /me, got %d body=%s", degRec.Code, degRec.Body.String())
+	}
+	var degSum billing.PlanAccountSummary
+	if err := json.Unmarshal(degRec.Body.Bytes(), &degSum); err != nil {
+		t.Fatalf("unmarshal degraded me: %v", err)
+	}
+	if degSum.FreeAccess != nil {
+		t.Fatalf("expected free_access omitted on lookup error, got %+v", degSum.FreeAccess)
 	}
 }

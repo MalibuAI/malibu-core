@@ -4384,7 +4384,8 @@ func isInternalMacProviderHeader(key string) bool {
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||
 		lower == "x-macprovider-github-user-id" ||
-		lower == "x-macprovider-buyer-email"
+		lower == "x-macprovider-buyer-email" ||
+		lower == "x-macprovider-account-verified"
 }
 
 // malibuAliasRoute reports a buyer route that reads the aliased headers: the

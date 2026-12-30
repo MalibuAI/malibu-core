@@ -32,8 +32,9 @@ const (
 	// unlimited/checkout only, for consent-gated Meta CAPI matching.
 	BuyerClientIPHeader = "X-MacProvider-Buyer-IP"
 
-	// AccountVerifiedHeader carries whether the account holds a verified OAuth
-	// identity, set exclusively by the gateway on /internal/plans/me.
+	// AccountVerifiedHeader carries whether the account holds a verified
+	// identity (github, google, apple, or email), set exclusively by the
+	// gateway on /internal/plans/me.
 	AccountVerifiedHeader = "X-MacProvider-Account-Verified"
 
 	maxRequestBodyBytes = 16 << 10
@@ -183,11 +184,12 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request, accountID str
 	accountVerified := len(verifiedVals) == 1 && strings.EqualFold(strings.TrimSpace(verifiedVals[0]), "true")
 	fa, err := h.deps.Store.GetFreeAccessAccountSummary(r.Context(), accountID, accountVerified, now)
 	if err != nil {
-		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("free access summary lookup failed")
-		writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not load plan summary")
-		return
+		// free_access is additive (omitempty); degrade gracefully so a transient
+		// lookup error never breaks the core /v1/plans/me response.
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("free access summary lookup failed; omitting free_access")
+	} else {
+		summary.FreeAccess = &fa
 	}
-	summary.FreeAccess = &fa
 	writeJSON(w, http.StatusOK, summary)
 }
 

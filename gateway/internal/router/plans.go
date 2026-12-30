@@ -35,7 +35,8 @@ const (
 	// derived from Stripe webhook calls).
 	plansBuyerClientIPHeader = "X-MacProvider-Buyer-IP"
 	// plansAccountVerifiedHeader carries whether the account holds a verified
-	// OAuth identity on /internal/plans/me, never forwarded from client input.
+	// identity (github, google, apple, or email) on /internal/plans/me, never
+	// forwarded from client input.
 	plansAccountVerifiedHeader = "X-MacProvider-Account-Verified"
 )
 
@@ -165,12 +166,12 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	var extraHeaders map[string]string
 	if route == "me" {
+		// rejectEphemeralTokensForBilling already rejected demo tokens and wallet
+		// sessions above, so derive verification strictly from the validated
+		// account principal rather than raw request headers.
 		accountVerified := false
-		if validation.AccountID != "" && !strings.HasPrefix(validation.AccountID, "demo:") &&
-			strings.TrimSpace(r.Header.Get("X-Demo-Token")) == "" {
-			if bearer, ok := extractBearerToken(r.Header.Get("Authorization")); !ok || !strings.HasPrefix(bearer, walletSessionBearerPrefix) {
-				accountVerified = s.accountHasVerifiedIdentity(r.Context(), validation.AccountID)
-			}
+		if validation.AccountID != "" && !strings.HasPrefix(validation.AccountID, "demo:") {
+			accountVerified = s.accountHasVerifiedIdentity(r.Context(), validation.AccountID)
 		}
 		extraHeaders = map[string]string{
 			plansAccountVerifiedHeader: strconv.FormatBool(accountVerified),

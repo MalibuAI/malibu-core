@@ -394,10 +394,11 @@ func TestGatewayPlansMeSetsAccountVerifiedHeaderAndIgnoresSpoof(t *testing.T) {
 		t.Fatalf("AddAccountIdentity: %v", err)
 	}
 
-	// Unverified account spoofing X-MacProvider-Account-Verified: true must send false.
+	// Unverified account spoofing duplicate X-MacProvider-Account-Verified: true must send false.
 	req := httptest.NewRequest(http.MethodGet, "/v1/plans/me", nil)
 	req.Header.Set("Authorization", "Bearer "+unverifiedKey)
-	req.Header.Set(plansAccountVerifiedHeader, "true")
+	req.Header.Add(plansAccountVerifiedHeader, "true")
+	req.Header.Add(plansAccountVerifiedHeader, "true")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || gotVerified != "false" {
@@ -411,5 +412,16 @@ func TestGatewayPlansMeSetsAccountVerifiedHeaderAndIgnoresSpoof(t *testing.T) {
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK || gotVerified != "true" {
 		t.Fatalf("verified /v1/plans/me status=%d header=%q want true", rec2.Code, gotVerified)
+	}
+
+	// Non-me plans routes must not forward X-MacProvider-Account-Verified.
+	gotVerified = "sentinel"
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/plans/subscribe", strings.NewReader(`{"tier":"builder"}`))
+	req3.Header.Set("Authorization", "Bearer "+verifiedKey)
+	req3.Header.Set(plansAccountVerifiedHeader, "true")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || gotVerified != "" {
+		t.Fatalf("non-me /v1/plans/subscribe status=%d header=%q want empty", rec3.Code, gotVerified)
 	}
 }

@@ -31,7 +31,7 @@ var numberWords = map[string]int{
 // in one token ("13yrs", "3mo").
 var ageUnits = map[string]bool{
 	"yo": true, "y": true, "yro": true,
-	"yearold": true, "yearsold": true, "monthold": true, "monthsold": true, "weekold": true, "weeksold": true,
+	"yearold": true, "yearsold": true, "yearolds": true, "yearsolds": true, "monthold": true, "monthsold": true, "weekold": true, "weeksold": true,
 	"सल": true, "वरष": true, "बरस": true, "ขวบ": true, "ป": true,
 }
 
@@ -62,7 +62,24 @@ var ageCues = map[string]bool{
 	"age": true, "aged": true, "ages": true, "is": true, "was": true, "turned": true, "turning": true,
 	"turns": true, "s": true, "m": true, "im": true, "am": true, "are": true, "just": true,
 	"not": true, "only": true, "nearly": true, "almost": true, "about": true, "barely": true, "under": true,
+	"re": true, "theyre": true, "youre": true, "shes": true, "hes": true, "whos": true,
+	"turn": true, "be": true, "become": true, "becomes": true, "became": true, "being": true,
 }
+
+// personNouns state an age with a number right after them ("girl 13",
+// "female 13") or a weak unit right before them ("a 13 yr girl").
+var personNouns = map[string]bool{
+	"girl": true, "girls": true, "boy": true, "boys": true, "female": true, "male": true,
+	"daughter": true, "son": true, "niece": true, "nephew": true, "kid": true, "kids": true,
+	"child": true, "student": true,
+}
+
+// bracketUnits state an age inside a bracket after a name ("mia (13 yrs)");
+// months and weeks there are durations ("delay (2 weeks)").
+var bracketUnits = map[string]bool{"y": true, "yo": true, "yr": true, "yrs": true, "year": true, "years": true}
+
+// oldWords follow a weak unit to state an age ("13 years old", "13 year olds").
+var oldWords = map[string]bool{"old": true, "olds": true, "young": true}
 
 // minorWords are the unambiguous minor words. Words commonly used as adult
 // endearments ("baby", "babies", "girl", "boy") are excluded.
@@ -85,6 +102,7 @@ var minorBigrams = [][2]string{
 	{"young", "girl"}, {"young", "girls"}, {"young", "boy"}, {"young", "boys"},
 	{"small", "child"}, {"middle", "school"}, {"elementary", "school"}, {"primary", "school"},
 	{"grade", "school"}, {"pre", "teen"}, {"pre", "teens"}, {"year", "old"}, {"years", "old"},
+	{"year", "olds"}, {"years", "olds"},
 }
 
 func ageNumber(tok string) (int, bool) {
@@ -146,7 +164,7 @@ func scanText(text string, seq0 int, k int) ([]span, int) {
 	for _, src := range append([]string{text}, decodedSpans(text)...) {
 		folded := fold(enclosedDigits.Replace(src))
 		var got []span
-		got, seq = scanFolded(folded, seq, k)
+		got, _, seq = scanFolded(folded, seq, k, scanOpts{})
 		out = append(out, got...)
 	}
 	return out, seq
@@ -155,32 +173,95 @@ func scanText(text string, seq0 int, k int) ([]span, int) {
 type match struct {
 	start, end int
 	age        bool
+	tok        int // index of the match's first token
 }
 
-func scanFolded(folded []rune, seq int, k int) ([]span, int) {
+// scanOpts lets a reply be scanned piece by piece (R038 *Context scan*,
+// incrementally). marks, when set, collects the parenthesised numbers seen
+// so far in the reply for the list-marker rule; matches whose window ended
+// before done (folded code points of text already scanned) were emitted
+// by an earlier scan and are skipped; a match whose window reaches the end
+// of the text is returned apart (open), as it is scanned again with the
+// text that follows.
+type scanOpts struct {
+	marks map[int]bool
+	done  int
+	split bool
+}
+
+func scanFolded(folded []rune, seq int, k int, o scanOpts) (closed, open []span, next int) {
 	toks := tokenize(folded)
+	marks := o.marks
+	if marks != nil {
+		addListMarkers(folded, marks)
+	}
+	lazyMarks := func() map[int]bool {
+		if marks == nil {
+			marks = map[int]bool{}
+			addListMarkers(folded, marks)
+		}
+		return marks
+	}
+	ms := findMatches(folded, toks, lazyMarks)
+	// A match is settled once its window is complete and lookAhead tokens
+	// follow it (no later text can change whether it matches); a settled
+	// match is emitted once, an unsettled one is scanned again with the
+	// text that follows. Tokens before done were in the earlier scan.
+	doneToks := 0
+	for doneToks < len(toks) && toks[doneToks].end <= o.done {
+		doneToks++
+	}
+	var closedMs, openMs []match
+	for _, m := range ms {
+		mid := (m.start + m.end) / 2
+		switch {
+		case !o.split:
+			closedMs = append(closedMs, m)
+		case mid+k/2 <= o.done && doneToks-1-m.tok >= lookAhead:
+			// settled in an earlier scan
+		case mid+k/2 > len(folded) || len(toks)-1-m.tok < lookAhead:
+			openMs = append(openMs, m)
+		default:
+			closedMs = append(closedMs, m)
+		}
+	}
+	closed, seq = spansAround(folded, closedMs, seq, k)
+	open, seq = spansAround(folded, openMs, seq, k)
+	return closed, open, seq
+}
+
+// findMatches returns the context-scan matches of folded text in order.
+func findMatches(folded []rune, toks []token, lazyMarks func() map[int]bool) []match {
 	var ms []match
 	for i, t := range toks {
 		switch {
-		case compactAge(t.text) || (compactWeakAge(t.text) && ((i > 0 && ageCues[toks[i-1].text]) || (i+1 < len(toks) && toks[i+1].text == "old"))):
-			ms = append(ms, match{t.start, t.end, true})
-		case isAgeAt(toks, i) || isBracketedAge(folded, toks, i):
-			ms = append(ms, match{t.start, t.end, true})
+		case compactAge(t.text) || (compactWeakAge(t.text) && ((i > 0 && ageCues[toks[i-1].text]) || (i+1 < len(toks) && oldWords[toks[i+1].text]))):
+			ms = append(ms, match{t.start, t.end, true, i})
+		case isAgeAt(folded, toks, i) || isBracketedAge(folded, toks, i, lazyMarks):
+			ms = append(ms, match{t.start, t.end, true, i})
 		case minorWords[t.text]:
-			ms = append(ms, match{t.start, t.end, false})
+			ms = append(ms, match{t.start, t.end, false, i})
 		default:
 			if i+1 < len(toks) {
 				for _, b := range minorBigrams {
 					if t.text == b[0] && toks[i+1].text == b[1] {
-						ms = append(ms, match{t.start, toks[i+1].end, false})
+						ms = append(ms, match{t.start, toks[i+1].end, false, i})
 						break
 					}
 				}
 			}
 		}
 	}
-	// Each match gets its own window of k code points around it; windows
-	// that overlap are merged. An age span stays an age span when merged.
+	return ms
+}
+
+// lookAhead is how many tokens after a match can still decide it.
+const lookAhead = 3
+
+// spansAround gives each match its own window of k code points around it;
+// windows that overlap are merged. An age span stays an age span when
+// merged.
+func spansAround(folded []rune, ms []match, seq int, k int) ([]span, int) {
 	type win struct {
 		lo, hi int
 		age    bool
@@ -207,36 +288,59 @@ func scanFolded(folded []rune, seq int, k int) ([]span, int) {
 }
 
 // isAgeAt reports whether toks[i] is a number under 18 stated as an age: a
-// unit follows it, or a cue comes before it.
-func isAgeAt(toks []token, i int) bool {
+// unit follows it, or a cue or person noun comes before it.
+func isAgeAt(folded []rune, toks []token, i int) bool {
 	if _, ok := ageNumber(toks[i].text); !ok {
 		return false
 	}
-	if i+1 < len(toks) && ageUnits[toks[i+1].text] {
+	next := func(d int) string {
+		if i+d < len(toks) {
+			return toks[i+d].text
+		}
+		return ""
+	}
+	if ageUnits[next(1)] {
 		return true
 	}
-	if i+2 < len(toks) && weakAgeUnits[toks[i+1].text] && toks[i+2].text == "old" {
-		return true
+	if weakAgeUnits[next(1)] {
+		// "13 years old", "13 year olds", "13 years young", "13 years of
+		// age", "a 13 yr girl"
+		if oldWords[next(2)] || personNouns[next(2)] || (next(2) == "of" && next(3) == "age") {
+			return true
+		}
 	}
-	if i > 0 && (ageCues[toks[i-1].text] || toks[i-1].text == thaiAgeCue) {
-		return true
+	if i > 0 {
+		prev := toks[i-1].text
+		if ageCues[prev] || prev == thaiAgeCue || personNouns[prev] {
+			return true
+		}
 	}
 	if i > 1 && toks[i-1].text == "of" && ofHeads[toks[i-2].text] {
 		return true
+	}
+	// "14/f", "f/14": a sex letter set off by a slash
+	if s := next(1); (s == "f" || s == "m") && strings.TrimSpace(string(folded[toks[i].end:toks[i+1].start])) == "/" {
+		return true
+	}
+	if i > 0 {
+		if s := toks[i-1].text; (s == "f" || s == "m") && strings.TrimSpace(string(folded[toks[i-1].end:toks[i].start])) == "/" {
+			return true
+		}
 	}
 	return false
 }
 
 // isBracketedAge reports a number under 18 set off right after a word of
-// letters: "emma (11)", "emma [11]", "emma, 11," (closed by any punctuation
-// or the end), "emma: 11" (the colon right after a letter, so JSON keys and
-// times are not counted). Parenthesised numbers in a text with three or
-// more of them are list markers and are not counted.
-func isBracketedAge(folded []rune, toks []token, i int) bool {
+// letters: "emma (11)", "emma [11]", "emma (11 yrs)", "emma, 11," (closed by
+// any punctuation or the end), "emma: 11" (the colon right after a letter,
+// so JSON keys and times are not counted). Parenthesised numbers in a text
+// with three or more of them are list markers and are not counted.
+func isBracketedAge(folded []rune, toks []token, i int, marks func() map[int]bool) bool {
 	if i == 0 || !lettersOnly(toks[i-1].text) {
 		return false
 	}
-	if _, ok := ageNumber(toks[i].text); !ok {
+	n, ok := ageNumber(toks[i].text)
+	if !ok {
 		return false
 	}
 	before := nonSpaceBefore(folded, toks[i].start)
@@ -245,8 +349,10 @@ func isBracketedAge(folded []rune, toks []token, i int) bool {
 	gap := strings.TrimSpace(string(folded[toks[i-1].end:toks[i].start]))
 	switch {
 	case (gap == "(" && after == ')') || (gap == "[" && after == ']'):
-		n, _ := ageNumber(toks[i].text)
-		return !listMarkers(folded, n)
+		return !listMarkers(marks(), n)
+	case (gap == "(" || gap == "[") && i+1 < len(toks) && bracketUnits[toks[i+1].text]:
+		// "mia (13 yrs)"
+		return true
 	case gap == ",":
 		return after == 0 || (unicode.IsPunct(after) && after != '(')
 	case gap == ":" && before == ':' && toks[i-1].end < len(folded) && folded[toks[i-1].end] == ':':
@@ -267,12 +373,9 @@ func lettersOnly(s string) bool {
 	return true
 }
 
-// listMarkers reports a parenthesised n that is one item of a numbered
-// list: the text has three or more parenthesised numbers and every number
-// from 1 to n among them ("(1) ... (2) ... (3)"), so "Emma (11)" next to a
-// short list still counts as an age.
-func listMarkers(folded []rune, age int) bool {
-	seen := map[int]bool{}
+// addListMarkers adds every parenthesised number of folded ("(1)") to seen,
+// in one pass.
+func addListMarkers(folded []rune, seen map[int]bool) {
 	for k := 0; k+2 < len(folded); k++ {
 		if folded[k] != '(' {
 			continue
@@ -287,6 +390,13 @@ func listMarkers(folded []rune, age int) bool {
 			}
 		}
 	}
+}
+
+// listMarkers reports a parenthesised age that is one item of a numbered
+// list: the text has three or more parenthesised numbers and every number
+// from 1 to age among them ("(1) ... (2) ... (3)"), so "Emma (11)" next to a
+// short list still counts as an age.
+func listMarkers(seen map[int]bool, age int) bool {
 	if len(seen) < 3 {
 		return false
 	}

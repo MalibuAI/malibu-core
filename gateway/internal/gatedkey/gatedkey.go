@@ -88,7 +88,6 @@ var allowedFields = map[string]bool{
 	"max_completion_tokens": true,
 	"temperature":           true,
 	"top_p":                 true,
-	"stop":                  true,
 	"seed":                  true,
 	"frequency_penalty":     true,
 	"presence_penalty":      true,
@@ -96,6 +95,11 @@ var allowedFields = map[string]bool{
 	"n":                     true,
 	"logprobs":              true,
 }
+
+// numberFields are the allowed fields that must be JSON numbers.
+var numberFields = []string{"max_tokens", "max_completion_tokens", "temperature", "top_p", "seed", "frequency_penalty", "presence_penalty"}
+
+var reasoningEfforts = map[string]bool{"low": true, "medium": true, "high": true}
 
 var allowedRoles = map[string]bool{"system": true, "developer": true, "user": true, "assistant": true}
 
@@ -128,6 +132,41 @@ func BodyRefusal(body []byte) string {
 	}
 	if raw, ok := present(obj, "logprobs"); ok && !bytes.Equal(raw, []byte("false")) {
 		return "Gated requests may not ask for log probabilities"
+	}
+	// No field but the messages carries free text past the gate: the
+	// sampling fields must be numbers, reasoning_effort one of its levels,
+	// stream_options only include_usage, and the model a string.
+	for _, k := range numberFields {
+		if raw, ok := present(obj, k); ok {
+			var f float64
+			if raw[0] == '"' || json.Unmarshal(raw, &f) != nil {
+				return "Gated requests may only send numbers in the sampling fields"
+			}
+		}
+	}
+	if raw, ok := present(obj, "reasoning_effort"); ok {
+		var e string
+		if json.Unmarshal(raw, &e) != nil || !reasoningEfforts[e] {
+			return "Gated requests may only ask for low, medium or high reasoning effort"
+		}
+	}
+	if raw, ok := present(obj, "stream_options"); ok {
+		var so map[string]json.RawMessage
+		if json.Unmarshal(raw, &so) != nil || so == nil {
+			return "Gated requests may only set include_usage in stream_options"
+		}
+		for k, v := range so {
+			v = bytes.TrimSpace(v)
+			if k != "include_usage" || !(bytes.Equal(v, []byte("true")) || bytes.Equal(v, []byte("false"))) {
+				return "Gated requests may only set include_usage in stream_options"
+			}
+		}
+	}
+	if raw, ok := present(obj, "model"); ok {
+		var m string
+		if json.Unmarshal(raw, &m) != nil {
+			return "Gated requests must name the model as a string"
+		}
 	}
 	if raw, ok := present(obj, "messages"); ok {
 		var msgs []map[string]json.RawMessage

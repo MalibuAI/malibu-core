@@ -768,6 +768,7 @@ func isIgnoredSafetyRune(r rune) bool {
 		unicode.Is(unicode.Cf, r) ||
 		r == '\u00ad' ||
 		r == '\u034f' ||
+		r == '\u115f' || r == '\u1160' || r == '\u3164' || r == '\uffa0' || // Hangul fillers (blank letters)
 		(r >= 0xfe00 && r <= 0xfe0f) ||
 		(r >= 0xe0100 && r <= 0xe01ef)
 }

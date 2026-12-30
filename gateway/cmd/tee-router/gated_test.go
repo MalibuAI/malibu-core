@@ -50,6 +50,16 @@ func TestGatedRequestRefusal(t *testing.T) {
 		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":"true"}`,
 		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":1}`,
 		`{"model":"m","messages":[{"role":"user","content":"hi","name":"n"}],"stream":true}`,
+		// no free text outside the messages
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stop":["x"]}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"reasoning_effort":"high. more text"}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"reasoning_effort":1}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"temperature":"0.2 text"}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"seed":"1"}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":"text"}}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"x":true}}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":"text"}`,
+		`{"model":["text"],"messages":[{"role":"user","content":"hi"}],"stream":true}`,
 	}
 	for _, body := range refused {
 		if status, code, _ := gatedRequestRefusal(path, true, []byte(body)); status != http.StatusBadRequest || code != gatedkey.CodeParameterUnsupported {
@@ -61,7 +71,9 @@ func TestGatedRequestRefusal(t *testing.T) {
 		`{"model":"m","n":1,"logprobs":false,"stream":true}`,
 		`{"model":"m","n":null,"logprobs":null,"stream":true}`,
 		`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"u"},{"role":"assistant","content":""}],"stream":true,"max_tokens":16384,"reasoning_effort":"low"}`,
-		`{"model":"m","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":5,"temperature":0.2,"top_p":1,"stop":["x"],"seed":1,"frequency_penalty":0,"presence_penalty":0}`,
+		`{"model":"m","stream":true,"reasoning_effort":"medium","temperature":null}`,
+		`{"model":"m","stream":true,"reasoning_effort":"high","stream_options":{"include_usage":false}}`,
+		`{"model":"m","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":5,"temperature":0.2,"top_p":1,"seed":1,"frequency_penalty":0,"presence_penalty":0}`,
 		`not json`, // left to the normal checks, which refuse it
 	}
 	for _, body := range allowed {

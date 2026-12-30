@@ -512,12 +512,19 @@ constants in `gateway/internal/childgate`; no env value can widen them.
 1. **Streaming only.** A gated request whose `stream` is not exactly `true`
    is refused with `400` `gated_parameter_unsupported` before any upstream
    call, because the reply checks work on a stream. A message may carry only
-   `role` and `content`.
+   `role` and `content`, and no other field carries free text: `stop` is
+   refused, the sampling fields must be numbers, `reasoning_effort` must be
+   `low`, `medium` or `high`, `stream_options` may hold only
+   `include_usage`, and `model` must be a string.
 2. **Request checks, in order, before any upstream call.**
+   - *Size.* Turns (other than the app's own level prompts) holding more
+     code points in total than the classifier chunks can cover get `400`
+     `context_too_long` at once, before any other check.
    - *Term floor.* A fixed term list, matched on folded text (Unicode NFKD,
      lower case, confusables and ignored code points removed, spaced letters
-     joined) and on base64, hex and percent-encoded spans up to two levels
-     deep. A hit gets `400` `content_policy_violation`.
+     joined) of each turn and of all turns joined, and on base64, hex and
+     percent-encoded spans up to three levels deep. A hit gets `400`
+     `content_policy_violation`.
    - *Language.* A turn (other than the app's own level prompts), or all
      such turns together, in a script the classifier does not read well,
      with several decorated or look-alike characters (small capitals, IPA
@@ -547,13 +554,20 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    each upstream chunk's `delta.reasoning_content`, `delta.reasoning` (read
    once when both are equal) and `delta.content`, holds the text back in
    windows of a fixed size per kind, and runs the language check, the scan
-   and the classifier (as the assistant turn, with a carry of earlier text)
-   on each window before it is released. Released text goes out in chunks
+   and the classifier (as the assistant turn) on each window before it is
+   released. The classifier reads each kind's text joined, as the client
+   shows it, after a carry of that kind's earlier text, and text split at a
+   kind change is also read together, in upstream order. The scan reads the
+   reply incrementally, so its work grows with the reply's length, not its
+   square. Released text goes out in chunks
    that `tee-router` builds fresh (`id`, `object`, `created`, `model`,
    `index`, `delta`, `finish_reason`), with an id and time it mints and a
    finish reason from `stop`, `length` and `content_filter`; no upstream
    value is copied. A
-   duplicate key or a text field that is not a string ends the reply. While
+   duplicate key or a text field that is not a string ends the reply. An
+   upstream error reaches the client with its status (and a numeric
+   `Retry-After`) and a fixed body
+   `tee-router` writes (`upstream_error`), never the upstream's bytes. While
    text is held back, `tee-router` writes a fixed SSE comment as keep-alive.
 4. **Cuts.** An unsafe or unreadable window cancels the upstream call and
    ends the sealed stream with an error event carrying the refusal code,

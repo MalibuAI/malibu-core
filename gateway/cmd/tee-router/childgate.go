@@ -462,6 +462,7 @@ func buildChunk(id string, created int64, model string, delta map[string]string,
 // cut and on a failed stream.
 func (tr *teeRouter) relayGatedSSE(w http.ResponseWriter, ew *ehbp.DerivedResponseWriter, upResp *http.Response, reply *childgate.Reply, cancel context.CancelFunc, ctx context.Context, model string, promptBytes int64) {
 	gw := newGatedWriter(ew)
+	defer gw.stop()
 	usage, _, err := streamGatedSSE(ctx, upResp.Body, gw, reply, cancel, model, promptBytes)
 	gw.stop()
 	if err != nil {
@@ -490,14 +491,28 @@ func (tr *teeRouter) handleGateCounters(w http.ResponseWriter, r *http.Request) 
 	_ = json.NewEncoder(w).Encode(map[string]any{"hours": tr.gate.Counters().Closed()})
 }
 
+// gatedUpstreamErrorBody is the only error body a gated client gets for an
+// upstream error: no upstream byte reaches a gated key unchecked.
+const gatedUpstreamErrorBody = `{"error":{"message":"The model service returned an error. Try again shortly.","type":"api_error","code":"upstream_error"}}`
+
 // relayGatedResponse writes the response to a gated request. Gated
 // requests are sealed and streamed (gatedRequestRefusal), so a success is
-// always an SSE stream held back by the gate; an upstream error carries no
-// model text and is relayed as relayInferenceResponse relays it.
+// always an SSE stream held back by the gate; an upstream error is relayed
+// with its status and a fixed body tee-router writes, never the upstream's.
 func (tr *teeRouter) relayGatedResponse(w http.ResponseWriter, ctx context.Context, upResp *http.Response, evidence *attestedupstream.Evidence, id *ehbp.Identity, respCtx *ehbp.ResponseContext, reply *childgate.Reply, cancel context.CancelFunc, expectedModel string, promptBytes int64) {
 	if upResp.StatusCode >= 400 {
 		reply.Clear()
-		tr.relayInferenceResponse(w, upResp, evidence, id, respCtx, true, true, expectedModel)
+		_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, defaultMaxErrorRespBytes))
+		fixed := *upResp
+		fixed.Header = http.Header{"Content-Type": []string{"application/json"}}
+		if ra := upResp.Header.Get("Retry-After"); ra != "" {
+			if _, err := strconv.Atoi(ra); err == nil {
+				fixed.Header.Set("Retry-After", ra)
+			}
+		}
+		fixed.Body = io.NopCloser(strings.NewReader(gatedUpstreamErrorBody))
+		fixed.ContentLength = int64(len(gatedUpstreamErrorBody))
+		tr.relayInferenceResponse(w, &fixed, evidence, id, respCtx, true, true, expectedModel)
 		return
 	}
 	if fp, fpErr := id.KeyFingerprint(); fpErr == nil {

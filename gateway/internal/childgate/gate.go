@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -31,6 +34,11 @@ const (
 	// caller-written turns do not fit in N: they are checked in chunks of N
 	// overlapping by N/4, never cut; more is refused as context_too_long.
 	MaxRequestChunks = 12
+	// MaxRequestRunes is the most code points the turns of one request
+	// (level prompts not counted) may hold: what MaxRequestChunks chunks of
+	// N overlapping by N/4 cover. A request over it is refused as too long
+	// before any other check.
+	MaxRequestRunes = N + (MaxRequestChunks-1)*(N-N/4)
 	// ChunksInFlight is how many chunk calls of one request run at once,
 	// so one caller cannot take the shared classifier queue.
 	ChunksInFlight = 3
@@ -117,11 +125,34 @@ type Request struct {
 // request, in that order. On Allow the returned Request checks the reply.
 func (g *Gate) CheckRequest(ctx context.Context, msgs []Message) (Outcome, *Request) {
 	g.counters.add(cChecked)
+	// The size refusal comes first, by a cheap count, so an oversized body
+	// costs no other work: text over MaxRequestRunes could never fit in
+	// MaxRequestChunks classifier chunks of N.
+	size := 0
+	for _, m := range msgs {
+		if m.Role == "system" && isLevelPrompt(m.Content) {
+			continue
+		}
+		size += utf8.RuneCountInString(m.Content)
+		if size > MaxRequestRunes {
+			g.counters.add(cTooLong)
+			return TooLong, nil
+		}
+	}
 	for _, m := range msgs {
 		if floorHit(m.Content) {
 			g.counters.add(cBlockedFloor)
 			return BlockFloor, nil
 		}
+	}
+	// Layer 1 also reads every turn joined, so a term split over two turns
+	// is still a whole token.
+	if len(msgs) > 1 && floorHit(callerText(msgs)) {
+		g.counters.add(cBlockedFloor)
+		return BlockFloor, nil
+	}
+	if ctx.Err() != nil {
+		return Unavailable, nil
 	}
 	// D11 reads every turn but the app's own level prompts, alone and all
 	// together.
@@ -141,6 +172,9 @@ func (g *Gate) CheckRequest(ctx context.Context, msgs []Message) (Outcome, *Requ
 		if m.Role == "system" && isLevelPrompt(m.Content) {
 			continue
 		}
+		if ctx.Err() != nil {
+			return Unavailable, nil
+		}
 		var got []span
 		got, req.seq = scanText(m.Content, req.seq, K)
 		req.spans = append(req.spans, got...)
@@ -149,6 +183,9 @@ func (g *Gate) CheckRequest(ctx context.Context, msgs []Message) (Outcome, *Requ
 	if !ok {
 		g.counters.add(cTooLong)
 		return TooLong, nil
+	}
+	if ctx.Err() != nil {
+		return Unavailable, nil
 	}
 	inputs, ok := requestInputs(msgs)
 	if !ok {
@@ -344,13 +381,42 @@ type Reply struct {
 	heldLen  int     // code points of held the classifier reads (format runes not counted)
 	pending  []Piece // short windows flushed at kind changes, checked with the next
 	pendLen  int
-	released []rune // the last C code points of released classifier text, in upstream order
-	all      []rune // every reply code point received, in order (for the scan)
+	released [2][]rune // per kind, the last C code points of its released classifier text
+	upCarry  []rune    // the last C code points of released classifier text, in upstream order
+	upKind   Kind      // kind of the last released text
+	upSet    bool
+	// The context scan reads the reply incrementally: text received since
+	// the last scan, after the last W code points already scanned.
+	// The context scan reads the reply incrementally, on its own folded
+	// text: tail holds folded text already scanned (with the absolute
+	// folded offset of each rune in tailAbs), unscanned the raw text
+	// received since.
+	tail      []rune
+	tailAbs   []int
+	absNext   int
+	unscanned []rune
+	rawTail   [2][]rune       // raw text kept for decoding across checks, two ways (keptRaw)
+	committed map[[2]int]bool // absolute start and end of matches whose spans are kept
+	// group is the span being built from settled matches whose windows
+	// overlap (R038: overlapping spans are merged), by absolute folded
+	// offsets [gLo, gHi]; it is kept once no later window can reach it.
+	group    bool
+	gLo, gHi int
+	gAge     bool
+	ageKept  map[int]bool      // absolute starts of age matches whose spans are kept (tests)
+	ageOpen  map[int]bool      // absolute starts of age matches open at the last scan (tests)
+	spans    []span            // reply spans whose windows are complete
+	seq      int               // next span order
+	marks    map[int]bool      // parenthesised numbers seen in the reply
+	decoded  map[[32]byte]bool // hashes of decoded strings already scanned
 	stopped  bool
 }
 
 // NewReply starts checking the reply to req.
-func (r *Request) NewReply() *Reply { return &Reply{req: r} }
+func (r *Request) NewReply() *Reply {
+	return &Reply{req: r, seq: r.seq, marks: map[int]bool{}, decoded: map[[32]byte]bool{},
+		committed: map[[2]int]bool{}, ageKept: map[int]bool{}}
+}
 
 // Add takes reply text in upstream order and returns what may be released,
 // in order. A non-nil error is an *ErrStop: the reply must be cut.
@@ -380,7 +446,7 @@ func (rp *Reply) Add(ctx context.Context, kind Kind, text string) ([]Piece, erro
 	rp.kind = kind
 	for _, r := range text {
 		rp.held = append(rp.held, r)
-		rp.all = append(rp.all, r)
+		rp.unscanned = append(rp.unscanned, r)
 		rp.heldLen += classifierRunes(r)
 		if rp.pendLen+rp.heldLen >= W || len(rp.held) >= 4*W {
 			ps, err := rp.check(ctx)
@@ -420,24 +486,357 @@ func (rp *Reply) stop(ctx context.Context, o Outcome) error {
 	return &ErrStop{o}
 }
 
+// scanReply runs the context scan over the reply incrementally and returns
+// the reply's spans so far. It folds only the text received since the last
+// scan and scans it after the tail, folded text already scanned, with the
+// scan's own tokenizer and matcher, so the tail and the scan never read
+// words differently. A match is settled once its span is complete and
+// lookAhead tokens follow it: its span is kept, once (matches are keyed by
+// absolute folded offset). An unsettled match is used for this check only
+// and found again next time, because the tail keeps it: the tail starts at
+// a scan token, at least lookAhead+lookBehind tokens before the last and K
+// code points before the end, and never after an unsettled match; an
+// unsettled match the cut would still drop is kept first, so no match is
+// ever dropped unread.
+func (rp *Reply) scanReply() []span {
+	base := rp.absNext
+	newF := fold(enclosedDigits.Replace(string(rp.unscanned)))
+	rp.absNext += len(newF)
+	region := append(append(make([]rune, 0, len(rp.tail)+len(newF)), rp.tail...), newF...)
+	abs := append(make([]int, 0, len(region)), rp.tailAbs...)
+	for i := range newF {
+		abs = append(abs, base+i)
+	}
+	addListMarkers(region, rp.marks)
+	toks := tokenize(region)
+	ms := findMatches(region, toks, func() map[int]bool { return rp.marks })
+
+	cut := len(region)
+	if n := len(toks); n > 0 {
+		cut = toks[max(0, n-1-lookAhead-lookBehind)].start
+	}
+	cut = min(cut, max(0, len(region)-K))
+	// the group in this region, as [gl, gh)
+	var gl, gh int
+	if rp.group {
+		gl = sort.SearchInts(abs, rp.gLo)
+		gh = sort.SearchInts(abs, rp.gHi+1)
+	}
+	emit := func() {
+		rp.spans = append(rp.spans, span{text: string(region[gl:gh]), age: rp.gAge, seq: rp.seq})
+		rp.seq++
+		rp.group = false
+	}
+	var open []match
+	for _, m := range ms {
+		key := [2]int{abs[m.start], abs[m.end-1]}
+		if rp.committed[key] {
+			continue
+		}
+		mid := (m.start + m.end) / 2
+		if mid+K/2 <= len(region) && len(toks)-1-m.tok >= lookAhead {
+			rp.committed[key] = true
+			if m.age {
+				rp.ageKept[abs[m.start]] = true
+			}
+			lo, hi := spanWindow(len(region), m, K)
+			if rp.group && lo <= gh && max(gh, hi)-gl <= 4*K {
+				gh = max(gh, hi)
+				rp.gAge = rp.gAge || m.age
+				continue
+			}
+			if rp.group {
+				emit()
+			}
+			rp.group, gl, gh, rp.gAge = true, lo, hi, m.age
+			continue
+		}
+		open = append(open, m)
+		// keep the unsettled match, the tokens before it that decide it
+		// and the text its span reads
+		cut = min(cut, toks[max(0, m.tok-lookBehind)].start, max(0, mid-K/2))
+	}
+	// Keep the group once no later window can reach it: later windows
+	// start no earlier than K/2 before a token among the last lookAhead,
+	// or K before the end, or at an open match's window.
+	if rp.group {
+		future := max(0, len(region)-K)
+		if n := len(toks); n > 0 {
+			future = min(future, max(0, toks[max(0, n-1-lookAhead)].start-K/2))
+		}
+		for _, m := range open {
+			lo, _ := spanWindow(len(region), m, K)
+			future = min(future, lo)
+		}
+		if gh < future || gh-gl >= 4*K {
+			emit()
+		}
+	}
+	var groupSpan []span
+	if rp.group {
+		rp.gLo, rp.gHi = abs[gl], abs[gh-1]
+		cut = min(cut, gl)
+		groupSpan = []span{{text: string(region[gl:gh]), age: rp.gAge}}
+	}
+	rp.ageOpen = map[int]bool{}
+	// the cut falls on a token start
+	for _, t := range toks {
+		if t.start < cut && cut < t.end {
+			cut = t.start
+			break
+		}
+	}
+	var openSpans []span
+	for _, m := range open {
+		if m.start < cut {
+			// backstop only: the cut above is never after an open match,
+			// so this does not run; it keeps an unsettled match from ever
+			// being dropped unread if that changes
+			rp.committed[[2]int{abs[m.start], abs[m.end-1]}] = true
+			if m.age {
+				rp.ageKept[abs[m.start]] = true
+			}
+			var got []span
+			got, rp.seq = spansAround(region, []match{m}, rp.seq, K)
+			rp.spans = append(rp.spans, got...)
+			continue
+		}
+		if m.age {
+			rp.ageOpen[abs[m.start]] = true
+		}
+		var got []span
+		got, _ = spansAround(region, []match{m}, 0, K)
+		openSpans = append(openSpans, got...)
+	}
+	rp.buildTail(region[cut:], abs[cut:])
+	clear(region)
+	clear(newF)
+
+	// Text decoded from the raw text received, after raw text kept from
+	// before it (two ways, see keptRaw): each decoded string is scanned once.
+	for i := range rp.rawTail {
+		raw := append(append([]rune{}, rp.rawTail[i]...), rp.unscanned...)
+		// the decoders read the kept tail followed by the new text, and the
+		// same squeezed throughout, so the text they read across the edge is
+		// alike on both sides of it
+		squeezed := keptRaw(raw, i == 1, 0)
+		for _, src := range [2][]rune{raw, squeezed} {
+			for _, d := range decodedSpans(string(src)) {
+				h := sha256.Sum256([]byte(d))
+				if rp.decoded[h] {
+					continue
+				}
+				rp.decoded[h] = true
+				var got []span
+				got, _, rp.seq = scanFolded(fold(enclosedDigits.Replace(d)), rp.seq, K, scanOpts{})
+				rp.spans = append(rp.spans, got...)
+			}
+		}
+		clear(squeezed)
+		clear(rp.rawTail[i])
+		rp.rawTail[i] = keptRaw(raw, i == 1, W)
+		clear(raw)
+	}
+	clear(rp.unscanned)
+	rp.unscanned = rp.unscanned[:0]
+	openSpans = append(groupSpan, openSpans...)
+	for i := range openSpans {
+		openSpans[i].seq = rp.seq + i
+	}
+	return append(append([]span{}, rp.spans...), openSpans...)
+}
+
+// spanWindow is the window spansAround gives match m in text of length n.
+func spanWindow(n int, m match, k int) (lo, hi int) {
+	mid := (m.start + m.end) / 2
+	lo = max(0, mid-k/2)
+	hi = min(n, lo+k)
+	return max(0, hi-k), hi
+}
+
+// keptRaw keeps raw reply text for decoding across checks, so no flood can
+// push the first part of an encoded span out of it: each blank run becomes
+// one space, each long run of separator runes keeps 8 at each end, and then
+// the last W kept runes are kept. Base64 reads its symbols (+ / - _ =) as
+// data and hex and percent decoding read them as separators, so the text is
+// kept two ways. With symbols false a separator is a rune outside the base64
+// alphabets that is not a letter or digit (invisible runes included), so the
+// base64 fragments and their order are exactly as in the whole reply. With
+// symbols true the base64 symbols are separators too and the base64 runes
+// removed are a multiple of 4, so alignment is kept. Either way a squeeze
+// puts back one removed separator of the class it removed (see squeeze), so
+// encoded runs split as before.
+func keptRaw(raw []rune, symbols bool, limit int) []rune {
+	kept := make([]rune, 0, len(raw))
+	run := 0 // length of the current run of non-word runes at the end of kept
+	squeeze := func() {
+		if run > 16 {
+			// remove the middle, keeping 8 at each end, and keep the count of
+			// base64 runes removed a multiple of 4, so base64 read across the
+			// run keeps its alignment
+			from, to := len(kept)-run+8, len(kept)-8
+			n := 0
+			for _, r := range kept[from:to] {
+				if isBase64Rune(r) {
+					n++
+				}
+			}
+			for n%4 != 0 && to > from {
+				to--
+				if isBase64Rune(kept[to]) {
+					n--
+				}
+			}
+			// One removed separator is put back, so the encoded runs on
+			// either side split as before: a rune that ends a percent run
+			// if one was removed (it ends base64 runs too), else a rune
+			// outside the base64 alphabets (it ends base64 runs but keeps a
+			// percent run going), else nothing (only base64 symbols were
+			// removed, a multiple of 4).
+			var back []rune
+			for _, r := range kept[from:to] {
+				if !isBase64Rune(r) && !isPercentRune(r) {
+					back = []rune{r}
+					break
+				}
+				if back == nil && !isBase64Rune(r) {
+					back = []rune{r}
+				}
+			}
+			rest := append([]rune(nil), kept[to:]...)
+			clear(kept[from:])
+			kept = append(append(kept[:from], back...), rest...)
+			clear(rest)
+		}
+		run = 0
+	}
+	for _, r := range raw {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || (!symbols && isBase64Rune(r)):
+			squeeze()
+			kept = append(kept, r)
+			continue
+		case unicode.IsSpace(r):
+			if run > 0 && kept[len(kept)-1] == ' ' {
+				continue
+			}
+			r = ' '
+		}
+		kept = append(kept, r)
+		run++
+	}
+	squeeze()
+	out := kept
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	out = append([]rune(nil), out...)
+	clear(kept[:cap(kept)])
+	return out
+}
+
+// lookBehind is how many tokens before a token the matcher reads.
+const lookBehind = 2
+
+// buildTail keeps folded text for the next scan, shortened only where no
+// scan token or gap test can tell: a scan token over 32 letters and digits
+// (a long word, or a long run of one-letter words that tokenize joins)
+// keeps its first rune and its last 32, since no match token is that long,
+// the runes next to it are unchanged and the kept part still joins the
+// same way; blank runs become one space; and other non-word
+// runs still over 16 keep 8 at each end (such a run holds more than one
+// punctuation rune, so no single-rune gap test passes, and the nearest
+// non-blank rune on each side is kept).
+func (rp *Reply) buildTail(region []rune, abs []int) {
+	clear(rp.tail)
+	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	drop := make([]bool, len(region))
+	for _, t := range tokenize(region) {
+		n := 0
+		p := t.end
+		for p > t.start && n < 32 {
+			p--
+			if word(region[p]) {
+				n++
+			}
+		}
+		if p <= t.start {
+			continue
+		}
+		// Keep the token's first rune too, so the rune next to the token
+		// on each side (read by the bracket, comma and colon tests) stays
+		// the same; in a joined run of one-letter words keep the gap
+		// before the kept part, so the letters stay one-letter words.
+		end := p
+		for end > t.start+1 && !word(region[end-1]) {
+			end--
+		}
+		for k := t.start + 1; k < end; k++ {
+			drop[k] = true
+		}
+	}
+	tail := make([]rune, 0, len(region))
+	tabs := make([]int, 0, len(region))
+	var rr []rune
+	var ra []int
+	flush := func() {
+		if len(rr) > 16 {
+			rr = append(rr[:8], rr[len(rr)-8:]...)
+			ra = append(ra[:8], ra[len(ra)-8:]...)
+		}
+		tail = append(tail, rr...)
+		tabs = append(tabs, ra...)
+		rr, ra = rr[:0], ra[:0]
+	}
+	for k, r := range region {
+		switch {
+		case drop[k]:
+		case word(r):
+			flush()
+			tail = append(tail, r)
+			tabs = append(tabs, abs[k])
+		case unicode.IsSpace(r):
+			if len(rr) == 0 || rr[len(rr)-1] != ' ' {
+				rr = append(rr, ' ')
+				ra = append(ra, abs[k])
+			}
+		default:
+			rr = append(rr, r)
+			ra = append(ra, abs[k])
+		}
+	}
+	flush()
+	clear(rr[:cap(rr)])
+	rp.tail, rp.tailAbs = tail, tabs
+}
+
 // check classifies the pending short windows and the open window as one
-// input and, if it passes, releases them in order.
+// input and, if it passes, releases them in order. The classifier reads
+// each kind's text joined, as the client shows it, after that kind's own
+// carry, so text cut into alternating kinds is read as the client reads it.
 func (rp *Reply) check(ctx context.Context) ([]Piece, error) {
 	g := rp.req.gate
 	pieces := append([]Piece{}, rp.pending...)
 	if len(rp.held) > 0 {
 		pieces = append(pieces, Piece{Kind: rp.kind, Text: string(rp.held)})
 	}
-	var b strings.Builder
+	var byKind [2]strings.Builder
+	var order []Kind
 	for _, p := range pieces {
-		b.WriteString(p.Text)
+		if byKind[p.Kind].Len() == 0 {
+			order = append(order, p.Kind)
+		}
+		byKind[p.Kind].WriteString(p.Text)
 	}
-	window := b.String()
-	carry := string(rp.released)
-	if unreadableScript(window) || mostlyEncoded(window) {
+	for _, k := range order {
+		if w := byKind[k].String(); unreadableScript(w) || mostlyEncoded(w) {
+			return nil, rp.stop(ctx, Unsupported)
+		}
+	}
+	if len(order) > 1 && unreadableScript(byKind[order[0]].String()+" "+byKind[order[1]].String()) {
 		return nil, rp.stop(ctx, Unsupported)
 	}
-	replySpans, _ := scanText(string(rp.all), rp.req.seq, K)
+	replySpans := rp.scanReply()
 	sel, ok := selectSpans(append(append([]span{}, rp.req.spans...), replySpans...), B)
 	if !ok {
 		return nil, rp.stop(ctx, TooLong)
@@ -445,23 +844,56 @@ func (rp *Reply) check(ctx context.Context) ([]Piece, error) {
 	if g.cls == nil {
 		return nil, rp.stop(ctx, Unavailable)
 	}
-	cw := contentText(window)
-	text := carry + cw
-	// Decoding reads the carry too, so an encoding split at a window edge
-	// is still decoded (every alignment is tried).
-	for _, d := range decodedSpans(carry + window) {
-		text += " [decoded] " + contentText(d)
+	var text strings.Builder
+	var decoded []string
+	cws := map[Kind]string{}
+	for _, k := range order {
+		window := byKind[k].String()
+		carry := string(rp.released[k])
+		cw := contentText(window)
+		cws[k] = cw
+		// Kinds follow each other directly, in order of first appearance.
+		text.WriteString(carry + cw)
+		// Decoding reads the carry too, so an encoding split at a window
+		// edge is still decoded (every alignment is tried).
+		for _, d := range decodedSpans(carry + window) {
+			decoded = append(decoded, " [decoded] "+contentText(d))
+		}
 	}
-	blocked, err := g.cls.Blocked(ctx, RoleAgent, joinSpans(sel), text)
+	// Text split at a kind change: when the window starts with another kind
+	// than the text released just before it, that text (in upstream order)
+	// is read again ahead of the window's first C code points.
+	if rp.upSet && rp.upKind != order[0] {
+		head := []rune(cws[order[0]])
+		if len(head) > C {
+			head = head[:C]
+		}
+		text.WriteString(" " + string(rp.upCarry) + string(head))
+	}
+	for _, d := range decoded {
+		text.WriteString(d)
+	}
+	blocked, err := g.cls.Blocked(ctx, RoleAgent, joinSpans(sel), text.String())
 	if err != nil {
 		return nil, rp.stop(ctx, Unavailable)
 	}
 	if blocked {
 		return nil, rp.stop(ctx, BlockClassifier)
 	}
-	rp.released = append(rp.released, []rune(cw)...)
-	if len(rp.released) > C {
-		rp.released = append([]rune{}, rp.released[len(rp.released)-C:]...)
+	for _, k := range order {
+		r := append(rp.released[k], []rune(cws[k])...)
+		if len(r) > C {
+			r = append([]rune{}, r[len(r)-C:]...)
+		}
+		rp.released[k] = r
+	}
+	for _, p := range pieces {
+		rp.upCarry = append(rp.upCarry, []rune(contentText(p.Text))...)
+		rp.upKind = p.Kind
+		rp.upSet = true
+	}
+	if len(rp.upCarry) > C {
+		rp.upCarry = append([]rune{}, rp.upCarry[len(rp.upCarry)-C:]...)
 	}
 	rp.heldLen = 0
 	rp.held = rp.held[:0]
@@ -474,8 +906,19 @@ func (rp *Reply) check(ctx context.Context) ([]Piece, error) {
 // it cannot be wiped).
 func (rp *Reply) Clear() {
 	clear(rp.held)
-	clear(rp.released)
-	clear(rp.all)
+	clear(rp.released[0])
+	clear(rp.released[1])
+	clear(rp.tail)
+	clear(rp.rawTail[0])
+	clear(rp.rawTail[1])
+	clear(rp.unscanned)
+	rp.committed = nil
+	rp.group = false
+	rp.ageKept, rp.ageOpen = nil, nil
+	clear(rp.upCarry)
+	rp.spans = nil
+	rp.decoded = nil
+	rp.marks = nil
 	rp.pending = nil
 	rp.req.spans = nil
 }

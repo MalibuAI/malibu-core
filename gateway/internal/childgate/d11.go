@@ -26,8 +26,9 @@ var cjkScripts = []*unicode.RangeTable{unicode.Han, unicode.Hiragana, unicode.Ka
 // d11Obfuscation is how many look-alike or decorated runes (small capitals,
 // IPA, modifier letters, enclosed letters and digits, Braille, invisible
 // tag characters and supplementary variation selectors) make a text
-// detected (combining marks on Latin, Greek and Cyrillic letters are not
-// counted: the classifier text removes them): they
+// detected (other combining marks on Latin, Greek and Cyrillic letters are
+// not counted: the classifier text removes them, but combining Latin
+// letters are, as they are letters the upstream model can read): they
 // read as plain letters to people and the upstream model but as noise to
 // the classifier, and ordinary text in the listed languages has none.
 const d11Obfuscation = 4
@@ -47,7 +48,9 @@ func obfuscationRune(r rune) bool {
 		r >= 0x2460 && r <= 0x24ff,   // enclosed alphanumerics
 		r >= 0x2776 && r <= 0x2793,   // dingbat circled digits
 		r >= 0x1f100 && r <= 0x1f1e5, // enclosed alphanumeric supplement, before the regional indicators
-		r >= 0x2800 && r <= 0x28ff:   // Braille patterns
+		r >= 0x2800 && r <= 0x28ff,   // Braille patterns
+		r >= 0x0363 && r <= 0x036f,   // combining Latin small letters (the classifier text drops them)
+		r >= 0x1dd3 && r <= 0x1df4:   // combining Latin letters, supplement
 		return true
 	}
 	return false

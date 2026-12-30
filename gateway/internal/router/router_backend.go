@@ -5237,6 +5237,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			if releaseProbe != nil {
 				// Release the pre-admit probe immediately once Pass is confirmed
 				// while keeping the global/model slot held for the stream lifetime.
+				// Coordinator admitPassCheckTx is the sole replica-safe authority
+				// for Pass max_concurrent_slots (enforced under BEGIN IMMEDIATE
+				// across active pass_applied=1 holds before payg_fallback and caps;
+				// Pass holds are never offline-eligible).
 				releaseProbe()
 			}
 			s.notePassAdmit(subject.AccountID, modelCfg.ID, true)
@@ -5309,6 +5313,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				ok             bool
 			)
 			if admitResp.PassApplied {
+				// Coordinator admitPassCheckTx enforces Pass max_concurrent_slots
+				// across replicas, so re-acquire only global/model slots here
+				// (same pattern as Unlimited handoff above).
 				rel, code, ok = s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, paceWait)
 			} else {
 				rel, reacqRemaining, code, ok, _ = s.routerBackend.acquireSlotsWithRemaining(r.Context(), modelCfg.ID, subject.AccountID, accountConc, paceWait)

@@ -869,3 +869,103 @@ func TestPassHalfNegativeCacheStillProbes(t *testing.T) {
 		t.Fatalf("3rd Pass stream = %d %s, want 200", thirdRec.Code, thirdRec.Body.String())
 	}
 }
+
+func TestPassMixedModelsNegativeMarkDoesNotBlockCoveredModel(t *testing.T) {
+	e := newUnlimitedHarness(t, 2)
+	var active atomic.Int32
+	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
+		if req.Model == paygTestModel {
+			return http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-payg-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+			}
+		}
+		if active.Add(1) > 3 {
+			active.Add(-1)
+			return http.StatusTooManyRequests, map[string]any{
+				"error": map[string]any{
+					"type":    "rate_limit_exceeded",
+					"code":    "pass_slots_busy",
+					"message": "Pass concurrent request limit reached; retry shortly.",
+				},
+			}
+		}
+		return http.StatusOK, routedBillingAdmitResponse{
+			HoldID: "hold-pass-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+			Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0,
+			PassApplied: true, PassTier: "pass",
+		}
+	}
+
+	// Non-covered model admit sets negative Pass mark on paygTestModel only.
+	if rec := e.do(paygTestModel, "payg", nil); rec.Code != http.StatusOK {
+		t.Fatalf("payg call = %d %s", rec.Code, rec.Body.String())
+	}
+	if !e.srv.passNegativeCached("acct_unlimited", paygTestModel) {
+		t.Fatal("expected negative Pass mark on non-covered model")
+	}
+	if e.srv.passNegativeCached("acct_unlimited", unlimitedTestModel) {
+		t.Fatal("negative Pass mark on non-covered model must not affect covered model")
+	}
+
+	// 3 concurrent Pass requests on the covered model still probe past accountConc=2 and succeed; 4th hits coordinator pass_slots_busy.
+	recs := make([]*httptest.ResponseRecorder, 3)
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			recs[idx] = e.do(unlimitedTestModel, "block", nil)
+		}(i)
+	}
+	for range 3 {
+		select {
+		case <-e.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected all 3 covered-model Pass requests to start despite negative mark on non-covered model")
+		}
+	}
+	fourth := e.do(unlimitedTestModel, "fourth", nil)
+	if fourth.Code != http.StatusTooManyRequests || !strings.Contains(fourth.Body.String(), "pass_slots_busy") {
+		t.Fatalf("4th covered-model request = %d %s, want 429 pass_slots_busy", fourth.Code, fourth.Body.String())
+	}
+	close(e.release)
+	wg.Wait()
+	for i, rec := range recs {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("covered-model request %d = %d %s, want 200", i, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestPassPaceReleasedLeaseAcquiresGlobalSlots(t *testing.T) {
+	e := newUnlimitedHarness(t, 1)
+	var calls atomic.Int32
+	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
+		if calls.Add(1) == 1 {
+			return http.StatusTooManyRequests, map[string]any{
+				"error": map[string]any{
+					"type":           "rate_limit_exceeded",
+					"code":           "plan_slow_lane_paced",
+					"message":        "paced",
+					"retry_after_ms": 20,
+				},
+			}
+		}
+		return http.StatusOK, routedBillingAdmitResponse{
+			HoldID: "hold-after-pace-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+			Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0,
+			PassApplied: true, PassTier: "pass",
+		}
+	}
+	rec := e.do(unlimitedTestModel, "pace-to-pass", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paceReleasedLease->PassApplied = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if !e.srv.passEntitledFor("acct_unlimited", unlimitedTestModel) {
+		t.Fatal("expected positive Pass mark after pace transition")
+	}
+	if got := rec.Header().Get("X-RateLimit-Limit-Requests"); got != "" {
+		t.Fatalf("paceReleasedLease->PassApplied emitted misleading X-RateLimit-Limit-Requests: %q", got)
+	}
+}

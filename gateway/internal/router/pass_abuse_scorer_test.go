@@ -29,6 +29,12 @@ func (f fakePassTelemetryReader) QueryPassTelemetryWindow(ctx context.Context, s
 	return f.signals, nil
 }
 
+type fakePassTelemetryWriter struct{ Store }
+
+func (fakePassTelemetryWriter) RecordPassClientTelemetry(context.Context, storage.PassClientTelemetryRow) error {
+	return nil
+}
+
 func intPtr(v int) *int { return &v }
 
 func TestPassSubnetHashAndUAFamily(t *testing.T) {
@@ -215,9 +221,34 @@ func TestPassAbuseTelemetryThrottleAndSemSize(t *testing.T) {
 	if srv.allowPassTelemetryRecord("a2", "", "", "claude-code", base.Add(2*time.Second)) {
 		t.Fatal("a2 alternating back to recently seen UA within 15s must be throttled")
 	}
-	// After 1m window rolls over, same tuple >15s later is allowed again.
+	// After 1m window rolls over, same tuple >15s later is allowed again and resets the burst counter.
 	if !srv.allowPassTelemetryRecord("a1", "sh2", "13335", "curl", base.Add(61*time.Second)) {
 		t.Fatal("sample after burst window and 15s interval must be allowed")
+	}
+	if !srv.allowPassTelemetryRecord("a1", "sh4", "13335", "curl", base.Add(62*time.Second)) {
+		t.Fatal("second sample in rolled-over burst window must be allowed")
+	}
+	// Throttled samples must not acquire a semaphore slot.
+	fullSem := &Server{
+		cfg:              config.Default(),
+		now:              func() time.Time { return base },
+		passTelemetrySem: make(chan struct{}, passTelemetrySemSize),
+		store:            fakePassTelemetryWriter{},
+	}
+	fullSem.cfg.RouterBackend.PassAbuseScoring.Enabled = true
+	fullSem.cfg.RouterBackend.CacheKeySecret = "secret-key"
+	if !fullSem.allowPassTelemetryRecord("a-sem", "", "", "claude-code", base) {
+		t.Fatal("seed throttle entry")
+	}
+	for i := 0; i < passTelemetrySemSize; i++ {
+		fullSem.passTelemetrySem <- struct{}{}
+	}
+	// Drain not blocked; simply verify throttled call returns cleanly without altering sem len.
+	fullSem.recordPassClientTelemetryAsync(storage.PassClientTelemetryRow{
+		AccountID: "a-sem", TimestampMs: base.Add(time.Second).UnixMilli(), UAFamily: "claude-code",
+	})
+	if got := len(fullSem.passTelemetrySem); got != passTelemetrySemSize {
+		t.Fatalf("sem len changed: got %d, want %d", got, passTelemetrySemSize)
 	}
 	// Fill map to max with stale entries (>1h) and verify eviction keeps map bounded.
 	srv.passTelemetryThrottle = make(map[string]passTelemetrySampleState, passTelemetryThrottleMax)

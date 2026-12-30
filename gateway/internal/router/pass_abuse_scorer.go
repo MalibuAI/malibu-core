@@ -459,13 +459,12 @@ func (s *Server) recordPassClientTelemetryFromRequest(r *http.Request, chat chat
 	if tsMs <= 0 {
 		return
 	}
+	if !s.allowPassTelemetryRecord(acct, subnetHash, asn, uaFamily, now) {
+		return
+	}
 	select {
 	case s.passTelemetrySem <- struct{}{}:
 	default:
-		return
-	}
-	if !s.allowPassTelemetryRecord(acct, subnetHash, asn, uaFamily, now) {
-		<-s.passTelemetrySem
 		return
 	}
 	row := storage.PassClientTelemetryRow{
@@ -497,13 +496,12 @@ func (s *Server) recordPassClientTelemetryAsync(row storage.PassClientTelemetryR
 	if !ok {
 		return
 	}
+	if !s.allowPassTelemetryRecord(row.AccountID, row.SubnetHash, row.ASN, row.UAFamily, time.UnixMilli(row.TimestampMs).UTC()) {
+		return
+	}
 	select {
 	case s.passTelemetrySem <- struct{}{}:
 	default:
-		return
-	}
-	if !s.allowPassTelemetryRecord(row.AccountID, row.SubnetHash, row.ASN, row.UAFamily, time.UnixMilli(row.TimestampMs).UTC()) {
-		<-s.passTelemetrySem
 		return
 	}
 	go s.writePassTelemetryRow(tw, row)

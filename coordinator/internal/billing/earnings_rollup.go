@@ -1143,6 +1143,10 @@ func (s *Store) maintenanceTransact(ctx context.Context, fn func(context.Context
 		}
 		return err
 	}
+	// Earnings and routed-charge rollup maintenance holds the writer from
+	// here to the end: warn when one step is slow (rate-limited, no ids).
+	began := time.Now()
+	defer func() { sqliteutil.ObserveSlowStep("billing_rollup_maintenance", time.Since(began), -1) }()
 	committed := false
 	defer func() {
 		if !committed {

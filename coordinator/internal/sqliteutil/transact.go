@@ -34,6 +34,8 @@ func Transact(ctx context.Context, db *sql.DB, fn func(context.Context, *sql.Con
 
 // TransactObserved is Transact with optional timing observation for the
 // sql.DB connection wait and full BEGIN IMMEDIATE..COMMIT/ROLLBACK duration.
+// A non-empty component also feeds the slow-step warning (ObserveSlowStep)
+// with the time the write lock was held, with or without an observer.
 func TransactObserved(ctx context.Context, db *sql.DB, component string, observer Observer, fn func(context.Context, *sql.Conn) error) (err error) {
 	connWaitStarted := time.Now()
 	conn, cerr := db.Conn(ctx)
@@ -44,18 +46,25 @@ func TransactObserved(ctx context.Context, db *sql.DB, component string, observe
 	defer conn.Close()
 
 	txStarted := time.Now()
+	var locked time.Time
 	txErr := true
 	defer func() {
 		if err == nil && !txErr {
 			observeTransactionDuration(observer, component, nil, time.Since(txStarted))
-			return
+		} else {
+			observeTransactionDuration(observer, component, err, time.Since(txStarted))
 		}
-		observeTransactionDuration(observer, component, err, time.Since(txStarted))
+		// The slow-step warning counts from BEGIN IMMEDIATE's success, so
+		// waiting for another writer's lock is not reported as this step.
+		if component != "" && !locked.IsZero() {
+			ObserveSlowStep(component, time.Since(locked), -1)
+		}
 	}()
 
 	if err := BeginImmediate(ctx, conn); err != nil {
 		return err
 	}
+	locked = time.Now()
 	committed := false
 	defer func() {
 		if !committed {

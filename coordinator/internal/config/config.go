@@ -2371,6 +2371,15 @@ type BillingConfig struct {
 	// reader's window and runs paced incremental vacuum (Epic
 	// #355). On by default; `enabled: false` is the kill switch.
 	RoutedRetention RoutedRetentionConfig `yaml:"routed_retention"`
+	// SlowStepWarnMS is the slow-step warning threshold for coordinator
+	// database write steps (billing write transactions run through
+	// TransactObserved or withImmediateTx, and retention, rollup and vacuum
+	// steps; RunSettlement is not covered yet): a step holding the writer
+	// this long logs one
+	// rate-limited sqlite_slow_step warning (operation name, duration, row
+	// count). Default 500, in [0, 600000]; 0 turns the warnings off.
+	// SIGHUP-reloadable.
+	SlowStepWarnMS int `yaml:"slow_step_warn_ms"`
 	// MediaRateCard prices image and video generation per output unit
 	// (SPEC-005 §2.1e). Empty means every media request is refused as
 	// unpriced. SIGHUP-reloadable; a hold freezes the price it admitted at.
@@ -2808,6 +2817,7 @@ func Default() Config {
 				MinSettlementCycles: 5,
 			},
 			RoutedRetention: DefaultRoutedRetentionConfig(),
+			SlowStepWarnMS:  DefaultSlowStepWarnMS,
 		},
 		Settlement: SettlementConfig{
 			CadenceDays:                 7,
@@ -4349,6 +4359,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateRoutedRetention(); err != nil {
+		return err
+	}
+	if err := c.validateSlowStepWarn(); err != nil {
 		return err
 	}
 	if err := c.validatePrepaid(); err != nil {

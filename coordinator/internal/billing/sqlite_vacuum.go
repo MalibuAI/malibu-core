@@ -56,7 +56,7 @@ func boundedIncrementalVacuum(ctx context.Context, db *sql.DB, p vacuumPolicy) v
 	if out.Mode != 2 || p.StepPages <= 0 {
 		return out
 	}
-	pacer := newRetentionPacer(ctx, db, p.MaxHold, p.Pause, p.StepPages)
+	pacer := newRetentionPacer(ctx, db, "incremental_vacuum", p.MaxHold, p.Pause, p.StepPages)
 	pacer.size = min(retentionFirstPages, pacer.maxBatch)
 	until := time.Now().Add(p.Budget)
 	for out.Steps < p.MaxSteps {

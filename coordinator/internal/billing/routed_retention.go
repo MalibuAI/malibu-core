@@ -268,7 +268,7 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 	if err := s.ensureRoutedRetentionSchema(ctx); err != nil {
 		return report, err
 	}
-	pacer := newRetentionPacer(ctx, s.db, opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
+	pacer := newRetentionPacer(ctx, s.db, "routed_retention", opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
 	deadline := began.Add(opts.PassBudget)
 	pacer.mayRun = func() error {
 		if !time.Now().Before(deadline) {

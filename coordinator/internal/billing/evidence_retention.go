@@ -1861,7 +1861,7 @@ func (s *Store) RunEvidenceRetention(ctx context.Context, opts EvidenceRetention
 			return EvidenceRetentionReport{}, err
 		}
 	}
-	opts.pacer = newRetentionPacer(ctx, s.db, opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
+	opts.pacer = newRetentionPacer(ctx, s.db, "evidence_retention", opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
 	now := s.nowUTC()
 	deadline := now.Add(opts.RunBudget)
 	report = newEvidenceRetentionReport(false, now)

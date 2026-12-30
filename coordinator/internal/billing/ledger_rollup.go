@@ -480,7 +480,7 @@ func (s *Store) RunLedgerRollup(ctx context.Context, opts LedgerRollupOptions) (
 			return LedgerRollupReport{}, err
 		}
 	}
-	opts.pacer = newRetentionPacer(ctx, s.db, opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
+	opts.pacer = newRetentionPacer(ctx, s.db, "ledger_rollup", opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
 	report = LedgerRollupReport{Status: ledgerRollupStatusNothingDue}
 	defer func() {
 		report.Batches = opts.pacer.batches

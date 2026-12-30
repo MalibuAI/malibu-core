@@ -226,7 +226,7 @@ func TestRetentionSplitsBatchesThatHoldTheWriterTooLong(t *testing.T) {
 // each sleep.
 func fakePacer(t *testing.T, store *Store, maxHold, pause time.Duration, maxBatch int) (p *retentionPacer, clock *time.Time, slept *[]time.Duration) {
 	t.Helper()
-	p = newRetentionPacer(context.Background(), store.db, maxHold, pause, maxBatch)
+	p = newRetentionPacer(context.Background(), store.db, "test", maxHold, pause, maxBatch)
 	p.walPath = ""
 	clock, slept = new(time.Time), new([]time.Duration)
 	*clock = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -392,7 +392,7 @@ func TestRetentionPacerWatchesTheMainDatabaseWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := newRetentionPacer(context.Background(), store.db, 0, 0, 1)
+	p := newRetentionPacer(context.Background(), store.db, "test", 0, 0, 1)
 	if p.walPath != want || p.maxHold != retentionMaxWriteHold {
 		t.Fatalf("pacer=%s want WAL of %q and the default hold", fmt.Sprintf("%+v", p), want)
 	}

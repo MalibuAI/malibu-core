@@ -214,13 +214,15 @@ func (s *Store) foldWholesaleGroups(ctx context.Context, cutoffText string, grou
 	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return 0, 0, err
 	}
+	began := time.Now()
+	var deleted int64
 	committed := false
 	defer func() {
 		if !committed {
 			sqliteutil.Rollback(conn)
 		}
+		sqliteutil.ObserveSlowStep("wholesale_request_log_fold", time.Since(began), deleted)
 	}()
-	var deleted int64
 	done := 0
 	for _, g := range groups {
 		if done > 0 && deleted >= wholesaleFoldRowsPerTx {

@@ -219,6 +219,9 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "logging: %v\n", err)
 		os.Exit(1)
 	}
+	// Slow-step warnings for coordinator database write steps (Epic #355),
+	// set before any store opens so startup work honours the config.
+	sqliteutil.SetSlowStepThreshold(time.Duration(cfg.Billing.SlowStepWarnMS) * time.Millisecond)
 	bootConfigLoadedAt := time.Now()
 	if *validateConfig {
 		fmt.Println("config: ok")
@@ -5428,6 +5431,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		if job := routedRetentionJob.Load(); job != nil {
 			job.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
 		}
+		sqliteutil.SetSlowStepThreshold(time.Duration(cfg.Billing.SlowStepWarnMS) * time.Millisecond)
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {
 			logger.Error().Err(err).Msg("billing ceiling-restatement flag reload rejected")

@@ -315,6 +315,10 @@ settlement:
 # verifying §13.2 reload + audit semantics.
 billing:
   quarantine_resolution_force_void_enabled: false
+  # Warn (sqlite_slow_step, at most once a minute per operation, no ids) when
+  # one billing write transaction or retention step holds coordinator.db for
+  # this long. 0 turns it off; SIGHUP reloads it. Default 500.
+  # slow_step_warn_ms: 500
 
 
 # SPEC-052: buyers top up a prepaid balance with USDC on Base. Without pay_to no

@@ -11,6 +11,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // routeSnapshotJournalTimeLayout is the strftime('%Y-%m-%dT%H:%M:%fZ') form
@@ -244,8 +246,12 @@ func deleteVerifiedRouteSnapshotJournalRows(ctx context.Context, db *sql.DB, row
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	began := time.Now()
 	var deleted int64
+	defer func() {
+		_ = tx.Rollback()
+		sqliteutil.ObserveSlowStep("route_snapshot_journal_prune", time.Since(began), deleted)
+	}()
 	for _, row := range rows {
 		res, err := tx.ExecContext(ctx, `
 DELETE FROM settlement_route_snapshot_journal

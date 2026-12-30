@@ -57,10 +57,20 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	case "me":
 		method = http.MethodGet
 		rpmLimit = plansMeRateLimitRPM
+	case "pass/status":
+		method = http.MethodGet
+		rpmLimit = plansMeRateLimitRPM
 	case "subscribe", "cancel",
-		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate":
+		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate",
+		"pass/checkout", "pass/cancel", "pass/waitlist":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
+	case "pass/payg-fallback":
+		method = http.MethodPost
+		rpmLimit = plansMutateLimitRPM
+		if r.Method == http.MethodPut {
+			method = http.MethodPut
+		}
 	case "unlimited/busy-behavior":
 		// GET or PUT the account's Unlimited busy behavior.
 		method = http.MethodGet
@@ -77,6 +87,8 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		allow := method
 		if route == "unlimited/busy-behavior" {
 			allow = "GET, PUT"
+		} else if route == "pass/payg-fallback" {
+			allow = "POST, PUT"
 		}
 		w.Header().Set("Allow", allow)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -98,8 +110,8 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	if route == "me" {
 		s.syncAccountIdentityAsync(validation.AccountID, false)
 	}
-	if route == "unlimited/busy-behavior" && method == http.MethodPut {
-		// Turning on PAYG overflow lets every key of the account spend
+	if (route == "unlimited/busy-behavior" && method == http.MethodPut) || route == "pass/payg-fallback" {
+		// Turning on PAYG overflow/fallback lets every key of the account spend
 		// credits: a restricted key (a budget, a model allowlist or a spend
 		// alert: an agent's, SPEC-052-R006) must not change it. Fail closed
 		// when the restrictions cannot be read.
@@ -130,7 +142,38 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if route == "pass/checkout" {
+		if s.plansLimits != nil {
+			ip := strings.TrimSpace(s.clientIP(r))
+			if ip == "" {
+				ip = "unknown"
+			}
+			decision := s.plansLimits.allowPerMinute("pass_checkout_ip|"+ip, plansMutateLimitRPM, s.now())
+			if !decision.Admitted {
+				w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+				setNoStoreHeaders(w.Header())
+				writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many Pass checkout requests")
+				return
+			}
+		}
+		if !s.passReputationGate(r.Context(), w, r, validation.AccountID, body) {
+			return
+		}
+	}
 	var extraHeaders map[string]string
+	if route == "pass/checkout" || route == "pass/waitlist" {
+		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
+			extraHeaders = map[string]string{plansBuyerEmailHeader: email}
+		}
+		if route == "pass/checkout" {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(s.clientIP(r))); err == nil && addr.Zone() == "" {
+				if extraHeaders == nil {
+					extraHeaders = map[string]string{}
+				}
+				extraHeaders[plansBuyerClientIPHeader] = addr.Unmap().String()
+			}
+		}
+	}
 	if route == "unlimited/checkout" {
 		if bodyHasPromoCode(body) && !s.promoGate(r.Context(), w, validation.AccountID) {
 			return

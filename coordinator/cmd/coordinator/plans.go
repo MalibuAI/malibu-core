@@ -18,13 +18,16 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 		return base
 	}
 	var unlimitedCard plansapi.UnlimitedCard
+	var passCard plansapi.PassCard
 	if card != nil {
 		unlimitedCard = card
+		passCard = card
 	}
 	handler := plansapi.NewHandler(plansapi.Deps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		Store:               billingStore,
 		Card:                unlimitedCard,
+		PassCard:            passCard,
 		Logger:              logger.With().Str("subsystem", "plans").Logger(),
 	})
 
@@ -90,23 +93,27 @@ func mountPromosAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *bill
 	mux.Handle(plansapi.AdminPromosPath+"/", h)
 }
 
-// mountPlansAdmin mounts the operator-only Unlimited Plan revoke and grant routes and the
+// mountPlansAdmin mounts the operator-only Unlimited Plan and Pass revoke and grant routes and the
 // account credit grant, freeze, card review and card block routes on the provider surface next to /admin/ledger/*.
 func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, card *prepaid.Service, logger zerolog.Logger) {
 	if mux == nil || billingStore == nil || cfg == nil {
 		return
 	}
+	var passCard plansapi.PassCard
 	var unlimCanceler plansapi.UnlimitedSubscriptionCanceler
 	if card != nil {
+		passCard = card
 		unlimCanceler = card
 	}
 	deps := plansapi.AdminDeps{
 		OperatorKey:       cfg.Auth.OperatorKey,
 		Store:             billingStore,
 		UnlimitedCanceler: unlimCanceler,
+		PassCard:          passCard,
 		Logger:            logger.With().Str("subsystem", "plans_admin").Logger(),
 	}
 	mux.Handle(plansapi.AdminUnlimitedRevokePath, plansapi.NewAdminHandler(deps))
+	mux.Handle(plansapi.AdminPassRevokePath, plansapi.NewPassAdminHandler(deps))
 	mux.Handle(plansapi.AdminUnlimitedGrantPath, plansapi.NewUnlimitedGrantHandler(deps))
 	mux.Handle(plansapi.AdminCreditGrantPath, plansapi.NewCreditGrantHandler(deps))
 	freeze := plansapi.NewAccountFreezeHandler(deps)

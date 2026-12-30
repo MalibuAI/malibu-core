@@ -93,6 +93,9 @@ type RouterBackendConfig struct {
 	// At most MaxUnlimitedPaceMaxWaitSeconds: agent clients count the wait
 	// for response headers against a 5 minute idle timeout.
 	UnlimitedPaceMaxWaitSeconds int `yaml:"unlimited_pace_max_wait_s,omitempty" json:"unlimited_pace_max_wait_s,omitempty"`
+	// PassReplicaCount divides per-replica Pass RPM limits across gateway
+	// replicas (0 or 1 = single replica).
+	PassReplicaCount int `yaml:"pass_replica_count,omitempty" json:"pass_replica_count,omitempty"`
 	// UnlimitedMaxInflight caps the Unlimited Plan requests in flight per
 	// gateway instance across all accounts (0 = no cap, the default), so subscribers
 	// cannot fill the shared global/model slots paid traffic also needs. A
@@ -2746,6 +2749,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
 		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)
+	}
+	if rb.PassReplicaCount < 0 || rb.PassReplicaCount > 1000 {
+		return fmt.Errorf("router_backend.pass_replica_count must be in [0, 1000]")
 	}
 	if math.IsNaN(rb.AdaptiveHysteresisMargin) || math.IsInf(rb.AdaptiveHysteresisMargin, 0) || rb.AdaptiveHysteresisMargin < 0 || rb.AdaptiveHysteresisMargin >= 1 {
 		return fmt.Errorf("router_backend.adaptive_hysteresis_margin must be in [0, 1)")

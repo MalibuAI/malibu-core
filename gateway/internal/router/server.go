@@ -138,6 +138,7 @@ type Server struct {
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
+	passRPMLimits            *requestRateLimiter
 	supportGrantLimits       *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
 	appAttest                *appAttestState
@@ -545,6 +546,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
+		passRPMLimits:            newRequestRateLimiter(),
 		supportGrantLimits:       newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
 		appAttest:                newAppAttestState(),
@@ -3556,6 +3558,8 @@ var gatewayRetryableByCode = map[string]bool{
 	"routed_billing_unavailable":     true,
 	"routed_backend_unavailable":     true,
 	"unlimited_capacity_unavailable": true,
+	"pass_capacity_unavailable":      true,
+	"pass_rpm_exceeded":              true,
 	// Free-access model refusals that carry a dynamic Retry-After (kept out of
 	// gatewayRetryAfterByCode so writeFreeAccessRefusal's value is preserved).
 	"free_model_daily_limit": true,
@@ -3692,8 +3696,9 @@ var gatewayPermanentCodes = map[string]bool{
 	"apple_token_invalid": true, "apple_token_reused": true,
 	"email_auth_disabled": true, "email_auth_rate_limited": true, "email_code_store_failed": true,
 	"email_send_failed": true, "email_code_invalid": true, "email_code_expired": true, "email_code_locked": true,
-	"account_link_ambiguous": true,
-	"promo_signin_required":  true,
+	"account_link_ambiguous":   true,
+	"promo_signin_required":    true,
+	"pass_reputation_required": true,
 	// SPEC-006 §5.16 account deletion refusals.
 	"account_deleted": true, "account_deletion_changed": true, "account_deletion_needs_support": true, "deletion_sign_in_required": true, "deletion_wallet_mismatch": true, "promo_sign_in_held": true,
 	"deletion_not_confirmed": true, "account_deletion_blocked": true, "invalid_account_deletion": true, "deletion_account_not_found": true, "seller_account_deleted": true,

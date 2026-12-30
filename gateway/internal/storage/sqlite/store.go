@@ -1686,7 +1686,7 @@ func (s *Store) AddAccountIdentity(ctx context.Context, identity storage.Account
 // one OAuth provider, or storage.ErrNotFound when none is linked.
 func (s *Store) LookupAccountIdentityByProvider(ctx context.Context, accountID, provider string) (storage.AccountIdentity, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT account_id, provider, provider_user_id, email, provider_created_at_utc, created_at
+		SELECT account_id, provider, provider_user_id, email, provider_created_at_utc, provider_email_verified, created_at
 		FROM account_identities
 		WHERE account_id = ? AND provider = ?
 		ORDER BY created_at, provider_user_id
@@ -1694,12 +1694,14 @@ func (s *Store) LookupAccountIdentityByProvider(ctx context.Context, accountID, 
 	var identity storage.AccountIdentity
 	var created string
 	var providerCreated sql.NullString
-	if err := row.Scan(&identity.AccountID, &identity.Provider, &identity.ProviderUserID, &identity.Email, &providerCreated, &created); err != nil {
+	var emailVerified int
+	if err := row.Scan(&identity.AccountID, &identity.Provider, &identity.ProviderUserID, &identity.Email, &providerCreated, &emailVerified, &created); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.AccountIdentity{}, storage.ErrNotFound
 		}
 		return storage.AccountIdentity{}, err
 	}
+	identity.ProviderEmailVerified = emailVerified != 0
 	identity.CreatedAt = decodeTime(created)
 	if providerCreated.Valid && strings.TrimSpace(providerCreated.String) != "" {
 		t := decodeTime(providerCreated.String)

@@ -552,6 +552,7 @@ func runCoordinator() (exitCode int) {
 	billingStore.SetForceCreditSettlementHoldSeconds(int64(cfg.Billing.ForceCreditSettlementHoldSeconds))
 	billingStore.SetMediaRateCard(cfg.Billing.MediaRateCard)
 	billingStore.SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
+	billingStore.SetPassPlanConfig(cfg.PassPlan)
 	billingStore.SetMemberTiersConfig(cfg.MemberTiers)
 	billingStore.SetFreeAccessConfig(cfg.FreeAccess)
 	if err := storeSellerLedgerPolicy(billingStore, cfg.SellerLedger, logger, "startup"); err != nil {
@@ -5381,6 +5382,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		}
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
 		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
+		billingStores[0].SetPassPlanConfig(cfg.PassPlan)
 		billingStores[0].SetMemberTiersConfig(cfg.MemberTiers)
 		billingStores[0].SetFreeAccessConfig(cfg.FreeAccess)
 		if err := seedSellerPartnerTracks(billingStores[0], cfg.SellerLedger, logger); err != nil {

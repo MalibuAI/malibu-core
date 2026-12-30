@@ -22,8 +22,10 @@ type AdminDeps struct {
 	Store       *billing.Store
 	// UnlimitedCanceler cancels live Stripe subscriptions on operator Unlimited revocation.
 	UnlimitedCanceler UnlimitedSubscriptionCanceler
-	Logger            zerolog.Logger
-	Now               func() time.Time
+	// PassCard handles Pass operator revocations (cancel, optional refund, optional card ban).
+	PassCard PassCard
+	Logger   zerolog.Logger
+	Now      func() time.Time
 }
 
 // UnlimitedSubscriptionCanceler cancels exact Unlimited Stripe subscription IDs

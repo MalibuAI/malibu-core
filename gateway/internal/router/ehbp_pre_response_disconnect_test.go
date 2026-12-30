@@ -238,6 +238,65 @@ func TestEHBPPreResponseDisconnectSettlement(t *testing.T) {
 		}
 	})
 
+	t.Run("accept_sse_alone_does_not_require_stream_and_fails_closed", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var sawRequireStream atomic.Value
+		teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawRequireStream.Store(r.Header.Get(ehbpRequireStreamHdr))
+			close(started)
+			<-release
+		}))
+		defer teeSrv.Close()
+		defer close(release)
+
+		var mu sync.Mutex
+		var closed []routedBillingCloseRequest
+		srv, _ := newEHBPDisconnectTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == routedBillingClosePath {
+				var req routedBillingCloseRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				closed = append(closed, req)
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{"settled": true})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}, teeSrv.URL)
+
+		req := newReq(ctx, false)
+		req.Header.Set("Accept", "text/event-stream")
+		var wrote atomic.Bool
+		admit := routedBillingAdmitResponse{
+			HoldID:    "rh_accept_only",
+			AccountID: "acct_ehbp",
+			RequestID: "req-ehbp-disc",
+			Model:     testModel,
+			Funding:   "prepaid",
+			Day:       "2026-12-30",
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.serveEHBPTEE(httptest.NewRecorder(), req, srv.policy(), usageSubject{AccountID: "acct_ehbp"}, modelCfgFor(teeSrv.URL), "chat_completions", true, []byte("sealed-body"), newDemand(), writeError, "req-ehbp-disc", time.Now().UTC(), teeSrv.URL, promptBound, effectiveMaxTokens, admit, nil, &wrote)
+		}()
+		<-started
+		waitForWrote(t, &wrote)
+		cancel()
+		<-done
+
+		if got, _ := sawRequireStream.Load().(string); got != "" {
+			t.Fatalf("expected no %s header for Accept-only request, got %q", ehbpRequireStreamHdr, got)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(closed) != 1 || !closed[0].UseBound || closed[0].UseBoundObserved || closed[0].SettleReason != "client_disconnect" {
+			t.Fatalf("got %+v, want fail-closed UseBound=true UseBoundObserved=false reason=client_disconnect", closed)
+		}
+	})
+
 	t.Run("before_write_settles_zero", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var mu sync.Mutex

@@ -71,8 +71,17 @@ const (
 )
 
 func ehbpStreamHint(r *http.Request) bool {
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true") ||
+	return ehbpExplicitStream(r) ||
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+// ehbpExplicitStream reports whether the caller explicitly declared
+// X-Malibu-Stream: true. Only explicit declarations opt into tee-router's
+// 400 ehbp_stream_required check and prompt-bound pre-response disconnect
+// settlement, so generic clients sending Accept: text/event-stream with
+// stream:false are not rejected.
+func ehbpExplicitStream(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true")
 }
 
 type ehbpEOFTrackingReader struct {
@@ -1087,12 +1096,12 @@ func (s *Server) serveEHBPTEE(
 			// Go's net/http roundTrip can observe ctx.Done() after writeLoop
 			// finishes flushing the request body and before WroteRequest runs.
 			// r.Context() is already cancelled here, so bound the wait with a
-			// short 10 ms timer when EOF was read to avoid misclassifying a
-			// delivered request as pre-dispatch.
+			// short 50 ms timer when EOF was read to avoid misclassifying a
+			// delivered request as pre-dispatch under load.
 			if !wroteRequest.Load() && bodyReadEOF.Load() {
 				select {
 				case <-wroteDone:
-				case <-time.After(10 * time.Millisecond):
+				case <-time.After(50 * time.Millisecond):
 				}
 			}
 			dispatched := wroteRequest.Load()
@@ -1100,10 +1109,11 @@ func (s *Server) serveEHBPTEE(
 			if dispatched {
 				if free != nil {
 					closeHold(0, 0, true, false, "client_disconnect")
-				} else if streamHint {
-					// Settle prepaid holds at the prompt bound when the caller
-					// declared streaming. Deploy tee-router before the gateway
-					// so X-Malibu-EHBP-Require-Stream: 1 is enforced and sealed
+				} else if ehbpExplicitStream(r) {
+					// Settle prepaid holds at the prompt bound only when the
+					// caller explicitly set X-Malibu-Stream: true. Deploy
+					// tee-router before the gateway so
+					// X-Malibu-EHBP-Require-Stream: 1 is enforced and sealed
 					// stream:false bodies are rejected before calling upstream.
 					closeHold(promptBound, 0, true, true, "client_disconnect_after_dispatch")
 				} else {
@@ -1204,7 +1214,7 @@ func (s *Server) serveEHBPTEE(
 				writeTEEError(http.StatusBadRequest, "invalid_request_error", enclaveCacheRouteUnsupported, "This endpoint is not available on this TEE route; use /v1/chat/completions")
 				return
 			case ehbpStreamRequired:
-				writeTEEError(http.StatusBadRequest, "invalid_request_error", "invalid_request", "Streaming (stream: true) is required when X-Malibu-Stream: true or Accept: text/event-stream is sent")
+				writeTEEError(http.StatusBadRequest, "invalid_request_error", "invalid_request", "Streaming (stream: true) is required when X-Malibu-Stream: true is sent")
 				return
 			}
 		}
@@ -1365,7 +1375,7 @@ func (s *Server) forwardEHBPToTEEWithTrace(
 	if keyID := strings.TrimSpace(inbound.Header.Get(ehbpKeyIDHeader)); keyID != "" {
 		upReq.Header.Set(ehbpKeyIDHeader, keyID)
 	}
-	if ehbpStreamHint(inbound) {
+	if ehbpExplicitStream(inbound) {
 		upReq.Header.Set(ehbpRequireStreamHdr, "1")
 	}
 	upReq.Header.Set("X-Request-ID", requestID(inbound))

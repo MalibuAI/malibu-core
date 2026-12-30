@@ -1429,12 +1429,12 @@ class ProdComposeTest(unittest.TestCase):
             ("replica_count_drift", "  pass_replica_count: 1\n", "  pass_replica_count: 2\n", "pass_replica_count must match"),
             ("replica_count_bool", "  pass_replica_count: 1\n", "  pass_replica_count: true\n", "pass_replica_count must match"),
             ("replica_count_missing", "  pass_replica_count: 1\n", "", "pass_replica_count must be set in both"),
-            ("abuse_scoring_drift", "  pass_abuse_scoring:\n    enabled: false\n", "  pass_abuse_scoring:\n    enabled: true\n", "pass_abuse_scoring must match"),
+            ("abuse_scoring_drift", "  pass_abuse_scoring:\n    enabled: true\n", "  pass_abuse_scoring:\n    enabled: false\n", "pass_abuse_scoring must match"),
             ("abuse_scoring_threshold_float", "    soft_score_threshold: 50\n", "    soft_score_threshold: 50.0\n", "pass_abuse_scoring must match"),
             (
                 "abuse_scoring_missing",
                 "  pass_abuse_scoring:\n"
-                "    enabled: false\n"
+                "    enabled: true\n"
                 "    trust_asn_header: false\n"
                 "    soft_score_threshold: 50\n"
                 "    deep_score_threshold: 75\n"

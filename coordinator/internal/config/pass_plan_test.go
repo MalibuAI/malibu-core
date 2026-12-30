@@ -43,7 +43,7 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 	if err := full.validatePassPlan(); err != nil {
 		t.Fatalf("default Pass config should validate: %v", err)
 	}
-	for _, validPMC := range []string{"", "pmc_1AbCdEf123"} {
+	for _, validPMC := range []string{"", "pmc_1AbCdEf123", "  pmc_1AbCdEf123  "} {
 		c := Config{PassPlan: DefaultPassPlanConfig()}
 		c.PassPlan.Radar.PaymentMethodConfigurationID = validPMC
 		if err := c.validatePassPlan(); err != nil {
@@ -68,6 +68,8 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 		{"pmc empty suffix", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_" }},
 		{"pmc wrong prefix", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pm_123" }},
 		{"pmc internal whitespace", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_123 456" }},
+		{"pmc embedded newline", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_123\n456" }},
+		{"pmc over max length", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_" + strings.Repeat("a", 97) }},
 		{"pmc bad char", func(p *PassPlanConfig) { p.Radar.PaymentMethodConfigurationID = "pmc_123-abc!" }},
 		{"short bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"1234"} }},
 		{"alpha bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"41111a"} }},

@@ -73,13 +73,17 @@ type PassReputationGateCfg struct {
 
 // PassRadarConfig configures Stripe Radar list syncing, checkout payment
 // method configuration, and card-funding guards. When
-// PaymentMethodConfigurationID is set (pmc_...), Pass Checkout passes it as
-// payment_method_configuration and omits payment_method_types[0] so Stripe
-// Link can be offered if enabled in that configuration. When DisableWallets is
-// true, non-Link digital wallets (such as Apple Pay and Google Pay) are
-// rejected at webhook mint time while Stripe Link is allowed because it
-// preserves the underlying card fingerprint. BlockedBINs is intentionally
-// empty by default and populated via deployment config only.
+// PaymentMethodConfigurationID is set (pmc_...), Pass Checkout verifies the
+// configuration via GET /v1/payment_method_configurations/{id} (cached;
+// restricted Stripe keys require payment_method_configurations read access)
+// before creating a session, passes payment_method_configuration, and omits
+// payment_method_types[0] so Stripe Link can be offered when enabled. The PMC
+// must be active with card enabled and should disable non-card payment methods
+// and non-Link wallets (such as Apple Pay, Google Pay, and non-card Link
+// funding sources). When DisableWallets is true, non-Link digital wallets are
+// rejected at webhook mint time while card-backed Stripe Link is allowed
+// because it preserves the underlying card fingerprint. BlockedBINs is
+// intentionally empty by default and populated via deployment config only.
 type PassRadarConfig struct {
 	ActiveCardListID             string   `yaml:"active_card_list_id"`
 	BannedCardListID             string   `yaml:"banned_card_list_id"`

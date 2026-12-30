@@ -26,7 +26,158 @@ const (
 
 	passRadarBatchSize = 50
 	passRadarCallCap   = 15 * time.Second
+
+	passPMCCheckTTL        = 10 * time.Minute
+	passPMCCheckMaxEntries = 64
 )
+
+type passPMCCacheKey struct {
+	client         *stripeAPIClient
+	id             string
+	require3DS     bool
+	disableWallets bool
+}
+
+type passPMCCacheEntry struct {
+	at time.Time
+}
+
+var (
+	passPMCCacheMu sync.Mutex
+	passPMCCache   map[passPMCCacheKey]passPMCCacheEntry
+)
+
+type stripePaymentMethodConfigField struct {
+	Available         *bool `json:"available"`
+	DisplayPreference *struct {
+		Preference string `json:"preference"`
+		Value      string `json:"value"`
+	} `json:"display_preference"`
+}
+
+func (c *stripeAPIClient) retrievePassPaymentMethodConfig(ctx context.Context, id string) (bool, map[string]stripePaymentMethodConfigField, error) {
+	var raw map[string]json.RawMessage
+	if _, err := c.doUnlimited(ctx, http.MethodGet, "/v1/payment_method_configurations/"+url.PathEscape(id), nil, "", &raw); err != nil {
+		return false, nil, err
+	}
+	var active bool
+	if rawActive, ok := raw["active"]; ok {
+		if err := json.Unmarshal(rawActive, &active); err != nil {
+			return false, nil, fmt.Errorf("stripe pmc decode active: %w", err)
+		}
+	}
+	fields := make(map[string]stripePaymentMethodConfigField)
+	for k, v := range raw {
+		if len(v) == 0 || v[0] != '{' {
+			continue
+		}
+		var f stripePaymentMethodConfigField
+		if json.Unmarshal(v, &f) == nil && f.DisplayPreference != nil {
+			fields[k] = f
+		}
+	}
+	return active, fields, nil
+}
+
+func isPassWalletPMCKey(method string) bool {
+	switch method {
+	case "apple_pay", "google_pay", "samsung_pay", "masterpass", "visa_checkout", "amex_express_checkout":
+		return true
+	default:
+		return false
+	}
+}
+
+func validatePassPMC(active bool, fields map[string]stripePaymentMethodConfigField, require3DS, disableWallets bool) error {
+	if !active {
+		return errors.New("pmc is inactive")
+	}
+	card, hasCard := fields["card"]
+	cardEnabled := hasCard && card.DisplayPreference != nil && asciiLowerTrim(card.DisplayPreference.Value) == "on" && (card.Available == nil || *card.Available)
+	if !cardEnabled {
+		if require3DS {
+			return errors.New("pmc must enable card when require_3ds is true")
+		}
+		return errors.New("pmc must enable card")
+	}
+	for k, f := range fields {
+		method := asciiLowerTrim(k)
+		if method == "card" || method == "link" {
+			continue
+		}
+		if f.DisplayPreference == nil || asciiLowerTrim(f.DisplayPreference.Value) != "on" {
+			continue
+		}
+		if f.Available != nil && !*f.Available {
+			continue
+		}
+		if isPassWalletPMCKey(method) {
+			if disableWallets {
+				return fmt.Errorf("pmc enables disallowed wallet %q while disable_wallets is true", method)
+			}
+			continue
+		}
+		return fmt.Errorf("pmc enables non-card payment method %q", method)
+	}
+	return nil
+}
+
+func (s *Service) checkPassPMC(ctx context.Context, pmcID string, require3DS, disableWallets bool) error {
+	pmcID = strings.TrimSpace(pmcID)
+	if pmcID == "" {
+		return nil
+	}
+	now := s.now()
+	key := passPMCCacheKey{
+		client:         s.stripeClient,
+		id:             pmcID,
+		require3DS:     require3DS,
+		disableWallets: disableWallets,
+	}
+	passPMCCacheMu.Lock()
+	if entry, ok := passPMCCache[key]; ok && now.Sub(entry.at) < passPMCCheckTTL {
+		passPMCCacheMu.Unlock()
+		return nil
+	}
+	passPMCCacheMu.Unlock()
+	active, fields, err := s.stripeClient.retrievePassPaymentMethodConfig(ctx, pmcID)
+	if err != nil {
+		return fmt.Errorf("%w: retrieve pass pmc: %v", ErrStripeUpstream, err)
+	}
+	if err := validatePassPMC(active, fields, require3DS, disableWallets); err != nil {
+		s.cfg.Logger.Error().Err(err).Str("pmc_id", pmcID).Msg("pass stripe payment_method_configuration rejected; checkout refused")
+		return ErrPassCardUnavailable
+	}
+	passPMCCacheMu.Lock()
+	if passPMCCache == nil {
+		passPMCCache = make(map[passPMCCacheKey]passPMCCacheEntry)
+	}
+	if len(passPMCCache) >= passPMCCheckMaxEntries {
+		for k, entry := range passPMCCache {
+			if now.Sub(entry.at) >= passPMCCheckTTL {
+				delete(passPMCCache, k)
+			}
+		}
+		if len(passPMCCache) >= passPMCCheckMaxEntries {
+			var oldestKey passPMCCacheKey
+			var oldestAt time.Time
+			first := true
+			for k, entry := range passPMCCache {
+				if first || entry.at.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = entry.at
+					first = false
+				}
+			}
+			if !first {
+				delete(passPMCCache, oldestKey)
+			}
+		}
+	}
+	passPMCCache[key] = passPMCCacheEntry{at: now}
+	passPMCCacheMu.Unlock()
+	return nil
+}
 
 var (
 	// ErrPassCardUnavailable means Pass Stripe checkout is not configured.
@@ -255,6 +406,12 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 	_ = s.fillStripeCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	passCfg := ps.PassPlanConfig()
 	paymentMethodConfigID := strings.TrimSpace(passCfg.Radar.PaymentMethodConfigurationID)
+	if paymentMethodConfigID != "" {
+		if err := s.checkPassPMC(ctx, paymentMethodConfigID, passCfg.Radar.Require3DS, passCfg.Radar.DisableWallets); err != nil {
+			releaseInvite()
+			return UnlimitedCheckoutResult{}, err
+		}
+	}
 	expiresAt := now.Add(unlimitedCheckoutSessionTTL).Unix()
 	var idemKey string
 	if raw := strings.TrimSpace(req.IdempotencyKey); raw != "" {
@@ -380,13 +537,66 @@ func (s *Service) RevokePassAtStripe(ctx context.Context, in billing.PassRevokeI
 	return res, stripeCanceled, refunded, nil
 }
 
+// asciiLowerTrim trims whitespace and lowercases ASCII bytes only, avoiding
+// Unicode case-folding surprises (for example U+212A Kelvin sign -> "k").
+func asciiLowerTrim(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
 // isDisallowedPassWallet reports whether a card wallet type is blocked when
 // disable_wallets is enabled. Stripe Link preserves the real underlying card
 // fingerprint, whereas Apple Pay, Google Pay, and other DPAN wallets remain
 // blocked.
 func isDisallowedPassWallet(walletType string) bool {
-	wt := strings.ToLower(strings.TrimSpace(walletType))
+	wt := asciiLowerTrim(walletType)
 	return wt != "" && wt != "link"
+}
+
+// passPaymentMethodIssue checks the expanded charge's payment_method_details
+// for non-card payment methods or non-card Link funding sources. Returns ""
+// for card charges (including Link-wrapped card funding lfsg_000 or legacy
+// fixtures that omit payment_method_details.type).
+func passPaymentMethodIssue(inv stripeInvoice) string {
+	var ch struct {
+		PaymentMethodDetails struct {
+			Type string `json:"type"`
+			Card struct {
+				Wallet *struct {
+					Type string `json:"type"`
+					Link *struct {
+						FundingSourceGroup string `json:"funding_source_group"`
+					} `json:"link"`
+				} `json:"wallet"`
+			} `json:"card"`
+		} `json:"payment_method_details"`
+	}
+	if len(inv.Charge) == 0 || inv.Charge[0] != '{' || json.Unmarshal(inv.Charge, &ch) != nil {
+		return "non_card_payment_method_blocked"
+	}
+	pmType := asciiLowerTrim(ch.PaymentMethodDetails.Type)
+	if pmType != "" && pmType != "card" {
+		return "non_card_payment_method_blocked"
+	}
+	if w := ch.PaymentMethodDetails.Card.Wallet; w != nil && asciiLowerTrim(w.Type) == "link" && w.Link != nil {
+		fsg := asciiLowerTrim(w.Link.FundingSourceGroup)
+		if fsg != "" && fsg != "lfsg_000" {
+			return "non_card_link_funding_blocked"
+		}
+	}
+	return ""
 }
 
 func iinMatchesBlockedBIN(iin string, blocked []string) bool {
@@ -487,12 +697,15 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	}
 	passCfg := ps.PassPlanConfig()
 	radarCfg := passCfg.Radar
+	pmIssue := passPaymentMethodIssue(inv)
 	var rejectReason string
 	switch {
 	case !strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore:
 		rejectReason = "invoice_not_usable"
 	case inv.chargeReversed():
 		rejectReason = "charge_reversed"
+	case pmIssue != "":
+		rejectReason = pmIssue
 	case radarCfg.BlockPrepaidFunding && (strings.TrimSpace(card.Funding) == "" || strings.EqualFold(card.Funding, "unknown") || strings.EqualFold(card.Funding, "prepaid")):
 		rejectReason = "prepaid_card_blocked"
 	case radarCfg.DisableWallets && isDisallowedPassWallet(card.WalletType):
@@ -512,7 +725,7 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 			errors.Is(err, billing.ErrPassSoldOut) || errors.Is(err, billing.ErrPassInvoiceAmount) ||
 			errors.Is(err, billing.ErrPassInviteInvalid) || errors.Is(err, billing.ErrPassAlreadyActive) ||
 			errors.Is(err, billing.ErrPassSubscriptionExpired) || errors.Is(err, billing.ErrPlanInvalidInput) {
-			return s.rejectPassInvoice(ctx, ps, eventID, err.Error(), in, st, true)
+			return s.rejectPassInvoice(ctx, ps, eventID, err.Error(), in, st, !inv.chargeReversed())
 		}
 		return unlimitedFail(err)
 	}

@@ -909,8 +909,8 @@ UPDATE prepaid_stripe_auto_recharge
 // restored; earlier ones stay. Once a refund (Stripe or operator) has ended the
 // period, further refunds take the value restored then first; only what goes
 // past it gives up the kept fee, so the result does not depend on the number
-// of steps. With revocation disabled no period can end, so the caller collects
-// the refund from the balance as for any deposit.
+// of steps. With revocation disabled a live period cannot end, so the caller
+// collects the refund from the balance as for any deposit.
 func refundPaidUnlimitedPeriodTx(ctx context.Context, conn *sql.Conn, revocationEnabled bool, accountID, paymentIntentID string, refunded, delta, alreadyCollected int64, now time.Time) (int64, error) {
 	var ownID, price, startMs, endMs, restored int64
 	var reason string
@@ -928,6 +928,8 @@ SELECT c.id, c.price_credits, c.period_start_ms, c.period_end_ms, COALESCE(r.rea
 	if reason == UnlimitedRevokeReasonStripeRefund || reason == UnlimitedRevokeReasonOperatorRefund {
 		return max(min(alreadyCollected+delta, price)-max(alreadyCollected, restored), 0), nil
 	}
+	// A period revoked for any other reason has its row already (charge_id is
+	// unique there), so it is never inserted again below.
 	nowMs := now.UnixMilli()
 	if reason != "" || endMs <= nowMs || !revocationEnabled {
 		return 0, nil
@@ -956,6 +958,8 @@ SELECT id, price_credits, period_start_ms, period_end_ms FROM plan_fee_charges
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return 0, fmt.Errorf("prepaid stripe: iterate refunded unlimited periods: %w", err)
 	}
+	// The value restored here and the delta the caller deducts cancel out, so
+	// a refund changes neither the available balance nor the debt.
 	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedRevocation); err != nil {
 		return 0, fmt.Errorf("prepaid stripe: record billing compat floor: %w", err)
 	}

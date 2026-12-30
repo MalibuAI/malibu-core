@@ -178,6 +178,8 @@ func TestOperatorRefundOfCardPeriodRestoresNothing(t *testing.T) {
 	ok(t, e2(s.db.Exec(`INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
 VALUES ('acct_c', 'unlimited', 'subscribe', ?, ?, 1, ?, ?, ?, 'stripe:in_c', ?)`, s.unlimitedPlanConfig().Model, UnlimitedPriceCredits, UnlimitedFundingStripe,
 		now.UnixMilli(), uDy(now, 30).UnixMilli(), now.UTC().Format(time.RFC3339Nano))))
+	// Usage of a model without a rate must not matter: nothing is priced.
+	ok(t, e2(s.db.Exec(`INSERT INTO unlimited_usage (account_id, period_start_ms, requests, prompt_tokens) VALUES ('acct_c',?,1,1000)`, now.UnixMilli())))
 	in := RevokeUnlimitedInput{AccountID: "acct_c", Reason: UnlimitedRevokeReasonOperatorRefund, RestoreCredits: true, IdempotencyKey: "k"}
 	for range 2 {
 		res, err := s.RevokeUnlimited(ctx, in, uMn(now, 5))
@@ -190,6 +192,20 @@ VALUES ('acct_c', 'unlimited', 'subscribe', ?, ?, 1, ?, ?, ?, 'stripe:in_c', ?)`
 	if _, err := s.RevokeUnlimited(ctx, in, uMn(now, 6)); !errors.Is(err, ErrPlanIdempotencyConflict) {
 		t.Fatalf("key reuse without restore: %v", err)
 	}
+}
+
+// A period ended for another reason is not ended twice: its restored fee is
+// ordinary balance, which later refunds of the payment take, once per event.
+func TestRefundedWalletPeriodAfterConvert(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	walletSales(s)
+	ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_w", "acct_v", UnlimitedPriceCredits, 1), now)))
+	ok(t, e2(s.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_v", Reason: UnlimitedRevokeReasonOperatorConvertPAYG, RestoreCredits: true}, uMn(now, 1))))
+	refundOK(t, s, "ev1", "pi_w", 10_000_000, uMn(now, 2))
+	refundOK(t, s, "ev1", "pi_w", 10_000_000, uMn(now, 3))
+	wantBalance(t, s, "acct_v", UnlimitedPriceCredits-10_000_000, 0)
+	refundOK(t, s, "ev2", "pi_w", UnlimitedPriceCredits, uMn(now, 4))
+	wantBalance(t, s, "acct_v", 0, 0)
 }
 
 // Usage is priced at the rates in force at the refund, not at purchase.

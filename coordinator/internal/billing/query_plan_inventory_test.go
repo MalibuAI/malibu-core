@@ -394,7 +394,7 @@ var planCoordinatorDynamicWriteAllow = map[string]string{
 	"ad_conversions.go: ` UPDATE ad_conversion_outbox SET status = ?, last_error = ' #2a20ab70":                "outbox sweep over idx_ad_conv_outbox_due (status, next_attempt_at_utc) for fixed providers",
 	"allowance_day_totals.go: `UPDATE allowance_day_totals SET ` + strings.Join(sets, \", \" #d9ab18f0":        "columns from a fixed list; keyed by (account_id, day), the primary key",
 	"card_funding_review.go: ` UPDATE card_funded_request_credits SET resolution = ?2, de #b6f8a0c6":           "operator card-funding decision over a bounded credit id range",
-	"card_payment_holds.go: ` UPDATE card_hold_reasons SET ended_at_utc = ` + sqliteNowT #1d026e5c":            "open card holds of one account (own() scopes it)",
+	"card_payment_holds.go: ` UPDATE card_hold_reasons SET ended_at_utc = ` + sqliteNowT #1d026e5c":            "open card holds; own() scopes it to one account, except the startup refresh in ensureCardFundedCreditTriggers (bounded: rows are per held account)",
 	"card_payment_holds.go: `UPDATE card_hold_reasons SET lost_paged_at_utc = ? WHERE id #62c7af71":            "by id list, the primary key",
 	"card_payment_holds.go: `UPDATE card_hold_reasons SET paged_at_utc = ?, paged_provid #ab297a4b":            "by id list, the primary key",
 	"card_topup_limits.go: ` UPDATE card_topup_reservations SET status = ?, updated_at_ #4a5456f3":             "by checkout session or reservation id, both indexed",
@@ -453,4 +453,33 @@ var planCoordinatorWriteAllow = map[string]string{
 	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'voided', updated_at_u #f623e9f5":     "Stripe webhook; follow-up",
 	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_list_id=?, rad #b30057c9": "Stripe Radar sync; follow-up",
 	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_refused_list_i #4d0d9843": "Stripe Radar sync; follow-up",
+}
+
+// TestPlanPackageWritesFixture pins the write sweep's parser: statements
+// after a concatenation are still found, consts fold into table names, and
+// a statement extended with += (variable or field) is dynamic.
+func TestPlanPackageWritesFixture(t *testing.T) {
+	got := map[string]bool{} // folded sql (or Go source for dynamic) -> dynamic
+	for _, w := range planPackageWrites(t, "testdata/planwrites") {
+		if w.sql == "" {
+			got[w.src] = true
+		} else {
+			got[w.sql] = false
+		}
+	}
+	want := map[string]bool{
+		"DELETE FROM t WHERE a = ?":        false,
+		"UPDATE t SET b = 1 WHERE a = ?":   false,
+		"UPDATE t SET b = 2 WHERE a = ?":   false,
+		`"DELETE FROM t WHERE a = ?"`:      true,
+		`"UPDATE t SET b = 3 WHERE a = ?"`: true,
+	}
+	for k, dyn := range want {
+		if d, ok := got[k]; !ok || d != dyn {
+			t.Errorf("statement %q: found=%v dynamic=%v, want dynamic=%v (all: %v)", k, ok, d, dyn, got)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("found %d statements, want %d: %v", len(got), len(want), got)
+	}
 }

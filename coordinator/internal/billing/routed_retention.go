@@ -123,7 +123,9 @@ type RoutedRetentionReport struct {
 	// CutoffUTC is the pass's cutoff: rows created before it may go.
 	CutoffUTC string `json:"cutoff_utc"`
 	// ScannedRows and DeletedRows count prepaid_request_keys rows read and
-	// deleted; KeptRows were older than the cutoff but still open.
+	// deleted by the main walk; KeptRows are rows the walk passed without
+	// deleting them: a hold still open, or the table's newest row, which is
+	// always kept (an idle table reports 1 every pass).
 	ScannedRows int64 `json:"scanned_rows"`
 	DeletedRows int64 `json:"deleted_rows"`
 	KeptRows    int64 `json:"kept_rows"`
@@ -479,6 +481,12 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 			kept++
 		}
 		next = r.rowid
+	}
+	if handled == 0 && !done {
+		// Unreachable (hold.spent(0) is false and limit >= 1, so a non-empty
+		// batch always handles its first row), but a batch that made no
+		// progress must never be repeated by the caller.
+		done = true
 	}
 	store := next
 	if upper > 0 && done {

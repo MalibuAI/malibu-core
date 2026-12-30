@@ -89,6 +89,73 @@ func TestRefundedWalletPeriodAndRenewal(t *testing.T) {
 	})
 }
 
+// However a refund is split, the result is the same, also when another
+// payment's refund or an operator refund ended the period first.
+func TestRefundedWalletPeriodSplitRefunds(t *testing.T) {
+	const top = 10_000_000
+	third := UnlimitedPriceCredits / 3
+	for _, tc := range []struct {
+		name            string
+		end             func(t *testing.T, s *Store, at time.Time)
+		available, owed int64
+	}{
+		// Day 10: 2/3 of the fee comes back and pays for the spent top-up; the
+		// top-up's refund and the restored part of the fee are taken from it.
+		{"top-up refund ended it", func(t *testing.T, s *Store, at time.Time) {
+			refundOK(t, s, "ev_top", "pi_top", top, at)
+		}, 0, top},
+		{"operator refund ended it", func(t *testing.T, s *Store, at time.Time) {
+			usagePricesForTest(t, s, s.unlimitedPlanConfig().Model, at)
+			ok(t, e2(s.db.Exec(`INSERT INTO unlimited_usage (account_id, period_start_ms, requests, prompt_tokens) SELECT account_id, period_start_ms, 1, 33000000 FROM plan_fee_charges`)))
+			ok(t, e2(s.RevokeUnlimited(context.Background(), RevokeUnlimitedInput{AccountID: "acct_s", Reason: UnlimitedRevokeReasonOperatorRefund, RestoreCredits: true}, at)))
+		}, 0, 0},
+	} {
+		for _, steps := range [][]int64{{UnlimitedPriceCredits}, {third, 2 * third, UnlimitedPriceCredits}, {1_000_000, 28_000_000, UnlimitedPriceCredits}} {
+			s, ctx, now := uSetup(t)
+			walletSales(s)
+			ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_top", "acct_s", top, 0), now)))
+			ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_w", "acct_s", UnlimitedPriceCredits, 1), now)))
+			// Spend the top-up.
+			ok(t, e2(s.db.Exec(`INSERT INTO prepaid_ledger_totals (account_id, media_prepaid_gross_credits) VALUES ('acct_s', ?) ON CONFLICT(account_id) DO UPDATE SET media_prepaid_gross_credits = excluded.media_prepaid_gross_credits`, top)))
+			at := uMn(uDy(now, 10), 5)
+			wantBalance(t, s, "acct_s", 0, 0)
+			tc.end(t, s, at)
+			for i, sum := range steps {
+				refundOK(t, s, tc.name+string(rune('a'+i)), "pi_w", sum, uMn(at, i+1))
+			}
+			t.Logf("%s %v", tc.name, steps)
+			wantBalance(t, s, "acct_s", tc.available, tc.owed)
+		}
+	}
+}
+
+// A partial refund taken from other balance while the plan stayed live is
+// returned when a later refund ends the period.
+func TestRefundedWalletPeriodCountsEarlierRefunds(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	walletSales(s)
+	ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_top", "acct_e", 50_000_000, 0), now)))
+	ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_w", "acct_e", UnlimitedPriceCredits, 1), now)))
+	uCfg(s, false, false, false)
+	refundOK(t, s, "ev1", "pi_w", 10_000_000, uMn(now, 1))
+	wantBalance(t, s, "acct_e", 40_000_000, 0)
+	uCfg(s, true, false, false)
+	refundOK(t, s, "ev2", "pi_w", UnlimitedPriceCredits, uMn(now, 2))
+	wantBalance(t, s, "acct_e", 50_000_000, 0)
+}
+
+// A refund overlapping an open partial dispute leaves no debt once the dispute
+// closes in our favour.
+func TestRefundedWalletPeriodDuringDispute(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	walletSales(s)
+	ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_w", "acct_d", UnlimitedPriceCredits, 1), now)))
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp", "pi_w", 10_000_000, uMn(now, 1))))
+	refundOK(t, s, "ev2", "pi_w", 25_000_000, uMn(now, 2))
+	ok(t, e2(s.ApplyStripeDisputeClosed(ctx, "ev3", "dp", "warning_closed", uMn(now, 3))))
+	wantBalance(t, s, "acct_d", 0, 0)
+}
+
 func usagePricesForTest(t *testing.T, s *Store, model string, at time.Time) {
 	t.Helper()
 	ok(t, e2(s.InsertConfigSnapshot(context.Background(), RewardsConfig{

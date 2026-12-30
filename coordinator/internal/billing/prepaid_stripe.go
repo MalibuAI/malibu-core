@@ -833,7 +833,7 @@ UPDATE prepaid_stripe_payments
 
 		// A refund of the payment that bought an Unlimited period is settled
 		// against that period's fee; only the rest reaches the balance.
-		settled, err := refundPaidUnlimitedPeriodTx(ctx, conn, s.unlimitedPlanConfig().RevocationEnabled, accountID, paymentIntentID, delta, alreadyCollectedByRefund, now)
+		settled, err := refundPaidUnlimitedPeriodTx(ctx, conn, s.unlimitedPlanConfig().RevocationEnabled, accountID, paymentIntentID, capped, delta, alreadyCollectedByRefund, now)
 		if err != nil {
 			return err
 		}
@@ -901,14 +901,16 @@ UPDATE prepaid_stripe_auto_recharge
 // (key stripe-period:<payment_intent>) against the fee of the period it bought
 // and returns how much of delta needs no further collection.
 //
-// While that period is live, the refund ends it and restores exactly the
-// refunded part of its fee, which the caller then deducts: what was not
-// refunded is the customer's payment for the usage, so it neither comes back
-// as balance nor is owed. Balance-funded periods bought after it end too, with
-// their unused value restored; earlier ones stay. A further refund of a payment
-// whose period such a refund already ended gives up the fee kept then, so it is
-// not taken from the customer's other balance or recorded as a clawback.
-func refundPaidUnlimitedPeriodTx(ctx context.Context, conn *sql.Conn, revocationEnabled bool, accountID, paymentIntentID string, delta, alreadyRefunded int64, now time.Time) (int64, error) {
+// While that period is live, the refund ends it and restores exactly the part
+// of its fee refunded so far (refunded, cumulative; earlier steps were taken
+// from the balance), and the caller deducts delta: what was not refunded is the
+// customer's payment for the usage, so it neither comes back as balance nor is
+// owed. Balance-funded periods bought after it end too, with their unused value
+// restored; earlier ones stay. Once a refund (Stripe or operator) has ended the
+// period, further refunds take the value restored then first; only what goes
+// past it gives up the kept fee, so the result does not depend on the number
+// of steps.
+func refundPaidUnlimitedPeriodTx(ctx context.Context, conn *sql.Conn, revocationEnabled bool, accountID, paymentIntentID string, refunded, delta, alreadyCollected int64, now time.Time) (int64, error) {
 	var ownID, price, startMs, endMs, restored int64
 	var reason string
 	err := conn.QueryRowContext(ctx, `
@@ -922,8 +924,8 @@ SELECT c.id, c.price_credits, c.period_start_ms, c.period_end_ms, COALESCE(r.rea
 	if err != nil {
 		return 0, fmt.Errorf("prepaid stripe: lookup refunded unlimited period: %w", err)
 	}
-	if reason == UnlimitedRevokeReasonStripeRefund {
-		return min(delta, max(price-max(restored, alreadyRefunded), 0)), nil
+	if reason == UnlimitedRevokeReasonStripeRefund || reason == UnlimitedRevokeReasonOperatorRefund {
+		return max(min(alreadyCollected+delta, price)-max(alreadyCollected, restored), 0), nil
 	}
 	nowMs := now.UnixMilli()
 	if reason != "" || endMs <= nowMs || !revocationEnabled {
@@ -946,7 +948,7 @@ SELECT id, price_credits, period_start_ms, period_end_ms FROM plan_fee_charges
 		}
 		restore := unusedUnlimitedFee(p, from, to, nowMs)
 		if id == ownID {
-			restore = min(delta, p)
+			restore = min(refunded, p)
 		}
 		ends = append(ends, ending{id, restore})
 	}

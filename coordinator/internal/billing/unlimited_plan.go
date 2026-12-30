@@ -2836,15 +2836,8 @@ SELECT prompt_tokens, cached_prompt_tokens, completion_tokens
 		return 0, fmt.Errorf("unlimited plan: no PAYG rate for covered model %q", model)
 	}
 	cached = min(cached, prompt)
-	// A period's totals pass the per-request token bound of
-	// ComputeRoutedCredits, so the same formula runs here unbounded.
-	n := new(big.Int).Mul(big.NewInt(prompt-cached), big.NewInt(rate.PromptCreditsPerMtok))
-	n.Add(n, new(big.Int).Mul(big.NewInt(cached), big.NewInt(effectiveRoutedCacheRate(rate.PromptCreditsPerMtok, rate.PromptCacheHitCreditsPerMtok))))
-	n.Add(n, new(big.Int).Mul(big.NewInt(completion), big.NewInt(rate.CompletionCreditsPerMtok)))
-	n.Mul(n, big.NewInt(multiplierPPM))
-	d := big.NewInt(1_000_000_000_000)
-	n.Add(n, new(big.Int).Sub(d, big.NewInt(1)))
-	return clampBigInt64(n.Quo(n, d)), nil
+	// A period's totals pass the per-request token bound of ComputeRoutedCredits.
+	return routedCreditsUnbounded(prompt, cached, 0, completion, rate, 0, multiplierPPM), nil
 }
 
 // revokeUnlimitedTx revokes the account's active or future unrevoked

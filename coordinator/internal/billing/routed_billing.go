@@ -659,6 +659,12 @@ func ComputeRoutedCreditsWithCacheWrite(promptTokens, cachedPromptTokens, cacheW
 	if rate.PromptCreditsPerMtok <= 0 || rate.CompletionCreditsPerMtok <= 0 || multiplierPPM <= 0 {
 		return 0, fmt.Errorf("%w: non-positive rate or multiplier", ErrRoutedInvalid)
 	}
+	return routedCreditsUnbounded(promptTokens, cachedPromptTokens, cacheWriteTokens, completionTokens, rate, cacheWriteRate, multiplierPPM), nil
+}
+
+// routedCreditsUnbounded is the routed price formula without the per-request
+// token bound, for callers that validated their inputs or price a total.
+func routedCreditsUnbounded(promptTokens, cachedPromptTokens, cacheWriteTokens, completionTokens int64, rate RateCardEntry, cacheWriteRate, multiplierPPM int64) int64 {
 	effectiveCacheRate := effectiveRoutedCacheRate(rate.PromptCreditsPerMtok, rate.PromptCacheHitCreditsPerMtok)
 	effectiveWriteRate := max(cacheWriteRate, rate.PromptCreditsPerMtok)
 	uncachedPrompt := promptTokens - cachedPromptTokens - cacheWriteTokens
@@ -671,9 +677,9 @@ func ComputeRoutedCreditsWithCacheWrite(promptTokens, cachedPromptTokens, cacheW
 	n.Add(n, new(big.Int).Sub(d, big.NewInt(1)))
 	n.Quo(n, d)
 	if n.Sign() < 0 {
-		return 0, nil
+		return 0
 	}
-	return clampBigInt64(n), nil
+	return clampBigInt64(n)
 }
 
 // ComputeRoutedBoundCredits prices the upper-bound token budgets at list-price

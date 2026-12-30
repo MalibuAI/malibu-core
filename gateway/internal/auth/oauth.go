@@ -19,8 +19,11 @@ import (
 var ErrForbiddenScope = errors.New("oauth scope forbidden")
 
 type OAuthIdentity struct {
-	ProviderUserID    string
-	Email             string
+	ProviderUserID string
+	Email          string
+	// VerifiedEmails lists every deliverable address the provider reports as
+	// verified for this user. Only GitHub fills it; Email is one of them.
+	VerifiedEmails    []string
 	Scopes            []string
 	ProviderCreatedAt time.Time
 }
@@ -115,14 +118,16 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		}
 	}
 	email := ""
+	var verifiedEmails []string
 	if strings.TrimSpace(p.cfg.EmailsURL) != "" {
 		// Always confirm email ownership via /user/emails (verified: true)
 		// before using it for cross-provider linking or reputation gating.
-		email = p.verifiedEmail(ctx, tokenResp.AccessToken)
+		email, verifiedEmails = p.verifiedEmails(ctx, tokenResp.AccessToken)
 	}
 	return OAuthIdentity{
 		ProviderUserID:    fmt.Sprintf("%d", user.ID),
 		Email:             email,
+		VerifiedEmails:    verifiedEmails,
 		Scopes:            scopes,
 		ProviderCreatedAt: providerCreatedAt,
 	}, nil
@@ -158,29 +163,30 @@ func DeliverableEmail(email string) bool {
 	return err == nil && addr.Address == email
 }
 
-// verifiedEmail reads GitHub's /user/emails and returns the primary verified
-// deliverable address, else any verified deliverable address, else "". It
-// never returns an error: email capture must not fail a sign-in.
-func (p GitHubProvider) verifiedEmail(ctx context.Context, accessToken string) string {
+// verifiedEmails reads GitHub's /user/emails and returns the preferred address
+// (the primary verified deliverable one, else the first verified deliverable
+// one, else "") and all verified deliverable addresses. It never returns an
+// error: email capture must not fail a sign-in.
+func (p GitHubProvider) verifiedEmails(ctx context.Context, accessToken string) (string, []string) {
 	if strings.TrimSpace(p.cfg.EmailsURL) == "" || accessToken == "" {
-		return ""
+		return "", nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, githubEmailsTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.EmailsURL, nil)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		return ""
+		return "", nil
 	}
 	var emails []struct {
 		Email    string `json:"email"`
@@ -188,21 +194,20 @@ func (p GitHubProvider) verifiedEmail(ctx context.Context, accessToken string) s
 		Verified bool   `json:"verified"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, githubEmailsBodyLimit)).Decode(&emails); err != nil {
-		return ""
+		return "", nil
 	}
-	fallback := ""
+	preferred := ""
+	var all []string
 	for _, e := range emails {
 		if !e.Verified || !DeliverableEmail(e.Email) {
 			continue
 		}
-		if e.Primary {
-			return e.Email
+		if preferred == "" || e.Primary {
+			preferred = e.Email
 		}
-		if fallback == "" {
-			fallback = e.Email
-		}
+		all = append(all, e.Email)
 	}
-	return fallback
+	return preferred, all
 }
 
 // githubEmailsBodyLimit bounds the /user/emails response read.

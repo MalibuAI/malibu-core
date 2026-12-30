@@ -494,3 +494,27 @@ func TestClaimEmailNotificationOnceSince(t *testing.T) {
 		t.Fatal("claim after a release refused")
 	}
 }
+
+func TestMarkGitHubIdentityEmailVerifiedScope(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	seedRefillAccount(t, s, refillAccount{id: "acct_gh", email: "dev@example.com"})
+	seedRefillAccount(t, s, refillAccount{id: "acct_gg", provider: "google", email: "dev@example.com"})
+	seedRefillAccount(t, s, refillAccount{id: "acct_empty", email: ""})
+	for _, tc := range []struct {
+		uid    string
+		emails []string
+		want   bool
+	}{
+		{"uid-acct_gh", nil, false},
+		{"uid-acct_gh", []string{"other@example.com"}, false},
+		{"uid-acct_gg", []string{"dev@example.com"}, false},
+		{"uid-acct_empty", []string{"", " "}, false},
+		{"uid-acct_gh", []string{"other@example.com", "dev@example.com"}, true},
+		{"uid-acct_gh", []string{"dev@example.com"}, false},
+	} {
+		if changed, err := s.MarkGitHubIdentityEmailVerified(ctx, tc.uid, tc.emails); err != nil || changed != tc.want {
+			t.Fatalf("%s %q changed=%v err=%v want %v", tc.uid, tc.emails, changed, err, tc.want)
+		}
+	}
+}

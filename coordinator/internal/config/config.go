@@ -2367,6 +2367,10 @@ type BillingConfig struct {
 	// LedgerRollup rolls settled ledger detail rows up into per-payout
 	// aggregates (SPEC-022 R-15.11, SPEC-005 §7.8).
 	LedgerRollup LedgerRollupConfig `yaml:"ledger_rollup"`
+	// RoutedRetention deletes routed-billing and prepaid bookkeeping rows
+	// past every reader's window and runs paced incremental vacuum (Epic
+	// #355). On by default; `enabled: false` is the kill switch.
+	RoutedRetention RoutedRetentionConfig `yaml:"routed_retention"`
 	// MediaRateCard prices image and video generation per output unit
 	// (SPEC-005 §2.1e). Empty means every media request is refused as
 	// unpriced. SIGHUP-reloadable; a hold freezes the price it admitted at.
@@ -2803,6 +2807,7 @@ func Default() Config {
 				Enabled:             true,
 				MinSettlementCycles: 5,
 			},
+			RoutedRetention: DefaultRoutedRetentionConfig(),
 		},
 		Settlement: SettlementConfig{
 			CadenceDays:                 7,
@@ -4341,6 +4346,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateBillingRetention(); err != nil {
+		return err
+	}
+	if err := c.validateRoutedRetention(); err != nil {
 		return err
 	}
 	if err := c.validatePrepaid(); err != nil {

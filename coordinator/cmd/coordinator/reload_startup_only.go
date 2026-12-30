@@ -59,6 +59,7 @@ func withoutReloadedConfig(c config.Config) config.Config {
 	c.Billing.QuarantineResolutionForceVoidEnabled = false
 	c.Billing.Retention = config.BillingRetentionConfig{}
 	c.Billing.LedgerRollup = config.LedgerRollupConfig{}
+	c.Billing.RoutedRetention = config.RoutedRetentionConfig{}
 	c.Billing.RoutedRateCard = nil
 	c.Billing.MediaRateCard = nil
 	c.Stats.Rollup.UsdPerMillionCredits = 0

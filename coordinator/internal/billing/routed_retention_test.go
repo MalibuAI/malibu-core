@@ -1,0 +1,260 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+	_ "modernc.org/sqlite"
+)
+
+func routedRetentionTestOptions() RoutedRetentionOptions {
+	o := RoutedRetentionOptionsFromConfig(config.DefaultRoutedRetentionConfig())
+	o.BatchPause = 0
+	o.VacuumKeepFreePages = 0
+	return o
+}
+
+func prkCount(t *testing.T, store *Store, where string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM prepaid_request_keys WHERE `+where, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+type routedRetentionMoneySnapshot struct {
+	balance                   PrepaidBalance
+	spent                     int64
+	holds, charges, suppliers int
+	totals                    string
+}
+
+func routedRetentionMoney(t *testing.T, store *Store, account, key string) routedRetentionMoneySnapshot {
+	t.Helper()
+	ctx := context.Background()
+	bal, err := store.PrepaidBalanceFor(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := routedRetentionMoneySnapshot{balance: bal, spent: keyBudgetOf(t, store, account, key).SpentCredits}
+	for table, dst := range map[string]*int{"routed_holds": &snap.holds, "routed_billing_charges": &snap.charges, "routed_charge_suppliers": &snap.suppliers} {
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.db.QueryRow(`SELECT COALESCE(group_concat(account_id || ':' || routed_prepaid_gross_credits || ':' || supplier_attributed_credits, ','), '') FROM prepaid_ledger_totals`).Scan(&snap.totals); err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+// Epic #355: only closed key rows past the window leave; the balance, key
+// spend, prepaid_ledger_totals and the money tables are the same after.
+func TestRoutedRetentionDeletesOnlyClosedOldKeyRows(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	old := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	now := old.Add(60 * 24 * time.Hour)
+	seedPrepaidAccount(t, store, "acct-rr", 10_000_000)
+	if _, err := store.SetKeyBudget(ctx, "acct-rr", "key_rr", nil, false, old); err != nil {
+		t.Fatal(err)
+	}
+	admit := func(request string, at time.Time) RoutedHold {
+		t.Helper()
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           "acct-rr",
+			RequestID:           request,
+			Model:               "deepseek/deepseek-v4.1-flash-uncensored",
+			NormalizedModel:     "deepseek/deepseek-v4.1-flash-uncensored",
+			Funding:             RoutedFundingPrepaid,
+			MaxPromptTokens:     1000,
+			MaxOutputTokens:     1000,
+			PromptRatePerMtok:   1000,
+			CompletionRateMtok:  2000,
+			GlobalMultiplierPPM: 1_000_000,
+			KeyID:               "key_rr",
+			Now:                 at,
+		})
+		if err != nil {
+			t.Fatalf("admit %s: %v", request, err)
+		}
+		return hold
+	}
+	closeHold := func(h RoutedHold, at time.Time) {
+		t.Helper()
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 500, CompletionTokens: 100, Now: at}); err != nil {
+			t.Fatalf("close %s: %v", h.RequestID, err)
+		}
+	}
+	for i := 0; i < 7; i++ {
+		closeHold(admit(fmt.Sprintf("old-closed-%d", i), old.Add(time.Duration(i)*time.Minute)), old.Add(time.Duration(i)*time.Minute+time.Second))
+	}
+	admit("old-open", old.Add(10*time.Minute))
+	closeHold(admit("young-closed", now.Add(-24*time.Hour)), now.Add(-24*time.Hour+time.Second))
+	store.now = func() time.Time { return now }
+
+	before := routedRetentionMoney(t, store, "acct-rr", "key_rr")
+	if got := prkCount(t, store, `1`); got != 9 {
+		t.Fatalf("seeded %d key rows, want 9", got)
+	}
+	opts := routedRetentionTestOptions()
+	opts.BatchSize = 2 // several transactions
+	job := NewRoutedRetention(store)
+	report, err := job.RunPass(ctx, opts)
+	if err != nil || report.Status != RoutedRetentionStatusDone {
+		t.Fatalf("pass: %+v err %v", report, err)
+	}
+	if report.DeletedRows != 7 || report.KeptRows != 1 || !report.CaughtUp || report.Batches < 2 {
+		t.Fatalf("report %+v, want 7 deleted, the open one kept, caught up, several batches", report)
+	}
+	if got := prkCount(t, store, `request_id LIKE 'old-closed-%'`); got != 0 {
+		t.Fatalf("%d closed old key rows left", got)
+	}
+	if prkCount(t, store, `request_id = 'old-open'`) != 1 || prkCount(t, store, `request_id = 'young-closed'`) != 1 {
+		t.Fatal("an open or young key row was deleted")
+	}
+	after := routedRetentionMoney(t, store, "acct-rr", "key_rr")
+	if fmt.Sprintf("%+v", before) != fmt.Sprintf("%+v", after) {
+		t.Fatalf("money changed:\n before %+v\n after  %+v", before, after)
+	}
+	if drift, err := store.CheckPrepaidLedgerTotals(ctx); err != nil || drift.Drifted != 0 || drift.MissingTriggers != 0 {
+		t.Fatalf("prepaid ledger totals drift after retention: %+v err %v", drift, err)
+	}
+
+	// The next pass resumes at the watermark and finds nothing new; the open
+	// row, passed by the walk, stays.
+	again, err := job.RunPass(ctx, opts)
+	if err != nil || again.DeletedRows != 0 || again.ScannedRows != 0 || !again.CaughtUp || again.Watermark != report.Watermark {
+		t.Fatalf("second pass %+v err %v", again, err)
+	}
+}
+
+// The delete re-checks every open-hold rule even when the row says closed.
+func TestRoutedRetentionKeepsRowWhoseHoldIsStillOpen(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	old := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	seedPrepaidAccount(t, store, "acct-rr", 10_000_000)
+	if _, err := store.SetKeyBudget(ctx, "acct-rr", "key_rr", nil, false, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-rr", RequestID: "stale-flag", Model: "m", NormalizedModel: "m",
+		Funding: RoutedFundingPrepaid, MaxPromptTokens: 10, MaxOutputTokens: 10,
+		PromptRatePerMtok: 1000, CompletionRateMtok: 2000, GlobalMultiplierPPM: 1_000_000,
+		KeyID: "key_rr", Now: old,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A flag that is wrong (closed) must not let the row go while the
+	// routed hold has no charge.
+	if _, err := store.db.Exec(`UPDATE prepaid_request_keys SET open_hold = 0 WHERE request_id = 'stale-flag'`); err != nil {
+		t.Fatal(err)
+	}
+	store.now = func() time.Time { return old.Add(90 * 24 * time.Hour) }
+	report, err := NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
+	if err != nil || report.DeletedRows != 0 || report.KeptRows != 1 {
+		t.Fatalf("report %+v err %v", report, err)
+	}
+	if prkCount(t, store, `request_id = 'stale-flag'`) != 1 {
+		t.Fatal("row of an open routed hold was deleted")
+	}
+}
+
+func TestRoutedRetentionDisabledBusyAndFloor(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	job := NewRoutedRetention(store)
+	opts := routedRetentionTestOptions()
+	opts.Enabled = false
+	if r, err := job.RunPass(ctx, opts); err != nil || r.Status != RoutedRetentionStatusDisabled {
+		t.Fatalf("disabled: %+v %v", r, err)
+	}
+	opts.Enabled = true
+	store.evidenceRetentionRun.Lock()
+	r, err := job.RunPass(ctx, opts)
+	store.evidenceRetentionRun.Unlock()
+	if err != nil || r.Status != RoutedRetentionStatusBusy {
+		t.Fatalf("busy: %+v %v", r, err)
+	}
+	opts.Retention = time.Hour
+	if got := opts.normalized().Retention; got != minRoutedRetention {
+		t.Fatalf("retention floor %v, want %v", got, minRoutedRetention)
+	}
+}
+
+// Periodic queries must not scan a large table (AGENTS.md SQLite hygiene).
+func TestRoutedRetentionQueryPlans(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	if err := store.ensureRoutedRetentionSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	plans := map[string]string{
+		"scan":   `SELECT rowid, created_unix_ns FROM prepaid_request_keys WHERE rowid > 1 ORDER BY rowid LIMIT 10`,
+		"delete": `DELETE FROM prepaid_request_keys AS prk WHERE prk.rowid = 1 AND ` + strings.ReplaceAll(prkRetentionEligibleSQL, "?1", "0"),
+	}
+	for name, q := range plans {
+		rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+q)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var detail []string
+		for rows.Next() {
+			var id, parent, notused int
+			var d string
+			if err := rows.Scan(&id, &parent, &notused, &d); err != nil {
+				t.Fatal(err)
+			}
+			detail = append(detail, d)
+		}
+		rows.Close()
+		for _, d := range detail {
+			if strings.HasPrefix(d, "SCAN ") {
+				t.Fatalf("%s plan scans a table: %q (plan %q)", name, d, detail)
+			}
+		}
+		if len(detail) == 0 || !strings.Contains(detail[0], "USING INTEGER PRIMARY KEY (rowid") {
+			t.Fatalf("%s plan does not use the rowid: %q", name, detail)
+		}
+	}
+}
+
+func TestRoutedRetentionVacuumKeepsReserve(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "v.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`PRAGMA auto_vacuum = INCREMENTAL`,
+		`CREATE TABLE junk (id INTEGER PRIMARY KEY, pad BLOB)`,
+		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO junk SELECT i, randomblob(2000) FROM n`,
+		`DELETE FROM junk`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	opts := routedRetentionTestOptions()
+	opts.VacuumKeepFreePages = 100
+	var report RoutedRetentionReport
+	routedRetentionVacuum(ctx, db, opts.normalized(), &report)
+	if report.AutoVacuumMode != "incremental" || report.FreelistBefore < 1000 || report.FreelistAfter != 100 || report.PagesReclaimed != report.FreelistBefore-100 {
+		t.Fatalf("vacuum report %+v, want everything above the 100-page reserve released", report)
+	}
+	report = RoutedRetentionReport{}
+	routedRetentionVacuum(ctx, db, opts.normalized(), &report)
+	if report.VacuumSkipped != "below keep-free reserve" || report.PagesReclaimed != 0 {
+		t.Fatalf("second vacuum %+v", report)
+	}
+}

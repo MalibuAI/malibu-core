@@ -36,7 +36,6 @@ const (
 	ehbpExpectedModelHdr     = "X-Malibu-Expected-Model"
 	ehbpUpstreamModelHdr     = "X-Malibu-Upstream-Model"
 	ehbpRequireStreamHdr     = "X-Malibu-EHBP-Require-Stream"
-	ehbpStreamEnforcedHdr    = "X-Malibu-EHBP-Stream-Enforced"
 	ehbpUsagePromptHdr       = "X-Malibu-Usage-Prompt-Tokens"
 	ehbpUsageCachedPromptHdr = "X-Malibu-Usage-Cached-Prompt-Tokens"
 	ehbpCacheScopeHeader     = "X-Malibu-Cache-Scope"
@@ -74,25 +73,6 @@ const (
 func ehbpStreamHint(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true") ||
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
-}
-
-func ehbpStreamEnforcedKey(endpoint, modelID string) string {
-	return endpoint + "\x00" + modelID
-}
-
-func (m *routerBackendManager) isEHBPStreamEnforced(endpoint, modelID string) bool {
-	if m == nil || endpoint == "" || modelID == "" {
-		return false
-	}
-	v, ok := m.ehbpStreamEnforced.Load(ehbpStreamEnforcedKey(endpoint, modelID))
-	return ok && v.(bool)
-}
-
-func (m *routerBackendManager) recordEHBPStreamEnforced(endpoint, modelID string, enforced bool) {
-	if m == nil || endpoint == "" || modelID == "" {
-		return
-	}
-	m.ehbpStreamEnforced.Store(ehbpStreamEnforcedKey(endpoint, modelID), enforced)
 }
 
 type ehbpEOFTrackingReader struct {
@@ -1106,8 +1086,9 @@ func (s *Server) serveEHBPTEE(
 		if r.Context().Err() != nil {
 			// Go's net/http roundTrip can observe ctx.Done() after writeLoop
 			// finishes flushing the request body and before WroteRequest runs.
-			// Wait briefly when EOF was read so a delivered request is not
-			// misclassified as pre-dispatch.
+			// r.Context() is already cancelled here, so bound the wait with a
+			// short 10 ms timer when EOF was read to avoid misclassifying a
+			// delivered request as pre-dispatch.
 			if !wroteRequest.Load() && bodyReadEOF.Load() {
 				select {
 				case <-wroteDone:
@@ -1119,10 +1100,11 @@ func (s *Server) serveEHBPTEE(
 			if dispatched {
 				if free != nil {
 					closeHold(0, 0, true, false, "client_disconnect")
-				} else if streamHint && s.routerBackend.isEHBPStreamEnforced(endpoint, modelCfg.ID) {
-					// Settle prepaid holds at the prompt bound only when the
-					// caller declared streaming and tee-router confirmed it
-					// enforces stream:true on X-Malibu-EHBP-Require-Stream: 1.
+				} else if streamHint {
+					// Settle prepaid holds at the prompt bound when the caller
+					// declared streaming. Deploy tee-router before the gateway
+					// so X-Malibu-EHBP-Require-Stream: 1 is enforced and sealed
+					// stream:false bodies are rejected before calling upstream.
 					closeHold(promptBound, 0, true, true, "client_disconnect_after_dispatch")
 				} else {
 					closeHold(0, 0, true, false, "client_disconnect")
@@ -1150,11 +1132,6 @@ func (s *Server) serveEHBPTEE(
 		return
 	}
 	defer resp.Body.Close()
-	if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
-		s.routerBackend.recordEHBPStreamEnforced(endpoint, modelCfg.ID, true)
-	} else if resp.StatusCode == http.StatusOK {
-		s.routerBackend.recordEHBPStreamEnforced(endpoint, modelCfg.ID, false)
-	}
 
 	gated := gatedRequest(r.Context())
 	if gated && resp.Header.Get(gatedkey.AppliedHeader) != gatedkey.AppliedValue {

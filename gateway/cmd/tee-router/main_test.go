@@ -800,14 +800,11 @@ func TestTEERouterRequireStreamHeader(t *testing.T) {
 	if respNonStream.StatusCode != http.StatusBadRequest || !strings.Contains(string(bodyNonStream), "ehbp_stream_required") {
 		t.Fatalf("want 400 ehbp_stream_required, got status=%d body=%s", respNonStream.StatusCode, bodyNonStream)
 	}
-	if respNonStream.Header.Get(headerStreamEnforced) != "1" {
-		t.Fatalf("expected %s=1 on rejected non-stream response, got %q", headerStreamEnforced, respNonStream.Header.Get(headerStreamEnforced))
-	}
 	if upstreamHits.Load() != 0 {
 		t.Fatalf("non-stream request reached upstream %d times", upstreamHits.Load())
 	}
 
-	// Streaming body with X-Malibu-EHBP-Require-Stream: 1 must succeed and echo the header.
+	// Streaming body with X-Malibu-EHBP-Require-Stream: 1 must succeed.
 	reqStream, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	reqStream.Header.Set("Content-Type", "application/json")
 	reqStream.Header.Set(headerRequireStream, "1")
@@ -819,9 +816,6 @@ func TestTEERouterRequireStreamHeader(t *testing.T) {
 	_ = respStream.Body.Close()
 	if respStream.StatusCode != http.StatusOK {
 		t.Fatalf("want 200 on stream request, got %d", respStream.StatusCode)
-	}
-	if respStream.Header.Get(headerStreamEnforced) != "1" {
-		t.Fatalf("expected %s=1 on streaming response, got %q", headerStreamEnforced, respStream.Header.Get(headerStreamEnforced))
 	}
 	if upstreamHits.Load() != 1 {
 		t.Fatalf("want 1 upstream hit, got %d", upstreamHits.Load())

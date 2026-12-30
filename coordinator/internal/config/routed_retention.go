@@ -3,8 +3,8 @@ package config
 import "fmt"
 
 // RoutedRetentionConfig is billing.routed_retention: the paced background job
-// that deletes routed-billing and prepaid bookkeeping rows nothing reads any
-// more, and then returns free pages to the filesystem with bounded
+// that deletes prepaid_request_keys rows (per-request key-budget attribution)
+// nothing reads any more, and then returns free pages to the filesystem with bounded
 // incremental vacuum steps (Epic #355). The money record (routed charges,
 // supplier attributions, payments, deposits, overdrafts) is never deleted.
 // SIGHUP-reloadable.
@@ -12,7 +12,9 @@ type RoutedRetentionConfig struct {
 	// Enabled arms the job. Default true; false is the kill switch (the next
 	// tick does nothing).
 	Enabled bool `yaml:"enabled"`
-	// RetentionDays is how long a closed row stays after it closed. Default
+	// RetentionDays is how long a row stays after its request was admitted
+	// (and after any later fleet re-admission of the same id); it never goes
+	// while a hold of the request is open. Default
 	// 45, in [35, 3650]: past the longest window that reads these rows (the
 	// activity API, capped at 30 days) and a monthly key budget period.
 	RetentionDays int `yaml:"retention_days"`
@@ -84,6 +86,11 @@ func (c Config) validateRoutedRetention() error {
 	}
 	if r.VacuumBudgetSeconds < 1 || r.VacuumBudgetSeconds > 600 {
 		return fmt.Errorf("billing.routed_retention.vacuum_budget_seconds must be in [1, 600]")
+	}
+	// A pass holds the lock it shares with the nightly evidence retention for
+	// up to both budgets; keep it to at most half of each interval.
+	if 2*(r.PassBudgetSeconds+r.VacuumBudgetSeconds) > r.IntervalSeconds {
+		return fmt.Errorf("billing.routed_retention.pass_budget_seconds + vacuum_budget_seconds must be at most half of interval_seconds")
 	}
 	return nil
 }

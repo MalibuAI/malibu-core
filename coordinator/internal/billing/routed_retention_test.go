@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -96,7 +98,7 @@ func TestRoutedRetentionDeletesOnlyClosedOldKeyRows(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		closeHold(admit(fmt.Sprintf("old-closed-%d", i), old.Add(time.Duration(i)*time.Minute)), old.Add(time.Duration(i)*time.Minute+time.Second))
 	}
-	admit("old-open", old.Add(10*time.Minute))
+	openHold := admit("old-open", old.Add(10*time.Minute))
 	closeHold(admit("young-closed", now.Add(-24*time.Hour)), now.Add(-24*time.Hour+time.Second))
 	store.now = func() time.Time { return now }
 
@@ -128,11 +130,25 @@ func TestRoutedRetentionDeletesOnlyClosedOldKeyRows(t *testing.T) {
 		t.Fatalf("prepaid ledger totals drift after retention: %+v err %v", drift, err)
 	}
 
-	// The next pass resumes at the watermark and finds nothing new; the open
-	// row, passed by the walk, stays.
+	// The next pass resumes at the watermark and finds nothing new; its
+	// re-check lap reads the kept row again and keeps it while it is open.
 	again, err := job.RunPass(ctx, opts)
-	if err != nil || again.DeletedRows != 0 || again.ScannedRows != 0 || !again.CaughtUp || again.Watermark != report.Watermark {
+	if err != nil || again.DeletedRows != 0 || again.KeptRows != 0 || !again.CaughtUp || again.Watermark != report.Watermark ||
+		again.RecheckedRows != 1 || !again.RecheckLapDone {
 		t.Fatalf("second pass %+v err %v", again, err)
+	}
+	// Once its hold closes, a later lap collects the row the walk kept.
+	closeHold(openHold, now.Add(-time.Minute))
+	spentBefore := keyBudgetOf(t, store, "acct-rr", "key_rr").SpentCredits
+	third, err := job.RunPass(ctx, opts)
+	if err != nil || third.RecheckDeletedRows != 1 || prkCount(t, store, `request_id = 'old-open'`) != 0 {
+		t.Fatalf("third pass %+v err %v", third, err)
+	}
+	if got := keyBudgetOf(t, store, "acct-rr", "key_rr").SpentCredits; got != spentBefore {
+		t.Fatalf("key spend changed by the re-check delete: %d -> %d", spentBefore, got)
+	}
+	if prkCount(t, store, `request_id = 'young-closed'`) != 1 {
+		t.Fatal("young row deleted")
 	}
 }
 
@@ -198,8 +214,8 @@ func TestRoutedRetentionQueryPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 	plans := map[string]string{
-		"scan":   `SELECT rowid, created_unix_ns FROM prepaid_request_keys WHERE rowid > 1 ORDER BY rowid LIMIT 10`,
-		"delete": `DELETE FROM prepaid_request_keys AS prk WHERE prk.rowid = 1 AND ` + strings.ReplaceAll(prkRetentionEligibleSQL, "?1", "0"),
+		"scan":   `SELECT rowid, created_unix_ns FROM prepaid_request_keys WHERE rowid > 1 AND rowid <= 9223372036854775807 ORDER BY rowid LIMIT 10`,
+		"delete": `DELETE FROM prepaid_request_keys AS prk WHERE prk.rowid = 1 AND ` + strings.ReplaceAll(strings.ReplaceAll(prkRetentionEligibleSQL, "?1", "0"), "?3", "'2026-01-01T00:00:00Z'"),
 	}
 	for name, q := range plans {
 		rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+q)
@@ -256,5 +272,80 @@ func TestRoutedRetentionVacuumKeepsReserve(t *testing.T) {
 	routedRetentionVacuum(ctx, db, opts.normalized(), &report)
 	if report.VacuumSkipped != "below keep-free reserve" || report.PagesReclaimed != 0 {
 		t.Fatalf("second vacuum %+v", report)
+	}
+}
+
+// The retention re-check must cover every hold table requestHasOpenHoldTx
+// reads, so a hold type added there is not missed here (a row deleted under
+// an open hold would stop its cost reaching the key).
+func TestRoutedRetentionOpenHoldRuleMatchesKeyBudget(t *testing.T) {
+	src, err := os.ReadFile("key_budget.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	start := strings.Index(body, "func requestHasOpenHoldTx(")
+	if start < 0 {
+		t.Fatal("requestHasOpenHoldTx not found")
+	}
+	end := strings.Index(body[start:], "\n}\n")
+	fn := body[start : start+end]
+	tables := regexp.MustCompile(`(?:FROM|JOIN)\s+([a-z_]+)`)
+	want := map[string]bool{}
+	for _, m := range tables.FindAllStringSubmatch(fn, -1) {
+		want[m[1]] = true
+	}
+	got := map[string]bool{}
+	for _, m := range tables.FindAllStringSubmatch(prkRetentionEligibleSQL, -1) {
+		got[m[1]] = true
+	}
+	if len(want) < 4 {
+		t.Fatalf("parsed only %v from requestHasOpenHoldTx", want)
+	}
+	for table := range want {
+		if !got[table] {
+			t.Fatalf("requestHasOpenHoldTx reads %s but the retention re-check does not (has %v)", table, got)
+		}
+	}
+}
+
+// A watermark above the rows (rowids renumbered by a dump/restore, or reused)
+// does not strand them: the re-check lap below the watermark collects them.
+func TestRoutedRetentionStaleWatermarkIsRechecked(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	old := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	seedPrepaidAccount(t, store, "acct-rr", 10_000_000)
+	if _, err := store.SetKeyBudget(ctx, "acct-rr", "key_rr", nil, false, old); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: "acct-rr", RequestID: fmt.Sprintf("r%d", i), Model: "m", NormalizedModel: "m",
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 10, MaxOutputTokens: 10,
+			PromptRatePerMtok: 1000, CompletionRateMtok: 2000, GlobalMultiplierPPM: 1_000_000,
+			KeyID: "key_rr", Now: old.Add(time.Duration(i) * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 5, Now: old.Add(time.Duration(i)*time.Minute + time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.now = func() time.Time { return old.Add(90 * 24 * time.Hour) }
+	if err := store.ensureRoutedRetentionSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO routed_retention_meta (name, value) VALUES (?, 1000000)`, routedRetentionPRKWatermark); err != nil {
+		t.Fatal(err)
+	}
+	report, err := NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The newest row (highest rowid) stays so SQLite never reuses its rowid.
+	if report.RecheckDeletedRows != 2 || prkCount(t, store, `1`) != 1 || prkCount(t, store, `request_id = 'r2'`) != 1 {
+		t.Fatalf("report %+v, want the two older rows collected below the stale watermark", report)
 	}
 }

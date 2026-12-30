@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sync"
 	"time"
 
@@ -42,9 +43,13 @@ import (
 const (
 	routedRetentionMetaTable = "routed_retention_meta"
 	// routedRetentionPRKWatermark is the highest prepaid_request_keys rowid
-	// the walk has passed: every row at or below it was deleted or kept for
-	// good (an open hold re-opens nothing below it: open rows stay).
+	// the walk has passed: every row at or below it was deleted or kept
+	// because a hold of its request was still open.
 	routedRetentionPRKWatermark = "prepaid_request_keys_rowid"
+	// routedRetentionPRKRecheck is the re-check lap's cursor over the rows
+	// at or below the watermark: the ones the walk kept because a hold was
+	// still open. A row whose hold has since closed is deleted on the lap.
+	routedRetentionPRKRecheck = "prepaid_request_keys_recheck_rowid"
 	// routedRetentionMaxScanPerTx bounds the rows one transaction reads,
 	// deleted or not, so a long run of kept rows cannot hold the writer.
 	routedRetentionMaxScanPerTx = 5000
@@ -126,6 +131,12 @@ type RoutedRetentionReport struct {
 	// the cutoff (rows younger than it, or the end of the table).
 	Watermark int64 `json:"watermark"`
 	CaughtUp  bool  `json:"caught_up"`
+	// RecheckedRows and RecheckDeletedRows are the re-check lap's rows read
+	// and deleted (they are in ScannedRows and DeletedRows too);
+	// RecheckLapDone reports that the pass finished a lap.
+	RecheckedRows      int64 `json:"rechecked_rows"`
+	RecheckDeletedRows int64 `json:"recheck_deleted_rows"`
+	RecheckLapDone     bool  `json:"recheck_lap_done"`
 	// PassBudgetSpent reports that the pass stopped on its time budget.
 	PassBudgetSpent    bool  `json:"pass_budget_spent"`
 	Batches            int   `json:"batches"`
@@ -138,6 +149,7 @@ type RoutedRetentionReport struct {
 	FreelistAfter  int64  `json:"freelist_pages_after"`
 	PagesReclaimed int64  `json:"pages_reclaimed"`
 	VacuumSkipped  string `json:"vacuum_skipped,omitempty"`
+	VacuumError    string `json:"vacuum_error,omitempty"`
 	DurationMS     int64  `json:"duration_ms"`
 	Error          string `json:"error,omitempty"`
 }
@@ -205,8 +217,9 @@ func (r *RoutedRetention) Start(ctx context.Context, logf func(RoutedRetentionRe
 			if report.Status == RoutedRetentionStatusBusy {
 				continue
 			}
-			log.Print(routedRetentionLogLine(report))
-			if logf != nil {
+			if logf == nil {
+				log.Print(routedRetentionLogLine(report))
+			} else {
 				logf(report, err)
 			}
 		}
@@ -218,12 +231,16 @@ func routedRetentionLogLine(r RoutedRetentionReport) string {
 	if r.Error != "" {
 		level = "warn"
 	}
-	return fmt.Sprintf("routed retention: level=%s status=%s cutoff=%s scanned_rows=%d deleted_rows=%d kept_rows=%d watermark=%d caught_up=%t pass_budget_spent=%t batches=%d longest_write_hold_ms=%d contended_batches=%d wal_wait_ms=%d auto_vacuum=%s freelist_before=%d freelist_after=%d pages_reclaimed=%d vacuum_skipped=%q duration_ms=%d reason=%q",
-		level, r.Status, r.CutoffUTC, r.ScannedRows, r.DeletedRows, r.KeptRows, r.Watermark, r.CaughtUp, r.PassBudgetSpent, r.Batches, r.LongestWriteHoldMS, r.ContendedBatches, r.WALWaitMS, r.AutoVacuumMode, r.FreelistBefore, r.FreelistAfter, r.PagesReclaimed, r.VacuumSkipped, r.DurationMS, r.Error)
+	return fmt.Sprintf("routed retention: level=%s status=%s cutoff=%s scanned_rows=%d deleted_rows=%d kept_rows=%d watermark=%d caught_up=%t rechecked_rows=%d recheck_deleted_rows=%d recheck_lap_done=%t pass_budget_spent=%t batches=%d longest_write_hold_ms=%d contended_batches=%d wal_wait_ms=%d auto_vacuum=%s freelist_before=%d freelist_after=%d pages_reclaimed=%d vacuum_skipped=%q vacuum_error=%q duration_ms=%d reason=%q",
+		level, r.Status, r.CutoffUTC, r.ScannedRows, r.DeletedRows, r.KeptRows, r.Watermark, r.CaughtUp, r.RecheckedRows, r.RecheckDeletedRows, r.RecheckLapDone, r.PassBudgetSpent, r.Batches, r.LongestWriteHoldMS, r.ContendedBatches, r.WALWaitMS, r.AutoVacuumMode, r.FreelistBefore, r.FreelistAfter, r.PagesReclaimed, r.VacuumSkipped, r.VacuumError, r.DurationMS, r.Error)
 }
 
-// RunPass deletes eligible rows until the walk meets the cutoff or the pass
-// budget is spent, then runs the bounded vacuum step. It returns status busy
+// RunPass deletes eligible rows until the walk meets the cutoff and the
+// re-check lap ends, or the pass budget is spent, then runs the bounded vacuum
+// step, which has its own budget: a pass holds the shared lock for at most
+// pass_budget_seconds + vacuum_budget_seconds (two minutes by default). The
+// vacuum runs after a spent budget too, so the file shrinks while a backlog
+// drains. It returns status busy
 // without doing anything while evidence retention or the ledger rollup runs.
 func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptions) (report RoutedRetentionReport, err error) {
 	s := r.store
@@ -255,6 +272,9 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 		if !time.Now().Before(deadline) {
 			return errRoutedRetentionBudget
 		}
+		if !r.stillEnabled() {
+			return errRoutedRetentionDisabled
+		}
 		return nil
 	}
 	err = s.routedRetentionDeletePRK(ctx, pacer, cutoff, deadline, &report)
@@ -265,15 +285,34 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 	if errors.Is(err, errRoutedRetentionBudget) {
 		report.PassBudgetSpent, err = true, nil
 	}
+	if errors.Is(err, errRoutedRetentionDisabled) {
+		report.Status = RoutedRetentionStatusDisabled
+		return report, nil
+	}
 	if err != nil {
 		return report, err
+	}
+	if !r.stillEnabled() {
+		report.Status = RoutedRetentionStatusDisabled
+		return report, nil
 	}
 	routedRetentionVacuum(ctx, s.db, opts, &report)
 	report.Status = RoutedRetentionStatusDone
 	return report, nil
 }
 
-var errRoutedRetentionBudget = errors.New("routed retention pass budget spent")
+var (
+	errRoutedRetentionBudget   = errors.New("routed retention pass budget spent")
+	errRoutedRetentionDisabled = errors.New("routed retention disabled during the pass")
+)
+
+// stillEnabled reports whether the installed options still enable the job:
+// a SIGHUP kill switch stops a pass at its next transaction. A job with no
+// options installed (tests calling RunPass directly) counts as enabled.
+func (r *RoutedRetention) stillEnabled() bool {
+	opts, ok := r.options()
+	return !ok || opts.Enabled
+}
 
 func (s *Store) ensureRoutedRetentionSchema(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+routedRetentionMetaTable+` (
@@ -296,13 +335,19 @@ func routedRetentionWatermark(ctx context.Context, q allowanceDB, name string) (
 }
 
 // prkRetentionEligibleSQL is the delete-time re-check of one
-// prepaid_request_keys row (alias prk): closed, older than the cutoff (?1,
-// unix ns), and no hold of the request open, by the same rule as
-// requestHasOpenHoldTx.
+// prepaid_request_keys row (alias prk): closed, created before the cutoff
+// (?1, unix ns), not the table's highest rowid (deleting that one would let
+// SQLite hand its rowid out again, below the watermark), and no hold of the
+// request open, by the same rule as requestHasOpenHoldTx. A fleet hold
+// re-opened under the same request id after the cutoff (?3, time text) keeps
+// the row too: its age counts from the last admission, not the first.
 const prkRetentionEligibleSQL = `prk.open_hold = 0
    AND prk.created_unix_ns < ?1
+   AND prk.rowid < (SELECT MAX(rowid) FROM prepaid_request_keys)
    AND NOT EXISTS (SELECT 1 FROM prepaid_holds ph
-                    WHERE ph.account_id = prk.account_id AND ph.request_id = prk.request_id AND ph.status <> 'charged')
+                    WHERE ph.account_id = prk.account_id AND ph.request_id = prk.request_id
+                      AND (ph.status <> 'charged' OR julianday(ph.created_at_utc) >= julianday(?3)
+                           OR julianday(ph.created_at_utc) IS NULL))
    AND NOT EXISTS (SELECT 1 FROM promo_credit_holds pch
                     WHERE pch.account_id = prk.account_id AND pch.request_id = prk.request_id
                       AND pch.source_type = 'fleet' AND pch.status <> 'charged')
@@ -313,36 +358,56 @@ const prkRetentionEligibleSQL = `prk.open_hold = 0
                     WHERE mh.account_id = prk.account_id AND mh.request_id = prk.request_id
                       AND mh.funding = 'prepaid' AND mc.hold_id IS NULL)`
 
-// routedRetentionDeletePRK walks prepaid_request_keys from the watermark.
+// routedRetentionDeletePRK walks prepaid_request_keys from the watermark
+// until it meets the cutoff, then, with the budget left, re-checks the rows
+// the walk kept (still open then) on a lap of their own below the watermark,
+// so a row whose hold closed later is collected too.
 func (s *Store) routedRetentionDeletePRK(ctx context.Context, pacer *retentionPacer, cutoff, deadline time.Time, report *RoutedRetentionReport) error {
+	if pacer.mayRun == nil {
+		pacer.mayRun = func() error { return nil }
+	}
 	cutoffNS := cutoff.UnixNano()
-	for {
-		if !time.Now().Before(deadline) {
-			return errRoutedRetentionBudget
-		}
-		if err := pacer.wait(ctx, time.Until(deadline)); err != nil {
-			return err
-		}
-		if !time.Now().Before(deadline) {
-			return errRoutedRetentionBudget
-		}
-		caughtUp, err := s.routedRetentionPRKBatch(ctx, pacer, cutoffNS, report)
-		if err != nil {
-			return err
-		}
-		if caughtUp {
-			report.CaughtUp = true
-			return nil
+	walk := func(cursor string, upper int64) (bool, error) {
+		for {
+			if !time.Now().Before(deadline) {
+				return false, errRoutedRetentionBudget
+			}
+			if err := pacer.wait(ctx, time.Until(deadline)); err != nil {
+				return false, err
+			}
+			if err := pacer.mayRun(); err != nil {
+				return false, err
+			}
+			done, err := s.routedRetentionPRKBatch(ctx, pacer, cutoffNS, cursor, upper, report)
+			if err != nil || done {
+				return done, err
+			}
 		}
 	}
+	if _, err := walk(routedRetentionPRKWatermark, 0); err != nil {
+		return err
+	}
+	report.CaughtUp = true
+	if report.Watermark <= 0 {
+		return nil
+	}
+	lapDone, err := walk(routedRetentionPRKRecheck, report.Watermark)
+	report.RecheckLapDone = lapDone
+	return err
 }
 
-// routedRetentionPRKBatch is one transaction: it reads up to pacer.size rows
-// past the watermark in rowid order, deletes the eligible ones, and moves the
-// watermark past every row it decided on. It stops at the first row created
-// at or after the cutoff: the rows after it are younger (rowids grow with
-// inserts), and the next pass resumes there.
-func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPacer, cutoffNS int64, report *RoutedRetentionReport) (caughtUp bool, err error) {
+// routedRetentionPRKBatch is one transaction over the rows past the cursor
+// named cursorName, in rowid order: it reads up to pacer.size of them,
+// deletes the eligible ones, and moves the cursor past every row it decided
+// on.
+//
+// With upper == 0 it is the main walk: it stops at the first row created at
+// or after the cutoff (rowids grow with inserts, so the rows after it are
+// younger) and the next pass resumes there; the cursor is the watermark.
+// With upper > 0 it is the re-check lap over the rows at or below upper, the
+// watermark: every row there is one the walk kept. A finished lap resets its
+// cursor, so the next pass starts a new lap.
+func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPacer, cutoffNS int64, cursorName string, upper int64, report *RoutedRetentionReport) (done bool, err error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return false, err
@@ -360,16 +425,20 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 			sqliteutil.Rollback(conn)
 		}
 	}()
-	watermark, err := routedRetentionWatermark(ctx, conn, routedRetentionPRKWatermark)
+	cursor, err := routedRetentionWatermark(ctx, conn, cursorName)
 	if err != nil {
-		return false, fmt.Errorf("routed retention: read watermark: %w", err)
+		return false, fmt.Errorf("routed retention: read cursor: %w", err)
 	}
 	limit := min(max(pacer.size, 1), routedRetentionMaxScanPerTx)
 	type row struct {
 		rowid   int64
 		created int64
 	}
-	rows, err := conn.QueryContext(ctx, `SELECT rowid, created_unix_ns FROM prepaid_request_keys WHERE rowid > ? ORDER BY rowid LIMIT ?`, watermark, limit)
+	bound := upper
+	if bound <= 0 {
+		bound = math.MaxInt64
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT rowid, created_unix_ns FROM prepaid_request_keys WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?`, cursor, bound, limit)
 	if err != nil {
 		return false, fmt.Errorf("routed retention: scan: %w", err)
 	}
@@ -386,22 +455,20 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	if len(batch) < limit {
-		caughtUp = true
-	}
-	next := watermark
+	done = len(batch) < limit
+	next := cursor
 	var deleted, kept int64
 	for _, r := range batch {
-		if r.created >= cutoffNS {
-			caughtUp = true
+		if upper <= 0 && r.created >= cutoffNS {
+			done = true
 			break
 		}
 		if hold.spent(handled) {
-			caughtUp = false
+			done = false
 			break
 		}
 		handled++
-		res, err := conn.ExecContext(ctx, `DELETE FROM prepaid_request_keys AS prk WHERE prk.rowid = ?2 AND `+prkRetentionEligibleSQL, cutoffNS, r.rowid)
+		res, err := conn.ExecContext(ctx, `DELETE FROM prepaid_request_keys AS prk WHERE prk.rowid = ?2 AND `+prkRetentionEligibleSQL, cutoffNS, r.rowid, sqliteTimeText(time.Unix(0, cutoffNS)))
 		if err != nil {
 			return false, fmt.Errorf("routed retention: delete: %w", err)
 		}
@@ -413,11 +480,15 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 		}
 		next = r.rowid
 	}
-	if next > watermark {
+	store := next
+	if upper > 0 && done {
+		store = 0 // lap finished: the next pass starts a new one
+	}
+	if store != cursor {
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO `+routedRetentionMetaTable+` (name, value) VALUES (?, ?)
-ON CONFLICT(name) DO UPDATE SET value = excluded.value`, routedRetentionPRKWatermark, next); err != nil {
-			return false, fmt.Errorf("routed retention: store watermark: %w", err)
+ON CONFLICT(name) DO UPDATE SET value = excluded.value`, cursorName, store); err != nil {
+			return false, fmt.Errorf("routed retention: store cursor: %w", err)
 		}
 	}
 	if err := sqliteutil.Commit(ctx, conn); err != nil {
@@ -426,52 +497,44 @@ ON CONFLICT(name) DO UPDATE SET value = excluded.value`, routedRetentionPRKWater
 	committed = true
 	report.ScannedRows += int64(handled)
 	report.DeletedRows += deleted
-	report.KeptRows += kept
-	report.Watermark = next
-	return caughtUp, nil
+	if upper > 0 {
+		report.RecheckedRows += int64(handled)
+		report.RecheckDeletedRows += deleted
+	} else {
+		report.KeptRows += kept
+		report.Watermark = next
+	}
+	return done, nil
 }
 
-// routedRetentionVacuum releases free pages above the keep-free reserve in
-// paced incremental_vacuum steps, within the vacuum budget. It never runs a
-// full VACUUM and does nothing outside auto_vacuum=INCREMENTAL.
+// routedRetentionVacuum releases free pages above the keep-free reserve, at
+// most VacuumMaxPagesPerPass per pass, within the vacuum budget, through the
+// shared boundedIncrementalVacuum. Unlike the nightly run, which drains the
+// freelist, it leaves the reserve: it runs every interval, and request_log's
+// hourly prune frees pages that its inserts reuse.
 func routedRetentionVacuum(ctx context.Context, db *sql.DB, opts RoutedRetentionOptions, report *RoutedRetentionReport) {
-	var mode int
-	if err := db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
-		report.AutoVacuumMode, report.VacuumSkipped = "unknown", "auto_vacuum mode unreadable"
-		return
+	out := boundedIncrementalVacuum(ctx, db, vacuumPolicy{
+		StepPages: opts.VacuumMaxPagesPerPass,
+		MaxSteps:  1,
+		KeepFree:  opts.VacuumKeepFreePages,
+		Budget:    opts.VacuumBudget,
+		MaxHold:   opts.MaxWriteHold,
+		Pause:     opts.BatchPause,
+	})
+	report.AutoVacuumMode = out.ModeName
+	report.FreelistBefore, report.FreelistAfter = out.FreelistBefore, out.FreelistAfter
+	report.PagesReclaimed = max(out.FreelistBefore-out.FreelistAfter, 0)
+	if out.Err != nil {
+		report.VacuumError = out.Err.Error()
 	}
-	switch mode {
-	case 0:
-		report.AutoVacuumMode = "none"
-	case 1:
-		report.AutoVacuumMode = "full"
-	case 2:
-		report.AutoVacuumMode = "incremental"
-	default:
-		report.AutoVacuumMode = fmt.Sprintf("unknown(%d)", mode)
-	}
-	if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&report.FreelistBefore); err != nil {
-		report.VacuumSkipped = "freelist_count unreadable"
-		return
-	}
-	report.FreelistAfter = report.FreelistBefore
 	switch {
-	case mode != 2:
+	case out.ModeUnreadable:
+		report.VacuumSkipped = "auto_vacuum mode unreadable"
+	case out.Mode != 2:
 		report.VacuumSkipped = "auto_vacuum is not INCREMENTAL"
-		return
 	case opts.VacuumMaxPagesPerPass == 0:
 		report.VacuumSkipped = "disabled"
-		return
-	case report.FreelistBefore <= opts.VacuumKeepFreePages:
+	case out.FreelistBefore <= opts.VacuumKeepFreePages:
 		report.VacuumSkipped = "below keep-free reserve"
-		return
-	}
-	want := min(report.FreelistBefore-opts.VacuumKeepFreePages, int64(opts.VacuumMaxPagesPerPass))
-	pacer := newRetentionPacer(ctx, db, opts.MaxWriteHold, opts.BatchPause, int(want))
-	pacer.size = min(retentionFirstPages, pacer.maxBatch)
-	// The vacuum's own deadline: vacuumPages stops at it between steps.
-	_, _ = vacuumPages(ctx, db, pacer, int(want), time.Now().Add(opts.VacuumBudget))
-	if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&report.FreelistAfter); err == nil {
-		report.PagesReclaimed = max(report.FreelistBefore-report.FreelistAfter, 0)
 	}
 }

@@ -5055,7 +5055,7 @@ var configureDefaultStrict = tier2.ConfigureDefaultStrict
 var reloadBillingConfigV05 = (*billing.Store).ReloadBillingConfigV05
 
 // routedRetentionJob is the Epic #355 routed retention job; SIGHUP installs
-// new options on it (nil before startup wires it: SetOptions is nil-safe).
+// new options on it once startup has wired it.
 var routedRetentionJob atomic.Pointer[billing.RoutedRetention]
 
 // activeReleaseBindingGuard is the #608 post-load Tier-2 guard shared by the
@@ -5425,7 +5425,9 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingStores[0].SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
 		billingStores[0].SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
-		routedRetentionJob.Load().SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
+		if job := routedRetentionJob.Load(); job != nil {
+			job.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
+		}
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {
 			logger.Error().Err(err).Msg("billing ceiling-restatement flag reload rejected")

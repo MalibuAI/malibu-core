@@ -2367,8 +2367,8 @@ type BillingConfig struct {
 	// LedgerRollup rolls settled ledger detail rows up into per-payout
 	// aggregates (SPEC-022 R-15.11, SPEC-005 §7.8).
 	LedgerRollup LedgerRollupConfig `yaml:"ledger_rollup"`
-	// RoutedRetention deletes routed-billing and prepaid bookkeeping rows
-	// past every reader's window and runs paced incremental vacuum (Epic
+	// RoutedRetention deletes closed prepaid_request_keys rows past every
+	// reader's window and runs paced incremental vacuum (Epic
 	// #355). On by default; `enabled: false` is the kill switch.
 	RoutedRetention RoutedRetentionConfig `yaml:"routed_retention"`
 	// MediaRateCard prices image and video generation per output unit

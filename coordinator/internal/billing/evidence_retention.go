@@ -2849,61 +2849,30 @@ func (s *Store) incrementalVacuumAll(ctx context.Context, opts EvidenceRetention
 
 // incrementalVacuum reclaims free pages in bounded steps. It never runs a
 // full VACUUM; a database outside INCREMENTAL mode skips the step, says why
-// in Skipped, and (for NONE) logs that it needs the one-time conversion.
+// in Skipped, and (for NONE) logs that it needs the one-time conversion. The
+// nightly run drains the whole freelist (no keep-free reserve) within
+// evidenceRetentionVacuumBudget; boundedIncrementalVacuum is the one
+// implementation it shares with the routed retention job.
 func incrementalVacuum(ctx context.Context, db *sql.DB, name string, opts EvidenceRetentionOptions) EvidenceRetentionVacuumReport {
-	r := EvidenceRetentionVacuumReport{Database: name}
-	var mode int
-	if err := db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
-		r.AutoVacuumMode = "unknown"
+	out := boundedIncrementalVacuum(ctx, db, vacuumPolicy{
+		StepPages: opts.IncrementalVacuumPages,
+		MaxSteps:  opts.IncrementalVacuumMaxSteps,
+		Budget:    evidenceRetentionVacuumBudget,
+		MaxHold:   opts.MaxWriteHold,
+		Pause:     opts.BatchPause,
+	})
+	r := EvidenceRetentionVacuumReport{Database: name, AutoVacuumMode: out.ModeName, FreelistBefore: out.FreelistBefore, FreelistAfter: out.FreelistAfter, Steps: out.Steps}
+	switch {
+	case out.ModeUnreadable:
 		r.Skipped = "auto_vacuum mode unreadable"
-		return r
-	}
-	switch mode {
-	case 0:
-		r.AutoVacuumMode = "none"
-	case 1:
-		r.AutoVacuumMode = "full"
-	case 2:
-		r.AutoVacuumMode = "incremental"
-	default:
-		r.AutoVacuumMode = fmt.Sprintf("unknown(%d)", mode)
-	}
-	_ = db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&r.FreelistBefore)
-	r.FreelistAfter = r.FreelistBefore
-	switch mode {
-	case 2:
-	case 0:
+	case out.Mode == 0:
 		r.ConversionNeeds = true
 		r.Skipped = "auto_vacuum=NONE: incremental_vacuum releases no pages; freed pages are reused, and the file shrinks only after the operator's one-time conversion (no full VACUUM is run automatically)"
 		log.Printf("settlement evidence retention: database=%s auto_vacuum=none incremental_vacuum=skipped freelist_pages=%d: needs the one-time auto_vacuum=INCREMENTAL conversion; retention never runs a full VACUUM", name, r.FreelistBefore)
-		return r
-	case 1:
+	case out.Mode == 1:
 		r.Skipped = "auto_vacuum=FULL reclaims pages at every commit"
-		return r
-	default:
+	case out.Mode != 2:
 		r.Skipped = "auto_vacuum mode not recognized"
-		return r
-	}
-	pacer := newRetentionPacer(ctx, db, opts.MaxWriteHold, opts.BatchPause, opts.IncrementalVacuumPages)
-	pacer.size = min(retentionFirstPages, pacer.maxBatch)
-	until := time.Now().Add(evidenceRetentionVacuumBudget)
-	for r.Steps < opts.IncrementalVacuumMaxSteps && opts.IncrementalVacuumPages > 0 {
-		if ctx.Err() != nil || r.FreelistAfter == 0 {
-			break
-		}
-		done, err := vacuumPages(ctx, db, pacer, opts.IncrementalVacuumPages, until)
-		if err != nil {
-			break
-		}
-		if done {
-			r.Steps++
-		}
-		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&r.FreelistAfter); err != nil {
-			break
-		}
-		if !done {
-			break
-		}
 	}
 	return r
 }

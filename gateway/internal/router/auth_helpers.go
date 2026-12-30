@@ -583,9 +583,9 @@ func (s *Server) isFreeAccountBoundedForModelWithPolicy(accountID, model string,
 	if s.isModelSharedExemptWithPolicy(model, accountID, p) {
 		return false
 	}
-	// An Unlimited subscriber's fee leaves a $0 balance; on the covered model
-	// it is a paying customer, not a free account.
-	if s.unlimitedEntitledFor(accountID, model) {
+	// An Unlimited or Malibu Pass subscriber's fee leaves a $0 balance; on the
+	// covered model it is a paying customer, not a free account.
+	if s.unlimitedEntitledFor(accountID, model) || s.passEntitledFor(accountID, model) {
 		return false
 	}
 	return s.isFreeAccountBoundedWithPolicy(accountID, p)
@@ -706,7 +706,7 @@ func (s *Server) concurrencyLimitForModelWithPolicy(accountID, model string, p *
 		return q.WholesaleAccountConcurrency
 	}
 	limit := q.AccountConcurrency
-	if s.isInstantSignupBounded(accountID) && !s.unlimitedEntitledFor(accountID, model) {
+	if s.isInstantSignupBounded(accountID) && !s.unlimitedEntitledFor(accountID, model) && !s.passEntitledFor(accountID, model) {
 		limit = min(limit, q.InstantSignupConcurrency)
 	}
 	if q.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModelWithPolicy(accountID, model, p) {

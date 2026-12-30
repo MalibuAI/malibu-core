@@ -241,11 +241,14 @@ type Server struct {
 	sellerMarket      atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
 	retiredSeller     retiredSeller
 	// unlimitedSlots, unlimitedPacedLog, and unlimitedEntitled serve the
-	// Unlimited Plan (unlimited_plan.go).
+	// Unlimited Plan (unlimited_plan.go); passEntitled serves Malibu Pass
+	// (pass_plan.go).
 	unlimitedSlots      unlimitedSlots
 	unlimitedPacedLog   unlimitedPacedLogLimiter
 	unlimitedEntitledMu sync.Mutex
 	unlimitedEntitled   map[unlimitedEntitledKey]unlimitedEntitlementEntry
+	passEntitledMu      sync.Mutex
+	passEntitled        map[passEntitledKey]passEntitlementEntry
 	// unlimitedBusy caches each account's Unlimited busy behavior as the
 	// coordinator last reported it (unlimited_busy_behavior.go).
 	unlimitedBusy  unlimitedBusyPrefs
@@ -3566,6 +3569,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"unlimited_capacity_unavailable": true,
 	"pass_capacity_unavailable":      true,
 	"pass_rpm_exceeded":              true,
+	"pass_slots_busy":                true,
 	"pass_slow_lane_paced":           true,
 	// Free-access model refusals that carry a dynamic Retry-After (kept out of
 	// gatewayRetryAfterByCode so writeFreeAccessRefusal's value is preserved).
@@ -3983,6 +3987,7 @@ var gatewayRetryAfterByCode = map[string]string{
 	"capacity_signup_closed":         "30",
 	"unlimited_capacity_unavailable": "5",
 	"plan_slots_busy":                "1",
+	"pass_slots_busy":                "1",
 	"no_provider_available":          "1",
 	"request_body_timeout":           "1",
 	"replication_fenced":             "2",

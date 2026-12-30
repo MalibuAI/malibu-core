@@ -14,7 +14,169 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-const trafficClassPass = "pass"
+const (
+	trafficClassPass = "pass"
+	// passEntitlementTTL bounds how long a Pass admit lifts free-account and
+	// instant-signup concurrency bounds for the covered model without another
+	// admit, matching Unlimited Plan entitlement caching.
+	passEntitlementTTL         = 5 * time.Minute
+	passNegativeEntitlementTTL = 30 * time.Second
+	passMaxEntitledEntries     = 4096
+)
+
+type passEntitledKey struct {
+	accountID string
+	modelID   string
+}
+
+type passEntitlementEntry struct {
+	entitled bool
+	until    time.Time
+}
+
+func (s *Server) evictPassEntitledLocked(now time.Time, incomingPositive bool) bool {
+	if len(s.passEntitled) < passMaxEntitledEntries {
+		return true
+	}
+	for k, e := range s.passEntitled {
+		if !now.Before(e.until) {
+			delete(s.passEntitled, k)
+		}
+	}
+	if len(s.passEntitled) < passMaxEntitledEntries {
+		return true
+	}
+	var (
+		victimNegKey passEntitledKey
+		victimNegSet bool
+		victimNegEnd time.Time
+		victimPosKey passEntitledKey
+		victimPosSet bool
+		victimPosEnd time.Time
+	)
+	for k, e := range s.passEntitled {
+		if !e.entitled {
+			if !victimNegSet || e.until.Before(victimNegEnd) {
+				victimNegKey, victimNegSet, victimNegEnd = k, true, e.until
+			}
+			continue
+		}
+		if !victimPosSet || e.until.Before(victimPosEnd) {
+			victimPosKey, victimPosSet, victimPosEnd = k, true, e.until
+		}
+	}
+	if victimNegSet {
+		delete(s.passEntitled, victimNegKey)
+		return true
+	}
+	if !incomingPositive {
+		// All entries are live positive Pass entitlements: never evict one for a negative mark.
+		return false
+	}
+	if victimPosSet {
+		delete(s.passEntitled, victimPosKey)
+		return true
+	}
+	return len(s.passEntitled) < passMaxEntitledEntries
+}
+
+// notePassAdmit records what the coordinator said about accountID's Malibu
+// Pass entitlement on modelID: a Pass admit marks it entitled for 5 minutes; a
+// non-Pass or unfunded admit records a brief negative mark (30 s) so
+// non-Pass bursts fail fast without repeatedly probing admission past account
+// concurrency.
+func (s *Server) notePassAdmit(accountID, modelID string, applied bool) {
+	if s == nil || accountID == "" || modelID == "" {
+		return
+	}
+	key := passEntitledKey{accountID: accountID, modelID: modelID}
+	now := s.now()
+	ttl := passNegativeEntitlementTTL
+	if applied {
+		ttl = passEntitlementTTL
+	}
+	s.passEntitledMu.Lock()
+	defer s.passEntitledMu.Unlock()
+	if s.passEntitled == nil {
+		s.passEntitled = make(map[passEntitledKey]passEntitlementEntry)
+	}
+	if _, exists := s.passEntitled[key]; !exists && !s.evictPassEntitledLocked(now, applied) {
+		return
+	}
+	s.passEntitled[key] = passEntitlementEntry{entitled: applied, until: now.Add(ttl)}
+}
+
+// notePassNegativeIfUnentitled records a 30s negative Pass mark when accountID
+// has no unexpired positive Pass entitlement on modelID. An existing live
+// positive mark is preserved without extending its TTL so funded PAYG fallback
+// admits do not temporarily re-clamp a Pass subscriber whose funding cache is
+// still cold.
+func (s *Server) notePassNegativeIfUnentitled(accountID, modelID string) {
+	if s == nil || accountID == "" || modelID == "" {
+		return
+	}
+	key := passEntitledKey{accountID: accountID, modelID: modelID}
+	now := s.now()
+	s.passEntitledMu.Lock()
+	defer s.passEntitledMu.Unlock()
+	if s.passEntitled == nil {
+		s.passEntitled = make(map[passEntitledKey]passEntitlementEntry)
+	}
+	if entry, exists := s.passEntitled[key]; exists {
+		if entry.entitled && now.Before(entry.until) {
+			return
+		}
+	} else if !s.evictPassEntitledLocked(now, false) {
+		return
+	}
+	s.passEntitled[key] = passEntitlementEntry{entitled: false, until: now.Add(passNegativeEntitlementTTL)}
+}
+
+// passEntitledFor reports whether a recent admit showed accountID entitled to
+// Malibu Pass on the routed model that model resolves to.
+func (s *Server) passEntitledFor(accountID, model string) bool {
+	if s == nil || accountID == "" || model == "" || s.routerBackend == nil {
+		return false
+	}
+	cfg, routed := s.routerBackend.matchModel(model)
+	if !routed {
+		return false
+	}
+	key := passEntitledKey{accountID: accountID, modelID: cfg.ID}
+	now := s.now()
+	s.passEntitledMu.Lock()
+	defer s.passEntitledMu.Unlock()
+	entry, ok := s.passEntitled[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(entry.until) {
+		delete(s.passEntitled, key)
+		return false
+	}
+	return entry.entitled
+}
+
+// passNegativeCached reports whether a recent admit showed accountID is NOT
+// entitled to Malibu Pass on modelID.
+func (s *Server) passNegativeCached(accountID, modelID string) bool {
+	if s == nil || accountID == "" || modelID == "" {
+		return false
+	}
+	key := passEntitledKey{accountID: accountID, modelID: modelID}
+	now := s.now()
+	s.passEntitledMu.Lock()
+	defer s.passEntitledMu.Unlock()
+	entry, ok := s.passEntitled[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(entry.until) {
+		delete(s.passEntitled, key)
+		return false
+	}
+	return !entry.entitled
+}
 
 type passTrafficClassKey struct{}
 

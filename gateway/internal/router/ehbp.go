@@ -856,6 +856,7 @@ func (s *Server) admitEHBPPaidOrFree(
 	if admitErr != nil && ((admitErr.Status == http.StatusPaymentRequired && admitErr.Code == "insufficient_balance") || freeOutage) {
 		if dev, cfg, st, ok := s.appLinkedCandidate(r, authn.Bearer, modelCfg.ID); ok {
 			if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+				s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 				s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 				s.maybeProbeAccountFundingAsync(subject.AccountID)
 			}
@@ -867,6 +868,7 @@ func (s *Server) admitEHBPPaidOrFree(
 	}
 	if admitErr != nil {
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 			s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
@@ -918,7 +920,15 @@ func (s *Server) admitEHBPPaidOrFree(
 			}
 		}
 	}
-	s.notePassAdmit(subject.AccountID, modelCfg.ID, admitResp.PassApplied)
+	if admitResp.PassApplied {
+		// serveEHBPTEE immediately closes PassApplied holds with 503
+		// pass_capacity_unavailable; do not warm positive passEntitled on EHBP.
+		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+	} else if !admitResp.UnlimitedApplied && !isPaygOverflowAdmit(admitResp) && admitResp.Funding == "prepaid" && admitResp.BoundCredits > 0 && !admitResp.FreeAccessApplied && !admitResp.Offline {
+		s.notePassNegativeIfUnentitled(subject.AccountID, modelCfg.ID)
+	} else {
+		s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
+	}
 	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
 		effectiveMaxTokens = admitResp.MaxOutputTokens
 		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)

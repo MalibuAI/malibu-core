@@ -4253,26 +4253,28 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		accountConc = p.Quotas.DemoConcurrency
 	}
 	var probedPastAcctCap bool
+	var releaseProbe func()
 	slotWait := s.routedSlotWaitFor(r, subject.AccountID, spillover, len(rawBody))
 	releaseSlot, acctRemaining, slotCode, acquired, slotWaited := s.routerBackend.acquireSlotsWithRemaining(r.Context(), slotModelID, subject.AccountID, accountConc, slotWait)
 	if !acquired && !spillover && !freeAccess && slotCode == "account_concurrency_exceeded" &&
 		subject.AccountID != "" && !strings.HasPrefix(subject.AccountID, "demo:") &&
 		!(s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) && s.passNegativeCached(subject.AccountID, modelCfg.ID)) {
-		if releaseProbe, probeOK := s.unlimitedSlots.tryAcquirePreAdmitProbe(subject.AccountID); probeOK {
+		if probeRel, probeOK := s.unlimitedSlots.tryAcquirePreAdmitProbe(subject.AccountID); probeOK {
 			// The probe path never waits: it would hold the account's probe
 			// for the whole wait.
 			if releaseGlobal, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, routedSlotWait{}); gmOK {
 				probedPastAcctCap = true
+				releaseProbe = probeRel
 				acquired = true
 				var wrapOnce sync.Once
 				releaseSlot = func() {
 					wrapOnce.Do(func() {
 						releaseGlobal()
-						releaseProbe()
+						probeRel()
 					})
 				}
 			} else {
-				releaseProbe()
+				probeRel()
 				slotCode = gmCode
 			}
 		}
@@ -4778,10 +4780,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
-		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+		if (admitErr.Status == http.StatusPaymentRequired || (admitErr.Code == "allowance_exhausted" && admitReq.Funding == "auto")) && subject.AccountID != "" {
 			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 			s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
-			s.maybeProbeAccountFundingAsync(subject.AccountID)
+			if admitErr.Status == http.StatusPaymentRequired {
+				s.maybeProbeAccountFundingAsync(subject.AccountID)
+			}
 		}
 		if admitErr.Code == "plan_slots_busy" && (earlySSE == nil || !earlySSE.isCommitted()) {
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
@@ -5230,6 +5234,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		r = r.WithContext(withUnlimitedTrafficClass(r.Context()))
 	} else {
 		if admitResp.PassApplied {
+			if releaseProbe != nil {
+				// Release the pre-admit probe immediately once Pass is confirmed
+				// while keeping the global/model slot held for the stream lifetime.
+				releaseProbe()
+			}
 			s.notePassAdmit(subject.AccountID, modelCfg.ID, true)
 			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 			// Omit X-RateLimit-*-Requests until coordinator reports authoritative
@@ -5242,6 +5251,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					closeHold(0, 0, 0, false, "pass_rpm_exceeded")
 					if earlySSE == nil || !earlySSE.isCommitted() {
 						w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+						w.Header().Set(shouldRetryHeader, "true")
 					}
 					demand.markGatewayFailure(http.StatusTooManyRequests, "pass_rpm_exceeded")
 					writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", "pass_rpm_exceeded", "Pass requests per minute limit exceeded. Please retry shortly.")
@@ -5250,13 +5260,22 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			r = r.WithContext(withPassTrafficClass(r.Context()))
 		} else {
-			s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
+			if !admitResp.UnlimitedApplied && !isPaygOverflowAdmit(admitResp) && admitResp.Funding == "prepaid" && admitResp.BoundCredits > 0 && !admitResp.FreeAccessApplied && !admitResp.Offline {
+				// Preserve an unexpired positive Pass mark (without extending TTL)
+				// on funded prepaid non-Pass admits (e.g. payg_fallback) so a cold
+				// funding cache does not re-clamp a paying Pass subscriber to 2;
+				// accounts without a positive mark still record a 30s negative mark.
+				s.notePassNegativeIfUnentitled(subject.AccountID, modelCfg.ID)
+			} else {
+				s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
+			}
 			// A PAYG overflow admit is an ordinary billed request, but the
 			// account stays entitled to the plan on the model: keep the
 			// positive mark so its next covered requests still probe admission.
 			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, isPaygOverflowAdmit(admitResp))
 		}
 		if probedPastAcctCap && !admitResp.PassApplied {
+			s.notePassAdmit(subject.AccountID, modelCfg.ID, false)
 			releaseSlot()
 			closeHold(0, 0, 0, false, "account_concurrency_exceeded")
 			if earlySSE == nil || !earlySSE.isCommitted() {

@@ -248,6 +248,12 @@ func TestPassEntitlementCacheAndBounds(t *testing.T) {
 		t.Fatalf("cold concurrencyLimitForModel = %d, want 2", got)
 	}
 
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	modelCfg := config.RouterBackendModelConfig{ID: unlimitedTestModel, AllowSpillover: true}
+	if !e.srv.isUpstreamToWSFailoverEligibleWithPolicy(req, authResult{}, usageSubject{AccountID: acct}, privacyModePool, modelCfg, p) {
+		t.Fatal("cold non-Pass model must start eligible for routed->WS failover")
+	}
+
 	// Positive mark lifts free/instant-signup bounds and blocks routed->WS failover on covered model only.
 	e.srv.notePassAdmit(acct, unlimitedTestModel, true)
 	if e.srv.passNegativeCached(acct, unlimitedTestModel) {
@@ -271,8 +277,6 @@ func TestPassEntitlementCacheAndBounds(t *testing.T) {
 	if got := e.srv.concurrencyLimitForModelWithPolicy(acct, paygTestModel, p); got != 2 {
 		t.Fatalf("non-covered model concurrencyLimitForModel = %d, want 2", got)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	modelCfg := config.RouterBackendModelConfig{ID: unlimitedTestModel, AllowSpillover: true}
 	if e.srv.isUpstreamToWSFailoverEligibleWithPolicy(req, authResult{}, usageSubject{AccountID: acct}, privacyModePool, modelCfg, p) {
 		t.Fatal("Pass-entitled model must not be eligible for routed->WS failover")
 	}
@@ -325,8 +329,18 @@ func TestPassColdCacheAllowsFourConcurrentStreamsAndMapsSlotsBusy(t *testing.T) 
 	e.srv.runtimePolicy.Store(p)
 
 	var active atomic.Int32
+	allFourAtAdmit := make(chan struct{})
 	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
 		n := active.Add(1)
+		if n == 4 {
+			close(allFourAtAdmit)
+		}
+		if n <= 4 {
+			select {
+			case <-allFourAtAdmit:
+			case <-time.After(5 * time.Second):
+			}
+		}
 		if n > 4 {
 			active.Add(-1)
 			return http.StatusTooManyRequests, map[string]any{
@@ -344,8 +358,9 @@ func TestPassColdCacheAllowsFourConcurrentStreamsAndMapsSlotsBusy(t *testing.T) 
 		}
 	}
 
-	// Cold cache, $0 balance: all 4 concurrent streams must pass (streams 3 and 4 via pre-admit probes)
-	// and never be clamped to accountConc=2 or emit X-RateLimit-Limit-Requests: 2.
+	// Cold cache, $0 balance: barrier ensures all 4 reach admit before any warms
+	// passEntitled, proving streams 3 and 4 succeed via pre-admit probes, release
+	// their probe slots right after admit, and omit X-RateLimit-*-Requests.
 	recs := make([]*httptest.ResponseRecorder, 4)
 	var wg sync.WaitGroup
 	for i := range 4 {
@@ -361,6 +376,15 @@ func TestPassColdCacheAllowsFourConcurrentStreamsAndMapsSlotsBusy(t *testing.T) 
 		case <-time.After(5 * time.Second):
 			t.Fatal("expected all 4 Pass Plus streams to reach upstream concurrently")
 		}
+	}
+	e.srv.unlimitedSlots.mu.Lock()
+	probingNow := 0
+	if a := e.srv.unlimitedSlots.accounts["acct_unlimited"]; a != nil {
+		probingNow = a.probing
+	}
+	e.srv.unlimitedSlots.mu.Unlock()
+	if probingNow != 0 {
+		t.Fatalf("probing slots still held after PassApplied admit: got %d, want 0", probingNow)
 	}
 
 	// 5th stream hits Coordinator ErrPassSlotsBusy -> retryable HTTP 429 pass_slots_busy (not 503).
@@ -390,6 +414,9 @@ func TestPassColdCacheAllowsFourConcurrentStreamsAndMapsSlotsBusy(t *testing.T) 
 		}
 		if got := rec.Header().Get("X-RateLimit-Limit-Requests"); got != "" {
 			t.Fatalf("stream %d emitted misleading X-RateLimit-Limit-Requests: %q", i, got)
+		}
+		if got := rec.Header().Get("X-RateLimit-Remaining-Requests"); got != "" {
+			t.Fatalf("stream %d emitted misleading X-RateLimit-Remaining-Requests: %q", i, got)
 		}
 	}
 }
@@ -431,23 +458,25 @@ func TestPassProbedPastAcctCapRejectsNonPassAdmit(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "account_concurrency_exceeded") {
 		t.Fatalf("non-Pass probed stream = %d %s, want 429 account_concurrency_exceeded", rec.Code, rec.Body.String())
 	}
-	if rec.Header().Get("X-RateLimit-Limit-Requests") != "2" {
-		t.Fatalf("non-Pass probed X-RateLimit-Limit-Requests = %q, want 2", rec.Header().Get("X-RateLimit-Limit-Requests"))
+	if rec.Header().Get("X-RateLimit-Limit-Requests") != "2" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" {
+		t.Fatalf("non-Pass probed X-RateLimit-*-Requests = %q/%q, want 2/0",
+			rec.Header().Get("X-RateLimit-Limit-Requests"), rec.Header().Get("X-RateLimit-Remaining-Requests"))
 	}
 	if !e.srv.passNegativeCached("acct_unlimited", unlimitedTestModel) {
 		t.Fatal("non-Pass admit must mark passNegativeCached")
 	}
 
 	e.mu.Lock()
-	var closedReason string
-	for _, c := range e.closed {
-		if strings.HasPrefix(c.HoldID, "hold-nonpass-") {
-			closedReason = c.SettleReason
+	var closedReq *routedBillingCloseRequest
+	for i := range e.closed {
+		if strings.HasPrefix(e.closed[i].HoldID, "hold-nonpass-") {
+			c := e.closed[i]
+			closedReq = &c
 		}
 	}
 	e.mu.Unlock()
-	if closedReason != "account_concurrency_exceeded" {
-		t.Fatalf("non-Pass probed hold close reason = %q, want account_concurrency_exceeded", closedReason)
+	if closedReq == nil || closedReq.SettleReason != "account_concurrency_exceeded" || closedReq.PromptTokens != 0 || closedReq.CompletionTokens != 0 || closedReq.UseBound {
+		t.Fatalf("non-Pass probed hold close = %+v, want zero-usage account_concurrency_exceeded", closedReq)
 	}
 
 	close(e.release)
@@ -529,8 +558,9 @@ func TestPassRPMExceededKeepsEntitlementAndClosesHold(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "pass_rpm_exceeded") {
 		t.Fatalf("second Pass call = %d %s, want 429 pass_rpm_exceeded", rec.Code, rec.Body.String())
 	}
-	if rec.Header().Get("Retry-After") == "" {
-		t.Fatal("pass_rpm_exceeded must include Retry-After")
+	if rec.Header().Get("Retry-After") == "" || rec.Header().Get(shouldRetryHeader) != "true" {
+		t.Fatalf("pass_rpm_exceeded headers = Retry-After:%q X-Should-Retry:%q, want non-empty / true",
+			rec.Header().Get("Retry-After"), rec.Header().Get(shouldRetryHeader))
 	}
 	if !e.srv.passEntitledFor("acct_unlimited", unlimitedTestModel) {
 		t.Fatal("pass_rpm_exceeded must preserve positive Pass entitlement")
@@ -614,6 +644,7 @@ func TestPassEHBPAdmitCachesAndHandlesSlotsBusy(t *testing.T) {
 			PassApplied: true, PassTier: "pass",
 		}
 	}
+	e.srv.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
 	var out routedBillingAdmitResponse
 	maxTok := int64(256)
 	rec := httptest.NewRecorder()
@@ -621,8 +652,11 @@ func TestPassEHBPAdmitCachesAndHandlesSlotsBusy(t *testing.T) {
 	if !e.srv.admitEHBPPaidOrFree(rec, req, writeErr, authResult{}, subject, modelCfg, "req_ehbp_1", now, 100, &maxTok, &demandTelemetryState{}, &out, nil) {
 		t.Fatalf("expected EHBP Pass admit to succeed, code=%q", writtenCode)
 	}
-	if !e.srv.passEntitledFor(subject.AccountID, modelCfg.ID) {
-		t.Fatal("EHBP Pass admit must warm passEntitledFor")
+	if e.srv.passEntitledFor(subject.AccountID, modelCfg.ID) {
+		t.Fatal("EHBP Pass admit must not warm positive passEntitled on a route that rejects Pass with 503")
+	}
+	if !e.srv.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
+		t.Fatal("EHBP PassApplied must clear stale unlimitedEntitled")
 	}
 
 	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
@@ -639,6 +673,8 @@ func TestPassEHBPAdmitCachesAndHandlesSlotsBusy(t *testing.T) {
 		t.Fatalf("EHBP pass_slots_busy code=%q Retry-After=%q X-Should-Retry=%q", writtenCode, rec.Header().Get("Retry-After"), rec.Header().Get(shouldRetryHeader))
 	}
 
+	e.srv.notePassAdmit(subject.AccountID, modelCfg.ID, true)
+	e.srv.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
 	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
 		return http.StatusPaymentRequired, map[string]any{
 			"error": map[string]any{"type": "insufficient_balance", "code": "insufficient_balance", "message": "no balance"},
@@ -650,5 +686,186 @@ func TestPassEHBPAdmitCachesAndHandlesSlotsBusy(t *testing.T) {
 	}
 	if e.srv.passEntitledFor(subject.AccountID, modelCfg.ID) || !e.srv.passNegativeCached(subject.AccountID, modelCfg.ID) {
 		t.Fatal("EHBP 402 must clear Pass entitlement and mark passNegativeCached")
+	}
+	if !e.srv.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
+		t.Fatal("EHBP 402 must clear Unlimited entitlement and mark unlimitedNegativeCached")
+	}
+}
+
+func TestPassEvictionPrefersExpiredAndNegativeOverPositive(t *testing.T) {
+	e := newUnlimitedHarness(t, 8)
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	now := base
+	e.srv.now = func() time.Time { return now }
+
+	// Fill cache completely with live positive entries.
+	for i := 0; i < passMaxEntitledEntries; i++ {
+		e.srv.notePassAdmit(fmt.Sprintf("pos_%d", i), unlimitedTestModel, true)
+	}
+	// Attempting to insert a new negative mark must NOT evict any live positive entry.
+	e.srv.notePassAdmit("neg_flood", unlimitedTestModel, false)
+	if len(e.srv.passEntitled) != passMaxEntitledEntries {
+		t.Fatalf("len = %d, want %d", len(e.srv.passEntitled), passMaxEntitledEntries)
+	}
+	if e.srv.passNegativeCached("neg_flood", unlimitedTestModel) {
+		t.Fatal("negative mark must not evict live positive Pass entitlements when cache is full")
+	}
+	for i := 0; i < passMaxEntitledEntries; i++ {
+		if !e.srv.passEntitledFor(fmt.Sprintf("pos_%d", i), unlimitedTestModel) {
+			t.Fatalf("live positive entry pos_%d was evicted", i)
+		}
+	}
+
+	// Replace one slot with a negative entry, then insert a new positive entry: the negative entry must be evicted first.
+	e.srv.notePassAdmit("pos_0", unlimitedTestModel, false)
+	e.srv.notePassAdmit("pos_new", unlimitedTestModel, true)
+	if e.srv.passNegativeCached("pos_0", unlimitedTestModel) {
+		t.Fatal("expected earliest negative entry pos_0 to be evicted before live positive entries")
+	}
+	if !e.srv.passEntitledFor("pos_new", unlimitedTestModel) || !e.srv.passEntitledFor("pos_1", unlimitedTestModel) {
+		t.Fatal("new and existing positive entries must remain cached")
+	}
+}
+
+func TestPassPaygFallbackPreservesExistingEntitlementWithoutExtending(t *testing.T) {
+	e := newUnlimitedHarness(t, 8)
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	now := base
+	e.srv.now = func() time.Time { return now }
+	acct := "acct_unlimited"
+	e.srv.notePassAdmit(acct, unlimitedTestModel, true)
+
+	// Advance 2m, then receive a funded prepaid non-Pass admit (e.g. payg_fallback).
+	now = base.Add(2 * time.Minute)
+	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
+		return http.StatusOK, routedBillingAdmitResponse{
+			HoldID: "hold-fb-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+			Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 500,
+		}
+	}
+	if rec := e.do(unlimitedTestModel, "fallback", nil); rec.Code != http.StatusOK {
+		t.Fatalf("fallback call = %d %s", rec.Code, rec.Body.String())
+	}
+	if !e.srv.passEntitledFor(acct, unlimitedTestModel) {
+		t.Fatal("funded prepaid non-Pass admit must preserve an unexpired positive Pass mark")
+	}
+	// Original 5m TTL must NOT have been extended past base+5m.
+	now = base.Add(passEntitlementTTL + time.Second)
+	if e.srv.passEntitledFor(acct, unlimitedTestModel) {
+		t.Fatal("funded prepaid non-Pass admit must not extend the original positive TTL")
+	}
+}
+
+func TestPassPlainNonPassAccountFailsFastWithoutProbing(t *testing.T) {
+	e := newUnlimitedHarness(t, 2)
+	var admits atomic.Int32
+	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
+		admits.Add(1)
+		return http.StatusOK, routedBillingAdmitResponse{
+			HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+			Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+		}
+	}
+	if rec := e.do(paygTestModel, "warm", nil); rec.Code != http.StatusOK {
+		t.Fatalf("warmup = %d %s", rec.Code, rec.Body.String())
+	}
+	if !e.srv.passNegativeCached("acct_unlimited", paygTestModel) || !e.srv.unlimitedNegativeCached("acct_unlimited", paygTestModel) {
+		t.Fatal("plain non-Pass admit must populate both negative caches")
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = e.do(paygTestModel, "block", nil)
+		}()
+	}
+	for range 2 {
+		select {
+		case <-e.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first 2 PAYG streams did not start")
+		}
+	}
+	before := admits.Load()
+	blocked := e.do(paygTestModel, "third", nil)
+	if blocked.Code != http.StatusTooManyRequests || !strings.Contains(blocked.Body.String(), "account_concurrency_exceeded") {
+		t.Fatalf("3rd plain non-Pass stream = %d %s, want 429 account_concurrency_exceeded", blocked.Code, blocked.Body.String())
+	}
+	if admits.Load() != before {
+		t.Fatalf("plain non-Pass 3rd stream probed coordinator (%d -> %d)", before, admits.Load())
+	}
+	close(e.release)
+	wg.Wait()
+}
+
+func TestPassAllowanceExhaustedSetsNegativeCache(t *testing.T) {
+	e := newUnlimitedHarness(t, 8)
+	e.srv.notePassAdmit("acct_unlimited", unlimitedTestModel, true)
+	e.srv.noteUnlimitedAdmit("acct_unlimited", unlimitedTestModel, true)
+	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
+		return http.StatusTooManyRequests, map[string]any{
+			"error": map[string]any{"type": "insufficient_quota", "code": "allowance_exhausted", "message": "exhausted"},
+		}
+	}
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("allowance_exhausted = %d %s", rec.Code, rec.Body.String())
+	}
+	if !e.srv.passNegativeCached("acct_unlimited", unlimitedTestModel) || !e.srv.unlimitedNegativeCached("acct_unlimited", unlimitedTestModel) {
+		t.Fatal("auto allowance_exhausted must set both negative caches")
+	}
+}
+
+func TestPassHalfNegativeCacheStillProbes(t *testing.T) {
+	e := newUnlimitedHarness(t, 2)
+	var admits atomic.Int32
+	e.admitHook = func(req routedBillingAdmitRequest) (int, any) {
+		admits.Add(1)
+		return http.StatusOK, routedBillingAdmitResponse{
+			HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+			Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0,
+			PassApplied: true, PassTier: "pass",
+		}
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = e.do(unlimitedTestModel, "block", nil)
+		}()
+	}
+	for range 2 {
+		select {
+		case <-e.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first 2 Pass streams did not start")
+		}
+	}
+	// Simulate Unlimited negative-cached while Pass is not negative-cached.
+	e.srv.noteUnlimitedAdmit("acct_unlimited", unlimitedTestModel, false)
+	if !e.srv.unlimitedNegativeCached("acct_unlimited", unlimitedTestModel) || e.srv.passNegativeCached("acct_unlimited", unlimitedTestModel) {
+		t.Fatal("expected half-negative cache state")
+	}
+	before := admits.Load()
+	var thirdRec *httptest.ResponseRecorder
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		thirdRec = e.do(unlimitedTestModel, "block", nil)
+	}()
+	select {
+	case <-e.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("3rd Pass stream must probe past accountConc when only Unlimited is negative-cached")
+	}
+	if admits.Load() <= before {
+		t.Fatal("expected coordinator admit probe for 3rd Pass stream")
+	}
+	close(e.release)
+	wg.Wait()
+	if thirdRec.Code != http.StatusOK {
+		t.Fatalf("3rd Pass stream = %d %s, want 200", thirdRec.Code, thirdRec.Body.String())
 	}
 }

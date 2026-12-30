@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -29,8 +30,9 @@ CREATE INDEX IF NOT EXISTS idx_pass_client_telemetry_ts ON pass_client_telemetry
 `
 
 const (
-	passTelemetryPruneBatch   = 500
-	passTelemetryPruneBatches = 24
+	passTelemetryPruneBatch   = 1000
+	passTelemetryPruneBatches = 100
+	passTelemetryPrunePause   = 10 * time.Millisecond
 	passTelemetryMaxAccounts  = 500
 	passTelemetryMaxRowsAcct  = 200
 	passTelemetryMaxPeers     = 10
@@ -50,9 +52,10 @@ func truncStr(s string, n int) string {
 }
 
 // RecordPassClientTelemetry inserts one bounded hashed telemetry row (never raw IP).
+// SubnetHash may be empty (e.g. trusted regional ingress whose shared proxy IP is excluded).
 func (s *Store) RecordPassClientTelemetry(ctx context.Context, row storage.PassClientTelemetryRow) error {
 	acct, subnet := strings.TrimSpace(row.AccountID), strings.TrimSpace(row.SubnetHash)
-	if acct == "" || subnet == "" || row.TimestampMs <= 0 {
+	if acct == "" || row.TimestampMs <= 0 {
 		return nil
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO pass_client_telemetry (account_id,ts_ms,subnet_hash,asn,ua_family,has_tool_loop,cache_ratio_bps,prompt_tokens,session_missing) VALUES (?,?,?,?,?,?,?,?,?)`,
@@ -82,6 +85,21 @@ func (s *Store) PrunePassClientTelemetryRetention(ctx context.Context, hours int
 		if err != nil || n < passTelemetryPruneBatch {
 			return total, err
 		}
+		if i == passTelemetryPruneBatches-1 {
+			slog.Warn("pass telemetry retention prune hit batch cap", "batches", passTelemetryPruneBatches, "batch_size", passTelemetryPruneBatch, "deleted", total)
+			return total, nil
+		}
+		t := time.NewTimer(passTelemetryPrunePause)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			slog.Warn("pass telemetry retention prune stopped before completion", "error", ctx.Err(), "deleted", total)
+			return total, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if ctx.Err() != nil {
+		slog.Warn("pass telemetry retention prune stopped before completion", "error", ctx.Err(), "deleted", total)
 	}
 	return total, ctx.Err()
 }
@@ -93,7 +111,7 @@ func (s *Store) QueryPassTelemetryWindow(ctx context.Context, sinceMs, untilMs i
 	if maxAccounts <= 0 || maxAccounts > passTelemetryMaxAccounts {
 		maxAccounts = passTelemetryMaxAccounts
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT account_id FROM pass_client_telemetry WHERE ts_ms>=? AND ts_ms<=? ORDER BY account_id LIMIT ?`, sinceMs, untilMs, maxAccounts)
+	rows, err := s.db.QueryContext(ctx, `SELECT account_id FROM pass_client_telemetry WHERE ts_ms>=? AND ts_ms<=? GROUP BY account_id ORDER BY MAX(ts_ms) DESC LIMIT ?`, sinceMs, untilMs, maxAccounts)
 	if err != nil {
 		return nil, err
 	}

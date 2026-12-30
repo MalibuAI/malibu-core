@@ -736,5 +736,11 @@
     "kind": "data_migration",
     "review_sha256": "6082bfaf8818b55bfe6737296bfe846b5c51f47ddfe9fa117e63f8668752f73e",
     "reason": "Orphan release at start: same rows and state for one owner; the newer version, with a pair owner, also takes rows without an owner. An older version leaves rows of a pair owner until they expire"
+  },
+  {
+    "table": "pass_client_telemetry",
+    "kind": "reused",
+    "review_sha256": "3210df3922cb46a8d9dba2c700a171ee373a0b584c6883ca1fe22a00779815c3",
+    "reason": "PrunePassClientTelemetry DELETE statement is unchanged; caller PrunePassClientTelemetryRetention only raises batch size (500->1000), max batches (24->100), and adds a truncation warning log on the same retention cutoff"
   }
 ]

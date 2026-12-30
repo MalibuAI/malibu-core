@@ -4909,21 +4909,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			cachedTok = promptTok
 		}
 		if admitResp.PassApplied && !useBound && promptTok > 0 && s.cfg.RouterBackend.PassAbuseScoring.Enabled {
-			bps := 0
-			if promptTok > 0 {
-				bps = int((cachedTok * 10000) / promptTok)
-			}
-			s.recordPassClientTelemetryAsync(storage.PassClientTelemetryRow{
-				AccountID:      subject.AccountID,
-				TimestampMs:    s.now().UTC().UnixMilli(),
-				SubnetHash:     hashClientSubnet(s.passTelemetrySecret(), s.clientIP(r)),
-				ASN:            s.extractPassASN(r),
-				UAFamily:       normalizeUAFamily(r.UserAgent()),
-				HasToolLoop:    requestHasToolLoop(chat),
-				CacheRatioBps:  bps,
-				PromptTokens:   promptTok,
-				SessionMissing: requestSessionMissing(r, chat),
-			})
+			s.recordPassClientTelemetryFromRequest(r, chat, subject.AccountID, promptTok, cachedTok)
 		}
 		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
 		var writeTok int64

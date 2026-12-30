@@ -141,8 +141,13 @@ type Server struct {
 	passRPMLimits            *requestRateLimiter
 	passAbuseMu              sync.Mutex
 	passAbuseStop            chan struct{}
+	passAbuseStopping        chan struct{}
 	passAbuseCancel          context.CancelFunc
+	passAbuseWG              sync.WaitGroup
 	passTelemetrySem         chan struct{}
+	passTelemetryThrottleMu  sync.Mutex
+	passTelemetryThrottle    map[string]passTelemetrySampleState
+	passTelemetryLastSweep   time.Time
 	supportGrantLimits       *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
 	appAttest                *appAttestState
@@ -555,6 +560,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		plansLimits:              newRequestRateLimiter(),
 		passRPMLimits:            newRequestRateLimiter(),
 		passTelemetrySem:         make(chan struct{}, passTelemetrySemSize),
+		passTelemetryThrottle:    make(map[string]passTelemetrySampleState),
 		supportGrantLimits:       newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
 		appAttest:                newAppAttestState(),

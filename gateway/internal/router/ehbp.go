@@ -98,7 +98,7 @@ type ehbpEOFTrackingReader struct {
 
 func (e *ehbpEOFTrackingReader) Read(p []byte) (int, error) {
 	n, err := e.r.Read(p)
-	if err == io.EOF && e.eof != nil {
+	if (err == io.EOF || e.r.Len() == 0) && e.eof != nil {
 		e.eof.Store(true)
 	}
 	return n, err
@@ -385,13 +385,6 @@ func (s *Server) fetchEHBPUpstreamKeys(ctx context.Context, baseURL string) ([]b
 		return nil, "", "", err
 	}
 	defer resp.Body.Close()
-	if streamHint {
-		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
-		} else if resp.StatusCode == http.StatusOK {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
-		}
-	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", "", errors.New("tee key endpoint returned non-200")
 	}
@@ -439,13 +432,6 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	defer resp.Body.Close()
-	if streamHint {
-		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
-		} else if resp.StatusCode == http.StatusOK {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
-		}
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, ehbp.MaxDiscoveryBytes+1))
 	if err != nil || int64(len(body)) > ehbp.MaxDiscoveryBytes {
 		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery invalid"
@@ -1361,9 +1347,9 @@ func (s *Server) forwardEHBPToTEEWithTrace(
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				wroteRequest.Store(true)
-			}
-			if wroteDone != nil {
-				wroteOnce.Do(func() { close(wroteDone) })
+				if wroteDone != nil {
+					wroteOnce.Do(func() { close(wroteDone) })
+				}
 			}
 		},
 	})
@@ -1641,13 +1627,6 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		return
 	}
 	defer resp.Body.Close()
-	if streamHint {
-		if resp.Header.Get(ehbpStreamEnforcedHdr) == "1" {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, true)
-		} else if resp.StatusCode == http.StatusOK {
-			s.routerBackend.recordEHBPStreamEnforced(endpoint, false)
-		}
-	}
 	s.noteAllowanceResponse(r, &subject, resp)
 
 	if resp.StatusCode == http.StatusUnprocessableEntity {

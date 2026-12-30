@@ -113,7 +113,9 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 		Logger:            logger.With().Str("subsystem", "plans_admin").Logger(),
 	}
 	mux.Handle(plansapi.AdminUnlimitedRevokePath, plansapi.NewAdminHandler(deps))
-	mux.Handle(plansapi.AdminPassRevokePath, plansapi.NewPassAdminHandler(deps))
+	passAdmin := plansapi.NewPassAdminHandler(deps)
+	mux.Handle(plansapi.AdminPassRevokePath, passAdmin)
+	mux.Handle(plansapi.AdminPassPacePath, passAdmin)
 	mux.Handle(plansapi.AdminUnlimitedGrantPath, plansapi.NewUnlimitedGrantHandler(deps))
 	mux.Handle(plansapi.AdminCreditGrantPath, plansapi.NewCreditGrantHandler(deps))
 	freeze := plansapi.NewAccountFreezeHandler(deps)

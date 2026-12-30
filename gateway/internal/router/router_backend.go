@@ -2002,6 +2002,15 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		wait := time.Duration(ms) * time.Millisecond
 		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: unlimitedPacedHTTPMessage(env.Error.OverflowDeclined), RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait, PaceReason: normalizeInternalPaceReason(env.Error.PaceReason),
 			BusyBehavior: normalizeUnlimitedBusyBehavior(env.Error.BusyBehavior), OverflowDeclined: env.Error.OverflowDeclined}
+	case "pass_slow_lane_paced":
+		ms := env.Error.RetryAfterMs
+		if ms <= 0 {
+			ms = 60_000
+		} else if ms > 3_600_000 {
+			ms = 3_600_000
+		}
+		wait := time.Duration(ms) * time.Millisecond
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "pass_slow_lane_paced", Message: "Request pacing is active; retry after Retry-After.", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait}
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
@@ -4785,6 +4794,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
 			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace, admitErr.PaceReason)
 		}
+		if admitErr.Code == "pass_slow_lane_paced" && (earlySSE == nil || !earlySSE.isCommitted()) {
+			retryS := min(max(int64((admitErr.RetryAfter+time.Second-1)/time.Second), 1), 3600)
+			w.Header().Set("Retry-After", strconv.FormatInt(retryS, 10))
+			w.Header().Set(shouldRetryHeader, "true")
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeRoutedError(admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return true
@@ -4882,6 +4896,23 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if cachedTok > promptTok {
 			cachedTok = promptTok
+		}
+		if admitResp.PassApplied && !useBound && promptTok > 0 && s.cfg.RouterBackend.PassAbuseScoring.Enabled {
+			bps := 0
+			if promptTok > 0 {
+				bps = int((cachedTok * 10000) / promptTok)
+			}
+			s.recordPassClientTelemetryAsync(storage.PassClientTelemetryRow{
+				AccountID:      subject.AccountID,
+				TimestampMs:    s.now().UTC().UnixMilli(),
+				SubnetHash:     hashClientSubnet(s.passTelemetrySecret(), s.clientIP(r)),
+				ASN:            s.extractPassASN(r),
+				UAFamily:       normalizeUAFamily(r.UserAgent()),
+				HasToolLoop:    requestHasToolLoop(chat),
+				CacheRatioBps:  bps,
+				PromptTokens:   promptTok,
+				SessionMissing: requestSessionMissing(r, chat),
+			})
 		}
 		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
 		var writeTok int64

@@ -826,6 +826,7 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 			"rows_deleted", swarmDeletedTotal,
 			"retention_hours", int(swarmUsageRetention.Hours()))
 	}
+	s.prunePassClientTelemetryRetention(ctx, budget)
 }
 
 func (s *Server) startDemandTelemetryRetentionPruner() {
@@ -856,6 +857,7 @@ func (s *Server) startDemandTelemetryRetentionPruner() {
 // they finish work that draining requests enqueue.
 func (s *Server) StopBackgroundLoops() {
 	s.stopDemandTelemetryRetentionPruner()
+	s.stopPassAbuseScorer()
 }
 
 func (s *Server) stopDemandTelemetryRetentionPruner() {

@@ -844,6 +844,10 @@ func (s *Server) admitEHBPPaidOrFree(
 			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{}, admitErr.PaceReason)
 			// EHBP never requests PAYG overflow, so omit overflow guidance.
 			msg = unlimitedPacedHTTPMessageBase
+		} else if admitErr.Code == "pass_slow_lane_paced" {
+			retryS := min(max(int64((admitErr.RetryAfter+time.Second-1)/time.Second), 1), 3600)
+			w.Header().Set("Retry-After", strconv.FormatInt(retryS, 10))
+			w.Header().Set(shouldRetryHeader, "true")
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, msg)

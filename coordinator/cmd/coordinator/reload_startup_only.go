@@ -45,6 +45,7 @@ func withoutReloadedConfig(c config.Config) config.Config {
 	c.Settlement = config.SettlementConfig{}
 	c.ShardGroups = config.ShardGroupsConfig{}
 	c.UnlimitedPlan = config.UnlimitedPlanConfig{}
+	c.PassPlan = config.PassPlanConfig{}
 	c.FreeAccess = config.FreeAccessConfig{}
 	c.MemberTiers = config.MemberTiersConfig{}
 	c.Routing.BuyerUXConformancePath = ""

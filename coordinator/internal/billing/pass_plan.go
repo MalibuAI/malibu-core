@@ -169,6 +169,7 @@ var (
 	ErrPassCardMissing         = errors.New("pass: card fingerprint is required")
 	ErrPassPeriodCapReached    = errors.New("pass: monthly usage limit reached")
 	ErrPassRollingCapReached   = errors.New("pass: rolling usage limit reached")
+	ErrPassSlowLanePaced       = errors.New("pass: slow lane paced")
 	ErrPassSlotsBusy           = errors.New("pass: concurrent slot limit reached")
 	ErrPassInviteInvalid       = errors.New("pass: invite code is invalid, expired, or already redeemed")
 	ErrPassWaitlistDisabled    = errors.New("pass: waitlist is closed")
@@ -176,8 +177,7 @@ var (
 	ErrPassSubscriptionExpired = errors.New("pass: subscription not live")
 )
 
-// PassCapError carries the window name and suggested Retry-After duration for
-// rolling/day-1 Pass caps.
+// PassCapError carries window and Retry-After for rolling/day-1 Pass caps.
 type PassCapError struct {
 	Window     string
 	RetryAfter time.Duration
@@ -188,6 +188,17 @@ func (e *PassCapError) Error() string {
 }
 
 func (e *PassCapError) Unwrap() error { return ErrPassRollingCapReached }
+
+// PassPaceError marks silent soft/deep pacing; Tier stays internal.
+type PassPaceError struct {
+	Tier       string
+	RetryAfter time.Duration
+}
+
+func (e *PassPaceError) Error() string {
+	return fmt.Sprintf("%v: retry after %s", ErrPassSlowLanePaced, e.RetryAfter)
+}
+func (e *PassPaceError) Unwrap() error { return ErrPassSlowLanePaced }
 
 // PassAdmit describes a coordinator admit decision under Malibu Pass.
 type PassAdmit struct {
@@ -494,14 +505,20 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 		return PassAdmit{}, nil
 	}
 	curBucket := unlimitedHourBucketMs(nowMs)
-
-	// 0. Exact replica-safe concurrency ceiling + provisional units from open Pass holds.
-	// Uses partial index idx_routed_holds_pass_active; explicitly bounded by LIMIT
-	// max_concurrent_slots + 1 so write-lock work stays bounded even if holds leak.
-	if tierCfg.MaxConcurrentSlots <= 0 {
+	paceTier := strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))
+	pacingActive := cfg.AbusePacing.Enabled && (paceTier == PassAbusePaceSoft || paceTier == PassAbusePaceDeep)
+	effectiveMaxSlots := tierCfg.MaxConcurrentSlots
+	var paceCapUnits int64
+	if pacingActive {
+		effectiveMaxSlots, paceCapUnits = 1, cfg.AbusePacing.SoftPaceUnitsPerHour
+		if paceTier == PassAbusePaceDeep {
+			paceCapUnits = cfg.AbusePacing.DeepPaceUnitsPerHour
+		}
+	}
+	if effectiveMaxSlots <= 0 {
 		return PassAdmit{}, ErrPassSlotsBusy
 	}
-	maxHoldScan := tierCfg.MaxConcurrentSlots + 1
+	maxHoldScan := effectiveMaxSlots + 1
 	holdRows, err := conn.QueryContext(ctx, `
 SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
  WHERE account_id = ? AND status = 'active' AND pass_applied = 1
@@ -518,7 +535,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			return PassAdmit{}, fmt.Errorf("pass: scan active hold: %w", err)
 		}
 		openCount++
-		if openCount >= tierCfg.MaxConcurrentSlots {
+		if openCount >= effectiveMaxSlots {
 			_ = holdRows.Close()
 			return PassAdmit{}, ErrPassSlotsBusy
 		}
@@ -542,6 +559,17 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 				return PassAdmit{}, nil
 			}
 			return PassAdmit{}, ErrPassPeriodCapReached
+		}
+	}
+
+	// 1b. Silent slow-lane rolling-1h cap when pacing is active.
+	if pacingActive && paceCapUnits > 0 {
+		units, _, err := sumPassUsageTx(ctx, conn, accountID, curBucket-passHourMs, curBucket)
+		if err != nil {
+			return PassAdmit{}, err
+		}
+		if saturatingAddInt64(units, openProvisionalUnits) >= paceCapUnits {
+			return PassAdmit{}, &PassPaceError{Tier: paceTier, RetryAfter: time.Minute}
 		}
 	}
 
@@ -587,7 +615,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 	return PassAdmit{
 		Applied:            true,
 		Tier:               sub.Tier,
-		MaxConcurrentSlots: tierCfg.MaxConcurrentSlots,
+		MaxConcurrentSlots: effectiveMaxSlots,
 		RPMLimit:           tierCfg.RPMLimit,
 		PeriodEndMs:        sub.CurrentPeriodEndMs,
 	}, nil
@@ -824,6 +852,79 @@ func (s *Store) SetPassPaygFallback(ctx context.Context, accountID string, enabl
 		return PassStatus{}, err
 	}
 	return s.GetPassStatus(ctx, accountID, now)
+}
+
+func normalizePassAbusePaceTier(tier string) (string, bool) {
+	switch t := strings.ToLower(strings.TrimSpace(tier)); t {
+	case PassAbusePaceNone, PassAbusePaceSoft, PassAbusePaceDeep:
+		return t, true
+	default:
+		return "", false
+	}
+}
+
+func passAbusePaceRank(tier string) int {
+	if tier == PassAbusePaceSoft {
+		return 1
+	}
+	if tier == PassAbusePaceDeep {
+		return 2
+	}
+	return 0
+}
+
+// SetPassAbusePaceTier unconditionally sets abuse_pace_tier (operator override/clear).
+// Returns the Stripe subscription ID and whether tier transitioned to deep. Never revokes.
+func (s *Store) SetPassAbusePaceTier(ctx context.Context, accountID, tier string, now time.Time) (string, bool, error) {
+	return s.setPassAbusePaceTier(ctx, accountID, tier, false, now)
+}
+
+// EscalatePassAbusePaceTier monotonically escalates abuse_pace_tier (none -> soft -> deep).
+func (s *Store) EscalatePassAbusePaceTier(ctx context.Context, accountID, tier string, now time.Time) (string, bool, error) {
+	if norm, ok := normalizePassAbusePaceTier(tier); !ok || norm == PassAbusePaceNone {
+		return "", false, ErrPlanInvalidInput
+	}
+	return s.setPassAbusePaceTier(ctx, accountID, tier, true, now)
+}
+
+func (s *Store) setPassAbusePaceTier(ctx context.Context, accountID, tier string, onlyEscalate bool, now time.Time) (subID string, transitionedToDeep bool, err error) {
+	accountID = unlimTrim(accountID)
+	normTier, ok := normalizePassAbusePaceTier(tier)
+	if !unlimitedAccountIDPattern.MatchString(accountID) || !ok {
+		return "", false, ErrPlanInvalidInput
+	}
+	now = utcNow(now)
+	nowMs := now.UnixMilli()
+	stamp := now.Format(unlimTSFmt)
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		sub, active, err := currentPassSubscriptionTx(ctx, conn, accountID, nowMs)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return ErrPassNotFound
+		}
+		subID = sub.StripeSubscriptionID
+		prevTier := strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))
+		if onlyEscalate && passAbusePaceRank(normTier) <= passAbusePaceRank(prevTier) {
+			return nil
+		}
+		if prevTier == normTier {
+			return nil
+		}
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
+			return fmt.Errorf("pass: compat floor: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE pass_subscriptions SET abuse_pace_tier = ?, updated_at_utc = ? WHERE id = ?`, normTier, stamp, sub.ID); err != nil {
+			return fmt.Errorf("pass: update abuse_pace_tier: %w", err)
+		}
+		transitionedToDeep = prevTier != PassAbusePaceDeep && normTier == PassAbusePaceDeep
+		return nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return subID, transitionedToDeep, nil
 }
 
 // JoinPassWaitlist records an account on the waitlist for a Pass tier.

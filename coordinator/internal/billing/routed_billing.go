@@ -1800,8 +1800,9 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 			}
 			passAdmit, perr := admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.Now)
 			var passCapErr *PassCapError
+			var passPaceErr *PassPaceError
 			switch {
-			case errors.Is(perr, ErrPassSlotsBusy), errors.Is(perr, ErrPassPeriodCapReached), errors.As(perr, &passCapErr):
+			case errors.Is(perr, ErrPassSlotsBusy), errors.Is(perr, ErrPassPeriodCapReached), errors.As(perr, &passCapErr), errors.As(perr, &passPaceErr):
 				outcome = RoutedLateAdmitOutcomeNotEligible
 				return ErrRoutedLateAdmitNotEligible
 			case perr != nil:

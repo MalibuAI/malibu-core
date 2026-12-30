@@ -31,6 +31,10 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 	if cfg.ReputationGate.MinGitHubAgeDays != 180 || cfg.ReputationGate.MinSettledPAYGCredits != 5_000_000 || cfg.ReputationGate.MinAccountAgeDays != 14 {
 		t.Fatalf("unexpected default reputation gate: %+v", cfg.ReputationGate)
 	}
+	if cfg.AbusePacing.Enabled || cfg.AbusePacing.SoftPaceUnitsPerHour != 750_000 || cfg.AbusePacing.DeepPaceUnitsPerHour != 250_000 ||
+		cfg.AbusePacing.SharedSubnetMaxPoints != 25 || cfg.AbusePacing.TelemetryRetentionHours != 48 || cfg.AbusePacing.ScorerIntervalSeconds != 900 || !cfg.AbusePacing.AutoNonRenewOnDeep {
+		t.Fatalf("unexpected default abuse pacing settings: %+v", cfg.AbusePacing)
+	}
 
 	full := Config{PassPlan: cfg}
 	if err := full.validatePassPlan(); err != nil {
@@ -53,6 +57,18 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 		{"short bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"1234"} }},
 		{"alpha bin", func(p *PassPlanConfig) { p.Radar.BlockedBINs = []string{"41111a"} }},
 		{"bad weight", func(p *PassPlanConfig) { p.Tiers.Pass.FairUseInputWeightPPM = 1_000_001 }},
+		{"subnet pts over 25", func(p *PassPlanConfig) { p.AbusePacing.SharedSubnetMaxPoints = 26 }},
+		{"retention under 24h", func(p *PassPlanConfig) { p.AbusePacing.TelemetryRetentionHours = 12 }},
+		{"retention over 72h", func(p *PassPlanConfig) { p.AbusePacing.TelemetryRetentionHours = 96 }},
+		{"deep threshold le soft", func(p *PassPlanConfig) {
+			p.AbusePacing.SoftScoreThreshold = 60
+			p.AbusePacing.DeepScoreThreshold = 60
+		}},
+		{"deep pace gt soft pace", func(p *PassPlanConfig) {
+			p.AbusePacing.SoftPaceUnitsPerHour = 100_000
+			p.AbusePacing.DeepPaceUnitsPerHour = 200_000
+		}},
+		{"scorer interval too low", func(p *PassPlanConfig) { p.AbusePacing.ScorerIntervalSeconds = 10 }},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

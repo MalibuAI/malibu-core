@@ -289,6 +289,35 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 	return nil
 }
 
+// SetPassCancelAtPeriodEnd sets cancel_at_period_end on a Pass Stripe
+// subscription and mirrors the updated status into the ledger (best-effort,
+// idempotent). It never revokes the subscription or alters credits.
+func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, cancel bool) error {
+	ps, _, ok := s.passCard()
+	if !ok {
+		return ErrPassCardUnavailable
+	}
+	subID = strings.TrimSpace(subID)
+	if subID == "" {
+		return ErrPassNoSubscription
+	}
+	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, subID, cancel)
+	if err != nil {
+		return fmt.Errorf("%w: set pass cancel_at_period_end: %v", ErrStripeUpstream, err)
+	}
+	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), stripeSecToMs(st.CanceledAt), s.now().UTC())
+	if err != nil {
+		return err
+	}
+	activeListID := ps.PassPlanConfig().Radar.ActiveCardListID
+	for _, fp := range releasedFPs {
+		if fp != "" {
+			s.removePassCardFromActiveRadarAsync(activeListID, fp)
+		}
+	}
+	return nil
+}
+
 // RevokePassAtStripe revokes a Pass subscription in the ledger, ALWAYS cancels
 // the Stripe subscription immediately, optionally refunds refundCents, and
 // optionally adds the card fingerprint to banned_card_list_id.

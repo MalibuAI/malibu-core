@@ -17,11 +17,18 @@ import (
 // AdminPassRevokePath revokes a Malibu Pass subscription on the operator surface.
 const AdminPassRevokePath = "/admin/plans/pass/revoke"
 
+// AdminPassPacePath updates or clears abuse_pace_tier on the operator surface.
+const AdminPassPacePath = "/admin/plans/pass/pace"
+
+// PassInviteCodeHeader carries a Pass invite code out of URL query logs.
+const PassInviteCodeHeader = "X-Malibu-Invite-Code"
+
 // PassCard manages Malibu Pass subscriptions and operator revocation in Stripe
 // (implemented by prepaid.Service).
 type PassCard interface {
 	CreatePassCheckout(ctx context.Context, req prepaid.PassCheckoutRequest) (prepaid.UnlimitedCheckoutResult, error)
 	CancelPass(ctx context.Context, accountID string) error
+	SetPassCancelAtPeriodEnd(ctx context.Context, subID string, cancel bool) error
 	RevokePassAtStripe(ctx context.Context, in billing.PassRevokeInput) (billing.PassRevokeResult, bool, bool, error)
 }
 
@@ -113,8 +120,8 @@ func (h *Handler) servePass(w http.ResponseWriter, r *http.Request, route string
 		}
 		writeJSON(w, http.StatusOK, st)
 	case "reputation":
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			w.Header().Set("Allow", "GET, POST")
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 			return
 		}
@@ -125,7 +132,19 @@ func (h *Handler) servePass(w http.ResponseWriter, r *http.Request, route string
 			return
 		}
 		cfg := h.deps.Store.PassPlanConfig().ReputationGate
-		inviteCode := strings.TrimSpace(r.URL.Query().Get("invite_code"))
+		inviteCode := strings.TrimSpace(r.Header.Get(PassInviteCodeHeader))
+		if inviteCode == "" {
+			inviteCode = strings.TrimSpace(r.URL.Query().Get("invite_code"))
+		}
+		if inviteCode == "" && r.Method == http.MethodPost {
+			var rr struct {
+				InviteCode string `json:"invite_code"`
+			}
+			if !decodeUnlimitedBody(w, r, &rr) {
+				return
+			}
+			inviteCode = strings.TrimSpace(rr.InviteCode)
+		}
 		inviteValid := false
 		if inviteCode != "" && cfg.InviteCodesEnabled {
 			if !allowPassInviteCheck(accountID, h.deps.Now()) {
@@ -150,6 +169,13 @@ func (h *Handler) servePass(w http.ResponseWriter, r *http.Request, route string
 			"invite_codes_enabled":     cfg.InviteCodesEnabled,
 			"invite_valid":             inviteValid,
 		})
+	case "pace":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		h.handlePassInternalPace(w, r, accountID)
 	case "checkout":
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -281,17 +307,67 @@ func (h *Handler) handlePassCheckout(w http.ResponseWriter, r *http.Request, acc
 
 func (h *Handler) handlePassPaygFallback(w http.ResponseWriter, r *http.Request, accountID string) {
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled *bool `json:"enabled"`
 	}
 	if !decodeUnlimitedBody(w, r, &req) {
 		return
 	}
-	st, err := h.deps.Store.SetPassPaygFallback(r.Context(), accountID, req.Enabled, h.deps.Now())
+	if req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "enabled is required")
+		return
+	}
+	st, err := h.deps.Store.SetPassPaygFallback(r.Context(), accountID, *req.Enabled, h.deps.Now())
 	if err != nil {
 		h.writePassError(w, accountID, "payg_fallback", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *Handler) handlePassInternalPace(w http.ResponseWriter, r *http.Request, accountID string) {
+	if !h.deps.Store.PassPlanConfig().AbusePacing.Enabled {
+		writeJSON(w, http.StatusOK, map[string]any{"account_id": accountID, "enabled": false, "applied": false})
+		return
+	}
+	var req struct {
+		Tier string `json:"tier"`
+	}
+	if !decodeUnlimitedBody(w, r, &req) {
+		return
+	}
+	tier := strings.ToLower(strings.TrimSpace(req.Tier))
+	if tier != billing.PassAbusePaceSoft && tier != billing.PassAbusePaceDeep {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "tier must be soft or deep")
+		return
+	}
+	subID, toDeep, err := h.deps.Store.EscalatePassAbusePaceTier(r.Context(), accountID, tier, h.deps.Now())
+	if err != nil {
+		h.writePassError(w, accountID, "pace", err)
+		return
+	}
+	eff, nonRenew := tier, toDeep
+	if sub, ok, lErr := h.deps.Store.GetPassSubscriptionByID(r.Context(), subID); lErr == nil && ok {
+		eff = sub.AbusePaceTier
+		if eff == billing.PassAbusePaceDeep && !sub.CancelAtPeriodEnd {
+			nonRenew = true
+		}
+	}
+	applied := triggerPassNonRenewBestEffort(r.Context(), h.deps.Store, h.deps.PassCard, h.deps.Logger, accountID, subID, nonRenew)
+	writeJSON(w, http.StatusOK, map[string]any{"account_id": accountID, "subscription_id": subID, "tier": eff, "transitioned_to_deep": toDeep, "non_renew_applied": applied})
+}
+
+func triggerPassNonRenewBestEffort(ctx context.Context, store *billing.Store, card PassCard, logger zerolog.Logger, accountID, subID string, should bool) bool {
+	if !should || subID == "" || card == nil || store == nil {
+		return false
+	}
+	if ap := store.PassPlanConfig().AbusePacing; !ap.Enabled || !ap.AutoNonRenewOnDeep {
+		return false
+	}
+	if err := card.SetPassCancelAtPeriodEnd(ctx, subID, true); err != nil {
+		logger.Warn().Err(err).Str("account_id", accountID).Str("subscription_id", subID).Msg("pass non_renew on deep failed")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) handlePassCancel(w http.ResponseWriter, r *http.Request, accountID string) {
@@ -349,15 +425,72 @@ type adminPassRevokeRequest struct {
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
+type adminPassPaceRequest struct {
+	AccountID string `json:"account_id"`
+	Tier      string `json:"tier"`
+}
+
+func (h *PassAdminHandler) now() time.Time {
+	if h.deps.Now != nil {
+		return h.deps.Now()
+	}
+	return time.Now().UTC()
+}
+
 func (h *PassAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(h.deps.OperatorKey) == "" || !auth.OperatorOnlyBearerMatches(r.Header, h.deps.OperatorKey) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "operator bearer token required")
 		return
 	}
-	if r.URL.Path != AdminPassRevokePath {
+	switch r.URL.Path {
+	case AdminPassRevokePath:
+		h.serveRevoke(w, r)
+	case AdminPassPacePath:
+		h.servePace(w, r)
+	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+	}
+}
+
+func (h *PassAdminHandler) servePace(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
+	if h.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "pass_pace_unavailable", "Pass pacing service unavailable")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req adminPassPaceRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	tier := strings.ToLower(strings.TrimSpace(req.Tier))
+	if !accountIDPattern.MatchString(req.AccountID) || (tier != billing.PassAbusePaceNone && tier != billing.PassAbusePaceSoft && tier != billing.PassAbusePaceDeep) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "account_id and tier (none, soft, deep) are required")
+		return
+	}
+	subID, toDeep, err := h.deps.Store.SetPassAbusePaceTier(r.Context(), req.AccountID, tier, h.now())
+	if err != nil {
+		if errors.Is(err, billing.ErrPassNotFound) {
+			writeError(w, http.StatusNotFound, "invalid_request_error", "pass_not_found", "No active Pass subscription")
+		} else if errors.Is(err, billing.ErrPlanInvalidInput) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid Pass pace request")
+		} else {
+			h.deps.Logger.Warn().Err(err).Str("account_id", req.AccountID).Msg("pass pace update failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "pass_pace_failed", "Could not update Pass pace tier")
+		}
+		return
+	}
+	applied := triggerPassNonRenewBestEffort(r.Context(), h.deps.Store, h.deps.PassCard, h.deps.Logger, req.AccountID, subID, toDeep)
+	h.deps.Logger.Info().Str("account_id", req.AccountID).Str("subscription_id", subID).Str("tier", tier).Bool("non_renew_applied", applied).Msg("pass abuse_pace_tier updated by operator")
+	writeJSON(w, http.StatusOK, map[string]any{"account_id": req.AccountID, "subscription_id": subID, "tier": tier, "transitioned_to_deep": toDeep, "non_renew_applied": applied})
+}
+
+func (h *PassAdminHandler) serveRevoke(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")

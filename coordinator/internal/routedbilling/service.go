@@ -801,6 +801,23 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 			"window":         window,
 			"retry_after_ms": retryAfter * 1000,
 		}})
+	case errors.Is(err, billing.ErrPassSlowLanePaced):
+		retryAfter := int64(60)
+		var pe *billing.PassPaceError
+		if errors.As(err, &pe) && pe.RetryAfter > 0 {
+			retryAfter = max(int64((pe.RetryAfter+time.Second-1)/time.Second), 1)
+			if retryAfter > 3600 {
+				retryAfter = 3600
+			}
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfter, 10))
+		w.Header().Set("X-Should-Retry", "true")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+			"type":           "rate_limit_exceeded",
+			"code":           "pass_slow_lane_paced",
+			"message":        "Request pacing is active; retry after Retry-After.",
+			"retry_after_ms": retryAfter * 1000,
+		}})
 	case errors.Is(err, billing.ErrPassSlotsBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "pass_slots_busy", "Pass concurrent request limit reached; retry shortly.")

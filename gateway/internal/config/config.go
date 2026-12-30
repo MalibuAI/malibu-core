@@ -96,6 +96,9 @@ type RouterBackendConfig struct {
 	// PassReplicaCount divides per-replica Pass RPM limits across gateway
 	// replicas (0 or 1 = single replica).
 	PassReplicaCount int `yaml:"pass_replica_count,omitempty" json:"pass_replica_count,omitempty"`
+	// PassAbuseScoring enables gateway-side hashed subnet/ASN/UA telemetry and
+	// periodic escalation scoring for Malibu Pass (disabled by default).
+	PassAbuseScoring PassAbuseScoringConfig `yaml:"pass_abuse_scoring,omitempty" json:"pass_abuse_scoring,omitempty"`
 	// UnlimitedMaxInflight caps the Unlimited Plan requests in flight per
 	// gateway instance across all accounts (0 = no cap, the default), so subscribers
 	// cannot fill the shared global/model slots paid traffic also needs. A
@@ -2752,6 +2755,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.PassReplicaCount < 0 || rb.PassReplicaCount > 1000 {
 		return fmt.Errorf("router_backend.pass_replica_count must be in [0, 1000]")
+	}
+	if err := validatePassAbuseScoringConfig(rb.PassAbuseScoring); err != nil {
+		return err
 	}
 	if math.IsNaN(rb.AdaptiveHysteresisMargin) || math.IsInf(rb.AdaptiveHysteresisMargin, 0) || rb.AdaptiveHysteresisMargin < 0 || rb.AdaptiveHysteresisMargin >= 1 {
 		return fmt.Errorf("router_backend.adaptive_hysteresis_margin must be in [0, 1)")

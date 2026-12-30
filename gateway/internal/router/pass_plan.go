@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -102,9 +101,8 @@ func (s *Server) passReputationGate(ctx context.Context, w http.ResponseWriter, 
 	}
 	ghID, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, "github")
 	if err == nil {
-		minGHAge := time.Duration(max(rep.MinGitHubAgeDays, 0)) * 24 * time.Hour
-		if ghID.ProviderCreatedAt != nil && !ghID.ProviderCreatedAt.IsZero() &&
-			now.Sub(ghID.ProviderCreatedAt.UTC()) >= minGHAge &&
+		if rep.MinGitHubAgeDays > 0 && ghID.ProviderCreatedAt != nil && !ghID.ProviderCreatedAt.IsZero() &&
+			now.Sub(ghID.ProviderCreatedAt.UTC()) >= time.Duration(rep.MinGitHubAgeDays)*24*time.Hour &&
 			ghID.ProviderEmailVerified &&
 			auth.DeliverableEmail(ghID.Email) {
 			return true
@@ -126,11 +124,6 @@ func (s *Server) fetchPassReputation(ctx context.Context, accountID, reqID, invi
 	ctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + plansUpstreamPrefix + "pass/reputation"
-	if inviteCode != "" {
-		q := url.Values{}
-		q.Set("invite_code", inviteCode)
-		target += "?" + q.Encode()
-	}
 	upReq, err := newInternalUpstreamRequest(ctx, http.MethodGet, target, plansUpstreamPrefix, nil)
 	if err != nil {
 		return passReputationResponse{}, false
@@ -138,6 +131,9 @@ func (s *Server) fetchPassReputation(ctx context.Context, accountID, reqID, invi
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	upReq.Header.Set(affiliateAccountHeader, accountID)
 	upReq.Header.Set("X-Request-ID", reqID)
+	if inviteCode != "" {
+		upReq.Header.Set("X-Malibu-Invite-Code", inviteCode)
+	}
 	resp, err := s.client.Do(upReq)
 	if err != nil {
 		return passReputationResponse{}, false

@@ -484,3 +484,77 @@ func TestPassSubscriptionStatusIncompleteExpired(t *testing.T) {
 		t.Fatalf("expected status=canceled, got row=%+v ok=%v err=%v", row, ok, err)
 	}
 }
+
+func TestPassAbusePacingConcurrencyAndRollingCap(t *testing.T) {
+	store, cfg := openPassTestStore(t)
+	ctx, now := context.Background(), time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_pace_1", SubscriptionID: "sub_pace_1", AccountID: "acct_pace", CustomerID: "cus_pace",
+		Tier: PassTierStandard, PaymentIntentID: "pi_pace_1", AmountCents: cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: now.Add(30 * 24 * time.Hour).UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_pace_1"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if subID, toDeep, err := store.EscalatePassAbusePaceTier(ctx, "acct_pace", PassAbusePaceSoft, now); err != nil || subID != "sub_pace_1" || toDeep {
+		t.Fatalf("escalate soft: %q %v %v", subID, toDeep, err)
+	}
+	// Disabled by default: normal slots stay open.
+	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if adm, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); err != nil || adm.MaxConcurrentSlots != 2 {
+			t.Fatalf("disabled pacing altered slots: %+v %v", adm, err)
+		}
+		return nil
+	})
+	cfg.AbusePacing.Enabled, cfg.AbusePacing.SoftPaceUnitsPerHour, cfg.AbusePacing.DeepPaceUnitsPerHour = true, 1000, 400
+	store.SetPassPlanConfig(cfg)
+	// Enabled + soft clamps concurrency to 1.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO routed_holds (hold_id, account_id, request_id, model, normalized_model, funding, day, max_prompt_tokens, max_output_tokens, bound_credits, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm, status, created_at, pass_applied) VALUES ('h1', 'acct_pace', 'r1', ?, ?, 'prepaid', '2026-12-30', 100, 100, 0, 1, 1, 1000000, 'active', ?, 1)`, cfg.Model, cfg.Model, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); !errors.Is(err, ErrPassSlotsBusy) {
+			t.Fatalf("expected ErrPassSlotsBusy, got %v", err)
+		}
+		return nil
+	})
+	_, _ = store.db.ExecContext(ctx, `DELETE FROM routed_holds WHERE hold_id = 'h1'`)
+	// Rolling 1h pace cap returns ErrPassSlowLanePaced.
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return recordPassUsageTx(ctx, conn, cfg, "acct_pace", PassTierStandard, now, 0, 0, 1000)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var pe *PassPaceError
+		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); !errors.Is(err, ErrPassSlowLanePaced) || !errors.As(err, &pe) {
+			t.Fatalf("expected PassPaceError, got %v", err)
+		}
+		return nil
+	})
+	// Hard monthly stop takes precedence over slow-lane pace cap.
+	tight := cfg
+	tight.Tiers.Pass.UnitsPerPeriod = 500
+	store.SetPassPlanConfig(tight)
+	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); !errors.Is(err, ErrPassPeriodCapReached) {
+			t.Fatalf("expected ErrPassPeriodCapReached before slow-lane cap, got %v", err)
+		}
+		return nil
+	})
+	store.SetPassPlanConfig(cfg)
+	// Transition to deep is monotone, idempotent, never revokes, and operator can clear.
+	if _, toDeep, err := store.EscalatePassAbusePaceTier(ctx, "acct_pace", PassAbusePaceDeep, now); err != nil || !toDeep {
+		t.Fatalf("deep transition: %v %v", toDeep, err)
+	}
+	if _, toDeep, err := store.EscalatePassAbusePaceTier(ctx, "acct_pace", PassAbusePaceDeep, now); err != nil || toDeep {
+		t.Fatalf("repeat deep should be idempotent: %v %v", toDeep, err)
+	}
+	_, _, _ = store.EscalatePassAbusePaceTier(ctx, "acct_pace", PassAbusePaceSoft, now)
+	if row, ok, _ := store.GetPassSubscriptionByID(ctx, "sub_pace_1"); !ok || row.AbusePaceTier != PassAbusePaceDeep || row.Status != "active" {
+		t.Fatalf("expected active deep sub: %+v", row)
+	}
+	if _, toDeep, err := store.SetPassAbusePaceTier(ctx, "acct_pace", PassAbusePaceNone, now); err != nil || toDeep {
+		t.Fatalf("operator clear: %v %v", toDeep, err)
+	}
+}

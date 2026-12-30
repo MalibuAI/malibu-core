@@ -139,6 +139,10 @@ type Server struct {
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
 	passRPMLimits            *requestRateLimiter
+	passAbuseMu              sync.Mutex
+	passAbuseStop            chan struct{}
+	passAbuseCancel          context.CancelFunc
+	passTelemetrySem         chan struct{}
 	supportGrantLimits       *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
 	appAttest                *appAttestState
@@ -547,6 +551,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
 		passRPMLimits:            newRequestRateLimiter(),
+		passTelemetrySem:         make(chan struct{}, passTelemetrySemSize),
 		supportGrantLimits:       newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
 		appAttest:                newAppAttestState(),
@@ -600,6 +605,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	s.startDemandTelemetryWriter()
 	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)
 	s.startDemandTelemetryRetentionPruner()
+	s.startPassAbuseScorer()
 	s.loadRuntimeKillSwitch(context.Background())
 	return s
 }
@@ -3560,6 +3566,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"unlimited_capacity_unavailable": true,
 	"pass_capacity_unavailable":      true,
 	"pass_rpm_exceeded":              true,
+	"pass_slow_lane_paced":           true,
 	// Free-access model refusals that carry a dynamic Retry-After (kept out of
 	// gatewayRetryAfterByCode so writeFreeAccessRefusal's value is preserved).
 	"free_model_daily_limit": true,

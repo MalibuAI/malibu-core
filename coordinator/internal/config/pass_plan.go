@@ -23,6 +23,22 @@ type PassPlanConfig struct {
 	Tiers             PassTiersConfig       `yaml:"tiers"`
 	ReputationGate    PassReputationGateCfg `yaml:"reputation_gate"`
 	Radar             PassRadarConfig       `yaml:"radar"`
+	AbusePacing       PassAbusePacingConfig `yaml:"abuse_pacing"`
+}
+
+// PassAbusePacingConfig governs silent progressive slow-lane pacing and
+// best-effort cancel-at-period-end (non_renew) on deep tier transitions.
+// Disabled by default and SIGHUP-reloadable.
+type PassAbusePacingConfig struct {
+	Enabled                 bool  `yaml:"enabled"`
+	SoftPaceUnitsPerHour    int64 `yaml:"soft_pace_units_per_hour"`
+	DeepPaceUnitsPerHour    int64 `yaml:"deep_pace_units_per_hour"`
+	SoftScoreThreshold      int   `yaml:"soft_score_threshold"`
+	DeepScoreThreshold      int   `yaml:"deep_score_threshold"`
+	SharedSubnetMaxPoints   int   `yaml:"shared_subnet_max_points"`
+	TelemetryRetentionHours int   `yaml:"telemetry_retention_hours"`
+	ScorerIntervalSeconds   int   `yaml:"scorer_interval_seconds"`
+	AutoNonRenewOnDeep      bool  `yaml:"auto_non_renew_on_deep"`
 }
 
 // PassTiersConfig holds per-tier limits for Malibu Pass.
@@ -126,6 +142,17 @@ func DefaultPassPlanConfig() PassPlanConfig {
 			DisableWallets:      true,
 			BlockPrepaidFunding: true,
 		},
+		AbusePacing: PassAbusePacingConfig{
+			Enabled:                 false,
+			SoftPaceUnitsPerHour:    750_000,
+			DeepPaceUnitsPerHour:    250_000,
+			SoftScoreThreshold:      50,
+			DeepScoreThreshold:      75,
+			SharedSubnetMaxPoints:   25,
+			TelemetryRetentionHours: 48,
+			ScorerIntervalSeconds:   900,
+			AutoNonRenewOnDeep:      true,
+		},
 	}
 }
 
@@ -197,6 +224,23 @@ func (c Config) validatePassPlan() error {
 				return fmt.Errorf("pass_plan.radar.blocked_bins entries must contain digits only")
 			}
 		}
+	}
+	ap := p.AbusePacing
+	const maxUnits = int64(1_000_000_000_000)
+	if ap.SoftPaceUnitsPerHour < 1 || ap.SoftPaceUnitsPerHour > maxUnits || ap.DeepPaceUnitsPerHour < 1 || ap.DeepPaceUnitsPerHour > ap.SoftPaceUnitsPerHour {
+		return fmt.Errorf("pass_plan.abuse_pacing pace limits invalid")
+	}
+	if ap.SoftScoreThreshold < 1 || ap.SoftScoreThreshold > 100 || ap.DeepScoreThreshold <= ap.SoftScoreThreshold || ap.DeepScoreThreshold > 100 {
+		return fmt.Errorf("pass_plan.abuse_pacing score thresholds invalid")
+	}
+	if ap.SharedSubnetMaxPoints < 0 || ap.SharedSubnetMaxPoints > 25 {
+		return fmt.Errorf("pass_plan.abuse_pacing.shared_subnet_max_points must be in [0, 25]")
+	}
+	if ap.TelemetryRetentionHours < 24 || ap.TelemetryRetentionHours > 72 {
+		return fmt.Errorf("pass_plan.abuse_pacing.telemetry_retention_hours must be in [24, 72]")
+	}
+	if ap.ScorerIntervalSeconds < 60 || ap.ScorerIntervalSeconds > 86400 {
+		return fmt.Errorf("pass_plan.abuse_pacing.scorer_interval_seconds must be in [60, 86400]")
 	}
 	return nil
 }

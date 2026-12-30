@@ -169,6 +169,13 @@ func TestPassReputationGatePaths(t *testing.T) {
 			body:   `{"tier":"pass","invite_code":"ONE-TIME"}`,
 			expect: true,
 		},
+		{
+			name:   "zero min github age days fails closed",
+			ids:    map[string]storage.AccountIdentity{"github": {Provider: "github", Email: "dev@example.com", ProviderCreatedAt: &oldGH, ProviderEmailVerified: true}},
+			rep:    passReputationResponse{MinGitHubAgeDays: 0, MinSettledPAYGCredits: 5_000_000, MinAccountAgeDays: 14},
+			body:   `{"tier":"pass"}`,
+			expect: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -185,5 +192,29 @@ func TestPassReputationGatePaths(t *testing.T) {
 				t.Fatalf("expected 403, got %d", rec.Code)
 			}
 		})
+	}
+}
+
+func TestPassFetchReputationSendsInviteInHeader(t *testing.T) {
+	var gotHeader, gotQuery string
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Malibu-Invite-Code")
+		gotQuery = r.URL.RawQuery
+		_ = json.NewEncoder(w).Encode(passReputationResponse{InviteCodesEnabled: true, InviteValid: true})
+	}))
+	defer coord.Close()
+	cfg := config.Default()
+	cfg.Coordinator.BuyerURL = coord.URL
+	cfg.Coordinator.ServiceToken = "tok"
+	s := &Server{
+		cfg:    cfg,
+		client: coord.Client(),
+		now:    func() time.Time { return time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC) },
+	}
+	if rep, ok := s.fetchPassReputation(context.Background(), "acct_1", "req_1", "SECRET-INV"); !ok || !rep.InviteValid {
+		t.Fatalf("fetch failed: ok=%v rep=%+v", ok, rep)
+	}
+	if gotHeader != "SECRET-INV" || gotQuery != "" {
+		t.Fatalf("invite code must be in header only: header=%q query=%q", gotHeader, gotQuery)
 	}
 }

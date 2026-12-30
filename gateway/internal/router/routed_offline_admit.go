@@ -295,6 +295,8 @@ func (st *routedOfflineAdmitState) clearOnRefusal(accountID, code string, now ti
 		if snap != nil {
 			snap.unlimitedAt = time.Time{}
 		}
+	case "pass_slow_lane_paced":
+		// Pass is not cached in the offline snapshot; leave unrelated entries intact.
 	case "free_access_requires_subscription":
 		if snap != nil {
 			snap.freeAt = time.Time{}

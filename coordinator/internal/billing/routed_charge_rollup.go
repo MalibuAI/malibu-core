@@ -122,13 +122,7 @@ var (
 	rcrIdleInterval        = defaultRCRIdleInterval
 )
 
-var routedChargeRollupIndexes = []struct {
-	key     string
-	table   string
-	columns []string
-	index   string
-	ddl     string
-}{
+var routedChargeRollupIndexes = []operatorIndex{
 	{
 		key:     "routed_charges_account_charged_at",
 		table:   "routed_billing_charges",
@@ -145,80 +139,14 @@ var routedChargeRollupIndexes = []struct {
 	},
 }
 
-// RoutedChargeRollupIndexState mirrors requestlog.MigrationKeyState so
-// `coordinator migrate-indexes --check` reports the rollup read indexes in the
-// same schema without introducing a package dependency cycle.
-type RoutedChargeRollupIndexState struct {
-	Key            string   `json:"key"`
-	ColumnNames    []string `json:"column_names"`
-	ColumnsPresent bool     `json:"columns_present"`
-	IndexName      string   `json:"index_name"`
-	IndexPresent   bool     `json:"index_present"`
-	State          string   `json:"state"`
-}
+// RoutedChargeRollupIndexState is the earlier name of OperatorIndexState.
+type RoutedChargeRollupIndexState = OperatorIndexState
 
 // RoutedChargeRollupIndexStates inspects the additive explorer read indexes
 // without mutating the database. Tables that do not yet exist are omitted so
 // legacy DBs containing only request_log keep reporting their existing state.
-func RoutedChargeRollupIndexStates(ctx context.Context, db *sql.DB) ([]RoutedChargeRollupIndexState, error) {
-	var out []RoutedChargeRollupIndexState
-	for _, item := range routedChargeRollupIndexes {
-		var tblExists int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, item.table).Scan(&tblExists); err != nil {
-			return nil, fmt.Errorf("routed charge rollups: check table %s: %w", item.table, err)
-		}
-		if tblExists == 0 {
-			continue
-		}
-		rows, err := db.QueryContext(ctx, `PRAGMA table_info("`+item.table+`")`)
-		if err != nil {
-			return nil, fmt.Errorf("routed charge rollups: table_info %s: %w", item.table, err)
-		}
-		cols := map[string]bool{}
-		for rows.Next() {
-			var cid, notnull, pk int
-			var name, ctype string
-			var dflt sql.NullString
-			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			cols[name] = true
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		_ = rows.Close()
-
-		colsPresent := true
-		for _, c := range item.columns {
-			if !cols[c] {
-				colsPresent = false
-				break
-			}
-		}
-		var idxExists int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, item.index).Scan(&idxExists); err != nil {
-			return nil, fmt.Errorf("routed charge rollups: check index %s: %w", item.index, err)
-		}
-		idxPresent := idxExists > 0
-		state := "indexed"
-		if !colsPresent {
-			state = "legacy"
-		} else if !idxPresent {
-			state = "unindexed"
-		}
-		out = append(out, RoutedChargeRollupIndexState{
-			Key:            item.key,
-			ColumnNames:    append([]string{}, item.columns...),
-			ColumnsPresent: colsPresent,
-			IndexName:      item.index,
-			IndexPresent:   idxPresent,
-			State:          state,
-		})
-	}
-	return out, nil
+func RoutedChargeRollupIndexStates(ctx context.Context, db *sql.DB) ([]OperatorIndexState, error) {
+	return operatorIndexStates(ctx, db, "routed charge rollups", routedChargeRollupIndexes)
 }
 
 var routedChargeRollupSourceTables = []string{
@@ -231,19 +159,7 @@ var routedChargeRollupSourceTables = []string{
 // explorer /plans-usage and /sales. Intended for the operator-run
 // `coordinator migrate-indexes` subcommand (never called on daemon startup).
 func EnsureRoutedChargeRollupIndexes(ctx context.Context, db *sql.DB) error {
-	for _, item := range routedChargeRollupIndexes {
-		var exists int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, item.table).Scan(&exists); err != nil {
-			return fmt.Errorf("routed charge rollups: check table %s: %w", item.table, err)
-		}
-		if exists == 0 {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, item.ddl); err != nil {
-			return fmt.Errorf("routed charge rollups: create index on %s: %w", item.table, err)
-		}
-	}
-	return nil
+	return ensureOperatorIndexes(ctx, db, "routed charge rollups", routedChargeRollupIndexes)
 }
 
 func rcrModelExpr(r string) string {

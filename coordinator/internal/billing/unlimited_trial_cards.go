@@ -79,7 +79,7 @@ func (s *Store) UnlistedUnlimitedTrialCards(ctx context.Context, listID string, 
 // MarkUnlimitedTrialCardListed records that a card is on Radar list listID.
 func (s *Store) MarkUnlimitedTrialCardListed(ctx context.Context, listID, fingerprint string) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return txExec(ctx, conn, "mark trial card listed", `UPDATE unlimited_trial_fingerprints SET radar_list_id=?, radar_refused_list_id='', radar_refused_ms=0 WHERE card_fingerprint=?`, listID, fingerprint)
+		return txExec(ctx, conn, "mark trial card listed", `UPDATE unlimited_trial_fingerprints SET radar_list_id=?, radar_refused_list_id='', radar_refused_ms=0 WHERE card_fingerprint=? AND card_fingerprint<>''`, listID, fingerprint)
 	})
 }
 
@@ -87,7 +87,7 @@ func (s *Store) MarkUnlimitedTrialCardListed(ctx context.Context, listID, finger
 // on Radar list listID.
 func (s *Store) MarkUnlimitedTrialCardUnlistable(ctx context.Context, listID, fingerprint string, now time.Time) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return txExec(ctx, conn, "mark trial card unlistable", `UPDATE unlimited_trial_fingerprints SET radar_refused_list_id=?, radar_refused_ms=? WHERE card_fingerprint=?`, listID, now.UnixMilli(), fingerprint)
+		return txExec(ctx, conn, "mark trial card unlistable", `UPDATE unlimited_trial_fingerprints SET radar_refused_list_id=?, radar_refused_ms=? WHERE card_fingerprint=? AND card_fingerprint<>''`, listID, now.UnixMilli(), fingerprint)
 	})
 }
 

@@ -830,7 +830,7 @@ func (s *Store) CancelAdConversionsBySubscription(ctx context.Context, stripeSub
 	res, err := s.db.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
    SET status = ?, last_error = ?, lease_token = '', payload_json = '{}'
- WHERE stripe_subscription_id = ? AND status IN ('pending', 'failed')`,
+ WHERE stripe_subscription_id = ? AND stripe_subscription_id <> '' AND status IN ('pending', 'failed')`,
 		AdConversionStatusDead, reason, stripeSubscriptionID,
 	)
 	if err != nil {

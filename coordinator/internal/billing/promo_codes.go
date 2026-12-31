@@ -656,7 +656,9 @@ func (s *Store) ReleasePromoReservationBySession(ctx context.Context, sessionID 
 	}
 	nowStr := utcNow(now).Format(promoTSFmt)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE checkout_session_id = ? AND status = 'reserved'`, nowStr, sessionID)
+		// The <> '' and IN terms repeat idx_promo_redemptions_session's partial
+		// predicate so SQLite can use it; status = 'reserved' already implies them.
+		_, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE checkout_session_id = ? AND status = 'reserved' AND checkout_session_id <> '' AND status IN ('reserved','redeemed')`, nowStr, sessionID)
 		if err != nil {
 			return fmt.Errorf("promo: release session: %w", err)
 		}

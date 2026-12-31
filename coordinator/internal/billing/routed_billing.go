@@ -813,8 +813,15 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		}
 		return s.admitFreeAccessHold(ctx, in)
 	}
+	isChildModelForbidden := func() bool {
+		return s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) ||
+			IsWholesaleFreeSKU(in.Model) || IsWholesaleFreeSKU(in.NormalizedModel) ||
+			strings.HasSuffix(strings.ToLower(in.Model), "-free") ||
+			strings.HasSuffix(strings.ToLower(in.NormalizedModel), "-free") ||
+			in.VideoPricingMode != ""
+	}
 	if in.ChildKey {
-		if s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) || IsWholesaleFreeSKU(in.Model) || strings.HasSuffix(strings.ToLower(in.Model), "-free") || strings.HasSuffix(strings.ToLower(in.NormalizedModel), "-free") || in.VideoPricingMode != "" {
+		if isChildModelForbidden() {
 			return RoutedHold{}, ErrChildKeyForbidden
 		}
 		in.Funding = RoutedFundingPrepaid
@@ -954,7 +961,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 		}
 		if isChild {
-			if in.FreeAccess || s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) || IsWholesaleFreeSKU(in.Model) || strings.HasSuffix(strings.ToLower(in.Model), "-free") || strings.HasSuffix(strings.ToLower(in.NormalizedModel), "-free") || in.VideoPricingMode != "" {
+			if in.FreeAccess || isChildModelForbidden() {
 				return ErrChildKeyForbidden
 			}
 			resellerRec, resellerFound, rErr := getResellerAccountQ(ctx, conn, in.AccountID)

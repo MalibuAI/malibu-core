@@ -35,7 +35,7 @@ type keyBudgetBatchStore interface {
 }
 
 type keyBudgetIdempotentTopUpStore interface {
-	TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (billing.KeyBudget, int64, bool, error)
+	TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (billing.KeyBudget, bool, error)
 }
 
 // ResellerAccountStore exposes the operator-managed reseller allowlist.
@@ -137,11 +137,20 @@ func (s *Service) batchKeyBudgets(w http.ResponseWriter, r *http.Request, accoun
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || dec.More() || len(req.KeyIDs) > 200 {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "key_ids must contain at most 200 valid key IDs")
+	if err := dec.Decode(&req); err != nil || dec.More() || len(req.KeyIDs) == 0 || len(req.KeyIDs) > 200 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "key_ids must contain 1 to 200 valid key IDs")
 		return
 	}
-	budgets, err := bs.GetKeyBudgetsBatchAt(r.Context(), accountID, req.KeyIDs, s.now().UTC())
+	seen := make(map[string]struct{}, len(req.KeyIDs))
+	deduped := make([]string, 0, len(req.KeyIDs))
+	for _, id := range req.KeyIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		deduped = append(deduped, id)
+	}
+	budgets, err := bs.GetKeyBudgetsBatchAt(r.Context(), accountID, deduped, s.now().UTC())
 	if errors.Is(err, billing.ErrPrepaidInvalid) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_key_id", "Invalid key id")
 		return
@@ -185,15 +194,11 @@ func (s *Service) topUpKeyBudget(w http.ResponseWriter, r *http.Request, account
 		return
 	}
 	var b billing.KeyBudget
-	var recordedAfter int64
 	var replayed bool
 	if idemStore, ok := s.store.(keyBudgetIdempotentTopUpStore); ok {
-		b, recordedAfter, replayed, err = idemStore.TopUpKeyBudgetIdempotent(r.Context(), accountID, keyID, req.IdempotencyKey, req.DeltaCredits, s.now().UTC())
+		b, replayed, err = idemStore.TopUpKeyBudgetIdempotent(r.Context(), accountID, keyID, req.IdempotencyKey, req.DeltaCredits, s.now().UTC())
 	} else {
 		b, err = single.TopUpKeyBudget(r.Context(), accountID, keyID, req.DeltaCredits, s.now().UTC())
-		if b.BudgetCredits != nil {
-			recordedAfter = *b.BudgetCredits
-		}
 	}
 	switch {
 	case errors.Is(err, billing.ErrPrepaidInvalid):
@@ -214,7 +219,6 @@ func (s *Service) topUpKeyBudget(w http.ResponseWriter, r *http.Request, account
 	default:
 		resp := keyBudgetResponse(b, "")
 		if req.IdempotencyKey != "" {
-			resp["budget_after_credits"] = recordedAfter
 			resp["replayed"] = replayed
 		}
 		writeJSON(w, http.StatusOK, resp)

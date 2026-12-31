@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var resellerAccountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 // Reseller provisioning accounts and child-key isolation (Phase 1 PoC).
 // Operator-approved reseller accounts are allowlisted in reseller_accounts,
@@ -181,7 +184,7 @@ func reservedCryptoOnlyHoldsTx(ctx context.Context, q allowanceDB, accountID str
 func (s *Store) UpsertResellerAccount(ctx context.Context, in ResellerAccountInput, now time.Time) (ResellerAccount, error) {
 	accountID := strings.TrimSpace(in.AccountID)
 	note := strings.TrimSpace(in.Note)
-	if accountID == "" || strings.HasPrefix(accountID, "*") || len(accountID) > 128 {
+	if !resellerAccountIDPattern.MatchString(accountID) || strings.HasPrefix(accountID, "*") {
 		return ResellerAccount{}, ErrPrepaidInvalid
 	}
 	status := strings.TrimSpace(in.Status)
@@ -303,16 +306,9 @@ UPDATE reseller_accounts SET status = ?, updated_at_utc = ? WHERE account_id = ?
 		action := "suspend"
 		if status == ResellerStatusActive {
 			action = "resume"
-			if _, err := blockAccountCardsTx(ctx, conn, accountID, "auto-blocked: reseller account (crypto/wire only)", now); err != nil {
-				return err
-			}
 		}
-		if _, err := conn.ExecContext(ctx, `
-INSERT INTO reseller_admin_audit
-    (account_id, action, status_after, note, created_at_utc)
-VALUES (?, ?, ?, ?, ?)`,
-			accountID, action, status, note, nowStr); err != nil {
-			return fmt.Errorf("reseller: audit status: %w", err)
+		if _, err := blockAccountCardsTx(ctx, conn, accountID, "auto-blocked: reseller account (crypto/wire only)", now); err != nil {
+			return err
 		}
 		rec, ok, err := getResellerAccountQ(ctx, conn, accountID)
 		if err != nil {
@@ -320,6 +316,13 @@ VALUES (?, ?, ?, ?, ?)`,
 		}
 		if !ok {
 			return ErrResellerNotFound
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO reseller_admin_audit
+    (account_id, action, status_after, max_active_child_keys, default_rpm_limit, default_concurrency_limit, note, created_at_utc)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			accountID, action, status, rec.MaxActiveChildKeys, rec.DefaultRPM, rec.DefaultConcurrency, note, nowStr); err != nil {
+			return fmt.Errorf("reseller: audit status: %w", err)
 		}
 		out = rec
 		return nil

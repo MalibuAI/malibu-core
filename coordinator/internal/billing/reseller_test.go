@@ -21,6 +21,10 @@ func TestResellerAccountAutoCardBlockAndAffiliateExclusion(t *testing.T) {
 	store := openResellerTestStore(t)
 	now := time.Date(2026, 12, 31, 4, 0, 0, 0, time.UTC)
 
+	// Invalid accountID pattern must be rejected at the store layer too.
+	if _, err := store.UpsertResellerAccount(ctx, ResellerAccountInput{AccountID: "bad account/id"}, now); !errors.Is(err, ErrPrepaidInvalid) {
+		t.Fatalf("expected ErrPrepaidInvalid on invalid accountID, got %v", err)
+	}
 	rec, err := store.UpsertResellerAccount(ctx, ResellerAccountInput{
 		AccountID:          "acct_reseller_1",
 		MaxActiveChildKeys: 1000,
@@ -461,27 +465,26 @@ func TestKeyBudgetSingleLookupPaginationAndAtomicTopUp(t *testing.T) {
 	}
 
 	// Coordinator-side idempotent top-up replay must not double-credit; mismatch must conflict.
-	replayed, recAfter1, isReplay1, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
-	if err != nil || *replayed.BudgetCredits != 400 || recAfter1 != 400 || isReplay1 {
-		t.Fatalf("first idempotent topup: got=%+v recAfter=%d replayed=%v err=%v", replayed, recAfter1, isReplay1, err)
+	replayed, isReplay1, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
+	if err != nil || *replayed.BudgetCredits != 400 || isReplay1 {
+		t.Fatalf("first idempotent topup: got=%+v replayed=%v err=%v", replayed, isReplay1, err)
 	}
-	// Replay after a subsequent top-up returns the consistent current row (475)
-	// plus the original recorded budget_after_credits (400) and replayed=true.
-	if _, _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-2", 75, now); err != nil {
+	// Replay after a subsequent top-up returns the consistent current row (475) and replayed=true.
+	if _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-2", 75, now); err != nil {
 		t.Fatalf("second distinct topup: %v", err)
 	}
-	replayed2, recAfter2, isReplay2, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
-	if err != nil || *replayed2.BudgetCredits != 475 || recAfter2 != 400 || !isReplay2 {
-		t.Fatalf("replay should return current 475 and recorded 400: got=%+v recAfter=%d replayed=%v err=%v", replayed2, recAfter2, isReplay2, err)
+	replayed2, isReplay2, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
+	if err != nil || *replayed2.BudgetCredits != 475 || !isReplay2 {
+		t.Fatalf("replay should return current 475 and replayed=true: got=%+v replayed=%v err=%v", replayed2, isReplay2, err)
 	}
-	if _, _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 99, now); !errors.Is(err, ErrKeyBudgetIdempotencyConflict) {
+	if _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 99, now); !errors.Is(err, ErrKeyBudgetIdempotencyConflict) {
 		t.Fatalf("expected ErrKeyBudgetIdempotencyConflict, got %v", err)
 	}
 	// Replay for a deleted/missing key row must fail closed instead of synthesizing a budget.
 	if _, err := store.db.ExecContext(ctx, `DELETE FROM prepaid_key_budgets WHERE account_id = ? AND key_id = 'key_a'`, accountID); err != nil {
 		t.Fatalf("delete key_a row: %v", err)
 	}
-	if _, _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now); !errors.Is(err, ErrChildKeyForbidden) {
+	if _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now); !errors.Is(err, ErrChildKeyForbidden) {
 		t.Fatalf("expected ErrChildKeyForbidden replaying deleted key row, got %v", err)
 	}
 

@@ -1290,6 +1290,11 @@ SELECT key_id, budget_credits, spent_credits,
 		}
 	}
 	if len(stale) > 0 {
+		// Cap per-transaction rollovers to bound write-lock hold time on large pages;
+		// any remaining stale keys roll lazily on their next read or admission.
+		if len(stale) > 25 {
+			stale = stale[:25]
+		}
 		updated := make(map[string]keyRow, len(stale))
 		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 			for _, keyID := range stale {
@@ -1347,6 +1352,11 @@ func (s *Store) GetKeyBudgetsBatchAt(ctx context.Context, accountID string, keyI
 		out = append(out, keyBudgetView(keyID, kr))
 	}
 	if len(stale) > 0 {
+		// Cap per-transaction rollovers to bound write-lock hold time on large pages;
+		// any remaining stale keys roll lazily on their next read or admission.
+		if len(stale) > 25 {
+			stale = stale[:25]
+		}
 		updated := make(map[string]keyRow, len(stale))
 		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 			for _, keyID := range stale {
@@ -1380,31 +1390,30 @@ func (s *Store) GetKeyBudgetsBatchAt(ctx context.Context, accountID string, keyI
 // non-null, non-rolling budget inside BEGIN IMMEDIATE, enforcing overflow <=
 // MaxKeyBudgetCredits and optional coordinator-side idempotency.
 func (s *Store) TopUpKeyBudget(ctx context.Context, accountID, keyID string, delta int64, now time.Time) (KeyBudget, error) {
-	b, _, _, err := s.TopUpKeyBudgetIdempotent(ctx, accountID, keyID, "", delta, now)
+	b, _, err := s.TopUpKeyBudgetIdempotent(ctx, accountID, keyID, "", delta, now)
 	return b, err
 }
 
 // TopUpKeyBudgetIdempotent applies an atomic exactly-once top-up inside a
-// single BEGIN IMMEDIATE transaction. On replay it returns the current
-// consistent KeyBudget row along with the original recorded
-// budget_after_credits and replayed=true.
-func (s *Store) TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (KeyBudget, int64, bool, error) {
+// single BEGIN IMMEDIATE transaction. On replay, the top-up is not applied a
+// second time and the current consistent KeyBudget row is returned with
+// replayed=true.
+func (s *Store) TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (KeyBudget, bool, error) {
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
 	if accountID == "" || !ValidKeyID(keyID) || delta <= 0 || delta > MaxKeyBudgetCredits || len(idempotencyKey) > 128 {
-		return KeyBudget{}, 0, false, ErrPrepaidInvalid
+		return KeyBudget{}, false, ErrPrepaidInvalid
 	}
 	var out KeyBudget
-	var recordedAfter int64
 	var replayed bool
 	nowStr := now.UTC().Format("2006-01-02T15:04:05.000000000Z")
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if idempotencyKey != "" {
-			var prevDelta, prevAfter int64
+			var prevDelta int64
 			err := conn.QueryRowContext(ctx, `
-SELECT delta_credits, budget_after_credits
+SELECT delta_credits
   FROM reseller_key_topup_idempotency
  WHERE account_id = ? AND key_id = ? AND idempotency_key = ?`,
-				accountID, keyID, idempotencyKey).Scan(&prevDelta, &prevAfter)
+				accountID, keyID, idempotencyKey).Scan(&prevDelta)
 			if err == nil {
 				if prevDelta != delta {
 					return ErrKeyBudgetIdempotencyConflict
@@ -1417,7 +1426,6 @@ SELECT delta_credits, budget_after_credits
 					return ErrChildKeyForbidden
 				}
 				out = keyBudgetView(keyID, kr)
-				recordedAfter = prevAfter
 				replayed = true
 				return nil
 			}
@@ -1461,10 +1469,9 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 			}
 		}
 		out = keyBudgetView(keyID, kr)
-		recordedAfter = next
 		return nil
 	})
-	return out, recordedAfter, replayed, err
+	return out, replayed, err
 }
 
 func keyBudgetView(keyID string, r keyRow) KeyBudget {

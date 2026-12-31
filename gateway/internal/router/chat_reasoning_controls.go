@@ -19,9 +19,6 @@ type chatReasoningControl struct {
 }
 
 func bodyHasTopLevelChatReasoningControlKeys(body []byte) bool {
-	if !bytes.Contains(body, []byte(`"thinking"`)) && !bytes.Contains(body, []byte(`"reasoning"`)) && !bytes.Contains(body, []byte(`\u`)) {
-		return false
-	}
 	fields, err := validateRequestFieldNames(body, "thinking", "reasoning")
 	if err != nil {
 		return true

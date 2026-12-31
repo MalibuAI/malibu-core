@@ -129,7 +129,7 @@ func debitCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string
 	if err != nil {
 		return 0, err
 	}
-	reserved, err := reservedCryptoOnlyMediaHoldsTx(ctx, conn, accountID)
+	reserved, err := reservedCryptoOnlyHoldsTx(ctx, conn, accountID)
 	if err != nil {
 		return 0, err
 	}

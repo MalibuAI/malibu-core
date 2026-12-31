@@ -133,6 +133,9 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	cardBlock := plansapi.NewAccountCardBlockHandler(deps)
 	mux.Handle(plansapi.AdminAccountCardBlockPath, cardBlock)
 	mux.Handle(plansapi.AdminAccountCardUnblockPath, cardBlock)
+	resellerAdmin := plansapi.NewResellerAdminHandler(deps)
+	mux.Handle(plansapi.AdminResellerAccountsPath, resellerAdmin)
+	mux.Handle(plansapi.AdminResellerAccountsPath+"/", resellerAdmin)
 }
 
 // mountPartnersAdmin mounts the operator-only resale partner routes and starts

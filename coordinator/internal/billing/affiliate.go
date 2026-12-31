@@ -1176,6 +1176,11 @@ SELECT EXISTS(
 }
 
 func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (int64, error) {
+	if isReseller, err := isResellerAccountTx(ctx, conn, accountID); err != nil {
+		return 0, err
+	} else if isReseller {
+		return 0, nil
+	}
 	bonus, eligible, err := previewReferralFirstDepositBonusTx(ctx, conn, cfg, accountID, payer, depositCredits)
 	if err != nil || !eligible || bonus <= 0 {
 		return 0, err
@@ -1314,6 +1319,11 @@ func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn,
 func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits, memberDiscountBps int64, now time.Time) error {
 	cfg := s.AffiliateConfig()
 	if !cfg.Enabled || usdcSpendCredits <= 0 {
+		return nil
+	}
+	if isReseller, err := isResellerAccountTx(ctx, conn, accountID); err != nil {
+		return err
+	} else if isReseller {
 		return nil
 	}
 	var referrerID, blockedReason string

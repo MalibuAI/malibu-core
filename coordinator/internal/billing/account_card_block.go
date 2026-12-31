@@ -120,28 +120,50 @@ func (s *Store) AccountCardsBlocked(ctx context.Context, accountID string) (bool
 	return accountCardsBlockedQ(ctx, s.db, strings.TrimSpace(accountID))
 }
 
+// blockAccountCardsTx is the canonical owner helper for activating an account
+// card block inside an existing write transaction (no-op if already blocked).
+func blockAccountCardsTx(ctx context.Context, conn *sql.Conn, accountID, note string, now time.Time) (bool, error) {
+	res, err := conn.ExecContext(ctx, `
+INSERT INTO account_card_blocks (blocked_at_utc, note, account_id) VALUES (?, ?, ?)
+ON CONFLICT DO NOTHING`, now.UTC().Format(time.RFC3339Nano), note, accountID)
+	if err != nil {
+		return false, fmt.Errorf("account card block: insert: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // BlockAccountCards turns card payments off for the account. It is a no-op
 // (changed=false) when they are already off.
 func (s *Store) BlockAccountCards(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
-	return s.changeAccountCardBlock(ctx, accountID, note, `
-INSERT INTO account_card_blocks (blocked_at_utc, note, account_id) VALUES (?, ?, ?)
-ON CONFLICT DO NOTHING`, now)
-}
-
-// UnblockAccountCards turns card payments back on.
-func (s *Store) UnblockAccountCards(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
-	return s.changeAccountCardBlock(ctx, accountID, note, `
-UPDATE account_card_blocks SET released_at_utc = ?, release_note = ?
- WHERE account_id = ? AND released_at_utc = ''`, now)
-}
-
-func (s *Store) changeAccountCardBlock(ctx context.Context, accountID, note, query string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {
 		return false, ErrPrepaidInvalid
 	}
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, query, now.UTC().Format(time.RFC3339Nano), note, accountID)
+		var bErr error
+		changed, bErr = blockAccountCardsTx(ctx, conn, accountID, note, now)
+		return bErr
+	})
+	return changed, err
+}
+
+// UnblockAccountCards turns card payments back on. Active reseller accounts
+// cannot have their Stripe card block removed.
+func (s *Store) UnblockAccountCards(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
+	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
+	if accountID == "" || !validAccountFreezeNote(note) {
+		return false, ErrPrepaidInvalid
+	}
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if isReseller, rErr := isResellerAccountTx(ctx, conn, accountID); rErr != nil {
+			return rErr
+		} else if isReseller {
+			return ErrStripeCardsDisabled
+		}
+		res, err := conn.ExecContext(ctx, `
+UPDATE account_card_blocks SET released_at_utc = ?, release_note = ?
+ WHERE account_id = ? AND released_at_utc = ''`, now.UTC().Format(time.RFC3339Nano), note, accountID)
 		if err != nil {
 			return fmt.Errorf("account card block: change: %w", err)
 		}

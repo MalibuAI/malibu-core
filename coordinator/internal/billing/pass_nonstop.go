@@ -182,7 +182,7 @@ type PassNonstopDecision struct {
 	DryRun             bool
 	Action             string
 	ActiveHours        int   // hours with enough served requests
-	ActivityHours      int   // the same, counting refusals too
+	ActivityHours      int   // the same, counting refusals and soft-paced hours too
 	Requests           int64 // served
 	Refused            int64 // not served by the slowed Pass
 	Units              int64
@@ -364,7 +364,7 @@ type passNonstopUse struct {
 	calmDays    int // the same for days below the limit, refusals included
 }
 
-func summarizePassHours(n config.PassNonstopConfig, minUnits int64, hours []passHourUse) passNonstopUse {
+func summarizePassHours(n config.PassNonstopConfig, minUnits, softPaceUnits int64, hours []passHourUse) passNonstopUse {
 	var out passNonstopUse
 	days := len(hours) / 24
 	nonstop, calm := true, true
@@ -375,7 +375,7 @@ func summarizePassHours(n config.PassNonstopConfig, minUnits int64, hours []pass
 			if h.served >= n.MinRequestsPerHour {
 				active++
 			}
-			if h.served+h.refused >= n.MinRequestsPerHour {
+			if h.served+h.refused >= n.MinRequestsPerHour || (softPaceUnits > 0 && h.units >= softPaceUnits) {
 				activity++
 			}
 			requests, refused, units = requests+h.served, refused+h.refused, saturatingAddInt64(units, h.units)
@@ -498,7 +498,7 @@ func (s *Store) evaluatePassNonstop(ctx context.Context, cfg config.PassPlanConf
 		if err != nil || !active || sub.ID != rowID {
 			return err
 		}
-		use := summarizePassHours(n, n.MinUnitsPerDay.For(sub.Tier), hours)
+		use := summarizePassHours(n, n.MinUnitsPerDay.For(sub.Tier), cfg.AbusePacing.SoftPaceFor(sub.Tier), hours)
 		st := passPaceState{pace: strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))}
 		if st.source, st.changedMs, err = passPaceOwnerQ(ctx, conn, sub); err != nil {
 			return err

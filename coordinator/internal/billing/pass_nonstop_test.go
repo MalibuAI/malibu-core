@@ -621,3 +621,93 @@ func TestPassPacedRefusalCountedByAdmission(t *testing.T) {
 		t.Fatalf("refused %d, want 2", n)
 	}
 }
+
+// A client that exhausts the tier's soft hourly pace in a couple of requests
+// and waits for Retry-After until the next UTC hour is not auto-released.
+func TestPassNonstopSoftPaceExhaustionBlocksRelease(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		tier      string
+		hourUnits int64
+		wantAct   string
+		wantPace  string
+	}{
+		{"pass at soft pace stays slowed", PassTierStandard, 1000, PassNonstopActionNone, PassAbusePaceSoft},
+		{"pass below soft pace releases", PassTierStandard, 999, PassNonstopActionRelease, PassAbusePaceNone},
+		{"plus at own soft pace stays slowed", PassTierPlus, 2000, PassNonstopActionNone, PassAbusePaceSoft},
+		{"plus below own soft pace releases", PassTierPlus, 1000, PassNonstopActionRelease, PassAbusePaceNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNonstopFixture(t, tc.tier, config.PassNonstopEnforce)
+			f.cfg.AbusePacing.Nonstop.MinRequestsPerHour = 6
+			f.store.SetPassPlanConfig(f.cfg)
+			// Days 0-1: 6 served requests/hour across 6 hours so the Pass is slowed.
+			for day := range 2 {
+				if err := f.store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+					for h := range 6 {
+						for range 6 {
+							if err := recordPassUsageTx(ctx, conn, f.cfg, nonstopAcct, tc.tier, f.at(day, h), 0, 0, 50); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.want(1, PassNonstopActionSlow, PassAbusePaceSoft)
+			// Days 2-4: 1-2 served requests reach hourUnits (+ at most 1 refused
+			// request), staying well below MinRequestsPerHour (6).
+			for day := 2; day < 5; day++ {
+				if err := f.store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+					for h := range 6 {
+						reqs := int64(1)
+						if h%2 == 1 {
+							reqs = 2
+						}
+						first := tc.hourUnits / reqs
+						for i := range reqs {
+							u := first
+							if i == reqs-1 {
+								u = tc.hourUnits - first*(reqs-1)
+							}
+							if err := recordPassUsageTx(ctx, conn, f.cfg, nonstopAcct, tc.tier, f.at(day, h), 0, 0, u); err != nil {
+								return err
+							}
+						}
+						if h%3 == 0 {
+							f.store.notePassPacedRefusal(nonstopAcct, f.at(day, h))
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantAct, wantPace := PassNonstopActionNone, PassAbusePaceSoft
+				if day == 4 {
+					wantAct, wantPace = tc.wantAct, tc.wantPace
+				}
+				f.want(day, wantAct, wantPace)
+				var activeHours, activityHours int
+				if err := f.store.db.QueryRow(
+					`SELECT active_hours, activity_hours FROM pass_nonstop_days WHERE account_id = ? AND day_start_ms = ?`,
+					nonstopAcct, f.at(day, 0).UnixMilli(),
+				).Scan(&activeHours, &activityHours); err != nil {
+					t.Fatal(err)
+				}
+				if activeHours != 0 {
+					t.Fatalf("day %d: active_hours %d, want 0", day, activeHours)
+				}
+				if tc.hourUnits >= f.cfg.AbusePacing.SoftPaceFor(tc.tier) {
+					if activityHours < f.cfg.AbusePacing.Nonstop.MinActiveHours {
+						t.Fatalf("day %d: activity_hours %d, want >= %d", day, activityHours, f.cfg.AbusePacing.Nonstop.MinActiveHours)
+					}
+				} else if activityHours != 0 {
+					t.Fatalf("day %d: activity_hours %d, want 0", day, activityHours)
+				}
+			}
+		})
+	}
+}

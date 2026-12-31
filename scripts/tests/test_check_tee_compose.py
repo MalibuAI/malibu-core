@@ -2933,7 +2933,9 @@ def tearDownModule() -> None:
 GATE_PROVISIONAL_TRUE = "package childgate\n\n// Provisional marks the constants.\nconst Provisional = true\n"
 GATE_PROVISIONAL_FALSE = "package childgate\n\n// Provisional marks the constants.\nconst Provisional = false\n"
 GATE_COMMIT = "c" * 40
-PRE_GATE_COMMIT = "7bba835b5ad97f5255c05e3223f392219d6aea9f"
+# The commit prod pins today (read from the compose, so a repin does not
+# break these tests); the tests treat it as one without the gate source.
+PRE_GATE_COMMIT = re.search(r"attested-core-commit:\s*\"?([0-9a-f]{40})", ctc.DEFAULT_PROD_COMPOSE.read_text()).group(1)
 
 
 class PinnedChildGateTest(unittest.TestCase):

@@ -154,6 +154,11 @@ func (s *Service) batchKeyBudgets(w http.ResponseWriter, r *http.Request, accoun
 	writeJSON(w, http.StatusOK, map[string]any{"data": budgets})
 }
 
+// topUpKeyBudget atomically raises a reseller child key's per-key spend cap
+// (prepaid_key_budgets.budget_credits). budget_credits is strictly a safety
+// ceiling, not a funding balance: every admission still enforces the account's
+// prepaid_crypto_headroom / USDCAvailable() balance. This endpoint is behind
+// internal service authentication on /internal/prepaid/*.
 func (s *Service) topUpKeyBudget(w http.ResponseWriter, r *http.Request, accountID, keyID string) {
 	single, ok := s.store.(KeyBudgetSingleStore)
 	if !ok {
@@ -317,6 +322,21 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 		RotateSpendAlertSecret: req.RotateSpendAlertSecret,
 	}
 	if req.IsResellerChild != nil && *req.IsResellerChild {
+		rs, ok := s.store.(ResellerAccountStore)
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "server_error", "reseller_unavailable", "Reseller status unavailable")
+			return
+		}
+		rec, found, rerr := rs.GetResellerAccount(r.Context(), accountID)
+		if rerr != nil {
+			s.cfg.Logger.Warn().Err(rerr).Msg("reseller allowlist lookup failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "reseller_unavailable", "Reseller status unavailable")
+			return
+		}
+		if !found || rec.Status != billing.ResellerStatusActive {
+			writeError(w, http.StatusForbidden, "permission_error", "reseller_not_approved", "Account is not an approved active reseller")
+			return
+		}
 		u.SetIsResellerChild = true
 		u.IsResellerChild = true
 	}

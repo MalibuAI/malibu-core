@@ -122,13 +122,30 @@ func TestAffiliateRepeatedDisputeCancelsOnce(t *testing.T) {
 }
 
 func TestAffiliateProgramOffWritesNothing(t *testing.T) {
-	s, _, now := auSetup(t)
+	s, ctx, now := auSetup(t)
 	cfg := s.AffiliateConfig()
 	cfg.NewTermsSinceUTC = ""
 	s.SetAffiliateConfig(cfg)
 	auAttr(t, s, "ref", "u1", now)
 	apCard(t, s, "u1", "pi1", 50_000_000, now)
-	if n := uQ(t, s, `SELECT (SELECT COUNT(*) FROM affiliate_queue) + (SELECT COUNT(*) FROM affiliate_commission_ledger)`); n != 0 {
+	apSpend(t, s, "u1", "r1", 10_000_000, uMn(now, 1))
+	ok(t, e2(s.SubscribeUnlimited(ctx, "u1", "", uMn(now, 2))))
+	auWant(t, auDash(t, s, uDy(now, 31)), 0, 0, 0)
+	if n := uQ(t, s, `SELECT (SELECT COUNT(*) FROM affiliate_queue) + (SELECT COUNT(*) FROM affiliate_cursors)
+     + (SELECT COUNT(*) FROM affiliate_commission_ledger) + (SELECT COUNT(*) FROM affiliate_payg_terms)`); n != 0 {
 		t.Fatalf("%d rows written", n)
 	}
+}
+
+// A one-time Unlimited fee given back as balance is usage like any other.
+func TestAffiliateRestoredPeriodUsageIsCancelled(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	ok(t, e2(s.BindStripeCustomer(ctx, "u1", "cus_u1", now)))
+	ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_p", EventType: "checkout.session.completed", PaymentIntentID: "pi_period",
+		AccountID: "u1", StripeCustomerID: "cus_u1", AmountCredits: 29_000_000, UnlimitedSeats: 1}, now)))
+	ok(t, e2(s.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "u1", Reason: UnlimitedRevokeReasonOperatorConvertPAYG, RestoreCredits: true, IdempotencyKey: "k"}, uMn(now, 1))))
+	apSpend(t, s, "u1", "r1", 28_000_000, uMn(now, 2))
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi_period", 29_000_000, uDy(now, 2))))
+	auWant(t, auDash(t, s, uDy(now, 3)), 0, 0, 0)
 }

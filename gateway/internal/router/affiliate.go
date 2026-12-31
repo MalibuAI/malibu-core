@@ -501,7 +501,7 @@ func (s *Server) provisionAffiliateProfileBestEffort(ctx context.Context, accoun
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return "", ""
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult))
 	if err != nil {
 		return "", ""
 	}

@@ -14,8 +14,8 @@ import (
 
 // affiliate_queue holds each purchase of a referred account until it is decided
 // once: does this Unlimited fee earn commission. Plan fees are picked up by id
-// behind a cursor that only moves while the limited-term program is on. The gift
-// kinds are for buyer gifts, which nothing adds yet.
+// behind a cursor that only moves while the limited-term program is on. The other
+// kinds and first_due_ms are reserved, as a CHECK cannot be changed later.
 const affiliateQueueSchema = `
 CREATE TABLE IF NOT EXISTS affiliate_queue (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -35,8 +35,6 @@ CREATE TABLE IF NOT EXISTS affiliate_cursors (
 `
 
 const (
-	affiliateQueueCommission = "commission"
-
 	affiliateCursorCharges  = "charges"
 	affiliateCursorReversal = "reversal"
 
@@ -51,7 +49,7 @@ const (
 	affiliateEnqueueCommissionsSQL = `
 INSERT OR IGNORE INTO affiliate_queue (kind, ref, account_id, due_ms, first_due_ms)
 SELECT 'commission', p.id, p.account_id, p.period_start_ms, p.period_start_ms` + affiliateChargesFrom
-	affiliateDueSQL = `SELECT id, kind, ref FROM affiliate_queue WHERE due_ms <= ? ORDER BY due_ms, id LIMIT ?`
+	affiliateDueSQL = `SELECT id, ref FROM affiliate_queue WHERE due_ms <= ? AND +kind = 'commission' ORDER BY due_ms, id LIMIT ?`
 )
 
 func affiliateCursorTx(ctx context.Context, conn *sql.Conn, name string) (int64, error) {
@@ -104,13 +102,13 @@ SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1
 		return fmt.Errorf("affiliate queue: list due: %w", err)
 	}
 	type item struct {
-		id        int64
-		kind, ref string
+		id  int64
+		ref string
 	}
 	var items []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.id, &it.kind, &it.ref); err != nil {
+		if err := rows.Scan(&it.id, &it.ref); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -120,11 +118,9 @@ SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1
 		return fmt.Errorf("affiliate queue: iterate due: %w", err)
 	}
 	for _, it := range items {
-		if it.kind == affiliateQueueCommission {
-			id, _ := strconv.ParseInt(it.ref, 10, 64)
-			if err := accrueUnlimitedChargeTx(ctx, conn, cfg, id, now); err != nil {
-				return err
-			}
+		id, _ := strconv.ParseInt(it.ref, 10, 64)
+		if err := accrueUnlimitedChargeTx(ctx, conn, cfg, id, now); err != nil {
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, `DELETE FROM affiliate_queue WHERE id = ?`, it.id); err != nil {
 			return fmt.Errorf("affiliate queue: finish: %w", err)

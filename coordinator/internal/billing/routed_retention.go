@@ -40,8 +40,10 @@ import (
 // The job shares the evidence retention single-flight lock, so its vacuum
 // step never overlaps the nightly retention's.
 
+// The job's cursors live in routed_retention_meta (name TEXT PRIMARY KEY,
+// value INTEGER). Its SQL names the table literally, so the schema checker
+// and the query-plan gate can read every statement.
 const (
-	routedRetentionMetaTable = "routed_retention_meta"
 	// routedRetentionPRKWatermark is the highest prepaid_request_keys rowid
 	// the walk has passed: every row at or below it was deleted or kept
 	// because a hold of its request was still open.
@@ -230,7 +232,7 @@ func (r *RoutedRetention) Start(ctx context.Context, logf func(RoutedRetentionRe
 
 func routedRetentionLogLine(r RoutedRetentionReport) string {
 	level := "info"
-	if r.Error != "" {
+	if r.Error != "" || r.VacuumError != "" {
 		level = "warn"
 	}
 	return fmt.Sprintf("routed retention: level=%s status=%s cutoff=%s scanned_rows=%d deleted_rows=%d kept_rows=%d watermark=%d caught_up=%t rechecked_rows=%d recheck_deleted_rows=%d recheck_lap_done=%t pass_budget_spent=%t batches=%d longest_write_hold_ms=%d contended_batches=%d wal_wait_ms=%d auto_vacuum=%s freelist_before=%d freelist_after=%d pages_reclaimed=%d vacuum_skipped=%q vacuum_error=%q duration_ms=%d reason=%q",
@@ -298,7 +300,10 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 		report.Status = RoutedRetentionStatusDisabled
 		return report, nil
 	}
-	routedRetentionVacuum(ctx, s.db, opts, &report)
+	if disabled := routedRetentionVacuum(ctx, s.db, opts, r.stillEnabled, &report); disabled {
+		report.Status = RoutedRetentionStatusDisabled
+		return report, nil
+	}
 	report.Status = RoutedRetentionStatusDone
 	return report, nil
 }
@@ -321,7 +326,7 @@ func (r *RoutedRetention) stillEnabled() bool {
 }
 
 func (s *Store) ensureRoutedRetentionSchema(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+routedRetentionMetaTable+` (
+	_, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS routed_retention_meta (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 ) WITHOUT ROWID`)
@@ -333,7 +338,7 @@ func (s *Store) ensureRoutedRetentionSchema(ctx context.Context) error {
 
 func routedRetentionWatermark(ctx context.Context, q allowanceDB, name string) (int64, error) {
 	var v int64
-	err := q.QueryRowContext(ctx, `SELECT value FROM `+routedRetentionMetaTable+` WHERE name = ?`, name).Scan(&v)
+	err := q.QueryRowContext(ctx, `SELECT value FROM routed_retention_meta WHERE name = ?`, name).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -498,7 +503,7 @@ func (s *Store) routedRetentionPRKBatch(ctx context.Context, pacer *retentionPac
 	}
 	if store != cursor {
 		if _, err := conn.ExecContext(ctx, `
-INSERT INTO `+routedRetentionMetaTable+` (name, value) VALUES (?, ?)
+INSERT INTO routed_retention_meta (name, value) VALUES (?, ?)
 ON CONFLICT(name) DO UPDATE SET value = excluded.value`, cursorName, store); err != nil {
 			return false, fmt.Errorf("routed retention: store cursor: %w", err)
 		}
@@ -524,7 +529,13 @@ ON CONFLICT(name) DO UPDATE SET value = excluded.value`, cursorName, store); err
 // shared boundedIncrementalVacuum. Unlike the nightly run, which drains the
 // freelist, it leaves the reserve: it runs every interval, and request_log's
 // hourly prune frees pages that its inserts reuse.
-func routedRetentionVacuum(ctx context.Context, db *sql.DB, opts RoutedRetentionOptions, report *RoutedRetentionReport) {
+//
+// A SIGHUP kill switch (stillEnabled false) stops the vacuum before its next
+// transaction; routedRetentionVacuum then reports true and records no vacuum
+// error. The vacuum's pacer figures join the delete phase's in the report:
+// the longest write hold is the larger of the two, contended batches and WAL
+// wait are summed.
+func routedRetentionVacuum(ctx context.Context, db *sql.DB, opts RoutedRetentionOptions, stillEnabled func() bool, report *RoutedRetentionReport) (disabled bool) {
 	out := boundedIncrementalVacuum(ctx, db, vacuumPolicy{
 		StepPages: opts.VacuumMaxPagesPerPass,
 		MaxSteps:  1,
@@ -532,11 +543,22 @@ func routedRetentionVacuum(ctx context.Context, db *sql.DB, opts RoutedRetention
 		Budget:    opts.VacuumBudget,
 		MaxHold:   opts.MaxWriteHold,
 		Pause:     opts.BatchPause,
+		MayRun: func() error {
+			if stillEnabled != nil && !stillEnabled() {
+				return errRoutedRetentionDisabled
+			}
+			return nil
+		},
 	})
 	report.AutoVacuumMode = out.ModeName
 	report.FreelistBefore, report.FreelistAfter = out.FreelistBefore, out.FreelistAfter
 	report.PagesReclaimed = max(out.FreelistBefore-out.FreelistAfter, 0)
-	if out.Err != nil {
+	report.LongestWriteHoldMS = max(report.LongestWriteHoldMS, out.LongestHold.Milliseconds())
+	report.ContendedBatches += out.ContendedBatches
+	report.WALWaitMS += out.WALWaited.Milliseconds()
+	if errors.Is(out.Err, errRoutedRetentionDisabled) {
+		disabled = true
+	} else if out.Err != nil {
 		report.VacuumError = out.Err.Error()
 	}
 	switch {
@@ -549,4 +571,5 @@ func routedRetentionVacuum(ctx context.Context, db *sql.DB, opts RoutedRetention
 	case out.FreelistBefore <= opts.VacuumKeepFreePages:
 		report.VacuumSkipped = "below keep-free reserve"
 	}
+	return disabled
 }

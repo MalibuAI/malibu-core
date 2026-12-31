@@ -82,7 +82,11 @@ func (s *Store) PrunePassClientTelemetryRetention(ctx context.Context, hours int
 	for i := 0; i < passTelemetryPruneBatches && ctx.Err() == nil; i++ {
 		began := time.Now()
 		n, err := s.PrunePassClientTelemetry(ctx, cut, passTelemetryPruneBatch)
-		ObserveSlowStep("prune_pass_client_telemetry", time.Since(began), n)
+		rows := n
+		if err != nil {
+			rows = -1 // unknown: the batch failed
+		}
+		ObserveSlowStep("prune_pass_client_telemetry", time.Since(began), rows)
 		total += n
 		if err != nil || n < passTelemetryPruneBatch {
 			return total, err

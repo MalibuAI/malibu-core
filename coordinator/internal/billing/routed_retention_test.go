@@ -264,12 +264,12 @@ func TestRoutedRetentionVacuumKeepsReserve(t *testing.T) {
 	opts := routedRetentionTestOptions()
 	opts.VacuumKeepFreePages = 100
 	var report RoutedRetentionReport
-	routedRetentionVacuum(ctx, db, opts.normalized(), &report)
+	routedRetentionVacuum(ctx, db, opts.normalized(), nil, &report)
 	if report.AutoVacuumMode != "incremental" || report.FreelistBefore < 1000 || report.FreelistAfter != 100 || report.PagesReclaimed != report.FreelistBefore-100 {
 		t.Fatalf("vacuum report %+v, want everything above the 100-page reserve released", report)
 	}
 	report = RoutedRetentionReport{}
-	routedRetentionVacuum(ctx, db, opts.normalized(), &report)
+	routedRetentionVacuum(ctx, db, opts.normalized(), nil, &report)
 	if report.VacuumSkipped != "below keep-free reserve" || report.PagesReclaimed != 0 {
 		t.Fatalf("second vacuum %+v", report)
 	}
@@ -432,5 +432,145 @@ func TestRoutedRetentionZeroProgressBatchKeepsCursors(t *testing.T) {
 	report, err = NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
 	if err != nil || report.RecheckDeletedRows != 1 || prkCount(t, store, `1`) != 1 {
 		t.Fatalf("next lap %+v err %v", report, err)
+	}
+}
+
+// freelistTestDB is an INCREMENTAL database with about rows free pages.
+func freelistTestDB(t *testing.T, rows int) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "v.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`PRAGMA auto_vacuum = INCREMENTAL`,
+		`CREATE TABLE junk (id INTEGER PRIMARY KEY, pad BLOB)`,
+		fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) INSERT INTO junk SELECT i, randomblob(3500) FROM n`, rows),
+		`DELETE FROM junk`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	return db
+}
+
+func recordVacuumSteps(t *testing.T, also func(pages int)) *[]int {
+	t.Helper()
+	var steps []int
+	incrementalVacuumStepHook = func(pages int) {
+		steps = append(steps, pages)
+		if also != nil {
+			also(pages)
+		}
+	}
+	t.Cleanup(func() { incrementalVacuumStepHook = nil })
+	return &steps
+}
+
+// No single PRAGMA incremental_vacuum transaction releases more than
+// retentionMaxVacuumPagesPerTx pages, however large StepPages is and however
+// fast the steps are (the pacer doubles its batch after each fast one), and
+// the run still releases everything it was asked to, in more transactions.
+func TestBoundedIncrementalVacuumCapsPagesPerTransaction(t *testing.T) {
+	db := freelistTestDB(t, 3000)
+	steps := recordVacuumSteps(t, nil)
+	out := boundedIncrementalVacuum(context.Background(), db, vacuumPolicy{
+		StepPages: 8192,
+		MaxSteps:  1,
+		Budget:    time.Minute,
+		MaxHold:   time.Hour, // every step counts as fast
+	})
+	if out.Err != nil || out.FreelistBefore < 2500 || out.FreelistAfter != 0 || out.Steps != 1 {
+		t.Fatalf("outcome %+v, want the whole freelist released", out)
+	}
+	if len(*steps) < int(out.FreelistBefore)/retentionMaxVacuumPagesPerTx {
+		t.Fatalf("%d transactions for %d pages", len(*steps), out.FreelistBefore)
+	}
+	sawCap := false
+	for _, n := range *steps {
+		if n > retentionMaxVacuumPagesPerTx {
+			t.Fatalf("one incremental_vacuum transaction asked for %d pages (cap %d): %v", n, retentionMaxVacuumPagesPerTx, *steps)
+		}
+		sawCap = sawCap || n == retentionMaxVacuumPagesPerTx
+	}
+	if !sawCap {
+		t.Fatalf("pacer never grew to the cap: %v", *steps)
+	}
+}
+
+// The nightly evidence retention vacuum shares the cap and still drains the
+// whole freelist.
+func TestNightlyIncrementalVacuumDrainsUnderCap(t *testing.T) {
+	db := freelistTestDB(t, 3000)
+	steps := recordVacuumSteps(t, nil)
+	r := incrementalVacuum(context.Background(), db, "coordinator", EvidenceRetentionOptions{
+		IncrementalVacuumPages:    8192,
+		IncrementalVacuumMaxSteps: 4,
+		MaxWriteHold:              time.Hour,
+	})
+	if r.Skipped != "" || r.FreelistBefore < 2500 || r.FreelistAfter != 0 {
+		t.Fatalf("nightly vacuum %+v, want the whole freelist released", r)
+	}
+	for _, n := range *steps {
+		if n > retentionMaxVacuumPagesPerTx {
+			t.Fatalf("nightly incremental_vacuum transaction of %d pages: %v", n, *steps)
+		}
+	}
+}
+
+// A SIGHUP kill switch during the vacuum phase stops it before the next
+// transaction: status disabled, no vacuum error.
+func TestRoutedRetentionVacuumStopsWhenDisabled(t *testing.T) {
+	db := freelistTestDB(t, 3000)
+	enabled := true
+	steps := recordVacuumSteps(t, func(int) { enabled = false })
+	opts := routedRetentionTestOptions()
+	opts.VacuumMaxPagesPerPass = 8192
+	report := RoutedRetentionReport{LongestWriteHoldMS: 1 << 40, ContendedBatches: 3, WALWaitMS: 7}
+	disabled := routedRetentionVacuum(context.Background(), db, opts.normalized(), func() bool { return enabled }, &report)
+	if !disabled || report.VacuumError != "" {
+		t.Fatalf("disabled=%t report %+v, want a clean disabled stop", disabled, report)
+	}
+	if len(*steps) != 1 || report.FreelistAfter == 0 || report.PagesReclaimed > retentionMaxVacuumPagesPerTx {
+		t.Fatalf("vacuum went on after the kill switch: steps %v report %+v", *steps, report)
+	}
+	// Pacer figures merge into the delete phase's: max hold, summed counts.
+	if report.LongestWriteHoldMS != 1<<40 || report.ContendedBatches < 3 || report.WALWaitMS < 7 {
+		t.Fatalf("pacer figures not merged: %+v", report)
+	}
+}
+
+// RunPass reports a kill switch that lands during the vacuum as disabled.
+func TestRoutedRetentionRunPassDisabledDuringVacuum(t *testing.T) {
+	store := openTestBillingStore(t)
+	for _, q := range []string{`PRAGMA auto_vacuum = INCREMENTAL`, `VACUUM`, `CREATE TABLE junk (id INTEGER PRIMARY KEY, pad BLOB)`} {
+		if _, err := store.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if _, err := store.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO junk SELECT i, randomblob(3500) FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`DELETE FROM junk`); err != nil {
+		t.Fatal(err)
+	}
+	var mode int
+	if err := store.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil || mode != 2 {
+		t.Fatalf("test store is not INCREMENTAL (mode %d, %v)", mode, err)
+	}
+	job := NewRoutedRetention(store)
+	opts := routedRetentionTestOptions()
+	job.SetOptions(opts)
+	steps := recordVacuumSteps(t, func(int) {
+		off := opts
+		off.Enabled = false
+		job.SetOptions(off)
+	})
+	report, err := job.RunPass(context.Background(), opts)
+	if err != nil || report.Status != RoutedRetentionStatusDisabled || report.VacuumError != "" || len(*steps) != 1 {
+		t.Fatalf("report %+v err %v steps %v, want status disabled after one vacuum transaction", report, err, *steps)
 	}
 }

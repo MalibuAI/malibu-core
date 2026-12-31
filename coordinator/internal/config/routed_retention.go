@@ -32,7 +32,10 @@ type RoutedRetentionConfig struct {
 	// and the longest pause after any other. Default 200, in [0, 60000].
 	BatchPauseMS int `yaml:"batch_pause_ms"`
 	// VacuumMaxPagesPerPass bounds the pages one pass releases with
-	// incremental_vacuum (0 turns the vacuum step off). Default 8192.
+	// incremental_vacuum (0 turns the vacuum step off). Default 2048 (8 MiB
+	// of 4 KiB pages). Whatever the value, one incremental_vacuum
+	// transaction releases at most 256 pages; a pass runs as many as it
+	// needs.
 	VacuumMaxPagesPerPass int `yaml:"vacuum_max_pages_per_pass"`
 	// VacuumKeepFreePages leaves this many free pages in the file for the
 	// next inserts (request_log churn reuses them), so the job only returns a
@@ -52,7 +55,7 @@ func DefaultRoutedRetentionConfig() RoutedRetentionConfig {
 		PassBudgetSeconds:     60,
 		BatchSize:             500,
 		BatchPauseMS:          200,
-		VacuumMaxPagesPerPass: 8192,
+		VacuumMaxPagesPerPass: 2048,
 		VacuumKeepFreePages:   25600,
 		VacuumBudgetSeconds:   60,
 	}

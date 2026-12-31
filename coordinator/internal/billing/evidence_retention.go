@@ -2877,6 +2877,10 @@ func incrementalVacuum(ctx context.Context, db *sql.DB, name string, opts Eviden
 	return r
 }
 
+// incrementalVacuumStepHook, set only by tests, sees the page count of each
+// PRAGMA incremental_vacuum transaction before it runs.
+var incrementalVacuumStepHook func(pages int)
+
 // vacuumPages releases up to pages free pages, in as many write
 // transactions as the pacer's target duration needs. It reports false when it
 // ran out of time first.
@@ -2888,10 +2892,18 @@ func vacuumPages(ctx context.Context, db *sql.DB, pacer *retentionPacer, pages i
 		if !time.Now().Before(until) {
 			return false, nil
 		}
-		n := min(pages, pacer.size)
+		if pacer.mayRun != nil {
+			if err := pacer.mayRun(); err != nil {
+				return false, err
+			}
+		}
+		n := min(pages, pacer.size, pacer.maxBatch)
 		conn, err := db.Conn(ctx)
 		if err != nil {
 			return false, err
+		}
+		if incrementalVacuumStepHook != nil {
+			incrementalVacuumStepHook(n)
 		}
 		hold := pacer.begin()
 		_, err = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, n))

@@ -60,6 +60,7 @@ func withoutReloadedConfig(c config.Config) config.Config {
 	c.Billing.Retention = config.BillingRetentionConfig{}
 	c.Billing.LedgerRollup = config.LedgerRollupConfig{}
 	c.Billing.RoutedRetention = config.RoutedRetentionConfig{}
+	c.Billing.SlowStepWarnMS = 0
 	c.Billing.RoutedRateCard = nil
 	c.Billing.MediaRateCard = nil
 	c.Stats.Rollup.UsdPerMillionCredits = 0

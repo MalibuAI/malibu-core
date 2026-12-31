@@ -111,6 +111,9 @@ func init() { slowSteps.Store(NewSlowStepLogger(DefaultSlowStepThreshold, nil)) 
 // billing.slow_step_warn_ms); zero turns the warnings off.
 func SetSlowStepThreshold(d time.Duration) { slowSteps.Load().SetThreshold(d) }
 
+// SlowStepThreshold is the process-wide slow-step threshold in force.
+func SlowStepThreshold() time.Duration { return slowSteps.Load().Threshold() }
+
 // ObserveSlowStep reports one write step to the process-wide logger. op must
 // be a call-site constant; rows is a count (negative when unknown).
 func ObserveSlowStep(op string, d time.Duration, rows int64) {

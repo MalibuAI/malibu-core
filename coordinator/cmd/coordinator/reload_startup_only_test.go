@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 	"github.com/augstar/macprovider-coordinator/internal/tier2"
 )
 
@@ -187,5 +188,44 @@ func TestReloadCoordinatorConfigAppliesMediaRateCard(t *testing.T) {
 	got := h.store.MediaRateCard()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("reloaded media_rate_card = %+v, want %+v", got, want)
+	}
+}
+
+// billing.slow_step_warn_ms is SIGHUP-reloadable: changing it, alone or
+// together with the routed retention kill switch, is no startup-only drift.
+func TestStartupOnlyConfigDriftAllowsSlowStepWarnMS(t *testing.T) {
+	startup, _, _, _ := reloadTestServers(config.Default())
+	_, baseline := reloadBaselineFor(t, startup)
+
+	alone := startup
+	alone.Billing.SlowStepWarnMS = startup.Billing.SlowStepWarnMS + 250
+	if got := startupOnlyConfigDrift(baseline, reloadCandidate(t, alone)); len(got) != 0 {
+		t.Fatalf("slow_step_warn_ms change reports startup-only drift %v", got)
+	}
+	both := alone
+	both.Billing.RoutedRetention.Enabled = !startup.Billing.RoutedRetention.Enabled
+	if got := startupOnlyConfigDrift(baseline, reloadCandidate(t, both)); len(got) != 0 {
+		t.Fatalf("slow_step_warn_ms + routed_retention.enabled change reports startup-only drift %v", got)
+	}
+}
+
+// A reload that changes billing.slow_step_warn_ms puts the new threshold in
+// force, not only accepts it.
+func TestReloadCoordinatorConfigAppliesSlowStepWarnMS(t *testing.T) {
+	defer tier2.ResetForTest()
+	before := sqliteutil.SlowStepThreshold()
+	defer sqliteutil.SetSlowStepThreshold(before)
+	startup, _, wsServer, buyerServer := reloadTestServers(config.Default())
+	_, baseline := reloadBaselineFor(t, startup)
+	reloadStartupOnlyBaseline.Store(&baseline)
+	defer reloadStartupOnlyBaseline.Store(nil)
+	sqliteutil.SetSlowStepThreshold(time.Duration(startup.Billing.SlowStepWarnMS) * time.Millisecond)
+
+	next := startup
+	next.Billing.SlowStepWarnMS = startup.Billing.SlowStepWarnMS + 750
+	next.Billing.RoutedRetention.Enabled = !startup.Billing.RoutedRetention.Enabled
+	reloadCoordinatorConfig(writeReloadConfig(t, next), "", startup.Tier2, zerolog.Nop(), wsServer, buyerServer, nil, nil, nil)
+	if got, want := sqliteutil.SlowStepThreshold(), time.Duration(next.Billing.SlowStepWarnMS)*time.Millisecond; got != want {
+		t.Fatalf("slow-step threshold after reload = %v, want %v", got, want)
 	}
 }

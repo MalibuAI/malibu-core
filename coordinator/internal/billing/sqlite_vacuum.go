@@ -7,9 +7,19 @@ import (
 	"time"
 )
 
+// retentionMaxVacuumPagesPerTx caps the pages one PRAGMA incremental_vacuum
+// transaction releases (1 MiB of 4 KiB pages), whatever StepPages and the
+// pacer's growth say. Each such transaction is one atomic write on the
+// database's only writer connection; on a file larger than RAM a much larger
+// one can stall live hold admission and close for its whole duration.
+const retentionMaxVacuumPagesPerTx = 256
+
 // vacuumPolicy bounds one incremental vacuum run: steps of StepPages pages,
 // at most MaxSteps of them, never below KeepFree free pages, within Budget,
-// each write transaction paced by the retention pacer (MaxHold, Pause).
+// each write transaction paced by the retention pacer (MaxHold, Pause) and
+// at most retentionMaxVacuumPagesPerTx pages. MayRun, when set, is asked
+// before every transaction (and during WAL waits); an error ends the run
+// with that error in vacuumOutcome.Err.
 type vacuumPolicy struct {
 	StepPages int
 	MaxSteps  int
@@ -17,6 +27,7 @@ type vacuumPolicy struct {
 	Budget    time.Duration
 	MaxHold   time.Duration
 	Pause     time.Duration
+	MayRun    func() error
 }
 
 // vacuumOutcome is what boundedIncrementalVacuum did.
@@ -28,6 +39,11 @@ type vacuumOutcome struct {
 	FreelistAfter  int64
 	Steps          int
 	Err            error
+	// Pacer figures of the vacuum transactions: the longest one, how many a
+	// live write waited for, and the time spent waiting for the WAL.
+	LongestHold      time.Duration
+	ContendedBatches int
+	WALWaited        time.Duration
 }
 
 // boundedIncrementalVacuum is the one incremental vacuum loop of the
@@ -56,8 +72,14 @@ func boundedIncrementalVacuum(ctx context.Context, db *sql.DB, p vacuumPolicy) v
 	if out.Mode != 2 || p.StepPages <= 0 {
 		return out
 	}
-	pacer := newRetentionPacer(ctx, db, "incremental_vacuum", p.MaxHold, p.Pause, p.StepPages)
+	pacer := newRetentionPacer(ctx, db, "incremental_vacuum", p.MaxHold, p.Pause, min(p.StepPages, retentionMaxVacuumPagesPerTx))
 	pacer.size = min(retentionFirstPages, pacer.maxBatch)
+	pacer.mayRun = p.MayRun
+	defer func() {
+		out.LongestHold = pacer.longestHold
+		out.ContendedBatches = pacer.contendedBatches
+		out.WALWaited = pacer.walWaited
+	}()
 	until := time.Now().Add(p.Budget)
 	for out.Steps < p.MaxSteps {
 		if ctx.Err() != nil || out.FreelistAfter <= p.KeepFree {

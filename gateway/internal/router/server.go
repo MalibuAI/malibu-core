@@ -3685,7 +3685,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"device_approve_restricted_key": true, "too_many_api_keys": true,
 	// Affiliate program read refusals.
 	"program_restricted_key": true,
-	"payout_restricted_key": true,
+	"payout_restricted_key":  true,
 	// First-party support chat/ticket permanent refusals.
 	"empty_patch": true, "human_takeover_active": true, "agent_operator_role_forbidden": true,
 	"invalid_category": true, "invalid_channel": true, "invalid_filter": true, "invalid_patch": true,

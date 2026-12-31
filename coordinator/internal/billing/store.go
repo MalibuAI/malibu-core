@@ -46,6 +46,8 @@ type Store struct {
 	passNonstopDone atomic.Int64
 	// passLines holds the Pass waitlist's order for a few seconds.
 	passLines passLineCache
+	// passBoardCached holds the Pass waitlist's leaderboard for a few seconds.
+	passBoardCached passBoardCache
 	// freeAccessCfg is free_access config; nil means the defaults (off).
 	freeAccessCfg atomic.Pointer[config.FreeAccessConfig]
 	// freeAccessCapLoggedDay is the UTC day whose global free cap exhaustion

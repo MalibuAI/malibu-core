@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.223 (2026-12-31, adaptive thinking alias effort)
+**Version:** 0.9.224 (2027-01-01, Pass waitlist leaderboard)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.224 (2027-01-01):** The Pass entry in `GET /v1/plans` and the answer of `GET /v1/plans/pass/waitlist` can carry `leaderboard` (SPEC-005 v0.6.120 §2.1n). The gateway passes both through; no route or cache change.
 
 **Change log v0.9.223 (2026-12-31, Related: MalibuAI/malibu-core#753):** §5.3.3 item 3: on `/v1/messages`, a model-id reasoning alias suffix now wins over `output_config.effort` when `thinking.type` is `adaptive`. Claude Code always sends `thinking: {"type": "adaptive", "display": "omitted"}` with `output_config: {"effort": "high"}`, so an alias such as `deepseek-v4.1-flash-1214-none` previously failed with `400 invalid_request` instead of applying its effort. Thinking block emission stays on; `thinking.type: "enabled"` conflicts are unchanged.
 

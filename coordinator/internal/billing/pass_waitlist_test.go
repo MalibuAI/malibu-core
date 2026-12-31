@@ -64,6 +64,7 @@ func inviteFriend(t *testing.T, s *Store, by, friend string, age time.Duration, 
 func lineStatus(t *testing.T, s *Store, acct string, now time.Time) PassWaitlistStatus {
 	t.Helper()
 	s.passLines.drop()
+	s.passBoardCached.drop()
 	st, err := s.GetPassWaitlistStatus(context.Background(), acct, PassWaitlistFacts{Eligible: -1}, now)
 	if err != nil || len(st.Tiers) != 1 {
 		t.Fatalf("status %s: %+v %v", acct, st, err)

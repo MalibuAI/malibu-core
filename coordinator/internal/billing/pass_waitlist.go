@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS pass_waitlist_friends (
     CHECK(friend_account_id <> account_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pass_waitlist_friends_account ON pass_waitlist_friends(account_id);
+CREATE INDEX IF NOT EXISTS idx_pass_waitlist_friends_time ON pass_waitlist_friends(created_at_ms, account_id);
 CREATE TABLE IF NOT EXISTS pass_sales (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     tier TEXT NOT NULL CHECK(tier IN ('pass','pass_plus')),
@@ -181,8 +182,10 @@ type PassWaitlistStatus struct {
 	Eligible        *bool  `json:"eligible,omitempty"`
 	ReferralCode    string `json:"referral_code,omitempty"`
 	// EmailMissing means that the account gave no email when it joined.
-	EmailMissing bool                     `json:"email_missing"`
-	Tiers        []PassWaitlistTierStatus `json:"tiers"`
+	EmailMissing bool `json:"email_missing"`
+	// Leaderboard is the account's own row, while the waitlist is a line.
+	Leaderboard *PassLeaderboardPlace    `json:"leaderboard,omitempty"`
+	Tiers       []PassWaitlistTierStatus `json:"tiers"`
 }
 
 // PassWaitlistNotice is one email about the waitlist.
@@ -573,6 +576,10 @@ func (s *Store) GetPassWaitlistStatus(ctx context.Context, accountID string, fac
 	}
 	if out.ReferralCode, err = s.passReferralCode(ctx, accountID, now); err != nil {
 		return PassWaitlistStatus{}, err
+	}
+	// The place in the line matters more than the leaderboard.
+	if board, err := s.passBoard(ctx, now); err == nil {
+		out.Leaderboard = board.place(accountID)
 	}
 	waits := false
 	for _, r := range mine {

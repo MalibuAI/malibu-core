@@ -199,7 +199,10 @@ func (s *Store) CreateResellerKeyAtomic(ctx context.Context, p storage.ResellerK
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	keyKind := normalizeKeyKind(p.Key.KeyKind)
+	keyKind := p.Key.KeyKind
+	if keyKind != storage.KeyKindResellerChild && keyKind != storage.KeyKindResellerProvisioning {
+		return fmt.Errorf("invalid reseller key_kind %q", keyKind)
+	}
 	trustTier := p.DefaultTrustTier
 	if trustTier == "" {
 		trustTier = "standard"

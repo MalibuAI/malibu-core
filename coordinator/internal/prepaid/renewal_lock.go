@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -24,6 +23,7 @@ const (
 
 	planStopRetryBatch = 100
 	planStopRetryWait  = 10 * time.Minute
+	planStopRetryShort = time.Minute
 	planStopPassCap    = 2 * time.Minute
 	planStopCap        = 30 * time.Second // one stop of a pass
 )
@@ -32,9 +32,12 @@ const (
 // subscription bans.
 type renewalLockStore interface {
 	LockPlanRenewal(ctx context.Context, accountID, plan, source, mode, subID, note string, now time.Time) (bool, error)
-	BanSubscriptions(ctx context.Context, accountID, note string, now time.Time, locks ...billing.PlanLock) (bool, error)
+	LockPlanRenewalForBan(ctx context.Context, accountID, plan, mode, subID, note string, banID int64, now time.Time) (bool, bool, error)
+	BanSubscriptionsWithID(ctx context.Context, accountID, note string, now time.Time, locks ...billing.PlanLock) (int64, bool, error)
 	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
-	UnfinishedPlanStops(ctx context.Context, limit int, now time.Time) ([]billing.UnfinishedPlanStop, error)
+	PlanEndedAtOnce(ctx context.Context, accountID, plan string) (bool, error)
+	UnlimitedRevocationEnabled() bool
+	UnfinishedPlanStopsAfter(ctx context.Context, after billing.UnfinishedPlanStop, limit int, now time.Time) ([]billing.UnfinishedPlanStop, error)
 	RevokeUnlimited(ctx context.Context, in billing.RevokeUnlimitedInput, now time.Time) (billing.RevokeUnlimitedResult, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
 	GetLivePassSubscription(ctx context.Context, accountID string) (billing.PassSubscriptionRow, bool, error)
@@ -58,6 +61,9 @@ func (s *Service) LockPlanRenewal(ctx context.Context, accountID, plan, note str
 	if !billing.ValidRenewalLockPlan(plan) {
 		return false, billing.ErrPlanInvalidInput
 	}
+	if ban {
+		return s.BanSubscriptions(ctx, accountID, billing.RenewalLockModePeriodEnd, note)
+	}
 	_, running, err := s.runningPlan(ctx, ls, accountID, plan)
 	if err != nil {
 		return false, err
@@ -72,9 +78,6 @@ func (s *Service) LockPlanRenewal(ctx context.Context, accountID, plan, note str
 			err = ErrRenewalLockNoPlan
 		}
 		return false, err
-	}
-	if ban {
-		return s.BanSubscriptions(ctx, accountID, billing.RenewalLockModePeriodEnd, note)
 	}
 	changed, err = s.lockAndStopPlan(ctx, ls, accountID, plan, billing.RenewalLockModePeriodEnd, note)
 	s.closeRefusedCheckouts(context.WithoutCancel(ctx), accountID, plan)
@@ -104,29 +107,39 @@ func (s *Service) BanSubscriptions(ctx context.Context, accountID, mode, note st
 	if !ok {
 		return false, ErrUnlimitedCardUnavailable
 	}
-	if mode != billing.RenewalLockModePeriodEnd && mode != billing.RenewalLockModeNow {
+	if (mode != billing.RenewalLockModePeriodEnd && mode != billing.RenewalLockModeNow) || strings.TrimSpace(note) == "" {
 		return false, billing.ErrPlanInvalidInput
 	}
 	plans := []string{billing.RenewalLockPlanUnlimited, billing.RenewalLockPlanPass}
 	var locks []billing.PlanLock
+	unlimitedRunning := false
 	for _, plan := range plans {
 		subID, running, err := s.runningPlan(ctx, ls, accountID, plan)
 		if err != nil {
 			return false, err
 		}
 		if running {
+			if plan == billing.RenewalLockPlanUnlimited {
+				unlimitedRunning = true
+			}
 			locks = append(locks, billing.PlanLock{Plan: plan, Mode: mode, StripeSubscriptionID: subID})
 		}
 	}
-	if changed, err = ls.BanSubscriptions(ctx, accountID, note, s.now().UTC(), locks...); err != nil {
+	if mode == billing.RenewalLockModeNow && unlimitedRunning && !ls.UnlimitedRevocationEnabled() {
+		return false, billing.ErrUnlimitedRevocationDisabled
+	}
+	var banID int64
+	if banID, changed, err = ls.BanSubscriptionsWithID(ctx, accountID, note, s.now().UTC(), locks...); err != nil {
 		// One transaction. If only its reply was lost, retryPlanStops finds the plans.
 		return false, err
 	}
 	// The caller leaving must not stop the work between the ban and Stripe.
 	ctx = context.WithoutCancel(ctx)
 	for _, plan := range plans {
-		// Again, for a plan that started while the ban was written.
-		c, pErr := s.lockAndStopPlan(ctx, ls, accountID, plan, mode, note)
+		// Again, for a plan that started while the ban was written, gated on
+		// this exact ban still being active so a concurrent unban leaves no
+		// orphan lock.
+		c, pErr := s.lockAndStopPlanForBan(ctx, ls, accountID, plan, mode, note, banID)
 		changed, err = changed || c, errors.Join(err, pErr)
 	}
 	s.closeRefusedCheckouts(ctx, accountID, "")
@@ -163,6 +176,22 @@ func (s *Service) lockAndStopPlan(ctx context.Context, ls renewalLockStore, acco
 	return changed, errors.Join(s.stopPlan(ctx, ls, accountID, plan, mode, subID), s.endUnfinishedPurchase(ctx, ls, accountID, plan))
 }
 
+// lockAndStopPlanForBan records a lock only while banID is still active, then
+// stops the plan. If the ban was already lifted, it skips Stripe and leaves no
+// orphan lock.
+func (s *Service) lockAndStopPlanForBan(ctx context.Context, ls renewalLockStore, accountID, plan, mode, note string, banID int64) (changed bool, err error) {
+	subID, running, err := s.runningPlan(ctx, ls, accountID, plan)
+	if err != nil || !running {
+		return false, errors.Join(err, s.endUnfinishedPurchase(ctx, ls, accountID, plan))
+	}
+	locked, changed, err := ls.LockPlanRenewalForBan(ctx, accountID, plan, mode, subID, note, banID, s.now().UTC())
+	if err != nil || !locked {
+		return changed, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	return changed, errors.Join(s.stopPlan(ctx, ls, accountID, plan, mode, subID), s.endUnfinishedPurchase(ctx, ls, accountID, plan))
+}
+
 func (s *Service) endUnfinishedPurchase(ctx context.Context, ls renewalLockStore, accountID, plan string) error {
 	if plan != billing.RenewalLockPlanUnlimited {
 		return nil // the ledger knows a Pass only once it is paid
@@ -171,13 +200,24 @@ func (s *Service) endUnfinishedPurchase(ctx context.Context, ls renewalLockStore
 	if err != nil || !found || sub.Status != "incomplete" {
 		return err
 	}
-	return s.endUnlimitedCard(ctx, accountID)
+	return s.endUnlimitedCard(ctx, accountID, stillRefusedCheck(ls, accountID, plan))
+}
+
+func stillRefusedCheck(ls renewalLockStore, accountID, plan string) func(context.Context, string) (bool, error) {
+	return func(ctx context.Context, subID string) (bool, error) {
+		err := ls.PlanRenewalAllowed(ctx, accountID, plan, subID)
+		if _, _, refused := billing.PlanRefusal(err); refused {
+			return true, nil
+		}
+		return false, err
+	}
 }
 
 // endUnlimitedCard ends the account's Unlimited subscription and voids its open
 // invoices. Until both are done the ledger shows it live, so a repeated call
-// finds it again.
-func (s *Service) endUnlimitedCard(ctx context.Context, accountID string) error {
+// finds it again. When stillStopped is non-nil, it is checked after acquiring
+// the account lock and before calling Stripe.
+func (s *Service) endUnlimitedCard(ctx context.Context, accountID string, stillStopped func(context.Context, string) (bool, error)) error {
 	us, sub, unlock, err := s.lockUnlimitedRenewal(ctx, accountID)
 	if errors.Is(err, ErrUnlimitedNoSubscription) {
 		return nil // it ended in the meantime
@@ -186,6 +226,12 @@ func (s *Service) endUnlimitedCard(ctx context.Context, accountID string) error 
 		return err
 	}
 	defer unlock()
+	if stillStopped != nil {
+		ok, err := stillStopped(ctx, sub.StripeSubscriptionID)
+		if err != nil || !ok {
+			return err
+		}
+	}
 	st, err := s.stripeClient.RetrieveSubscription(ctx, sub.StripeSubscriptionID)
 	if err != nil {
 		return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
@@ -195,23 +241,33 @@ func (s *Service) endUnlimitedCard(ctx context.Context, accountID string) error 
 
 // stopPlan turns the plan's renewal off, or ends the plan. It can be repeated.
 //
-// Stops of one account may overlap (operator, webhook, retry). Unlimited ones
-// wait for each other in lockUnlimitedRenewal, and each step can be repeated:
-// Stripe keeps the state it is in, an ended subscription is not ended again, and
-// a second RevokeUnlimited finds no period (ErrUnlimitedNotActive).
+// Stops of one account may overlap (operator, webhook, retry). Every path
+// re-checks that the matching lock is still active right before mutating
+// Stripe or revoking, so a stale retry never cancels or revokes a plan after
+// an unban or unlock. Unlimited ones wait for each other in
+// lockUnlimitedRenewal, and each step can be repeated.
 func (s *Service) stopPlan(ctx context.Context, ls renewalLockStore, accountID, plan, mode, subID string) error {
 	now := mode == billing.RenewalLockModeNow
+	stillStopped := stillRefusedCheck(ls, accountID, plan)
+	if now {
+		stillStopped = func(ctx context.Context, _ string) (bool, error) {
+			return ls.PlanEndedAtOnce(ctx, accountID, plan)
+		}
+	}
 	switch {
 	case plan == billing.RenewalLockPlanPass:
 		if subID == "" {
 			return nil
 		}
-		return s.stopPass(ctx, subID, now)
+		return s.stopPass(ctx, accountID, subID, now, stillStopped)
 	case now:
 		// Stripe first: after the ledger ended the plan, a repeated call would
 		// no longer find the subscription.
 		// Without card plans here, a period paid from balance still ends.
-		if err := s.endUnlimitedCard(ctx, accountID); err != nil && (subID != "" || !errors.Is(err, ErrUnlimitedCardUnavailable)) {
+		if err := s.endUnlimitedCard(ctx, accountID, stillStopped); err != nil && (subID != "" || !errors.Is(err, ErrUnlimitedCardUnavailable)) {
+			return err
+		}
+		if ok, err := stillStopped(ctx, subID); err != nil || !ok {
 			return err
 		}
 		_, err := ls.RevokeUnlimited(ctx, billing.RevokeUnlimitedInput{AccountID: accountID, Reason: billing.UnlimitedRevokeReasonOperatorAbuse}, s.now().UTC())
@@ -222,7 +278,7 @@ func (s *Service) stopPlan(ctx context.Context, ls renewalLockStore, accountID, 
 	case subID == "":
 		return nil // a period paid from balance does not renew by itself
 	}
-	err := s.cancelUnlimitedRenewal(ctx, accountID, renewalLockEventOp)
+	err := s.cancelUnlimitedRenewal(ctx, accountID, renewalLockEventOp, stillStopped)
 	if errors.Is(err, ErrUnlimitedNoSubscription) {
 		err = nil // it ended in the meantime
 	}
@@ -232,14 +288,23 @@ func (s *Service) stopPlan(ctx context.Context, ls renewalLockStore, accountID, 
 // stopPass turns off the renewal of a Pass. It ends the Pass at once when atOnce
 // is set or its current period is unpaid: Stripe would keep retrying that
 // payment.
-func (s *Service) stopPass(ctx context.Context, subID string, atOnce bool) error {
+func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce bool, stillStopped func(context.Context, string) (bool, error)) error {
 	ps, _, ok := s.passCard()
 	if !ok {
 		return ErrPassCardUnavailable
 	}
+	if stillStopped != nil {
+		active, err := stillStopped(ctx, subID)
+		if err != nil || !active {
+			return err
+		}
+	}
 	st, err := s.stripeClient.RetrieveSubscription(ctx, subID)
 	if err != nil {
 		return fmt.Errorf("%w: retrieve pass subscription: %v", ErrStripeUpstream, err)
+	}
+	if acct, _, ok := passSubscriptionAccount(st); !ok || acct != accountID {
+		return fmt.Errorf("prepaid: pass subscription %s does not belong to account %s", subID, accountID)
 	}
 	if !atOnce && !unlimitedCancelNowStatus(st.Status) {
 		// Stripe charges a renewal about an hour after the period began.
@@ -284,10 +349,15 @@ func (s *Service) startPlanStopRetry(ctx context.Context) {
 	}()
 }
 
-func (s *Service) retryPlanStops(ctx context.Context, ls renewalLockStore) {
-	ctx, cancel := context.WithTimeout(ctx, planStopPassCap)
+func (s *Service) retryPlanStops(parentCtx context.Context, ls renewalLockStore) {
+	ctx, cancel := context.WithTimeout(parentCtx, planStopPassCap)
 	defer cancel()
-	list, err := ls.UnfinishedPlanStops(ctx, planStopRetryBatch, s.now().UTC())
+	now := s.now().UTC()
+	list, err := ls.UnfinishedPlanStopsAfter(ctx, s.planStopsCursor, planStopRetryBatch, now)
+	if err == nil && len(list) == 0 && s.planStopsCursor.AccountID != "" {
+		s.planStopsCursor = billing.UnfinishedPlanStop{}
+		list, err = ls.UnfinishedPlanStopsAfter(ctx, s.planStopsCursor, planStopRetryBatch, now)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("unfinished plan stops lookup failed")
@@ -295,22 +365,16 @@ func (s *Service) retryPlanStops(ctx context.Context, ls renewalLockStore) {
 		}
 		return
 	}
-	// A banned account's plan is listed for "now" and for "period_end"; "now"
-	// does both. The order changes, so slow stops do not keep others waiting.
-	now := map[string]bool{}
-	for _, u := range list {
-		if u.Mode == billing.RenewalLockModeNow {
-			now[u.AccountID+"/"+u.Plan] = true
-		}
-	}
-	rand.Shuffle(len(list), func(i, j int) { list[i], list[j] = list[j], list[i] })
 	for _, u := range list {
 		if ctx.Err() != nil {
+			if parentCtx.Err() == nil {
+				s.planStopsRetryAt = s.now().Add(planStopRetryShort)
+			}
 			return
 		}
-		if u.Mode != billing.RenewalLockModeNow && now[u.AccountID+"/"+u.Plan] {
-			continue
-		}
+		// Advance cursor past u before the call so even a slow stop that eats
+		// the rest of the pass budget does not pin the next pass on u.
+		s.planStopsCursor = u
 		callCtx, done := context.WithTimeout(ctx, planStopCap)
 		err := s.stopPlan(callCtx, ls, u.AccountID, u.Plan, u.Mode, u.StripeSubscriptionID)
 		done()
@@ -319,6 +383,9 @@ func (s *Service) retryPlanStops(ctx context.Context, ls renewalLockStore) {
 			event = s.cfg.Logger.Warn().Err(err)
 		}
 		event.Str("account_id", u.AccountID).Str("plan", u.Plan).Str("mode", u.Mode).Str("subscription_id", u.StripeSubscriptionID).Msg("repeated an unfinished plan stop")
+	}
+	if len(list) < planStopRetryBatch {
+		s.planStopsCursor = billing.UnfinishedPlanStop{}
 	}
 }
 

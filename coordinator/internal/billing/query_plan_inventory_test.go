@@ -204,9 +204,9 @@ SELECT id, account_scope, request_id, attempt_n, provider_id,
 			sql: `
 DELETE FROM settlement_route_snapshot_journal
  WHERE id = ? AND route_snapshot_digest = ? AND mirrored_at_utc IS NOT NULL`, want: []string{"INTEGER PRIMARY KEY"}},
-		// --- periodic: repeated plan stops (renewal_locks.go); s is the list of active bans and locks ---
-		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s"},
-			want: []string{"l USING INDEX idx_plan_renewal_locks_active", "idx_unlimited_subscriptions_account (account_id=?)", "idx_pass_subscriptions_account (account_id=?"}},
+		// --- periodic: repeated plan stops (renewal_locks.go); s and u are derived UNION subqueries of active bans and locks ---
+		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s", "u"},
+			want: []string{"l USING INDEX idx_plan_renewal_locks_active", "idx_unlimited_subscriptions_account (account_id=?)", "idx_pass_subscriptions_account (account_id=?)", "idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},
 		// --- periodic: evidence retention and ledger rollup ---
 		{name: "retention candidates", class: "periodic", src: "evidence_retention.go",
 			sql:  `SELECT lrc.id, lrc.request_id, lrc.ts_utc, EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = lrc.id), COALESCE(h.credit_id <= ?, 0), COALESCE(h.reason, '') FROM ledger_request_credits lrc LEFT JOIN settlement_evidence_retention_holds h ON h.request_id = lrc.request_id WHERE lrc.id > ? ORDER BY lrc.id LIMIT ?`,

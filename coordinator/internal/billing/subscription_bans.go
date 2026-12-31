@@ -107,9 +107,17 @@ type PlanLock struct{ Plan, Mode, StripeSubscriptionID string }
 // ban that forgot how its plans end. It is a no-op (changed=false) when all of
 // it is there already. It changes nothing in Stripe.
 func (s *Store) BanSubscriptions(ctx context.Context, accountID, note string, now time.Time, locks ...PlanLock) (changed bool, err error) {
+	_, changed, err = s.BanSubscriptionsWithID(ctx, accountID, note, now, locks...)
+	return changed, err
+}
+
+// BanSubscriptionsWithID is BanSubscriptions and also returns the active ban's
+// id, so callers that inspect plans again after the transaction only lock them
+// while that exact ban is still active.
+func (s *Store) BanSubscriptionsWithID(ctx context.Context, accountID, note string, now time.Time, locks ...PlanLock) (banID int64, changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {
-		return false, ErrPlanInvalidInput
+		return 0, false, ErrPlanInvalidInput
 	}
 	at := now.UTC().Format(time.RFC3339Nano)
 	var rows int64
@@ -128,6 +136,9 @@ INSERT INTO subscription_bans (account_id, note, banned_at_utc) VALUES (?, ?, ?)
 ON CONFLICT DO NOTHING`, accountID, note, at); err != nil {
 			return err
 		}
+		if err := conn.QueryRowContext(ctx, activeBanIDSQL, accountID).Scan(&banID); err != nil {
+			return fmt.Errorf("subscription ban: read active id: %w", err)
+		}
 		for _, l := range locks {
 			if err := write(insertRenewalLockSQL, accountID, l.Plan, RenewalLockSourceOperator, l.Mode, l.StripeSubscriptionID, note, at); err != nil {
 				return err
@@ -135,7 +146,7 @@ ON CONFLICT DO NOTHING`, accountID, note, at); err != nil {
 		}
 		return nil
 	})
-	return rows > 0 && err == nil, err
+	return banID, rows > 0 && err == nil, err
 }
 
 // UnbanSubscriptions lifts the active ban and the plan locks that came with it.

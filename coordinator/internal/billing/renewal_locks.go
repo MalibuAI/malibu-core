@@ -205,6 +205,16 @@ func planEndedAtOnceQ(ctx context.Context, q allowanceDB, accountID, plan string
 	return err
 }
 
+// PlanEndedAtOnce reports whether plan has an active operator "now" lock.
+func (s *Store) PlanEndedAtOnce(ctx context.Context, accountID, plan string) (bool, error) {
+	return hasRow(ctx, s.db, "renewal lock", planEndedAtOnceSQL, strings.TrimSpace(accountID), plan)
+}
+
+// UnlimitedRevocationEnabled reports whether Unlimited revocations are enabled.
+func (s *Store) UnlimitedRevocationEnabled() bool {
+	return s.unlimitedPlanConfig().RevocationEnabled
+}
+
 // planLockFlagsQ returns the two flags of a customer's plan summary: the plan
 // does not renew or cannot be bought, and the account can have no plan at all.
 func planLockFlagsQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) (locked, unavailable bool, err error) {
@@ -225,6 +235,12 @@ INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscript
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE ?3 WHEN 'operator' THEN COALESCE((` + activeBanIDSQL + `), 0) ELSE 0 END)
 ON CONFLICT DO NOTHING`
 
+const insertRenewalLockForBanSQL = `
+INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, ban_id)
+SELECT ?1, ?2, 'operator', ?3, ?4, ?5, ?6, ?7
+ WHERE EXISTS (SELECT 1 FROM subscription_bans WHERE id = ?7 AND account_id = ?1 AND released_at_utc = '')
+   AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks WHERE released_at_utc = '' AND source = 'operator' AND account_id = ?1 AND plan = ?2 AND mode = ?3)`
+
 // LockPlanRenewal records that the plan is not renewed. It is a no-op
 // (changed=false) when the same source already locked it in this mode. An
 // operator lock recorded while the account is banned belongs to that ban. It
@@ -236,6 +252,36 @@ func (s *Store) LockPlanRenewal(ctx context.Context, accountID, plan, source, mo
 		return false, ErrPlanInvalidInput
 	}
 	return s.changeRenewalLock(ctx, insertRenewalLockSQL, accountID, plan, source, mode, subID, note, now.UTC().Format(time.RFC3339Nano))
+}
+
+// LockPlanRenewalForBan records an operator lock for banID only while that
+// exact ban is still active. locked reports whether the ban is still active and
+// an operator lock for (accountID, plan, mode) is now in place (either inserted
+// here or already active). It never creates an orphan ban_id=0 lock after a
+// concurrent unban.
+func (s *Store) LockPlanRenewalForBan(ctx context.Context, accountID, plan, mode, subID, note string, banID int64, now time.Time) (locked, changed bool, err error) {
+	accountID, subID, note = strings.TrimSpace(accountID), strings.TrimSpace(subID), strings.TrimSpace(note)
+	if accountID == "" || !ValidRenewalLockPlan(plan) || !validAccountFreezeNote(note) || (mode != RenewalLockModePeriodEnd && mode != RenewalLockModeNow) || banID <= 0 {
+		return false, false, ErrPlanInvalidInput
+	}
+	at := now.UTC().Format(time.RFC3339Nano)
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		active, err := hasRow(ctx, conn, "subscription ban", `SELECT EXISTS(SELECT 1 FROM subscription_bans WHERE id = ? AND account_id = ? AND released_at_utc = '')`, banID, accountID)
+		if err != nil || !active {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, insertRenewalLockForBanSQL, accountID, plan, mode, subID, note, at, banID)
+		if err != nil {
+			return fmt.Errorf("renewal lock: change for ban: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		locked, changed = true, n > 0
+		return nil
+	})
+	return locked, changed, err
 }
 
 // UnlockPlanRenewal releases every active lock of the plan. Renewal stays off
@@ -464,36 +510,52 @@ type UnfinishedPlanStop struct {
 	AccountID, Plan, Mode, StripeSubscriptionID string
 }
 
-// unfinishedPlanStopsSQL: an incomplete subscription is left to its own
-// webhook, and a period granted after the lock is an operator's decision. An
-// unpaid subscription is unfinished even with renewal off: Stripe still retries
-// its payment. The join order and the index are fixed, so that only active bans
-// and locks are read, not every subscription. ?1 is now in ms; ?2 limits the
-// whole list.
+// unfinishedPlanStopsSQL: period_end arms leave an incomplete subscription to
+// its own webhook, while mode "now" ends every live subscription (including
+// incomplete) and omits periods granted after the lock. A period_end arm skips
+// plans already covered by an active "now" lock so one account cannot consume
+// two batch slots. An unpaid subscription is unfinished even with renewal off:
+// Stripe still retries its payment. The join order and the index are fixed, so
+// that only active bans and locks are read, not every subscription. ?1 is now
+// in ms; ?2 limits the whole list; ?3..?6 are the exclusive cursor tuple from
+// the previous pass (empty ?3 starts from the beginning).
 const unfinishedPlanStopsSQL = `
-SELECT l.account_id, l.plan, 'now', COALESCE(u.stripe_subscription_id, p.stripe_subscription_id, '')
+SELECT account_id, plan, mode, stripe_subscription_id FROM (
+SELECT l.account_id AS account_id, l.plan AS plan, 'now' AS mode, COALESCE(u.stripe_subscription_id, p.stripe_subscription_id, '') AS stripe_subscription_id
   FROM plan_renewal_locks l INDEXED BY idx_plan_renewal_locks_active
   LEFT JOIN unlimited_subscriptions u ON l.plan = 'unlimited' AND u.account_id = l.account_id AND u.status IN (` + unlimitedLiveStatusSQL + `)
-  LEFT JOIN pass_subscriptions p ON l.plan = 'pass' AND p.stripe_subscription_id = l.stripe_subscription_id AND p.status IN (` + passLiveStatusSQL + `)
+  LEFT JOIN pass_subscriptions p ON l.plan = 'pass' AND p.account_id = l.account_id AND p.status IN (` + passLiveStatusSQL + `)
  WHERE l.released_at_utc = '' AND l.mode = 'now'
    AND (u.id IS NOT NULL OR p.id IS NOT NULL OR (l.plan = 'unlimited' AND EXISTS (SELECT 1 FROM plan_fee_charges
-        WHERE plan_fee_charges.account_id = l.account_id AND tier = 'unlimited' AND period_end_ms > ?1 AND created_at_utc <= l.locked_at_utc AND ` + unrevokedFeeSQL + `)))
+        WHERE plan_fee_charges.account_id = l.account_id AND tier = 'unlimited' AND period_end_ms > ?1 AND julianday(created_at_utc) <= julianday(l.locked_at_utc) AND ` + unrevokedFeeSQL + `)))
 UNION
-SELECT u.account_id, 'unlimited', 'period_end', u.stripe_subscription_id
+SELECT u.account_id AS account_id, 'unlimited' AS plan, 'period_end' AS mode, u.stripe_subscription_id AS stripe_subscription_id
   FROM (SELECT account_id FROM subscription_bans WHERE released_at_utc = ''
         UNION SELECT account_id FROM plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active WHERE released_at_utc = '' AND plan = 'unlimited' AND mode = 'period_end') s
   CROSS JOIN unlimited_subscriptions u ON u.account_id = s.account_id AND (u.status IN ('past_due','unpaid','paused') OR (u.status IN ('trialing','active') AND u.cancel_at_period_end = 0))
+ WHERE NOT EXISTS (SELECT 1 FROM plan_renewal_locks n WHERE n.account_id = u.account_id AND n.plan = 'unlimited' AND n.mode = 'now' AND n.source = 'operator' AND n.released_at_utc = '')
 UNION
-SELECT p.account_id, 'pass', 'period_end', p.stripe_subscription_id
+SELECT p.account_id AS account_id, 'pass' AS plan, 'period_end' AS mode, p.stripe_subscription_id AS stripe_subscription_id
   FROM (SELECT account_id, '' AS sub FROM subscription_bans WHERE released_at_utc = ''
         UNION SELECT account_id, CASE source WHEN 'automatic' THEN stripe_subscription_id ELSE '' END FROM plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active WHERE released_at_utc = '' AND plan = 'pass' AND mode = 'period_end') s
   CROSS JOIN pass_subscriptions p ON p.account_id = s.account_id AND s.sub IN ('', p.stripe_subscription_id) AND p.status IN (` + passLiveStatusSQL + `) AND (p.status <> 'active' OR p.cancel_at_period_end = 0)
+ WHERE NOT EXISTS (SELECT 1 FROM plan_renewal_locks n WHERE n.account_id = p.account_id AND n.plan = 'pass' AND n.mode = 'now' AND n.source = 'operator' AND n.released_at_utc = '')
+) u
+ WHERE (?3 = '' OR (u.account_id, u.plan, u.mode, u.stripe_subscription_id) > (?3, ?4, ?5, ?6))
+ ORDER BY u.account_id, u.plan, u.mode, u.stripe_subscription_id
  LIMIT ?2`
 
 // UnfinishedPlanStops lists the plans whose stop still has to be repeated,
 // because Stripe or the ledger failed.
 func (s *Store) UnfinishedPlanStops(ctx context.Context, limit int, now time.Time) ([]UnfinishedPlanStop, error) {
-	rows, err := s.db.QueryContext(ctx, unfinishedPlanStopsSQL, now.UTC().UnixMilli(), limit)
+	return s.UnfinishedPlanStopsAfter(ctx, UnfinishedPlanStop{}, limit, now)
+}
+
+// UnfinishedPlanStopsAfter lists unfinished plan stops strictly after the
+// cursor tuple in deterministic order, so stuck stops past limit cannot starve
+// later accounts.
+func (s *Store) UnfinishedPlanStopsAfter(ctx context.Context, after UnfinishedPlanStop, limit int, now time.Time) ([]UnfinishedPlanStop, error) {
+	rows, err := s.db.QueryContext(ctx, unfinishedPlanStopsSQL, now.UTC().UnixMilli(), limit, after.AccountID, after.Plan, after.Mode, after.StripeSubscriptionID)
 	if err != nil {
 		return nil, fmt.Errorf("renewal lock: unfinished: %w", err)
 	}

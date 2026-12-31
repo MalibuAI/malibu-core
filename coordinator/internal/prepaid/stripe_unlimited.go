@@ -558,17 +558,24 @@ func unlimitedCancelNowStatus(status string) bool {
 // open unpaid invoices are voided, so Stripe stops retrying them. Stripe's
 // status decides, not the ledger's, which may lag.
 func (s *Service) CancelUnlimited(ctx context.Context, accountID string) error {
-	return s.cancelUnlimitedRenewal(ctx, accountID, "cancel")
+	return s.cancelUnlimitedRenewal(ctx, accountID, "cancel", nil)
 }
 
 // cancelUnlimitedRenewal is CancelUnlimited with the name (op) of the change
-// in the subscription event log.
-func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op string) error {
+// in the subscription event log. When stillStopped is non-nil, it is checked
+// after acquiring the account lock and before calling Stripe.
+func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op string, stillStopped func(context.Context, string) (bool, error)) error {
 	us, sub, unlock, err := s.lockUnlimitedRenewal(ctx, accountID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if stillStopped != nil {
+		ok, err := stillStopped(ctx, sub.StripeSubscriptionID)
+		if err != nil || !ok {
+			return err
+		}
+	}
 	st, err := s.stripeClient.RetrieveSubscription(ctx, sub.StripeSubscriptionID)
 	if err != nil {
 		return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
@@ -611,8 +618,9 @@ func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op stri
 // subscription again and finishes the voiding.
 func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID, op string) error {
 	// The caller leaving must not stop the work between the cancel and the
-	// voiding.
-	ctx = context.WithoutCancel(ctx)
+	// voiding, within a bounded timeout so retries cannot stall indefinitely.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
+	defer cancel()
 	st, err := s.endUnlimitedSubscriptionNow(ctx, st)
 	if err != nil {
 		return err

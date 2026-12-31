@@ -697,3 +697,83 @@ func TestStoppedPlanIsNotChargedEarly(t *testing.T) {
 		}
 	}
 }
+
+// A retry pass started before an unban must not cancel or revoke the account's
+// subscription after the ban has been lifted.
+func TestStopPlanSkipsReleasedLock(t *testing.T) {
+	svc, store, fake, now, _ := startPaidRenewal(t, billing.UnlimitedModeMonthly)
+	ctx := context.Background()
+	const acct = "acct_r"
+	if _, err := store.BanSubscriptions(ctx, acct, "terms", *now, billing.PlanLock{Plan: "unlimited", Mode: billing.RenewalLockModeNow, StripeSubscriptionID: "sub_r"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UnbanSubscriptions(ctx, acct, "mistake", *now); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.stopPlan(ctx, store, acct, "unlimited", billing.RenewalLockModeNow, "sub_r"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.stopPlan(ctx, store, acct, "unlimited", billing.RenewalLockModePeriodEnd, "sub_r"); err != nil {
+		t.Fatal(err)
+	}
+	if fake.subs["sub_r"]["status"] != "active" || fake.subs["sub_r"]["cancel_at_period_end"] != false {
+		t.Fatalf("released lock mutated stripe: %+v", fake.subs["sub_r"])
+	}
+	if st := unlimitedActive(t, store, acct, *now); !st.Active {
+		t.Fatalf("released lock revoked period: %+v", st)
+	}
+}
+
+// BanSubscriptions("now") fails before committing or canceling Stripe when
+// unlimited_plan.revocation_enabled is false and Unlimited is running.
+func TestBanNowRefusedWhenRevocationDisabled(t *testing.T) {
+	svc, store, fake, now, _ := startPaidRenewal(t, billing.UnlimitedModeMonthly)
+	ctx := context.Background()
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled, cfg.WalletEnabled = true, false, true, true, true
+	store.SetUnlimitedPlanConfig(cfg)
+	if changed, err := svc.BanSubscriptions(ctx, "acct_r", billing.RenewalLockModeNow, "terms"); changed || !errors.Is(err, billing.ErrUnlimitedRevocationDisabled) {
+		t.Fatalf("expected ErrUnlimitedRevocationDisabled, got changed=%v err=%v", changed, err)
+	}
+	if fake.subs["sub_r"]["status"] != "active" {
+		t.Fatalf("stripe canceled despite revocation disabled: %+v", fake.subs["sub_r"])
+	}
+	if st, err := store.RenewalLockStatusFor(ctx, "acct_r", *now); err != nil || st.SubscriptionsBanned || len(st.Locks) != 0 {
+		t.Fatalf("ban/lock committed despite refusal: %+v %v", st, err)
+	}
+}
+
+// LockPlanRenewal with ban=true still bans the account when the named plan is
+// already locked and no longer running.
+func TestLockPlanRenewalBanStillBansWhenPlanLocked(t *testing.T) {
+	svc, store, _, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	const acct = "acct_b"
+	if _, err := store.LockPlanRenewal(ctx, acct, "unlimited", billing.RenewalLockSourceOperator, billing.RenewalLockModePeriodEnd, "", "terms", *now); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := svc.LockPlanRenewal(ctx, acct, "unlimited", "terms", true); err != nil || !changed {
+		t.Fatalf("expected ban to be recorded: changed=%v err=%v", changed, err)
+	}
+	if st, err := store.RenewalLockStatusFor(ctx, acct, *now); err != nil || !st.SubscriptionsBanned {
+		t.Fatalf("expected account banned: %+v %v", st, err)
+	}
+}
+
+// stopPass refuses to act on a subscription belonging to a different account.
+func TestStopPassRejectsAccountMismatch(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	enablePassForTest(store)
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_p", "acct_other", "", "active", 1, *now, end)
+	fake.mu.Lock()
+	fake.subs["sub_p"]["metadata"] = map[string]any{"account_id": "acct_other", "malibu_product": "pass", "pass_tier": "pass"}
+	fake.mu.Unlock()
+	if err := svc.stopPass(ctx, "acct_victim", "sub_p", true, nil); err == nil {
+		t.Fatal("expected account mismatch error")
+	}
+	if fake.subs["sub_p"]["status"] != "active" {
+		t.Fatalf("other account subscription mutated: %+v", fake.subs["sub_p"])
+	}
+}

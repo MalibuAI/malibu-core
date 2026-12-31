@@ -1481,12 +1481,14 @@ UPDATE affiliate_ledger
 		if err != nil {
 			return fmt.Errorf("affiliate: mature commissions: %w", err)
 		}
-		n, _ := res.RowsAffected()
-		unlimited, err := settleAffiliateCommissionsTx(ctx, conn, s.AffiliateConfig(), now.UTC())
-		matured = n + unlimited
-		return err
+		matured, _ = res.RowsAffected()
+		return nil
 	})
-	return matured, err
+	if err != nil {
+		return 0, err
+	}
+	n, err := s.settleAffiliateCommissions(ctx, s.AffiliateConfig(), now.UTC())
+	return matured + n, err
 }
 
 type affiliateLedgerAlloc struct {

@@ -41,7 +41,9 @@ const (
 	// affiliateBatchRows bounds each step of one settlement run.
 	affiliateBatchRows = 500
 	// affiliateDecideRows is smaller: each decision or debt runs several statements.
-	affiliateDecideRows  = 50
+	affiliateDecideRows = 50
+	// A fee skipped here never needs another look: AttributeReferral refuses an
+	// account that already has a paid plan fee, so no referral follows its fee.
 	affiliateChargesFrom = `
   FROM (SELECT * FROM plan_fee_charges WHERE id > ?1 ORDER BY id LIMIT ?2) p
   JOIN affiliate_attributions aa ON aa.referred_account_id = p.account_id

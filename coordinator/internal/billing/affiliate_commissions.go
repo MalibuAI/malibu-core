@@ -94,23 +94,29 @@ type AffiliateCommissionEntry struct {
 	MatureAtUTC       string `json:"mature_at_utc"`
 }
 
-// settleAffiliateCommissionsTx reverses, settles new purchases, matures and
-// collects, in that order, so a debt is taken from commission as
-// soon as it becomes available. It runs every few seconds under the write lock,
-// so each step works through a bounded batch.
-func settleAffiliateCommissionsTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, now time.Time) (int64, error) {
-	if err := reverseAffiliateCommissionsTx(ctx, conn, now); err != nil {
-		return 0, err
+// settleAffiliateCommissions reverses, settles new purchases, matures and
+// collects, in that order. It runs every few seconds, so each step is a bounded
+// batch in its own short transaction. A conversion in between is safe: it checks
+// returns and debts of its referrer itself.
+func (s *Store) settleAffiliateCommissions(ctx context.Context, cfg config.AffiliateConfig, now time.Time) (matured int64, err error) {
+	for _, step := range []func(conn *sql.Conn) error{
+		func(conn *sql.Conn) error { return reverseAffiliateCommissionsTx(ctx, conn, now) },
+		func(conn *sql.Conn) error { return runAffiliateQueueTx(ctx, conn, cfg, now) },
+		func(conn *sql.Conn) error {
+			res, err := conn.ExecContext(ctx, affiliateMatureSQL, now.Format(unlimTSFmt), affiliateBatchRows)
+			if err != nil {
+				return fmt.Errorf("affiliate commission: mature: %w", err)
+			}
+			matured, _ = res.RowsAffected()
+			return nil
+		},
+		func(conn *sql.Conn) error { return collectAffiliateDebtTx(ctx, conn, "", now) },
+	} {
+		if err := s.withImmediateTx(ctx, step); err != nil {
+			return matured, err
+		}
 	}
-	if err := runAffiliateQueueTx(ctx, conn, cfg, now); err != nil {
-		return 0, err
-	}
-	res, err := conn.ExecContext(ctx, affiliateMatureSQL, now.Format(unlimTSFmt), affiliateBatchRows)
-	if err != nil {
-		return 0, fmt.Errorf("affiliate commission: mature: %w", err)
-	}
-	matured, _ := res.RowsAffected()
-	return matured, collectAffiliateDebtTx(ctx, conn, "", now)
+	return matured, nil
 }
 
 const affiliateMatureSQL = `

@@ -382,7 +382,7 @@ UPDATE affiliate_commission_ledger
 			sql: `
 SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1 ORDER BY id LIMIT ?2)`, want: []string{"INTEGER PRIMARY KEY (rowid>?)"}, allowScan: []string{"(subquery-2)", "(subquery-1)"}},
 		{name: "affiliate first payment", class: "periodic", src: "affiliate_commissions.go",
-			srcText: "`\nSELECT COALESCE(MIN(p.period_start_ms), 0) FROM plan_fee_charges p\n WHERE p.account_id = ? AND p.funding <> 'operator_grant'\n   AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE `+unlimitedTrialInvoiceMatchSQL+`)`", want: []string{"(account_id=?)"}},
+			srcText: "`\nSELECT COALESCE(MIN(p.period_start_ms), 0) FROM plan_fee_charges p\n WHERE p.account_id = ? AND p.funding <> 'operator_grant'\n   AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE `+unlimitedTrialInvoiceMatchSQL+`)`", want: []string{"idx_plan_fee_charges_account_end"}},
 		{name: "affiliate available rows", class: "periodic", src: "affiliate.go",
 			sql: `
 SELECT 'affiliate_ledger' AS src, id, commission_credits, settled_credits, referred_account_id

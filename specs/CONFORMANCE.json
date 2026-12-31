@@ -17185,7 +17185,7 @@
         "coordinator/internal/billing/affiliate.go:AttributeReferral",
         "coordinator/internal/billing/affiliate.go:accrueAffiliateCommissionTx",
         "coordinator/internal/billing/affiliate.go:MatureAffiliateCommissions",
-        "coordinator/internal/billing/affiliate_commissions.go:settleAffiliateCommissionsTx",
+        "coordinator/internal/billing/affiliate_commissions.go:settleAffiliateCommissions",
         "coordinator/internal/billing/affiliate_commissions.go:returnCardSpendCommissionTx",
         "coordinator/internal/billing/affiliate_queue.go:runAffiliateQueueTx",
         "gateway/internal/router/affiliate.go:handlePublicAffiliateClick"

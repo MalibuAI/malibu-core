@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ var testNonce = "0x" + strings.Repeat("ab", 32)
 
 type fakeChain struct {
 	head     uint64
+	maxRange uint64 // largest log range the endpoint accepts; 0 means any
 	block    uint64
 	receipts map[string]*payout.Receipt
 }
@@ -40,6 +42,9 @@ func (c *fakeChain) TransactionReceipt(_ context.Context, hash string) (*payout.
 }
 
 func (c *fakeChain) LogTransactions(_ context.Context, _ string, topics []string, from, to uint64) ([]string, error) {
+	if c.maxRange > 0 && to-from+1 > c.maxRange {
+		return nil, errors.New("block range too large")
+	}
 	var out []string
 	for hash, r := range c.receipts {
 		if c.block >= from && c.block <= to && r.Logs[0].Topics[2] == topics[2] {
@@ -264,6 +269,7 @@ func TestTopUpCreditsAPaymentMinedLate(t *testing.T) {
 		c.head = start + 2_900
 	}
 	h.service.tick(context.Background())
+	h.second.maxRange = 700 // an endpoint with a small range limit still answers
 	h.pay(start+2_950, start+3_000)
 	h.service.tick(context.Background())
 	if b := balanceOf(t, h, "acct"); b["available"] != "5.000000" {

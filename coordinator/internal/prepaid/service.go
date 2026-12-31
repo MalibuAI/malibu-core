@@ -187,7 +187,8 @@ type Service struct {
 	baseHDTickBudget        time.Duration
 	baseHDLookupTimeout     time.Duration
 	// Failed lookups in a row per account, for the newest and the older blocks.
-	// Only the reconcile worker uses them.
+	// Only the reconcile worker's own goroutine reads or writes them: the
+	// parallel lookups never do, so they need no lock.
 	baseHDHeadStrikes          map[string]int
 	baseHDCatchUpStrikes       map[string]int
 	tronHD                     *TronHDKey

@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.5
+**Version:** 0.3.6
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -337,7 +337,7 @@ shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
     or non-`base_hd` deposits excluding Stripe) is still matched against `tx:base_hd:%`
     payers alongside GitHub identity checks and capped non-withdrawable
     first-deposit promo bonuses.
-  - Bounded background reconciliation (`reconcileBaseHDDeposits`, 24h watch
+  - Bounded background reconciliation (v0.3.6; `reconcileBaseHDDeposits`, 24h watch
     window, 100 addresses/tick, 2s per-address settlement timeout) verifies `chain_id == 8453`
     and looks up transfers for up to 50 watched addresses together (`TransferLogsTo`, one
     `eth_getLogs` per endpoint and range). Each tick first covers the newest 5,000 blocks

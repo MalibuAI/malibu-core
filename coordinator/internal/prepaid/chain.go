@@ -75,7 +75,7 @@ func findPaymentOn(ctx context.Context, rpc chain, p billing.PrepaidPayment) (tx
 	// The authorization did not exist on chain at FromBlock, so an older
 	// payment can never be claimed here.
 	from, to := p.FromBlock+1, min(head-confirmations, p.FromBlock+paymentBlocks)
-	hashes, err := rpc.LogTransactions(ctx, payout.USDCContractAddressBase,
+	hashes, err := logTransactionsSplit(ctx, rpc,
 		[]string{authorizationUsedTopic, addressTopic(p.Payer), p.Nonce}, from, to)
 	if err != nil {
 		return "", false, err
@@ -94,6 +94,22 @@ func findPaymentOn(ctx context.Context, rpc chain, p billing.PrepaidPayment) (tx
 		// The nonce is spent on something else.
 	}
 	return "", len(hashes) > 0 || to == p.FromBlock+paymentBlocks, nil
+}
+
+// logTransactionsSplit covers the whole range of USDC logs, in halves when the
+// endpoint says the range is too large.
+func logTransactionsSplit(ctx context.Context, rpc chain, topics []string, from, to uint64) ([]string, error) {
+	hashes, err := rpc.LogTransactions(ctx, payout.USDCContractAddressBase, topics, from, to)
+	if err == nil || from >= to || ctx.Err() != nil || !isBaseLogRangeLimitError(err) {
+		return hashes, err
+	}
+	mid := from + (to-from)/2
+	older, err := logTransactionsSplit(ctx, rpc, topics, from, mid)
+	if err != nil {
+		return nil, err
+	}
+	newer, err := logTransactionsSplit(ctx, rpc, topics, mid+1, to)
+	return append(older, newer...), err
 }
 
 func checkBaseRPCHeads(ctx context.Context, rpcs []chain) (lowest, highest uint64, err error) {

@@ -759,7 +759,8 @@ UPDATE prepaid_stripe_auto_recharge
 // recorded in clawback_owed_credits and disables auto-recharge. When the refund
 // exceeds unspent balance, live Unlimited Plan periods are revoked first and
 // the unused value of their fees restored, so the refund is taken from them
-// (unlimited_plan.revocation_enabled).
+// (unlimited_plan.revocation_enabled). A refund of a one-time Unlimited payment
+// instead ends the period it bought: see refundPaidUnlimitedPeriodTx.
 func (s *Store) ApplyStripeRefund(ctx context.Context, eventID, paymentIntentID string, cumulativeRefundedCredits int64, now time.Time) (bool, error) {
 	eventID = strings.TrimSpace(eventID)
 	paymentIntentID = strings.TrimSpace(paymentIntentID)
@@ -830,6 +831,14 @@ UPDATE prepaid_stripe_payments
 		}
 		newDeferred := max(prevDeferred+refundInc-delta, 0)
 
+		// A refund of the payment that bought an Unlimited period is settled
+		// against that period's fee; only the rest reaches the balance.
+		settled, err := refundPaidUnlimitedPeriodTx(ctx, conn, s.unlimitedPlanConfig().RevocationEnabled, accountID, paymentIntentID, capped, delta, alreadyCollectedByRefund, now)
+		if err != nil {
+			return err
+		}
+		delta -= settled
+
 		bal, err := prepaidBalance(ctx, conn, accountID)
 		if err != nil {
 			return err
@@ -886,6 +895,82 @@ UPDATE prepaid_stripe_auto_recharge
 		return nil
 	})
 	return alreadyProcessed, err
+}
+
+// refundPaidUnlimitedPeriodTx settles a refund of a one-time Unlimited payment
+// (key stripe-period:<payment_intent>) against the fee of the period it bought
+// and returns how much of delta needs no further collection.
+//
+// While that period is live, the refund ends it and restores exactly the part
+// of its fee refunded so far (refunded, cumulative; earlier steps were taken
+// from the balance), and the caller deducts delta: what was not refunded is the
+// customer's payment for the usage, so it neither comes back as balance nor is
+// owed. Balance-funded periods bought after it end too, with their unused value
+// restored; earlier ones stay. Once the period is over (its time ran out, or it
+// was revoked for any reason), a refund takes the value restored then first;
+// only what goes past it gives up the kept fee, so the result does not depend
+// on the number of steps and other balance never pays for the fee. With
+// revocation disabled a live period cannot end, so the caller collects the
+// refund from the balance as for any deposit.
+func refundPaidUnlimitedPeriodTx(ctx context.Context, conn *sql.Conn, revocationEnabled bool, accountID, paymentIntentID string, refunded, delta, alreadyCollected int64, now time.Time) (int64, error) {
+	var ownID, price, startMs, endMs, restored int64
+	var reason string
+	err := conn.QueryRowContext(ctx, `
+SELECT c.id, c.price_credits, c.period_start_ms, c.period_end_ms, COALESCE(r.reason, ''), COALESCE(r.restore_credits, 0)
+  FROM plan_fee_charges c LEFT JOIN plan_fee_revocations r ON r.charge_id = c.id
+ WHERE c.account_id = ? AND c.idempotency_key = ?`, accountID, unlimitedPaymentKeyPrefix+paymentIntentID).
+		Scan(&ownID, &price, &startMs, &endMs, &reason, &restored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("prepaid stripe: lookup refunded unlimited period: %w", err)
+	}
+	nowMs := now.UnixMilli()
+	if reason != "" || endMs <= nowMs {
+		return max(min(alreadyCollected+delta, price)-max(alreadyCollected, restored), 0), nil
+	}
+	if !revocationEnabled {
+		return 0, nil
+	}
+	rows, err := conn.QueryContext(ctx, `
+SELECT id, price_credits, period_start_ms, period_end_ms FROM plan_fee_charges
+ WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_start_ms >= ? AND `+unrevokedFeeSQL+`
+ ORDER BY period_start_ms DESC, id DESC`, accountID, UnlimitedFundingBalance, startMs)
+	if err != nil {
+		return 0, fmt.Errorf("prepaid stripe: list refunded unlimited periods: %w", err)
+	}
+	type ending struct{ id, restore int64 }
+	var ends []ending
+	for rows.Next() {
+		var id, p, from, to int64
+		if err := rows.Scan(&id, &p, &from, &to); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("prepaid stripe: scan refunded unlimited period: %w", err)
+		}
+		restore := unusedUnlimitedFee(p, from, to, nowMs)
+		if id == ownID {
+			restore = min(refunded, p)
+		}
+		ends = append(ends, ending{id, restore})
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, fmt.Errorf("prepaid stripe: iterate refunded unlimited periods: %w", err)
+	}
+	// For a first refund with no later period, the value restored here and the
+	// delta the caller deducts cancel out.
+	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedRevocation); err != nil {
+		return 0, fmt.Errorf("prepaid stripe: record billing compat floor: %w", err)
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	for _, e := range ends {
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)
+VALUES (?, ?, ?, ?, ?, '', ?)`, e.id, accountID, UnlimitedRevokeReasonStripeRefund, e.restore, UnlimitedRevokeActorStripeWebhook, stamp); err != nil {
+			return 0, fmt.Errorf("prepaid stripe: end refunded unlimited period: %w", err)
+		}
+	}
+	return 0, nil
 }
 
 // ApplyStripeDisputeCreated idempotently records an open dispute, applies a

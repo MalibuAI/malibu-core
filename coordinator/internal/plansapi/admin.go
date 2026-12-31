@@ -109,7 +109,7 @@ func (h *AdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, billing.ErrUnlimitedRestoreBlocked):
 			writeError(w, http.StatusConflict, "invalid_request_error", "restore_blocked", "Cannot restore credits while the account is frozen, has an open Stripe dispute or owes a clawback")
 		case errors.Is(err, billing.ErrUnlimitedUseStripeRefund):
-			writeError(w, http.StatusConflict, "invalid_request_error", "use_stripe_refund", "This account paid by card: refund the payment in Stripe (if the refund exceeds unspent balance the plan is revoked and the fee restored against it; otherwise revoke afterwards with restore_credits: true), or use reason operator_abuse")
+			writeError(w, http.StatusConflict, "invalid_request_error", "use_stripe_refund", "This account paid by card: refund the payment in Stripe (any refund of a one-time Unlimited payment ends the period it bought; a top-up refund ends the plan only when it exceeds unspent balance, otherwise revoke afterwards with restore_credits: true), or use reason operator_abuse")
 		case errors.Is(err, billing.ErrUnlimitedRevokeOrder):
 			writeError(w, http.StatusConflict, "invalid_request_error", "revoke_order", "Revoke the latest Unlimited period first")
 		case errors.Is(err, billing.ErrPlanIdempotencyConflict):

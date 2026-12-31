@@ -346,6 +346,10 @@ billing:
 #   stripe:
 #     topup_limit_24h_credits: 500000000
 #     topup_limit_30d_credits: 2000000000
+#   # A subscription ban also covers other accounts that share a card or a
+#   # sign-in with the banned one (SPEC-005 §2.1k item 12). Default false. Turn
+#   # this on before features.subscription_ban_matching_enabled in the gateway.
+#   subscription_ban_matching_enabled: false
 
 # SPEC-050 MALIBU stake allowance (#1062). Always on; the budget sets its size.
 # An account locks MALIBU its providers hold and gets a daily inference

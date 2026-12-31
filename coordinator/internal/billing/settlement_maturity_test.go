@@ -457,6 +457,7 @@ func downgradeMaturitySchema(t *testing.T, db *sql.DB) {
 		`DROP TABLE card_hold_reasons`,
 		`DROP TABLE card_hold_reminders`,
 		`DROP INDEX idx_prepaid_stripe_payments_card_lookup`,
+		`DROP INDEX idx_prepaid_stripe_payments_card_fp`,
 		`ALTER TABLE prepaid_stripe_payments DROP COLUMN card_lookup_method_id`,
 		`ALTER TABLE prepaid_stripe_payments DROP COLUMN card_lookup_tries`,
 		`ALTER TABLE prepaid_stripe_payments DROP COLUMN card_lookup_next_unix`,

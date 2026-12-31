@@ -22,7 +22,7 @@ type UnlimitedEndingPeriod struct {
 	PriceCredits int64  `json:"price_credits"`
 }
 
-// The last two conditions are a second copy of planRenewalAllowedQ
+// The last three conditions are a second copy of planRenewalAllowedQ
 // (renewal_locks.go) over many accounts: change both together.
 const unlimitedEndingPeriodsSQL = `
 SELECT id, account_id, period_end_ms, agents
@@ -39,6 +39,7 @@ SELECT id, account_id, period_end_ms, agents
         WHERE k.account_id = plan_fee_charges.account_id AND k.plan = 'unlimited' AND k.released_at_utc = '')
    AND NOT EXISTS (SELECT 1 FROM subscription_bans b
         WHERE b.account_id = plan_fee_charges.account_id AND b.released_at_utc = '')
+   AND NOT (` + banMatchingOnSQL + ` AND EXISTS (` + activeBanMatchSQL + ` AND m.account_id = plan_fee_charges.account_id))
  ORDER BY id LIMIT ?5`
 
 // ListUnlimitedEndingPeriods returns, by ascending id above afterID, the

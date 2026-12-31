@@ -130,6 +130,11 @@ type RenewalLockStatus struct {
 	Plans               []RenewalLockPlanState `json:"plans"`
 	Locks               []RenewalLock          `json:"locks"`
 	Bans                []SubscriptionBan      `json:"bans"`
+	// SubscriptionsMatched is true when another account's ban refuses plans to
+	// this one, see Matches. Matches count only while matching is enabled.
+	SubscriptionsMatched bool                   `json:"subscriptions_matched"`
+	MatchingEnabled      bool                   `json:"subscription_matching_enabled"`
+	Matches              []SubscriptionBanMatch `json:"matches"`
 }
 
 // PlanNonRenewalNotice is one customer to email about a plan that is not
@@ -195,11 +200,32 @@ func planRenewalAllowedQ(ctx context.Context, q allowanceDB, accountID, plan, su
 	if err := subscriptionsAllowedQ(ctx, q, accountID); err != nil {
 		return err
 	}
-	locked, err := hasRow(ctx, q, "renewal lock", planRenewalLockSQL, accountID, plan, subID)
+	locked, err := planLockedQ(ctx, q, accountID, plan, subID)
 	if err == nil && locked {
 		err = ErrPlanNotRenewed
 	}
 	return err
+}
+
+// planLockedQ reports a lock of the plan, or of the one subscription.
+func planLockedQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) (bool, error) {
+	return hasRow(ctx, q, "renewal lock", planRenewalLockSQL, accountID, plan, subID)
+}
+
+// planStoppedQ reports whether Malibu stops the plan: a lock, or a ban of the
+// account itself. A match with another account's ban refuses new plans but
+// stops no running one; an operator decides about that account.
+func planStoppedQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) (bool, error) {
+	banned, err := subscriptionsBannedQ(ctx, q, accountID)
+	if err != nil || banned {
+		return banned, err
+	}
+	return planLockedQ(ctx, q, accountID, plan, subID)
+}
+
+// PlanStopped is planStoppedQ for callers outside a transaction.
+func (s *Store) PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error) {
+	return planStoppedQ(ctx, s.db, strings.TrimSpace(accountID), plan, strings.TrimSpace(subID))
 }
 
 // PlanRenewalAllowed is planRenewalAllowedQ for callers outside a transaction.
@@ -238,19 +264,17 @@ func (s *Store) UnlimitedRevocationEnabled() bool {
 	return s.unlimitedPlanConfig().RevocationEnabled
 }
 
-// planLockFlagsQ returns the two flags of a customer's plan summary: the plan
-// does not renew or cannot be bought, and the account can have no plan at all.
-func planLockFlagsQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) (locked, unavailable bool, err error) {
-	if subID == "" {
-		// Nothing runs by card: only a new purchase could be refused.
-		err = planPurchaseAllowedQ(ctx, q, accountID, plan)
-	} else {
-		err = planRenewalAllowedQ(ctx, q, accountID, plan, subID)
-	}
-	if _, _, refused := PlanRefusal(err); !refused {
+// planLockFlagsQ returns the two flags of a customer's plan summary: Malibu
+// stops the plan, and the account can start or extend no plan at all.
+func planLockFlagsQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) (stopped, unavailable bool, err error) {
+	if stopped, err = planStoppedQ(ctx, q, accountID, plan, subID); err != nil {
 		return false, false, err
 	}
-	return true, errors.Is(err, ErrSubscriptionsUnavailable), nil
+	err = subscriptionsAllowedQ(ctx, q, accountID)
+	if errors.Is(err, ErrSubscriptionsUnavailable) {
+		return stopped, true, nil
+	}
+	return stopped, false, err
 }
 
 const insertRenewalLockSQL = `
@@ -434,7 +458,17 @@ func (s *Store) RenewalLockStatusFor(ctx context.Context, accountID string, now 
 		return RenewalLockStatus{}, err
 	}
 	out.Bans, err = s.listSubscriptionBans(ctx, `WHERE account_id = ?`, accountID)
+	if err != nil {
+		return RenewalLockStatus{}, err
+	}
 	out.SubscriptionsBanned = len(out.Bans) > 0 && out.Bans[0].ReleasedAtUTC == ""
+	if out.SubscriptionsMatched, err = subscriptionBanMatchedQ(ctx, s.db, accountID); err != nil {
+		return RenewalLockStatus{}, err
+	}
+	if out.MatchingEnabled, err = banMatchingOnQ(ctx, s.db); err != nil {
+		return RenewalLockStatus{}, err
+	}
+	out.Matches, err = s.listSubscriptionMatches(ctx, accountID)
 	return out, err
 }
 

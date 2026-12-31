@@ -20,6 +20,7 @@ import (
 // until it is listed.
 
 var planSmallTables = map[string]string{
+	"subscription_ban_signals":  "cards and sign-in hashes of active bans only",
 	"ledger_settlement_windows": "one row per settlement cadence window (weekly)",
 	"allowance_process_leases":  "one row per coordinator process epoch",
 }
@@ -450,6 +451,7 @@ var planSrcValues = map[string]string{
 }
 
 var planCoordinatorDeleteAllow = map[string]string{
+	"subscription_ban_signals":            "small: cards and sign-in hashes of active bans only",
 	"genesis_paid_credits_ph_changes":     "trigger body; trims by seq, the INTEGER PRIMARY KEY",
 	"allowance_day_totals_meta":           "single version row",
 	"prepaid_ledger_totals_meta":          "single version row",

@@ -82,6 +82,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.noteSignIns(w, r) {
+		return
+	}
 	route := strings.TrimPrefix(r.URL.Path, PlansPrefix)
 	switch route {
 	case "catalog":
@@ -135,6 +138,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
+}
+
+// noteSignIns records the sign-ins sent with the request, before any check of
+// the account (SPEC-005 §2.1k). When that fails only a read goes on: a plan must
+// not be sold unchecked. It writes the refusal itself when it returns false.
+func (h *Handler) noteSignIns(w http.ResponseWriter, r *http.Request) bool {
+	raw := r.Header.Get(prepaid.SignInHashesHeader)
+	if raw == "" {
+		return true
+	}
+	accountID, ok := parseAccountIDHeader(w, r)
+	if !ok {
+		return false
+	}
+	if err := h.deps.Store.NoteSubscriptionSignIns(r.Context(), accountID, raw, h.deps.Now()); err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("sign-ins of a plan request not checked")
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
+			return false
+		}
+	}
+	return true
 }
 
 func parseAccountIDHeader(w http.ResponseWriter, r *http.Request) (string, bool) {

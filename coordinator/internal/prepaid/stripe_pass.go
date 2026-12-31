@@ -195,7 +195,7 @@ var (
 var _ PassCardStore = (*billing.Store)(nil)
 
 type PassCardStore interface {
-	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
+	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
 	PassPlanConfig() config.PassPlanConfig
 	PassCheckoutPrecheck(ctx context.Context, accountID, tier, inviteCodeHash string, now time.Time) (billing.PassCheckoutCheck, error)
 	GetPassSubscriptionByAccount(ctx context.Context, accountID string, now time.Time) (billing.PassSubscriptionRow, bool, error)
@@ -750,6 +750,9 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	now := s.now().UTC()
 	if rejectReason != "" {
 		return s.rejectPassInvoice(ctx, ps, eventID, rejectReason, in, st, !inv.chargeReversed(), true)
+	}
+	if err := s.noteSubscriptionCard(ctx, in.AccountID, in.Card.Fingerprint); err != nil {
+		return unlimitedFail(err)
 	}
 	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
 	mu := v.(*sync.Mutex)

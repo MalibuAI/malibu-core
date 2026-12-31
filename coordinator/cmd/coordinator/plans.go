@@ -62,6 +62,11 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 		Store:               billingStore,
 		Logger:              logger.With().Str("subsystem", "plans_pass_waitlist").Logger(),
 	}))
+	mux.Handle(plansapi.SubscriptionBanSignInsPath, plansapi.NewSubscriptionBanSignInsHandler(plansapi.UnlimitedNudgeDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "subscription_bans").Logger(),
+	}))
 	mux.Handle(plansapi.RecentPaymentEventsPath, plansapi.NewRecentPaymentEventsHandler(plansapi.RecentPaymentEventsDeps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		Store:               billingStore,
@@ -155,6 +160,7 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	mux.Handle(plansapi.AdminPlanNonRenewalClearPath, nonRenewal)
 	mux.Handle(plansapi.AdminAccountSubscriptionBanPath, nonRenewal)
 	mux.Handle(plansapi.AdminAccountSubscriptionUnbanPath, nonRenewal)
+	mux.Handle(plansapi.AdminAccountSubscriptionMatchPath, nonRenewal)
 }
 
 // mountPartnersAdmin mounts the operator-only resale partner routes and starts

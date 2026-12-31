@@ -30,11 +30,15 @@ import (
 //	GET  /admin/accounts/subscription-ban?account_id=X  one account's plans and history
 //	POST /admin/accounts/subscription-ban               {"account_id", "mode", "note"}
 //	POST /admin/accounts/subscription-unban             {"account_id", "note"}
+//	POST /admin/accounts/subscription-match-release     {"account_id", "note"}
+//
+// The last one lifts what other accounts' bans do to this account.
 const (
 	AdminPlanNonRenewalPath           = "/admin/plans/non-renewal"
 	AdminPlanNonRenewalClearPath      = "/admin/plans/non-renewal/clear"
 	AdminAccountSubscriptionBanPath   = "/admin/accounts/subscription-ban"
 	AdminAccountSubscriptionUnbanPath = "/admin/accounts/subscription-unban"
+	AdminAccountSubscriptionMatchPath = "/admin/accounts/subscription-match-release"
 
 	// nonRenewalBansByDefault is the choice when a non-renewal leaves out "ban".
 	nonRenewalBansByDefault = true
@@ -112,7 +116,7 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	}
 	path := r.URL.Path
 	set := path == AdminPlanNonRenewalPath || path == AdminAccountSubscriptionBanPath
-	if !set && path != AdminPlanNonRenewalClearPath && path != AdminAccountSubscriptionUnbanPath {
+	if !set && path != AdminPlanNonRenewalClearPath && path != AdminAccountSubscriptionUnbanPath && path != AdminAccountSubscriptionMatchPath {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		return
 	}
@@ -182,6 +186,8 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		changed, err = h.deps.Store.UnlockPlanRenewal(r.Context(), req.AccountID, plan, req.Note, h.deps.Now())
 	case AdminAccountSubscriptionBanPath:
 		changed, err = h.deps.RenewalLocker.BanSubscriptions(r.Context(), req.AccountID, mode, req.Note)
+	case AdminAccountSubscriptionMatchPath:
+		changed, err = h.deps.Store.ReleaseSubscriptionMatches(r.Context(), req.AccountID, req.Note, h.deps.Now())
 	default:
 		changed, err = h.deps.Store.UnbanSubscriptions(r.Context(), req.AccountID, req.Note, h.deps.Now())
 	}
@@ -294,6 +300,60 @@ func NewPlanNonRenewalNoticesHandler(deps UnlimitedNudgeDeps) http.Handler {
 	})
 }
 
+// SubscriptionBanSignInsPath mounts NewSubscriptionBanSignInsHandler.
+const SubscriptionBanSignInsPath = "/internal/plans/subscription-bans/sign-ins"
+
+// NewSubscriptionBanSignInsHandler serves the gateway, which alone knows the
+// sign-ins of an account: GET lists banned accounts whose sign-ins are not
+// known yet, and POST takes the hashes of one of them. While matching is off
+// the list is empty and nothing is kept.
+func NewSubscriptionBanSignInsHandler(deps UnlimitedNudgeDeps) http.Handler {
+	if deps.Now == nil {
+		deps.Now = func() time.Time { return time.Now().UTC() }
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if deps.GatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, deps.GatewayServiceToken) == auth.BearerKindNone {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+			return
+		}
+		if deps.Store == nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
+			return
+		}
+		var out any
+		var err error
+		switch r.Method {
+		case http.MethodGet:
+			var accounts []string
+			accounts, err = deps.Store.BansWithoutSignIns(r.Context(), maxNudgeLimit)
+			out = map[string]any{"account_ids": append([]string{}, accounts...)}
+		case http.MethodPost:
+			accountID, ok := parseAccountIDHeader(w, r)
+			if !ok {
+				return
+			}
+			raw := r.Header.Get(prepaid.SignInHashesHeader)
+			hashes, pErr := billing.ParseSignInHashes(raw)
+			if pErr != nil || len(hashes) == 0 {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sign_ins", "Invalid sign-in hashes")
+				return
+			}
+			err = deps.Store.NoteSubscriptionSignIns(r.Context(), accountID, raw, deps.Now())
+			out = map[string]any{"ok": true}
+		default:
+			w.Header().Set("Allow", "GET, POST")
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		if err != nil {
+			deps.Logger.Warn().Err(err).Msg("subscription ban sign-ins request failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not read or write sign-ins")
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+}
+
 // writePlanRefusal answers a plan that the account may not have, and reports
 // whether err was such a refusal.
 func writePlanRefusal(w http.ResponseWriter, err error) bool {
@@ -312,7 +372,7 @@ func writeGrantRefusal(w http.ResponseWriter, err error) bool {
 	if refused {
 		msg := "Malibu does not renew the Unlimited plan for this account, so no free period can be given until the lock is released"
 		if code == billing.SubscriptionsUnavailableCode {
-			msg = "Subscriptions are switched off for this account, so no free period can be given until the ban is lifted"
+			msg = "Subscriptions are switched off for this account, so no free period can be given until the ban is lifted or the match released"
 		}
 		writeError(w, http.StatusConflict, "invalid_request_error", code, msg)
 	}

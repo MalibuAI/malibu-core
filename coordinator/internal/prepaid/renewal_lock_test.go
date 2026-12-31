@@ -777,3 +777,87 @@ func TestStopPassRejectsAccountMismatch(t *testing.T) {
 		t.Fatalf("other account subscription mutated: %+v", fake.subs["sub_p"])
 	}
 }
+
+// A card is known only once it paid. A first payment with a banned card, on an
+// account nothing else ties to the ban, is refunded and starts no plan.
+func TestSubscriptionBanRefusesBannedCard(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	pay := func(acct, sub, fp string) {
+		t.Helper()
+		fake.addSub(sub, acct, "monthly", "active", 1, *now, end)
+		fake.addInvoice("in_"+sub, sub, acct, "pi_"+sub, "subscription_create", fp, billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+		if rec := postStripeEvent(t, svc, *now, "evt_"+sub, "invoice.paid", map[string]any{"id": "in_" + sub}); rec.Code != http.StatusOK {
+			t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+		}
+	}
+	active := func(acct string) bool {
+		t.Helper()
+		st, err := store.GetUnlimitedStatus(ctx, acct, *now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Active
+	}
+	pay("acct_x", "sub_x", "fp_x")
+	pay("acct_friend", "sub_friend", "fp_friend")
+	if _, err := svc.BanSubscriptions(ctx, "acct_x", billing.RenewalLockModePeriodEnd, "terms"); err != nil {
+		t.Fatal(err)
+	}
+	pay("acct_off", "sub_off", "fp_x")
+	if !active("acct_off") || len(fake.forms["POST /v1/refunds"]) != 0 {
+		t.Fatal("a card was refused while matching is off")
+	}
+	if err := store.SetSubscriptionBanMatching(ctx, true, *now); err != nil {
+		t.Fatal(err)
+	}
+	pay("acct_y", "sub_y", "fp_x")
+	if active("acct_y") || len(fake.forms["POST /v1/refunds"]) != 1 || len(fake.deleted) != 1 {
+		t.Fatalf("banned card: active %v refunds %d deleted %v", active("acct_y"), len(fake.forms["POST /v1/refunds"]), fake.deleted)
+	}
+	if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{AccountID: "acct_y", Mode: "monthly", Seats: 1, SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/no"}); !errors.Is(err, billing.ErrSubscriptionsUnavailable) {
+		t.Fatalf("the next checkout: %v", err)
+	}
+
+	// A plan that ran before keeps running and renewing when its account is
+	// matched; only an operator stops it.
+	if err := store.NoteSubscriptionCard(ctx, "acct_friend", "fp_x", *now); err != nil {
+		t.Fatal(err)
+	}
+	if rec := postStripeEvent(t, svc, *now, "evt_f", "customer.subscription.updated", map[string]any{"id": "sub_friend"}); rec.Code != http.StatusOK {
+		t.Fatalf("webhook %d %s", rec.Code, rec.Body)
+	}
+	if !active("acct_friend") || fake.subs["sub_friend"]["cancel_at_period_end"] == true {
+		t.Fatal("a match stopped a running plan")
+	}
+	if _, err := svc.ChangeUnlimitedSeats(ctx, "acct_friend", 2); !errors.Is(err, billing.ErrSubscriptionsUnavailable) {
+		t.Fatalf("seats: %v", err)
+	}
+}
+
+// A match stops no renewal, so the renewal is charged at the period start.
+func TestMatchedPlanIsChargedAtPeriodStart(t *testing.T) {
+	svc, store, fake, now, _ := startPaidRenewal(t, billing.UnlimitedModeMonthly)
+	ctx := context.Background()
+	if err := store.SetSubscriptionBanMatching(ctx, true, *now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BanSubscriptions(ctx, "acct_x", "terms", *now); err != nil {
+		t.Fatal(err)
+	}
+	for _, acct := range []string{"acct_x", "acct_r"} {
+		if err := store.NoteSubscriptionCard(ctx, acct, "fp_x", *now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.PlanRenewalAllowed(ctx, "acct_r", "unlimited", "sub_r"); !errors.Is(err, billing.ErrSubscriptionsUnavailable) {
+		t.Fatalf("not matched: %v", err)
+	}
+	if rec := postStripeEvent(t, svc, *now, "evt_c", "invoice.created", map[string]any{"id": "in_r2"}); rec.Code != http.StatusOK {
+		t.Fatalf("invoice.created %d %s", rec.Code, rec.Body)
+	}
+	if f, p := fake.invoiceCalls(); f != 1 || p != 1 {
+		t.Fatalf("finalize=%d pay=%d want 1/1", f, p)
+	}
+}

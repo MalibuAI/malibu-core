@@ -186,6 +186,76 @@ func TestSubscriptionBanAdminRoutes(t *testing.T) {
 	}
 }
 
+func TestSubscriptionBanSignIns(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	bans := NewSubscriptionBanSignInsHandler(UnlimitedNudgeDeps{GatewayServiceToken: "gw-tok", Store: store, Logger: zerolog.Nop(), Now: clock})
+	plans := NewHandler(Deps{GatewayServiceToken: "gw-tok", Store: store, Logger: zerolog.Nop(), Now: clock})
+	do := func(h http.Handler, method, path, key, acct, hashes, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set(AccountIDHeader, acct)
+		req.Header.Set(prepaid.SignInHashesHeader, hashes)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	hash := strings.Repeat("a", 64)
+	if _, err := store.BanSubscriptions(context.Background(), "acct_x", "terms", now); err != nil {
+		t.Fatal(err)
+	}
+	const path, subscribe = SubscriptionBanSignInsPath, PlansPrefix + "subscribe"
+	const body = `{"tier":"unlimited"}`
+	// Off, whatever the gateway sends is not read, kept or answered with a 403.
+	if rec := do(bans, http.MethodGet, path, "gw-tok", "", "", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"account_ids":[]`) {
+		t.Fatalf("list while off %d %s", rec.Code, rec.Body)
+	}
+	for _, hashes := range []string{hash, "x"} {
+		do(bans, http.MethodPost, path, "gw-tok", "acct_x", hashes, "")
+		if rec := do(plans, http.MethodPost, subscribe, "gw-tok", "acct_y", hashes, body); rec.Code == 403 || rec.Code == 503 {
+			t.Fatalf("purchase while off %d %s", rec.Code, rec.Body)
+		}
+	}
+	if err := store.SetSubscriptionBanMatching(context.Background(), true, now); err != nil {
+		t.Fatal(err)
+	}
+	if rec := do(bans, http.MethodGet, path, "gw-tok", "", "", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `["acct_x"]`) {
+		t.Fatalf("list %d %s", rec.Code, rec.Body)
+	}
+	for name, tc := range map[string]struct {
+		method, key, hashes string
+		want                int
+	}{"key": {http.MethodPost, "wrong", hash, 401}, "none": {http.MethodPost, "gw-tok", "", 400}, "bad": {http.MethodPost, "gw-tok", "x", 400}, "method": {http.MethodPut, "gw-tok", hash, 405}, "ok": {http.MethodPost, "gw-tok", hash, 200}} {
+		if rec := do(bans, tc.method, path, tc.key, "acct_x", tc.hashes, ""); rec.Code != tc.want {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	if rec := do(bans, http.MethodGet, path, "gw-tok", "", "", ""); !strings.Contains(rec.Body.String(), `"account_ids":[]`) {
+		t.Fatalf("list after the answer %s", rec.Body)
+	}
+	if rec := do(plans, http.MethodPost, subscribe, "gw-tok", "acct_y", hash, body); rec.Code != 403 || !strings.Contains(rec.Body.String(), `"subscriptions_unavailable"`) {
+		t.Fatalf("same sign-in %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(plans, http.MethodPost, subscribe, "gw-tok", "acct_z", "x", body); rec.Code != 503 {
+		t.Fatalf("a purchase that cannot be checked %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(plans, http.MethodGet, PlansPrefix+"me", "gw-tok", "acct_z", "x", ""); rec.Code != 200 {
+		t.Fatalf("a read that cannot be checked %d %s", rec.Code, rec.Body)
+	}
+	release := NewPlanNonRenewalHandler(AdminDeps{OperatorKey: "op-secret", Store: store, Logger: zerolog.Nop(), Now: clock})
+	req := httptest.NewRequest(http.MethodPost, AdminAccountSubscriptionMatchPath, strings.NewReader(`{"account_id":"acct_y","note":"other person"}`))
+	req.Header.Set("Authorization", "Bearer op-secret")
+	rec := httptest.NewRecorder()
+	release.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"changed":true`) || !strings.Contains(rec.Body.String(), `"subscriptions_matched":false`) {
+		t.Fatalf("release %d %s", rec.Code, rec.Body)
+	}
+}
+
 // The customer routes answer a refused plan with one code each.
 func TestPlanNotRenewedCode(t *testing.T) {
 	h := &Handler{deps: Deps{Logger: zerolog.Nop()}}

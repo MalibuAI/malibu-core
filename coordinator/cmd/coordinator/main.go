@@ -556,6 +556,10 @@ func runCoordinator() (exitCode int) {
 	billingStore.SetMediaRateCard(cfg.Billing.MediaRateCard)
 	billingStore.SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
 	billingStore.SetPassPlanConfig(cfg.PassPlan)
+	if err := billingStore.SetSubscriptionBanMatching(context.Background(), cfg.Prepaid.SubscriptionBanMatchingEnabled, time.Now()); err != nil {
+		fmt.Fprintf(os.Stderr, "subscription ban matching init: %v\n", err)
+		os.Exit(1)
+	}
 	billingStore.SetMemberTiersConfig(cfg.MemberTiers)
 	billingStore.SetFreeAccessConfig(cfg.FreeAccess)
 	if err := storeSellerLedgerPolicy(billingStore, cfg.SellerLedger, logger, "startup"); err != nil {
@@ -5435,6 +5439,9 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
 		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
 		billingStores[0].SetPassPlanConfig(cfg.PassPlan)
+		if err := billingStores[0].SetSubscriptionBanMatching(context.Background(), cfg.Prepaid.SubscriptionBanMatchingEnabled, time.Now()); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: subscription ban matching not applied; the previous setting stays in force")
+		}
 		billingStores[0].SetMemberTiersConfig(cfg.MemberTiers)
 		billingStores[0].SetFreeAccessConfig(cfg.FreeAccess)
 		if err := seedSellerPartnerTracks(billingStores[0], cfg.SellerLedger, logger); err != nil {

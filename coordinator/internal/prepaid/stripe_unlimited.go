@@ -64,6 +64,7 @@ var _ UnlimitedCardStore = (*billing.Store)(nil)
 
 type UnlimitedCardStore interface {
 	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
+	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
 	UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode string, seats int, now time.Time) (billing.UnlimitedCheckoutCheck, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
 	GetUnlimitedSubscriptionByID(ctx context.Context, sub string) (billing.UnlimitedCardSubscription, bool, error)
@@ -1623,7 +1624,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		return s.rejectUnlimitedInvoice(ctx, us, eventID, "charge refunded or disputed", in, st, cancel, false)
 	}
 	if isInitialSub {
-		refused, err := s.subscriptionCheckoutRefused(ctx, us, accountID, inv.ID)
+		refused, err := s.subscriptionCheckoutRefused(ctx, us, accountID, in.CardFingerprint, inv.ID)
 		if err != nil {
 			return unlimitedFail(err)
 		}
@@ -1890,7 +1891,8 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: renewal not charged early; card payments not allowed or unknown")
 		return done
 	}
-	if err := us.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanUnlimited, st.ID); err != nil {
+	// An account that is only matched with a ban still renews.
+	if stopped, err := us.PlanStopped(ctx, accountID, billing.RenewalLockPlanUnlimited, st.ID); err != nil || stopped {
 		// Turning renewal off has not finished in Stripe yet: leave it the time
 		// until Stripe charges the invoice itself.
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: renewal not charged early; the plan is not renewed or its lock is unknown")

@@ -252,6 +252,13 @@ type PrepaidConfig struct {
 	Tron           PrepaidTronConfig        `yaml:"tron"`
 	Stripe         PrepaidStripeConfig      `yaml:"stripe"`
 	Conversions    PrepaidConversionsConfig `yaml:"conversions"`
+	// SubscriptionBanMatchingEnabled lets a subscription ban also cover other
+	// accounts that share a card or a sign-in with the banned one (SPEC-005
+	// §2.1k items 8 to 12). Off by default: a ban then covers its own account
+	// only, and nothing is kept for matching. Applied at boot and on SIGHUP. The
+	// gateway has a setting of the same name under features; turn this one on
+	// first and off last.
+	SubscriptionBanMatchingEnabled bool `yaml:"subscription_ban_matching_enabled"`
 }
 
 // PrepaidConversionsConfig configures optional server-side ad conversion

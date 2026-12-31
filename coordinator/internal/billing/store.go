@@ -848,6 +848,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensureCardFundedCreditTriggers(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureSubscriptionBanMatchTables(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureSelfDealingLookupIndexes(ctx); err != nil {
 		return err
 	}

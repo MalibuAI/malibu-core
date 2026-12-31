@@ -700,6 +700,30 @@
     },
     {
       "aliases": [
+        "gpt-6.3-astra"
+      ],
+      "context_window": 400000,
+      "created_at": 1798738223,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-6.3-astra",
+      "max_output_tokens": 128000,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
         "gpt-oss-120b"
       ],
       "context_window": 131072,

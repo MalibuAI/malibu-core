@@ -41,6 +41,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tomllib
 from urllib.parse import urlsplit
@@ -2729,6 +2730,120 @@ def _global_grace_ok(caddyfile: str) -> bool:
     return len(hits) == 1 and 0 < hits[0] < end and lines[hits[0]] == want
 
 
+CHILDGATE_DIR_PATH = "gateway/internal/childgate"
+CHILDGATE_SOURCE_PATH = f"{CHILDGATE_DIR_PATH}/gate.go"
+ATTESTED_CORE_COMMIT_LINE_RE = re.compile(r"^    # attested-core-commit: ([0-9a-f]{40})$", re.M)
+IMAGE_SOURCE_COMMIT_LINE_RE = re.compile(r"^    # image-source-commit: ([0-9a-f]{40})$", re.M)
+TEE_ROUTER_SERVICE_RE = re.compile(r"^  tee-router:\n((?:(?:    .*|[ \t]*)\n)*)", re.M)
+CHILDGATE_PROVISIONAL_RE = re.compile(r"\bProvisional\s*=")
+CHILDGATE_PROVISIONAL_FALSE_RE = re.compile(r"^const Provisional = false[ \t]*(?://.*)?$", re.M)
+# pinned_gate_source returns this when the commit has the gate directory but no
+# gate.go, so a moved or renamed gate is refused instead of passing as "no gate".
+CHILDGATE_SOURCE_MISSING = ""
+
+
+# A checkout to read pinned commits from when this script runs from an export
+# without git history (deploy/tee/verify_app_compose.py sets it).
+GIT_REPO_ENV = "CHECK_TEE_COMPOSE_GIT_REPO"
+
+
+class PinnedCommitUnavailable(Exception):
+    """The pinned commit object is not present in the local checkout."""
+
+
+def pinned_gate_source(sha: str) -> str | None:
+    """Return the child-safety gate source at a pinned commit, or None if the commit has no gate.
+
+    A commit holds the gate when it has the gateway/internal/childgate
+    directory. If that directory exists but gate.go does not, the result is
+    CHILDGATE_SOURCE_MISSING. Raises PinnedCommitUnavailable when the commit
+    object itself cannot be read (for example a shallow clone), so callers can
+    fail closed.
+    """
+
+    git_repo = os.environ.get(GIT_REPO_ENV) or str(REPO_ROOT)
+
+    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", "-C", git_repo, *args], capture_output=True, check=False)
+
+    try:
+        if git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+            raise PinnedCommitUnavailable(sha)
+        listed = git("ls-tree", sha, "--", CHILDGATE_DIR_PATH)
+        if listed.returncode != 0:
+            raise PinnedCommitUnavailable(sha)
+        if not listed.stdout.strip():
+            return None
+        if git("cat-file", "-e", f"{sha}:{CHILDGATE_SOURCE_PATH}").returncode != 0:
+            return CHILDGATE_SOURCE_MISSING
+        shown = git("show", f"{sha}:{CHILDGATE_SOURCE_PATH}")
+    except OSError as exc:
+        raise PinnedCommitUnavailable(sha) from exc
+    if shown.returncode != 0:
+        raise PinnedCommitUnavailable(sha)
+    return shown.stdout.decode("utf-8", "replace")
+
+
+def tee_router_build_commits(compose_text: str) -> list[str]:
+    """Return the commit(s) the compose's tee-router image is built from.
+
+    An attested tee-router is built from `# attested-core-commit:`; a plain
+    one from the `# image-source-commit:` line inside its own service block.
+    A compose without a tee-router service gives no commit.
+    """
+    attested = ATTESTED_CORE_COMMIT_LINE_RE.findall(compose_text)
+    if attested:
+        return sorted(set(attested))
+    blocks = TEE_ROUTER_SERVICE_RE.findall(compose_text)
+    commits: set[str] = set()
+    for block in blocks:
+        commits.update(IMAGE_SOURCE_COMMIT_LINE_RE.findall(block))
+    return sorted(commits)
+
+
+def check_pinned_childgate(label: str, compose_text: str, services: Any) -> list[str]:
+    """Refuse a tee-router build commit whose tee-router would answer every gated request 503.
+
+    Only a compose that runs a tee-router is checked, and only the commit its
+    tee-router image is built from. A compose without a tee-router (standby)
+    has no route to gated chat. A commit without the gate directory is
+    allowed. A commit with it is allowed only when gate.go declares exactly one
+    `const Provisional = false` and this compose gives tee-router a non-empty
+    TEE_ROUTER_CLASSIFIER_URL.
+    """
+    errors: list[str] = []
+    router = services.get("tee-router") if isinstance(services, dict) else None
+    if not isinstance(router, dict):
+        return errors
+    classifier_url = _env(router).get("TEE_ROUTER_CLASSIFIER_URL", "").strip()
+    commits = tee_router_build_commits(compose_text)
+    if not commits:
+        errors.append(f"{label}: tee-router has no pinned build commit (`# attested-core-commit:` or an "
+                      "`# image-source-commit:` line in its service), so its child-safety gate state cannot be verified")
+    for sha in commits:
+        try:
+            source = pinned_gate_source(sha)
+        except PinnedCommitUnavailable:
+            errors.append(f"{label}: pinned commit {sha} is not available, so its child-safety gate state "
+                          "cannot be verified; run the check from a checkout with full history (fetch-depth: 0)")
+            continue
+        if source is None:
+            continue
+        if source == CHILDGATE_SOURCE_MISSING:
+            errors.append(f"{label}: pinned commit {sha} has {CHILDGATE_DIR_PATH} without {CHILDGATE_SOURCE_PATH}; "
+                          "its gate state cannot be verified")
+        else:
+            provisional_false = (len(CHILDGATE_PROVISIONAL_RE.findall(source)) == 1
+                                 and len(CHILDGATE_PROVISIONAL_FALSE_RE.findall(source)) == 1)
+            if not provisional_false:
+                errors.append(f"{label}: pinned commit {sha} has {CHILDGATE_SOURCE_PATH} without "
+                              "`const Provisional = false`; its tee-router would refuse every gated request")
+        if not classifier_url:
+            errors.append(f"{label}: pinned commit {sha} has {CHILDGATE_SOURCE_PATH} but tee-router has no "
+                          "non-empty TEE_ROUTER_CLASSIFIER_URL; its tee-router would refuse every gated request")
+    return errors
+
+
 def check_prod(
     prod_compose: dict[str, Any] | None,
     prod_compose_text: str,
@@ -3201,6 +3316,7 @@ def check_prod(
     )
     errors += _check_retire_databases_env("docker-compose.prod.yaml", services, require_seller=True)
     errors += _check_remove_retired_env("docker-compose.prod.yaml", services)
+    errors += check_pinned_childgate("docker-compose.prod.yaml", prod_compose_text, services)
     return errors
 
 
@@ -3601,6 +3717,7 @@ def check_standby(
     if not isinstance(services, dict) or set(services) != set(STANDBY_ALLOWED_KEYS):
         errors.append(f"docker-compose.standby.yaml: services must be exactly {sorted(STANDBY_ALLOWED_KEYS)}")
         return errors
+    errors += check_pinned_childgate("docker-compose.standby.yaml", standby_compose_text, services)
     if "DSTACK_DOCKER_" in standby_compose_text or any("DSTACK_DOCKER_" in x for x in _parsed_strings(standby_compose)):
         errors.append("docker-compose.standby.yaml: DSTACK_DOCKER_* must not reach any service")
     for bad_seed in FORBIDDEN_PEER_SEED_ENVS:

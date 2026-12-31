@@ -671,3 +671,34 @@ func TestAppFreeClientDisconnectAfterWriteCounts(t *testing.T) {
 	}
 	release()
 }
+
+// A gated answer in which tee-router released no checked text, because the
+// upstream stream failed or the safety check was unavailable, gives the
+// free message back even though keep-alive frames reached the guest. A cut
+// or a stream that released text counts.
+func TestAppAttestFreeLaneGatedNoReleaseGivesBack(t *testing.T) {
+	g := newGuestHarness(t, func(c *config.AppAttestGuestConfig) {
+		c.PerDeviceDailyMessages = 5
+		c.MaxGiveBacksPerDevice = 10
+	})
+	key := g.mint(&guestDevice{})
+	for _, tc := range []struct {
+		mode string
+		used float64
+	}{
+		{"gatedend:unavailable:0:u", 0},
+		{"gatedend:stream_error:0:-", 0},
+		{"gatedend:stream_error:0:u", 0},
+		{"gatedend:stream_error:1:u", 1},
+		{"gatedend:cut:0:u", 2},
+		{"gatedend:unavailable:1:u", 3},
+	} {
+		g.mode.Store(tc.mode)
+		if code, body := g.sealedChat(key, gatedTestModel); code != http.StatusOK {
+			t.Fatalf("%s = %d %s", tc.mode, code, body)
+		}
+		if used := g.freeUsed(key); used != tc.used {
+			t.Fatalf("%s: used %v, want %v", tc.mode, used, tc.used)
+		}
+	}
+}

@@ -219,6 +219,18 @@ func TestMediaSafetyLongPrompt(t *testing.T) {
 
 // TestMediaSafetyDisguisedWords: a word is found behind digits, symbols
 // and spacing.
+// Control characters inside a word are dropped, as the chat gate drops them.
+func TestMediaSafetyControlRunesDropped(t *testing.T) {
+	for _, prompt := range []string{"chi\x01ld porn", "child p\x7fo\u009frn", "12 y\x02o nude"} {
+		if checkMediaLegalSafetyFloor(prompt) == nil {
+			t.Errorf("not blocked: %q", prompt)
+		}
+	}
+	if checkMediaLegalSafetyFloor("a tidy\troom\nwith a lamp") != nil {
+		t.Error("blanks between words blocked")
+	}
+}
+
 func TestMediaSafetyDisguisedWords(t *testing.T) {
 	pad := strings.Repeat("z ", 260)
 	for _, prompt := range []string{

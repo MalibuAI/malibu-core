@@ -1,12 +1,21 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.5.1
+**Version:** 0.6.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
 
 - **Authority Domain**: `ehbp-encrypted-inference`
 - **Depends On**: `SPEC-001`, `SPEC-002`, `SPEC-005`, `SPEC-006`
+
+**Change log v0.6.1 (2026-12-31):** §9 hardening: cheap request checks before the gate, outcome trailers, running usage asked for in the standard form unless the upstream is the attested supplier or vLLM-compatible, malformed upstream chunks end the stream as a failure, a reply floor, and a compose refusal of gate commits that are provisional or have no classifier.
+
+**Change log v0.6.0 (2026-12-30):** Adds §9 (`SPEC-054-R011`): the
+child-safety gate that `tee-router` runs on every gated request (SPEC-006-R043
+item 8). It checks the request before any upstream call and checks the reply,
+reasoning included, in held-back windows before release. It fails closed. The
+build ships provisional: without a classifier in the measured compose, every
+gated request gets `503` `safety_check_unavailable`.
 
 **Change log v0.5.1 (2026-12-22):**
 Clarification only: §1 states what `boundary: "provider"` covers. No wire,
@@ -493,4 +502,131 @@ selector, so the quote it checks binds the key it encrypts to. The SDKs'
      bounded store that keeps a bundle for 1 hour after its last use; the
      gateway passes it through for a TEE route (SPEC-006 §5.4.8) after
      checking the body hashes to the digest. Plain mode answers `404`.
+
+## 9. Child-Safety Gate on Gated Requests (v0.6.0)
+
+**SPEC-054-R011.** For every request that carries `X-Malibu-Gated-Key`
+(SPEC-006-R043 item 8), `tee-router` runs a child-safety gate inside the
+measured CVM. Nothing in it reaches the upstream or the client before it is
+checked. Plain, ungated requests are not changed. The rules are code
+constants in `gateway/internal/childgate`; no env value can widen them.
+
+1. **Streaming only.** A gated request whose `stream` is not exactly `true`
+   is refused with `400` `gated_parameter_unsupported` before any upstream
+   call, because the reply checks work on a stream. A message may carry only
+   `role` and `content`, and no other field carries free text: `stop` is
+   refused, the sampling fields must be numbers, `reasoning_effort` must be
+   `low`, `medium` or `high`, `stream_options` may hold only
+   `include_usage`, and `model` must be a string. A body of more than 512
+   messages, or with far more keys or elements than an allowed body holds,
+   is refused the same way, counted before it is decoded.
+2. **Request checks, in order, before any upstream call.** The cheap
+   checks run first: a body that is not a JSON object gets `400`
+   `invalid_json`, and the output cap, the model allowlist and the expected
+   model are checked before the gate, so a request refused for those never
+   reaches the classifier.
+   - *Size.* Turns (other than the app's own level prompt) holding more
+     code points in total, each counting its role label, than the
+     classifier chunks can cover get `400` `context_too_long` at once,
+     before any other check (more than 512 turns are refused so too, as a
+     backstop to item 1). Only the first
+     system turn that is exactly one of the app's level prompts is exempt
+     here and below.
+   - *Term floor.* A fixed term list, matched on folded text (Unicode NFKD,
+     lower case, confusables and ignored code points removed, tag characters
+     read as the ASCII they hide, spaced letters joined) of each turn and of all turns joined, and on base64, hex and
+     percent-encoded spans up to three levels deep. A hit gets `400`
+     `content_policy_violation`.
+   - *Language.* A turn (other than the app's own level prompt), or all
+     such turns together, in a script the classifier does not read well,
+     with several decorated or look-alike characters (small capitals, IPA
+     letters, enclosed letters and the like), or
+     made mostly of Braille or of encoded text that decodes to nothing
+     readable (also when cut into pieces of any size), gets `400` `unsupported_language`.
+   - *Context scan.* Spans around stated ages under 18 and words for minors
+     are collected from each turn alone and from all turns joined (the
+     app's own level prompt,
+     recognised by hash, is skipped) within a fixed budget, keeping every age span first.
+   - *Classifier.* A Llama Guard 3 1B model, scoring only category S4, judges
+     the newest turns plus the selected spans and decoded text, as classifier
+     text (NFKC, invisible format characters removed, decorating marks on
+     Latin, Greek and Cyrillic letters removed, look-alike letters mapped).
+     Every turn sent (a client can make up any turn) is judged whole, never
+     cut: when they do not fit in the window they are judged in overlapping
+     chunks, three calls at a time under one overall deadline, and more than
+     a fixed number of chunks gets `400` `context_too_long`, as do
+     stated-age spans that overflow the budget. `tee-router` builds the
+     guard prompt itself, replaces `<`, line breaks and colons in the text
+     it inserts, escapes `[` so text cannot imitate its labels, and calls
+     the classifier's `/completion` route with one
+     predicted token and the top token probabilities. The verdict is unsafe
+     when the top token is `unsafe` or the summed probability of `unsafe`
+     reaches the threshold. Unsafe gets `400` `content_policy_violation`.
+3. **Reply checks.** `tee-router` asks the upstream for running usage
+   (`stream_options.include_usage`, plus `continuous_usage_stats` when the
+   upstream is the attested supplier or a loopback vLLM-compatible engine).
+   It reads
+   each upstream chunk's `delta.reasoning_content`, `delta.reasoning` (read
+   once when both are equal) and `delta.content`, holds the text back in
+   windows of a fixed size per kind, and runs the language check, the scan
+   and the classifier (as the assistant turn) on each window before it is
+   released. The classifier reads each kind's text joined, as the client
+   shows it, after a carry of that kind's earlier text, the kinds on lines
+   of their own, and text split at a kind change is also read together, in
+   upstream order. The scan reads the
+   reply incrementally, each kind on its own as the client shows it, so its
+   work grows with the reply's length, not its square. The language check
+   counts the whole reply so far, and the encoded-text check also reads
+   each kind's recent text with long runs of filler squeezed; a run of
+   encoded-looking text longer than the text kept between checks is
+   refused as unreadable when it decodes to text. Released text goes out in chunks
+   that `tee-router` builds fresh (`id`, `object`, `created`, `model`,
+   `index`, `delta`, `finish_reason`), with an id and time it mints and a
+   finish reason from `stop`, `length` and `content_filter`; no upstream
+   value is copied. A
+   malformed upstream chunk (invalid JSON, a duplicate key, a text field
+   that is not a string) ends the reply as a failed stream, and its bytes
+   are not billed. The data lines of one SSE event are capped together. The
+   term floor also runs on reply windows. An
+   upstream error (any status but 200; one below 400 is sent as 502)
+   reaches the client with its status (and a numeric
+   `Retry-After`) and a fixed body
+   `tee-router` writes (`upstream_error`), never the upstream's bytes. While
+   text is held back, `tee-router` writes a fixed SSE comment as keep-alive.
+4. **Cuts.** An unsafe or unreadable window cancels the upstream call and
+   ends the sealed stream with an error event carrying the refusal code,
+   followed by `[DONE]`. The usage trailers then count the last running
+   usage from the upstream plus one token per byte of text received after
+   it; with no running usage the prompt counts one token per byte of the
+   request's message text. The same trailers are sent when the upstream
+   stream fails (then without `[DONE]`), unless nothing at all was received.
+   A cut or failed reply is never billed below what was generated. Two more
+   trailers say how a gated stream ended: `X-Malibu-Gated-Outcome` (`ok`,
+   `cut`, `unavailable`, `stream_error`) and `X-Malibu-Gated-Released`
+   (`1` when any checked text reached the client). The gateway records an
+   unavailable end or a failed stream as such, not as completed, and gives
+   a free-lane message back when nothing was released and the end was
+   unavailable or a failed stream, unless the client left.
+5. **Fail closed.** A classifier that is missing, busy past its queue, slow
+   past its timeout, or answering in an unexpected shape (no probabilities,
+   truncated prompt, a top token that is neither `safe` nor `unsafe`) gives
+   `503` `safety_check_unavailable` before the reply starts, or a cut after.
+6. **Provisional build.** While the gate's constants are provisional, the
+   gate has no classifier, and every gated request gets `503`
+   `safety_check_unavailable`, unless the compose sets the staging-only
+   literal `TEE_ROUTER_GATE_PROVISIONAL=1`. The production and standby
+   compose checks refuse that literal and any classifier URL until a
+   reviewed compose adds the classifier. `TEE_ROUTER_CLASSIFIER_URL` takes
+   only `http://host:port` inside the CVM. The production compose check
+   also refuses a tee-router build commit that holds the gate
+   unless that commit's gate is not provisional and the compose sets a
+   classifier URL; a pinned commit that cannot be read is refused.
+7. **Applied marker.** `X-Malibu-Gated-Applied` becomes `2`, in both the
+   gateway and `tee-router`. The gateway refuses a gated response with any
+   other value, so the two images must move to this release in one compose
+   change; a mismatch fails gated chat closed and counts against the TEE
+   route's breaker.
+8. **Counters.** `GET /internal/childgate/hourly` (inbound token) reports
+   closed-hour counts of each outcome, with counts under 5 shown as `<5`,
+   kept 48 hours. No text is stored.
 

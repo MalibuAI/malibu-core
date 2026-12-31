@@ -1267,8 +1267,17 @@ func (s *Server) serveEHBPTEE(
 	// tee-router opens an attested stream with one evidence frame. Only
 	// its response Content-Type decides, never the caller's stream hint.
 	attestedStream := upstreamAttested && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	// tee-router reports how a gated stream ended (absent on an older
+	// tee-router, which keeps the usual handling).
+	gatedOutcome, gatedReleased := "", true
+	if gated {
+		gatedOutcome, gatedReleased = gatedStreamOutcome(resp)
+	}
 	// A caller that leaves mid-answer keeps the message used.
 	freeCounted = clientGone || appFreeAnswered(frames, hasUsage, attestedStream)
+	if !clientGone && appFreeGatedGivesBack(gatedOutcome, gatedReleased) {
+		freeCounted = false
+	}
 	if hasUsage {
 		if pTok < 0 {
 			pTok = 0
@@ -1283,8 +1292,15 @@ func (s *Server) serveEHBPTEE(
 		if cTok > effectiveMaxTokens {
 			cTok = effectiveMaxTokens
 		}
-		closeHold(pTok, cTok, false, false, "completed")
-		demand.markTerminalOutcome(pTok, cTok, "ok", true)
+		reason, outcome := "completed", "ok"
+		switch gatedOutcome {
+		case gatedkey.OutcomeStreamError:
+			reason, outcome = "stream_error_with_usage", "upstream_error"
+		case gatedkey.OutcomeUnavailable:
+			reason, outcome = "gated_unavailable", "upstream_error"
+		}
+		closeHold(pTok, cTok, false, false, reason)
+		demand.markTerminalOutcome(pTok, cTok, outcome, true)
 	} else {
 		estComp := ehbpEstimateCompletionTokensFromCiphertext(bytesRelayed, effectiveMaxTokens)
 		reason := "completed_without_usage"
@@ -1292,10 +1308,13 @@ func (s *Server) serveEHBPTEE(
 		if r.Context().Err() != nil {
 			reason = "client_disconnect"
 			outcome = "client_disconnect"
-		} else if streamErr != nil {
+		} else if streamErr != nil || gatedOutcome == gatedkey.OutcomeStreamError {
 			reason = "upstream_stream_error"
 			outcome = "upstream_error"
 			estComp = 0
+		} else if gatedOutcome == gatedkey.OutcomeUnavailable {
+			reason = "gated_unavailable"
+			outcome = "upstream_error"
 		}
 		closeHold(promptBound, estComp, false, false, reason)
 		demand.markTerminalOutcome(promptBound, estComp, outcome, true)
@@ -1835,6 +1854,19 @@ func streamEHBPBinaryBodyTally(w http.ResponseWriter, body io.Reader, tally *ehb
 			return total, readErr
 		}
 	}
+}
+
+// gatedStreamOutcome reads tee-router's gated stream trailers: the outcome
+// ("" when absent or unknown) and whether any checked text was released
+// (true unless tee-router said "0").
+func gatedStreamOutcome(resp *http.Response) (string, bool) {
+	outcome := strings.TrimSpace(resp.Trailer.Get(gatedkey.OutcomeTrailer))
+	switch outcome {
+	case gatedkey.OutcomeOK, gatedkey.OutcomeCut, gatedkey.OutcomeUnavailable, gatedkey.OutcomeStreamError:
+	default:
+		return "", true
+	}
+	return outcome, strings.TrimSpace(resp.Trailer.Get(gatedkey.ReleasedTrailer)) != "0"
 }
 
 func extractEHBPUsage(resp *http.Response) (int64, int64, int64, bool) {

@@ -14,7 +14,8 @@ import (
 // A Pass sale (SPEC-005 §2.1m). Its seats are split into waitlist seats and open
 // seats, and it runs on one clock for everyone:
 //
-//  1. guaranteed: the first numbers in the line each have a seat kept for them.
+//  1. guaranteed: the first numbers in the line each have a seat kept for them,
+//     and passOfferPayGrace more to finish a payment.
 //  2. line: everyone with a number may buy the waitlist seats that are left.
 //  3. open: everyone may buy what is left of both. It begins early once the
 //     waitlist seats are sold.
@@ -42,6 +43,9 @@ const (
 	// lose the place for not buying.
 	passOfferMinLeft  = time.Hour
 	passOfferFairTime = 12 * time.Hour
+	// passOfferPayGrace is how long after its end a held seat still takes a
+	// payment, for a card page opened in time. The line's step begins after it.
+	passOfferPayGrace = 30 * time.Minute
 	// maxPassOffersPerRun and maxPassSaleNotices bound one run of the job.
 	maxPassOffersPerRun = 500
 	maxPassSaleNotices  = 500
@@ -59,6 +63,8 @@ type PassSaleInfo struct {
 }
 
 type passSale struct {
+	// guaranteedUntilMs is the end of the step: held seats end
+	// passOfferPayGrace earlier.
 	id, startsAtMs, openedAtMs, guaranteedUntilMs, lineUntilMs int64
 
 	seats, lineSeats int
@@ -114,6 +120,10 @@ type passSeat struct {
 	lane   string
 }
 
+// passOfferPayMs is the time that the end of a held seat is compared with when
+// its payment is checked: such an offer still counts as held.
+func passOfferPayMs(nowMs int64) int64 { return nowMs - passOfferPayGrace.Milliseconds() }
+
 const passHeldSeatsSQL = `SELECT COUNT(*) FROM pass_waitlist_offers WHERE tier = ? AND result = '' AND expires_at_ms > ?`
 
 const passOpenOfferSQL = `SELECT sale_id, expires_at_ms FROM pass_waitlist_offers WHERE account_id = ? AND tier = ? AND result = '' AND expires_at_ms > ?`
@@ -152,7 +162,7 @@ func passFreeSeatsQ(ctx context.Context, q allowanceDB, tier string, seats int, 
 		return 0, err
 	}
 	var held int
-	if err := q.QueryRowContext(ctx, passHeldSeatsSQL, tier, nowMs).Scan(&held); err != nil {
+	if err := q.QueryRowContext(ctx, passHeldSeatsSQL, tier, passOfferPayMs(nowMs)).Scan(&held); err != nil {
 		return 0, fmt.Errorf("pass sale: held seats: %w", err)
 	}
 	return seats - n - held, nil
@@ -172,7 +182,11 @@ func passSeatQ(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig, ac
 	}
 	// A guaranteed seat is good even if the tier filled up in the meantime, for
 	// example by a renewal that was recorded very late.
-	if saleID, _, err := passOfferQ(ctx, q, accountID, tier, nowMs); err != nil {
+	offerMs := nowMs
+	if !openPage {
+		offerMs = passOfferPayMs(nowMs)
+	}
+	if saleID, _, err := passOfferQ(ctx, q, accountID, tier, offerMs); err != nil {
 		return passSeat{}, err
 	} else if saleID > 0 {
 		return passSeat{saleID, passSeatLine}, nil
@@ -284,10 +298,10 @@ func passSaleInfo(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 		}
 		total := min(plan.WaitlistSeats+plan.OpenSeats, free)
 		lineSeats := min(plan.WaitlistSeats, total)
-		guaranteed := start.Add(time.Duration(cfg.Line.Sale.GuaranteedHours) * time.Hour)
+		lineStarts, openStarts := passSaleSteps(cfg.Line.Sale, start)
 		return &PassSaleInfo{
-			Phase: PassSalePlanned, StartsAtUTC: start.Format(time.RFC3339), LineStartsAtUTC: guaranteed.Format(time.RFC3339),
-			OpenStartsAtUTC: guaranteed.Add(time.Duration(cfg.Line.Sale.LineHours) * time.Hour).Format(time.RFC3339),
+			Phase: PassSalePlanned, StartsAtUTC: start.Format(time.RFC3339), LineStartsAtUTC: lineStarts.Format(time.RFC3339),
+			OpenStartsAtUTC: openStarts.Format(time.RFC3339),
 			Seats:           total, WaitlistSeats: lineSeats, WaitlistSeatsLeft: lineSeats,
 		}, 0, nil
 	}
@@ -310,6 +324,12 @@ func passSaleInfo(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 		Phase: sale.phase(nowMs), StartsAtUTC: passUTC(sale.openedAtMs), LineStartsAtUTC: passUTC(sale.guaranteedUntilMs), OpenStartsAtUTC: passUTC(sale.lineUntilMs),
 		Seats: sale.seats, WaitlistSeats: sale.lineSeats, WaitlistSeatsLeft: max(min(sale.lineSeats-sale.lineSold, seats-taken), 0),
 	}, left, nil
+}
+
+// passSaleSteps returns when the line's step and the open step of a sale begin.
+func passSaleSteps(sale config.PassSaleConfig, start time.Time) (line, open time.Time) {
+	line = start.Add(time.Duration(sale.GuaranteedHours)*time.Hour + passOfferPayGrace)
+	return line, line.Add(time.Duration(sale.LineHours) * time.Hour)
 }
 
 func passUTC(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339) }
@@ -421,7 +441,7 @@ func (s *Store) endPassOffers(ctx context.Context, cfg config.PassPlanConfig, ti
 	}
 	missed, nowMs := 0, now.UnixMilli()
 	for _, o := range list {
-		ended := o.expiresMs <= nowMs
+		ended := o.expiresMs <= passOfferPayMs(nowMs)
 		mayBuy := o.eligible == 1
 		if mayBuy {
 			if mayBuy, err = passMayBuyQ(ctx, s.db, o.acct); err != nil {
@@ -511,11 +531,11 @@ func (s *Store) openPassSale(ctx context.Context, cfg config.PassPlanConfig, tie
 			return err
 		}
 		seats := min(plan.WaitlistSeats+plan.OpenSeats, free)
-		guaranteed := now.Add(time.Duration(cfg.Line.Sale.GuaranteedHours) * time.Hour)
+		lineStarts, openStarts := passSaleSteps(cfg.Line.Sale, now)
 		res, err := conn.ExecContext(ctx, `
 INSERT INTO pass_sales (tier, starts_at_ms, seats, line_seats, opened_at_ms, guaranteed_until_ms, line_until_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(tier, starts_at_ms) DO NOTHING`, tier, start.UnixMilli(), seats, min(plan.WaitlistSeats, seats), now.UnixMilli(),
-			guaranteed.UnixMilli(), guaranteed.Add(time.Duration(cfg.Line.Sale.LineHours)*time.Hour).UnixMilli())
+			lineStarts.UnixMilli(), openStarts.UnixMilli())
 		if err != nil {
 			return fmt.Errorf("pass sale: open: %w", err)
 		}
@@ -532,7 +552,7 @@ ON CONFLICT(tier, starts_at_ms) DO NOTHING`, tier, start.UnixMilli(), seats, min
 func (s *Store) offerPassSeats(ctx context.Context, cfg config.PassPlanConfig, tier string, now time.Time) ([]PassWaitlistOffer, error) {
 	nowMs := now.UnixMilli()
 	sale, on, err := passSaleQ(ctx, s.db, cfg.Line, tier, true)
-	if err != nil || !on || sale.phase(nowMs) != PassSaleGuaranteed || sale.guaranteedUntilMs-nowMs < passOfferMinLeft.Milliseconds() {
+	if err != nil || !on || sale.phase(nowMs) != PassSaleGuaranteed || passOfferPayMs(sale.guaranteedUntilMs)-nowMs < passOfferMinLeft.Milliseconds() {
 		return nil, err
 	}
 	var made int
@@ -612,7 +632,7 @@ func (s *Store) holdPassSeat(ctx context.Context, sale passSale, accountID, tier
 			return nil
 		}
 		ins, err := conn.ExecContext(ctx, `INSERT INTO pass_waitlist_offers (account_id, tier, sale_id, offered_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?)`,
-			accountID, tier, sale.id, nowMs, sale.guaranteedUntilMs)
+			accountID, tier, sale.id, nowMs, passOfferPayMs(sale.guaranteedUntilMs))
 		if err != nil {
 			return fmt.Errorf("pass waitlist: hold seat: %w", err)
 		}

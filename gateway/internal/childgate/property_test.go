@@ -72,10 +72,9 @@ func TestReplyScanFindsEveryAgeTheFullScanFinds(t *testing.T) {
 		r := rand.New(rand.NewSource(int64(seed)))
 		text := propText(r)
 		full := fold(enclosedDigits.Replace(text))
-		marks := map[int]bool{}
-		addListMarkers(full, marks)
+		marks := textMarks(full)
 		want := map[int]bool{}
-		for _, m := range findMatches(full, tokenize(full), func() map[int]bool { return marks }) {
+		for _, m := range findMatches(full, tokenize(full), marks.listed) {
 			if m.age {
 				want[m.start] = true
 			}

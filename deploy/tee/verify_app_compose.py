@@ -507,10 +507,11 @@ TARGETS = ("staging", "prod", "standby")
 PRELAUNCH_PATH = "deploy/tee/pre-launch.sh"
 
 
-def _run(cmd: list[str], repo: Path, **kw: Any) -> subprocess.CompletedProcess[str]:
+def _run(cmd: list[str], repo: Path, extra_env: dict[str, str] | None = None,
+         **kw: Any) -> subprocess.CompletedProcess[str]:
     if cmd and cmd[0] == "git":
         cmd = ["git", "--no-replace-objects", *cmd[1:]]
-    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    env = {**os.environ, **(extra_env or {}), "GIT_NO_REPLACE_OBJECTS": "1"}
     return subprocess.run(cmd, cwd=repo, capture_output=True, text=True, check=False, env=env, **kw)
 
 
@@ -711,7 +712,8 @@ def provenance(
     except RuntimeError as exc:
         return [str(exc)], notes
     cmd = checker if checker is not None else [sys.executable, "-B", "-P", "scripts/check_tee_compose.py", "--require-pinned"]
-    chk = _run(cmd, export_dir)
+    # The export has no git history; the checker reads pinned commits from this checkout.
+    chk = _run(cmd, export_dir, extra_env={"CHECK_TEE_COMPOSE_GIT_REPO": str(repo.resolve())})
     if chk.returncode != 0:
         errors.append(f"{sha}: check_tee_compose.py --require-pinned failed: {(chk.stderr or chk.stdout).strip()}")
     try:

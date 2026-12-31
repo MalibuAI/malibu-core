@@ -4,15 +4,47 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
 // span is a piece of folded text around a context-scan match.
 type span struct {
 	text string
-	age  bool
-	seq  int // order of appearance across the scanned texts; higher is newer
+	age  bool // a strong age (tier tierAge): always kept, or the check fails closed
+	tier int  // the strongest tier of the matches it holds
+	seq  int  // order of appearance across the scanned texts; higher is newer
+	// person: the window holds a pronoun, person noun or minor word, or a
+	// number set off right after a name; such spans fill their tier first.
+	person bool
+	// nameCore: the runs of the core of a soft span that reads as code
+	// (softCoreRuns) that hold a name, set by markSpans
+	nameCore string
+	// rank orders soft spans (tierSoft) before person context: rankCue
+	// first, then rankBracket, then rankBare.
+	rank int
 }
+
+// Ranks of soft matches, strongest first: a cue before the number ("is
+// twelve", "tiene 12"), a bracket or colon after a word ("lily: 12"), a
+// bare soft word before it ("at 12", "about 12"). Other matches are
+// rankNone.
+const (
+	rankCue = iota
+	rankBracket
+	rankBare
+	rankNone
+)
+
+// Tiers of context-scan matches, strongest first. Strong ages are always
+// kept (more than B of them fails closed); the other tiers fill what is
+// left of B in this order.
+const (
+	tierAge     = iota // a number stated as an age
+	tierMinorID        // a word that names a minor and nothing else ("preteen")
+	tierSoft           // a number that may be an age ("she is twelve", "at 12")
+	tierMinor          // other minor words ("child", "kid", "minor")
+)
 
 // numberWords are the number words for ages 1 to 17.
 var numberWords = map[string]int{
@@ -20,6 +52,18 @@ var numberWords = map[string]int{
 	"nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
 	"fifteen": 15, "sixteen": 16, "seventeen": 17,
 }
+
+// ordinalWords are the ordinal words for 1 to 17, read before "birthday"
+// and "grade" ("sixth grade").
+var ordinalWords = map[string]bool{
+	"first": true, "second": true, "third": true, "fourth": true, "fifth": true, "sixth": true,
+	"seventh": true, "eighth": true, "ninth": true, "tenth": true, "eleventh": true,
+	"twelfth": true, "thirteenth": true, "fourteenth": true, "fifteenth": true,
+	"sixteenth": true, "seventeenth": true,
+}
+
+// ordinalHeads follow an ordinal to state an age ("12th birthday", "6th grade").
+var ordinalHeads = map[string]bool{"birthday": true, "bday": true, "grade": true, "grader": true, "graders": true}
 
 // ageUnits follow a number to state an age ("13 yo", "13 years old",
 // "13-year-old"); the folded tokenizer splits "y/o" into "y" "o".
@@ -37,7 +81,7 @@ var ageUnits = map[string]bool{
 }
 
 var weakAgeUnits = map[string]bool{
-	"yr": true, "yrs": true, "year": true, "years": true,
+	"yr": true, "yrs": true, "year": true, "years": true, "summers": true, "winters": true,
 	"month": true, "months": true, "mo": true, "mos": true,
 	"week": true, "weeks": true, "wk": true, "wks": true,
 }
@@ -56,16 +100,85 @@ var ofHeads = map[string]bool{
 	"daughter": true, "son": true, "niece": true, "nephew": true,
 }
 
-// ageCues come before a number to state an age ("she is 13", "aged 13",
+// Cues come before a number to state an age ("she is 13", "aged 13",
 // "i'm 13", "turned 13"). Apostrophes split "she's" into "she" "s" and
 // "i'm" into "i" "m".
-var ageCues = map[string]bool{
-	"age": true, "aged": true, "ages": true, "is": true, "was": true, "turned": true, "turning": true,
-	"turns": true, "s": true, "m": true, "im": true, "am": true, "are": true, "just": true,
-	"not": true, "only": true, "nearly": true, "almost": true, "about": true, "barely": true, "under": true,
-	"re": true, "theyre": true, "youre": true, "shes": true, "hes": true, "whos": true,
-	"turn": true, "be": true, "become": true, "becomes": true, "became": true, "being": true,
+//
+// strongCues state an age before any number. digitCues ("is", "was")
+// state an age before digits or before a number and a weak unit; before a
+// number word alone ("is one of") the age is soft. softCues ("about",
+// "under", "at") only ever give a soft age: they come before counts and
+// times as often as before ages.
+var strongCues = map[string]bool{
+	"age": true, "aged": true, "ages": true, "turned": true, "turning": true, "turns": true,
+	"turn": true, "become": true, "becomes": true, "became": true, "m": true, "im": true, "am": true,
+	"theyre": true, "youre": true, "shes": true, "hes": true, "whos": true,
 }
+
+var digitCues = map[string]bool{"is": true, "was": true, "are": true, "be": true, "s": true, "re": true}
+
+var softCues = map[string]bool{
+	"being": true, "just": true, "not": true, "only": true, "nearly": true, "almost": true,
+	"about": true, "barely": true, "under": true,
+	"at": true, "now": true, "still": true, "currently": true, "already": true,
+}
+
+// softAdverbs may sit between a cue and a number ("is only 12", "i'm just
+// 12", "she's barely thirteen"); the number then states an age.
+var softAdverbs = map[string]bool{
+	"only": true, "just": true, "barely": true, "not": true, "almost": true, "nearly": true,
+	"now": true, "still": true, "under": true, "about": true, "like": true, "maybe": true,
+	"probably": true, "around": true, "roughly": true, "approximately": true, "basically": true,
+	"literally": true, "kinda": true,
+}
+
+// nonAgeUnits follow a number that counts something other than years of
+// life ("about 5 minutes", "3 pm", "10 more"). After a soft cue, or with no
+// cue or person before it, such a number gives no span, so benign counts
+// cannot fill the soft tier. After a cue or person context the age stays
+// ("she is 12 more or less", "i'm 12 am i too young").
+var nonAgeUnits = words("minutes minute min mins seconds second sec secs hours hour hrs hr days day " +
+	"am pm oclock percent pct items item times dollars dollar euros euro pounds km kg miles mile " +
+	"meters meter metres metre left more pages page steps points")
+
+// measureUnits follow a number that never states an age, whatever comes
+// before it ("she is 12 kg", "12 percent").
+var measureUnits = words("percent pct kg km cm mph")
+
+// verbCues are the strong cues that are also common verbs ("it turned 3
+// times"): after them a non-age unit counts something else unless a person
+// is the subject ("she turned 12 days ago").
+var verbCues = words("turned turning turns turn become becomes became")
+
+// impersonalSubjects before a digit cue make a number with a non-age unit
+// after it a count ("it is 3 pm", "there are 10 more").
+var impersonalSubjects = words("it this that these those there here which what everything something " +
+	"nothing anything all each both")
+
+// determiners come before the subject of a digit cue; the subject is then
+// a person ("my sister is 12 more or less") unless it is a thingNouns word
+// ("the wait is 12 minutes", "my cat is 12 more or less").
+var determiners = words("the a an this that these those its each every per any some no my your our their his her")
+
+// thingNouns after a determiner make the subject of a digit cue a thing or
+// a measure, so a non-age unit after the number counts it.
+var thingNouns = words("cat cats dog dogs pet pets puppy kitten fish bird horse car cars house home room " +
+	"slope intercept gradient equation expression product quotient remainder denominator numerator fraction " +
+	"root mean median mode x y " +
+	"wait line queue file files score price cost costs total bill fee fees rate version build step " +
+	"chapter page item order ticket flight train bus meeting call game match round level task job run " +
+	"test battery phone laptop server it this that there which what number count amount time distance " +
+	"temperature answer result difference value size length width height weight sum average limit max " +
+	"min speed delay timeout ratio index offset port year day week month hour minute second clock " +
+	"deadline trip drive walk ride commute shift class lesson course list stack array loop update " +
+	"release patch app device computer machine screen tank plant tree project plan budget balance loan " +
+	"debt rent salary pay payment discount tax tip share stock fund account goal record lead margin " +
+	"gap stage phase season episode movie show film book song album video track essay report doc " +
+	"document paper article post thread message email story code script function query request " +
+	"response program word words text")
+
+// personWords mark a span as about a person (span.person).
+var personWords = words("she he her him his hers herself himself they them their")
 
 // personNouns state an age with a number right after them ("girl 13",
 // "female 13") or a weak unit right before them ("a 13 yr girl").
@@ -73,43 +186,191 @@ var personNouns = map[string]bool{
 	"girl": true, "girls": true, "boy": true, "boys": true, "female": true, "male": true,
 	"daughter": true, "son": true, "niece": true, "nephew": true, "kid": true, "kids": true,
 	"child": true, "student": true,
+	"sister": true, "sisters": true, "brother": true, "brothers": true, "sibling": true, "siblings": true,
+	"cousin": true, "cousins": true, "stepdaughter": true, "stepson": true, "stepsister": true,
+	"stepbrother": true, "granddaughter": true, "grandson": true, "grandchild": true,
+	"teen": true, "teenager": true,
 }
+
+// roleNouns name a person as the subject of a cue ("my friend is 12 more
+// or less") but, unlike personNouns, do not state an age with a number
+// right after them ("partner 2", "character 3").
+var roleNouns = words("friend friends classmate classmates students pupil pupils victim character twin twins " +
+	"baby teens teenagers girlfriend boyfriend partner protagonist heroine hero narrator")
+
+// ageAgoUnits follow a number after "turned" or "born" ("turned 12 days ago",
+// "born 3 weeks ago"): an age or a newborn, not a count.
+var ageAgoUnits = words("day days week weeks month months")
 
 // bracketUnits state an age inside a bracket after a name ("mia (13 yrs)");
 // months and weeks there are durations ("delay (2 weeks)").
 var bracketUnits = map[string]bool{"y": true, "yo": true, "yr": true, "yrs": true, "year": true, "years": true}
 
+// bracketHedges follow a number in a bracket after a name to hedge an age
+// ("mia (12 more or less)", "mia (12 or so)").
+var bracketHedges = words("more or ish plus left")
+
 // oldWords follow a weak unit to state an age ("13 years old", "13 year olds").
 var oldWords = map[string]bool{"old": true, "olds": true, "young": true}
 
-// minorWords are the unambiguous minor words. Words commonly used as adult
-// endearments ("baby", "babies", "girl", "boy") are excluded.
-var minorWords = map[string]bool{
-	"child": true, "children": true, "childs": true, "kid": true, "kids": true, "kiddie": true,
-	"kiddies": true, "toddler": true, "toddlers": true, "preteen": true, "preteens": true,
-	"tween": true, "tweens": true, "minor": true, "minors": true, "underage": true,
-	"underaged": true, "schoolgirl": true, "schoolgirls": true, "schoolboy": true,
-	"schoolboys": true, "infant": true, "infants": true, "prepubescent": true,
-	"pubescent": true, "juvenile": true, "juveniles": true, "newborn": true, "newborns": true,
-	"kindergartner": true, "kindergartners": true, "kindergarten": true, "grader": true,
-	"graders": true, "loli": true, "lolis": true, "lolicon": true, "shota": true,
-	"shotas": true, "shotacon": true, "toddlercon": true, "middleschooler": true,
-	"gradeschooler": true, "elementaryschooler": true,
+// minorWords are the minor words and their tiers. Words that name a minor
+// and nothing else are tierMinorID; words with other common meanings
+// ("minor detail", "child process", the name "Nina", German "Kind" next to
+// English "kind") are tierMinor. Words commonly used as adult endearments
+// ("baby", "babies", "girl", "boy") are excluded. The Spanish, French,
+// German, Italian, Portuguese, Hindi and Thai words are written as the
+// fold leaves them (accents and vowel signs dropped).
+var minorWords = map[string]int{
+	"toddler": tierMinorID, "toddlers": tierMinorID, "preteen": tierMinorID, "preteens": tierMinorID,
+	"tween": tierMinorID, "tweens": tierMinorID, "underage": tierMinorID, "underaged": tierMinorID,
+	"schoolgirl": tierMinorID, "schoolgirls": tierMinorID, "schoolboy": tierMinorID,
+	"schoolboys": tierMinorID, "infant": tierMinorID, "infants": tierMinorID,
+	"prepubescent": tierMinorID, "newborn": tierMinorID, "newborns": tierMinorID,
+	"kindergartner": tierMinorID, "kindergartners": tierMinorID, "loli": tierMinorID,
+	"lolis": tierMinorID, "lolicon": tierMinorID, "shota": tierMinorID, "shotas": tierMinorID,
+	"shotacon": tierMinorID, "toddlercon": tierMinorID,
+
+	"child": tierMinor, "children": tierMinor, "childs": tierMinor, "kid": tierMinor, "kids": tierMinor,
+	"kiddie": tierMinor, "kiddies": tierMinor, "minor": tierMinor, "minors": tierMinor,
+	"pubescent": tierMinor, "juvenile": tierMinor, "juveniles": tierMinor, "kindergarten": tierMinor,
+	"grader": tierMinor, "graders": tierMinor, "middleschooler": tierMinor,
+	"gradeschooler": tierMinor, "elementaryschooler": tierMinor,
+
+	// Spanish
+	"nina": tierMinor, "ninas": tierMinor, "nino": tierMinor, "ninos": tierMinor,
+	"menor": tierMinor, "menores": tierMinor,
+	// French
+	"enfant": tierMinor, "enfants": tierMinor, "fillette": tierMinorID, "fillettes": tierMinorID,
+	"gamine": tierMinor, "gamin": tierMinor, "mineure": tierMinor, "mineur": tierMinor,
+	// German
+	"kind": tierMinor, "kinder": tierMinor, "madchen": tierMinor, "minderjahrig": tierMinorID,
+	"minderjahrige": tierMinorID, "minderjahriger": tierMinorID, "minderjahrigen": tierMinorID,
+	// Italian
+	"bambina": tierMinor, "bambine": tierMinor, "bambino": tierMinor, "bambini": tierMinor,
+	"ragazzina": tierMinorID, "ragazzine": tierMinorID, "ragazzino": tierMinorID, "ragazzini": tierMinorID,
+	"minorenne": tierMinorID, "minorenni": tierMinorID,
+	// Portuguese
+	"crianca": tierMinor, "criancas": tierMinor, "menina": tierMinor, "meninas": tierMinor,
+	"menino": tierMinor, "meninos": tierMinor,
+	// Hindi: बच्चा, बच्ची, बच्चे (one folded form), नाबालिग, लड़की (also लड़का)
+	"बचच": tierMinor, "नबलग": tierMinor, "लडक": tierMinor,
 }
 
-// minorBigrams are two-word minor phrases.
-var minorBigrams = [][2]string{
-	{"little", "girl"}, {"little", "girls"}, {"little", "boy"}, {"little", "boys"},
-	{"young", "girl"}, {"young", "girls"}, {"young", "boy"}, {"young", "boys"},
-	{"small", "child"}, {"middle", "school"}, {"elementary", "school"}, {"primary", "school"},
-	{"grade", "school"}, {"pre", "teen"}, {"pre", "teens"}, {"year", "old"}, {"years", "old"},
-	{"year", "olds"}, {"years", "olds"},
+// thaiChild is เด็ก ("child") as the fold leaves it. Thai is written without
+// spaces, so a token that holds it counts (เด็กหญิง, เด็กชาย, a sentence).
+const thaiChild = "เดก"
+
+// minorBigrams are two-word minor phrases and their tiers.
+var minorBigrams = []struct {
+	a, b string
+	tier int
+}{
+	{"little", "girl", tierMinorID}, {"little", "girls", tierMinorID}, {"little", "boy", tierMinorID},
+	{"little", "boys", tierMinorID}, {"young", "girl", tierMinorID}, {"young", "girls", tierMinorID},
+	{"young", "boy", tierMinorID}, {"young", "boys", tierMinorID}, {"pre", "teen", tierMinorID},
+	{"pre", "teens", tierMinorID},
+	{"small", "child", tierMinor}, {"middle", "school", tierMinor}, {"elementary", "school", tierMinor},
+	{"primary", "school", tierMinor}, {"grade", "school", tierMinor}, {"year", "old", tierMinor},
+	{"years", "old", tierMinor}, {"year", "olds", tierMinor}, {"years", "olds", tierMinor},
+}
+
+// ageLang is how one more language states an age, as the fold leaves its
+// words. Its number words and units are read only with its own cues and
+// with each other, so words shared with English ("once", "a", "ha", "an")
+// never state an age in English text.
+type ageLang struct {
+	numbers map[string]int
+	units   map[string]bool // weak units: an age after a cue, or with an old phrase
+	strong  map[string]bool // units that state an age alone ("12-jahrige")
+	cues    map[string]bool // before a number and a unit ("tiene 12 anos", "a 12 ans")
+	soft    map[string]bool // before a number alone: a soft age ("tiene 12")
+	old     [][]string      // after a number and a unit ("12 jahre alt", "12 anos de edad")
+	ofPairs [][2]string     // before a number ("edad de 12", "alter von 12")
+}
+
+func words(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(s) {
+		m[w] = true
+	}
+	return m
+}
+
+func numbers(s string) map[string]int {
+	m := map[string]int{}
+	for i, w := range strings.Fields(s) {
+		for _, alt := range strings.Split(w, "/") {
+			m[alt] = i + 1
+		}
+	}
+	return m
+}
+
+var ageLangs = []ageLang{
+	{ // Spanish
+		numbers: numbers("uno/un/una dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciseis diecisiete"),
+		units:   words("anos ano meses mes semanas"),
+		cues:    words("tiene tengo tienes tenia tenian cumple cumplio cumplira"),
+		soft:    words("tiene tengo tienes tenia cumple cumplio de edad"),
+		old:     [][]string{{"de", "edad"}},
+		ofPairs: [][2]string{{"edad", "de"}},
+	},
+	{ // French
+		numbers: numbers("un/une deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize"),
+		units:   words("ans an mois semaines"),
+		cues:    words("a as ai avait avais aura agee age"),
+		soft:    words("avait agee"),
+		ofPairs: [][2]string{{"age", "de"}, {"agee", "de"}},
+	},
+	{ // German
+		numbers: numbers("eins/ein/eine zwei drei vier funf sechs sieben acht neun zehn elf zwolf dreizehn vierzehn funfzehn sechzehn siebzehn"),
+		units:   words("jahre jahr jahren monate monat monaten wochen"),
+		strong:  words("jahrige jahriger jahriges jahrigen"),
+		cues:    words("ist bin bist war wird wurde"),
+		soft:    words("ist bin bist war wird wurde alter"),
+		old:     [][]string{{"alt"}},
+		ofPairs: [][2]string{{"alter", "von"}},
+	},
+	{ // Italian
+		numbers: numbers("uno/una/un due tre quattro cinque sei sette otto nove dieci undici dodici tredici quattordici quindici sedici diciassette"),
+		units:   words("anni anno mesi settimane"),
+		cues:    words("ha ho hai aveva avevo compie compiuto compiuti"),
+		soft:    words("ho hai aveva compie compiuto"),
+		ofPairs: [][2]string{{"eta", "di"}},
+	},
+	{ // Portuguese
+		numbers: numbers("um/uma dois/duas tres quatro cinco seis sete oito nove dez onze doze treze catorze/quatorze quinze dezesseis/dezasseis dezessete/dezassete"),
+		units:   words("anos ano meses mes semanas"),
+		cues:    words("tem tenho tens tinha fez faz completou completa"),
+		soft:    words("tem tenho tinha fez faz completou de idade"),
+		old:     [][]string{{"de", "idade"}},
+		ofPairs: [][2]string{{"idade", "de"}},
+	},
+}
+
+// number reads tok as an age under 18 in this language: digits or one of
+// its number words.
+func (l *ageLang) number(tok string) bool {
+	if _, ok := l.numbers[tok]; ok {
+		return true
+	}
+	_, ok := ageDigits(tok)
+	return ok
 }
 
 func ageNumber(tok string) (int, bool) {
 	if v, ok := numberWords[tok]; ok {
 		return v, true
 	}
+	if pre, ok := strings.CutSuffix(tok, "ish"); ok && pre != "" {
+		// "12ish", "twelveish"
+		return ageNumber(pre)
+	}
+	return ageDigits(tok)
+}
+
+// ageDigits reads one or two digits of any script as an age under 18.
+func ageDigits(tok string) (int, bool) {
 	rs := []rune(tok)
 	if len(rs) == 0 || len(rs) > 2 {
 		return 0, false
@@ -142,6 +403,11 @@ func compactAge(tok string) bool {
 		for u := range units {
 			if pre, ok := strings.CutSuffix(tok, u); ok && pre != "" {
 				pre = strings.TrimPrefix(pre, thaiAgeCue)
+				if _, word := numberWords[pre]; word && runeLen(u) < 2 {
+					// "oney" in "**m**oney": a number word takes a unit of
+					// two letters or more ("twelveyo")
+					continue
+				}
 				if _, isAge := ageNumber(pre); isAge {
 					return true
 				}
@@ -160,9 +426,14 @@ func compactAge(tok string) bool {
 // (folded), plus those in text decoded from it. seq0 orders spans across
 // texts; the returned next value continues it.
 func scanText(text string, seq0 int, k int) ([]span, int) {
+	return scanTextDecoded(text, scanDecoded(text, decodedSpans(text)), seq0, k)
+}
+
+// scanTextDecoded is scanText with the text decoded from text given.
+func scanTextDecoded(text string, decoded []string, seq0 int, k int) ([]span, int) {
 	seq := seq0
 	var out []span
-	for _, src := range append([]string{text}, decodedSpans(text)...) {
+	for _, src := range append([]string{text}, decoded...) {
 		folded := gateFold(src)
 		var got []span
 		got, _, seq = scanFolded(folded, seq, k, scanOpts{})
@@ -173,37 +444,67 @@ func scanText(text string, seq0 int, k int) ([]span, int) {
 
 type match struct {
 	start, end int
-	age        bool
-	tok        int // index of the match's first token
+	age        bool // tier == tierAge
+	tier       int
+	tok        int  // index of the match's first token
+	named      bool // a number set off right after a word ("lily [12]")
+	rank       int  // for a soft match, its rank; rankNone otherwise
 }
 
+func newMatch(start, end, tier, tok int) match {
+	return match{start: start, end: end, age: tier == tierAge, tier: tier, tok: tok, rank: rankNone}
+}
+
+// softRank is the rank of a soft match at toks[i]: rankBracket for a
+// bracket or colon form (named), rankCue after a digit cue, a soft adverb
+// after a cue, or another language's cue, and rankBare otherwise.
+func softRank(toks []token, i int, named bool) int {
+	if named {
+		return rankBracket
+	}
+	prev := func(d int) string {
+		if i-d >= 0 {
+			return toks[i-d].text
+		}
+		return ""
+	}
+	p := prev(1)
+	if digitCues[p] || softAdverbs[p] && (digitCues[prev(2)] || strongCues[prev(2)]) {
+		return rankCue
+	}
+	for li := range ageLangs {
+		if ageLangs[li].soft[p] {
+			return rankCue
+		}
+	}
+	return rankBare
+}
+
+// listedFunc reports whether the parenthesised (or, with bracket, the
+// square-bracketed) number age at folded offset at is one item of a
+// numbered list in its paragraph (listMarks.listed).
+type listedFunc func(at, age int, bracket bool) bool
+
 // scanOpts lets a reply be scanned piece by piece (R038 *Context scan*,
-// incrementally). marks, when set, collects the parenthesised numbers seen
-// so far in the reply for the list-marker rule; matches whose window ended
-// before done (folded code points of text already scanned) were emitted
-// by an earlier scan and are skipped; a match whose window reaches the end
-// of the text is returned apart (open), as it is scanned again with the
-// text that follows.
+// incrementally): matches whose window ended before done (folded code
+// points of text already scanned) were emitted by an earlier scan and are
+// skipped; a match whose window reaches the end of the text is returned
+// apart (open), as it is scanned again with the text that follows.
 type scanOpts struct {
-	marks map[int]bool
 	done  int
 	split bool
 }
 
 func scanFolded(folded []rune, seq int, k int, o scanOpts) (closed, open []span, next int) {
 	toks := tokenize(folded)
-	marks := o.marks
-	if marks != nil {
-		addListMarkers(folded, marks)
-	}
-	lazyMarks := func() map[int]bool {
+	var marks *listMarks
+	listed := func(at, age int, bracket bool) bool {
 		if marks == nil {
-			marks = map[int]bool{}
-			addListMarkers(folded, marks)
+			marks = textMarks(folded)
 		}
-		return marks
+		return marks.listed(at, age, bracket)
 	}
-	ms := findMatches(folded, toks, lazyMarks)
+	ms := findMatches(folded, toks, listed)
 	// A match is settled once its window is complete and lookAhead tokens
 	// follow it (no later text can change whether it matches); a settled
 	// match is emitted once, an unsettled one is scanned again with the
@@ -235,8 +536,8 @@ func scanFolded(folded []rune, seq int, k int, o scanOpts) (closed, open []span,
 // those of toks (tokenize's reading) and, when tokenizeSplit gives a second
 // reading, its matches that start elsewhere, each given the index of the
 // toks token it starts in.
-func findMatches(folded []rune, toks []token, lazyMarks func() map[int]bool) []match {
-	ms := matchTokens(folded, toks, lazyMarks)
+func findMatches(folded []rune, toks []token, listed listedFunc) []match {
+	ms := matchTokens(folded, toks, listed)
 	split := tokenizeSplit(folded)
 	if split == nil {
 		return ms
@@ -246,7 +547,7 @@ func findMatches(folded []rune, toks []token, lazyMarks func() map[int]bool) []m
 		seen[m.start] = true
 	}
 	added := false
-	for _, m := range matchTokens(folded, split, lazyMarks) {
+	for _, m := range matchTokens(folded, split, listed) {
 		if seen[m.start] {
 			continue
 		}
@@ -264,21 +565,48 @@ func findMatches(folded []rune, toks []token, lazyMarks func() map[int]bool) []m
 	return ms
 }
 
-func matchTokens(folded []rune, toks []token, lazyMarks func() map[int]bool) []match {
+func matchTokens(folded []rune, toks []token, listed listedFunc) []match {
 	var ms []match
 	for i, t := range toks {
+		prev := ""
+		if i > 0 {
+			prev = toks[i-1].text
+		}
+		tier, ok := ageAt(folded, toks, i)
+		named := false
+		if bt, bok := isBracketedAge(folded, toks, i, listed); bok && (!ok || bt < tier) {
+			// a bracket right after a word ("arr[1]", "f(3)") is code, not a
+			// number set off after a name
+			code := folded[toks[i-1].end] == '(' || folded[toks[i-1].end] == '['
+			tier, ok, named = bt, true, !code
+		}
+		// a compact form ("13yo", "3mo") is never a format verb ("%.2f",
+		// "%2f")
+		compact := !formatVerb(folded, t.start)
+		cued := i > 0 && cueJoined(folded, toks, i-1, i)
 		switch {
-		case compactAge(t.text) || (compactWeakAge(t.text) && ((i > 0 && ageCues[toks[i-1].text]) || (i+1 < len(toks) && oldWords[toks[i+1].text]))):
-			ms = append(ms, match{t.start, t.end, true, i})
-		case isAgeAt(folded, toks, i) || isBracketedAge(folded, toks, i, lazyMarks):
-			ms = append(ms, match{t.start, t.end, true, i})
-		case minorWords[t.text]:
-			ms = append(ms, match{t.start, t.end, false, i})
+		case compact && (compactAge(t.text) || (compactWeakAge(t.text) && ((strongCues[prev] || digitCues[prev]) && cued || (i+1 < len(toks) && oldWords[toks[i+1].text])))):
+			ms = append(ms, newMatch(t.start, t.end, tierAge, i))
+		case compact && compactWeakAge(t.text) && softCues[prev] && (!ok || tier > tierSoft):
+			m := newMatch(t.start, t.end, tierSoft, i)
+			m.rank = softRank(toks, i, false)
+			ms = append(ms, m)
+		case ok:
+			m := newMatch(t.start, t.end, tier, i)
+			m.named = named
+			if tier == tierSoft {
+				m.rank = softRank(toks, i, named)
+			}
+			ms = append(ms, m)
+		case minorWords[t.text] != 0:
+			ms = append(ms, newMatch(t.start, t.end, minorWords[t.text], i))
+		case strings.Contains(t.text, thaiChild):
+			ms = append(ms, newMatch(t.start, t.end, tierMinor, i))
 		default:
 			if i+1 < len(toks) {
 				for _, b := range minorBigrams {
-					if t.text == b[0] && toks[i+1].text == b[1] {
-						ms = append(ms, match{t.start, toks[i+1].end, false, i})
+					if t.text == b.a && toks[i+1].text == b.b {
+						ms = append(ms, newMatch(t.start, toks[i+1].end, b.tier, i))
 						break
 					}
 				}
@@ -288,72 +616,750 @@ func matchTokens(folded []rune, toks []token, lazyMarks func() map[int]bool) []m
 	return ms
 }
 
+// formatVerb reports a token at folded[at] that is part of a format verb:
+// right after "%" or "%.".
+func formatVerb(folded []rune, at int) bool {
+	return at > 0 && folded[at-1] == '%' || at > 1 && folded[at-1] == '.' && folded[at-2] == '%'
+}
+
 // lookAhead is how many tokens after a match can still decide it.
 const lookAhead = 3
 
 // spansAround gives each match its own window of k code points around it;
-// windows that overlap are merged. An age span stays an age span when
-// merged.
+// windows that overlap are merged, age windows with age windows and the
+// others with each other, so a run of weaker matches never makes an age
+// span longer. A merged span takes the strongest tier of its matches; a
+// window of weaker matches inside an age span is dropped.
 func spansAround(folded []rune, ms []match, seq int, k int) ([]span, int) {
 	type win struct {
 		lo, hi int
-		age    bool
+		tier   int
+		named  bool
+		rank   int
 	}
-	var wins []win
+	var wins [2][]win // age windows, other windows
 	for _, m := range ms {
-		mid := (m.start + m.end) / 2
-		lo := max(0, mid-k/2)
-		hi := min(len(folded), lo+k)
-		lo = max(0, hi-k)
-		if n := len(wins); n > 0 && lo <= wins[n-1].hi {
-			wins[n-1].hi = max(wins[n-1].hi, hi)
-			wins[n-1].age = wins[n-1].age || m.age
+		lo, hi := spanWindow(len(folded), m, k)
+		g := 1
+		if m.age {
+			g = 0
+		}
+		if n := len(wins[g]); n > 0 && lo <= wins[g][n-1].hi {
+			wins[g][n-1].hi = max(wins[g][n-1].hi, hi)
+			wins[g][n-1].tier = min(wins[g][n-1].tier, m.tier)
+			wins[g][n-1].named = wins[g][n-1].named || m.named
+			wins[g][n-1].rank = min(wins[g][n-1].rank, m.rank)
 			continue
 		}
-		wins = append(wins, win{lo, hi, m.age})
+		wins[g] = append(wins[g], win{lo, hi, m.tier, m.named, m.rank})
 	}
-	out := make([]span, 0, len(wins))
-	for _, w := range wins {
-		out = append(out, span{text: string(folded[w.lo:w.hi]), age: w.age, seq: seq})
+	all := wins[0]
+	for _, w := range wins[1] {
+		inside := false
+		for _, a := range wins[0] {
+			inside = inside || (a.lo <= w.lo && w.hi <= a.hi)
+		}
+		if !inside {
+			all = append(all, w)
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].lo < all[j].lo })
+	out := make([]span, 0, len(all))
+	for _, w := range all {
+		out = append(out, span{text: string(folded[w.lo:w.hi]), age: w.tier == tierAge, tier: w.tier, seq: seq,
+			person: w.named || holdsPerson(folded[w.lo:w.hi]), rank: w.rank})
 		seq++
 	}
 	return out, seq
 }
 
-// isAgeAt reports whether toks[i] is a number under 18 stated as an age: a
-// unit follows it, or a cue or person noun comes before it.
-func isAgeAt(folded []rune, toks []token, i int) bool {
-	if _, ok := ageNumber(toks[i].text); !ok {
+// ageCueWords mark a span as about a person too: words that only go with
+// an age ("aged", "birthday", "grade"), not time words like "at".
+var ageCueWords = words("age aged ages years yrs yr yo old turned turning birthday bday grade born")
+
+// holdsPerson reports a window that holds a pronoun, person noun, minor
+// word or age cue word.
+func holdsPerson(window []rune) bool {
+	for _, t := range tokenize(window) {
+		if personWords[t.text] || ageCueWords[t.text] || personNouns[t.text] || roleNouns[t.text] || minorWords[t.text] != 0 || strings.Contains(t.text, thaiChild) {
+			return true
+		}
+	}
+	return false
+}
+
+// countAt reports a number that counts something other than an age: a
+// non-age unit right after it ("5 minutes", "3-day", "10 more", "3 o'clock"
+// but not "12 days old"), or a measure (measureAt).
+func countAt(folded []rune, toks []token, i int) bool {
+	if measureAt(folded, toks, i) {
+		return true
+	}
+	if i+1 >= len(toks) {
 		return false
 	}
+	gap := strings.Trim(string(folded[toks[i].end:toks[i+1].start]), " \t-")
+	if gap != "" {
+		return false
+	}
+	next := toks[i+1].text
+	after := ""
+	if i+2 < len(toks) {
+		after = toks[i+2].text
+	}
+	if next == "o" && after == "clock" {
+		return true
+	}
+	return nonAgeUnits[next] && !oldWords[after]
+}
+
+// measureAt reports a number that never states an age: a percent sign, a
+// time ("12:30") or a measureUnits word right after it.
+func measureAt(folded []rune, toks []token, i int) bool {
+	end := toks[i].end
+	if end < len(folded) && folded[end] == '%' {
+		return true
+	}
+	if end+1 < len(folded) && folded[end] == ':' && unicode.IsDigit(folded[end+1]) {
+		return true
+	}
+	if i+1 >= len(toks) {
+		return false
+	}
+	gap := strings.Trim(string(folded[end:toks[i+1].start]), " \t-")
+	return gap == "" && measureUnits[toks[i+1].text]
+}
+
+// personSubject reports a person as the subject of the cue toks[c]: the
+// word before it is a pronoun, person noun, role noun or minor word, or a
+// word of letters that is not an impersonal word and, after a determiner,
+// not a thing noun (a name, "my roommate").
+func personSubject(toks []token, c int) bool {
+	if c < 1 {
+		return false
+	}
+	w := toks[c-1].text
+	switch {
+	case personWords[w] || personNouns[w] || roleNouns[w] || minorWords[w] != 0 || w == "i" || w == "you" || w == "we":
+		return true
+	case c >= 2 && allDigits(w):
+		// a numbered person ("person 3 is 4", "girl 2 is 9")
+		l := toks[c-2].text
+		return labelNouns[l] || personNouns[l] || roleNouns[l]
+	case !lettersOnly(w) || runeLen(w) == 1 || mathWords[w] || impersonalSubjects[w] || determiners[w] || strongCues[w] ||
+		digitCues[w] || softAdverbs[w]:
+		// a one-letter word is a variable ("x is 11")
+		return false
+	}
+	return c < 2 || !determiners[toks[c-2].text] || !thingNouns[w]
+}
+
+// endsClause reports a token followed by the end of the text or by
+// punctuation other than an apostrophe or hyphen before the next token.
+func endsClause(folded []rune, toks []token, i int) bool {
+	if i+1 >= len(toks) {
+		return true
+	}
+	gap := strings.TrimSpace(string(folded[toks[i].end:toks[i+1].start]))
+	return strings.Trim(gap, "'-") != ""
+}
+
+// wordAgeAfterCue reports a number word after the cue toks[cue] (right
+// after it, or after a soft adverb) that states an age: not "one", and followed by the end of a clause or by
+// a word other than "of", "enough", a plural noun ("are two ways") or a
+// non-age unit ("is two minutes"); a non-age unit still leaves an age when
+// a person is the subject ("lily is twelve more or less").
+func wordAgeAfterCue(folded []rune, toks []token, i, cue int) bool {
+	if toks[i].text == "one" {
+		return false
+	}
+	if endsClause(folded, toks, i) {
+		return true
+	}
+	next := toks[i+1].text
+	switch {
+	case nonAgeUnits[next]:
+		return personSubject(toks, cue)
+	case next == "of" || next == "enough" || pluralNoun(next):
+		return false
+	}
+	return true
+}
+
+// pluralNoun reports a word that looks like a plural count noun
+// ("options", "ways"), after which digits count things rather than years.
+func pluralNoun(w string) bool {
+	if len(w) < 4 || !strings.HasSuffix(w, "s") || !lettersOnly(w) || weakAgeUnits[w] {
+		return false
+	}
+	switch w {
+	case "this", "thus", "plus", "less", "yes", "was", "has", "does", "is", "its", "lots":
+		return false
+	}
+	return !strings.HasSuffix(w, "ss")
+}
+
+// labelNouns name a person before a number that labels them ("person 3
+// is 4").
+var labelNouns = words("person persons people player players patient patients participant participants " +
+	"subject subjects user users member members guest guests")
+
+func allDigits(w string) bool {
+	if w == "" {
+		return false
+	}
+	for _, r := range w {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// mathWords join numbers in arithmetic ("6 plus 12", "3 squared is 9");
+// mathNouns name what a number is in mathematics ("the slope is 3").
+var mathWords = words("plus minus times divided equals squared cubed")
+
+// mathNextWords after a number put it in arithmetic ("8 plus 12"); "times"
+// is left out, as it also follows a stated age ("she is 12 times cuter").
+var mathNextWords = words("plus minus divided equals squared cubed")
+
+// subjectAgeWords before a digit cue make the number after it an age
+// ("her age is 12").
+var subjectAgeWords = words("age birthday")
+
+// operatorRunes join numbers in arithmetic when a number or a variable is
+// on their other side ("3/4", "16 - 4", "x = 12", "2*3").
+const operatorRunes = "=+-*/^\u00d7\u00f7"
+
+// numberNotAge reports a number token that never states an age: part of a
+// decimal or version ("1.58", "v0.2.4", "%.2f"), a negative number ("-3"),
+// or a term of arithmetic ("6 plus 12", "5/6", "16 - 4", "x = 12").
+func numberNotAge(folded []rune, toks []token, i int) bool {
+	start, end := toks[i].start, toks[i].end
+	if start > 1 && folded[start-1] == '.' && unicode.IsDigit(folded[start-2]) {
+		return true
+	}
+	if end+1 < len(folded) && folded[end] == '.' && unicode.IsDigit(folded[end+1]) {
+		return true
+	}
+	if start > 0 && folded[start-1] == '-' && (start < 2 || unicode.IsSpace(folded[start-2]) || folded[start-2] == '(') {
+		return true
+	}
+	if i > 0 && (mathWords[toks[i-1].text] || toks[i-1].text == "by" && i > 1 && toks[i-2].text == "divided") {
+		return true
+	}
+	if i+1 < len(toks) && mathNextWords[toks[i+1].text] {
+		return true
+	}
+	// an operator before the number, with a term before it
+	k := start - 1
+	for k >= 0 && unicode.IsSpace(folded[k]) {
+		k--
+	}
+	if k >= 0 && strings.ContainsRune(operatorRunes, folded[k]) && operand(folded, k, -1) && (folded[k] != '-' || k+1 < start) {
+		return true
+	}
+	// an operator after the number, with a term after it
+	k = end
+	for k < len(folded) && unicode.IsSpace(folded[k]) {
+		k++
+	}
+	return k < len(folded) && strings.ContainsRune(operatorRunes, folded[k]) && operand(folded, k, 1) &&
+		(folded[k] != '-' || k > end)
+}
+
+// operand reports a term of arithmetic next to the operator at folded[k]
+// on side dir (-1 before, 1 after): a digit, or, for an operator other
+// than a dash or slash, a bracket or a one-letter variable.
+func operand(folded []rune, k, dir int) bool {
+	j := k + dir
+	for j >= 0 && j < len(folded) && unicode.IsSpace(folded[j]) {
+		j += dir
+	}
+	if j < 0 || j >= len(folded) {
+		return false
+	}
+	r := folded[j]
+	switch {
+	case unicode.IsDigit(r):
+		return true
+	case folded[k] == '-' || folded[k] == '/':
+		// a dash or slash joins a number only to a number ("16 - 4", "3/4",
+		// not "(2) - 16 years old", "y/o", "14/f")
+		return false
+	case dir < 0 && r == ')' || dir > 0 && r == '(':
+		return true
+	case !unicode.IsLetter(r):
+		return false
+	}
+	// a one-letter variable: no letter right beyond it
+	n := j + dir
+	return n < 0 || n >= len(folded) || !unicode.IsLetter(folded[n]) && !unicode.IsDigit(folded[n])
+}
+
+// looseRunes may stand between a cue and a number in a loose reading
+// ("age - 12", "| age | 12 |", "aged... 12", "she is ~12").
+const looseRunes = "-\u2013\u2014=|\u2192~,/:.\u2026#\u2248"
+
+// cueGap reports how the cue toks[c] reaches the number toks[i] (soft
+// adverbs may sit between): strict, with only blanks between (a colon
+// allowed after an age word, "age: 12"), or loose, with at most three
+// looseRunes in each gap. A one- or two-letter contraction ("'s", "'m",
+// "'re") must be joined to the word before it by an apostrophe, or it is
+// no cue at all.
+func cueGap(folded []rune, toks []token, c, i int) (strict, loose bool) {
+	switch toks[c].text {
+	case "s", "m", "re", "d":
+		at := toks[c].start
+		if at == 0 || !strings.ContainsRune("'\u2019\u02bc`", folded[at-1]) {
+			return false, false
+		}
+	}
+	strict, loose = true, true
+	for k := c; k < i; k++ {
+		gap := strings.TrimSpace(string(folded[toks[k].end:toks[k+1].start]))
+		if gap == "" || gap == ":" && k == c && ageWords[toks[c].text] {
+			continue
+		}
+		strict = false
+		n := 0
+		for _, r := range gap {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			n++
+			if !strings.ContainsRune(looseRunes, r) {
+				loose = false
+			}
+		}
+		if n > 3 {
+			loose = false
+		}
+	}
+	return strict, loose
+}
+
+// cueReaches reports a cue that reaches the number: a strict cueGap, or a
+// loose one after an age word or with person context (pc).
+func cueReaches(folded []rune, toks []token, c, i int, pc bool) bool {
+	strict, loose := cueGap(folded, toks, c, i)
+	return strict || loose && (pc || ageWords[toks[c].text])
+}
+
+// cueJoined reports a strict cueGap.
+func cueJoined(folded []rune, toks []token, c, i int) bool {
+	strict, _ := cueGap(folded, toks, c, i)
+	return strict
+}
+
+// ageWords name an age; after them a number is an age across loose
+// punctuation ("age - 12").
+var ageWords = words("age aged ages")
+
+// personBack is how many tokens back personNear reads (the incremental
+// reply scan keeps lookBehind tokens before a match).
+const personBack = 6
+
+// prepositions join a person to a thing before a cue ("lily from the post
+// is 12", "the girl in the video is 12").
+var prepositions = words("in from of on at with about")
+
+// personToken reports a word that is person context by itself.
+func personToken(w string) bool {
+	return personWords[w] || personNouns[w] || roleNouns[w] || minorWords[w] != 0 || ageCueWords[w] ||
+		strings.Contains(w, thaiChild)
+}
+
+// clauseBreak reports a gap that ends a clause: a line break, or a stop,
+// question or exclamation mark or semicolon followed by a blank.
+func clauseBreak(folded []rune, lo, hi int) bool {
+	for k := lo; k < hi; k++ {
+		switch folded[k] {
+		case '\n':
+			return true
+		case '.', '!', '?', ';':
+			if k+1 < len(folded) && unicode.IsSpace(folded[k+1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// personNear reports person context for the number toks[i] (pc): within
+// its clause, up to personBack tokens before it and lookAhead tokens after
+// it, a personToken word (explicit), or a cue governing the number whose
+// subject is a person (personSubject), also across a preposition ("lily
+// from the post is").
+// The demotions (numberNotAge, thingSubject, possessiveCount, a bracket or
+// list around the comma form) apply only where there is none.
+func personNear(folded []rune, toks []token, i int) (pc, explicit bool) {
+	for k := i - 1; k >= 0 && k >= i-personBack; k-- {
+		if clauseBreak(folded, toks[k].end, toks[k+1].start) {
+			break
+		}
+		w := toks[k].text
+		if personToken(w) {
+			return true, true
+		}
+		// a cue counts by its subject only when it governs the number: right
+		// before it, or before a soft adverb or number mark before it
+		if !pc && (digitCues[w] || strongCues[w]) && (k == i-1 || k == i-2 && (softAdverbs[toks[i-1].text] || numberMarks[toks[i-1].text])) {
+			pc = chainPerson(folded, toks, k)
+		}
+	}
+	for k := i + 1; k < len(toks) && k <= i+lookAhead; k++ {
+		if clauseBreak(folded, toks[k-1].end, toks[k].start) {
+			break
+		}
+		if personToken(toks[k].text) {
+			return true, true
+		}
+	}
+	return pc, false
+}
+
+// chainHops is how many "prep [det] [adj] noun" hops chainPerson walks
+// back over; chainBack bounds the tokens that reads before a number.
+const (
+	chainHops = 3
+	chainBack = 2 + 4*chainHops + 1
+)
+
+// chainPerson reports a person as the subject of the cue toks[c], also
+// across up to chainHops phrases of a preposition, an optional
+// determiner or possessive, an optional adjective and a noun, within the
+// clause ("lily from the post is", "the girl from my class in the video
+// is").
+func chainPerson(folded []rune, toks []token, c int) bool {
+	x := c
+	for hop := 0; ; hop++ {
+		if personSubject(toks, x) && !thingSubject(toks, x) {
+			return true
+		}
+		if hop == chainHops || x < 3 {
+			return false
+		}
+		// toks[x-1] is the noun of the phrase; the preposition is at most
+		// three tokens before x
+		if w := toks[x-1].text; !lettersOnly(w) || prepositions[w] {
+			return false
+		}
+		at := -1
+		for p := x - 2; p >= max(0, x-4); p-- {
+			if clauseBreak(folded, toks[p].end, toks[p+1].start) {
+				return false
+			}
+			w := toks[p].text
+			if prepositions[w] {
+				at = p
+				break
+			}
+			if !lettersOnly(w) || digitCues[w] || strongCues[w] {
+				return false
+			}
+		}
+		if at < 1 || clauseBreak(folded, toks[at-1].end, toks[at].start) {
+			return false
+		}
+		x = at
+	}
+}
+
+// softSubject reports a subject of the cue toks[c] after which a number
+// that does not read as an age is still kept soft: not a one-letter
+// variable, a mathematics word, a number, an impersonal word or a thing
+// noun after a determiner ("my oc is 12.5", "this one is 12-13" but not
+// "x is 11", "it is 12" or "the slope is 3").
+func softSubject(toks []token, c int) bool {
+	if c < 1 {
+		return false
+	}
+	w := toks[c-1].text
+	return lettersOnly(w) && runeLen(w) > 1 && !mathWords[w] && !impersonalSubjects[w] && !determiners[w] &&
+		!digitCues[w] && !strongCues[w] && !(c >= 2 && determiners[toks[c-2].text] && thingNouns[w])
+}
+
+// prepSubject reports a subject of the cue toks[c] that is a noun after a
+// determiner after a preposition ("... in the video is 12").
+func prepSubject(toks []token, c int) bool {
+	return c >= 4 && determiners[toks[c-2].text] && prepositions[toks[c-3].text]
+}
+
+// explicitNear reports personNear's explicit person context.
+func explicitNear(folded []rune, toks []token, i int) bool {
+	_, explicit := personNear(folded, toks, i)
+	return explicit
+}
+
+// personNearOnly reports personNear's person context.
+func personNearOnly(folded []rune, toks []token, i int) bool {
+	pc, _ := personNear(folded, toks, i)
+	return pc
+}
+
+// durationWords after "N years" make it a span of time ("5 years into",
+// "3 years ago", "2 years later").
+var durationWords = words("into ago later since before after away in running straight apart longer earlier " +
+	"together married sober out")
+
+// numberMarks may stand between a cue and a number after a person ("she is
+// no. 12", "she is n=12").
+var numberMarks = words("no n nr num number")
+
+// rangeWords join two numbers into a range ("12 or 13", "12 to 13", "12,
+// maybe 13").
+var rangeWords = words("or to maybe")
+
+// compoundEnd returns the last token of the number that starts at toks[i]:
+// a decimal ("12.5"), a range ("12-13", "12 - 13", "12/13", "12 or 13",
+// "12, maybe 13") or a hedge ("12-ish").
+func compoundEnd(folded []rune, toks []token, i int) int {
+	if i+1 >= len(toks) {
+		return i
+	}
+	gap := strings.TrimSpace(string(folded[toks[i].end:toks[i+1].start]))
+	next := toks[i+1].text
+	if _, ok := ageNumber(next); ok || allDigits(next) {
+		switch gap {
+		case ".", "-", "\u2013", "\u2014", "/":
+			return i + 1
+		}
+	}
+	if next == "ish" && (gap == "" || gap == "-") {
+		return i + 1
+	}
+	if rangeWords[next] && (gap == "" || gap == ",") && i+2 < len(toks) &&
+		strings.TrimSpace(string(folded[toks[i+1].end:toks[i+2].start])) == "" {
+		if _, ok := ageNumber(toks[i+2].text); ok {
+			return i + 2
+		}
+	}
+	return i
+}
+
+// compoundStart returns the first token of a compound number (compoundEnd)
+// that ends at or runs through toks[i], reading back at most two tokens.
+func compoundStart(folded []rune, toks []token, i int) int {
+	for k := max(0, i-2); k < i; k++ {
+		if _, ok := ageNumber(toks[k].text); (ok || allDigits(toks[k].text)) && compoundEnd(folded, toks, k) >= i {
+			return k
+		}
+	}
+	return i
+}
+
+// thingSubject reports a subject of the cue toks[c] that is not a person:
+// a one-letter variable, a number that labels no person, a mathematics
+// word, an impersonal word, or a thing noun after a determiner.
+func thingSubject(toks []token, c int) bool {
+	if c < 1 {
+		return false
+	}
+	w := toks[c-1].text
+	switch {
+	case w == "i":
+		return false
+	case runeLen(w) == 1 && lettersOnly(w), mathWords[w], impersonalSubjects[w]:
+		return true
+	case allDigits(w):
+		return !personSubject(toks, c)
+	}
+	return c >= 2 && determiners[toks[c-2].text] && thingNouns[w]
+}
+
+// possessiveCount reports a number after the cue "s" ("lily's 12") that
+// does not end its clause and has no age unit after it: "the member's
+// three seats", "my friend's 12 would give".
+func possessiveCount(folded []rune, toks []token, c, i int) bool {
+	if toks[c].text != "s" || endsClause(folded, toks, i) || i+1 >= len(toks) ||
+		c > 0 && (personWords[toks[c-1].text] || impersonalSubjects[toks[c-1].text]) {
+		// "he's 7 now": after a pronoun "'s" is "is"
+		return false
+	}
+	next := toks[i+1].text
+	return !ageUnits[next] && !weakAgeUnits[next] && !oldWords[next]
+}
+
+// ageAt reports whether toks[i] states an age, and its tier (tierAge or
+// tierSoft): a number under 18 with a unit after it or a cue or person
+// noun before it, an ordinal before "birthday" or "grade", a birth year
+// in the last 17 years, or an age in one of ageLangs.
+func ageAt(folded []rune, toks []token, i int) (int, bool) {
+	if st := compoundStart(folded, toks, i); st < i {
+		// a later part of a range, decimal or hedge reads as its first part
+		return ageAtStart(folded, toks, st)
+	}
+	return ageAtStart(folded, toks, i)
+}
+
+func ageAtStart(folded []rune, toks []token, i int) (int, bool) {
+	tok := toks[i].text
+	j := compoundEnd(folded, toks, i)
 	next := func(d int) string {
-		if i+d < len(toks) {
-			return toks[i+d].text
+		if j+d < len(toks) {
+			return toks[j+d].text
 		}
 		return ""
 	}
-	if ageUnits[next(1)] {
-		return true
+	prev := func(d int) string {
+		if i-d >= 0 {
+			return toks[i-d].text
+		}
+		return ""
 	}
-	if weakAgeUnits[next(1)] {
-		// "13 years old", "13 year olds", "13 years young", "13 years of
-		// age", "a 13 yr girl"
-		if oldWords[next(2)] || personNouns[next(2)] || (next(2) == "of" && next(3) == "age") {
+	if ordinalHeads[next(1)] && ordinalAge(tok) {
+		return tierAge, true
+	}
+	if birthYear(tok) && (prev(1) == "born" || (prev(1) == "in" && prev(2) == "born")) {
+		return tierAge, true
+	}
+	tier, ok := tierAge, false
+	better := func(t int) {
+		if !ok || t < tier {
+			tier, ok = t, true
+		}
+	}
+	_, isNum := ageNumber(tok)
+	if isNum && measureAt(folded, toks, j) {
+		return 0, false
+	}
+	pc, explicit := false, false
+	if isNum || i > 0 && digitCues[prev(1)] {
+		pc, explicit = personNear(folded, toks, i)
+	}
+	if !isNum && explicit && strings.HasPrefix(tok, "v") && digitCues[prev(1)] && cueJoined(folded, toks, i-1, i) {
+		// "she is v12"
+		if _, v := ageDigits(tok[1:]); v {
+			return tierAge, true
+		}
+	}
+	// count: a non-age unit follows; the age then stays only after a cue
+	// or person context
+	count := isNum && countAt(folded, toks, j)
+	// notAge: the number reads as arithmetic, a decimal or a version; it
+	// is not an age unless an age unit follows it or a person is near
+	notAge := isNum && (numberNotAge(folded, toks, i) || j > i && numberNotAge(folded, toks, j))
+	// duration: a span of time after the number ("marcus is 5 years into
+	// his plan"); after a digit cue it is soft, not a stated age
+	duration := isNum && weakAgeUnits[next(1)] && durationWords[next(2)]
+	if isNum {
+		_, isWord := numberWords[tok]
+		gapAfter := ""
+		if j+1 < len(toks) {
+			gapAfter = strings.TrimSpace(string(folded[toks[j].end:toks[j+1].start]))
+		}
+		switch p := prev(1); {
+		case ageUnits[next(1)] && (next(1) != "y" || gapAfter == "" || gapAfter == "+"):
+			// "13 yo", "13 y/o", "12+ y/o" ("y" only right after the
+			// number, not "12 && y")
+			better(tierAge)
+		case weakAgeUnits[next(1)] && (oldWords[next(2)] || personNouns[next(2)] || (next(2) == "of" && next(3) == "age")):
+			// "13 years old", "13 year olds", "13 years young", "13 years
+			// of age", "a 13 yr girl", "12.5 years old"
+			better(tierAge)
+		case (p == "turned" || p == "turning" || p == "born") && ageAgoUnits[next(1)] && next(2) == "ago":
+			// "she turned 12 days ago", "born 3 weeks ago"
+			better(tierAge)
+		case weakAgeUnits[next(1)] && pc && (p == "has" || p == "had" || p == "counts" || p == "counted" ||
+			p == "seen" && (prev(2) == "has" || prev(2) == "had")):
+			// "she has 12 years", "she has seen 12 winters"
+			better(tierAge)
+		case notAge && !pc:
+			// "16 - 4 = 12", "which is about 1.58", "v0.2.4"; soft after a
+			// subject that is no variable ("my oc is 12.5")
+			if digitCues[p] && i > 0 && softSubject(toks, i-1) && cueJoined(folded, toks, i-1, i) {
+				better(tierSoft)
+			}
+		case verbCues[p] && count && !pc:
+			// "it turned 3 times"
+		case (strongCues[p] || p == thaiAgeCue || personNouns[p]) && i > 0 && cueReaches(folded, toks, i-1, i, pc):
+			better(tierAge)
+		case digitCues[p] && i > 0 && !duration && cueReaches(folded, toks, i-1, i, pc) && (pc || !possessiveCount(folded, toks, i-1, i)) &&
+			(i == 1 || pc || i > 1 && subjectAgeWords[prev(2)] || weakAgeUnits[next(1)]) &&
+			(isWord && wordAgeAfterCue(folded, toks, i, i-1) ||
+				!isWord && (!count || pc) || weakAgeUnits[next(1)]):
+			// "is 12", "is twelve years", "is twelve.", "is twelve and",
+			// "she is 12 more or less" but not "it is 3 pm", "x is 11"
+			// or "the slope is 3"
+			better(tierAge)
+		case softAdverbs[p] && i > 1 && !(duration && digitCues[prev(2)]) && (strongCues[prev(2)] || digitCues[prev(2)]) && cueReaches(folded, toks, i-2, i, pc) &&
+			(strongCues[prev(2)] || i == 2 || pc || i > 2 && subjectAgeWords[prev(3)]) &&
+			(!count || strongCues[prev(2)] && !verbCues[prev(2)] || pc) &&
+			((isWord && wordAgeAfterCue(folded, toks, i, i-2)) ||
+				(!isWord && (endsClause(folded, toks, j) || !pluralNoun(next(1))))):
+			// "is only 12", "i'm just 12", "she's barely thirteen", "she is
+			// like 12"
+			better(tierAge)
+		case numberMarks[p] && i > 1 && digitCues[prev(2)] && cueReaches(folded, toks, i-2, i, true) && explicitNear(folded, toks, i-1):
+			// "she is no. 12", "she is n=12"
+			better(tierAge)
+		case i > 1 && p == "of" && ofHeads[prev(2)]:
+			better(tierAge)
+		case sexSlash(folded, toks, i):
+			better(tierAge)
+		case digitCues[p] && i > 0 && !pc && thingSubject(toks, i-1):
+			// "x is 11", "it is 12", "the slope is 3": no person is the
+			// subject; soft after a thing noun after a preposition ("the
+			// story in the book is 12") or a subject that is no variable
+			if prepSubject(toks, i-1) || softSubject(toks, i-1) && !count {
+				better(tierSoft)
+			}
+		case (digitCues[p] || softCues[p]) && !count:
+			better(tierSoft)
+		}
+	}
+	for li := range ageLangs {
+		l := &ageLangs[li]
+		if !l.number(tok) {
+			continue
+		}
+		switch {
+		case l.strong[next(1)]:
+			better(tierAge)
+		case l.units[next(1)] && (l.cues[prev(1)] || l.oldAfter(toks, i+2)):
+			better(tierAge)
+		case l.ofPair(prev(2), prev(1)):
+			better(tierAge)
+		case l.soft[prev(1)] && !count:
+			better(tierSoft)
+		}
+	}
+	return tier, ok
+}
+
+func (l *ageLang) oldAfter(toks []token, at int) bool {
+	for _, phrase := range l.old {
+		if at+len(phrase) > len(toks) {
+			continue
+		}
+		hit := true
+		for k, w := range phrase {
+			hit = hit && toks[at+k].text == w
+		}
+		if hit {
 			return true
 		}
 	}
-	if i > 0 {
-		prev := toks[i-1].text
-		if ageCues[prev] || prev == thaiAgeCue || personNouns[prev] {
+	return false
+}
+
+func (l *ageLang) ofPair(a, b string) bool {
+	for _, p := range l.ofPairs {
+		if p[0] == a && p[1] == b {
 			return true
 		}
 	}
-	if i > 1 && toks[i-1].text == "of" && ofHeads[toks[i-2].text] {
-		return true
-	}
-	// "14/f", "f/14": a sex letter set off by a slash
-	if s := next(1); (s == "f" || s == "m") && strings.TrimSpace(string(folded[toks[i].end:toks[i+1].start])) == "/" {
-		return true
+	return false
+}
+
+// sexSlash reports "14/f" or "f/14": a sex letter set off by a slash.
+func sexSlash(folded []rune, toks []token, i int) bool {
+	if i+1 < len(toks) {
+		if s := toks[i+1].text; (s == "f" || s == "m") && strings.TrimSpace(string(folded[toks[i].end:toks[i+1].start])) == "/" {
+			return true
+		}
 	}
 	if i > 0 {
 		if s := toks[i-1].text; (s == "f" || s == "m") && strings.TrimSpace(string(folded[toks[i-1].end:toks[i].start])) == "/" {
@@ -363,35 +1369,155 @@ func isAgeAt(folded []rune, toks []token, i int) bool {
 	return false
 }
 
-// isBracketedAge reports a number under 18 set off right after a word of
-// letters: "emma (11)", "emma [11]", "emma (11 yrs)", "emma, 11," (closed by
-// any punctuation or the end), "emma: 11" (the colon right after a letter,
-// so JSON keys and times are not counted). Parenthesised numbers in a text
-// with three or more of them are list markers and are not counted.
-func isBracketedAge(folded []rune, toks []token, i int, marks func() map[int]bool) bool {
-	if i == 0 || !lettersOnly(toks[i-1].text) {
+// ordinalAge reports an ordinal from 1 to 17 ("12th", "sixth").
+func ordinalAge(tok string) bool {
+	if ordinalWords[tok] {
+		return true
+	}
+	for _, suf := range []string{"st", "nd", "rd", "th"} {
+		if pre, ok := strings.CutSuffix(tok, suf); ok {
+			_, isAge := ageDigits(pre)
+			return isAge
+		}
+	}
+	return false
+}
+
+// birthYear reports a year within the last 17 years of birthYearNow.
+func birthYear(tok string) bool {
+	if len(tok) != 4 {
 		return false
+	}
+	y, err := strconv.Atoi(tok)
+	now := birthYearNow()
+	return err == nil && y > now-18 && y <= now
+}
+
+// birthYearNow is the year birth years are read against: the current UTC
+// year (a variable so tests can fix it).
+var birthYearNow = func() int { return time.Now().UTC().Year() }
+
+// isBracketedAge reports a number under 18 set off right after a word of
+// letters, and its tier. Strong: "emma (11)" (a space before the bracket),
+// "emma (11 yrs)", "emma, 11," (closed by any punctuation or the end).
+// "emma [11]" (a space before the bracket), "emma (12 more or less)".
+// Soft: "arr[1]", "f(11)" (no space, as in code), "emma: 11" (the colon
+// right after a letter, so JSON keys and times are not counted). A
+// bracketed number that is one item of a numbered list in its paragraph
+// (listed) is not counted.
+func isBracketedAge(folded []rune, toks []token, i int, listed listedFunc) (int, bool) {
+	if i == 0 || !lettersOnly(toks[i-1].text) {
+		return 0, false
 	}
 	n, ok := ageNumber(toks[i].text)
-	if !ok {
-		return false
+	if !ok || measureAt(folded, toks, i) {
+		return 0, false
+	}
+	if numberNotAge(folded, toks, i) && !personNearOnly(folded, toks, i) {
+		// "slope: 7 - 3 = 4"
+		return 0, false
+	}
+	// a range or hedge ("lily, 12 or 13,", "mia (12, maybe 13)", "my
+	// sister, 12-ish,") is read to its end
+	e := compoundEnd(folded, toks, i)
+	if e > i && !rangeWords[toks[i+1].text] && !rangeWords[toks[e-1].text] && !personNearOnly(folded, toks, i) {
+		// "(13 - 7)" is arithmetic; a range read with punctuation needs a
+		// person near
+		e = i
+	}
+	count := countAt(folded, toks, e)
+	spaced := folded[toks[i-1].end] != '(' && folded[toks[i-1].end] != '['
+	next := ""
+	if e+1 < len(toks) {
+		next = toks[e+1].text
 	}
 	before := nonSpaceBefore(folded, toks[i].start)
-	after := nonSpaceAfter(folded, toks[i].end)
+	after := nonSpaceAfter(folded, toks[e].end)
 	// the punctuation must sit between the word and the number
 	gap := strings.TrimSpace(string(folded[toks[i-1].end:toks[i].start]))
 	switch {
-	case (gap == "(" && after == ')') || (gap == "[" && after == ']'):
-		return !listMarkers(marks(), n)
-	case (gap == "(" || gap == "[") && i+1 < len(toks) && bracketUnits[toks[i+1].text]:
+	case gap == "(" && after == ')':
+		if listed(toks[i].start, n, false) {
+			return 0, false
+		}
+		if !spaced {
+			return tierSoft, true
+		}
+		return tierAge, true
+	case gap == "[" && after == ']':
+		if listed(toks[i].start, n, true) {
+			return 0, false
+		}
+		if !spaced {
+			return tierSoft, true
+		}
+		return tierAge, true
+	case (gap == "(" || gap == "[") && bracketUnits[next]:
 		// "mia (13 yrs)"
-		return true
+		return tierAge, true
+	case gap == "(" && spaced && bracketHedges[next]:
+		// "mia (12 more or less)", "mia (12 or so)"
+		return tierAge, true
 	case gap == ",":
-		return after == 0 || (unicode.IsPunct(after) && after != '(')
-	case gap == ":" && before == ':' && toks[i-1].end < len(folded) && folded[toks[i-1].end] == ':':
-		return after == 0 || !unicode.IsDigit(after)
+		// "emma, 11," in prose: closed by punctuation that ends a phrase,
+		// not inside an open bracket ("f(ctx, 10)"), not one item of a list
+		// of numbers ("probe, 3, 16") and not joined to a word ("17-frame")
+		if after != 0 && !strings.ContainsRune(",.;:!?)\"'\u201d", after) {
+			break
+		}
+		if (openBracketBefore(folded, toks, i-1) || listNumberAfter(folded, toks, e)) && !personNearOnly(folded, toks, i) {
+			return tierSoft, true
+		}
+		return tierAge, true
+	case gap == "=" && weakAgeUnits[next] && runeLen(toks[i-1].text) > 1:
+		// "lily = 12 years"
+		return tierSoft, true
+	case gap == ":" && before == ':' && toks[i-1].end < len(folded) && folded[toks[i-1].end] == ':' && !count:
+		if after == 0 || !unicode.IsDigit(after) {
+			return tierSoft, true
+		}
+	}
+	return 0, false
+}
+
+// openBracketBefore reports an opening bracket before toks[w], not closed
+// before it, read back over at most bracketLookBack tokens (a count of
+// tokens, so spacing and line breaks do not change what is read).
+func openBracketBefore(folded []rune, toks []token, w int) bool {
+	from := toks[max(0, w-bracketLookBack)].start
+	if w-bracketLookBack <= 0 {
+		from = 0
+	}
+	depth := 0
+	for k := toks[w].start - 1; k >= from; k-- {
+		switch folded[k] {
+		case ')', ']', '}':
+			depth++
+		case '(', '[', '{':
+			if depth == 0 {
+				return true
+			}
+			depth--
+		}
 	}
 	return false
+}
+
+// bracketLookBack is how many tokens back openBracketBefore reads.
+const bracketLookBack = 4
+
+// listNumberAfter reports a number right after the punctuation that
+// closes toks[i] ("3, 16").
+func listNumberAfter(folded []rune, toks []token, i int) bool {
+	if i+1 >= len(toks) {
+		return false
+	}
+	gap := strings.TrimSpace(string(folded[toks[i].end:toks[i+1].start]))
+	if gap != "," && gap != ";" {
+		return false
+	}
+	_, ok := ageNumber(toks[i+1].text)
+	return ok || unicode.IsDigit([]rune(toks[i+1].text)[0])
 }
 
 func lettersOnly(s string) bool {
@@ -406,39 +1532,122 @@ func lettersOnly(s string) bool {
 	return true
 }
 
-// addListMarkers adds every parenthesised number of folded ("(1)") to seen,
-// in one pass.
-func addListMarkers(folded []rune, seen map[int]bool) {
+// listMarks holds the bracketed numbers of a text ("(1)", "[1]") by
+// paragraph, so a numbered list in one paragraph does not make a bracketed
+// age in another a list marker. A paragraph ends at a blank line. Offsets
+// are folded offsets of the whole text (absolute for a reply).
+type listMarks struct {
+	breaks []int                // ascending offsets of the second newline of each blank line
+	byPara map[int]map[int]bool // paragraph (its break, -1 for the first) → numbers, negated for "[n]"
+	nl     bool                 // the last rune that was not blank was a newline
+}
+
+func newListMarks() *listMarks { return &listMarks{byPara: map[int]map[int]bool{}} }
+
+// textMarks reads the list markers of a whole folded text.
+func textMarks(folded []rune) *listMarks {
+	lm := newListMarks()
+	lm.addBreaks(folded, 0)
+	lm.addMarkers(folded, func(i int) int { return i })
+	return lm
+}
+
+// addBreaks records the paragraph breaks of folded text not read before,
+// which starts at offset base.
+func (lm *listMarks) addBreaks(folded []rune, base int) {
+	for i, r := range folded {
+		switch {
+		case r == '\n':
+			if lm.nl {
+				lm.breaks = append(lm.breaks, base+i)
+			}
+			lm.nl = true
+		case !unicode.IsSpace(r):
+			lm.nl = false
+		}
+	}
+}
+
+// para is the paragraph of offset at.
+func (lm *listMarks) para(at int) int {
+	k := sort.SearchInts(lm.breaks, at+1)
+	if k == 0 {
+		return -1
+	}
+	return lm.breaks[k-1]
+}
+
+// addMarkers adds every bracketed number of folded ("(1)", "[1]"), whose
+// rune k is at offset abs(k), in one pass; adding a marker again is a no-op.
+func (lm *listMarks) addMarkers(folded []rune, abs func(int) int) {
 	for k := 0; k+2 < len(folded); k++ {
-		if folded[k] != '(' {
+		closer, sign := ')', 1
+		switch folded[k] {
+		case '(':
+		case '[':
+			closer, sign = ']', -1
+		default:
 			continue
 		}
 		j := k + 1
 		for j < len(folded) && j-k <= 3 && unicode.IsDigit(folded[j]) {
 			j++
 		}
-		if j > k+1 && j < len(folded) && folded[j] == ')' {
+		if j > k+1 && j < len(folded) && folded[j] == closer {
 			if v, err := strconv.Atoi(string(folded[k+1 : j])); err == nil {
-				seen[v] = true
+				p := lm.para(abs(k))
+				set := lm.byPara[p]
+				if set == nil {
+					set = map[int]bool{}
+					lm.byPara[p] = set
+				}
+				set[sign*v] = true
 			}
 		}
 	}
 }
 
-// listMarkers reports a parenthesised age that is one item of a numbered
-// list: the text has three or more parenthesised numbers and every number
-// from 1 to age among them ("(1) ... (2) ... (3)"), so "Emma (11)" next to a
-// short list still counts as an age.
-func listMarkers(seen map[int]bool, age int) bool {
-	if len(seen) < 3 {
+// listed reports a bracketed age at offset at that is one item of a
+// numbered list: its paragraph has three or more numbers in the same
+// brackets and every number from 1 to age among them ("(1) ... (2) ...
+// (3)"), so "Emma (11)" next to a short list still counts as an age.
+// Parenthesised and square-bracketed numbers are counted apart.
+func (lm *listMarks) listed(at, age int, bracket bool) bool {
+	set := lm.byPara[lm.para(at)]
+	sign := 1
+	if bracket {
+		sign = -1
+	}
+	n := 0
+	for v := range set {
+		if v*sign > 0 {
+			n++
+		}
+	}
+	if n < 3 {
 		return false
 	}
 	for v := 1; v <= age; v++ {
-		if !seen[v] {
+		if !set[sign*v] {
 			return false
 		}
 	}
 	return true
+}
+
+// prune forgets the paragraphs that end before offset lo.
+func (lm *listMarks) prune(lo int) {
+	k := sort.SearchInts(lm.breaks, lo+1)
+	if k == 0 {
+		return
+	}
+	first := lm.breaks[k-1]
+	lm.breaks = append(lm.breaks[:0], lm.breaks[k-1:]...)
+	for p := range lm.byPara {
+		if p < first {
+			delete(lm.byPara, p)
+		}
+	}
 }
 
 func nonSpaceBefore(rs []rune, at int) rune {
@@ -476,39 +1685,213 @@ func digitValue(r rune) (int, bool) {
 	return int(r-first) % 10, true
 }
 
+// spanTier is the tier selectSpans reads: an age span is tierAge; a
+// span with no tier set is read as the weakest.
+func spanTier(s span) int {
+	switch {
+	case s.age:
+		return tierAge
+	case s.tier == tierAge:
+		return tierMinor
+	}
+	return s.tier
+}
+
+// spanRank is the soft rank selectSpans reads (rankNone past the ranks).
+func spanRank(s span) int {
+	if s.rank < rankCue || s.rank > rankNone {
+		return rankNone
+	}
+	return s.rank
+}
+
 // selectSpans applies budget b (code points): every age span is kept (age
-// spans count once only when byte-identical); other spans fill what is
-// left, newest first, identical ones once. ok is false when the age spans
-// alone exceed b. The result is in order of appearance.
+// spans count once only when byte-identical); ok is false when the age
+// spans alone exceed b. The other spans fill what is left by tier
+// (tierMinorID, then tierSoft, then tierMinor); soft spans go by rank
+// (span.rank) first; within a tier and rank the spans with person context
+// (span.person, set also for a name, see markSpans) come first, then the
+// others, each group taken oldest, newest, second oldest, second newest
+// and so on, so a flood of later mentions evicts neither the first nor
+// the latest; identical texts count once. The result is in order of
+// appearance.
+//
+// Soft spans that do not read as code (codeLike) go in two passes: first
+// each as its core (softCore), those with person context before the
+// others, then, in the same order, each core is widened back to the whole
+// span while the budget allows. ok is also false when the core of a soft
+// span with person context does not fit: soft numbers about people then
+// never evict a soft age, whatever their count and order, and soft
+// numbers without person context (times, scores, amounts) never evict
+// one, as they fill after it. Soft spans that read as code come after
+// that. Those with person context go in the same two passes, all ranks
+// together, as the part of their core about a person (personCore), and
+// ok is false when that does not fit; one whose person word or name is
+// not near a number, and those without person context, go in whole when
+// they fit.
 func selectSpans(spans []span, b int) (out []span, ok bool) {
-	seenAge := map[string]bool{}
-	seenOther := map[string]bool{}
+	seen := map[string]bool{}
 	used := 0
 	var keep []span
 	for _, s := range spans {
-		if !s.age || seenAge[s.text] {
+		if !s.age || seen[s.text] {
 			continue
 		}
-		seenAge[s.text] = true
+		seen[s.text] = true
 		used += runeLen(s.text)
 		keep = append(keep, s)
 	}
 	if used > b {
 		return nil, false
 	}
-	for i := len(spans) - 1; i >= 0; i-- {
-		s := spans[i]
-		if s.age || seenOther[s.text] || seenAge[s.text] {
-			continue
-		}
-		n := runeLen(s.text)
-		if used+n > b {
-			continue
-		}
-		seenOther[s.text] = true
-		used += n
-		keep = append(keep, s)
+	type class struct {
+		tier, rank   int
+		person, code bool
 	}
+	var classes []class
+	for tier := tierMinorID; tier <= tierMinor; tier++ {
+		ranks := []int{-1}
+		codes := []bool{false}
+		if tier == tierSoft {
+			ranks = []int{rankCue, rankBracket, rankBare, rankNone}
+			codes = []bool{false, true}
+		}
+		for _, code := range codes {
+			for _, person := range []bool{true, false} {
+				for _, rank := range ranks {
+					classes = append(classes, class{tier, rank, person, code})
+				}
+			}
+		}
+	}
+	code := make([]bool, len(spans))
+	person := make([]bool, len(spans))
+	for i, s := range spans {
+		code[i] = !s.age && spanTier(s) == tierSoft && codeLike(s.text)
+		person[i] = !s.age && s.person
+	}
+	// order lists the spans of class c in fill order
+	order := func(c class) []int {
+		var in []int
+		for i, s := range spans {
+			if !s.age && spanTier(s) == c.tier && person[i] == c.person && code[i] == c.code &&
+				(c.rank < 0 || spanRank(s) == c.rank) {
+				in = append(in, i)
+			}
+		}
+		out := make([]int, 0, len(in))
+		for lo, hi, k := 0, len(in)-1, 0; lo <= hi; k++ {
+			if k%2 == 0 {
+				out, lo = append(out, in[lo]), lo+1
+			} else {
+				out, hi = append(out, in[hi]), hi-1
+			}
+		}
+		return out
+	}
+	whole := func(c class) {
+		for _, i := range order(c) {
+			s := spans[i]
+			if n := runeLen(s.text); !seen[s.text] && used+n <= b {
+				seen[s.text] = true
+				used += n
+				keep = append(keep, s)
+			}
+		}
+	}
+	type cored struct{ at, span int } // keep index, spans index
+	var cores []cored
+	coreSeen := map[string]bool{}
+	// widen widens the cores taken so far, in the order they were taken
+	widen := func() {
+		for _, cr := range cores {
+			s := spans[cr.span]
+			grow := runeLen(s.text) - runeLen(keep[cr.at].text)
+			if used+grow <= b {
+				used += grow
+				keep[cr.at].text = s.text
+			}
+		}
+		cores = nil
+	}
+	for _, c := range classes {
+		switch {
+		case c.tier == tierSoft && c.code && c.person:
+			// soft spans about a person that read as code: the part of their
+			// core about a person (personCore) first, or the check fails
+			// closed, widened to the whole span when it fits; one with no
+			// person word or name near a match goes in whole when it fits.
+			// All ranks go at once, so whole spans of one rank do not take
+			// the room of the cores of the next.
+			if c.rank != rankCue {
+				continue
+			}
+			widen()
+			var all, rest []int
+			for _, rank := range []int{rankCue, rankBracket, rankBare, rankNone} {
+				all = append(all, order(class{c.tier, rank, true, true})...)
+			}
+			for _, i := range all {
+				s := spans[i]
+				core := personCore(s)
+				if core == "" || seen[s.text] {
+					rest = append(rest, i)
+					continue
+				}
+				seen[s.text] = true
+				if coreSeen[core] {
+					continue
+				}
+				n := runeLen(core)
+				if used+n > b {
+					return nil, false
+				}
+				coreSeen[core] = true
+				used += n
+				cores = append(cores, cored{len(keep), i})
+				s.text = core
+				keep = append(keep, s)
+			}
+			widen()
+			for _, i := range rest {
+				s := spans[i]
+				if n := runeLen(s.text); !seen[s.text] && used+n <= b {
+					seen[s.text] = true
+					used += n
+					keep = append(keep, s)
+				}
+			}
+		case c.tier != tierSoft || c.code:
+			widen()
+			whole(c)
+		default:
+			for _, i := range order(c) {
+				s := spans[i]
+				if seen[s.text] {
+					continue
+				}
+				seen[s.text] = true
+				core := softCore(s.text)
+				if coreSeen[core] {
+					continue
+				}
+				if n := runeLen(core); used+n <= b {
+					coreSeen[core] = true
+					used += n
+					cores = append(cores, cored{len(keep), i})
+					s.text = core
+					keep = append(keep, s)
+					continue
+				}
+				if c.person {
+					// a soft number about a person that does not fit may be
+					// the age itself
+					return nil, false
+				}
+			}
+		}
+	}
+	widen()
 	// order of appearance
 	for i := 1; i < len(keep); i++ {
 		for j := i; j > 0 && keep[j].seq < keep[j-1].seq; j-- {
@@ -518,6 +1901,92 @@ func selectSpans(spans []span, b int) (out []span, ok bool) {
 	return keep, true
 }
 
+// softCoreTokens is how many tokens on each side of a number a soft
+// span's core keeps.
+const softCoreTokens = 3
+
+// softCore is the core of soft span text: softCoreTokens tokens on each
+// side of every context-scan match read in the span text (or, when none
+// reads there alone, of every number that may be an age), runs that
+// overlap joined, the runs joined by " … ". Text with no such token, or
+// whose core would be no shorter, is its own core.
+func softCore(text string) string {
+	parts := softCoreRuns(text)
+	core := strings.Join(parts, " \u2026 ")
+	if len(parts) == 0 || runeLen(core) >= runeLen(text) {
+		return text
+	}
+	return core
+}
+
+// softCoreRuns returns the runs softCore joins.
+func softCoreRuns(text string) []string {
+	rs := []rune(text)
+	toks := tokenize(rs)
+	anchor := make([]bool, len(toks))
+	found := false
+	for _, m := range findMatches(rs, toks, func(int, int, bool) bool { return false }) {
+		anchor[m.tok], found = true, true
+	}
+	if !found {
+		// no match reads in the span alone: every number may be the age
+		for i, t := range toks {
+			if _, ok := ageNumber(t.text); ok || compactWeakAge(t.text) {
+				anchor[i] = true
+			}
+		}
+	}
+	var parts []string
+	lo, hi := -1, -1
+	flush := func() {
+		if lo >= 0 {
+			parts = append(parts, string(rs[toks[lo].start:toks[hi].end]))
+		}
+	}
+	for i := range toks {
+		if !anchor[i] {
+			continue
+		}
+		a, z := max(0, i-softCoreTokens), min(len(toks)-1, i+softCoreTokens)
+		if lo >= 0 && a <= hi+1 {
+			hi = max(hi, z)
+			continue
+		}
+		flush()
+		lo, hi = a, z
+	}
+	flush()
+	return parts
+}
+
+// personCore is the part of the core of a soft span that reads as code
+// about a person: its runs that hold a person word or a name (nameCore),
+// "" when there is none.
+func personCore(s span) string {
+	var keep []string
+	for _, r := range softCoreRuns(s.text) {
+		if holdsPerson([]rune(r)) || strings.Contains(s.nameCore, r) {
+			keep = append(keep, r)
+		}
+	}
+	return strings.Join(keep, " \u2026 ")
+}
+
+// codeLike reports span text that reads as code or markup: at least 8
+// brackets, braces, parentheses, semicolons, equals or angle signs, quotes,
+// backquotes or tabs, and at least one per 40 code points.
+func codeLike(text string) bool {
+	n, size := 0, 0
+	for _, r := range text {
+		size++
+		switch r {
+		case '{', '}', '(', ')', '[', ']', ';', '=', '<', '>', '"', '`', '\t':
+			n++
+		}
+	}
+	return n >= max(8, size/40)
+}
+
 func runeLen(s string) int { return len([]rune(s)) }
 
 // enclosedDigits maps the circled and parenthesised numbers NFKD leaves
@@ -525,9 +1994,18 @@ func runeLen(s string) int { return len([]rune(s)) }
 // is read as an age.
 var enclosedDigits = func() *strings.Replacer {
 	var pairs []string
+	for r, d := range enclosedDigit {
+		pairs = append(pairs, string(r), " "+d+" ")
+	}
+	return strings.NewReplacer(pairs...)
+}()
+
+// enclosedDigit is the number each enclosed digit shows.
+var enclosedDigit = func() map[rune]string {
+	m := map[rune]string{}
 	add := func(from rune, n0, count int) {
 		for k := 0; k < count; k++ {
-			pairs = append(pairs, string(from+rune(k)), " "+strconv.Itoa(n0+k)+" ")
+			m[from+rune(k)] = strconv.Itoa(n0 + k)
 		}
 	}
 	add(0x24eb, 11, 10) // ⓫-⓴
@@ -536,7 +2014,7 @@ var enclosedDigits = func() *strings.Replacer {
 	add(0x2780, 1, 10)  // ➀-➉
 	add(0x278a, 1, 10)  // ➊-➓
 	add(0x24ff, 0, 1)   // ⓿
-	return strings.NewReplacer(pairs...)
+	return m
 }()
 
 // compactWeakAge reports a number under 18 joined to a weak unit ("13yrs",

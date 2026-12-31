@@ -158,7 +158,7 @@ func (g *LlamaGuard) Blocked(ctx context.Context, role Role, context, text strin
 	ctx, cancel := contextWithTimeout(ctx, g.timeout)
 	defer cancel()
 	prompt := buildGuardPrompt(role, context, text)
-	body, _ := json.Marshal(completionReq{Prompt: prompt, NPredict: 1, Temperature: 0, NProbs: guardTopN, CachePrompt: true})
+	body, _ := json.Marshal(completionReq{Prompt: prompt, NPredict: 1, Temperature: 0, NProbs: guardTopN, CachePrompt: false})
 	defer clear(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.base+"/completion", bytes.NewReader(body))
 	if err != nil {
@@ -233,4 +233,8 @@ func (c candidate) prob() (float64, bool) {
 
 func contextWithTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, d)
+}
+
+func contextWithCancel(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
 }

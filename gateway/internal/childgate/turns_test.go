@@ -101,7 +101,7 @@ func TestScanOneLetterWordsBesideCue(t *testing.T) {
 	}
 	// Ages spelled out in letters with a pair separator still read.
 	for _, s := range []string{"she is t w e l v'e", "she is t'w e l v e", "she is t w e l v e"} {
-		if sp, _ := scanText(s, 0, K); !hasAge(sp) {
+		if sp, _ := scanText(s, 0, K); ageOrSoft(sp) == 0 {
 			t.Errorf("%q: no age span", s)
 		}
 	}

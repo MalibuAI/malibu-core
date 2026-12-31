@@ -2917,5 +2917,182 @@ class StandbyComposeTest(unittest.TestCase):
                 self.assertTrue(any(f"volumes.{vol} must match docker-compose.prod.yaml" in e for e in errs), errs)
 
 
+_REAL_PINNED_GATE_SOURCE = ctc.pinned_gate_source
+
+
+def setUpModule() -> None:
+    # Unit tests must not depend on the local git history: treat every pinned
+    # commit as one without the gate source unless a test says otherwise.
+    ctc.pinned_gate_source = lambda sha: None
+
+
+def tearDownModule() -> None:
+    ctc.pinned_gate_source = _REAL_PINNED_GATE_SOURCE
+
+
+GATE_PROVISIONAL_TRUE = "package childgate\n\n// Provisional marks the constants.\nconst Provisional = true\n"
+GATE_PROVISIONAL_FALSE = "package childgate\n\n// Provisional marks the constants.\nconst Provisional = false\n"
+GATE_COMMIT = "c" * 40
+PRE_GATE_COMMIT = "7bba835b5ad97f5255c05e3223f392219d6aea9f"
+
+
+class PinnedChildGateTest(unittest.TestCase):
+    """Prod and standby must not pin a commit whose tee-router refuses every gated request."""
+
+    def _patch(self, lookup: Callable[[str], str | None]) -> None:
+        saved = ctc.pinned_gate_source
+        ctc.pinned_gate_source = lookup
+        self.addCleanup(setattr, ctc, "pinned_gate_source", saved)
+
+    def _prod(self, commit: str, classifier_url: str | None = None) -> list[str]:
+        text = ctc.DEFAULT_PROD_COMPOSE.read_text().replace(PRE_GATE_COMMIT, commit)
+        staging_text = ctc.DEFAULT_COMPOSE.read_text().replace(PRE_GATE_COMMIT, commit)
+        doc = yaml.safe_load(text)
+        if classifier_url is not None:
+            doc["services"]["tee-router"].setdefault("environment", {})["TEE_ROUTER_CLASSIFIER_URL"] = classifier_url
+        return ctc.check_prod(doc, text, yaml.safe_load(staging_text), tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()),
+                              ctc.DEFAULT_PROFILE.read_bytes(), require_pinned=True, staging_compose_text=staging_text)
+
+    def _standby(self, commit: str) -> list[str]:
+        text = ctc.DEFAULT_STANDBY_COMPOSE.read_text().replace(PRE_GATE_COMMIT, commit)
+        staging_text = ctc.DEFAULT_COMPOSE.read_text().replace(PRE_GATE_COMMIT, commit)
+        prod_text = ctc.DEFAULT_PROD_COMPOSE.read_text().replace(PRE_GATE_COMMIT, commit)
+        return ctc.check_standby(yaml.safe_load(text), text, yaml.safe_load(prod_text), yaml.safe_load(staging_text),
+                                 tomllib.loads(ctc.DEFAULT_STANDBY_PHALA.read_text()), require_pinned=True,
+                                 staging_compose_text=staging_text)
+
+    def test_repo_pins_present(self) -> None:
+        self.assertIn(PRE_GATE_COMMIT, ctc.DEFAULT_PROD_COMPOSE.read_text())
+        self.assertIn(PRE_GATE_COMMIT, ctc.DEFAULT_STANDBY_COMPOSE.read_text())
+
+    def test_pre_gate_commit_passes(self) -> None:
+        seen: list[str] = []
+        self._patch(lambda sha: seen.append(sha) or None)
+        self.assertEqual(self._prod(PRE_GATE_COMMIT), [])
+        self.assertEqual(self._standby(PRE_GATE_COMMIT), [])
+        self.assertIn(PRE_GATE_COMMIT, seen)
+
+    def test_provisional_gate_commit_refused(self) -> None:
+        self._patch(lambda sha: GATE_PROVISIONAL_TRUE if sha == GATE_COMMIT else None)
+        errs = self._prod(GATE_COMMIT, classifier_url="http://classifier:8080")
+        self.assertTrue(any(f"docker-compose.prod.yaml: pinned commit {GATE_COMMIT}" in e
+                            and "without `const Provisional = false`" in e for e in errs), errs)
+
+    def test_non_provisional_gate_commit_without_classifier_refused(self) -> None:
+        self._patch(lambda sha: GATE_PROVISIONAL_FALSE if sha == GATE_COMMIT else None)
+        errs = self._prod(GATE_COMMIT)
+        self.assertTrue(any("no non-empty TEE_ROUTER_CLASSIFIER_URL" in e for e in errs), errs)
+        self.assertFalse(any("without `const Provisional = false`" in e for e in errs), errs)
+        errs = self._prod(GATE_COMMIT, classifier_url="  ")
+        self.assertTrue(any("no non-empty TEE_ROUTER_CLASSIFIER_URL" in e for e in errs), errs)
+
+    def test_standby_without_tee_router_skips_gate_rule(self) -> None:
+        # Standby has no tee-router, so its gateway cannot serve gated chat and
+        # it must stay repinnable to any commit, gate or not.
+        for src in (GATE_PROVISIONAL_TRUE, GATE_PROVISIONAL_FALSE, ctc.CHILDGATE_SOURCE_MISSING):
+            with self.subTest(src=src):
+                seen: list[str] = []
+                self._patch(lambda sha, src=src: seen.append(sha) or (src if sha == GATE_COMMIT else None))
+                errs = self._standby(GATE_COMMIT)
+                self.assertFalse(any("child-safety" in e or "Provisional" in e or "TEE_ROUTER_CLASSIFIER_URL" in e
+                                     or "childgate" in e for e in errs), errs)
+                self.assertNotIn(GATE_COMMIT, seen)
+
+    def test_standby_skips_unavailable_commit(self) -> None:
+        def missing(sha: str) -> str | None:
+            raise ctc.PinnedCommitUnavailable(sha)
+
+        self._patch(missing)
+        errs = self._standby(PRE_GATE_COMMIT)
+        self.assertFalse(any("is not available" in e for e in errs), errs)
+
+    def test_non_provisional_gate_with_classifier_passes_gate_rule(self) -> None:
+        self._patch(lambda sha: GATE_PROVISIONAL_FALSE if sha == GATE_COMMIT else None)
+        services = {"tee-router": {"environment": {"TEE_ROUTER_CLASSIFIER_URL": "http://classifier:8080"}}}
+        text = f"  tee-router:\n    # attested-core-commit: {GATE_COMMIT}\n"
+        self.assertEqual(ctc.check_pinned_childgate("docker-compose.prod.yaml", text, services), [])
+
+    def test_only_tee_router_build_commit_is_checked(self) -> None:
+        seen: list[str] = []
+        self._patch(lambda sha: seen.append(sha) or (GATE_PROVISIONAL_TRUE if sha == GATE_COMMIT else None))
+        services = {"gateway": {}, "tee-router": {"environment": {"TEE_ROUTER_CLASSIFIER_URL": "http://c:8080"}}}
+        other = "d" * 40
+        # Attested: the attested-core-commit line decides, not the gateway line.
+        text = (f"  gateway:\n    # image-source-commit: {GATE_COMMIT}\n    image: x\n"
+                f"  tee-router:\n    # attested-core-commit: {other}\n    image: y\n")
+        self.assertEqual(ctc.check_pinned_childgate("docker-compose.prod.yaml", text, services), [])
+        self.assertEqual(seen, [other])
+        # Plain image: the image-source-commit line inside the tee-router service decides.
+        seen.clear()
+        text = (f"  gateway:\n    # image-source-commit: {other}\n    image: x\n"
+                f"  tee-router:\n    # image-source-commit: {GATE_COMMIT}\n    image: y\n"
+                f"  edge:\n    # image-source-commit: {other}\n")
+        errs = ctc.check_pinned_childgate("docker-compose.prod.yaml", text, services)
+        self.assertEqual(seen, [GATE_COMMIT])
+        self.assertTrue(any("without `const Provisional = false`" in e for e in errs), errs)
+
+    def test_tee_router_without_build_commit_refused(self) -> None:
+        services = {"tee-router": {"environment": {"TEE_ROUTER_CLASSIFIER_URL": "http://c:8080"}}}
+        text = f"  gateway:\n    # image-source-commit: {GATE_COMMIT}\n  tee-router:\n    image: y\n"
+        errs = ctc.check_pinned_childgate("docker-compose.prod.yaml", text, services)
+        self.assertTrue(any("no pinned build commit" in e for e in errs), errs)
+
+    def test_gate_directory_without_gate_source_refused(self) -> None:
+        self._patch(lambda sha: ctc.CHILDGATE_SOURCE_MISSING)
+        services = {"tee-router": {"environment": {"TEE_ROUTER_CLASSIFIER_URL": "http://c:8080"}}}
+        text = f"  tee-router:\n    # attested-core-commit: {GATE_COMMIT}\n"
+        errs = ctc.check_pinned_childgate("docker-compose.prod.yaml", text, services)
+        self.assertTrue(any(f"has {ctc.CHILDGATE_DIR_PATH} without {ctc.CHILDGATE_SOURCE_PATH}" in e for e in errs), errs)
+
+    def test_ambiguous_provisional_declaration_refused(self) -> None:
+        services = {"tee-router": {"environment": {"TEE_ROUTER_CLASSIFIER_URL": "http://classifier:8080"}}}
+        text = f"  tee-router:\n    # image-source-commit: {GATE_COMMIT}\n"
+        for src in (GATE_PROVISIONAL_FALSE + "var _ = func() bool { Provisional = true; return true }\n",
+                    "package childgate\n\nconst (\n\tProvisional = false\n)\n",
+                    "package childgate\n"):
+            with self.subTest(src=src):
+                self._patch(lambda sha, src=src: src)
+                errs = ctc.check_pinned_childgate("docker-compose.prod.yaml", text, services)
+                self.assertTrue(any("without `const Provisional = false`" in e for e in errs), errs)
+
+    def test_missing_commit_object_refused(self) -> None:
+        def missing(sha: str) -> str | None:
+            raise ctc.PinnedCommitUnavailable(sha)
+
+        self._patch(missing)
+        errs = self._prod(PRE_GATE_COMMIT)
+        self.assertTrue(any(f"docker-compose.prod.yaml: pinned commit {PRE_GATE_COMMIT} is not available" in e
+                            and "full history" in e for e in errs), errs)
+
+    def test_real_lookup_finds_gate_by_directory(self) -> None:
+        self.assertIsNone(_REAL_PINNED_GATE_SOURCE(PRE_GATE_COMMIT))
+        head = subprocess.run(["git", "-C", str(ctc.REPO_ROOT), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=False).stdout.strip()
+        listed = subprocess.run(["git", "-C", str(ctc.REPO_ROOT), "ls-tree", head, "--", ctc.CHILDGATE_DIR_PATH],
+                                capture_output=True, text=True, check=False).stdout.strip()
+        if not listed:
+            self.skipTest("HEAD has no gate directory")
+        source = _REAL_PINNED_GATE_SOURCE(head)
+        self.assertIsNotNone(source)
+        self.assertIn("Provisional", source or "")
+
+    def test_real_lookup_reports_unknown_commit(self) -> None:
+        with self.assertRaises(ctc.PinnedCommitUnavailable):
+            _REAL_PINNED_GATE_SOURCE("0" * 40)
+
+    def test_real_lookup_fails_closed_without_a_repository(self) -> None:
+        with TemporaryDirectory() as tmp:
+            saved = os.environ.get(ctc.GIT_REPO_ENV)
+            os.environ[ctc.GIT_REPO_ENV] = str(Path(tmp) / "missing")
+            try:
+                with self.assertRaises(ctc.PinnedCommitUnavailable):
+                    _REAL_PINNED_GATE_SOURCE(PRE_GATE_COMMIT)
+            finally:
+                if saved is None:
+                    os.environ.pop(ctc.GIT_REPO_ENV, None)
+                else:
+                    os.environ[ctc.GIT_REPO_ENV] = saved
+
+
 if __name__ == "__main__":
     unittest.main()

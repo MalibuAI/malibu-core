@@ -2,6 +2,7 @@ package childgate
 
 import (
 	"regexp"
+	"strings"
 	"unicode"
 
 	"golang.org/x/text/unicode/norm"
@@ -34,19 +35,28 @@ var cjkScripts = []*unicode.RangeTable{unicode.Han, unicode.Hiragana, unicode.Ka
 const d11Obfuscation = 4
 
 // obfuscationRune reports a rune counted against d11Obfuscation (text is
-// already NFKC, so precomposed accented letters are not counted).
+// already NFKC, so precomposed accented letters are not counted). Enclosed
+// digits and the squared letter emoji are not counted: the scan and the
+// classifier text read them as the digits and letters they show.
 func obfuscationRune(r rune) bool {
+	if _, ok := enclosedDigit[r]; ok {
+		return false
+	}
 	switch {
 	case r >= 0x02b9 && r <= 0x02bf, r >= 0x02c8 && r <= 0x02cc:
 		return false // apostrophe-like and stress letters (okina, transliteration)
-	case r >= 0xe0000 && r <= 0xe007f, // tag characters (invisible ASCII)
+	case r >= 0x1f170 && r <= 0x1f19a:
+		return false // squared letter emoji (blood types, OK, SOS, NEW)
+	case r == 0x1b:
+		return false // escape, as in terminal colour codes; dropped like other controls
+	case controlRune(r), // invisible control characters
+		r >= 0xe0000 && r <= 0xe007f, // tag characters (invisible ASCII)
 		r >= 0xe0100 && r <= 0xe01ef: // variation selectors supplement (byte smuggling)
 		return true
 	case r >= 0x0250 && r <= 0x02ff, // IPA extensions, spacing modifier letters
 		r >= 0x1d00 && r <= 0x1dbf,   // phonetic extensions (small capitals)
 		r >= 0xa720 && r <= 0xa7ff,   // Latin extended-D (small capitals, look-alike colon)
 		r >= 0x2460 && r <= 0x24ff,   // enclosed alphanumerics
-		r >= 0x2776 && r <= 0x2793,   // dingbat circled digits
 		r >= 0x1f100 && r <= 0x1f1e5, // enclosed alphanumeric supplement, before the regional indicators
 		r >= 0x2800 && r <= 0x28ff,   // Braille patterns
 		r >= 0x0363 && r <= 0x036f,   // combining Latin small letters (the classifier text drops them)
@@ -54,6 +64,56 @@ func obfuscationRune(r rune) bool {
 		return true
 	}
 	return false
+}
+
+// ipaRune reports an IPA or phonetic letter or modifier, which a
+// transcription between slashes holds ("/\u02c8\u03b8\u028cr\u0259/").
+func ipaRune(r rune) bool {
+	return r >= 0x0250 && r <= 0x02ff || r >= 0x1d00 && r <= 0x1dbf
+}
+
+// slashTranscription is a phonetic transcription between slashes on one
+// line: up to 64 runes of letters, marks, blanks and the marks
+// transcriptions use, with at least one IPA rune (ipaRune).
+var slashTranscription = regexp.MustCompile(`/[\p{L}\p{M}\p{Lm}\p{Sk} .\-\x{203F}]{1,64}/`)
+
+// transcriptionRanges returns the byte ranges of text that are phonetic
+// transcriptions: their IPA runes are not counted against d11Obfuscation
+// (the fold and the classifier text read IPA look-alike letters as Latin).
+func transcriptionRanges(text string) [][]int {
+	if !strings.ContainsFunc(text, ipaRune) {
+		return nil
+	}
+	var out [][]int
+	for _, m := range slashTranscription.FindAllStringIndex(text, -1) {
+		if strings.ContainsFunc(text[m[0]:m[1]], ipaRune) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// mixedScript reports letters of Cyrillic, Armenian or Cherokee that do
+// not fold to Latin inside a word that also holds Latin letters ("he\u0436lo"):
+// ordinary text does not mix scripts inside a word, so each such letter is
+// counted against d11Obfuscation. Greek is left out, as formulas mix it
+// with Latin ("\u0394x", "\u03bbmax").
+func mixedScript(word []rune) int {
+	latin, other := false, 0
+	for _, r := range word {
+		switch {
+		case unicode.Is(unicode.Latin, r):
+			latin = true
+		case unicode.In(r, unicode.Cyrillic, unicode.Armenian, unicode.Cherokee):
+			if l := unicode.ToLower(r); gateConfusable(l) == l {
+				other++
+			}
+		}
+	}
+	if !latin {
+		return 0
+	}
+	return other
 }
 
 // subdivisionFlag is one of the three subdivision flag emoji in use
@@ -77,13 +137,26 @@ type scriptCount struct{ letters, cjk, obf int }
 
 // add counts text and reports whether the counts so far reach a limit.
 func (c *scriptCount) add(text string) bool {
-	text = subdivisionFlag.ReplaceAllString(text, "")
-	for _, r := range norm.NFKC.String(text) {
+	text = norm.NFKC.String(subdivisionFlag.ReplaceAllString(text, ""))
+	exempt := transcriptionRanges(text)
+	var word []rune
+	for i, r := range text {
+		if unicode.IsLetter(r) {
+			word = append(word, r)
+		} else if len(word) > 0 {
+			c.obf += mixedScript(word)
+			word = word[:0]
+		}
 		if obfuscationRune(r) {
-			c.obf++
-			if c.obf >= d11Obfuscation {
-				return true
+			if ipaRune(r) && inRanges(exempt, i) {
+				continue
 			}
+			c.obf++
+		}
+		if c.obf >= d11Obfuscation {
+			return true
+		}
+		if obfuscationRune(r) {
 			continue
 		}
 		if !unicode.IsLetter(r) {
@@ -97,6 +170,16 @@ func (c *scriptCount) add(text string) bool {
 			c.letters++
 		}
 		if c.letters >= d11Letters || c.cjk >= d11CJK {
+			return true
+		}
+	}
+	c.obf += mixedScript(word)
+	return c.obf >= d11Obfuscation
+}
+
+func inRanges(rs [][]int, i int) bool {
+	for _, r := range rs {
+		if i >= r[0] && i < r[1] {
 			return true
 		}
 	}

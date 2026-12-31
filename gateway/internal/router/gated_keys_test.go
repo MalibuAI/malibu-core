@@ -411,6 +411,40 @@ func newGatedTEEHarnessFull(t *testing.T, mutate func(*config.RouterBackendConfi
 			writeJSONErrorBody(w, http.StatusBadRequest, code)
 			return
 		}
+		if spec, ok := strings.CutPrefix(mode, "gatedend:"); ok {
+			// A gated stream that ends with the given outcome trailers:
+			// "gatedend:<outcome>:<released 1|0>:<u for usage trailers>".
+			parts := strings.Split(spec, ":")
+			w.Header().Add("Trailer", ehbpUsagePromptHdr)
+			w.Header().Add("Trailer", ehbpUsageCompletionHdr)
+			w.Header().Add("Trailer", gatedkey.OutcomeTrailer)
+			w.Header().Add("Trailer", gatedkey.ReleasedTrailer)
+			ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
+			if err != nil {
+				t.Errorf("encrypt: %v", err)
+				return
+			}
+			ew.WriteHeader(http.StatusOK)
+			_, _ = ew.Write([]byte(": keep-alive\n\n"))
+			if parts[1] == "1" {
+				_, _ = ew.Write([]byte(`data: {"choices":[{"delta":{"content":"GATED-PART"}}]}` + "\n\n"))
+			}
+			if parts[0] == gatedkey.OutcomeUnavailable || parts[0] == gatedkey.OutcomeCut {
+				_, _ = ew.Write([]byte(`data: {"error":{"code":"stop"}}` + "\n\ndata: [DONE]\n\n"))
+			}
+			if parts[0] != gatedkey.OutcomeStreamError {
+				_ = ew.Finish()
+			} else {
+				ew.Flush()
+			}
+			if parts[2] == "u" {
+				w.Header().Set(ehbpUsagePromptHdr, "9")
+				w.Header().Set(ehbpUsageCompletionHdr, "3")
+			}
+			w.Header().Set(gatedkey.OutcomeTrailer, parts[0])
+			w.Header().Set(gatedkey.ReleasedTrailer, parts[1])
+			return
+		}
 		switch mode {
 		case "block":
 			writeJSONErrorBody(w, http.StatusBadRequest, gatedkey.CodeContentPolicy)
@@ -1015,5 +1049,33 @@ func TestGatedListedModelCaseVariant(t *testing.T) {
 	}
 	if g.coordInference.Load() != 0 {
 		t.Fatal("case variant reached the coordinator lane")
+	}
+}
+
+// tee-router's gated outcome trailers label the billing close: a failed
+// stream or an unavailable safety check is not recorded as completed.
+func TestGatedStreamOutcomeLabelsClose(t *testing.T) {
+	g := newGatedTEEHarness(t)
+	account := createAccountAndKeyID(t, g.store, g.cfg, "acct-gated")
+	gated, _ := issueGatedKey(t, g.store, g.cfg, account)
+	for _, tc := range []struct {
+		mode       string
+		wantReason string
+		wantComp   int64
+	}{
+		{"gatedend:ok:1:u", "completed", 3},
+		{"gatedend:cut:0:u", "completed", 3},
+		{"gatedend:unavailable:0:u", "gated_unavailable", 3},
+		{"gatedend:stream_error:1:u", "stream_error_with_usage", 3},
+		{"gatedend:stream_error:0:-", "upstream_stream_error", 0},
+	} {
+		g.mode.Store(tc.mode)
+		if code, body := g.sealedChat(gated, gatedTestModel); code != http.StatusOK {
+			t.Fatalf("%s = %d %s", tc.mode, code, body)
+		}
+		c := g.lastClose()
+		if c.SettleReason != tc.wantReason || c.CompletionTokens != tc.wantComp {
+			t.Errorf("%s: close reason %q completion %d; want %q %d", tc.mode, c.SettleReason, c.CompletionTokens, tc.wantReason, tc.wantComp)
+		}
 	}
 }

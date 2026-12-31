@@ -74,11 +74,15 @@ func TestGatedRequestRefusal(t *testing.T) {
 		`{"model":"m","stream":true,"reasoning_effort":"medium","temperature":null}`,
 		`{"model":"m","stream":true,"reasoning_effort":"high","stream_options":{"include_usage":false}}`,
 		`{"model":"m","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":5,"temperature":0.2,"top_p":1,"seed":1,"frequency_penalty":0,"presence_penalty":0}`,
-		`not json`, // left to the normal checks, which refuse it
 	}
 	for _, body := range allowed {
 		if status, _, _ := gatedRequestRefusal(path, true, []byte(body)); status != 0 {
 			t.Errorf("%s: refused with %d", body, status)
+		}
+	}
+	for _, body := range []string{`not json`, `null`, `[]`, `"x"`} {
+		if status, code, _ := gatedRequestRefusal(path, true, []byte(body)); status != http.StatusBadRequest || code != "invalid_json" {
+			t.Errorf("%s: status %d code %q; want 400 invalid_json", body, status, code)
 		}
 	}
 	if status, _, _ := gatedRequestRefusal(path, false, []byte(`{"model":"m"}`)); status == 0 {

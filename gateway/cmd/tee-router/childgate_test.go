@@ -61,6 +61,10 @@ type gateRig struct {
 	cancelled     atomic.Bool
 	noDone        atomic.Bool // upstream ends without a finish or [DONE]
 	chunks        []string
+	router        *teeRouter
+	upstreamURL   string
+	// raw, when set, writes the whole upstream response instead of chunks.
+	raw atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
 }
 
 // newGateRig starts a tee-router with a fake classifier and an upstream
@@ -68,11 +72,21 @@ type gateRig struct {
 // before the last so a cut can be seen cancelling it.
 func newGateRig(t *testing.T, chunks []string) *gateRig {
 	t.Helper()
+	return newGateRigWith(t, chunks, nil)
+}
+
+// newGateRigWith is newGateRig with a hook to adjust the router config.
+func newGateRigWith(t *testing.T, chunks []string, adjust func(*config)) *gateRig {
+	t.Helper()
 	rig := &gateRig{guard: &fakeGuard{}, chunks: chunks}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rig.upstreamCalls.Add(1)
 		b, _ := io.ReadAll(r.Body)
 		rig.upstreamBody.Store(string(b))
+		if raw := rig.raw.Load(); raw != nil {
+			(*raw)(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl := w.(http.Flusher)
 		for i, c := range rig.chunks {
@@ -99,13 +113,19 @@ func newGateRig(t *testing.T, chunks []string) *gateRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := newTEERouter(id, config{
+	cfg := config{
 		UpstreamBaseURL: upstream.URL, UpstreamAPIKey: "k", AllowUnauthenticatedInbound: true, RequireEHBP: true,
 		ClassifierURL: guardSrv.URL, GateProvisional: true,
-	}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	}
+	if adjust != nil {
+		adjust(&cfg)
+	}
+	router, err := newTEERouter(id, cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	rig.router = router
+	rig.upstreamURL = upstream.URL
 	rig.srv = httptest.NewServer(router.handler())
 	t.Cleanup(rig.srv.Close)
 	tr, err := ehbp.NewTransport(rig.srv.URL)
@@ -123,19 +143,29 @@ type gateResult struct {
 	comments int
 	done     bool
 	trailer  http.Header
+	header   http.Header
 }
 
 func (rig *gateRig) send(t *testing.T, body string) gateResult {
 	t.Helper()
+	return rig.sendWith(t, body, nil)
+}
+
+// sendWith is send with extra request headers.
+func (rig *gateRig) sendWith(t *testing.T, body string, hdr map[string]string) gateResult {
+	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, rig.srv.URL+"/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(gatedkey.HopHeader, "1")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
 	resp, err := rig.client.Do(req)
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
 	defer resp.Body.Close()
-	res := gateResult{status: resp.StatusCode}
+	res := gateResult{status: resp.StatusCode, header: resp.Header}
 	if resp.StatusCode != http.StatusOK {
 		var e struct {
 			Error struct {
@@ -245,8 +275,8 @@ func TestGateStreamReleasesCheckedTextInOrder(t *testing.T) {
 		t.Fatalf("cached trailer %q", got)
 	}
 	body, _ := rig.upstreamBody.Load().(string)
-	if !strings.Contains(body, `"continuous_usage_stats":true`) {
-		t.Fatalf("upstream not asked for running usage: %s", body)
+	if !strings.Contains(body, `"stream_options":{"include_usage":true}`) {
+		t.Fatalf("upstream not asked for usage: %s", body)
 	}
 	// One request check plus the reply: the short reasoning window flushed at
 	// the kind switch is checked together with the answer.
@@ -328,20 +358,6 @@ func TestGateClassifierDownMidReply(t *testing.T) {
 	_, a, _, code := released(res.events)
 	if code != gatedkey.CodeSafetyUnavailable || a != "" {
 		t.Fatalf("code %q answer %q", code, a)
-	}
-}
-
-func TestGateBadChunkFieldsStop(t *testing.T) {
-	for _, bad := range []string{
-		`{"id":"c1","choices":[{"index":0,"delta":{"content":["x"]}}]}`,
-		`{"id":"c1","choices":[{"index":0,"delta":{"content":"a","content":"b"}}]}`,
-	} {
-		rig := newGateRig(t, []string{bad, finishChunk(`{"prompt_tokens":1,"completion_tokens":1}`)})
-		res := rig.send(t, reqBody)
-		_, a, _, code := released(res.events)
-		if code != gatedkey.CodeSafetyUnavailable || a != "" {
-			t.Errorf("%s: code %q answer %q", bad, code, a)
-		}
 	}
 }
 

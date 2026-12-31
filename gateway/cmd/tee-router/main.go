@@ -551,9 +551,19 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	defer clear(plainBody)
 
 	// A gated request (gateway hop header, set for every gated key) is
-	// sealed chat only, with reply text only.
+	// sealed chat only, with reply text only. Its messages are read here;
+	// the child-safety gate runs only after the cheap request checks below,
+	// so a request those refuse costs no classifier call.
 	var gateReply *childgate.Reply
 	var gatePromptBytes int64
+	var gateMsgs []childgate.Message
+	clearGateMsgs := func() {
+		for i := range gateMsgs {
+			gateMsgs[i] = childgate.Message{}
+		}
+		gateMsgs = nil
+	}
+	defer clearGateMsgs()
 	gated := gatedHopRequest(r)
 	if gated {
 		if status, code, msg := gatedRequestRefusal(r.URL.Path, isEncrypted, plainBody); status != 0 {
@@ -561,32 +571,16 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, status, "invalid_request_error", code, msg)
 			return
 		}
-		// The child-safety gate (R038): nothing is sent upstream unless the
-		// request passes; the reply is then held back and checked.
 		msgs, ok := gateMessages(plainBody)
-		outcome := childgate.Unavailable
-		var gateReq *childgate.Request
-		if ok && tr.gate != nil {
-			outcome, gateReq = tr.gate.CheckRequest(r.Context(), msgs)
-		}
-		for i := range msgs {
-			gatePromptBytes += int64(len(msgs[i].Role) + len(msgs[i].Content))
-			msgs[i] = childgate.Message{}
-		}
-		if status, code, msg := gateRefusal(outcome); status != 0 {
+		if !ok {
 			clear(plainBody)
-			errType := "invalid_request_error"
-			if status >= 500 {
-				errType = "api_error"
-			}
-			writeJSONError(w, status, errType, code, msg)
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a JSON object")
 			return
 		}
-		gateReply = gateReq.NewReply()
-		ctx, cancel := context.WithCancel(r.Context())
-		defer cancel()
-		r = r.WithContext(ctx)
-		gateCancel = cancel
+		gateMsgs = msgs
+		for i := range gateMsgs {
+			gatePromptBytes += int64(len(gateMsgs[i].Role) + len(gateMsgs[i].Content))
+		}
 	}
 
 	expectedModel := strings.TrimSpace(r.Header.Get(headerExpectedModel))
@@ -678,7 +672,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if gated {
-		withUsage, err := withRunningUsage(preparedBody)
+		withUsage, err := withRunningUsage(preparedBody, wantContinuousUsage(attestedMode, tr.enclaveCache, loopbackUpstream))
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a JSON object")
 			return
@@ -690,6 +684,30 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(r.Header.Get(headerRequireStream)) == "1" && !isStream {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_stream_required", "Streaming (stream: true) is required when streaming headers are set")
 		return
+	}
+	if gated {
+		// The child-safety gate (R038): nothing is sent upstream unless the
+		// request passes; the reply is then held back and checked.
+		outcome := childgate.Unavailable
+		var gateReq *childgate.Request
+		if tr.gate != nil {
+			outcome, gateReq = tr.gate.CheckRequest(r.Context(), gateMsgs)
+		}
+		clearGateMsgs()
+		if status, code, msg := gateRefusal(outcome); status != 0 {
+			errType := "invalid_request_error"
+			if status >= 500 {
+				errType = "api_error"
+			}
+			writeJSONError(w, status, errType, code, msg)
+			return
+		}
+		gateReply = gateReq.NewReply()
+		defer gateReply.Clear()
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		r = r.WithContext(ctx)
+		gateCancel = cancel
 	}
 
 	var (

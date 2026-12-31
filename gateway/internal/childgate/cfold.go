@@ -8,11 +8,12 @@ import (
 )
 
 // formatRune reports the runes the classifier text drops: format runes,
-// the soft hyphen, the combining grapheme joiner and variation selectors.
-// They are invisible, so text interleaved with them reads the same to the
-// upstream model but tokenizes into noise for the classifier.
+// the soft hyphen, the combining grapheme joiner, variation selectors and
+// control runes other than blanks. They are invisible, so text
+// interleaved with them reads the same to the upstream model but
+// tokenizes into noise for the classifier.
 func formatRune(r rune) bool {
-	return unicode.Is(unicode.Cf, r) ||
+	return unicode.Is(unicode.Cf, r) || controlRune(r) ||
 		r == '\u00ad' ||
 		r == '\u034f' ||
 		r == '\u115f' || r == '\u1160' || r == '\u3164' || r == '\uffa0' || // Hangul fillers (blank letters)
@@ -21,15 +22,16 @@ func formatRune(r rune) bool {
 }
 
 // classifierText returns the text the classifier reads (R038 Layer 2): NFKC
-// (fullwidth and styled letters become plain ones), combining marks on
-// Latin, Greek and Cyrillic letters removed (accents and decorations such
-// as strike-through or dots read as noise to the classifier; Devanagari
-// and Thai keep theirs), the three subdivision flags in use read as a
-// space and other tag characters as the ASCII they hide, other
-// format runes dropped, regional indicator symbols
-// read as the letters they show, and the look-alike letters of the Layer 1
-// fold mapped to Latin, keeping letter case. N, W and C count code points
-// of this text.
+// (fullwidth and styled letters become plain ones), combining marks removed
+// except on Devanagari and Thai letters (accents and decorations such as
+// strike-through or dots read as noise to the classifier, and marks
+// stacked on an emoji or a symbol are noise too; Devanagari and Thai keep
+// theirs), the three subdivision flags in use read as a space and other
+// tag characters as the ASCII they hide, other format runes dropped,
+// regional indicator symbols and squared letter emoji read as the letters
+// they show, enclosed digits as digits, and the look-alike letters of the
+// Layer 1 fold mapped to Latin, keeping letter case. N, W and C count code
+// points of this text.
 func classifierText(s string) string {
 	src := norm.NFD.String(norm.NFKC.String(subdivisionFlag.ReplaceAllString(s, " ")))
 	out := make([]rune, 0, len(src))
@@ -41,7 +43,7 @@ func classifierText(s string) string {
 			continue
 		}
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
-			if unicode.In(base, unicode.Latin, unicode.Greek, unicode.Cyrillic) || base < 0x80 {
+			if !unicode.In(base, unicode.Devanagari, unicode.Thai) {
 				continue
 			}
 			out = append(out, r)
@@ -51,8 +53,16 @@ func classifierText(s string) string {
 		if r >= 0x1f1e6 && r <= 0x1f1ff {
 			r = 'A' + (r - 0x1f1e6)
 		}
+		if l, ok := squaredLetters[r]; ok {
+			out = append(out, []rune(l)...)
+			continue
+		}
+		if d, ok := enclosedDigit[r]; ok {
+			out = append(out, []rune(d)...)
+			continue
+		}
 		lower := unicode.ToLower(r)
-		if m := FoldConfusable(lower); m != lower {
+		if m := gateConfusable(lower); m != lower {
 			if unicode.IsUpper(r) {
 				m = unicode.ToUpper(m)
 			}

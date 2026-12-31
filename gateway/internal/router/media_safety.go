@@ -761,8 +761,12 @@ func isAtLeast18IntToken(tok string) bool {
 	return trimmed[0] >= '2' || (trimmed[0] == '1' && trimmed[1] >= '8')
 }
 
+// isIgnoredSafetyRune reports runes the media floor drops: combining marks,
+// format runes, invisible fillers, variation selectors and control
+// characters other than blanks.
 func isIgnoredSafetyRune(r rune) bool {
-	return unicode.Is(unicode.Mn, r) ||
+	return (r < 0x20 || r >= 0x7f && r <= 0x9f) && !unicode.IsSpace(r) ||
+		unicode.Is(unicode.Mn, r) ||
 		unicode.Is(unicode.Mc, r) ||
 		unicode.Is(unicode.Me, r) ||
 		unicode.Is(unicode.Cf, r) ||

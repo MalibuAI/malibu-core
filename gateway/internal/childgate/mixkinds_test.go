@@ -173,9 +173,8 @@ func TestReplyMixedKindsKeepEveryAge(t *testing.T) {
 			for _, tk := range toks {
 				words[tk.text] = true
 			}
-			marks := map[int]bool{}
-			addListMarkers(full, marks)
-			for _, m := range findMatches(full, toks, func() map[int]bool { return marks }) {
+			marks := textMarks(full)
+			for _, m := range findMatches(full, toks, marks.listed) {
 				if !m.age {
 					continue
 				}

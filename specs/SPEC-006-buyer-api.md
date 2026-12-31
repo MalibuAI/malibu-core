@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.220 (2026-12-30, gated chat must stream; no free text outside messages)
+**Version:** 0.9.221 (2026-12-31, gated body must be a JSON object; gated outcome trailers)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.221 (2026-12-31):** `SPEC-006-R043` item 8: a gated body that is not a JSON object gets `400` `invalid_json` before any check. tee-router reports how a gated stream ended in the `X-Malibu-Gated-Outcome` and `X-Malibu-Gated-Released` trailers (SPEC-054-R011 item 4); a free-lane message is given back when nothing was released and the stream ended unavailable or failed.
 
 **Change log v0.9.220 (2026-12-30):** `SPEC-006-R043` item 8: tee-router also refuses, with `400` `gated_parameter_unsupported`, a gated request whose `stream` is not exactly `true`, whose message carries a field other than `role` and `content` (`name` is no longer allowed), or that carries free text outside the messages (`stop` is no longer allowed; sampling fields must be numbers, `reasoning_effort` `low`, `medium` or `high`, `stream_options` only `include_usage`) or that holds more than 512 messages or far more keys or elements than an allowed body holds, and runs the child-safety gate of SPEC-054-R011 on every gated request. `X-Malibu-Gated-Applied` becomes `2` in both the gateway and tee-router; the gateway refuses any other value, so both images move in one compose change. The gateway already passes the refusals on (item 9).
 

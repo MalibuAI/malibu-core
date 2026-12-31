@@ -306,6 +306,17 @@ func appFreeAnswered(t ehbpFrameTally, hasUsage, attestedStream bool) bool {
 	return t.dataFrames > preamble
 }
 
+// appFreeGatedGivesBack reports whether a gated answer gives the free
+// message back whatever frames reached the guest: tee-router released no
+// checked text because the upstream stream failed or the safety check was
+// unavailable. Keep-alive and stop frames are not content.
+func appFreeGatedGivesBack(outcome string, released bool) bool {
+	if released {
+		return false
+	}
+	return outcome == gatedkey.OutcomeUnavailable || outcome == gatedkey.OutcomeStreamError
+}
+
 // appFreeCountsRefusal reports whether a non-200 answer from tee-router uses
 // the free message: a gated pass-through refusal of the request (content
 // policy, context too long, language, parameter) or an answer over the size

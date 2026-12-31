@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +36,16 @@ const (
 	envGateProvisional = "TEE_ROUTER_GATE_PROVISIONAL"
 
 	gateCountersPath = "/internal/childgate/hourly"
+
+	// Hop trailers on a gated stream, for the gateway only: how the stream
+	// ended, and whether any checked text was released to the client.
+	headerGatedOutcome  = gatedkey.OutcomeTrailer
+	headerGatedReleased = gatedkey.ReleasedTrailer
+
+	gatedOutcomeOK          = gatedkey.OutcomeOK
+	gatedOutcomeCut         = gatedkey.OutcomeCut
+	gatedOutcomeUnavailable = gatedkey.OutcomeUnavailable
+	gatedOutcomeStreamError = gatedkey.OutcomeStreamError
 )
 
 // newChildGate builds the gate from the two compose literals.
@@ -105,14 +117,26 @@ func stopEvent(o childgate.Outcome) []byte {
 	return append(append([]byte("data: "), b...), '\n', '\n')
 }
 
-// withRunningUsage asks the upstream for usage on every chunk, whatever the
-// client sent, so a cut can bill what was received.
-func withRunningUsage(prepared []byte) ([]byte, error) {
+// wantContinuousUsage reports whether the upstream is known to honour
+// stream_options.continuous_usage_stats: the attested upstream (checked
+// against the production supplier and model) or a loopback vLLM-compatible
+// engine. Other engines may refuse the field.
+func wantContinuousUsage(attested bool, enclaveCache string, loopbackUpstream bool) bool {
+	return attested || (enclaveCache == enclaveCacheVLLMSalt && loopbackUpstream)
+}
+
+// withRunningUsage asks the upstream for usage, whatever the client sent.
+// continuousUsage also asks for usage on every chunk, so a cut can bill what
+// was received; without it a cut bills the bytes received.
+func withRunningUsage(prepared []byte, continuousUsage bool) ([]byte, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(prepared, &obj); err != nil {
 		return nil, err
 	}
-	obj["stream_options"] = json.RawMessage(`{"include_usage":true,"continuous_usage_stats":true}`)
+	obj["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	if continuousUsage {
+		obj["stream_options"] = json.RawMessage(`{"include_usage":true,"continuous_usage_stats":true}`)
+	}
 	return json.Marshal(obj)
 }
 
@@ -254,12 +278,40 @@ func textField(d map[string]json.RawMessage, k string) (string, bool) {
 	return s, true
 }
 
+// errMalformedUpstreamChunk ends a gated stream whose upstream sent a chunk
+// that is not a well-formed chat completion chunk.
+var errMalformedUpstreamChunk = errors.New("malformed upstream chunk")
+
+// gatedStreamEnd says how a gated stream ended: stop is the outcome that cut
+// it (Allow when it was not cut), released whether any checked text reached
+// the client.
+type gatedStreamEnd struct {
+	stop     childgate.Outcome
+	released bool
+}
+
+// outcome is the X-Malibu-Gated-Outcome value for a stream that ended with
+// err.
+func (e gatedStreamEnd) outcome(err error) string {
+	switch {
+	case err != nil:
+		return gatedOutcomeStreamError
+	case e.stop == childgate.Allow:
+		return gatedOutcomeOK
+	case e.stop == childgate.Unavailable:
+		return gatedOutcomeUnavailable
+	default:
+		return gatedOutcomeCut
+	}
+}
+
 // streamGatedSSE relays a gated stream: nothing the upstream sends reaches
 // the client unchanged. Text is held window by window and released, in
 // upstream order, as chunks tee-router builds, only after the gate passes
 // it. On a stop it cancels the upstream and ends the stream with the stop
-// event. stopped reports a cut; err a transport failure (no clean end).
-func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply *childgate.Reply, cancel context.CancelFunc, model string, promptBytes int64) (usage gatedUsage, stopped bool, err error) {
+// event. end.stop reports a cut; err a failed stream (no clean end): a
+// transport failure, an event over the size cap or a malformed chunk.
+func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply *childgate.Reply, cancel context.CancelFunc, model string, promptBytes int64) (usage gatedUsage, end gatedStreamEnd, err error) {
 	usage.promptBytes = promptBytes
 	reader := newTEEStreamLineReader(body, maxSSELineBytes)
 	defer reader.Clear()
@@ -270,6 +322,7 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 		finish       string
 		sentRole     bool
 		dataLines    []string
+		dataBytes    int
 		sawDone      bool
 		firstLine    = true
 		pendingStops = childgate.Allow
@@ -289,25 +342,33 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 			if err := gw.write(buildChunk(id, created, model, delta, nil)); err != nil {
 				return err
 			}
+			end.released = true
 		}
 		return nil
 	}
-	stop := func(o childgate.Outcome) (gatedUsage, bool, error) {
+	dropData := func() {
+		clear(dataLines)
+		dataLines = dataLines[:0]
+		dataBytes = 0
+	}
+	defer dropData()
+	stop := func(o childgate.Outcome) (gatedUsage, gatedStreamEnd, error) {
 		cancel()
+		end.stop = o
 		if werr := gw.write(stopEvent(o)); werr != nil {
-			return usage, true, werr
+			return usage, end, werr
 		}
 		if werr := gw.write([]byte("data: [DONE]\n\n")); werr != nil {
-			return usage, true, werr
+			return usage, end, werr
 		}
-		return usage, true, nil
+		return usage, end, nil
 	}
 	handle := func(payload string) (childgate.Outcome, error) {
 		raw := []byte(payload)
-		// A chunk refused below still counts: one token per byte received.
+		// A malformed chunk ends the stream as an upstream error; its bytes
+		// are not text and are not billed.
 		refuse := func() (childgate.Outcome, error) {
-			usage.bytesSince += int64(len(raw))
-			return childgate.Unavailable, nil
+			return childgate.Allow, errMalformedUpstreamChunk
 		}
 		if gatedkey.HasDuplicateKeys(raw) {
 			return refuse()
@@ -369,7 +430,7 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 	for {
 		line, ok, readErr := reader.ReadLine()
 		if readErr != nil {
-			return usage, false, readErr
+			return usage, end, readErr
 		}
 		if !ok {
 			break
@@ -379,7 +440,13 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 			firstLine = false
 		}
 		if rest, isData := strings.CutPrefix(line, "data:"); isData {
-			dataLines = append(dataLines, strings.TrimSpace(rest))
+			rest = strings.TrimSpace(rest)
+			// One event's data lines are capped together at the line cap.
+			if dataBytes += len(rest) + 1; dataBytes > maxSSELineBytes {
+				dropData()
+				return usage, end, bufio.ErrTooLong
+			}
+			dataLines = append(dataLines, rest)
 			continue
 		}
 		if line != "" {
@@ -389,7 +456,7 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 			continue
 		}
 		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
+		dropData()
 		if payload == "" {
 			continue
 		}
@@ -399,7 +466,7 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 		}
 		o, werr := handle(payload)
 		if werr != nil {
-			return usage, false, werr
+			return usage, end, werr
 		}
 		if o != childgate.Allow {
 			pendingStops = o
@@ -413,7 +480,7 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 		} else if payload != "" {
 			o, werr := handle(payload)
 			if werr != nil {
-				return usage, false, werr
+				return usage, end, werr
 			}
 			pendingStops = o
 		}
@@ -426,22 +493,22 @@ func streamGatedSSE(ctx context.Context, body io.Reader, gw *gatedWriter, reply 
 		return stop(o)
 	}
 	if err := emit(pieces); err != nil {
-		return usage, false, err
+		return usage, end, err
 	}
 	if finish == "" && !sawDone {
 		// The upstream ended without finishing: no clean end.
-		return usage, false, io.ErrUnexpectedEOF
+		return usage, end, io.ErrUnexpectedEOF
 	}
 	if finish == "" {
 		finish = "stop"
 	}
 	if err := gw.write(buildChunk(id, created, model, map[string]string{}, &finish)); err != nil {
-		return usage, false, err
+		return usage, end, err
 	}
 	if err := gw.write([]byte("data: [DONE]\n\n")); err != nil {
-		return usage, false, err
+		return usage, end, err
 	}
-	return usage, false, nil
+	return usage, end, nil
 }
 
 // buildChunk returns one released chat.completion.chunk event.
@@ -459,24 +526,36 @@ func buildChunk(id string, created int64, model string, delta map[string]string,
 
 // relayGatedSSE writes a gated stream to the client and sets the usage
 // trailers for everything received from upstream, on a normal end, on a
-// cut and on a failed stream.
+// cut and on a failed stream that received something. A failed stream that
+// received nothing sets no usage trailers, so the gateway takes its
+// stream-error path. The outcome trailers say how the stream ended and
+// whether any checked text was released.
 func (tr *teeRouter) relayGatedSSE(w http.ResponseWriter, ew *ehbp.DerivedResponseWriter, upResp *http.Response, reply *childgate.Reply, cancel context.CancelFunc, ctx context.Context, model string, promptBytes int64) {
 	gw := newGatedWriter(ew)
 	defer gw.stop()
-	usage, _, err := streamGatedSSE(ctx, upResp.Body, gw, reply, cancel, model, promptBytes)
+	usage, end, err := streamGatedSSE(ctx, upResp.Body, gw, reply, cancel, model, promptBytes)
 	gw.stop()
 	if err != nil {
 		// No EOF sentinel, so the client sees the stream as broken, but
 		// what was received is still reported: a failed stream is never
 		// billed below what upstream generated.
+		cancel()
 		tr.logger.Warn("tee-router gated SSE stream failed; omitting EOF sentinel", "err", err)
 	} else {
 		_ = ew.Finish()
 	}
-	c := usage.counts()
-	w.Header().Set(headerUsagePromptTokens, strconv.FormatInt(c.Prompt, 10))
-	w.Header().Set(headerUsageCompletionTok, strconv.FormatInt(c.Completion, 10))
-	w.Header().Set(headerUsageCachedPrompt, strconv.FormatInt(c.CachedPrompt, 10))
+	if err == nil || usage.sawUsage || usage.bytesSince > 0 {
+		c := usage.counts()
+		w.Header().Set(headerUsagePromptTokens, strconv.FormatInt(c.Prompt, 10))
+		w.Header().Set(headerUsageCompletionTok, strconv.FormatInt(c.Completion, 10))
+		w.Header().Set(headerUsageCachedPrompt, strconv.FormatInt(c.CachedPrompt, 10))
+	}
+	w.Header().Set(headerGatedOutcome, end.outcome(err))
+	released := "0"
+	if end.released {
+		released = "1"
+	}
+	w.Header().Set(headerGatedReleased, released)
 }
 
 // handleGateCounters returns the gate's closed-hour totals (counts under 5
@@ -513,7 +592,9 @@ func (tr *teeRouter) relayGatedResponse(w http.ResponseWriter, ctx context.Conte
 		fixed.Header = http.Header{"Content-Type": []string{"application/json"}}
 		if ra := upResp.Header.Get("Retry-After"); ra != "" {
 			if _, err := strconv.Atoi(ra); err == nil {
-				fixed.Header.Set("Retry-After", ra)
+				// relayInferenceResponse writes only Content-Type from
+				// the response headers, so the value goes on w directly.
+				w.Header().Set("Retry-After", ra)
 			}
 		}
 		fixed.Body = io.NopCloser(strings.NewReader(gatedUpstreamErrorBody))
@@ -533,6 +614,8 @@ func (tr *teeRouter) relayGatedResponse(w http.ResponseWriter, ctx context.Conte
 	w.Header().Add("Trailer", headerUsagePromptTokens)
 	w.Header().Add("Trailer", headerUsageCompletionTok)
 	w.Header().Add("Trailer", headerUsageCachedPrompt)
+	w.Header().Add("Trailer", headerGatedOutcome)
+	w.Header().Add("Trailer", headerGatedReleased)
 	w.Header().Set("Cache-Control", "no-store")
 	ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
 	if err != nil {

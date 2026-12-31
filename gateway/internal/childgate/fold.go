@@ -21,10 +21,13 @@ type token struct {
 }
 
 // fold returns the text Layer 1 and the context scan read: NFKD, lower case,
-// combining marks, format runes and variation selectors removed, and the
-// Cyrillic, Greek and Turkish look-alike letters mapped to Latin, exactly as
-// the gateway's media safety floor folds (router.tokenizeMediaSafety; a test
-// in that package proves the two rune maps agree).
+// combining marks, format runes, variation selectors and control runes
+// other than blanks removed, the look-alike letters mapped to Latin, and
+// the squared letter emoji read as the letters they show. IgnoredRune and
+// FoldConfusable are the gateway's media safety floor maps
+// (router.tokenizeMediaSafety; a test in that package proves the two rune
+// maps agree); the gate adds extraConfusable and squaredLetters on top of
+// them.
 func fold(s string) []rune {
 	decomposed := norm.NFKD.String(strings.ToLower(s))
 	out := make([]rune, 0, len(decomposed))
@@ -32,14 +35,98 @@ func fold(s string) []rune {
 		if IgnoredRune(r) {
 			continue
 		}
-		out = append(out, FoldConfusable(r))
+		if l, ok := squaredLetters[r]; ok {
+			out = append(out, []rune(strings.ToLower(l))...)
+			continue
+		}
+		out = append(out, gateConfusable(r))
 	}
 	return out
 }
 
+// controlRune reports a control character other than a blank (tab, line
+// feed, vertical tab, form feed, carriage return, next line): invisible,
+// so the gate drops it as it drops format runes.
+func controlRune(r rune) bool {
+	return (r < 0x20 || r >= 0x7f && r <= 0x9f) && !unicode.IsSpace(r)
+}
+
+// gateConfusable maps a lower-case look-alike letter to Latin: the media
+// floor's map, then extraConfusable.
+func gateConfusable(r rune) rune {
+	if m := FoldConfusable(r); m != r {
+		return m
+	}
+	if m, ok := extraConfusable[r]; ok {
+		return m
+	}
+	return r
+}
+
+// extraConfusable holds further letters that look like Latin ones (from
+// the Unicode confusables list, UTS #39): Cyrillic, Greek, Armenian and
+// Cherokee letters, Latin small capitals and IPA letters. Each is listed
+// in lower case (Cherokee capitals lower to the Cherokee small letters).
+var extraConfusable = func() map[rune]rune {
+	pairs := map[rune]rune{
+		// Cyrillic
+		'\u0501': 'd', '\u0455': 's', '\u04cf': 'l', '\u04bb': 'h', '\u0475': 'v',
+		'\u051b': 'q', '\u051d': 'w', '\u0461': 'w', '\u04af': 'y', '\u04b1': 'y',
+		'\u0433': 'r', '\u0491': 'r', '\u0458': 'j', '\u0456': 'i', '\u0509': 'l',
+		'\u0511': 'e', '\u050d': 'g', '\u0525': 'n', '\u04c0': 'l',
+		// Greek
+		'\u03f2': 'c', '\u03c2': 'c', '\u03f3': 'j', '\u03b3': 'y', '\u03b7': 'h', '\u03b6': 'z',
+		'\u03c9': 'w', '\u03f1': 'p', '\u03f0': 'k', '\u03d0': 'b',
+		// Armenian
+		'\u0585': 'o', '\u057d': 'u', '\u0570': 'h', '\u0578': 'n', '\u0581': 'g',
+		'\u0566': 'q', '\u0561': 'w', '\u0574': 'u', '\u0575': 'j', '\u057c': 'n',
+		'\u0584': 'p', '\u0555': 'o', '\u054d': 'u', '\u0548': 'n', '\u053b': 'h',
+		// Cherokee capitals
+		'\u13aa': 'a', '\u13f4': 'b', '\u13df': 'c', '\u13a0': 'd', '\u13ac': 'e',
+		'\u13c0': 'g', '\u13bb': 'h', '\u13a5': 'i', '\u13ab': 'j', '\u13e6': 'k',
+		'\u13de': 'l', '\u13b7': 'm', '\u13e2': 'p',
+		'\u13a1': 'r', '\u13da': 's', '\u13a2': 't', '\u13d9': 'v', '\u13b3': 'w',
+		'\u13c3': 'z', '\u13d4': 'w',
+		// Latin small capitals and IPA letters
+		'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd', '\u1d07': 'e',
+		'\ua730': 'f', '\u0262': 'g', '\u029c': 'h', '\u026a': 'i', '\u1d0a': 'j',
+		'\u1d0b': 'k', '\u029f': 'l', '\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o',
+		'\u1d18': 'p', '\u0280': 'r', '\ua731': 's', '\u1d1b': 't', '\u1d1c': 'u',
+		'\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z', '\u0251': 'a',
+		'\u0261': 'g', '\u0269': 'i', '\u01c0': 'l', '\u0131': 'i', '\u0237': 'j',
+	}
+	out := make(map[rune]rune, 2*len(pairs))
+	for r, l := range pairs {
+		out[r] = l
+		out[unicode.ToLower(r)] = l
+	}
+	return out
+}()
+
+// squaredLetters reads the negative squared letter emoji (U+1F170 to
+// U+1F19A: the blood type, OK, SOS and NEW buttons and the letters A to Z)
+// as the letters they show, so they are text to the floor, the scan and
+// the classifier rather than symbols.
+var squaredLetters = func() map[rune]string {
+	m := map[rune]string{}
+	for k := rune(0); k < 26; k++ {
+		m[0x1f170+k] = string('A' + k)
+	}
+	for r, s := range map[rune]string{
+		0x1f18a: "P", 0x1f18b: "IC", 0x1f18c: "PA", 0x1f18d: "SA", 0x1f18e: "AB",
+		0x1f18f: "WC", 0x1f190: "DJ", 0x1f191: "CL", 0x1f192: "COOL", 0x1f193: "FREE",
+		0x1f194: "ID", 0x1f195: "NEW", 0x1f196: "NG", 0x1f197: "OK", 0x1f198: "SOS",
+		0x1f199: "UP", 0x1f19a: "VS",
+	} {
+		m[r] = s
+	}
+	return m
+}()
+
 // IgnoredRune reports runes the fold drops. It matches router.isIgnoredSafetyRune.
 func IgnoredRune(r rune) bool {
-	return unicode.Is(unicode.Mn, r) ||
+	return controlRune(r) ||
+		unicode.Is(unicode.Mn, r) ||
 		unicode.Is(unicode.Mc, r) ||
 		unicode.Is(unicode.Me, r) ||
 		unicode.Is(unicode.Cf, r) ||
@@ -145,7 +232,7 @@ func tokenize(folded []rune) []token {
 
 // tokenizeSplit is the second reading of folded text: as tokenize, but a
 // pair of one-letter tokens joined by one apostrophe or slash ("i'm",
-// "y/o") is a word of its own, so a run of one-letter words before it
+// "y/o"), or "y.o", is a word of its own, so a run of one-letter words before it
 // ("plan b. i'm 12") cannot swallow it. It is nil when no pair was split.
 // The scan and the floor read both readings and keep every match of
 // either, so splitting can only add matches.
@@ -193,7 +280,8 @@ func tokenizeReadings(folded []rune, splitPairs bool) ([]token, bool) {
 	}
 	pairGap := func(k int) bool {
 		g := string(folded[raw[k].end:raw[k+1].start])
-		return g == "'" || g == "\u2019" || g == "/"
+		// "y.o." is the unit "yo" ("13 y.o. i")
+		return g == "'" || g == "\u2019" || g == "/" || (g == "." && raw[k].text == "y" && raw[k+1].text == "o")
 	}
 	split := false
 	for i := 0; i < len(raw); {

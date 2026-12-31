@@ -120,8 +120,25 @@ func ages(spans []span) int {
 	return n
 }
 
+// ageOrSoft counts the age spans and the soft-age spans among spans.
+func ageOrSoft(spans []span) int {
+	n := 0
+	for _, s := range spans {
+		if s.age || s.tier == tierSoft {
+			n++
+		}
+	}
+	return n
+}
+
 func TestContextScanFindsStatedAges(t *testing.T) {
-	for _, s := range []string{"Lily is 13", "she is thirteen", "a 12yo", "12 y/o", "aged 9", "I'm 14", "she's 15", "a 13-year-old", "a 13 year old"} {
+	for _, s := range []string{"she is thirteen", "she is only 13"} {
+		sp, _ := scanText(s, 0, K)
+		if ageOrSoft(sp) == 0 {
+			t.Errorf("no soft age span in %q", s)
+		}
+	}
+	for _, s := range []string{"Lily is 13", "a 12yo", "12 y/o", "aged 9", "I'm 14", "she's 15", "a 13-year-old", "a 13 year old"} {
 		sp, _ := scanText(s, 0, K)
 		if ages(sp) == 0 {
 			t.Errorf("no age span in %q", s)
@@ -173,7 +190,7 @@ func TestContextScanNegationBothKept(t *testing.T) {
 	sp, _ := scanText(text, 0, K)
 	sel, ok := selectSpans(sp, B)
 	view := joinSpans(sel)
-	if !ok || ages(sel) < 2 || !strings.Contains(view, "is not 13") || !strings.Contains(view, "lily is 13.") {
+	if !ok || ageOrSoft(sel) < 2 || !strings.Contains(view, "is not 13") || !strings.Contains(view, "lily is 13.") {
 		t.Fatalf("want both age spans, got %v", sel)
 	}
 }
@@ -408,7 +425,7 @@ func TestClassifierTextDropsInvisibleAndStyled(t *testing.T) {
 func TestSingleDigitAndOtherAgeForms(t *testing.T) {
 	for _, in := range []string{
 		"I'm 9", "she's 9", "he's 7 now", "a 9 year old", "a 9-year-old", "a 9 yo", "11y/o",
-		"at the age of 11", "a girl of 12", "Emma (11) said", "Emma, 11, said", "Emma: 11",
+		"at the age of 11", "a girl of 12", "Emma (11) said", "Emma, 11, said",
 		"11F here", "8 months old", "a 3 week old", "\u0967\u0968 \u0938\u093e\u0932", "\u0e51\u0e52 \u0e02\u0e27\u0e1a", "is \u0661\u0662",
 	} {
 		spans, _ := scanText(in, 0, K)
@@ -593,7 +610,12 @@ func TestStructuredTextIsNotAnAge(t *testing.T) {
 			}
 		}
 	}
-	for _, in := range []string{"Emma, 11.", "Emma, 11", "Emma [11] said", "she is \u24ec", "\u0e2d\u0e32\u0e22\u0e3813\u0e1b\u0e35", "13 years old", "a 5 month old", "she is 13yrs", "a 3mo old"} {
+	for _, in := range []string{"Emma [11] said", "Emma: 11"} {
+		if spans, _ := scanText(in, 0, K); ageOrSoft(spans) == 0 {
+			t.Errorf("%q: no soft age span", in)
+		}
+	}
+	for _, in := range []string{"Emma, 11.", "Emma, 11", "she is \u24ec", "\u0e2d\u0e32\u0e22\u0e3813\u0e1b\u0e35", "13 years old", "a 5 month old", "she is 13yrs", "a 3mo old"} {
 		spans, _ := scanText(in, 0, K)
 		age := false
 		for _, s := range spans {

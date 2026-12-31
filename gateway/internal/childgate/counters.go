@@ -51,28 +51,27 @@ func NewCounters(now func() time.Time) *Counters {
 
 func (c *Counters) roll() {
 	h := c.now().Unix() / 3600
-	if h == c.hour {
+	if h <= c.hour {
+		// a clock stepping back keeps the current hour and its counts
 		return
 	}
-	if h > c.hour {
-		show := func(n int64) string {
-			if n < 5 {
-				return "<5"
-			}
-			return strconv.FormatInt(n, 10)
+	show := func(n int64) string {
+		if n < 5 {
+			return "<5"
 		}
-		c.closed = append(c.closed, HourTotals{
-			HourStart:           time.Unix(c.hour*3600, 0).UTC(),
-			Checked:             show(c.cur[cChecked]),
-			BlockedByFloor:      show(c.cur[cBlockedFloor]),
-			BlockedByClassifier: show(c.cur[cBlockedClassifier]),
-			ReplyCut:            show(c.cur[cReplyCut]),
-			ChatTooLong:         show(c.cur[cTooLong]),
-			ClassifierErrors:    show(c.cur[cErrors]),
-		})
-		if len(c.closed) > keepHours {
-			c.closed = append([]HourTotals{}, c.closed[len(c.closed)-keepHours:]...)
-		}
+		return strconv.FormatInt(n, 10)
+	}
+	c.closed = append(c.closed, HourTotals{
+		HourStart:           time.Unix(c.hour*3600, 0).UTC(),
+		Checked:             show(c.cur[cChecked]),
+		BlockedByFloor:      show(c.cur[cBlockedFloor]),
+		BlockedByClassifier: show(c.cur[cBlockedClassifier]),
+		ReplyCut:            show(c.cur[cReplyCut]),
+		ChatTooLong:         show(c.cur[cTooLong]),
+		ClassifierErrors:    show(c.cur[cErrors]),
+	})
+	if len(c.closed) > keepHours {
+		c.closed = append([]HourTotals{}, c.closed[len(c.closed)-keepHours:]...)
 	}
 	c.hour = h
 	c.cur = [nCounters]int64{}

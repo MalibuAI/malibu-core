@@ -589,6 +589,19 @@ class ProvenanceTest(unittest.TestCase):
             errs, _ = self.run_prov(repo, pin_check=self.pin_bad)
             self.assertTrue(any("pinned image-source-commit check failed" in e for e in errs), errs)
 
+    def test_checker_gets_the_trusted_checkout_for_pinned_commits(self) -> None:
+        # The export has no git history, so the checker is pointed at this checkout.
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            want = str(Path(repo).resolve())
+            probe = [sys.executable, "-c",
+                     "import os, sys; sys.exit(0 if os.environ.get('CHECK_TEE_COMPOSE_GIT_REPO') == sys.argv[1] "
+                     "else 'wrong git repo')", want]
+            errs, _ = self.run_prov(repo, checker=probe)
+            self.assertFalse(any("wrong git repo" in e for e in errs), errs)
+            errs, _ = self.run_prov(repo, checker=probe[:-1] + ["/elsewhere"])
+            self.assertTrue(any("wrong git repo" in e for e in errs), errs)
+
     def test_fetch_failure_fails(self) -> None:
         with TemporaryDirectory() as tmp:
             errs, _ = self.run_prov(self.repo(tmp), base="nosuchremote/main", fetch=True)

@@ -37,6 +37,19 @@ const (
 	// tee-router's listener in the measured TEE deployment.
 	TEERouterOrigin = "http://127.0.0.1:18443"
 
+	// OutcomeTrailer and ReleasedTrailer are hop trailers tee-router sets
+	// on a gated stream for the gateway (never relayed to the client): how
+	// the stream ended (one of the Outcome values) and whether any checked
+	// text was released to the client ("1" or "0"). A gateway that sees no
+	// OutcomeTrailer keeps its usual handling.
+	OutcomeTrailer  = "X-Malibu-Gated-Outcome"
+	ReleasedTrailer = "X-Malibu-Gated-Released"
+
+	OutcomeOK          = "ok"           // the reply ended normally
+	OutcomeCut         = "cut"          // the gate stopped the reply
+	OutcomeUnavailable = "unavailable"  // the safety check failed mid-reply
+	OutcomeStreamError = "stream_error" // the upstream stream failed
+
 	// tee-router's own refusals for gated requests.
 	CodeContentPolicy        = "content_policy_violation"
 	CodeContextTooLong       = "context_too_long"

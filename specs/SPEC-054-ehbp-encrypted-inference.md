@@ -1,12 +1,14 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.6.0
+**Version:** 0.6.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
 
 - **Authority Domain**: `ehbp-encrypted-inference`
 - **Depends On**: `SPEC-001`, `SPEC-002`, `SPEC-005`, `SPEC-006`
+
+**Change log v0.6.1 (2026-12-31):** §9 hardening: cheap request checks before the gate, outcome trailers, running usage asked for in the standard form unless the upstream is the attested supplier or vLLM-compatible, malformed upstream chunks end the stream as a failure, a reply floor, and a compose refusal of gate commits that are provisional or have no classifier.
 
 **Change log v0.6.0 (2026-12-30):** Adds §9 (`SPEC-054-R011`): the
 child-safety gate that `tee-router` runs on every gated request (SPEC-006-R043
@@ -518,7 +520,11 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    `include_usage`, and `model` must be a string. A body of more than 512
    messages, or with far more keys or elements than an allowed body holds,
    is refused the same way, counted before it is decoded.
-2. **Request checks, in order, before any upstream call.**
+2. **Request checks, in order, before any upstream call.** The cheap
+   checks run first: a body that is not a JSON object gets `400`
+   `invalid_json`, and the output cap, the model allowlist and the expected
+   model are checked before the gate, so a request refused for those never
+   reaches the classifier.
    - *Size.* Turns (other than the app's own level prompt) holding more
      code points in total, each counting its role label, than the
      classifier chunks can cover get `400` `context_too_long` at once,
@@ -557,7 +563,9 @@ constants in `gateway/internal/childgate`; no env value can widen them.
      when the top token is `unsafe` or the summed probability of `unsafe`
      reaches the threshold. Unsafe gets `400` `content_policy_violation`.
 3. **Reply checks.** `tee-router` asks the upstream for running usage
-   (`stream_options.include_usage` and `continuous_usage_stats`). It reads
+   (`stream_options.include_usage`, plus `continuous_usage_stats` when the
+   upstream is the attested supplier or a loopback vLLM-compatible engine).
+   It reads
    each upstream chunk's `delta.reasoning_content`, `delta.reasoning` (read
    once when both are equal) and `delta.content`, holds the text back in
    windows of a fixed size per kind, and runs the language check, the scan
@@ -576,7 +584,10 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    `index`, `delta`, `finish_reason`), with an id and time it mints and a
    finish reason from `stop`, `length` and `content_filter`; no upstream
    value is copied. A
-   duplicate key or a text field that is not a string ends the reply. An
+   malformed upstream chunk (invalid JSON, a duplicate key, a text field
+   that is not a string) ends the reply as a failed stream, and its bytes
+   are not billed. The data lines of one SSE event are capped together. The
+   term floor also runs on reply windows. An
    upstream error (any status but 200; one below 400 is sent as 502)
    reaches the client with its status (and a numeric
    `Retry-After`) and a fixed body
@@ -588,8 +599,14 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    usage from the upstream plus one token per byte of text received after
    it; with no running usage the prompt counts one token per byte of the
    request's message text. The same trailers are sent when the upstream
-   stream fails (then without `[DONE]`). A cut or failed reply is never
-   billed below what was generated.
+   stream fails (then without `[DONE]`), unless nothing at all was received.
+   A cut or failed reply is never billed below what was generated. Two more
+   trailers say how a gated stream ended: `X-Malibu-Gated-Outcome` (`ok`,
+   `cut`, `unavailable`, `stream_error`) and `X-Malibu-Gated-Released`
+   (`1` when any checked text reached the client). The gateway records an
+   unavailable end or a failed stream as such, not as completed, and gives
+   a free-lane message back when nothing was released and the end was
+   unavailable or a failed stream, unless the client left.
 5. **Fail closed.** A classifier that is missing, busy past its queue, slow
    past its timeout, or answering in an unexpected shape (no probabilities,
    truncated prompt, a top token that is neither `safe` nor `unsafe`) gives
@@ -600,7 +617,10 @@ constants in `gateway/internal/childgate`; no env value can widen them.
    literal `TEE_ROUTER_GATE_PROVISIONAL=1`. The production and standby
    compose checks refuse that literal and any classifier URL until a
    reviewed compose adds the classifier. `TEE_ROUTER_CLASSIFIER_URL` takes
-   only `http://host:port` inside the CVM.
+   only `http://host:port` inside the CVM. The production compose check
+   also refuses a tee-router build commit that holds the gate
+   unless that commit's gate is not provisional and the compose sets a
+   classifier URL; a pinned commit that cannot be read is refused.
 7. **Applied marker.** `X-Malibu-Gated-Applied` becomes `2`, in both the
    gateway and `tee-router`. The gateway refuses a gated response with any
    other value, so the two images must move to this release in one compose

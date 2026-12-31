@@ -87,6 +87,18 @@ func TestPassWaitlistRoute(t *testing.T) {
 		!strings.Contains(body, `"tier":"pass_plus","state":"waiting","position":0,"waiting":0`) {
 		t.Fatalf("joined: %d %s", code, body)
 	}
+	if _, body := call(http.MethodGet, ""); !strings.Contains(body, `"email_missing":true`) {
+		t.Fatalf("no email: %s", body)
+	}
+	if code, body := call(http.MethodPost, `{"tier":"pass_plus","email":"not an email"}`); code != http.StatusBadRequest || !strings.Contains(body, "pass_email_invalid") {
+		t.Fatalf("bad email: %d %s", code, body)
+	}
+	if code, _ := call(http.MethodPost, `{"tier":"pass_plus","email":"a@example.com"}`); code != http.StatusOK {
+		t.Fatalf("add email: %d", code)
+	}
+	if _, body := call(http.MethodGet, ""); !strings.Contains(body, `"email_missing":false`) {
+		t.Fatalf("email: %s", body)
+	}
 	if code, _ := call(http.MethodDelete, ""); code != http.StatusMethodNotAllowed {
 		t.Fatalf("delete: %d", code)
 	}

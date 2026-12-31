@@ -220,7 +220,7 @@ func passCheckoutOpen(cfg config.PassPlanConfig) bool {
 }
 
 // passCanBuy reports whether a card page opens for the account without an invite
-// code, as far as seats go.
+// code.
 func (s *Store) passCanBuy(ctx context.Context, cfg config.PassPlanConfig, accountID, tier string, nowMs int64) (bool, error) {
 	if !passCheckoutOpen(cfg) {
 		return false, nil
@@ -234,7 +234,10 @@ func (s *Store) passCanBuy(ctx context.Context, cfg config.PassPlanConfig, accou
 	if errors.Is(err, ErrPassSoldOut) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	return passMayBuyQ(ctx, s.db, accountID)
 }
 
 // passBoughtTx counts the seat in its sale and ends the account's wait. The other
@@ -270,10 +273,11 @@ func passSaleInfo(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 	}
 	if !on {
 		plan := cfg.Line.Sale.Tier(tier)
-		if start.UnixMilli() <= nowMs || plan.WaitlistSeats+plan.OpenSeats == 0 {
+		if plan.WaitlistSeats+plan.OpenSeats == 0 {
 			return nil, 0, nil
 		}
-		// Announce no more than could be sold today.
+		// Announce no more than could be sold today. The sale stays planned after
+		// its time until the job opens it, within a minute.
 		free, err := passFreeSeatsQ(ctx, q, tier, seats, nowMs)
 		if err != nil || free <= 0 {
 			return nil, 0, err
@@ -297,9 +301,14 @@ func passSaleInfo(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 			return nil, 0, nil
 		}
 	}
+	// Held seats are still for the waitlist, but renewals may have filled the tier.
+	taken, err := passTakenSeatsQ(ctx, q, tier, nowMs)
+	if err != nil {
+		return nil, 0, err
+	}
 	return &PassSaleInfo{
 		Phase: sale.phase(nowMs), StartsAtUTC: passUTC(sale.openedAtMs), LineStartsAtUTC: passUTC(sale.guaranteedUntilMs), OpenStartsAtUTC: passUTC(sale.lineUntilMs),
-		Seats: sale.seats, WaitlistSeats: sale.lineSeats, WaitlistSeatsLeft: sale.lineSeats - sale.lineSold,
+		Seats: sale.seats, WaitlistSeats: sale.lineSeats, WaitlistSeatsLeft: max(min(sale.lineSeats-sale.lineSold, seats-taken), 0),
 	}, left, nil
 }
 
@@ -329,6 +338,9 @@ func (s *Store) RunPassWaitlist(ctx context.Context, now time.Time) (PassWaitlis
 			return run, err
 		}
 		if !passCheckoutOpen(cfg) {
+			if err := s.pausePassOffers(ctx, tier, now); err != nil {
+				return run, err
+			}
 			continue
 		}
 		opened, err := s.openPassSale(ctx, cfg, tier, now)
@@ -421,7 +433,7 @@ func (s *Store) endPassOffers(ctx context.Context, cfg config.PassPlanConfig, ti
 		}
 		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 			// The place is kept by those who could not buy, or had little time to.
-			keep := !mayBuy || !passCheckoutOpen(cfg) || o.expiresMs-o.offeredMs < passOfferFairTime.Milliseconds()
+			keep := !mayBuy || !passCheckoutOpen(cfg) || !passOfferFair(o.offeredMs, o.expiresMs)
 			lost, err := endPassOfferTx(ctx, conn, o.id, o.acct, tier, keep, now)
 			if lost {
 				missed++
@@ -432,6 +444,22 @@ func (s *Store) endPassOffers(ctx context.Context, cfg config.PassPlanConfig, ti
 		}
 	}
 	return missed, nil
+}
+
+// passOfferFair reports whether a held seat costs the place when it is not bought.
+func passOfferFair(offeredMs, expiresMs int64) bool {
+	return expiresMs-offeredMs >= passOfferFairTime.Milliseconds()
+}
+
+// pausePassOffers moves the start of the held seats to now while nobody can buy,
+// so that only the time after a pause counts as time to buy.
+func (s *Store) pausePassOffers(ctx context.Context, tier string, now time.Time) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `UPDATE pass_waitlist_offers SET offered_at_ms = ?1 WHERE tier = ?2 AND result = '' AND expires_at_ms > ?1 AND offered_at_ms < ?1`, now.UnixMilli(), tier); err != nil {
+			return fmt.Errorf("pass waitlist: pause offers: %w", err)
+		}
+		return nil
+	})
 }
 
 // endPassOfferTx closes an open offer and reports whether the account missed its

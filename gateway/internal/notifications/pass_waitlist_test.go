@@ -28,6 +28,9 @@ func TestRenderPassWaitlist(t *testing.T) {
 		{"offer", storage.EmailTemplatePassWaitlistOffer, "Your Malibu Pass Plus seat is ready", func(n *PassWaitlistNotice) {
 			n.Kind, n.Tier, n.BuyUntilUTC, n.PriceCents = "offer", "pass_plus", "2027-01-04T10:00:00Z", 999
 		}, []string{"until January 4, 10:00 UTC", "costs $9.99 a month", "end of the line", "https://malibu.tech/console/balance/?plan=pass_plus&seat=1"}, []string{"?ref="}},
+		{"short offer", storage.EmailTemplatePassWaitlistOffer, "Your Malibu Pass seat is ready", func(n *PassWaitlistNotice) {
+			n.Kind, n.KeepsPlace, n.BuyUntilUTC = "offer", true, "2027-01-04T10:00:00Z"
+		}, []string{"you keep your place in line"}, []string{"end of the line"}},
 		{"line", storage.EmailTemplatePassWaitlistSale, "Your turn: Malibu Pass seats are left", func(n *PassWaitlistNotice) {
 			n.Kind, n.BuyUntilUTC = "line", "2027-01-05T10:00:00Z"
 		}, []string{"now for $4.99 a month", "until January 5, 10:00 UTC only people in line", "you keep your place"}, []string{"?ref="}},
@@ -140,6 +143,41 @@ func TestPassWaitlistRunnerSaleTurnsOpen(t *testing.T) {
 		}
 	}
 	if len(snd.msgs) != 1 || snd.msgs[0].Subject != "Malibu Pass is on open sale now" {
+		t.Fatalf("%+v", snd.msgs)
+	}
+}
+
+// An account without an email from a sign-in gets the emails at the address it
+// gave, but only once it has a number.
+func TestPassWaitlistRunnerGivenEmail(t *testing.T) {
+	ctx, cfg := context.Background(), config.DefaultNotificationsConfig()
+	cfg.Enabled = true
+	const at = "2026-11-03T01:00:00Z"
+	notices := []PassWaitlistNotice{
+		{ID: 1, AccountID: "acct_wallet", Kind: "joined", Tier: "pass", Position: 1, Email: "given@example.com", CreatedAtUTC: at},
+		{ID: 2, AccountID: "acct_wallet", Kind: "connect", Tier: "pass", Email: "given@example.com", CreatedAtUTC: at},
+		{ID: 3, AccountID: "acct_closed", Kind: "joined", Tier: "pass", Position: 2, Email: "closed@example.com", CreatedAtUTC: at},
+		{ID: 4, AccountID: "acct_github", Kind: "joined", Tier: "pass", Position: 3, Email: "other@example.com", CreatedAtUTC: at},
+		{ID: 5, AccountID: "acct_wallet", Kind: "joined", Tier: "pass", Position: 1, CreatedAtUTC: at},
+	}
+	fetch := func(_ context.Context, afterID int64, limit int) ([]PassWaitlistNotice, error) {
+		page := notices[min(int(afterID), len(notices)):]
+		return page[:min(limit, len(page))], nil
+	}
+	lookup := func(_ context.Context, acct string) (PaymentRecipient, error) {
+		return map[string]PaymentRecipient{"acct_wallet": {NoEmail: true}, "acct_github": {Email: "github@example.com", Eligible: true}}[acct], nil
+	}
+	st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
+	r, err := NewPassWaitlistRunner(cfg, st, snd, fetch, func(context.Context, string) bool { return true }, lookup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetPrimaryLookup(lookup)
+	r.SetClock(func() time.Time { return time.Date(2026, 11, 3, 2, 0, 0, 0, time.UTC) }, func(context.Context, time.Duration) error { return nil })
+	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 2 || res.SkippedIneligible != 3 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if snd.msgs[0].To != "given@example.com" || snd.msgs[1].To != "github@example.com" {
 		t.Fatalf("%+v", snd.msgs)
 	}
 }

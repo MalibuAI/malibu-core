@@ -299,7 +299,7 @@ func (s *Server) unlimitedSpeedModel(ctx context.Context) (model string, fetched
 			cached = s.plansCatalogPayload
 		} else {
 			s.plansCatalogPayload = payload
-			s.plansCatalogExpiresAt = fetchedAt.Add(plansCatalogCacheTTL)
+			s.plansCatalogExpiresAt = fetchedAt.Add(plansCatalogTTL(payload, fetchedAt))
 			cached = nil
 		}
 		s.plansCatalogMu.Unlock()

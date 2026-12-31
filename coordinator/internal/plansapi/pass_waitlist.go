@@ -40,6 +40,8 @@ func (h *Handler) handlePassWaitlistStatus(w http.ResponseWriter, r *http.Reques
 		h.writePassError(w, accountID, "waitlist_status", err)
 		return
 	}
+	// Emails go to the address of the sign-in first.
+	st.EmailMissing = st.EmailMissing && prepaid.BuyerEmailFromHeader(r) == ""
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -54,6 +56,9 @@ func (h *Handler) handlePassWaitlist(w http.ResponseWriter, r *http.Request, acc
 	email := strings.TrimSpace(req.Email)
 	if email == "" {
 		email = prepaid.BuyerEmailFromHeader(r)
+	} else if !prepaid.ValidBuyerEmail(email) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "pass_email_invalid", "Enter a valid email address")
+		return
 	}
 	if err := h.deps.Store.JoinPassWaitlist(r.Context(), accountID, req.Tier, email, passWaitlistFacts(r), h.deps.Now()); err != nil {
 		h.writePassError(w, accountID, "waitlist", err)

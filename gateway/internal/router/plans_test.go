@@ -428,3 +428,25 @@ func TestGatewayPlansMeSetsAccountVerifiedHeaderAndIgnoresSpoof(t *testing.T) {
 		t.Fatalf("non-me /v1/plans/subscribe status=%d header=%q want empty", rec3.Code, gotVerified)
 	}
 }
+
+// A catalog is not kept across the start of a Pass sale.
+func TestPlansCatalogTTLFollowsPassSale(t *testing.T) {
+	now := time.Date(2027, 1, 2, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		sale string
+		want time.Duration
+	}{
+		{`null`, plansCatalogCacheTTL},
+		{`{"phase":"planned","starts_at_utc":"2027-01-03T09:00:00Z"}`, plansCatalogCacheTTL},
+		{`{"phase":"planned","starts_at_utc":"2027-01-02T09:02:00Z"}`, 2 * time.Minute},
+		{`{"phase":"planned","starts_at_utc":"2027-01-02T09:00:01Z"}`, plansCatalogMinTTL},
+		{`{"phase":"planned","starts_at_utc":"2027-01-02T08:59:30Z"}`, plansCatalogSaleTTL},
+		{`{"phase":"line","starts_at_utc":"2027-01-01T09:00:00Z"}`, plansCatalogSaleTTL},
+		{`{"phase":"planned","starts_at_utc":"soon"}`, plansCatalogCacheTTL},
+	} {
+		payload := []byte(`{"pass":{"tiers":[{"tier":"pass"},{"tier":"pass_plus","sale":` + tc.sale + `}]}}`)
+		if got := plansCatalogTTL(payload, now); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.sale, got, tc.want)
+		}
+	}
+}

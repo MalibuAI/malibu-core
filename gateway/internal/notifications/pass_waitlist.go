@@ -34,6 +34,8 @@ type PassWaitlistNotice struct {
 	ReferralCode    string `json:"referral_code"`
 	BuyUntilUTC     string `json:"buy_until_utc"`
 	PriceCents      int64  `json:"price_cents"` // a month, with offer, line and open
+	KeepsPlace      bool   `json:"keeps_place"` // an offer that may be let go
+	Email           string `json:"email"`       // what the account gave; not verified
 	Reminder        bool   `json:"reminder"`
 	CreatedAtUTC    string `json:"created_at_utc"`
 }
@@ -90,6 +92,14 @@ func NewPassWaitlistRunner(cfg config.NotificationsConfig, store PaymentEmailSto
 		cur, err := fetcher(ctx, page[ev.EventID].ID-1, 1)
 		// Once the open sale begins, a notice about the line's turn says that instead.
 		return err == nil && len(cur) == 1 && cur[0].ID == page[ev.EventID].ID && cur[0].Kind == page[ev.EventID].Kind, err
+	}
+	// Only accounts with a number: they passed the check for buying a Pass, so
+	// nobody can use this to send emails to strangers in bulk.
+	r.givenEmail = func(ev PaymentEvent) string {
+		if n := page[ev.EventID]; n.Kind != "connect" {
+			return n.Email
+		}
+		return ""
 	}
 	r.render = func(ev PaymentEvent) (string, string, string, string, bool) {
 		return RenderPassWaitlist(page[ev.EventID])
@@ -164,7 +174,11 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 		if n.Kind == "offer" {
 			template = storage.EmailTemplatePassWaitlistOffer
 			subject = "Your " + name + " seat is ready"
-			body = fmt.Sprintf("**A %s seat is yours until %s.** It costs %s. If you do not take it by then, you go to the end of the line, and everyone in line can buy it.\n\nTake your seat: %s\n\n", name, until, price, buy)
+			place := "you go to the end of the line"
+			if n.KeepsPlace {
+				place = "you keep your place in line"
+			}
+			body = fmt.Sprintf("**A %s seat is yours until %s.** It costs %s. If you do not take it by then, %s, and everyone in line can buy it.\n\nTake your seat: %s\n\n", name, until, price, place, buy)
 		} else {
 			template = storage.EmailTemplatePassWaitlistSale // one per sale: see open
 			subject = "Your turn: " + name + " seats are left"

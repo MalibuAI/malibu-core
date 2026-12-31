@@ -714,7 +714,7 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 		DurationDays:    30,
 		SalesEnabled:    cfg.SalesEnabled,
 		WaitlistEnabled: cfg.WaitlistEnabled,
-		WaitlistLine:    cfg.WaitlistEnabled && cfg.Line.Enabled,
+		WaitlistLine:    cfg.Line.Enabled,
 		Tiers:           make([]PassPlanCatalogTier, 0, 2),
 	}
 	for _, item := range []struct {
@@ -758,7 +758,7 @@ func (s *Store) PassPlanCatalogStaticEntry() PassPlanCatalogEntry {
 		DurationDays:    30,
 		SalesEnabled:    cfg.SalesEnabled,
 		WaitlistEnabled: cfg.WaitlistEnabled,
-		WaitlistLine:    cfg.WaitlistEnabled && cfg.Line.Enabled,
+		WaitlistLine:    cfg.Line.Enabled,
 		Tiers: []PassPlanCatalogTier{
 			{Tier: PassTierStandard, PriceCents: cfg.Tiers.Pass.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SeatsTotal: max(cfg.Tiers.Pass.MaxActiveSubscribers, 0), SeatsLeft: 0, SoldOut: true},
 			{Tier: PassTierPlus, PriceCents: cfg.Tiers.PassPlus.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SeatsTotal: max(cfg.Tiers.PassPlus.MaxActiveSubscribers, 0), SeatsLeft: 0, SoldOut: true},

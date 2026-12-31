@@ -267,20 +267,24 @@ func BuyerEmailFromHeader(r *http.Request) string {
 	if len(vals) != 1 {
 		return ""
 	}
-	email := vals[0]
-	if email == "" || len(email) > buyerEmailMaxLen || email != strings.TrimSpace(email) || strings.Count(email, "@") != 1 {
+	if !ValidBuyerEmail(vals[0]) {
 		return ""
+	}
+	return vals[0]
+}
+
+// ValidBuyerEmail reports whether email is one plain address.
+func ValidBuyerEmail(email string) bool {
+	if email == "" || len(email) > buyerEmailMaxLen || email != strings.TrimSpace(email) || strings.Count(email, "@") != 1 {
+		return false
 	}
 	for _, c := range email {
 		if c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == ',' || c == '"' {
-			return ""
+			return false
 		}
 	}
 	addr, err := mail.ParseAddress(email)
-	if err != nil || addr.Address != email {
-		return ""
-	}
-	return email
+	return err == nil && addr.Address == email
 }
 
 // allowCustomerEmailFill enforces a bounded per-account cooldown for

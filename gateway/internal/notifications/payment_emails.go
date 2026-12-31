@@ -42,6 +42,8 @@ type PaymentEventFetcher func(ctx context.Context, maxAgeMinutes, limit int, aft
 type PaymentRecipient struct {
 	Email    string
 	Eligible bool
+	// NoEmail means that the account is active, but no sign-in gave an email.
+	NoEmail bool
 }
 type PaymentRecipientLookup func(ctx context.Context, accountID string) (PaymentRecipient, error)
 type PaymentEmailClaimReader func(ctx context.Context, eventID, template string, now time.Time) (bool, error)
@@ -72,6 +74,7 @@ type PaymentEmailRunner struct {
 	fetcher       PaymentEventFetcher
 	lookup        PaymentRecipientLookup
 	primaryLookup PaymentRecipientLookup
+	givenEmail    func(PaymentEvent) string // nil: only addresses from a sign-in
 	paused        PausedFunc
 	writeGuard    WriteGuardFunc
 	now           func() time.Time
@@ -186,6 +189,7 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 				slog.Warn(r.name+" recipient lookup failed", "event_id", ev.EventID, "account_id", ev.AccountID, "error", err)
 				continue
 			}
+			rec = r.withGivenEmail(ev, rec)
 			if !rec.Eligible || !auth.DeliverableEmail(rec.Email) {
 				res.SkippedIneligible++
 				continue
@@ -228,6 +232,16 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 	return res, nil
 }
 
+// withGivenEmail uses the address that the account gave for these emails when no
+// sign-in has one.
+func (r *PaymentEmailRunner) withGivenEmail(ev PaymentEvent, rec PaymentRecipient) PaymentRecipient {
+	if r.givenEmail == nil || !rec.NoEmail || rec.Eligible {
+		return rec
+	}
+	email := r.givenEmail(ev)
+	return PaymentRecipient{Email: email, Eligible: email != "", NoEmail: true}
+}
+
 func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl, subj, htmlBody, textBody, dayUTC, toEmail string, res *PaymentEmailResult, consecTrans *int) error {
 	if r.writeGuard != nil {
 		leave, admitted := r.writeGuard()
@@ -250,6 +264,7 @@ func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl,
 			r.releaseClaim(ctx, ev.EventID, tmpl)
 			return err
 		}
+		fresh = r.withGivenEmail(ev, fresh)
 		if !fresh.Eligible || !auth.DeliverableEmail(fresh.Email) {
 			r.finish(ctx, ev.EventID, tmpl, storage.EmailStatusSkipped, "")
 			res.NoLongerEligible++

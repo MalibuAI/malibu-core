@@ -173,14 +173,16 @@ type PassWaitlistTierStatus struct {
 
 // PassWaitlistStatus is an account's view of the Pass waitlist.
 type PassWaitlistStatus struct {
-	LineEnabled     bool                     `json:"line_enabled"`
-	PlacesPerFriend int                      `json:"places_per_friend"`
-	MaxFriends      int                      `json:"max_friends"`
-	Friends         int                      `json:"friends"`
-	Front           bool                     `json:"front"`
-	Eligible        *bool                    `json:"eligible,omitempty"`
-	ReferralCode    string                   `json:"referral_code,omitempty"`
-	Tiers           []PassWaitlistTierStatus `json:"tiers"`
+	LineEnabled     bool   `json:"line_enabled"`
+	PlacesPerFriend int    `json:"places_per_friend"`
+	MaxFriends      int    `json:"max_friends"`
+	Friends         int    `json:"friends"`
+	Front           bool   `json:"front"`
+	Eligible        *bool  `json:"eligible,omitempty"`
+	ReferralCode    string `json:"referral_code,omitempty"`
+	// EmailMissing means that the account gave no email when it joined.
+	EmailMissing bool                     `json:"email_missing"`
+	Tiers        []PassWaitlistTierStatus `json:"tiers"`
 }
 
 // PassWaitlistNotice is one email about the waitlist.
@@ -198,6 +200,11 @@ type PassWaitlistNotice struct {
 	BuyUntilUTC string `json:"buy_until_utc,omitempty"`
 	// PriceCents is the monthly price, in notices about a seat to buy.
 	PriceCents int64 `json:"price_cents,omitempty"`
+	// KeepsPlace marks a guaranteed seat that may be let go without losing the place.
+	KeepsPlace bool `json:"keeps_place,omitempty"`
+	// Email is what the account gave when it joined. It may not be verified: the
+	// gateway uses it only when no sign-in has an email.
+	Email string `json:"email,omitempty"`
 	// Reminder marks the second connect email.
 	Reminder     bool   `json:"reminder,omitempty"`
 	CreatedAtUTC string `json:"created_at_utc"`
@@ -277,8 +284,8 @@ SELECT w.account_id,
        EXISTS(SELECT 1 FROM affiliate_attributions a
                 JOIN plan_fee_charges c ON c.account_id = a.referred_account_id
                WHERE a.referrer_account_id = w.account_id AND a.blocked_reason = ''
-                 AND c.funding <> 'operator_grant' AND c.price_credits >= ?2
-                 AND (w.friends_from_ms = 0 OR a.attributed_at_utc > strftime('%Y-%m-%dT%H:%M:%fZ', w.friends_from_ms / 1000.0, 'unixepoch'))
+                 AND c.tier = 'unlimited' AND c.funding <> 'operator_grant' AND c.price_credits >= ?2
+                 AND (w.friends_from_ms = 0 OR julianday(a.attributed_at_utc) > julianday(w.friends_from_ms / 1000.0, 'unixepoch'))
                  AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id))
   FROM pass_waitlist w
  WHERE w.tier = ?1 AND w.state = 'waiting' AND w.eligible = 1
@@ -381,11 +388,16 @@ func (s *Store) JoinPassWaitlist(ctx context.Context, accountID, tier, email str
 		return ErrPassInvalidTier
 	}
 	cfg := s.PassPlanConfig()
-	if !cfg.WaitlistEnabled {
-		return ErrPassWaitlistDisabled
-	}
-	now = utcNow(now)
+	now, email = utcNow(now), strings.TrimSpace(email)
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if !cfg.WaitlistEnabled {
+			// Nobody can join, but who waits can still say where to send emails.
+			if waits, err := hasRow(ctx, conn, "pass waitlist member", `SELECT EXISTS(SELECT 1 FROM pass_waitlist WHERE account_id = ? AND tier = ? AND state <> 'bought')`, accountID, normTier); err != nil {
+				return err
+			} else if !waits || email == "" {
+				return ErrPassWaitlistDisabled
+			}
+		}
 		if closed, err := accountClosedQ(ctx, conn, accountID); err != nil {
 			return err
 		} else if closed {
@@ -402,8 +414,13 @@ ON CONFLICT(account_id, tier) DO UPDATE SET
     email = CASE WHEN excluded.email <> '' THEN excluded.email ELSE pass_waitlist.email END,
     created_at_utc = CASE WHEN pass_waitlist.state = 'bought' THEN excluded.created_at_utc ELSE pass_waitlist.created_at_utc END,
     state = CASE WHEN pass_waitlist.state = 'bought' THEN 'waiting' ELSE pass_waitlist.state END`,
-			accountID, normTier, strings.TrimSpace(email), now.Format(unlimTSFmt)); err != nil {
+			accountID, normTier, email, now.Format(unlimTSFmt)); err != nil {
 			return fmt.Errorf("pass waitlist: join: %w", err)
+		}
+		if email != "" {
+			if _, err := conn.ExecContext(ctx, `UPDATE pass_waitlist SET email = ? WHERE account_id = ?`, email, accountID); err != nil {
+				return fmt.Errorf("pass waitlist: email: %w", err)
+			}
 		}
 		if !cfg.Line.Enabled {
 			return nil
@@ -483,10 +500,11 @@ ON CONFLICT(account_id, kind, ref) DO NOTHING`, accountID, kind, ref, tier, now.
 type passWaitlistRow struct {
 	tier, state string
 	eligible    int
+	email       string
 }
 
 func passWaitlistRowsQ(ctx context.Context, q allowanceDB, accountID string) ([]passWaitlistRow, error) {
-	rows, err := q.QueryContext(ctx, `SELECT tier, state, eligible FROM pass_waitlist WHERE account_id = ? ORDER BY tier LIMIT ?`, accountID, passWaitlistNoticeTiers)
+	rows, err := q.QueryContext(ctx, `SELECT tier, state, eligible, email FROM pass_waitlist WHERE account_id = ? ORDER BY tier LIMIT ?`, accountID, passWaitlistNoticeTiers)
 	if err != nil {
 		return nil, fmt.Errorf("pass waitlist: rows: %w", err)
 	}
@@ -494,7 +512,7 @@ func passWaitlistRowsQ(ctx context.Context, q allowanceDB, accountID string) ([]
 	var out []passWaitlistRow
 	for rows.Next() {
 		var r passWaitlistRow
-		if err := rows.Scan(&r.tier, &r.state, &r.eligible); err != nil {
+		if err := rows.Scan(&r.tier, &r.state, &r.eligible, &r.email); err != nil {
 			return nil, fmt.Errorf("pass waitlist: scan row: %w", err)
 		}
 		out = append(out, r)
@@ -520,6 +538,10 @@ func (s *Store) GetPassWaitlistStatus(ctx context.Context, accountID string, fac
 	mine, err := passWaitlistRowsQ(ctx, s.db, accountID)
 	if err != nil || len(mine) == 0 {
 		return out, err
+	}
+	out.EmailMissing = true
+	for _, r := range mine {
+		out.EmailMissing = out.EmailMissing && r.email == ""
 	}
 	if !line.Enabled {
 		for _, r := range mine {
@@ -636,11 +658,12 @@ func (s *Store) passReferralCode(ctx context.Context, accountID string, now time
 }
 
 // passWelcomeSQL lists, in joining order, who was not told yet whether they have
-// a number. Someone who was asked to add GitHub, and did, is told the number.
+// a number. Someone who was asked to add GitHub, and did, is told the number. An
+// account that was not checked yet waits for the gateway's check.
 const passWelcomeSQL = `
 SELECT w.account_id, MIN(w.tier), CASE MAX(w.eligible) WHEN 1 THEN 'joined' ELSE 'connect' END, ''
   FROM pass_waitlist w
- WHERE w.tier IN ('pass','pass_plus') AND w.state = 'waiting'
+ WHERE w.tier IN ('pass','pass_plus') AND w.state = 'waiting' AND w.eligible IN (0, 1)
    AND NOT EXISTS (SELECT 1 FROM pass_waitlist_notices n
                     WHERE n.account_id = w.account_id AND n.kind = CASE w.eligible WHEN 1 THEN 'joined' ELSE 'connect' END AND n.ref = '')
  GROUP BY w.account_id ORDER BY MIN(w.created_at_utc) LIMIT ?1`
@@ -750,6 +773,8 @@ func (s *Store) ListPassWaitlistUnchecked(ctx context.Context, afterID int64, li
 const passWaitlistNoticesSQL = `
 SELECT n.id, n.account_id, n.kind, n.tier, n.created_at_ms, n.ref = '` + passConnectReminderRef + `',
        COALESCE((SELECT o.expires_at_ms FROM pass_waitlist_offers o WHERE n.kind = 'offer' AND o.id = CAST(n.ref AS INTEGER) AND o.result = ''), 0),
+       COALESCE((SELECT o.offered_at_ms FROM pass_waitlist_offers o WHERE n.kind = 'offer' AND o.id = CAST(n.ref AS INTEGER) AND o.result = ''), 0),
+       COALESCE((SELECT w.email FROM pass_waitlist w WHERE n.kind <> 'connect' AND w.account_id = n.account_id AND w.tier = n.tier), ''),
        (SELECT COUNT(*) FROM pass_waitlist_friends f WHERE f.account_id = n.account_id
            AND f.created_at_ms > (SELECT w.friends_from_ms FROM pass_waitlist w WHERE w.account_id = n.account_id AND w.tier = n.tier)),
        COALESCE((SELECT p.code FROM affiliate_profiles p WHERE p.account_id = n.account_id), '')
@@ -768,7 +793,8 @@ var passWaitlistNoticeSQL = strings.NewReplacer("notices n\n", "notices n NOT IN
 
 // ListPassWaitlistNotices returns, by ascending id above afterID, the emails
 // about the waitlist that still make sense: those about seats to buy now, or all others.
-// The gateway sends each one once.
+// The gateway sends each one once, and reads it alone (limit 1) right before that:
+// then an email about a seat is held back from an account that cannot buy.
 func (s *Store) ListPassWaitlistNotices(ctx context.Context, sale bool, afterID int64, limit int, now time.Time) ([]PassWaitlistNotice, error) {
 	if afterID < 0 || limit < 1 || limit > maxPassWaitlistNotices {
 		return nil, ErrPlanInvalidInput
@@ -812,11 +838,12 @@ func (s *Store) ListPassWaitlistNotices(ctx context.Context, sale bool, afterID 
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		n := PassWaitlistNotice{PlacesPerFriend: line.PlacesPerFriend, MaxFriends: line.MaxFriends}
-		var createdMs, endsMs int64
-		if err := rows.Scan(&n.ID, &n.AccountID, &n.Kind, &n.Tier, &createdMs, &n.Reminder, &endsMs, &n.Friends, &n.ReferralCode); err != nil {
+		var createdMs, endsMs, offeredMs int64
+		if err := rows.Scan(&n.ID, &n.AccountID, &n.Kind, &n.Tier, &createdMs, &n.Reminder, &endsMs, &offeredMs, &n.Email, &n.Friends, &n.ReferralCode); err != nil {
 			return nil, fmt.Errorf("pass waitlist: scan notice: %w", err)
 		}
 		n.CreatedAtUTC = passUTC(createdMs)
+		n.KeepsPlace = n.Kind == PassWaitlistNoticeOffer && !passOfferFair(offeredMs, endsMs)
 		if n.Kind == passWaitlistNoticeSale {
 			n.Kind, endsMs = says[n.Tier], until[n.Tier]
 		}
@@ -831,6 +858,11 @@ func (s *Store) ListPassWaitlistNotices(ctx context.Context, sale bool, afterID 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("pass waitlist: notices: %w", err)
+	}
+	if sale && limit == 1 && len(out) == 1 {
+		if ok, err := passMayBuyQ(ctx, s.reader(), out[0].AccountID); err != nil || !ok {
+			return []PassWaitlistNotice{}, err
+		}
 	}
 	for i := range out {
 		if sale || out[i].Kind == PassWaitlistNoticeConnect {

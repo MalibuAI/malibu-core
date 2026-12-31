@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log/slog"
@@ -504,7 +505,7 @@ func passWaitlistCheckWait(checked int, err error) time.Duration {
 
 func (s *Server) checkPassWaitlistAll(ctx context.Context, pause time.Duration) (int, error) {
 	const limit = 100
-	fetch, n, afterID := s.passWaitlistNoticesFetcher("check"), 0, int64(0)
+	fetch, n, failed, afterID := s.passWaitlistNoticesFetcher("check"), 0, 0, int64(0)
 	for {
 		page, err := fetch(ctx, afterID, limit)
 		if err != nil {
@@ -517,10 +518,16 @@ func (s *Server) checkPassWaitlistAll(ctx context.Context, pause time.Duration) 
 			if !sleepContext(ctx, pause) {
 				return n, ctx.Err()
 			}
-			s.checkPassWaitlist(ctx, p.AccountID)
+			if !s.checkPassWaitlist(ctx, p.AccountID) {
+				failed++
+			}
 			n, afterID = n+1, max(afterID, p.ID)
 		}
 		if len(page) < limit {
+			// A few accounts that cannot be checked do not repeat the whole round.
+			if failed*2 > n {
+				return n, fmt.Errorf("%d of %d checks failed", failed, n)
+			}
 			return n, nil
 		}
 	}
@@ -657,7 +664,7 @@ func (s *Server) lookupPaymentRecipient(ctx context.Context, accountID string, u
 			return notifications.PaymentRecipient{Email: id.Email, Eligible: true}, nil
 		}
 	}
-	return notifications.PaymentRecipient{}, nil
+	return notifications.PaymentRecipient{NoEmail: true}, nil
 }
 
 // unsubscribeBodyLimit bounds the RFC 8058 POST body

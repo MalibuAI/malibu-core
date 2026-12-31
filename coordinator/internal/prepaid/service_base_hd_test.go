@@ -75,7 +75,11 @@ func (c *fakeBaseHDChain) TransactionReceipt(_ context.Context, hash string) (*p
 	return &cp, nil
 }
 
-func (c *fakeBaseHDChain) LogTransactions(_ context.Context, _ string, topics []string, from, to uint64) ([]string, error) {
+func (c *fakeBaseHDChain) LogTransactions(context.Context, string, []string, uint64, uint64) ([]string, error) {
+	return nil, nil // no shared pay_to deposits in these tests
+}
+
+func (c *fakeBaseHDChain) TransferLogsTo(_ context.Context, token string, recipients []string, from, to uint64) ([]payout.TransferLog, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.logCalls++
@@ -85,22 +89,19 @@ func (c *fakeBaseHDChain) LogTransactions(_ context.Context, _ string, topics []
 	if c.failRangeAbove > 0 && to >= from && (to-from+1) > c.failRangeAbove {
 		return nil, errors.New("eth_getLogs range too large")
 	}
-	wantTo := ""
-	if len(topics) >= 3 {
-		wantTo = strings.ToLower(topics[2])
-	}
-	usdc := strings.ToLower(payout.USDCContractAddressBase)
-	var out []string
+	var out []payout.TransferLog
 	for hash, r := range c.receipts {
 		if r == nil || r.BlockNumber < from || r.BlockNumber > to || c.omitLogHashes[strings.ToLower(hash)] {
 			continue
 		}
 		for _, l := range r.Logs {
-			if strings.EqualFold(l.Address, usdc) && len(l.Topics) >= 3 &&
-				strings.EqualFold(l.Topics[0], transferTopic) &&
-				(wantTo == "" || strings.EqualFold(l.Topics[2], wantTo)) {
-				out = append(out, hash)
-				break
+			if !strings.EqualFold(l.Address, token) || len(l.Topics) < 3 || !strings.EqualFold(l.Topics[0], transferTopic) {
+				continue
+			}
+			for _, addr := range recipients {
+				if strings.EqualFold(l.Topics[2], addressTopic(addr)) {
+					out = append(out, payout.TransferLog{TxHash: strings.ToLower(hash), ToLower: strings.ToLower(addr), BlockNumber: r.BlockNumber})
+				}
 			}
 		}
 	}
@@ -387,12 +388,12 @@ func TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache(t *testing.T) {
 	c1.receipts[dustTx] = rcptDust
 	c2.receipts[dustTx] = rcptDust
 
-	// If one RPC fails LogTransactions, fail closed so watermark does not advance past initial anchor (1000 - 10 = 990).
+	// If one RPC fails the log lookup, fail closed so watermark does not advance past initial anchor (1000 - 10 = 990).
 	c2.logErr = errors.New("log RPC down")
 	svc.reconcileBaseHDDeposits(context.Background(), bs)
 	info0, _ := bs.GetBaseDepositAddress(context.Background(), "acct_b1")
 	if info0.LastCheckedBlock != 990 {
-		t.Fatalf("watermark advanced during LogTransactions failure: got %d, want 990", info0.LastCheckedBlock)
+		t.Fatalf("watermark advanced during log lookup failure: got %d, want 990", info0.LastCheckedBlock)
 	}
 	c2.logErr = nil
 
@@ -425,7 +426,7 @@ func TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache(t *testing.T) {
 
 	// Rejected dust tx is NOT re-verified on another scan over block 1006 when viewed again at lower min deposit?
 	// First check with same min deposit (1M): reset watermark artificially or test RejectedBaseHDDepositTxHashes directly.
-	// Advance head & test multi-RPC log union: only c2 sees a follow-up transfer log in LogTransactions,
+	// Advance head & test multi-RPC log union: only c2 sees a follow-up transfer log,
 	// while both c1 and c2 verify the receipt -> still discovered and credited!
 	c1.head, c2.head = 1015, 1015
 	const txUnion = "0x1212121212121212121212121212121212121212121212121212121212121212"
@@ -433,7 +434,7 @@ func TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache(t *testing.T) {
 		from, to string
 		amount   int64
 	}{exchangeHotWallet, addr1, 3_000_000})
-	// Keep txUnion omitted from c1.LogTransactions so only c2 discovers it,
+	// Keep txUnion omitted from the logs of c1 so only c2 discovers it,
 	// while both c1 and c2 verify the receipt.
 	c1.omitLogHashes = map[string]bool{txUnion: true}
 	c1.receipts[txUnion] = rcptUnion
@@ -714,7 +715,329 @@ func TestServiceBaseHD_PrunedReevalDoesNotFreezeWatermarkAndNonRangeFailsFast(t 
 	c1.logErr = errors.New("429 rate limit exceeded")
 	callsBefore := c1.logCalls
 	svc.reconcileBaseHDDeposits(context.Background(), bs)
-	if c1.logCalls-callsBefore != 1 {
-		t.Fatalf("expected non-range 429 error to fail fast in 1 LogTransactions call, got %d", c1.logCalls-callsBefore)
+	// One lookup for the newest blocks and one for older blocks, neither halved.
+	if got := c1.logCalls - callsBefore; got > 2 {
+		t.Fatalf("expected non-range 429 error to fail fast without halving, got %d log lookups", got)
+	}
+}
+
+// baseHDTestAddress assigns an address to the account and returns it.
+func baseHDTestAddress(t *testing.T, svc *Service, acct string) string {
+	t.Helper()
+	rec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", acct, map[string]any{"mode": "address"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("assign %s: %d %s", acct, rec.Code, rec.Body)
+	}
+	var body struct {
+		Address string `json:"deposit_address"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	return strings.ToLower(body.Address)
+}
+
+func baseHDTestDeposit(tx string, block uint64, to string, amount int64, chains ...*fakeBaseHDChain) {
+	r := makeERC20USDCTransferReceipt(block, struct {
+		from, to string
+		amount   int64
+	}{"0x8888888888888888888888888888888888888888", to, amount})
+	for _, c := range chains {
+		c.receipts[tx] = r
+	}
+}
+
+func baseHDTestTx(i int) string { return fmt.Sprintf("0x%064x", i) }
+
+func baseHDTestPaid(t *testing.T, store *billing.Store, acct string) int64 {
+	t.Helper()
+	b, err := store.PrepaidBalanceFor(context.Background(), acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.PaidCredits
+}
+
+func baseHDTestCursor(t *testing.T, store *billing.Store, acct string) uint64 {
+	t.Helper()
+	a, err := store.GetBaseDepositAddress(context.Background(), acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a.LastCheckedBlock
+}
+
+// A buyer who comes back after a week has millions of unchecked blocks. A new
+// deposit is credited on the next tick, one sent while nobody watched is found
+// during catch-up, and the cursor never skips the blocks in between.
+func TestServiceBaseHD_ReturningAddressCreditsNowAndCatchesUp(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	addr := baseHDTestAddress(t, svc, "acct_back")
+	const head = 200_000
+	c1.head, c2.head = head, head
+	baseHDTestDeposit(baseHDTestTx(1), 90_000, addr, 7_000_000, c1, c2)
+	baseHDTestDeposit(baseHDTestTx(2), head-10, addr, 5_000_000, c1, c2)
+
+	svc.reconcileBaseHDDeposits(context.Background(), store)
+	if got := baseHDTestPaid(t, store, "acct_back"); got != 5_000_000 {
+		t.Fatalf("after one tick paid = %d, want the new deposit only", got)
+	}
+	if got := baseHDTestCursor(t, store, "acct_back"); got >= 90_000 {
+		t.Fatalf("cursor %d skipped unchecked blocks", got)
+	}
+	for range 10 {
+		svc.reconcileBaseHDDeposits(context.Background(), store)
+	}
+	if got := baseHDTestPaid(t, store, "acct_back"); got != 12_000_000 {
+		t.Fatalf("after catch-up paid = %d, want both deposits once", got)
+	}
+	if got := baseHDTestCursor(t, store, "acct_back"); got != head-2-baseHDScanOverlapBlocks {
+		t.Fatalf("cursor = %d, want caught up", got)
+	}
+}
+
+// Base makes 100 blocks per 20-second tick. More watched addresses than one
+// tick reads must all stay current, with a bounded number of lookups.
+func TestServiceBaseHD_ManyAddressesKeepUpWithTheChain(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	const accounts, perTick = 150, 100
+	addrs := make([]string, accounts)
+	for i := range addrs {
+		addrs[i] = baseHDTestAddress(t, svc, fmt.Sprintf("acct_many%03d", i))
+	}
+	now := svc.now()
+	const ticks = 12
+	for range ticks {
+		c1.head += perTick
+		c2.head += perTick
+		now = now.Add(20 * time.Second)
+		svc.now = func() time.Time { return now }
+		svc.reconcileBaseHDDeposits(context.Background(), store)
+	}
+	if limit := ticks * (2 + baseHDCatchUpScansPerTick); c1.logCalls > limit {
+		t.Fatalf("%d log lookups, want at most %d", c1.logCalls, limit)
+	}
+	for i := range addrs {
+		if got := baseHDTestCursor(t, store, fmt.Sprintf("acct_many%03d", i)); got+2*perTick < c1.head {
+			t.Fatalf("account %d fell behind: cursor %d, head %d", i, got, c1.head)
+		}
+	}
+}
+
+// An address whose transfer cannot be verified yet, and addresses flooded with
+// small transfers, must not hold up anyone else.
+func TestServiceBaseHD_StuckAndNoisyAddressesDoNotStarveOthers(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	tx := 100
+	for i := range 4 {
+		addr := baseHDTestAddress(t, svc, fmt.Sprintf("acct_noisy%d", i))
+		for range 40 {
+			tx++
+			baseHDTestDeposit(baseHDTestTx(tx), 99_000, addr, 1, c1, c2)
+		}
+	}
+	stuck := baseHDTestAddress(t, svc, "acct_stuck")
+	baseHDTestDeposit(baseHDTestTx(1), 1_500, stuck, 9_000_000, c1)
+	baseHDTestDeposit(baseHDTestTx(1), 1_501, stuck, 9_000_000, c2) // the endpoints disagree
+	good := baseHDTestAddress(t, svc, "acct_good")
+	baseHDTestDeposit(baseHDTestTx(2), 60_000, good, 3_000_000, c1, c2)
+	baseHDTestDeposit(baseHDTestTx(3), 99_500, good, 4_000_000, c1, c2)
+	c1.head, c2.head = 100_000, 100_000
+
+	now := svc.now()
+	tick := func() {
+		now = now.Add(20 * time.Second)
+		svc.now = func() time.Time { return now }
+		svc.reconcileBaseHDDeposits(context.Background(), store)
+	}
+	tick()
+	tick()
+	if got := baseHDTestPaid(t, store, "acct_good"); got != 4_000_000 {
+		t.Fatalf("new deposit behind noisy addresses: paid %d after two ticks", got)
+	}
+	for range 15 {
+		tick()
+	}
+	if got := baseHDTestPaid(t, store, "acct_good"); got != 7_000_000 {
+		t.Fatalf("older deposit behind a stuck address: paid %d", got)
+	}
+	if got := baseHDTestCursor(t, store, "acct_stuck"); got != 1_499 {
+		t.Fatalf("stuck cursor = %d, want just before its open transfer", got)
+	}
+}
+
+// When an endpoint only allows short ranges, the newest blocks still come first.
+func TestServiceBaseHD_ShortRangeLimitKeepsNewestBlocks(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	addr := baseHDTestAddress(t, svc, "acct_short")
+	c1.head, c2.head = 100_000, 100_000
+	c2.failRangeAbove = 200
+	baseHDTestDeposit(baseHDTestTx(1), 99_950, addr, 2_000_000, c1, c2)
+	svc.reconcileBaseHDDeposits(context.Background(), store)
+	if got := baseHDTestPaid(t, store, "acct_short"); got != 2_000_000 {
+		t.Fatalf("paid %d, want the new deposit credited", got)
+	}
+}
+
+// floodedChain times out on every lookup that covers a flooded address's block,
+// as an endpoint does when the answer holds too many transfers.
+type floodedChain struct {
+	*fakeBaseHDChain
+	flooded map[string]uint64
+}
+
+func (c *floodedChain) TransferLogsTo(ctx context.Context, token string, recipients []string, from, to uint64) ([]payout.TransferLog, error) {
+	for _, r := range recipients {
+		if block, ok := c.flooded[r]; ok && from <= block && block <= to {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	}
+	return c.fakeBaseHDChain.TransferLogsTo(ctx, token, recipients, from, to)
+}
+
+// Addresses flooded with transfers are isolated: new and older deposits to
+// every other address are still credited, wherever the flooded ones sit.
+func TestServiceBaseHD_FloodedAddressesAreIsolated(t *testing.T) {
+	for _, flooded := range [][]int{{0}, {30}, {59}, {0, 20, 40}} {
+		t.Run(fmt.Sprint(flooded), func(t *testing.T) {
+			svc, store, c1, c2 := newTestBaseHDService(t, false)
+			svc.baseHDTickBudget = 400 * time.Millisecond
+			svc.baseHDLookupTimeout = 30 * time.Millisecond
+			now := svc.now()
+			svc.now = func() time.Time { return now }
+			slow := &floodedChain{fakeBaseHDChain: c1, flooded: map[string]uint64{}}
+			svc.rpcs = []chain{slow, c2}
+			addrs := make([]string, 60)
+			for i := range addrs {
+				now = now.Add(time.Millisecond)
+				addrs[i] = baseHDTestAddress(t, svc, fmt.Sprintf("acct_f%02d", i))
+			}
+			// One flood is older, like a returning address's backlog; the other
+			// stays in the newest blocks for the whole test.
+			head := uint64(20_000)
+			for n, i := range flooded {
+				slow.flooded[addrs[i]] = map[bool]uint64{true: 1_100, false: head - 100}[n%2 == 0]
+			}
+			c1.head, c2.head = head, head
+			baseHDTestDeposit(baseHDTestTx(1), 1_050, addrs[10], 6_000_000, c1, c2)
+			baseHDTestDeposit(baseHDTestTx(2), head-50, addrs[11], 5_000_000, c1, c2)
+			for range 40 {
+				now = now.Add(20 * time.Second)
+				head += 10
+				c1.head, c2.head = head, head
+				svc.reconcileBaseHDDeposits(context.Background(), store)
+			}
+			if got := baseHDTestPaid(t, store, "acct_f10"); got != 6_000_000 {
+				t.Errorf("older deposit next to a flooded address: paid %d", got)
+			}
+			if got := baseHDTestPaid(t, store, "acct_f11"); got != 5_000_000 {
+				t.Errorf("new deposit next to a flooded address: paid %d", got)
+			}
+			for i := range addrs {
+				if _, bad := slow.flooded[addrs[i]]; bad {
+					continue
+				}
+				if got := baseHDTestCursor(t, store, fmt.Sprintf("acct_f%02d", i)); got+200 < head {
+					t.Errorf("account %d is stuck at %d, head %d", i, got, head)
+				}
+			}
+		})
+	}
+}
+
+// New small transfers on every tick must not use up the verifications that
+// older deposits need.
+func TestServiceBaseHD_SustainedDustLeavesRoomForOlderDeposits(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	good := baseHDTestAddress(t, svc, "acct_good")
+	var noisy []string
+	for i := range 5 {
+		noisy = append(noisy, baseHDTestAddress(t, svc, fmt.Sprintf("acct_dust%d", i)))
+	}
+	baseHDTestDeposit(baseHDTestTx(1), 2_000, good, 3_000_000, c1, c2)
+	head, tx, now := uint64(10_000), 10, svc.now()
+	svc.now = func() time.Time { return now }
+	for range 20 {
+		head += 100
+		c1.head, c2.head = head, head
+		for range 4 {
+			for _, addr := range noisy {
+				tx++
+				baseHDTestDeposit(baseHDTestTx(tx), head-50, addr, 1, c1, c2)
+			}
+		}
+		now = now.Add(20 * time.Second)
+		svc.reconcileBaseHDDeposits(context.Background(), store)
+	}
+	if got := baseHDTestPaid(t, store, "acct_good"); got != 3_000_000 {
+		t.Fatalf("older deposit paid %d", got)
+	}
+}
+
+// latentChain adds a delay to every call of a chain.
+type latentChain struct {
+	chain
+	delay time.Duration
+}
+
+func (c latentChain) ChainID(ctx context.Context) (uint64, error) {
+	time.Sleep(c.delay)
+	return c.chain.ChainID(ctx)
+}
+
+func (c latentChain) BlockNumber(ctx context.Context) (uint64, error) {
+	time.Sleep(c.delay)
+	return c.chain.BlockNumber(ctx)
+}
+
+func (c latentChain) TransactionReceipt(ctx context.Context, hash string) (*payout.Receipt, error) {
+	time.Sleep(c.delay)
+	return c.chain.TransactionReceipt(ctx, hash)
+}
+
+// Slow endpoints and floods that use up the time for the newest blocks must
+// still leave catch-up enough time to isolate a flooded address. The limits are
+// one tenth of production.
+func TestServiceBaseHD_CatchUpIsolatesFloodsUnderTimePressure(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	svc.baseHDTickBudget = baseHDReconcileTickBudget / 10
+	svc.baseHDLookupTimeout = baseHDScanTimeout / 10
+	now, head := svc.now(), uint64(20_000)
+	svc.now = func() time.Time { return now }
+	slow := &floodedChain{fakeBaseHDChain: c1, flooded: map[string]uint64{}}
+	svc.rpcs = []chain{latentChain{slow, 15 * time.Millisecond}, latentChain{c2, 15 * time.Millisecond}}
+	addrs := make([]string, 60)
+	for i := range addrs {
+		now = now.Add(time.Millisecond)
+		addrs[i] = baseHDTestAddress(t, svc, fmt.Sprintf("acct_p%02d", i))
+	}
+	for i := range 8 {
+		slow.flooded[addrs[i*7]] = head
+	}
+	slow.flooded[addrs[5]] = 1_100
+	baseHDTestDeposit(baseHDTestTx(1), 1_200, addrs[10], 6_000_000, c1, c2)
+	for range 40 {
+		now = now.Add(20 * time.Second)
+		head += 10
+		c1.head, c2.head = head, head
+		svc.reconcileBaseHDDeposits(context.Background(), store)
+	}
+	if got := baseHDTestPaid(t, store, "acct_p10"); got != 6_000_000 {
+		t.Errorf("older deposit paid %d", got)
+	}
+	for i := range addrs {
+		if _, bad := slow.flooded[addrs[i]]; bad {
+			continue
+		}
+		if got := baseHDTestCursor(t, store, fmt.Sprintf("acct_p%02d", i)); got+1_000 < head {
+			t.Errorf("account %d is stuck at %d, head %d", i, got, head)
+		}
+	}
+	// Flooded addresses stay out of the groups the others share.
+	for i := range 8 {
+		if n := svc.baseHDHeadStrikes[fmt.Sprintf("acct_p%02d", i*7)]; n < baseHDSoloStrikes {
+			t.Errorf("flooded account %d has %d strikes, want it alone", i*7, n)
+		}
 	}
 }

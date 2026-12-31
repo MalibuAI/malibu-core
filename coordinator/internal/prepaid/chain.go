@@ -20,11 +20,12 @@ const (
 
 	// confirmations a payment needs before it is credited.
 	confirmations = 2
-	// paymentBlocks covers the longest an authorization is valid (10 minutes
-	// of 2-second blocks) with room for a slow chain.
-	paymentBlocks = 1_000
-	// maxHeadGap is how far apart two endpoints' newest blocks may be.
-	maxHeadGap = 30
+	// paymentBlocks covers the longest an authorization is valid (10 minutes).
+	// Base makes a block every 0.2 seconds, so this is about 16 minutes.
+	paymentBlocks = 5_000
+	// maxHeadGap is how far apart two endpoints' newest blocks may be: about
+	// a minute of 0.2-second blocks.
+	maxHeadGap = 300
 )
 
 // chain is the part of a Base RPC endpoint the payment check needs.
@@ -33,6 +34,7 @@ type chain interface {
 	BlockNumber(ctx context.Context) (uint64, error)
 	TransactionReceipt(ctx context.Context, txHash string) (*payout.Receipt, error)
 	LogTransactions(ctx context.Context, address string, topics []string, fromBlock, toBlock uint64) ([]string, error)
+	TransferLogsTo(ctx context.Context, token string, recipients []string, fromBlock, toBlock uint64) ([]payout.TransferLog, error)
 }
 
 func addressTopic(address string) string {

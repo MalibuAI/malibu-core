@@ -276,6 +276,10 @@ func (c *blockAwareChain) LogTransactions(_ context.Context, _ string, topics []
 	return out, nil
 }
 
+func (*blockAwareChain) TransferLogsTo(context.Context, string, []string, uint64, uint64) ([]payout.TransferLog, error) {
+	return nil, nil
+}
+
 func testDirectUSDCReceipt(block uint64, from string, amount int64) *payout.Receipt {
 	return &payout.Receipt{
 		Status:      1,

@@ -679,6 +679,10 @@ UPDATE prepaid_stripe_auto_recharge
 			}
 		}
 
+		if err := enqueueTopupGiftTx(ctx, conn, s.AffiliateConfig(), in.AccountID, in.PaymentIntentID, now); err != nil {
+			return err
+		}
+
 		res.NetPaidCredits = netPaid
 		res.ClawbackOffset = offset
 		return nil

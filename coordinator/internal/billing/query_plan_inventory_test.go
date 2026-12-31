@@ -551,8 +551,10 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "affiliate accrual of one fee", src: "code", class: "periodic", sql: unlimitedAccrualSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
 		// p is the bounded batch of new fees, read by primary key.
 		{name: "affiliate new plan fees", src: "code", class: "periodic", sql: affiliateEnqueueCommissionsSQL, allowScan: []string{"p"}},
+		{name: "affiliate new gift fees", src: "code", class: "periodic", sql: affiliateEnqueueGiftsSQL, allowScan: []string{"p"}},
 		{name: "affiliate queue due", src: "code", class: "periodic", sql: affiliateDueSQL, want: []string{"idx_affiliate_queue_due"}},
 		{name: "affiliate queue finish", class: "periodic", src: "affiliate_queue.go", sql: `DELETE FROM affiliate_queue WHERE id = ?`},
+		{name: "buyer gift unnamed payer", src: "code", class: "periodic", sql: buyerGiftUnnamedPayerSQL},
 		{name: "affiliate mature", src: "code", class: "periodic", sql: affiliateMatureSQL, want: []string{"idx_acl_pending_mature"}},
 		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_acl_owed", "idx_acl_referrer_status", "idx_al_referrer_status"}},
 		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL, want: []string{"(account_id=?)"}},
@@ -642,6 +644,13 @@ SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunde
      - COALESCE((SELECT SUM(clawed_back_credits + shortfall_credits) FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status IN ('open', 'lost')), 0)
      - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)`,
 			want: []string{"idx_acl_card_usage"}},
+		{name: "buyer gift returns", src: "code", class: "periodic", sql: buyerGiftReturnsSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
+		{name: "buyer gift of one fee", src: "code", class: "periodic", sql: buyerGiftUnlimitedSQL},
+		{name: "buyer gift of one top-up", src: "code", class: "periodic", sql: buyerGiftTopupSQL},
+		{name: "buyer gift first top-up", src: "code", class: "periodic", sql: firstCardTopupSQL},
+		{name: "buyer gift payer reused", src: "code", class: "periodic", sql: buyerGiftPayerReusedSQL, args: []any{"a", "[]", "topup"},
+			// The CTEs hold the few payers of one account; json_each reads them.
+			allowScan: []string{"mine", "others", "json_each"}},
 		{name: "relay-blind unrecorded sweep", src: "code", class: "periodic", sql: unrecordedRelayBlindSweepSQL},
 	}
 }

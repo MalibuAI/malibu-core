@@ -91,7 +91,7 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	method := ""
 	switch route {
-	case "me", "program/me", "program/summary", "program/statements", "program/timeseries":
+	case "me", "gifts", "program/me", "program/summary", "program/statements", "program/timeseries":
 		method = http.MethodGet
 	case "attribute", "claim-code", "convert-to-credit":
 		method = http.MethodPost
@@ -300,6 +300,7 @@ func (s *Server) handlePayoutAccountProxy(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+
 	s.proxyInternalAccountRoute(w, r, validation.AccountID, method, payoutUpstreamPrefix, route, nil)
 }
 

@@ -17188,13 +17188,17 @@
         "coordinator/internal/billing/affiliate_commissions.go:settleAffiliateCommissions",
         "coordinator/internal/billing/affiliate_commissions.go:returnCardSpendCommissionTx",
         "coordinator/internal/billing/affiliate_queue.go:runAffiliateQueueTx",
+        "coordinator/internal/billing/affiliate_buyer_gifts.go:grantBuyerGiftTx",
+        "coordinator/internal/billing/affiliate_buyer_gifts.go:returnBuyerGiftsTx",
         "gateway/internal/router/affiliate.go:handlePublicAffiliateClick"
       ],
       "tests": [
         "coordinator/internal/billing/affiliate_test.go:TestAffiliate_SelfReferralBlockedAndVoided",
         "coordinator/internal/billing/affiliate_commissions_test.go:TestAffiliateUnlimitedRefundAfterConvertIsOwedBack",
-        "coordinator/internal/billing/affiliate_returns_test.go:TestAffiliateBalancePeriodReturnedBeforeAndAfterPayout",
+        "coordinator/internal/billing/affiliate_returns_test.go:TestAffiliateBalancePeriodDisputeAfterItEnded",
         "coordinator/internal/billing/affiliate_payg_terms_test.go:TestAffiliatePaygMarginCap",
+        "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftsShareLimitInEitherOrder",
+        "coordinator/internal/billing/affiliate_returns_test.go:TestBuyerGiftOnePerPayer",
         "gateway/internal/router/affiliate_test.go:TestGatewayAffiliateAndPayoutProxy"
       ],
       "journeys": [],

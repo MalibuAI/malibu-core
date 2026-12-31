@@ -194,6 +194,27 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   Returned payments are found in bounded batches too, so an affiliate's available
   commission MUST be checked again in the transaction that converts it.
   `new_terms_since_utc` MUST NOT be moved once it has passed.
+- An account on the limited-term program gets up to two buyer gifts as
+  non-withdrawable credit: `buyer_unlimited_gift_credits` on its first paid
+  Unlimited fee (never a trial, seat upgrade, or operator grant), and a share of
+  its first top-up (`first_deposit_bonus_bps` by crypto, `buyer_card_topup_bps`
+  by card). Each is given once, in either order. Both share
+  `first_deposit_bonus_cap_credits`, and the second purchase MUST come within
+  `buyer_gift_window_days` (default 30) of the first. A top-up with a promo code
+  gets no gift, and only the first card top-up counts. An account that shares a
+  card, Alipay or WeChat Pay account, or verified wallet with one that already
+  got a gift MUST NOT get the same gift. A sender that several people can share
+  (deposits to a personal address), or a payment that names no payer, brings at most 5 gifts
+  of a kind in 30 days to the buyers of one affiliate. Like card fingerprints,
+  the Alipay and WeChat Pay account references behind this check stay when an
+  account is closed.
+- When the purchase behind a gift is refunded or disputed, its unused credit is
+  removed. Used credit of a top-up gift is charged to the paid balance, then
+  owed, once the refund or lost dispute is final. Used credit of an Unlimited
+  gift is reported as `used_credits` of that gift so the refund of its purchase
+  can be reduced by it. A won dispute gives a top-up gift back.
+- `GET /v1/affiliate/gifts` tells a buyer which gifts it got and can still get.
+  It MUST NOT offer a gift or rate the next purchase would not bring.
 
 ### SPEC-053-R004 - Account payout wallet binding (EIP-712)
 

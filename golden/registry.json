@@ -457,6 +457,8 @@
         "billing.sqlite:affiliate_payg_terms",
         "billing.sqlite:affiliate_payment_returns",
         "billing.sqlite:affiliate_queue",
+        "billing.sqlite:account_payer_wallets",
+        "billing.sqlite:affiliate_buyer_gifts",
         "billing.sqlite:account_github_links",
         "billing.sqlite:account_wallet_links",
         "billing.sqlite:affiliate_click_counts",
@@ -491,6 +493,7 @@
       ],
       "owner_files": [
         "coordinator/internal/billing/affiliate.go",
+        "coordinator/internal/billing/affiliate_buyer_gifts.go",
         "coordinator/internal/billing/affiliate_commissions.go",
         "coordinator/internal/billing/affiliate_queue.go",
         "coordinator/internal/billing/affiliate_wallet.go",
@@ -604,6 +607,7 @@
         }
       ],
       "test_files": [
+        "coordinator/internal/billing/affiliate_buyer_gifts_test.go",
         "coordinator/internal/billing/affiliate_commissions_test.go",
         "coordinator/internal/billing/affiliate_payg_terms_test.go",
         "coordinator/internal/billing/affiliate_returns_test.go",

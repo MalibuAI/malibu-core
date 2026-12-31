@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createBoundedDirectRuntime } from "./bounded_runtime.mjs";
+import { connectCompatibleFlopClient, createBoundedDirectRuntime } from "./bounded_runtime.mjs";
 import {
   checkFeeMultiplier,
   checkSpendableBalance,
@@ -88,7 +88,7 @@ export async function executeRunnerInput(input, deps = {}) {
       createOpts.expectedGenesisHash = profile.expectedGenesisHash;
     }
 
-    client = await sdk.FlopClient.createWithKeypair(rpc, pair, createOpts);
+    client = await connectCompatibleFlopClient(sdk, rpc, pair, createOpts, deps);
     const api = client.api;
 
     const maxFeeMultiplier = Number(input.maxFeeMultiplier ?? 1.5);

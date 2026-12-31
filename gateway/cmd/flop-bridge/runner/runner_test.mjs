@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   BoundedDirectError,
+  connectCompatibleFlopClient,
   createBoundedDirectRuntime,
   parseSignedOfferRow,
   wrapComputeChannelTx,
@@ -100,7 +101,7 @@ test("executeRunnerInput fails closed without opening when the open fee cannot b
       chat: { messages: [{ role: "user", content: "hello" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -141,7 +142,7 @@ test("executeRunnerInput refuses to open when balance cannot cover escrow, floor
       chat: { messages: [{ role: "user", content: "hello" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -271,7 +272,7 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
       },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -324,7 +325,7 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
       },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -370,7 +371,7 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
       chat: { messages: [{ role: "user", content: "hello" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -733,7 +734,7 @@ test("executeRunnerInput halts failover and keeps channel metadata on post-turn 
       chat: { model: "qwen/qwen3-14b", messages: [{ role: "user", content: "hi" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       runtimeFactory: async () =>
@@ -1272,6 +1273,7 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     "openChannel",
     "openChannelWithOffer",
     "openChannelWithProfiledOffer",
+    "topUpEscrow",
     "expireForceOpen",
     "timeout",
     "forceSettle",
@@ -1355,7 +1357,8 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     nonce: 7,
   });
 
-  // 100x with finality lag > 24 and small refTime -> floored at 0.07 FLOP, era 64
+  // 100x with finality lag > 24 and small refTime -> recovery methods keep 0.07 FLOP floor, era 64;
+  // open/top-up methods under >=50x use 0.24 FLOP floor, while 10x <= mult < 50x keeps 0.07 FLOP floor.
   const lagging = makeApi({ multiplier: 100n * 10n ** 18n, finalized: 100n, best: 125n, refTime: 1_000_000_000n });
   await createBoundedDirectRuntime(
     {
@@ -1375,6 +1378,50 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     blockHash: "0xfinhash",
     nonce: 7,
   });
+  await lagging.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
+  assert.equal(lagging.captured[1].opts.tip, 70_000_000_000_000_000n);
+  await lagging.api.tx.computeChannel.openChannelWithOffer("x").signAndSend({ address: "5Addr" });
+  assert.equal(lagging.captured[2].opts.tip, 240_000_000_000_000_000n);
+  await lagging.api.tx.computeChannel.topUpEscrow("x", 1n).signAndSend({ address: "5Addr" });
+  assert.equal(lagging.captured[3].opts.tip, 240_000_000_000_000_000n);
+
+  // Exact 50x boundary on open method uses 0.24 FLOP floor, whereas <50x (>=10x) keeps 0.07 FLOP floor.
+  const exact50x = makeApi({ multiplier: 50n * 10n ** 18n, finalized: 100n, best: 102n, refTime: 1_000_000_000n });
+  await createBoundedDirectRuntime(
+    {
+      api: exact50x.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await exact50x.api.tx.computeChannel.openChannel("x").signAndSend({ address: "5Addr" });
+  assert.equal(exact50x.captured[0].opts.tip, 240_000_000_000_000_000n);
+  await exact50x.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
+  assert.equal(exact50x.captured[1].opts.tip, 70_000_000_000_000_000n);
+
+  const sub50x = makeApi({
+    multiplier: 50n * 10n ** 18n - 1n,
+    finalized: 100n,
+    best: 102n,
+    refTime: 1_000_000_000n,
+  });
+  await createBoundedDirectRuntime(
+    {
+      api: sub50x.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await sub50x.api.tx.computeChannel.openChannelWithOffer("x").signAndSend({ address: "5Addr" });
+  assert.equal(sub50x.captured[0].opts.tip, 70_000_000_000_000_000n);
 
   // 100x with mid refTime (10e9) -> exact formula ((2^64 - 1) / 75) + 0.015 FLOP
   const mid = makeApi({ multiplier: 100n * 10n ** 18n, finalized: 100n, best: 102n, refTime: 10_000_000_000n });
@@ -1417,16 +1464,19 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     .signAndSend({ address: "5Addr" }, { tip: 123n, era: 16, blockHash: "0xcustom", nonce: 99 });
   assert.deepEqual(mid.captured[1].opts, { tip: 123n, era: 16, blockHash: "0xcustom", nonce: 99 });
 
-  // paymentInfo failure under >=10x congestion falls back to floor tip (0.07 FLOP) instead of 0n.
+  // paymentInfo failure under >=10x congestion falls back to method- and multiplier-aware floor tip
+  // (0.24 FLOP for open methods at >=50x; 0.07 FLOP for recovery methods or <50x multipliers).
   const failingInfo = makeApi({ multiplier: 100n * 10n ** 18n, finalized: 100n, best: 102n, refTime: 0n });
-  const origOpen = failingInfo.api.tx.computeChannel.openChannel;
-  failingInfo.api.tx.computeChannel.openChannel = () => {
-    const tx = origOpen();
-    tx.paymentInfo = async () => {
-      throw new Error("rpc timeout");
+  for (const failingMethod of ["openChannel", "timeout"]) {
+    const origFn = failingInfo.api.tx.computeChannel[failingMethod];
+    failingInfo.api.tx.computeChannel[failingMethod] = () => {
+      const tx = origFn();
+      tx.paymentInfo = async () => {
+        throw new Error("rpc timeout");
+      };
+      return tx;
     };
-    return tx;
-  };
+  }
   await createBoundedDirectRuntime(
     {
       api: failingInfo.api,
@@ -1439,7 +1489,32 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
   );
   await failingInfo.api.tx.computeChannel.openChannel("x").signAndSend({ address: "5Addr" });
-  assert.equal(failingInfo.captured[0].opts.tip, 70_000_000_000_000_000n);
+  assert.equal(failingInfo.captured[0].opts.tip, 240_000_000_000_000_000n);
+  await failingInfo.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
+  assert.equal(failingInfo.captured[1].opts.tip, 70_000_000_000_000_000n);
+
+  const failingInfoModerate = makeApi({ multiplier: 25n * 10n ** 18n, finalized: 100n, best: 102n, refTime: 0n });
+  const origModOpen = failingInfoModerate.api.tx.computeChannel.openChannel;
+  failingInfoModerate.api.tx.computeChannel.openChannel = () => {
+    const tx = origModOpen();
+    tx.paymentInfo = async () => {
+      throw new Error("rpc timeout");
+    };
+    return tx;
+  };
+  await createBoundedDirectRuntime(
+    {
+      api: failingInfoModerate.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await failingInfoModerate.api.tx.computeChannel.openChannel("x").signAndSend({ address: "5Addr" });
+  assert.equal(failingInfoModerate.captured[0].opts.tip, 70_000_000_000_000_000n);
 
   // nextFeeMultiplier failure does not abort time-critical recovery submission.
   const failingMult = makeApi({ multiplier: 0n, finalized: 100n, best: 105n, refTime: 0n });
@@ -1534,7 +1609,10 @@ test("wrapComputeChannelTx signAsync injects dynamic tip under >=10x preserving 
       tx: {
         computeChannel: {
           openChannelWithOffer: makeTx,
+          openChannelWithProfiledOffer: makeTx,
           topUpEscrow: makeTx,
+          timeout: makeTx,
+          forceSettle: makeTx,
         },
       },
     };
@@ -1553,14 +1631,38 @@ test("wrapComputeChannelTx signAsync injects dynamic tip under >=10x preserving 
   assert.equal(high.calls[0].opts.blockHash, "0xabc");
   assert.equal(high.calls[0].opts.era, era64);
   assert.equal(high.calls[0].opts.signer, "ext");
-  assert.ok(high.calls[0].opts.tip >= 70_000_000_000_000_000n);
+  assert.ok(high.calls[0].opts.tip >= 240_000_000_000_000_000n);
   assert.ok(high.calls[0].opts.tip <= 450_000_000_000_000_000n);
 
   // topUpEscrow also receives tip under >=10x congestion.
   await high.api.tx.computeChannel
     .topUpEscrow("c", 10n)
     .signAsync("5Addr", { nonce: "13", blockHash: "0xdef", era: era64 });
-  assert.ok(high.calls[1].opts.tip >= 70_000_000_000_000_000n);
+  assert.ok(high.calls[1].opts.tip >= 240_000_000_000_000_000n);
+
+  // >=50x with small refTime floors open methods at 0.24 FLOP and recovery methods at 0.07 FLOP.
+  const highSmallWeight = makeSignAsyncApi({ multiplier: 50n * 10n ** 18n, refTime: 1_000_000_000n });
+  wrapComputeChannelTx(highSmallWeight.api, { address: "5Addr" });
+  await highSmallWeight.api.tx.computeChannel
+    .openChannelWithProfiledOffer("x")
+    .signAsync("5Addr", { nonce: "21", blockHash: "0xaaa", era: era64 });
+  await highSmallWeight.api.tx.computeChannel
+    .timeout("c")
+    .signAsync("5Addr", { nonce: "22", blockHash: "0xbbb", era: era64 });
+  await highSmallWeight.api.tx.computeChannel
+    .forceSettle("c")
+    .signAsync("5Addr", { nonce: "23", blockHash: "0xccc", era: era64 });
+  assert.equal(highSmallWeight.calls[0].opts.tip, 240_000_000_000_000_000n);
+  assert.equal(highSmallWeight.calls[1].opts.tip, 70_000_000_000_000_000n);
+  assert.equal(highSmallWeight.calls[2].opts.tip, 70_000_000_000_000_000n);
+
+  // 10x <= multiplier < 50x with small refTime keeps 0.07 FLOP floor even on open methods.
+  const moderateSmallWeight = makeSignAsyncApi({ multiplier: 25n * 10n ** 18n, refTime: 1_000_000_000n });
+  wrapComputeChannelTx(moderateSmallWeight.api, { address: "5Addr" });
+  await moderateSmallWeight.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "24", blockHash: "0xddd", era: era64 });
+  assert.equal(moderateSmallWeight.calls[0].opts.tip, 70_000_000_000_000_000n);
 
   // Local delegate mode (32-block era) is never altered.
   const era32 = { isMortalEra: true, asMortalEra: { period: { toString: () => "32" } } };
@@ -1643,25 +1745,39 @@ test("wrapComputeChannelTx signAsync adapts mortal era (16/32/64) under >=10x co
   assert.equal(short.calls[0].opts.blockHash, "0xbirth");
   assert.ok(short.calls[0].opts.tip >= 70_000_000_000_000_000n);
 
-  // lag = 6 (birth=100, best=106, 100x, era64) -> period 32 + tip injected.
-  const mid = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 106 });
-  wrapComputeChannelTx(mid.api, { address: "5Addr" });
-  await mid.api.tx.computeChannel
+  // lag = 6 (birth=100, best=106, 100x, era64) -> still period 16 (SHORT_ERA_MAX_LAG = 6n) + tip injected.
+  const shortBoundary = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 106 });
+  wrapComputeChannelTx(shortBoundary.api, { address: "5Addr" });
+  await shortBoundary.api.tx.computeChannel
     .openChannelWithOffer("x")
-    .signAsync("5Addr", { nonce: "2", blockHash: "0xbirth", era: era64 });
-  assert.deepEqual(mid.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 32 } }]);
-  assert.deepEqual(mid.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 32 } });
-  assert.ok(mid.calls[0].opts.tip >= 70_000_000_000_000_000n);
+    .signAsync("5Addr", { nonce: "2a", blockHash: "0xbirth", era: era64 });
+  assert.deepEqual(shortBoundary.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 16 } }]);
+  assert.deepEqual(shortBoundary.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 16 } });
+  assert.ok(shortBoundary.calls[0].opts.tip >= 240_000_000_000_000_000n);
 
-  // lag = 15 (birth=100, best=115, 100x, era64) -> preserves original era64 + tip injected.
-  const wide = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 115 });
-  wrapComputeChannelTx(wide.api, { address: "5Addr" });
-  await wide.api.tx.computeChannel
-    .openChannelWithOffer("x")
-    .signAsync("5Addr", { nonce: "3", blockHash: "0xbirth", era: era64 });
-  assert.equal(wide.createdTypes.length, 0);
-  assert.equal(wide.calls[0].opts.era, era64);
-  assert.ok(wide.calls[0].opts.tip >= 70_000_000_000_000_000n);
+  // lag = 7..12 (birth=100, best=107 and best=112, 100x, era64) -> period 32 + tip injected.
+  for (const bestBlock of [107, 112]) {
+    const mid = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: bestBlock });
+    wrapComputeChannelTx(mid.api, { address: "5Addr" });
+    await mid.api.tx.computeChannel
+      .openChannelWithOffer("x")
+      .signAsync("5Addr", { nonce: "2", blockHash: "0xbirth", era: era64 });
+    assert.deepEqual(mid.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 32 } }]);
+    assert.deepEqual(mid.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 32 } });
+    assert.ok(mid.calls[0].opts.tip >= 240_000_000_000_000_000n);
+  }
+
+  // lag = 13 and lag = 15 (birth=100, best=113/115, 100x, era64) -> preserves original era64 + tip injected.
+  for (const bestBlock of [113, 115]) {
+    const wide = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: bestBlock });
+    wrapComputeChannelTx(wide.api, { address: "5Addr" });
+    await wide.api.tx.computeChannel
+      .openChannelWithOffer("x")
+      .signAsync("5Addr", { nonce: "3", blockHash: "0xbirth", era: era64 });
+    assert.equal(wide.createdTypes.length, 0);
+    assert.equal(wide.calls[0].opts.era, era64);
+    assert.ok(wide.calls[0].opts.tip >= 240_000_000_000_000_000n);
+  }
 
   // External signer preserves original era64 even at lag = 2.
   const ext = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 102 });
@@ -3231,3 +3347,610 @@ test("pool_worker spend cancel/unwind, slow journal nonces, victim close lock, a
   assert.deepEqual([(await lateP).ok, w.getActiveSessions(), closes], [false, 0, cb + 1]);
   hEnd.reject(new Error("cleanup"));
 }));
+
+test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fails closed on wire mismatches, and guards decorated upgrades", async () => {
+  const GENESIS = `0x${"ab".repeat(32)}`;
+  const EXPECTED_ARITIES = {
+    openChannel: 11,
+    openChannelWithOffer: 8,
+    openChannelWithProfiledOffer: 9,
+    forceOpen: 9,
+    topUpEscrow: 2,
+    timeout: 1,
+    settle: 7,
+  };
+
+  const makeMockExtrinsic = (arity) => {
+    const fn = () => ({
+      paymentInfo: async () => ({
+        partialFee: { toString: () => "1000000000000000" },
+        weight: { refTime: { toString: () => "1000000000" } },
+      }),
+      signAndSend: async () => () => {},
+      signAsync: async () => "0xsigned",
+    });
+    fn.meta = {
+      args: Array.from({ length: arity }, (_, i) => ({
+        name: `arg${i}`,
+        type: { toString: () => "u64" },
+      })),
+    };
+    return fn;
+  };
+
+  const makeFallbackEnv = ({
+    genesisHex = GENESIS,
+    specName = "flop-testnet",
+    specVersion = 1_014_062,
+    transactionVersion = 2,
+    extrinsicVersion = 4,
+    arityOverrides = {},
+    omitMethod = null,
+    hangConnect = false,
+    customPendingFactory = null,
+    nextFeeMultiplier = 10n ** 18n,
+  } = {}) => {
+    const listeners = new Map();
+    let apiDisconnected = 0;
+    let providerDisconnected = 0;
+    const providerLog = [];
+    let createOptsSeen = null;
+    let attachedExternalSigner = null;
+    const submittedExtrinsics = [];
+
+    const computeChannel = {};
+    for (const [method, arity] of Object.entries({ ...EXPECTED_ARITIES, ...arityOverrides })) {
+      if (method === omitMethod) continue;
+      const fn = (...callArgs) => ({
+        paymentInfo: async () => ({
+          partialFee: { toString: () => "1000000000000000" },
+          weight: { refTime: { toString: () => "1000000000" } },
+        }),
+        signAndSend: async (account, opts) => {
+          submittedExtrinsics.push({ method, callArgs, account, opts });
+          return () => {};
+        },
+        signAsync: async (account, opts) => {
+          submittedExtrinsics.push({ method, callArgs, account, opts, async: true });
+          return "0xsigned";
+        },
+      });
+      fn.meta = makeMockExtrinsic(arity).meta;
+      computeChannel[method] = fn;
+    }
+
+    const api = {
+      genesisHash: {
+        toHex: () => genesisHex,
+        toU8a: () => new Uint8Array(32).fill(0xab),
+      },
+      extrinsicVersion,
+      runtimeVersion: {
+        specName: { toString: () => specName },
+        specVersion: { toNumber: () => specVersion, toString: () => String(specVersion) },
+        transactionVersion: { toNumber: () => transactionVersion, toString: () => String(transactionVersion) },
+      },
+      setSigner(s) {
+        attachedExternalSigner = s;
+      },
+      createType: () => 0,
+      tx: { computeChannel },
+      query: {
+        transactionPayment: { nextFeeMultiplier: async () => nextFeeMultiplier },
+        system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+      },
+      rpc: {
+        chain: {
+          getFinalizedHead: async () => "0xfin",
+          getHeader: async () => ({ number: { toString: () => "100" } }),
+        },
+        system: { accountNextIndex: async () => ({ toNumber: () => 1 }) },
+      },
+      on(evt, fn) {
+        const set = listeners.get(evt) ?? new Set();
+        set.add(fn);
+        listeners.set(evt, set);
+        return this;
+      },
+      off(evt, fn) {
+        if (!fn) {
+          listeners.delete(evt);
+        } else {
+          listeners.get(evt)?.delete(fn);
+        }
+        return this;
+      },
+      emit(evt) {
+        for (const fn of [...(listeners.get(evt) ?? [])]) {
+          fn();
+        }
+      },
+      async disconnect() {
+        apiDisconnected += 1;
+      },
+    };
+
+    class WsProvider {
+      constructor(endpoint) {
+        this.kind = "ws";
+        this.endpoint = endpoint;
+        providerLog.push({ kind: "ws", endpoint });
+      }
+      async disconnect() {
+        providerDisconnected += 1;
+      }
+    }
+    class HttpProvider {
+      constructor(endpoint) {
+        this.kind = "http";
+        this.endpoint = endpoint;
+        providerLog.push({ kind: "http", endpoint });
+      }
+      async disconnect() {
+        providerDisconnected += 1;
+      }
+    }
+
+    const polkadotApi = {
+      WsProvider,
+      HttpProvider,
+      ApiPromise: {
+        create: (opts) => {
+          createOptsSeen = opts;
+          if (typeof customPendingFactory === "function") {
+            return customPendingFactory(api, opts);
+          }
+          if (hangConnect) {
+            return new Promise(() => {});
+          }
+          return Promise.resolve(api);
+        },
+      },
+    };
+
+    const incompatibleErr = Object.assign(
+      new Error("Unsupported runtime spec version 1014062; qualified spec versions are 1014058."),
+      { code: "RUNTIME_INCOMPATIBLE" },
+    );
+    const sdk = {
+      getFlopNetworkProfile: () => ({
+        rpc: "wss://testnet.flop.network",
+        expectedGenesisHash: GENESIS.toUpperCase().replace(/^0X/, "0x"),
+      }),
+      flopToRaw: (n) => flopToWeiBigInt(n),
+      FlopClient: {
+        createWithKeypair: async () => {
+          throw incompatibleErr;
+        },
+      },
+    };
+
+    return {
+      api,
+      sdk,
+      polkadotApi,
+      incompatibleErr,
+      providerLog,
+      listeners,
+      submittedExtrinsics,
+      getAttachedExternalSigner: () => attachedExternalSigner,
+      getCreateOpts: () => createOptsSeen,
+      getApiDisconnected: () => apiDisconnected,
+      getProviderDisconnected: () => providerDisconnected,
+    };
+  };
+
+  // 1) Compatible 1014062 runtime succeeds via WsProvider and HttpProvider when createWithKeypair throws RUNTIME_INCOMPATIBLE,
+  // wires pair/signer + custom FLOP RPC + createOpts metadata, and signs/submits real extrinsics on the fallback API.
+  const okWs = makeFallbackEnv({ nextFeeMultiplier: 60n * 10n ** 18n });
+  const keypair = { address: "5Addr", type: "sr25519", sign: () => new Uint8Array(64) };
+  const customTypes = { CustomFlopType: "u64" };
+  const customSignedExt = { CheckCustom: { extrinsic: {}, payload: {} } };
+  const clientWs = await connectCompatibleFlopClient(
+    okWs.sdk,
+    "wss://testnet.flop.network",
+    keypair,
+    {
+      expectedGenesisHash: GENESIS.toUpperCase().replace(/^0X/, "0x"),
+      types: customTypes,
+      signedExtensions: customSignedExt,
+    },
+    { polkadotApi: okWs.polkadotApi },
+  );
+  assert.equal(clientWs.api, okWs.api);
+  assert.equal(clientWs.signer, keypair);
+  assert.equal(clientWs.address, "5Addr");
+  assert.deepEqual(okWs.providerLog, [{ kind: "ws", endpoint: "wss://testnet.flop.network" }]);
+  assert.equal(okWs.getCreateOpts().noInitWarn, true);
+  assert.equal(okWs.getCreateOpts().throwOnConnect, true);
+  assert.ok(okWs.getCreateOpts().rpc?.hasStation?.checkHTLCStatus);
+  assert.deepEqual(okWs.getCreateOpts().types, customTypes);
+  assert.deepEqual(okWs.getCreateOpts().signedExtensions, customSignedExt);
+  // KeyringPair fallback ALSO installs a PolkadotJS Signer adapter on api.setSigner.
+  assert.equal(typeof okWs.getAttachedExternalSigner()?.signPayload, "function");
+  assert.equal(typeof okWs.getAttachedExternalSigner()?.signRaw, "function");
+  const rawSig = await okWs.getAttachedExternalSigner().signRaw({ data: "0xdeadbeef" });
+  assert.equal(rawSig.id, 1);
+  assert.match(rawSig.signature, /^0x[0-9a-f]{128}$/);
+  wrapComputeChannelTx(clientWs.api, clientWs.signer);
+  assert.equal(okWs.listeners.get("decorated").size, 2);
+  await clientWs.api.tx.computeChannel.openChannelWithOffer("offer").signAndSend(clientWs.signer);
+  assert.equal(okWs.submittedExtrinsics.length, 1);
+  assert.equal(okWs.submittedExtrinsics[0].account, keypair);
+  assert.equal(okWs.submittedExtrinsics[0].opts.tip, 240_000_000_000_000_000n);
+  assert.equal(okWs.getApiDisconnected(), 0);
+  await clientWs.disconnect();
+  assert.equal(okWs.getApiDisconnected(), 1);
+  // Both connectCompatibleFlopClient's guard and wrapComputeChannelTx's re-wrap listener detach on disconnect.
+  assert.equal(okWs.listeners.get("decorated").size, 0);
+
+  // External wallet signer ({ address, signer }) registers via api.setSigner(pair.signer) on fallback,
+  // while missing/uninitialized external signer, locked KeyringPair, or missing sign() fails closed (SIGNER_UNAVAILABLE).
+  const extEnv = makeFallbackEnv();
+  const extWalletSigner = { signPayload: async () => ({ id: 1, signature: "0x00" }) };
+  const extClient = await connectCompatibleFlopClient(
+    extEnv.sdk,
+    "wss://testnet.flop.network",
+    { address: "5Ext", signer: extWalletSigner },
+    { expectedGenesisHash: GENESIS },
+    { polkadotApi: extEnv.polkadotApi },
+  );
+  assert.equal(extEnv.getAttachedExternalSigner(), extWalletSigner);
+  assert.equal(extClient.address, "5Ext");
+  await extClient.disconnect();
+
+  for (const badSigner of [
+    null,
+    { address: "" },
+    { address: "5NoSign" },
+    { address: "5Locked", isLocked: true, sign: () => new Uint8Array(64) },
+    { address: "5LazyExt", signer: undefined },
+    { address: "5BadExt", signer: {} },
+  ]) {
+    const badSignerEnv = makeFallbackEnv();
+    await assert.rejects(
+      () =>
+        connectCompatibleFlopClient(
+          badSignerEnv.sdk,
+          "wss://testnet.flop.network",
+          badSigner,
+          { expectedGenesisHash: GENESIS },
+          { polkadotApi: badSignerEnv.polkadotApi },
+        ),
+      (err) => err?.code === "SIGNER_UNAVAILABLE",
+    );
+    assert.equal(badSignerEnv.getApiDisconnected(), 1);
+  }
+
+  // HttpProvider resolves directly from @polkadot/api OR falls back to @polkadot/rpc-provider if omitted,
+  // and runner/package-lock.json pins both @polkadot/api and @polkadot/rpc-provider.
+  const lockPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "package-lock.json");
+  const lockJson = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  assert.ok(lockJson.packages?.["node_modules/@polkadot/api"]?.version);
+  assert.ok(lockJson.packages?.["node_modules/@polkadot/rpc-provider"]?.version);
+
+  const okHttp = makeFallbackEnv();
+  const msgOnlySdk = {
+    FlopClient: {
+      createWithKeypair: async () => {
+        throw new Error("Unsupported runtime spec version 1014062");
+      },
+    },
+  };
+  const clientHttp = await connectCompatibleFlopClient(
+    msgOnlySdk,
+    "https://rpc.flop.example.invalid",
+    keypair,
+    { expectedGenesisHash: GENESIS },
+    {
+      polkadotApi: { ApiPromise: okHttp.polkadotApi.ApiPromise, WsProvider: okHttp.polkadotApi.WsProvider },
+      polkadotRpcProvider: { HttpProvider: okHttp.polkadotApi.HttpProvider },
+    },
+  );
+  assert.equal(clientHttp.api, okHttp.api);
+  assert.deepEqual(okHttp.providerLog, [{ kind: "http", endpoint: "https://rpc.flop.example.invalid" }]);
+  await clientHttp.disconnect();
+  assert.equal(okHttp.getApiDisconnected(), 1);
+
+  try {
+    const realPolkadotApi = await import("@polkadot/api");
+    assert.equal(typeof realPolkadotApi.HttpProvider, "function");
+    assert.equal(typeof realPolkadotApi.WsProvider, "function");
+    assert.equal(typeof realPolkadotApi.ApiPromise?.create, "function");
+  } catch (err) {
+    if (err?.code !== "ERR_MODULE_NOT_FOUND") throw err;
+  }
+
+  // 2) End-to-end wiring through session_runner.mjs (executeRunnerInput) and pool_worker.mjs (createPoolWorker).
+  const runnerEnv = makeFallbackEnv();
+  const runnerOut = await executeRunnerInput(
+    {
+      network: "testnet",
+      miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      balanceFloorFlop: 1,
+      maxFeeMultiplier: 2,
+      chat: { messages: [{ role: "user", content: "ping" }] },
+    },
+    {
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
+      keyring: { Keyring: class {} },
+      utilCrypto: { cryptoWaitReady: async () => true },
+      polkadotApi: runnerEnv.polkadotApi,
+      sdk: {
+        ...runnerEnv.sdk,
+        runDirectSession: async () => ({
+          reply: "ok-1014062",
+          channelId: "0x01",
+          settleTx: "0x02",
+          receipts: [{ promptTokens: 3, completionTokens: 1, finishReason: "stop" }],
+        }),
+      },
+    },
+  );
+  assert.equal(runnerOut.ok, true);
+  assert.equal(runnerOut.reply, "ok-1014062");
+  assert.equal(runnerEnv.getApiDisconnected(), 1);
+
+  await withTmp(async (journalDir) => {
+    const poolEnv = makeFallbackEnv();
+    const worker = createPoolWorker({
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
+      polkadotApi: poolEnv.polkadotApi,
+      sdk: {
+        ...poolEnv.sdk,
+        computeChannel: { LongSession: { open: async () => ({ close: async () => {} }) } },
+      },
+    });
+    const initRes = await worker.handle({ id: 1, op: "init", config: { journalDir } });
+    assert.equal(initRes.ok, true);
+    const shutRes = await worker.handle({ id: 2, op: "shutdown" });
+    assert.equal(shutRes.ok, true);
+    assert.equal(poolEnv.getApiDisconnected(), 1);
+  });
+
+  // 3) Genesis mismatch disconnects api and throws GENESIS_MISMATCH.
+  const badGenesis = makeFallbackEnv({ genesisHex: `0x${"cd".repeat(32)}` });
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        badGenesis.sdk,
+        "wss://testnet.flop.network",
+        { address: "5Addr" },
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: badGenesis.polkadotApi },
+      ),
+    (err) => err?.code === "GENESIS_MISMATCH",
+  );
+  assert.equal(badGenesis.getApiDisconnected(), 1);
+
+  // 4) Wire incompatibilities (transactionVersion, extrinsicVersion, specName, specVersion bounds, computeChannel arities)
+  // fail closed, disconnect api, and rethrow the original RUNTIME_INCOMPATIBLE error.
+  const badWireCases = [
+    { transactionVersion: 3 },
+    { extrinsicVersion: 5 },
+    { specName: "flop-mainnet" },
+    { specVersion: 1_014_057 },
+    { specVersion: 1_014_151 },
+    { arityOverrides: { openChannel: 12 } },
+    { arityOverrides: { openChannelWithOffer: 7 } },
+    { arityOverrides: { openChannelWithProfiledOffer: 10 } },
+    { arityOverrides: { forceOpen: 8 } },
+    { arityOverrides: { topUpEscrow: 3 } },
+    { arityOverrides: { timeout: 2 } },
+    { arityOverrides: { settle: 6 } },
+    { omitMethod: "settle" },
+  ];
+  for (const overrides of badWireCases) {
+    const bad = makeFallbackEnv(overrides);
+    await assert.rejects(
+      () =>
+        connectCompatibleFlopClient(
+          bad.sdk,
+          "wss://testnet.flop.network",
+          { address: "5Addr" },
+          { expectedGenesisHash: GENESIS },
+          { polkadotApi: bad.polkadotApi },
+        ),
+      (err) => err === bad.incompatibleErr && err.code === "RUNTIME_INCOMPATIBLE",
+    );
+    assert.equal(bad.getApiDisconnected(), 1);
+  }
+
+  // 5) Guarding FlopClient's "decorated" trap on live runtime upgrade using @flop-labs/sdk@0.19.1's
+  // exact class shape (`onRuntimeUpgrade = () => ...; api.on("decorated", this.onRuntimeUpgrade)`):
+  // selectively removes `client.onRuntimeUpgrade` while keeping unrelated "decorated" subscribers intact.
+  const liveEnv = makeFallbackEnv({ specVersion: 1_014_058 });
+  let trapFired = false;
+  let unrelatedDecoratedCount = 0;
+  const unrelatedObserver = () => {
+    unrelatedDecoratedCount += 1;
+  };
+  liveEnv.api.on("decorated", unrelatedObserver);
+
+  let createdFlopClient = null;
+  class FlopClient {
+    constructor(connectedApi) {
+      this.connectedApi = connectedApi;
+      this.onRuntimeUpgrade = () => {
+        trapFired = true;
+        void this.disconnect();
+      };
+      connectedApi.on("decorated", this.onRuntimeUpgrade);
+    }
+    get api() {
+      if (this.connectedApi.runtimeVersion.specVersion.toNumber() > 1_014_058) {
+        const e = new Error("Unsupported runtime spec version");
+        e.code = "RUNTIME_INCOMPATIBLE";
+        throw e;
+      }
+      return this.connectedApi;
+    }
+    async disconnect() {
+      this.connectedApi.off("decorated", this.onRuntimeUpgrade);
+      await this.connectedApi.disconnect();
+    }
+    static async createWithKeypair() {
+      createdFlopClient = new FlopClient(liveEnv.api);
+      return createdFlopClient;
+    }
+  }
+  const liveSdk = { FlopClient };
+  const guarded = await connectCompatibleFlopClient(
+    liveSdk,
+    "wss://testnet.flop.network",
+    { address: "5Addr" },
+    { expectedGenesisHash: GENESIS },
+    { polkadotApi: liveEnv.polkadotApi },
+  );
+  // Prove FlopClient's own onRuntimeUpgrade listener was detached while unrelatedObserver + our guard remain.
+  assert.equal(liveEnv.listeners.get("decorated").has(createdFlopClient.onRuntimeUpgrade), false);
+  assert.equal(liveEnv.listeners.get("decorated").has(unrelatedObserver), true);
+  assert.equal(liveEnv.listeners.get("decorated").size, 2);
+
+  // Upgrade to wire-compatible 1014062 (even if @polkadot/api replaces api.tx.computeChannel methods):
+  // must NOT trigger FlopClient trap or disconnect, unrelatedObserver fires, and wrapComputeChannelTx re-wraps replaced extrinsics.
+  wrapComputeChannelTx(guarded.api, { address: "5Addr" });
+  liveEnv.api.runtimeVersion.specVersion = { toNumber: () => 1_014_062, toString: () => "1014062" };
+  liveEnv.api.query.transactionPayment.nextFeeMultiplier = async () => 100n * 10n ** 18n;
+  let postUpgradeTip = null;
+  const freshOpen = makeMockExtrinsic(8);
+  const replacedOpen = () => {
+    const tx = freshOpen();
+    tx.signAsync = async (_acct, opts) => {
+      postUpgradeTip = opts?.tip;
+      return "0xsigned";
+    };
+    return tx;
+  };
+  replacedOpen.meta = freshOpen.meta;
+  liveEnv.api.tx.computeChannel.openChannelWithOffer = replacedOpen;
+  liveEnv.api.emit("decorated");
+  assert.equal(trapFired, false);
+  assert.equal(unrelatedDecoratedCount, 1);
+  assert.equal(liveEnv.getApiDisconnected(), 0);
+  assert.equal(guarded.api, liveEnv.api);
+  const era64 = { isMortalEra: true, asMortalEra: { period: { toString: () => "64" } } };
+  await guarded.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "1", blockHash: "0xfin", era: era64 });
+  assert.equal(postUpgradeTip, 240_000_000_000_000_000n);
+
+  // Subsequent upgrade to incompatible transactionVersion = 3: disconnects and throws RUNTIME_INCOMPATIBLE.
+  liveEnv.api.runtimeVersion.transactionVersion = { toNumber: () => 3, toString: () => "3" };
+  liveEnv.api.emit("decorated");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(liveEnv.getApiDisconnected(), 1);
+  assert.throws(() => guarded.api, (err) => err?.code === "RUNTIME_INCOMPATIBLE");
+
+  // If a future FlopClient hides its decorated trap (no public onRuntimeUpgrade), connectCompatibleFlopClient
+  // tears down that unguardable FlopClient and connects cleanly via the verified @polkadot/api fallback.
+  const privateTrapInitialApi = makeFallbackEnv({ specVersion: 1_014_058 });
+  const privateTrapFallbackEnv = makeFallbackEnv({ specVersion: 1_014_058 });
+  let privateTrapFired = false;
+  class OpaqueFlopClient {
+    static get name() {
+      return "FlopClient";
+    }
+    constructor(connectedApi) {
+      this.connectedApi = connectedApi;
+      connectedApi.on("decorated", () => {
+        privateTrapFired = true;
+      });
+    }
+    get api() {
+      return this.connectedApi;
+    }
+    async disconnect() {
+      await this.connectedApi.disconnect();
+    }
+    static async createWithKeypair() {
+      return new OpaqueFlopClient(privateTrapInitialApi.api);
+    }
+  }
+  const opaqueGuarded = await connectCompatibleFlopClient(
+    { FlopClient: OpaqueFlopClient },
+    "wss://testnet.flop.network",
+    keypair,
+    { expectedGenesisHash: GENESIS },
+    { polkadotApi: privateTrapFallbackEnv.polkadotApi },
+  );
+  assert.equal(privateTrapInitialApi.getApiDisconnected(), 1);
+  assert.equal(opaqueGuarded.api, privateTrapFallbackEnv.api);
+  privateTrapFallbackEnv.api.runtimeVersion.specVersion = { toNumber: () => 1_014_062, toString: () => "1014062" };
+  privateTrapFallbackEnv.api.emit("decorated");
+  assert.equal(privateTrapFired, false);
+  assert.equal(privateTrapFallbackEnv.getApiDisconnected(), 0);
+  await opaqueGuarded.disconnect();
+
+  // 6) Connect timeout disconnects provider cleanly (including late resolve OR late reject after timeout),
+  // and non-RUNTIME_INCOMPATIBLE errors do not fall back.
+  let resolveLateApi;
+  const lateResolveEnv = makeFallbackEnv({
+    customPendingFactory: () =>
+      new Promise((resolve) => {
+        resolveLateApi = resolve;
+      }),
+  });
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        lateResolveEnv.sdk,
+        "wss://testnet.flop.network",
+        keypair,
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: lateResolveEnv.polkadotApi, connectTimeoutMs: 25 },
+      ),
+    /timed out/,
+  );
+  assert.equal(lateResolveEnv.getProviderDisconnected(), 1);
+  resolveLateApi(lateResolveEnv.api);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(lateResolveEnv.getApiDisconnected(), 1);
+
+  let rejectLateApi;
+  const lateRejectEnv = makeFallbackEnv({
+    customPendingFactory: () =>
+      new Promise((_, reject) => {
+        rejectLateApi = reject;
+      }),
+  });
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        lateRejectEnv.sdk,
+        "wss://testnet.flop.network",
+        keypair,
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: lateRejectEnv.polkadotApi, connectTimeoutMs: 25 },
+      ),
+    /timed out/,
+  );
+  assert.equal(lateRejectEnv.getProviderDisconnected(), 1);
+  rejectLateApi(new Error("late socket failure"));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(lateRejectEnv.getProviderDisconnected(), 2);
+
+  const nonCompatSdk = {
+    FlopClient: {
+      createWithKeypair: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    },
+  };
+  const unusedEnv = makeFallbackEnv();
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        nonCompatSdk,
+        "wss://testnet.flop.network",
+        { address: "5Addr" },
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: unusedEnv.polkadotApi },
+      ),
+    /ECONNREFUSED/,
+  );
+  assert.equal(unusedEnv.providerLog.length, 0);
+});

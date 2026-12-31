@@ -2589,8 +2589,9 @@ type RevokeUnlimitedInput struct {
 	ChargeID int64
 	// Reason is one of the operator_* reasons (IsOperatorUnlimitedRevokeReason).
 	Reason string
-	// RestoreCredits gives each revoked fee back as PAYG balance (convert to
-	// pay-as-you-go). False means the money went back outside the ledger.
+	// RestoreCredits gives each revoked fee back as PAYG balance: less the
+	// period's usage at PAYG rates for operator_refund, in full for the other
+	// reasons. False means the money went back outside the ledger.
 	RestoreCredits bool
 	// IdempotencyKey makes a retry return the first call's result.
 	IdempotencyKey string
@@ -2609,8 +2610,9 @@ type RevokeUnlimitedResult struct {
 // plan_fee_revocations row per active or future unrevoked fee charge, so the
 // account reports active: false and frees its subscriber seat at once; holds
 // already admitted under the plan still close at zero cost. With
-// RestoreCredits each revoked fee stops counting as spent, returning exactly
-// price_credits to the PAYG balance; crypto headroom consumed by the fee is not
+// RestoreCredits each revoked fee stops counting as spent, returning
+// price_credits to the PAYG balance (for operator_refund less the period's
+// covered usage at PAYG rates); crypto headroom consumed by the fee is not
 // re-credited, and a restore is refused while the account is frozen, has an
 // open Stripe dispute or owes a clawback. Restoring nothing is refused on accounts with
 // Stripe card payments unless the reason is operator_abuse
@@ -2638,16 +2640,13 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	var pendingEvents []UnlimitedSubscriptionEvent
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if in.IdempotencyKey != "" {
-			var n, restored, otherReason, balanceRows, minRestore, sameCharge, askedRestore int64
-			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(r.restore_credits),0),COALESCE(SUM(CASE WHEN r.reason<>? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN c.funding='balance' THEN 1 ELSE 0 END),0),COALESCE(MIN(CASE WHEN c.funding='balance' THEN r.restore_credits END),0),COALESCE(SUM(CASE WHEN r.charge_id=? THEN 1 ELSE 0 END),0),COALESCE(MAX(r.idempotency_key<>?),0) FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id=r.charge_id WHERE r.account_id=? AND (r.idempotency_key=? OR r.idempotency_key=?)`,
-				in.Reason, in.ChargeID, in.IdempotencyKey, in.AccountID, in.IdempotencyKey, in.IdempotencyKey+unlimitedStripeRestoreSuffix).Scan(&n, &restored, &otherReason, &balanceRows, &minRestore, &sameCharge, &askedRestore); err != nil {
+			var n, restored, otherReason, sameCharge, askedRestore int64
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(r.restore_credits),0),COALESCE(SUM(CASE WHEN r.reason<>? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN r.charge_id=? THEN 1 ELSE 0 END),0),COALESCE(MAX(r.idempotency_key<>?),0) FROM plan_fee_revocations r WHERE r.account_id=? AND (r.idempotency_key=? OR r.idempotency_key=?)`,
+				in.Reason, in.ChargeID, in.IdempotencyKey, in.AccountID, in.IdempotencyKey, in.IdempotencyKey+unlimitedStripeRestoreSuffix).Scan(&n, &restored, &otherReason, &sameCharge, &askedRestore); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
-				restoreMismatch := in.RestoreCredits != (askedRestore == 1)
-				if balanceRows > 0 {
-					restoreMismatch = in.RestoreCredits != (minRestore > 0)
-				}
+				restoreMismatch := in.RestoreCredits != (askedRestore == 1 || restored > 0)
 				if otherReason != 0 || restoreMismatch || (in.ChargeID > 0 && (sameCharge == 0 || n != 1)) {
 					return ErrPlanIdempotencyConflict
 				}
@@ -2707,6 +2706,9 @@ SELECT DISTINCT stripe_subscription_id FROM unlimited_subscription_events
 		mode := unlimitedRestoreNone
 		if in.RestoreCredits {
 			mode = unlimitedRestoreFull
+			if in.Reason == UnlimitedRevokeReasonOperatorRefund {
+				mode = unlimitedRestoreLessUsage
+			}
 		}
 		n, restored, err := revokeUnlimitedTx(ctx, conn, in.AccountID, in.ChargeID, "", in.Reason,
 			UnlimitedRevokeActorOperator, mode, in.IdempotencyKey, nowUTC)
@@ -2791,6 +2793,9 @@ const (
 	unlimitedRestoreNone unlimitedRestoreMode = iota
 	// unlimitedRestoreFull restores each fee in full (operator convert to PAYG).
 	unlimitedRestoreFull
+	// unlimitedRestoreLessUsage restores each fee less the period's covered
+	// usage at PAYG rates, never below zero (operator refund to balance).
+	unlimitedRestoreLessUsage
 	// unlimitedRestoreUnused restores each fee's unused value: a period that
 	// has not started in full, the current one pro rata to whole days not yet
 	// served, so days already served stay paid for (Stripe refund and lost
@@ -2816,6 +2821,33 @@ func unusedUnlimitedFee(price, startMs, endMs, nowMs int64) int64 {
 	return v.Int64()
 }
 
+// unlimitedUsageValueTx prices the covered usage recorded for one period at
+// the PAYG rates in force at now (the billing config snapshot), rounded up.
+// It fails rather than price usage of a model the rate card does not list.
+func unlimitedUsageValueTx(ctx context.Context, conn *sql.Conn, accountID, model string, periodStartMs int64, now time.Time) (int64, error) {
+	var prompt, cached, completion int64
+	err := conn.QueryRowContext(ctx, `
+SELECT prompt_tokens, cached_prompt_tokens, completion_tokens
+  FROM unlimited_usage WHERE account_id = ? AND period_start_ms = ?`, accountID, periodStartMs).Scan(&prompt, &cached, &completion)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && prompt == 0 && completion == 0) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("unlimited plan: usage value lookup: %w", err)
+	}
+	_, rewards, multiplierPPM, _, err := snapshotAtQueryer(ctx, conn, now)
+	if err != nil {
+		return 0, fmt.Errorf("unlimited plan: usage value rates: %w", err)
+	}
+	key, rate := RateKeyFor(rewards.RateCard, model)
+	if key == "" || key == "default" || rate.PromptCreditsPerMtok <= 0 || rate.CompletionCreditsPerMtok <= 0 || multiplierPPM <= 0 {
+		return 0, fmt.Errorf("unlimited plan: no PAYG rate for covered model %q", model)
+	}
+	cached = min(cached, prompt)
+	// A period's totals pass the per-request token bound of ComputeRoutedCredits.
+	return routedCreditsUnbounded(prompt, cached, 0, completion, rate, 0, multiplierPPM), nil
+}
+
 // revokeUnlimitedTx revokes the account's active or future unrevoked
 // Unlimited fee charges (or only chargeID when > 0) inside the caller's
 // BEGIN IMMEDIATE transaction and returns how many it revoked and how many
@@ -2831,7 +2863,7 @@ func unusedUnlimitedFee(price, startMs, endMs, nowMs int64) int64 {
 func revokeUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID string, chargeID int64, funding, reason, actor string, mode unlimitedRestoreMode, idempotencyKey string, now time.Time) (int64, int64, error) {
 	nowMs := now.UnixMilli()
 	q := `
-SELECT id, price_credits, period_start_ms, period_end_ms, funding FROM plan_fee_charges
+SELECT id, price_credits, period_start_ms, period_end_ms, funding, model FROM plan_fee_charges
  WHERE account_id = ? AND tier = 'unlimited' AND period_end_ms > ? AND ` + unrevokedFeeSQL
 	args := []any{accountID, nowMs}
 	if funding != "" {
@@ -2849,12 +2881,12 @@ SELECT id, price_credits, period_start_ms, period_end_ms, funding FROM plan_fee_
 	}
 	type feeRow struct {
 		id, price, startMs, endMs int64
-		funding                   string
+		funding, model            string
 	}
 	var fees []feeRow
 	for rows.Next() {
 		var f feeRow
-		if err := rows.Scan(&f.id, &f.price, &f.startMs, &f.endMs, &f.funding); err != nil {
+		if err := rows.Scan(&f.id, &f.price, &f.startMs, &f.endMs, &f.funding, &f.model); err != nil {
 			_ = rows.Close()
 			return 0, 0, fmt.Errorf("unlimited plan: revoke scan: %w", err)
 		}
@@ -2922,13 +2954,23 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 			credits = f.price
 		case unlimitedRestoreUnused:
 			credits = unusedUnlimitedFee(f.price, f.startMs, f.endMs, nowMs)
+		case unlimitedRestoreLessUsage:
+			if f.funding == UnlimitedFundingBalance {
+				used, err := unlimitedUsageValueTx(ctx, conn, accountID, f.model, f.startMs, now)
+				if err != nil {
+					return 0, 0, err
+				}
+				credits = max(f.price-used, 0)
+			}
 		}
-		key := idempotencyKey
 		if f.funding != UnlimitedFundingBalance {
 			credits = 0
-			if key != "" && mode != unlimitedRestoreNone {
-				key += unlimitedStripeRestoreSuffix
-			}
+		}
+		// The suffix records that a restore was asked for on a row that
+		// restores nothing, so a replay can tell the two requests apart.
+		key := idempotencyKey
+		if key != "" && credits == 0 && mode != unlimitedRestoreNone {
+			key += unlimitedStripeRestoreSuffix
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)

@@ -1311,6 +1311,11 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 		}
 		// Never resurrect a revoked or canceled subscription on delayed invoice.paid.
 		if isExisting && (existingStatus == "revoked" || existingStatus == "canceled") {
+			if existingStatus == "canceled" {
+				if err := subscriptionStoppedQ(ctx, conn, in.AccountID, RenewalLockPlanPass, in.SubscriptionID); err != nil {
+					return err
+				}
+			}
 			return ErrPassSubscriptionExpired
 		}
 		// Enforce exact configured tier price on initial subscription creation only

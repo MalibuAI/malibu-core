@@ -836,7 +836,7 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 		_ = s.voidOpenUnlimitedInvoices(ctx, st.ID)
 		st.Status = "canceled"
 	}
-	if st, _, err = s.reapplyRenewalLock(ctx, ps, st, accountID, billing.RenewalLockPlanPass); err != nil {
+	if st, err = s.reapplyRenewalLock(ctx, ps, st, accountID, billing.RenewalLockPlanPass); err != nil {
 		return unlimitedFail(err)
 	}
 	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), s.now().UTC())
@@ -849,6 +849,15 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 	for _, fp := range releasedFPs {
 		if fp != "" {
 			s.removePassCardFromActiveRadarAsync(activeListID, fp)
+		}
+	}
+	// As for Unlimited: no service follows an ended subscription, so its open
+	// invoices are voided however it ended. A failure worth retrying makes
+	// Stripe deliver the event again.
+	if !stripeSubscriptionLive(st.Status) {
+		if err := s.voidOpenUnlimitedInvoices(ctx, st.ID); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("pass webhook: void open invoices of ended subscription failed")
+			return unlimitedFail(err)
 		}
 	}
 	return unlimitedEventResult{handled: true, product: stripePassProduct}

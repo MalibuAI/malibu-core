@@ -154,6 +154,7 @@ func (s *Store) ensureRenewalLockTables(ctx context.Context) error {
 const (
 	planPurchaseLockSQL = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND source = 'operator' AND released_at_utc = '')`
 	planEndedAtOnceSQL  = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND mode = 'now' AND source = 'operator' AND released_at_utc = '')`
+	planStopRecordedSQL = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND stripe_subscription_id = ?)`
 	planRenewalLockSQL  = `
 SELECT EXISTS(SELECT 1 FROM plan_renewal_locks
  WHERE account_id = ? AND plan = ? AND released_at_utc = ''
@@ -200,6 +201,17 @@ func (s *Store) PlanRenewalAllowed(ctx context.Context, accountID, plan, subID s
 func planEndedAtOnceQ(ctx context.Context, q allowanceDB, accountID, plan string) error {
 	ended, err := hasRow(ctx, q, "renewal lock", planEndedAtOnceSQL, accountID, plan)
 	if err == nil && ended {
+		err = ErrPlanNotRenewed
+	}
+	return err
+}
+
+// subscriptionStoppedQ is ErrPlanNotRenewed when Malibu stopped the subscription, also
+// when the lock was released since. A late payment of it is refunded, and is not
+// the customer's failure.
+func subscriptionStoppedQ(ctx context.Context, q allowanceDB, accountID, plan, subID string) error {
+	stopped, err := hasRow(ctx, q, "renewal lock", planStopRecordedSQL, accountID, plan, subID)
+	if err == nil && stopped {
 		err = ErrPlanNotRenewed
 	}
 	return err
@@ -540,9 +552,9 @@ SELECT p.account_id AS account_id, 'pass' AS plan, 'period_end' AS mode, p.strip
         UNION SELECT account_id, CASE source WHEN 'automatic' THEN stripe_subscription_id ELSE '' END FROM plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active WHERE released_at_utc = '' AND plan = 'pass' AND mode = 'period_end') s
   CROSS JOIN pass_subscriptions p ON p.account_id = s.account_id AND s.sub IN ('', p.stripe_subscription_id) AND p.status IN (` + passLiveStatusSQL + `) AND (p.status <> 'active' OR p.cancel_at_period_end = 0)
  WHERE NOT EXISTS (SELECT 1 FROM plan_renewal_locks n WHERE n.account_id = p.account_id AND n.plan = 'pass' AND n.mode = 'now' AND n.source = 'operator' AND n.released_at_utc = '')
-) u
- WHERE (?3 = '' OR (u.account_id, u.plan, u.mode, u.stripe_subscription_id) > (?3, ?4, ?5, ?6))
- ORDER BY u.account_id, u.plan, u.mode, u.stripe_subscription_id
+) stops
+ WHERE (?3 = '' OR (stops.account_id, stops.plan, stops.mode, stops.stripe_subscription_id) > (?3, ?4, ?5, ?6))
+ ORDER BY stops.account_id, stops.plan, stops.mode, stops.stripe_subscription_id
  LIMIT ?2`
 
 // UnfinishedPlanStops lists the plans whose stop still has to be repeated,

@@ -548,6 +548,7 @@ func TestPlanRefusalQueryPlans(t *testing.T) {
 		"purchase":   {planPurchaseLockSQL, []any{"a", "pass"}, []string{"USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=?)"}},
 		"renewal":    {planRenewalLockSQL, []any{"a", "pass", "s"}, []string{"USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)"}},
 		"ended now":  {planEndedAtOnceSQL, []any{"a", "pass"}, []string{"USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},
+		"stopped":    {planStopRecordedSQL, []any{"a", "pass", "s"}, []string{"USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)"}},
 		"lift locks": {releaseBanLocksSQL, []any{"a", "x", "n"}, []string{"plan_renewal_locks USING INDEX idx_plan_renewal_locks_account (account_id=?)", "idx_subscription_bans_active (account_id=?)"}},
 		"lift ban":   {releaseBanSQL, []any{"a", "x", "n"}, []string{"idx_subscription_bans_active (account_id=?)"}},
 		"reminder":   {unlimitedEndingPeriodsSQL, []any{0, UnlimitedFundingBalance, 1, 2, 100}, []string{"k USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)", "b USING COVERING INDEX idx_subscription_bans_active (account_id=?)"}},

@@ -147,6 +147,9 @@ type StripeConfig struct {
 	// UnlimitedTrialCardListID is the Radar value list of cards that had the
 	// trial; empty copies no card.
 	UnlimitedTrialCardListID string
+	// SubscriptionBanCardListID is the Radar value list of cards of accounts
+	// banned from subscriptions. Empty lists none.
+	SubscriptionBanCardListID string
 }
 
 func (s *Service) stripeOpen() bool {

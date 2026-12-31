@@ -126,7 +126,8 @@ func bannedAccountsQ(ctx context.Context, q allowanceDB) ([]string, error) {
 	return scanStrings(rows)
 }
 
-// dropUnusedBanSignalsTx drops signals while off (except Radar-listed cards).
+// dropUnusedBanSignalsTx drops every signal while matching is off, except a card
+// that is on a Radar list: it goes once it is off that list (ForgetReleasedCard).
 func dropUnusedBanSignalsTx(ctx context.Context, conn *sql.Conn) error {
 	return txExec(ctx, conn, "drop unused ban signals", `DELETE FROM subscription_ban_signals WHERE radar_list_id = '' AND NOT `+banMatchingOnSQL)
 }

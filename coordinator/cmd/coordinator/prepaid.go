@@ -94,6 +94,7 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 			UnlimitedTrialFeePriceID:         cfg.Prepaid.Stripe.UnlimitedTrialFeePriceID,
 			UnlimitedPortalConfigurationID:   cfg.Prepaid.Stripe.UnlimitedPortalConfigurationID,
 			UnlimitedTrialCardListID:         cfg.Prepaid.Stripe.UnlimitedTrialCardListID,
+			SubscriptionBanCardListID:        cfg.Prepaid.Stripe.SubscriptionBanCardListID,
 		},
 		// The allowance refresher renews the process lease at this interval.
 		Conversions:  convCfg,

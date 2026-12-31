@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // AffiliateConfig governs the lifetime Base USDC referral & affiliate program
@@ -25,6 +26,16 @@ type AffiliateConfig struct {
 	FirstDepositBonusBps           int64            `yaml:"first_deposit_bonus_bps"`
 	FirstDepositBonusCap           int64            `yaml:"first_deposit_bonus_cap_credits"`
 	CreditConversionBonusBps       int64            `yaml:"credit_conversion_bonus_bps"`
+	// NewTermsSinceUTC turns on the limited-term program for accounts referred at
+	// or after it; empty (default) keeps every referral on the lifetime terms.
+	// Payg rates replace the tier rates for those accounts. UnlimitedBps pays on
+	// Unlimited fees. CardHoldDays holds card-funded and Unlimited commission.
+	PaygCryptoBps    int64  `yaml:"payg_crypto_bps"`
+	PaygCardBps      int64  `yaml:"payg_card_bps"`
+	UnlimitedBps     int64  `yaml:"unlimited_bps"`
+	NewTermsMonths   int    `yaml:"new_terms_months"`
+	CardHoldDays     int    `yaml:"card_hold_days"`
+	NewTermsSinceUTC string `yaml:"new_terms_since_utc"`
 }
 
 // DefaultAffiliateConfig returns the margin-safe defaults for SPEC-053.
@@ -46,6 +57,8 @@ func DefaultAffiliateConfig() AffiliateConfig {
 		FirstDepositBonusBps:           1000,       // +10%
 		FirstDepositBonusCap:           20_000_000, // $20.00 max bonus
 		CreditConversionBonusBps:       1000,       // +10% bonus when converting to Malibu credit
+		NewTermsMonths:                 12,
+		CardHoldDays:                   30,
 	}
 }
 
@@ -70,6 +83,12 @@ func (a AffiliateConfig) WithDefaults() AffiliateConfig {
 	}
 	if a.MinWithdrawalCredits == 0 {
 		a.MinWithdrawalCredits = def.MinWithdrawalCredits
+	}
+	if a.NewTermsMonths == 0 {
+		a.NewTermsMonths = def.NewTermsMonths
+	}
+	if a.CardHoldDays == 0 {
+		a.CardHoldDays = def.CardHoldDays
 	}
 	return a
 }
@@ -111,6 +130,31 @@ func (c Config) validateAffiliate() error {
 	}
 	if a.MinWithdrawalCredits <= 0 || a.FirstDepositBonusCap < 0 {
 		return fmt.Errorf("affiliate withdrawal minimum must be > 0 and bonus cap >= 0")
+	}
+	for name, bps := range map[string]int64{
+		"payg_crypto_bps": a.PaygCryptoBps,
+		"payg_card_bps":   a.PaygCardBps,
+		"unlimited_bps":   a.UnlimitedBps,
+	} {
+		if bps < 0 || bps > 5000 {
+			return fmt.Errorf("affiliate.%s must be in [0, 5000]", name)
+		}
+	}
+	since := strings.TrimSpace(a.NewTermsSinceUTC)
+	if since == "" {
+		if a.PaygCryptoBps > 0 || a.PaygCardBps > 0 || a.UnlimitedBps > 0 {
+			return fmt.Errorf("affiliate.new_terms_since_utc must be set with the limited-term rates")
+		}
+		return nil
+	}
+	if _, err := time.Parse(time.RFC3339, since); err != nil {
+		return fmt.Errorf("affiliate.new_terms_since_utc must be RFC3339")
+	}
+	if a.PaygCryptoBps == 0 {
+		return fmt.Errorf("affiliate.payg_crypto_bps must be > 0 when new_terms_since_utc is set")
+	}
+	if t := a.WithDefaults(); t.NewTermsMonths < 1 || t.NewTermsMonths > 36 || t.CardHoldDays < 1 || t.CardHoldDays > 90 {
+		return fmt.Errorf("affiliate.new_terms_months must be in [1, 36] and card_hold_days in [1, 90]")
 	}
 	return nil
 }

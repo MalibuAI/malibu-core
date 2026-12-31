@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.6
+**Version:** 0.3.7
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -170,6 +170,30 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - Accrued commissions enter a 7-day `pending` hold before maturing to
   `available`, during which newly detected shared-wallet self-referrals void the
   pending rows. Negative conversion amounts MUST fail closed with `400`.
+- The limited-term program is off unless `affiliate.new_terms_since_utc` is set.
+  It applies only to accounts referred at or after that time; earlier referrals
+  and referrers with a partner record keep their existing terms. It pays for
+  `new_terms_months` (default 12):
+  - PAYG usage earns `payg_crypto_bps` on its crypto-funded part and
+    `payg_card_bps` on its card-funded part, both under the same net-margin cap.
+    The term starts with the first commissioned usage.
+  - Every paid Unlimited fee earns `unlimited_bps`, by card or from the balance.
+    The term starts with the first full payment. Each month of an annual invoice
+    earns when that month starts. Trials and operator grants earn nothing.
+  - Each term MUST start within `new_terms_months` of the referral.
+- Card-funded and Unlimited commission stays `pending` for `card_hold_days`
+  (default 30). A refund, dispute, or revocation of an Unlimited fee cancels its
+  commission. A refund or dispute of a card deposit cancels commission on the
+  returned amount that was already spent, newest first: card-funded usage in
+  proportion, and any Unlimited fee paid from the balance that it reaches, also
+  after its period ended. A one-time Unlimited payment answers for its own period
+  first. A payment cancels each part of its amount once, however often it is
+  disputed. A part already converted is owed back and MUST be taken from later
+  commission first. These rows MUST NOT count as crypto-funded PAYG spend.
+- Every purchase is decided once from `affiliate_queue`, in bounded batches.
+  Returned payments are found in bounded batches too, so an affiliate's available
+  commission MUST be checked again in the transaction that converts it.
+  `new_terms_since_utc` MUST NOT be moved once it has passed.
 
 ### SPEC-053-R004 - Account payout wallet binding (EIP-712)
 

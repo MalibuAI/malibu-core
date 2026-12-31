@@ -17185,10 +17185,16 @@
         "coordinator/internal/billing/affiliate.go:AttributeReferral",
         "coordinator/internal/billing/affiliate.go:accrueAffiliateCommissionTx",
         "coordinator/internal/billing/affiliate.go:MatureAffiliateCommissions",
+        "coordinator/internal/billing/affiliate_commissions.go:settleAffiliateCommissionsTx",
+        "coordinator/internal/billing/affiliate_commissions.go:returnCardSpendCommissionTx",
+        "coordinator/internal/billing/affiliate_queue.go:runAffiliateQueueTx",
         "gateway/internal/router/affiliate.go:handlePublicAffiliateClick"
       ],
       "tests": [
         "coordinator/internal/billing/affiliate_test.go:TestAffiliate_SelfReferralBlockedAndVoided",
+        "coordinator/internal/billing/affiliate_commissions_test.go:TestAffiliateUnlimitedRefundAfterConvertIsOwedBack",
+        "coordinator/internal/billing/affiliate_returns_test.go:TestAffiliateBalancePeriodReturnedBeforeAndAfterPayout",
+        "coordinator/internal/billing/affiliate_payg_terms_test.go:TestAffiliatePaygMarginCap",
         "gateway/internal/router/affiliate_test.go:TestGatewayAffiliateAndPayoutProxy"
       ],
       "journeys": [],

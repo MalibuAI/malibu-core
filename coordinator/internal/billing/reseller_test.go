@@ -59,7 +59,7 @@ VALUES (?, 'acct_referrer', 'REF1', ?, ?)`, rec.AccountID, now.Format(time.RFC33
 		if bonus != 0 {
 			t.Fatalf("expected 0 referral bonus for reseller, got %d", bonus)
 		}
-		return store.accrueAffiliateCommissionEligibleTx(ctx, conn, rec.AccountID, "routed", "routed:1:req1", "m", "m", 10_000_000, 10_000_000, 0, 0, now)
+		return store.accrueAffiliateCommissionEligibleTx(ctx, conn, rec.AccountID, "routed", "routed:1:req1", "m", "m", 10_000_000, 0, 10_000_000, 0, 0, now)
 	}); err != nil {
 		t.Fatalf("affiliate tx: %v", err)
 	}
@@ -81,7 +81,7 @@ VALUES (?, 'acct_referrer', 'REF1', ?, ?)`, rec.AccountID, now.Format(time.RFC33
 		t.Fatalf("SetResellerAccountStatus: %v", err)
 	}
 	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return store.accrueAffiliateCommissionEligibleTx(ctx, conn, rec.AccountID, "routed", "routed:2:req2", "m", "m", 10_000_000, 10_000_000, 0, 0, now)
+		return store.accrueAffiliateCommissionEligibleTx(ctx, conn, rec.AccountID, "routed", "routed:2:req2", "m", "m", 10_000_000, 0, 10_000_000, 0, 0, now)
 	}); err != nil {
 		t.Fatalf("suspended affiliate tx: %v", err)
 	}

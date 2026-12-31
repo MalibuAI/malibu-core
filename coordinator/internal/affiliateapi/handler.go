@@ -388,6 +388,13 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, accoun
 		"convert_preview_usdc":         formatUSDC(dash.ConvertPreviewCredits),
 		"attributed_by_code":           dash.AttributedByCode,
 		"ledger":                       dash.Ledger,
+		"payg_crypto_bps":              dash.PaygCryptoBps,
+		"payg_card_bps":                dash.PaygCardBps,
+		"new_terms_since_utc":          dash.NewTermsSinceUTC,
+		"unlimited_bps":                dash.UnlimitedBps,
+		"new_terms_months":             dash.NewTermsMonths,
+		"card_hold_days":               dash.CardHoldDays,
+		"commission_ledger":            dash.CommissionLedger,
 		"conversions":                  dash.Conversions,
 	})
 }

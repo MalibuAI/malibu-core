@@ -131,11 +131,13 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "5df6dca3660c08f8ef9dd2561bc81c90dca897c88a913e895a0467e20b4413e2",
+      "spec_sha256": "b3b1a73c750a2b5584c1e4db8dee82f69a227694ae9a3362ab19667140a646b9",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
         "coordinator/internal/billing/affiliate.go",
+        "coordinator/internal/billing/affiliate_commissions.go",
+        "coordinator/internal/billing/affiliate_queue.go",
         "coordinator/internal/billing/affiliate_wallet.go",
         "coordinator/internal/billing/formula.go",
         "coordinator/internal/billing/hotpath.go",
@@ -304,7 +306,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "a602d278b78202e28415e0ce1bd728434727eb5c207d8a5a4a403afcc2b564ce",
+      "spec_sha256": "d8428393db08052ced8745cc7ede4486a6f1ee7d59037d36f0a5d8b83bc448fa",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -330,7 +332,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "f627372755a73734834b04e242b5df75cc1f1c5d2c1ac58441acd781e0961662",
+      "spec_sha256": "830ae4d7fc9c8934a6985a73bcce106c51422202b2f26bacb1c4d2a27778e6d1",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [

@@ -122,27 +122,34 @@ SELECT COALESCE(SUM(bound_credits), 0)
 // crypto deposit never exhausts the new crypto pool and active crypto_only
 // holds cannot be drained by concurrent non-crypto settlements.
 func debitCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string, usdcSpend int64) (int64, error) {
+	_, eligible, err := debitCryptoHeadroomSplitTx(ctx, conn, accountID, usdcSpend)
+	return eligible, err
+}
+
+// debitCryptoHeadroomSplitTx is debitCryptoHeadroomTx that also returns the
+// crypto consumed. The rest of usdcSpend was not paid from crypto deposits.
+func debitCryptoHeadroomSplitTx(ctx context.Context, conn *sql.Conn, accountID string, usdcSpend int64) (consumed, eligible int64, err error) {
 	if usdcSpend <= 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	remaining, attr, err := ensureCryptoHeadroomRowTx(ctx, conn, accountID, 0, usdcSpend, true)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	reserved, err := reservedCryptoOnlyHoldsTx(ctx, conn, accountID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	unreservedRemaining := max(remaining-reserved, 0)
-	consumed := min(unreservedRemaining, usdcSpend)
+	consumed = min(unreservedRemaining, usdcSpend)
 	if consumed > 0 {
 		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_crypto_headroom
    SET remaining_credits = MAX(remaining_credits - ?, 0)
  WHERE account_id = ?`, consumed, accountID); err != nil {
-			return 0, fmt.Errorf("billing: debit crypto headroom: %w", err)
+			return 0, 0, fmt.Errorf("billing: debit crypto headroom: %w", err)
 		}
 	}
 	attribRemaining := max(attr.cryptoPaid-attr.alreadyAttribs-reserved, 0)
-	return min(consumed, attribRemaining), nil
+	return consumed, min(consumed, attribRemaining), nil
 }

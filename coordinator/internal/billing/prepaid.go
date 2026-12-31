@@ -826,7 +826,7 @@ INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES (?
 ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + excluded.spent_credits`, accountID, usdcCharge); err != nil {
 				return fmt.Errorf("prepaid: charge balance: %w", err)
 			}
-			eligibleUSDC, err := debitCryptoHeadroomTx(ctx, conn, accountID, usdcCharge)
+			cryptoUSDC, eligibleUSDC, err := debitCryptoHeadroomSplitTx(ctx, conn, accountID, usdcCharge)
 			if err != nil {
 				return err
 			}
@@ -842,8 +842,9 @@ UPDATE prepaid_holds SET card_funded = 1
 				}
 			}
 			eligiblePaidUSDC := min(paidBackedUSDC, eligibleUSDC)
-			if eligiblePaidUSDC > 0 {
-				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, eligiblePaidUSDC, credits, providerCredits, 0, now); err != nil {
+			cardUSDC := max(paidBackedUSDC-cryptoUSDC, 0)
+			if eligiblePaidUSDC > 0 || cardUSDC > 0 {
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, eligiblePaidUSDC, cardUSDC, credits, providerCredits, 0, now); err != nil {
 					return err
 				}
 			}

@@ -469,6 +469,8 @@
       ],
       "owner_files": [
         "coordinator/internal/billing/affiliate.go",
+        "coordinator/internal/billing/affiliate_commissions.go",
+        "coordinator/internal/billing/affiliate_queue.go",
         "coordinator/internal/billing/affiliate_wallet.go",
         "coordinator/internal/billing/formula.go",
         "coordinator/internal/billing/hotpath.go",
@@ -578,6 +580,9 @@
         }
       ],
       "test_files": [
+        "coordinator/internal/billing/affiliate_commissions_test.go",
+        "coordinator/internal/billing/affiliate_payg_terms_test.go",
+        "coordinator/internal/billing/affiliate_returns_test.go",
         "test/integration/golden_paths_e2e_test.go",
         "test/integration/golden_priority3_e2e_test.go",
         "coordinator/internal/billing/golden_db_trace_test.go",

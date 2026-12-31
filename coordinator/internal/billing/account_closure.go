@@ -234,9 +234,10 @@ type CloseAccountOptions struct {
 
 func accountClosureBlockersTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) (affiliateUnpaid, sellerUnpaid int64, blockers []string, err error) {
 	if err = conn.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
-  FROM affiliate_ledger
- WHERE referrer_account_id = ? AND status IN ('pending', 'available')`, accountID).Scan(&affiliateUnpaid); err != nil {
+SELECT COALESCE((SELECT SUM(commission_credits - settled_credits) FROM affiliate_ledger
+                  WHERE referrer_account_id = ?1 AND status IN ('pending', 'available')), 0)
+     + COALESCE((SELECT SUM(commission_credits - settled_credits) FROM affiliate_commission_ledger
+                  WHERE referrer_account_id = ?1 AND status IN ('pending', 'available')), 0)`, accountID).Scan(&affiliateUnpaid); err != nil {
 		return 0, 0, nil, fmt.Errorf("account closure: affiliate balance: %w", err)
 	}
 	seller, err := sellerBalancesFullTx(ctx, conn, accountID, now)

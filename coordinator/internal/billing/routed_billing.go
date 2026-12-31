@@ -2396,7 +2396,7 @@ INSERT INTO routed_billing_charges (
 			sellerEarnedCredits = 0
 		}
 		var usdcCharge int64
-		var eligibleUSDC int64
+		var eligibleUSDC, cardUSDC int64
 		var overdraftCredits int64
 		if hold.Funding == RoutedFundingPrepaid {
 			var promoCharge, promoID int64
@@ -2434,24 +2434,26 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			// once per settled USDC charge so Stripe spend before a later crypto deposit
 			// never drains the future crypto pool.
 			if usdcCharge > 0 {
-				eligibleUSDC, err = debitCryptoHeadroomTx(ctx, conn, hold.AccountID, usdcCharge)
+				var cryptoUSDC int64
+				cryptoUSDC, eligibleUSDC, err = debitCryptoHeadroomSplitTx(ctx, conn, hold.AccountID, usdcCharge)
 				if err != nil {
 					return err
 				}
+				cardUSDC = usdcCharge - cryptoUSDC
 			}
 			// An offline charge pays no affiliate commission and no seller
 			// share: part of it may be unfunded overdraft (SPEC-005 §2.1d
 			// item 6).
 			if hold.Offline {
-				eligibleUSDC = 0
+				eligibleUSDC, cardUSDC = 0, 0
 			}
 			// Never pay affiliate commission on offline holds or on top of seller-served
 			// payouts so total treasury outflow stays bounded below 100% of collected
 			// USDC. Legacy flat wholesale rates still skip affiliate commission; pure
 			// member-tier percentage discounts remain eligible with a post-discount margin cap.
-			if eligibleUSDC > 0 && !hold.Offline && !hold.IsResellerChild && supplierOfferID == "" && (!hold.WholesaleApplied || hold.MemberDiscountBps > 0) {
+			if eligibleUSDC+cardUSDC > 0 && !hold.Offline && !hold.IsResellerChild && supplierOfferID == "" && (!hold.WholesaleApplied || hold.MemberDiscountBps > 0) {
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
-				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, grossCredits, 0, hold.MemberDiscountBps, in.Now); err != nil {
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, cardUSDC, grossCredits, 0, hold.MemberDiscountBps, in.Now); err != nil {
 					return err
 				}
 			}

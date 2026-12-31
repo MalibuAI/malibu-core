@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS prepaid_stripe_events (
     account_id TEXT NOT NULL DEFAULT '',
     processed_at_utc TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_prepaid_stripe_events_pi ON prepaid_stripe_events(payment_intent_id) WHERE payment_intent_id <> '';
 CREATE TRIGGER IF NOT EXISTS prepaid_stripe_events_no_delete
 BEFORE DELETE ON prepaid_stripe_events BEGIN SELECT RAISE(ABORT, 'prepaid_stripe_events is append-only'); END;
 CREATE TABLE IF NOT EXISTS prepaid_stripe_payments (
@@ -891,6 +892,9 @@ UPDATE prepaid_stripe_auto_recharge
  WHERE account_id = ?`, stamp, accountID); err != nil {
 				return fmt.Errorf("prepaid stripe: disable auto-recharge on shortfall: %w", err)
 			}
+			if err := returnCardPaymentTx(ctx, conn, accountID, paymentIntentID, max(capped, alreadyTaken), shortfall, now); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -1065,6 +1069,9 @@ UPDATE prepaid_stripe_auto_recharge
    SET enabled = 0, circuit_open = 1, last_error_code = 'dispute_frozen', updated_at_utc = ?
  WHERE account_id = ?`, stamp, accountID); err != nil {
 			return fmt.Errorf("prepaid stripe: disable auto-recharge on dispute: %w", err)
+		}
+		if err := returnCardPaymentTx(ctx, conn, accountID, paymentIntentID, alreadyTaken+target, shortfall, now); err != nil {
+			return err
 		}
 		return reconcileStripePromoOnDisputeTx(ctx, conn, disputeID, paymentIntentID, accountID, now)
 	})

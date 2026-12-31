@@ -1960,7 +1960,7 @@ func TestMemberTiersAffiliateLowMarginAndLegacyOverlap(t *testing.T) {
 		}
 		for _, badBps := range []int64{-1, -500, 10_000, 15_000} {
 			if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-				return store.accrueAffiliateCommissionEligibleTx(ctx, conn, "acct_oob", "routed", fmt.Sprintf("routed:oob:%d", badBps), model, model, 10_000_000, 10_000_000, 0, badBps, now)
+				return store.accrueAffiliateCommissionEligibleTx(ctx, conn, "acct_oob", "routed", fmt.Sprintf("routed:oob:%d", badBps), model, model, 10_000_000, 0, 10_000_000, 0, badBps, now)
 			}); err != nil {
 				t.Fatalf("accrue(badBps=%d): %v", badBps, err)
 			}

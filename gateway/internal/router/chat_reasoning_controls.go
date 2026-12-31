@@ -18,6 +18,19 @@ type chatReasoningControl struct {
 	present bool
 }
 
+func bodyHasTopLevelChatReasoningControlKeys(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"thinking"`)) && !bytes.Contains(body, []byte(`"reasoning"`)) && !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
+	fields, err := validateRequestFieldNames(body, "thinking", "reasoning")
+	if err != nil {
+		return true
+	}
+	_, hasThinking := fields["thinking"]
+	_, hasReasoning := fields["reasoning"]
+	return hasThinking || hasReasoning
+}
+
 func isRawJSONEmptyOrNull(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) == 0 || jsonRawIsNull(trimmed)
@@ -125,8 +138,9 @@ func parseStrictObjectFields(raw json.RawMessage, fieldName string, allowed ...s
 // Surface-level differences from /v1/messages (anthropicThinkingToReasoningEffort)
 // and /v1/responses (responsesValidateReasoningEffort) are intentional: chat
 // accepts boolean shorthands, allows thinking.budget_tokens=0 on "disabled",
-// clamps enabled budget_tokens=0 to "none", and maps reasoning.effort="off" to
-// "none" while sharing chatReasoningHighBudgetThreshold.
+// clamps enabled budget_tokens=0 to "none", rejects budget_tokens on "adaptive",
+// and maps reasoning.effort="off" to "none" while sharing
+// chatReasoningHighBudgetThreshold.
 func extractChatReasoningEffortControls(rawMap map[string]json.RawMessage) (chatReasoningControl, error) {
 	var resolved chatReasoningControl
 	merge := func(next chatReasoningControl) error {

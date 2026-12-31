@@ -760,7 +760,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				candChat.Candidates = []string{candModel}
 			}
 		}
-		if len(chat.Models) > 0 || candModel != chat.Model || cand.aliasEffort != "" {
+		if len(chat.Models) > 0 || candModel != chat.Model || cand.aliasEffort != "" || bodyHasTopLevelChatReasoningControlKeys(candBody) {
 			allowAliasOverride := false
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.adaptiveEffortDefaulted {
 				allowAliasOverride = true

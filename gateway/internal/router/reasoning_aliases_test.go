@@ -721,6 +721,27 @@ func TestReasoningModelSuffixAliasesThinkingAndReasoningControls(t *testing.T) {
 		t.Fatalf("non-alias rewritten unexpected: %#v", noAliasObj)
 	}
 
+	// Single-model non-alias routed request with thinking/reasoning strips raw keys and emits canonical reasoning_effort.
+	singleRec := postChat(t, h, key, `{"model":"openai/gpt-6.2-astra","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if singleRec.Code != http.StatusOK {
+		t.Fatalf("single-model non-alias thinking disabled failed: %d %s", singleRec.Code, singleRec.Body.String())
+	}
+	mu.Lock()
+	singleUp := upstreamReqs[len(upstreamReqs)-1]
+	mu.Unlock()
+	if singleUp["reasoning_effort"] != "none" || singleUp["thinking"] != nil || singleUp["reasoning"] != nil {
+		t.Fatalf("single-model non-alias thinking disabled leaked raw keys or wrong effort: %#v", singleUp)
+	}
+	if !bodyHasTopLevelChatReasoningControlKeys([]byte(`{"model":"qwen3.8-27b","\u0074hinking":{"type":"disabled"},"messages":[]}`)) {
+		t.Fatalf("expected bodyHasTopLevelChatReasoningControlKeys to detect Unicode-escaped thinking key")
+	}
+	if !bodyHasTopLevelChatReasoningControlKeys([]byte(`{"model":"qwen3.8-27b","reasoning":{"enabled":false},"messages":[]}`)) {
+		t.Fatalf("expected bodyHasTopLevelChatReasoningControlKeys to detect reasoning key")
+	}
+	if bodyHasTopLevelChatReasoningControlKeys([]byte(`{"model":"qwen3.8-27b","messages":[{"role":"user","content":"thinking"}]}`)) {
+		t.Fatalf("expected bodyHasTopLevelChatReasoningControlKeys to ignore plain message content")
+	}
+
 	// Duplicate and case-variant top-level reasoning/thinking keys rejected defensively.
 	for _, bad := range []string{
 		`{"model":"claude-opus-5.5-high","thinking":{"type":"disabled"},"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}`,

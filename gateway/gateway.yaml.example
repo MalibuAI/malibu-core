@@ -319,6 +319,9 @@ features:
     # route (plaintext refused with ehbp_required). Default false; the TEE CVM
     # turns it on together with the attested-upstream tee-router.
     tee_sealed_only: false
+  # Send the coordinator keyed sign-in hashes on the plan routes, for its
+  # prepaid.subscription_ban_matching_enabled (turn that on first). Default false.
+  subscription_ban_matching_enabled: false
 
 cors:
   allowed_origins:

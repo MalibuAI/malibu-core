@@ -1293,6 +1293,11 @@ type FeaturesConfig struct {
 	InstantSignup            InstantSignupConfig      `yaml:"instant_signup"`
 	DeviceAuth               DeviceAuthConfig         `yaml:"device_auth"`
 	AppAttestGuest           AppAttestGuestConfig     `yaml:"app_attest_guest"`
+	// SubscriptionBanMatchingEnabled sends the coordinator keyed hashes of an
+	// account's sign-ins on the plan routes, for the coordinator setting
+	// prepaid.subscription_ban_matching_enabled (SPEC-005 §2.1k item 12). Off by
+	// default: no hash is made or sent. Read at startup.
+	SubscriptionBanMatchingEnabled bool `yaml:"subscription_ban_matching_enabled"`
 }
 
 // AppAttestGuestConfig configures SPEC-006-R046 guest chat for the Malibu

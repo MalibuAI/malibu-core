@@ -717,6 +717,9 @@ func main() {
 	// Emails about the Pass waitlist; returns at once unless
 	// notifications.enabled is true and pass_waitlist_disabled is false.
 	go gatewayRouter.RunPassWaitlistNotifier(bgCtx)
+	// Sends the sign-in hashes of accounts banned from subscriptions; returns at
+	// once unless features.subscription_ban_matching_enabled is true.
+	go gatewayRouter.RunSubscriptionBanSignIns(bgCtx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.

@@ -226,6 +226,16 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			extraHeaders[plansBuyerClientIPHeader] = addr.Unmap().String()
 		}
 	}
+	hashes, ok := s.planSignInHashes(r.Context(), w, validation.AccountID, method, route)
+	if !ok {
+		return
+	}
+	if hashes != "" {
+		if extraHeaders == nil {
+			extraHeaders = map[string]string{}
+		}
+		extraHeaders[signInHashesHeader] = hashes
+	}
 	s.proxyInternalPlansRoute(w, r, validation.AccountID, method, route, body, extraHeaders, func(_ []byte) {
 		if route == "subscribe" || route == "unlimited/activate" {
 			s.notePrepaid(r.Context(), validation.AccountID)

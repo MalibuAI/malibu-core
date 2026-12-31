@@ -272,6 +272,28 @@ func TestResellerChildKeyPAYGUSDCOnlyIsolation(t *testing.T) {
 	}); !errors.Is(err, ErrChildKeyForbidden) {
 		t.Fatalf("expected ErrChildKeyForbidden on LateAdmitRoutedHold, got %v", err)
 	}
+	if _, err := store.LateAdmitRoutedHold(ctx, RoutedLateAdmission{
+		RoutedHoldAdmission: RoutedHoldAdmission{
+			HoldID:              "rh_fedcba9876543210fedcba9876543210",
+			AccountID:           accountID,
+			RequestID:           "req_late_empty_keyid",
+			Model:               "deepseek/deepseek-v3",
+			NormalizedModel:     "deepseek/deepseek-v3",
+			MaxPromptTokens:     10,
+			MaxOutputTokens:     10,
+			PromptRatePerMtok:   1_000_000,
+			CompletionRateMtok:  1_000_000,
+			GlobalMultiplierPPM: 1_000_000,
+			KeyID:               "",
+			ChildKey:            false,
+			Now:                 now,
+		},
+		OfflineBoundCredits: 100,
+		CapCredits:          100,
+		OfflineAdmittedAt:   now,
+	}); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("expected ErrChildKeyForbidden on LateAdmitRoutedHold empty KeyID, got %v", err)
+	}
 
 	// Credit crypto headroom: child key admits strictly from crypto, promoBound=0,
 	// OfflineEligible=false, CryptoOnly=true, IsResellerChild=true.
@@ -439,26 +461,27 @@ func TestKeyBudgetSingleLookupPaginationAndAtomicTopUp(t *testing.T) {
 	}
 
 	// Coordinator-side idempotent top-up replay must not double-credit; mismatch must conflict.
-	replayed, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
-	if err != nil || *replayed.BudgetCredits != 400 {
-		t.Fatalf("first idempotent topup: got=%+v err=%v", replayed, err)
+	replayed, recAfter1, isReplay1, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
+	if err != nil || *replayed.BudgetCredits != 400 || recAfter1 != 400 || isReplay1 {
+		t.Fatalf("first idempotent topup: got=%+v recAfter=%d replayed=%v err=%v", replayed, recAfter1, isReplay1, err)
 	}
-	// Replay after a subsequent top-up must return the recorded budget_after_credits (400), not the later 475.
-	if _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-2", 75, now); err != nil {
+	// Replay after a subsequent top-up returns the consistent current row (475)
+	// plus the original recorded budget_after_credits (400) and replayed=true.
+	if _, _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-2", 75, now); err != nil {
 		t.Fatalf("second distinct topup: %v", err)
 	}
-	replayed2, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
-	if err != nil || *replayed2.BudgetCredits != 400 {
-		t.Fatalf("second idempotent topup should replay recorded 400, got=%+v err=%v", replayed2, err)
+	replayed2, recAfter2, isReplay2, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now)
+	if err != nil || *replayed2.BudgetCredits != 475 || recAfter2 != 400 || !isReplay2 {
+		t.Fatalf("replay should return current 475 and recorded 400: got=%+v recAfter=%d replayed=%v err=%v", replayed2, recAfter2, isReplay2, err)
 	}
-	if _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 99, now); !errors.Is(err, ErrKeyBudgetIdempotencyConflict) {
+	if _, _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 99, now); !errors.Is(err, ErrKeyBudgetIdempotencyConflict) {
 		t.Fatalf("expected ErrKeyBudgetIdempotencyConflict, got %v", err)
 	}
 	// Replay for a deleted/missing key row must fail closed instead of synthesizing a budget.
 	if _, err := store.db.ExecContext(ctx, `DELETE FROM prepaid_key_budgets WHERE account_id = ? AND key_id = 'key_a'`, accountID); err != nil {
 		t.Fatalf("delete key_a row: %v", err)
 	}
-	if _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now); !errors.Is(err, ErrChildKeyForbidden) {
+	if _, _, _, err := store.TopUpKeyBudgetIdempotent(ctx, accountID, "key_a", "idem-coord-1", 50, now); !errors.Is(err, ErrChildKeyForbidden) {
 		t.Fatalf("expected ErrChildKeyForbidden replaying deleted key row, got %v", err)
 	}
 

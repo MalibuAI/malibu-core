@@ -35,7 +35,7 @@ type keyBudgetBatchStore interface {
 }
 
 type keyBudgetIdempotentTopUpStore interface {
-	TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (billing.KeyBudget, error)
+	TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (billing.KeyBudget, int64, bool, error)
 }
 
 // ResellerAccountStore exposes the operator-managed reseller allowlist.
@@ -185,10 +185,15 @@ func (s *Service) topUpKeyBudget(w http.ResponseWriter, r *http.Request, account
 		return
 	}
 	var b billing.KeyBudget
+	var recordedAfter int64
+	var replayed bool
 	if idemStore, ok := s.store.(keyBudgetIdempotentTopUpStore); ok {
-		b, err = idemStore.TopUpKeyBudgetIdempotent(r.Context(), accountID, keyID, req.IdempotencyKey, req.DeltaCredits, s.now().UTC())
+		b, recordedAfter, replayed, err = idemStore.TopUpKeyBudgetIdempotent(r.Context(), accountID, keyID, req.IdempotencyKey, req.DeltaCredits, s.now().UTC())
 	} else {
 		b, err = single.TopUpKeyBudget(r.Context(), accountID, keyID, req.DeltaCredits, s.now().UTC())
+		if b.BudgetCredits != nil {
+			recordedAfter = *b.BudgetCredits
+		}
 	}
 	switch {
 	case errors.Is(err, billing.ErrPrepaidInvalid):
@@ -207,7 +212,12 @@ func (s *Service) topUpKeyBudget(w http.ResponseWriter, r *http.Request, account
 		s.cfg.Logger.Warn().Err(err).Msg("key budget topup failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "key_budgets_unavailable", "Key budgets are unavailable; retry shortly")
 	default:
-		writeJSON(w, http.StatusOK, keyBudgetResponse(b, ""))
+		resp := keyBudgetResponse(b, "")
+		if req.IdempotencyKey != "" {
+			resp["budget_after_credits"] = recordedAfter
+			resp["replayed"] = replayed
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 

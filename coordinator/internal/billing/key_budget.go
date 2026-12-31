@@ -1380,17 +1380,22 @@ func (s *Store) GetKeyBudgetsBatchAt(ctx context.Context, accountID string, keyI
 // non-null, non-rolling budget inside BEGIN IMMEDIATE, enforcing overflow <=
 // MaxKeyBudgetCredits and optional coordinator-side idempotency.
 func (s *Store) TopUpKeyBudget(ctx context.Context, accountID, keyID string, delta int64, now time.Time) (KeyBudget, error) {
-	return s.TopUpKeyBudgetIdempotent(ctx, accountID, keyID, "", delta, now)
+	b, _, _, err := s.TopUpKeyBudgetIdempotent(ctx, accountID, keyID, "", delta, now)
+	return b, err
 }
 
-// TopUpKeyBudgetIdempotent is TopUpKeyBudget with atomic exactly-once
-// idempotency inside the same BEGIN IMMEDIATE transaction.
-func (s *Store) TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (KeyBudget, error) {
+// TopUpKeyBudgetIdempotent applies an atomic exactly-once top-up inside a
+// single BEGIN IMMEDIATE transaction. On replay it returns the current
+// consistent KeyBudget row along with the original recorded
+// budget_after_credits and replayed=true.
+func (s *Store) TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (KeyBudget, int64, bool, error) {
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
 	if accountID == "" || !ValidKeyID(keyID) || delta <= 0 || delta > MaxKeyBudgetCredits || len(idempotencyKey) > 128 {
-		return KeyBudget{}, ErrPrepaidInvalid
+		return KeyBudget{}, 0, false, ErrPrepaidInvalid
 	}
 	var out KeyBudget
+	var recordedAfter int64
+	var replayed bool
 	nowStr := now.UTC().Format("2006-01-02T15:04:05.000000000Z")
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if idempotencyKey != "" {
@@ -1411,11 +1416,9 @@ SELECT delta_credits, budget_after_credits
 				if !found || !kr.isResellerChild {
 					return ErrChildKeyForbidden
 				}
-				// Return the recorded budget_after_credits from the original
-				// top-up so retries stay consistent even after later top-ups.
-				recordedAfter := prevAfter
-				kr.budget = &recordedAfter
 				out = keyBudgetView(keyID, kr)
+				recordedAfter = prevAfter
+				replayed = true
 				return nil
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -1461,9 +1464,10 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 			}
 		}
 		out = keyBudgetView(keyID, kr)
+		recordedAfter = next
 		return nil
 	})
-	return out, err
+	return out, recordedAfter, replayed, err
 }
 
 func keyBudgetView(keyID string, r keyRow) KeyBudget {

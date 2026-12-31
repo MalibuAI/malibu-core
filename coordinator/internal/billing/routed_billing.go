@@ -949,18 +949,11 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				}
 				isChild = dbIsChild
 			} else {
-				isReseller, rErr := isResellerAccountTx(ctx, conn, in.AccountID)
-				if rErr != nil {
-					return rErr
+				blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID)
+				if bErr != nil {
+					return bErr
 				}
-				if isReseller {
-					return ErrChildKeyForbidden
-				}
-				hasChild, hErr := hasResellerChildKeyTx(ctx, conn, in.AccountID)
-				if hErr != nil {
-					return hErr
-				}
-				if hasChild {
+				if blocked {
 					return ErrChildKeyForbidden
 				}
 			}
@@ -1841,6 +1834,11 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 				outcome = RoutedLateAdmitOutcomeInvalid
 				return ErrChildKeyForbidden
 			}
+		} else if blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID); bErr != nil {
+			return bErr
+		} else if blocked {
+			outcome = RoutedLateAdmitOutcomeInvalid
+			return ErrChildKeyForbidden
 		}
 		if existing, found, err := scanRoutedHoldByID(ctx, conn, in.HoldID); err != nil {
 			return err

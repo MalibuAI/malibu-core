@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -110,9 +111,19 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 	}
 
 	orphanUncheckpointed := 0
+	orphanFloorLogged := false
 	for run.phase == "orphan" {
+		// The pruner keeps moving, so the floor is taken again per batch.
+		orphanIn, clamped := s.orphanScanInput(in, time.Now().UTC())
+		if clamped && !orphanFloorLogged {
+			orphanFloorLogged = true
+			slog.Warn("ledger recovery orphan scan starts inside the request_log window",
+				"source", in.Source,
+				"window_start", sqliteTimeText(in.ScanFrom),
+				"orphan_scan_start", sqliteTimeText(orphanIn.ScanFrom))
+		}
 		batchCtx, cancel := context.WithTimeout(ctx, recoverLedgerBatchBudget)
-		ids, next, hasMore, err := s.nextRecoveryIDs(batchCtx, "ledger_request_credits", "ts_utc", run.orphanCursor, in)
+		ids, next, hasMore, err := s.nextRecoveryIDs(batchCtx, "ledger_request_credits", "ts_utc", run.orphanCursor, orphanIn)
 		if err != nil {
 			cancel()
 			return err
@@ -250,6 +261,31 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 		return s.RecoverLedger(ctx, requested)
 	}
 	return nil
+}
+
+// recoverOrphanRetentionMargin keeps the orphan scan this far inside the
+// request_log window, so a credit whose request_log rows the pruner is about
+// to delete is not read as an orphan.
+const recoverOrphanRetentionMargin = 24 * time.Hour
+
+// orphanScanInput bounds the orphan phase to credits whose request_log rows
+// still exist (SPEC-005 §2.1b, as the admin reconcile does). A failed run is
+// resumed with the window it started with; once that window reaches past
+// storage.request_log_retention_days, a credit there has lost its
+// request_log rows to retention, not to a missing request, and must not be
+// quarantined as missing_request_log. Unknown retention (zero) leaves the
+// window as it is. It reports whether it raised the window start.
+func (s *Store) orphanScanInput(in RecoverInput, now time.Time) (RecoverInput, bool) {
+	keep := time.Duration(s.requestLogRetention.Load())
+	if keep <= recoverOrphanRetentionMargin {
+		return in, false
+	}
+	floor := now.Add(-keep + recoverOrphanRetentionMargin)
+	if !in.ScanFrom.Before(floor) {
+		return in, false
+	}
+	in.ScanFrom = floor
+	return in, true
 }
 
 // newRecoveryWriteContext bounds a write-phase operation to at most
@@ -522,9 +558,15 @@ func recoveryIDClause(ids []int64) (string, []any) {
 	return strings.Join(placeholders, ","), args
 }
 
+// orphanCandidatePredicateSQL bounds the orphan scan to one batch of
+// credit ids. The unary + keeps the planner on the INTEGER PRIMARY KEY
+// lookup of the id list: without statistics it otherwise picks
+// idx_lrc_quarantine's quarantined = 0 prefix, which walks every credit
+// that was never quarantined; on a large ledger one batch then outlasts
+// recoverLedgerBatchBudget and fails the whole run.
 func orphanCandidatePredicateSQL(clause string) string {
 	return `
- WHERE quarantined = 0
+ WHERE +quarantined = 0
    AND settled = 0
    AND settlement_id IS NULL
    AND id IN (` + clause + `)

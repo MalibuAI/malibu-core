@@ -1443,6 +1443,28 @@ func TestRecoverLedger_OrphanQuarantineIsWindowBounded(t *testing.T) {
 	}
 }
 
+// A resumed run keeps the window it started with; the orphan scan must not
+// read credits whose request_log rows retention may already have deleted.
+func TestRecoverLedger_OrphanScanStaysInsideRequestLogWindow(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	store.SetRequestLogRetention(14 * 24 * time.Hour)
+	now := time.Now().UTC()
+	pruned := now.Add(-14*24*time.Hour + time.Hour)  // inside the margin: rows may be gone
+	kept := now.Add(-14*24*time.Hour + 48*time.Hour) // safely inside the window
+	insertCredit(t, store.db, "provider-pruned", pruned, 500)
+	insertCredit(t, store.db, "provider-kept", kept, 500)
+	in := RecoverInput{ScanFrom: now.Add(-20 * 24 * time.Hour), ScanTo: now.Add(-time.Hour), Source: "nightly_reconcile"}
+	if err := store.RecoverLedger(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE provider_id = 'provider-pruned'`); got != 0 {
+		t.Fatalf("credit past the request_log window quarantined=%d want 0", got)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE provider_id = 'provider-kept' AND quarantined = 1 AND quarantine_reason = 'missing_request_log'`); got != 1 {
+		t.Fatalf("orphan inside the request_log window quarantined=%d want 1", got)
+	}
+}
+
 func TestRecoverLedger_QuarantinesOrphanLedgerRows(t *testing.T) {
 	_, store := newRequestAndBillingStores(t)
 	ts := time.Unix(200, 0).UTC()

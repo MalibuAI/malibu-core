@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.115 (2026-12-31, Carrying out a non-renewal)
+**Version:** 0.6.116 (2026-12-31, Orphan scan stays inside the request_log window)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.116 (2026-12-31):** §10.3: the orphan pass of a recovery run reads only credits whose `request_log` rows retention still keeps (newer than `storage.request_log_retention_days` less one day). A failed run is resumed with the window it started with, so an old window could otherwise quarantine a valid credit as `missing_request_log` after its `request_log` rows were pruned. The orphan scan also keeps its batch reads on the credit id list. No schema, route or compat change.
 
 **Change log v0.6.115 (2026-12-31):** §2.1j items 2 to 4 and §2.1k items 3 to 5: how a non-renewal and a subscription ban are carried out in Stripe. Renewal stays off, a ban can end plans at once, open checkout pages are closed, and a first payment that still arrives is refunded and starts nothing. The renewal invoice of a stopped plan is not charged early. No route starts this yet. No balance or price changes.
 
@@ -2736,6 +2738,11 @@ Nightly goroutine scans prior 7 days.
 It uses the same deterministic classifier as startup.
 It writes ledger_reconciliation_runs.
 It quarantines orphan ledger rows.
+The orphan pass of any recovery run (startup, nightly, or a resumed earlier
+run, which keeps the window it started with) MUST read only credits with
+`ts_utc` after now minus `storage.request_log_retention_days` plus one day: an
+older credit's `request_log` rows may have been pruned, and a missing row there
+is not evidence of an orphan. (v0.6.116)
 It does not delete rows.
 For a clean range, delta_gross_credits MUST equal 0 when provider gross credits are recomputed from the same section  5.3 formula and historical config snapshot.
 Provider/operator split deltas MUST be checked separately by verifying provider_credits + operator_credits == gross_credits for each row.

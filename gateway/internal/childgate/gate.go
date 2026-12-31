@@ -1217,9 +1217,15 @@ func (ks *kindScan) buildTail(region []rune, abs []int) {
 			tail = append(tail, r)
 			tabs = append(tabs, abs[k])
 		case unicode.IsSpace(r):
-			if len(rr) == 0 || rr[len(rr)-1] != ' ' {
+			switch {
+			case len(rr) == 0 || rr[len(rr)-1] != ' ' && rr[len(rr)-1] != '\n':
 				rr = append(rr, ' ')
 				ra = append(ra, abs[k])
+				if r == '\n' {
+					rr[len(rr)-1] = '\n'
+				}
+			case r == '\n':
+				rr[len(rr)-1] = '\n'
 			}
 		default:
 			rr = append(rr, r)

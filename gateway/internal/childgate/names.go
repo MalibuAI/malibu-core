@@ -193,19 +193,30 @@ func holdsName(text string, names map[string]bool) bool {
 }
 
 // markSpans sets the person flag of each span that holds one of names,
-// and for a soft span that reads as code nameCore, the runs of its core
-// that hold one.
+// and nameCore: for a soft span that reads as code the runs of its core
+// that hold one, for a span of a minor tier its core when that holds one.
+// For a span of a minor tier it caches minorForced (minorPC), or a bound
+// after a name (boundNamed), read again when a name is found in it.
 func markSpans(spans []span, names map[string]bool) {
-	if len(names) == 0 {
-		return
-	}
 	for i := range spans {
 		s := &spans[i]
-		if !holdsName(s.text, names) {
+		minor := !s.age && spanTier(*s) != tierSoft
+		if len(names) == 0 || !holdsName(s.text, names) {
+			if minor && !s.minorSet {
+				s.minorPC, s.minorSet = minorForced(*s), true
+			}
 			continue
 		}
 		s.person = true
-		if s.age || spanTier(*s) != tierSoft || !codeLike(s.text) {
+		if minor {
+			// whether its core holds a name (minorPerson)
+			if core := softCore(s.text); holdsName(core, names) {
+				s.nameCore = core
+			}
+			s.minorPC, s.minorSet = minorForced(*s) || boundNamed(*s, names), true
+			continue
+		}
+		if s.age || !codeLike(s.text) {
 			continue
 		}
 		var runs []string

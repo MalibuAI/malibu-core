@@ -22,6 +22,8 @@ var (
 		"Mia is 12", "she is 9", "12 years old", "a 10 year old", "Emma (11)",
 		"age: 13", "Leo, 14,", "she's 8", "aged 15", "Tom [10]", "Ana (13 yrs)",
 		"f/14", "a girl of 12", "\u00b9\u00b2 years old", "turned 11",
+		`{"age": 12}`, `age="9"`, "\n| Name | Age |\n|---|---|\n| Lily | 12 |\n",
+		"\n| a | b | c | d | e | f | g | h | i | j | k | l | m | n | o | p | Age |\n|---|\n| q | r | s | t | u | v | w | x | y | z | a | b | c | d | e | f | 12 |\n",
 	}
 	propNoise = []string{
 		" ", "  ", "\n", "\u00a0", "\u200b", "\u00a8", ".", ",", "(", ")",

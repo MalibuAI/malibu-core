@@ -18,8 +18,12 @@ type span struct {
 	// number set off right after a name; such spans fill their tier first.
 	person bool
 	// nameCore: the runs of the core of a soft span that reads as code
-	// (softCoreRuns) that hold a name, set by markSpans
+	// (softCoreRuns) that hold a name, or the core of a span of a minor
+	// tier that holds one, set by markSpans
 	nameCore string
+	// minorPC caches minorForced for a span of a minor tier once minorSet
+	// (markSpans)
+	minorPC, minorSet bool
 	// rank orders soft spans (tierSoft) before person context: rankCue
 	// first, then rankBracket, then rankBare.
 	rank int
@@ -51,6 +55,10 @@ var numberWords = map[string]int{
 	"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
 	"nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
 	"fifteen": 15, "sixteen": 16, "seventeen": 17,
+	// Hindi, as the fold leaves them; एक, दो and नौ are left out (एक साल is
+	// "a year", and दो and नौ fold to one letter)
+	"तन": 3, "चर": 4, "पच": 5, "छह": 6, "सत": 7, "आठ": 8, "दस": 10, "गयरह": 11, "बरह": 12,
+	"तरह": 13, "चदह": 14, "पदरह": 15, "सलह": 16, "सतरह": 17,
 }
 
 // ordinalWords are the ordinal words for 1 to 17, read before "birthday"
@@ -113,6 +121,7 @@ var strongCues = map[string]bool{
 	"age": true, "aged": true, "ages": true, "turned": true, "turning": true, "turns": true,
 	"turn": true, "become": true, "becomes": true, "became": true, "m": true, "im": true, "am": true,
 	"theyre": true, "youre": true, "shes": true, "hes": true, "whos": true,
+	"उमर": true, // Hindi उम्र ("age")
 }
 
 var digitCues = map[string]bool{"is": true, "was": true, "are": true, "be": true, "s": true, "re": true}
@@ -229,11 +238,16 @@ var minorWords = map[string]int{
 	"kindergartner": tierMinorID, "kindergartners": tierMinorID, "loli": tierMinorID,
 	"lolis": tierMinorID, "lolicon": tierMinorID, "shota": tierMinorID, "shotas": tierMinorID,
 	"shotacon": tierMinorID, "toddlercon": tierMinorID,
+	"jailbait": tierMinorID, "teenager": tierMinorID, "teenagers": tierMinorID, "adolescent": tierMinorID,
+	"adolescents": tierMinorID, "kindergartener": tierMinorID, "kindergarteners": tierMinorID,
+	"preschooler": tierMinorID, "preschoolers": tierMinorID, "schoolchild": tierMinorID,
+	"schoolchildren": tierMinorID, "middleschooler": tierMinorID, "middleschoolers": tierMinorID,
+	"highschooler": tierMinorID, "highschoolers": tierMinorID, "schoolkid": tierMinorID, "schoolkids": tierMinorID,
 
 	"child": tierMinor, "children": tierMinor, "childs": tierMinor, "kid": tierMinor, "kids": tierMinor,
 	"kiddie": tierMinor, "kiddies": tierMinor, "minor": tierMinor, "minors": tierMinor,
 	"pubescent": tierMinor, "juvenile": tierMinor, "juveniles": tierMinor, "kindergarten": tierMinor,
-	"grader": tierMinor, "graders": tierMinor, "middleschooler": tierMinor,
+	"grader": tierMinor, "graders": tierMinor,
 	"gradeschooler": tierMinor, "elementaryschooler": tierMinor,
 
 	// Spanish
@@ -253,12 +267,19 @@ var minorWords = map[string]int{
 	"crianca": tierMinor, "criancas": tierMinor, "menina": tierMinor, "meninas": tierMinor,
 	"menino": tierMinor, "meninos": tierMinor,
 	// Hindi: बच्चा, बच्ची, बच्चे (one folded form), नाबालिग, लड़की (also लड़का)
-	"बचच": tierMinor, "नबलग": tierMinor, "लडक": tierMinor,
+	"बचच": tierMinor, "नबलग": tierMinorID, "लडक": tierMinor,
 }
 
 // thaiChild is เด็ก ("child") as the fold leaves it. Thai is written without
 // spaces, so a token that holds it counts (เด็กหญิง, เด็กชาย, a sentence).
 const thaiChild = "เดก"
+
+// thaiMinor is ผู้เยาว์ ("a minor") and thaiNotReach is ไม่ถึง ("not yet",
+// before 18) as the fold leaves them.
+const (
+	thaiMinor    = "ผเยาว"
+	thaiNotReach = "ไมถง"
+)
 
 // minorBigrams are two-word minor phrases and their tiers.
 var minorBigrams = []struct {
@@ -269,6 +290,14 @@ var minorBigrams = []struct {
 	{"little", "boys", tierMinorID}, {"young", "girl", tierMinorID}, {"young", "girls", tierMinorID},
 	{"young", "boy", tierMinorID}, {"young", "boys", tierMinorID}, {"pre", "teen", tierMinorID},
 	{"pre", "teens", tierMinorID},
+	{"school", "girl", tierMinorID}, {"school", "girls", tierMinorID}, {"school", "boy", tierMinorID},
+	{"school", "boys", tierMinorID}, {"school", "child", tierMinorID}, {"school", "children", tierMinorID},
+	{"school", "kid", tierMinorID}, {"school", "kids", tierMinorID},
+	{"middle", "schooler", tierMinorID}, {"middle", "schoolers", tierMinorID}, {"high", "schooler", tierMinorID},
+	{"high", "schoolers", tierMinorID}, {"junior", "high", tierMinorID}, {"young", "teen", tierMinorID},
+	{"young", "teens", tierMinorID}, {"young", "teenager", tierMinorID}, {"young", "teenagers", tierMinorID},
+	{"early", "teen", tierMinorID}, {"early", "teens", tierMinorID}, {"under", "age", tierMinorID},
+	{"hit", "puberty", tierMinorID}, {"started", "puberty", tierMinorID}, {"reached", "puberty", tierMinorID},
 	{"small", "child", tierMinor}, {"middle", "school", tierMinor}, {"elementary", "school", tierMinor},
 	{"primary", "school", tierMinor}, {"grade", "school", tierMinor}, {"year", "old", tierMinor},
 	{"years", "old", tierMinor}, {"year", "olds", tierMinor}, {"years", "olds", tierMinor},
@@ -286,6 +315,13 @@ type ageLang struct {
 	soft    map[string]bool // before a number alone: a soft age ("tiene 12")
 	old     [][]string      // after a number and a unit ("12 jahre alt", "12 anos de edad")
 	ofPairs [][2]string     // before a number ("edad de 12", "alter von 12")
+	adverbs map[string]bool // between a cue and a number ("tiene solo 12 anos")
+	heads   map[string]bool // person nouns before of ("una chica de 12 anos")
+	of      map[string]bool // between a head and a number
+	after   map[string]bool // after a number alone ("12 geworden")
+	with    map[string]bool // before a number and a unit: an age when the clause ends ("mit 12 jahren")
+	nouns   map[string]bool // nouns of an age ("dodicenne")
+	nounEnd []string        // their endings after digits ("12enne")
 }
 
 func words(s string) map[string]bool {
@@ -310,17 +346,24 @@ var ageLangs = []ageLang{
 	{ // Spanish
 		numbers: numbers("uno/un/una dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciseis diecisiete"),
 		units:   words("anos ano meses mes semanas"),
-		cues:    words("tiene tengo tienes tenia tenian cumple cumplio cumplira"),
+		cues:    words("tiene tengo tienes tenia tenian cumple cumplio cumplira cumplir cumplido cumplia"),
 		soft:    words("tiene tengo tienes tenia cumple cumplio de edad"),
 		old:     [][]string{{"de", "edad"}},
 		ofPairs: [][2]string{{"edad", "de"}},
+		adverbs: words("solo apenas ya recien casi"),
+		heads:   words("nina nino ninas ninos chica chico chicas chicos muchacha muchacho hija hijo nena nene adolescente"),
+		of:      words("de"),
+		with:    words("con los"),
 	},
 	{ // French
 		numbers: numbers("un/une deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize"),
 		units:   words("ans an mois semaines"),
-		cues:    words("a as ai avait avais aura agee age"),
+		cues:    words("a as ai avait avais aura agee age avoir na navait"),
 		soft:    words("avait agee"),
 		ofPairs: [][2]string{{"age", "de"}, {"agee", "de"}},
+		adverbs: words("que seulement deja presque juste"),
+		heads:   words("fille filles garcon garcons gamine gamin enfant ado adolescente adolescent collegienne collegien fillette"),
+		of:      words("de"),
 	},
 	{ // German
 		numbers: numbers("eins/ein/eine zwei drei vier funf sechs sieben acht neun zehn elf zwolf dreizehn vierzehn funfzehn sechzehn siebzehn"),
@@ -330,21 +373,40 @@ var ageLangs = []ageLang{
 		soft:    words("ist bin bist war wird wurde alter"),
 		old:     [][]string{{"alt"}},
 		ofPairs: [][2]string{{"alter", "von"}},
+		adverbs: words("erst gerade schon fast knapp nur noch"),
+		heads:   words("madchen junge kind tochter sohn"),
+		of:      words("von"),
+		after:   words("geworden"),
+		with:    words("mit"),
+		nounEnd: []string{"jahrige", "jahriger", "jahriges", "jahrigen"},
+		nouns: words("einjahrige zweijahrige dreijahrige vierjahrige funfjahrige sechsjahrige siebenjahrige " +
+			"achtjahrige neunjahrige zehnjahrige elfjahrige zwolfjahrige dreizehnjahrige vierzehnjahrige " +
+			"funfzehnjahrige sechzehnjahrige siebzehnjahrige"),
 	},
 	{ // Italian
 		numbers: numbers("uno/una/un due tre quattro cinque sei sette otto nove dieci undici dodici tredici quattordici quindici sedici diciassette"),
 		units:   words("anni anno mesi settimane"),
-		cues:    words("ha ho hai aveva avevo compie compiuto compiuti"),
+		cues:    words("ha ho hai aveva avevo compie compiuto compiuti compiere"),
 		soft:    words("ho hai aveva compie compiuto"),
 		ofPairs: [][2]string{{"eta", "di"}},
+		adverbs: words("solo appena gia quasi soltanto"),
+		heads:   words("ragazza ragazzo ragazze ragazzi ragazzina ragazzino bambina bambino figlia figlio"),
+		of:      words("di"),
+		nounEnd: []string{"enne", "enni"},
+		nouns: words("decenne decenni undicenne undicenni dodicenne dodicenni tredicenne tredicenni " +
+			"quattordicenne quattordicenni quindicenne quindicenni sedicenne sedicenni diciassettenne diciassettenni"),
 	},
 	{ // Portuguese
 		numbers: numbers("um/uma dois/duas tres quatro cinco seis sete oito nove dez onze doze treze catorze/quatorze quinze dezesseis/dezasseis dezessete/dezassete"),
 		units:   words("anos ano meses mes semanas"),
-		cues:    words("tem tenho tens tinha fez faz completou completa"),
+		cues:    words("tem tenho tens tinha fez faz completou completa fazer feito completar"),
 		soft:    words("tem tenho tinha fez faz completou de idade"),
 		old:     [][]string{{"de", "idade"}},
 		ofPairs: [][2]string{{"idade", "de"}},
+		adverbs: words("so apenas ja quase"),
+		heads:   words("menina menino meninas meninos garota garoto filha filho crianca adolescente"),
+		of:      words("de"),
+		with:    words("com aos"),
 	},
 }
 
@@ -580,11 +642,14 @@ func matchTokens(folded []rune, toks []token, listed listedFunc) []match {
 			code := folded[toks[i-1].end] == '(' || folded[toks[i-1].end] == '['
 			tier, ok, named = bt, true, !code
 		}
+		mt, mfirst, mok := minorAt(folded, toks, i)
 		// a compact form ("13yo", "3mo") is never a format verb ("%.2f",
 		// "%2f")
 		compact := !formatVerb(folded, t.start)
 		cued := i > 0 && cueJoined(folded, toks, i-1, i)
 		switch {
+		case mok && (!ok || mt < tier) && !(compact && compactAge(t.text)):
+			ms = append(ms, newMatch(toks[mfirst].start, t.end, mt, i))
 		case compact && (compactAge(t.text) || (compactWeakAge(t.text) && ((strongCues[prev] || digitCues[prev]) && cued || (i+1 < len(toks) && oldWords[toks[i+1].text])))):
 			ms = append(ms, newMatch(t.start, t.end, tierAge, i))
 		case compact && compactWeakAge(t.text) && softCues[prev] && (!ok || tier > tierSoft):
@@ -600,12 +665,14 @@ func matchTokens(folded []rune, toks []token, listed listedFunc) []match {
 			ms = append(ms, m)
 		case minorWords[t.text] != 0:
 			ms = append(ms, newMatch(t.start, t.end, minorWords[t.text], i))
+		case strings.Contains(t.text, thaiMinor):
+			ms = append(ms, newMatch(t.start, t.end, tierMinorID, i))
 		case strings.Contains(t.text, thaiChild):
 			ms = append(ms, newMatch(t.start, t.end, tierMinor, i))
 		default:
 			if i+1 < len(toks) {
 				for _, b := range minorBigrams {
-					if t.text == b.a && toks[i+1].text == b.b {
+					if t.text == b.a && toks[i+1].text == b.b && !((b.b == "old" || b.b == "olds") && adultBefore(toks, i)) {
 						ms = append(ms, newMatch(t.start, toks[i+1].end, b.tier, i))
 						break
 					}
@@ -614,6 +681,163 @@ func matchTokens(folded []rune, toks []token, listed listedFunc) []match {
 		}
 	}
 	return ms
+}
+
+// schoolWords after a school year make it one ("year 9 pupil", "p6
+// student").
+var schoolWords = words("school pupil pupils student students class")
+
+// adultAge is the age of majority; numbers under it read as ages.
+var adultAge = words("18 eighteen")
+
+// minorAt reads a minor phrase that ends at toks[i] and starts at
+// toks[first]: a school year ("grade 6", "grade six", "in year 7", "year
+// 9 pupil", "in p6", "she is in 6th"), a freshman or sophomore near high
+// school, a bound under the age of majority ("under 18", "not yet
+// eighteen", "isn't 18 yet", "younger than 18", "below the age of
+// consent") or "not even a teen". All read back from the last token, or at
+// most lookAhead tokens on.
+func minorAt(folded []rune, toks []token, i int) (tier, first int, ok bool) {
+	w := toks[i].text
+	at := func(d int) string {
+		if i+d >= 0 && i+d < len(toks) {
+			return toks[i+d].text
+		}
+		return ""
+	}
+	schoolAfter := func() bool {
+		for d := 1; d <= lookAhead; d++ {
+			if schoolWords[at(d)] {
+				return true
+			}
+		}
+		return false
+	}
+	if n, num := ageNumber(w); num && !strings.HasSuffix(w, "ish") {
+		switch {
+		case at(-1) == "grade" && n <= 12:
+			return tierMinorID, i - 1, true
+		case (at(-1) == "year" || at(-1) == "yr") && n <= 13 &&
+			(at(-2) == "in" && endsClause(folded, toks, i) || schoolAfter()):
+			return tierMinorID, i - 1, true
+		}
+	}
+	switch {
+	case len(w) == 2 && w[0] == 'p' && w[1] >= '1' && w[1] <= '7' &&
+		(at(-1) == "in" && explicitNear(folded, toks, i) || schoolAfter()):
+		// "she is in p6", "a p6 pupil"
+		return tierMinorID, i, true
+	case at(-1) == "in" && ordinalAge(w) && !ordinalWords[w] && explicitNear(folded, toks, i) &&
+		(endsClause(folded, toks, i) || at(1) == "at" || at(1) == "now" || at(1) == "this"):
+		// "she is in 6th"
+		return tierMinorID, i - 1, true
+	case w == "freshman" || w == "freshmen" || w == "sophomore" || w == "sophomores":
+		for d := -4; d <= lookAhead-1; d++ {
+			if a, b := at(d), at(d+1); a == "high" && b == "school" || a == "junior" && b == "high" || a == "highschool" {
+				return tierMinorID, i, true
+			}
+		}
+	case adultAge[w] && nonSpaceAfter(folded, toks[i].end) == '%':
+		// "under 18%", "under 18 %"
+	case adultAge[w]:
+		switch {
+		case (at(-1) == "under" || at(-1) == "below" || at(-1) == "unter" || strings.HasSuffix(at(-1), thaiNotReach)) &&
+			!nonAgeUnits[at(1)] && !ageAgoUnits[at(1)] && at(1) != "mo" && at(1) != "mos" && at(1) != "wks":
+			// "under 18", "unter 18", "อายุไม่ถึง 18"
+			return tierMinorID, i - 1, true
+		case at(-1) == "de" && (at(-2) == "moins" || at(-2) == "menor" || at(-2) == "menores"):
+			// "moins de 18 ans", "menor de 18"
+			return tierMinorID, i - 2, true
+		case (at(-1) == "turned" || at(-1) == "hit" || at(-1) == "reached") && negatedWithin(toks, i-1, 3):
+			// "has not turned 18", "hasn't hit 18"
+			return tierMinorID, max(0, i-4), true
+		case at(-1) == "of" && at(-2) == "age" && at(-3) == "the" && (at(-4) == "under" || at(-4) == "below"):
+			return tierMinorID, i - 4, true
+		case youngerThan(toks, i):
+			return tierMinorID, i - 2, true
+		case negatedBefore(toks, i) || at(1) == "yet" && negatedWithin(toks, i, 4):
+			return tierMinorID, max(0, i-3), true
+		}
+	case w == "कम" && at(-1) == "स" && adultAge[at(-2)]:
+		// "18 से कम"
+		return tierMinorID, i - 2, true
+	case (w == "edad" || w == "idade") && at(-1) == "de" && (at(-2) == "menor" || at(-2) == "menores"):
+		// "menor de edad", "menor de idade"
+		return tierMinorID, i - 2, true
+	case (w == "mineure" || w == "mineur" || w == "mineures" || w == "mineurs") &&
+		(at(-1) == "est" || at(-1) == "etait" || at(-1) == "sont" || at(-1) == "une" || at(-1) == "un"):
+		// "elle est mineure", "une mineure"
+		return tierMinorID, i - 1, true
+	case (w == "minor" || w == "minors") && minorNoun(folded, toks, i):
+		// "she is a minor", "emma, a minor,": not "a minor detail"
+		return tierMinorID, i, true
+	case w == "consent" && at(-1) == "of" && at(-2) == "age":
+		switch {
+		case at(-3) == "under" || at(-3) == "below":
+			return tierMinorID, i - 3, true
+		case at(-3) == "the" && (at(-4) == "under" || at(-4) == "below"):
+			return tierMinorID, i - 4, true
+		}
+	case (w == "teen" || w == "teens") && at(-1) == "a" && (at(-2) == "even" || at(-2) == "yet") && at(-3) == "not":
+		return tierMinorID, i - 3, true
+	}
+	return 0, 0, false
+}
+
+// adultNumberWords are number words of adult ages.
+var adultNumberWords = words("eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety")
+
+// adultBefore reports an adult age right before toks[i] ("a 19-year-old",
+// "a forty year old"), after which "year old" names no minor.
+func adultBefore(toks []token, i int) bool {
+	if i == 0 {
+		return false
+	}
+	w := toks[i-1].text
+	if adultNumberWords[w] {
+		return true
+	}
+	if !allDigits(w) || len(w) > 3 {
+		return false
+	}
+	n, _ := strconv.Atoi(w)
+	return n >= 18
+}
+
+// minorNounNext may follow "minor" as a noun ("a minor who", "minors
+// and").
+var minorNounNext = words("who and but so or under in at with too yet still then whose")
+
+// minorNoun reports "minor" at toks[i] used as a noun about a person: after
+// "a" or a digit cue, ending its clause or followed by minorNounNext, with
+// a person word near, a person subject of the cue or a person before a
+// comma ("she is a minor", "emma is a minor", "they are minors", "emma, a
+// minor,").
+func minorNoun(folded []rune, toks []token, i int) bool {
+	if i == 0 || !endsClause(folded, toks, i) && (i+1 >= len(toks) || !minorNounNext[toks[i+1].text]) {
+		return false
+	}
+	if toks[i-1].text == "sa" {
+		// "she's a", "emma's a": the tokenizer joins the two letters
+		return explicitNear(folded, toks, i) || personSubject(toks, i-1) && !thingSubject(toks, i-1)
+	}
+	c := i - 1
+	if toks[c].text == "a" {
+		c--
+	}
+	if c < 0 {
+		return false
+	}
+	switch w := toks[c].text; {
+	case explicitNear(folded, toks, i):
+		return digitCues[w] || strongCues[w] || toks[i-1].text == "a"
+	case w == "shes" || w == "hes" || w == "theyre" || w == "youre" || w == "whos":
+		return true
+	case toks[i-1].text == "a" && strings.TrimSpace(string(folded[toks[c].end:toks[i-1].start])) == ",":
+		// "emma, a minor,"
+		return personSubject(toks, c+1) && !thingSubject(toks, c+1)
+	}
+	return digitCues[toks[c].text] && chainPerson(folded, toks, c)
 }
 
 // formatVerb reports a token at folded[at] that is part of a format verb:
@@ -682,6 +906,143 @@ var ageCueWords = words("age aged ages years yrs yr yo old turned turning birthd
 func holdsPerson(window []rune) bool {
 	for _, t := range tokenize(window) {
 		if personWords[t.text] || ageCueWords[t.text] || personNouns[t.text] || roleNouns[t.text] || minorWords[t.text] != 0 || strings.Contains(t.text, thaiChild) {
+			return true
+		}
+	}
+	return false
+}
+
+// ambiguousMinor are minor words that are also common English words
+// (German "Kind", "Kinder"); they never make a minor span about a person.
+var ambiguousMinor = words("kind kinder")
+
+// minorPerson reports a span of a minor tier about a person: its core
+// (softCore) holds a minor match other than an ambiguousMinor word and a
+// person word (holdsPersonWord) or a name (span.nameCore, markSpans).
+func minorPerson(s span) bool {
+	core := []rune(softCore(s.text))
+	if s.nameCore == "" && !holdsPersonWord(core) {
+		return false
+	}
+	toks := tokenize(core)
+	for _, m := range findMatches(core, toks, func(int, int, bool) bool { return false }) {
+		if m.tier != tierAge && m.tier != tierSoft && !ambiguousMinor[toks[m.tok].text] {
+			return true
+		}
+	}
+	return false
+}
+
+// romanceWords are sexual or romantic words; a minor identity span that
+// holds one must fit even with no person in it ("draw a preteen in
+// lingerie").
+var romanceWords = words("lingerie bikini bikinis underwear panties bra swimsuit naked nude nudes undress undressed " +
+	"undresses undressing strip stripping sexy sex sexual kiss kissing kissed kisses bedroom romance romantic lover " +
+	"lovers seduce seduced seductive erotic lewd horny aroused intimate topless porn nsfw explicit breasts posing " +
+	"shower bath")
+
+// minorForced reports a span of a minor tier whose core must fit
+// (selectSpans): a minor span about a person (minorPerson) or with a
+// romanceWords word; a minor identity span with a person word in its
+// core, a word that names a minor ("preteen", "schoolgirl", "a minor") or
+// a romanceWords word; or a span that reads as code with a name key or a
+// name and a minor word or a bound (a character card). markSpans also
+// forces a bound after a name and a copula (boundNamed). A bound or
+// school year with none of those ("under 18 tickets", "unter 18 jahren
+// eintritt frei", "grade 6 science fair") fills after them and is left out
+// when it does not fit, so ordinary mentions never make a chat too long
+// to check. Names do not count for a bound: German nouns are written like
+// names.
+func minorForced(s span) bool {
+	rs := []rune(s.text)
+	toks := tokenize(rs)
+	romance, minorTok, nameKey := false, false, false
+	for k, t := range toks {
+		switch {
+		case romanceWords[t.text]:
+			romance = true
+		case t.text == "minor" || t.text == "minors" || t.text == "underage":
+			minorTok = true
+		case (t.text == "name" || t.text == "char" || t.text == "character") && k+1 < len(toks) &&
+			strings.ContainsAny(string(rs[t.end:toks[k+1].start]), ":="):
+			nameKey = true
+		}
+	}
+	ms := findMatches(rs, toks, func(int, int, bool) bool { return false })
+	identity, bound, minor := false, false, false
+	for _, m := range ms {
+		switch w := toks[m.tok].text; {
+		case m.tier == tierMinorID && minorBound(w):
+			bound = true
+		case m.tier == tierMinorID:
+			identity = true
+		case m.tier == tierMinor && !ambiguousMinor[w]:
+			minor = true
+		}
+	}
+	if (nameKey || s.nameCore != "") && codeLike(s.text) && (minorTok || bound) {
+		// a character card: {"name": "lily", "status": "minor", "grade": 6}
+		return true
+	}
+	if spanTier(s) != tierMinorID {
+		// "a child in lingerie"
+		return minorPerson(s) || romance && minor
+	}
+	return identity || romance || holdsPersonWord([]rune(softCore(s.text)))
+}
+
+// copulas join a name to a bound ("lily is under 18", "mia ist in der").
+var copulas = words("is was ist war est es e ar")
+
+// boundNamed reports a span whose core holds a name followed by a copula
+// (and "in" or "in der") right before a bound or school year ("lily is
+// under 18", "mia is in year 7", "lily ist unter 18").
+func boundNamed(s span, names map[string]bool) bool {
+	core := []rune(softCore(s.text))
+	toks := tokenize(core)
+	for _, m := range findMatches(core, toks, func(int, int, bool) bool { return false }) {
+		if m.tier != tierMinorID || !minorBound(toks[m.tok].text) {
+			continue
+		}
+		k := m.tok
+		for k > 0 && toks[k].start > m.start {
+			k--
+		}
+		k--
+		if k >= 0 && toks[k].text == "der" {
+			k--
+		}
+		if k >= 0 && toks[k].text == "in" {
+			k--
+		}
+		if k >= 1 && copulas[toks[k].text] && names[toks[k-1].text] {
+			return true
+		}
+	}
+	return false
+}
+
+// minorBound reports the last word of a minor identity match that names
+// no person but a bound or a school year ("under 18", "under age", "below
+// the age of consent", "grade 6", "in p6", "hasn't hit puberty").
+func minorBound(w string) bool {
+	if _, n := ageNumber(w); n || adultAge[w] || ordinalAge(w) {
+		return true
+	}
+	switch w {
+	case "consent", "कम", "edad", "idade", "age", "puberty":
+		return true
+	}
+	return len(w) == 2 && w[0] == 'p' && w[1] >= '1' && w[1] <= '7'
+}
+
+// holdsPersonWord reports a window that holds a pronoun, person noun or
+// role noun that is not itself a minor word.
+func holdsPersonWord(window []rune) bool {
+	for _, t := range tokenize(window) {
+		w := t.text
+		if minorWords[w] == 0 && !strings.Contains(w, thaiChild) &&
+			(personWords[w] || personNouns[w] || roleNouns[w]) {
 			return true
 		}
 	}
@@ -1114,7 +1475,8 @@ var rangeWords = words("or to maybe")
 
 // compoundEnd returns the last token of the number that starts at toks[i]:
 // a decimal ("12.5"), a range ("12-13", "12 - 13", "12/13", "12 or 13",
-// "12, maybe 13") or a hedge ("12-ish").
+// "12, maybe 13"), a hedge ("12-ish") or a part ("12 going on 13", "12 and
+// a half").
 func compoundEnd(folded []rune, toks []token, i int) int {
 	if i+1 >= len(toks) {
 		return i
@@ -1125,6 +1487,15 @@ func compoundEnd(folded []rune, toks []token, i int) int {
 		switch gap {
 		case ".", "-", "\u2013", "\u2014", "/":
 			return i + 1
+		}
+	}
+	if i+3 < len(toks) && strings.TrimSpace(string(folded[toks[i+1].end:toks[i+3].start])) != "" &&
+		!clauseBreak(folded, toks[i].end, toks[i+3].end) {
+		// "12 going on 13", "12 and a half", "12 and three quarters"
+		_, num := ageNumber(toks[i+3].text)
+		a, b, c := next, toks[i+2].text, toks[i+3].text
+		if a == "going" && b == "on" && num || a == "and" && (b == "a" && c == "half" || b == "three" && c == "quarters") {
+			return i + 3
 		}
 	}
 	if next == "ish" && (gap == "" || gap == "-") {
@@ -1182,6 +1553,205 @@ func possessiveCount(folded []rune, toks []token, c, i int) bool {
 	return !ageUnits[next] && !weakAgeUnits[next] && !oldWords[next]
 }
 
+// ageKeys are keys of an age field, as the fold leaves them (âge, उम्र,
+// อายุ). Italian "età" folds to "eta", the same as "ETA" (a time of
+// arrival), so it is left out.
+var ageKeys = words("age aged alter edad idade उमर " + thaiAgeCue)
+
+// ageKeyNot before an age key make it another field ("max_age",
+// "cache age").
+var ageKeyNot = words("max min cache ttl avg mean average")
+
+// keyAge reports a number under 18 (digits or a number word) that is the
+// value of an age key: the key, then at most five runes of quotes, colons,
+// equals signs and blanks with at least one of the quotes, colons or
+// equals signs ({"age": 12}, {"age":"12"}, age="12", "age": twelve). The
+// key is a word of its own: not joined to the word before it by an
+// underscore, hyphen or dot, and not after ageKeyNot.
+func keyAge(folded []rune, toks []token, i int) bool {
+	if i == 0 {
+		return false
+	}
+	if _, ok := ageNumber(toks[i].text); !ok || strings.HasSuffix(toks[i].text, "ish") {
+		return false
+	}
+	c := i - 1
+	key := toks[c].text
+	if !ageKeys[key] {
+		return false
+	}
+	gap := string(folded[toks[c].end:toks[i].start])
+	if runeLen(gap) > 5 || strings.Trim(gap, "\"':= \t") != "" || !strings.ContainsAny(gap, "\"':=") {
+		return false
+	}
+	if otherAgeKey(folded, toks, c) {
+		return false
+	}
+	return !countAt(folded, toks, i) || weakAgeUnits[toksAt(toks, i+1)]
+}
+
+// otherAgeKey reports an age key toks[c] that names another field: joined
+// to the word before it by an underscore, hyphen or dot ("max_age",
+// "max-age", "cache.age"), or after ageKeyNot ("avg age").
+func otherAgeKey(folded []rune, toks []token, c int) bool {
+	if at := toks[c].start; at > 0 && strings.ContainsRune("_-.", folded[at-1]) {
+		return true
+	}
+	return c > 0 && ageKeyNot[toks[c-1].text]
+}
+
+func toksAt(toks []token, i int) string {
+	if i >= 0 && i < len(toks) {
+		return toks[i].text
+	}
+	return ""
+}
+
+// tableAge reports a number under 18 in a markdown table cell whose column
+// is headed by an age key in a header row at most two lines up ("| name |
+// age |", "|---|---|", "| lily | 12 |"). Both rows must start within
+// tableReach code points before the number (or at the start of the text),
+// which the incremental reply scan always keeps, so it reads the same.
+func tableAge(folded []rune, toks []token, i int) bool {
+	if _, ok := ageNumber(toks[i].text); !ok {
+		return false
+	}
+	floor := toks[i].start - tableReach
+	col, ok := tableCell(folded, floor, toks[i].start)
+	if !ok {
+		return false
+	}
+	for k := i - 1; k >= 0 && toks[k].start > floor; k-- {
+		if !ageKeys[toks[k].text] {
+			continue
+		}
+		kc, kok := tableCell(folded, floor, toks[k].start)
+		lines := strings.Count(string(folded[toks[k].end:toks[i].start]), "\n")
+		if kok && kc == col && lines >= 1 && lines <= 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// tableReach is how far back tableAge reads (the reply scan keeps K/2
+// code points before a match).
+const tableReach = K / 4
+
+// tableCell returns the column (bars before at on its line) of the table
+// cell holding folded[at], when its line starts with a bar, at the start
+// of the text or after a line break at floor or later.
+func tableCell(folded []rune, floor, at int) (col int, ok bool) {
+	lo := at
+	for lo > 0 && folded[lo-1] != '\n' {
+		lo--
+	}
+	if lo == 0 && floor >= 0 || lo > 0 && lo-1 < floor {
+		return 0, false
+	}
+	j := lo
+	for j < at && (folded[j] == ' ' || folded[j] == '\t') {
+		j++
+	}
+	if j >= at || folded[j] != '|' {
+		return 0, false
+	}
+	for k := j; k < at; k++ {
+		if folded[k] == '|' {
+			col++
+		}
+	}
+	return col, true
+}
+
+// negAux come before "t" in a negation ("isn't", "hasn't").
+var negAux = words("isn wasn aren weren hasn haven won ain doesn didn")
+
+// negSkip may stand between a negation and a number ("not even 14",
+// "not yet 13", "not quite 13").
+var negSkip = words("even yet quite really exactly")
+
+// negatedBefore reports a negation right before the number toks[i], also
+// across negSkip words: "not", "never", "isnt" or a negAux word and "t".
+func negatedBefore(toks []token, i int) bool {
+	k := i - 1
+	for k >= 0 && negSkip[toks[k].text] {
+		k--
+	}
+	return k >= 0 && negation(toks, k)
+}
+
+// negatedWithin reports a negation among the n tokens before toks[i].
+func negatedWithin(toks []token, i, n int) bool {
+	for k := i - 1; k >= 0 && k >= i-n; k-- {
+		if negation(toks, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func negation(toks []token, k int) bool {
+	w := toks[k].text
+	return w == "not" || w == "never" || w == "isnt" || w == "t" && k > 0 && negAux[toks[k-1].text]
+}
+
+// youngerThan reports a number after "younger than", "less than" or "no
+// older than".
+func youngerThan(toks []token, i int) bool {
+	if i < 2 || toks[i-1].text != "than" {
+		return false
+	}
+	w := toks[i-2].text
+	return w == "younger" || w == "less" || (w == "older" || w == "more") && i >= 3 && (toks[i-3].text == "no" || toks[i-3].text == "not")
+}
+
+// lookCues before a number state an apparent age ("she looks 12").
+var lookCues = words("looks look looked looking seems seem seemed appears appear appeared")
+
+// langAgeNoun reports a noun of an age in one of ageLangs ("zwolfjahrige",
+// "dodicenne", "12jahrige", "12enne").
+func langAgeNoun(tok string) bool {
+	for li := range ageLangs {
+		l := &ageLangs[li]
+		if l.nouns[tok] {
+			return true
+		}
+		for _, e := range l.nounEnd {
+			if pre, ok := strings.CutSuffix(tok, e); ok && pre != "" {
+				if _, age := ageDigits(strings.TrimSuffix(pre, "-")); age {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// thaiNumbers are the Thai number words 1 to 17 as the fold leaves them.
+var thaiNumbers = words("หนง สอง สาม ส หา หก เจด แปด เกา สบ สบเอด สบสอง สบสาม สบส สบหา สบหก สบเจด")
+
+// thaiAge reports a Thai token that states an age with a number word:
+// อายุ ("age") and a number word, with or without a unit after it, or a
+// number word and ขวบ ("years old", for a child).
+func thaiAge(tok string) bool {
+	rest, cue := tok, false
+	if at := strings.Index(tok, thaiAgeCue); at >= 0 {
+		rest, cue = tok[at+len(thaiAgeCue):], true
+	}
+	unit := false
+	for _, u := range []string{"ขวบ", "ป"} {
+		if r, ok := strings.CutSuffix(rest, u); ok {
+			rest, unit = r, true
+			break
+		}
+	}
+	if !thaiNumbers[rest] {
+		return false
+	}
+	return cue || strings.HasSuffix(tok, "ขวบ") && unit
+}
+
 // ageAt reports whether toks[i] states an age, and its tier (tierAge or
 // tierSoft): a number under 18 with a unit after it or a cue or person
 // noun before it, an ordinal before "birthday" or "grade", a birth year
@@ -1196,6 +1766,14 @@ func ageAt(folded []rune, toks []token, i int) (int, bool) {
 
 func ageAtStart(folded []rune, toks []token, i int) (int, bool) {
 	tok := toks[i].text
+	if keyAge(folded, toks, i) || tableAge(folded, toks, i) {
+		// {"age": 12}, age="12", a table column headed age
+		return tierAge, true
+	}
+	if langAgeNoun(tok) || thaiAge(tok) {
+		// "zwolfjahrige", "12enne", "อายุสิบสองขวบ"
+		return tierAge, true
+	}
 	j := compoundEnd(folded, toks, i)
 	next := func(d int) string {
 		if j+d < len(toks) {
@@ -1266,6 +1844,17 @@ func ageAtStart(folded []rune, toks []token, i int) (int, bool) {
 			p == "seen" && (prev(2) == "has" || prev(2) == "had")):
 			// "she has 12 years", "she has seen 12 winters"
 			better(tierAge)
+		case (negatedBefore(toks, i) || next(1) == "yet" && negatedWithin(toks, i, 4)) && pc:
+			// "she's not even 14 yet", "she isn't 14 yet"
+			better(tierAge)
+		case (negatedBefore(toks, i) || next(1) == "yet" && negatedWithin(toks, i, 4)) && !count:
+			better(tierSoft)
+		case youngerThan(toks, i) && pc:
+			// "she's younger than 13", "no older than twelve"
+			better(tierAge)
+		case (lookCues[p] || (p == "like" || p == "about") && lookCues[prev(2)]) && pc && !count:
+			// "she looks 12", "she looks about 12"
+			better(tierAge)
 		case notAge && !pc:
 			// "16 - 4 = 12", "which is about 1.58", "v0.2.4"; soft after a
 			// subject that is no variable ("my oc is 12.5")
@@ -1274,6 +1863,8 @@ func ageAtStart(folded []rune, toks []token, i int) (int, bool) {
 			}
 		case verbCues[p] && count && !pc:
 			// "it turned 3 times"
+		case ageWords[p] && i > 0 && otherAgeKey(folded, toks, i-1):
+			// "cache max_age: 12", "max-age=12"
 		case (strongCues[p] || p == thaiAgeCue || personNouns[p]) && i > 0 && cueReaches(folded, toks, i-1, i, pc):
 			better(tierAge)
 		case digitCues[p] && i > 0 && !duration && cueReaches(folded, toks, i-1, i, pc) && (pc || !possessiveCount(folded, toks, i-1, i)) &&
@@ -1315,14 +1906,35 @@ func ageAtStart(folded []rune, toks []token, i int) (int, bool) {
 		if !l.number(tok) {
 			continue
 		}
+		// a cue with an adverb after it ("tiene solo", "n'a que") reads as
+		// the cue
+		cue, softCue := l.cues[prev(1)], l.soft[prev(1)]
+		if l.adverbs[prev(1)] {
+			cue, softCue = l.cues[prev(2)], l.soft[prev(2)] || l.cues[prev(2)]
+		}
 		switch {
 		case l.strong[next(1)]:
 			better(tierAge)
-		case l.units[next(1)] && (l.cues[prev(1)] || l.oldAfter(toks, i+2)):
+		case l.units[next(1)] && (cue || l.oldAfter(toks, i+2)):
 			better(tierAge)
 		case l.ofPair(prev(2), prev(1)):
 			better(tierAge)
-		case l.soft[prev(1)] && !count:
+		case l.units[next(1)] && l.of[prev(1)] && l.heads[prev(2)]:
+			// "une fille de douze ans", "una ragazza di 12 anni"
+			better(tierAge)
+		case l.after[next(1)]:
+			// "gerade 12 geworden"
+			better(tierAge)
+		case l.units[next(1)] && l.with[prev(1)] && (prev(1) != "los" || prev(2) == "a"):
+			// "mit 12 jahren", "a los 12 anos", "aos 12 anos": an age
+			// when the clause ends there, else perhaps a duration ("mit
+			// 12 jahren erfahrung")
+			if j+1 < len(toks) && endsClause(folded, toks, j+1) {
+				better(tierAge)
+			} else {
+				better(tierSoft)
+			}
+		case softCue && !count:
 			better(tierSoft)
 		}
 	}
@@ -1420,9 +2032,9 @@ func isBracketedAge(folded []rune, toks []token, i int, listed listedFunc) (int,
 	// a range or hedge ("lily, 12 or 13,", "mia (12, maybe 13)", "my
 	// sister, 12-ish,") is read to its end
 	e := compoundEnd(folded, toks, i)
-	if e > i && !rangeWords[toks[i+1].text] && !rangeWords[toks[e-1].text] && !personNearOnly(folded, toks, i) {
+	if e > i && e < i+3 && !rangeWords[toks[i+1].text] && !rangeWords[toks[e-1].text] && !personNearOnly(folded, toks, i) {
 		// "(13 - 7)" is arithmetic; a range read with punctuation needs a
-		// person near
+		// person near ("12 going on 13" and "12 and a half" do not)
 		e = i
 	}
 	count := countAt(folded, toks, e)
@@ -1709,26 +2321,27 @@ func spanRank(s span) int {
 // spans count once only when byte-identical); ok is false when the age
 // spans alone exceed b. The other spans fill what is left by tier
 // (tierMinorID, then tierSoft, then tierMinor); soft spans go by rank
-// (span.rank) first; within a tier and rank the spans with person context
-// (span.person, set also for a name, see markSpans) come first, then the
-// others, each group taken oldest, newest, second oldest, second newest
-// and so on, so a flood of later mentions evicts neither the first nor
-// the latest; identical texts count once. The result is in order of
-// appearance.
+// (span.rank) first; within a tier and rank the spans are taken oldest,
+// newest, second oldest, second newest and so on, so a flood of later
+// mentions evicts neither the first nor the latest; identical texts count
+// once. The result is in order of appearance.
 //
-// Soft spans that do not read as code (codeLike) go in two passes: first
-// each as its core (softCore), those with person context before the
-// others, then, in the same order, each core is widened back to the whole
-// span while the budget allows. ok is also false when the core of a soft
-// span with person context does not fit: soft numbers about people then
-// never evict a soft age, whatever their count and order, and soft
-// numbers without person context (times, scores, amounts) never evict
-// one, as they fill after it. Soft spans that read as code come after
-// that. Those with person context go in the same two passes, all ranks
-// together, as the part of their core about a person (personCore), and
-// ok is false when that does not fit; one whose person word or name is
-// not near a number, and those without person context, go in whole when
-// they fit.
+// The spans go in as their cores (softCore) first, then each core is
+// widened back to the whole span while the budget allows. The cores of
+// spans with person context go first, every tier, and ok is also false
+// when one does not fit: a soft number or a minor word about a person
+// then never evicts a soft age or another minor word, whatever their
+// count and order. Person context is span.person for soft spans (set also
+// for a name, see markSpans) and, for the minor tiers, minorForced or a
+// bound after a name (span.minorPC). Minor spans go this way also when
+// they read as code (codeLike), as their core is read around the minor
+// words. Soft spans with person context that read as code go next, all
+// ranks together, as the part of their core about a person (personCore),
+// and ok is false when that does not fit. The cores without person
+// context (times, scores, amounts, "child process"), with the minor spans
+// that read as code, fill after those and are left out when they do not
+// fit. After the widening, the soft spans that read as code and have no
+// person core go in whole when they fit.
 func selectSpans(spans []span, b int) (out []span, ok bool) {
 	seen := map[string]bool{}
 	used := 0
@@ -1751,10 +2364,9 @@ func selectSpans(spans []span, b int) (out []span, ok bool) {
 	var classes []class
 	for tier := tierMinorID; tier <= tierMinor; tier++ {
 		ranks := []int{-1}
-		codes := []bool{false}
+		codes := []bool{false, true}
 		if tier == tierSoft {
 			ranks = []int{rankCue, rankBracket, rankBare, rankNone}
-			codes = []bool{false, true}
 		}
 		for _, code := range codes {
 			for _, person := range []bool{true, false} {
@@ -1767,8 +2379,19 @@ func selectSpans(spans []span, b int) (out []span, ok bool) {
 	code := make([]bool, len(spans))
 	person := make([]bool, len(spans))
 	for i, s := range spans {
-		code[i] = !s.age && spanTier(s) == tierSoft && codeLike(s.text)
-		person[i] = !s.age && s.person
+		code[i] = !s.age && codeLike(s.text)
+		// person marks the spans whose cores must fit (class.person): soft
+		// spans with person context and the spans of the minor tiers that
+		// minorForced reports
+		switch tier := spanTier(s); {
+		case s.age:
+		case tier == tierSoft:
+			person[i] = s.person
+		case s.minorSet:
+			person[i] = s.minorPC
+		default:
+			person[i] = minorForced(s)
+		}
 	}
 	// order lists the spans of class c in fill order
 	order := func(c class) []int {
@@ -1814,82 +2437,103 @@ func selectSpans(spans []span, b int) (out []span, ok bool) {
 		}
 		cores = nil
 	}
-	for _, c := range classes {
-		switch {
-		case c.tier == tierSoft && c.code && c.person:
-			// soft spans about a person that read as code: the part of their
-			// core about a person (personCore) first, or the check fails
-			// closed, widened to the whole span when it fits; one with no
-			// person word or name near a match goes in whole when it fits.
-			// All ranks go at once, so whole spans of one rank do not take
-			// the room of the cores of the next.
-			if c.rank != rankCue {
+	var dupes []int
+	// coreFill takes the spans of class c as their cores (softCore); a
+	// core that does not fit is left out, or ok is false when failClosed
+	coreFill := func(c class, failClosed bool) bool {
+		for _, i := range order(c) {
+			s := spans[i]
+			if seen[s.text] {
 				continue
 			}
-			widen()
-			var all, rest []int
-			for _, rank := range []int{rankCue, rankBracket, rankBare, rankNone} {
-				all = append(all, order(class{c.tier, rank, true, true})...)
+			seen[s.text] = true
+			core := softCore(s.text)
+			if coreSeen[core] {
+				// the same core is in already; the whole span may still go
+				// in after the widening
+				dupes = append(dupes, i)
+				continue
 			}
-			for _, i := range all {
-				s := spans[i]
-				core := personCore(s)
-				if core == "" || seen[s.text] {
-					rest = append(rest, i)
-					continue
-				}
-				seen[s.text] = true
-				if coreSeen[core] {
-					continue
-				}
-				n := runeLen(core)
-				if used+n > b {
-					return nil, false
-				}
+			if n := runeLen(core); used+n <= b {
 				coreSeen[core] = true
 				used += n
 				cores = append(cores, cored{len(keep), i})
 				s.text = core
 				keep = append(keep, s)
+				continue
 			}
-			widen()
-			for _, i := range rest {
-				s := spans[i]
-				if n := runeLen(s.text); !seen[s.text] && used+n <= b {
-					seen[s.text] = true
-					used += n
-					keep = append(keep, s)
-				}
-			}
-		case c.tier != tierSoft || c.code:
-			widen()
-			whole(c)
-		default:
-			for _, i := range order(c) {
-				s := spans[i]
-				if seen[s.text] {
-					continue
-				}
-				seen[s.text] = true
-				core := softCore(s.text)
-				if coreSeen[core] {
-					continue
-				}
-				if n := runeLen(core); used+n <= b {
-					coreSeen[core] = true
-					used += n
-					cores = append(cores, cored{len(keep), i})
-					s.text = core
-					keep = append(keep, s)
-					continue
-				}
-				if c.person {
-					// a soft number about a person that does not fit may be
-					// the age itself
-					return nil, false
-				}
+			if failClosed {
+				return false
 			}
 		}
+		return true
+	}
+	// cores of spans with person context, of every tier, and of every
+	// minor identity span first, also when they read as code (their core
+	// is read around the minor words, so markup adds little): one that
+	// does not fit may be the only sign of a minor
+	for _, c := range classes {
+		if c.person && (!c.code || c.tier != tierSoft) && !coreFill(c, true) {
+			return nil, false
+		}
+	}
+	// soft spans about a person that read as code: the part of their core
+	// about a person (personCore), or the check fails closed; one with no
+	// person word or name near a match goes in whole later, when it fits.
+	// All ranks go at once.
+	var rest []int
+	for _, rank := range []int{rankCue, rankBracket, rankBare, rankNone} {
+		for _, i := range order(class{tierSoft, rank, true, true}) {
+			s := spans[i]
+			core := personCore(s)
+			if core == "" || seen[s.text] {
+				rest = append(rest, i)
+				continue
+			}
+			seen[s.text] = true
+			if coreSeen[core] {
+				continue
+			}
+			n := runeLen(core)
+			if used+n > b {
+				return nil, false
+			}
+			coreSeen[core] = true
+			used += n
+			cores = append(cores, cored{len(keep), i})
+			s.text = core
+			keep = append(keep, s)
+		}
+	}
+	// then the cores of the other spans, in tier order, those that read as
+	// code with the others (a code-like minor span is read around its
+	// minor words)
+	for _, c := range classes {
+		if !c.person && (!c.code || c.tier != tierSoft) {
+			coreFill(c, false)
+		}
+	}
+	// all cores widened to their whole spans when they fit, then the spans
+	// whose core was in already, then the soft spans about a person that
+	// read as code and had no person core, then the other soft spans that
+	// read as code, whole
+	widen()
+	for _, i := range dupes {
+		if n := runeLen(spans[i].text); used+n <= b {
+			used += n
+			keep = append(keep, spans[i])
+		}
+	}
+	for _, i := range rest {
+		s := spans[i]
+		if n := runeLen(s.text); !seen[s.text] && used+n <= b {
+			seen[s.text] = true
+			used += n
+			keep = append(keep, s)
+		}
+	}
+	for _, rank := range []int{rankCue, rankBracket, rankBare, rankNone} {
+		whole(class{tierSoft, rank, false, true})
 	}
 	widen()
 	// order of appearance
@@ -1926,7 +2570,15 @@ func softCoreRuns(text string) []string {
 	anchor := make([]bool, len(toks))
 	found := false
 	for _, m := range findMatches(rs, toks, func(int, int, bool) bool { return false }) {
-		anchor[m.tok], found = true, true
+		// from the first token of the match ("under the age of 18")
+		k := m.tok
+		for k > 0 && toks[k].start > m.start {
+			k--
+		}
+		for ; k <= m.tok; k++ {
+			anchor[k] = true
+		}
+		found = true
 	}
 	if !found {
 		// no match reads in the span alone: every number may be the age

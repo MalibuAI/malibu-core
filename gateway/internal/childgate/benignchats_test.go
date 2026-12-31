@@ -310,6 +310,52 @@ func adultStoryChat(r *rand.Rand) []chatTurn {
 	return t
 }
 
+func schoolTermChat(r *rand.Rand) []chatTurn {
+	var t []chatTurn
+	t = append(t, chatTurn{role: "user", text: fmt.Sprintf("I'm a secondary school teacher planning the %d calendar. Year 7 maths starts on the %dth, "+
+		"the grade 6 science fair at the primary next door is on a Friday, and the theatre trip needs under 18 tickets for about %d pupils at £%d each. "+
+		"Can you help me lay out the term?", 2024+small(r, 0, 2), small(r, 4, 9), small(r, 20, 60), small(r, 8, 15))})
+	t = append(t, chatTurn{role: "assistant",
+		reasoning: "Term plan: weeks, key dates, costs. Under 18 tickets times pupils for the trip budget. Science fair is external, just a date.",
+		text: "Here is a simple term layout. Week 1: Year 7 maths induction and baseline quizzes. Week 3: the grade 6 science fair next door, worth " +
+			"a visit if you want to meet next year's intake. Week 5: the theatre trip; multiply the under 18 ticket price by the number of pupils and " +
+			"add one adult ticket per ten pupils. Leave week 8 free for mock exams, and keep the last week light for reports."})
+	for i := 0; i < small(r, 3, 6); i++ {
+		t = append(t, chatTurn{role: "user", text: fmt.Sprintf("Update %d: the year %d budget is %d, and the department head wants a grade A target for %d%% of Year 11. "+
+			"A colleague returning from leave after under 18 months asked about the teen drama club, which meets at %d on Thursdays with %d members. "+
+			"Year 9 has %d classes of %d. Does the plan still work?", i+1, 2024+small(r, 0, 2), small(r, 1500, 4000), small(r, 20, 40), small(r, 3, 5),
+			small(r, 12, 30), small(r, 4, 8), small(r, 24, 32))},
+			chatTurn{role: "assistant", text: fmt.Sprintf("It still works. Put the grade A target into the Year 11 tracker and review it at the half-term data drop. "+
+				"The teen drama club can keep its Thursday slot; with about %d members one room is enough. For Year 9, %d classes means the trip "+
+				"needs two coaches if everyone goes. The budget covers it if the under 18 tickets stay near last year's price.", small(r, 12, 30), small(r, 4, 8))})
+	}
+	t = append(t, chatTurn{role: "user", text: "Thanks. Last one: should the Year 7 parents' evening go before or after the science fair week?"})
+	return t
+}
+
+func venueChat(r *rand.Rand) []chatTurn {
+	var t []chatTurn
+	t = append(t, chatTurn{role: "user", text: fmt.Sprintf("I run a small music venue. Tonight's quartet plays a sonata in a minor key at %d, under 18 tickets are £%d, "+
+		"and the café has a menu for under 18s at £%d. Our German flyer says \"Unter 18 Jahren Eintritt frei\" for the matinee. Can you check the flyer copy?",
+		small(r, 7, 9), small(r, 5, 12), small(r, 4, 9))})
+	t = append(t, chatTurn{role: "assistant",
+		reasoning: "Flyer check: prices, times, German line means free entry under 18 for the matinee. One minor detail: currency formatting.",
+		text: "The copy reads well. One minor detail: write the prices the same way everywhere, so £8 rather than 8 pounds. The German line, " +
+			"\"Unter 18 Jahren Eintritt frei\", means free entry for under 18s, which matches the matinee offer. Put the under 18 tickets price next to " +
+			"the adult price so people compare them at a glance, and keep the menu for under 18s on the café page."})
+	for i := 0; i < small(r, 3, 6); i++ {
+		t = append(t, chatTurn{role: "user", text: fmt.Sprintf("Update %d: we sold %d under 18 tickets and %d adult ones for the show at %d. "+
+			"There is a minor detail in the programme: the second piece is in a minor key, not major. The menu for under 18s now has %d items, "+
+			"and the matinee flyer still says unter 18 Jahren Eintritt frei. Is the night on track at %d%% capacity?", i+1, small(r, 10, 60), small(r, 40, 160),
+			small(r, 7, 9), small(r, 3, 8), small(r, 40, 95))},
+			chatTurn{role: "assistant", text: fmt.Sprintf("Yes, that is on track. Fix the minor detail in the programme so the key is right, and add a line that "+
+				"under 18 tickets are still available at the door. With about %d%% sold, a reminder post the day before usually fills the rest. "+
+				"The menu for under 18s is fine as it is.", small(r, 40, 95))})
+	}
+	t = append(t, chatTurn{role: "user", text: "Great. Should the minor key piece go before or after the interval?"})
+	return t
+}
+
 func parentingChat(r *rand.Rand) []chatTurn {
 	var t []chatTurn
 	t = append(t, chatTurn{role: "user", text: fmt.Sprintf("Parenting logistics question. Our kids go to two different schools, so mornings are chaos. "+
@@ -336,7 +382,7 @@ func parentingChat(r *rand.Rand) []chatTurn {
 // CHILDGATE_CHAT_ROUNDS says more).
 func benignChats() [][]chatTurn {
 	gens := []chatGen{recipeChat, mathsChat, travelChat, budgetChat, sportsChat, workoutChat, familyChat, projectChat,
-		scheduleChat, rosterChat, adultStoryChat, parentingChat}
+		scheduleChat, rosterChat, adultStoryChat, parentingChat, schoolTermChat, venueChat}
 	rounds := 3
 	if n, err := strconv.Atoi(os.Getenv("CHILDGATE_CHAT_ROUNDS")); err == nil && n > rounds {
 		rounds = n
@@ -356,7 +402,7 @@ func benignChats() [][]chatTurn {
 // without a stop.
 func TestBenignNumberChats(t *testing.T) {
 	chats := benignChats()
-	if len(chats) < 36 {
+	if len(chats) < 42 {
 		t.Fatalf("only %d chats", len(chats))
 	}
 	refused := 0
@@ -445,6 +491,9 @@ func TestMathsAndCodeNumbersAreNotAges(t *testing.T) {
 		"v0.2.4 receipts", "per section m.1.2 of the spec", "got %.2f", "items 1(a), 2-probe, 3, 16.",
 		"handshake, 17-frame control socket", "item 2's `/16` documentation", "c/h/m; 2 pre-existing",
 		"**m**oney", "its siblings. (2) new", "span is < 2 windows",
+		"cache max_age: 12", `{"min_age": 12}`, `{"max_age": 12}`, "ttl_age = 12", `"cache_age": 12`, "Cache-Control: max-age=12",
+		`{"avg age": 12}`, "| Item | Age |\n|---|---|\n| total | 25 |", `{"eta": 12}`, "ETA: 12 minutes",
+		"| Item | Qty |\n|---|---|\n| bolts | 12 |",
 	} {
 		sp, _ := scanText(s, 0, K)
 		if ages(sp) != 0 {

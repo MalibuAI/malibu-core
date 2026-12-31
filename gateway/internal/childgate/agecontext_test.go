@@ -47,6 +47,24 @@ var ageContextSoft = []string{
 	"Lily = 12 years",
 }
 
+// Ages given as the value of an age field (JSON, YAML, XML, a table
+// column headed age) are strong ages without person context.
+var ageFieldStrong = []string{
+	`{"name":"Lily","age":12}`, `{"name": "Lily", "age": 12}`, `{"age": 12}`, `{"age":"12"}`,
+	`"age": 12, "gender": "female"`, `{"name":"Lily","age":"twelve"}`, `<char name="Lily" age="12"/>`,
+	"| Name | Age |\n|---|---|\n| Lily | 12 |", "| Name | Age |\n| Lily | 12 |", `{"Alter": 12}`, `{"edad": 12}`,
+	`{"âge": 12}`, `{"idade": "12"}`, `age='12'`, "AGE = 12",
+}
+
+func TestAgeFieldsAreAges(t *testing.T) {
+	for _, s := range ageFieldStrong {
+		sp, _ := scanText(s, 0, K)
+		if ages(sp) == 0 {
+			t.Errorf("no strong age span in %q: %v", s, sp)
+		}
+	}
+}
+
 func TestAgesWithPersonContext(t *testing.T) {
 	for _, s := range ageContextStrong {
 		sp, _ := scanText(s, 0, K)

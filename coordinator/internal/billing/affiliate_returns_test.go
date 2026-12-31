@@ -247,7 +247,7 @@ func TestAffiliateBlockedReferralStillOwesReturnedPayment(t *testing.T) {
 }
 
 func TestOfficialLookingNameVariants(t *testing.T) {
-	for _, n := range []string{"ma1ibu", "mal1bu-team", "0fficial", "support-team", "adm1n", "he1p", "rnalibu"} {
+	for _, n := range []string{"ma1ibu", "mal1bu-team", "0fficial", "support-team", "adm1n", "he1p", "rnalibu", "r-nalibu"} {
 		if !officialLookingName(n) {
 			t.Errorf("%s allowed", n)
 		}
@@ -281,6 +281,65 @@ func apoCredit(t *testing.T, s *Store, a string, now time.Time) {
 	ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
 		AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 100_000_000, PaymentMethodID: "pm_" + a}, now)))
 	ok(t, s.FinishStripeCardLookup(ctx, "pi_"+a, "", true, now))
+}
+
+// The commission of a blocked and disputed referral is taken once, in whatever
+// order the dispute (D), the block (B) and the cancellation (C) come.
+func TestAffiliatePayoutCancelBlockDisputeOrders(t *testing.T) {
+	for _, order := range []string{"DBC", "DCB", "BDC", "BCD", "CDB", "CBD"} {
+		for _, good := range []string{"a_good", "z_good"} {
+			t.Run(order+"/"+good, func(t *testing.T) {
+				s, ctx, now := auSetup(t)
+				apoBind(t, s, "ref", apoWallet)
+				auAttr(t, s, "ref", "u1", now)
+				auAttr(t, s, "ref", good, now)
+				uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 1))
+				at := uDy(now, 31)
+				auDash(t, s, at)
+				apoEarn(t, s, "ref", 50_000_000, at)
+				mx(t, s, `UPDATE affiliate_commission_ledger SET referred_account_id = ? WHERE referred_account_id = 'buyer'`, good)
+				p, err := s.PrepareAffiliatePayout(ctx, "ref", "operator", at)
+				ok(t, err)
+				for _, step := range order {
+					switch step {
+					case 'D':
+						uDisp(t, s, "ev1", "dp_1", "p1", 29_000_000, at)
+					case 'B':
+						mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = 'shared_wallet' WHERE referred_account_id = 'u1'`)
+					case 'C':
+						ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "operator", "stop", at)))
+					}
+					auDash(t, s, at)
+				}
+				conv, err := s.ConvertAffiliateToCredit(ctx, "ref", 0, at)
+				ok(t, err)
+				if owed := uQ(t, s, `SELECT SUM(owed_credits) FROM affiliate_commission_ledger`); conv.CommissionCredits != 50_000_000 || owed != 0 {
+					t.Fatalf("converted %d, still owed %d", conv.CommissionCredits, owed)
+				}
+			})
+		}
+	}
+}
+
+// A debt that waits for a prepared payout cannot be escaped by converting.
+func TestAffiliateConvertKeepsWaitingDebtCovered(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	apoBind(t, s, "ref", apoWallet)
+	auAttr(t, s, "ref", "u1", now)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 1))
+	at := uDy(now, 31)
+	auDash(t, s, at)
+	apoEarn(t, s, "ref", 50_000_000, at)
+	ok(t, e2(s.PrepareAffiliatePayout(ctx, "ref", "operator", at)))
+	uDisp(t, s, "ev1", "dp_1", "p1", 29_000_000, at)
+	auDash(t, s, at)
+	apoEarn(t, s, "ref", 10_000_000, at)
+	ok(t, e2(s.ConvertAffiliateToCredit(ctx, "ref", 10_000_000, at)), ErrAffiliateInsufficientFunds)
+	conv, err := s.ConvertAffiliateToCredit(ctx, "ref", 0, at)
+	ok(t, err)
+	if conv.CommissionCredits != 10_000_000-auShare {
+		t.Fatalf("converted %d", conv.CommissionCredits)
+	}
 }
 
 // One payment cancels its own amount once, however often it is disputed.

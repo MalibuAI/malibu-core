@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -449,7 +450,8 @@ func officialLookingName(slug string) bool {
 
 // foldLookalikes maps characters that read alike to one form.
 func foldLookalikes(s string) string {
-	return strings.NewReplacer("-", "", "_", "", "rn", "m", "0", "o", "1", "i", "l", "i", "3", "e", "4", "a", "5", "s").Replace(s)
+	s = strings.NewReplacer("-", "", "_", "").Replace(s)
+	return strings.NewReplacer("rn", "m", "0", "o", "1", "i", "l", "i", "3", "e", "4", "a", "5", "s").Replace(s)
 }
 
 var officialNames = map[string]bool{
@@ -1668,7 +1670,8 @@ func (s *Store) LookupProviderHardwareClass(ctx context.Context, providerID stri
 	return cls, true, nil
 }
 
-func consumeAvailableCommissionsTx(ctx context.Context, conn *sql.Conn, accountID string, amountCredits int64, targetStatus, settlementRef string, now time.Time) (int64, []affiliateLedgerAlloc, error) {
+// first names a referral whose commission is used before any other.
+func consumeAvailableCommissionsTx(ctx context.Context, conn *sql.Conn, accountID, first string, amountCredits int64, targetStatus, settlementRef string, now time.Time) (int64, []affiliateLedgerAlloc, error) {
 	rows, err := conn.QueryContext(ctx, `
 SELECT 'affiliate_ledger' AS src, id, commission_credits, settled_credits, referred_account_id
   FROM affiliate_ledger
@@ -1716,6 +1719,17 @@ SELECT 'affiliate_commission_ledger', id, commission_credits, settled_credits, r
 		return 0, nil, ErrAffiliateInsufficientFunds
 	}
 
+	if first != "" {
+		slices.SortStableFunc(avail, func(a, b availRow) int {
+			switch {
+			case (a.referred == first) == (b.referred == first):
+				return 0
+			case a.referred == first:
+				return -1
+			}
+			return 1
+		})
+	}
 	remaining := amountCredits
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	allocs := make([]affiliateLedgerAlloc, 0, len(avail))
@@ -1775,7 +1789,25 @@ func (s *Store) ConvertAffiliateToCredit(ctx context.Context, accountID string, 
 		if err := collectAffiliateDebtTx(ctx, conn, accountID, now.UTC()); err != nil {
 			return err
 		}
-		used, _, err := consumeAvailableCommissionsTx(ctx, conn, accountID, amountCredits, "converted", convID, now)
+		// A debt that still waits for a prepared payout stays covered.
+		var owed int64
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(owed_credits), 0) FROM affiliate_commission_ledger WHERE referrer_account_id = ? AND owed_credits > 0`, accountID).Scan(&owed); err != nil {
+			return fmt.Errorf("affiliate: owed commission: %w", err)
+		}
+		if owed > 0 {
+			available, err := availableCommissionTx(ctx, conn, accountID)
+			if err != nil {
+				return err
+			}
+			free := available - owed
+			if amountCredits == 0 {
+				amountCredits = free
+			}
+			if free <= 0 || amountCredits > free {
+				return ErrAffiliateInsufficientFunds
+			}
+		}
+		used, _, err := consumeAvailableCommissionsTx(ctx, conn, accountID, "", amountCredits, "converted", convID, now)
 		if err != nil {
 			return err
 		}

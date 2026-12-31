@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS affiliate_payouts (
     CHECK((status = 'paid') = (tx_hash <> ''))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_month ON affiliate_payouts(account_id, month) WHERE status <> 'cancelled';
+CREATE INDEX IF NOT EXISTS idx_affiliate_payouts_cancelled ON affiliate_payouts(account_id, closed_at_utc) WHERE status = 'cancelled';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_open ON affiliate_payouts(account_id) WHERE status = 'prepared';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_tx ON affiliate_payouts(tx_hash, lower(wallet_address)) WHERE tx_hash <> '';
 -- The commission of each payout by the referral that earned it. withheld_credits
@@ -324,7 +325,7 @@ func (s *Store) PrepareAffiliatePayout(ctx context.Context, accountID, by string
 		if err != nil {
 			return fmt.Errorf("affiliate payout: id: %w", err)
 		}
-		_, allocs, err := consumeAvailableCommissionsTx(ctx, conn, accountID, cands[0].AmountCredits, "converted", "payout:"+id, now)
+		_, allocs, err := consumeAvailableCommissionsTx(ctx, conn, accountID, "", cands[0].AmountCredits, "converted", "payout:"+id, now)
 		if err != nil {
 			return err
 		}
@@ -475,6 +476,22 @@ INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_acc
 SELECT '`+commissionPayoutReturn+`', ?1, referred_account_id, 0, 0, credits, 'available', ?2, ?2, 'payout:' || ?3
   FROM affiliate_payout_items WHERE payout_id = ?3 AND withheld_credits = 0`, accountID, stamp, payoutID); err != nil {
 		return fmt.Errorf("affiliate payout: return commission: %w", err)
+	}
+	return nil
+}
+
+// withholdReturnedPayoutTx notes what a block takes back from commission that a
+// cancelled payout gave back before, as if the block had come first.
+func withholdReturnedPayoutTx(ctx context.Context, conn *sql.Conn, ledgerID int64) error {
+	if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_payout_items
+   SET withheld_credits = MIN(credits, withheld_credits + (SELECT commission_credits - settled_credits FROM affiliate_commission_ledger WHERE id = ?1))
+ WHERE rowid = (SELECT i.rowid FROM affiliate_commission_ledger l
+                 CROSS JOIN affiliate_payouts p ON p.account_id = l.referrer_account_id AND p.status = 'cancelled'
+                 CROSS JOIN affiliate_payout_items i ON i.payout_id = p.id AND i.referred_account_id = l.referred_account_id
+                 WHERE l.id = ?1 AND l.kind = '`+commissionPayoutReturn+`'
+                 ORDER BY p.closed_at_utc DESC LIMIT 1)`, ledgerID); err != nil {
+		return fmt.Errorf("affiliate payout: withhold returned commission: %w", err)
 	}
 	return nil
 }

@@ -435,7 +435,9 @@ USDC once per UTC month. The coordinator keeps the books and never sends money;
 - **Cancel** gives the amount back to the available balance, less commission
   that was returned in the meantime and commission of referrals blocked since. What
   a blocked referral owes, then or later, is settled with its own withheld part
-  first. The debt of a referral in a prepared payout waits until it is closed.
+  first, also when the block comes after the cancellation. The debt of a
+  referral in a prepared payout waits until it is closed, and commission needed
+  to cover it cannot be converted.
   A prepared payout shows both, and whether the account is under review; staff
   MUST cancel such a payout instead of sending it.
 - Commission returned after it was paid out is owed and taken from later

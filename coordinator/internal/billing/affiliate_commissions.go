@@ -289,6 +289,9 @@ func reverseCommissionRowsTx(ctx context.Context, conn *sql.Conn, now time.Time,
 			}
 			continue
 		}
+		if err := withholdReturnedPayoutTx(ctx, conn, r.id); err != nil {
+			return 0, 0, err
+		}
 		// A settled part stays open, so it is still owed if its payment comes back.
 		if _, err := conn.ExecContext(ctx, `
 UPDATE affiliate_commission_ledger
@@ -508,7 +511,7 @@ VALUES ('card_usage', ?, ?, ?, ?, ?, 'pending', ?, ?)`,
 
 // affiliateDebtSQL lists debts that can be collected now.
 const affiliateDebtSQL = `
-SELECT l.id, l.referrer_account_id, l.owed_credits FROM affiliate_commission_ledger l INDEXED BY idx_acl_owed
+SELECT l.id, l.referrer_account_id, l.referred_account_id, l.owed_credits FROM affiliate_commission_ledger l INDEXED BY idx_acl_owed
  WHERE l.owed_credits > 0 AND (?1 = '' OR l.referrer_account_id = ?1)
    AND (EXISTS (SELECT 1 FROM affiliate_commission_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available')
         OR EXISTS (SELECT 1 FROM affiliate_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available'))
@@ -529,13 +532,13 @@ func collectAffiliateDebtTx(ctx context.Context, conn *sql.Conn, accountID strin
 		return fmt.Errorf("affiliate commission: list debts: %w", err)
 	}
 	type debt struct {
-		id, owed int64
-		account  string
+		id, owed          int64
+		account, referred string
 	}
 	var debts []debt
 	for rows.Next() {
 		var d debt
-		if err := rows.Scan(&d.id, &d.account, &d.owed); err != nil {
+		if err := rows.Scan(&d.id, &d.account, &d.referred, &d.owed); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -553,7 +556,7 @@ func collectAffiliateDebtTx(ctx context.Context, conn *sql.Conn, accountID strin
 		if take <= 0 {
 			continue
 		}
-		if _, _, err := consumeAvailableCommissionsTx(ctx, conn, d.account, take, "converted", fmt.Sprintf("clawback:%d", d.id), now); err != nil {
+		if _, _, err := consumeAvailableCommissionsTx(ctx, conn, d.account, d.referred, take, "converted", fmt.Sprintf("clawback:%d", d.id), now); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_commission_ledger SET owed_credits = owed_credits - ? WHERE id = ?`, take, d.id); err != nil {

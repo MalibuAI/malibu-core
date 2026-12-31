@@ -40,7 +40,7 @@ const (
 
 	// affiliateBatchRows bounds each step of one settlement run.
 	affiliateBatchRows = 500
-	// affiliateDecideRows is smaller: each decision runs several statements.
+	// affiliateDecideRows is smaller: each decision or debt runs several statements.
 	affiliateDecideRows  = 50
 	affiliateChargesFrom = `
   FROM (SELECT * FROM plan_fee_charges WHERE id > ?1 ORDER BY id LIMIT ?2) p

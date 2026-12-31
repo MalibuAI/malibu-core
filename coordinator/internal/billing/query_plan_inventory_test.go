@@ -336,6 +336,7 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "affiliate new plan fees", src: "code", class: "periodic", sql: affiliateEnqueueCommissionsSQL, allowScan: []string{"p"}},
 		{name: "affiliate queue due", src: "code", class: "periodic", sql: affiliateDueSQL, want: []string{"idx_affiliate_queue_due"}},
 		{name: "affiliate queue finish", class: "periodic", src: "affiliate_queue.go", sql: `DELETE FROM affiliate_queue WHERE id = ?`},
+		{name: "affiliate mature", src: "code", class: "periodic", sql: affiliateMatureSQL, want: []string{"idx_acl_pending_mature"}},
 		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_al_referrer_status"}},
 		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL},
 		{name: "affiliate card funds", class: "hot", src: "affiliate_commissions.go",

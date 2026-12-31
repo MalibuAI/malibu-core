@@ -149,3 +149,37 @@ func TestAffiliateRestoredPeriodUsageIsCancelled(t *testing.T) {
 	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi_period", 29_000_000, uDy(now, 2))))
 	auWant(t, auDash(t, s, uDy(now, 3)), 0, 0, 0)
 }
+
+// A part refund of a one-time Unlimited payment was never spent on other usage.
+func TestAffiliatePartRefundThenDisputeKeepsOtherUsage(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	apCard(t, s, "u1", "pi1", 20_000_001, now)
+	apSpend(t, s, "u1", "r1", 20_000_000, uMn(now, 1))
+	ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_p", EventType: "checkout.session.completed", PaymentIntentID: "pi_period",
+		AccountID: "u1", StripeCustomerID: "cus_u1", AmountCredits: 29_000_000, UnlimitedSeats: 1}, uMn(now, 2))))
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev1", "pi_period", 10_000_000, uMn(now, 3))))
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev2", "dp1", "pi_period", 19_000_000, uMn(now, 4))))
+	auWant(t, auDash(t, s, uDy(now, 1)), 1_000_000, 0, 1_000_000)
+}
+
+func TestAffiliateMaturesAndCollectsInBatches(t *testing.T) {
+	s, _, now := auSetup(t)
+	mx(t, s, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 700)
+INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_account_id, spend_credits, rate_bps, commission_credits, status, accrued_at_utc, mature_at_utc)
+SELECT 'card_usage', 'ref', 'b' || i, 100, 500, 5, 'pending', '2026', '2026' FROM n`)
+	auWant(t, auDash(t, s, now), 1000, 2500, 3500)
+	auWant(t, auDash(t, s, now), 0, 3500, 3500)
+	mx(t, s, `UPDATE affiliate_commission_ledger SET spend_credits = 0, commission_credits = 5, settled_credits = 5, reversed_credits = 5, owed_credits = 5, status = 'converted' WHERE id <= 60`)
+	owed := func() int64 { return uQ(t, s, `SELECT SUM(owed_credits) FROM affiliate_commission_ledger`) }
+	auDash(t, s, now)
+	if n := owed(); n != 50 {
+		t.Fatalf("owed %d after one run", n)
+	}
+	// What one conversion cannot collect yet stays covered.
+	conv, err := s.ConvertAffiliateToCredit(context.Background(), "ref", 0, now)
+	ok(t, err)
+	if conv.CommissionCredits != 3200-300 || owed() != 0 {
+		t.Fatalf("converted %d, owed %d", conv.CommissionCredits, owed())
+	}
+}

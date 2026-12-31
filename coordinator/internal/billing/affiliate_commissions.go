@@ -105,13 +105,17 @@ func settleAffiliateCommissionsTx(ctx context.Context, conn *sql.Conn, cfg confi
 	if err := runAffiliateQueueTx(ctx, conn, cfg, now); err != nil {
 		return 0, err
 	}
-	res, err := conn.ExecContext(ctx, `UPDATE affiliate_commission_ledger SET status = 'available' WHERE status = 'pending' AND mature_at_utc <= ?`, now.Format(unlimTSFmt))
+	res, err := conn.ExecContext(ctx, affiliateMatureSQL, now.Format(unlimTSFmt), affiliateBatchRows)
 	if err != nil {
 		return 0, fmt.Errorf("affiliate commission: mature: %w", err)
 	}
 	matured, _ := res.RowsAffected()
 	return matured, collectAffiliateDebtTx(ctx, conn, "", now)
 }
+
+const affiliateMatureSQL = `
+UPDATE affiliate_commission_ledger SET status = 'available'
+ WHERE id IN (SELECT id FROM affiliate_commission_ledger WHERE status = 'pending' AND mature_at_utc <= ? ORDER BY mature_at_utc LIMIT ?)`
 
 // accrueUnlimitedChargeTx decides one plan fee once: it either earns commission
 // now or never.
@@ -339,18 +343,20 @@ UPDATE affiliate_commission_ledger
 }
 
 // returnCardPaymentTx cancels commission on spending paid with a card payment
-// that was taken back. taken is the total taken back from the payment so far and
-// shortfall is what the balance no longer covered this time. The fee of an
-// Unlimited period bought with this very payment is cancelled on its own
-// (unlimitedChargePaymentVoidSQL), except a part already given back as balance. A payment never cancels more than was taken
-// from it at one time, however often it is disputed and won.
-func returnCardPaymentTx(ctx context.Context, conn *sql.Conn, accountID, paymentIntentID string, taken, shortfall int64, now time.Time) error {
+// that was taken back. taken is the total taken back from the payment so far,
+// refunded its part refunded before this event, and shortfall is what the balance
+// no longer covered this time. The fee of an Unlimited period bought with this
+// very payment is cancelled on its own (unlimitedChargePaymentVoidSQL), except a
+// part given back as balance that no refund took out again. A payment never
+// cancels more than was taken from it at one time, however often it is disputed
+// and won.
+func returnCardPaymentTx(ctx context.Context, conn *sql.Conn, accountID, paymentIntentID string, taken, refunded, shortfall int64, now time.Time) error {
 	var fee, done int64
 	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT c.price_credits - COALESCE(r.restore_credits, 0) FROM plan_fee_charges c LEFT JOIN plan_fee_revocations r ON r.charge_id = c.id
+SELECT COALESCE((SELECT c.price_credits - MAX(COALESCE(r.restore_credits, 0) - ?, 0) FROM plan_fee_charges c LEFT JOIN plan_fee_revocations r ON r.charge_id = c.id
                   WHERE c.account_id = ? AND c.idempotency_key = ? AND c.idempotency_key <> ''), 0),
        COALESCE((SELECT returned_credits FROM affiliate_payment_returns WHERE payment_intent_id = ?), 0)`,
-		accountID, unlimitedPaymentKeyPrefix+paymentIntentID, paymentIntentID).Scan(&fee, &done); err != nil {
+		refunded, accountID, unlimitedPaymentKeyPrefix+paymentIntentID, paymentIntentID).Scan(&fee, &done); err != nil {
 		return fmt.Errorf("affiliate commission: returned payment: %w", err)
 	}
 	used := min(shortfall, taken-fee-done)
@@ -514,9 +520,10 @@ SELECT l.id, l.referrer_account_id, l.referred_account_id, l.owed_credits FROM a
  ORDER BY l.id LIMIT ?2`
 
 // collectAffiliateDebtTx takes owed commission from the referrer's
-// available commission. An empty accountID collects from every referrer.
+// available commission, a few debts at a time. An empty accountID collects from
+// every referrer.
 func collectAffiliateDebtTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) error {
-	rows, err := conn.QueryContext(ctx, affiliateDebtSQL, strings.TrimSpace(accountID), affiliateBatchRows)
+	rows, err := conn.QueryContext(ctx, affiliateDebtSQL, strings.TrimSpace(accountID), affiliateDecideRows)
 	if err != nil {
 		return fmt.Errorf("affiliate commission: list debts: %w", err)
 	}

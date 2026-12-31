@@ -892,7 +892,7 @@ UPDATE prepaid_stripe_auto_recharge
  WHERE account_id = ?`, stamp, accountID); err != nil {
 				return fmt.Errorf("prepaid stripe: disable auto-recharge on shortfall: %w", err)
 			}
-			if err := returnCardPaymentTx(ctx, conn, accountID, paymentIntentID, max(capped, alreadyTaken), shortfall, now); err != nil {
+			if err := returnCardPaymentTx(ctx, conn, accountID, paymentIntentID, max(capped, alreadyTaken), prevRefunded, shortfall, now); err != nil {
 				return err
 			}
 		}
@@ -1070,7 +1070,7 @@ UPDATE prepaid_stripe_auto_recharge
  WHERE account_id = ?`, stamp, accountID); err != nil {
 			return fmt.Errorf("prepaid stripe: disable auto-recharge on dispute: %w", err)
 		}
-		if err := returnCardPaymentTx(ctx, conn, accountID, paymentIntentID, alreadyTaken+target, shortfall, now); err != nil {
+		if err := returnCardPaymentTx(ctx, conn, accountID, paymentIntentID, alreadyTaken+target, refunded, shortfall, now); err != nil {
 			return err
 		}
 		return reconcileStripePromoOnDisputeTx(ctx, conn, disputeID, paymentIntentID, accountID, now)

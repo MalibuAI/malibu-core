@@ -80,7 +80,7 @@ func (*refusedProviderField) UnmarshalJSON(raw []byte) error {
 
 func validateChatRequestFieldNames(body []byte) error {
 	fields, err := validateRequestFieldNames(body,
-		"model", "models", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "response_format", "tools", "prompt_cache_key", "logprobs", "top_logprobs", "provider")
+		"model", "models", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "response_format", "tools", "prompt_cache_key", "logprobs", "top_logprobs", "reasoning_effort", "thinking", "reasoning", "provider")
 	if err != nil {
 		return err
 	}

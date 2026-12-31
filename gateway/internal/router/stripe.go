@@ -195,6 +195,10 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		} else {
 			writeError(w, status, "invalid_request_error", code, "Promo code could not be applied")
 		}
+	case status == http.StatusForbidden && code == "plan_not_renewed":
+		writeError(w, http.StatusForbidden, "permission_error", code, coordinatorErrorMessage(payload, "Malibu does not renew this plan for your account"))
+	case status == http.StatusForbidden && code == "subscriptions_unavailable":
+		writeError(w, http.StatusForbidden, "permission_error", code, coordinatorErrorMessage(payload, "Subscriptions are not available for this account"))
 	case status == http.StatusForbidden && code == "card_payments_disabled":
 		writeError(w, http.StatusForbidden, "permission_error", "card_payments_disabled", cardPaymentsDisabledMessage)
 	case status == http.StatusForbidden && code == "stripe_account_frozen":

@@ -241,6 +241,9 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 		return
 	}
 	if _, err := h.deps.Store.SubscribePlanWithIdempotency(r.Context(), accountID, req.Tier, autoRenew, idempotencyKey, now); err != nil {
+		if writePlanRefusal(w, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidTier), errors.Is(err, billing.ErrPlanInvalidInput):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan_tier", err.Error())
@@ -275,6 +278,9 @@ func (h *Handler) handleSubscribeUnlimited(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if _, err := h.deps.Store.SubscribeUnlimitedAgents(r.Context(), accountID, agents, idempotencyKey, now); err != nil {
+		if writePlanRefusal(w, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidInput):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan_tier", err.Error())

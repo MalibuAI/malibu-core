@@ -564,3 +564,193 @@ func TestReasoningModelSuffixAliasesEndToEnd(t *testing.T) {
 		t.Fatalf("swarm seat coordinator unexpected: %#v", swarmCoord)
 	}
 }
+
+func TestReasoningModelSuffixAliasesThinkingAndReasoningControls(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		upstreamReqs []map[string]any
+	)
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(raw, &req)
+		mu.Lock()
+		upstreamReqs = append(upstreamReqs, req)
+		mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":      "chatcmpl_alias_thinking_ctrl",
+			"object":  "chat.completion",
+			"created": 1796000200,
+			"model":   req["model"],
+			"choices": []any{map[string]any{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/routed-billing/admit":
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_alias_ctrl", AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, NormalizedModel: config.NormalizeModelKey(req.Model),
+				Funding: "prepaid", Day: "2026-12-15", BoundCredits: 500,
+			})
+		case "/internal/routed-billing/close":
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 25})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(cfg)
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID:                        "anthropic/claude-opus-5.5",
+				UpstreamID:                "anthropic/claude-opus-5.5",
+				Aliases:                   []string{"claude-opus-5.5"},
+				MaxOutputTokens:           65536,
+				ContextWindow:             200000,
+				Tools:                     true,
+				Reasoning:                 true,
+				SupportedReasoningEfforts: []string{"low", "medium", "high"},
+			},
+			{
+				ID:                        "openai/gpt-6.2-astra",
+				UpstreamID:                "openai/gpt-6.2-astra",
+				Aliases:                   []string{"gpt-6.2-astra"},
+				MaxOutputTokens:           128000,
+				ContextWindow:             400000,
+				Tools:                     true,
+				Reasoning:                 true,
+				SupportedReasoningEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+			},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-reasoning-alias-ctrls")
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"thinking disabled vs -high alias", `{"model":"claude-opus-5.5-high","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`},
+		{"reasoning disabled vs -high alias", `{"model":"claude-opus-5.5-high","reasoning":{"enabled":false},"messages":[{"role":"user","content":"hi"}]}`},
+		{"reasoning stale preset vs -high alias", `{"model":"claude-opus-5.5-high","reasoning":{"enabled":false,"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+		{"thinking budget 0 vs -high alias", `{"model":"claude-opus-5.5-high","thinking":{"type":"enabled","budget_tokens":0},"messages":[{"role":"user","content":"hi"}]}`},
+		{"reasoning max_tokens 0 vs -high alias", `{"model":"claude-opus-5.5-high","reasoning":{"max_tokens":0},"messages":[{"role":"user","content":"hi"}]}`},
+		{"reasoning effort off vs -high alias", `{"model":"claude-opus-5.5-high","reasoning":{"effort":"off"},"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		rec := postChat(t, h, key, tc.body, nil)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_request") || !strings.Contains(rec.Body.String(), "conflicts with explicit") {
+			t.Fatalf("%s: expected 400 invalid_request conflict, got %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"matching -none alias with thinking disabled", `{"model":"gpt-6.2-astra-none","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`},
+		{"matching -none alias with stale reasoning disabled", `{"model":"gpt-6.2-astra-none","reasoning":{"enabled":false,"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		rec := postChat(t, h, key, tc.body, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s failed: %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		up := upstreamReqs[len(upstreamReqs)-1]
+		mu.Unlock()
+		if up["reasoning_effort"] != "none" || up["thinking"] != nil || up["reasoning"] != nil {
+			t.Fatalf("%s leaked raw control or wrong effort: %#v", tc.name, up)
+		}
+	}
+
+	// Matching coordinator alias with thinking/reasoning off strips raw keys before dispatch.
+	rewrittenAlias, rwErr := rewriteBodyForCandidateModelWithReasoning(
+		[]byte(`{"model":"qwen3.8-27b-none","thinking":{"type":"disabled"},"reasoning":{"enabled":false},"messages":[{"role":"user","content":"hi"}]}`),
+		"qwen3.8-27b", "none", false,
+	)
+	if rwErr != nil {
+		t.Fatalf("rewriteBodyForCandidateModelWithReasoning matching off failed: %v", rwErr)
+	}
+	var rewrittenObj map[string]any
+	if err := json.Unmarshal(rewrittenAlias, &rewrittenObj); err != nil {
+		t.Fatalf("unmarshal rewritten alias: %v", err)
+	}
+	if rewrittenObj["reasoning_effort"] != "none" || rewrittenObj["thinking"] != nil || rewrittenObj["reasoning"] != nil {
+		t.Fatalf("rewritten alias unexpected: %#v", rewrittenObj)
+	}
+
+	// allowAliasEffortOverride clears raw thinking/reasoning after overriding effort.
+	overriddenAlias, ovErr := rewriteBodyForCandidateModelWithReasoning(
+		[]byte(`{"model":"claude-opus-5.5-high","thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`),
+		"anthropic/claude-opus-5.5", "high", true,
+	)
+	if ovErr != nil {
+		t.Fatalf("rewriteBodyForCandidateModelWithReasoning override failed: %v", ovErr)
+	}
+	var overriddenObj map[string]any
+	if err := json.Unmarshal(overriddenAlias, &overriddenObj); err != nil {
+		t.Fatalf("unmarshal overridden alias: %v", err)
+	}
+	if overriddenObj["reasoning_effort"] != "high" || overriddenObj["thinking"] != nil || overriddenObj["reasoning"] != nil {
+		t.Fatalf("overridden alias unexpected: %#v", overriddenObj)
+	}
+
+	// Non-alias candidate rewrite normalizes and strips thinking/reasoning for mixed models[] fallback.
+	noAliasRewritten, naErr := rewriteBodyForCandidateModelWithReasoning(
+		[]byte(`{"model":"qwen3.8-27b","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`),
+		"qwen3.8-27b", "", false,
+	)
+	if naErr != nil {
+		t.Fatalf("rewriteBodyForCandidateModelWithReasoning non-alias failed: %v", naErr)
+	}
+	var noAliasObj map[string]any
+	if err := json.Unmarshal(noAliasRewritten, &noAliasObj); err != nil {
+		t.Fatalf("unmarshal non-alias rewritten: %v", err)
+	}
+	if noAliasObj["reasoning_effort"] != "none" || noAliasObj["thinking"] != nil || noAliasObj["reasoning"] != nil {
+		t.Fatalf("non-alias rewritten unexpected: %#v", noAliasObj)
+	}
+
+	// Single-model non-alias routed request with thinking/reasoning strips raw keys and emits canonical reasoning_effort.
+	singleRec := postChat(t, h, key, `{"model":"openai/gpt-6.2-astra","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if singleRec.Code != http.StatusOK {
+		t.Fatalf("single-model non-alias thinking disabled failed: %d %s", singleRec.Code, singleRec.Body.String())
+	}
+	mu.Lock()
+	singleUp := upstreamReqs[len(upstreamReqs)-1]
+	mu.Unlock()
+	if singleUp["reasoning_effort"] != "none" || singleUp["thinking"] != nil || singleUp["reasoning"] != nil {
+		t.Fatalf("single-model non-alias thinking disabled leaked raw keys or wrong effort: %#v", singleUp)
+	}
+	if !bodyHasTopLevelChatReasoningControlKeys([]byte(`{"model":"qwen3.8-27b","\u0074hinking":{"type":"disabled"},"messages":[]}`)) {
+		t.Fatalf("expected bodyHasTopLevelChatReasoningControlKeys to detect Unicode-escaped thinking key")
+	}
+	if !bodyHasTopLevelChatReasoningControlKeys([]byte(`{"model":"qwen3.8-27b","reasoning":{"enabled":false},"messages":[]}`)) {
+		t.Fatalf("expected bodyHasTopLevelChatReasoningControlKeys to detect reasoning key")
+	}
+	if bodyHasTopLevelChatReasoningControlKeys([]byte(`{"model":"qwen3.8-27b","messages":[{"role":"user","content":"thinking"}]}`)) {
+		t.Fatalf("expected bodyHasTopLevelChatReasoningControlKeys to ignore plain message content")
+	}
+
+	// Duplicate and case-variant top-level reasoning/thinking keys rejected defensively.
+	for _, bad := range []string{
+		`{"model":"claude-opus-5.5-high","thinking":{"type":"disabled"},"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"claude-opus-5.5-high","Thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"gpt-6.2-astra-none","Reasoning_Effort":"high","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"gpt-6.2-astra-none","reasoning_effort":"high","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		if _, err := rewriteBodyForCandidateModelWithReasoning([]byte(bad), "openai/gpt-6.2-astra", "none", false); err == nil {
+			t.Fatalf("expected rewriteBodyForCandidateModelWithReasoning to reject %s", bad)
+		}
+	}
+}

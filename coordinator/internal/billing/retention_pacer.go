@@ -47,6 +47,8 @@ type retentionPacer struct {
 	// mayRun, when set, ends a long wait for the WAL early: it fails once the
 	// job is disabled or out of time.
 	mayRun func() error
+	// op names the job in slow-step warnings (a constant, never an id).
+	op string
 
 	walPath     string
 	walLimit    int64
@@ -63,9 +65,9 @@ type retentionPacer struct {
 	walWaited        time.Duration
 }
 
-func newRetentionPacer(ctx context.Context, db *sql.DB, maxHold, pause time.Duration, maxBatch int) *retentionPacer {
+func newRetentionPacer(ctx context.Context, db *sql.DB, op string, maxHold, pause time.Duration, maxBatch int) *retentionPacer {
 	p := &retentionPacer{
-		db: db, now: time.Now, sleep: sleepContext, maxHold: maxHold, pause: pause, maxBatch: max(maxBatch, 1),
+		db: db, op: op, now: time.Now, sleep: sleepContext, maxHold: maxHold, pause: pause, maxBatch: max(maxBatch, 1),
 		walLimit: sqliteutil.WALTruncateBytes, walWaitMax: retentionWALWaitMax,
 	}
 	p.size = min(retentionFirstBatch, p.maxBatch)
@@ -161,6 +163,9 @@ func (h retentionHoldTimer) end(n int) {
 	if p.contended {
 		p.contendedBatches++
 	}
+	// The transaction held the writer for lastHold: warn when that is slow
+	// (rate-limited; job name, duration and item count only).
+	sqliteutil.ObserveSlowStep(p.op, p.lastHold, int64(n))
 	switch {
 	case p.lastHold < p.maxHold:
 		p.size = min(max(2*n, 1), p.maxBatch)

@@ -56,6 +56,10 @@ func (s *Service) quoteUnlimitedPeriod(ctx context.Context, w http.ResponseWrite
 		return 0, 0, false
 	}
 	seats, price, err := ps.QuoteUnlimitedPeriod(ctx, accountID, seats, s.now().UTC())
+	if code, msg, refused := billing.PlanRefusal(err); refused {
+		writeError(w, http.StatusForbidden, "permission_error", code, msg)
+		return 0, 0, false
+	}
 	var short *billing.UnlimitedPaymentShortError
 	switch {
 	case err == nil:

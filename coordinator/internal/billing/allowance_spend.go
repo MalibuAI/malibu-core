@@ -498,8 +498,11 @@ ON CONFLICT(process_epoch) DO UPDATE SET heartbeat_at_utc = excluded.heartbeat_a
 func (s *Store) ReapAllowanceReservations(ctx context.Context, now time.Time, leaseTTL time.Duration) (int64, error) {
 	current := s.allowanceProcess.epoch()
 	staleBefore := now.Add(-leaseTTL).UTC().Format(time.RFC3339Nano)
+	// INDEXED BY: status has two values, so with statistics the planner
+	// would read every reservation instead of the few active ones (Epic #355
+	// query-plan gate).
 	rows, err := s.db.QueryContext(ctx, `
-SELECT r.account_id, r.request_id FROM allowance_reservations r
+SELECT r.account_id, r.request_id FROM allowance_reservations r INDEXED BY idx_allowance_reservations_status
   LEFT JOIN allowance_process_leases l ON l.process_epoch = r.process_epoch
  WHERE r.status = 'active' AND r.process_epoch <> ?
    AND (l.process_epoch IS NULL OR l.heartbeat_at_utc < ?)

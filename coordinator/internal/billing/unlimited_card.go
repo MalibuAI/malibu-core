@@ -107,6 +107,9 @@ func (s *Store) UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode s
 	if err := cardPaymentsAllowedQ(ctx, tx, accountID); err != nil {
 		return UnlimitedCheckoutCheck{}, err
 	}
+	if err := planPurchaseAllowedQ(ctx, tx, accountID, RenewalLockPlanUnlimited); err != nil {
+		return UnlimitedCheckoutCheck{}, err
+	}
 	if live, err := hasRow(ctx, tx, "precheck sub", `SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID); err != nil {
 		return UnlimitedCheckoutCheck{}, err
 	} else if live {

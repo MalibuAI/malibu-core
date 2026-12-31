@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.219 (2026-12-30, remove a retired seller database)
+**Version:** 0.9.220 (2026-12-31, plan non-renewal)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.220 (2026-12-31):** Plan routes and `POST /v1/balance/stripe/checkout` with a `plan` can answer `403 plan_not_renewed` (not retryable) when Malibu does not renew the plan for the account, or `403 subscriptions_unavailable` (not retryable) when the account can have no plan, and plan summaries can carry `renewal_locked` and `subscriptions_unavailable` (SPEC-005 v0.6.109 §2.1j, §2.1k). Adds the transactional `plan_non_renewal` email, sent once before the period ends, or after Malibu ended the plan, regardless of the notification opt-out; `notifications.plan_non_renewal_disabled` turns it off.
 
 **Change log v0.9.219 (2026-12-30):** The files of a retired seller database can be removed without access to the machine. `MACPROVIDER_GATEWAY_REPLICATION_REMOVE_RETIRED_DATABASES=seller` makes every start, as a primary or a standby, remove `seller-market.db` and its side files for good, before any database is opened. It is off by default. The gateway refuses to start with it unless `seller` is in `MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES`, the marketplace is off, and the path belongs to no database in use; `-check` removes nothing. `GET /admin/replication/status` lists what is left on disk in `retired_seller_files`, in every role with replication on: `[]` means none. It lists every name that starts with `seller-market.db`, also one that no start removes, such as a backup copy or a link. The field is missing while the marketplace is on.
 

@@ -104,6 +104,7 @@ type stripeSubscription struct {
 	CancelAtPeriodEnd  bool              `json:"cancel_at_period_end"`
 	CanceledAt         int64             `json:"canceled_at"`
 	CancelAt           int64             `json:"cancel_at"`
+	EndedAt            int64             `json:"ended_at"`
 	CollectionMethod   string            `json:"collection_method"`
 	PauseCollection    json.RawMessage   `json:"pause_collection"`
 	CurrentPeriodStart int64             `json:"current_period_start"`
@@ -116,6 +117,15 @@ type stripeSubscription struct {
 	PendingUpdate json.RawMessage `json:"pending_update"`
 	// LatestInvoice is the unexpanded invoice id (an object if expanded).
 	LatestInvoice json.RawMessage `json:"latest_invoice"`
+}
+
+// canceledAtMs is the time an ended subscription ended. Stripe's canceled_at
+// stays at the time a cancel at period end was asked for.
+func (s stripeSubscription) canceledAtMs() int64 {
+	if s.EndedAt > 0 {
+		return stripeSecToMs(s.EndedAt)
+	}
+	return stripeSecToMs(s.CanceledAt)
 }
 
 // latestInvoiceID returns the subscription's latest invoice id, expanded or not.

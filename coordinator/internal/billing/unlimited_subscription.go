@@ -1079,6 +1079,10 @@ func revokeStripeFundedUnlimitedTx(ctx context.Context, conn *sql.Conn, a, sub, 
 func attachUnlimitedBillingStatus(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, a string, now time.Time, st *UnlimitedStatus) error {
 	st.CancelAtPeriodEnd, st.TrialActive, st.TrialEligible = false, false, false
 	st.SubscriptionStatus, st.RenewalDateUTC, st.TrialEndsUTC, st.SubscriptionMode, st.SubscriptionSeats = "", "", "", "", 0
+	var err error
+	if st.RenewalLocked, st.SubscriptionsUnavailable, err = planLockFlagsQ(ctx, q, a, RenewalLockPlanUnlimited, ""); err != nil {
+		return err
+	}
 	var customerID string
 	if err := q.QueryRowContext(ctx, `SELECT stripe_customer_id FROM prepaid_stripe_customers WHERE account_id=?`, a).Scan(&customerID); err != nil && !unlimNoRows(err) {
 		return uErr("trial customer", err)
@@ -1087,7 +1091,7 @@ func attachUnlimitedBillingStatus(ctx context.Context, q allowanceDB, cfg config
 	if err != nil {
 		return err
 	}
-	st.TrialEligible, st.TrialCardRefusedUTC = cfg.TrialEnabled && !used, ""
+	st.TrialEligible, st.TrialCardRefusedUTC = cfg.TrialEnabled && !used && !st.RenewalLocked, ""
 	if st.TrialEligible {
 		if st.TrialCardRefusedUTC, err = unlimitedTrialCardRefusedUTC(ctx, q, a, now, 0); err != nil {
 			return err

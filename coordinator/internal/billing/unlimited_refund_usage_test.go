@@ -208,6 +208,41 @@ func TestRefundedWalletPeriodAfterConvert(t *testing.T) {
 	wantBalance(t, s, "acct_v", 0, 0)
 }
 
+// A refund of a period that is already over gives up its fee: other balance is
+// not taken, nothing is owed and a later period stays.
+func TestRefundedWalletPeriodAlreadyOver(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		revocation bool
+		abuse      bool
+	}{{"time ran out", true, false}, {"time ran out, revocation off", false, false}, {"revoked for abuse", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx, now := uSetup(t)
+			walletSales(s)
+			ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_top", "acct_x", 50_000_000, 0), now)))
+			ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_1", "acct_x", UnlimitedPriceCredits, 1), now)))
+			at := uMn(now, 5)
+			if tc.abuse {
+				ok(t, e2(s.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_x", Reason: UnlimitedRevokeReasonOperatorAbuse}, uMn(now, 1))))
+			} else {
+				at = uDy(now, 31)
+			}
+			ok(t, e2(s.CreditStripeDeposit(ctx, walletDeposit("pi_2", "acct_x", UnlimitedPriceCredits, 1), at)))
+			cfg := s.unlimitedPlanConfig()
+			cfg.RevocationEnabled = tc.revocation
+			s.SetUnlimitedPlanConfig(cfg)
+			refundOK(t, s, "ev1", "pi_1", 10_000_000, uMn(at, 1))
+			refundOK(t, s, "ev1", "pi_1", 10_000_000, uMn(at, 2))
+			wantBalance(t, s, "acct_x", 50_000_000, 0)
+			refundOK(t, s, "ev2", "pi_1", UnlimitedPriceCredits, uMn(at, 3))
+			wantBalance(t, s, "acct_x", 50_000_000, 0)
+			if st, err := s.GetUnlimitedStatus(ctx, "acct_x", uMn(at, 4)); err != nil || !st.Active {
+				t.Fatalf("later period must stay: %+v %v", st, err)
+			}
+		})
+	}
+}
+
 // Usage is priced at the rates in force at the refund, not at purchase.
 func TestOperatorRefundUsesRatesAtRefund(t *testing.T) {
 	s, ctx, now := uSetup(t)

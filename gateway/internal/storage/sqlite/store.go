@@ -283,6 +283,11 @@ func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
 //     quotaReservationsSweepIndexDDL). An older gateway ignores them. The
 //     first open of an existing database builds them, which reads
 //     quota_reservations once while holding the write lock.
+//   - idx_allowance_active_days_day / idx_oauth_states_expires /
+//     idx_public_issuance_surface_created (age-prune indexes, same
+//     migrate.go DDL; Epic #355 query-plan inventory). An older gateway
+//     ignores them. The first open builds each one, reading its table once
+//     while holding the write lock.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses
@@ -4805,8 +4810,12 @@ func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64,
 		if ctx.Err() != nil && total > 0 {
 			break
 		}
+		// One batch is one statement: a rate-limited slow-step warning (no
+		// ids) when it holds the writer too long.
+		batchBegan := time.Now()
 		res, err := s.db.ExecContext(ctx, pruneDemandEventsBatchSQL, cutoff, demandPruneBatchLimit)
 		if err != nil {
+			ObserveSlowStep("prune_demand_events", time.Since(batchBegan), -1)
 			if total > 0 && ctx.Err() != nil {
 				break
 			}
@@ -4816,6 +4825,7 @@ func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64,
 		if err != nil {
 			return total, err
 		}
+		ObserveSlowStep("prune_demand_events", time.Since(batchBegan), deleted)
 		total += deleted
 		if deleted < demandPruneBatchLimit {
 			break

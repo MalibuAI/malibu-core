@@ -66,6 +66,16 @@ func TestRenderPaymentEmailTemplatesAndBrandRules(t *testing.T) {
 	}
 }
 
+func TestRenderPaymentEmailSkipsZeroAmount(t *testing.T) {
+	for _, credits := range []int64{0, -5} {
+		for _, kind := range []string{"prepaid_topup", "auto_recharge", "malibu_plan", "unlimited_invoice"} {
+			if _, _, _, _, ok := RenderPaymentEmail(PaymentEvent{Kind: kind, AmountCredits: credits, EventType: "monthly", OccurredAtUTC: "2026-12-26T03:15:00Z"}); ok {
+				t.Fatalf("receipt for %s of %d credits", kind, credits)
+			}
+		}
+	}
+}
+
 type memPaymentEmailStore struct {
 	rows      map[string]string
 	finishErr error

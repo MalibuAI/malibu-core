@@ -167,6 +167,7 @@ const (
 	unlimitedZeroUsageTrialsPath = "/internal/plans/unlimited/zero-usage-trials"
 	unlimitedEndingPeriodsPath   = "/internal/plans/unlimited/ending-periods"
 	unlimitedLongWaitsPath       = "/internal/plans/unlimited/long-waits"
+	planNonRenewalNoticesPath    = "/internal/plans/non-renewal-notices"
 	unlimitedNudgeMaxRespBytes   = 1 << 20
 
 	// unlimitedRenewalReminderMinutes before the end the reminder goes out.
@@ -401,26 +402,48 @@ func (s *Server) RunPaymentEmailNotifier(ctx context.Context) {
 	if !cfg.Enabled || cfg.PaymentEmailsDisabled {
 		return
 	}
+	s.runTransactionalMail(ctx, "payment confirmation", func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
+		return notifications.NewPaymentEmailRunner(cfg, store, sender, s.fetchRecentPaymentEvents, lookup, s.notificationsPaused)
+	})
+}
+
+// RunPlanNonRenewalNotifier emails customers whose plan Malibu does not renew,
+// before the period ends, until ctx ends. Returns at once when notifications
+// are disabled or plan_non_renewal_disabled is true.
+func (s *Server) RunPlanNonRenewalNotifier(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.PlanNonRenewalDisabled {
+		return
+	}
+	s.runTransactionalMail(ctx, "plan non-renewal", func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
+		return notifications.NewPlanNonRenewalRunner(cfg, store, sender, s.fetchPlanNonRenewalNotices, lookup, s.notificationsPaused)
+	})
+}
+
+func (s *Server) fetchPlanNonRenewalNotices(ctx context.Context, afterID int64, limit int) ([]notifications.PlanNonRenewalNotice, error) {
+	var out struct {
+		Notices []notifications.PlanNonRenewalNotice `json:"notices"`
+	}
+	err := s.fetchUnlimitedMailPage(ctx, planNonRenewalNoticesPath, url.Values{}, afterID, limit, &out)
+	return out.Notices, err
+}
+
+// runTransactionalMail builds and runs one transactional email poller.
+func (s *Server) runTransactionalMail(ctx context.Context, name string, build func(notifications.PaymentEmailStore, notifications.Sender, notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error)) {
+	cfg := s.cfg.Notifications
 	store, ok := s.store.(notifications.PaymentEmailStore)
 	if !ok {
-		slog.Error("payment confirmation emails disabled: store does not support payment email log")
+		slog.Error(name + " emails disabled: store does not support payment email log")
 		return
 	}
 	sender := notifications.ResendClient{
 		APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun,
 	}
-	runner, err := notifications.NewPaymentEmailRunner(
-		cfg,
-		store,
-		sender,
-		s.fetchRecentPaymentEvents,
-		func(ctx context.Context, accountID string) (notifications.PaymentRecipient, error) {
-			return s.lookupPaymentRecipient(ctx, accountID, false)
-		},
-		s.notificationsPaused,
-	)
+	runner, err := build(store, sender, func(ctx context.Context, accountID string) (notifications.PaymentRecipient, error) {
+		return s.lookupPaymentRecipient(ctx, accountID, false)
+	})
 	if err != nil {
-		slog.Error("payment confirmation emails disabled", "error", err)
+		slog.Error(name+" emails disabled", "error", err)
 		return
 	}
 	// Use readStore for the cheap claim pre-filter (falls back to primary).
@@ -433,7 +456,7 @@ func (s *Server) RunPaymentEmailNotifier(ctx context.Context) {
 		return s.lookupPaymentRecipient(ctx, accountID, true)
 	})
 	runner.SetWriteGuard(s.EnterBackgroundWriter)
-	slog.Info("payment confirmation email poller started", "dry_run", cfg.DryRun, "max_age_minutes", cfg.PaymentEmailsMaxAgeOrDefault(), "poll_minutes", cfg.PaymentEmailsPollOrDefault())
+	slog.Info(name+" email poller started", "dry_run", cfg.DryRun, "poll", runner.PollInterval())
 	runner.Run(ctx)
 }
 
@@ -476,7 +499,7 @@ func (s *Server) fetchRecentPaymentEvents(ctx context.Context, maxAgeMinutes, li
 	return out.Events, nil
 }
 
-// lookupPaymentRecipient ignores quota_refill_enabled (transactional receipts).
+// lookupPaymentRecipient ignores quota_refill_enabled (transactional emails).
 func (s *Server) lookupPaymentRecipient(ctx context.Context, accountID string, usePrimary bool) (notifications.PaymentRecipient, error) {
 	src := s.readStore()
 	if usePrimary || src == nil {

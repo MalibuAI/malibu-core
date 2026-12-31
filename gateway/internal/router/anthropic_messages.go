@@ -183,7 +183,7 @@ func anthropicThinkingToReasoningEffort(raw json.RawMessage) (bool, string, erro
 	}
 	switch thinking.Type {
 	case "enabled":
-		if thinking.BudgetTokens != nil && *thinking.BudgetTokens >= 16384 {
+		if thinking.BudgetTokens != nil && *thinking.BudgetTokens >= chatReasoningHighBudgetThreshold {
 			return true, "high", nil
 		}
 		return true, "medium", nil

@@ -63,6 +63,7 @@ var (
 var _ UnlimitedCardStore = (*billing.Store)(nil)
 
 type UnlimitedCardStore interface {
+	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
 	UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode string, seats int, now time.Time) (billing.UnlimitedCheckoutCheck, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
 	GetUnlimitedSubscriptionByID(ctx context.Context, sub string) (billing.UnlimitedCardSubscription, bool, error)
@@ -785,6 +786,9 @@ func (s *Service) ResumeUnlimited(ctx context.Context, accountID string) error {
 		return err
 	}
 	defer unlock()
+	if err := us.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanUnlimited, sub.StripeSubscriptionID); err != nil {
+		return err
+	}
 	// Resuming agrees to a later card charge, so an account that may not pay
 	// by card, or could not use the plan because of an open dispute or an owed
 	// clawback, cannot do it.
@@ -906,6 +910,9 @@ func (s *Service) ChangeUnlimitedSeats(ctx context.Context, accountID string, se
 		if err := ss.CardPaymentsAllowed(ctx, accountID); err != nil {
 			return "", err
 		}
+		if err := us.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanUnlimited, st.ID); err != nil {
+			return "", err
+		}
 	}
 	updated, err := s.stripeClient.UpdateSubscriptionSeats(ctx, st.ID, item.ID, seats, increase)
 	if err != nil {
@@ -981,7 +988,7 @@ func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us Unlimited
 		seats = item.Quantity
 	}
 	now := s.now().UTC()
-	canceledAtMs := stripeSecToMs(st.CanceledAt)
+	canceledAtMs := st.canceledAtMs()
 	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)
 	if err != nil {
 		return err
@@ -1646,10 +1653,11 @@ func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardSt
 		}
 	}
 	if cancel && stripeSubscriptionLive(st.Status) {
-		if _, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); err != nil {
+		ended, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID)
+		if err != nil {
 			return unlimitedFail(fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err))
 		}
-		st.Status = "canceled"
+		st.Status, st.EndedAt = "canceled", ended.EndedAt
 	}
 	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, in.AccountID, 0); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
 		return unlimitedFail(err)

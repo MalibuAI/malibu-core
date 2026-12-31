@@ -72,6 +72,9 @@ func (h *UnlimitedGrantHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	res, err := h.deps.Store.GrantUnlimited(r.Context(), billing.GrantUnlimitedInput{
 		AccountID: req.AccountID, Note: req.Note, IdempotencyKey: req.IdempotencyKey,
 	}, h.deps.Now())
+	if writeGrantRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidInput):

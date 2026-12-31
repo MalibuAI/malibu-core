@@ -8025,7 +8025,7 @@ var gatewayEmittedErrorCodes = []string{
 	"email_send_failed", "email_code_invalid", "email_code_expired", "email_code_locked",
 	"account_link_ambiguous",
 	"promo_signin_required",
-	"invalid_seats", "plan_already_active", "plan_sold_out", "plan_sales_closed", "mode_unavailable", "balance_owed",
+	"invalid_seats", "plan_already_active", "plan_sold_out", "plan_not_renewed", "subscriptions_unavailable", "plan_sales_closed", "mode_unavailable", "balance_owed",
 	"account_deleted", "account_deletion_changed", "account_deletion_needs_support", "deletion_sign_in_required", "deletion_wallet_mismatch", "promo_sign_in_held",
 	"deletion_not_confirmed", "account_deletion_blocked", "account_deletion_unavailable", "account_deletion_unknown", "invalid_account_deletion", "deletion_account_not_found", "seller_account_deleted",
 	// SPEC-006 v0.9.166 replication fence.

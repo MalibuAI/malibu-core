@@ -32,6 +32,7 @@ var (
 		storage.EmailTemplatePaymentAutoRechargeConfirmed,
 		storage.EmailTemplatePaymentPlanConfirmed,
 		storage.EmailTemplatePaymentUnlimitedConfirmed,
+		storage.EmailTemplatePlanNonRenewal,
 	}
 	notificationStatsStatuses = []string{storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped}
 )

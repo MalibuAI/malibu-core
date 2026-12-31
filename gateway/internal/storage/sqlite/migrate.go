@@ -92,7 +92,7 @@ CREATE INDEX IF NOT EXISTS idx_quota_request ON quota_reservations(request_id);
 `
 
 // quotaReservationsSweepIndexDDL holds the partial indexes of the hold
-// expiry sweeps. It runs after
+// expiry sweeps and the age-prune indexes of the query-plan inventory. It runs after
 // quotaReservationsAuxiliaryDDL wherever that runs (fresh install and the
 // stale_held rebuild). Unversioned and additive: an older gateway ignores
 // these indexes.
@@ -103,6 +103,17 @@ const quotaReservationsSweepIndexDDL = `
 -- so they stay small while terminal rows accumulate.
 CREATE INDEX IF NOT EXISTS idx_quota_active_account_expires ON quota_reservations(account_id, expires_at) WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS idx_quota_active_expires ON quota_reservations(expires_at) WHERE status = 'active';
+
+-- Age prunes the query-plan inventory (query_plan_inventory_test.go) found
+-- reading whole tables. They ride here because this DDL runs last in
+-- migrate, after every covered table and column exists:
+--   - NoteAllowanceDay's weekly prune deletes allowance_active_days by day;
+--   - the OAuth state expiry prune deletes oauth_states by expires_at;
+--   - the issuance window prune deletes public_issuance_events by surface
+--     and age inside the issuance write transaction.
+CREATE INDEX IF NOT EXISTS idx_allowance_active_days_day ON allowance_active_days(day);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
+CREATE INDEX IF NOT EXISTS idx_public_issuance_surface_created ON public_issuance_events(surface, created_at);
 `
 
 const walletSessionDDL = `

@@ -258,6 +258,9 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if err := s.ensureAccountCardBlockTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureResellerTables(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureRenewalLockTables(ctx); err != nil {
 		return err
 	}
@@ -526,6 +529,11 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 	var d PrepaidDecision
 	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, accountID); bErr != nil {
+			return bErr
+		} else if blocked {
+			return ErrChildKeyForbidden
+		}
 		balance, err := prepaidBalance(ctx, conn, accountID)
 		if err != nil {
 			return err

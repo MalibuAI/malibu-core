@@ -221,7 +221,11 @@ type RoutedHoldAdmission struct {
 	// account is taken; with UnlimitedOverflow and payg_overflow it
 	// overflows a covered request the coordinator would admit under the plan.
 	UnlimitedSlotsFull bool
-	Now                time.Time
+	// ChildKey marks a request sent with a reseller child key (mp_subkey1...).
+	// The coordinator also checks prepaid_key_budgets.is_reseller_child = 1
+	// authoritatively and enforces strict PAYG-USDC-only isolation.
+	ChildKey bool
+	Now      time.Time
 }
 
 type RoutedHold struct {
@@ -333,6 +337,8 @@ type RoutedHold struct {
 	// offlineClockSkew reports that a late admit's offline_admitted_at was
 	// outside the trusted window; not stored.
 	offlineClockSkew bool
+	CryptoOnly       bool   `json:"crypto_only,omitempty"`
+	IsResellerChild  bool   `json:"is_reseller_child,omitempty"`
 	Status           string `json:"status"`
 	CreatedAt        string `json:"created_at"`
 	ClosedAt         string `json:"closed_at,omitempty"`
@@ -471,6 +477,8 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		{"routed_holds", "pass_applied", `ALTER TABLE routed_holds ADD COLUMN pass_applied INTEGER NOT NULL DEFAULT 0 CHECK(pass_applied IN (0,1))`},
 		{"routed_holds", "pass_tier", `ALTER TABLE routed_holds ADD COLUMN pass_tier TEXT NOT NULL DEFAULT ''`},
 		{"routed_billing_charges", "pass_applied", `ALTER TABLE routed_billing_charges ADD COLUMN pass_applied INTEGER NOT NULL DEFAULT 0 CHECK(pass_applied IN (0,1))`},
+		{"routed_holds", "crypto_only", `ALTER TABLE routed_holds ADD COLUMN crypto_only INTEGER NOT NULL DEFAULT 0 CHECK(crypto_only IN (0,1))`},
+		{"routed_holds", "is_reseller_child", `ALTER TABLE routed_holds ADD COLUMN is_reseller_child INTEGER NOT NULL DEFAULT 0 CHECK(is_reseller_child IN (0,1))`},
 	} {
 		exists, err := s.columnExists(ctx, item.table, item.column)
 		if err != nil {
@@ -806,7 +814,23 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	// when asked for it; a free access request never falls through to a
 	// paid admit.
 	if in.FreeAccess {
+		if in.ChildKey {
+			return RoutedHold{}, ErrChildKeyForbidden
+		}
 		return s.admitFreeAccessHold(ctx, in)
+	}
+	isChildModelForbidden := func() bool {
+		return s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) ||
+			IsWholesaleFreeSKU(in.Model) || IsWholesaleFreeSKU(in.NormalizedModel) ||
+			strings.HasSuffix(strings.ToLower(in.Model), "-free") ||
+			strings.HasSuffix(strings.ToLower(in.NormalizedModel), "-free") ||
+			in.VideoPricingMode != ""
+	}
+	if in.ChildKey {
+		if isChildModelForbidden() {
+			return RoutedHold{}, ErrChildKeyForbidden
+		}
+		in.Funding = RoutedFundingPrepaid
 	}
 	if s.IsFreeAccessModel(in.Model) {
 		return RoutedHold{}, ErrFreeAccessUnavailable
@@ -923,15 +947,47 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		wholesaleApplied := false
 		var memberDiscountBps int64
 
+		// Authoritative reseller child-key isolation: enforce PAYG-USDC-only
+		// even if the caller did not pass ChildKey=true. If KeyID is omitted
+		// on a reseller account or an account with any reseller child key,
+		// fail closed so an unattributed request cannot bypass isolation.
+		isChild := in.ChildKey
+		if !isChild {
+			blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID)
+			if bErr != nil {
+				return bErr
+			}
+			if blocked {
+				if in.KeyID == "" {
+					return ErrChildKeyForbidden
+				}
+				isChild = true
+			}
+		}
+		if isChild {
+			if in.FreeAccess || isChildModelForbidden() {
+				return ErrChildKeyForbidden
+			}
+			resellerRec, resellerFound, rErr := getResellerAccountQ(ctx, conn, in.AccountID)
+			if rErr != nil {
+				return rErr
+			}
+			if !resellerFound || resellerRec.Status != ResellerStatusActive {
+				return ErrResellerNotApproved
+			}
+			in.Funding = RoutedFundingPrepaid
+			in.UnlimitedOverflow = false
+		}
+
 		// Unlimited Plan: a covered text request from an entitled
 		// account is admitted on the prepaid lane with a zero bound, so it
 		// needs no balance and settles at 0 credits. An explicit allowance
-		// request keeps its own lane.
+		// request keeps its own lane. Child keys never inherit Unlimited.
 		var unlimited UnlimitedAdmit
 		var busy UnlimitedBusySettings
 		paygOverflow := false
 		unlimitedCfg := s.unlimitedPlanConfig()
-		if in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
+		if !isChild && in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
 			var uerr error
 			unlimited, uerr = admitUnlimitedCheckTx(ctx, conn, unlimitedCfg, in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
 			var paceErr *UnlimitedPaceError
@@ -975,10 +1031,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		unlimitedApplied, unlimitedAgents := unlimited.Applied, unlimited.Agents
 
 		// Malibu Pass: evaluated only when Unlimited Plan did not cover the
-		// request (and never for video/allowance/overflow holds).
+		// request (and never for child keys, video, allowance, or overflow holds).
 		var passAdmit PassAdmit
 		passFallback := false
-		if !unlimitedApplied && !paygOverflow && in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
+		if !isChild && !unlimitedApplied && !paygOverflow && in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
 			var perr error
 			passAdmit, perr = admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.Now)
 			passPaced = passAdmit.Paced
@@ -1141,12 +1197,28 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				}
 			} else {
 				available := bal.Available()
+				var cryptoAvail int64
+				if isChild {
+					// Reseller child keys spend strictly from unspent, unreserved
+					// non-Stripe crypto/wire headroom (never Stripe or promo funds),
+					// capped by the authoritative attribution headroom.
+					remaining, attr, chErr := ensureCryptoHeadroomRowTx(ctx, conn, in.AccountID, 0, 0, true)
+					if chErr != nil {
+						return chErr
+					}
+					reservedCrypto, rcErr := reservedCryptoOnlyHoldsTx(ctx, conn, in.AccountID)
+					if rcErr != nil {
+						return rcErr
+					}
+					cryptoAvail = max(min(remaining, max(attr.cryptoPaid-attr.alreadyAttribs, 0))-reservedCrypto, 0)
+					available = min(bal.USDCAvailable(), cryptoAvail)
+				}
 				if !in.ClampOutputTokens {
 					if available <= 0 {
 						// Preserve the two-step ClampOutputTokens fallback into
 						// remaining stake allowance for auto-funded stakers with
 						// $0 available prepaid balance.
-						if in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
+						if !isChild && in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
 							granted, spent, held, aErr := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 							if aErr != nil {
 								return aErr
@@ -1164,18 +1236,20 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					if err != nil {
 						return err
 					}
-					stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
+					stripeFunded = !isChild && hasStripe && cryptoHeadroom < effectiveBound
 					ka, err = s.storePrepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 					if err != nil {
 						return err
 					}
-					promoBound = min(effectiveBound, bal.PromoAvailable())
-					if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
-						return err
+					if !isChild {
+						promoBound = min(effectiveBound, bal.PromoAvailable())
+						if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
+							return err
+						}
 					}
 				} else {
 					switchedToAllowance := false
-					if effectiveBound > available && in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
+					if !isChild && effectiveBound > available && in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
 						granted, spent, held, aErr := allowanceBalanceTx(ctx, conn, in.AccountID, day, in.Now)
 						if aErr != nil {
 							return aErr
@@ -1269,10 +1343,12 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 						if err != nil {
 							return err
 						}
-						stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
-						promoBound = min(effectiveBound, bal.PromoAvailable())
-						if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
-							return err
+						stripeFunded = !isChild && hasStripe && cryptoHeadroom < effectiveBound
+						if !isChild {
+							promoBound = min(effectiveBound, bal.PromoAvailable())
+							if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -1349,6 +1425,12 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 			paygOverflowInt, billingMode = 1, RoutedBillingModePaygOverflow
 		}
+		cryptoOnlyInt := 0
+		isChildInt := 0
+		if isChild {
+			cryptoOnlyInt = 1
+			isChildInt = 1
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
@@ -1357,15 +1439,15 @@ INSERT INTO routed_holds (
     wholesale_applied, member_discount_bps, unlimited_applied, unlimited_provisional_units, payg_overflow,
     pass_applied, pass_tier,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
-    prompt_cache_write_ppm, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+    prompt_cache_write_ppm, crypto_only, is_reseller_child, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
 			in.MaxPromptTokens, effectiveMaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
 			wholesaleAppliedInt, memberDiscountBps, unlimitedAppliedInt, unlimitedProvisional, paygOverflowInt,
 			passAppliedInt, passTier,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
-			in.PromptCacheWritePPM, createdAt); err != nil {
+			in.PromptCacheWritePPM, cryptoOnlyInt, isChildInt, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
 		}
 		// SPEC-052-R006: a no-op unless a prepaid admission prepared a key.
@@ -1383,7 +1465,7 @@ INSERT INTO routed_holds (
 			offlineEligible = true
 			unlimitedOfflineUnits = unlimited.OfflineUnits
 			unlimitedInputWeightPPM = max(unlimitedCfg.FairUseInputWeightPPM, 0)
-		} else if prepaidLane && chosenFunding == RoutedFundingPrepaid && !paygOverflow && !passApplied && !passFallback {
+		} else if !isChild && prepaidLane && chosenFunding == RoutedFundingPrepaid && !paygOverflow && !passApplied && !passFallback {
 			// An overflow or Pass fallback hold is never offline-eligible:
 			// offline admission must not learn a covered model as a prepaid one.
 			prepaidAvailableAfter = max(prepaidBal.USDCAvailable()-max(effectiveBound-promoBound, 0), 0)
@@ -1433,6 +1515,8 @@ INSERT INTO routed_holds (
 			VideoBoundCredits:           videoBoundCredits,
 			VideoRateCardSHA256:         in.VideoRateCardSHA256,
 			VideoVisualIncludedInPrompt: in.VideoPricingMode != "" && in.VideoVisualIncludedInPrompt,
+			CryptoOnly:                  isChild,
+			IsResellerChild:             isChild,
 			OfflineEligible:             offlineEligible,
 			PrepaidAvailableCredits:     prepaidAvailableAfter,
 			KeyRemainingCredits:         ka.remainingAfter(),
@@ -1661,6 +1745,9 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return invalid("account_id, request_id and model are required")
 	}
+	if in.ChildKey {
+		return RoutedHold{}, RoutedLateAdmitOutcomeInvalid, ErrChildKeyForbidden
+	}
 	if !isGatewayRoutedHoldID(in.HoldID) {
 		return invalid("hold_id must be rh_ and 32 lowercase hex characters")
 	}
@@ -1750,6 +1837,12 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	outcome := RoutedLateAdmitOutcomeError
 	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID); bErr != nil {
+			return bErr
+		} else if blocked {
+			outcome = RoutedLateAdmitOutcomeInvalid
+			return ErrChildKeyForbidden
+		}
 		if existing, found, err := scanRoutedHoldByID(ctx, conn, in.HoldID); err != nil {
 			return err
 		} else if found {
@@ -2356,7 +2449,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			// payouts so total treasury outflow stays bounded below 100% of collected
 			// USDC. Legacy flat wholesale rates still skip affiliate commission; pure
 			// member-tier percentage discounts remain eligible with a post-discount margin cap.
-			if eligibleUSDC > 0 && !hold.Offline && supplierOfferID == "" && (!hold.WholesaleApplied || hold.MemberDiscountBps > 0) {
+			if eligibleUSDC > 0 && !hold.Offline && !hold.IsResellerChild && supplierOfferID == "" && (!hold.WholesaleApplied || hold.MemberDiscountBps > 0) {
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
 				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, grossCredits, 0, hold.MemberDiscountBps, in.Now); err != nil {
 					return err
@@ -2624,6 +2717,8 @@ func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string)
 	var offlineInt int
 	var freeAccessInt int
 	var freeAccessModelCountedInt int
+	var cryptoOnlyInt int
+	var isChildInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
@@ -2631,7 +2726,8 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        wholesale_applied, member_discount_bps, unlimited_applied, pass_applied, pass_tier,
        video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
-       status, created_at, closed_at, offline, offline_admitted_at, free_access_applied, free_access_tier, free_access_model_counted, prompt_cache_write_ppm
+       status, created_at, closed_at, offline, offline_admitted_at, free_access_applied, free_access_tier, free_access_model_counted, prompt_cache_write_ppm,
+       crypto_only, is_reseller_child
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
@@ -2640,6 +2736,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 		&wholesaleAppliedInt, &h.MemberDiscountBps, &unlimitedAppliedInt, &passAppliedInt, &h.PassTier,
 		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
 		&h.Status, &h.CreatedAt, &closed, &offlineInt, &h.OfflineAdmittedAt, &freeAccessInt, &h.FreeAccessTier, &freeAccessModelCountedInt, &h.PromptCacheWritePPM,
+		&cryptoOnlyInt, &isChildInt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoutedHold{}, false, nil
@@ -2656,6 +2753,8 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 	h.Offline = offlineInt == 1
 	h.FreeAccessApplied = freeAccessInt == 1
 	h.freeAccessModelCounted = freeAccessModelCountedInt == 1
+	h.CryptoOnly = cryptoOnlyInt == 1
+	h.IsResellerChild = isChildInt == 1
 	return h, true, nil
 }
 

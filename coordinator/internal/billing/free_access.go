@@ -413,6 +413,11 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 	var out RoutedHold
 	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID); bErr != nil {
+			return bErr
+		} else if blocked {
+			return ErrChildKeyForbidden
+		}
 		if _, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID); err != nil {
 			return err
 		} else if found {

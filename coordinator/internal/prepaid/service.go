@@ -554,8 +554,17 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.submitDepositTx(w, r, account[0])
 	case route == "key-budgets" && r.Method == http.MethodGet:
 		s.listKeyBudgets(w, r, account[0])
+	case route == "key-budgets/batch" && r.Method == http.MethodPost:
+		s.batchKeyBudgets(w, r, account[0])
+	case strings.HasPrefix(route, "key-budgets/") && strings.HasSuffix(route, "/topup") && r.Method == http.MethodPost:
+		keyID := strings.TrimSuffix(strings.TrimPrefix(route, "key-budgets/"), "/topup")
+		s.topUpKeyBudget(w, r, account[0], keyID)
+	case strings.HasPrefix(route, "key-budgets/") && r.Method == http.MethodGet:
+		s.getKeyBudget(w, r, account[0], strings.TrimPrefix(route, "key-budgets/"))
 	case strings.HasPrefix(route, "key-budgets/") && r.Method == http.MethodPut:
 		s.putKeyBudget(w, r, account[0], strings.TrimPrefix(route, "key-budgets/"))
+	case route == "reseller-status" && r.Method == http.MethodGet:
+		s.getResellerStatus(w, r, account[0])
 	case route == "balance-alerts" && r.Method == http.MethodGet:
 		s.getBalanceAlert(w, r, account[0])
 	case route == "balance-alerts" && r.Method == http.MethodPut:

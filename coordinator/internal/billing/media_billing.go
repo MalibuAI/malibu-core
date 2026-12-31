@@ -489,7 +489,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 					return err
 				}
 				cryptoPaid, alreadyAttribs := attr.cryptoPaid, attr.alreadyAttribs
-				reservedCryptoOnly, err := reservedCryptoOnlyMediaHoldsTx(ctx, conn, in.AccountID)
+				reservedCryptoOnly, err := reservedCryptoOnlyHoldsTx(ctx, conn, in.AccountID)
 				if err != nil {
 					return err
 				}

@@ -368,6 +368,9 @@ type admitRequest struct {
 	// are all taken (meaningful only with unlimited_overflow). Ignored on
 	// late admit.
 	UnlimitedSlotsFull bool `json:"unlimited_slots_full,omitempty"`
+	// ChildKey marks a request authenticated by a reseller child key
+	// (mp_subkey1...). Coordinator also checks prepaid_key_budgets.is_reseller_child.
+	ChildKey bool `json:"child_key,omitempty"`
 }
 
 type admitResponse struct {
@@ -663,6 +666,7 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		AccountVerified:           req.AccountVerified,
 		UnlimitedOverflow:         req.UnlimitedOverflow,
 		UnlimitedSlotsFull:        req.UnlimitedOverflow && req.UnlimitedSlotsFull,
+		ChildKey:                  req.ChildKey,
 		Now:                       s.now(),
 	}
 	if req.CacheWrite {
@@ -714,6 +718,10 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 			errObj["unclampable"] = true
 		}
 		writeJSON(w, http.StatusPaymentRequired, map[string]any{"error": errObj})
+	case errors.Is(err, billing.ErrChildKeyForbidden):
+		writeError(w, http.StatusForbidden, "permission_error", "child_key_forbidden", "This operation is not allowed for reseller child keys")
+	case errors.Is(err, billing.ErrResellerNotApproved):
+		writeError(w, http.StatusForbidden, "permission_error", "reseller_suspended", "This reseller account is not active")
 	case errors.Is(err, billing.ErrKeyModelNotAllowed):
 		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
 	case errors.Is(err, billing.ErrKeyBudgetExceeded):

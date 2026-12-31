@@ -396,6 +396,7 @@ type KeyBudget struct {
 	SpendAlertWebhookURL    string   `json:"spend_alert_webhook_url,omitempty"`
 	SpendAlertThresholdsPct []int    `json:"spend_alert_thresholds_pct"`
 	SpendAlertSecretSet     bool     `json:"spend_alert_secret_set"`
+	IsResellerChild         bool     `json:"is_reseller_child,omitempty"`
 }
 
 // KeyBudgetUpdate describes a partial update to one key's safety controls.
@@ -414,6 +415,10 @@ type KeyBudgetUpdate struct {
 	SetSpendAlertThresholds bool
 	SpendAlertThresholdsPct []int
 	RotateSpendAlertSecret  bool
+	// SetIsResellerChild marks the key as an immutable reseller child key.
+	// Once set to true (1), it can never be cleared back to false (0).
+	SetIsResellerChild bool
+	IsResellerChild    bool
 }
 
 // KeySpendAlert is one pending per-key threshold crossing queued for async
@@ -464,6 +469,7 @@ func (s *Store) ensureKeyBudgetTables(ctx context.Context) error {
 		{"spend_alert_webhook_url", `ALTER TABLE prepaid_key_budgets ADD COLUMN spend_alert_webhook_url TEXT NOT NULL DEFAULT ''`},
 		{"spend_alert_signing_secret", `ALTER TABLE prepaid_key_budgets ADD COLUMN spend_alert_signing_secret TEXT NOT NULL DEFAULT ''`},
 		{"spend_alert_thresholds_json", `ALTER TABLE prepaid_key_budgets ADD COLUMN spend_alert_thresholds_json TEXT NOT NULL DEFAULT '[]'`},
+		{"is_reseller_child", `ALTER TABLE prepaid_key_budgets ADD COLUMN is_reseller_child INTEGER NOT NULL DEFAULT 0 CHECK(is_reseller_child IN (0, 1))`},
 	} {
 		exists, err := s.columnExists(ctx, "prepaid_key_budgets", item.column)
 		if err != nil {
@@ -490,6 +496,7 @@ type keyRow struct {
 	spendAlertWebhookURL    string
 	spendAlertSigningSecret string
 	spendAlertThresholds    []int
+	isResellerChild         bool
 }
 
 func parseStringSliceJSON(raw string) []string {
@@ -574,15 +581,18 @@ func loadKeyRowTx(ctx context.Context, q allowanceDB, accountID, keyID string) (
 	var r keyRow
 	var budget sql.NullInt64
 	var allowedJSON, thresholdsJSON string
+	var isChild int
 	err := q.QueryRowContext(ctx, `
 SELECT budget_credits, spent_credits, epoch_unix_ns,
        allowed_models_json, default_trust_tier, budget_interval, budget_period_start_utc,
-       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json
+       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json,
+       is_reseller_child
   FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ?`,
 		accountID, keyID).Scan(
 		&budget, &r.spent, &r.epoch,
 		&allowedJSON, &r.defaultTrustTier, &r.budgetInterval, &r.budgetPeriodStart,
 		&r.spendAlertWebhookURL, &r.spendAlertSigningSecret, &thresholdsJSON,
+		&isChild,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return keyRow{}, false, nil
@@ -602,6 +612,7 @@ SELECT budget_credits, spent_credits, epoch_unix_ns,
 	}
 	r.allowedModels = parseStringSliceJSON(allowedJSON)
 	r.spendAlertThresholds = parseIntSliceJSON(thresholdsJSON)
+	r.isResellerChild = isChild != 0
 	return r, true, nil
 }
 
@@ -1111,7 +1122,8 @@ func (s *Store) readKeyBudgets(ctx context.Context, accountID string, now time.T
 	rows, err := s.db.QueryContext(ctx, `
 SELECT key_id, budget_credits, spent_credits,
        allowed_models_json, default_trust_tier, budget_interval, budget_period_start_utc,
-       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json
+       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json,
+       is_reseller_child
   FROM prepaid_key_budgets WHERE account_id = ? ORDER BY key_id`, accountID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("key budget: list: %w", err)
@@ -1124,10 +1136,12 @@ SELECT key_id, budget_credits, spent_credits,
 		var r keyRow
 		var budget sql.NullInt64
 		var allowedJSON, thresholdsJSON string
+		var isChild int
 		if err := rows.Scan(
 			&keyID, &budget, &r.spent,
 			&allowedJSON, &r.defaultTrustTier, &r.budgetInterval, &r.budgetPeriodStart,
 			&r.spendAlertWebhookURL, &r.spendAlertSigningSecret, &thresholdsJSON,
+			&isChild,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -1143,12 +1157,321 @@ SELECT key_id, budget_credits, spent_credits,
 		}
 		r.allowedModels = parseStringSliceJSON(allowedJSON)
 		r.spendAlertThresholds = parseIntSliceJSON(thresholdsJSON)
+		r.isResellerChild = isChild != 0
 		if r.budgetInterval != BudgetIntervalNone && r.budgetPeriodStart != BudgetPeriodStart(r.budgetInterval, now) {
 			stale = append(stale, keyID)
 		}
 		out = append(out, keyBudgetView(keyID, r))
 	}
 	return out, stale, rows.Err()
+}
+
+// GetKeyBudgetAt performs an O(1) primary-key lookup of one key's policy and
+// spend, rolling over only that key when its UTC period has advanced.
+func (s *Store) GetKeyBudgetAt(ctx context.Context, accountID, keyID string, now time.Time) (KeyBudget, bool, error) {
+	if accountID == "" || !ValidKeyID(keyID) {
+		return KeyBudget{}, false, ErrPrepaidInvalid
+	}
+	kr, ok, err := loadKeyRowTx(ctx, s.db, accountID, keyID)
+	if err != nil || !ok {
+		return KeyBudget{}, ok, err
+	}
+	if kr.budgetInterval != BudgetIntervalNone && kr.budgetPeriodStart != BudgetPeriodStart(kr.budgetInterval, now) {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			cur, found, err := loadKeyRowTx(ctx, conn, accountID, keyID)
+			if err != nil || !found {
+				return err
+			}
+			updated, err := rolloverKeyRowTx(ctx, conn, accountID, keyID, cur, now)
+			if err != nil {
+				return err
+			}
+			kr = updated
+			return nil
+		}); err != nil {
+			return KeyBudget{}, false, err
+		}
+	}
+	return keyBudgetView(keyID, kr), true, nil
+}
+
+// KeyBudgetsPageAt returns a bounded cursor-paginated slice of key budgets
+// (default 50, max 200). Rollover is applied lazily per key on the page only.
+func (s *Store) KeyBudgetsPageAt(ctx context.Context, accountID, cursor string, limit int, now time.Time) ([]KeyBudget, string, error) {
+	if accountID == "" {
+		return nil, "", ErrPrepaidInvalid
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	if cursor != "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT key_id, budget_credits, spent_credits,
+       allowed_models_json, default_trust_tier, budget_interval, budget_period_start_utc,
+       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json,
+       is_reseller_child
+  FROM prepaid_key_budgets
+ WHERE account_id = ? AND key_id > ?
+ ORDER BY key_id ASC
+ LIMIT ?`, accountID, cursor, limit+1)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT key_id, budget_credits, spent_credits,
+       allowed_models_json, default_trust_tier, budget_interval, budget_period_start_utc,
+       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json,
+       is_reseller_child
+  FROM prepaid_key_budgets
+ WHERE account_id = ?
+ ORDER BY key_id ASC
+ LIMIT ?`, accountID, limit+1)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("key budget: page: %w", err)
+	}
+	defer rows.Close()
+	out := []KeyBudget{}
+	for rows.Next() {
+		var keyID string
+		var r keyRow
+		var budget sql.NullInt64
+		var allowedJSON, thresholdsJSON string
+		var isChild int
+		if err := rows.Scan(
+			&keyID, &budget, &r.spent,
+			&allowedJSON, &r.defaultTrustTier, &r.budgetInterval, &r.budgetPeriodStart,
+			&r.spendAlertWebhookURL, &r.spendAlertSigningSecret, &thresholdsJSON,
+			&isChild,
+		); err != nil {
+			return nil, "", err
+		}
+		if budget.Valid {
+			v := budget.Int64
+			r.budget = &v
+		}
+		if r.budgetInterval == "" {
+			r.budgetInterval = BudgetIntervalNone
+		}
+		if r.defaultTrustTier == "" {
+			r.defaultTrustTier = DefaultTrustTierStandard
+		}
+		r.allowedModels = parseStringSliceJSON(allowedJSON)
+		r.spendAlertThresholds = parseIntSliceJSON(thresholdsJSON)
+		r.isResellerChild = isChild != 0
+		out = append(out, keyBudgetView(keyID, r))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	nextCursor := ""
+	if len(out) > limit {
+		out = out[:limit]
+		nextCursor = out[len(out)-1].KeyID
+	}
+	// Collect stale keys strictly from the returned page (never the dropped
+	// limit+1 lookahead row).
+	var stale []string
+	periodCache := map[string]string{}
+	for _, b := range out {
+		if b.BudgetInterval == BudgetIntervalNone {
+			continue
+		}
+		want, ok := periodCache[b.BudgetInterval]
+		if !ok {
+			want = BudgetPeriodStart(b.BudgetInterval, now)
+			periodCache[b.BudgetInterval] = want
+		}
+		if b.BudgetPeriodStart != want {
+			stale = append(stale, b.KeyID)
+		}
+	}
+	if len(stale) > 0 {
+		// Cap per-transaction rollovers to bound write-lock hold time on large pages;
+		// any remaining stale keys roll lazily on their next read or admission.
+		if len(stale) > 25 {
+			stale = stale[:25]
+		}
+		updated := make(map[string]keyRow, len(stale))
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			for _, keyID := range stale {
+				cur, ok, err := loadKeyRowTx(ctx, conn, accountID, keyID)
+				if err != nil || !ok {
+					if err != nil {
+						return err
+					}
+					continue
+				}
+				kr, err := rolloverKeyRowTx(ctx, conn, accountID, keyID, cur, now)
+				if err != nil {
+					return err
+				}
+				updated[keyID] = kr
+			}
+			return nil
+		}); err != nil {
+			return nil, "", err
+		}
+		for i := range out {
+			if kr, ok := updated[out[i].KeyID]; ok {
+				out[i] = keyBudgetView(out[i].KeyID, kr)
+			}
+		}
+	}
+	return out, nextCursor, nil
+}
+
+// GetKeyBudgetsBatchAt fetches up to 200 keys' policies in a single call
+// (used by paginated GET /v1/keys to avoid N+1 coordinator RPCs).
+func (s *Store) GetKeyBudgetsBatchAt(ctx context.Context, accountID string, keyIDs []string, now time.Time) ([]KeyBudget, error) {
+	if accountID == "" || len(keyIDs) > 200 {
+		return nil, ErrPrepaidInvalid
+	}
+	if len(keyIDs) == 0 {
+		return []KeyBudget{}, nil
+	}
+	out := make([]KeyBudget, 0, len(keyIDs))
+	var stale []string
+	for _, keyID := range keyIDs {
+		if !ValidKeyID(keyID) {
+			return nil, ErrPrepaidInvalid
+		}
+		kr, ok, err := loadKeyRowTx(ctx, s.db, accountID, keyID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if kr.budgetInterval != BudgetIntervalNone && kr.budgetPeriodStart != BudgetPeriodStart(kr.budgetInterval, now) {
+			stale = append(stale, keyID)
+		}
+		out = append(out, keyBudgetView(keyID, kr))
+	}
+	if len(stale) > 0 {
+		// Cap per-transaction rollovers to bound write-lock hold time on large pages;
+		// any remaining stale keys roll lazily on their next read or admission.
+		if len(stale) > 25 {
+			stale = stale[:25]
+		}
+		updated := make(map[string]keyRow, len(stale))
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			for _, keyID := range stale {
+				cur, ok, err := loadKeyRowTx(ctx, conn, accountID, keyID)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+				kr, err := rolloverKeyRowTx(ctx, conn, accountID, keyID, cur, now)
+				if err != nil {
+					return err
+				}
+				updated[keyID] = kr
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if kr, ok := updated[out[i].KeyID]; ok {
+				out[i] = keyBudgetView(out[i].KeyID, kr)
+			}
+		}
+	}
+	return out, nil
+}
+
+// TopUpKeyBudget atomically adds delta (> 0) credits to a reseller child key's
+// non-null, non-rolling budget inside BEGIN IMMEDIATE, enforcing overflow <=
+// MaxKeyBudgetCredits and optional coordinator-side idempotency.
+func (s *Store) TopUpKeyBudget(ctx context.Context, accountID, keyID string, delta int64, now time.Time) (KeyBudget, error) {
+	b, _, err := s.TopUpKeyBudgetIdempotent(ctx, accountID, keyID, "", delta, now)
+	return b, err
+}
+
+// TopUpKeyBudgetIdempotent applies an atomic exactly-once top-up inside a
+// single BEGIN IMMEDIATE transaction. On replay, the top-up is not applied a
+// second time and the current consistent KeyBudget row is returned with
+// replayed=true.
+func (s *Store) TopUpKeyBudgetIdempotent(ctx context.Context, accountID, keyID, idempotencyKey string, delta int64, now time.Time) (KeyBudget, bool, error) {
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if accountID == "" || !ValidKeyID(keyID) || delta <= 0 || delta > MaxKeyBudgetCredits || len(idempotencyKey) > 128 {
+		return KeyBudget{}, false, ErrPrepaidInvalid
+	}
+	var out KeyBudget
+	var replayed bool
+	nowStr := now.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if idempotencyKey != "" {
+			var prevDelta int64
+			err := conn.QueryRowContext(ctx, `
+SELECT delta_credits
+  FROM reseller_key_topup_idempotency
+ WHERE account_id = ? AND key_id = ? AND idempotency_key = ?`,
+				accountID, keyID, idempotencyKey).Scan(&prevDelta)
+			if err == nil {
+				if prevDelta != delta {
+					return ErrKeyBudgetIdempotencyConflict
+				}
+				kr, found, lerr := loadKeyRowTx(ctx, conn, accountID, keyID)
+				if lerr != nil {
+					return lerr
+				}
+				if !found || !kr.isResellerChild {
+					return ErrChildKeyForbidden
+				}
+				out = keyBudgetView(keyID, kr)
+				replayed = true
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("key budget: topup idempotency lookup: %w", err)
+			}
+		}
+		kr, found, err := loadKeyRowTx(ctx, conn, accountID, keyID)
+		if err != nil {
+			return err
+		}
+		if !found || !kr.isResellerChild {
+			return ErrChildKeyForbidden
+		}
+		if kr.budgetInterval != BudgetIntervalNone {
+			return ErrKeyBudgetTopUpInterval
+		}
+		if kr.budget == nil {
+			return ErrKeyBudgetTopUpRequiresCap
+		}
+		base := *kr.budget
+		if delta > MaxKeyBudgetCredits-base {
+			return ErrKeyBudgetOverflow
+		}
+		next := base + delta
+		kr.budget = &next
+		if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_key_budgets
+   SET budget_credits = ?, updated_at_utc = ?
+ WHERE account_id = ? AND key_id = ?`,
+			next, nowStr, accountID, keyID); err != nil {
+			return fmt.Errorf("key budget: topup: %w", err)
+		}
+		if idempotencyKey != "" {
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO reseller_key_topup_idempotency
+    (account_id, key_id, idempotency_key, delta_credits, budget_after_credits, created_at_utc)
+VALUES (?, ?, ?, ?, ?, ?)`,
+				accountID, keyID, idempotencyKey, delta, next, nowStr); err != nil {
+				return fmt.Errorf("key budget: topup idempotency insert: %w", err)
+			}
+		}
+		out = keyBudgetView(keyID, kr)
+		return nil
+	})
+	return out, replayed, err
 }
 
 func keyBudgetView(keyID string, r keyRow) KeyBudget {
@@ -1179,6 +1502,7 @@ func keyBudgetView(keyID string, r keyRow) KeyBudget {
 		SpendAlertWebhookURL:    r.spendAlertWebhookURL,
 		SpendAlertThresholdsPct: slices.Clone(thresholds),
 		SpendAlertSecretSet:     r.spendAlertSigningSecret != "",
+		IsResellerChild:         r.isResellerChild,
 	}
 }
 
@@ -1240,7 +1564,13 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 		if u.SetBudgetCredits {
 			kr.budget = u.BudgetCredits
 		}
+		if u.SetIsResellerChild && u.IsResellerChild {
+			kr.isResellerChild = true
+		}
 		if u.SetBudgetInterval {
+			if kr.isResellerChild && u.BudgetInterval != BudgetIntervalNone {
+				return ErrKeyBudgetTopUpInterval
+			}
 			changed := u.BudgetInterval != kr.budgetInterval
 			kr.budgetInterval = u.BudgetInterval
 			if changed {
@@ -1252,6 +1582,8 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 					return err
 				}
 			}
+		} else if kr.isResellerChild && kr.budgetInterval != BudgetIntervalNone {
+			return ErrKeyBudgetTopUpInterval
 		}
 		if u.SetAllowedModels {
 			kr.allowedModels = normModels
@@ -1306,17 +1638,21 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 				return err
 			}
 		}
+		isChildInt := 0
+		if kr.isResellerChild {
+			isChildInt = 1
+		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_key_budgets
    SET budget_credits = ?, spent_credits = ?, epoch_unix_ns = ?,
        allowed_models_json = ?, default_trust_tier = ?, budget_interval = ?, budget_period_start_utc = ?,
        spend_alert_webhook_url = ?, spend_alert_signing_secret = ?, spend_alert_thresholds_json = ?,
-       updated_at_utc = ?
+       is_reseller_child = ?, updated_at_utc = ?
  WHERE account_id = ? AND key_id = ?`,
 			nullableCredits(kr.budget), kr.spent, kr.epoch,
 			marshalStringSliceJSON(kr.allowedModels), kr.defaultTrustTier, kr.budgetInterval, kr.budgetPeriodStart,
 			kr.spendAlertWebhookURL, kr.spendAlertSigningSecret, marshalIntSliceJSON(kr.spendAlertThresholds),
-			now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
+			isChildInt, now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
 			return fmt.Errorf("key budget: update: %w", err)
 		}
 		out = keyBudgetView(keyID, kr)

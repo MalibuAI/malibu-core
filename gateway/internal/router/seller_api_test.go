@@ -136,6 +136,10 @@ func newSellerAPIEnvConfig(t *testing.T, enabled bool, githubID string, extra fu
 				"promo_grant_id": "seller_conv:scv_test1", "idempotency_key": idem, "created_at_utc": "2026-12-16T12:00:00Z",
 			})
 		default:
+			if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+				writeJSON(w, http.StatusNotFound, map[string]any{})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{})
 		}
 	}))

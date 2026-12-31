@@ -25,6 +25,10 @@ func TestCardPaymentsDisabledReachesBuyer(t *testing.T) {
 			return responseWithBody(http.StatusOK, jsonHeader, `{"enabled":false,"card_payments_disabled":true}`), nil
 		case "/internal/prepaid/key-budgets":
 			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
+		default:
+			if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+				return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+			}
 		}
 		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
 	})}

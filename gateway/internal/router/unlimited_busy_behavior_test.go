@@ -459,6 +459,9 @@ func TestGatewayProxiesUnlimitedBusyBehavior(t *testing.T) {
 			body, _ = io.ReadAll(r.Body)
 		}
 		if !strings.HasPrefix(r.URL.Path, "/internal/plans/") {
+			if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+				return responseWithBody(http.StatusNotFound, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+			}
 			// The PUT's key-lock check reads key budgets: none set.
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"budgets":[]}`), nil
 		}
@@ -548,6 +551,9 @@ func testBusyBehaviorPutRestricted(t *testing.T, policy string) {
 		if strings.HasPrefix(r.URL.Path, "/internal/plans/") {
 			plansCalls++
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"busy_behavior":"wait","slow_lane_overflow":false}`), nil
+		}
+		if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
 		}
 		body := `{"data":[{"key_id":"` + keyID + `",` + policy + `}]}`
 		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, body), nil

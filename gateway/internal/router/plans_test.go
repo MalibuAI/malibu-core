@@ -208,6 +208,9 @@ func TestStripeCheckoutStripsSpoofedPrepaidHeadersAndInjectsGatewayResourceURL(t
 		if r.Body != nil {
 			_, _ = io.Copy(io.Discard, r.Body)
 		}
+		if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+		}
 		if r.URL.Path != "/internal/prepaid/stripe/checkout" {
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"keys":[]}`), nil
 		}

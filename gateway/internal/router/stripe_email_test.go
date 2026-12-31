@@ -30,6 +30,9 @@ func TestStripeRoutesForwardVerifiedBuyerEmailAndRejectSpoof(t *testing.T) {
 		case "/internal/prepaid/stripe/checkout":
 			return responseWithBody(201, http.Header{"Content-Type": {"application/json"}}, `{"session_id":"cs_1","checkout_url":"https://checkout.stripe.com/pay/cs_1","amount_usd":"19","credits":19000000,"save_payment_method":false}`), nil
 		default:
+			if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+				return responseWithBody(http.StatusNotFound, http.Header{"Content-Type": {"application/json"}}, `{}`), nil
+			}
 			return responseWithBody(200, http.Header{"Content-Type": {"application/json"}}, `{"enabled":true,"trigger_usd":"5","recharge_usd":"20","monthly_cap_usd":"100"}`), nil
 		}
 	})}

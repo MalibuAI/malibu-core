@@ -22,6 +22,9 @@ func TestKeySafetyControlsAllowedModelsAndLockedEnforcement(t *testing.T) {
 	var chatDispatches atomic.Int32
 
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, prepaidUpstreamPrefix+"key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+		}
 		if r.URL.Path == prepaidUpstreamPrefix+"key-budgets" && r.Method == http.MethodGet {
 			mu.Lock()
 			data := make([]coordinatorKeyBudget, 0, len(policies))
@@ -199,6 +202,9 @@ func TestKeyAllowedModelsUnsyncedMirrorResyncsAndFailsClosed(t *testing.T) {
 	var keyID atomic.Value
 	keyID.Store("")
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, prepaidUpstreamPrefix+"key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+		}
 		if r.URL.Path == prepaidUpstreamPrefix+"key-budgets" && r.Method == http.MethodGet {
 			if coordinatorDown.Load() {
 				return responseWithBody(http.StatusBadGateway, nil, `{}`), nil
@@ -247,6 +253,9 @@ func TestKeyAllowedModelsUnsyncedMirrorResyncsAndFailsClosed(t *testing.T) {
 func TestKeyAllowedModelsAbsentRouteNotPersistedAndInsertOnly(t *testing.T) {
 	var lists atomic.Int32
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, prepaidUpstreamPrefix+"key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+		}
 		if r.URL.Path == prepaidUpstreamPrefix+"key-budgets" && r.Method == http.MethodGet {
 			lists.Add(1)
 			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
@@ -292,6 +301,9 @@ func TestKeyDefaultTrustTierPatchListLockAndRotation(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		mu.Lock()
 		defer mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, prepaidUpstreamPrefix+"key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+		}
 		if r.URL.Path == prepaidUpstreamPrefix+"key-budgets" && r.Method == http.MethodGet {
 			list := make([]coordinatorKeyBudget, 0, len(budgets))
 			for _, b := range budgets {

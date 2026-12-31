@@ -37,6 +37,11 @@ func TestStripeCheckoutAndAutoRechargeGateway(t *testing.T) {
 			}
 			out, _ := json.Marshal(map[string]any{"data": data})
 			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
+		default:
+			if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+				return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+			}
+			return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
 		case "/internal/prepaid/stripe/checkout":
 			upstreamCalls = append(upstreamCalls, "POST checkout")
 			return responseWithBody(http.StatusCreated, jsonHeader, `{"session_id":"cs_1","checkout_url":"https://checkout.stripe.com/pay/cs_1","amount_usd":"25.000000","credits":25000000,"save_payment_method":true,"internal_secret":"drop_me"}`), nil
@@ -128,6 +133,9 @@ func TestStripeCheckoutPromoGuardsAndPassthrough(t *testing.T) {
 	var returnErr bool
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
 		if r.URL.Path == "/internal/prepaid/key-budgets" {
 			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
 		}
@@ -208,6 +216,9 @@ func checkStripeCheckoutRefusal(t *testing.T, status int, code, message string) 
 	body := `{"error":{"type":"invalid_request_error","code":"` + code + `","message":"` + message + `"}}`
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
 		if r.URL.Path == "/internal/prepaid/key-budgets" {
 			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
 		}
@@ -236,6 +247,9 @@ func TestStripeCheckoutForUnlimitedPeriodNeedsSignIn(t *testing.T) {
 	var sent string
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
 		if r.URL.Path == "/internal/prepaid/key-budgets" {
 			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
 		}

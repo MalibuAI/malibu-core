@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.5
+**Version:** 0.3.6
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -337,12 +337,20 @@ shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
     or non-`base_hd` deposits excluding Stripe) is still matched against `tx:base_hd:%`
     payers alongside GitHub identity checks and capped non-withdrawable
     first-deposit promo bonuses.
-  - Bounded background reconciliation (`reconcileBaseHDDeposits`, 24h watch
-    window, 15 addresses/tick, 500-block max log slice per tick, 2s per-address timeout) verifies `chain_id == 8453`,
-    polls all configured Base RPCs with adaptive block-range halving scoped to
-    range/limit RPC errors (`discoverBaseHDTxHashesAdaptive`), rotates failing/flooded
-    accounts via `TouchBaseHDWatchCheck` so one noisy address cannot starve others, keeps a
-    3-block scan overlap behind `confirmedTip` alongside an unconditional
+  - Bounded background reconciliation (v0.3.6; `reconcileBaseHDDeposits`, 24h watch
+    window, 100 addresses/tick, 2s per-address settlement timeout) verifies `chain_id == 8453`
+    and looks up transfers for up to 50 watched addresses together (`TransferLogsTo`, one
+    `eth_getLogs` per endpoint and range). Each tick first covers the newest 5,000 blocks
+    (about 16 minutes at Base's 0.2-second blocks) for every address, so a new deposit is
+    credited even while its address still has older blocks to check, then runs up to 6
+    catch-up lookups of 5,000 blocks for addresses that were not watched for a while. A
+    cursor only moves over contiguous, fully checked blocks. All configured Base RPCs are
+    polled with adaptive block-range halving scoped to range/limit RPC errors
+    (`discoverBaseHDTransfersAdaptive`). After a failed lookup its addresses are looked up
+    in ever smaller groups until a flooded address is alone, and catch-up keeps its own
+    share of each tick's time and verifications, so no address can stop deposits to others.
+    `TouchBaseHDWatchChecks` rotates waiting addresses first. The scan keeps a
+    3-block overlap behind `confirmedTip` alongside an unconditional
     non-skipping watermark on live interruptions (without letting historical
     re-evaluated dust rows freeze forward progress), and re-evaluates
     `below_min_deposit` rows in `prepaid_base_hd_rejected_txs` when

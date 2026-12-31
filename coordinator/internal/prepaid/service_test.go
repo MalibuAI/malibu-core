@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ var testNonce = "0x" + strings.Repeat("ab", 32)
 
 type fakeChain struct {
 	head     uint64
+	maxRange uint64 // largest log range the endpoint accepts; 0 means any
 	block    uint64
 	receipts map[string]*payout.Receipt
 }
@@ -40,6 +42,9 @@ func (c *fakeChain) TransactionReceipt(_ context.Context, hash string) (*payout.
 }
 
 func (c *fakeChain) LogTransactions(_ context.Context, _ string, topics []string, from, to uint64) ([]string, error) {
+	if c.maxRange > 0 && to-from+1 > c.maxRange {
+		return nil, errors.New("block range too large")
+	}
 	var out []string
 	for hash, r := range c.receipts {
 		if c.block >= from && c.block <= to && r.Logs[0].Topics[2] == topics[2] {
@@ -47,6 +52,10 @@ func (c *fakeChain) LogTransactions(_ context.Context, _ string, topics []string
 		}
 	}
 	return out, nil
+}
+
+func (*fakeChain) TransferLogsTo(context.Context, string, []string, uint64, uint64) ([]payout.TransferLog, error) {
+	return nil, nil
 }
 
 func usdcReceipt(amount int64, to string) *payout.Receipt {
@@ -246,6 +255,25 @@ func TestTopUpNeedsEveryEndpoint(t *testing.T) {
 	h.second.head = h.chain.head + maxHeadGap + 1
 	if rec := h.call(http.MethodPost, "topup", "acct", payment(nil)); rec.Code != http.StatusServiceUnavailable || len(h.calls) != 0 {
 		t.Fatalf("endpoints far apart: status %d calls %v", rec.Code, h.calls)
+	}
+}
+
+// An authorization stays valid for 10 minutes, which is 3,000 of Base's
+// 0.2-second blocks. A payment mined at the end of that time is still credited.
+func TestTopUpCreditsAPaymentMinedLate(t *testing.T) {
+	h := newHarness(t)
+	h.settle = func() string { return `{"success":false,"errorReason":"timeout"}` }
+	h.call(http.MethodPost, "topup", "acct", payment(nil))
+	start := h.chain.head
+	for _, c := range []*fakeChain{h.chain, h.second} {
+		c.head = start + 2_900
+	}
+	h.service.tick(context.Background())
+	h.second.maxRange = 700 // an endpoint with a small range limit still answers
+	h.pay(start+2_950, start+3_000)
+	h.service.tick(context.Background())
+	if b := balanceOf(t, h, "acct"); b["available"] != "5.000000" {
+		t.Fatalf("late payment balance %v", b)
 	}
 }
 

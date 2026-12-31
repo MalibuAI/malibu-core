@@ -34,13 +34,17 @@ func (m KeyManager) Prefix() string { return m.prefix }
 // (keyPrefix) holds all of it, and a query over stored prefixes can tell
 // whether any existing key already carries it.
 const (
-	GatedKeyMarker = "gatedkey1"
-	gatedKeyBase   = "mp_"
-	GatedKeyPrefix = gatedKeyBase + GatedKeyMarker
+	GatedKeyMarker                = "gatedkey1"
+	gatedKeyBase                  = "mp_"
+	GatedKeyPrefix                = gatedKeyBase + GatedKeyMarker
+	ResellerChildKeyMarker        = "subkey1"
+	ResellerChildKeyPrefix        = gatedKeyBase + ResellerChildKeyMarker
+	ResellerProvisioningKeyMarker = "prov1"
+	ResellerProvisioningKeyPrefix = gatedKeyBase + ResellerProvisioningKeyMarker
 )
 
 // maxKeyDraws bounds the re-draws of an ordinary key whose random part would
-// start with GatedKeyMarker (probability 64^-9 per draw).
+// start with a reserved key marker.
 const maxKeyDraws = 8
 
 // IsGatedKey reports whether token is a gated key by its prefix alone.
@@ -48,7 +52,21 @@ func IsGatedKey(token string) bool {
 	return strings.HasPrefix(token, GatedKeyPrefix)
 }
 
-// Generate mints an ordinary key. A draw that would start with the gated
+// IsResellerChildKey reports whether token is a reseller child key by its prefix alone.
+func IsResellerChildKey(token string) bool {
+	return strings.HasPrefix(token, ResellerChildKeyPrefix)
+}
+
+// IsResellerProvisioningKey reports whether token is a reseller provisioning key by its prefix alone.
+func IsResellerProvisioningKey(token string) bool {
+	return strings.HasPrefix(token, ResellerProvisioningKeyPrefix)
+}
+
+func isReservedKeyPrefix(token string) bool {
+	return IsGatedKey(token) || IsResellerChildKey(token) || IsResellerProvisioningKey(token)
+}
+
+// Generate mints an ordinary key. A draw that would start with any reserved
 // marker is discarded and drawn again, so no ordinary key can carry it.
 func (m KeyManager) Generate(accountID string) (fullKey string, summary storage.APIKey, err error) {
 	for draw := 0; ; draw++ {
@@ -61,11 +79,11 @@ func (m KeyManager) Generate(accountID string) (fullKey string, summary storage.
 		}
 		fullKey = m.prefix + base64.RawURLEncoding.EncodeToString(random)
 		clear(random)
-		if !IsGatedKey(fullKey) {
+		if !isReservedKeyPrefix(fullKey) {
 			break
 		}
 	}
-	return m.summarize(accountID, fullKey)
+	return m.summarize(accountID, fullKey, storage.KeyKindStandard)
 }
 
 // GenerateGated mints a gated key: GatedKeyPrefix followed by 32 random
@@ -80,10 +98,38 @@ func (m KeyManager) GenerateGated(accountID string) (fullKey string, summary sto
 	}
 	fullKey = GatedKeyPrefix + base64.RawURLEncoding.EncodeToString(random)
 	clear(random)
-	return m.summarize(accountID, fullKey)
+	return m.summarize(accountID, fullKey, storage.KeyKindStandard)
 }
 
-func (m KeyManager) summarize(accountID, fullKey string) (string, storage.APIKey, error) {
+// GenerateResellerChild mints an immutable reseller child key (mp_subkey1...).
+func (m KeyManager) GenerateResellerChild(accountID string) (fullKey string, summary storage.APIKey, err error) {
+	if m.prefix != gatedKeyBase {
+		return "", storage.APIKey{}, fmt.Errorf("auth: reseller child keys need the %s key prefix", gatedKeyBase)
+	}
+	random, err := randomBytes(32)
+	if err != nil {
+		return "", storage.APIKey{}, err
+	}
+	fullKey = ResellerChildKeyPrefix + base64.RawURLEncoding.EncodeToString(random)
+	clear(random)
+	return m.summarize(accountID, fullKey, storage.KeyKindResellerChild)
+}
+
+// GenerateResellerProvisioning mints an immutable reseller provisioning key (mp_prov1...).
+func (m KeyManager) GenerateResellerProvisioning(accountID string) (fullKey string, summary storage.APIKey, err error) {
+	if m.prefix != gatedKeyBase {
+		return "", storage.APIKey{}, fmt.Errorf("auth: reseller provisioning keys need the %s key prefix", gatedKeyBase)
+	}
+	random, err := randomBytes(32)
+	if err != nil {
+		return "", storage.APIKey{}, err
+	}
+	fullKey = ResellerProvisioningKeyPrefix + base64.RawURLEncoding.EncodeToString(random)
+	clear(random)
+	return m.summarize(accountID, fullKey, storage.KeyKindResellerProvisioning)
+}
+
+func (m KeyManager) summarize(accountID, fullKey, kind string) (string, storage.APIKey, error) {
 	hash := m.Hash(fullKey)
 	keyID, err := RandomID("key")
 	if err != nil {
@@ -91,7 +137,7 @@ func (m KeyManager) summarize(accountID, fullKey string) (string, storage.APIKey
 	}
 	summary := storage.APIKey{
 		KeyID: keyID, AccountID: accountID, KeyHash: hash, KeyHashPrefix: keyPrefix(fullKey),
-		Status: "active", CreatedAt: time.Now().UTC(),
+		Status: "active", KeyKind: kind, CreatedAt: time.Now().UTC(),
 	}
 	return fullKey, summary, nil
 }

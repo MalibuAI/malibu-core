@@ -595,9 +595,16 @@ CREATE TABLE IF NOT EXISTS api_keys (
 	account_id TEXT NOT NULL REFERENCES accounts(account_id),
 	key_hash BLOB NOT NULL UNIQUE,
 	key_hash_prefix TEXT NOT NULL,
-	status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+	status TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'suspended')),
 	created_at TEXT NOT NULL,
-	revoked_at TEXT NOT NULL DEFAULT ''
+	revoked_at TEXT NOT NULL DEFAULT '',
+	key_kind TEXT NOT NULL DEFAULT 'standard' CHECK (key_kind IN ('standard', 'reseller_child', 'reseller_provisioning')),
+	external_id TEXT NOT NULL DEFAULT '',
+	rpm_limit INTEGER NOT NULL DEFAULT 0,
+	concurrency_limit INTEGER NOT NULL DEFAULT 0,
+	suspended_at TEXT NOT NULL DEFAULT '',
+	suspended_by TEXT NOT NULL DEFAULT '',
+	ip_allowlist_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);

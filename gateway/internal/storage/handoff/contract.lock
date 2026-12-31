@@ -11,7 +11,7 @@
 # Only update this lock when a post-handoff answer/settlement path intentionally
 # requires a wire contract change:
 #   UPDATE_HANDOFF_CONTRACT_LOCK=1 go test ./internal/storage/handoff -run TestContractMatchesLock
-contract=80f7e68b8f3ec4f28d5902056d2759c0e9b7d95c04007aace79926aa5d988ad3
+contract=4f91572f0939db18cd1b7d37568e4964db0973772cff7cf179f0f31e9fbb81d5
 ---
 malibu gateway answers v1
 AcquireConcurrency
@@ -2256,6 +2256,17 @@ ValidateAPIKeyHash
 1 bool bool
 0 .KeyHashPrefix ""
 1 string string
+0 .KeyKind ""
+1 string string
+0 .ExternalID ""
+1 string string
+0 .RPMLimit ""
+1 int int
+0 .ConcurrencyLimit ""
+1 int int
+0 .IPAllowlist ""
+1 slice []string
+2 string string
 0 .Active ""
 1 bool bool
 0 .CreatedAt ""

@@ -34,8 +34,15 @@ func planInventoryGateway() []planCase {
 	return []planCase{
 		// --- request path: auth and admission ---
 		{name: "api key by hash", class: "hot", src: "store.go",
-			sql:  `SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at, a.status, a.quota_class, a.concurrency_class, a.privacy_required, m.allowed_models_json, m.default_trust_tier FROM api_keys k JOIN accounts a ON a.account_id = k.account_id LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id WHERE k.key_hash = ? LIMIT 1`,
+			sql:  `SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at, k.key_kind, k.external_id, k.rpm_limit, k.concurrency_limit, k.ip_allowlist_json, a.status, a.quota_class, a.concurrency_class, a.privacy_required, m.allowed_models_json, m.default_trust_tier FROM api_keys k JOIN accounts a ON a.account_id = k.account_id LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id WHERE k.key_hash = ? LIMIT 1`,
 			want: []string{"(key_hash=?)"}},
+		{name: "reseller keys paginated by kind", class: "hot",
+			sql:  `SELECT k.key_id, k.key_hash_prefix, k.status, k.key_kind, k.external_id, k.rpm_limit, k.concurrency_limit, k.ip_allowlist_json, k.created_at, k.revoked_at, k.suspended_at, k.suspended_by, COALESCE(l.label, '') FROM api_keys k LEFT JOIN api_key_labels l ON l.key_id = k.key_id WHERE k.account_id = ? AND k.key_kind = ? AND k.key_id > ? ORDER BY k.key_id ASC LIMIT ?`,
+			src:  "code",
+			want: []string{"idx_api_keys_account_kind_key_id"}},
+		{name: "reseller idempotency prune expired", class: "periodic", src: "reseller.go",
+			sql:  `DELETE FROM reseller_idempotency_keys WHERE rowid IN (SELECT rowid FROM reseller_idempotency_keys WHERE expires_at > '' AND expires_at < ? LIMIT 100)`,
+			want: []string{"idx_reseller_idempotency_expires"}},
 		{name: "wallet session by bearer", class: "hot", src: "store.go",
 			sql: `SELECT session_id, account_id, wallet_namespace, wallet_fingerprint, status, expires_at, total_token_cap, per_request_token_cap, model_allowlist_json, bearer_hash, bearer_key_id, verification_public_key, session_public_key, created_at, revoked_at, revoked_by, revoked_reason FROM wallet_sessions WHERE bearer_hash = ?`},
 		{name: "daily usage used tokens", class: "hot", src: "store.go",

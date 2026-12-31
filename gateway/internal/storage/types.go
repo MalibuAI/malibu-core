@@ -21,21 +21,39 @@ type AccountIdentity struct {
 	ProviderEmailVerified bool
 }
 
+const (
+	KeyKindStandard             = "standard"
+	KeyKindResellerChild        = "reseller_child"
+	KeyKindResellerProvisioning = "reseller_provisioning"
+)
+
 type APIKey struct {
-	KeyID         string
-	AccountID     string
-	KeyHash       []byte
-	KeyHashPrefix string
-	Status        string
-	CreatedAt     time.Time
+	KeyID            string
+	AccountID        string
+	KeyHash          []byte
+	KeyHashPrefix    string
+	Status           string
+	KeyKind          string
+	ExternalID       string
+	RPMLimit         int
+	ConcurrencyLimit int
+	IPAllowlist      []string
+	CreatedAt        time.Time
 }
 
 type APIKeySummary struct {
-	KeyID         string
-	KeyHashPrefix string
-	Status        string
-	CreatedAt     time.Time
-	RevokedAt     time.Time
+	KeyID            string
+	KeyHashPrefix    string
+	Status           string
+	KeyKind          string
+	ExternalID       string
+	RPMLimit         int
+	ConcurrencyLimit int
+	IPAllowlist      []string
+	CreatedAt        time.Time
+	RevokedAt        time.Time
+	SuspendedAt      time.Time
+	SuspendedBy      string
 	// Label names the client a key was issued to (api_key_labels; set for
 	// SPEC-006-R040 device keys). Empty for other keys.
 	Label string
@@ -50,6 +68,11 @@ type KeyValidation struct {
 	ConcurrencyClass string
 	PrivacyRequired  bool
 	KeyHashPrefix    string
+	KeyKind          string
+	ExternalID       string
+	RPMLimit         int
+	ConcurrencyLimit int
+	IPAllowlist      []string
 	Active           bool
 	CreatedAt        time.Time
 	AllowedModels    []string
@@ -58,6 +81,30 @@ type KeyValidation struct {
 	// allowed_models and default_trust_tier. False means it must be re-read
 	// from the coordinator.
 	AllowedModelsSynced bool
+}
+
+// IdempotencyRecord stores the cached outcome of an idempotent reseller API call.
+type IdempotencyRecord struct {
+	AccountID        string
+	Operation        string
+	IdempotencyKey   string
+	RequestHash      string
+	ResponseStatus   int
+	ResponseBodyJSON string
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+}
+
+// ResellerKeyCreateParams describes an atomic reseller child or provisioning key creation.
+type ResellerKeyCreateParams struct {
+	Key                APIKey
+	AllowedModels      []string
+	DefaultTrustTier   string
+	Actor              string
+	RequestID          string
+	MaxActiveChildKeys int
+	MintLimitPerMinute int
+	MintLimitPerDay    int
 }
 
 type OAuthState struct {

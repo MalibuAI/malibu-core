@@ -440,6 +440,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureResellerAPIKeysSchema(ctx); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx, emailNotificationsDDL); err != nil {
 		return err
 	}
@@ -1856,6 +1859,7 @@ func insertNewKeyAllowedModels(ctx context.Context, q interface {
 func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage.KeyValidation, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at,
+		       k.key_kind, k.external_id, k.rpm_limit, k.concurrency_limit, k.ip_allowlist_json,
 		       a.status, a.quota_class, a.concurrency_class, a.privacy_required,
 		       m.allowed_models_json, m.default_trust_tier
 		FROM api_keys k
@@ -1866,14 +1870,18 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	var validation storage.KeyValidation
 	var privacyRequired int
 	var created string
+	var ipAllowlistJSON string
 	var allowedJSON sql.NullString
 	var defaultTrustTier sql.NullString
-	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON, &defaultTrustTier); err != nil {
+	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created,
+		&validation.KeyKind, &validation.ExternalID, &validation.RPMLimit, &validation.ConcurrencyLimit, &ipAllowlistJSON,
+		&validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON, &defaultTrustTier); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.KeyValidation{}, storage.ErrNotFound
 		}
 		return storage.KeyValidation{}, err
 	}
+	validation.IPAllowlist = parseIPAllowlistJSON(ipAllowlistJSON)
 	validation.PrivacyRequired = privacyRequired != 0
 	validation.CreatedAt = decodeTime(created)
 	validation.Active = validation.KeyStatus == "active" && validation.AccountStatus == "active"
@@ -2069,11 +2077,11 @@ func (s *Store) RevokeAPIKey(ctx context.Context, keyID, actor, requestID string
 		}
 		return err
 	}
-	if status != "active" {
+	if status != "active" && status != "suspended" {
 		return nil
 	}
 	now := encodeTime(time.Now().UTC())
-	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND status = 'active'`, now, keyID)
+	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND status IN ('active', 'suspended')`, now, keyID)
 	if err != nil {
 		return err
 	}
@@ -2105,11 +2113,11 @@ func (s *Store) RevokeAPIKeyForAccount(ctx context.Context, accountID, keyID, ac
 		}
 		return err
 	}
-	if status != "active" {
+	if status != "active" && status != "suspended" {
 		return nil
 	}
 	now := encodeTime(time.Now().UTC())
-	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ? AND status = 'active'`, now, keyID, accountID)
+	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ? AND status IN ('active', 'suspended')`, now, keyID, accountID)
 	if err != nil {
 		return err
 	}

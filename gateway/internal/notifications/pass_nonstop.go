@@ -155,7 +155,13 @@ func RenderPassNonstop(payg bool) (subject, htmlBody, textBody string) {
 	if payg {
 		extra = passNonstopPayg
 	}
-	marked := strings.Replace(passNonstopBody, "{{Payg}}", extra, 1)
+	htmlBody, textBody = renderPassLetter(passNonstopSubject, strings.Replace(passNonstopBody, "{{Payg}}", extra, 1))
+	return passNonstopSubject, htmlBody, textBody
+}
+
+// renderPassLetter turns text with ** for bold and blank lines between
+// paragraphs into the HTML and plain-text bodies of an email.
+func renderPassLetter(subject, marked string) (htmlBody, textBody string) {
 	var b strings.Builder
 	for _, p := range strings.Split(strings.TrimSpace(marked), "\n\n") {
 		p = html.EscapeString(p)
@@ -163,6 +169,6 @@ func RenderPassNonstop(payg bool) (subject, htmlBody, textBody string) {
 		p = passNonstopLink.ReplaceAllString(p, `<a href="$0" target="_blank" style="color:#F76B57;">$0</a>`)
 		b.WriteString(`              <p style="margin:0 0 14px 0;font-size:15px;line-height:1.55;color:#B8D0D8;">` + strings.ReplaceAll(p, "\n", "<br>") + "</p>\n")
 	}
-	htmlBody = strings.NewReplacer("{{Subject}}", html.EscapeString(passNonstopSubject), "{{Body}}", b.String()).Replace(passNonstopHTML)
-	return passNonstopSubject, htmlBody, passNonstopBold.ReplaceAllString(marked, "$1")
+	htmlBody = strings.NewReplacer("{{Subject}}", html.EscapeString(subject), "{{Body}}", b.String()).Replace(passNonstopHTML)
+	return htmlBody, passNonstopBold.ReplaceAllString(marked, "$1")
 }

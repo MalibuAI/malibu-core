@@ -714,6 +714,9 @@ func main() {
 	// Notice that a Pass was slowed because of nonstop use; returns at once
 	// unless notifications.enabled is true and pass_nonstop_disabled is false.
 	go gatewayRouter.RunPassNonstopNotifier(bgCtx)
+	// Emails about the Pass waitlist; returns at once unless
+	// notifications.enabled is true and pass_waitlist_disabled is false.
+	go gatewayRouter.RunPassWaitlistNotifier(bgCtx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.

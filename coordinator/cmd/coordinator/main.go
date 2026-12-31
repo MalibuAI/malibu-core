@@ -1459,6 +1459,7 @@ func runCoordinator() (exitCode int) {
 	if billingStore != nil {
 		startSellerPromotionJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 		startPassNonstopJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+		startPassWaitlistJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	}
 	startMediaHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)

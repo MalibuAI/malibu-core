@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -215,6 +216,13 @@ type passReputationResponse struct {
 	InviteValid           bool  `json:"invite_valid"`
 }
 
+// Headers with which the coordinator learns what the gateway knows about an
+// account on the Pass waitlist.
+const (
+	passEligibleHeader       = "X-Malibu-Pass-Eligible"
+	passAccountCreatedHeader = "X-Malibu-Account-Created"
+)
+
 // passReputationGate enforces the Batch 1 Malibu Pass reputation gate before
 // forwarding checkout creation to the coordinator. A caller must satisfy at
 // least one of:
@@ -237,49 +245,73 @@ func (s *Server) passReputationGate(ctx context.Context, w http.ResponseWriter, 
 		return false
 	}
 
-	now := s.now().UTC()
-
 	// Path 3: valid single-use invite code.
 	if rep.InviteCodesEnabled && rep.InviteValid {
 		return true
 	}
-
-	// Path 2: existing Malibu account with settled PAYG spend and account age.
-	minAge := time.Duration(max(rep.MinAccountAgeDays, 0)) * 24 * time.Hour
-	if rep.SettledPAYGCredits >= rep.MinSettledPAYGCredits && rep.MinSettledPAYGCredits > 0 && rep.FirstActivityMs > 0 {
-		firstAt := time.UnixMilli(rep.FirstActivityMs).UTC()
-		if now.Sub(firstAt) >= minAge {
-			return true
-		}
-	}
-
-	// Path 1: GitHub OAuth identity with provider_created_at_utc age and deliverable verified email.
-	lookup, hasLookup := s.store.(accountIdentityLookup)
-	if !hasLookup {
-		slog.Error("pass reputation gate: store has no identity lookup; failing closed")
+	eligible, err := s.passEligible(ctx, accountID, rep)
+	if err != nil {
+		slog.Warn("pass reputation gate: identity lookup failed; failing closed", "error", err)
 		setNoStoreHeaders(w.Header())
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not verify Pass eligibility; try again shortly")
 		return false
 	}
-	ghID, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, "github")
-	if err == nil {
-		if rep.MinGitHubAgeDays > 0 && ghID.ProviderCreatedAt != nil && !ghID.ProviderCreatedAt.IsZero() &&
-			now.Sub(ghID.ProviderCreatedAt.UTC()) >= time.Duration(rep.MinGitHubAgeDays)*24*time.Hour &&
-			ghID.ProviderEmailVerified &&
-			auth.DeliverableEmail(ghID.Email) {
-			return true
-		}
-	} else if !errors.Is(err, storage.ErrNotFound) {
-		slog.Warn("pass reputation gate: github identity lookup failed", "error", err)
-		setNoStoreHeaders(w.Header())
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not verify Pass eligibility; try again shortly")
-		return false
+	if eligible {
+		return true
 	}
 
 	setNoStoreHeaders(w.Header())
 	writeError(w, http.StatusForbidden, "permission_error", "pass_reputation_required",
 		"Malibu Pass requires an established GitHub account with a verified email, prior settled PAYG usage, or a valid invite code.")
 	return false
+}
+
+// passEligible reports whether the account may buy a Pass without an invite
+// code: paths 1 and 2 of passReputationGate.
+func (s *Server) passEligible(ctx context.Context, accountID string, rep passReputationResponse) (bool, error) {
+	now := s.now().UTC()
+
+	// Path 2: existing Malibu account with settled PAYG spend and account age.
+	minAge := time.Duration(max(rep.MinAccountAgeDays, 0)) * 24 * time.Hour
+	if rep.SettledPAYGCredits >= rep.MinSettledPAYGCredits && rep.MinSettledPAYGCredits > 0 && rep.FirstActivityMs > 0 {
+		firstAt := time.UnixMilli(rep.FirstActivityMs).UTC()
+		if now.Sub(firstAt) >= minAge {
+			return true, nil
+		}
+	}
+
+	// Path 1: GitHub OAuth identity with provider_created_at_utc age and deliverable verified email.
+	lookup, ok := s.store.(accountIdentityLookup)
+	if !ok {
+		return false, errors.New("store has no identity lookup")
+	}
+	ghID, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, "github")
+	if errors.Is(err, storage.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return rep.MinGitHubAgeDays > 0 && ghID.ProviderCreatedAt != nil && !ghID.ProviderCreatedAt.IsZero() &&
+		now.Sub(ghID.ProviderCreatedAt.UTC()) >= time.Duration(rep.MinGitHubAgeDays)*24*time.Hour &&
+		ghID.ProviderEmailVerified &&
+		auth.DeliverableEmail(ghID.Email), nil
+}
+
+// addPassWaitlistFacts tells the coordinator whether the account may buy a Pass
+// and how old it is. A fact that cannot be read is left out: the coordinator
+// then keeps what it knows and counts no new friend yet.
+func (s *Server) addPassWaitlistFacts(ctx context.Context, headers map[string]string, accountID, reqID string) {
+	if rep, ok := s.fetchPassReputation(ctx, accountID, reqID, ""); ok {
+		if eligible, err := s.passEligible(ctx, accountID, rep); err == nil {
+			headers[passEligibleHeader] = strconv.FormatBool(eligible)
+		} else {
+			slog.Warn("pass waitlist: eligibility lookup failed", "error", err)
+		}
+	}
+	if acct, err := s.store.LookupAccount(ctx, accountID); err == nil && !acct.CreatedAt.IsZero() {
+		headers[passAccountCreatedHeader] = acct.CreatedAt.UTC().Format(time.RFC3339)
+	}
 }
 
 func (s *Server) fetchPassReputation(ctx context.Context, accountID, reqID, inviteCode string) (passReputationResponse, bool) {

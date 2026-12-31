@@ -24,6 +24,37 @@ type PassPlanConfig struct {
 	ReputationGate    PassReputationGateCfg `yaml:"reputation_gate"`
 	Radar             PassRadarConfig       `yaml:"radar"`
 	AbusePacing       PassAbusePacingConfig `yaml:"abuse_pacing"`
+	// Line turns the waitlist into a line (SPEC-005 §2.1m).
+	Line PassWaitlistLineConfig `yaml:"waitlist_line"`
+}
+
+// PassWaitlistLineConfig governs the Pass waitlist as a line: friends who join
+// through someone's link move that person up, and free seats are held for the
+// people in the line instead of being sold to anyone.
+type PassWaitlistLineConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// OffersEnabled hands out the free seats. While it is off the line only
+	// forms, and free seats stay empty.
+	OffersEnabled   bool `yaml:"offers_enabled"`
+	PlacesPerFriend int  `yaml:"places_per_friend"`
+	MaxFriends      int  `yaml:"max_friends"`
+	OfferHours      int  `yaml:"offer_hours"`
+}
+
+func (l PassWaitlistLineConfig) validate() error {
+	for _, f := range []struct {
+		name       string
+		v, min, mx int
+	}{
+		{"places_per_friend", l.PlacesPerFriend, 1, 1000},
+		{"max_friends", l.MaxFriends, 1, 100},
+		{"offer_hours", l.OfferHours, 1, 168},
+	} {
+		if f.v < f.min || f.v > f.mx {
+			return fmt.Errorf("pass_plan.waitlist_line.%s must be in [%d, %d]", f.name, f.min, f.mx)
+		}
+	}
+	return nil
 }
 
 // PassAbusePacingConfig governs silent progressive slow-lane pacing and
@@ -256,6 +287,7 @@ func DefaultPassPlanConfig() PassPlanConfig {
 			AutoNonRenewOnDeep:      true,
 			Nonstop:                 PassNonstopConfig{Mode: PassNonstopOff},
 		},
+		Line: PassWaitlistLineConfig{PlacesPerFriend: 10, MaxFriends: 5, OfferHours: 48},
 	}
 }
 
@@ -340,6 +372,9 @@ func (c Config) validatePassPlan() error {
 		return fmt.Errorf("pass_plan.abuse_pacing.soft_pace_units_per_hour_by_tier must be in [0, %d]", maxUnits)
 	}
 	if err := ap.Nonstop.validate(); err != nil {
+		return err
+	}
+	if err := p.Line.validate(); err != nil {
 		return err
 	}
 	if ap.SoftScoreThreshold < 1 || ap.SoftScoreThreshold > 100 || ap.DeepScoreThreshold <= ap.SoftScoreThreshold || ap.DeepScoreThreshold > 100 {

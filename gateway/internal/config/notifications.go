@@ -60,6 +60,11 @@ type NotificationsConfig struct {
 	// notifications.enabled is true; the coordinator lists nobody until its rule
 	// is on.
 	PassNonstopDisabled bool `yaml:"pass_nonstop_disabled"`
+	// PassWaitlistDisabled turns off the emails to people on the Pass waitlist:
+	// their place in the line, a friend who joined, and a seat held for them.
+	// Ships enabled whenever notifications.enabled is true; the coordinator lists
+	// nobody until its line is on.
+	PassWaitlistDisabled bool `yaml:"pass_waitlist_disabled"`
 	// PaymentEmailsDisabled turns off transactional payment confirmation emails.
 	// Ships enabled whenever notifications.enabled is true.
 	PaymentEmailsDisabled      bool `yaml:"payment_emails_disabled"`

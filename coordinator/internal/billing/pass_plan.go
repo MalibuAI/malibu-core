@@ -269,11 +269,14 @@ type PassPlanCatalogTier struct {
 
 // PassPlanCatalogEntry is the public catalog block for Malibu Pass.
 type PassPlanCatalogEntry struct {
-	Model           string                `json:"model"`
-	DurationDays    int                   `json:"duration_days"`
-	SalesEnabled    bool                  `json:"sales_enabled"`
-	WaitlistEnabled bool                  `json:"waitlist_enabled"`
-	Tiers           []PassPlanCatalogTier `json:"tiers"`
+	Model           string `json:"model"`
+	DurationDays    int    `json:"duration_days"`
+	SalesEnabled    bool   `json:"sales_enabled"`
+	WaitlistEnabled bool   `json:"waitlist_enabled"`
+	// WaitlistLine means that the waitlist is a line in which inviting friends
+	// moves people up.
+	WaitlistLine bool                  `json:"waitlist_line"`
+	Tiers        []PassPlanCatalogTier `json:"tiers"`
 }
 
 // PassStatus is an authenticated account's Pass status and usage summary.
@@ -708,6 +711,7 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 		DurationDays:    30,
 		SalesEnabled:    cfg.SalesEnabled,
 		WaitlistEnabled: cfg.WaitlistEnabled,
+		WaitlistLine:    cfg.WaitlistEnabled && cfg.Line.Enabled,
 		Tiers:           make([]PassPlanCatalogTier, 0, 2),
 	}
 	for _, item := range []struct {
@@ -723,6 +727,20 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 		}
 		seatsTotal := max(item.cfg.MaxActiveSubscribers, 0)
 		seatsLeft := max(seatsTotal-n, 0)
+		if cfg.Line.Enabled && seatsLeft > 0 {
+			// Seats held for the line, or that go to it next, are not for sale.
+			held, err := passHeldSeatsQ(ctx, s.db, item.name, nowMs)
+			if err != nil {
+				return PassPlanCatalogEntry{}, err
+			}
+			waits, err := hasRow(ctx, s.db, "pass waitlist", passAnyoneWaitsSQL, item.name, nowMs)
+			if err != nil {
+				return PassPlanCatalogEntry{}, err
+			}
+			if seatsLeft = max(seatsLeft-held, 0); waits {
+				seatsLeft = 0
+			}
+		}
 		entry.Tiers = append(entry.Tiers, PassPlanCatalogTier{
 			Tier:            item.name,
 			PriceCents:      item.cfg.PriceCents,
@@ -730,7 +748,7 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 			WaitlistEnabled: cfg.WaitlistEnabled,
 			SeatsTotal:      seatsTotal,
 			SeatsLeft:       seatsLeft,
-			SoldOut:         n >= item.cfg.MaxActiveSubscribers,
+			SoldOut:         seatsLeft == 0,
 		})
 	}
 	return entry, nil
@@ -744,6 +762,7 @@ func (s *Store) PassPlanCatalogStaticEntry() PassPlanCatalogEntry {
 		DurationDays:    30,
 		SalesEnabled:    cfg.SalesEnabled,
 		WaitlistEnabled: cfg.WaitlistEnabled,
+		WaitlistLine:    cfg.WaitlistEnabled && cfg.Line.Enabled,
 		Tiers: []PassPlanCatalogTier{
 			{Tier: PassTierStandard, PriceCents: cfg.Tiers.Pass.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SeatsTotal: max(cfg.Tiers.Pass.MaxActiveSubscribers, 0), SeatsLeft: 0, SoldOut: true},
 			{Tier: PassTierPlus, PriceCents: cfg.Tiers.PassPlus.PriceCents, SalesEnabled: cfg.SalesEnabled, WaitlistEnabled: cfg.WaitlistEnabled, SeatsTotal: max(cfg.Tiers.PassPlus.MaxActiveSubscribers, 0), SeatsLeft: 0, SoldOut: true},
@@ -1000,31 +1019,6 @@ func (s *Store) setPassAbusePaceTier(ctx context.Context, accountID, tier, sourc
 	return subID, transitionedToDeep, nil
 }
 
-// JoinPassWaitlist records an account on the waitlist for a Pass tier.
-func (s *Store) JoinPassWaitlist(ctx context.Context, accountID, tier, email string, now time.Time) error {
-	accountID = unlimTrim(accountID)
-	normTier, ok := normalizePassTier(tier)
-	if !unlimitedAccountIDPattern.MatchString(accountID) || !ok {
-		return ErrPassInvalidTier
-	}
-	cfg := s.PassPlanConfig()
-	if !cfg.WaitlistEnabled {
-		return ErrPassWaitlistDisabled
-	}
-	now = utcNow(now)
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
-			return fmt.Errorf("pass: compat floor: %w", err)
-		}
-		_, err := conn.ExecContext(ctx, `
-INSERT INTO pass_waitlist (account_id, tier, email, created_at_utc)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(account_id, tier) DO UPDATE SET email = CASE WHEN excluded.email <> '' THEN excluded.email ELSE pass_waitlist.email END`,
-			accountID, normTier, strings.TrimSpace(email), now.Format(unlimTSFmt))
-		return err
-	})
-}
-
 // GetPassReputationStats returns settled PAYG credits and earliest recorded
 // prepaid/routed activity timestamp for the Pass reputation gate.
 func (s *Store) GetPassReputationStats(ctx context.Context, accountID string) (PassReputationStats, error) {
@@ -1260,8 +1254,8 @@ func (s *Store) PassCheckoutPrecheck(ctx context.Context, accountID, tier, invit
 	if err != nil {
 		return PassCheckoutCheck{}, err
 	}
-	if n >= tierCfg.MaxActiveSubscribers {
-		return PassCheckoutCheck{}, ErrPassSoldOut
+	if err := passSeatFreeQ(ctx, tx, cfg, accountID, normTier, n, tierCfg.MaxActiveSubscribers, true, inviteCodeHash != "", nowMs); err != nil {
+		return PassCheckoutCheck{}, err
 	}
 	out.Tier = normTier
 	out.PriceCents = tierCfg.PriceCents
@@ -1346,8 +1340,8 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 			}
 			if n, err := countPassSubscribersTx(ctx, conn, normTier, nowMs); err != nil {
 				return err
-			} else if n >= tierCfg.MaxActiveSubscribers {
-				return ErrPassSoldOut
+			} else if err := passSeatFreeQ(ctx, conn, cfg, in.AccountID, normTier, n, tierCfg.MaxActiveSubscribers, false, false, nowMs); err != nil {
+				return err
 			}
 		}
 
@@ -1405,6 +1399,9 @@ INSERT INTO pass_subscriptions (
 				in.AccountID, normTier, in.SubscriptionID, in.CustomerID,
 				in.PeriodStartMs, in.PeriodEndMs, in.PeriodStartMs, stamp, stamp); err != nil {
 				return fmt.Errorf("pass: insert subscription: %w", err)
+			}
+			if err := passBoughtTx(ctx, conn, in.AccountID, normTier, nowMs); err != nil {
+				return err
 			}
 		}
 

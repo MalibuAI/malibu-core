@@ -66,9 +66,17 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		rpmLimit = plansMeRateLimitRPM
 	case "subscribe", "cancel",
 		"unlimited/checkout", "unlimited/cancel", "unlimited/resume", "unlimited/seats", "unlimited/portal", "unlimited/activate",
-		"pass/checkout", "pass/cancel", "pass/waitlist":
+		"pass/checkout", "pass/cancel":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
+	case "pass/waitlist":
+		// GET the account's place in the line, or POST to join it.
+		method = http.MethodPost
+		rpmLimit = plansMutateLimitRPM
+		if r.Method == http.MethodGet {
+			method = http.MethodGet
+			rpmLimit = plansMeRateLimitRPM
+		}
 	case "pass/payg-fallback":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
@@ -93,6 +101,8 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			allow = "GET, PUT"
 		} else if route == "pass/payg-fallback" {
 			allow = "POST, PUT"
+		} else if route == "pass/waitlist" {
+			allow = "GET, POST"
 		}
 		w.Header().Set("Allow", allow)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -189,6 +199,12 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 				extraHeaders[plansBuyerClientIPHeader] = addr.Unmap().String()
 			}
 		}
+	}
+	if route == "pass/waitlist" {
+		if extraHeaders == nil {
+			extraHeaders = map[string]string{}
+		}
+		s.addPassWaitlistFacts(r.Context(), extraHeaders, validation.AccountID, requestID(r))
 	}
 	if route == "unlimited/checkout" {
 		if bodyHasPromoCode(body) && !s.promoGate(r.Context(), w, validation.AccountID) {

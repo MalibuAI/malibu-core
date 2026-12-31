@@ -57,6 +57,11 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 		Store:               billingStore,
 		Logger:              logger.With().Str("subsystem", "plans_pass_nonstop").Logger(),
 	}))
+	mux.Handle(plansapi.PassWaitlistNoticesPath, plansapi.NewPassWaitlistNoticesHandler(plansapi.UnlimitedNudgeDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "plans_pass_waitlist").Logger(),
+	}))
 	mux.Handle(plansapi.RecentPaymentEventsPath, plansapi.NewRecentPaymentEventsHandler(plansapi.RecentPaymentEventsDeps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		Store:               billingStore,

@@ -249,6 +249,9 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if err := s.ensurePassNonstopTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensurePassWaitlistTables(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureAccountFreezeTables(ctx); err != nil {
 		return err
 	}

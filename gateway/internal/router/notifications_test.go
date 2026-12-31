@@ -454,3 +454,18 @@ func TestFetchPassNonstopNotices(t *testing.T) {
 		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
 	}
 }
+
+func TestFetchPassWaitlistNotices(t *testing.T) {
+	var gotURL string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotURL = r.URL.RequestURI()
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","notices":[{"id":7,"account_id":"acct_1","kind":"friend","tier":"pass","position":54,"friends":1,"places_per_friend":10,"max_friends":5,"offer_hours":48,"referral_code":"abc","created_at_utc":"2027-01-02T09:00:00Z"}]}`), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	got, err := s.fetchPassWaitlistNotices(context.Background(), 3, 100)
+	want := notifications.PassWaitlistNotice{ID: 7, AccountID: "acct_1", Kind: "friend", Tier: "pass", Position: 54, Friends: 1, PlacesPerFriend: 10, MaxFriends: 5, OfferHours: 48, ReferralCode: "abc", CreatedAtUTC: "2027-01-02T09:00:00Z"}
+	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-waitlist-notices?after_id=3&limit=100" {
+		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
+	}
+}

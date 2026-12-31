@@ -169,6 +169,7 @@ const (
 	unlimitedLongWaitsPath       = "/internal/plans/unlimited/long-waits"
 	planNonRenewalNoticesPath    = "/internal/plans/non-renewal-notices"
 	passNonstopNoticesPath       = "/internal/plans/pass-nonstop-notices"
+	passWaitlistNoticesPath      = "/internal/plans/pass-waitlist-notices"
 	unlimitedNudgeMaxRespBytes   = 1 << 20
 
 	// unlimitedRenewalReminderMinutes before the end the reminder goes out.
@@ -447,6 +448,27 @@ func (s *Server) fetchPassNonstopNotices(ctx context.Context, afterID int64, lim
 		Notices []notifications.PassNonstopNotice `json:"notices"`
 	}
 	err := s.fetchUnlimitedMailPage(ctx, passNonstopNoticesPath, url.Values{}, afterID, limit, &out)
+	return out.Notices, err
+}
+
+// RunPassWaitlistNotifier emails people on the Pass waitlist until ctx ends.
+// Returns at once when notifications are disabled or pass_waitlist_disabled is
+// true.
+func (s *Server) RunPassWaitlistNotifier(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.PassWaitlistDisabled {
+		return
+	}
+	s.runTransactionalMail(ctx, "pass waitlist", func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
+		return notifications.NewPassWaitlistRunner(cfg, store, sender, s.fetchPassWaitlistNotices, lookup, s.notificationsPaused)
+	})
+}
+
+func (s *Server) fetchPassWaitlistNotices(ctx context.Context, afterID int64, limit int) ([]notifications.PassWaitlistNotice, error) {
+	var out struct {
+		Notices []notifications.PassWaitlistNotice `json:"notices"`
+	}
+	err := s.fetchUnlimitedMailPage(ctx, passWaitlistNoticesPath, url.Values{}, afterID, limit, &out)
 	return out.Notices, err
 }
 

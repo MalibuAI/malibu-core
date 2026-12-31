@@ -289,6 +289,15 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "pass nonstop notices", src: "code", class: "periodic", sql: passNonstopNoticesSQL, want: []string{"idx_pass_pace_events_nonstop"}},
 		{name: "pass nonstop day prune", src: "code", class: "periodic", sql: passNonstopPruneSQL, want: []string{"idx_pass_nonstop_days_day"}},
 		{name: "pass paced refusal prune", src: "code", class: "periodic", sql: passPacedPruneSQL, want: []string{"idx_pass_paced_hourly_hour"}},
+		// --- Pass waitlist (pass_waitlist.go) ---
+		{name: "pass waitlist line", src: "code", class: "periodic", sql: passLineSQL, want: []string{"idx_pass_waitlist_line", "idx_pass_waitlist_friends_account", "idx_aa_referrer"}},
+		{name: "pass waitlist held seats", src: "code", class: "hot", sql: passHeldSeatsSQL, want: []string{"idx_pass_waitlist_offers_tier"}},
+		{name: "pass waitlist anyone waits", src: "code", class: "hot", sql: passAnyoneWaitsSQL, want: []string{"idx_pass_waitlist_line"}},
+		{name: "pass waitlist open offer", src: "code", class: "hot", sql: passOpenOfferSQL, want: []string{"idx_pass_waitlist_offers_open"}},
+		{name: "pass waitlist friend", src: "code", class: "hot", sql: passFriendToCountSQL},
+		{name: "pass waitlist ended offers", src: "code", class: "periodic", sql: passEndedOffersSQL, want: []string{"idx_pass_waitlist_offers_tier"}},
+		{name: "pass waitlist welcome", src: "code", class: "periodic", sql: passWelcomeSQL, want: []string{"idx_pass_waitlist_line"}},
+		{name: "pass waitlist notices", src: "code", class: "periodic", sql: passWaitlistNoticesSQL, want: []string{"idx_pass_waitlist_notices_created"}},
 		// --- periodic: pool-proven rollup and pool sweeps ---
 		{name: "pool proven capture", src: "code", class: "periodic", sql: poolProvenCaptureSQL(), want: []string{"INTEGER PRIMARY KEY"}},
 		{name: "pool proven evaluate", src: "code", class: "periodic", sql: poolProvenEvaluateSQL()},

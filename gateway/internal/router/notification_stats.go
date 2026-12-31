@@ -34,6 +34,9 @@ var (
 		storage.EmailTemplatePaymentUnlimitedConfirmed,
 		storage.EmailTemplatePlanNonRenewal,
 		storage.EmailTemplatePassNonstop,
+		storage.EmailTemplatePassWaitlistJoined,
+		storage.EmailTemplatePassWaitlistFriend,
+		storage.EmailTemplatePassWaitlistOffer,
 	}
 	notificationStatsStatuses = []string{storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped}
 )

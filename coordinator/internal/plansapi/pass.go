@@ -198,8 +198,12 @@ func (h *Handler) servePass(w http.ResponseWriter, r *http.Request, route string
 		}
 		h.handlePassCancel(w, r, accountID)
 	case "waitlist":
+		if r.Method == http.MethodGet {
+			h.handlePassWaitlistStatus(w, r, accountID)
+			return
+		}
 		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
+			w.Header().Set("Allow", "GET, POST")
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 			return
 		}
@@ -388,25 +392,6 @@ func (h *Handler) handlePassCancel(w http.ResponseWriter, r *http.Request, accou
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
-}
-
-func (h *Handler) handlePassWaitlist(w http.ResponseWriter, r *http.Request, accountID string) {
-	var req struct {
-		Tier  string `json:"tier"`
-		Email string `json:"email,omitempty"`
-	}
-	if !decodeUnlimitedBody(w, r, &req) {
-		return
-	}
-	email := strings.TrimSpace(req.Email)
-	if email == "" {
-		email = prepaid.BuyerEmailFromHeader(r)
-	}
-	if err := h.deps.Store.JoinPassWaitlist(r.Context(), accountID, req.Tier, email, h.deps.Now()); err != nil {
-		h.writePassError(w, accountID, "waitlist", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"joined": true, "tier": strings.ToLower(strings.TrimSpace(req.Tier))})
 }
 
 // PassAdminHandler serves AdminPassRevokePath on the operator surface.

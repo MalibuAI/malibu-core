@@ -945,19 +945,16 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		// on a reseller account or an account with any reseller child key,
 		// fail closed so an unattributed request cannot bypass isolation.
 		isChild := in.ChildKey
-		if in.KeyID != "" {
-			dbIsChild, cErr := isResellerChildKeyTx(ctx, conn, in.AccountID, in.KeyID)
-			if cErr != nil {
-				return cErr
-			}
-			isChild = isChild || dbIsChild
-		} else if !isChild {
+		if !isChild {
 			blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID)
 			if bErr != nil {
 				return bErr
 			}
 			if blocked {
-				return ErrChildKeyForbidden
+				if in.KeyID == "" {
+					return ErrChildKeyForbidden
+				}
+				isChild = true
 			}
 		}
 		if isChild {
@@ -1829,14 +1826,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 	outcome := RoutedLateAdmitOutcomeError
 	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if in.KeyID != "" {
-			if isChild, cErr := isResellerChildKeyTx(ctx, conn, in.AccountID, in.KeyID); cErr != nil {
-				return cErr
-			} else if isChild {
-				outcome = RoutedLateAdmitOutcomeInvalid
-				return ErrChildKeyForbidden
-			}
-		} else if blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID); bErr != nil {
+		if blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID); bErr != nil {
 			return bErr
 		} else if blocked {
 			outcome = RoutedLateAdmitOutcomeInvalid

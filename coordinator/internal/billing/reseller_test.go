@@ -328,6 +328,23 @@ func TestResellerChildKeyPAYGUSDCOnlyIsolation(t *testing.T) {
 	if !hold.IsResellerChild || !hold.CryptoOnly || hold.PromoBoundCredits != 0 || hold.OfflineEligible || hold.Funding != RoutedFundingPrepaid {
 		t.Fatalf("unexpected child hold invariants: %+v", hold)
 	}
+	// A plain non-child KeyID on a reseller account must also be forced onto crypto-only isolation.
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           accountID,
+		RequestID:           "req_plain_key_stripe_blocked",
+		Model:               "deepseek/deepseek-v3",
+		NormalizedModel:     "deepseek/deepseek-v3",
+		Funding:             RoutedFundingAuto,
+		MaxPromptTokens:     5000,
+		MaxOutputTokens:     5000,
+		PromptRatePerMtok:   1_000_000,
+		CompletionRateMtok:  1_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		KeyID:               "key_plain_owner",
+		Now:                 now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("expected plain key on reseller account to be crypto-only isolated, got %v", err)
+	}
 	// Mixed Stripe ($50M paid_credits) + crypto ($10k headroom): child key CANNOT
 	// spend past crypto headroom into Stripe funds.
 	_, err = store.AdmitRoutedHold(ctx, RoutedHoldAdmission{

@@ -13,10 +13,7 @@ import (
 var resellerAccountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 // Reseller provisioning accounts and child-key isolation (Phase 1 PoC).
-// Operator-approved reseller accounts are allowlisted in reseller_accounts,
-// auto-blocked from Stripe card payments, and excluded from affiliate
-// commissions and referral first-deposit bonuses. Reseller child keys spend
-// strictly from non-Stripe crypto/wire headroom on online routed holds only.
+// Allowlisted accounts are card-blocked, affiliate-excluded, and crypto/wire only.
 
 const (
 	ResellerStatusActive    = "active"

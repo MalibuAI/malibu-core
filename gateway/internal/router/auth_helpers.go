@@ -791,6 +791,10 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 		writeError(w, http.StatusForbidden, "permission_error", "api_key_revoked", "API key revoked")
 		return storage.KeyValidation{}, false
 	}
+	if validation.KeyStatus == "suspended" {
+		writeError(w, http.StatusForbidden, "permission_error", errCodeAPIKeySuspended, "API key suspended")
+		return storage.KeyValidation{}, false
+	}
 	if validation.AccountStatus == "blocked" {
 		writeError(w, http.StatusForbidden, "permission_error", "account_blocked", "Account blocked")
 		return storage.KeyValidation{}, false
@@ -798,6 +802,21 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 	if !validation.Active {
 		writeError(w, http.StatusForbidden, "permission_error", "account_inactive", "API key or account is not active")
 		return storage.KeyValidation{}, false
+	}
+	// Defense-in-depth key_kind route enforcement (independent of prefix).
+	if validation.KeyKind == storage.KeyKindResellerChild && !resellerChildRouteAllowed(r.Method, r.URL.Path) {
+		writeChildKeyForbidden(w, "This key can only be used for paid inference endpoints and GET /v1/models")
+		return storage.KeyValidation{}, false
+	}
+	if validation.KeyKind == storage.KeyKindResellerProvisioning {
+		if !resellerProvisioningRouteAllowed(r.Method, r.URL.Path) {
+			writeProvisioningKeyForbidden(w, "This provisioning key can only access /v1/keys* and read-only GET /v1/balance")
+			return storage.KeyValidation{}, false
+		}
+		if len(validation.IPAllowlist) > 0 && !clientIPAllowed(s.clientIP(r), validation.IPAllowlist) {
+			writeError(w, http.StatusForbidden, "permission_error", errCodeProvisioningIPForbidden, "Provisioning key request IP is not in allowlist")
+			return storage.KeyValidation{}, false
+		}
 	}
 	return validation, true
 }

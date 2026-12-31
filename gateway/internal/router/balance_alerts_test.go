@@ -51,7 +51,7 @@ func TestBalanceAlertsGateway(t *testing.T) {
 			status, out := answer()
 			return responseWithBody(status, jsonHeader, out), nil
 		}
-		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
+		return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
 	})}
 	h, store, _, cfg := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
 	if err := store.CreateAccount(context.Background(), storage.Account{AccountID: "acct-alerts", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow()}); err != nil {

@@ -82,6 +82,7 @@ var adminRegisteredPatterns = map[string]string{
 	"/admin/app-attest/summary":       "read",
 	"/admin/app-attest/block":         "admin",
 	"/admin/app-attest/override":      "admin",
+	"/admin/reseller/":                "admin",
 	"/admin/tickets":                  "tickets",
 	"/admin/tickets/":                 "tickets",
 	"/admin/demand-latency":           "admin",

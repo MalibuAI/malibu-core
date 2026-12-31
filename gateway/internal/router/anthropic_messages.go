@@ -4133,6 +4133,15 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		adapter.finish()
 		return
 	}
+	if !authn.Demo && isResellerChildBearer(r.Context(), authn.Bearer) {
+		r = r.WithContext(withResellerChildKey(r.Context()))
+		releaseChild, ok := s.admitResellerChildLimits(adapter, authn.Bearer)
+		if !ok {
+			adapter.finish()
+			return
+		}
+		defer releaseChild()
+	}
 	tier, status, errType, errCode, errMsg := s.resolveRequestTrustTier(r, authn.Bearer)
 	if errCode != "" {
 		writeAnthropicMessagesError(w, status, errType, errCode, errMsg)

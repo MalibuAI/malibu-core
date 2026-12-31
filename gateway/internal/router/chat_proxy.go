@@ -372,13 +372,34 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if authn.Bearer != nil {
 			knownQuotaClass = authn.Bearer.QuotaClass
 		}
-		resolvedQuota, resolvedClass, qErr := s.resolveQuotaAndBillingClassWithPolicy(r.Context(), subject.AccountID, knownQuotaClass, p)
-		if qErr != nil {
-			writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
-			return
+		if isResellerChildBearer(r.Context(), authn.Bearer) {
+			// Ensure downstream routed/EHBP handlers see child-key context even
+			// when classification came from api_keys.key_kind rather than prefix.
+			r = r.WithContext(withResellerChildKey(r.Context()))
+			// Reseller child keys never receive daily free quota and are always prepaid-only.
+			dailyQuota = 0
+			subject.PrepaidAccount = true
+			releaseChild, ok := s.admitResellerChildLimits(w, authn.Bearer)
+			if !ok {
+				return
+			}
+			defer releaseChild()
+			slog.Info("reseller child inference request",
+				"reseller_account_id", subject.AccountID,
+				"child_key_id", authn.Bearer.KeyID,
+				"external_id", authn.Bearer.ExternalID,
+				"request_id", requestID(r),
+				"path", r.URL.Path,
+			)
+		} else {
+			resolvedQuota, resolvedClass, qErr := s.resolveQuotaAndBillingClassWithPolicy(r.Context(), subject.AccountID, knownQuotaClass, p)
+			if qErr != nil {
+				writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
+				return
+			}
+			dailyQuota = resolvedQuota
+			subject.PrepaidAccount = resolvedClass == "prepaid"
 		}
-		dailyQuota = resolvedQuota
-		subject.PrepaidAccount = resolvedClass == "prepaid"
 	}
 	isEHBPRequest := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
 	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
@@ -903,6 +924,12 @@ func (s *Server) dispatchSingleModelChat(
 		demand.markGatewayFailure(status, code)
 		return
 	}
+	isChild := isResellerChildBearer(r.Context(), authn.Bearer)
+	if isChild && s.isResellerChildBlockedModel(chat.Model) {
+		demand.markGatewayFailure(http.StatusForbidden, errCodeChildKeyForbidden)
+		writeChildKeyForbidden(w, "Free-tier models are not allowed for this child key")
+		return
+	}
 	fromRoutedFailover := false
 	if s.routerBackend != nil {
 		if autoRoutingContextFrom(r.Context()) != nil {
@@ -923,6 +950,12 @@ func (s *Server) dispatchSingleModelChat(
 			// Pre-stream uncharged routed failure eligible for WS pool failover (#37 P2b).
 			fromRoutedFailover = true
 		}
+	}
+	if isChild {
+		// Phase 1 reseller child keys are strictly Routed-only (no async Fleet holds).
+		demand.markGatewayFailure(http.StatusForbidden, errCodeChildKeyForbidden)
+		writeChildKeyForbidden(w, "Child keys are restricted to paid text models")
+		return
 	}
 	// X-Malibu-Trust tee and zdr never reach the fleet or the coordinator.
 	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {

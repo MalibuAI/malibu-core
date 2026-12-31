@@ -735,6 +735,14 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 		writeGatedKeyForbidden(w, "This key cannot be rotated; sign in again for a new one")
 		return
 	}
+	if isResellerChildRequest(r.Context()) || auth.IsResellerChildKey(bearerTokenOf(r)) {
+		writeChildKeyForbidden(w, "Child keys cannot be rotated")
+		return
+	}
+	if isResellerProvisioningRequest(r.Context()) || auth.IsResellerProvisioningKey(bearerTokenOf(r)) {
+		writeProvisioningKeyForbidden(w, "Provisioning keys cannot be rotated")
+		return
+	}
 	validation, ok := s.requireBearer(w, r)
 	if !ok {
 		return
@@ -796,6 +804,14 @@ func (s *Server) handleAPIKeyAction(w http.ResponseWriter, r *http.Request) {
 	// A gated key revokes only itself: refused before any lock or lookup.
 	if keyID != validation.KeyID && (gatedRequest(r.Context()) || auth.IsGatedKey(bearerTokenOf(r))) {
 		writeGatedKeyForbidden(w, "This key can only revoke itself")
+		return
+	}
+	if validation.KeyKind == storage.KeyKindResellerChild || isResellerChildRequest(r.Context()) || auth.IsResellerChildKey(bearerTokenOf(r)) {
+		writeChildKeyForbidden(w, "Child keys cannot revoke keys")
+		return
+	}
+	if validation.KeyKind == storage.KeyKindResellerProvisioning || isResellerProvisioningRequest(r.Context()) || auth.IsResellerProvisioningKey(bearerTokenOf(r)) {
+		writeProvisioningKeyForbidden(w, "Provisioning keys must revoke child keys via POST /v1/keys/{id}/revoke")
 		return
 	}
 	unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)

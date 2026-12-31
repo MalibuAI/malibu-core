@@ -48,6 +48,8 @@ func TestKeyBudgetGateway(t *testing.T) {
 			}
 			out, _ := json.Marshal(map[string]any{"data": data})
 			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
+		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
 		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodPut:
 			key := strings.TrimPrefix(r.URL.Path, "/internal/prepaid/key-budgets/")
 			putBodies = append(putBodies, string(body))
@@ -229,7 +231,7 @@ func TestKeyRotationWithoutKeyBudgetRoute(t *testing.T) {
 		if r.URL.Path == "/internal/prepaid/key-budgets" {
 			return responseWithBody(listStatus, jsonHeader, `{"error":{"code":"x"}}`), nil
 		}
-		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
+		return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
 	})}
 	h, store, _, cfg := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
 	key := createAccountAndKey(t, store, cfg, "acct-rotate")
@@ -278,7 +280,9 @@ func TestKeyBudgetChangesAreSerialized(t *testing.T) {
 			mu.Unlock()
 			out, _ := json.Marshal(map[string]any{"data": data})
 			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
-		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/"):
+		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodPut:
 			key := strings.TrimPrefix(r.URL.Path, "/internal/prepaid/key-budgets/")
 			mu.Lock()
 			puts++
@@ -298,7 +302,7 @@ func TestKeyBudgetChangesAreSerialized(t *testing.T) {
 			out, _ := json.Marshal(map[string]any{"key_id": key, "budget_credits": req.BudgetCredits, "spent_credits": 0})
 			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
 		}
-		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
+		return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
 	})}
 	h, store, _, cfg := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
 	if err := store.CreateAccount(context.Background(), storage.Account{AccountID: "acct-race", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow()}); err != nil {

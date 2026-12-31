@@ -1371,6 +1371,9 @@ type routedBillingAdmitRequest struct {
 	// account are all taken (unlimited_busy_behavior.go). Never sent offline.
 	UnlimitedOverflow  bool `json:"unlimited_overflow,omitempty"`
 	UnlimitedSlotsFull bool `json:"unlimited_slots_full,omitempty"`
+	// ChildKey marks a request authenticated by a reseller child key
+	// (mp_subkey1...). Coordinator enforces strict PAYG-USDC-only isolation.
+	ChildKey bool `json:"child_key,omitempty"`
 }
 
 type routedBillingAdmitResponse struct {
@@ -4573,12 +4576,18 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		subject.WalletSessionID == "" && !strings.HasPrefix(subject.AccountID, "demo:") {
 		accountVerified = s.accountHasVerifiedIdentity(r.Context(), subject.AccountID)
 	}
+	isChild := isResellerChildRequest(r.Context())
+	funding := "auto"
+	if isChild {
+		funding = "prepaid"
+		freeAccess = false
+	}
 	admitReq := routedBillingAdmitRequest{
 		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
-		Funding:              "auto",
+		Funding:              funding,
 		Day:                  now.Format("2006-01-02"),
 		MaxPromptTokensBound: promptBound,
 		MaxOutputTokensBound: effectiveMaxTokens,
@@ -4587,6 +4596,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		FreeAccess:           freeAccess,
 		AccountVerified:      accountVerified,
 		CacheWrite:           routedRequestMayWritePromptCache(modelCfg, targets, nativeHints, routedCacheSalt(cacheKey)),
+		ChildKey:             isChild,
 	}
 	// preUnlimitedRelease is a gateway Unlimited slot taken before the
 	// admit for an account that opted in to PAYG overflow; the Unlimited
@@ -4600,7 +4610,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}()
 	// Video input is never admitted under the plan: take no slot for it.
-	if !spillover && !freeAccess && !hasVideoParts && videoMeter == nil {
+	if !isChild && !spillover && !freeAccess && !hasVideoParts && videoMeter == nil {
 		admitReq.UnlimitedOverflow, admitReq.UnlimitedSlotsFull, preUnlimitedRelease, preUnlimitedRemaining = s.unlimitedOverflowAdmit(r, subject.AccountID, modelCfg.ID)
 	}
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
@@ -4719,6 +4729,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		refusal := routedOfflineRequestIDRefusal(r)
 		switch {
 		case refusal != "":
+		case admitReq.ChildKey:
+			refusal = "child_key"
 		case spillover:
 			refusal = "spillover"
 		case fallbackAttemptLedgerFrom(r) != nil:
@@ -4738,8 +4750,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				refusal = "cache_write"
 			}
 		}
-		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
-			admitResp, admitErr = offlineResp, nil
+		if !admitReq.ChildKey {
+			if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
+				admitResp, admitErr = offlineResp, nil
+			} else {
+				s.journalAmbiguousAdmitCancel(admitReq, admitErr)
+			}
 		} else {
 			s.journalAmbiguousAdmitCancel(admitReq, admitErr)
 		}

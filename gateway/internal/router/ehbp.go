@@ -825,20 +825,26 @@ func (s *Server) admitEHBPPaidOrFree(
 ) bool {
 	effectiveMaxTokens := *effectiveMaxTokensP
 	defer func() { *effectiveMaxTokensP = max(min(effectiveMaxTokens, *effectiveMaxTokensP), 0) }()
+	isChild := isResellerChildRequest(r.Context())
+	funding := "auto"
+	if isChild {
+		funding = "prepaid"
+	}
 	admitReq := routedBillingAdmitRequest{
 		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
-		Funding:              "auto",
+		Funding:              funding,
 		Day:                  now.Format("2006-01-02"),
 		MaxPromptTokensBound: promptBound,
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
+		ChildKey:             isChild,
 	}
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
 	outage := admitErr != nil && routedOfflineTrigger(admitErr)
-	if outage {
+	if outage && !admitReq.ChildKey {
 		// Coordinator admit outage: same offline admit as the plaintext
 		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
 		offlineReq := admitReq
@@ -853,7 +859,7 @@ func (s *Server) admitEHBPPaidOrFree(
 	// first refusal was insufficient_balance; key budgets and allowances
 	// never move a request to it.
 	freeOutage := outage && admitErr != nil && (!admitErr.ClampRetry || admitErr.clampAfter == "insufficient_balance")
-	if admitErr != nil && ((admitErr.Status == http.StatusPaymentRequired && admitErr.Code == "insufficient_balance") || freeOutage) {
+	if admitErr != nil && !admitReq.ChildKey && ((admitErr.Status == http.StatusPaymentRequired && admitErr.Code == "insufficient_balance") || freeOutage) {
 		if dev, cfg, st, ok := s.appLinkedCandidate(r, authn.Bearer, modelCfg.ID); ok {
 			if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
 				s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)

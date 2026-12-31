@@ -344,6 +344,8 @@ type Server struct {
 	supportEmailSem               chan struct{}
 	supportEmailWG                sync.WaitGroup
 	supportDrafts                 supportDraftCounters
+	keyChatStartLimits            keyRateWindow
+	keyConcurrency                keyConcurrencyLimiter
 }
 
 type prepaidObservation struct {
@@ -723,8 +725,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/stake", s.handleStakeProxy)
 	mux.HandleFunc("/v1/stake/", s.handleStakeProxy)
 	// SPEC-052 prepaid wallet balance & direct Base USDC deposits (#2709).
-	mux.Handle("/v1/keys", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handleKeys)))
-	mux.Handle("/v1/keys/", s.withCORSMethods([]string{http.MethodPatch}, http.HandlerFunc(s.handleKeys)))
+	mux.Handle("/v1/keys", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleKeys)))
+	mux.Handle("/v1/keys/", s.withCORSMethods([]string{http.MethodGet, http.MethodPatch, http.MethodPost}, http.HandlerFunc(s.handleKeys)))
 	mux.Handle("/v1/balance", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
 	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch}, http.HandlerFunc(s.handleBalance)))
 	mux.HandleFunc("/v1/webhooks/stripe", s.handleStripeWebhook)
@@ -817,6 +819,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/app-attest/summary", s.handleAdminAppAttestSummary)
 	mux.HandleFunc("/admin/app-attest/block", s.handleAdminAppAttestBlock)
 	mux.HandleFunc("/admin/app-attest/override", s.handleAdminAppAttestOverride)
+	mux.HandleFunc("/admin/reseller/", s.handleAdminReseller)
 	mux.HandleFunc("/admin/policy/reload", s.handleAdminPolicyReload)
 	if s.cfg.Explorer.Enabled {
 		mux.HandleFunc("/admin/explorer/buyers", s.handleExplorerBuyers)
@@ -945,6 +948,16 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			w.Header().Set("X-Request-ID", requestID)
 		}
 		if r, gatedOK = s.refuseGatedRoute(w, r); !gatedOK {
+			return
+		}
+		if resellerChildCredentialPresent(r) || resellerProvisioningCredentialPresent(r) {
+			w.Header().Set("X-Request-ID", requestID)
+		}
+		var resellerOK bool
+		if r, resellerOK = s.refuseResellerChildRoute(w, r); !resellerOK {
+			return
+		}
+		if r, resellerOK = s.refuseResellerProvisioningRoute(w, r); !resellerOK {
 			return
 		}
 		if stripped := stripInternalMacProviderHeaders(r.Header); len(stripped) > 0 {
@@ -1272,7 +1285,14 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	// last good public listing (publicModelsStaleServeWindow). Account-specific
 	// additions are missing until the coordinator is back; admission still
 	// enforces every per-key rule.
-	staleEligible := poolID == "" && authn.WalletSession == nil && !authn.Demo &&
+	isChild := isResellerChildBearer(r.Context(), authn.Bearer)
+	if isChild && authn.Bearer != nil {
+		if err := s.syncKeyAllowedModels(r.Context(), authn.Bearer, requestID(r)); err != nil {
+			writeKeyBudgetsUnavailable(w)
+			return
+		}
+	}
+	staleEligible := !isChild && poolID == "" && authn.WalletSession == nil && !authn.Demo &&
 		(authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID))
 	if staleEligible {
 		if stale, fetchedAt, ok := s.publicModelsWhileFailing(requestID(r)); ok {
@@ -1290,6 +1310,13 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if errStatus != 0 {
 		writeError(w, errStatus, errType, errCode, errMsg)
 		return
+	}
+	if isChild {
+		var allowed []string
+		if authn.Bearer != nil {
+			allowed = authn.Bearer.AllowedModels
+		}
+		payload = s.filterModelsPayloadForResellerChild(payload, allowed, s.policy())
 	}
 	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
 }
@@ -3516,6 +3543,12 @@ var gatewayRetryableByCode = map[string]bool{
 	// briefly unavailable.
 	"key_budgets_unavailable": true,
 	"api_keys_unavailable":    true,
+	// Reseller provisioning transient availability and rate limits.
+	"reseller_unavailable":        true,
+	"reseller_mint_rate_limited":  true,
+	"child_key_rate_limited":      true,
+	"child_key_concurrency_limit": true,
+	"suspend_failed":              true,
 	// SPEC-006-R034 request inspector: coordinator briefly unavailable.
 	"activity_unavailable": true,
 	// SPEC-052-R007 balance alerts: coordinator briefly unavailable, or
@@ -3639,6 +3672,12 @@ var gatewayPermanentCodes = map[string]bool{
 	"app_free_global_limit": true, "app_free_request_too_large": true,
 	// Gated keys: route allowlist and refusals.
 	"gated_key_forbidden": true, "gated_parameter_unsupported": true, "context_too_long": true, "unsupported_language": true,
+	// Reseller provisioning and child-key refusals.
+	"reseller_key_cap_reached": true, "invalid_external_id": true, "not_reseller_child_key": true,
+	"invalid_delta": true, "reseller_not_approved": true, "invalid_ip_allowlist": true, "invalid_limits": true,
+	"child_key_forbidden": true, "provisioning_key_forbidden": true, "provisioning_ip_forbidden": true,
+	"api_key_suspended": true, "operator_suspended": true, "idempotency_key_required": true,
+	"idempotency_conflict": true, "external_id_conflict": true,
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
 	"ehbp_required": true, "invalid_evidence_digest": true, "upstream_evidence_not_found": true, "upstream_evidence_route_absent": true,
 	// SPEC-006-R040 device authorization refusals.

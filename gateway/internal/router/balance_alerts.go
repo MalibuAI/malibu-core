@@ -123,19 +123,22 @@ func (s *Server) handleBalanceAlerts(w http.ResponseWriter, r *http.Request, tes
 // (SPEC-052-R006). It fails closed when budgets may exist but the coordinator
 // cannot say.
 func (s *Server) callerKeyLocked(r *http.Request, accountID, keyID string) (bool, error) {
-	budgets, err := s.keyBudgetsFor(r.Context(), accountID, requestID(r))
-	if errors.Is(err, errKeyBudgetsUnconfigured) || errors.Is(err, errKeyBudgetsAbsent) {
+	b, err := s.keyBudgetFor(r.Context(), accountID, keyID, requestID(r))
+	if errors.Is(err, errKeyBudgetNotFound) || errors.Is(err, errKeyBudgetsUnconfigured) || errors.Is(err, errKeyBudgetsAbsent) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if budgets[keyID].BudgetCredits == nil {
+	if b.IsResellerChild {
+		return true, nil
+	}
+	if !b.hasSafetyControl() {
 		return false, nil
 	}
 	keys, err := s.store.ListAPIKeys(r.Context(), accountID)
 	if err != nil {
 		return false, err
 	}
-	return keyBudgetLocked(accountID, keys, budgets, keyID), nil
+	return keyBudgetLocked(accountID, keys, map[string]coordinatorKeyBudget{keyID: b}, keyID), nil
 }

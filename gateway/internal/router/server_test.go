@@ -7936,6 +7936,7 @@ var gatewayEmittedErrorCodes = []string{
 	"plans_unavailable", "unlimited_sign_in_required",
 	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_default_trust_tier", "invalid_budget_interval", "invalid_spend_alert",
 	"key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable", "model_not_allowed_for_key",
+	"reseller_key_cap_reached", "reseller_unavailable", "reseller_mint_rate_limited", "invalid_external_id", "not_reseller_child_key", "invalid_delta", "reseller_not_approved", "invalid_ip_allowlist", "invalid_limits", "child_key_rate_limited", "child_key_concurrency_limit", "suspend_failed",
 	"activity_unavailable", "activity_rate_limited", "ambiguous_key_id",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",
@@ -8633,6 +8634,9 @@ func noopClient() *http.Client {
 
 func modelsOKClient() *http.Client {
 	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/internal/prepaid/") {
+			return responseWithBody(http.StatusNotFound, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+		}
 		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","data":[]}`), nil
 	})}
 }

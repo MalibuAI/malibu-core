@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ var (
 	ErrAPIKeyNotResellerChild = errors.New("storage: api key is not a reseller child key")
 	ErrAPIKeyRevoked          = errors.New("storage: api key is revoked")
 	ErrOperatorSuspended      = errors.New("storage: operator-suspended key cannot be resumed by reseller")
+	unredactedResellerKeyRe   = regexp.MustCompile(`mp_(?:subkey1|prov1)[A-Za-z0-9_-]{24,}`)
 )
 
 const apiKeysResellerTableDDL = `CREATE TABLE IF NOT EXISTS api_keys (
@@ -565,9 +567,16 @@ SELECT account_id, operation, idempotency_key, request_hash, response_status, re
 // SaveResellerIdempotency stores an idempotent reseller operation response with
 // TTL and opportunistically prunes up to 100 expired rows per write.
 func (s *Store) SaveResellerIdempotency(ctx context.Context, rec storage.IdempotencyRecord) error {
-	if strings.Contains(rec.ResponseBodyJSON, `"api_key":`) || strings.Contains(rec.ResponseBodyJSON, `"api_key" :`) ||
-		strings.Contains(rec.ResponseBodyJSON, "mp_subkey1") || strings.Contains(rec.ResponseBodyJSON, "mp_prov1") {
-		return errors.New("storage: idempotency response must not contain unredacted api_key")
+	if unredactedResellerKeyRe.MatchString(rec.ResponseBodyJSON) {
+		return errors.New("storage: idempotency response must not contain unredacted reseller key")
+	}
+	if strings.TrimSpace(rec.ResponseBodyJSON) != "" {
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(rec.ResponseBodyJSON), &top); err == nil {
+			if _, hasAPIKey := top["api_key"]; hasAPIKey {
+				return errors.New("storage: idempotency response must not contain unredacted api_key")
+			}
+		}
 	}
 	now := rec.CreatedAt
 	if now.IsZero() {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -19,7 +20,7 @@ type chatReasoningControl struct {
 
 func isRawJSONEmptyOrNull(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+	return len(trimmed) == 0 || jsonRawIsNull(trimmed)
 }
 
 func parseStrictNonNegativeInt64Field(raw json.RawMessage, fieldName string) (int64, error) {
@@ -30,11 +31,12 @@ func parseStrictNonNegativeInt64Field(raw json.RawMessage, fieldName string) (in
 			message: fmt.Sprintf("%s must be a non-negative integer", fieldName),
 		}
 	}
-	s := string(trimmed)
-	if strings.HasPrefix(s, "-") || strings.ContainsAny(s, ".eE") {
-		return 0, &routedClientRequestError{
-			code:    "invalid_request",
-			message: fmt.Sprintf("%s must be a non-negative integer", fieldName),
+	for _, b := range trimmed {
+		if b < '0' || b > '9' {
+			return 0, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("%s must be a non-negative integer", fieldName),
+			}
 		}
 	}
 	var n int64
@@ -47,10 +49,84 @@ func parseStrictNonNegativeInt64Field(raw json.RawMessage, fieldName string) (in
 	return n, nil
 }
 
+// parseStrictObjectFields decodes a single JSON object layer without recursing
+// into field values, rejecting duplicate, Unicode-escaped duplicate, case-variant,
+// and unknown keys.
+func parseStrictObjectFields(raw json.RawMessage, fieldName string, allowed ...string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('{') {
+		return nil, &routedClientRequestError{
+			code:    "invalid_request",
+			message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+		}
+	}
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, k := range allowed {
+		allowedSet[k] = struct{}{}
+	}
+	fields := make(map[string]json.RawMessage, len(allowed))
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+			}
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+			}
+		}
+		if _, ok := allowedSet[key]; !ok {
+			return nil, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("%s.%s is not supported", fieldName, key),
+			}
+		}
+		if _, exists := fields[key]; exists {
+			return nil, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("%s contains duplicate keys", fieldName),
+			}
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+			}
+		}
+		fields[key] = val
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, &routedClientRequestError{
+			code:    "invalid_request",
+			message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+		}
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, &routedClientRequestError{
+			code:    "invalid_request",
+			message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+		}
+	}
+	return fields, nil
+}
+
 // extractChatReasoningEffortControls parses and cross-checks top-level
 // reasoning_effort, thinking, and reasoning controls on routed
 // /v1/chat/completions requests. It enforces billing-safe clamping to "none" and
-// rejects malformed inputs or conflicting controls with 400 invalid_request.
+// rejects malformed inputs or conflicting controls with 400 errors.
+//
+// Surface-level differences from /v1/messages (anthropicThinkingToReasoningEffort)
+// and /v1/responses (responsesValidateReasoningEffort) are intentional: chat
+// accepts boolean shorthands, allows thinking.budget_tokens=0 on "disabled",
+// clamps enabled budget_tokens=0 to "none", and maps reasoning.effort="off" to
+// "none" while sharing chatReasoningHighBudgetThreshold.
 func extractChatReasoningEffortControls(rawMap map[string]json.RawMessage) (chatReasoningControl, error) {
 	var resolved chatReasoningControl
 	merge := func(next chatReasoningControl) error {
@@ -85,6 +161,12 @@ func extractChatReasoningEffortControls(rawMap map[string]json.RawMessage) (chat
 				message: "reasoning_effort must be a non-empty string",
 			}
 		}
+		if !config.ValidReasoningEffortValue(norm) {
+			return chatReasoningControl{}, &routedClientRequestError{
+				code:    "unsupported_parameter",
+				message: fmt.Sprintf("reasoning_effort %q is not supported", strings.TrimSpace(s)),
+			}
+		}
 		if err := merge(chatReasoningControl{effort: norm, source: "reasoning_effort", present: true}); err != nil {
 			return chatReasoningControl{}, err
 		}
@@ -115,7 +197,7 @@ func extractChatReasoningEffortControls(rawMap map[string]json.RawMessage) (chat
 
 func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || jsonRawIsNull(trimmed) {
 		return chatReasoningControl{}, nil
 	}
 	switch trimmed[0] {
@@ -133,18 +215,9 @@ func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error)
 		}
 		return chatReasoningControl{effort: effort, source: "thinking", present: true}, nil
 	case '{':
-		if anthropicRawHasDuplicateKeys(trimmed) {
-			return chatReasoningControl{}, &routedClientRequestError{
-				code:    "invalid_request",
-				message: "thinking contains duplicate keys",
-			}
-		}
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-			return chatReasoningControl{}, &routedClientRequestError{
-				code:    "invalid_request",
-				message: "thinking must be a boolean or object",
-			}
+		obj, err := parseStrictObjectFields(trimmed, "thinking", "type", "budget_tokens", "display")
+		if err != nil {
+			return chatReasoningControl{}, err
 		}
 		var (
 			thinkingType string
@@ -185,11 +258,6 @@ func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error)
 						}
 					}
 				}
-			default:
-				return chatReasoningControl{}, &routedClientRequestError{
-					code:    "invalid_request",
-					message: fmt.Sprintf("thinking.%s is not supported", k),
-				}
 			}
 		}
 		switch thinkingType {
@@ -210,6 +278,12 @@ func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error)
 			}
 			return chatReasoningControl{effort: "medium", source: "thinking", present: true}, nil
 		case "adaptive":
+			if hasBudget {
+				return chatReasoningControl{}, &routedClientRequestError{
+					code:    "invalid_request",
+					message: "thinking.budget_tokens is not supported when thinking is adaptive",
+				}
+			}
 			return chatReasoningControl{effort: "medium", source: "thinking", present: true}, nil
 		default:
 			return chatReasoningControl{}, &routedClientRequestError{
@@ -227,7 +301,7 @@ func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error)
 
 func parseChatReasoningControl(raw json.RawMessage) (chatReasoningControl, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || jsonRawIsNull(trimmed) {
 		return chatReasoningControl{}, nil
 	}
 	switch trimmed[0] {
@@ -245,18 +319,9 @@ func parseChatReasoningControl(raw json.RawMessage) (chatReasoningControl, error
 		}
 		return chatReasoningControl{effort: effort, source: "reasoning", present: true}, nil
 	case '{':
-		if anthropicRawHasDuplicateKeys(trimmed) {
-			return chatReasoningControl{}, &routedClientRequestError{
-				code:    "invalid_request",
-				message: "reasoning contains duplicate keys",
-			}
-		}
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-			return chatReasoningControl{}, &routedClientRequestError{
-				code:    "invalid_request",
-				message: "reasoning must be a boolean or object",
-			}
+		obj, err := parseStrictObjectFields(trimmed, "reasoning", "enabled", "effort", "max_tokens", "exclude", "summary")
+		if err != nil {
+			return chatReasoningControl{}, err
 		}
 		var (
 			hasEnabled   bool
@@ -336,11 +401,6 @@ func parseChatReasoningControl(raw json.RawMessage) (chatReasoningControl, error
 							message: "reasoning.summary must be a string",
 						}
 					}
-				}
-			default:
-				return chatReasoningControl{}, &routedClientRequestError{
-					code:    "invalid_request",
-					message: fmt.Sprintf("reasoning.%s is not supported", k),
 				}
 			}
 		}

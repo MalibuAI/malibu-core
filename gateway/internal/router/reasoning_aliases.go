@@ -436,6 +436,12 @@ func (s *Server) sortResolvedCandidateModels(ctx context.Context, cands []resolv
 }
 
 func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, aliasEffort string, allowAliasEffortOverride bool) ([]byte, error) {
+	if _, err := validateRequestFieldNames(body, "reasoning_effort", "thinking", "reasoning"); err != nil {
+		return nil, &routedClientRequestError{
+			code:    "invalid_request",
+			message: err.Error(),
+		}
+	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return nil, err
@@ -478,8 +484,27 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 		obj["reasoning_effort"] = encodedEff
 		delete(obj, "thinking")
 		delete(obj, "reasoning")
+	} else if _, hasThinking := obj["thinking"]; hasThinking || hasMapKey(obj, "reasoning") {
+		ctrl, err := extractChatReasoningEffortControls(obj)
+		if err != nil {
+			return nil, err
+		}
+		if ctrl.present {
+			encodedEff, err := json.Marshal(ctrl.effort)
+			if err != nil {
+				return nil, err
+			}
+			obj["reasoning_effort"] = encodedEff
+		}
+		delete(obj, "thinking")
+		delete(obj, "reasoning")
 	}
 	return json.Marshal(obj)
+}
+
+func hasMapKey(m map[string]json.RawMessage, k string) bool {
+	_, ok := m[k]
+	return ok
 }
 
 func extractModelAliasStrings(raw any) []string {

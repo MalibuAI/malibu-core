@@ -4771,6 +4771,11 @@ func TestChatReasoningEffortControlsPayloadAndFiltering(t *testing.T) {
 			{name: "thinking enabled with negative budget", extra: `,"thinking":{"type":"enabled","budget_tokens":-5}`},
 			{name: "thinking enabled with float budget", extra: `,"thinking":{"type":"enabled","budget_tokens":1024.5}`},
 			{name: "thinking enabled with string budget", extra: `,"thinking":{"type":"enabled","budget_tokens":"1024"}`},
+			{name: "thinking enabled with negative zero budget", extra: `,"thinking":{"type":"enabled","budget_tokens":-0}`},
+			{name: "thinking enabled with scientific budget", extra: `,"thinking":{"type":"enabled","budget_tokens":1e3}`},
+			{name: "thinking enabled with int64 overflow budget", extra: `,"thinking":{"type":"enabled","budget_tokens":99999999999999999999}`},
+			{name: "thinking adaptive with zero budget", extra: `,"thinking":{"type":"adaptive","budget_tokens":0}`},
+			{name: "thinking adaptive with positive budget", extra: `,"thinking":{"type":"adaptive","budget_tokens":16384}`},
 			{name: "thinking string type", extra: `,"thinking":"disabled"`},
 			{name: "thinking array", extra: `,"thinking":[]`},
 			{name: "thinking missing type", extra: `,"thinking":{}`},
@@ -4832,6 +4837,73 @@ func TestChatReasoningEffortControlsPayloadAndFiltering(t *testing.T) {
 		}
 		if spilloverBodyCompatible(mappedCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"effort":"xhigh"}}`)) {
 			t.Fatalf("mapped model must reject unsupported reasoning effort=xhigh")
+		}
+		mappedMedCfg := config.RouterBackendModelConfig{
+			ID:                        "custom/mapped-med",
+			UpstreamID:                "custom/mapped-med",
+			MaxOutputTokens:           16384,
+			ContextWindow:             131072,
+			Reasoning:                 true,
+			SupportedReasoningEfforts: []string{"low", "high"},
+			ReasoningEffortMap:        map[string]string{"medium": "low"},
+		}
+		if !spilloverBodyCompatible(mappedMedCfg, 10, []byte(`{"model":"m","messages":[],"thinking":{"type":"enabled"}}`)) {
+			t.Fatalf("mapped model should allow thinking enabled when medium is in reasoning_effort_map")
+		}
+		mandatoryReasonerCfg := config.RouterBackendModelConfig{
+			ID:                        "moonshotai/kimi-k3.1-pro-uncensored",
+			UpstreamID:                "moonshotai/kimi-k3.1-pro-uncensored",
+			MaxOutputTokens:           16384,
+			ContextWindow:             131072,
+			Reasoning:                 true,
+			SupportedReasoningEfforts: []string{"low", "high", "max"},
+		}
+		if spilloverBodyCompatible(mandatoryReasonerCfg, 10, []byte(`{"model":"m","messages":[],"thinking":{"type":"disabled"}}`)) {
+			t.Fatalf("mandatory reasoning model without none/map must reject thinking disabled on spillover")
+		}
+		if spilloverBodyCompatible(mandatoryReasonerCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"enabled":false}}`)) {
+			t.Fatalf("mandatory reasoning model without none/map must reject reasoning enabled=false on spillover")
+		}
+		// Direct routed buildRoutedRequestPayloadDetailed rejects non-"none" controls on non-reasoning models.
+		for _, extra := range []string{
+			`,"thinking":{"type":"enabled","budget_tokens":16384}`,
+			`,"reasoning":{"effort":"high"}`,
+			`,"reasoning_effort":"medium"`,
+		} {
+			raw := []byte(`{"model":"` + nonReasoningCfg.ID + `","messages":[{"role":"user","content":"hi"}]` + extra + `}`)
+			if _, _, err := buildRoutedRequestPayloadDetailed(raw, chatRequest{Model: nonReasoningCfg.ID}, nonReasoningCfg, nonReasoningCfg.UpstreamID, 256, "", nil, ""); err == nil {
+				t.Fatalf("expected non-reasoning model to reject %s", extra)
+			}
+		}
+		// Unsupported top-level reasoning_effort returns unsupported_parameter even when paired with thinking/reasoning.
+		for _, extra := range []string{
+			`,"reasoning_effort":"off","thinking":{"type":"disabled"}`,
+			`,"reasoning_effort":"turbo","reasoning":{"enabled":false}`,
+		} {
+			raw := []byte(`{"model":"` + reasoningCfg.ID + `","messages":[{"role":"user","content":"hi"}]` + extra + `}`)
+			_, _, err := buildRoutedRequestPayloadDetailed(raw, chatRequest{Model: reasoningCfg.ID}, reasoningCfg, reasoningCfg.UpstreamID, 256, "", nil, "")
+			var reqErr *routedClientRequestError
+			if !errors.As(err, &reqErr) || reqErr.code != "unsupported_parameter" {
+				t.Fatalf("expected unsupported_parameter for %s, got %#v", extra, err)
+			}
+		}
+		// Direct strict int parser check for non-JSON leading plus literal.
+		if _, err := parseStrictNonNegativeInt64Field(json.RawMessage(`+1024`), "thinking.budget_tokens"); err == nil {
+			t.Fatalf("expected parseStrictNonNegativeInt64Field to reject +1024")
+		}
+		// Top-level duplicate, Unicode-escaped, and case-variant keys rejected by validateChatRequestFieldNames.
+		for _, body := range []string{
+			`{"model":"m","messages":[],"thinking":{"type":"disabled"},"thinking":{"type":"enabled","budget_tokens":32768}}`,
+			`{"model":"m","messages":[],"\u0074hinking":{"type":"disabled"},"thinking":{"type":"enabled"}}`,
+			`{"model":"m","messages":[],"reasoning":{"enabled":false},"reasoning":{"effort":"high"}}`,
+			`{"model":"m","messages":[],"reasoning_effort":"none","reasoning_effort":"high"}`,
+			`{"model":"m","messages":[],"Thinking":{"type":"disabled"}}`,
+			`{"model":"m","messages":[],"REASONING":{"enabled":false}}`,
+			`{"model":"m","messages":[],"Reasoning_Effort":"high"}`,
+		} {
+			if err := validateChatRequestFieldNames([]byte(body)); err == nil {
+				t.Fatalf("expected validateChatRequestFieldNames error for %s", body)
+			}
 		}
 	})
 }

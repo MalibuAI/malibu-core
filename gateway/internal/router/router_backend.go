@@ -2235,6 +2235,16 @@ func buildRoutedRequestPayloadDetailed(
 		return nil, nil, err
 	}
 	if reasoningCtrl.present {
+		if !modelCfg.Reasoning && reasoningCtrl.effort != "none" {
+			code := "unsupported_parameter"
+			if reasoningCtrl.source != "reasoning_effort" {
+				code = "invalid_request"
+			}
+			return nil, nil, &routedClientRequestError{
+				code:    code,
+				message: fmt.Sprintf("%s %q is not supported on this model", reasoningCtrl.source, strings.TrimSpace(reasoningCtrl.effort)),
+			}
+		}
 		norm, valid := config.NormalizeRoutedReasoningEffort(modelCfg, reasoningCtrl.effort)
 		if !valid {
 			code := "unsupported_parameter"
@@ -3232,23 +3242,12 @@ func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEst
 		return false
 	}
 	if reasoningCtrl.present {
-		norm := reasoningCtrl.effort
-		if norm != "" && norm != "none" {
-			if !modelCfg.Reasoning {
+		if reasoningCtrl.effort == "none" {
+			if modelCfg.Reasoning && !config.ModelSupportsReasoningEffortAlias(modelCfg, "none") {
 				return false
 			}
-			if supported := modelCfg.EffectiveSupportedReasoningEfforts(); len(supported) > 0 {
-				matched := false
-				for _, s := range supported {
-					if strings.EqualFold(strings.TrimSpace(s), norm) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return false
-				}
-			}
+		} else if !config.ModelSupportsReasoningEffortAlias(modelCfg, reasoningCtrl.effort) {
+			return false
 		}
 	}
 	var requestedMaxTokens int64

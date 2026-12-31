@@ -704,4 +704,32 @@ func TestReasoningModelSuffixAliasesThinkingAndReasoningControls(t *testing.T) {
 	if overriddenObj["reasoning_effort"] != "high" || overriddenObj["thinking"] != nil || overriddenObj["reasoning"] != nil {
 		t.Fatalf("overridden alias unexpected: %#v", overriddenObj)
 	}
+
+	// Non-alias candidate rewrite normalizes and strips thinking/reasoning for mixed models[] fallback.
+	noAliasRewritten, naErr := rewriteBodyForCandidateModelWithReasoning(
+		[]byte(`{"model":"qwen3.8-27b","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`),
+		"qwen3.8-27b", "", false,
+	)
+	if naErr != nil {
+		t.Fatalf("rewriteBodyForCandidateModelWithReasoning non-alias failed: %v", naErr)
+	}
+	var noAliasObj map[string]any
+	if err := json.Unmarshal(noAliasRewritten, &noAliasObj); err != nil {
+		t.Fatalf("unmarshal non-alias rewritten: %v", err)
+	}
+	if noAliasObj["reasoning_effort"] != "none" || noAliasObj["thinking"] != nil || noAliasObj["reasoning"] != nil {
+		t.Fatalf("non-alias rewritten unexpected: %#v", noAliasObj)
+	}
+
+	// Duplicate and case-variant top-level reasoning/thinking keys rejected defensively.
+	for _, bad := range []string{
+		`{"model":"claude-opus-5.5-high","thinking":{"type":"disabled"},"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"claude-opus-5.5-high","Thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"gpt-6.2-astra-none","Reasoning_Effort":"high","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"gpt-6.2-astra-none","reasoning_effort":"high","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		if _, err := rewriteBodyForCandidateModelWithReasoning([]byte(bad), "openai/gpt-6.2-astra", "none", false); err == nil {
+			t.Fatalf("expected rewriteBodyForCandidateModelWithReasoning to reject %s", bad)
+		}
+	}
 }

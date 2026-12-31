@@ -189,6 +189,29 @@ UPDATE prepaid_holds SET status = 'closed', closed_at_utc = ?
 			want: []string{"INTEGER PRIMARY KEY"}},
 		{name: "prk retention delete", class: "periodic", src: "routed_retention.go",
 			srcText: "`DELETE FROM prepaid_request_keys AS prk WHERE prk.rowid = ?2 AND `+prkRetentionEligibleSQL"},
+		{name: "routed holds retention walk", class: "periodic", src: "routed_retention.go",
+			sql:  `SELECT rowid, julianday(created_at) >= julianday(?) FROM routed_holds WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?`,
+			want: []string{"INTEGER PRIMARY KEY"}},
+		{name: "routed holds retention max rowid", class: "periodic", src: "routed_retention.go",
+			sql: `SELECT MAX(rowid) FROM routed_holds`},
+		{name: "prk retention max rowid", class: "periodic", src: "routed_retention.go",
+			sql: `SELECT MAX(rowid) FROM prepaid_request_keys`},
+		// The re-check reads the charge through one of its UNIQUE ids
+		// (hold_id or request_id) and the request's key row through its
+		// primary key.
+		{name: "routed holds retention delete", class: "periodic", src: "routed_retention.go",
+			srcText: "`DELETE FROM routed_holds AS rh WHERE rh.rowid = ?2 AND `+routedHoldRetentionEligibleSQL+`\nRETURNING hold_id, member_discount_bps`",
+			want:    []string{"INTEGER PRIMARY KEY (rowid=?)", "SEARCH rc USING INDEX sqlite_autoindex_routed_billing_charges_", "sqlite_autoindex_prepaid_request_keys_1 (account_id=? AND request_id=?)"}},
+		{name: "routed holds retention keep discount", class: "periodic", sql: routedHoldRetentionKeepDiscountSQL,
+			want: []string{"sqlite_autoindex_routed_billing_charges_1 (hold_id=?)"}},
+		// --- hot path: routed admission guards that outlive a deleted hold ---
+		{name: "routed charge by hold_id", class: "hot", sql: routedChargeOwnerByHoldIDSQL,
+			want: []string{"sqlite_autoindex_routed_billing_charges_1 (hold_id=?)"}},
+		{name: "routed charge by request_id", class: "hot", sql: routedChargeOwnerByRequestIDSQL,
+			want: []string{"sqlite_autoindex_routed_billing_charges_2 (request_id=?)"}},
+		{name: "media admit routed request_id taken", class: "hot", src: "media_billing.go",
+			sql:  `SELECT EXISTS(SELECT 1 FROM routed_holds WHERE request_id = ?1) OR EXISTS(SELECT 1 FROM routed_billing_charges WHERE request_id = ?1)`,
+			want: []string{"sqlite_autoindex_routed_holds_2 (request_id=?)", "sqlite_autoindex_routed_billing_charges_2 (request_id=?)"}},
 		{name: "wholesale fold scan", class: "periodic", sql: wholesaleFoldScanChunkSQL, want: []string{"idx_request_log_ts_utc"}},
 		{name: "wholesale fold young check", class: "periodic", sql: wholesaleFoldYoungCheckSQL},
 		{name: "wholesale fold delete", class: "periodic", sql: wholesaleFoldDeleteGroupSQL},
@@ -401,6 +424,7 @@ var planSrcValues = map[string]string{
 	"prepaidRequestRowsSQL":           prepaidRequestRowsSQL,
 	`sqliteTimeBefore("ts_utc")`:      sqliteTimeBefore("ts_utc"),
 	"prkRetentionEligibleSQL":         prkRetentionEligibleSQL,
+	"routedHoldRetentionEligibleSQL":  routedHoldRetentionEligibleSQL,
 	"ph":                              "?, ?",
 	"requestAttemptMatchPredicateSQL": requestAttemptMatchPredicateSQL,
 }

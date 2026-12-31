@@ -436,9 +436,10 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 			return ErrMediaCryptoFundingRequired
 		}
 		// The routed lane shares the receipt lookup by request_id; a media
-		// job may not reuse one of its ids.
+		// job may not reuse one of its ids, whether its routed hold is still
+		// stored or retention has deleted it and only the charge is left.
 		var routedTaken int
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM routed_holds WHERE request_id = ?)`, in.RequestID).Scan(&routedTaken); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM routed_holds WHERE request_id = ?1) OR EXISTS(SELECT 1 FROM routed_billing_charges WHERE request_id = ?1)`, in.RequestID).Scan(&routedTaken); err != nil {
 			return fmt.Errorf("media billing: request_id lookup: %w", err)
 		}
 		if routedTaken == 1 {

@@ -2001,8 +2001,9 @@ func runCoordinator() (exitCode int) {
 			Str("reason", report.Error).
 			Msg("nightly ledger rollup finished")
 	})
-	// Epic #355: paced retention of closed prepaid_request_keys rows plus the
-	// shared, bounded incremental vacuum of the coordinator database.
+	// Epic #355: paced retention of closed prepaid_request_keys rows and
+	// closed, charged routed_holds rows plus the shared, bounded incremental
+	// vacuum of the coordinator database.
 	routedRetention := billing.NewRoutedRetention(billingStore)
 	routedRetention.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
 	routedRetentionJob.Store(routedRetention)
@@ -2032,6 +2033,14 @@ func runCoordinator() (exitCode int) {
 			Int64("wal_wait_ms", report.WALWaitMS).
 			Str("vacuum_skipped", report.VacuumSkipped).
 			Str("vacuum_error", report.VacuumError).
+			Str("holds_cutoff", report.HoldsCutoffUTC).
+			Int64("holds_deleted_rows", report.HoldsDeletedRows).
+			Int64("holds_kept_rows", report.HoldsKeptRows).
+			Int64("holds_scanned_rows", report.HoldsScannedRows).
+			Bool("holds_caught_up", report.HoldsCaughtUp).
+			Int64("holds_recheck_deleted_rows", report.HoldsRecheckDeletedRows).
+			Str("holds_skipped", report.HoldsSkipped).
+			Bool("cursors_reset", report.CursorsReset).
 			Int64("duration_ms", report.DurationMS).
 			Msg("routed retention pass finished")
 	})

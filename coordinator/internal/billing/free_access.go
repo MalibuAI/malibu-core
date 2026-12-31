@@ -418,17 +418,8 @@ func (s *Store) admitFreeAccessHold(ctx context.Context, in RoutedHoldAdmission)
 		} else if blocked {
 			return ErrChildKeyForbidden
 		}
-		if _, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID); err != nil {
+		if err := routedAdmitIDsFreeTx(ctx, conn, in.RequestID, customHoldID); err != nil {
 			return err
-		} else if found {
-			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
-		}
-		if customHoldID != "" {
-			if _, found, err := scanRoutedHoldByID(ctx, conn, customHoldID); err != nil {
-				return err
-			} else if found {
-				return fmt.Errorf("%w: hold_id already admitted", ErrRoutedHoldConflict)
-			}
 		}
 		var mediaTaken int
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM media_holds WHERE request_id = ?)`, in.RequestID).Scan(&mediaTaken); err != nil {

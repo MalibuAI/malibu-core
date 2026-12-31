@@ -2368,8 +2368,10 @@ type BillingConfig struct {
 	// aggregates (SPEC-022 R-15.11, SPEC-005 §7.8).
 	LedgerRollup LedgerRollupConfig `yaml:"ledger_rollup"`
 	// RoutedRetention deletes closed prepaid_request_keys rows past every
-	// reader's window and runs paced incremental vacuum (Epic
-	// #355). On by default; `enabled: false` is the kill switch.
+	// reader's window and closed, charged routed_holds rows past
+	// holds_retention_days, and runs paced incremental vacuum (Epic #355,
+	// SPEC-005 §2.1d). On by default; `enabled: false` is the kill switch.
+	// The routed_holds part is off by default (`holds_enabled`).
 	RoutedRetention RoutedRetentionConfig `yaml:"routed_retention"`
 	// SlowStepWarnMS is the slow-step warning threshold for coordinator
 	// database write steps (billing write transactions run through

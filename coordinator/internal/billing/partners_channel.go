@@ -315,7 +315,15 @@ func (s *Store) PartnerChannelSummary(ctx context.Context, trackedWholesale []Pa
 	if err != nil {
 		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check member_discount_bps: %w", err)
 	}
+	hasChargeMemberDiscountCol, err := columnExistsQ(ctx, tx, "routed_billing_charges", "member_discount_bps")
+	if err != nil {
+		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check charge member_discount_bps: %w", err)
+	}
 	out.MemberDiscountColumnAvailable = hasMemberDiscountCol
+	hasKeptDiscounts, err := tableExistsTx(ctx, tx, "routed_charge_member_discounts")
+	if err != nil {
+		return PartnerChannelOverview{}, fmt.Errorf("partner channel: check routed_charge_member_discounts: %w", err)
+	}
 
 	hasUnlimitedAppliedCol, err := columnExistsQ(ctx, tx, "routed_billing_charges", "unlimited_applied")
 	if err != nil {
@@ -888,11 +896,26 @@ SELECT COALESCE(SUM(pcc.promo_credits), 0)
 	// Routed prepaid spend + mutually-exclusive #592 split:
 	// standard_payg + member_tier + legacy_wholesale + unlimited_spend + free_access_spend == routed_spend.
 	{
+		// The member discount is read from the charge; a charge written
+		// before routed_billing_charges.member_discount_bps existed (NULL)
+		// falls back to routed_charge_member_discounts, where routed hold
+		// retention copies the discount when it deletes the hold, then to
+		// the hold, so a deleted hold never moves member spend to another
+		// bucket.
 		mdExpr := "0"
 		holdsJoin := ""
-		if hasMemberDiscountCol {
+		switch {
+		case hasChargeMemberDiscountCol && hasMemberDiscountCol && hasKeptDiscounts:
+			mdExpr = "COALESCE(rbc.member_discount_bps, rcmd.member_discount_bps, rh.member_discount_bps, 0)"
+			holdsJoin = "LEFT JOIN routed_charge_member_discounts rcmd ON rcmd.hold_id = rbc.hold_id\n  LEFT JOIN routed_holds rh ON rh.hold_id = rbc.hold_id"
+		case hasChargeMemberDiscountCol && hasMemberDiscountCol:
+			mdExpr = "COALESCE(rbc.member_discount_bps, rh.member_discount_bps, 0)"
+			holdsJoin = "LEFT JOIN routed_holds rh ON rh.hold_id = rbc.hold_id"
+		case hasMemberDiscountCol:
 			mdExpr = "COALESCE(rh.member_discount_bps, 0)"
 			holdsJoin = "LEFT JOIN routed_holds rh ON rh.hold_id = rbc.hold_id"
+		case hasChargeMemberDiscountCol:
+			mdExpr = "COALESCE(rbc.member_discount_bps, 0)"
 		}
 		unlimExpr := "0"
 		if hasUnlimitedAppliedCol {

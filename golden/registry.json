@@ -448,6 +448,7 @@
         "billing.sqlite:routed_holds",
         "billing.sqlite:routed_billing_charges",
         "billing.sqlite:routed_overdrafts",
+        "billing.sqlite:routed_charge_member_discounts",
         "billing.sqlite:media_holds",
         "billing.sqlite:media_billing_charges",
         "billing.sqlite:ledger_request_credits",

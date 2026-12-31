@@ -310,7 +310,8 @@ func TestRoutedRetentionOpenHoldRuleMatchesKeyBudget(t *testing.T) {
 }
 
 // A watermark above the rows (rowids renumbered by a dump/restore, or reused)
-// does not strand them: the re-check lap below the watermark collects them.
+// does not strand them: a cursor above the table's highest rowid starts from
+// 0 again, and the walk collects them.
 func TestRoutedRetentionStaleWatermarkIsRechecked(t *testing.T) {
 	store := openTestBillingStore(t)
 	ctx := context.Background()
@@ -337,7 +338,10 @@ func TestRoutedRetentionStaleWatermarkIsRechecked(t *testing.T) {
 	if err := store.ensureRoutedRetentionSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec(`INSERT INTO routed_retention_meta (name, value) VALUES (?, 1000000)`, routedRetentionPRKWatermark); err != nil {
+	if _, err := store.routedRetentionCheckCursors(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT OR REPLACE INTO routed_retention_meta (name, value) VALUES (?, 1000000)`, routedRetentionPRKWatermark); err != nil {
 		t.Fatal(err)
 	}
 	report, err := NewRoutedRetention(store).RunPass(ctx, routedRetentionTestOptions())
@@ -345,7 +349,7 @@ func TestRoutedRetentionStaleWatermarkIsRechecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The newest row (highest rowid) stays so SQLite never reuses its rowid.
-	if report.RecheckDeletedRows != 2 || prkCount(t, store, `1`) != 1 || prkCount(t, store, `request_id = 'r2'`) != 1 {
+	if report.CursorsReset || report.DeletedRows != 2 || report.Watermark > 3 || prkCount(t, store, `1`) != 1 || prkCount(t, store, `request_id = 'r2'`) != 1 {
 		t.Fatalf("report %+v, want the two older rows collected below the stale watermark", report)
 	}
 }
@@ -379,9 +383,12 @@ func TestRoutedRetentionZeroProgressBatchKeepsCursors(t *testing.T) {
 	if err := store.ensureRoutedRetentionSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.routedRetentionCheckCursors(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// The main walk has passed rowid 2; the re-check lap is at rowid 1.
 	for name, v := range map[string]int64{routedRetentionPRKWatermark: 2, routedRetentionPRKRecheck: 1} {
-		if _, err := store.db.Exec(`INSERT INTO routed_retention_meta (name, value) VALUES (?, ?)`, name, v); err != nil {
+		if _, err := store.db.Exec(`INSERT OR REPLACE INTO routed_retention_meta (name, value) VALUES (?, ?)`, name, v); err != nil {
 			t.Fatal(err)
 		}
 	}

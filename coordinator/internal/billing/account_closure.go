@@ -500,11 +500,18 @@ SELECT DISTINCT se.seller_account_id
 		return err
 	}
 	if hasHolds && hasHoldSellers {
+		// Through the hold (open or closed), and through the charge for a
+		// closed hold that routed hold retention deleted: its seller record
+		// stays.
 		sellerQuery += `
 UNION SELECT DISTINCT rhs.seller_account_id
   FROM routed_holds rh
   JOIN routed_hold_sellers rhs ON rhs.hold_id = rh.hold_id
- WHERE rh.account_id = ?1 AND rhs.seller_account_id <> ''`
+ WHERE rh.account_id = ?1 AND rhs.seller_account_id <> ''
+UNION SELECT DISTINCT rhs.seller_account_id
+  FROM routed_billing_charges rbc
+  JOIN routed_hold_sellers rhs ON rhs.hold_id = rbc.hold_id
+ WHERE rbc.account_id = ?1 AND rhs.seller_account_id <> ''`
 	}
 	sellers, err := closurePayeesTx(ctx, conn, sellerQuery, accountID)
 	if err != nil {

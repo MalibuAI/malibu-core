@@ -225,7 +225,8 @@ func (s *Store) siblingExclusionBound() time.Duration {
 // snapshot (including the route-snapshot journal), attempt output (including
 // the output journal, poisoned rows too), receipt verdict, archived
 // finality, or any admission hold or reservation in any state (prepaid,
-// routed, promo-credit, allowance or media). Such an attempt has nothing to settle, so it does not hold the
+// routed, promo-credit, allowance or media), or a routed charge (its hold
+// may have been deleted by routed hold retention). Such an attempt has nothing to settle, so it does not hold the
 // external request's finality pending (SPEC-022 R-8.6). Any other status,
 // any evidence, a row inside the bound, or a read error keeps the sibling.
 func (s *Store) rejectionOnlySiblingWithoutEvidence(ctx context.Context, internalRequestID string, nowUnixMS int64) (bool, error) {
@@ -254,13 +255,15 @@ SELECT EXISTS (SELECT 1 FROM request_log WHERE request_id = ?)
    AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_finality WHERE request_id = ?)
    AND NOT EXISTS (SELECT 1 FROM prepaid_holds WHERE request_id = ?)
    AND NOT EXISTS (SELECT 1 FROM routed_holds WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM routed_billing_charges WHERE request_id = ?)
    AND NOT EXISTS (SELECT 1 FROM promo_credit_holds WHERE request_id = ?)
    AND NOT EXISTS (SELECT 1 FROM allowance_reservations WHERE request_id = ?)
    AND NOT EXISTS (SELECT 1 FROM media_holds WHERE request_id = ?)`,
 		internalRequestID, internalRequestID, internalRequestID, cutoff,
 		internalRequestID, internalRequestID, internalRequestID, internalRequestID,
 		internalRequestID, internalRequestID, internalRequestID,
-		internalRequestID, internalRequestID, internalRequestID, internalRequestID, internalRequestID).Scan(&excluded)
+		internalRequestID, internalRequestID, internalRequestID, internalRequestID, internalRequestID,
+		internalRequestID).Scan(&excluded)
 	if err != nil || !excluded {
 		return false, err
 	}

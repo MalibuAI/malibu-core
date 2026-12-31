@@ -121,7 +121,16 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // requireBillingCompatFloor and is never written at startup.
 // 20 = Malibu Pass (pass and pass_plus) tables and routed_holds.pass_applied.
 // Recorded lazily on first Pass write so empty tables stay rollback-safe.
-const billingCompatContract = billingCompatContractPassPlan
+// 21 = SPEC-005 §2.1d routed hold retention: closed, charged routed_holds rows
+// are deleted, and the admission guards, the idempotent close and the partner
+// split read routed_billing_charges (and routed_charge_member_discounts)
+// instead. A contract-20 binary would admit a deleted hold's request_id
+// again, answer a repeated close with 404 and move member spend out of the
+// member bucket. Recorded in the transaction that deletes the first hold.
+const billingCompatContract = billingCompatContractRoutedHoldRetention
+
+// billingCompatContractRoutedHoldRetention is contract 21 (SPEC-005 §2.1d).
+const billingCompatContractRoutedHoldRetention = 21
 
 // billingCompatContractPassPlan is contract 20 (Malibu Pass tiers & guards).
 const billingCompatContractPassPlan = 20

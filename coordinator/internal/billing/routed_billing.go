@@ -108,6 +108,22 @@ CREATE TRIGGER IF NOT EXISTS routed_overdrafts_no_delete
 BEFORE DELETE ON routed_overdrafts BEGIN SELECT RAISE(ABORT, 'routed_overdrafts is append-only'); END;
 `
 
+// routedChargeMemberDiscountsSchema keeps the member discount of a charge
+// written before routed_billing_charges.member_discount_bps existed (NULL
+// there) once routed hold retention deletes its hold: the retention job
+// inserts the row in the transaction that deletes the hold, and only when the
+// discount is not 0. Append-only; read by the partner split (SPEC-005 §2.1d).
+const routedChargeMemberDiscountsSchema = `
+CREATE TABLE IF NOT EXISTS routed_charge_member_discounts (
+    hold_id TEXT PRIMARY KEY,
+    member_discount_bps INTEGER NOT NULL CHECK(member_discount_bps > 0 AND member_discount_bps < 10000)
+);
+CREATE TRIGGER IF NOT EXISTS routed_charge_member_discounts_no_update
+BEFORE UPDATE ON routed_charge_member_discounts BEGIN SELECT RAISE(ABORT, 'routed_charge_member_discounts is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS routed_charge_member_discounts_no_delete
+BEFORE DELETE ON routed_charge_member_discounts BEGIN SELECT RAISE(ABORT, 'routed_charge_member_discounts is append-only'); END;
+`
+
 var (
 	ErrRoutedInvalid             = errors.New("routed billing: invalid input")
 	ErrRoutedHoldNotFound        = errors.New("routed billing: hold not found")
@@ -479,6 +495,16 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		{"routed_billing_charges", "pass_applied", `ALTER TABLE routed_billing_charges ADD COLUMN pass_applied INTEGER NOT NULL DEFAULT 0 CHECK(pass_applied IN (0,1))`},
 		{"routed_holds", "crypto_only", `ALTER TABLE routed_holds ADD COLUMN crypto_only INTEGER NOT NULL DEFAULT 0 CHECK(crypto_only IN (0,1))`},
 		{"routed_holds", "is_reseller_child", `ALTER TABLE routed_holds ADD COLUMN is_reseller_child INTEGER NOT NULL DEFAULT 0 CHECK(is_reseller_child IN (0,1))`},
+		// The hold's member discount, copied onto the charge so the partner
+		// split reads it from the append-only ledger once routed hold
+		// retention has deleted the hold. NULL on charges written before the
+		// column (the append-only trigger forbids a backfill): readers fall
+		// back to routed_charge_member_discounts, where retention copies the
+		// discount when it deletes such a hold, and then to the hold. No
+		// DEFAULT and no CHECK, so the ADD COLUMN is a schema-only change
+		// that reads no existing row; the value comes from
+		// routed_holds.member_discount_bps, which carries the CHECK.
+		{"routed_billing_charges", "member_discount_bps", `ALTER TABLE routed_billing_charges ADD COLUMN member_discount_bps INTEGER`},
 	} {
 		exists, err := s.columnExists(ctx, item.table, item.column)
 		if err != nil {
@@ -530,6 +556,9 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	// past the funds the account had (SPEC-005 §2.1d item 6).
 	if _, err := s.db.ExecContext(ctx, routedOverdraftsSchema); err != nil {
 		return fmt.Errorf("routed billing: ensure routed_overdrafts: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, routedChargeMemberDiscountsSchema); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_charge_member_discounts: %w", err)
 	}
 	if err := s.ensureFreeAccessTables(ctx); err != nil {
 		return err
@@ -913,21 +942,9 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		overflowCause = nil
 		in := in
 		var ka keyAdmission
-		_, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID)
+		err := routedAdmitIDsFreeTx(ctx, conn, in.RequestID, customHoldID)
 		if err != nil {
 			return err
-		}
-		if found {
-			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
-		}
-		if customHoldID != "" {
-			_, foundHold, err := scanRoutedHoldByID(ctx, conn, customHoldID)
-			if err != nil {
-				return err
-			}
-			if foundHold {
-				return fmt.Errorf("%w: hold_id already admitted", ErrRoutedHoldConflict)
-			}
 		}
 		// Media jobs share the receipt lookup by request_id (SPEC-005 §2.1e).
 		var mediaTaken int
@@ -1853,6 +1870,30 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 			out, outcome = existing, RoutedLateAdmitOutcomeReplayed
 			return nil
 		}
+		// A charge whose hold routed hold retention deleted answers as its
+		// closed hold would: another request's hold_id or another account's
+		// request_id is a conflict, otherwise the request is settled.
+		for _, lookup := range []struct {
+			sql, arg string
+			byHold   bool
+		}{{routedChargeOwnerByHoldIDSQL, in.HoldID, true}, {routedChargeOwnerByRequestIDSQL, in.RequestID, false}} {
+			charged, found, err := routedChargeOwnerTx(ctx, conn, lookup.sql, lookup.arg)
+			if err != nil {
+				return err
+			}
+			if !found {
+				continue
+			}
+			if charged.AccountID != in.AccountID || (lookup.byHold && charged.RequestID != in.RequestID) {
+				outcome = RoutedLateAdmitOutcomeConflict
+				if lookup.byHold {
+					return fmt.Errorf("%w: hold_id belongs to another request", ErrRoutedHoldConflict)
+				}
+				return fmt.Errorf("%w: request_id belongs to another account", ErrRoutedHoldConflict)
+			}
+			outcome = RoutedLateAdmitOutcomeSettled
+			return ErrRoutedRequestAlreadySettled
+		}
 		if other, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID); err != nil {
 			return err
 		} else if found {
@@ -2091,18 +2132,20 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 	var alertEnqueued bool
 	var newOverdraft int64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		// The charge first: a repeated close returns it even after routed
+		// hold retention deleted the closed hold (SPEC-005 §2.1d).
+		if existing, hasCharge, err := scanRoutedChargeByHoldID(ctx, conn, in.HoldID); err != nil {
+			return err
+		} else if hasCharge {
+			out = existing
+			return nil
+		}
 		hold, found, err := scanRoutedHoldByID(ctx, conn, in.HoldID)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return ErrRoutedHoldNotFound
-		}
-		if existing, hasCharge, err := scanRoutedChargeByHoldID(ctx, conn, in.HoldID); err != nil {
-			return err
-		} else if hasCharge {
-			out = existing
-			return nil
 		}
 		if hold.Status != "active" {
 			return fmt.Errorf("%w: hold %q is %q without charge", ErrRoutedHoldConflict, in.HoldID, hold.Status)
@@ -2349,15 +2392,15 @@ INSERT INTO routed_billing_charges (
     video_pricing_mode, video_billed_units, video_unit_rate, video_credits, video_visual_tokens_deducted,
     cache_write_prompt_tokens, prompt_cache_write_rate_per_mtok,
     provider_share_bps, gross_credits, provider_credits, operator_credits,
-    settle_reason, charged_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
+    settle_reason, charged_at, member_discount_bps
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`,
 			hold.HoldID, hold.RequestID, hold.AccountID, hold.Model, hold.NormalizedModel, hold.Funding, hold.Day,
 			promptTok, compTok, cachedTok,
 			closePromptRate, closeCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
 			wholesaleAppliedInt, unlimitedAppliedInt, passAppliedInt, freeAccessAppliedInt,
 			hold.VideoPricingMode, videoUnits, hold.VideoUnitRate, videoCredits, visualDeducted,
 			writeTok, storedWriteRate,
-			grossCredits, grossCredits, in.SettleReason, chargedAt)
+			grossCredits, grossCredits, in.SettleReason, chargedAt, hold.MemberDiscountBps)
 		if err != nil {
 			return fmt.Errorf("routed billing: insert charge: %w", err)
 		}
@@ -2764,6 +2807,63 @@ func scanRoutedChargeByHoldID(ctx context.Context, q allowanceDB, holdID string)
 
 func scanRoutedChargeByRequestID(ctx context.Context, q allowanceDB, requestID string) (RoutedCharge, bool, error) {
 	return scanRoutedChargeWhere(ctx, q, `c.request_id = ?`, requestID)
+}
+
+// Routed hold retention deletes closed holds whose charge exists
+// (routed_retention.go), so every request_id or hold_id admission guard that
+// reads routed_holds also reads routed_billing_charges, where both ids are
+// UNIQUE: an id is taken while its hold or its charge exists.
+const (
+	routedChargeOwnerByHoldIDSQL    = `SELECT hold_id, account_id, request_id FROM routed_billing_charges WHERE hold_id = ?`
+	routedChargeOwnerByRequestIDSQL = `SELECT hold_id, account_id, request_id FROM routed_billing_charges WHERE request_id = ?`
+)
+
+// routedChargeOwner names the hold, account and request of a routed charge.
+type routedChargeOwner struct {
+	HoldID, AccountID, RequestID string
+}
+
+// routedChargeOwnerTx runs one of the routedChargeOwnerBy* lookups.
+func routedChargeOwnerTx(ctx context.Context, q allowanceDB, query, arg string) (routedChargeOwner, bool, error) {
+	var o routedChargeOwner
+	err := q.QueryRowContext(ctx, query, arg).Scan(&o.HoldID, &o.AccountID, &o.RequestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return routedChargeOwner{}, false, nil
+	}
+	if err != nil {
+		return routedChargeOwner{}, false, fmt.Errorf("routed billing: charge id lookup: %w", err)
+	}
+	return o, true, nil
+}
+
+// routedAdmitIDsFreeTx is the admission guard of an online routed admit
+// (plain and free access): ErrRoutedHoldConflict when requestID, or
+// customHoldID when set, already names a routed hold or charge.
+func routedAdmitIDsFreeTx(ctx context.Context, q allowanceDB, requestID, customHoldID string) error {
+	if _, found, err := scanRoutedHoldByRequestID(ctx, q, requestID); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
+	}
+	if _, found, err := routedChargeOwnerTx(ctx, q, routedChargeOwnerByRequestIDSQL, requestID); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
+	}
+	if customHoldID == "" {
+		return nil
+	}
+	if _, found, err := scanRoutedHoldByID(ctx, q, customHoldID); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: hold_id already admitted", ErrRoutedHoldConflict)
+	}
+	if _, found, err := routedChargeOwnerTx(ctx, q, routedChargeOwnerByHoldIDSQL, customHoldID); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: hold_id already admitted", ErrRoutedHoldConflict)
+	}
+	return nil
 }
 
 func scanRoutedChargeWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedCharge, bool, error) {

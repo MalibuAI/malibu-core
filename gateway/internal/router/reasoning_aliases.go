@@ -482,6 +482,9 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 			return nil, err
 		}
 		obj["reasoning_effort"] = encodedEff
+		// Always drop raw thinking/reasoning keys (including null, {}, or
+		// metadata-only objects such as {"summary":"auto"}) so OpenAI-compatible
+		// upstreams never receive unknown top-level parameters.
 		delete(obj, "thinking")
 		delete(obj, "reasoning")
 	} else if _, hasThinking := obj["thinking"]; hasThinking || hasMapKey(obj, "reasoning") {
@@ -496,6 +499,9 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 			}
 			obj["reasoning_effort"] = encodedEff
 		}
+		// Intentionally drop raw thinking/reasoning even when ctrl.present is
+		// false (null, {}, or metadata-only {"summary":"auto"}) so outbound
+		// OpenAI-compatible payloads never carry raw thinking/reasoning fields.
 		delete(obj, "thinking")
 		delete(obj, "reasoning")
 	}

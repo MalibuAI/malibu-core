@@ -71,7 +71,7 @@ func parseStrictObjectFields(raw json.RawMessage, fieldName string, allowed ...s
 	if err != nil || start != json.Delim('{') {
 		return nil, &routedClientRequestError{
 			code:    "invalid_request",
-			message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+			message: fmt.Sprintf("%s must be a valid object", fieldName),
 		}
 	}
 	allowedSet := make(map[string]struct{}, len(allowed))
@@ -84,14 +84,14 @@ func parseStrictObjectFields(raw json.RawMessage, fieldName string, allowed ...s
 		if err != nil {
 			return nil, &routedClientRequestError{
 				code:    "invalid_request",
-				message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+				message: fmt.Sprintf("%s must be a valid object", fieldName),
 			}
 		}
 		key, ok := tok.(string)
 		if !ok {
 			return nil, &routedClientRequestError{
 				code:    "invalid_request",
-				message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+				message: fmt.Sprintf("%s must be a valid object", fieldName),
 			}
 		}
 		if _, ok := allowedSet[key]; !ok {
@@ -110,7 +110,7 @@ func parseStrictObjectFields(raw json.RawMessage, fieldName string, allowed ...s
 		if err := dec.Decode(&val); err != nil {
 			return nil, &routedClientRequestError{
 				code:    "invalid_request",
-				message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+				message: fmt.Sprintf("%s must be a valid object", fieldName),
 			}
 		}
 		fields[key] = val
@@ -118,13 +118,13 @@ func parseStrictObjectFields(raw json.RawMessage, fieldName string, allowed ...s
 	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
 		return nil, &routedClientRequestError{
 			code:    "invalid_request",
-			message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+			message: fmt.Sprintf("%s must be a valid object", fieldName),
 		}
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, &routedClientRequestError{
 			code:    "invalid_request",
-			message: fmt.Sprintf("%s must be a boolean or object", fieldName),
+			message: fmt.Sprintf("%s must be a valid object", fieldName),
 		}
 	}
 	return fields, nil

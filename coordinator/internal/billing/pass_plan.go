@@ -225,17 +225,18 @@ type PassCardTelemetry struct {
 
 // PassInvoiceInput describes a paid Pass subscription invoice.
 type PassInvoiceInput struct {
-	InvoiceID       string
-	SubscriptionID  string
-	AccountID       string
-	CustomerID      string
-	Tier            string
-	PaymentIntentID string
-	AmountCents     int64
-	PeriodStartMs   int64
-	PeriodEndMs     int64
-	Card            PassCardTelemetry
-	InviteCodeHash  string
+	InvoiceID               string
+	SubscriptionID          string
+	AccountID               string
+	CustomerID              string
+	Tier                    string
+	PaymentIntentID         string
+	AmountCents             int64
+	PeriodStartMs           int64
+	PeriodEndMs             int64
+	Card                    PassCardTelemetry
+	InviteCodeHash          string
+	SubEndedBeforePeriodEnd bool
 }
 
 // PassSubscriptionRow represents a stored pass_subscriptions record.
@@ -1318,6 +1319,11 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 			}
 			return ErrPassSubscriptionExpired
 		}
+		if isExisting && in.SubEndedBeforePeriodEnd {
+			if err := subscriptionStoppedQ(ctx, conn, in.AccountID, RenewalLockPlanPass, in.SubscriptionID); err != nil {
+				return err
+			}
+		}
 		// Enforce exact configured tier price on initial subscription creation only
 		// so future price updates never break/refund paying renewals.
 		if !isExisting && in.AmountCents != tierCfg.PriceCents {
@@ -1734,22 +1740,24 @@ SELECT payment_intent_id FROM pass_subscription_invoices
 	return pi, err
 }
 
-// LookupPassInvoiceByPaymentIntent returns the subscription/account for a payment intent.
-func (s *Store) LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, found bool, err error) {
+// LookupPassInvoiceByPaymentIntent returns the subscription/account for a payment intent
+// and whether that invoice granted Pass access (preferring a granted row if multiple exist).
+func (s *Store) LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, granted, found bool, err error) {
 	pi = unlimTrim(pi)
 	if pi == "" {
-		return "", "", false, nil
+		return "", "", false, false, nil
 	}
+	var grantedInt int
 	err = s.db.QueryRowContext(ctx, `
-SELECT account_id, stripe_subscription_id FROM pass_subscription_invoices
- WHERE payment_intent_id = ? LIMIT 1`, pi).Scan(&accountID, &subID)
+SELECT account_id, stripe_subscription_id, granted FROM pass_subscription_invoices
+ WHERE payment_intent_id = ? ORDER BY granted DESC, rowid DESC LIMIT 1`, pi).Scan(&accountID, &subID, &grantedInt)
 	if unlimNoRows(err) {
-		return "", "", false, nil
+		return "", "", false, false, nil
 	}
 	if err != nil {
-		return "", "", false, fmt.Errorf("pass: invoice by pi: %w", err)
+		return "", "", false, false, fmt.Errorf("pass: invoice by pi: %w", err)
 	}
-	return accountID, subID, true, nil
+	return accountID, subID, grantedInt == 1, true, nil
 }
 
 // UnlistedPassCards returns card fingerprints waiting to be added to the Radar

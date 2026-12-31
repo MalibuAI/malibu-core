@@ -1272,11 +1272,16 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 			Int64("event_created_ms", eventCreatedMs).
 			Msg("unlimited subscription event synced")
 	}
-	// Before the ledger sync, so that a locked plan never shows there as running
-	// to the end of a period that is not paid.
-	if st, err = s.reapplyRenewalLock(ctx, us, st, accountID, billing.RenewalLockPlanUnlimited); err != nil {
-		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", subID).Msg("unlimited webhook: enforce renewal lock failed")
-		return unlimitedFail(err)
+	// Verify ownership and whether the ledger already canceled this subscription
+	// before applying renewal locks so mismatched metadata cannot cancel another
+	// account's subscription and already-canceled rows go straight to force cancel.
+	alreadyCanceled := false
+	if row, found, rErr := us.GetUnlimitedSubscriptionByID(ctx, st.ID); rErr != nil {
+		return unlimitedFail(rErr)
+	} else if found && row.AccountID != accountID {
+		return unlimitedFail(billing.ErrStripeCustomerMismatch)
+	} else if found && row.Status == "canceled" {
+		alreadyCanceled = true
 	}
 	// Only events whose payload signals a cancel transition may stamp
 	// cancel_requested_at_ms from event.created; delayed or unrelated events
@@ -1285,7 +1290,28 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 	if isCancelTransition {
 		syncEventTimeMs = eventCreatedMs
 	}
-	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, syncEventTimeMs); err != nil {
+	// Serialize renewal-lock reapplication and ledger sync per account with
+	// Console cancel/resume and stopPlan.
+	v, _ := s.unlimitedRenewalLocks.LoadOrStore(accountID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	var lockErr, syncErr error
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+		// Before the ledger sync, so that a locked plan never shows there as running
+		// to the end of a period that is not paid.
+		if !alreadyCanceled {
+			if st, lockErr = s.reapplyRenewalLock(ctx, us, st, accountID, billing.RenewalLockPlanUnlimited); lockErr != nil {
+				return
+			}
+		}
+		syncErr = s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, syncEventTimeMs)
+	}()
+	if lockErr != nil {
+		s.cfg.Logger.Warn().Err(lockErr).Str("event_id", eventID).Str("subscription_id", subID).Msg("unlimited webhook: enforce renewal lock failed")
+		return unlimitedFail(lockErr)
+	}
+	if err := syncErr; err != nil {
 		if errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
 			// A second subscription while one is live never grants: end it if still live.
 			if !stripeSubscriptionLive(st.Status) {

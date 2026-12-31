@@ -209,17 +209,61 @@ func TestEndedPassInvoiceIsVoided(t *testing.T) {
 				}
 			}
 			pay("in_late1")
+			if rec := postStripeEvent(t, p.Service, *p.now, "evt_refund_late1", "charge.refunded", map[string]any{"currency": "usd", "payment_intent": "pi_in_late1", "amount_refunded": 999}); rec.Code != http.StatusOK {
+				t.Fatalf("charge.refunded %d %s", rec.Code, rec.Body)
+			}
+			if row, ok, err := p.store.GetPassSubscriptionByID(ctx, "sub_x"); err != nil || !ok || row.Status != "canceled" {
+				t.Fatalf("refund of rejected late payment altered subscription: %+v %v %v", row, ok, err)
+			}
 			if _, err := p.store.UnbanSubscriptions(ctx, "acct_x", "reviewed", *p.now); err != nil {
 				t.Fatal(err)
 			}
 			pay("in_late2")
-			if len(p.fake.refunds) != 2 {
+			pay("in_late3")
+			if len(p.fake.refunds) != 3 {
 				t.Fatalf("refunds %v", p.fake.refunds)
 			}
 			if paused, err := p.store.IsPassCheckoutPaused(ctx, "acct_x", *p.now); err != nil || paused {
 				t.Fatalf("the refunds count as strikes: %v %v", paused, err)
 			}
+			if err := p.store.RecordPassRejectionStrike(ctx, "acct_x", *p.now); err != nil {
+				t.Fatal(err)
+			}
+			if paused, err := p.store.IsPassCheckoutPaused(ctx, "acct_x", *p.now); err != nil || paused {
+				t.Fatalf("expected 0 prior strikes (1 total should not pause): %v %v", paused, err)
+			}
 		})
+	}
+}
+
+// A Pass renewal paid just after stopPass canceled the subscription at Stripe
+// (before voiding finished and the ledger row became canceled) is refunded
+// without a strike rather than granted and immediately wiped to canceled.
+func TestPassInvoicePaidAfterStoppedCancelBeforeDBSync(t *testing.T) {
+	ctx := context.Background()
+	p := startPlan(t, billing.RenewalLockPlanPass)
+	*p.now = p.end.Add(time.Minute)
+	p.rollOver()
+	p.fake.failVoid = 1
+	if err := p.ban(billing.RenewalLockModePeriodEnd); !errors.Is(err, ErrStripeUpstream) {
+		t.Fatalf("ban: %v", err)
+	}
+	if row, ok, err := p.store.GetPassSubscriptionByID(ctx, "sub_x"); err != nil || !ok || row.Status == "canceled" {
+		t.Fatalf("expected ledger row still live before void finishes: %+v %v %v", row, ok, err)
+	}
+	p.fake.addInvoice("in_race", "sub_x", "acct_x", "pi_race", "subscription_cycle", "fp_x", 999, 1, p.end, p.next)
+	p.setCharge("in_race")
+	if rec := postStripeEvent(t, p.Service, *p.now, "evt_race", "invoice.paid", map[string]any{"id": "in_race", "metadata": p.event()["metadata"]}); rec.Code != http.StatusOK {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if len(p.fake.refunds) != 1 {
+		t.Fatalf("expected refund for stopped canceled sub, got %v", p.fake.refunds)
+	}
+	if err := p.store.RecordPassRejectionStrike(ctx, "acct_x", *p.now); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := p.store.IsPassCheckoutPaused(ctx, "acct_x", *p.now); err != nil || paused {
+		t.Fatalf("expected 0 prior strikes: %v %v", paused, err)
 	}
 }
 

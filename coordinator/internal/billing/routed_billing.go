@@ -877,6 +877,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	var alertEnqueued bool
 	// overflowCause is the covered-request refusal (busy slots or slow-lane
 	// pacing) a PAYG overflow admission replaced; set only while one runs.
+	var passPaced bool // the request met a slowed Pass (SPEC-005 §2.1l)
 	var overflowCause error
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		overflowCause = nil
@@ -974,6 +975,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if !unlimitedApplied && !paygOverflow && in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
 			var perr error
 			passAdmit, perr = admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.Now)
+			passPaced = passAdmit.Paced
 			if perr != nil {
 				return perr
 			}
@@ -1442,7 +1444,9 @@ INSERT INTO routed_holds (
 		s.notifyKeySpendAlert()
 	}
 	s.alertOnKeyBudgetReached(ctx, err, in.AccountID, in.KeyID, in.Now)
-	s.notePassPacedRefusal(err, in.AccountID, in.Now)
+	if passPaced && (err != nil || !out.PassApplied) {
+		s.notePassPacedRefusal(in.AccountID, in.Now)
+	}
 	if err != nil && overflowCause != nil && isUnlimitedOverflowFundingRefusal(err) {
 		// The overflow could not be funded: refuse as the covered request
 		// would have been refused (429), never with a billing error.

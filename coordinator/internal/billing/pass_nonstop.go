@@ -41,10 +41,10 @@ const (
 	maxPassExemption         = 366 * 24 * time.Hour
 )
 
-// pass_paced_hourly counts requests that the slow lane refused. It is separate
-// from pass_usage_hourly, which holds served requests and feeds every cap.
-// pass_pace_events is the history of every pace change; its newest row for a
-// subscription says who owns the present pace.
+// pass_paced_hourly counts requests that a slowed Pass did not serve. It is
+// separate from pass_usage_hourly, which holds served requests and feeds every
+// cap. pass_pace_events is the history of every pace change; the newest row of
+// an account says who owns the present pace.
 const passNonstopSchema = `
 CREATE TABLE IF NOT EXISTS pass_paced_hourly (
     account_id TEXT NOT NULL,
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS pass_paced_hourly (
     refused_requests INTEGER NOT NULL DEFAULT 0 CHECK(refused_requests >= 0),
     PRIMARY KEY(account_id, hour_bucket_ms)
 );
+CREATE INDEX IF NOT EXISTS idx_pass_paced_hourly_hour ON pass_paced_hourly(hour_bucket_ms);
 CREATE TABLE IF NOT EXISTS pass_pace_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
@@ -64,7 +65,7 @@ CREATE TABLE IF NOT EXISTS pass_pace_events (
     created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pass_pace_events_sub ON pass_pace_events(stripe_subscription_id, id);
-CREATE INDEX IF NOT EXISTS idx_pass_pace_events_account ON pass_pace_events(account_id, source, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_pass_pace_events_account ON pass_pace_events(account_id, id);
 CREATE INDEX IF NOT EXISTS idx_pass_pace_events_nonstop ON pass_pace_events(created_at_ms) WHERE source = 'nonstop' AND to_pace = 'soft';
 CREATE TRIGGER IF NOT EXISTS pass_pace_events_no_update
 BEFORE UPDATE ON pass_pace_events BEGIN SELECT RAISE(ABORT, 'pass_pace_events is append-only'); END;
@@ -88,6 +89,7 @@ CREATE TABLE IF NOT EXISTS pass_nonstop_days (
     evaluated_at_ms INTEGER NOT NULL,
     PRIMARY KEY(account_id, day_start_ms)
 );
+CREATE INDEX IF NOT EXISTS idx_pass_nonstop_days_day ON pass_nonstop_days(day_start_ms);
 
 CREATE TABLE IF NOT EXISTS pass_nonstop_exemptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -109,9 +111,6 @@ func (s *Store) ensurePassNonstopTables(ctx context.Context) error {
 	}
 	return nil
 }
-
-// errPassPacedSlotsBusy is ErrPassSlotsBusy under the slow lane's single slot.
-var errPassPacedSlotsBusy = fmt.Errorf("%w while paced", ErrPassSlotsBusy)
 
 type passHourKey struct {
 	accountID string
@@ -142,14 +141,11 @@ func (c *passPacedCounter) take() map[passHourKey]int64 {
 	return out
 }
 
-// notePassPacedRefusal counts err when the slow lane refused the request.
-func (s *Store) notePassPacedRefusal(err error, accountID string, now time.Time) {
-	if err == nil || (!errors.Is(err, ErrPassSlowLanePaced) && !errors.Is(err, errPassPacedSlotsBusy)) {
-		return
-	}
-	if p := s.passCfg.Load(); p == nil || !p.AbusePacing.Nonstop.On() {
-		return
-	}
+// notePassPacedRefusal counts one request that a slowed Pass did not serve,
+// whatever refused it: the slow lane, another cap or a missing balance. A request
+// that pay-as-you-go paid for counts too, because the same loop sent it. The mode
+// of the rule does not matter, so hours counted while it was off are not calm.
+func (s *Store) notePassPacedRefusal(accountID string, now time.Time) {
 	s.passPaced.add(passHourKey{accountID, unlimitedHourBucketMs(utcNow(now).UnixMilli())}, 1)
 }
 
@@ -160,19 +156,10 @@ func (s *Store) flushPassPacedRefusals(ctx context.Context) error {
 	var errs []error
 	for k, n := range counts {
 		err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-			if _, err := conn.ExecContext(ctx, `
+			_, err := conn.ExecContext(ctx, `
 INSERT INTO pass_paced_hourly (account_id, hour_bucket_ms, refused_requests) VALUES (?, ?, ?)
 ON CONFLICT(account_id, hour_bucket_ms) DO UPDATE SET
-    refused_requests = pass_paced_hourly.refused_requests + excluded.refused_requests`, k.accountID, k.bucketMs, n); err != nil {
-				return err
-			}
-			_, err := conn.ExecContext(ctx, `
-DELETE FROM pass_paced_hourly
- WHERE rowid IN (
-     SELECT rowid FROM pass_paced_hourly
-      WHERE account_id = ? AND hour_bucket_ms < ?
-      LIMIT 64
- )`, k.accountID, k.bucketMs-60*passDayMs)
+    refused_requests = pass_paced_hourly.refused_requests + excluded.refused_requests`, k.accountID, k.bucketMs, n)
 			return err
 		})
 		if err != nil {
@@ -195,9 +182,9 @@ type PassNonstopDecision struct {
 	DryRun             bool
 	Action             string
 	ActiveHours        int   // hours with enough served requests
-	ActivityHours      int   // the same, counting paced refusals too
+	ActivityHours      int   // the same, counting refusals too
 	Requests           int64 // served
-	Refused            int64 // refused by the slow lane
+	Refused            int64 // not served by the slowed Pass
 	Units              int64
 	RollingActiveHours int // most active hours in any rolling window that ends on the day
 	RollingMatch       bool
@@ -273,10 +260,43 @@ func (s *Store) RunPassNonstop(ctx context.Context, now time.Time) (PassNonstopR
 			break
 		}
 	}
+	if err := s.prunePassNonstop(ctx, day-passNonstopKeepDays*passDayMs); err != nil {
+		errs = append(errs, err)
+	}
 	if len(errs) == 0 {
 		s.passNonstopDone.Store(day)
 	}
 	return run, errors.Join(errs...)
+}
+
+const (
+	passNonstopPruneRows = 500
+	passNonstopPruneSQL  = `
+DELETE FROM pass_nonstop_days
+ WHERE rowid IN (SELECT rowid FROM pass_nonstop_days WHERE day_start_ms < ? LIMIT ?)`
+	passPacedPruneSQL = `
+DELETE FROM pass_paced_hourly
+ WHERE rowid IN (SELECT rowid FROM pass_paced_hourly WHERE hour_bucket_ms < ? LIMIT ?)`
+)
+
+// prunePassNonstop deletes daily rows from before cutoffMs, also of accounts
+// that have no Pass any more, in short transactions.
+func (s *Store) prunePassNonstop(ctx context.Context, cutoffMs int64) error {
+	for _, query := range []string{passNonstopPruneSQL, passPacedPruneSQL} {
+		for deleted := int64(passNonstopPruneRows); deleted == passNonstopPruneRows; {
+			if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+				res, err := conn.ExecContext(ctx, query, cutoffMs, passNonstopPruneRows)
+				if err != nil {
+					return err
+				}
+				deleted, err = res.RowsAffected()
+				return err
+			}); err != nil {
+				return fmt.Errorf("pass nonstop: prune: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) passNonstopPage(ctx context.Context, afterID, nowMs int64) ([]PassSubscriptionRow, error) {
@@ -390,8 +410,8 @@ func summarizePassHours(n config.PassNonstopConfig, minUnits int64, hours []pass
 // passPaceState is what earlier decisions mean for the evaluated day.
 type passPaceState struct {
 	pace          string
-	source        string // of the newest pace change; empty without one
-	changedMs     int64
+	source        string // who set the present pace; empty when unknown
+	changedMs     int64  // time of the account's newest pace change
 	exemptUntilMs int64
 	recentSlow    bool // the rule already slowed the account inside the repeat window
 }
@@ -433,19 +453,28 @@ func decidePassNonstop(n config.PassNonstopConfig, use passNonstopUse, st passPa
 
 const (
 	passPaceOwnerSQL = `
-SELECT source, created_at_ms FROM pass_pace_events WHERE stripe_subscription_id = ? ORDER BY id DESC LIMIT 1`
+SELECT source, created_at_ms, stripe_subscription_id, to_pace FROM pass_pace_events
+ WHERE account_id = ? ORDER BY id DESC LIMIT 1`
 	passNonstopExemptSQL = `
 SELECT until_ms FROM pass_nonstop_exemptions WHERE account_id = ? ORDER BY id DESC LIMIT 1`
 	passNonstopRecentSQL = `
 SELECT EXISTS(SELECT 1 FROM pass_pace_events
- WHERE account_id = ? AND source = 'nonstop' AND created_at_ms > ? AND to_pace = 'soft')`
+ WHERE account_id = ? AND source = 'nonstop' AND +created_at_ms > ? AND to_pace = 'soft')`
 	passNonstopSeenSQL = `SELECT EXISTS(SELECT 1 FROM pass_nonstop_days WHERE account_id = ? AND day_start_ms = ?)`
 )
 
-func passPaceOwnerQ(ctx context.Context, q allowanceDB, subID string) (source string, changedMs int64, err error) {
-	err = q.QueryRowContext(ctx, passPaceOwnerSQL, subID).Scan(&source, &changedMs)
+// passPaceOwnerQ returns who set the present pace of sub, and when the pace of
+// the account last changed. The owner is unknown ("") when the newest change was
+// for an earlier subscription, or when it does not lead to the present pace: an
+// older coordinator changes the pace without a row.
+func passPaceOwnerQ(ctx context.Context, q allowanceDB, sub PassSubscriptionRow) (source string, changedMs int64, err error) {
+	var subID, pace string
+	err = q.QueryRowContext(ctx, passPaceOwnerSQL, sub.AccountID).Scan(&source, &changedMs, &subID, &pace)
 	if err != nil && !unlimNoRows(err) {
 		return "", 0, fmt.Errorf("pass: pace owner: %w", err)
+	}
+	if subID != sub.StripeSubscriptionID || pace != strings.ToLower(strings.TrimSpace(sub.AbusePaceTier)) {
+		source = ""
 	}
 	return source, changedMs, nil
 }
@@ -471,7 +500,7 @@ func (s *Store) evaluatePassNonstop(ctx context.Context, cfg config.PassPlanConf
 		}
 		use := summarizePassHours(n, n.MinUnitsPerDay.For(sub.Tier), hours)
 		st := passPaceState{pace: strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))}
-		if st.source, st.changedMs, err = passPaceOwnerQ(ctx, conn, sub.StripeSubscriptionID); err != nil {
+		if st.source, st.changedMs, err = passPaceOwnerQ(ctx, conn, sub); err != nil {
 			return err
 		}
 		if err := conn.QueryRowContext(ctx, passNonstopExemptSQL, accountID).Scan(&st.exemptUntilMs); err != nil && !unlimNoRows(err) {
@@ -499,9 +528,6 @@ ON CONFLICT(account_id, day_start_ms) DO NOTHING`,
 			return err // another coordinator decided this day
 		}
 		evaluated = true
-		if _, err := conn.ExecContext(ctx, `DELETE FROM pass_nonstop_days WHERE account_id = ? AND day_start_ms < ?`, accountID, day-passNonstopKeepDays*passDayMs); err != nil {
-			return fmt.Errorf("pass nonstop: prune days: %w", err)
-		}
 		if d.DryRun {
 			return nil
 		}
@@ -545,6 +571,9 @@ type PassNonstopNotice struct {
 	SlowedAtUTC string `json:"slowed_at_utc"`
 	// PaygFallback reports that requests above the slower limit use credits.
 	PaygFallback bool `json:"payg_fallback"`
+	// The limits in force, so that the email never names other ones.
+	ConsecutiveDays int `json:"consecutive_days"`
+	ReleaseDays     int `json:"release_days"`
 }
 
 // A repeat is not listed: a person decides what the customer is told then. A
@@ -555,10 +584,10 @@ SELECT e.id, e.account_id, p.tier, e.created_at_ms, p.payg_fallback
   FROM pass_pace_events e
   JOIN pass_subscriptions p ON p.stripe_subscription_id = e.stripe_subscription_id
  WHERE e.source = 'nonstop' AND e.to_pace = 'soft' AND e.is_repeat = 0
-   AND e.created_at_ms > ?1 AND e.id > ?2
+   AND e.created_at_ms > ?1 AND +e.id > ?2
    AND p.abuse_pace_tier = 'soft' AND p.status IN (` + passLiveStatusSQL + `) AND p.current_period_end_ms > ?3
    AND NOT EXISTS (SELECT 1 FROM pass_pace_events l WHERE l.stripe_subscription_id = e.stripe_subscription_id AND l.id > e.id)
- ORDER BY e.id LIMIT ?4`
+ ORDER BY +e.id LIMIT ?4`
 
 // ListPassNonstopNotices returns, by ascending id above afterID, the customers
 // to email that their Pass was slowed. The gateway emails each one once.
@@ -567,7 +596,8 @@ func (s *Store) ListPassNonstopNotices(ctx context.Context, afterID int64, limit
 		return nil, ErrPlanInvalidInput
 	}
 	out := []PassNonstopNotice{}
-	if passNonstopMode(s.PassPlanConfig()) != config.PassNonstopEnforce {
+	cfg := s.PassPlanConfig()
+	if passNonstopMode(cfg) != config.PassNonstopEnforce {
 		return out, nil
 	}
 	now = utcNow(now)
@@ -577,7 +607,7 @@ func (s *Store) ListPassNonstopNotices(ctx context.Context, afterID int64, limit
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var n PassNonstopNotice
+		n := PassNonstopNotice{ConsecutiveDays: cfg.AbusePacing.Nonstop.ConsecutiveDays, ReleaseDays: cfg.AbusePacing.Nonstop.ReleaseDays}
 		var slowedMs int64
 		if err := rows.Scan(&n.ID, &n.AccountID, &n.Tier, &slowedMs, &n.PaygFallback); err != nil {
 			return nil, fmt.Errorf("pass nonstop: scan notice: %w", err)

@@ -87,9 +87,12 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 		}},
 		{"negative tier soft pace", func(p *PassPlanConfig) { p.AbusePacing.SoftPaceUnitsPerHourByTier.Pass = -1 }},
 		{"unknown nonstop mode", func(p *PassPlanConfig) { p.AbusePacing.Nonstop.Mode = "on" }},
+		{"nonstop without a minimum usage for a tier", func(p *PassPlanConfig) {
+			p.AbusePacing.Nonstop = PassNonstopConfig{Mode: PassNonstopEnforce, MinRequestsPerHour: 2, MinActiveHours: 4, ConsecutiveDays: 2, MinUnitsPerDay: PassUnitsByTier{Pass: 1}, ReleaseDays: 2, RepeatWindowDays: 9}
+		}},
 		{"nonstop without limits", func(p *PassPlanConfig) { p.AbusePacing.Nonstop.Mode = PassNonstopDryRun }},
 		{"nonstop rolling limit over window", func(p *PassPlanConfig) {
-			p.AbusePacing.Nonstop = PassNonstopConfig{Mode: PassNonstopEnforce, MinRequestsPerHour: 2, MinActiveHours: 4, ConsecutiveDays: 2, ReleaseDays: 2, RepeatWindowDays: 9, RollingHours: 5, RollingMinActiveHours: 6}
+			p.AbusePacing.Nonstop = PassNonstopConfig{Mode: PassNonstopEnforce, MinRequestsPerHour: 2, MinActiveHours: 4, ConsecutiveDays: 2, MinUnitsPerDay: PassUnitsByTier{Pass: 1, PassPlus: 1}, ReleaseDays: 2, RepeatWindowDays: 9, RollingHours: 5, RollingMinActiveHours: 6}
 		}},
 		{"scorer interval too low", func(p *PassPlanConfig) { p.AbusePacing.ScorerIntervalSeconds = 10 }},
 	}

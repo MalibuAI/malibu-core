@@ -27,6 +27,9 @@ type PassNonstopNotice struct {
 	Tier         string `json:"tier"`
 	SlowedAtUTC  string `json:"slowed_at_utc"`
 	PaygFallback bool   `json:"payg_fallback"` // requests above the slower limit use credits
+	// The coordinator's limits, which the wording must match.
+	ConsecutiveDays int `json:"consecutive_days"`
+	ReleaseDays     int `json:"release_days"`
 }
 
 // PassNonstopFetcher loads a page of notices with ID > afterID.
@@ -52,6 +55,12 @@ func NewPassNonstopRunner(cfg config.NotificationsConfig, store PaymentEmailStor
 		notices, err := fetcher(ctx, afterID, limit)
 		if err != nil {
 			return nil, err
+		}
+		for _, n := range notices {
+			if n.ConsecutiveDays != passNonstopWordingDays || n.ReleaseDays != passNonstopWordingRelease {
+				return nil, fmt.Errorf("pass nonstop: not sent, the email names %d and %d days but the coordinator uses consecutive_days %d and release_days %d",
+					passNonstopWordingDays, passNonstopWordingRelease, n.ConsecutiveDays, n.ReleaseDays)
+			}
 		}
 		clear(page)
 		events := make([]PaymentEvent, len(notices))
@@ -82,9 +91,15 @@ func NewPassNonstopRunner(cfg config.NotificationsConfig, store PaymentEmailStor
 
 const passNonstopSubject = "We slowed your Malibu Pass because of nonstop use"
 
-// passNonstopBody is the approved wording; ** marks bold text. "Two days" and
-// "three days" are consecutive_days and release_days of the coordinator's
-// pass_plan.abuse_pacing.nonstop: change them together.
+// The email's "two days" and "three days" are consecutive_days and release_days
+// of the coordinator's pass_plan.abuse_pacing.nonstop. With other limits nothing
+// is sent until the wording and these numbers match them.
+const (
+	passNonstopWordingDays    = 2
+	passNonstopWordingRelease = 3
+)
+
+// passNonstopBody is the approved wording; ** marks bold text.
 const passNonstopBody = `Hi,
 
 Your Malibu Pass ran almost nonstop for the last two days. That looks like automated use, not one person coding with their agent, and it **appears to go against our Terms**: https://malibu.tech/terms/#pass

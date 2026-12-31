@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,8 +13,7 @@ import (
 
 const nonstopAcct = "acct_nonstop"
 
-// The limits here are test values, not the deployed ones: an hour is active from
-// 2 requests, a day is nonstop from 6 active hours and 60 units (Pass Plus 120).
+// The limits here are test values: an hour is active from 2 requests, a day is nonstop from 6 active hours and 60 units (Pass Plus 120).
 type nonstopFixture struct {
 	t     *testing.T
 	store *Store
@@ -233,8 +233,7 @@ func TestPassNonstopRefusalsBlockRelease(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			f.store.notePassPacedRefusal([]error{&PassPaceError{Tier: "soft"}, errPassPacedSlotsBusy}[h%2], nonstopAcct, f.at(day, h))
-			f.store.notePassPacedRefusal(ErrPassSlotsBusy, nonstopAcct, f.at(day, h)) // not the slow lane
+			f.store.notePassPacedRefusal(nonstopAcct, f.at(day, h))
 		}
 		f.want(day, "none", "soft")
 	}
@@ -372,6 +371,234 @@ func TestPassSoftPacePerTierAndClockHour(t *testing.T) {
 	}
 }
 
+// admit sends one request through the real admission.
+func (f *nonstopFixture) admit(id string, now time.Time) error {
+	_, err := f.store.AdmitRoutedHold(context.Background(), RoutedHoldAdmission{
+		AccountID: nonstopAcct, RequestID: id, Model: f.cfg.Model, NormalizedModel: f.cfg.Model, Funding: RoutedFundingAuto,
+		MaxPromptTokens: 10, MaxOutputTokens: 10, PromptRatePerMtok: 1000, CompletionRateMtok: 1000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	})
+	return err
+}
+
+func (f *nonstopFixture) setPace(pace string, now time.Time) {
+	f.t.Helper()
+	if _, _, err := f.store.SetPassAbusePaceTier(context.Background(), nonstopAcct, pace, "", now); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A loop that never stops is not released, whatever keeps its requests from
+// being served by the slowed Pass.
+func TestPassNonstopLoopIsNotReleased(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		setup func(*nonstopFixture)
+		want  error // of a request that the Pass does not serve
+	}{
+		{"slow lane", func(*nonstopFixture) {}, ErrPassSlowLanePaced},
+		{"slot busy", func(f *nonstopFixture) {
+			if err := f.admit("open", f.at(2, 1)); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrPassSlotsBusy},
+		{"rolling cap", func(f *nonstopFixture) {
+			f.cfg.Tiers.Pass.Rolling7dUnitsCap, f.cfg.AbusePacing.SoftPaceUnitsPerHourByTier.Pass = 1, 5000
+		}, ErrPassRollingCapReached},
+		{"monthly cap", func(f *nonstopFixture) { f.cfg.Tiers.Pass.UnitsPerPeriod = 1 }, ErrPassPeriodCapReached},
+		{"payg without credits", func(f *nonstopFixture) {
+			if _, err := f.store.SetPassPaygFallback(ctx, nonstopAcct, true, f.at(2, 1)); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrRoutedInsufficientPrepaid},
+		{"payg with credits", func(f *nonstopFixture) {
+			if _, err := f.store.SetPassPaygFallback(ctx, nonstopAcct, true, f.at(2, 1)); err != nil {
+				t.Fatal(err)
+			}
+			seedAdditionalPrepaidDeposit(t, f.store, nonstopAcct, "nonce_ns", 1_000_000, f.at(2, 1))
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+			f.use(0, 6, 50)
+			f.use(1, 6, 50)
+			f.want(1, "slow", "soft")
+			tc.setup(f)
+			f.store.SetPassPlanConfig(f.cfg)
+			for day := 2; day < 6; day++ {
+				for h := 2; h < 8; h++ {
+					now := f.at(day, h)
+					if err := f.store.withImmediateTx(ctx, func(conn *sql.Conn) error { // one request uses up the hour
+						return recordPassUsageTx(ctx, conn, f.cfg, nonstopAcct, PassTierStandard, now, 0, 0, 1000)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := f.admit(now.Format(time.RFC3339), now); !errors.Is(err, tc.want) {
+						t.Fatalf("day %d hour %d: %v, want %v", day, h, err, tc.want)
+					}
+				}
+				f.want(day, "none", "soft")
+			}
+			if n := scalar(t, f.store.db, `SELECT SUM(refused_requests) FROM pass_paced_hourly`); n != 24 {
+				t.Fatalf("counted %d, want each request once", n)
+			}
+		})
+	}
+}
+
+// Requests are counted while the rule is off too: turning it on again must not
+// take those hours for calm ones.
+func TestPassNonstopOffThenOnKeepsRefusals(t *testing.T) {
+	ctx := context.Background()
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+	f.use(0, 6, 50)
+	f.use(1, 6, 50)
+	f.want(1, "slow", "soft")
+	f.cfg.AbusePacing.Nonstop.Mode = config.PassNonstopOff
+	f.store.SetPassPlanConfig(f.cfg)
+	for day := 2; day < 5; day++ {
+		for h := range 12 {
+			f.store.notePassPacedRefusal(nonstopAcct, f.at(day, h/2))
+		}
+		if _, err := f.store.RunPassNonstop(ctx, f.at(day+1, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.cfg.AbusePacing.Nonstop.Mode = config.PassNonstopEnforce
+	f.store.SetPassPlanConfig(f.cfg)
+	f.want(4, "none", "soft")
+}
+
+func TestPassNonstopRefusalsSurviveFailedFlush(t *testing.T) {
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+	for h := range 5 {
+		f.store.notePassPacedRefusal(nonstopAcct, f.at(1, h))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.store.RunPassNonstop(ctx, f.at(2, 1)); err == nil {
+		t.Fatal("want an error")
+	}
+	f.close(1)
+	if n := scalar(t, f.store.db, `SELECT SUM(refused_requests) FROM pass_paced_hourly`); n != 5 {
+		t.Fatalf("stored %d, want 5", n)
+	}
+}
+
+func TestPassNonstopTwoCoordinators(t *testing.T) {
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+	f.use(0, 6, 50)
+	f.use(1, 6, 50)
+	other := &Store{db: f.store.db}
+	other.SetPassPlanConfig(f.cfg)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := []*Store{f.store, other}[i%2]
+			s.notePassPacedRefusal(nonstopAcct, f.at(2, 0))
+			_, err := s.RunPassNonstop(context.Background(), f.at(2, 1))
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, days := scalar(t, f.store.db, `SELECT COUNT(*) FROM pass_pace_events`), scalar(t, f.store.db, `SELECT COUNT(*) FROM pass_nonstop_days`)
+	if refused := scalar(t, f.store.db, `SELECT SUM(refused_requests) FROM pass_paced_hourly`); events != 1 || days != 1 || refused != 8 || f.pace() != "soft" {
+		t.Fatalf("events %d, days %d, refused %d", events, days, refused)
+	}
+}
+
+// Back in dry_run the rule reports a release, but leaves the pace alone.
+func TestPassNonstopDryRunDoesNotRelease(t *testing.T) {
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+	f.use(0, 6, 50)
+	f.use(1, 6, 50)
+	f.want(1, "slow", "soft")
+	f.cfg.AbusePacing.Nonstop.Mode = config.PassNonstopDryRun
+	f.store.SetPassPlanConfig(f.cfg)
+	f.want(4, "release", "soft")
+	f.cfg.AbusePacing.Nonstop.Mode = config.PassNonstopEnforce
+	f.store.SetPassPlanConfig(f.cfg)
+	f.want(5, "release", "none")
+}
+
+// An operator's fresh start belongs to the account, not to the subscription.
+func TestPassNonstopFreshStartSurvivesRebuy(t *testing.T) {
+	ctx := context.Background()
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+	for day := range 5 {
+		f.use(day, 6, 50)
+	}
+	f.want(1, "slow", "soft")
+	f.setPace(PassAbusePaceNone, f.at(2, 3))
+	if _, err := f.store.SetPassSubscriptionStatus(ctx, "sub_ns", "canceled", false, 0, 0, 0, f.at(2, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.store.CheckAndMintPassInvoice(ctx, PassInvoiceInput{
+		InvoiceID: "in_2", SubscriptionID: "sub_2", AccountID: nonstopAcct, CustomerID: "cus_ns",
+		Tier: PassTierStandard, PaymentIntentID: "pi_2", AmountCents: f.cfg.Tiers.Pass.PriceCents,
+		PeriodStartMs: f.at(2, 5).UnixMilli(), PeriodEndMs: f.at(32, 5).UnixMilli(),
+		Card: PassCardTelemetry{Fingerprint: "fp_ns"},
+	}, f.at(2, 5)); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"none", "none", "slow_repeat"} {
+		if got := f.close(i + 2); got != want {
+			t.Fatalf("day %d: %q, want %q", i+2, got, want)
+		}
+	}
+}
+
+// An older coordinator changes the pace without a history row. The rule then
+// does not know who set it, and does not release it.
+func TestPassNonstopUnknownOwnerIsLeftAlone(t *testing.T) {
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+	f.use(0, 6, 50)
+	f.use(1, 6, 50)
+	f.want(1, "slow", "soft")
+	f.want(2, "none", "soft")
+	f.want(3, "none", "soft")
+	f.want(4, "release", "none")
+	if _, err := f.store.db.Exec(`UPDATE pass_subscriptions SET abuse_pace_tier = 'soft'`); err != nil {
+		t.Fatal(err)
+	}
+	for day := 5; day < 9; day++ {
+		f.want(day, "none", "soft")
+	}
+}
+
+func TestPassNonstopPrune(t *testing.T) {
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopDryRun)
+	old, kept := f.at(1-passNonstopKeepDays, -1).UnixMilli(), f.at(1-passNonstopKeepDays, 0).UnixMilli()
+	// Accounts without a Pass, and more rows than one transaction deletes.
+	for _, at := range []int64{old, kept} {
+		if _, err := f.store.db.Exec(`
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 501)
+INSERT INTO pass_paced_hourly SELECT 'acct_gone' || i, ?, 1 FROM n`, at); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.db.Exec(`
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 501)
+INSERT INTO pass_nonstop_days SELECT 'acct_gone' || i, ?, 'sub', 'pass', 'dry_run', 'none', 0, 0, 0, 0, 0, 0, 0, 1 FROM n`, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.close(1)
+	for table, want := range map[string]int64{"pass_paced_hourly": 501, "pass_nonstop_days": 502} {
+		if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM `+table); int64(n) != want {
+			t.Fatalf("%s: %d rows, want %d", table, n, want)
+		}
+	}
+}
+
 // A refusal in the real admission is counted although its transaction rolls back.
 func TestPassPacedRefusalCountedByAdmission(t *testing.T) {
 	ctx := context.Background()
@@ -382,10 +609,7 @@ func TestPassPacedRefusalCountedByAdmission(t *testing.T) {
 	}
 	f.use(3, 10, 500)
 	for i, id := range []string{"req_a", "req_b"} {
-		_, err := f.store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
-			AccountID: nonstopAcct, RequestID: id, Model: f.cfg.Model, NormalizedModel: f.cfg.Model, Funding: RoutedFundingAuto,
-			MaxPromptTokens: 10, MaxOutputTokens: 10, PromptRatePerMtok: 1000, CompletionRateMtok: 1000, GlobalMultiplierPPM: 1_000_000, Now: now,
-		})
+		err := f.admit(id, now)
 		if !errors.Is(err, ErrPassSlowLanePaced) {
 			t.Fatalf("admit %d: %v", i, err)
 		}

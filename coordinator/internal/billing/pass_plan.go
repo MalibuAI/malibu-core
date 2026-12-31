@@ -202,8 +202,10 @@ func (e *PassPaceError) Unwrap() error { return ErrPassSlowLanePaced }
 
 // PassAdmit describes a coordinator admit decision under Malibu Pass.
 type PassAdmit struct {
-	Applied            bool
-	PaygFallback       bool
+	Applied      bool
+	PaygFallback bool
+	// Paced reports that the Pass is in the slow lane; it is also set on a refusal.
+	Paced              bool
 	Tier               string
 	MaxConcurrentSlots int
 	RPMLimit           int
@@ -505,7 +507,7 @@ SELECT COALESCE(SUM(fair_use_units), 0), COALESCE(SUM(requests), 0)
 // returns PassAdmit{PaygFallback: true}, nil so the caller bills normal
 // prepaid PAYG credits (never stake allowance or offline prepaid); concurrent
 // slot limits (ErrPassSlotsBusy) remain enforced.
-func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanConfig, accountID, model, normalizedModel string, now time.Time) (PassAdmit, error) {
+func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanConfig, accountID, model, normalizedModel string, now time.Time) (admit PassAdmit, err error) {
 	if !isPassCoveredModelFor(cfg, model, normalizedModel) {
 		return PassAdmit{}, nil
 	}
@@ -524,6 +526,7 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 	effectiveMaxSlots := tierCfg.MaxConcurrentSlots
 	var paceCapUnits int64
 	if pacingActive {
+		defer func() { admit.Paced = true }()
 		effectiveMaxSlots, paceCapUnits = 1, cfg.AbusePacing.SoftPaceFor(sub.Tier)
 		if paceTier == PassAbusePaceDeep {
 			// Never looser than the tier's soft pace.
@@ -552,9 +555,6 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		openCount++
 		if openCount >= effectiveMaxSlots {
 			_ = holdRows.Close()
-			if pacingActive {
-				return PassAdmit{}, errPassPacedSlotsBusy
-			}
 			return PassAdmit{}, ErrPassSlotsBusy
 		}
 		openProvisionalUnits = saturatingAddInt64(openProvisionalUnits, passFairUseUnits(tierCfg, maxP, 0, maxO))
@@ -982,7 +982,7 @@ func (s *Store) setPassAbusePaceTier(ctx context.Context, accountID, tier, sourc
 			}
 			// Whoever confirms a slowdown of the nonstop rule takes it over, so
 			// that the rule does not release it (SPEC-005 §2.1l).
-			if owner, _, err := passPaceOwnerQ(ctx, conn, subID); err != nil || owner != passPaceSourceNonstop {
+			if owner, _, err := passPaceOwnerQ(ctx, conn, sub); err != nil || owner != passPaceSourceNonstop {
 				return err
 			}
 		} else if source == passPaceSourceScorer && passAbusePaceRank(normTier) < passAbusePaceRank(prevTier) {

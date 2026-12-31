@@ -60,6 +60,9 @@ func TestPassNonstopRunner(t *testing.T) {
 		{ID: 3, AccountID: "acct_ok", Tier: "pass_plus", SlowedAtUTC: "2026-11-03T01:00:00Z", PaygFallback: true},
 		{ID: 4, AccountID: "acct_ok", Tier: "pass", SlowedAtUTC: "2026-11-03T01:00:00Z"},
 	}
+	for i := range notices {
+		notices[i].ConsecutiveDays, notices[i].ReleaseDays = 2, 3
+	}
 	fetch := func(_ context.Context, afterID int64, limit int) ([]PassNonstopNotice, error) {
 		if limit == 1 && afterID == 3 { // released between the page and the send
 			return nil, nil
@@ -91,5 +94,11 @@ func TestPassNonstopRunner(t *testing.T) {
 	}
 	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 0 || res.AlreadyClaimed != 2 {
 		t.Fatalf("repeat %+v %v", res, err)
+	}
+
+	// The email names two and three days, so other limits send nothing.
+	notices[0].ReleaseDays, st.rows = 4, map[string]string{}
+	if res, err := r.RunOnce(ctx); err == nil || res.Sent != 0 || len(snd.msgs) != 2 {
+		t.Fatalf("other limits %+v %v", res, err)
 	}
 }

@@ -19,7 +19,7 @@ func TestPassNonstopRoutes(t *testing.T) {
 	cfg := store.PassPlanConfig()
 	cfg.SalesEnabled, cfg.AbusePacing.Enabled = true, true
 	// One request a day is enough here; the rule itself is tested in billing.
-	cfg.AbusePacing.Nonstop = config.PassNonstopConfig{Mode: config.PassNonstopEnforce, MinRequestsPerHour: 1, MinActiveHours: 1, ConsecutiveDays: 1, ReleaseDays: 1, RepeatWindowDays: 1}
+	cfg.AbusePacing.Nonstop = config.PassNonstopConfig{Mode: config.PassNonstopEnforce, MinRequestsPerHour: 1, MinActiveHours: 1, ConsecutiveDays: 1, MinUnitsPerDay: config.PassUnitsByTier{Pass: 1, PassPlus: 1}, ReleaseDays: 1, RepeatWindowDays: 1}
 	store.SetPassPlanConfig(cfg)
 	if _, _, err := store.CheckAndMintPassInvoice(ctx, billing.PassInvoiceInput{
 		InvoiceID: "in_ns", SubscriptionID: "sub_ns", AccountID: "acct_ns", CustomerID: "cus_ns",
@@ -54,7 +54,7 @@ func TestPassNonstopRoutes(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec.Code, strings.TrimSpace(rec.Body.String())
 	}
-	const notice = `{"notices":[{"id":1,"account_id":"acct_ns","tier":"pass_plus","slowed_at_utc":"2026-11-03T01:00:00Z","payg_fallback":false}],"object":"list"}`
+	const notice = `{"notices":[{"id":1,"account_id":"acct_ns","tier":"pass_plus","slowed_at_utc":"2026-11-03T01:00:00Z","payg_fallback":false,"consecutive_days":1,"release_days":1}],"object":"list"}`
 	if code, body := call(list, http.MethodGet, PassNonstopNoticesPath, "gw-tok", ""); code != http.StatusOK || body != notice {
 		t.Fatalf("notices: %d %s", code, body)
 	}

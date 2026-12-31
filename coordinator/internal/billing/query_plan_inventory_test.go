@@ -150,14 +150,13 @@ UPDATE ledger_request_credits
        updated_at_utc = ?` + orphanCandidatePredicateSQL(planPlaceholders(recoverLedgerBatchRows)),
 			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
 		// --- periodic: settlement run (settlement.go) ---
-		// TODO(#355 follow-up: unsettled-credit partial index): the two
+		// TODO(#355 follow-up: settlement quarantine watermark): the two
 		// RunSettlement quarantine UPDATEs search idx_lrc_quarantine by
-		// (quarantined = 0, ts_utc < window end), which matches every
-		// historical credit that was never quarantined, settled or not, inside
-		// the settlement's write transaction. The bounded plan needs a partial
-		// index WHERE settled = 0 on ledger_request_credits; its first build
-		// reads the whole table, so it ships with a paced, operator-run build
-		// (like migrate-indexes), not in this PR.
+		// (quarantined = 0, ts_utc < window end), re-checking every unsettled
+		// credit before the window end inside the settlement's write
+		// transaction. Most credits stay unsettled, so no index on settled = 0
+		// narrows it; bounding it needs a checked-through watermark in the
+		// settlement run (formally modelled), not an index.
 		{name: "settlement conflicting id quarantine", class: "periodic", src: "settlement.go",
 			srcText: "`\nUPDATE ledger_request_credits\n   SET quarantined = 1,\n       quarantine_reason = COALESCE(quarantine_reason, 'conflicting_settlement_id'),\n       updated_at_utc = ?\n WHERE `+sqliteTimeBefore(\"ts_utc\")+`\n   AND settled = 0\n   AND settlement_id IS NOT NULL\n   AND quarantined = 0`"},
 		{name: "settlement operator split quarantine", class: "periodic", src: "settlement.go",
@@ -230,10 +229,6 @@ DELETE FROM settlement_route_snapshot_journal
 			want: []string{"idx_serh_credit"}},
 		{name: "retention evidence credits", class: "periodic", src: "evidence_retention.go",
 			sql: `SELECT * FROM ledger_request_credits WHERE request_id = ? ORDER BY id`, want: []string{"(request_id=?)"}},
-		// TODO(#355 follow-up: ledger rollup request index): reader-only, but
-		// each page walks the provider's credits before the payout window by
-		// (provider_id, ts_utc) and filters settlement_id; an index led by
-		// (provider_id, settlement_id, request_id) would bound it to the payout.
 		{name: "ledger rollup request walk", class: "periodic", src: "ledger_rollup.go",
 			sql:  `SELECT DISTINCT request_id FROM ledger_request_credits WHERE provider_id = ? AND ts_utc < ? AND settlement_id = ? AND request_id > ? ORDER BY request_id LIMIT ?`,
 			want: []string{"(provider_id=?"}},
@@ -473,28 +468,10 @@ var planCoordinatorWriteAllow = map[string]string{
 	"prepaid.go: UPDATE prepaid_payments SET checked_at_utc = ? WHERE status  #aee3a9a6":            "walks idx_prepaid_payments_pending, which holds pending payments only",
 	// Admin or rare operator paths.
 	"account_closure.go: DELETE FROM partner_application_terms WHERE application_id I #337ac9c0": "account closure (admin); partner applications are few",
-	// TODO(#355 follow-up: payout void index): voiding a payout reverts its
-	// credits by settlement_id, which has no index on ledger_request_credits.
-	// Operator-only and rare; the index needs a paced build.
-	"payout.go: UPDATE ledger_request_credits SET settled = 0, settlement_id #157ea440": "operator payout void; follow-up index",
-	// TODO(#355 follow-up: Stripe webhook lookups): these run once per Stripe
-	// event. Their columns only have partial indexes (WHERE col <> ''), which
-	// SQLite cannot use for "col = ?"; adding "AND col <> ''" to each query
-	// (or a plain index) bounds them. Tables grow with paid conversions, not
-	// with request traffic.
-	"ad_conversions.go: UPDATE ad_conversion_outbox SET status = ?, last_error = ?,  #c684fa2a":        "Stripe webhook; follow-up",
-	"pass_plan.go: UPDATE pass_card_fingerprints SET state = 'released', radar_ #b91878b8":             "Stripe webhook; follow-up",
-	"promo_codes.go: UPDATE promo_redemptions SET status = 'released', updated_at #e236c467":           "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET card_fingerprint = ?, updated_a #2c780999":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET checkout_session_id = ?, update #fe91ce92":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'clawed_back', updated #d2f40fd2":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'redeemed', bonus_cred #0c8f14ac":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'redeemed', updated_at #7f61d081":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'reserved', updated_at #cdcee52b":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'superseded_by_referra #873701e2":     "Stripe webhook; follow-up",
-	"promo_stripe_payg.go: UPDATE promo_redemptions SET status = 'voided', updated_at_u #f623e9f5":     "Stripe webhook; follow-up",
-	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_list_id=?, rad #b30057c9": "Stripe Radar sync; follow-up",
-	"unlimited_trial_cards.go: UPDATE unlimited_trial_fingerprints SET radar_refused_list_i #4d0d9843": "Stripe Radar sync; follow-up",
+	// Bounded only after `coordinator migrate-indexes --ledger-indexes`
+	// builds idx_lrc_settlement_request (operator-run, never automatic);
+	// TestQueryPlanLedgerCreditIndexes pins the plan with it.
+	"payout.go: UPDATE ledger_request_credits SET settled = 0, settlement_id #157ea440": "operator payout void; bounded by idx_lrc_settlement_request once --ledger-indexes has run",
 }
 
 // TestPlanPackageWritesFixture pins the write sweep's parser: statements
@@ -532,4 +509,44 @@ func TestPlanPackageWritesFixture(t *testing.T) {
 // list length.
 func planPlaceholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// TestQueryPlanLedgerCreditIndexes plans the payout and ledger rollup readers
+// on the schema after `coordinator migrate-indexes --ledger-indexes`, without
+// statistics, as production runs (no sqlite_stat1). After ANALYZE over
+// synthetic rows the choice follows the fake distribution, so that mode is
+// left to the inventory, which only forbids scans. The inventory itself plans
+// them on the default schema, where they still walk the provider's credits.
+func TestQueryPlanLedgerCreditIndexes(t *testing.T) {
+	db := openPlanInventoryDBs(t)[""]
+	if err := EnsureLedgerCreditIndexes(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	for name, q := range map[string]string{
+		"ledger rollup request walk": `SELECT DISTINCT request_id FROM ledger_request_credits WHERE provider_id = ? AND ts_utc < ? AND settlement_id = ? AND request_id > ? ORDER BY request_id LIMIT ?`,
+		// payout.go source re-check void, verbatim.
+		"payout void release": `
+UPDATE ledger_request_credits
+   SET settled = 0,
+       settlement_id = NULL,
+       updated_at_utc = ?
+ WHERE settlement_id = ?
+   AND NOT (
+       settled = 1
+       AND provider_id = ?
+       AND ts_utc < ?
+       AND EXISTS (
+           SELECT 1
+             FROM spec022_payable_request_credits payable
+            WHERE payable.id = ledger_request_credits.id
+       )
+   )
+   AND settled = 0`,
+		"payout source credits": `SELECT lrc.id FROM ledger_request_credits lrc WHERE lrc.provider_id = ? AND lrc.settled = 1 AND lrc.settlement_id = ?`,
+	} {
+		plan := strings.Join(planDetails(t, db, q, planArgs(q)...), "\n")
+		if !strings.Contains(plan, "idx_lrc_settlement_request (settlement_id=?") {
+			t.Errorf("%s: want idx_lrc_settlement_request, plan:\n%s", name, plan)
+		}
+	}
 }

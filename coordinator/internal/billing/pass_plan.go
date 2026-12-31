@@ -1540,7 +1540,7 @@ UPDATE pass_subscriptions
 		if status == "canceled" {
 			rows, fpErr := conn.QueryContext(ctx, `
 SELECT card_fingerprint FROM pass_card_fingerprints
- WHERE stripe_subscription_id = ? AND state = 'active' ORDER BY updated_at_utc DESC`, subID)
+ WHERE stripe_subscription_id = ? AND stripe_subscription_id <> '' AND state = 'active' ORDER BY updated_at_utc DESC`, subID)
 			if fpErr != nil {
 				return fmt.Errorf("pass: lookup active card fingerprints: %w", fpErr)
 			}
@@ -1562,7 +1562,7 @@ SELECT card_fingerprint FROM pass_card_fingerprints
 				if _, err := conn.ExecContext(ctx, `
 UPDATE pass_card_fingerprints
    SET state = 'released', radar_active_listed = 0, updated_at_utc = ?
- WHERE stripe_subscription_id = ? AND state = 'active'`, stamp, subID); err != nil {
+ WHERE stripe_subscription_id = ? AND stripe_subscription_id <> '' AND state = 'active'`, stamp, subID); err != nil {
 					return fmt.Errorf("pass: release card fingerprints: %w", err)
 				}
 				releasedFPs = activeFPs
@@ -1689,7 +1689,7 @@ VALUES (?, ?, ?, 'banned', 0, ?)`, fp, in.AccountID, subID, stamp); err != nil {
 			if _, err := conn.ExecContext(ctx, `
 UPDATE pass_card_fingerprints
    SET state = 'released', radar_active_listed = 0, updated_at_utc = ?
- WHERE stripe_subscription_id = ? AND state = 'active'`, stamp, subID); err != nil {
+ WHERE stripe_subscription_id = ? AND stripe_subscription_id <> '' AND state = 'active'`, stamp, subID); err != nil {
 				return fmt.Errorf("pass: release card fingerprint on revoke: %w", err)
 			}
 		}

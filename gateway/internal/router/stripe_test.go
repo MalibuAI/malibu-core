@@ -41,7 +41,6 @@ func TestStripeCheckoutAndAutoRechargeGateway(t *testing.T) {
 			if strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodGet {
 				return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
 			}
-			return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
 		case "/internal/prepaid/stripe/checkout":
 			upstreamCalls = append(upstreamCalls, "POST checkout")
 			return responseWithBody(http.StatusCreated, jsonHeader, `{"session_id":"cs_1","checkout_url":"https://checkout.stripe.com/pay/cs_1","amount_usd":"25.000000","credits":25000000,"save_payment_method":true,"internal_secret":"drop_me"}`), nil

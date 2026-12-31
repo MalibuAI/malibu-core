@@ -42,8 +42,10 @@ const OPEN_PRIORITY_METHODS = new Set([
 ]);
 const LOCAL_DELEGATE_ERA_PERIOD = 32n;
 const TEN_X_FEE_MULTIPLIER = 10_000_000_000_000_000_000n; // 10 * 1e18 FixedU128
+const FIFTY_X_FEE_MULTIPLIER = 50_000_000_000_000_000_000n; // 50 * 1e18 FixedU128
 const TIP_BUFFER_WEI = 15_000_000_000_000_000n; // 0.015 FLOP
 const TIP_FLOOR_WEI = 70_000_000_000_000_000n; // 0.07 FLOP
+const HIGH_CONGESTION_OPEN_TIP_FLOOR_WEI = 240_000_000_000_000_000n; // 0.24 FLOP
 const TIP_CAP_WEI = 450_000_000_000_000_000n; // 0.45 FLOP
 const MAX_U64 = (1n << 64n) - 1n;
 const PRIORITY_REF_TIME_NUM = 750_000_000_000n;
@@ -52,20 +54,24 @@ const DEFAULT_MORTAL_ERA = 32;
 const LAGGING_MORTAL_ERA = 64;
 const SHORT_CONGESTION_ERA_PERIOD = 16;
 const MID_CONGESTION_ERA_PERIOD = 32;
-const SHORT_ERA_MAX_LAG = 3n;
-const MID_ERA_MAX_LAG = 10n;
+const SHORT_ERA_MAX_LAG = 6n;
+const MID_ERA_MAX_LAG = 12n;
 const FINALITY_LAG_THRESHOLD = 24n;
 const BATCH_METHODS = new Set(["forceBatch", "batch", "batchAll"]);
 const wrappedApis = new WeakSet();
 
-function computePriorityTipWei(refTime, multiplierRaw) {
+function computePriorityTipWei(refTime, multiplierRaw, method) {
   if (multiplierRaw < TEN_X_FEE_MULTIPLIER) {
     return 0n;
   }
+  const floorTip =
+    multiplierRaw >= FIFTY_X_FEE_MULTIPLIER && OPEN_PRIORITY_METHODS.has(method)
+      ? HIGH_CONGESTION_OPEN_TIP_FLOOR_WEI
+      : TIP_FLOOR_WEI;
   const factor = refTime > 0n ? PRIORITY_REF_TIME_NUM / refTime : 1n;
   const satTip = factor > 0n ? MAX_U64 / factor : FALLBACK_SAT_TIP_WEI;
   let tip = satTip + TIP_BUFFER_WEI;
-  if (tip < TIP_FLOOR_WEI) tip = TIP_FLOOR_WEI;
+  if (tip < floorTip) tip = floorTip;
   if (tip > TIP_CAP_WEI) tip = TIP_CAP_WEI;
   return tip;
 }
@@ -159,7 +165,7 @@ async function resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier) {
   if (typeof tx.paymentInfo === "function") {
     try {
       const info = await tx.paymentInfo(signerAddr);
-      return computePriorityTipWei(extractRefTime(info), multiplierRaw);
+      return computePriorityTipWei(extractRefTime(info), multiplierRaw, method);
     } catch (err) {
       process.stderr?.write?.(
         `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
@@ -167,7 +173,7 @@ async function resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier) {
       return TIP_FLOOR_WEI;
     }
   }
-  return computePriorityTipWei(0n, multiplierRaw);
+  return computePriorityTipWei(0n, multiplierRaw, method);
 }
 
 /**

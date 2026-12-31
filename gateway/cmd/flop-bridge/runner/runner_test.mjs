@@ -1272,6 +1272,7 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     "openChannel",
     "openChannelWithOffer",
     "openChannelWithProfiledOffer",
+    "topUpEscrow",
     "expireForceOpen",
     "timeout",
     "forceSettle",
@@ -1355,7 +1356,8 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     nonce: 7,
   });
 
-  // 100x with finality lag > 24 and small refTime -> floored at 0.07 FLOP, era 64
+  // 100x with finality lag > 24 and small refTime -> recovery methods keep 0.07 FLOP floor, era 64;
+  // open/top-up methods under >=50x use 0.24 FLOP floor, while 10x <= mult < 50x keeps 0.07 FLOP floor.
   const lagging = makeApi({ multiplier: 100n * 10n ** 18n, finalized: 100n, best: 125n, refTime: 1_000_000_000n });
   await createBoundedDirectRuntime(
     {
@@ -1375,6 +1377,50 @@ test("bounded runtime wraps computeChannel tx with dynamic priority tip and mort
     blockHash: "0xfinhash",
     nonce: 7,
   });
+  await lagging.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
+  assert.equal(lagging.captured[1].opts.tip, 70_000_000_000_000_000n);
+  await lagging.api.tx.computeChannel.openChannelWithOffer("x").signAndSend({ address: "5Addr" });
+  assert.equal(lagging.captured[2].opts.tip, 240_000_000_000_000_000n);
+  await lagging.api.tx.computeChannel.topUpEscrow("x", 1n).signAndSend({ address: "5Addr" });
+  assert.equal(lagging.captured[3].opts.tip, 240_000_000_000_000_000n);
+
+  // Exact 50x boundary on open method uses 0.24 FLOP floor, whereas <50x (>=10x) keeps 0.07 FLOP floor.
+  const exact50x = makeApi({ multiplier: 50n * 10n ** 18n, finalized: 100n, best: 102n, refTime: 1_000_000_000n });
+  await createBoundedDirectRuntime(
+    {
+      api: exact50x.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await exact50x.api.tx.computeChannel.openChannel("x").signAndSend({ address: "5Addr" });
+  assert.equal(exact50x.captured[0].opts.tip, 240_000_000_000_000_000n);
+  await exact50x.api.tx.computeChannel.timeout("x").signAndSend({ address: "5Addr" });
+  assert.equal(exact50x.captured[1].opts.tip, 70_000_000_000_000_000n);
+
+  const sub50x = makeApi({
+    multiplier: 50n * 10n ** 18n - 1n,
+    finalized: 100n,
+    best: 102n,
+    refTime: 1_000_000_000n,
+  });
+  await createBoundedDirectRuntime(
+    {
+      api: sub50x.api,
+      signer: { address: "5Addr" },
+      miner: "5Miner",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 10n ** 18n,
+    },
+    { chain: {}, genesisHash: new Uint8Array(32), blockMs: 1000n, basePerTurn: 1n },
+  );
+  await sub50x.api.tx.computeChannel.openChannelWithOffer("x").signAndSend({ address: "5Addr" });
+  assert.equal(sub50x.captured[0].opts.tip, 70_000_000_000_000_000n);
 
   // 100x with mid refTime (10e9) -> exact formula ((2^64 - 1) / 75) + 0.015 FLOP
   const mid = makeApi({ multiplier: 100n * 10n ** 18n, finalized: 100n, best: 102n, refTime: 10_000_000_000n });
@@ -1534,7 +1580,10 @@ test("wrapComputeChannelTx signAsync injects dynamic tip under >=10x preserving 
       tx: {
         computeChannel: {
           openChannelWithOffer: makeTx,
+          openChannelWithProfiledOffer: makeTx,
           topUpEscrow: makeTx,
+          timeout: makeTx,
+          forceSettle: makeTx,
         },
       },
     };
@@ -1553,14 +1602,38 @@ test("wrapComputeChannelTx signAsync injects dynamic tip under >=10x preserving 
   assert.equal(high.calls[0].opts.blockHash, "0xabc");
   assert.equal(high.calls[0].opts.era, era64);
   assert.equal(high.calls[0].opts.signer, "ext");
-  assert.ok(high.calls[0].opts.tip >= 70_000_000_000_000_000n);
+  assert.ok(high.calls[0].opts.tip >= 240_000_000_000_000_000n);
   assert.ok(high.calls[0].opts.tip <= 450_000_000_000_000_000n);
 
   // topUpEscrow also receives tip under >=10x congestion.
   await high.api.tx.computeChannel
     .topUpEscrow("c", 10n)
     .signAsync("5Addr", { nonce: "13", blockHash: "0xdef", era: era64 });
-  assert.ok(high.calls[1].opts.tip >= 70_000_000_000_000_000n);
+  assert.ok(high.calls[1].opts.tip >= 240_000_000_000_000_000n);
+
+  // >=50x with small refTime floors open methods at 0.24 FLOP and recovery methods at 0.07 FLOP.
+  const highSmallWeight = makeSignAsyncApi({ multiplier: 50n * 10n ** 18n, refTime: 1_000_000_000n });
+  wrapComputeChannelTx(highSmallWeight.api, { address: "5Addr" });
+  await highSmallWeight.api.tx.computeChannel
+    .openChannelWithProfiledOffer("x")
+    .signAsync("5Addr", { nonce: "21", blockHash: "0xaaa", era: era64 });
+  await highSmallWeight.api.tx.computeChannel
+    .timeout("c")
+    .signAsync("5Addr", { nonce: "22", blockHash: "0xbbb", era: era64 });
+  await highSmallWeight.api.tx.computeChannel
+    .forceSettle("c")
+    .signAsync("5Addr", { nonce: "23", blockHash: "0xccc", era: era64 });
+  assert.equal(highSmallWeight.calls[0].opts.tip, 240_000_000_000_000_000n);
+  assert.equal(highSmallWeight.calls[1].opts.tip, 70_000_000_000_000_000n);
+  assert.equal(highSmallWeight.calls[2].opts.tip, 70_000_000_000_000_000n);
+
+  // 10x <= multiplier < 50x with small refTime keeps 0.07 FLOP floor even on open methods.
+  const moderateSmallWeight = makeSignAsyncApi({ multiplier: 25n * 10n ** 18n, refTime: 1_000_000_000n });
+  wrapComputeChannelTx(moderateSmallWeight.api, { address: "5Addr" });
+  await moderateSmallWeight.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "24", blockHash: "0xddd", era: era64 });
+  assert.equal(moderateSmallWeight.calls[0].opts.tip, 70_000_000_000_000_000n);
 
   // Local delegate mode (32-block era) is never altered.
   const era32 = { isMortalEra: true, asMortalEra: { period: { toString: () => "32" } } };
@@ -1643,25 +1716,39 @@ test("wrapComputeChannelTx signAsync adapts mortal era (16/32/64) under >=10x co
   assert.equal(short.calls[0].opts.blockHash, "0xbirth");
   assert.ok(short.calls[0].opts.tip >= 70_000_000_000_000_000n);
 
-  // lag = 6 (birth=100, best=106, 100x, era64) -> period 32 + tip injected.
-  const mid = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 106 });
-  wrapComputeChannelTx(mid.api, { address: "5Addr" });
-  await mid.api.tx.computeChannel
+  // lag = 6 (birth=100, best=106, 100x, era64) -> still period 16 (SHORT_ERA_MAX_LAG = 6n) + tip injected.
+  const shortBoundary = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 106 });
+  wrapComputeChannelTx(shortBoundary.api, { address: "5Addr" });
+  await shortBoundary.api.tx.computeChannel
     .openChannelWithOffer("x")
-    .signAsync("5Addr", { nonce: "2", blockHash: "0xbirth", era: era64 });
-  assert.deepEqual(mid.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 32 } }]);
-  assert.deepEqual(mid.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 32 } });
-  assert.ok(mid.calls[0].opts.tip >= 70_000_000_000_000_000n);
+    .signAsync("5Addr", { nonce: "2a", blockHash: "0xbirth", era: era64 });
+  assert.deepEqual(shortBoundary.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 16 } }]);
+  assert.deepEqual(shortBoundary.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 16 } });
+  assert.ok(shortBoundary.calls[0].opts.tip >= 240_000_000_000_000_000n);
 
-  // lag = 15 (birth=100, best=115, 100x, era64) -> preserves original era64 + tip injected.
-  const wide = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 115 });
-  wrapComputeChannelTx(wide.api, { address: "5Addr" });
-  await wide.api.tx.computeChannel
-    .openChannelWithOffer("x")
-    .signAsync("5Addr", { nonce: "3", blockHash: "0xbirth", era: era64 });
-  assert.equal(wide.createdTypes.length, 0);
-  assert.equal(wide.calls[0].opts.era, era64);
-  assert.ok(wide.calls[0].opts.tip >= 70_000_000_000_000_000n);
+  // lag = 7..12 (birth=100, best=107 and best=112, 100x, era64) -> period 32 + tip injected.
+  for (const bestBlock of [107, 112]) {
+    const mid = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: bestBlock });
+    wrapComputeChannelTx(mid.api, { address: "5Addr" });
+    await mid.api.tx.computeChannel
+      .openChannelWithOffer("x")
+      .signAsync("5Addr", { nonce: "2", blockHash: "0xbirth", era: era64 });
+    assert.deepEqual(mid.createdTypes, [{ type: "ExtrinsicEra", value: { current: 100, period: 32 } }]);
+    assert.deepEqual(mid.calls[0].opts.era, { type: "ExtrinsicEra", value: { current: 100, period: 32 } });
+    assert.ok(mid.calls[0].opts.tip >= 240_000_000_000_000_000n);
+  }
+
+  // lag = 13 and lag = 15 (birth=100, best=113/115, 100x, era64) -> preserves original era64 + tip injected.
+  for (const bestBlock of [113, 115]) {
+    const wide = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: bestBlock });
+    wrapComputeChannelTx(wide.api, { address: "5Addr" });
+    await wide.api.tx.computeChannel
+      .openChannelWithOffer("x")
+      .signAsync("5Addr", { nonce: "3", blockHash: "0xbirth", era: era64 });
+    assert.equal(wide.createdTypes.length, 0);
+    assert.equal(wide.calls[0].opts.era, era64);
+    assert.ok(wide.calls[0].opts.tip >= 240_000_000_000_000_000n);
+  }
 
   // External signer preserves original era64 even at lag = 2.
   const ext = makeAdaptiveApi({ multiplier: highMult, refTime: 10_000_000_000n, birth: 100, best: 102 });

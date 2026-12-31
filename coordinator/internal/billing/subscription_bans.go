@@ -99,16 +99,43 @@ func subscriptionsAllowedQ(ctx context.Context, q allowanceDB, accountID string)
 	return nil
 }
 
-// BanSubscriptions refuses every plan to the account from now on. It is a no-op
-// (changed=false) when it is already banned. It ends no running plan.
-func (s *Store) BanSubscriptions(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
+// PlanLock is an operator lock to record with a ban.
+type PlanLock struct{ Plan, Mode, StripeSubscriptionID string }
+
+// BanSubscriptions refuses every plan to the account from now on and records the
+// locks of its running plans in the same transaction, so a crash never leaves a
+// ban that forgot how its plans end. It is a no-op (changed=false) when all of
+// it is there already. It changes nothing in Stripe.
+func (s *Store) BanSubscriptions(ctx context.Context, accountID, note string, now time.Time, locks ...PlanLock) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {
 		return false, ErrPlanInvalidInput
 	}
-	return s.changeRenewalLock(ctx, `
+	at := now.UTC().Format(time.RFC3339Nano)
+	var rows int64
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		write := func(query string, args ...any) error {
+			res, err := conn.ExecContext(ctx, query, args...)
+			if err != nil {
+				return fmt.Errorf("subscription ban: %w", err)
+			}
+			n, err := res.RowsAffected()
+			rows += n
+			return err
+		}
+		if err := write(`
 INSERT INTO subscription_bans (account_id, note, banned_at_utc) VALUES (?, ?, ?)
-ON CONFLICT DO NOTHING`, accountID, note, now.UTC().Format(time.RFC3339Nano))
+ON CONFLICT DO NOTHING`, accountID, note, at); err != nil {
+			return err
+		}
+		for _, l := range locks {
+			if err := write(insertRenewalLockSQL, accountID, l.Plan, RenewalLockSourceOperator, l.Mode, l.StripeSubscriptionID, note, at); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return rows > 0 && err == nil, err
 }
 
 // UnbanSubscriptions lifts the active ban and the plan locks that came with it.

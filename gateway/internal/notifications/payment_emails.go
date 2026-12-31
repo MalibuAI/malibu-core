@@ -62,6 +62,8 @@ type PaymentEmailRunner struct {
 	name          string // log prefix
 	poll          time.Duration
 	render        paymentEmailRender
+	confirm       func(ctx context.Context, ev PaymentEvent) (bool, error) // optional: still true right before the send?
+	stoppedAt     func(ev PaymentEvent)                                    // optional: the event at which repeated failures ended a pass
 	cfg           config.NotificationsConfig
 	store         PaymentEmailStore
 	claimReader   PaymentEmailClaimReader
@@ -203,6 +205,9 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 					return res, err
 				}
 				if consecTrans >= paymentEmailsMaxConsecutiveTrans {
+					if r.stoppedAt != nil {
+						r.stoppedAt(ev)
+					}
 					slog.Warn(r.name+" pass stopping after repeated transient failures", "count", consecTrans)
 					return res, nil
 				}
@@ -250,6 +255,15 @@ func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl,
 			return nil
 		}
 		toEmail = fresh.Email
+	}
+	if r.confirm != nil {
+		if current, err := r.confirm(ctx, ev); err != nil || !current {
+			r.releaseClaim(ctx, ev.EventID, tmpl)
+			if err == nil {
+				res.NoLongerEligible++
+			}
+			return err
+		}
 	}
 	// ResendClient always sets the Idempotency-Key header (resend.go:115),
 	// so releasing on confirmed non-delivery or ErrTransientSend deduplicates retries.

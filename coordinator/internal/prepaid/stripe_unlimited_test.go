@@ -73,6 +73,8 @@ type fakeUnlimitedStripe struct {
 	// refuseVoid makes that many invoice voids fail with a 400 while the
 	// invoice stays open.
 	refuseVoid int
+	// now stamps the end of a subscription.
+	now func() time.Time
 }
 
 type idemReply struct {
@@ -178,6 +180,9 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			sub["status"] = "canceled"
+			if f.now != nil {
+				sub["ended_at"] = f.now().Unix()
+			}
 			f.deleted = append(f.deleted, parts[2])
 			// Like Stripe: canceling turns automatic collection off on the
 			// subscription's draft and open invoices.
@@ -461,6 +466,7 @@ func newUnlimitedTestServiceOn(t *testing.T, store *billing.Store) (*Service, *f
 		Logger: zerolog.Nop(),
 	}, store)
 	svc.now = func() time.Time { return now }
+	fake.now = svc.now
 	return svc, fake, &now
 }
 

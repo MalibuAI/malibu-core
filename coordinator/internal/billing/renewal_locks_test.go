@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -182,55 +183,256 @@ func TestRenewalLockOnBalancePeriod(t *testing.T) {
 	}
 }
 
-// A plan ended at once can end after the lock, when Stripe failed at first. The
-// notice carries the time it ended.
-func TestPlanNonRenewalNoticeEndTime(t *testing.T) {
-	store := newTestStripeBillingStore(t)
+// Which locks are listed, and with which time. Each case has one account and a
+// lock at hour 0; times are hours from then. A row reads "tier mode end", with
+// the end of the period (period_end) or of the plan (now).
+func TestPlanNonRenewalNoticeRules(t *testing.T) {
 	ctx := context.Background()
-	now := time.Date(2026, 12, 30, 23, 50, 0, 0, time.UTC)
-	ended := now.Add(20 * time.Minute)
-	cfg := config.DefaultUnlimitedPlanConfig()
-	cfg.SalesEnabled, cfg.RevocationEnabled = true, true
-	store.SetUnlimitedPlanConfig(cfg)
-	seedPrepaidAccount(t, store, "acct_b", 100_000_000)
-	if _, err := store.SubscribeUnlimitedAgents(ctx, "acct_b", 1, "k1", now.Add(-time.Hour)); err != nil {
-		t.Fatal(err)
+	t0 := time.Date(2026, 12, 30, 23, 50, 0, 0, time.UTC)
+	const day, month = 24, 30 * 24
+	at := func(h int) time.Time { return t0.Add(time.Duration(h) * time.Hour) }
+	ms := func(h int) int64 { return at(h).UnixMilli() }
+	type fx struct {
+		*testing.T
+		s *Store
 	}
-	mustExecTest(t, store, `INSERT INTO pass_subscriptions (account_id, tier, stripe_subscription_id, status, current_period_end_ms, canceled_at_ms, created_at_utc, updated_at_utc)
-VALUES ('acct_b', 'pass', 'sub_p', 'canceled', ?, ?, '', '')`, now.Add(PlanDuration).UnixMilli(), ended.UnixMilli())
-	for plan, sub := range map[string]string{"unlimited": "", "pass": "sub_p"} {
-		if _, err := store.LockPlanRenewal(ctx, "acct_b", plan, RenewalLockSourceOperator, RenewalLockModeNow, sub, "terms", now); err != nil {
-			t.Fatal(err)
+	lock := func(f fx, plan, source, mode, sub string) {
+		f.Helper()
+		if changed, err := f.s.LockPlanRenewal(ctx, "acct_n", plan, source, mode, sub, "terms", t0.Add(400*time.Millisecond)); err != nil || !changed {
+			f.Fatalf("lock %v %v", changed, err)
 		}
 	}
-	if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_b", Reason: UnlimitedRevokeReasonOperatorAbuse}, ended); err != nil {
-		t.Fatal(err)
-	}
-	got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, ended)
-	if err != nil || len(got) != 2 {
-		t.Fatalf("notices %+v %v", got, err)
-	}
-	for _, n := range got {
-		if n.EndedAtUTC != ended.Format(time.RFC3339) || n.LockedAtUTC != now.Format(time.RFC3339) || n.PeriodEndUTC != "" {
-			t.Fatalf("notice %+v", n)
+	op := func(f fx, plan, mode, sub string) { f.Helper(); lock(f, plan, "operator", mode, sub) }
+	ban := func(f fx) {
+		f.Helper()
+		if _, err := f.s.BanSubscriptions(ctx, "acct_n", "terms", t0); err != nil {
+			f.Fatal(err)
 		}
 	}
-	// Turning renewal off earlier is not the end of the plan.
-	mustExecTest(t, store, `UPDATE pass_subscriptions SET canceled_at_ms = ?`, now.Add(-time.Hour).UnixMilli())
-	got, err = store.ListPlanNonRenewalNotices(ctx, 0, 100, ended)
-	if err != nil || len(got) != 2 {
-		t.Fatalf("notices %+v %v", got, err)
-	}
-	for _, n := range got {
-		if n.Tier == "pass" && n.EndedAtUTC != n.LockedAtUTC {
-			t.Fatalf("notice %+v", n)
+	unban := func(f fx) {
+		f.Helper()
+		if _, err := f.s.UnbanSubscriptions(ctx, "acct_n", "reviewed", at(2)); err != nil {
+			f.Fatal(err)
 		}
+	}
+	fee := func(f fx, id, from, to int) {
+		f.Helper()
+		mustExecTest(f.T, f.s, `INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc)
+VALUES (?, 'acct_n', 'unlimited', 'subscribe', 'm', 10, ?, ?, ?)`, id, ms(from), ms(to), at(from).Format(time.RFC3339Nano))
+	}
+	revoke := func(f fx, id, h int) {
+		f.Helper()
+		mustExecTest(f.T, f.s, `INSERT INTO plan_fee_revocations (charge_id, account_id, reason, actor, created_at_utc) VALUES (?, 'acct_n', 'operator_abuse', 'operator', ?)`,
+			id, at(h).Add(300*time.Millisecond).Format(time.RFC3339Nano))
+	}
+	// end is 0 while the subscription is live; paid means that it granted a period.
+	unlimited := func(f fx, sub, status string, off, periodEnd, end int, paid bool) {
+		f.Helper()
+		ended, charge := int64(0), 0
+		if end != 0 {
+			ended = ms(end)
+		}
+		if paid {
+			charge = 1
+		}
+		mustExecTest(f.T, f.s, `INSERT INTO unlimited_subscriptions (account_id, stripe_subscription_id, mode, agents, status, cancel_at_period_end, current_period_end_ms, canceled_at_ms, created_at_utc, updated_at_utc)
+VALUES ('acct_n', ?, 'monthly', 1, ?, ?, ?, ?, '', '')`, sub, status, off, ms(periodEnd), ended)
+		mustExecTest(f.T, f.s, `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, charge_id, amount_cents, created_at_utc) VALUES (?, ?, 'acct_n', ?, 100, '')`, "in_"+sub, sub, charge)
+	}
+	pass := func(f fx, tier, status string, off, periodEnd, end int) {
+		f.Helper()
+		ended := int64(0)
+		if end != 0 {
+			ended = ms(end)
+		}
+		mustExecTest(f.T, f.s, `INSERT INTO pass_subscriptions (account_id, tier, stripe_subscription_id, status, cancel_at_period_end, current_period_end_ms, canceled_at_ms, created_at_utc, updated_at_utc)
+VALUES ('acct_n', ?, 'sub_p', ?, ?, ?, ?, '', '')`, tier, status, off, ms(periodEnd), ended)
+	}
+	for name, tc := range map[string]struct {
+		setup func(f fx)
+		at    int // hours
+		want  string
+	}{
+		// The plan runs and does not renew.
+		"pass":              {func(f fx) { pass(f, "pass", "active", 1, month, 0); op(f, "pass", "period_end", "sub_p") }, 1, "pass period_end 720"},
+		"pass plus, banned": {func(f fx) { ban(f); pass(f, "pass_plus", "active", 1, month, 0); op(f, "pass", "period_end", "sub_p") }, 1, "pass_plus period_end 720 banned"},
+		"pass still renews": {func(f fx) { pass(f, "pass", "active", 0, month, 0); op(f, "pass", "period_end", "sub_p") }, 1, ""},
+		"pass unpaid, live": {func(f fx) { ban(f); pass(f, "pass", "past_due", 1, month, 0); op(f, "pass", "period_end", "sub_p") }, 1, ""},
+		"pass over":         {func(f fx) { ban(f); pass(f, "pass", "canceled", 1, day, day); op(f, "pass", "period_end", "sub_p") }, day + 1, ""},
+		"lifted ban, old lock": {func(f fx) {
+			pass(f, "pass", "active", 1, month, 0)
+			op(f, "pass", "period_end", "sub_p")
+			ban(f)
+			unban(f)
+		}, 3, "pass period_end 720"},
+		"two sources, one mail": {func(f fx) {
+			pass(f, "pass", "active", 1, month, 0)
+			lock(f, "pass", "automatic", "period_end", "sub_p")
+			op(f, "pass", "period_end", "sub_p")
+		}, 1, "pass period_end 720"},
+		"unlimited card": {func(f fx) {
+			fee(f, 1, -1, month)
+			unlimited(f, "sub_u", "active", 1, month, 0, true)
+			op(f, "unlimited", "period_end", "sub_u")
+		}, 1, "unlimited period_end 720"},
+		"unlimited renews": {func(f fx) {
+			fee(f, 1, -1, month)
+			unlimited(f, "sub_u", "active", 0, month, 0, true)
+			op(f, "unlimited", "period_end", "sub_u")
+		}, 1, ""},
+		"balance, open page": {func(f fx) {
+			fee(f, 1, -1, month)
+			unlimited(f, "sub_u", "incomplete", 0, month, 0, false)
+			op(f, "unlimited", "period_end", "")
+		}, 1, "unlimited period_end 720"},
+		"both plans, by id": {func(f fx) {
+			fee(f, 1, -1, month)
+			pass(f, "pass", "active", 1, day, 0)
+			op(f, "pass", "period_end", "sub_p")
+			op(f, "unlimited", "period_end", "")
+		}, 1, "pass period_end 24, unlimited period_end 720"},
+
+		// Ended at once.
+		"ended": {func(f fx) { ban(f); fee(f, 1, -1, month); op(f, "unlimited", "now", ""); revoke(f, 1, 1) }, 2, "unlimited now 1 banned"},
+		"ended, prepaid period too": {func(f fx) {
+			ban(f)
+			fee(f, 1, -1, day)
+			fee(f, 2, day, month)
+			op(f, "unlimited", "now", "")
+			revoke(f, 1, 1)
+			revoke(f, 2, 1)
+		}, 2, "unlimited now 1 banned"},
+		"ended in the lock second": {func(f fx) { ban(f); fee(f, 1, -1, month); op(f, "unlimited", "now", ""); revoke(f, 1, 0) }, 1, "unlimited now 0 banned"},
+		"ended, no ban":            {func(f fx) { fee(f, 1, -1, month); op(f, "unlimited", "now", ""); revoke(f, 1, 1) }, 2, ""},
+		"ended, ban lifted":        {func(f fx) { fee(f, 1, -1, month); op(f, "unlimited", "now", ""); ban(f); revoke(f, 1, 1); unban(f) }, 3, ""},
+		"still running":            {func(f fx) { ban(f); fee(f, 1, -1, month); op(f, "unlimited", "now", "") }, 2, ""},
+		"still running, off": {func(f fx) {
+			ban(f)
+			fee(f, 1, -1, month)
+			unlimited(f, "sub_u", "active", 1, month, 0, true)
+			op(f, "unlimited", "period_end", "sub_u")
+			op(f, "unlimited", "now", "sub_u")
+		}, 2, ""},
+		"ran out before the stop": {func(f fx) { ban(f); fee(f, 1, -1, 3); op(f, "unlimited", "now", "") }, 4, "unlimited now 3 banned"},
+		"never had the plan":      {func(f fx) { ban(f); op(f, "unlimited", "now", "") }, 1, ""},
+		"never paid": {func(f fx) {
+			ban(f)
+			unlimited(f, "sub_u", "canceled", 0, month, 1, false)
+			op(f, "unlimited", "now", "sub_u")
+		}, 2, ""},
+		"over before":     {func(f fx) { ban(f); fee(f, 1, -month, -1); op(f, "unlimited", "now", "") }, 1, ""},
+		"refunded before": {func(f fx) { ban(f); fee(f, 1, -month, month); revoke(f, 1, -2); op(f, "unlimited", "now", "") }, 1, ""},
+		"unpaid card": {func(f fx) {
+			ban(f)
+			fee(f, 1, -month, -1)
+			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			op(f, "unlimited", "now", "sub_u")
+		}, 2, "unlimited now 1 banned"},
+		"card ends, period later": {func(f fx) {
+			ban(f)
+			fee(f, 1, -1, month)
+			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			op(f, "unlimited", "now", "sub_u")
+			revoke(f, 1, 5)
+		}, 6, "unlimited now 5 banned"},
+		"pass ended":        {func(f fx) { ban(f); pass(f, "pass_plus", "canceled", 0, month, 1); op(f, "pass", "now", "sub_p") }, 2, "pass_plus now 1 banned"},
+		"pass ended before": {func(f fx) { ban(f); pass(f, "pass", "canceled", 0, month, -1); op(f, "pass", "now", "sub_p") }, 2, ""},
+		"card ended before": {func(f fx) {
+			ban(f)
+			fee(f, 1, -month, -5)
+			unlimited(f, "sub_u", "canceled", 0, month, -5, true)
+			op(f, "unlimited", "now", "sub_u")
+		}, 2, ""},
+		"card not ended yet": {func(f fx) {
+			ban(f)
+			fee(f, 1, -1, month)
+			unlimited(f, "sub_u", "active", 0, month, 0, true)
+			op(f, "unlimited", "now", "sub_u")
+			revoke(f, 1, 1)
+		}, 2, ""},
+		"one plan ended": {func(f fx) {
+			ban(f)
+			fee(f, 1, -1, month)
+			pass(f, "pass", "canceled", 0, month, 1)
+			op(f, "pass", "now", "sub_p")
+			op(f, "unlimited", "period_end", "")
+		}, 2, "pass now 1 banned, unlimited period_end 720 banned"},
+		"both modes, one mail": {func(f fx) {
+			ban(f)
+			pass(f, "pass", "canceled", 0, month, 1)
+			op(f, "pass", "period_end", "sub_p")
+			op(f, "pass", "now", "sub_p")
+		}, 2, "pass now 1 banned"},
+		"a week after the end": {func(f fx) { ban(f); fee(f, 1, -1, month); op(f, "unlimited", "now", ""); revoke(f, 1, 5*day) }, 12*day - 1, "unlimited now 120 banned"},
+		"over a week after":    {func(f fx) { ban(f); fee(f, 1, -1, month); op(f, "unlimited", "now", ""); revoke(f, 1, 5*day) }, 12*day + 1, ""},
+
+		// An unpaid plan ends early under a lock for the end of the period.
+		"unpaid card, period_end": {func(f fx) {
+			ban(f)
+			fee(f, 1, -month, -1)
+			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			op(f, "unlimited", "period_end", "sub_u")
+		}, 2, "unlimited now 1 banned"},
+		"no plan, period_end":     {func(f fx) { ban(f); op(f, "unlimited", "period_end", "") }, 1, ""},
+		"no pass row":             {func(f fx) { ban(f); op(f, "pass", "period_end", "sub_x"); op(f, "pass", "now", "sub_x") }, 1, ""},
+		"over in the lock second": {func(f fx) { ban(f); fee(f, 1, -month, 0); op(f, "unlimited", "now", "") }, 1, "unlimited now 0 banned"},
+		"unpaid card, no ban": {func(f fx) {
+			fee(f, 1, -month, -1)
+			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			op(f, "unlimited", "period_end", "sub_u")
+		}, 2, ""},
+		"unpaid card, free period left": {func(f fx) {
+			ban(f)
+			fee(f, 1, -1, day)
+			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			op(f, "unlimited", "period_end", "sub_u")
+		}, 2, "unlimited period_end 24 banned"},
+		"paid card, over": {func(f fx) {
+			ban(f)
+			fee(f, 1, -month, day)
+			unlimited(f, "sub_u", "canceled", 1, day, day, true)
+			op(f, "unlimited", "period_end", "sub_u")
+		}, day + 1, ""},
+		"refunded under the lock": {func(f fx) {
+			ban(f)
+			fee(f, 1, -1, month)
+			unlimited(f, "sub_u", "canceled", 1, month, 1, true)
+			op(f, "unlimited", "period_end", "sub_u")
+			revoke(f, 1, 1)
+		}, 2, ""},
+		"unpaid pass, period_end":         {func(f fx) { ban(f); pass(f, "pass", "canceled", 0, month, 1); op(f, "pass", "period_end", "sub_p") }, 2, "pass now 1 banned"},
+		"unpaid pass, period_end, no ban": {func(f fx) { pass(f, "pass", "canceled", 0, month, 1); op(f, "pass", "period_end", "sub_p") }, 2, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fx{t, newTestStripeBillingStore(t)}
+			tc.setup(f)
+			got, err := f.s.ListPlanNonRenewalNotices(ctx, 0, 100, at(tc.at))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []string
+			for _, n := range got {
+				end := n.PeriodEndUTC + n.EndedAtUTC
+				when, err := time.Parse(time.RFC3339, end)
+				if err != nil || (n.EndedAtUTC != "") != (n.Mode == RenewalLockModeNow) || n.AccountID != "acct_n" {
+					t.Fatalf("notice %+v %v", n, err)
+				}
+				row := fmt.Sprintf("%s %s %d", n.Tier, n.Mode, int(when.Sub(t0)/time.Hour))
+				if n.Banned {
+					row += " banned"
+				}
+				rows = append(rows, row)
+			}
+			if got := strings.Join(rows, ", "); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
 func TestPlanNonRenewalNoticesQueryPlan(t *testing.T) {
 	store := newTestStripeBillingStore(t)
-	rows, err := store.db.Query(`EXPLAIN QUERY PLAN `+planNonRenewalNoticesSQL, 0, 1, 100, "")
+	rows, err := store.db.Query(`EXPLAIN QUERY PLAN `+planNonRenewalNoticesSQL, 0, 1, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

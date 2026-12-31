@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,9 @@ func TestRenderPlanNonRenewal(t *testing.T) {
 	}
 	if _, _, _, ok := RenderPlanNonRenewal("other", end, false, false); ok {
 		t.Fatal("unknown plan rendered")
+	}
+	if _, _, _, ok := RenderPlanNonRenewal("pass", end, true, false); ok {
+		t.Fatal("told an account without a ban that it can start no subscription")
 	}
 }
 
@@ -77,10 +81,13 @@ func TestPlanNonRenewalRunner(t *testing.T) {
 	notices[2].PeriodEndUTC = "soon"
 	notices[3].AccountID = "acct_no_email"
 	notices[4].Mode, notices[4].PeriodEndUTC, notices[4].EndedAtUTC = planEndedMode, "", "2026-12-31T00:10:00.5Z" // after the lock
+	notices[4].Banned = true
 	notices[5].Banned = true
 	var cursors []int64
 	fetch := func(_ context.Context, afterID int64, limit int) ([]PlanNonRenewalNotice, error) {
-		cursors = append(cursors, afterID)
+		if limit > 1 { // not the check right before a send
+			cursors = append(cursors, afterID)
+		}
 		page := notices[afterID:]
 		return page[:min(limit, len(page))], nil
 	}
@@ -98,6 +105,18 @@ func TestPlanNonRenewalRunner(t *testing.T) {
 	if _, err := r.RunOnce(context.Background()); err != nil || len(st.rows) != 0 {
 		t.Fatalf("transient: rows=%d err=%v", len(st.rows), err)
 	}
+	// Notices that keep failing do not hold up the later ones: the next pass
+	// goes on after them, and the one after it starts at the first again.
+	for _, want := range []int64{6, 9, 0} {
+		cursors = nil
+		if want == 9 {
+			snd.err = nil
+		}
+		if _, err := r.RunOnce(context.Background()); err != nil || cursors[0] != want {
+			t.Fatalf("pass after failures: cursors=%v err=%v, want %d", cursors, err, want)
+		}
+	}
+	st.rows = map[string]string{}
 	snd.err, snd.msgs, cursors = nil, nil, nil
 	res, err := r.RunOnce(context.Background())
 	if err != nil || res.Sent != 100 || res.SkippedIneligible != 3 || len(cursors) != 2 || cursors[1] != 100 {
@@ -119,5 +138,84 @@ func TestPlanNonRenewalRunner(t *testing.T) {
 	}
 	if res, err := r.RunOnce(context.Background()); err != nil || res.Sent != 0 || res.AlreadyClaimed != 100 {
 		t.Fatalf("repeat %+v %v", res, err)
+	}
+}
+
+// A notice that changes between the page and its send is not sent, and stays
+// unclaimed for the next pass.
+func TestPlanNonRenewalNoticeCheckedBeforeSend(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	cfg := config.DefaultNotificationsConfig()
+	cfg.Enabled = true
+	ended := PlanNonRenewalNotice{ID: 7, AccountID: "acct_1", Tier: "pass", Mode: planEndedMode, EndedAtUTC: "2026-12-31T11:00:00Z", LockedAtUTC: "2026-12-31T11:00:00Z", Banned: true}
+	lifted := ended
+	lifted.Banned = false
+	other := ended
+	other.ID = 8
+	for name, tc := range map[string]struct {
+		now  []PlanNonRenewalNotice
+		err  error
+		sent int
+	}{
+		"unchanged":          {[]PlanNonRenewalNotice{ended}, nil, 1},
+		"ban lifted":         {[]PlanNonRenewalNotice{lifted}, nil, 0},
+		"gone":               {nil, nil, 0},
+		"gone, others after": {[]PlanNonRenewalNotice{other}, nil, 0},
+		"cannot be read":     {nil, errors.New("unavailable"), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fetch := func(_ context.Context, afterID int64, limit int) ([]PlanNonRenewalNotice, error) {
+				if limit > 1 {
+					return []PlanNonRenewalNotice{ended}, nil
+				}
+				if afterID != 6 {
+					t.Fatalf("read after %d", afterID)
+				}
+				return tc.now, tc.err
+			}
+			lookup := func(context.Context, string) (PaymentRecipient, error) {
+				return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+			}
+			st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
+			r, err := NewPlanNonRenewalRunner(cfg, st, snd, fetch, lookup, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+			if _, err := r.RunOnce(context.Background()); err != nil || len(snd.msgs) != tc.sent || len(st.rows) != tc.sent {
+				t.Fatalf("sent %d, claimed %d, err %v", len(snd.msgs), len(st.rows), err)
+			}
+		})
+	}
+}
+
+// A plan that ends early after its first email gets the second one too.
+func TestPlanNonRenewalThenEnded(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	cfg := config.DefaultNotificationsConfig()
+	cfg.Enabled = true
+	n := PlanNonRenewalNotice{ID: 7, AccountID: "acct_1", Tier: "pass", Mode: "period_end", PeriodEndUTC: "2027-01-02T11:00:00Z", LockedAtUTC: "2026-12-30T11:00:00Z", Banned: true}
+	fetch := func(_ context.Context, afterID int64, _ int) ([]PlanNonRenewalNotice, error) {
+		if afterID >= n.ID {
+			return nil, nil
+		}
+		return []PlanNonRenewalNotice{n}, nil
+	}
+	lookup := func(context.Context, string) (PaymentRecipient, error) {
+		return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+	}
+	snd := &paymentRecordingSender{}
+	r, err := NewPlanNonRenewalRunner(cfg, &memPaymentEmailStore{rows: map[string]string{}}, snd, fetch, lookup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	for pass, want := range []int{1, 1, 2, 2} {
+		if pass == 2 {
+			n.Mode, n.PeriodEndUTC, n.EndedAtUTC = planEndedMode, "", "2026-12-31T11:00:00Z"
+		}
+		if _, err := r.RunOnce(context.Background()); err != nil || len(snd.msgs) != want {
+			t.Fatalf("pass %d: sent %d, want %d, err %v", pass, len(snd.msgs), want, err)
+		}
 	}
 }

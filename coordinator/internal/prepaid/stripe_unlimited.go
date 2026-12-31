@@ -988,7 +988,7 @@ func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us Unlimited
 		seats = item.Quantity
 	}
 	now := s.now().UTC()
-	canceledAtMs := stripeSecToMs(st.CanceledAt)
+	canceledAtMs := st.canceledAtMs()
 	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)
 	if err != nil {
 		return err
@@ -1653,10 +1653,11 @@ func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardSt
 		}
 	}
 	if cancel && stripeSubscriptionLive(st.Status) {
-		if _, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); err != nil {
+		ended, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID)
+		if err != nil {
 			return unlimitedFail(fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err))
 		}
-		st.Status = "canceled"
+		st.Status, st.EndedAt = "canceled", ended.EndedAt
 	}
 	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, in.AccountID, 0); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
 		return unlimitedFail(err)

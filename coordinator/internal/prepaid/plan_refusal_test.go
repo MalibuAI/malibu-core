@@ -145,3 +145,13 @@ func TestPassPlanRefusalIsNoStrike(t *testing.T) {
 		t.Fatal("rejected cards no longer pause the Pass checkout")
 	}
 }
+
+// The ledger keeps the time a subscription ended, not the time its cancel at
+// period end was asked for.
+func TestCanceledAtMs(t *testing.T) {
+	for _, tc := range []struct{ canceled, ended, want int64 }{{0, 0, 0}, {5, 0, 5000}, {5, 9, 9000}} {
+		if got := (stripeSubscription{CanceledAt: tc.canceled, EndedAt: tc.ended}).canceledAtMs(); got != tc.want {
+			t.Fatalf("%+v: %d", tc, got)
+		}
+	}
+}

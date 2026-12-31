@@ -423,3 +423,19 @@ func TestFetchPlanNonRenewalNotices(t *testing.T) {
 		t.Fatalf("request %q", gotURL)
 	}
 }
+
+// Without the switch the poller runs until its context ends.
+func TestPlanNonRenewalNotifierSwitch(t *testing.T) {
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	cfg.Notifications.Enabled, cfg.Notifications.DryRun = true, true
+	for _, off := range []bool{false, true} {
+		cfg.Notifications.PlanNonRenewalDisabled = off
+		s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow))
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		s.RunPlanNonRenewalNotifier(ctx)
+		if ran := ctx.Err() != nil; ran == off {
+			t.Fatalf("plan_non_renewal_disabled %v: ran %v", off, ran)
+		}
+		cancel()
+	}
+}

@@ -39,21 +39,28 @@ type PlanNonRenewalNotice struct {
 // PlanNonRenewalFetcher loads a page of notices with ID > afterID.
 type PlanNonRenewalFetcher func(ctx context.Context, afterID int64, limit int) ([]PlanNonRenewalNotice, error)
 
-// NewPlanNonRenewalRunner tells each customer once, soon after the decision,
+// NewPlanNonRenewalRunner tells each customer, soon after the decision and once,
 // that Malibu does not renew their plan, before the period ends, or that Malibu
 // ended it. The Terms promise this email, so it ignores the marketing opt-out
 // like a receipt does. A notice stays listed until the period ends, or for some
-// days after an ended plan, so a failed send is retried.
+// days after an ended plan, so a failed send is retried. Each notice is read
+// again right before its email: a lifted ban or a released lock stops it.
 func NewPlanNonRenewalRunner(cfg config.NotificationsConfig, store PaymentEmailStore, sender Sender, fetcher PlanNonRenewalFetcher, lookup PaymentRecipientLookup, paused PausedFunc) (*PaymentEmailRunner, error) {
 	if fetcher == nil {
 		return nil, errors.New("plan non-renewal runner: missing dependency")
 	}
 	page := map[string]PlanNonRenewalNotice{} // by event id, for the current page
+	// The next pass starts after the notices that ended the last one, so that
+	// they do not hold up the others. The pass after it starts at the first again.
+	var resumeAfter int64
 	fetch := func(ctx context.Context, _, limit int, _, afterEventID string) ([]PaymentEvent, error) {
 		var afterID int64
-		if afterEventID != "" {
+		if afterEventID == "" {
+			afterID, resumeAfter = resumeAfter, 0
+		} else {
+			id, _, _ := strings.Cut(strings.TrimPrefix(afterEventID, planNonRenewalEventPrefix), ":")
 			var err error
-			if afterID, err = strconv.ParseInt(strings.TrimPrefix(afterEventID, planNonRenewalEventPrefix), 10, 64); err != nil {
+			if afterID, err = strconv.ParseInt(id, 10, 64); err != nil {
 				return nil, fmt.Errorf("plan non-renewal cursor: %w", err)
 			}
 		}
@@ -65,6 +72,9 @@ func NewPlanNonRenewalRunner(cfg config.NotificationsConfig, store PaymentEmailS
 		events := make([]PaymentEvent, len(notices))
 		for i, n := range notices {
 			id := planNonRenewalEventPrefix + strconv.FormatInt(n.ID, 10)
+			if n.Mode == planEndedMode {
+				id += ":ended" // its own email, also after the one that named the end of the period
+			}
 			page[id] = n
 			events[i] = PaymentEvent{EventID: id, Kind: "plan_non_renewal", AccountID: n.AccountID, Tier: n.Tier, OccurredAtUTC: n.LockedAtUTC}
 		}
@@ -75,6 +85,13 @@ func NewPlanNonRenewalRunner(cfg config.NotificationsConfig, store PaymentEmailS
 		return nil, err
 	}
 	r.name, r.poll = "plan non-renewal", planNonRenewalPoll
+	r.stoppedAt = func(ev PaymentEvent) { resumeAfter = page[ev.EventID].ID }
+	r.confirm = func(ctx context.Context, ev PaymentEvent) (bool, error) {
+		n := page[ev.EventID]
+		// The first notice above ID-1 is this one, or it is no longer listed.
+		cur, err := fetcher(ctx, n.ID-1, 1)
+		return err == nil && len(cur) == 1 && cur[0] == n, err
+	}
 	r.render = func(ev PaymentEvent) (string, string, string, string, bool) {
 		n := page[ev.EventID]
 		ended := n.Mode == planEndedMode
@@ -143,10 +160,11 @@ Malibu, about your plan. Reply to this email if you have a question.
 // RenderPlanNonRenewal returns the subject, HTML and plain-text bodies of the
 // notice for a plan (unlimited, pass or pass_plus) that ends at when, or that
 // Malibu ended at when. banned adds to the first one that the account can start
-// no new subscription; the second one always says so.
+// no new subscription; the second one always says so, and is not made without a
+// ban.
 func RenderPlanNonRenewal(tier string, when time.Time, ended, banned bool) (subject, htmlBody, textBody string, ok bool) {
 	plan := map[string]string{"unlimited": "Unlimited Plan", "pass": "Malibu Pass", "pass_plus": "Malibu Pass Plus"}[tier]
-	if plan == "" {
+	if plan == "" || (ended && !banned) {
 		return "", "", "", false
 	}
 	name, date := "Your Malibu "+strings.TrimPrefix(plan, "Malibu "), when.UTC().Format("January 2, 2006, 15:04 UTC")

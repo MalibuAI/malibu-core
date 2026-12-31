@@ -446,7 +446,7 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 	if err != nil {
 		return fmt.Errorf("%w: cancel pass subscription: %v", ErrStripeUpstream, err)
 	}
-	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), stripeSecToMs(st.CanceledAt), now)
+	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), now)
 	if err != nil {
 		return err
 	}
@@ -475,7 +475,7 @@ func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, ca
 	if err != nil {
 		return fmt.Errorf("%w: set pass cancel_at_period_end: %v", ErrStripeUpstream, err)
 	}
-	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), stripeSecToMs(st.CanceledAt), s.now().UTC())
+	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), s.now().UTC())
 	if err != nil {
 		return err
 	}
@@ -826,7 +826,7 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 		_ = s.voidOpenUnlimitedInvoices(ctx, st.ID)
 		st.Status = "canceled"
 	}
-	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), stripeSecToMs(st.CanceledAt), s.now().UTC())
+	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), s.now().UTC())
 	if err != nil {
 		return unlimitedFail(err)
 	}

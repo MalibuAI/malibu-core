@@ -421,7 +421,7 @@ func (c Config) validatePassPlan() error {
 	if err := p.Line.validate(); err != nil {
 		return err
 	}
-	if _, planned := p.Line.Sale.Start(); planned {
+	if _, planned := p.Line.Sale.Start(); planned && p.Line.Enabled {
 		for _, tier := range []string{PassTierStandard, PassTierPlus} {
 			t, _ := p.TierConfig(tier)
 			if s := p.Line.Sale.Tier(tier); s.WaitlistSeats+s.OpenSeats > t.MaxActiveSubscribers {

@@ -33,6 +33,7 @@ type PassWaitlistNotice struct {
 	MaxFriends      int    `json:"max_friends"`
 	ReferralCode    string `json:"referral_code"`
 	BuyUntilUTC     string `json:"buy_until_utc"`
+	PriceCents      int64  `json:"price_cents"` // a month, with offer, line and open
 	Reminder        bool   `json:"reminder"`
 	CreatedAtUTC    string `json:"created_at_utc"`
 }
@@ -103,6 +104,10 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 	if name == "" {
 		return "", "", "", "", false
 	}
+	if n.PriceCents < 1 && (n.Kind == "offer" || n.Kind == "line" || n.Kind == "open") {
+		return "", "", "", "", false
+	}
+	price := fmt.Sprintf("$%d.%02d a month", n.PriceCents/100, n.PriceCents%100)
 	var body string
 	invite := ""
 	if left := n.MaxFriends - n.Friends; left > 0 && n.ReferralCode != "" {
@@ -142,10 +147,11 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 			template = storage.EmailTemplatePassWaitlistConnectReminder
 			subject = "Reminder: you have no number for " + name + " yet"
 		}
-		body = fmt.Sprintf("**You are on the %s waitlist, but you do not have a number yet.** You need a number to buy a Pass. There are two ways to get one:\n\n", name) +
-			"**1. Connect GitHub.** Your GitHub account must be at least 180 days old, and its primary email must be verified and the same address as this one. Otherwise it opens a separate Malibu account.\n\n" +
-			"**2. Use pay-as-you-go.** You need $5 of past use, and a first payment at least 14 days ago.\n\n" +
-			"Get your number: " + passWaitlistBillingURL + n.Tier + "&waitlist=1\n\nYour place counts from the day you joined the waitlist.\n\n"
+		body = fmt.Sprintf("**You are on the %s waitlist, but you do not have a number yet.** You need a number to buy a Pass.\n\n", name) +
+			"**Connect GitHub to get it:** " + passWaitlistBillingURL + n.Tier + "&waitlist=1\n\n" +
+			"Your GitHub account must be at least 180 days old, and its primary email must be verified and the same address as this one. Otherwise it opens a separate Malibu account.\n\n" +
+			"Your place counts from the day you joined the waitlist.\n\n" +
+			"No GitHub account? $5 of past pay-as-you-go use also counts, if your first payment was at least 14 days ago.\n\n"
 		if n.Reminder {
 			body += "This is the last reminder we send about this.\n\n"
 		}
@@ -158,17 +164,17 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 		if n.Kind == "offer" {
 			template = storage.EmailTemplatePassWaitlistOffer
 			subject = "Your " + name + " seat is ready"
-			body = fmt.Sprintf("**A %s seat is yours until %s.** We keep it for you until then, so there is no need to hurry. After that, everyone in line can buy it.\n\nTake your seat: %s\n\n", name, until, buy)
+			body = fmt.Sprintf("**A %s seat is yours until %s.** It costs %s. If you do not take it by then, you go to the end of the line, and everyone in line can buy it.\n\nTake your seat: %s\n\n", name, until, price, buy)
 		} else {
 			template = storage.EmailTemplatePassWaitlistSale // one per sale: see open
 			subject = "Your turn: " + name + " seats are left"
-			body = fmt.Sprintf("**You can buy a %s now.** Some waitlist seats are left, and until %s only people in line can buy them. First come, first served.\n\nGet your Pass: %s\n\nIf they sell out before you buy, you keep your place for the next sale, and you can still try the open sale.\n\n", name, until, buy)
+			body = fmt.Sprintf("**You can buy a %s now for %s.** Some waitlist seats are left, and until %s only people in line can buy them. First come, first served.\n\nGet your Pass: %s\n\nIf they sell out before you buy, you keep your place for the next sale, and you can still try the open sale.\n\n", name, price, until, buy)
 		}
 		body += "Sign in with the same account you used for the waitlist.\n\n"
 	case "open":
 		template = storage.EmailTemplatePassWaitlistSale
 		subject = name + " is on open sale now"
-		body = fmt.Sprintf("**You can buy a %s now.** The open sale has started, and seats go first come, first served.\n\nGet your Pass: %s\n\nIf you do not buy now, you keep your place for the next sale.\n\n", name, passWaitlistBillingURL+n.Tier+"&seat=1")
+		body = fmt.Sprintf("**You can buy a %s now for %s.** The open sale has started, and seats go first come, first served.\n\nGet your Pass: %s\n\nIf you do not buy now, you keep your place for the next sale.\n\n", name, price, passWaitlistBillingURL+n.Tier+"&seat=1")
 	default:
 		return "", "", "", "", false
 	}

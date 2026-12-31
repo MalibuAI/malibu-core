@@ -102,6 +102,7 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 		}},
 		{"sale without seats", func(p *PassPlanConfig) { p.Line.Sale.StartsAt = "2027-01-21T15:00:00Z" }},
 		{"sale larger than the tier", func(p *PassPlanConfig) {
+			p.Line.Enabled = true
 			p.Line.Sale.StartsAt, p.Line.Sale.Pass = "2027-01-21T15:00:00Z", PassSaleSeats{WaitlistSeats: 15, OpenSeats: 6}
 		}},
 		{"scorer interval too low", func(p *PassPlanConfig) { p.AbusePacing.ScorerIntervalSeconds = 10 }},
@@ -137,7 +138,11 @@ func TestPassSaleConfig(t *testing.T) {
 	}
 	p.Line.Sale.StartsAt = "2027-01-21T16:00:00+01:00"
 	p.Line.Sale.Pass, p.Line.Sale.PassPlus.OpenSeats = PassSaleSeats{WaitlistSeats: 70, OpenSeats: 30}, 5
-	p.Tiers.Pass.MaxActiveSubscribers = 100
+	// The size matters only while the line is on.
+	if err := (Config{PassPlan: p}).validatePassPlan(); err != nil {
+		t.Fatal(err)
+	}
+	p.Line.Enabled, p.Tiers.Pass.MaxActiveSubscribers = true, 100
 	if err := (Config{PassPlan: p}).validatePassPlan(); err != nil {
 		t.Fatal(err)
 	}

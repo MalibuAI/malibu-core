@@ -476,17 +476,30 @@ func (s *Server) RunPassWaitlistNotifier(ctx context.Context) {
 const (
 	passWaitlistCheckDelay = time.Minute
 	passWaitlistCheckEvery = 6 * time.Hour
+	passWaitlistCheckRetry = 10 * time.Minute
 	passWaitlistCheckPause = 200 * time.Millisecond
 )
 
 // runPassWaitlistChecks looks again at everyone who waits without a number: a
 // GitHub account gets older, and pay-as-you-go use grows.
 func (s *Server) runPassWaitlistChecks(ctx context.Context) {
-	for wait := passWaitlistCheckDelay; sleepContext(ctx, wait); wait = passWaitlistCheckEvery {
-		if n, err := s.checkPassWaitlistAll(ctx, passWaitlistCheckPause); err != nil && ctx.Err() == nil {
+	wait := passWaitlistCheckDelay
+	for sleepContext(ctx, wait) {
+		n, err := s.checkPassWaitlistAll(ctx, passWaitlistCheckPause)
+		if err != nil && ctx.Err() == nil {
 			slog.Warn("pass waitlist: checks stopped", "checked", n, "error", err)
 		}
+		wait = passWaitlistCheckWait(n, err)
 	}
+}
+
+// passWaitlistCheckWait tries again soon when the round did not finish, or when
+// it found nobody, as while the line is off.
+func passWaitlistCheckWait(checked int, err error) time.Duration {
+	if err != nil || checked == 0 {
+		return passWaitlistCheckRetry
+	}
+	return passWaitlistCheckEvery
 }
 
 func (s *Server) checkPassWaitlistAll(ctx context.Context, pause time.Duration) (int, error) {
@@ -498,7 +511,10 @@ func (s *Server) checkPassWaitlistAll(ctx context.Context, pause time.Duration) 
 			return n, err
 		}
 		for _, p := range page {
-			if s.notificationsPaused() || !sleepContext(ctx, pause) {
+			if s.notificationsPaused() {
+				return n, errors.New("service paused")
+			}
+			if !sleepContext(ctx, pause) {
 				return n, ctx.Err()
 			}
 			s.checkPassWaitlist(ctx, p.AccountID)

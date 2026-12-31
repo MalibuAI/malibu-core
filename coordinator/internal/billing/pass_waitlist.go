@@ -52,8 +52,7 @@ const (
 	passWaitlistNoticeAge   = 3 * 24 * time.Hour
 	maxPassWaitlistNotices  = 500
 	passWaitlistNoticeTiers = 2
-	// maxPassWaitlistWelcomes bounds the welcome emails in the notice window, so
-	// that the gateway, which reads 5,000 notices at a time, sees all of them.
+	// maxPassWaitlistWelcomes bounds the welcome emails in the notice window.
 	maxPassWaitlistWelcomes = 4000
 )
 
@@ -197,6 +196,8 @@ type PassWaitlistNotice struct {
 	ReferralCode    string `json:"referral_code"`
 	// BuyUntilUTC is the end of a guaranteed seat, or of the line's turn.
 	BuyUntilUTC string `json:"buy_until_utc,omitempty"`
+	// PriceCents is the monthly price, in notices about a seat to buy.
+	PriceCents int64 `json:"price_cents,omitempty"`
 	// Reminder marks the second connect email.
 	Reminder     bool   `json:"reminder,omitempty"`
 	CreatedAtUTC string `json:"created_at_utc"`
@@ -818,6 +819,10 @@ func (s *Store) ListPassWaitlistNotices(ctx context.Context, sale bool, afterID 
 		n.CreatedAtUTC = passUTC(createdMs)
 		if n.Kind == passWaitlistNoticeSale {
 			n.Kind, endsMs = says[n.Tier], until[n.Tier]
+		}
+		if sale {
+			tierCfg, _ := cfg.TierConfig(n.Tier)
+			n.PriceCents = tierCfg.PriceCents
 		}
 		if endsMs > 0 {
 			n.BuyUntilUTC = passUTC(endsMs)

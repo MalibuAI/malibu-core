@@ -659,7 +659,7 @@ func TestPassWaitlistNotices(t *testing.T) {
 
 	planSale(s, 2, 1, start)
 	runLine(t, s, start)
-	if got = list(true, start); len(got) != 1 || len(got["offer"]) != 2 || got["offer"][0].BuyUntilUTC != start.Add(24*time.Hour).Format(time.RFC3339) {
+	if got = list(true, start); len(got) != 1 || len(got["offer"]) != 2 || got["offer"][0].PriceCents != cfg.Tiers.Pass.PriceCents || got["offer"][0].BuyUntilUTC != start.Add(24*time.Hour).Format(time.RFC3339) {
 		t.Fatalf("%+v", got)
 	}
 	second := start.Add(24 * time.Hour)

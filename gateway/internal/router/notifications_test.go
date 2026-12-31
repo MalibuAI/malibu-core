@@ -460,12 +460,12 @@ func TestFetchPassWaitlistNotices(t *testing.T) {
 	var gotURL string
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		gotURL = r.URL.RequestURI()
-		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","notices":[{"id":7,"account_id":"acct_1","kind":"friend","tier":"pass","position":54,"friends":1,"places_per_friend":10,"max_friends":5,"buy_until_utc":"2027-01-03T09:00:00Z","reminder":true,"referral_code":"abc","created_at_utc":"2027-01-02T09:00:00Z"}]}`), nil
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","notices":[{"id":7,"account_id":"acct_1","kind":"friend","tier":"pass","position":54,"friends":1,"places_per_friend":10,"max_friends":5,"buy_until_utc":"2027-01-03T09:00:00Z","price_cents":499,"reminder":true,"referral_code":"abc","created_at_utc":"2027-01-02T09:00:00Z"}]}`), nil
 	})}
 	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
 	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
 	got, err := s.passWaitlistNoticesFetcher("sale")(context.Background(), 3, 100)
-	want := notifications.PassWaitlistNotice{ID: 7, AccountID: "acct_1", Kind: "friend", Tier: "pass", Position: 54, Friends: 1, PlacesPerFriend: 10, MaxFriends: 5, BuyUntilUTC: "2027-01-03T09:00:00Z", Reminder: true, ReferralCode: "abc", CreatedAtUTC: "2027-01-02T09:00:00Z"}
+	want := notifications.PassWaitlistNotice{ID: 7, AccountID: "acct_1", Kind: "friend", Tier: "pass", Position: 54, Friends: 1, PlacesPerFriend: 10, MaxFriends: 5, BuyUntilUTC: "2027-01-03T09:00:00Z", PriceCents: 499, Reminder: true, ReferralCode: "abc", CreatedAtUTC: "2027-01-02T09:00:00Z"}
 	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-waitlist-notices?after_id=3&kind=sale&limit=100" {
 		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
 	}
@@ -491,5 +491,11 @@ func TestCheckPassWaitlistAllReadsEveryPage(t *testing.T) {
 	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
 	if n, err := s.checkPassWaitlistAll(context.Background(), 0); err != nil || n != 100 || strings.Join(asked, " ") != "check:0 check:100" && strings.Join(asked, " ") != "check: check:100" {
 		t.Fatalf("%d %v %v", n, asked, err)
+	}
+}
+
+func TestPassWaitlistCheckWait(t *testing.T) {
+	if passWaitlistCheckWait(5, nil) != passWaitlistCheckEvery || passWaitlistCheckWait(0, nil) != passWaitlistCheckRetry || passWaitlistCheckWait(5, context.Canceled) != passWaitlistCheckRetry {
+		t.Fatal("wrong wait between two rounds")
 	}
 }

@@ -739,7 +739,7 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 			errors.Is(err, billing.ErrPassSoldOut) || errors.Is(err, billing.ErrPassInvoiceAmount) ||
 			errors.Is(err, billing.ErrPassInviteInvalid) || errors.Is(err, billing.ErrPassAlreadyActive) ||
 			errors.Is(err, billing.ErrPassSubscriptionExpired) || errors.Is(err, billing.ErrPlanInvalidInput) {
-			return s.rejectPassInvoice(ctx, ps, eventID, err.Error(), in, st, !inv.chargeReversed(), !refused)
+			return s.rejectPassInvoice(ctx, ps, eventID, err.Error(), in, st, !inv.chargeReversed(), !refused && !errors.Is(err, billing.ErrPassSoldOut))
 		}
 		return unlimitedFail(err)
 	}

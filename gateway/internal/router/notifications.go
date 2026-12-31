@@ -460,12 +460,12 @@ func (s *Server) RunPassWaitlistNotifier(ctx context.Context) {
 	if !cfg.Enabled || cfg.PassWaitlistDisabled {
 		return
 	}
-	// A held seat is urgent, so its emails do not wait behind the others.
+	// A seat to buy is urgent, so its emails do not wait behind the others.
 	var wg sync.WaitGroup
-	for _, kind := range []string{"offer", "other"} {
+	for _, kind := range []string{"sale", "other"} {
 		wg.Go(func() {
 			s.runTransactionalMail(ctx, "pass waitlist "+kind, func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
-				return notifications.NewPassWaitlistRunner(cfg, store, sender, s.passWaitlistNoticesFetcher(kind), lookup, s.notificationsPaused)
+				return notifications.NewPassWaitlistRunner(cfg, store, sender, s.passWaitlistNoticesFetcher(kind), s.checkPassWaitlist, lookup, s.notificationsPaused)
 			})
 		})
 	}

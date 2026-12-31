@@ -11,7 +11,7 @@ import (
 )
 
 func TestRenderPassWaitlist(t *testing.T) {
-	base := PassWaitlistNotice{ID: 1, AccountID: "a", Tier: "pass", Position: 64, PlacesPerFriend: 10, MaxFriends: 5, OfferHours: 48, ReferralCode: "abc12"}
+	base := PassWaitlistNotice{ID: 1, AccountID: "a", Tier: "pass", Position: 64, PlacesPerFriend: 10, MaxFriends: 5, ReferralCode: "abc12"}
 	for _, tc := range []struct {
 		name, template, subject string
 		edit                    func(*PassWaitlistNotice)
@@ -26,8 +26,17 @@ func TestRenderPassWaitlist(t *testing.T) {
 		{"no code", storage.EmailTemplatePassWaitlistJoined, "You are number 64 for Malibu Pass", func(n *PassWaitlistNotice) { n.Kind, n.ReferralCode = "joined", "" },
 			nil, []string{"?ref="}},
 		{"offer", storage.EmailTemplatePassWaitlistOffer, "Your Malibu Pass Plus seat is ready", func(n *PassWaitlistNotice) {
-			n.Kind, n.Tier, n.OfferExpiresAtUTC = "offer", "pass_plus", "2027-01-04T10:00:00Z"
+			n.Kind, n.Tier, n.BuyUntilUTC = "offer", "pass_plus", "2027-01-04T10:00:00Z"
 		}, []string{"until January 4, 10:00 UTC", "https://malibu.tech/console/balance/?plan=pass_plus&seat=1"}, []string{"?ref="}},
+		{"line", storage.EmailTemplatePassWaitlistLine, "Your turn: Malibu Pass seats are left", func(n *PassWaitlistNotice) {
+			n.Kind, n.BuyUntilUTC = "line", "2027-01-05T10:00:00Z"
+		}, []string{"until January 5, 10:00 UTC only people in line", "you keep your place"}, []string{"?ref="}},
+		{"open", storage.EmailTemplatePassWaitlistOpen, "Malibu Pass is on open sale now", func(n *PassWaitlistNotice) { n.Kind = "open" },
+			[]string{"first come, first served", "https://malibu.tech/console/balance/?plan=pass&seat=1"}, []string{"?ref="}},
+		{"connect", storage.EmailTemplatePassWaitlistConnect, "Connect GitHub to get your number for Malibu Pass", func(n *PassWaitlistNotice) { n.Kind, n.Position = "connect", 0 },
+			[]string{"180 days", "$5 of past use", "14 days ago", "same address as this one", "&waitlist=1"}, []string{"?ref=", "last reminder"}},
+		{"reminder", storage.EmailTemplatePassWaitlistConnectReminder, "Reminder: you have no number for Malibu Pass yet", func(n *PassWaitlistNotice) { n.Kind, n.Position, n.Reminder = "connect", 0, true },
+			[]string{"last reminder"}, nil},
 	} {
 		n := base
 		tc.edit(&n)
@@ -46,7 +55,7 @@ func TestRenderPassWaitlist(t *testing.T) {
 			}
 		}
 	}
-	for _, bad := range []PassWaitlistNotice{{Kind: "joined", Tier: "pass"}, {Kind: "offer", Tier: "pass"}, {Kind: "x", Tier: "pass"}, {Kind: "joined", Tier: "unlimited", Position: 1}} {
+	for _, bad := range []PassWaitlistNotice{{Kind: "joined", Tier: "pass"}, {Kind: "offer", Tier: "pass"}, {Kind: "line", Tier: "pass"}, {Kind: "x", Tier: "pass"}, {Kind: "joined", Tier: "unlimited", Position: 1}} {
 		if _, _, _, _, ok := RenderPassWaitlist(bad); ok {
 			t.Errorf("rendered %+v", bad)
 		}
@@ -59,10 +68,19 @@ func TestPassWaitlistRunner(t *testing.T) {
 	const at = "2026-11-03T01:00:00Z"
 	notices := []PassWaitlistNotice{
 		{ID: 1, AccountID: "acct_ok", Kind: "joined", Tier: "pass", Position: 3, CreatedAtUTC: at},
-		{ID: 2, AccountID: "acct_ok", Kind: "offer", Tier: "pass", OfferExpiresAtUTC: "2026-11-05T01:00:00Z", CreatedAtUTC: at},
+		{ID: 2, AccountID: "acct_ok", Kind: "offer", Tier: "pass", BuyUntilUTC: "2026-11-05T01:00:00Z", CreatedAtUTC: at},
+		{ID: 3, AccountID: "acct_known", Kind: "connect", Tier: "pass", CreatedAtUTC: at},
+		{ID: 4, AccountID: "acct_unknown", Kind: "connect", Tier: "pass", CreatedAtUTC: at},
+		{ID: 5, AccountID: "acct_nogh", Kind: "connect", Tier: "pass", CreatedAtUTC: at},
+	}
+	checked := map[string]bool{}
+	// acct_known turns out to have a good GitHub account, so its notice goes.
+	check := func(_ context.Context, acct string) bool {
+		checked[acct] = true
+		return acct != "acct_unknown"
 	}
 	fetch := func(_ context.Context, afterID int64, limit int) ([]PassWaitlistNotice, error) {
-		if limit == 1 && afterID == 1 { // taken between the page and the send
+		if limit == 1 && (afterID == 1 || (afterID == 2 && checked["acct_known"])) { // gone between the page and the send
 			return nil, nil
 		}
 		page := notices[min(int(afterID), len(notices)):]
@@ -72,12 +90,12 @@ func TestPassWaitlistRunner(t *testing.T) {
 		return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
 	}
 	st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
-	r, err := NewPassWaitlistRunner(cfg, st, snd, fetch, lookup, nil)
+	r, err := NewPassWaitlistRunner(cfg, st, snd, fetch, check, lookup, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.SetClock(func() time.Time { return time.Date(2026, 11, 3, 2, 0, 0, 0, time.UTC) }, func(context.Context, time.Duration) error { return nil })
-	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 1 || res.NoLongerEligible != 1 || len(snd.msgs) != 1 {
+	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 2 || res.NoLongerEligible != 3 || len(snd.msgs) != 2 || len(checked) != 3 {
 		t.Fatalf("run %+v %v", res, err)
 	}
 	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 0 {

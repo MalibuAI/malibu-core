@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -29,16 +30,45 @@ type PassPlanConfig struct {
 }
 
 // PassWaitlistLineConfig governs the Pass waitlist as a line: friends who join
-// through someone's link move that person up, and free seats are held for the
-// people in the line instead of being sold to anyone.
+// through someone's link move that person up, and free seats are sold in sales in
+// which the front of the line goes first. Outside a sale nothing is sold.
 type PassWaitlistLineConfig struct {
-	Enabled bool `yaml:"enabled"`
-	// OffersEnabled hands out the free seats. While it is off the line only
-	// forms, and free seats stay empty.
-	OffersEnabled   bool `yaml:"offers_enabled"`
-	PlacesPerFriend int  `yaml:"places_per_friend"`
-	MaxFriends      int  `yaml:"max_friends"`
-	OfferHours      int  `yaml:"offer_hours"`
+	Enabled         bool           `yaml:"enabled"`
+	PlacesPerFriend int            `yaml:"places_per_friend"`
+	MaxFriends      int            `yaml:"max_friends"`
+	Sale            PassSaleConfig `yaml:"sale"`
+}
+
+// PassSaleConfig plans one sale. StartsAt also names it: a new time is a new
+// sale, and an empty one ends the current sale.
+type PassSaleConfig struct {
+	StartsAt string `yaml:"starts_at"` // RFC 3339
+	// GuaranteedHours is how long the first numbers have a seat kept for them;
+	// in the LineHours after that the whole line may buy the seats that are left.
+	GuaranteedHours int           `yaml:"guaranteed_hours"`
+	LineHours       int           `yaml:"line_hours"`
+	Pass            PassSaleSeats `yaml:"pass"`
+	PassPlus        PassSaleSeats `yaml:"pass_plus"`
+}
+
+// PassSaleSeats splits a tier's seats in a sale. With both zero it is not sold.
+type PassSaleSeats struct {
+	WaitlistSeats int `yaml:"waitlist_seats"`
+	OpenSeats     int `yaml:"open_seats"`
+}
+
+// Start returns when the sale starts, and false when none is planned.
+func (c PassSaleConfig) Start() (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(c.StartsAt))
+	return t.UTC(), err == nil
+}
+
+// Tier returns the seats of tier in the sale.
+func (c PassSaleConfig) Tier(tier string) PassSaleSeats {
+	if tier == "pass_plus" {
+		return c.PassPlus
+	}
+	return c.Pass
 }
 
 func (l PassWaitlistLineConfig) validate() error {
@@ -48,11 +78,25 @@ func (l PassWaitlistLineConfig) validate() error {
 	}{
 		{"places_per_friend", l.PlacesPerFriend, 1, 1000},
 		{"max_friends", l.MaxFriends, 1, 100},
-		{"offer_hours", l.OfferHours, 1, 168},
+		{"sale.guaranteed_hours", l.Sale.GuaranteedHours, 1, 168},
+		{"sale.line_hours", l.Sale.LineHours, 1, 168},
+		{"sale.pass.waitlist_seats", l.Sale.Pass.WaitlistSeats, 0, 100_000},
+		{"sale.pass.open_seats", l.Sale.Pass.OpenSeats, 0, 100_000},
+		{"sale.pass_plus.waitlist_seats", l.Sale.PassPlus.WaitlistSeats, 0, 100_000},
+		{"sale.pass_plus.open_seats", l.Sale.PassPlus.OpenSeats, 0, 100_000},
 	} {
 		if f.v < f.min || f.v > f.mx {
 			return fmt.Errorf("pass_plan.waitlist_line.%s must be in [%d, %d]", f.name, f.min, f.mx)
 		}
+	}
+	if strings.TrimSpace(l.Sale.StartsAt) == "" {
+		return nil
+	}
+	if _, ok := l.Sale.Start(); !ok {
+		return fmt.Errorf("pass_plan.waitlist_line.sale.starts_at must be an RFC 3339 time")
+	}
+	if l.Sale.Pass.WaitlistSeats+l.Sale.Pass.OpenSeats+l.Sale.PassPlus.WaitlistSeats+l.Sale.PassPlus.OpenSeats == 0 {
+		return fmt.Errorf("pass_plan.waitlist_line.sale needs seats when starts_at is set")
 	}
 	return nil
 }
@@ -287,7 +331,7 @@ func DefaultPassPlanConfig() PassPlanConfig {
 			AutoNonRenewOnDeep:      true,
 			Nonstop:                 PassNonstopConfig{Mode: PassNonstopOff},
 		},
-		Line: PassWaitlistLineConfig{PlacesPerFriend: 10, MaxFriends: 5, OfferHours: 48},
+		Line: PassWaitlistLineConfig{PlacesPerFriend: 10, MaxFriends: 5, Sale: PassSaleConfig{GuaranteedHours: 24, LineHours: 24}},
 	}
 }
 

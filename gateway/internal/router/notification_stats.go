@@ -37,6 +37,10 @@ var (
 		storage.EmailTemplatePassWaitlistJoined,
 		storage.EmailTemplatePassWaitlistFriend,
 		storage.EmailTemplatePassWaitlistOffer,
+		storage.EmailTemplatePassWaitlistConnect,
+		storage.EmailTemplatePassWaitlistConnectReminder,
+		storage.EmailTemplatePassWaitlistLine,
+		storage.EmailTemplatePassWaitlistOpen,
 	}
 	notificationStatsStatuses = []string{storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped}
 )

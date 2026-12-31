@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,37 +14,33 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
-// The Pass waitlist as a line (SPEC-005 §2.1m). People wait in joining order. A
-// new friend who joins through someone's referral link moves that person up. Free
-// seats are held for people in the line, for a limited time each, and are not
-// sold to anyone else while somebody waits.
+// The Pass waitlist as a line (SPEC-005 §2.1m). People who may buy a Pass wait in
+// joining order; the others keep their joining date and have no number yet. A new
+// friend who joins through someone's referral link moves that person up. Seats are
+// sold in sales (pass_sale.go), in which the front of the line goes first.
 
 const (
 	PassLineWaiting = "waiting"
 	PassLineOffered = "offered"
 	PassLineBought  = "bought"
-	PassLineMissed  = "missed"
 
-	passLaneFront = "front" // a friend pays for Unlimited
-	passLaneOrder = "order" // joining order
-	passLaneMoved = "moved" // order after the moves
+	PassWaitlistNoticeJoined  = "joined"  // has a number
+	PassWaitlistNoticeConnect = "connect" // has none until it adds GitHub
+	PassWaitlistNoticeFriend  = "friend"
+	PassWaitlistNoticeOffer   = "offer" // a guaranteed seat
+	PassWaitlistNoticeLine    = "line"  // the whole line may buy now
+	PassWaitlistNoticeOpen    = "open"  // everyone may buy now
 
-	PassWaitlistNoticeJoined = "joined"
-	PassWaitlistNoticeFriend = "friend"
-	PassWaitlistNoticeOffer  = "offer"
+	// passConnectReminderAfter is when an account without a number is told a
+	// second and last time.
+	passConnectReminderAfter = 3 * 24 * time.Hour
+	passConnectReminderRef   = "reminder"
 
-	// passOfferGrace keeps the seat after the offer ends, so that a card page
-	// opened in the last minute can still be paid.
-	passOfferGrace = 45 * time.Minute
 	// passFriendNewWithin is how long after its creation an account may be
 	// attributed and still be a new friend. It happens in the first sign-in.
 	passFriendNewWithin = 24 * time.Hour
 	// passFriendMinPaidCredits separates a paid Unlimited period from the $1 trial.
 	passFriendMinPaidCredits = 10_000_000
-
-	// passRenewalGrace keeps the seat of a Pass that should renew until its
-	// renewal is recorded, also when that takes long.
-	passRenewalGrace = 72 * time.Hour
 
 	passLineCacheTTL        = 10 * time.Second
 	passLineMaxRows         = 50_000
@@ -65,23 +62,42 @@ CREATE TABLE IF NOT EXISTS pass_waitlist_friends (
     CHECK(friend_account_id <> account_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pass_waitlist_friends_account ON pass_waitlist_friends(account_id);
+CREATE TABLE IF NOT EXISTS pass_sales (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tier TEXT NOT NULL CHECK(tier IN ('pass','pass_plus')),
+    starts_at_ms INTEGER NOT NULL,
+    seats INTEGER NOT NULL CHECK(seats > 0),
+    line_seats INTEGER NOT NULL CHECK(line_seats BETWEEN 0 AND seats),
+    opened_at_ms INTEGER NOT NULL,
+    guaranteed_until_ms INTEGER NOT NULL,
+    line_until_ms INTEGER NOT NULL,
+    UNIQUE(tier, starts_at_ms)
+);
+CREATE TABLE IF NOT EXISTS pass_sale_purchases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sale_id INTEGER NOT NULL,
+    account_id TEXT NOT NULL,
+    lane TEXT NOT NULL CHECK(lane IN ('line','open','invite')),
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pass_sale_purchases_sale ON pass_sale_purchases(sale_id, lane);
 CREATE TABLE IF NOT EXISTS pass_waitlist_offers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
     tier TEXT NOT NULL CHECK(tier IN ('pass','pass_plus')),
-    lane TEXT NOT NULL CHECK(lane IN ('front','order','moved')),
+    sale_id INTEGER NOT NULL,
     offered_at_ms INTEGER NOT NULL,
     expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms > offered_at_ms),
     result TEXT NOT NULL DEFAULT '' CHECK(result IN ('','bought','missed','withdrawn')),
     closed_at_ms INTEGER NOT NULL DEFAULT 0
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pass_waitlist_offers_open ON pass_waitlist_offers(account_id) WHERE result = '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pass_waitlist_offers_open ON pass_waitlist_offers(account_id, tier) WHERE result = '';
 CREATE INDEX IF NOT EXISTS idx_pass_waitlist_offers_tier ON pass_waitlist_offers(tier, result, expires_at_ms);
-CREATE INDEX IF NOT EXISTS idx_pass_waitlist_offers_lane ON pass_waitlist_offers(tier, lane);
+CREATE INDEX IF NOT EXISTS idx_pass_waitlist_offers_sale ON pass_waitlist_offers(sale_id, result);
 CREATE TABLE IF NOT EXISTS pass_waitlist_notices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('joined','friend','offer')),
+    kind TEXT NOT NULL CHECK(kind IN ('joined','connect','friend','offer','line','open')),
     ref TEXT NOT NULL,
     tier TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
@@ -92,11 +108,9 @@ CREATE INDEX IF NOT EXISTS idx_pass_waitlist_notices_kind ON pass_waitlist_notic
 
 func (s *Store) ensurePassWaitlistTables(ctx context.Context) error {
 	for _, col := range []struct{ name, ddl string }{
-		{"state", `ALTER TABLE pass_waitlist ADD COLUMN state TEXT NOT NULL DEFAULT 'waiting' CHECK(state IN ('waiting','offered','bought','missed'))`},
+		{"state", `ALTER TABLE pass_waitlist ADD COLUMN state TEXT NOT NULL DEFAULT 'waiting' CHECK(state IN ('waiting','offered','bought'))`},
 		// eligible: 1 may buy a Pass, 0 may not yet, -1 not checked yet.
 		{"eligible", `ALTER TABLE pass_waitlist ADD COLUMN eligible INTEGER NOT NULL DEFAULT -1 CHECK(eligible IN (-1,0,1))`},
-		// blocked: 1 while the job cannot offer a seat, for example because of a ban.
-		{"blocked", `ALTER TABLE pass_waitlist ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0 CHECK(blocked IN (0,1))`},
 		// Friends move a person up for one seat: only those after this time count.
 		{"friends_from_ms", `ALTER TABLE pass_waitlist ADD COLUMN friends_from_ms INTEGER NOT NULL DEFAULT 0`},
 	} {
@@ -130,10 +144,14 @@ type PassWaitlistFacts struct {
 type PassWaitlistTierStatus struct {
 	Tier  string `json:"tier"`
 	State string `json:"state"`
-	// Position counts from 1; 0 means not in the line now.
-	Position          int    `json:"position"`
-	Waiting           int    `json:"waiting"`
-	OfferExpiresAtUTC string `json:"offer_expires_at_utc,omitempty"`
+	// Position counts from 1; 0 means that the account has no number now.
+	Position int `json:"position"`
+	Waiting  int `json:"waiting"`
+	// CanBuy means that a card page opens for this account now, until BuyUntilUTC
+	// if that is set. Guaranteed means that the seat is kept until then.
+	CanBuy      bool   `json:"can_buy"`
+	Guaranteed  bool   `json:"guaranteed"`
+	BuyUntilUTC string `json:"buy_until_utc,omitempty"`
 }
 
 // PassWaitlistStatus is an account's view of the Pass waitlist.
@@ -141,7 +159,6 @@ type PassWaitlistStatus struct {
 	LineEnabled     bool                     `json:"line_enabled"`
 	PlacesPerFriend int                      `json:"places_per_friend"`
 	MaxFriends      int                      `json:"max_friends"`
-	OfferHours      int                      `json:"offer_hours"`
 	Friends         int                      `json:"friends"`
 	Front           bool                     `json:"front"`
 	Eligible        *bool                    `json:"eligible,omitempty"`
@@ -151,38 +168,45 @@ type PassWaitlistStatus struct {
 
 // PassWaitlistNotice is one email about the waitlist.
 type PassWaitlistNotice struct {
-	ID                int64  `json:"id"`
-	AccountID         string `json:"account_id"`
-	Kind              string `json:"kind"`
-	Tier              string `json:"tier"`
-	Position          int    `json:"position"`
-	Friends           int    `json:"friends"`
-	PlacesPerFriend   int    `json:"places_per_friend"`
-	MaxFriends        int    `json:"max_friends"`
-	OfferHours        int    `json:"offer_hours"`
-	ReferralCode      string `json:"referral_code"`
-	OfferExpiresAtUTC string `json:"offer_expires_at_utc,omitempty"`
-	CreatedAtUTC      string `json:"created_at_utc"`
+	ID              int64  `json:"id"`
+	AccountID       string `json:"account_id"`
+	Kind            string `json:"kind"`
+	Tier            string `json:"tier"`
+	Position        int    `json:"position"`
+	Friends         int    `json:"friends"`
+	PlacesPerFriend int    `json:"places_per_friend"`
+	MaxFriends      int    `json:"max_friends"`
+	ReferralCode    string `json:"referral_code"`
+	// BuyUntilUTC is the end of a guaranteed seat, or of the line's turn.
+	BuyUntilUTC string `json:"buy_until_utc,omitempty"`
+	// Reminder marks the second connect email.
+	Reminder     bool   `json:"reminder,omitempty"`
+	CreatedAtUTC string `json:"created_at_utc"`
 }
 
 // PassWaitlistRun reports one run of the waitlist job.
 type PassWaitlistRun struct {
-	Welcomed int
-	Missed   int
-	Offers   []PassWaitlistOffer
+	Queued int // emails
+	Missed int
+	Sales  []PassSaleOpened
+	Offers []PassWaitlistOffer
+}
+
+// PassSaleOpened is a sale that has just begun.
+type PassSaleOpened struct {
+	Tier      string
+	Seats     int
+	LineSeats int
 }
 
 // PassWaitlistOffer is a seat held for one account.
 type PassWaitlistOffer struct {
 	AccountID string
 	Tier      string
-	Lane      string
 }
 
 type passLineEntry struct {
 	accountID string
-	eligible  int
-	blocked   bool
 	friends   int
 	front     bool
 	base      int // 1-based joining order among the people who wait now
@@ -207,10 +231,15 @@ func (c *passLineCache) drop() {
 	c.lines = nil
 }
 
-// passLineSQL lists who waits for a tier, in joining order. Someone who has a
-// Pass cannot buy another one, so they are not in the line.
+// passNoPassSQL is true for a waitlist row w whose account has no Pass at ?3, and
+// none whose renewal may still be recorded: it cannot buy another one.
+const passNoPassSQL = `NOT EXISTS (SELECT 1 FROM pass_subscriptions p
+                    WHERE p.account_id = w.account_id AND p.status IN (` + passLiveStatusSQL + `)
+                      AND (p.current_period_end_ms > ?3 OR (p.cancel_at_period_end = 0 AND p.current_period_end_ms > ?3 - ` + passRenewalGraceMsSQL + `)))`
+
+// passLineSQL lists who has a number for a tier, in joining order.
 const passLineSQL = `
-SELECT w.account_id, w.eligible, w.blocked,
+SELECT w.account_id,
        (SELECT COUNT(*) FROM pass_waitlist_friends f WHERE f.account_id = w.account_id AND f.created_at_ms > w.friends_from_ms),
        EXISTS(SELECT 1 FROM affiliate_attributions a
                 JOIN plan_fee_charges c ON c.account_id = a.referred_account_id
@@ -219,21 +248,10 @@ SELECT w.account_id, w.eligible, w.blocked,
                  AND (w.friends_from_ms = 0 OR a.attributed_at_utc > strftime('%Y-%m-%dT%H:%M:%fZ', w.friends_from_ms / 1000.0, 'unixepoch'))
                  AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id))
   FROM pass_waitlist w
- WHERE w.tier = ?1 AND w.state = 'waiting'
-   AND NOT EXISTS (SELECT 1 FROM pass_subscriptions p
-                    WHERE p.account_id = w.account_id AND p.status IN (` + passLiveStatusSQL + `) AND p.current_period_end_ms > ?3)
+ WHERE w.tier = ?1 AND w.state = 'waiting' AND w.eligible = 1
+   AND ` + passNoPassSQL + `
  ORDER BY w.created_at_utc, w.id
  LIMIT ?4`
-
-const passHeldSeatsSQL = `SELECT COUNT(*) FROM pass_waitlist_offers WHERE tier = ? AND result = '' AND expires_at_ms > ?`
-
-const passAnyoneWaitsSQL = `
-SELECT EXISTS(SELECT 1 FROM pass_waitlist w
- WHERE w.tier = ?1 AND w.state = 'waiting' AND w.eligible <> 0 AND w.blocked = 0
-   AND NOT EXISTS (SELECT 1 FROM pass_subscriptions p
-                    WHERE p.account_id = w.account_id AND p.status IN (` + passLiveStatusSQL + `) AND p.current_period_end_ms > ?2))`
-
-const passOpenOfferSQL = `SELECT id, tier, expires_at_ms FROM pass_waitlist_offers WHERE account_id = ? AND result = ''`
 
 // orderPassLine sorts entries that are in joining order into the line people
 // see: first those whose friend pays for Unlimited, then by joining place less
@@ -263,7 +281,7 @@ func passLineQ(ctx context.Context, q allowanceDB, tier string, nowMs int64) ([]
 	var out []passLineEntry
 	for rows.Next() {
 		e := passLineEntry{base: len(out) + 1}
-		if err := rows.Scan(&e.accountID, &e.eligible, &e.blocked, &e.friends, &e.front); err != nil {
+		if err := rows.Scan(&e.accountID, &e.friends, &e.front); err != nil {
 			return nil, fmt.Errorf("pass waitlist: scan line: %w", err)
 		}
 		out = append(out, e)
@@ -321,84 +339,8 @@ func (c *passLineCache) put(tier string, line passCachedLine) {
 	c.lines[tier] = line
 }
 
-func passHeldSeatsQ(ctx context.Context, q allowanceDB, tier string, nowMs int64) (int, error) {
-	var n int
-	if err := q.QueryRowContext(ctx, passHeldSeatsSQL, tier, nowMs-passOfferGrace.Milliseconds()).Scan(&n); err != nil {
-		return 0, fmt.Errorf("pass waitlist: held seats: %w", err)
-	}
-	return n, nil
-}
-
-// passOfferQ returns when the account's open offer for tier ends, or 0.
-func passOfferQ(ctx context.Context, q allowanceDB, accountID, tier string) (int64, error) {
-	var id, expiresMs int64
-	var offered string
-	err := q.QueryRowContext(ctx, passOpenOfferSQL, accountID).Scan(&id, &offered, &expiresMs)
-	if unlimNoRows(err) || (err == nil && offered != tier) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("pass waitlist: offer lookup: %w", err)
-	}
-	return expiresMs, nil
-}
-
-// passSeatFreeQ is nil when the account may take a seat of tier now, with n
-// seats already taken. A held seat is only for the account it is held for. With
-// openPage, which is before the card page opens, an offer must still run and
-// nobody passes the line; at the payment the grace applies.
-func passSeatFreeQ(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig, accountID, tier string, n, seats int, openPage, invited bool, nowMs int64) error {
-	if n >= seats {
-		return ErrPassSoldOut
-	}
-	if !cfg.Line.Enabled {
-		return nil
-	}
-	ends, err := passOfferQ(ctx, q, accountID, tier)
-	if err != nil {
-		return err
-	}
-	if !openPage {
-		ends += passOfferGrace.Milliseconds()
-	}
-	if ends > nowMs {
-		return nil
-	}
-	free, err := passFreeSeatsQ(ctx, q, tier, seats, nowMs)
-	if err != nil {
-		return err
-	}
-	if free <= 0 {
-		return ErrPassSoldOut
-	}
-	if openPage && !invited {
-		waits, err := hasRow(ctx, q, "pass waitlist", passAnyoneWaitsSQL, tier, nowMs)
-		if err != nil {
-			return err
-		}
-		if waits {
-			return ErrPassSoldOut
-		}
-	}
-	return nil
-}
-
-// passBoughtTx ends the account's wait after it bought a Pass.
-func passBoughtTx(ctx context.Context, conn *sql.Conn, accountID, tier string, nowMs int64) error {
-	if _, err := conn.ExecContext(ctx, `
-UPDATE pass_waitlist_offers SET result = CASE WHEN tier = ? THEN 'bought' ELSE 'withdrawn' END, closed_at_ms = ?
- WHERE account_id = ? AND result = ''`, tier, nowMs, accountID); err != nil {
-		return fmt.Errorf("pass waitlist: close offer: %w", err)
-	}
-	if _, err := conn.ExecContext(ctx, `UPDATE pass_waitlist SET state = 'bought', friends_from_ms = ? WHERE account_id = ?`, nowMs, accountID); err != nil {
-		return fmt.Errorf("pass waitlist: leave line: %w", err)
-	}
-	return nil
-}
-
 // JoinPassWaitlist puts an account in the line for a Pass tier. Joining again
-// keeps the place, unless the account bought a Pass or let a seat go: then it
-// starts at the end.
+// keeps the place, unless the account bought a Pass: then it starts at the end.
 func (s *Store) JoinPassWaitlist(ctx context.Context, accountID, tier, email string, facts PassWaitlistFacts, now time.Time) error {
 	accountID = unlimTrim(accountID)
 	normTier, ok := normalizePassTier(tier)
@@ -419,29 +361,14 @@ func (s *Store) JoinPassWaitlist(ctx context.Context, accountID, tier, email str
 		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
 			return fmt.Errorf("pass: compat floor: %w", err)
 		}
-		// Someone who let a seat go may join again before the job has ended the offer.
-		var offerID, endsMs int64
-		var offered string
-		if err := conn.QueryRowContext(ctx, passOpenOfferSQL, accountID).Scan(&offerID, &offered, &endsMs); err != nil && !unlimNoRows(err) {
-			return fmt.Errorf("pass waitlist: offer lookup: %w", err)
-		}
-		if offerID > 0 && offered == normTier && endsMs <= now.UnixMilli() {
-			tierCfg, _ := cfg.TierConfig(normTier)
-			taken, err := passTakenSeatsQ(ctx, conn, normTier, now.UnixMilli())
-			if err != nil {
-				return err
-			}
-			if _, err := endPassOfferTx(ctx, conn, offerID, accountID, normTier, taken >= tierCfg.MaxActiveSubscribers, now.UnixMilli()); err != nil {
-				return err
-			}
-		}
 		if _, err := conn.ExecContext(ctx, `
-INSERT INTO pass_waitlist (account_id, tier, email, created_at_utc)
-VALUES (?, ?, ?, ?)
+INSERT INTO pass_waitlist (account_id, tier, email, created_at_utc, friends_from_ms, eligible)
+VALUES (?1, ?2, ?3, ?4, COALESCE((SELECT MAX(friends_from_ms) FROM pass_waitlist WHERE account_id = ?1), 0),
+        COALESCE((SELECT MAX(eligible) FROM pass_waitlist WHERE account_id = ?1), -1))
 ON CONFLICT(account_id, tier) DO UPDATE SET
     email = CASE WHEN excluded.email <> '' THEN excluded.email ELSE pass_waitlist.email END,
-    created_at_utc = CASE WHEN pass_waitlist.state IN ('bought','missed') THEN excluded.created_at_utc ELSE pass_waitlist.created_at_utc END,
-    state = CASE WHEN pass_waitlist.state IN ('bought','missed') THEN 'waiting' ELSE pass_waitlist.state END`,
+    created_at_utc = CASE WHEN pass_waitlist.state = 'bought' THEN excluded.created_at_utc ELSE pass_waitlist.created_at_utc END,
+    state = CASE WHEN pass_waitlist.state = 'bought' THEN 'waiting' ELSE pass_waitlist.state END`,
 			accountID, normTier, strings.TrimSpace(email), now.Format(unlimTSFmt)); err != nil {
 			return fmt.Errorf("pass waitlist: join: %w", err)
 		}
@@ -451,33 +378,6 @@ ON CONFLICT(account_id, tier) DO UPDATE SET
 		return s.notePassWaitlistFactsTx(ctx, conn, accountID, facts, now)
 	})
 	return err
-}
-
-// endPassOfferTx closes an open offer and reports whether the account missed its
-// seat. With keepPlace it waits on in its old place, because it could not take
-// the seat. Otherwise it leaves the line, and the friends it invited before,
-// who moved it up for this seat, do not count again.
-func endPassOfferTx(ctx context.Context, conn *sql.Conn, offerID int64, accountID, tier string, keepPlace bool, nowMs int64) (bool, error) {
-	result := "missed"
-	if keepPlace {
-		result = "withdrawn"
-	}
-	res, err := conn.ExecContext(ctx, `UPDATE pass_waitlist_offers SET result = ?, closed_at_ms = ? WHERE id = ? AND result = ''`, result, nowMs, offerID)
-	if err != nil {
-		return false, fmt.Errorf("pass waitlist: end offer: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return false, nil // bought in the meantime
-	}
-	if keepPlace {
-		_, err = conn.ExecContext(ctx, `UPDATE pass_waitlist SET state = 'waiting' WHERE account_id = ? AND tier = ? AND state = 'offered'`, accountID, tier)
-	} else {
-		_, err = conn.ExecContext(ctx, `UPDATE pass_waitlist SET state = 'missed', friends_from_ms = ? WHERE account_id = ? AND tier = ? AND state = 'offered'`, nowMs, accountID, tier)
-	}
-	if err != nil {
-		return false, fmt.Errorf("pass waitlist: leave seat: %w", err)
-	}
-	return !keepPlace, nil
 }
 
 // passFriendToCountSQL finds who invited a new friend. The two times are RFC
@@ -578,9 +478,10 @@ func (s *Store) GetPassWaitlistStatus(ctx context.Context, accountID string, fac
 		return PassWaitlistStatus{}, ErrPlanInvalidInput
 	}
 	now = utcNow(now)
-	line := s.PassPlanConfig().Line
+	cfg := s.PassPlanConfig()
+	line := cfg.Line
 	out := PassWaitlistStatus{
-		LineEnabled: line.Enabled, PlacesPerFriend: line.PlacesPerFriend, MaxFriends: line.MaxFriends, OfferHours: line.OfferHours,
+		LineEnabled: line.Enabled, PlacesPerFriend: line.PlacesPerFriend, MaxFriends: line.MaxFriends,
 		Tiers: []PassWaitlistTierStatus{},
 	}
 	mine, err := passWaitlistRowsQ(ctx, s.db, accountID)
@@ -620,7 +521,7 @@ func (s *Store) GetPassWaitlistStatus(ctx context.Context, accountID string, fac
 	}
 	waits := false
 	for _, r := range mine {
-		st, place, err := s.passWaitlistTierStatus(ctx, line, accountID, r, now)
+		st, place, err := s.passWaitlistTierStatus(ctx, cfg, accountID, r, now)
 		if err != nil {
 			return PassWaitlistStatus{}, err
 		}
@@ -634,39 +535,49 @@ func (s *Store) GetPassWaitlistStatus(ctx context.Context, accountID string, fac
 	return out, nil
 }
 
-func (s *Store) passWaitlistTierStatus(ctx context.Context, line config.PassWaitlistLineConfig, accountID string, r passWaitlistRow, now time.Time) (PassWaitlistTierStatus, passLineEntry, error) {
-	st, none := PassWaitlistTierStatus{Tier: r.tier, State: r.state}, passLineEntry{}
-	cur, err := s.passLine(ctx, line, r.tier, now)
+func (s *Store) passWaitlistTierStatus(ctx context.Context, cfg config.PassPlanConfig, accountID string, r passWaitlistRow, now time.Time) (PassWaitlistTierStatus, passLineEntry, error) {
+	st, place, nowMs := PassWaitlistTierStatus{Tier: r.tier, State: r.state}, passLineEntry{}, now.UnixMilli()
+	cur, err := s.passLine(ctx, cfg.Line, r.tier, now)
 	if err != nil {
-		return st, none, err
+		return st, place, err
 	}
 	st.Waiting = len(cur.line)
-	switch r.state {
-	case PassLineWaiting:
-		if st.Position = cur.index[accountID]; st.Position > 0 {
-			return st, cur.line[st.Position-1], nil
-		}
-		// Joined after the cached line was read: at its end, for a few seconds.
-		_, hasPass, err := currentPassSubscriptionTx(ctx, s.db, accountID, now.UnixMilli())
-		if err != nil {
-			return st, none, err
-		}
-		if !hasPass {
-			st.Waiting++
-			st.Position = st.Waiting
-		}
-	case PassLineOffered:
-		ends, err := passOfferQ(ctx, s.db, accountID, r.tier)
-		if err != nil {
-			return st, none, err
-		}
-		if ends > now.UnixMilli() {
-			st.OfferExpiresAtUTC = time.UnixMilli(ends).UTC().Format(time.RFC3339)
-		} else {
-			st.State = PassLineMissed // the job records it once the grace is over
-		}
+	if r.state == PassLineBought {
+		return st, place, nil
 	}
-	return st, none, nil
+	if r.state == PassLineOffered {
+		_, ends, err := passOfferQ(ctx, s.db, accountID, r.tier, nowMs)
+		if err != nil {
+			return st, place, err
+		}
+		if ends > 0 {
+			st.CanBuy, st.Guaranteed, st.BuyUntilUTC = passCheckoutOpen(cfg), true, passUTC(ends)
+			return st, place, nil
+		}
+		st.State = PassLineWaiting // the job puts it at the end within a minute
+	}
+	if r.eligible != 1 {
+		return st, place, nil
+	}
+	if _, hasPass, err := currentPassSubscriptionTx(ctx, s.db, accountID, nowMs); err != nil || hasPass {
+		return st, place, err
+	}
+	if st.Position = cur.index[accountID]; st.Position > 0 {
+		place = cur.line[st.Position-1]
+	} else {
+		// Joined after the cached line was read: at its end, for a few seconds.
+		st.Waiting++
+		st.Position = st.Waiting
+	}
+	sale, on, err := passSaleQ(ctx, s.db, cfg.Line, r.tier, true)
+	if err != nil {
+		return st, place, err
+	}
+	if on && sale.phase(nowMs) == PassSaleLine {
+		st.CanBuy, err = s.passCanBuy(ctx, cfg, accountID, r.tier, nowMs)
+		st.BuyUntilUTC = passUTC(sale.lineUntilMs)
+	}
+	return st, place, err
 }
 
 // passReferralCode returns the account's referral code and makes one if needed.
@@ -691,67 +602,43 @@ func (s *Store) passReferralCode(ctx context.Context, accountID string, now time
 	return code, err
 }
 
+// passWelcomeSQL lists, in joining order, who was not told yet whether they have
+// a number. Someone who was asked to add GitHub, and did, is told the number.
 const passWelcomeSQL = `
-SELECT w.account_id, MIN(w.tier) FROM pass_waitlist w
+SELECT w.account_id, MIN(w.tier), CASE MAX(w.eligible) WHEN 1 THEN 'joined' ELSE 'connect' END, ''
+  FROM pass_waitlist w
  WHERE w.tier IN ('pass','pass_plus') AND w.state = 'waiting'
-   AND NOT EXISTS (SELECT 1 FROM pass_waitlist_notices n WHERE n.account_id = w.account_id AND n.kind = 'joined' AND n.ref = '')
- GROUP BY w.account_id LIMIT ?`
+   AND NOT EXISTS (SELECT 1 FROM pass_waitlist_notices n
+                    WHERE n.account_id = w.account_id AND n.kind = CASE w.eligible WHEN 1 THEN 'joined' ELSE 'connect' END AND n.ref = '')
+ GROUP BY w.account_id ORDER BY MIN(w.created_at_utc) LIMIT ?1`
 
-const passWelcomesSentSQL = `SELECT COUNT(*) FROM pass_waitlist_notices WHERE kind = 'joined' AND created_at_ms > ?`
+// passConnectAgainSQL lists who was asked to add GitHub between ?2 and ?3, has
+// not, and was not reminded.
+const passConnectAgainSQL = `
+SELECT n.account_id, n.tier, 'connect', '` + passConnectReminderRef + `'
+  FROM pass_waitlist_notices n
+ WHERE n.kind = 'connect' AND n.created_at_ms > ?2 AND n.created_at_ms <= ?3 AND n.ref = ''
+   AND EXISTS (SELECT 1 FROM pass_waitlist w WHERE w.account_id = n.account_id AND w.tier = n.tier AND w.state = 'waiting' AND w.eligible <> 1)
+   AND NOT EXISTS (SELECT 1 FROM pass_waitlist_notices r WHERE r.account_id = n.account_id AND r.kind = 'connect' AND r.ref = '` + passConnectReminderRef + `')
+ ORDER BY n.created_at_ms LIMIT ?1`
 
-const passOpenOffersSQL = `
-SELECT o.id, o.account_id, COALESCE((SELECT w.eligible FROM pass_waitlist w WHERE w.account_id = o.account_id AND w.tier = o.tier), 0),
-       EXISTS(SELECT 1 FROM pass_waitlist_offers b WHERE b.account_id = o.account_id AND b.tier = o.tier AND b.result = 'withdrawn')
-  FROM pass_waitlist_offers o WHERE o.tier = ? AND o.result = ''`
+const passWelcomesSentSQL = `SELECT COUNT(*) FROM pass_waitlist_notices WHERE kind IN ('joined','connect') AND created_at_ms > ?`
 
-const passEndedOffersSQL = `SELECT id, account_id, tier FROM pass_waitlist_offers WHERE tier = ? AND result = '' AND expires_at_ms <= ? ORDER BY expires_at_ms LIMIT ?`
-
-// RunPassWaitlist does one step of the line's work: it queues the welcome
-// email, ends offers that ran out, and holds free seats for the next people.
-func (s *Store) RunPassWaitlist(ctx context.Context, now time.Time) (PassWaitlistRun, error) {
-	var run PassWaitlistRun
-	cfg := s.PassPlanConfig()
-	if !cfg.Line.Enabled {
-		return run, nil
-	}
-	now = utcNow(now)
-	defer s.passLines.drop()
-	var err error
-	if run.Welcomed, err = s.welcomePassWaitlist(ctx, now); err != nil {
-		return run, err
-	}
-	for _, tier := range []string{PassTierStandard, PassTierPlus} {
-		if err := s.withdrawPassOffers(ctx, tier, now); err != nil {
-			return run, err
-		}
-		tierCfg, _ := cfg.TierConfig(tier)
-		n, err := s.endPassOffers(ctx, tier, tierCfg.MaxActiveSubscribers, now)
-		run.Missed += n
-		if err != nil {
-			return run, err
-		}
-		if !cfg.Line.OffersEnabled || !cfg.SalesEnabled || !cfg.RevocationEnabled {
-			continue
-		}
-		offers, err := s.offerPassSeats(ctx, cfg, tier, now)
-		run.Offers = append(run.Offers, offers...)
-		if err != nil {
-			return run, err
-		}
-	}
-	return run, nil
-}
-
-func (s *Store) passWaitlistPairs(ctx context.Context, query string, args ...any) ([][2]string, error) {
+// passWaitlistPairs runs a query for account and tier, and maybe kind and ref.
+func (s *Store) passWaitlistPairs(ctx context.Context, query string, args ...any) ([][4]string, error) {
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pass waitlist: list: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	var out [][2]string
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, fmt.Errorf("pass waitlist: columns: %w", err)
+	}
+	var out [][4]string
 	for rows.Next() {
-		var p [2]string
-		if err := rows.Scan(&p[0], &p[1]); err != nil {
+		var p [4]string
+		if err := rows.Scan([]any{&p[0], &p[1], &p[2], &p[3]}[:len(cols)]...); err != nil {
 			return nil, fmt.Errorf("pass waitlist: scan: %w", err)
 		}
 		out = append(out, p)
@@ -759,6 +646,8 @@ func (s *Store) passWaitlistPairs(ctx context.Context, query string, args ...any
 	return out, rows.Err()
 }
 
+// welcomePassWaitlist queues the emails that say which number someone has, or
+// how to get one, and one reminder of the latter.
 func (s *Store) welcomePassWaitlist(ctx context.Context, now time.Time) (int, error) {
 	var sent int
 	if err := s.reader().QueryRowContext(ctx, passWelcomesSentSQL, now.Add(-passWaitlistNoticeAge).UnixMilli()).Scan(&sent); err != nil {
@@ -768,18 +657,26 @@ func (s *Store) welcomePassWaitlist(ctx context.Context, now time.Time) (int, er
 		return 0, nil
 	}
 	people, err := s.passWaitlistPairs(ctx, passWelcomeSQL, passLineBatch)
-	if err != nil || len(people) == 0 {
+	if err != nil {
 		return 0, err
+	}
+	asked := now.Add(-passConnectReminderAfter)
+	again, err := s.passWaitlistPairs(ctx, passConnectAgainSQL, passLineBatch, asked.Add(-passConnectReminderAfter).UnixMilli(), asked.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	if people = append(people, again...); len(people) == 0 {
+		return 0, nil
 	}
 	affiliate := s.AffiliateConfig().Enabled
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		for _, p := range people {
-			if affiliate {
+			if affiliate && p[2] == PassWaitlistNoticeJoined {
 				if _, err := ensureAffiliateProfileTx(ctx, conn, p[0], now); err != nil {
 					return err
 				}
 			}
-			if err := addPassWaitlistNoticeTx(ctx, conn, p[0], PassWaitlistNoticeJoined, "", p[1], now); err != nil {
+			if err := addPassWaitlistNoticeTx(ctx, conn, p[0], p[2], p[3], p[1], now); err != nil {
 				return err
 			}
 		}
@@ -788,310 +685,19 @@ func (s *Store) welcomePassWaitlist(ctx context.Context, now time.Time) (int, er
 	return len(people), err
 }
 
-// withdrawPassOffers takes back the seats held for accounts that cannot buy any
-// more: closed, frozen, banned, or found not to qualify. They keep their place
-// once; otherwise an account could hold a seat for as long as it likes.
-func (s *Store) withdrawPassOffers(ctx context.Context, tier string, now time.Time) error {
-	rows, err := s.db.QueryContext(ctx, passOpenOffersSQL, tier)
-	if err != nil {
-		return fmt.Errorf("pass waitlist: open offers: %w", err)
-	}
-	type offer struct {
-		id       int64
-		acct     string
-		eligible int
-		before   bool
-	}
-	var list []offer
-	for rows.Next() {
-		var o offer
-		if err := rows.Scan(&o.id, &o.acct, &o.eligible, &o.before); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("pass waitlist: scan open offer: %w", err)
-		}
-		list = append(list, o)
-	}
-	err = rows.Err()
-	_ = rows.Close()
-	if err != nil {
-		return fmt.Errorf("pass waitlist: open offers: %w", err)
-	}
-	for _, o := range list {
-		if o.eligible != 0 {
-			if ok, err := passMayBuyQ(ctx, s.db, o.acct); err != nil {
-				return err
-			} else if ok {
-				continue
-			}
-		}
-		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-			_, err := endPassOfferTx(ctx, conn, o.id, o.acct, tier, !o.before, now.UnixMilli())
-			return err
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Store) endPassOffers(ctx context.Context, tier string, seats int, now time.Time) (int, error) {
-	cutoffMs := now.Add(-passOfferGrace).UnixMilli()
-	rows, err := s.db.QueryContext(ctx, passEndedOffersSQL, tier, cutoffMs, passLineBatch)
-	if err != nil {
-		return 0, fmt.Errorf("pass waitlist: ended offers: %w", err)
-	}
-	type ended struct {
-		id   int64
-		acct string
-	}
-	var list []ended
-	for rows.Next() {
-		var e ended
-		var t string
-		if err := rows.Scan(&e.id, &e.acct, &t); err != nil {
-			_ = rows.Close()
-			return 0, fmt.Errorf("pass waitlist: scan ended offer: %w", err)
-		}
-		list = append(list, e)
-	}
-	err = rows.Err()
-	_ = rows.Close()
-	if err != nil || len(list) == 0 {
-		return 0, err
-	}
-	n := 0
-	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		// With every seat sold, the people could not take theirs: they wait on.
-		taken, err := passTakenSeatsQ(ctx, conn, tier, now.UnixMilli())
-		if err != nil {
-			return err
-		}
-		for _, e := range list {
-			missed, err := endPassOfferTx(ctx, conn, e.id, e.acct, tier, taken >= seats, now.UnixMilli())
-			if err != nil {
-				return err
-			}
-			if missed {
-				n++
-			}
-		}
-		return nil
-	})
-	return n, err
-}
-
-// choosePassSeats picks who gets the next free seats. People whose friend pays
-// for Unlimited come first. The others take turns, so that half of the seats go
-// by joining order and half by the line after the moves; ordered and moved are
-// how many seats each half got before. able tells whether an account can have a
-// seat; it is asked only about people whose turn it is.
-func choosePassSeats(line []passLineEntry, placesPerFriend, maxFriends, seats, ordered, moved int, able func(passLineEntry) (bool, error)) ([]PassWaitlistOffer, error) {
-	done := map[string]bool{} // has a seat now, or cannot have one
-	var out []PassWaitlistOffer
-	var failed error
-	next := func(from []passLineEntry, frontOnly bool) (string, bool) {
-		for _, e := range from {
-			if e.eligible == 0 || done[e.accountID] || (frontOnly && !e.front) {
-				continue
-			}
-			done[e.accountID] = true
-			ok, err := able(e)
-			if err != nil {
-				failed = err
-				return "", false
-			}
-			if ok {
-				return e.accountID, true
-			}
-		}
-		return "", false
-	}
-	sorted := orderPassLine(line, placesPerFriend, maxFriends)
-	for len(out) < seats {
-		lane := passLaneFront
-		id, ok := next(sorted, true)
-		if !ok && failed == nil {
-			if lane = passLaneOrder; ordered <= moved {
-				id, ok = next(line, false)
-				ordered++
-			} else {
-				lane = passLaneMoved
-				id, ok = next(sorted, false)
-				moved++
-			}
-		}
-		if !ok {
-			break
-		}
-		out = append(out, PassWaitlistOffer{AccountID: id, Lane: lane})
-	}
-	return out, failed
-}
-
-func (s *Store) offerPassSeats(ctx context.Context, cfg config.PassPlanConfig, tier string, now time.Time) ([]PassWaitlistOffer, error) {
-	tierCfg, _ := cfg.TierConfig(tier)
-	nowMs := now.UnixMilli()
-	free, err := passFreeSeatsQ(ctx, s.db, tier, tierCfg.MaxActiveSubscribers, nowMs)
-	if err != nil || free <= 0 {
-		return nil, err
-	}
-	line, err := passLineQ(ctx, s.reader(), tier, nowMs)
-	if err != nil || len(line) == 0 {
-		return nil, err
-	}
-	var ordered, moved int
-	if err := s.db.QueryRowContext(ctx, passLaneCountsSQL, tier).Scan(&ordered, &moved); err != nil {
-		return nil, fmt.Errorf("pass waitlist: lanes: %w", err)
-	}
-	var changed []passLineEntry
-	chosen, err := choosePassSeats(line, cfg.Line.PlacesPerFriend, cfg.Line.MaxFriends, min(free, passLineBatch), ordered, moved, func(e passLineEntry) (bool, error) {
-		ok, err := passMayBeOfferedQ(ctx, s.reader(), e.accountID)
-		if err == nil && e.blocked == ok {
-			e.blocked = !ok
-			changed = append(changed, e)
-		}
-		return ok, err
-	})
-	if err != nil {
-		return nil, err
-	}
-	// Who cannot have a seat must not keep the others from buying one.
-	for len(changed) > 0 {
-		batch := changed[:min(len(changed), passLineBatch)]
-		changed = changed[len(batch):]
-		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-			for _, e := range batch {
-				if _, err := conn.ExecContext(ctx, `UPDATE pass_waitlist SET blocked = ? WHERE account_id = ? AND tier = ?`, e.blocked, e.accountID, tier); err != nil {
-					return fmt.Errorf("pass waitlist: mark blocked: %w", err)
-				}
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-	var out []PassWaitlistOffer
-	for _, o := range chosen {
-		o.Tier = tier
-		held, err := s.holdPassSeat(ctx, o, tierCfg.MaxActiveSubscribers, time.Duration(cfg.Line.OfferHours)*time.Hour, now)
-		if err != nil {
-			return out, err
-		}
-		if held {
-			out = append(out, o)
-		}
-	}
-	return out, nil
-}
-
-const passLapsedSeatsSQL = `
-SELECT COUNT(*) FROM pass_subscriptions
- WHERE tier = ? AND status IN (` + passLiveStatusSQL + `) AND current_period_end_ms > ? AND current_period_end_ms <= ? AND cancel_at_period_end = 0`
-
-// passTakenSeatsQ counts subscribers, and those whose period is over but whose
-// renewal is not recorded yet: a renewal takes its seat back.
-func passTakenSeatsQ(ctx context.Context, q allowanceDB, tier string, nowMs int64) (int, error) {
-	n, err := countPassSubscribersTx(ctx, q, tier, nowMs)
-	if err != nil {
-		return 0, err
-	}
-	var lapsed int
-	if err := q.QueryRowContext(ctx, passLapsedSeatsSQL, tier, nowMs-passRenewalGrace.Milliseconds(), nowMs).Scan(&lapsed); err != nil {
-		return 0, fmt.Errorf("pass waitlist: count renewals: %w", err)
-	}
-	return n + lapsed, nil
-}
-
-// passFreeSeatsQ counts the seats that are neither taken nor held.
-func passFreeSeatsQ(ctx context.Context, q allowanceDB, tier string, seats int, nowMs int64) (int, error) {
-	n, err := passTakenSeatsQ(ctx, q, tier, nowMs)
-	if err != nil {
-		return 0, err
-	}
-	held, err := passHeldSeatsQ(ctx, q, tier, nowMs)
-	return seats - n - held, err
-}
-
-// passMayBeOfferedQ reports whether a seat can be held for the account now.
-func passMayBeOfferedQ(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
-	if open, err := hasRow(ctx, q, "pass offer", `SELECT EXISTS(SELECT 1 FROM pass_waitlist_offers WHERE account_id = ? AND result = '')`, accountID); err != nil || open {
-		return false, err
-	}
-	return passMayBuyQ(ctx, q, accountID)
-}
-
-// passMayBuyQ reports whether the account could buy a Pass if it had a seat. The
-// checkout makes the same checks again.
-func passMayBuyQ(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
-	if closed, err := accountClosedQ(ctx, q, accountID); err != nil || closed {
-		return false, err
-	}
-	if frozen, err := hasRow(ctx, q, "pass offer freeze", `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_customers WHERE account_id = ? AND dispute_frozen <> 0)`, accountID); err != nil || frozen {
-		return false, err
-	}
-	err := cardPaymentsAllowedQ(ctx, q, accountID)
-	if err == nil {
-		err = planPurchaseAllowedQ(ctx, q, accountID, RenewalLockPlanPass)
-	}
-	if err == nil {
-		return true, nil
-	}
-	if _, _, refused := PlanRefusal(err); refused || errors.Is(err, ErrStripeCardsDisabled) || errors.Is(err, ErrStripeAccountFrozen) {
-		return false, nil
-	}
-	return false, err
-}
-
-func (s *Store) holdPassSeat(ctx context.Context, o PassWaitlistOffer, seats int, length time.Duration, now time.Time) (bool, error) {
-	nowMs, held := now.UnixMilli(), false
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		free, err := passFreeSeatsQ(ctx, conn, o.Tier, seats, nowMs)
-		if err != nil || free <= 0 {
-			return err
-		}
-		if ok, err := passMayBeOfferedQ(ctx, conn, o.AccountID); err != nil || !ok {
-			return err
-		}
-		if _, active, err := currentPassSubscriptionTx(ctx, conn, o.AccountID, nowMs); err != nil || active {
-			return err
-		}
-		res, err := conn.ExecContext(ctx, `UPDATE pass_waitlist SET state = 'offered' WHERE account_id = ? AND tier = ? AND state = 'waiting'`, o.AccountID, o.Tier)
-		if err != nil {
-			return fmt.Errorf("pass waitlist: offer seat: %w", err)
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return nil
-		}
-		ins, err := conn.ExecContext(ctx, `INSERT INTO pass_waitlist_offers (account_id, tier, lane, offered_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?)`,
-			o.AccountID, o.Tier, o.Lane, nowMs, now.Add(length).UnixMilli())
-		if err != nil {
-			return fmt.Errorf("pass waitlist: hold seat: %w", err)
-		}
-		id, err := ins.LastInsertId()
-		if err != nil {
-			return fmt.Errorf("pass waitlist: hold seat id: %w", err)
-		}
-		held = true
-		return addPassWaitlistNoticeTx(ctx, conn, o.AccountID, PassWaitlistNoticeOffer, fmt.Sprint(id), o.Tier, now)
-	})
-	return held && err == nil, err
-}
-
-const passLaneCountsSQL = `
-SELECT (SELECT COUNT(*) FROM pass_waitlist_offers WHERE tier = ?1 AND lane = 'order'),
-       (SELECT COUNT(*) FROM pass_waitlist_offers WHERE tier = ?1 AND lane = 'moved')`
-
 const passWaitlistNoticesSQL = `
-SELECT n.id, n.account_id, n.kind, n.tier, n.created_at_ms,
+SELECT n.id, n.account_id, n.kind, n.tier, n.created_at_ms, n.ref = '` + passConnectReminderRef + `',
        COALESCE((SELECT o.expires_at_ms FROM pass_waitlist_offers o WHERE n.kind = 'offer' AND o.id = CAST(n.ref AS INTEGER) AND o.result = ''), 0),
        (SELECT COUNT(*) FROM pass_waitlist_friends f WHERE f.account_id = n.account_id
            AND f.created_at_ms > (SELECT w.friends_from_ms FROM pass_waitlist w WHERE w.account_id = n.account_id AND w.tier = n.tier)),
        COALESCE((SELECT p.code FROM affiliate_profiles p WHERE p.account_id = n.account_id), '')
   FROM pass_waitlist_notices n
- WHERE n.kind IN (?4, ?5) AND n.created_at_ms > ?1 AND +n.id > ?2
-   AND (n.kind <> 'offer' OR EXISTS (SELECT 1 FROM pass_waitlist_offers o WHERE o.id = CAST(n.ref AS INTEGER) AND o.result = '' AND o.expires_at_ms > ?6))
+ WHERE n.kind IN (?4, ?5, ?6) AND n.created_at_ms > ?1 AND +n.id > ?2
+   AND (n.kind <> 'offer' OR EXISTS (SELECT 1 FROM pass_waitlist_offers o WHERE o.id = CAST(n.ref AS INTEGER) AND o.result = '' AND o.expires_at_ms > ?7))
+   AND (n.kind NOT IN ('line','open') OR n.kind || ':' || n.ref IN (?8, ?9))
    AND EXISTS (SELECT 1 FROM pass_waitlist w WHERE w.account_id = n.account_id AND w.tier = n.tier
-                AND w.state = CASE n.kind WHEN 'offer' THEN 'offered' ELSE 'waiting' END)
+                AND w.state = CASE n.kind WHEN 'offer' THEN 'offered' ELSE 'waiting' END
+                AND (w.eligible = 1) = (n.kind <> 'connect'))
  ORDER BY +n.id LIMIT ?3`
 
 // passWaitlistNoticeSQL reads the next notice by its ID, for the check right
@@ -1099,39 +705,58 @@ SELECT n.id, n.account_id, n.kind, n.tier, n.created_at_ms,
 var passWaitlistNoticeSQL = strings.NewReplacer("notices n\n", "notices n NOT INDEXED\n", "+n.id", "n.id").Replace(passWaitlistNoticesSQL)
 
 // ListPassWaitlistNotices returns, by ascending id above afterID, the emails
-// about the waitlist that still make sense: those about held seats, or all others.
+// about the waitlist that still make sense: those about seats to buy now, or all others.
 // The gateway sends each one once.
-func (s *Store) ListPassWaitlistNotices(ctx context.Context, offers bool, afterID int64, limit int, now time.Time) ([]PassWaitlistNotice, error) {
+func (s *Store) ListPassWaitlistNotices(ctx context.Context, sale bool, afterID int64, limit int, now time.Time) ([]PassWaitlistNotice, error) {
 	if afterID < 0 || limit < 1 || limit > maxPassWaitlistNotices {
 		return nil, ErrPlanInvalidInput
 	}
 	out := []PassWaitlistNotice{}
-	line := s.PassPlanConfig().Line
+	cfg := s.PassPlanConfig()
+	line := cfg.Line
 	if !line.Enabled {
 		return out, nil
 	}
 	now = utcNow(now)
-	query, kinds := passWaitlistNoticesSQL, [2]string{PassWaitlistNoticeJoined, PassWaitlistNoticeFriend}
+	query, kinds := passWaitlistNoticesSQL, [3]string{PassWaitlistNoticeJoined, PassWaitlistNoticeConnect, PassWaitlistNoticeFriend}
 	if limit == 1 {
 		query = passWaitlistNoticeSQL
 	}
-	if offers {
-		kinds = [2]string{PassWaitlistNoticeOffer, PassWaitlistNoticeOffer}
+	// The sale email that each tier's phase allows, and until when it holds.
+	var current [2]string
+	until := map[string]int64{}
+	if sale {
+		kinds = [3]string{PassWaitlistNoticeOffer, PassWaitlistNoticeLine, PassWaitlistNoticeOpen}
+		for i, tier := range []string{PassTierStandard, PassTierPlus} {
+			kind, cur, err := s.passSaleNoticeQ(ctx, s.reader(), cfg, tier, now)
+			if err != nil {
+				return nil, err
+			}
+			if kind != "" {
+				current[i] = kind + ":" + strconv.FormatInt(cur.id, 10)
+			}
+			if kind == PassWaitlistNoticeLine {
+				until[tier] = cur.lineUntilMs
+			}
+		}
 	}
-	rows, err := s.reader().QueryContext(ctx, query, now.Add(-passWaitlistNoticeAge).UnixMilli(), afterID, limit, kinds[0], kinds[1], now.UnixMilli())
+	rows, err := s.reader().QueryContext(ctx, query, now.Add(-passWaitlistNoticeAge).UnixMilli(), afterID, limit, kinds[0], kinds[1], kinds[2], now.UnixMilli(), current[0], current[1])
 	if err != nil {
 		return nil, fmt.Errorf("pass waitlist: notices: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		n := PassWaitlistNotice{PlacesPerFriend: line.PlacesPerFriend, MaxFriends: line.MaxFriends, OfferHours: line.OfferHours}
+		n := PassWaitlistNotice{PlacesPerFriend: line.PlacesPerFriend, MaxFriends: line.MaxFriends}
 		var createdMs, endsMs int64
-		if err := rows.Scan(&n.ID, &n.AccountID, &n.Kind, &n.Tier, &createdMs, &endsMs, &n.Friends, &n.ReferralCode); err != nil {
+		if err := rows.Scan(&n.ID, &n.AccountID, &n.Kind, &n.Tier, &createdMs, &n.Reminder, &endsMs, &n.Friends, &n.ReferralCode); err != nil {
 			return nil, fmt.Errorf("pass waitlist: scan notice: %w", err)
 		}
-		n.CreatedAtUTC = time.UnixMilli(createdMs).UTC().Format(time.RFC3339)
-		if n.Kind == PassWaitlistNoticeOffer {
-			n.OfferExpiresAtUTC = time.UnixMilli(endsMs).UTC().Format(time.RFC3339)
+		n.CreatedAtUTC = passUTC(createdMs)
+		if n.Kind == PassWaitlistNoticeLine {
+			endsMs = until[n.Tier]
+		}
+		if endsMs > 0 {
+			n.BuyUntilUTC = passUTC(endsMs)
 		}
 		out = append(out, n)
 	}
@@ -1139,7 +764,7 @@ func (s *Store) ListPassWaitlistNotices(ctx context.Context, offers bool, afterI
 		return nil, fmt.Errorf("pass waitlist: notices: %w", err)
 	}
 	for i := range out {
-		if out[i].Kind == PassWaitlistNoticeOffer {
+		if sale || out[i].Kind == PassWaitlistNoticeConnect {
 			continue
 		}
 		cur, err := s.passLine(ctx, line, out[i].Tier, now)

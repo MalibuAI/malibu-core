@@ -314,6 +314,36 @@ func (s *Server) addPassWaitlistFacts(ctx context.Context, headers map[string]st
 	}
 }
 
+// checkPassWaitlist looks up whether an account on the Pass waitlist may buy a
+// Pass and tells the coordinator. It returns false when either fails.
+func (s *Server) checkPassWaitlist(ctx context.Context, accountID string) bool {
+	facts := map[string]string{}
+	s.addPassWaitlistFacts(ctx, facts, accountID, "pass-waitlist-check")
+	if facts[passEligibleHeader] == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
+	defer cancel()
+	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + plansUpstreamPrefix + "pass/waitlist"
+	req, err := newInternalUpstreamRequest(ctx, http.MethodGet, target, plansUpstreamPrefix, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	req.Header.Set(affiliateAccountHeader, accountID)
+	for name, value := range facts {
+		req.Header.Set(name, value)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		slog.Warn("pass waitlist: check failed", "error", err)
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, stakeProxyMaxResult))
+	return resp.StatusCode == http.StatusOK
+}
+
 func (s *Server) fetchPassReputation(ctx context.Context, accountID, reqID, inviteCode string) (passReputationResponse, bool) {
 	ctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()

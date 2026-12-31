@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPassPlanDefaultsAndValidation(t *testing.T) {
@@ -94,6 +95,12 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 		{"nonstop rolling limit over window", func(p *PassPlanConfig) {
 			p.AbusePacing.Nonstop = PassNonstopConfig{Mode: PassNonstopEnforce, MinRequestsPerHour: 2, MinActiveHours: 4, ConsecutiveDays: 2, MinUnitsPerDay: PassUnitsByTier{Pass: 1, PassPlus: 1}, ReleaseDays: 2, RepeatWindowDays: 9, RollingHours: 5, RollingMinActiveHours: 6}
 		}},
+		{"line without places", func(p *PassPlanConfig) { p.Line.PlacesPerFriend = 0 }},
+		{"sale without hours", func(p *PassPlanConfig) { p.Line.Sale.LineHours = 0 }},
+		{"sale with a bad time", func(p *PassPlanConfig) {
+			p.Line.Sale.StartsAt, p.Line.Sale.Pass.OpenSeats = "2027-01-21", 5
+		}},
+		{"sale without seats", func(p *PassPlanConfig) { p.Line.Sale.StartsAt = "2027-01-21T15:00:00Z" }},
 		{"scorer interval too low", func(p *PassPlanConfig) { p.AbusePacing.ScorerIntervalSeconds = 10 }},
 	}
 	for _, tc := range badCases {
@@ -117,5 +124,23 @@ func TestPassPlanCloneIsDeep(t *testing.T) {
 	}
 	if !strings.EqualFold(orig.Model, cloned.Model) {
 		t.Fatalf("model mismatch after clone")
+	}
+}
+
+func TestPassSaleConfig(t *testing.T) {
+	p := DefaultPassPlanConfig()
+	if _, ok := p.Line.Sale.Start(); ok || p.Line.Enabled {
+		t.Fatal("a sale is planned by default")
+	}
+	p.Line.Sale.StartsAt = "2027-01-21T16:00:00+01:00"
+	p.Line.Sale.Pass, p.Line.Sale.PassPlus.OpenSeats = PassSaleSeats{WaitlistSeats: 70, OpenSeats: 30}, 5
+	if err := (Config{PassPlan: p}).validatePassPlan(); err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := p.Line.Sale.Start(); !ok || at.Format(time.RFC3339) != "2027-01-21T15:00:00Z" {
+		t.Fatalf("%v %v", at, ok)
+	}
+	if p.Line.Sale.Tier(PassTierStandard).WaitlistSeats != 70 || p.Line.Sale.Tier(PassTierPlus).OpenSeats != 5 {
+		t.Fatalf("%+v", p.Line.Sale)
 	}
 }

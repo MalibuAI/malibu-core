@@ -46,7 +46,7 @@ func TestPassWaitlistNoticesRoute(t *testing.T) {
 		{http.MethodGet, "?kind=other&after_id=1", "gw-tok", http.StatusOK, `"notices":[]`},
 		{http.MethodGet, "", "other", http.StatusUnauthorized, ""},
 		{http.MethodPost, "", "gw-tok", http.StatusMethodNotAllowed, ""},
-		{http.MethodGet, "?kind=offer", "gw-tok", http.StatusOK, `"notices":[]`},
+		{http.MethodGet, "?kind=sale", "gw-tok", http.StatusOK, `"notices":[]`},
 		{http.MethodGet, "", "gw-tok", http.StatusBadRequest, ""},
 		{http.MethodGet, "?kind=other&limit=501", "gw-tok", http.StatusBadRequest, ""},
 	} {
@@ -83,7 +83,7 @@ func TestPassWaitlistRoute(t *testing.T) {
 		t.Fatalf("join: %d %s", code, body)
 	}
 	if code, body := call(http.MethodGet, ""); code != http.StatusOK || !strings.Contains(body, `"eligible":false`) ||
-		!strings.Contains(body, `"tier":"pass_plus","state":"waiting","position":1,"waiting":1`) {
+		!strings.Contains(body, `"tier":"pass_plus","state":"waiting","position":0,"waiting":0`) {
 		t.Fatalf("joined: %d %s", code, body)
 	}
 	if code, _ := call(http.MethodDelete, ""); code != http.StatusMethodNotAllowed {

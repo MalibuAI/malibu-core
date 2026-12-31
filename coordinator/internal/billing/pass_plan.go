@@ -265,6 +265,9 @@ type PassPlanCatalogTier struct {
 	SeatsTotal      int    `json:"seats_total"`
 	SeatsLeft       int    `json:"seats_left"`
 	SoldOut         bool   `json:"sold_out"`
+	// Sale is the planned or running sale while the waitlist is a line. SeatsLeft
+	// and SoldOut describe what anyone can buy, so they open with its last part.
+	Sale *PassSaleInfo `json:"sale,omitempty"`
 }
 
 // PassPlanCatalogEntry is the public catalog block for Malibu Pass.
@@ -727,18 +730,10 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 		}
 		seatsTotal := max(item.cfg.MaxActiveSubscribers, 0)
 		seatsLeft := max(seatsTotal-n, 0)
-		if cfg.Line.Enabled && seatsLeft > 0 {
-			// Seats held for the line, or that go to it next, are not for sale.
-			free, err := passFreeSeatsQ(ctx, s.db, item.name, seatsTotal, nowMs)
-			if err != nil {
+		var sale *PassSaleInfo
+		if cfg.Line.Enabled {
+			if sale, seatsLeft, err = passSaleInfo(ctx, s.db, cfg, item.name, seatsTotal, nowMs); err != nil {
 				return PassPlanCatalogEntry{}, err
-			}
-			waits, err := hasRow(ctx, s.db, "pass waitlist", passAnyoneWaitsSQL, item.name, nowMs)
-			if err != nil {
-				return PassPlanCatalogEntry{}, err
-			}
-			if seatsLeft = max(free, 0); waits {
-				seatsLeft = 0
 			}
 		}
 		entry.Tiers = append(entry.Tiers, PassPlanCatalogTier{
@@ -749,6 +744,7 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 			SeatsTotal:      seatsTotal,
 			SeatsLeft:       seatsLeft,
 			SoldOut:         seatsLeft == 0,
+			Sale:            sale,
 		})
 	}
 	return entry, nil
@@ -1254,7 +1250,7 @@ func (s *Store) PassCheckoutPrecheck(ctx context.Context, accountID, tier, invit
 	if err != nil {
 		return PassCheckoutCheck{}, err
 	}
-	if err := passSeatFreeQ(ctx, tx, cfg, accountID, normTier, n, tierCfg.MaxActiveSubscribers, true, inviteCodeHash != "", nowMs); err != nil {
+	if _, err := passSeatQ(ctx, tx, cfg, accountID, normTier, n, tierCfg.MaxActiveSubscribers, true, inviteCodeHash != "", nowMs); err != nil {
 		return PassCheckoutCheck{}, err
 	}
 	out.Tier = normTier
@@ -1322,6 +1318,7 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 		if !isExisting && in.AmountCents != tierCfg.PriceCents {
 			return ErrPassInvoiceAmount
 		}
+		var seat passSeat
 		if isExisting {
 			// A renewal charged while Stripe had not ended the plan yet.
 			if err := planEndedAtOnceQ(ctx, conn, in.AccountID, RenewalLockPlanPass); err != nil {
@@ -1338,9 +1335,11 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 			} else if active {
 				return ErrPassAlreadyActive
 			}
-			if n, err := countPassSubscribersTx(ctx, conn, normTier, nowMs); err != nil {
+			n, err := countPassSubscribersTx(ctx, conn, normTier, nowMs)
+			if err != nil {
 				return err
-			} else if err := passSeatFreeQ(ctx, conn, cfg, in.AccountID, normTier, n, tierCfg.MaxActiveSubscribers, false, false, nowMs); err != nil {
+			}
+			if seat, err = passSeatQ(ctx, conn, cfg, in.AccountID, normTier, n, tierCfg.MaxActiveSubscribers, false, in.InviteCodeHash != "", nowMs); err != nil {
 				return err
 			}
 		}
@@ -1400,7 +1399,7 @@ INSERT INTO pass_subscriptions (
 				in.PeriodStartMs, in.PeriodEndMs, in.PeriodStartMs, stamp, stamp); err != nil {
 				return fmt.Errorf("pass: insert subscription: %w", err)
 			}
-			if err := passBoughtTx(ctx, conn, in.AccountID, normTier, nowMs); err != nil {
+			if err := passBoughtTx(ctx, conn, in.AccountID, normTier, seat, nowMs); err != nil {
 				return err
 			}
 		}

@@ -22,28 +22,32 @@ const (
 // PassWaitlistNotice is one email about the Pass waitlist, from the
 // coordinator's pass-waitlist-notices endpoint.
 type PassWaitlistNotice struct {
-	ID                int64  `json:"id"`
-	AccountID         string `json:"account_id"`
-	Kind              string `json:"kind"` // joined, friend or offer
-	Tier              string `json:"tier"`
-	Position          int    `json:"position"`
-	Friends           int    `json:"friends"`
-	PlacesPerFriend   int    `json:"places_per_friend"`
-	MaxFriends        int    `json:"max_friends"`
-	OfferHours        int    `json:"offer_hours"`
-	ReferralCode      string `json:"referral_code"`
-	OfferExpiresAtUTC string `json:"offer_expires_at_utc"`
-	CreatedAtUTC      string `json:"created_at_utc"`
+	ID              int64  `json:"id"`
+	AccountID       string `json:"account_id"`
+	Kind            string `json:"kind"` // joined, connect, friend, offer, line or open
+	Tier            string `json:"tier"`
+	Position        int    `json:"position"`
+	Friends         int    `json:"friends"`
+	PlacesPerFriend int    `json:"places_per_friend"`
+	MaxFriends      int    `json:"max_friends"`
+	ReferralCode    string `json:"referral_code"`
+	BuyUntilUTC     string `json:"buy_until_utc"`
+	Reminder        bool   `json:"reminder"`
+	CreatedAtUTC    string `json:"created_at_utc"`
 }
 
 // PassWaitlistFetcher loads a page of notices with ID > afterID.
 type PassWaitlistFetcher func(ctx context.Context, afterID int64, limit int) ([]PassWaitlistNotice, error)
 
+// PassWaitlistCheck tells the coordinator whether the account may buy a Pass. It
+// returns false when that cannot be found out now.
+type PassWaitlistCheck func(ctx context.Context, accountID string) bool
+
 // NewPassWaitlistRunner sends the emails that people asked for when they joined
 // the Pass waitlist, each once. A notice is read again right before its email,
 // so that nobody hears of a seat or a place they no longer have.
-func NewPassWaitlistRunner(cfg config.NotificationsConfig, store PaymentEmailStore, sender Sender, fetcher PassWaitlistFetcher, lookup PaymentRecipientLookup, paused PausedFunc) (*PaymentEmailRunner, error) {
-	if fetcher == nil {
+func NewPassWaitlistRunner(cfg config.NotificationsConfig, store PaymentEmailStore, sender Sender, fetcher PassWaitlistFetcher, check PassWaitlistCheck, lookup PaymentRecipientLookup, paused PausedFunc) (*PaymentEmailRunner, error) {
+	if fetcher == nil || check == nil {
 		return nil, errors.New("pass waitlist runner: missing dependency")
 	}
 	page := map[string]PassWaitlistNotice{} // by event id, for the current page
@@ -74,6 +78,11 @@ func NewPassWaitlistRunner(cfg config.NotificationsConfig, store PaymentEmailSto
 	}
 	r.name, r.poll = "pass waitlist", passWaitlistPoll
 	r.confirm = func(ctx context.Context, ev PaymentEvent) (bool, error) {
+		// Many who wait have a good GitHub account already, and nobody has looked
+		// yet. After this check their notice is gone and they get a number.
+		if page[ev.EventID].Kind == "connect" && !check(ctx, ev.AccountID) {
+			return false, nil // the next run asks again
+		}
 		// The place may have changed by a few since the page was read. The first
 		// notice above ID-1 is this one, or it is no longer listed.
 		cur, err := fetcher(ctx, page[ev.EventID].ID-1, 1)
@@ -116,7 +125,7 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 		}
 		template = storage.EmailTemplatePassWaitlistJoined
 		subject = fmt.Sprintf("You are number %d for %s", n.Position, name)
-		body = fmt.Sprintf("**You are number %d in line for %s.** We will email you when a seat is yours.\n\n", n.Position, name) + invite + "See your place at any time: " + passWaitlistBillingURL + n.Tier + "&waitlist=1\n\n" + unlimited
+		body = fmt.Sprintf("**You are number %d in line for %s.** When a sale starts, the first numbers in line each get a seat kept for them. We will email you when you can buy.\n\n", n.Position, name) + invite + "See your place at any time: " + passWaitlistBillingURL + n.Tier + "&waitlist=1\n\n" + unlimited
 	case "friend":
 		if n.Position < 1 {
 			return "", "", "", "", false
@@ -124,15 +133,40 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 		template = storage.EmailTemplatePassWaitlistFriend
 		subject = fmt.Sprintf("Your friend joined. You are now number %d", n.Position)
 		body = fmt.Sprintf("**Your friend joined, and you moved up.** You are now number %d in line for %s.\n\n", n.Position, name) + invite + unlimited
-	case "offer":
-		ends, err := time.Parse(time.RFC3339, n.OfferExpiresAtUTC)
+	case "connect":
+		template = storage.EmailTemplatePassWaitlistConnect
+		subject = "Connect GitHub to get your number for " + name
+		if n.Reminder {
+			template = storage.EmailTemplatePassWaitlistConnectReminder
+			subject = "Reminder: you have no number for " + name + " yet"
+		}
+		body = fmt.Sprintf("**You are on the %s waitlist, but you do not have a number yet.** You need a number to buy a Pass. There are two ways to get one:\n\n", name) +
+			"**1. Connect GitHub.** Your GitHub account must be at least 180 days old, and its primary email must be verified and the same address as this one. Otherwise it opens a separate Malibu account.\n\n" +
+			"**2. Use pay-as-you-go.** You need $5 of past use, and a first payment at least 14 days ago.\n\n" +
+			"Get your number: " + passWaitlistBillingURL + n.Tier + "&waitlist=1\n\nYour place counts from the day you joined the waitlist.\n\n"
+		if n.Reminder {
+			body += "This is the last reminder we send about this.\n\n"
+		}
+	case "offer", "line":
+		ends, err := time.Parse(time.RFC3339, n.BuyUntilUTC)
 		if err != nil {
 			return "", "", "", "", false
 		}
-		template = storage.EmailTemplatePassWaitlistOffer
-		subject = "Your " + name + " seat is ready"
-		body = fmt.Sprintf("**A %s seat is yours until %s.** We hold it for you until then. After that it goes to the next person in line.\n\nTake your seat: %s\n\nSign in with the same account you used for the waitlist.\n\n",
-			name, ends.UTC().Format("January 2, 15:04 UTC"), passWaitlistBillingURL+n.Tier+"&seat=1")
+		until, buy := ends.UTC().Format("January 2, 15:04 UTC"), passWaitlistBillingURL+n.Tier+"&seat=1"
+		if n.Kind == "offer" {
+			template = storage.EmailTemplatePassWaitlistOffer
+			subject = "Your " + name + " seat is ready"
+			body = fmt.Sprintf("**A %s seat is yours until %s.** We keep it for you until then, so there is no need to hurry. After that, everyone in line can buy it.\n\nTake your seat: %s\n\n", name, until, buy)
+		} else {
+			template = storage.EmailTemplatePassWaitlistLine
+			subject = "Your turn: " + name + " seats are left"
+			body = fmt.Sprintf("**You can buy a %s now.** Some waitlist seats are left, and until %s only people in line can buy them. First come, first served.\n\nGet your Pass: %s\n\nIf they sell out before you buy, you keep your place for the next sale, and you can still try the open sale.\n\n", name, until, buy)
+		}
+		body += "Sign in with the same account you used for the waitlist.\n\n"
+	case "open":
+		template = storage.EmailTemplatePassWaitlistOpen
+		subject = name + " is on open sale now"
+		body = fmt.Sprintf("**You can buy a %s now.** The open sale has started, and seats go first come, first served.\n\nGet your Pass: %s\n\nIf you do not buy now, you keep your place for the next sale.\n\n", name, passWaitlistBillingURL+n.Tier+"&seat=1")
 	default:
 		return "", "", "", "", false
 	}

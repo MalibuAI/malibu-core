@@ -138,6 +138,21 @@ func TestPassPlanRefusalIsNoStrike(t *testing.T) {
 	if _, err := store.PassCheckoutPrecheck(ctx, acct, "pass", "", *now); err != nil {
 		t.Fatalf("after the release: %v", err)
 	}
+	// Nor is it the buyer's fault that others paid for the last seats first.
+	seats := cfg.Tiers.Pass.MaxActiveSubscribers
+	cfg.Tiers.Pass.MaxActiveSubscribers = 0
+	store.SetPassPlanConfig(cfg)
+	before := len(fake.forms["POST /v1/refunds"])
+	pay("sub_sold1", "credit")
+	pay("sub_sold2", "credit")
+	if n := len(fake.forms["POST /v1/refunds"]); n < before+2 {
+		t.Fatalf("%d refunds for two sold-out payments", n-before)
+	}
+	if paused() {
+		t.Fatal("sold-out payments paused the Pass checkout")
+	}
+	cfg.Tiers.Pass.MaxActiveSubscribers = seats
+	store.SetPassPlanConfig(cfg)
 	// A payment with a card that Pass does not take still counts.
 	pay("sub_5", "prepaid")
 	pay("sub_6", "prepaid")

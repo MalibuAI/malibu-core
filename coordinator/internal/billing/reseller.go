@@ -123,13 +123,6 @@ func isResellerAccountTx(ctx context.Context, q allowanceDB, accountID string) (
 	return hasRow(ctx, q, "reseller account", `SELECT EXISTS(SELECT 1 FROM reseller_accounts WHERE account_id = ?)`, accountID)
 }
 
-func isResellerChildKeyTx(ctx context.Context, q allowanceDB, accountID, keyID string) (bool, error) {
-	if accountID == "" || keyID == "" {
-		return false, nil
-	}
-	return hasRow(ctx, q, "reseller child key", `SELECT EXISTS(SELECT 1 FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ? AND is_reseller_child = 1)`, accountID, keyID)
-}
-
 func hasResellerChildKeyTx(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
 	if accountID == "" {
 		return false, nil

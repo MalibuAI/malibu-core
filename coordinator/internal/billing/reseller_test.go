@@ -255,6 +255,12 @@ func TestResellerChildKeyPAYGUSDCOnlyIsolation(t *testing.T) {
 	if _, err := store.AdmitPrepaidForKey(ctx, accountID, "req_fleet", "m", childKeyID, 1000, true, now); !errors.Is(err, ErrChildKeyForbidden) {
 		t.Fatalf("expected ErrChildKeyForbidden on Fleet AdmitPrepaidForKey, got %v", err)
 	}
+	if _, err := store.AdmitPrepaidForKey(ctx, accountID, "req_fleet_empty", "m", "", 1000, true, now); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("expected ErrChildKeyForbidden on Fleet empty keyID for reseller account, got %v", err)
+	}
+	if _, err := store.AdmitPrepaidForKey(ctx, accountID, "req_fleet_plain", "m", "key_plain_owner", 1000, true, now); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("expected ErrChildKeyForbidden on Fleet plain keyID for reseller account, got %v", err)
+	}
 	if _, err := store.LateAdmitRoutedHold(ctx, RoutedLateAdmission{
 		RoutedHoldAdmission: RoutedHoldAdmission{
 			HoldID:              "rh_0123456789abcdef0123456789abcdef",

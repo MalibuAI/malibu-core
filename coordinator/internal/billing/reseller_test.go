@@ -176,6 +176,67 @@ func TestResellerChildKeyPAYGUSDCOnlyIsolation(t *testing.T) {
 		t.Fatalf("expected ErrChildKeyForbidden on -free model, got %v", err)
 	}
 	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           accountID,
+		RequestID:           "req_free_norm",
+		Model:               "deepseek/deepseek-v3",
+		NormalizedModel:     "deepseek/deepseek-v3-free",
+		MaxPromptTokens:     10,
+		MaxOutputTokens:     10,
+		PromptRatePerMtok:   1_000_000,
+		CompletionRateMtok:  1_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		KeyID:               childKeyID,
+		Now:                 now,
+	}); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("expected ErrChildKeyForbidden on -free normalized model, got %v", err)
+	}
+	// Empty KeyID + ChildKey=false on a reseller account must fail closed.
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           accountID,
+		RequestID:           "req_empty_keyid_reseller",
+		Model:               "deepseek/deepseek-v3",
+		NormalizedModel:     "deepseek/deepseek-v3",
+		Funding:             RoutedFundingAuto,
+		MaxPromptTokens:     10,
+		MaxOutputTokens:     10,
+		PromptRatePerMtok:   1_000_000,
+		CompletionRateMtok:  1_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		KeyID:               "",
+		ChildKey:            false,
+		Now:                 now,
+	}); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("expected ErrChildKeyForbidden on empty KeyID for reseller account, got %v", err)
+	}
+	// Empty KeyID + ChildKey=false on an orphan account with an is_reseller_child=1 key must also fail closed.
+	orphanAcct := "acct_orphan_child_only"
+	orphanBudget := int64(10_000)
+	if _, _, err := store.UpdateKeyBudget(ctx, orphanAcct, "key_orphan_child", KeyBudgetUpdate{
+		SetBudgetCredits:   true,
+		BudgetCredits:      &orphanBudget,
+		SetIsResellerChild: true,
+		IsResellerChild:    true,
+	}, nil, now); err != nil {
+		t.Fatalf("seed orphan child key: %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           orphanAcct,
+		RequestID:           "req_empty_keyid_orphan",
+		Model:               "deepseek/deepseek-v3",
+		NormalizedModel:     "deepseek/deepseek-v3",
+		Funding:             RoutedFundingAuto,
+		MaxPromptTokens:     10,
+		MaxOutputTokens:     10,
+		PromptRatePerMtok:   1_000_000,
+		CompletionRateMtok:  1_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		KeyID:               "",
+		ChildKey:            false,
+		Now:                 now,
+	}); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("expected ErrChildKeyForbidden on empty KeyID for account with orphan child key, got %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 		AccountID:       accountID,
 		RequestID:       "req_free_access",
 		Model:           "deepseek/deepseek-v3",
@@ -259,6 +320,35 @@ func TestResellerChildKeyPAYGUSDCOnlyIsolation(t *testing.T) {
 	})
 	if !errors.Is(err, ErrRoutedInsufficientPrepaid) {
 		t.Fatalf("expected ErrRoutedInsufficientPrepaid blocking spend into Stripe balance, got %v", err)
+	}
+
+	// Small child key budget with large crypto headroom: child key CANNOT
+	// exceed its own budget_credits.
+	smallChildKey := "key_child_small_cap"
+	smallBudget := int64(500)
+	if _, _, err := store.UpdateKeyBudget(ctx, accountID, smallChildKey, KeyBudgetUpdate{
+		SetBudgetCredits:   true,
+		BudgetCredits:      &smallBudget,
+		SetIsResellerChild: true,
+		IsResellerChild:    true,
+	}, nil, now); err != nil {
+		t.Fatalf("seed small cap child key: %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           accountID,
+		RequestID:           "req_small_cap_exceed",
+		Model:               "deepseek/deepseek-v3",
+		NormalizedModel:     "deepseek/deepseek-v3",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     1000,
+		MaxOutputTokens:     1000,
+		PromptRatePerMtok:   1_000_000,
+		CompletionRateMtok:  1_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		KeyID:               smallChildKey,
+		Now:                 now,
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("expected ErrKeyBudgetExceeded when hold exceeds child key budget_credits, got %v", err)
 	}
 
 	// Flipping budget_interval away from 'none' on a child key must be refused.

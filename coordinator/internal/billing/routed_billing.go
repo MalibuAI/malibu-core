@@ -817,7 +817,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		return s.admitFreeAccessHold(ctx, in)
 	}
 	if in.ChildKey {
-		if s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) || IsWholesaleFreeSKU(in.Model) || strings.HasSuffix(strings.ToLower(in.Model), "-free") || in.VideoPricingMode != "" {
+		if s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) || IsWholesaleFreeSKU(in.Model) || strings.HasSuffix(strings.ToLower(in.Model), "-free") || strings.HasSuffix(strings.ToLower(in.NormalizedModel), "-free") || in.VideoPricingMode != "" {
 			return RoutedHold{}, ErrChildKeyForbidden
 		}
 		in.Funding = RoutedFundingPrepaid
@@ -937,17 +937,36 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		var memberDiscountBps int64
 
 		// Authoritative reseller child-key isolation: enforce PAYG-USDC-only
-		// even if the caller did not pass ChildKey=true.
+		// even if the caller did not pass ChildKey=true. If KeyID is omitted
+		// on a reseller account or an account with any reseller child key,
+		// fail closed so an unattributed request cannot bypass isolation.
 		isChild := in.ChildKey
-		if !isChild && in.KeyID != "" {
-			dbIsChild, cErr := isResellerChildKeyTx(ctx, conn, in.AccountID, in.KeyID)
-			if cErr != nil {
-				return cErr
+		if !isChild {
+			if in.KeyID != "" {
+				dbIsChild, cErr := isResellerChildKeyTx(ctx, conn, in.AccountID, in.KeyID)
+				if cErr != nil {
+					return cErr
+				}
+				isChild = dbIsChild
+			} else {
+				isReseller, rErr := isResellerAccountTx(ctx, conn, in.AccountID)
+				if rErr != nil {
+					return rErr
+				}
+				if isReseller {
+					return ErrChildKeyForbidden
+				}
+				hasChild, hErr := hasResellerChildKeyTx(ctx, conn, in.AccountID)
+				if hErr != nil {
+					return hErr
+				}
+				if hasChild {
+					return ErrChildKeyForbidden
+				}
 			}
-			isChild = dbIsChild
 		}
 		if isChild {
-			if in.FreeAccess || s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) || IsWholesaleFreeSKU(in.Model) || strings.HasSuffix(strings.ToLower(in.Model), "-free") || in.VideoPricingMode != "" {
+			if in.FreeAccess || s.IsFreeAccessModel(in.Model) || s.IsFreeAccessModel(in.NormalizedModel) || IsWholesaleFreeSKU(in.Model) || strings.HasSuffix(strings.ToLower(in.Model), "-free") || strings.HasSuffix(strings.ToLower(in.NormalizedModel), "-free") || in.VideoPricingMode != "" {
 				return ErrChildKeyForbidden
 			}
 			resellerRec, resellerFound, rErr := getResellerAccountQ(ctx, conn, in.AccountID)

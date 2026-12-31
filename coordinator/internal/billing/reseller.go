@@ -130,6 +130,13 @@ func isResellerChildKeyTx(ctx context.Context, q allowanceDB, accountID, keyID s
 	return hasRow(ctx, q, "reseller child key", `SELECT EXISTS(SELECT 1 FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ? AND is_reseller_child = 1)`, accountID, keyID)
 }
 
+func hasResellerChildKeyTx(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	if accountID == "" {
+		return false, nil
+	}
+	return hasRow(ctx, q, "reseller account has child key", `SELECT EXISTS(SELECT 1 FROM prepaid_key_budgets WHERE account_id = ? AND is_reseller_child = 1)`, accountID)
+}
+
 // reservedCryptoOnlyRoutedHoldsTx returns total active prepaid routed holds
 // marked crypto_only = 1 for accountID so non-crypto settlements and
 // concurrent child-key admissions never overspend prepaid_crypto_headroom.

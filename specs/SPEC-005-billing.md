@@ -1240,7 +1240,7 @@ A Malibu Pass is for interactive use. A daily rule can slow a Pass that runs non
 3. **Catalog.** The Pass entry carries `leaderboard`: `top`, up to 10 rows of `name` and `friends`, empty until 10 people have a friend that counts; and `recent`, up to 3 friends counted in the last 3 days, as times cut to the full hour. They name nobody, because a new row could show whose link was used. It is left out while it is off or if it cannot be read, which is logged; sales and the line do not depend on it. It is up to 30 seconds old, and older with the gateway's cache.
 4. **Status.** `GET /internal/plans/pass/waitlist` carries `leaderboard` for an account on the waitlist that can be on the leaderboard: its `name`, `friends`, `rank` (`0` while `top` is empty or without a friend) and `friends_to_top`, how many more friends lead into the 10 rows.
 5. **No prize.** The leaderboard changes no place in the line, price or seat.
-6. **Rollout and rollback.** The coordinator and the website can be deployed in any order. An older coordinator refuses the key `leaderboard_disabled`: remove it before a rollback.
+6. **Rollout and rollback.** The coordinator and the website can be deployed in any order. An older coordinator ignores the key `leaderboard_disabled` and shows no leaderboard, so it can stay in place for a rollback. A misspelled key is ignored too: after setting it, check that the plan catalog has no `leaderboard`.
 
 ### 2.1b request_log retention and the D1a usage fold (v0.6.24)
 

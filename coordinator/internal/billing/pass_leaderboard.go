@@ -239,7 +239,11 @@ func (s *Store) passBoardPlace(ctx context.Context, accountID string, now time.T
 	if b == nil {
 		return nil
 	}
-	if may, err := hasRow(ctx, s.reader(), "pass leaderboard standing", passBoardMayRankSQL, accountID); err != nil || !may {
+	may, err := hasRow(ctx, s.reader(), "pass leaderboard standing", passBoardMayRankSQL, accountID)
+	if err != nil {
+		slog.Warn("pass leaderboard: own row not shown", "error", err)
+	}
+	if err != nil || !may {
 		return nil
 	}
 	p := &PassLeaderboardPlace{Name: b.name(accountID), Friends: b.friends[accountID], Rank: b.rank[accountID]}
